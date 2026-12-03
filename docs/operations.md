@@ -292,27 +292,15 @@ Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator
 maintenance you created.
 
-### Upgrading past the NAS output delivery removal
+### Upgrading after request fields are removed
 
-The release that removes NAS output delivery (MY-69) changes how a job that
-still has `output_delivery` publishes its results. Before rolling it out, check
-the status history for unfinished jobs with `output_delivery` set:
+The current queue reads stored jobs from earlier releases with its persisted
+state decoder. Values for fields removed from the request schema are ignored
+there. HTTP request decoding remains strict, so removed fields receive the
+generic unknown-field error. No field-specific migration step is required.
 
-- **None:** upgrade in the usual order.
-- **Some:** let them finish under the previous release first, or update the
-  queue host before the workers that may run them.
-
-Mixed versions behave differently in each direction:
-
-- **Previous-release worker, this queue:** the worker's reservation is refused
-  with `output_delivery_removed`. It keeps the frozen result on disk, and a
-  worker on this release publishes it to the queue store after the upgrade.
-- **This worker, previous-release queue:** the previous queue refuses the
-  completion with `worker_complete_invalid`, because no reservation was made.
-- **Upload already acknowledged before the upgrade:** this release no longer
-  holds pending outputs, so the queue may collect that copy. The worker still
-  has the frozen bytes in the attempt's result folder, and an operator can
-  recover them from there by hand.
+Run the adjacent-release compatibility check before the release, then follow
+the ordinary rolling-upgrade order.
 
 ### Preserve accepted work evidence across a release
 
@@ -661,15 +649,15 @@ It starts on that card once nothing else holds it, and nothing joins it while
 it runs; the host's other cards and CPU keep working. A check that needs the
 whole host uses `myce extension check --reserve` until whole-host exclusivity
 arrives with the placement rewrite (single-path item 4). `myce reserve` and
-the reservation routes were removed (`reservation_removed`). A reservation opened
+the reservation routes were removed and now receive the generic unknown-route error. A reservation opened
 before the upgrade, or by `myce extension check --reserve`, shows as a
 `reservation_active` hold in `myce status` and ends with its job; cancel the
 job to end it early.
 
 ### Project policy
 
-Project weights, file retention, file-store quotas and production holds live
-in the queue's live policy:
+Project weights, file retention and production holds live in the queue's live
+policy:
 
 ```sh
 myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
@@ -681,9 +669,7 @@ myce policy set policy.yaml --if-revision N --config QUEUE_CONFIG
 projects:
   example:
     weight: 1
-    file_retention: 72h                    # finished jobs release files after 3 days
-    max_retained_file_bytes: 21474836480   # 20 GiB held at once
-    max_added_file_bytes_24h: 2147483648   # 2 GiB added per rolling 24 h
+    file_retention: 72h   # finished jobs release files after 3 days
 ```
 
 To correct a queued job's host RAM charge:
@@ -697,14 +683,6 @@ of it for production work, with byte counts:
 ```sh
 myce install queue --config QUEUE_CONFIG --file-store-bytes 214748364800 \
   --file-store-production-reserve 17179869184 --dry-run   # then without --dry-run
-```
-
-A project owner can release finished jobs' files early. The plan is read-only;
-apply is irreversible for exactly the planned jobs:
-
-```sh
-myce file release plan --project NAME JOB_ID... > release-plan.json
-myce file release apply --accept-expiry release-plan.json
 ```
 
 Use `myce env list` and `myce env get NAME` to inspect the environment

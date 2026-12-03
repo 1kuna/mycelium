@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -264,6 +265,30 @@ func TestStatusJSONMatchesMainForPreviousQueue(t *testing.T) {
 	if len(fixture.Cases) < 8 {
 		t.Fatalf("fixture has %d cases", len(fixture.Cases))
 	}
+	// MYCE_UPDATE_STATUS_FIXTURE=1 records this build's stdout as expected,
+	// for an intended change to the status shape.
+	updated := map[string]string{}
+	defer func() {
+		if len(updated) == 0 {
+			return
+		}
+		for name, got := range updated {
+			c := fixture.Cases[name]
+			c.Stdout = got
+			fixture.Cases[name] = c
+		}
+		var out bytes.Buffer
+		zipped := gzip.NewWriter(&out)
+		if err := json.NewEncoder(zipped).Encode(fixture); err != nil {
+			t.Fatal(err)
+		}
+		if err := zipped.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join("testdata", "status-r6.72.1.json.gz"), out.Bytes(), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}()
 	for name, tc := range fixture.Cases {
 		t.Run(name, func(t *testing.T) {
 			args := append([]string{"status", "--json", "--queue", server.URL, "--token", "test-only"}, tc.Flags...)
@@ -271,7 +296,12 @@ func TestStatusJSONMatchesMainForPreviousQueue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.ReplaceAll(output, server.URL, "QUEUE_URL"); got != tc.Stdout {
+			got := strings.ReplaceAll(output, server.URL, "QUEUE_URL")
+			if os.Getenv("MYCE_UPDATE_STATUS_FIXTURE") == "1" {
+				updated[name] = got
+				return
+			}
+			if got != tc.Stdout {
 				t.Errorf("myce status --json %v differs from main\n got: %.600s\nwant: %.600s", tc.Flags, got, tc.Stdout)
 			}
 		})

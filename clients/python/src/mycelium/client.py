@@ -820,7 +820,7 @@ class Client:
             raise
         return response
 
-    def upload_file(self, source: str | Path, *, project: str = "", class_: str = "", recovery: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def upload_file(self, source: str | Path, *, project: str = "", class_: str = "") -> dict[str, Any]:
         """Upload a job input, eligible for retention if never submitted."""
         from .transfer import UploadTiming
         timing = UploadTiming()
@@ -838,9 +838,7 @@ class Client:
         ref = {"sha256": digest.hexdigest(), "size_bytes": size}
         endpoint = "/api/files/uploads/" + ref["sha256"]
         headers = {"Tus-Resumable": "1.0.0"}
-        if recovery is not None:
-            headers["X-Myce-File-Attempt"] = json.dumps({**{k: recovery[k] for k in ("id", "attempt", "machine", "session")}, "recovery": True})
-        elif project:
+        if project:
             claim = self._call("POST", "/api/files/input-claims", {"project": project, "class": class_, "file": ref})
             headers["X-Myce-Input-Claim"] = claim["id"]
         def verified_blob():
@@ -890,7 +888,7 @@ class Client:
                     "Content-Length": str(length), "Upload-Offset": str(offset)}, size) as response:
                 if body.remaining or int(response.headers["Upload-Offset"]) != size:
                     raise ValueError("invalid upload acknowledgement")
-                if recovery is None and response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
+                if response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
                     return ref
             return verified_blob()
 
@@ -940,53 +938,18 @@ class Client:
                              expired=lambda: TransferStalledError("file transfer owner timeout"),
                              progress=lambda: max(timing.progress or 0, last_body_read))
 
-    def recover_result(self, job_id: str, *, files: Mapping[str, str | Path],
-                       key: str, requested_by: str, reason: str,
-                       source: Mapping[str, str]) -> dict[str, Any]:
-        """Upload and append recovery evidence under operator authority.
-
-        source is {kind: upload|nas, location: relative-label}. requested_by is
-        an operator assertion. The queue independently verifies every byte and
-        fences the exact failed execution captured before uploads begin.
-        """
-        endpoint = f"/api/jobs/{quote(job_id, safe='')}"
-        plan = self._call("GET", endpoint + "/recovery-plan")
-        if not files or not set(files).issubset(plan["outputs"]):
-            raise ValueError("recovery requires declared output names")
-        for path in files.values():
-            source_path = Path(path)
-            if source_path.is_symlink() or not source_path.is_file():
-                raise ValueError("recovery sources must be regular files, not symlinks or special files")
-        refs = {name: self.upload_file(path, recovery=plan) for name, path in files.items()}
-        request = {field: plan[field] for field in ("id", "attempt", "machine", "session")}
-        request.update(key=key, requested_by=requested_by, reason=reason,
-                       source=dict(source), files=refs)
-        with self._file_request("POST", endpoint + "/recovered-results",
-                                json.dumps(request).encode(),
-                                {"Content-Type": "application/json"},
-                                sum(ref["size_bytes"] for ref in refs.values())) as response:
-            return json.load(response)
-
-    def download_result(self, job_id: str, artifact: str, destination: str | Path,
-                        *, recovered_result_id: str | None = None) -> Path:
-        """Fetch an accepted artifact or an explicitly selected recovered result.
+    def download_result(self, job_id: str, artifact: str, destination: str | Path) -> Path:
+        """Fetch an accepted artifact.
 
         artifact is a manifest key; destination is an explicit caller path.
         Queue/worker paths are never interpreted as local paths.
         """
-        if recovered_result_id is not None:
-            record = self._call("GET", f"/api/jobs/{quote(job_id, safe='')}/recovered-results/"
-                                f"{quote(recovered_result_id, safe='')}?require_files=true")
-            if record.get("kind") != "recovered":
-                raise ValueError("expected recovered result evidence")
-            ref = record.get("files", {}).get(artifact)
-        else:
-            job = self.get(job_id)
-            if job.get("files_expired"):
-                raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-            if job["state"] != "succeeded":
-                raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
-            ref = (job.get("output_refs") or {}).get(artifact)
+        job = self.get(job_id)
+        if job.get("files_expired"):
+            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
+        if job["state"] != "succeeded":
+            raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+        ref = (job.get("output_refs") or {}).get(artifact)
         if ref is None:
             raise APIError(404, json.dumps({"code": "artifact_unknown", "error": "accepted artifact not found"}))
         return self._download_ref(ref, destination)

@@ -233,9 +233,9 @@ func (q *Queue) SetPriorityPolicy(expected uint64, p PriorityPolicy, requestCont
 	return q.setPriorityPolicy(expected, p, false, requestContexts...)
 }
 
-// keepFileLimits preserves a project's file-store limits that a caller left at
-// zero. An older CLI cannot carry those fields, so its get/set round-trip would
-// otherwise clear them silently. Current CLIs mark their requests instead.
+// keepFileLimits preserves a project's file retention that a caller left
+// empty. An older CLI cannot carry that field, so its get/set round-trip would
+// otherwise clear it silently. Current CLIs mark their requests instead.
 func (q *Queue) setPriorityPolicy(expected uint64, p PriorityPolicy, keepFileLimits bool, requestContexts ...context.Context) (PriorityPolicyRecord, error) {
 	requestCtx := requestContext(requestContexts)
 
@@ -288,9 +288,6 @@ func (q *Queue) setPriorityPolicy(expected uint64, p PriorityPolicy, keepFileLim
 			}
 			if keepFileLimits {
 				old := q.s.Policies[name]
-				v.MaxRetainedFileBytes = cmp.Or(v.MaxRetainedFileBytes, old.MaxRetainedFileBytes)
-				v.MaxAddedFileBytes24h = cmp.Or(v.MaxAddedFileBytes24h, old.MaxAddedFileBytes24h)
-				v.ReservedFileBytes = cmp.Or(v.ReservedFileBytes, old.ReservedFileBytes)
 				v.FileRetention = cmp.Or(v.FileRetention, old.FileRetention)
 				projects[name] = v
 			}
@@ -313,7 +310,7 @@ func (q *Queue) setPriorityPolicy(expected uint64, p PriorityPolicy, keepFileLim
 	return out, err
 }
 
-// Marks a policy PUT whose project file-store limits are authoritative.
+// Marks a policy PUT whose project file retention is authoritative.
 const policyFileLimitsParam = "file_store_limits"
 
 func (a API) registerPriorityPolicy(mux *requestMux) {

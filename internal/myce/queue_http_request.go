@@ -127,7 +127,14 @@ func (l *requestLatencies) snapshot() []RequestLatency {
 
 type requestResponse struct {
 	http.ResponseWriter
-	status int
+	status   int
+	rejected func(code, field string)
+}
+
+func (w *requestResponse) recordRejection(code, field string) {
+	if w.rejected != nil {
+		w.rejected(code, field)
+	}
 }
 
 func (w *requestResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -163,7 +170,6 @@ func (q *Queue) measureRequests(next http.Handler, registered map[string]struct{
 		if requestID == "" {
 			requestID = ID()
 		}
-		r = r.WithContext(context.WithValue(r.Context(), fileCapacityRequestKey{}, requestID))
 		response := &requestResponse{ResponseWriter: w}
 		defer func() {
 			duration := time.Since(started)
@@ -199,6 +205,20 @@ func newRequestMux() *requestMux {
 func (m *requestMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
 	m.ServeMux.HandleFunc(pattern, handler)
 	m.patterns[pattern] = struct{}{}
+}
+
+func (m *requestMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	_, pattern := m.Handler(r)
+	if pattern == "" {
+		if r.URL.Path == "/" || r.URL.Path == "/api/status" {
+			w.Header().Set("Allow", http.MethodGet)
+			respond(w, nil, &HTTPError{Status: http.StatusMethodNotAllowed, Code: "request_method_invalid", Message: rejectionMessages["request_method_invalid"]})
+			return
+		}
+		respond(w, nil, &HTTPError{Status: http.StatusNotFound, Code: "route_unknown", Message: rejectionMessages["route_unknown"]})
+		return
+	}
+	m.ServeMux.ServeHTTP(w, r)
 }
 
 // Only selected-job projection and its wire encoding teach row cost.

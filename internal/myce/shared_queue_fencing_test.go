@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,8 +20,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"mycelium/internal/jobfiles"
 )
 
 func TestSharedQueueMemberReconcilesReleaseBeforeReplacement(t *testing.T) {
@@ -378,28 +378,12 @@ func TestSharedQueuePostgresHoldsFrozenEnvironment(t *testing.T) {
 				q.sharedWriter.storageFault.Store(true)
 			}
 
-			// An exclusive file-lifecycle holder must not gate control while storage is unavailable.
-			q.fileLifecycle.Lock()
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			done := make(chan error, 1)
-			go func() {
-				reply, err := q.CheckinKeyedContext(ctx, checkin)
-				if err == nil && (len(reply.Attempts) != 0 || len(reply.EnvironmentPlan) != 0) {
-					err = fmt.Errorf("unavailable backing conferred a job or plan")
-				}
-				done <- err
-			}()
-			select {
-			case err = <-done:
-				q.fileLifecycle.Unlock()
-			case <-ctx.Done():
-				q.fileLifecycle.Unlock()
-				<-done
-				t.Fatal("check-in waited on a blocked file lifecycle")
-			}
+			reply, err = q.CheckinKeyed(checkin)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if len(reply.Attempts) != 0 || len(reply.EnvironmentPlan) != 0 {
+				t.Fatal("unavailable backing conferred a job or plan")
 			}
 			if !slices.Contains(q.s.Machines[m.ID].Environments, plan.Key) {
 				t.Fatal("fixture did not report the cached environment as ready")
@@ -440,50 +424,37 @@ func TestSharedQueueMemberRepromotesWithBlockedRequest(t *testing.T) {
 	dir := t.TempDir()
 	member := startProofMember(t, dir, "survivor", "127.0.0.1:0", pg.dsn)
 	first := proofLeader(t, a, member, 0)
-	extension := fakeExtension(t)
+	// An upload that stops part way through its body keeps its request inside
+	// the store, as a stalled client or a slow disk would.
+	data := []byte("bytes of an upload that never finishes")
+	ref := FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), SizeBytes: int64(len(data))}
+	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
 	proofEventually(t, "initial file store", func() bool {
-		return member.client.Call(t.Context(), http.MethodPost, "/api/extensions", extension, nil) == nil
-	})
-	path := filepath.Join(dir, "files", "blobs", extension.Digest)
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(path, 0600); err != nil {
-		t.Fatal(err)
-	}
-	// The real extension request owns its old queue admission until the
-	// retained bundle read finishes, even after its socket is closed.
-	client := member.client
-	client.HTTP = http.DefaultClient
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- client.Call(ctx, http.MethodGet, "/api/extensions/"+extension.Digest, nil, nil)
-	}()
-	var fifo *os.File
-	proofEventually(t, "old request to open blocked bundle", func() bool {
-		fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_NONBLOCK, 0600)
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, member.client.URL+"/api/files/uploads/", nil)
+		req.Header.Set("Authorization", "Bearer "+member.client.Token)
+		req.Header.Set("Tus-Resumable", "1.0.0")
+		req.Header.Set("Upload-Length", strconv.Itoa(len(data)))
+		req.Header.Set("Upload-Metadata", meta)
+		res, err := http.DefaultClient.Do(req)
 		if err != nil {
 			return false
 		}
-		fifo = os.NewFile(uintptr(fd), "blocked-store-read")
-		return true
+		res.Body.Close()
+		return res.StatusCode == http.StatusCreated
 	})
-	defer func() {
-		_ = os.Remove(path)
-		_ = os.WriteFile(path, payload, 0600)
-		_ = fifo.Close()
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("old bundle request did not stay blocked: %v", err)
-	default:
+	address := strings.TrimPrefix(member.client.URL, "http://")
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "PATCH /api/files/uploads/%s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nTus-Resumable: 1.0.0\r\n"+
+		"Content-Type: application/offset+octet-stream\r\nUpload-Offset: 0\r\nContent-Length: %d\r\n\r\n%s",
+		ref.SHA256, address, member.client.Token, len(data), data[:len(data)/2])
+	proofEventually(t, "old request to hold the upload", func() bool {
+		info, err := os.Stat(filepath.Join(dir, "files", "uploads", ref.SHA256))
+		return err == nil && info.Size() > 0
+	})
 	if err := a.renew(t.Context(), first, 0, false); err != nil {
 		t.Fatal(err)
 	}
@@ -871,7 +842,7 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	if err := a.renew(ctx, first, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
-	// Both uploads are past retention and publication grace.
+	// Both files are past retention.
 	at := clock.Now().Add(-2 * DefaultFileRetention)
 	write := func(content string) FileRef {
 		body := []byte(content)
@@ -885,37 +856,8 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 		return ref
 	}
 	unreferenced, kept := write("unreferenced shared bytes"), write("shared custody fixture")
-	if err := old.update(func() error {
-		old.s.JobInputUploads = map[string]time.Time{unreferenced.SHA256: at, kept.SHA256: at}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	moving, land := make(chan struct{}), make(chan struct{})
-	old.files.beforeTrash = func(entry string) {
-		if strings.HasPrefix(filepath.Base(entry), kept.SHA256) {
-			close(moving)
-			<-land
-		}
-	}
-	done := make(chan error, 1)
-	go func() { done <- old.reclaimJobFilesContext(context.Background(), true) }()
-	defer func() {
-		select {
-		case <-land:
-		default:
-			close(land)
-		}
-	}()
-	select {
-	case <-moving:
-	case err := <-done:
-		t.Fatalf("collector exited before moving eligible bytes: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("collector did not reach the move")
-	}
-	// The old turn ends while its move is stalled, and the successor commits
-	// a reference to the bytes the move is about to hide.
+	// The old turn ends, and the successor commits a reference to bytes the
+	// old turn's sweep had already judged unreferenced.
 	if err := a.renew(ctx, first, 0, false); err != nil {
 		t.Fatal(err)
 	}
@@ -928,24 +870,24 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	if _, err := next.Submit(s); err != nil {
 		t.Fatal(err)
 	}
-	close(land)
-	if err := <-done; err != nil {
+	// The stale sweep's move lands late; it only hides the bytes.
+	if err := os.Rename(old.files.blob(kept), filepath.Join(old.files.root, "trash", kept.SHA256+".late")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(next.files.blob(kept)); !os.IsNotExist(err) {
-		t.Fatalf("the late move did not land: %v", err)
+	if err := old.sweepFileStore(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if err := next.files.verify(ctx, kept); err != nil {
 		t.Fatalf("a reader did not restore the committed input: %v", err)
 	}
-	if err := next.reclaimJobFilesContext(ctx, true); err != nil {
+	if err := next.sweepFileStore(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(next.files.blob(unreferenced)); !os.IsNotExist(err) {
 		t.Fatalf("unreferenced bytes were not purged: %v", err)
 	}
-	if entries, err := (jobfiles.Store{Dir: next.files.root}).TrashEntries(); err != nil || len(entries) != 0 {
-		t.Fatalf("trash entries remain: %v %v", entries, err)
+	if entries, _ := filepath.Glob(filepath.Join(next.files.root, "trash", "*")); len(entries) != 0 {
+		t.Fatalf("trash entries remain: %v", entries)
 	}
 	if err := next.files.verify(ctx, kept); err != nil {
 		t.Fatalf("the committed input lost its bytes: %v", err)

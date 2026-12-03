@@ -50,6 +50,7 @@ var rejectionMessages = map[string]string{
 	"cpu_accelerator_isolation_unavailable": "CPU execution withheld: accelerator select-none runtime visibility is unqualified; check installed CUDA/XPU runtimes",
 	"request_method_invalid":                "method must be POST for /api/jobs",
 	"request_invalid":                       "body must be one JSON object with known fields and valid field types",
+	"route_unknown":                         "route is unknown",
 	"authentication_required":               "authentication requires a valid fleet token",
 	"job_fields_required":                   "name, project and run.command are required",
 	"job_project_invalid":                   "project cannot contain slash",
@@ -64,10 +65,6 @@ var rejectionMessages = map[string]string{
 	"job_program_invalid":                   "kind/program, inputs, outputs, args and size_hint must describe a valid extension job",
 	"job_memory_invalid":                    "needs.memory_gb must be positive and needs.host_memory_gb finite and nonnegative",
 	"job_platform_invalid":                  "needs.platform requires one valid platform string, list, or required/preferred/any mapping",
-	"job_docker_retired":                    "managed Docker was retired; use a native environment and native sidecars (docs/services.md)",
-	"output_delivery_removed":               outputDeliveryRemoved,
-	"model_endpoint_removed":                modelEndpointRemoved,
-	"reservation_removed":                   reservationRemoved,
 	jobContainerEscape:                      nativeContainerGuidance,
 	"job_environment_invalid":               "environment must identify one configured environment or supported lock_file recipe",
 	"job_environment_platform_mismatch":     "job platform and environment recipes have no compatible execution platform",
@@ -176,7 +173,6 @@ func (c RuntimeCause) String() string {
 		return jobContainerEscape + ": " + nativeContainerGuidance
 	}
 	text := c.Operation + ": " + c.Class
-	text += capacityText(&c)
 	if e := safeCheckpointStorage(c.CheckpointStorage); c.Operation == "checkpoint" && e != nil {
 		text += "; " + e.String()
 	}
@@ -358,9 +354,6 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	if c.Operation == "outputs" && safeFinalization(c.Finalization) != nil {
 		classes[c.Finalization.Error] = true
 	}
-	if c.Operation == "outputs" && safeFileCapacity(c) != nil {
-		classes["http_error"] = true
-	}
 	classes["host_unavailable"] = c.Operation == "launch"
 	classes[jobContainerEscape] = c.Operation == "launch"
 	classes[errNativeNamespaceAnchor.Error()] = c.Operation == "launch"
@@ -428,9 +421,6 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	out.FileCapacity = nil
 	out.Predicate, out.Reason = "", ""
 	out.LaunchRefusal = ""
-	if e := safeFileCapacity(c); e != nil && c.Operation == "outputs" && (c.Class == "http_error" || c.Class == "limit_exceeded") {
-		out.FileCapacity, out.Predicate = e, c.Predicate
-	}
 	if reason := launchPredicateMessages[c.Predicate]; reason != "" {
 		out.Predicate, out.Reason = c.Predicate, reason
 	}

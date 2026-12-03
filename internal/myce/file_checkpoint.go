@@ -82,8 +82,6 @@ func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) 
 	if p.Migration || localFiles {
 		return q.publishJobFileGeneration(ctx, store, p)
 	}
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	return q.publishLegacyCheckpoint(ctx, p, localFirst)
 }
 
@@ -191,6 +189,12 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 	}
 	generation, err := w.publishFileCheckpointContext(ctx, j, parent)
 	done()
+	if errors.Is(err, os.ErrNotExist) {
+		// Checkpoint files live in the worker's own spool, so a missing one
+		// stays missing. Report it with the result instead of retrying while
+		// the queue keeps the host charged for the attempt (#2685).
+		return finalizationResult(result, step, "", err, true), nil
+	}
 	if err != nil && !stale(err) {
 		return result, err
 	}

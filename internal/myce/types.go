@@ -155,11 +155,10 @@ type Spec struct {
 	// Typed placement reasons keep the corresponding authored selector strict.
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
-	Portable       bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
-	OutputDelivery string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"` // Removed (MY-69); refused at submission for one release.
-	Isolation      string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
-	Reason         string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
-	SharedInputs   map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
+	Portable     bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
+	Isolation    string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
+	Reason       string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
+	SharedInputs map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	// ModelSnapshots name exact hub snapshots exposed read-only as MYCE_MODEL_<NAME>.
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 	// PrepareSource extracts the validated CLI snapshot before member launch,
@@ -221,9 +220,6 @@ type Spec struct {
 }
 
 func (s Spec) Validate() error {
-	if s.Run.AsksForDocker() {
-		return reject("job_docker_retired", ErrDockerRetired)
-	}
 	if s.AuthoringOrigin != "" && s.Origin() != s.AuthoringOrigin {
 		return reject("job_execution_invalid", errors.New("authoring_origin must be a supported reader label"))
 	}
@@ -266,12 +262,6 @@ func (s Spec) Validate() error {
 	}
 	if err := validateLocalFirst(s); err != nil {
 		return err
-	}
-	if s.OutputDelivery != "" {
-		return reject("output_delivery_removed", nil)
-	}
-	if s.Needs.Model != "" {
-		return reject("model_endpoint_removed", nil)
 	}
 	if err := ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
 		return reject("job_execution_invalid", err)
@@ -354,7 +344,7 @@ func (s Spec) Validate() error {
 		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
+	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
 		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
 	}
 	// A missing figure is estimated by the queue, not a
@@ -1017,6 +1007,7 @@ type Snapshot struct {
 	StorageObservations []StorageObservation `json:"storage_observations,omitempty"`
 	JobsPage            *StatusJobsPage      `json:"jobs_page,omitempty"`
 	RequestLatencies    []RequestLatency     `json:"request_latencies,omitempty"`
+	RejectedRequests    []RejectedRequest    `json:"rejected_requests,omitempty"`
 	Reservations        []Reservation        `json:"reservations,omitempty"`
 	ComponentExclusions []ComponentExclusion `json:"component_exclusions,omitempty"`
 	DeviceMaintenance   []DeviceMaintenance  `json:"device_maintenance,omitempty"`

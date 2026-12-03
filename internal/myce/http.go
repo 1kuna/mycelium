@@ -112,17 +112,14 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	a.registerEnrollmentRelease(mux)
 	a.registerEnrollment(mux)
 	a.registerFleetUpgrade(mux)
-	a.registerRemovedFeatures(mux)
 	a.registerDevClock(mux)
 	a.registerNotifyReceivers(mux)
-	a.registerRecoveredResults(mux)
 	a.registerHostMaintenance(mux)
 	a.registerDeviceMaintenance(mux)
 	a.registerComponentExclusions(mux)
 	a.registerPriorityPolicy(mux)
 	a.registerProjectParity(mux)
 	a.registerFiles(mux)
-	a.registerFileRelease(mux)
 	mux.HandleFunc("GET /api/files/checkpoint-owners", func(w http.ResponseWriter, r *http.Request) {
 		owners, err := a.Queue.checkpointOwners(r.Context())
 		respond(w, owners, err)
@@ -372,9 +369,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	mux.HandleFunc("POST /api/jobs/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			PauseJobRequest
-			removedFencedControl
 		}
-		if !decode(w, r, &request) || request.refused(w) {
+		if !decode(w, r, &request) {
 			return
 		}
 		j, err := a.Queue.PauseJob(r.PathValue("id"), request.PauseJobRequest, r.Context())
@@ -383,9 +379,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	mux.HandleFunc("POST /api/jobs/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			ResumeJobRequest
-			removedFencedControl
 		}
-		if !decode(w, r, &request) || request.refused(w) {
+		if !decode(w, r, &request) {
 			return
 		}
 		j, err := a.Queue.ResumeJob(r.PathValue("id"), request.IfRevision, r.Context())
@@ -489,14 +484,12 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		}
 		c.contact = contact
 		defer func() { settle(accepted) }()
-		started := time.Now()
 		_, _ = a.Queue.checkinResponseContext(r.Context(), c, func(v Reply, err error) {
 			if request, ok := r.Context().Value(devWorkerRequestKey{}).(devWorkerRequest); ok {
 				request.trace.record(request.id, fmt.Sprintf("checkin reply accepted=%t builders=%d assigned=%t", err == nil, len(v.EnvironmentPlan), v.Job != nil))
 			}
 			accepted = err == nil
 			if err == nil {
-				a.Queue.checkinService.record(a.Queue.clock, time.Since(started))
 				v.NASPathChecks = nas.checkin(c)
 			}
 			respondOperation(w, v, err, "worker_checkin_invalid")
@@ -603,6 +596,15 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	})
 	return a.Queue.shutdownRequests(a.Queue.measureRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, r.Pattern = mux.Handler(r)
+		if response, ok := w.(*requestResponse); ok {
+			response.rejected = func(code, field string) {
+				route := r.Pattern
+				if route == "" {
+					route = r.Method + " " + r.URL.Path
+				}
+				a.Queue.recordRejectedRequest(route, code, field)
+			}
+		}
 		if r.URL.Path == "/api/invites/redeem" {
 			a.redeemInvite(w, r, joiningPin)
 			return
@@ -748,6 +750,10 @@ func respond(w http.ResponseWriter, v any, err error) {
 			code = rule.code
 		}
 		body := map[string]any{"error": rejectionMessages[code], "code": code}
+		field := errorField(err)
+		if field != "" {
+			body["field"] = field
+		}
 		var launchConflict *batchLaunchConflict
 		if errors.As(err, &launchConflict) {
 			body["cause"] = safeRuntimeCause(&RuntimeCause{Operation: "start_authorization", Class: "admission_changed", Predicate: "launch_authorization", LaunchRefusal: launchConflict.boundary})
@@ -805,10 +811,29 @@ func respond(w http.ResponseWriter, v any, err error) {
 			log.Printf("API rejection status=%d code=%s", status, body["code"])
 		}
 		w.WriteHeader(status)
+		if status >= 400 && status < 500 {
+			if recorder, ok := w.(interface{ recordRejection(string, string) }); ok {
+				recorder.recordRejection(fmt.Sprint(body["code"]), field)
+			}
+		}
 		_ = json.NewEncoder(w).Encode(body)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func errorField(err error) string {
+	const marker = `unknown field "`
+	s := err.Error()
+	i := strings.Index(s, marker)
+	if i < 0 {
+		return ""
+	}
+	s = s[i+len(marker):]
+	if j := strings.IndexByte(s, '"'); j >= 0 {
+		return s[:j]
+	}
+	return ""
 }
 func (q *Queue) Run(ctx context.Context) error {
 	q.readWarm.enable(&q.publishedReads)
@@ -875,7 +900,6 @@ type Client struct {
 	HTTP             *http.Client // Its Timeout bounds API calls; file transfers use progress budgets.
 	// Tests shorten the file transfer budgets; zero uses the defaults.
 	transferIdle   time.Duration
-	uploadTiming   *uploadTiming
 	Clock          Clock // Optional observation clock.
 	Pause          func(context.Context, time.Duration) error
 	Jitter         func() float64
@@ -934,11 +958,6 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 		}
 		if err == nil {
 			c.publication.failed(nil) // A complete, acknowledged request clears history.
-			if release, ok := in.(Result); c.publication != nil && method == http.MethodPost && path == "/api/workers/complete" && ok && release.ReleaseOnly && !release.ReleasePending {
-				// Before its first upload, this attempt has already measured a
-				// durable acknowledgement through the same queue writer.
-				c.publication.timing.completed(durableAckRoute, clock.Now().Sub(started), 0, 0, 0, false, clock.Now())
-			}
 		}
 		var api *HTTPError
 		safe := method == "GET" || method == "HEAD" || method == "POST" && replaySafePost[path]

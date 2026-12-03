@@ -25,8 +25,5 @@ func authenticateQueueRequest(r *http.Request, token string) error {
 	if fleetQueueAuthorized(r, token) {
 		return nil
 	}
-	if token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); bearer && removedScopedCredential(token) {
-		return RemovedScopedCredential()
-	}
 	return queueAuthenticationRequired()
 }

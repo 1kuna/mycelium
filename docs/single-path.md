@@ -108,9 +108,11 @@ cache-size flags go. *Done on workers:* one sweep (`disk_sweep.go`) replaced
 the hygiene collector, cache-floor trim, pressure reclaim, shared-host cache
 share, file-store compiler trim, queue disk-demand relief and both prune
 commands; retained failures now shrink under pressure once caches can't
-hold the floor. *Left:* the
-queue-side file-store quota, reserve and pressure, which `queue.go` calls,
-and per-cache admission limits with their install flags.
+hold the floor. *Done on the queue:* the plan-item-7a store
+swap replaced the file-store quota, reserve accounting, pressure and
+collector with one sweep (`internal/filestore`) that frees what no record
+keeps once retention allows. *Left:* per-cache admission limits with their
+install flags.
 
 **5. Four proposed removals.** Each is a spec promise, so each needs a yes.
 *Done:* approved under MY-69 and removed in #2645.
@@ -207,6 +209,12 @@ holdings 13. *Keep:* `myce result`, `keep_on_failure` (2,863 jobs) and 3-day
 retention. *Consumers:* the skill's results page loses its release section.
 **Recommend yes.**
 
+*Done with the plan-item-7a store swap:* `result recover`, recovered
+results, `file release plan|apply|claim`, `file holdings`, input claims and
+project file quotas are gone. Unreferenced uploads expire with the same
+3-day window; the queue keeps the previous release's claim rows readable and
+lets them drain.
+
 **13. Reservations.** *Paths:* reservation records and `myce reserve`,
 `extension check --reserve` (29 specs), beside `exclusive_device` (158 jobs)
 and drains. *Use:* 104 retained reservations, all bound to one job, created
@@ -219,7 +227,7 @@ release and check tooling sets the field instead of opening a reservation.
 *Done, except whole hosts and extension checks.* `advanced.exclusive: device`
 is the one way to ask for a card alone; `exclusive_device: true` folds into
 it, stored and sent as `exclusive_device` exactly as before. `myce reserve`
-and `/api/reservations` return `reservation_removed`. `exclusive: host` is
+and `/api/reservations` receive generic unknown-command or unknown-route errors. `exclusive: host` is
 refused by name for now: whole-host exclusivity is new admission behaviour
 and lands with the plan-item-4 placement rewrite, which owns rank order
 (MY-70). Review of a first version found a waiting
@@ -252,7 +260,7 @@ converter's `--profile` source stays for one release so projects can
 counters are 0. *Keep:* one pause/resume route that takes an optional
 revision. *Consumers:* a program on the fenced routes switches path.
 **Recommend yes.** *Done:* fenced control is removed; its routes and
-`control_generation` get 410 `fenced_control_removed` for one release.
+`control_generation` receives the generic unknown-field error.
 
 ## Checked and not duplicates
 

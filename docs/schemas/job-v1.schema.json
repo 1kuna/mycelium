@@ -120,9 +120,6 @@
         "memory_limit_gb": {
           "type": "number"
         },
-        "output_delivery": {
-          "type": "string"
-        },
         "pin": {
           "$ref": "#/$defs/Pin"
         },
@@ -6037,9 +6034,6 @@
         "min_host_memory_gb": {
           "type": "number"
         },
-        "model": {
-          "type": "string"
-        },
         "network": {
           "type": "boolean"
         },
@@ -6112,26 +6106,6 @@
           "items": {
             "type": "string"
           },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "docker": {
-          "description": "Retired with managed Docker (MY-49). Refused at submission, as are docker_network, docker_memory_gb, docker_memory_swap and docker_sidecars; run the work natively with an environment and native sidecars.",
-          "type": "boolean"
-        },
-        "docker_memory_gb": {
-          "type": "number"
-        },
-        "docker_memory_swap": {
-          "type": "number"
-        },
-        "docker_network": {
-          "type": "string"
-        },
-        "docker_sidecars": {
-          "items": true,
           "type": [
             "array",
             "null"
@@ -6626,11 +6600,6 @@
         },
         "needs": {
           "$ref": "#/$defs/ResourceNeeds",
-          "x-contract": "diagnostic"
-        },
-        "output_delivery": {
-          "description": "Removed with NAS output delivery (MY-69). Refused at submission with output_delivery_removed; fetch outputs with myce result.",
-          "type": "string",
           "x-contract": "diagnostic"
         },
         "outputs": {

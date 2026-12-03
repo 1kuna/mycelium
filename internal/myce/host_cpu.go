@@ -55,7 +55,7 @@ func normalizeResources(s *Spec) error {
 			// An authored legacy core count without a platform denotes CPU
 			// work. Keep validation of conflicting GPU fields on that path.
 			n.Platform = Platform{Required: []string{"cpu"}}
-		case n.GPU != nil || n.Model != "" || n.MinDeviceMemoryGB > 0:
+		case n.GPU != nil || n.MinDeviceMemoryGB > 0:
 			n.Platform = Platform{Any: true}
 		case n.MinCPUCores > 0 || n.MemoryGB == 0:
 			// An authored memory_gb alone can mean RAM or VRAM. Preserve the
@@ -69,9 +69,6 @@ func normalizeResources(s *Spec) error {
 		}
 		if n.GPU != nil {
 			return reject("gpu_selector_invalid", errors.New("CPU work cannot select a GPU"))
-		}
-		if n.Model != "" {
-			return reject("job_capacity_invalid", errors.New("CPU commands cannot request a GPU model"))
 		}
 		if !validMemoryValue(n.MemoryGB) {
 			return reject("job_memory_invalid", errors.New("CPU memory_gb must be finite and nonnegative"))

@@ -151,8 +151,6 @@ type Queue struct {
 	sharedFilesBlocked   bool          // Committed file-store availability for a detached reader.
 	hostHealthReports    atomic.Uint64 // Queue receipt order; never worker wall time.
 	requestBudgets       requestBudgets
-	checkinService       recentCheckinService
-	uploadService        [2]recentCheckinService // Store service per upload route: create, chunk.
 	evidencePending      map[string]bool
 	evidenceRows         []string
 	evidenceBytes        uint64
@@ -186,6 +184,7 @@ type Queue struct {
 
 	requestLatencies                requestLatencies
 	requestHealth                   requestHealth
+	rejectedRequests                rejectedRequests
 	requestHealthAt                 time.Time
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string
@@ -207,8 +206,7 @@ type Queue struct {
 
 	fileReferenceRevision      uint64
 	environmentRevision        uint64
-	fileLifecycle              sync.RWMutex // Reference publication versus collection; acquire before q.mu.
-	fileCollection             sync.Mutex   // One job-file collection pass at a time; never held by requests.
+	fileCollection             sync.Mutex // One job-file collection pass at a time; never held by requests.
 	fileRetention              time.Duration
 	fileCollectionDeferred     bool // q.mu; warn once per contiguous deferred streak.
 	files                      *FileStore
@@ -825,8 +823,6 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 // committed runs with the accepted state under the writer lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
 	target := CompletionTarget(ctx)
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	defer func() {
 		if err == nil {
 			return
@@ -959,15 +955,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	}
 
 	var out Job
-	var claimsRevision uint64
-	var nextClaims map[string]FileInputClaim
-	var settledClaims []string
 	commit := func() error {
-		// A changed claim generation must be prepared again without the writer
-		// turn. The verified blobs remain protected by fileLifecycle.
-		if len(fileRefs) > 0 && claimsRevision != q.fileInputClaimsRevision {
-			return errInputClaimsChanged
-		}
 		existing, err := q.existingSubmission(s, fingerprint)
 		if err != nil {
 			return err
@@ -1077,13 +1065,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		if err := normalizeJobClass(&s); err != nil {
 			return specRejection(err)
-		}
-		var declared uint64
-		if s.Disk != nil {
-			declared = s.Disk.OutputBytes
-		}
-		if err := q.submissionFileQuotaRefusal(s, files, declared); err != nil {
-			return err
 		}
 		modelLimits, err := q.modelLimits(s)
 		if err != nil {
@@ -1202,7 +1183,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			return err
 		}
 		q.materializePlainPieces(j)
-		q.settleFileInputClaims(nextClaims, settledClaims)
 		if s.SubmissionKey != "" {
 			if q.s.Submissions == nil {
 				q.s.Submissions = map[string]*submissionRecord{}
@@ -1222,25 +1202,10 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		})
 
 	}
-	for {
-		if len(fileRefs) > 0 {
-			unlock := requestReadLock(ctx, &q.mu)
-			claims := q.s.FileInputClaims
-			claimsRevision = q.fileInputClaimsRevision
-			unlock()
-			nextClaims, settledClaims = prepareInputClaimSettlement(claims, s.Project, fileRefs)
-		}
-		err = q.updateTransaction(ctx, commit, false, committed)
-		if err != errInputClaimsChanged {
-			break
-		}
-		if err = ctx.Err(); err != nil {
-			break
-		}
-	}
+	err = q.updateTransaction(ctx, commit, false, committed)
 	if err == nil && (q.sharedWriter == nil || ready && !q.sharedWriter.storageFault.Load()) {
-		// Submit holds the publication fence through delivery. A replay
-		// can return its committed identity during a shared-store outage.
+		// A replay can return its committed identity during a shared-store
+		// outage.
 		err = store.hydrateJob(&out)
 	}
 	return &out, err
@@ -1677,8 +1642,6 @@ func completionStateAllowsVerification(j *Job, r Result, quotaFailure bool) bool
 func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPublicationTimings) error {
 	started := q.clock.Now()
 	timings := PublicationTimings{Worker: worker}
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	// Retain validated admission evidence durably before unlocking for bulk
 	// diagnostic verification. Maintenance during that I/O must see the wait.
 	if launchCapacityRefusal(r) && !r.ReleaseOnly {

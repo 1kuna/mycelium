@@ -168,15 +168,16 @@ func TestQueuePersistenceStartupMatchesDocument(t *testing.T) {
 
 func TestQueuePersistenceRetiredDockerJob(t *testing.T) {
 	q, clock := fixture(t)
-	// An actual pre-retirement job row, not a new submission: validation must
-	// refuse new Docker work without making historical records unreadable.
+	// An actual pre-retirement job row, not a new submission: removed wire
+	// values are ignored by the persisted-state decoder.
 	const record = `{"id":"docker-history","state":"succeeded","attempt":1,
 		"queued":"2026-10-08T11:59:00Z","finished_at":"2026-10-08T12:00:00Z",
 		"docker_cause":{"operation":"inspect","class":"not_found"},
 		"spec":{"name":"historical container","project":"test","priority":"experiment",
 		"run":{"command":["registry.invalid/image@sha256:old"],"docker":true,
 		"docker_network":"private","docker_memory_gb":2,"docker_memory_swap":0,
-		"docker_sidecars":[{"name":"server","image":"registry.invalid/server:old"}]}}}`
+		"docker_sidecars":[{"name":"server","image":"registry.invalid/server:old"}]},
+		"output_delivery":"async_nas","needs":{"model":"old-model"}}}`
 	if _, err := q.db.Exec("INSERT INTO queue_state(key,data) VALUES(?,?)", "jobs/docker-history", []byte(record)); err != nil {
 		t.Fatal(err)
 	}
@@ -406,4 +407,10 @@ func BenchmarkQueuePersistenceSplitDiagnostic(b *testing.B) {
 			b.Fatalf("split: %d fields, %v", len(fields), err)
 		}
 	}
+}
+
+func (c FileInputClaim) equal(other FileInputClaim) bool {
+	return c.ID == other.ID && c.Project == other.Project && c.Class == other.Class && c.File == other.File &&
+		c.At.Equal(other.At) && c.Allocated == other.Allocated && c.Released == other.Released &&
+		c.LastIssuedAt.Equal(other.LastIssuedAt) && c.SettledAt.Equal(other.SettledAt)
 }

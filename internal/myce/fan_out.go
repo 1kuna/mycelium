@@ -171,6 +171,7 @@ func (q *Queue) materializePlainPieces(parent *Job) {
 		child.Spec.SubmissionKey = ""
 		child.Spec.AuthoringOrigin = OriginFanOutChild
 		child.FanOut = nil
+		child.Completion = nil
 		child.Spec.Run.Command = append(slices.Clone(parent.Spec.Run.Command), piece.Args...)
 		child.Spec.Files = plainPieceFiles(parent.Spec.Files, piece.Key)
 		child.Batch = &BatchWork{Parent: parent.ID, Pieces: []FanOutPiece{piece}, Concurrency: 1}
@@ -265,6 +266,7 @@ func (q *Queue) assignFanOut(selected *Job, m *Machine) *Job {
 	copy.Spec.SubmissionKey = ""
 	copy.Spec.AuthoringOrigin = OriginFanOutChild
 	copy.FanOut = nil
+	copy.Completion = nil
 	copy.Spec.Outputs = map[string]string{}
 	for name, prefix := range parent.Spec.Outputs {
 		copy.Spec.Outputs[name] = prefix

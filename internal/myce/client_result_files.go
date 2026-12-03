@@ -33,14 +33,14 @@ func NewResultError(code string, err error, token string) *ResultError {
 }
 
 // FetchJobResultWithRetry retries transient failures during verified retrieval.
-func (c Client) FetchJobResultWithRetry(ctx context.Context, id, out string, attempt int, recovered string, notice func(id, state string), retry func(error, time.Duration)) error {
+func (c Client) FetchJobResultWithRetry(ctx context.Context, id, out string, attempt int, retry func(error, time.Duration)) error {
 	return c.RetryTransient(ctx, func(ctx context.Context, one Client) error {
-		return one.FetchJobResult(ctx, id, out, attempt, recovered, notice)
+		return one.FetchJobResult(ctx, id, out, attempt)
 	}, retry)
 }
 
 // FetchJobResult verifies and retrieves the selected result set.
-func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int, recovered string, notice func(id, state string)) error {
+func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int) error {
 	failure := func(err error) error {
 		code := "result_download_failed"
 		var api *HTTPError
@@ -59,20 +59,11 @@ func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int,
 	if err != nil {
 		return failure(err)
 	}
-	if j.FilesExpired && recovered == "" {
+	if j.FilesExpired {
 		return NewResultError("result_expired", errors.New("retained result files expired"), c.Token)
 	}
 	refs := j.OutputRefs
-	if recovered != "" {
-		r, e := c.GetRecoveredResult(ctx, j.ID, recovered)
-		if e != nil {
-			return failure(e)
-		}
-		refs = r.Files
-		if notice != nil {
-			notice(r.ResultID, j.State)
-		}
-	} else if attempt != 0 {
+	if attempt != 0 {
 		refs, err = DiagnosticFiles(j, attempt)
 		if err != nil {
 			return failure(err)
@@ -110,9 +101,7 @@ func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int,
 				return &ResultError{Code: "result_invalid", Err: errors.New("result parent must be a directory")}
 			}
 		}
-		if recovered != "" {
-			err = c.DownloadRecoveredResult(ctx, j.ID, recovered, name, dest)
-		} else if attempt != 0 {
+		if attempt != 0 {
 			err = c.DownloadDiagnostic(ctx, j.ID, attempt, name, dest)
 		} else {
 			err = c.DownloadFileAtomically(ctx, refs[name], dest)

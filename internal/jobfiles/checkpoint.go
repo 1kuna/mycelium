@@ -17,7 +17,12 @@ const (
 	CheckpointProtocol = "checkpoint-local-files-v1"
 	GenerationMarker   = "generation.json"
 	GenerationAck      = ".myce-accepted.json"
-	maxMarkerBytes     = 1 << 20
+	// GenerationSending holds the exact marker of the generation the worker
+	// is publishing. The helper keeps that generation's folder, and the
+	// marker is sent from here because the helper may write newer markers
+	// to generation.json meanwhile.
+	GenerationSending = ".myce-sending.json"
+	maxMarkerBytes    = 1 << 20
 )
 
 type Generation struct {
@@ -65,6 +70,41 @@ func DecodeMarker(data []byte) (Marker, error) {
 	}
 	saved.Files[GenerationMarker] = refForBytes(data)
 	return marker, nil
+}
+
+// SendingMarker picks the newest generation to publish. It withdraws the
+// previous pick first, so the helper retires nothing while the worker picks,
+// then records the marker's exact bytes in GenerationSending.
+func SendingMarker(dir string) (Marker, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Marker{}, err
+	}
+	defer root.Close()
+	if err := root.Remove(GenerationSending); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Marker{}, err
+	}
+	file, err := OpenRegular(root, GenerationMarker)
+	if err != nil {
+		return Marker{}, err
+	}
+	data, err := readMarker(file)
+	if err != nil {
+		return Marker{}, err
+	}
+	marker, err := DecodeMarker(data)
+	if err != nil {
+		return Marker{}, err
+	}
+	return marker, replaceRecord(root, GenerationSending, data, false)
+}
+
+// SentName is the local file a published generation's file is read from.
+func SentName(name string) string {
+	if name == GenerationMarker {
+		return GenerationSending
+	}
+	return name
 }
 
 func ReadMarker(dir string) (Marker, error) {
@@ -285,7 +325,7 @@ func SendGeneration(ctx context.Context, dir string, generation Generation, send
 	defer root.Close()
 	for _, name := range slices.Sorted(maps.Keys(generation.Files)) {
 		ref := generation.Files[name]
-		f, err := OpenRegular(root, name)
+		f, err := OpenRegular(root, SentName(name))
 		if err != nil {
 			return err
 		}

@@ -163,8 +163,9 @@ has the rest. Checkpoints hold job progress only, not results or caches.
 
 Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
 
-The queue sends completion to the receiver your project registered with
-`myce notify set` ([T3 webhook binding](t3-binding.md)). [Waiting](references/waiting.md#wait)
+The queue sends one completion event per submitted job, after its pieces
+settle, to the receiver your project registered with `myce notify set`
+([T3 webhook binding](t3-binding.md)). [Waiting](references/waiting.md#wait)
 covers interactive use and stalled calls.
 
 ## 5. Status and holds
@@ -206,7 +207,7 @@ myce result JOB_ID --out DIR
 
 It downloads accepted output and verifies each file. Fetch within 72 hours
 (the default retention), then check the content against your task. [Results](references/results.md)
-covers failed-attempt files, large outputs and asynchronous NAS copies.
+covers failed-attempt files and large outputs.
 
 ## Control
 
@@ -225,13 +226,10 @@ resize.
 
 - Classes and preemption:
   [waiting](references/waiting.md#classes-and-preemption).
-- Removed (MY-69): production leases, the `/v1` model endpoint and model
-  catalog (`needs.model`), `output_delivery: async_nas` and scoped project
-  credentials. A call or spec that names one is refused with
-  `production_lease_removed`, `model_endpoint_removed`,
-  `output_delivery_removed` or `scoped_credential_removed`. Submit later stages
-  with `after:`, run model servers as sidecars, fetch outputs with
-  `myce result`, and use the fleet credential.
+- Removed features are ordinary unknown routes, fields, commands or flags and
+  receive the generic error for that input. Submit later stages with `after:`,
+  run model servers as sidecars, fetch outputs with `myce result`, and use the
+  fleet credential.
 - Card sharing and extension checks:
   [execution](references/execution.md).
 - Machines: `myce invite` prints one line to enroll a new machine; paste it on that machine.

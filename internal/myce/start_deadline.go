@@ -437,7 +437,7 @@ func (q *Queue) startPlacementPolicyRejection(j *Job) string {
 	case !cpuFits(j, m):
 		return "cpu_fit"
 	}
-	if j.StartedAt == nil && j.Spec.Needs.Model == "" {
+	if j.StartedAt == nil {
 		root := storageRootBlock(j, m)
 		if root.Reason == mountProbePending {
 			return startStorageProbePending

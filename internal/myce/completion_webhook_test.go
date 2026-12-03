@@ -40,6 +40,12 @@ func (f *fakeReceiver) last() map[string]any {
 	return f.events[len(f.events)-1]
 }
 
+func (f *fakeReceiver) received() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.events)
+}
+
 func httpCode(err error) string {
 	var api *HTTPError
 	if errors.As(err, &api) {
@@ -172,6 +178,109 @@ func notifiedJob(t *testing.T, q *Queue, s Spec) *Job {
 		t.Fatal(err)
 	}
 	return j
+}
+
+func TestNotifyOncePerSubmittedJob(t *testing.T) {
+	for _, mode := range []string{"plain", "retried", "pieces", "cancelled pieces"} {
+		t.Run(mode, func(t *testing.T) {
+			q, receiver, _ := notifyFixture(t)
+			q.mu.Lock()
+			q.buildCompletionIndex()
+			q.mu.Unlock()
+			canaries := len(receiver.received())
+			drain := func() {
+				q.mu.RLock()
+				ids := make([]string, 0, len(q.completionPending))
+				for id := range q.completionPending {
+					ids = append(ids, id)
+				}
+				q.mu.RUnlock()
+				for _, id := range ids {
+					if err := q.deliverCompletionWebhook(t.Context(), id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			s := spec("experiment")
+			switch mode {
+			case "retried":
+				s = spec("production")
+			case "pieces", "cancelled pieces":
+				s.FanOut = &FanOut{}
+				for i := range 10 {
+					s.FanOut.Pieces = append(s.FanOut.Pieces, FanOutPiece{Key: fmt.Sprintf("piece-%02d", i)})
+				}
+			}
+			submitted := notifiedJob(t, q, s)
+			drain()
+			worker := machine("one", "fake")
+			start := func() *Job {
+				t.Helper()
+				running := check(t, q, worker, nil).Job
+				if running == nil {
+					t.Fatal("expected an assignment")
+				}
+				if err := q.Started(result(running, false)); err != nil {
+					t.Fatal(err)
+				}
+				return running
+			}
+			wantStatus := "succeeded"
+			switch mode {
+			case "plain":
+				finish(t, q, start(), true)
+			case "retried":
+				finishInterrupted(t, q, start())
+				drain()
+				retry := start()
+				if retry.ID != submitted.ID || retry.Attempt != 2 {
+					t.Fatalf("expected a second attempt of the same job, got %s attempt %d", retry.ID, retry.Attempt)
+				}
+				finish(t, q, retry, true)
+			case "pieces":
+				for i := range s.FanOut.Pieces {
+					child := start()
+					if child.Batch == nil || child.Batch.Parent != submitted.ID {
+						t.Fatal("expected a piece of the submitted job")
+					}
+					if child.NotifyTarget() != "" {
+						t.Errorf("piece %d inherited the parent receiver", i+1)
+					}
+					finish(t, q, child, true)
+					if i < len(s.FanOut.Pieces)-1 {
+						drain()
+					}
+				}
+			case "cancelled pieces":
+				child := start()
+				// Model a binding inherited by a piece persisted by an older queue.
+				if err := q.update(func() error {
+					q.touchJob(child.ID).Completion = &CompletionState{WebhookTarget: "orch"}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				cancelAck(t, q, submitted.ID)
+				if terminal(job(t, q, child.ID).State) {
+					t.Fatal("expected a piece still stopping")
+				}
+				drain()
+				finishInterrupted(t, q, child)
+				wantStatus = "cancelled"
+			}
+			early := len(receiver.received()) - canaries
+			drain()
+			drain() // A successful POST stays delivered.
+			events := receiver.received()[canaries:]
+			t.Logf("completion POSTs: %d before the final attempt or piece settled, %d total", early, len(events))
+			if early != 0 || len(events) != 1 {
+				t.Fatal("expected one completion POST after the final attempt or piece")
+			}
+			if event := events[0]; event["job_id"] != submitted.ID || event["status"] != wantStatus || event["delivery_id"] != "job-completion/"+submitted.ID {
+				t.Fatal("wrong terminal event", event)
+			}
+		})
+	}
 }
 
 // Outcomes are fenced on the receiver registration, and a superseded job's

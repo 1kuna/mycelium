@@ -7,7 +7,10 @@ A field your queue doesn't return is unknown, not false.
 
 Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
 
-The queue sends the event to the [bound orchestrator thread](../t3-binding.md).
+The [bound orchestrator thread](../t3-binding.md) gets one completion wake
+per submitted job. For a job with pieces, only the parent wakes the thread
+after its pieces settle. Individual pieces and intermediate attempts never
+wake the thread.
 A `notify_retrying` or `notify_failed` finding means the receiver isn't
 taking deliveries; its action says how to re-register it.
 For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs. Python uses `client.wait(id)`
@@ -82,8 +85,7 @@ still checkpoint and requeue it (MY-39).
 ## Later production stages
 
 Submit later stages with `after:` up front: drains and upgrades keep a host
-able to start them. Production leases were removed; `myce fleet lease` returns
-`production_lease_removed`.
+able to start them. Removed commands receive the generic unknown-command error.
 
 ## A machine to itself
 
@@ -91,7 +93,7 @@ For isolated validation of one card, submit the job with
 `advanced: {exclusive: device}` and a device pin, not a pause or higher
 class: it starts on a card nobody else holds, and nothing joins it. For a
 check that needs a whole host, use `myce extension check --reserve`.
-`myce reserve` was removed and returns `reservation_removed`.
+`myce reserve` is an unknown command.
 
 `myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
 jobs with unjustified machine names, and measured non-production GPU busy share.

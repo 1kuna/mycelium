@@ -158,9 +158,6 @@ func ValidateEntry(e Entry) error {
 	if e.MemoryClass != "" && e.MemoryClass != "per_item" {
 		return errors.New("memory_class must be per_item or omitted")
 	}
-	if s.Run.AsksForDocker() {
-		return myce.ErrDockerRetired
-	}
 	if s.Run.Workdir != "" {
 		return errors.New("source entries use an isolated attempt directory and native commands")
 	}
@@ -299,7 +296,7 @@ func SelectEntry(a Adapter, name string, platform ...string) (SelectedEntry, []b
 		p.Needs = myce.ResourceNeeds{}
 		p.Environment = myce.Environment{}
 		p.Check = nil
-	} else if n := &p.Needs; reflect.ValueOf(n.Platform).IsZero() && n.GPU == nil && n.Model == "" && n.MinDeviceMemoryGB == 0 {
+	} else if n := &p.Needs; reflect.ValueOf(n.Platform).IsZero() && n.GPU == nil && n.MinDeviceMemoryGB == 0 {
 		n.Platform = DefaultNeeds().Platform
 	}
 	if err := lowerAdapterPieces(&p, e.Pieces); err != nil {

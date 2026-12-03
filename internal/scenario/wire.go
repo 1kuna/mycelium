@@ -123,7 +123,6 @@ type Advanced struct {
 	Isolation        string     `json:"isolation,omitempty"`
 	ExclusiveDevice  bool       `json:"exclusive_device,omitempty"`
 	Disk             *DiskNeeds `json:"disk,omitempty"`
-	OutputDelivery   string     `json:"output_delivery,omitempty"`
 	Resumable        bool       `json:"resumable,omitempty"`
 	CheckpointPolicy string     `json:"checkpoint,omitempty"`
 }
@@ -172,6 +171,9 @@ type Job struct {
 		Machine          string `json:"machine"`
 		ReleaseConfirmed bool   `json:"release_confirmed"`
 	} `json:"copies"`
+	Spec struct {
+		Files FileManifest `json:"files"`
+	} `json:"spec"`
 	ResumeFiles  *FileCheckpoint `json:"resume_files"`
 	OutputRefs   FileManifest    `json:"output_refs"`
 	FilesExpired bool            `json:"files_expired"`

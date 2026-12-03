@@ -68,38 +68,22 @@ A failed attempt publishes these as `kept/NAME` in its diagnostics; fetch them
 with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
 `format` is optional: `pytest-junit` or `vitest-junit`.
 
-### Recover outputs a failed attempt left behind
-
-`myce result recover JOB_ID --files-from DIR --key KEY --by WHO --source TEXT
---reason TEXT` attaches retained files as a separate recovered result without
-rerunning anything. The job's failure stays recorded, and recovered results
-never satisfy `after:` or `wait`.
-
 ## Outputs come back through the queue
 
 Fetch outputs with `myce result` (or `--out DIR`). NAS output delivery was
-removed (MY-69): a spec with `output_delivery` is refused with
-`output_delivery_removed`, and the queue ignores `--output-delivery-root`.
+removed (MY-69). An `output_delivery` field or `--output-delivery-root` flag
+receives the generic unknown-input error.
 
-## See and release project file holdings
+## How long files stay
 
 Finished jobs' files are kept for 72 hours by default (queue
-`--file-retention`; `0` keeps them until released; a project's
-`file_retention` policy can shorten it), then return `result_expired`.
-
-```sh
-myce file holdings --project PROJECT
-myce file release plan --project PROJECT JOB_ID... > plan.json   # read-only
-myce file release apply --accept-expiry plan.json                  # irreversible
-myce file release claim --project PROJECT --accept-expiry CLAIM_ID # abandoned upload
-```
-
-Holdings list each file once with its holders. The plan reports anything that
-blocks release (`custody_blockers`): live jobs, pending delivery, or downstream
-stages still using the file. `--include-checkpoints` adds finished jobs' saved
-checkpoints. A stale plan returns `file_release_stale`; make a new one. A
-`file_store_capacity` refusal names the limit and the bytes held by finished
-jobs.
+`--file-retention`; `0` keeps every file; a project's `file_retention` policy
+can shorten it), then return `result_expired`. An upload nothing references,
+such as an input whose submission never happened, goes once the same window
+has passed since it was uploaded. A live job keeps its inputs however long it
+waits. The queue store refuses a new upload with HTTP 507
+`file_store_capacity` when it would pass `--file-store-bytes` or leave the
+queue's disk below its floor (about 40 GiB free).
 
 Each machine runs one disk sweep. It collects worker scratch for a released,
 superseded or succeeded attempt promptly once it has no local custody or
@@ -169,8 +153,11 @@ save only after the queue verifies its durable copy. A later attempt can
 restore from the verified NAS copy, including when the generation bypassed
 the queue store. `due()` uses the measured save time and the host's
 measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
-the interval. A planned stop uploads the final save after the command exits;
-a sudden loss resumes from the newest accepted save. `save(value)` and
+the interval. A save never waits for the previous one's upload. The worker
+publishes the newest save, and the folder keeps only the newest save, the
+newest accepted one and the one being uploaded, so a slow or unreachable
+queue doesn't fill the disk. A planned stop uploads the final save after the
+command exits; a sudden loss resumes from the newest accepted save. `save(value)` and
 `load()` handle JSON; `format="torch"` handles PyTorch state that resumes on
 another platform.
 
