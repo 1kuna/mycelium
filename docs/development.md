@@ -65,6 +65,11 @@ supplies its own adapter and runs the same JSON scenarios.
   through preemption and release.
 - The worker journey runs a real command in `myce dev`. A peer reads the
   final save and publishes verified output after the former attempt releases.
+- `TestScenarioWorker*` in `internal/myce` run real workers and commands on
+  two dev machines: every planned stop cause moving a saving job, owner
+  return (CPU back within a second, at most one save interval lost), sleep,
+  a refused launch that reports and releases, a foreground restart that keeps
+  custody, and an attempt end that leaves no process behind.
 
 Before removing subsystem tests, deliberately break the covered behavior and
 check that its scenario fails.
