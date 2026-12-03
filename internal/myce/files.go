@@ -59,10 +59,12 @@ type FileStore struct {
 	diskProbe         func(string) (DiskReading, error)
 	// The bytes in blobs/. A walk counts them when the store opens and each
 	// sweep's walk corrects the count; placements add to it in between.
-	// counted closes after the first walk that succeeds.
+	// counted closes after the first walk that succeeds; recounting keeps
+	// walks from overlapping.
 	stored      atomic.Uint64
 	counted     chan struct{}
 	countedOnce sync.Once
+	recounting  sync.Mutex
 	// When the next sweep may walk the store; sweepFileStore owns both.
 	sweepAt   time.Time
 	sweepCost time.Duration
@@ -141,6 +143,8 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64) (*Fil
 // while it walked. A placement the walk also saw stays counted twice until
 // the next walk, which errs toward refusing.
 func (s *FileStore) recount(walk func() (uint64, error)) error {
+	s.recounting.Lock()
+	defer s.recounting.Unlock()
 	before := s.stored.Load()
 	walked, err := walk()
 	if err != nil {
