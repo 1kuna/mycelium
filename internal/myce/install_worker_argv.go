@@ -10,9 +10,12 @@ import (
 	"strings"
 )
 
-// A reinstall regenerates the base unit from saved config. Compare with the
-// incumbent config, so changes requested by this install can still be applied.
-func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
+var retiredWorkerUnitFlags = []string{"host-memory-budget-gb", "host-memory-budget-measured", "memory-ceiling-slack-gb", "require-memory-ceilings", "model-listen", "model-advertise"}
+
+// migrateWorkerUnitArgv imports settings that remain part of the worker
+// configuration and drops settings removed by MY-63 or MY-69. The incumbent
+// unit is the only source available when an older saved config omitted them.
+func migrateWorkerUnitArgv(c ServiceConfig, unit []byte) (ServiceConfig, error) {
 	var argv []string
 	directive := "ExecStart"
 	if c.Detection.OS == "darwin" {
@@ -21,8 +24,8 @@ func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
 	} else {
 		argv = systemdWorkerArguments(unit)
 	}
-	refuse := func(names ...string) error {
-		return errors.New("worker_unit_argv: reinstall would discard or cannot verify " + strings.Join(names, ", ") +
+	refuse := func(names ...string) (ServiceConfig, error) {
+		return c, errors.New("worker_unit_argv: reinstall would discard or cannot verify " + strings.Join(names, ", ") +
 			"; preserve the incumbent unit and reconcile its settings with the saved config before reinstalling")
 	}
 	if len(argv) < 2 || argv[0] != c.Binary {
@@ -38,14 +41,13 @@ func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
 		}
 		args = wrapper.Args()
 		if len(args) == 0 {
-			return nil // The wrapper gets its argv entirely from saved config.
+			return c, nil
 		}
 	}
 	if args[0] != "join" {
 		return refuse(directive)
 	}
 
-	saved := c.ServiceFlagValues()
 	f := flag.NewFlagSet("join", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	var actual ServiceConfig
@@ -64,6 +66,16 @@ func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
 	f.Bool("shared-queue-proof", false, "")
 	// Old units can still pass this now-ignored option.
 	f.Bool("onboarding-benchmark", false, "")
+	for _, name := range retiredWorkerUnitFlags {
+		if f.Lookup(name) == nil {
+			if name == "require-memory-ceilings" || name == "host-memory-budget-measured" {
+				f.Bool(name, false, "")
+			} else {
+				f.String(name, "", "")
+			}
+		}
+	}
+	saved := c.ServiceFlagValues()
 	saved["service-config"] = c.Config
 	saved["job-file-root"] = c.NAS
 	saved["native-read-root"] = (*NativeRootPaths)(&c.NativeReadRoots).String()
@@ -71,6 +83,40 @@ func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
 	if f.Parse(args[1:]) != nil || f.NArg() != 0 || slices.Contains(args[1:], "--") {
 		return refuse(directive)
 	}
+
+	visited := map[string]bool{}
+	f.Visit(func(v *flag.Flag) { visited[v.Name] = true })
+	for name := range visited {
+		switch name {
+		case "reserve-cpu-cores":
+			c.CPUReserveCores = actual.CPUReserveCores
+		case "cpu-budget-cores":
+			c.CPUBudgetCores = actual.CPUBudgetCores
+		case "reserve-memory-gb":
+			c.Detection.ReserveGB = actual.Detection.ReserveGB
+		case "daily-use":
+			c.DailyUse = actual.DailyUse
+		case "laptop":
+			c.Laptop = actual.Laptop
+		case "desktop":
+			c.Desktop = actual.Desktop
+		case "host-memory-budget-gb", "host-memory-budget-measured":
+			c.HostMemoryBudgetGB, c.HostMemoryBudgetMeasured = 0, false
+		case "memory-ceiling-slack-gb":
+			c.MemoryCeilingSlackGB = 0
+		case "require-memory-ceilings":
+			c.RequireMemoryCeilings = false
+		}
+	}
+
+	// Retired settings are deliberately absent from the generated config. The
+	// model endpoint was removed by MY-69, and fixed host ceilings were replaced
+	// by measured free-memory admission by MY-63.
+	saved = c.ServiceFlagValues()
+	saved["service-config"] = c.Config
+	saved["job-file-root"] = c.NAS
+	saved["native-read-root"] = (*NativeRootPaths)(&c.NativeReadRoots).String()
+	saved["native-exec-root"] = (*NativeRootPaths)(&c.NativeExecuteRoots).String()
 	var differing []string
 	f.Visit(func(v *flag.Flag) {
 		switch v.Name {
@@ -84,6 +130,10 @@ func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
 			if json.Unmarshal([]byte(*deviceSettings), &devices) == nil && slices.Equal(devices, c.MachineDevices) {
 				return
 			}
+		case "host-memory-budget-gb", "host-memory-budget-measured", "memory-ceiling-slack-gb", "require-memory-ceilings", "model-listen", "model-advertise":
+			return
+		case "reserve-cpu-cores", "cpu-budget-cores", "reserve-memory-gb", "daily-use", "laptop", "desktop":
+			return
 		default:
 			if expected, ok := saved[v.Name]; ok && v.Value.String() == expected {
 				return
@@ -94,7 +144,39 @@ func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
 	if len(differing) > 0 {
 		return refuse(differing...)
 	}
-	return nil
+	return c, nil
+}
+
+// A reinstall regenerates the base unit from saved config. Compare with the
+// incumbent config, so changes requested by this install can still be applied.
+func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
+	_, err := migrateWorkerUnitArgv(c, unit)
+	return err
+}
+
+func mergeLegacyWorkerSettings(c, installed, legacy ServiceConfig) ServiceConfig {
+	if c.CPUReserveCores == installed.CPUReserveCores {
+		c.CPUReserveCores = legacy.CPUReserveCores
+	}
+	if c.CPUBudgetCores == installed.CPUBudgetCores {
+		c.CPUBudgetCores = legacy.CPUBudgetCores
+	}
+	if c.Detection.ReserveGB == installed.Detection.ReserveGB {
+		c.Detection.ReserveGB = legacy.Detection.ReserveGB
+	}
+	if c.DailyUse == installed.DailyUse {
+		c.DailyUse = legacy.DailyUse
+	}
+	if c.Laptop == installed.Laptop {
+		c.Laptop = legacy.Laptop
+	}
+	if c.Desktop == installed.Desktop {
+		c.Desktop = legacy.Desktop
+	}
+	c.HostMemoryBudgetGB, c.HostMemoryBudgetMeasured = 0, false
+	c.MemoryCeilingSlackGB = 0
+	c.RequireMemoryCeilings = false
+	return c
 }
 
 func systemdWorkerArguments(unit []byte) []string {

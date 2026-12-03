@@ -576,7 +576,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			publicationStarted = w.Clock.Now()
 			var err error
 			resultReady := p == nil && s.state.Result != nil
-			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "")
+			move := resultReady && attemptResultMoves(d, s.state.Result)
 			finalFileGeneration := activeJob.Spec.localFiles() && !d.UserCancel
 			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
 			var resultAcknowledged, discarded bool
@@ -747,6 +747,10 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		}
 		wait()
 	}
+}
+
+func attemptResultMoves(d AttemptDirective, result *Result) bool {
+	return result != nil && !d.UserCancel && (d.MoveReason != "" || result.ownerStopReason() != "")
 }
 
 func (w Worker) ackAttemptRelease(ctx context.Context, r Result) error {
