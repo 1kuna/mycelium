@@ -1,10 +1,14 @@
 # Mycelium for the macOS menu bar
 
-A small menu-bar app that shows, at a glance, what your Mac is doing for your
-fleet, and lets you take it back with one click. It's phase 5 of the
-[seamless-membership design](../../docs/design-seamless-membership.md) (MY-65).
+A switch for lending your own Mac to your fleet, and one number for how much
+of it the fleet is using (#2682, MY-72). It's off after every restart. On
+lends the Mac fully: your own use of it doesn't pause or move the work. Off is
+the only thing that takes the work away.
 
-![Lending, with one job running](screenshots/1-lending.png)
+| On | Off |
+| --- | --- |
+| ![On, light](screenshots/on-light.png) | ![Off, light](screenshots/off-light.png) |
+| ![On, dark](screenshots/on-dark.png) | ![Off, dark](screenshots/off-dark.png) |
 
 ## Build and install
 
@@ -16,73 +20,74 @@ make install
 ```
 
 `make install` builds `Mycelium.app`, copies it to `~/Applications` and opens
-it. `make` alone only builds `build/Mycelium.app`, and `make test` runs the unit
+it. `make` alone only builds `build/Mycelium.app`, and `make test` runs the
 tests. The app gets a local ad-hoc signature, which is enough to run it on the
 Mac that built it. It isn't Developer ID signed or notarised yet.
 
-The app opens at login by default (through `SMAppService`); untick **Open at
-Login** in its menu to stop that. It has no Dock icon.
+The app opens at login (through `SMAppService`); the worker doesn't. Install
+the worker on a personal Mac with `--personal`, so it never starts at login and
+only the switch starts it:
+
+```sh
+myce install worker --personal
+```
 
 ## What it shows
 
-| Icon | State | Meaning |
-| --- | --- | --- |
-| Connected nodes, with a count | **Lending** | You're away and the Mac takes work. The number is how many jobs run here. |
-| Person | **Yours** | You're using the Mac, so nothing new starts. |
-| Snowflake, with a count | **Yours · frozen** | Jobs are paused in place until you step away (phase 1a). |
-| Moon | **Not now** | You switched lending off. Running jobs finish; nothing new starts. |
-| Plug, thermometer or chip | **On battery / Cooling down / Busy** | The Mac is holding back by itself until it's plugged in, cool or has memory to spare. |
-| Pause | **Paused** | Someone paused this Mac from the fleet. The menu leaves that alone. |
-| Crossed-out globe | **Offline** | The fleet doesn't answer, or this Mac's worker isn't running. |
-| Dashed circle | **Not joined** | This Mac isn't in a fleet yet. **Join This Mac…** adds it. |
+- **Menu bar:** a small ring. Off is an empty ring. On fills the ring to the
+  share lent and puts the number beside it. A dot in the middle means it's
+  switching.
+- **The control:** Off and On; a laptop also shows **Lid closed**, which is
+  disabled for now (see below).
+- **On:** the share of this Mac that's working for the fleet, in one big
+  number, and the last hour of it. Under that, CPU cores, GPU and memory, then
+  the jobs running here, with their project and how long they've run.
+- **Status page** opens the fleet's web status page; **Quit** quits the app
+  and leaves the worker as it is.
 
-The menu adds one plain sentence about the state, the jobs on this Mac (name,
-project and how long they've run), the **lending switch**, **Join This Mac…**
-when it isn't joined, and **Open Status Page** (the fleet's web status page).
-
-| | | |
-| --- | --- | --- |
-| ![Not now](screenshots/2-not-now.png) | ![Yours](screenshots/3-yours.png) | ![Yours, two frozen jobs](screenshots/3b-yours-frozen-phase1a-preview.png) |
-| ![Paused from the fleet](screenshots/4-paused-by-fleet.png) | ![On battery](screenshots/5-on-battery.png) | ![Not joined](screenshots/6-not-joined.png) |
-| ![Join This Mac](screenshots/7-join-window.png) | ![Offline](screenshots/8-offline.png) | |
+The share is the busiest of CPU, GPU and memory, since that's what you give
+up. The history lives only in the running app.
 
 ## How it works
 
-The app talks to Mycelium only through the installed `myce` command, the same
-way you would. It never reads Mycelium's config files, tokens or database, and
-it never shows a credential.
+- **State.** launchd is the truth. Every few seconds the app reads
+  `launchctl list`: the worker's launch agent (`local.mycelium.worker`) is
+  either running or not, and that's what the control shows. After a restart a
+  personal worker isn't running, so the Mac is Off.
+- **On** runs `launchctl kickstart gui/UID/local.mycelium.worker`. The worker
+  joins and takes work at its next check-in.
+- **Off** runs `myce leave --now`: resumable work saves and moves to another
+  machine, the rest is requeued, and the worker exits. A personal launch agent
+  restarts only after a crash, so it stays down.
+- **Usage** comes from OS counters for the worker, the per-attempt custodians
+  launchd runs for it (`local.mycelium.attempt.*`) and all their descendants:
+  CPU time and memory footprint from libproc, and GPU time from each Metal
+  client's `accumulatedGPUTime` in the IORegistry. None of it needs admin
+  rights.
+- **Jobs** come from `myce status --json`, filtered to this Mac's host. It's
+  read only while lending or while the popover is open.
 
-- **Reading.** Every 5 seconds (every 2 while the menu is open) it runs
-  `myce status --json` and `myce host status HOST`. The status JSON's `local`
-  field names this Mac's installed worker host and the queue address whose root
-  serves the status page.
-- **Not now** runs `myce host drain HOST --reason "owner chose Not now in the
-  menu bar"`. **Lend again** runs `myce host resume HOST`, and only when that
-  reason is the current one, so the menu never lifts a drain or disable someone
-  else set.
-- **Join This Mac…** takes the one line `myce invite` prints on a fleet machine.
-  It runs only a line of exactly that shape whose script enrolls a worker. The
-  line goes to the shell's standard input and is never shown, logged or saved.
-- The state model lives in `Sources/MyceliumMenuCore` and has unit tests built
-  from real `myce dev` output. Phase 1a's `frozen: owner active` wording is
-  already mapped to **Yours · frozen**.
+The app talks to Mycelium only through `myce` and launchd. It never reads
+Mycelium's config files, tokens or database. `myce` is found through
+`MYCE_BIN`, then `PATH`, then `~/.local/bin`, `/opt/homebrew/bin` and
+`/usr/local/bin`.
 
-`myce` is found through `MYCE_BIN`, then `PATH`, then `~/.local/bin`,
-`/opt/homebrew/bin` and `/usr/local/bin`. The host comes from
-`MYCE_MENUBAR_HOST` (or `defaults write local.mycelium.menubar host NAME`),
-then from the installed worker, then from this Mac's host name.
+## Lid closed: not available yet
 
-## Try it with `myce dev`
+The design's middle choice lends only while the lid is closed and the Mac is
+on power. A Mac without an external display sleeps when its lid closes, and no
+supported API prevents that: the macOS SDK documents
+`kIOPMAssertionTypePreventSystemSleep` as deprecated and "not supported in any
+OS X releases", and the supported `kIOPMAssertPreventUserIdleSystemSleep` still
+allows sleep on lid close. The choice is shown disabled, with a `TODO(#2682)`
+on `LendMode.lidClosed`, until a supported way exists.
 
-With `myce dev`, fake workers run on a host named `dev-host`:
+## Tests and screenshots
+
+`swift test` covers the state the control shows, `launchctl list` parsing,
+`myce status` filtering, the usage arithmetic on real processes, and renders
+the popover through AppKit in light and dark. To refresh the screenshots:
 
 ```sh
-myce dev -- sh -c 'myce run --detach -- sleep 600; MYCE_MENUBAR_HOST=dev-host apps/macos-menubar/build/Mycelium.app/Contents/MacOS/Mycelium'
+MYCE_SCREENSHOTS=screenshots swift test --filter PopoverSnapshotTests
 ```
-
-`myce dev` workers are dedicated machines without owner signals, so **Yours**
-and **On battery** can't come from them. Those screenshots replay real
-`myce dev` JSON with only the worker's reason changed to the wording the worker
-uses (`waiting for owner idle recovery`, `frozen: owner active`, `on battery`).
-All the others were taken against a live `myce dev` session. Not now and Lend
-again were clicked in the app.

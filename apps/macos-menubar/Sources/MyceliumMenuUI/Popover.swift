@@ -1,0 +1,356 @@
+import AppKit
+import MyceliumMenuCore
+import SwiftUI
+
+/// Everything the popover shows, as a plain value.
+public struct PopoverState: Equatable, Sendable {
+    public var phase: Phase
+    public var laptop: Bool
+    /// The control is waiting for the last choice to take effect.
+    public var busy: Bool
+    public var usage: Usage
+    public var history: ShareHistory
+    public var jobs: [LocalJob]
+    public var now: Date
+    public var statusPage: URL?
+    public var error: String?
+
+    public init(phase: Phase, laptop: Bool, busy: Bool = false, usage: Usage = .zero, history: ShareHistory = .init(),
+                jobs: [LocalJob] = [], now: Date = .now, statusPage: URL? = nil, error: String? = nil) {
+        self.phase = phase
+        self.laptop = laptop
+        self.busy = busy
+        self.usage = usage
+        self.history = history
+        self.jobs = jobs
+        self.now = now
+        self.statusPage = statusPage
+        self.error = error
+    }
+}
+
+/// Direction C, "One Glance": the control, one big figure with an hour of
+/// history, then CPU, GPU and memory, the jobs here, and a quiet footer.
+public struct PopoverView: View {
+    public var state: PopoverState
+    public var choose: (LendMode) -> Void
+    public var quit: () -> Void
+
+    @Environment(\.openURL) private var openURL
+
+    public init(state: PopoverState, choose: @escaping (LendMode) -> Void, quit: @escaping () -> Void) {
+        self.state = state
+        self.choose = choose
+        self.quit = quit
+    }
+
+    public static let width: CGFloat = 300
+    private static let maxJobs = 5
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ModeControl(choices: LendMode.choices(laptop: state.laptop), selected: state.phase.mode, enabled: state.phase != .notSetUp && !state.busy, choose: choose)
+                .padding(.bottom, 14)
+
+            figure
+            if let error = state.error {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+
+            if state.phase == .lending {
+                HistoryChart(history: state.history, now: state.now)
+                    .padding(.top, 14)
+                Rule()
+                UsageRow(usage: state.usage)
+                if !state.jobs.isEmpty {
+                    Rule()
+                    JobList(jobs: Array(state.jobs.prefix(Self.maxJobs)), more: max(0, state.jobs.count - Self.maxJobs), now: state.now)
+                }
+            }
+
+            Rule()
+            HStack {
+                if let page = state.statusPage {
+                    FooterButton(title: "Status page") { openURL(page) }
+                }
+                Spacer()
+                FooterButton(title: "Quit", action: quit)
+            }
+        }
+        .padding(16)
+        .frame(width: Self.width)
+    }
+
+    @ViewBuilder private var figure: some View {
+        if state.phase == .lending {
+            HStack(alignment: .firstTextBaseline, spacing: 1) {
+                Text(Words.percent(state.usage.share))
+                    .font(.system(size: 46, weight: .bold))
+                    .monospacedDigit()
+                Text("%")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            Text(Words.sentence(state.phase))
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+        } else {
+            Text(Words.headline(state.phase))
+                .font(.system(size: 46, weight: .bold))
+                .foregroundStyle(.tertiary)
+            Text(Words.sentence(state.phase))
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Off · Lid closed · On, styled like the system's segmented control, with On
+/// in Mycelium green.
+struct ModeControl: View {
+    var choices: [LendMode]
+    var selected: LendMode
+    var enabled: Bool
+    var choose: (LendMode) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(choices, id: \.self) { mode in
+                let isSelected = mode == selected
+                Button { if !isSelected { choose(mode) } } label: {
+                    Text(mode.title)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected && mode == .on ? AnyShapeStyle(.white) : isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
+                        .background {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(mode == .on ? AnyShapeStyle(Palette.green) : AnyShapeStyle(Palette.raised))
+                                    .shadow(color: .black.opacity(0.12), radius: 1, y: 0.5)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!enabled || !mode.available)
+                .opacity(mode.available ? 1 : 0.45)
+                .help(mode.available ? "" : "Not available yet: macOS sleeps when the lid closes.")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.track))
+        .opacity(enabled ? 1 : 0.7)
+    }
+}
+
+/// The lent share over the last hour, oldest on the left.
+struct HistoryChart: View {
+    var history: ShareHistory
+    var now: Date
+
+    var body: some View {
+        VStack(spacing: 4) {
+            GeometryReader { proxy in
+                ZStack(alignment: .bottom) {
+                    Rectangle().fill(Palette.track).frame(height: 2)
+                    ShareArea(points: history.points, now: now)
+                        .fill(Palette.green)
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottom)
+            }
+            .frame(height: 56)
+            HStack {
+                Text("1 hour ago")
+                Spacer()
+                Text("now")
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(.tertiary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Share lent over the last hour")
+    }
+}
+
+/// A step area: each sample holds until the next one.
+struct ShareArea: Shape {
+    var points: [ShareHistory.Point]
+    var now: Date
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard let first = points.first else { return path }
+        let start = now.addingTimeInterval(-ShareHistory.window)
+        func x(_ date: Date) -> CGFloat {
+            rect.minX + rect.width * CGFloat(max(0, min(1, date.timeIntervalSince(start) / ShareHistory.window)))
+        }
+        func y(_ share: Double) -> CGFloat { rect.maxY - rect.height * CGFloat(max(0, min(1, share))) }
+        path.move(to: CGPoint(x: x(first.at), y: rect.maxY))
+        var last = first
+        for point in points {
+            path.addLine(to: CGPoint(x: x(point.at), y: y(last.share)))
+            path.addLine(to: CGPoint(x: x(point.at), y: y(point.share)))
+            last = point
+        }
+        path.addLine(to: CGPoint(x: x(now), y: y(last.share)))
+        path.addLine(to: CGPoint(x: x(now), y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct UsageRow: View {
+    var usage: Usage
+
+    var body: some View {
+        HStack {
+            figure("CPU", Words.cores(usage.cpuCores), "/\(usage.totalCores)")
+            Spacer()
+            figure("GPU", Words.percent(usage.gpu), "%")
+            Spacer()
+            figure("Memory", Words.gigabytes(usage.memoryBytes), "/\(Words.gigabytes(usage.totalMemoryBytes)) GB")
+        }
+        .font(.system(size: 12))
+    }
+
+    private func figure(_ label: String, _ value: String, _ unit: String) -> some View {
+        (Text(label + " ").foregroundStyle(.secondary)
+            + Text(value).fontWeight(.semibold).foregroundStyle(.primary)
+            + Text(unit).foregroundStyle(.secondary))
+            .monospacedDigit()
+    }
+}
+
+/// A's short job list: name, project and how long it has run here.
+struct JobList: View {
+    var jobs: [LocalJob]
+    var more: Int
+    var now: Date
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(jobs) { job in
+                HStack(spacing: 10) {
+                    Text(job.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text(job.project)
+                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
+                    if let since = job.since {
+                        Text(Words.elapsed(now.timeIntervalSince(since)))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, alignment: .trailing)
+                    }
+                }
+                .font(.system(size: 12))
+            }
+            if more > 0 {
+                Text("and \(more) more")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct FooterButton: View {
+    var title: String
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct Rule: View {
+    var body: some View {
+        Rectangle()
+            .fill(Palette.track)
+            .frame(height: 1)
+            .padding(.vertical, 12)
+    }
+}
+
+enum Palette {
+    static let green = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.19, green: 0.78, blue: 0.43, alpha: 1)
+            : NSColor(srgbRed: 0.13, green: 0.62, blue: 0.33, alpha: 1)
+    })
+    static let track = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 1, alpha: 0.1)
+            : NSColor(white: 0, alpha: 0.07)
+    })
+    static let raised = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 1, alpha: 0.2)
+            : NSColor.white
+    })
+}
+
+#Preview("On, light") {
+    PopoverView(state: .previewLending, choose: { _ in }, quit: {})
+        .preferredColorScheme(.light)
+}
+
+#Preview("On, dark") {
+    PopoverView(state: .previewLending, choose: { _ in }, quit: {})
+        .preferredColorScheme(.dark)
+}
+
+#Preview("Off, light") {
+    PopoverView(state: .previewOff, choose: { _ in }, quit: {})
+        .preferredColorScheme(.light)
+}
+
+#Preview("Off, dark") {
+    PopoverView(state: .previewOff, choose: { _ in }, quit: {})
+        .preferredColorScheme(.dark)
+}
+
+extension PopoverState {
+    /// A MacBook lending for about forty minutes, with two jobs.
+    public static var previewLending: PopoverState {
+        let now = Date(timeIntervalSince1970: 1_796_330_000)
+        var history = ShareHistory()
+        for step in 0...720 {
+            let minutes = Double(step) / 12
+            let ramp = minutes < 22 ? 0.02 : min(0.38, 0.18 + (minutes - 22) * 0.012)
+            history.append(ramp + 0.01 * sin(Double(step) / 11), at: now.addingTimeInterval(-3600 + Double(step) * 5))
+        }
+        let gb: UInt64 = 1 << 30
+        return PopoverState(
+            phase: .lending, laptop: true,
+            usage: Usage(cpuCores: 5.2, totalCores: 16, gpu: 0.38, memoryBytes: 21 * gb, totalMemoryBytes: 64 * gb),
+            history: history,
+            jobs: [
+                LocalJob(id: "a", name: "embed-corpus", project: "search", since: now.addingTimeInterval(-18 * 60)),
+                LocalJob(id: "b", name: "pytorch-script", project: "vision-lab", since: now.addingTimeInterval(-6 * 60)),
+            ],
+            now: now,
+            statusPage: URL(string: "http://queue.example:7331/"))
+    }
+
+    public static var previewOff: PopoverState {
+        PopoverState(phase: .off, laptop: true, statusPage: URL(string: "http://queue.example:7331/"))
+    }
+}

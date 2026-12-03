@@ -5,7 +5,7 @@ extension View {
     /// Keeps the hosting window exactly as tall as this view, top edge fixed.
     /// The menu-bar window grows with its content but doesn't shrink back on
     /// its own, which leaves a blank band after a job list empties.
-    func fitsWindowHeight() -> some View {
+    public func fitsWindowHeight() -> some View {
         modifier(FitWindowHeight())
     }
 }
