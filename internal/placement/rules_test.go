@@ -82,6 +82,7 @@ func TestFrozenGroupHoldsItsCards(t *testing.T) {
 	}
 	m := cardMachine("xpu", room(), room())
 	group := cardJob("group", xpuCard, 1, 20, 0, time.Time{})
+	group.History[0].Cards = 2 // Learned at its own card count.
 	group.Attempts = []Attempt{{Number: 1, Machine: "x", Platform: xpuCard, Devices: []string{"0", "1"}, Cores: 1, RAM: 1, Card: 20, Started: t0, Live: true}}
 	joiner := cardJob("joiner", xpuCard, 1, 4, 0, t0)
 	if got := place([]Machine{m}, group, joiner); len(got.Starts) != 0 {

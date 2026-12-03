@@ -172,9 +172,15 @@ func (p *pass) leaves(r *room, v view, rt *route, need demand, ram, cards bool) 
 // claim is kept whole once its stopping work releases. A head's room is
 // kept the queue's way (poolBackfillFits): work that ends before the head's
 // earliest start may start; otherwise RAM must fit the backfill budget, and
-// cores and slots must leave the head's need free when it starts. Its cards
-// are kept only once that start is known: a card it can't use until an
-// unknown time is concurrent room (MY-70), as the queue leaves it.
+// cores and slots must leave the head's need free when it starts.
+//
+// Its cards are kept once its start is known. With no known end, a held
+// card a higher-ranked head needs is still not spare room (MY-70; Sol,
+// round 3): joining it would keep the head waiting the moment its holder
+// releases, so that is checked with the holders projected released. Equal
+// ranks share it as the queue does. An idle card is concurrent room, so
+// group work waits while disjoint work runs, and a flexible job takes an
+// idle sibling first (see view).
 func (p *pass) allows(f fence, j *Job, rt *route) bool {
 	switch {
 	case f.strict:
@@ -184,7 +190,29 @@ func (p *pass) allows(f fence, j *Job, rt *route) bool {
 	case p.endsBefore(j, rt, f.tstar):
 		return true
 	}
-	return p.budget(f, rt) && p.leaves(rt.r, p.project(rt.r, f.tstar, time.Time{}, false), rt, f.need, false, f.tstar.Before(never))
+	v := p.project(rt.r, f.tstar, time.Time{}, false)
+	cards := f.tstar.Before(never)
+	if !cards && p.outranks(f.job, j) && slices.ContainsFunc(rt.cards, func(c *cardRoom) bool { return c.holders > 0 && slices.Contains(f.need.cardIDs, c.ID) }) {
+		// It joins a held card the head needs: project those holders
+		// released, as they must be before the head starts.
+		cards = true
+		for _, h := range rt.r.holders {
+			if h.end.IsZero() && !h.stopping && !h.pass {
+				for id, e := range h.cards {
+					v.cardSlack[id] += e
+					v.cardHolders[id]--
+				}
+			}
+		}
+	}
+	return p.budget(f, rt) && p.leaves(rt.r, v, rt, f.need, false, cards)
+}
+
+// outranks is MY-70's rank: a higher tier, or the same tier and a higher
+// project weight.
+func (p *pass) outranks(a, b *Job) bool {
+	ta, tb := p.tiers[a.ID], p.tiers[b.ID]
+	return ta < tb || ta == tb && p.weight(a.Project) > p.weight(b.Project)
 }
 
 // endsBefore is timed backfill (finishesBeforePoolStart): finite work with a
@@ -291,6 +319,9 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 			_, onSetup := h.cards[setupID(rt)]
 			switch {
 			case h.pass || h.tier <= tier && h.stopFor != j.ID || rt.setup != nil && !onSetup && len(h.cards) > 0:
+			case !h.stopping && p.protected(h):
+				// Repeat-stop grace (batchPreemptible): work production has
+				// stopped twice gets one stop grace from its new start.
 			case h.stopping:
 				credit = append(credit, h)
 			case !h.stopping:
@@ -593,14 +624,15 @@ func (p *pass) fewest(j *Job, r *room, candidates []*holder) []*holder {
 
 // stop emits one stop for a holder. A holder gets at most one stop: one
 // already stopping, by this pass or earlier, is left alone. The fence names
-// the worker session the plan saw.
+// the victim attempt's own worker session, as the queue's release moves do,
+// so a stop for an old process's attempt never lands on its successor.
 func (p *pass) stop(plan *Plan, r *room, h *holder, s Stop) {
 	if h.stopping {
 		return
 	}
 	h.stopping, h.stopCause, h.stopFor = true, s.Cause, s.For
 	s.Job, s.Attempt, s.Machine, s.Save, s.Grace = h.job.ID, h.attempt, r.m.ID, s.Save || h.job.Resumable, stopGrace
-	s.Fence = Fence{Revision: p.rev, Machine: r.m.ID, Session: r.m.Session, Job: h.job.ID, Attempt: h.attempt}
+	s.Fence = Fence{Revision: p.rev, Machine: r.m.ID, Session: h.session, Job: h.job.ID, Attempt: h.attempt}
 	plan.Stops = append(plan.Stops, s)
 }
 

@@ -261,22 +261,36 @@ func TestReviewCards(t *testing.T) {
 	if got := place([]Machine{m}, j); len(got.Starts) != 1 || !slices.Equal(got.Starts[0].Devices, []string{"0"}) {
 		t.Fatalf("%+v", got)
 	}
+	// A hint above every card is still a hint (differential seed 7: the
+	// queue offers a 20 GiB-hinted job one 8 GiB card); a hard floor isn't.
 	j.Needs.CardHint = 24
+	if got := place([]Machine{m}, j); len(got.Starts) != 1 {
+		t.Fatalf("%+v", got)
+	}
+	j.Needs.MinCard = 24
 	if got := place([]Machine{m}, j); len(got.Starts) != 0 || got.Waiting[j.ID].Code != "card_capacity" {
 		t.Fatalf("%+v", got)
 	}
 }
 
 func TestReviewSizing(t *testing.T) {
-	t.Run("a cold Mac holder keeps solitary custody", func(t *testing.T) {
-		m := Machine{ID: "u", OS: "darwin", Arch: "arm64", Cores: 8, RAM: Pool{Free: 15, Capacity: 18, Usage: map[AttemptKey]Usage{{"cold", 1}: use(5)}},
+	// Finding 3 (round 3): only an offer at the 64 KiB floor holds a measured
+	// Mac alone (darwinFloorRAM); a hard floor sizes it beside others.
+	t.Run("a measured Mac holder at the 64 KiB floor keeps solitary custody", func(t *testing.T) {
+		m := Machine{ID: "u", OS: "darwin", Arch: "arm64", Cores: 8, RAM: Pool{Free: 15, Capacity: 18, Measured: true, Usage: map[AttemptKey]Usage{{"cold", 1}: use(5)}},
 			Cards: []Card{{ID: "0", Backend: "metal", Unified: true}}}
-		cold := live("cold", "experiment", 16, t0, "0")
-		cold.Needs.Backends = []string{"metal"}
-		cold.Attempts[0].Platform = "darwin/arm64/metal/unified"
-		join := Job{ID: "join", Project: "p", Needs: Needs{Backends: []string{"metal"}}, History: []Run{{Platform: "darwin/arm64/metal/unified", RAM: 2}}}
-		if got := place([]Machine{m}, cold, join); len(got.Starts) != 0 || got.Waiting["join"].Code != "solitary" {
-			t.Fatalf("%+v", got)
+		for _, tc := range []struct {
+			charge float64
+			alone  bool
+		}{{minimumRAM, true}, {1, false}} {
+			cold := live("cold", "experiment", tc.charge, t0, "0")
+			cold.Needs.Backends = []string{"metal"}
+			cold.Attempts[0].Platform, cold.Attempts[0].Measured = "darwin/arm64/metal/unified", true
+			join := Job{ID: "join", Project: "p", Needs: Needs{Backends: []string{"metal"}}, History: []Run{{Platform: "darwin/arm64/metal/unified", RAM: 2}}}
+			got := place([]Machine{m}, cold, join)
+			if alone := len(got.Starts) == 0 && got.Waiting["join"].Code == "solitary"; alone != tc.alone {
+				t.Fatalf("holder charged %g: %+v", tc.charge, got)
+			}
 		}
 	})
 	t.Run("a clean run clears an older memory raise", func(t *testing.T) {

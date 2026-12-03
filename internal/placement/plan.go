@@ -20,11 +20,12 @@ type Plan struct {
 // plans again rather than repairing the action:
 //   - the queue revision is the one the plan was made at, so no fact the
 //     plan read has changed;
-//   - the worker session the plan saw still holds the machine, so a
-//     restarted worker never receives an offer or stop made to its previous
-//     process;
-//   - for a stop, the job's live attempt is still Attempt, so a stale stop
-//     never reaches the retry;
+//   - for a start or preparation, the worker session the plan saw still
+//     holds the machine, so a restarted worker never receives an offer made
+//     to its previous process;
+//   - for a stop, the job's live attempt is still Attempt under the victim's
+//     own Session, so a stale stop never reaches the retry and a stop for an
+//     old process's attempt never lands on its successor;
 //   - a start or preparation that waits on a release starts only once the
 //     release is confirmed (the plan never offers one before it).
 type Fence struct {
@@ -35,8 +36,9 @@ type Fence struct {
 }
 
 // Holds reports whether the fence still matches the queue's current
-// revision, the machine's current session, and the attempt the action
-// names (zero for a start or preparation).
+// revision, the session (the machine's current one for a start or
+// preparation, the victim attempt's own for a stop), and the attempt the
+// action names (zero for a start or preparation).
 func (f Fence) Holds(revision uint64, session string, attempt int) bool {
 	return f.Revision == revision && f.Session == session && f.Attempt == attempt
 }

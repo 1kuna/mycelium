@@ -36,7 +36,9 @@ type cardRoom struct {
 	slack     float64
 	known     bool
 	holders   int
-	exclusive bool // Held whole: nothing joins it.
+	stopping  int   // Holders stopping or awaiting release: nothing joins until they release.
+	tiers     []int // Each holder's tier.
+	exclusive bool  // Held whole: nothing joins it.
 }
 
 // holder is a live attempt, or a start made earlier in this pass.
@@ -110,8 +112,8 @@ func (r *room) reserveSetup(id string) {
 
 // cold reports work with no measured size on this platform: no clean run and
 // no earlier attempt's peak.
-func cold(j *Job, platform string) bool {
-	s := expectedSize(j, platform)
+func cold(j *Job, platform string, cards int) bool {
+	s := expectedSize(j, platform, cards)
 	return !s.ramKnown && s.prior == 0
 }
 
@@ -130,11 +132,11 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	if h.start.IsZero() {
 		h.start = a.Started
 	}
-	// Solitary custody: a first run on unified memory, or one started at its
-	// floor on a measured Mac, can't be sized beside anything, so nothing
-	// joins it until it is measured.
-	h.alone = cold(j, a.Platform) && (strings.HasSuffix(a.Platform, "/unified") || a.Measured && r.m.OS == "darwin")
-	if cold(j, a.Platform) {
+	// Solitary custody (poolCustodyConflicts): a first CUDA run on unified
+	// memory, or an offer at the 64 KiB floor on a measured Mac, can't be
+	// sized beside anything, so nothing joins it until it is measured.
+	h.alone = cold(j, a.Platform, len(a.Devices)) && (strings.HasSuffix(a.Platform, "/cuda/unified") || a.Measured && r.m.OS == "darwin" && a.RAM <= minimumRAM)
+	if cold(j, a.Platform, len(a.Devices)) {
 		// A first run holds all the room it took (R6), but its expected size
 		// is only its declared floor: that's what overage is measured from.
 		h.expected = max(j.Needs.MinRAM, minimumRAM)
@@ -154,11 +156,15 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 		commit := max(a.Card, a.HighWaterCard, u.HighWater, u.Footprint)
 		c.slack -= commit - u.Footprint
 		c.holders++
+		c.tiers = append(c.tiers, tier)
+		if a.Stopping {
+			c.stopping++
+		}
 		c.exclusive = c.exclusive || whole
 		h.cards[c.ID], h.cardUse[c.ID] = commit, u.Footprint
 	}
 	// Only a started attempt's measured duration ends it (poolHolderEnd).
-	if took, ok := expectedDuration(j, a.Platform); ok && !a.Started.IsZero() && a.Started.Add(took).After(now) {
+	if took, ok := expectedDuration(j, a.Platform, len(a.Devices)); ok && !a.Started.IsZero() && a.Started.Add(took).After(now) {
 		h.end = a.Started.Add(took)
 	}
 	r.debit(h)
@@ -168,7 +174,7 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 // device-exclusive job, a first run with no card size, and a multi-card group
 // not offered from measurements each hold their cards alone.
 func holdsCardsWhole(j *Job, platform string, cards int, measured bool) bool {
-	return j.Needs.Exclusive == "device" || !expectedSize(j, platform).cardKnown || cards > 1 && !measured
+	return j.Needs.Exclusive == "device" || !expectedSize(j, platform, cards).cardKnown || cards > 1 && !measured
 }
 
 func (r *room) debit(h *holder) {
@@ -224,19 +230,6 @@ func (r *room) devices(keep string) bool {
 	})
 }
 
-// scarcity is the machine's value for keeping it free (MY-18): its cards,
-// and one more for a CPU route on a machine that has cards.
-func (r *room) scarcity(cpu bool) float64 {
-	v := 0.0
-	for _, c := range r.m.Cards {
-		v += 1000 + c.Capacity
-	}
-	if cpu && len(r.m.Cards) > 0 {
-		v++
-	}
-	return v
-}
-
 // save snapshots the room's counters; the returned function restores them.
 // Tentative reservations (a move's destination) use it to roll back.
 func (r *room) save() func() {
@@ -244,16 +237,17 @@ func (r *room) save() func() {
 	type card struct {
 		slack     float64
 		holders   int
+		tiers     int
 		exclusive bool
 	}
 	cards := make([]card, len(r.cards))
 	for i, c := range r.cards {
-		cards[i] = card{c.slack, c.holders, c.exclusive}
+		cards[i] = card{c.slack, c.holders, len(c.tiers), c.exclusive}
 	}
 	return func() {
 		r.ram, r.cores, r.slots, r.disk, r.holders = ram, cores, slots, disk, r.holders[:n]
 		for i, c := range r.cards {
-			c.slack, c.holders, c.exclusive = cards[i].slack, cards[i].holders, cards[i].exclusive
+			c.slack, c.holders, c.tiers, c.exclusive = cards[i].slack, cards[i].holders, c.tiers[:cards[i].tiers], cards[i].exclusive
 		}
 	}
 }
@@ -279,33 +273,52 @@ type size struct {
 	durationKnow bool
 }
 
-func expectedSize(j *Job, platform string) size {
+// sizing is the platform a size is learned on: OS, backend and memory
+// layout (the queue's memoryPlatform). Architecture doesn't change a peak.
+func sizing(platform string) string {
+	if p := strings.Split(platform, "/"); len(p) == 4 {
+		return p[0] + "/" + p[2] + "/" + p[3]
+	}
+	return platform
+}
+
+func expectedSize(j *Job, platform string, cards int) size {
 	var s size
-	runs := 0
-	for i := len(j.History) - 1; i >= 0; i-- {
-		r := j.History[i]
-		if r.Platform != platform {
-			continue
+	key, count := sizing(platform), max(1, cards)
+	window := func(runs []Run) {
+		n := 0
+		for i := len(runs) - 1; i >= 0; i-- {
+			r := runs[i]
+			if sizing(r.Platform) != key || max(1, r.Cards) != count {
+				continue
+			}
+			// The duration is the last measured one (the queue's
+			// lastAcceptedSeconds); a run without one teaches none.
+			if !s.durationKnow && r.Took > 0 {
+				s.duration, s.durationKnow = r.Took, true
+			}
+			if n++; n > window {
+				continue
+			}
+			s.ram, s.ramKnown = max(s.ram, r.RAM), true
+			if r.Card > 0 {
+				s.card, s.cardKnown = max(s.card, r.Card), true
+			}
 		}
-		// The duration is the last measured one (the queue's
-		// lastAcceptedSeconds); a run without one teaches none.
-		if !s.durationKnow && r.Took > 0 {
-			s.duration, s.durationKnow = r.Took, true
-		}
-		if runs++; runs > window {
-			continue
-		}
-		s.ram, s.ramKnown = max(s.ram, r.RAM), true
-		if r.Card > 0 {
-			s.card, s.cardKnown = max(s.card, r.Card), true
-		}
+	}
+	// R6: the exact work's runs, else its family's on this platform.
+	window(j.History)
+	if !s.ramKnown {
+		duration, known := s.duration, s.durationKnow
+		window(j.FamilyRuns)
+		s.duration, s.durationKnow = duration, known
 	}
 	// A stop over the expected size raises the next one (R5); a stop within
 	// it measured the owners, not the job. A later clean run of this job
 	// replaces the raise with what it measured.
 	var raise, raiseCard float64
 	for _, a := range j.Attempts {
-		if a.Live || a.Platform != platform {
+		if a.Live || sizing(a.Platform) != key || max(1, len(a.Devices)) != count {
 			continue
 		}
 		s.prior = max(s.prior, a.HighWaterRAM)
@@ -331,7 +344,18 @@ func expectedSize(j *Job, platform string) size {
 	return s
 }
 
-func expectedDuration(j *Job, platform string) (time.Duration, bool) {
-	s := expectedSize(j, platform)
+// median is the queue's memoryMedian.
+func median(v []float64) float64 {
+	s := slices.Clone(v)
+	slices.Sort(s)
+	n := len(s)
+	if n%2 == 1 {
+		return s[n/2]
+	}
+	return (s[n/2-1] + s[n/2]) / 2
+}
+
+func expectedDuration(j *Job, platform string, cards int) (time.Duration, bool) {
+	s := expectedSize(j, platform, cards)
 	return s.duration, s.durationKnow
 }

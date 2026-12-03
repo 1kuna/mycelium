@@ -30,6 +30,11 @@ type harness struct {
 	mu    sync.Mutex
 	path  string
 	clock *scenario.Clock
+	// suspect, when set, is the queue's own worker freshness classification
+	// (workerSuspect), the adapter fact the planner reads as Silent. The
+	// differential test supplies the current queue's; without it the fixture
+	// classifies from each worker's advertised check-in period.
+	suspect func() map[string]bool
 	facts
 }
 
@@ -40,6 +45,8 @@ type facts struct {
 	Jobs      map[string]*job
 	Machines  map[string]*machine
 	History   map[string][]placement.Run
+	Family    map[string][]placement.Run
+	First     map[string][]float64 // First clean RAM peak of each work, by sizing platform.
 	Blobs     map[string][]byte
 	Uploads   map[string]upload
 	Policy    json.RawMessage
@@ -85,7 +92,8 @@ type attempt struct {
 
 type machine struct {
 	Report    scenario.Machine
-	Seen      time.Time // Its last check-in.
+	Seen      time.Time     // Its last check-in.
+	Period    time.Duration // The check-in period it advertises.
 	Age       time.Duration
 	Preparing []placement.Preparation
 	Attempts  []scenario.AttemptReport
@@ -97,8 +105,13 @@ type upload struct {
 }
 
 func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
-	h := &harness{path: filepath.Join(root, "facts.json"), clock: clock}
+	return openHarnessWith(root, clock, nil)
+}
+
+func openHarnessWith(root string, clock *scenario.Clock, suspect func() map[string]bool) (scenario.Backend, error) {
+	h := &harness{path: filepath.Join(root, "facts.json"), clock: clock, suspect: suspect}
 	h.facts = facts{Jobs: map[string]*job{}, Machines: map[string]*machine{}, History: map[string][]placement.Run{},
+		Family: map[string][]placement.Run{}, First: map[string][]float64{},
 		Blobs: map[string][]byte{}, Uploads: map[string]upload{}, Disabled: map[string]string{}, HostOff: map[string]bool{}, LastStop: map[string]time.Time{}}
 	if data, err := os.ReadFile(h.path); err == nil {
 		if err := json.Unmarshal(data, &h.facts); err != nil {
@@ -230,7 +243,7 @@ func (h *harness) view(j *job) scenario.Job {
 				}
 			}
 			memory := map[string]any{"ram": map[string]any{"charge_gb": a.RAM, "prior_peak_gb": prior}}
-			if a.Card > 0 {
+			if len(a.Devices) > 0 && !strings.HasSuffix(a.Platform, "/unified") {
 				memory["card"] = map[string]any{"charge_gb": a.Card}
 			}
 			if a.Measured {
@@ -553,6 +566,17 @@ func memoryEvidence(s placement.Stop, m *machine) json.RawMessage {
 	return data
 }
 
+// familyKey is the work family: project and name (the queue's memoryFamily).
+func familyKey(s scenario.Spec) string { return s.Project + "\x00" + s.Name }
+
+// sizingPlatform is OS, backend and layout: what a learned size applies to.
+func sizingPlatform(platform string) string {
+	if p := strings.Split(platform, "/"); len(p) == 4 {
+		return p[0] + "/" + p[2] + "/" + p[3]
+	}
+	return platform
+}
+
 func workKey(s scenario.Spec) string {
 	needs, _ := json.Marshal(s.Needs)
 	return strings.Join(append([]string{s.Project, s.Name, string(needs)}, s.Run.Command...), "\x00")
@@ -580,6 +604,7 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 		}
 	}
 	m.Report, m.Age, m.Attempts, m.Seen = c.Machine, 0, c.Attempts, now
+	m.Period, _ = time.ParseDuration(r.Header.Get("X-Myce-Checkin-Period"))
 	if c.Machine.MemoryShadow != nil {
 		m.Age = c.Machine.MemoryShadow.Age
 		if v := r.Header.Get("X-Myce-Memory-Stop-Sample-Age"); v != "" {
@@ -673,7 +698,7 @@ func (h *harness) apply(plan placement.Plan, worker string) []scenario.AttemptDi
 			continue
 		}
 		a := &j.Attempts[len(j.Attempts)-1]
-		if !a.Live || !s.Fence.Holds(rev, h.session(s.Machine), a.Number) {
+		if !a.Live || !s.Fence.Holds(rev, a.Session, a.Number) {
 			continue
 		}
 		a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, s.Cause, s.For, now.Add(s.Grace), s.Save
@@ -745,7 +770,7 @@ func (h *harness) policy() placement.Policy {
 // snapshot turns the stored facts into the planner's input at the current
 // revision.
 func (h *harness) snapshot() placement.Snapshot {
-	s := placement.Snapshot{Policy: h.policy(), Service: h.Service, Revision: h.Rev}
+	s := placement.Snapshot{Policy: h.policy(), Service: h.Service, Revision: h.Rev, FirstRuns: h.First}
 	ids := make([]string, 0, len(h.Machines))
 	for id := range h.Machines {
 		ids = append(ids, id)
@@ -771,16 +796,35 @@ func (h *harness) snapshot() placement.Snapshot {
 
 const gib = 1 << 30
 
+// silent is the adapter's freshness fact. A worker that reported at this
+// instant is fresh. Otherwise the queue's classification decides; the
+// fixture's stand-in for it is one expected check-in at the advertised
+// period plus one missed-arrival confirmation.
+func (h *harness) silent(m *machine) bool {
+	now := h.clock.Now()
+	switch {
+	case !m.Seen.Before(now):
+		return false
+	case h.suspect != nil:
+		return h.suspect()[m.Report.ID]
+	}
+	return now.Sub(m.Seen) >= 2*max(m.Period, time.Second)
+}
+
 func (h *harness) machine(m *machine) placement.Machine {
 	rep := m.Report
 	pm := placement.Machine{ID: rep.ID, Session: rep.Session, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
-		Preparing: m.Preparing, Gone: h.HostOff[rep.HostID], Cached: rep.CachedSharedInputs, LastMemoryStop: h.LastStop[rep.ID],
+		Preparing: m.Preparing, Disabled: h.HostOff[rep.HostID], Cached: rep.CachedSharedInputs, LastMemoryStop: h.LastStop[rep.ID],
 		// One expected one-second check-in plus one missed-arrival confirmation.
 		Silent:         h.clock.Now().Sub(m.Seen) >= 2*time.Second,
 		MeasuredGroups: slices.Contains(rep.Capabilities, "measured_xpu_group_v1")}
 	if p := rep.CapabilityProfile; p != nil {
-		pm.OS, pm.Arch, pm.Cores = p.OS, p.Arch, p.LogicalCPUs
+		pm.OS, pm.Arch, pm.Cores, pm.MemoryTotal = p.OS, p.Arch, p.LogicalCPUs, float64(p.SystemMemoryBytes)/gib
 	}
+	if o := rep.MemoryObservation; o != nil && o.TotalGB > 0 {
+		pm.MemoryTotal = o.TotalGB
+	}
+	pm.MemoryTotal = max(pm.MemoryTotal, rep.FreeHostMemoryGB)
 	// The measured routes (usesMeasuredRAM, hasMeasuredXPU).
 	linux := pm.OS == "linux" && rep.MemoryContainment != nil && rep.MemoryContainment.State == "available" &&
 		slices.Contains(rep.Capabilities, "measured_linux_ram_v1")
@@ -894,7 +938,7 @@ func darwinKeep(rep scenario.Machine) float64 {
 func (h *harness) job(j *job) placement.Job {
 	s := j.Spec
 	pj := placement.Job{ID: j.ID, Project: s.Project, Class: s.Class, QueuedAt: j.Queued, WaitingSince: j.Waiting, Paused: j.Paused,
-		History: h.History[workKey(s)], Guard: j.Guard, Yield: j.Yield, MaintenanceResume: j.Resume && j.State == "queued", PreemptionCount: j.Stopped}
+		History: h.History[workKey(s)], FamilyRuns: h.Family[familyKey(s)], Guard: j.Guard, Yield: j.Yield, MaintenanceResume: j.Resume && j.State == "queued", PreemptionCount: j.Stopped}
 	if pj.Class == "" {
 		pj.Class = "experiment"
 	}

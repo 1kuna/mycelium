@@ -23,6 +23,9 @@ type Snapshot struct {
 	Jobs     []Job // Live jobs: queued, paused, waiting upstream, running and stopping.
 	Service  []Service
 	Policy   Policy
+	// FirstRuns are the first clean RAM peak of each work on a sizing
+	// platform (OS/backend/layout): R6's platform median.
+	FirstRuns map[string][]float64
 	// Revision is the queue revision the facts were read at. Every action in
 	// the plan carries it (see Fence).
 	Revision uint64
@@ -67,11 +70,13 @@ type Machine struct {
 	// per sample.
 	LastMemoryStop time.Time
 	Cores          int
-	Slots          int  // Concurrent attempts the worker accepts; zero means no limit.
-	Gone           bool // Departed, leaving or taken off-limits: no new work.
-	Silent         bool // Past its expected check-in: no new work until it reports again.
-	Dedicated      bool // No local user: a node that only runs Mycelium.
-	Builder        bool // Prepares environments for work that runs here.
+	MemoryTotal    float64 // Physical RAM: the smaller machine is the cheaper route.
+	Slots          int     // Concurrent attempts the worker accepts; zero means no limit.
+	Gone           bool    // Departed, leaving or replaced: no new work, and it supplies no scarce backend.
+	Disabled       bool    // Taken off limits by the operator: no new work, though its cards still count.
+	Silent         bool    // Past its expected check-in: no new work until it reports again.
+	Dedicated      bool    // No local user: a node that only runs Mycelium.
+	Builder        bool    // Prepares environments for work that runs here.
 	Environments   []string
 	Preparing      []Preparation // Issued preparations not yet reported prepared.
 	Isolation      []string
@@ -182,6 +187,7 @@ type Job struct {
 	SetupOnDevice bool
 	Needs         Needs
 	History       []Run     // Clean runs of the same work, oldest first.
+	FamilyRuns    []Run     // Clean runs of its work family (project and name), oldest first.
 	Attempts      []Attempt // This job's attempts, oldest first.
 	// Guard is the rank-reclaim protection it earned when rank reclaim last
 	// moved it, counted from its current attempt's offer (#2660).
@@ -225,10 +231,12 @@ type Target struct{ OS, Arch string }
 type Pin struct{ Machine, Device, Target string }
 
 // Run is one clean completed run: the peak per pool and how long it took.
-// Card is per card.
+// Card is per card; Cards is how many it ran on (zero means one). A size is
+// learned per card count, as the queue keys its evidence by concurrency.
 type Run struct {
 	Platform  string
 	RAM, Card float64
+	Cards     int
 	Took      time.Duration
 }
 

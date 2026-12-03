@@ -39,8 +39,10 @@ func TestHarnessAppliesOnlyFencedActions(t *testing.T) {
 		t.Fatalf("a current plan: %+v", offers)
 	}
 
-	// The attempt started under s1. A stop made at an earlier revision, or
-	// for s1 after the worker came back as s2, doesn't apply; nor does a
+	// The attempt started under s1. A stop made at an earlier revision
+	// doesn't apply. After the worker comes back as s2, a stop fenced to the
+	// new process doesn't reach the old process's attempt (finding 5, round
+	// 3); one fenced to the attempt's own session does. Nor does a
 	// preparation at an earlier revision.
 	attempt := h.Jobs["j"].Attempts[0].Number
 	stop := func(rev uint64, session string) placement.Plan {
@@ -49,14 +51,37 @@ func TestHarnessAppliesOnlyFencedActions(t *testing.T) {
 	}
 	h.apply(stop(h.Rev-1, "s1"), "")
 	h.Machines["w"].Report.Session = "s2"
-	h.apply(stop(h.Rev, "s1"), "")
+	h.apply(stop(h.Rev, "s2"), "")
 	h.apply(placement.Plan{Prepares: []placement.Prepare{{Job: "j", Machine: "w", Environment: "e",
 		Fence: placement.Fence{Revision: h.Rev - 1, Machine: "w", Session: "s2", Job: "j"}}}}, "w")
 	if a := h.Jobs["j"].Attempts[0]; a.Stopping || len(h.Machines["w"].Preparing) != 0 {
 		t.Fatalf("stale stop or preparation applied: %+v %+v", a, h.Machines["w"].Preparing)
 	}
-	h.apply(stop(h.Rev, "s2"), "")
+	h.apply(stop(h.Rev, "s1"), "")
 	if !h.Jobs["j"].Attempts[0].Stopping {
-		t.Fatal("a current stop didn't apply")
+		t.Fatal("a stop fenced to the attempt's own session didn't apply")
+	}
+}
+
+// The planner's Silent is the queue's own freshness classification
+// (workerSuspect), not a fixed threshold. The fixture's stand-in uses each
+// worker's advertised period: one expected check-in plus one missed-arrival
+// confirmation.
+func TestHarnessSilentIsTheQueueClassification(t *testing.T) {
+	clock := &scenario.Clock{}
+	clock.Advance(time.Hour)
+	m := &machine{Report: scenario.Machine{ID: "w"}, Seen: clock.Now(), Period: 2 * time.Second}
+	h := &harness{clock: clock}
+	clock.Advance(3 * time.Second)
+	if h.silent(m) {
+		t.Fatal("a worker advertising a 2 s period is fresh at 3 s")
+	}
+	clock.Advance(2 * time.Second)
+	if !h.silent(m) {
+		t.Fatal("a worker advertising a 2 s period is silent at 5 s")
+	}
+	h.suspect = func() map[string]bool { return map[string]bool{"w": false} }
+	if h.silent(m) {
+		t.Fatal("the queue's classification decides when it is supplied")
 	}
 }

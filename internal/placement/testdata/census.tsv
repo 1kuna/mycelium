@@ -1,0 +1,92 @@
+id	main_file	main_function	what_it_decides	planner_rule	planner_test	status	note
+C01	production_hold.go	placementAllowed/offerPolicyHold	paused job takes no offer	Place: Paused -> PausedByYou	TestScenario/Waits	ported
+C02	production_hold.go	offerPolicyHold: checkpointInputHold	checkpoint inputs not ready veto	-	-	missing	queue-core fact; no adapter fact yet
+C03	production_hold.go	offerPolicyHold: CommandDiscovery+inventoryFresh	discovery waits for fresh inventory	-	-	missing	extension work only; generator doesn't exercise it
+C04	production_hold.go	offerPolicyHold: yieldPlacementAllows	a MY-26 mover stays off the machine it left	view: Yield -> yielded	TestYieldMovesPortableWorkOffTheOnlyMachine	ported
+C05	production_hold.go	offerPolicyHold: reservationAllows	validation reservations hold capacity	-	-	missing	reservation records are not a snapshot fact
+C06	production_hold.go	offerPolicyHold: deviceAdmissionBlocked	device admission closed by maintenance	fit: Card.Off -> card_off	TestScenario/Custody	ported
+C07	production_hold.go	offerPolicyHold: diskHeadroomReason/storageRootReason	disk floor and storage root veto	room: Disks[0] floor	TestScenario/Custody	partial	storage roots and per-volume demand not modelled; fan-out disk_headroom deferred (milestone 3)
+C08	production_hold.go	executionPolicyHold: workerSuspect	a suspect worker takes no new work	view: Silent (adapter fact = workerSuspect)	TestHarnessSilentIsTheQueueClassification	ported	differential feeds main's own classification
+C09	production_hold.go	demandPolicyHold: workerCapabilityHold	missing worker capability veto	-	-	missing	capability lists are not a snapshot fact
+C10	production_hold.go	demandPolicyHold: sharedHostAdmissionHold	shared-host profile admission	-	-	missing	owner-presence policy not a snapshot fact
+C11	production_hold.go	demandPolicyHold: nativeIsolationHostHold	native isolation required	fit: Isolation subset	TestScenario/Custody	partial	"ci" spelling deferred (milestone 3)
+C12	production_hold.go	demandPolicyHold: variantParityHold	variant parity veto	-	-	missing	extension variants not modelled
+C13	production_hold.go	demandPolicyHold: hostCooldown	avoid a host after a failure	view: AvoidUntil -> host_cooldown	TestScenario/Waits	ported
+C14	production_hold.go	demandPolicyHold: dependencyReady	upstream not done	Place: Upstream -> WaitingUpstream	TestRankThenStagesOrderStarts	ported
+C15	production_hold.go	demandPolicyHold: maintenanceBlocked	host maintenance disabled	view: Disabled -> machine_off	TestScenario/Production	ported	Disabled kept separate from Gone so its cards still count for scarcity
+C16	production_hold.go	demandPolicyHold: Recovering	recovering worker takes no work	-	-	missing	not a snapshot fact
+C17	production_hold.go	demandPolicyHold: jobAllowsMachine	allowed/excluded machines	fit: Pin.Machine only	TestScenario/Placement	partial	allowed_machines lists not modelled
+C18	production_hold.go	demandPolicyHold: availabilityBlocked/machineCapacityReason	worker availability window	-	-	missing	not a snapshot fact
+C19	production_hold.go	demandPolicyHold: startupReleaseHold/checkpointTargetAdmission/productionAdmissionHold	startup grace, checkpoint targets, production admission	-	-	missing	queue-core state
+C20	machine_placement.go	machineTargets	each card is its own backend view	fit: one route per backend	TestRound3DeviceViewsAreBackendQualified	ported	round-3 finding 8
+C21	machine_placement.go	groupTargets/groupView	groups are the cards with most free memory; floor from fewer cards	room: groupSizes, top-k by slack	TestRound3IncomingGroupNeedsIdleCards	ported
+C22	machine_placement.go	batchOnTarget	which holders sit on a card	room.hold: Devices	TestFrozenGroupHoldsItsCards	ported	legacy no-device copies not modelled
+C23	machine_placement.go	sharesDevice	exclusive device, cold card, unmeasured group hold cards whole	holdsCardsWhole	TestFrozenGroupHoldsItsCards	partial	model-snapshot jobs not modelled; declared-card sharing on unsampled workers differs (see D-classes)
+C24	machine_placement.go	isolatesDeviceTiers/deviceTiersSettled	no start beside a different tier on CUDA/XPU	room.free: isolatesTiers	TestRound3TierIsolationOnCards	ported	round-3 finding 1; retained releases counted via stopping holders only
+C25	machine_placement.go	deviceCoTenants	joiner needs sharing holders; joining never slows a higher tier; unmeasured incoming group joins nobody	room.free	TestRound3IncomingGroupNeedsIdleCards	ported	round-3 finding 7
+C26	machine_placement.go	cardSettled	a stopping or unreleased holder fences its card	room.free: c.stopping	TestRound3TierIsolationOnCards	partial	release-confirmed-awaiting-result copies not modelled
+C27	machine_placement.go	batchSlotFree	slot free: tiers settled, idle or co-tenants, not gone/unreported	room.free + view	TestRound3TierIsolationOnCards	partial	gpuSharingBlocked (measured throughput) missing
+C28	machine_placement.go	deviceAllowed	device pins	fit: Pin.Device	TestReviewBackfill	ported
+C29	machine_placement.go	machineRecoveryFits	recovery adopts its own custody only	-	-	missing	restart recovery is queue core
+C30	priority_preemption.go	batchPreemptible	only lower tiers; repeat-stop grace after two production stops	release: tier + protected	TestRound3ReleaseHonoursRepeatStopGrace	ported	round-3 finding 4; deadline cooperative-only rule not modelled (no deadline tier)
+C31	priority_preemption.go	preemptionPlacementAllows	a job that released room starts only on that target	-	-	missing	claim keeps the room but doesn't pin the job; likely differential seed 8 class
+C32	priority_preemption.go	preemptObligation	unstarted preparation offers are revoked, protected ones kept	release: preparations	TestProductionPreparationReleasesOnlyItsNeeds	partial	unstarted-launch revocation not modelled
+C33	priority_preemption.go	batchCreditUntil	stopping holder credits its release until its deadline	project: releasing	TestReviewRelease	partial	kill-deadline expiry of credit not modelled
+C34	memory_stop.go	stopShortMemoryPool: entry	no stop for gone, leaving, replaced, unreported, suspect worker or stale sample	memoryStops: Gone/Silent; trigger: Stale	TestRound3MemoryStopsNeedALiveWorker	ported	round-3 finding 6; main's stale cut is 2 periods, the fixture's 1 (adapter fact)
+C35	memory_stop.go	stopShortMemoryPool: one stop per sample	sample no newer than the last stop stops nothing	trigger: LastMemoryStop	TestReviewMemoryStops	ported
+C36	memory_stop.go	stopShortMemoryPool: none while one stops	no new stop while any attempt there is stopping	memoryStops	TestReviewMemoryStops	ported
+C37	memory_stop.go	stopShortMemoryPool: dedicated Mac single attempt	forecast alone doesn't stop a dedicated Mac's only attempt	victim	TestForecastStopsAsTheQueueDoes	ported
+C38	memory_stop.go	stopShortMemoryPool: XPU forecast guard	XPU forecast needs measurable overage; owners' growth alone stops nothing	victim	TestForecastStopsOnlyWorkOverItsSize	ported
+C39	memory_stop.go	stopShortMemoryPool: production cohort	production is a victim only beside another started production attempt and only if resumable	victim	TestMemoryStopCustody	ported
+C40	memory_stop.go	shadowObservation.victim	order: newest on unified CUDA RAM, else tier, overage, resumable, newest	victim sort	TestMemoryStopTakesTheNewestOvershooter	ported
+C41	memory_stop.go	stopShortMemoryPool: current session only	only the current session's attempts are candidates	pool.use	TestReviewMemoryStops	ported
+C42	memory_pools.go	resolvePooledSize: measured route	measured offer starts at floor; exact/family size else 64 KiB	room: measured	TestMeasuredCardRoutes	ported
+C43	memory_pools.go	resolvePooledSize: R6 family	family peaks on the platform	expectedSize: FamilyRuns	TestDifferential	partial	ported this round; window and per-count keying approximated
+C44	memory_pools.go	resolvePooledSize: R6 hint	hint when it fits and no platform first run exists	room: default branch	TestDifferential	partial	ported this round; within-estimate stop seed and raise reset not modelled
+C45	memory_pools.go	resolvePooledSize: R6 platform median	median first-run peak on the platform	room: Snapshot.FirstRuns	TestDifferential	partial	ported this round
+C46	memory_pools.go	resolvePooledSize: R6 reach	pool reach for an unknown first run	room: whole room	TestUnifiedCUDAAdmitsFromTheHostReading	ported
+C47	memory_pools.go	resolvePooledSize: guarded unified probe	qualified local stop lets unified CUDA learn beside others at 64 KiB	-	-	missing	needs ramStopKeep qualification fact
+C48	memory_pools.go	resolvePooledSize: unified alone	unified CUDA accelerator work alone without exact/family evidence or prior peak	room: alone	TestScenario/Admission	ported	metal excluded, as main
+C49	memory_pools.go	resolvePooledSize: card sizing	card: learned, measured floor, declared share (unsampled or unmeasured group), whole card	cardCharge	TestMeasuredCardRoutes	partial	estimate() confidence and lower bound not ported
+C50	memory_pools.go	pooledEvidenceKey	evidence keyed by OS/backend/layout and concurrency	sizing(); Run.Cards	TestRound3IncomingGroupNeedsIdleCards	ported	architecture no longer splits learned sizes
+C51	memory_pools.go	legacyRAMSize/estimate	unsampled workers: estimate with confidence, ratio rings, platform prior, fitPoolCharge	declared()	-	missing	memory v2 Appendix B deletes rule Q, ratio rings and confidence; proposed drop, not ported (orchestrator decides)
+C52	memory_pools.go	exclusiveRAM	alone RAM unless unified CUDA with a prior peak	room.whole	TestMemoryStopCustody	partial	pressure-retry Alone (legacyPoolPressureRetry) not modelled
+C53	memory_pools.go	unifiedCUDAProduction/completedRAMFloor	unified CUDA production floored at completed peaks	-	-	missing	needs completed-peak fact
+C54	memory_pools.go	priorAttemptPoolPeak	an earlier attempt's peak floors the charge	expectedSize: prior	TestRetryIsSizedByItsLostPeak	ported
+C55	memory_pools.go	memoryHintsFit	declared hints must fit free memory; orders variants and routes	hintsFit; better	TestReviewCards	ported
+C56	memory_pools.go	fitPoolCharge	charge above allowance falls back to typical	-	-	missing	estimate-path only (see C51)
+C57	memory_pools.go	pooledKeep/poolAllowance	keep and allowance per worker kind	adapter facts Keep/Capacity/Allowance	TestAllowanceArmOnlyWhenOneIsInForce	ported
+C58	memory_pools.go	addPoolBackfillHeads	one head per host; ready-elsewhere heads excluded	fence	TestBackfillTurns	partial	pipeline-stage head substitution and CPU-drain heads not modelled
+C59	memory_pools.go	poolBackfillFits	budget: allowance less head charge and late holders; oversized late holders	budget	TestReviewBackfill	ported
+C60	memory_pools.go	finishesBeforePoolStart	timed backfill ends before the head's start	endsBefore	TestBackfillEndsBeforeTheHead	ported
+C61	memory_pools.go	poolRAMStart/poolHolderEnd	head start from known ends of started current attempts; late admissions excluded	tstar; hold.end	TestReviewBackfill	partial	late holders are also released for cards and cores, which main's RAM-only rule doesn't say
+C62	memory_pools.go	poolCapacityFailure	learned charge above reach needs the submitter	view: memory_capacity/card_capacity	TestScenario/Admission	partial	wording deferred (milestone 3)
+C63	memory_pools.go	poolCustodyConflicts	measured Mac: floor offers and unknown sizing hold the pool alone	room.alone; hold.alone	TestRound3MeasuredMacFloorCustody	ported	round-3 finding 3
+C64	memory_pools.go	planPoolCustody	exclusivity is part of the release plan	release: solitary freedByStops	TestReviewRelease	ported
+C65	memory_pools.go	workerRAMGate	worker's live RAM gate with startup loss	-	-	missing	launch-capacity waits not a snapshot fact
+C66	candidate_set.go	buildCandidates	candidates pass hostBackfillAllows	view: fences	TestBackfillTurns	ported
+C67	candidate_set.go	groupDemandFence/cardsCanHold	a card stopped for a waiting group is withheld from equal and lower tiers while the group can still fit	claim	TestReclaimedGroupDoesNotOutrankHigherRank	partial	#2680 changes this fence to outranks; port when merged
+C68	planner_snapshot.go	checkinPlannerOffers	second offer rechecks policy, launch wait and faster measured lane	-	-	missing	adapter recheck; faster-lane CPU comparison not ported
+C69	planner_snapshot.go	projectScarcity	scarcity = machines lacking each of its backends	scarcities	TestScenario/Placement	ported
+C70	planner_snapshot.go	plannerDemand	tier, weight, front, continuation, maintenance resume, released turn, deadline	next; group sort	TestRankThenStagesOrderStarts	partial	Front and Deadline not modelled
+C71	planner_snapshot.go	plannerJob blockers	fan-out caps, NAS checkpoint, file store capacity	-	-	missing	queue-core blockers
+C72	planner_snapshot.go	plannerCandidate	group fence, fleet start reservation, fan-out pieces, extension variants, device_capacity	fit/view	TestReviewCards	partial	fleet start, fan-out and extensions not modelled
+C73	planner_snapshot.go	plannerLaunchWait: attempt_release	previous execution on the host must release	-	-	missing	copies with process IDs not a snapshot fact; likely seed 1 class
+C74	planner_snapshot.go	plannerLaunchWait: project cap	project max_concurrent	place: capped	TestScenario/RankOrder	ported
+C75	planner_snapshot.go	plannerLaunchWait: preparation active/stopping	a worker's one build turn	build	TestDeviceSetupReservesItsCardAndLane	ported
+C76	planner_snapshot.go	plannerLaunchWait: hostFitFailure/fitsResources	RAM and card fit	room	TestHardFloorsBeatLearnedSizes	ported
+C77	planner_snapshot.go	plannerLaunchWait: cpuFits/batchCPUCeilingFits	cores and CPU ceiling	room: cores	TestScenario/RankOrder	partial	learned CPU charge (cpuDemandFor) not modelled
+C78	planner_snapshot.go	plannerLaunchWait: hostBackfillBlocker	backfill reservation for a head	fence/allows	TestReviewBackfill	ported
+C79	planner/place.go	compareRoutes	fallback, avoid, last resort, preferred, preference misses, hints, only-opening demand, repeated stops, scarcity, interruption risk, runtime, cached, setup, owner present, RAM total, ID	better	TestScenario/Placement	partial	fallback, last resort, preferred machines, repeated stops, interruption risk, setup and owner presence not modelled
+C80	planner/place.go	Place: pending.only/demand	a job's only opening is left to it	openings	TestScenario/Placement	ported	essential-device demand not modelled
+C81	planner/place.go	rehomeStart	re-home an earlier offer to free the only route	-	-	missing	offer exchange chains not ported
+C82	planner/fit.go	compareVariants	fallback, preference misses, hints, fewer cards, variant ID	variantBefore; view sort	TestRound3DeviceViewsAreBackendQualified	ported
+C83	planner/fairness.go	compareQueueHeads/compareProjectJobs	tier, weight, released turn, maintenance resume, fairness, warm, age	next	TestFairShareByRecentService	partial	warm and deadline not modelled
+C84	planner/engine.go	chooseReleaseRoute	recheck RAM, stops, disruptions, host value, completion	release: fewest stops	TestReleaseSelection	partial	disruption count, host value and completion not modelled
+C85	batch_room.go	makeBatchRoom/planBatchReleases	per-target release winner, release route choice, retained placement	release	TestReleaseSelection	partial	PreemptionPlacement retention missing (C31)
+C86	batch_room.go	workerIdle/workerBatchIdle	no holders and no retained releases on the target	room	TestFrozenGroupHoldsItsCards	partial	retained HostReleases not modelled
+C87	host_backfill.go	hostBackfillBefore	head order on a host	fence: rank order	TestBackfillTurns	ported
+C88	host_backfill.go	fleetProbeBackfillAllows	fleet start probes	-	-	dropped	fleet start probes are a rollout tool outside placement (single-path item 1)
+C89	rank_reclaim.go	rankReclaimDemand/Victim/Protected/Guard/InFlight	MY-68 rank reclaim	reclaim	TestRankReclaimEligibility	ported
+C90	round-3 review	waiting head's card	known end protects the head's card; unknown end protects a held card a higher-ranked head needs; idle sibling first	allows; view	TestRound3WaitingHeadCard	ported	Sol's MY-70 ruling over main's pinned-card behaviour (deliberate difference)
+C91	round-3 review	victim session on stops	a stop carries the victim attempt's session	stop: Fence.Session	TestRound3StopCarriesTheVictimSession	ported	round-3 finding 5

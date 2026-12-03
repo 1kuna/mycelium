@@ -214,7 +214,7 @@ func TestReclaimedGroupDoesNotOutrankHigherRank(t *testing.T) {
 	m := Machine{ID: "g", OS: "linux", Arch: "amd64", Cores: 8, RAM: Pool{Free: 60, Capacity: 64},
 		Cards: []Card{{ID: "0", Backend: "cuda", Pool: Pool{Free: 8, Capacity: 8}}, {ID: "1", Backend: "cuda", Pool: Pool{Free: 8, Capacity: 8}}}}
 	policy := Policy{Projects: map[string]Project{"holder": {Weight: 1}, "group": {Weight: 2}, "high": {Weight: 4}}}
-	group := Job{ID: "group", Project: "group", QueuedAt: t0, Needs: Needs{Backends: []string{"cuda"}, CardHint: 16}, History: []Run{{Platform: cuda, RAM: 1, Took: time.Hour}}}
+	group := Job{ID: "group", Project: "group", QueuedAt: t0, Needs: Needs{Backends: []string{"cuda"}, CardHint: 16, MinCard: 16}, History: []Run{{Platform: cuda, RAM: 1, Took: time.Hour}}}
 	high := Job{ID: "high", Project: "high", QueuedAt: t0.Add(time.Minute), Needs: Needs{Backends: []string{"cuda"}}, History: []Run{{Platform: cuda, RAM: 1, Took: time.Hour}}}
 	var released []Job
 	for _, id := range []string{"h0", "h1"} {

@@ -69,7 +69,9 @@ func (pl pool) cardGrowth() float64 {
 // before the next (memory v2 R4).
 func (p *pass) memoryStops(plan *Plan) {
 	for _, r := range p.rooms {
-		if slices.ContainsFunc(r.holders, func(h *holder) bool { return h.stopping }) {
+		// A departed or silent worker's sample stops nothing
+		// (stopShortMemoryPool requires a fresh, current worker).
+		if r.m.Gone || r.m.Silent || slices.ContainsFunc(r.holders, func(h *holder) bool { return h.stopping }) {
 			continue
 		}
 		pools := []pool{{"ram", &r.m.RAM, nil}}

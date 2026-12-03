@@ -15,17 +15,24 @@ const stopGrace = 10 * time.Second
 var never = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 
 type pass struct {
-	now     time.Time
-	policy  Policy
-	rev     uint64
-	rooms   []*room
-	jobs    map[string]*Job
-	tiers   map[string]int
-	active  map[string]int         // Live attempts and this pass's starts, per project.
-	service map[serviceKey]float64 // Recent service plus live attempts (fair share).
-	starts  map[serviceKey]int     // This pass's starts per project, tier and resource family.
-	groups  map[groupKey][]*Job
-	waiting map[string]bool // Ready jobs without an attempt.
+	now      time.Time
+	policy   Policy
+	rev      uint64
+	rooms    []*room
+	jobs     map[string]*Job
+	tiers    map[string]int
+	active   map[string]int         // Live attempts and this pass's starts, per project.
+	service  map[serviceKey]float64 // Recent service plus live attempts (fair share).
+	starts   map[serviceKey]int     // This pass's starts per project, tier and resource family.
+	groups   map[groupKey][]*Job
+	waiting  map[string]bool // Ready jobs without an attempt.
+	scarcity map[string]int
+	// only is the one machine a waiting job can start on now, and demand how
+	// many waiting jobs have that machine as their only opening (openings): other work
+	// leaves it for them (the queue's pending.only and placement.demand).
+	first    map[string][]float64 // R6's first runs by sizing platform.
+	only     map[string]string
+	openings map[string]int
 }
 
 type groupKey struct {
@@ -45,7 +52,8 @@ type serviceKey struct {
 func Place(s Snapshot, clock Clock) Plan {
 	p := &pass{now: clock.Now(), policy: s.Policy, rev: s.Revision, jobs: make(map[string]*Job), tiers: make(map[string]int),
 		active: make(map[string]int), service: make(map[serviceKey]float64), starts: make(map[serviceKey]int),
-		groups: make(map[groupKey][]*Job), waiting: make(map[string]bool)}
+		groups: make(map[groupKey][]*Job), waiting: make(map[string]bool), scarcity: scarcities(s.Machines),
+		only: make(map[string]string), openings: make(map[string]int), first: s.FirstRuns}
 	plan := Plan{Revision: s.Revision, Waiting: make(map[string]Reason)}
 	byID := make(map[string]*room)
 	for i := range s.Machines {
@@ -99,7 +107,24 @@ func Place(s Snapshot, clock Clock) Plan {
 		})
 	}
 	p.memoryStops(&plan)
+	for _, g := range p.groups {
+		for _, j := range g {
+			var open []string
+			for _, r := range p.rooms {
+				if _, reason := p.fit(j, r); reason.Kind == "" {
+					open = append(open, r.m.ID)
+				}
+			}
+			if len(open) == 1 {
+				p.only[j.ID] = open[0]
+				p.openings[open[0]]++
+			}
+		}
+	}
 	for j := p.next(); j != nil; j = p.next() {
+		if m := p.only[j.ID]; m != "" {
+			p.openings[m]--
+		}
 		p.place(j, &plan)
 	}
 	return plan
@@ -224,9 +249,9 @@ func weight(k Wait) int {
 }
 
 // better is the queue's route order (compareRoutes) over the facts the
-// snapshot carries: the least valuable machine (MY-18), then the measured
-// faster route, a warm shared-input cache, no preparation, and the smaller
-// machine.
+// snapshot carries: the least scarce machine (MY-18, projectScarcity), a
+// CPU route off a machine with cards, the measured faster route, a warm
+// shared-input cache, no preparation, the smaller machine, then its ID.
 func (p *pass) better(j *Job, a, b *route) bool {
 	runtime := func(rt *route) time.Duration {
 		if rt.size.durationKnow {
@@ -234,10 +259,42 @@ func (p *pass) better(j *Job, a, b *route) bool {
 		}
 		return 0
 	}
+	scarcity := func(rt *route) int {
+		v := p.scarcity[rt.r.m.ID]
+		if rt.backend == "cpu" && len(rt.r.m.Cards) > 0 {
+			v++
+		}
+		return v
+	}
 	ra, rb := runtime(a), runtime(b)
-	return cmp.Or(cmp.Compare(a.r.scarcity(a.backend == "cpu"), b.r.scarcity(b.backend == "cpu")),
+	return cmp.Or(prefer(a.hintsFit, b.hintsFit), cmp.Compare(p.openings[a.r.m.ID], p.openings[b.r.m.ID]), cmp.Compare(scarcity(a), scarcity(b)),
 		prefer(ra > 0, rb > 0), cmp.Compare(ra, rb), prefer(warm(j, a.r.m), warm(j, b.r.m)),
-		prefer(!a.prepare, !b.prepare), cmp.Compare(a.r.m.RAM.Capacity, b.r.m.RAM.Capacity), cmp.Compare(a.r.m.ID, b.r.m.ID)) < 0
+		prefer(!a.prepare, !b.prepare), cmp.Compare(a.r.m.MemoryTotal, b.r.m.MemoryTotal), cmp.Compare(a.r.m.ID, b.r.m.ID)) < 0
+}
+
+// scarcities is each machine's scarce-host value (projectScarcity): for
+// each card backend it has, how many reporting machines lack that backend.
+// A departed machine or an out card supplies nothing.
+func scarcities(machines []Machine) map[string]int {
+	supply := map[string]int{}
+	has := make([]map[string]bool, len(machines))
+	for i, m := range machines {
+		has[i] = map[string]bool{}
+		for _, c := range m.Cards {
+			if m.Gone || c.Off || has[i][c.Backend] {
+				continue
+			}
+			has[i][c.Backend] = true
+			supply[c.Backend]++
+		}
+	}
+	out := map[string]int{}
+	for i, m := range machines {
+		for b := range has[i] {
+			out[m.ID] = max(out[m.ID], len(machines)-supply[b])
+		}
+	}
+	return out
 }
 
 // warm reports a machine that holds every shared input the job reads.
@@ -282,6 +339,7 @@ func (p *pass) take(j *Job, rt *route) {
 		if !c.Unified {
 			c.slack -= rt.cardE
 			c.holders++
+			c.tiers = append(c.tiers, h.tier)
 			c.exclusive = c.exclusive || whole
 			h.cards[c.ID] = rt.cardE
 		}
@@ -309,8 +367,15 @@ type route struct {
 	prepare  bool
 	setup    *cardRoom // The card a device setup runs on.
 	alone    bool      // It needs the machine to itself.
+	hintsFit bool      // Its declared sizes fit what is free there now.
 }
 
+// fit is the best route the job has on the machine. Each card backend is its
+// own view of the machine (the queue's machineTargets), so a job never
+// carries one backend's platform onto another's card. Among views that can
+// start now the queue's variant order picks: fewer cards, then the lowest
+// variant ID (backend, then card). Fences are checked card by card, so a
+// flexible job takes an idle sibling before it waits on a fenced card.
 func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 	m, n := r.m, j.Needs
 	switch {
@@ -321,31 +386,74 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 	case !subset(n.Isolation, m.Isolation):
 		return nil, cannot("isolation", m.ID, "can't isolate it as required")
 	}
-	rt := &route{r: r, backend: "cpu", cores: max(1, n.Cores)}
-	if len(n.Backends) > 0 {
-		matched := false
+	var bases []*route
+	if len(n.Backends) == 0 {
+		bases = []*route{{r: r, backend: "cpu"}}
+	} else {
+		by := map[string]*route{}
 		var off *cardRoom
 		for _, c := range r.cards {
 			if !accepts(n.Backends, c.Backend) || n.Pin.Device != "" && c.ID != n.Pin.Device {
 				continue
 			}
-			matched = true
 			if c.Off {
-				off = c
+				off = cmp.Or(off, c)
 				continue
 			}
-			rt.usable = append(rt.usable, c)
+			if by[c.Backend] == nil {
+				by[c.Backend] = &route{r: r, backend: c.Backend, unified: c.Unified}
+				bases = append(bases, by[c.Backend])
+			}
+			by[c.Backend].usable = append(by[c.Backend].usable, c)
 		}
-		if !matched {
+		switch {
+		case len(bases) == 0 && off == nil:
 			return nil, cannot("backend", m.ID, "no accepted accelerator")
-		}
-		if len(rt.usable) == 0 {
+		case len(bases) == 0:
 			return nil, Reason{Kind: NeedsOwner, Code: "card_off", Machine: m.ID, Detail: "card " + off.ID + " is out: " + off.OffReason}
 		}
-		rt.backend, rt.unified = rt.usable[0].Backend, rt.usable[0].Unified
+		slices.SortFunc(bases, func(a, b *route) int { return cmp.Compare(a.backend, b.backend) })
 	}
+	var best, near *route
+	var why Reason
+	for _, base := range bases {
+		rt, reason := p.view(j, base)
+		switch {
+		case rt == nil:
+			why = cmp.Or(why, reason)
+		case reason.Kind == "":
+			if best == nil || variantBefore(rt, best) {
+				best = rt
+			}
+		case near == nil || weight(reason.Kind) > weight(why.Kind) || why.Code == "":
+			near, why = rt, reason
+		}
+	}
+	if best != nil {
+		return best, Reason{}
+	}
+	return near, why
+}
+
+// variantBefore is the queue's variant order (compareVariants).
+func variantBefore(a, b *route) bool {
+	ids := func(rt *route) []string {
+		out := []string{rt.backend}
+		for _, c := range rt.cards {
+			out = append(out, c.ID)
+		}
+		return out
+	}
+	return cmp.Or(cmp.Compare(len(a.cards), len(b.cards)), slices.Compare(ids(a), ids(b))) < 0
+}
+
+// view fills one backend's route: its shape and hard limits, then whether it
+// can start now.
+func (p *pass) view(j *Job, rt *route) (*route, Reason) {
+	r, m, n := rt.r, rt.r.m, j.Needs
+	rt.cores = max(1, n.Cores)
 	rt.platform = m.platform(rt.backend, rt.unified)
-	rt.size = expectedSize(j, rt.platform)
+	rt.size = expectedSize(j, rt.platform, 1)
 	if m.Cores > 0 && rt.cores > m.Cores {
 		return nil, cannot("cores", m.ID, "needs more cores than it has")
 	}
@@ -353,94 +461,191 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 		return nil, cannot("memory_capacity", m.ID, "needs "+trim(need)+" GiB, the pool holds "+trim(m.RAM.Capacity))
 	}
 	if !rt.unified && len(rt.usable) > 0 {
-		// A declared size or card floor larger than one card asks for a
-		// group; the floor is the group's, shared across its cards.
-		rt.cardN = 1
-		if total := max(n.CardHint, n.MinCard); n.Pin.Device == "" && total > 0 {
-			largest := 0.0
-			for _, c := range rt.usable {
-				largest = max(largest, c.Capacity)
-			}
-			rt.cardN = min(len(rt.usable), max(1, int(math.Ceil(total/largest))))
+		// A single card's hard floor is its own; a group's is each member's
+		// equal share (the queue's device_capacity check per target).
+		largest := 0.0
+		for _, c := range rt.usable {
+			largest = max(largest, c.Capacity)
 		}
-		rt.cardMin = n.MinCard / float64(rt.cardN)
 		physical := 0.0
 		for _, c := range r.cards {
-			if accepts(n.Backends, c.Backend) {
+			if c.Backend == rt.backend {
 				physical += c.Capacity
 			}
 		}
-		if max(n.CardHint, n.MinCard) > physical || !slices.ContainsFunc(rt.usable, func(c *cardRoom) bool { return c.Capacity >= max(rt.cardMin, known(rt.size.card, rt.size.cardKnown)) }) {
+		groups := len(groupSizes(n, rt.usable)) > 0
+		// Only a hard floor or a learned size vetoes a card: a declared card
+		// size is a hint, so with no card big enough the job still takes one
+		// (the queue offers the single card when no group fits the hint).
+		if n.MinCard > physical || !groups && (n.MinCard > largest || known(rt.size.card, rt.size.cardKnown) > largest) {
 			return nil, cannot("card_capacity", m.ID, "its cards are too small")
 		}
-		rt.measured = rt.usable[0].Measured && (rt.cardN == 1 || m.MeasuredGroups)
+		rt.measured = rt.usable[0].Measured
 	} else {
 		rt.measured = m.RAM.Measured && (rt.backend == "cpu" || m.OS == "darwin")
 	}
-	// A first run on unified memory, or at its floor on a measured Mac, holds
-	// the machine alone until it is measured (the queue's pool custody).
-	rt.alone = n.Exclusive == "host" || cold(j, rt.platform) && (rt.unified || rt.measured && m.OS == "darwin")
 	if j.Environment != "" && !slices.Contains(m.Environments, j.Environment) {
 		if !m.Builder {
 			return nil, cannot("environment", m.ID, "can't prepare its environment")
 		}
 		rt.prepare, rt.cores = true, 1 // A build needs one core (and the device for a device setup).
 	}
-	if m.Gone {
+	switch until := n.AvoidUntil[m.ID]; {
+	case m.Gone:
+		return rt, Reason{Kind: NeedsOwner, Code: "machine_off", Machine: m.ID, Detail: "the machine has left"}
+	case m.Disabled:
 		return rt, Reason{Kind: NeedsOwner, Code: "machine_off", Machine: m.ID, Detail: "the machine is off limits"}
-	}
-	if m.Silent {
+	case m.Silent:
 		return rt, Reason{Kind: WaitingForRoom, Code: "silent", Machine: m.ID, Detail: "the machine missed its check-in"}
-	}
-	if until := n.AvoidUntil[m.ID]; until.After(p.now) {
+	case until.After(p.now):
 		return rt, Reason{Kind: WaitingForRoom, Code: "host_cooldown", Machine: m.ID, Until: until, Detail: "it failed here; retries elsewhere first"}
+	case j.Yield != nil && j.Yield.Machine == m.ID && p.jobs[j.Yield.Demand] != nil:
+		return rt, Reason{Kind: WaitingForRoom, Code: "yielded", Machine: m.ID, Detail: "it moved off this machine for " + j.Yield.Demand}
 	}
-	if y := j.Yield; y != nil && y.Machine == m.ID && p.jobs[y.Demand] != nil {
-		return rt, Reason{Kind: WaitingForRoom, Code: "yielded", Machine: m.ID, Detail: "it moved off this machine for " + y.Demand}
+	rt.alone = n.Exclusive == "host"
+	if !rt.unified && len(rt.usable) > 0 {
+		// The card count a waiting job's fence keeps: one card when one can
+		// ever hold it, else the smallest group.
+		rt.cardN = 1
+		if sizes := groupSizes(n, rt.usable); len(sizes) > 0 && (n.MinCard > largestCard(rt.usable) || n.CardHint > largestCard(rt.usable)) {
+			rt.cardN = sizes[0]
+		}
+		rt.cardMin = n.MinCard / float64(rt.cardN)
 	}
-	if reason := p.room(j, rt); reason.Kind != "" {
+	cards, reason := p.room(j, rt)
+	if reason.Kind != "" {
 		return rt, reason
 	}
-	for _, f := range r.fences {
-		if !p.allows(f, j, rt) {
-			return rt, Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: m.ID, Detail: "kept for higher-ranked " + f.job.ID}
+	// Each candidate card set in the queue's variant order: declared hints
+	// that fit first, then fewer cards, then card ID. The first a fence
+	// allows wins.
+	measured := rt.measured
+	single := rt.size
+	shape := func(set []*cardRoom) {
+		rt.cards, rt.cardN = set, max(1, len(set))
+		// A group's card size is learned at its own card count.
+		rt.size.card, rt.size.cardKnown = single.card, single.cardKnown
+		if rt.cardN > 1 {
+			g := expectedSize(j, rt.platform, rt.cardN)
+			rt.size.card, rt.size.cardKnown = g.card, g.cardKnown
 		}
+		rt.cardMin = n.MinCard / float64(rt.cardN)
+		rt.measured = measured && (len(set) <= 1 || m.MeasuredGroups)
+		rt.cardE = p.cardCharge(j, rt)
+		rt.hintsFit = p.hintsFit(j, rt)
 	}
-	return rt, Reason{}
+	slices.SortStableFunc(cards, func(a, b []*cardRoom) int {
+		shape(a)
+		ha := rt.hintsFit
+		shape(b)
+		return cmp.Or(prefer(ha, rt.hintsFit), cmp.Compare(len(a), len(b)))
+	})
+	var blocked *fence
+	for _, set := range cards {
+		shape(set)
+		i := slices.IndexFunc(r.fences, func(f fence) bool { return !p.allows(f, j, rt) })
+		if i < 0 {
+			return rt, Reason{}
+		}
+		blocked = cmp.Or(blocked, &r.fences[i])
+	}
+	shape(cards[0])
+	return rt, Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: m.ID, Detail: "kept for higher-ranked " + blocked.job.ID}
 }
 
-// room checks what is free now and fills the sizes the route starts with.
-func (p *pass) room(j *Job, rt *route) Reason {
+// hintsFit is the queue's memoryHintsFit: a declared size that sizes the
+// route (no measurement yet) fits what is free there now.
+func (p *pass) hintsFit(j *Job, rt *route) bool {
+	n := j.Needs
+	host := n.HostRAM
+	if rt.unified {
+		host += n.CardHint
+	}
+	if !rt.measured && !rt.size.ramKnown && host > 0 && (!rt.r.known || host > rt.r.capped()) {
+		return false
+	}
+	if rt.unified || len(rt.cards) == 0 || rt.measured || rt.size.cardKnown || n.CardHint == 0 {
+		return true
+	}
+	least := rt.cards[0].slack
+	for _, c := range rt.cards {
+		least = min(least, c.slack)
+	}
+	return n.CardHint <= float64(len(rt.cards))*least
+}
+
+func largestCard(cards []*cardRoom) float64 {
+	v := 0.0
+	for _, c := range cards {
+		v = max(v, c.Capacity)
+	}
+	return v
+}
+
+// groupSizes are the card counts the queue offers as groups (groupTargets,
+// groupFits): n cards only when no fewer cards hold the declared card size
+// in equal shares.
+func groupSizes(n Needs, usable []*cardRoom) []int {
+	total := max(n.CardHint, n.MinCard)
+	if n.Pin.Device != "" || total == 0 {
+		return nil
+	}
+	totals := make([]float64, 0, len(usable))
+	for _, c := range usable {
+		totals = append(totals, c.Capacity)
+	}
+	slices.SortFunc(totals, func(a, b float64) int { return cmp.Compare(b, a) })
+	var out []int
+	floor := 0.0
+	for k := 2; k <= len(totals); k++ {
+		floor = max(floor, float64(k-1)*totals[k-2])
+		if total > floor {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// room checks what is free now, fills the RAM the route starts with, and
+// returns the card sets it may start on, in variant order.
+func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
 	r, m, n := rt.r, rt.r.m, j.Needs
+	none := [][]*cardRoom{nil}
 	if h := r.whole(); h != nil && !(rt.prepare && !h.whole) {
 		if h.alone && !h.whole {
-			return Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID, Detail: "a first run holds it alone until it is measured"}
+			return nil, Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID, Detail: "a first run holds it alone until it is measured"}
 		}
-		return Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "a whole-host job holds it"}
+		return nil, Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "a whole-host job holds it"}
 	}
 	if n.Exclusive == "host" && (len(r.holders) > 0 || len(r.preparing) > 0) {
-		return Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "waits for the machine to empty"}
-	}
-	if rt.alone && !rt.prepare && len(r.holders) > 0 {
-		return Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID, Detail: "a first run here starts alone"}
+		return nil, Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "waits for the machine to empty"}
 	}
 	if rt.prepare {
-		return p.build(j, rt)
+		reason := p.build(j, rt)
+		return [][]*cardRoom{rt.cards}, reason
 	}
 	if r.setup != "" && rt.backend != "cpu" {
-		return Reason{Kind: WaitingForRoom, Code: "device_setup", Machine: m.ID, Detail: "a device setup holds card " + r.setup}
+		return nil, Reason{Kind: WaitingForRoom, Code: "device_setup", Machine: m.ID, Detail: "a device setup holds card " + r.setup}
 	}
 	if m.Slots > 0 && r.slots < 1 {
-		return waitFor("slots", m.ID, 1, float64(max(0, r.slots)), "slots")
+		return nil, waitFor("slots", m.ID, 1, float64(max(0, r.slots)), "slots")
 	}
 	if m.Cores > 0 && r.cores < rt.cores {
-		return waitFor("cores", m.ID, float64(rt.cores), float64(max(0, r.cores)), "cores")
+		return nil, waitFor("cores", m.ID, float64(rt.cores), float64(max(0, r.cores)), "cores")
 	}
 	if r.hasDisk && r.disk < n.Scratch || r.hasDisk && r.disk < 0 {
-		return waitFor("disk_floor", m.ID, n.Scratch, max(0, r.disk), "GiB of disk above the floor")
+		return nil, waitFor("disk_floor", m.ID, n.Scratch, max(0, r.disk), "GiB of disk above the floor")
 	}
 	if !r.known {
-		return Reason{Kind: WaitingForRoom, Code: "memory_unknown", Machine: m.ID, Detail: "no fresh memory reading"}
+		return nil, Reason{Kind: WaitingForRoom, Code: "memory_unknown", Machine: m.ID, Detail: "no fresh memory reading"}
+	}
+	// Pool custody (poolCustodyConflicts): a first CUDA run on unified memory,
+	// or a measured Mac offer at the 64 KiB floor, holds the pool alone; a
+	// hard floor or a prior peak sizes it beside others.
+	rt.alone = n.Exclusive == "host" || rt.backend == "cuda" && rt.unified && !rt.size.ramKnown && rt.size.prior == 0 ||
+		rt.measured && m.OS == "darwin" && !rt.size.ramKnown && max(n.MinRAM, rt.size.prior) <= minimumRAM
+	if rt.alone && len(r.holders) > 0 {
+		return nil, Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID, Detail: "a first run here starts alone"}
 	}
 	slack := r.capped()
 	switch {
@@ -448,7 +653,7 @@ func (p *pass) room(j *Job, rt *route) Reason {
 		// A declared floor beats a learned size (applyMinimum).
 		need := max(rt.size.ram, n.MinRAM)
 		if slack < need {
-			return waitFor("memory", m.ID, need, slack, "GiB")
+			return nil, waitFor("memory", m.ID, need, slack, "GiB")
 		}
 		rt.ram = need
 	case rt.measured:
@@ -456,7 +661,7 @@ func (p *pass) room(j *Job, rt *route) Reason {
 		// samples and stops hold the rest (memory v2 R6, measured offer).
 		need := max(n.MinRAM, rt.size.prior, minimumRAM)
 		if slack < need {
-			return waitFor("memory", m.ID, need, slack, "GiB")
+			return nil, waitFor("memory", m.ID, need, slack, "GiB")
 		}
 		rt.ram = need
 	case m.RAM.Declared:
@@ -464,54 +669,142 @@ func (p *pass) room(j *Job, rt *route) Reason {
 		// for the whole run; an earlier attempt's peak is its floor.
 		need := declared(j, rt)
 		if slack < need {
-			return waitFor("memory", m.ID, need, slack, "GiB")
+			return nil, waitFor("memory", m.ID, need, slack, "GiB")
 		}
 		rt.ram = need
 	default:
-		// A first run takes what nobody has claimed (R6).
+		// R6 without runs: a declared size when it fits and no first run on
+		// this platform says otherwise, else the platform's median first
+		// run, else what nobody has claimed (the queue's expected).
+		hint := n.HostRAM
+		if rt.unified {
+			hint += n.CardHint
+		}
+		first := p.first[sizing(rt.platform)]
 		need := max(n.MinRAM, rt.size.prior)
-		if slack <= 0 || slack < need {
-			return waitFor("memory", m.ID, max(need, r.reach()), slack, "GiB")
+		switch {
+		case hint > 0 && hint <= slack && len(first) == 0:
+			need = max(need, hint)
+		case len(first) > 0:
+			need = max(need, median(first))
+		default:
+			if slack <= 0 || slack < need {
+				return nil, waitFor("memory", m.ID, max(need, r.reach()), slack, "GiB")
+			}
+			rt.ram = slack
+			break
 		}
-		rt.ram = slack
-	}
-	if rt.backend == "cpu" {
-		return Reason{}
-	}
-	if rt.unified {
-		rt.cards = rt.usable[:1]
-		return Reason{}
-	}
-	var fits []*cardRoom
-	for _, c := range rt.usable {
-		if !c.known || c.exclusive || n.Exclusive == "device" && c.holders > 0 {
-			continue
-		}
-		// A first run on a card takes it whole (R6); a known size shares.
-		if rt.size.cardKnown && c.slack >= max(rt.size.card, rt.cardMin) || !rt.size.cardKnown && c.holders == 0 && c.slack > 0 && c.slack >= rt.cardMin {
-			fits = append(fits, c)
+		if rt.ram == 0 {
+			if slack < need {
+				return nil, waitFor("memory", m.ID, need, slack, "GiB")
+			}
+			rt.ram = need
 		}
 	}
-	if len(fits) < rt.cardN {
-		return waitFor("card", m.ID, float64(rt.cardN), float64(len(fits)), "free cards")
-	}
-	slices.SortStableFunc(fits, func(a, b *cardRoom) int { return cmp.Or(cmp.Compare(a.slack, b.slack), cmp.Compare(a.ID, b.ID)) })
-	rt.cards = fits[:rt.cardN]
-	slices.SortFunc(rt.cards, func(a, b *cardRoom) int { return cmp.Compare(a.ID, b.ID) })
 	switch {
+	case rt.backend == "cpu":
+		return none, Reason{}
+	case rt.unified:
+		return [][]*cardRoom{rt.usable[:1]}, Reason{}
+	}
+	tier := p.tiers[j.ID]
+	free := func(c *cardRoom, k int) bool {
+		// Tier isolation (deviceTiersSettled): on CUDA and XPU nothing starts
+		// on a card beside a different tier's holder. A newcomer joins only
+		// running holders that share (deviceCoTenants, cardSettled).
+		if !c.known || c.exclusive || c.stopping > 0 || n.Exclusive == "device" && c.holders > 0 ||
+			isolatesTiers(c.Backend) && slices.ContainsFunc(c.tiers, func(t int) bool { return t != tier }) {
+			return false
+		}
+		size := rt.size
+		if k > 1 {
+			g := expectedSize(j, rt.platform, k)
+			size.card, size.cardKnown = g.card, g.cardKnown
+		}
+		trial := &route{r: r, size: size, cardMin: n.MinCard / float64(k), cardN: k, cards: []*cardRoom{c},
+			measured: rt.measured && (k == 1 || m.MeasuredGroups)}
+		if c.Capacity < trial.cardMin {
+			return false
+		}
+		// An incoming group not offered from measurements joins no holder
+		// (deviceCoTenants refuses an unmeasured group).
+		if k > 1 && !trial.measured && c.holders > 0 {
+			return false
+		}
+		// A first run on a card takes it whole (R6); a known or declared size
+		// shares.
+		if size.cardKnown {
+			return c.slack >= p.cardCharge(j, trial)
+		}
+		// A first run takes the card alone. Charged the whole card, it needs
+		// only some room free; a declared or measured charge must fit.
+		charge := p.cardCharge(j, trial)
+		if charge >= c.Capacity {
+			charge = 0
+		}
+		return c.holders == 0 && c.slack > 0 && c.slack >= max(trial.cardMin, charge)
+	}
+	var sets [][]*cardRoom
+	for _, c := range rt.usable {
+		if free(c, 1) {
+			sets = append(sets, []*cardRoom{c})
+		}
+	}
+	// Single cards in variant order: card ID, whatever the inventory order.
+	slices.SortFunc(sets, func(a, b []*cardRoom) int { return cmp.Compare(a[0].ID, b[0].ID) })
+	for _, k := range groupSizes(n, rt.usable) {
+		// A group is the cards with the most free memory now (groupTargets).
+		group := slices.Clone(rt.usable)
+		slices.SortStableFunc(group, func(a, b *cardRoom) int { return cmp.Compare(b.slack, a.slack) })
+		group = group[:k]
+		if !slices.ContainsFunc(group, func(c *cardRoom) bool { return !free(c, k) }) {
+			slices.SortFunc(group, func(a, b *cardRoom) int { return cmp.Compare(a.ID, b.ID) })
+			sets = append(sets, group)
+		}
+	}
+	if len(sets) == 0 {
+		return nil, waitFor("card", m.ID, 1, 0, "free cards")
+	}
+	return sets, Reason{}
+}
+
+// hinted is a card route sized from its declaration (the queue's estimate
+// path): a worker that doesn't sample attempts, or a card group not offered
+// from measurements.
+func (p *pass) hinted(rt *route) bool {
+	return rt.r.m.RAM.Declared || rt.cardN > 1 && !rt.measured
+}
+
+// cardCharge is the per-card charge a route starts with.
+func (p *pass) cardCharge(j *Job, rt *route) float64 {
+	switch {
+	case rt.unified || len(rt.cards) == 0:
+		return 0
 	case rt.size.cardKnown:
-		rt.cardE = max(rt.size.card, rt.cardMin)
+		return max(rt.size.card, rt.cardMin)
 	case rt.measured:
 		// A measured route starts a first card run at its floor while it
 		// holds the card alone.
-		rt.cardE = max(rt.cardMin, minimumRAM)
-	default:
-		// Elsewhere it is charged the whole card: a failed allocation can
-		// land on a co-tenant (R6).
-		rt.cardE = rt.cards[0].Capacity
+		return max(rt.cardMin, minimumRAM)
+	case p.hinted(rt):
+		// The declared card size's equal share, within what the card has
+		// free now; a hard floor beats it.
+		share := j.Needs.CardHint / float64(rt.cardN)
+		for _, c := range rt.cards {
+			if c.known {
+				share = min(share, c.slack)
+			}
+		}
+		return max(share, rt.cardMin)
 	}
-	return Reason{}
+	// Elsewhere it is charged the whole card: a failed allocation can land on
+	// a co-tenant (R6).
+	return rt.cards[0].Capacity
 }
+
+// isolatesTiers is the queue's backend rule (isolateTiers): XPU teardown can
+// reset shared engines and CUDA co-tenants can grow past reservations.
+func isolatesTiers(backend string) bool { return backend == "cuda" || backend == "xpu" }
 
 // build checks a preparation's own needs: the worker's one build turn, a
 // core and the disk floor, and for a device setup its card with no other
