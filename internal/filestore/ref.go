@@ -17,18 +17,23 @@ import (
 	"syscall"
 )
 
-// Ref identifies bytes independently of their name or owner.
-type Ref struct {
+// FileRef identifies bytes independently of their name or owner. The names
+// FileRef and FileManifest are part of the published wire schemas.
+type FileRef struct {
 	SHA256    string `json:"sha256" yaml:"sha256"`
 	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
 }
 
-// Manifest names the files of one input set, result or save.
-type Manifest map[string]Ref
+type Ref = FileRef
+
+// FileManifest names the files of one input set, result or save.
+type FileManifest map[string]FileRef
+
+type Manifest = FileManifest
 
 var ErrIntegrity = errors.New("file does not match its SHA-256 and size")
 
-func (r Ref) Validate() error {
+func (r FileRef) Validate() error {
 	hash, err := hex.DecodeString(r.SHA256)
 	if err != nil || len(hash) != sha256.Size || r.SHA256 != strings.ToLower(r.SHA256) || r.SizeBytes < 0 {
 		return errors.New("file requires lowercase SHA-256 and nonnegative size")
@@ -81,7 +86,7 @@ func ValidateManifest(files Manifest) (int64, error) {
 	return size, nil
 }
 
-func (m Manifest) Validate() error {
+func (m FileManifest) Validate() error {
 	_, err := ValidateManifest(m)
 	return err
 }

@@ -491,16 +491,3 @@ func (q *Queue) indexTouchedRecords() {
 		}
 	}
 }
-
-func (q *Queue) touchedJobs() map[string]*Job {
-	out := map[string]*Job{}
-	for id := range q.records.jobs {
-		out[id] = q.s.Jobs[id]
-	}
-	for id := range q.records.submissions {
-		if r := q.s.Submissions[id]; r != nil && r.Job != nil {
-			out[r.JobID] = r.Job
-		}
-	}
-	return out
-}

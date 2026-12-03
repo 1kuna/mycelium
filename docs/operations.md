@@ -699,14 +699,6 @@ myce install queue --config QUEUE_CONFIG --file-store-bytes 214748364800 \
   --file-store-production-reserve 17179869184 --dry-run   # then without --dry-run
 ```
 
-A project owner can release finished jobs' files early. The plan is read-only;
-apply is irreversible for exactly the planned jobs:
-
-```sh
-myce file release plan --project NAME JOB_ID... > release-plan.json
-myce file release apply --accept-expiry release-plan.json
-```
-
 Use `myce env list` and `myce env get NAME` to inspect the environment
 catalog. Inspect checkpoint evidence with `myce status JOB_ID --history`.
 

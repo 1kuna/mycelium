@@ -35,12 +35,6 @@ type FileInputClaim struct {
 	Released     bool      `json:"released,omitempty"`
 }
 
-func (c FileInputClaim) equal(other FileInputClaim) bool {
-	return c.ID == other.ID && c.Project == other.Project && c.Class == other.Class && c.File == other.File &&
-		c.At.Equal(other.At) && c.Allocated == other.Allocated && c.Released == other.Released &&
-		c.LastIssuedAt.Equal(other.LastIssuedAt) && c.SettledAt.Equal(other.SettledAt)
-}
-
 func (c FileInputClaim) lastIssuance() time.Time {
 	if c.LastIssuedAt.After(c.At) {
 		return c.LastIssuedAt
@@ -72,7 +66,11 @@ func (q *Queue) replaceInputClaims(claims map[string]FileInputClaim, changed ...
 // original map for rollback.
 func (q *Queue) editInputClaims(id string) map[string]FileInputClaim {
 	if q.records == nil || !q.records.updating || !q.records.editingInputClaims {
-		q.replaceInputClaims(maps.Clone(q.s.FileInputClaims), id)
+		claims := maps.Clone(q.s.FileInputClaims)
+		if claims == nil {
+			claims = map[string]FileInputClaim{}
+		}
+		q.replaceInputClaims(claims, id)
 	} else {
 		q.replaceInputClaims(q.s.FileInputClaims, id)
 	}

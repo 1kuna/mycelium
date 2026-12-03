@@ -88,6 +88,9 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 	if err != nil {
 		return err
 	}
+	if t.Accepted != nil {
+		t.Accepted(offset) // Where this attempt starts: what the queue already holds.
+	}
 	source := &uploadSource{reader: file, digest: sha256.New()}
 	if err := source.skip(offset); err != nil {
 		return err
@@ -230,7 +233,7 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 		return err
 	}
 	if st, err := os.Lstat(dest); err == nil && !st.Mode().IsRegular() {
-		return errors.New("download destination is not a regular file")
+		return errors.New("download destination is a symlink or special file")
 	}
 	f, err := os.OpenFile(dest, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {

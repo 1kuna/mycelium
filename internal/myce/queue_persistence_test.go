@@ -407,3 +407,9 @@ func BenchmarkQueuePersistenceSplitDiagnostic(b *testing.B) {
 		}
 	}
 }
+
+func (c FileInputClaim) equal(other FileInputClaim) bool {
+	return c.ID == other.ID && c.Project == other.Project && c.Class == other.Class && c.File == other.File &&
+		c.At.Equal(other.At) && c.Allocated == other.Allocated && c.Released == other.Released &&
+		c.LastIssuedAt.Equal(other.LastIssuedAt) && c.SettledAt.Equal(other.SettledAt)
+}

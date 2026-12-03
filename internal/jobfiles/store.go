@@ -40,10 +40,6 @@ func (s Store) Open(ctx context.Context, ref Ref) (*os.File, error) {
 	return s.blobs().Open(ctx, ref)
 }
 
-func (s Store) Put(ctx context.Context, ref Ref, src io.Reader) error {
-	return s.blobs().Put(ctx, ref, src)
-}
-
 func syncDir(root *os.Root, path string) error {
 	dir, err := root.Open(path)
 	if err != nil {
