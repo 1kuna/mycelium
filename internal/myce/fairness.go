@@ -59,7 +59,7 @@ func (q *Queue) weight(project string) float64 {
 // Resource families have separate ledgers: GPU seconds cannot be converted to
 // CPU core-seconds. CPU admission/accounting is supplied by the core ledger slice.
 func fairResourceFamily(s Spec) string {
-	if !s.Needs.cpuOnly() && (s.Needs.MemoryGB > 0 || s.Needs.Model != "") {
+	if !s.Needs.cpuOnly() && s.Needs.MemoryGB > 0 {
 		return "gpu"
 	}
 	return "cpu"
@@ -506,12 +506,10 @@ func (q *Queue) validateProjectCapacity(j *Job) error {
 			possible := false
 			for _, candidate := range extensionJobs(j, &copy, false) {
 				value := *candidate
-				if candidate.Spec.Needs.Model == "" {
-					// These are intent checks over the project's allowed
-					// machines. Only hard job minimums can reject a route.
-					value.Spec.Needs.HostMemoryGB = candidate.Spec.Needs.MinHostMemoryGB
-					value.Spec.Needs.MemoryGB = candidate.Spec.Needs.MinDeviceMemoryGB
-				}
+				// These are intent checks over the project's allowed machines.
+				// Only hard job minimums can reject a route.
+				value.Spec.Needs.HostMemoryGB = candidate.Spec.Needs.MinHostMemoryGB
+				value.Spec.Needs.MemoryGB = candidate.Spec.Needs.MinDeviceMemoryGB
 				// Preserve this candidate's frozen policy before suppressing extension
 				// qualification. Public isolation text and other alternatives grant nothing.
 				value.Spec.Isolation, value.Spec.Reason = "sandboxed", ""

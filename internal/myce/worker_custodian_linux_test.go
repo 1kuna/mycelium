@@ -169,7 +169,7 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 }
 
 func TestPriorBootCustodianRetainsUncertainCustody(t *testing.T) {
-	for _, kind := range []string{"manager", "malformed-birth", "current-process", "missing-physical-receipt", "execution", "scope", "preparation", "external"} {
+	for _, kind := range []string{"manager", "malformed-birth", "current-process", "missing-physical-receipt", "execution", "scope", "preparation"} {
 		t.Run(kind, func(t *testing.T) {
 			w := recoveryWorker(t)
 			w.custodianAbsent = func(context.Context, string) error { return nil }
@@ -197,8 +197,6 @@ func TestPriorBootCustodianRetainsUncertainCustody(t *testing.T) {
 				v.State.Cgroup = "/sys/fs/cgroup/another-scope/attempt"
 			case "preparation":
 				v.State.Preparation = "preparation-outstanding.json"
-			case "external":
-				v.State.Job.Spec.Run.Docker = true
 			}
 			dir := custodianDir(s.dir)
 			name := custodianName(v.ID, "snapshot")

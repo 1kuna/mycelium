@@ -155,11 +155,10 @@ type Spec struct {
 	// Typed placement reasons keep the corresponding authored selector strict.
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
-	Portable       bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
-	OutputDelivery string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"`
-	Isolation      string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
-	Reason         string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
-	SharedInputs   map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
+	Portable     bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
+	Isolation    string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
+	Reason       string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
+	SharedInputs map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	// ModelSnapshots name exact hub snapshots exposed read-only as MYCE_MODEL_<NAME>.
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 	// PrepareSource extracts the validated CLI snapshot before member launch,
@@ -345,7 +344,7 @@ func (s Spec) Validate() error {
 		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
+	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
 		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
 	}
 	// A missing figure is estimated by the queue, not a

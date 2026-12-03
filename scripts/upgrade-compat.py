@@ -343,7 +343,8 @@ def reservation_lists(candidate, previous, scratch):
             try:
                 command([str(cli[1]), "reserve", "list", "--queue", url, "--token", "upgrade-fixture"], env=env)
             except RuntimeError as error:
-                assert "unknown command" in str(error).lower(), (name, str(error)[-600:])
+                message = str(error).lower()
+                assert "unknown command" in message or "route_unknown" in message, (name, str(error)[-600:])
             else:
                 raise AssertionError(f"{name}: myce reserve list was not rejected generically")
             if queue is candidate:

@@ -296,7 +296,7 @@ func SelectEntry(a Adapter, name string, platform ...string) (SelectedEntry, []b
 		p.Needs = myce.ResourceNeeds{}
 		p.Environment = myce.Environment{}
 		p.Check = nil
-	} else if n := &p.Needs; reflect.ValueOf(n.Platform).IsZero() && n.GPU == nil && n.Model == "" && n.MinDeviceMemoryGB == 0 {
+	} else if n := &p.Needs; reflect.ValueOf(n.Platform).IsZero() && n.GPU == nil && n.MinDeviceMemoryGB == 0 {
 		n.Platform = DefaultNeeds().Platform
 	}
 	if err := lowerAdapterPieces(&p, e.Pieces); err != nil {

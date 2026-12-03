@@ -207,7 +207,7 @@ myce result JOB_ID --out DIR
 
 It downloads accepted output and verifies each file. Fetch within 72 hours
 (the default retention), then check the content against your task. [Results](references/results.md)
-covers failed-attempt files, large outputs and asynchronous NAS copies.
+covers failed-attempt files and large outputs.
 
 ## Control
 

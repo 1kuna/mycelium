@@ -292,27 +292,15 @@ Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator
 maintenance you created.
 
-### Upgrading past the NAS output delivery removal
+### Upgrading after request fields are removed
 
-The release that removes NAS output delivery (MY-69) changes how a job that
-still has `output_delivery` publishes its results. Before rolling it out, check
-the status history for unfinished jobs with `output_delivery` set:
+The current queue reads stored jobs from earlier releases with its persisted
+state decoder. Values for fields removed from the request schema are ignored
+there. HTTP request decoding remains strict, so removed fields receive the
+generic unknown-field error. No field-specific migration step is required.
 
-- **None:** upgrade in the usual order.
-- **Some:** let them finish under the previous release first, or update the
-  queue host before the workers that may run them.
-
-Mixed versions behave differently in each direction:
-
-- **Previous-release worker, this queue:** the worker's reservation is refused
-  with the generic unknown-field error. It keeps the frozen result on disk, and a
-  worker on this release publishes it to the queue store after the upgrade.
-- **This worker, previous-release queue:** the previous queue refuses the
-  completion with `worker_complete_invalid`, because no reservation was made.
-- **Upload already acknowledged before the upgrade:** this release no longer
-  holds pending outputs, so the queue may collect that copy. The worker still
-  has the frozen bytes in the attempt's result folder, and an operator can
-  recover them from there by hand.
+Run the adjacent-release compatibility check before the release, then follow
+the ordinary rolling-upgrade order.
 
 ### Preserve accepted work evidence across a release
 

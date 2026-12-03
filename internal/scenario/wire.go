@@ -123,7 +123,6 @@ type Advanced struct {
 	Isolation        string     `json:"isolation,omitempty"`
 	ExclusiveDevice  bool       `json:"exclusive_device,omitempty"`
 	Disk             *DiskNeeds `json:"disk,omitempty"`
-	OutputDelivery   string     `json:"output_delivery,omitempty"`
 	Resumable        bool       `json:"resumable,omitempty"`
 	CheckpointPolicy string     `json:"checkpoint,omitempty"`
 }

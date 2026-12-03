@@ -36,9 +36,23 @@ func TestRejectedRequestsUseGenericErrorsAndAppearInStatus(t *testing.T) {
 	if status != http.StatusNotFound || body["code"] != "route_unknown" {
 		t.Fatalf("removed route = %d %#v", status, body)
 	}
-	status, body = request(http.MethodPost, "/api/jobs", `{"output_delivery":"async_nas"}`)
-	if status != http.StatusBadRequest || body["code"] != "request_invalid" || body["field"] != "output_delivery" {
-		t.Fatalf("removed field = %d %#v", status, body)
+	for _, tc := range []struct {
+		name, body, field string
+	}{
+		{name: "output delivery", body: `{"output_delivery":"async_nas"}`, field: "output_delivery"},
+		{name: "docker", body: `{"run":{"command":["true"],"docker":true}}`, field: "docker"},
+		{name: "needs model", body: `{"needs":{"model":"old-model"}}`, field: "model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := request(http.MethodPost, "/api/jobs", tc.body)
+			if status != http.StatusBadRequest || body["code"] != "request_invalid" || body["error"] != rejectionMessages["request_invalid"] || body["field"] != tc.field {
+				t.Fatalf("removed field = %d %#v", status, body)
+			}
+		})
+	}
+	status, body = request(http.MethodPost, "/api/jobs", `{"name":"nested-model","project":"test","priority":"experiment","run":{"command":["true"],"env":{"model":"nested"}},"needs":{"platform":"any"}}`)
+	if status != http.StatusOK {
+		t.Fatalf("nested model rejected = %d %#v", status, body)
 	}
 
 	var statusView CompactStatus
@@ -55,12 +69,15 @@ func TestRejectedRequestsUseGenericErrorsAndAppearInStatus(t *testing.T) {
 		}
 	}
 	requestJSON()
-	if len(statusView.RejectedRequests) != 2 {
+	if len(statusView.RejectedRequests) != 4 {
 		t.Fatalf("rejected requests = %#v", statusView.RejectedRequests)
 	}
 	if statusView.RejectedRequests[0].Route != "GET /v1/chat/completions" || statusView.RejectedRequests[0].Field != "" ||
-		statusView.RejectedRequests[1].Route != "POST /api/jobs" || statusView.RejectedRequests[1].Field != "output_delivery" ||
-		statusView.RejectedRequests[0].Count != 1 || statusView.RejectedRequests[1].Count != 1 {
+		statusView.RejectedRequests[1].Route != "POST /api/jobs" || statusView.RejectedRequests[1].Field != "docker" ||
+		statusView.RejectedRequests[2].Route != "POST /api/jobs" || statusView.RejectedRequests[2].Field != "model" ||
+		statusView.RejectedRequests[3].Route != "POST /api/jobs" || statusView.RejectedRequests[3].Field != "output_delivery" ||
+		statusView.RejectedRequests[0].Count != 1 || statusView.RejectedRequests[1].Count != 1 ||
+		statusView.RejectedRequests[2].Count != 1 || statusView.RejectedRequests[3].Count != 1 {
 		t.Fatalf("counts = %#v", statusView.RejectedRequests)
 	}
 }

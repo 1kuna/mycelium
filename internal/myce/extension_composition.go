@@ -68,7 +68,7 @@ func (e Extension) validateVariants() error {
 		if err := normalizeResources(&resources); err != nil {
 			return err
 		}
-		if v.Needs.CPUCores < 0 || v.Needs.Model != "" || !validMemoryValue(v.Needs.MemoryGB) || !validMemoryValue(v.Needs.HostMemoryGB) || v.Needs.Platform.Any || len(v.Needs.Platform.Required)+len(v.Needs.Platform.Preferred) > 0 {
+		if v.Needs.CPUCores < 0 || !validMemoryValue(v.Needs.MemoryGB) || !validMemoryValue(v.Needs.HostMemoryGB) || v.Needs.Platform.Any || len(v.Needs.Platform.Required)+len(v.Needs.Platform.Preferred) > 0 {
 			return errors.New("variant needs require finite nonnegative CPU/GPU/RAM figures; target owns platform")
 		}
 		if err := v.Execution.validate(); err != nil {

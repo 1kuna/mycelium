@@ -22,12 +22,6 @@ type RunSpec struct {
 	Workdir  string            `json:"workdir,omitempty" yaml:"workdir,omitempty"`
 	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Sidecars []NativeSidecar   `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
-
-	Docker           bool     `json:"docker,omitempty" yaml:"docker,omitempty"`
-	DockerNetwork    string   `json:"docker_network,omitempty" yaml:"docker_network,omitempty"`
-	DockerMemoryGB   float64  `json:"docker_memory_gb,omitempty" yaml:"docker_memory_gb,omitempty"`
-	DockerMemorySwap *float64 `json:"docker_memory_swap,omitempty" yaml:"docker_memory_swap,omitempty"`
-	DockerSidecars   []any    `json:"docker_sidecars,omitempty" yaml:"docker_sidecars,omitempty"`
 }
 
 type GPUSelection struct {
@@ -47,7 +41,6 @@ type ResourceNeeds struct {
 	MinDeviceMemoryGB float64       `json:"min_device_memory_gb,omitempty" yaml:"min_device_memory_gb,omitempty"`
 	MinCPUCores       int           `json:"min_cpu_cores,omitempty" yaml:"min_cpu_cores,omitempty"`
 	Platform          Platform      `json:"platform" yaml:"platform"`
-	Model             string        `json:"model,omitempty" yaml:"model,omitempty"`
 }
 
 type ExecutionSpec struct {

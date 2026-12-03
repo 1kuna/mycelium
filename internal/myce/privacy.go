@@ -295,7 +295,7 @@ func statusJobInputs(job *Job) Job {
 		"expected_minutes", "extension", "extension_check.automatic",
 		"extension_check.directory", "extension_check.reserve", "extension_digest",
 		"fan_out", "files", "give_up_at", "inputs", "isolation",
-		"output_delivery", "output_destination", "output_retention", "outputs", "prepare_source", "profile_memory",
+		"output_destination", "output_retention", "outputs", "prepare_source", "profile_memory",
 		"program.args", "program.file", "reason", "require_target", "requirement_reasons", "resident", "resume_compatibility", "run",
 		"shared_inputs", "size_hint", "targets",
 	}}

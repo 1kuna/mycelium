@@ -186,7 +186,6 @@ func workerOwned(name string) bool {
 type ResultTransfer struct {
 	Directory          string // Existing exact-attempt publication directory.
 	Parent             string // Managed root whose path to Directory must survive restart.
-	LegacySpool        string // Optional predecessor output spool, opened only for recovery.
 	Exited             bool
 	FreezeBeforeUpload bool
 	RetainStage        bool
@@ -236,16 +235,6 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 	defer journal.Close()
 	local := blobStore{Dir: filepath.Join(r.Directory, "blobs")}
 	sourceDir := record.Workdir
-	fromLegacy := false
-	if !record.Frozen && r.LegacySpool != "" {
-		legacy, err := r.readLegacyResult()
-		if err == nil && maps.Equal(legacy, record.Files) {
-			sourceDir = filepath.Join(r.LegacySpool, "data")
-			fromLegacy = true
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-	}
 	remaining := Manifest{}
 	seen := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(record.Files)) {
@@ -256,16 +245,14 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 		remaining[name] = ref
 		seen[ref.SHA256] = true
 	}
-	if !record.Frozen && (r.FreezeBeforeUpload || fromLegacy) {
+	if !record.Frozen && r.FreezeBeforeUpload {
 		for name, ref := range remaining {
 			if err := r.freeze(ctx, local, false, sourceDir, name, ref); err != nil {
 				return nil, &ResultTransferError{Name: name, Cause: err}
 			}
 		}
-		if !fromLegacy {
-			if err := r.checkResult(ctx, record); err != nil {
-				return nil, err
-			}
+		if err := r.checkResult(ctx, record); err != nil {
+			return nil, err
 		}
 		record.Frozen = true
 		if err := saveResultRecord(root, record); err != nil {
@@ -424,16 +411,6 @@ func (r ResultTransfer) loadResult(ctx context.Context, root *os.Root) (ResultRe
 	if !errors.Is(err, os.ErrNotExist) {
 		return ResultRecord{}, err
 	}
-	if r.LegacySpool != "" {
-		files, err := r.readLegacyResult()
-		if err == nil {
-			record.Files = files
-			return record, saveResultRecord(root, record)
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return ResultRecord{}, err
-		}
-	}
 	work, err := os.OpenRoot(record.Workdir)
 	if err != nil {
 		return ResultRecord{}, &ResultManifestError{Step: "output_path", Cause: err}
@@ -528,28 +505,6 @@ func saveResultRecord(root *os.Root, record ResultRecord) error {
 		return err
 	}
 	return writeRecord(root, "outputs.json", data)
-}
-
-func (r ResultTransfer) readLegacyResult() (Manifest, error) {
-	root, err := os.OpenRoot(r.LegacySpool)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	f, err := OpenRegular(root, "manifest.json")
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	var saved struct {
-		Attempt
-		Policy string   `json:"policy"`
-		Files  Manifest `json:"files"`
-	}
-	if err := json.NewDecoder(f).Decode(&saved); err != nil || saved.Policy != "local-spool/1" || saved.Attempt != r.Record.Owner {
-		return nil, errors.New("conflicting legacy output manifest")
-	}
-	return saved.Files, ValidateOutputs(r.Record.Outputs, saved.Files)
 }
 
 func (r ResultTransfer) freeze(ctx context.Context, store blobStore, frozen bool, sourceDir, name string, ref Ref) error {

@@ -79,7 +79,7 @@ func validateYieldContract(s Spec) error {
 }
 
 func finiteYieldJob(j *Job) bool {
-	return j.Spec.Needs.Model == "" && j.Spec.FanOut == nil && j.Batch == nil && j.Spec.ExtensionCheck == nil
+	return j.Spec.FanOut == nil && j.Batch == nil && j.Spec.ExtensionCheck == nil
 }
 func (q *Queue) yieldContractMatches(j *Job, m *Machine) bool {
 	if j.Spec.Needs.cpuOnly() {
