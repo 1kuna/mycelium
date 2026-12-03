@@ -172,7 +172,7 @@ type Job struct {
 		Machine          string `json:"machine"`
 		ReleaseConfirmed bool   `json:"release_confirmed"`
 	} `json:"copies"`
-	Spec         struct {
+	Spec struct {
 		Files FileManifest `json:"files"`
 	} `json:"spec"`
 	ResumeFiles  *FileCheckpoint `json:"resume_files"`

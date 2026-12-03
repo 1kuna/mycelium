@@ -31,7 +31,7 @@ type cutConnection struct {
 
 type silentWriter struct{ header http.Header }
 
-func (w *silentWriter) Header() http.Header       { return w.header }
+func (w *silentWriter) Header() http.Header         { return w.header }
 func (w *silentWriter) Write(p []byte) (int, error) { return len(p), nil }
 func (w *silentWriter) WriteHeader(int)             {}
 
