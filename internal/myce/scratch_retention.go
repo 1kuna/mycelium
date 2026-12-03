@@ -45,7 +45,11 @@ func (a API) registerAttemptFiles(mux *requestMux) {
 			return
 		}
 		q := a.Queue
-		unlock := requestLock(r.Context(), &q.mu)
+		unlock, err := q.lockUploadRead(r.Context())
+		if err != nil {
+			respondOperation(w, nil, err, "attempt_files_invalid")
+			return
+		}
 		disposition := q.attemptFilesDisposition(request)
 		unlock()
 		respondOperation(w, disposition, nil, "attempt_files_invalid")
@@ -83,7 +87,7 @@ func (q *Queue) attemptFilesBatch(ctx context.Context, request AttemptFilesBatch
 	if len(request.Attempts) == 0 {
 		return reply, nil
 	}
-	unlock, err := requestObservationLock(ctx, &q.mu)
+	unlock, err := q.lockUploadRead(ctx)
 	if err != nil {
 		return AttemptFilesBatchReply{}, err
 	}
