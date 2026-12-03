@@ -514,10 +514,11 @@ func (p *pass) view(j *Job, rt *route) (*route, Reason) {
 	rt.alone = n.Exclusive == "host" || rt.backend == "cuda" && rt.unified && !rt.size.ramKnown && rt.size.prior == 0 ||
 		rt.measured && m.OS == "darwin" && !rt.size.ramKnown && max(n.MinRAM, rt.size.prior) <= minimumRAM
 	if !rt.unified && len(rt.usable) > 0 {
-		// The card count a waiting job's fence keeps: one card when one can
-		// ever hold it, else the smallest group.
+		// The card count a waiting job's fence keeps: one card unless a hard
+		// floor needs a group (a declared size is only a hint, and the job
+		// takes one card when no group is free).
 		rt.cardN = 1
-		if sizes := groupSizes(n, rt.usable); len(sizes) > 0 && (n.MinCard > largestCard(rt.usable) || n.CardHint > largestCard(rt.usable)) {
+		if sizes := groupSizes(n, rt.usable); len(sizes) > 0 && n.MinCard > largestCard(rt.usable) {
 			rt.cardN = sizes[0]
 		}
 		rt.cardMin = n.MinCard / float64(rt.cardN)

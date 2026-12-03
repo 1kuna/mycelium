@@ -221,6 +221,61 @@ func GenerateScript(seed int64, steps int) Script {
 	return s
 }
 
+// CostScript is the planner's cost fixture: twelve hosts of every kind, a
+// few runs that teach sizes and durations, then queued work until 500 jobs
+// are live, most of them waiting.
+func CostScript() Script {
+	s := Script{Seed: 0, Weights: map[string]float64{"p1": 4, "p2": 2}}
+	kinds := []string{"cpu", "cpu", "cpu", "cpu", "cuda", "cuda", "cuda", "xpu", "xpu", "unified-cuda", "mac", "mixed"}
+	for i, kind := range kinds {
+		m := ScriptMachine{ID: "c" + strconv.Itoa(i+1), Kind: kind, Cores: 16, RAM: 64, Owners: 2, Sampled: true}
+		switch kind {
+		case "cuda", "xpu":
+			m.Cards = []ScriptCard{{Backend: kind, GB: 16}, {Backend: kind, GB: 16}}
+			m.Measured = kind == "xpu"
+		case "unified-cuda":
+			m.RAM, m.Owners = 119, 19
+			m.Cards = []ScriptCard{{Backend: "cuda", GB: 56}}
+		case "mac":
+			m.Cards = []ScriptCard{{Backend: "metal", GB: 64}}
+		case "mixed":
+			m.Cards = []ScriptCard{{Backend: "cuda", GB: 16}, {Backend: "xpu", GB: 8}}
+		}
+		s.Machines = append(s.Machines, m)
+	}
+	var works []ScriptJob
+	for i, w := range []struct {
+		backend string
+		cores   int
+		ram     float64
+		card    float64
+	}{{"", 1, 1, 0}, {"", 2, 4, 0}, {"", 4, 8, 0}, {"any", 1, 2, 4}, {"cuda", 2, 4, 6}, {"xpu", 1, 2, 4}, {"any", 2, 6, 2}, {"", 1, 0.5, 0}} {
+		for _, p := range []string{"p1", "p2", "p3"} {
+			works = append(works, ScriptJob{Work: "w" + strconv.Itoa(i), Project: p, Backend: w.backend, Cores: w.cores, PeakRAM: w.ram, PeakCard: w.card, Seconds: 3})
+		}
+	}
+	works[0].Class, works[4].Class = "production", "production"
+	s.Steps = append(s.Steps, ScriptStep{Op: "beat"})
+	label := 0
+	submit := func(w ScriptJob) {
+		label++
+		s.Steps = append(s.Steps, ScriptStep{Op: "submit", Label: "j" + strconv.Itoa(label), Job: &w})
+	}
+	for _, w := range works {
+		submit(w)
+	}
+	for range 5 {
+		s.Steps = append(s.Steps, ScriptStep{Op: "beat"})
+	}
+	for label < 500 {
+		w := works[label%len(works)]
+		w.Seconds = 600
+		submit(w)
+	}
+	s.Steps = append(s.Steps, ScriptStep{Op: "beat"}, ScriptStep{Op: "beat"})
+	return s
+}
+
 // Trace is what one backend did with a script: its decisions step by step,
 // the submissions it refused, and how well it filled the machines.
 type Trace struct {
@@ -263,6 +318,8 @@ type ReplayOptions struct {
 	Observe func(path string, request, reply any)
 	// Idle names, for each idle unit, the queued jobs whose work fits it.
 	Idle func(machine, unit string, jobs []string)
+	// Finally runs after the last step, while the backend is still open.
+	Finally func()
 }
 
 type simAttempt struct {
@@ -347,6 +404,9 @@ func Replay(ctx context.Context, root string, open Open, s Script, opts ReplayOp
 		if state == "succeeded" {
 			r.fill.Done++
 		}
+	}
+	if opts.Finally != nil {
+		opts.Finally()
 	}
 	trace.Refused, trace.Fill = r.refused, r.fill
 	return trace, nil

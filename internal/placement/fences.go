@@ -14,9 +14,8 @@ import (
 // freeing for its job.
 type fence struct {
 	job    *Job
-	strict bool      // Nothing lower-ranked starts beside it.
-	claim  bool      // Room being freed for it now.
-	since  time.Time // When it began waiting.
+	strict bool // Nothing lower-ranked starts beside it.
+	claim  bool // Room being freed for it now.
 	// at is its earliest start behind the heads that outrank it; late, when
 	// later, its start behind every head above it, equal ranks included, which
 	// fair share and age may still reorder. Either is never when it is the
@@ -180,7 +179,7 @@ func (v view) freeCards(r *room, need demand) []string {
 	for _, c := range r.cards {
 		// Tier isolation (isolatesTiers): nothing joins a different tier there.
 		mixed := isolatesTiers(c.Backend) && slices.ContainsFunc(v.cardTiers[c.ID], func(t int) bool { return t != need.tier })
-		if !c.Off && !mixed && v.cardWhole[c.ID] == 0 && slices.Contains(need.cardIDs, c.ID) &&
+		if c.known && !c.Off && !mixed && v.cardWhole[c.ID] == 0 && slices.Contains(need.cardIDs, c.ID) &&
 			(!need.wholeCards || v.cardHolders[c.ID] == 0 && v.cardSlack[c.ID] > 0) && v.cardSlack[c.ID] >= need.cardE {
 			out = append(out, c.ID)
 		}
@@ -188,9 +187,10 @@ func (v view) freeCards(r *room, need demand) []string {
 	return out
 }
 
-// fits reports whether the demand fits the projection.
+// fits reports whether the demand fits the projection. A pool with no
+// fresh reading admits nothing, as now.
 func (v view) fits(r *room, need demand) bool {
-	if v.taken {
+	if v.taken || !r.known && need.ram > 0 {
 		return false
 	}
 	if need.whole {
@@ -330,7 +330,7 @@ func (p *pass) fence(j *Job) {
 		return
 	}
 	r := best.rt.r
-	f := fence{job: j, strict: best.need.whole, since: j.waitingSince(), at: best.at, need: best.need, cards: best.cards, held: len(r.holders)}
+	f := fence{job: j, strict: best.need.whole, at: best.at, need: best.need, cards: best.cards, held: len(r.holders)}
 	if best.behind && best.late.After(best.at) {
 		f.late, f.cards = best.late, best.lateCards
 	}

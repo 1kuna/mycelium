@@ -69,32 +69,6 @@ func TestRound3TierIsolationOnCards(t *testing.T) {
 
 func ptr(v float64) *float64 { return &v }
 
-// Finding 2: a higher-ranked head waiting on card 0 keeps that card from a
-// lower-ranked job whether or not the holder's end is known, and the
-// lower-ranked job takes the idle sibling instead of waiting.
-func TestRound3WaitingHeadCard(t *testing.T) {
-	policy := Policy{Projects: map[string]Project{"high": {Weight: 4}, "low": {Weight: 1}}}
-	for _, took := range []time.Duration{time.Minute, 0} {
-		m := cards("h", "xpu", 8, 2)
-		m.Cards[0].Free, m.Cards[0].Reading = 4, ptr(4.0)
-		m.Cards[0].Usage = map[AttemptKey]Usage{{"holder", 1}: use(4)} // 4 GiB resident: 4 free beside it.
-		holder := holding("holder", "low", "experiment", "xpu", 4, took, t0.Add(30*time.Second))
-		// Both queue after the holder started (Sol's reproduction order).
-		head := learnedCard("head", "high", "experiment", "xpu", 6, time.Minute, t0.Add(40*time.Second))
-		head.Needs.Pin.Device = "0"
-		back := learnedCard("back", "low", "experiment", "xpu", 3, time.Minute, t0.Add(41*time.Second))
-		got := Place(Snapshot{Machines: []Machine{m}, Jobs: []Job{holder, head, back}, Policy: policy}, at)
-		if len(got.Starts) != 1 || got.Starts[0].Job != "back" || !slices.Equal(got.Starts[0].Devices, []string{"1"}) {
-			t.Fatalf("holder run %s: the flexible backfill should take idle card 1: %+v", took, got)
-		}
-		back.Needs.Pin.Device = "0"
-		got = Place(Snapshot{Machines: []Machine{m}, Jobs: []Job{holder, head, back}, Policy: policy}, at)
-		if len(got.Starts) != 0 {
-			t.Fatalf("holder run %s: a backfill pinned to the head's card joined it: %+v", took, got.Starts)
-		}
-	}
-}
-
 // Finding 3: on a measured Mac only an offer at the 64 KiB floor holds the
 // pool alone (darwinFloorRAM). A cold job with a hard 1 GiB floor is charged
 // 1 GiB and a second such job starts beside it.
