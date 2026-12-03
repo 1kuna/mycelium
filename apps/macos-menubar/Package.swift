@@ -8,12 +8,15 @@ let package = Package(
         .executable(name: "MyceliumMenuBar", targets: ["MyceliumMenuBar"]),
     ],
     targets: [
-        // Pure state model and `myce` CLI access: no UI, fully unit-tested.
+        // `myce` and launchd access, OS usage counters and the pure state
+        // they map to. No UI.
         .target(name: "MyceliumMenuCore"),
-        .executableTarget(name: "MyceliumMenuBar", dependencies: ["MyceliumMenuCore"]),
+        // The menu-bar ring and the popover, renderable from plain values.
+        .target(name: "MyceliumMenuUI", dependencies: ["MyceliumMenuCore"]),
+        .executableTarget(name: "MyceliumMenuBar", dependencies: ["MyceliumMenuCore", "MyceliumMenuUI"]),
         .testTarget(
-            name: "MyceliumMenuCoreTests",
-            dependencies: ["MyceliumMenuCore"],
+            name: "MyceliumMenuTests",
+            dependencies: ["MyceliumMenuCore", "MyceliumMenuUI"],
             resources: [.copy("Fixtures")]
         ),
     ]

@@ -83,6 +83,7 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 			f.StringVar(&options.Instance, "instance", "", "Linux worker instance name, for one worker per card")
 			f.StringVar(&v.Device, "device", "", "card this instance owns")
 			f.Float64Var(&v.ReserveHostMemoryGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
+			f.BoolVar(&v.Personal, "personal", false, "the owner's own machine: it lends only while switched on from the menu bar, and fully while on")
 			f.Float64Var(&v.Detection.MemoryGB, "memory-gb", 0, "memory of a card that can't report it")
 			f.Var((*myce.NativeRootPaths)(&v.NativeReadRoots), "native-read-root", "folder native jobs may read (repeat; empty clears)")
 			f.Var((*myce.NativeRootPaths)(&v.NativeExecuteRoots), "native-exec-root", "folder native jobs may read and execute (repeat; empty clears)")

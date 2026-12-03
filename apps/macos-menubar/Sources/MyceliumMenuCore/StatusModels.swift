@@ -1,20 +1,11 @@
 import Foundation
 
-// The subset of `myce` JSON the menu reads. Every field is optional or
-// defaulted so a newer or older CLI never breaks decoding; unknown fields are
-// ignored.
-
-/// `myce status --json`: the compact fleet view.
+/// The part of `myce status --json` the app reads. Missing fields decode as
+/// empty and unknown fields are ignored, so the previous or next CLI release
+/// still decodes.
 public struct FleetStatus: Decodable, Sendable, Equatable {
-    public var hyphas: [Hypha]
     public var jobs: [Job]
     public var local: Local?
-
-    public struct Hypha: Decodable, Sendable, Equatable {
-        public var id: String
-        public var availability: String
-        public var running: Int
-    }
 
     public struct Job: Decodable, Sendable, Equatable {
         public var id: String
@@ -23,145 +14,82 @@ public struct FleetStatus: Decodable, Sendable, Equatable {
         public var state: String
         public var machine: String?
         public var since: Date?
-        public var reason: String?
+
+        public init(id: String, name: String = "", project: String = "", state: String, machine: String?, since: Date? = nil) {
+            self.id = id
+            self.name = name
+            self.project = project
+            self.state = state
+            self.machine = machine
+            self.since = since
+        }
+
+        enum CodingKeys: String, CodingKey { case id, name, project, state, machine, since }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+            project = try c.decodeIfPresent(String.self, forKey: .project) ?? ""
+            state = try c.decodeIfPresent(String.self, forKey: .state) ?? ""
+            machine = try c.decodeIfPresent(String.self, forKey: .machine)
+            since = try c.decodeIfPresent(Date.self, forKey: .since)
+        }
     }
 
     /// Filled by the CLI on this machine: the queue whose root serves the web
-    /// status page, and the host this Mac's installed worker reports as.
+    /// status page, and the host the installed worker reports as.
     public struct Local: Decodable, Sendable, Equatable {
         public var queue: String?
         public var host: String?
     }
 
-    enum CodingKeys: String, CodingKey { case hyphas, jobs, local }
+    enum CodingKeys: String, CodingKey { case jobs, local }
 
-    public init(hyphas: [Hypha] = [], jobs: [Job] = [], local: Local? = nil) {
-        self.hyphas = hyphas
+    public init(jobs: [Job] = [], local: Local? = nil) {
         self.jobs = jobs
         self.local = local
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        hyphas = try c.decodeIfPresent([Hypha].self, forKey: .hyphas) ?? []
         jobs = try c.decodeIfPresent([Job].self, forKey: .jobs) ?? []
         local = try c.decodeIfPresent(Local.self, forKey: .local)
     }
-}
 
-extension FleetStatus.Hypha {
-    enum CodingKeys: String, CodingKey { case id, availability, running }
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        availability = try c.decodeIfPresent(String.self, forKey: .availability) ?? ""
-        running = try c.decodeIfPresent(Int.self, forKey: .running) ?? 0
+    /// Jobs running on this Mac, oldest first. An installed Mac worker's name
+    /// is its host ID (Linux card instances are the only exception), so the
+    /// host the CLI reports names this Mac's machine.
+    public func localJobs() -> [LocalJob] {
+        guard let host = local?.host, !host.isEmpty else { return [] }
+        return jobs
+            .filter { $0.machine == host && ($0.state == "running" || $0.state == "stopping") }
+            .map { LocalJob(id: $0.id, name: $0.name.isEmpty ? $0.id : $0.name, project: $0.project, since: $0.since) }
+            .sorted { ($0.since ?? .distantFuture, $0.id) < ($1.since ?? .distantFuture, $1.id) }
+    }
+
+    /// The fleet's web status page: the queue's root, without credentials.
+    public var statusPage: URL? {
+        guard let queue = local?.queue, let url = URL(string: queue),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.host != nil, url.user == nil, url.password == nil
+        else { return nil }
+        return url.appending(path: "/")
     }
 }
 
-extension FleetStatus.Job {
-    enum CodingKeys: String, CodingKey { case id, name, project, state, machine, since, reason }
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        project = try c.decodeIfPresent(String.self, forKey: .project) ?? ""
-        state = try c.decodeIfPresent(String.self, forKey: .state) ?? ""
-        machine = try c.decodeIfPresent(String.self, forKey: .machine)
-        since = try c.decodeIfPresent(Date.self, forKey: .since)
-        reason = try c.decodeIfPresent(String.self, forKey: .reason)
-    }
-}
+/// A job on this Mac, without internals.
+public struct LocalJob: Equatable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var project: String
+    public var since: Date?
 
-/// `myce host status HOST`: queue maintenance policy and the workers on one
-/// physical host.
-public struct HostStatus: Decodable, Sendable, Equatable {
-    public var host: String
-    public var policy: Policy
-    public var workers: [Worker]
-
-    public struct Policy: Decodable, Sendable, Equatable {
-        /// "enabled", "drained" or "disabled".
-        public var mode: String
-        public var reason: String?
-        public init(mode: String, reason: String? = nil) {
-            self.mode = mode
-            self.reason = reason
-        }
-    }
-
-    public struct Worker: Decodable, Sendable, Equatable {
-        public var fresh: Bool
-        public var machine: Machine
-        public init(fresh: Bool, machine: Machine) {
-            self.fresh = fresh
-            self.machine = machine
-        }
-    }
-
-    public struct Machine: Decodable, Sendable, Equatable {
-        public var id: String
-        public var gone: Bool
-        public var leaving: Bool
-        public var availability: Availability?
-        /// Why the queue isn't placing new work here, e.g. "host_memory_pressure".
-        public var admissionReason: String?
-
-        enum CodingKeys: String, CodingKey { case id, gone, leaving, admissionReason = "admission_reason", capabilityProfile = "capability_profile" }
-        enum ProfileKeys: String, CodingKey { case availability }
-
-        public init(id: String, gone: Bool = false, leaving: Bool = false, availability: Availability? = nil, admissionReason: String? = nil) {
-            self.id = id
-            self.gone = gone
-            self.leaving = leaving
-            self.availability = availability
-            self.admissionReason = admissionReason
-        }
-        public init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            id = try c.decode(String.self, forKey: .id)
-            gone = try c.decodeIfPresent(Bool.self, forKey: .gone) ?? false
-            leaving = try c.decodeIfPresent(Bool.self, forKey: .leaving) ?? false
-            admissionReason = try c.decodeIfPresent(String.self, forKey: .admissionReason)
-            if c.contains(.capabilityProfile), try !c.decodeNil(forKey: .capabilityProfile) {
-                let p = try c.nestedContainer(keyedBy: ProfileKeys.self, forKey: .capabilityProfile)
-                availability = try p.decodeIfPresent(Availability.self, forKey: .availability)
-            }
-        }
-    }
-
-    /// The worker's owner-presence, power and heat decision.
-    public struct Availability: Decodable, Sendable, Equatable {
-        public var available: Bool
-        public var reason: String?
-        public init(available: Bool, reason: String? = nil) {
-            self.available = available
-            self.reason = reason
-        }
-    }
-
-    enum CodingKeys: String, CodingKey { case host, policy, workers }
-
-    public init(host: String, policy: Policy, workers: [Worker]) {
-        self.host = host
-        self.policy = policy
-        self.workers = workers
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
-        policy = try c.decodeIfPresent(Policy.self, forKey: .policy) ?? Policy(mode: "enabled")
-        workers = try c.decodeIfPresent([Worker].self, forKey: .workers) ?? []
-    }
-}
-
-extension HostStatus.Worker {
-    enum CodingKeys: String, CodingKey { case fresh, machine }
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        fresh = try c.decodeIfPresent(Bool.self, forKey: .fresh) ?? false
-        machine = try c.decode(HostStatus.Machine.self, forKey: .machine)
+    public init(id: String, name: String, project: String, since: Date?) {
+        self.id = id
+        self.name = name
+        self.project = project
+        self.since = since
     }
 }
 

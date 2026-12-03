@@ -1,0 +1,70 @@
+import AppKit
+import Foundation
+import MyceliumMenuCore
+@testable import MyceliumMenuUI
+import SwiftUI
+import Testing
+
+/// Renders the popover in light and dark through AppKit, as the menu-bar
+/// window draws it. Set MYCE_SCREENSHOTS to a folder to keep the PNGs.
+@MainActor
+@Suite("Popover snapshots")
+struct PopoverSnapshotTests {
+    static func render(_ state: PopoverState, dark: Bool, name: String) throws -> NSBitmapImageRep {
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let view = NSHostingView(rootView: PopoverView(state: state, choose: { _ in }, quit: {})
+            .background(Color(nsColor: .windowBackgroundColor)))
+        view.appearance = appearance
+        view.frame = NSRect(origin: .zero, size: view.fittingSize)
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = appearance
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        if let folder = ProcessInfo.processInfo.environment["MYCE_SCREENSHOTS"] {
+            let url = URL(filePath: folder).appending(path: "\(name)-\(dark ? "dark" : "light").png")
+            try #require(rep.representation(using: .png, properties: [:])).write(to: url)
+        }
+        return rep
+    }
+
+    /// Pixels close to Mycelium green in either appearance.
+    static func greenPixels(_ rep: NSBitmapImageRep) -> Int {
+        var count = 0
+        for x in stride(from: 0, to: rep.pixelsWide, by: 2) {
+            for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                if c.greenComponent - max(c.redComponent, c.blueComponent) > 0.2 { count += 1 }
+            }
+        }
+        return count
+    }
+
+    static func brightness(_ rep: NSBitmapImageRep) -> CGFloat {
+        rep.colorAt(x: 2, y: rep.pixelsHigh - 3)?.usingColorSpace(.sRGB)?.brightnessComponent ?? -1
+    }
+
+    @Test(arguments: [false, true])
+    func lending(dark: Bool) throws {
+        let rep = try Self.render(.previewLending, dark: dark, name: "on")
+        let off = try Self.render(.previewOff, dark: dark, name: "off")
+        #expect(rep.size.width == PopoverView.width)
+        #expect(rep.size.height > off.size.height + 100) // Chart, usage and jobs.
+        #expect(Self.greenPixels(rep) > 500) // The On segment and the history.
+        #expect(Self.greenPixels(off) == 0)
+        #expect(dark ? Self.brightness(rep) < 0.4 : Self.brightness(rep) > 0.8)
+    }
+
+    @Test func notSetUpHasNoControlInUse() throws {
+        let rep = try Self.render(PopoverState(phase: .notSetUp, laptop: false), dark: false, name: "not-set-up")
+        #expect(Self.greenPixels(rep) == 0)
+    }
+
+    @Test func menuBarRing() {
+        let off = MenuBarLabel.ring(phase: .off, share: 0)
+        let lending = MenuBarLabel.ring(phase: .lending, share: 0.38)
+        #expect(off.isTemplate && lending.isTemplate)
+        #expect(off.size == NSSize(width: 16, height: 16))
+    }
+}

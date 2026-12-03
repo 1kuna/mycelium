@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -166,7 +167,8 @@ func (m *installMatrixManager) run(ctx context.Context, name string, args ...str
 			if data == nil {
 				result = errors.New("missing fixture plist")
 			} else {
-				s.loaded, s.active = true, true
+				// Only RunAtLoad starts a job when launchd loads it.
+				s.loaded, s.active = true, bytes.Contains(data, []byte("<key>RunAtLoad</key><true/>"))
 				m.states[unit] = s
 				m.cached[unit] = data
 			}
@@ -363,6 +365,34 @@ func TestInstallSnapshotPublicationRollback(t *testing.T) {
 			}
 			f.assertRestored(t)
 		})
+	}
+}
+
+// A personal Mac's service never starts at login (MY-72); install still starts
+// it once and proves it runs, and a clean leave keeps it down.
+func TestInstallPersonalWorkerStartsOnlyWhenAsked(t *testing.T) {
+	f := newInstallMatrixFixture(t, "darwin", "worker", 0)
+	c := f.c
+	c.Personal = true
+	text := c.ServiceText()
+	if strings.Contains(text, "RunAtLoad") || strings.Contains(text, "SuccessfulExit") || !strings.Contains(text, "<key>Crashed</key><true/>") {
+		t.Fatalf("personal launch agent can start at login: %s", text)
+	}
+	var calls []string
+	run := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		return f.manager.run(ctx, name, args...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := Install(ctx, c, f.source, "synthetic-fixture", run); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(calls, func(call string) bool { return strings.HasPrefix(call, "launchctl kickstart") }) {
+		t.Fatalf("install did not start the personal service: %v", calls)
+	}
+	if !f.manager.states[filepath.Base(c.Service)].active {
+		t.Fatal("personal service is not running after install")
 	}
 }
 

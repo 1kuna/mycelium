@@ -53,6 +53,7 @@ func (a Availability) Summary() string {
 type availabilityPolicy struct {
 	clock        Clock
 	daily        bool
+	personal     bool // The owner lends it by switch; their presence never holds work.
 	laptop       bool
 	desktop      bool
 	last         time.Time
@@ -144,6 +145,12 @@ func (p *availabilityPolicy) evaluate(s OwnerSignals) Availability {
 	if !p.daily {
 		return a
 	}
+	if p.personal {
+		if heatReason != "" {
+			return wait(heatReason)
+		}
+		return a
+	}
 	if !s.IdleKnown || math.IsNaN(s.IdleSeconds) || math.IsInf(s.IdleSeconds, 0) || s.IdleSeconds < 0 {
 		return wait(ownerInputUnavailable)
 	}
@@ -181,8 +188,8 @@ type availabilityMonitor struct {
 	lane    hostProbeLane[OwnerSignals]
 }
 
-func newAvailabilityMonitor(clock Clock, daily, laptop, desktop bool) *availabilityMonitor {
-	m := &availabilityMonitor{policy: availabilityPolicy{clock: clock, daily: daily, laptop: laptop, desktop: desktop}}
+func newAvailabilityMonitor(clock Clock, daily, personal, laptop, desktop bool) *availabilityMonitor {
+	m := &availabilityMonitor{policy: availabilityPolicy{clock: clock, daily: daily, personal: personal, laptop: laptop, desktop: desktop}}
 	m.work, m.cancel = context.WithCancel(context.Background())
 	m.current = m.policy.evaluate(OwnerSignals{Power: "unknown", Heat: "unknown"})
 	if !m.current.Available {

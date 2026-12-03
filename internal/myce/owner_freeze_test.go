@@ -19,11 +19,13 @@ func stoppedOwnerProcess(pid int) bool {
 	return err == nil && strings.HasPrefix(strings.TrimSpace(string(state)), "T")
 }
 
-func TestOwnerFreezeOneTick(t *testing.T) {
-	clock := &workerFakeClock{now: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)}
-	monitor := newAvailabilityMonitor(clock, true, false, false)
+// startOwnerAttempt runs a two-process attempt under a presence monitor and
+// returns its control, the attempt, and the group leader and child pids.
+func startOwnerAttempt(t *testing.T, clock *workerFakeClock, personal bool) (*availabilityMonitor, *processControl, *process, int, int) {
+	t.Helper()
+	monitor := newAvailabilityMonitor(clock, true, personal, false, false)
 	monitor.sample(idleSignals())
-	control := processControl{clock: clock, availability: monitor}
+	control := &processControl{clock: clock, availability: monitor}
 	cmd := exec.Command("/bin/sh", "-c", "sleep 600 & wait")
 	cmd.SysProcAttr = commandProcessAttributes()
 	if err := cmd.Start(); err != nil {
@@ -55,6 +57,12 @@ func TestOwnerFreezeOneTick(t *testing.T) {
 		saveOutcome: func(memberOutcome) error { return nil },
 	}
 	control.set(p)
+	return monitor, control, p, pid, child
+}
+
+func TestOwnerFreezeOneTick(t *testing.T) {
+	clock := &workerFakeClock{now: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)}
+	monitor, control, p, pid, child := startOwnerAttempt(t, clock, false)
 
 	signals := idleSignals()
 	signals.IdleSeconds = 0
@@ -95,6 +103,30 @@ func TestOwnerFreezeOneTick(t *testing.T) {
 	control.apply()
 	if !p.killed || len(p.outcome.Signals) != 1 || p.outcome.Signals[0].OwnerStop != ownerPressureStop {
 		t.Fatalf("critical memory pressure did not record the forced release: %+v", p.outcome.Signals)
+	}
+}
+
+// A personal machine is lent by its owner's switch (MY-72): sustained owner
+// input over many control ticks neither freezes nor moves the attempt.
+func TestOwnerFreezePersonalMachineKeepsLentWork(t *testing.T) {
+	clock := &workerFakeClock{now: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)}
+	monitor, control, p, pid, child := startOwnerAttempt(t, clock, true)
+	active := idleSignals()
+	active.IdleSeconds = 0
+	for range 30 {
+		clock.Advance(time.Second)
+		monitor.sample(active)
+		control.apply()
+		if a := monitor.snapshot(); !a.Available {
+			t.Fatalf("owner input withdrew a lent machine: %s", a.Reason)
+		}
+		if p.frozenForOwner() || p.ownerFreezePending || p.ownerStop != "" || p.stopped || p.killed || p.stopAt != nil {
+			t.Fatalf("owner input froze or moved lent work: frozen=%t stop=%q stopped=%t killed=%t",
+				p.frozenForOwner(), p.ownerStop, p.stopped, p.killed)
+		}
+	}
+	if stoppedOwnerProcess(pid) || stoppedOwnerProcess(child) {
+		t.Fatal("owner input suspended the lent attempt's processes")
 	}
 }
 

@@ -95,6 +95,7 @@ Install takes only what it can't measure:
 | `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--instance NAME`, `--device SEL` (worker) | One Linux worker per card, and which card it owns. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
+| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Install starts it once to prove it runs. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |

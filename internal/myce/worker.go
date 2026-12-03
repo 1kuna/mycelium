@@ -87,6 +87,7 @@ type Worker struct {
 	nativeGPUDeviceProbe func(Worker, map[string]string) ([]string, error)
 
 	DailyUse       bool
+	Personal       bool // Owner presence doesn't freeze or move work (MY-72).
 	Laptop         bool
 	Desktop        bool
 	OwnerSignals   OwnerSignalSource
@@ -1812,7 +1813,7 @@ func (w Worker) Run(stop context.Context) error {
 		}
 	}
 
-	w.availability = newAvailabilityMonitor(w.Clock, w.DailyUse, w.Laptop, w.Desktop)
+	w.availability = newAvailabilityMonitor(w.Clock, w.DailyUse, w.Personal, w.Laptop, w.Desktop)
 	if w.OwnerSignals == nil {
 		w.OwnerSignals = workerOwnerSignals
 	}
