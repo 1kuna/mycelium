@@ -237,3 +237,26 @@ func TestPlacedUploadRecordClearsOnResume(t *testing.T) {
 		t.Fatal("the placed upload kept its record or lost its blob:", err)
 	}
 }
+
+// A queue that stopped after the last byte but before placing the upload
+// holds the full offset and no blob. Send finishes it with the final PATCH.
+func TestFullyWrittenUnplacedUploadFinishes(t *testing.T) {
+	f := newFixture(t)
+	data := []byte("written but never placed")
+	ref := RefOf(data)
+	if err := f.store.createUpload(declared(ref)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.store.uploadPath(ref.SHA256), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := f.store.readUpload(ref.SHA256); err != nil || info.Offset != ref.SizeBytes {
+		t.Fatalf("setup offset = %d (%v), want the full size", info.Offset, err)
+	}
+	if err := f.transfer.Send(t.Context(), bytes.NewReader(data), ref, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Has(ref); err != nil {
+		t.Fatal("the fully written upload was not placed:", err)
+	}
+}

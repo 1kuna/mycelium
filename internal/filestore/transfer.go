@@ -95,7 +95,10 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 	if err := source.skip(offset); err != nil {
 		return err
 	}
-	for offset < ref.SizeBytes {
+	// Send at least once: a full offset with no blob still needs the final
+	// PATCH that places it, after a queue stop between the last byte and the
+	// rename or a lost reply.
+	for first := true; first || offset < ref.SizeBytes; first = false {
 		n := min(ChunkBytes, ref.SizeBytes-offset)
 		body := &uploadBody{reader: io.LimitReader(source, n)}
 		response, err := t.Request(ctx, http.MethodPatch, endpoint, body, map[string]string{
