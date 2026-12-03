@@ -186,6 +186,33 @@ func TestMovePathCauses(t *testing.T) {
 	}
 }
 
+func TestCancelOverridesPlannedMove(t *testing.T) {
+	q, clock := fixture(t)
+	m := machine("one", "fake")
+	run := startedProduction(t, q, m, spec("production"))
+	if _, err := q.ChangeHostMaintenance(m.ID, HostMaintenanceRequest{Action: "disable", Stop: true}); err != nil {
+		t.Fatal(err)
+	}
+	planned := job(t, q, run.ID)
+	if planned.State != "stopping" || attemptMove(planned) != moveMaintenance {
+		t.Fatalf("maintenance did not request a move: state=%s move=%q", planned.State, attemptMove(planned))
+	}
+	if err := q.Cancel(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	cancelledJob := job(t, q, run.ID)
+	copy := cancelledJob.Copies[len(cancelledJob.Copies)-1]
+	if copy.StopCause != causeCancel || copy.MoveReason != "" {
+		t.Fatalf("cancel did not supersede planned move: cause=%q move=%q", copy.StopCause, copy.MoveReason)
+	}
+
+	clock.Advance(cancelledJob.StopAt.Sub(clock.Now()))
+	directive := q.stoppingAttemptDirective(cancelledJob)
+	if !directive.Stop || !directive.Kill || !directive.UserCancel || directive.MoveReason != "" || attemptResultMoves(directive, &Result{Error: ownerCheckpointStop, Interrupted: true, PoliteStop: true}) {
+		t.Fatalf("cancelled attempt still looked movable: %+v", directive)
+	}
+}
+
 func startedProduction(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 	t.Helper()
 	submit(t, q, s)

@@ -145,6 +145,10 @@ func (q *Queue) cancelJob(j *Job) {
 	for i := range j.Copies {
 		j.Copies[i].Recoverable = false
 	}
+	// Cancellation is terminal. It supersedes a planned move that may have
+	// been recorded before the user request, so the worker must discard the
+	// result instead of publishing a checkpoint for another attempt.
+	recordCause(j, causeCancel)
 	if j.State == "queued" || j.State == "paused" || j.State == "waiting" {
 		q.finishCancellation(j)
 	} else if !terminal(j.State) {

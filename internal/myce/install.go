@@ -566,9 +566,12 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 		return installPreparation{}, err
 	}
 	if original := tx.originals[c.Service]; existing && c.Role == "worker" && original.existed {
-		if err := validateWorkerUnitArgv(installed, original.data); err != nil {
+		var err error
+		legacy, err := migrateWorkerUnitArgv(installed, original.data)
+		if err != nil {
 			return installPreparation{}, err
 		}
+		c = mergeLegacyWorkerSettings(c, installed, legacy)
 	}
 	// Preview effective overrides before publication and check again after reload.
 	if c.Detection.OS == "linux" {
