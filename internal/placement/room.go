@@ -157,13 +157,10 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 			u = c.Usage[key]
 		}
 		commit := max(a.Card, a.HighWaterCard, u.HighWater, u.Footprint)
-		c.slack -= commit - u.Footprint
-		c.holders++
-		c.tiers = append(c.tiers, tier)
+		c.join(commit-u.Footprint, tier, whole)
 		if a.Stopping {
 			c.stopping++
 		}
-		c.exclusive = c.exclusive || whole
 		h.exclusive = whole
 		h.cards[c.ID], h.cardUse[c.ID] = commit, u.Footprint
 	}
@@ -172,6 +169,15 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 		h.end = a.Started.Add(took)
 	}
 	r.debit(h)
+}
+
+// join adds a holder to the card: the room it still takes there, its tier
+// (tier isolation) and whether it holds the card whole.
+func (c *cardRoom) join(slack float64, tier int, whole bool) {
+	c.slack -= slack
+	c.holders++
+	c.tiers = append(c.tiers, tier)
+	c.exclusive = c.exclusive || whole
 }
 
 // holdsCardsWhole is the queue's card custody (sharesDevice): a

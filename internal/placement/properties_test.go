@@ -1,7 +1,8 @@
 package placement
 
 // The planner's acceptance (MY-71): every plan keeps rank order, stays within
-// measured memory, protects production and is fenced and deterministic. Each
+// measured memory, protects production, starts work only where it may run,
+// stops work only as its cause allows, and is fenced and deterministic. Each
 // property is defined here from its ruling and checked on every plan the
 // harness makes. CheckRank also judges the old scheduler's offers, through a
 // mirror of its state, so the two can be counted the same way.
@@ -17,7 +18,7 @@ import (
 
 // Violation is one property a plan breaks.
 type Violation struct {
-	Property string // rank, memory, production, fencing or determinism
+	Property string // rank, memory, production, placement, fencing or determinism
 	Ruling   string
 	Detail   string
 }
@@ -34,7 +35,9 @@ func CheckPlan(s Snapshot, p Plan, clock Clock) []Violation {
 		c.machines[s.Machines[i].ID] = &s.Machines[i]
 	}
 	c.memory(p)
+	c.shortage(p)
 	c.production(p)
+	c.placement(p)
 	c.fencing(p)
 	c.determinism(p, clock)
 	c.out = append(c.out, CheckRank(s, p.Starts, p.Prepares, clock)...)
@@ -51,6 +54,21 @@ type checker struct {
 
 func (c *checker) fail(property, ruling, format string, args ...any) {
 	c.out = append(c.out, Violation{property, ruling, fmt.Sprintf(format, args...)})
+}
+
+func (c *checker) tier(j *Job) int { return c.s.Policy.tierIndex(j.Project, j.Class) }
+
+// weight is the job's project weight, its rank within a tier (MY-68).
+func (c *checker) weight(j *Job) float64 {
+	if w := c.s.Policy.Projects[j.Project].Weight; w > 0 {
+		return w
+	}
+	return 1
+}
+
+// below is MY-70's rank: a lower tier, or the same tier and a lower weight.
+func (c *checker) below(a, b *Job) bool {
+	return c.tier(a) > c.tier(b) || c.tier(a) == c.tier(b) && c.weight(a) < c.weight(b)
 }
 
 // live lists the live attempts on a machine.
@@ -210,6 +228,71 @@ func (c *checker) memory(p Plan) {
 	}
 }
 
+// shortage (MY-59, MY-60's R4): a memory stop answers a real shortage in the
+// pool it names, read from a fresh sample: the OS's pressure warning on RAM,
+// free memory inside keep, or the forecast one reaction time ahead below
+// zero. Its victim holds that pool.
+func (c *checker) shortage(p Plan) {
+	for _, st := range p.Stops {
+		m, j := c.machines[st.Machine], c.jobs[st.Job]
+		if st.Cause != "memory" || m == nil || j == nil {
+			continue
+		}
+		pl, card := &m.RAM, ""
+		if id, ok := strings.CutPrefix(st.Pool, "card/"); ok {
+			i := slices.IndexFunc(m.Cards, func(c Card) bool { return c.ID == id && !c.Unified })
+			if i < 0 {
+				c.fail("memory", "MY-60", "memory stop of %s on %s names no card pool %q", st.Job, m.ID, st.Pool)
+				continue
+			}
+			pl, card = &m.Cards[i].Pool, id
+		} else if st.Pool != "ram" {
+			c.fail("memory", "MY-60", "memory stop of %s on %s names no pool %q", st.Job, m.ID, st.Pool)
+			continue
+		}
+		if a := j.live(); a != nil && card != "" && !slices.Contains(a.Devices, card) {
+			c.fail("memory", "MY-60", "memory stop of %s for %s, a card it doesn't hold", st.Job, st.Pool)
+		}
+		short := pl.Free < 0 || pl.Forecast != nil && *pl.Forecast < 0 || pl.Pressure && card == ""
+		if pl.Stale || pl.Unknown || !short {
+			c.fail("memory", "MY-60", "memory stop of %s on %s %s: %.4g GiB free above keep, forecast %v, pressure %t, stale %t",
+				st.Job, m.ID, st.Pool, pl.Free, deref(pl.Forecast), pl.Pressure, pl.Stale || pl.Unknown)
+		}
+	}
+}
+
+// placement: a start lands only where the job may run: on its pinned
+// machine, card and OS/architecture, on a target it lists, and for
+// accelerator work on cards that are in and whose backend it accepts; CPU
+// work takes no card.
+func (c *checker) placement(p Plan) {
+	for _, st := range p.Starts {
+		j, m := c.jobs[st.Job], c.machines[st.Machine]
+		if j == nil || m == nil {
+			continue
+		}
+		n := j.Needs
+		if !runsOn(j, m) {
+			c.fail("placement", "job needs", "%s starts on %s, outside its pin %+v, targets %v or backends %v", st.Job, m.ID, n.Pin, n.Targets, n.Backends)
+			continue
+		}
+		if len(n.Backends) == 0 && len(st.Devices) > 0 || len(n.Backends) > 0 && len(st.Devices) == 0 {
+			c.fail("placement", "job needs", "%s (backends %v) starts with cards %v", st.Job, n.Backends, st.Devices)
+		}
+		for _, id := range st.Devices {
+			i := slices.IndexFunc(m.Cards, func(c Card) bool { return c.ID == id })
+			switch {
+			case i < 0:
+				c.fail("placement", "job needs", "%s starts on %s card %s, which it doesn't have", st.Job, m.ID, id)
+			case m.Cards[i].Off || n.Pin.Device != "" && n.Pin.Device != id ||
+				!slices.Contains(n.Backends, "any") && !slices.Contains(n.Backends, m.Cards[i].Backend):
+				c.fail("placement", "job needs", "%s starts on %s card %s (%s, out %t), outside its pin %q or backends %v",
+					st.Job, m.ID, id, m.Cards[i].Backend, m.Cards[i].Off, n.Pin.Device, n.Backends)
+			}
+		}
+	}
+}
+
 // admission is the reading a pool admits from, kept apart from the planner's
 // own: a pool with no reading, or a measured one whose sample is stale,
 // admits nothing; a measured pool admits its sample's free memory, any other
@@ -269,7 +352,7 @@ func (c *checker) usage(m *Machine, pl *Pool, a *Attempt) Usage {
 // another tier holds, and production that lower tiers keep waiting gets
 // their room.
 func (c *checker) production(p Plan) {
-	tier := func(j *Job) int { return c.s.Policy.tierIndex(j.Project, j.Class) }
+	tier := c.tier
 	for _, st := range p.Stops {
 		v := c.jobs[st.Job]
 		if v == nil {
@@ -286,6 +369,7 @@ func (c *checker) production(p Plan) {
 			if d == nil || v.Class == "production" || tier(v) != tier(d) {
 				c.fail("production", "MY-50", "rank reclaim stops %s (%s) for %s", st.Job, v.Class, st.For)
 			}
+			c.reclaim(st, v, d)
 		case "move":
 			if d == nil || v.Class == "production" && d.Class != "production" || tier(v) < tier(d) {
 				c.fail("production", "MY-50", "move stops %s (%s) for %s", st.Job, v.Class, st.For)
@@ -347,7 +431,82 @@ func (c *checker) production(p Plan) {
 			tiers[k] = append(tiers[k], tier(j))
 		}
 	}
+	c.needed(p)
 	c.progress(p)
+}
+
+// reclaim is MY-70's rank reclaim (#2660): only lower-ranked work yields. The
+// victim is finite resumable work of the demand's tier with a lower project
+// weight, and the demand is finite waiting work that has waited one
+// production start window (the queue's ProductionStartTimeout, 150 s).
+func (c *checker) reclaim(st Stop, v, d *Job) {
+	switch {
+	case d == nil:
+	case c.tier(v) != c.tier(d) || c.weight(v) >= c.weight(d):
+		c.fail("rank", "MY-70", "rank reclaim stops %s (tier %d, weight %g) for %s (tier %d, weight %g), which doesn't outrank it in its tier",
+			st.Job, c.tier(v), c.weight(v), st.For, c.tier(d), c.weight(d))
+	case !v.Resumable || v.Unbounded:
+		c.fail("rank", "MY-70", "rank reclaim stops %s, which can't resume (resumable %t) or has no end (unbounded %t)", st.Job, v.Resumable, v.Unbounded)
+	case d.Unbounded || d.live() != nil || c.now.Before(d.waitingSince().Add(150*time.Second)):
+		c.fail("rank", "MY-70", "rank reclaim for %s, which isn't finite work waiting since one start window (since %s)", st.For, d.waitingSince().Format(time.TimeOnly))
+	}
+}
+
+// needed (MY-50: priority covers only what production needs; MY-70: work
+// that can run concurrently does; MY-26 and #2660: only as many move as the
+// room needs): every stop made for a demand, a release, rank reclaim or move,
+// is on a machine the demand can run on, and none is redundant. Other
+// demands' claims come first, once all the work already stopping has
+// released (a first run's claim is charged all the room it then finds): with
+// the demand held back, that work and this plan's stops for other demands
+// release, and what Place then starts for work not below the demand stays.
+// The demand must then not start with all of its new stops, or any one of
+// them, left running.
+func (c *checker) needed(p Plan) {
+	byDemand := map[string][]Stop{}
+	var demands []string
+	for _, st := range p.Stops {
+		if st.Cause == "priority" || st.Cause == "rank" || st.Cause == "move" {
+			if _, seen := byDemand[st.For]; !seen {
+				demands = append(demands, st.For)
+			}
+			byDemand[st.For] = append(byDemand[st.For], st)
+		}
+	}
+	stopFor := map[string]string{}
+	for _, st := range p.Stops {
+		stopFor[st.Job] = st.For
+	}
+	planned := project(c.s, p.Starts, p.Prepares, nil, nil, c.now, c.now, false, time.Time{}, func(*Job) bool { return false })
+	for _, id := range demands {
+		d, mine := c.jobs[id], byDemand[id]
+		if d == nil {
+			continue
+		}
+		for _, st := range mine {
+			if !runsOn(d, c.machines[st.Machine]) {
+				c.fail("production", "MY-50", "%s stop of %s on %s, which %s can't run on", st.Cause, st.Job, st.Machine, id)
+			}
+		}
+		held := planned
+		held.Jobs = slices.Clone(planned.Jobs)
+		i := slices.IndexFunc(held.Jobs, func(j Job) bool { return j.ID == id })
+		held.Jobs[i].Paused = true
+		_, s := c.step(held, d, func(j *Job, a *Attempt) bool {
+			by, stopped := stopFor[j.ID]
+			return a.Stopping || stopped && by != id
+		})
+		s.Jobs[slices.IndexFunc(s.Jobs, func(j Job) bool { return j.ID == id })].Paused = false
+		if started, _ := c.step(s, d, func(*Job, *Attempt) bool { return false }); started {
+			c.fail("production", "MY-50", "%s starts without its %d stops", id, len(mine))
+			continue
+		}
+		for _, keep := range mine {
+			if started, _ := c.step(s, d, func(j *Job, _ *Attempt) bool { return stopFor[j.ID] == id && j.ID != keep.Job }); started {
+				c.fail("production", "MY-50", "%s stop of %s for %s is redundant: %s starts with it running", keep.Cause, keep.Job, id, id)
+			}
+		}
+	}
 }
 
 // move is MY-26's move legality: the demand records a hard reason for a
@@ -381,14 +540,6 @@ func (c *checker) move(st Stop, v, d *Job) {
 // run on, other than those inside their repeat-stop grace, must still not
 // start it.
 func (c *checker) progress(p Plan) {
-	tier := func(j *Job) int { return c.s.Policy.tierIndex(j.Project, j.Class) }
-	weight := func(j *Job) float64 {
-		if w := c.s.Policy.Projects[j.Project].Weight; w > 0 {
-			return w
-		}
-		return 1
-	}
-	below := func(a, b *Job) bool { return tier(a) > tier(b) || tier(a) == tier(b) && weight(a) < weight(b) }
 	acted := map[string]bool{}
 	for _, st := range p.Starts {
 		acted[st.Job] = true
@@ -400,47 +551,8 @@ func (c *checker) progress(p Plan) {
 	for _, st := range p.Stops {
 		stopFor[st.Job] = st.For
 	}
+	tier, step := c.tier, c.step
 	none := func(*Job) bool { return false }
-	// without is the snapshot once the chosen attempts have released.
-	without := func(s Snapshot, gone func(j *Job, a *Attempt) bool) Snapshot {
-		out := project(s, nil, nil, nil, nil, c.now, c.now, false, time.Time{}, none)
-		machines := map[string]*Machine{}
-		for k := range out.Machines {
-			machines[out.Machines[k].ID] = &out.Machines[k]
-		}
-		out.Jobs = slices.DeleteFunc(out.Jobs, func(j Job) bool {
-			a := j.live()
-			if a == nil || machines[a.Machine] == nil || !gone(&j, a) {
-				return false
-			}
-			if m := machines[a.Machine]; a.Session == m.Session {
-				release(&m.RAM, AttemptKey{j.ID, a.Number})
-				for k := range m.Cards {
-					if slices.Contains(a.Devices, m.Cards[k].ID) {
-						release(&m.Cards[k].Pool, AttemptKey{j.ID, a.Number})
-					}
-				}
-			}
-			return true
-		})
-		return out
-	}
-	// step releases the chosen attempts and reports whether H starts, and the
-	// snapshot with the starts for work not below H in place.
-	step := func(s Snapshot, h *Job, gone func(j *Job, a *Attempt) bool) (bool, Snapshot) {
-		s = without(s, gone)
-		plan := Place(s, fixed(c.now))
-		if acts(plan, h.ID) {
-			return true, s
-		}
-		var kept []Start
-		for _, st := range plan.Starts {
-			if j := c.jobs[st.Job]; j != nil && !below(j, h) {
-				kept = append(kept, st)
-			}
-		}
-		return false, project(s, kept, nil, nil, nil, c.now, c.now, false, time.Time{}, none)
-	}
 	planned := project(c.s, p.Starts, p.Prepares, nil, nil, c.now, c.now, false, time.Time{}, none)
 	for i := range c.s.Jobs {
 		h := &c.s.Jobs[i]
@@ -464,6 +576,43 @@ func (c *checker) progress(p Plan) {
 			c.fail("production", "MY-56", "production %s waits while lower-tier work holds room it could start in, and nothing releasing frees it", h.ID)
 		}
 	}
+}
+
+// step releases the chosen attempts and reports whether h starts, and the
+// snapshot with Place's starts for work not below h in place.
+func (c *checker) step(s Snapshot, h *Job, gone func(j *Job, a *Attempt) bool) (bool, Snapshot) {
+	none := func(*Job) bool { return false }
+	s = project(s, nil, nil, nil, nil, c.now, c.now, false, time.Time{}, none)
+	machines := map[string]*Machine{}
+	for k := range s.Machines {
+		machines[s.Machines[k].ID] = &s.Machines[k]
+	}
+	s.Jobs = slices.DeleteFunc(s.Jobs, func(j Job) bool {
+		a := j.live()
+		if a == nil || machines[a.Machine] == nil || !gone(&j, a) {
+			return false
+		}
+		if m := machines[a.Machine]; a.Session == m.Session {
+			release(&m.RAM, AttemptKey{j.ID, a.Number})
+			for k := range m.Cards {
+				if slices.Contains(a.Devices, m.Cards[k].ID) {
+					release(&m.Cards[k].Pool, AttemptKey{j.ID, a.Number})
+				}
+			}
+		}
+		return true
+	})
+	plan := Place(s, fixed(c.now))
+	if acts(plan, h.ID) {
+		return true, s
+	}
+	var kept []Start
+	for _, st := range plan.Starts {
+		if j := c.jobs[st.Job]; j != nil && !c.below(j, h) {
+			kept = append(kept, st)
+		}
+	}
+	return false, project(s, kept, nil, nil, nil, c.now, c.now, false, time.Time{}, none)
 }
 
 // runsOn reports whether the machine could ever run the job: its pin and

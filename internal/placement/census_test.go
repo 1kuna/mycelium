@@ -33,6 +33,9 @@ func TestCensus(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	for i, line := range lines[1:] {
 		f := strings.Split(line, "\t")
+		if len(f) == 7 {
+			f = append(f, "") // A row with no reason ends at its test.
+		}
 		if len(f) != 8 {
 			t.Fatalf("row %d has %d fields: %q", i+2, len(f), line)
 		}

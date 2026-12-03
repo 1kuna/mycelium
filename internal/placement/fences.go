@@ -836,11 +836,11 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 					c.slack += h.cardUse[c.ID]
 				}
 			case h.pass:
+				// A start made earlier in this pass keeps its custody and tier.
 				trial.ram -= h.ram
 				for _, c := range trial.cards {
 					if e, ok := h.cards[c.ID]; ok {
-						c.slack -= e
-						c.holders++
+						c.join(e, h.tier, h.exclusive)
 					}
 				}
 				trial.debit(h)
@@ -886,10 +886,8 @@ func (r *room) reserve(f fence, charge float64) float64 {
 	r.ram -= charge
 	for _, c := range r.cards {
 		if slices.Contains(f.cards, c.ID) {
-			c.slack -= f.need.cardE
-			c.holders++
-			c.tiers = append(c.tiers, f.need.tier)
-			c.exclusive = c.exclusive || f.need.wholeCards
+			c.join(f.need.cardE, f.need.tier, f.need.wholeCards)
+			h.exclusive = f.need.wholeCards
 			h.cards[c.ID] = f.need.cardE
 		}
 	}

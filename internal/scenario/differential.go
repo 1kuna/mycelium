@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -93,8 +94,9 @@ func ParseScript(data []byte) (Script, error) {
 
 // GenerateScript makes the script for a seed: one to three machines, a few
 // kinds of work across three weighted projects and both tiers, and a run of
-// submissions, beats and disturbances.
-func GenerateScript(seed int64, steps int) Script {
+// submissions, beats and disturbances. With long, a third of the seeds then
+// run for minutes (longPhase).
+func GenerateScript(seed int64, steps int, long bool) Script {
 	r := rand.New(rand.NewPCG(uint64(seed), 0x6d796365))
 	pick := func(vs ...float64) float64 { return vs[r.IntN(len(vs))] }
 	chance := func(p float64) bool { return r.Float64() < p }
@@ -218,7 +220,56 @@ func GenerateScript(seed int64, steps int) Script {
 	for range 5 {
 		s.Steps = append(s.Steps, ScriptStep{Op: "beat"})
 	}
+	if long {
+		s.Steps = append(s.Steps, longPhase(seed, s.Weights, works, jobs)...)
+	}
 	return s
+}
+
+// longPhase is what a third of the seeds do next: minutes-long runs of the
+// least-weighted project's work, mostly resumable, fill the machines, and for
+// about three minutes more work of every project keeps arriving behind them.
+// Rank reclaim (MY-70, #2660) acts only for a head that has waited one
+// production start window (150 s) behind finite resumable work of lower
+// weight, which the short phase above never reaches. It draws from its own
+// stream, so the steps before it are the same as without it.
+func longPhase(seed int64, weights map[string]float64, works []ScriptJob, jobs int) []ScriptStep {
+	r := rand.New(rand.NewPCG(uint64(seed), 0x6c6f6e67))
+	if r.IntN(3) != 0 {
+		return nil
+	}
+	weight := func(p string) float64 { return cmp.Or(weights[p], 1) }
+	low := "p1"
+	for _, p := range []string{"p2", "p3"} {
+		if weight(p) < weight(low) {
+			low = p
+		}
+	}
+	var steps []ScriptStep
+	submit := func(w ScriptJob) {
+		jobs++
+		steps = append(steps, ScriptStep{Op: "submit", Label: "j" + strconv.Itoa(jobs), Job: &w})
+	}
+	long := func(w ScriptJob) ScriptJob {
+		w.Work, w.Seconds, w.Resumable = w.Work+"-long", 120+r.IntN(480), r.Float64() < 0.7
+		return w
+	}
+	for range 4 + r.IntN(6) {
+		w := long(works[r.IntN(len(works))])
+		w.Project = low
+		submit(w)
+	}
+	for range 165 + r.IntN(30) {
+		if r.IntN(10) == 0 {
+			w := works[r.IntN(len(works))]
+			if r.IntN(2) == 0 {
+				w = long(w)
+			}
+			submit(w)
+		}
+		steps = append(steps, ScriptStep{Op: "beat"})
+	}
+	return steps
 }
 
 // CostScript is the planner's cost fixture: twelve hosts of every kind, a

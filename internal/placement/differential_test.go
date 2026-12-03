@@ -31,8 +31,10 @@ import (
 // its offers through a mirror of its state. Both runs measure fill
 // (scenario.Fill) from the simulated machines' ground truth.
 //
-// The quick gate runs the property checks on the fixed fast seeds. A sweep
-// adds the old scheduler and compares fill:
+// The quick gate runs the property checks on the fixed fast seeds, without
+// the generator's long phase, which makes a seed minutes long. A sweep and a
+// seed replay include it (rank reclaim needs it), and a sweep adds the old
+// scheduler and compares fill:
 //
 //	go test ./internal/placement -run TestDifferential -differential.seeds=2000
 //
@@ -90,13 +92,14 @@ type outcome struct {
 	old        scenario.Fill
 	idle       map[string]int // The planner's idle units by the waiting reason of the work that fit them.
 	refused    int            // Submissions the old queue refused, which the planner run skips too.
+	stops      map[string]int // The planner's stops by cause.
 	diverged   string         // Where the two runs first decided differently (firstDivergence).
 }
 
 // runSeed replays one script on the planner harness, and with compare on
 // the old scheduler first.
 func runSeed(t *testing.T, s scenario.Script, compare bool) (outcome, scenario.Trace, scenario.Trace, error) {
-	out := outcome{seed: s.Seed, idle: map[string]int{}}
+	out := outcome{seed: s.Seed, idle: map[string]int{}, stops: map[string]int{}}
 	var ref scenario.Trace
 	var opts scenario.ReplayOptions
 	var mu sync.Mutex
@@ -150,6 +153,9 @@ func runSeed(t *testing.T, s scenario.Script, compare bool) (outcome, scenario.T
 		}
 		h.check = func(snap placement.Snapshot, plan placement.Plan) {
 			out.plans++
+			for _, st := range plan.Stops {
+				out.stops[st.Cause]++
+			}
 			found := placement.CheckPlan(snap, plan, clock)
 			if len(found) > 0 && *diffTrace {
 				t.Logf("at %s:\n%s", clock.Now().Format("15:04:05.000"), placement.Describe(snap, plan, clock))
@@ -252,7 +258,7 @@ func TestDifferential(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s = scenario.GenerateScript(n, *diffSteps)
+			s = scenario.GenerateScript(n, *diffSteps, true)
 		} else {
 			data, err := os.ReadFile(*diffReplay)
 			if err != nil {
@@ -305,7 +311,7 @@ func TestDifferential(t *testing.T) {
 		for _, seed := range seeds {
 			t.Run(fmt.Sprint(seed), func(t *testing.T) {
 				t.Parallel()
-				s := scenario.GenerateScript(seed, *diffSteps)
+				s := scenario.GenerateScript(seed, *diffSteps, *diffSeeds > 0)
 				o, _, _, err := runSeed(t, s, compare)
 				if err != nil {
 					t.Fatal(err)
@@ -336,14 +342,18 @@ type delta struct {
 // summarize reports the property results, and in a sweep the fill
 // comparison and the old scheduler's rank violations.
 func summarize(t *testing.T, results []outcome, compare bool) {
-	plans, violations := 0, map[string]int{}
+	plans, violations, stops := 0, map[string]int{}, map[string]int{}
 	for _, o := range results {
 		plans += o.plans
 		for _, v := range o.violations {
 			violations[v.Property]++
 		}
+		for k, v := range o.stops {
+			stops[k] += v
+		}
 	}
 	t.Logf("properties: %d seeds, %d plans checked, violations by property %v", len(results), plans, violations)
+	t.Logf("planner stops by cause: %s", sorted(stops))
 	if !compare {
 		return
 	}

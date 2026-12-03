@@ -128,6 +128,18 @@ func TestMovesKeepGraceAndNeedARecordedReason(t *testing.T) {
 			t.Fatalf("a reasoned pin didn't move portable work: %+v", got)
 		}
 	})
+	t.Run("a pin alone proves no scarcity on the only GPU host", func(t *testing.T) {
+		// With one CUDA host every CUDA demand finds one machine, so only the
+		// missing reason keeps a pin-only demand from moving work (Sol's second
+		// review: the mutant "a pin alone is a hard reason" survived on two
+		// hosts).
+		pinned := demand
+		pinned.Needs.Reasons, pinned.Needs.Pin = nil, Pin{Machine: "gpu"}
+		s := Snapshot{Machines: []Machine{gpu("gpu"), peer}, Jobs: []Job{saver, pinned}}
+		if got := moves(s, at); len(got) != 0 {
+			t.Fatalf("a pin with no recorded reason moved work off the only GPU host: %+v", got)
+		}
+	})
 	t.Run("a pin binds scarcity only with its own reason", func(t *testing.T) {
 		// A CUDA reason without a host reason: the pinned host isn't the only
 		// one that can run the demand, so nothing moves.
@@ -433,5 +445,146 @@ func TestDeviceSetupKeepsTheAcceleratorLane(t *testing.T) {
 	s := Snapshot{Machines: []Machine{m}, Policy: weights, Jobs: []Job{y, head, setup}}
 	if got := planChecked(t, s); len(got.Prepares) != 0 {
 		t.Fatalf("a device setup took the lane a head starts on: %+v", got.Prepares)
+	}
+}
+
+// Sol's second MY-71 review: the properties check that each stop is one its
+// cause allows and each start lands where the job may run. Each hand-built
+// plan breaks its property; the planner's own plan of a legal variant passes
+// every property.
+func TestPropertiesCatchIllegalStopsAndStarts(t *testing.T) {
+	late := fixed(t0.Add(10 * time.Minute))
+	stop := func(job, machine, cause, demand string) Stop {
+		return Stop{Job: job, Attempt: 1, Machine: machine, Cause: cause, For: demand, Save: true, Grace: stopGrace,
+			Fence: Fence{Machine: machine, Session: "s-" + machine, Job: job, Attempt: 1}}
+	}
+	oneCore := Machine{ID: "b", Session: "s-b", OS: "linux", Arch: "amd64", Cores: 1, MemoryTotal: 64, RAM: Pool{Free: 60, Capacity: 64}}
+	rank := func(victim, demand string) Snapshot {
+		d := Job{ID: "d", Project: demand, QueuedAt: t0, History: []Run{{Platform: amdCPU, RAM: 1, Took: time.Minute}}}
+		return Snapshot{Machines: []Machine{oneCore}, Jobs: []Job{cpuHolder("v", victim, 1, t0), d}, Policy: weights}
+	}
+	type check struct{ property, ruling string }
+	for _, tc := range []struct {
+		name        string
+		snap, legal Snapshot // legal: a variant whose own plan makes the stop or start legally
+		clock       Clock
+		bad         func(Snapshot) Plan
+		want        check
+	}{{
+		name:  "a rank stop of higher-weight work",
+		snap:  rank("w4", "low"),
+		legal: rank("low", "w4"),
+		clock: late,
+		bad:   func(Snapshot) Plan { return Plan{Stops: []Stop{stop("v", "b", "rank", "d")}} },
+		want:  check{"rank", "MY-70"},
+	}, {
+		name:  "a rank stop of equal-weight work",
+		snap:  rank("w4", "w4"),
+		legal: rank("low", "w4"),
+		clock: late,
+		bad:   func(Snapshot) Plan { return Plan{Stops: []Stop{stop("v", "b", "rank", "d")}} },
+		want:  check{"rank", "MY-70"},
+	}, {
+		name: "three releases for a one-core need",
+		snap: func() Snapshot {
+			m := oneCore
+			m.Cores = 3
+			prod := Job{ID: "prod", Project: "p", Class: "production", QueuedAt: t0, History: []Run{{Platform: amdCPU, RAM: 1, Took: time.Minute}}}
+			return Snapshot{Machines: []Machine{m}, Jobs: []Job{cpuHolder("x", "q", 1, t0), cpuHolder("y", "q", 1, t0), cpuHolder("z", "q", 1, t0), prod}}
+		}(),
+		clock: at,
+		bad: func(Snapshot) Plan {
+			return Plan{Stops: []Stop{stop("x", "b", "priority", "prod"), stop("y", "b", "priority", "prod"), stop("z", "b", "priority", "prod")}}
+		},
+		want: check{"production", "MY-50"},
+	}, {
+		name: "a release of CPU work for production that needs only a card",
+		snap: func() Snapshot {
+			m := cards("h", "cuda", 16, 1)
+			m.Cores = 4
+			card := holding("card", "q", "", "cuda", 16, 0, t0)
+			card.Resumable = true
+			cpu := cpuHolder("cpu", "q", 1, t0)
+			cpu.Attempts[0].Machine, cpu.Attempts[0].Session = "h", "s-h"
+			return Snapshot{Machines: []Machine{m}, Jobs: []Job{card, cpu, learnedCard("prod", "p", "production", "cuda", 8, time.Minute, t0)}}
+		}(),
+		clock: at,
+		bad: func(s Snapshot) Plan {
+			p := Place(s, at)
+			p.Stops = append(p.Stops, stop("cpu", "h", "priority", "prod"))
+			return p
+		},
+		want: check{"production", "MY-50"},
+	}, {
+		name: "a memory stop with 40 GiB free",
+		snap: func() Snapshot {
+			m := oneCore
+			m.Cores, m.RAM = 8, Pool{Free: 40, Capacity: 64, SampledAt: at.Now(), Usage: map[AttemptKey]Usage{{"x", 1}: use(1)}}
+			return Snapshot{Machines: []Machine{m}, Jobs: []Job{cpuHolder("x", "q", 1, t0)}}
+		}(),
+		legal: func() Snapshot {
+			m := oneCore
+			m.Cores, m.RAM = 8, Pool{Free: -1, Capacity: 64, SampledAt: at.Now(), Usage: map[AttemptKey]Usage{{"x", 1}: use(1)}}
+			return Snapshot{Machines: []Machine{m}, Jobs: []Job{cpuHolder("x", "q", 1, t0)}}
+		}(),
+		clock: at,
+		bad: func(Snapshot) Plan {
+			s := stop("x", "b", "memory", "")
+			s.Pool = "ram"
+			return Plan{Stops: []Stop{s}}
+		},
+		want: check{"memory", "MY-60"},
+	}, {
+		name: "a start off a reasoned host pin",
+		snap: func() Snapshot {
+			a, b := oneCore, oneCore
+			a.ID, a.Session, a.Cores, b.Cores = "a", "s-a", 8, 8
+			j := Job{ID: "j", Project: "p", QueuedAt: t0, Needs: Needs{Pin: Pin{Machine: "b"}, Reasons: map[string]string{"host": "license"}},
+				History: []Run{{Platform: amdCPU, RAM: 1, Took: time.Minute}}}
+			return Snapshot{Machines: []Machine{a, b}, Jobs: []Job{j}}
+		}(),
+		clock: at,
+		bad: func(Snapshot) Plan {
+			return Plan{Starts: []Start{{Job: "j", Machine: "a", Platform: amdCPU, Cores: 1, RAM: 1, Fence: Fence{Machine: "a", Session: "s-a", Job: "j"}}}}
+		},
+		want: check{"placement", "job needs"},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := tc.bad(tc.snap)
+			if !breaks(tc.snap, bad, tc.clock, tc.want.property, tc.want.ruling) {
+				t.Errorf("the hand-built plan passed %s (%s): %v", tc.want.property, tc.want.ruling, violations(tc.snap, bad, tc.clock))
+			}
+			legal := tc.legal
+			if legal.Machines == nil {
+				legal = tc.snap
+			}
+			good := Place(legal, tc.clock)
+			if len(good.Stops)+len(good.Starts) == 0 {
+				t.Errorf("the legal variant's plan acts on nothing: %+v", good)
+			}
+			if v := violations(legal, good, tc.clock); len(v) > 0 {
+				t.Errorf("the planner's own plan %+v: %v", good, v)
+			}
+		})
+	}
+}
+
+// Seed 257 (the long phase): a release's trial room re-applies the starts
+// made earlier in the same pass with their card custody and tier. A first
+// CUDA run started this pass holds its card whole, so production that needs
+// that card can't count it, and releasing lower-tier CPU work beside it
+// frees nothing it can use. On a worker that declares memory the first run
+// is charged its declared card size, none here, so only custody keeps it.
+func TestReleaseKeepsThisPassCardCustody(t *testing.T) {
+	m := cards("h", "cuda", 8, 1)
+	m.RAM.Declared, m.Cards[0].Declared = true, true
+	low := on(cpuJob("low", "q", "", 1, 1, 0), "h", 1, t0, "")
+	first := Job{ID: "first", Project: "p", Class: "production", QueuedAt: t0, Needs: Needs{Backends: []string{"cuda"}, Cores: 4}}
+	second := learnedCard("second", "p", "production", "cuda", 4, time.Minute, t0.Add(time.Second))
+	second.Needs.Cores = 4
+	s := Snapshot{Machines: []Machine{m}, Jobs: []Job{low, first, second}}
+	got := planChecked(t, s)
+	if !acts(got, "first") || len(got.Stops) != 0 {
+		t.Fatalf("a release counted a card a start of this pass holds whole: %+v", got)
 	}
 }

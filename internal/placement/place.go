@@ -341,10 +341,7 @@ func (p *pass) take(j *Job, rt *route) {
 	whole := holdsCardsWhole(j, rt.platform, len(rt.cards), rt.measured)
 	for _, c := range rt.cards {
 		if !c.Unified {
-			c.slack -= rt.cardE
-			c.holders++
-			c.tiers = append(c.tiers, h.tier)
-			c.exclusive = c.exclusive || whole
+			c.join(rt.cardE, h.tier, whole)
 			h.exclusive = whole
 			h.cards[c.ID] = rt.cardE
 		}
