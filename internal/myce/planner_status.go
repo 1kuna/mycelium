@@ -147,7 +147,7 @@ func (q *Queue) qualificationPlacement(j *Job, target *Machine) (placement.Start
 	m.RAM = placement.Pool{Capacity: ram, Allowance: m.RAM.Allowance, Reading: &ram, Free: ram, Declared: m.RAM.Declared, Measured: m.RAM.Measured}
 	devices := targetDevices(target)
 	m.Cards = slices.DeleteFunc(m.Cards, func(c placement.Card) bool {
-		return target.GPU == "cpu" || c.Backend != target.GPU || len(devices) > 0 && !slices.Contains(devices, c.ID)
+		return target.GPU == "cpu" || c.Backend != target.GPU || target.Devices != nil && !slices.Contains(devices, c.ID)
 	})
 	for i := range m.Cards {
 		card := &m.Cards[i]

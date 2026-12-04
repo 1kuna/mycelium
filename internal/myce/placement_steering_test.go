@@ -228,7 +228,7 @@ func TestResolveKeepsPinReason(t *testing.T) {
 		}
 	}
 	if strings.Join(eligible, ",") != "b" {
-		t.Fatalf("resolve eligible %v, want only the pinned machine", eligible)
+		t.Fatalf("resolve eligible %v, want only the pinned machine: %+v", eligible, r.Targets)
 	}
 }
 
