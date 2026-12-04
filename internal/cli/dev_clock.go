@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,16 +21,11 @@ func devClockCommand(args []string, out io.Writer) error {
 	queue := f.String("queue", env("MYCE_QUEUE", "http://127.0.0.1:7331"), "dev queue address")
 	token := f.String("token", env("MYCE_TOKEN", "dev-token"), "dev queue token")
 	f.Lookup("token").DefValue = ""
-	flags := args[1:]
-	if len(flags) > 0 && !strings.HasPrefix(flags[0], "-") {
-		flags = append(append([]string{}, flags[1:]...), flags[0])
-	}
-	if err := parseExactArgs(f, flags, 1, "dev clock advance requires one duration"); err != nil {
+	if err := parsePositionals(f, args[1:], 1, "dev clock advance requires one duration"); err != nil {
 		return err
 	}
-	// Reuse the existing bounded day/Go-duration parser (up to 90d).
-	delta, err := ParseDuration(f.Arg(0))
-	if err != nil || delta < time.Nanosecond {
+	delta, err := parseClockAdvance(f.Arg(0))
+	if err != nil || delta < time.Nanosecond || delta > 90*24*time.Hour {
 		return errors.New("advance must be positive, at least 1ns and at most 90d")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -44,4 +40,16 @@ func devClockCommand(args []string, out io.Writer) error {
 		return err
 	}
 	return json.NewEncoder(out).Encode(reply)
+}
+
+func parseClockAdvance(s string) (time.Duration, error) {
+	value, dayUnit := strings.CutSuffix(s, "d")
+	if !dayUnit {
+		return time.ParseDuration(s)
+	}
+	days, err := strconv.ParseFloat(value, 64)
+	if err != nil || !(days > 0 && days <= 90) {
+		return 0, errors.New("advance must be between 0 and 90 days")
+	}
+	return time.Duration(days * float64(24*time.Hour)), nil
 }

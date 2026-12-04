@@ -3,8 +3,11 @@ package main
 import (
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
+
+	"mycelium/internal/cli"
 )
 
 func TestTopLevelUsage(t *testing.T) {
@@ -50,5 +53,21 @@ func TestTopLevelUsage(t *testing.T) {
 		if code != tc.code || !strings.Contains(out, "Usage: myce COMMAND [options]") || strings.Contains(out, "MYCE_TOKEN") {
 			t.Errorf("%s: exit %d, output %q", tc.arg, code, out)
 		}
+	}
+}
+
+func TestRemovedCommandsUseUnknownCommand(t *testing.T) {
+	for _, command := range []string{
+		"device", "doctor", "efficiency", "exclude", "job", "ledger", "usage",
+		"credential", "disable", "enable", "model", "profile", "reserve", "resident", "worker",
+		"fleet lease", "fleet checkpoint", "file holdings", "file release", "file pin",
+		"host drain", "host disable", "host resume", "host device", "host budget",
+	} {
+		t.Run(command, func(t *testing.T) {
+			err := cli.Run(strings.Fields(command))
+			if cli.ExitStatus(err) != 2 || !strings.HasPrefix(err.Error(), "unknown command "+strconv.Quote(command)+"\n") {
+				t.Fatalf("%s: %v", command, err)
+			}
+		})
 	}
 }

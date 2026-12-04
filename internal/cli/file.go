@@ -4,56 +4,44 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
-	"fmt"
-	"os"
 
 	"mycelium/internal/myce"
 )
 
-func fileCommand(args []string) error {
+func (a CLI) file(ctx context.Context, args []string) error {
 	const usage = "usage: myce file put [flags] FILE | get [flags] SHA256 DEST"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	switch args[0] {
-	case "put", "get":
-	default:
-		return fmt.Errorf("unknown file command %q\n%s", args[0], usage)
-	}
-	f := flag.NewFlagSet("file "+args[0], flag.ContinueOnError)
-	authority := bindAuthority(f)
+	action := args[0]
+	f, authority := a.flags("file " + action)
 	size := f.Int64("size-bytes", -1, "expected file byte count for get")
 	project := f.String("project", "", "project the put belongs to")
-	if err := f.Parse(args[1:]); err != nil {
+	count := 1
+	switch action {
+	case "put":
+	case "get":
+		count = 2
+	default:
+		return unknownCommand("file " + action)
+	}
+	if err := parseExactArgs(f, args[1:], count, usage); err != nil {
 		return err
 	}
-	c, err := authority.client()
+	if action == "get" && *size < 0 {
+		return errors.New("get requires --size-bytes, SHA256 and a new destination")
+	}
+	c, err := a.connect(*authority)
 	if err != nil {
 		return err
 	}
-	if c.HTTP != nil {
-		defer c.HTTP.CloseIdleConnections()
-	}
-	ctx := context.Background()
-	if *project != "" {
-		ctx = myce.WithFileStoreSubmission(ctx, myce.Spec{Project: *project})
-	}
-	switch args[0] {
-	case "put":
-		if f.NArg() != 1 {
-			return errors.New("put requires one file")
-		}
-		ref, err := c.UploadLocalFile(ctx, f.Arg(0))
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(os.Stdout).Encode(ref)
-	case "get":
-		if f.NArg() != 2 || *size < 0 {
-			return errors.New("get requires --size-bytes, SHA256 and a new destination")
-		}
+	defer c.close()
+	if action == "get" {
 		return c.DownloadNewFile(ctx, myce.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
 	}
-	return errors.New(usage)
+	ref, err := c.UploadLocalFile(myce.WithFileStoreSubmission(ctx, myce.Spec{Project: *project}), f.Arg(0))
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(a.Out).Encode(ref)
 }

@@ -120,10 +120,10 @@ var holdKinds = map[string]holdKind{
 	// Host and device fences.
 	"unclassified":         {ownerOperator, "a host fence has no known classification", "an operator resolves it", "inspect the host fence"},
 	"startup_release":      {ownerQueue, "a failed production start still holds its resources", "the exact execution is released", "wait; nothing to do"},
-	"host_disabled":        {ownerOperator, "the host is disabled for maintenance", "an operator resumes the host", "myce host resume HOST when maintenance is done"},
+	"host_disabled":        {ownerOperator, "the host is disabled for maintenance", "an operator resumes the host", "myce host on HOST when maintenance is done"},
 	"reservation_active":   {ownerConsumer, "components are reserved for one job", "the bound job ends and its resources are released", "wait, or myce cancel JOB to end it early; new work asks for its machine alone with advanced.exclusive"},
-	"component_exclusion":  {ownerOperator, "components are excluded from placement", "an operator removes the exclusion", "myce exclude remove SELECTOR when the components should run work"},
-	"device_maintenance":   {ownerOperator, "a device is disabled by an operator", "an operator enables the device", "myce host device enable HOST DEVICE when it should run work"},
+	"component_exclusion":  {ownerOperator, "components are excluded from placement", "an operator removes the exclusion", "ask the operator to remove the exclusion via the owner API"},
+	"device_maintenance":   {ownerOperator, "a device is disabled by an operator", "an operator enables the device", "myce host on HOST DEVICE when it should run work"},
 	"host_unavailable":     {ownerQueue, "eligible hosts are unavailable", "an eligible host is available again", "wait; check host status if this persists"},
 	"execution_coverage":   {ownerConsumer, "no registered implementation covers an eligible target", "an implementation covers a supported target", "run myce portability and add an implementation for a supported target"},
 	"native_qualification": {ownerQueue, "the queue is qualifying the implementation on compatible hardware", "the native check passes, or fails the job with its action", "wait; nothing to do"},

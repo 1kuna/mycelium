@@ -2,7 +2,6 @@ package main
 
 import (
 	"io"
-	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +10,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"mycelium/internal/cli"
 )
 
 func TestWaitParentProcessHelper(t *testing.T) {
@@ -55,21 +56,20 @@ func TestRunExitsAfterRealParentExit(t *testing.T)  { testObserverParentExit(t, 
 func testObserverParentExit(t *testing.T, command string) {
 	dir := t.TempDir()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
-			t.Error(err)
-		}
-		if r.URL.Path == "/api/jobs/cancel" || r.URL.Path == "/api/jobs/job/cancel" {
-			t.Error("parent death cancelled job")
-		}
-		if r.URL.Path == "/api/jobs/job/logs" {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/jobs/job/logs":
 			io.WriteString(w, `[]`)
-			return
-		}
-		if r.URL.Path == "/api/wait" {
+		case "POST /api/wait":
+			if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+				t.Error(err)
+			}
 			io.WriteString(w, `{"jobs":[{"id":"job","state":"running","revision":1,"spec":{}}]}`)
-			return
+		case "POST /api/jobs":
+			io.WriteString(w, `{"id":"job","state":"running"}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
 		}
-		io.WriteString(w, `{"id":"job","state":"running"}`)
 	}))
 	defer server.Close()
 	parent := exec.Command(os.Args[0], "-test.run=^TestWaitParentProcessHelper$")

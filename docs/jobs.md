@@ -233,7 +233,7 @@ and routes receive generic unknown-command or unknown-route errors.
 jobs and exits 0 on success; `--timeout` bounds watching, not the job. Calls
 have no fixed request timeout and fail with `queue_stalled` only when the
 queue stops making progress; reads, and submissions with the same key, are
-safe to repeat. `myce ledger JOB` prints the job's execution history as JSON.
+safe to repeat. `myce status JOB --history` prints retained execution history as JSON.
 
 ## Containers
 

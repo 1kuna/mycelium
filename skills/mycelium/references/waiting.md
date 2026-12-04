@@ -30,7 +30,7 @@ After a completion event, fetch and check accepted outputs.
 A waiting job carries one placement reason in `hold`. Follow `hold.next`.
 When a failed job carries a `finding`, its `action` gives the next step.
 `hold.detail` can include the measured requirement, a policy fence or a retry
-time. Use `myce resolve` to check compatibility before changing a submission.
+time. Use `myce spec check --resolve` to check compatibility before changing a submission.
 
 | Kind | Meaning and next step |
 | --- | --- |
@@ -41,7 +41,7 @@ time. Use `myce resolve` to check compatibility before changing a submission.
 | `paused` | Paused by you. Resume the job when ready or wait for the pause to expire. |
 | `needs_you` | Review the input, requirements or policy detail. |
 | `needs_owner` | Send the job ID, attempt and reason to the host owner. |
-| `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce resolve`. |
+| `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce spec check --resolve`. |
 
 During a rolling upgrade, `worker_capability_pending` means an eligible worker
 must report support for a required capability. Keep the same job and key.
@@ -95,9 +95,6 @@ class: it starts on a card nobody else holds, and nothing joins it. For a
 check that needs a whole host, use `myce extension check --reserve`.
 `myce reserve` is an unknown command.
 
-`myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
-jobs with unjustified machine names, and measured non-production GPU busy share.
-Read `idle.slots` from `myce status --sections idle --json` for the intervals and
-recorded placement refusals for each accelerator and CPU pool.
-In `myce efficiency --json`, read the three figures under `metrics`. Use the
-job's status for its wait reason and attempt history.
+Read the three fleet metrics with `myce status --sections efficiency --json`.
+Read `idle.slots` from `myce status --sections idle --json` for intervals and
+placement refusals. Use the job's status for its wait reason and attempt history.

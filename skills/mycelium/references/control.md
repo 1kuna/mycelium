@@ -11,7 +11,6 @@ Every command keeps the job's ID and key.
 - `myce cancel --wait JOB_ID` returns once the queue confirms the attempt
   released its machine; exit 75 means release was still pending at the
   deadline. Cancel a pieces job through its parent.
-- Operators correct a queued job's RAM charge with `myce job resize`.
 
 Pausing is for real stops; to order work, use `after:`.
 

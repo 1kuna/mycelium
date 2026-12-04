@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"time"
@@ -68,16 +67,4 @@ func (c Client) ObserveHostMaintenance(ctx context.Context, host string, request
 		status, err = c.WaitHostMaintenance(ctx, host, wait)
 	}
 	return &status, err
-}
-
-func (c Client) PreviewHostBudget(ctx context.Context, host string) (HostBudgetSuggestion, error) {
-	status, err := c.ObserveHostMaintenance(ctx, host, nil, 0)
-	if err != nil {
-		return HostBudgetSuggestion{}, err
-	}
-	suggestion, err := status.MeasuredBudgetSuggestion()
-	if err != nil {
-		return HostBudgetSuggestion{}, fmt.Errorf("budget suggestion: %w", err)
-	}
-	return suggestion, nil
 }

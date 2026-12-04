@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"time"
 
 	"mycelium/internal/myce"
 )
@@ -27,33 +26,20 @@ func (a CLI) wait(ctx context.Context, args []string) error {
 		}
 		return &ExitError{2, err}
 	}
-	explicitTimeout := false
-	f.Visit(func(option *flag.Flag) { explicitTimeout = explicitTimeout || option.Name == "timeout" })
-	if explicitTimeout && *timeout <= 0 {
-		return failure(2, "timeout must be positive")
-	}
-	open := func() (Connection, error) { return a.connect(*auth) }
-	if f.NArg() == 0 {
-		return failure(2, "wait requires at least one job ID")
+	if f.NArg() == 0 || flagSet(f, "timeout") && *timeout <= 0 {
+		return failure(2, "wait requires a job ID and any explicit timeout must be positive")
 	}
 	if !*detached {
 		var cancel context.CancelFunc
 		ctx, cancel = a.parentContext(ctx)
 		defer cancel()
 	}
-	c, err := open()
+	c, err := a.connect(*auth)
 	if err != nil {
 		return &ExitError{2, err}
 	}
-	return a.waitJobs(ctx, c, open, f.Args(), *timeout, *asJSON)
-}
-
-func (a CLI) waitJobs(ctx context.Context, conn Connection, reopen func() (Connection, error), ids []string, timeout time.Duration, asJSON bool) error {
-	reconnect := func() (myce.Client, error) {
-		fresh, err := reopen()
-		return fresh.Client, err
-	}
-	err := conn.Client.WaitJobs(ctx, reconnect, ids, timeout, myce.WaitObserver{
+	encoder := json.NewEncoder(a.Out)
+	err = c.WaitJobs(ctx, auth.client, f.Args(), *timeout, myce.WaitObserver{
 		Connection: func(err error) {
 			if err == nil {
 				fmt.Fprintln(a.Err, "wait: queue connection restored")
@@ -61,19 +47,22 @@ func (a CLI) waitJobs(ctx context.Context, conn Connection, reopen func() (Conne
 			}
 			fmt.Fprintln(a.Err, "wait: queue unavailable; retrying ("+myce.ClientErrorCause(err)+")")
 		},
-		State: func(state myce.WaitState, stateChanged, detailChanged, newPlacementNotice bool) error {
-			if asJSON && detailChanged {
-				return json.NewEncoder(a.Out).Encode(state.Job())
+		State: func(state myce.WaitState, _, changed, placement bool) error {
+			if !changed {
+				return nil
 			}
-			if !asJSON && stateChanged {
-				if err := a.printWaitState(state); err != nil {
-					return err
-				}
+			if *asJSON {
+				return encoder.Encode(state.Job())
 			}
-			if !asJSON && newPlacementNotice {
-				fmt.Fprintf(a.Err, "%s placement notice: %s\n", state.ID, state.PlacementNotice)
+			out := a.Err
+			if state.Terminal() {
+				out = a.Out
 			}
-			return nil
+			if placement {
+				fmt.Fprintln(a.Err, state.ID, "placement notice:", state.PlacementNotice.String())
+			}
+			_, err := fmt.Fprintln(out, state.ID, state.StatusLine())
+			return err
 		},
 	})
 	switch {
@@ -88,27 +77,4 @@ func (a CLI) waitJobs(ctx context.Context, conn Connection, reopen func() (Conne
 	default:
 		return &ExitError{2, err}
 	}
-}
-
-func terminal(state string) bool {
-	return state == "succeeded" || state == "failed" || state == "cancelled"
-}
-
-func (a CLI) printWaitState(state myce.WaitState) error {
-	var line = state.State
-	if state.Stall != nil {
-		line += " " + state.Stall.String()
-	}
-	if !terminal(state.State) {
-		_, err := fmt.Fprintln(a.Err, state.ID, line)
-		return err
-	}
-	if _, err := fmt.Fprintln(a.Out, state.ID, line); err != nil {
-		return err
-	}
-	if state.Finding != nil {
-		_, err := fmt.Fprintln(a.Err, state.ID, state.Finding.Text())
-		return err
-	}
-	return nil
 }

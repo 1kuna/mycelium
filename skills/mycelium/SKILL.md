@@ -35,8 +35,6 @@ myce run --entry report --out accepted
   `pixi.lock`. The entry sends committed `HEAD`. Ignore
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
-- Profiles are retired: `myce run --profile` refuses. Move them to entries
-  once, as [setup](setup-project.md#existing-project) says.
 - Use `myce extension init FOLDER` to scaffold a version 1 extension for the
   local OS and architecture. Set the app command, check and outputs in
   `extension.yaml`, then run `myce extension check` on the target worker.
@@ -91,6 +89,8 @@ Jobs must not start containers, so run the work natively with a locked environme
 
 For an inline command, put Mycelium flags before `--` and command arguments
 after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
+  Foreground runs use the same queue observations as `myce wait` and
+  stream logs while they wait.
 
 The submitter resolves the selected adapter entry
 into a job spec and packages its source. Before submitting, check where it can run:
@@ -236,6 +236,8 @@ resize.
   `myce leave` stops accepting new work and prompts if a running job cannot save.
   Run `myce uninstall` on the worker to remove it after
   its work saves or finishes. `myce host status HOST` shows host health.
+  Use `myce host off HOST [DEVICE]` and `myce host on HOST [DEVICE]`
+  to withhold or restore queue admission.
   Use `myce host status HOST --wait` to confirm the queue sees no remaining work
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue

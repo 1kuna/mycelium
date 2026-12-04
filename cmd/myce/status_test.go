@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -227,11 +226,9 @@ func TestStatusReportsLocalHealthDuringQueueOutage(t *testing.T) {
 	}
 }
 
-// The same previous-release queue responses print the same JSON as main did
-// before the client stopped projecting status. testdata/status-r6.72.1.json.gz
-// holds responses captured from `myce dev` on r6.72.1 (process names, user and
-// zone sanitized) and main's stdout for each flag set, replayed byte for byte.
-func TestStatusJSONMatchesMainForPreviousQueue(t *testing.T) {
+// Replay older queue responses. Preserve the CLI's compact and job views and
+// print selected sections exactly as the queue projected them.
+func TestStatusJSONWithPreviousQueue(t *testing.T) {
 	file, err := os.Open(filepath.Join("testdata", "status-r6.72.1.json.gz"))
 	if err != nil {
 		t.Fatal(err)
@@ -251,7 +248,9 @@ func TestStatusJSONMatchesMainForPreviousQueue(t *testing.T) {
 	if err := json.NewDecoder(unzipped).Decode(&fixture); err != nil {
 		t.Fatal(err)
 	}
+	requests := make(chan string, len(fixture.Cases))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.RequestURI()
 		body, ok := fixture.Responses[r.URL.RequestURI()]
 		if !ok {
 			t.Errorf("unrecorded request %s", r.URL.RequestURI())
@@ -265,30 +264,6 @@ func TestStatusJSONMatchesMainForPreviousQueue(t *testing.T) {
 	if len(fixture.Cases) < 8 {
 		t.Fatalf("fixture has %d cases", len(fixture.Cases))
 	}
-	// MYCE_UPDATE_STATUS_FIXTURE=1 records this build's stdout as expected,
-	// for an intended change to the status shape.
-	updated := map[string]string{}
-	defer func() {
-		if len(updated) == 0 {
-			return
-		}
-		for name, got := range updated {
-			c := fixture.Cases[name]
-			c.Stdout = got
-			fixture.Cases[name] = c
-		}
-		var out bytes.Buffer
-		zipped := gzip.NewWriter(&out)
-		if err := json.NewEncoder(zipped).Encode(fixture); err != nil {
-			t.Fatal(err)
-		}
-		if err := zipped.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join("testdata", "status-r6.72.1.json.gz"), out.Bytes(), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}()
 	for name, tc := range fixture.Cases {
 		t.Run(name, func(t *testing.T) {
 			args := append([]string{"status", "--json", "--queue", server.URL, "--token", "test-only"}, tc.Flags...)
@@ -297,12 +272,15 @@ func TestStatusJSONMatchesMainForPreviousQueue(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := strings.ReplaceAll(output, server.URL, "QUEUE_URL")
-			if os.Getenv("MYCE_UPDATE_STATUS_FIXTURE") == "1" {
-				updated[name] = got
-				return
+			want := tc.Stdout
+			request := <-requests
+			// The CLI no longer projects queue JSON, even when an older queue
+			// includes fields the current queue leaves out of a selected section.
+			if slices.Contains(tc.Flags, "--sections") {
+				want = fixture.Responses[request]
 			}
-			if got != tc.Stdout {
-				t.Errorf("myce status --json %v differs from main\n got: %.600s\nwant: %.600s", tc.Flags, got, tc.Stdout)
+			if strings.TrimSpace(got) != strings.TrimSpace(want) {
+				t.Errorf("myce status --json %v\n got: %.600s\nwant: %.600s", tc.Flags, got, want)
 			}
 		})
 	}

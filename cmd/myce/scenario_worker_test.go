@@ -14,10 +14,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/internal/myce"
 	"mycelium/internal/scenario"
 )
 
@@ -218,7 +220,7 @@ else:
 		t.Fatalf("leave: %v\n%s", err, data)
 	}
 	if data, err := runCLI(client.URL, "wait", receipt.ID[:8], receipt.ID); err != nil ||
-		strings.Count(string(data), receipt.ID+" succeeded\n") != 1 {
+		strings.Count(string(data), receipt.ID+" succeeded") != 1 {
 		t.Fatalf("wait should report the moved job once: %v\n%s", err, data)
 	}
 	var finished scenario.Job
@@ -350,14 +352,9 @@ entries:
 					t.Fatal(err)
 				}
 			}
-			for _, args := range [][]string{
-				{"spec", "check", "--resolve", "--entry", "stage", "--json", "adapter.yaml"},
-				{"portability", "--adapter", "adapter.yaml", "--entry", "stage", "--json"},
-			} {
-				out, err := runCLI(client.URL, args...)
-				if err != nil || !json.Valid(out) {
-					t.Fatalf("%s did not return a JSON review: %v\n%s", args[0], err, out)
-				}
+			out, err := runCLI(client.URL, "portability", "--adapter", "adapter.yaml", "--entry", "stage", "--json")
+			if err != nil || !json.Valid(out) {
+				t.Fatalf("portability did not return a JSON review: %v\n%s", err, out)
 			}
 			before, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
 			if err != nil {
@@ -369,22 +366,22 @@ entries:
 			}
 			proxy := httputil.NewSingleHostReverseProxy(upstream)
 			readOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet && r.URL.Path == "/api/ping" || r.Method == http.MethodPost && r.URL.Path == "/api/resolve" {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/resolve" {
 					proxy.ServeHTTP(w, r)
 					return
 				}
-				t.Errorf("doctor sent an unexpected request: %s %s", r.Method, r.URL.Path)
-				http.Error(w, "expected read-only diagnosis", http.StatusBadRequest)
+				t.Errorf("spec check sent an unexpected request: %s %s", r.Method, r.URL.Path)
+				http.Error(w, "expected read-only resolve", http.StatusBadRequest)
 			}))
 			defer readOnly.Close()
-			out, err := runCLI(readOnly.URL, "doctor", "--project", "--adapter", "adapter.yaml", "--json")
-			var report struct{ State string }
-			if err != nil || json.Unmarshal(out, &report) != nil || report.State != "ready" {
-				t.Fatalf("project doctor: %v\n%s", err, out)
+			out, err = runCLI(readOnly.URL, "spec", "check", "--resolve", "--entry", "stage", "--json", "adapter.yaml")
+			var report myce.ResolveReport
+			if err != nil || json.Unmarshal(out, &report) != nil || !slices.ContainsFunc(report.Targets, func(t myce.ResolveTarget) bool { return t.Eligible }) {
+				t.Fatalf("spec check: %v\n%s", err, out)
 			}
 			after, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
 			if err != nil || string(before) != string(after) {
-				t.Fatal("doctor changed adapter", err)
+				t.Fatal("spec check changed adapter", err)
 			}
 			dest := filepath.Join(root, tc.kind+"-outputs")
 			out, err = runCLI(client.URL, "run", "--adapter", "adapter.yaml", "--wait", "--out", dest)

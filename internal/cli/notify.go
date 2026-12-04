@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"io"
 	"strings"
 
@@ -16,30 +15,20 @@ const notifyUsage = "usage: myce notify set NAME --project PROJECT < URL_FILE  (
 
 // notifyCommand registers or rotates a project's completion receiver. The
 // URL is a secret, so it comes from stdin and is never printed.
-func notifyCommand(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+func (a CLI) notify(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "set" {
 		return errors.New(notifyUsage)
 	}
-	args = args[1:]
-	name := ""
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		name, args = args[0], args[1:]
-	}
-	f := flag.NewFlagSet("notify set", flag.ContinueOnError)
-	authority := bindAuthority(f)
+	f, authority := a.flags("notify set")
 	project := f.String("project", "", "project that owns the receiver")
-	if err := f.Parse(args); err != nil {
+	if err := ParseFlags(f, args[1:]); err != nil {
 		return err
 	}
-	if name == "" && f.NArg() == 1 {
-		name = f.Arg(0)
-	} else if f.NArg() != 0 {
+	name := f.Arg(0)
+	if f.NArg() != 1 || *project == "" || !myce.ValidCompletionTarget(name) {
 		return errors.New(notifyUsage)
 	}
-	if name == "" || *project == "" || !myce.ValidCompletionTarget(name) {
-		return errors.New(notifyUsage)
-	}
-	line, err := bufio.NewReader(io.LimitReader(in, 4096)).ReadString('\n')
+	line, err := bufio.NewReader(io.LimitReader(a.In, 4096)).ReadString('\n')
 	if err != nil && err != io.EOF {
 		return err
 	}
@@ -55,5 +44,5 @@ func notifyCommand(ctx context.Context, args []string, in io.Reader, out io.Writ
 	if err != nil {
 		return err
 	}
-	return json.NewEncoder(out).Encode(receipt)
+	return json.NewEncoder(a.Out).Encode(receipt)
 }

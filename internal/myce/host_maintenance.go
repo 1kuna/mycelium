@@ -103,12 +103,12 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	if policy.Mode == "drained" {
 		h.Reason = "waiting for drained host " + host + " to return from maintenance"
 	}
-	h.Next = "operator: run myce host resume " + host + " when maintenance is done"
+	h.Next = "operator: run myce host on " + host + " when maintenance is done"
 	reason := policy.Reason
 	if selector, ok := strings.CutPrefix(policy.DrainOwner, "exclusion:"); ok {
 		h.Reason += " (component exclusion " + selector + ")"
 		h.Clears = "an operator removes the exclusion"
-		h.Next = "operator: run myce exclude remove " + selector + " when maintenance is done"
+		h.Next = "operator: remove the exclusion via the owner API when maintenance is done"
 		reason = q.s.ComponentExclusions[selector].Reason
 	} else if policy.DrainOwner != "" {
 		operation, state := "", ""
@@ -439,7 +439,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		// owner) applies the same predicate itself, waiting unless critical.
 		if policy.Mode == "enabled" && request.DrainOwner == "" {
 			if reason := q.productionDrainBlocker(host); reason != "" {
-				return &HTTPError{Status: http.StatusConflict, Code: "production_work_open", Message: "drain would strand open production work: " + reason + "; wait for it to close or expire, or use host disable to take the host out of service now"}
+				return &HTTPError{Status: http.StatusConflict, Code: "production_work_open", Message: "drain would strand open production work: " + reason + "; wait for it to close or expire"}
 			}
 		}
 		policy.Mode = "drained"
@@ -603,7 +603,7 @@ func (s HostMaintenanceStatus) DegradedReasons() []string {
 			}
 			clear := "clears when the worker's next device probe reports it healthy"
 			if deviceFaultReason(d.Reason) || d.RepeatedTeardownFault {
-				clear = "quarantined; after repair clear it on the host with `myce device clear-quarantine --state-dir DIR --device " + d.ID + "`, or reboot (a new boot clears it)"
+				clear = "quarantined; after repair and confirmed release, reboot the host to clear it"
 			}
 			out = append(out, "worker "+m.ID+" fresh; device "+d.ID+" ("+d.Platform+" "+d.Identity+"): "+d.Reason+"; "+clear)
 		}

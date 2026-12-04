@@ -40,6 +40,18 @@ func waitTimestamp(value *time.Time) *time.Time {
 	return &copy
 }
 
+// Terminal reports whether the queue has settled this job.
+func (state WaitState) Terminal() bool { return terminal(state.State) }
+
+// StatusLine renders the wait projection with any attempt stall evidence.
+func (state WaitState) StatusLine() string {
+	line := JobStatusLine(state.Job())
+	if state.Stall != nil {
+		line += " " + state.Stall.String()
+	}
+	return line
+}
+
 // Job projects bounded batch metadata for consumer observation.
 func (state WaitState) Job() *Job {
 	job := &Job{ID: state.ID, State: state.State, Reason: state.Reason, StartedAt: waitTimestamp(state.StartedAt), Finding: state.Finding, Stall: state.Stall, PlacementNotice: state.PlacementNotice}

@@ -60,13 +60,10 @@ func (c Client) DrainJobLogs(ctx context.Context, id string, next *int64, visit 
 	}
 }
 
-// WatchRun streams logs at each queue observation, including the terminal one.
-func (c Client) WatchRun(ctx context.Context, receipt *Job, observe func(*Job) error, printLog func(Log) error) (*Job, error) {
-	var after int64
-	return c.WaitSubmitted(ctx, receipt, func(job *Job) error {
-		if err := observe(job); err != nil {
-			return err
-		}
-		return c.DrainJobLogs(ctx, job.ID, &after, printLog)
-	})
+// CommandExitCode preserves an observed command exit or reports job failure.
+func (j *Job) CommandExitCode() int {
+	if cause := j.ExecutionCause; cause != nil && cause.Class == "command_exit" && cause.ExitCode != nil && *cause.ExitCode > 0 && *cause.ExitCode <= 255 {
+		return *cause.ExitCode
+	}
+	return 1
 }

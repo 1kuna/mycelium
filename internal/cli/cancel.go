@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 
 	"mycelium/internal/myce"
@@ -19,9 +18,7 @@ func (a CLI) cancel(ctx context.Context, args []string) error {
 	if err := ParseFlags(f, args); err != nil {
 		return err
 	}
-	timeoutSet := false
-	f.Visit(func(option *flag.Flag) { timeoutSet = timeoutSet || option.Name == "timeout" })
-	if timeoutSet && (!*wait || *timeout <= 0) {
+	if flagSet(f, "timeout") && (!*wait || *timeout <= 0) {
 		return failure(2, "--timeout requires --wait and a positive duration")
 	}
 	keyed := *project != "" || *key != ""

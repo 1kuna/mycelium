@@ -72,12 +72,11 @@ accelerator and CPU pool hours `busy`, `busy_with_work_waiting`,
 `idle_with_work_waiting`, `idle_no_demand`, `held` and `unknown`, with the
 cause of waiting where known (memory, CPU, disk, staging, storage,
 preparation, target, maintenance, fairness). `--idle-intervals` adds
-timestamped intervals. `myce efficiency` reads the same history and prints
+timestamped intervals. `myce status --sections efficiency --json` returns
 idle GPU-hours while compatible work waited, retained jobs naming a machine
 without a qualifying placement reason, and GPU busy share outside production
 activity. The GPU figures cover the last seven days. Older intervals without
-activity evidence do not contribute to busy share. `--project` scopes the
-named-machine count. `--json` includes retained diagnostic evidence.
+activity evidence do not contribute to busy share.
 
 ## Attempt publication timings
 

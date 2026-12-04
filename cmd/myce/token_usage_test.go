@@ -23,13 +23,12 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 	t.Setenv("MYCE_JOINING_FILE", invitation)
 	// Include every command and nested action, including commands sharing a FlagSet.
 	commands := []string{
-		"queue", "join", "leave", "submit", "run", "usage", "status", "logs", "cancel", "dev",
-		"detect", "service", "wait", "job resize",
+		"queue", "join", "leave", "submit", "run", "status", "logs", "cancel", "dev",
+		"detect", "service", "wait",
 		"invite", "install worker", "install queue", "uninstall",
 		"file put", "file get",
-		"extension add", "extension list", "extension setup", "extension check",
-		"host drain", "host disable", "host resume", "host status", "host budget",
-		"exclude add", "exclude remove", "exclude list",
+		"extension add", "extension list", "extension init", "extension check",
+		"host off", "host on", "host status", "host budget",
 	}
 	for _, command := range commands {
 		for _, option := range []string{"-h", "--help", "--unknown-flag"} {

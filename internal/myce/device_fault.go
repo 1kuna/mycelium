@@ -388,43 +388,6 @@ func (w *Worker) refreshDeviceFaults(ctx context.Context, root *workerStore) err
 	return nil
 }
 
-// RequestDeviceQuarantineClear queues a local maintenance request for this exact
-// device identity. The running worker remains the sole owner of quarantine state.
-func RequestDeviceQuarantineClear(stateDir, id string) error {
-	if stateDir == "" || !canonicalDeviceID(id) {
-		return errors.New("clear-quarantine requires state-dir and a numeric device ID")
-	}
-	data, err := os.ReadFile(filepath.Join(stateDir, "devices.json"))
-	if err != nil {
-		return errors.New("worker inventory unavailable")
-	}
-	var devices []MachineDevice
-	if err := decodeWorkerJSON(data, &devices); err != nil {
-		return err
-	}
-	if err := validateInventory(devices); err != nil {
-		return err
-	}
-	data, err = os.ReadFile(filepath.Join(stateDir, deviceFaultFile))
-	if err != nil {
-		return errors.New("device quarantine state unavailable")
-	}
-	var state deviceQuarantine
-	if err := decodeWorkerJSON(data, &state); err != nil {
-		return err
-	}
-	for _, d := range devices {
-		if d.ID == id {
-			fault := state.Devices[deviceFaultKey(d)]
-			if fault.Event == "" {
-				return errors.New("device is not quarantined")
-			}
-			return saveWorkerJSON(stateDir, "clear-device-quarantine-"+id+".json", deviceFaultClear{Device: deviceFaultKey(d), BootID: state.BootID, Event: fault.Event})
-		}
-	}
-	return errors.New("device ID is absent from worker inventory")
-}
-
 var kernelPCI = regexp.MustCompile(`(?i)\b(?:([0-9a-f]{4,8}):)?([0-9a-f]{2}):([0-9a-f]{2})(?:\.([0-7]))?\b`)
 
 func kernelLineOnDevice(d MachineDevice, line string) bool {

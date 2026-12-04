@@ -47,22 +47,14 @@ the same job. Exit the shell to remove the dev queue; your files remain.
    the old CLI and the original profile, rerun any unconfirmed submission
    with its key until it returns a job. Conversion changes the default key,
    and an old key refuses with exit 65. Then
-   `myce adapter convert --profile PATH ... --out .mycelium/converted.yaml`
-   prints a plan, and `--apply` writes it. Move the entries under `entries:` in
-   `.mycelium/adapter.yaml`, then delete the converted file and the profiles.
-   Replace `myce run --profile NAME` with `myce run --entry ENTRY` (the
-   profile's name, lowercased). Arguments and flags stay the same.
-   A tool that writes a profile file per run (YAML or JSON) writes an adapter
-   file instead (`project` on top, the job under `entries: {KEY: ...}`,
-   `check` as `checks: {result: [...]}`) and runs
-   `myce run --adapter FILE --entry KEY` from the same working directory.
-   See [move profiles to entries](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#move-profiles-to-entries).
-2. Prove one real run: `myce run --entry NAME --wait --out DIR`, then apply
-   your project's own result check.
-3. Switch callers to that command, or Python `client.run_entry`, and delete
-   your own submit/wait/fetch scripts.
-4. Pick each entry's class on purpose
-   ([classes](references/waiting.md#classes-and-preemption)).
+   move its command, inputs and checks into an adapter entry. For generated
+   jobs, write an adapter with `project` and `entries` and submit it with
+   `myce run --adapter FILE --entry ENTRY`.
+2. Prove one real run with `myce run --entry NAME --wait --out DIR`, then
+   apply your project's result check.
+3. Switch callers to that command or Python `client.run_entry`.
+4. Pick the entry's [class](references/waiting.md#classes-and-preemption).
+
 
 Keep accepted keys and receipts while switching; a new key for the same work
 duplicates it. Production entries keep explicit targets until the project

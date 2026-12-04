@@ -25,10 +25,10 @@ func (a CLI) result(ctx context.Context, args []string) error {
 		return err
 	}
 	defer c.close()
-	return RetryResult(ctx, c.Client, f.Arg(0), *out, *attempt, a.Err)
+	return fetchResult(ctx, c.Client, f.Arg(0), *out, *attempt, a.Err)
 }
 
-func RetryResult(ctx context.Context, c myce.Client, id, out string, attempt int, errOut io.Writer) error {
+func fetchResult(ctx context.Context, c myce.Client, id, out string, attempt int, errOut io.Writer) error {
 	return c.FetchJobResultWithRetry(ctx, id, out, attempt, func(cause error, delay time.Duration) {
 		fmt.Fprintf(errOut, "result: retrying accepted retrieval %s; next attempt in %s\n", myce.ClientErrorCause(cause), delay)
 	})

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
+	"fmt"
 	"strings"
 	"time"
 
@@ -13,35 +13,25 @@ import (
 
 func (a CLI) host(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: myce host device|drain|disable|resume|status|budget|rebase-memory|placement|profile|role|clear-isolation")
+		return errors.New("usage: myce host off|on|status|rebase-memory|placement|profile|role|clear-isolation")
 	}
 	action := args[0]
-	if action == "device" {
-		return a.hostDevice(ctx, args[1:])
-	}
 	f, authority := a.flags("host " + action)
 	request := myce.HostMaintenanceRequest{Action: action}
-	var wait, dryRun, shared, lastResort, measured bool
+	var wait, shared, lastResort bool
 	var expectedReturn, role string
-	var reserve, budget float64
-	var cores int
+	var reserve float64
 	timeout := 30 * time.Second
 	switch action {
-	case "drain", "disable", "status":
+	case "off", "status":
 		f.BoolVar(&wait, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
-		if action != "status" {
+		if action == "off" {
+			request.Action = "drain"
 			f.StringVar(&request.Reason, "reason", "", "maintenance reason shown to affected jobs")
 			f.StringVar(&expectedReturn, "expected-return", "", "recorded return time (RFC3339)")
-		}
-		if action == "disable" {
 			f.BoolVar(&request.Stop, "stop", false, "disable and stop exact current attempts")
 		}
-	case "budget":
-		f.IntVar(&cores, "cpu-budget-cores", 0, "queue-owned logical CPU allowance; zero uses detected capacity minus reserve")
-		f.Float64Var(&budget, "memory-budget-gb", 0, "manual RAM cap or shared-host allowance")
-		f.BoolVar(&measured, "memory-budget-measured", false, "derive a shared host's allowance from idle observations")
-		f.BoolVar(&dryRun, "dry-run", false, "preview live RAM room or a shared host's measured allowance")
 	case "placement":
 		f.BoolVar(&lastResort, "last-resort", false, "prefer ordinary admissible hosts before this host")
 	case "profile":
@@ -49,15 +39,21 @@ func (a CLI) host(ctx context.Context, args []string) error {
 		f.Float64Var(&reserve, "interactive-reserve-gb", 0, "interactive RAM reserve; required with --shared=true")
 	case "role":
 		f.StringVar(&role, "role", "", "host role: node, services or interactive")
-	case "resume", "rebase-memory", "clear-isolation":
+	case "on":
+		request.Action = "resume"
+	case "rebase-memory", "clear-isolation":
 	default:
-		return errors.New("unknown queue host action")
+		return unknownCommand("host " + action)
 	}
 	if err := ParseFlags(f, args[1:]); err != nil {
 		return err
 	}
-	if f.NArg() != 1 {
-		return errors.New("exactly one physical HOST is required")
+	device := f.NArg() == 2 && (action == "off" || action == "on")
+	if !device && f.NArg() != 1 {
+		return fmt.Errorf("usage: myce host %s HOST [flags]", action)
+	}
+	if device && (flagSet(f, "wait") || flagSet(f, "timeout") || flagSet(f, "stop") || flagSet(f, "expected-return")) {
+		return errors.New("--wait, --timeout, --stop and --expected-return apply to whole hosts")
 	}
 	if timeout <= 0 {
 		return errors.New("timeout must be positive")
@@ -69,55 +65,36 @@ func (a CLI) host(ctx context.Context, args []string) error {
 		}
 		request.ExpectedReturn = &expected
 	}
-	selected := map[string]bool{}
-	f.Visit(func(v *flag.Flag) { selected[v.Name] = true })
 	switch action {
-	case "budget":
-		if selected["cpu-budget-cores"] {
-			request.CPUBudgetCores = &cores
-		}
-		if selected["memory-budget-gb"] {
-			request.MemoryBudgetGB = &budget
-		}
-		if selected["memory-budget-measured"] {
-			request.MemoryBudgetMeasured = &measured
-		}
-		edits := request.CPUBudgetCores != nil || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil
-		if dryRun && edits {
-			return errors.New("--dry-run requires budget without explicit policy changes")
-		}
-		if !dryRun && !edits {
-			return errors.New("budget requires --memory-budget-gb GiB or --cpu-budget-cores N")
+	case "off":
+		if request.Stop {
+			request.Action = "disable"
 		}
 	case "placement":
-		if !selected["last-resort"] {
+		request.LastResort = explicitValue(f, "last-resort", &lastResort)
+		if request.LastResort == nil {
 			return errors.New("placement requires --last-resort=true|false")
 		}
-		request.LastResort = &lastResort
 	case "profile":
-		if !selected["shared"] || shared && reserve <= 0 || !shared && selected["interactive-reserve-gb"] {
+		if !flagSet(f, "shared") || shared && reserve <= 0 || !shared && flagSet(f, "interactive-reserve-gb") {
 			return errors.New("profile requires --shared=true --interactive-reserve-gb GiB, or --shared=false")
 		}
 		request.SharedHost = &myce.SharedHostProfile{InteractiveReserveGB: reserve}
 	case "role":
-		if !selected["role"] {
+		request.Role = explicitValue(f, "role", &role)
+		if request.Role == nil {
 			return errors.New("role requires --role node|services|interactive")
 		}
-		request.Role = &role
 	}
-	authority.Owner = action != "status" && !dryRun
+	authority.Owner = action != "status"
 	c, err := a.connect(*authority)
 	if err != nil {
 		return err
 	}
 	defer c.close()
 	host := f.Arg(0)
-	if dryRun {
-		suggestion, err := c.PreviewHostBudget(ctx, host)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(a.Out).Encode(suggestion)
+	if device {
+		return a.hostDevice(ctx, c.Client, host, f.Arg(1), action, request.Reason)
 	}
 	input := &request
 	if action == "status" {

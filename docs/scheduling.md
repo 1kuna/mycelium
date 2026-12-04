@@ -106,15 +106,15 @@ without qualifying the work for concurrent use of the card.
 ## Usage and efficiency
 
 ```sh
-myce usage --since 7d --by project
-myce usage --since 24h --by machine
-myce efficiency
+myce status --sections usage --json
+myce status --sections efficiency --json
+myce status --sections idle --json
 ```
 
-Usage is observed allocation time (device-hours, machine busy percent, idle
-hours, preemptions), not hardware utilization. `myce efficiency` reports the
-three [MY-52](DECISIONS.md#my-52) numbers, and `myce status --sections idle
---json` explains why compatible work waited during idle time.
+The usage report measures allocation time across projects and machines. Use
+`GET /api/usage?since=24h` for a custom period. The efficiency section reports
+the three [MY-52](DECISIONS.md#my-52) numbers. Idle history records why compatible
+work waited during idle time.
 
 ## Live portability advice
 
