@@ -167,6 +167,7 @@ type Queue struct {
 	// Qualification removes occupancy, but retains diagnostic history/inventory.
 	// Only detached observation views set this page selection.
 	observationSelection *statusSelection
+	statusResume         map[string]bool // Failed-job resume eligibility from the unredacted observation.
 	deliveryMu           sync.Mutex
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
 	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.

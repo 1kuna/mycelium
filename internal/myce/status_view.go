@@ -445,6 +445,9 @@ func (q *Queue) projectJobDiagnostics(j *Job, wait *Hold, forStatus, jobReply bo
 		// Status projection owns a fully detached view. Redaction can reuse
 		// its fields without another JSON round-trip for every job.
 		*j = statusJobValue(j)
+		if q.statusResume[j.ID] {
+			j.Finding.Action = "myce resume " + j.ID
+		}
 		if !jobReply && j.Cancellation != nil {
 			ack := *j.Cancellation
 			ack.SubmissionKey = nil
