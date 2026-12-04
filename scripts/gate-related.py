@@ -87,6 +87,8 @@ INCIDENT_TESTS = {
                                   'jobfiles_worker.go', 'queue.go', 'worker.go', 'worker_attempts.go',
                                   'worker_recovery.go'),  # #2636
     'checkpoint_files_test.go': ('jobfiles_adapter.go', 'internal/jobfiles/checkpoint.go'),  # #2696
+    'machine_placement_test.go': ('attempt_history.go', 'device_fault.go', 'fault_evidence.go',
+                                 'machine_placement.go', 'production_hold.go', 'schedule.go'),  # #2705
 }
 # Real workers move, refuse, restart and end attempts in these scenarios
 # (plan item 7b); the worker's launch and stop sources select them.

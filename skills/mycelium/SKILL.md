@@ -191,8 +191,9 @@ store memory evidence under that field.
   host during cooldown. If a worker-local interruption temporarily blocks a
   route, the wait can include its retry time.
 - After an accelerator fault, the job can retry on an eligible accelerator on
-  another host. When the attempt settles, its history records the faulted
-  host, where healthy cards can still run other jobs.
+  another host. The attempt history records matching fault evidence even
+  when it arrives after the attempt settles. Healthy cards on the faulted
+  host can still run other jobs.
 - `startup_device_oom` means the job log recorded a CUDA or XPU device
   out-of-memory error during startup after admission. Mycelium requeues the
   same job and tries another eligible host when one is available.

@@ -210,23 +210,68 @@ func (w *Worker) captureFault(d MachineDevice, line KernelLogLine, key, kind, at
 func (q *Queue) acceptFaultEvidence(m *Machine) {
 	for _, d := range m.Devices {
 		for _, e := range d.FaultEvidence {
-			if e == nil {
+			if e == nil || e.Device != d.ID {
 				continue
 			}
 			for _, a := range e.Attempts {
-				j := q.s.Jobs[a.ID]
-				if j == nil || j.Attempt != a.Attempt || j.Session != a.Session || j.Machine != m.ID || j.Session != m.Session || !slices.Contains(j.AllocatedDevices, d.ID) {
-					continue
-				}
-				next := retainFaultEvidence(j.FaultEvidence, e)
-				if slices.Equal(next, j.FaultEvidence) {
-					continue
-				}
-				j = q.touchJob(j.ID)
-				j.FaultEvidence = next
+				q.acceptAttemptFaultEvidence(m, d, e, a)
 			}
 		}
 	}
+}
+
+func (q *Queue) acceptAttemptFaultEvidence(m *Machine, d MachineDevice, e *FaultEvidence, a FaultAttempt) {
+	j := q.s.Jobs[a.ID]
+	if j == nil {
+		return
+	}
+	c := attemptCopy(j, a.Attempt, m.ID, a.Session)
+	if c == nil || !slices.Contains(c.AllocatedDevices, d.ID) {
+		return
+	}
+	// The copy proves the execution and allocation. The placement records
+	// the physical host even after the worker reconnects or the job moves.
+	placement, evidence, loss := j.Placement, &j.FaultEvidence, &c.DeviceFault
+	if h := findAttemptOutcome(j, c.Attempt, c.Machine, c.Session); h != nil {
+		placement, evidence, loss = h.Placement, &h.FaultEvidence, &h.DeviceFault
+	} else if j.Attempt != c.Attempt || j.Machine != c.Machine || j.Session != c.Session {
+		return
+	}
+	if placement == nil || placement.Attempt != c.Attempt || placement.Host != hostID(m) {
+		return
+	}
+	if !e.KernelAt.IsZero() && e.KernelAt.Before(placement.AssignedAt) || c.ReleasedAt != nil && e.KernelAt.After(*c.ReleasedAt) {
+		return
+	}
+	nextLoss := *loss
+	if deviceFaultReason(e.Kind) {
+		if c.StartedAt == nil || e.KernelAt.IsZero() || e.KernelAt.Before(*c.StartedAt) {
+			return
+		}
+		nextLoss = retainDeviceFault(*loss, placement.Host, d, e.KernelAt)
+	}
+	nextEvidence := retainFaultEvidence(*evidence, e)
+	if nextLoss != *loss || !slices.Equal(nextEvidence, *evidence) {
+		q.touchJob(j.ID)
+		*evidence, *loss = nextEvidence, nextLoss
+	}
+}
+
+func retainDeviceFault(old *DeviceFaultLoss, host string, d MachineDevice, at time.Time) *DeviceFaultLoss {
+	if old == nil {
+		return &DeviceFaultLoss{Host: host, Platform: d.Platform, Devices: []string{d.Identity}, At: at}
+	}
+	next := *old
+	if !slices.Contains(old.Devices, d.Identity) {
+		next.Devices = append(slices.Clone(old.Devices), d.Identity)
+	}
+	if at.Before(old.At) {
+		next.At = at
+	}
+	if next.At == old.At && len(next.Devices) == len(old.Devices) {
+		return old
+	}
+	return &next
 }
 
 // Retention is byte based: large NUMA/process inventories retain fewer events.

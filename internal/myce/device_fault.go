@@ -618,26 +618,13 @@ func deviceFaultHostExcluded(j *Job, m *Machine) bool {
 // Called inside Checkin's existing transaction; all kernel I/O stays in workers.
 func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 	for _, j := range q.liveJobs() {
-		if !currentExecutionOn(j, m) || j.ReleaseConfirmed || j.Spec.Needs.cpuOnly() || cancelled(j) {
-			continue
-		}
-		loss := DeviceFaultLoss{Host: hostID(m)}
-		for _, d := range m.Devices {
-			if deviceFaultReason(d.Reason) && slices.Contains(j.AllocatedDevices, d.ID) {
-				loss.Platform = d.Platform // One execution target has one backend.
-				loss.Devices = append(loss.Devices, d.Identity)
-			}
-		}
-		if len(loss.Devices) == 0 {
-			continue
-		}
-		if c := currentAttemptCopy(j); c != nil && c.DeviceFault == nil && !q.launchCapacityPending(j) {
-			q.touchJob(j.ID)
-			loss.At = q.clock.Now()
-			c.DeviceFault = &loss
-		}
 		// An existing stop owns its cause and waits for exact release.
-		if j.State == "running" {
+		if j.State != "running" || j.Machine != m.ID || j.Session != m.Session || j.ReleaseConfirmed || j.Spec.Needs.cpuOnly() || cancelled(j) {
+			continue
+		}
+		if slices.ContainsFunc(m.Devices, func(d MachineDevice) bool {
+			return deviceFaultReason(d.Reason) && slices.Contains(j.AllocatedDevices, d.ID)
+		}) {
 			q.settleGone(j, causeDeviceFault, "accelerator driver fault; device quarantined")
 		}
 	}

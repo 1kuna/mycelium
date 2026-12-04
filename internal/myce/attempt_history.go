@@ -69,6 +69,16 @@ func attemptOutcome(j *Job, r Result) AttemptOutcome {
 	}
 }
 
+func findAttemptOutcome(j *Job, attempt int, machine, session string) *AttemptOutcome {
+	for i := range j.AttemptHistory {
+		h := &j.AttemptHistory[i]
+		if h.Attempt == attempt && h.Machine == machine && h.Session == session {
+			return h
+		}
+	}
+	return nil
+}
+
 func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 	if j != nil && q.s.Jobs[j.ID] == j {
 		q.touchJob(j.ID)
@@ -97,29 +107,33 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 		outcome.LaunchTimings = j.LaunchTimings
 	}
 	outcome.StopObservation = q.attemptStopObservation(outcome.Machine, outcome.Session)
-	for _, old := range j.AttemptHistory {
-		if old.Attempt == outcome.Attempt && old.Machine == outcome.Machine && old.Session == outcome.Session {
-			if outcome.ResolvedModelSnapshots == nil {
-				outcome.ResolvedModelSnapshots = old.ResolvedModelSnapshots
-			}
-			if outcome.WorkerDataCleanup == nil {
-				outcome.WorkerDataCleanup = old.WorkerDataCleanup
-			}
-			outcome.StopObservation = old.StopObservation
-			outcome.StopTimeline = mergeStopTimeline(old.StopTimeline, outcome.StopTimeline)
-			if outcome.DeviceFault == nil {
-				outcome.DeviceFault = old.DeviceFault
-			}
-			if outcome.LaunchTimings == nil {
-				outcome.LaunchTimings = old.LaunchTimings
-			}
-			if outcome.StagingTimings == nil {
-				outcome.StagingTimings = old.StagingTimings
-			}
-			if outcome.PublicationTimings == nil {
-				outcome.PublicationTimings = old.PublicationTimings
-			}
-			break
+	old := findAttemptOutcome(j, outcome.Attempt, outcome.Machine, outcome.Session)
+	if old != nil {
+		if outcome.ResolvedModelSnapshots == nil {
+			outcome.ResolvedModelSnapshots = old.ResolvedModelSnapshots
+		}
+		if outcome.WorkerDataCleanup == nil {
+			outcome.WorkerDataCleanup = old.WorkerDataCleanup
+		}
+		if outcome.Placement == nil {
+			outcome.Placement = old.Placement
+		}
+		outcome.StopObservation = old.StopObservation
+		outcome.StopTimeline = mergeStopTimeline(old.StopTimeline, outcome.StopTimeline)
+		if old.FaultEvidence != nil {
+			outcome.FaultEvidence = old.FaultEvidence
+		}
+		if outcome.DeviceFault == nil {
+			outcome.DeviceFault = old.DeviceFault
+		}
+		if outcome.LaunchTimings == nil {
+			outcome.LaunchTimings = old.LaunchTimings
+		}
+		if outcome.StagingTimings == nil {
+			outcome.StagingTimings = old.StagingTimings
+		}
+		if outcome.PublicationTimings == nil {
+			outcome.PublicationTimings = old.PublicationTimings
 		}
 	}
 	outcome.EndedAt = q.clock.Now()
@@ -148,11 +162,9 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 	q.alertAttemptLoss(j, outcome)
 	q.recordLaunchRefusalHealth(j, outcome)
 	q.recordRemainingAttemptHealth(j, outcome)
-	for i, old := range j.AttemptHistory {
-		if old.Attempt == outcome.Attempt && old.Machine == outcome.Machine && old.Session == outcome.Session {
-			j.AttemptHistory[i] = outcome
-			return
-		}
+	if old != nil {
+		*old = outcome
+		return
 	}
 	j.AttemptHistory = append(j.AttemptHistory, outcome)
 

@@ -215,8 +215,8 @@ release a fresh window, and one that returns later does not. `start_by` and
 than waiting silently. Infrastructure interruptions requeue production at most
 twice; its own command failures and out-of-memory exits don't retry.
 
-After an accelerator driver fault is recorded against an attempt, the job
-can retry on accelerators on other eligible hosts. The recorded host stays
+When accelerator driver fault evidence matches an attempt, the queue records
+the fault even if the attempt has already settled. The recorded host stays
 excluded from accelerator placement for that job. Healthy cards on that host
 can still run other jobs. The quarantined device needs its own clearance.
 
