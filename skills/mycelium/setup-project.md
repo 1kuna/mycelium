@@ -43,20 +43,10 @@ the same job. Exit the shell to remove the dev queue; your files remain.
 
 ## Existing project
 
-1. If the project still uses profiles, move them to entries. First, with
-   the old CLI and the original profile, rerun any unconfirmed submission
-   with its key until it returns a job. Conversion changes the default key,
-   and an old key refuses with exit 65. Then
-   `myce adapter convert --profile PATH ... --out .mycelium/converted.yaml`
-   prints a plan, and `--apply` writes it. Move the entries under `entries:` in
-   `.mycelium/adapter.yaml`, then delete the converted file and the profiles.
-   Replace `myce run --profile NAME` with `myce run --entry ENTRY` (the
-   profile's name, lowercased). Arguments and flags stay the same.
-   A tool that writes a profile file per run (YAML or JSON) writes an adapter
-   file instead (`project` on top, the job under `entries: {KEY: ...}`,
-   `check` as `checks: {result: [...]}`) and runs
-   `myce run --adapter FILE --entry KEY` from the same working directory.
-   See [move profiles to entries](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#move-profiles-to-entries).
+1. Create or update `.mycelium/adapter.yaml`. Use
+   [the adapter guide](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md)
+   for existing profiles or extension folders. Put implementations for
+   different OS/arch/backend targets under the same entry's `variants`.
 2. Prove one real run: `myce run --entry NAME --wait --out DIR`, then apply
    your project's own result check.
 3. Switch callers to that command, or Python `client.run_entry`, and delete

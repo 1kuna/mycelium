@@ -31,15 +31,15 @@ myce init --entry report --output report.json -- python scripts/report.py
 myce run --entry report --out accepted
 ```
 
-- `myce init` writes `.mycelium/adapter.yaml` and picks up a `uv.lock` or
-  `pixi.lock`. The entry sends committed `HEAD`. Ignore
+- `myce init` writes `.mycelium/adapter.yaml` and picks up `uv.lock`,
+  `pixi.lock` or `package-lock.json` with its manifest. The entry sends committed `HEAD`. Ignore
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
-- Profiles are retired: `myce run --profile` refuses. Move them to entries
-  once, as [setup](setup-project.md#existing-project) says.
-- Use `myce extension init FOLDER` to scaffold a version 1 extension for the
-  local OS and architecture. Set the app command, check and outputs in
-  `extension.yaml`, then run `myce extension check` on the target worker.
+- When implementations differ, declare exact OS/arch/backend `variants` under
+  one adapter entry. Give each variant its command, lock and native check with
+  a recorded baseline. The first run prepares and qualifies the selected variant
+  before useful work. Use `myce portability --adapter .mycelium/adapter.yaml
+  --entry NAME` to see coverage and gaps.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.

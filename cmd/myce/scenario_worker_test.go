@@ -396,6 +396,62 @@ entries:
 			}
 		})
 	}
+	t.Run("removed-authoring", func(t *testing.T) {
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{"run", "--profile", "old"}, "flag provided but not defined"},
+			{[]string{"adapter", "convert", "--profile", "old"}, "flag provided but not defined"},
+			{[]string{"extension", "init", "obsolete"}, "unknown extension command"},
+		} {
+			if out, err := runCLI(client.URL, tc.args...); err == nil || !strings.Contains(string(out), tc.want) {
+				t.Fatalf("%v: expected generic command or flag failure: %v\n%s", tc.args, err, out)
+			}
+		}
+	})
+
+	t.Run("qualified-variant", func(t *testing.T) {
+		for name, content := range map[string]string{
+			"source/reference.txt": "qualified output",
+			"variant.yaml": fmt.Sprintf(`project: scenarios
+entries:
+  qualified:
+    source: {directory: source}
+    advanced:
+      isolation: unsandboxed
+      reason: Disposable test with synthetic source and no credentials
+    outputs: {result.txt: results}
+    variants:
+      - target: {os: %s, arch: %s, platform: fake}
+        needs: {memory_gb: 1, host_memory_gb: 1}
+        execution:
+          main:
+            command: [sh, -ec, 'test -z "$MYCE_TOKEN" && cat "{extension}/reference.txt" > result.txt']
+        checks:
+          qualification: [sh, -ec, 'cat "$MYCE_CHECK_INPUT" > "$MYCE_CHECK_OUTPUT"']
+        baselines:
+          extension:qualified: {input: reference.txt, output: reference.txt, measure: exact, native: synthetic, variation: exact}
+`, runtime.GOOS, runtime.GOARCH),
+		} {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := runCLI(client.URL, "portability", "--adapter", "variant.yaml", "--json")
+		if err != nil || !json.Valid(out) || !strings.Contains(string(out), "frozen registration required") {
+			t.Fatalf("variant advice before registration: %v\n%s", err, out)
+		}
+		dest := filepath.Join(root, "variant-result")
+		out, err = runCLI(client.URL, "run", "--adapter", "variant.yaml", "--out", dest)
+		if err != nil {
+			t.Fatalf("qualify and run variant: %v\n%s", err, out)
+		}
+		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "qualified output" {
+			t.Fatalf("qualified variant result = %q (%v)", data, err)
+		}
+	})
+
 	t.Run("inline-output", func(t *testing.T) {
 		dest := filepath.Join(root, "inline-outputs")
 		out, err := runCLI(client.URL, "run", "--out", dest, "--output", "result.txt", "--",

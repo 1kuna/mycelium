@@ -17,10 +17,12 @@ import (
 
 func extensionCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: myce extension init|add|list|check [flags] [folder|name@version]")
+		return errors.New("usage: myce extension add|list|check [flags] [folder|name@version]")
 	}
-	if args[0] == "init" {
-		return extensionInit(args[1:])
+	switch args[0] {
+	case "add", "list", "check":
+	default:
+		return errors.New("unknown extension command")
 	}
 	f := flag.NewFlagSet("extension "+args[0], flag.ContinueOnError)
 	root := f.String("root", myce.DefaultExtensionRoot(), "local extension library and download cache (default: installed worker root, then user cache)")

@@ -65,10 +65,10 @@ is one uv-locked PyTorch entry for CUDA, XPU and Metal. `myce run --entry NAME
 entry. `advanced: {allow_cpu_fallback: true}` lets GPU work run on CPU when no
 GPU fits.
 
-When the fast path differs by backend, register each implementation as a
-variant of one extension; Mycelium picks whichever qualified variant fits.
-`myce portability --extension NAME@VERSION --project NAME` lists uncovered
-targets. See [install and qualify](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#install-and-qualify).
+When the implementation differs by backend, put a complete `variants` list
+under one adapter entry. Each target has its own implementation, environment
+and baseline. Run `myce portability --adapter .mycelium/adapter.yaml --entry NAME`
+to see missing targets, then submit the entry to qualify and run it.
 
 ## Coverage findings
 

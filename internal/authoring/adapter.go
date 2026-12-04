@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -408,21 +407,7 @@ func FreezeExtension(e myce.Extension, archive string) (myce.Extension, error) {
 		return e, err
 	}
 	e.Files["extension.yaml"] = b
-	folder, err := os.MkdirTemp(filepath.Dir(archive), "native-")
-	if err != nil {
-		return e, err
-	}
-	defer os.RemoveAll(folder)
-	for name, data := range e.Files {
-		p := filepath.Join(folder, name)
-		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-			return e, err
-		}
-		if err = os.WriteFile(p, data, 0600); err != nil {
-			return e, err
-		}
-	}
-	return myce.ReadExtension(folder)
+	return myce.DecodeExtensionBundle(e.Files)
 }
 
 func ValidName(name string) bool { return adapterName.MatchString(name) }

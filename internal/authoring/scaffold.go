@@ -40,9 +40,13 @@ func ScaffoldAdapter(root string, opts ScaffoldOptions) (Scaffold, error) {
 			return Scaffold{}, errors.New("init: pass a checkpoint-aware command: myce init --resumable -- COMMAND ARGS")
 		}
 		if environment == nil {
-			return Scaffold{}, errors.New("init: no pixi.lock or uv.lock found; pass the command to run with installed tools: myce init -- COMMAND ARGS")
+			return Scaffold{}, errors.New("init: no project lock found; pass the command to run with installed tools: myce init -- COMMAND ARGS")
 		}
-		command = []string{"python", "-m", "pytest"}
+		if environment.Backend == "npm" {
+			command = []string{"npm", "test"}
+		} else {
+			command = []string{"python", "-m", "pytest"}
+		}
 	}
 	for _, arg := range command {
 		if command[0] == "" || strings.ContainsRune(arg, '\x00') || filepath.IsAbs(arg) {
@@ -113,44 +117,55 @@ func ScaffoldAdapter(root string, opts ScaffoldOptions) (Scaffold, error) {
 	return Scaffold{Path: path, Tools: using, Command: command}, nil
 }
 
-// detectProjectLock returns the inline lock environment for a Pixi or uv
-// project root, or nil when neither lock exists.
+// detectProjectLock selects the project's lock and verifies its manifest.
 func detectProjectLock(root, lock, python string) (*myce.Environment, error) {
 	has := func(name string) bool {
 		info, err := os.Stat(filepath.Join(root, name))
 		return err == nil && info.Mode().IsRegular()
 	}
+	backends := map[string]string{"pixi.lock": "pixi", "uv.lock": "uv", "package-lock.json": "npm"}
 	if lock == "" {
-		switch {
-		case has("pixi.lock") && has("uv.lock"):
-			return nil, errors.New("init: both pixi.lock and uv.lock exist; choose one with --lock")
-		case has("pixi.lock"):
-			lock = "pixi.lock"
-		case has("uv.lock"):
-			lock = "uv.lock"
-		default:
+		var candidates []string
+		for _, name := range []string{"pixi.lock", "uv.lock", "package-lock.json"} {
+			if has(name) {
+				candidates = append(candidates, name)
+			}
+		}
+		switch len(candidates) {
+		case 0:
 			return nil, nil
+		case 1:
+			lock = candidates[0]
+		default:
+			// npm can use Pixi solely to supply Node. Choose explicitly when
+			// both are available so a mixed-language project's intent is clear.
+			return nil, fmt.Errorf("init: multiple locks found (%s); choose one with --lock", strings.Join(candidates, ", "))
 		}
 	}
-	switch lock {
-	case "pixi.lock":
-		if !has("pixi.lock") || !has("pixi.toml") {
-			return nil, errors.New("init: a Pixi environment needs pixi.lock and pixi.toml in the project root")
+	backend, ok := backends[lock]
+	if !ok {
+		return nil, errors.New("init: --lock must be pixi.lock, uv.lock or package-lock.json")
+	}
+	_, inputs, err := myce.EnvironmentLockInputs(backend, lock)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range inputs {
+		if !has(name) {
+			return nil, fmt.Errorf("init: %s requires %s in the project root", lock, name)
 		}
-		return &myce.Environment{Backend: "pixi", LockFile: "pixi.lock"}, nil
-	case "uv.lock":
-		if !has("uv.lock") || !has("pyproject.toml") {
-			return nil, errors.New("init: a uv environment needs uv.lock and pyproject.toml in the project root")
-		}
+	}
+	environment := &myce.Environment{Backend: backend, LockFile: lock}
+	if backend == "uv" {
 		if python == "" {
 			python = projectPython(root)
 		}
 		if python == "" {
 			return nil, errors.New("init: cannot tell the Python version from .python-version or requires-python; pass --python 3.X")
 		}
-		return &myce.Environment{LockFile: "uv.lock", Python: python}, nil
+		environment.Backend, environment.Python = "", python
 	}
-	return nil, errors.New("init: --lock must be pixi.lock or uv.lock")
+	return environment, nil
 }
 
 var pythonMinor = regexp.MustCompile(`(\d+\.\d+)`)

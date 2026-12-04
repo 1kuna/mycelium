@@ -1400,7 +1400,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			m.DarwinDeveloperTools = xcodeIssue
 			m.EnvironmentBuilder = true
 			m.EnvironmentReports, m.EnvironmentBuildSeconds, m.EnvironmentBytes = envReports, envTimes, envBytes
-			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
+			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", entryNPMLockCapability, scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
 			// A substituted legacy checkpoint preparer cannot convert and
 			// publish a generation through the migration protocol.
 			if w.checkpointPrepare == nil {

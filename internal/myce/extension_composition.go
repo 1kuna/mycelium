@@ -104,7 +104,7 @@ func (e Extension) validateVariants() error {
 	return nil
 }
 
-// Snapshot bundled uv inputs through the existing recipe/cache contract. No
+// Snapshot bundled lock inputs through the existing recipe/cache contract. No
 // filesystem reads, dependency solving or installs happen at registration.
 func (e *Extension) snapshotVariantEnvironments() error {
 	for i := range e.Variants {
@@ -113,33 +113,26 @@ func (e *Extension) snapshotVariantEnvironments() error {
 			if r.Backend == "" {
 				r.Backend = "uv"
 			}
-			if r.Backend != "uv" && r.Backend != "pixi" {
+			if !knownEnvironmentBackend(r.Backend) {
 				return errors.New("unsupported environment backend")
 			}
 			if !safeRelative(r.LockFile) || r.Binary != "" {
 				return errors.New("environment requires a bundled lock_file")
 			}
-			filenames := []string{"requirements.txt"}
-			if r.Backend == "pixi" {
-				if path.Base(r.LockFile) != "pixi.lock" || (r.Manifest != "" && r.Manifest != path.Join(path.Dir(r.LockFile), "pixi.toml")) {
-					return errors.New("pixi requires pixi.toml beside pixi.lock")
-				}
-				filenames = []string{"pixi.toml", "pixi.lock"}
-			} else {
-				if r.Python == "" {
-					return errors.New("uv requires python version")
-				}
-				switch path.Base(r.LockFile) {
-				case "uv.lock", "pyproject.toml":
-					filenames = []string{"uv.lock", "pyproject.toml"}
-				case "requirements.txt":
-				default:
-					return errors.New("unsupported uv lock file")
-				}
+			dir := path.Dir(r.LockFile)
+			if r.Backend == "pixi" && r.Manifest != "" && r.Manifest != path.Join(dir, "pixi.toml") {
+				return errors.New("pixi requires pixi.toml beside pixi.lock")
+			}
+			if r.Backend == "uv" && r.Python == "" {
+				return errors.New("uv requires python version")
+			}
+			_, filenames, err := EnvironmentLockInputs(r.Backend, r.LockFile)
+			if err != nil {
+				return fmt.Errorf("environment %s: %w", name, err)
 			}
 			r.Files = map[string][]byte{}
 			for _, file := range filenames {
-				b, ok := e.Files[path.Join(path.Dir(r.LockFile), file)]
+				b, ok := e.Files[path.Join(dir, file)]
 				if !ok {
 					return fmt.Errorf("environment %s: missing bundled %s", name, file)
 				}
@@ -147,9 +140,22 @@ func (e *Extension) snapshotVariantEnvironments() error {
 					r.Files[file] = slices.Clone(b)
 				}
 			}
+			if r.Backend == "npm" {
+				layer := map[string][]byte{}
+				for _, file := range npmNodeLayer {
+					if b, ok := e.Files[path.Join(dir, file)]; ok {
+						layer[file] = b
+					}
+				}
+				if _, err := uploadedNPMNodeLayer(r.Files, layer); err != nil {
+					return fmt.Errorf("environment %s: %w", name, err)
+				}
+				if err := checkNPMLock(r.Files); err != nil {
+					return fmt.Errorf("environment %s: %w", name, err)
+				}
+			}
 			// Pixi activation and build hooks can reference any bundled file.
-			// Preserve the full digest-verified folder, including relative paths.
-			if r.Backend == "pixi" || len(r.Build) > 0 {
+			if r.Backend == "pixi" || len(r.Files["pixi.lock"]) > 0 || len(r.Build) > 0 {
 				for file, b := range e.Files {
 					r.Files["extension/"+file] = slices.Clone(b)
 				}
@@ -251,8 +257,27 @@ func (e Extension) variant(t ExecutionTarget) *ExtensionVariant {
 	}
 	return nil
 }
+
+// r6.74 decodes the entire registration during preparation, so even a
+// non-npm target in a bundle containing npm needs a worker that can read it.
+const entryNPMLockCapability = "entry_npm_lock_v1"
+
+func (e Extension) workerReadsBundle(m *Machine) bool {
+	if slices.Contains(m.Capabilities, entryNPMLockCapability) {
+		return true
+	}
+	for _, variant := range e.Variants {
+		for _, recipe := range variant.Environments {
+			if recipe.Backend == "npm" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (e Extension) matchesTarget(m *Machine) bool {
-	return len(e.Variants) == 0 || e.variant(machineTarget(m)) != nil
+	return e.workerReadsBundle(m) && (len(e.Variants) == 0 || e.variant(machineTarget(m)) != nil)
 }
 func (e Extension) targetUnavailableReason(t ExecutionTarget) string {
 	if len(e.Variants) == 0 {

@@ -21,7 +21,7 @@ func initCommand(args []string, out, errOut io.Writer) error {
 	f.SetOutput(errOut)
 	entry := f.String("entry", "test", "entry name")
 	resumable := f.Bool("resumable", false, "use the local checkpoint template for a command that saves and resumes")
-	lock := f.String("lock", "", "lock file to use when the project has both pixi.lock and uv.lock")
+	lock := f.String("lock", "", "lock file to use when the project has multiple locks")
 	python := f.String("python", "", "Python version for a uv lock (default: .python-version, then requires-python)")
 	outputs := map[string]string{}
 	f.Func("output", "file, folder/ or glob to return (repeatable; quote globs)", func(name string) error {
