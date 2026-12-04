@@ -445,7 +445,7 @@ def select(base):
 CANARIES = {
     'internal/statusdoc': ('TestStatusFieldInventory',),
     'internal/myce': ('TestScenario', 'TestQueueClockSource', 'TestQueueClockLintPolicy',
-                      'TestStatusReadPlanningEquivalence',
+                      'TestMovePathLeaveKeepsProductionRetryBudget', 'TestStatusReadPlanningEquivalence',
                       'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersCompactStatus',
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',

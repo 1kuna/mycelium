@@ -34,5 +34,5 @@ jobs:
           go build ./...
           go vet ./...
           # Keep the two disk-sync-heavy scenario packages from contending on the runner.
-          go test -race -p=1 -count=1 ./internal/myce ./cmd/myce -run '^Test(Scenario|QueueClock(Source|LintPolicy)$)'
+          go test -race -p=1 -count=1 ./internal/myce ./cmd/myce -run '^Test(Scenario|QueueClock(Source|LintPolicy)$|MovePathLeaveKeepsProductionRetryBudget$)'
           python3 scripts/check-doc-links.py
