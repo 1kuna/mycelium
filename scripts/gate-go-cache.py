@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run a gate with exclusive use of the shared Mycelium Go build cache."""
+"""Use the worker cache as supplied, or trim the local shared Go cache."""
 import fcntl
 import os
 from pathlib import Path
-import shutil
+import re
 import signal
 import stat
 import subprocess
@@ -11,6 +11,7 @@ import sys
 
 
 SHARDS = {f"{i:02x}" for i in range(256)}
+OBJECT = re.compile(r"[0-9a-f]{64}-[ad]")
 LOCK_ENV = "GATE_GOCACHE_LOCK_FD"
 
 
@@ -20,50 +21,28 @@ def children(path):
             yield Path(entry.path), entry.stat(follow_symlinks=False)
 
 
-def allocated(path, info):
-    size = info.st_blocks * 512
-    if stat.S_ISDIR(info.st_mode):
-        size += sum(allocated(child, st) for child, st in children(path))
-    return size
-
-
 def inventory(root):
-    total = root.stat().st_blocks * 512
-    entries = []
-    for path, info in children(root):
-        if path.name in SHARDS and stat.S_ISDIR(info.st_mode):
-            total += info.st_blocks * 512
-            items = children(path)
-        else:
-            items = [(path, info)]
-        for entry, st in items:
-            size = allocated(entry, st)
-            total += size
-            entries.append((st.st_mtime, size, entry, stat.S_ISDIR(st.st_mode)))
-    return total, entries
+    for shard, info in children(root):
+        if shard.name in SHARDS and stat.S_ISDIR(info.st_mode):
+            for path, obj in children(shard):
+                if (stat.S_ISREG(obj.st_mode) and obj.st_nlink == 1
+                        and path.name.startswith(shard.name) and OBJECT.fullmatch(path.name)):
+                    yield obj.st_mtime, obj.st_blocks * 512, path
 
 
 def trim(root, cap):
-    before, entries = inventory(root)
+    entries = list(inventory(root))
+    before = sum(size for _, size, _ in entries)
     remaining = before
-    for _, size, path, is_dir in sorted(entries):
+    for _, size, path in sorted(entries):
         if remaining <= cap:
             break
-        if is_dir:
-            shutil.rmtree(path)
-        else:
-            path.unlink()
+        path.unlink(missing_ok=True)
         remaining -= size
-    after = inventory(root)[0] if remaining != before else before
-    if after > cap:
-        # Even emptied Go shards can retain allocated directory blocks.
-        # The eviction pass exhausted the contents if metadata alone is too big.
-        shutil.rmtree(root)
-        root.mkdir(mode=0o700)
-        after = inventory(root)[0]
+    after = sum(size for _, size, _ in inventory(root)) if remaining != before else before
     print(f"go cache: {before} bytes before, {after} bytes after (cap {cap} bytes)", flush=True)
     if after > cap:
-        raise ValueError("Go cache directory allocation exceeds cap")
+        raise ValueError("Go cache object allocation exceeds cap")
 
 
 def run(command, root, lock, cap):
@@ -111,21 +90,22 @@ def run(command, root, lock, cap):
 def main(command):
     if not command:
         raise ValueError("usage: gate-go-cache.py COMMAND [ARGS ...]")
+    if os.environ.get("MYCE_JOB_ID"):
+        if not Path(os.environ.get("GOCACHE", "")).is_absolute():
+            raise ValueError("Mycelium gate requires the worker-managed GOCACHE")
+        os.execvp(command[0], command)
+
     cap = int(float(os.environ.get("GATE_GOCACHE_CAP_GB", "15")) * (1 << 30))
     if cap < 0:
         raise ValueError("Go cache cap must be nonnegative")
-    ordinary = subprocess.check_output(["go", "env", "GOCACHE"], text=True).strip()
-    if not Path(ordinary).is_absolute():
+    root = Path(subprocess.check_output(["go", "env", "GOCACHE"], text=True).strip())
+    if not root.is_absolute():
         raise ValueError("Go must report an absolute build cache path")
-    ordinary = Path(ordinary).resolve()
-    root = ordinary.with_name(ordinary.name + ".mycelium-gate")
-    root.parent.mkdir(parents=True, exist_ok=True)
-    lock = os.open(root.with_suffix(root.suffix + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    root = root.resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = os.open(root / "gate.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        root.mkdir(mode=0o700, exist_ok=True)
-        if root.is_symlink():
-            raise ValueError("Go gate cache must be a real directory")
         return run(command, root, lock, cap)
     finally:
         os.close(lock)

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,8 @@ import unittest
 OLD = 946684800  # 2000-01-01
 CACHE_CAP = 1 << 20
 CACHE_ENV = {'GATE_GOCACHE_CAP_GB': str(CACHE_CAP / (1 << 30))}
+OBJECT = '00/' + '0' * 64 + '-d'
+SECOND_OBJECT = '7f/' + '7f' * 32 + '-a'
 
 
 def old_cache_entry(cache, name):
@@ -25,8 +28,8 @@ def old_cache_entry(cache, name):
     return path
 
 
-def fake_cache(root, name='go-build.mycelium-gate'):
-    cache = root / name
+def fake_cache(root):
+    cache = root / 'go-build'
     for shard in ('00', '7f', 'ff'):
         (cache / shard).mkdir(parents=True)
     return cache
@@ -84,7 +87,7 @@ if [ "$1" = env ]; then echo {root}/go-build; exit 0; fi
 if [ "$1" = mod ]; then exit 0; fi
 printf '%s\\n' "$@" > args
 printf 'fixture output\\n'
-dd if=/dev/zero of="$GOCACHE/00/written-by-run" bs=1048576 count=2 2>/dev/null
+dd if=/dev/zero of="$GOCACHE/{OBJECT}" bs=1048576 count=2 2>/dev/null
 exit 7
 ''')
             (root / 'go').chmod(0o755)
@@ -102,7 +105,7 @@ exit 7
                     self.assertEqual(timeouts[-1], '15m' if len(args) == 1 else '22m')
                     self.assertIn('fixture output', (root / 'go-test-log.jsonl').read_text())
                     self.assertEqual((root / 'go-test-result.txt').read_text(), 'go test: exit=7\n')
-                    self.assertEqual(list(cache.rglob('*-by-run')), [], 'a failed run left its build cache growth')
+                    self.assertFalse((cache / OBJECT).exists(), 'a failed run left its build cache growth')
 
     def test_gate_bounds_build_cache(self):
         """A failing gate trims stale cache before it builds and after it exits."""
@@ -113,18 +116,15 @@ exit 7
             for name in ('gate.sh', 'gate-checks.sh', 'gate-go-cache.py'):
                 shutil.copy(source / name, root / 'scripts' / name)
             cache = fake_cache(root)
-            stale = old_cache_entry(cache, '00/stale-d/myce')
-            auxiliary = old_cache_entry(cache, 'myce-upgrade-compat/myce')
-            ordinary = fake_cache(root, 'go-build')
-            tool_state = old_cache_entry(ordinary, '00/other-tool')
+            stale = old_cache_entry(cache, OBJECT)
+            tool_state = old_cache_entry(cache, 'other-tool/state')
             (root / 'bin').mkdir()
             (root / 'bin/uv').write_text('#!/bin/sh\nexit 1\n')
             (root / 'bin/go').write_text(f'''#!/bin/sh
 case "$1" in
-env) if [ "$2" = GOCACHE ]; then echo {ordinary}; else echo {root}/mod; fi ;;
-build) if [ -e {stale.parent} ] || [ -e {auxiliary} ]; then echo kept; else echo trimmed; fi > {root}/build-saw
-       mkdir -p "$GOCACHE/00/written-by-run"
-       dd if=/dev/zero of="$GOCACHE/00/written-by-run/myce" bs=1048576 count=2 2>/dev/null
+env) if [ "$2" = GOCACHE ]; then echo {cache}; else echo {root}/mod; fi ;;
+build) if [ -e {stale} ]; then echo kept; else echo trimmed; fi > {root}/build-saw
+       dd if=/dev/zero of="$GOCACHE/{SECOND_OBJECT}" bs=1048576 count=2 2>/dev/null
        exit 1 ;;
 *) exit 1 ;;
 esac
@@ -138,7 +138,7 @@ esac
                                  cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
             self.assertEqual((root / 'build-saw').read_text(), 'trimmed\n')
-            self.assertEqual(list(cache.rglob('*-by-run')), [], 'the failed gate left its build cache growth')
+            self.assertFalse((cache / SECOND_OBJECT).exists(), 'the failed gate left its build cache growth')
             self.assertEqual(tool_state.stat().st_size, 2 * CACHE_CAP)
             sizes = [(int(words[2]), int(words[5])) for words in map(str.split, run.stdout.splitlines())
                      if words[:2] == ['go', 'cache:']]
@@ -147,13 +147,48 @@ esac
                 self.assertGreater(before, CACHE_CAP)
                 self.assertLessEqual(after, CACHE_CAP)
 
+    def test_worker_uses_supplied_cache(self):
+        runner = Path(__file__).resolve().with_name('gate-go-cache.py')
+        with tempfile.TemporaryDirectory() as folder:
+            cache = fake_cache(Path(folder))
+            entry = old_cache_entry(cache, OBJECT)
+            env = dict(os.environ, GOCACHE=str(cache), MYCE_JOB_ID='fixture-job', **CACHE_ENV)
+            run = subprocess.run([sys.executable, runner, 'sh', '-c', 'printf "%s" "$GOCACHE"'],
+                                 env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, str(cache))
+            self.assertEqual(entry.stat().st_size, 2 * CACHE_CAP)
+            self.assertEqual(list(cache.parent.iterdir()), [cache])
+
+    def test_next_gate_trims_after_sigterm(self):
+        runner = Path(__file__).resolve().with_name('gate-go-cache.py')
+        with tempfile.TemporaryDirectory() as folder:
+            cache = fake_cache(Path(folder))
+            entry = cache / OBJECT
+            env = dict(os.environ, GOCACHE=str(cache), **CACHE_ENV)
+            command = [sys.executable, runner, sys.executable, '-c']
+            write_and_interrupt = """
+import os, signal, sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(b'x' * (2 << 20))
+os.kill(os.getppid(), signal.SIGTERM)
+signal.pause()
+"""
+            stopped = subprocess.run([*command, write_and_interrupt, entry], env=env,
+                                     capture_output=True, text=True, timeout=30)
+            self.assertEqual(stopped.returncode, 128 + signal.SIGTERM, stopped.stderr)
+            self.assertEqual(entry.stat().st_blocks * 512, 2 * CACHE_CAP)
+            next_run = subprocess.run([*command, 'from pathlib import Path; import sys; '
+                                       'assert not Path(sys.argv[1]).exists()', entry],
+                                      env=env, capture_output=True, text=True, check=True)
+            self.assertIn(f'go cache: {2 * CACHE_CAP} bytes before, 0 bytes after (cap {CACHE_CAP} bytes)',
+                          next_run.stdout)
 
     def test_gate_cache_lock_covers_selected_executable(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             cache = fake_cache(root)
-            selected = cache / '00/exe-d'
+            selected = cache / OBJECT
             env = dict(os.environ, GOCACHE=str(root / 'go-build'), **CACHE_ENV)
             use_selected = r"""
 import os
@@ -161,11 +196,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-exe = Path(sys.argv[1]) / 'myce'
-exe.parent.mkdir()
+exe = Path(sys.argv[1])
 exe.write_bytes(b'#!/bin/sh\nexit 0\n' + b'#' * (2 << 20) + b'\n')
 exe.chmod(0o700)
-os.utime(exe.parent, (946684800, 946684800))
+os.utime(exe, (946684800, 946684800))
 print('selected', flush=True)
 sys.stdin.read(1)
 subprocess.run([exe], check=True)
@@ -179,7 +213,7 @@ subprocess.run([exe], check=True)
                     line = owner.stdout.readline()
                     self.assertTrue(line.startswith('go cache:'), line)
                     self.assertEqual(owner.stdout.readline(), 'selected\n')
-                    lock = cache.with_name(cache.name + '.lock')
+                    lock = cache / 'gate.lock'
                     with lock.open() as contender:
                         with self.assertRaises(BlockingIOError):
                             fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -183,7 +183,13 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 			continue
 		}
 		for _, target := range targets {
-			for _, candidate := range extensionJobs(j, target, false) {
+			var candidates []*Job
+			if j.Spec.childFanOut() {
+				candidates = q.fanOutShapes(j, target)
+			} else {
+				candidates = extensionJobs(j, target, false)
+			}
+			for _, candidate := range candidates {
 				if candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") || !memorySizingTargetFits(candidate, target) {
 					continue
 				}

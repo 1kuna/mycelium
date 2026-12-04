@@ -31,12 +31,12 @@ Regenerate the scenario coverage list with
 suite and the adjacent-release check, in up to four parallel groups within one
 hour. Run it once per release batch.
 
-Gate runs and the Go test profile share a dedicated build cache alongside Go's
-ordinary cache. Runs using the same gate cache take turns under a filesystem
-lock and report allocated bytes before and after trimming at each end of the
-run. The 15 GiB cap applies to the gate cache, including freshly written
-entries and non-shard files. Ordinary Go commands continue using their own
-cache concurrently.
+On Mycelium workers, gates and the Go test profile use the supplied `GOCACHE`
+directly. The worker's disk sweep reclaims idle build objects when it needs
+space. Local gates and the Go test profile share Go's configured build cache
+and take turns under a filesystem lock. They trim allocated cache objects to
+15 GiB before each run and again on normal exit. The next startup trim covers
+objects left by an interrupted run.
 
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
 placement with ordinary commands. Give any ignored evidence folder containing

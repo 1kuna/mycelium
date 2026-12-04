@@ -215,7 +215,11 @@ func (q *Queue) fanOutCapHold(j *Job) *Hold {
 }
 
 func (q *Queue) fanOutCandidateWithResources(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) *Job {
-	for candidate := range q.fanOutPieces(j, m) {
+	for _, candidate := range q.fanOutShapes(j, m) {
+		if q.fanOutPieceHold(candidate, m) != nil {
+			continue
+		}
+		candidate = q.memoryCandidateOwned(candidate, m)
 		if q.capReasonFor(candidate, m) == "" && q.batchResourcesFitWithScan(candidate, m, resources) {
 			return fanOutBatch(j, candidate)
 		}
@@ -223,31 +227,28 @@ func (q *Queue) fanOutCandidateWithResources(j *Job, m *Machine, resources map[b
 	return nil
 }
 
-func (q *Queue) fanOutPieces(j *Job, m *Machine) func(func(*Job) bool) {
-	return q.fanOutShapes(j, m, true)
+func (q *Queue) fanOutPieceHold(piece *Job, m *Machine) *Hold {
+	if h := q.offerPolicyHold(piece, m); h != nil {
+		return h
+	}
+	if !q.checkpointReady(piece, m) {
+		return newHold("checkpoint_root", "waiting for NAS checkpoint storage")
+	}
+	return nil
 }
 
-// fanOutShapes yields the next piece's candidates on m. With placeable, only
-// when the route's policy and checkpoint storage admit it; without, also to
-// explain a held route.
-func (q *Queue) fanOutShapes(j *Job, m *Machine, placeable bool) func(func(*Job) bool) {
-	return func(yield func(*Job) bool) {
-		if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil {
-			return
-		}
-		if placeable && (!q.placementAllowed(j, m) || !q.checkpointReady(j, m)) {
-			return
-		}
-		// Each piece is an ordinary serial job: reuse ordinary eligibility and
-		// release planning.
-		candidates, _ := extensionCandidates(j, m, true, true)
-		for _, candidate := range candidates {
-			candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), j.Spec.FanOut.Pieces[j.FanOut.Next].Args...)
-			if !yield(q.memoryCandidateOwned(candidate, m)) {
-				return
-			}
-		}
+// fanOutShapes lowers the next piece before any disk or placement checks.
+// The piece's arguments are part of its learned storage identity.
+func (q *Queue) fanOutShapes(j *Job, m *Machine) []*Job {
+	if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil {
+		return nil
 	}
+	candidates, _ := extensionCandidates(j, m, true, true)
+	args := j.Spec.FanOut.Pieces[j.FanOut.Next].Args
+	for _, candidate := range candidates {
+		candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), args...)
+	}
+	return candidates
 }
 
 func fanOutBatch(j, candidate *Job) *Job {

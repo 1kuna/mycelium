@@ -520,6 +520,31 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 		(!memorySizingTargetShapeFits(j, m) || j.Spec.Needs.cpuOnly() && m.GPU != "cpu") {
 		return nil, planner.Reason{}
 	}
+	start := q.fleetStartReservation(j)
+	if j.Spec.childFanOut() {
+		if start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet)) {
+			return nil, planner.Reason{}
+		}
+		var blocked *Job
+		var wait planner.Reason
+		for _, candidate := range q.fanOutShapes(j, m) {
+			if h := q.fanOutPieceHold(candidate, m); h != nil {
+				if wait.Kind == "" {
+					wait = plannerPolicyReason(h)
+				}
+				continue
+			}
+			candidate = q.memoryCandidateOwned(candidate, m)
+			reason := q.plannerLaunchWait(candidate, m, scan)
+			if reason.Kind == "" && q.batchResourcesFitWithScan(candidate, m, nil) {
+				return fanOutBatch(j, candidate), reason
+			}
+			if blocked == nil && reason.Kind != "" {
+				blocked, wait = candidate, reason
+			}
+		}
+		return blocked, wait
+	}
 	policy := q.offerPolicyHold(j, m)
 	if afterRelease {
 		if policy != nil {
@@ -542,34 +567,8 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 		}
 		return j, planner.Reason{Kind: planner.CannotRun, Code: scarceHostYieldCause, Summary: reason}
 	}
-	start := q.fleetStartReservation(j)
 	if start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet) || afterRelease && !q.batchSlotFree(m, j)) {
 		return nil, planner.Reason{}
-	}
-	if j.Spec.childFanOut() {
-		// A held route offers no piece but names its hold. Without it a parent
-		// short of disk read as "can't run anywhere" (#2655).
-		if policy != nil || !q.checkpointReady(j, m) {
-			for range q.fanOutShapes(j, m, false) {
-				if policy != nil {
-					return nil, plannerPolicyReason(policy)
-				}
-				return nil, planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "waiting for NAS checkpoint storage"}
-			}
-			return nil, planner.Reason{}
-		}
-		var blocked *Job
-		var wait planner.Reason
-		for candidate := range q.fanOutPieces(j, m) {
-			reason := q.plannerLaunchWait(candidate, m, scan)
-			if reason.Kind == "" && q.batchResourcesFitWithScan(candidate, m, nil) {
-				return fanOutBatch(j, candidate), reason
-			}
-			if blocked == nil && reason.Kind != "" {
-				blocked, wait = candidate, reason
-			}
-		}
-		return blocked, wait
 	}
 	var blocked *Job
 	var wait planner.Reason

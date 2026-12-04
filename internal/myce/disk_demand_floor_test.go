@@ -139,14 +139,30 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 		Baselines: e.Baselines,
 	}}
 	m := placementMachine("worker", "unified", 16, 16, e)
-	s := Spec{Name: "stage", Project: "test", Priority: "experiment", Kind: "sample", Needs: e.Variants[0].Needs, Disk: &DiskNeeds{MinScratchBytes: demandJobNeed}}
+	m.DiskVolumes = []DiskVolume{demandVolume(shortVolumeFree(), clock.Now())}
+	m.DiskVolumes[0].AllocationUnit = 4096
+	s := Spec{Name: "stage", Project: "test", Priority: "experiment", Kind: "sample", Needs: e.Variants[0].Needs}
 	parent := &Job{ID: "stage", State: "queued", Spec: s, Extensions: []Extension{e}, Queued: clock.Now(), WaitingSince: clock.Now(), FanOut: &FanOutProgress{}}
-	parent.Spec.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	parent.Spec.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "a", Args: []string{"piece-a"}}, {Key: "b"}}}
 	parent.Completion = &CompletionState{WebhookTarget: "orch"}
-	if err := q.update(func() error { q.putJob(parent.ID, parent); return nil }); err != nil {
+	// Seed the accepted observation for the executed piece's arguments.
+	piece := extensionJobs(parent, &m, true)[0]
+	piece.Spec.Args = []string{"piece-a"}
+	key := q.storageKey(piece, &m)
+	if key == nil {
+		t.Fatal("no storage key for the qualified piece")
+	}
+	if err := q.update(func() error {
+		q.putJob(parent.ID, parent)
+		id := identityHash(key)
+		q.touchCatalog("storage_observations/" + id)
+		charge := StorageRange{Samples: 1, Min: demandJobNeed, Peak: demandJobNeed}
+		q.s.StorageObservations = map[string]StorageObservation{id: {Key: *key, Family: storageFamily(s.Project, *key),
+			Scratch: charge, Managed: charge, AllocationUnit: 4096, RecordedAt: clock.Now()}}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	m.DiskVolumes = []DiskVolume{demandVolume(shortVolumeFree(), clock.Now())}
 	if got := check(t, q, m, nil).Job; got != nil {
 		t.Fatalf("placement admitted a piece short of the payload floor: %s", got.ID)
 	}
@@ -189,17 +205,40 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 			t.Errorf("variant reason %q lacks %s", variantReason, want)
 		}
 	}
-	if demand := q.pendingDiskDemand(q.s.Machines[m.ID]); len(demand) != 1 || demand[0].Bytes != demandJobNeed {
+	if demand := q.workerDiskDemand(t.Context(), workerDiskDemandRequest{Machine: m.ID, Session: m.Session}); len(demand) != 1 || demand[0].Bytes != demandJobNeed {
 		t.Errorf("queue disk demand for the held parent = %+v, want %d bytes", demand, demandJobNeed)
 	}
 
-	// Naming the hold changes no placement: a host with room still takes the
-	// next piece, as before #2655.
-	roomy := placementMachine("roomy", "unified", 16, 16, e)
-	roomy.DiskVolumes = []DiskVolume{demandVolume(4*demandJobNeed+cacheFreeFloor(demandVolumeTotal), clock.Now())}
-	child := check(t, q, roomy, nil).Job
-	if child == nil || child.Batch == nil || child.Batch.Parent != parent.ID {
-		t.Fatalf("a host with room did not take the next piece: %+v", child)
+	// The idle sweep target is already met. Only the piece's disk demand
+	// should cause the sweep to reclaim this entry.
+	dir := t.TempDir()
+	free := shortVolumeFree()
+	b := newWorkerDiskBudget(clock, func(string) (DiskReading, error) {
+		return DiskReading{Volume: "fixture", TotalBytes: demandVolumeTotal, FreeBytes: free, BlockBytes: 4096}, nil
+	})
+	b.inventoryDir = dir
+	b.add(diskBudgetRoot{name: "data", path: dir})
+	b.add(diskBudgetRoot{name: "files", path: dir, candidates: func(context.Context) (diskBudgetCandidateSet, error) {
+		return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{path: "blob", bytes: 1 << 30,
+			evict: func(context.Context, diskCacheEviction) (bool, error) {
+				free += 1 << 30
+				return true, nil
+			}}}}, nil
+	}})
+	sweep := &workerDiskSweep{w: Worker{Machine: m, Clock: clock, Client: Client{URL: server.URL, Token: "fixture-token"}, diskBudget: b},
+		report: WorkerHygieneCollection{NextAt: clock.Now().Add(time.Hour)}}
+	if err := sweep.run(t.Context(), dir, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if free != shortVolumeFree()+1<<30 {
+		t.Fatalf("sweep left %d free bytes, want one 1 GiB entry reclaimed for the piece", free)
+	}
+	clock.Advance(time.Second)
+	m.DiskVolumes[0].FreeBytes = free
+	m.DiskVolumes[0].SampledAt = clock.Now()
+	child := check(t, q, m, nil).Job
+	if child == nil || child.Batch == nil || child.Batch.Parent != parent.ID || strings.Join(child.Spec.Args, " ") != "piece-a" {
+		t.Fatalf("the sweep did not unblock the next piece: %+v", child)
 	}
 	q.mu.RLock()
 	binding := q.s.Jobs[child.ID].Completion
