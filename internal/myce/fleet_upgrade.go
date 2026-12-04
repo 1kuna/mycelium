@@ -440,7 +440,7 @@ func (q *Queue) fleetProduction(host string) bool {
 	return false
 }
 func (q *Queue) fleetActiveHost() *fleetUpgradeHost {
-	if u := q.s.FleetUpgrade; u != nil {
+	if u := q.s.FleetUpgrade; u != nil && u.State != "closed" {
 		for _, h := range u.Hosts {
 			if h.Phase != "pending" && h.Phase != "complete" && h.Phase != "skipped" && h.Phase != "deferred" {
 				return h

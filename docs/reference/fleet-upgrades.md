@@ -6,7 +6,8 @@
 ## Failure codes and repairs
 
 Apply repairs locally through the authorized owner, then rerun
-`myce fleet upgrade`. Queue-side failures:
+`myce fleet upgrade` or [close a stopped worker replacement on its restored
+release](../operations.md#close-a-stopped-worker-replacement). Queue-side failures:
 
 | Failure | Next step |
 | --- | --- |
