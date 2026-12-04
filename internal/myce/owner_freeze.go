@@ -151,9 +151,9 @@ func (p *process) deliverOwnerStopLocked(now time.Time) {
 		return
 	}
 	if p.ownerStop == ownerPressureStop {
-		p.deliverMoveLocked(now, 0, true, false, moveSharedPressure)
+		p.applyMoveLocked(now, workerMove{kill: true, reason: moveSharedPressure})
 	} else {
-		p.deliverMoveLocked(now, p.localMoveGrace(), false, p.job.Spec.localFiles(), moveOwnerReturn)
+		p.applyMoveLocked(now, workerMove{grace: p.localMoveGrace(), reason: moveOwnerReturn, save: p.job.Spec.localFiles()})
 	}
 }
 

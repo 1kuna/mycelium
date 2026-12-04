@@ -604,50 +604,24 @@ type DeviceFaultLoss struct {
 	At       time.Time `json:"at"`
 }
 
+const deviceFaultMoveDetail = "accelerator driver fault; device quarantined"
+
 func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 	for _, j := range q.liveJobs() {
 		if j.Machine != m.ID || j.Session != m.Session || j.State != "running" || j.Spec.Needs.cpuOnly() || cancelled(j) {
 			continue
 		}
-		if !slices.ContainsFunc(m.Devices, func(d MachineDevice) bool {
-			return deviceFaultReason(d.Reason) && slices.Contains(j.AllocatedDevices, d.ID)
-		}) {
+		var fault DeviceFaultLoss
+		for _, device := range m.Devices {
+			if deviceFaultReason(device.Reason) && slices.Contains(j.AllocatedDevices, device.ID) {
+				fault.Platform = device.Platform // One execution target has one backend.
+				fault.Devices = append(fault.Devices, device.Identity)
+			}
+		}
+		if len(fault.Devices) == 0 {
 			continue
 		}
-		q.touchJob(j.ID)
-		q.retainRelease(j)
-		if q.launchCapacityPending(j) {
-			// Diagnostic verification may still be outside the queue lock. A
-			// later device fault cannot turn its known refusal into a loss.
-			for i := range j.Copies {
-				j.Copies[i].Recoverable = false
-			}
-			continue
-		}
-		j.Losses++
-		q.chargeLoss(j)
-		for i := range j.Copies {
-			j.Copies[i].Recoverable = false
-		}
-		losses := []DeviceFaultLoss{}
-		for _, d := range m.Devices {
-			if deviceFaultReason(d.Reason) && slices.Contains(j.AllocatedDevices, d.ID) {
-				losses = append(losses, DeviceFaultLoss{Host: hostID(m), Platform: d.Platform, Devices: []string{d.Identity}, At: q.clock.Now()})
-			}
-		}
-		attempt := j.Attempt
-		q.requeue(j, "accelerator driver fault; device quarantined", true)
-		if j.State == "queued" {
-			q.avoidHost(j, m, "accelerator driver fault", 0)
-		}
-		for i := range j.AttemptHistory {
-			if h := &j.AttemptHistory[i]; h.Attempt == attempt && h.Machine == m.ID && h.Session == m.Session && len(losses) > 0 {
-				loss := losses[0] // One execution target has one backend.
-				for _, other := range losses[1:] {
-					loss.Devices = append(loss.Devices, other.Devices...)
-				}
-				h.DeviceFault = &loss
-			}
-		}
+		fault.Host, fault.At = hostID(m), q.clock.Now()
+		q.requestMove(j, moveRequest{reason: moveDeviceFault, detail: deviceFaultMoveDetail, fault: &fault})
 	}
 }

@@ -58,7 +58,7 @@ func TestStartupDeviceOOMRequeuesWithoutLoss(t *testing.T) {
 				}
 				r = done.result
 			case <-time.After(testWaitTimeout):
-				p.stop(w.Clock.Now(), 0, true)
+				p.applyMove(w.Clock.Now(), workerMove{kill: true})
 				t.Fatal("device fixture command did not exit")
 			}
 			if r.Success || r.OutOfMemory || !r.Interrupted || r.ExecutionCause == nil || r.ExecutionCause.Predicate != tc.predicate {

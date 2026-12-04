@@ -426,12 +426,13 @@ func legacyRank(p string) int {
 }
 
 type Copy struct {
-	CPUDemand  *JobCPUDemand    `json:"cpu_demand,omitempty"`
-	Memory     *MemoryPools     `json:"memory,omitempty"`
-	Liveness   *AttemptLiveness `json:"liveness,omitempty"`
-	StartedAt  *time.Time       `json:"started_at,omitempty"`
-	StoppedAt  *time.Time       `json:"stopped_at,omitempty"`
-	ReleasedAt *time.Time       `json:"released_at,omitempty"`
+	DeviceFault *DeviceFaultLoss `json:"device_fault,omitempty"`
+	CPUDemand   *JobCPUDemand    `json:"cpu_demand,omitempty"`
+	Memory      *MemoryPools     `json:"memory,omitempty"`
+	Liveness    *AttemptLiveness `json:"liveness,omitempty"`
+	StartedAt   *time.Time       `json:"started_at,omitempty"`
+	StoppedAt   *time.Time       `json:"stopped_at,omitempty"`
+	ReleasedAt  *time.Time       `json:"released_at,omitempty"`
 	// StoppedAt can also be set on release. These fields capture stop intent and save timing.
 	MoveReason            MoveReason          `json:"move_reason,omitempty"`
 	CheckpointSaveSeconds float64             `json:"checkpoint_save_seconds,omitempty"`

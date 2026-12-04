@@ -271,9 +271,8 @@ func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request
 	serveAcceptedCheckpoint(w, r, store, rootPath, mirrorPath, destination, ref)
 }
 
-// A first local save has no timing evidence. Allow cooperative exit without
-// a force deadline. Final transfer has its own retry and custody protocol.
-const checkpointExitGrace time.Duration = -1
+// XPU has no safe forced-stop deadline. Final transfer has separate custody.
+const cooperativeStopGrace time.Duration = -1
 const saveAndExitCapability = "checkpoint_save_and_exit_v1"
 
 func (q *Queue) saveAndExit(j *Job) bool {
@@ -284,14 +283,10 @@ func (q *Queue) saveAndExit(j *Job) bool {
 	if m == nil || m.Session != j.Session || !slices.Contains(m.Capabilities, saveAndExitCapability) {
 		return false
 	}
-	switch attemptMove(j) {
-	case moveUnavailable, moveSleep:
-		return false
-	case "":
-		// A previous queue version may have persisted the stop before takeover.
-	default:
-		return true
+	if reason := attemptMove(j); reason != "" {
+		return reason.savesProgress()
 	}
+	// A prior queue version may have persisted an untyped stop before takeover.
 	stop := priorityStop(j)
 	return m.Leaving && j.Reason == maintenanceStopCause || j.YieldPause != nil ||
 		stop != nil && stop.Cause != sharedHostPressureCause ||
@@ -365,15 +360,4 @@ func mayPublishRunningGeneration(root, receipt string, save FileCheckpoint) (boo
 		return false, err
 	}
 	return request == (checkpointAcknowledgement{localFilesProtocol, save.Generation, save.Files[generationMarker]}), nil
-}
-
-func (q *Queue) stoppingAttemptDirective(j *Job) AttemptDirective {
-	saveAndExit := q.saveAndExit(j)
-	now := q.clock.Now()
-	return AttemptDirective{
-		Execution: Execution{ID: j.ID, Attempt: j.Attempt},
-		Session:   j.Session, Stop: true, UserCancel: cancelled(j), PriorityStop: priorityStop(j),
-		MoveReason: attemptMove(j), SaveAndExit: saveAndExit, Kill: !saveAndExit && expired(j.StopAt, now),
-		GraceSeconds: max(0, j.StopAt.Sub(now).Seconds()),
-	}
 }

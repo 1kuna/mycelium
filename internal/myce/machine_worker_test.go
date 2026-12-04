@@ -211,7 +211,11 @@ func awaitFile(t *testing.T, path string) {
 func TestMachineWorkerConcurrentDevicesCPUAndNeighborStop(t *testing.T) {
 	t.Setenv("MYCE_TOKEN", "must-not-reach-payload")
 	command := func(name, checks string) string {
-		return checks + `; echo $$ > {work}/` + name + `; echo ready; while :; do sleep 1; done`
+		condition := ":"
+		if name == "xpu" {
+			condition = "test ! -e {work}/xpu-finish"
+		}
+		return checks + `; echo $$ > {work}/` + name + `; echo ready; while ` + condition + `; do sleep 0.1; done`
 	}
 	h := &machineHarness{controls: map[string]AttemptDirective{}}
 	h.jobs = []Job{
@@ -221,6 +225,8 @@ func TestMachineWorkerConcurrentDevicesCPUAndNeighborStop(t *testing.T) {
 	}
 	w := harnessWorker(t, h)
 	startHarness(t, w, h)
+	xpuFinish := filepath.Join(w.StateDir, "job-files", "xpu", "1", "xpu-finish")
+	t.Cleanup(func() { _ = os.WriteFile(xpuFinish, nil, 0600) })
 	for _, name := range []string{"cuda", "xpu", "cpu"} {
 		awaitFile(t, filepath.Join(w.StateDir, "job-files", name, "1", name))
 	}
@@ -253,6 +259,20 @@ func TestMachineWorkerConcurrentDevicesCPUAndNeighborStop(t *testing.T) {
 		t.Fatal("stopping CUDA touched XPU neighbor")
 	}
 	h.stop("xpu")
+	h.mu.Lock()
+	beforeStop := len(h.reports)
+	h.mu.Unlock()
+	await(t, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return len(h.reports) >= beforeStop+2
+	})
+	if syscall.Kill(pid, 0) != nil || h.completed("xpu") {
+		t.Fatal("force directive interrupted a running XPU attempt")
+	}
+	if err := os.WriteFile(xpuFinish, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	await(t, func() bool { return h.completed("xpu") && h.completed("cpu") })
 	if !h.result("cpu").Success {
 		t.Fatal("CPU select-none helper failed")

@@ -269,11 +269,10 @@ func (p *process) cancelStarting() {
 	}
 }
 
-func (p *process) stop(now time.Time, grace time.Duration, kill bool) {
-	p.stopDirective(now, grace, kill, false)
-}
-func (p *process) moveLocally(now time.Time, reason MoveReason, save bool) {
-	p.applyStop(now, p.localMoveGrace(), false, false, save, reason)
+type workerMove struct {
+	grace                            time.Duration
+	reason                           MoveReason
+	kill, userCancel, save, shutdown bool
 }
 
 func (p *process) localMoveGrace() time.Duration {
@@ -286,92 +285,58 @@ func (p *process) localMoveGrace() time.Duration {
 	return 0
 }
 
-func (p *process) applyStop(now time.Time, grace time.Duration, kill, userCancel, saveAndExit bool, reason MoveReason) {
-	if userCancel || reason == "" && !saveAndExit {
-		p.stopDirective(now, grace, kill, userCancel)
-		return
+func (p *process) applyMove(now time.Time, move workerMove) {
+	if move.shutdown && p.custodian != nil {
+		return // A connectivity handover does not stop a detached execution.
 	}
 	p.cancelStarting()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.deliverMoveLocked(now, grace, kill, saveAndExit, reason)
-}
-
-func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, save bool, reason MoveReason) {
-	if p.userCancel {
-		return
-	}
 	if p.stopAdmission != nil {
 		p.stopAdmission()
 	}
-	if reason != "" {
-		p.moveReason = reason
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.applyMoveLocked(now, move)
+}
+
+func (p *process) applyMoveLocked(now time.Time, move workerMove) {
+	planned := !move.userCancel && (move.reason != "" || move.save)
+	if planned && p.userCancel {
+		return
 	}
-	p.polite = p.polite || reason == moveUnavailable
-	p.stopGroup = p.ownerStop == ownerPressureStop || p.job.ID != "" && !p.job.Spec.Needs.cpuOnly()
-	save = save && p.job.Spec.localFiles() && (p.custodian == nil || p.custodian.snapshot().SaveAndExit)
-	p.moveSave = save
-	if save {
+	p.userCancel = p.userCancel || move.userCancel
+	p.shutdown = p.shutdown || move.shutdown
+	p.moveReason, p.moveSave = "", false
+	p.stopGroup = p.job.ID != "" && !p.job.Spec.Needs.cpuOnly() && !p.userCancel
+	if planned {
+		p.moveReason = move.reason
+		p.polite = p.polite || move.reason == moveUnavailable
+		p.stopGroup = p.stopGroup || p.ownerStop == ownerPressureStop
+		p.moveSave = move.save && p.job.Spec.localFiles() && (p.custodian == nil || p.custodian.snapshot().SaveAndExit)
+	}
+	grace, kill := move.grace, move.kill
+	if p.moveSave {
+		if p.stopped {
+			return // The first TERM owns the deadline. Polls cannot renew it.
+		}
 		kill = false
-		if p.custodian == nil && !p.stopped {
+		if p.custodian == nil {
 			measured, err := p.recordCheckpointStop()
 			if err != nil {
 				return // Retry before TERM so the final save cannot race publication.
 			}
-			grace = measured
-			if grace == 0 {
-				grace = measuredMoveGrace(&p.job)
+			if measured == 0 {
+				measured = measuredMoveGrace(&p.job)
+			}
+			grace = StopGrace
+			if measured > 0 {
+				// Allow control delivery and acknowledgement of the preceding save.
+				grace = min(measured, math.MaxInt64-workerEventPollWindow) + workerEventPollWindow
 			}
 		}
-		// The first save has no measured cost yet. Let the checkpoint
-		// helper exit cooperatively; upload after exit is outside this grace.
-		if grace <= 0 || p.custodian != nil {
-			grace = checkpointExitGrace
-		} else {
-			// SaveSeconds measures local I/O. TERM still has to reach a safe
-			// boundary, and the preceding save's ack can arrive on a separate
-			// control turn. Allow one poll window before charging that I/O time.
-			grace = min(grace, math.MaxInt64-workerEventPollWindow) + workerEventPollWindow
-		}
-		if p.stopped {
-			return // The first delivery owns the grace, including an unmeasured save.
-		}
-	}
-	// A planned XPU move may ask the payload to save at its own safe point.
-	// We have no kernel-idle proof that could authorize a forced kill.
-	if p.xpu {
-		grace, kill = checkpointExitGrace, false
 	}
 	p.stopLocked(now, grace, kill)
 }
 
-func (p *process) stopService(now time.Time, grace time.Duration) {
-	if p.custodian != nil {
-		return // The service owns the connection, not this detached execution.
-	}
-	p.cancelStarting()
-	if p.stopAdmission != nil {
-		p.stopAdmission()
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.shutdown = true
-	p.moveReason, p.moveSave = "", false
-	p.stopGroup = !p.job.Spec.Needs.cpuOnly() && !p.userCancel
-	p.stopLocked(now, grace, false)
-}
-func (p *process) stopDirective(now time.Time, grace time.Duration, kill, userCancel bool) {
-	p.cancelStarting()
-	if p.stopAdmission != nil {
-		p.stopAdmission()
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.userCancel = p.userCancel || userCancel
-	p.moveReason, p.moveSave = "", false
-	p.stopGroup = p.job.ID != "" && !p.job.Spec.Needs.cpuOnly() && !p.userCancel
-	p.stopLocked(now, grace, kill)
-}
 func (p *process) enforceGrace(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -400,6 +365,21 @@ func (p *process) stopLocked(now time.Time, grace time.Duration, kill bool) {
 	}
 	if p.stopAdmission != nil {
 		p.stopAdmission()
+	}
+	// Without kernel-idle proof, only a resumable payload can take TERM at
+	// its own safe point. A force directive never interrupts XPU execution.
+	if p.xpu {
+		if p.native != nil {
+			p.native.cancel() // Close the next launch gate without signaling a member.
+			p.stopGroup = false
+			if p.native.main == nil {
+				return // No checkpoint-aware main to receive a safe-point request.
+			}
+		}
+		if p.stopped || !p.job.Spec.Resumable {
+			return
+		}
+		grace, kill = cooperativeStopGrace, false
 	}
 	if p.stopRequested.IsZero() {
 		p.stopRequested = now
@@ -521,7 +501,7 @@ func (p *process) recordSignalLocked(signal syscall.Signal) {
 		name = "KILL"
 	}
 	next := p.outcome
-	next.Signals = append(append([]deliveredSignal(nil), next.Signals...), deliveredSignal{Signal: name, At: at, Shutdown: p.shutdown, OwnerStop: p.ownerStop, BeforeExit: true})
+	next.Signals = append(append([]deliveredSignal(nil), next.Signals...), deliveredSignal{Signal: name, At: at, Shutdown: p.shutdown, OwnerStop: p.ownerStop, MoveReason: p.moveReason, BeforeExit: true})
 	if p.saveOutcome != nil && p.saveOutcome(next) == nil {
 		p.outcome = next
 	}
@@ -1183,6 +1163,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	s.state.LaunchPending = true
 	s.state.CustodyID = identity
 	s.state.Accelerator = !j.Spec.Needs.cpuOnly()
+	s.state.XPU = startupDeviceBackend(w, j) == "xpu"
 	s.state.StopGrace = acceleratorStopGrace(w.AcceleratorStopGrace)
 	s.state.StopAt, s.state.UserCancel = nil, false
 	if err = s.save(); err != nil {
@@ -1217,6 +1198,11 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	childWriter.Close()
 	payloadPossible := false
 	abort := func(cause error) error {
+		if payloadPossible && s.state.XPU {
+			output.Close()
+			go func() { _ = cmd.Wait() }() // The durable attempt still owns cleanup.
+			return errors.Join(cause, errWorkerReleasePending)
+		}
 		if payloadPossible && !j.Spec.Needs.cpuOnly() {
 			var deadline *time.Time
 			if stopErr := gracefulRecoveredGroup(cmd.Process.Pid, w.Clock, &deadline, w.AcceleratorStopGrace, func() error {
@@ -1241,7 +1227,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	s.state.PID = cmd.Process.Pid
 	s.state.LaunchPending = false
-	custody := workerState{Accelerator: !j.Spec.Needs.cpuOnly(), CustodyID: identity, PID: s.state.PID, Identity: identity, StopGrace: s.state.StopGrace}
+	custody := workerState{Accelerator: !j.Spec.Needs.cpuOnly(), XPU: s.state.XPU, CustodyID: identity, PID: s.state.PID, Identity: identity, StopGrace: s.state.StopGrace}
 	{
 		// Birth custody also covers session members after their leader exits (#579).
 		birth, e := processBirth(cmd.Process.Pid)
@@ -1265,7 +1251,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	} else if err = w.reportNativeCustody(j, s.state.Session, identity, identity, "started", cmd.Process.Pid); err != nil {
 		return nil, abort(s.startFailure(j, launchRefused, err))
 	}
-	p := &process{checkpointStopDir: s.dir, clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: w.Machine.GPU == "xpu" && !j.Spec.Needs.cpuOnly(), cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
+	p := &process{checkpointStopDir: s.dir, clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: s.state.XPU, cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
 	var savedStopAt *time.Time
 	var savedUserCancel bool
 	p.saveStopIntent = func(deadline *time.Time, userCancel bool) error {
@@ -1424,7 +1410,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			return p.saveOutcome(p.outcome)
 		}, func(exit *memberExit) { w.captureSignalEvidencePID(childPID, cmd.Dir, exit, true, signalScope) })
 		if !j.Spec.Needs.cpuOnly() {
-			p.stop(w.Clock.Now(), acceleratorStopGrace(w.AcceleratorStopGrace), false)
+			p.applyMove(w.Clock.Now(), workerMove{grace: acceleratorStopGrace(w.AcceleratorStopGrace)})
 		}
 		p.waitStopGrace(w.Clock, cmd.Process.Pid, 0)
 		p.mu.Lock()

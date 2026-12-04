@@ -268,8 +268,7 @@ func (q *Queue) maintainReservations() {
 	// offers. Started commands and started preparations are left alone.
 	for _, j := range q.liveJobs() {
 		if j.State == "running" && j.StartedAt == nil && !cancelled(j) && !q.reservationAllows(j, allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)) {
-			q.stopBatchForMaintenance(j, reservationStopCause, moveMaintenance)
-			q.retainRelease(j)
+			q.requestMove(j, moveRequest{reason: moveMaintenance, detail: reservationStopCause, cause: reservationStopCause})
 		}
 	}
 }

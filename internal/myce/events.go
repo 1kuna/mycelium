@@ -53,27 +53,23 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 			if ownerSession != session {
 				return
 			}
-			e := WorkerEvent{Session: session, StopAt: &deadline, Cursor: fmt.Sprintf("%s:%s:%d:%s:%t", session, id, attempt, deadline.Format(time.RFC3339Nano), !now.Before(deadline)), Execution: Execution{ID: id, Attempt: attempt}, GraceSeconds: max(0, deadline.Sub(now).Seconds()), Kill: !now.Before(deadline)}
-			if j := q.s.Jobs[id]; j != nil {
-				e.UserCancel = cancelled(j)
-				if e.UserCancel {
-					e.Cursor += ":cancel"
-				}
-				if j.Attempt == attempt && j.Machine == machine && j.Session == session && q.saveAndExit(j) {
-					e.SaveAndExit, e.Kill = true, false
-					e.Cursor += ":save"
-				}
-				for _, copy := range j.Copies {
-					if copy.Machine == machine && copy.Session == session && copy.Attempt == attempt {
-						e.PriorityStop, e.MoveReason = copy.PriorityStop, copy.MoveReason
-					}
-				}
+			identity := Result{Execution: Execution{ID: id, Attempt: attempt}, Session: session, Machine: machine}
+			j := q.s.Jobs[id]
+			d := q.moveDirective(j, identity, deadline, now)
+			e := WorkerEvent{Execution: d.Execution, Session: d.Session, StopAt: &deadline,
+				GraceSeconds: d.GraceSeconds, Kill: d.Kill, UserCancel: d.UserCancel, SaveAndExit: d.SaveAndExit,
+				PriorityStop: d.PriorityStop, MoveReason: d.MoveReason,
+				Cursor: fmt.Sprintf("%s:%s:%d:%s:%t", session, id, attempt, deadline.Format(time.RFC3339Nano), !now.Before(deadline))}
+			if e.UserCancel {
+				e.Cursor += ":cancel"
+			}
+			if e.SaveAndExit {
+				e.Cursor += ":save"
 			}
 			if e.MoveReason != "" {
 				e.Cursor += ":" + string(e.MoveReason)
 			}
 			if scarceYieldStop(e.PriorityStop) && !e.UserCancel {
-				j := q.s.Jobs[id]
 				if j != nil && yieldMatches(j) && !j.ScarceHostYield.Authorized {
 					return
 				}
@@ -211,14 +207,14 @@ func (c *processControl) apply() {
 	}
 	for key, p := range c.processes {
 		if !p.controlOwner(now, availability) && !availability.Available {
-			p.moveLocally(now, moveUnavailable, false)
+			p.applyMove(now, workerMove{grace: p.localMoveGrace(), reason: moveUnavailable})
 		}
 		service := c.service || c.serviceStop != nil && c.serviceStop.Err() != nil
 		if c.leaving {
 			if service {
-				p.stopService(now, StopGrace)
+				p.applyMove(now, workerMove{grace: StopGrace, shutdown: true})
 			} else if p.job.Spec.Resumable || !p.job.Spec.Needs.cpuOnly() {
-				p.moveLocally(now, moveLeave, p.job.Spec.localFiles())
+				p.applyMove(now, workerMove{grace: p.localMoveGrace(), reason: moveLeave, save: p.job.Spec.localFiles()})
 			}
 		}
 		if event, ok := c.pendingEvents[key]; ok {
@@ -230,7 +226,7 @@ func (c *processControl) apply() {
 			if err := p.recordPriorityStop(nil, event.PriorityStop); err != nil {
 				continue // Retry persistence before delivering the priority stop.
 			}
-			p.applyStop(now, max(0, event.deadline.Sub(now)), event.Kill || !now.Before(event.deadline), event.UserCancel, event.SaveAndExit, event.MoveReason)
+			p.applyMove(now, workerMove{grace: max(0, event.deadline.Sub(now)), kill: event.Kill || !now.Before(event.deadline), userCancel: event.UserCancel, save: event.SaveAndExit, reason: event.MoveReason})
 		}
 		p.enforceGrace(now)
 	}

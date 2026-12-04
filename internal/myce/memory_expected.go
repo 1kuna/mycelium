@@ -575,9 +575,9 @@ func (q *Queue) retryMemoryStop(j *Job, learned bool) {
 
 	if learned {
 		if wallTimeStopped(j) || yieldMatches(j) {
-			q.retry(j, j.Reason)
+			q.finishMove(j, moveOutcome{detail: j.Reason, retry: retryIfUnplanned})
 		} else {
-			q.requeue(j, memoryPressureCause, false)
+			q.finishMove(j, moveOutcome{reason: movePoolPressure, detail: memoryPressureCause})
 		}
 	} else {
 		q.requeueLegacyMemoryPressure(j)

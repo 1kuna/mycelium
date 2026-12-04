@@ -63,6 +63,7 @@ type workerState struct {
 	Attempts        []string               `json:"attempts,omitempty"`
 	PriorityStop    *PriorityPreemption    `json:"priority_stop,omitempty"`
 	Accelerator     bool                   `json:"accelerator"`
+	XPU             bool                   `json:"xpu,omitempty"`
 	StopGrace       time.Duration          `json:"stop_grace,omitempty"`
 	UserCancel      bool                   `json:"user_cancel,omitempty"`
 	StopAt          *time.Time             `json:"stop_at,omitempty"`
@@ -647,6 +648,16 @@ func (s *workerStore) inputWriterOnly() bool {
 	return s.state.InputWriterPending && s.state.Job != nil && !s.state.hasProcessCustody()
 }
 
+func (s workerState) xpuAttempt() bool {
+	if s.XPU {
+		return true
+	}
+	if s.Job == nil || s.Job.Spec.Needs.cpuOnly() {
+		return false
+	}
+	return slices.Contains(s.Job.Spec.Needs.Platform.Required, "xpu")
+}
+
 // A preparation helper has an explicit outstanding release obligation. Unlike
 // an unrelated reused PID in ordinary orphan discovery, a live unidentifiable
 // helper group cannot be treated as proof of exit.
@@ -714,7 +725,8 @@ func (s *workerStore) cleanupOrphanCustody(clock Clock, requireHelperExit bool, 
 				if stopIntent != nil {
 					st.StopAt, st.UserCancel = stopIntent.StopAt, stopIntent.UserCancel
 				}
-				if !s.state.Job.Spec.Needs.cpuOnly() {
+				st.XPU = st.XPU || s.state.xpuAttempt()
+				if !s.state.Job.Spec.Needs.cpuOnly() && !st.XPU {
 					if st.UserCancel {
 						if err := s.drainCancelledNativeMain(&st, clock, memoryFiles...); err != nil {
 							return err
@@ -789,6 +801,10 @@ func (s *workerStore) cleanupOrphanCustody(clock Clock, requireHelperExit bool, 
 	if !owned && memory == nil {
 		return nil
 	}
+	if s.state.xpuAttempt() {
+		return cleanupAttemptGroups(workerState{XPU: true, Identity: s.state.Identity, Cgroup: s.state.Cgroup,
+			Groups: map[int]map[int]string{s.state.PID: nil}}, clock, memoryFiles...)
+	}
 	if (s.state.Accelerator || s.state.Job != nil && !s.state.Job.Spec.Needs.cpuOnly()) && !s.state.UserCancel {
 		group := s.state.PID
 		if !owned {
@@ -816,7 +832,19 @@ func (s *workerStore) releaseSharedInputs() {
 }
 
 func cleanupAttemptGroups(st workerState, clock Clock, memoryFiles ...memoryFS) error {
-
+	if st.XPU {
+		// Recovery has process custody but no kernel-idle evidence. Wait for
+		// real exit, including detached children, before reusing the device.
+		for group := range st.Groups {
+			members, err := inspectWorkerGroup(group, clock)
+			if err != nil {
+				return err
+			}
+			if len(members) != 0 {
+				return errWorkerReleasePending
+			}
+		}
+	}
 	if st.Cgroup != "" {
 		if filepath.Base(st.Cgroup) != "attempt-"+st.Identity {
 			return errors.New("mismatched attempt cgroup custody")
@@ -829,7 +857,13 @@ func cleanupAttemptGroups(st workerState, clock Clock, memoryFiles ...memoryFS) 
 			if len(memoryFiles) > 0 {
 				fs = memoryFiles[0]
 			}
-			if err := (&memoryAttempt{fs: fs, path: st.Cgroup}).cleanup(clock); err != nil {
+			memory := &memoryAttempt{fs: fs, path: st.Cgroup}
+			if st.XPU {
+				if alive, err := memory.populated(); err != nil || alive {
+					return errors.Join(errWorkerReleasePending, err)
+				}
+			}
+			if err := memory.cleanup(clock); err != nil {
 				return err
 			}
 		}

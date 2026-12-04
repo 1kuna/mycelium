@@ -299,15 +299,23 @@ func (w Worker) startCustodian(ctx context.Context, s *workerStore, j Job) (*pro
 
 // A queue stop is authority to interrupt an unadopted helper; cancellation of
 // the worker's own context is not (service replacement must leave it running).
-func persistUnadoptedCustodianStop(s *workerStore, j Job, d AttemptDirective, now time.Time) error {
+func (w Worker) persistUnadoptedCustodianStop(s *workerStore, j Job, d AttemptDirective, now time.Time) error {
 	if !d.Stop || s.state.Custodian == "" {
 		return nil
 	}
 	dir, id := custodianDir(s.dir), s.state.Custodian
+	xpu := s.state.XPU || startupDeviceBackend(w, j) == "xpu"
+	if xpu {
+		var snapshot custodianSnapshot
+		if readCustodianJSON(dir, custodianName(id, "snapshot"), &snapshot) != nil ||
+			!snapshot.belongsTo(id, attemptRecordFor(&j, j.Machine)) || !snapshot.State.XPU {
+			return nil // Wait for a custodian that proves cooperative XPU control.
+		}
+	}
 	control, _ := attemptControl(dir, id, jobKey(j))
 	deadline := now.Add(time.Duration(max(0, d.GraceSeconds) * float64(time.Second)))
 	saveAndExit := d.SaveAndExit && !d.UserCancel
-	control.requestStop(deadline, d.Kill && !saveAndExit, d.UserCancel, saveAndExit, d.PriorityStop, d.MoveReason)
+	control.requestStop(deadline, d.Kill && !saveAndExit && !xpu, d.UserCancel, saveAndExit, d.PriorityStop, d.MoveReason)
 	return saveWorkerJSON(dir, custodianName(id, "control"), control)
 }
 
@@ -352,7 +360,8 @@ func (w Worker) adoptCustodian(s *workerStore) (*process, error) {
 		g.teardown = detachedTeardownTimes(s.dir, v.State)
 	}
 	g.updateStore(s)
-	p := &process{job: *s.state.Job, custodian: g, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
+	p := &process{job: *s.state.Job, custodian: g,
+		xpu: s.state.xpuAttempt() || startupDeviceBackend(w, *s.state.Job) == "xpu", done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
 	g.control, g.controlSaved = attemptControl(g.dir, id, jobKey(p.job))
 	// Use the same proxy after launch and restart. Reading a result always checks
 	// its original attempt/session; a live PID is never inferred from its number.
@@ -535,7 +544,7 @@ func (g *attemptCustodian) updateStore(s *workerStore) {
 	// A failed preparation can retain a builder without any payload PID. Carry
 	// its durable receipt into the existing exact-cleanup recovery path.
 	s.state.Preparation, s.state.CustodyID = v.Preparation, v.CustodyID
-	s.state.Accelerator, s.state.StopGrace = v.Accelerator, v.StopGrace
+	s.state.Accelerator, s.state.StopGrace, s.state.XPU = v.Accelerator, v.StopGrace, v.XPU
 	s.state.LaunchOutcome = v.LaunchOutcome
 }
 
@@ -550,8 +559,11 @@ func (g *attemptCustodian) detach() {
 func (g *attemptCustodian) stopLocked(p *process, now time.Time, grace time.Duration, kill bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if p.xpu && !g.last.State.XPU {
+		return // An adjacent-version helper cannot prove its XPU stop behavior.
+	}
 	previous := g.control
-	g.control.requestStop(now.Add(max(0, grace)), kill, p.userCancel, p.moveSave, p.priorityStop, p.moveReason)
+	g.control.requestStop(now.Add(max(0, grace)), kill && !p.xpu, p.userCancel, p.moveSave, p.priorityStop, p.moveReason)
 	// Failed persistence retains stop intent for the next control-loop retry.
 	if g.controlSaved && reflect.DeepEqual(previous, g.control) {
 		return
@@ -812,10 +824,10 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 			if p != nil {
 				now := w.Clock.Now()
 				if c.StopAt != nil && p.recordPriorityStop(nil, c.PriorityStop) == nil {
-					p.applyStop(now, max(0, c.StopAt.Sub(now)), c.Kill, c.UserCancel, c.SaveAndExit, c.MoveReason)
+					p.applyMove(now, workerMove{grace: max(0, c.StopAt.Sub(now)), kill: c.Kill, userCancel: c.UserCancel, save: c.SaveAndExit, reason: c.MoveReason})
 				}
 				if stop.Err() != nil {
-					p.stopService(now, StopGrace)
+					p.applyMove(now, workerMove{grace: StopGrace, shutdown: true})
 				} else if c.StopAt == nil {
 					p.mu.Lock()
 					p.applyOwnerActionLocked(now, c.OwnerAction)

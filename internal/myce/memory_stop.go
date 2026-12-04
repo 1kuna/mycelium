@@ -90,9 +90,10 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 		if jobClass(j.Spec) == "production" && production < 2 {
 			continue
 		}
-		stop := PriorityPreemption{Demand: "host/" + host, MemorySample: &memoryStopSample{
-			ExpectedGB: a.ExpectedGB, PeakGB: max(a.HighWaterGB, *a.FootprintGB),
-		}}
+		stop := &PriorityPreemption{Cause: memoryPressureCause, Demand: "host/" + host, Victim: j.ID,
+			Policy: q.priorityMatch(j.Spec), MemorySample: &memoryStopSample{
+				ExpectedGB: a.ExpectedGB, PeakGB: max(a.HighWaterGB, *a.FootprintGB),
+			}}
 		free := 0.0
 		if pool.FreeGB != nil {
 			free = *pool.FreeGB
@@ -116,7 +117,7 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 				FreeGB: free + pool.KeepGB, MemoryMeasured: pool.FreeGB != nil, Trigger: trigger,
 				OverageGB: max(0, *a.FootprintGB-a.ExpectedGB)}
 		}
-		q.stopForPoolPressure(j, stop)
+		q.requestMove(j, moveRequest{reason: movePoolPressure, detail: memoryPressureCause, cause: stop.Cause, priority: stop, forPriority: "memory pool"})
 		if q.poolLastStop == nil {
 			q.poolLastStop = map[string]time.Time{}
 		}

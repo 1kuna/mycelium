@@ -148,11 +148,9 @@ func (w Worker) stopForPayloadDisk(p *process, probe func(string) (DiskReading, 
 	if p.stopped || p.killed || p.outcome.Exit != nil || p.native != nil && p.native.independentMemberFailureLocked() {
 		return nil
 	}
-	p.shutdown = true
-	p.stopGroup = !p.job.Spec.Needs.cpuOnly()
-	// Deliver a checkpoint signal first. The CPU stop can escalate on the
-	// next control tick; accelerators keep their existing device-safe grace.
-	p.stopLocked(w.Clock.Now(), 0, false)
+	// The CPU stop can escalate on the next control tick; accelerators
+	// keep their existing device-safe grace.
+	p.applyMoveLocked(w.Clock.Now(), workerMove{shutdown: true})
 	if !p.stopped && !p.killed && p.stopAt == nil {
 		return nil
 	}

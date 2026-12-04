@@ -106,17 +106,14 @@ func (q *Queue) yieldSharedOwnerPressure() {
 			reasons[hostID(m)] = reason
 		}
 	}
-	for id, p := range q.s.PreparationPlans {
+	for _, p := range q.s.PreparationPlans {
 		owner := q.s.Machines[p.Machine]
 		if p.PreparationMemoryGB <= 0 || p.StartedAt == nil || p.PriorityStop != nil || owner == nil || owner.Session != p.Session {
 			continue
 		}
 		host := hostID(owner)
 		if reason := reasons[host]; reason != "" {
-			now := q.clock.Now()
-			p.StopAt = &now
-			p.PriorityStop = &PriorityPreemption{Cause: sharedHostPressureCause, Demand: "owner/" + host, Victim: p.Demand}
-			q.s.PreparationPlans[id] = p
+			q.requestPreparationMove(p, &PriorityPreemption{Cause: sharedHostPressureCause, Demand: "owner/" + host, Victim: p.Demand})
 			if j := q.s.Jobs[p.Demand]; j != nil {
 				q.recordSharedHostAvoidance(j, owner, *p.StartedAt, reason)
 			}
@@ -134,15 +131,7 @@ func (q *Queue) yieldSharedOwnerPressure() {
 		// MY-45: the interactive host's owner outranks every Mycelium tier.
 		// Resumable work receives checkpoint grace; non-resumable work stops
 		// immediately and requeues through the same planned-stop custody.
-		q.touchJob(j.ID)
-		for i := range j.Copies {
-			c := &j.Copies[i]
-			if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
-				c.StopCause = sharedHostPressureCause
-				c.PriorityStop = &PriorityPreemption{Cause: sharedHostPressureCause, Demand: "owner/" + hostID(owner), Victim: j.ID, Policy: q.priorityMatch(j.Spec)}
-				c.Recoverable = false
-			}
-		}
-		q.stopForDemand(j, moveSharedPressure, "owner", reason)
+		stop := &PriorityPreemption{Cause: sharedHostPressureCause, Demand: "owner/" + hostID(owner), Victim: j.ID, Policy: q.priorityMatch(j.Spec)}
+		q.requestMove(j, moveRequest{reason: moveSharedPressure, detail: reason, cause: stop.Cause, priority: stop, forPriority: "owner"})
 	}
 }

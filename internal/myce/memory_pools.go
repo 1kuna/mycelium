@@ -1059,7 +1059,7 @@ func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
 				cardLower = e.exact[card].Lower
 			}
 			if (allowance <= 0 || 2*lower <= allowance) && (cardLower == 0 || 2*cardLower <= m.TotalMemoryGB) {
-				q.requeue(j, memoryPressureCause, false)
+				q.finishMove(j, moveOutcome{reason: movePoolPressure, detail: memoryPressureCause})
 				return
 			}
 			routes++
@@ -1067,7 +1067,7 @@ func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
 		}
 	}
 	if routes == 0 {
-		q.requeue(j, memoryPressureCause, false)
+		q.finishMove(j, moveOutcome{reason: movePoolPressure, detail: memoryPressureCause})
 		return
 	}
 	j.State, j.DiagnosticCode = "failed", "memory_capacity"

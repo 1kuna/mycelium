@@ -226,7 +226,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				p.custodian.detach()
 				return
 			}
-			p.stop(initial.Clock.Now(), 0, true)
+			p.applyMove(initial.Clock.Now(), workerMove{kill: true})
 			wake := time.NewTicker(10 * time.Millisecond)
 			defer wake.Stop()
 			var f workerFinish
@@ -374,7 +374,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					s.state.Result = &r
 				} else if s.state.Custodian != "" || !d.Hold && !admissionBlocked && !now.Before(preparationRetryAt) {
 					var err error
-					if err = persistUnadoptedCustodianStop(s, a.job, d, now); err == nil {
+					if err = w.persistUnadoptedCustodianStop(s, a.job, d, now); err == nil {
 						p, err = w.startAssignedAttempt(prepareCtx, s, a.job)
 					} else {
 						err = fmt.Errorf("%w: detached stop persistence pending", errWorkerCheckpoint)
@@ -438,7 +438,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					finish(err)
 					return
 				}
-				p.applyStop(now, time.Duration(max(0, d.GraceSeconds)*float64(time.Second)), d.Kill, d.UserCancel, d.SaveAndExit, d.MoveReason)
+				p.applyMove(now, workerMove{grace: time.Duration(max(0, d.GraceSeconds) * float64(time.Second)), kill: d.Kill, userCancel: d.UserCancel, save: d.SaveAndExit, reason: d.MoveReason})
 			}
 		}
 		activeJob := a.job
@@ -573,7 +573,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			publicationStarted = w.Clock.Now()
 			var err error
 			resultReady := p == nil && s.state.Result != nil
-			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "" || scarceYieldStop(s.state.Result.PriorityStop))
+			move := resultReady && !d.UserCancel && (d.MoveReason.savesProgress() || s.state.Result.ownerStopReason() != "" || scarceYieldStop(s.state.Result.PriorityStop))
 			finalFileGeneration := activeJob.Spec.localFiles() && !d.UserCancel
 			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
 			var resultAcknowledged, discarded bool
@@ -735,7 +735,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				return
 			}
 			if stale(err) && p != nil {
-				p.stop(now, 0, true)
+				p.applyMove(now, workerMove{kill: true})
 			}
 			if err != nil && !errors.Is(err, errCheckpointIOPending) {
 				a.publication.failed(err)
@@ -785,6 +785,9 @@ func (w Worker) currentAttemptHostMemory(p *process, j Job, cgroup string) *Curr
 func (w Worker) recoverAttempt(s *workerStore) (*process, error) {
 	if s.state.Custodian != "" {
 		return w.adoptCustodian(s)
+	}
+	if s.state.Job != nil {
+		s.state.XPU = s.state.XPU || startupDeviceBackend(w, *s.state.Job) == "xpu"
 	}
 	if err := s.restorePriorityStop(); err != nil {
 		return nil, err

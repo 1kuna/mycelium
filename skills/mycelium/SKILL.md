@@ -137,8 +137,10 @@ with StopSignal() as stop:
 - `checkpoint.due()` decides when to save from the measured save time and
   how often this machine gets interrupted. Check it after each bounded unit.
 - On a stop request, save and exit promptly. Mycelium uploads the final save
-  after the command exits and resumes it on another machine. A sudden sleep
-  or loss resumes from the last accepted save.
+  after the command exits and resumes it on another machine. For local file
+  checkpoints, the worker allows the measured save time plus the control
+  window, or two minutes before it has a timing sample. XPU waits for safe
+  command exit. A sudden sleep or loss resumes from the last accepted save.
 - PyTorch: `checkpoint.save(state, format="torch", expected_bytes=N)` and
   `checkpoint.load(format="torch")`. This format can resume on another
   platform.

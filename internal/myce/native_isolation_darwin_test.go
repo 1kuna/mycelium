@@ -70,7 +70,7 @@ func TestNativeIsolationSiblingAndControl(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { p.stop(w.Clock.Now(), 0, true) })
+		t.Cleanup(func() { p.applyMove(w.Clock.Now(), workerMove{kill: true}) })
 		return p, store
 	}
 	sibling, siblingStore := start(`printf sibling > secret; printf sibling > "$TMPDIR/secret"; touch ready; while :; do sleep 0.05; done`, nil)
@@ -86,7 +86,7 @@ func TestNativeIsolationSiblingAndControl(t *testing.T) {
 		return err == nil
 	})
 	defer func() {
-		sibling.stop(w.Clock.Now(), 0, true)
+		sibling.applyMove(w.Clock.Now(), workerMove{kill: true})
 		select {
 		case f := <-sibling.done:
 			if f.err != nil || f.result.ReleasePending {

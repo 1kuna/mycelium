@@ -128,7 +128,7 @@ func (p *process) rssRootsLocked() map[int]string {
 func (p *process) stopRSS(now time.Time, roots map[int]string, evidence *RSSLimitEvidence) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !maps.Equal(roots, p.rssRootsLocked()) || p.outcome.RSSLimit != nil {
+	if p.xpu || !maps.Equal(roots, p.rssRootsLocked()) || p.outcome.RSSLimit != nil {
 		return false
 	}
 	observation := &p.exitObservation
@@ -151,7 +151,7 @@ func (p *process) stopRSS(now time.Time, roots map[int]string, evidence *RSSLimi
 	if !accepted {
 		return false
 	}
-	p.stopLocked(now, 0, true)
+	p.applyMoveLocked(now, workerMove{kill: true, reason: movePoolPressure})
 	return true
 }
 

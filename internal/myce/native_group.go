@@ -232,7 +232,7 @@ func (g *nativeGroup) recordSignalLocked(member *nativeMember, signal syscall.Si
 	if signal == syscall.SIGKILL {
 		name = "KILL"
 	}
-	record := deliveredSignal{Signal: name, At: at, Shutdown: g.p.shutdown, OwnerStop: g.p.ownerStop, BeforeExit: true}
+	record := deliveredSignal{Signal: name, At: at, Shutdown: g.p.shutdown, OwnerStop: g.p.ownerStop, MoveReason: g.p.moveReason, BeforeExit: true}
 	prior := g.p.outcome.Signals
 	g.p.outcome.Signals = append(append([]deliveredSignal(nil), prior...), record)
 	changed := map[*nativeMember][]deliveredSignal{}
@@ -317,18 +317,19 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 	assigned.ExecutionEvidence = nil
 	assigned.LaunchTimings = w.launchTiming.snapshot()
 	s.state.Job = &assigned
+	s.state.XPU = startupDeviceBackend(w, j) == "xpu"
 	s.state.Identity = identity
 	s.state.Log = logName
 	s.state.Offset = 0
 	s.state.Pending = 0
 	s.state.Result = nil
 	s.state.OperatorStopped = false
-	p := &process{checkpointStopDir: s.dir, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: w.Machine.GPU == "xpu" && !j.Spec.Needs.cpuOnly(), job: j, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
+	p := &process{checkpointStopDir: s.dir, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: s.state.XPU, job: j, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
 	// Preparation cancellation owns only the initial gated supervisor. Once
 	// registered, process control owns running-group stops (provisional yield
 	// directives must not cancel a running group before stop authorization).
 	ctx, cancel := context.WithCancel(context.Background())
-	g := &nativeGroup{p: p, worker: w, dir: s.dir, identity: identity, session: s.state.Session, ctx: ctx, cancel: cancel, memory: memory, custody: workerState{Identity: identity, Accelerator: !j.Spec.Needs.cpuOnly(), StopGrace: acceleratorStopGrace(w.AcceleratorStopGrace), Groups: map[int]map[int]string{}}}
+	g := &nativeGroup{p: p, worker: w, dir: s.dir, identity: identity, session: s.state.Session, ctx: ctx, cancel: cancel, memory: memory, custody: workerState{Identity: identity, Accelerator: !j.Spec.Needs.cpuOnly(), XPU: s.state.XPU, StopGrace: acceleratorStopGrace(w.AcceleratorStopGrace), Groups: map[int]map[int]string{}}}
 	g.custody.CustodyID = reservation.CustodyID
 	p.native = g
 	// Preparation cancellation runs before process control takes p.mu. Once
@@ -695,7 +696,7 @@ func (g *nativeGroup) cleanupProcesses(writer *os.File, retry bool) error {
 		g.p.mu.Unlock()
 	}()
 	g.p.mu.Lock()
-	graceful := !g.p.job.Spec.Needs.cpuOnly() && !g.p.userCancel
+	graceful := !g.p.job.Spec.Needs.cpuOnly() && !g.p.userCancel && !g.p.xpu
 	g.p.mu.Unlock()
 	if graceful && retry {
 		// A bind retry drains this group without cancelling the attempt's next
@@ -724,13 +725,13 @@ func (g *nativeGroup) cleanupProcesses(writer *os.File, retry bool) error {
 		}
 		tick.Stop()
 	} else if graceful {
-		g.p.stop(g.worker.Clock.Now(), acceleratorStopGrace(g.worker.AcceleratorStopGrace), false)
+		g.p.applyMove(g.worker.Clock.Now(), workerMove{grace: acceleratorStopGrace(g.worker.AcceleratorStopGrace)})
 		g.p.waitStopGrace(g.worker.Clock, g.supervisor.Process.Pid, g.supervisor.Process.Pid)
 	}
 	// Cancellation may arrive while the normal completion path starts its
 	// group stop. Recheck after that wait, which cancellation can end early.
 	g.p.mu.Lock()
-	cancelGPU := !g.p.job.Spec.Needs.cpuOnly() && g.p.userCancel
+	cancelGPU := !g.p.job.Spec.Needs.cpuOnly() && g.p.userCancel && !g.p.xpu
 	g.p.mu.Unlock()
 	if cancelGPU {
 		if err := g.drainCancelledSidecars(); err != nil {
@@ -743,7 +744,16 @@ func (g *nativeGroup) cleanupProcesses(writer *os.File, retry bool) error {
 	groupStop := g.p.stopGroup
 	g.p.mu.Unlock()
 	members, err := workerGroupMembers(g.supervisor.Process.Pid)
-	if groupStop && err == nil && len(members) == 1 && members[0] == g.supervisor.Process.Pid && writer != nil {
+	if g.p.xpu {
+		outside, outsideErr := g.memory.outsideGroups(map[int]bool{g.supervisor.Process.Pid: true}, false)
+		if err != nil || outsideErr != nil || outside || len(members) > 1 {
+			if writer != nil {
+				writer.Close()
+			}
+			return errors.Join(errWorkerReleasePending, err, outsideErr)
+		}
+	}
+	if (groupStop || g.p.xpu) && err == nil && len(members) == 1 && members[0] == g.supervisor.Process.Pid && writer != nil {
 		writer.Close()
 		_ = g.supervisor.Wait()
 	}
@@ -1437,7 +1447,7 @@ func (s *workerStore) recoverNativeCause(machine string, fs memoryFS) error {
 // Cancellation keeps helpers available while main drains. Only after main's
 // exit do surviving helpers receive TERM and their own full accelerator grace.
 func (g *nativeGroup) drainCancelledSidecars() error {
-	g.p.stop(g.worker.Clock.Now(), acceleratorStopGrace(g.worker.AcceleratorStopGrace), false)
+	g.p.applyMove(g.worker.Clock.Now(), workerMove{grace: acceleratorStopGrace(g.worker.AcceleratorStopGrace)})
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for {

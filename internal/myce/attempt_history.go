@@ -102,6 +102,9 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 		outcome.LaunchTimings = j.LaunchTimings
 	}
 	outcome.StopObservation = q.attemptStopObservation(outcome.Machine, outcome.Session)
+	if c := attemptCopy(j, outcome.Attempt, outcome.Machine, outcome.Session); c != nil {
+		outcome.DeviceFault = c.DeviceFault
+	}
 	for _, old := range j.AttemptHistory {
 		if old.Attempt == outcome.Attempt && old.Machine == outcome.Machine && old.Session == outcome.Session {
 			if outcome.ResolvedModelSnapshots == nil {
@@ -112,7 +115,9 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 			}
 			outcome.StopObservation = old.StopObservation
 			outcome.StopTimeline = mergeStopTimeline(old.StopTimeline, outcome.StopTimeline)
-			outcome.DeviceFault = old.DeviceFault
+			if outcome.DeviceFault == nil {
+				outcome.DeviceFault = old.DeviceFault
+			}
 			if outcome.LaunchTimings == nil {
 				outcome.LaunchTimings = old.LaunchTimings
 			}

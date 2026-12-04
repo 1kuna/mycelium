@@ -52,15 +52,8 @@ func (q *Queue) maintainWallTimeLimits() {
 			continue
 		}
 		if at := wallTimeDeadline(j); at != nil && !now.Before(*at) {
-			q.stop(j, wallTimeLimit)
+			q.requestMove(j, moveRequest{reason: moveWallTime, detail: wallTimeLimit, cause: wallTimeLimit})
 			j.ExecutionCause = wallTimeCause()
-			for i := range j.Copies {
-				c := &j.Copies[i]
-				if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
-					c.StopCause = wallTimeLimit
-					c.Recoverable = false
-				}
-			}
 		}
 	}
 }

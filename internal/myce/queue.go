@@ -1230,20 +1230,6 @@ func workerLossReason(why string) bool {
 	return why == queueRestartLossReason || strings.HasPrefix(why, "machine quiet for ")
 }
 
-func (q *Queue) retry(j *Job, why string) {
-	q.touchJob(j.ID)
-	if wallTimeStopped(j) && !cancelled(j) {
-		q.finishWallTime(j)
-		return
-	}
-	if yieldMatches(j) && !j.ScarceHostYield.FinalReceived && !cancelled(j) {
-		j.ScarceHostYield.Hold = "final checkpoint/transport pending; release alone cannot resume work"
-		j.Reason = "scarce_host_yield: " + j.ScarceHostYield.Hold
-		return
-	}
-	q.requeue(j, why, !plannedStop(j))
-}
-
 // Admission refusal and planned stops do not spend infrastructure retry budgets.
 func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	if j.State == "paused" {
@@ -1356,40 +1342,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 		q.maintainNativeIsolationPause(j)
 	}
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
-}
-func (q *Queue) stop(j *Job, why string) {
-	q.beginStop(j, why, StopGrace)
-}
-
-func (q *Queue) beginStop(j *Job, why string, grace time.Duration) {
-	q.touchJob(j.ID)
-	if j.State != "running" {
-		return
-	}
-	now := q.clock.Now()
-	if c := currentAttemptCopy(j); c != nil {
-		if c.StoppedAt == nil {
-			c.StoppedAt = &now
-		}
-		if c.StopRequestedAt == nil {
-			c.StopRequestedAt = &now
-		}
-	}
-	t := now.Add(grace)
-	j.StopAt = &t
-	j.OwnerFrozen = false
-	j.State = "stopping"
-	j.Reason = why
-}
-
-func currentAttemptCopy(j *Job) *Copy {
-	for i := range j.Copies {
-		c := &j.Copies[i]
-		if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
-			return c
-		}
-	}
-	return nil
 }
 func (q *Queue) fleetQuiet(now time.Time, includePending bool) bool {
 	active, healthy := 0, 0
@@ -1508,42 +1460,16 @@ func (q *Queue) maintainPass(plan bool) {
 			m.Models = nil
 			for _, j := range q.liveJobs() {
 				if j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping") {
-					q.touchJob(j.ID)
-					if cancelled(j) {
-						q.finishCancellation(j)
-					} else {
-						if q.launchCapacityPending(j) {
-							// A validated refusal may still be verifying diagnostics
-							// outside the lock. Its stopped execution is known; quiet
-							// contact adds no infrastructure loss or release proof.
-							for i := range j.Copies {
-								j.Copies[i].Recoverable = false
-							}
-							q.retainRelease(j)
-							continue
+					reason := queueRestartLossReason
+					if !restartExpired {
+						quiet := q.machineLossTimeout(m.ID)
+						if restartLapsed {
+							quiet = max(quiet, q.workerRestartGrace)
 						}
-						for i := range j.Copies {
-							if j.Copies[i].Attempt == j.Attempt {
-								j.Copies[i].Recoverable = j.State == "running"
-							}
-						}
-						if j.State == "running" {
-							if !restartExpired {
-								q.recordHostRun(j, m.LastSeen, true)
-							}
-							j.Losses++
-							q.chargeLoss(j)
-						}
-						reason := queueRestartLossReason
-						if !restartExpired {
-							quiet := q.machineLossTimeout(m.ID)
-							if restartLapsed {
-								quiet = max(quiet, q.workerRestartGrace)
-							}
-							reason = fmt.Sprintf("machine quiet for %s", quiet)
-						}
-						q.retry(j, reason)
+						reason = fmt.Sprintf("machine quiet for %s", quiet)
 					}
+					q.finishMove(j, moveOutcome{reason: moveWorkerLoss, detail: reason, retry: retryIfUnplanned,
+						countLoss: j.State == "running", workerGone: true, recordHostRun: !restartExpired})
 				}
 			}
 		}
@@ -1573,11 +1499,7 @@ func (q *Queue) maintainPass(plan bool) {
 		// evidence. Confirmed worker loss is handled in the loop above.
 		releasePending := q.sharedWriter != nil && m != nil && !m.Gone && !j.ReleaseConfirmed
 		if !releasePending && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && (attemptMove(j) == "" || cancelled(j)) && expired(j.StopAt, now) {
-			if cancelled(j) {
-				q.finishCancellation(j)
-			} else {
-				q.retry(j, j.Reason)
-			}
+			q.finishMove(j, moveOutcome{detail: j.Reason, retry: retryIfUnplanned})
 		}
 	}
 	q.settleMaintenance()
@@ -1712,7 +1634,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	readCheckFailure := err == nil && !terminal(j.State) && automaticExtensionCheck(j) != nil && !r.Success && !r.ReleaseOnly
 	// A quota failure remains terminal when a stop races it. Verify its opt-in
 	// diagnostics in either live state, with the same identity fences as outputs.
-	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
+	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (j.State == "running" || j.State == "stopping" && (quotaFailure || attemptMove(j) != "" || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
 	var finalPath string
 	verifyFinalGeneration := err == nil && !j.FileTransport && r.FinalCheckpointGeneration != nil
 	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && missingCheckpointFloor(j, r) == nil {
@@ -1815,7 +1737,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 			q.maintainStartDeadlines()
 			j, err := q.wallTimeVerificationJob(r)
 			m := q.s.Machines[r.Machine]
-			if err != nil || !(j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) || cancelled(j) || m == nil || m.Session != r.Session ||
+			if err != nil || !(j.State == "running" || j.State == "stopping" && (quotaFailure || attemptMove(j) != "" || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) || cancelled(j) || m == nil || m.Session != r.Session ||
 				q.executionHost(r.Machine) != host || !maps.Equal(j.Spec.Outputs, outputs) {
 				return ErrStale
 			}
@@ -1896,7 +1818,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			// Native kill-time reports can carry cleanup only. Advance the
 			// recorded stop on this exact acknowledgement, rather than using
 			// an omitted attempt in the next heartbeat as release evidence.
-			if j.State == "stopping" {
+			if j.State == "stopping" && !q.saveAndExit(j) {
 				if cancelled(j) {
 					q.finishCancellation(j)
 				} else {
@@ -1914,7 +1836,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 					} else if learned || j.Reason == memoryPressureCause {
 						q.retryMemoryStop(j, learned)
 					} else {
-						q.retry(j, j.Reason)
+						q.finishMove(j, moveOutcome{detail: j.Reason, retry: retryIfUnplanned})
 					}
 				}
 			}
@@ -2081,12 +2003,10 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && automaticExtensionCheck(j) == nil && confirmedNativeIsolationRefusal(j, r) {
 		q.recordNativeIsolationRefusal(j, r)
 		q.requeue(j, "requeued after a host refused native isolation setup", false)
-	} else if cancelled(j) || j.State == "stopping" && (!r.Success || !plannedPriorityStop(j)) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
-		if cancelled(j) {
-			q.finishCancellation(j)
-		} else {
+	} else if cancelled(j) || j.State == "stopping" && (!r.Success || attemptMove(j) == "" && !plannedPriorityStop(j)) && !oomFailure && (!stageFailure || attemptMove(j) == moveDeviceFault) && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
+		if !r.ReleasePending || cancelled(j) {
 			q.recordSharedHostStop(j, r)
-			q.retry(j, j.Reason)
+			q.finishMove(j, moveOutcome{detail: j.Reason, retry: retryIfUnplanned})
 		}
 	} else if wallFailure {
 		j.State, j.Reason = "failed", "execution failed: "+j.ExecutionCause.String()
@@ -2118,7 +2038,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
-		q.requeue(j, startupDeviceOOM, false)
+		q.finishMove(j, moveOutcome{reason: moveStartupOOM, detail: startupDeviceOOM})
 	} else if !r.Success && automaticExtensionCheck(j) != nil {
 		j.State, j.Reason = "failed", "native check failed: "+r.Error
 		if checkFailure.JobID != "" {
@@ -2168,7 +2088,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 				}
 			}
 		}
-		q.retry(j, "waiting for a qualified extension")
+		q.finishMove(j, moveOutcome{detail: "waiting for a qualified extension", retry: retryIfUnplanned})
 	} else if !r.Success && j.StartedAt == nil && j.ExecutionCause != nil && j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == cpuIsolationUnavailable {
 		// Qualification may change after admission. Withdraw CPU readiness and
 		// wait for fresh evidence rather than exhausting infrastructure retries.
@@ -2184,31 +2104,26 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if reason := r.ownerStopReason(); reason != "" && j.State == "running" &&
 		(j.Spec.Resumable && reason == ownerCheckpointStop || !j.Spec.Resumable && reason == ownerPressureStop) {
 		// The sender waits for release and publication before completion.
-		if copy := currentAttemptCopy(j); copy != nil {
-			copy.MoveReason = moveOwnerReturn
-			if reason == ownerPressureStop {
-				copy.MoveReason = moveSharedPressure
-			}
-			copy.Recoverable = false
+		move := moveOwnerReturn
+		if reason == ownerPressureStop {
+			move = moveSharedPressure
 		}
 		q.recordHostRun(j, q.clock.Now(), true)
-		q.requeue(j, reason, false)
+		q.finishMove(j, moveOutcome{reason: move, detail: reason})
 	} else if r.Interrupted && r.PoliteStop {
 		if strings.HasPrefix(j.Reason, "hypha waiting: ") {
 			q.recordHostRun(j, q.clock.Now(), true)
 		}
-		q.retry(j, "requeued: hypha availability withdrawn")
+		q.finishMove(j, moveOutcome{detail: "requeued: hypha availability withdrawn", retry: retryIfUnplanned})
 	} else if r.Interrupted && r.OperatorStop {
-		q.retry(j, "requeued: stopped by operator")
+		q.finishMove(j, moveOutcome{detail: "requeued: stopped by operator", retry: retryIfUnplanned})
 		j.RequeuedByOperator = true
 	} else if r.Interrupted {
-		j.Losses++
-		q.chargeLoss(j)
 		reason := "execution interrupted; cause unconfirmed"
 		if j.ExecutionCause != nil {
 			reason = "execution interrupted: " + j.ExecutionCause.String()
 		}
-		q.retry(j, reason)
+		q.finishMove(j, moveOutcome{detail: reason, retry: retryIfUnplanned, countLoss: true})
 	} else if r.Success {
 		if j.storedFileResults() {
 			if !filesVerified {
@@ -2286,7 +2201,7 @@ func (q *Queue) leaveMachine(m *Machine, now bool) (waiting bool) {
 			continue
 		}
 		if j.Spec.Resumable || now {
-			q.requestMove(j, moveLeave, "machine leaving")
+			q.requestMove(j, moveRequest{reason: moveLeave, detail: "machine leaving"})
 		} else if j.State == "running" {
 			waiting = true
 		}
