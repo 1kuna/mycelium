@@ -213,7 +213,8 @@ work and must survive their own restarts, see
 | Input and output files, checkpoints | [Files](files.md) |
 | Model servers and helper processes | [Services](services.md) |
 | Priority, fairness and placement | [Scheduling](scheduling.md) |
-| Install as services, add machines, upgrade, recover | [Operations](operations.md) |
+| Install, enroll or upgrade workers | [Operations](operations.md) |
+| Recover a worker missing runtime proof | [Worker recovery](operations.md#recover-a-worker-missing-fleet-runtime-proof) |
 | Checkpoint retention | [Resumable jobs](files.md#resumable-jobs) |
 | What status fields mean | [Status](status.md) |
 | What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |

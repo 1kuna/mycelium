@@ -1,23 +1,19 @@
 package statusdoc
 
 import (
-	"os"
 	"strings"
 	"testing"
 )
 
-func TestStatusFieldsCurrent(t *testing.T) {
-	data, err := os.ReadFile("../../docs/status.md")
-	if err != nil {
-		t.Fatal(err)
+func TestStatusFieldInventory(t *testing.T) {
+	inventory := Fields()
+	if inventory != Fields() {
+		t.Fatal("status inventory output differs between calls")
 	}
-	start := strings.Index(string(data), "<!-- BEGIN GENERATED STATUS FIELDS -->")
-	endMarker := "<!-- END GENERATED STATUS FIELDS -->"
-	end := strings.Index(string(data), endMarker)
-	if start < 0 || end < start {
-		t.Fatal("missing generated status inventory")
-	}
-	if string(data)[start:end+len(endMarker)] != Fields() {
-		t.Fatal("status fields drifted from Go types; run go generate ./internal/statusdoc")
+	for _, typeName := range []string{"CompactStatus", "Snapshot", "StatusJobsPage"} {
+		row := `| <a id="fields-` + strings.ToLower(typeName) + `"></a>**` + typeName + `** | `
+		if !strings.Contains(inventory, row) {
+			t.Errorf("status inventory does not contain root type %s", typeName)
+		}
 	}
 }

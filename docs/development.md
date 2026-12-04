@@ -194,10 +194,8 @@ Darwin workers. Full runs as `myce run --entry mycelium-gate-full --out DIR`
 
 ## Main CI and release gates
 
-[`main-quick`](../.github/workflows/main-quick.yml) builds each push to `main`
-on a self-hosted runner, runs vet and race-enabled scenarios, and checks links; PR pushes don't run it and nobody
-waits on it. The release worker runs the full Darwin and Linux gates once per
-release batch ([operations](operations.md#publish-and-approve-an-onboarding-release)).
+[`main-quick`](../.github/workflows/main-quick.yml) runs on pushes to main. The native release gates run once per
+[release batch](operations.md#publish-and-approve-an-onboarding-release).
 
 ### Local merge proof
 
@@ -298,6 +296,5 @@ cover maintenance, restart and keyed replay with injected time.
 
 ## Generated status documentation
 
-Run `go generate ./internal/statusdoc` after changing status types; it
-rewrites the [field inventory](status.md#generated-field-inventory).
-`TestStatusFieldsCurrent` runs in every quick gate.
+Run `go run ./cmd/statusdoc` for the [status field inventory](status.md#generated-field-inventory).
+It reads the compiled Go types, so a status change needs no generated Markdown update.

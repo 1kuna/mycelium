@@ -1,0 +1,49 @@
+
+package myce
+
+import (
+    "errors"
+    "fmt"
+    "testing"
+)
+
+func TestAuditRepeatedPlannedLeave(t *testing.T) {
+    q, _ := fixture(t)
+    s := spec("production")
+    s.Resumable = true
+    s.SubmissionKey = "same-production-work"
+    initial := submit(t, q, s)
+    var last *Job
+    for i := 1; i <= 4; i++ {
+        m := machine(fmt.Sprintf("leave-host-%d", i), "fake")
+        running := check(t, q, m, nil).Job
+        if running == nil || running.ID != initial.ID || int(running.Attempt) != i {
+            t.Fatalf("assignment %d: %+v", i, running)
+        }
+        if err := q.Started(result(running, false)); err != nil {
+            t.Fatal(err)
+        }
+        if last != nil {
+            if err := q.Complete(result(last, true)); !errors.Is(err, ErrStale) {
+                t.Fatalf("stale completion for attempt %d: %v", last.Attempt, err)
+            }
+        }
+        if err := q.Leave(m.ID, i%2 == 0); err != nil {
+            t.Fatal(err)
+        }
+        r := result(running, false)
+        r.Interrupted = true
+        if err := q.Complete(r); err != nil {
+            t.Fatal(err)
+        }
+        after := job(t, q, initial.ID)
+        if after.State != "queued" || after.ID != initial.ID || after.InfrastructureRetries != 0 ||
+            after.Losses != 0 || after.Spec.SubmissionKey != s.SubmissionKey {
+            t.Fatalf("planned leave %d did not preserve the job: %+v", i, after)
+        }
+        if duplicate := submit(t, q, s); duplicate.ID != initial.ID {
+            t.Fatalf("submission key replay created a new job: %+v", duplicate)
+        }
+        last = running
+    }
+}

@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -333,23 +334,64 @@ func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
 	}
 }
 
-// The previous queue recorded a leave only as what it told the worker. Its
-// in-flight leave is still free once this queue takes over.
-func TestMovePathPreviousQueueLeaveIsFree(t *testing.T) {
-	q, _ := fixture(t)
-	run := startedProduction(t, q, machine("one", "fake"), spec("production"))
-	if err := q.update(func() error {
-		j := q.touchJob(run.ID)
-		currentAttemptCopy(j).MoveReason = moveLeave
-		at := q.clock.Now().Add(time.Minute)
-		j.State, j.Reason, j.StopAt = "stopping", "machine leaving", &at
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	finishInterrupted(t, q, run)
-	if got := job(t, q, run.ID); got.State != "queued" || got.InfrastructureRetries != 0 {
-		t.Fatalf("previous-queue leave spent a retry: %s retries=%d", got.State, got.InfrastructureRetries)
+func TestMovePathLeaveKeepsProductionRetryBudget(t *testing.T) {
+	// A previous queue recorded leave only in the worker move directive.
+	t.Run("previous-queue", func(t *testing.T) {
+		q, _ := fixture(t)
+		run := startedProduction(t, q, machine("one", "fake"), spec("production"))
+		if err := q.update(func() error {
+			j := q.touchJob(run.ID)
+			currentAttemptCopy(j).MoveReason = moveLeave
+			at := q.clock.Now().Add(time.Minute)
+			j.State, j.Reason, j.StopAt = "stopping", "machine leaving", &at
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		finishInterrupted(t, q, run)
+		if got := job(t, q, run.ID); got.State != "queued" || got.InfrastructureRetries != 0 {
+			t.Fatalf("previous-queue leave spent a retry: %s retries=%d", got.State, got.InfrastructureRetries)
+		}
+	})
+
+	for _, mode := range []struct {
+		name string
+		now  bool
+	}{{"cooperative", false}, {"forced", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			q, _ := fixture(t)
+			s := spec("production")
+			s.Resumable = !mode.now
+			s.SubmissionKey = "leave-replay"
+			submitted := submit(t, q, s)
+			var old *Job
+			for attempt := 1; attempt <= 4; attempt++ {
+				m := machine(fmt.Sprintf("worker-%d", attempt), "fake")
+				run := check(t, q, m, nil).Job
+				if run == nil || run.ID != submitted.ID || run.Attempt != attempt {
+					t.Fatalf("attempt %d assignment: %+v", attempt, run)
+				}
+				if err := q.Started(result(run, false)); err != nil {
+					t.Fatal(err)
+				}
+				if old != nil {
+					if err := q.Complete(result(old, true)); !errors.Is(err, ErrStale) {
+						t.Fatalf("stale attempt %d result: %v", old.Attempt, err)
+					}
+				}
+				if err := q.Leave(m.ID, mode.now); err != nil {
+					t.Fatal(err)
+				}
+				finishInterrupted(t, q, run)
+				got := job(t, q, submitted.ID)
+				if got.State != "queued" || got.InfrastructureRetries != 0 || got.Losses != 0 ||
+					got.Spec.SubmissionKey != s.SubmissionKey {
+					t.Fatalf("leave %d changed the job outcome: state=%s reason=%q retries=%d losses=%d key=%q",
+						attempt, got.State, got.Reason, got.InfrastructureRetries, got.Losses, got.Spec.SubmissionKey)
+				}
+				old = run
+			}
+		})
 	}
 }
 
