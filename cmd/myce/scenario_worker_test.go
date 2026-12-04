@@ -1,6 +1,9 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -473,7 +477,8 @@ outputs: {result.txt: results}
 }
 
 func runWorkerVariantScenario(t *testing.T, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error), npm bool) {
-	t.Run("qualified-variant", func(t *testing.T) {
+	run := func(t *testing.T, sidecar bool) {
+		var helpers string
 		if err := os.MkdirAll(filepath.Join(root, "source"), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -495,6 +500,41 @@ fs.copyFileSync(process.env.MYCE_CHECK_INPUT,process.env.MYCE_CHECK_OUTPUT)`
 			command = "[node, '{extension}/run.cjs']"
 			check = "[node, '{extension}/check.cjs']"
 		}
+		if sidecar {
+			packages := http.NewServeMux()
+			packages.Handle("/first.tgz", workerNPMTarball(t, "qualified"))
+			packages.Handle("/second.tgz", workerNPMTarball(t, " output"))
+			registry := httptest.NewServer(packages)
+			t.Cleanup(registry.Close)
+			for _, name := range []string{"first", "second"} {
+				dir := filepath.Join("source", name)
+				if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+					t.Fatal(err)
+				}
+				files[filepath.Join(dir, "package.json")] = `{"name":"fixture","version":"1.0.0","dependencies":{"fixture-esm":"1.0.0"}}`
+				files[filepath.Join(dir, "package-lock.json")] = fmt.Sprintf(`{"name":"fixture","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"fixture","version":"1.0.0","dependencies":{"fixture-esm":"1.0.0"}},"node_modules/fixture-esm":{"version":"1.0.0","resolved":%q}}}`, registry.URL+"/"+name+".tgz")
+			}
+			files["source/sidecar.mjs"] = `import { value } from "fixture-esm";
+import { writeFileSync } from "node:fs";
+if (process.env.MYCE_TOKEN) process.exit(1);
+writeFileSync(process.argv[2], value);
+setInterval(() => {}, 1000);`
+			environments = `
+        environments:
+          first: {backend: npm, lock_file: first/package-lock.json}
+          second: {backend: npm, lock_file: second/package-lock.json}`
+			binding = ""
+			check = `[sh, -ec, 'cat "$MYCE_CHECK_INPUT" > "$MYCE_CHECK_OUTPUT"']`
+			helpers = `
+          sidecars:
+            - name: first
+              environment: first
+              command: [node, '{extension}/sidecar.mjs', first-ready]
+            - name: second
+              environment: second
+              command: [node, '{extension}/sidecar.mjs', second-ready]`
+			command = `[sh, -ec, 'for i in $(seq 1 10); do if test -s first-ready && test -s second-ready; then cat first-ready second-ready > result.txt; exit; fi; sleep 1; done; exit 1']`
+		}
 		files["variant.yaml"] = fmt.Sprintf(`project: scenarios
 entries:
   qualified:
@@ -508,12 +548,12 @@ entries:
         needs: {memory_gb: 1, host_memory_gb: 1}%s
         execution:
           main:%s
-            command: %s
+            command: %s%s
         checks:
           qualification: %s
         baselines:
           extension:qualified: {input: reference.txt, output: reference.txt, measure: exact, native: synthetic, variation: exact}
-`, runtime.GOOS, runtime.GOARCH, environments, binding, command, check)
+`, runtime.GOOS, runtime.GOARCH, environments, binding, command, helpers, check)
 		for name, content := range files {
 			if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
 				t.Fatal(err)
@@ -523,14 +563,52 @@ entries:
 		if err != nil || !json.Valid(out) || !strings.Contains(string(out), "frozen registration required") {
 			t.Fatalf("variant advice before registration: %v\n%s", err, out)
 		}
-		dest := filepath.Join(root, "variant-result")
+		dest := t.TempDir()
 		out, err = runCLI(client.URL, "run", "--adapter", "variant.yaml", "--out", dest)
 		if err != nil {
+			seen := map[string]bool{}
+			for _, match := range regexp.MustCompile(`([0-9a-f]{32}) (?:submitted:|\(attempt [0-9]+\))`).FindAllSubmatch(out, -1) {
+				id := string(match[1])
+				if seen[id] {
+					continue
+				}
+				seen[id] = true
+				logs, logErr := runCLI(client.URL, "logs", id)
+				t.Logf("variant job %s logs (%v):\n%s", id, logErr, logs)
+			}
 			t.Fatalf("qualify and run variant: %v\n%s", err, out)
 		}
 		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "qualified output" {
 			t.Fatalf("qualified variant result = %q (%v)", data, err)
 		}
+	}
+	t.Run("qualified-variant", func(t *testing.T) { run(t, false) })
+	if npm {
+		t.Run("sidecar-only-npm", func(t *testing.T) { run(t, true) })
+	}
+}
+
+func workerNPMTarball(t *testing.T, value string) http.Handler {
+	t.Helper()
+	var archive bytes.Buffer
+	compressed := gzip.NewWriter(&archive)
+	files := tar.NewWriter(compressed)
+	for name, body := range map[string]string{
+		"package/package.json": `{"name":"fixture-esm","version":"1.0.0","type":"module","exports":"./index.js"}`,
+		"package/index.js":     fmt.Sprintf("export const value = %q;", value),
+	} {
+		if err := files.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(files, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(files.Close(), compressed.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(archive.Bytes())
 	})
 }
 

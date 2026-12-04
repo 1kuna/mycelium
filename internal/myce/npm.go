@@ -296,16 +296,23 @@ func readOnlyTree(root string) error {
 // linkNodeModules gives a job's workdir the prepared tree, because Node's ESM
 // resolution ignores NODE_PATH. A job's own node_modules is left alone.
 func linkNodeModules(workdir, root string) error {
-	modules := filepath.Join(root, "node_modules")
-	if workdir == "" {
+	if workdir == "" || !npmEnvironment(root) {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(root, "npm.json")); err != nil {
-		return nil
-	}
+	return linkPreparedNodeModules(workdir, root)
+}
+
+func npmEnvironment(root string) bool {
+	_, err := os.Stat(filepath.Join(root, "npm.json"))
+	return root != "" && err == nil
+}
+
+func linkPreparedNodeModules(workdir, root string) error {
 	link := filepath.Join(workdir, "node_modules")
-	if _, err := os.Lstat(link); err == nil || !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(link); err == nil {
 		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return os.Symlink(modules, link)
+	return os.Symlink(filepath.Join(root, "node_modules"), link)
 }

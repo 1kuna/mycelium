@@ -1067,7 +1067,9 @@ func (g *nativeGroup) run(j Job, base map[string]string, mainEnvironment string,
 	g.worker.launchTiming.enter(launchSidecarEnv)
 	// Acquire all helper environments before starting any payload; hold cache use
 	// protections until every member has exited (the outer goroutine defers release).
+	extensionSource := base["MYCE_EXTENSION_DIR"]
 	roots := map[string]string{}
+	sources := map[string]string{}
 	for _, side := range j.Spec.Run.Sidecars {
 		root, release, err := g.sidecarEnvironment(j, side, mainEnvironment)
 		if err != nil {
@@ -1080,6 +1082,11 @@ func (g *nativeGroup) run(j Job, base map[string]string, mainEnvironment string,
 		if release != nil {
 			g.releases = append(g.releases, release)
 		}
+		source, err := sidecarNPMSource(j, extensionSource, root, mainEnvironment)
+		if err != nil {
+			return g.recordInfrastructure(environmentFailed, side.Name, "", err), false
+		}
+		sources[side.Name] = source
 	}
 	g.worker.launchTiming.enter(launchSidecars)
 	reservations := map[string]net.Listener{}
@@ -1130,10 +1137,10 @@ func (g *nativeGroup) run(j Job, base map[string]string, mainEnvironment string,
 		replace := replacer()
 		memberEnv := maps.Clone(env)
 		// Helpers inherit main's environment, but not main's authored env variables.
-		base := jobBaseEnvironment()
+		defaults := jobBaseEnvironment()
 		for k := range j.Spec.Run.Env {
 			delete(memberEnv, k)
-			if value, ok := base[k]; ok {
+			if value, ok := defaults[k]; ok {
 				memberEnv[k] = value
 			}
 		}
@@ -1173,7 +1180,16 @@ func (g *nativeGroup) run(j Job, base map[string]string, mainEnvironment string,
 		for k, v := range memberEnv {
 			memberEnv[k] = er.Replace(v)
 		}
-		if err := g.launch(g.members[i], argv, memberEnv, j.Spec.Run.Workdir, output); err != nil {
+		dir := j.Spec.Run.Workdir
+		if source := sources[side.Name]; source != extensionSource {
+			memberSource := strings.NewReplacer(extensionSource, source)
+			argv = expandArgs(argv, memberSource)
+			for k, v := range memberEnv {
+				memberEnv[k] = memberSource.Replace(v)
+			}
+			dir = memberSource.Replace(dir)
+		}
+		if err := g.launch(g.members[i], argv, memberEnv, dir, output); err != nil {
 			return err, !errors.Is(err, context.Canceled) && !errors.Is(err, errWorkerStartAuthorization)
 		}
 		if side.Readiness != nil {
