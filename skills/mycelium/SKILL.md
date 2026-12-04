@@ -216,8 +216,9 @@ covers failed-attempt files and large outputs.
 memory-pressure pause from an older release requires an explicit resume.
 Use `myce resume JOB_ID` or Python `client.resume(job_id)` to reopen a failed
 job with a retained checkpoint when a confirmed infrastructure failure stopped
-it before main or sidecars started. It queues a new attempt under the same ID
-with the selected generation. Mycelium keeps the eligible failed job and
+it before main or sidecars started. `myce status JOB_ID` offers this action once
+the failed attempt has released custody. Resume queues a new attempt under the
+same ID with the selected generation. Mycelium keeps the eligible failed job and
 checkpoint until you resume or cancel it.
 [Job control](references/control.md) covers yield, automated control and
 resize.
