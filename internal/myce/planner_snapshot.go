@@ -132,10 +132,7 @@ func (q *Queue) buildPlacement(reports []*Machine, offers map[plannerRoute]plann
 		pm := q.plannerMachine(m)
 		s.Machines = append(s.Machines, pm)
 		if !pm.OffLimits && !pm.Departed {
-			targets[m.ID] = q.placementTargets(m)
-			if m.Devices == nil && m.GPU != "cpu" {
-				targets[m.ID] = append(targets[m.ID], cpuMachineView(m))
-			}
+			targets[m.ID] = q.plannerTargets(m)
 			scan.machines = append(scan.machines, targets[m.ID]...)
 			if len(m.Devices) > 1 {
 				for _, target := range targets[m.ID] {
@@ -462,10 +459,7 @@ func (q *Queue) enrolledRouteWait(j *Job) planner.Reason {
 			(!m.Gone && !m.Leaving && !q.unreported[m.ID]) {
 			continue
 		}
-		targets := q.placementTargets(m)
-		if m.Devices == nil && m.GPU != "cpu" {
-			targets = append(targets, cpuMachineView(m))
-		}
+		targets := q.plannerTargets(m)
 		for _, target := range targets {
 			for _, candidate := range extensionJobs(j, target, false) {
 				if !memorySizingTargetShapeFits(candidate, target) || candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") {

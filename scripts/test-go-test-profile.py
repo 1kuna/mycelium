@@ -1,29 +1,32 @@
 """The profile supplies a timeout, permits overrides and preserves Go's exit.
 Gate and test runs keep the shared Go build cache bounded (#2655)."""
+import fcntl
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-OLD = 946684800  # 2000-01-01, far outside the trim grace period.
+OLD = 946684800  # 2000-01-01
 CACHE_CAP = 1 << 20
 CACHE_ENV = {'GATE_GOCACHE_CAP_GB': str(CACHE_CAP / (1 << 30))}
 
 
 def old_cache_entry(cache, name):
     """Add a stale build-cache object, as a finished run leaves behind."""
-    path = Path(cache) / '00' / name
-    path.parent.mkdir(exist_ok=True)
+    path = cache / name
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b'x' * (2 * CACHE_CAP))
     os.utime(path.parent, (OLD, OLD))
     os.utime(path, (OLD, OLD))
     return path
 
 
-def fake_cache(root):
-    cache = root / 'go-build'
+def fake_cache(root, name='go-build.mycelium-gate'):
+    cache = root / name
     for shard in ('00', '7f', 'ff'):
         (cache / shard).mkdir(parents=True)
     return cache
@@ -77,12 +80,11 @@ class GoTestProfileTests(unittest.TestCase):
                 stub.chmod(0o755)
             cache = fake_cache(root)
             (root / 'go').write_text(f'''#!/bin/sh
-if [ "$1" = env ]; then echo {cache}; exit 0; fi
+if [ "$1" = env ]; then echo {root}/go-build; exit 0; fi
 if [ "$1" = mod ]; then exit 0; fi
 printf '%s\\n' "$@" > args
 printf 'fixture output\\n'
-dd if=/dev/zero of={cache}/00/written-by-run bs=1048576 count=2 2>/dev/null
-touch -t 200001010000 {cache}/00/written-by-run
+dd if=/dev/zero of="$GOCACHE/00/written-by-run" bs=1048576 count=2 2>/dev/null
 exit 7
 ''')
             (root / 'go').chmod(0o755)
@@ -108,21 +110,21 @@ exit 7
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'scripts').mkdir()
-            for name in ('gate.sh', 'trim-go-cache.py'):
+            for name in ('gate.sh', 'gate-checks.sh', 'gate-go-cache.py'):
                 shutil.copy(source / name, root / 'scripts' / name)
             cache = fake_cache(root)
-            stale = old_cache_entry(cache, 'stale-d/myce')
-            tool_state = cache / 'tool-state'
-            tool_state.write_bytes(b'keep')
+            stale = old_cache_entry(cache, '00/stale-d/myce')
+            auxiliary = old_cache_entry(cache, 'myce-upgrade-compat/myce')
+            ordinary = fake_cache(root, 'go-build')
+            tool_state = old_cache_entry(ordinary, '00/other-tool')
             (root / 'bin').mkdir()
             (root / 'bin/uv').write_text('#!/bin/sh\nexit 1\n')
             (root / 'bin/go').write_text(f'''#!/bin/sh
 case "$1" in
-env) if [ "$2" = GOCACHE ]; then echo {cache}; else echo {root}/mod; fi ;;
-build) if [ -e {stale.parent} ]; then echo kept; else echo trimmed; fi > {root}/build-saw
-       mkdir {cache}/00/written-by-run
-       dd if=/dev/zero of={cache}/00/written-by-run/myce bs=1048576 count=2 2>/dev/null
-       touch -t 200001010000 {cache}/00/written-by-run
+env) if [ "$2" = GOCACHE ]; then echo {ordinary}; else echo {root}/mod; fi ;;
+build) if [ -e {stale.parent} ] || [ -e {auxiliary} ]; then echo kept; else echo trimmed; fi > {root}/build-saw
+       mkdir -p "$GOCACHE/00/written-by-run"
+       dd if=/dev/zero of="$GOCACHE/00/written-by-run/myce" bs=1048576 count=2 2>/dev/null
        exit 1 ;;
 *) exit 1 ;;
 esac
@@ -137,13 +139,54 @@ esac
             self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
             self.assertEqual((root / 'build-saw').read_text(), 'trimmed\n')
             self.assertEqual(list(cache.rglob('*-by-run')), [], 'the failed gate left its build cache growth')
-            self.assertEqual(tool_state.read_bytes(), b'keep')
+            self.assertEqual(tool_state.stat().st_size, 2 * CACHE_CAP)
             sizes = [(int(words[2]), int(words[5])) for words in map(str.split, run.stdout.splitlines())
                      if words[:2] == ['go', 'cache:']]
             self.assertEqual(len(sizes), 2, run.stdout)
             for before, after in sizes:
                 self.assertGreater(before, CACHE_CAP)
                 self.assertLessEqual(after, CACHE_CAP)
+
+
+    def test_gate_cache_lock_covers_selected_executable(self):
+        runner = Path(__file__).resolve().with_name('gate-go-cache.py')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cache = fake_cache(root)
+            selected = cache / '00/exe-d'
+            env = dict(os.environ, GOCACHE=str(root / 'go-build'), **CACHE_ENV)
+            use_selected = r"""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+exe = Path(sys.argv[1]) / 'myce'
+exe.parent.mkdir()
+exe.write_bytes(b'#!/bin/sh\nexit 0\n' + b'#' * (2 << 20) + b'\n')
+exe.chmod(0o700)
+os.utime(exe.parent, (946684800, 946684800))
+print('selected', flush=True)
+sys.stdin.read(1)
+subprocess.run([exe], check=True)
+"""
+            command = [sys.executable, str(runner)]
+            with subprocess.Popen([*command, sys.executable, '-c', use_selected, selected],
+                                  env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True) as owner:
+                try:
+                    self.assertTrue(select.select([owner.stdout], [], [], 30)[0])
+                    line = owner.stdout.readline()
+                    self.assertTrue(line.startswith('go cache:'), line)
+                    self.assertEqual(owner.stdout.readline(), 'selected\n')
+                    lock = cache.with_name(cache.name + '.lock')
+                    with lock.open() as contender:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    output, _ = owner.communicate('x', timeout=30)
+            self.assertEqual(owner.returncode, 0, output)
+            self.assertFalse(selected.exists(), output)
 
 
 if __name__ == '__main__':

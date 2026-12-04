@@ -31,17 +31,10 @@ jobs:
           GOTOOLCHAIN: local
           GOWORK: "off"
         run: |
-          build_cache=$(go env GOCACHE)
-          finish() {
-            status=$? cache_status=0
-            python3 scripts/trim-go-cache.py "$build_cache" || cache_status=$?
-            if [[ $status == 0 ]]; then status=$cache_status; fi
-            exit "$status"
-          }
-          trap finish EXIT
-          python3 scripts/trim-go-cache.py "$build_cache"
+          python3 scripts/gate-go-cache.py bash -e <<'CHECKS'
           go build ./...
           go vet ./...
           # Keep the two disk-sync-heavy scenario packages from contending on the runner.
           go test -race -p=1 -count=1 ./internal/myce ./cmd/myce -run '^TestScenario'
           python3 scripts/check-doc-links.py
+          CHECKS

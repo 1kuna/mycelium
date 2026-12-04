@@ -41,24 +41,22 @@ if [[ -e $work ]]; then
   git worktree prune
 fi
 cleanup() {
-  status=$? cache_status=0
+  status=$?
   cd "$repo"
   git worktree remove --force "$work" >/dev/null 2>&1 || rm -rf "$work"
   git worktree prune
-  python3 scripts/trim-go-cache.py "$build_cache" || cache_status=$?
-  if [[ $status == 0 ]]; then status=$cache_status; fi
   echo "merge-check: exit=$status wall=$((SECONDS-started))s merge=${commit:0:12} base=$(git rev-parse --short=12 "$base")"
   exit "$status"
 }
-build_cache=$(go env GOCACHE)
-python3 scripts/trim-go-cache.py "$build_cache"
 trap cleanup EXIT
 git worktree add -q --detach "$work" "$commit"
 cd "$work"
 export GOTOOLCHAIN=local GOTELEMETRY=off GOFLAGS=${GOFLAGS:--p=4}
+python3 "$repo/scripts/gate-go-cache.py" bash -e <<'CHECKS'
 go build ./...
 go vet ./...
 # Linux-only files are invisible to a Darwin build; type-check them too.
 if [[ $(go env GOOS) != linux ]]; then
   GOOS=linux CGO_ENABLED=0 go vet ./...
 fi
+CHECKS

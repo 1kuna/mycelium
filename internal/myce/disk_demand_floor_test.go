@@ -37,58 +37,92 @@ func shortVolumeFree() uint64 {
 	return cacheFreeFloor(demandVolumeTotal) + demandJobNeed - 512<<20
 }
 
-// The sweep frees what placement requires, and the stage starts without an
-// operator. Before #2655 the queue judged shortage against the 1% floor,
-// reported no demand, the sweep reclaimed nothing and the stage stranded.
+// Exercise the committed demand route and the real sweep between two check-ins.
 func TestSweepReclaimsWhatPlacementRequires(t *testing.T) {
-	q, clock := fixture(t)
-	j := submit(t, q, demandStage())
-	m := machine("worker", "xpu")
-	m.DiskVolumes = []DiskVolume{demandVolume(shortVolumeFree(), clock.Now())}
-	if got := check(t, q, m, nil).Job; got != nil {
-		t.Fatalf("placement admitted a stage short of the payload floor: %s", got.ID)
-	}
-	held := q.jobHold(q.s.Jobs[j.ID])
-	if held == nil || held.code != "disk_headroom" || !strings.Contains(held.Detail, "floor="+strconv.FormatUint(cacheFreeFloor(demandVolumeTotal), 10)) {
-		t.Fatalf("stage hold = %+v, want disk_headroom against the payload floor", held)
-	}
+	const MiB = 1 << 20
+	for _, tc := range []struct {
+		name                                  string
+		machine                               Machine
+		total, free, need, foreign, evictable uint64
+		entries                               int
+		cpu                                   bool
+	}{
+		{"accelerator stage", machine("worker", "xpu"), demandVolumeTotal, shortVolumeFree(), demandJobNeed, 0, 1 << 30, 3, false},
+		{"CPU on two-card worker", m3Machine(), demandVolumeTotal, shortVolumeFree(), demandJobNeed, 0, 1 << 30, 3, true},
+		{"demand fits without padding", machine("worker", "xpu"), 4096 * MiB, 3840 * MiB, 3008 * MiB, 128 * MiB, 192 * MiB, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, clock := fixture(t)
+			s := demandStage()
+			s.Disk.MinScratchBytes = tc.need
+			if tc.cpu {
+				s.Needs = ResourceNeeds{Platform: Platform{Required: []string{"cpu"}}, HostMemoryGB: 1}
+			}
+			j := submit(t, q, s)
+			m := tc.machine
+			floor := cacheFreeFloor(tc.total)
+			updateDisk := func(free uint64) {
+				m.DiskVolumes = []DiskVolume{{ID: "data-volume", Roots: []string{"data"}, TotalBytes: tc.total,
+					FreeBytes: free, PayloadFloorBytes: floor, SampledAt: clock.Now()}}
+			}
+			offer := func() *Job {
+				if m.Devices != nil {
+					return assignedJob(machineCheck(t, q, m))
+				}
+				return check(t, q, m, nil).Job
+			}
+			updateDisk(tc.free)
+			if got := offer(); got != nil {
+				t.Fatalf("placement admitted a stage short of the payload floor: %s", got.ID)
+			}
+			held := q.jobHold(q.s.Jobs[j.ID])
+			if held == nil || held.code != "disk_headroom" || !strings.Contains(held.Detail, "floor="+strconv.FormatUint(floor, 10)) {
+				t.Fatalf("stage hold = %+v, want disk_headroom against the payload floor", held)
+			}
+			demand := q.workerDiskDemand(t.Context(), workerDiskDemandRequest{Machine: m.ID, Session: m.Session})
+			if len(demand) != 1 || demand[0].Bytes != tc.need {
+				t.Fatalf("worker demand = %+v, want %d bytes", demand, tc.need)
+			}
 
-	server := httptest.NewServer(API{Queue: q, Token: "fixture-token"}.Handler())
-	defer server.Close()
-	var free atomic.Uint64
-	free.Store(shortVolumeFree())
-	dir := t.TempDir()
-	b := newWorkerDiskBudget(clock, func(string) (DiskReading, error) {
-		return DiskReading{Volume: "fixture", TotalBytes: demandVolumeTotal, FreeBytes: free.Load(), BlockBytes: 4096}, nil
-	})
-	b.inventoryDir = dir
-	b.add(diskBudgetRoot{name: "data", path: dir})
-	evicted := 0
-	b.add(diskBudgetRoot{name: "files", path: dir, candidates: func(context.Context) (diskBudgetCandidateSet, error) {
-		var set diskBudgetCandidateSet
-		for i := evicted; i < 3; i++ {
-			set.entries = append(set.entries, diskBudgetCandidate{path: "blob-" + strconv.Itoa(i), used: clock.Now().Add(-time.Hour), bytes: 1 << 30,
-				evict: func(context.Context, diskCacheEviction) (bool, error) {
-					evicted++
-					free.Add(1 << 30)
-					return true, nil
-				}})
-		}
-		return set, nil
-	}})
-	sweep := &workerDiskSweep{w: Worker{Machine: m, Clock: clock, Client: Client{URL: server.URL, Token: "fixture-token"}, diskBudget: b},
-		report: WorkerHygieneCollection{NextAt: clock.Now().Add(time.Hour)}}
-	if err := sweep.run(t.Context(), dir, clock.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if evicted != 1 {
-		t.Fatalf("sweep evicted %d reclaimable GiB, want the one covering the 0.5 GiB shortfall", evicted)
-	}
+			server := httptest.NewServer(API{Queue: q, Token: "fixture-token"}.Handler())
+			defer server.Close()
+			var free atomic.Uint64
+			free.Store(tc.free)
+			dir := t.TempDir()
+			b := newWorkerDiskBudget(clock, func(string) (DiskReading, error) {
+				return DiskReading{Volume: "fixture", TotalBytes: tc.total, FreeBytes: free.Load(), BlockBytes: 4096}, nil
+			})
+			b.inventoryDir = dir
+			b.foreign["fixture"] = foreignDiskUse{peakGrowth: tc.foreign}
+			b.add(diskBudgetRoot{name: "data", path: dir})
+			evicted := 0
+			b.add(diskBudgetRoot{name: "files", path: dir, candidates: func(context.Context) (diskBudgetCandidateSet, error) {
+				var set diskBudgetCandidateSet
+				for i := evicted; i < tc.entries; i++ {
+					set.entries = append(set.entries, diskBudgetCandidate{path: "blob-" + strconv.Itoa(i), used: clock.Now().Add(-time.Hour), bytes: tc.evictable,
+						evict: func(context.Context, diskCacheEviction) (bool, error) {
+							evicted++
+							free.Add(tc.evictable)
+							return true, nil
+						}})
+				}
+				return set, nil
+			}})
+			sweep := &workerDiskSweep{w: Worker{Machine: m, Clock: clock, Client: Client{URL: server.URL, Token: "fixture-token"}, diskBudget: b},
+				report: WorkerHygieneCollection{NextAt: clock.Now().Add(time.Hour)}}
+			if err := sweep.run(t.Context(), dir, clock.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if evicted != 1 {
+				t.Fatalf("sweep evicted %d entries of %d bytes, want one", evicted, tc.evictable)
+			}
 
-	clock.Advance(time.Second)
-	m.DiskVolumes = []DiskVolume{demandVolume(free.Load(), clock.Now())}
-	if got := check(t, q, m, nil).Job; got == nil || got.ID != j.ID {
-		t.Fatalf("stage did not start after the sweep freed its headroom: %+v", got)
+			clock.Advance(time.Second)
+			updateDisk(free.Load())
+			if got := offer(); got == nil || got.ID != j.ID {
+				t.Fatalf("stage did not start after the sweep freed its headroom: %+v", got)
+			}
+		})
 	}
 }
 

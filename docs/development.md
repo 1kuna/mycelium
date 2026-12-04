@@ -31,9 +31,12 @@ Regenerate the scenario coverage list with
 suite and the adjacent-release check, in up to four parallel groups within one
 hour. Run it once per release batch.
 
-Gates measure the shared Go build cache before and after each run and trim it
-to 15 GiB. The trim preserves recently used entries for concurrent Go commands
-and reports a gate failure if the protected entries prevent reaching the cap.
+Gate runs and the Go test profile share a dedicated build cache alongside Go's
+ordinary cache. Runs using the same gate cache take turns under a filesystem
+lock and report allocated bytes before and after trimming at each end of the
+run. The 15 GiB cap applies to the gate cache, including freshly written
+entries and non-shard files. Ordinary Go commands continue using their own
+cache concurrently.
 
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
 placement with ordinary commands. Give any ignored evidence folder containing

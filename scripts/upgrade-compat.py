@@ -35,8 +35,12 @@ SOURCE = ("go.mod", "go.sum", "internal", "cmd", "skills")
 
 
 def command(args, *, cwd=REPO, timeout=180, env=None):
+    # These builds run in a separate process group for timeout cleanup. Keep
+    # the gate's cache lease with the Go process if its parent is cancelled.
+    lock = os.environ.get("GATE_GOCACHE_LOCK_FD") if args[0] == "go" else None
     child = subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                             stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                             pass_fds=(int(lock),) if lock is not None else ())
     try:
         output, _ = child.communicate(timeout=timeout)
     except BaseException:

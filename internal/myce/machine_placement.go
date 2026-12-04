@@ -80,6 +80,14 @@ func (q *Queue) placementTargets(m *Machine) []*Machine {
 	return append(targets, q.cardGroupTargets(m, targets)...)
 }
 
+func (q *Queue) plannerTargets(m *Machine) []*Machine {
+	targets := q.placementTargets(m)
+	if m.Replacement == nil && m.Devices == nil && m.GPU != "cpu" {
+		targets = append(targets, cpuMachineView(m))
+	}
+	return targets
+}
+
 func (q *Queue) cardGroupTargets(m *Machine, targets []*Machine) []*Machine {
 	groups := groupTargets(targets)
 	if len(m.Devices) <= 2 || len(groups) == 0 {
