@@ -261,7 +261,7 @@ func (w *Worker) refreshDeviceFaults(ctx context.Context, root *workerStore) err
 			}
 			reason := match(d, line.Message)
 			kind, attribution := allocationKernelFault(d, line.Message)
-			if kind == "" && reason != "" {
+			if reason != "" {
 				kind, attribution = reason, "pci"
 			}
 			if kind == "" {
@@ -304,14 +304,9 @@ func (w *Worker) refreshDeviceFaults(ctx context.Context, root *workerStore) err
 				w.faultPending = append(w.faultPending, line)
 				continue
 			}
-			attempts := append(takeover, w.control.teardownAttempts(d.ID, line.At)...)
-			for _, a := range attempts {
-				if !slices.ContainsFunc(e.Attempts, func(b FaultAttempt) bool {
-					return b.Execution == a.Execution && b.Session == a.Session
-				}) {
-					e.Attempts = append(e.Attempts, a)
-				}
-			}
+			marks := append(w.control.deviceFaultMarks(d.ID), w.faultTakeover...)
+			attempts := matchingTeardowns(nil, marks, d.ID, line.At)
+			e.Attempts = faultOwners(marks, d.ID, line.At, e.Attempts)
 			boundFaultEvidence(e)
 			next.Evidence[deviceFaultKey(d)] = retainFaultEvidence(next.Evidence[deviceFaultKey(d)], e)
 			fault := deviceFault{Reason: reason, Event: key, At: line.At}
@@ -512,6 +507,7 @@ func (w *Worker) repeatedTeardownFault(device string, at time.Time) bool {
 type teardownMark struct {
 	attempt FaultAttempt
 	devices []string
+	use     []deviceUseSpan
 	times   []time.Time
 	until   time.Time
 }
@@ -551,7 +547,7 @@ func appendTeardownTimes(times []time.Time, o memberOutcome) []time.Time {
 }
 
 func (p *process) teardownMark() teardownMark {
-	return teardownMark{attempt: faultAttempt(p.job), devices: p.job.AllocatedDevices, times: p.teardownTimes()}
+	return teardownMark{attempt: faultAttempt(p.job), devices: p.job.AllocatedDevices, use: p.deviceUseSpans(), times: p.teardownTimes()}
 }
 
 // Caller holds c.mu.
@@ -560,21 +556,24 @@ func (c *processControl) pruneTeardowns() {
 	c.retired = slices.DeleteFunc(c.retired, func(m teardownMark) bool { return now.After(m.until) })
 }
 
-func (c *processControl) teardownAttempts(device string, at time.Time) []FaultAttempt {
-	if c == nil || at.IsZero() {
+func (c *processControl) deviceFaultMarks(device string) []teardownMark {
+	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.pruneTeardowns()
-	attempts := matchingTeardowns(nil, c.retired, device, at)
+	marks := slices.Clone(c.retired)
+	var processes []*process
 	for _, p := range c.processes {
 		if !p.job.Spec.Needs.cpuOnly() && slices.Contains(p.job.AllocatedDevices, device) {
-			mark := p.teardownMark()
-			attempts = matchingTeardowns(attempts, []teardownMark{mark}, device, at)
+			processes = append(processes, p)
 		}
 	}
-	return attempts
+	c.mu.Unlock()
+	for _, p := range processes {
+		marks = append(marks, p.teardownMark())
+	}
+	return marks
 }
 
 func matchingTeardowns(attempts []FaultAttempt, marks []teardownMark, device string, at time.Time) []FaultAttempt {
@@ -582,7 +581,7 @@ func matchingTeardowns(attempts []FaultAttempt, marks []teardownMark, device str
 		return attempts
 	}
 	for _, m := range marks {
-		if !slices.Contains(m.devices, device) || m.attempt.AssignedAt != nil && at.Before(*m.attempt.AssignedAt) {
+		if !slices.Contains(m.devices, device) || len(m.use) > 0 && at.Before(m.use[0].Start) {
 			continue
 		}
 		for _, t := range m.times {
@@ -613,6 +612,24 @@ func deviceFaultHostExcluded(j *Job, m *Machine) bool {
 	}) || slices.ContainsFunc(j.AttemptHistory, func(h AttemptOutcome) bool {
 		return h.DeviceFault != nil && h.DeviceFault.Host == host
 	})
+}
+
+// An offer without launch custody can be withdrawn without holding room for
+// cleanup. If a worker already reserved a supervisor, retain its exact charge
+// until cleanup is acknowledged, as with other superseded copies.
+func (q *Queue) fenceDeviceFaultOffer(j *Job, host string) {
+	if j.State != "running" || j.StartedAt != nil || j.ReleaseConfirmed || cancelled(j) || len(j.AllocatedDevices) == 0 {
+		return
+	}
+	m := q.s.Machines[j.Machine]
+	if m == nil || hostID(m) != host {
+		return
+	}
+	if c := currentAttemptCopy(j); c != nil && c.ProcessID == "" {
+		delete(q.s.HostReleases, releaseKey(HostRelease{Job: j.ID, Machine: j.Machine, Session: j.Session, Attempt: j.Attempt}))
+	}
+	q.recordStartRefusal(j, "previous_device_fault")
+	q.requeueStartRefusal(j)
 }
 
 // Called inside Checkin's existing transaction; all kernel I/O stays in workers.

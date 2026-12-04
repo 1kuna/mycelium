@@ -248,8 +248,12 @@ func (c *processControl) remove(j Job) {
 	if p := c.processes[jobKey(j)]; p != nil && !p.job.Spec.Needs.cpuOnly() {
 		c.pruneTeardowns()
 		mark := p.teardownMark()
-		if len(mark.times) > 0 {
-			mark.until = c.clock.Now().Add(teardownRetention)
+		if len(mark.times) > 0 || len(mark.use) > 0 {
+			now := c.clock.Now()
+			if n := len(mark.use); n > 0 && mark.use[n-1].End.IsZero() {
+				mark.use[n-1].End = now // Last local observation of this process.
+			}
+			mark.until = now.Add(teardownRetention)
 			c.retired = append(c.retired, mark)
 		}
 	}

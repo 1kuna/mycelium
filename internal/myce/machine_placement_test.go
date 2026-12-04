@@ -1,6 +1,9 @@
 package myce
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -48,7 +51,7 @@ func assignedJob(r Reply) *Job {
 }
 
 func TestDeviceFaultRetrySkipsHost(t *testing.T) {
-	for _, stop := range []string{"running", "yield-result", "yield-release-only", "late-yield-result"} {
+	for _, stop := range []string{"running", "yield-result", "yield-release-only", "late-yield-result", "late-yield-skew", "late-detached-skew"} {
 		t.Run(stop, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := m3Machine()
@@ -63,7 +66,9 @@ func TestDeviceFaultRetrySkipsHost(t *testing.T) {
 				t.Fatal(err)
 			}
 			faultAt := clock.Now().Add(time.Second)
-			if stop == "late-yield-result" {
+			skew := stop == "late-yield-skew" || stop == "late-detached-skew"
+			late := stop == "late-yield-result" || skew
+			if late {
 				clock.Advance(3 * time.Second)
 			}
 			if stop != "running" {
@@ -73,8 +78,53 @@ func TestDeviceFaultRetrySkipsHost(t *testing.T) {
 				}
 			}
 			m.Devices[0].Reason, m.Devices[0].FreeMemoryGB = "device_fault_xe", 0
-			m.Devices[0].FaultEvidence = []*FaultEvidence{{Event: "fault", Kind: "device_fault_xe", Device: "0", KernelAt: faultAt, Attempts: []FaultAttempt{faultAttempt(*run)}}}
-			if stop != "late-yield-result" {
+			event := "fault"
+			if skew {
+				workerClock := &fakeClock{now: faultAt.Add(time.Hour - time.Second)}
+				p := &process{job: *run}
+				registered := p
+				if stop == "late-detached-skew" {
+					p.deviceUseID, p.checkpointStopDir = ID(), filepath.Join(t.TempDir(), "attempt")
+					dir := custodianDir(p.checkpointStopDir)
+					if err := os.Mkdir(dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					registered = &process{job: *run, custodian: &attemptCustodian{dir: dir, id: p.deviceUseID}}
+				}
+				control := &processControl{clock: workerClock, processes: map[attemptKey]*process{jobKey(*run): registered}}
+				read, gate, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer read.Close()
+				defer gate.Close()
+				if err := p.openDeviceUseGate(workerClock, gate, "start\n"); err != nil {
+					t.Fatal(err)
+				}
+				workerClock.Advance(time.Second)
+				faultAt = workerClock.Now()
+				workerClock.Advance(2 * time.Second)
+				p.endDeviceUse(workerClock.Now())
+				control.remove(*run)
+				// The next payload uses the same card. Its later gate must
+				// not make it an owner of the earlier event.
+				newer := &process{job: *run}
+				newer.job.Attempt++
+				if err := newer.openDeviceUseGate(workerClock, gate, "start\n"); err != nil {
+					t.Fatal(err)
+				}
+				control.processes[jobKey(newer.job)] = newer
+				m = scanFixtureDeviceFault(t, m, workerClock, control, faultAt)
+				evidence := m.Devices[0].FaultEvidence
+				if len(evidence) != 1 || len(evidence[0].Attempts) != 1 ||
+					!evidence[0].Attempts[0].OwnsDevice || evidence[0].Attempts[0].Attempt != run.Attempt {
+					t.Fatalf("worker must attribute the late fault to its released attempt, got %+v", evidence)
+				}
+				event = evidence[0].Event
+			} else {
+				m.Devices[0].FaultEvidence = []*FaultEvidence{attributedFixtureFault(run, faultAt)}
+			}
+			if !late {
 				clock.Advance(time.Second)
 				machineCheck(t, q, m, run)
 			}
@@ -114,7 +164,7 @@ func TestDeviceFaultRetrySkipsHost(t *testing.T) {
 			if len(settled.AttemptHistory) != 1 || settled.AttemptHistory[0].DeviceFault == nil || settled.AttemptHistory[0].DeviceFault.Host != m.HostID || !settled.AttemptHistory[0].DeviceFault.At.Equal(faultAt) {
 				t.Fatalf("fault must be recorded on the settled attempt, got %+v", settled.AttemptHistory)
 			}
-			if events := settled.AttemptHistory[0].FaultEvidence; len(events) != 1 || events[0].Event != "fault" {
+			if events := settled.AttemptHistory[0].FaultEvidence; len(events) != 1 || events[0].Event != event {
 				t.Fatalf("expected one retained event for attempt 1, got %+v", events)
 			}
 			m.Devices[0].FaultEvidence = nil // Placement must use the retained record.
@@ -131,7 +181,7 @@ func TestDeviceFaultRetrySkipsHost(t *testing.T) {
 }
 
 func TestDeviceFaultRejectsUnmatchedExecution(t *testing.T) {
-	for _, mismatch := range []string{"attempt", "machine", "session", "device", "event-device", "before-assignment", "after-release", "unstarted"} {
+	for _, mismatch := range []string{"attempt", "machine", "session", "device", "event-device", "unattributed"} {
 		t.Run(mismatch, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := m3Machine()
@@ -142,13 +192,11 @@ func TestDeviceFaultRejectsUnmatchedExecution(t *testing.T) {
 			if run == nil || !slices.Equal(run.AllocatedDevices, []string{"0"}) {
 				t.Fatalf("expected an offer on card 0, got %+v", run)
 			}
-			if mismatch != "unstarted" {
-				if err := q.Started(result(run, true)); err != nil {
-					t.Fatal(err)
-				}
+			if err := q.Started(result(run, true)); err != nil {
+				t.Fatal(err)
 			}
 			clock.Advance(time.Second)
-			e := &FaultEvidence{Event: "fault", Kind: "device_fault_xe", Device: "0", KernelAt: clock.Now(), Attempts: []FaultAttempt{faultAttempt(*run)}}
+			e := attributedFixtureFault(run, clock.Now())
 			r := result(run, true)
 			if err := q.Complete(r); err != nil {
 				t.Fatal(err)
@@ -163,10 +211,8 @@ func TestDeviceFaultRejectsUnmatchedExecution(t *testing.T) {
 				e.Attempts[0].Session = "other-session"
 			case "device", "event-device":
 				e.Device = "1"
-			case "before-assignment":
-				e.KernelAt = run.AssignedAt.Add(-time.Second)
-			case "after-release":
-				e.KernelAt = clock.Now()
+			case "unattributed":
+				e.Attempts[0].OwnsDevice = false
 			}
 			card := 0
 			if mismatch == "device" {
@@ -222,11 +268,77 @@ func TestDeviceFaultEvidenceFencesPriorOffer(t *testing.T) {
 		t.Fatalf("expected a retry offer before evidence reached the queue, got %+v", retry)
 	}
 	m.Devices[0].Reason = "device_fault_xe"
-	m.Devices[0].FaultEvidence = []*FaultEvidence{{Event: "fault", Kind: "device_fault_xe", Device: "0", KernelAt: faultAt, Attempts: []FaultAttempt{faultAttempt(*run)}}}
-	if replay := assignedJob(machineCheck(t, q, m)); replay != nil {
-		t.Fatalf("reissued the prior offer after accepting evidence: %+v", replay)
+	m.Devices[0].FaultEvidence = []*FaultEvidence{attributedFixtureFault(run, faultAt)}
+	other := submit(t, q, s)
+	if next := assignedJob(machineCheck(t, q, m)); next == nil || next.ID != other.ID || !slices.Equal(next.AllocatedDevices, []string{"1"}) {
+		t.Fatalf("late fault must free the unreceived offer's card for the other job, got %+v", next)
 	}
 	if err := q.Started(result(retry, true)); err != ErrStale {
 		t.Fatalf("expected start gate to reject the previously offered retry, got %v", err)
 	}
+	if got := job(t, q, j.ID); got.State != "queued" || got.InfrastructureRetries != 0 || got.Losses != 0 {
+		t.Fatalf("fenced offer must return to the queue without a loss, got %s, retries=%d, losses=%d", got.State, got.InfrastructureRetries, got.Losses)
+	}
+}
+
+func TestDeviceFaultAfterAuthorizationWithoutExecution(t *testing.T) {
+	q, clock := fixture(t)
+	m := m3Machine()
+	s := spec("production")
+	s.StartWindow = "10m"
+	j := submit(t, q, s)
+	run := assignedJob(machineCheck(t, q, m))
+	if run == nil || run.ID != j.ID || !slices.Equal(run.AllocatedDevices, []string{"0"}) {
+		t.Fatalf("expected an offer on card 0, got %+v", run)
+	}
+	if err := q.Started(result(run, true)); err != nil {
+		t.Fatal(err)
+	}
+	// Only the supervisor reached the start gate. No main, sidecar or
+	// environment preparation was ever launched by this attempt.
+	clock.Advance(time.Second)
+	control := &processControl{clock: clock, processes: map[attemptKey]*process{jobKey(*run): {job: *run}}}
+	faultAt := clock.Now()
+	clock.Advance(2 * time.Second)
+	m = scanFixtureDeviceFault(t, m, clock, control, faultAt)
+	r := result(run, false)
+	r.ExecutionEvidence = unstartedExecution(run.Attempt)
+	if err := q.Complete(r); err != nil {
+		t.Fatal(err)
+	}
+	machineCheck(t, q, m)
+	got := job(t, q, j.ID)
+	if len(got.AttemptHistory) != 1 || got.AttemptHistory[0].ExecutionEvidence == nil || got.AttemptHistory[0].DeviceFault != nil {
+		t.Fatalf("attempt with no execution must not own the fault, got %+v", got.AttemptHistory)
+	}
+	if !deviceFaultReason(m.Devices[0].Reason) {
+		t.Fatal("unowned hardware fault must still quarantine the card")
+	}
+}
+
+func attributedFixtureFault(j *Job, at time.Time) *FaultEvidence {
+	a := faultAttempt(*j)
+	a.OwnsDevice = true
+	return &FaultEvidence{Event: "fault", Kind: "device_fault_xe", Device: "0", KernelAt: at, Attempts: []FaultAttempt{a}}
+}
+
+func scanFixtureDeviceFault(t *testing.T, m Machine, clock Clock, control *processControl, at time.Time) Machine {
+	t.Helper()
+	worker := Worker{
+		Machine: m, Clock: clock, control: control,
+		FaultHostSource: func() (map[string]string, []string) { return nil, nil },
+		DeviceFaultMatchers: map[string]DeviceFaultMatcher{"fake": func(d MachineDevice, _ string) string {
+			if d.ID == "0" {
+				return "device_fault_xe"
+			}
+			return ""
+		}},
+	}
+	worker.DeviceFaultSource = func(context.Context, time.Time) (KernelLogSnapshot, error) {
+		return KernelLogSnapshot{BootID: "boot", Lines: []KernelLogLine{{ID: "1", Message: "fixture", At: at}}}, nil
+	}
+	if err := worker.initDeviceFaults(t.Context(), &workerStore{dir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	return worker.Machine
 }

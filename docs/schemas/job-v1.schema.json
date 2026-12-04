@@ -2489,6 +2489,9 @@
         "id": {
           "type": "string"
         },
+        "owns_device": {
+          "type": "boolean"
+        },
         "pid_unavailable": {
           "type": "boolean"
         },

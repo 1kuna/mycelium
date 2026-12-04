@@ -949,7 +949,7 @@ func cleanupCustodian(dir, id string, result Result) {
 		return
 	}
 	keepLogs := retireAttemptCustodian(dir, id, result)
-	for _, kind := range []string{"request", "snapshot", "state", "control", "ledger", "gate", "gate-receipt"} {
+	for _, kind := range []string{"request", "snapshot", "state", "control", "ledger", "gate", "gate-receipt", "device-use"} {
 		_ = os.Remove(filepath.Join(dir, custodianName(id, kind)))
 	}
 	suffixes := []string{".plist", ".lock"}

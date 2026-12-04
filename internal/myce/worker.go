@@ -199,6 +199,8 @@ type process struct {
 	saveCustody      func() error
 	refreshCustody   func() error
 	custodyAt        time.Time
+	deviceUse        []deviceUseSpan // Protected by mu; only payload gates can open a span.
+	deviceUseID      string          // Detached custodian identity, if any.
 
 	machine            string
 	native             *nativeGroup
@@ -1268,7 +1270,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	} else if err = w.reportNativeCustody(j, s.state.Session, identity, identity, "started", cmd.Process.Pid); err != nil {
 		return nil, abort(s.startFailure(j, launchRefused, err))
 	}
-	p := &process{checkpointStopDir: s.dir, clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: w.Machine.GPU == "xpu" && !j.Spec.Needs.cpuOnly(), cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
+	p := &process{checkpointStopDir: s.dir, clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: w.Machine.GPU == "xpu" && !j.Spec.Needs.cpuOnly(), cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt, deviceUseID: w.Custodian}
 	var savedStopAt *time.Time
 	var savedUserCancel bool
 	p.saveStopIntent = func(deadline *time.Time, userCancel bool) error {
@@ -1323,7 +1325,14 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if readyReader == nil {
 		j.ExecutionEvidence.Main = executionMayHaveRun
 	}
-	if _, err = gateWriter.Write([]byte("start\n")); err != nil {
+	p.mu.Lock()
+	if readyReader == nil {
+		err = p.openDeviceUseGate(w.Clock, gateWriter, "start\n")
+	} else {
+		_, err = gateWriter.WriteString("start\n")
+	}
+	p.mu.Unlock()
+	if err != nil {
 		return nil, abort(err)
 	}
 	if readyReader == nil {
@@ -1362,7 +1371,9 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			_ = readyReader.SetReadDeadline(time.Now().Add(2 * time.Second))
 			j.ExecutionEvidence.Main = executionMayHaveRun
 			payloadStartedAt = w.Clock.Now()
-			_, err = approvalWriter.Write([]byte("S"))
+			p.mu.Lock()
+			err = p.openDeviceUseGate(w.Clock, approvalWriter, "S")
+			p.mu.Unlock()
 		}
 		approvalWriter.Close()
 		// A refused hand-off is an ordinary failed attempt; the payload remains gated.
@@ -1447,6 +1458,9 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			oomErr = errMemoryPoolExhausted
 		}
 		groupErr = errors.Join(groupErr, memoryAttempt.cleanup(w.Clock))
+		if groupErr == nil {
+			p.endDeviceUse(w.Clock.Now())
+		}
 		result.MemoryPeak = peak
 		result.ReleasePending = groupErr != nil
 		if !result.ReleasePending {

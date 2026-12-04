@@ -46,6 +46,7 @@ type FaultEvidence struct {
 type FaultAttempt struct {
 	AssignedAt *time.Time `json:"assigned_at,omitempty"`
 	Execution
+	OwnsDevice   bool      `json:"owns_device,omitempty"` // Worker-confirmed custody at KernelAt.
 	Session      string    `json:"session"`
 	PIDs         []int     `json:"pids"`
 	PIDError     bool      `json:"pid_unavailable,omitempty"`
@@ -240,12 +241,9 @@ func (q *Queue) acceptAttemptFaultEvidence(m *Machine, d MachineDevice, e *Fault
 	if placement == nil || placement.Attempt != c.Attempt || placement.Host != hostID(m) {
 		return
 	}
-	if !e.KernelAt.IsZero() && e.KernelAt.Before(placement.AssignedAt) || c.ReleasedAt != nil && e.KernelAt.After(*c.ReleasedAt) {
-		return
-	}
 	nextLoss := *loss
 	if deviceFaultReason(e.Kind) {
-		if c.StartedAt == nil || e.KernelAt.IsZero() || e.KernelAt.Before(*c.StartedAt) {
+		if !a.OwnsDevice {
 			return
 		}
 		nextLoss = retainDeviceFault(*loss, placement.Host, d, e.KernelAt)
@@ -254,6 +252,9 @@ func (q *Queue) acceptAttemptFaultEvidence(m *Machine, d MachineDevice, e *Fault
 	if nextLoss != *loss || !slices.Equal(nextEvidence, *evidence) {
 		q.touchJob(j.ID)
 		*evidence, *loss = nextEvidence, nextLoss
+	}
+	if nextLoss != nil && (j.Attempt != c.Attempt || j.Machine != c.Machine || j.Session != c.Session) {
+		q.fenceDeviceFaultOffer(j, nextLoss.Host)
 	}
 }
 
@@ -390,11 +391,5 @@ func faultOwnedPIDs(roots map[int]string, birthOf func(int) (string, error), mem
 func faultAtLine(base *FaultEvidence, line KernelLogLine, key, kind, attribution string) *FaultEvidence {
 	copy := *base
 	copy.Event, copy.Kind, copy.KernelAt, copy.DeviceAttribution = key, kind, line.At, attribution
-	copy.Attempts = nil
-	for _, a := range base.Attempts {
-		if a.AssignedAt == nil || line.At.IsZero() || !line.At.Before(*a.AssignedAt) {
-			copy.Attempts = append(copy.Attempts, a)
-		}
-	}
 	return &copy
 }

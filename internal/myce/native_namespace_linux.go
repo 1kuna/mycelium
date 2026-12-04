@@ -388,11 +388,11 @@ func (g *nativeGroup) releaseMember(m *nativeMember, gate *os.File) error {
 	if err := g.namespace.checkAnchor(); err != nil {
 		return err
 	}
+	if g.namespace == nil || g.namespace.pid == 0 || m.Name != "main" {
+		return g.p.openDeviceUseGate(g.worker.Clock, gate, "start\n")
+	}
 	if _, err := gate.WriteString("start\n"); err != nil {
 		return err
-	}
-	if g.namespace == nil || g.namespace.pid == 0 || m.Name != "main" {
-		return nil
 	}
 	pid, birth, target, err := nativeNamespaceChildTarget(g.ctx, m.PID, m.Birth)
 	if err != nil {
@@ -410,8 +410,7 @@ func (g *nativeGroup) releaseMember(m *nativeMember, gate *os.File) error {
 	if err := g.namespace.checkAnchor(); err != nil {
 		return err
 	}
-	_, err = gate.WriteString("exec\n")
-	return err
+	return g.p.openDeviceUseGate(g.worker.Clock, gate, "exec\n")
 }
 
 func (m *nativeMember) signal(signal syscall.Signal) error {

@@ -376,8 +376,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if e := q.reconcileEnvironments(&m); e != nil {
 			return e
 		}
-		q.withdrawUnavailable(&m)
 		q.acceptFaultEvidence(&m)
+		q.withdrawUnavailable(&m)
 		q.quarantineDeviceAttempts(&m)
 		if m.memoryShadowOrder == healthReportOrder {
 			q.stopShortMemoryPool(&m, memoryReceivedAt, c.period)

@@ -23,8 +23,7 @@ func (*nativeNamespace) isolate(w Worker, cmd *exec.Cmd, spool, work string, env
 	return w.isolateNativeCommand(cmd, spool, work, env, ports, network)
 }
 func (g *nativeGroup) releaseMember(_ *nativeMember, gate *os.File) error {
-	_, err := gate.WriteString("start\n")
-	return err
+	return g.p.openDeviceUseGate(g.worker.Clock, gate, "start\n")
 }
 func (m *nativeMember) signal(signal syscall.Signal) error {
 	return syscall.Kill(m.PID, signal)

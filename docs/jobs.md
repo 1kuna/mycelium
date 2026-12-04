@@ -215,10 +215,11 @@ release a fresh window, and one that returns later does not. `start_by` and
 than waiting silently. Infrastructure interruptions requeue production at most
 twice; its own command failures and out-of-memory exits don't retry.
 
-When accelerator driver fault evidence matches an attempt, the queue records
-the fault even if the attempt has already settled. The recorded host stays
-excluded from accelerator placement for that job. Healthy cards on that host
-can still run other jobs. The quarantined device needs its own clearance.
+The worker uses local process custody to attribute an accelerator driver fault
+to an attempt. The queue records the fault even after the attempt settles and
+withdraws any unstarted retry offer on that host. The host stays excluded from
+accelerator placement for that job. Healthy cards can still run other jobs.
+The quarantined device needs its own clearance.
 
 After a staging failure on one host, that host cools down for the job
 (`host_cooldown`, recorded in `host_avoidance`). Another eligible host can
