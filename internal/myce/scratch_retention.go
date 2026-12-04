@@ -354,3 +354,12 @@ func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (
 	}
 	return c.resolve(job, attempt)
 }
+
+// lockUploadRead takes the queue lock shared, abandoning the wait if the
+// request ends. Attempt-files dispositions only read custody state.
+func (q *Queue) lockUploadRead(ctx context.Context) (func(), error) {
+	if err := lockUploadContext(ctx, q.mu.RLock, q.mu.RUnlock); err != nil {
+		return nil, err
+	}
+	return q.mu.RUnlock, nil
+}
