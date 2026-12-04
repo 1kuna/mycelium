@@ -65,6 +65,7 @@ type nativeGroup struct {
 	memberMemory           map[string]*memoryAttempt
 	custody                workerState
 	supervisor             *exec.Cmd
+	ownerWatch             *executionOwnerWatch
 }
 
 // Only this attempt's payload leaves are shared for metrics. The aggregate
@@ -540,7 +541,9 @@ func (g *nativeGroup) startSupervisor(s *workerStore, env map[string]string) (*o
 		return nil, err
 	}
 	defer reader.Close()
-	cmd := exec.Command("/bin/sh", "-c", `trap '' TERM; while read line; do :; done`, "myce-supervisor-"+g.identity)
+	// A stopped group can receive HUP when its execution owner dies. Keep
+	// the anchor available for the external watcher to verify its custody.
+	cmd := exec.Command("/bin/sh", "-c", `trap '' TERM HUP; while read line; do :; done`, "myce-supervisor-"+g.identity)
 	cmd.Stdin = reader
 	cmd.Env = inheritedProcessSessionEnvironment(environmentList(jobBaseEnvironment()))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -620,10 +623,12 @@ func (g *nativeGroup) startSupervisor(s *workerStore, env map[string]string) (*o
 		writer.Close()
 		return nil, err
 	}
+	var ownerWatch *executionOwnerWatch
 	abort := func(e error) (*os.File, error) {
 		_ = signalWorkerGroup(cmd.Process.Pid, syscall.SIGKILL)
 		writer.Close()
 		_ = cmd.Wait()
+		ownerWatch.close()
 		if groupErr := waitWorkerGroup(cmd.Process.Pid, g.worker.Clock); groupErr != nil {
 			return nil, errors.Join(e, fmt.Errorf("%w: %v", errWorkerReleasePending, groupErr))
 		}
@@ -653,6 +658,12 @@ func (g *nativeGroup) startSupervisor(s *workerStore, env map[string]string) (*o
 	}
 	if err = g.control.attach(cmd.Process.Pid); err != nil {
 		return abort(err)
+	}
+	if g.worker.ServiceConfig == nil {
+		ownerWatch, err = startExecutionOwnerWatch(cmd.Process.Pid, birth, writer)
+		if err != nil {
+			return abort(err)
+		}
 	}
 	done := g.worker.launchTiming.within(launchSandbox)
 	err = g.namespace.activate(g.ctx, writer, cmd.Process.Pid)
@@ -685,11 +696,13 @@ func (g *nativeGroup) startSupervisor(s *workerStore, env map[string]string) (*o
 	if err = g.saveLocked(); err != nil {
 		return abort(err)
 	}
+	g.ownerWatch = ownerWatch
 	published = true
 	return writer, nil
 }
 
 func (g *nativeGroup) cleanupProcesses(writer *os.File, retry bool) error {
+	defer g.ownerWatch.close()
 	// stopLocked can check the pinned anchor under p.mu (via memberFailure), so
 	// closing it must hold the same lock to avoid reading a closed or reused fd.
 	defer func() {
@@ -739,16 +752,6 @@ func (g *nativeGroup) cleanupProcesses(writer *os.File, retry bool) error {
 		if err := g.drainCancelledSidecars(); err != nil {
 			return err
 		}
-	}
-
-	// If only the anchor remains, let EOF end it without signaling an exited payload.
-	g.p.mu.Lock()
-	groupStop := g.p.stopGroup
-	g.p.mu.Unlock()
-	members, err := workerGroupMembers(g.supervisor.Process.Pid)
-	if groupStop && err == nil && len(members) == 1 && members[0] == g.supervisor.Process.Pid && writer != nil {
-		writer.Close()
-		_ = g.supervisor.Wait()
 	}
 
 	// Retain the cgroup reservation, but kill and verify its entire subtree,

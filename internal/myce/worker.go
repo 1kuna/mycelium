@@ -993,12 +993,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			}
 		}
 	}()
-	script := "read gate || exit 125\n"
-	if w.ServiceConfig == nil {
-		// Foreground workers have no service restart to recover an orphan.
-		script += watchSupervisorOwner
-	}
-	script += `trap 'wait "$child"; exit $?' TERM; "$@" < /dev/null 5>&- & child=$!; printf '%s\n' "$child" >&5; exec 5>&-; exec 3>&-; wait "$child"; exit $?`
+	script := `read gate || exit 125; trap 'wait "$child"; exit $?' TERM; ` + supervisorChild + ` < /dev/null 5>&- & child=$!; printf '%s\n' "$child" >&5; exec 5>&-; exec 3>&-; wait "$child"; exit $?`
 	args := []string{"-c", script, "myce-supervisor-" + identity, command}
 	args = append(args, j.Spec.Run.Command[1:]...)
 	var readyReader, readyWriter, approvalReader, approvalWriter *os.File
@@ -1318,6 +1313,19 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		}
 	}
 	p.saveOutcome = func(facts memberOutcome) error { return saveWorkerJSON(s.dir, identity+".outcome.json", facts) }
+	var ownerWatch *executionOwnerWatch
+	defer func() {
+		if !started {
+			ownerWatch.close()
+		}
+	}()
+	if w.ServiceConfig == nil {
+		// Foreground workers have no service restart to recover an orphan.
+		ownerWatch, err = startExecutionOwnerWatch(cmd.Process.Pid, p.birth, nil)
+		if err != nil {
+			return nil, abort(s.startFailure(j, launchFailed, err))
+		}
+	}
 	if w.control != nil {
 		w.control.set(p)
 	}
@@ -1411,6 +1419,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	finishMemory := w.observeAttemptMemory(memoryAttempt, j, func() []int { return []int{cmd.Process.Pid} }, p)
 	finishDisk := w.watchPayloadDisk(p, s.dir)
 	go func() {
+		defer ownerWatch.close()
 		defer gateWriter.Close()
 		if extensionRelease != nil {
 			defer extensionRelease()

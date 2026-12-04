@@ -13,6 +13,13 @@ func TestMain(m *testing.M) {
 }
 
 func coreTestMain(m *testing.M) int {
+	if len(os.Args) > 1 && os.Args[1] == "_watch-execution-owner" {
+		if err := WatchExecutionOwner(os.Stdin, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 125
+		}
+		return 0
+	}
 	if len(os.Args) > 1 && os.Args[1] == "_native-exec" {
 		if err := NativeExec(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)

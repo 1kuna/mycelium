@@ -18,6 +18,13 @@ import (
 )
 
 func Main() {
+	if len(os.Args) > 1 && os.Args[1] == "_watch-execution-owner" {
+		if err := myce.WatchExecutionOwner(os.Stdin, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(125)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "_inspect-custodian-handles" {
 		if err := inspectCustodianHandlesCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
