@@ -438,7 +438,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					finish(err)
 					return
 				}
-				p.applyStop(now, time.Duration(max(0, d.GraceSeconds)*float64(time.Second)), d.Kill, d.UserCancel, d.SaveAndExit, d.MoveReason)
+				p.applyStop(now, processStop{reason: d.MoveReason, grace: time.Duration(max(0, d.GraceSeconds) * float64(time.Second)), kill: d.Kill, userCancel: d.UserCancel, save: d.SaveAndExit})
 			}
 		}
 		activeJob := a.job

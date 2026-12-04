@@ -78,13 +78,19 @@ func TestProductionInfrastructureRetryLimit(t *testing.T) {
 				if attempt == 3 {
 					want = "failed"
 				}
-				if got.InfrastructureRetries != min(attempt, 2) || got.State != want || attempt == 3 && got.Reason != "infrastructure_retries_exhausted" {
-					t.Fatalf("after interruption %d: state=%s reason=%s, want %s", attempt, got.State, got.Reason, want)
+				retries := min(attempt, 2)
+				if mode == "leave" {
+					// A queue-ordered leave spends no retry. Bare worker
+					// operator and polite receipts keep their legacy policy.
+					want, retries = "queued", 0
 				}
-				if attempt == 3 && (got.FinishedAt == nil || !got.FinishedAt.Equal(clock.Now())) {
+				if got.InfrastructureRetries != retries || got.State != want || want == "failed" && got.Reason != "infrastructure_retries_exhausted" {
+					t.Fatalf("after interruption %d: state=%s retries=%d reason=%s, want %s with %d retries", attempt, got.State, got.InfrastructureRetries, got.Reason, want, retries)
+				}
+				if want == "failed" && (got.FinishedAt == nil || !got.FinishedAt.Equal(clock.Now())) {
 					t.Fatal("missing terminal time", got)
 				}
-				if attempt < 3 {
+				if want == "queued" {
 					if err := q.Complete(result(running, true)); !errors.Is(err, ErrStale) {
 						t.Fatal("late result accepted", err)
 					}
@@ -94,7 +100,13 @@ func TestProductionInfrastructureRetryLimit(t *testing.T) {
 					t.Fatal("key replay changed job", replay)
 				}
 			}
-			if got := check(t, q, m, nil).Job; got != nil {
+			got := check(t, q, m, nil).Job
+			if mode == "leave" {
+				if got == nil || got.Attempt != 4 || got.ID != submitted.ID {
+					t.Fatal("planned leave exhausted the retry budget", got)
+				}
+				finish(t, q, got, true)
+			} else if got != nil {
 				t.Fatal("fourth attempt assigned", got)
 			}
 		})

@@ -46,7 +46,7 @@ func (q *Queue) refundOperatorStop(r Result) bool {
 		}
 	}
 	if matched && j.State == "failed" && j.Losses < 3 && strings.HasPrefix(j.Reason, "failed after 3 infrastructure losses:") {
-		q.retry(j, "requeued: stopped by operator")
+		q.finishAttemptMove(j, "requeued: stopped by operator", moveReleased, r, false)
 		j.RequeuedByOperator = true
 		// Refine only the refunded execution's decision; keep its original end
 		// time and execution facts, and never rewrite a sibling/newer attempt.

@@ -56,12 +56,17 @@ func attemptOutcome(j *Job, r Result) AttemptOutcome {
 	if j.StartedAt != nil {
 		snapshots = j.ResolvedModelSnapshots
 	}
+	var fault *DeviceFaultLoss
+	if c := currentAttemptCopy(j); c != nil {
+		fault = c.DeviceFault
+	}
 	if r.WorkerDataCleanup == nil && j.Spec.ephemeral() {
 		r.WorkerDataCleanup = j.WorkerDataCleanup
 	}
 	return AttemptOutcome{
 		ResolvedModelSnapshots: snapshots,
 		WorkerDataCleanup:      r.WorkerDataCleanup,
+		DeviceFault:            fault,
 		FaultEvidence:          j.FaultEvidence, SignalEvidence: r.SignalEvidence,
 		ExecutionEvidence: safeExecutionEvidence(r.ExecutionEvidence, j.Attempt),
 		StopTimeline:      stopTimeline(j, r),
@@ -112,7 +117,9 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 			}
 			outcome.StopObservation = old.StopObservation
 			outcome.StopTimeline = mergeStopTimeline(old.StopTimeline, outcome.StopTimeline)
-			outcome.DeviceFault = old.DeviceFault
+			if old.DeviceFault != nil {
+				outcome.DeviceFault = old.DeviceFault
+			}
 			if outcome.LaunchTimings == nil {
 				outcome.LaunchTimings = old.LaunchTimings
 			}

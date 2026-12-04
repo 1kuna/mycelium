@@ -216,12 +216,8 @@ func (q *Queue) maintainStartDeadlines() {
 			continue
 		}
 		if j.State == "running" || j.State == "stopping" {
-			if c := currentAttemptCopy(j); c != nil && c.StopRequestedAt == nil {
-				c.StopRequestedAt = &now
-			}
-			j.StopAt = &now
+			q.requestAttemptMove(j, attemptMoveRequest{detail: j.Reason, fence: true})
 			j.LastStopOutcome = "release pending"
-			q.retainRelease(j)
 			key := releaseKey(HostRelease{Job: j.ID, Machine: j.Machine, Session: j.Session, Attempt: j.Attempt})
 			if r, ok := q.s.HostReleases[key]; ok {
 				r.CleanupFailed = true

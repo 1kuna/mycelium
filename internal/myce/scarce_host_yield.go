@@ -338,17 +338,12 @@ func (q *Queue) stopForScarceYield(v, d *Job, y *ScarceHostYield) {
 		return
 	}
 	v.ScarceHostYield = y
-	for i := range v.Copies {
-		c := &v.Copies[i]
-		if c.Attempt == v.Attempt && c.Machine == v.Machine && c.Session == v.Session {
-			c.StopCause = scarceHostYieldCause
-			c.PriorityStop = q.preemption(d, v.ID)
-			c.PriorityStop.Cause = scarceHostYieldCause
-			c.Recoverable = false
-		}
-	}
-	v.PreemptionCount++
-	q.stopForDemand(v, moveScarceHost, d.Spec.Priority, "scarce_host_yield: checkpoint and exact release for "+d.ID+"; alternative "+y.Destination)
+	stop := q.preemption(d, v.ID)
+	stop.Cause = scarceHostYieldCause
+	q.requestAttemptMove(v, attemptMoveRequest{
+		reason: moveScarceHost, detail: "scarce_host_yield: checkpoint and exact release for " + d.ID + "; alternative " + y.Destination,
+		cause: stop.Cause, priority: stop, demand: d, forTier: d.Spec.Priority,
+	})
 }
 
 // Recheck immediately before delivery. A successful authorization is durable

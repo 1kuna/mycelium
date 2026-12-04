@@ -211,14 +211,14 @@ func (c *processControl) apply() {
 	}
 	for key, p := range c.processes {
 		if !p.controlOwner(now, availability) && !availability.Available {
-			p.moveLocally(now, moveUnavailable, false)
+			p.applyStop(now, processStop{reason: moveUnavailable, grace: p.localMoveGrace()})
 		}
 		service := c.service || c.serviceStop != nil && c.serviceStop.Err() != nil
 		if c.leaving {
 			if service {
-				p.stopService(now, StopGrace)
+				p.applyStop(now, processStop{grace: StopGrace, shutdown: true})
 			} else if p.job.Spec.Resumable || !p.job.Spec.Needs.cpuOnly() {
-				p.moveLocally(now, moveLeave, p.job.Spec.localFiles())
+				p.applyStop(now, processStop{reason: moveLeave, grace: p.localMoveGrace(), save: p.job.Spec.localFiles()})
 			}
 		}
 		if event, ok := c.pendingEvents[key]; ok {
@@ -230,7 +230,7 @@ func (c *processControl) apply() {
 			if err := p.recordPriorityStop(nil, event.PriorityStop); err != nil {
 				continue // Retry persistence before delivering the priority stop.
 			}
-			p.applyStop(now, max(0, event.deadline.Sub(now)), event.Kill || !now.Before(event.deadline), event.UserCancel, event.SaveAndExit, event.MoveReason)
+			p.applyStop(now, processStop{reason: event.MoveReason, grace: max(0, event.deadline.Sub(now)), kill: event.Kill || !now.Before(event.deadline), userCancel: event.UserCancel, save: event.SaveAndExit})
 		}
 		p.enforceGrace(now)
 	}

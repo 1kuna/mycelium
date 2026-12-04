@@ -61,20 +61,3 @@ func legacyPoolPressureRetry(j *Job, m *Machine) bool {
 	}
 	return false
 }
-
-func (q *Queue) stopForPoolPressure(victim *Job, stop PriorityPreemption) {
-	q.touchJob(victim.ID)
-	stop.Cause = memoryPressureCause
-	stop.Victim = victim.ID
-	stop.Policy = q.priorityMatch(victim.Spec)
-	for i := range victim.Copies {
-		c := &victim.Copies[i]
-		if c.Attempt == victim.Attempt && c.Machine == victim.Machine && c.Session == victim.Session {
-			c.StopCause = memoryPressureCause
-			c.PriorityStop = &stop
-			c.Recoverable = false
-		}
-	}
-	q.stopForDemand(victim, movePoolPressure, "memory pool", memoryPressureCause)
-	victim.Reason = memoryPressureCause
-}

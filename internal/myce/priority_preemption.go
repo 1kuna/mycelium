@@ -188,19 +188,7 @@ func (q *Queue) stopBatchFor(j *Job, demand *Job) {
 		}
 		return
 	}
-	if j.State == "running" {
-		for i := range j.Copies {
-			c := &j.Copies[i]
-			if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
-				c.StopCause = priorityPreemptionCause
-				c.PriorityStop = q.preemption(demand, j.ID)
-				c.Recoverable = false
-			}
-		}
-		j.PreemptionCount++
-		q.recordProductionBackoff(j, allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices), demand)
-	}
-	q.stopForDemand(j, movePreemption, demand.Spec.Priority, "making room for "+demand.Spec.Priority+" job")
+	q.requestAttemptMove(j, attemptMoveRequest{reason: movePreemption, detail: "making room for " + demand.Spec.Priority + " job", cause: priorityPreemptionCause, priority: q.preemption(demand, j.ID), demand: demand, forTier: demand.Spec.Priority})
 }
 
 // The same enumeration as host maintenance supplies every stop adapter. Native
@@ -337,14 +325,4 @@ func (q *Queue) preparationShared(m *Machine, demand *Job, l *HostLaunch) bool {
 		key = extensionPreparationKey(*e, m)
 	}
 	return l.Kind == "environment" && l.PreparationMemoryGB == 0 && l.Key == key
-}
-
-func (q *Queue) stopForDemand(j *Job, reason MoveReason, priority, detail string) {
-	if j.State != "running" {
-		return
-	}
-	q.touchJob(j.ID)
-	j.PriorityPolicy = q.priorityMatch(j.Spec)
-	q.s.Preemptions = append(q.s.Preemptions, Preemption{At: q.clock.Now(), Job: j.ID, Project: j.Spec.Project, For: priority})
-	q.requestMove(j, reason, detail)
 }

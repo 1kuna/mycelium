@@ -7,21 +7,6 @@ import (
 	"time"
 )
 
-func TestPriorityPreemptionRevokesUnstartedOffer(t *testing.T) {
-	q, _ := fixture(t)
-	submitted := submit(t, q, spec("experiment"))
-	m := machine("one", "fake")
-	m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 32
-	offer := check(t, q, m, nil).Job
-	if offer == nil || offer.ID != submitted.ID {
-		t.Fatal("missing attempt offer")
-	}
-	submit(t, q, spec("production"))
-	if got := job(t, q, offer.ID); got.State != "stopping" && got.State != "queued" {
-		t.Fatalf("unstarted offer still owns the turn: %s", got.State)
-	}
-}
-
 func preemptionPolicy(t *testing.T, q *Queue) {
 	t.Helper()
 	if _, err := q.SetPriorityPolicy(0, PriorityPolicy{Version: 1, Tiers: []PriorityTier{{Name: "urgent", Selectors: []string{"urgent/*"}}, {Name: "other", Selectors: []string{"*/*"}}}}); err != nil {

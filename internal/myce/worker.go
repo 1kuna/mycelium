@@ -269,11 +269,17 @@ func (p *process) cancelStarting() {
 	}
 }
 
-func (p *process) stop(now time.Time, grace time.Duration, kill bool) {
-	p.stopDirective(now, grace, kill, false)
+type processStop struct {
+	reason     MoveReason
+	grace      time.Duration
+	kill       bool
+	userCancel bool
+	save       bool
+	shutdown   bool
 }
-func (p *process) moveLocally(now time.Time, reason MoveReason, save bool) {
-	p.applyStop(now, p.localMoveGrace(), false, false, save, reason)
+
+func (p *process) stop(now time.Time, grace time.Duration, kill bool) {
+	p.applyStop(now, processStop{grace: grace, kill: kill})
 }
 
 func (p *process) localMoveGrace() time.Duration {
@@ -286,67 +292,8 @@ func (p *process) localMoveGrace() time.Duration {
 	return 0
 }
 
-func (p *process) applyStop(now time.Time, grace time.Duration, kill, userCancel, saveAndExit bool, reason MoveReason) {
-	if userCancel || reason == "" && !saveAndExit {
-		p.stopDirective(now, grace, kill, userCancel)
-		return
-	}
-	p.cancelStarting()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.deliverMoveLocked(now, grace, kill, saveAndExit, reason)
-}
-
-func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, save bool, reason MoveReason) {
-	if p.userCancel {
-		return
-	}
-	if p.stopAdmission != nil {
-		p.stopAdmission()
-	}
-	if reason != "" {
-		p.moveReason = reason
-	}
-	p.polite = p.polite || reason == moveUnavailable
-	p.stopGroup = p.ownerStop == ownerPressureStop || p.job.ID != "" && !p.job.Spec.Needs.cpuOnly()
-	save = save && p.job.Spec.localFiles() && (p.custodian == nil || p.custodian.snapshot().SaveAndExit)
-	p.moveSave = save
-	if save {
-		kill = false
-		if p.custodian == nil && !p.stopped {
-			measured, err := p.recordCheckpointStop()
-			if err != nil {
-				return // Retry before TERM so the final save cannot race publication.
-			}
-			grace = measured
-			if grace == 0 {
-				grace = measuredMoveGrace(&p.job)
-			}
-		}
-		// The first save has no measured cost yet. Let the checkpoint
-		// helper exit cooperatively; upload after exit is outside this grace.
-		if grace <= 0 || p.custodian != nil {
-			grace = checkpointExitGrace
-		} else {
-			// SaveSeconds measures local I/O. TERM still has to reach a safe
-			// boundary, and the preceding save's ack can arrive on a separate
-			// control turn. Allow one poll window before charging that I/O time.
-			grace = min(grace, math.MaxInt64-workerEventPollWindow) + workerEventPollWindow
-		}
-		if p.stopped {
-			return // The first delivery owns the grace, including an unmeasured save.
-		}
-	}
-	// A planned XPU move may ask the payload to save at its own safe point.
-	// We have no kernel-idle proof that could authorize a forced kill.
-	if p.xpu {
-		grace, kill = checkpointExitGrace, false
-	}
-	p.stopLocked(now, grace, kill)
-}
-
-func (p *process) stopService(now time.Time, grace time.Duration) {
-	if p.custodian != nil {
+func (p *process) applyStop(now time.Time, stop processStop) {
+	if stop.shutdown && p.custodian != nil {
 		return // The service owns the connection, not this detached execution.
 	}
 	p.cancelStarting()
@@ -355,23 +302,50 @@ func (p *process) stopService(now time.Time, grace time.Duration) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.shutdown = true
-	p.moveReason, p.moveSave = "", false
-	p.stopGroup = !p.job.Spec.Needs.cpuOnly() && !p.userCancel
-	p.stopLocked(now, grace, false)
+	p.deliverStopLocked(now, stop)
 }
-func (p *process) stopDirective(now time.Time, grace time.Duration, kill, userCancel bool) {
-	p.cancelStarting()
-	if p.stopAdmission != nil {
-		p.stopAdmission()
+
+func (p *process) deliverStopLocked(now time.Time, stop processStop) {
+	moving := stop.reason != "" || stop.save
+	if moving && p.userCancel && !stop.userCancel {
+		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.userCancel = p.userCancel || userCancel
-	p.moveReason, p.moveSave = "", false
-	p.stopGroup = p.job.ID != "" && !p.job.Spec.Needs.cpuOnly() && !p.userCancel
-	p.stopLocked(now, grace, kill)
+	p.userCancel = p.userCancel || stop.userCancel
+	p.shutdown = p.shutdown || stop.shutdown
+	if !moving || p.userCancel {
+		p.moveReason, p.moveSave = "", false
+	} else if stop.reason != "" {
+		p.moveReason = stop.reason
+	}
+	p.polite = p.polite || stop.reason == moveUnavailable
+	p.stopGroup = !p.userCancel && (p.ownerStop == ownerPressureStop || p.job.ID != "" && !p.job.Spec.Needs.cpuOnly())
+	save := stop.save && !p.userCancel && p.job.Spec.localFiles() &&
+		(p.custodian == nil || p.custodian.snapshot().SaveAndExit)
+	p.moveSave = save
+	if save {
+		stop.kill = false
+		if p.custodian == nil {
+			if p.stopped {
+				return // Preserve the first delivery's deadline.
+			}
+			measured, err := p.recordCheckpointStop()
+			if err != nil {
+				return // Retry before TERM so final publication cannot race it.
+			}
+			if measured == 0 {
+				measured = measuredMoveGrace(&p.job)
+			}
+			stop.grace = StopGrace
+			if measured > 0 {
+				// Save I/O starts at a safe boundary and may wait for the
+				// previous save's acknowledgement on another control turn.
+				stop.grace = min(measured, math.MaxInt64-workerEventPollWindow) + workerEventPollWindow
+			}
+		}
+	}
+	p.stopLocked(now, stop.grace, stop.kill)
 }
+
 func (p *process) enforceGrace(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -397,6 +371,11 @@ func (p *process) stopLocked(now time.Time, grace time.Duration, kill bool) {
 	if p.custodian != nil {
 		p.custodian.stopLocked(p, now, grace, kill)
 		return
+	}
+	// XPU has no kernel-idle proof. Ask it to exit at its own safe point
+	// even when an immediate stop or an expired grace reaches this path.
+	if p.xpu {
+		grace, kill = -1, false
 	}
 	if p.stopAdmission != nil {
 		p.stopAdmission()
@@ -521,7 +500,9 @@ func (p *process) recordSignalLocked(signal syscall.Signal) {
 		name = "KILL"
 	}
 	next := p.outcome
-	next.Signals = append(append([]deliveredSignal(nil), next.Signals...), deliveredSignal{Signal: name, At: at, Shutdown: p.shutdown, OwnerStop: p.ownerStop, BeforeExit: true})
+	next.Signals = append(append([]deliveredSignal(nil), next.Signals...), deliveredSignal{
+		Signal: name, At: at, Shutdown: p.shutdown, Move: p.moveReason != "" || p.moveSave, OwnerStop: p.ownerStop, BeforeExit: true,
+	})
 	if p.saveOutcome != nil && p.saveOutcome(next) == nil {
 		p.outcome = next
 	}

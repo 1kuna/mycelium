@@ -254,6 +254,9 @@ func TestMachineWorkerConcurrentDevicesCPUAndNeighborStop(t *testing.T) {
 	}
 	h.stop("xpu")
 	await(t, func() bool { return h.completed("xpu") && h.completed("cpu") })
+	if h.result("xpu").Forced {
+		t.Fatal("expired queue grace escalated the XPU attempt to KILL")
+	}
 	if !h.result("cpu").Success {
 		t.Fatal("CPU select-none helper failed")
 	}

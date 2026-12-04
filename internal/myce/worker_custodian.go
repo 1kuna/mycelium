@@ -812,10 +812,10 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 			if p != nil {
 				now := w.Clock.Now()
 				if c.StopAt != nil && p.recordPriorityStop(nil, c.PriorityStop) == nil {
-					p.applyStop(now, max(0, c.StopAt.Sub(now)), c.Kill, c.UserCancel, c.SaveAndExit, c.MoveReason)
+					p.applyStop(now, processStop{reason: c.MoveReason, grace: max(0, c.StopAt.Sub(now)), kill: c.Kill, userCancel: c.UserCancel, save: c.SaveAndExit})
 				}
 				if stop.Err() != nil {
-					p.stopService(now, StopGrace)
+					p.applyStop(now, processStop{grace: StopGrace, shutdown: true})
 				} else if c.StopAt == nil {
 					p.mu.Lock()
 					p.applyOwnerActionLocked(now, c.OwnerAction)

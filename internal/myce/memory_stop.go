@@ -116,7 +116,8 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 				FreeGB: free + pool.KeepGB, MemoryMeasured: pool.FreeGB != nil, Trigger: trigger,
 				OverageGB: max(0, *a.FootprintGB-a.ExpectedGB)}
 		}
-		q.stopForPoolPressure(j, stop)
+		stop.Cause, stop.Victim, stop.Policy = memoryPressureCause, j.ID, q.priorityMatch(j.Spec)
+		q.requestAttemptMove(j, attemptMoveRequest{reason: movePoolPressure, detail: memoryPressureCause, cause: memoryPressureCause, priority: &stop, forTier: "memory pool"})
 		if q.poolLastStop == nil {
 			q.poolLastStop = map[string]time.Time{}
 		}

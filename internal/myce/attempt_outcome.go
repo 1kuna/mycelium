@@ -18,6 +18,7 @@ type deliveredSignal struct {
 	Signal    string    `json:"signal"`
 	At        time.Time `json:"at"`
 	Shutdown  bool      `json:"shutdown,omitempty"`
+	Move      bool      `json:"move,omitempty"`
 	// Native observation and delivery share a lock, proving this ordering even
 	// when wall-clock timestamps tie. Older and daemon receipts use timestamps.
 	BeforeExit bool `json:"before_exit,omitempty"`
@@ -271,23 +272,23 @@ func classifyAttemptOutcome(result Result, facts attemptCause) Result {
 	if result.OutOfMemory || facts.Exit != nil && facts.Exit.Status != 0 {
 		result.Success = false
 	}
-	// A checkpoint handler can exit zero after TERM. Delivered priority/service
+	// A checkpoint handler can exit zero after TERM. Delivered moves and service
 	// stops interrupt that partial attempt; intent or a signal after observed exit
 	// cannot override an already completed payload.
-	shutdownDelivered := false
+	moveDelivered := false
 	ownerStop := ""
 	if facts.Exit != nil {
 		for _, signal := range facts.Signals {
 			if !signal.before(facts.Exit) {
 				continue
 			}
-			shutdownDelivered = shutdownDelivered || signal.Shutdown
+			moveDelivered = moveDelivered || signal.Shutdown || signal.Move
 			if signal.OwnerStop == ownerCheckpointStop || signal.OwnerStop == ownerPressureStop {
 				ownerStop = signal.OwnerStop
 			}
 		}
 	}
-	if (facts.PriorityStop != nil && facts.deliveredBeforeExit() || shutdownDelivered || ownerStop != "") && !result.OutOfMemory && !diskFailure {
+	if (facts.PriorityStop != nil && facts.deliveredBeforeExit() || moveDelivered || ownerStop != "") && !result.OutOfMemory && !diskFailure {
 		result.Success = false
 	}
 	if !result.Success && !result.OutOfMemory && !diskFailure {

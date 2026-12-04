@@ -433,6 +433,7 @@ type Copy struct {
 	StoppedAt  *time.Time       `json:"stopped_at,omitempty"`
 	ReleasedAt *time.Time       `json:"released_at,omitempty"`
 	// StoppedAt can also be set on release. These fields capture stop intent and save timing.
+	DeviceFault           *DeviceFaultLoss    `json:"device_fault,omitempty"`
 	MoveReason            MoveReason          `json:"move_reason,omitempty"`
 	CheckpointSaveSeconds float64             `json:"checkpoint_save_seconds,omitempty"`
 	StopRequestedAt       *time.Time          `json:"stop_requested_at,omitempty"`

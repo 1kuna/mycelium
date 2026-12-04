@@ -232,7 +232,9 @@ func (g *nativeGroup) recordSignalLocked(member *nativeMember, signal syscall.Si
 	if signal == syscall.SIGKILL {
 		name = "KILL"
 	}
-	record := deliveredSignal{Signal: name, At: at, Shutdown: g.p.shutdown, OwnerStop: g.p.ownerStop, BeforeExit: true}
+	record := deliveredSignal{
+		Signal: name, At: at, Shutdown: g.p.shutdown, Move: g.p.moveReason != "" || g.p.moveSave, OwnerStop: g.p.ownerStop, BeforeExit: true,
+	}
 	prior := g.p.outcome.Signals
 	g.p.outcome.Signals = append(append([]deliveredSignal(nil), prior...), record)
 	changed := map[*nativeMember][]deliveredSignal{}

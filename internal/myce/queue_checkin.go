@@ -305,20 +305,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if old != nil && old.Session != m.Session && c.Fresh {
 			for _, j := range q.liveJobs() {
 				if j.Machine == m.ID && j.Session == old.Session && (j.State == "running" || j.State == "stopping") {
-					q.touchJob(j.ID)
-					if cancelled(j) {
-						q.finishCancellation(j)
-						continue
-					}
-					if q.launchCapacityPending(j) {
-						q.requeueLaunchCapacity(j)
-						continue
-					}
-					if j.State == "running" {
-						j.Losses++
-						q.chargeLoss(j)
-					}
-					q.retry(j, "worker restarted after cleaning old processes")
+					q.finishAttemptMove(j, "worker restarted after cleaning old processes", moveWorkerReplaced, Result{}, false)
 				}
 			}
 		}
@@ -518,7 +505,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if m.Leaving {
 			for _, j := range q.liveJobs() {
 				if j.Machine == m.ID && j.Session == m.Session && j.Spec.Resumable {
-					q.requestMove(j, moveLeave, "machine leaving")
+					q.requestAttemptMove(j, attemptMoveRequest{reason: moveLeave, detail: "machine leaving"})
 				}
 			}
 		}
@@ -541,7 +528,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			for _, j := range q.liveJobs() {
 				if j.Machine == m.ID && j.Session == m.Session && j.State == "stopping" && !seen[attemptKey{j.ID, j.Attempt, j.Session}] {
 					if j.ReleaseConfirmed {
-						q.retry(j, j.Reason)
+						q.finishAttemptMove(j, j.Reason, moveReleased, Result{}, false)
 						continue
 					}
 					reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
@@ -566,7 +553,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 						q.settleRelease(Result{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session}, false)
 						q.finishCancellation(j)
 					} else {
-						q.retry(j, j.Reason)
+						q.finishAttemptMove(j, j.Reason, moveReleased, Result{}, false)
 					}
 					break
 				}
