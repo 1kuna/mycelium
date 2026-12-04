@@ -317,17 +317,3 @@ func (q *Queue) recentCheckpointAvailability() bool {
 	q.nasProbe.mu.Unlock()
 	return available
 }
-
-// removeCreatedProbeDir removes a directory a preflight created this run. Its
-// own fixed install probe file and rename marker (at either name, if a probe
-// was interrupted) are the only content it can hold, so they go first;
-// anything else keeps the directory and reports why (#1545).
-func removeCreatedProbeDir(dir string) error {
-	probe := storageProbePath(dir, ".myce-install-probe-", "install")
-	for _, path := range []string{probe, probe + ".rename", probe + ".renamed"} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return os.Remove(dir)
-}
