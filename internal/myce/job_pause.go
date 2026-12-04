@@ -94,19 +94,12 @@ func (q *Queue) changeJobPause(id string, request *PauseJobRequest, revision uin
 				q.maintainHostObligation(HostObligation{Result: resultIdentity(j)}, &deadline)
 			}
 		} else {
-			switch {
-			case j.PauseRevision != revision:
-				return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires the current revision"}
-			case recoverableFailedCheckpoint(j):
-				if q.jobOwnReleasePending(j) {
-					return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "resume requires the failed attempt to release its custody"}
-				}
+			if err := q.checkJobResume(j, revision); err != nil {
+				return err
+			}
+			if j.State == "failed" {
 				q.reopenFailedCheckpoint(j)
-			case !directJobPause(j):
-				return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires a direct pause or a recoverable failed checkpoint; parent-owned children resume with their parent"}
-			case j.Pause.NativeIsolation:
-				return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "native isolation waits for host recovery; the queue resumes the job automatically"}
-			default:
+			} else {
 				q.resumeJob(j)
 			}
 		}
@@ -118,6 +111,23 @@ func (q *Queue) changeJobPause(id string, request *PauseJobRequest, revision uin
 
 	return out, err
 }
+
+func (q *Queue) checkJobResume(j *Job, revision uint64) error {
+	switch {
+	case j.PauseRevision != revision:
+		return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires the current revision"}
+	case recoverableFailedCheckpoint(j):
+		if q.jobOwnReleasePending(j) {
+			return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "resume requires the failed attempt to release its custody"}
+		}
+	case !directJobPause(j):
+		return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires a direct pause or a recoverable failed checkpoint; parent-owned children resume with their parent"}
+	case j.Pause.NativeIsolation:
+		return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "native isolation waits for host recovery; the queue resumes the job automatically"}
+	}
+	return nil
+}
+
 func (q *Queue) pauseJob(j *Job, pause JobPause) {
 	q.touchJob(j.ID)
 	// Detach caller timestamps before retaining them in mutable state.

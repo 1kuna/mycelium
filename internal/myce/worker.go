@@ -993,7 +993,13 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			}
 		}
 	}()
-	args := []string{"-c", `read gate || exit 125; trap 'wait "$child"; exit $?' TERM; "$@" < /dev/null 5>&- & child=$!; printf '%s\n' "$child" >&5; exec 5>&-; exec 3>&-; wait "$child"; exit $?`, "myce-supervisor-" + identity, command}
+	script := "read gate || exit 125\n"
+	if w.ServiceConfig == nil {
+		// Foreground workers have no service restart to recover an orphan.
+		script += watchSupervisorOwner
+	}
+	script += `trap 'wait "$child"; exit $?' TERM; "$@" < /dev/null 5>&- & child=$!; printf '%s\n' "$child" >&5; exec 5>&-; exec 3>&-; wait "$child"; exit $?`
+	args := []string{"-c", script, "myce-supervisor-" + identity, command}
 	args = append(args, j.Spec.Run.Command[1:]...)
 	var readyReader, readyWriter, approvalReader, approvalWriter *os.File
 	if j.Spec.StartBy != nil {
@@ -1162,7 +1168,11 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		return nil, err
 	}
 	defer gateReader.Close()
-	defer gateWriter.Close()
+	defer func() {
+		if !started {
+			gateWriter.Close()
+		}
+	}()
 	cmd.Stdin = gateReader
 	cmd.Stdout = output
 	cmd.Stderr = output
@@ -1401,6 +1411,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	finishMemory := w.observeAttemptMemory(memoryAttempt, j, func() []int { return []int{cmd.Process.Pid} }, p)
 	finishDisk := w.watchPayloadDisk(p, s.dir)
 	go func() {
+		defer gateWriter.Close()
 		if extensionRelease != nil {
 			defer extensionRelease()
 		}

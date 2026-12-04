@@ -20,6 +20,21 @@ type commandScope struct {
 	beforeStart func(int) error // Runs with the supervisor still behind its gate.
 }
 
+// Keep the start pipe open for the command's lifetime. When the execution
+// owner dies, EOF stops the group. Only the watcher keeps reading the pipe,
+// and it gives up output and exec-gate descriptors before blocking.
+const watchSupervisorOwner = `
+exec 6<&0
+(
+    trap '' TERM
+    while read -r line <&6; do :; done
+    kill -KILL 0
+) </dev/null >/dev/null 2>&1 3>&- 4<&- 5>&- &
+owner_watch=$!
+exec 6<&-
+trap 'kill -KILL "$owner_watch" 2>/dev/null; wait "$owner_watch" 2>/dev/null' EXIT
+`
+
 // The ordinary build/extension command supervisor persists custody before
 // releasing its payload gate. Cancellation and recovery retain exact process-group ownership.
 func runRecordedCommand(ctx context.Context, argv []string, dir string, env []string, out io.Writer, scope commandScope, record string) error {
@@ -37,7 +52,7 @@ func runRecordedCommand(ctx context.Context, argv []string, dir string, env []st
 	if e := saveWorkerJSON(scope.StateDir, record, state); e != nil {
 		return e
 	}
-	args := []string{"-c", `read gate || exit 125; "$@" < /dev/null & child=$!; wait "$child"; exit $?`, "myce-supervisor-" + identity}
+	args := []string{"-c", "read gate || exit 125\n" + watchSupervisorOwner + `"$@" < /dev/null & child=$!; wait "$child"; exit $?`, "myce-supervisor-" + identity}
 	args = append(args, environmentCommand(argv, env)...)
 	cmd := exec.CommandContext(ctx, "sh", args...)
 	cmd.Dir = dir
