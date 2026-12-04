@@ -77,6 +77,40 @@ func digestSend(t *testing.T, u Uploads, ref Ref, data []byte, from, to, chunk i
 	}
 }
 
+// A valid record is newer than the upload. Establish that ordering for tests
+// of the fast path even on filesystems that report the same ctime for both writes.
+func orderDigestRecord(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	written, known := changeTime(data)
+	if !known {
+		t.Fatal("upload ctime is unavailable")
+	}
+	record := path + digestSuffix
+	deadline := time.Now().Add(time.Second)
+	for {
+		st, err := os.Stat(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stamp, ok := changeTime(st)
+		if ok && written.Before(stamp) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("digest record ctime did not advance")
+		}
+		now := time.Now()
+		if err := os.Chtimes(record, now, now); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // The record vouches only for bytes its writers saw. Wrong bytes, a rewrite of
 // recorded bytes by a former writer, or a damaged record all fall back to
 // reading the file, which refuses what does not match.
@@ -91,8 +125,11 @@ func TestUploadDigestRefusesWhatItDidNotSee(t *testing.T) {
 				sent[len(sent)-1] ^= 1
 			}
 			digestCreate(t, u, ref)
-			digestSend(t, u, ref, sent, 0, 2*chunk, chunk)
 			path := u.Store.uploadPath(ref.SHA256)
+			digestSend(t, u, ref, sent, 0, chunk, chunk)
+			orderDigestRecord(t, path)
+			digestSend(t, u, ref, sent, chunk, 2*chunk, chunk)
+			orderDigestRecord(t, path)
 			switch mode {
 			case "rewritten wrong", "rewritten same":
 				// A former coordinator's late write lands behind the record.
@@ -140,8 +177,8 @@ func TestUploadDigestRefusesWhatItDidNotSee(t *testing.T) {
 }
 
 // The record lives beside the upload, so a successor mounting the store at
-// another path continues without reading it back. A writer that died after
-// its bytes landed but before its record costs one read of the prefix.
+// another path continues without reading it back. If continuity was lost,
+// verify the content once at placement without rereading unfinished uploads.
 func TestUploadDigestSurvivesHandover(t *testing.T) {
 	const chunk = 64 << 10
 	for _, mode := range []string{"record current", "writer died before its record", "no record"} {
@@ -151,8 +188,11 @@ func TestUploadDigestSurvivesHandover(t *testing.T) {
 			data, ref := digestContent(4 * chunk)
 			sent := 2 * chunk
 			digestCreate(t, u, ref)
-			digestSend(t, u, ref, data, 0, sent, chunk)
 			path := u.Store.uploadPath(ref.SHA256)
+			digestSend(t, u, ref, data, 0, chunk, chunk)
+			orderDigestRecord(t, path)
+			digestSend(t, u, ref, data, chunk, sent, chunk)
+			orderDigestRecord(t, path)
 			switch mode {
 			case "writer died before its record":
 				f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
@@ -182,11 +222,14 @@ func TestUploadDigestSurvivesHandover(t *testing.T) {
 			if w.Code != http.StatusNoContent {
 				t.Fatal(w.Code, w.Body.String())
 			}
-			if (mode == "record current") != (reads == 0) {
+			if reads != 0 {
 				t.Fatalf("successor read the upload back %d times", reads)
 			}
+			if mode == "record current" {
+				orderDigestRecord(t, successor.Store.uploadPath(ref.SHA256))
+			}
 			w, reads = digestPatch(successor, ref, int64(len(data)-chunk), data[len(data)-chunk:])
-			if w.Code != http.StatusNoContent || reads != 0 {
+			if w.Code != http.StatusNoContent || (mode == "record current") != (reads == 0) {
 				t.Fatalf("final PATCH after handover: %d after %d reads", w.Code, reads)
 			}
 			if err := successor.Store.Has(ref); err != nil {
