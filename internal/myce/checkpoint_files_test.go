@@ -118,6 +118,57 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 	}
 }
 
+func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   int64
+		refused bool
+	}{
+		{name: "waiting for durable delivery", limit: 128 << 20},
+		{name: "file store refused the upload", limit: 1 << 20, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, _ := fixture(t)
+			if err := q.ConfigureFileStore(t.TempDir(), tc.limit, false); err != nil {
+				t.Fatal(err)
+			}
+			j, spool := fileGenerationAssignment(t, q)
+			w := localWorker(t, q, j)
+			writeFileGeneration(t, j, 1)
+			_, err := w.publishRunningFileCheckpoint(t.Context(), j, spool)
+			if tc.refused {
+				var api *HTTPError
+				if !errors.As(err, &api) || api.Code != "file_store_capacity" {
+					t.Fatalf("expected a real capacity refusal, got %v", err)
+				}
+			} else if !errors.Is(err, errCheckpointMirrorPending) {
+				t.Fatalf("expected a pending checkpoint publication, got %v", err)
+			}
+			m := w.Machine
+			diagnostic := filePublicationDiagnostic(err, "checkpoint transfer pending")
+			// Reports from concurrent attempts can arrive in either order.
+			m.FileTransferError = preferTransferError("another publication pending", diagnostic)
+			if reversed := preferTransferError(diagnostic, "another publication pending"); m.FileTransferError != reversed {
+				t.Fatalf("transfer status depends on attempt order: %q vs %q", m.FileTransferError, reversed)
+			}
+			check(t, q, m, &j)
+			if err := q.Tick(); err != nil {
+				t.Fatal(err)
+			}
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			want := 0
+			if tc.refused {
+				want = 1
+				if events := alertsOf(q, "staging_cache_refused"); len(events) != 1 || events[0].Reason != "worker_transfer_refused" {
+					t.Fatalf("expected worker_transfer_refused, got %+v", events)
+				}
+			}
+			requireIncident(t, q, "staging_cache_refused", "cache/"+m.ID, want, tc.refused)
+		})
+	}
+}
+
 func (w Worker) publishFileCheckpoint(j Job, parent string) (int64, error) {
 	return w.publishFileCheckpointContext(context.Background(), j, parent)
 }

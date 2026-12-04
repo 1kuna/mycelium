@@ -209,6 +209,10 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 		})
 		limit = max(time.Nanosecond, time.Duration(hi*float64(time.Second)))
 	}
+	// Completing within one control interval costs less than one opportunity
+	// for the worker to act on the result. The learned band still describes
+	// probe cost for retry spacing and larger changes in latency.
+	slowLimit := max(limit, p.timing.controlPeriod()).Seconds()
 	completed := false
 	var r hostMountResult
 	if p.pending != nil {
@@ -237,7 +241,7 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 	}
 	result := p.last
 	result.Root = p.root
-	result.SlowThresholdSeconds = limit.Seconds()
+	result.SlowThresholdSeconds = slowLimit
 	result.StallAllowanceSeconds = checkpointAvailabilityStallBudget.Seconds()
 	if p.pending != nil {
 		result.PendingSeconds = max(0, now.Sub(p.started).Seconds())
@@ -261,14 +265,14 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 			result.Reason = mountProbePending
 			return p.confirm(result, false)
 		}
-		if len(base) < hostHealthWarmup || result.PendingSeconds <= limit.Seconds() {
+		if len(base) < hostHealthWarmup || result.PendingSeconds <= slowLimit {
 			result.Reason = p.reason
 			return result
 		}
 		result.Reason = "mount_probe_slow"
 		return p.confirm(result, false)
 	}
-	if completed && len(base) >= hostHealthWarmup && result.LatencySeconds > limit.Seconds() && result.Reason == "" {
+	if completed && len(base) >= hostHealthWarmup && result.LatencySeconds > slowLimit && result.Reason == "" {
 		result.Reason = "mount_probe_slow"
 	}
 	if !completed && result.LatencySeconds == 0 && result.Reason == "" {

@@ -3,9 +3,35 @@ package myce
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
+
+	"mycelium/internal/jobfiles"
 )
+
+const fileTransferRefusedReason = "file transfer refused"
+
+// A publication wait retains custody. Only a concrete rejection or failed
+// storage/integrity check is evidence for the worker transfer alert.
+func filePublicationDiagnostic(err error, pending string) string {
+	if errors.Is(err, jobfiles.ErrIntegrity) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOSPC) {
+		return fileTransferRefusedReason
+	}
+	var response *HTTPError
+	if errors.As(err, &response) {
+		switch response.Code {
+		case "file_store_unavailable", "file_blob_unavailable", "checkpoint_mirror_unavailable":
+			return fileTransferRefusedReason
+		}
+		if response.Status == http.StatusInsufficientStorage ||
+			response.Status >= 400 && response.Status < 500 && !stale(err) && !retryTransient(err) {
+			return fileTransferRefusedReason
+		}
+	}
+	return pending
+}
 
 func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	w.fileCheckpoints = s.state.Job != nil && s.state.Job.FileTransport && !s.state.Job.Spec.localFirst()

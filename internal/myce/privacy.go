@@ -92,7 +92,7 @@ func publicStatusValue(s Snapshot) Snapshot {
 		for i := range m.Devices {
 			m.Devices[i].Reason = deviceReasonDiagnostic(m.Devices[i].Reason)
 		}
-		if m.FileTransferError != inputTransferRecoveringReason {
+		if m.FileTransferError != inputTransferRecoveringReason && m.FileTransferError != fileTransferRefusedReason {
 			m.FileTransferError = diagnostic(m.FileTransferError, "file transfer pending; only published progress is available elsewhere")
 		}
 		m.FaultMonitorError = diagnostic(m.FaultMonitorError, "kernel log not readable")

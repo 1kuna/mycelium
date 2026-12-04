@@ -17,15 +17,17 @@ var errInputTransferUnreachable = errors.New("input storage unreachable")
 type inputTransferRecoveryKey struct{}
 
 func preferTransferError(current, next string) string {
-	// Actor maps have no iteration order. A pending read must never replace
-	// another attempt's real refusal; choose real errors deterministically.
+	// Actor maps have no iteration order. A refusal outranks any pending
+	// work, then prefer publication status over input recovery.
 	switch {
-	case next == "" || next == inputTransferRecoveringReason && current != "":
+	case next == "" || current == fileTransferRefusedReason:
 		return current
-	case current == "" || current == inputTransferRecoveringReason || next < current:
+	case next == fileTransferRefusedReason || current == "" || current == inputTransferRecoveringReason:
 		return next
-	default:
+	case next == inputTransferRecoveringReason:
 		return current
+	default:
+		return min(current, next)
 	}
 }
 

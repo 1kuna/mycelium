@@ -560,8 +560,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			w.Client.publication = a.publication
 		}
 		if a.job.Spec.ephemeral() && canRelease && !s.extensionFiles.inFlight() {
+			s.fileError = ""
 			done, err := w.finishEphemeralAttempt(ioCtx, s, connected)
-			if err != nil {
+			if err != nil && s.fileError == "" {
 				s.fileError = "ephemeral data cleanup or result transfer pending"
 			}
 			if done {
@@ -642,7 +643,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							s.state.Result = &finished
 							err = s.save()
 						} else {
-							s.fileError = "file publication pending; local results retained"
+							s.fileError = filePublicationDiagnostic(e, "file publication pending; local results retained")
 							if !move && !finalFileGeneration && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
 								s.state.Result = &finished
 								if saveErr := s.save(); saveErr != nil {
@@ -664,10 +665,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					if e == nil {
 						s.fileGeneration, s.fileError = max(s.fileGeneration, published), ""
 					} else {
-						s.fileError = "checkpoint transfer pending; only published progress can resume elsewhere"
-						if activeJob.Spec.localFirst() && !errors.Is(e, errCheckpointIOPending) {
-							s.fileError += ": " + e.Error()
-						}
+						s.fileError = filePublicationDiagnostic(e, "checkpoint transfer pending; only published progress can resume elsewhere")
 					}
 				}
 			}
