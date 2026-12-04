@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -95,13 +96,22 @@ func TestSweepReclaimsWhatPlacementRequires(t *testing.T) {
 // does, instead of "can't run anywhere" (#2655).
 func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	q, clock := fixture(t)
-	parent := &Job{ID: "stage", State: "queued", Spec: demandStage(), Queued: clock.Now(), WaitingSince: clock.Now(), FanOut: &FanOutProgress{}}
+	e := fakeExtension(t)
+	e.Variants = []ExtensionVariant{{
+		Target:    ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"},
+		Needs:     ResourceNeeds{Platform: Platform{Required: []string{"fake"}}, MemoryGB: e.MemoryGB, HostMemoryGB: e.HostMemoryGB},
+		Execution: ExecutionSpec{Main: ExecutionMember{Command: e.Run}},
+		Check:     e.Check,
+		Baselines: e.Baselines,
+	}}
+	m := placementMachine("worker", "unified", 16, 16, e)
+	s := Spec{Name: "stage", Project: "test", Priority: "experiment", Kind: "sample", Needs: e.Variants[0].Needs, Disk: &DiskNeeds{MinScratchBytes: demandJobNeed}}
+	parent := &Job{ID: "stage", State: "queued", Spec: s, Extensions: []Extension{e}, Queued: clock.Now(), WaitingSince: clock.Now(), FanOut: &FanOutProgress{}}
 	parent.Spec.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "a"}, {Key: "b"}}}
 	parent.Completion = &CompletionState{WebhookTarget: "orch"}
 	if err := q.update(func() error { q.putJob(parent.ID, parent); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	m := machine("worker", "xpu")
 	m.DiskVolumes = []DiskVolume{demandVolume(shortVolumeFree(), clock.Now())}
 	if got := check(t, q, m, nil).Job; got != nil {
 		t.Fatalf("placement admitted a piece short of the payload floor: %s", got.ID)
@@ -117,11 +127,9 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	var status struct {
-		DiagnosticCode string `json:"diagnostic_code"`
-		Hold           *struct {
-			Kind   string `json:"kind"`
-			Detail string `json:"detail"`
-		} `json:"hold"`
+		DiagnosticCode     string               `json:"diagnostic_code"`
+		Hold               *Hold                `json:"hold"`
+		VariantEligibility []VariantEligibility `json:"variant_eligibility"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
 		t.Fatal(err)
@@ -130,13 +138,21 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	if status.DiagnosticCode != "disk_headroom" || status.Hold == nil {
 		t.Fatalf("fan-out parent status = %+v, want disk_headroom", status)
 	}
+	if len(status.VariantEligibility) != 1 || !status.VariantEligibility[0].Qualified || status.VariantEligibility[0].Eligible {
+		t.Fatalf("variant eligibility = %+v, want one qualified variant held for disk", status.VariantEligibility)
+	}
+	variantReason := strings.Join(status.VariantEligibility[0].Reasons, " ")
 	for _, want := range []string{
+		"disk_headroom",
 		"free=" + strconv.FormatUint(shortVolumeFree(), 10),
 		"floor=" + strconv.FormatUint(floor, 10),
 		"need=" + strconv.FormatUint(demandJobNeed, 10),
 	} {
 		if !strings.Contains(status.Hold.Detail, want) {
 			t.Errorf("hold detail %q lacks %s", status.Hold.Detail, want)
+		}
+		if !strings.Contains(variantReason, want) {
+			t.Errorf("variant reason %q lacks %s", variantReason, want)
 		}
 	}
 	if demand := q.pendingDiskDemand(q.s.Machines[m.ID]); len(demand) != 1 || demand[0].Bytes != demandJobNeed {
@@ -145,7 +161,7 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 
 	// Naming the hold changes no placement: a host with room still takes the
 	// next piece, as before #2655.
-	roomy := machine("roomy", "xpu")
+	roomy := placementMachine("roomy", "unified", 16, 16, e)
 	roomy.DiskVolumes = []DiskVolume{demandVolume(4*demandJobNeed+cacheFreeFloor(demandVolumeTotal), clock.Now())}
 	child := check(t, q, roomy, nil).Job
 	if child == nil || child.Batch == nil || child.Batch.Parent != parent.ID {

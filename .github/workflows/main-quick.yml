@@ -31,6 +31,15 @@ jobs:
           GOTOOLCHAIN: local
           GOWORK: "off"
         run: |
+          build_cache=$(go env GOCACHE)
+          finish() {
+            status=$? cache_status=0
+            python3 scripts/trim-go-cache.py "$build_cache" || cache_status=$?
+            if [[ $status == 0 ]]; then status=$cache_status; fi
+            exit "$status"
+          }
+          trap finish EXIT
+          python3 scripts/trim-go-cache.py "$build_cache"
           go build ./...
           go vet ./...
           # Keep the two disk-sync-heavy scenario packages from contending on the runner.

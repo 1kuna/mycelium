@@ -31,6 +31,10 @@ Regenerate the scenario coverage list with
 suite and the adjacent-release check, in up to four parallel groups within one
 hour. Run it once per release batch.
 
+Gates measure the shared Go build cache before and after each run and trim it
+to 15 GiB. The trim preserves recently used entries for concurrent Go commands
+and reports a gate failure if the protected entries prevent reaching the cap.
+
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
 placement with ordinary commands. Give any ignored evidence folder containing
 Go files its own `go.mod` (or a name starting with `.` or `_`) so `./...`
@@ -43,8 +47,9 @@ pinned predecessor ([MY-42](DECISIONS.md#my-42)): real loopback queue and
 worker processes in both directions, retained history, keyed attempt identity,
 config readability and a worker kept running across queue restarts. Advance
 `PREVIOUS`, `OLD_VERSION` and `VERSION` together each release; `--previous SHA
---old-version VERSION` adds another predecessor. `upgrade-compat.py
-file-holdings` checks the file store's first collection after upgrade.
+--old-version VERSION` selects another predecessor. The source and fixture
+binaries live in the run's scratch directory. Go compilation uses the shared
+build cache.
 
 ### Queue scenarios and release replay
 

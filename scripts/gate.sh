@@ -11,7 +11,6 @@ memory_cgroup=()
 case "$mode" in
   release)
     shift
-    exec python3 "$(dirname "$0")/gate-release-perf.py" "$@"
     ;;
   quick)
     if [[ ${2:-} == --selection ]]; then
@@ -37,15 +36,29 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/myce-gate.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export GOTOOLCHAIN=local GOTELEMETRY=off GOENV=off GOWORK=off
 shared_build=$(go env GOCACHE)
-shared_modules=$(go env GOMODCACHE)
 # Parallel worktrees grew the shared build cache by ~55 GB in three hours
 # (2026-11-25), and fleet gate jobs left 50.9 GB in a worker's home cache
-# (#2655). Trim it before and after every run, failed or interrupted ones
-# too; the next start trims what a killed run left. Trimming never changes
-# the gate result.
-trim_build_cache() { python3 "$repo/scripts/trim-go-cache.py" "$shared_build" || true; }
+# (#2655). Trim before and after every run. The next start also trims what a
+# killed run left.
+trim_build_cache() { python3 "$repo/scripts/trim-go-cache.py" "$shared_build"; }
+finish() {
+  local result=$? cache_result=0
+  trim_build_cache || cache_result=$?
+  rm -rf -- "$scratch"
+  if [[ $cache_result != 0 && -n ${GATE_FAILURE_REPORT:-} ]]; then
+    printf 'go cache: exit %s\n' "$cache_result" >> "$GATE_FAILURE_REPORT"
+  fi
+  if [[ $result == 0 ]]; then result=$cache_result; fi
+  printf 'gate %s: exit=%s\n' "$mode" "$result"
+  exit "$result"
+}
+trap finish EXIT
 trim_build_cache
-trap 'trim_build_cache; rm -rf -- "$scratch"' EXIT
+if [[ $mode == release ]]; then
+  python3 scripts/gate-release-perf.py "$@"
+  exit
+fi
+shared_modules=$(go env GOMODCACHE)
 python_client=python3.11
 if ! command -v "$python_client" >/dev/null; then
   python_client=$(uv python find --offline --no-python-downloads 3.11 2>/dev/null) || python_client=python3.11
@@ -143,7 +156,6 @@ if [[ $mode == full ]]; then
   done < <(find scripts -name go.mod -mindepth 2 | sort)
   step python-client python_tests discover -s clients/python/tests
   step upgrade-compat-regressions python3 scripts/test-upgrade-compat.py
-  step upgrade-compat-prepare python3 scripts/upgrade-compat.py prepare
   step upgrade-compat python3 scripts/upgrade-compat.py run
 else
   while IFS=$'\t' read -r package pattern || [[ -n $package ]]; do
@@ -162,5 +174,4 @@ else
     esac
   done < "$selection"
 fi
-printf 'gate %s: exit=%s\n' "$mode" "$status"
 exit "$status"

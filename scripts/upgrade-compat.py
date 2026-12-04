@@ -52,34 +52,24 @@ def command(args, *, cwd=REPO, timeout=180, env=None):
     return output.strip()
 
 
-def cache_root():
-    path = Path(command(["go", "env", "GOCACHE"])) / "myce-upgrade-compat"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def archive(revision, offline=False):
-    cached = cache_root() / f"source-{revision}.tar"
-    if cached.exists():
-        return cached
-    # The normal checkout contains the predecessor. Fleet source archives don't;
-    # profile preparation fetches this exact public commit BEFORE the offline gate.
-    with tempfile.TemporaryDirectory(prefix="upgrade-fetch-", dir=cache_root()) as tmp:
+def extract_revision(revision, destination):
+    # Fleet source archives have no Git database. Only the pinned public
+    # predecessor can be fetched. An explicit candidate must be local.
+    with tempfile.TemporaryDirectory(prefix="upgrade-fetch-", dir=destination.parent) as tmp:
         repo = REPO
         found = subprocess.run(["git", "cat-file", "-e", revision + "^{commit}"],
                                cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
         if not found:
-            if offline:
-                raise RuntimeError("previous source unavailable offline; run scripts/upgrade-compat.py prepare first")
+            if revision != PREVIOUS:
+                raise RuntimeError("candidate revision unavailable in the local checkout")
             repo = Path(tmp)
             command(["git", "init", "--bare"], cwd=repo)
             command(["git", "fetch", "--depth=1", "https://github.com/1kuna/mycelium.git", revision], cwd=repo)
         if command(["git", "rev-parse", revision + "^{commit}"], cwd=repo) != revision:
             raise RuntimeError("previous release source identity mismatch")
-        destination = Path(tmp) / "source.tar"
-        command(["git", "archive", "--format=tar", "-o", str(destination), revision], cwd=repo)
-        os.replace(destination, cached)
-    return cached
+        source = Path(tmp) / "source.tar"
+        command(["git", "archive", "--format=tar", "-o", str(source), revision], cwd=repo)
+        extract(source, destination)
 
 
 def extract(source, destination):
@@ -95,51 +85,19 @@ def extract(source, destination):
             tar.extract(member, destination)
 
 
-def prepare():
-    for revision in (PREVIOUS,):
-        source = archive(revision)
-        with tempfile.TemporaryDirectory(prefix="upgrade-modules-", dir=cache_root()) as tmp:
-            extract(source, tmp)
-            command(["go", "mod", "download"], cwd=tmp)
-        print(f"upgrade-compat: baseline source {revision[:12]} prepared", flush=True)
-
-
-def binaries(source, identity, version, scratch, fixture=FIXTURE, build_cli=True):
-    toolchain = command(["go", "version"])
-    digest = hashlib.sha256((identity + version + toolchain).encode() + fixture.read_bytes()).hexdigest()
-    cached = cache_root() / digest
-    helper, cli = cached / "fixture.test", cached / "myce"
-    if helper.exists() and (cli.exists() or not build_cli):
-        return helper, cli
+def binaries(tree, identity, version):
     print(f"upgrade-compat: building source {identity[:12]}", flush=True)
-    # Build in scratch and publish only completed executables. Go's own cache
-    # shares compilation across gate runs; a failed build never poisons this key.
-    tree = scratch / ("build-" + digest[:12])
-    if isinstance(source, Path) and source.is_file():
-        extract(source, tree)
-    else:
-        tree.mkdir()
-        for name in SOURCE:
-            src = Path(source) / name
-            if not src.exists():
-                continue
-            if src.is_dir():
-                shutil.copytree(src, tree / name)
-            else:
-                shutil.copy2(src, tree / name)
+    # Go's cache shares compilation across runs. The source and executables
+    # belong to this run and leave with its scratch directory.
+    helper, cli = tree.parent / f"{tree.name}.test", tree.parent / f"{tree.name}-myce"
     for path in (tree / "internal/myce").glob("*_test.go"):
         if path.name != FIXTURE_SUPPORT:
             path.unlink()
-    shutil.copy2(fixture, tree / "internal/myce/upgrade_compat_test.go")
+    shutil.copy2(FIXTURE, tree / "internal/myce/upgrade_compat_test.go")
     flags = f"-X mycelium/internal/myce.BuildVersion={version} -X mycelium/internal/myce.BuildCommit={identity}"
     command(["go", "test", "-c", "-race", "-vet=off", "-ldflags", flags,
-             "-o", str(tree / "fixture.test"), "./internal/myce"], cwd=tree)
-    if build_cli:
-        command(["go", "build", "-ldflags", flags, "-o", str(tree / "myce"), "./cmd/myce"], cwd=tree)
-    cached.mkdir(exist_ok=True)
-    os.replace(tree / "fixture.test", helper)
-    if build_cli:
-        os.replace(tree / "myce", cli)
+             "-o", str(helper), "./internal/myce"], cwd=tree)
+    command(["go", "build", "-ldflags", flags, "-o", str(cli), "./cmd/myce"], cwd=tree)
     shutil.rmtree(tree)
     return helper, cli
 
@@ -286,12 +244,22 @@ def run(args):
     scratch_parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="upgrade-compat-", dir=scratch_parent) as tmp:
         scratch = Path(tmp)
-        previous = binaries(archive(PREVIOUS, offline=True), PREVIOUS, OLD_VERSION, scratch)
-        source = REPO
+        baseline = scratch / "previous"
+        extract_revision(PREVIOUS, baseline)
+        command(["go", "mod", "download"], cwd=baseline)
+        previous = binaries(baseline, PREVIOUS, OLD_VERSION)
+        source = scratch / "candidate"
         if args.candidate:
-            source = scratch / "candidate"
-            extract(archive(command(["git", "rev-parse", args.candidate]), offline=True), source)
-        candidate = binaries(source, candidate_identity(source), VERSION, scratch)
+            extract_revision(command(["git", "rev-parse", args.candidate + "^{commit}"]), source)
+        else:
+            source.mkdir()
+            for name in SOURCE:
+                src = REPO / name
+                if src.is_dir():
+                    shutil.copytree(src, source / name)
+                else:
+                    shutil.copy2(src, source / name)
+        candidate = binaries(source, candidate_identity(source), VERSION)
         tools = scratch / "tools"
         tools.mkdir()
         # 2,400 executable names repeated through 40 prepared environments, like
@@ -742,7 +710,7 @@ def install_signal_handlers():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "run"])
+    parser.add_argument("action", choices=["run"])
     parser.add_argument("--candidate", help="Git revision for incident reproduction; default actual checkout bytes")
     parser.add_argument("--case", help="run only cases whose names contain this text")
     parser.add_argument("--previous", help="exact adjacent predecessor commit (requires --old-version)")
@@ -755,10 +723,7 @@ if __name__ == "__main__":
     install_signal_handlers()
     signal.alarm(600)
     try:
-        if args.action == "prepare":
-            prepare()
-        else:
-            run(args)
+        run(args)
     except (Exception, KeyboardInterrupt, SuiteDeadline, SuiteTerminated) as error:
         print(f"upgrade-compat: {error}", file=sys.stderr)
         sys.exit(1)
