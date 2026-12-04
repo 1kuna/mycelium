@@ -62,7 +62,6 @@ SUPPLEMENTAL_CONSUMERS = {
 
 # Each production incident's fix selects the test that reproduces it.
 INCIDENT_TESTS = {
-    'host_memory_test.go': ('models.go',),  # #2582
     'worker_custodian_linux_test.go': ('worker_custodian.go', 'worker_custodian_recovery.go', 'worker_recovery.go'),  # #2583
     'measured_ram_test.go': ('engine.go', 'measured_ram.go', 'memory_pools.go', 'memory_stop.go', 'start_deadline.go'),  # #2584
     'startup_device_oom_test.go': ('attempt_outcome.go', 'attempt_resource.go', 'diagnostics.go', 'execution_findings.go',
@@ -78,13 +77,14 @@ INCIDENT_TESTS = {
     'checkpoint_restart_test.go': (
         'attempt_outcome.go', 'checkpoint_files.go', 'checkpoint_launch.go', 'checkpoint_migration.go',
         'checkpoint_ownership.go', 'checkpoint_recovery.go', 'checkpoint_transfer.go', 'diagnostics.go',
-        'file_checkpoint.go', 'file_release.go', 'file_retention.go', 'history_retention.go',
+        'file_checkpoint.go', 'file_retention.go', 'history_retention.go',
         'job_pause.go', 'jobfiles_worker.go', 'queue.go', 'worker.go'),  # #2635
     'checkpoint_stop_dev_test.go': ('queue.go',),  # #2637
     'checkpoint_direct_test.go': ('checkpoint_direct.go', 'checkpoint_migration.go', 'checkpoint_progress.go',
                                   'checkpoint_local.go', 'checkpoint_files.go', 'jobfiles_adapter.go',
                                   'jobfiles_worker.go', 'queue.go', 'worker.go', 'worker_attempts.go',
                                   'worker_recovery.go'),  # #2636
+    'checkpoint_files_test.go': ('jobfiles_adapter.go', 'internal/jobfiles/checkpoint.go'),  # #2696
 }
 # Real workers move, refuse, restart and end attempts in these scenarios
 # (plan item 7b); the worker's launch and stop sources select them.
@@ -92,10 +92,11 @@ INCIDENT_TESTS['worker_move_scenario_test.go'] = (
     'attempt_move.go', 'availability.go', 'events.go', 'owner_freeze.go', 'process_tree.go',
     'worker.go', 'worker_attempts.go', 'worker_custodian.go', 'worker_recovery.go',
     'worker_restart.go', 'worker_sleep.go')
+INCIDENT_CONSUMERS = {}
 for _consumer, _sources in INCIDENT_TESTS.items():
     for _source in _sources:
-        _key = f'internal/myce/{_source}'
-        SUPPLEMENTAL_CONSUMERS[_key] = SUPPLEMENTAL_CONSUMERS.get(_key, ()) + (_consumer,)
+        _key = _source if '/' in _source else f'internal/myce/{_source}'
+        INCIDENT_CONSUMERS.setdefault(_key, []).append(_consumer)
 
 
 # Core functions that TestScenario executes, from its coverage profile. A core
@@ -243,10 +244,19 @@ def select(base):
     changed = sorted(set((git('diff', '--name-only', base) +
                           git('ls-files', '--others', '--exclude-standard')).splitlines()))
     packages = {}
+    core_directory = pathlib.Path('internal/myce')
     for name in changed:
         if not name.endswith('.go'):
             continue
         path = pathlib.Path(name)
+        # Incident tests must survive the package-specific selection branches.
+        incident_tests = set()
+        for consumer in INCIDENT_CONSUMERS.get(name, ()):
+            test_file = core_directory / consumer
+            if test_file.exists():
+                incident_tests.update(re.findall(r'^func (Test\w+)\(', test_file.read_text(), re.M))
+        if incident_tests:
+            packages.setdefault(core_directory, set()).update(incident_tests)
         if path.parent == pathlib.Path('internal/filestore') and not path.exists():
             continue  # The package moved to jobfiles, which selects the replacement tests.
         cli_directory = pathlib.Path('cmd/myce')
@@ -373,7 +383,7 @@ def select(base):
             for directory in ('internal/myce', 'cmd/myce'):
                 packages.setdefault(pathlib.Path(directory), set()).add('TestPackageFixtureLifecycle')
             continue
-        tests = set()
+        tests = incident_tests if path.parent == core_directory else set()
         stem = path.stem.removesuffix('_test')
         for test_file in path.parent.glob(stem + '*_test.go'):
             tests.update(re.findall(r'^func (Test\w+)\(', test_file.read_text(), re.M))
