@@ -560,10 +560,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			w.Client.publication = a.publication
 		}
 		if a.job.Spec.ephemeral() && canRelease && !s.extensionFiles.inFlight() {
-			s.fileError = ""
 			done, err := w.finishEphemeralAttempt(ioCtx, s, connected)
 			if err != nil && s.fileError == "" {
-				s.fileError = "ephemeral data cleanup or result transfer pending"
+				s.noteFilePublicationPending("ephemeral data cleanup or result transfer pending")
 			}
 			if done {
 				a.releaseAdmission()
@@ -619,7 +618,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					}
 					if err == nil && s.fileProgress.inFlight() {
 						err = errCheckpointIOPending
-						s.fileError = "checkpoint publication pending; local results retained"
+						s.noteFilePublicationPending("checkpoint publication pending; local results retained")
 					}
 					if err == nil {
 						value, result := *s.state.Job, *s.state.Result
@@ -638,12 +637,11 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							return w.finishFailureDiagnostics(value, finished, s.dir, logPath)
 						})
 						err = e
+						s.recordFilePublication(e, "file publication pending; local results retained")
 						if e == nil {
-							s.fileError = ""
 							s.state.Result = &finished
 							err = s.save()
 						} else {
-							s.fileError = filePublicationDiagnostic(e, "file publication pending; local results retained")
 							if !move && !finalFileGeneration && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
 								s.state.Result = &finished
 								if saveErr := s.save(); saveErr != nil {
@@ -658,15 +656,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						}
 					}
 				} else if activeJob.FileTransport && report.Started && (report.Progress > s.fileGeneration || activeJob.CheckpointMigration && s.fileGeneration == 0) {
-					value := *s.state.Job
-					published, e := s.fileProgress.run(attemptCheckpoint(value), func() (int64, error) {
-						return w.publishRunningFileCheckpoint(ioCtx, value, s.dir)
-					})
-					if e == nil {
-						s.fileGeneration, s.fileError = max(s.fileGeneration, published), ""
-					} else {
-						s.fileError = filePublicationDiagnostic(e, "checkpoint transfer pending; only published progress can resume elsewhere")
-					}
+					w.observeRunningFileCheckpoint(ioCtx, s, *s.state.Job)
 				}
 			}
 			if !stopWithoutPublication && err == nil && resultReady && (!move || canRelease) {
@@ -687,7 +677,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			}
 			if canRelease && (resultAcknowledged || discarded) {
 				if e := w.cleanupRefusedCheckpoint(ioCtx, s); e != nil {
-					s.fileError = "refused checkpoint cleanup pending; attempt custody retained"
+					s.noteFilePublicationPending("refused checkpoint cleanup pending; attempt custody retained")
 					retryPublication(w, e)
 					wait()
 					continue
@@ -695,14 +685,14 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				// Release callbacks are best effort and may race result delivery.
 				// Never retire the durable owner until every cache pin is removed.
 				if e := s.releaseAttemptCachePins(); e != nil {
-					s.fileError = "cache pin cleanup pending; attempt custody retained"
+					s.noteFilePublicationPending("cache pin cleanup pending; attempt custody retained")
 					wait()
 					continue
 				}
 				if resultAcknowledged {
 					published, e := w.publishedAttemptFiles(ioCtx, s.state)
 					if e != nil {
-						s.fileError = "result confirmation pending; local files retained"
+						s.noteFilePublicationPending("result confirmation pending; local files retained")
 						// Keep custody and replay until the queue can confirm the result.
 						wait()
 						continue

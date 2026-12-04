@@ -15,22 +15,55 @@ const fileTransferRefusedReason = "file transfer refused"
 
 // A publication wait retains custody. Only a concrete rejection or failed
 // storage/integrity check is evidence for the worker transfer alert.
-func filePublicationDiagnostic(err error, pending string) string {
-	if errors.Is(err, jobfiles.ErrIntegrity) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOSPC) {
-		return fileTransferRefusedReason
+func filePublicationRefused(err error) bool {
+	// A stopped retry can also wrap its last HTTP response.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var capacity *stagingCapacityError
+	if errors.As(err, &capacity) || errors.Is(err, jobfiles.ErrIntegrity) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOSPC) {
+		return true
 	}
 	var response *HTTPError
 	if errors.As(err, &response) {
-		switch response.Code {
-		case "file_store_unavailable", "file_blob_unavailable", "checkpoint_mirror_unavailable":
-			return fileTransferRefusedReason
+		if fileStoreRefusalCode(response.Code) || response.Code == "checkpoint_mirror_unavailable" {
+			return true
 		}
-		if response.Status == http.StatusInsufficientStorage ||
-			response.Status >= 400 && response.Status < 500 && !stale(err) && !retryTransient(err) {
-			return fileTransferRefusedReason
-		}
+		return response.Status == http.StatusInsufficientStorage ||
+			response.Status >= 400 && response.Status < 500 && response.Status != http.StatusLocked && !stale(err) && !retryTransient(err)
 	}
-	return pending
+	return false
+}
+
+func (s *workerStore) recordFilePublication(err error, pending string) {
+	switch {
+	case err == nil:
+		s.fileError = ""
+	case filePublicationRefused(err):
+		s.fileError = fileTransferRefusedReason
+	default:
+		s.noteFilePublicationPending(pending)
+	}
+}
+
+func (s *workerStore) noteFilePublicationPending(pending string) {
+	// Pending work has no new outcome. Keep the refusal active until a
+	// publication succeeds or this attempt retires.
+	if s.fileError != fileTransferRefusedReason {
+		s.fileError = pending
+	}
+}
+
+func (w Worker) observeRunningFileCheckpoint(ctx context.Context, s *workerStore, j Job) error {
+	published, err := s.fileProgress.run(attemptCheckpoint(j), func() (int64, error) {
+		return w.publishRunningFileCheckpoint(ctx, j, s.dir)
+	})
+	s.fileGeneration = max(s.fileGeneration, published)
+	// A zero generation can mean that no save was ready to transfer.
+	if published > 0 || err != nil {
+		s.recordFilePublication(err, "checkpoint transfer pending; only published progress can resume elsewhere")
+	}
+	return err
 }
 
 func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {

@@ -3,10 +3,13 @@ package myce
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -120,51 +123,127 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 
 func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		limit   int64
-		refused bool
+		name  string
+		limit int64
+		code  string
+		info  []byte
 	}{
 		{name: "waiting for durable delivery", limit: 128 << 20},
-		{name: "file store refused the upload", limit: 1 << 20, refused: true},
+		{name: "file store refused the upload", limit: 1, code: "file_store_capacity"},
+		{name: "upload store unavailable", limit: 128 << 20, code: "file_upload_unavailable", info: []byte("{")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q, _ := fixture(t)
-			if err := q.ConfigureFileStore(t.TempDir(), tc.limit, false); err != nil {
+			root := t.TempDir()
+			if err := q.ConfigureFileStore(root, tc.limit, false); err != nil {
 				t.Fatal(err)
 			}
 			j, spool := fileGenerationAssignment(t, q)
-			w := localWorker(t, q, j)
-			writeFileGeneration(t, j, 1)
-			_, err := w.publishRunningFileCheckpoint(t.Context(), j, spool)
-			if tc.refused {
+			save := writeFileGeneration(t, j, 1)
+			if tc.info != nil {
+				for _, ref := range save.Files {
+					if err := os.WriteFile(filepath.Join(root, "uploads", ref.SHA256+".info"), tc.info, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			retry, releaseRetry := context.WithCancel(t.Context())
+			var posts atomic.Int32
+			api := (API{Queue: q, Token: "test"}).Handler()
+			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				if tc.code == "file_store_capacity" && r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/" && posts.Add(1) == 2 {
+					<-retry.Done()
+				}
+				api.ServeHTTP(rw, r)
+			}))
+			defer server.Close()
+			defer releaseRetry()
+			w := Worker{Client: Client{URL: server.URL, Token: "test"}, Machine: machine(j.Machine, "fake")}
+			s := &workerStore{dir: spool, fileProgress: checkpointIO[int64]{timeout: -1}}
+			observe := func() error { return w.observeRunningFileCheckpoint(t.Context(), s, j) }
+			expectRefusal := func(err error, status int) {
+				t.Helper()
 				var api *HTTPError
-				if !errors.As(err, &api) || api.Code != "file_store_capacity" {
-					t.Fatalf("expected a real capacity refusal, got %v", err)
-				}
-			} else if !errors.Is(err, errCheckpointMirrorPending) {
-				t.Fatalf("expected a pending checkpoint publication, got %v", err)
-			}
-			m := w.Machine
-			diagnostic := filePublicationDiagnostic(err, "checkpoint transfer pending")
-			// Reports from concurrent attempts can arrive in either order.
-			m.FileTransferError = preferTransferError("another publication pending", diagnostic)
-			if reversed := preferTransferError(diagnostic, "another publication pending"); m.FileTransferError != reversed {
-				t.Fatalf("transfer status depends on attempt order: %q vs %q", m.FileTransferError, reversed)
-			}
-			check(t, q, m, &j)
-			if err := q.Tick(); err != nil {
-				t.Fatal(err)
-			}
-			q.mu.Lock()
-			defer q.mu.Unlock()
-			want := 0
-			if tc.refused {
-				want = 1
-				if events := alertsOf(q, "staging_cache_refused"); len(events) != 1 || events[0].Reason != "worker_transfer_refused" {
-					t.Fatalf("expected worker_transfer_refused, got %+v", events)
+				if !errors.As(err, &api) || api.Code != tc.code || api.Status != status {
+					t.Fatalf("expected HTTP %d %s, got %v", status, tc.code, err)
 				}
 			}
-			requireIncident(t, q, "staging_cache_refused", "cache/"+m.ID, want, tc.refused)
+			incident := func(want int, active bool) {
+				t.Helper()
+				m := w.Machine
+				// Reports from concurrent attempts can arrive in either order.
+				m.FileTransferError = preferTransferError("another publication pending", s.fileError)
+				if reversed := preferTransferError(s.fileError, "another publication pending"); m.FileTransferError != reversed {
+					t.Fatalf("transfer status depends on attempt order: %q vs %q", m.FileTransferError, reversed)
+				}
+				check(t, q, m, &j)
+				if err := q.Tick(); err != nil {
+					t.Fatal(err)
+				}
+				q.mu.Lock()
+				defer q.mu.Unlock()
+				requireIncident(t, q, "staging_cache_refused", "cache/"+m.ID, want, active)
+				if want > 0 {
+					if events := alertsOf(q, "staging_cache_refused"); len(events) != 1 || events[0].Reason != "worker_transfer_refused" {
+						t.Fatalf("expected worker_transfer_refused, got %+v", events)
+					}
+				}
+			}
+			switch err := observe(); tc.code {
+			case "":
+				if !errors.Is(err, errCheckpointMirrorPending) {
+					t.Fatalf("expected a pending checkpoint publication, got %v", err)
+				}
+				incident(0, false)
+			case "file_upload_unavailable":
+				expectRefusal(err, http.StatusServiceUnavailable)
+				incident(1, true)
+			case "file_store_capacity":
+				expectRefusal(err, http.StatusInsufficientStorage)
+				incident(1, true)
+				s.fileProgress.timeout = localObservationBudget
+				if err := observe(); !errors.Is(err, errCheckpointIOPending) || !s.fileProgress.inFlight() {
+					t.Fatalf("expected the retry to outlive observation, got %v", err)
+				}
+				incident(1, true)
+				releaseRetry()
+				s.fileProgress.waitPending()
+				s.fileProgress.timeout = -1
+				expectRefusal(observe(), http.StatusInsufficientStorage)
+				incident(1, true)
+				if posts.Load() != 2 {
+					t.Fatalf("expected the same retry to complete, got %d upload requests", posts.Load())
+				}
+				if err := q.ConfigureFileStore(root, 128<<20, true); err != nil {
+					t.Fatal(err)
+				}
+				if err := observe(); err != nil || s.fileGeneration != 1 {
+					t.Fatalf("expected the checkpoint to publish after recovery, generation=%d, error=%v", s.fileGeneration, err)
+				}
+				incident(1, false)
+			}
+		})
+	}
+}
+
+func TestFilePublicationRefusals(t *testing.T) {
+	missing := &uploadPendingError{&HTTPError{Status: http.StatusNotFound}}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		refused bool
+	}{
+		{name: "upload reconciliation", err: missing},
+		{name: "canceled reconciliation", err: &clientRetryStopped{last: missing, stop: context.Canceled}},
+		{name: "expired reconciliation", err: &clientRetryStopped{last: missing, stop: context.DeadlineExceeded}},
+		{name: "upload lock contention", err: &HTTPError{Status: http.StatusLocked}},
+		{name: "upload state conflict", err: &HTTPError{Status: http.StatusConflict, Code: "file_upload_conflict"}, refused: true},
+		{name: "local copy reservation refused", err: &stagingCapacityError{capacity: "disk_free_floor"}, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := filePublicationRefused(tc.err); got != tc.refused {
+				t.Fatalf("refused=%t, want %t for %v", got, tc.refused, tc.err)
+			}
 		})
 	}
 }

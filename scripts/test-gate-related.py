@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('related', pathlib.Path(__file__).with_name('gate-related.py'))
 related = importlib.util.module_from_spec(spec)
@@ -12,6 +13,35 @@ spec.loader.exec_module(related)
 
 
 class RelatedTests(unittest.TestCase):
+    def test_health_incidents_are_selected_by_individual_sources(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        sources = {
+            'internal/myce/worker_attempts.go': ('TestLocalFirstCheckpointTransferAlerts',),
+            'internal/myce/health_remaining.go': (
+                'TestLocalFirstCheckpointTransferAlerts', 'TestMountProbeDegradationAlerts'),
+            'internal/myce/storage_fault.go': ('TestMountProbeDegradationAlerts',),
+            'internal/filestore/uploads.go': ('TestLocalFirstCheckpointTransferAlerts',),
+        }
+        previous = pathlib.Path.cwd()
+        os.chdir(root)
+        try:
+            for source, tests in sources.items():
+                with self.subTest(source=source):
+                    def git(*args):
+                        if args == ('diff', '--name-only', 'base'):
+                            return source + '\n'
+                        if args[0] == 'merge-base':
+                            return 'base\n'
+                        if args == ('diff', '--unified=0', 'base', '--', source):
+                            return '@@ -5 +5 @@ func unrelatedHelper() {\n-\tvalue = 1\n+\tvalue = 2\n'
+                        return ''
+                    with patch.object(related, 'git', git):
+                        selected = dict(related.select('base'))
+                    for test in tests:
+                        self.assertRegex(test, selected['internal/myce'])
+        finally:
+            os.chdir(previous)
+
     def test_moving_base_excludes_main_only_changes(self):
         previous = os.getcwd()
         with tempfile.TemporaryDirectory() as directory:

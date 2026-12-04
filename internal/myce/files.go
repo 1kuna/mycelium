@@ -335,7 +335,8 @@ func (q *Queue) PreflightFileStore(r *http.Request, files FileManifest) error {
 
 func fileStoreRefusalCode(code string) bool {
 	return code == "file_store_capacity" || code == "file_store_unavailable" || code == "file_input_claim_required" ||
-		code == "input_blob_missing" || code == "input_blob_corrupt" || code == "input_blob_unavailable" || code == "file_blob_unavailable"
+		code == "input_blob_missing" || code == "input_blob_corrupt" || code == "input_blob_unavailable" ||
+		code == "file_blob_unavailable" || code == "file_upload_unavailable" || code == "file_upload_conflict"
 }
 
 const attemptOutputUploadPurpose = "attempt-output"

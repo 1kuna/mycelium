@@ -1339,7 +1339,7 @@ func (e *HTTPError) Error() string {
 }
 func stale(err error) bool {
 	var e *HTTPError
-	return errors.As(err, &e) && e.Status == http.StatusConflict
+	return errors.As(err, &e) && e.Status == http.StatusConflict && !fileStoreRefusalCode(e.Code)
 }
 
 // Checkpoint publication is a worker report too; GET event streams also bind

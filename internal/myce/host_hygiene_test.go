@@ -14,6 +14,7 @@ func TestMountProbeDegradationAlerts(t *testing.T) {
 	const controlPeriod = time.Second
 	for _, tc := range []struct {
 		name    string
+		period  time.Duration
 		latency time.Duration
 		err     error
 		pending bool
@@ -21,6 +22,7 @@ func TestMountProbeDegradationAlerts(t *testing.T) {
 		held    bool
 	}{
 		{name: "normal jitter", latency: 2300 * time.Microsecond},
+		{name: "normal jitter with faster control", period: 100 * time.Millisecond, latency: 2300 * time.Microsecond},
 		{name: "slow completion", latency: 2 * controlPeriod, reason: "mount_probe_slow"},
 		{name: "slow pending probe", latency: 2 * controlPeriod, pending: true, reason: "mount_probe_slow"},
 		{name: "stalled", latency: checkpointAvailabilityStallBudget, pending: true, reason: "mount_probe_stalled", held: true},
@@ -29,8 +31,12 @@ func TestMountProbeDegradationAlerts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := machine("worker", "fake")
+			period := tc.period
+			if period == 0 {
+				period = controlPeriod
+			}
 			p := hostMountProbe{
-				root: "nas", period: checkpointMetadataInterval, timing: probeTiming{base: controlPeriod},
+				root: "nas", period: checkpointMetadataInterval, timing: probeTiming{base: period},
 				last: HostMountHealth{Root: "nas", LatencySeconds: .001},
 			}
 			baseline := make([]HostHealthSample, hostHealthWarmup)
@@ -51,7 +57,7 @@ func TestMountProbeDegradationAlerts(t *testing.T) {
 				result := p.sample(now, baseline)
 				m.HostHealth = &HostHealth{History: []HostHealthSample{{At: now, Mounts: []HostMountHealth{result}}}}
 				check(t, q, m, nil)
-				clock.Advance(controlPeriod)
+				clock.Advance(period)
 			}
 			q.mu.Lock()
 			defer q.mu.Unlock()

@@ -88,7 +88,11 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		if err := lock.Lock(ctx, cancel); err != nil {
-			failure(w, http.StatusLocked, "file_upload_locked", "upload session is locked")
+			if errors.Is(err, tus.ErrLockTimeout) || ctx.Err() != nil {
+				failure(w, http.StatusLocked, "file_upload_locked", "upload session is locked")
+			} else {
+				unavailable(w)
+			}
 			return
 		}
 		defer lock.Unlock()
@@ -177,11 +181,11 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, info tus.FileInf
 	if u.Store.Has(ref) == nil {
 		// The bytes are already here: refresh their window and tell the
 		// client nothing about offsets, so it confirms the blob before use.
-		err := u.Store.Touch(ref.SHA256)
-		var headers http.Header
-		if err == nil {
-			headers, err = u.Placed(r, ref, false)
+		if err := u.Store.Touch(ref.SHA256); err != nil {
+			unavailable(w)
+			return
 		}
+		headers, err := u.Placed(r, ref, false)
 		if err != nil {
 			u.Error(w, err)
 			return
@@ -240,6 +244,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 		// The work runs beside the 102 responses, so it builds its headers
 		// apart from the response's.
 		var headers http.Header
+		var placedErr error
 		err := finalize(w, r, func() error {
 			var verifyErr error
 			if digest == "" {
@@ -257,20 +262,26 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 			if err != nil {
 				return err
 			}
-			if headers, err = u.Placed(r, ref, fresh); err != nil {
-				return err
+			if headers, placedErr = u.Placed(r, ref, fresh); placedErr != nil {
+				return placedErr
 			}
 			if !fresh {
 				headers.Del(VerifiedUploadHeader)
 			}
 			return nil
 		})
-		if errors.Is(err, ErrIntegrity) {
+		switch {
+		case placedErr != nil:
+			u.Error(w, placedErr)
+			return
+		case errors.Is(err, ErrIntegrity):
 			failure(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
 			return
-		}
-		if err != nil {
-			u.Error(w, err)
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			failure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
+			return
+		case err != nil:
+			unavailable(w)
 			return
 		}
 		maps.Copy(w.Header(), headers)

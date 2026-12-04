@@ -87,6 +87,13 @@ INCIDENT_TESTS = {
                                   'checkpoint_local.go', 'checkpoint_files.go', 'jobfiles_adapter.go',
                                   'jobfiles_worker.go', 'queue.go', 'worker.go', 'worker_attempts.go',
                                   'worker_recovery.go'),  # #2636
+    'checkpoint_files_test.go': (
+        'checkpoint_files.go', 'checkpoint_io.go', 'client_adaptive.go', 'files.go', 'health_remaining.go',
+        'http.go', 'input_transfer.go', 'jobfiles_worker.go', 'privacy.go', 'worker_attempts.go',
+        'worker_data.go', 'worker_files.go'),  # #2695
+    'host_hygiene_test.go': (
+        'adaptive_probe.go', 'health_remaining.go', 'host_hygiene.go', 'host_hygiene_mount.go',
+        'host_hygiene_queue.go', 'storage_fault.go'),  # #2695
 }
 # Real workers move, refuse, restart and end attempts in these scenarios
 # (plan item 7b); the worker's launch and stop sources select them.
@@ -251,6 +258,8 @@ def select(base):
         path = pathlib.Path(name)
         if path.parent == pathlib.Path('internal/filestore') and not path.exists():
             continue  # The package moved to jobfiles, which selects the replacement tests.
+        if name in ('internal/filestore/uploads.go', 'internal/filestore/transfer.go', 'internal/filestore/blobs.go'):
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestLocalFirstCheckpointTransferAlerts')  # #2695
         cli_directory = pathlib.Path('cmd/myce')
         if path.parent == cli_directory or path.parent == pathlib.Path('internal/cli'):
             packages.setdefault(cli_directory, set()).update(
