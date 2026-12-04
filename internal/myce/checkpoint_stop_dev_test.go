@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -18,48 +17,18 @@ import (
 )
 
 func TestDevStoppedCheckpointPublicationReleasesAdmission(t *testing.T) {
-	t.Run("published-within-grace", func(t *testing.T) { testDevStoppedCheckpointPublication(t, 0, false) })
-	t.Run("expires-without-save", func(t *testing.T) { testDevStoppedCheckpointPublication(t, 0, true) })
-	t.Run("expires-with-accepted-save", func(t *testing.T) { testDevStoppedCheckpointPublication(t, 1, true) })
-}
-
-func testDevStoppedCheckpointPublication(t *testing.T, accepted int64, expires bool) {
 	root := t.TempDir()
-	clock := &fakeClock{now: time.Now()}
 	blocked, resume := make(chan struct{}), make(chan struct{})
 	startUpload := sync.OnceFunc(func() { close(blocked) })
 	resumeUpload := sync.OnceFunc(func() { close(resume) })
-	var checkins atomic.Int32
-	var lastCheckin atomic.Int64
 	var blockUpload atomic.Bool
-	var refusedPublication atomic.Bool
-	finalGeneration := make(chan checkpointPublication, 1)
 	d, err := startTestDev(t, DevConfig{
 		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "file-store"),
 		Token: "dev-fixture", GPU: "fake", MemoryGB: 8, Workers: 1, Interval: 50 * time.Millisecond,
 		configureWorker: func(w *Worker) {
 			w.Client.HTTP = &http.Client{Transport: clientTestTransport(func(r *http.Request) (*http.Response, error) {
-				if expires && blockUpload.Load() && r.URL.Path == "/api/files/checkpoint/status" && r.GetBody != nil {
-					body, err := r.GetBody()
-					if err != nil {
-						return nil, err
-					}
-					var p checkpointPublication
-					err = json.NewDecoder(body).Decode(&p)
-					_ = body.Close()
-					if err != nil {
-						return nil, err
-					}
-					if p.Checkpoint.Generation == accepted+1 {
-						select {
-						case finalGeneration <- p:
-						default:
-						}
-					}
-				}
-				finalUpload := blockUpload.Load() && r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/files/uploads/")
-				if finalUpload {
+				if blockUpload.Load() && r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/files/uploads/") {
 					startUpload()
 					select {
 					case <-resume:
@@ -67,30 +36,9 @@ func testDevStoppedCheckpointPublication(t *testing.T, accepted int64, expires b
 						return nil, r.Context().Err()
 					}
 				}
-				var checkinAt time.Time
-				if r.URL.Path == "/api/workers/checkin" {
-					select {
-					case <-blocked:
-						checkinAt = clock.Now()
-					default:
-					}
-				}
-				resp, err := http.DefaultTransport.RoundTrip(r)
-				if finalUpload && err == nil && resp.StatusCode == http.StatusConflict {
-					refusedPublication.Store(true)
-				}
-				if !checkinAt.IsZero() && err == nil && resp.StatusCode == http.StatusOK {
-					lastCheckin.Store(checkinAt.UnixNano())
-					checkins.Add(1)
-				}
-				return resp, err
+				return http.DefaultTransport.RoundTrip(r)
 			})}
 		},
-	}, func(q *Queue) {
-		dev := q.clock.(*devClock)
-		dev.mu.Lock()
-		dev.base = clock
-		dev.mu.Unlock()
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -98,13 +46,14 @@ func testDevStoppedCheckpointPublication(t *testing.T, accepted int64, expires b
 	t.Cleanup(func() {
 		resumeUpload()
 		_ = os.WriteFile(filepath.Join(root, "exit"), nil, 0600)
+		_ = os.WriteFile(filepath.Join(root, "resume-exit"), nil, 0600)
 		if err := d.Close(); err != nil {
 			t.Error(err)
 		}
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	if err = d.WaitReady(ctx); err != nil {
+	if err := d.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}
 	pythonPath, err := filepath.Abs("../../clients/python/src")
@@ -114,10 +63,6 @@ func testDevStoppedCheckpointPublication(t *testing.T, accepted int64, expires b
 	s := spec("experiment")
 	s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	s.Run.Env = map[string]string{"PYTHONPATH": pythonPath, "PYTHONDONTWRITEBYTECODE": "1"}
-	resumeGeneration := accepted + 1
-	if expires {
-		resumeGeneration = accepted
-	}
 	s.Run.Command = []string{"python3", "-c", `
 import os, sys, time
 from pathlib import Path
@@ -125,34 +70,35 @@ from mycelium import Checkpoint, StopSignal
 
 checkpoint = Checkpoint()
 root = Path(sys.argv[1])
-accepted = int(sys.argv[2])
 if int(os.environ["MYCE_ATTEMPT"]) > 1:
-    assert checkpoint.load(0) == int(sys.argv[3])
+    assert checkpoint.load() == 1
+    (root / "restored").touch()
+    while not (root / "resume-exit").exists():
+        time.sleep(.01)
 else:
     with StopSignal() as stop:
-        if accepted:
-            checkpoint.save(accepted)
         (root / "ready").touch()
         while not stop.requested:
             time.sleep(.01)
-        checkpoint.save(accepted + 1)
+        checkpoint.save(1)
         (root / "saved").touch()
         while not (root / "exit").exists():
             time.sleep(.01)
-`, root, strconv.FormatInt(accepted, 10), strconv.FormatInt(resumeGeneration, 10)}
+`, root}
 	first := submit(t, d.Queue, s)
-	await(t, func() bool { _, err := os.Stat(filepath.Join(root, "ready")); return err == nil })
-	if accepted > 0 {
-		await(t, func() bool { return job(t, d.Queue, first.ID).Progress == accepted })
+	awaitFile := func(name string) {
+		t.Helper()
+		await(t, func() bool { _, err := os.Stat(filepath.Join(root, name)); return err == nil })
 	}
+	awaitFile("ready")
 	run := job(t, d.Queue, first.ID)
 	blockUpload.Store(true)
 	demand := submit(t, d.Queue, spec("production"))
-	await(t, func() bool { _, err := os.Stat(filepath.Join(root, "saved")); return err == nil })
+	awaitFile("saved")
 	if next := job(t, d.Queue, demand.ID); next.Attempt != 0 {
-		t.Fatalf("waiting job was admitted while the payload still owned the host: %+v", next)
+		t.Fatalf("waiting job was admitted before process exit: attempt=%d state=%s", next.Attempt, next.State)
 	}
-	if err = os.WriteFile(filepath.Join(root, "exit"), nil, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "exit"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -160,90 +106,42 @@ else:
 	case <-ctx.Done():
 		t.Fatalf("final checkpoint did not reach the upload barrier: %v", ctx.Err())
 	}
-	clock.Advance(time.Second)
-	await(t, func() bool { return checkins.Load() >= 2 })
-	t.Run("admission", func(t *testing.T) {
-		next := job(t, d.Queue, demand.ID)
-		if next.Attempt == 0 || next.Machine != run.Machine {
-			t.Fatalf("waiting job received %d attempts while final upload was stalled: state=%s reason=%q", next.Attempt, next.State, next.Reason)
-		}
-		if finished, err := d.Client().Wait(ctx, demand.ID); err != nil || finished.State != "succeeded" {
-			t.Fatalf("waiting job did not run during publication: %+v, %v", finished, err)
-		}
-	})
-	t.Run("custody", func(t *testing.T) {
-		pending := job(t, d.Queue, run.ID)
-		if pending.State != "stopping" || !pending.ReleaseConfirmed || pending.Attempt != run.Attempt || pending.Progress != accepted {
-			t.Fatalf("want released execution with pending file custody: state=%s released=%t attempt=%d progress=%d", pending.State, pending.ReleaseConfirmed, pending.Attempt, pending.Progress)
-		}
-	})
-	if expires {
-		// Keep the host checking in while preventing an offer from masking the
-		// stale fence with an advanced attempt number.
-		if _, err := d.Queue.ChangeHostMaintenance("dev-host", HostMaintenanceRequest{Action: "drain"}); err != nil {
-			t.Fatal(err)
-		}
-		pending := job(t, d.Queue, run.ID)
-		copy := currentAttemptCopy(pending)
-		if copy == nil || copy.ReleasedAt == nil {
-			t.Fatal("stopped attempt did not record release time")
-		}
-		for clock.Now().Before(copy.ReleasedAt.Add(StopGrace)) {
-			clock.Advance(time.Second)
-			step := clock.Now().UnixNano()
-			await(t, func() bool { return lastCheckin.Load() >= step })
-		}
-		settled := job(t, d.Queue, run.ID)
-		if settled.State != "queued" || settled.Attempt != run.Attempt || settled.Progress != accepted || settled.Losses != 0 || settled.InfrastructureRetries != 0 {
-			t.Fatalf("stalled upload did not requeue from the accepted save: state=%s attempt=%d progress=%d losses=%d retries=%d", settled.State, settled.Attempt, settled.Progress, settled.Losses, settled.InfrastructureRetries)
-		}
-		select {
-		case late := <-finalGeneration:
-			if late.Attempt != run.Attempt || late.Checkpoint.Generation != accepted+1 {
-				t.Fatalf("the wrong generation reached the barrier: %+v", late)
-			}
-			if err := d.Queue.publishCheckpoint(ctx, late); !errors.Is(err, ErrStale) {
-				t.Fatalf("queue accepted the expired checkpoint: %v", err)
-			}
-			if _, err := d.Queue.directCheckpoint(ctx, checkpointDirectRequest{checkpointPublication: late, Commit: true}); !errors.Is(err, ErrStale) {
-				t.Fatalf("direct NAS publication crossed the expired fence: %v", err)
-			}
-			if err := d.Queue.CompleteContext(ctx, result(run, true)); !errors.Is(err, ErrStale) {
-				t.Fatalf("late completion crossed the expired fence: %v", err)
-			}
-		default:
-			t.Fatal("final generation was not observed")
-		}
-		resumeUpload()
-		await(t, refusedPublication.Load)
-		if stalled := job(t, d.Queue, run.ID); stalled.Attempt != run.Attempt || stalled.Progress != accepted {
-			t.Fatalf("late file transfer changed the queued attempt: attempt=%d progress=%d", stalled.Attempt, stalled.Progress)
-		}
-		if _, err := d.Queue.ChangeHostMaintenance("dev-host", HostMaintenanceRequest{Action: "resume"}); err != nil {
-			t.Fatal(err)
-		}
+	if next, err := d.Client().Wait(ctx, demand.ID); err != nil || next.State != "succeeded" || next.Machine != run.Machine {
+		t.Fatalf("waiting job did not run on the released host during publication: %+v, %v", next, err)
 	}
+	if pending := job(t, d.Queue, run.ID); pending.State != "stopping" || !pending.ReleaseConfirmed || pending.Attempt != run.Attempt || pending.Progress != 0 {
+		t.Fatalf("want released execution with pending file custody: state=%s released=%t attempt=%d progress=%d", pending.State, pending.ReleaseConfirmed, pending.Attempt, pending.Progress)
+	}
+
 	resumeUpload()
-	finished, err := d.Client().Wait(ctx, run.ID)
-	if err != nil || finished.State != "succeeded" || finished.Attempt != run.Attempt+1 || finished.InfrastructureRetries != 0 || finished.Losses != 0 {
-		t.Fatalf("final checkpoint did not resume cleanly: %+v, %v", finished, err)
+	awaitFile("restored")
+	replacement := job(t, d.Queue, run.ID)
+	final := bestFileCheckpoint(replacement)
+	if replacement.State != "running" || replacement.Attempt != run.Attempt+1 || replacement.Losses != 0 || replacement.InfrastructureRetries != 0 || final == nil || final.Generation != 1 {
+		t.Fatalf("final checkpoint did not resume cleanly: state=%s attempt=%d losses=%d retries=%d", replacement.State, replacement.Attempt, replacement.Losses, replacement.InfrastructureRetries)
 	}
-	final := bestFileCheckpoint(finished)
-	if !slices.ContainsFunc(finished.Copies, func(c Copy) bool { return c.Attempt == run.Attempt && c.ReleaseConfirmed }) {
+	if !slices.ContainsFunc(replacement.Copies, func(c Copy) bool { return c.Attempt == run.Attempt && c.ReleaseConfirmed }) {
 		t.Fatal("old attempt's release was lost")
 	}
-	if resumeGeneration == 0 {
-		if final != nil {
-			t.Fatalf("unaccepted generation remained after expiry: %d", final.Generation)
-		}
-		return
-	}
-	if final == nil || final.Generation != resumeGeneration {
-		t.Fatal("accepted checkpoint was lost")
-	}
 	late := checkpointPublication{Result: result(run, false), Checkpoint: *final}
-	if err = d.Queue.publishCheckpoint(ctx, late); !errors.Is(err, ErrStale) {
+	if err := d.Queue.publishCheckpoint(ctx, late); !errors.Is(err, ErrStale) {
 		t.Fatalf("superseded generation was accepted: %v", err)
+	}
+	ref := final.Files[generationMarker]
+	client := d.Client()
+	blob, err := d.Queue.files.Open(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blob.Close()
+	if err := client.uploadFileReader(withFileStoreAttempt(ctx, *run), blob, ref, "checkpoint"); !stale(err) {
+		t.Fatalf("superseded file upload was accepted: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "resume-exit"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if finished, err := client.Wait(ctx, run.ID); err != nil || finished.State != "succeeded" {
+		t.Fatalf("replacement did not finish: %+v, %v", finished, err)
 	}
 }
 

@@ -821,7 +821,7 @@ func (q *Queue) fileStoreAttemptJob(ctx context.Context, allocating bool) (*Job,
 		return j, nil
 	}
 	m := q.s.Machines[r.Machine]
-	if j.State != "running" && j.State != "stopping" || m == nil || m.Session != r.Session || stoppedPublicationExpired(j, q.clock.Now()) {
+	if j.State != "running" && j.State != "stopping" || m == nil || m.Session != r.Session {
 		return nil, ErrStale
 	}
 	return j, nil

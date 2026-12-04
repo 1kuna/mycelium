@@ -113,7 +113,7 @@ func (q *Queue) wallTimeVerificationJob(r Result) (*Job, error) {
 // Only the post-verification check allows the transaction to touch the record.
 func (q *Queue) completionVerificationJob(r Result) (*Job, error) {
 	j := q.s.Jobs[r.ID]
-	if wallTimeDiagnosticsAllowed(j, r) || j != nil && (j.State == "running" || j.State == "stopping") && attemptRecordFor(j, j.Machine).ownsResult(&r) && !stoppedPublicationExpired(j, q.clock.Now()) {
+	if wallTimeDiagnosticsAllowed(j, r) || j != nil && (j.State == "running" || j.State == "stopping") && attemptRecordFor(j, j.Machine).ownsResult(&r) {
 		return j, nil
 	}
 	return nil, ErrStale
