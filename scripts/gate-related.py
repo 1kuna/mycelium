@@ -64,7 +64,6 @@ SUPPLEMENTAL_CONSUMERS = {
 
 # Each production incident's fix selects the test that reproduces it.
 INCIDENT_TESTS = {
-    'host_memory_test.go': ('models.go',),  # #2582
     'worker_custodian_linux_test.go': ('worker_custodian.go', 'worker_custodian_recovery.go', 'worker_recovery.go'),  # #2583
     'measured_ram_test.go': ('engine.go', 'measured_ram.go', 'memory_pools.go', 'memory_stop.go', 'start_deadline.go'),  # #2584
     'startup_device_oom_test.go': ('attempt_outcome.go', 'attempt_resource.go', 'diagnostics.go', 'execution_findings.go',
@@ -80,7 +79,7 @@ INCIDENT_TESTS = {
     'checkpoint_restart_test.go': (
         'attempt_outcome.go', 'checkpoint_files.go', 'checkpoint_launch.go', 'checkpoint_migration.go',
         'checkpoint_ownership.go', 'checkpoint_recovery.go', 'checkpoint_transfer.go', 'diagnostics.go',
-        'file_checkpoint.go', 'file_release.go', 'file_retention.go', 'history_retention.go',
+        'file_checkpoint.go', 'file_retention.go', 'history_retention.go',
         'job_pause.go', 'jobfiles_worker.go', 'queue.go', 'worker.go'),  # #2635
     'checkpoint_stop_dev_test.go': ('queue.go',),  # #2637
     'checkpoint_direct_test.go': ('checkpoint_direct.go', 'checkpoint_migration.go', 'checkpoint_progress.go',

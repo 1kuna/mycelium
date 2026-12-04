@@ -363,6 +363,18 @@ class RelatedTests(unittest.TestCase):
             for test in tests:
                 self.assertRegex(source, rf'(?m)^func {test}\(t \*testing\.T\)', f'{directory} {test}')
 
+    def test_incident_mappings_name_existing_sources_and_tests(self):
+        # A stale mapping silently drops the incident check from quick selection.
+        core = pathlib.Path(__file__).resolve().parent.parent / 'internal/myce'
+        for consumer, sources in related.INCIDENT_TESTS.items():
+            with self.subTest(consumer=consumer):
+                test_file = core / consumer
+                self.assertTrue(test_file.is_file(), consumer)
+                self.assertRegex(test_file.read_text(), r'(?m)^func Test\w+\(t \*testing\.T\)')
+            for source in sources:
+                with self.subTest(consumer=consumer, source=source):
+                    self.assertTrue((core / source).is_file(), source)
+
 
 if __name__ == '__main__':
     unittest.main()
