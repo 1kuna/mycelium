@@ -33,6 +33,10 @@ type sizingKey struct {
 // placementSnapshot reads the planner's facts. The caller holds q.mu or owns a
 // detached view.
 func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
+	previous := q.memoryPlanning
+	q.memoryPlanning = newMemoryPlanningCache()
+	defer func() { q.memoryPlanning = previous }()
+
 	now := q.clock.Now()
 	f := placementFacts{waits: map[string]placement.Reason{}}
 	s := &f.snapshot

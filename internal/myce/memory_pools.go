@@ -22,10 +22,6 @@ type MemoryPools struct {
 	MeasuredRAM bool                `json:"measured_ram,omitempty"`
 }
 
-func (p MemoryPools) capacityWait() bool {
-	return p.RAM.CapacityWait || p.Card != nil && p.Card.CapacityWait
-}
-
 func (p MemoryPools) launchRAMGB() float64 {
 	if p.MeasuredRAM {
 		return p.RAM.TypicalGB
