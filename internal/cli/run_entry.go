@@ -30,7 +30,7 @@ func (a CLI) runAuthored(ctx context.Context, req runEntry) (resultErr error) {
 		if err != nil || writeErr != nil {
 			return errors.Join(err, writeErr)
 		}
-		if req.Notify != "" {
+		if myce.CompletionTarget(ctx) != "" {
 			return nil
 		}
 		switch receipt.Status {
