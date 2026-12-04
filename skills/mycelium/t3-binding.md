@@ -24,7 +24,13 @@ the queue then redelivers any notification that receiver missed.
 
 ```sh
 myce run --entry NAME --notify ORCHESTRATOR_TARGET
+myce submit --notify ORCHESTRATOR_TARGET job.yaml
 ```
+
+Use `myce submit` for a job file with both `extension` and `extension_digest`.
+For inline commands, put `--notify ORCHESTRATOR_TARGET` before `--`.
+In Python, pass `notify="ORCHESTRATOR_TARGET"` to `client.submit(...)` or
+`client.run_entry(..., wait=False)`.
 
 A name that isn't registered for the project is refused at submission.
 
