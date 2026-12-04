@@ -223,7 +223,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 		failure(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
 		return
 	}
-	end, h, err := u.Store.appendUpload(r.Context(), info, r.Body)
+	end, digest, err := u.Store.appendUpload(r.Context(), info, r.Body)
 	switch {
 	case errors.Is(err, errExcessUpload):
 		failure(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
@@ -241,9 +241,17 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 		// apart from the response's.
 		var headers http.Header
 		err := finalize(w, r, func() error {
-			if h != nil && hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
+			var verifyErr error
+			if digest == "" {
+				verifyErr = u.Store.verifyUpload(r.Context(), ref)
+			} else if digest != ref.SHA256 {
+				verifyErr = ErrIntegrity
+			}
+			if errors.Is(verifyErr, ErrIntegrity) {
 				u.Store.clearUpload(ref.SHA256)
-				return ErrIntegrity
+			}
+			if verifyErr != nil {
+				return verifyErr
 			}
 			fresh, err := u.Store.placeUpload(ref)
 			if err != nil {
@@ -409,40 +417,42 @@ func writeRecord(path string, data []byte, durable bool) error {
 	return os.Rename(f.Name(), path)
 }
 
-// appendUpload adds a request's bytes at the accepted offset and returns the
-// new offset with the digest of everything accepted. Any prefix that reached
-// the disk stays accepted, so a cut request resumes where it stopped.
-func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Reader) (int64, hash.Hash, error) {
+// appendUpload adds bytes at the accepted offset and returns the digest if the
+// upload is complete and every byte was hashed. A cut request keeps its prefix.
+func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Reader) (int64, string, error) {
 	path := s.uploadPath(info.ID)
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) && info.Offset == info.Size {
 		// placeUpload renamed the verified bytes to their blob and stopped
 		// before clearing the record (readUpload checked the blob's size).
-		// A nil digest says the bytes were already verified.
 		if _, err := io.ReadFull(body, make([]byte, 1)); err != io.EOF {
-			return info.Offset, nil, cmp.Or(err, errExcessUpload)
+			return info.Offset, "", cmp.Or(err, errExcessUpload)
 		}
-		return info.Offset, nil, nil
+		return info.Offset, info.ID, nil
 	}
 	if err != nil {
-		return info.Offset, nil, err
+		return info.Offset, "", err
 	}
 	defer f.Close()
 	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() != info.Offset {
-		return info.Offset, nil, errors.Join(ErrIntegrity, err)
+		return info.Offset, "", errors.Join(ErrIntegrity, err)
 	}
-	h, err := s.digestThrough(ctx, path, f, info.Offset)
-	if err != nil {
-		return info.Offset, nil, err
+	at, h := loadDigest(path, f)
+	var dst io.Writer = io.NewOffsetWriter(f, info.Offset)
+	// When the prior hash cannot vouch for the entire prefix, verify once
+	// at placement. Rehashing here would reread a growing prefix per PATCH
+	// on filesystems that give the upload and its record the same ctime.
+	if at == info.Offset {
+		dst = io.MultiWriter(dst, h)
 	}
 	// The body's reads are network progress, not reads of stored bytes.
 	src := contextReader{context.WithValue(ctx, progressKey{}, nil), body}
 	remaining := info.Size - info.Offset
-	n, readErr := io.Copy(io.MultiWriter(io.NewOffsetWriter(f, info.Offset), h), io.LimitReader(src, remaining))
+	n, readErr := io.Copy(dst, io.LimitReader(src, remaining))
 	if readErr == nil && n == remaining {
 		var extra [1]byte
 		if _, err := io.ReadFull(src, extra[:]); err == nil {
-			return info.Offset, nil, errors.Join(errExcessUpload, f.Truncate(info.Offset))
+			return info.Offset, "", errors.Join(errExcessUpload, f.Truncate(info.Offset))
 		} else if err != io.EOF {
 			readErr = err
 		}
@@ -450,26 +460,37 @@ func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Rea
 	end := info.Offset + n
 	now := s.Now()
 	if err := errors.Join(f.Sync(), os.Chtimes(path, now, now), os.Chtimes(path+".info", now, now)); err != nil {
-		return info.Offset, nil, err
+		return info.Offset, "", err
 	}
-	saveDigest(path, h, end)
-	return end, h, readErr
+	if at == info.Offset {
+		saveDigest(path, h, end)
+		if end == info.Size {
+			return end, hex.EncodeToString(h.Sum(nil)), readErr
+		}
+	}
+	return end, "", readErr
 }
 
-// The digest record lets a resumed upload skip rehashing its prefix. It is
-// trusted only when written after the last change to the bytes.
-func (s *Store) digestThrough(ctx context.Context, path string, f *os.File, size int64) (hash.Hash, error) {
-	at, h := loadDigest(path, f)
-	if at > size {
-		at, h = 0, sha256.New()
+func (s *Store) verifyUpload(ctx context.Context, ref Ref) error {
+	root, err := os.OpenRoot(s.Root)
+	if err != nil {
+		return err
 	}
-	n, err := io.Copy(h, contextReader{ctx, io.NewSectionReader(f, at, size-at)})
-	if err == nil && n != size-at {
-		err = io.ErrUnexpectedEOF
+	defer root.Close()
+	f, err := OpenRegular(root, filepath.Join("uploads", ref.SHA256))
+	if err != nil {
+		return err
 	}
-	return h, err
+	defer f.Close()
+	actual, err := Copy(ctx, io.Discard, f, ref.SizeBytes)
+	if err == nil && actual != ref {
+		return ErrIntegrity
+	}
+	return err
 }
 
+// Trust a digest record only when it was written after the last change to
+// the upload bytes.
 func loadDigest(path string, data *os.File) (int64, hash.Hash) {
 	h := sha256.New()
 	record, err := os.Lstat(path + digestSuffix)
