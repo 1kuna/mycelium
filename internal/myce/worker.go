@@ -270,7 +270,7 @@ func (p *process) cancelStarting() {
 }
 
 func (p *process) stop(now time.Time, grace time.Duration, kill bool) {
-	p.stopDirective(now, grace, kill, false)
+	p.applyStop(now, grace, kill, false, false, "")
 }
 func (p *process) moveLocally(now time.Time, reason MoveReason, save bool) {
 	p.applyStop(now, p.localMoveGrace(), false, false, save, reason)
@@ -287,28 +287,26 @@ func (p *process) localMoveGrace() time.Duration {
 }
 
 func (p *process) applyStop(now time.Time, grace time.Duration, kill, userCancel, saveAndExit bool, reason MoveReason) {
-	if userCancel || reason == "" && !saveAndExit {
-		p.stopDirective(now, grace, kill, userCancel)
-		return
-	}
 	p.cancelStarting()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.deliverMoveLocked(now, grace, kill, saveAndExit, reason)
+	p.deliverMoveLocked(now, grace, kill, userCancel, saveAndExit, reason)
 }
 
-func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, save bool, reason MoveReason) {
-	if p.userCancel {
+func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, userCancel, save bool, reason MoveReason) {
+	if p.userCancel && !userCancel && (reason != "" || save) {
 		return
+	}
+	p.userCancel = p.userCancel || userCancel
+	if p.userCancel {
+		reason, save = "", false
 	}
 	if p.stopAdmission != nil {
 		p.stopAdmission()
 	}
-	if reason != "" {
-		p.moveReason = reason
-	}
+	p.moveReason = reason
 	p.polite = p.polite || reason == moveUnavailable
-	p.stopGroup = p.ownerStop == ownerPressureStop || p.job.ID != "" && !p.job.Spec.Needs.cpuOnly()
+	p.stopGroup = !p.userCancel && (p.ownerStop == ownerPressureStop || p.job.ID != "" && !p.job.Spec.Needs.cpuOnly())
 	save = save && p.job.Spec.localFiles() && (p.custodian == nil || p.custodian.snapshot().SaveAndExit)
 	p.moveSave = save
 	if save {
@@ -323,10 +321,10 @@ func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, sa
 				grace = measuredMoveGrace(&p.job)
 			}
 		}
-		// The first save has no measured cost yet. Let the checkpoint
-		// helper exit cooperatively; upload after exit is outside this grace.
+		// Use the ordinary stop budget for a first save. The detached process
+		// measures its own checkpoint, and upload after exit is outside grace.
 		if grace <= 0 || p.custodian != nil {
-			grace = checkpointExitGrace
+			grace = StopGrace
 		} else {
 			// SaveSeconds measures local I/O. TERM still has to reach a safe
 			// boundary, and the preceding save's ack can arrive on a separate
@@ -334,13 +332,8 @@ func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, sa
 			grace = min(grace, math.MaxInt64-workerEventPollWindow) + workerEventPollWindow
 		}
 		if p.stopped {
-			return // The first delivery owns the grace, including an unmeasured save.
+			return // The first delivery owns the grace.
 		}
-	}
-	// A planned XPU move may ask the payload to save at its own safe point.
-	// We have no kernel-idle proof that could authorize a forced kill.
-	if p.xpu {
-		grace, kill = checkpointExitGrace, false
 	}
 	p.stopLocked(now, grace, kill)
 }
@@ -350,27 +343,10 @@ func (p *process) stopService(now time.Time, grace time.Duration) {
 		return // The service owns the connection, not this detached execution.
 	}
 	p.cancelStarting()
-	if p.stopAdmission != nil {
-		p.stopAdmission()
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.shutdown = true
-	p.moveReason, p.moveSave = "", false
-	p.stopGroup = !p.job.Spec.Needs.cpuOnly() && !p.userCancel
-	p.stopLocked(now, grace, false)
-}
-func (p *process) stopDirective(now time.Time, grace time.Duration, kill, userCancel bool) {
-	p.cancelStarting()
-	if p.stopAdmission != nil {
-		p.stopAdmission()
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.userCancel = p.userCancel || userCancel
-	p.moveReason, p.moveSave = "", false
-	p.stopGroup = p.job.ID != "" && !p.job.Spec.Needs.cpuOnly() && !p.userCancel
-	p.stopLocked(now, grace, kill)
+	p.deliverMoveLocked(now, grace, false, false, false, "")
 }
 func (p *process) enforceGrace(now time.Time) {
 	p.mu.Lock()
@@ -394,12 +370,23 @@ func (p *process) refreshEscapers(now time.Time) {
 }
 
 func (p *process) stopLocked(now time.Time, grace time.Duration, kill bool) {
+	// XPU has no kernel-idle proof. Only a checkpoint-aware payload can
+	// receive a cooperative signal. Otherwise wait for natural exit.
+	if p.xpu {
+		grace, kill, p.stopAt = -1, false, nil
+	}
 	if p.custodian != nil {
 		p.custodian.stopLocked(p, now, grace, kill)
 		return
 	}
 	if p.stopAdmission != nil {
 		p.stopAdmission()
+	}
+	if p.xpu {
+		if !p.moveSave || p.native != nil && p.native.main == nil {
+			return
+		}
+		p.stopGroup = false // Address the checkpoint signal to the main payload.
 	}
 	if p.stopRequested.IsZero() {
 		p.stopRequested = now
@@ -1265,7 +1252,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	} else if err = w.reportNativeCustody(j, s.state.Session, identity, identity, "started", cmd.Process.Pid); err != nil {
 		return nil, abort(s.startFailure(j, launchRefused, err))
 	}
-	p := &process{checkpointStopDir: s.dir, clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: w.Machine.GPU == "xpu" && !j.Spec.Needs.cpuOnly(), cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
+	p := &process{checkpointStopDir: s.dir, clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: backend == "xpu", cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
 	var savedStopAt *time.Time
 	var savedUserCancel bool
 	p.saveStopIntent = func(deadline *time.Time, userCancel bool) error {

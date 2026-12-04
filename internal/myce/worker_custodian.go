@@ -352,7 +352,7 @@ func (w Worker) adoptCustodian(s *workerStore) (*process, error) {
 		g.teardown = detachedTeardownTimes(s.dir, v.State)
 	}
 	g.updateStore(s)
-	p := &process{job: *s.state.Job, custodian: g, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
+	p := &process{job: *s.state.Job, xpu: startupDeviceBackend(w, *s.state.Job) == "xpu", custodian: g, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
 	g.control, g.controlSaved = attemptControl(g.dir, id, jobKey(p.job))
 	// Use the same proxy after launch and restart. Reading a result always checks
 	// its original attempt/session; a live PID is never inferred from its number.

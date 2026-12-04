@@ -138,14 +138,7 @@ func (q *Queue) maintainDeviceMaintenance() {
 		if !q.deviceAdmissionBlocked(allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)) {
 			continue
 		}
-		q.touchJob(j.ID)
-		for i := range j.Copies {
-			c := &j.Copies[i]
-			if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session && c.StopCause == "" {
-				c.StopCause = deviceMaintenanceStopCause
-			}
-		}
-		q.stop(j, deviceMaintenanceStopCause)
+		q.requestMove(j, moveRequest{cause: deviceMaintenanceStopCause, detail: deviceMaintenanceStopCause})
 		q.retainRelease(j)
 	}
 }

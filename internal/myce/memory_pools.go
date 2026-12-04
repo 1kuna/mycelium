@@ -1034,7 +1034,7 @@ func pooledSampleLimited(p *AttemptMemoryPeak) bool {
 	return memoryValue(p.SwapGB) > 0 || p.Pressure != nil && p.Pressure.CgroupSwapOutPages > 0 || e != nil && (e.Max > 0 || e.OOM > 0 || e.OOMKill > 0 || e.OOMGroupKill > 0)
 }
 
-func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
+func (q *Queue) legacyMemoryPressureFailure(j *Job) string {
 	e := q.memoryEvidencePending
 	if e == nil {
 		e = q.memoryEvidence
@@ -1059,19 +1059,16 @@ func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
 				cardLower = e.exact[card].Lower
 			}
 			if (allowance <= 0 || 2*lower <= allowance) && (cardLower == 0 || 2*cardLower <= m.TotalMemoryGB) {
-				q.requeue(j, memoryPressureCause, false)
-				return
+				return ""
 			}
 			routes++
 			largestLowerBound = max(largestLowerBound, lower, cardLower)
 		}
 	}
 	if routes == 0 {
-		q.requeue(j, memoryPressureCause, false)
-		return
+		return ""
 	}
-	j.State, j.DiagnosticCode = "failed", "memory_capacity"
-	j.Reason = fmt.Sprintf("memory_capacity: %.3f GiB measured under memory pressure, and the retry charge exceeds every eligible memory pool", largestLowerBound)
+	return fmt.Sprintf("memory_capacity: %.3f GiB measured under memory pressure, and the retry charge exceeds every eligible memory pool", largestLowerBound)
 }
 
 // HostRAMGate pairs the physical read with the worker's competing custody at

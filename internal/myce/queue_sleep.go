@@ -79,7 +79,14 @@ func (q *Queue) workerSleeping(ctx context.Context, notice workerSleepNotice) er
 			if j.State == "running" {
 				q.recordHostRun(j, now, true)
 			}
-			q.requestMove(j, moveSleep, workerSleepingReason)
+			q.touchJob(j.ID)
+			j.StopAt = &now // A waking worker must clean up this exact execution.
+			if q.launchCapacityPending(j) && !cancelled(j) && !wallTimeStopped(j) && !wallTimeExpired(j, now) {
+				q.retainRelease(j)
+				q.requeueLaunchCapacity(j)
+				continue
+			}
+			q.finishMove(j, moveEnd{reason: moveSleep, detail: workerSleepingReason, retain: true})
 		}
 		for _, call := range q.calls {
 			if call.Machine == m.ID && call.Session == m.Session && call.Error == "" {

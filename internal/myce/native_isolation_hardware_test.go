@@ -222,7 +222,7 @@ func TestNativeIsolationHardware(t *testing.T) {
 			finished := false
 			defer func() {
 				if !finished {
-					p.stopDirective(w.Clock.Now(), 0, true, true)
+					p.applyStop(w.Clock.Now(), 0, true, true, false, "")
 					select {
 					case f := <-p.done:
 						if f.err != nil || f.result.ReleasePending {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -108,5 +110,30 @@ func TestCustodianWorkerReplacementDoesNotStopUnadoptedAttempt(t *testing.T) {
 	_, _ = (Worker{}).startCustodian(ctx, s, j)
 	if _, err := os.Stat(filepath.Join(custodianDir(dir), custodianName(id, "control"))); !os.IsNotExist(err) {
 		t.Fatal("worker context cancellation stopped detached work", err)
+	}
+}
+
+func TestXPUStopDrainsWhenNoCooperativeSaveIsAvailable(t *testing.T) {
+	// Exercise the worker's signal path with an owned CPU fixture process.
+	cmd := exec.Command("sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	_, clock := fixture(t)
+	p := &process{job: Job{ID: "attempt", Spec: spec("experiment")}, cmd: cmd, xpu: true, clock: clock}
+	p.applyStop(clock.Now(), StopGrace, false, false, false, moveLeave)
+	clock.Advance(StopGrace)
+	p.enforceGrace(clock.Now())
+	p.applyStop(clock.Now(), 0, true, true, false, moveCancel)
+	if p.stopped || p.killed || p.stopAt != nil || len(p.outcome.Signals) != 0 {
+		t.Fatal("XPU stop signalled a payload without a cooperative save contract")
+	}
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatal("XPU payload lost custody", err)
 	}
 }

@@ -465,7 +465,7 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 		}
 		if j.State == "stopping" {
 			if j.ReleaseConfirmed {
-				q.retry(j, j.Reason)
+				q.finishMove(j, moveEnd{detail: j.Reason})
 				continue
 			}
 			reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))

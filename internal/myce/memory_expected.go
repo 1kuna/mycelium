@@ -567,22 +567,19 @@ func (q *Queue) learnMemoryStop(j *Job, r Result, m *Machine, key memoryEvidence
 }
 
 func (q *Queue) retryMemoryStop(j *Job, learned bool) {
-	m := q.s.Machines[j.Machine]
 	var measured time.Duration
 	if stop := priorityStop(j); stop != nil && stop.MemoryPool != nil {
 		measured = time.Duration(max(stop.MemoryPool.SampleSeconds, stop.MemoryPool.GraceSeconds) * float64(time.Second))
 	}
-
-	if learned {
-		if wallTimeStopped(j) || yieldMatches(j) {
-			q.retry(j, j.Reason)
-		} else {
-			q.requeue(j, memoryPressureCause, false)
+	if !learned {
+		if reason := q.legacyMemoryPressureFailure(j); reason != "" {
+			j.State, j.DiagnosticCode, j.Reason = "failed", "memory_capacity", reason
+			return
 		}
-	} else {
-		q.requeueLegacyMemoryPressure(j)
 	}
-	if j.State == "queued" && m != nil {
-		q.avoidHost(j, m, memoryPressureCause, measured)
+	end := moveEnd{reason: movePoolPressure, detail: memoryPressureCause, avoid: memoryPressureCause, avoidFor: measured}
+	if learned && yieldMatches(j) {
+		end.reason, end.detail = "", j.Reason
 	}
+	q.finishMove(j, end)
 }

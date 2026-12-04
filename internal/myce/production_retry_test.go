@@ -8,14 +8,15 @@ import (
 )
 
 func TestProductionInfrastructureRetryLimit(t *testing.T) {
-	for _, mode := range []string{"interrupted", "lost", "worker-restart", "queue-restart", "leave", "operator", "polite"} {
+	for _, mode := range []string{"interrupted", "lost", "worker-restart", "queue-restart", "leave", "graceful-leave", "operator", "polite"} {
 		t.Run(mode, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := machine("one", "fake")
 			m.HostID = "host"
 			s := spec("production")
 			s.SubmissionKey = "same-stage"
-			s.Resumable = false
+			gracefulLeave := mode == "graceful-leave"
+			s.Resumable = gracefulLeave
 			submitted := submit(t, q, s)
 			for attempt := 1; attempt <= 3; attempt++ {
 				running := check(t, q, m, nil).Job
@@ -58,8 +59,8 @@ func TestProductionInfrastructureRetryLimit(t *testing.T) {
 						t.Fatal(err)
 					}
 				default:
-					if mode == "leave" {
-						if err := q.Leave(m.ID, true); err != nil {
+					if mode == "leave" || gracefulLeave {
+						if err := q.Leave(m.ID, !gracefulLeave); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -69,22 +70,25 @@ func TestProductionInfrastructureRetryLimit(t *testing.T) {
 						t.Fatal(err)
 					}
 					// A leaving worker is replaced by a new session before its next pull.
-					if mode == "leave" {
+					if mode == "leave" || gracefulLeave {
 						m.ID, m.Session = fmt.Sprintf("leave-%d", attempt), fmt.Sprintf("leave-%d", attempt)
 					}
 				}
 				got := job(t, q, submitted.ID)
 				want := "queued"
-				if attempt == 3 {
+				retries := min(attempt, 2)
+				if gracefulLeave {
+					retries = 0
+				} else if attempt == 3 {
 					want = "failed"
 				}
-				if got.InfrastructureRetries != min(attempt, 2) || got.State != want || attempt == 3 && got.Reason != "infrastructure_retries_exhausted" {
-					t.Fatalf("after interruption %d: state=%s reason=%s, want %s", attempt, got.State, got.Reason, want)
+				if got.InfrastructureRetries != retries || got.State != want || want == "failed" && got.Reason != "infrastructure_retries_exhausted" {
+					t.Fatalf("after interruption %d: state=%s reason=%s retries=%d, want %s with %d retries", attempt, got.State, got.Reason, got.InfrastructureRetries, want, retries)
 				}
-				if attempt == 3 && (got.FinishedAt == nil || !got.FinishedAt.Equal(clock.Now())) {
+				if want == "failed" && (got.FinishedAt == nil || !got.FinishedAt.Equal(clock.Now())) {
 					t.Fatal("missing terminal time", got)
 				}
-				if attempt < 3 {
+				if want == "queued" {
 					if err := q.Complete(result(running, true)); !errors.Is(err, ErrStale) {
 						t.Fatal("late result accepted", err)
 					}
@@ -94,7 +98,12 @@ func TestProductionInfrastructureRetryLimit(t *testing.T) {
 					t.Fatal("key replay changed job", replay)
 				}
 			}
-			if got := check(t, q, m, nil).Job; got != nil {
+			got := check(t, q, m, nil).Job
+			if gracefulLeave {
+				if got == nil || got.ID != submitted.ID || got.Attempt != 4 {
+					t.Fatal("planned leave exhausted production retries", got)
+				}
+			} else if got != nil {
 				t.Fatal("fourth attempt assigned", got)
 			}
 		})

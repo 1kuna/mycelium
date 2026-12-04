@@ -130,17 +130,13 @@ func acceleratorStopGrace(d time.Duration) time.Duration {
 }
 
 func priorityStop(j *Job) *PriorityPreemption {
-	for _, c := range j.Copies {
-		if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
-			return c.PriorityStop
-		}
+	if c := currentAttemptCopy(j); c != nil {
+		return c.PriorityStop
 	}
 	return nil
 }
+
 func plannedPriorityStop(j *Job) bool { return priorityStop(j) != nil }
-func plannedStop(j *Job) bool {
-	return plannedMaintenanceStop(j) || plannedPriorityStop(j)
-}
 
 // Pending cleanup is planning credit only. A slow kill must eventually stop
 // attracting demand so another device can be reclaimed without releasing custody.
@@ -188,19 +184,15 @@ func (q *Queue) stopBatchFor(j *Job, demand *Job) {
 		}
 		return
 	}
-	if j.State == "running" {
-		for i := range j.Copies {
-			c := &j.Copies[i]
-			if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
-				c.StopCause = priorityPreemptionCause
-				c.PriorityStop = q.preemption(demand, j.ID)
-				c.Recoverable = false
-			}
-		}
-		j.PreemptionCount++
-		q.recordProductionBackoff(j, allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices), demand)
+	if j.State != "running" {
+		return
 	}
-	q.stopForDemand(j, movePreemption, demand.Spec.Priority, "making room for "+demand.Spec.Priority+" job")
+	j.PreemptionCount++
+	q.recordProductionBackoff(j, allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices), demand)
+	q.requestMove(j, moveRequest{
+		reason: movePreemption, cause: priorityPreemptionCause, priority: q.preemption(demand, j.ID),
+		forTier: demand.Spec.Priority, detail: "making room for " + demand.Spec.Priority + " job",
+	})
 }
 
 // The same enumeration as host maintenance supplies every stop adapter. Native
@@ -246,23 +238,16 @@ func (q *Queue) preemptObligation(p HostObligation, demand *Job) {
 		if !ok || l.Spec == nil || q.comparePriority(*l.Spec, demand.Spec) <= 0 {
 			return
 		}
-		// An unstarted offer has no process custody. Revoke its exact launch
-		// rather than inventing a cleanup wait that can block a free worker.
-		if !l.Started {
-			delete(q.s.PreparationPlans, l.Attempt)
-			return
-		}
-		if j := q.touchJob(l.Demand); j != nil && l.PriorityStop == nil {
-			if q.preemptionProtected(j.PreemptionCount, l.StartedAt) {
-				return
+		if l.Started && l.PriorityStop == nil {
+			if j := q.touchJob(l.Demand); j != nil {
+				if q.preemptionProtected(j.PreemptionCount, l.StartedAt) {
+					return
+				}
+				j.PreemptionCount++
+				q.recordProductionBackoff(j, allocationMachine(q.s.Machines[l.Machine], []string{l.Device}), demand)
 			}
-			j.PreemptionCount++
-			q.recordProductionBackoff(j, allocationMachine(q.s.Machines[l.Machine], []string{l.Device}), demand)
 		}
-		l.PriorityStop = q.preemption(demand, "preparation/"+l.Attempt)
-		now := q.clock.Now()
-		boundStop(&l.StopAt, now)
-		q.s.PreparationPlans[l.Attempt] = l
+		q.stopPreparation(l, q.preemption(demand, "preparation/"+l.Attempt))
 	default:
 		r := p.Result
 		if j := q.touchJob(r.ID); j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session {
@@ -337,14 +322,4 @@ func (q *Queue) preparationShared(m *Machine, demand *Job, l *HostLaunch) bool {
 		key = extensionPreparationKey(*e, m)
 	}
 	return l.Kind == "environment" && l.PreparationMemoryGB == 0 && l.Key == key
-}
-
-func (q *Queue) stopForDemand(j *Job, reason MoveReason, priority, detail string) {
-	if j.State != "running" {
-		return
-	}
-	q.touchJob(j.ID)
-	j.PriorityPolicy = q.priorityMatch(j.Spec)
-	q.s.Preemptions = append(q.s.Preemptions, Preemption{At: q.clock.Now(), Job: j.ID, Project: j.Spec.Project, For: priority})
-	q.requestMove(j, reason, detail)
 }

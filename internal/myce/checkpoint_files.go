@@ -271,9 +271,6 @@ func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request
 	serveAcceptedCheckpoint(w, r, store, rootPath, mirrorPath, destination, ref)
 }
 
-// A first local save has no timing evidence. Allow cooperative exit without
-// a force deadline. Final transfer has its own retry and custody protocol.
-const checkpointExitGrace time.Duration = -1
 const saveAndExitCapability = "checkpoint_save_and_exit_v1"
 
 func (q *Queue) saveAndExit(j *Job) bool {
@@ -368,12 +365,5 @@ func mayPublishRunningGeneration(root, receipt string, save FileCheckpoint) (boo
 }
 
 func (q *Queue) stoppingAttemptDirective(j *Job) AttemptDirective {
-	saveAndExit := q.saveAndExit(j)
-	now := q.clock.Now()
-	return AttemptDirective{
-		Execution: Execution{ID: j.ID, Attempt: j.Attempt},
-		Session:   j.Session, Stop: true, UserCancel: cancelled(j), PriorityStop: priorityStop(j),
-		MoveReason: attemptMove(j), SaveAndExit: saveAndExit, Kill: !saveAndExit && expired(j.StopAt, now),
-		GraceSeconds: max(0, j.StopAt.Sub(now).Seconds()),
-	}
+	return q.moveDirective(resultIdentity(j), *j.StopAt, q.clock.Now())
 }

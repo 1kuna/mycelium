@@ -429,19 +429,9 @@ func (q *Queue) maintainHostObligationFor(p HostObligation, deadline *time.Time,
 			return
 		}
 		if !cancelled(j) && (deadline != nil || j.StartedAt == nil) {
-			q.stopBatchForMaintenance(j, maintenanceStopCause, reason)
+			q.requestMove(j, moveRequest{reason: reason, cause: maintenanceStopCause, detail: maintenanceStopCause})
 		}
 		q.retainRelease(j)
-	}
-}
-
-func (q *Queue) stopBatchForMaintenance(j *Job, cause string, reason MoveReason) {
-	if j.State != "running" {
-		return
-	}
-	q.requestMove(j, reason, cause)
-	if c := currentAttemptCopy(j); c != nil && c.StopCause == "" {
-		c.StopCause = cause
 	}
 }
 

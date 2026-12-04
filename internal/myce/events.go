@@ -53,21 +53,18 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 			if ownerSession != session {
 				return
 			}
-			e := WorkerEvent{Session: session, StopAt: &deadline, Cursor: fmt.Sprintf("%s:%s:%d:%s:%t", session, id, attempt, deadline.Format(time.RFC3339Nano), !now.Before(deadline)), Execution: Execution{ID: id, Attempt: attempt}, GraceSeconds: max(0, deadline.Sub(now).Seconds()), Kill: !now.Before(deadline)}
-			if j := q.s.Jobs[id]; j != nil {
-				e.UserCancel = cancelled(j)
-				if e.UserCancel {
-					e.Cursor += ":cancel"
-				}
-				if j.Attempt == attempt && j.Machine == machine && j.Session == session && q.saveAndExit(j) {
-					e.SaveAndExit, e.Kill = true, false
-					e.Cursor += ":save"
-				}
-				for _, copy := range j.Copies {
-					if copy.Machine == machine && copy.Session == session && copy.Attempt == attempt {
-						e.PriorityStop, e.MoveReason = copy.PriorityStop, copy.MoveReason
-					}
-				}
+			d := q.moveDirective(Result{Execution: Execution{ID: id, Attempt: attempt}, Machine: machine, Session: session}, deadline, now)
+			e := WorkerEvent{
+				Execution: d.Execution, Session: session, StopAt: &deadline, GraceSeconds: d.GraceSeconds,
+				Kill: d.Kill, UserCancel: d.UserCancel, SaveAndExit: d.SaveAndExit, MoveReason: d.MoveReason,
+				PriorityStop: d.PriorityStop,
+				Cursor:       fmt.Sprintf("%s:%s:%d:%s:%t", session, id, attempt, deadline.Format(time.RFC3339Nano), !now.Before(deadline)),
+			}
+			if e.UserCancel {
+				e.Cursor += ":cancel"
+			}
+			if e.SaveAndExit {
+				e.Cursor += ":save"
 			}
 			if e.MoveReason != "" {
 				e.Cursor += ":" + string(e.MoveReason)

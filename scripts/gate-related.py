@@ -10,6 +10,10 @@ import sys
 # Sources whose tests live in differently named files. Each consumer must
 # still define tests.
 SUPPLEMENTAL_CONSUMERS = {
+    'internal/myce/attempt_move.go': ('scenario_backend_test.go', 'attempt_move_test.go',
+                                      'production_retry_test.go', 'host_maintenance_test.go'),
+    'internal/myce/device_fault.go': ('attempt_move_test.go',),
+    'internal/myce/events.go': ('control_clock_test.go', 'checkpoint_stop_dev_test.go'),
     # Measured XPU admission samples idle cards before any assignment (#2586).
     'internal/myce/host_inventory_observer.go': ('inventory_pacing_test.go',),
     'internal/myce/device_telemetry.go': ('inventory_pacing_test.go',),
@@ -40,7 +44,7 @@ SUPPLEMENTAL_CONSUMERS = {
     'internal/planner/snapshot.go': ('place_test.go', 'fairness_test.go', 'moves_test.go'),
     'internal/myce/worker_memory_refusal.go': ('launch_capacity_test.go',),
     'internal/myce/owner_signals_darwin.go': ('owner_freeze_test.go',),
-    'internal/myce/worker.go': ('machine_worker_test.go',),
+    'internal/myce/worker.go': ('machine_worker_test.go', 'worker_custodian_unit_test.go'),
     'internal/myce/observation_cache_budget.go': ('status_read_test.go',),
     'internal/myce/telemetry_budget.go': ('request_timing_test.go', 'queue_mutex_test.go'),
     'internal/myce/checkin_persistence_benchmark_test.go': ('queue_persistence_test.go',),
