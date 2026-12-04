@@ -64,6 +64,7 @@ SUPPLEMENTAL_CONSUMERS = {
 
 # Each production incident's fix selects the test that reproduces it.
 INCIDENT_TESTS = {
+    'host_maintenance_test.go': ('host_maintenance.go', 'client_host_maintenance.go', 'internal/cli/host.go'),  # #2503
     'worker_custodian_linux_test.go': ('worker_custodian.go', 'worker_custodian_recovery.go', 'worker_recovery.go'),  # #2583
     'measured_ram_test.go': ('engine.go', 'measured_ram.go', 'memory_pools.go', 'memory_stop.go', 'start_deadline.go'),  # #2584
     'startup_device_oom_test.go': ('attempt_outcome.go', 'attempt_resource.go', 'diagnostics.go', 'execution_findings.go',
