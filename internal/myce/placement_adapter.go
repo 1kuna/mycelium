@@ -796,7 +796,7 @@ func (q *Queue) learnedRuns(j *Job, machines []*Machine, evidence *memoryEvidenc
 			if j.Spec.extensionJob() {
 				extension = qualifiedExtension(j, view)
 			}
-			key, _ := pooledEvidenceKeyForExtension(j, view, extension)
+			key, work := pooledEvidenceKeyForExtension(j, view, extension)
 			if unifiedCUDAProduction(j, view) {
 				productionFloor = max(productionFloor, evidence.completedRAMFloor(key))
 			}
@@ -816,7 +816,6 @@ func (q *Queue) learnedRuns(j *Job, machines []*Machine, evidence *memoryEvidenc
 				return store[k]
 			}
 			exact, exactCard := series(evidence.exact, key), series(evidence.exact, card)
-			runs := evidenceRuns(platform, k.cards, exact.Peaks, exactCard.Peaks, took)
 			floor := func(s memoryEvidenceSeries) float64 {
 				peak := s.Lower
 				if s.Raise != nil {
@@ -824,11 +823,22 @@ func (q *Queue) learnedRuns(j *Job, machines []*Machine, evidence *memoryEvidenc
 				}
 				return 2 * peak
 			}
-			if ram, card := floor(exact), floor(exactCard); ram > 0 || card > 0 {
-				runs = append(runs, placement.Run{Platform: platform, Cards: k.cards, RAMFloor: ram, CardFloor: card})
+			cardPeaks := exactCard.Peaks
+			familyCardPeaks := series(evidence.family, card.familyKey()).Peaks
+			cardFloor := floor(exactCard)
+			if k.cards == 1 && needsXPUCardInputEvidence(j, card) {
+				// Only a covered input can share a single XPU card. Clean
+				// peaks for other inputs still teach host RAM.
+				cardPeaks, familyCardPeaks, cardFloor = nil, nil, 0
+				if size := evidence.expectedXPUCard(j, card, work, 0, 0, false); !size.Alone {
+					cardFloor = size.ChargeGB
+				}
 			}
-			history = append(history, runs...)
-			fam := evidenceRuns(platform, k.cards, series(evidence.family, key.familyKey()).Peaks, series(evidence.family, card.familyKey()).Peaks, 0)
+			history = append(history, evidenceRuns(platform, k.cards, exact.Peaks, cardPeaks, took)...)
+			if ram := floor(exact); ram > 0 || cardFloor > 0 {
+				history = append(history, placement.Run{Platform: platform, Cards: k.cards, RAMFloor: ram, CardFloor: cardFloor})
+			}
+			fam := evidenceRuns(platform, k.cards, series(evidence.family, key.familyKey()).Peaks, familyCardPeaks, 0)
 			family = append(family, fam...)
 		}
 	}
