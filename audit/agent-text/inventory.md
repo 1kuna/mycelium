@@ -77,16 +77,16 @@ The approved spec and maintainer rulings are protected in every category.
 | --- | --- | --- |
 | AGENTS 3–5 | J | Authority order and where to look up the current constraints. Preserve discovery. |
 | AGENTS 6 | J/E | Laptop accessibility is a design criterion. Fake-hardware smoke and scenarios cover specific paths. |
-| AGENTS 7–11 | D/J | The one-binary and staged storage architecture are specified in the design documents. The approved staging constraint is a judgment boundary. |
-| AGENTS 12–13 | E | Inject time for queue decisions. Check direct wall-clock use in queue methods and scheduling, placement and queue files. Keep OS observation exceptions at those call sites. |
-| AGENTS 14 | E/D | The named behavior is already exercised by fake-clock tests. Do not infer adequate coverage of every future path from a count of existing tests. |
-| AGENTS 15 | D/E | `myce dev` already exercises its real control path on fake inventory via `TestDevStandaloneSmoke` and worker scenarios. |
-| AGENTS 16 | J/E | Portable checkpoint format and ownership are an author-facing contract; torn generations, supersession and resumed publication have local probes. |
-| AGENTS 17 | E | Attempt identity is carried by `Execution`; `TestAttemptProtocolStaleResultByKey` checks stale rejection through the API. |
-| AGENTS 18–21 | E/J | Completion publication has a concurrency regression test. An arbitrary transitive call under the queue mutex requires design review; a syntax ban on file/network APIs would also reject valid local state commits. Keep the narrow reminder. |
-| AGENTS 22–26 | J/E | Release-matched skill is an integration dependency. Embedding, links and runnable examples are testable. Whether a changed user workflow needs a guide edit still takes judgment. |
-| AGENTS 28–32 | D/J | The development guide and workflow give the actual gates. The merge, release and test-tool discretion is policy and remains authoritative in the canonical record. |
-| AGENTS 34–38 | E/J | Child environment exclusion is already exercised in `job_env_test.go`. Public-data handling and preserving customer work require operator judgment. |
+| AGENTS 7–12 | D/J | The one-binary and staged storage architecture are specified in the design documents. The approved staging constraint is a judgment boundary. |
+| AGENTS 13–14 | E | Inject time for queue decisions. Check direct wall-clock use in queue methods and scheduling, placement and queue files. Keep OS observation exceptions at those call sites. |
+| AGENTS 15 | E/D | The named behavior is already exercised by fake-clock tests. Do not infer adequate coverage of every future path from a count of existing tests. |
+| AGENTS 16 | D/E | `myce dev` already exercises its real control path on fake inventory via `TestDevStandaloneSmoke` and worker scenarios. |
+| AGENTS 17 | J/E | Portable checkpoint format and ownership are an author-facing contract; torn generations, supersession and resumed publication have local probes. |
+| AGENTS 18 | E | Attempt identity is carried by `Execution`; `TestAttemptProtocolStaleResultByKey` checks stale rejection through the API. |
+| AGENTS 19–22 | E/J | Completion publication has a concurrency regression test. An arbitrary transitive call under the queue mutex requires design review; a syntax ban on file/network APIs would also reject valid local state commits. Keep the narrow reminder. |
+| AGENTS 23–26 | J/E | Release-matched skill is an integration dependency. Embedding, links and runnable examples are testable. Whether a changed user workflow needs a guide edit still takes judgment. |
+| AGENTS 28–33 | D/J | The development guide and workflow give the actual gates. The merge, release and test-tool discretion is policy and remains authoritative in the canonical record. |
+| AGENTS 35–39 | E/J | Child environment exclusion is already exercised in `job_env_test.go`. Public-data handling and preserving customer work require operator judgment. |
 | CLAUDE 1 | J | Cross-harness entry point. It imports the root instructions. |
 
 ### Documentation and skill claims
