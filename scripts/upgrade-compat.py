@@ -17,15 +17,16 @@ import tarfile
 import tempfile
 import time
 import traceback
+import urllib.error
 import urllib.request
 import urllib.parse
 
 REPO = Path(__file__).resolve().parent.parent
 # MY-42: exercise the exact adjacent release used during rolling upgrades.
 # Advance this pair together at each release.
-PREVIOUS = "0b579b2623cfb4666f68420ed43b2381e9c2a784"
-OLD_VERSION = "v3.1.0-rc.20261202.s100r6.72.1"
-VERSION = "v3.1.0-rc.20261203.s100r6.73"
+PREVIOUS = "de85af7bb9c2e9cab370f034a1ab79de6b8cae00"
+OLD_VERSION = "v3.1.0-rc.20261203.s100r6.73"
+VERSION = "v3.1.0-rc.20261204.s100r6.74"
 FIXTURE = REPO / "scripts/testdata/upgrade_compat_test.go.txt"
 FIXTURE_SUPPORT = "queue_state_fixture_test.go"
 # Top-level source the build needs; `skills` is the consumer skill embedded in
@@ -297,8 +298,8 @@ def run(args):
 
 
 def reservation_lists(candidate, previous, scratch):
-    # myce reserve was removed (single-path item 13). Either CLI gets the typed
-    # refusal, and records retained by the previous queue survive the upgrade.
+    # The previous CLI can refuse reserve locally with its own retired-feature
+    # error. Check the new queue's generic refusal directly.
     for name, queue, cli in (
         ("previous CLI with candidate queue", candidate, previous),
         ("candidate CLI with previous queue", previous, candidate),
@@ -312,10 +313,18 @@ def reservation_lists(candidate, previous, scratch):
                 command([str(cli[1]), "reserve", "list", "--queue", url, "--token", "upgrade-fixture"], env=env)
             except RuntimeError as error:
                 message = str(error).lower()
-                assert "unknown command" in message or "route_unknown" in message, (name, str(error)[-600:])
+                locally_retired = cli is previous and "reservation_removed" in message
+                assert "unknown command" in message or locally_retired, (name, str(error)[-600:])
             else:
-                raise AssertionError(f"{name}: myce reserve list was not rejected generically")
+                raise AssertionError(f"{name}: myce reserve list was accepted")
             if queue is candidate:
+                retired = urllib.request.Request(url + "/api/reservations", headers={"Authorization": "Bearer upgrade-fixture"})
+                try:
+                    with urllib.request.urlopen(retired, timeout=10):
+                        raise AssertionError("candidate queue accepted the retired reservations route")
+                except urllib.error.HTTPError as error:
+                    with error:
+                        assert error.code == 404 and json.load(error)["code"] == "route_unknown", name
                 request = urllib.request.Request(url + "/api/status?detail=full", headers={"Authorization": "Bearer upgrade-fixture"})
                 with urllib.request.urlopen(request, timeout=10) as response:
                     retained = {r["id"] for r in json.load(response).get("reservations") or []}
