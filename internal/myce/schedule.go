@@ -47,7 +47,8 @@ func (q *Queue) fitsResourcesChecked(j *Job, m *Machine, memory float64, report 
 // Shared target eligibility without the disk check. Storage diagnostics must
 // evaluate a shortage instead of discarding its host because of that shortage.
 func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targetFit) bool {
-	return report.check(toolsFit(j, m), "tools") &&
+	return report.check(!deviceFaultHostExcluded(j, m), "previous accelerator fault on this host") &&
+		report.check(toolsFit(j, m), "tools") &&
 		report.check(groupFits(j, m), "card group") &&
 		report.check(jobTargetMatches(j, m), "target") &&
 		report.check(nativeNetworkFits(j, m), "native network isolation") &&
