@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -121,7 +122,12 @@ func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 }
 
 func TestEntryRequirementReasonsResolve(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "adapter.yaml")
+	root := t.TempDir()
+	t.Chdir(root)
+	if err := os.Mkdir("source", 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "adapter.yaml")
 	for _, tc := range []struct {
 		name, value string
 		valid       bool
@@ -141,10 +147,48 @@ func TestEntryRequirementReasonsResolve(t *testing.T) {
 			if err := os.WriteFile(path, []byte(adapter), 0600); err != nil {
 				t.Fatal(err)
 			}
-			request, _, err := ResolveInput(path, "", "", true)
-			if err != nil || request.RequirementReasons["host"] != "approved parity check" {
+			request, findings, err := ResolveInput(path, "", "", true)
+			if err != nil || findings.sourceBlocked || request.RequirementReasons["host"] != "approved parity check" {
 				t.Fatalf("resolve lost requirement reasons: %v (%v)", request.RequirementReasons, err)
 			}
 		})
+	}
+}
+
+func TestAdapterResolveChecksGitHeadReadiness(t *testing.T) {
+	t.Chdir(t.TempDir())
+	git := func(args ...string) {
+		t.Helper()
+		if data, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, data)
+		}
+	}
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const adapter = "adapter.yaml"
+	document := strings.Replace(testCPUAdapter, `directory: "source"`, "git: HEAD", 1)
+	git("init")
+	write(adapter, document)
+	write("source.txt", "committed source")
+	git("add", ".")
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture")
+	write(adapter, document+"\n# live adapter edit")
+	if _, findings, err := ResolveInput(adapter, "", "", true); err != nil || findings.sourceBlocked {
+		t.Fatalf("clean source with an edited adapter: %+v, %v", findings, err)
+	}
+	write("untracked.txt", "untracked source")
+	request, findings, err := ResolveInput(adapter, "", "", true)
+	if err != nil || !findings.sourceBlocked {
+		t.Fatalf("dirty source was accepted: %+v, %v", findings, err)
+	}
+	report, err := ResolveLive(t.Context(), myce.Client{}, request, findings)
+	if err != nil || len(report.Targets) != 0 || report.Hold == nil || !slices.ContainsFunc(report.Findings, func(f myce.ResolveFinding) bool {
+		return f.Field == "source.readiness" && f.Side == "submitter" && strings.Contains(f.Problem, "git HEAD source is dirty")
+	}) {
+		t.Fatalf("resolve did not report blocked source: %+v, %v", report, err)
 	}
 }

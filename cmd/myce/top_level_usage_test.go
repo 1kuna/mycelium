@@ -20,18 +20,13 @@ func TestTopLevelUsage(t *testing.T) {
 	runCLI := func(arg string) (string, int) {
 		t.Helper()
 		cmd := exec.Command(os.Args[0], "-test.run=^TestTopLevelUsage$", "--", arg)
-		// The scrubbed environment would drop the gate's GORACE; without it each
-		// race-built child sleeps a full second at exit (#1086).
 		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "MYCE_USAGE_CHILD=1", "GORACE=atexit_sleep_ms=0"}
 		out, err := cmd.CombinedOutput()
-		if err == nil {
-			return string(out), 0
+		code := exitStatus(err)
+		if code == 0 {
+			requireNoError(t, err)
 		}
-		if e, ok := err.(*exec.ExitError); ok {
-			return string(out), e.ExitCode()
-		}
-		t.Fatal(err)
-		return "", -1
+		return string(out), code
 	}
 	version, code := runCLI("version")
 	if code != 0 || version == "" {

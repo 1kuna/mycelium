@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -35,29 +36,21 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 		binary = devTestBinary(t)
 	}
 	binary, err := filepath.Abs(binary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	const token = "standalone-smoke-fixture"
-	// Neither the child nor its jobs can see ambient MYCE_* values or user config.
-	// Fresh services and integration clients need not have /usr/sbin in PATH.
+	// Isolate authority and use the PATH of a fresh service.
 	env := []string{"PATH=/usr/bin:/bin", "HOME=" + root, "TMPDIR=" + root, "MYCE_TOKEN=" + token}
 	t.Setenv("MYCE_TOKEN", token)
-	// Exercise enrollment, command effects and release without waiting for the default heartbeat cadence.
 	cmd := exec.CommandContext(ctx, binary, "dev", "--heartbeat", "50ms", "--environment-cache-bytes", "1073741824", "--listen", "127.0.0.1:0", "--db", filepath.Join(root, "state", "queue.db"), "--checkpoints", filepath.Join(root, "checkpoints"), "--host-id", "smoke-host", "--file-store", filepath.Join(root, "files"), "--workers", "1", "--gpu", backend, "--fake-memory-gb", "8")
 	cmd.Dir, cmd.Env = root, env
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = time.Second
 	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	log, err := os.Create(filepath.Join(root, "stderr"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	defer log.Close()
 	// Run after the owned child has joined, while TempDir still exists.
 	t.Cleanup(func() {
@@ -67,14 +60,10 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 		}
 	})
 	cmd.Stderr = log
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, cmd.Start())
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	var client myce.Client
-	// Registered before any assertion: even a failing readiness/effect check must
-	// fence and join this exact child. No host service manager is invoked.
 	defer func() {
 		_ = cmd.Process.Signal(os.Interrupt)
 		select {
@@ -107,10 +96,11 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 		for scanner.Scan() {
 			parts := strings.Fields(scanner.Text())
 			if len(parts) >= 3 && parts[0] == "Mycelium" && parts[1] == "dev:" {
-				select {
-				case endpoint <- parts[2]:
-				default:
+				endpoint <- parts[2]
+				// Continue draining output after the one startup announcement.
+				for scanner.Scan() {
 				}
+				return
 			}
 		}
 	}()
@@ -128,17 +118,13 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 			}
 		}
 	}
-	// A per-request timeout is an unavailable observation, not a command
-	// failure. Keep observing within the unchanged total fixture deadline;
-	// authentication, decoding and other unexpected errors still fail at once.
+	// Keep observing request timeouts within the total fixture deadline.
 	readReady := func(err error) bool {
 		t.Helper()
 		if errors.Is(err, context.DeadlineExceeded) {
 			return false
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		return true
 	}
 	waitFor(func() bool {
@@ -160,14 +146,10 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 		t.Fatal("dev status CLI:", err)
 	}
 	var compact myce.CompactStatus
-	if err := json.Unmarshal(data, &compact); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, json.Unmarshal(data, &compact))
 	if row := compact.QueueRuntime; row == nil || row.State != "unmanaged" || row.Session != "" || row.Failure != "" || row.AgeSeconds != nil {
 		t.Fatalf("dev queue runtime row = %+v", row)
 	}
-	// The menu-bar app opens the status page at this queue address; a dev
-	// session has no installed worker, so no local host is named.
 	if local := compact.Local; local == nil || local.Queue != strings.TrimRight(client.URL, "/") || local.Host != "" {
 		t.Fatalf("dev status local = %+v", local)
 	}
@@ -177,8 +159,7 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	if err := unauthorized.Call(ctx, "GET", "/api/status", nil, nil); !errors.As(err, &apiError) || apiError.Status != 401 {
 		t.Fatal("readiness was not authenticated", err)
 	}
-	// Regression #480: the real dev API/runner must accept an OS-only target
-	// for both CPU commands and fake accelerator inventory.
+	// #480: OS-only targets work on both CPU and fake accelerators.
 	spec := myce.Spec{Name: "smoke-os-only", Project: "probe", Priority: "experiment", RequireTarget: true, Portable: true,
 		Targets: []myce.ExecutionTarget{{OS: runtime.GOOS}}}
 	spec.Needs.MemoryGB = 1
@@ -187,14 +168,11 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	} else {
 		spec.Needs.Platform.Any = true
 	}
-	// Success/release permits immediate attempt-scratch collection. Keep
-	// the command-effect observation in this fixture's own durable root.
+	// Write outside the attempt directory so release cannot collect the marker.
 	marker := filepath.Join(root, "command-effect")
 	spec.Run.Command = []string{"sh", "-c", `test -z "$MYCE_TOKEN" || exit 99; printf done > "$1"`, "sh", marker}
 	var job myce.Job
-	if err := client.Call(ctx, "POST", "/api/jobs", spec, &job); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, client.Call(ctx, "POST", "/api/jobs", spec, &job))
 	waitFor(func() bool {
 		var s myce.Snapshot
 		if !readReady(client.Call(ctx, "GET", "/api/status?detail=full", nil, &s)) {
@@ -220,23 +198,18 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	maintenanceSpec := spec
 	if backend == "cpu" {
 		proveDevPauseYield(t, ctx, binary, client, root, env)
-
 	}
 	var maintenance myce.HostMaintenanceStatus
 	expected := time.Date(2030, 1, 2, 15, 0, 0, 0, time.UTC)
-	if err := client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{
+	requireNoError(t, client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{
 		Action: "drain", Reason: "scheduled service", ExpectedReturn: &expected,
-	}, &maintenance); err != nil {
-		t.Fatal(err)
-	}
+	}, &maintenance))
 	waitFor(func() bool {
 		return readReady(client.Call(ctx, "GET", "/api/hosts/smoke-host/maintenance", nil, &maintenance)) && maintenance.Quiescent
 	})
 	maintenanceSpec.Name = "smoke-maintenance-hold"
 	var held myce.Job
-	if err := client.Call(ctx, "POST", "/api/jobs", maintenanceSpec, &held); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, client.Call(ctx, "POST", "/api/jobs", maintenanceSpec, &held))
 	waitFor(func() bool {
 		current, err := client.GetJob(ctx, held.ID)
 		if !readReady(err) || current.State != "queued" || current.Hold == nil {
@@ -246,9 +219,7 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 		return h.Kind == "needs_owner" && current.DiagnosticCode == "host_maintenance" && h.Owner == "operator" &&
 			strings.Contains(h.Reason, "scheduled service") && strings.Contains(h.Reason, expected.Format(time.RFC3339))
 	})
-	if err := client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{Action: "resume"}, &maintenance); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{Action: "resume"}, &maintenance))
 	waitFor(func() bool {
 		current, err := client.GetJob(ctx, held.ID)
 		if !readReady(err) {
@@ -262,33 +233,22 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	if backend == "fake" {
 		proveDevJoiningWorkerReconnect(t, ctx, root, env, client)
 	}
-	t.Log("PASS: standalone binary, authenticated API, command effect/exact release, consumer maintenance hold and resume; child and listener joined")
 }
 
-// Evidence comes only from this isolated fixture, but redact its credential and
-// temporary root even if a failing child accidentally writes them to stderr.
 func sanitizeSmokeEvidence(text, root, token string) string {
 	return strings.NewReplacer(token, "[fixture token]", root, "[fixture root]").Replace(text)
 }
 
-// The subprocess runs the real join command with fixture hardware inventory
-// and Bonjour discovery. The TLS front forwards requests to the dev queue.
 func TestDevJoiningWorkerFixture(t *testing.T) {
 	if os.Getenv("MYCE_TEST_DEV_JOINING_WORKER") != "1" {
 		return
 	}
-	at := 1
-	for at < len(os.Args) && os.Args[at] != "--" {
-		at++
-	}
-	if at == len(os.Args) {
+	at := slices.Index(os.Args, "--")
+	if at < 0 {
 		t.Fatal("missing worker arguments")
 	}
 	probe := myce.MachineProbe{OS: runtime.GOOS, Arch: runtime.GOARCH}
-	err := cli.RunWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, cli.RunWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{}))
 }
 
 type unavailableJoiningDiscovery struct{}
@@ -300,30 +260,20 @@ func (unavailableJoiningDiscovery) Browse(context.Context) ([]string, error) {
 func proveDevJoiningWorkerReconnect(t *testing.T, ctx context.Context, root string, env []string, dev myce.Client) {
 	t.Helper()
 	identity, err := myce.LoadJoiningIdentity(filepath.Join(root, "joining-identity"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	defer listener.Close()
 	origin, err := url.Parse(dev.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	front, _, err := myce.ServeJoining(listener, httputil.NewSingleHostReverseProxy(origin), identity)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	defer front.Close()
 	// Use a hostname to exercise the parallel saved-address and Bonjour paths.
 	address := "https://localhost:" + fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	path := filepath.Join(root, "worker-invitation.json")
 	i := myce.Invitation{Version: 1, Fingerprint: identity.Fingerprint(), Token: dev.Token}
-	if err := myce.WriteInvitation(path, i); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, myce.WriteInvitation(path, i))
 
 	const name = "joined-dev-worker"
 	var firstSession string
@@ -337,9 +287,7 @@ func proveDevJoiningWorkerReconnect(t *testing.T, ctx context.Context, root stri
 			cmd.Dir, cmd.Env = root, append(env, "MYCE_TEST_DEV_JOINING_WORKER=1", "MYCE_TEST_ROOT="+os.Getenv("MYCE_TEST_ROOT"))
 			var output strings.Builder
 			cmd.Stdout, cmd.Stderr = &output, &output
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, cmd.Start())
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
 			joined := false
@@ -380,5 +328,4 @@ func proveDevJoiningWorkerReconnect(t *testing.T, ctx context.Context, root stri
 			}
 		}()
 	}
-	t.Log("PASS: a joined worker restarted and checked in over pinned HTTPS with Bonjour unavailable")
 }

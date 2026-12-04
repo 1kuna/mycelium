@@ -52,7 +52,9 @@ func (a CLI) wait(ctx context.Context, args []string) error {
 				return nil
 			}
 			if *asJSON {
-				return encoder.Encode(state.Job())
+				job := state.Job()
+				job.RefreshStatusAdvice()
+				return encoder.Encode(job)
 			}
 			out := a.Err
 			if state.Terminal() {

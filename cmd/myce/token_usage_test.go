@@ -18,9 +18,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 	t.Setenv("MYCE_TOKEN", token)
 	t.Setenv("MYCE_QUEUE", "http://127.0.0.1:1")
 	invitation := filepath.Join(t.TempDir(), "joining.json")
-	if err := os.WriteFile(invitation, []byte(`{"version":1,"fingerprint":"`+strings.Repeat("0", 64)+`","token":"`+invitationToken+`"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(invitation, []byte(`{"version":1,"fingerprint":"`+strings.Repeat("0", 64)+`","token":"`+invitationToken+`"}`), 0600))
 	t.Setenv("MYCE_JOINING_FILE", invitation)
 	// Exercise commands with authority flags, including commands sharing a FlagSet.
 	commands := []string{
@@ -66,9 +64,7 @@ func captureUsageOutput(t *testing.T, args []string) (string, string, error) {
 func captureJoiningOutput(t *testing.T, command func() error) string {
 	t.Helper()
 	out, _, err := captureCLIOutput(t, command)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	return out
 }
 
@@ -77,9 +73,7 @@ func captureCLIOutput(t *testing.T, command func() error) (string, string, error
 	var files [2]*os.File
 	for i := range files {
 		f, err := os.CreateTemp(t.TempDir(), "output")
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		defer f.Close()
 		files[i] = f
 	}
@@ -93,9 +87,7 @@ func captureCLIOutput(t *testing.T, command func() error) (string, string, error
 	var output [2]string
 	for i, f := range files {
 		data, readErr := os.ReadFile(f.Name())
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
+		requireNoError(t, readErr)
 		output[i] = string(data)
 	}
 	return output[0], output[1], err

@@ -107,6 +107,7 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	if status == nil {
 		return err
 	}
+	status.RefreshStatusAdvice()
 	if action == "status" && !wait && !status.Healthy {
 		err = hostStatusError(*status)
 	}

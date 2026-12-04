@@ -14,7 +14,7 @@ Detail for "Submit" in [the guide](../SKILL.md#1-submit).
 
 Put requirements, class, command and files at the top level of an entry or
 spec, and opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#advanced-settings).
-`myce spec check --resolve --entry NAME .mycelium/adapter.yaml` asks the queue,
+`myce spec check --resolve --entry NAME .mycelium/adapter.yaml` checks source readiness, then asks the queue,
 read-only, where the entry can run and names anything missing.
 
 For CI on merges to main, commit an entry with the suite command and use the

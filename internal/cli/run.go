@@ -134,5 +134,5 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		_, err = fmt.Fprintln(a.Out, job.ID)
 		return err
 	}
-	return a.followRunJob(ctx, client.Client, job.ID, s.Project, s.SubmissionKey, waitMode, *outDir)
+	return a.followRunJob(ctx, client.Client, job, s.Project, s.SubmissionKey, waitMode, *outDir)
 }

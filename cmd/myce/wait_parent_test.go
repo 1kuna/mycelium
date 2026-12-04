@@ -23,9 +23,7 @@ func TestWaitParentProcessHelper(t *testing.T) {
 	if mode == "parent" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestWaitParentProcessHelper$")
 		cmd.Env = append(os.Environ(), "MYCE_PARENT_TEST_MODE=child")
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, cmd.Start())
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(filepath.Join(dir, "release")); err == nil {

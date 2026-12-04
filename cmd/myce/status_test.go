@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,15 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
 func TestStatusJSONQueueCapabilities(t *testing.T) {
 	root := t.TempDir()
 	q, err := myce.Open(filepath.Join(root, "queue.db"), root, myce.RealClock{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	t.Cleanup(func() { q.Close() })
 	current := httptest.NewServer(myce.API{Queue: q, Token: "test-only"}.Handler())
 	defer current.Close()
@@ -52,15 +50,11 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"status", "--json", "--queue", tc.queue, "--token", "test-only"}, tc.flags...)
 			output, _, err := captureUsageOutput(t, args)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, err)
 			var status struct {
 				QueueCapabilities []string `json:"queue_capabilities"`
 			}
-			if err := json.Unmarshal([]byte(output), &status); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, json.Unmarshal([]byte(output), &status))
 			if slices.Contains(status.QueueCapabilities, "paused_start_window_frozen") != tc.frozen {
 				t.Fatalf("queue_capabilities = %v, want frozen windows = %t", status.QueueCapabilities, tc.frozen)
 			}
@@ -73,27 +67,13 @@ func TestStatusFullIDsAndOneBasedAttempts(t *testing.T) {
 		fmt.Fprint(w, `{"hyphas":[{"id":"sample-worker","gpu":"cpu","free_memory_gb":0,"availability":"disabled by operator"}],"counts":{"running":1,"waiting":1},"jobs":[{"id":"12345678abcdef","name":"work","project":"p","state":"running","attempt":1,"command_started":true},{"id":"abcdefgh123456","name":"waiting","project":"p","state":"queued","command_started":false}]}`)
 	}))
 	defer server.Close()
-	saved := os.Stdout
-	defer func() { os.Stdout = saved }()
 	for _, full := range []bool{false, true} {
-		f, e := os.CreateTemp(t.TempDir(), "status")
-		if e != nil {
-			t.Fatal(e)
-		}
-		os.Stdout = f
 		args := []string{"status", "--queue", server.URL, "--token", "test-only"}
 		if full {
 			args = append(args, "--full")
 		}
-		if e = cli.Run(args); e != nil {
-			t.Fatal(e)
-		}
-		f.Close()
-		data, e := os.ReadFile(f.Name())
-		if e != nil {
-			t.Fatal(e)
-		}
-		output := string(data)
+		output, _, err := captureUsageOutput(t, args)
+		requireNoError(t, err)
 		if strings.Contains(output, "12345678abcdef") != full {
 			t.Fatal(output)
 		}
@@ -112,11 +92,7 @@ func TestLogsNoneOperatorOutput(t *testing.T) {
 			fmt.Fprint(w, `{"id":"private-job","state":"succeeded","spec":{"logs":"none"}}`)
 			return
 		}
-		if r.URL.Path == "/api/status" {
-			fmt.Fprint(w, `{"jobs":[{"id":"private-job","state":"succeeded","spec":{"name":"private","logs":"none"}},{"id":"default-job","state":"queued","spec":{"name":"default"}}]}`)
-			return
-		}
-		fmt.Fprint(w, `[]`)
+		t.Errorf("unexpected request for disabled logs: %s", r.URL.Path)
 	}))
 	defer server.Close()
 	out, _, err := captureUsageOutput(t, []string{"logs", "private-job", "--follow", "--queue", server.URL, "--token", "test-only"})
@@ -125,9 +101,6 @@ func TestLogsNoneOperatorOutput(t *testing.T) {
 	}
 }
 
-// Default status for one job has one reason line: its binding reason and next action.
-// Evidence, the isolation note and variant rows once
-// filled a dozen lines and 700 characters per read (gap 3); --history keeps them.
 func TestStatusJobShowsMissingCheckpointFloor(t *testing.T) {
 	job := myce.Job{ID: "checkpoint-job", State: "paused", Pause: &myce.JobPause{
 		CheckpointFloor: &myce.CheckpointFloorMissing{Required: 7, Observed: 6},
@@ -154,7 +127,7 @@ func TestStatusJobShowsMissingCheckpointFloor(t *testing.T) {
 func TestStatusJobShowsOneReasonLine(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"id":"waiting-job-0123456789","state":"queued","queued":"2026-11-12T00:00:00Z","isolation":"unsandboxed: evidence-isolation",
-"hold":{"kind":"native_qualification","owner":"queue","reason":"its native check abc on host-a is queued","clears":"the native check passes","next":"wait; nothing to do","detail":"evidence-detail"},
+"hold":{"kind":"host_disabled","owner":"queue","reason":"host-a is disabled for maintenance","clears":"the host is on","next":"operator: run myce host resume host-a when maintenance is done","detail":"evidence-detail"},
 "variant_eligibility":[{"extension":"x@1","host":"host-b","reasons":["evidence-variant"]}],
 "priority_policy":{"tier":"experiment","selector":"*/*","revision":1},
 "deadline_guidance":{"deadline_policy":{"tier":"deadline"},"eta":"unknown","message":"evidence-advisory"},
@@ -163,25 +136,11 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 	defer server.Close()
 	read := func(args ...string) string {
 		t.Helper()
-		saved := os.Stdout
-		defer func() { os.Stdout = saved }()
-		f, err := os.CreateTemp(t.TempDir(), "status")
-		if err != nil {
-			t.Fatal(err)
-		}
-		os.Stdout = f
-		if err = cli.Run(append([]string{"status", "--queue", server.URL, "--token", "test-only"}, args...)); err != nil {
-			t.Fatal(err)
-		}
-		f.Close()
-		data, err := os.ReadFile(f.Name())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
+		args = append([]string{"status", "--queue", server.URL, "--token", "test-only"}, args...)
+		return captureJoiningOutput(t, func() error { return cli.Run(args) })
 	}
 	out := read("waiting-job-0123456789")
-	if !strings.Contains(out, "its native check abc on host-a is queued; next: wait; nothing to do") ||
+	if !strings.Contains(out, "host-a is disabled for maintenance; next: operator: run myce host on host-a when maintenance is done") ||
 		strings.Count(out, "\n") != 1 || strings.Contains(out, "evidence-") {
 		t.Fatalf("expected one state, reason and action: %s", out)
 	}
@@ -193,32 +152,21 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 	}
 }
 
-// Local health findings print before status contacts the queue, so they
-// still report this machine's broken service while the queue is down.
 func TestStatusReportsLocalHealthDuringQueueOutage(t *testing.T) {
 	home := t.TempDir()
 	dir := filepath.Join(home, ".local", "share", "mycelium", "worker")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	// A Linux unit name no manager on the test host is running.
+	requireNoError(t, os.MkdirAll(dir, 0700))
 	config, _ := json.Marshal(myce.ServiceConfig{Role: "worker", Config: filepath.Join(dir, "config.json"),
 		Service: filepath.Join(home, "myce-worker@absent-fixture.service"), Detection: myce.Detection{OS: "linux"}})
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), config, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(filepath.Join(dir, "config.json"), config, 0600))
 	binary := devTestBinary(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "status")
 	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "MYCE_QUEUE=http://127.0.0.1:1", "MYCE_TOKEN=fixture"}
 	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
+	requireNoError(t, cmd.Start())
 	defer cmd.Process.Kill()
 	line, err := bufio.NewReader(stdout).ReadString('\n')
 	if err != nil || !strings.HasPrefix(line, "health: worker service:") {
@@ -226,18 +174,12 @@ func TestStatusReportsLocalHealthDuringQueueOutage(t *testing.T) {
 	}
 }
 
-// Replay older queue responses. Preserve the CLI's compact and job views and
-// print selected sections exactly as the queue projected them.
 func TestStatusJSONWithPreviousQueue(t *testing.T) {
 	file, err := os.Open(filepath.Join("testdata", "status-r6.72.1.json.gz"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	defer file.Close()
 	unzipped, err := gzip.NewReader(file)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	var fixture struct {
 		Responses map[string]string `json:"responses"`
 		Cases     map[string]struct {
@@ -245,8 +187,10 @@ func TestStatusJSONWithPreviousQueue(t *testing.T) {
 			Stdout string   `json:"stdout"`
 		} `json:"cases"`
 	}
-	if err := json.NewDecoder(unzipped).Decode(&fixture); err != nil {
-		t.Fatal(err)
+	requireNoError(t, json.NewDecoder(unzipped).Decode(&fixture))
+	requireNoError(t, unzipped.Close())
+	if len(fixture.Cases) < 8 {
+		t.Fatalf("fixture has %d cases", len(fixture.Cases))
 	}
 	requests := make(chan string, len(fixture.Cases))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -261,21 +205,14 @@ func TestStatusJSONWithPreviousQueue(t *testing.T) {
 		fmt.Fprint(w, body)
 	}))
 	defer server.Close()
-	if len(fixture.Cases) < 8 {
-		t.Fatalf("fixture has %d cases", len(fixture.Cases))
-	}
 	for name, tc := range fixture.Cases {
 		t.Run(name, func(t *testing.T) {
 			args := append([]string{"status", "--json", "--queue", server.URL, "--token", "test-only"}, tc.Flags...)
 			output, _, err := captureUsageOutput(t, args)
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, err)
 			got := strings.ReplaceAll(output, server.URL, "QUEUE_URL")
 			want := tc.Stdout
 			request := <-requests
-			// The CLI no longer projects queue JSON, even when an older queue
-			// includes fields the current queue leaves out of a selected section.
 			if slices.Contains(tc.Flags, "--sections") {
 				want = fixture.Responses[request]
 			}

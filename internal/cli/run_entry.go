@@ -59,5 +59,5 @@ func (a CLI) runAuthored(ctx context.Context, req runEntry) (resultErr error) {
 		reused = " (reused)"
 	}
 	fmt.Fprintf(a.Err, "%s submitted%s: project %s, key %s\n", receipt.JobID, reused, receipt.Project, receipt.Key)
-	return a.followRunJob(ctx, c.Client, receipt.JobID, receipt.Project, receipt.Key, true, req.OutDir)
+	return a.followRunJob(ctx, c.Client, &myce.Job{ID: receipt.JobID, Spec: receipt.Spec}, receipt.Project, receipt.Key, true, req.OutDir)
 }

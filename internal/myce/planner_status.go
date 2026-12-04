@@ -120,7 +120,7 @@ func plannerHold(r planner.Reason) *Hold {
 			h.Detail = "the worker must have space above its disk floor"
 		}
 	case planner.CannotRun:
-		h.Kind, h.Owner, h.Clears, h.Next = "no_eligible_host", ownerConsumer, "a compatible route becomes available", "run myce resolve to check compatibility"
+		h.Kind, h.Owner, h.Clears, h.Next = "no_eligible_host", ownerConsumer, "a compatible route becomes available", "run myce spec check --resolve FILE to check compatibility"
 	}
 	if r.Next != "" {
 		h.Next = r.Next

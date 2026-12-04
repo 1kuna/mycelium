@@ -45,7 +45,7 @@ func (state WaitState) Terminal() bool { return terminal(state.State) }
 
 // StatusLine renders the wait projection with any attempt stall evidence.
 func (state WaitState) StatusLine() string {
-	line := JobStatusLine(state.Job())
+	line := statusAdvice(JobStatusLine(state.Job()))
 	if state.Stall != nil {
 		line += " " + state.Stall.String()
 	}

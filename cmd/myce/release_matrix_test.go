@@ -7,12 +7,8 @@ import (
 
 func TestReleaseBuildTargetsList(t *testing.T) {
 	output := captureJoiningOutput(t, func() error { return releaseCommand([]string{"build-targets"}) })
-	lines := strings.Split(strings.TrimSpace(output), "\n")
-	if len(lines) == 0 {
-		t.Fatal("empty release build matrix")
-	}
 	seen := map[string]bool{}
-	for _, line := range lines {
+	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 3 || fields[2] != "0" && fields[2] != "1" {
 			t.Fatal("invalid build target row")
@@ -23,7 +19,6 @@ func TestReleaseBuildTargetsList(t *testing.T) {
 		}
 		seen[key] = true
 	}
-	// Required adapters remain mandatory; the test has no fixed target count.
 	for _, key := range []string{"linux/amd64", "linux/arm64", "darwin/arm64"} {
 		if !seen[key] {
 			t.Fatal("missing required adapter", key)

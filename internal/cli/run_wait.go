@@ -42,12 +42,14 @@ func redact(message, token string) string {
 
 // followRunJob composes the same wait, log and result operations exposed as
 // separate commands. A signal detaches the observer and leaves execution alone.
-func (a CLI) followRunJob(ctx context.Context, c myce.Client, id, project, key string, contract bool, outDir string) error {
+func (a CLI) followRunJob(ctx context.Context, c myce.Client, receipt *myce.Job, project, key string, contract bool, outDir string) error {
 	ctx, cancel := a.parentContext(ctx)
 	defer cancel()
+	id := receipt.ID
 	var state myce.WaitState
 	var after int64
 	err := c.WaitJobs(ctx, nil, []string{id}, 0, myce.WaitObserver{
+		Receipt: receipt,
 		State: func(next myce.WaitState, _, detailChanged, _ bool) error {
 			state = next
 			if detailChanged {

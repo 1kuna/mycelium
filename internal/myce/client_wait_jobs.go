@@ -15,6 +15,9 @@ var (
 )
 
 type WaitObserver struct {
+	// Receipt is the successful submission's evidence for a job that may
+	// not yet be visible in the queue's wait index.
+	Receipt *Job
 	// Connection reports the first retryable failure and nil on recovery.
 	Connection func(error)
 	// State reports revisions and indicates which consumer-visible fields changed.
@@ -33,6 +36,12 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 	var limit time.Time
 	if timeout > 0 {
 		limit = clock.Now().Add(timeout)
+	}
+	hasReceipt := len(ids) == 1 && observe.Receipt != nil && ids[0] == observe.Receipt.ID
+	if hasReceipt && observe.Receipt.Spec.Deadline != nil {
+		if deadline := *observe.Receipt.Spec.Deadline; limit.IsZero() || deadline.Before(limit) {
+			limit = deadline
+		}
 	}
 	pending := make(map[string]WaitState, len(ids))
 	for _, id := range ids {
@@ -74,7 +83,8 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 			return ErrWaitJobsTimeout
 		}
 		if err != nil {
-			if !RetryStatusRead(err) {
+			visibilityPending := hasReceipt && len(seen) == 0 && jobNotVisible(err)
+			if !visibilityPending && !RetryStatusRead(err) {
 				return errors.New("wait: " + ClientErrorCause(err))
 			}
 			if !disconnected && observe.Connection != nil {

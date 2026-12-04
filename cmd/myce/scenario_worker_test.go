@@ -32,8 +32,6 @@ func TestScenarioWorker(t *testing.T) {
 		runCLI := func(endpoint string, args ...string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, os.Getenv("TEST_MYCE_SCENARIO_BINARY"), args...)
 			cmd.Dir = root
-			// We join each subprocess. Race reports still fail the command;
-			// omit the runtime's one-second sleep on every successful exit.
 			cmd.Env = []string{"HOME=" + root, "PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0",
 				"MYCE_QUEUE=" + endpoint, "MYCE_TOKEN=" + client.Token}
 			return cmd.CombinedOutput()
@@ -57,17 +55,11 @@ func TestScenarioWorker(t *testing.T) {
 
 func runDevWorkerScenario(t *testing.T, scenarioName string) {
 	helper, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	module, err := filepath.Abs("../../clients/python/src")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	binary := devTestBinary(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -81,11 +73,9 @@ func runDevWorkerScenario(t *testing.T, scenarioName string) {
 	}
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
-	started := time.Now()
 	if data, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("dev worker scenario: %v\n%s", err, data)
 	}
-	t.Logf("dev worker scenario completed in %s", time.Since(started).Round(time.Millisecond))
 }
 
 func runWorkerMoveScenario(t *testing.T, ctx context.Context, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error)) {
@@ -97,9 +87,7 @@ func runWorkerMoveScenario(t *testing.T, ctx context.Context, client scenario.Cl
 		t.Fatalf("wait for inline command: %v\n%s", err, data)
 	}
 	input, err := client.PutInput(ctx, []byte("fixture"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	spec := scenario.Spec{
 		Name: "moving-command", Project: "scenarios",
 		Advanced: &scenario.Advanced{Resumable: true, CheckpointPolicy: "local_files"},
@@ -127,21 +115,15 @@ else:
         checkpoint.save(8)
 `}
 	receipt, err := client.Submit(ctx, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	var first *scenario.Job
 	for {
 		first, err = client.GetJobForStatus(ctx, receipt.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		var logs []struct {
 			Text string `json:"text"`
 		}
-		if err = client.Call(ctx, http.MethodGet, "/api/jobs/"+receipt.ID+"/logs", nil, &logs); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, client.Call(ctx, http.MethodGet, "/api/jobs/"+receipt.ID+"/logs", nil, &logs))
 		ready := false
 		for _, line := range logs {
 			ready = ready || strings.Contains(line.Text, "ready-for-move")
@@ -152,9 +134,7 @@ else:
 		if first.State == "failed" || first.State == "cancelled" {
 			t.Fatalf("command stopped before saving: %s", first.State)
 		}
-		if err = waitPause(ctx, 50*time.Millisecond); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, waitPause(ctx, 50*time.Millisecond))
 	}
 	health, err := runCLI(client.URL, "host", "status", "dev-host")
 	var activeHost struct {
@@ -168,13 +148,9 @@ else:
 		After: &scenario.PieceDependency{Job: receipt.ID, Outputs: map[string]string{"upstream.txt": "result.txt"}}}
 	dependent.Run.Command = []string{"true"}
 	source, err := json.Marshal(dependent)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	specPath := filepath.Join(root, "pending.json")
-	if err := os.WriteFile(specPath, source, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(specPath, source, 0600))
 	sent, err := runCLI(client.URL, "submit", specPath)
 	if err != nil {
 		t.Fatalf("submit: %v\n%s", err, sent)
@@ -203,9 +179,7 @@ else:
 		t.Fatalf("wait should time out without cancelling the job: %v\n%s", err, data)
 	}
 	leaveUpstream, err := url.Parse(client.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	leaveProxy := httputil.NewSingleHostReverseProxy(leaveUpstream)
 	leaveOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/api/workers/"+first.Machine+"/leave" {
@@ -224,9 +198,7 @@ else:
 		t.Fatalf("wait should report the moved job once: %v\n%s", err, data)
 	}
 	var finished scenario.Job
-	if err = client.Call(ctx, http.MethodGet, "/api/jobs/"+receipt.ID, nil, &finished); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, client.Call(ctx, http.MethodGet, "/api/jobs/"+receipt.ID, nil, &finished))
 	if finished.State != "succeeded" || finished.Machine == first.Machine || finished.Attempt != first.Attempt+1 {
 		t.Fatalf("expected the same job to finish on a peer, got %s attempt %d on %s", finished.State, finished.Attempt, finished.Machine)
 	}
@@ -262,9 +234,7 @@ else:
 	}
 
 	upstream, err := url.Parse(client.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
 	proxy.ModifyResponse = func(res *http.Response) error {
 		if res.Request.Method == http.MethodGet && res.StatusCode == http.StatusOK &&
@@ -290,14 +260,10 @@ func runWorkerCancelScenario(t *testing.T, ctx context.Context, client scenario.
 	cancellable := scenario.Spec{Name: "cancellable-command", Project: "scenarios", SubmissionKey: "cancel-running"}
 	cancellable.Run.Command = []string{"sleep", "300"}
 	cancelled, err := client.Submit(ctx, cancellable)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	for {
 		job, err := client.GetJobForStatus(ctx, cancelled.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		if job.StartedAt != nil && job.State == "running" {
 			break
 		}
@@ -323,10 +289,7 @@ func runWorkerCancelScenario(t *testing.T, ctx context.Context, client scenario.
 }
 
 func runWorkerSourceScenario(t *testing.T, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error)) {
-	for _, tc := range []struct{ kind, document string }{
-		{
-			"adapter",
-			fmt.Sprintf(`project: scenarios
+	document := fmt.Sprintf(`project: scenarios
 entries:
   stage:
     source: {directory: source}
@@ -335,63 +298,50 @@ entries:
     needs: {cpu_cores: 1, memory_gb: 1}
     targets: [{os: %s, arch: %s, platform: cpu}]
     outputs: {result.txt: results}
-`, runtime.GOOS, runtime.GOARCH),
-		},
+`, runtime.GOOS, runtime.GOARCH)
+	source := filepath.Join(root, "source")
+	requireNoError(t, os.MkdirAll(source, 0700))
+	for path, contents := range map[string]string{
+		"source/run.sh": `test -z "$MYCE_TOKEN" && cat input.txt > result.txt`,
+		"fixture.txt":   "staged input",
+		"adapter.yaml":  document,
 	} {
-		t.Run(tc.kind, func(t *testing.T) {
-			source := filepath.Join(root, "source")
-			if err := os.MkdirAll(source, 0700); err != nil {
-				t.Fatal(err)
-			}
-			for path, contents := range map[string]string{
-				"source/run.sh":   `test -z "$MYCE_TOKEN" && cat input.txt > result.txt`,
-				"fixture.txt":     "staged input",
-				tc.kind + ".yaml": tc.document,
-			} {
-				if err := os.WriteFile(filepath.Join(root, path), []byte(contents), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			out, err := runCLI(client.URL, "portability", "--adapter", "adapter.yaml", "--entry", "stage", "--json")
-			if err != nil || !json.Valid(out) {
-				t.Fatalf("portability did not return a JSON review: %v\n%s", err, out)
-			}
-			before, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			upstream, err := url.Parse(client.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			proxy := httputil.NewSingleHostReverseProxy(upstream)
-			readOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPost && r.URL.Path == "/api/resolve" {
-					proxy.ServeHTTP(w, r)
-					return
-				}
-				t.Errorf("spec check sent an unexpected request: %s %s", r.Method, r.URL.Path)
-				http.Error(w, "expected read-only resolve", http.StatusBadRequest)
-			}))
-			defer readOnly.Close()
-			out, err = runCLI(readOnly.URL, "spec", "check", "--resolve", "--entry", "stage", "--json", "adapter.yaml")
-			var report myce.ResolveReport
-			if err != nil || json.Unmarshal(out, &report) != nil || !slices.ContainsFunc(report.Targets, func(t myce.ResolveTarget) bool { return t.Eligible }) {
-				t.Fatalf("spec check: %v\n%s", err, out)
-			}
-			after, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
-			if err != nil || string(before) != string(after) {
-				t.Fatal("spec check changed adapter", err)
-			}
-			dest := filepath.Join(root, tc.kind+"-outputs")
-			out, err = runCLI(client.URL, "run", "--adapter", "adapter.yaml", "--wait", "--out", dest)
-			if err != nil {
-				t.Fatalf("run %s: %v\n%s", tc.kind, err, out)
-			}
-			if bytes, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(bytes) != "staged input" {
-				t.Fatalf("%s staged result = %q (%v)", tc.kind, bytes, err)
-			}
-		})
+		requireNoError(t, os.WriteFile(filepath.Join(root, path), []byte(contents), 0600))
+	}
+	out, err := runCLI(client.URL, "portability", "--adapter", "adapter.yaml", "--entry", "stage", "--json")
+	if err != nil || !json.Valid(out) {
+		t.Fatalf("portability did not return a JSON review: %v\n%s", err, out)
+	}
+	before, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
+	requireNoError(t, err)
+	upstream, err := url.Parse(client.URL)
+	requireNoError(t, err)
+	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	readOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/resolve" {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		t.Errorf("spec check sent an unexpected request: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "expected read-only resolve", http.StatusBadRequest)
+	}))
+	defer readOnly.Close()
+	out, err = runCLI(readOnly.URL, "spec", "check", "--resolve", "--entry", "stage", "--json", "adapter.yaml")
+	var report myce.ResolveReport
+	if err != nil || json.Unmarshal(out, &report) != nil || !slices.ContainsFunc(report.Targets, func(t myce.ResolveTarget) bool { return t.Eligible }) {
+		t.Fatalf("spec check: %v\n%s", err, out)
+	}
+	after, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
+	if err != nil || string(before) != string(after) {
+		t.Fatal("spec check changed adapter", err)
+	}
+	dest := filepath.Join(root, "adapter-outputs")
+	out, err = runCLI(client.URL, "run", "--adapter", "adapter.yaml", "--wait", "--out", dest)
+	if err != nil {
+		t.Fatalf("run adapter: %v\n%s", err, out)
+	}
+	if bytes, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(bytes) != "staged input" {
+		t.Fatalf("adapter staged result = %q (%v)", bytes, err)
 	}
 	t.Run("inline-output", func(t *testing.T) {
 		dest := filepath.Join(root, "inline-outputs")
@@ -407,7 +357,6 @@ entries:
 		if exitStatus(err) != 7 || !strings.Contains(string(out), "before-exit") {
 			t.Fatalf("command exit and logs: %v\n%s", err, out)
 		}
-
 	})
 
 	t.Run("submit-files", func(t *testing.T) {
@@ -417,9 +366,7 @@ run: {command: [sh, -c, 'test -z "$MYCE_TOKEN" && cat payload > result.txt']}
 inputs: {payload: fixture.txt}
 outputs: {result.txt: results}
 `
-		if err := os.WriteFile(filepath.Join(root, "job.yaml"), []byte(job), 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, os.WriteFile(filepath.Join(root, "job.yaml"), []byte(job), 0600))
 		out, err := runCLI(client.URL, "submit", "job.yaml", "--files-from", root)
 		if err != nil {
 			t.Fatalf("submit local inputs: %v\n%s", err, out)
