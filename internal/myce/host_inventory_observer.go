@@ -121,19 +121,22 @@ func (m *hostInventoryObserver) requestTelemetry(machine *Machine, jobs []Job) {
 	}
 }
 
-func (m *hostInventoryObserver) stepTelemetry(ctx context.Context) {
-	if m.sampleTelemetry == nil {
-		return
-	}
-	// A fresh sample retains its original age and serves every decision in
-	// that window. Pending work must still be drained after demand disappears.
-	if m.telemetry.pending == nil && (!m.telemetryDemand || len(m.lane.value) == 0 || m.telemetry.fresh(m.lane.clock.Now()) && slices.ContainsFunc(m.telemetry.value, func(d MachineDevice) bool {
-		return deviceTelemetryFresh(d.Telemetry, m.lane.clock.Now())
-	})) {
-		return
+// Report whether telemetry needs its own wakeup, even between probes.
+func (m *hostInventoryObserver) stepTelemetry(ctx context.Context) bool {
+	if m.sampleTelemetry == nil || (!m.telemetryDemand && m.telemetry.pending == nil) {
+		return false
 	}
 	devices, _ := hostInventorySnapshot(&m.lane)
-	m.telemetry.stepWhen(ctx, func(ctx context.Context) ([]MachineDevice, error) { return m.sampleTelemetry(ctx, devices) }, m.telemetryDemand)
+	demand := m.telemetryDemand && slices.ContainsFunc(devices, xpuTelemetryDevice)
+	completed, _ := m.telemetry.stepWhen(ctx, func(ctx context.Context) ([]MachineDevice, error) {
+		return m.sampleTelemetry(ctx, devices)
+	}, demand)
+	if completed {
+		// Leave one sampling period for the replacement to arrive before the
+		// old reading expires. Inventory backoff does not govern live headroom.
+		m.telemetry.timing.next = m.telemetry.at.Add(deviceMemorySamplePeriod)
+	}
+	return demand || m.telemetry.pending != nil
 }
 
 func (m *hostInventoryObserver) snapshotWithObservation() ([]MachineDevice, error, *InventoryObservation) {
@@ -170,15 +173,12 @@ func (m *hostInventoryObserver) run(ctx context.Context, source func(context.Con
 	ctx = context.WithValue(ctx, inventoryProgressKey{}, &m.progress)
 	m.lane.equal = sameInventoryObservation
 	m.telemetry.clock = m.lane.clock
-	// Reuse the wire contract's freshness window. The measured lane may slow
-	// expensive/unchanging observations; it cannot renew old sharing evidence.
-	m.telemetry.timing = probeTiming{base: max(deviceMemorySampleFreshFor, m.lane.timing.controlPeriod()), cores: m.lane.timing.cores}
+	m.telemetry.timing = probeTiming{base: deviceMemorySamplePeriod, cores: m.lane.timing.cores}
 	for {
 		m.mu.Lock()
 		m.lane.step(ctx, source)
 		wait, done := m.lane.waitDuration(), m.lane.done
-		m.stepTelemetry(ctx)
-		if m.telemetry.pending != nil {
+		if m.stepTelemetry(ctx) {
 			wait = min(wait, m.telemetry.waitDuration())
 		}
 		telemetryDone := m.telemetry.done
