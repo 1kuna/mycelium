@@ -168,13 +168,14 @@ func TestMovePathCauses(t *testing.T) {
 			if got.State != tc.end || got.InfrastructureRetries != tc.retries || got.Losses != tc.losses {
 				t.Fatalf("state=%s reason=%q retries=%d losses=%d", got.State, got.Reason, got.InfrastructureRetries, got.Losses)
 			}
-			// The old attempt's late success never counts, even once the next
-			// attempt runs elsewhere: it is refused and commits no outcome. A
-			// cancelled job takes it only as a release receipt.
+			// The old attempt's late success never counts once the next
+			// attempt runs. A cancelled job takes it only as a release receipt.
 			if tc.end == "queued" {
 				target := machine("two", "fake")
-				if tc.cause == causeInterrupted {
-					target = m // A generic interruption can retry on the same worker.
+				switch tc.cause {
+				case priorityPreemptionCause, memoryPressureCause, causeUpgrade, causeInterrupted:
+					// The synthetic stop leaves this route eligible after release.
+					target = m
 				}
 				if next := check(t, q, target, nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
 					t.Fatalf("no next attempt: %+v", next)

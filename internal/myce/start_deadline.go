@@ -168,7 +168,7 @@ func (q *Queue) maintainStartDeadlines() {
 		if j.State == "queued" && j.Spec.StartBy != nil && !absoluteStartBy(j) {
 			why := plan.Waiting[j.ID]
 			waiting := why.Kind == placement.WaitingForRoom && why.Code != "silent" && why.Code != "memory_unknown" ||
-				j.Spec.Priority == "production" && (why.Code == "machine_off" || why.Code == "card_off") ||
+				j.Spec.Priority == "production" && (why.Code == hostMaintenanceJobHold || why.Code == "machine_off" || why.Code == "card_off") ||
 				why.Code == "release" || why.Code == "move" || why.Code == "rank"
 			if j.StartCapacityWaiting != waiting {
 				q.touchJob(j.ID)
