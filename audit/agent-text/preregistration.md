@@ -108,3 +108,13 @@ it are distinct audiences that this task does not exercise. This experiment
 cannot authorize removing their unique instructions. Keep source contracts
 and unique operational procedures pending a representative task. Report
 other removal proposals without applying them.
+
+## Isolation correction before the scored batch
+
+The first launch used the Codex default catalog. Its prompt included four
+stock skill descriptions in every condition even though host skill discovery
+was off. One A session reached the grader and the B session was stopped while
+working. Both are excluded as setup diagnostics. The replacement batch
+disables the bundled skills by path in every fresh home. A registers only the
+repository's skill and B and C have empty catalogs. Neither the task,
+conditions' repository text nor the grading and pruning rules changed.
