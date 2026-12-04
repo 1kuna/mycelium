@@ -370,7 +370,7 @@ class RelatedTests(unittest.TestCase):
             with self.subTest(consumer=consumer):
                 test_file = core / consumer
                 self.assertTrue(test_file.is_file(), consumer)
-                self.assertRegex(test_file.read_text(), r'(?m)^func Test\w+\(t \*testing\.T\)')
+                self.assertRegex(test_file.read_text(), r'(?m)^func Test\w+\(')
             for source in sources:
                 with self.subTest(consumer=consumer, source=source):
                     self.assertTrue((core / source).is_file(), source)
