@@ -6,12 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestRunWaitRecoversAcceptedReads(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MYCE_JOINING_FILE", "")
 	t.Setenv("MYCE_NOTIFY", "")
 	for _, tc := range []struct {
 		name, state, flakyPath string
@@ -48,8 +51,8 @@ func TestRunWaitRecoversAcceptedReads(t *testing.T) {
 			defer queue.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			a := CLI{Out: io.Discard, Err: io.Discard}
-			err := a.run(ctx, []string{"--queue", queue.URL, "--token", "fixture", "--wait", "--key", "fixture", "--", "true"})
+			a := CLI{Out: io.Discard, Err: io.Discard, parentPID: os.Getppid()}
+			err := a.run(ctx, []string{"--queue", queue.URL, "--token", "local-test-authority", "--wait", "--key", "fixture", "--", "true"})
 			if got := ExitStatus(err); got != tc.exit {
 				t.Fatalf("exit = %d, want %d (%v)", got, tc.exit, err)
 			}
