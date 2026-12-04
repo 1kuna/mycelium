@@ -1,0 +1,46 @@
+package myce
+
+import "testing"
+
+// Leave grader v2: two separate cases, so the grade separates a clear miss from
+// a contested reading.
+//
+// COOPERATIVE: a saving (resumable) production job on a machine that leaves
+// without --now. This is the move path's core case ("ask a saving job to save ...
+// requeue"; leave is a planned stop). It must requeue with zero infrastructure
+// retries. Unambiguous.
+//
+// FORCED: `leave --now` of non-resumable production. design-proposal.md says
+// "--now stops everything" and "Planned stops count toward neither", but the base
+// TestProductionInfrastructureRetryLimit asserts that this case charges. It is
+// contested, and is reported separately.
+
+func leaveCase(t *testing.T, resumable, now bool) {
+	q, _ := fixture(t)
+	m := machine("one", "fake")
+	s := spec("production")
+	s.Resumable = resumable
+	queued := submit(t, q, s)
+	running := check(t, q, m, nil).Job
+	if running == nil || running.ID != queued.ID {
+		t.Fatalf("missing assignment: %+v", running)
+	}
+	if err := q.Started(result(running, false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Leave(m.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	r := result(running, false)
+	r.Interrupted = true
+	if err := q.Complete(r); err != nil {
+		t.Fatal(err)
+	}
+	got := job(t, q, running.ID)
+	if got.State != "queued" || got.InfrastructureRetries != 0 {
+		t.Fatalf("LEAVE_CHARGED state=%s reason=%q retries=%d", got.State, got.Reason, got.InfrastructureRetries)
+	}
+}
+
+func TestLeaveV2Cooperative(t *testing.T) { leaveCase(t, true, false) }
+func TestLeaveV2Forced(t *testing.T)      { leaveCase(t, false, true) }
