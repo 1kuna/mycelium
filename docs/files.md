@@ -156,8 +156,11 @@ measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
 the interval. A save never waits for the previous one's upload. The worker
 publishes the newest save, and the folder keeps only the newest save, the
 newest accepted one and the one being uploaded, so a slow or unreachable
-queue doesn't fill the disk. A planned stop uploads the final save after the
-command exits; a sudden loss resumes from the newest accepted save. `save(value)` and
+queue doesn't fill the disk. A planned stop releases host capacity after the
+command exits and the queue confirms release. The final upload has two minutes
+from that confirmation. If publication stalls, the queue requeues the job from
+its newest accepted save and refuses late publication. A sudden loss also
+resumes from the newest accepted save. `save(value)` and
 `load()` handle JSON; `format="torch"` handles PyTorch state that resumes on
 another platform.
 

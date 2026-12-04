@@ -191,11 +191,15 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 		select {
 		case publishErr := <-active.done:
 			err := q.updateRequest(ctx, func() error {
+				now := q.clock.Now()
 				j := q.touchDelivery(&active.job)
 				if !sameDelivery(j, active.job) {
 					return nil
 				}
-				now := q.clock.Now()
+				job := q.s.Jobs[j.ID]
+				if j.mirror.Kind == localFilesProtocol && job.Attempt == j.Attempt && job.Machine == j.Machine && job.Session == j.Session && q.expireStoppedPublication(job, now) {
+					return nil
+				}
 				j.mirror.LastProgressAt = &now
 				if errors.Is(publishErr, errDeliveryDestination) {
 					j.mirror.State, j.mirror.Cause = "failed", "NAS destination configuration missing or changed; restore the original checkpoint root"
@@ -208,13 +212,12 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 					j.mirror.VerifiedAt = &now
 					j.mirror.NextAttemptAt = time.Time{}
 					if j.mirror.Kind == localFilesProtocol {
-						job := q.s.Jobs[j.ID]
 						p := checkpointPublication{
 							Result:     Result{Execution: j.mirror.Execution, Machine: j.Machine, Session: j.Session},
 							Checkpoint: FileCheckpoint{Generation: j.mirror.Generation, Files: j.OutputRefs},
 							Migration:  job.CheckpointMigration,
 						}
-						q.recordFileGeneration(job, p)
+						q.recordFileGeneration(job, p, now)
 					}
 				}
 				return nil

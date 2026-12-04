@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"time"
 
 	"mycelium/internal/jobfiles"
 )
@@ -16,8 +17,8 @@ import (
 // These adapters project queue records into jobfiles without changing their
 // SQLite or worker-wire representation.
 
-func jobFileGenerationStateLocked(q *Queue, j *Job, p checkpointPublication) (jobfiles.GenerationState, error) {
-	_, live := q.fileGenerationCopy(j, p)
+func jobFileGenerationStateLocked(q *Queue, j *Job, p checkpointPublication, now time.Time) (jobfiles.GenerationState, error) {
+	_, live := q.fileGenerationCopy(j, p, now)
 	view := jobfiles.GenerationView{FenceLive: live}
 	if live {
 		view.Migration = j.CheckpointMigration
@@ -52,7 +53,7 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 		return sharedFileStoreUnready()
 	}
 	q.mu.RLock()
-	state, err := jobFileGenerationStateLocked(q, q.s.Jobs[p.ID], p)
+	state, err := jobFileGenerationStateLocked(q, q.s.Jobs[p.ID], p, q.clock.Now())
 	q.mu.RUnlock()
 	if err != nil || state != jobfiles.GenerationUpload {
 		return err
@@ -77,7 +78,8 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 			return ErrStale
 		}
 		j := q.touchJob(p.ID)
-		state, err := jobFileGenerationStateLocked(q, j, p)
+		now := q.clock.Now()
+		state, err := jobFileGenerationStateLocked(q, j, p, now)
 		if err != nil || state != jobfiles.GenerationUpload {
 			return err
 		}
@@ -87,7 +89,7 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 		if !q.fileCheckpoints && p.Checkpoint.Generation > 0 {
 			return q.acceptCheckpointMirror(j, p)
 		}
-		q.recordFileGeneration(j, p)
+		q.recordFileGeneration(j, p, now)
 		return nil
 	})
 

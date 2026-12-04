@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"mycelium/internal/jobfiles"
 )
@@ -44,7 +45,7 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 	}
 	q.mu.RLock()
 	root := q.root
-	plan, mirror, err := q.directCheckpointLocked(p, request.CheckOnly && !request.Commit)
+	plan, mirror, err := q.directCheckpointLocked(p, request.CheckOnly && !request.Commit, q.clock.Now())
 	q.mu.RUnlock()
 	if err != nil || request.CheckOnly || plan.State != jobfiles.GenerationUpload {
 		return plan, err
@@ -85,7 +86,8 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 		return plan, directCheckpointUnavailable(err)
 	}
 	err = q.updateRequest(ctx, func() error {
-		current, _, err := q.directCheckpointLocked(p, false)
+		now := q.clock.Now()
+		current, _, err := q.directCheckpointLocked(p, false, now)
 		if err != nil || current.State == jobfiles.GenerationAccepted {
 			return err
 		}
@@ -93,7 +95,6 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 			return ErrStale
 		}
 		j := q.touchJob(p.ID)
-		now := q.clock.Now()
 		mirror.Delivery.State, mirror.Delivery.VerifiedAt = "verified", &now
 		if j.CheckpointMirrors == nil {
 			j.CheckpointMirrors = map[string]*CheckpointMirror{}
@@ -102,7 +103,7 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 		if runner := currentAttemptCopy(j); runner != nil && saveDuration(seconds) > 0 {
 			runner.CheckpointSaveSeconds = seconds
 		}
-		q.recordFileGeneration(j, p)
+		q.recordFileGeneration(j, p, now)
 		return nil
 	})
 	if err == nil {
@@ -113,9 +114,9 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 
 // Called under q.mu. A pre-start query may discover support for deferred
 // migration. Only Started authorizes publication or a verified resume point.
-func (q *Queue) directCheckpointLocked(p checkpointPublication, checkOnly bool) (checkpointDirectPlan, *CheckpointMirror, error) {
+func (q *Queue) directCheckpointLocked(p checkpointPublication, checkOnly bool, now time.Time) (checkpointDirectPlan, *CheckpointMirror, error) {
 	j := q.s.Jobs[p.ID]
-	state, err := jobFileGenerationStateLocked(q, j, p)
+	state, err := jobFileGenerationStateLocked(q, j, p, now)
 	plan := checkpointDirectPlan{State: state}
 	if err != nil {
 		return plan, nil, err

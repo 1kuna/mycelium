@@ -142,8 +142,9 @@ with StopSignal() as stop:
   how often this machine gets interrupted. Check it after each bounded unit.
 - On a stop request, save and exit promptly. After the command exits and cleanup
   confirms release, the host can start other work while Mycelium uploads the
-  final save. The stopped job keeps its attempt until publication settles, then
-  resumes from the accepted save. A command still
+  final save. If publication stalls for two minutes after the queue confirms
+  release, the job is requeued from the last accepted save and late publication
+  is refused. A command still
   running past its measured save time (15 minutes before its first measured
   save) is killed and resumes from its last accepted save. A sudden sleep
   or loss resumes from the last accepted save.

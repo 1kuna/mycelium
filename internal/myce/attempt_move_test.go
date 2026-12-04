@@ -267,6 +267,22 @@ func TestReleasedSaveKeepsPublicationAcrossCheckins(t *testing.T) {
 			if pending := job(t, q, run.ID); pending.State != "stopping" || !pending.ReleaseConfirmed {
 				t.Fatalf("omission changed file custody: state=%s released=%t", pending.State, pending.ReleaseConfirmed)
 			}
+			// A queued NAS mirror belongs to the old attempt until its receipt
+			// verifies. Its delivery must not keep running after expiry.
+			p := checkpointPublication{Result: result(run, false), Checkpoint: FileCheckpoint{Generation: 1}}
+			if err := q.update(func() error { return q.acceptCheckpointMirror(q.touchJob(run.ID), p) }); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(StopGrace)
+			if err := q.update(func() error {
+				q.maintainGate(false)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if expired := job(t, q, run.ID); expired.State != "queued" || expired.Attempt != run.Attempt || len(expired.CheckpointMirrors) != 0 || expired.Losses != 0 || expired.InfrastructureRetries != 0 {
+				t.Fatalf("expiry retained the pending NAS mirror or charged a retry: state=%s attempt=%d mirrors=%d losses=%d retries=%d", expired.State, expired.Attempt, len(expired.CheckpointMirrors), expired.Losses, expired.InfrastructureRetries)
+			}
 		})
 	}
 }

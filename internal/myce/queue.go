@@ -1427,7 +1427,8 @@ func (q *Queue) maintainPass(plan bool) {
 	q.maintainExtensionQualifications()
 	now := q.clock.Now()
 	for _, j := range q.liveJobs() {
-		if j.State == "queued" {
+		if q.expireStoppedPublication(j, now) {
+			continue
 		}
 		if j.State == "running" || j.State == "stopping" {
 			q.retainRelease(j)
@@ -1740,6 +1741,10 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	err = q.updateTransaction(ctx, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if j := q.s.Jobs[r.ID]; j != nil && !r.ReleaseOnly && attemptRecordFor(j, j.Machine).ownsResult(&r) && q.expireStoppedPublication(j, q.clock.Now()) {
+			rejected = ErrStale
+			return nil
 		}
 		if finalPath != "" {
 			if current, e := q.current(r); e == nil && attemptCheckpoint(*current) == finalPath && finalGeneration >= 0 {

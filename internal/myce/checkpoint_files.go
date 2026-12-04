@@ -53,12 +53,42 @@ func timedFileGeneration(marker jobfiles.Marker, err error) (jobfiles.Marker, er
 	return marker, err
 }
 
+func stoppedPublicationExpired(j *Job, now time.Time) bool {
+	if j.State != "stopping" || !j.Spec.localFiles() || !j.ReleaseConfirmed {
+		return false
+	}
+	// A save may consume the whole stop window before the upload can begin.
+	// Allow the existing stop grace after exact release, including time for a
+	// NAS delivery retry. Repeated receipts retain the first release time.
+	c := currentAttemptCopy(j)
+	return c != nil && c.ReleasedAt != nil && !now.Before(c.ReleasedAt.Add(StopGrace))
+}
+
+func (q *Queue) expireStoppedPublication(j *Job, now time.Time) bool {
+	if !stoppedPublicationExpired(j, now) {
+		return false
+	}
+	j = q.touchJob(j.ID)
+	for key, m := range j.CheckpointMirrors {
+		d := m.Delivery
+		if d.Attempt == j.Attempt && d.Machine == j.Machine && d.Session == j.Session && d.State != "verified" {
+			delete(j.CheckpointMirrors, key)
+		}
+	}
+	if wallTimeStopped(j) && !cancelled(j) {
+		q.finishWallTime(j)
+	} else {
+		q.requeue(j, "final checkpoint publication expired", false)
+	}
+	return true
+}
+
 // Called with q.mu held. The published bytes and the delivery slot never
 // authorize a replaced execution to advance the resume floor.
-func (q *Queue) fileGenerationCopy(j *Job, p checkpointPublication) ([]string, bool) {
+func (q *Queue) fileGenerationCopy(j *Job, p checkpointPublication, now time.Time) ([]string, bool) {
 	if j == nil || cancelled(j) ||
 		j.Attempt != p.Attempt || j.Machine != p.Machine || j.Session != p.Session ||
-		(j.State != "running" && j.State != "stopping") {
+		(j.State != "running" && j.State != "stopping") || stoppedPublicationExpired(j, now) {
 		return nil, false
 	}
 	if !j.Spec.localFiles() && (!p.Migration || !j.CheckpointMigration || !p.Direct && (j.StartedAt != nil || j.State != "running")) {
@@ -75,8 +105,8 @@ func (q *Queue) fileGenerationCopy(j *Job, p checkpointPublication) ([]string, b
 	return nil, false
 }
 
-func (q *Queue) recordFileGeneration(j *Job, p checkpointPublication) {
-	devices, ok := q.fileGenerationCopy(j, p)
+func (q *Queue) recordFileGeneration(j *Job, p checkpointPublication, now time.Time) {
+	devices, ok := q.fileGenerationCopy(j, p, now)
 	if !ok {
 		return
 	}
@@ -115,7 +145,7 @@ func (a API) checkpointGenerationStatus(w http.ResponseWriter, r *http.Request) 
 	}
 	q := a.Queue
 	q.mu.RLock()
-	state, err := jobFileGenerationStateLocked(q, q.s.Jobs[p.ID], p)
+	state, err := jobFileGenerationStateLocked(q, q.s.Jobs[p.ID], p, q.clock.Now())
 	q.mu.RUnlock()
 	respondOperation(w, state, err, "checkpoint_invalid")
 }
