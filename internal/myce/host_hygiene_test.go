@@ -13,18 +13,20 @@ func init() { workerHostHealthSource = nil }
 func TestMountProbeDegradationAlerts(t *testing.T) {
 	const controlPeriod = time.Second
 	for _, tc := range []struct {
-		name    string
-		period  time.Duration
-		latency time.Duration
-		err     error
-		pending bool
-		reason  string
-		held    bool
+		name      string
+		period    time.Duration
+		latency   time.Duration
+		err       error
+		pending   bool
+		inventory bool
+		reason    string
+		held      bool
 	}{
 		{name: "normal jitter", latency: 2300 * time.Microsecond},
 		{name: "normal jitter with faster control", period: 100 * time.Millisecond, latency: 2300 * time.Microsecond},
-		{name: "slow completion", latency: 2 * controlPeriod, reason: "mount_probe_slow"},
-		{name: "slow pending probe", latency: 2 * controlPeriod, pending: true, reason: "mount_probe_slow"},
+		{name: "slow completion", latency: 2 * controlPeriod},
+		{name: "slow pending probe", latency: 2 * controlPeriod, pending: true},
+		{name: "inventory wait", latency: checkpointAvailabilityStallBudget, pending: true, inventory: true},
 		{name: "stalled", latency: checkpointAvailabilityStallBudget, pending: true, reason: "mount_probe_stalled", held: true},
 		{name: "failed", latency: time.Millisecond, err: errors.New("fixture mount failed"), reason: "mount_probe_failed", held: true},
 	} {
@@ -50,11 +52,18 @@ func TestMountProbeDegradationAlerts(t *testing.T) {
 				if !tc.pending || i == 0 {
 					p.pending = make(chan hostMountResult, 1)
 					p.started = now.Add(-tc.latency)
+					if tc.pending && !tc.inventory {
+						p.accessProgress.Store(&p.started)
+					}
 				}
 				if !tc.pending {
-					p.pending <- hostMountResult{latency: tc.latency, err: tc.err}
+					p.pending <- hostMountResult{latency: tc.latency, mountAccessResult: mountAccessOutcome(tc.err)}
 				}
+				outstanding := p.pending
 				result := p.sample(now, baseline)
+				if tc.pending && p.pending != outstanding {
+					t.Fatal("sampling started another probe while access was outstanding")
+				}
 				m.HostHealth = &HostHealth{History: []HostHealthSample{{At: now, Mounts: []HostMountHealth{result}}}}
 				check(t, q, m, nil)
 				clock.Advance(period)
@@ -73,5 +82,41 @@ func TestMountProbeDegradationAlerts(t *testing.T) {
 				t.Fatalf("mount unavailable alerts=%d, want hold=%t", n, tc.held)
 			}
 		})
+	}
+}
+
+func TestAutomountTriggerDoesNotFireDegradationAlert(t *testing.T) {
+	q, clock := fixture(t)
+	path := t.TempDir()
+	mounted := false
+	access := probeRecoveryMount(path, path, "linux", func(string) error {
+		t.Fatal("access probe ran before the automount trigger")
+		return nil
+	}, func(string) error {
+		mounted = true
+		return nil
+	}, func() ([]nasMount, error) {
+		if mounted {
+			return []nasMount{{root: path, kind: "nfs"}}, nil
+		}
+		return []nasMount{{root: path, kind: "autofs"}}, nil
+	})
+	now := clock.Now()
+	p := hostMountProbe{root: "checkpoint", period: checkpointMetadataInterval, started: now, pending: make(chan hostMountResult, 1)}
+	p.pending <- hostMountResult{latency: time.Millisecond, mountAccessResult: access}
+	result := p.sample(now, nil)
+	if !mounted || result.Reason != mountAutomountPending {
+		t.Fatalf("expected the triggered mount to await its access probe, got %+v", result)
+	}
+	m := machine("worker", "fake")
+	m.HostHealth = &HostHealth{History: []HostHealthSample{{At: now, Mounts: []HostMountHealth{result}}}}
+	check(t, q, m, nil)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n := firings(q, "host_mount_degraded"); n != 0 {
+		t.Fatalf("a successful trigger awaiting access confirmation fired %d degradation alerts", n)
+	}
+	if n := firings(q, "host_mount_unavailable"); n != 0 {
+		t.Fatalf("a successful trigger awaiting access confirmation fired %d unavailable alerts", n)
 	}
 }

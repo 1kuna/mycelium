@@ -119,7 +119,7 @@ func compactMountStatus(m *Machine) string {
 		cause := ""
 		for _, mount := range mounts {
 			if mount.Root == root.role {
-				cause = mountStatusWords(mount.Reason)
+				cause = mountStatusWords(string(mount.Reason))
 				break
 			}
 		}
@@ -142,7 +142,7 @@ func mountStatusWords(reason string) string {
 	switch reason {
 	case "mount_probe_stalled":
 		return "stalled"
-	case "mount_probe_failed":
+	case "mount_probe_failed", string(mountStorageFault):
 		return "unreachable"
 	case mountNotMounted, "configured NAS mount missing":
 		return "missing"

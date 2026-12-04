@@ -521,7 +521,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			report.Resources = s.state.Result.Resources
 		}
 		report.ApplicationProgress = readApplicationProgress(s.dir, a.job, w.Clock.Now())
-		diagnostics := Machine{CheckpointUnavailable: s.checkpointUnavailable, FileTransferError: s.fileError}
+		diagnostics := Machine{CheckpointUnavailable: s.checkpointUnavailable, FileTransferError: s.fileError, FileTransfer: s.fileTransfer}
 		if diagnostics.FileTransferError == "" && s.inputTransferRecovering.Load() {
 			diagnostics.FileTransferError = inputTransferRecoveringReason
 		}
@@ -561,7 +561,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		}
 		if a.job.Spec.ephemeral() && canRelease && !s.extensionFiles.inFlight() {
 			done, err := w.finishEphemeralAttempt(ioCtx, s, connected)
-			if err != nil && s.fileError == "" {
+			if err != nil && s.fileTransfer.State == 0 {
 				s.noteFilePublicationPending("ephemeral data cleanup or result transfer pending")
 			}
 			if done {
@@ -627,17 +627,23 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						if s.state.Log != "" {
 							logPath = filepath.Join(s.dir, s.state.Log)
 						}
-						finished, e := s.fileFinish.run(attemptCheckpoint(value), func() (Result, error) {
-							finished, err := w.finishFileResultContext(ioCtx, value, result, s.dir, metadata...)
-							if err != nil {
-								return finished, err
+						publication, e := s.fileFinish.run(attemptCheckpoint(value), func() (fileResultPublication, error) {
+							var publication fileResultPublication
+							finished, err := w.finishFileResultContext(ioCtx, value, result, s.dir, &publication.transfer, metadata...)
+							if err == nil {
+								done := w.Client.publication.begin(w.Clock, "filesystem/failure_diagnostics")
+								defer done()
+								finished, err = w.finishFailureDiagnostics(value, finished, s.dir, logPath)
 							}
-							done := w.Client.publication.begin(w.Clock, "filesystem/failure_diagnostics")
-							defer done()
-							return w.finishFailureDiagnostics(value, finished, s.dir, logPath)
+							publication.result = finished
+							return publication, err
 						})
 						err = e
-						s.recordFilePublication(e, "file publication pending; local results retained")
+						finished := publication.result
+						if errors.Is(e, errCheckpointIOPending) {
+							publication.transfer.State = fileTransferPending
+						}
+						s.recordFilePublication(publication.transfer, "file publication pending; local results retained")
 						if e == nil {
 							s.state.Result = &finished
 							err = s.save()
@@ -1179,7 +1185,10 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				reports = append(reports, report)
 			}
 			diagnostics.CheckpointUnavailable = diagnostics.CheckpointUnavailable || status.CheckpointUnavailable
-			diagnostics.FileTransferError = preferTransferError(diagnostics.FileTransferError, status.FileTransferError)
+			diagnostics.FileTransfer = preferFileTransfer(diagnostics.FileTransfer, status.FileTransfer)
+			if status.FileTransferError != "" && (diagnostics.FileTransferError == "" || status.FileTransferError < diagnostics.FileTransferError) {
+				diagnostics.FileTransferError = status.FileTransferError
+			}
 			diagnostics.ResultPublications = append(diagnostics.ResultPublications, status.ResultPublications...)
 			a.mu.Lock()
 			released := a.released
@@ -1264,7 +1273,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				checkpointDiskRoot = ""
 			}
 			m.DiskVolumes = w.sampleDisks(root.dir, checkpointDiskRoot)
-			m.FileTransferError = diagnostics.FileTransferError
+			m.FileTransfer = diagnostics.FileTransfer
+			m.FileTransferError = diagnostics.FileTransfer.diagnostic(diagnostics.FileTransferError)
 			m.ResultPublications = diagnostics.ResultPublications
 			observed, probeErr, observation := inventory.snapshotWithObservation()
 			m.InventoryProbe = observation

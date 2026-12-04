@@ -453,6 +453,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			c.Machine.AwakeAssertion = &held
 		}
 		acceptPayloadDiskAllocation(&c, r.Header.Get(payloadDiskAllocationHeader))
+		c.Machine.FileTransfer = readFileTransferOutcome(r.Header.Get(fileTransferOutcomeHeader))
 		if value := r.Header.Get(checkinPeriodHeader); value != "" {
 			period, err := time.ParseDuration(value)
 			if err != nil || period <= 0 || period > time.Duration(1<<63-1)/2 {
@@ -1001,10 +1002,12 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	workerCheckin = workerCheckin && path == "/api/workers/checkin"
 	var payloadDiskUnit uint64
 	var awake *bool
+	var fileTransfer fileTransferOutcome
 	if workerCheckin {
 		// The queue's status fields are not part of the strict check-in body.
 		checkin.Machine.EphemeralRefusal = ""
 		awake, checkin.Machine.AwakeAssertion = checkin.Machine.AwakeAssertion, nil
+		fileTransfer, checkin.Machine.FileTransfer = checkin.Machine.FileTransfer, fileTransferOutcome{}
 		checkin, payloadDiskUnit = payloadDiskCheckinWire(checkin)
 		in = checkin
 	}
@@ -1083,6 +1086,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 				value = "held"
 			}
 			req.Header.Set(workerAwakeHeader, value)
+		}
+		if outcome := fileTransfer.header(); outcome != "" {
+			req.Header.Set(fileTransferOutcomeHeader, outcome)
 		}
 		if payloadDiskUnit > 0 {
 			req.Header.Set(payloadDiskAllocationHeader, strconv.FormatUint(payloadDiskUnit, 10))

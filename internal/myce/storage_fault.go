@@ -250,7 +250,12 @@ func (m *hostHealthMonitor) latchStorageFault(role string, event *os.PathError, 
 		owner := m.storageRoots[state.owner]
 		m.mounts[state.owner] = &hostMountProbe{
 			period: m.mountPeriod, root: state.owner, path: owner.path,
-			clock: m.clock, probe: healthMountAccess("nas"), storage: m,
+			clock: m.clock, storage: m,
+			probe: func(path string, progress func(), accessing func(bool)) mountAccessResult {
+				accessing(true)
+				defer accessing(false)
+				return mountAccessOutcome(workerHealthMountProbe(path, progress))
+			},
 			timing: probeTiming{base: m.timing.base},
 		}
 	}
@@ -270,8 +275,10 @@ func (p *hostMountProbe) faultGeneration() uint64 {
 }
 
 func (m *hostHealthMonitor) storageResult(p *hostMountProbe, r hostMountResult, now time.Time) bool {
-	if r.err != nil {
-		m.storageFault(p.root, r.err, now, r.dataProof)
+	if r.outcome != "" {
+		if r.err != nil {
+			m.storageFault(p.root, r.err, now, r.dataProof)
+		}
 		return true
 	}
 	state := p.backingFault()
@@ -302,13 +309,15 @@ func (m *hostHealthMonitor) projectStorageFaults(sample *HostHealthSample) {
 		found := false
 		for i := range sample.Mounts {
 			if sample.Mounts[i].Root == role {
-				sample.Mounts[i].Reason = "mount_probe_failed"
-				sample.Mounts[i].Adverse = true
+				if !sample.Mounts[i].Reason.accessFailure() {
+					sample.Mounts[i].Reason = mountStorageFault
+					sample.Mounts[i].Adverse = true
+				}
 				found = true
 			}
 		}
 		if !found {
-			sample.Mounts = append(sample.Mounts, HostMountHealth{Root: role, Reason: "mount_probe_failed", Adverse: true})
+			sample.Mounts = append(sample.Mounts, HostMountHealth{Root: role, Reason: mountStorageFault, Adverse: true})
 		}
 	}
 }

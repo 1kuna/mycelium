@@ -39,14 +39,14 @@ type HostHealthSample struct {
 }
 
 type HostMountHealth struct {
-	Adverse               bool    `json:"adverse,omitempty"`
-	Root                  string  `json:"root"`
-	LatencySeconds        float64 `json:"latency_seconds"`
-	PendingSeconds        float64 `json:"pending_seconds"`
-	OperationAgeSeconds   float64 `json:"operation_age_seconds,omitempty"`
-	SlowThresholdSeconds  float64 `json:"slow_threshold_seconds,omitempty"`
-	StallAllowanceSeconds float64 `json:"stall_allowance_seconds,omitempty"`
-	Reason                string  `json:"reason,omitempty"`
+	Adverse               bool              `json:"adverse,omitempty"`
+	Root                  string            `json:"root"`
+	LatencySeconds        float64           `json:"latency_seconds"`
+	PendingSeconds        float64           `json:"pending_seconds"`
+	OperationAgeSeconds   float64           `json:"operation_age_seconds,omitempty"`
+	SlowThresholdSeconds  float64           `json:"slow_threshold_seconds,omitempty"` // Accepted from predecessor workers.
+	StallAllowanceSeconds float64           `json:"stall_allowance_seconds,omitempty"`
+	Reason                mountProbeOutcome `json:"reason,omitempty"`
 }
 
 // Executable and Service are basenames/identities only; never argv or env.

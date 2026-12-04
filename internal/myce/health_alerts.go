@@ -72,8 +72,7 @@ type healthDelivery struct {
 
 // healthNotifyKinds are the host-level problems the notifier receives (MY-49):
 // a host, its worker, its storage or its devices needs someone. Efficiency,
-// recipe, job, project and queue-load findings, and advisory mount slowness
-// (host_mount_unavailable escalates a real stall), stay in status only.
+// recipe, job, project and queue-load findings stay in status only.
 var healthNotifyKinds = []string{
 	"host_degraded", "host_unhealthy_or_stale", "worker_stale_flapping", "worker_reports_missing",
 	"host_mount_unavailable", "host_mount_action_required", "host_disk_exhaustion_forecast",

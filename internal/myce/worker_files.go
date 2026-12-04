@@ -2,54 +2,143 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
-	"syscall"
-
-	"mycelium/internal/jobfiles"
 )
 
 const fileTransferRefusedReason = "file transfer refused"
 
-// A publication wait retains custody. Only a concrete rejection or failed
-// storage/integrity check is evidence for the worker transfer alert.
-func filePublicationRefused(err error) bool {
-	// A stopped retry can also wrap its last HTTP response.
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
+type fileTransferState uint8
+
+const (
+	fileTransferPending fileTransferState = iota + 1
+	fileTransferFailed
+	fileTransferRefused
+)
+
+// Only fixed codes and HTTP status cross the worker boundary.
+type fileTransferOutcome struct {
+	State      fileTransferState `json:"state"`
+	HTTPStatus int               `json:"http_status,omitempty"`
+	Code       string            `json:"code,omitempty"`
+}
+
+// Optional check-in evidence travels beside the strict predecessor body.
+const fileTransferOutcomeHeader = "X-Myce-File-Transfer-Outcome"
+
+func (o fileTransferOutcome) header() string {
+	if o.State == 0 {
+		return ""
+	}
+	data, _ := json.Marshal(o)
+	return string(data)
+}
+
+func readFileTransferOutcome(header string) fileTransferOutcome {
+	var out fileTransferOutcome
+	if len(header) > 256 || json.Unmarshal([]byte(header), &out) != nil {
+		return fileTransferOutcome{}
+	}
+	if !out.fault() {
+		if out.State == fileTransferPending {
+			return fileTransferOutcome{State: fileTransferPending}
+		}
+		return fileTransferOutcome{}
+	}
+	if out.HTTPStatus < 400 || out.HTTPStatus > 599 {
+		out.HTTPStatus = 0
+	}
+	if !publicErrorCode(out.Code) {
+		out.Code = ""
+	}
+	return out
+}
+
+func (o fileTransferOutcome) fault() bool {
+	return o.State == fileTransferRefused || o.State == fileTransferFailed
+}
+
+func (o fileTransferOutcome) diagnostic(pending string) string {
+	switch o.State {
+	case fileTransferRefused:
+		return fileTransferRefusedReason
+	case fileTransferFailed:
+		return "file transfer failed"
+	default:
+		return pending
+	}
+}
+
+func preferFileTransfer(a, b fileTransferOutcome) fileTransferOutcome {
+	if a.State != b.State {
+		if a.State > b.State {
+			return a
+		}
+		return b
+	}
+	if a.HTTPStatus > b.HTTPStatus || a.HTTPStatus == b.HTTPStatus && a.Code >= b.Code {
+		return a
+	}
+	return b
+}
+
+func refusedFileTransfer(response *HTTPError) fileTransferOutcome {
+	return fileTransferOutcome{State: fileTransferRefused, HTTPStatus: response.Status, Code: response.Code}
+}
+
+// Convert typed results while the publication still owns the operation and
+// before finalization can fold its error into an attempt result.
+func filePublicationOutcome(err error) fileTransferOutcome {
+	if err == nil {
+		return fileTransferOutcome{}
+	}
+	var reconciling *uploadPendingError
+	if errors.Is(err, errCheckpointIOPending) || errors.Is(err, errCheckpointMirrorPending) ||
+		errors.Is(err, errCheckpointMigrationDeferred) || errors.Is(err, ErrStale) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &reconciling) || stale(err) {
+		return fileTransferOutcome{State: fileTransferPending}
+	}
+	var direct *directCheckpointTransferError
+	if errors.As(err, &direct) {
+		return refusedFileTransfer(direct.refusal)
 	}
 	var capacity *stagingCapacityError
-	if errors.As(err, &capacity) || errors.Is(err, jobfiles.ErrIntegrity) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOSPC) {
-		return true
+	if errors.As(err, &capacity) {
+		return fileTransferOutcome{State: fileTransferRefused, Code: capacity.capacity}
+	}
+	var limit outputLimitError
+	if errors.As(err, &limit) {
+		err = limit.cause
 	}
 	var response *HTTPError
 	if errors.As(err, &response) {
-		if fileStoreRefusalCode(response.Code) || response.Code == "checkpoint_mirror_unavailable" {
-			return true
+		switch {
+		case response.Code == "checkpoint_mirror_pending", response.Status == http.StatusLocked:
+			return fileTransferOutcome{State: fileTransferPending}
+		case fileStoreRefusalCode(response.Code), response.Code == "checkpoint_mirror_unavailable",
+			response.Status == http.StatusInsufficientStorage, response.Status >= 400 && response.Status < 500 && !retryTransient(err):
+			return refusedFileTransfer(response)
 		}
-		return response.Status == http.StatusInsufficientStorage ||
-			response.Status >= 400 && response.Status < 500 && response.Status != http.StatusLocked && !stale(err) && !retryTransient(err)
+		return fileTransferOutcome{State: fileTransferFailed, HTTPStatus: response.Status, Code: response.Code}
 	}
-	return false
+	return fileTransferOutcome{State: fileTransferFailed}
 }
 
-func (s *workerStore) recordFilePublication(err error, pending string) {
-	switch {
-	case err == nil:
-		s.fileError = ""
-	case filePublicationRefused(err):
-		s.fileError = fileTransferRefusedReason
-	default:
+func (s *workerStore) recordFilePublication(outcome fileTransferOutcome, pending string) {
+	if outcome.State == fileTransferPending {
+		// A retry in flight has not resolved the last completed failure.
 		s.noteFilePublicationPending(pending)
+		return
 	}
+	s.fileTransfer, s.fileError = outcome, ""
 }
 
 func (s *workerStore) noteFilePublicationPending(pending string) {
-	// Pending work has no new outcome. Keep the refusal active until a
-	// publication succeeds or this attempt retires.
-	if s.fileError != fileTransferRefusedReason {
+	if !s.fileTransfer.fault() {
+		s.fileTransfer = fileTransferOutcome{State: fileTransferPending}
 		s.fileError = pending
 	}
 }
@@ -61,7 +150,7 @@ func (w Worker) observeRunningFileCheckpoint(ctx context.Context, s *workerStore
 	s.fileGeneration = max(s.fileGeneration, published)
 	// A zero generation can mean that no save was ready to transfer.
 	if published > 0 || err != nil {
-		s.recordFilePublication(err, "checkpoint transfer pending; only published progress can resume elsewhere")
+		s.recordFilePublication(filePublicationOutcome(err), "checkpoint transfer pending; only published progress can resume elsewhere")
 	}
 	return err
 }

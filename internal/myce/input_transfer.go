@@ -16,21 +16,6 @@ var errInputTransferUnreachable = errors.New("input storage unreachable")
 
 type inputTransferRecoveryKey struct{}
 
-func preferTransferError(current, next string) string {
-	// Actor maps have no iteration order. A refusal outranks any pending
-	// work, then prefer publication status over input recovery.
-	switch {
-	case next == "" || current == fileTransferRefusedReason:
-		return current
-	case next == fileTransferRefusedReason || current == "" || current == inputTransferRecoveringReason:
-		return next
-	case next == inputTransferRecoveringReason:
-		return current
-	default:
-		return min(current, next)
-	}
-}
-
 // A completed idle expiry says to resume the immutable read, not that an
 // execution was lost. Retain the partial and the preparation owner's context;
 // neither an API timeout nor an observation retry creates a new owner here.

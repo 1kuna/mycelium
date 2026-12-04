@@ -105,8 +105,9 @@ type workerStore struct {
 	stateName             string
 	environmentLogs       checkpointIO[bool]
 	fileError             string
+	fileTransfer          fileTransferOutcome
 	fileProgress          checkpointIO[int64]
-	fileFinish            checkpointIO[Result]
+	fileFinish            checkpointIO[fileResultPublication]
 	fileGeneration        int64
 	extensionFiles        checkpointIO[stagedInputs]
 	checkpointUnavailable bool

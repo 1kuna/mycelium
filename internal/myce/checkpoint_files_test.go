@@ -172,11 +172,14 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 			incident := func(want int, active bool) {
 				t.Helper()
 				m := w.Machine
-				// Reports from concurrent attempts can arrive in either order.
-				m.FileTransferError = preferTransferError("another publication pending", s.fileError)
-				if reversed := preferTransferError(s.fileError, "another publication pending"); m.FileTransferError != reversed {
-					t.Fatalf("transfer status depends on attempt order: %q vs %q", m.FileTransferError, reversed)
+				// A pending concurrent publication must leave a refusal visible.
+				pending := fileTransferOutcome{State: fileTransferPending}
+				m.FileTransfer = preferFileTransfer(pending, s.fileTransfer)
+				if reversed := preferFileTransfer(s.fileTransfer, pending); m.FileTransfer != reversed {
+					t.Fatalf("transfer outcome depends on attempt order: %+v vs %+v", m.FileTransfer, reversed)
 				}
+				// Even legacy refusal wording cannot override a typed pending outcome.
+				m.FileTransferError = fileTransferRefusedReason
 				check(t, q, m, &j)
 				if err := q.Tick(); err != nil {
 					t.Fatal(err)
@@ -227,23 +230,63 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 	}
 }
 
-func TestFilePublicationRefusals(t *testing.T) {
+func TestDirectCheckpointCapacityRefusalAlert(t *testing.T) {
+	q, _ := fixture(t)
+	if err := q.ConfigureFileStore(t.TempDir(), 1, false); err != nil {
+		t.Fatal(err)
+	}
+	j, spool := fileGenerationAssignment(t, q)
+	w := localWorker(t, q, j)
+	w.CheckpointRoot = t.TempDir() // A local path without the queue's destination alias.
+	w.MountRoots = func(context.Context) ([]string, error) { return nil, nil }
+	if err := q.Started(Result{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session}); err != nil {
+		t.Fatal(err)
+	}
+	writeFileGeneration(t, j, 1)
+	s := &workerStore{dir: spool, fileProgress: checkpointIO[int64]{timeout: -1}}
+	err := w.observeRunningFileCheckpoint(t.Context(), s, j)
+	if !errors.Is(err, errDeliveryDestination) {
+		t.Fatalf("expected the direct copy to reject the missing NAS alias, got %v", err)
+	}
+	want := fileTransferOutcome{State: fileTransferRefused, HTTPStatus: http.StatusInsufficientStorage, Code: "file_store_capacity"}
+	if s.fileTransfer != want {
+		t.Fatalf("direct checkpoint lost its capacity refusal: got %+v, want %+v", s.fileTransfer, want)
+	}
+	w.Machine.FileTransfer = s.fileTransfer
+	w.Machine.FileTransferError = "waiting for publication"
+	checkin := Checkin{Machine: w.Machine, Running: &Execution{ID: j.ID, Attempt: j.Attempt}}
+	if _, err := w.fixtureCheckin(t.Context(), checkin); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	requireIncident(t, q, "staging_cache_refused", "cache/"+j.Machine, 1, true)
+	if got := q.s.Machines[j.Machine].FileTransfer; got != want {
+		t.Fatalf("queue received %+v, want %+v", got, want)
+	}
+}
+
+func TestFilePublicationOutcomes(t *testing.T) {
 	missing := &uploadPendingError{&HTTPError{Status: http.StatusNotFound}}
 	for _, tc := range []struct {
-		name    string
-		err     error
-		refused bool
+		name  string
+		err   error
+		state fileTransferState
 	}{
-		{name: "upload reconciliation", err: missing},
-		{name: "canceled reconciliation", err: &clientRetryStopped{last: missing, stop: context.Canceled}},
-		{name: "expired reconciliation", err: &clientRetryStopped{last: missing, stop: context.DeadlineExceeded}},
-		{name: "upload lock contention", err: &HTTPError{Status: http.StatusLocked}},
-		{name: "upload state conflict", err: &HTTPError{Status: http.StatusConflict, Code: "file_upload_conflict"}, refused: true},
-		{name: "local copy reservation refused", err: &stagingCapacityError{capacity: "disk_free_floor"}, refused: true},
+		{name: "upload reconciliation", err: missing, state: fileTransferPending},
+		{name: "canceled reconciliation", err: &clientRetryStopped{last: missing, stop: context.Canceled}, state: fileTransferPending},
+		{name: "expired reconciliation", err: &clientRetryStopped{last: missing, stop: context.DeadlineExceeded}, state: fileTransferPending},
+		{name: "upload lock contention", err: &HTTPError{Status: http.StatusLocked}, state: fileTransferPending},
+		{name: "upload state conflict", err: &HTTPError{Status: http.StatusConflict, Code: "file_upload_conflict"}, state: fileTransferRefused},
+		{name: "local write failed", err: &os.PathError{Op: "write", Err: os.ErrPermission}, state: fileTransferFailed},
+		{name: "local copy reservation refused", err: &stagingCapacityError{capacity: "disk_free_floor"}, state: fileTransferRefused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := filePublicationRefused(tc.err); got != tc.refused {
-				t.Fatalf("refused=%t, want %t for %v", got, tc.refused, tc.err)
+			if got := filePublicationOutcome(tc.err); got.State != tc.state {
+				t.Fatalf("outcome=%+v, want state %d for %v", got, tc.state, tc.err)
 			}
 		})
 	}
