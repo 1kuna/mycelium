@@ -222,7 +222,9 @@ func (q *Queue) placementMachine(m *Machine, now time.Time) placement.Machine {
 		}
 		for key, sample := range q.hostMemorySamples[m.ID] {
 			if sample.devicePeakGB > 0 && key.session == m.Session && slices.Contains(q.attemptDevices(key.job, key.attempt), d.ID) {
-				c.Usage[placement.AttemptKey{Job: key.job, Attempt: key.attempt}] = placement.Usage{Footprint: sample.devicePeakGB, HighWater: sample.devicePeakGB, Sampled: true}
+				// A retained peak raises custody. Only a current pool sample
+				// can establish how much of that charge is already resident.
+				c.Usage[placement.AttemptKey{Job: key.job, Attempt: key.attempt}] = placement.Usage{HighWater: sample.devicePeakGB}
 			}
 		}
 		if p := memoryPoolReading(m, "card/"+d.ID); p != nil {
@@ -348,8 +350,11 @@ func (q *Queue) placementRAM(m *Machine, now time.Time) placement.Pool {
 	}
 	for key, sample := range q.hostMemorySamples[m.ID] {
 		if key.session == m.Session && (sample.footprintGB > 0 || sample.peakGB > 0) {
-			pool.Usage[placement.AttemptKey{Job: key.job, Attempt: key.attempt}] = placement.Usage{Footprint: sample.footprintGB,
-				HighWater: max(sample.peakGB, sample.footprintGB), Sampled: true}
+			u := placement.Usage{HighWater: max(sample.peakGB, sample.footprintGB)}
+			if sample.freshAt(now) {
+				u.Footprint, u.Sampled = sample.footprintGB, true
+			}
+			pool.Usage[placement.AttemptKey{Job: key.job, Attempt: key.attempt}] = u
 		}
 	}
 	if p := memoryPoolReading(m, "ram"); p != nil {
@@ -395,7 +400,10 @@ func (q *Queue) placementSample(dst *placement.Pool, m *Machine, p *MemoryShadow
 	for _, a := range p.Attempts {
 		u := placement.Usage{Expected: a.ExpectedGB, ExpectedKnown: true}
 		if a.FootprintGB != nil {
-			u.Footprint, u.HighWater, u.Sampled = *a.FootprintGB, max(a.HighWaterGB, *a.FootprintGB), true
+			u.HighWater = max(a.HighWaterGB, *a.FootprintGB)
+			if !dst.Stale {
+				u.Footprint, u.Sampled = *a.FootprintGB, true
+			}
 		}
 		dst.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = u
 	}
