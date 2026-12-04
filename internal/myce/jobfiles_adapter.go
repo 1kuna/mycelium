@@ -28,12 +28,10 @@ func jobFileGenerationStateLocked(q *Queue, j *Job, p checkpointPublication, now
 			value := jobFileGeneration(*accepted)
 			view.Accepted = &value
 		}
-		for _, mirror := range j.CheckpointMirrors {
-			if mirror.Delivery.Attempt == p.Attempt && mirror.Delivery.State != "verified" {
-				value := jobFileGeneration(mirror.Checkpoint)
-				view.Pending = &value
-				break
-			}
+		key := checkpointMirrorKey(p.Attempt, p.Checkpoint.Generation)
+		if mirror := j.CheckpointMirrors[key]; mirror != nil && mirror.Delivery.State != "verified" {
+			value := jobFileGeneration(mirror.Checkpoint)
+			view.Pending = &value
 		}
 	}
 	state, err := view.State(jobFileGeneration(p.Checkpoint), p.Migration)
