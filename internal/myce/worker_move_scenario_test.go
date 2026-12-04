@@ -495,18 +495,22 @@ func TestScenarioWorkerRestartAdoptsAttempt(t *testing.T) {
 	}
 	restart, restarting := context.WithCancel(context.Background())
 	stop, done := laptop(restart)
+	defer stop()
 	j := f.submitMoving(1 << 30)
 	f.saved(j.ID)
 	first := f.running(j.ID, "laptop")
 	pid, child, _ := f.started(first.Attempt)
 	restarting()
+	// The command saves and exits on real I/O. Advance only after it exits
+	// so scheduler time cannot force the kill before the save finishes.
+	await(t, func() bool { return processGone(pid) })
+	clock.Advance(StopGrace)
 	var runErr error
 	await(t, func() bool {
 		select {
 		case runErr = <-done:
 			return true
 		default:
-			clock.Advance(StopGrace) // pass the service stop's grace at once
 			return false
 		}
 	})
