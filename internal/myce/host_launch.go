@@ -154,22 +154,19 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 	if request.Custody != nil && (l.Kind != "batch" || !request.Custody.valid()) {
 		return invalidNativeCustody()
 	}
-	var rejected error
 	var batch *Job
-	var rejectionFence, rejectionReason string
+	var rejectionFence, rejectionReason, batchBoundary string
 	var placementCPUFits bool
 	reject := func(fence string) {
 		rejectionFence = fence
 		if fence == "host_launch" || fence == "preparation_stopping" {
 			q.recordStartRefusal(batch, fence)
 		}
-		rejected = ErrStale
 		if l.Kind == "batch" {
-			boundary := queueLaunchRefused
+			batchBoundary = queueLaunchRefused
 			if batch == nil {
-				boundary = launchRPCStale
+				batchBoundary = launchRPCStale
 			}
-			rejected = &batchLaunchConflict{boundary: boundary}
 		}
 	}
 	err := q.updateRequest(ctx, func() error {
@@ -243,8 +240,11 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				if predicate == "" {
 					q.clearStartRefusal(j)
 					if request.Custody != nil {
-						rejectionFence = "native_custody"
-						return q.recordNativeLaunchCustody(j, *request.Custody)
+						err := q.recordNativeLaunchCustody(j, *request.Custody)
+						if errors.Is(err, ErrStale) {
+							rejectionFence = "native_custody"
+						}
+						return err
 					}
 					break
 				}
@@ -363,18 +363,16 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 		return nil
 	})
 	// The transaction has released q.mu, including on a rollback.
-	if err == nil {
-		err = rejected
+	if rejectionFence == "" || err != nil && !errors.Is(err, ErrStale) {
+		return err
 	}
-	if errors.Is(err, ErrStale) || stale(err) {
-		if rejectionFence == "start_placement" {
-			attempt, _ := strconv.Atoi(l.Attempt)
-			log.Printf("event=launch_placement_rejected job=%s attempt=%d predicate=%s cpu_fits=%t",
-				safeLogID(l.Key), attempt, rejectionReason, placementCPUFits)
-		}
-		logLaunchConflict(l, rejectionFence, rejectionReason)
+	conflict := newLaunchConflict(l, rejectionFence, rejectionReason, batchBoundary)
+	if conflict.fence == "start_placement" {
+		log.Printf("event=launch_placement_rejected job=%s attempt=%s predicate=%s cpu_fits=%t",
+			conflict.job, conflict.attempt, conflict.reason, placementCPUFits)
 	}
-	return err
+	conflict.log()
+	return conflict
 }
 
 // Planning never creates the exact job, slot or preparation attempt a stale
