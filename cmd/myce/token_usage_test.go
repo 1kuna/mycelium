@@ -53,6 +53,12 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 			})
 		}
 	}
+	t.Run("invalid host device action", func(t *testing.T) {
+		stdout, stderr, err := captureUsageOutput(t, []string{"host", "device", "invalid", "--token", token})
+		if cli.ExitStatus(err) != 2 || strings.Contains(stdout+stderr, token) {
+			t.Fatal("expected an unknown command error with the credential omitted")
+		}
+	})
 }
 
 // Temp files avoid blocking on a pipe when a command prints a large FlagSet.

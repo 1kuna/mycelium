@@ -18,7 +18,7 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	action := args[0]
 	if action == "device" {
 		if len(args) < 2 || args[1] != "disable" && args[1] != "enable" {
-			return unknownCommand(strings.Join(args, " "))
+			return unknownCommand("host device")
 		}
 		action, args = "device "+args[1], args[1:]
 	}
