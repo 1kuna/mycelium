@@ -431,6 +431,7 @@ type Copy struct {
 	StopBackoffUntil      *time.Time          `json:"stop_backoff_until,omitempty"`
 	ProcessID             string              `json:"process_id,omitempty"`
 	AllocatedDevices      []string            `json:"allocated_devices,omitempty"`
+	DeviceFault           *DeviceFaultLoss    `json:"device_fault,omitempty"` // Before the attempt outcome is recorded.
 	PriorityStop          *PriorityPreemption `json:"priority_stop,omitempty"`
 	StopCause             string              `json:"stop_cause,omitempty"`
 	Extension             *ExtensionSelection `json:"extension,omitempty"`

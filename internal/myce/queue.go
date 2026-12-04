@@ -1344,9 +1344,12 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
 func currentAttemptCopy(j *Job) *Copy {
+	return attemptCopy(j, j.Attempt, j.Machine, j.Session)
+}
+func attemptCopy(j *Job, attempt int, machine, session string) *Copy {
 	for i := range j.Copies {
 		c := &j.Copies[i]
-		if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
+		if c.Attempt == attempt && c.Machine == machine && c.Session == session {
 			return c
 		}
 	}

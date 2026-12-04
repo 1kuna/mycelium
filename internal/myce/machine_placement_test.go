@@ -48,40 +48,71 @@ func assignedJob(r Reply) *Job {
 }
 
 func TestDeviceFaultRetrySkipsHost(t *testing.T) {
-	q, clock := fixture(t)
-	m := m3Machine()
-	s := spec("production")
-	s.StartWindow = "10m"
-	j := submit(t, q, s)
-	run := assignedJob(machineCheck(t, q, m))
-	if run == nil || run.ID != j.ID || !slices.Equal(run.AllocatedDevices, []string{"0"}) {
-		t.Fatalf("first attempt must start on card 0, got %+v", run)
-	}
-	if err := q.Started(result(run, true)); err != nil {
-		t.Fatal(err)
-	}
-	clock.Advance(time.Second)
-	m.Devices[0].Reason, m.Devices[0].FreeMemoryGB = "device_fault_xe", 0
-	machineCheck(t, q, m, run)
-	release := result(run, false)
-	release.ReleaseOnly = true
-	if err := q.Complete(release); err != nil {
-		t.Fatal(err)
-	}
-	if got := job(t, q, j.ID); got.State != "queued" || got.InfrastructureRetries != 1 {
-		t.Fatalf("fault must queue a retry, got state %s with %d infrastructure retries", got.State, got.InfrastructureRetries)
-	}
-
-	clock.Advance(time.Minute) // Beyond the old cooldown with one-second check-ins.
-	if retry := assignedJob(machineCheck(t, q, m)); retry != nil {
-		t.Fatalf("faulted job was offered attempt %d on cards %v of the same host", retry.Attempt, retry.AllocatedDevices)
-	}
-	other := submit(t, q, s)
-	if healthy := assignedJob(machineCheck(t, q, m)); healthy == nil || healthy.ID != other.ID || !slices.Equal(healthy.AllocatedDevices, []string{"1"}) {
-		t.Fatalf("unrelated job must be offered card 1, got %+v", healthy)
-	}
-	m.ID, m.HostID, m.Session = "peer", "peer", "peer-session"
-	if retry := assignedJob(machineCheck(t, q, m)); retry == nil || retry.ID != j.ID || retry.Attempt != run.Attempt+1 {
-		t.Fatalf("faulted job must retry on an eligible peer, got %+v", retry)
+	for _, stop := range []string{"running", "yield-result", "yield-release-only"} {
+		t.Run(stop, func(t *testing.T) {
+			q, clock := fixture(t)
+			m := m3Machine()
+			s := spec("production")
+			s.StartWindow = "10m"
+			j := submit(t, q, s)
+			run := assignedJob(machineCheck(t, q, m))
+			if run == nil || run.ID != j.ID || !slices.Equal(run.AllocatedDevices, []string{"0"}) {
+				t.Fatalf("first attempt must start on card 0, got %+v", run)
+			}
+			if err := q.Started(result(run, true)); err != nil {
+				t.Fatal(err)
+			}
+			if stop != "running" {
+				paused, err := q.PauseJob(j.ID, PauseJobRequest{Reason: "fixture yield", Project: s.Project, Yield: true, IfAttempt: &run.Attempt})
+				if err != nil || paused.State != "stopping" {
+					t.Fatalf("yield must start stopping the attempt, got %+v, %v", paused, err)
+				}
+			}
+			clock.Advance(time.Second)
+			m.Devices[0].Reason, m.Devices[0].FreeMemoryGB = "device_fault_xe", 0
+			machineCheck(t, q, m, run)
+			if stop != "running" {
+				if got := job(t, q, j.ID); got.State != "stopping" || got.ReleaseConfirmed {
+					t.Fatalf("fault report must preserve the stop and custody, got %s, released=%t", got.State, got.ReleaseConfirmed)
+				}
+			}
+			if stop == "yield-release-only" {
+				q = reopenQueue(t, q, clock)
+			}
+			release := result(run, false)
+			release.Interrupted = true
+			release.ReleaseOnly = stop != "yield-result"
+			if err := q.Complete(release); err != nil {
+				t.Fatal(err)
+			}
+			settled := job(t, q, j.ID)
+			if stop == "running" {
+				if settled.State != "queued" || settled.InfrastructureRetries != 1 || settled.Losses != 1 {
+					t.Fatalf("fault must queue one infrastructure retry, got %s, retries=%d, losses=%d", settled.State, settled.InfrastructureRetries, settled.Losses)
+				}
+				clock.Advance(time.Minute) // Beyond the old cooldown with one-second check-ins.
+			} else {
+				if settled.State != "paused" || settled.InfrastructureRetries != 0 || settled.Losses != 0 {
+					t.Fatalf("yield must pause without charging a loss, got %s, retries=%d, losses=%d", settled.State, settled.InfrastructureRetries, settled.Losses)
+				}
+				if _, err := q.ResumeJob(j.ID, settled.PauseRevision); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if retry := assignedJob(machineCheck(t, q, m)); retry != nil {
+				t.Fatalf("faulted job was offered attempt %d on cards %v of the same host", retry.Attempt, retry.AllocatedDevices)
+			}
+			if len(settled.AttemptHistory) != 1 || settled.AttemptHistory[0].DeviceFault == nil || settled.AttemptHistory[0].DeviceFault.Host != m.HostID {
+				t.Fatalf("fault must be recorded on the settled attempt, got %+v", settled.AttemptHistory)
+			}
+			other := submit(t, q, s)
+			if healthy := assignedJob(machineCheck(t, q, m)); healthy == nil || healthy.ID != other.ID || !slices.Equal(healthy.AllocatedDevices, []string{"1"}) {
+				t.Fatalf("unrelated job must be offered card 1, got %+v", healthy)
+			}
+			m.ID, m.HostID, m.Session = "peer", "peer", "peer-session"
+			if retry := assignedJob(machineCheck(t, q, m)); retry == nil || retry.ID != j.ID || retry.Attempt != run.Attempt+1 {
+				t.Fatalf("faulted job must retry on an eligible peer, got %+v", retry)
+			}
+		})
 	}
 }

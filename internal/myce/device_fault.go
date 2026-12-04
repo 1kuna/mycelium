@@ -608,7 +608,9 @@ func deviceFaultHostExcluded(j *Job, m *Machine) bool {
 		return false
 	}
 	host := hostID(m)
-	return slices.ContainsFunc(j.AttemptHistory, func(h AttemptOutcome) bool {
+	return slices.ContainsFunc(j.Copies, func(c Copy) bool {
+		return c.DeviceFault != nil && c.DeviceFault.Host == host
+	}) || slices.ContainsFunc(j.AttemptHistory, func(h AttemptOutcome) bool {
 		return h.DeviceFault != nil && h.DeviceFault.Host == host
 	})
 }
@@ -616,33 +618,27 @@ func deviceFaultHostExcluded(j *Job, m *Machine) bool {
 // Called inside Checkin's existing transaction; all kernel I/O stays in workers.
 func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 	for _, j := range q.liveJobs() {
-		if j.Machine != m.ID || j.Session != m.Session || j.State != "running" || j.Spec.Needs.cpuOnly() || cancelled(j) {
+		if !currentExecutionOn(j, m) || j.ReleaseConfirmed || j.Spec.Needs.cpuOnly() || cancelled(j) {
 			continue
 		}
-		if !slices.ContainsFunc(m.Devices, func(d MachineDevice) bool {
-			return deviceFaultReason(d.Reason) && slices.Contains(j.AllocatedDevices, d.ID)
-		}) {
-			continue
-		}
-		losses := []DeviceFaultLoss{}
+		loss := DeviceFaultLoss{Host: hostID(m)}
 		for _, d := range m.Devices {
 			if deviceFaultReason(d.Reason) && slices.Contains(j.AllocatedDevices, d.ID) {
-				losses = append(losses, DeviceFaultLoss{Host: hostID(m), Platform: d.Platform, Devices: []string{d.Identity}, At: q.clock.Now()})
+				loss.Platform = d.Platform // One execution target has one backend.
+				loss.Devices = append(loss.Devices, d.Identity)
 			}
 		}
-		attempt, held := j.Attempt, q.launchCapacityPending(j)
-		q.settleGone(j, causeDeviceFault, "accelerator driver fault; device quarantined")
-		if held {
+		if len(loss.Devices) == 0 {
 			continue
 		}
-		for i := range j.AttemptHistory {
-			if h := &j.AttemptHistory[i]; h.Attempt == attempt && h.Machine == m.ID && h.Session == m.Session && len(losses) > 0 {
-				loss := losses[0] // One execution target has one backend.
-				for _, other := range losses[1:] {
-					loss.Devices = append(loss.Devices, other.Devices...)
-				}
-				h.DeviceFault = &loss
-			}
+		if c := currentAttemptCopy(j); c != nil && c.DeviceFault == nil && !q.launchCapacityPending(j) {
+			q.touchJob(j.ID)
+			loss.At = q.clock.Now()
+			c.DeviceFault = &loss
+		}
+		// An existing stop owns its cause and waits for exact release.
+		if j.State == "running" {
+			q.settleGone(j, causeDeviceFault, "accelerator driver fault; device quarantined")
 		}
 	}
 }

@@ -76,6 +76,9 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 	if outcome.Attempt == 0 || outcome.Machine == "" || outcome.Session == "" {
 		return // Never manufacture an attempt for an unassigned job.
 	}
+	if c := attemptCopy(j, outcome.Attempt, outcome.Machine, outcome.Session); c != nil && c.DeviceFault != nil {
+		outcome.DeviceFault, c.DeviceFault = c.DeviceFault, nil
+	}
 	// Requeue records an outcome before Complete adds its full result. Carry
 	// the current safe launch detail into that immutable ledger entry too.
 	if outcome.ResolvedModelSnapshots == nil && j.Attempt == outcome.Attempt && j.StartedAt != nil {
@@ -104,7 +107,9 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 			}
 			outcome.StopObservation = old.StopObservation
 			outcome.StopTimeline = mergeStopTimeline(old.StopTimeline, outcome.StopTimeline)
-			outcome.DeviceFault = old.DeviceFault
+			if outcome.DeviceFault == nil {
+				outcome.DeviceFault = old.DeviceFault
+			}
 			if outcome.LaunchTimings == nil {
 				outcome.LaunchTimings = old.LaunchTimings
 			}

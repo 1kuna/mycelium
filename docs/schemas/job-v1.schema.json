@@ -1309,6 +1309,9 @@
         "cpu_demand": {
           "$ref": "#/$defs/JobCPUDemand"
         },
+        "device_fault": {
+          "$ref": "#/$defs/DeviceFaultLoss"
+        },
         "extension": {
           "$ref": "#/$defs/ExtensionSelection"
         },
