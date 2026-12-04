@@ -310,6 +310,7 @@ func sizing(platform string) string {
 
 func expectedSize(j *Job, platform string, cards int) size {
 	var s size
+	var floorRAM, floorCard float64
 	key, count := sizing(platform), max(1, cards)
 	window := func(runs []Run) {
 		n := 0
@@ -319,8 +320,7 @@ func expectedSize(j *Job, platform string, cards int) size {
 				continue
 			}
 			if r.RAMFloor > 0 || r.CardFloor > 0 {
-				s.ram, s.ramKnown = max(s.ram, r.RAMFloor), s.ramKnown || r.RAMFloor > 0
-				s.card, s.cardKnown = max(s.card, r.CardFloor), s.cardKnown || r.CardFloor > 0
+				floorRAM, floorCard = max(floorRAM, r.RAMFloor), max(floorCard, r.CardFloor)
 				continue
 			}
 			// The duration is the last measured one (the queue's
@@ -368,11 +368,11 @@ func expectedSize(j *Job, platform string, cards int) size {
 			raiseCard = max(raiseCard, 2*max(a.HighWaterCard, a.Card))
 		}
 	}
-	if raise > 0 {
+	if raise = max(raise, floorRAM); raise > 0 {
 		s.evidence = "exact"
 		s.ram, s.ramKnown = max(s.ram, raise), true
 	}
-	if raiseCard > 0 {
+	if raiseCard = max(raiseCard, floorCard); raiseCard > 0 {
 		s.card, s.cardKnown = max(s.card, raiseCard), true
 	}
 	if s.ramKnown {
