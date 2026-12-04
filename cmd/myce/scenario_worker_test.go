@@ -43,6 +43,8 @@ func TestScenarioWorker(t *testing.T) {
 			runWorkerCancelScenario(t, ctx, client, runCLI)
 		case "source-staging":
 			runWorkerSourceScenario(t, client, root, runCLI)
+		case "npm-variant":
+			runWorkerVariantScenario(t, client, root, runCLI, true)
 		default:
 			t.Fatalf("unknown dev worker scenario %q", scenarioName)
 		}
@@ -51,6 +53,14 @@ func TestScenarioWorker(t *testing.T) {
 	for _, scenarioName := range []string{"checkpoint-move", "source-staging", "cancel-by-key"} {
 		t.Run(scenarioName, func(t *testing.T) { runDevWorkerScenario(t, scenarioName) })
 	}
+	t.Run("npm-variant", func(t *testing.T) {
+		for _, tool := range []string{"node", "npm"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				t.Skipf("%s required for a real frozen npm install", tool)
+			}
+		}
+		runDevWorkerScenario(t, "npm-variant")
+	})
 }
 
 func runDevWorkerScenario(t *testing.T, scenarioName string) {
@@ -72,8 +82,12 @@ func runDevWorkerScenario(t *testing.T, scenarioName string) {
 	cmd := exec.CommandContext(ctx, binary, "dev", "--", helper, "-test.run=^TestScenarioWorker$")
 	root := t.TempDir()
 	cmd.Dir = root
+	path := "/usr/bin:/bin"
+	if scenarioName == "npm-variant" {
+		path = os.Getenv("PATH")
+	}
 	cmd.Env = []string{
-		"HOME=" + root, "TMPDIR=" + root, "PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0",
+		"HOME=" + root, "TMPDIR=" + root, "PATH=" + path, "GORACE=atexit_sleep_ms=0",
 		"TEST_MYCE_WORKER_SCENARIO=" + scenarioName, "TEST_MYCE_SCENARIO_PYTHON=" + python,
 		"TEST_MYCE_SCENARIO_MODULE=" + module, "TEST_MYCE_SCENARIO_BINARY=" + binary,
 	}
@@ -411,46 +425,7 @@ entries:
 		}
 	})
 
-	t.Run("qualified-variant", func(t *testing.T) {
-		for name, content := range map[string]string{
-			"source/reference.txt": "qualified output",
-			"variant.yaml": fmt.Sprintf(`project: scenarios
-entries:
-  qualified:
-    source: {directory: source}
-    advanced:
-      isolation: unsandboxed
-      reason: Disposable test with synthetic source and no credentials
-    outputs: {result.txt: results}
-    variants:
-      - target: {os: %s, arch: %s, platform: fake}
-        needs: {memory_gb: 1, host_memory_gb: 1}
-        execution:
-          main:
-            command: [sh, -ec, 'test -z "$MYCE_TOKEN" && cat "{extension}/reference.txt" > result.txt']
-        checks:
-          qualification: [sh, -ec, 'cat "$MYCE_CHECK_INPUT" > "$MYCE_CHECK_OUTPUT"']
-        baselines:
-          extension:qualified: {input: reference.txt, output: reference.txt, measure: exact, native: synthetic, variation: exact}
-`, runtime.GOOS, runtime.GOARCH),
-		} {
-			if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		out, err := runCLI(client.URL, "portability", "--adapter", "variant.yaml", "--json")
-		if err != nil || !json.Valid(out) || !strings.Contains(string(out), "frozen registration required") {
-			t.Fatalf("variant advice before registration: %v\n%s", err, out)
-		}
-		dest := filepath.Join(root, "variant-result")
-		out, err = runCLI(client.URL, "run", "--adapter", "variant.yaml", "--out", dest)
-		if err != nil {
-			t.Fatalf("qualify and run variant: %v\n%s", err, out)
-		}
-		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "qualified output" {
-			t.Fatalf("qualified variant result = %q (%v)", data, err)
-		}
-	})
+	runWorkerVariantScenario(t, client, root, runCLI, false)
 
 	t.Run("inline-output", func(t *testing.T) {
 		dest := filepath.Join(root, "inline-outputs")
@@ -493,6 +468,68 @@ outputs: {result.txt: results}
 		}
 		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "staged input" {
 			t.Fatalf("staged submission result = %q (%v)", data, err)
+		}
+	})
+}
+
+func runWorkerVariantScenario(t *testing.T, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error), npm bool) {
+	t.Run("qualified-variant", func(t *testing.T) {
+		if err := os.MkdirAll(filepath.Join(root, "source"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{
+			"source/reference.txt": "qualified output",
+		}
+		var environments, binding string
+		command := `[sh, -ec, 'test -z "$MYCE_TOKEN" && cat "{extension}/reference.txt" > result.txt']`
+		check := `[sh, -ec, 'cat "$MYCE_CHECK_INPUT" > "$MYCE_CHECK_OUTPUT"']`
+		if npm {
+			files["source/package.json"] = `{"name":"fixture","version":"1.0.0"}`
+			files["source/package-lock.json"] = `{"name":"fixture","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"fixture","version":"1.0.0"}}}`
+			files["source/run.cjs"] = `if (process.env.MYCE_TOKEN) process.exit(1); require("node:fs").writeFileSync("result.txt", "qualified output")`
+			files["source/check.cjs"] = `const fs = require("node:fs");
+if (fs.realpathSync("../node_modules") !== fs.realpathSync(process.env.NODE_PATH)) process.exit(1);
+fs.copyFileSync(process.env.MYCE_CHECK_INPUT,process.env.MYCE_CHECK_OUTPUT)`
+			environments = "\n        environments: {app: {backend: npm, lock_file: package-lock.json}}"
+			binding = "\n            environment: app"
+			command = "[node, '{extension}/run.cjs']"
+			check = "[node, '{extension}/check.cjs']"
+		}
+		files["variant.yaml"] = fmt.Sprintf(`project: scenarios
+entries:
+  qualified:
+    source: {directory: source}
+    advanced:
+      isolation: unsandboxed
+      reason: Disposable test with synthetic source and no credentials
+    outputs: {result.txt: results}
+    variants:
+      - target: {os: %s, arch: %s, platform: fake}
+        needs: {memory_gb: 1, host_memory_gb: 1}%s
+        execution:
+          main:%s
+            command: %s
+        checks:
+          qualification: %s
+        baselines:
+          extension:qualified: {input: reference.txt, output: reference.txt, measure: exact, native: synthetic, variation: exact}
+`, runtime.GOOS, runtime.GOARCH, environments, binding, command, check)
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := runCLI(client.URL, "portability", "--adapter", "variant.yaml", "--json")
+		if err != nil || !json.Valid(out) || !strings.Contains(string(out), "frozen registration required") {
+			t.Fatalf("variant advice before registration: %v\n%s", err, out)
+		}
+		dest := filepath.Join(root, "variant-result")
+		out, err = runCLI(client.URL, "run", "--adapter", "variant.yaml", "--out", dest)
+		if err != nil {
+			t.Fatalf("qualify and run variant: %v\n%s", err, out)
+		}
+		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "qualified output" {
+			t.Fatalf("qualified variant result = %q (%v)", data, err)
 		}
 	})
 }
