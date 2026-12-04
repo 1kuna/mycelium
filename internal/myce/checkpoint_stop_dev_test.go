@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,137 @@ import (
 	"testing"
 	"time"
 )
+
+func TestDevStoppedCheckpointPublicationReleasesAdmission(t *testing.T) {
+	root := t.TempDir()
+	clock := &fakeClock{now: time.Now()}
+	blocked, resume := make(chan struct{}), make(chan struct{})
+	startUpload := sync.OnceFunc(func() { close(blocked) })
+	resumeUpload := sync.OnceFunc(func() { close(resume) })
+	var checkins atomic.Int32
+	d, err := startTestDev(t, DevConfig{
+		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
+		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "file-store"),
+		Token: "dev-fixture", GPU: "fake", MemoryGB: 8, Workers: 1, Interval: 50 * time.Millisecond,
+		configureWorker: func(w *Worker) {
+			w.Client.HTTP = &http.Client{Transport: clientTestTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/files/uploads/") {
+					startUpload()
+					select {
+					case <-resume:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+				}
+				var duringPublication bool
+				if r.URL.Path == "/api/workers/checkin" {
+					select {
+					case <-blocked:
+						duringPublication = true
+					default:
+					}
+				}
+				resp, err := http.DefaultTransport.RoundTrip(r)
+				if duringPublication && err == nil && resp.StatusCode == http.StatusOK {
+					checkins.Add(1)
+				}
+				return resp, err
+			})}
+		},
+	}, func(q *Queue) {
+		dev := q.clock.(*devClock)
+		dev.mu.Lock()
+		dev.base = clock
+		dev.mu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		resumeUpload()
+		_ = os.WriteFile(filepath.Join(root, "exit"), nil, 0600)
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err = d.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pythonPath, err := filepath.Abs("../../clients/python/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := spec("experiment")
+	s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+	s.Run.Env = map[string]string{"PYTHONPATH": pythonPath, "PYTHONDONTWRITEBYTECODE": "1"}
+	s.Run.Command = []string{"python3", "-c", `
+import os, sys, time
+from pathlib import Path
+from mycelium import Checkpoint, StopSignal
+
+checkpoint = Checkpoint()
+root = Path(sys.argv[1])
+if int(os.environ["MYCE_ATTEMPT"]) > 1:
+    assert checkpoint.load(0) == 1
+else:
+    with StopSignal() as stop:
+        (root / "ready").touch()
+        while not stop.requested:
+            time.sleep(.01)
+        checkpoint.save(1)
+        (root / "saved").touch()
+        while not (root / "exit").exists():
+            time.sleep(.01)
+`, root}
+	first := submit(t, d.Queue, s)
+	await(t, func() bool { _, err := os.Stat(filepath.Join(root, "ready")); return err == nil })
+	run := job(t, d.Queue, first.ID)
+	demand := submit(t, d.Queue, spec("production"))
+	await(t, func() bool { _, err := os.Stat(filepath.Join(root, "saved")); return err == nil })
+	if next := job(t, d.Queue, demand.ID); next.Attempt != 0 {
+		t.Fatalf("waiting job was admitted while the payload still owned the host: %+v", next)
+	}
+	if err = os.WriteFile(filepath.Join(root, "exit"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatalf("final checkpoint did not reach the upload barrier: %v", ctx.Err())
+	}
+	clock.Advance(time.Second)
+	await(t, func() bool { return checkins.Load() >= 2 })
+	t.Run("admission", func(t *testing.T) {
+		next := job(t, d.Queue, demand.ID)
+		if next.Attempt == 0 || next.Machine != run.Machine {
+			t.Fatalf("waiting job received %d attempts while final upload was stalled: state=%s reason=%q", next.Attempt, next.State, next.Reason)
+		}
+		if finished, err := d.Client().Wait(ctx, demand.ID); err != nil || finished.State != "succeeded" {
+			t.Fatalf("waiting job did not run during publication: %+v, %v", finished, err)
+		}
+	})
+	t.Run("custody", func(t *testing.T) {
+		pending := job(t, d.Queue, run.ID)
+		if pending.State != "stopping" || !pending.ReleaseConfirmed || pending.Attempt != run.Attempt || pending.Progress != 0 {
+			t.Fatalf("want released execution with pending file custody: state=%s released=%t attempt=%d progress=%d", pending.State, pending.ReleaseConfirmed, pending.Attempt, pending.Progress)
+		}
+	})
+	resumeUpload()
+	finished, err := d.Client().Wait(ctx, run.ID)
+	if err != nil || finished.State != "succeeded" || finished.Attempt != run.Attempt+1 || finished.InfrastructureRetries != 0 || finished.Losses != 0 {
+		t.Fatalf("final checkpoint did not resume cleanly: %+v, %v", finished, err)
+	}
+	final := bestFileCheckpoint(finished)
+	if final == nil || final.Generation != 1 || !slices.ContainsFunc(finished.Copies, func(c Copy) bool { return c.Attempt == run.Attempt && c.ReleaseConfirmed }) {
+		t.Fatal("final checkpoint or old attempt's release was lost")
+	}
+	late := checkpointPublication{Result: result(run, false), Checkpoint: *final}
+	if err = d.Queue.publishCheckpoint(ctx, late); !errors.Is(err, ErrStale) {
+		t.Fatalf("superseded generation was accepted: %v", err)
+	}
+}
 
 func TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer(t *testing.T) {
 	root := t.TempDir()

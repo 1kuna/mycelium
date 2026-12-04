@@ -206,7 +206,7 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 	if p.MaxConcurrent > 0 {
 		count := 0
 		for _, r := range q.liveJobs() {
-			if r.ID != j.ID && r.Spec.Project == j.Spec.Project && (r.State == "running" || r.State == "stopping") {
+			if r.ID != j.ID && r.Spec.Project == j.Spec.Project && batchReservesCapacity(r) {
 				count++
 			}
 		}
@@ -226,7 +226,7 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 		}
 	}
 	for _, r := range q.liveJobs() {
-		if r.ID != j.ID && r.Spec.Project == j.Spec.Project && r.Spec.Priority == "experiment" && (r.State == "running" || r.State == "stopping") {
+		if r.ID != j.ID && r.Spec.Project == j.Spec.Project && r.Spec.Priority == "experiment" && batchReservesCapacity(r) {
 			count++
 			used += r.Spec.Needs.MemoryGB
 		}

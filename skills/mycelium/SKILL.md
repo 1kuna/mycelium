@@ -140,8 +140,10 @@ with StopSignal() as stop:
 
 - `checkpoint.due()` decides when to save from the measured save time and
   how often this machine gets interrupted. Check it after each bounded unit.
-- On a stop request, save and exit promptly. Mycelium uploads the final save
-  after the command exits and resumes it on another machine. A command still
+- On a stop request, save and exit promptly. After the command exits and cleanup
+  confirms release, the host can start other work while Mycelium uploads the
+  final save. The stopped job keeps its attempt until publication settles, then
+  resumes from the accepted save. A command still
   running past its measured save time (15 minutes before its first measured
   save) is killed and resumes from its last accepted save. A sudden sleep
   or loss resumes from the last accepted save.
