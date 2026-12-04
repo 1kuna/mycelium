@@ -233,6 +233,44 @@ class RelatedTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    def test_jobfiles_source_edits_select_checkpoint_incidents(self):
+        previous = os.getcwd()
+        with tempfile.TemporaryDirectory() as directory:
+            os.chdir(directory)
+            try:
+                def git(*args):
+                    subprocess.run(['git', *args], check=True, capture_output=True)
+                overlap = 'TestLocalFilesNewGenerationWhileOlderMirrorUploads'
+                direct = 'TestCheckpointMigrationAndNewSavesExceedStoreHeadroom'
+                restart = 'TestLocalFilesPublicationSurvivesQueueRestart'
+                sources = {
+                    'internal/jobfiles/checkpoint.go': (overlap,),
+                    'internal/myce/jobfiles_adapter.go': (overlap, direct),
+                    'internal/myce/jobfiles_worker.go': (direct, restart),
+                }
+                for source in sources:
+                    path = pathlib.Path(source)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text('package fixture\n')
+                for file, test in (('checkpoint_files_test.go', overlap),
+                                   ('checkpoint_direct_test.go', direct),
+                                   ('checkpoint_restart_test.go', restart)):
+                    pathlib.Path('internal/myce', file).write_text(
+                        f'package fixture\nfunc {test}(t *testing.T) {{}}\n')
+                git('init', '-q')
+                git('add', '.')
+                git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                    'commit', '-qm', 'base')
+                for source, tests in sources.items():
+                    with self.subTest(source=source):
+                        pathlib.Path(source).write_text('package fixture\nvar checkpoint = 1\n')
+                        pattern = dict(related.select('HEAD'))['internal/myce']
+                        git('restore', source)
+                        for test in tests:
+                            self.assertRegex(test, pattern)
+            finally:
+                os.chdir(previous)
+
     def test_removed_feature_keeps_surviving_consumers(self):
         previous = os.getcwd()
         with tempfile.TemporaryDirectory() as directory:
