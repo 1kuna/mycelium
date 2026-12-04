@@ -105,6 +105,54 @@ An existing installation keeps its saved settings; rerunning install upgrades it
 in place. Settings an older installer saved as options, such as a cache size,
 stay as saved and keep reaching the service.
 
+### Retire shared-wait registrations
+
+The current CLI uses `myce wait JOB_ID` and queue webhooks for completion.
+When upgrading a client that used the retired shared-wait observer, let its
+old waits finish or resume them with `myce wait` using the job IDs from their
+receipts. After the old observer exits and the account has stopped using the
+old CLI, run this once as that account, with the same cache location it used
+before the upgrade. It removes only old registrations and interrupted writes
+in the observer cache, without opening them. Project receipts stay in place.
+
+```sh
+python3 - <<'PY'
+from contextlib import ExitStack
+import fcntl
+import os
+from pathlib import Path
+import re
+import sys
+
+home = Path(os.environ["HOME"])
+cache = home / "Library/Caches" if sys.platform == "darwin" else Path(
+    os.environ.get("XDG_CACHE_HOME") or home / ".cache"
+)
+with ExitStack() as cleanup:
+    try:
+        root = os.open(cache / "myce/observers", os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    cleanup.callback(os.close, root)
+    info = os.fstat(root)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SystemExit("The legacy observer cache must be private and owned by this account.")
+
+    for name in ("startup.lock", "observer.lock"):
+        lock = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=root)
+        cleanup.callback(os.close, lock)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("The old shared-wait observer or CLI is still active.") from None
+
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if re.fullmatch(r"[0-9a-f]{64}\.json|\.receipt-[0-9]+", entry.name) and entry.is_file(follow_symlinks=False):
+                os.unlink(entry.name, dir_fd=root)
+PY
+```
+
 ### 3. Make the hub a worker too
 
 ```sh

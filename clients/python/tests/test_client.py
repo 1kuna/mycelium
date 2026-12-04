@@ -1,3 +1,4 @@
+import fcntl
 import http.client
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -142,6 +143,46 @@ class FileTransferTimeoutTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
+    def test_retire_shared_wait_registrations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            cache = home / ("Library/Caches" if sys.platform == "darwin" else "xdg-cache")
+            observers = cache / "myce" / "observers"
+            observers.mkdir(parents=True, mode=0o700)
+            registration = observers / ("a" * 64 + ".json")
+            interrupted = observers / ".receipt-123"
+            receipt = home / "receipt.json"
+            receipt.write_text('{"job_id":"fixture-job"}')
+            marker = "synthetic-secret-marker"
+            for path in (registration, interrupted):
+                path.write_text(json.dumps({"notify_env": [f"FIXTURE_TOKEN={marker}"]}))
+                path.chmod(0o600)
+            link = observers / ("b" * 64 + ".json")
+            link.symlink_to(receipt)
+            status = observers / "observer.status"
+            status.touch()
+
+            guide = (ROOT / "docs/operations.md").read_text()
+            section = guide.partition("\n### Retire shared-wait registrations\n")[2]
+            command = re.search(r"^```sh\n(.*?)^```$", section.split("\n### ", 1)[0], re.M | re.S)
+            self.assertIsNotNone(command, "legacy registrations have no documented cleanup command")
+            env = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home / "xdg-cache")}
+            with (observers / "observer.lock").open("w") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                active = subprocess.run(["sh", "-ec", command[1]], env=env, capture_output=True)
+                self.assertEqual(active.returncode, 1)
+                self.assertEqual(active.stderr, b"The old shared-wait observer or CLI is still active.\n")
+                self.assertFalse(active.stdout)
+                self.assertTrue(registration.is_file())
+            for _ in range(2):
+                result = subprocess.run(["sh", "-ec", command[1]], env=env, capture_output=True, check=True)
+                self.assertFalse(result.stdout or result.stderr, "cleanup printed output")
+                self.assertFalse(registration.exists(), "legacy registration survived cleanup")
+                self.assertFalse(interrupted.exists(), "interrupted registration write survived cleanup")
+                self.assertTrue(link.is_symlink())
+                self.assertTrue(status.is_file())
+                self.assertEqual(json.loads(receipt.read_text()), {"job_id": "fixture-job"})
+
     def test_batch_wait_keeps_terminal_payload(self):
         client = Client(token="fixture")
         terminal = {"id": "job/one", "state": "succeeded", "output_refs": {"result": {"size_bytes": 10}}}
@@ -720,12 +761,15 @@ print('queue accepted local generation', flush=True)
         cli.chmod(0o755)
         environment = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"),
                        "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": "dev-token",
+                       "FIXTURE_SECRET": "synthetic-secret-marker",
                        "T3CODE_THREAD_ID": "fixture-thread", "T3CODE_CLI_PATH": str(cli)}
         myce = self.root / "myce"
         run = subprocess.run([myce, "run", "--adapter", "examples/quickstart.yaml", "--entry", "quickstart",
                               "--key", "wake-wait"], cwd=project, env=environment,
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        cache = home / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+        self.assertFalse((cache / "myce" / "observers").exists(), "detached entry created an observer cache")
         job = json.loads(run.stdout)["job_id"]
         wake_lines = [line for line in run.stderr.splitlines() if line.startswith("wake:")]
         self.assertEqual(wake_lines, [f"wake: myce wait {job}"])
