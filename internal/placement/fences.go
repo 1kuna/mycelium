@@ -976,8 +976,10 @@ func (p *pass) claims(j *Job) bool {
 // machine its need, as the pass after those stops checks when it starts the
 // job (seeds 1076, 8508). The heads were forecast with the holders running,
 // so each is forecast again with them stopping (seed 2499), behind the heads
-// above it, and checked from the deadline on: a head that starts sooner runs
-// beside the job from then. It returns the head it doesn't pass.
+// above it, and checked from the deadline on. An equal-rank head that has
+// its turn before then does not block the release. The next pass gives it
+// its turn and checks admission against whatever is still running. A higher
+// rank still keeps its room from the claim. It returns the head it doesn't pass.
 func (p *pass) passes(j *Job, r *room, rt *route, gone []*holder) (fence, bool) {
 	for _, h := range gone {
 		if !h.stopping {
@@ -1008,6 +1010,9 @@ func (p *pass) passes(j *Job, r *room, rt *route, gone []*holder) (fence, bool) 
 			continue // It can't start here even then.
 		}
 		late, _, behind := p.earliest(r, f.need, f.job, false, time.Time{})
+		if !p.outranks(f.job, j) && at.Before(deadline) && (!behind || late.Before(deadline)) {
+			continue
+		}
 		g := f
 		g.at, g.late, g.stuck = later(at, deadline), time.Time{}, !behind
 		if behind && late.After(at) {

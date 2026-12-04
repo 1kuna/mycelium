@@ -599,3 +599,47 @@ func TestReleaseKeepsThisPassCardCustody(t *testing.T) {
 		t.Fatalf("a release counted a card a start of this pass holds whole: %+v", got)
 	}
 }
+
+func TestReleasePreservesTheHeadsCardTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		left    time.Duration
+		project string
+		stop    bool
+	}{
+		{"equal head has an earlier turn", 4 * time.Second, "low", true},
+		{"equal head needs the card at the stop deadline", stopGrace, "low", false},
+		{"higher head keeps its card", 4 * time.Second, "w4", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := xpuHost("h", 1)
+			m.Cores = 8
+			live := runningOn(&m, "live", "0", 1, tc.left)
+			live.Project, live.Class, live.Attempts[0].Cores = "w4", "production", 4
+			low := on(cpuJob("low", "q", "", 3, 1, 0), "h", 1, t0, "")
+			head := learnedCard("head", tc.project, "production", "xpu", 1, 0, t0)
+			head.Needs.Cores, head.Needs.Exclusive = 4, "device"
+			next := learnedCard("next", "low", "production", "xpu", 1, 4*time.Second, t0.Add(time.Second))
+			next.Needs.Cores = 4
+			s := Snapshot{Machines: []Machine{m}, Jobs: []Job{live, low, head, next}, Policy: weights}
+			got := Place(s, at)
+			want := []string(nil)
+			if tc.stop {
+				want = []string{"low"}
+			}
+			if !slices.Equal(stopsFor(got, "next"), want) {
+				t.Fatalf("stops for next = %v, want %v\n%s", got.Stops, want, Describe(s, got, at))
+			}
+			if tc.stop {
+				s.Jobs = []Job{live, head, next} // The stop confirmed before the card freed.
+				if got := Place(s, fixed(at.Now().Add(time.Second))); acts(got, "next") {
+					t.Fatalf("the claimant took the head's card: %+v", got)
+				}
+				s.Jobs = []Job{head, next}
+				if got := Place(s, fixed(at.Now().Add(tc.left))); !acts(got, "head") || acts(got, "next") {
+					t.Fatalf("the head did not get its card turn: %+v", got)
+				}
+			}
+		})
+	}
+}
