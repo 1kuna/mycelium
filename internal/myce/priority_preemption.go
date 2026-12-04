@@ -346,5 +346,5 @@ func (q *Queue) stopForDemand(j *Job, reason MoveReason, priority, detail string
 	q.touchJob(j.ID)
 	j.PriorityPolicy = q.priorityMatch(j.Spec)
 	q.s.Preemptions = append(q.s.Preemptions, Preemption{At: q.clock.Now(), Job: j.ID, Project: j.Spec.Project, For: priority})
-	q.requestMove(j, reason, detail)
+	q.moveAttempt(j, reason, detail)
 }

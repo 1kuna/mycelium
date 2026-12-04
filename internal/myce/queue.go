@@ -1241,7 +1241,19 @@ func (q *Queue) retry(j *Job, why string) {
 		j.Reason = "scarce_host_yield: " + j.ScarceHostYield.Hold
 		return
 	}
-	q.requeue(j, why, !plannedStop(j))
+	move := attemptMove(j)
+	avoid := (*Machine)(nil)
+	if move == moveDeviceFault {
+		avoid = q.s.Machines[j.Machine]
+	}
+	charge := !plannedStop(j)
+	if move != "" {
+		charge = moveChargesInfrastructure(j)
+	}
+	q.requeue(j, why, charge)
+	if avoid != nil && j.State == "queued" {
+		q.avoidHost(j, avoid, "accelerator driver fault", 0)
+	}
 }
 
 // Admission refusal and planned stops do not spend infrastructure retry budgets.
@@ -1357,11 +1369,7 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	}
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
-func (q *Queue) stop(j *Job, why string) {
-	q.beginStop(j, why, StopGrace)
-}
-
-func (q *Queue) beginStop(j *Job, why string, grace time.Duration) {
+func (q *Queue) beginMove(j *Job, why string, grace time.Duration) {
 	q.touchJob(j.ID)
 	if j.State != "running" {
 		return
@@ -1512,6 +1520,14 @@ func (q *Queue) maintainPass(plan bool) {
 					if cancelled(j) {
 						q.finishCancellation(j)
 					} else {
+						lossReason := queueRestartLossReason
+						if !restartExpired {
+							quiet := q.machineLossTimeout(m.ID)
+							if restartLapsed {
+								quiet = max(quiet, q.workerRestartGrace)
+							}
+							lossReason = fmt.Sprintf("machine quiet for %s", quiet)
+						}
 						if q.launchCapacityPending(j) {
 							// A validated refusal may still be verifying diagnostics
 							// outside the lock. Its stopped execution is known; quiet
@@ -1534,15 +1550,8 @@ func (q *Queue) maintainPass(plan bool) {
 							j.Losses++
 							q.chargeLoss(j)
 						}
-						reason := queueRestartLossReason
-						if !restartExpired {
-							quiet := q.machineLossTimeout(m.ID)
-							if restartLapsed {
-								quiet = max(quiet, q.workerRestartGrace)
-							}
-							reason = fmt.Sprintf("machine quiet for %s", quiet)
-						}
-						q.retry(j, reason)
+						q.moveAttempt(j, moveWorkerLoss, lossReason)
+						q.retry(j, lossReason)
 					}
 				}
 			}
@@ -2118,6 +2127,8 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
+		q.moveAttempt(j, moveStartupOOM, startupDeviceOOM)
+		q.retainRelease(j)
 		q.requeue(j, startupDeviceOOM, false)
 	} else if !r.Success && automaticExtensionCheck(j) != nil {
 		j.State, j.Reason = "failed", "native check failed: "+r.Error
@@ -2286,7 +2297,7 @@ func (q *Queue) leaveMachine(m *Machine, now bool) (waiting bool) {
 			continue
 		}
 		if j.Spec.Resumable || now {
-			q.requestMove(j, moveLeave, "machine leaving")
+			q.moveAttempt(j, moveLeave, "machine leaving")
 		} else if j.State == "running" {
 			waiting = true
 		}

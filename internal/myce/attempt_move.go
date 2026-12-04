@@ -22,6 +22,12 @@ const (
 	moveUnavailable    MoveReason = "availability_withdrawn"
 	moveMaintenance    MoveReason = "maintenance"
 	movePoolPressure   MoveReason = "memory_pool_pressure"
+	moveDeviceFault    MoveReason = "device_fault"
+	moveOperatorCancel MoveReason = "operator_cancel"
+	moveWorkerLoss     MoveReason = "worker_loss"
+	moveStartupOOM     MoveReason = "startup_device_oom"
+	moveWallTime       MoveReason = "wall_time"
+	moveAssignment     MoveReason = "assignment_failure"
 )
 
 func attemptMove(j *Job) MoveReason {
@@ -68,18 +74,40 @@ func (q *Queue) moveGrace(j *Job, reason MoveReason) time.Duration {
 	return legacyMoveControlWindow
 }
 
-func (q *Queue) requestMove(j *Job, reason MoveReason, detail string) {
+// moveAttempt is the queue's single planned interruption entry point. The
+// caller supplies only the cause and its user-facing detail. It records the
+// exact attempt before asking the worker to save, gives the worker a bounded
+// deadline, and leaves release and retry decisions to the result protocol.
+func (q *Queue) moveAttempt(j *Job, reason MoveReason, detail string) {
 	if j.State == "running" {
-		q.beginStop(j, detail, q.moveGrace(j, reason))
-	} else if reason != moveSleep || j.State != "stopping" {
+		q.beginMove(j, detail, q.moveGrace(j, reason))
+	} else if j.State != "stopping" {
 		return
 	}
 	if c := currentAttemptCopy(j); c != nil {
 		c.MoveReason = reason
-		c.Recoverable = false
+		// A lost worker is the one cause whose old process may still be
+		// recoverable after the queue has requeued the job.
+		if reason != moveWorkerLoss {
+			c.Recoverable = false
+		}
 	}
 	if reason == moveSleep {
 		q.finishSleepingAttempt(j)
+	}
+}
+
+func moveChargesInfrastructure(j *Job) bool {
+	if plannedStop(j) {
+		return false
+	}
+	switch attemptMove(j) {
+	case moveDeviceFault, moveWorkerLoss:
+		return true
+	case movePreemption, moveScarceHost, moveUpgradeDrain, moveSharedPressure, moveMaintenance, movePoolPressure:
+		return false
+	default:
+		return true
 	}
 }
 

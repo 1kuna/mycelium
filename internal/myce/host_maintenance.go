@@ -439,7 +439,7 @@ func (q *Queue) stopBatchForMaintenance(j *Job, cause string, reason MoveReason)
 	if j.State != "running" {
 		return
 	}
-	q.requestMove(j, reason, cause)
+	q.moveAttempt(j, reason, cause)
 	if c := currentAttemptCopy(j); c != nil && c.StopCause == "" {
 		c.StopCause = cause
 	}

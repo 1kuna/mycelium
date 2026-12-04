@@ -629,6 +629,10 @@ func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 		for i := range j.Copies {
 			j.Copies[i].Recoverable = false
 		}
+		if c := currentAttemptCopy(j); c != nil {
+			c.MoveReason = moveDeviceFault
+			c.StopCause = "accelerator driver fault"
+		}
 		losses := []DeviceFaultLoss{}
 		for _, d := range m.Devices {
 			if deviceFaultReason(d.Reason) && slices.Contains(j.AllocatedDevices, d.ID) {
@@ -636,10 +640,8 @@ func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 			}
 		}
 		attempt := j.Attempt
-		q.requeue(j, "accelerator driver fault; device quarantined", true)
-		if j.State == "queued" {
-			q.avoidHost(j, m, "accelerator driver fault", 0)
-		}
+		q.moveAttempt(j, moveDeviceFault, "accelerator driver fault; device quarantined")
+		q.retainRelease(j)
 		for i := range j.AttemptHistory {
 			if h := &j.AttemptHistory[i]; h.Attempt == attempt && h.Machine == m.ID && h.Session == m.Session && len(losses) > 0 {
 				loss := losses[0] // One execution target has one backend.
