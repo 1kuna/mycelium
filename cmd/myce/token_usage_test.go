@@ -4,11 +4,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"mycelium/internal/cli"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"mycelium/internal/cli"
 )
 
 func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
@@ -21,14 +22,15 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MYCE_JOINING_FILE", invitation)
-	// Include every command and nested action, including commands sharing a FlagSet.
+	// Exercise commands with authority flags, including commands sharing a FlagSet.
 	commands := []string{
 		"queue", "join", "leave", "submit", "run", "status", "logs", "cancel", "dev",
 		"detect", "service", "wait",
 		"invite", "install worker", "install queue", "uninstall",
 		"file put", "file get",
 		"extension add", "extension list", "extension init", "extension check",
-		"host off", "host on", "host status", "host budget",
+		"host off", "host on", "host status", "host rebase-memory", "host placement",
+		"host profile", "host role", "host clear-isolation",
 	}
 	for _, command := range commands {
 		for _, option := range []string{"-h", "--help", "--unknown-flag"} {
