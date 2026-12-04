@@ -19,7 +19,6 @@ SUPPLEMENTAL_CONSUMERS = {
     'internal/myce/memory_pressure.go': ('memory_pools_test.go',),
     'internal/myce/memory_pressure_compat.go': ('memory_pools_test.go',),
     'internal/myce/launch_capacity.go': ('memory_pools_test.go',),
-    'internal/myce/host_backfill.go': ('memory_pools_test.go',),
     'internal/myce/memory_room.go': ('memory_admission_test.go',),
     'internal/myce/checkpoint_store_read.go': ('checkpoint_files_test.go',),
     'internal/myce/native_namespace_other.go': ('native_group_test.go',),
@@ -36,10 +35,9 @@ SUPPLEMENTAL_CONSUMERS = {
     'internal/myce/queue_http_request.go': ('request_health_test.go', 'output_upload_test.go'),
     'internal/myce/hold_portability.go': ('scenario_backend_test.go',),
     'internal/myce/planner_snapshot.go': ('scenario_backend_test.go',),
+    'internal/myce/placement_adapter.go': ('scenario_backend_test.go',),
     'internal/myce/planner_status.go': ('scenario_backend_test.go',),
-    'internal/myce/candidate_set.go': ('scenario_backend_test.go',),
     'internal/myce/model_placement.go': ('scenario_backend_test.go',),
-    'internal/planner/snapshot.go': ('place_test.go', 'fairness_test.go', 'moves_test.go'),
     'internal/myce/worker_memory_refusal.go': ('launch_capacity_test.go',),
     'internal/myce/owner_signals_darwin.go': ('owner_freeze_test.go',),
     'internal/myce/worker.go': ('machine_worker_test.go',),
@@ -69,8 +67,8 @@ INCIDENT_TESTS = {
     'measured_ram_test.go': ('engine.go', 'measured_ram.go', 'memory_pools.go', 'memory_stop.go', 'start_deadline.go'),  # #2584
     'startup_device_oom_test.go': ('attempt_outcome.go', 'attempt_resource.go', 'diagnostics.go', 'execution_findings.go',
                                    'host_avoidance.go', 'native_group.go', 'worker.go'),  # #2591
-    'memory_expected_test.go': ('memory_estimator.go', 'memory_pools.go', 'planner_snapshot.go'),  # #2591
-    'profile_target_test.go': ('planner_snapshot.go',),  # #2592
+    'memory_expected_test.go': ('memory_estimator.go', 'memory_pools.go', 'placement_adapter.go'),  # #2591
+    'profile_target_test.go': ('placement_adapter.go',),  # #2592
     'container_refusal_linux_test.go': ('attempt_outcome.go', 'container_command.go', 'container_socket_linux.go',
                                         'diagnostics.go', 'memory_envelope.go', 'native_credentials_linux.go',
                                         'native_exec_linux.go', 'native_isolation_linux.go',
@@ -450,7 +448,7 @@ CANARIES = {
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',
                       'TestInventoryObservationRestartAdmission',
                       'TestHostMemoryAllowanceCountsResidentAttempt',
-                      'TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease'),
+                      'TestScarceHostYieldLeavesNonResumableMemoryHolder'),
     'cmd/myce': ('TestStatusFullIDsAndOneBasedAttempts',
                  'TestStatusJobShowsOneReasonLine',
                  'TestScenarioWorker'),

@@ -162,9 +162,8 @@ type Queue struct {
 	evidenceGeneration     uint64
 	evidenceMaintenance    evidenceMaintenance
 	evidenceRetention      *EvidenceRetention
-	waitStates             *waitStateIndex   // scalar committed wait observations; separate reader mutex.
-	efficiencyView         *EfficiencyReport // immutable maintenance projection; published only after commit.
-	nasInspections         *resolveNASCache  // ephemeral evidence shared by every listener for this queue.
+	waitStates             *waitStateIndex  // scalar committed wait observations; separate reader mutex.
+	nasInspections         *resolveNASCache // ephemeral evidence shared by every listener for this queue.
 	// Qualification removes occupancy, but retains diagnostic history/inventory.
 	// Only detached observation views set this page selection.
 	observationSelection *statusSelection
@@ -227,7 +226,6 @@ type Queue struct {
 	// Status views carry the admissions summary counted under q.mu, so
 	// dependency jobs need no envelope copy (#585).
 	statusAdmissions *[]HostAdmissions
-	observationScan  *placementScan // Only an immutable, detached wide-read generation.
 	observationLive  map[string]*Job
 
 	// simulation bypasses durable storage only; all scheduling/accounting paths remain shared.
@@ -299,7 +297,7 @@ type Queue struct {
 	// placementRev moves with every write turn: a plan applies only at the
 	// revision its snapshot read (q.mu).
 	placementRev uint64
-	memoryShadow          shadowQueueMonitor
+	memoryShadow shadowQueueMonitor
 }
 
 func (q *Queue) capturedRead(id string) {
@@ -1537,7 +1535,9 @@ func (q *Queue) maintainPass(plan bool) {
 	// Planning can scan the full waiting set. Keep the journal and the writer
 	// turn while releasing the physical mutex; only committed views read now.
 	if !q.networkQuiet {
-		plan, _ := q.planPlacement()
+		plan, facts := q.planPlacement()
+		q.observePlacementHealth(plan, facts.snapshot)
+		q.revokePreparations(plan)
 		q.applyStops(plan)
 	}
 	q.settleMaintenance()
@@ -1551,10 +1551,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	}
 	requestCtx := requestContext(requestContexts)
 	traffic := q.requestHealth.snapshot(q.clock.Now())
-	diagnostics, err := q.prepareEfficiencyDiagnostics(requestCtx)
-	if err != nil {
-		return err
-	}
 
 	// File-store health belongs to existing maintenance, not every control
 	// transaction. Snapshot under the lock, then perform bounded I/O outside it.
@@ -1582,7 +1578,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 			q.controlCPU = cpu
 		}
 		q.applyRequestHealth(traffic)
-		q.applyPlacementDiagnostics(diagnostics)
 		q.observeHealth("queue-files", !fileAvailable, delay, HealthAlert{Kind: "checkpoint_store_unavailable", Store: "queue-file-store"})
 		q.maintain()
 		q.maintainDeadEndWaits()
@@ -1598,7 +1593,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	}); err != nil {
 		return err
 	}
-	q.publishEfficiencyDiagnostics(diagnostics)
 	evidenceErr := q.maintainEvidence(requestCtx)
 	q.flushIdleEvidence(requestCtx)
 	if q.sharedWriter != nil && !fileAvailable {
@@ -2238,7 +2232,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	defer q.memoizeExtensionQualifications(nil)()
 	compact := q.observationSelection != nil && q.observationSelection.compact
 	detailMachines := !compact || q.observationSelection.detailMachines
-	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
+	out := Snapshot{EvidenceRetention: q.evidenceRetention, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
 	out.HealthAlertDelivery = q.healthAlertDelivery()
 	if compact {
 		out.FleetUpgrade = q.observationSelection.upgrade
@@ -2872,7 +2866,7 @@ func (q *Queue) workerHasOtherAttempt(machine, session, job string, attempt int)
 }
 
 // assign persists the exact target before delivering it through either wire form.
-func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
+func (q *Queue) assign(j *Job, m *Machine) Job {
 	_, relaxed := placementPreferences(q.touchJob(j.ID), m)
 	if !memoryHintsFit(j, m) {
 		relaxed = append(relaxed, "memory hints")
@@ -2880,7 +2874,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	if !q.diskHintsFit(j, m) {
 		relaxed = append(relaxed, "disk hints")
 	}
-	values := q.placementValues(q.placementScan(scans...))
 	if j.Spec.childFanOut() {
 		placement := q.s.Jobs[j.ID].PreemptionPlacement
 		q.touchJob(j.ID).PreemptionPlacement = nil
@@ -2942,10 +2935,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	}
 	j.FinishedAt = nil
 	j.StartLatencySeconds = 0
-	if q.s.Machines[m.ID] == m {
-		q.touchMachine(m.ID)
-	}
-	m.FreeMemoryGB = max(0, m.FreeMemoryGB-j.Spec.Needs.MemoryGB)
 	// Starts plus admission requeues is the issued-attempt high-water mark, so
 	// an uncounted refusal or a recovered older copy never reissues a number.
 	j.Attempt = max(j.Starts+j.AdmissionRequeues, j.Attempt) + 1
@@ -2991,7 +2980,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	if measured {
 		j.Timing = &WorkTiming{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: m.ID, Session: m.Session, PlacementReason: estimate.reason()}
 	}
-	q.recordValuePlacement(j, m, values)
 	q.recordPlacementDecision(j, m, relaxed)
 	entry := ledgerAttempt(j, "assigned", "scheduled")
 	entry.Placement = j.Placement

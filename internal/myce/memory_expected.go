@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -348,24 +347,6 @@ func (q *Queue) memoryReach(m *Machine, pool string) (reach, ownersPeak float64,
 
 func (p *memoryPoolEstimate) capacityAt(reach float64, known bool) {
 	p.CapacityWait = p.Learned && known && (p.ChargeGB > reach || p.RetryFloorGB > 0 && p.RetryFloorGB >= reach)
-}
-
-func memoryCapacityReason(name string, estimate memoryPoolEstimate, reach, owners float64) string {
-	return fmt.Sprintf("%s needs %.3f GiB; measured peak or previous E %.3f GiB, owners' peak %.3f GiB, reach %.3f GiB",
-		name, estimate.ChargeGB, max(estimate.PeakGB, estimate.PriorPeakGB, estimate.RetryFloorGB), owners, reach)
-}
-
-func (q *Queue) cardMemoryReach(m *Machine) (float64, bool) {
-	if len(m.groupMembers) == 0 {
-		reach, _, known := q.memoryReach(m, "card/"+m.Device)
-		return reach, known
-	}
-	reach, known := m.TotalMemoryGB/float64(len(m.groupMembers)), true
-	for _, card := range m.groupMembers {
-		r, _, ok := q.memoryReach(card, "card/"+card.Device)
-		reach, known = min(reach, r), known && ok
-	}
-	return reach, known
 }
 
 // A raise uses the largest reachable pool of the same platform family. Check

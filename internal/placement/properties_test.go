@@ -4,7 +4,7 @@ package placement
 // measured memory, protects production, starts work only where it may run,
 // stops work only as its cause allows, and is fenced and deterministic. Each
 // property is defined here from its ruling and checked on every plan the
-// harness makes. CheckRank also judges the old scheduler's offers, through a
+// harness makes. CheckRank also judges the queue adapter's offers, through a
 // mirror of its state, so the two can be counted the same way.
 
 import (

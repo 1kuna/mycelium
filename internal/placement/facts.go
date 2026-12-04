@@ -21,6 +21,7 @@ type Clock interface{ Now() time.Time }
 type Snapshot struct {
 	Machines []Machine
 	Jobs     []Job // Live jobs: queued, paused, waiting upstream, running and stopping.
+	Retained []RetainedAttempt
 	Service  []Service
 	Policy   Policy
 	// FirstRuns are the first clean RAM peak of each work on a sizing
@@ -29,6 +30,12 @@ type Snapshot struct {
 	// Revision is the queue revision the facts were read at. Every action in
 	// the plan carries it (see Fence).
 	Revision uint64
+}
+
+// RetainedAttempt owns resources until the previous execution releases them.
+type RetainedAttempt struct {
+	Job     Job
+	Attempt Attempt
 }
 
 // Service is one project's recent service in one tier and resource family,
@@ -42,8 +49,9 @@ type Service struct {
 }
 
 type Policy struct {
-	Tiers    []Tier // Highest first. Empty means production, then everything else.
-	Projects map[string]Project
+	Tiers             []Tier // Highest first. Empty means production, then everything else.
+	Projects          map[string]Project
+	AcceleratorMemory float64 // Installed device memory used by the project share policy.
 }
 
 // Tier selectors are "project/class" with "*" for any part.
@@ -53,8 +61,42 @@ type Tier struct {
 }
 
 type Project struct {
-	Weight        float64 // Rank within a tier (MY-68, MY-70); zero means 1.
-	MaxConcurrent int     // Zero means no limit.
+	Weight                   float64 // Rank within a tier (MY-68, MY-70); zero means 1.
+	MaxConcurrent            int     // Zero means no limit.
+	MaxConcurrentExperiments int
+	MaxMemoryShare           float64
+}
+
+type ProjectUsage struct {
+	Active, Experiments int
+	ExperimentMemory    float64
+}
+
+func (u *ProjectUsage) Add(experiment bool, memory float64) {
+	u.Active++
+	if experiment {
+		u.Experiments++
+		u.ExperimentMemory += memory
+	}
+}
+
+func (p Policy) ProjectHold(j Job, u ProjectUsage) Reason {
+	project := p.Projects[j.Project]
+	hold := Reason{Kind: WaitingForRoom, Code: "project_limit"}
+	switch {
+	case project.MaxConcurrent > 0 && u.Active >= project.MaxConcurrent:
+		hold.Need = float64(project.MaxConcurrent)
+		hold.Detail = "its project runs its limit of " + trim(hold.Need) + " at once"
+	case j.Experiment && project.MaxConcurrentExperiments > 0 && u.Experiments >= project.MaxConcurrentExperiments:
+		hold.Need = float64(project.MaxConcurrentExperiments)
+		hold.Detail = "its project runs its experiment limit of " + trim(hold.Need) + " at once"
+	case j.Experiment && j.Family() == "accelerator" && project.MaxMemoryShare > 0 &&
+		(p.AcceleratorMemory <= 0 || u.ExperimentMemory+j.DeclaredCardGB > p.AcceleratorMemory*project.MaxMemoryShare+1e-9):
+		hold.Detail = "its project has reached its accelerator memory share limit of " + trim(project.MaxMemoryShare*100) + "%"
+	default:
+		return Reason{}
+	}
+	return hold
 }
 
 // Machine is one worker's latest report plus the queue's facts about it.
@@ -64,26 +106,28 @@ type Machine struct {
 	// MeasuredGroups is a worker that sizes a multi-card group from its
 	// per-card measurements (measured_xpu_group_v1); elsewhere a group's
 	// sizing is frozen at its declaration and the group never shares a card.
-	MeasuredGroups bool
+	MeasuredGroups      bool
+	GuardedUnifiedProbe bool // Fresh qualified local pressure stop for a first CUDA run.
 	// LastMemoryStop is when the queue last stopped an attempt here for
 	// memory. A sample taken at or before it stops nothing more: one stop
 	// per sample.
-	LastMemoryStop time.Time
-	Cores          int
-	MemoryTotal    float64 // Physical RAM: the smaller machine is the cheaper route.
-	Slots          int     // Concurrent attempts the worker accepts; zero means no limit.
-	Gone           bool    // Departed, leaving or replaced: no new work, and it supplies no scarce backend.
-	Disabled       bool    // Taken off limits by the operator: no new work, though its cards still count.
-	Silent         bool    // Past its expected check-in: no new work until it reports again.
-	Dedicated      bool    // No local user: a node that only runs Mycelium.
-	Builder        bool    // Prepares environments for work that runs here.
-	Environments   []string
-	Preparing      []Preparation // Issued preparations not yet reported prepared.
-	Isolation      []string
-	Cached         []string // Shared inputs it holds warm, by cache key.
-	RAM            Pool
-	Cards          []Card
-	Disks          []Disk // The first volume guards admission.
+	LastMemoryStop               time.Time
+	Cores                        int
+	OccupiedCores, OccupiedSlots int     // Custody outside this worker's reported attempts.
+	MemoryTotal                  float64 // Physical RAM: the smaller machine is the cheaper route.
+	Slots                        int     // Concurrent attempts the worker accepts; zero means no limit.
+	Gone                         bool    // Departed, leaving or replaced: no new work, and it supplies no scarce backend.
+	Disabled                     bool    // Taken off limits by the operator: no new work, though its cards still count.
+	Silent                       bool    // Past its expected check-in: no new work until it reports again.
+	Dedicated                    bool    // No local user: a node that only runs Mycelium.
+	Builder                      bool    // Prepares environments for work that runs here.
+	Environments                 []string
+	Preparing                    []Preparation // Issued preparations not yet reported prepared.
+	Isolation                    []string
+	Cached                       []string // Shared inputs it holds warm, by cache key.
+	RAM                          Pool
+	Cards                        []Card
+	Disks                        []Disk // The first volume guards admission.
 }
 
 // Pool is one memory pool: the worker's latest sample, which memory stops
@@ -103,7 +147,8 @@ type Pool struct {
 	Measured bool
 	// Allowance is the enforced allowance charges are held within; zero
 	// when none is in force, and then only the live reading bounds room.
-	Allowance float64
+	Allowance         float64
+	OutsideCommitment float64 // Other workers' custody in the same allowance.
 	// Capacity is the most the pool can ever hold for jobs: the allowance,
 	// else the physical total less keep (the queue's poolAllowance).
 	Capacity float64
@@ -162,8 +207,13 @@ type Preparation struct {
 }
 
 type Job struct {
-	ID, Project, Class string
-	QueuedAt           time.Time
+	ID, Project, Class     string
+	Experiment             bool    // Legacy experiment policy scope.
+	DeclaredCardGB         float64 // The project share limit charges the declared memory.
+	QueuedAt               time.Time
+	Deadline               time.Time
+	Front                  int64
+	UnifiedProductionFloor float64
 	// WaitingSince is when it last started waiting; zero means QueuedAt.
 	WaitingSince      time.Time
 	Paused            bool
@@ -177,9 +227,11 @@ type Job struct {
 	// parent): it is never timed backfill and never a rank-reclaim demand or
 	// victim (the queue's finiteYieldJob).
 	Unbounded bool
+	NoPreempt bool // A verification probe may only use room that is already free.
 	// PreemptionCount is how many times production preemption has stopped
 	// it; two or more protect its new attempt briefly from further stops.
 	PreemptionCount int
+	PressureStopped bool     // The queue recorded an earlier memory pressure stop.
 	SharedInputs    []string // Cache keys of the shared inputs it reads.
 	Environment     string   // Key of the environment it runs in; empty for none.
 	// SetupOnDevice is an environment whose preparation runs on the job's
@@ -206,6 +258,21 @@ type Job struct {
 	// the planner doesn't model: a worker capability, an extension variant,
 	// storage, or a previous attempt's process there not yet released.
 	Barred map[string]Reason
+	// Routes carries the queue's target-specific facts, keyed by machine and
+	// card. An empty card key denotes the CPU route.
+	Routes map[string]map[string]TargetFacts
+}
+
+type TargetFacts struct {
+	Barred           Reason
+	Reservation      Reason
+	EnvironmentReady bool
+	Resources        TargetResources
+}
+
+type TargetResources struct {
+	Cores                              int
+	HostRAM, MinRAM, MinCard, CardHint float64
 }
 
 type Yield struct{ Demand, Machine string }
@@ -215,9 +282,9 @@ type Needs struct {
 	// work. "cpu" beside accelerator backends is GPU work's opted-in CPU
 	// fallback (MY-54): it runs on a core only when no card route starts now.
 	Backends []string
-	Cores    int      // Zero means one.
-	HostRAM  float64  // Declared host memory: the charge on a Declared pool.
-	MinRAM   float64  // Hard floors the submitter declared.
+	Cores    int     // Zero means one.
+	HostRAM  float64 // Declared host memory: the charge on a Declared pool.
+	MinRAM   float64 // Hard floors the submitter declared.
 	MinCard  float64
 	CardHint float64 // Declared card memory: only a hint for how many cards.
 	Targets  []Target
@@ -263,6 +330,10 @@ type Attempt struct {
 	Started                     time.Time // The worker's start acknowledgement; zero before it.
 	Live                        bool      // Running or stopping: it holds its resources until release.
 	Stopping                    bool
+	StopDeadline                time.Time
+	StopOverdue                 bool   // Still in custody, with no forecast release credit.
+	UnknownSizing               bool   // An unreleased attempt has no recoverable sizing.
+	Solitary                    *bool  // Frozen pool custody when supplied by the queue.
 	StopCause                   string // A Stop's Cause.
 	StopFor                     string // The demand a release serves.
 	// Ended is how a finished attempt ended: "memory" for a memory stop,

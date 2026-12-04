@@ -45,7 +45,8 @@ func TestMovePathCauses(t *testing.T) {
 		running bool // the cause must leave the attempt alone
 	}{
 		{cause: priorityPreemptionCause, grace: save, end: "queued", trigger: inUpdate(func(q *Queue, j *Job, _ Machine) {
-			q.stopBatchFor(j, &Job{ID: "demand", Spec: urgent})
+			demand := &Job{ID: "demand", Spec: urgent}
+			q.moveAttempt(j, moveOrder{cause: priorityPreemptionCause, why: priorityPreemptionCause, stop: q.preemption(demand, j.ID), demand: &demand.Spec})
 		})},
 		{cause: "lower tier", project: "urgent", running: true, trigger: inUpdate(func(q *Queue, j *Job, _ Machine) {
 			lower := spec("experiment")
@@ -405,7 +406,11 @@ func TestMovePathKeepsCancelledXPUDeadline(t *testing.T) {
 	}
 	urgent := spec("experiment")
 	urgent.Project = "urgent"
-	if err := q.update(func() error { q.stopBatchFor(q.touchJob(run.ID), &Job{ID: "demand", Spec: urgent}); return nil }); err != nil {
+	if err := q.update(func() error {
+		demand := &Job{ID: "demand", Spec: urgent}
+		q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: priorityPreemptionCause, why: priorityPreemptionCause, stop: q.preemption(demand, run.ID), demand: &demand.Spec})
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if got := job(t, q, run.ID); got.StopAt == nil || !got.StopAt.Equal(deadline) {

@@ -489,12 +489,11 @@ type Job struct {
 	ResourceAttemptsDropped int                    `json:"resource_attempts_dropped,omitempty"`
 	Hold                    *Hold                  `json:"hold,omitempty"`
 	// Finding is derived on each read and never persisted; see JobFinding.
-	Finding             *JobFinding            `json:"finding,omitempty"`
-	NativeCheckFailures []NativeCheckFailure   `json:"native_check_failures,omitempty"`
-	WallTime            *WallTimeStatus        `json:"wall_time,omitempty"`
-	YieldPlan           *ScarceYieldProjection `json:"yield_plan,omitempty"`
-	ScarceHostYield     *ScarceHostYield       `json:"scarce_host_yield,omitempty"`
-	YieldGeneration     int64                  `json:"yield_generation,omitempty"`
+	Finding             *JobFinding          `json:"finding,omitempty"`
+	NativeCheckFailures []NativeCheckFailure `json:"native_check_failures,omitempty"`
+	WallTime            *WallTimeStatus      `json:"wall_time,omitempty"`
+	ScarceHostYield     *ScarceHostYield     `json:"scarce_host_yield,omitempty"`
+	YieldGeneration     int64                `json:"yield_generation,omitempty"`
 	// The target that wrote the newest accepted checkpoint generation (#1437).
 	CheckpointTarget *CheckpointOrigin `json:"checkpoint_target,omitempty"`
 	FaultEvidence    []*FaultEvidence  `json:"fault_evidence,omitempty"`
@@ -531,7 +530,6 @@ type Job struct {
 	VariantEligibility  []VariantEligibility `json:"variant_eligibility,omitempty"`
 	VariantAdvice       []string             `json:"variant_advice,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
-	PlacementNotice     *PlacementNotice     `json:"placement_notice,omitempty"`
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
 	Liveness            *AttemptLiveness     `json:"liveness,omitempty"`
@@ -998,9 +996,9 @@ type RestartGraceStatus struct {
 }
 
 type Snapshot struct {
-	Idle                *IdleReport          `json:"idle,omitempty"`
-	Summary             *StatusSummary       `json:"summary,omitempty"`
-	Efficiency          *EfficiencyReport    `json:"efficiency,omitempty"`
+	Idle    *IdleReport    `json:"idle,omitempty"`
+	Summary *StatusSummary `json:"summary,omitempty"`
+
 	EvidenceRetention   *EvidenceRetention   `json:"evidence_retention,omitempty"`
 	Freshness           *SnapshotFreshness   `json:"freshness,omitempty"`
 	RestartGrace        *RestartGraceStatus  `json:"restart_grace,omitempty"`

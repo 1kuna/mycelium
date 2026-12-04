@@ -349,7 +349,15 @@ func (h *harness) status(id string) (any, error) {
 			Owner  string `json:"owner"`
 			Next   string `json:"next"`
 			Detail string `json:"detail"`
-		}{Kind: reason.Code, Owner: reason.Owner(), Next: reason.Next(), Detail: reason.Detail}
+		}{Kind: map[placement.Wait]string{
+			placement.StartingSoon: "waiting_for_worker", placement.WaitingForRoom: "waiting_for_room", placement.Preparing: "unprepared",
+			placement.WaitingUpstream: "upstream", placement.PausedByYou: "paused", placement.NeedsYou: "needs_you",
+			placement.NeedsOwner: "needs_owner", placement.CannotRun: "no_eligible_host",
+		}[reason.Kind], Owner: reason.Owner(), Next: reason.Next(), Detail: reason.Detail}
+		if out.Hold.Owner == "mycelium" {
+			out.Hold.Owner = "queue"
+		}
+		out.DiagnosticCode = reason.Code
 	}
 	return out, nil
 }

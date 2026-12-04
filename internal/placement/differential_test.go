@@ -25,7 +25,7 @@ import (
 )
 
 // The differential test judges the planner by the rulings (MY-71), not by
-// matching the old scheduler. Each seeded script runs on the planner harness,
+// matching the former scheduler. Each seeded script runs on the planner harness,
 // where every plan must pass placement.CheckPlan, and, in a sweep, on the
 // current queue (internal/myce) as well, where the same rank property judges
 // its offers through a mirror of its state. Both runs measure fill
@@ -33,22 +33,21 @@ import (
 //
 // The quick gate runs the property checks on the fixed fast seeds, without
 // the generator's long phase, which makes a seed minutes long. A sweep and a
-// seed replay include it (rank reclaim needs it), and a sweep adds the old
-// scheduler and compares fill:
+// seed replay include it (rank reclaim needs it), and a sweep compares the harness with the queue adapter:
 //
 //	go test ./internal/placement -run TestDifferential -differential.seeds=2000
 //
 // A failing seed prints its script; replay it with -differential.replay=FILE.
 var (
-	diffSeeds  = flag.Int("differential.seeds", 0, "seeds to sweep against the old scheduler (0 runs the fast property seeds)")
+	diffSeeds  = flag.Int("differential.seeds", 0, "seeds to sweep against the queue adapter (0 runs the fast property seeds)")
 	diffFrom   = flag.Int64("differential.from", 1, "first seed of a sweep")
 	diffSteps  = flag.Int("differential.steps", 60, "generated steps per seed")
 	diffReplay = flag.String("differential.replay", "", "replay a script file a failing seed printed")
 	diffTrace  = flag.Bool("differential.trace", false, "log both runs' decisions when replaying")
 	diffReport = flag.String("differential.report", "", "write per-seed sweep results to this TSV file")
-	diffOld    = flag.Bool("differential.old", true, "compare a sweep with the old scheduler")
-	diffFresh  = flag.Bool("differential.ownfresh", false, "plan from the harness's own worker freshness, not the old queue's")
-	diffLong   = flag.Bool("differential.long", true, "give a sweep's seeds the generator's long phase (the old scheduler replays it slowly)")
+	diffOld    = flag.Bool("differential.old", true, "compare a sweep with the queue adapter")
+	diffFresh  = flag.Bool("differential.ownfresh", false, "plan from the harness's own worker freshness, not the queue adapter's")
+	diffLong   = flag.Bool("differential.long", true, "give a sweep's seeds the generator's long phase (the queue adapter replays it slowly)")
 )
 
 // fastSeeds is the quick gate's fixed property sample: the first 24 seeds,
@@ -98,13 +97,13 @@ type outcome struct {
 	planner    scenario.Fill
 	old        scenario.Fill
 	idle       map[string]int // The planner's idle units by the waiting reason of the work that fit them.
-	refused    int            // Submissions the old queue refused, which the planner run skips too.
+	refused    int            // Submissions the queue adapter refused, which the planner run skips too.
 	stops      map[string]int // The planner's stops by cause.
 	diverged   string         // Where the two runs first decided differently (firstDivergence).
 }
 
 // runSeed replays one script on the planner harness, and with compare on
-// the old scheduler first.
+// the queue adapter first.
 func runSeed(t *testing.T, s scenario.Script, compare bool) (outcome, scenario.Trace, scenario.Trace, error) {
 	out := outcome{seed: s.Seed, idle: map[string]int{}, stops: map[string]int{}}
 	var ref scenario.Trace
@@ -130,7 +129,7 @@ func runSeed(t *testing.T, s scenario.Script, compare bool) (outcome, scenario.T
 			return mir.suspect
 		}, Observe: mir.observe})
 		if err != nil {
-			return out, ref, scenario.Trace{}, fmt.Errorf("old scheduler: %w", err)
+			return out, ref, scenario.Trace{}, fmt.Errorf("queue adapter: %w", err)
 		}
 		out.oldRank, out.oldOffers, out.old, out.refused = mir.violations, mir.offers, ref.Fill, len(ref.Refused)
 		opts = scenario.ReplayOptions{Reference: &ref, UseSuspect: func(m map[string]bool) {
@@ -297,7 +296,7 @@ func TestDifferential(t *testing.T) {
 		}
 		t.Logf("fill: planner %+v, old %+v; planner idle by reason %v", o.planner, o.old, o.idle)
 		for _, v := range o.oldRank {
-			t.Logf("old scheduler: %s", v)
+			t.Logf("queue adapter: %s", v)
 		}
 		for _, v := range o.violations {
 			t.Errorf("planner: %s", v)
@@ -347,7 +346,7 @@ type delta struct {
 }
 
 // summarize reports the property results, and in a sweep the fill
-// comparison and the old scheduler's rank violations.
+// comparison and the queue adapter's rank violations.
 func summarize(t *testing.T, results []outcome, compare bool) {
 	plans, violations, stops := 0, map[string]int{}, map[string]int{}
 	for _, o := range results {
@@ -420,8 +419,8 @@ func summarize(t *testing.T, results []outcome, compare bool) {
 	t.Logf("planner idle by waiting reason, seeds it lost: %s", sorted(lossIdle))
 	t.Logf("seeds it lost, by first divergence: %s", sorted(lossClass))
 	t.Logf("idle it lost, by first divergence: %s", sorted(lossByClass))
-	t.Logf("old scheduler rank violations: %d across %d of %d seeds, in %d offers", oldRank, oldSeeds, len(results), oldOffers)
-	t.Logf("submissions the old queue refused (skipped by both runs): %d in %d seeds", refused, refusedSeeds)
+	t.Logf("queue adapter rank violations: %d across %d of %d seeds, in %d offers", oldRank, oldSeeds, len(results), oldOffers)
+	t.Logf("submissions the queue adapter refused (skipped by both runs): %d in %d seeds", refused, refusedSeeds)
 	if *diffReport != "" {
 		var b strings.Builder
 		b.WriteString("seed\tplanner_idle\told_idle\tplanner_used\told_used\tplanner_waiting\told_waiting\tplanner_done\told_done\told_rank\tplanner_violations\tfirst_divergence\tidle_reasons\n")
@@ -434,7 +433,7 @@ func summarize(t *testing.T, results []outcome, compare bool) {
 		}
 	}
 	if planner.Idle > old.Idle {
-		t.Errorf("the planner left %d unit-seconds idle beside compatible work, the old scheduler %d", planner.Idle, old.Idle)
+		t.Errorf("the planner left %d unit-seconds idle beside compatible work, the queue adapter %d", planner.Idle, old.Idle)
 	}
 }
 
@@ -471,7 +470,7 @@ func sorted(m map[string]int) string {
 	return strings.Join(parts, " ")
 }
 
-// mirror follows the old scheduler through the replay's own requests and
+// mirror follows the queue adapter through the replay's own requests and
 // its replies, so its offers can be judged by the planner's rank property
 // against the same facts the planner reads.
 type mirror struct {
@@ -520,7 +519,7 @@ func (m *mirror) observe(path string, request, reply any) {
 	}
 }
 
-// checkin records the worker's report, judges the old scheduler's new
+// checkin records the worker's report, judges the queue adapter's new
 // offers against the facts before them, then adopts its decisions.
 func (m *mirror) checkin(c scenario.Checkin, reply *scenario.Reply) {
 	h := m.h
@@ -579,7 +578,7 @@ func (m *mirror) checkin(c scenario.Checkin, reply *scenario.Reply) {
 	}
 }
 
-// offerStart is an old scheduler's offer as a planner start.
+// offerStart is a queue adapter offer as a planner start.
 func offerStart(j *job, offer *scenario.Job, report scenario.Machine) placement.Start {
 	var memory struct {
 		RAM struct {

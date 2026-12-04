@@ -84,6 +84,18 @@ func TestRankThenStagesOrderStarts(t *testing.T) {
 	if len(p.Starts) != 1 || p.Starts[0].Job != "consumer" {
 		t.Errorf("continuation: %+v", p.Starts)
 	}
+	consumer.Continuation = false
+	consumer.Front = 1
+	p = Place(Snapshot{Machines: []Machine{m}, Jobs: []Job{busy, root, consumer}}, fixed(t0.Add(3*time.Second)))
+	if len(p.Starts) != 1 || p.Starts[0].Job != "consumer" {
+		t.Errorf("front: %+v", p.Starts)
+	}
+	root.Deadline = t0.Add(time.Hour)
+	consumer.Deadline = t0.Add(2 * time.Hour)
+	p = Place(Snapshot{Machines: []Machine{m}, Jobs: []Job{busy, root, consumer}}, fixed(t0.Add(3*time.Second)))
+	if len(p.Starts) != 1 || p.Starts[0].Job != "root" {
+		t.Errorf("deadline: %+v", p.Starts)
+	}
 }
 
 func TestRetryIsSizedByItsLostPeak(t *testing.T) {

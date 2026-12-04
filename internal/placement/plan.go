@@ -13,6 +13,7 @@ type Plan struct {
 	Prepares []Prepare
 	Stops    []Stop
 	Waiting  map[string]Reason
+	RAMWaits map[string]Reason // A live RAM comparison retained for attempt diagnostics.
 }
 
 // Fence is what applying one action must still find true. The adapter
@@ -52,14 +53,18 @@ type Start struct {
 	RAM, Card, PriorPeak   float64
 	// Measured is an offer spent from a measured pool (the queue's
 	// MemoryPools.MeasuredRAM): a first run starts at its floor there.
-	Measured bool
-	Fence    Fence
+	Measured    bool
+	Solitary    bool
+	MinimumRAM  float64
+	RAMEvidence string
+	Fence       Fence
 }
 
 // Prepare builds a job's environment on the machine it will run on. A
 // device setup names its card, which it holds until it reports prepared.
 type Prepare struct {
 	Job, Machine, Environment string
+	Backend, Target           string
 	Cores                     int
 	Device                    string
 	Fence                     Fence
@@ -115,7 +120,9 @@ type Reason struct {
 	Kind       Wait
 	Code       string
 	Machine    string
+	Device     string
 	Detail     string
+	Recipe     string // Queue observation that explains a failed preparation.
 	Need, Free float64
 	Until      time.Time
 }

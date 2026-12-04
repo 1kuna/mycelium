@@ -44,6 +44,7 @@ type cardRoom struct {
 // holder is a live attempt, or a start made earlier in this pass.
 type holder struct {
 	job       *Job
+	execution *Attempt
 	tier      int
 	attempt   int
 	session   string
@@ -56,11 +57,13 @@ type holder struct {
 	cardUse   map[string]float64 // Footprint per card.
 	start     time.Time          // When it was offered.
 	started   time.Time          // Its start acknowledgement; zero before it.
-	end       time.Time          // Expected end; zero when unknown or already overrun.
+	stopAt    time.Time
+	end       time.Time // Expected end; zero when unknown or already overrun.
 	whole     bool
 	exclusive bool // It has its cards to itself.
 	alone     bool // Cold on unified memory: it holds the machine alone.
 	stopping  bool
+	overdue   bool
 	stopCause string
 	stopFor   string
 	pass      bool
@@ -79,11 +82,14 @@ func (pl *Pool) admits() (float64, bool) {
 }
 
 func newRoom(m *Machine) *room {
-	r := &room{m: m, preparing: make(map[string]bool), cores: m.Cores, slots: m.Slots}
+	r := &room{m: m, preparing: make(map[string]bool), cores: m.Cores - m.OccupiedCores, slots: m.Slots - m.OccupiedSlots}
 	r.ram, r.known = m.RAM.admits()
 	for i := range m.Cards {
 		c := &cardRoom{Card: &m.Cards[i]}
 		c.slack, c.known = c.admits()
+		if c.Unified {
+			c.slack, c.known = 1, true // Unified cards spend RAM, while card custody still applies.
+		}
 		r.cards = append(r.cards, c)
 	}
 	// Card order is the cards' IDs, never the inventory's.
@@ -129,8 +135,8 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	if current {
 		use = r.m.RAM.Usage[key]
 	}
-	h := &holder{job: j, tier: tier, attempt: a.Number, session: a.Session, cores: a.Cores, charge: a.RAM, expected: a.RAM,
-		whole: j.Needs.Exclusive == "host", stopping: a.Stopping, stopCause: a.StopCause, stopFor: a.StopFor,
+	h := &holder{job: j, execution: a, stopAt: a.StopDeadline, tier: tier, attempt: a.Number, session: a.Session, cores: a.Cores, charge: a.RAM, expected: a.RAM,
+		whole: j.Needs.Exclusive == "host", stopping: a.Stopping, overdue: a.StopOverdue, stopCause: a.StopCause, stopFor: a.StopFor,
 		start: a.Offered, started: a.Started, cards: make(map[string]float64), cardUse: make(map[string]float64)}
 	if h.start.IsZero() {
 		h.start = a.Started
@@ -139,6 +145,9 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	// memory, or an offer at the 64 KiB floor on a measured Mac, can't be
 	// sized beside anything, so nothing joins it until it is measured.
 	h.alone = cold(j, a.Platform, len(a.Devices)) && (strings.HasSuffix(a.Platform, "/cuda/unified") || a.Measured && r.m.OS == "darwin" && a.RAM <= minimumRAM)
+	if a.Solitary != nil {
+		h.alone = *a.Solitary
+	}
 	if cold(j, a.Platform, len(a.Devices)) {
 		// A first run holds all the room it took (R6), but its expected size
 		// is only its declared floor: that's what overage is measured from.
@@ -149,7 +158,7 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	r.ram -= h.ram - h.footprint
 	whole := holdsCardsWhole(j, a.Platform, len(a.Devices), a.Measured)
 	for _, c := range r.cards {
-		if !slices.Contains(a.Devices, c.ID) || c.Unified {
+		if !slices.Contains(a.Devices, c.ID) {
 			continue
 		}
 		var u Usage
@@ -157,6 +166,9 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 			u = c.Usage[key]
 		}
 		commit := max(a.Card, a.HighWaterCard, u.HighWater, u.Footprint)
+		if c.Unified {
+			commit, u.Footprint = 0, 0
+		}
 		c.join(commit-u.Footprint, tier, whole)
 		if a.Stopping {
 			c.stopping++
@@ -165,7 +177,7 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 		h.cards[c.ID], h.cardUse[c.ID] = commit, u.Footprint
 	}
 	// Only a started attempt's measured duration ends it (poolHolderEnd).
-	if took, ok := expectedDuration(j, a.Platform, len(a.Devices)); ok && !a.Started.IsZero() && a.Started.Add(took).After(now) {
+	if took, ok := expectedDuration(j, a.Platform, len(a.Devices)); ok && !a.Stopping && !a.Started.IsZero() && a.Started.Add(took).After(now) {
 		h.end = a.Started.Add(took)
 	}
 	r.debit(h)
@@ -184,7 +196,7 @@ func (c *cardRoom) join(slack float64, tier int, whole bool) {
 // device-exclusive job, a first run with no card size, and a multi-card group
 // not offered from measurements each hold their cards alone.
 func holdsCardsWhole(j *Job, platform string, cards int, measured bool) bool {
-	return j.Needs.Exclusive == "device" || !expectedSize(j, platform, cards).cardKnown || cards > 1 && !measured
+	return j.Needs.Exclusive == "device" || !strings.HasSuffix(platform, "/unified") && !expectedSize(j, platform, cards).cardKnown || cards > 1 && !measured
 }
 
 func (r *room) debit(h *holder) {
@@ -205,7 +217,7 @@ func (r *room) committed() float64 {
 // allowance is in force.
 func (r *room) capped() float64 {
 	if a := r.m.RAM.Allowance; a > 0 {
-		return min(r.ram, a-r.committed())
+		return min(r.ram, a-r.m.RAM.OutsideCommitment-r.committed())
 	}
 	return r.ram
 }
@@ -214,7 +226,7 @@ func (r *room) capped() float64 {
 func (r *room) reach() float64 {
 	s := r.ram + r.committed()
 	if a := r.m.RAM.Allowance; a > 0 {
-		return min(s, a)
+		return min(s, a-r.m.RAM.OutsideCommitment)
 	}
 	return s
 }
@@ -276,6 +288,7 @@ func (m *Machine) platform(backend string, unified bool) string {
 // size is a job's expected peak on one platform (memory v2 R5, R6).
 type size struct {
 	ram, card    float64
+	evidence     string
 	ramKnown     bool
 	cardKnown    bool
 	prior        float64 // Largest high-water of earlier attempts here.
@@ -318,9 +331,14 @@ func expectedSize(j *Job, platform string, cards int) size {
 	}
 	// R6: the exact work's runs, else its family's on this platform.
 	window(j.History)
-	if !s.ramKnown {
+	if s.ramKnown {
+		s.evidence = "exact"
+	} else {
 		duration, known := s.duration, s.durationKnow
 		window(j.FamilyRuns)
+		if s.ramKnown {
+			s.evidence = "family"
+		}
 		s.duration, s.durationKnow = duration, known
 	}
 	// A stop over the expected size raises the next one (R5); a stop within
@@ -343,6 +361,7 @@ func expectedSize(j *Job, platform string, cards int) size {
 		}
 	}
 	if raise > 0 {
+		s.evidence = "exact"
 		s.ram, s.ramKnown = max(s.ram, raise), true
 	}
 	if raiseCard > 0 {

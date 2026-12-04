@@ -20,6 +20,8 @@ func TestCensus(t *testing.T) {
 	}
 	tests := map[string]bool{}
 	files, _ := filepath.Glob("*_test.go")
+	queueFiles, _ := filepath.Glob("../myce/*_test.go")
+	files = append(files, queueFiles...)
 	for _, f := range files {
 		src, err := os.ReadFile(f)
 		if err != nil {

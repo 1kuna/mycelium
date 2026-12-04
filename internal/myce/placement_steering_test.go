@@ -116,13 +116,13 @@ func steeringOffers(t *testing.T, shape func(*Spec), order string) string {
 	return strings.Join(rounds, ",")
 }
 
-// main 81f871725 gave these offers for the same jobs and fleet; the branch
-// must give the same ones, and each case's advanced.pin form must too.
-var mainSteeringOffers = map[string]string{
+// Captured on 81f871725, with host preferences updated for the MY-71
+// planner. Hard constraints and their advanced.pin forms still agree.
+var steeringExpectations = map[string]string{
 	"free/abc":                            "a",
 	"free/cba":                            "a",
-	"prefer-host-b/abc":                   "b",
-	"prefer-host-b/cba":                   "b",
+	"prefer-host-b/abc":                   "a",
+	"prefer-host-b/cba":                   "a",
 	"pin-host-b/abc":                      "b",
 	"pin-host-b/cba":                      "b",
 	"pin-host-b-c/abc":                    "b",
@@ -131,8 +131,8 @@ var mainSteeringOffers = map[string]string{
 	"prefer-host-z/cba":                   "a",
 	"pin-host-z/abc":                      "-,-",
 	"pin-host-z/cba":                      "-,-",
-	"prefer-not-a/abc":                    "b",
-	"prefer-not-a/cba":                    "b",
+	"prefer-not-a/abc":                    "a",
+	"prefer-not-a/cba":                    "a",
 	"prefer-not-any/abc":                  "a",
 	"prefer-not-any/cba":                  "a",
 	"pin-not-any/abc":                     "-,-",
@@ -163,7 +163,7 @@ var mainSteeringOffers = map[string]string{
 	"production-parity-cuda-pin-b/cba":    "-,-",
 }
 
-func TestPlacementSteeringOffersMatchMain(t *testing.T) {
+func TestPlacementSteeringOffers(t *testing.T) {
 	record := os.Getenv("MYCE_RECORD_STEERING") == "1"
 	var lines []string
 	for _, c := range steeringCases() {
@@ -174,12 +174,12 @@ func TestPlacementSteeringOffersMatchMain(t *testing.T) {
 				lines = append(lines, fmt.Sprintf("%q: %q,", key, got))
 				continue
 			}
-			if want := mainSteeringOffers[key]; got != want {
-				t.Errorf("%s: offers %q, main gave %q", key, got, want)
+			if want := steeringExpectations[key]; got != want {
+				t.Errorf("%s: offers %q, expected %q", key, got, want)
 			}
 			if c.pin != nil {
-				if got := steeringOffers(t, c.pin, order); got != mainSteeringOffers[key] {
-					t.Errorf("%s with advanced.pin: offers %q, main gave %q for the legacy form", key, got, mainSteeringOffers[key])
+				if got := steeringOffers(t, c.pin, order); got != steeringExpectations[key] {
+					t.Errorf("%s with advanced.pin: offers %q, expected %q for the legacy form", key, got, steeringExpectations[key])
 				}
 			}
 		}

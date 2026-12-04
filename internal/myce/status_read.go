@@ -380,7 +380,6 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 
 	s := q.s
 	if id == "" {
-		v.efficiencyView = q.efficiencyView
 	}
 	healthEvents, externalMemory := s.Health.Events, maps.Clone(s.ExternalMemory)
 	s.Health.Events, s.ExternalMemory = nil, nil
@@ -576,9 +575,6 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 	}
 	unlockRequest()
 	q.capturedRead(id)
-	if v.efficiencyView != nil {
-		v.efficiencyView = copyObservationValue(reflect.ValueOf(v.efficiencyView)).Interface().(*EfficiencyReport)
-	}
 	if err == nil {
 		err = requestContext(contexts).Err()
 	}
@@ -921,9 +917,6 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 	if err == nil && options != nil && contains(options.sections, "idle") {
 		out.Idle, err = q.readIdleStatus(ctx, options, out.Now)
 	}
-	if err == nil && options != nil && contains(options.sections, "efficiency") {
-		out.Efficiency, err = q.efficiencyStatus(ctx, out.Efficiency, out.Now)
-	}
 	trimStatusSections(&out, options)
 	if options != nil && !options.full {
 		out.Machines = dropReplacedStatusMachines(out.Machines) // History only.
@@ -962,7 +955,4 @@ func openUsageReader(path string) (*sql.DB, error) {
 // All diagnostics in one detached generation share one planning index.
 func (v *Queue) initStatusPlanning() {
 	v.memoryPlanning = newMemoryPlanningCache()
-	v.observationScan = v.placementScan()
-	v.observationScan.observationOwner = v
-	v.observationScan.memory = v.memoryPlanning
 }

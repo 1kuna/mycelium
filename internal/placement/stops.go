@@ -29,7 +29,7 @@ func (pl pool) use(r *room, h *holder) (footprint, expected float64, listed, sam
 		if _, held := h.cards[pl.card.ID]; !held {
 			return 0, 0, false, false, false
 		}
-		footprint, expected = u.Footprint, h.job.live().Card
+		footprint, expected = u.Footprint, h.execution.Card
 	}
 	if u.Expected > 0 {
 		expected = u.Expected

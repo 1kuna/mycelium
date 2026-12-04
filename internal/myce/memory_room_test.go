@@ -82,6 +82,7 @@ func TestHostMemoryAllowanceCountsResidentAttempt(t *testing.T) {
 		s.Resumable = false
 		s.Needs.MinHostMemoryGB = gib
 		s.AllowedMachines = []string{worker.ID}
+		s.RequirementReasons = map[string]string{"host": "data_residency: this fixture checks custody across workers"}
 		return submit(t, q, s)
 	}
 	holder := submitTo(left, 8)

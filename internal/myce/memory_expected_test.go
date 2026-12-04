@@ -53,8 +53,8 @@ func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
 			}
 			discrete := sharedDiscreteMachine("xpu")
 			xpu := discrete.Devices[0].machine(discrete)
-			if got := q.resolvePooledSize(queued, &xpu).pools.RAM.PriorPeakGB; got != 0 {
-				t.Fatalf("unified CUDA peak leaked to a different platform: %g", got)
+			if start, _ := q.qualificationPlacement(queued, &xpu); start.PriorPeak != 0 {
+				t.Fatalf("unified CUDA peak leaked to a different platform: %g", start.PriorPeak)
 			}
 			peer := m
 			peer.ID, peer.HostID, peer.Session = "peer", "peer-host", "peer-session"

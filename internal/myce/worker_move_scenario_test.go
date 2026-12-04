@@ -141,7 +141,7 @@ func (f *moveFleet) read(name string) (string, bool) {
 
 // submitMoving submits the counting job. target is the count at which it
 // finishes; a long target keeps it running until a move.
-func (f *moveFleet) submitMoving(target int) *Job {
+func (f *moveFleet) submitMoving(target int, configure ...func(*Spec)) *Job {
 	f.t.Helper()
 	module, err := filepath.Abs("../../clients/python/src")
 	if err != nil {
@@ -157,6 +157,9 @@ func (f *moveFleet) submitMoving(target int) *Job {
 	s.Outputs = map[string]string{"result.txt": "results"}
 	s.Run.Env = map[string]string{"PYTHONPATH": module, "PYTHONDONTWRITEBYTECODE": "1"}
 	s.Run.Command = []string{"python3", "-c", moveJobScript, f.root, strconv.Itoa(target)}
+	for _, edit := range configure {
+		edit(&s)
+	}
 	return submit(f.t, f.d.Queue, s)
 }
 
@@ -309,7 +312,7 @@ func TestScenarioWorkerMove(t *testing.T) {
 				demand := &Job{ID: "demand", Spec: urgent}
 				switch cause {
 				case priorityPreemptionCause:
-					q.stopBatchFor(live, demand)
+					q.moveAttempt(live, moveOrder{cause: cause, why: cause, stop: q.preemption(demand, live.ID), demand: &demand.Spec})
 				case scarceHostYieldCause:
 					stop := q.preemption(demand, live.ID)
 					stop.Cause = scarceHostYieldCause
@@ -411,7 +414,7 @@ func TestScenarioWorkerLaunchRefusalReleases(t *testing.T) {
 			return 8, nil
 		}
 	})
-	j := f.submitMoving(5)
+	j := f.submitMoving(5, func(s *Spec) { s.Needs.MinHostMemoryGB = 1 })
 	var refused Job
 	var attempt int
 	await(t, func() bool {

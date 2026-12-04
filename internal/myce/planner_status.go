@@ -1,8 +1,9 @@
 package myce
 
 import (
+	"slices"
+
 	"mycelium/internal/placement"
-	"mycelium/internal/planner"
 )
 
 type queuePlacement struct {
@@ -28,8 +29,8 @@ func (q *Queue) queueProjection() map[string]queuePlacement {
 
 // statusPlan is the plan a read sees: the same function the scheduler
 // applies, over the same facts, so status and scheduling can't disagree.
-func (q *Queue) statusPlan() placement.Plan {
-	facts := q.placementSnapshot()
+func (q *Queue) statusPlan(extra ...*Job) placement.Plan {
+	facts := q.placementSnapshot(extra...)
 	plan := placement.Place(facts.snapshot, q.clock)
 	for id, why := range facts.waits {
 		plan.Waiting[id] = why
@@ -42,7 +43,11 @@ func (q *Queue) jobHold(j *Job) *Hold {
 	if j.State != "queued" {
 		return nil
 	}
-	plan := q.statusPlan()
+	var extra []*Job
+	if q.s.Jobs[j.ID] == nil {
+		extra = append(extra, j)
+	}
+	plan := q.statusPlan(extra...)
 	if r, waiting := plan.Waiting[j.ID]; waiting {
 		return plannerHold(r)
 	}
@@ -52,32 +57,6 @@ func (q *Queue) jobHold(j *Job) *Hold {
 		}
 	}
 	return plannerHold(placement.Reason{Kind: placement.CannotRun, Code: "no_machine", Detail: "no machine can run it"})
-}
-
-// Evaluate one named route for placement explanations and read-only probes.
-func (q *Queue) plannerTargetWait(j *Job, m *Machine, scan *placementScan) planner.Reason {
-	if !q.jobAllowsMachine(j, m.ID) || !q.entryCoverageFits(j, m) {
-		return planner.Reason{Kind: planner.CannotRun, Code: "host_requirement"}
-	}
-	if len(m.Devices) > 1 && m.GPU != "cpu" {
-		if scan.groupFences == nil {
-			scan.groupFences = make(map[*Machine]*Job)
-		}
-		if _, known := scan.groupFences[m]; !known {
-			scan.groupFences[m] = q.groupDemandFence(m)
-		}
-	}
-	candidate, reason := q.plannerCandidate(j, m, scan, nil)
-	if reason.Kind != "" {
-		return reason
-	}
-	if candidate == nil {
-		return planner.Reason{Kind: planner.CannotRun}
-	}
-	work := q.plannerOrder(candidate)
-	work.Variants = []planner.Variant{plannerVariant(q, candidate, m)}
-	snapshot := planner.Snapshot{Machines: []planner.Machine{q.plannerMachine(m)}, Jobs: []planner.Job{work}}
-	return planner.Place(snapshot, q.clock).Waiting[j.ID]
 }
 
 // plannerHold is the one renderer of a plan's reason: its kind, who acts
@@ -121,4 +100,90 @@ func holdReason(h *Hold) string {
 		return h.Reason + ": " + h.Detail
 	}
 	return h.Reason
+}
+
+// targetPlacementWait evaluates a hypothetical job on one selected target.
+// The same planner accounts for current attempt custody and memory evidence.
+func (q *Queue) targetPlacementWait(j *Job, target *Machine) placement.Reason {
+	owner := q.s.Machines[target.ID]
+	if owner == nil {
+		return placement.Reason{Kind: placement.CannotRun, Code: "no_machine"}
+	}
+	now := q.clock.Now()
+	m := q.placementMachine(owner, now)
+	pj := q.placementJob(j, []*Machine{owner}, false, now)
+	pj.Needs.Backends = nil
+	pj.Needs.Pin.Machine = target.ID
+	if target.GPU != "cpu" {
+		pj.Needs.Backends = []string{target.GPU}
+		pj.Needs.Pin.Device = target.Device
+		if owner.Devices == nil {
+			pj.Needs.Pin.Device = legacyCard
+		}
+	}
+	pj.History, pj.FamilyRuns, pj.UnifiedProductionFloor = q.learnedRuns(j, []*Machine{owner}, q.currentMemoryEvidence())
+	s := placement.Snapshot{Machines: []placement.Machine{m}, Jobs: []placement.Job{pj}, Policy: q.placementPolicy(), Retained: q.placementReleases(m.ID)}
+	for _, live := range q.liveJobs() {
+		if live.ID != j.ID && live.Machine == m.ID && batchReservesCapacity(live) {
+			s.Jobs = append(s.Jobs, q.placementJob(live, []*Machine{owner}, false, now))
+		}
+	}
+	return placement.Place(s, q.clock).Waiting[j.ID]
+}
+
+// qualificationPlacement uses the same capacity rules with permanent room.
+func (q *Queue) qualificationPlacement(j *Job, target *Machine) (placement.Start, placement.Reason) {
+	if j.Spec.Needs.cpuOnly() {
+		target = startView(target, nil, true)
+	}
+	now := q.clock.Now()
+	m := q.placementMachine(target, now)
+	m.Gone, m.Disabled, m.Silent, m.Builder, m.Preparing = false, false, false, false, nil
+	m.OccupiedCores, m.OccupiedSlots = 0, 0
+	ram := max(m.RAM.Capacity, target.FreeHostMemoryGB)
+	if m.RAM.Allowance > 0 {
+		ram = min(ram, m.RAM.Allowance)
+	}
+	m.RAM = placement.Pool{Capacity: ram, Allowance: m.RAM.Allowance, Reading: &ram, Free: ram, Declared: m.RAM.Declared, Measured: m.RAM.Measured}
+	devices := targetDevices(target)
+	m.Cards = slices.DeleteFunc(m.Cards, func(c placement.Card) bool {
+		return target.GPU == "cpu" || c.Backend != target.GPU || len(devices) > 0 && !slices.Contains(devices, c.ID)
+	})
+	for i := range m.Cards {
+		card := &m.Cards[i]
+		card.Off, card.Unknown, card.Stale = false, false, false
+		card.Free, card.Reading = card.Capacity, &card.Capacity
+	}
+	pj := q.placementJob(j, nil, false, now)
+	pj.Environment, pj.Upstream, pj.Paused = "", "", false
+	pj.Needs.Pin.Machine, pj.Needs.Pin.Device = target.ID, ""
+	pj.Needs.Backends = nil
+	if target.GPU != "cpu" {
+		pj.Needs.Backends = []string{target.GPU}
+	}
+	pj.Needs.MinRAM = max(pj.Needs.MinRAM, memoryMemberFloor(j, target))
+	pj.History, pj.FamilyRuns, pj.UnifiedProductionFloor = q.learnedRuns(j, []*Machine{target}, q.currentMemoryEvidence())
+	s := placement.Snapshot{Machines: []placement.Machine{m}, Jobs: []placement.Job{pj}, Policy: q.placementPolicy()}
+	p := placement.Place(s, q.clock)
+	if len(p.Starts) > 0 {
+		return p.Starts[0], placement.Reason{}
+	}
+	return placement.Start{}, p.Waiting[j.ID]
+}
+
+func memoryMemberFloor(j *Job, target *Machine) float64 {
+	main, sidecars := j.Spec.Run.MemoryGB, j.Spec.Run.Sidecars
+	floor := main
+	for _, sidecar := range sidecars {
+		floor = max(floor, sidecar.MemoryGB)
+	}
+	if extension := qualifiedExtension(j, target); extension != nil {
+		if v := extension.variant(machineTarget(target)); v != nil {
+			floor = max(floor, v.Execution.Main.MemoryGB)
+			for _, sidecar := range v.Execution.Sidecars {
+				floor = max(floor, sidecar.MemoryGB)
+			}
+		}
+	}
+	return floor
 }

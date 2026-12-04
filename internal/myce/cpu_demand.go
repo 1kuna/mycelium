@@ -216,12 +216,6 @@ func cpuDemandPressureMeasured(p *IOPressure, at time.Time) bool {
 	return age >= 0 && age <= attemptMemorySamplePeriod && p.AgeSeconds <= attemptMemorySamplePeriod.Seconds()
 }
 
-func cpuAdmissionSpec(j *Job, m *Machine) Spec {
-	s := j.Spec
-	s.Needs.CPUCores = jobCPUCharge(j, m)
-	return s
-}
-
 func cpuBasis(j *Job, cpu *ResourceBasis) {
 	e := j.CPUDemand
 	if e == nil {
