@@ -444,7 +444,8 @@ def select(base):
 # About 12 s of race test time. A canary renamed away fails test-gate-related.py.
 CANARIES = {
     'internal/statusdoc': ('TestStatusFieldsCurrent',),
-    'internal/myce': ('TestScenario', 'TestStatusReadPlanningEquivalence',
+    'internal/myce': ('TestScenario', 'TestQueueClockSource', 'TestQueueClockLintPolicy',
+                      'TestStatusReadPlanningEquivalence',
                       'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersCompactStatus',
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',
