@@ -36,6 +36,7 @@ type Worker struct {
 	storageHealth        *hostHealthMonitor
 	diskSweep            *workerDiskSweep
 	HostHealthSource     func(context.Context) (HostHealthReading, error)
+	deviceGroupProbe     func() []string // Fixture seam for the worker's OS group comparison.
 	diskBudgetWire       *workerDiskBudgetWire
 	ownerFreezeWire      *atomic.Bool
 	toolReport           *workerToolReport // Serial check-in negotiation, shared by value copies.
