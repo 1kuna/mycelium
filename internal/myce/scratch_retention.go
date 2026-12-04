@@ -45,7 +45,11 @@ func (a API) registerAttemptFiles(mux *requestMux) {
 			return
 		}
 		q := a.Queue
-		unlock := requestLock(r.Context(), &q.mu)
+		unlock, err := q.lockUploadRead(r.Context())
+		if err != nil {
+			respondOperation(w, nil, err, "attempt_files_invalid")
+			return
+		}
 		disposition := q.attemptFilesDisposition(request)
 		unlock()
 		respondOperation(w, disposition, nil, "attempt_files_invalid")
@@ -83,7 +87,7 @@ func (q *Queue) attemptFilesBatch(ctx context.Context, request AttemptFilesBatch
 	if len(request.Attempts) == 0 {
 		return reply, nil
 	}
-	unlock, err := requestObservationLock(ctx, &q.mu)
+	unlock, err := q.lockUploadRead(ctx)
 	if err != nil {
 		return AttemptFilesBatchReply{}, err
 	}
@@ -349,4 +353,13 @@ func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (
 		return AttemptFilesDisposition{Reason: "queue_unavailable"}, nil
 	}
 	return c.resolve(job, attempt)
+}
+
+// lockUploadRead takes the queue lock shared, abandoning the wait if the
+// request ends. Attempt-files dispositions only read custody state.
+func (q *Queue) lockUploadRead(ctx context.Context) (func(), error) {
+	if err := lockUploadContext(ctx, q.mu.RLock, q.mu.RUnlock); err != nil {
+		return nil, err
+	}
+	return q.mu.RUnlock, nil
 }

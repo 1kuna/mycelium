@@ -308,11 +308,14 @@ func (q *Queue) settleGone(j *Job, cause, why string) {
 func recordCause(j *Job, cause string) *Copy {
 	c := currentAttemptCopy(j)
 	if c != nil {
-		if c.StopCause == "" || j.State == "running" {
+		if cause == causeCancel {
 			c.StopCause = cause
-		}
-		if move := moveCauses[cause].move; move != "" {
-			c.MoveReason = move
+			c.MoveReason = ""
+		} else if c.StopCause == "" || j.State == "running" {
+			c.StopCause = cause
+			if move := moveCauses[cause].move; move != "" {
+				c.MoveReason = move
+			}
 		}
 	}
 	return c
