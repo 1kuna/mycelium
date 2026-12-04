@@ -488,13 +488,23 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 			s.EnrollmentRelease, s.EnrollmentReleaseKey = nil, nil
 		}
 	}
-	// Preserve declaration/custody inputs before receipt minimization. Build
-	// the descendant index and project cancellation only after unlocking.
+	// Use the original job and release obligations for control guidance.
+	// Receipt minimization drops the checkpoint path and host release fences.
 	cancellations := map[string]cancellationObservationInput{}
 	cancellationSubmissions := map[string]cancellationSubmissionInput{}
 	fullCancellation := false
-	noteCancellation := func(key string) {
-		if original := q.s.Jobs[key]; original != nil && (original.CancelledAt != nil || original.FanOut != nil) {
+	noteCustody := func(key string) {
+		original := q.s.Jobs[key]
+		if original == nil {
+			return
+		}
+		if original.State == "failed" && q.checkJobResume(original, original.PauseRevision) == nil {
+			if v.statusResume == nil {
+				v.statusResume = map[string]bool{}
+			}
+			v.statusResume[key] = true
+		}
+		if original.CancelledAt != nil || original.FanOut != nil {
 			cancellations[key] = cancellationInputs(original)
 			fullCancellation = fullCancellation || original.FanOut != nil
 		}
@@ -502,15 +512,15 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 	if v.observationSelection != nil {
 		for key := range v.observationSelection.ids {
 			if s.Jobs[key] != nil || frozen[key] != nil {
-				noteCancellation(key)
+				noteCustody(key)
 			}
 		}
 	} else {
 		for key := range s.Jobs {
-			noteCancellation(key)
+			noteCustody(key)
 		}
 		for key := range frozen {
-			noteCancellation(key)
+			noteCustody(key)
 		}
 	}
 	if selected != nil {
