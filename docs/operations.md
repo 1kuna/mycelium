@@ -166,16 +166,12 @@ away, which is also a success. `disabled` or `drained` means someone paused it
 ./myce run --gpu cuda -- nvidia-smi
 ```
 
-The first command runs on any free machine and prints `hello`. The second needs
-an Nvidia GPU. Use `--gpu xpu` for Intel or `--gpu metal` for Apple, with a
-command that exists there. `run` waits and streams the output. Add `--detach` to
-get a job ID instead, then use `myce wait ID` and `myce logs ID`.
-Use `myce logs ID --after SEQ` to resume from a recorded sequence. For
-verified inline outputs, put `--out DIR --output NAME` before the command's
-`--` separator.
+Use the backend available on the worker for the accelerator smoke test.
+See [job commands](jobs.md) for detached runs and verified output, and
+`myce logs --help` for replay from a sequence cursor.
 
-Use a supported client with plain `myce run`; installed older clients need an
-explicit upgrade through the normal installer. See [jobs](jobs.md) for submit YAML.
+Use a supported client with plain `myce run`. Upgrade older clients through
+the normal installer.
 
 ### 7. Report back to the user
 
