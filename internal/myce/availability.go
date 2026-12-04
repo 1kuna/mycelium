@@ -364,7 +364,7 @@ func (q *Queue) withdrawUnavailable(m *Machine) {
 					continue
 				}
 			}
-			q.requestMove(j, move, "hypha waiting: "+reason)
+			q.moveAttempt(j, causeForMove(j, move, "hypha waiting: "+reason))
 		}
 	}
 	// Pinning never overrides owner availability. In-flight calls fail/retry.

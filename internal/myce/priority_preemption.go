@@ -260,8 +260,7 @@ func (q *Queue) preemptObligation(p HostObligation, demand *Job) {
 			q.recordProductionBackoff(j, allocationMachine(q.s.Machines[l.Machine], []string{l.Device}), demand)
 		}
 		l.PriorityStop = q.preemption(demand, "preparation/"+l.Attempt)
-		now := q.clock.Now()
-		boundStop(&l.StopAt, now)
+		q.movePreparation(&l, moveCause{reason: movePreemption, grace: 0, graceSet: true})
 		q.s.PreparationPlans[l.Attempt] = l
 	default:
 		r := p.Result
@@ -346,5 +345,5 @@ func (q *Queue) stopForDemand(j *Job, reason MoveReason, priority, detail string
 	q.touchJob(j.ID)
 	j.PriorityPolicy = q.priorityMatch(j.Spec)
 	q.s.Preemptions = append(q.s.Preemptions, Preemption{At: q.clock.Now(), Job: j.ID, Project: j.Spec.Project, For: priority})
-	q.requestMove(j, reason, detail)
+	q.moveAttempt(j, causeForMove(j, reason, detail))
 }

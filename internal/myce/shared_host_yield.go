@@ -113,9 +113,8 @@ func (q *Queue) yieldSharedOwnerPressure() {
 		}
 		host := hostID(owner)
 		if reason := reasons[host]; reason != "" {
-			now := q.clock.Now()
-			p.StopAt = &now
 			p.PriorityStop = &PriorityPreemption{Cause: sharedHostPressureCause, Demand: "owner/" + host, Victim: p.Demand}
+			q.movePreparation(&p, causeForMove(nil, moveSharedPressure, reason))
 			q.s.PreparationPlans[id] = p
 			if j := q.s.Jobs[p.Demand]; j != nil {
 				q.recordSharedHostAvoidance(j, owner, *p.StartedAt, reason)

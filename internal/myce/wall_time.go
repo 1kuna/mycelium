@@ -52,7 +52,7 @@ func (q *Queue) maintainWallTimeLimits() {
 			continue
 		}
 		if at := wallTimeDeadline(j); at != nil && !now.Before(*at) {
-			q.stop(j, wallTimeLimit)
+			q.moveAttempt(j, stopCause(wallTimeLimit))
 			j.ExecutionCause = wallTimeCause()
 			for i := range j.Copies {
 				c := &j.Copies[i]

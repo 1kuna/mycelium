@@ -1231,6 +1231,17 @@ func workerLossReason(why string) bool {
 }
 
 func (q *Queue) retry(j *Job, why string) {
+	if workerLossReason(why) {
+		cause := causeForMove(j, moveWorkerLoss, why)
+		// A worker can disappear after a planned stop was accepted. That loss
+		// settles the planned move and must not consume an infrastructure retry.
+		if reason := attemptMove(j); reason != "" && movePolicies[reason].planned {
+			cause.chargeInfrastructure = false
+		}
+		q.settleMoved(j, cause)
+		return
+	}
+	chargeInfrastructure := moveChargeInfrastructure(attemptMove(j))
 	q.touchJob(j.ID)
 	if wallTimeStopped(j) && !cancelled(j) {
 		q.finishWallTime(j)
@@ -1241,7 +1252,11 @@ func (q *Queue) retry(j *Job, why string) {
 		j.Reason = "scarce_host_yield: " + j.ScarceHostYield.Hold
 		return
 	}
-	q.requeue(j, why, !plannedStop(j))
+	planned := plannedStop(j)
+	if policy, ok := movePolicies[attemptMove(j)]; ok {
+		planned = planned || policy.planned
+	}
+	q.requeue(j, why, chargeInfrastructure || !planned)
 }
 
 // Admission refusal and planned stops do not spend infrastructure retry budgets.
@@ -1357,31 +1372,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	}
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
-func (q *Queue) stop(j *Job, why string) {
-	q.beginStop(j, why, StopGrace)
-}
-
-func (q *Queue) beginStop(j *Job, why string, grace time.Duration) {
-	q.touchJob(j.ID)
-	if j.State != "running" {
-		return
-	}
-	now := q.clock.Now()
-	if c := currentAttemptCopy(j); c != nil {
-		if c.StoppedAt == nil {
-			c.StoppedAt = &now
-		}
-		if c.StopRequestedAt == nil {
-			c.StopRequestedAt = &now
-		}
-	}
-	t := now.Add(grace)
-	j.StopAt = &t
-	j.OwnerFrozen = false
-	j.State = "stopping"
-	j.Reason = why
-}
-
 func currentAttemptCopy(j *Job) *Copy {
 	for i := range j.Copies {
 		c := &j.Copies[i]
@@ -2118,7 +2108,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
-		q.requeue(j, startupDeviceOOM, false)
+		q.settleMoved(j, causeForMove(j, moveStartupOOM, startupDeviceOOM))
 	} else if !r.Success && automaticExtensionCheck(j) != nil {
 		j.State, j.Reason = "failed", "native check failed: "+r.Error
 		if checkFailure.JobID != "" {
@@ -2286,7 +2276,7 @@ func (q *Queue) leaveMachine(m *Machine, now bool) (waiting bool) {
 			continue
 		}
 		if j.Spec.Resumable || now {
-			q.requestMove(j, moveLeave, "machine leaving")
+			q.moveAttempt(j, causeForMove(j, moveLeave, "machine leaving"))
 		} else if j.State == "running" {
 			waiting = true
 		}
