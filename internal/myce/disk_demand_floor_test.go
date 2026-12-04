@@ -93,7 +93,7 @@ func TestSweepReclaimsWhatPlacementRequires(t *testing.T) {
 				return DiskReading{Volume: "fixture", TotalBytes: tc.total, FreeBytes: free.Load(), BlockBytes: 4096}, nil
 			})
 			b.inventoryDir = dir
-			b.foreign["fixture"] = foreignDiskUse{peakGrowth: tc.foreign}
+			b.foreign = map[string]foreignDiskUse{"fixture": {peakGrowth: tc.foreign}}
 			b.add(diskBudgetRoot{name: "data", path: dir})
 			evicted := 0
 			b.add(diskBudgetRoot{name: "files", path: dir, candidates: func(context.Context) (diskBudgetCandidateSet, error) {
