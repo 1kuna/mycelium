@@ -357,9 +357,9 @@ A converted entry has a new default key, and its intent will conflict with a
 receipt for the original profile if you reuse its explicit key. Retain job
 names and projects to carry the learned memory and history across.
 
-`myce adapter convert --extension DIR` turns an extension folder into an
-entry the same way. Extension-only conversion needs `--project`. Conversion
-never overwrites a file, switches callers or changes saved jobs.
+`myce adapter convert --extension DIR --project PROJECT` turns an extension
+folder into an entry. Conversion never overwrites a file, switches callers or
+changes saved jobs.
 
 ## Debug a failed job
 

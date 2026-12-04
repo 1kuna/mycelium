@@ -22,12 +22,12 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	}
 	f := flag.NewFlagSet("adapter convert", flag.ContinueOnError)
 	f.SetOutput(errOut)
-	var sources []authoring.ConversionSource
+	var sources []string
 	f.Func("extension", "extension source folder (repeatable)", func(path string) error {
 		if path == "" {
 			return errors.New("source path cannot be empty")
 		}
-		sources = append(sources, authoring.ConversionSource{Kind: "extension", Path: path})
+		sources = append(sources, path)
 		return nil
 	})
 	project := f.String("project", "", "project owning the adapter")
@@ -58,7 +58,7 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 		return err
 	}
 	plan, err := authoring.ConvertAdapter(ctx, authoring.ConversionOptions{
-		Root: root, Sources: sources, Targets: targets, Project: *project,
+		Root: root, Extensions: sources, Targets: targets, Project: *project,
 		Default: *def, Output: *path,
 	})
 	if err != nil {
