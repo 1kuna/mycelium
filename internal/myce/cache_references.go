@@ -184,7 +184,7 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 		}
 		for _, target := range targets {
 			for _, candidate := range extensionJobs(j, target, false) {
-				if candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") || !jobTargetMatches(candidate, target) || !deviceAllowed(candidate, target) {
+				if candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") || !memorySizingTargetFits(candidate, target) {
 					continue
 				}
 				for i, volume := range target.DiskVolumes {
