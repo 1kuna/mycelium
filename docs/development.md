@@ -195,10 +195,8 @@ Darwin workers. Full runs as `myce run --entry mycelium-gate-full --out DIR`
 
 ## Main CI and release gates
 
-[`main-quick`](../.github/workflows/main-quick.yml) builds each push to `main`
-on a self-hosted runner, runs vet and race-enabled scenarios, and checks links; PR pushes don't run it and nobody
-waits on it. The release worker runs the full Darwin and Linux gates once per
-release batch ([operations](operations.md#publish-and-approve-an-onboarding-release)).
+[`main-quick`](../.github/workflows/main-quick.yml) runs on pushes to main. The native release gates run once per
+[release batch](operations.md#publish-and-approve-an-onboarding-release).
 
 ### Local merge proof
 
