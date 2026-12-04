@@ -1,3 +1,5 @@
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,8 +16,10 @@ class AuthoringOriginTests(unittest.TestCase):
             self.skipTest("install yaml extra")  # Like the other YAML tests; the gate interpreter is offline.
         client = Client(token="fixture")
         with patch.object(client, "_call", return_value={"id": "job"}) as call:
-            client.submit_yaml("name: example\nproject: example\n")
+            client.submit("name: example\nproject: example\n", notify="orch")
         self.assertEqual(call.call_args.args[2]["authoring_origin"], "job_spec")
+        self.assertEqual(call.call_args.args[1], "/api/jobs/notify")
+        self.assertEqual(call.call_args.kwargs["headers"], {"X-Myce-Completion-Target": "orch"})
 
         with tempfile.TemporaryDirectory() as folder:
             with patch.object(client, "submit_and_wait", return_value={
@@ -24,6 +28,16 @@ class AuthoringOriginTests(unittest.TestCase):
                 client.run("example@1", inputs={}, outputs=Path(folder), key="stable", project="example")
         self.assertEqual(submit.call_args.args[0]["authoring_origin"], "extension")
         self.assertEqual(submit.call_args.args[0]["submission_key"], "stable")
+
+    def test_run_entry_passes_notify_to_cli(self):
+        with patch.dict(os.environ, {"MYCE_TOKEN": "fixture", "MYCE_DEV_SESSION_ROOT": ""}):
+            client = Client("http://example.invalid")
+        prepared = subprocess.CompletedProcess([], 0, stdout='{"job_id":"job"}', stderr="")
+        with patch("mycelium.client.subprocess.run", return_value=prepared) as run:
+            receipt = client.run_entry("example", wait=False, notify="orch", myce="myce")
+        self.assertEqual(receipt["job_id"], "job")
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index("--notify") + 1], "orch")
 
     def test_python_mappings_are_labelled_python(self):
         client = Client(token="fixture")

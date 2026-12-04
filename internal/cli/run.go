@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 
@@ -21,7 +20,6 @@ type runEntry struct {
 	Inputs                                map[string]string
 	Platform, Supersedes, Class, Deadline *string
 	Wait                                  bool
-	Notify                                string
 }
 
 func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
@@ -48,7 +46,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	profile := f.String("profile", "", "removed; convert profiles to adapter entries (see myce adapter convert)")
 	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
-	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion webhook target registered for this project")
+	notify := completionTargetFlag(f)
 	var inputFlags []string
 	f.Func("input", "per-submission file DEST=PATH (repeatable; requires an adapter entry)", func(value string) error {
 		inputFlags = append(inputFlags, value)
@@ -59,14 +57,12 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	}
 	// --wait and --out opt into the run_wait.go exit contract.
 	waitMode := *wait || *outDir != ""
-	if *notify != "" {
-		if !myce.ValidCompletionTarget(*notify) {
-			return failure(64, "--notify requires a registered target name")
-		}
-		if waitMode {
-			return failure(64, "--notify cannot be combined with --wait or --out")
-		}
-		ctx = myce.WithCompletionTarget(ctx, *notify)
+	ctx, err := bindCompletionTarget(ctx, *notify)
+	if err != nil {
+		return err
+	}
+	if *notify != "" && waitMode {
+		return failure(64, "--notify cannot be combined with --wait or --out")
 	}
 	if waitMode && *detach {
 		return failure(64, "--detach cannot be combined with --wait or --out")
@@ -93,7 +89,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		entryArgs := runEntry{
 			Adapter: *adapter, Entry: *entry, Args: f.Args(),
 			Inputs: itemInputs, Key: *key, OutDir: *outDir, Wait: waitMode,
-			Notify:    *notify,
 			Authority: *auth,
 		}
 		var unsupported string

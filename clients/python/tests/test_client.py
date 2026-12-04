@@ -1059,6 +1059,25 @@ if __name__ == "__main__":
 
 
 class ClientIdentityTests(unittest.TestCase):
+    def test_keyed_notify_submission_preserves_binding_across_endpoints(self):
+        first, second = "https://first.invalid", "https://second.invalid"
+        client = Client(first + "," + second, "fixture", timeout=4)
+        spec = {"extension": "sample@1", "extension_digest": "a" * 64, "submission_key": "exact-wake"}
+        requests = []
+
+        def respond(request, **kwargs):
+            requests.append(request)
+            if request.full_url.startswith(first):
+                raise HTTPError(request.full_url, 503, "fixture", {}, Reply(b"{}"))
+            return Reply(b'{"id":"job"}')
+
+        client._urlopen = respond
+        self.assertEqual(client.submit(spec, notify="orch"), {"id": "job"})
+        self.assertEqual([r.full_url for r in requests], [first + "/api/jobs/notify", second + "/api/jobs/notify"])
+        for request in requests:
+            self.assertEqual(request.get_header("X-myce-completion-target"), "orch")
+            self.assertEqual(json.loads(request.data), {**spec, "authoring_origin": "python"})
+
     def test_endpoint_failover_preserves_replay_and_identity_rules(self):
         from urllib.error import URLError
         from mycelium.transfer import EndpointConnectError
