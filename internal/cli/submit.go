@@ -10,7 +10,12 @@ import (
 func (a CLI) submit(ctx context.Context, args []string) error {
 	f, auth := a.flags("submit")
 	files := f.String("files-from", "", "upload declared inputs from this directory")
-	if err := parsePositionals(f, args, 1, "usage: myce submit job.yaml"); err != nil {
+	notify := completionTargetFlag(f)
+	if err := parsePositionals(f, args, 1, "usage: myce submit [--notify TARGET] job.yaml"); err != nil {
+		return err
+	}
+	ctx, err := bindCompletionTarget(ctx, *notify)
+	if err != nil {
 		return err
 	}
 	spec, err := authoring.ReadJobSpec(f.Arg(0))

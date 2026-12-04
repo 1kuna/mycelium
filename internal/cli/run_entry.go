@@ -26,7 +26,7 @@ func (a CLI) runAuthored(ctx context.Context, req runEntry) (resultErr error) {
 		}
 		switch receipt.Status {
 		case "queued", "running", "stopping", "paused":
-			if req.Notify == "" {
+			if myce.CompletionTarget(ctx) == "" {
 				fmt.Fprintf(a.Err, "wake: myce wait %s\n", receipt.JobID)
 			}
 		}

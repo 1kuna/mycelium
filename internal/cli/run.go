@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"mycelium/internal/authoring"
@@ -19,7 +18,6 @@ type runEntry struct {
 	Inputs                      map[string]string
 	Overrides                   authoring.SubmissionOverrides
 	Wait                        bool
-	Notify                      string
 }
 
 func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
@@ -43,7 +41,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
 	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
-	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion webhook target registered for this project")
+	notify := completionTargetFlag(f)
 	var inputFlags []string
 	f.Func("input", "per-submission file DEST=PATH (repeatable; requires an adapter entry)", func(value string) error {
 		inputFlags = append(inputFlags, value)
@@ -54,11 +52,9 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	}
 	// --wait and --out opt into the run_wait.go exit contract.
 	waitMode := *wait || *outDir != ""
-	if *notify != "" {
-		if !myce.ValidCompletionTarget(*notify) {
-			return failure(64, "--notify requires a registered target name")
-		}
-		ctx = myce.WithCompletionTarget(ctx, *notify)
+	ctx, err := bindCompletionTarget(ctx, *notify)
+	if err != nil {
+		return err
 	}
 	if waitMode && (*detach || *notify != "") {
 		return failure(64, "--wait and --out require an attached run without --notify")
@@ -78,7 +74,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		entryArgs := runEntry{
 			Adapter: *adapter, Entry: *entry, Args: f.Args(),
 			Inputs: itemInputs, Key: *key, OutDir: *outDir, Wait: waitMode,
-			Notify:    *notify,
 			Authority: *auth,
 		}
 		for _, name := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {

@@ -10,7 +10,14 @@ Detail for "Submit" in [the guide](../SKILL.md#1-submit).
   --output NAME` returns its files. `--gpu cuda|xpu|metal` asks for an
   accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
-  you build in code.
+  you build in code, including exact specs with `extension` and `extension_digest`.
+
+For a completion wake, use `--notify TARGET` or `MYCE_NOTIFY` with `myce run`
+or `myce submit`.
+Python methods `submit`, `submit_yaml`, `submit_and_wait`, `run` and `run_entry`
+take `notify="TARGET"`. Use `submit` or `run_entry(..., wait=False)` to hand
+back with the job ID. Register the target for the submitting project.
+[Completion wakes](../t3-binding.md)
 
 Put requirements, class, command and files at the top level of an entry or
 spec, and opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#advanced-settings).

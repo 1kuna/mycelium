@@ -161,7 +161,7 @@ has the rest. Checkpoints hold job progress only, not results or caches.
 
 ## 4. Wait
 
-Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
+Use `--notify TARGET` with `myce run` or `myce submit` and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
 
 The queue sends one completion event per submitted job, after its pieces
 settle, to the receiver your project registered with `myce notify set`
