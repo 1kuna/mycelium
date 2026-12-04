@@ -236,8 +236,10 @@ resize.
   `myce leave` stops accepting new work and prompts if a running job cannot save.
   Run `myce uninstall` on the worker to remove it after
   its work saves or finishes. `myce host status HOST` shows host health.
-  Use `myce host off HOST [DEVICE]` and `myce host on HOST [DEVICE]`
+  Use `myce host drain HOST` and `myce host resume HOST`
   to withhold or restore queue admission.
+  Use `myce host disable HOST --stop` to stop and requeue running attempts,
+  or `myce host device disable|enable HOST DEVICE` to control one device.
   Use `myce host status HOST --wait` to confirm the queue sees no remaining work
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue

@@ -140,7 +140,7 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 		return captureJoiningOutput(t, func() error { return cli.Run(args) })
 	}
 	out := read("waiting-job-0123456789")
-	if !strings.Contains(out, "host-a is disabled for maintenance; next: operator: run myce host on host-a when maintenance is done") ||
+	if !strings.Contains(out, "host-a is disabled for maintenance; next: operator: run myce host resume host-a when maintenance is done") ||
 		strings.Count(out, "\n") != 1 || strings.Contains(out, "evidence-") {
 		t.Fatalf("expected one state, reason and action: %s", out)
 	}

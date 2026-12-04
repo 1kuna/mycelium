@@ -103,7 +103,7 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	if policy.Mode == "drained" {
 		h.Reason = "waiting for drained host " + host + " to return from maintenance"
 	}
-	h.Next = "operator: run myce host on " + host + " when maintenance is done"
+	h.Next = "operator: run myce host resume " + host + " when maintenance is done"
 	reason := policy.Reason
 	if selector, ok := strings.CutPrefix(policy.DrainOwner, "exclusion:"); ok {
 		h.Reason += " (component exclusion " + selector + ")"
@@ -439,7 +439,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		// owner) applies the same predicate itself, waiting unless critical.
 		if policy.Mode == "enabled" && request.DrainOwner == "" {
 			if reason := q.productionDrainBlocker(host); reason != "" {
-				return &HTTPError{Status: http.StatusConflict, Code: "production_work_open", Message: "drain would strand open production work: " + reason + "; wait for it to close or expire"}
+				return &HTTPError{Status: http.StatusConflict, Code: "production_work_open", Message: "drain would strand open production work: " + reason + "; wait for it to close or expire, or use host disable to take the host out of service now"}
 			}
 		}
 		policy.Mode = "drained"

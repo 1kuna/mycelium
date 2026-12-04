@@ -27,11 +27,7 @@ func (a CLI) hostDevice(ctx context.Context, c myce.Client, host, selector, acti
 			revision = p.Revision
 		}
 	}
-	deviceAction := "disable"
-	if action == "on" {
-		deviceAction = "enable"
-	}
-	request := myce.DeviceMaintenanceRequest{Action: deviceAction, Platform: d.Platform, Identity: d.Identity, Reason: reason, IfRevision: &revision}
+	request := myce.DeviceMaintenanceRequest{Action: action, Platform: d.Platform, Identity: d.Identity, Reason: reason, IfRevision: &revision}
 	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return c.Call(writeCtx, "POST", path+"/devices/maintenance", request, a.Out)

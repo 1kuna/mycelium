@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -46,42 +45,24 @@ func (a CLI) followRunJob(ctx context.Context, c myce.Client, receipt *myce.Job,
 	ctx, cancel := a.parentContext(ctx)
 	defer cancel()
 	id := receipt.ID
-	var state myce.WaitState
-	var after int64
-	err := c.WaitJobs(ctx, nil, []string{id}, 0, myce.WaitObserver{
-		Receipt: receipt,
-		State: func(next myce.WaitState, _, detailChanged, _ bool) error {
-			state = next
-			if detailChanged {
-				if _, err := fmt.Fprintln(a.Err, redact(state.ID+" "+state.StatusLine(), c.Token)); err != nil {
-					return err
-				}
-			}
-			return c.DrainJobLogs(ctx, next.ID, &after, func(chunk myce.Log) error {
-				_, err := io.WriteString(a.Out, chunk.Text)
-				return err
-			})
-		},
+	job, err := c.WatchRun(ctx, receipt, func(state myce.WaitState) error {
+		_, err := fmt.Fprintln(a.Err, redact(state.ID+" "+state.StatusLine(), c.Token))
+		return err
+	}, func(chunk myce.Log) error {
+		_, err := io.WriteString(a.Out, chunk.Text)
+		return err
 	})
 	if ctx.Err() != nil {
 		return detachRunJob(id, project, key)
 	}
-	if err != nil && !errors.Is(err, myce.ErrWaitJobsFailed) {
-		if contract {
+	if err != nil {
+		if contract || job != nil {
 			return failure(RunInfraExit, err.Error())
 		}
 		return err
 	}
-	message := state.ID + " " + state.StatusLine()
-	switch state.State {
-	case "cancelled":
-		return failure(1, message)
-	case "failed":
-		job, err := c.GetJobForWait(ctx, state.ID)
-		if err != nil {
-			return runReadError(ctx, id, project, key, err)
-		}
-		return failure(job.CommandExitCode(), message)
+	if job.State != "succeeded" {
+		return failure(job.CommandExitCode(), job.ID+" "+myce.JobStatusLine(job))
 	}
 	if outDir == "" {
 		return nil

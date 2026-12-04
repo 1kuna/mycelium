@@ -434,6 +434,16 @@ func (c Client) WithoutRetries() Client { c.singleAttempt = true; return c }
 // report receives each transient cause before the learned, Retry-After-aware
 // pause. The operation's client disables nested retry loops.
 func (c Client) RetryTransient(ctx context.Context, operation func(context.Context, Client) error, report func(error, time.Duration)) error {
+	return c.retryOperation(ctx, operation, retryTransient, report)
+}
+
+// retryObservation applies the wait policy to an idempotent read. In particular,
+// an HTTP 5xx can interrupt observation without invalidating an accepted job.
+func (c Client) retryObservation(ctx context.Context, read func(context.Context, Client) error) error {
+	return c.retryOperation(ctx, read, RetryStatusRead, nil)
+}
+
+func (c Client) retryOperation(ctx context.Context, operation func(context.Context, Client) error, retryable func(error) bool, report func(error, time.Duration)) error {
 	ctx, cancel := c.apiContext(ctx)
 	defer cancel()
 	pace := ClientPace{}
@@ -448,10 +458,10 @@ func (c Client) RetryTransient(ctx context.Context, operation func(context.Conte
 		}
 		started := c.clock().Now()
 		err := operation(ctx, one)
-		if err == nil || !retryTransient(err) && !errors.Is(err, ctx.Err()) {
+		if err == nil || !retryable(err) && !errors.Is(err, ctx.Err()) {
 			return err
 		}
-		if retryTransient(err) {
+		if retryable(err) {
 			last = err
 		}
 		if stopped := c.ownerError(ctx); stopped != nil {

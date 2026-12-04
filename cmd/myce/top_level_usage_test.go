@@ -56,7 +56,7 @@ func TestRemovedCommandsUseUnknownCommand(t *testing.T) {
 		"device", "doctor", "efficiency", "exclude", "job", "ledger", "usage",
 		"credential", "disable", "enable", "model", "profile", "reserve", "resident", "worker",
 		"fleet lease", "fleet checkpoint", "file holdings", "file release", "file pin",
-		"host drain", "host disable", "host resume", "host device", "host budget",
+		"host budget",
 	} {
 		t.Run(command, func(t *testing.T) {
 			err := cli.Run(strings.Fields(command))

@@ -572,7 +572,7 @@ a 2,276-line operations runbook, and status that prints internals.
 **Change and method.** Four rewrites, each swapped on its own.
 
 - **CLI** (15,100 to 3,000). A thin client: a command parses its own
-  flags, calls one route and prints. One `myce wait`. Profiles fold into
+  flags, calls the existing API and prints. Queue decisions stay on the server. One `myce wait`. Profiles fold into
   adapter entries. It talks to the existing routes, so it can start once
   the census is posted and swap at any release.
 - **Install, upgrade, membership** (13,300 to 4,000). One install that

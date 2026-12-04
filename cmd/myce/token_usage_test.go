@@ -27,7 +27,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 		"invite", "install worker", "install queue", "uninstall",
 		"file put", "file get",
 		"extension add", "extension list", "extension init", "extension check",
-		"host off", "host on", "host status", "host rebase-memory", "host placement",
+		"host drain", "host disable", "host resume", "host device enable", "host device disable", "host status", "host rebase-memory", "host placement",
 		"host profile", "host role", "host clear-isolation",
 	}
 	for _, command := range commands {

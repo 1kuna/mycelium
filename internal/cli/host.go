@@ -13,9 +13,15 @@ import (
 
 func (a CLI) host(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: myce host off|on|status|rebase-memory|placement|profile|role|clear-isolation")
+		return errors.New("usage: myce host drain|disable|resume|device|off|on|status|rebase-memory|placement|profile|role|clear-isolation")
 	}
 	action := args[0]
+	if action == "device" {
+		if len(args) < 2 || args[1] != "disable" && args[1] != "enable" {
+			return unknownCommand(strings.Join(args, " "))
+		}
+		action, args = "device "+args[1], args[1:]
+	}
 	f, authority := a.flags("host " + action)
 	request := myce.HostMaintenanceRequest{Action: action}
 	var wait, shared, lastResort bool
@@ -23,15 +29,21 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	var reserve float64
 	timeout := 30 * time.Second
 	switch action {
-	case "off", "status":
+	case "off", "drain", "disable", "status":
 		f.BoolVar(&wait, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
 		if action == "off" {
 			request.Action = "drain"
+		}
+		if action != "status" {
 			f.StringVar(&request.Reason, "reason", "", "maintenance reason shown to affected jobs")
 			f.StringVar(&expectedReturn, "expected-return", "", "recorded return time (RFC3339)")
+		}
+		if action == "off" || action == "disable" {
 			f.BoolVar(&request.Stop, "stop", false, "disable and stop exact current attempts")
 		}
+	case "device disable":
+		f.StringVar(&request.Reason, "reason", "", "operator reason for withholding this device")
 	case "placement":
 		f.BoolVar(&lastResort, "last-resort", false, "prefer ordinary admissible hosts before this host")
 	case "profile":
@@ -41,15 +53,23 @@ func (a CLI) host(ctx context.Context, args []string) error {
 		f.StringVar(&role, "role", "", "host role: node, services or interactive")
 	case "on":
 		request.Action = "resume"
-	case "rebase-memory", "clear-isolation":
+	case "resume", "device enable", "rebase-memory", "clear-isolation":
 	default:
 		return unknownCommand("host " + action)
 	}
 	if err := ParseFlags(f, args[1:]); err != nil {
 		return err
 	}
-	device := f.NArg() == 2 && (action == "off" || action == "on")
-	if !device && f.NArg() != 1 {
+	deviceAction, device := strings.CutPrefix(action, "device ")
+	if f.NArg() == 2 {
+		switch action {
+		case "off":
+			deviceAction, device = "disable", true
+		case "on":
+			deviceAction, device = "enable", true
+		}
+	}
+	if device && f.NArg() != 2 || !device && f.NArg() != 1 {
 		return fmt.Errorf("usage: myce host %s HOST [flags]", action)
 	}
 	if device && (flagSet(f, "wait") || flagSet(f, "timeout") || flagSet(f, "stop") || flagSet(f, "expected-return")) {
@@ -94,7 +114,7 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	defer c.close()
 	host := f.Arg(0)
 	if device {
-		return a.hostDevice(ctx, c.Client, host, f.Arg(1), action, request.Reason)
+		return a.hostDevice(ctx, c.Client, host, f.Arg(1), deviceAction, request.Reason)
 	}
 	input := &request
 	if action == "status" {

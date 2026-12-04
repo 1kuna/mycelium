@@ -9,8 +9,6 @@ import (
 // consumer boundary so the queue's stored evidence and mixed-release API
 // payloads retain their original wording.
 var retiredStatusCommands = strings.NewReplacer(
-	"myce host resume ", "myce host on ",
-	"myce host device enable ", "myce host on ",
 	"run myce exclude remove ", "use the owner API to remove exclusion ",
 	"myce exclude remove ", "remove the exclusion via the owner API for ",
 	"myce resolve to check compatibility", "myce spec check --resolve FILE to check compatibility",

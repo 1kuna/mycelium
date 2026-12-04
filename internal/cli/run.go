@@ -30,7 +30,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline priority/class)")
 	name := f.String("name", "", "job name (default: command basename)")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
-	wait := f.Bool("wait", false, "with an adapter entry: wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
+	wait := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
 	f.Func("output", "inline command output NAME to return with --out (repeatable)", func(value string) error {
@@ -50,7 +50,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	// --wait and --out opt into the run_wait.go exit contract.
 	waitMode := *wait || *outDir != ""
 	ctx, err := bindCompletionTarget(ctx, *notify)
 	if err != nil {
