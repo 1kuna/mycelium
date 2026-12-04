@@ -1,8 +1,6 @@
 // Package statusdoc renders the status field inventory from its public Go types.
 package statusdoc
 
-//go:generate go run ../../cmd/statusdoc -root ../..
-
 import (
 	"encoding"
 	"encoding/json"
@@ -116,12 +114,10 @@ func Fields() string {
 	}
 	sort.Strings(names)
 	var out strings.Builder
-	out.WriteString("<!-- BEGIN GENERATED STATUS FIELDS -->\n\n")
-	out.WriteString("Generated from `CompactStatus`, `Snapshot` and `StatusJobsPage`, including\nall reachable objects. Run `go generate ./internal/statusdoc` after changing\nthe types. Quick checks reject drift. `?` marks `omitempty`/`omitzero`, not\nguaranteed presence: status projection can redact or omit values. Arrays and\nmaps link to their element types; timestamps are JSON time strings.\n\n")
+	out.WriteString("Generated from `CompactStatus`, `Snapshot` and `StatusJobsPage`, including\nall reachable objects. `?` marks `omitempty`/`omitzero`. Status projection can\nredact or omit values. Arrays and\nmaps link to their element types; timestamps are JSON time strings.\n\n")
 	out.WriteString("| Go object | Declared JSON fields and value types |\n| --- | --- |\n")
 	for _, name := range names {
 		fmt.Fprintf(&out, "| <a id=\"fields-%s\"></a>**%s** | %s |\n", strings.ToLower(name), name, rows[name])
 	}
-	out.WriteString("\n<!-- END GENERATED STATUS FIELDS -->")
 	return out.String()
 }

@@ -299,6 +299,5 @@ cover maintenance, restart and keyed replay with injected time.
 
 ## Generated status documentation
 
-Run `go generate ./internal/statusdoc` after changing status types; it
-rewrites the [field inventory](status.md#generated-field-inventory).
-`TestStatusFieldsCurrent` runs in every quick gate.
+Run `go run ./cmd/statusdoc` for the [status field inventory](status.md#generated-field-inventory).
+It reads the compiled Go types, so a status change needs no generated Markdown update.
