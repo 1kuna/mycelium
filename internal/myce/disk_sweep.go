@@ -51,7 +51,7 @@ type WorkerHygieneCollection struct {
 //     asks for) from the caches, cheapest to rebuild first; only to hold the
 //     floor, and only once the caches can't, retained failure folders go
 //     too, oldest first, each rechecked with the queue just before removal;
-//  4. at a measured cadence, inventories what Mycelium owns per volume.
+//  4. trims positively identified retired model copies and, at a measured cadence, inventories what Mycelium owns per volume.
 //
 // Writers that need space call the same eviction pass (workerDiskBudget.free)
 // through admission.
@@ -124,6 +124,7 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 			}
 			volumes = append(volumes, v)
 		}
+		retainErr = errors.Join(retainErr, w.trimRetiredModelCache(ctx, dir))
 		if inventory {
 			r = s.inventory(ctx, volumes)
 			r.NextAt = w.Clock.Now().Add(max(diskSweepInterval, w.Clock.Now().Sub(started)*10))

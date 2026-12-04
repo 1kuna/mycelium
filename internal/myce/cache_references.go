@@ -58,7 +58,7 @@ func (a API) registerCacheReferences(mux *requestMux) {
 			respond(w, nil, errors.New("invalid cache key"))
 			return
 		}
-		respond(w, map[string]bool{"referenced": a.Queue.cacheReferenced(r.Context(), request)}, nil)
+		respond(w, map[string]bool{"referenced": a.Queue.cacheReferenced(r.Context(), request, r.URL.Query().Get("refetchable") == "1")}, nil)
 	})
 }
 
@@ -196,7 +196,7 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 	return out
 }
 
-func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest) bool {
+func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest, independentSnapshot bool) bool {
 	unlock := requestReadLock(ctx, &q.mu)
 	defer unlock()
 	held := map[string]bool{}
@@ -216,8 +216,17 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest) bo
 			}
 		}
 		if r.Model != nil {
-			for _, model := range job.Spec.ModelSnapshots {
-				if model.Repo == r.Model.Repo && model.Revision == r.Model.Revision {
+			for name, model := range job.Spec.ModelSnapshots {
+				if model.Repo != r.Model.Repo || model.Revision != r.Model.Revision {
+					continue
+				}
+				// Pending attempts, preparation and host releases retain custody.
+				// A preexisting checkpoint without a recorded manifest may still
+				// need the original cache entry to recover its exact identity.
+				idle := (job.State == "queued" || job.State == "paused") &&
+					!held[job.ID] && !attemptReleasePending(job) && !checkpointMirrorsPending(job)
+				exactResume := !job.Spec.Resumable || job.Attempt == 0 || sha256Name.MatchString(job.ResolvedModelSnapshots[name])
+				if !independentSnapshot || !idle || !exactResume {
 					return true
 				}
 			}
@@ -228,13 +237,19 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest) bo
 
 func (c *SharedInputCache) queueReferenced(ctx context.Context, key string, recovery *sharedRecoverySource) (bool, error) {
 	request := cacheReferenceRequest{Key: key}
+	path := "/api/workers/cache-reference"
 	if recovery != nil {
 		request.Model = recovery.Model
+		if recovery.Hub && recovery.Model != nil && len(recovery.Input.Manifest) != 0 && recovery.Model.matchesFiles(recovery.Input.Manifest) {
+			// The previous queue ignores this query and retains its original
+			// reference check. The request body is identical on both releases.
+			path += "?refetchable=1"
+		}
 	}
 	var state struct {
 		Referenced *bool `json:"referenced"`
 	}
-	if err := c.Client.Call(ctx, "POST", "/api/workers/cache-reference", request, &state); err != nil {
+	if err := c.Client.Call(ctx, "POST", path, request, &state); err != nil {
 		return false, err
 	}
 	if state.Referenced == nil {

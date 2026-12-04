@@ -537,6 +537,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
+		attachCacheReclaimCompletion(&c, r.Header.Get(cacheReclaimHeader))
 		if c.PayloadDiskPressure == nil {
 			c.PayloadDiskPressure = decodePayloadDiskPressure(r.Header.Get(payloadDiskPressureHeader))
 		}
@@ -1012,7 +1013,7 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	// so earlier queues can still accept the exact completion and cleanup.
 	bodyInput := in
 	cpuFinalWindow := false
-	var diskPressure []byte
+	var diskPressure, cacheReclaim []byte
 	if path == "/api/workers/complete" {
 		var result Result
 		switch v := in.(type) {
@@ -1022,6 +1023,10 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			if v != nil {
 				result = *v
 			}
+		}
+		result, cacheReclaim = cacheReclaimCompletion(result)
+		if len(cacheReclaim) > 0 {
+			bodyInput = result
 		}
 		if result.PayloadDiskPressure != nil {
 			diskPressure, _ = json.Marshal(result.PayloadDiskPressure)
@@ -1068,6 +1073,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		}
 		if len(diskPressure) > 0 {
 			req.Header.Set(payloadDiskPressureHeader, string(diskPressure))
+		}
+		if len(cacheReclaim) > 0 {
+			req.Header.Set(cacheReclaimHeader, string(cacheReclaim))
 		}
 		if value := c.publication.timingHeader(); value != "" {
 			req.Header.Set(publicationTimingsHeader, value)

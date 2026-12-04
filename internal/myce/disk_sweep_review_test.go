@@ -479,18 +479,18 @@ func TestReviewSweepSharedPinAndReferences(t *testing.T) {
 	if err != nil || len(set.entries) != 1 {
 		t.Fatalf("candidates: %v %v", len(set.entries), err)
 	}
-	evict := func(want bool) {
+	evict := func(block error) {
 		t.Helper()
 		got, err := set.entries[0].evict(t.Context(), pressureEviction)
-		if err != nil || got != want {
-			t.Fatalf("removed %v, want %v: %v", got, want, err)
+		if !errors.Is(err, block) || got != (block == nil) {
+			t.Fatalf("removed %v, error %v, expected protection %v", got, err, block)
 		}
 	}
 	lease, err := c.cache.lock(t.Context(), key+".use", syscall.LOCK_SH)
 	if err != nil {
 		t.Fatal(err)
 	}
-	evict(false)
+	evict(cacheReclaimBlock(reclaimLocalUse))
 	unlockEnvironment(lease)
 	if queries.Load() != 0 {
 		t.Fatal("reached queue while local lease held")
@@ -500,12 +500,12 @@ func TestReviewSweepSharedPinAndReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	evict(false)
+	evict(cacheReclaimBlock(reclaimPin))
 	unpin()
 	if queries.Load() != 0 {
 		t.Fatal("reached queue while durable pin held")
 	}
-	evict(false)
+	evict(cacheReclaimBlock(reclaimReferenced))
 	if queries.Load() != 1 {
 		t.Fatal("did not reach queue reference fence")
 	}
@@ -522,7 +522,7 @@ func TestReviewSweepSharedPinAndReferences(t *testing.T) {
 	if err := os.Rename(filepath.Join(nas, "renamed"), filepath.Join(nas, "blob")); err != nil {
 		t.Fatal(err)
 	}
-	evict(true)
+	evict(nil)
 	reviewExists(t, entry, false)
 	reviewExists(t, filepath.Join(nas, "blob"), true)
 }
