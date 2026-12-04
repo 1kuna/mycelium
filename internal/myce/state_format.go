@@ -65,6 +65,10 @@ func PrepareStateRoots(roots ...string) error {
 	if err := CheckStateRoots(roots...); err != nil {
 		return err
 	}
+	return markStateRoots(roots...)
+}
+
+func markStateRoots(roots ...string) error {
 	for _, root := range roots {
 		if root == "" {
 			continue

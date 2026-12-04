@@ -20,6 +20,7 @@ var (
 	errSharedHead               = errors.New("shared queue copy does not match the committed sequence")
 	errSharedPostgres           = errors.New("shared queue PostgreSQL authority could not be opened")
 	errSharedPostgresDurability = errors.New("PostgreSQL must enable fsync and full_page_writes for the shared queue")
+	errSharedNotifyReceivers    = errors.New("shared queue receiver registration requires every member to support notify_receivers and myce.notify_receivers to be enabled on the PostgreSQL database")
 )
 
 type sharedQueueTurn struct {
@@ -34,8 +35,9 @@ type sharedQueueTurn struct {
 }
 
 type sharedQueueAuthority struct {
-	db       *sql.DB
-	identity string
+	db                     *sql.DB
+	identity               string
+	notifyReceiversEnabled bool // Set by the operator after every member supports the row.
 	// A fixture can discard the response after PostgreSQL acknowledges COMMIT.
 	commit func(*sql.Tx) error
 }
@@ -201,7 +203,8 @@ func (a *sharedQueueAuthority) initialize(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, "INSERT INTO myce_coordinator_v1(id,identity) VALUES(1,$1) ON CONFLICT DO NOTHING", ID()); err != nil {
 		return err
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT identity FROM myce_coordinator_v1 WHERE id=1").Scan(&a.identity); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT identity, COALESCE(current_setting('myce.notify_receivers', true) = 'on', false)
+		FROM myce_coordinator_v1 WHERE id=1`).Scan(&a.identity, &a.notifyReceiversEnabled); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -361,6 +364,24 @@ func (a *sharedQueueAuthority) changes(ctx context.Context, after, through int64
 	}
 	if after != through {
 		return errSharedHead
+	}
+	return nil
+}
+
+// An import or snapshot is another way for an old reader to encounter an
+// unsupported row. Keep it out of those payloads as well as ordinary writes.
+func (a *sharedQueueAuthority) checkReceiverExport(ctx context.Context, source interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
+	if a.notifyReceiversEnabled {
+		return nil
+	}
+	var populated bool
+	if err := source.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM notify_receivers)").Scan(&populated); err != nil {
+		return err
+	}
+	if populated {
+		return errSharedNotifyReceivers
 	}
 	return nil
 }

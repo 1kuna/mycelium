@@ -165,8 +165,10 @@ Use `--notify TARGET` with `myce run` or `myce submit` and hand back with the jo
 
 The queue sends one completion event per submitted job, after its pieces
 settle, to the receiver your project registered with `myce notify set`
-([T3 webhook binding](t3-binding.md)). [Waiting](references/waiting.md#wait)
-covers interactive use and stalled calls.
+([T3 webhook binding](t3-binding.md)). If a shared queue returns
+`notify_receivers_unavailable` during registration, the queue operator must
+finish upgrading the members and enable receiver registration on the authority.
+[Waiting](references/waiting.md#wait) covers interactive use and stalled calls.
 
 ## 5. Status and holds
 
