@@ -60,7 +60,7 @@ func (p *pass) demand(j *Job, rt *route) demand {
 	case rt.measured || rt.probe:
 		d.ram = max(rt.minRAM, rt.size.prior, minimumRAM)
 	case rt.r.m.RAM.Declared:
-		d.ram = declared(j, rt)
+		d.ram = declared(rt)
 	default:
 		// As room charges it (R6 without runs): the platform's median first
 		// run, else a declared size, else it needs its floor free and is
@@ -928,6 +928,9 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 			switch {
 			case slices.Contains(gone, h):
 				trial.ram += h.footprint
+				if j.Class == "production" && h.execution != nil {
+					trial.ram += h.execution.UnifiedReleaseRAM
+				}
 				for _, c := range trial.cards {
 					c.slack += h.cardUse[c.ID]
 				}

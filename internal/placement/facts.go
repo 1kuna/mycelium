@@ -148,6 +148,7 @@ type Pool struct {
 	// Allowance is the enforced allowance charges are held within; zero
 	// when none is in force, and then only the live reading bounds room.
 	Allowance         float64
+	AllowanceActive   bool    // An enforced allowance may also be exhausted at zero.
 	OutsideCommitment float64 // Other workers' custody in the same allowance.
 	// Capacity is the most the pool can ever hold for jobs: the allowance,
 	// else the physical total less keep (the queue's poolAllowance).
@@ -177,6 +178,7 @@ type Pool struct {
 // when it reports one.
 type Usage struct {
 	Footprint, HighWater, Expected float64
+	ExpectedKnown                  bool
 	Sampled                        bool
 }
 
@@ -307,14 +309,15 @@ type Target struct{ OS, Arch string }
 // scarcity for a move.
 type Pin struct{ Machine, Device, Target string }
 
-// Run is one clean completed run: the peak per pool and how long it took.
+// Run is memory evidence from a clean run or a floor learned under pressure.
 // Card is per card; Cards is how many it ran on (zero means one). A size is
 // learned per card count, as the queue keys its evidence by concurrency.
 type Run struct {
-	Platform  string
-	RAM, Card float64
-	Cards     int
-	Took      time.Duration
+	Platform            string
+	RAM, Card           float64
+	RAMFloor, CardFloor float64
+	Cards               int
+	Took                time.Duration
 }
 
 // Attempt facts. RAM and Card are the charges it was started with.
@@ -325,6 +328,7 @@ type Attempt struct {
 	Cores                       int
 	RAM, Card                   float64
 	HighWaterRAM, HighWaterCard float64
+	UnifiedReleaseRAM           float64   // Unsampled unified-device overlap, for production stop planning only.
 	Measured                    bool      // Offered from a measured pool (a Start's Measured).
 	Offered                     time.Time // When the queue offered it; zero means Started.
 	Started                     time.Time // The worker's start acknowledgement; zero before it.

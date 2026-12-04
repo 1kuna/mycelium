@@ -208,9 +208,16 @@ func (q *Queue) placementMachine(m *Machine, now time.Time) placement.Machine {
 		if capacity == 0 {
 			capacity = d.TotalMemoryGB
 		}
+		// Fixed-budget workers deduct their executions from FreeMemoryGB.
+		// The planner debits that custody itself, including unreported offers.
+		measured := measuredCard && d.Platform == "xpu" && !d.UnifiedMemory
+		fixed := !measured && !d.MemoryMeasured && (d.MemoryMode == "fixed" || m.Devices == nil && d.Platform == "fake")
+		if fixed {
+			reading = capacity - d.ReserveMemoryGB
+		}
 		c.Pool = placement.Pool{Free: reading, Reading: &reading, Capacity: capacity,
-			Measured: measuredCard && d.Platform == "xpu" && !d.UnifiedMemory, Usage: map[placement.AttemptKey]placement.Usage{}}
-		if !d.MemoryMeasured && d.FreeMemoryGB <= 0 && !c.Measured {
+			Measured: measured, Declared: fixed, Usage: map[placement.AttemptKey]placement.Usage{}}
+		if !d.MemoryMeasured && d.FreeMemoryGB <= 0 && !c.Measured && !(fixed && capacity > 0) {
 			c.Unknown = true
 		}
 		for key, sample := range q.hostMemorySamples[m.ID] {
@@ -314,7 +321,7 @@ const legacyCard = "0"
 
 func (q *Queue) placementRAM(m *Machine, now time.Time) placement.Pool {
 	keep := q.pooledKeep(m)
-	pool := placement.Pool{Measured: usesMeasuredRAM(m), Allowance: m.HostMemoryBudgetGB, Capacity: q.poolAllowance(m),
+	pool := placement.Pool{Measured: usesMeasuredRAM(m), Allowance: m.HostMemoryBudgetGB, AllowanceActive: m.hostMemoryAllowanceActive, Capacity: q.poolAllowance(m),
 		Keep: keep, Declared: m.MemoryShadow == nil, Usage: map[placement.AttemptKey]placement.Usage{},
 		Unknown: !m.HostMemoryMeasured || m.HostMemoryError != ""}
 	if !pool.Measured {
@@ -358,6 +365,14 @@ func (q *Queue) placementRAM(m *Machine, now time.Time) placement.Pool {
 	} else if pool.Measured {
 		pool.Unknown = true
 	}
+	if q.s.HostMaintenance[hostID(m)].SharedHost != nil || m.SharedHost != nil {
+		view := *m
+		capacity := q.sharedHostRoom(&view, math.Inf(1), 0)
+		if pool.AllowanceActive || pool.Allowance > 0 {
+			capacity = min(capacity, pool.Allowance)
+		}
+		pool.Allowance, pool.AllowanceActive = capacity, true
+	}
 	return pool
 }
 
@@ -378,7 +393,7 @@ func (q *Queue) placementSample(dst *placement.Pool, m *Machine, p *MemoryShadow
 	// room the sample reports.
 	dst.Free -= max(0, keep-p.KeepGB)
 	for _, a := range p.Attempts {
-		u := placement.Usage{Expected: a.ExpectedGB}
+		u := placement.Usage{Expected: a.ExpectedGB, ExpectedKnown: true}
 		if a.FootprintGB != nil {
 			u.Footprint, u.HighWater, u.Sampled = *a.FootprintGB, max(a.HighWaterGB, *a.FootprintGB), true
 		}
@@ -682,6 +697,18 @@ func (q *Queue) liveAttempt(j *Job) placement.Attempt {
 		}
 		a.Platform = placementPlatform(view)
 		a.Cores = jobCPUCharge(j, owner)
+		if unifiedCUDA(view) && !usesMeasuredRAM(owner) && j.Session == owner.Session && j.StartedAt != nil {
+			sample := q.hostMemorySamples[j.Machine][jobKey(*j)]
+			now := q.clock.Now()
+			if (sample.deviceAt.IsZero() || now.Sub(sample.deviceAt) >= deviceMemorySampleFreshFor) && q.hostLiveCapacity(owner).known {
+				// A unified allocation can already be inside the physical
+				// reading while all its estimated growth is still reserved.
+				// Only a production release forecast credits the overlap.
+				_, growth := q.hostJobChargeGrowth(j)
+				_, card := admissionMemoryHints(j)
+				a.UnifiedReleaseRAM = min(growth, card, owner.hostReservationDebtGB)
+			}
+		}
 		if owner.Devices == nil && !j.Spec.Needs.cpuOnly() && owner.GPU != "cpu" {
 			a.Devices = []string{legacyCard}
 		}
@@ -783,15 +810,22 @@ func (q *Queue) learnedRuns(j *Job, machines []*Machine, evidence *memoryEvidenc
 			// worker that doesn't sample attempts records its peaks under
 			// the earlier keys.
 			series := func(store map[memoryEvidenceKey]memoryEvidenceSeries, k memoryEvidenceKey) memoryEvidenceSeries {
-				if v := store[k.v2()]; len(v.Peaks) > 0 || v.Raise != nil {
+				if v := store[k.v2()]; len(v.Peaks) > 0 || v.Raise != nil || v.Lower > 0 {
 					return v
 				}
 				return store[k]
 			}
-			exact := series(evidence.exact, key)
-			runs := evidenceRuns(platform, k.cards, exact.Peaks, series(evidence.exact, card).Peaks, took)
-			if r := exact.Raise; r != nil {
-				runs = append(runs, placement.Run{Platform: platform, Cards: k.cards, RAM: 2 * max(r.PeakGB, r.ExpectedGB)})
+			exact, exactCard := series(evidence.exact, key), series(evidence.exact, card)
+			runs := evidenceRuns(platform, k.cards, exact.Peaks, exactCard.Peaks, took)
+			floor := func(s memoryEvidenceSeries) float64 {
+				peak := s.Lower
+				if s.Raise != nil {
+					peak = max(peak, s.Raise.PeakGB, s.Raise.ExpectedGB)
+				}
+				return 2 * peak
+			}
+			if ram, card := floor(exact), floor(exactCard); ram > 0 || card > 0 {
+				runs = append(runs, placement.Run{Platform: platform, Cards: k.cards, RAMFloor: ram, CardFloor: card})
 			}
 			history = append(history, runs...)
 			fam := evidenceRuns(platform, k.cards, series(evidence.family, key.familyKey()).Peaks, series(evidence.family, card.familyKey()).Peaks, 0)
@@ -984,6 +1018,9 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, bool) {
 	if !capabilityFits(c, m) || !memorySizingTargetShapeFits(c, m) || !npmNodeLayersAllow(c, m) ||
 		c.CommandDiscovery != nil && !commandDiscoveryAllows(c, m) {
 		return placement.Reason{Kind: placement.CannotRun, Code: "target", Machine: m.ID, Detail: "it can't run on this machine's platform"}, true
+	}
+	if host := hostID(m); q.maintenanceBlocked(host) {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: hostMaintenanceJobHold, Machine: m.ID, Detail: q.maintenanceHold(host).Reason}, true
 	}
 	return placement.Reason{}, false
 }

@@ -166,6 +166,9 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 			u = c.Usage[key]
 		}
 		commit := max(a.Card, a.HighWaterCard, u.HighWater, u.Footprint)
+		if c.Declared {
+			u.Footprint = 0 // A fixed budget already includes resident custody.
+		}
 		if c.Unified {
 			commit, u.Footprint = 0, 0
 		}
@@ -216,7 +219,7 @@ func (r *room) committed() float64 {
 // capped is the RAM room now: the live arm, within the allowance arm when an
 // allowance is in force.
 func (r *room) capped() float64 {
-	if a := r.m.RAM.Allowance; a > 0 {
+	if a := r.m.RAM.Allowance; a > 0 || r.m.RAM.AllowanceActive {
 		return min(r.ram, a-r.m.RAM.OutsideCommitment-r.committed())
 	}
 	return r.ram
@@ -225,7 +228,7 @@ func (r *room) capped() float64 {
 // reach is the RAM room with nothing running.
 func (r *room) reach() float64 {
 	s := r.ram + r.committed()
-	if a := r.m.RAM.Allowance; a > 0 {
+	if a := r.m.RAM.Allowance; a > 0 || r.m.RAM.AllowanceActive {
 		return min(s, a-r.m.RAM.OutsideCommitment)
 	}
 	return s
@@ -313,6 +316,11 @@ func expectedSize(j *Job, platform string, cards int) size {
 		for i := len(runs) - 1; i >= 0; i-- {
 			r := runs[i]
 			if sizing(r.Platform) != key || max(1, r.Cards) != count {
+				continue
+			}
+			if r.RAMFloor > 0 || r.CardFloor > 0 {
+				s.ram, s.ramKnown = max(s.ram, r.RAMFloor), s.ramKnown || r.RAMFloor > 0
+				s.card, s.cardKnown = max(s.card, r.CardFloor), s.cardKnown || r.CardFloor > 0
 				continue
 			}
 			// The duration is the last measured one (the queue's

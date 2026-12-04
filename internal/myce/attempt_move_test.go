@@ -172,7 +172,11 @@ func TestMovePathCauses(t *testing.T) {
 			// attempt runs elsewhere: it is refused and commits no outcome. A
 			// cancelled job takes it only as a release receipt.
 			if tc.end == "queued" {
-				if next := check(t, q, machine("two", "fake"), nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
+				target := machine("two", "fake")
+				if tc.cause == causeInterrupted {
+					target = m // A generic interruption can retry on the same worker.
+				}
+				if next := check(t, q, target, nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
 					t.Fatalf("no next attempt: %+v", next)
 				}
 			}

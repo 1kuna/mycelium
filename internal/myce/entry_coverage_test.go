@@ -145,8 +145,14 @@ func TestEntryCoverageResourceFailuresKeepTypeEligible(t *testing.T) {
 			nextSpec.SubmissionKey = "next"
 			next := submit(t, q, nextSpec)
 			if tc.auto {
-				retry := check(t, q, preferred, nil).Job
-				if retry == nil || retry.ID != queued.ID || retry.Memory == nil || retry.Memory.RAM.ChargeGB <= run.Memory.RAM.ChargeGB {
+				var retry *Job
+				for _, offer := range check(t, q, preferred, nil).Attempts {
+					if offer.ID == queued.ID {
+						retry = offer.Job
+						break
+					}
+				}
+				if retry == nil || retry.Attempt <= run.Attempt || retry.Memory == nil || retry.Memory.RAM.ChargeGB != 2*resident {
 					t.Fatal("memory recovery did not retain type/grow bound", retry)
 				}
 			} else if retry := check(t, q, preferred, nil).Job; retry == nil || retry.ID != next.ID {

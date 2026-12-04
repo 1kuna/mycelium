@@ -825,7 +825,7 @@ func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
 	case m.RAM.Declared:
 		// A worker that doesn't sample attempts charges the declared size
 		// for the whole run; an earlier attempt's peak is its floor.
-		need := declared(j, rt)
+		need := declared(rt)
 		if slack < need {
 			return nil, waitFor("memory", m.ID, need, slack, "GiB")
 		}
@@ -1010,12 +1010,12 @@ func (p *pass) build(j *Job, rt *route) Reason {
 }
 
 // declared is the charge on a pool whose worker doesn't sample attempts.
-func declared(j *Job, rt *route) float64 {
-	need := max(rt.needs.HostRAM, rt.minRAM, rt.size.prior, minimumRAM)
+func declared(rt *route) float64 {
+	need := max(rt.needs.HostRAM, rt.needs.MinRAM)
 	if rt.unified {
-		need += rt.needs.CardHint
+		need += max(rt.needs.CardHint, rt.needs.MinCard)
 	}
-	return need
+	return max(need, rt.minRAM, rt.size.prior, minimumRAM)
 }
 
 // minimumRAM is the smallest charge anything starts with (the queue's
