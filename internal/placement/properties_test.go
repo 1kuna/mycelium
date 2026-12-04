@@ -850,9 +850,10 @@ func planDiff(a, b Plan) string {
 // runs on from there. A release H can use is a live
 // attempt reaching its measured end, or, with no measured end, the finite
 // work H waits for (work that ranks at or above it, or ran by the time it
-// began waiting) releasing at an unknown moment, while lower-ranked work
-// begun since still runs. Each start runs from now for its measured
-// duration, or indefinitely. Placement at each moment is Place itself:
+// began waiting) releasing at an unknown moment, with measured ends already
+// released and lower-ranked work of unknown duration still running. Each
+// start runs from now for its measured duration, or indefinitely. Placement
+// at each moment is Place itself:
 // admission arithmetic is the memory property's to check, ordering is this
 // one's.
 func CheckRank(s Snapshot, starts []Start, prepares []Prepare, clock Clock) []Violation {
@@ -1047,8 +1048,8 @@ func attemptEnd(j *Job, a *Attempt, now time.Time) (time.Time, bool) {
 // and the preparations hold their build turn. An eventual projection is the
 // unknown moment the work H waits for releases: every attempt that ranks at
 // or above H, began by since, has a measured end or is stopping has
-// released, and so have the starts and preparations ahead of H, while those
-// behind it still run.
+// released, and so have starts and preparations ahead of H. Behind H,
+// preparations and starts without a measured end still hold their room.
 func project(s Snapshot, ahead []Start, aheadPrep []Prepare, behind []Start, behindPrep []Prepare, now, t time.Time, eventual bool,
 	since time.Time, waitedFor func(*Job) bool) Snapshot {
 	out := s
@@ -1109,7 +1110,7 @@ func project(s Snapshot, ahead []Start, aheadPrep []Prepare, behind []Start, beh
 			continue
 		}
 		j := &out.Jobs[i]
-		if d, ok := expectedDuration(j, st.Platform, len(st.Devices)); ok && !eventual && !now.Add(d).After(t) {
+		if d, ok := expectedDuration(j, st.Platform, len(st.Devices)); ok && (eventual || !now.Add(d).After(t)) {
 			out.Jobs = slices.Delete(out.Jobs, i, i+1)
 			continue
 		}
