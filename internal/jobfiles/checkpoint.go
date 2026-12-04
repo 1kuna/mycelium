@@ -149,7 +149,7 @@ type GenerationView struct {
 	MigrationApplied bool
 	Floor            int64
 	Accepted         *Generation
-	Pending          *Generation
+	Pending          *Generation // For the offered attempt and generation.
 }
 
 func (view GenerationView) State(next Generation, migration bool) (GenerationState, error) {
