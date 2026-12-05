@@ -79,6 +79,8 @@ func (q *Queue) slotReport(ctx context.Context, since, through time.Time, interv
 		}
 	}
 
+	h.readMu.RLock()
+	defer h.readMu.RUnlock()
 	if h.db != nil {
 		rows, err := h.db.QueryContext(ctx, `SELECT host,start,end,state,reason,data FROM host_idle_intervals
 WHERE host>=x'66' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, since.UnixNano(), through.UnixNano())
