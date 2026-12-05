@@ -55,7 +55,7 @@ func closeFleetUpgradeOnWorker(ctx context.Context, configPath, operation string
 	if err != nil {
 		return nil, err
 	}
-	pid, err := fleetCloseWorkerPID(ctx, c, configHash, d)
+	pid, err := fleetCloseWorkerPID(ctx, c, d)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func closeFleetUpgradeOnWorker(ctx context.Context, configPath, operation string
 	return &closed, nil
 }
 
-func fleetCloseWorkerPID(ctx context.Context, c ServiceConfig, configHash string, d fleetInstallDeps) (int, error) {
+func fleetCloseWorkerPID(ctx context.Context, c ServiceConfig, d fleetInstallDeps) (int, error) {
 	if c.Detection.OS == "linux" {
 		out, err := d.command(ctx, "systemctl", "--user", "list-jobs", "--no-legend", "--no-pager", filepath.Base(c.Service))
 		if err != nil || len(bytes.TrimSpace(out)) != 0 {
@@ -93,7 +93,7 @@ func fleetCloseWorkerPID(ctx context.Context, c ServiceConfig, configHash string
 		return pid, nil
 	}
 	r, err := readFleetReceipt(path)
-	if err != nil || r.ConfigSHA256 != configHash || r.Instruction.Host != c.HostID || r.Instruction.Machine != c.Name {
+	if err != nil || r.Instruction.Host != c.HostID || r.Instruction.Machine != c.Name {
 		return 0, errors.New("fleet close could not verify the local update receipt")
 	}
 	// The helper records restart intent before it contacts the manager. The

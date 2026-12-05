@@ -365,6 +365,10 @@ func TestFleetCloseWaitsForAuthorizedHelper(t *testing.T) {
 		}
 	}
 	assertStillFenced()
+	// Restoring the service may rewrite settings while retaining its identity.
+	if err := os.WriteFile(c.Config, append(cfg, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
 	pid++
 	clock.Advance(time.Second)
 	m.Fleet.PID, m.Fleet.ObservedAt = pid, clock.Now()

@@ -299,7 +299,8 @@ When a rollout stops in `worker_update` or `worker_health` and the worker
 has been restored to its pre-update signed release, use the operation ID
 from `myce status` and the publisher's signed manifest for the restored
 release. Run the command on the recovered host as the worker service account,
-using a CLI that supports `fleet close` and the installed worker config.
+with the installed worker config. If the restored binary predates
+`fleet close`, run a CLI that supports it from a separate path.
 
 ```sh
 myce fleet close --config WORKER_CONFIG --release-manifest SIGNED_MANIFEST.json OPERATION
