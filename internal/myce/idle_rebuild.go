@@ -135,44 +135,12 @@ func (h *idleHistory) rebuildStorage(ctx context.Context, pageBytes uint64, prob
 	if _, err := dst.ExecContext(ctx, "DETACH DATABASE legacy"); err != nil {
 		return err
 	}
-	// Drain the WAL accumulated while the snapshot pinned it. PASSIVE
-	// checkpoints as far as concurrent readers permit without fencing writes.
-	if _, err := h.db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)"); err != nil {
-		return err
-	}
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := f.Sync(); err != nil {
-			return err
-		}
-		// Wait for old readers before taking the writer. Catch-up and fsync
-		// stay outside both locks, even if more writes arrived during replay.
-		h.readMu.Lock()
 		h.flushMu.Lock()
-		if len(pending) == 0 {
-			err := ctx.Err()
-			if err == nil {
-				err = dst.Close()
-			}
-			if err == nil {
-				// Close every descriptor for the stage before reopening it
-				// at the canonical path, where SQLite takes POSIX locks.
-				err = f.Close()
-			}
-			if err == nil {
-				err = h.swapIdleDatabase(stage)
-			}
-			h.flushMu.Unlock()
-			h.readMu.Unlock()
-			return err
-		}
 		batch := pending
 		pending = nil
 		h.flushMu.Unlock()
-		h.readMu.Unlock()
 		for _, delta := range batch {
 			if delta.upsert != nil {
 				if _, err := dst.ExecContext(ctx, idleUpsert, delta.upsert); err != nil {
@@ -185,11 +153,59 @@ func (h *idleHistory) rebuildStorage(ctx context.Context, pageBytes uint64, prob
 				}
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		// Drain readers that could pin an older WAL snapshot, then release
+		// the gate before doing checkpoint I/O. A new reader sees the current
+		// WAL unless a subsequent commit invalidates this publication attempt.
+		h.readMu.Lock()
+		h.readMu.Unlock()
+		checkpointed, err := checkpointIdleRebuild(ctx, h.db)
+		if err != nil {
+			return err
+		}
+
+		h.readMu.Lock()
+		h.flushMu.Lock()
+		if len(pending) != 0 {
+			// A commit may have added WAL frames after the checkpoint.
+			h.flushMu.Unlock()
+			h.readMu.Unlock()
+			continue
+		}
+		defer h.readMu.Unlock()
+		defer h.flushMu.Unlock()
+		if !checkpointed {
+			return errors.New("idle history WAL still pinned after draining readers")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := dst.Close(); err != nil {
+			return err
+		}
+		// Close every descriptor for the stage before reopening it at the
+		// canonical path, where SQLite takes POSIX locks.
+		if err := f.Close(); err != nil {
+			return err
+		}
+		return h.swapIdleDatabase(stage)
 	}
 }
 
-// Both idle locks are held. Closing the old database removes its sidecars
-// before rename. Reopen the canonical filename even if publication fails.
+func checkpointIdleRebuild(ctx context.Context, db *sql.DB) (bool, error) {
+	var busy, frames, checkpointed int
+	err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &checkpointed)
+	return busy == 0 && frames >= 0 && frames == checkpointed, err
+}
+
+// Both idle locks are held and all committed WAL frames are checkpointed.
+// Closing removes the old sidecars before rename. Reopen the canonical
+// filename even if publication fails.
 func (h *idleHistory) swapIdleDatabase(stage string) error {
 	err := h.db.Close()
 	if err == nil {

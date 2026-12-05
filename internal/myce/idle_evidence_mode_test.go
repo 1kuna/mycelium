@@ -209,6 +209,30 @@ DELETE FROM host_idle_intervals WHERE end=99 AND (host='expired' OR start>2048)`
 		t.Fatalf("crash changed the authoritative database: mode=%d, rows=%d", mode, count)
 	}
 
+	if complete, err := checkpointIdleRebuild(context.Background(), h.db); err != nil || !complete {
+		t.Fatalf("clean WAL reported checkpointed=%t, err=%v", complete, err)
+	}
+
+	// Pin a read snapshot across a write. PASSIVE may report success
+	// while committed frames still need to be checkpointed.
+	h.readMu.RLock()
+	reader, err := h.db.Begin()
+	if err != nil {
+		h.readMu.RUnlock()
+		t.Fatal(err)
+	}
+	releaseReader := func() {
+		if reader != nil {
+			_ = reader.Rollback()
+			reader = nil
+			h.readMu.RUnlock()
+		}
+	}
+	defer releaseReader()
+	if err := reader.QueryRow("SELECT count(*) FROM host_idle_intervals").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+
 	// The initial copy has pinned its snapshot. Extend an existing BLOB key,
 	// insert a new interval, and prune the bulk of the source before resuming.
 	h.flushMu.Lock()
@@ -221,7 +245,11 @@ DELETE FROM host_idle_intervals WHERE end=99 AND (host='expired' OR start>2048)`
 		t.Fatal(err)
 	}
 	read(h.db, retained, &want)
+	if complete, err := checkpointIdleRebuild(context.Background(), h.db); err != nil || complete {
+		t.Fatalf("pinned WAL reported checkpointed=%t, err=%v", complete, err)
+	}
 	close(resume)
+	releaseReader()
 	<-h.rebuildDone
 	check(h.db, bytesBefore)
 	after, err := os.Stat(idlePath)
