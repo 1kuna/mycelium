@@ -115,8 +115,8 @@ func (c *workerCompilerCache) trimCutoff(key string) (time.Time, error) {
 	return compilerTrimCutoff(c.cache.Root, key, c.cache.Clock.Now(), lock == nil)
 }
 
-// compilerCacheGrace keeps what the latest builds just wrote, as the gate's own
-// cache trim does. goCacheUseRefresh is Go's mtimeInterval: a cache lookup
+// compilerCacheGrace keeps what the latest builds just wrote.
+// goCacheUseRefresh is Go's mtimeInterval: a cache lookup
 // refreshes an entry's mtime only when it is older than an hour.
 const (
 	compilerCacheGrace = 10 * time.Minute

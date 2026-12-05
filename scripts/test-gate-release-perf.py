@@ -3,7 +3,9 @@
 
 import importlib.util
 import io
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -28,6 +30,25 @@ def report(load, checkins=(5, 7, 10), jobs=None, offer_round=None):
 
 
 class ReplayGate(unittest.TestCase):
+    def test_gate_release_resolves_inputs_from_caller(self):
+        script = Path(__file__).resolve().with_name("gate.sh")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inputs = {"relative.db": b"SQLite format 3\0", "workers.json": b"[]"}
+            for name, content in inputs.items():
+                path = root / name
+                path.write_bytes(content)
+                path.chmod(0o600)
+            (root / "files").mkdir(mode=0o700)
+            result = subprocess.run(
+                ["bash", str(script), "release", "--state", "relative.db", "--workers", "workers.json",
+                 "--files", "files", "--at", "2026-01-01T00:00:00Z", "--baseline", "invalid"],
+                cwd=root, env=dict(os.environ, GOCACHE=str(root / "go-build")),
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("Replay FAIL: supply the full commit SHA", result.stderr)
+
     def test_catalog_probe_follows_queue_source(self):
         with tempfile.TemporaryDirectory() as d:
             package = Path(d)
