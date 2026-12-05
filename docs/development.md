@@ -27,10 +27,11 @@ Quick requires full for root module edits or when it finds no related tests.
 Regenerate the scenario coverage list with
 `python3 scripts/gate-related.py --scenario-functions` after adding scenarios.
 
-The deadcode check loads Darwin and Linux builds and reports a declaration
-when it is unreachable in every build that includes it. Test callers count
-for reachability so shared fixtures remain usable. Native Darwin gates
-include cgo. Other hosts load the portable Darwin build.
+The deadcode check loads Darwin and Linux builds and reports functions in
+ordinary Go source files that are unreachable in every build that includes
+them. Test callers count for reachability, including calls into fixture
+packages. Native Darwin gates include cgo. Other hosts load the portable
+Darwin build.
 
 **Full** runs every Go package under the race detector, the Python client
 suite and the adjacent-release check, in up to four parallel groups within one

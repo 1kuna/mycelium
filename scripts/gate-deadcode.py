@@ -7,9 +7,6 @@ import subprocess
 import sys
 
 
-TEST_SUPPORT = {"mycelium/internal/" + name for name in ("scenario", "testenv", "testguard")}
-
-
 def scan(tool, target):
     # Native Darwin includes libproc and the system service hooks. Linux
     # hosts can load the portable Darwin variant without a macOS SDK.
@@ -24,14 +21,12 @@ def scan(tool, target):
     compiled = cgo_files | {Path(file).resolve() for file in files.splitlines()
                             if file and not file.startswith("cgo ")}
 
-    # Test executables make shared fixtures reachable. Test declarations
-    # and packages that exist for test support are outside this check.
+    # Test executables make shared fixtures reachable. Only declarations
+    # from the build's non-test source files are reported.
     packages = json.loads(subprocess.check_output(
         [tool, "-test", "-generated", "-json", "./..."], env=env, text=True))
     dead = set()
     for package in packages or []:
-        if package["Path"] in TEST_SUPPORT:
-            continue
         for func in package["Funcs"]:
             position = func["Position"]
             path = Path(position["File"]).resolve()
