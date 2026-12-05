@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,34 +46,64 @@ func TestQueueStateDirectoryUpgrade(t *testing.T) {
 }
 
 func TestQueueStateDirectoryResolvedDatabase(t *testing.T) {
-	configured, target := t.TempDir(), t.TempDir()
-	path, db := filepath.Join(configured, "queue.db"), filepath.Join(target, "actual.db")
-	if err := PrepareStateRoots(configured); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(db, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(target, 0775); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(db, path); err != nil {
-		t.Fatal(err)
-	}
-	q, err := Open(path, t.TempDir(), RealClock{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer q.Close()
-	info, err := os.Stat(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0700 {
-		t.Fatalf("resolved directory mode = %04o, want 0700", info.Mode().Perm())
-	}
-	if _, err := os.Stat(db + "-wal"); err != nil {
-		t.Fatalf("WAL beside resolved database: %v", err)
+	for _, test := range []struct {
+		name            string
+		existing, chain bool
+		mode            os.FileMode
+	}{
+		{name: "existing", existing: true, mode: 0775},
+		{name: "new_private", mode: 0700},
+		{name: "new_relative_chain", chain: true, mode: 0775},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			configured, target := filepath.Join(root, "configured"), filepath.Join(root, "target")
+			path, db := filepath.Join(configured, "queue.db"), filepath.Join(target, "actual.db")
+			if err := PrepareStateRoots(configured); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(target, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if test.existing {
+				if err := os.WriteFile(db, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(target, test.mode); err != nil {
+				t.Fatal(err)
+			}
+			destination := db
+			if test.chain {
+				if err := os.Symlink("target", filepath.Join(root, "alias")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../alias/actual.db", filepath.Join(configured, "next.db")); err != nil {
+					t.Fatal(err)
+				}
+				destination = "next.db"
+			}
+			if err := os.Symlink(destination, path); err != nil {
+				t.Fatal(err)
+			}
+			q, err := Open(path, t.TempDir(), RealClock{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer q.Close()
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0700 {
+				t.Fatalf("resolved directory mode = %04o, want 0700", info.Mode().Perm())
+			}
+			for _, file := range []string{db, db + "-wal"} {
+				if _, err := os.Stat(file); err != nil {
+					t.Fatalf("%s beside resolved database: %v", filepath.Base(file), err)
+				}
+			}
+		})
 	}
 }
 
@@ -80,16 +111,39 @@ func TestQueueStateDirectoryACL(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("Darwin ACL fixture")
 	}
-	dir := t.TempDir()
-	if output, err := exec.Command("/bin/chmod", "+a", "everyone allow list,search", dir).CombinedOutput(); err != nil {
-		t.Fatalf("set fixture ACL: %v\n%s", err, output)
-	}
-	q, err := Open(filepath.Join(dir, "queue.db"), t.TempDir(), RealClock{})
-	if err == nil {
-		q.Close()
-		t.Fatal("queue started with an exposed directory ACL")
-	}
-	if !strings.Contains(err.Error(), "ACL") {
-		t.Fatalf("expected an ACL finding, got %v", err)
+	for _, symlink := range []bool{false, true} {
+		name := "configured_parent"
+		if symlink {
+			name = "resolved_parent"
+		}
+		t.Run(name, func(t *testing.T) {
+			target := t.TempDir()
+			db := filepath.Join(target, "actual.db")
+			path := db
+			if symlink {
+				configured := t.TempDir()
+				if err := PrepareStateRoots(configured); err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(configured, "queue.db")
+				if err := os.Symlink(db, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if output, err := exec.Command("/bin/chmod", "+a", "everyone allow list,search", target).CombinedOutput(); err != nil {
+				t.Fatalf("set fixture ACL: %v\n%s", err, output)
+			}
+			q, err := Open(path, t.TempDir(), RealClock{})
+			if err == nil {
+				q.Close()
+				t.Fatal("queue started with an exposed directory ACL")
+			}
+			if !strings.Contains(err.Error(), "ACL") {
+				t.Fatalf("expected an ACL finding, got %v", err)
+			}
+			if _, err := os.Lstat(db); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("database created before checking the ACL: %v", err)
+			}
+		})
 	}
 }

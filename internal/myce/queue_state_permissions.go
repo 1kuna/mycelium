@@ -33,18 +33,14 @@ func privateQueueDirectories(database string) error {
 	if err := privateQueueDirectory(parent); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(database); err == nil {
-		resolved, err := filepath.EvalSymlinks(database)
-		if err != nil {
-			return fmt.Errorf("resolve queue database %s: %w", database, err)
+	resolved, err := resolveQueueDatabase(database)
+	if err != nil {
+		return fmt.Errorf("resolve queue database %s: %w", database, err)
+	}
+	if dir := filepath.Dir(resolved); dir != parent {
+		if err := privateQueueDirectory(dir); err != nil {
+			return err
 		}
-		if dir := filepath.Dir(resolved); dir != parent {
-			if err := privateQueueDirectory(dir); err != nil {
-				return err
-			}
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
 	for _, dir := range []string{database + ".uploads", database + ".files", database + ".joining"} {
 		if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
@@ -57,6 +53,44 @@ func privateQueueDirectories(database string) error {
 		}
 	}
 	return nil
+}
+
+// Resolve each symlink's parent before inspecting its final component. The
+// database file can be absent on first start, but its parent must exist.
+func resolveQueueDatabase(path string) (string, error) {
+	for range 255 { // Match filepath.EvalSymlinks' limit for symlink chains.
+		dir, name := filepath.Split(path)
+		if name == "" {
+			return "", errors.New("expected a database filename")
+		}
+		if dir == "" {
+			dir = "."
+		}
+		parent, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(parent, name)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return path, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+		path, err = os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(path) {
+			// Preserve ".." following a directory symlink for the next walk.
+			path = parent + string(filepath.Separator) + path
+		}
+	}
+	return "", errors.New("too many database symlinks")
 }
 
 func privateQueueDirectory(path string) error {
