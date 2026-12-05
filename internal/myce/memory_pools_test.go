@@ -50,15 +50,16 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 				s = gpuSpec(tc.head)
 			}
 			s.Needs.MinHostMemoryGB = tc.head
-			if tc.accelerator && !tc.sameCard {
-				s.Needs.MinDeviceMemoryGB = s.Needs.MemoryGB
-			}
 			head := submit(t, q, s)
 			if got := assignedJob(machineCheck(t, q, m, first)); got != nil {
 				t.Fatal("head bypassed its current blocker", got.ID)
 			}
 			clock.Advance(time.Second)
-			small := submit(t, q, cpuSpec(1, tc.cpu))
+			smallSpec := cpuSpec(1, tc.cpu)
+			if tc.sameCard {
+				smallSpec.Project = s.Project
+			}
+			small := submit(t, q, smallSpec)
 			admitted := assignedJob(machineCheck(t, q, m, first))
 			if tc.issue == "1717" {
 				if admitted != nil {
@@ -74,7 +75,9 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 				t.Fatalf("surplus did not admit the expected small job: %+v", admitted)
 			}
 			if tc.sameCard {
-				large := submit(t, q, cpuSpec(1, 7))
+				largeSpec := cpuSpec(1, 7)
+				largeSpec.Needs.MinHostMemoryGB, largeSpec.Project = 7, s.Project
+				large := submit(t, q, largeSpec)
 				if got := assignedJob(machineCheck(t, q, m, first, admitted)); got != nil && got.ID == large.ID {
 					t.Fatal("backfill exceeded the head's surplus")
 				}
@@ -107,6 +110,8 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 	pooled.Release = &RunningRelease{Version: "candidate"}
 	pooled.MemoryContainment = &MemoryContainment{State: "available"}
 	s := cpuSpec(1, 4)
+	s.Needs.MinHostMemoryGB = 4
+	s.RequirementReasons = map[string]string{"host": "data_residency: this fixture checks two worker versions"}
 	s.AllowedMachines = []string{legacy.ID}
 	old := submit(t, q, s)
 	a := assignedJob(machineCheck(t, q, legacy))

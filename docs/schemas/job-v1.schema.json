@@ -2961,6 +2961,9 @@
         "attempt": {
           "type": "string"
         },
+        "backend": {
+          "type": "string"
+        },
         "cpu_cores": {
           "type": "integer"
         },
@@ -2992,6 +2995,9 @@
           "$ref": "#/$defs/PriorityPreemption"
         },
         "session": {
+          "type": "string"
+        },
+        "setup_device": {
           "type": "string"
         },
         "spec": {
@@ -3725,10 +3731,6 @@
           "$ref": "#/$defs/PlacementIntent",
           "x-contract": "diagnostic"
         },
-        "placement_notice": {
-          "$ref": "#/$defs/PlacementNotice",
-          "x-contract": "diagnostic"
-        },
         "preemption_count": {
           "type": "integer",
           "x-contract": "diagnostic"
@@ -4010,10 +4012,6 @@
         },
         "yield_pause": {
           "$ref": "#/$defs/YieldPause",
-          "x-contract": "diagnostic"
-        },
-        "yield_plan": {
-          "$ref": "#/$defs/ScarceYieldProjection",
           "x-contract": "diagnostic"
         }
       },
@@ -5500,41 +5498,6 @@
       ],
       "type": "object"
     },
-    "PlacementNotice": {
-      "properties": {
-        "fix": {
-          "type": "string"
-        },
-        "idle_hosts": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "requeue": {
-          "type": "string"
-        },
-        "settings": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "settings",
-        "idle_hosts",
-        "fix",
-        "requeue"
-      ],
-      "type": "object"
-    },
     "Platform": {
       "properties": {
         "any": {
@@ -6259,38 +6222,6 @@
         "generation",
         "authorized",
         "final_received"
-      ],
-      "type": "object"
-    },
-    "ScarceYieldProjection": {
-      "properties": {
-        "host": {
-          "type": "string"
-        },
-        "reason": {
-          "type": "string"
-        },
-        "requirements": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "victims": {
-          "items": {
-            "$ref": "#/$defs/ScarceHostYield"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "reason"
       ],
       "type": "object"
     },

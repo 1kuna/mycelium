@@ -1,9 +1,6 @@
 package myce
 
-import (
-	"slices"
-	"time"
-)
+import "time"
 
 func (q *Queue) fits(j *Job, m *Machine, memory float64) bool {
 	for _, candidate := range extensionJobs(j, m, true) {
@@ -53,7 +50,6 @@ func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targ
 		report.check(jobTargetMatches(j, m), "target") &&
 		report.check(nativeNetworkFits(j, m), "native network isolation") &&
 		report.check(j.MemoryEnvelope == nil || j.MemoryEnvelope.Refusal == "", "memory envelope") &&
-		report.check(!pooledMemory(j) || !memoryPools(j).capacityWait(), "memory_capacity") &&
 		report.check(!m.Recovering, "recovering") &&
 		report.check(deviceAllowed(j, m), "device") &&
 		report.check(j.Spec.Needs.cpuOnly() || m.GPU != "cpu" || j.Spec.cpuFallback(), "platform") &&
@@ -79,30 +75,4 @@ func groupFits(j *Job, m *Machine) bool {
 	return len(m.groupMembers) == 0 || !j.Spec.Needs.cpuOnly() && j.Spec.Needs.MemoryGB > m.groupFloorGB && j.Spec.ExtensionCheck == nil
 }
 
-func affinity(j *Job, m *Machine) int {
-	n := 0
-	if j.Spec.Environment.Key() != "" && environmentReady(j, m) {
-		n++
-	}
-	if len(j.Spec.SharedInputs) > 0 {
-		ready := true
-		for _, input := range j.Spec.SharedInputs {
-			ready = ready && slices.Contains(m.CachedSharedInputs, input.key())
-		}
-		if ready {
-			n++
-		}
-	}
-	// Tie-break only: prefer work whose declared snapshots this host holds.
-	if len(j.Spec.ModelSnapshots) > 0 {
-		held := true
-		for _, s := range j.Spec.ModelSnapshots {
-			held = held && slices.Contains(m.ModelSnapshots, snapshotIdentity(s))
-		}
-		if held {
-			n++
-		}
-	}
-	return n
-}
 func expired(t *time.Time, now time.Time) bool { return t != nil && !now.Before(*t) }

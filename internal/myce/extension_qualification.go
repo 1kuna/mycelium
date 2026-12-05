@@ -710,14 +710,7 @@ func (q *Queue) qualificationDeadEnd(j *Job, e Extension, m, owner *Machine) (st
 	if m.CapabilityProfile.LogicalCPUs > 0 && m.CapabilityProfile.SystemMemoryBytes > 0 && inventoryWaitingReason(m) == "" && m.MemoryError == "" {
 		capacity := q.qualificationCapacity(m)
 		probe := nativeQualificationProbe(j)
-		capable := false
-		for _, candidate := range q.memoryCandidates(&probe, &capacity) {
-			if cpuFits(candidate, &capacity) && hostFits(&capacity, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && candidate.Spec.Needs.MemoryGB <= capacity.TotalMemoryGB {
-				capable = true
-				break
-			}
-		}
-		if !capable {
+		if _, wait := q.qualificationPlacement(&probe, &capacity); wait.Kind != "" {
 			return "dead end: no known host can fit the native check's resource requirements; action: reduce its resource requirements or provide a capable host and resubmit", nil
 		}
 	}
