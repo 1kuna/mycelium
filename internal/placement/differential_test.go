@@ -55,12 +55,11 @@ var (
 // regression (#2674, Sol's MY-71 reviews).
 var fastSeeds = []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
 	65, 96, 352, 541, 714, 776, 1138, 1549, 1693, 2499, 4101, 4537, 6002, 8550, 8695, 8755, 9355, 9538, 9778, 10360,
-	10932, 11122, 11371, 11629, 13278}
+	10932, 11122, 11371, 11629, 13278, 14383, 14783}
 
 // longSeeds are regressions whose defect showed only in the generator's long
-// phase; the quick gate replays them with it. Only those that replay in
-// about a second are kept; the sweep covers the rest.
-var longSeeds = []int64{69, 305, 349, 758, 1076, 1329, 1464, 8508, 9011, 11825}
+// phase; the quick gate replays these cases with it.
+var longSeeds = []int64{69, 305, 349, 758, 1076, 1329, 1464, 8508, 9011, 9107, 11825}
 
 // openReference opens the current queue the way its own scenario test does,
 // and reads its worker freshness classification for the harness.
