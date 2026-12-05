@@ -324,7 +324,7 @@ func (q *Queue) machineCapacityReason(m *Machine) string {
 	count := 0
 	seen := map[string]bool{}
 	for _, j := range q.liveJobs() {
-		if (j.State == "running" || j.State == "stopping") && q.s.Machines[j.Machine] != nil && hostID(q.s.Machines[j.Machine]) == host {
+		if batchReservesCapacity(j) && q.executionHost(j.Machine) == host {
 			count++
 			seen[releaseKey(HostRelease{Job: j.ID, Machine: j.Machine, Session: j.Session, Attempt: j.Attempt})] = true
 		}
