@@ -112,7 +112,9 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	}
 
 	if err := q.update(func() error {
-		if !q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: maintenanceStopCause, why: "fixture stop during NAS migration"}) {
+		j := q.touchJob(run.ID)
+		j.CheckpointConversionFailure = nil // Complete can arrive before the next report.
+		if !q.moveAttempt(j, moveOrder{cause: maintenanceStopCause, why: "fixture stop during NAS migration"}) {
 			return errors.New("could not stop the migrating attempt")
 		}
 		return nil
@@ -121,8 +123,12 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	}
 	release := result(run, false)
 	release.ReleaseOnly, release.PublicationPending, release.Interrupted = true, true, true
-	if err := q.Complete(release); err != nil {
+	release.fileTransfer = supervisor.state.FileTransfer
+	if err := w.Client.Call(ctx, "POST", "/api/workers/complete", release, nil); err != nil {
 		t.Fatal(err)
+	}
+	if failure := job(t, q, run.ID).CheckpointConversionFailure; failure == nil || failure.Phase != "publish" {
+		t.Fatalf("release lost conversion failure: %+v", failure)
 	}
 	for elapsed := time.Second; elapsed <= StopGrace+time.Second; elapsed += time.Second {
 		clock.Advance(time.Second)

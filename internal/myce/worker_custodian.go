@@ -540,7 +540,8 @@ func (g *attemptCustodian) snapshot() custodianSnapshot {
 }
 
 func (g *attemptCustodian) updateStore(s *workerStore) {
-	v := g.snapshot().State
+	snapshot := g.snapshot()
+	v := snapshot.State
 	// The parent exclusively owns upload offsets and publication custody.
 	s.state.Job, s.state.Identity, s.state.Log = v.Job, v.Identity, v.Log
 	s.state.PID, s.state.Birth, s.state.Cgroup, s.state.Groups = v.PID, v.Birth, v.Cgroup, v.Groups
@@ -550,7 +551,7 @@ func (g *attemptCustodian) updateStore(s *workerStore) {
 	s.state.Preparation, s.state.CustodyID = v.Preparation, v.CustodyID
 	s.state.Accelerator, s.state.StopGrace = v.Accelerator, v.StopGrace
 	s.state.LaunchOutcome = v.LaunchOutcome
-	if v.FileTransfer.Conversion != nil {
+	if !snapshot.Started && v.FileTransfer.Conversion != nil {
 		s.state.FileTransfer.Conversion = v.FileTransfer.Conversion
 	}
 }
