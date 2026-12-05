@@ -48,8 +48,9 @@ func TestClientHistoryStreaming(t *testing.T) {
 
 func TestClientStatusAdviceStreamsWithoutChangingSpec(t *testing.T) {
 	const head = `{"jobs":[`
-	const rest = `{"hold":{"next":"run myce exclude remove host=example"},"spec":{"env":{"next":"run myce exclude remove host=example"}},"revision":9007199254740993}]}`
-	const want = head + `{"hold":{"next":"use the owner API to remove exclusion host=example"},"spec":{"env":{"next":"run myce exclude remove host=example"}},"revision":9007199254740993}]}`
+	const evidence = `,"spec":{"env":{"next":"run myce exclude remove host=example"}},"revision":9007199254740993}],`
+	const rest = `{"hold":{"next":"run myce exclude remove host=example"}` + evidence + `"summary":{"operator_findings":["run myce resolve to check compatibility"]}}`
+	const want = head + `{"hold":{"next":"use the owner API to remove exclusion host=example"}` + evidence + `"summary":{"operator_findings":["run myce spec check --resolve FILE to check compatibility"]}}`
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	out := &historySignalWriter{first: make(chan struct{})}
@@ -90,6 +91,7 @@ func TestClientRetryReadPolicy(t *testing.T) {
 		status, calls      int
 	}{
 		{"get", http.MethodGet, "/api/status", 500, 2},
+		{"connection lost", http.MethodGet, "/api/status", 0, 2},
 		{"head", http.MethodHead, "/api/ping", 502, 2},
 		{"query post", http.MethodPost, "/api/resolve", 504, 2},
 		{"write", http.MethodPost, "/api/jobs", 500, 1},
@@ -100,6 +102,15 @@ func TestClientRetryReadPolicy(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				if calls.Add(1) == 1 {
+					if tc.status == 0 {
+						conn, _, err := http.NewResponseController(w).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						_ = conn.Close()
+						return
+					}
 					w.WriteHeader(tc.status)
 					fmt.Fprint(w, `{"code":"internal","error":"fixture"}`)
 					return

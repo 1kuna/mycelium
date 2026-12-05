@@ -111,7 +111,7 @@ func (w StatusJSONWriter) writeJSON(src io.Reader) error {
 
 func statusAdviceField(key string) bool {
 	switch key {
-	case "next", "next_step", "action", "reason", "operator", "fleet_upgrade", "findings":
+	case "next", "next_step", "action", "reason", "operator_findings", "fleet_upgrade", "findings":
 		return true
 	default:
 		return false

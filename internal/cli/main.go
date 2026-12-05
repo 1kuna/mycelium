@@ -19,11 +19,18 @@ import (
 
 func Main() {
 	if err := run(os.Args[1:], runtimeProbe(os.Args[1:]), myce.MDNSDiscovery{}, true); err != nil && !errors.Is(err, flag.ErrHelp) {
+		message := err.Error()
+		if len(os.Args) > 1 {
+			switch os.Args[1] {
+			case "status", "wait", "run", "result", "host":
+				message = myce.StatusAdvice(message)
+			}
+		}
 		var resultErr *myce.ResultError
 		if errors.As(err, &resultErr) || len(os.Args) > 1 && (os.Args[1] == "_native-exec" || os.Args[1] == "_inspect-custodian-handles") {
-			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, message)
 		} else {
-			log.Print(err)
+			log.Print(message)
 		}
 		os.Exit(ExitStatus(err))
 	}

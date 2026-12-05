@@ -62,7 +62,7 @@ func (a CLI) followRunJob(ctx context.Context, c myce.Client, receipt *myce.Job,
 		return err
 	}
 	if job.State != "succeeded" {
-		return failure(job.CommandExitCode(), job.ID+" "+myce.StatusAdvice(myce.JobStatusLine(job)))
+		return failure(job.CommandExitCode(), job.ID+" "+myce.JobStatusLine(job))
 	}
 	if outDir == "" {
 		return nil

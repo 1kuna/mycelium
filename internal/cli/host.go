@@ -143,5 +143,5 @@ func hostStatusError(status myce.HostMaintenanceStatus) error {
 	if status.State != "degraded" {
 		return errors.New("host health incomplete: missing, stale or inconsistent worker evidence")
 	}
-	return failure(3, "host degraded: "+myce.StatusAdvice(strings.Join(status.DegradedReasons(), "; ")))
+	return failure(3, "host degraded: "+strings.Join(status.DegradedReasons(), "; "))
 }

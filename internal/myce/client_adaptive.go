@@ -527,7 +527,8 @@ func RetryStatusRead(err error) bool {
 		return api.Code != "job_reply_invalid" && (api.Status >= 500 && api.Status < 600 || api.Status == 408 || api.Status == 429)
 	}
 	var transport *url.Error
-	return !errors.Is(err, http.ErrSchemeMismatch) && (errors.As(err, &transport) || retryTransport(err))
+	var stalled *QueueStalledError
+	return !errors.Is(err, http.ErrSchemeMismatch) && (errors.As(err, &transport) || errors.As(err, &stalled) || retryTransport(err))
 }
 
 func retryTransport(err error) bool {
