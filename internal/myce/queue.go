@@ -167,6 +167,7 @@ type Queue struct {
 	// Qualification removes occupancy, but retains diagnostic history/inventory.
 	// Only detached observation views set this page selection.
 	observationSelection *statusSelection
+	statusReadRoot       *readNode       // Detached views consult hold metadata without loading retained evidence.
 	statusResume         map[string]bool // Failed-job resume eligibility from the unredacted observation.
 	deliveryMu           sync.Mutex
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.

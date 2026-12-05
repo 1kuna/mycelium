@@ -251,8 +251,8 @@ resize.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
   covers exclusions, queue policy, and publisher-side release signing. A
-  `fleet close` receipt names any remaining host maintenance owner, including
-  an operator whose pending memory rebase retains the drain.
+  `fleet close` receipt and `myce status` name the remaining drain owner and
+  any pending operator memory rebase on the recovered host.
 - [Completion wakes](t3-binding.md) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 

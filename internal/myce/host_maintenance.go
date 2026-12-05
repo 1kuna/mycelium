@@ -11,6 +11,7 @@ import (
 )
 
 const maintenanceStopCause = "planned_host_maintenance"
+const memoryRebaseDrainReason = "memory rebase"
 
 // Queue-owned policy, keyed by physical host identity, never by worker session.
 // A nil budget is possible before the first worker report; zero is uncapped.
@@ -110,12 +111,29 @@ func (q *Queue) releaseHostDrain(host, owner string, updatedAt time.Time) error 
 	policy.Mode, policy.DrainOwner, policy.Reason = "enabled", "", ""
 	policy.ExpectedReturn, policy.StopAt = time.Time{}, nil
 	if history := q.s.ExternalMemory[host]; history != nil && history.Rebase != nil {
-		policy.Mode, policy.Reason = "drained", "memory rebase"
+		policy.Mode, policy.Reason = "drained", memoryRebaseDrainReason
 	}
 	policy.UpdatedAt = q.clock.Now()
 	q.s.HostMaintenance[host] = policy
 	q.invalidateDependentSnapshots()
 	return nil
+}
+
+// The operator's rebase can coexist with another owner's maintenance.
+func (q *Queue) additionalMemoryRebaseHold(host string, policy HostMaintenance) string {
+	if policy.DrainOwner == "" && policy.Reason == memoryRebaseDrainReason {
+		return ""
+	}
+	history := q.s.ExternalMemory[host]
+	pending := history != nil && history.Rebase != nil
+	if q.statusReadRoot != nil {
+		record := readGet(q.statusReadRoot, "external_memory/"+host)
+		pending = record != nil && record.rebasePending
+	}
+	if pending {
+		return "operator: memory rebase pending"
+	}
+	return ""
 }
 
 // Used by detached status projections. DrainOwner is an operation receipt,
@@ -161,6 +179,10 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	}
 	if reason != "" {
 		h.Reason += ": " + reason
+	}
+	if rebase := q.additionalMemoryRebaseHold(host, policy); rebase != "" {
+		h.Reason += ", plus " + rebase
+		h.Clears += " and the operator resumes the host after the rebase"
 	}
 	if !policy.ExpectedReturn.IsZero() {
 		h.Reason += "; expected return " + policy.ExpectedReturn.Format(time.RFC3339Nano)

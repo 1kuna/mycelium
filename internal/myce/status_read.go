@@ -151,9 +151,13 @@ type statusCache struct {
 
 // Called only after a successful durable transaction, before discarding its
 // undo records. Do not take the cache mutex here: refreshes acquire q.mu.
-// Ordinary check-ins keep the cache useful. Settled jobs and retired workers
-// invalidate even an in-flight refresh so status agrees with their receipts.
-func (q *Queue) invalidateTerminalStatus() {
+// Ordinary check-ins keep the cache useful. Settled jobs, retired workers and
+// closed upgrades invalidate even an in-flight refresh to match their receipts.
+func (q *Queue) invalidateTerminalStatus(before *fleetUpgrade) {
+	if u := q.s.FleetUpgrade; u != nil && u.State == "closed" && (before == nil || before.Operation != u.Operation || before.State != u.State) {
+		q.statusCache.terminalRevision.Add(1)
+		return
+	}
 	for id, old := range q.records.machines {
 		if old != nil && q.s.Machines[id] == nil {
 			q.statusCache.terminalRevision.Add(1)
@@ -375,7 +379,7 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable,
 		evidenceRetention: q.evidenceRetention, simulation: q.simulation, lossTimeouts: q.lossTimeouts,
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
-		networkQuiet:                    q.networkQuiet, root: q.root}
+		networkQuiet:                    q.networkQuiet, root: q.root, statusReadRoot: q.statusReadRoot}
 	q.freezeContactView(v)
 
 	s := q.s

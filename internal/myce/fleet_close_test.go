@@ -21,7 +21,7 @@ import (
 )
 
 func TestFleetCloseRestoresAdmission(t *testing.T) {
-	for _, custody := range []string{"adopted", "released", "operator drain", "owned drain", "pending rebase"} {
+	for _, custody := range []string{"adopted", "released", "operator drain", "owned drain", "pending rebase", "excluded with pending rebase"} {
 		t.Run(custody, func(t *testing.T) {
 			q, c, workers := fleetFixture(t, "queue", "worker", "other")
 			m, other := workers[0], workers[1]
@@ -31,7 +31,7 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 			}
 			otherPolicy := q.s.HostMaintenance[other.HostID]
 			var run *Job
-			if custody == "adopted" || custody == "released" {
+			if custody == "adopted" || custody == "released" || custody == "excluded with pending rebase" {
 				run = fleetRun(t, q, m, spec("experiment"))
 				q.s.Machines[m.ID].Fleet.Adoption = &WorkerAdoptionProof{Protocol: custodianProtocol, Attempts: []Execution{runExecution(run)}}
 			}
@@ -139,14 +139,37 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 				worker = &fleetCloseWorker{Host: m.HostID, Machine: m.ID, PID: m.Fleet.PID, Slot: *m.Fleet.InstalledSlot}
 			}
 			var rebase *hostMemoryRebase
+			var exclusion ComponentExclusion
+			readCompact := func() string {
+				t.Helper()
+				var status CompactStatus
+				if err := client.Call(context.Background(), "GET", "/api/status", nil, &status); err != nil {
+					t.Fatal(err)
+				}
+				return strings.Join(status.FleetUpgrade, "\n")
+			}
+			if custody == "excluded with pending rebase" {
+				zero := uint64(0)
+				if exclusion, err = q.ChangeComponentExclusion(ComponentExclusionRequest{Action: "add", Selector: "host=" + m.HostID, IfRevision: &zero, SetBy: "operator"}); err != nil {
+					t.Fatal(err)
+				}
+				policy = q.s.HostMaintenance[m.HostID]
+			}
 			if custody == "pending rebase" {
 				if !h.Owned || policy.Mode != "drained" || policy.DrainOwner != upgrade.Operation {
 					t.Fatalf("expected the stopped upgrade to own the drain: %+v", policy)
 				}
+			}
+			if custody == "pending rebase" || exclusion.Active {
 				if _, err := q.ChangeHostMaintenance(m.HostID, HostMaintenanceRequest{Action: "rebase-memory"}); err != nil {
 					t.Fatal(err)
 				}
 				rebase = q.s.ExternalMemory[m.HostID].Rebase
+			}
+			if exclusion.Active {
+				if got := readCompact(); !strings.Contains(got, "state=stopped") || !strings.Contains(got, "rerun myce fleet upgrade") {
+					t.Fatalf("expected to warm the status cache with stopped guidance: %s", got)
+				}
 			}
 			var closed FleetUpgradeStatus
 			if err := closeOperation(upgrade.Operation, incumbent, &closed); err != nil {
@@ -178,7 +201,38 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 				}
 				if status.Host == m.HostID && ((custody == "operator drain" && !strings.Contains(status.Wait, "operator")) ||
 					(rebase != nil && !strings.Contains(status.Wait, "operator: memory rebase"))) {
-					t.Fatalf("close did not name the remaining drain owner: %+v", status)
+					t.Errorf("close did not name the remaining drain owner: %+v", status)
+				}
+			}
+			if exclusion.Active {
+				if got := readCompact(); !strings.Contains(got, "state=closed") || strings.Contains(got, "rerun myce fleet upgrade") ||
+					!strings.Contains(got, "exclusion:"+exclusion.Selector) || !strings.Contains(got, "operator: memory rebase") {
+					t.Errorf("warmed fleet status must immediately report closure and both holds: %s", got)
+				}
+				c.Advance(time.Second)
+				var snapshot Snapshot
+				if err := client.Call(context.Background(), "GET", "/api/status?view=snapshot", nil, &snapshot); err != nil {
+					t.Fatal(err)
+				}
+				if snapshot.FleetUpgrade == nil || !slices.ContainsFunc(snapshot.FleetUpgrade.Hosts, func(h FleetHostStatus) bool {
+					return h.Host == m.HostID && strings.Contains(h.Wait, "exclusion:"+exclusion.Selector) && strings.Contains(h.Wait, "operator: memory rebase")
+				}) {
+					t.Errorf("fresh snapshot must report both holds: %+v", snapshot.FleetUpgrade)
+				}
+				if !slices.ContainsFunc(snapshot.Holds, func(h Hold) bool {
+					return h.Scope == m.HostID && strings.Contains(h.Reason, "component exclusion "+exclusion.Selector) &&
+						strings.Contains(h.Reason, "operator: memory rebase") && strings.Contains(h.Clears, "after the rebase")
+				}) {
+					t.Errorf("snapshot maintenance hold must report both causes: %+v", snapshot.Holds)
+				}
+				if got := q.s.HostMaintenance[m.HostID]; !reflect.DeepEqual(got, policy) {
+					t.Fatalf("close changed the exclusion's drain: %+v", got)
+				}
+				if _, err := q.ChangeComponentExclusion(ComponentExclusionRequest{Action: "remove", Selector: exclusion.Selector, IfRevision: &exclusion.Revision, SetBy: "operator"}); err != nil {
+					t.Fatal(err)
+				}
+				if got := q.s.HostMaintenance[m.HostID]; got.Mode != "drained" || got.DrainOwner != "" || got.Reason != "memory rebase" || q.s.ExternalMemory[m.HostID].Rebase == nil {
+					t.Fatalf("removing the exclusion must retain the operator's rebase drain: %+v", got)
 				}
 			}
 			c.Advance(time.Nanosecond)
@@ -192,7 +246,7 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 				if got := q.s.HostMaintenance[m.HostID]; !reflect.DeepEqual(got, policy) || offer != nil {
 					t.Fatal("close bypassed operator maintenance")
 				}
-			case "pending rebase":
+			case "pending rebase", "excluded with pending rebase":
 				if offer != nil {
 					t.Fatal("close bypassed the memory rebase drain")
 				}

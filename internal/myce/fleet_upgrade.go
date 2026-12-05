@@ -160,6 +160,9 @@ func (q *Queue) fleetUpgradeStatus() *FleetUpgradeStatus {
 				if policy.Reason != "" {
 					status.Wait += ": " + policy.Reason
 				}
+				if rebase := q.additionalMemoryRebaseHold(h.Host, policy); rebase != "" {
+					status.Wait += ", plus " + rebase
+				}
 			}
 		}
 		out.Hosts = append(out.Hosts, status)
