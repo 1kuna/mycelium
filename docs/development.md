@@ -31,6 +31,13 @@ Regenerate the scenario coverage list with
 suite and the adjacent-release check, in up to four parallel groups within one
 hour. Run it once per release batch.
 
+On Mycelium workers, gates and the Go test profile use the supplied `GOCACHE`
+directly. The worker's disk sweep reclaims idle build objects when it needs
+space. Local gates and the Go test profile share Go's configured build cache
+and take turns under a filesystem lock. They trim allocated cache objects to
+15 GiB before each run and again on normal exit. The next startup trim covers
+objects left by an interrupted run.
+
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
 placement with ordinary commands. Give any ignored evidence folder containing
 Go files its own `go.mod` (or a name starting with `.` or `_`) so `./...`
@@ -43,7 +50,9 @@ pinned predecessor ([MY-42](DECISIONS.md#my-42)): real loopback queue and
 worker processes in both directions, retained history, keyed attempt identity,
 config readability and a worker kept running across queue restarts. Advance
 `PREVIOUS`, `OLD_VERSION` and `VERSION` together each release. To check another
-predecessor, specify `--previous SHA --old-version VERSION`.
+predecessor, specify `--previous SHA --old-version VERSION`. The source and
+fixture binaries live in the run's scratch directory. Go compilation uses the
+shared build cache.
 
 ### Queue scenarios and release replay
 

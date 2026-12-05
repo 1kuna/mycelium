@@ -52,9 +52,11 @@ trap cleanup EXIT
 git worktree add -q --detach "$work" "$commit"
 cd "$work"
 export GOTOOLCHAIN=local GOTELEMETRY=off GOFLAGS=${GOFLAGS:--p=4}
+python3 "$repo/scripts/gate-go-cache.py" bash -e <<'CHECKS'
 go build ./...
 go vet ./...
 # Linux-only files are invisible to a Darwin build; type-check them too.
 if [[ $(go env GOOS) != linux ]]; then
   GOOS=linux CGO_ENABLED=0 go vet ./...
 fi
+CHECKS

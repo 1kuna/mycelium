@@ -173,24 +173,44 @@ func (q *Queue) workerDiskDemand(ctx context.Context, request workerDiskDemandRe
 }
 
 func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
-	var out []workerDiskDemand
-	for _, volume := range m.DiskVolumes {
-		floor := volume.placementFloor()
-		if volume.TotalBytes <= floor {
+	// Placement attaches claims to the legacy view in place. Keep them on
+	// this projection when the demand reader uses a persisted machine.
+	machine := *m
+	targets := q.placementTargets(&machine)
+	if m.Replacement == nil && m.Devices == nil && m.GPU != "cpu" {
+		targets = append(targets, startView(&machine, nil, true))
+	}
+	smallest := make([]uint64, len(m.DiskVolumes))
+	for _, j := range q.s.Jobs {
+		if j.State != "queued" || !q.jobAllowsMachine(j, m.ID) {
 			continue
 		}
-		var smallest uint64
-		for _, j := range q.s.Jobs {
-			if j.State != "queued" || !q.jobAllowsMachine(j, m.ID) || !jobTargetMatches(j, m) || !deviceAllowed(j, m) {
-				continue
+		for _, target := range targets {
+			var candidates []*Job
+			if j.Spec.childFanOut() {
+				candidates = q.fanOutShapes(j, target, true)
+			} else {
+				candidates = extensionJobs(j, target, false)
 			}
-			need, relevant := q.diskVolumeNeed(j, volume, m)
-			if relevant && need > 0 && need <= volume.TotalBytes-floor && (volume.FreeBytes < floor || need > volume.FreeBytes-floor) && (smallest == 0 || need < smallest) {
-				smallest = need
+			for _, candidate := range candidates {
+				if candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") || !memorySizingTargetFits(candidate, target) {
+					continue
+				}
+				for i, volume := range target.DiskVolumes {
+					need, relevant := q.diskVolumeNeed(candidate, volume, target)
+					required := addDiskBytes(volume.placementFloor(), need)
+					if relevant && need > 0 && required <= volume.TotalBytes &&
+						required > volume.FreeBytes && (smallest[i] == 0 || need < smallest[i]) {
+						smallest[i] = need
+					}
+				}
 			}
 		}
-		if smallest > 0 {
-			out = append(out, workerDiskDemand{Roots: volume.Roots, Bytes: smallest})
+	}
+	var out []workerDiskDemand
+	for i, need := range smallest {
+		if need > 0 {
+			out = append(out, workerDiskDemand{Roots: m.DiskVolumes[i].Roots, Bytes: need})
 		}
 	}
 	return out
