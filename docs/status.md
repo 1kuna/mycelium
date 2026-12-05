@@ -104,7 +104,7 @@ a new submission key frees nothing.
 
 Worker `file_transfer_outcome.state` is `1` for pending, `2` for failed and
 `3` for refused. `http_status` and `code` record the response when available.
-Failed or refused outcomes can open `staging_cache_refused`.
+A refused outcome can open `staging_cache_refused`.
 
 ## Generated field inventory
 

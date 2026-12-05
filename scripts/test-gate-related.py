@@ -16,7 +16,9 @@ class RelatedTests(unittest.TestCase):
     def test_health_incidents_are_selected_by_individual_sources(self):
         root = pathlib.Path(__file__).resolve().parent.parent
         sources = {
-            'internal/myce/worker_attempts.go': ('TestLocalFirstCheckpointTransferAlerts',),
+            'internal/myce/worker_attempts.go': (
+                'TestLocalFirstCheckpointTransferAlerts', 'TestDevTerminalOutputCapacityRefusalAlert'),
+            'internal/myce/health_alerts.go': ('TestDevTerminalOutputCapacityRefusalAlert',),
             'internal/myce/health_remaining.go': (
                 'TestLocalFirstCheckpointTransferAlerts', 'TestMountProbeDegradationAlerts'),
             'internal/myce/storage_fault.go': ('TestMountProbeDegradationAlerts',),

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"os"
 	"path/filepath"
 )
@@ -98,7 +97,7 @@ func filePublicationOutcome(err error) fileTransferOutcome {
 	var reconciling *uploadPendingError
 	if errors.Is(err, errCheckpointIOPending) || errors.Is(err, errCheckpointMirrorPending) ||
 		errors.Is(err, errCheckpointMigrationDeferred) || errors.Is(err, ErrStale) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &reconciling) || stale(err) {
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &reconciling) {
 		return fileTransferOutcome{State: fileTransferPending}
 	}
 	var direct *directCheckpointTransferError
@@ -119,12 +118,6 @@ func filePublicationOutcome(err error) fileTransferOutcome {
 		case fileStoreResume, fileStorePending:
 			return fileTransferOutcome{State: fileTransferPending}
 		case fileStoreRefused:
-			return refusedFileTransfer(response)
-		}
-		switch {
-		case response.Status == http.StatusLocked, retryTransient(err):
-			return fileTransferOutcome{State: fileTransferPending}
-		case response.Status == http.StatusInsufficientStorage, response.Status >= 400 && response.Status < 500:
 			return refusedFileTransfer(response)
 		}
 		return fileTransferOutcome{State: fileTransferFailed, HTTPStatus: response.Status, Code: response.Code}

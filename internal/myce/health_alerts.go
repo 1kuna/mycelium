@@ -413,6 +413,8 @@ func (q *Queue) detectHealth() {
 		host := hostID(m)
 		maintenance := q.s.HostMaintenance[host].Mode
 		intentional := m.Leaving || maintenance == "disabled" || maintenance == "drained" || maintenance == "draining"
+		// Record transient refusals with the check-in that carried them.
+		q.observeCurrentHealth("cache/"+m.ID, !intentional && m.FileTransfer.State == fileTransferRefused, HealthAlert{Kind: "staging_cache_refused", Host: host, Reason: "worker_transfer_refused"})
 		stale := !q.workerFresh(m, now)
 		if q.restartProtectsWorker(m, now) {
 			stale = false

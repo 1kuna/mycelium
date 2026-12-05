@@ -348,13 +348,13 @@ func classifyFileStoreCode(code string) fileStoreResponseKind {
 	case "file_upload_interrupted", "file_upload_locked", "file_upload_not_found", "file_upload_offset_mismatch",
 		"shared_file_store_unready":
 		return fileStoreResume
-	case "checkpoint_mirror_pending":
+	case "checkpoint_mirror_pending", "request_stale":
 		return fileStorePending
 	case "file_store_capacity", "file_store_unavailable", "file_input_claim_required",
 		"input_blob_missing", "input_blob_corrupt", "input_blob_unavailable", "file_blob_unavailable",
 		"file_upload_unavailable", "file_upload_conflict", "file_upload_integrity", "file_upload_invalid",
 		"file_upload_method_unsupported", "file_upload_version_unsupported", "file_upload_size_exceeded",
-		"checkpoint_mirror_unavailable", "result_expired":
+		"checkpoint_mirror_unavailable", "result_expired", "authentication_required", "job_spec_invalid", "request_invalid":
 		return fileStoreRefused
 	default:
 		return 0

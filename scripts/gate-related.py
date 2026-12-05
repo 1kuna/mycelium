@@ -90,7 +90,7 @@ INCIDENT_TESTS = {
     'checkpoint_files_test.go': (
         'jobfiles_adapter.go', 'internal/jobfiles/checkpoint.go',  # #2696
         'checkpoint_files.go', 'checkpoint_io.go', 'client_adaptive.go', 'file_checkpoint.go',
-        'files.go', 'health_remaining.go', 'http.go', 'input_transfer.go', 'jobfiles_worker.go',
+        'files.go', 'health_alerts.go', 'health_remaining.go', 'http.go', 'input_transfer.go', 'jobfiles_worker.go',
         'privacy.go', 'worker_attempts.go', 'worker_data.go', 'worker_files.go',
         'internal/filestore/uploads.go', 'internal/filestore/transfer.go',
         'internal/filestore/blobs.go'),  # #2695

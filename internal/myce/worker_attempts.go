@@ -264,7 +264,12 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
-	finish := func(err error) { a.mu.Lock(); a.err, a.finished = err, true; a.mu.Unlock() }
+	finish := func(err error) {
+		a.mu.Lock()
+		a.diagnostics.FileTransfer = s.fileTransfer
+		a.err, a.finished = err, true
+		a.mu.Unlock()
+	}
 	var publicationBackoff retryBackoff
 	var publicationRetryAt time.Time
 	var publicationStarted time.Time
@@ -1158,6 +1163,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	if err := persistIndex(); err != nil {
 		return err
 	}
+	var unreportedFileTransfer fileTransferOutcome
 	for {
 		now := w.Clock.Now()
 		if !now.Before(nextRetention) {
@@ -1179,6 +1185,11 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				<-a.done
 				if err != nil {
 					return err
+				}
+				if status.FileTransfer.fault() {
+					// Retirement can happen before a heartbeat samples the
+					// outcome. Keep it until the queue accepts a check-in.
+					unreportedFileTransfer = preferFileTransfer(unreportedFileTransfer, status.FileTransfer)
 				}
 				delete(actors, key)
 				if err = persistIndex(); err != nil {
@@ -1214,6 +1225,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				batch += a.job.Spec.Needs.MemoryGB
 			}
 		}
+		diagnostics.FileTransfer = preferFileTransfer(diagnostics.FileTransfer, unreportedFileTransfer)
 		w.batchMemory.Store(math.Float64bits(batch))
 		if w.serviceStop != nil && w.serviceStop.Err() != nil {
 			if restartNotice == nil {
@@ -1532,6 +1544,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			default:
 			}
 			if err == nil {
+				unreportedFileTransfer = fileTransferOutcome{}
 				w.publicationRelease = reply.PublicationRelease
 				// A validated check-in enrolls the session, including legacy and dev workers.
 				w.awake.permit(!leaving && !reply.Leave && !recovering && reply.HostMaintenance != "drained" && reply.HostMaintenance != "disabled")

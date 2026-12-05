@@ -123,11 +123,14 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 	}
 }
 
-type shortUploadBody struct{ io.Reader }
+type interruptedUploadBody struct {
+	io.Reader
+	err error
+}
 
-func (b shortUploadBody) Read(p []byte) (int, error) {
+func (b interruptedUploadBody) Read(p []byte) (int, error) {
 	n, _ := io.ReadFull(b.Reader, p)
-	return n, io.ErrUnexpectedEOF
+	return n, b.err
 }
 
 func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
@@ -136,10 +139,11 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 		limit     int64
 		code      string
 		info      []byte
-		interrupt bool
+		interrupt error
 	}{
 		{name: "waiting for durable delivery", limit: 128 << 20},
-		{name: "interrupted upload resumes without an alert", limit: 128 << 20, interrupt: true},
+		{name: "short upload resumes without an alert", limit: 128 << 20, interrupt: io.ErrUnexpectedEOF},
+		{name: "upload body timeout resumes without an alert", limit: 128 << 20, interrupt: os.ErrDeadlineExceeded},
 		{name: "file store refused the upload", limit: 1, code: "file_store_capacity"},
 		{name: "upload store unavailable", limit: 128 << 20, code: "file_upload_unavailable", info: []byte("{")},
 	} {
@@ -168,10 +172,10 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 				if tc.code == "file_store_capacity" && r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/" && posts.Add(1) == 2 {
 					<-retry.Done()
 				}
-				if tc.interrupt && r.Method == http.MethodPatch {
+				if tc.interrupt != nil && r.Method == http.MethodPatch {
 					switch patches.Add(1) {
 					case 1:
-						r.Body = io.NopCloser(shortUploadBody{io.LimitReader(r.Body, prefix)})
+						r.Body = io.NopCloser(interruptedUploadBody{io.LimitReader(r.Body, prefix), tc.interrupt})
 						reply := httptest.NewRecorder()
 						api.ServeHTTP(reply, r)
 						if reply.Header().Get("X-Myce-Error-Code") == "file_upload_interrupted" {
@@ -229,7 +233,7 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 				if !errors.Is(err, errCheckpointMirrorPending) {
 					t.Fatalf("expected a pending checkpoint publication, got %v", err)
 				}
-				if tc.interrupt && (interruptedStatus.Load() != http.StatusRequestTimeout || !resumed.Load()) {
+				if tc.interrupt != nil && (interruptedStatus.Load() != http.StatusRequestTimeout || !resumed.Load()) {
 					t.Fatalf("expected real upload handler to return 408 and resume at offset %d, status=%d resumed=%t", prefix, interruptedStatus.Load(), resumed.Load())
 				}
 			case "file_upload_unavailable":
@@ -302,6 +306,91 @@ func TestDirectCheckpointCapacityRefusalAlert(t *testing.T) {
 	}
 }
 
+func TestDevTerminalOutputCapacityRefusalAlert(t *testing.T) {
+	root := t.TempDir()
+	var preflightStatus, acceptedCheckins atomic.Int32
+	var lostRefusalCheckin atomic.Bool
+	want := fileTransferOutcome{State: fileTransferRefused, HTTPStatus: http.StatusInsufficientStorage, Code: "file_store_capacity"}
+	d, err := startTestDev(t, DevConfig{
+		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
+		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "files"), FileStoreLimit: 1,
+		Workers: 1, GPU: "fake", MemoryGB: 8, Token: "output-refusal-fixture", Interval: 30 * time.Millisecond,
+		configureWorker: func(w *Worker) {
+			w.Client.HTTP = &http.Client{Transport: clientTestTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/api/workers/checkin" && readFileTransferOutcome(r.Header.Get(fileTransferOutcomeHeader)) == want &&
+					lostRefusalCheckin.CompareAndSwap(false, true) {
+					return nil, io.ErrUnexpectedEOF
+				}
+				response, err := http.DefaultTransport.RoundTrip(r)
+				if err == nil {
+					switch r.URL.Path {
+					case "/api/files/preflight":
+						preflightStatus.Store(int32(response.StatusCode))
+					case "/api/workers/checkin":
+						if response.StatusCode == http.StatusOK {
+							acceptedCheckins.Add(1)
+						}
+					}
+				}
+				return response, err
+			})}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), testWaitTimeout)
+	defer cancel()
+	if err := d.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(root, "input.txt")
+	if err := os.WriteFile(input, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := d.Client()
+	ref, err := client.UploadLocalFile(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := spec("experiment")
+	s.Resumable = false
+	s.Files = FileManifest{"input.txt": ref}
+	s.Outputs = map[string]string{"out/": "results"}
+	s.Run.Command = []string{"sh", "-c", "mkdir -p out && printf hello >out/result.txt"}
+	var submitted Job
+	if err = client.Call(ctx, http.MethodPost, "/api/jobs", s, &submitted); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := client.Wait(ctx, submitted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.State != "failed" || completed.ExecutionCause == nil || completed.ExecutionCause.Finalization == nil ||
+		completed.ExecutionCause.Finalization.Error != "limit_exceeded" || preflightStatus.Load() != http.StatusInsufficientStorage {
+		t.Fatalf("expected terminal output capacity refusal, state=%s cause=%+v preflight=%d",
+			completed.State, completed.ExecutionCause, preflightStatus.Load())
+	}
+	afterCompletion := acceptedCheckins.Load()
+	await(t, func() bool { return acceptedCheckins.Load() >= afterCompletion+3 })
+	if err := d.Queue.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	d.Queue.mu.Lock()
+	defer d.Queue.mu.Unlock()
+	if events := alertsOf(d.Queue, "staging_cache_refused"); firings(d.Queue, "staging_cache_refused") != 1 || len(events) != 1 || events[0].Reason != "worker_transfer_refused" {
+		t.Fatalf("expected one transfer refusal alert after the actor retired, got %+v", events)
+	}
+	if !lostRefusalCheckin.Load() {
+		t.Fatal("expected a check-in with the typed terminal refusal")
+	}
+}
+
 func TestFilePublicationOutcomes(t *testing.T) {
 	missing := &uploadPendingError{&HTTPError{Status: http.StatusNotFound}}
 	for _, tc := range []struct {
@@ -312,10 +401,14 @@ func TestFilePublicationOutcomes(t *testing.T) {
 		{name: "upload reconciliation", err: missing, state: fileTransferPending},
 		{name: "canceled reconciliation", err: &clientRetryStopped{last: missing, stop: context.Canceled}, state: fileTransferPending},
 		{name: "expired reconciliation", err: &clientRetryStopped{last: missing, stop: context.DeadlineExceeded}, state: fileTransferPending},
-		{name: "upload lock contention", err: &HTTPError{Status: http.StatusLocked}, state: fileTransferPending},
+		{name: "upload lock contention", err: &HTTPError{Status: http.StatusLocked, Code: "file_upload_locked"}, state: fileTransferPending},
 		{name: "upload interrupted", err: &HTTPError{Status: http.StatusRequestTimeout, Code: "file_upload_interrupted"}, state: fileTransferPending},
 		{name: "upload offset mismatch", err: &HTTPError{Status: http.StatusConflict, Code: "file_upload_offset_mismatch"}, state: fileTransferPending},
 		{name: "upload state conflict", err: &HTTPError{Status: http.StatusConflict, Code: "file_upload_conflict"}, state: fileTransferRefused},
+		{name: "stale attempt", err: &HTTPError{Status: http.StatusConflict, Code: "request_stale"}, state: fileTransferPending},
+		{name: "queue authentication rejected", err: &HTTPError{Status: http.StatusUnauthorized, Code: "authentication_required"}, state: fileTransferRefused},
+		{name: "untyped conflict", err: &HTTPError{Status: http.StatusConflict}, state: fileTransferFailed},
+		{name: "untyped insufficient storage", err: &HTTPError{Status: http.StatusInsufficientStorage}, state: fileTransferFailed},
 		{name: "local write failed", err: &os.PathError{Op: "write", Err: os.ErrPermission}, state: fileTransferFailed},
 		{name: "local copy reservation refused", err: &stagingCapacityError{capacity: "disk_free_floor"}, state: fileTransferRefused},
 	} {
