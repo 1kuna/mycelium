@@ -23,10 +23,11 @@ type fence struct {
 	// later, its start behind every head above it, equal ranks included, which
 	// fair share and age may still reorder. Either is never when it is the
 	// release of work with no known end.
-	at, late time.Time
-	need     demand
-	cards    []string // The cards it will take at its start.
-	held     int      // The machine's holders when it was made: the work it waits for.
+	at, late  time.Time
+	notBefore time.Time // A host cooldown still applies when stops change the forecast.
+	need      demand
+	cards     []string // The cards it will take at its start.
+	held      int      // The machine's holders when it was made: the work it waits for.
 	// stuck: it fits behind the heads above it only once one of them ends,
 	// so it takes no room in another head's forecast (seed 349: two heads on
 	// one card held whole both took the cores at the unknown moment).
@@ -43,6 +44,7 @@ type demand struct {
 	accel        bool     // Accelerator work: a device setup's lane keeps it out.
 	recipe       string   // The recipe that would take the worker's one build turn.
 	setup        bool     // Preparation that needs the accelerator lane.
+	afterBuild   *holder  // The preparation whose custody hands off to this payload.
 	wholeCards   bool     // Each card free of holders: a first card run or a device-exclusive job.
 	cardIDs      []string // The cards it may use; a pinned waiter's card isn't helped by another.
 	whole        bool     // It needs the machine to itself.
@@ -58,7 +60,11 @@ func (p *pass) demand(j *Job, rt *route) demand {
 		}
 		return d
 	}
-	d := demand{cores: rt.cores, slots: 1, tier: p.tiers[j.ID], whole: rt.alone, accel: rt.backend != "cpu", duration: rt.size.duration, durationKnow: rt.size.durationKnow}
+	return p.payloadDemand(j, rt)
+}
+
+func (p *pass) payloadDemand(j *Job, rt *route) demand {
+	d := demand{cores: max(1, rt.needs.Cores), slots: 1, tier: p.tiers[j.ID], whole: rt.alone, accel: rt.backend != "cpu", duration: rt.size.duration, durationKnow: rt.size.durationKnow}
 	switch {
 	case rt.size.ramKnown:
 		d.ram = max(rt.size.ram, rt.minRAM)
@@ -123,7 +129,7 @@ type view struct {
 // backfill begun beside the head still runs, including later backfill from
 // the same project. Each head above (with outranking, only those that outrank
 // the head) takes its need from its own start on (fence.start).
-func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bool, above, held int) view {
+func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bool, afterBuild *holder, above, held int) view {
 	claimsReleased := releasing || !t.Before(p.now.Add(stopGrace))
 	v := view{ram: r.capped(), cores: r.cores, slots: r.slots, cardSlack: make(map[string]float64, len(r.cards)),
 		cardHolders: make(map[string]int, len(r.cards)), cardWhole: make(map[string]int, len(r.cards)), cardTiers: make(map[string][]int, len(r.cards)),
@@ -135,9 +141,13 @@ func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bo
 		known := !h.end.IsZero()
 		released := known && !h.end.After(t) || h.stopping && (releasing || !t.Before(p.stopDeadline(h)))
 		if t.Equal(never) {
-			ahead := !p.outranks(head, h.job) && (h.job.Project != head.Project || h.tier < p.tiers[head.ID] || compareQueueOrder(h.job, head) < 0)
+			rank := p.holderRank(h)
+			ahead := p.rank(head).compare(rank) >= 0 && (h.job.Project != head.Project || rank.tier < p.tiers[head.ID] || compareQueueOrder(h.job, head) < 0)
 			released = known && !h.pass || h.stopping || i < held && !h.job.Unbounded && (h.pass || ahead || !h.start.After(head.waitingSince()))
 		}
+		// The payload takes over from its build. Both still have to fit
+		// beside whatever else is running at the handoff.
+		released = released || h == afterBuild
 		if !released || h.overdue {
 			v.busy = true
 			v.taken = v.taken || h.whole || h.alone
@@ -314,7 +324,7 @@ func (p *pass) earliest(r *room, need demand, head *Job, outranking, pending boo
 			break
 		}
 		var cards []string
-		if !p.keepsAt(r, t, head, outranking, pending, len(r.fences), len(r.holders), func(v view) bool {
+		if !p.keepsAt(r, t, head, outranking, pending, need.afterBuild, len(r.fences), len(r.holders), func(v view) bool {
 			d := need
 			// Each forecast names one card set. Keep cards usable both while
 			// stops are pending and once the claims have taken their room.
@@ -338,7 +348,7 @@ func (p *pass) earliest(r *room, need demand, head *Job, outranking, pending boo
 				// known moment may arrive at any time (seed 349).
 				at := f.start()
 				if !f.claim && !f.pending && !f.stuck && at.After(t) && (!outranking || p.outranks(f.job, head)) && (!need.durationKnow || t.Equal(never) || at.Equal(never) || at.Before(t.Add(need.duration))) {
-					if !p.keepsAt(r, at, f.job, outranking, pending, i, f.held, func(v view) bool {
+					if !p.keepsAt(r, at, f.job, outranking, pending, f.need.afterBuild, i, f.held, func(v view) bool {
 						v.add(r, own)
 						return v.fits(r, f.need)
 					}) {
@@ -357,14 +367,14 @@ func (p *pass) earliest(r *room, need demand, head *Job, outranking, pending boo
 
 // keepsAt checks the projected room at t. Before the deadline it also checks
 // the room once earlier claims settle, since a stop can confirm sooner.
-func (p *pass) keepsAt(r *room, t time.Time, head *Job, outranking, pending bool, above, held int, fits func(view) bool) bool {
-	if !fits(p.project(r, t, head, false, outranking, above, held)) {
+func (p *pass) keepsAt(r *room, t time.Time, head *Job, outranking, pending bool, afterBuild *holder, above, held int, fits func(view) bool) bool {
+	if !fits(p.project(r, t, head, false, outranking, afterBuild, above, held)) {
 		return false
 	}
 	if !pending && hasClaims(r.fences[:above]) {
 		p.expires(t.Add(-stopGrace).Add(time.Nanosecond))
 		if t.Before(p.now.Add(stopGrace)) {
-			return fits(p.project(r, t, head, true, outranking, above, held))
+			return fits(p.project(r, t, head, true, outranking, afterBuild, above, held))
 		}
 	}
 	return true
@@ -398,7 +408,7 @@ func (p *pass) allows(i int, j *Job, rt *route) bool {
 	case f.strict:
 		return false
 	case f.claim:
-		v := p.project(r, p.now, f.job, true, false, i, 0)
+		v := p.project(r, p.now, f.job, true, false, f.need.afterBuild, i, 0)
 		p.occupy(&v, j, rt)
 		return v.fits(r, f.need)
 	}
@@ -409,7 +419,7 @@ func (p *pass) allows(i int, j *Job, rt *route) bool {
 		if !rt.prepare && rt.measured && !rt.size.ramKnown && f.need.ram > minimumRAM {
 			return false
 		}
-		return p.keepsAt(r, t, f.job, outranking, f.pending, i, f.held, func(v view) bool {
+		return p.keepsAt(r, t, f.job, outranking, f.pending, f.need.afterBuild, i, f.held, func(v view) bool {
 			p.occupy(&v, j, rt)
 			// Claims made after the head run beside it once their stops have
 			// released. Lower work leaves its need beside them too (seed 8508).
@@ -432,8 +442,7 @@ func (p *pass) allows(i int, j *Job, rt *route) bool {
 // outranks is MY-70's rank: a higher tier, or the same tier and a higher
 // project weight.
 func (p *pass) outranks(a, b *Job) bool {
-	ta, tb := p.tiers[a.ID], p.tiers[b.ID]
-	return ta < tb || ta == tb && p.weight(a.Project) > p.weight(b.Project)
+	return p.rank(a).compare(p.rank(b)) < 0
 }
 
 // endsBefore is timed backfill: finite work with a measured duration that
@@ -466,29 +475,29 @@ func (p *pass) fence(j *Job) Reason {
 	}
 	var best, pending *option
 	for _, r := range p.rooms {
-		rts, whys, _ := p.views(j, r)
+		rts, whys, _ := p.views(j, r, nil)
 		for i, rt := range rts {
-			// A cooldown ends at a known time; it waits from then.
-			var from time.Time
-			switch {
-			case rt == nil:
-				continue
-			case whys[i].Code == "host_cooldown":
-				from = whys[i].Until
-			case !freedByStops(whys[i]) && whys[i].Code != "ranked_ahead":
+			why := whys[i]
+			if rt == nil || why.Kind != Preparing && why.Code != "host_cooldown" && !freedByStops(why) && why.Code != "ranked_ahead" {
 				continue
 			}
 			need := p.demand(j, rt)
+			if rt.sharesBuild() {
+				// A matching build may finish any time. Keep the payload's room
+				// at the handoff, bounded by any cooldown on the route.
+				need = p.payloadDemand(j, rt)
+				need.afterBuild = rt.build
+			}
 			for _, onlyPending := range []bool{false, true} {
 				if onlyPending && !hasClaims(r.fences) {
 					continue
 				}
-				o := option{rt: rt, reason: whys[i], need: need}
+				o := option{rt: rt, reason: why, need: need}
 				var ok bool
-				if o.at, o.cards, ok = p.earliest(r, need, j, true, onlyPending, from); !ok {
+				if o.at, o.cards, ok = p.earliest(r, need, j, true, onlyPending, why.Until); !ok {
 					continue
 				}
-				o.late, o.lateCards, o.behind = p.earliest(r, need, j, false, onlyPending, from)
+				o.late, o.lateCards, o.behind = p.earliest(r, need, j, false, onlyPending, why.Until)
 				turn := &best
 				if onlyPending {
 					turn = &pending
@@ -501,7 +510,7 @@ func (p *pass) fence(j *Job) Reason {
 	}
 	add := func(o *option, pending bool) {
 		r := o.rt.r
-		f := fence{job: j, strict: o.need.whole, pending: pending, at: o.at, need: o.need, cards: o.cards, held: len(r.holders), stuck: !o.behind}
+		f := fence{job: j, strict: o.need.whole, pending: pending, at: o.at, notBefore: o.reason.Until, need: o.need, cards: o.cards, held: len(r.holders), stuck: !o.behind}
 		if o.behind && o.late.After(o.at) {
 			f.late, f.cards = o.late, o.lateCards
 		}
@@ -528,10 +537,8 @@ func (p *pass) fence(j *Job) Reason {
 func (p *pass) claim(j *Job, r *room, rt *route) {
 	need := p.demand(j, rt)
 	f := fence{job: j, strict: need.whole, claim: true, at: p.now, need: need}
-	// The cards it takes once the stops release, after the claims before it.
-	v := p.project(r, p.now, j, true, false, len(r.fences), 0)
-	if free := v.freeCards(r, need); len(free) >= need.cards {
-		f.cards = free[:need.cards]
+	for _, c := range rt.cards {
+		f.cards = append(f.cards, c.ID)
 	}
 	r.fences = append(r.fences, f)
 }
@@ -564,7 +571,7 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 			// own card, never on a sibling card.
 			_, onSetup := h.cards[setupID(rt)]
 			switch {
-			case h.pass || h.prep != nil && h.prep.Launch == "" || h.tier <= tier && h.stopFor != j.ID || rt.setup != nil && h.prep == nil && !onSetup && len(h.cards) > 0:
+			case h.pass || h.prep != nil && h.prep.Launch == "" || p.holderRank(h).tier <= tier && h.stopFor != j.ID || rt.setup != nil && h.prep == nil && !onSetup && len(h.cards) > 0:
 			case !h.stopping && (p.protected(h) || j.Class == "deadline" && h.prep == nil && !h.job.Resumable):
 				// Repeat-stop grace (batchPreemptible): work production has
 				// stopped twice gets one stop grace from its new start.
@@ -649,7 +656,7 @@ func (p *pass) choose(j *Job, r *room, credit, candidates []*holder) []*holder {
 			continue
 		}
 		over := p.excess(j, r, h)
-		if single == nil || cmp.Or(cmp.Compare(single.tier, h.tier), cmp.Compare(over, excess), cmp.Compare(h.job.ID, single.job.ID)) < 0 {
+		if single == nil || cmp.Or(cmp.Compare(p.holderRank(single).tier, p.holderRank(h).tier), cmp.Compare(over, excess), cmp.Compare(h.job.ID, single.job.ID)) < 0 {
 			single, excess = h, over
 		}
 	}
@@ -657,7 +664,9 @@ func (p *pass) choose(j *Job, r *room, credit, candidates []*holder) []*holder {
 		return append(credit, single)
 	}
 	order := slices.Clone(candidates)
-	slices.SortFunc(order, func(a, b *holder) int { return cmp.Or(cmp.Compare(b.tier, a.tier), cmp.Compare(a.job.ID, b.job.ID)) })
+	slices.SortFunc(order, func(a, b *holder) int {
+		return cmp.Or(cmp.Compare(p.holderRank(b).tier, p.holderRank(a).tier), cmp.Compare(a.job.ID, b.job.ID))
+	})
 	// The reported shortfall is one route's; when taking only what frees it
 	// isn't enough, another route may need another dimension, so take every
 	// candidate in order and drop the redundant ones below.
@@ -1004,8 +1013,7 @@ func stops(hs []*holder) int {
 // without is why the job would still wait on the machine with the given
 // holders released, or no reason when it would fit. A gone holder returns
 // both its hold and what it has resident now. Other jobs' claims take their
-// need first. Heads are left out: they were forecast from the room before
-// these stops, so the job's start beside them is checked when it starts.
+// need first. Waiting heads are forecast again with the holders stopping.
 func (p *pass) without(j *Job, r *room, gone []*holder) Reason {
 	_, reason := p.freed(j, r, gone)
 	return reason
@@ -1028,7 +1036,7 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 					c.slack += h.cardUse[c.ID]
 				}
 			case h.prep != nil:
-				trial.holdPreparation(h.job, h.prep, h.tier, h.pass)
+				trial.holdPreparation(h.job, h.prep, p.holderRank(h).tier, h.pass)
 			case h.pass:
 				// A start made earlier in this pass keeps its custody and tier.
 				trial.ram -= h.ram
@@ -1059,14 +1067,16 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 			trial.reserve(f, charges[i])
 		}
 	}
-	rt, why := p.fit(j, trial)
-	if rt == nil || why.Kind != "" {
-		return rt, why
-	}
-	if f, ok := p.passes(j, r, rt, gone); !ok {
-		return rt, Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: r.m.ID, Detail: "kept for higher-ranked " + f.job.ID}
-	}
-	return rt, Reason{}
+	return p.fitKeeping(j, trial, func(rt *route) Reason {
+		if f, ok := p.passes(j, r, rt, gone); !ok {
+			return keptFor(r, f)
+		}
+		return Reason{}
+	}, false)
+}
+
+func keptFor(r *room, f fence) Reason {
+	return Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: r.m.ID, Detail: "kept for higher-ranked " + f.job.ID}
 }
 
 // claims reports whether the job has claimed room on any machine this pass.
@@ -1109,12 +1119,12 @@ func (p *pass) passes(j *Job, r *room, rt *route, gone []*holder) (fence, bool) 
 			continue
 		}
 		r.fences = fences[:i]
-		at, _, ok := p.earliest(r, f.need, f.job, true, false, time.Time{})
+		at, _, ok := p.earliest(r, f.need, f.job, true, false, f.notBefore)
 		if !ok {
 			r.fences = fences
 			continue // It can't start here even then.
 		}
-		late, _, behind := p.earliest(r, f.need, f.job, false, false, time.Time{})
+		late, _, behind := p.earliest(r, f.need, f.job, false, false, f.notBefore)
 		r.fences = fences
 		if !p.outranks(f.job, j) && at.Before(deadline) && (!behind || late.Before(deadline)) {
 			continue

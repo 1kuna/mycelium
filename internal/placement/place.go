@@ -144,7 +144,7 @@ func Place(s Snapshot, clock Clock) Plan {
 		for _, j := range g {
 			var open []string
 			for _, r := range p.rooms {
-				if _, reason := p.fit(j, r); reason.Kind == "" {
+				if _, reason := p.fitKeeping(j, r, nil, true); reason.Kind == "" {
 					open = append(open, r.m.ID)
 				}
 			}
@@ -193,6 +193,26 @@ func (p *pass) weight(project string) float64 {
 	return 1
 }
 
+type rank struct {
+	tier   int
+	weight float64
+}
+
+func (a rank) compare(b rank) int {
+	return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(b.weight, a.weight))
+}
+
+func (p *pass) rank(j *Job) rank {
+	return rank{p.tiers[j.ID], p.weight(j.Project)}
+}
+
+func (p *pass) holderRank(h *holder) rank {
+	if h.buildDemand != nil {
+		return p.rank(h.buildDemand)
+	}
+	return rank{h.tier, p.weight(h.job.Project)}
+}
+
 func (p *pass) serviceKey(j *Job) serviceKey {
 	return serviceKey{p.tiers[j.ID], j.Family(), j.Project}
 }
@@ -216,8 +236,7 @@ func (p *pass) next() *Job {
 	var head *Job
 	for k, g := range p.groups {
 		j := g[0]
-		if head == nil || cmp.Or(cmp.Compare(k.tier, best.tier),
-			cmp.Compare(p.weight(head.Project), p.weight(j.Project)),
+		if head == nil || cmp.Or(p.rank(j).compare(p.rank(head)),
 			prefer(j.ReleasedMove, head.ReleasedMove), prefer(j.MaintenanceResume, head.MaintenanceResume),
 			cmp.Compare(p.fairness(j), p.fairness(head)),
 			j.QueuedAt.Compare(head.QueuedAt), cmp.Compare(j.ID, head.ID)) < 0 {
@@ -270,6 +289,9 @@ func (p *pass) place(j *Job, plan *Plan) {
 	}
 	if best != nil {
 		p.apply(j, best, plan)
+		if best.prepare {
+			p.fence(j)
+		}
 		return
 	}
 	if why.Kind == "" {
@@ -432,7 +454,8 @@ type route struct {
 	prepare      bool
 	recipe       string
 	dependencies []string
-	variant      *route // The target variant shared by these card counts.
+	build        *holder // The preparation holding the worker's build turn.
+	variant      *route  // The target variant shared by these card counts.
 	reservation  Reason
 	needs        Needs
 	setup        *cardRoom // The card a device setup runs on.
@@ -449,7 +472,11 @@ type route struct {
 // variant ID (backend, then card). Fences are checked card by card, so a
 // flexible job takes an idle sibling before it waits on a fenced card.
 func (p *pass) fit(j *Job, r *room) (*route, Reason) {
-	rts, whys, why := p.views(j, r)
+	return p.fitKeeping(j, r, nil, false)
+}
+
+func (p *pass) fitKeeping(j *Job, r *room, preserves func(*route) Reason, rankBuilds bool) (*route, Reason) {
+	rts, whys, why := p.views(j, r, preserves)
 	if why.Kind != "" {
 		return nil, why
 	}
@@ -462,6 +489,12 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 	}
 	for i, rt := range rts {
 		reason := whys[i]
+		// In the openings scan, give each live build the best rank it serves.
+		// Recompute from the build owner's rank on every snapshot.
+		if rankBuilds && rt != nil && rt.sharesBuild() && (reason.Kind == Preparing || reason.Code == "host_cooldown") &&
+			p.rank(j).compare(p.holderRank(rt.build)) < 0 {
+			rt.build.buildDemand = j
+		}
 		if rt != nil && groupBest != nil && rt.variant != groupBest.variant {
 			keepGroup()
 		}
@@ -486,7 +519,7 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 
 // views is each backend's route on the machine and why it can't start now,
 // or why the machine can never run the job.
-func (p *pass) views(j *Job, r *room) ([]*route, []Reason, Reason) {
+func (p *pass) views(j *Job, r *room, preserves func(*route) Reason) ([]*route, []Reason, Reason) {
 	m, n := r.m, j.Needs
 	if why, barred := j.Barred[m.ID]; barred {
 		return nil, nil, why
@@ -580,7 +613,7 @@ func (p *pass) views(j *Job, r *room) ([]*route, []Reason, Reason) {
 		for _, count := range counts {
 			candidate := *base
 			candidate.variant = base
-			rt, reason := p.shape(j, &candidate, count)
+			rt, reason := p.shape(j, &candidate, count, preserves)
 			rts, whys = append(rts, rt), append(whys, reason)
 		}
 	}
@@ -600,7 +633,7 @@ func variantBefore(a, b *route) bool {
 }
 
 // shape checks one card count's hard limits and its fit in the current room.
-func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
+func (p *pass) shape(j *Job, rt *route, count int, preserves func(*route) Reason) (*route, Reason) {
 	r, m, n := rt.r, rt.r.m, rt.needs
 	rt.cores = max(1, n.Cores)
 	rt.platform = m.platform(rt.backend, rt.unified)
@@ -646,6 +679,12 @@ func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
 			return nil, cannot("environment", m.ID, "can't prepare its environment")
 		}
 		rt.prepare, rt.cores = true, 1
+		for _, h := range r.holders {
+			if h.prep != nil {
+				rt.build = h
+				break
+			}
+		}
 		if m.SharedHost {
 			rt.cores = m.Cores
 		}
@@ -682,28 +721,29 @@ func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
 	if count > 1 {
 		slices.SortStableFunc(eligible, func(a, b *cardRoom) int { return cmp.Compare(b.slack, a.slack) })
 	}
-	blocked := -1
+	var blocked Reason
 	for set := range cardGroups(eligible, count) {
 		slices.SortFunc(set, func(a, b *cardRoom) int { return cmp.Compare(a.ID, b.ID) })
 		rt.cards = set
 		rt.cardE = rt.cardCharge()
 		rt.hintsFit = p.hintsFit(rt)
-		i := -1
-		for k := range r.fences {
-			if !p.allows(k, j, rt) {
-				i = k
+		var why Reason
+		for i, f := range r.fences {
+			if !p.allows(i, j, rt) {
+				why = keptFor(r, f)
 				break
 			}
 		}
-		if i < 0 {
+		if why.Kind == "" && preserves != nil {
+			why = preserves(rt)
+		}
+		if why.Kind == "" {
 			return rt, Reason{}
 		}
-		if blocked < 0 {
-			blocked = i
-		}
+		blocked = cmp.Or(blocked, why)
 	}
 	rt.cards = nil
-	return rt, Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: m.ID, Detail: "kept for higher-ranked " + r.fences[blocked].job.ID}
+	return rt, blocked
 }
 
 // equalGuard is how long an equal rank's head waits before its cards, not
@@ -1010,6 +1050,11 @@ func (rt *route) cardCharge() float64 {
 // reset shared engines and CUDA co-tenants can grow past reservations.
 func isolatesTiers(backend string) bool { return backend == "cuda" || backend == "xpu" }
 
+func (rt *route) sharesBuild() bool {
+	h := rt.build
+	return h != nil && !h.stopping && (h.prep.Environment == rt.recipe || slices.Contains(rt.dependencies, h.prep.Environment))
+}
+
 // build checks a preparation's own needs: the worker's one build turn, a
 // core and the disk floor, and for a device setup its card with no other
 // accelerator work on the worker, which runs the setup alone.
@@ -1024,11 +1069,8 @@ func (p *pass) build(j *Job, rt *route) Reason {
 			}
 		}
 	}
-	for _, h := range r.holders {
-		if h.prep == nil {
-			continue
-		}
-		if !h.stopping && (h.prep.Environment == rt.recipe || slices.Contains(rt.dependencies, h.prep.Environment)) {
+	if rt.build != nil {
+		if rt.sharesBuild() {
 			return Reason{Kind: Preparing, Code: "preparing", Machine: m.ID, Detail: "its environment is being prepared"}
 		}
 		return Reason{Kind: WaitingForRoom, Code: "build_turn", Machine: m.ID, Detail: "another environment is being prepared there"}

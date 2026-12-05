@@ -27,6 +27,7 @@ const (
 type outputLimitError struct{ cause error }
 
 func (e outputLimitError) Error() string { return "outputs exceed file-store limits" }
+func (e outputLimitError) Unwrap() error { return e.cause }
 
 func outputKind(decl string) (int, string) {
 	if base, ok := strings.CutSuffix(decl, "/"); ok {

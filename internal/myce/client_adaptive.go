@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"mycelium/internal/filestore"
 )
 
 // ClientPace learns the cost of an observation. Unchanged observations double
@@ -501,40 +503,42 @@ func (e *clientRetryStopped) Error() string {
 func (e *clientRetryStopped) Unwrap() []error { return []error{e.last, e.stop} }
 
 func retryTransient(err error) bool {
+	return retryRequest(err, false)
+}
+
+// RetryStatusRead lets the status of an idempotent read drive recovery for
+// HTTP failures outside the file-store protocol.
+func RetryStatusRead(err error) bool {
+	return retryRequest(err, true)
+}
+
+func retryRequest(err error, read bool) bool {
 	if err == nil || IsTLSIdentityError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	var pending *uploadPendingError
-	if errors.As(err, &pending) {
+	var api *HTTPError
+	hasResponse := errors.As(err, &api)
+	if hasResponse {
+		if kind := classifyFileStoreResponse(api.Status, api.Code); kind != 0 {
+			return kind == fileStoreResume
+		}
+	}
+	if errors.Is(err, filestore.ErrUploadMissing) {
 		return true
 	}
-	var api *HTTPError
-	if errors.As(err, &api) {
-		// Typed storage, integrity and configuration refusals need owner repair.
+	if hasResponse {
+		if read {
+			return api.Code != "job_reply_invalid" && retryReadStatus(api.Status)
+		}
 		switch api.Code {
-		case "", "request_failed", "queue_stopping", "client_rate_limited", "observation_shed_control_pressure",
-			"shared_queue_control_retry", "shared_file_store_unready":
+		case "", "request_failed", "client_rate_limited", "observation_shed_control_pressure":
 		default:
 			return false
 		}
 		return api.Status == 408 || api.Status == 429 || api.Status == 500 || api.Status == 502 || api.Status == 503 || api.Status == 504
 	}
-	return retryTransport(err)
-}
-
-// RetryStatusRead classifies failures of idempotent reads. The HTTP status
-// controls recovery even if the server names a new internal failure code.
-func RetryStatusRead(err error) bool {
-	if err == nil || IsTLSIdentityError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	var api *HTTPError
-	if errors.As(err, &api) {
-		switch api.Code {
-		case "job_reply_invalid", "file_store_capacity", "file_store_unavailable", "checkpoint_mirror_unavailable":
-			return false
-		}
-		return retryReadStatus(api.Status)
+	if !read {
+		return retryTransport(err)
 	}
 	var transport *url.Error
 	var stalled *QueueStalledError

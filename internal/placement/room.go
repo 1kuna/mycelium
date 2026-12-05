@@ -67,6 +67,8 @@ type holder struct {
 	stopCause string
 	stopFor   string
 	pass      bool
+
+	buildDemand *Job // A waiting job whose rank the preparation inherits.
 }
 
 func (h *holder) preparationLaunch() string {

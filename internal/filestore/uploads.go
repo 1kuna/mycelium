@@ -88,7 +88,11 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		if err := lock.Lock(ctx, cancel); err != nil {
-			failure(w, http.StatusLocked, "file_upload_locked", "upload session is locked")
+			if errors.Is(err, tus.ErrLockTimeout) || ctx.Err() != nil {
+				failure(w, http.StatusLocked, "file_upload_locked", "upload session is locked")
+			} else {
+				unavailable(w)
+			}
 			return
 		}
 		defer lock.Unlock()
@@ -177,11 +181,11 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, info tus.FileInf
 	if u.Store.Has(ref) == nil {
 		// The bytes are already here: refresh their window and tell the
 		// client nothing about offsets, so it confirms the blob before use.
-		err := u.Store.Touch(ref.SHA256)
-		var headers http.Header
-		if err == nil {
-			headers, err = u.Placed(r, ref, false)
+		if err := u.Store.Touch(ref.SHA256); err != nil {
+			unavailable(w)
+			return
 		}
+		headers, err := u.Placed(r, ref, false)
 		if err != nil {
 			u.Error(w, err)
 			return
@@ -217,6 +221,19 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, info tus.FileInf
 }
 
 var errExcessUpload = errors.New("upload exceeds declared length")
+var errUploadInterrupted = errors.New("upload request interrupted")
+
+// Tag errors at the request reader. A failed write, sync or other storage
+// operation may return the same underlying error as the request body.
+type uploadRequestBody struct{ contextReader }
+
+func (r uploadRequestBody) Read(p []byte) (int, error) {
+	n, err := r.contextReader.Read(p)
+	if err != nil && err != io.EOF {
+		err = errors.Join(errUploadInterrupted, err)
+	}
+	return n, err
+}
 
 func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo, status int) {
 	if r.ContentLength > info.Size-info.Offset {
@@ -228,8 +245,8 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 	case errors.Is(err, errExcessUpload):
 		failure(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
 		return
-	case err != nil && (r.Context().Err() != nil || errors.Is(err, io.ErrUnexpectedEOF)):
-		failure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
+	case errors.Is(err, errUploadInterrupted):
+		interruptedUpload(w)
 		return
 	case err != nil:
 		unavailable(w)
@@ -237,9 +254,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 	}
 	if end == info.Size {
 		ref := uploadRef(info)
-		// The work runs beside the 102 responses, so it builds its headers
-		// apart from the response's.
-		var headers http.Header
+		var fresh bool
 		err := finalize(w, r, func() error {
 			var verifyErr error
 			if digest == "" {
@@ -253,25 +268,28 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 			if verifyErr != nil {
 				return verifyErr
 			}
-			fresh, err := u.Store.placeUpload(ref)
-			if err != nil {
-				return err
-			}
-			if headers, err = u.Placed(r, ref, fresh); err != nil {
-				return err
-			}
-			if !fresh {
-				headers.Del(VerifiedUploadHeader)
-			}
-			return nil
+			var err error
+			fresh, err = u.Store.placeUpload(ref)
+			return err
 		})
-		if errors.Is(err, ErrIntegrity) {
+		switch {
+		case errors.Is(err, ErrIntegrity):
 			failure(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
 			return
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			interruptedUpload(w)
+			return
+		case err != nil:
+			unavailable(w)
+			return
 		}
+		headers, err := u.Placed(r, ref, fresh)
 		if err != nil {
 			u.Error(w, err)
 			return
+		}
+		if !fresh {
+			headers.Del(VerifiedUploadHeader)
 		}
 		maps.Copy(w.Header(), headers)
 	}
@@ -300,6 +318,10 @@ func finalize(w http.ResponseWriter, r *http.Request, work func() error) error {
 			w.Header().Del(finalizingHeader)
 		}
 	}
+}
+
+func interruptedUpload(w http.ResponseWriter) {
+	failure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
 }
 
 func unavailable(w http.ResponseWriter) {
@@ -420,12 +442,14 @@ func writeRecord(path string, data []byte, durable bool) error {
 // appendUpload adds bytes at the accepted offset and returns the digest if the
 // upload is complete and every byte was hashed. A cut request keeps its prefix.
 func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Reader) (int64, string, error) {
+	// Network reads are independent of stored-byte progress.
+	src := uploadRequestBody{contextReader{context.WithValue(ctx, progressKey{}, nil), body}}
 	path := s.uploadPath(info.ID)
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) && info.Offset == info.Size {
 		// placeUpload renamed the verified bytes to their blob and stopped
 		// before clearing the record (readUpload checked the blob's size).
-		if _, err := io.ReadFull(body, make([]byte, 1)); err != io.EOF {
+		if _, err := io.ReadFull(src, make([]byte, 1)); err != io.EOF {
 			return info.Offset, "", cmp.Or(err, errExcessUpload)
 		}
 		return info.Offset, info.ID, nil
@@ -445,16 +469,14 @@ func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Rea
 	if at == info.Offset {
 		dst = io.MultiWriter(dst, h)
 	}
-	// The body's reads are network progress, not reads of stored bytes.
-	src := contextReader{context.WithValue(ctx, progressKey{}, nil), body}
 	remaining := info.Size - info.Offset
-	n, readErr := io.Copy(dst, io.LimitReader(src, remaining))
-	if readErr == nil && n == remaining {
+	n, copyErr := io.Copy(dst, io.LimitReader(src, remaining))
+	if copyErr == nil && n == remaining {
 		var extra [1]byte
 		if _, err := io.ReadFull(src, extra[:]); err == nil {
-			return info.Offset, "", errors.Join(errExcessUpload, f.Truncate(info.Offset))
+			return info.Offset, "", cmp.Or(f.Truncate(info.Offset), errExcessUpload)
 		} else if err != io.EOF {
-			readErr = err
+			copyErr = err
 		}
 	}
 	end := info.Offset + n
@@ -465,10 +487,10 @@ func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Rea
 	if at == info.Offset {
 		saveDigest(path, h, end)
 		if end == info.Size {
-			return end, hex.EncodeToString(h.Sum(nil)), readErr
+			return end, hex.EncodeToString(h.Sum(nil)), copyErr
 		}
 	}
-	return end, "", readErr
+	return end, "", copyErr
 }
 
 func (s *Store) verifyUpload(ctx context.Context, ref Ref) error {
