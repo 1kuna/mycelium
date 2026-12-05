@@ -73,6 +73,21 @@ class GoTestProfileTests(unittest.TestCase):
             self.assertFalse((root / 'gate-result.txt').exists())
             self.assertEqual((root / 'gate-failures.txt').read_text(), 'gate full execution: exit 7\n')
 
+    def test_missing_tools_are_reported_before_go_runs(self):
+        script = Path(__file__).resolve().with_name('go-test-profile.sh')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            go = root / 'go'
+            go.write_text('#!/bin/sh\nprintf started > started\n')
+            go.chmod(0o755)
+            run = subprocess.run(['/bin/bash', str(script)], cwd=root,
+                                 env={'PATH': folder}, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 127, run.stderr)
+            self.assertEqual(run.stderr.splitlines(), [
+                f'go test: missing required tool: {tool}' for tool in ('git', 'python3', 'uv')
+            ])
+            self.assertFalse((root / 'started').exists())
+
     def test_timeout_and_exit(self):
         script = Path(__file__).resolve().with_name('go-test-profile.sh')
         with tempfile.TemporaryDirectory() as folder:
