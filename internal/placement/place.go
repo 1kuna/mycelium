@@ -124,7 +124,7 @@ func Place(s Snapshot, clock Clock) Plan {
 		for _, j := range g {
 			var open []string
 			for _, r := range p.rooms {
-				if _, reason := p.fit(j, r); reason.Kind == "" {
+				if _, reason := p.fitKeeping(j, r, nil, true); reason.Kind == "" {
 					open = append(open, r.m.ID)
 				}
 			}
@@ -166,6 +166,26 @@ func (p *pass) weight(project string) float64 {
 	return 1
 }
 
+type rank struct {
+	tier   int
+	weight float64
+}
+
+func (a rank) compare(b rank) int {
+	return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(b.weight, a.weight))
+}
+
+func (p *pass) rank(j *Job) rank {
+	return rank{p.tiers[j.ID], p.weight(j.Project)}
+}
+
+func (p *pass) holderRank(h *holder) rank {
+	if h.buildDemand != nil {
+		return p.rank(h.buildDemand)
+	}
+	return rank{h.tier, p.weight(h.job.Project)}
+}
+
 func (p *pass) serviceKey(j *Job) serviceKey {
 	return serviceKey{p.tiers[j.ID], j.Family(), j.Project}
 }
@@ -189,8 +209,7 @@ func (p *pass) next() *Job {
 	var head *Job
 	for k, g := range p.groups {
 		j := g[0]
-		if head == nil || cmp.Or(cmp.Compare(k.tier, best.tier),
-			cmp.Compare(p.weight(head.Project), p.weight(j.Project)),
+		if head == nil || cmp.Or(p.rank(j).compare(p.rank(head)),
 			prefer(j.ReleasedMove, head.ReleasedMove), prefer(j.MaintenanceResume, head.MaintenanceResume),
 			cmp.Compare(p.fairness(j), p.fairness(head)),
 			j.QueuedAt.Compare(head.QueuedAt), cmp.Compare(j.ID, head.ID)) < 0 {
@@ -436,10 +455,10 @@ type route struct {
 // variant ID (backend, then card). Fences are checked card by card, so a
 // flexible job takes an idle sibling before it waits on a fenced card.
 func (p *pass) fit(j *Job, r *room) (*route, Reason) {
-	return p.fitKeeping(j, r, nil)
+	return p.fitKeeping(j, r, nil, false)
 }
 
-func (p *pass) fitKeeping(j *Job, r *room, preserves func(*route) Reason) (*route, Reason) {
+func (p *pass) fitKeeping(j *Job, r *room, preserves func(*route) Reason, rankBuilds bool) (*route, Reason) {
 	rts, whys, why := p.views(j, r, preserves)
 	if why.Kind != "" {
 		return nil, why
@@ -453,6 +472,12 @@ func (p *pass) fitKeeping(j *Job, r *room, preserves func(*route) Reason) (*rout
 	}
 	for i, rt := range rts {
 		reason := whys[i]
+		// In the openings scan, give each live build the best rank it serves.
+		// Recompute from the build owner's rank on every snapshot.
+		if rankBuilds && rt != nil && rt.sharesBuild() && (reason.Kind == Preparing || reason.Code == "host_cooldown") &&
+			p.rank(j).compare(p.holderRank(rt.build)) < 0 {
+			rt.build.buildDemand = j
+		}
 		if rt != nil && groupBest != nil && rt.variant != groupBest.variant {
 			keepGroup()
 		}

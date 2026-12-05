@@ -141,7 +141,8 @@ func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bo
 		known := !h.end.IsZero()
 		released := known && !h.end.After(t) || h.stopping && (releasing || !t.Before(p.stopDeadline(h)))
 		if t.Equal(never) {
-			ahead := !p.outranks(head, h.job) && (h.job.Project != head.Project || h.tier < p.tiers[head.ID] || compareQueueOrder(h.job, head) < 0)
+			rank, rankedBy := p.holderRank(h), cmp.Or(h.buildDemand, h.job)
+			ahead := p.rank(head).compare(rank) >= 0 && (rankedBy.Project != head.Project || rank.tier < p.tiers[head.ID] || compareQueueOrder(rankedBy, head) < 0)
 			released = known && !h.pass || h.stopping || i < held && !h.job.Unbounded && (h.pass || ahead || !h.start.After(head.waitingSince()))
 		}
 		// The payload takes over from its build. Both still have to fit
@@ -433,8 +434,7 @@ func (p *pass) allows(i int, j *Job, rt *route) bool {
 // outranks is MY-70's rank: a higher tier, or the same tier and a higher
 // project weight.
 func (p *pass) outranks(a, b *Job) bool {
-	ta, tb := p.tiers[a.ID], p.tiers[b.ID]
-	return ta < tb || ta == tb && p.weight(a.Project) > p.weight(b.Project)
+	return p.rank(a).compare(p.rank(b)) < 0
 }
 
 // endsBefore is timed backfill: finite work with a measured duration that
@@ -560,7 +560,7 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 			// own card, never on a sibling card.
 			_, onSetup := h.cards[setupID(rt)]
 			switch {
-			case h.pass || h.prep != nil && h.prep.Launch == "" || h.tier <= tier && h.stopFor != j.ID || rt.setup != nil && h.prep == nil && !onSetup && len(h.cards) > 0:
+			case h.pass || h.prep != nil && h.prep.Launch == "" || p.holderRank(h).tier <= tier && h.stopFor != j.ID || rt.setup != nil && h.prep == nil && !onSetup && len(h.cards) > 0:
 			case !h.stopping && (p.protected(h) || j.Class == "deadline" && h.prep == nil && !h.job.Resumable):
 				// Repeat-stop grace (batchPreemptible): work production has
 				// stopped twice gets one stop grace from its new start.
@@ -645,7 +645,7 @@ func (p *pass) choose(j *Job, r *room, credit, candidates []*holder) []*holder {
 			continue
 		}
 		over := p.excess(j, r, h)
-		if single == nil || cmp.Or(cmp.Compare(single.tier, h.tier), cmp.Compare(over, excess), cmp.Compare(h.job.ID, single.job.ID)) < 0 {
+		if single == nil || cmp.Or(cmp.Compare(p.holderRank(single).tier, p.holderRank(h).tier), cmp.Compare(over, excess), cmp.Compare(h.job.ID, single.job.ID)) < 0 {
 			single, excess = h, over
 		}
 	}
@@ -653,7 +653,9 @@ func (p *pass) choose(j *Job, r *room, credit, candidates []*holder) []*holder {
 		return append(credit, single)
 	}
 	order := slices.Clone(candidates)
-	slices.SortFunc(order, func(a, b *holder) int { return cmp.Or(cmp.Compare(b.tier, a.tier), cmp.Compare(a.job.ID, b.job.ID)) })
+	slices.SortFunc(order, func(a, b *holder) int {
+		return cmp.Or(cmp.Compare(p.holderRank(b).tier, p.holderRank(a).tier), cmp.Compare(a.job.ID, b.job.ID))
+	})
 	// The reported shortfall is one route's; when taking only what frees it
 	// isn't enough, another route may need another dimension, so take every
 	// candidate in order and drop the redundant ones below.
@@ -1011,7 +1013,7 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 					c.slack += h.cardUse[c.ID]
 				}
 			case h.prep != nil:
-				trial.holdPreparation(h.job, h.prep, h.tier, h.pass)
+				trial.holdPreparation(h.job, h.prep, p.holderRank(h).tier, h.pass)
 			case h.pass:
 				// A start made earlier in this pass keeps its custody and tier.
 				trial.ram -= h.ram
@@ -1047,7 +1049,7 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 			return keptFor(r, f)
 		}
 		return Reason{}
-	})
+	}, false)
 }
 
 func keptFor(r *room, f fence) Reason {

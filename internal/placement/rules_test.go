@@ -227,14 +227,37 @@ func TestBackfillTurns(t *testing.T) {
 		back := Job{ID: "back", Project: "light", Class: "production", History: []Run{{Platform: amdCPU, RAM: 8}}}
 		policy := Policy{Projects: map[string]Project{"heavy": {Weight: 4}}}
 		for _, tc := range []struct {
-			build    string
-			wait     string
-			prepares int
-		}{{"issued", "preparing", 1}, {"shared", "preparing", 0}, {"shared during cooldown", "host_cooldown", 0}} {
+			build      string
+			wait       string
+			prepares   int
+			backRecipe string
+		}{{"issued", "preparing", 1, ""}, {"shared", "preparing", 0, ""}, {"shared during cooldown", "host_cooldown", 0, ""},
+			{"shared build inherits the head's rank", "preparing", 0, "unrelated"}} {
 			t.Run(tc.build, func(t *testing.T) {
 				s := Snapshot{Machines: []Machine{m}, Jobs: []Job{head, back}, Policy: policy}
 				if tc.prepares == 0 {
 					s.Machines[0].Preparing = []Preparation{{Job: "other", Environment: "recipe", Launch: "build", Cores: 1, Started: t0}}
+				}
+				if tc.backRecipe != "" {
+					s.Machines[0].Preparing[0].Class = "experiment"
+					s.Jobs[1].Environment = tc.backRecipe
+					s.Jobs[1].History = []Run{{Platform: amdCPU, RAM: 4}}
+					got := Place(s, at)
+					if got.Waiting["head"].Code != "preparing" || got.Waiting["back"].Code != "build_turn" || len(got.Starts)+len(got.Stops)+len(got.Prepares) != 0 {
+						t.Fatalf("waiting for shared build: %+v", got)
+					}
+					s.Jobs[0].Paused = true
+					got = Place(s, at)
+					if len(got.Stops) != 1 || got.Stops[0].Preparation != "build" || got.Stops[0].For != "back" {
+						t.Errorf("build without the head: %+v", got)
+					}
+					s.Jobs[0].Paused = false
+					s.Machines[0].Preparing, s.Machines[0].Environments = nil, []string{"recipe"}
+					got = Place(s, fixed(at.Now().Add(2*time.Second)))
+					if len(got.Starts) != 1 || got.Starts[0].Job != "head" || len(got.Stops) != 0 {
+						t.Fatalf("shared build finished: %+v", got)
+					}
+					return
 				}
 				if tc.wait == "host_cooldown" {
 					s.Jobs[0].Needs.AvoidUntil = map[string]time.Time{m.ID: at.Now().Add(time.Second)}
