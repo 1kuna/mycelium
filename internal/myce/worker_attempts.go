@@ -266,7 +266,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 	}
 	finish := func(err error) {
 		a.mu.Lock()
-		a.diagnostics.FileTransfer = s.fileTransfer
+		a.diagnostics.FileTransfer = s.state.FileTransfer.fileTransferOutcome
 		a.err, a.finished = err, true
 		a.mu.Unlock()
 	}
@@ -306,6 +306,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			p.refreshEscapers(now)
 			select {
 			case f := <-p.done:
+				if p.custodian != nil {
+					p.custodian.updateStore(s)
+				}
 				w.control.remove(p.job)
 				p = nil
 				if f.err != nil {
@@ -406,6 +409,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						}
 						preparationRetryAt = w.Clock.Now().Add(delay)
 					}
+					s.recordCheckpointConversion(err)
 					a.mu.Lock()
 					d = a.directive
 					a.mu.Unlock()
@@ -526,7 +530,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			report.Resources = s.state.Result.Resources
 		}
 		report.ApplicationProgress = readApplicationProgress(s.dir, a.job, w.Clock.Now())
-		diagnostics := Machine{CheckpointUnavailable: s.checkpointUnavailable, FileTransferError: s.fileError, FileTransfer: s.fileTransfer}
+		diagnostics := Machine{CheckpointUnavailable: s.checkpointUnavailable, FileTransferError: s.fileError, FileTransfer: s.state.FileTransfer.fileTransferOutcome}
 		if diagnostics.FileTransferError == "" && s.inputTransferRecovering.Load() {
 			diagnostics.FileTransferError = inputTransferRecoveringReason
 		}
@@ -548,6 +552,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			if !errors.Is(err, errCheckpointIOPending) {
 				recoveryProgress = false
 			}
+			if report.Started && activeJob.LegacyCheckpointLayout != "" && err != nil && !errors.Is(err, errCheckpointIOPending) {
+				s.recordCheckpointConversion(conversionError(report.Progress, "scan", err))
+			}
 			if !activeJob.Spec.localFirst() {
 				w.observeStorageError(err)
 			}
@@ -561,6 +568,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			}
 		}
 		a.mu.Lock()
+		report.fileTransfer = s.state.FileTransfer
 		a.report, a.diagnostics = report, diagnostics
 		a.released = canRelease && (!a.job.Spec.ephemeral() || s.state.WorkerDataCleanup != nil && s.state.WorkerDataCleanup.State == "complete")
 		releasedLocally := a.released
@@ -571,7 +579,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		}
 		if a.job.Spec.ephemeral() && canRelease && !s.extensionFiles.inFlight() {
 			done, err := w.finishEphemeralAttempt(ioCtx, s, connected)
-			if err != nil && s.fileTransfer.State == 0 {
+			if err != nil && s.state.FileTransfer.State == 0 {
 				s.noteFilePublicationPending("ephemeral data cleanup or result transfer pending")
 			}
 			if done {
@@ -586,6 +594,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			publicationStarted = w.Clock.Now()
 			var err error
 			resultReady := p == nil && s.state.Result != nil
+			if resultReady {
+				s.state.Result.fileTransfer = s.state.FileTransfer
+			}
 			move := resultReady && attemptResultMoves(d, s.state.Result)
 			finalFileGeneration := activeJob.Spec.localFiles() && !d.UserCancel
 			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
@@ -664,6 +675,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						if errors.Is(e, errCheckpointIOPending) {
 							publication.transfer.State = fileTransferPending
 						}
+						if result.ExecutionEvidence != nil && result.ExecutionEvidence.Main == executionNotStarted && publication.transfer.Conversion == nil {
+							publication.transfer.Conversion = s.state.FileTransfer.Conversion
+						}
 						s.recordFilePublication(publication.transfer, "file publication pending; local results retained")
 						if e == nil {
 							s.state.Result = &finished
@@ -691,6 +705,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					finish(errors.New("mismatched publication result; custody retained"))
 					return
 				}
+				s.state.Result.fileTransfer = s.state.FileTransfer
 				err = w.Client.Call(ioCtx, "POST", "/api/workers/complete", s.state.Result, nil)
 				resultAcknowledged = err == nil
 			}

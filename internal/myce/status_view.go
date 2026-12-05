@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"fmt"
 	"maps"
 	"strings"
 	"time"
@@ -171,6 +172,19 @@ func JobStatusLine(j *Job) string {
 	}
 	if blocker.next != "" {
 		line += "; next: " + strings.Join(strings.Fields(blocker.next), " ")
+	}
+	if failure := j.CheckpointConversionFailure; failure != nil {
+		line += ". Checkpoint conversion"
+		if failure.AttemptedGeneration != nil {
+			line += fmt.Sprintf(" of generation %d", *failure.AttemptedGeneration)
+		}
+		line += fmt.Sprintf(" failed during %s (%s)", failure.Phase, failure.Reason)
+	}
+	if verified := j.LastVerifiedCheckpoint; verified != nil {
+		line += fmt.Sprintf(". Last verified checkpoint generation %d", verified.Generation)
+		if verified.At != nil {
+			line += " at " + verified.At.UTC().Format(time.RFC3339)
+		}
 	}
 	return line
 }

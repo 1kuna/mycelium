@@ -7,7 +7,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"mycelium/internal/jobfiles"
 )
@@ -66,12 +68,13 @@ func (w Worker) prepareCheckpointApp(ctx context.Context, j Job) (string, error)
 		return "", err
 	}
 	defer RemoveOwnedTree(stage)
-	save, err := readFileGeneration(root)
+	marker, err := readTimedFileGeneration(root)
 	if err != nil {
 		return "", err
 	}
-	if save.Generation > 0 {
-		prefix := generationDirectory(save.Generation) + "/" + legacyCheckpointFiles + "/"
+	save := marker.Checkpoint
+	if save.Number > 0 {
+		prefix := generationDirectory(save.Number) + "/" + legacyCheckpointFiles + "/"
 		files := FileManifest{}
 		for name, ref := range save.Files {
 			if legacy, ok := strings.CutPrefix(name, prefix); ok {
@@ -90,7 +93,7 @@ func (w Worker) prepareCheckpointApp(ctx context.Context, j Job) (string, error)
 			return "", err
 		}
 		if j.LegacyCheckpointLayout == "local_first" {
-			if err := writeCheckpointAck(stage, localFirstProtocol, FileCheckpoint{Generation: save.Generation, Files: files}); err != nil {
+			if err := writeCheckpointAck(stage, localFirstProtocol, FileCheckpoint{Generation: legacyCheckpointNumber(marker), Files: files}); err != nil {
 				return "", err
 			}
 		}
@@ -113,30 +116,35 @@ func (w Worker) migrateLegacyCheckpoint(ctx context.Context, old Job, stateDir s
 			return "", err
 		}
 	} else if err != nil {
-		return "", err
+		return "", conversionError(-1, "stage", err)
 	} else if !info.IsDir() {
-		return "", errors.New("invalid migrated checkpoint directory")
+		return "", conversionError(-1, "stage", errors.New("invalid migrated checkpoint directory"))
 	}
-	save, err := sendingFileGeneration(dest)
+	marker, err := sendingTimedFileGeneration(dest)
 	if err != nil {
-		return "", err
+		return "", conversionError(-1, "validate", err)
 	}
+	save := FileCheckpoint{Generation: marker.Checkpoint.Number, Files: marker.Checkpoint.Files}
 	if save.Generation < 0 {
 		save = FileCheckpoint{}
 	}
-	return dest, w.sendFileGeneration(ctx, local, save, true)
+	err = w.sendFileGeneration(ctx, local, save, true)
+	if err != nil && !errors.Is(err, errCheckpointMigrationDeferred) {
+		err = conversionError(legacyCheckpointNumber(marker), "publish", err)
+	}
+	return dest, err
 }
 
 func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, stateDir string) error {
 	if !modelRootLocalFilesystem(stateDir) {
-		return checkpointRefusal("checkpoint_storage_unsupported", "checkpoint migration requires local worker storage")
+		return conversionError(-1, "stage", checkpointRefusal("checkpoint_storage_unsupported", "checkpoint migration requires local worker storage"))
 	}
 	if err := os.MkdirAll(local.Checkpoint, 0700); err != nil {
-		return err
+		return conversionError(-1, "stage", err)
 	}
 	stage, err := os.MkdirTemp(local.Checkpoint, ".migration-*.tmp")
 	if err != nil {
-		return err
+		return conversionError(-1, "stage", err)
 	}
 	defer RemoveOwnedTree(stage)
 	var captured string
@@ -148,59 +156,58 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 		source.Checkpoint = filepath.Join(stage, "source")
 		captured, err = w.prepareFileCheckpoint(ctx, source, stateDir)
 		if err != nil {
-			return err
+			return conversionError(old.ResumeFiles.Generation, "copy", err)
 		}
 		save = *old.ResumeFiles
 		if old.Spec.localFirst() {
 			if err := os.Remove(filepath.Join(captured, checkpointAck)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+				return conversionError(save.Generation, "stage", err)
 			}
 		}
 	} else if !old.FileTransport {
 		source, err := selectCheckpointCopySource(old)
 		if old.legacyModelSource != nil && (err != nil || source != *old.legacyModelSource) {
-			return errors.Join(errors.New("legacy checkpoint source changed during model preparation"), err)
+			return conversionError(old.legacyModelSource.generation, "scan", errors.Join(errors.New("legacy checkpoint source changed during model preparation"), err))
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return conversionError(-1, "scan", err)
 		}
 		if err == nil && source.generation >= 0 {
-			legacy, err := jobfiles.ReadLegacy(ctx, source.path, jobfiles.LegacyImplicit, source.path == old.Checkpoint)
+			if belowCheckpointFloor(&old, source.generation) {
+				return &CheckpointFloorMissing{Required: checkpointResumeFloor(&old), Observed: source.generation}
+			}
+			captured, err = os.MkdirTemp(stage, ".legacy-*.tmp")
 			if err != nil {
-				return err
+				return conversionError(source.generation, "stage", err)
+			}
+			legacy, err := w.captureConversion(ctx, source.path, captured, jobfiles.LegacyImplicit, source.path == old.Checkpoint)
+			if err != nil {
+				return conversionError(source.generation, "copy", err)
 			}
 			if legacy.Number != source.generation {
-				return checkpointRefusal("checkpoint_generation_invalid", "legacy checkpoint changed during migration")
+				return conversionError(source.generation, "validate", jobfiles.ErrIntegrity)
 			}
 			save = FileCheckpoint{Generation: legacy.Number, Files: legacy.Files}
-			if belowCheckpointFloor(&old, save.Generation) {
-				return &CheckpointFloorMissing{Required: checkpointResumeFloor(&old), Observed: save.Generation}
-			}
-			release, err := w.diskBudget.reserve(ctx, stage, manifestDiskBytes(save.Files), 0)
-			if err != nil {
-				return err
-			}
-			defer release()
-			if _, err := jobfiles.ConvertLegacy(ctx, source.path, stage, jobfiles.LegacyImplicit, legacy); err != nil {
-				return err
-			}
 		}
 	}
 	if belowCheckpointFloor(&old, save.Generation) {
 		return &CheckpointFloorMissing{Required: checkpointResumeFloor(&old), Observed: save.Generation}
 	}
 	if captured != "" {
-		if err := stageConvertedGeneration(ctx, stage, captured, save, max(1, save.Generation), checkpointAppLayout(old)); err != nil {
-			return err
+		if err := jobfiles.InstallLegacy(ctx, stage, captured, checkpointAppLayout(old), jobFileGeneration(save), max(1, save.Generation)); err != nil {
+			return conversionError(save.Generation, "install", err)
 		}
 		if err := RemoveOwnedTree(filepath.Join(stage, "source")); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return conversionError(save.Generation, "stage", err)
 		}
 	}
 	if err := renameStoragePath(ctx, stage, attemptCheckpoint(local)); err != nil {
-		return err
+		return conversionError(save.Generation, "install", err)
 	}
-	return syncWorkerDir(local.Checkpoint)
+	if err := syncWorkerDir(local.Checkpoint); err != nil {
+		return conversionError(save.Generation, "sync", err)
+	}
+	return nil
 }
 
 func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, error) {
@@ -210,27 +217,24 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	if _, err := os.Lstat(view); errors.Is(err, os.ErrNotExist) {
 		return w.publishFileGeneration(ctx, j)
 	} else if err != nil {
-		return 0, err
+		return 0, conversionError(-1, "open_source", err)
 	}
 	marker, err := sendingTimedFileGeneration(root)
 	if err != nil {
-		return 0, err
+		return 0, conversionError(-1, "validate", err)
 	}
 	current := FileCheckpoint{Generation: marker.Checkpoint.Number, Files: marker.Checkpoint.Files}
+	attempted := legacyCheckpointNumber(marker)
 	if j.CheckpointMigration {
 		// The compatibility view is writable, but the staged generation
 		// remains unchanged until the queue accepts this exact migration.
 		if _, err := os.Stat(filepath.Join(root, checkpointAck)); errors.Is(err, os.ErrNotExist) {
 			if err := w.sendDirectCheckpoint(ctx, j, w.fileCheckpointPublication(j, current, true)); err != nil {
-				return 0, err
+				return 0, conversionError(attempted, "publish", err)
 			}
 		} else if err != nil {
-			return 0, err
+			return 0, conversionError(attempted, "publish", err)
 		}
-	}
-	previousLegacy := current.Generation
-	if marker.Checkpoint.LegacyNumber != nil {
-		previousLegacy = *marker.Checkpoint.LegacyNumber
 	}
 	var newest int64
 	if j.LegacyCheckpointLayout == "local_first" {
@@ -239,78 +243,155 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 		newest, err = checkpointProgress(view)
 	}
 	if err != nil {
-		return 0, err
+		return 0, conversionError(newest, "scan", err)
 	}
-	if newest > previousLegacy || newest == 0 && previousLegacy == 0 {
-		legacy, err := jobfiles.ReadLegacy(ctx, view, j.LegacyCheckpointLayout, false)
+	if newest > attempted || newest == 0 && attempted == 0 {
+		captured, err := os.MkdirTemp(root, ".legacy-*.tmp")
 		if err != nil {
-			return 0, err
+			return 0, conversionError(newest, "stage", err)
 		}
-		save := FileCheckpoint{Generation: legacy.Number, Files: legacy.Files}
-		if save.Generation >= previousLegacy && !jobfiles.SameLegacyPayload(legacy, marker.Checkpoint.Generation) {
+		defer RemoveOwnedTree(captured)
+		legacy, err := w.captureConversion(ctx, view, captured, j.LegacyCheckpointLayout, false)
+		if err != nil {
+			return 0, conversionError(newest, "copy", err)
+		}
+		if legacy.Number < newest {
+			return 0, conversionError(newest, "validate", jobfiles.ErrIntegrity)
+		}
+		if !jobfiles.SameLegacyPayload(legacy, marker.Checkpoint.Generation) {
 			if current.Generation == math.MaxInt64 {
-				return 0, errInvalidCheckpointGeneration
+				return 0, conversionError(legacy.Number, "install", errInvalidCheckpointGeneration)
 			}
-			next := max(1, save.Generation, current.Generation+1)
-			release, err := w.diskBudget.reserve(ctx, root, manifestDiskBytes(save.Files), 0)
-			if err != nil {
-				return 0, err
+			next := max(1, legacy.Number, current.Generation+1)
+			if err := jobfiles.InstallLegacy(ctx, root, captured, j.LegacyCheckpointLayout, legacy, next); err != nil {
+				return 0, conversionError(legacy.Number, "install", err)
 			}
-			_, err = jobfiles.ConvertLegacyAt(ctx, view, root, j.LegacyCheckpointLayout, legacy, next)
-			release()
-			if err != nil {
-				return 0, err
-			}
+			attempted = legacy.Number
 			w.storageObserver.sample()
 		}
 	}
 	published, err := w.publishFileGeneration(ctx, j)
-	if err != nil || published <= 0 || j.LegacyCheckpointLayout != "local_first" {
-		return published, err
-	}
-	save, err := readFileGeneration(root)
 	if err != nil {
-		return 0, err
+		return 0, conversionError(attempted, "publish", err)
+	}
+	if published <= 0 || j.LegacyCheckpointLayout != "local_first" {
+		return published, nil
+	}
+	marker, err = readTimedFileGeneration(root)
+	if err != nil {
+		return 0, conversionError(attempted, "publish", err)
 	}
 	markerPath := filepath.Join(generationDirectory(published), legacyCheckpointFiles, generationMarker)
-	legacy := FileCheckpoint{Generation: published, Files: FileManifest{generationMarker: save.Files[markerPath]}}
-	return published, writeCheckpointAck(view, localFirstProtocol, legacy)
+	legacy := FileCheckpoint{Generation: legacyCheckpointNumber(marker), Files: FileManifest{generationMarker: marker.Checkpoint.Files[markerPath]}}
+	if err := writeCheckpointAck(view, localFirstProtocol, legacy); err != nil {
+		return published, conversionError(legacy.Generation, "publish", err)
+	}
+	return published, nil
 }
 
-// The legacy working files stay unchanged below the normal generation
-// directory. The manifest records the digest of each byte-for-byte copy.
-func stageConvertedGeneration(ctx context.Context, dir, captured string, save FileCheckpoint, n int64, layout string) error {
-	generation := generationDirectory(n)
-	parent := filepath.Join(dir, generation)
-	destination := filepath.Join(parent, legacyCheckpointFiles)
-	if err := os.MkdirAll(parent, 0700); err != nil {
-		return err
+func legacyCheckpointNumber(marker jobfiles.Marker) int64 {
+	if n := marker.Checkpoint.LegacyNumber; n != nil {
+		return *n
 	}
-	if _, err := os.Lstat(destination); errors.Is(err, os.ErrNotExist) {
-		if err := renameStoragePath(ctx, captured, destination); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
+	return marker.Checkpoint.Number
+}
+
+func (w Worker) captureConversion(ctx context.Context, source, stage, layout string, jobRoot bool) (jobfiles.Generation, error) {
+	return jobfiles.CaptureLegacy(ctx, source, stage, layout, jobRoot, func(bytes int64) (func(), error) {
+		return w.diskBudget.reserve(ctx, stage, uint64(bytes), 0)
+	})
+}
+
+type CheckpointConversionFailure struct {
+	AttemptedGeneration *int64 `json:"attempted_generation,omitempty"`
+	Phase               string `json:"phase"`
+	Reason              string `json:"reason"`
+}
+
+type VerifiedCheckpoint struct {
+	Generation int64      `json:"generation"`
+	At         *time.Time `json:"at,omitempty"`
+}
+
+type checkpointConversionError struct {
+	*jobfiles.LegacyError
+	generation int64
+}
+
+func conversionError(generation int64, phase string, err error) error {
+	var operation *jobfiles.LegacyError
+	if !errors.As(err, &operation) {
+		operation = &jobfiles.LegacyError{Phase: phase, Err: err}
+	}
+	return &checkpointConversionError{LegacyError: operation, generation: generation}
+}
+
+func checkpointConversionFailure(err error) *CheckpointConversionFailure {
+	var failure *checkpointConversionError
+	if !errors.As(err, &failure) {
+		return nil
+	}
+	reason := stagingErrorName(failure.Err)
+	var capacity *stagingCapacityError
+	switch {
+	case errors.Is(err, jobfiles.ErrGenerationInvalid), errors.Is(err, errInvalidCheckpointGeneration):
+		reason = "invalid_generation"
+	case errors.As(err, &capacity):
+		reason = "insufficient_disk_space"
+	case errors.Is(err, errCheckpointMirrorPending):
+		reason = "verification_pending"
+	case errors.Is(err, errDeliveryDestination):
+		reason = "storage_unreachable"
+	}
+	value := &CheckpointConversionFailure{Phase: failure.Phase, Reason: reason}
+	if failure.generation >= 0 {
+		value.AttemptedGeneration = &failure.generation
+	}
+	return value
+}
+
+func retainCheckpointConversion(j *Job, failure *CheckpointConversionFailure) {
+	if !j.CheckpointMigration && !j.Spec.localFiles() {
+		return
+	}
+	j.CheckpointConversionFailure = safeCheckpointConversionFailure(failure)
+	if failure == nil || j.LastVerifiedCheckpoint != nil {
+		return
+	}
+	attempt, save := bestFileCheckpointAttempt(j)
+	// Until conversion is accepted, a NAS-only save is recorded as a
+	// positive resume floor. A generation-zero target can exist without a save.
+	generation := checkpointResumeFloor(j)
+	if generation > 0 {
+		attempt = j.CheckpointTarget.Attempt
+	} else if save != nil {
+		generation = save.Generation
 	} else {
-		// A previous writer can have installed the directory before syncing
-		// the marker. Reuse it only for a byte-identical generation.
-		for name, ref := range save.Files {
-			if err := verifyFile(ctx, filepath.Join(destination, name), ref); err != nil {
-				return err
-			}
+		return
+	}
+	verified := &VerifiedCheckpoint{Generation: generation}
+	if mirror := j.CheckpointMirrors[checkpointMirrorKey(attempt, generation)]; mirror != nil && mirror.Delivery != nil && mirror.Delivery.State == "verified" {
+		verified.At = mirror.Delivery.VerifiedAt
+	}
+	j.LastVerifiedCheckpoint = verified
+}
+
+func safeCheckpointConversionFailure(failure *CheckpointConversionFailure) *CheckpointConversionFailure {
+	if failure == nil {
+		return nil
+	}
+	value := *failure
+	switch value.Phase {
+	case "open_source", "scan", "stage", "copy", "validate", "sync", "install", "publish":
+	default:
+		value.Phase = "unknown"
+	}
+	switch value.Reason {
+	case "invalid_generation", "insufficient_disk_space", "verification_pending":
+	default:
+		if !slices.Contains(stagingErrors, value.Reason) {
+			value.Reason = "io_error"
 		}
 	}
-	files := make(FileManifest, len(save.Files))
-	for name, ref := range save.Files {
-		files[filepath.Join(generation, legacyCheckpointFiles, name)] = ref
-	}
-	marker := jobfiles.Marker{Protocol: localFilesProtocol}
-	marker.Checkpoint.Generation = jobFileGeneration(FileCheckpoint{Generation: n, Files: files})
-	marker.Checkpoint.LegacyNumber = &save.Generation
-	marker.Checkpoint.LegacyLayout = layout
-	if err := syncModelDirectoryContext(ctx, parent); err != nil {
-		return err
-	}
-	return saveWorkerJSON(dir, generationMarker, marker)
+	return &value
 }

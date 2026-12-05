@@ -100,6 +100,11 @@ func (q *Queue) recordFileGeneration(j *Job, p checkpointPublication) {
 		j.FileCheckpoints = make(map[int]FileCheckpoint)
 	}
 	j.FileCheckpoints[p.Attempt] = p.Checkpoint
+	if j.LegacyCheckpointLayout != "" {
+		now := q.clock.Now()
+		j.LastVerifiedCheckpoint = &VerifiedCheckpoint{Generation: p.Checkpoint.Generation, At: &now}
+		j.CheckpointConversionFailure = nil
+	}
 	j.Progress = max(j.Progress, p.Checkpoint.Generation)
 	if !migrating || j.CheckpointTarget == nil {
 		noteCheckpointTarget(j, allocationMachine(q.s.Machines[p.Machine], devices), p.Attempt, p.Checkpoint.Generation)

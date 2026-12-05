@@ -2,7 +2,9 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
@@ -65,6 +69,99 @@ func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
 	if got := bestFileCheckpoint(job(t, q, saved.ID)); got != nil {
 		t.Fatalf("legacy publication changed the floor: %v", got)
 	}
+	t.Run("replacement leaves verified save usable", func(t *testing.T) {
+		// Continue the now-migrated attempt with a legacy writer that declares
+		// its payload digest. Replacing the file during capture must fail closed.
+		if err := q.update(func() error {
+			q.touchJob(assigned.ID).LegacyCheckpointLayout = "local_first"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		j := *job(t, q, assigned.ID)
+		j.Checkpoint = t.TempDir()
+		root, view := attemptCheckpoint(j), checkpointAppDirectory(j)
+		if err := os.MkdirAll(view, 0700); err != nil {
+			t.Fatal(err)
+		}
+		write := func(name string, data []byte) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(view, name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		save := func(n int64) string {
+			t.Helper()
+			name := fmt.Sprintf("generation-%d.json", n)
+			write(name, fmt.Appendf(nil, `{"myce_checkpoint":{"generation":%d},"value":%d}`, n, n))
+			ref, err := IdentifyFile(filepath.Join(view, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker, err := json.Marshal(checkpointGeneration{Protocol: localFirstProtocol,
+				Checkpoint: FileCheckpoint{Generation: n, Files: FileManifest{name: ref}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(generationMarker, marker)
+			return name
+		}
+		// Restore the normal durability barrier after the original test's fence.
+		q.files.SyncDir = nil
+		w := localWorker(t, q, j)
+		save(1)
+		if published, err := w.publishCompatibleCheckpoint(ctx, j); err != nil || published != 1 {
+			t.Fatalf("first publication = %d, %v", published, err)
+		}
+		before := job(t, q, j.ID).LastVerifiedCheckpoint
+
+		name := save(2)
+		write(name+".tmp", []byte(`{"myce_checkpoint":{"generation":2},"value":3}`))
+		replaced := false
+		copyCtx := jobfiles.WithCopyProgress(ctx, func() {
+			if !replaced {
+				if err := os.Rename(filepath.Join(view, name+".tmp"), filepath.Join(view, name)); err != nil {
+					t.Fatal(err)
+				}
+				replaced = true
+			}
+		})
+		_, err := w.publishCompatibleCheckpoint(copyCtx, j)
+		if !replaced || !errors.Is(err, jobfiles.ErrIntegrity) {
+			t.Fatalf("replaced = %v, conversion error = %v", replaced, err)
+		}
+		report := AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session,
+			Started: true, fileTransfer: filePublicationOutcome(err)}
+		if _, err := w.checkin(ctx, Checkin{Machine: w.Machine, Attempts: []AttemptReport{report}}); err != nil {
+			t.Fatal(err)
+		}
+		status, err := w.Client.GetJobForStatus(ctx, j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure, verified := status.CheckpointConversionFailure, status.LastVerifiedCheckpoint
+		if failure == nil || failure.Phase != "copy" || failure.Reason != "identity_mismatch" ||
+			failure.AttemptedGeneration == nil || *failure.AttemptedGeneration != 2 ||
+			verified == nil || verified.Generation != 1 || verified.At == nil || before == nil || before.At == nil || !verified.At.Equal(*before.At) {
+			t.Fatalf("failure = %+v, last verified = %+v", failure, verified)
+		}
+		if entries, err := filepath.Glob(filepath.Join(root, "generation-*")); err != nil || len(entries) != 1 || filepath.Base(entries[0]) != "generation-1" {
+			t.Fatalf("generation directories after failure = %v, %v", entries, err)
+		}
+		accepted := bestFileCheckpoint(job(t, q, j.ID))
+		if save, err := readFileGeneration(root); err != nil || save.Generation != 1 || accepted == nil || accepted.Generation != 1 {
+			t.Fatalf("resume point changed after failure: local=%+v, accepted=%+v, err=%v", save, accepted, err)
+		}
+		save(3)
+		if published, err := w.publishCompatibleCheckpoint(ctx, j); err != nil || published != 3 {
+			t.Fatalf("later publication = %d, %v", published, err)
+		}
+		after := job(t, q, j.ID)
+		if after.LastVerifiedCheckpoint == nil || after.LastVerifiedCheckpoint.Generation != 3 || after.CheckpointConversionFailure != nil {
+			t.Fatalf("later verified save = %+v, failure = %+v", after.LastVerifiedCheckpoint, after.CheckpointConversionFailure)
+		}
+	})
+
 }
 
 func TestCheckpointMigrationResumesBothLegacyLayouts(t *testing.T) {

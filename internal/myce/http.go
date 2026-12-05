@@ -446,7 +446,13 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			c.Machine.AwakeAssertion = &held
 		}
 		acceptPayloadDiskAllocation(&c, r.Header.Get(payloadDiskAllocationHeader))
-		c.Machine.FileTransfer = readFileTransferOutcome(r.Header.Get(fileTransferOutcomeHeader))
+		evidence := readFileTransferEvidence(r.Header.Get(fileTransferOutcomeHeader))
+		c.Machine.FileTransfer = evidence.fileTransferOutcome
+		for i, failure := range evidence.Attempts {
+			if i >= 0 && i < len(c.Attempts) {
+				c.Attempts[i].fileTransfer.Conversion = safeCheckpointConversionFailure(failure)
+			}
+		}
 		if value := r.Header.Get(checkinPeriodHeader); value != "" {
 			period, err := time.ParseDuration(value)
 			if err != nil || period <= 0 || period > time.Duration(1<<63-1)/2 {
@@ -531,6 +537,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
+		c.fileTransfer = readFileTransferEvidence(r.Header.Get(fileTransferOutcomeHeader)).filePublicationEvidence
 		if c.PayloadDiskPressure == nil {
 			c.PayloadDiskPressure = decodePayloadDiskPressure(r.Header.Get(payloadDiskPressureHeader))
 		}
@@ -1033,12 +1040,21 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	workerCheckin = workerCheckin && path == "/api/workers/checkin"
 	var payloadDiskUnit uint64
 	var awake *bool
-	var fileTransfer fileTransferOutcome
+	var fileEvidence fileTransferEvidence
 	if workerCheckin {
 		// The queue's status fields are not part of the strict check-in body.
 		checkin.Machine.EphemeralRefusal = ""
 		awake, checkin.Machine.AwakeAssertion = checkin.Machine.AwakeAssertion, nil
-		fileTransfer, checkin.Machine.FileTransfer = checkin.Machine.FileTransfer, fileTransferOutcome{}
+		fileEvidence.fileTransferOutcome = checkin.Machine.FileTransfer
+		checkin.Machine.FileTransfer = fileTransferOutcome{}
+		for i, report := range checkin.Attempts {
+			if failure := report.fileTransfer.Conversion; failure != nil {
+				if fileEvidence.Attempts == nil {
+					fileEvidence.Attempts = make(map[int]*CheckpointConversionFailure)
+				}
+				fileEvidence.Attempts[i] = failure
+			}
+		}
 		checkin, payloadDiskUnit = payloadDiskCheckinWire(checkin)
 		in = checkin
 	}
@@ -1056,6 +1072,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			if v != nil {
 				result = *v
 			}
+		}
+		if result.fileTransfer.Conversion != nil {
+			fileEvidence.Conversion = result.fileTransfer.Conversion
 		}
 		if result.PayloadDiskPressure != nil {
 			diskPressure, _ = json.Marshal(result.PayloadDiskPressure)
@@ -1096,6 +1115,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "myce/"+BuildVersion)
+	if value := fileEvidence.header(); value != "" {
+		req.Header.Set(fileTransferOutcomeHeader, value)
+	}
 	if path == "/api/workers/complete" {
 		if cpuFinalWindow {
 			req.Header.Set(cpuFinalWindowHeader, "1")
@@ -1117,10 +1139,6 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 				value = "held"
 			}
 			req.Header.Set(workerAwakeHeader, value)
-		}
-		if fileTransfer.State != 0 {
-			outcome, _ := json.Marshal(fileTransfer)
-			req.Header.Set(fileTransferOutcomeHeader, string(outcome))
 		}
 		if payloadDiskUnit > 0 {
 			req.Header.Set(payloadDiskAllocationHeader, strconv.FormatUint(payloadDiskUnit, 10))
