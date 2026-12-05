@@ -298,11 +298,18 @@ maintenance you created.
 When a rollout stops in `worker_update` or `worker_health` and the worker
 has been restored to its pre-update signed release, use the operation ID
 from `myce status` and the publisher's signed manifest for the restored
-release.
+release. Run the command on the recovered host as the worker service account,
+using a CLI that supports `fleet close` and the installed worker config.
 
 ```sh
-myce fleet close --release-manifest SIGNED_MANIFEST.json OPERATION
+myce fleet close --config WORKER_CONFIG --release-manifest SIGNED_MANIFEST.json OPERATION
 ```
+
+Close holds the local update lock through the queue decision, after checking
+the worker's installed binary and service-manager process. Let an active
+update helper finish, and resolve any pending or unconfirmed restart before
+trying again. The queue cross-checks the local process and binary with the
+worker's current check-in.
 
 The queue verifies the manifest against its configured publisher key. The
 selected platform artifact must match the pre-update version and hash, the

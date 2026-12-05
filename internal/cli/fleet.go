@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -11,7 +12,7 @@ import (
 )
 
 const fleetUsage = "usage: myce fleet upgrade [--release VERSION] [--urgency normal|critical] [--host HOST]"
-const fleetCloseUsage = "usage: myce fleet close --release-manifest FILE OPERATION"
+const fleetCloseUsage = "usage: myce fleet close --config WORKER_CONFIG --release-manifest FILE OPERATION"
 
 func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) > 0 {
@@ -44,22 +45,21 @@ func fleetUpgradeCommand(ctx context.Context, args []string, out io.Writer) erro
 
 func fleetCloseCommand(ctx context.Context, args []string, out io.Writer) error {
 	f := flag.NewFlagSet("fleet close", flag.ContinueOnError)
-	authority := bindAuthority(f)
+	config := f.String("config", "", "the recovered worker's installed config")
 	manifest := f.String("release-manifest", "", "signed manifest for the restored worker release")
 	if err := ParseFlags(f, args); err != nil {
 		return err
 	}
-	if f.NArg() != 1 || *manifest == "" {
+	if f.NArg() != 1 || *config == "" || *manifest == "" {
 		return errors.New(fleetCloseUsage)
 	}
 	signed, err := os.ReadFile(*manifest)
 	if err != nil {
 		return err
 	}
-	client, err := authority.client()
+	closed, err := myce.CloseFleetUpgradeOnWorker(ctx, *config, f.Arg(0), signed)
 	if err != nil {
 		return err
 	}
-	request := myce.FleetCloseRequest{Operation: f.Arg(0), SignedRelease: signed}
-	return printQueueResponse[myce.FleetUpgradeStatus](ctx, client, "POST", "/api/fleet/upgrade/close", request, out)
+	return json.NewEncoder(out).Encode(closed)
 }

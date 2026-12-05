@@ -36,7 +36,7 @@ func (a API) registerFleetUpgrade(mux *requestMux) {
 		out, err := a.Queue.StartFleetUpgrade(request, r.Context())
 		respond(w, out, err)
 	})
-	mux.HandleFunc("POST /api/fleet/upgrade/close", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST "+fleetClosePath, func(w http.ResponseWriter, r *http.Request) {
 		var request FleetCloseRequest
 		if !decode(w, r, &request) {
 			return
