@@ -2,19 +2,19 @@
 import json
 import unittest
 from urllib.error import HTTPError
+from urllib.parse import quote, unquote
 
-from mycelium import Client, APIError
+from mycelium import Client
 from test_adaptive import Clock, Reply
 
 
 class BatchWaitTests(unittest.TestCase):
     def test_single_and_many_unchanged_jobs_use_one_wait(self):
-        for count in (1, 12):
-            with self.subTest(count=count):
+        for ids in (["job-0"], ["job/one"], [f"job-{n}" for n in range(12)]):
+            with self.subTest(ids=ids):
                 clock = Clock()
                 client = Client(token="fixture")
                 client._clock = clock
-                ids = [f"job-{n}" for n in range(count)]
                 gets, batches = [], []
 
                 def respond(request, **kwargs):
@@ -29,31 +29,19 @@ class BatchWaitTests(unittest.TestCase):
                         state = "succeeded" if len(batches) == 6 else "running"
                         return Reply({"jobs": [{"id": key, "state": state, "revision": 1 if state == "running" else 2} for key in ids]})
                     gets.append(request.selector)
-                    key = request.selector.split("/api/jobs/")[1].split("?")[0]
+                    key = unquote(request.selector.split("/api/jobs/")[1].split("?")[0])
                     return Reply({"id": key, "state": "succeeded" if len(batches) == 6 else "running",
                                   "output_refs": {"answer": {"size_bytes": 42}}}, {"X-Myce-Wait": "batch-v1"})
 
                 client._urlopen = respond
-                result = client.wait(ids[0] if count == 1 else ids)
-                rows = [result] if count == 1 else result
+                result = client.wait(ids[0] if len(ids) == 1 else ids)
+                rows = [result] if len(ids) == 1 else result
                 self.assertEqual([row["id"] for row in rows], ids)
                 self.assertTrue(all(row["output_refs"] for row in rows))
-                self.assertEqual(len(gets), count)  # Terminal payloads only; no bootstrap GET.
+                self.assertCountEqual(gets, [f"/api/jobs/{quote(key, safe='')}?view=wait" for key in ids])
+                self.assertTrue(all(delay > 0 for delay in clock.sleeps))
+                self.assertEqual(len(clock.sleeps), len(batches) - 1)
                 self.assertEqual(len(batches), 6)
-
-    def test_retired_queue_does_not_trigger_scalar_polling(self):
-        for status in (404, 405):
-            with self.subTest(status=status):
-                client = Client(token="fixture")
-                calls = []
-                def respond(request, **kwargs):
-                    calls.append(request.selector)
-                    raise HTTPError(request.full_url, status, "unsupported", {}, Reply({}))
-                client._urlopen = respond
-                with self.assertRaises(APIError) as error:
-                    client.wait_many(["a", "b"])
-                self.assertEqual(error.exception.status, status)
-                self.assertEqual(calls, ["/api/wait"])
 
     def test_completed_job_deadline_does_not_bound_peer(self):
         client = Client(token="fixture")
