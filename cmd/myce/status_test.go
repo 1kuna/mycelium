@@ -181,8 +181,8 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 		return string(data)
 	}
 	out := read("waiting-job-0123456789")
-	if !strings.Contains(out, "its native check abc on host-a is queued; next: wait; nothing to do") ||
-		strings.Count(out, "\n") != 1 || strings.Contains(out, "evidence-") {
+	if !strings.Contains(out, "its native check abc on host-a is queued; next: wait; nothing to do; evidence-detail") ||
+		strings.Count(out, "\n") != 1 || strings.Contains(out, "evidence-isolation") {
 		t.Fatalf("expected one state, reason and action: %s", out)
 	}
 	detail := read("--history", "waiting-job-0123456789")
