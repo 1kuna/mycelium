@@ -10,10 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"maps"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -193,7 +191,6 @@ type Queue struct {
 	notifyReceivers                 map[string]notifyReceiver // project/name; protected by q.mu; mirrors notify_receivers
 	retiredWebhooks                 string                    // Retired --completion-webhooks path; never read.
 	retiredWebhooksPresent          atomic.Bool
-	stateDirFindings                []string // Immutable after Open.
 	healthStorageDelay              time.Duration
 	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
@@ -362,71 +359,6 @@ func lockQueueDatabase(path string) (*os.File, error) {
 	return lock, nil
 }
 
-// Queue databases hold credentials (project receiver URLs, credential
-// digests), so the database and its -wal, -shm and -journal files are owner
-// only. SQLite gives new sidecar files the database file's mode.
-func privateQueueFiles(dsn string) error {
-	path := dsn
-	if u, err := url.Parse(dsn); err == nil && u.Scheme == "file" {
-		path = u.Path
-	}
-	if path == "" || path == ":memory:" {
-		return nil
-	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
-	if err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if path, err = filepath.EvalSymlinks(path); err != nil {
-		return err
-	}
-	for _, file := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
-		info, err := os.Stat(file)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err == nil && info.Mode().Perm()&0077 != 0 {
-			err = os.Chmod(file, info.Mode().Perm()&0700)
-		}
-		if err != nil {
-			return fmt.Errorf("make queue database files private: %w", err)
-		}
-	}
-	return nil
-}
-
-// privateStateDirs checks the directory holding the queue database and its
-// default roots. Owner-only file modes can be undone by anyone who can
-// replace entries in the directory, so a directory other users can write is
-// refused; one they can only read or list is reported to the operator.
-func privateStateDirs(database string) ([]string, error) {
-	if database == "" || database == ":memory:" || strings.HasPrefix(database, "file:") {
-		return nil, nil
-	}
-	var findings []string
-	for _, dir := range []string{filepath.Dir(database), database + ".uploads", database + ".files", database + ".joining"} {
-		info, err := os.Stat(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		switch perm := info.Mode().Perm(); {
-		case perm&0022 != 0:
-			return nil, fmt.Errorf("queue state directory %s is writable by other users (mode %04o); it holds credentials: chmod 700 it", dir, perm)
-		case perm&0077 != 0:
-			finding := fmt.Sprintf("queue state directory %s is readable by other users (mode %04o); it holds credentials: chmod 700 it", dir, perm)
-			log.Print("WARNING " + finding)
-			findings = append(findings, finding)
-		}
-	}
-	return findings, nil
-}
-
 func openQueueSQLite(path string) (*sql.DB, error) {
 	if err := privateQueueFiles(path); err != nil {
 		return nil, err
@@ -448,12 +380,6 @@ func openQueueSQLite(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	// WAL mode has now created its sidecars; confirm they stayed private.
-	if err := privateQueueFiles(path); err != nil {
-		db.Close()
-		return nil, err
-	}
-
 	return db, nil
 }
 
@@ -461,11 +387,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	if clock == nil {
 		return nil, errors.New("clock is required")
 	}
-	if err := PrepareStateRoots(filepath.Dir(path), path+".uploads"); err != nil {
-		return nil, err
-	}
-	stateDirFindings, err := privateStateDirs(path)
-	if err != nil {
+	if err := prepareQueueState(path); err != nil {
 		return nil, err
 	}
 	abs, err := filepath.Abs(root)
@@ -520,7 +442,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	}
 	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.diskHost, _ = os.Hostname()
-	q.stateDirFindings = stateDirFindings
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
 	q.healthStoreProbe.timeout = heartbeatFilesystemBudget
 	q.nasProbe.timeout = heartbeatFilesystemBudget

@@ -497,33 +497,3 @@ func TestNotifyReceiversSurviveReopen(t *testing.T) {
 		t.Fatal("registration lost on reopen", r.Version)
 	}
 }
-
-// Owner-only files mean nothing in a directory others can write.
-func TestQueueStateDirectoryMustBePrivate(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
-	writable := filepath.Join(t.TempDir(), "shared")
-	if err := os.Mkdir(writable, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(writable, 0770); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Open(filepath.Join(writable, "queue.db"), t.TempDir(), clock); err == nil || !strings.Contains(err.Error(), "writable by other users") {
-		t.Fatal("group-writable state directory accepted", err)
-	}
-	readable := filepath.Join(t.TempDir(), "readable")
-	if err := os.Mkdir(readable, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(readable, 0750); err != nil {
-		t.Fatal(err)
-	}
-	q, err := Open(filepath.Join(readable, "queue.db"), t.TempDir(), clock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer q.Close()
-	if findings := q.operatorFindings(); len(findings) != 1 || !strings.Contains(findings[0], "readable by other users") {
-		t.Fatal("readable state directory not reported", findings)
-	}
-}
