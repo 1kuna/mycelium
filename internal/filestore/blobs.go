@@ -37,7 +37,6 @@ func (b Blobs) Serve(w http.ResponseWriter, r *http.Request, hash string, metada
 		return
 	}
 	if err != nil {
-		w.Header().Set("X-Myce-Error-Code", "file_blob_unavailable")
 		failure(w, http.StatusServiceUnavailable, "file_blob_unavailable", "queue blob read failed")
 		return
 	}

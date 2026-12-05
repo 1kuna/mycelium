@@ -88,7 +88,13 @@ INCIDENT_TESTS = {
                                   'checkpoint_local.go', 'checkpoint_files.go', 'jobfiles_adapter.go',
                                   'jobfiles_worker.go', 'queue.go', 'worker.go', 'worker_attempts.go',
                                   'worker_recovery.go'),  # #2636
-    'checkpoint_files_test.go': ('jobfiles_adapter.go', 'internal/jobfiles/checkpoint.go'),  # #2696
+    'checkpoint_files_test.go': (
+        'jobfiles_adapter.go', 'internal/jobfiles/checkpoint.go',  # #2696
+        'checkpoint_files.go', 'checkpoint_io.go', 'client_adaptive.go',
+        'client_error_cause.go', 'file_checkpoint.go', 'files.go', 'health_alerts.go', 'health_remaining.go',
+        'http.go', 'input_transfer.go', 'jobfiles_worker.go', 'privacy.go', 'types.go', 'worker_attempts.go',
+        'worker_data.go', 'worker_files.go', 'worker_recovery.go', 'internal/filestore/uploads.go',
+        'internal/filestore/transfer.go', 'internal/filestore/blobs.go'),  # #2695
     'planner_swap_review_test.go': ('placement_adapter.go', 'environments.go', 'internal/placement/place.go',
                                     'internal/placement/fences.go'),  # #2723, #2724, #2726, #2727
 }

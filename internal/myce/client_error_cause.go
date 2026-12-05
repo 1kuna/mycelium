@@ -22,7 +22,7 @@ func ClientErrorCause(err error) string {
 	var h *HTTPError
 	if errors.As(err, &h) {
 		code := "request_failed"
-		if publicErrorCode(h.Code) || fileStoreRefusalCode(h.Code) || h.Code == "request_failed" {
+		if publicErrorCode(h.Code) {
 			code = h.Code
 		}
 		cause := fmt.Sprintf("HTTP %d code=%s", h.Status, code)

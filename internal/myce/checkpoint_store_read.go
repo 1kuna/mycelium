@@ -28,7 +28,6 @@ func serveAcceptedCheckpoint(w http.ResponseWriter, r *http.Request, store *File
 		return
 	}
 	if err := serveFileGenerationMirror(w, r, root, mirror, destination, ref); err != nil {
-		w.Header().Set("X-Myce-Error-Code", "checkpoint_mirror_unavailable")
 		respond(w, nil, &HTTPError{Status: http.StatusServiceUnavailable, Code: "checkpoint_mirror_unavailable", Message: "accepted NAS checkpoint file is unavailable: " + stagingErrorName(err)})
 	}
 }
