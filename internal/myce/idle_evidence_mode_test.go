@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"mycelium/internal/jobfiles"
 )
 
 func init() { synchronousIdleHistoryDefault = true }
@@ -86,7 +88,7 @@ FROM (SELECT * FROM host_idle_intervals WHERE end>=100 ORDER BY host,start)`, &w
 		t.Fatal(err)
 	}
 	status, err := q.statusSnapshotOptions(&options)
-	if s := status.IdleHistoryStorage; err != nil || s == nil || s.PhysicalBytes != size() || s.FreePages != 0 || s.WALBytes != 0 {
+	if s := status.IdleHistoryStorage; err != nil || s == nil || s.PhysicalBytes != size() || s.FreePages != 0 || s.FreePageBytes != 0 || s.WALBytes != 0 {
 		t.Fatalf("idle history storage status = %+v, err = %v", s, err)
 	}
 	if err = q.Close(); err != nil {
@@ -101,12 +103,31 @@ FROM (SELECT * FROM host_idle_intervals WHERE end>=100 ORDER BY host,start)`, &w
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = legacy.Close() })
-	exec(legacy, "PRAGMA auto_vacuum=NONE; PRAGMA journal_mode=WAL;"+idleSchema+seed)
+	exec(legacy, "PRAGMA page_size=8192; PRAGMA auto_vacuum=NONE; PRAGMA journal_mode=WAL;"+idleSchema+seed)
 	exec(legacy, "DELETE FROM host_idle_intervals WHERE end=99")
 	read(legacy, "PRAGMA page_count", &pagesBefore)
+	var freePages uint64
+	read(legacy, "PRAGMA freelist_count", &freePages)
 	if err = legacy.Close(); err != nil {
 		t.Fatal(err)
 	}
+	probe := workerDiskProbe
+	t.Cleanup(func() { workerDiskProbe = probe })
+	workerDiskProbe = func(string) (DiskReading, error) {
+		const total = 1 << 40
+		return DiskReading{TotalBytes: total, FreeBytes: jobfiles.DiskFloor(total)}, nil
+	}
+	q = open()
+	exec(q.idleHistory.db, "PRAGMA user_version=1") // Write to the WAL without changing the retained rows.
+	status, err = q.statusSnapshotOptions(&options)
+	if s := status.IdleHistoryStorage; err != nil || s == nil || s.PhysicalBytes != size() ||
+		freePages == 0 || s.FreePages != freePages || s.FreePageBytes != freePages*8192 || s.WALBytes == 0 {
+		t.Fatalf("legacy idle history storage status = %+v, want %d free 8 KiB pages and a nonempty WAL, err = %v", s, freePages, err)
+	}
+	if err = q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	workerDiskProbe = probe
 	bytesBefore = size()
 	check(open().idleHistory.db, bytesBefore)
 }

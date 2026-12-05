@@ -107,8 +107,8 @@ their space when their retention ends ([files](files.md#how-long-files-stay));
 a new submission key frees nothing.
 
 `myce status --sections storage --json` reports `idle_history_storage` with
-the idle-history database size in bytes, SQLite free pages, and WAL size in
-bytes. The database and WAL sizes are separate.
+the idle-history database size in bytes, SQLite free pages, their total in
+bytes (`free_page_bytes`), and the separate WAL size in bytes.
 
 ## Generated field inventory
 
@@ -257,7 +257,7 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-idleclasshours"></a>**IdleClassHours** | `state_machine_hours`: map of number; `by_refusal_reason?`: map of number |
 | <a id="fields-idledecision"></a>**IdleDecision** | `at`: timestamp; `expires_at`: timestamp; `outcome`: string; `stage`: string; `predicate`: string; `hold_kind?`: string |
 | <a id="fields-idledemand"></a>**IdleDemand** | `job`: string; `attempt`: number; `piece?`: number; `consumer_paused?`: boolean; `compatibility`: string; `qualification`: string; `needs_device?`: boolean; `decision?`: [IdleDecision](#fields-idledecision) |
-| <a id="fields-idlehistorystorage"></a>**IdleHistoryStorage** | `physical_bytes`: number; `free_pages`: number; `wal_bytes`: number |
+| <a id="fields-idlehistorystorage"></a>**IdleHistoryStorage** | `physical_bytes`: number; `free_pages`: number; `free_page_bytes`: number; `wal_bytes`: number |
 | <a id="fields-idlereport"></a>**IdleReport** | `slots?`: [UtilizationReport](#fields-utilizationreport); `since`: timestamp; `through`: timestamp; `idle_machine_hours_while_runnable_work_waited?`: number; `by_machine_class?`: map of [IdleClassHours](#fields-idleclasshours); `by_refusal_reason?`: map of number; `intervals?`: array of [HostIdleInterval](#fields-hostidleinterval) |
 | <a id="fields-idletarget"></a>**IdleTarget** | `machine`: string; `session`: string; `device?`: string; `platform`: string; `free_cores?`: number; `free_host_gb?`: number; `free_device_gb?`: number; `demand?`: array of [IdleDemand](#fields-idledemand) |
 | <a id="fields-inventoryobservation"></a>**InventoryObservation** | `scan_at?`: timestamp; `at`: timestamp; `age_seconds`: number; `probe?`: [ProbeObservation](#fields-probeobservation); `state`: string; `error_class?`: string; `operation?`: string; `pending_seconds?`: number |

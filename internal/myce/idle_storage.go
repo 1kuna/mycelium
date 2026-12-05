@@ -401,6 +401,7 @@ func (h *idleHistory) reclaimPages(ctx context.Context) error {
 type IdleHistoryStorage struct {
 	PhysicalBytes uint64 `json:"physical_bytes"`
 	FreePages     uint64 `json:"free_pages"`
+	FreePageBytes uint64 `json:"free_page_bytes"`
 	WALBytes      uint64 `json:"wal_bytes"`
 }
 
@@ -411,9 +412,12 @@ func (q *Queue) readStorageStatus(ctx context.Context, out *Snapshot, files file
 		return
 	}
 	var storage IdleHistoryStorage
-	if h.db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&storage.FreePages) != nil {
+	var pageBytes uint64
+	if h.db.QueryRowContext(ctx, `SELECT freelist_count, page_size
+FROM pragma_freelist_count(), pragma_page_size()`).Scan(&storage.FreePages, &pageBytes) != nil {
 		return
 	}
+	storage.FreePageBytes = storage.FreePages * pageBytes
 	file, err := os.Stat(h.path)
 	if err != nil {
 		return
