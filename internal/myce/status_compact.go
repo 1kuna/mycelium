@@ -394,7 +394,7 @@ func (q *Queue) compactStatusObservation(o *statusOptions, ctx context.Context) 
 // under q.mu or a private detached source built from a publication.
 func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retained int, delivery *HealthAlertDelivery, notify []StatusNotify, operator []string) (*Queue, *StatusSummary, *HealthAlertDelivery, error) {
 	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable, simulation: q.simulation,
-		networkQuiet: q.networkQuiet, root: q.root, detachedRead: true}
+		networkQuiet: q.networkQuiet, root: q.root, detachedRead: true, statusReadRoot: q.statusReadRoot}
 	v.publishedPlan.Store(q.publishedPlan.Load())
 	q.captureContactInputs(v.clock).freezeContactView(v)
 	s := state{Jobs: map[string]*Job{}, Machines: map[string]*Machine{}, Hosts: q.s.Hosts,
@@ -403,6 +403,10 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 		ComponentExclusions: map[string]ComponentExclusion{}, Reservations: map[string]Reservation{},
 		PreparationPlans: q.s.PreparationPlans}
 	detailMachines := o.machinesOnly()
+	// The local capture has no published root to consult for pending rebases.
+	if q.statusReadRoot == nil && !detailMachines {
+		s.ExternalMemory = maps.Clone(q.s.ExternalMemory)
+	}
 	if detailMachines {
 		s.FleetUpgrade, s.WorkerHandovers = q.s.FleetUpgrade, q.s.WorkerHandovers
 		s.ExternalMemory = q.s.ExternalMemory

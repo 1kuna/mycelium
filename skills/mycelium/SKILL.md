@@ -274,7 +274,10 @@ resize.
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
-  covers exclusions, queue policy, and publisher-side release signing.
+  covers exclusions, queue policy, and publisher-side release signing. A
+  `fleet close` receipt and `myce status` name any remaining whole-host
+  exclusion, drain owner, and pending operator memory rebase on the recovered
+  host. Remove the exclusion via the owner API before resuming host admission.
 - [Completion wakes](t3-binding.md) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 

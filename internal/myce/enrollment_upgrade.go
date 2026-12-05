@@ -206,6 +206,7 @@ func FinishEnrollmentUpgrade(ctx context.Context, c ServiceConfig, client Client
 	if receipt.Policy.DrainOwner == "" {
 		return enrollmentDrainUnproven(c, receipt.Policy)
 	}
+	// The conditional resume wire request releases only this enrollment's drain.
 	if err := client.Call(ctx, "POST", "/api/hosts/"+url.PathEscape(c.HostID)+"/maintenance", HostMaintenanceRequest{Action: "resume", IfMode: "drained", IfUpdatedAt: &receipt.Policy.UpdatedAt, IfDrainOwner: receipt.Policy.DrainOwner}, nil); err != nil {
 		// A failed response may follow a committed resume. Only suggest an
 		// operator resume when the queue still confirms a drain.

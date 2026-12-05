@@ -610,7 +610,7 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 		} else if err != nil {
 			return err
 		}
-		release, err := commandLock(c.State, "fleet-update.lock", false)
+		release, err := commandLock(c.State, fleetUpdateLockFile, false)
 		if err != nil {
 			return errors.New("fleet_helper_busy")
 		}

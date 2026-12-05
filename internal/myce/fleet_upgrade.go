@@ -148,6 +148,26 @@ func (q *Queue) fleetUpgradeStatus() *FleetUpgradeStatus {
 	for _, h := range u.Hosts {
 		status := h.FleetHostStatus
 		status.StopRequests = slices.Clone(status.StopRequests)
+		if u.State == "closed" {
+			status.Wait = ""
+			if h.Failure != "" && q.maintenanceBlocked(h.Host) {
+				policy := q.s.HostMaintenance[h.Host]
+				owner := policy.DrainOwner
+				if owner == "" {
+					owner = "operator"
+				}
+				status.Wait = "host remains " + policy.Mode + " by " + owner
+				if policy.Reason != "" {
+					status.Wait += ": " + policy.Reason
+				}
+				if rebase := q.additionalMemoryRebaseHold(h.Host, policy); rebase != "" {
+					status.Wait += ", plus " + rebase
+				}
+				if exclusion := q.hostResumeExclusion(h.Host); exclusion.Active && policy.DrainOwner != "exclusion:"+exclusion.Selector {
+					status.Wait = "exclusion:" + exclusion.Selector + " blocks resume. " + status.Wait
+				}
+			}
+		}
 		out.Hosts = append(out.Hosts, status)
 	}
 	return out
@@ -440,7 +460,7 @@ func (q *Queue) fleetProduction(host string) bool {
 	return false
 }
 func (q *Queue) fleetActiveHost() *fleetUpgradeHost {
-	if u := q.s.FleetUpgrade; u != nil {
+	if u := q.s.FleetUpgrade; u != nil && u.State != "closed" {
 		for _, h := range u.Hosts {
 			if h.Phase != "pending" && h.Phase != "complete" && h.Phase != "skipped" && h.Phase != "deferred" {
 				return h
@@ -623,7 +643,7 @@ func (q *Queue) deferFleetRunningBatch(h *fleetUpgradeHost) bool {
 		return false
 	}
 	if h.Owned && h.Policy.Mode == "drained" && q.fleetPolicyMatches(h) {
-		if err := q.changeHostMaintenance(h.Host, HostMaintenanceRequest{Action: "resume", IfMode: "drained", IfUpdatedAt: &h.Policy.UpdatedAt, IfDrainOwner: h.Policy.DrainOwner}); err != nil {
+		if err := q.releaseHostDrain(h.Host, h.Policy.DrainOwner, h.Policy.UpdatedAt); err != nil {
 			q.fleetStop(h, "resume_conflict")
 			return true
 		}
@@ -794,7 +814,7 @@ func (q *Queue) maintainFleetUpgrade() {
 	}
 	if h.Phase == "verified" {
 		if h.Owned && h.Policy.Mode == "drained" {
-			if err := q.changeHostMaintenance(h.Host, HostMaintenanceRequest{Action: "resume", IfMode: "drained", IfUpdatedAt: &h.Policy.UpdatedAt, IfDrainOwner: h.Policy.DrainOwner}); err != nil {
+			if err := q.releaseHostDrain(h.Host, h.Policy.DrainOwner, h.Policy.UpdatedAt); err != nil {
 				q.fleetStop(h, "resume_conflict")
 				return
 			}
