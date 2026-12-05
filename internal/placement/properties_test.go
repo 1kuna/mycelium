@@ -476,8 +476,9 @@ func (c *checker) reclaim(st Stop, v, d *Job) {
 // room. With every other waiting job held back, the work already stopping
 // there releases first and what Place starts in it stays (a first run is
 // charged all the room it finds); then this plan's stops there release, and
-// Place starts more of those claimants. A stop is redundant when, left
-// running, every claimant that started there still starts there. Waiting
+// Place starts more of those claimants. A stop is redundant when leaving
+// it running preserves the starts in both turns: the next pass's order,
+// and the claimants' turn if an equal-ranked waiter goes after them. Waiting
 // work ranked below every claimant, or claiming room on another machine
 // (seed 65), is held back; the rest stays, so its heads keep their room
 // (seed 8508: an equal-rank production head). Other machines keep their work, so a claim is never judged
@@ -530,29 +531,8 @@ func (c *checker) needed(p Plan) {
 				j.Paused = true
 			}
 		}
-		// The work already stopping releases first, and what starts in it
-		// stays (a first run is charged all the room it finds); then this
-		// plan's stops there release.
-		none := func(*Job) bool { return false }
-		settled := c.released(held, func(_ *Job, a *Attempt) bool { return a.Machine == m && a.Stopping })
-		first := Place(settled, fixed(c.now))
-		settled = project(settled, first.Starts, first.Prepares, nil, nil, c.now, c.now, false, time.Time{}, none)
-		starting := func(running string) map[string]bool {
-			out := map[string]bool{}
-			plan := Place(c.released(settled, func(j *Job, a *Attempt) bool { return a.Machine == m && j.ID != running && stopped[j.ID] }), fixed(c.now))
-			for _, ps := range [][]Start{first.Starts, plan.Starts} {
-				for _, st := range ps {
-					out[st.Job] = out[st.Job] || st.Machine == m
-				}
-			}
-			for _, ps := range [][]Prepare{first.Prepares, plan.Prepares} {
-				for _, pr := range ps {
-					out[pr.Job] = out[pr.Job] || pr.Machine == m
-				}
-			}
-			return out
-		}
-		all := starting("")
+		starts := c.afterStops(held, m, stopped)
+		all := starts("")
 		if !slices.ContainsFunc(claimants, func(d *Job) bool { return all[d.ID] }) {
 			// No claimant starts here even with every stop released: equal
 			// ranks outside the claim take the room first in this order,
@@ -560,13 +540,63 @@ func (c *checker) needed(p Plan) {
 			// (seed 11825). There is no claimant to judge the stops by.
 			continue
 		}
+		var claimStarts func(string) map[string]bool
+		var allClaims map[string]bool
+		if slices.ContainsFunc(claimants, func(d *Job) bool { return !all[d.ID] }) {
+			// Fair share can change the next pass's order among equal ranks.
+			// When a claim didn't start, also test what the stops buy in the
+			// claimants' turn, keeping every strictly higher waiter (seed 9107).
+			withTurn := held
+			withTurn.Jobs = slices.Clone(held.Jobs)
+			for i := range withTurn.Jobs {
+				j := &withTurn.Jobs[i]
+				ahead := slices.ContainsFunc(claimants, func(d *Job) bool { return c.below(d, j) })
+				if j.live() == nil && !claimant(j) && !ahead {
+					j.Paused = true
+				}
+			}
+			claimStarts = c.afterStops(withTurn, m, stopped)
+			allClaims = claimStarts("")
+			maps.DeleteFunc(allClaims, func(id string, _ bool) bool {
+				return !claimant(c.jobs[id])
+			})
+		}
 		for _, keep := range byMachine[m] {
-			with := starting(keep.Job)
-			if slices.ContainsFunc(slices.Collect(maps.Keys(all)), func(id string) bool { return all[id] }) &&
-				!slices.ContainsFunc(slices.Collect(maps.Keys(all)), func(id string) bool { return all[id] && !with[id] }) {
+			if !losesStart(all, starts(keep.Job)) && (claimStarts == nil || !losesStart(allClaims, claimStarts(keep.Job))) {
 				c.fail("production", "MY-50", "%s stop of %s for %s is redundant: every claimant on %s that starts once it releases starts with it running", keep.Cause, keep.Job, keep.For, m)
 			}
 		}
+	}
+}
+
+func losesStart(all, with map[string]bool) bool {
+	for id, starts := range all {
+		if starts && !with[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// afterStops installs starts made when existing stops finish before testing
+// what else starts when the new stops finish, with an optional victim kept.
+func (c *checker) afterStops(held Snapshot, machine string, stopped map[string]bool) func(string) map[string]bool {
+	none := func(*Job) bool { return false }
+	settled := c.released(held, func(_ *Job, a *Attempt) bool { return a.Machine == machine && a.Stopping })
+	first := Place(settled, fixed(c.now))
+	settled = project(settled, first.Starts, first.Prepares, nil, nil, c.now, c.now, false, time.Time{}, none)
+	return func(running string) map[string]bool {
+		out := map[string]bool{}
+		next := Place(c.released(settled, func(j *Job, a *Attempt) bool { return a.Machine == machine && j.ID != running && stopped[j.ID] }), fixed(c.now))
+		for _, p := range []Plan{first, next} {
+			for _, st := range p.Starts {
+				out[st.Job] = out[st.Job] || st.Machine == machine
+			}
+			for _, pr := range p.Prepares {
+				out[pr.Job] = out[pr.Job] || pr.Machine == machine
+			}
+		}
+		return out
 	}
 }
 
@@ -1048,8 +1078,8 @@ func attemptEnd(j *Job, a *Attempt, now time.Time) (time.Time, bool) {
 // and the preparations hold their build turn. An eventual projection is the
 // unknown moment the work H waits for releases: every attempt that ranks at
 // or above H, began by since, has a measured end or is stopping has
-// released, and so have starts and preparations ahead of H. Behind H,
-// preparations and starts without a measured end still hold their room.
+// released, as have finite starts and preparations ahead of H. Unbounded
+// starts, and starts behind H without a measured end, still hold their room.
 func project(s Snapshot, ahead []Start, aheadPrep []Prepare, behind []Start, behindPrep []Prepare, now, t time.Time, eventual bool,
 	since time.Time, waitedFor func(*Job) bool) Snapshot {
 	out := s
@@ -1095,22 +1125,19 @@ func project(s Snapshot, ahead []Start, aheadPrep []Prepare, behind []Start, beh
 		}
 		out.Jobs = append(out.Jobs, j)
 	}
-	starts, prepares := behind, behindPrep
+	prepares := behindPrep
 	if !eventual {
-		starts, prepares = append(slices.Clone(ahead), behind...), append(slices.Clone(aheadPrep), behindPrep...)
-	} else {
-		for _, st := range ahead {
-			out.Jobs = slices.DeleteFunc(out.Jobs, func(j Job) bool { return j.ID == st.Job }) // It finished.
-		}
+		prepares = slices.Concat(aheadPrep, behindPrep)
 	}
-	for _, st := range starts {
+	for k, st := range slices.Concat(ahead, behind) {
 		i := slices.IndexFunc(out.Jobs, func(j Job) bool { return j.ID == st.Job })
 		m := machines[st.Machine]
 		if i < 0 || m == nil {
 			continue
 		}
 		j := &out.Jobs[i]
-		if d, ok := expectedDuration(j, st.Platform, len(st.Devices)); ok && (eventual || !now.Add(d).After(t)) {
+		d, known := expectedDuration(j, st.Platform, len(st.Devices))
+		if eventual && k < len(ahead) && !j.Unbounded || known && (eventual || !now.Add(d).After(t)) {
 			out.Jobs = slices.Delete(out.Jobs, i, i+1)
 			continue
 		}

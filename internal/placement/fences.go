@@ -16,6 +16,9 @@ type fence struct {
 	job    *Job
 	strict bool // Nothing lower-ranked starts beside it.
 	claim  bool // Room being freed for it now.
+	// pending protects an earlier turn if claims leave while their stops are
+	// still pending. It does not consume room in other heads' forecasts.
+	pending bool
 	// at is its earliest start behind the heads that outrank it; late, when
 	// later, its start behind every head above it, equal ranks included, which
 	// fair share and age may still reorder. Either is never when it is the
@@ -157,7 +160,7 @@ func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bo
 		case f.claim && releasing && f.job != head:
 			claimed[f.job] = true
 			v.add(r, f)
-		case !f.claim && !f.stuck && !claimed[f.job] && !f.start().After(t) && !f.ended(t) && (!outranking || p.outranks(f.job, head)):
+		case !f.claim && !f.pending && !f.stuck && !claimed[f.job] && !f.start().After(t) && !f.ended(t) && (!outranking || p.outranks(f.job, head)):
 			v.add(r, f)
 		}
 	}
@@ -269,7 +272,7 @@ func (v view) fits(r *room, need demand) bool {
 // for, and never before from. Started then, it must leave each of those
 // heads its need as it arrives. It reports false when it can't fit even
 // then.
-func (p *pass) earliest(r *room, need demand, head *Job, outranking bool, from time.Time) (time.Time, []string, bool) {
+func (p *pass) earliest(r *room, need demand, head *Job, outranking, pending bool, from time.Time) (time.Time, []string, bool) {
 	from = later(from, p.now)
 	moments := []time.Time{from}
 	for _, h := range r.holders {
@@ -283,21 +286,37 @@ func (p *pass) earliest(r *room, need demand, head *Job, outranking bool, from t
 	slices.SortFunc(moments, func(a, b time.Time) int { return a.Compare(b) })
 	moments = append(slices.Compact(moments), never)
 	for _, t := range moments {
-		v := p.project(r, t, head, false, outranking, len(r.fences), len(r.holders))
-		if !v.fits(r, need) {
+		if pending && !t.Before(p.now.Add(stopGrace)) {
+			break
+		}
+		var cards []string
+		if !p.keepsAt(r, t, head, outranking, pending, len(r.fences), len(r.holders), func(v view) bool {
+			d := need
+			// Each forecast names one card set. Keep cards usable both while
+			// stops are pending and once the claims have taken their room.
+			if cards != nil {
+				d.cardIDs = cards
+			}
+			if !v.fits(r, d) {
+				return false
+			}
+			cards = v.freeCards(r, d)
+			return true
+		}) {
 			continue
 		}
-		own := fence{need: need, cards: v.freeCards(r, need)[:need.cards]}
+		own := fence{need: need, cards: cards[:need.cards]}
 		ok := true
 		for i, f := range r.fences {
 			// Started then, it must leave each head above that arrives while it
 			// still runs that head's need. A head waiting on a release with no
 			// known moment may arrive at any time (seed 349).
 			at := f.start()
-			if !f.claim && !f.stuck && at.After(t) && (!outranking || p.outranks(f.job, head)) && (!need.durationKnow || t.Equal(never) || at.Equal(never) || at.Before(t.Add(need.duration))) {
-				w := p.project(r, at, f.job, false, outranking, i, f.held)
-				w.add(r, own)
-				if !w.fits(r, f.need) {
+			if !f.claim && !f.pending && !f.stuck && at.After(t) && (!outranking || p.outranks(f.job, head)) && (!need.durationKnow || t.Equal(never) || at.Equal(never) || at.Before(t.Add(need.duration))) {
+				if !p.keepsAt(r, at, f.job, outranking, pending, i, f.held, func(v view) bool {
+					v.add(r, own)
+					return v.fits(r, f.need)
+				}) {
 					ok = false
 					break
 				}
@@ -308,6 +327,22 @@ func (p *pass) earliest(r *room, need demand, head *Job, outranking bool, from t
 		}
 	}
 	return time.Time{}, nil, false
+}
+
+// keepsAt checks the projected room at t. Before the deadline it also checks
+// the room once earlier claims settle, since a stop can confirm sooner.
+func (p *pass) keepsAt(r *room, t time.Time, head *Job, outranking, pending bool, above, held int, fits func(view) bool) bool {
+	if !fits(p.project(r, t, head, false, outranking, above, held)) {
+		return false
+	}
+	if !pending && t.Before(p.now.Add(stopGrace)) && hasClaims(r.fences[:above]) {
+		return fits(p.project(r, t, head, true, outranking, above, held))
+	}
+	return true
+}
+
+func hasClaims(fences []fence) bool {
+	return slices.ContainsFunc(fences, func(f fence) bool { return f.claim })
 }
 
 // allows reports whether a lower-ranked route may start past a fence (MY-70).
@@ -340,29 +375,19 @@ func (p *pass) allows(i int, j *Job, rt *route) bool {
 		if rt.measured && !rt.size.ramKnown && f.need.ram > minimumRAM {
 			return false
 		}
-		v := p.project(r, t, f.job, false, outranking, i, f.held)
-		p.occupy(&v, j, rt)
-		// Claims made after the head passed it, and run beside it once
-		// their stops have released: lower work leaves it its need beside
-		// them too (seed 8508).
-		if !t.Before(p.now.Add(stopGrace)) {
-			for _, c := range r.fences[i+1:] {
-				if c.claim && c.job != j {
-					v.add(r, c)
+		return p.keepsAt(r, t, f.job, outranking, f.pending, i, f.held, func(v view) bool {
+			p.occupy(&v, j, rt)
+			// Claims made after the head run beside it once their stops have
+			// released. Lower work leaves its need beside them too (seed 8508).
+			if !t.Before(p.now.Add(stopGrace)) {
+				for _, c := range r.fences[i+1:] {
+					if c.claim && c.job != j {
+						v.add(r, c)
+					}
 				}
 			}
-		}
-		if !v.fits(r, f.need) {
-			return false
-		}
-		// Before their stops' deadline, claims made before may already hold
-		// what their stops free: the head's need must fit beside them too.
-		if t.Before(p.now.Add(stopGrace)) && slices.ContainsFunc(r.fences[:i], func(c fence) bool { return c.claim }) {
-			w := p.project(r, t, f.job, true, outranking, i, f.held)
-			p.occupy(&w, j, rt)
-			return w.fits(r, f.need)
-		}
-		return true
+			return v.fits(r, f.need)
+		})
 	}
 	// Behind every head above, equal ranks included, it starts at its later
 	// start, or at its earliest when that is the same (seed 4537: equal heads
@@ -397,7 +422,11 @@ func (p *pass) fence(j *Job) {
 		lateCards []string
 		behind    bool // It fits behind every head above.
 	}
-	var best *option
+	preferOption := func(o, best *option) bool {
+		return best == nil || cmp.Or(o.at.Compare(best.at), prefer(o.behind, best.behind), cmp.Compare(o.late.Sub(o.at), best.late.Sub(best.at))) < 0 ||
+			o.at.Equal(best.at) && o.behind == best.behind && o.late.Sub(o.at) == best.late.Sub(best.at) && p.better(j, o.rt, best.rt, true)
+	}
+	var best, pending *option
 	for _, r := range p.rooms {
 		rts, whys, _ := p.views(j, r)
 		for i, rt := range rts {
@@ -411,27 +440,43 @@ func (p *pass) fence(j *Job) {
 			case !freedByStops(whys[i]) && whys[i].Code != "ranked_ahead":
 				continue
 			}
-			o := option{rt: rt, need: p.demand(j, rt)}
-			var ok bool
-			if o.at, o.cards, ok = p.earliest(r, o.need, j, true, from); !ok {
-				continue
-			}
-			o.late, o.lateCards, o.behind = p.earliest(r, o.need, j, false, from)
-			if best == nil || cmp.Or(o.at.Compare(best.at), prefer(o.behind, best.behind), cmp.Compare(o.late.Sub(o.at), best.late.Sub(best.at))) < 0 ||
-				o.at.Equal(best.at) && o.behind == best.behind && o.late.Sub(o.at) == best.late.Sub(best.at) && p.better(j, rt, best.rt, true) {
-				best = &o
+			need := p.demand(j, rt)
+			for _, onlyPending := range []bool{false, true} {
+				if onlyPending && !hasClaims(r.fences) {
+					continue
+				}
+				o := option{rt: rt, need: need}
+				var ok bool
+				if o.at, o.cards, ok = p.earliest(r, need, j, true, onlyPending, from); !ok {
+					continue
+				}
+				o.late, o.lateCards, o.behind = p.earliest(r, need, j, false, onlyPending, from)
+				turn := &best
+				if onlyPending {
+					turn = &pending
+				}
+				if preferOption(&o, *turn) {
+					*turn = &o
+				}
 			}
 		}
 	}
-	if best == nil {
-		return
+	add := func(o *option, pending bool) {
+		r := o.rt.r
+		f := fence{job: j, strict: o.need.whole, pending: pending, at: o.at, need: o.need, cards: o.cards, held: len(r.holders), stuck: !o.behind}
+		if o.behind && o.late.After(o.at) {
+			f.late, f.cards = o.late, o.lateCards
+		}
+		r.fences = append(r.fences, f)
 	}
-	r := best.rt.r
-	f := fence{job: j, strict: best.need.whole, at: best.at, need: best.need, cards: best.cards, held: len(r.holders), stuck: !best.behind}
-	if best.behind && best.late.After(best.at) {
-		f.late, f.cards = best.late, best.lateCards
+	if best != nil {
+		add(best, false)
 	}
-	r.fences = append(r.fences, f)
+	// A claimant can start on another machine while its stops are still
+	// pending. Keep any earlier turn here that would then be available.
+	if pending != nil && (best == nil || pending.at.Before(best.at)) {
+		add(pending, true)
+	}
 }
 
 // claim keeps a machine for a job that released, moved or reclaimed room
@@ -997,19 +1042,20 @@ func (p *pass) passes(j *Job, r *room, rt *route, gone []*holder) (fence, bool) 
 		return rt.size.durationKnow && !j.Unbounded && !(j.Resumable && len(j.Attempts) > 0) && !t.Equal(never) && !deadline.Add(rt.size.duration).After(t)
 	}
 	fences := r.fences
-	defer func() { r.fences = fences }()
 	for i, f := range fences {
 		// A job that claimed room starts in it once its stops release; the
 		// trial room already holds a claim here (seeds 305, 9355).
-		if f.claim || f.job == j || p.claims(f.job) {
+		if f.claim || f.pending || f.job == j || p.claims(f.job) {
 			continue
 		}
 		r.fences = fences[:i]
-		at, _, ok := p.earliest(r, f.need, f.job, true, time.Time{})
+		at, _, ok := p.earliest(r, f.need, f.job, true, false, time.Time{})
 		if !ok {
+			r.fences = fences
 			continue // It can't start here even then.
 		}
-		late, _, behind := p.earliest(r, f.need, f.job, false, time.Time{})
+		late, _, behind := p.earliest(r, f.need, f.job, false, false, time.Time{})
+		r.fences = fences
 		if !p.outranks(f.job, j) && at.Before(deadline) && (!behind || late.Before(deadline)) {
 			continue
 		}
@@ -1023,7 +1069,9 @@ func (p *pass) passes(j *Job, r *room, rt *route, gone []*holder) (fence, bool) 
 		}
 		r.fences = slices.Clone(fences)
 		r.fences[i] = g
-		if !p.allows(i, j, &there) {
+		ok = p.allows(i, j, &there)
+		r.fences = fences
+		if !ok {
 			return f, false
 		}
 	}

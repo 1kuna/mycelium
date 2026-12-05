@@ -1084,20 +1084,6 @@ func (h *harness) job(j *job) placement.Job {
 		pa.Session = a.Session
 		pj.Attempts = append(pj.Attempts, pa)
 	}
-	// Stops made for it that have all released give it the next turn among
-	// equal ranks.
-	if j.State == "queued" {
-		for _, other := range h.Jobs {
-			if n := len(other.Attempts); n > 0 && other.Attempts[n-1].StopFor == j.ID {
-				if a := other.Attempts[n-1]; a.Live {
-					pj.Released = false
-					break
-				} else if a.Ended != "" {
-					pj.Released = true
-				}
-			}
-		}
-	}
 	for machine, spans := range j.Avoid {
 		for _, s := range spans {
 			if n.AvoidUntil == nil {
