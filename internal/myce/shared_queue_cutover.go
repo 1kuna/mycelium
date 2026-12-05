@@ -99,6 +99,9 @@ func SharedQueueCutover(ctx context.Context, cfg SharedQueueMigration) (SharedQu
 	if _, err := os.Stat(cfg.Database); err != nil {
 		return out, err
 	}
+	if err := privateQueueDirectories(cfg.Database); err != nil {
+		return out, err
+	}
 	lock, err := lockQueueDatabase(cfg.Database)
 	if err != nil {
 		return out, fmt.Errorf("stop the single queue before cutover: %w", err)
@@ -148,6 +151,9 @@ func SharedQueueCutover(ctx context.Context, cfg SharedQueueMigration) (SharedQu
 		return out, err
 	}
 	defer db.Close()
+	if err := authority.checkReceiverExport(ctx, db); err != nil {
+		return out, err
+	}
 	// The cursor table alone makes single-queue startup refuse this database,
 	// and an empty one makes a shared member refuse it too until bound below.
 	if _, err := db.ExecContext(ctx, sharedQueueCursorSchema); err != nil {
@@ -198,6 +204,9 @@ func (a *sharedQueueAuthority) importSnapshot(ctx context.Context, db *sql.DB) (
 	number := turn.number + 1
 	var sequence int64
 	already := false
+	if err := a.checkReceiverExport(ctx, read); err != nil {
+		return 0, false, err
+	}
 	err = exportSharedSnapshot(ctx, read, func(payload []byte) error {
 		sequence++
 		digest := sha256.Sum256(payload)
