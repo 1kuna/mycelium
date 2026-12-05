@@ -348,7 +348,7 @@ const (
 // recovers by checking the blob and accepted offset.
 func classifyFileStoreResponse(status int, code string) fileTransferState {
 	switch code {
-	case "status_unavailable", "request_capacity_unavailable", "queue_stopping", "shared_file_store_unready", "shared_queue_control_retry":
+	case "status_unavailable", "request_capacity_unavailable", "queue_stopping", "shared_file_store_unready", "shared_queue_control_retry", "file_blob_unavailable":
 		if status == http.StatusServiceUnavailable {
 			return fileStoreResume
 		}
@@ -357,7 +357,7 @@ func classifyFileStoreResponse(status int, code string) fileTransferState {
 	case "checkpoint_mirror_pending", "request_stale":
 		return fileTransferPending
 	case "file_store_capacity", "file_store_unavailable", "file_input_claim_required",
-		"input_blob_missing", "input_blob_corrupt", "input_blob_unavailable", "file_blob_unavailable",
+		"input_blob_missing", "input_blob_corrupt", "input_blob_unavailable",
 		"file_upload_unavailable", "file_upload_conflict", "file_upload_integrity", "file_upload_invalid",
 		"file_upload_method_unsupported", "file_upload_version_unsupported", "file_upload_size_exceeded",
 		"checkpoint_mirror_unavailable", "result_expired", "authentication_required", "job_spec_invalid", "request_invalid", "request_budget_invalid":
