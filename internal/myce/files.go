@@ -334,9 +334,34 @@ func (q *Queue) PreflightFileStore(r *http.Request, files FileManifest) error {
 	return q.admitFileWrite(r, need)
 }
 
-func fileStoreRefusalCode(code string) bool {
-	return code == "file_store_capacity" || code == "file_store_unavailable" || code == "file_input_claim_required" ||
-		code == "input_blob_missing" || code == "input_blob_corrupt" || code == "input_blob_unavailable" || code == "file_blob_unavailable"
+type fileStoreResponseKind uint8
+
+const (
+	fileStoreResume fileStoreResponseKind = iota + 1
+	fileStorePending
+	fileStoreRefused
+)
+
+// A resumable exchange can recover by checking the blob and accepted offset.
+// A store decision ends the exchange and may require intervention.
+func classifyFileStoreResponse(status int, code string) fileStoreResponseKind {
+	switch code {
+	case "status_unavailable", "request_capacity_unavailable", "queue_stopping", "shared_file_store_unready", "shared_queue_control_retry":
+		if status == http.StatusServiceUnavailable {
+			return fileStoreResume
+		}
+	case "file_upload_interrupted", "file_upload_locked", "file_upload_not_found", "file_upload_offset_mismatch":
+		return fileStoreResume
+	case "checkpoint_mirror_pending", "request_stale":
+		return fileStorePending
+	case "file_store_capacity", "file_store_unavailable", "file_input_claim_required",
+		"input_blob_missing", "input_blob_corrupt", "input_blob_unavailable", "file_blob_unavailable",
+		"file_upload_unavailable", "file_upload_conflict", "file_upload_integrity", "file_upload_invalid",
+		"file_upload_method_unsupported", "file_upload_version_unsupported", "file_upload_size_exceeded",
+		"checkpoint_mirror_unavailable", "result_expired", "authentication_required", "job_spec_invalid", "request_invalid", "request_budget_invalid":
+		return fileStoreRefused
+	}
+	return 0
 }
 
 const attemptOutputUploadPurpose = "attempt-output"
@@ -579,11 +604,14 @@ func (c Client) fileRequest(ctx context.Context, method, path string, body io.Re
 		if err != nil || !retryReadStatus(response.StatusCode) {
 			return err
 		}
+		if classifyFileStoreResponse(response.StatusCode, response.Header.Get("X-Myce-Error-Code")) == fileStoreRefused {
+			return nil
+		}
 		failure := fileTransferError(response, "file read failed", c.clock().Now())
 		response.Body.Close()
 		response = nil
 		return failure
-	}, RetryStatusRead, nil)
+	}, retryFileRead, nil)
 	return response, err
 }
 
@@ -739,6 +767,12 @@ func (c Client) downloadFile(ctx context.Context, ref FileRef, dest, endpoint st
 }
 
 func retryFileRead(err error) bool {
+	var api *HTTPError
+	if errors.As(err, &api) {
+		if kind := classifyFileStoreResponse(api.Status, api.Code); kind != 0 {
+			return kind == fileStoreResume
+		}
+	}
 	var local *fs.PathError
 	return !errors.Is(err, errFileTransferLocal) && !errors.As(err, &local) && RetryStatusRead(err)
 }
@@ -753,7 +787,7 @@ func fileTransferError(res *http.Response, message string, now time.Time) error 
 		Error string `json:"error"`
 	}
 	if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&body) == nil {
-		if fileStoreRefusalCode(body.Code) {
+		if classifyFileStoreResponse(res.StatusCode, body.Code) == fileStoreRefused {
 			return &HTTPError{Status: res.StatusCode, Code: body.Code, Message: body.Error, RetryAfter: delay}
 		}
 		if publicErrorCode(body.Code) || body.Code == "request_failed" {

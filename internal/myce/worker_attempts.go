@@ -264,7 +264,12 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
-	finish := func(err error) { a.mu.Lock(); a.err, a.finished = err, true; a.mu.Unlock() }
+	finish := func(err error) {
+		a.mu.Lock()
+		a.diagnostics.FileTransfer = s.fileTransfer
+		a.err, a.finished = err, true
+		a.mu.Unlock()
+	}
 	var publicationBackoff retryBackoff
 	var publicationRetryAt time.Time
 	var publicationStarted time.Time
@@ -521,7 +526,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			report.Resources = s.state.Result.Resources
 		}
 		report.ApplicationProgress = readApplicationProgress(s.dir, a.job, w.Clock.Now())
-		diagnostics := Machine{CheckpointUnavailable: s.checkpointUnavailable, FileTransferError: s.fileError}
+		diagnostics := Machine{CheckpointUnavailable: s.checkpointUnavailable, FileTransferError: s.fileError, FileTransfer: s.fileTransfer}
 		if diagnostics.FileTransferError == "" && s.inputTransferRecovering.Load() {
 			diagnostics.FileTransferError = inputTransferRecoveringReason
 		}
@@ -566,8 +571,8 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		}
 		if a.job.Spec.ephemeral() && canRelease && !s.extensionFiles.inFlight() {
 			done, err := w.finishEphemeralAttempt(ioCtx, s, connected)
-			if err != nil {
-				s.fileError = "ephemeral data cleanup or result transfer pending"
+			if err != nil && s.fileTransfer.State == 0 {
+				s.noteFilePublicationPending("ephemeral data cleanup or result transfer pending")
 			}
 			if done {
 				a.releaseAdmission()
@@ -634,7 +639,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					}
 					if err == nil && s.fileProgress.inFlight() {
 						err = errCheckpointIOPending
-						s.fileError = "checkpoint publication pending; local results retained"
+						s.noteFilePublicationPending("checkpoint publication pending; local results retained")
 					}
 					if err == nil {
 						value, result := *s.state.Job, *s.state.Result
@@ -643,22 +648,27 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						if s.state.Log != "" {
 							logPath = filepath.Join(s.dir, s.state.Log)
 						}
-						finished, e := s.fileFinish.run(attemptCheckpoint(value), func() (Result, error) {
-							finished, err := w.finishFileResultContext(ioCtx, value, result, s.dir, metadata...)
-							if err != nil {
-								return finished, err
+						publication, e := s.fileFinish.run(attemptCheckpoint(value), func() (fileResultPublication, error) {
+							var publication fileResultPublication
+							finished, err := w.finishFileResultContext(ioCtx, value, result, s.dir, &publication.transfer, metadata...)
+							if err == nil {
+								done := w.Client.publication.begin(w.Clock, "filesystem/failure_diagnostics")
+								defer done()
+								finished, err = w.finishFailureDiagnostics(value, finished, s.dir, logPath)
 							}
-							done := w.Client.publication.begin(w.Clock, "filesystem/failure_diagnostics")
-							defer done()
-							return w.finishFailureDiagnostics(value, finished, s.dir, logPath)
+							publication.result = finished
+							return publication, err
 						})
 						err = e
+						finished := publication.result
+						if errors.Is(e, errCheckpointIOPending) {
+							publication.transfer.State = fileTransferPending
+						}
+						s.recordFilePublication(publication.transfer, "file publication pending; local results retained")
 						if e == nil {
-							s.fileError = ""
 							s.state.Result = &finished
 							err = s.save()
 						} else {
-							s.fileError = "file publication pending; local results retained"
 							if !move && !finalFileGeneration && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
 								s.state.Result = &finished
 								if saveErr := s.save(); saveErr != nil {
@@ -673,18 +683,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						}
 					}
 				} else if activeJob.FileTransport && report.Started && (report.Progress > s.fileGeneration || activeJob.CheckpointMigration && s.fileGeneration == 0) {
-					value := *s.state.Job
-					published, e := s.fileProgress.run(attemptCheckpoint(value), func() (int64, error) {
-						return w.publishRunningFileCheckpoint(ioCtx, value, s.dir)
-					})
-					if e == nil {
-						s.fileGeneration, s.fileError = max(s.fileGeneration, published), ""
-					} else {
-						s.fileError = "checkpoint transfer pending; only published progress can resume elsewhere"
-						if activeJob.Spec.localFirst() && !errors.Is(e, errCheckpointIOPending) {
-							s.fileError += ": " + e.Error()
-						}
-					}
+					w.observeRunningFileCheckpoint(ioCtx, s, *s.state.Job)
 				}
 			}
 			if !stopWithoutPublication && err == nil && resultReady && (!move || canRelease) {
@@ -705,7 +704,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			}
 			if canRelease && (resultAcknowledged || discarded) {
 				if e := w.cleanupRefusedCheckpoint(ioCtx, s); e != nil {
-					s.fileError = "refused checkpoint cleanup pending; attempt custody retained"
+					s.noteFilePublicationPending("refused checkpoint cleanup pending; attempt custody retained")
 					retryPublication(w, e)
 					wait()
 					continue
@@ -713,14 +712,14 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				// Release callbacks are best effort and may race result delivery.
 				// Never retire the durable owner until every cache pin is removed.
 				if e := s.releaseAttemptCachePins(); e != nil {
-					s.fileError = "cache pin cleanup pending; attempt custody retained"
+					s.noteFilePublicationPending("cache pin cleanup pending; attempt custody retained")
 					wait()
 					continue
 				}
 				if resultAcknowledged {
 					published, e := w.publishedAttemptFiles(ioCtx, s.state)
 					if e != nil {
-						s.fileError = "result confirmation pending; local files retained"
+						s.noteFilePublicationPending("result confirmation pending; local files retained")
 						// Keep custody and replay until the queue can confirm the result.
 						wait()
 						continue
@@ -1164,6 +1163,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	if err := persistIndex(); err != nil {
 		return err
 	}
+	var unreportedFileTransfer fileTransferOutcome
 	for {
 		now := w.Clock.Now()
 		if !now.Before(nextRetention) {
@@ -1186,6 +1186,11 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				if err != nil {
 					return err
 				}
+				if status.FileTransfer.fault() {
+					// Retirement can happen before a heartbeat samples the
+					// outcome. Keep it until the queue accepts a check-in.
+					unreportedFileTransfer = preferFileTransfer(unreportedFileTransfer, status.FileTransfer)
+				}
 				delete(actors, key)
 				if err = persistIndex(); err != nil {
 					return err
@@ -1207,7 +1212,10 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				reports = append(reports, report)
 			}
 			diagnostics.CheckpointUnavailable = diagnostics.CheckpointUnavailable || status.CheckpointUnavailable
-			diagnostics.FileTransferError = preferTransferError(diagnostics.FileTransferError, status.FileTransferError)
+			diagnostics.FileTransfer = preferFileTransfer(diagnostics.FileTransfer, status.FileTransfer)
+			if status.FileTransferError != "" && (diagnostics.FileTransferError == "" || status.FileTransferError < diagnostics.FileTransferError) {
+				diagnostics.FileTransferError = status.FileTransferError
+			}
 			diagnostics.ResultPublications = append(diagnostics.ResultPublications, status.ResultPublications...)
 			a.mu.Lock()
 			released := a.released
@@ -1217,6 +1225,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				batch += a.job.Spec.Needs.MemoryGB
 			}
 		}
+		diagnostics.FileTransfer = preferFileTransfer(diagnostics.FileTransfer, unreportedFileTransfer)
 		w.batchMemory.Store(math.Float64bits(batch))
 		if w.serviceStop != nil && w.serviceStop.Err() != nil {
 			if restartNotice == nil {
@@ -1292,7 +1301,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				checkpointDiskRoot = ""
 			}
 			m.DiskVolumes = w.sampleDisks(root.dir, checkpointDiskRoot)
-			m.FileTransferError = diagnostics.FileTransferError
+			m.FileTransfer = diagnostics.FileTransfer
+			m.FileTransferError = diagnostics.FileTransfer.diagnostic(diagnostics.FileTransferError)
 			m.ResultPublications = diagnostics.ResultPublications
 			observed, probeErr, observation := inventory.snapshotWithObservation()
 			m.InventoryProbe = observation
@@ -1534,6 +1544,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			default:
 			}
 			if err == nil {
+				unreportedFileTransfer = fileTransferOutcome{}
 				w.publicationRelease = reply.PublicationRelease
 				// A validated check-in enrolls the session, including legacy and dev workers.
 				w.awake.permit(!leaving && !reply.Leave && !recovering && reply.HostMaintenance != "drained" && reply.HostMaintenance != "disabled")

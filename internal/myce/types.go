@@ -733,6 +733,7 @@ type Machine struct {
 	MaxJobs                     int                   `json:"max_jobs,omitempty"`
 	AdmissionReason             string                `json:"admission_reason,omitempty"`
 	FileTransferError           string                `json:"file_transfer_error,omitempty"`
+	FileTransfer                fileTransferOutcome   `json:"file_transfer_outcome,omitzero"`
 	ResultPublications          []ResultPublication   `json:"result_publications,omitempty"`
 	FaultMonitorError           string                `json:"fault_monitor_error,omitempty"`
 	CapabilityProfile           *CapabilityProfile    `json:"capability_profile,omitempty"`
