@@ -109,7 +109,7 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	if selector, ok := strings.CutPrefix(policy.DrainOwner, "exclusion:"); ok {
 		h.Reason += " (component exclusion " + selector + ")"
 		h.Clears = "an operator removes the exclusion"
-		h.Next = "operator: run myce exclude remove " + selector + " when maintenance is done"
+		h.Next = "operator: remove the exclusion via the owner API when maintenance is done"
 		reason = q.s.ComponentExclusions[selector].Reason
 	} else if policy.DrainOwner != "" {
 		operation, state := "", ""
@@ -673,7 +673,7 @@ func (s HostMaintenanceStatus) DegradedReasons() []string {
 			}
 			clear := "clears when the worker's next device probe reports it healthy"
 			if deviceFaultReason(d.Reason) || d.RepeatedTeardownFault {
-				clear = "quarantined; after repair clear it on the host with `myce device clear-quarantine --state-dir DIR --device " + d.ID + "`, or reboot (a new boot clears it)"
+				clear = "quarantined; after repair and confirmed release, reboot the host to clear it"
 			}
 			out = append(out, "worker "+m.ID+" fresh; device "+d.ID+" ("+d.Platform+" "+d.Identity+"): "+d.Reason+"; "+clear)
 		}

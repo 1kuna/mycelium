@@ -64,9 +64,7 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 	t.Setenv("MYCE_QUEUE", "")
 	t.Setenv("MYCE_JOINING_FILE", "")
 	pub, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	m := myce.ReleaseManifest{Version: "v1.0.2", StartGate: myce.StartGateProtocol, AttemptProtocol: myce.AttemptProtocol}
 	for _, target := range myce.ReleaseTargets {
 		m.Artifacts = append(m.Artifacts, myce.ReleaseArtifact{OS: target.OS, Arch: target.Arch, File: "myce-" + target.OS + "-" + target.Arch, SHA256: strings.Repeat("a", 64), Size: 123, NativeSensing: target.NativeSensing})
@@ -94,20 +92,14 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 	root := t.TempDir()
 	joining, config := filepath.Join(root, "joining.json"), filepath.Join(root, "config.json")
 	hash := sha256.Sum256(server.Certificate().Raw)
-	if err = myce.WriteInvitation(joining, myce.Invitation{Version: 1, Fingerprint: hex.EncodeToString(hash[:]), Token: "fixture-authority", Address: server.URL}); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, myce.WriteInvitation(joining, myce.Invitation{Version: 1, Fingerprint: hex.EncodeToString(hash[:]), Token: "fixture-authority", Address: server.URL}))
 	saved, _ := json.Marshal(myce.ServiceConfig{Role: "queue", JoiningFile: joining, DB: "queue.db", EnvironmentCatalog: "environments.yaml", Listen: "127.0.0.1:7331", CPUQuota: "80%"})
 	keyDER, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	manifestPath, keyPath, caPath := filepath.Join(root, "release.json"), filepath.Join(root, "publisher.pem"), filepath.Join(root, "ca.pem")
 	ca = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
 	for path, data := range map[string][]byte{config: saved, manifestPath: signed, keyPath: pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: keyDER}), caPath: ca} {
-		if err = os.WriteFile(path, data, 0600); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, os.WriteFile(path, data, 0600))
 	}
 	args := []string{"approve", "--config", config, "--release-manifest", manifestPath, "--release-key", keyPath, "--release-url", "https://publisher.invalid/new", "--release-ca", caPath, "--allow-downgrade"}
 	output := captureJoiningOutput(t, func() error { return releaseCommand(args) })
@@ -124,9 +116,7 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 	if requests.Load() != 1 || !strings.Contains(verified, `"verified_version":"v1.0.2"`) {
 		t.Fatalf("verify-only should use only local signed release evidence: %q (%d requests)", verified, requests.Load())
 	}
-	if err = os.WriteFile(manifestPath, payload, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(manifestPath, payload, 0600))
 	if err = releaseCommand(args); err == nil || requests.Load() != 1 {
 		t.Fatal("unsigned manifest reached queue despite local verification", err)
 	}

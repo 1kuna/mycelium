@@ -3,35 +3,30 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
-	"io"
 	"net/url"
-
-	"mycelium/internal/myce"
 )
 
-func environmentCommand(ctx context.Context, args []string, out io.Writer) error {
+func (a CLI) environment(ctx context.Context, args []string) error {
 	const usage = "usage: myce env list | get [options] NAME"
-	if len(args) == 0 || args[0] != "list" && args[0] != "get" {
+	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	f := flag.NewFlagSet("env "+args[0], flag.ContinueOnError)
-	authority := bindAuthority(f)
-	if err := f.Parse(args[1:]); err != nil {
+	action := args[0]
+	f, authority := a.flags("env " + action)
+	count := 0
+	switch action {
+	case "list":
+	case "get":
+		count = 1
+	default:
+		return unknownCommand("env " + action)
+	}
+	if err := parseExactArgs(f, args[1:], count, usage); err != nil {
 		return err
 	}
-	if args[0] == "list" && f.NArg() != 0 || args[0] == "get" && f.NArg() != 1 {
-		return errors.New(usage)
+	path := "/api/environments"
+	if action == "get" {
+		path += "/" + url.PathEscape(f.Arg(0))
 	}
-	client, err := authority.client()
-	if err != nil {
-		return err
-	}
-	if client.HTTP != nil {
-		defer client.HTTP.CloseIdleConnections()
-	}
-	if args[0] == "get" {
-		return printQueueResponse[myce.EnvironmentEntry](ctx, client, "GET", "/api/environments/"+url.PathEscape(f.Arg(0)), nil, out)
-	}
-	return printQueueResponse[[]myce.EnvironmentEntry](ctx, client, "GET", "/api/environments", nil, out)
+	return a.call(ctx, authority, "GET", path, nil)
 }

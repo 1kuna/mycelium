@@ -3,23 +3,21 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"math"
-	"strconv"
 	"strings"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/jobfiles"
 	"mycelium/internal/myce"
 )
 
 type runEntry struct {
 	Authority
-	Adapter, Entry, Key, OutDir           string
-	Args                                  []string
-	Inputs                                map[string]string
-	Platform, Supersedes, Class, Deadline *string
-	Wait                                  bool
+	Adapter, Entry, Key, OutDir string
+	Args                        []string
+	Inputs                      map[string]string
+	Overrides                   authoring.SubmissionOverrides
+	Wait                        bool
 }
 
 func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
@@ -27,14 +25,12 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	entryPlatform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
 	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
-	mem := f.String("mem", "", "host RAM for CPU jobs; accelerator RAM with --gpu (G/GiB or M/MiB); omit to let Mycelium learn it")
-	hostMem := f.String("host-mem", "", "additional host RAM hint for GPU jobs")
 	project := f.String("project", "default", "project")
 	class := f.String("class", "", "job class (default: experiment)")
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline priority/class)")
 	name := f.String("name", "", "job name (default: command basename)")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
-	wait := f.Bool("wait", false, "with an adapter entry: wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
+	wait := f.Bool("wait", false, "wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
 	f.Func("output", "inline command output NAME to return with --out (repeatable)", func(value string) error {
@@ -43,7 +39,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	})
 	adapter := f.String("adapter", "", "project adapter YAML (default: .mycelium/adapter.yaml)")
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
-	profile := f.String("profile", "", "removed; convert profiles to adapter entries (see myce adapter convert)")
 	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
 	notify := completionTargetFlag(f)
@@ -55,17 +50,13 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	// --wait and --out opt into the run_wait.go exit contract.
 	waitMode := *wait || *outDir != ""
 	ctx, err := bindCompletionTarget(ctx, *notify)
 	if err != nil {
 		return err
 	}
-	if *notify != "" && waitMode {
-		return failure(64, "--notify cannot be combined with --wait or --out")
-	}
-	if waitMode && *detach {
-		return failure(64, "--detach cannot be combined with --wait or --out")
+	if waitMode && (*detach || *notify != "") {
+		return failure(64, "--wait and --out require an attached run without --notify")
 	}
 	itemInputs := map[string]string{}
 	for _, value := range inputFlags {
@@ -78,42 +69,24 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		}
 		itemInputs[dest] = local
 	}
-	if *profile != "" {
-		path := *profile
-		if !strings.ContainsAny(path, "/\\") && !strings.HasSuffix(path, ".yaml") && !strings.HasSuffix(path, ".yml") {
-			path = ".mycelium/profiles/" + path + ".yaml"
-		}
-		return failure(64, "profiles were removed: convert once with `myce adapter convert --profile "+myce.ShellQuote(path)+" --out FILE --apply`, move its entries into .mycelium/adapter.yaml, then run `myce run --entry NAME` with the same arguments and flags (a generated profile can stay a file: `myce run --adapter FILE --entry NAME` from the same directory)")
-	}
 	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		entryArgs := runEntry{
 			Adapter: *adapter, Entry: *entry, Args: f.Args(),
 			Inputs: itemInputs, Key: *key, OutDir: *outDir, Wait: waitMode,
 			Authority: *auth,
 		}
-		var unsupported string
-		f.Visit(func(v *flag.Flag) {
-			switch v.Name {
-			case "platform":
-				entryArgs.Platform = entryPlatform
-			case "supersedes":
-				entryArgs.Supersedes = supersedes
-			case "class":
-				entryArgs.Class = class
-			case "deadline":
-				entryArgs.Deadline = deadline
-			case "gpu", "cpu", "mem", "host-mem", "project", "name", "detach", "output":
-				unsupported = v.Name
+		for _, name := range []string{"gpu", "cpu", "project", "name", "detach", "output"} {
+			if flagSet(f, name) {
+				return fmt.Errorf("--%s is not supported with an adapter entry", name)
 			}
-		})
-		if unsupported != "" {
-			return fmt.Errorf("--%s is not supported with an adapter entry", unsupported)
+		}
+		entryArgs.Overrides = authoring.SubmissionOverrides{
+			Platform: explicitValue(f, "platform", entryPlatform), Supersedes: explicitValue(f, "supersedes", supersedes),
+			Class: explicitValue(f, "class", class), Deadline: explicitValue(f, "deadline", deadline), Foreground: waitMode,
 		}
 		return a.runAuthored(ctx, entryArgs)
 	}
-	set := map[string]bool{}
-	f.Visit(func(v *flag.Flag) { set[v.Name] = true })
-	if set["platform"] {
+	if flagSet(f, "platform") {
 		return errors.New("--platform requires an adapter entry")
 	}
 	if len(itemInputs) > 0 {
@@ -122,22 +95,14 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	if (*outDir == "") != (len(outputs) == 0) {
 		return failure(64, "--out and --output go together: myce run --out DIR --output NAME -- <command>")
 	}
-	if set["cpu"] && *cpu <= 0 {
+	if flagSet(f, "cpu") && *cpu <= 0 {
 		return errors.New("cpu must be positive")
-	}
-	memory, err := runMemory(*mem)
-	if err != nil {
-		return err
-	}
-	hostMemory, err := runMemory(*hostMem)
-	if err != nil {
-		return err
 	}
 	prepared, err := myce.PrepareInlineRun(myce.Spec{
 		Name: *name, Project: *project, Class: *class,
 		Supersedes: *supersedes, SubmissionKey: *key, Run: myce.RunSpec{Command: f.Args()},
-		Needs: myce.ResourceNeeds{CPUCores: *cpu, MemoryGB: memory},
-	}, *gpu, *deadline, hostMemory, outputs)
+		Needs: myce.ResourceNeeds{CPUCores: *cpu},
+	}, *gpu, *deadline, 0, outputs)
 	if err != nil {
 		if errors.Is(err, myce.ErrRunOutputPath) {
 			return &ExitError{64, err}
@@ -151,10 +116,10 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		return err
 	}
 	defer client.close()
-	defer func() { resultErr = RedactRunError(resultErr, client.Token) }()
+	defer func() { resultErr = redactRunError(resultErr, client.Token) }()
 	job, err := prepared.Submit(ctx, client.Client)
 	if errors.Is(err, myce.ErrInlineSubmitInterrupted) {
-		return DetachRunJob("", s.Project, s.SubmissionKey)
+		return detachRunJob("", s.Project, s.SubmissionKey)
 	}
 	if err != nil {
 		return err
@@ -163,27 +128,5 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		_, err = fmt.Fprintln(a.Out, job.ID)
 		return err
 	}
-	return a.FollowRunJob(ctx, client.Client, job, s.Project, s.SubmissionKey, waitMode, *outDir)
-}
-
-func runMemory(value string) (float64, error) {
-	if value == "" {
-		return 0, nil // Omitted: the queue learns it.
-	}
-	raw := strings.ToUpper(value)
-	scale := 1.0
-	for _, suffix := range []string{"GIB", "GB", "G", "MIB", "MB", "M"} {
-		if strings.HasSuffix(raw, suffix) {
-			raw = strings.TrimSuffix(raw, suffix)
-			if strings.HasPrefix(suffix, "M") {
-				scale = 1.0 / 1024
-			}
-			break
-		}
-	}
-	n, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
-		return 0, errors.New("memory must be positive, for example 8G or 512M (binary units)")
-	}
-	return n * scale, nil
+	return a.followRunJob(ctx, client.Client, job, s.Project, s.SubmissionKey, waitMode, *outDir)
 }

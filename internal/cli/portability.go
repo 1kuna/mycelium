@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"os"
 
 	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
@@ -19,19 +18,15 @@ func portabilityCommand(ctx context.Context, args []string, out io.Writer) error
 	project := f.String("project", "", "project policy for registered extension admission")
 	asJSON := f.Bool("json", false, "structured portability report")
 	authority := bindAuthority(f)
-	authority.Token = os.Getenv("MYCE_TOKEN")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 || *entry != "" && *adapter == "" || *extension != "" && *adapter != "" {
 		return errors.New("usage: myce portability [--adapter FILE [--entry NAME] | --extension NAME@VERSION] [--json]")
 	}
-	open := func() (myce.Client, error) {
-		return runClient(authority.Config, authority.Joining, authority.Address, authority.Token)
-	}
-	report, err := authoring.ReadPortability(ctx, open, *adapter, *entry, *extension, *project)
+	report, err := authoring.ReadPortability(ctx, authority.client, *adapter, *entry, *extension, *project)
 	if err != nil {
 		return err
 	}
-	return myce.WritePortability(out, report, *asJSON)
+	return myce.WritePortability(myce.AdviceWriter(out, *asJSON), report, *asJSON)
 }

@@ -16,9 +16,7 @@ import (
 )
 
 func TestInstalledServiceArgv(t *testing.T) {
-	// Effective systemd ExecStart and launchd ProgramArguments, 2026-11-30.
-	// Keep order, repeated flags and boolean spelling. Deployment values and
-	// credentials are replaced with local fixture values.
+	// Effective systemd and launchd argv, with fixture values (2026-11-30).
 	queue := strings.Fields("queue --listen :0 --db fixture.db --checkpoints checkpoints --queue http://queue.invalid " +
 		"--service-config CONFIG --log-retention 72h --file-retention 72h --file-store-bytes 10000 " +
 		"--file-store-production-reserve 0 --project-config projects.yaml --host-config hosts.yaml --upload-spool-dir spool " +
@@ -54,21 +52,15 @@ func TestInstalledServiceArgv(t *testing.T) {
 			config := filepath.Join(root, "config.json")
 			env := filepath.Join(root, "authority")
 			const token = "local-service-fixture-credential"
-			if err := os.WriteFile(env, []byte("MYCE_TOKEN="+token+"\nMYCE_QUEUE=http://queue.invalid\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, os.WriteFile(env, []byte("MYCE_TOKEN="+token+"\nMYCE_QUEUE=http://queue.invalid\n"), 0600))
 			c := myce.ServiceConfig{
 				Config: config, EnvironmentFile: env, Role: tc.role, Name: "fixture", HostID: "fixture",
 				State: root, Heartbeat: -time.Second,
 				Detection: myce.Detection{Platform: "fake", MemoryMode: "fixed", MemoryGB: 8},
 			}
 			data, err := json.Marshal(c)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(config, data, 0600); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, err)
+			requireNoError(t, os.WriteFile(config, data, 0600))
 			args := []string{"service", "--config", config}
 			if len(tc.override) > 0 {
 				args = append(args, "--")
@@ -101,18 +93,12 @@ func TestInstalledServiceArgv(t *testing.T) {
 	}
 }
 
-// A fresh install finds the private fleet credential file by itself, and a
-// dry run changes nothing.
 func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("MYCE_TOKEN", "")
 	credential := filepath.Join(home, ".config", "myce", "fleet.env")
-	if err := os.MkdirAll(filepath.Dir(credential), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(credential, []byte("MYCE_TOKEN=fixture\nMYCE_QUEUE=http://queue.invalid\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.MkdirAll(filepath.Dir(credential), 0700))
+	requireNoError(t, os.WriteFile(credential, []byte("MYCE_TOKEN=fixture\nMYCE_QUEUE=http://queue.invalid\n"), 0600))
 	probe := myce.MachineProbe{OS: "linux", Arch: "arm64", Command: func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if name == "systemctl" && len(args) >= 2 && args[0] == "--user" {
 			switch args[1] {
@@ -158,8 +144,7 @@ func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 		}
 	}
 	checkPreview(plan("--queue", queueURL))
-	// A fresh shared-queue member takes the cutover's file store and checkpoint
-	// root, which the member refuses to start without (MY-40 runbook).
+	// The MY-40 cutover passes the file store and checkpoint root.
 	store, checkpoints := filepath.Join(nas, "files"), filepath.Join(nas, "cutover-checkpoints")
 	out := plan("--file-store", store, "--checkpoints", checkpoints,
 		"--shared-authority", "host=db.invalid dbname=queue user=member", "--shared-authority-password-file", filepath.Join(nas, "password"))
@@ -173,20 +158,12 @@ func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 	}
 
 	saved, err := myce.PlanInstall("queue", home, "", nas, queueURL, "fixture", myce.Detection{OS: probe.OS, Arch: probe.Arch})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	saved.EnvironmentFile = credential
-	if err := os.MkdirAll(filepath.Dir(saved.Config), 0700); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.MkdirAll(filepath.Dir(saved.Config), 0700))
 	data, err := json.Marshal(saved)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(saved.Config, data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
+	requireNoError(t, os.WriteFile(saved.Config, data, 0600))
 	checkPreview(plan())
 	t.Setenv("MYCE_PROJECT_TOKEN_FILE", "")
 	t.Setenv("MYCE_DEV_SESSION_ROOT", "")
