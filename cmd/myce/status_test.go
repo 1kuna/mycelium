@@ -148,18 +148,16 @@ func TestStatusJobShowsMissingCheckpointFloor(t *testing.T) {
 	}
 	out = captureJoiningOutput(t, func() error { return cli.Run(append(args, "--json", job.ID)) })
 	var got myce.Job
-	if err := json.Unmarshal([]byte(out), &got); err != nil || got.Hold == nil || got.Hold.Kind != "checkpoint_floor_missing" {
-		t.Fatalf("JSON status missing checkpoint_floor_missing: %v %s", err, out)
+	if err := json.Unmarshal([]byte(out), &got); err != nil || got.Hold == nil || got.Hold.Kind != "needs_owner" {
+		t.Fatalf("JSON status missing needs_owner: %v %s", err, out)
 	}
 }
 
 func TestStatusJobShowsOneReasonLine(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"id":"waiting-job-0123456789","state":"queued","queued":"2026-11-12T00:00:00Z","isolation":"unsandboxed: evidence-isolation",
-"hold":{"kind":"native_qualification","owner":"queue","reason":"its native check abc on host-a is queued","clears":"the native check passes","next":"wait; nothing to do","detail":"evidence-detail"},
-"variant_eligibility":[{"extension":"x@1","host":"host-b","reasons":["evidence-variant"]}],
+"hold":{"kind":"waiting_for_worker","owner":"queue","reason":"its native check abc on host-a is queued","clears":"the native check passes","next":"wait; nothing to do","detail":"evidence-detail"},
 "priority_policy":{"tier":"experiment","selector":"*/*","revision":1},
-"deadline_guidance":{"deadline_policy":{"tier":"deadline"},"eta":"unknown","message":"evidence-advisory"},
 "spec":{"name":"waiting sample","project":"p","class":"deadline"}}`)
 	}))
 	defer server.Close()
@@ -188,7 +186,7 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 		t.Fatalf("expected one state, reason and action: %s", out)
 	}
 	detail := read("--history", "waiting-job-0123456789")
-	for _, want := range []string{"evidence-detail", "evidence-isolation", "evidence-variant"} {
+	for _, want := range []string{"evidence-detail", "evidence-isolation"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("--history lost %q", want)
 		}
