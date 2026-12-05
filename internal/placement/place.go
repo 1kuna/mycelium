@@ -3,6 +3,7 @@ package placement
 import (
 	"cmp"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"strings"
@@ -265,7 +266,9 @@ func (p *pass) place(j *Job, plan *Plan) {
 	} else if r := p.reclaim(j, routes, reasons, plan); r != nil {
 		why = Reason{Kind: StartingSoon, Code: "rank", Machine: r.m.ID, Detail: "lower-ranked work is saving and moving for it"}
 	}
-	p.fence(j)
+	if fenced := p.fence(j); fenced.Kind != "" && weight(fenced.Kind) >= weight(why.Kind) {
+		why = fenced
+	}
 	plan.Waiting[j.ID] = why
 }
 
@@ -347,14 +350,14 @@ func (p *pass) apply(j *Job, rt *route, plan *Plan) {
 	r := rt.r
 	fence := Fence{Revision: p.rev, Machine: r.m.ID, Session: r.m.Session, Job: j.ID}
 	if rt.prepare {
-		prep := Prepare{Job: j.ID, Machine: r.m.ID, Environment: j.Environment, Backend: rt.backend, Cores: rt.cores, Fence: fence}
+		prep := Prepare{Job: j.ID, Machine: r.m.ID, Environment: rt.recipe, Backend: rt.backend, Cores: rt.cores, Fence: fence}
 		if len(rt.usable) > 0 {
 			prep.Target = rt.usable[0].ID
 		}
 		if rt.setup != nil {
 			prep.Device, prep.Target = rt.setup.ID, rt.setup.ID
 		}
-		r.holdPreparation(j, &Preparation{Environment: j.Environment, Job: j.ID, Cores: rt.cores, Device: prep.Device,
+		r.holdPreparation(j, &Preparation{Environment: rt.recipe, Job: j.ID, Cores: rt.cores, Device: prep.Device,
 			Whole: r.m.SharedHost}, p.tiers[j.ID], true)
 		plan.Prepares = append(plan.Prepares, prep)
 		plan.Waiting[j.ID] = Reason{Kind: Preparing, Code: "preparing", Machine: r.m.ID, Detail: "its environment is being prepared"}
@@ -394,30 +397,32 @@ func (p *pass) take(j *Job, rt *route) {
 // route is one way a job can run on one machine. fit fills it whenever the
 // machine can ever run the job, even when it can't start now.
 type route struct {
-	r           *room
-	backend     string
-	unified     bool
-	platform    string
-	size        size
-	cores       int
-	ram         float64
-	cardE       float64
-	cardN       int
-	cardMin     float64     // The declared card floor, per card.
-	minRAM      float64     // The declared RAM floor; on unified memory the card floor too.
-	measured    bool        // It spends a measured pool (the queue's measuredRAMOffer).
-	usable      []*cardRoom // Cards it may use here.
-	cards       []*cardRoom
-	prepare     bool
-	ready       bool
-	reservation Reason
-	ramWait     Reason
-	needs       Needs
-	setup       *cardRoom // The card a device setup runs on.
-	probe       bool
-	alone       bool // It needs the machine to itself.
-	hintsFit    bool // Its declared sizes fit what is free there now.
-	fallback    bool // GPU work's opted-in CPU route: taken only when no card route starts.
+	r            *room
+	backend      string
+	unified      bool
+	platform     string
+	size         size
+	cores        int
+	ram          float64
+	cardE        float64
+	cardN        int
+	cardMin      float64     // The declared card floor, per card.
+	minRAM       float64     // The declared RAM floor; on unified memory the card floor too.
+	measured     bool        // It spends a measured pool (the queue's measuredRAMOffer).
+	usable       []*cardRoom // Cards it may use here.
+	cards        []*cardRoom
+	prepare      bool
+	recipe       string
+	dependencies []string
+	variant      *route // The target variant shared by these card counts.
+	reservation  Reason
+	ramWait      Reason
+	needs        Needs
+	setup        *cardRoom // The card a device setup runs on.
+	probe        bool
+	alone        bool // It needs the machine to itself.
+	hintsFit     bool // Its declared sizes fit what is free there now.
+	fallback     bool // GPU work's opted-in CPU route: taken only when no card route starts.
 }
 
 // fit is the best route the job has on the machine. Each card backend is its
@@ -431,20 +436,31 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 	if why.Kind != "" {
 		return nil, why
 	}
-	var best, near *route
+	var best, near, groupBest *route
+	keepGroup := func() {
+		if groupBest != nil && (best == nil || variantBefore(groupBest, best)) {
+			best = groupBest
+		}
+		groupBest = nil
+	}
 	for i, rt := range rts {
 		reason := whys[i]
+		if rt != nil && groupBest != nil && rt.variant != groupBest.variant {
+			keepGroup()
+		}
 		switch {
 		case rt == nil:
 			why = cmp.Or(why, reason)
 		case reason.Kind == "":
-			if best == nil || variantBefore(rt, best) {
-				best = rt
+			if groupBest == nil || rt.hintsFit && !groupBest.hintsFit {
+				groupBest = rt
 			}
-		case near == nil || weight(reason.Kind) > weight(why.Kind) || why.Code == "":
+		case near == nil || weight(reason.Kind) > weight(why.Kind) ||
+			rt.variant == near.variant && reason.Code == "memory" && why.Code == "memory" && reason.Need < why.Need:
 			near, why = rt, reason
 		}
 	}
+	keepGroup()
 	if best != nil {
 		return best, Reason{}
 	}
@@ -469,11 +485,11 @@ func (p *pass) views(j *Job, r *room) ([]*route, []Reason, Reason) {
 	var bases []*route
 	var veto Reason
 	targets := j.Routes[m.ID]
-	ready := func(id string) bool {
-		if targets == nil {
-			return slices.Contains(m.Environments, j.Environment)
+	recipe := func(id string) string {
+		if targets == nil && !slices.Contains(m.Environments, j.Environment) {
+			return j.Environment
 		}
-		return targets[id].EnvironmentReady
+		return targets[id].Preparation
 	}
 	needs := func(id string) Needs {
 		resources := targets[id].Resources
@@ -487,17 +503,17 @@ func (p *pass) views(j *Job, r *room) ([]*route, []Reason, Reason) {
 		if reason := targets[""].Barred; reason.Kind != "" {
 			veto = reason
 		} else {
-			bases = append(bases, &route{r: r, backend: "cpu", fallback: fallback, ready: ready(""), reservation: targets[""].Reservation, needs: needs("")})
+			bases = append(bases, &route{r: r, backend: "cpu", fallback: fallback, recipe: recipe(""), dependencies: targets[""].RequiredRecipes, reservation: targets[""].Reservation, needs: needs("")})
 		}
 	}
 	if len(n.Backends) == 0 {
 		cpu(false)
 	} else {
 		type variant struct {
-			backend        string
-			unified, ready bool
-			resources      TargetResources
-			reserved       bool
+			backend, recipe string
+			unified         bool
+			resources       TargetResources
+			reserved        bool
 		}
 		by := map[variant]*route{}
 		var off *cardRoom
@@ -514,9 +530,9 @@ func (p *pass) views(j *Job, r *room) ([]*route, []Reason, Reason) {
 				continue
 			}
 			reservation := targets[c.ID].Reservation
-			key := variant{backend: c.Backend, unified: c.Unified, ready: ready(c.ID), resources: targets[c.ID].Resources, reserved: reservation.Kind != ""}
+			key := variant{backend: c.Backend, unified: c.Unified, recipe: recipe(c.ID), resources: targets[c.ID].Resources, reserved: reservation.Kind != ""}
 			if by[key] == nil {
-				by[key] = &route{r: r, backend: c.Backend, unified: c.Unified, ready: key.ready, reservation: reservation, needs: needs(c.ID)}
+				by[key] = &route{r: r, backend: c.Backend, unified: c.Unified, recipe: key.recipe, dependencies: targets[c.ID].RequiredRecipes, reservation: reservation, needs: needs(c.ID)}
 				bases = append(bases, by[key])
 			}
 			by[key].usable = append(by[key].usable, c)
@@ -537,9 +553,19 @@ func (p *pass) views(j *Job, r *room) ([]*route, []Reason, Reason) {
 	if len(bases) == 0 {
 		return nil, nil, veto
 	}
-	rts, whys := make([]*route, len(bases)), make([]Reason, len(bases))
-	for i, base := range bases {
-		rts[i], whys[i] = p.view(j, base)
+	var rts []*route
+	var whys []Reason
+	for _, base := range bases {
+		counts := []int{1}
+		if !base.unified {
+			counts = append(counts, groupSizes(base.needs, base.usable)...)
+		}
+		for _, count := range counts {
+			candidate := *base
+			candidate.variant = base
+			rt, reason := p.shape(j, &candidate, count)
+			rts, whys = append(rts, rt), append(whys, reason)
+		}
 	}
 	return rts, whys, Reason{}
 }
@@ -554,33 +580,6 @@ func variantBefore(a, b *route) bool {
 		return out
 	}
 	return cmp.Or(prefer(!a.prepare, !b.prepare), prefer(!a.fallback, !b.fallback), cmp.Compare(len(a.cards), len(b.cards)), slices.Compare(ids(a), ids(b))) < 0
-}
-
-// view selects the best fitting card count for this backend. Each count
-// carries its own learned RAM, card memory and duration through admission.
-func (p *pass) view(j *Job, base *route) (*route, Reason) {
-	counts := []int{1}
-	if !base.unified {
-		counts = append(counts, groupSizes(base.needs, base.usable)...)
-	}
-	var best, waiting *route
-	var why Reason
-	for _, count := range counts {
-		candidate := *base
-		rt, reason := p.shape(j, &candidate, count)
-		switch {
-		case reason.Kind == "":
-			if best == nil || rt.hintsFit && !best.hintsFit {
-				best = rt
-			}
-		case why.Kind == "" || rt != nil && waiting == nil:
-			waiting, why = rt, reason
-		}
-	}
-	if best != nil {
-		return best, Reason{}
-	}
-	return waiting, why
 }
 
 // shape checks one card count's hard limits and its fit in the current room.
@@ -625,7 +624,7 @@ func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
 	} else {
 		rt.measured = m.RAM.Measured && (rt.backend == "cpu" || m.OS == "darwin")
 	}
-	if j.Environment != "" && !rt.ready {
+	if rt.recipe != "" {
 		if !m.Builder {
 			return nil, cannot("environment", m.ID, "can't prepare its environment")
 		}
@@ -652,7 +651,7 @@ func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
 	case j.Yield != nil && j.Yield.Machine == m.ID && p.jobs[j.Yield.Demand] != nil:
 		return rt, Reason{Kind: WaitingForRoom, Code: "yielded", Machine: m.ID, Detail: "it moved off this machine for " + j.Yield.Demand}
 	}
-	cards, reason := p.room(j, rt)
+	eligible, reason := p.room(j, rt)
 	if len(rt.usable) > 0 {
 		reason.Device = rt.usable[0].ID
 	}
@@ -665,14 +664,16 @@ func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
 	if reason.Kind != "" {
 		return rt, reason
 	}
-	setCards := func(set []*cardRoom) {
+	count = min(count, len(eligible)) // CPU prepares and payloads have no card; device setup has one.
+	if count > 1 {
+		slices.SortStableFunc(eligible, func(a, b *cardRoom) int { return cmp.Compare(b.slack, a.slack) })
+	}
+	blocked := -1
+	for set := range cardGroups(eligible, count) {
+		slices.SortFunc(set, func(a, b *cardRoom) int { return cmp.Compare(a.ID, b.ID) })
 		rt.cards = set
 		rt.cardE = rt.cardCharge()
 		rt.hintsFit = p.hintsFit(rt)
-	}
-	blocked := -1
-	for _, set := range cards {
-		setCards(set)
 		i := -1
 		for k := range r.fences {
 			if !p.allows(k, j, rt) {
@@ -687,7 +688,7 @@ func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
 			blocked = i
 		}
 	}
-	setCards(cards[0])
+	rt.cards = nil
 	return rt, Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: m.ID, Detail: "kept for higher-ranked " + r.fences[blocked].job.ID}
 }
 
@@ -752,10 +753,9 @@ func custodyHolder(h *holder) string {
 }
 
 // room checks what is free now, fills the RAM the route starts with, and
-// returns the card sets it may start on, in variant order.
-func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
+// returns the eligible cards for the route.
+func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 	r, m, n := rt.r, rt.r.m, rt.needs
-	none := [][]*cardRoom{nil}
 	if h := r.whole(); h != nil && !(rt.prepare && (!h.whole || h.prep != nil)) {
 		if h.prep != nil {
 			return nil, Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "a shared-host environment build holds it"}
@@ -775,14 +775,11 @@ func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
 	}
 	if rt.prepare {
 		reason := p.build(j, rt)
-		return [][]*cardRoom{rt.cards}, reason
+		return rt.cards, reason
 	}
 	for _, h := range r.holders {
 		if h.prep == nil {
 			continue
-		}
-		if h.stopping {
-			return nil, Reason{Kind: WaitingForRoom, Code: "preparation_stopping", Machine: m.ID, Detail: "a preparation is releasing its room"}
 		}
 		if rt.backend != "cpu" && h.prep.Device != "" {
 			return nil, Reason{Kind: WaitingForRoom, Code: "device_setup", Machine: m.ID, Detail: "a device setup holds card " + h.prep.Device}
@@ -877,21 +874,21 @@ func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
 	}
 	switch {
 	case rt.backend == "cpu":
-		return none, Reason{}
+		return nil, Reason{}
 	case rt.unified:
 		tier := p.tiers[j.ID]
-		var sets [][]*cardRoom
+		var eligible []*cardRoom
 		for _, c := range rt.usable {
 			if c.exclusive || c.stopping > 0 || n.Exclusive == "device" && c.holders > 0 ||
 				isolatesTiers(c.Backend) && slices.ContainsFunc(c.tiers, func(t int) bool { return t != tier }) {
 				continue
 			}
-			sets = append(sets, []*cardRoom{c})
+			eligible = append(eligible, c)
 		}
-		if len(sets) == 0 {
+		if len(eligible) == 0 {
 			return nil, waitFor("card", m.ID, 1, 0, "free cards")
 		}
-		return sets, Reason{}
+		return eligible, Reason{}
 	}
 	tier := p.tiers[j.ID]
 	free := func(c *cardRoom) bool {
@@ -924,23 +921,48 @@ func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
 			eligible = append(eligible, c)
 		}
 	}
-	var sets [][]*cardRoom
-	switch {
-	case rt.cardN == 1:
-		for _, c := range eligible {
-			sets = append(sets, []*cardRoom{c})
+	if len(eligible) < rt.cardN {
+		return nil, waitFor("card", m.ID, float64(rt.cardN), float64(len(eligible)), "free cards")
+	}
+	return eligible, Reason{}
+}
+
+// cardGroups visits combinations in the caller's card order so it can
+// stop once a group preserves every earlier reservation.
+func cardGroups[C any](cards []C, count int) iter.Seq[[]C] {
+	return func(yield func([]C) bool) {
+		if count > len(cards) {
+			return
 		}
-	case len(eligible) >= rt.cardN:
-		// Take the most room among cards that can actually join the group.
-		slices.SortStableFunc(eligible, func(a, b *cardRoom) int { return cmp.Compare(b.slack, a.slack) })
-		group := eligible[:rt.cardN]
-		slices.SortFunc(group, func(a, b *cardRoom) int { return cmp.Compare(a.ID, b.ID) })
-		sets = append(sets, group)
+		if count == 0 {
+			yield(nil)
+			return
+		}
+		indices := make([]int, count)
+		for i := range indices {
+			indices[i] = i
+		}
+		for {
+			group := make([]C, count)
+			for i, index := range indices {
+				group[i] = cards[index]
+			}
+			if !yield(group) {
+				return
+			}
+			i := count - 1
+			for i >= 0 && indices[i] == len(cards)-count+i {
+				i--
+			}
+			if i < 0 {
+				return
+			}
+			indices[i]++
+			for k := i + 1; k < count; k++ {
+				indices[k] = indices[k-1] + 1
+			}
+		}
 	}
-	if len(sets) == 0 {
-		return nil, waitFor("card", m.ID, 1, 0, "free cards")
-	}
-	return sets, Reason{}
 }
 
 // cardCharge is the per-card charge a route starts with.
@@ -992,7 +1014,7 @@ func (p *pass) build(j *Job, rt *route) Reason {
 		if h.prep == nil {
 			continue
 		}
-		if h.prep.Environment == j.Environment && !h.stopping {
+		if !h.stopping && (h.prep.Environment == rt.recipe || slices.Contains(rt.dependencies, h.prep.Environment)) {
 			return Reason{Kind: Preparing, Code: "preparing", Machine: m.ID, Detail: "its environment is being prepared"}
 		}
 		return Reason{Kind: WaitingForRoom, Code: "build_turn", Machine: m.ID, Detail: "another environment is being prepared there"}

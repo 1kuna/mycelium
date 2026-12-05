@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"strconv"
 	"testing"
 	"time"
 )
@@ -39,6 +40,93 @@ func TestReviewProductionStopsStartedLowerTierPreparation(t *testing.T) {
 	m.EnvironmentReports[0].Attempt = build.Launch.Attempt
 	if got := assignedJob(machineCheck(t, q, m)); got == nil || got.ID != demand.ID {
 		t.Fatalf("exact release should offer production, got %+v", got)
+	}
+}
+
+func TestReviewProductionKeepsAuthorizedBuildOfItsRecipe(t *testing.T) {
+	q, _ := fixture(t)
+	m := sharedUnifiedMachine()
+	m.EnvironmentBuilder = true
+	m.CapabilityProfile.LogicalCPUs = 1
+	r := binaryRecipe(t, "cpu")
+	if err := q.ConfigureEnvironments(EnvironmentCatalog{Environments: map[string]map[string]EnvironmentRecipe{"cold": {"cpu": r}}}); err != nil {
+		t.Fatal(err)
+	}
+	low := cpuSpec(1, 1)
+	low.Environment.Name = "cold"
+	submit(t, q, low)
+	before := machineCheck(t, q, m)
+	if len(before.EnvironmentPlan) != 1 {
+		t.Fatal("fixture did not offer a build")
+	}
+	build := before.EnvironmentPlan[0]
+	if err := q.AuthorizeLaunch(*build.Launch); err != nil {
+		t.Fatal(err)
+	}
+	production := low
+	production.Priority, production.Class = "production", "production"
+	demand := submit(t, q, production)
+	if key := environmentKey(job(t, q, demand.ID), cpuMachineView(&m)); key != build.Key {
+		t.Fatalf("production recipe %q differs from authorized build %q", key, build.Key)
+	}
+	after := machineCheck(t, q, m)
+	if after.PreparationStopAt != nil || len(after.EnvironmentPlan) != 1 || after.EnvironmentPlan[0].Launch.Attempt != build.Launch.Attempt {
+		t.Fatalf("production should keep the exact build: stop=%v offers=%+v", after.PreparationStopAt, after.EnvironmentPlan)
+	}
+}
+
+func TestReviewColdSetupIncludesEveryLockedMember(t *testing.T) {
+	m := cpuMachine("node", "node", "cpu", 4, 64)
+	j := &Job{
+		CommandDiscovery:          &CommandDiscovery{Targets: []ExecutionTarget{machineTarget(&m)}},
+		EnvironmentRecipes:        map[string]EnvironmentRecipe{"cpu": {Key: "main"}},
+		SidecarEnvironmentRecipes: map[string]map[string]EnvironmentRecipe{"sidecar": {"cpu": {Key: "sidecar"}}},
+	}
+	recipes := commandEnvironmentRecipes(j, &m)
+	if len(recipes) != 2 || recipes[0].Key == recipes[1].Key {
+		t.Fatalf("want two locked member recipes, got %+v", recipes)
+	}
+	m.Environments = []string{recipes[0].Key, recipes[1].Key}
+	m.EnvironmentBuildSeconds = map[string]float64{recipes[0].Key: 1, recipes[1].Key: 450}
+	if got, known := measuredSetupSeconds(j, &m, true); !known || got != 451 {
+		t.Errorf("cold cost = %g, known=%v, want 451 seconds", got, known)
+	}
+	if got, known := measuredSetupSeconds(j, &m, false); !known || got != 0 {
+		t.Errorf("warm cost = %g, known=%v, want 0 seconds", got, known)
+	}
+}
+
+func TestReviewAuthorizeCPUBesideStoppingAcceleratorBuild(t *testing.T) {
+	q, clock := fixture(t)
+	m := sharedDiscreteMachine("cuda")
+	m.CapabilityProfile.LogicalCPUs = 4
+	m.HostAvailableMemoryGB = 64
+	machineCheck(t, q, m)
+	if err := q.update(func() error {
+		host := q.s.Machines[m.ID]
+		now := clock.Now()
+		q.s.PreparationPlans["build"] = HostLaunch{Kind: "environment", Key: "recipe", Attempt: "build",
+			Machine: m.ID, Session: host.Session, Backend: "cuda", Device: "0", SetupDevice: "0",
+			CPUCores: 1, Started: true, StartedAt: &now, Spec: &Spec{Priority: "experiment"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gpu := sharedSpec("production", 8)
+	gpu.Needs.CPUCores, gpu.Needs.HostMemoryGB = 1, 2
+	submit(t, q, gpu)
+	clock.Advance(time.Second)
+	cpu := cpuSpec(1, 2)
+	cpu.Priority, cpu.Class = "production", "production"
+	demand := submit(t, q, cpu)
+	r := machineCheck(t, q, m)
+	offer := assignedJob(r)
+	if r.PreparationStopAt == nil || offer == nil || offer.ID != demand.ID {
+		t.Fatalf("want a build stop and independent CPU offer, got stop=%v offer=%+v", r.PreparationStopAt, offer)
+	}
+	launch := HostLaunch{Kind: "batch", Key: offer.ID, Attempt: strconv.Itoa(offer.Attempt), Machine: offer.Machine, Session: offer.Session}
+	if err := q.AuthorizeLaunch(launch); err != nil {
+		t.Fatalf("authorize CPU beside the stopping accelerator build: %v", err)
 	}
 }
 

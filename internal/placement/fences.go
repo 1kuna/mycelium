@@ -38,7 +38,7 @@ type demand struct {
 	cards        int
 	cardE        float64
 	accel        bool     // Accelerator work: a device setup's lane keeps it out.
-	prepare      bool     // The worker's one build turn.
+	recipe       string   // The recipe that would take the worker's one build turn.
 	setup        bool     // Preparation that needs the accelerator lane.
 	wholeCards   bool     // Each card free of holders: a first card run or a device-exclusive job.
 	cardIDs      []string // The cards it may use; a pinned waiter's card isn't helped by another.
@@ -49,7 +49,7 @@ type demand struct {
 
 func (p *pass) demand(j *Job, rt *route) demand {
 	if rt.prepare {
-		d := demand{cores: rt.cores, tier: p.tiers[j.ID], prepare: true, whole: rt.r.m.SharedHost}
+		d := demand{cores: rt.cores, tier: p.tiers[j.ID], recipe: rt.recipe, whole: rt.r.m.SharedHost}
 		if rt.setup != nil {
 			d.cards, d.wholeCards, d.cardIDs, d.setup = 1, true, []string{rt.setup.ID}, true
 		}
@@ -199,7 +199,7 @@ func (f fence) ended(t time.Time) bool {
 // add takes a head's need from the projection.
 func (v *view) add(r *room, f fence) {
 	v.busy = true
-	v.preparing = v.preparing || f.need.prepare
+	v.preparing = v.preparing || f.need.recipe != ""
 	v.setup = v.setup || f.need.setup
 	v.taken = v.taken || f.need.whole
 	v.ram -= f.need.ram
@@ -258,7 +258,7 @@ func (v view) freeCards(r *room, need demand) []string {
 // fits reports whether the demand fits the projection. A pool with no
 // fresh reading admits nothing, as now.
 func (v view) fits(r *room, need demand) bool {
-	if v.taken || !r.known && need.ram > 0 || v.setup && need.accel || v.preparing && need.prepare {
+	if v.taken || !r.known && need.ram > 0 || v.setup && need.accel || v.preparing && need.recipe != "" {
 		return false
 	}
 	if need.setup {
@@ -311,24 +311,26 @@ func (p *pass) earliest(r *room, need demand, head *Job, outranking bool, from t
 		if !v.fits(r, need) {
 			continue
 		}
-		own := fence{need: need, cards: v.freeCards(r, need)[:need.cards]}
-		ok := true
-		for i, f := range r.fences {
-			// Started then, it must leave each head above that arrives while it
-			// still runs that head's need. A head waiting on a release with no
-			// known moment may arrive at any time (seed 349).
-			at := f.start()
-			if !f.claim && !f.stuck && at.After(t) && (!outranking || p.outranks(f.job, head)) && (!need.durationKnow || t.Equal(never) || at.Equal(never) || at.Before(t.Add(need.duration))) {
-				w := p.project(r, at, f.job, false, outranking, i, f.held)
-				w.add(r, own)
-				if !w.fits(r, f.need) {
-					ok = false
-					break
+		for cards := range cardGroups(v.freeCards(r, need), need.cards) {
+			own := fence{need: need, cards: cards}
+			ok := true
+			for i, f := range r.fences {
+				// Started then, it must leave each head above that arrives while it
+				// still runs that head's need. A head waiting on a release with no
+				// known moment may arrive at any time (seed 349).
+				at := f.start()
+				if !f.claim && !f.stuck && at.After(t) && (!outranking || p.outranks(f.job, head)) && (!need.durationKnow || t.Equal(never) || at.Equal(never) || at.Before(t.Add(need.duration))) {
+					w := p.project(r, at, f.job, false, outranking, i, f.held)
+					w.add(r, own)
+					if !w.fits(r, f.need) {
+						ok = false
+						break
+					}
 				}
 			}
-		}
-		if ok {
-			return t, own.cards, true
+			if ok {
+				return t, cards, true
+			}
 		}
 	}
 	return time.Time{}, nil, false
@@ -412,9 +414,10 @@ func (p *pass) endsBefore(j *Job, rt *route, t time.Time) bool {
 // where it would start soonest behind the heads that outrank it; among equal
 // starts, where it also fits behind every head above it, soonest, then the
 // route it would take.
-func (p *pass) fence(j *Job) {
+func (p *pass) fence(j *Job) Reason {
 	type option struct {
 		rt        *route
+		reason    Reason
 		need      demand
 		at, late  time.Time
 		cards     []string
@@ -435,7 +438,7 @@ func (p *pass) fence(j *Job) {
 			case !freedByStops(whys[i]) && whys[i].Code != "ranked_ahead":
 				continue
 			}
-			o := option{rt: rt, need: p.demand(j, rt)}
+			o := option{rt: rt, reason: whys[i], need: p.demand(j, rt)}
 			var ok bool
 			if o.at, o.cards, ok = p.earliest(r, o.need, j, true, from); !ok {
 				continue
@@ -448,7 +451,7 @@ func (p *pass) fence(j *Job) {
 		}
 	}
 	if best == nil {
-		return
+		return Reason{}
 	}
 	r := best.rt.r
 	f := fence{job: j, strict: best.need.whole, at: best.at, need: best.need, cards: best.cards, held: len(r.holders), stuck: !best.behind}
@@ -456,6 +459,7 @@ func (p *pass) fence(j *Job) {
 		f.late, f.cards = best.late, best.lateCards
 	}
 	r.fences = append(r.fences, f)
+	return best.reason
 }
 
 // claim keeps a machine for a job that released, moved or reclaimed room
@@ -910,7 +914,7 @@ func (p *pass) stoppable(j *Job, r *room, reason Reason) bool {
 // freedByStops reports whether stopping attempts there could clear the wait.
 func freedByStops(r Reason) bool {
 	switch r.Code {
-	case "memory", "cores", "slots", "card", "whole_host", "solitary", "build_turn", "device_setup", "preparation_stopping":
+	case "memory", "cores", "slots", "card", "whole_host", "solitary", "build_turn", "device_setup":
 		return true
 	}
 	return false
@@ -1064,8 +1068,8 @@ func (p *pass) passes(j *Job, r *room, rt *route, gone []*holder) (fence, bool) 
 // returns its RAM charge: the given one, or when that is negative its need,
 // all the room it finds for a first run (the cold charge).
 func (r *room) reserve(f fence, charge float64) float64 {
-	if f.need.prepare {
-		prep := &Preparation{Job: f.job.ID, Environment: f.job.Environment, Cores: f.need.cores, Whole: f.need.whole}
+	if f.need.recipe != "" {
+		prep := &Preparation{Job: f.job.ID, Environment: f.need.recipe, Cores: f.need.cores, Whole: f.need.whole}
 		if len(f.cards) > 0 {
 			prep.Device = f.cards[0]
 		}

@@ -274,10 +274,11 @@ type Job struct {
 }
 
 type TargetFacts struct {
-	Barred           Reason
-	Reservation      Reason
-	EnvironmentReady bool
-	Resources        TargetResources
+	Barred          Reason
+	Reservation     Reason
+	Preparation     string   // The exact recipe that would be offered on this route.
+	RequiredRecipes []string // Missing prerequisites when a job has several recipes.
+	Resources       TargetResources
 }
 
 type TargetResources struct {
