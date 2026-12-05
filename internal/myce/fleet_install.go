@@ -42,6 +42,7 @@ type FleetUpdateInstruction struct {
 
 const (
 	fleetUpdateReceiptFile = "fleet-update.json"
+	fleetUpdateLockFile    = "fleet-update.lock"
 	fleetHelperLogFile     = "fleet-update.log"
 	fleetHelperLogLimit    = 4 << 10
 )
@@ -271,7 +272,7 @@ func launchFleetUpdate(ctx context.Context, requested ServiceConfig, i FleetUpda
 	if err != nil || ValidateInstallIdentity(c, requested) != nil {
 		return errors.New("fleet_config_invalid")
 	}
-	unlock, err := commandLock(c.State, "fleet-update.lock", false)
+	unlock, err := commandLock(c.State, fleetUpdateLockFile, false)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return &fleetInstructionRefetchError{} // A helper still runs; ask again next poll.
 	}
@@ -382,7 +383,7 @@ func applyFleetUpdate(ctx context.Context, configPath, receiptPath string, d fle
 	if err != nil || receiptPath != filepath.Join(c.State, fleetUpdateReceiptFile) {
 		return errors.New("fleet_config_invalid")
 	}
-	unlock, err := commandLock(c.State, "fleet-update.lock", true)
+	unlock, err := commandLock(c.State, fleetUpdateLockFile, true)
 	if err != nil {
 		return errors.New("fleet_helper_busy")
 	}

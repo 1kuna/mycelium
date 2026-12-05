@@ -23,7 +23,7 @@ func Uninstall(ctx context.Context, c ServiceConfig, dry, now bool, command func
 	if c.Name == "" || c.HostID == "" || c.State == "" {
 		return errors.New("uninstall requires the installed worker identity and state directory")
 	}
-	unlock, err := commandLock(c.State, "fleet-update.lock", false)
+	unlock, err := commandLock(c.State, fleetUpdateLockFile, false)
 	if err != nil {
 		return err
 	}
