@@ -60,7 +60,6 @@ func (q *Queue) refreshHostMemory() {
 		}
 	}
 	q.refreshHostCPU()
-	q.memoryLedgerGeneration++
 	q.hostMemoryLedgers = make(map[string]*HostMemoryLedger, len(q.s.Machines))
 	charges := map[string]*HostMemoryLedger{}
 	idleBursts := map[string]float64{}

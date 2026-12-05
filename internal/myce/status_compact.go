@@ -524,10 +524,6 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 			}
 		}
 	}
-	// Recent admission history is diagnostic, never relabel active-only counts
-	// as retained admissions.
-	admissions := []HostAdmissions{}
-	v.statusAdmissions = &admissions
 	// A fleet operation's current projection is small; never copy its retained
 	// signed release/manifest or supersession history into the summary.
 	upgrade := q.fleetUpgradeStatus()
@@ -572,7 +568,6 @@ func trimStatusSections(s *Snapshot, o *statusOptions) {
 	if !o.includes("diagnostics") {
 		s.RequestLatencies = nil
 		s.EvidenceRetention = nil
-		s.Admissions = nil
 	}
 }
 

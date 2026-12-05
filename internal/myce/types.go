@@ -609,7 +609,6 @@ type Job struct {
 	OutputRefs                FileManifest                 `json:"output_refs,omitempty"`
 	MemoryEnvelope            *JobMemoryEnvelope           `json:"memory_envelope,omitempty"`
 	Memory                    *MemoryPools                 `json:"memory,omitempty"`
-	LastMemoryAdmission       *MemoryAdmissionSnapshot     `json:"last_memory_admission,omitempty"`
 	MemoryAttempts            []AttemptMemoryFacts         `json:"memory_attempts,omitempty"`
 	MemoryAttemptsDropped     int                          `json:"memory_attempts_dropped,omitempty"`
 	MemoryFallback            *SizeHint                    `json:"memory_fallback,omitempty"`
@@ -1021,7 +1020,6 @@ type Snapshot struct {
 	FleetUpgrade      *FleetUpgradeStatus  `json:"fleet_upgrade,omitempty"`
 	FileStore         *FileStoreStatus     `json:"file_store,omitempty"`
 	HostStates        map[string]string    `json:"host_states,omitempty"`
-	Admissions        []HostAdmissions     `json:"admissions,omitempty"`
 	WorkCurves        []WorkObservation    `json:"work_curves"`
 	PriorityPolicy    PriorityPolicyRecord `json:"priority_policy"`
 	// Host and device fences, each one hold record.

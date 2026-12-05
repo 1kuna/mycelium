@@ -1126,11 +1126,6 @@ func (q *Queue) planPlacement() (placement.Plan, placementFacts) {
 	for id, why := range facts.waits {
 		plan.Waiting[id] = why
 	}
-	if q.memoryAdmissionCapture != nil {
-		for id, reason := range plan.RAMWaits {
-			q.observeMemoryAdmission(id, reason)
-		}
-	}
 	return plan, facts
 }
 

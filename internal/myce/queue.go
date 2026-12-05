@@ -172,12 +172,10 @@ type Queue struct {
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
 	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.
 	// Ephemeral exact-attempt samples: restart cannot renew a cached credit.
-	idleHistory            idleHistory
-	idleRevision           uint64 // Protected by q.mu, advances on scheduling commits only.
-	hostMemorySamples      map[string]map[attemptKey]hostMemorySample
-	hostMemoryLedgers      map[string]*HostMemoryLedger // Immutable after each refresh; shared by diagnostics.
-	memoryLedgerGeneration uint64
-	memoryAdmissionCapture *memoryAdmissionCapture // Only a writer's existing planning pass records comparisons.
+	idleHistory       idleHistory
+	idleRevision      uint64 // Protected by q.mu, advances on scheduling commits only.
+	hostMemorySamples map[string]map[attemptKey]hostMemorySample
+	hostMemoryLedgers map[string]*HostMemoryLedger // Immutable after each refresh.
 
 	// Built once on a read-only cancellation projection, never on the live queue.
 	cancellationMembersByParent map[string][]*Job
@@ -224,10 +222,7 @@ type Queue struct {
 
 	nextApprovalWarning time.Time
 
-	// Status views carry the admissions summary counted under q.mu, so
-	// dependency jobs need no envelope copy (#585).
-	statusAdmissions *[]HostAdmissions
-	observationLive  map[string]*Job
+	observationLive map[string]*Job
 
 	// simulation bypasses durable storage only; all scheduling/accounting paths remain shared.
 	checkpointProbe func() bool // Availability seam; bounded real I/O is the default.
@@ -298,7 +293,6 @@ type Queue struct {
 	// placementRev moves with every write turn: a plan applies only at the
 	// revision its snapshot read (q.mu).
 	placementRev uint64
-	memoryShadow shadowQueueMonitor
 }
 
 func (q *Queue) capturedRead(id string) {
@@ -1322,7 +1316,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 		j.Reason = "failed after 3 infrastructure losses: " + why
 		return
 	}
-	j.LastMemoryAdmission = nil // Only an actual new wait episode clears the previous decision.
 	j.WaitingSince = q.clock.Now()
 	q.s.Front++
 	j.Front = q.s.Front
@@ -1418,7 +1411,6 @@ func (q *Queue) maintainPass(plan bool) {
 	q.beginMaintenance()
 	q.maintenance.planned = plan
 	q.expireInventoryObservations()
-	defer q.captureMemoryAdmissions()()
 	q.maintainWallTimeLimits()
 	q.maintainFleetUpgrade()
 	q.maintainFileExpiry()
@@ -2307,11 +2299,6 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	if q.observationSelection != nil {
 		page := q.observationSelection.page
 		out.JobsPage = &page
-	}
-	if q.statusAdmissions != nil {
-		out.Admissions = *q.statusAdmissions
-	} else {
-		out.Admissions = q.hostAdmissions()
 	}
 	out.ComponentExclusions = q.componentExclusions()
 	out.Reservations = q.reservations()
