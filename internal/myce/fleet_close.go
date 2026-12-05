@@ -154,8 +154,8 @@ func (q *Queue) CloseFleetUpgrade(ctx context.Context, request FleetCloseRequest
 			return fleetError("fleet_close_helper_unproven")
 		}
 		policy := q.s.HostMaintenance[h.Host]
-		if h.Owned && policy.Mode == "drained" && policy.DrainOwner != "" && policy.DrainOwner == h.Policy.DrainOwner && policy.UpdatedAt.Equal(h.Policy.UpdatedAt) {
-			if err := q.changeHostMaintenance(h.Host, HostMaintenanceRequest{Action: "resume", IfMode: policy.Mode, IfUpdatedAt: &policy.UpdatedAt, IfDrainOwner: policy.DrainOwner}); err != nil {
+		if h.Owned && policy.ownsDrain(h.Policy.DrainOwner, h.Policy.UpdatedAt) {
+			if err := q.releaseHostDrain(h.Host, h.Policy.DrainOwner, h.Policy.UpdatedAt); err != nil {
 				return err
 			}
 		}

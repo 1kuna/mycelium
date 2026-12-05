@@ -93,6 +93,31 @@ func (q *Queue) maintenanceBlocked(host string) bool {
 	return mode == "drained" || mode == "disabled"
 }
 
+func (p HostMaintenance) ownsDrain(owner string, updatedAt time.Time) bool {
+	return p.Mode == "drained" && owner != "" && p.DrainOwner == owner && p.UpdatedAt.Equal(updatedAt)
+}
+
+// releaseHostDrain runs in the queue transaction and consumes only the named
+// owner's drain receipt. A pending rebase takes over the drain it still needs.
+func (q *Queue) releaseHostDrain(host, owner string, updatedAt time.Time) error {
+	policy := q.s.HostMaintenance[host]
+	if !policy.ownsDrain(owner, updatedAt) {
+		return ErrStale
+	}
+	if q.s.ComponentExclusions["host="+host].Active {
+		return errors.New("remove the host exclusion before resuming this host")
+	}
+	policy.Mode, policy.DrainOwner, policy.Reason = "enabled", "", ""
+	policy.ExpectedReturn, policy.StopAt = time.Time{}, nil
+	if history := q.s.ExternalMemory[host]; history != nil && history.Rebase != nil {
+		policy.Mode, policy.Reason = "drained", "memory rebase"
+	}
+	policy.UpdatedAt = q.clock.Now()
+	q.s.HostMaintenance[host] = policy
+	q.invalidateDependentSnapshots()
+	return nil
+}
+
 // Used by detached status projections. DrainOwner is an operation receipt,
 // while Hold.Owner identifies who can take the next action.
 func (q *Queue) maintenanceHold(host string) *Hold {
@@ -415,6 +440,14 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	if request.IfUpdatedAt != nil && !policy.UpdatedAt.Equal(*request.IfUpdatedAt) || request.IfMode != "" && policy.Mode != request.IfMode || request.IfDrainOwner != "" && policy.DrainOwner != request.IfDrainOwner {
 		return ErrStale
 	}
+	// Enrollment workers send owner releases as conditional resume requests.
+	// Keep that wire shape across adjacent releases.
+	if request.Action == "resume" && request.IfDrainOwner != "" {
+		if request != (HostMaintenanceRequest{Action: "resume", IfMode: request.IfMode, IfUpdatedAt: request.IfUpdatedAt, IfDrainOwner: request.IfDrainOwner}) {
+			return errors.New("drain release cannot be combined with host policy edits")
+		}
+		return q.releaseHostDrain(host, request.IfDrainOwner, policy.UpdatedAt)
+	}
 	if policy.Mode == "" {
 		policy.Mode = "enabled"
 	}
@@ -432,7 +465,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		policy.Reason, policy.ExpectedReturn = "", time.Time{}
 	}
 	// Placement and allowance edits do not transfer drain authority, so an
-	// owner's conditional resume still works after them. Other maintenance
+	// owner can still release its drain after them. Other maintenance
 	// edits, including a re-drain at the same timestamp, revoke it.
 	preservesDrain := request.Action == "placement" || request.Action == "budget" || request.Action == "role"
 	if !preservesDrain {

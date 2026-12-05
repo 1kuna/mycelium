@@ -378,9 +378,10 @@ through ordinary completion and cleanup.
 
 The receipt reports `state: closed` and retains the stopped phase and
 failure. Closing releases the update's admission fence and any matching
-upgrade-owned drain on the recovered host. Existing attempts continue and
-operator maintenance stays in force. Check `myce status` for the original
-attempt IDs and the next eligible job's start.
+upgrade-owned drain on the recovered host. If a memory rebase needs that
+drain, the operator retains it for the rebase. The receipt names any
+remaining maintenance owner. Existing attempts continue. Check `myce status`
+for the original attempt IDs and the next eligible job's start.
 
 If close is refused, check the operation ID, the publisher signature and
 installed release, the current worker proof, and any pending releases in

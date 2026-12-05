@@ -21,7 +21,7 @@ import (
 )
 
 func TestFleetCloseRestoresAdmission(t *testing.T) {
-	for _, custody := range []string{"adopted", "released", "operator drain", "owned drain"} {
+	for _, custody := range []string{"adopted", "released", "operator drain", "owned drain", "pending rebase"} {
 		t.Run(custody, func(t *testing.T) {
 			q, c, workers := fleetFixture(t, "queue", "worker", "other")
 			m, other := workers[0], workers[1]
@@ -138,6 +138,16 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 				}
 				worker = &fleetCloseWorker{Host: m.HostID, Machine: m.ID, PID: m.Fleet.PID, Slot: *m.Fleet.InstalledSlot}
 			}
+			var rebase *hostMemoryRebase
+			if custody == "pending rebase" {
+				if !h.Owned || policy.Mode != "drained" || policy.DrainOwner != upgrade.Operation {
+					t.Fatalf("expected the stopped upgrade to own the drain: %+v", policy)
+				}
+				if _, err := q.ChangeHostMaintenance(m.HostID, HostMaintenanceRequest{Action: "rebase-memory"}); err != nil {
+					t.Fatal(err)
+				}
+				rebase = q.s.ExternalMemory[m.HostID].Rebase
+			}
 			var closed FleetUpgradeStatus
 			if err := closeOperation(upgrade.Operation, incumbent, &closed); err != nil {
 				t.Fatal(err)
@@ -154,17 +164,39 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 			if got := q.s.HostMaintenance[other.HostID]; !reflect.DeepEqual(got, otherPolicy) {
 				t.Fatal("close changed unrelated maintenance")
 			}
+			if rebase != nil {
+				if got := q.s.ExternalMemory[m.HostID].Rebase; !reflect.DeepEqual(got, rebase) {
+					t.Fatalf("close changed the pending memory rebase: %+v", got)
+				}
+				if got := q.s.HostMaintenance[m.HostID]; got.Mode != "drained" || got.DrainOwner == upgrade.Operation {
+					t.Fatalf("close must release upgrade ownership and retain the rebase drain: %+v", got)
+				}
+			}
+			for _, status := range closed.Hosts {
+				if strings.Contains(status.Wait, "rerun myce fleet upgrade") {
+					t.Fatalf("closed operation still asks for an upgrade: %+v", status)
+				}
+				if status.Host == m.HostID && ((custody == "operator drain" && !strings.Contains(status.Wait, "operator")) ||
+					(rebase != nil && !strings.Contains(status.Wait, "operator: memory rebase"))) {
+					t.Fatalf("close did not name the remaining drain owner: %+v", status)
+				}
+			}
 			c.Advance(time.Nanosecond)
 			reply, err := q.Checkin(recovery)
 			if err != nil {
 				t.Fatal(err)
 			}
 			offer := fleetCloseOffer(reply, queued.ID)
-			if custody == "operator drain" {
+			switch custody {
+			case "operator drain":
 				if got := q.s.HostMaintenance[m.HostID]; !reflect.DeepEqual(got, policy) || offer != nil {
 					t.Fatal("close bypassed operator maintenance")
 				}
-			} else {
+			case "pending rebase":
+				if offer != nil {
+					t.Fatal("close bypassed the memory rebase drain")
+				}
+			default:
 				if offer == nil {
 					t.Fatalf("CPU job was not offered after close: %s", job(t, q, queued.ID).Reason)
 				}
