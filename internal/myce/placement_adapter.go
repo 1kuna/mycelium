@@ -1009,6 +1009,15 @@ func (q *Queue) placementBar(j *Job, m *Machine) (placement.Reason, bool) {
 
 func (q *Queue) placementTarget(j *Job, m *Machine) *Job {
 	switch {
+	case j.Spec.childFanOut():
+		candidates := q.fanOutShapes(j, m, true)
+		if len(candidates) == 0 {
+			candidates = q.fanOutShapes(j, m, false)
+		}
+		if len(candidates) == 0 {
+			return nil
+		}
+		return candidates[0]
 	case j.Spec.extensionJob():
 		candidates := extensionJobs(j, m, true)
 		if len(candidates) == 0 {
@@ -1338,8 +1347,10 @@ func startView(m *Machine, devices []string, cpu bool) *Machine {
 // opted-in CPU fallback.
 func (q *Queue) startCandidate(j *Job, target *Machine) *Job {
 	if j.Spec.childFanOut() {
-		for candidate := range q.fanOutPieces(j, target) {
-			return fanOutBatch(j, candidate)
+		for _, candidate := range q.fanOutShapes(j, target, true) {
+			if q.placementAllowed(candidate, target) && q.checkpointReady(candidate, target) {
+				return fanOutBatch(j, candidate)
+			}
 		}
 		return nil
 	}
