@@ -47,10 +47,10 @@ type WorkerHygieneCollection struct {
 //  1. applies the queue's release and retention authority to every attempt
 //     folder, reclaiming released, superseded and expired ones at once;
 //  2. removes installer staging that a finished or newer update left;
-//  3. frees each volume to its target (sweepTarget plus any disk the queue
-//     asks for) from the caches, cheapest to rebuild first; only to hold the
-//     floor, and only once the caches can't, retained failure folders go
-//     too, oldest first, each rechecked with the queue just before removal;
+//  3. frees each volume to its target (sweepTarget plus any disk the queue asks for)
+//     from the caches, cheapest to rebuild first; only to hold the floor,
+//     and only once the caches can't, retained failure folders go too,
+//     oldest first, each rechecked with the queue just before removal;
 //  4. at a measured cadence, inventories what Mycelium owns per volume.
 //
 // Writers that need space call the same eviction pass (workerDiskBudget.free)

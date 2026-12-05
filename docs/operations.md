@@ -796,6 +796,21 @@ version 1 extension for the local OS and architecture. Use `--name` and
 in `extension.yaml`. Run `myce extension check` on the target worker to
 qualify it.
 
+### Retired resident model cache
+
+The installed single queue's file sweep also trims retired, single-file model
+entries in its colocated installed worker's local cache. It verifies each
+digest and serializes unlink with accepting new queue references. This runs
+above the disk floor and preserves bundles and unrecognized files. Caches on
+remote workers and shared-queue members are left in place. Check the worker's
+disk inventory for the free-space change and confirm a fresh check-in.
+
+Model snapshot admission and worker cache trim reclaim entries without job
+references. Running, queued and paused jobs (including released resumable
+jobs) keep their snapshots, as do local readers, builders and attempt pins.
+When a snapshot blocks admission, the refusal records its key and referencing
+job IDs.
+
 ### Shared interactive hosts
 
 A machine people also use can lend spare capacity. Read its external-memory

@@ -192,6 +192,12 @@ All status views adapt queue advice to the installed CLI.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
+
+For `model_snapshot_cache` / `cache_space`, read the attempt’s staging
+`cache_reclaim` for bytes considered, blocker counts and a sample of cache
+keys and referencing job IDs. Running, queued and paused jobs keep their
+snapshots through admission pressure and cache trim.
+
 For a fan-out job held for `disk_headroom`, the parent's hold and its affected
 extension variants show measured free bytes, the disk floor and the space the
 next piece needs.

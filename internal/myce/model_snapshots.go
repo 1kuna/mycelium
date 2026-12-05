@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"mycelium/internal/jobfiles"
 )
 
 // ModelSnapshot declares one exact Hugging Face snapshot. Workers resolve it in
@@ -360,36 +362,46 @@ func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot
 		if path, done, held, err = w.acquireHeldSnapshot(ctx, j, id, m, expected); err != nil || held {
 			return err
 		}
-		var input SharedInput
-		var root string
-		var resolveErr error = modelSnapshotError("model_snapshot_missing", "not_found", nil)
-		if w.ModelRoot != "" && !slices.ContainsFunc(w.Machine.UnavailableRoots, func(r UnavailableRoot) bool { return r.Root == "model" }) {
-			input, root, resolveErr = resolveModelSnapshot(ctx, w.ModelRoot, m)
-		}
-		if missingLocally(resolveErr) {
-			hub, e := w.modelHub()
-			if e != nil {
-				return modelHubHostFault("io_error", e)
+		stage := func(input SharedInput, root string) error {
+			input.model = &m
+			// Learn the size before admission so a disk refusal informs placement.
+			w.modelIndex.learn(id, snapshotBytes(input))
+			path, done, err = w.acquireResolvedSnapshot(ctx, j, input, root)
+			if err == nil && m.matchesFiles(input.Manifest) {
+				w.modelIndex.record(c.cache.Root, m, input)
 			}
-			root = ""
-			input, resolveErr = w.resolveHubSnapshot(ctx, hub, m, scratch)
+			return err
 		}
-		if resolveErr != nil {
-			return resolveErr
+		if w.ModelRoot != "" && !slices.ContainsFunc(w.Machine.UnavailableRoots, func(r UnavailableRoot) bool { return r.Root == "model" }) {
+			input, root, localErr := resolveModelSnapshot(ctx, w.ModelRoot, m)
+			switch {
+			case localErr == nil && (expected == "" || input.key() == expected):
+				localErr = stage(input, root)
+				// A matching manifest can still point at a corrupt or vanished blob.
+				if expected == "" || !errors.Is(localErr, jobfiles.ErrIntegrity) && !errors.Is(localErr, fs.ErrNotExist) {
+					return localErr
+				}
+			case expected == "" && !missingLocally(localErr):
+				return localErr
+			}
+		}
+		// An exact resume can use either source, but only the recorded manifest
+		// qualifies. Partial or changed local snapshots cannot shadow the Hub.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hub, err := w.modelHub()
+		if err != nil {
+			return modelHubHostFault("io_error", err)
+		}
+		input, err := w.resolveHubSnapshot(ctx, hub, m, scratch)
+		if err != nil {
+			return err
 		}
 		if expected != "" && input.key() != expected {
 			return errModelIndexStale
 		}
-		input.model = &m
-		// Learned before admission, so a host that refuses for disk reports
-		// the size and the queue charges it on the next placement.
-		w.modelIndex.learn(id, snapshotBytes(input))
-		if path, done, err = w.acquireResolvedSnapshot(ctx, j, input, root); err == nil {
-			if m.matchesFiles(input.Manifest) {
-				w.modelIndex.record(c.cache.Root, m, input)
-			}
-		}
-		return err
+		return stage(input, "")
 	})
 	return path, done, err
 }
@@ -407,8 +419,7 @@ func missingLocally(err error) bool {
 }
 
 // acquireHeldSnapshot reuses an entry this worker recorded for the same
-// declaration. Its saved recovery source keeps eviction able to re-obtain it;
-// if the entry was evicted meanwhile, the caller resolves it again.
+// declaration, or the exact manifest recorded by an earlier attempt.
 func (w Worker) acquireHeldSnapshot(ctx context.Context, j Job, id string, m ModelSnapshot, expected string) (string, func(), bool, error) {
 	key := expected
 	if key == "" {

@@ -135,11 +135,6 @@ func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	w.sharedInputs = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "shared-inputs"), Limit: 1, Clock: w.Clock}, automatic: true, Client: w.Client}
 	w.sharedInputs.budget = w.diskBudget
 	w.sharedInputs.diskProbe = w.DiskProbe
-	nasRoot := w.CheckpointRoot
-	if nasRoot == "" && !w.fileCheckpoints {
-		nasRoot = s.state.CheckpointRoot
-	}
-	w.sharedInputs.legacyRecoveryRoot = func() string { return nasRoot }
 	w.sharedInputs.refreshCapacity()
 	// Model snapshots are tens of gigabytes, so they share the model cache's
 	// size setting rather than the small file cache's.
@@ -147,7 +142,7 @@ func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	if models == 0 {
 		models = defaultModelCacheBytes
 	}
-	w.modelSnapshots = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "model-snapshots"), Limit: models, Clock: w.Clock}, Client: w.Client}
+	w.modelSnapshots = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "model-snapshots"), Limit: models, Clock: w.Clock}, Client: w.Client, modelSnapshots: true}
 	w.modelSnapshots.budget = w.diskBudget
 	w.modelSnapshots.diskProbe = w.DiskProbe
 	if err := w.modelSnapshots.cache.init(); err != nil {
@@ -156,6 +151,11 @@ func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	w.modelIndex = &modelSnapshotIndex{}
 	w.modelIndex.load(w.modelSnapshots)
 	if w.diskBudget != nil {
+		modelCache := w.CacheRoot
+		if modelCache == "" {
+			modelCache = filepath.Join(s.dir, "model-cache")
+		}
+		w.diskBudget.add(diskBudgetRoot{name: "models", path: modelCache})
 		w.diskBudget.add(diskBudgetRoot{name: "files", path: root, candidates: w.fileCache.budgetCandidates})
 		w.diskBudget.add(diskBudgetRoot{name: "shared_inputs", path: w.sharedInputs.cache.Root, candidates: w.sharedInputs.budgetCandidates})
 		w.diskBudget.add(diskBudgetRoot{name: "model_snapshots", path: w.modelSnapshots.cache.Root, candidates: w.modelSnapshots.budgetCandidates})

@@ -487,6 +487,9 @@ func (q *Queue) sweepFileStore(ctx context.Context) error {
 	q.mu.RLock()
 	kept, revision := q.keptFiles(), q.fileReferenceRevision
 	q.mu.RUnlock()
+	if err := q.trimRetiredModelCache(ctx, q.retiredModelCache, kept, revision); err != nil {
+		log.Printf("retired model cache trim deferred error=%q", err)
+	}
 	live := func(hash string) bool {
 		q.mu.RLock()
 		defer q.mu.RUnlock()

@@ -271,11 +271,21 @@ func (c *SharedInputCache) commitBundleReservation(ctx context.Context, path str
 		return err
 	}
 	sortDiskCandidates(candidates.entries)
+	var reclaim CacheReclaimEvidence
+	stage := strings.TrimSuffix(path, ".reservation") + ".partial"
 	for _, candidate := range candidates.entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		removed, _ := candidate.evict(ctx, budgetEviction)
+		if path != "" && candidate.path == stage {
+			continue // Its prefix and remaining bytes belong to this admission.
+		}
+		bytes, sizeErr := cacheEntryAllocation(ctx, candidate.path)
+		removed, err := candidate.evict(ctx, budgetEviction)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		reclaim.record(candidate.path, uint64(max(0, bytes)), removed, errors.Join(err, sizeErr))
 		if removed {
 			err := reserve()
 			if !errors.As(err, &capacity) {
@@ -283,6 +293,7 @@ func (c *SharedInputCache) commitBundleReservation(ctx context.Context, path str
 			}
 		}
 	}
+	capacity.reclaim = &reclaim
 	return capacity
 }
 
