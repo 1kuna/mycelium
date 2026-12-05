@@ -76,10 +76,11 @@ func ReadFleetEnvironment(path string) (token, queue string, err error) {
 type installStorageMode int
 
 const (
+	// Write preflights prepare the same roots as install. Removing their
+	// fixed probe files would send those files to the NAS recycle bin (#1545).
 	installStorageWrite installStorageMode = iota
-	installStorageProbe
 	installStoragePreview
-	installStoragePreserveNAS installStorageMode = 4
+	installStoragePreserveNAS
 )
 
 func (c ServiceConfig) installStorageMode(mode installStorageMode, previous ServiceConfig) installStorageMode {
@@ -96,9 +97,7 @@ func prepareInstallNASMode(ctx context.Context, c ServiceConfig, command func(co
 
 func prepareInstallNASFS(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error), mode installStorageMode, fs onboardingStorageFS, useMountedStorage bool) error {
 	fs.allowMissingNAS = mode&installStoragePreserveNAS != 0
-	mode &^= installStoragePreserveNAS
-	fs.removeCreated = mode == installStorageProbe
-	fs.readOnly = mode == installStoragePreview
+	fs.readOnly = mode&installStoragePreview != 0
 	if useMountedStorage || fs.allowMissingNAS || c.RequireMountedNAS || c.Role == "worker" && c.Detection.Platform != "fake" {
 		_, err := prepareOnboardingStorageFS(ctx, c, false, command, fs)
 		return err
@@ -107,12 +106,12 @@ func prepareInstallNASFS(ctx context.Context, c ServiceConfig, command func(cont
 	ioCtx, abort := context.WithCancelCause(ctx)
 	defer abort(nil)
 	_, err := onboardingNASIO.runContext(ioCtx, c.NAS, func() (bool, error) {
-		return false, prepareInstallLocalNAS(ioCtx, abort, c, mode)
+		return false, prepareInstallLocalNAS(ioCtx, abort, c, fs.readOnly)
 	})
 	return storageCheckError("nas", "filesystem", time.Since(started), err)
 }
 
-func prepareInstallLocalNAS(ctx context.Context, abort context.CancelCauseFunc, c ServiceConfig, mode installStorageMode) (result error) {
+func prepareInstallLocalNAS(ctx context.Context, abort context.CancelCauseFunc, c ServiceConfig, readOnly bool) (result error) {
 	root, operation := "", "filesystem"
 	started := time.Now()
 	defer func() { result = storageCheckError(root, operation, time.Since(started), result) }()
@@ -123,28 +122,11 @@ func prepareInstallLocalNAS(ctx context.Context, abort context.CancelCauseFunc, 
 		ctx := storageRootContext(ctx, root)
 		st, err := onboardingFSOperation(ctx, abort, func() (os.FileInfo, error) { return os.Lstat(dir) }, "lstat")
 		if errors.Is(err, os.ErrNotExist) {
-			if mode == installStoragePreview {
+			if readOnly {
 				continue
 			}
 			operation = "mkdir"
-			created := false
-			if mode == installStorageProbe {
-				defer func(path, root string) {
-					if !created {
-						return
-					}
-					started := time.Now()
-					cleanup, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-					err := onboardingFSError(cleanup, func(err error) { abort(err); cancel(err) }, func() error { return removeCreatedProbeDir(path) }, "remove")
-					cancel(nil)
-					result = errors.Join(result, storageCheckError(root, "remove", time.Since(started), err))
-				}(dir, root)
-			}
-			if err = onboardingFSError(ctx, abort, func() error {
-				err := os.Mkdir(dir, 0700)
-				created = err == nil
-				return err
-			}, "mkdir"); err != nil {
+			if err = onboardingFSError(ctx, abort, func() error { return os.Mkdir(dir, 0700) }, "mkdir"); err != nil {
 				return err
 			}
 		} else if err != nil {
@@ -153,7 +135,7 @@ func prepareInstallLocalNAS(ctx context.Context, abort context.CancelCauseFunc, 
 			return preflightError("nas_root_invalid", "storage", "NAS namespace must contain real directories, not symlinks")
 		}
 	}
-	if mode == installStoragePreview {
+	if readOnly {
 		return nil
 	}
 	for _, name := range []string{"checkpoints", "models", "environments"} {
