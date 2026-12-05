@@ -191,6 +191,7 @@ func TestCheckpointTransferFailsFastForPermanentErrors(t *testing.T) {
 	for _, failure := range []error{
 		&HTTPError{Status: http.StatusNotFound},
 		&HTTPError{Status: http.StatusServiceUnavailable, Code: "checkpoint_mirror_unavailable"},
+		&HTTPError{Status: http.StatusInsufficientStorage, Code: "file_store_capacity"},
 		jobfiles.ErrIntegrity,
 		context.Canceled,
 	} {

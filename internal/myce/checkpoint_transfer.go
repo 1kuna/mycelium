@@ -41,9 +41,7 @@ func (c Client) retryCheckpointTransfer(ctx context.Context, retryable func(erro
 			return nil
 		}
 		var local *fs.PathError
-		var api *HTTPError
 		if errors.Is(err, errFileTransferLocal) || errors.Is(err, jobfiles.ErrIntegrity) || errors.As(err, &local) ||
-			errors.As(err, &api) && api.Code == "checkpoint_mirror_unavailable" ||
 			!retryable(err) && !errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}

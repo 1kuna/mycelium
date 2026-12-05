@@ -530,7 +530,11 @@ func RetryStatusRead(err error) bool {
 	}
 	var api *HTTPError
 	if errors.As(err, &api) {
-		return api.Code != "job_reply_invalid" && retryReadStatus(api.Status)
+		switch api.Code {
+		case "job_reply_invalid", "file_store_capacity", "checkpoint_mirror_unavailable":
+			return false
+		}
+		return retryReadStatus(api.Status)
 	}
 	var transport *url.Error
 	var stalled *QueueStalledError

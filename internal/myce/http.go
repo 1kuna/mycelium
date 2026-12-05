@@ -959,7 +959,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 		if err == nil {
 			c.publication.failed(nil) // A complete, acknowledged request clears history.
 		}
-		if c.singleAttempt || !retryCall(method, path, out, err) {
+		if c.singleAttempt || !retryCall(method, path, err) {
 			if last != nil && ctx.Err() != nil {
 				return &clientRetryStopped{last, ctx.Err()}
 			}
@@ -973,7 +973,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 	}
 }
 
-func retryCall(method, path string, out any, err error) bool {
+func retryCall(method, path string, err error) bool {
 	// A clean EOF from JSON decoding is an empty reply. A broken connection
 	// arrives as a transport error or an unexpected EOF from a truncated body.
 	if err == nil || err == io.EOF {
