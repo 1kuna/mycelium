@@ -770,12 +770,12 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 		}
 		return nil, Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "a whole-host job holds it"}
 	}
-	if n.Exclusive == "host" && len(r.holders) > 0 {
-		return nil, Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "waits for the machine to empty"}
-	}
 	if rt.prepare {
 		reason := p.build(j, rt)
 		return rt.cards, reason
+	}
+	if n.Exclusive == "host" && len(r.holders) > 0 {
+		return nil, Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "waits for the machine to empty"}
 	}
 	for _, h := range r.holders {
 		if h.prep == nil {
@@ -1020,8 +1020,8 @@ func (p *pass) build(j *Job, rt *route) Reason {
 		return Reason{Kind: WaitingForRoom, Code: "build_turn", Machine: m.ID, Detail: "another environment is being prepared there"}
 	}
 	switch {
-	case m.SharedHost && len(r.holders) > 0:
-		return Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "the shared host must be idle to build"}
+	case (m.SharedHost || rt.needs.Exclusive == "host") && len(r.holders) > 0:
+		return Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "the host must be idle to build"}
 	case m.Cores > 0 && r.cores < rt.cores:
 		return waitFor("cores", m.ID, float64(rt.cores), float64(max(0, r.cores)), "cores")
 	case r.hasDisk && r.disk < 0:

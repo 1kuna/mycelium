@@ -103,11 +103,12 @@ func TestReviewAuthorizeCPUBesideStoppingAcceleratorBuild(t *testing.T) {
 	m.HostAvailableMemoryGB = 64
 	machineCheck(t, q, m)
 	if err := q.update(func() error {
-		host := q.s.Machines[m.ID]
+		target := allocationMachine(q.s.Machines[m.ID], []string{"0"})
+		build := q.issuePreparationFor(target, "environment", "recipe", &Job{Spec: Spec{Priority: "experiment"}})
 		now := clock.Now()
-		q.s.PreparationPlans["build"] = HostLaunch{Kind: "environment", Key: "recipe", Attempt: "build",
-			Machine: m.ID, Session: host.Session, Backend: "cuda", Device: "0", SetupDevice: "0",
-			CPUCores: 1, Started: true, StartedAt: &now, Spec: &Spec{Priority: "experiment"}}
+		build.Backend, build.SetupDevice = "cuda", "0"
+		build.Started, build.StartedAt = true, &now
+		q.s.PreparationPlans[build.Attempt] = build
 		return nil
 	}); err != nil {
 		t.Fatal(err)
