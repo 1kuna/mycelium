@@ -27,8 +27,6 @@ if [[ ${1:-} == --dev ]]; then
     die '--dev requires a local myce dev command session'
   client+=(MYCE_DEV_SESSION_ROOT="$MYCE_DEV_SESSION_ROOT" MYCE_QUEUE="$MYCE_QUEUE" MYCE_TOKEN="${MYCE_TOKEN:?}")
 fi
-client+=(myce)
-
 operation=${1:-}
 case $operation in
   run)
@@ -55,18 +53,81 @@ for entry in "$@"; do
   [[ ${#key} -le 128 ]] || die 'The CI submission key exceeds 128 characters. Shorten the entry name.'
 done
 if [[ $operation == cancel ]]; then
-  failed=0
-  for entry in "$@"; do
-    if "${client[@]}" cancel --wait --project "$project" --key "$(job_key "$entry")" >/dev/null 2>&1; then
-      printf '%s: cleanup confirmed\n' "$entry"
-    else
-      printf '%s: cleanup unconfirmed\n' "$entry"
-      failed=1
-    fi
-  done
-  exit "$failed"
+  exec "${client[@]}" python3 - "$sha" "$project" "$attempt" "$@" <<'PY'
+from contextlib import suppress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def receipt_dir():
+    # Actions clears RUNNER_TEMP when the job finishes.
+    location = '~/.local/state/myce-ci/cancellations'
+    root = Path(location).expanduser()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        receipts = Path(tempfile.mkdtemp(prefix='myce-ci-cancel-', dir=root))
+    except OSError:
+        print('Could not create private cancellation receipts.', file=sys.stderr)
+        return None
+    print(f'Private cancellation receipts in {location}: {receipts.name}', file=sys.stderr, flush=True)
+    return receipts
+
+
+def save_receipt(receipts, entry, record):
+    # Saved as each request ends, so a later timeout or interrupt keeps it.
+    if receipts is None:
+        return
+    pending = receipts / f'{entry}.partial'
+    try:
+        pending.write_text(json.dumps(record) + '\n', encoding='utf-8')
+        pending.rename(receipts / f'{entry}.json')
+    except OSError:
+        with suppress(OSError):
+            pending.unlink()
+        print(f'{entry}: could not save cancellation receipt', file=sys.stderr)
+
+
+# This runs inside the listener's allowlisted environment. Strip its values
+# before writing diagnostics, including local dev authority if present.
+values = sorted({value for value in os.environ.values() if value}, key=len, reverse=True)
+private_values = re.compile('|'.join(map(re.escape, values)))
+
+sha, project, attempt, *entries = sys.argv[1:]
+receipts = receipt_dir()
+failed = False
+for entry in entries:
+    argv = ['myce', 'cancel', '--wait', '--project', project, '--key', f'main-ci:{sha}:{entry}:{attempt}']
+    started = time.monotonic()
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8', errors='replace')
+        status = result.returncode if result.returncode >= 0 else 128 - result.returncode
+        stdout, stderr = result.stdout, result.stderr
+    except OSError as error:
+        status = 127 if isinstance(error, FileNotFoundError) else 126
+        stdout, stderr = '', f'myce: {error.strerror}\n'
+    elapsed = time.monotonic() - started
+    record = {
+        'argv': [private_values.sub('[redacted]', arg) for arg in argv],
+        'exit_status': status,
+        'stdout': private_values.sub('[redacted]', stdout),
+        'stderr': private_values.sub('[redacted]', stderr),
+        'elapsed_seconds': elapsed,
+    }
+    save_receipt(receipts, entry, record)
+    print(f"{entry}: cleanup {'unconfirmed' if status else 'confirmed'}", flush=True)
+    failed |= status != 0
+
+sys.exit(int(failed))
+PY
 fi
 
+client+=(myce)
 [[ $(git rev-parse --show-prefix 2>/dev/null) == "" &&
    $(git rev-parse --verify HEAD 2>/dev/null) == "$sha" ]] ||
   die 'Check out the exact event SHA and run from the repository root.'

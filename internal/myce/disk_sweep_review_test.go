@@ -124,7 +124,7 @@ func TestReviewSweepStorePressureAndStaging(t *testing.T) {
 			b := newWorkerDiskBudget(clock, func(string) (DiskReading, error) {
 				return DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: free, BlockBytes: 4096}, nil
 			})
-			if b.sweepTarget(DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: free, BlockBytes: 4096}, 0) >= free {
+			if b.sweepTarget(DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: free, BlockBytes: 4096}) >= free {
 				t.Fatal("fixture should be above floor")
 			}
 			until, finished := clock.Now().Add(24*time.Hour), clock.Now().Add(-48*time.Hour)

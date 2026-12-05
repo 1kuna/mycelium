@@ -186,6 +186,9 @@ the next action when the queue has one. Read it once and follow the action.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
+For a fan-out job held for `disk_headroom`, the parent's hold and its affected
+extension variants show measured free bytes, the disk floor and the space the
+next piece needs.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
@@ -241,6 +244,8 @@ resize.
   `myce leave` stops accepting new work and prompts if a running job cannot save.
   Run `myce uninstall` on the worker to remove it after
   its work saves or finishes. `myce host status HOST` shows host health.
+  If `findings` reports stale Linux device groups, ask the host operator to
+  restart the user service manager or reboot once the host is idle.
   Use `myce host status HOST --wait` to confirm the queue sees no remaining work
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
