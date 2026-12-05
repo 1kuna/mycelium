@@ -40,12 +40,11 @@ type sizingKey struct {
 
 // placementSnapshot reads the planner's facts. The caller holds q.mu or owns a
 // detached view.
-func (q *Queue) placementSnapshot() placementFacts {
+func (q *Queue) placementSnapshot(now time.Time) placementFacts {
 	previous := q.memoryPlanning
 	q.memoryPlanning = newMemoryPlanningCache()
 	defer func() { q.memoryPlanning = previous }()
 
-	now := q.clock.Now()
 	f := placementFacts{waits: map[string]placement.Reason{}}
 	s := &f.snapshot
 	s.Revision = q.placementRev
@@ -1125,7 +1124,7 @@ func failedPreparation(j *Job, r *EnvironmentReport, machine string) placement.R
 // lock released while the planner runs. The writer turn stays held, so the
 // facts can't change before the plan is applied; the fences still say so.
 func (q *Queue) planPlacement() (placement.Plan, placementFacts) {
-	facts := q.placementSnapshot()
+	facts := q.placementSnapshot(q.clock.Now())
 	var plan placement.Plan
 	_ = q.withoutQueueMutex(func() error {
 		plan = facts.place(q.clock)

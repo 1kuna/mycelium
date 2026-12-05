@@ -73,6 +73,12 @@ func Place(s Snapshot, clock Clock) Plan {
 		for _, reason := range j.Barred {
 			p.expires(reason.Until)
 		}
+		for _, routes := range j.Routes {
+			for _, route := range routes {
+				p.expires(route.Barred.Until)
+				p.expires(route.Reservation.Until)
+			}
+		}
 		p.jobs[j.ID] = j
 		p.tiers[j.ID] = s.Policy.tierIndex(j.Project, j.Class)
 		if a := j.live(); a != nil {

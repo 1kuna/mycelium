@@ -2,6 +2,8 @@ package myce_test
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,9 +12,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"mycelium/internal/scenario"
@@ -26,6 +30,11 @@ func item4ScenarioTrace(t *testing.T, open scenario.Open) scenario.Open {
 	if capture == "" && compare == "" {
 		return open
 	}
+	// These replays run serially. Keep generated IDs in creation order because
+	// the scheduler uses them to break exact ties, including fan-out pieces.
+	original := rand.Reader
+	rand.Reader = &item4Random{fallback: original}
+	t.Cleanup(func() { rand.Reader = original })
 	traces := map[string]*item4Trace{}
 	t.Cleanup(func() {
 		for _, trace := range traces {
@@ -88,6 +97,20 @@ type item4Trace struct {
 	fences int
 }
 
+type item4Random struct {
+	sequence atomic.Uint32
+	fallback io.Reader
+}
+
+func (r *item4Random) Read(p []byte) (int, error) {
+	if len(p) != 16 {
+		return r.fallback.Read(p)
+	}
+	binary.BigEndian.PutUint32(p, 0x65f31000+r.sequence.Add(1))
+	copy(p[4:], "myce-fixture")
+	return len(p), nil
+}
+
 func (tr *item4Trace) record(clock *scenario.Clock, path string, data any) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
@@ -127,11 +150,29 @@ func (tr *item4Trace) serve(t *testing.T, clock *scenario.Clock, handler http.Ha
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, r)
+	// The cancellation scenario intentionally races delivery with cancellation.
+	// Its assertion covers the client error and the subsequent custody reads.
+	if path == "/api/wait" && r.Context().Err() != nil {
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+		return
+	}
 	var data any
 	if err := json.Unmarshal(rec.Body.Bytes(), &data); err != nil {
 		data = strings.TrimSpace(rec.Body.String())
 	}
 	tr.mu.Lock()
+	bindPiece := func(v any) {
+		job := item4Fields(v, "id", "batch")
+		id, _ := job["id"].(string)
+		batch := item4Fields(job["batch"], "parent", "pieces")
+		parent, _ := batch["parent"].(string)
+		pieces := item4Array(batch["pieces"])
+		if id != "" && tr.labels[id] == "" && tr.labels[parent] != "" && len(pieces) == 1 {
+			tr.labels[id] = fmt.Sprintf("%s/piece:%s", tr.labels[parent], item4Fields(pieces[0], "key")["key"])
+		}
+	}
+	bindPiece(data)
 	if path == "/api/jobs" && r.Method == http.MethodPost && rec.Code/100 == 2 {
 		var spec scenario.Spec
 		if err := json.Unmarshal(body, &spec); err != nil {
@@ -144,16 +185,14 @@ func (tr *item4Trace) serve(t *testing.T, clock *scenario.Clock, handler http.Ha
 		}
 		if j, ok := data.(map[string]any); ok {
 			bind(j, spec.SubmissionKey)
-			if batch, ok := j["batch"].(map[string]any); ok {
-				for _, piece := range item4Array(batch["pieces"]) {
-					p, _ := piece.(map[string]any)
-					bind(p, spec.SubmissionKey)
-				}
-			}
 		}
 	}
 	if path == "/api/workers/checkin" {
 		if m, ok := data.(map[string]any); ok {
+			bindPiece(m["job"])
+			for _, attempt := range item4Array(m["attempts"]) {
+				bindPiece(item4Fields(attempt, "job")["job"])
+			}
 			for _, recipe := range item4Array(m["environment_plan"]) {
 				launch := item4Fields(recipe, "launch")["launch"]
 				fields := item4Fields(launch, "attempt")
@@ -235,11 +274,39 @@ func item4Decision(path string, data any) any {
 	case path == "/api/wait" || path == "/api/status":
 		var jobs []any
 		for _, j := range item4Array(m["jobs"]) {
-			jobs = append(jobs, item4Job(j))
+			row := item4Job(j)
+			// Main's compact and wait text came from different inputs.
+			// Canonical holds are compared on the keyed reads below.
+			for _, key := range []string{"reason", "hold", "diagnostic_code", "next"} {
+				delete(row, key)
+			}
+			jobs = append(jobs, row)
 		}
-		return []any{jobs, m["paused"]}
+		return jobs
 	case strings.HasPrefix(path, "/api/jobs") && m["id"] != nil:
-		return item4Job(m)
+		job := item4Job(m)
+		hold := item4Fields(job["hold"], "kind", "scope", "owner", "reason", "clears", "expires", "next", "detail")
+		if m["state"] == "queued" && len(hold) != 0 {
+			// Start-budget text moved to its own field.
+			if detail, ok := hold["detail"].(string); ok && strings.Contains(detail, "s left to start") {
+				if i := strings.LastIndex(detail, "; "); i >= 0 {
+					hold["detail"] = detail[:i]
+				} else {
+					delete(hold, "detail")
+				}
+			}
+			delete(job, "reason")
+			job["hold"] = hold
+		}
+		if m["state"] == "paused" && len(hold) != 0 {
+			switch hold["kind"] {
+			case "checkpoint_floor_missing", "model_snapshot_resume_missing", "native_isolation_setup":
+				hold["kind"] = "needs_owner"
+			}
+			delete(job, "diagnostic_code")
+			job["hold"] = hold
+		}
+		return job
 	default:
 		return data
 	}
@@ -263,13 +330,62 @@ func TestItem4Replay(t *testing.T) {
 		},
 	}
 	open := item4ScenarioTrace(t, openScenarioQueue)
+	var handler http.Handler
 	offers := 0
-	trace, err := scenario.Replay(t.Context(), t.TempDir(), open, script, scenario.ReplayOptions{
+	var ids []string
+	read := func(method, path string, body []byte) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+scenario.Token)
+		reply := httptest.NewRecorder()
+		handler.ServeHTTP(reply, req)
+		var decoded map[string]any
+		if reply.Code != 200 || json.Unmarshal(reply.Body.Bytes(), &decoded) != nil {
+			t.Fatalf("%s %s: %d %s", method, path, reply.Code, reply.Body.String())
+		}
+		return decoded
+	}
+	trace, err := scenario.Replay(t.Context(), t.TempDir(), func(root string, clock *scenario.Clock) (scenario.Backend, error) {
+		backend, err := open(root, clock)
+		handler = backend.Handler
+		return backend, err
+	}, script, scenario.ReplayOptions{
 		Observe: func(path string, _, reply any) {
+			if path == "/api/jobs" {
+				ids = append(ids, reply.(*scenario.Job).ID)
+			}
 			if path == "/api/workers/checkin" {
 				for _, d := range reply.(*scenario.Reply).Attempts {
 					if d.Job != nil {
 						offers++
+					}
+				}
+				if len(ids) == 0 {
+					return
+				}
+				view := read("GET", "/api/status?detail=full", nil)
+				compact := read("GET", "/api/status", nil)
+				request, _ := json.Marshal(map[string]any{"ids": ids})
+				wait := read("POST", "/api/wait", request)
+				for _, id := range ids {
+					detail := read("GET", "/api/jobs/"+id, nil)
+					if detail["state"] != "queued" || detail["plan_age_seconds"] == nil {
+						continue
+					}
+					hold := detail["hold"].(map[string]any)
+					for i, rows := range []any{view["jobs"], wait["jobs"], compact["jobs"]} {
+						for _, row := range item4Array(rows) {
+							got := row.(map[string]any)
+							if got["id"] != id {
+								continue
+							}
+							if i < 2 && !reflect.DeepEqual(got["hold"], hold) {
+								t.Fatalf("job %s hold differs: %v vs %v", id, got["hold"], hold)
+							}
+							if i == 2 && (got["next"] != hold["next"] || !strings.HasPrefix(got["reason"].(string), detail["reason"].(string))) {
+								t.Fatalf("job %s compact reason differs: %v", id, got)
+							}
+						}
 					}
 				}
 			}

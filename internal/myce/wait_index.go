@@ -18,6 +18,7 @@ type WaitState struct {
 	ID             string        `json:"id"`
 	State          string        `json:"state"`
 	Reason         string        `json:"reason,omitempty"`
+	DiagnosticCode string        `json:"diagnostic_code,omitempty"`
 	Revision       uint64        `json:"revision"`
 	Spec           *WaitSpec     `json:"spec,omitempty"`
 	StartedAt      *time.Time    `json:"started_at,omitempty"`
@@ -43,7 +44,7 @@ func waitTimestamp(value *time.Time) *time.Time {
 
 // Job projects bounded batch metadata for consumer observation.
 func (state WaitState) Job() *Job {
-	job := &Job{ID: state.ID, State: state.State, Hold: state.Hold, PlanAgeSeconds: state.PlanAgeSeconds, Reason: state.Reason, StartedAt: waitTimestamp(state.StartedAt), Finding: state.Finding, Stall: state.Stall}
+	job := &Job{ID: state.ID, State: state.State, Hold: state.Hold, PlanAgeSeconds: state.PlanAgeSeconds, Reason: state.Reason, DiagnosticCode: state.DiagnosticCode, StartedAt: waitTimestamp(state.StartedAt), Finding: state.Finding, Stall: state.Stall}
 	if state.Spec != nil {
 		job.Spec.Deadline = waitTimestamp(state.Spec.Deadline)
 		job.Spec.StartBy = waitTimestamp(state.Spec.StartBy)
@@ -71,10 +72,10 @@ func (i observationIntent) spec() Spec {
 }
 
 type waitStateIndex struct {
-	clock  Clock
-	planAt time.Time
-	mu     sync.Mutex
-	jobs   map[string]WaitState
+	clock Clock
+	plan  *publishedPlacement
+	mu    sync.Mutex
+	jobs  map[string]WaitState
 	// Only scalar intent and immutable policy tiers, never Job payloads. This
 	// lets observation protect production without waiting for the control lock.
 	intents    map[string]observationIntent
@@ -95,14 +96,14 @@ func (q *Queue) waitIndex() *waitStateIndex {
 				q.waitStates.setIntent(r.JobID, r.Job)
 			}
 		}
-		q.waitStates.setPlanTime(q.publishedPlan.Load())
+		q.waitStates.plan = q.publishedPlan.Load()
 		for id, j := range q.s.Jobs {
-			q.waitStates.set(id, j, q.jobStatusHold(j))
+			q.waitStates.set(id, j)
 		}
 	}
 	return q.waitStates
 }
-func (s *waitStateIndex) set(id string, j *Job, hold *Hold) {
+func (s *waitStateIndex) set(id string, j *Job) {
 	old, exists := s.jobs[id]
 	if j == nil {
 		if !exists {
@@ -111,16 +112,18 @@ func (s *waitStateIndex) set(id string, j *Job, hold *Hold) {
 		delete(s.jobs, id)
 	} else {
 		s.setIntent(id, j)
-		next := WaitState{ID: id, State: j.State, Reason: j.Reason, StartedAt: waitTimestamp(j.StartedAt), Stall: j.currentStall()}
-		next.Hold = hold
-		if hold != nil {
-			next.Reason = holdReason(hold)
+		next := WaitState{ID: id, State: j.State, Reason: statusStopReason(j), DiagnosticCode: j.DiagnosticCode, StartedAt: waitTimestamp(j.StartedAt), Stall: j.currentStall()}
+		switch j.State {
+		case "queued":
+			next.Reason, next.DiagnosticCode = "", ""
+		case "paused":
+			next.Hold = pauseHold(j)
+			if next.Hold != nil {
+				next.Reason, next.DiagnosticCode = holdReason(next.Hold), next.Hold.code
+			}
 		}
 		if c := j.WorkerDataCleanup; c != nil {
-			if next.Reason != "" {
-				next.Reason += "; "
-			}
-			next.Reason += "worker data cleanup: " + c.State
+			next.Reason = appendWaitDetail(next.Reason, "worker data cleanup: "+c.State)
 		}
 		if j.State == "failed" && (!exists || old.State != "failed") {
 			next.Finding = terminalJobFinding(j)
@@ -128,7 +131,7 @@ func (s *waitStateIndex) set(id string, j *Job, hold *Hold) {
 			next.Finding = old.Finding
 		}
 		next.Spec = &WaitSpec{Deadline: waitTimestamp(j.Spec.Deadline), StartBy: waitTimestamp(j.Spec.StartBy), ExpectedMinutes: j.Spec.ExpectedMinutes}
-		if exists && old.State == next.State && old.Reason == next.Reason && reflect.DeepEqual(old.Hold, next.Hold) && reflect.DeepEqual(old.Spec, next.Spec) && reflect.DeepEqual(old.StartedAt, next.StartedAt) && reflect.DeepEqual(old.Stall, next.Stall) {
+		if exists && old.State == next.State && old.Reason == next.Reason && old.DiagnosticCode == next.DiagnosticCode && reflect.DeepEqual(old.Hold, next.Hold) && reflect.DeepEqual(old.Spec, next.Spec) && reflect.DeepEqual(old.StartedAt, next.StartedAt) && reflect.DeepEqual(old.Stall, next.Stall) {
 			return
 		}
 		s.revision++
@@ -139,15 +142,16 @@ func (s *waitStateIndex) set(id string, j *Job, hold *Hold) {
 	s.changed = make(chan struct{})
 }
 
-// Called under q.mu, before transaction records are discarded. Cold retained
-// history is never rescanned for each waiter or each commit.
-func (s *waitStateIndex) setPlanTime(plan *publishedPlacement) {
-	if plan != nil {
-		s.planAt = plan.at
+func appendWaitDetail(reason, detail string) string {
+	if reason == "" || detail == "" {
+		return reason + detail
 	}
+	return reason + "; " + detail
 }
 
-func (q *Queue) publishWaitStates(replanned bool) {
+// Called under q.mu, before transaction records are discarded. Only live
+// queued jobs can change reason when the placement publication changes.
+func (q *Queue) publishWaitStates() {
 	if q.completionPending != nil {
 		for id := range q.records.jobs {
 			q.indexCompletionWebhook(id)
@@ -167,12 +171,20 @@ func (q *Queue) publishWaitStates(replanned bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.setPlanTime(q.publishedPlan.Load())
-	if replanned {
+	if plan := q.publishedPlan.Load(); plan != s.plan {
+		revised := false
 		for id, j := range q.liveJobs() {
-			if j.State == "queued" && q.records.jobs[id] == nil {
-				s.set(id, j, q.jobStatusHold(j))
+			if state, ok := s.jobs[id]; ok && j.State == "queued" && state.State == "queued" && plan.reason(id) != s.plan.reason(id) {
+				s.revision++
+				state.Revision = s.revision
+				s.jobs[id] = state
+				revised = true
 			}
+		}
+		s.plan = plan
+		if revised {
+			close(s.changed)
+			s.changed = make(chan struct{})
 		}
 	}
 	policy := q.effectivePriorityPolicy() // committed tiers are immutable
@@ -184,12 +196,7 @@ func (q *Queue) publishWaitStates(replanned bool) {
 		}
 	}
 	for id := range q.records.jobs {
-		j := q.s.Jobs[id]
-		var hold *Hold
-		if j != nil {
-			hold = q.jobStatusHold(j)
-		}
-		s.set(id, j, hold)
+		s.set(id, q.s.Jobs[id])
 		s.setIntent(id, q.observationJob(id))
 	}
 	for digest, old := range q.records.submissions {
@@ -233,7 +240,7 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 	changed := false
 	var planAge *float64
 	if s.clock != nil {
-		planAge = placementAge(s.planAt, s.clock.Now())
+		planAge = s.plan.age(s.clock.Now())
 	}
 	for _, id := range request.IDs {
 		j, ok := s.jobs[id]
@@ -251,10 +258,15 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 			return nil, nil, false, &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
 		}
 		changed = changed || request.After[j.ID] != j.Revision || terminal(j.State)
+		if j.State == "queued" {
+			j.Hold = plannerHold(s.plan.reason(j.ID))
+			j.Reason = appendWaitDetail(holdReason(j.Hold), j.Reason)
+			j.DiagnosticCode = j.Hold.code
+		}
+		j.PlanAgeSeconds = planAge
 		if err := chargeProjectionValue(ctx, j); err != nil {
 			return nil, nil, false, err
 		}
-		j.PlanAgeSeconds = planAge
 		jobs = append(jobs, j)
 	}
 	return jobs, s.changed, changed, nil

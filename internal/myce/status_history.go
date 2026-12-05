@@ -50,7 +50,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 		} else if state == "queued" {
 			active = 1
 		}
-		rows = append(rows, row{j, v.priorityMatch(j.Spec).Index, active, v.plannedJob(j).order})
+		rows = append(rows, row{j, v.priorityMatch(j.Spec).Index, active, v.publishedPlan.Load().order(j.ID)})
 	}
 	for _, j := range v.s.Jobs {
 		add(j)

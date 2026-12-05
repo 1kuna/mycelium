@@ -361,8 +361,11 @@ func (p *pass) keepsAt(r *room, t time.Time, head *Job, outranking, pending bool
 	if !fits(p.project(r, t, head, false, outranking, above, held)) {
 		return false
 	}
-	if !pending && t.Before(p.now.Add(stopGrace)) && hasClaims(r.fences[:above]) {
-		return fits(p.project(r, t, head, true, outranking, above, held))
+	if !pending && hasClaims(r.fences[:above]) {
+		p.expires(t.Add(-stopGrace).Add(time.Nanosecond))
+		if t.Before(p.now.Add(stopGrace)) {
+			return fits(p.project(r, t, head, true, outranking, above, held))
+		}
 	}
 	return true
 }
@@ -380,7 +383,12 @@ func hasClaims(fences []fence) bool {
 func (p *pass) allows(i int, j *Job, rt *route) bool {
 	r := rt.r
 	f := r.fences[i]
-	if !f.claim && !p.outranks(f.job, j) && p.now.Before(f.job.waitingSince().Add(equalGuard)) {
+	guardUntil := f.job.waitingSince().Add(equalGuard)
+	equalRank := !f.claim && !p.outranks(f.job, j)
+	if equalRank {
+		p.expires(guardUntil)
+	}
+	if equalRank && p.now.Before(guardUntil) {
 		// An equal rank's head keeps its RAM, cores and slots from work
 		// queued after it at once, as the queue does, and its cards only once
 		// it has waited equalGuard.

@@ -66,13 +66,16 @@ func (q *Queue) publishPlacement() {
 			next.validUntil = t
 		}
 	}
-	facts := q.placementSnapshot()
+	facts := q.placementSnapshot(now)
 	next.snapshot = facts.snapshot
 	next.snapshot.Revision = next.generation
-	q.placementDeadlines(deadline)
+	q.placementDeadlines(now, deadline)
 	_ = q.withoutQueueMutex(func() error {
 		facts.snapshot = next.snapshot
 		next.plan = facts.place(observationClock{now})
+		if q.observeReplan != nil {
+			q.observeReplan()
+		}
 		next.starts = make(map[string]int, len(next.plan.Starts))
 		for i, start := range next.plan.Starts {
 			next.starts[start.Job] = i + 1
@@ -80,14 +83,17 @@ func (q *Queue) publishPlacement() {
 		return nil
 	})
 	deadline(next.plan.ValidUntil)
-	for _, reason := range next.plan.Waiting {
+	for id, reason := range next.plan.Waiting {
 		deadline(reason.Until)
+		if j := q.s.Jobs[id]; j != nil {
+			next.plan.Waiting[id] = safePlacementReason(j, reason)
+		}
 	}
 	q.publishedPlan.Store(next)
 }
 
 // Time-only changes to the queue facts lowered by placementSnapshot.
-func (q *Queue) placementDeadlines(deadline func(time.Time)) {
+func (q *Queue) placementDeadlines(now time.Time, deadline func(time.Time)) {
 	deadline(q.restartUntil)
 	for _, m := range q.s.Machines {
 		if m.Gone || m.Replacement != nil {
@@ -99,9 +105,9 @@ func (q *Queue) placementDeadlines(deadline func(time.Time)) {
 		if a := machineAvailability(m); a != nil && !a.CheckedAt.IsZero() {
 			deadline(a.CheckedAt.Add(a.Probe.freshness()))
 		}
-		if h := m.HostHealth; h != nil && h.Probe != nil && q.hostHealthEvidenceValid(m, q.clock.Now()) {
+		if h := m.HostHealth; h != nil && h.Probe != nil && q.hostHealthEvidenceValid(m, now) {
 			if h.delivery != nil && q.mu.control != nil {
-				deadline(q.clock.Now().Add(h.Probe.freshness() - time.Duration(h.delivery.ageSeconds*float64(time.Second)) - q.hostHealthServiceElapsed(m)))
+				deadline(now.Add(h.Probe.freshness() - time.Duration(h.delivery.ageSeconds*float64(time.Second)) - q.hostHealthServiceElapsed(m)))
 			} else {
 				deadline(m.LastSeen.Add(h.Probe.freshness() - time.Duration(h.AgeSeconds*float64(time.Second))))
 			}
@@ -122,6 +128,16 @@ func (q *Queue) placementDeadlines(deadline func(time.Time)) {
 			}
 			deadline(m.DiskReceivedAt.Add(checkpointAvailabilityStallBudget - time.Duration(max(0, age)*float64(time.Second))))
 		}
+		if p := m.SharedHostPressure; q.sharedPressureFresh(m) {
+			reportAt := p.ReceivedAt.Add(time.Duration(p.AgeSeconds * float64(time.Second)))
+			if p.Probe != nil {
+				window := max(p.CadenceSeconds, p.Probe.freshness().Seconds()+p.DeliverySeconds)
+				deadline(reportAt.Add(time.Duration(window * float64(time.Second))))
+			} else {
+				deadline(maxTime(reportAt, q.lastContact(m, now)).Add(p.Probe.freshness() - time.Duration(p.AgeSeconds*float64(time.Second))))
+				deadline(p.ReceivedAt.Add(p.Probe.freshness() + legacyPressureDeliveryAllowance))
+			}
+		}
 	}
 	for _, j := range q.liveJobs() {
 		if j.Pause != nil && j.Pause.Until != nil {
@@ -133,6 +149,12 @@ func (q *Queue) placementDeadlines(deadline func(time.Time)) {
 		if j.Spec.StartBy != nil {
 			deadline(*j.Spec.StartBy)
 		}
+		for _, backoff := range j.ProductionBackoff {
+			deadline(backoff.Until)
+		}
+		if remaining, ok := q.productionRemaining(j); ok {
+			deadline(now.Add(time.Duration(remaining * float64(time.Second))))
+		}
 	}
 	for _, reservation := range q.s.Reservations {
 		if reservation.active() {
@@ -141,29 +163,34 @@ func (q *Queue) placementDeadlines(deadline func(time.Time)) {
 	}
 }
 
-type queuePlacement struct {
-	order int
-	hold  *Hold
-}
-
 func startingReason(machine, code, detail string) placement.Reason {
 	return placement.Reason{Kind: placement.StartingSoon, Code: code, Machine: machine, Detail: detail}
 }
 
-func (q *Queue) plannedJob(j *Job) queuePlacement {
-	reason := startingReason("", "not_yet_planned", "not yet planned")
-	order := 0
-	if p := q.publishedPlan.Load(); p != nil {
-		if waiting, ok := p.plan.Waiting[j.ID]; ok {
-			reason = waiting
-		} else if order = p.starts[j.ID]; order != 0 {
-			reason = startingReason(p.plan.Starts[order-1].Machine, "starting", "")
+func (p *publishedPlacement) order(id string) int {
+	if p == nil {
+		return 0
+	}
+	return p.starts[id]
+}
+
+func (p *publishedPlacement) reason(id string) placement.Reason {
+	if p != nil {
+		if waiting, ok := p.plan.Waiting[id]; ok {
+			return waiting
+		}
+		if order := p.order(id); order != 0 {
+			return startingReason(p.plan.Starts[order-1].Machine, "starting", "")
 		}
 	}
+	return startingReason("", "not_yet_planned", "not yet planned")
+}
+
+func safePlacementReason(j *Job, reason placement.Reason) placement.Reason {
 	if key := j.Spec.Environment.Key(); key != "" {
 		reason.Detail = strings.ReplaceAll(reason.Detail, key, "required software")
 	}
-	return queuePlacement{order, plannerHold(reason)}
+	return reason
 }
 
 // Resolve owns a detached queue. Extend only the immutable snapshot's jobs
@@ -174,7 +201,7 @@ func (q *Queue) hypotheticalHold(j *Job) *Hold {
 	}
 	p := q.publishedPlan.Load()
 	if p == nil {
-		return q.plannedJob(j).hold
+		return plannerHold(p.reason(j.ID))
 	}
 	snapshot := p.snapshot
 	machines := slices.Collect(maps.Values(q.s.Machines))
@@ -186,7 +213,7 @@ func (q *Queue) hypotheticalHold(j *Job) *Hold {
 	slices.SortFunc(snapshot.Jobs, func(a, b placement.Job) int { return strings.Compare(a.ID, b.ID) })
 	plan := placement.Place(snapshot, observationClock{p.at})
 	if reason, ok := plan.Waiting[j.ID]; ok {
-		return plannerHold(reason)
+		return plannerHold(safePlacementReason(j, reason))
 	}
 	return plannerHold(startingReason("", "starting", ""))
 }
@@ -209,6 +236,10 @@ func plannerHold(r placement.Reason) *Hold {
 		h.Clears = "the pause expires or is lifted"
 	case placement.Preparing:
 		h.Clears = "the worker finishes preparing software"
+	}
+	if r.Code == checkpointInputExpiryDue {
+		h.Next = checkpointInputReplacement
+		h.Clears = "the job is replaced with one using a durable input"
 	}
 	if !r.Until.IsZero() {
 		until := r.Until

@@ -27,7 +27,10 @@ After a completion event, fetch and check accepted outputs.
 
 ## Holds
 
-A waiting job carries one placement reason in `hold`. Follow `hold.next`.
+Status, wait and run use the same committed fleet plan. Follow the waiting
+job's `hold.next`. `plan_age_seconds` measures time since the queue made
+that plan. A newly committed job that the plan has yet to include shows
+`waiting_for_worker` with “not yet planned”.
 When a failed job carries a `finding`, its `action` gives the next step.
 `hold.detail` can include the measured requirement, a policy fence or a retry
 time. Use `myce resolve` to check compatibility before changing a submission.

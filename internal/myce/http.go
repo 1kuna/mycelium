@@ -279,9 +279,10 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 					ID             string   `json:"id"`
 					State          string   `json:"state"`
 					Reason         string   `json:"reason,omitempty"`
+					DiagnosticCode string   `json:"diagnostic_code,omitempty"`
 					Hold           *Hold    `json:"hold,omitempty"`
 					PlanAgeSeconds *float64 `json:"plan_age_seconds,omitempty"`
-				}{j.ID, j.State, j.Reason, j.Hold, j.PlanAgeSeconds}, nil, "status_unavailable")
+				}{j.ID, j.State, j.Reason, j.DiagnosticCode, j.Hold, j.PlanAgeSeconds}, nil, "status_unavailable")
 				return
 			}
 		} else {

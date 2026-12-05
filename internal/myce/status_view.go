@@ -200,7 +200,7 @@ func (q *Queue) jobStatusHold(j *Job) *Hold {
 	case "paused":
 		return pauseHold(j)
 	case "queued":
-		return q.plannedJob(j).hold
+		return plannerHold(q.publishedPlan.Load().reason(j.ID))
 	default:
 		return nil
 	}
@@ -243,14 +243,16 @@ func (q *Queue) projectStatusJob(stored *Job, public, receipt bool) *Job {
 	j.QueueOrder = 0
 	switch j.State {
 	case "queued":
-		wait := q.plannedJob(j)
-		j.Hold, j.QueueOrder = wait.hold, wait.order
+		plan := q.publishedPlan.Load()
+		j.Hold, j.QueueOrder = plannerHold(plan.reason(j.ID)), plan.order(j.ID)
 		j.Reason = holdReason(j.Hold)
 		j.DiagnosticCode = j.Hold.code
 	default:
 		j.Hold = q.jobStatusHold(j)
 		if j.ExecutionCause != nil && j.ExecutionCause.Class == cpuIsolationUnavailable {
 			j.DiagnosticCode = cpuIsolationUnavailable
+		} else if j.Hold != nil && j.Hold.code != "" {
+			j.DiagnosticCode = j.Hold.code
 		}
 	}
 	j.StartBudget = q.startStatusBudget(j)
@@ -266,7 +268,9 @@ func (q *Queue) projectStatusJob(stored *Job, public, receipt bool) *Job {
 	if !public {
 		return j
 	}
-	q.statusEligibility(j)
+	if q.observationSelection == nil || !q.observationSelection.compact {
+		q.statusEligibility(j)
+	}
 	lock := j.EnvironmentLock
 	if receipt {
 		j.PlanAgeSeconds = q.publishedPlan.Load().age(q.clock.Now())

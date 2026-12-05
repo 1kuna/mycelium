@@ -244,6 +244,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		group = append(group, r)
 		return true
 	}
+	nasBefore := q.nasAvailable
 	var idle idleCapture
 	defer func() {
 		if idle.index != nil {
@@ -345,6 +346,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	q.installWriteGroup(g)
 	defer q.memoizeExtensionQualifications(nil)()
 	rootBefore := q.readRoot
+	evidenceBefore := q.memoryEvidence
 	err := error(nil)
 	if !observationOnly {
 		// Derive diagnostics from this group's journal. The writer turn keeps
@@ -371,17 +373,19 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		return
 	}
 	q.memoryEvidencePending = nil
-	if q.readRoot != rootBefore || len(g.machines) != 0 || len(g.contacts.before) != 0 {
+	previousRead := q.publishedReads.Load()
+	if q.readRoot != rootBefore || q.nasAvailable != nasBefore || q.memoryEvidence != evidenceBefore ||
+		q.environmentRevision != g.environmentRev || len(g.machines) != 0 || len(g.contacts.before) != 0 ||
+		previousRead != nil && previousRead.capture.source.sharedFilesBlocked == q.sharedFilesReady() {
 		q.planGeneration++
 	}
-	previousPlan := q.publishedPlan.Load()
 	q.publishPlacement()
 	q.observationCacheBudget.mutation(q.clock.Now())
 	if q.wake != nil {
 		close(q.wake)
 		q.wake = make(chan struct{})
 	}
-	q.publishWaitStates(previousPlan != q.publishedPlan.Load())
+	q.publishWaitStates()
 	q.invalidateReleaseSnapshots(g.records.base.HostReleases)
 	q.invalidateTerminalStatus()
 	// Freeze contact while the group's active-job index is still selected.

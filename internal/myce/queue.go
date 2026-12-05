@@ -224,8 +224,6 @@ type Queue struct {
 
 	nextApprovalWarning time.Time
 
-	// Status views carry the admissions summary counted under q.mu, so
-	// dependency jobs need no envelope copy (#585).
 	observationLive map[string]*Job
 
 	// simulation bypasses durable storage only; all scheduling/accounting paths remain shared.
@@ -252,6 +250,7 @@ type Queue struct {
 	jobSnapshots    map[string]*jobSnapshotCache
 	observeRequest  func(string, time.Duration)
 	observeRead     func(kind string) // Test seam: runs after a capture, before its projection.
+	observeReplan   func()            // Test seam: runs off-lock before publication.
 	writer          queueWriter
 	usageReader     *sql.DB
 	db              *sql.DB
@@ -2286,7 +2285,6 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	for host := range hosts {
 		out.HostStates[host] = q.hostMaintenanceStatus(host).State
 		out.DeviceMaintenance = append(out.DeviceMaintenance, q.deviceMaintenanceStatus(host)...)
-
 	}
 	slices.SortFunc(out.DeviceMaintenance, func(a, b DeviceMaintenance) int {
 		return strings.Compare(a.Host+"/"+deviceMaintenanceKey(a.Platform, a.Identity), b.Host+"/"+deviceMaintenanceKey(b.Platform, b.Identity))

@@ -180,15 +180,20 @@ have been unchanged. A blob ETA estimates the remaining transfer for a single
 file. `upload_stalled` means the transfer timed out and is retrying.
 
 `myce status JOB_ID` prints one line with the state, the current reason and
-the next action when the queue has one. Read it once and follow the action.
+the next action when the queue has one. Follow the action. Status, wait and run
+use the same committed fleet plan. `plan_age_seconds` is the age of that plan.
+A job awaiting its first plan shows `waiting_for_worker` with “not yet planned”.
+
+The eight job hold kinds are `waiting_for_worker`, `waiting_for_room`,
+`unprepared`, `upstream`, `paused`, `needs_you`, `needs_owner` and
+`no_eligible_host`. Read `hold.detail` and `hold.next` for the specifics.
 `--history` shows the retained evidence as JSON, including attempt history.
 `--json` alone gives the current job record. A missing field is unknown.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
-For a fan-out job held for `disk_headroom`, the parent's hold and its affected
-extension variants show measured free bytes, the disk floor and the space the
-next piece needs.
+When `diagnostic_code` is `disk_headroom`, the hold detail shows measured free
+bytes, the disk floor and the space the job or next fan-out piece needs.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.

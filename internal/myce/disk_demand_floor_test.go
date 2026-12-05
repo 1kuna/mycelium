@@ -75,7 +75,7 @@ func TestSweepReclaimsWhatPlacementRequires(t *testing.T) {
 			if got := offer(); got != nil {
 				t.Fatalf("placement admitted a stage short of the payload floor: %s", got.ID)
 			}
-			held := q.plannedJob(q.s.Jobs[j.ID]).hold
+			held := q.jobStatusHold(q.s.Jobs[j.ID])
 			if held == nil || held.code != "disk_headroom" || !strings.Contains(held.Detail, "floor="+strconv.FormatUint(floor, 10)) {
 				t.Fatalf("stage hold = %+v, want disk_headroom against the payload floor", held)
 			}
