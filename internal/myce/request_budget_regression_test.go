@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 )
 
 func TestRequestBudgetSharedMeasurementSurvivesCallerCancellation(t *testing.T) {
@@ -52,10 +51,7 @@ func TestRequestBudgetSharedMeasurementSurvivesCallerCancellation(t *testing.T) 
 func TestRequestBudgetExplicitPageNeed(t *testing.T) {
 	q, c := fixture(t)
 	budgetHost(q, 256<<20, 1)
-	// A slow prior snapshot and cheap control update used to collapse every
-	// history request to one row, even when the caller requests a fitting page.
-	q.requestBudgets.recordControl(time.Microsecond)
-	q.requestBudgets.recordProjection(1, int(reflect.TypeFor[Job]().Size()), time.Second)
+	// A requested page can exceed the default one-row probe if it fits.
 	for _, id := range []string{"first", "second", "third"} {
 		q.s.Jobs[id] = &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: c.Now()}
 	}

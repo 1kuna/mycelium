@@ -152,7 +152,7 @@ func (f *moveFleet) submitMoving(target int, configure ...func(*Spec)) *Job {
 	s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	s.Needs = ResourceNeeds{CPUCores: 1, MemoryGB: 1}
 	// Declared outputs with a staged input: the result shape of #2685.
-	_, input := retentionUpload(f.t, f.d.Client(), "fixture")
+	_, input := retentionUpload(f.t, f.d.client, "fixture")
 	s.Files = FileManifest{"source.txt": input}
 	s.Outputs = map[string]string{"result.txt": "results"}
 	s.Run.Env = map[string]string{"PYTHONPATH": module, "PYTHONDONTWRITEBYTECODE": "1"}
@@ -256,7 +256,7 @@ func (f *moveFleet) finished(first Job, pid, child int, lostAtMost int, elsewher
 	f.t.Helper()
 	ctx, cancel := context.WithTimeout(f.t.Context(), testWaitTimeout)
 	defer cancel()
-	done, err := f.d.Client().Wait(ctx, first.ID)
+	done, err := f.d.client.Wait(ctx, first.ID)
 	if err != nil {
 		got := f.job(first.ID)
 		f.t.Fatalf("%v; %s attempt %d on %s reason=%q", err, got.State, got.Attempt, got.Machine, got.Reason)
@@ -337,7 +337,7 @@ func TestScenarioWorkerMove(t *testing.T) {
 		trigger func(*moveFleet, Job)
 	}{
 		{causeLeave, func(f *moveFleet, j Job) {
-			if err := f.d.Client().Call(f.ctx, "POST", "/api/workers/"+j.Machine+"/leave", map[string]bool{"now": false}, nil); err != nil {
+			if err := f.d.client.Call(f.ctx, "POST", "/api/workers/"+j.Machine+"/leave", map[string]bool{"now": false}, nil); err != nil {
 				f.t.Fatal(err)
 			}
 		}},
@@ -435,7 +435,7 @@ func TestScenarioWorkerLaunchRefusalReleases(t *testing.T) {
 		t.Fatalf("a refused launch ran or charged the job: losses=%d", refused.Losses)
 	}
 	refuse.Store(false)
-	done, err := f.d.Client().Wait(f.ctx, j.ID)
+	done, err := f.d.client.Wait(f.ctx, j.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +454,7 @@ func TestScenarioWorkerEndLeavesNoOrphans(t *testing.T) {
 	if err := f.d.Queue.Cancel(j.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.d.Client().Wait(f.ctx, j.ID); err != nil {
+	if _, err := f.d.client.Wait(f.ctx, j.ID); err != nil {
 		t.Fatal(err)
 	}
 	await(t, func() bool { return processGone(pid) && processGone(child) })
@@ -485,7 +485,7 @@ func TestScenarioWorkerRestartAdoptsAttempt(t *testing.T) {
 	clock := &skewClock{}
 	laptop := func(restart context.Context) (context.CancelFunc, chan error) {
 		w := Worker{sharedCPUDev: true, devEnvironmentSizing: true, EnvironmentLimit: 1 << 30, Clock: clock,
-			CPUIsolationProbe: func(context.Context) error { return nil }, StateDir: state, Client: f.d.Client(),
+			CPUIsolationProbe: func(context.Context) error { return nil }, StateDir: state, Client: f.d.client,
 			Machine:  Machine{HostMemoryMeasured: true, HostID: "host-laptop", Device: "0", ID: "laptop", GPU: "fake", FreeMemoryGB: 8},
 			Interval: 50 * time.Millisecond, Restart: restart}
 		if workerDevProcessMemory != nil {
@@ -529,7 +529,7 @@ func TestScenarioWorkerRestartAdoptsAttempt(t *testing.T) {
 	defer func() { stop(); <-done }()
 	ctx, cancel := context.WithTimeout(t.Context(), testWaitTimeout)
 	defer cancel()
-	finished, err := f.d.Client().Wait(ctx, j.ID)
+	finished, err := f.d.client.Wait(ctx, j.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

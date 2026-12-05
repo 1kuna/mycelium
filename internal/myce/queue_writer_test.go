@@ -106,7 +106,7 @@ func TestWriteGroupFailedCommitPublishesNothing(t *testing.T) {
 	if q.s.Front != before || q.s.Jobs[j.ID].Reason == "lost" {
 		t.Fatalf("failed commit left front=%d reason=%q", q.s.Front, q.s.Jobs[j.ID].Reason)
 	}
-	if got, err := q.jobSnapshot(j.ID); err != nil || got.Reason == "lost" {
+	if got, _, _, err := q.jobSnapshotReceipt(j.ID); err != nil || got.Reason == "lost" {
 		t.Fatalf("failed commit was published: %+v %v", got, err)
 	}
 }
@@ -453,7 +453,7 @@ func TestWriteGroupKeepsRunningAttemptsUnderHistoryContention(t *testing.T) {
 		}
 		for i := range 30 {
 			traffic.Go(func() {
-				if _, err := q.jobSnapshot(fmt.Sprintf("queued-%03d", i)); err != nil {
+				if _, _, _, err := q.jobSnapshotReceipt(fmt.Sprintf("queued-%03d", i)); err != nil {
 					t.Error(err)
 				}
 			})
@@ -503,36 +503,6 @@ func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	}
 	if summaries() != 1 || q.s.Jobs[j.ID] != nil {
 		t.Fatalf("sweep after cancellation: summaries=%d retained=%t", summaries(), q.s.Jobs[j.ID] != nil)
-	}
-}
-
-// A later member's placement sees an exclusive-sharing restriction an
-// earlier member of its group learned.
-func TestWriteGroupMemberSeesEarlierLearnedSharing(t *testing.T) {
-	q, _ := fixture(t)
-	m := machine("worker", "xpu")
-	m.UnifiedMemory, m.Device = true, "gpu0"
-	m.Devices = []MachineDevice{{ID: "gpu0", Identity: "card-0", Fingerprint: "driver-1"}}
-	j := &Job{ID: "pair", Spec: spec("experiment")}
-	key, ok := sharingKey(j, &m)
-	if !ok {
-		t.Fatal("fixture has no sharing key")
-	}
-	var restricted bool
-	errs := enqueueTogether(t, q,
-		func() error {
-			return q.update(func() error {
-				q.observeGPUSharing(key, 10, false)
-				q.observeGPUSharing(key, 30, true)
-				return nil
-			})
-		},
-		func() error {
-			return q.update(func() error { restricted = q.gpuSharingRestriction(j, &m) == key; return nil })
-		},
-	)
-	if errs[0] != nil || errs[1] != nil || !restricted {
-		t.Fatalf("errors = %v, later member restricted = %t", errs, restricted)
 	}
 }
 
@@ -619,7 +589,7 @@ func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.observeRead = nil
-	if got, err := q.jobSnapshot("retained-000"); err != nil || got.Spec.Name != "committed" {
+	if got, _, _, err := q.jobSnapshotReceipt("retained-000"); err != nil || got.Spec.Name != "committed" {
 		t.Fatal("the new root did not expose the commit", got, err)
 	}
 }

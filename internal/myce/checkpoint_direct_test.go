@@ -148,7 +148,7 @@ func TestCheckpointMigrationAndNewSavesExceedStoreHeadroom(t *testing.T) {
 	if err := dev.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	client := dev.Client()
+	client := dev.client
 	spec := Spec{Name: "large-legacy-checkpoint", Project: "scenarios", Resumable: true,
 		Run: RunSpec{Env: map[string]string{"TEST_GATES": root}, Command: []string{"python3", "-c", `
 import json, os, signal, sys, time
