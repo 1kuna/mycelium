@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -70,9 +71,17 @@ func TestWaitJobsRecoversAcceptedReceiptVisibility(t *testing.T) {
 					if reads == 1 {
 						body = `{"id":"fixture","state":"running","revision":1,"attempt":2}`
 						// The job completes at 8s, after capture but before delivery.
-						clock.Advance(12 * time.Second)
+						clock.Advance(12300 * time.Millisecond)
 					}
 					if r.URL.Path == "/api/wait" {
+						var request WaitRequest
+						want := 8
+						if batch && reads == 1 {
+							want = 20
+						}
+						if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Seconds != want {
+							t.Errorf("batch=%t: hold = %ds, want %ds (%v)", batch, request.Seconds, want, err)
+						}
 						body = `{"jobs":[` + body + `]}`
 					}
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil

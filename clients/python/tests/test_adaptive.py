@@ -1,4 +1,3 @@
-import datetime as dt
 import io
 import json
 import socket
@@ -160,42 +159,86 @@ class BufferedProgressTests(unittest.TestCase):
 
 class LongPollCompletionTests(unittest.TestCase):
     def test_completion_between_long_polls_is_observed_before_owner_timeout(self):
-        for name, resumed, complete, timeout, bound, slow_at, slow_cost in (
-            ("long wait", 0, 350, 600, 371, None, 0),
-            ("resumed", .1, 18.54, 20, 20, None, 0),
-            ("slow early snapshot", .1, 8, 20, 20, .19, 12),
-            ("slow late snapshot", .1, 18.54, 20, 20, 18.45, .85),
+        for name, complete, timeout, stale, next_cost, max_calls in (
+            ("long wait", 350, 600, None, .01, 33),
+            ("resumed", 18.54, 20, None, .01, 18),
+            ("slow early reply", 8, 20, (.19, 12.19), .01, 14),
+            ("slow late reply", 18.54, 20, (18.45, 19.30), .50, 19),
+            ("healthy short wait", 1.42, 2, None, .01, 12),
         ):
             with self.subTest(case=name):
                 clock = Clock()
-                client = Client(token="fixture", poll_interval=.05 if resumed else None)
+                client = Client(token="fixture", poll_interval=.05 if timeout == 20 else None)
                 client._clock = clock
-                transitions = ((0, "queued"), (resumed, "running"), (complete, "succeeded"))
-                captured = []
+                transitions = ((0, "queued"), (.1, "running"), (complete, "succeeded"))
+                calls, captured = [], False
 
-                def observation():
-                    return max((i, state) for i, (at, state) in enumerate(transitions, 1) if at <= clock.now)
+                def observation(at):
+                    return max((i, state) for i, (when, state) in enumerate(transitions, 1) if when <= at)
 
-                def respond(request, **kwargs):
-                    if request.selector == "/api/wait":
-                        body = json.loads(request.data)
-                        revision, state = observation()
-                        if round(clock.now, 2) == slow_at:
-                            self.assertEqual((body["seconds"], state), (0, "running"))
-                            captured.append(state)
-                            clock.now += slow_cost
-                            self.assertEqual(observation()[1], "succeeded")
-                        else:
-                            if revision < len(transitions) and body["after"].get("job") == revision:
-                                clock.now = min(clock.now + body["seconds"], transitions[revision][0])
-                            clock.now += .01
-                            revision, state = observation()
-                        return Reply({"jobs": [{"id": "job", "state": state, "revision": revision}]})
-                    clock.now += .01
-                    return Reply({"id": "job", "state": observation()[1], "attempt": 2 if resumed else 1})
+                def respond(request, *, timeout):
+                    nonlocal captured
+                    start = clock.now
+                    calls.append(start)
+                    if request.selector != "/api/wait":
+                        clock.now += .01
+                        return Reply({"id": "job", "state": observation(clock.now)[1], "attempt": 2})
+                    body = json.loads(request.data)
+                    revision, state = observation(start)
+                    seconds = body["seconds"]
+                    # Delay the stale running reply under either request schedule.
+                    if stale and not captured and (
+                        round(start, 2) == stale[0]
+                        or (body["after"] and start < stale[0] < complete <= start + seconds)
+                    ):
+                        revision, state = observation(stale[0])
+                        captured = True
+                        clock.now = stale[1]
+                    else:
+                        if revision < len(transitions) and body["after"].get("job") == revision:
+                            clock.now = min(start + seconds, transitions[revision][0])
+                        clock.now += next_cost if captured else .01
+                        if timeout is not None and clock.now >= start + timeout:
+                            clock.now = start + timeout
+                            raise TimeoutError("socket timeout")
+                        revision, state = observation(clock.now)
+                    return Reply({"jobs": [{"id": "job", "state": state, "revision": revision}]})
 
                 client._urlopen = respond
                 result = client.wait("job", timeout=timeout)
-                self.assertEqual((result["state"], result["attempt"]), ("succeeded", 2 if resumed else 1))
-                self.assertLess(clock.now, bound)
-                self.assertEqual(captured, ["running"] if slow_at is not None else [])
+                self.assertEqual((result["state"], result["attempt"]), ("succeeded", 2))
+                self.assertEqual(captured, stale is not None)
+                self.assertAlmostEqual(clock.now, (stale[1] + next_cost if stale else complete + .01) + .01)
+                self.assertLessEqual(len(calls), max_calls)
+                self.assertEqual(clock.sleeps, [])
+
+        with self.subTest(case="owner deadline while poll is open"):
+            clock = Clock()
+            client = Client(token="fixture")
+            client._clock = clock
+            opened = threading.Event()
+            release = threading.Event()
+            requests = []
+
+            def respond(request, *, timeout):
+                requests.append((json.loads(request.data)["seconds"], timeout))
+                opened.set()
+                release.wait(5)
+                return Reply({"jobs": [{"id": "job", "state": "running", "revision": 1}]})
+
+            def await_reply(done, seconds):
+                self.assertTrue(opened.wait(5))
+                clock.now += seconds
+                return done.is_set()
+
+            client._urlopen, client._await = respond, await_reply
+            try:
+                with self.assertRaisesRegex(TimeoutError, "status unavailable"):
+                    client.wait("job", timeout=.25)
+                self.assertEqual(clock.now, .25)
+                self.assertEqual(len(requests), 1)
+                hold, transport_timeout = requests[0]
+                self.assertEqual(hold, 1)
+                self.assertGreaterEqual(transport_timeout, hold)
+            finally:
+                release.set()

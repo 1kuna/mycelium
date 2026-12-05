@@ -173,7 +173,7 @@ func jobNotVisible(err error) bool {
 }
 
 func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []func(*Job) error) (*Job, error) {
-	pace := ClientPace{}
+	retryPace := ClientPace{}
 	c = c.WithoutRetries()
 	last := receipt
 	bootstrapComplete := false
@@ -195,37 +195,48 @@ func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []fun
 		if ctx.Err() != nil {
 			return last, waitError(ctx.Err())
 		}
-		if jobDeadline != nil && !clock.Now().Before(*jobDeadline) {
+		started := clock.Now()
+		if jobDeadline != nil && !started.Before(*jobDeadline) {
 			return last, waitError(context.DeadlineExceeded)
 		}
-		requestCtx, cancel := context.WithCancel(ctx)
+		var deadline time.Time
+		requestCtx := ctx
+		cancel := func() {}
 		if jobDeadline != nil {
-			cancel()
-			requestCtx, cancel = context.WithTimeout(ctx, jobDeadline.Sub(clock.Now()))
+			deadline = *jobDeadline
+			requestCtx, cancel = context.WithTimeout(ctx, deadline.Sub(started))
 		}
-		started := clock.Now()
 		var j *Job
 		var err error
-		held := false
-		if bootstrapComplete {
+		poll := bootstrapComplete
+		if !poll {
+			// Preserve the initial diagnostic read, switching to the
+			// shed-exempt wait index if the queue declines the full read.
+			j, err = c.GetJob(requestCtx, id)
+			var api *HTTPError
+			poll = errors.As(err, &api) && api.Status == http.StatusTooManyRequests
+			bootstrapComplete = err == nil || poll
+		}
+		if poll {
+			seconds := waitSeconds(ctx, clock.Now(), deadline)
 			var reply WaitReply
-			seconds := pace.Seconds(clock.Now(), ClientJobEvent(initial, clock.Now()))
 			reply, err = c.WaitBatch(requestCtx, []string{id}, revisions, seconds)
 			if err == nil {
 				state := reply.Jobs[0]
-				held = seconds > 0 && state.Revision > 0
 				revisions[state.ID] = state.Revision
 				j = state.Job()
 				if terminal(j.State) {
 					j, err = c.GetJobForWait(requestCtx, state.ID)
 				}
 			}
-		} else {
-			j, bootstrapComplete, err = c.getJobWaitBootstrap(requestCtx, id)
 		}
+		expired := requestCtx.Err()
 		cancel()
-		if ctx.Err() != nil {
-			return last, waitError(ctx.Err())
+		if expired != nil {
+			return last, waitError(expired)
+		}
+		if jobDeadline != nil && !clock.Now().Before(*jobDeadline) {
+			return last, waitError(context.DeadlineExceeded)
 		}
 		if err != nil {
 			if receipt != nil && initial == nil && jobNotVisible(err) {
@@ -233,19 +244,11 @@ func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []fun
 				// Retry visibility until the owner deadline, without resubmission.
 			} else if !RetryStatusRead(err) {
 				return last, err
-			} else {
-				// Retry spacing is learned below.
 			}
 		} else {
-			changed := last == nil || last.State != j.State || last.Reason != j.Reason
-			pace.Observe(clock.Now().Sub(started), changed)
 			last = j
 			if j.Spec.Deadline != nil {
 				jobDeadline = j.Spec.Deadline
-			}
-			if initial != nil && initial.StartedAt == nil && j.State == "running" {
-				now := clock.Now()
-				initial.StartedAt = &now
 			}
 			if initial == nil {
 				initial = j
@@ -265,23 +268,16 @@ func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []fun
 			if err == nil && terminal(j.State) {
 				return j, nil
 			}
-
 		}
-		if err != nil {
-			pace.Observe(clock.Now().Sub(started), false)
+		if err == nil {
+			continue
 		}
 		now := clock.Now()
-		delay := pace.Delay(now, ClientJobEvent(initial, now), err, c.Jitter)
-		if err == nil && held {
-			// The batch hold paces reads and wakes on changes. Sleeping
-			// between holds would leave completion unobserved as pacing grows.
-			delay = 0
-		}
-		var deadline time.Time
+		retryPace.Observe(now.Sub(started), false)
+		delay := retryPace.Delay(now, time.Time{}, err, c.Jitter)
 		if jobDeadline != nil {
-			deadline = *jobDeadline
+			delay = min(delay, max(0, jobDeadline.Sub(now)))
 		}
-		delay = waitPauseDelay(ctx, now, deadline, delay, err)
 		if err := c.pause(ctx, delay); err != nil {
 			return last, waitError(err)
 		}
