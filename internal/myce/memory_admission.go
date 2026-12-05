@@ -1,6 +1,8 @@
 package myce
 
 import (
+	"mycelium/internal/placement"
+
 	"cmp"
 	"reflect"
 	"slices"
@@ -160,38 +162,23 @@ func (q *Queue) observeReservationPending(r Reservation, pending []string) {
 	}
 }
 
-func (q *Queue) observeMemoryAdmission(j *Job, m *Machine) {
+func (q *Queue) observeMemoryAdmission(id string, reason placement.Reason) {
 	c := q.memoryAdmissionCapture
-	if c == nil || j.State != "queued" || j.MemoryEnvelope == nil || !q.jobAllowsMachine(j, m.ID) {
+	if c == nil || reason.Code != "memory" || reason.Need <= 0 {
 		return
 	}
-	if stored := q.s.Jobs[j.ID]; stored == nil || stored.State != "queued" {
+	j, owner := q.s.Jobs[id], q.s.Machines[reason.Machine]
+	if j == nil || j.State != "queued" || owner == nil {
 		return
 	}
-	why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)
-	if why == "" {
-		why = j.MemoryEnvelope.Refusal
-	}
-	if why == "" {
-		return
-	}
-	// Do not attribute an incompatible OS, device, runtime or recipe to RAM.
-	capacity := q.qualificationCapacity(m)
-	var fit targetFit
-	q.fitsResourcesChecked(j, &capacity, capacity.TotalMemoryGB, &fit)
-	for _, failed := range fit.failed {
-		if failed != "memory envelope" {
-			return
-		}
-	}
+	m := startView(owner, []string{reason.Device}, reason.Device == "")
+	envelope := JobMemoryEnvelope{Machine: m.ID, Device: m.Device, Basis: pooledMemoryCapability,
+		Source: "memory pool estimate", HostGB: reason.Need}
 	ledger := q.hostMemoryLedgers[m.ID]
 	if ledger == nil {
 		return
 	} // No ledger is unknown, never reconstructed from nominal receipts.
-	if m.FreeHostMemoryGB != ledger.FreeGB || m.HostMemoryInUseGB != ledger.ReservedGB {
-		return // Qualification and hypothetical release projections are not live comparisons.
-	}
-	s := MemoryAdmissionSnapshot{CapturedAt: q.clock.Now(), WaitingSince: j.WaitingSince, Attempt: j.Attempt, Machine: m.ID, Session: m.Session, Host: hostID(m), Device: m.Device, Target: machineTarget(m), Envelope: *j.MemoryEnvelope, Reason: why, Ledger: ledger}
+	s := MemoryAdmissionSnapshot{CapturedAt: q.clock.Now(), WaitingSince: j.WaitingSince, Attempt: j.Attempt, Machine: m.ID, Session: m.Session, Host: hostID(m), Device: m.Device, Target: machineTarget(m), Envelope: envelope, Reason: reason.Detail, Ledger: ledger}
 	// Keep one deterministic representative: the least RAM shortfall, then
 	// target identity. It records a comparison, never a placement promise.
 	if old, ok := c.decisions[j.ID]; ok && old.generation == q.memoryLedgerGeneration {
