@@ -229,7 +229,10 @@ func (q *Queue) nativeQualificationRefusal(candidate *Job, m *Machine) string {
 		return "the variant does not support the job's resumability requirement"
 	}
 	probe := nativeQualificationProbe(candidate)
-	check := q.memoryCandidate(&probe, m)
+	check := memoryIntent(&probe)
+	if _, wait := q.qualificationPlacement(check, m); wait.Kind != "" {
+		return "native qualification blocked: " + wait.Detail
+	}
 	var fit targetFit
 	q.fitsResourcesChecked(check, m, m.TotalMemoryGB, &fit)
 	failure := hostFitFailure(m, check.Spec.Needs.MemoryGB, check.Spec.Needs.HostMemoryGB)
@@ -348,10 +351,6 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 	// Resolve envelopes with the planner's code, but without temporary
 	// occupancy or release holds. Retain learned job needs without the
 	// outside-owner forecast, which constrains current admission room.
-	evidence := *q.currentMemoryEvidence()
-	evidence.owners = nil
-	capacity := Queue{clock: q.clock, s: q.s, memoryEvidence: &evidence, memoryPlanning: newMemoryPlanningCache()}
-	capacity.s.Jobs, capacity.s.HostReleases = nil, nil
 	for _, m := range q.s.Machines {
 		if !q.jobAllowsMachine(j, m.ID) {
 			fit := targetFit{excluded: true, key: targetKey(m)}
@@ -380,9 +379,6 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 					copy.groupMembers[i] = &card
 				}
 			}
-			// Observation identity must see the same available target copy,
-			// including when the live owner is temporarily unavailable.
-			capacity.s.Machines = map[string]*Machine{copy.ID: &copy}
 			candidates, refusal := extensionJobsWithRefusal(j, &copy, true)
 			if len(candidates) == 0 {
 				fit := targetFit{key: targetKey(&copy)}
@@ -392,20 +388,19 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 				}
 			}
 			for _, candidate := range candidates {
+				fit := targetFit{key: targetKey(&copy)}
 				if sizeMemory {
-					candidate = capacity.memoryCandidate(candidate, &copy)
+					start, wait := q.qualificationPlacement(candidate, &copy)
+					fit.check(wait.Kind == "", "memory_capacity")
+					candidate = memoryIntent(candidate)
+					if wait.Kind == "" {
+						candidate.Spec.Needs.HostMemoryGB = start.RAM
+						candidate.Spec.Needs.MemoryGB = start.Card * float64(len(start.Devices))
+					}
 				} else {
 					candidate = memoryIntent(candidate)
-					if e := qualifiedExtension(candidate, &copy); e != nil {
-						if v := e.variant(machineTarget(&copy)); v != nil {
-							candidate.Spec.Needs.HostMemoryGB = max(candidate.Spec.Needs.HostMemoryGB, v.Execution.Main.MemoryGB)
-							for _, side := range v.Execution.Sidecars {
-								candidate.Spec.Needs.HostMemoryGB = max(candidate.Spec.Needs.HostMemoryGB, side.MemoryGB)
-							}
-						}
-					}
+					candidate.Spec.Needs.HostMemoryGB = max(candidate.Spec.Needs.HostMemoryGB, memoryMemberFloor(candidate, &copy))
 				}
-				fit := targetFit{key: targetKey(&copy)}
 				fit.check(q.variantParityReason(candidate, &copy) == "", "production parity")
 				q.fitsResourcesChecked(candidate, &copy, copy.TotalMemoryGB, &fit)
 				hostFailure := hostFitFailure(&copy, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB)

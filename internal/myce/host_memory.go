@@ -4,8 +4,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"mycelium/internal/planner"
 )
 
 func hostID(m *Machine) string {
@@ -115,116 +113,6 @@ func (q *Queue) refreshHostMemory() {
 // Plan releases first. Never credit stopping/draining work as free until its
 // acknowledgement arrives. GPU releases are local; RAM releases may be on any
 // card on the same physical host.
-func (q *Queue) hostReleases(m *Machine, gpu, host float64, priority string, identity ...Spec) ([]*Job, bool) {
-	demand := priorityDemand(priority, identity)
-	return q.hostReleasesWithVictims(m, gpu, host, demand, nil, false, nil, func(j *Job) bool { return q.batchPreemptible(j, demand) })
-}
-
-// hostReleasesWithVictims plans the releases that make room for a demand on
-// m's host: RAM through hostRoomAfter, cores through cpuAfterReleases. The
-// caller's already planned releases are credited the same way, once.
-func (q *Queue) hostReleasesWithVictims(m *Machine, gpu, host float64, demand Spec, releasedJobs map[*Job]bool, releasePreparation bool, pooledReclaim *placementPlan, canStop func(*Job) bool) ([]*Job, bool) {
-	// Preserve the worker's admission facts. The planner may project release
-	// capacity but can't authorize an offer until the exact release arrives.
-	if host == 0 && (strings.HasPrefix(m.MemoryEnforcement, "memory ceilings enforced") || m.HostMemoryBudgetGB > 0 || m.EffectiveHostMemoryBudgetGB > 0) {
-		return nil, false
-	}
-	if host > 0 && (!m.HostMemoryMeasured || m.HostMemoryError != "") {
-		return nil, false
-	}
-	cores := demand.Needs.cores()
-	if !m.cpuLedger && !cpuAllocationFits(m, cores) ||
-		m.cpuLedger && (m.CapabilityProfile == nil || m.CapabilityProfile.LogicalCPUs <= 0 || m.CPUCapacityReason != "" || cores > m.EffectiveCPUCores) {
-		return nil, false
-	}
-	room := m.FreeHostMemoryGB - m.hostReservationDebtGB
-	h := planner.HostRelease{FreeGB: room, RAMCapacityGB: m.HostAvailableMemoryGB, CoreCapacity: m.EffectiveCPUCores,
-		AlreadyReleasing: len(releasedJobs) > 0}
-	if m.cpuLedger {
-		h.CoreDeficit = max(0, m.CPUInUseCores+cores-m.EffectiveCPUCores)
-	}
-	if m.EffectiveHostMemoryBudgetGB > 0 {
-		h.RAMCapacityGB = min(h.RAMCapacityGB, m.EffectiveHostMemoryBudgetGB)
-	}
-	if host > 0 {
-		h.NeedGB = hostNeed(m, gpu, host)
-	}
-	for j := range releasedJobs {
-		h.FreeGB += q.jobRelease(m, j)
-	}
-	if (host == 0 || h.FreeGB >= h.NeedGB) && h.CoreDeficit == 0 {
-		return nil, true
-	}
-	h.PoolReclaim = pooledReclaim != nil && h.FreeGB < h.NeedGB
-
-	// A legacy preparation inherits one core once its last co-located
-	// execution leaves. Independently charged preparations keep their cores.
-	h.BuildHandBack = make(map[string]int)
-	for _, p := range q.s.PreparationPlans {
-		if owner := q.s.Machines[p.Machine]; p.Started && p.CPUCores == 0 && !(releasePreparation && p.Machine == m.ID) && owner != nil && hostID(owner) == hostID(m) {
-			h.BuildHandBack[p.Machine] = 0
-		}
-	}
-	jobs := make(map[string]*Job)
-	for _, j := range q.liveJobs() {
-		owner := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
-		if releasedJobs[j] || j.ReleaseConfirmed || owner == nil || hostID(owner) != hostID(m) || j.State != "running" && j.State != "stopping" {
-			continue
-		}
-		if count, tracked := h.BuildHandBack[j.Machine]; tracked {
-			h.BuildHandBack[j.Machine] = count + 1
-		}
-		if owner.Gone || !canStop(j) {
-			continue
-		}
-		v := planner.HostReleaseCandidate{ID: "job/" + j.ID, Machine: j.Machine, Tier: planner.Tier(-q.priorityMatch(j.Spec).Index),
-			RAM: q.jobRelease(m, j), Cores: jobCPUCharge(j, m), Stopping: j.State == "stopping", Resumable: j.Spec.Resumable}
-		if h.PoolReclaim {
-			v.Overage = q.poolReleaseOverage(j)
-			if j.StartedAt != nil {
-				v.Started = *j.StartedAt
-			}
-		}
-		h.Candidates = append(h.Candidates, v)
-		jobs[v.ID] = j
-	}
-	if h.PoolReclaim {
-		if ledger := q.hostMemoryLedgers[m.ID]; ledger != nil && ledger.AvailableKnown {
-			reclaimable := h.FreeGB - room
-			for _, v := range h.Candidates {
-				reclaimable += v.RAM
-			}
-			remaining := max(0, ledger.ReservedGB-reclaimable)
-			h.PoolAllowsRelease = q.sharedHostRoom(m, q.poolAllowance(m)-remaining, remaining) >= h.NeedGB
-		}
-	}
-	result := planner.Place(planner.Snapshot{HostRelease: &h}, q.clock).HostRelease
-	if result == nil {
-		return nil, false
-	}
-	if h.PoolReclaim {
-		pooledReclaim.poolReclaim, pooledReclaim.poolRecheck = true, result.Recheck
-	}
-	var chosenJobs []*Job
-	for _, id := range result.Stops {
-		chosenJobs = append(chosenJobs, jobs[id])
-	}
-	return chosenJobs, true
-}
-
-func (q *Queue) reclaimableGPUMemory(m *Machine, priority string, identity ...Spec) float64 {
-	demand := priorityDemand(priority, identity)
-	room := m.FreeMemoryGB
-	for _, j := range q.liveJobs() {
-		if batchOnTarget(j, m) && q.batchPreemptible(j, demand) {
-			room += deviceShareGB(j)
-		}
-	}
-	return room
-}
-
-// Dispatch and the worker launch recheck compare measured headroom with the
-// same declared need/slack. The queue separately accounts for reservations.
 func hostMemoryAvailableFits(m *Machine, gpu, host, available float64) bool {
 	return validMemoryValue(available) && available >= hostNeed(m, gpu, host)
 }
@@ -495,12 +383,4 @@ func (q *Queue) hostJobChargeGrowth(j *Job) (charge, growth float64) {
 	m := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
 	sample, now := q.hostMemorySamples[j.Machine][jobKey(*j)], q.clock.Now()
 	return attemptRAMCommitment(j, m, sample, now, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
-}
-func (q *Queue) poolReleaseOverage(j *Job) float64 {
-	sample := q.hostMemorySamples[j.Machine][jobKey(*j)]
-	m := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
-	if m == nil || !sample.freshAt(q.clock.Now()) {
-		return 0
-	}
-	return max(0, pooledFootprint(sample, unifiedCUDA(m))-hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
 }
