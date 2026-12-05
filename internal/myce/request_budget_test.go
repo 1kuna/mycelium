@@ -269,12 +269,11 @@ func TestRequestBudgetBatchAndNegotiatedDeadline(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Jobs) != len(ids) {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	q.requestBudgets.recordControl(100 * time.Millisecond)
 	r = httptest.NewRequest("POST", "/api/wait", nil)
 	r.Header.Set("X-Myce-Request-Budgets", requestBudgetProtocol)
 	r.Header.Set("X-Myce-Transport-Deadline", clock.Now().Add(3*time.Second).Format(time.RFC3339Nano))
 	d, err := q.requestBudgets.waitDuration(r, 100, clock.Now())
-	if err != nil || d != 2900*time.Millisecond {
+	if err != nil || d != 3*time.Second {
 		t.Fatal(d, err)
 	}
 	clock.Advance(4 * time.Second)

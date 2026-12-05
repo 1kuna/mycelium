@@ -2233,8 +2233,6 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	if !compact && (q.observationSelection == nil || len(q.observationSelection.ids) != 0) {
 		placements = q.queueProjection()
 	}
-	projectionSample := startStatusProjection(budgets)
-	finishJobWork := projectionSample.measure()
 	for _, stored := range q.s.Jobs {
 		if q.observationSelection != nil && !q.observationSelection.ids[stored.ID] {
 			continue
@@ -2253,19 +2251,16 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 			out.Jobs = append(out.Jobs, q.projectJob(stored, placements[stored.ID], forStatus))
 		}
 	}
-	finishJobWork()
 	for _, m := range q.s.Machines {
 		copy := q.projectStatusMachine(m, !detailMachines)
 		out.Machines = append(out.Machines, &copy)
 	}
-	finishJobWork = projectionSample.measure()
 	for _, j := range out.Jobs {
 		if !compact {
 			q.projectJobDiagnostics(j, placements[j.ID].hold, forStatus, false)
 		}
 	}
-	finishJobWork()
-	projectionSample.finish(out.Jobs)
+	sampleStatusProjection(out.Jobs, budgets)
 	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
 	sort.Slice(out.Machines, func(i, k int) bool { return out.Machines[i].ID < out.Machines[k].ID })
 	return out

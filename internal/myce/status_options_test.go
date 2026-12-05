@@ -10,9 +10,6 @@ import (
 const defaultStatusJobs = 100 // synthetic page capacity, not a runtime default
 
 func setStatusTestCapacity(q *Queue) {
-	q.requestBudgets.lanes = 1
-	q.requestBudgets.rowTime = 1
-	q.requestBudgets.controlTime = defaultStatusJobs
 	q.requestBudgets.memory = func(context.Context) (int64, error) {
 		return 256 << 20, nil
 	}

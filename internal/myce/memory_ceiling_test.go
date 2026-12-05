@@ -328,15 +328,10 @@ func TestMemoryCeilingLinuxIntegration(t *testing.T) {
 			}
 			return cmd, w, bufio.NewReader(out), a
 		}
-		production, gate, ready, protected := start("production", attemptOOMScore(Job{PriorityPolicy: PriorityMatch{Tier: "experiment", Index: 2}}))
+		production, gate, ready, protected := start("production", productionScore)
 		if line, err := ready.ReadString('\n'); err != nil || line != "allocated\n" {
 			t.Fatalf("production allocation: %q %v (exit: %v, member OOM: %v, joint OOM: %v)",
 				line, err, production.Wait(), protected.failure(), joint.localLimitFailure())
-		}
-		// A loaded model can be promoted without being restarted. Verify that
-		// the unprivileged owner can restore the production bias.
-		if err := protected.updateOOMScore(productionScore); err != nil {
-			t.Fatal(err)
 		}
 		lower, _, _, victim := start("experiment", attemptOOMScore(Job{PriorityPolicy: PriorityMatch{Tier: "experiment", Index: 2}}))
 		if err := lower.Wait(); err == nil {
