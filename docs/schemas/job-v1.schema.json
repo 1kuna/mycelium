@@ -1024,6 +1024,76 @@
       ],
       "type": "object"
     },
+    "CacheReclaimCount": {
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "entries": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entries",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "CacheReclaimEntry": {
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "error": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "reason",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "CacheReclaimEvidence": {
+      "properties": {
+        "considered_bytes": {
+          "type": "integer"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/CacheReclaimEntry"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "reclaimed_bytes": {
+          "type": "integer"
+        },
+        "skipped": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CacheReclaimCount"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "considered_bytes",
+        "reclaimed_bytes"
+      ],
+      "type": "object"
+    },
     "Cancellation": {
       "properties": {
         "acknowledged_at": {
@@ -6779,6 +6849,9 @@
         },
         "bytes_copied": {
           "type": "integer"
+        },
+        "cache_reclaim": {
+          "$ref": "#/$defs/CacheReclaimEvidence"
         },
         "capacity": {
           "type": "string"
