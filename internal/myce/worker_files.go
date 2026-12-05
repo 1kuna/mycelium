@@ -115,11 +115,16 @@ func filePublicationOutcome(err error) fileTransferOutcome {
 	}
 	var response *HTTPError
 	if errors.As(err, &response) {
-		switch {
-		case response.Code == "checkpoint_mirror_pending", response.Status == http.StatusLocked:
+		switch classifyFileStoreCode(response.Code) {
+		case fileStoreResume, fileStorePending:
 			return fileTransferOutcome{State: fileTransferPending}
-		case fileStoreRefusalCode(response.Code), response.Code == "checkpoint_mirror_unavailable",
-			response.Status == http.StatusInsufficientStorage, response.Status >= 400 && response.Status < 500 && !retryTransient(err):
+		case fileStoreRefused:
+			return refusedFileTransfer(response)
+		}
+		switch {
+		case response.Status == http.StatusLocked, retryTransient(err):
+			return fileTransferOutcome{State: fileTransferPending}
+		case response.Status == http.StatusInsufficientStorage, response.Status >= 400 && response.Status < 500:
 			return refusedFileTransfer(response)
 		}
 		return fileTransferOutcome{State: fileTransferFailed, HTTPStatus: response.Status, Code: response.Code}

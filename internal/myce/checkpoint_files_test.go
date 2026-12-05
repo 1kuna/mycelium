@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -122,14 +123,23 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 	}
 }
 
+type shortUploadBody struct{ io.Reader }
+
+func (b shortUploadBody) Read(p []byte) (int, error) {
+	n, _ := io.ReadFull(b.Reader, p)
+	return n, io.ErrUnexpectedEOF
+}
+
 func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		limit int64
-		code  string
-		info  []byte
+		name      string
+		limit     int64
+		code      string
+		info      []byte
+		interrupt bool
 	}{
 		{name: "waiting for durable delivery", limit: 128 << 20},
+		{name: "interrupted upload resumes without an alert", limit: 128 << 20, interrupt: true},
 		{name: "file store refused the upload", limit: 1, code: "file_store_capacity"},
 		{name: "upload store unavailable", limit: 128 << 20, code: "file_upload_unavailable", info: []byte("{")},
 	} {
@@ -150,10 +160,30 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 			}
 			retry, releaseRetry := context.WithCancel(t.Context())
 			var posts atomic.Int32
+			const prefix = 16
+			var patches, interruptedStatus atomic.Int32
+			var resumed atomic.Bool
 			api := (API{Queue: q, Token: "test"}).Handler()
 			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 				if tc.code == "file_store_capacity" && r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/" && posts.Add(1) == 2 {
 					<-retry.Done()
+				}
+				if tc.interrupt && r.Method == http.MethodPatch {
+					switch patches.Add(1) {
+					case 1:
+						r.Body = io.NopCloser(shortUploadBody{io.LimitReader(r.Body, prefix)})
+						reply := httptest.NewRecorder()
+						api.ServeHTTP(reply, r)
+						if reply.Header().Get("X-Myce-Error-Code") == "file_upload_interrupted" {
+							interruptedStatus.Store(int32(reply.Code))
+						}
+						maps.Copy(rw.Header(), reply.Header())
+						rw.WriteHeader(reply.Code)
+						_, _ = rw.Write(reply.Body.Bytes())
+						return
+					case 2:
+						resumed.Store(r.Header.Get("Upload-Offset") == strconv.Itoa(prefix))
+					}
 				}
 				api.ServeHTTP(rw, r)
 			}))
@@ -195,10 +225,13 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 			}
 			switch err := observe(); tc.code {
 			case "":
+				incident(0, false)
 				if !errors.Is(err, errCheckpointMirrorPending) {
 					t.Fatalf("expected a pending checkpoint publication, got %v", err)
 				}
-				incident(0, false)
+				if tc.interrupt && (interruptedStatus.Load() != http.StatusRequestTimeout || !resumed.Load()) {
+					t.Fatalf("expected real upload handler to return 408 and resume at offset %d, status=%d resumed=%t", prefix, interruptedStatus.Load(), resumed.Load())
+				}
 			case "file_upload_unavailable":
 				expectRefusal(err, http.StatusServiceUnavailable)
 				incident(1, true)
@@ -280,6 +313,8 @@ func TestFilePublicationOutcomes(t *testing.T) {
 		{name: "canceled reconciliation", err: &clientRetryStopped{last: missing, stop: context.Canceled}, state: fileTransferPending},
 		{name: "expired reconciliation", err: &clientRetryStopped{last: missing, stop: context.DeadlineExceeded}, state: fileTransferPending},
 		{name: "upload lock contention", err: &HTTPError{Status: http.StatusLocked}, state: fileTransferPending},
+		{name: "upload interrupted", err: &HTTPError{Status: http.StatusRequestTimeout, Code: "file_upload_interrupted"}, state: fileTransferPending},
+		{name: "upload offset mismatch", err: &HTTPError{Status: http.StatusConflict, Code: "file_upload_offset_mismatch"}, state: fileTransferPending},
 		{name: "upload state conflict", err: &HTTPError{Status: http.StatusConflict, Code: "file_upload_conflict"}, state: fileTransferRefused},
 		{name: "local write failed", err: &os.PathError{Op: "write", Err: os.ErrPermission}, state: fileTransferFailed},
 		{name: "local copy reservation refused", err: &stagingCapacityError{capacity: "disk_free_floor"}, state: fileTransferRefused},

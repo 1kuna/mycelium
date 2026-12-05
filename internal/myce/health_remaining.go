@@ -53,7 +53,7 @@ func (q *Queue) detectRemainingHealth() {
 		for reason, bad := range reasons {
 			observe("reports/"+m.ID+"/"+reason, !intentional && bad, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: reason})
 		}
-		observe("cache/"+m.ID, !intentional && m.FileTransfer.fault(), HealthAlert{Kind: "staging_cache_refused", Host: hostID(m), Reason: "worker_transfer_refused"})
+		observe("cache/"+m.ID, !intentional && m.FileTransfer.State == fileTransferRefused, HealthAlert{Kind: "staging_cache_refused", Host: hostID(m), Reason: "worker_transfer_refused"})
 	}
 	for _, j := range q.liveJobs() {
 		if terminal(j.State) || cancelled(j) {

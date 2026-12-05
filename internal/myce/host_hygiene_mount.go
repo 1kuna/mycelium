@@ -187,23 +187,23 @@ type hostMountResult struct {
 	dataProof  bool
 }
 type hostMountProbe struct {
-	period         time.Duration
-	root, path     string
-	clock          Clock
-	accessProgress atomic.Pointer[time.Time]
-	probe          func(string, func(), func(bool)) mountAccessResult
-	pending        chan hostMountResult
-	started        time.Time
-	stalled        bool // The outstanding operation exceeded its no-progress allowance.
-	last           HostMountHealth
-	failure        *CheckpointStorageEvidence
-	consecutive    int
-	reason         mountProbeOutcome
-	nextProbe      time.Time
-	timing         probeTiming
-	retryDelay     time.Duration
-	storage        *hostHealthMonitor
-	dataProbe      func(string, uint64, func()) error
+	period            time.Duration
+	root, path        string
+	clock             Clock
+	accessProgress    atomic.Pointer[time.Time]
+	probe             func(string, func(), func(bool)) mountAccessResult
+	pending           chan hostMountResult
+	started           time.Time
+	stalled           bool // The outstanding operation exceeded its no-progress allowance.
+	last              HostMountHealth
+	failure           *CheckpointStorageEvidence
+	recoveryRemaining int
+	recoveryReason    mountProbeOutcome
+	nextProbe         time.Time
+	timing            probeTiming
+	retryDelay        time.Duration
+	storage           *hostHealthMonitor
+	dataProbe         func(string, uint64, func()) error
 }
 
 func workerHealthMounts(w Worker) map[string]string {
@@ -274,8 +274,8 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 				return p.confirm(result, true)
 			}
 		}
-		if p.reason == "" && result.LatencySeconds == 0 {
-			p.reason = mountProbePending
+		if result.Reason == "" && result.LatencySeconds == 0 {
+			result.Reason = mountProbePending
 		}
 		return p.confirm(result, false)
 	}
@@ -381,7 +381,7 @@ func (p *hostMountProbe) schedule(now time.Time, r hostMountResult, limit time.D
 }
 
 func (p *hostMountProbe) withheld() bool {
-	if mountHealthWithholds(p.reason) {
+	if p.recoveryRemaining > 0 || p.last.Reason == mountAutomountPending {
 		return true
 	}
 	state := p.backingFault()
@@ -393,17 +393,19 @@ func mountHealthWithholds(outcome mountProbeOutcome) bool {
 }
 
 func (p *hostMountProbe) confirm(result HostMountHealth, fresh bool) HostMountHealth {
-	if fresh {
-		if result.Reason != "" {
-			p.reason, p.consecutive = result.Reason, 0
+	// A trigger awaits its first access check. It supplies no recovery evidence
+	// and leaves any outstanding failure and its confirmations in place.
+	if fresh && result.Reason != mountAutomountPending {
+		if result.Reason == "" {
+			p.recoveryRemaining = max(0, p.recoveryRemaining-1)
 		} else {
-			p.consecutive++
-			if p.reason == mountProbePending || p.reason == mountAutomountPending || p.consecutive >= hostHealthConfirmation {
-				p.reason, p.consecutive = "", 0
-			}
+			p.recoveryReason, p.recoveryRemaining = result.Reason, hostHealthConfirmation
 		}
 	}
-	result.Reason, result.Adverse = p.reason, p.reason != ""
+	if p.recoveryRemaining > 0 {
+		result.Reason = p.recoveryReason
+	}
+	result.Adverse = result.Reason != ""
 	return result
 }
 

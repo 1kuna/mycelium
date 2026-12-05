@@ -120,3 +120,44 @@ func TestAutomountTriggerDoesNotFireDegradationAlert(t *testing.T) {
 		t.Fatalf("a successful trigger awaiting access confirmation fired %d unavailable alerts", n)
 	}
 }
+
+func TestMountStallRecoverySurvivesAutomountTrigger(t *testing.T) {
+	q, clock := fixture(t)
+	now := clock.Now()
+	p := hostMountProbe{root: "checkpoint", period: checkpointMetadataInterval, started: now, pending: make(chan hostMountResult, 1)}
+	p.accessProgress.Store(&now)
+	m := machine("worker", "fake")
+	observe := func() HostMountHealth {
+		t.Helper()
+		now := clock.Now()
+		result := p.sample(now, nil)
+		m.HostHealth = &HostHealth{History: []HostHealthSample{{At: now, Mounts: []HostMountHealth{result}}}}
+		m.UnavailableRoots = nil
+		applyHostMountHealth(Worker{}, &m)
+		check(t, q, m, nil)
+		return result
+	}
+	clock.Advance(checkpointAvailabilityStallBudget)
+	if got := observe(); got.Reason != mountProbeStalled {
+		t.Fatalf("expected a stalled probe, got %+v", got)
+	}
+	p.accessProgress.Store(nil)
+	p.pending <- hostMountResult{latency: checkpointAvailabilityStallBudget, mountAccessResult: mountAccessResult{outcome: mountAutomountPending}}
+	if got := observe(); len(m.UnavailableRoots) != 1 {
+		t.Fatalf("a trigger released the stall's hold: %+v", got)
+	}
+	for success := 1; success <= 3; success++ {
+		now := clock.Now()
+		p.started, p.pending = now, make(chan hostMountResult, 1)
+		p.pending <- hostMountResult{latency: time.Millisecond}
+		if got := observe(); (len(m.UnavailableRoots) != 0) != (success < 3) {
+			t.Fatalf("withholding after access %d is wrong: %+v", success, got)
+		}
+		clock.Advance(time.Second)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n := firings(q, "host_mount_degraded"); n != 1 {
+		t.Fatalf("expected only the stall to fire a degradation alert, got %d", n)
+	}
+}

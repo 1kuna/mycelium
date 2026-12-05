@@ -493,10 +493,12 @@ func retryTransient(err error) bool {
 	}
 	var api *HTTPError
 	if errors.As(err, &api) {
-		// Typed storage, integrity and configuration refusals need owner repair.
+		if kind := classifyFileStoreCode(api.Code); kind != 0 {
+			return kind == fileStoreResume
+		}
 		switch api.Code {
 		case "", "request_failed", "queue_stopping", "client_rate_limited", "observation_shed_control_pressure",
-			"shared_queue_control_retry", "shared_file_store_unready":
+			"shared_queue_control_retry":
 		default:
 			return false
 		}

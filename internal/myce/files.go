@@ -333,10 +333,32 @@ func (q *Queue) PreflightFileStore(r *http.Request, files FileManifest) error {
 	return q.admitFileWrite(r, need)
 }
 
-func fileStoreRefusalCode(code string) bool {
-	return code == "file_store_capacity" || code == "file_store_unavailable" || code == "file_input_claim_required" ||
-		code == "input_blob_missing" || code == "input_blob_corrupt" || code == "input_blob_unavailable" ||
-		code == "file_blob_unavailable" || code == "file_upload_unavailable" || code == "file_upload_conflict"
+type fileStoreResponseKind uint8
+
+const (
+	fileStoreResume fileStoreResponseKind = iota + 1
+	fileStorePending
+	fileStoreRefused
+)
+
+// A resumable exchange can recover by checking the blob and accepted offset.
+// A store decision ends the exchange and may require intervention.
+func classifyFileStoreCode(code string) fileStoreResponseKind {
+	switch code {
+	case "file_upload_interrupted", "file_upload_locked", "file_upload_not_found", "file_upload_offset_mismatch",
+		"shared_file_store_unready":
+		return fileStoreResume
+	case "checkpoint_mirror_pending":
+		return fileStorePending
+	case "file_store_capacity", "file_store_unavailable", "file_input_claim_required",
+		"input_blob_missing", "input_blob_corrupt", "input_blob_unavailable", "file_blob_unavailable",
+		"file_upload_unavailable", "file_upload_conflict", "file_upload_integrity", "file_upload_invalid",
+		"file_upload_method_unsupported", "file_upload_version_unsupported", "file_upload_size_exceeded",
+		"checkpoint_mirror_unavailable", "result_expired":
+		return fileStoreRefused
+	default:
+		return 0
+	}
 }
 
 const attemptOutputUploadPurpose = "attempt-output"
@@ -737,7 +759,7 @@ func fileTransferError(res *http.Response, message string, now time.Time) error 
 		Error string `json:"error"`
 	}
 	if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&body) == nil {
-		if fileStoreRefusalCode(body.Code) {
+		if classifyFileStoreCode(body.Code) == fileStoreRefused {
 			return &HTTPError{Status: res.StatusCode, Code: body.Code, Message: body.Error, RetryAfter: delay}
 		}
 		if publicErrorCode(body.Code) || body.Code == "request_failed" {
