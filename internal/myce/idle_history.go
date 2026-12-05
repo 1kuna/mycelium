@@ -122,7 +122,10 @@ type idleHistory struct {
 	allow    uint64
 	measured bool
 
-	db          *sql.DB // Evidence only. Never shares the control writer.
+	db          *sql.DB // Replacement takes both readMu and flushMu.
+	readMu      sync.RWMutex
+	rebuildDone <-chan struct{}
+	rebuild     *[]idleRebuildDelta // Set only while copying, under flushMu.
 	path        string
 	incremental bool
 	flushMu     sync.Mutex

@@ -380,7 +380,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	q.publishReadRuntime()
 	q.commitRecords()
 	q.publishFleetQueueInstructionGate()
-	if !observationOnly && q.idleHistory.db != nil {
+	if !observationOnly && q.idleHistory.path != "" {
 		q.idleRevision++
 		idle = idleCapture{index: q.publishedReads.Load(), revision: q.idleRevision}
 	}
