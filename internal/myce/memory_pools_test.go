@@ -196,10 +196,10 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 	if hold, _, _ := q.ramOwnersDeduction(&pooled, 24, 0); hold != 9 {
 		t.Fatalf("reopened RAM owner hold = %g GiB, want 9", hold)
 	}
-	if q.gpuSharingRestriction(sharingJob, &sharingTarget) != sharing {
+	loaded := q.currentMemoryEvidence()
+	if !loaded.gpuSharing[sharing].Exclusive {
 		t.Fatal("reopen lost the exclusive GPU sharing restriction")
 	}
-	loaded := q.currentMemoryEvidence()
 	if exact := loaded.exact[history]; !slices.Equal(exact.Peaks, []float64{6}) || exact.Lower != 0 {
 		t.Fatalf("reopen changed exact memory evidence: %+v", exact)
 	}
