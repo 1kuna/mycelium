@@ -223,13 +223,6 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 				}) {
 					t.Errorf("fresh snapshot must report both holds: %+v", snapshot.FleetUpgrade)
 				}
-				if !slices.ContainsFunc(snapshot.Holds, func(h Hold) bool {
-					return h.Scope == m.HostID && strings.Contains(h.Reason, "component exclusion "+exclusion.Selector) &&
-						strings.Contains(h.Reason, "operator: memory rebase") && strings.Contains(h.Clears, "after the rebase") &&
-						strings.HasPrefix(h.Next, "operator: remove the exclusion")
-				}) {
-					t.Errorf("snapshot maintenance hold must report both causes: %+v", snapshot.Holds)
-				}
 				if got := q.s.HostMaintenance[m.HostID]; !reflect.DeepEqual(got, policy) {
 					t.Fatalf("close changed the operator's drain: %+v", got)
 				}

@@ -27,8 +27,12 @@ After a completion event, fetch and check accepted outputs.
 
 ## Holds
 
-For a queued job, read its current wait reason. Host memory shows
-the latest observed room. Follow `hold.next`.
+Status, wait and run use the same committed fleet plan. Follow the waiting
+job's `hold.next`.
+If the read deadline expires during a refresh, queued jobs say the placement
+plan is being refreshed.
+`plan_age_seconds` measures time since the queue made that plan. A newly committed job that the plan has yet to include shows
+`waiting_for_worker` with “not yet planned”.
 When a failed job carries a `finding`, its `action` gives the next step.
 `hold.detail` can include the measured requirement, a policy fence or a retry
 time. Use `myce spec check --resolve FILE` to check compatibility before changing a submission.

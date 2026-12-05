@@ -216,9 +216,3 @@ func (q *Queue) recordPlacementDecision(j *Job, m *Machine, relaxed []string) {
 	}
 	j.Placement = &PlacementDecision{Origin: "scheduler", Attempt: j.Attempt, AssignedAt: q.clock.Now(), Host: hostID(m), Devices: devices, HostChoice: hostChoice, DeviceChoice: deviceChoice, Reason: reason, LimitedBy: limited}
 }
-
-func placementStatus(j *Job) {
-	if j.PlacementIntent == nil {
-		j.PlacementIntent = &PlacementIntent{Origin: "unknown", Scope: "unknown", HostConstraint: "unknown", DeviceConstraint: "unknown", Environment: PlacementCoverage{Origin: "unknown", State: "unknown"}, Qualification: "unknown", Parity: "unknown"}
-	}
-}

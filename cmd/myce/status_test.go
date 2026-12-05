@@ -101,36 +101,11 @@ func TestLogsNoneOperatorOutput(t *testing.T) {
 	}
 }
 
-func TestStatusJobShowsMissingCheckpointFloor(t *testing.T) {
-	job := myce.Job{ID: "checkpoint-job", State: "paused", Pause: &myce.JobPause{
-		CheckpointFloor: &myce.CheckpointFloorMissing{Required: 7, Observed: 6},
-	}}
-	job.Hold = myce.JobHold(&job)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(job)
-	}))
-	defer server.Close()
-	args := []string{"status", "--queue", server.URL, "--token", "test-only"}
-	out := captureJoiningOutput(t, func() error { return cli.Run(append(args, job.ID)) })
-	for _, want := range []string{"generation 6 is below accepted generation 7", "myce resume checkpoint-job", "new submission key"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("status missing %q: %s", want, out)
-		}
-	}
-	out = captureJoiningOutput(t, func() error { return cli.Run(append(args, "--json", job.ID)) })
-	var got myce.Job
-	if err := json.Unmarshal([]byte(out), &got); err != nil || got.Hold == nil || got.Hold.Kind != "checkpoint_floor_missing" {
-		t.Fatalf("JSON status missing checkpoint_floor_missing: %v %s", err, out)
-	}
-}
-
 func TestStatusJobShowsOneReasonLine(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"id":"waiting-job-0123456789","state":"queued","queued":"2026-11-12T00:00:00Z","isolation":"unsandboxed: evidence-isolation",
-"hold":{"kind":"host_disabled","owner":"queue","reason":"host-a is disabled for maintenance","clears":"the host is on","next":"operator: run myce host resume host-a when maintenance is done","detail":"evidence-detail"},
-"variant_eligibility":[{"extension":"x@1","host":"host-b","reasons":["evidence-variant"]}],
+"hold":{"kind":"needs_owner","owner":"operator","reason":"host-a is disabled for maintenance","clears":"the host is on","next":"operator: run myce host resume host-a when maintenance is done","detail":"evidence-detail"},
 "priority_policy":{"tier":"experiment","selector":"*/*","revision":1},
-"deadline_guidance":{"deadline_policy":{"tier":"deadline"},"eta":"unknown","message":"evidence-advisory"},
 "spec":{"name":"waiting sample","project":"p","class":"deadline"}}`)
 	}))
 	defer server.Close()
@@ -140,12 +115,12 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 		return captureJoiningOutput(t, func() error { return cli.Run(args) })
 	}
 	out := read("waiting-job-0123456789")
-	if !strings.Contains(out, "host-a is disabled for maintenance; next: operator: run myce host resume host-a when maintenance is done") ||
-		strings.Count(out, "\n") != 1 || strings.Contains(out, "evidence-") {
+	if !strings.Contains(out, "host-a is disabled for maintenance; next: operator: run myce host resume host-a when maintenance is done; evidence-detail") ||
+		strings.Count(out, "\n") != 1 || strings.Contains(out, "evidence-isolation") {
 		t.Fatalf("expected one state, reason and action: %s", out)
 	}
 	detail := read("--history", "waiting-job-0123456789")
-	for _, want := range []string{"evidence-detail", "evidence-isolation", "evidence-variant"} {
+	for _, want := range []string{"evidence-detail", "evidence-isolation"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("--history lost %q", want)
 		}

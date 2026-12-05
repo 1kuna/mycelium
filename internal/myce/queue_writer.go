@@ -16,18 +16,18 @@ type queueWriter struct {
 	mu      sync.Mutex
 	pending []*writeRequest
 	running bool
+	refresh chan struct{}
 }
 
 type writeRequest struct {
-	ctx             context.Context
-	fn              func() error
-	committed       func()
-	cancelWait      bool // An upload request: cancellation before its turn skips it.
-	observationOnly bool
-	available       bool         // Checkpoint availability, probed by the caller.
-	state           atomic.Int32 // writeWaiting, writeTaken or writeAbandoned
-	err             error
-	done            chan struct{}
+	ctx        context.Context
+	fn         func() error
+	committed  func()
+	cancelWait bool         // An upload request: cancellation before its turn skips it.
+	available  bool         // Checkpoint availability, probed by the caller.
+	state      atomic.Int32 // writeWaiting, writeTaken or writeAbandoned
+	err        error
+	done       chan struct{}
 }
 
 const (
@@ -46,10 +46,6 @@ func (q *Queue) updateRequest(ctx context.Context, fn func() error) error {
 }
 
 func (q *Queue) updateTransaction(ctx context.Context, fn func() error, cancelWait bool, committed func()) error {
-	return q.updateTransactionMode(ctx, fn, cancelWait, committed, false)
-}
-
-func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, cancelWait bool, committed func(), observationOnly bool) error {
 	if q.stopping.Load() {
 		return queueStopping()
 	}
@@ -61,22 +57,19 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, canc
 	// Probe on the caller's goroutine, never inside the writer: a probe may be
 	// slow or itself submit a write.
 	available := true
-	if !q.simulation && !observationOnly && q.sharedWriter == nil {
+	if !q.simulation && q.sharedWriter == nil {
 		if q.checkpointProbe != nil {
 			available = q.checkpointProbe()
 		} else {
 			available = q.recentCheckpointAvailability()
 		}
 	}
-	r := &writeRequest{ctx: ctx, fn: fn, committed: committed, cancelWait: cancelWait, observationOnly: observationOnly, available: available, done: make(chan struct{})}
+	r := &writeRequest{ctx: ctx, fn: fn, committed: committed, cancelWait: cancelWait, available: available, done: make(chan struct{})}
 	w := &q.writer
 	q.mu.waiting.Add(1) // Queue progress counts requests waiting for the writer.
 	w.mu.Lock()
 	w.pending = append(w.pending, r)
-	if !w.running {
-		w.running = true
-		go q.runWriter()
-	}
+	q.startWriter()
 	w.mu.Unlock()
 	if cancelWait && ctx.Done() != nil {
 		select {
@@ -94,6 +87,25 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, canc
 	return r.err
 }
 
+// The writer mutex is held by the caller.
+func (q *Queue) startWriter() {
+	if !q.writer.running {
+		q.writer.running = true
+		go q.runWriter()
+	}
+}
+
+func (q *Queue) requestPlanRefresh() <-chan struct{} {
+	w := &q.writer
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.refresh == nil && !q.stopping.Load() {
+		w.refresh = make(chan struct{})
+		q.startWriter()
+	}
+	return w.refresh
+}
+
 // The goroutine exits when nothing waits, so an idle or closed queue leaks none.
 func (q *Queue) runWriter() {
 	w := &q.writer
@@ -101,14 +113,28 @@ func (q *Queue) runWriter() {
 		w.mu.Lock()
 		group := w.pending
 		w.pending = nil
-		if len(group) == 0 {
+		if len(group) == 0 && w.refresh == nil {
 			w.running = false
 			w.mu.Unlock()
 			return
 		}
 		w.mu.Unlock()
-		for _, r := range q.applyWriteGroup(group) {
-			close(r.done)
+		if len(group) != 0 {
+			for _, r := range q.applyWriteGroup(group) {
+				close(r.done)
+			}
+		}
+		// Include refresh requests that arrived during the write group. They
+		// see its publication before another group can take a turn.
+		w.mu.Lock()
+		refresh := w.refresh
+		w.mu.Unlock()
+		if refresh != nil {
+			q.refreshPlacement()
+			w.mu.Lock()
+			close(refresh)
+			w.refresh = nil
+			w.mu.Unlock()
 		}
 	}
 }
@@ -244,6 +270,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		group = append(group, r)
 		return true
 	}
+	nasBefore := q.nasAvailable
 	var idle idleCapture
 	defer func() {
 		if idle.index != nil {
@@ -258,15 +285,11 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	// for the next, and each sees the members before it as committed; only
 	// the SQLite commit is shared.
 	enter := func(r *writeRequest) func() {
-		if !r.observationOnly {
-			q.nasAvailable = r.available
-		}
+		q.nasAvailable = r.available
 		q.maintenance = &queueMaintenance{}
 		q.placementRev++
 		done := q.memoizeExtensionQualifications(nil)
-		if !r.observationOnly {
-			q.accountUsage(q.clock.Now())
-		}
+		q.accountUsage(q.clock.Now())
 		return done
 	}
 	if q.simulation {
@@ -278,6 +301,8 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 			done := enter(r)
 			if r.err = r.fn(); r.err == nil {
 				q.settleMaintenance()
+				q.planGeneration.Add(1)
+				q.publishPlacement()
 				if r.committed != nil {
 					r.committed()
 				}
@@ -289,7 +314,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	var audit func() error
 	var g *writeUndo
 	var applied []*writeRequest
-	observationOnly := true
 	for _, r := range pending {
 		if !take(r) {
 			continue
@@ -320,7 +344,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		if err == nil && q.stopping.Load() {
 			err = queueStopping()
 		}
-		if err == nil && !r.observationOnly {
+		if err == nil {
 			q.settleMaintenance()
 		}
 		done()
@@ -335,30 +359,28 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		// before the group no longer matches the rows this member changed.
 		q.fileReferenceRevision++
 		applied = append(applied, r)
-		observationOnly = observationOnly && r.observationOnly
 	}
 	if g == nil {
 		return
 	}
 	q.installWriteGroup(g)
 	defer q.memoizeExtensionQualifications(nil)()
-	err := error(nil)
-	if !observationOnly {
-		// Derive diagnostics from this group's journal. The writer turn keeps
-		// the inputs stable while readers use the last commit.
-		_ = q.withoutQueueMutex(func() error {
-			q.detectHealth()
-			return nil
-		})
-		if q.stopping.Load() {
-			err = queueStopping()
-		}
+	rootBefore := q.readRoot
+	evidenceBefore := q.memoryEvidence
+	// Derive diagnostics from this group's journal while readers use the last commit.
+	_ = q.withoutQueueMutex(func() error {
+		q.detectHealth()
+		return nil
+	})
+	var err error
+	if q.stopping.Load() {
+		err = queueStopping()
 	}
 	if err == nil && audit != nil {
 		err = audit()
 	}
 	if err == nil {
-		err = q.persistUsage(observationOnly)
+		err = q.persistUsage()
 	}
 	if err != nil {
 		q.rollbackWrite(g)
@@ -368,6 +390,13 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		return
 	}
 	q.memoryEvidencePending = nil
+	previousRead := q.publishedReads.Load()
+	if q.readRoot != rootBefore || q.nasAvailable != nasBefore || q.memoryEvidence != evidenceBefore ||
+		q.environmentRevision != g.environmentRev || len(g.machines) != 0 || len(g.contacts.before) != 0 ||
+		previousRead != nil && previousRead.capture.source.sharedFilesBlocked == q.sharedFilesReady() {
+		q.planGeneration.Add(1)
+	}
+	q.publishPlacement()
 	q.observationCacheBudget.mutation(q.clock.Now())
 	if q.wake != nil {
 		close(q.wake)
@@ -380,7 +409,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	q.publishReadRuntime()
 	q.commitRecords()
 	q.publishFleetQueueInstructionGate()
-	if !observationOnly && q.idleHistory.db != nil {
+	if q.idleHistory.db != nil {
 		q.idleRevision++
 		idle = idleCapture{index: q.publishedReads.Load(), revision: q.idleRevision}
 	}

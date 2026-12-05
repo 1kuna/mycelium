@@ -1,10 +1,10 @@
 package myce
 
 import (
-	"fmt"
-	"slices"
 	"strings"
 	"time"
+
+	"mycelium/internal/placement"
 )
 
 // Hold is the one record for every reason Mycelium keeps runnable work waiting:
@@ -14,31 +14,17 @@ import (
 // the producing mechanism's evidence. A Hold is an observation; admission
 // decisions stay with the placement predicates that produce it.
 type Hold struct {
-	Kind        string           `json:"kind"`
-	Scope       string           `json:"scope,omitempty"`
-	Owner       string           `json:"owner"`
-	Reason      string           `json:"reason"`
-	Clears      string           `json:"clears"`
-	Expires     *time.Time       `json:"expires,omitempty"`
-	Next        string           `json:"next"`
-	Detail      string           `json:"detail,omitempty"`
-	Portability *PortabilityHint `json:"portability,omitempty"`
-	TargetLimit *HoldTargetLimit `json:"target_limit,omitempty"`
-	// Legacy wire field. Candidate platforms are described in Reason and Next
-	// because permanent resource fit alone cannot prove launch eligibility.
-	RunsNowOn string `json:"runs_now_on,omitempty"`
-	code      string
+	Kind    string     `json:"kind"`
+	Scope   string     `json:"scope,omitempty"`
+	Owner   string     `json:"owner"`
+	Reason  string     `json:"reason"`
+	Clears  string     `json:"clears"`
+	Expires *time.Time `json:"expires,omitempty"`
+	Next    string     `json:"next"`
+	Detail  string     `json:"detail,omitempty"`
+	code    string
 }
 
-// HoldTargetLimit records the consumer action alongside the eligible route's
-// existing wait and action.
-type HoldTargetLimit struct {
-	Reason string `json:"reason"`
-	Owner  string `json:"owner"`
-	Next   string `json:"next"`
-}
-
-// Current hold and any consumer-owned target restriction.
 func (h *Hold) Text() string {
 	if h == nil {
 		return ""
@@ -46,12 +32,6 @@ func (h *Hold) Text() string {
 	text := h.Reason
 	if h.Next != "" {
 		text += "; next: " + h.Next
-	}
-	if limit := h.TargetLimit; limit != nil {
-		text = limit.Reason + "; " + limit.Owner + ": " + limit.Next + "; " + text
-	}
-	if h.Portability != nil {
-		text += "; " + h.Portability.text()
 	}
 	return text
 }
@@ -115,15 +95,11 @@ var holdKinds = map[string]holdKind{
 	"no_eligible_host":            {ownerConsumer, "no host can run this job right now", "an eligible host with enough capacity is online", "check the job's needs and allowed machines"},
 	"unknown_observation":         {ownerPolicy, "a required observation is missing or stale", "fresh worker observations arrive", "restore the missing observation named in the detail"},
 	"unprepared":                  {ownerQueue, "software is not prepared yet", "the queue prepares the environment", "wait; the queue prepares it before launch"},
-	"deterministically_failed":    {ownerConsumer, "software preparation failed", "the recipe is fixed and resubmitted", "fix the recipe and resubmit with changed inputs"},
 
 	// Host and device fences.
 	"unclassified":         {ownerOperator, "a host fence has no known classification", "an operator resolves it", "inspect the host fence"},
 	"startup_release":      {ownerQueue, "a failed production start still holds its resources", "the exact execution is released", "wait; nothing to do"},
 	"host_disabled":        {ownerOperator, "the host is disabled for maintenance", "an operator resumes the host", "myce host resume HOST when maintenance is done"},
-	"reservation_active":   {ownerConsumer, "components are reserved for one job", "the bound job ends and its resources are released", "wait, or myce cancel JOB to end it early; new work asks for its machine alone with advanced.exclusive"},
-	"component_exclusion":  {ownerOperator, "components are excluded from placement", "an operator removes the exclusion", "ask the operator to remove the exclusion via the owner API"},
-	"device_maintenance":   {ownerOperator, "a device is disabled by an operator", "an operator enables the device", "myce host device enable HOST DEVICE when it should run work"},
 	"host_unavailable":     {ownerQueue, "eligible hosts are unavailable", "an eligible host is available again", "wait; check host status if this persists"},
 	"execution_coverage":   {ownerConsumer, "no registered implementation covers an eligible target", "an implementation covers a supported target", "run myce portability and add an implementation for a supported target"},
 	"native_qualification": {ownerQueue, "the queue is qualifying the implementation on compatible hardware", "the native check passes, or fails the job with its action", "wait; nothing to do"},
@@ -159,60 +135,6 @@ func scopedHold(kind, scope, detail string, operator bool) Hold {
 	return h
 }
 
-// Operator and consumer fences, from their own records, as hold rows.
-func operatorHolds(reservations []Reservation, exclusions []ComponentExclusion, devices []DeviceMaintenance) []Hold {
-	var out []Hold
-	for _, r := range reservations {
-		if r.ReleasedAt != nil || r.ExpiredAt != nil {
-			continue
-		}
-		h := scopedHold("reservation_active", r.Selector, r.Text, false)
-		if r.Owner != "" {
-			h.Owner = r.Owner
-		}
-		expires := r.ExpiresAt
-		h.Expires = &expires
-		h.Next = strings.ReplaceAll(h.Next, "JOB", r.Job)
-		out = append(out, h)
-	}
-	for _, p := range exclusions {
-		if p.Active {
-			h := scopedHold("component_exclusion", p.Selector, fmt.Sprintf("set by %s since %s; reason=%q", p.SetBy, p.UpdatedAt.UTC().Format(time.RFC3339), p.Reason), true)
-			h.Next = strings.ReplaceAll(h.Next, "SELECTOR", p.Selector)
-			out = append(out, h)
-		}
-	}
-	for _, d := range devices {
-		if d.Disabled {
-			h := scopedHold("device_maintenance", d.Host+"/"+d.Identity, fmt.Sprintf("host %s device %s (%s): disabled by operator since %s; reason=%q", d.Host, d.Identity, d.Platform, d.UpdatedAt.UTC().Format(time.RFC3339), d.Reason), true)
-			h.Next = strings.NewReplacer("HOST", d.Host, "DEVICE", d.Identity).Replace(h.Next)
-			out = append(out, h)
-		}
-	}
-	return out
-}
-
-func sortHolds(holds []Hold) {
-	slices.SortFunc(holds, func(a, b Hold) int {
-		if c := strings.Compare(a.Scope, b.Scope); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Kind, b.Kind)
-	})
-}
-
-// One line per fence, as default status shows it.
-func (h Hold) Line() string {
-	text := "hold " + h.Scope + ": " + h.Reason
-	if h.Detail != "" && h.Detail != h.Reason {
-		text += " (" + strings.Join(strings.Fields(h.Detail), " ") + ")"
-	}
-	if h.Expires != nil {
-		text += "; expires " + h.Expires.UTC().Format(time.RFC3339)
-	}
-	return text + "; next: " + h.Next
-}
-
 func pauseHold(j *Job) *Hold {
 	if j.Pause == nil {
 		return nil
@@ -220,15 +142,18 @@ func pauseHold(j *Job) *Hold {
 	h := newHold("paused", j.Pause.Reason)
 	if missing := j.Pause.ModelSnapshotResumeMissing; missing != nil {
 		h = newHold(modelSnapshotResumeHold, j.Pause.Reason)
+		h.Kind, h.code = waitKinds[placement.NeedsOwner], modelSnapshotResumeHold
 		h.Reason = missing.Error()
 		if missing.Identity == "" {
 			h.Next = "ask the worker owner to restore the verified model snapshot and checkpoint-attempt receipt on the checkpoint writer, then run myce resume JOB_ID; to start over, submit with a new submission key"
 		}
 	} else if floor := j.Pause.CheckpointFloor; floor != nil {
 		h = newHold(checkpointFloorMissingHold, j.Pause.Reason)
+		h.Kind, h.code = waitKinds[placement.NeedsOwner], checkpointFloorMissingHold
 		h.Reason = floor.Error()
 	} else if j.Pause.NativeIsolation {
 		h = newHold(nativeIsolationSetup, j.Pause.Reason)
+		h.Kind, h.code = waitKinds[placement.NeedsOwner], nativeIsolationSetup
 		h.Reason = j.Pause.Reason
 	} else if j.Pause.Reason != "" {
 		h.Reason = "paused: " + j.Pause.Reason

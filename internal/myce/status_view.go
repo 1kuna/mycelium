@@ -160,18 +160,17 @@ func mountStatusWords(reason string) string {
 	}
 }
 
-// JobStatusLine presents the current state and its most relevant reason and action.
+// JobStatusLine combines execution state with the projected reason.
 func JobStatusLine(j *Job) string {
-	blocker := observeJobReason(j)
 	line := JobState(j)
 	if j.Machine != "" {
 		line += " on " + j.Machine
 	}
-	if blocker.reason != "" {
-		line += ". " + strings.Join(strings.Fields(blocker.reason), " ")
+	if reason := JobReason(j); reason != "" {
+		line += ". " + strings.Join(strings.Fields(reason), " ")
 	}
-	if blocker.next != "" {
-		line += "; next: " + strings.Join(strings.Fields(blocker.next), " ")
+	if j.StartBudget != "" && j.StartBudget != j.Reason {
+		line += "; " + j.StartBudget
 	}
 	if failure := j.CheckpointConversionFailure; failure != nil {
 		line += ". Checkpoint conversion"
@@ -186,205 +185,38 @@ func JobStatusLine(j *Job) string {
 			line += " at " + verified.At.UTC().Format(time.RFC3339)
 		}
 	}
-	return line
+	return line + JobPlanAge(j)
 }
 
-// JobReason is the job's one current reason and its next action, as default
-// status, wait and run print it.
+func JobPlanAge(j *Job) string {
+	if j.PlanAgeSeconds != nil {
+		return fmt.Sprintf("; placement plan age %.1fs", *j.PlanAgeSeconds)
+	}
+	return ""
+}
+
 func JobReason(j *Job) string {
-	blocker := observeJobReason(j)
-	if blocker.finding != nil && j.DiagnosticCode == deadEndWait {
-		return blocker.finding.Text()
-	}
-	reason := blocker.text()
-	if recovery := j.HealthRecovery; recovery != nil && !blocker.recovery {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += recovery.Summary
-		if recovery.NextStep != "" {
-			reason += "; " + recovery.NextStep
-		}
-	}
-	if j.State == "queued" && len(j.NativeIsolationRefusals) != 0 {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += "native isolation refused on " + nativeIsolationRefusalDetails(j)
-	}
-	if c := j.WorkerDataCleanup; c != nil {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += "worker data cleanup: " + c.State
-	}
-	return reason
-}
-
-// JobHold is the job's one hold record: the queue's wait for a queued job, or
-// its pause. Nil when nothing holds it.
-func JobHold(j *Job) *Hold {
-	if j.State == "paused" && j.Pause != nil {
-		if j.Hold != nil && (j.Hold.Kind == "paused" || j.Hold.Kind == checkpointFloorMissingHold || j.Hold.Kind == modelSnapshotResumeHold || j.Hold.Kind == nativeIsolationSetup) {
-			return j.Hold
-		}
-		return pauseHold(j)
-	}
-	if j.State == "queued" {
-		return j.Hold
-	}
-	return nil
-}
-
-// jobStatusReason selects the public blocker once. Its owner, next action and
-// evidence travel with the hold; formatting only decides which to show.
-type jobStatusReason struct {
-	hold         *Hold
-	finding      *JobFinding
-	reason, next string
-	recovery     bool
-}
-
-func observeJobReason(j *Job) jobStatusReason {
-	hold := JobHold(j)
-	switch {
-	case hold != nil && hold.TargetLimit != nil:
-		return jobStatusReason{hold: hold, reason: hold.TargetLimit.Reason, next: hold.TargetLimit.Next}
-	case j.Finding != nil && (hold == nil || j.DiagnosticCode == deadEndWait):
-		return jobStatusReason{finding: j.Finding, reason: j.Finding.What, next: j.Finding.Action}
-	case hold != nil && hold.Reason != "":
-		return jobStatusReason{hold: hold, reason: hold.Reason, next: hold.Next}
-	case hold == nil && j.HealthRecovery != nil:
-		return jobStatusReason{reason: j.HealthRecovery.Summary, next: j.HealthRecovery.NextStep, recovery: true}
-	}
-	reason := j.Reason
-	if hold != nil {
-		reason = ""
-	}
-	if reason == "" {
-		switch j.State {
-		case "queued":
-			reason = "waiting for a hypha to take this job"
-		case "running":
-			reason = "running now"
-		case "stopping":
-			reason = "waiting for this attempt to stop"
-		}
-	}
-	return jobStatusReason{hold: hold, reason: reason}
-}
-
-func (r jobStatusReason) text() string {
-	if r.finding != nil {
-		return r.finding.Text()
-	}
-	if r.hold != nil {
-		if text := r.hold.Text(); text != "" {
-			return text
-		}
-	}
-	if r.next != "" {
-		return r.reason + "; next: " + r.next
-	}
-	return r.reason
-}
-
-// Called on a detached status copy. The scheduler's reason
-// is authoritative; status only words it for readers.
-func (q *Queue) statusWaitingReason(j *Job, wait *Hold) string {
-	j.Hold = wait
-	if j.Hold == nil {
-		j.Hold = q.jobHold(j)
-	}
 	if j.Hold != nil {
-		if budget := q.startStatusBudget(j); budget != "" {
-			hold := *j.Hold
-			if hold.Detail != "" {
-				hold.Detail += "; "
-			}
-			hold.Detail += budget
-			j.Hold = &hold
-		}
-		return holdReason(j.Hold)
+		return j.Hold.FullText()
 	}
-	return statusWaitingText(j, j.Reason)
+	if j.Finding != nil {
+		return j.Finding.Text()
+	}
+	if j.HealthRecovery != nil {
+		return j.HealthRecovery.Summary + "; " + j.HealthRecovery.NextStep
+	}
+	return j.Reason
 }
 
-func statusWaitingText(j *Job, reason string) string {
-	const legacyRequeue = "requeued: disabled by operator; "
-	const requeue = "requeued after being disabled; "
-	prefix := ""
-	for strings.HasPrefix(reason, legacyRequeue) {
-		prefix += requeue
-		reason = strings.TrimPrefix(reason, legacyRequeue)
+func (q *Queue) jobStatusHold(j *Job) *Hold {
+	switch j.State {
+	case "paused":
+		return pauseHold(j)
+	case "queued":
+		return plannerHold(q.publishedPlan.Load().reason(j.ID))
+	default:
+		return nil
 	}
-	if strings.HasPrefix(reason, "waiting for an extension for ") {
-		return prefix + "no extension is installed for this " + statusWorkType(j)
-	}
-	if strings.HasPrefix(reason, "waiting for a qualified extension for ") {
-		return prefix + "no hypha has a qualified extension for this " + statusWorkType(j)
-	}
-	// Environment keys may be absolute lock-file paths. Never display them.
-	if key := j.Spec.Environment.Key(); key != "" {
-		reason = strings.ReplaceAll(reason, key, "required software")
-	}
-	reason = statusWaitWords.Replace(reason)
-	if reason == "" {
-		reason = "waiting for a hypha to take this job"
-	}
-	return prefix + reason
-}
-
-var statusWaitWords = strings.NewReplacer(
-	"waiting for a worker to pull this job", "waiting for a hypha to take this job",
-	"waiting for a busy machine to make room", "waiting for a busy hypha to make room",
-	"waiting for a free machine", "waiting for a free hypha",
-	"NAS checkpoint root is unreachable", "saved progress storage is unavailable",
-	"building environment:", "preparing software:",
-	"environment not ready:", "software not ready:",
-	"concurrent experiment cap", "simultaneous experiment limit",
-	"GPU memory share cap", "accelerator memory share limit",
-	"telemetry unavailable", "memory readings unavailable",
-)
-
-func statusWorkType(j *Job) string {
-	if j.Spec.Program != nil {
-		return "program"
-	}
-	return "kind of work"
-}
-
-func (q *Queue) projectJob(stored *Job, placement queuePlacement, forStatus bool) *Job {
-	value := *stored
-	if !forStatus {
-		value = cloneJob(stored)
-		q.projectCancellation(&value, stored)
-	}
-	j := &value
-	if j.State == "queued" {
-		j.Reason = ""
-		if !forStatus {
-			j.Reason = holdReason(placement.hold)
-		}
-		if j.RequeuedByOperator {
-			j.Reason = "requeued: disabled by operator; " + j.Reason
-		}
-	}
-	if !forStatus || j.State != "queued" {
-		if budget := q.startStatusBudget(j); budget != "" {
-			j.Reason = budget
-			if j.State == "queued" && placement.hold != nil {
-				j.Reason = holdReason(placement.hold) + "; " + budget
-			}
-		}
-	}
-	projectReleasedJobReason(j)
-	j.QueueOrder = placement.order
-	q.projectStatusLifecycle(j)
-	if terminal(j.State) && j.LastStopOutcome == "release pending" {
-		j.Reason += "; release pending"
-	}
-	return j
 }
 
 func projectReleasedJobReason(j *Job) {
@@ -413,68 +245,67 @@ func statusStopReason(j *Job) string {
 	return j.Reason
 }
 
-func (q *Queue) projectCompactJob(stored *Job) *Job {
-	j := *stored
-	if j.State == "queued" && j.Reason == "" {
-		j.Reason = "waiting; use myce status JOB_ID for placement diagnostics"
+// Project one job from the pinned plan and its committed lifecycle facts.
+func (q *Queue) projectStatusJob(stored *Job, public, receipt bool) *Job {
+	value := *stored
+	if !public {
+		value = cloneJob(stored)
+		q.projectCancellation(&value, stored)
 	}
-	projectReleasedJobReason(&j)
-	q.projectStatusLifecycle(&j)
-	j = statusJobValue(&j)
-	j.Timing = nil
-	return &j
-}
-
-// projectStatusJob projects a selected detail or history row. The captured
-// context owns the facts, and projection leaves the stored row intact.
-func (q *Queue) projectStatusJob(stored *Job, placement queuePlacement, receipt bool) *Job {
-	j := q.projectJob(stored, placement, true)
-	if receipt && j.Resources == nil {
-		j.Resources = jobResources(j)
+	j := &value
+	j.QueueOrder = 0
+	switch j.State {
+	case "queued":
+		plan := q.publishedPlan.Load()
+		j.Hold, j.QueueOrder = plannerHold(plan.reason(j.ID)), plan.order(j.ID)
+		j.Reason = holdReason(j.Hold)
+		j.DiagnosticCode = j.Hold.code
+	default:
+		j.Hold = q.jobStatusHold(j)
+		if j.ExecutionCause != nil && j.ExecutionCause.Class == cpuIsolationUnavailable {
+			j.DiagnosticCode = cpuIsolationUnavailable
+		} else if j.Hold != nil && j.Hold.code != "" {
+			j.DiagnosticCode = j.Hold.code
+		}
 	}
-	q.projectJobDiagnostics(j, placement.hold, true, receipt)
-	return j
-}
-
-func (q *Queue) projectJobDiagnostics(j *Job, wait *Hold, forStatus, jobReply bool) {
+	j.StartBudget = q.startStatusBudget(j)
+	if j.StartBudget != "" && j.Hold == nil {
+		j.Reason = j.StartBudget
+	}
+	projectReleasedJobReason(j)
+	q.projectStatusLifecycle(j)
+	if terminal(j.State) && j.LastStopOutcome == "release pending" {
+		j.Reason += "; release pending"
+	}
 	projectCommandStarted(j)
-	if j.State == "queued" {
-		if forStatus {
-			j.Reason = q.statusWaitingReason(j, wait)
-			wait = j.Hold
-		}
-		if wait != nil && wait.code != "" {
-			j.DiagnosticCode = wait.code
-		}
-	} else if j.ExecutionCause != nil && j.ExecutionCause.Class == cpuIsolationUnavailable {
-		j.DiagnosticCode = cpuIsolationUnavailable
+	if !public {
+		return j
 	}
-	if forStatus {
+	if q.observationSelection == nil || !q.observationSelection.compact {
 		q.statusEligibility(j)
-		q.projectVariantEligibility(j)
-		if j.State == "paused" {
-			j.Hold = pauseHold(j)
-		}
-		lock := j.EnvironmentLock
-		// Status projection owns a fully detached view. Redaction can reuse
-		// its fields without another JSON round-trip for every job.
-		*j = statusJobValue(j)
-		if q.statusResume[j.ID] {
-			j.Finding.Action = "myce resume " + j.ID
-		}
-		if !jobReply && j.Cancellation != nil {
-			ack := *j.Cancellation
-			ack.SubmissionKey = nil
-			j.Cancellation = &ack
-		}
-		if jobReply {
-			if lock != nil {
-				copied := *lock
-				copied.SHA256 = maps.Clone(lock.SHA256)
-				j.EnvironmentLock = &copied
-			}
+	}
+	lock := j.EnvironmentLock
+	if receipt {
+		j.PlanAgeSeconds = q.publishedPlan.Load().age(q.clock.Now())
+		if j.Resources == nil {
+			j.Resources = jobResources(j)
 		}
 	}
+	*j = statusJobValue(j)
+	if q.statusResume[j.ID] {
+		j.Finding.Action = "myce resume " + j.ID
+	}
+	if !receipt && j.Cancellation != nil {
+		ack := *j.Cancellation
+		ack.SubmissionKey = nil
+		j.Cancellation = &ack
+	}
+	if receipt && lock != nil {
+		copied := *lock
+		copied.SHA256 = maps.Clone(lock.SHA256)
+		j.EnvironmentLock = &copied
+	}
+	return j
 }
 
 // UnifiedMemoryOwnerReserve is the configured host reserve. Older workers may

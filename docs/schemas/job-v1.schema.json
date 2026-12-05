@@ -1427,53 +1427,6 @@
       ],
       "type": "object"
     },
-    "DeadlineGuidance": {
-      "properties": {
-        "blockers": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "code": {
-          "type": "string"
-        },
-        "deadline_policy": {
-          "$ref": "#/$defs/PriorityMatch"
-        },
-        "details_deferred": {
-          "type": "boolean"
-        },
-        "eta": {
-          "type": "string"
-        },
-        "example": {
-          "type": "string"
-        },
-        "message": {
-          "type": "string"
-        },
-        "next_action": {
-          "type": "string"
-        },
-        "precedence_change": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "code",
-        "deadline_policy",
-        "precedence_change",
-        "eta",
-        "example",
-        "next_action",
-        "message"
-      ],
-      "type": "object"
-    },
     "DeviceFaultLoss": {
       "properties": {
         "at": {
@@ -2866,20 +2819,11 @@
         "owner": {
           "type": "string"
         },
-        "portability": {
-          "$ref": "#/$defs/PortabilityHint"
-        },
         "reason": {
-          "type": "string"
-        },
-        "runs_now_on": {
           "type": "string"
         },
         "scope": {
           "type": "string"
-        },
-        "target_limit": {
-          "$ref": "#/$defs/HoldTargetLimit"
         }
       },
       "required": [
@@ -2887,25 +2831,6 @@
         "owner",
         "reason",
         "clears",
-        "next"
-      ],
-      "type": "object"
-    },
-    "HoldTargetLimit": {
-      "properties": {
-        "next": {
-          "type": "string"
-        },
-        "owner": {
-          "type": "string"
-        },
-        "reason": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "reason",
-        "owner",
         "next"
       ],
       "type": "object"
@@ -3255,10 +3180,6 @@
         },
         "cpu_observation": {
           "$ref": "#/$defs/SharedCPUObservation",
-          "x-contract": "diagnostic"
-        },
-        "deadline_guidance": {
-          "$ref": "#/$defs/DeadlineGuidance",
           "x-contract": "diagnostic"
         },
         "dependency": {
@@ -3629,6 +3550,11 @@
           "$ref": "#/$defs/PlacementIntent",
           "x-contract": "diagnostic"
         },
+        "plan_age_seconds": {
+          "description": "Age of the committed fleet placement plan used for this observation.",
+          "type": "number",
+          "x-contract": "diagnostic"
+        },
         "preemption_count": {
           "type": "integer",
           "x-contract": "diagnostic"
@@ -3794,6 +3720,10 @@
           "$ref": "#/$defs/AttemptStall",
           "x-contract": "diagnostic"
         },
+        "start_budget": {
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
         "start_by_explicit": {
           "description": "Whether submitted start_by was caller-owned and absolute. New jobs persist true or false; absent on older records means preserve their existing cutoff as absolute.",
           "type": "boolean",
@@ -3868,26 +3798,6 @@
         },
         "timing": {
           "$ref": "#/$defs/WorkTiming",
-          "x-contract": "diagnostic"
-        },
-        "variant_advice": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ],
-          "x-contract": "diagnostic"
-        },
-        "variant_eligibility": {
-          "items": {
-            "$ref": "#/$defs/VariantEligibility"
-          },
-          "type": [
-            "array",
-            "null"
-          ],
           "x-contract": "diagnostic"
         },
         "waiting_since": {
@@ -5315,35 +5225,6 @@
       },
       "type": "object"
     },
-    "PortabilityHint": {
-      "properties": {
-        "change": {
-          "type": "string"
-        },
-        "free_cores": {
-          "type": "integer"
-        },
-        "free_device_gb": {
-          "type": "number"
-        },
-        "free_host_gb": {
-          "type": "number"
-        },
-        "host_accelerators": {
-          "type": "string"
-        },
-        "target": {
-          "$ref": "#/$defs/ExecutionTarget"
-        }
-      },
-      "required": [
-        "target",
-        "change",
-        "free_cores",
-        "free_host_gb"
-      ],
-      "type": "object"
-    },
     "PreemptionPlacement": {
       "properties": {
         "device": {
@@ -6742,58 +6623,6 @@
         "min",
         "peak",
         "positive_error"
-      ],
-      "type": "object"
-    },
-    "VariantEligibility": {
-      "properties": {
-        "device": {
-          "type": "string"
-        },
-        "digest": {
-          "type": "string"
-        },
-        "eligible": {
-          "type": "boolean"
-        },
-        "extension": {
-          "type": "string"
-        },
-        "freshness": {
-          "type": "string"
-        },
-        "host": {
-          "type": "string"
-        },
-        "qualified": {
-          "type": "boolean"
-        },
-        "reasons": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "target": {
-          "$ref": "#/$defs/ExecutionTarget"
-        },
-        "variant": {
-          "$ref": "#/$defs/ExecutionTarget"
-        }
-      },
-      "required": [
-        "extension",
-        "digest",
-        "variant",
-        "host",
-        "target",
-        "freshness",
-        "qualified",
-        "eligible",
-        "reasons"
       ],
       "type": "object"
     },

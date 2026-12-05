@@ -157,16 +157,21 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		// selection such as jobs=recent; it never replaces the document.
 		var view statusPageView
 		options, err := parseStatusOptions(r.URL.Query())
+		usage := len(r.URL.Query()) != 0 && options.includes("usage")
+		extra := usage || options.jobs != "active"
+		ctx := r.Context()
+		if extra {
+			ctx = a.Queue.pinFreshRead(ctx)
+		}
 		if err == nil {
 			var data string
-			if data, err = a.Queue.cachedCompactStatusJSON(r.Context()); err == nil {
+			if data, err = a.Queue.cachedCompactStatusJSON(ctx); err == nil {
 				err = json.Unmarshal([]byte(data), &view.CompactStatus)
 			}
 		}
-		usage := len(r.URL.Query()) != 0 && options.includes("usage")
-		if err == nil && (usage || options.jobs != "active") {
+		if err == nil && extra {
 			var s Snapshot
-			if s, err = a.Queue.publicStatusSnapshot(&options, r.Context()); err == nil {
+			if s, err = a.Queue.publicStatusSnapshot(&options, ctx); err == nil {
 				if usage {
 					view.Usage = s.Usage
 				}
@@ -269,17 +274,20 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			err = readErr
 			if err == nil {
 				state := publicWaitReply(states).Jobs[0]
-				j = &Job{ID: state.ID, State: state.State, Reason: state.Reason}
+				j = state.Job()
 				if terminal(j.State) {
 					j, freshness, err = a.Queue.jobSnapshotRead(j.ID, r.Context())
 				}
 			}
 			if err == nil && !terminal(j.State) {
 				respondOperation(w, struct {
-					ID     string `json:"id"`
-					State  string `json:"state"`
-					Reason string `json:"reason,omitempty"`
-				}{j.ID, j.State, j.Reason}, nil, "status_unavailable")
+					ID             string   `json:"id"`
+					State          string   `json:"state"`
+					Reason         string   `json:"reason,omitempty"`
+					DiagnosticCode string   `json:"diagnostic_code,omitempty"`
+					Hold           *Hold    `json:"hold,omitempty"`
+					PlanAgeSeconds *float64 `json:"plan_age_seconds,omitempty"`
+				}{j.ID, j.State, j.Reason, j.DiagnosticCode, j.Hold, j.PlanAgeSeconds}, nil, "status_unavailable")
 				return
 			}
 		} else {
@@ -350,7 +358,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			}
 			ctx = WithCompletionTarget(ctx, target)
 		}
-		j, err := a.Queue.submitWithDeadlineGuidance(ctx, request.Spec)
+		j, err := a.Queue.submitReceipt(ctx, request.Spec)
 		if j != nil {
 			j.LedgerEntries = nil
 			publicCompletion(j)

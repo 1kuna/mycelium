@@ -25,6 +25,14 @@ type placementFacts struct {
 	waits    map[string]placement.Reason
 }
 
+func (f placementFacts) place(clock Clock) placement.Plan {
+	plan := placement.Place(f.snapshot, clock)
+	for id, why := range f.waits {
+		plan.Waiting[id] = why
+	}
+	return plan
+}
+
 type sizingKey struct {
 	platform string
 	cards    int
@@ -32,12 +40,11 @@ type sizingKey struct {
 
 // placementSnapshot reads the planner's facts. The caller holds q.mu or owns a
 // detached view.
-func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
+func (q *Queue) placementSnapshot(now time.Time) placementFacts {
 	previous := q.memoryPlanning
 	q.memoryPlanning = newMemoryPlanningCache()
 	defer func() { q.memoryPlanning = previous }()
 
-	now := q.clock.Now()
 	f := placementFacts{waits: map[string]placement.Reason{}}
 	s := &f.snapshot
 	s.Revision = q.placementRev
@@ -50,7 +57,7 @@ func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
 	}
 	releasedMoves := q.releasedMoveDemands()
 	evidence := q.currentMemoryEvidence()
-	jobs := append(slices.Collect(maps.Values(q.liveJobs())), extra...)
+	jobs := slices.Collect(maps.Values(q.liveJobs()))
 	slices.SortFunc(jobs, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	for _, j := range jobs {
 		if j.State != "queued" && j.State != "paused" && !batchReservesCapacity(j) {
@@ -1117,15 +1124,12 @@ func failedPreparation(j *Job, r *EnvironmentReport, machine string) placement.R
 // lock released while the planner runs. The writer turn stays held, so the
 // facts can't change before the plan is applied; the fences still say so.
 func (q *Queue) planPlacement() (placement.Plan, placementFacts) {
-	facts := q.placementSnapshot()
+	facts := q.placementSnapshot(q.clock.Now())
 	var plan placement.Plan
 	_ = q.withoutQueueMutex(func() error {
-		plan = placement.Place(facts.snapshot, q.clock)
+		plan = facts.place(q.clock)
 		return nil
 	})
-	for id, why := range facts.waits {
-		plan.Waiting[id] = why
-	}
 	return plan, facts
 }
 

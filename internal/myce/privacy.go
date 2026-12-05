@@ -222,7 +222,6 @@ func statusJobValue(job *Job) Job {
 		case strings.HasPrefix(j.Reason, "production start deadline exceeded:"):
 			j.Reason = "production start deadline exceeded"
 		case strings.HasPrefix(j.Reason, "environment failed:"):
-			j.Hold = newHold("deterministically_failed", j.Reason)
 			// Authenticated job status deliberately includes the preparation
 			// diagnostic, like the corresponding job log. Logs:none omits output.
 		case strings.HasPrefix(j.Reason, "production cannot start: no eligible host is enabled;"):
@@ -269,7 +268,6 @@ func statusJobInputs(job *Job) Job {
 	if j.SpecProjection == nil && j.RequirementReasons == nil {
 		j.RequirementReasons = requirementReasonStatus(job)
 	}
-	placementStatus(&j)
 	j.LedgerEntries = nil
 	if j.Ledger == nil {
 		j.Ledger = &JobLedgerInfo{}

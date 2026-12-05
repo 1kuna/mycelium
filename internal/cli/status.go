@@ -121,10 +121,15 @@ func (a CLI) status(ctx context.Context, args []string) error {
 		}
 		if !*asJSON && query.Get("sections") == "idle" {
 			var idle struct {
-				Idle *myce.IdleReport `json:"idle"`
+				Idle           *myce.IdleReport `json:"idle"`
+				PlanAgeSeconds *float64         `json:"plan_age_seconds"`
 			}
 			if err := json.Unmarshal(raw, &idle); err == nil && idle.Idle != nil {
-				return a.lines(idle.Idle.Lines())
+				lines := idle.Idle.Lines()
+				if idle.PlanAgeSeconds != nil {
+					lines = append(lines, fmt.Sprintf("placement plan age: %.1fs", *idle.PlanAgeSeconds))
+				}
+				return a.lines(lines)
 			}
 		}
 	}

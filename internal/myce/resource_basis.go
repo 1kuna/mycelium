@@ -19,9 +19,6 @@ type ResourceBasis struct {
 	Note  string `json:"note,omitempty"`
 }
 
-// Record the learned comparison once per assignment, from in-memory
-// observations only, so explicit figures show what evidence would reserve.
-
 func jobResources(j *Job) []ResourceBasis {
 	n, e := j.Spec.Needs, j.MemoryEnvelope
 	value := func(v float64) *float64 { return &v }

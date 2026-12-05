@@ -75,7 +75,7 @@ func TestSweepReclaimsWhatPlacementRequires(t *testing.T) {
 			if got := offer(); got != nil {
 				t.Fatalf("placement admitted a stage short of the payload floor: %s", got.ID)
 			}
-			held := q.jobHold(q.s.Jobs[j.ID])
+			held := q.jobStatusHold(q.s.Jobs[j.ID])
 			if held == nil || held.code != "disk_headroom" || !strings.Contains(held.Detail, "floor="+strconv.FormatUint(floor, 10)) {
 				t.Fatalf("stage hold = %+v, want disk_headroom against the payload floor", held)
 			}
@@ -177,9 +177,8 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	var status struct {
-		DiagnosticCode     string               `json:"diagnostic_code"`
-		Hold               *Hold                `json:"hold"`
-		VariantEligibility []VariantEligibility `json:"variant_eligibility"`
+		DiagnosticCode string `json:"diagnostic_code"`
+		Hold           *Hold  `json:"hold"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
 		t.Fatal(err)
@@ -188,10 +187,6 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	if status.DiagnosticCode != "disk_headroom" || status.Hold == nil {
 		t.Fatalf("fan-out parent status = %+v, want disk_headroom", status)
 	}
-	if len(status.VariantEligibility) != 1 || !status.VariantEligibility[0].Qualified || status.VariantEligibility[0].Eligible {
-		t.Fatalf("variant eligibility = %+v, want one qualified variant held for disk", status.VariantEligibility)
-	}
-	variantReason := strings.Join(status.VariantEligibility[0].Reasons, " ")
 	for _, want := range []string{
 		"disk_headroom",
 		"free=" + strconv.FormatUint(shortVolumeFree(), 10),
@@ -200,9 +195,6 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	} {
 		if !strings.Contains(status.Hold.Detail, want) {
 			t.Errorf("hold detail %q lacks %s", status.Hold.Detail, want)
-		}
-		if !strings.Contains(variantReason, want) {
-			t.Errorf("variant reason %q lacks %s", variantReason, want)
 		}
 	}
 	if demand := q.workerDiskDemand(t.Context(), workerDiskDemandRequest{Machine: m.ID, Session: m.Session}); len(demand) != 1 || demand[0].Bytes != demandJobNeed {

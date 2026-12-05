@@ -371,8 +371,11 @@ func (p *pass) keepsAt(r *room, t time.Time, head *Job, outranking, pending bool
 	if !fits(p.project(r, t, head, false, outranking, afterBuild, above, held)) {
 		return false
 	}
-	if !pending && t.Before(p.now.Add(stopGrace)) && hasClaims(r.fences[:above]) {
-		return fits(p.project(r, t, head, true, outranking, afterBuild, above, held))
+	if !pending && hasClaims(r.fences[:above]) {
+		p.expires(t.Add(-stopGrace).Add(time.Nanosecond))
+		if t.Before(p.now.Add(stopGrace)) {
+			return fits(p.project(r, t, head, true, outranking, afterBuild, above, held))
+		}
 	}
 	return true
 }
@@ -390,7 +393,12 @@ func hasClaims(fences []fence) bool {
 func (p *pass) allows(i int, j *Job, rt *route) bool {
 	r := rt.r
 	f := r.fences[i]
-	if !f.claim && !p.outranks(f.job, j) && p.now.Before(f.job.waitingSince().Add(equalGuard)) {
+	guardUntil := f.job.waitingSince().Add(equalGuard)
+	equalRank := !f.claim && !p.outranks(f.job, j)
+	if equalRank {
+		p.expires(guardUntil)
+	}
+	if equalRank && p.now.Before(guardUntil) {
 		// An equal rank's head keeps its RAM, cores and slots from work
 		// queued after it at once, as the queue does, and its cards only once
 		// it has waited equalGuard.
@@ -440,6 +448,9 @@ func (p *pass) outranks(a, b *Job) bool {
 // endsBefore is timed backfill: finite work with a measured duration that
 // ends by the head's start. A resumed job's remaining time isn't known.
 func (p *pass) endsBefore(j *Job, rt *route, t time.Time) bool {
+	if rt.size.durationKnow && t != never {
+		p.expires(t.Add(-rt.size.duration).Add(time.Nanosecond))
+	}
 	return !rt.prepare && !j.Unbounded && !(j.Resumable && len(j.Attempts) > 0) && rt.size.durationKnow &&
 		t.After(p.now) && !p.now.Add(rt.size.duration).After(t)
 }
@@ -846,6 +857,9 @@ const (
 
 func (p *pass) reclaim(j *Job, routes map[*room]*route, reasons map[*room]Reason, plan *Plan) *room {
 	since := j.waitingSince()
+	if !j.Unbounded && !since.IsZero() {
+		p.expires(since.Add(reclaimWait))
+	}
 	if j.Unbounded || since.IsZero() || p.now.Before(since.Add(reclaimWait)) {
 		return nil
 	}
@@ -859,6 +873,10 @@ func (p *pass) reclaim(j *Job, routes map[*room]*route, reasons map[*room]Reason
 		var credit, victims []*holder
 		promised := false
 		for _, h := range r.holders {
+			p.expires(since.Add(max(reclaimWait, h.job.MoveCost)))
+			if h.job.Guard > 0 && !h.start.IsZero() {
+				p.expires(h.start.Add(min(h.job.Guard, reclaimMaxGuard)))
+			}
 			switch {
 			case h.stopping && !h.overdue && h.stopCause == "rank" && h.stopFor == j.ID:
 				credit = append(credit, h)
@@ -909,7 +927,12 @@ func (h *holder) guarded(now time.Time) bool {
 // (preemptionProtected): work stopped twice by production isn't stopped
 // again within the stop grace of its new start.
 func (p *pass) protected(h *holder) bool {
-	return h.job.PreemptionCount >= 2 && !h.started.IsZero() && p.now.Before(h.started.Add(stopGrace))
+	if h.job.PreemptionCount < 2 || h.started.IsZero() {
+		return false
+	}
+	until := h.started.Add(stopGrace)
+	p.expires(until)
+	return p.now.Before(until)
 }
 
 // fewest is the smallest set of candidates, taken in order, whose release

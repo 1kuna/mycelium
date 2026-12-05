@@ -263,13 +263,16 @@ func TestItem4Replay(t *testing.T) {
 		},
 	}
 	open := item4ScenarioTrace(t, openScenarioQueue)
-	offers := 0
+	offers, stops := 0, 0
 	trace, err := scenario.Replay(t.Context(), t.TempDir(), open, script, scenario.ReplayOptions{
 		Observe: func(path string, _, reply any) {
 			if path == "/api/workers/checkin" {
 				for _, d := range reply.(*scenario.Reply).Attempts {
 					if d.Job != nil {
 						offers++
+					}
+					if d.Stop {
+						stops++
 					}
 				}
 			}
@@ -278,7 +281,7 @@ func TestItem4Replay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(trace.Refused) != 0 || offers < 2 || trace.Fill.Done != 2 {
-		t.Fatalf("expected both measured runs to be offered and completed: offers=%d trace=%+v", offers, trace)
+	if len(trace.Refused) != 0 || stops != 0 || offers < 2 || trace.Fill.Done != 2 {
+		t.Fatalf("expected both measured runs to finish without a stop: offers=%d stops=%d trace=%+v", offers, stops, trace)
 	}
 }

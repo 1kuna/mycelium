@@ -200,17 +200,6 @@ func (m *Machine) configuredCPUAllowance() int {
 	return max(m.EffectiveCPUCores, m.cpuCapacityBeforeControl)
 }
 
-func (q *Queue) cpuAfterReleases(m *Machine, jobs []*Job, preparationCores int) Machine {
-	copy := *m
-	releasedJobs := map[*Job]bool{}
-	for _, j := range jobs {
-		releasedJobs[j] = true
-	}
-	copy.CPUInUseCores = max(0, q.hostCPUInUse(m, releasedJobs, preparationCores > 0))
-	copy.FreeCPUCores = max(0, copy.EffectiveCPUCores-copy.CPUInUseCores)
-	return copy
-}
-
 func cpuTargetReason(m *Machine) string {
 	if cpuIsolationDiagnostic(m.CPUIsolation) == cpuIsolationUnavailable {
 		return cpuIsolationUnavailable + ": " + rejectionMessages[cpuIsolationUnavailable]

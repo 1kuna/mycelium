@@ -463,6 +463,8 @@ type SpecProjection struct {
 }
 
 type Job struct {
+	StartBudget    string   `json:"start_budget,omitempty"`
+	PlanAgeSeconds *float64 `json:"plan_age_seconds,omitempty"`
 	// Set at the start gate for resumable model jobs. Each identity commits to
 	// the exact names, sizes and SHA-256 digests of one staged model tree.
 	ResolvedModelSnapshots map[string]string `json:"resolved_model_snapshots,omitempty"`
@@ -527,8 +529,6 @@ type Job struct {
 
 	RecoveredResults    []RecoveredResult    `json:"recovered_results,omitempty"`
 	PlacementIntent     *PlacementIntent     `json:"placement_intent,omitempty"`
-	VariantEligibility  []VariantEligibility `json:"variant_eligibility,omitempty"`
-	VariantAdvice       []string             `json:"variant_advice,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
@@ -571,9 +571,8 @@ type Job struct {
 
 	ProductionBackoff map[string]ProductionBackoff `json:"production_backoff,omitempty"`
 
-	PriorityPolicy   PriorityMatch     `json:"priority_policy"`
-	ModelLimits      *ModelLimits      `json:"model_limits,omitempty"`
-	DeadlineGuidance *DeadlineGuidance `json:"deadline_guidance,omitempty"`
+	PriorityPolicy PriorityMatch `json:"priority_policy"`
+	ModelLimits    *ModelLimits  `json:"model_limits,omitempty"`
 	// Job GET projection only: declared, learned and used per dimension.
 	Resources      []ResourceBasis `json:"resources,omitempty"`
 	ExecutionCause *RuntimeCause   `json:"execution_cause,omitempty"`
@@ -1005,6 +1004,7 @@ type RestartGraceStatus struct {
 }
 
 type Snapshot struct {
+	PlanAgeSeconds     *float64            `json:"plan_age_seconds,omitempty"`
 	Idle               *IdleReport         `json:"idle,omitempty"`
 	Summary            *StatusSummary      `json:"summary,omitempty"`
 	IdleHistoryStorage *IdleHistoryStorage `json:"idle_history_storage,omitempty"`
@@ -1032,7 +1032,6 @@ type Snapshot struct {
 	WorkCurves        []WorkObservation    `json:"work_curves"`
 	PriorityPolicy    PriorityPolicyRecord `json:"priority_policy"`
 	// Host and device fences, each one hold record.
-	Holds    []Hold      `json:"holds"`
 	Now      time.Time   `json:"now"`
 	Usage    UsageReport `json:"usage"`
 	Warning  string      `json:"warning,omitempty"`

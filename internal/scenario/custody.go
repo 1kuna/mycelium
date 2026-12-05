@@ -2,6 +2,7 @@ package scenario
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -320,12 +321,13 @@ func (suite suite) custody(t *testing.T) {
 		if got := deviceTrace(t, func(*Spec) {}); got != shared {
 			t.Errorf("control: offers %q, want %q", got, shared)
 		}
-		for name, mark := range map[string]func(*Spec){
+		spellings := map[string]func(*Spec){
 			"wire exclusive_device":     func(s *Spec) { s.ExclusiveDevice = true },
 			"advanced exclusive_device": func(s *Spec) { s.Advanced = &Advanced{ExclusiveDevice: true} },
 			"advanced exclusive device": func(s *Spec) { s.Advanced = &Advanced{Exclusive: "device"} },
-		} {
-			if got := deviceTrace(t, mark); got != exclusive {
+		}
+		for _, name := range slices.Sorted(maps.Keys(spellings)) {
+			if got := deviceTrace(t, spellings[name]); got != exclusive {
 				t.Errorf("%s: offers %q, want %q", name, got, exclusive)
 			}
 		}

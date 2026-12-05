@@ -67,8 +67,7 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 			reason = "its native check " + ShortID(j.ID) + " is running on " + host
 		default:
 			reason = "its native check " + ShortID(j.ID) + " on " + host + " is " + j.State
-			copy := *j
-			if h := q.waitHold(&copy); h != nil {
+			if h := q.jobStatusHold(j); h != nil && h.Detail != "" {
 				detail := compactLine(h.Detail)
 				if h.code == "memory" {
 					// A check is bound to one target. Keep the measured

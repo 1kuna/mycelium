@@ -194,7 +194,6 @@ cpu_demand.go	cpuWorkIdentity
 cpu_demand.go	recordCPUDemand
 cpu_isolation.go	cpuIsolationDiagnostic
 current_protocol.go	validateCurrentCheckin
-deadline_guidance.go	deadlineGuidance
 declared_isolation.go	ValidateNativeIsolation
 declared_isolation.go	jobNativeIsolationStatus
 declared_isolation.go	nativeCIRequired
@@ -399,7 +398,6 @@ fairness.go	validateJobExclusions
 fairness.go	validateProjectCapacity
 fairness.go	validateProjectPlacement
 fairness.go	validateProjectPolicies
-fairness.go	waitHold
 fairness.go	weight
 fan_out.go	childFanOut
 fan_out.go	fanOutCapHold
@@ -507,17 +505,14 @@ history_retention.go	loadExpiredLearning
 history_retention.go	pruneJobHistory
 history_retention.go	settleLegacyReplay
 hold.go	newHold
-hold.go	operatorHolds
 hold.go	pauseHold
 hold.go	reasonHold
-hold.go	sortHolds
 host_avoidance.go	avoidHost
 host_avoidance.go	hostCooldown
 host_avoidance.go	recordAttemptAvoidance
 host_avoidance.go	recordSharedHostStop
 host_cpu.go	configuredCPUAllowance
 host_cpu.go	cores
-host_cpu.go	cpuAfterReleases
 host_cpu.go	cpuCapacity
 host_cpu.go	cpuFits
 host_cpu.go	cpuKeepsReservation
@@ -567,7 +562,6 @@ host_maintenance.go	registerHostMaintenance
 host_maintenance.go	registerMaintenanceHost
 host_memory.go	freshFor
 host_memory.go	hostFitFailure
-host_memory.go	hostFits
 host_memory.go	hostGrowth
 host_memory.go	hostID
 host_memory.go	hostJobCharge
@@ -808,15 +802,12 @@ memory_pools.go	workerRAMGate
 memory_pools.go	workerRAMGateFor
 memory_pools.go	workerUsesMemoryPools
 memory_pressure.go	pressureStoppedBefore
-memory_room.go	afterReleases
 memory_room.go	freshAt
 memory_room.go	hostLiveCapacity
 memory_room.go	hostMemoryAllowanceSource
 memory_room.go	hostMemoryRoom
 memory_room.go	hostMemoryTerms
 memory_room.go	hostReading
-memory_room.go	hostRoomAfter
-memory_room.go	jobRelease
 memory_room.go	resolveHostAllowance
 memory_room.go	workerLiveReading
 memory_stop.go	usesAttemptStopForecast
@@ -954,7 +945,6 @@ placement_preferences.go	matchesHostPin
 placement_preferences.go	placementPreferences
 placement_preferences.go	workerLocalLiteral
 placement_preferences.go	workerLocalPlacementPath
-placement_status.go	placementStatus
 placement_status.go	placementStrings
 placement_status.go	placementTargets
 placement_status.go	recordPlacementDecision
@@ -966,12 +956,9 @@ placement_wait.go	maintainDeadEndWaits
 planner_snapshot.go	checkinPlannerOffers
 planner_snapshot.go	observePlacementHealth
 planner_status.go	holdReason
-planner_status.go	jobHold
 planner_status.go	memoryMemberFloor
 planner_status.go	plannerHold
 planner_status.go	qualificationPlacement
-planner_status.go	queueProjection
-planner_status.go	statusPlan
 portability.go	Portability
 portability.go	sortedPortabilityKeys
 portability.go	targetLabel
@@ -1324,7 +1311,6 @@ scarce_host_yield.go	yieldMatches
 scarce_host_yield.go	yieldPlacementAllows
 scarce_host_yield.go	yieldReleasePending
 schedule.go	expired
-schedule.go	fits
 schedule.go	fitsResources
 schedule.go	fitsResourcesChecked
 schedule.go	fitsTargetResourcesChecked
@@ -1408,7 +1394,6 @@ status_read.go	clone
 status_read.go	evictJobSnapshot
 status_read.go	findObservationJob
 status_read.go	indexStatusHistory
-status_read.go	initStatusPlanning
 status_read.go	invalidateDependentSnapshots
 status_read.go	invalidateJobSnapshot
 status_read.go	invalidateReleaseSnapshots
@@ -1423,14 +1408,11 @@ status_read.go	statusSnapshotGeneration
 status_read.go	statusSnapshotOptions
 status_read.go	storeStatusHistory
 status_read.go	trimJobSnapshots
-status_view.go	projectJob
-status_view.go	projectJobDiagnostics
 status_view.go	projectReleasedJobReason
 status_view.go	projectStatusJob
 status_view.go	projectStatusLifecycle
 status_view.go	projectStatusMachine
 status_view.go	statusStopReason
-status_view.go	statusWaitingReason
 storage_envelope.go	add
 storage_envelope.go	margin
 storage_envelope.go	need
@@ -1459,7 +1441,6 @@ submission.go	validateSubmissionKey
 submission_advice.go	captureResolveSnapshot
 submission_advice.go	captureResolveView
 submission_advice.go	planner
-submission_advice.go	submitWithDeadlineGuidance
 submit_verification.go	verifySubmissionInputs
 submit_verification.go	verifySubmissionManifest
 target_payload.go	ValidateTargetPortability
@@ -1488,7 +1469,6 @@ usage.go	targetUsage
 variant_status.go	extensionRegistrationWarnings
 variant_status.go	jobHasVariants
 variant_status.go	parityHostListHolds
-variant_status.go	projectVariantEligibility
 variant_status.go	variantParityHold
 variant_status.go	variantParityReason
 wait_index.go	observationPriority

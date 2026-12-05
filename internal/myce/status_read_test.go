@@ -1,55 +1,89 @@
 package myce
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestStatusReadPlanningEquivalence(t *testing.T) {
-	for _, occupied := range []bool{true, false} {
-		t.Run(fmt.Sprintf("occupied=%v", occupied), func(t *testing.T) {
-			q, _ := candidateCostFixture(t)
-			// Keep both CPU and accelerator demand, constrained execution history,
-			// occupied workers and learned curves; a smaller backlog is sufficient to
-			// compare every response field against the original unindexed projection.
-			for id, job := range q.s.Jobs {
-				if job.State == "queued" && id > "queued-009" {
-					delete(q.s.Jobs, id)
-				} else if job.State == "queued" {
-					// Equivalent occupied workers otherwise produce arbitrary diagnostic
-					// tie winners as the two captures iterate independent maps.
-					job.Spec.AllowedMachines = []string{"worker-0"}
-				}
-				if !occupied && job.State == "running" {
-					delete(q.s.Jobs, id)
-				}
+	q, clock := fixture(t)
+	first := submit(t, q, cpuSpec(1, 0))
+	id := first.ID
+	check := func(kind string, age float64) {
+		t.Helper()
+		var detail Job
+		if err := json.Unmarshal([]byte(statusViewResponse(t, q, "/api/jobs/"+id)), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail.Hold == nil || detail.Hold.Kind != kind || detail.PlanAgeSeconds == nil || *detail.PlanAgeSeconds != age {
+			t.Fatalf("detail differs from %s at %.1fs: hold=%+v code=%q age=%v", kind, age, detail.Hold, detail.DiagnosticCode, detail.PlanAgeSeconds)
+		}
+		for _, query := range []string{"", "?sections=jobs&project=" + first.Spec.Project, "?detail=full"} {
+			status := readStatusOptions(t, q, query)
+			if len(status.Jobs) != 1 || status.Jobs[0].ID != id || !reflect.DeepEqual(status.Jobs[0].Hold, detail.Hold) || !reflect.DeepEqual(status.PlanAgeSeconds, detail.PlanAgeSeconds) {
+				t.Fatalf("%s: status reason or plan age differs from detail", query)
 			}
-			q.refreshHostMemory()
-			q.refreshHostCPU()
-			before, _, err := q.captureObservation("")
-			if err != nil {
-				t.Fatal(err)
-			}
-			after, _, err := q.captureObservation("")
-			if err != nil {
-				t.Fatal(err)
-			}
-			before.observationLive = nil
-			want := before.projectSnapshot(true)
-			after.memoryPlanning = newMemoryPlanningCache()
-			got := after.projectSnapshot(true)
-			if !reflect.DeepEqual(want, got) {
-				for i := range want.Jobs {
-					if len(want.Jobs) == len(got.Jobs) && !reflect.DeepEqual(want.Jobs[i], got.Jobs[i]) {
-						w, _ := json.Marshal(want.Jobs[i])
-						g, _ := json.Marshal(got.Jobs[i])
-						t.Fatalf("immutable planning changed job %s:\nbefore: %s\nafter: %s", want.Jobs[i].ID, w, g)
-					}
-				}
-				t.Fatal("immutable planning changed non-job response fields")
-			}
-		})
+		}
+		wait, err := deliveryClient(t, q).WaitBatch(t.Context(), []string{id}, nil, 0)
+		if err != nil || len(wait.Jobs) != 1 || !reflect.DeepEqual(wait.Jobs[0].Hold, detail.Hold) || !reflect.DeepEqual(wait.Jobs[0].PlanAgeSeconds, detail.PlanAgeSeconds) {
+			t.Fatalf("wait reason or plan age differs from detail: %+v (%v)", wait, err)
+		}
 	}
+
+	// An inventory commit changes the reason for an untouched waiting job.
+	check("no_eligible_host", 0)
+	m := m3Machine()
+	if err := setMaintenance(t, q, hostID(&m), "disable"); err != nil {
+		t.Fatal(err)
+	}
+	machineCheck(t, q, m)
+	if err := setMaintenance(t, q, hostID(&m), "resume"); err != nil {
+		t.Fatal(err)
+	}
+	check("waiting_for_worker", 0)
+	if err := q.update(func() error {
+		q.avoidHost(q.touchJob(id), &m, "fixture cooldown", time.Second)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check("waiting_for_room", 0)
+	before := q.publishedPlan.Load()
+	clock.Advance(time.Second)
+	if !before.validUntil.Equal(clock.Now()) {
+		t.Fatalf("validUntil %v, want cooldown expiry %v", before.validUntil, clock.Now())
+	}
+	check("waiting_for_worker", 0)
+	if after := q.publishedPlan.Load(); after == before || after.generation != before.generation {
+		t.Fatal("expiry did not replan the same committed generation")
+	}
+
+	// A durable commit is already newer than the read plan while its solve
+	// is blocked. A read whose deadline expires must report the refresh.
+	solved, resume := make(chan struct{}), make(chan struct{})
+	q.observeReplan = func() { close(solved); <-resume }
+	reply := make(chan error, 1)
+	clock.Advance(time.Millisecond)
+	go func() { reply <- setMaintenance(t, q, hostID(&m), "disable") }()
+	select {
+	case <-solved:
+	case err := <-reply:
+		t.Fatalf("writer did not replan: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	old, _, err := q.jobSnapshotCapture(id, ctx)
+	cancel()
+	close(resume)
+	if writeErr := <-reply; writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	q.observeReplan = nil
+	if err != nil || old == nil || old.Hold == nil || old.QueueOrder != 0 || !strings.Contains(JobReason(old), "plan is being refreshed") {
+		t.Fatalf("read at refresh deadline: %+v (%v)", old, err)
+	}
+	check("needs_owner", 0)
 }

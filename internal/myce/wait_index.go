@@ -13,14 +13,17 @@ import (
 
 // WaitState is a scalar public observation, never an execution/diagnostic payload.
 type WaitState struct {
-	ID        string        `json:"id"`
-	State     string        `json:"state"`
-	Reason    string        `json:"reason,omitempty"`
-	Revision  uint64        `json:"revision"`
-	Spec      *WaitSpec     `json:"spec,omitempty"`
-	StartedAt *time.Time    `json:"started_at,omitempty"`
-	Finding   *JobFinding   `json:"finding,omitempty"`
-	Stall     *AttemptStall `json:"stall,omitempty"`
+	Hold           *Hold         `json:"hold,omitempty"`
+	PlanAgeSeconds *float64      `json:"plan_age_seconds,omitempty"`
+	ID             string        `json:"id"`
+	State          string        `json:"state"`
+	Reason         string        `json:"reason,omitempty"`
+	DiagnosticCode string        `json:"diagnostic_code,omitempty"`
+	Revision       uint64        `json:"revision"`
+	Spec           *WaitSpec     `json:"spec,omitempty"`
+	StartedAt      *time.Time    `json:"started_at,omitempty"`
+	Finding        *JobFinding   `json:"finding,omitempty"`
+	Stall          *AttemptStall `json:"stall,omitempty"`
 }
 
 // WaitSpec contains only scalar observation metadata, never execution inputs.
@@ -53,7 +56,7 @@ func (state WaitState) StatusLine() string {
 
 // Job projects bounded batch metadata for consumer observation.
 func (state WaitState) Job() *Job {
-	job := &Job{ID: state.ID, State: state.State, Reason: state.Reason, StartedAt: waitTimestamp(state.StartedAt), Finding: state.Finding, Stall: state.Stall}
+	job := &Job{ID: state.ID, State: state.State, Hold: state.Hold, PlanAgeSeconds: state.PlanAgeSeconds, Reason: state.Reason, DiagnosticCode: state.DiagnosticCode, StartedAt: waitTimestamp(state.StartedAt), Finding: state.Finding, Stall: state.Stall}
 	if state.Spec != nil {
 		job.Spec.Deadline = waitTimestamp(state.Spec.Deadline)
 		job.Spec.StartBy = waitTimestamp(state.Spec.StartBy)
@@ -81,8 +84,10 @@ func (i observationIntent) spec() Spec {
 }
 
 type waitStateIndex struct {
-	mu   sync.Mutex
-	jobs map[string]WaitState
+	queue *Queue
+	plan  *publishedPlacement
+	mu    sync.Mutex
+	jobs  map[string]WaitState
 	// Only scalar intent and immutable policy tiers, never Job payloads. This
 	// lets observation protect production without waiting for the control lock.
 	intents    map[string]observationIntent
@@ -96,13 +101,14 @@ func (q *Queue) waitIndex() *waitStateIndex {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.waitStates == nil {
-		q.waitStates = &waitStateIndex{jobs: map[string]WaitState{}, changed: make(chan struct{})}
+		q.waitStates = &waitStateIndex{queue: q, jobs: map[string]WaitState{}, changed: make(chan struct{})}
 		q.waitStates.policy = q.effectivePriorityPolicy()
 		for _, r := range q.s.Submissions {
 			if r.Kind == submissionBinding && r.Job != nil {
 				q.waitStates.setIntent(r.JobID, r.Job)
 			}
 		}
+		q.waitStates.plan = q.publishedPlan.Load()
 		for id, j := range q.s.Jobs {
 			q.waitStates.set(id, j)
 		}
@@ -118,12 +124,18 @@ func (s *waitStateIndex) set(id string, j *Job) {
 		delete(s.jobs, id)
 	} else {
 		s.setIntent(id, j)
-		next := WaitState{ID: id, State: j.State, Reason: j.Reason, StartedAt: waitTimestamp(j.StartedAt), Stall: j.currentStall()}
-		if c := j.WorkerDataCleanup; c != nil {
-			if next.Reason != "" {
-				next.Reason += "; "
+		next := WaitState{ID: id, State: j.State, Reason: statusStopReason(j), DiagnosticCode: j.DiagnosticCode, StartedAt: waitTimestamp(j.StartedAt), Stall: j.currentStall()}
+		switch j.State {
+		case "queued":
+			next.Reason, next.DiagnosticCode = "", ""
+		case "paused":
+			next.Hold = pauseHold(j)
+			if next.Hold != nil {
+				next.Reason, next.DiagnosticCode = holdReason(next.Hold), next.Hold.code
 			}
-			next.Reason += "worker data cleanup: " + c.State
+		}
+		if c := j.WorkerDataCleanup; c != nil {
+			next.Reason = appendWaitDetail(next.Reason, "worker data cleanup: "+c.State)
 		}
 		if j.State == "failed" && (!exists || old.State != "failed") {
 			next.Finding = terminalJobFinding(j)
@@ -131,7 +143,7 @@ func (s *waitStateIndex) set(id string, j *Job) {
 			next.Finding = old.Finding
 		}
 		next.Spec = &WaitSpec{Deadline: waitTimestamp(j.Spec.Deadline), StartBy: waitTimestamp(j.Spec.StartBy), ExpectedMinutes: j.Spec.ExpectedMinutes}
-		if exists && old.State == next.State && old.Reason == next.Reason && reflect.DeepEqual(old.Spec, next.Spec) && reflect.DeepEqual(old.StartedAt, next.StartedAt) && reflect.DeepEqual(old.Stall, next.Stall) {
+		if exists && old.State == next.State && old.Reason == next.Reason && old.DiagnosticCode == next.DiagnosticCode && reflect.DeepEqual(old.Hold, next.Hold) && reflect.DeepEqual(old.Spec, next.Spec) && reflect.DeepEqual(old.StartedAt, next.StartedAt) && reflect.DeepEqual(old.Stall, next.Stall) {
 			return
 		}
 		s.revision++
@@ -142,8 +154,15 @@ func (s *waitStateIndex) set(id string, j *Job) {
 	s.changed = make(chan struct{})
 }
 
-// Called under q.mu, before transaction records are discarded. Cold retained
-// history is never rescanned for each waiter or each commit.
+func appendWaitDetail(reason, detail string) string {
+	if reason == "" || detail == "" {
+		return reason + detail
+	}
+	return reason + "; " + detail
+}
+
+// Called under q.mu, before transaction records are discarded. Only live
+// queued jobs can change reason when the placement publication changes.
 func (q *Queue) publishWaitStates() {
 	if q.completionPending != nil {
 		for id := range q.records.jobs {
@@ -164,6 +183,22 @@ func (q *Queue) publishWaitStates() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if plan := q.publishedPlan.Load(); plan != s.plan {
+		revised := false
+		for id, j := range q.liveJobs() {
+			if state, ok := s.jobs[id]; ok && j.State == "queued" && state.State == "queued" && plan.reason(id) != s.plan.reason(id) {
+				s.revision++
+				state.Revision = s.revision
+				s.jobs[id] = state
+				revised = true
+			}
+		}
+		s.plan = plan
+		if revised {
+			close(s.changed)
+			s.changed = make(chan struct{})
+		}
+	}
 	policy := q.effectivePriorityPolicy() // committed tiers are immutable
 	if !reflect.DeepEqual(s.policy.Tiers, policy.Tiers) {
 		s.policy = policy
@@ -205,6 +240,17 @@ func (s *waitStateIndex) observationPriority(id string) (int, bool) {
 }
 func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) ([]WaitState, <-chan struct{}, bool, error) {
 	s.mu.Lock()
+	plan := s.plan
+	for plan != nil && !s.queue.planCurrent(plan, s.queue.clock.Now()) {
+		s.mu.Unlock()
+		published := s.queue.awaitPlanRefresh(ctx)
+		s.mu.Lock()
+		if !published {
+			plan = refreshingPlan
+			break
+		}
+		plan = s.plan
+	}
 	defer s.mu.Unlock()
 	if allocation := projectionAllocation(ctx); allocation != nil {
 		// Three fixed slices can coexist through public reply and encoding.
@@ -215,6 +261,7 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 	}
 	jobs := make([]WaitState, 0, len(request.IDs))
 	changed := false
+	planAge := plan.age(s.queue.clock.Now())
 	for _, id := range request.IDs {
 		j, ok := s.jobs[id]
 		if !ok && len(id) >= 8 {
@@ -231,6 +278,13 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 			return nil, nil, false, &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
 		}
 		changed = changed || request.After[j.ID] != j.Revision || terminal(j.State)
+		if j.State == "queued" {
+			j.Hold = plannerHold(plan.reason(j.ID))
+			changed = changed || plan == refreshingPlan
+			j.Reason = appendWaitDetail(holdReason(j.Hold), j.Reason)
+			j.DiagnosticCode = j.Hold.code
+		}
+		j.PlanAgeSeconds = planAge
 		if err := chargeProjectionValue(ctx, j); err != nil {
 			return nil, nil, false, err
 		}
@@ -239,10 +293,13 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 	return jobs, s.changed, changed, nil
 }
 func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, duration time.Duration) (WaitReply, error) {
-	// This is an HTTP transport wait, not queue/scheduler time. One bounded timer
-	// per request; cancellation releases it. State/limits use the injected Clock.
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
+	// Long polling and any plan refresh share the transport wait budget.
+	readCtx := ctx
+	if duration > 0 {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(ctx, duration)
+		defer cancel()
+	}
 	var mark int64
 	allocation := projectionAllocation(ctx)
 	if allocation != nil {
@@ -252,7 +309,7 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 		if allocation != nil {
 			allocation.rewind(mark)
 		}
-		jobs, wake, changed, err := s.readContext(ctx, request)
+		jobs, wake, changed, err := s.readContext(readCtx, request)
 		if err != nil {
 			return WaitReply{}, err
 		}
@@ -262,8 +319,8 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 		select {
 		case <-ctx.Done():
 			return WaitReply{}, ctx.Err()
-		case <-timer.C:
-			return publicWaitReply(jobs), nil
+		case <-readCtx.Done():
+			duration = 0
 		case <-wake:
 		}
 	}
