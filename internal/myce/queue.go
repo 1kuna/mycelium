@@ -141,9 +141,9 @@ type Queue struct {
 	readGeneration       *readGeneration
 	publishedReads       atomic.Pointer[publishedReadIndex]
 	publishedPlan        atomic.Pointer[publishedPlacement]
-	planGeneration       uint64     // q.mu; advances only after commit
-	readWarm             readWarmer // Decodes new published records off q.mu.
-	readRoot             *readNode  // q.mu; immutable committed input generations.
+	planGeneration       atomic.Uint64 // advances only after commit
+	readWarm             readWarmer    // Decodes new published records off q.mu.
+	readRoot             *readNode     // q.mu; immutable committed input generations.
 	readEnvironments     *EnvironmentCatalog
 	readRuntime          *observationState
 	readSamples          map[string]map[attemptKey]hostMemorySample

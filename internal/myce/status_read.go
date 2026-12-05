@@ -192,13 +192,13 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 		return "", budgetErr
 	}
 	defer finishBudget()
+	pinned := q.pinFreshRead(ctx)
 	c := &q.statusCache
 	// The shared default contains all current work and no retained history
 	// page. Response allocation/transport budgets still apply to its actual size.
 	// An entry is valid for the terminal fence of the publication it was built
 	// from; a later terminal commit publishes a new fence and misses.
 	cached := func() (string, bool, error) {
-		pinned := pinRead(ctx, q.readIndex(ctx))
 		revision, plan := q.statusRevision(pinned), q.readPlan(pinned).stamp()
 		c.mu.Lock()
 		data, captured := c.data, c.capturedAt
@@ -232,21 +232,24 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 			return "", err
 		}
 	}
-	unlock, err := requestObservationLock(ctx, &c.refresh)
-	if err != nil {
-		return "", err
-	}
-	defer unlock()
-	if data, hit, err := cached(); hit || err != nil {
-		return data, err
+	if q.readPlan(pinned) != refreshingPlan {
+		unlock, err := requestObservationLock(ctx, &c.refresh)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+		pinned = q.pinFreshRead(ctx)
+		if data, hit, err := cached(); hit || err != nil {
+			return data, err
+		}
 	}
 	allocation := projectionAllocation(ctx)
 	mark := allocation.markProjection()
 	var s Snapshot
+	var err error
 	var revision uint64
 	var plan placementStamp
 	for {
-		pinned := pinRead(ctx, q.readIndex(ctx))
 		revision, plan = q.statusRevision(pinned), q.readPlan(pinned).stamp()
 		s, err = q.publicStatusSnapshot(&statusOptions{jobs: "active"}, pinned)
 		if err != nil {
@@ -254,13 +257,14 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 		}
 		// A terminal commit published during the projection must not be
 		// answered or cached with the older generation.
-		if q.statusRevision(ctx) == revision {
+		if plan.refreshing || q.statusRevision(ctx) == revision {
 			break
 		}
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		allocation.rewindProjection(mark)
+		pinned = q.pinFreshRead(ctx)
 	}
 	captured := s.Now
 	if s.Freshness != nil {
@@ -276,10 +280,12 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	if err != nil {
 		return "", err
 	}
-	c.mu.Lock()
-	c.data, c.compact, c.expires, c.generation = string(data), string(view), q.clock.Now().Add(q.observationCacheBudget.lease(q.clock.Now().Sub(s.Now), c.hitCost)), revision
-	c.capturedAt, c.plan = captured, plan
-	c.mu.Unlock()
+	if !plan.refreshing {
+		c.mu.Lock()
+		c.data, c.compact, c.expires, c.generation = string(data), string(view), q.clock.Now().Add(q.observationCacheBudget.lease(q.clock.Now().Sub(s.Now), c.hitCost)), revision
+		c.capturedAt, c.plan = captured, plan
+		c.mu.Unlock()
+	}
 	if compact {
 		return q.statusJSONFreshness(string(view), captured, plan.at, false)
 	}
@@ -704,7 +710,7 @@ func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *
 }
 
 func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job, time.Time, bool, error) {
-	ctx := requestContext(contexts)
+	ctx := q.pinFreshRead(requestContext(contexts))
 	resolved, err := q.resolveReadJobID(ctx, id)
 	if err != nil {
 		return nil, time.Time{}, false, err
@@ -727,8 +733,7 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 		q.jobSnapshotLRU.MoveToFront(entry.position)
 	}
 	q.jobSnapshotsMu.Unlock()
-	pinned := pinRead(ctx, q.readIndex(ctx))
-	plan := q.readPlan(pinned).stamp()
+	plan := q.readPlan(ctx).stamp()
 	entry.mu.Lock()
 	data, cached, captured, hit := entry.data, entry.reply, entry.captured, entry.validAt(plan, q.clock.Now())
 	entry.mu.Unlock()
@@ -740,16 +745,20 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 				return nil, time.Time{}, false, err
 			}
 		}
-		unlock, lockErr := requestObservationLock(ctx, &entry.refresh)
-		if lockErr != nil {
-			return nil, time.Time{}, false, lockErr
+		unlock := func() {}
+		if !plan.refreshing {
+			var lockErr error
+			unlock, lockErr = requestObservationLock(ctx, &entry.refresh)
+			if lockErr != nil {
+				return nil, time.Time{}, false, lockErr
+			}
 		}
 		entry.mu.Lock()
 		data, cached, captured, hit = entry.data, entry.reply, entry.captured, entry.validAt(plan, q.clock.Now())
 		entry.mu.Unlock()
 		if !hit {
 			now := q.clock.Now()
-			out, at, captureErr := q.jobSnapshotCapture(id, pinned)
+			out, at, captureErr := q.jobSnapshotCapture(id, ctx)
 			var encoded []byte
 			if captureErr == nil {
 				encoded, captureErr = json.Marshal(out)
@@ -761,7 +770,7 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 				data, captured = string(encoded), at
 				cached = &jobSnapshotReply{data: data}
 			}
-			if valid && captureErr == nil {
+			if valid && captureErr == nil && !plan.refreshing {
 				if len(data) > jobSnapshotCacheBytes {
 					q.evictJobSnapshot(id)
 				} else {
@@ -853,13 +862,13 @@ func (q *Queue) statusSnapshotOptions(options *statusOptions, contexts ...contex
 		return q.statusSnapshotGeneration(options, ctx)
 	}
 	for {
-		index := q.publishedReads.Load()
-		revision := q.statusRevision(pinRead(ctx, index))
-		out, err := q.statusSnapshotGeneration(options, pinRead(ctx, index))
+		pinned := q.pinFreshRead(ctx)
+		revision := q.statusRevision(pinned)
+		out, err := q.statusSnapshotGeneration(options, pinned)
 		// Rebuild only when a newer publication carries a terminal commit
 		// this response missed. Between a terminal fence and its publication
 		// the commit is still in flight; the older generation answers.
-		if err != nil || q.statusRevision(ctx) == revision {
+		if err != nil || q.readPlan(pinned) == refreshingPlan || q.statusRevision(ctx) == revision {
 			return out, err
 		}
 		if err := requestContext(contexts).Err(); err != nil {

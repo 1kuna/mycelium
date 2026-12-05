@@ -178,7 +178,7 @@ func maxTime(a, b time.Time) time.Time {
 }
 
 // Encode the group's changed rows off the physical lock, then commit them.
-func (q *Queue) persistUsage(observationOnly bool) error {
+func (q *Queue) persistUsage() error {
 	var batch queueWriteBatch
 	var next *queuePersistenceUpdate
 	var stateRecord *readRecord
@@ -190,7 +190,7 @@ func (q *Queue) persistUsage(observationOnly bool) error {
 			return err
 		}
 		var err error
-		next, err = q.prepareStateWrite(&batch, observationOnly)
+		next, err = q.prepareStateWrite(&batch)
 		if err == nil && q.readRoot != nil {
 			if _, changed := next.records["state"]; changed {
 				stateRecord = q.preparePublishedStateRoot()

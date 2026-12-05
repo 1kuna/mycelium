@@ -199,7 +199,7 @@ func (q *Queue) commitPersistenceRoot(next *queuePersistenceUpdate) {
 
 // Immutable history stays in SQLite but is not rewritten by each heartbeat.
 // Encode only journaled decisions; SQLite sees only changed logical records.
-func (q *Queue) prepareStateWrite(batch *queueWriteBatch, observationOnly bool) (*queuePersistenceUpdate, error) {
+func (q *Queue) prepareStateWrite(batch *queueWriteBatch) (*queuePersistenceUpdate, error) {
 	if q.persistencePageBytes <= 0 {
 		return nil, fmt.Errorf("queue persistence page size is not initialized")
 	}
@@ -240,41 +240,37 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch, observationOnly bool) 
 		batch.add("CREATE TABLE IF NOT EXISTS queue_state (key TEXT PRIMARY KEY, data BLOB NOT NULL)")
 		batch.add("DELETE FROM queue_state")
 	}
-	if observationOnly {
-		update.stateSize, update.stateFields = q.persistedStateSize, q.persistedStateFields
+	stateRoot := queueBase(q.s, false)
+	if q.inputClaimRows {
+		stateRoot.FileInputClaims = nil
+	}
+	base, err := q.encodeStateRoot(stateRoot)
+	if err != nil {
+		return nil, err
+	}
+	update.stateSize = base.size()
+	if update.stateSize > q.persistencePageBytes {
+		update.stateFields, err = base.split(q.persistencePageBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	stateData := update.stateFields[""]
+	if len(update.stateFields) <= 1 {
+		stateData = base.assemble()
+	}
+	// Only the small SQLite root belongs in the record journal. Keep its
+	// detached fields and logical size in the same pending commit instead.
+	next["state"] = stateData
+	if len(update.stateFields) > 1 || len(q.persistedStateFields) > 1 {
+		err = q.writeFields("state", q.persisted["state"], stateData, batch, update.stateFields)
+	} else if bytes.Equal(stateData, q.persisted["state"]) {
+		next["state"] = q.persisted["state"]
 	} else {
-		stateRoot := queueBase(q.s, false)
-		if q.inputClaimRows {
-			stateRoot.FileInputClaims = nil
-		}
-		base, err := q.encodeStateRoot(stateRoot)
-		if err != nil {
-			return nil, err
-		}
-		update.stateSize = base.size()
-		if update.stateSize > q.persistencePageBytes {
-			update.stateFields, err = base.split(q.persistencePageBytes)
-			if err != nil {
-				return nil, err
-			}
-		}
-		stateData := update.stateFields[""]
-		if len(update.stateFields) <= 1 {
-			stateData = base.assemble()
-		}
-		// Only the small SQLite root belongs in the record journal. Keep its
-		// detached fields and logical size in the same pending commit instead.
-		next["state"] = stateData
-		if len(update.stateFields) > 1 || len(q.persistedStateFields) > 1 {
-			err = q.writeFields("state", q.persisted["state"], stateData, batch, update.stateFields)
-		} else if bytes.Equal(stateData, q.persisted["state"]) {
-			next["state"] = q.persisted["state"]
-		} else {
-			putCompact("state", stateData)
-		}
-		if err != nil {
-			return nil, err
-		}
+		putCompact("state", stateData)
+	}
+	if err != nil {
+		return nil, err
 	}
 	for id := range q.records.inputClaims {
 		key := inputClaimRowPrefix + id

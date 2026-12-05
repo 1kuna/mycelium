@@ -15,7 +15,7 @@ import (
 // of retained execution payloads. Only a private row and its encoding are live
 // at once. The ordering index is proportional to job count, not payload size.
 func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, options statusOptions) {
-	ctx := pinRead(r.Context(), q.publishedReads.Load())
+	ctx := q.pinFreshRead(r.Context())
 	ctx, finish, err := q.requestBudgets.projectionContext(ctx)
 	if err != nil {
 		respond(w, nil, err)

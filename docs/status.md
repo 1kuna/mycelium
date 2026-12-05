@@ -99,8 +99,10 @@ be traced to one side.
 
 ## Placement and fault evidence
 
-Status, wait and run use the same committed fleet plan. `plan_age_seconds`
-reports time since the queue made that plan. A job awaiting its first plan
+Status, wait and run use the same committed fleet plan.
+If the read deadline expires during a refresh, queued jobs say the placement
+plan is being refreshed.
+`plan_age_seconds` reports time since the queue made that plan. A job awaiting its first plan
 shows `waiting_for_worker` with “not yet planned”. The eight kinds and their
 actions are listed in [Holds](../skills/mycelium/references/waiting.md#holds).
 `start_budget` reports the remaining production start budget when applicable.

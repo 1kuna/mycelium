@@ -887,6 +887,7 @@ type readFreshness struct {
 }
 type committedReadCapture struct {
 	generation    *readGeneration
+	plan          *publishedPlacement
 	environments  *EnvironmentCatalog
 	runtime       *observationState
 	source        *Queue
@@ -903,7 +904,6 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 	source := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true}
-	source.publishedPlan.Store(q.publishedPlan.Load())
 	source.hostMemoryLedgers = q.hostMemoryLedgers
 	source.sharedFilesBlocked = !q.sharedFilesReady()
 	q.fleetCadenceMu.Lock()
@@ -925,7 +925,7 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 			hostMemoryAllowanceActive: m.hostMemoryAllowanceActive, hostRAMGateSeen: m.hostRAMGateSeen}
 		fresh[key] = readFreshness{m.LastSeen, q.unreported[key]}
 	}
-	return &committedReadCapture{generation: generation, environments: environments, runtime: runtime, source: source,
+	return &committedReadCapture{generation: generation, plan: q.publishedPlan.Load(), environments: environments, runtime: runtime, source: source,
 		contactInputs: q.captureContactInputs(source.clock), ledgers: ledgers, fresh: fresh,
 		retained: len(q.s.Jobs), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
 }
@@ -933,7 +933,7 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 // Reference walks, cancellation, capacity scans and recursive copying run on
 // an immutable private source after releasing the live queue mutex.
 func (q *Queue) captureReadObservation(id string, options *statusOptions, contexts ...context.Context) (*Queue, fileStoreObservation, error) {
-	ctx := requestContext(contexts)
+	ctx := q.pinFreshRead(requestContext(contexts))
 	var capture *committedReadCapture
 	if published := q.readIndex(ctx); published != nil {
 		capture = published.capture
@@ -1077,7 +1077,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		simulation: base.simulation, lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
 		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true, statusReadRoot: capture.generation.root}
-	source.publishedPlan.Store(base.publishedPlan.Load())
+	source.publishedPlan.Store(capture.plan)
 	source.hostMemoryLedgers = base.hostMemoryLedgers
 	source.sharedFilesBlocked = base.sharedFilesBlocked
 	source.fileCheckpoints, source.diskHost = base.fileCheckpoints, base.diskHost

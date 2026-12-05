@@ -27,13 +27,14 @@ func (p *publishedPlacement) age(now time.Time) *float64 {
 type placementStamp struct {
 	generation uint64
 	at         time.Time
+	refreshing bool
 }
 
 func (p *publishedPlacement) stamp() placementStamp {
 	if p == nil {
 		return placementStamp{}
 	}
-	return placementStamp{p.generation, p.at}
+	return placementStamp{p.generation, p.at, p == refreshingPlan}
 }
 
 func placementAge(at, now time.Time) *float64 {
@@ -46,21 +47,78 @@ func placementAge(at, now time.Time) *float64 {
 
 func (q *Queue) readPlan(ctx context.Context) *publishedPlacement {
 	if index := q.readIndex(ctx); index != nil {
-		return index.capture.source.publishedPlan.Load()
+		return index.capture.plan
 	}
 	return q.publishedPlan.Load()
 }
 
-// Called once the writer's data is durable. Keep the writer turn during the
-// solve, so readers can finish using the previous complete read publication.
-func (q *Queue) publishPlacement() {
-	now := q.clock.Now()
-	current := q.publishedPlan.Load()
-	if current != nil && current.generation == q.planGeneration &&
-		(current.validUntil.IsZero() || now.Before(current.validUntil)) {
-		return
+var refreshingPlan = &publishedPlacement{}
+
+func (q *Queue) planCurrent(p *publishedPlacement, now time.Time) bool {
+	return p != nil && p.generation == q.planGeneration.Load() &&
+		(p.validUntil.IsZero() || now.Before(p.validUntil))
+}
+
+func (q *Queue) pinFreshRead(ctx context.Context) context.Context {
+	if _, pinned := ctx.Value(pinnedReadKey{}).(*publishedReadIndex); pinned {
+		return ctx
 	}
-	next := &publishedPlacement{generation: q.planGeneration, at: now}
+	for {
+		index := q.publishedReads.Load()
+		if index == nil || index.capture.plan == nil || q.planCurrent(index.capture.plan, q.clock.Now()) {
+			return pinRead(ctx, index)
+		}
+		if q.awaitPlanRefresh(ctx) {
+			continue
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			// The refresh wait used the deadline. Render the bounded, immutable
+			// capture with a refresh reason so no stale placement can escape.
+			ctx = context.WithoutCancel(ctx)
+		}
+		next, capture := *index, *index.capture
+		capture.plan = refreshingPlan
+		next.capture = &capture
+		return pinRead(ctx, &next)
+	}
+}
+
+func (q *Queue) awaitPlanRefresh(ctx context.Context) bool {
+	done := q.requestPlanRefresh()
+	if done == nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-done:
+		return true
+	}
+}
+
+// The writer can refresh the plan over the same durable queue publication.
+func (q *Queue) refreshPlacement() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.stopping.Load() && q.publishPlacement() {
+		q.publishWaitStates()
+		if index := q.publishedReads.Load(); index != nil {
+			next, capture := *index, *index.capture
+			capture.plan = q.publishedPlan.Load()
+			next.capture = &capture
+			q.publishedReads.Store(&next)
+		}
+	}
+}
+
+// Called once the writer's data is durable. Keep the writer turn during the
+// solve, so the published read capture and the plan have matching facts.
+func (q *Queue) publishPlacement() bool {
+	now := q.clock.Now()
+	if q.planCurrent(q.publishedPlan.Load(), now) {
+		return false
+	}
+	next := &publishedPlacement{generation: q.planGeneration.Load(), at: now}
 	deadline := func(t time.Time) {
 		if t.After(now) && (next.validUntil.IsZero() || t.Before(next.validUntil)) {
 			next.validUntil = t
@@ -90,6 +148,7 @@ func (q *Queue) publishPlacement() {
 		}
 	}
 	q.publishedPlan.Store(next)
+	return true
 }
 
 // Time-only changes to the queue facts lowered by placementSnapshot.
@@ -175,6 +234,9 @@ func (p *publishedPlacement) order(id string) int {
 }
 
 func (p *publishedPlacement) reason(id string) placement.Reason {
+	if p == refreshingPlan {
+		return startingReason("", "plan_refreshing", "placement plan is being refreshed")
+	}
 	if p != nil {
 		if waiting, ok := p.plan.Waiting[id]; ok {
 			return waiting

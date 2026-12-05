@@ -161,7 +161,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		extra := usage || options.jobs != "active"
 		ctx := r.Context()
 		if extra {
-			ctx = pinRead(ctx, a.Queue.readIndex(ctx))
+			ctx = a.Queue.pinFreshRead(ctx)
 		}
 		if err == nil {
 			var data string

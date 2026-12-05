@@ -84,7 +84,7 @@ func (i observationIntent) spec() Spec {
 }
 
 type waitStateIndex struct {
-	clock Clock
+	queue *Queue
 	plan  *publishedPlacement
 	mu    sync.Mutex
 	jobs  map[string]WaitState
@@ -101,7 +101,7 @@ func (q *Queue) waitIndex() *waitStateIndex {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.waitStates == nil {
-		q.waitStates = &waitStateIndex{clock: q.clock, jobs: map[string]WaitState{}, changed: make(chan struct{})}
+		q.waitStates = &waitStateIndex{queue: q, jobs: map[string]WaitState{}, changed: make(chan struct{})}
 		q.waitStates.policy = q.effectivePriorityPolicy()
 		for _, r := range q.s.Submissions {
 			if r.Kind == submissionBinding && r.Job != nil {
@@ -240,6 +240,17 @@ func (s *waitStateIndex) observationPriority(id string) (int, bool) {
 }
 func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) ([]WaitState, <-chan struct{}, bool, error) {
 	s.mu.Lock()
+	plan := s.plan
+	for plan != nil && !s.queue.planCurrent(plan, s.queue.clock.Now()) {
+		s.mu.Unlock()
+		published := s.queue.awaitPlanRefresh(ctx)
+		s.mu.Lock()
+		if !published {
+			plan = refreshingPlan
+			break
+		}
+		plan = s.plan
+	}
 	defer s.mu.Unlock()
 	if allocation := projectionAllocation(ctx); allocation != nil {
 		// Three fixed slices can coexist through public reply and encoding.
@@ -250,10 +261,7 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 	}
 	jobs := make([]WaitState, 0, len(request.IDs))
 	changed := false
-	var planAge *float64
-	if s.clock != nil {
-		planAge = s.plan.age(s.clock.Now())
-	}
+	planAge := plan.age(s.queue.clock.Now())
 	for _, id := range request.IDs {
 		j, ok := s.jobs[id]
 		if !ok && len(id) >= 8 {
@@ -271,7 +279,8 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 		}
 		changed = changed || request.After[j.ID] != j.Revision || terminal(j.State)
 		if j.State == "queued" {
-			j.Hold = plannerHold(s.plan.reason(j.ID))
+			j.Hold = plannerHold(plan.reason(j.ID))
+			changed = changed || plan == refreshingPlan
 			j.Reason = appendWaitDetail(holdReason(j.Hold), j.Reason)
 			j.DiagnosticCode = j.Hold.code
 		}
@@ -284,10 +293,13 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 	return jobs, s.changed, changed, nil
 }
 func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, duration time.Duration) (WaitReply, error) {
-	// This is an HTTP transport wait, not queue/scheduler time. One bounded timer
-	// per request; cancellation releases it. State/limits use the injected Clock.
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
+	// Long polling and any plan refresh share the transport wait budget.
+	readCtx := ctx
+	if duration > 0 {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(ctx, duration)
+		defer cancel()
+	}
 	var mark int64
 	allocation := projectionAllocation(ctx)
 	if allocation != nil {
@@ -297,7 +309,7 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 		if allocation != nil {
 			allocation.rewind(mark)
 		}
-		jobs, wake, changed, err := s.readContext(ctx, request)
+		jobs, wake, changed, err := s.readContext(readCtx, request)
 		if err != nil {
 			return WaitReply{}, err
 		}
@@ -307,7 +319,7 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 		select {
 		case <-ctx.Done():
 			return WaitReply{}, ctx.Err()
-		case <-timer.C:
+		case <-readCtx.Done():
 			duration = 0
 		case <-wake:
 		}

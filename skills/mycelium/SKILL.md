@@ -191,6 +191,8 @@ file. `upload_stalled` means the transfer timed out and is retrying.
 `myce status JOB_ID` prints one line with the state, the current reason and
 the next action when the queue has one. Follow the action. Status, wait and run
 use the same committed fleet plan. `plan_age_seconds` is the age of that plan.
+If the read deadline expires during a refresh, queued jobs say the placement
+plan is being refreshed.
 A job awaiting its first plan shows `waiting_for_worker` with “not yet planned”.
 Host memory shows the latest observed room.
 

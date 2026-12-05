@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,7 +20,7 @@ func TestStatusReadPlanningEquivalence(t *testing.T) {
 			t.Fatal(err)
 		}
 		if detail.Hold == nil || detail.Hold.Kind != kind || detail.PlanAgeSeconds == nil || *detail.PlanAgeSeconds != age {
-			t.Fatalf("detail differs from %s at %.1fs: %+v", kind, age, detail)
+			t.Fatalf("detail differs from %s at %.1fs: hold=%+v code=%q age=%v", kind, age, detail.Hold, detail.DiagnosticCode, detail.PlanAgeSeconds)
 		}
 		for _, query := range []string{"", "?sections=jobs&project=" + first.Spec.Project, "?detail=full"} {
 			status := readStatusOptions(t, q, query)
@@ -50,23 +51,20 @@ func TestStatusReadPlanningEquivalence(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	check("waiting_for_room", 0)
 	before := q.publishedPlan.Load()
 	clock.Advance(time.Second)
 	if !before.validUntil.Equal(clock.Now()) {
 		t.Fatalf("validUntil %v, want cooldown expiry %v", before.validUntil, clock.Now())
 	}
-	check("waiting_for_room", 1)
-	if err := q.updateTransactionMode(context.Background(), func() error { return nil }, false, nil, true); err != nil {
-		t.Fatal(err)
-	}
+	check("waiting_for_worker", 0)
 	if after := q.publishedPlan.Load(); after == before || after.generation != before.generation {
 		t.Fatal("expiry did not replan the same committed generation")
 	}
-	check("waiting_for_worker", 0)
 
-	// Hold the new solve before indexing and publishing it. Readers still
-	// see the preceding generation and its age, including the start index.
-	solved, resume := make(chan struct{}), make(chan struct{}, 1)
+	// A durable commit is already newer than the read plan while its solve
+	// is blocked. A read whose deadline expires must report the refresh.
+	solved, resume := make(chan struct{}), make(chan struct{})
 	q.observeReplan = func() { close(solved); <-resume }
 	reply := make(chan error, 1)
 	clock.Advance(time.Millisecond)
@@ -76,14 +74,16 @@ func TestStatusReadPlanningEquivalence(t *testing.T) {
 	case err := <-reply:
 		t.Fatalf("writer did not replan: %v", err)
 	}
-	old, _, err := q.jobSnapshotCapture(id)
-	resume <- struct{}{}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	old, _, err := q.jobSnapshotCapture(id, ctx)
+	cancel()
+	close(resume)
 	if writeErr := <-reply; writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	q.observeReplan = nil
-	if err != nil || old == nil || old.Hold == nil || old.Hold.Kind != "waiting_for_worker" || old.QueueOrder != 1 || old.PlanAgeSeconds == nil || *old.PlanAgeSeconds != 0.001 {
-		t.Fatalf("read during replan: %+v (%v)", old, err)
+	if err != nil || old == nil || old.Hold == nil || old.QueueOrder != 0 || !strings.Contains(JobReason(old), "plan is being refreshed") {
+		t.Fatalf("read at refresh deadline: %+v (%v)", old, err)
 	}
 	check("needs_owner", 0)
 }
