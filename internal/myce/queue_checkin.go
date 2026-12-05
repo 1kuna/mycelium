@@ -124,7 +124,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 	}
 	var releaseStops []AttemptDirective
-	var shadow shadowObservation
 	var controlReply []byte
 	var controlReplyErr error
 	err = q.updateTransaction(ctx, func() error {
@@ -205,9 +204,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				keep := q.pooledBaseKeep(&m)
 				if usesMeasuredRAM(&m) {
 					keep = q.pooledKeep(&m)
-				}
-				if !measuredDarwinMemory(&m) {
-					shadow = q.shadowObservation(&m, memoryReceivedAt)
 				}
 				reply.MemoryShadowSettings = &memoryShadowSettings{KeepGB: keep, GraceSeconds: q.preemptionGrace().Seconds()}
 			}()
@@ -381,9 +377,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.acceptFaultEvidence(&m)
 		q.quarantineDeviceAttempts(&m)
 		q.observeRestartService(c.contact)
-		// Reservation accounting and offers share a writer's comparisons.
-		// A detached status projection does not persist admission evidence.
-		defer q.captureMemoryAdmissions()()
 		q.maintainPass(true)
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetInstructionWaiting(hostID(&m))
 		reply.CustodianProtocol = custodianProtocol
@@ -519,9 +512,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		releaseStops = nil
 		controlReply, controlReplyErr = json.Marshal(reply)
 	})
-	if err == nil && shadow.report != nil {
-		q.memoryShadow.observe(shadow)
-	}
 	for i := range reply.Attempts {
 		if j := reply.Attempts[i].Job; j != nil {
 			relative, e := filepath.Rel(q.root, j.Checkpoint)
