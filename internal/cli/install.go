@@ -23,13 +23,9 @@ func setupCommand(args []string) error {
 	if err := RunSetupWithInstaller(args, myce.LocalMachineProbe(), home, myce.LookupWorkerAccount, myce.Install); err != nil {
 		return err
 	}
-	if args[0] == "install" && !myce.HasSetupFlag(args[1:], "--dry-run") {
-		// An installed CLI carries this release's agent skill into each agent
-		// home on the machine; skill trouble never fails the installation.
-		if dirs := skillbundle.Dirs(home, os.Getenv("CODEX_HOME")); len(dirs) > 0 {
-			if err := skillbundle.New(myce.BuildVersion, os.Stdout).Install(dirs, false, false); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-			}
+	if dirs := skillbundle.Dirs(home, os.Getenv("CODEX_HOME")); args[0] == "install" && !myce.HasSetupFlag(args[1:], "--dry-run") && len(dirs) > 0 {
+		if err := skillbundle.New(myce.BuildVersion, os.Stdout).Install(dirs, false, false); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 		}
 	}
 	return nil

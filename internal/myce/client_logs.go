@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -42,7 +43,10 @@ func (c Client) DrainJobLogs(ctx context.Context, id string, next *int64, visit 
 	for {
 		var chunks []Log
 		path := fmt.Sprintf("/api/jobs/%s/logs?after=%d", url.PathEscape(id), *next)
-		if err := c.Call(ctx, http.MethodGet, path, nil, &chunks); err != nil {
+		if err := c.retryObservation(ctx, func(ctx context.Context, one Client) error {
+			chunks = nil
+			return one.Call(ctx, http.MethodGet, path, nil, &chunks)
+		}); err != nil {
 			return err
 		}
 		for _, chunk := range chunks {
@@ -60,13 +64,44 @@ func (c Client) DrainJobLogs(ctx context.Context, id string, next *int64, visit 
 	}
 }
 
-// WatchRun streams logs at each queue observation, including the terminal one.
-func (c Client) WatchRun(ctx context.Context, receipt *Job, observe func(*Job) error, printLog func(Log) error) (*Job, error) {
+// WatchRun follows an accepted job with the interactive wait observer and drains
+// its logs through the terminal revision. Only a failed job needs exit details.
+func (c Client) WatchRun(ctx context.Context, receipt *Job, observe func(WaitState) error, visit func(Log) error) (*Job, error) {
+	var state WaitState
 	var after int64
-	return c.WaitSubmitted(ctx, receipt, func(job *Job) error {
-		if err := observe(job); err != nil {
-			return err
-		}
-		return c.DrainJobLogs(ctx, job.ID, &after, printLog)
+	err := c.WaitJobs(ctx, nil, []string{receipt.ID}, 0, WaitObserver{
+		Receipt: receipt,
+		State: func(next WaitState, _, detailChanged bool) error {
+			state = next
+			if detailChanged {
+				if err := observe(state); err != nil {
+					return err
+				}
+			}
+			return c.DrainJobLogs(ctx, state.ID, &after, visit)
+		},
 	})
+	if err != nil && !errors.Is(err, ErrWaitJobsFailed) {
+		return nil, err
+	}
+	job := state.Job()
+	if state.State == "failed" {
+		err := c.retryObservation(ctx, func(ctx context.Context, one Client) error {
+			detail, err := one.GetJobForWait(ctx, state.ID)
+			if err == nil {
+				job.ExecutionCause = detail.ExecutionCause
+			}
+			return err
+		})
+		return job, err
+	}
+	return job, nil
+}
+
+// CommandExitCode preserves an observed command exit or reports job failure.
+func (j *Job) CommandExitCode() int {
+	if cause := j.ExecutionCause; cause != nil && cause.Class == "command_exit" && cause.ExitCode != nil && *cause.ExitCode > 0 && *cause.ExitCode <= 255 {
+		return *cause.ExitCode
+	}
+	return 1
 }

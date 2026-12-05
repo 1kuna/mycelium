@@ -153,6 +153,9 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 				if exclusion, err = q.ChangeComponentExclusion(ComponentExclusionRequest{Action: "add", Selector: "host=" + m.HostID, IfRevision: &zero, SetBy: "operator"}); err != nil {
 					t.Fatal(err)
 				}
+				if _, err := q.ChangeHostMaintenance(m.HostID, HostMaintenanceRequest{Action: "drain", Reason: "operator work"}); err != nil {
+					t.Fatal(err)
+				}
 				policy = q.s.HostMaintenance[m.HostID]
 			}
 			if custody == "pending rebase" {
@@ -200,8 +203,9 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 					t.Fatalf("closed operation still asks for an upgrade: %+v", status)
 				}
 				if status.Host == m.HostID && ((custody == "operator drain" && !strings.Contains(status.Wait, "operator")) ||
+					(exclusion.Active && !strings.Contains(status.Wait, "exclusion:"+exclusion.Selector)) ||
 					(rebase != nil && !strings.Contains(status.Wait, "operator: memory rebase"))) {
-					t.Errorf("close did not name the remaining drain owner: %+v", status)
+					t.Errorf("close did not name the remaining holds: %+v", status)
 				}
 			}
 			if exclusion.Active {
@@ -221,18 +225,19 @@ func TestFleetCloseRestoresAdmission(t *testing.T) {
 				}
 				if !slices.ContainsFunc(snapshot.Holds, func(h Hold) bool {
 					return h.Scope == m.HostID && strings.Contains(h.Reason, "component exclusion "+exclusion.Selector) &&
-						strings.Contains(h.Reason, "operator: memory rebase") && strings.Contains(h.Clears, "after the rebase")
+						strings.Contains(h.Reason, "operator: memory rebase") && strings.Contains(h.Clears, "after the rebase") &&
+						strings.HasPrefix(h.Next, "operator: remove the exclusion")
 				}) {
 					t.Errorf("snapshot maintenance hold must report both causes: %+v", snapshot.Holds)
 				}
 				if got := q.s.HostMaintenance[m.HostID]; !reflect.DeepEqual(got, policy) {
-					t.Fatalf("close changed the exclusion's drain: %+v", got)
+					t.Fatalf("close changed the operator's drain: %+v", got)
 				}
 				if _, err := q.ChangeComponentExclusion(ComponentExclusionRequest{Action: "remove", Selector: exclusion.Selector, IfRevision: &exclusion.Revision, SetBy: "operator"}); err != nil {
 					t.Fatal(err)
 				}
-				if got := q.s.HostMaintenance[m.HostID]; got.Mode != "drained" || got.DrainOwner != "" || got.Reason != "memory rebase" || q.s.ExternalMemory[m.HostID].Rebase == nil {
-					t.Fatalf("removing the exclusion must retain the operator's rebase drain: %+v", got)
+				if got := q.s.HostMaintenance[m.HostID]; !reflect.DeepEqual(got, policy) || q.s.ExternalMemory[m.HostID].Rebase == nil {
+					t.Fatalf("removing the exclusion must retain the operator's drain and rebase: %+v", got)
 				}
 			}
 			c.Advance(time.Nanosecond)

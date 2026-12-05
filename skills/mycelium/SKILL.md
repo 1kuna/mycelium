@@ -35,8 +35,6 @@ myce run --entry report --out accepted
   `pixi.lock`. The entry sends committed `HEAD`. Ignore
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
-- Profiles are retired: `myce run --profile` refuses. Move them to entries
-  once, as [setup](setup-project.md#existing-project) says.
 - Use `myce extension init FOLDER` to scaffold a version 1 extension for the
   local OS and architecture. Set the app command, check and outputs in
   `extension.yaml`, then run `myce extension check` on the target worker.
@@ -95,6 +93,8 @@ Jobs must not start containers, so run the work natively with a locked environme
 
 For an inline command, put Mycelium flags before `--` and command arguments
 after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
+  Foreground runs use the same queue observations as `myce wait` and
+  stream logs while they wait.
 
 The submitter resolves the selected adapter entry
 into a job spec and packages its source. Before submitting, check where it can run:
@@ -104,10 +104,12 @@ myce portability --adapter .mycelium/adapter.yaml --entry NAME
 myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 ```
 
-Close every gap each prints. A job only one machine kind can run is a gap
+Resolve and portability advice uses the installed CLI's command names, including
+when the queue is on the previous release. Close every gap each prints.
+A job only one machine kind can run is a gap
 to fix, not a setting. Pin only for architecture or data residency, with
 `advanced.pin: {host: NAME, reason: "architecture: WHY"}` (or `device`, or
-`target: os/arch/platform`, instead of `host`). Status and wait show the planner's hold and the next action.
+`target: os/arch/platform`, instead of `host`). Use `myce status JOB_ID` for the planner's next action.
 [Make a job portable](references/portability.md) has the recipes.
 
 ## 3. Save progress
@@ -183,6 +185,7 @@ file. `upload_stalled` means the transfer timed out and is retrying.
 the next action when the queue has one. Read it once and follow the action.
 `--history` shows the retained evidence as JSON, including attempt history.
 `--json` alone gives the current job record. A missing field is unknown.
+All status views adapt queue advice to the installed CLI.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
@@ -215,7 +218,12 @@ next piece needs.
 myce result JOB_ID --out DIR
 ```
 
-It downloads accepted output and verifies each file. Fetch within 72 hours
+It downloads accepted output and verifies each file. `myce result` and
+`myce run --out DIR` retry transient result reads within the command's deadline.
+`myce file get` also retries transient reads and verifies the downloaded bytes
+before publishing the destination. `myce file put FILE` can upload an unscoped
+blob. Pass `--project NAME` to request a claim for that project.
+Fetch within 72 hours
 (the default retention), then check the content against your task. [Results](references/results.md)
 covers failed-attempt files and large outputs.
 
@@ -251,13 +259,18 @@ resize.
   worker telemetry. The previous queue returns its full report until upgraded.
   If `findings` reports stale Linux device groups, ask the host operator to
   restart the user service manager or reboot once the host is idle.
+  Use `myce host drain HOST` and `myce host resume HOST`
+  to withhold or restore queue admission.
+  Use `myce host disable HOST --stop` to stop and requeue running attempts,
+  or `myce host device disable|enable HOST DEVICE` to control one device.
   Use `myce host status HOST --wait` to confirm the queue sees no remaining work
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
   covers exclusions, queue policy, and publisher-side release signing. A
-  `fleet close` receipt and `myce status` name the remaining drain owner and
-  any pending operator memory rebase on the recovered host.
+  `fleet close` receipt and `myce status` name any remaining whole-host
+  exclusion, drain owner, and pending operator memory rebase on the recovered
+  host. Remove the exclusion via the owner API before resuming host admission.
 - [Completion wakes](t3-binding.md) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 

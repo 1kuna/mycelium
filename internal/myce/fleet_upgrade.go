@@ -163,6 +163,9 @@ func (q *Queue) fleetUpgradeStatus() *FleetUpgradeStatus {
 				if rebase := q.additionalMemoryRebaseHold(h.Host, policy); rebase != "" {
 					status.Wait += ", plus " + rebase
 				}
+				if exclusion := q.hostResumeExclusion(h.Host); exclusion.Active && policy.DrainOwner != "exclusion:"+exclusion.Selector {
+					status.Wait = "exclusion:" + exclusion.Selector + " blocks resume. " + status.Wait
+				}
 			}
 		}
 		out.Hosts = append(out.Hosts, status)

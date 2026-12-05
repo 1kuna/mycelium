@@ -99,6 +99,10 @@ func (p HostMaintenance) ownsDrain(owner string, updatedAt time.Time) bool {
 	return p.Mode == "drained" && owner != "" && p.DrainOwner == owner && p.UpdatedAt.Equal(updatedAt)
 }
 
+func (q *Queue) hostResumeExclusion(host string) ComponentExclusion {
+	return q.s.ComponentExclusions["host="+host]
+}
+
 // releaseHostDrain runs in the queue transaction and consumes only the named
 // owner's drain receipt. A pending rebase takes over the drain it still needs.
 func (q *Queue) releaseHostDrain(host, owner string, updatedAt time.Time) error {
@@ -106,7 +110,7 @@ func (q *Queue) releaseHostDrain(host, owner string, updatedAt time.Time) error 
 	if !policy.ownsDrain(owner, updatedAt) {
 		return ErrStale
 	}
-	if q.s.ComponentExclusions["host="+host].Active {
+	if q.hostResumeExclusion(host).Active {
 		return errors.New("remove the host exclusion before resuming this host")
 	}
 	policy.Mode, policy.DrainOwner, policy.Reason = "enabled", "", ""
@@ -149,12 +153,9 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	}
 	h.Next = "operator: run myce host resume " + host + " when maintenance is done"
 	reason := policy.Reason
-	if selector, ok := strings.CutPrefix(policy.DrainOwner, "exclusion:"); ok {
-		h.Reason += " (component exclusion " + selector + ")"
-		h.Clears = "an operator removes the exclusion"
-		h.Next = "operator: run myce exclude remove " + selector + " when maintenance is done"
-		reason = q.s.ComponentExclusions[selector].Reason
-	} else if policy.DrainOwner != "" {
+	exclusion := q.hostResumeExclusion(host)
+	exclusionOwnsDrain := exclusion.Active && policy.DrainOwner == "exclusion:"+exclusion.Selector
+	if policy.DrainOwner != "" && !exclusionOwnsDrain {
 		operation, state := "", ""
 		if u := q.s.FleetUpgrade; u != nil {
 			operation, state = u.Operation, u.State
@@ -176,6 +177,17 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 			h.Owner = "operation owner"
 			h.Clears = "the operation owner resumes the host"
 			h.Next = "operation owner: finish maintenance and resume " + host
+		}
+	}
+	if exclusion.Active {
+		h.Reason += " (component exclusion " + exclusion.Selector + ")"
+		h.Owner = ownerOperator
+		h.Next = "operator: remove the exclusion " + exclusion.Selector + " via the owner API before resuming the host"
+		if exclusionOwnsDrain {
+			h.Clears = "an operator removes the exclusion"
+			reason = exclusion.Reason
+		} else {
+			h.Clears = "an operator removes the exclusion, then " + h.Clears
 		}
 	}
 	if reason != "" {
@@ -520,7 +532,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		q.s.HostMaintenance = map[string]HostMaintenance{}
 	}
 	policy := q.s.HostMaintenance[host]
-	if request.Action == "resume" && q.s.ComponentExclusions["host="+host].Active {
+	if request.Action == "resume" && q.hostResumeExclusion(host).Active {
 		return errors.New("remove the host exclusion before resuming this host")
 	}
 	if request.IfUpdatedAt != nil && !policy.UpdatedAt.Equal(*request.IfUpdatedAt) || request.IfMode != "" && policy.Mode != request.IfMode || request.IfDrainOwner != "" && policy.DrainOwner != request.IfDrainOwner {
@@ -728,7 +740,7 @@ func (s HostMaintenanceStatus) DegradedReasons() []string {
 			}
 			clear := "clears when the worker's next device probe reports it healthy"
 			if deviceFaultReason(d.Reason) || d.RepeatedTeardownFault {
-				clear = "quarantined; after repair clear it on the host with `myce device clear-quarantine --state-dir DIR --device " + d.ID + "`, or reboot (a new boot clears it)"
+				clear = "quarantined; after repair and confirmed release, reboot the host to clear it"
 			}
 			out = append(out, "worker "+m.ID+" fresh; device "+d.ID+" ("+d.Platform+" "+d.Identity+"): "+d.Reason+"; "+clear)
 		}

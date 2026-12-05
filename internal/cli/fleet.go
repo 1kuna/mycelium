@@ -5,52 +5,45 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"io"
 	"os"
 
 	"mycelium/internal/myce"
 )
 
-const fleetUsage = "usage: myce fleet upgrade [--release VERSION] [--urgency normal|critical] [--host HOST]"
 const fleetCloseUsage = "usage: myce fleet close --config WORKER_CONFIG --release-manifest FILE OPERATION"
 
-func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) > 0 {
-		switch args[0] {
-		case "upgrade":
-			return fleetUpgradeCommand(ctx, args[1:], out)
-		case "close":
-			return fleetCloseCommand(ctx, args[1:], out)
-		}
+func (a CLI) fleet(ctx context.Context, args []string) error {
+	const usage = "usage: myce fleet upgrade [--release VERSION] [--urgency normal|critical] [--host HOST]"
+	if len(args) == 0 {
+		return errors.New(usage + "\n" + fleetCloseUsage)
 	}
-	return errors.New(fleetUsage + "\n" + fleetCloseUsage)
-}
-
-func fleetUpgradeCommand(ctx context.Context, args []string, out io.Writer) error {
-	f := flag.NewFlagSet("fleet upgrade", flag.ContinueOnError)
-	authority := bindAuthority(f)
-	release := f.String("release", "", "approved signed release (default: current approval)")
-	urgency := f.String("urgency", "normal", "normal: take over running work or defer the worker update; critical: may stop work when takeover is impossible")
-	host := f.String("host", "", "update only this host's worker service; the queue service and other hosts stay as they are")
-	if err := parseExactArgs(f, args, 0, fleetUsage); err != nil {
+	switch args[0] {
+	case "close":
+		return a.fleetClose(ctx, args[1:])
+	case "upgrade":
+	default:
+		return unknownCommand("fleet " + args[0])
+	}
+	f, authority := a.flags("fleet upgrade")
+	var request myce.FleetUpgradeRequest
+	f.StringVar(&request.Release, "release", "", "approved signed release (default: current approval)")
+	f.StringVar(&request.Urgency, "urgency", "normal", "normal: take over running work or defer; critical: may stop work")
+	f.StringVar(&request.Host, "host", "", "update only this host's worker service")
+	if err := parseExactArgs(f, args[1:], 0, usage); err != nil {
 		return err
 	}
-	client, err := authority.client()
-	if err != nil {
-		return err
-	}
-	request := myce.FleetUpgradeRequest{Urgency: *urgency, Release: *release, Host: *host}
-	return printQueueResponse[myce.FleetUpgradeStatus](ctx, client, "POST", "/api/fleet/upgrade", request, out)
+	return a.call(ctx, authority, "POST", "/api/fleet/upgrade", request)
 }
 
-func fleetCloseCommand(ctx context.Context, args []string, out io.Writer) error {
+func (a CLI) fleetClose(ctx context.Context, args []string) error {
 	f := flag.NewFlagSet("fleet close", flag.ContinueOnError)
+	f.SetOutput(a.Err)
 	config := f.String("config", "", "the recovered worker's installed config")
 	manifest := f.String("release-manifest", "", "signed manifest for the restored worker release")
-	if err := ParseFlags(f, args); err != nil {
+	if err := parsePositionals(f, args, 1, fleetCloseUsage); err != nil {
 		return err
 	}
-	if f.NArg() != 1 || *config == "" || *manifest == "" {
+	if *config == "" || *manifest == "" {
 		return errors.New(fleetCloseUsage)
 	}
 	signed, err := os.ReadFile(*manifest)
@@ -61,5 +54,5 @@ func fleetCloseCommand(ctx context.Context, args []string, out io.Writer) error 
 	if err != nil {
 		return err
 	}
-	return json.NewEncoder(out).Encode(closed)
+	return json.NewEncoder(a.Out).Encode(closed)
 }

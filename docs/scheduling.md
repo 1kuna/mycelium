@@ -106,13 +106,13 @@ without qualifying the work for concurrent use of the card.
 ## Usage and idle time
 
 ```sh
-myce usage --since 7d --by project
-myce usage --since 24h --by machine
+myce status --sections usage --json
 myce status --sections idle --json
 ```
 
 Usage reports allocated device-hours, machine busy percent, idle hours and
-preemptions. The idle section shows why compatible work waited during idle time.
+preemptions. Use `GET /api/usage?since=24h` for a custom period. The idle
+section shows why compatible work waited during idle time.
 
 ## Live portability advice
 

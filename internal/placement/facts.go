@@ -230,7 +230,7 @@ type Job struct {
 	NeedsYou          string // A problem only the submitter can fix.
 	Upstream          string // An unfinished prerequisite.
 	Continuation      bool   // Its earlier stages are done (stage ordering).
-	Released          bool   // Stops made for it have all released: its turn among equal ranks.
+	ReleasedMove      bool   // Its scarce-host move has freed room: its turn among equal ranks.
 	MaintenanceResume bool   // Mycelium stopped it for its own maintenance.
 	Resumable         bool
 	// Unbounded is work with no end of its own (a served model, a fan-out
