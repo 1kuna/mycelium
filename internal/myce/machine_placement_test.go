@@ -117,7 +117,7 @@ func TestDeviceFaultRetrySkipsHost(t *testing.T) {
 				m = scanFixtureDeviceFault(t, m, workerClock, control, faultAt)
 				evidence := m.Devices[0].FaultEvidence
 				if len(evidence) != 1 || len(evidence[0].Attempts) != 1 ||
-					!evidence[0].Attempts[0].OwnsDevice || evidence[0].Attempts[0].Attempt != run.Attempt {
+					evidence[0].DeviceAttribution != faultAttributionWorkerCustody || evidence[0].Attempts[0].Attempt != run.Attempt {
 					t.Fatalf("worker must attribute the late fault to its released attempt, got %+v", evidence)
 				}
 				event = evidence[0].Event
@@ -212,7 +212,7 @@ func TestDeviceFaultRejectsUnmatchedExecution(t *testing.T) {
 			case "device", "event-device":
 				e.Device = "1"
 			case "unattributed":
-				e.Attempts[0].OwnsDevice = false
+				e.DeviceAttribution = "pci"
 			}
 			card := 0
 			if mismatch == "device" {
@@ -317,9 +317,8 @@ func TestDeviceFaultAfterAuthorizationWithoutExecution(t *testing.T) {
 }
 
 func attributedFixtureFault(j *Job, at time.Time) *FaultEvidence {
-	a := faultAttempt(*j)
-	a.OwnsDevice = true
-	return &FaultEvidence{Event: "fault", Kind: "device_fault_xe", Device: "0", KernelAt: at, Attempts: []FaultAttempt{a}}
+	return &FaultEvidence{Event: "fault", Kind: "device_fault_xe", Device: "0", KernelAt: at,
+		DeviceAttribution: faultAttributionWorkerCustody, Attempts: []FaultAttempt{faultAttempt(*j)}}
 }
 
 func scanFixtureDeviceFault(t *testing.T, m Machine, clock Clock, control *processControl, at time.Time) Machine {

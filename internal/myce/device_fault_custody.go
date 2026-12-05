@@ -86,7 +86,6 @@ func faultOwners(marks []teardownMark, device string, at time.Time, observed []F
 		if i := slices.IndexFunc(observed, sameAttempt); i >= 0 {
 			owner = observed[i]
 		}
-		owner.OwnsDevice = true
 		owners = append(owners, owner)
 	}
 	return owners

@@ -36,6 +36,10 @@ type DeviceFaultMatcher func(MachineDevice, string) string
 
 const deviceFaultFile = "device-quarantine.json"
 
+// The existing string field also says that Attempts lists only the worker's
+// confirmed owners at KernelAt. Adjacent queues strictly decode the same body.
+const faultAttributionWorkerCustody = "pci_worker_custody"
+
 var workerDeviceFaultSource = localDeviceFaultSource
 
 type deviceQuarantine struct {
@@ -306,6 +310,7 @@ func (w *Worker) refreshDeviceFaults(ctx context.Context, root *workerStore) err
 			}
 			marks := append(w.control.deviceFaultMarks(d.ID), w.faultTakeover...)
 			attempts := matchingTeardowns(nil, marks, d.ID, line.At)
+			e.DeviceAttribution = faultAttributionWorkerCustody
 			e.Attempts = faultOwners(marks, d.ID, line.At, e.Attempts)
 			boundFaultEvidence(e)
 			next.Evidence[deviceFaultKey(d)] = retainFaultEvidence(next.Evidence[deviceFaultKey(d)], e)

@@ -46,7 +46,6 @@ type FaultEvidence struct {
 type FaultAttempt struct {
 	AssignedAt *time.Time `json:"assigned_at,omitempty"`
 	Execution
-	OwnsDevice   bool      `json:"owns_device,omitempty"` // Worker-confirmed custody at KernelAt.
 	Session      string    `json:"session"`
 	PIDs         []int     `json:"pids"`
 	PIDError     bool      `json:"pid_unavailable,omitempty"`
@@ -243,7 +242,7 @@ func (q *Queue) acceptAttemptFaultEvidence(m *Machine, d MachineDevice, e *Fault
 	}
 	nextLoss := *loss
 	if deviceFaultReason(e.Kind) {
-		if !a.OwnsDevice {
+		if e.DeviceAttribution != faultAttributionWorkerCustody {
 			return
 		}
 		nextLoss = retainDeviceFault(*loss, placement.Host, d, e.KernelAt)

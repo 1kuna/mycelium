@@ -219,6 +219,8 @@ The worker uses local process custody to attribute an accelerator driver fault
 to an attempt. The queue records the fault even after the attempt settles and
 withdraws any unstarted retry offer on that host. The host stays excluded from
 accelerator placement for that job. Healthy cards can still run other jobs.
+In fault evidence, `device_attribution: pci_worker_custody` means the kernel
+identified the card and `attempts` lists its owners at the time of the fault.
 The quarantined device needs its own clearance.
 
 After a staging failure on one host, that host cools down for the job
