@@ -135,12 +135,11 @@ func TestMemoryAdmissionIgnoresRunningVictimDestinations(t *testing.T) {
 		live.LastMemoryAdmission = prior
 		q.memoryAdmissionCapture = &memoryAdmissionCapture{decisions: map[string]memoryAdmissionDecision{}}
 		defer func() { q.memoryAdmissionCapture = nil }()
-		q.yieldAlternative(live, m.HostID, nil)
 		// Other hypothetical callers also cannot make a queued copy of a
 		// running durable victim look like actual waiting demand.
 		copy := *live
 		copy.State, copy.MemoryEnvelope = "queued", nil
-		q.memoryCandidate(&copy, q.s.Machines[destination.ID])
+		q.qualificationPlacement(&copy, q.s.Machines[destination.ID])
 		q.retainMemoryAdmissions()
 		return nil
 	}); err != nil {

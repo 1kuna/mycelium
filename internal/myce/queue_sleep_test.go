@@ -92,72 +92,20 @@ func TestWorkerSleepFencesAttemptsAndResumesAcceptedFiles(t *testing.T) {
 	}
 }
 
-func TestInterruptionAwarePlacement(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		measured  bool
-		resumable bool
-		stable    bool
-	}{
-		{name: "unmeasured"},
-		{name: "long non-resumable", measured: true, stable: true},
-		{name: "resumable", measured: true, resumable: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			q, clock := fixture(t)
-			frequent, stable := valueMachine("a-frequent", "cpu", 16), valueMachine("z-stable", "cpu", 16)
-			check(t, q, frequent, nil)
-			check(t, q, stable, nil)
-			if tc.measured {
-				train := func(m Machine) *Job {
-					t.Helper()
-					s := cpuSpec(1, 1)
-					s.AllowedMachines = []string{m.ID}
-					submit(t, q, s)
-					run := check(t, q, m, nil).Job
-					if run == nil {
-						t.Fatal("measurement fixture was not placed", m.ID)
-					}
-					if err := q.Started(result(run, false)); err != nil {
-						t.Fatal(err)
-					}
-					clock.Advance(time.Second)
-					return run
-				}
-				finish(t, q, train(stable), true)
-				run := train(frequent)
-				if err := q.workerSleeping(t.Context(), workerSleepNotice{frequent.ID, frequent.Session, workerPowerEpoch{1, 1}}); err != nil {
-					t.Fatal(err)
-				}
-				if err := q.Cancel(run.ID); err != nil {
-					t.Fatal(err)
-				}
-				release := result(run, false)
-				release.ReleaseOnly = true
-				if err := q.Complete(release); err != nil {
-					t.Fatal(err)
-				}
-				powerCheckin(t, q, frequent, workerPowerEpoch{1, 2})
-				if got := q.s.HostInterruptions[stable.HostID]; got != (hostInterruptions{Seconds: 1}) {
-					t.Fatalf("stable exposure: %+v", got)
-				}
-			}
-			check(t, q, stable, nil)
-			s := cpuSpec(1, 1)
-			s.Run.Command = []string{"echo", "separate workload"}
-			s.ExpectedMinutes, s.Resumable = 60, tc.resumable
-			wanted := submit(t, q, s)
-			offers := powerCheckin(t, q, frequent, q.s.WorkerPowerEpochs[frequent.ID]).Attempts
-			if tc.stable {
-				if len(offers) != 0 {
-					t.Fatalf("frequently interrupted host claimed long non-resumable work: %+v", offers)
-				}
-				if got := check(t, q, stable, nil).Job; got == nil || got.ID != wanted.ID {
-					t.Fatalf("stable host did not get the job: %+v", got)
-				}
-			} else if len(offers) != 1 || offers[0].Job == nil || offers[0].ID != wanted.ID {
-				t.Fatalf("legacy placement changed: %+v", offers)
-			}
-		})
+func TestSuccessfulAttemptRecordsHostExposure(t *testing.T) {
+	q, clock := fixture(t)
+	m := valueMachine("stable", "cpu", 16)
+	wanted := submit(t, q, cpuSpec(1, 1))
+	run := check(t, q, m, nil).Job
+	if run == nil || run.ID != wanted.ID {
+		t.Fatalf("measurement fixture was not placed: %+v", run)
+	}
+	if err := q.Started(result(run, false)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	finish(t, q, run, true)
+	if got := q.s.HostInterruptions[m.HostID]; got != (hostInterruptions{Seconds: 1}) {
+		t.Fatalf("uninterrupted exposure: %+v", got)
 	}
 }

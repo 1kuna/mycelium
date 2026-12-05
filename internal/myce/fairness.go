@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/planner"
+	"mycelium/internal/placement"
 
 	"gopkg.in/yaml.v3"
 )
@@ -200,201 +200,6 @@ func (q *Queue) configureProjects(p map[string]ProjectPolicy, seedOnly bool) err
 	}, false, func() { q.reindexProjectFileDeadlines(previous) })
 
 }
-func (q *Queue) capReason(j *Job) string { return q.capReasonFor(j, nil) }
-func (q *Queue) capReasonFor(j *Job, target *Machine) string {
-	p := q.s.Policies[j.Spec.Project]
-	if p.MaxConcurrent > 0 {
-		count := 0
-		for _, r := range q.liveJobs() {
-			if r.ID != j.ID && r.Spec.Project == j.Spec.Project && (r.State == "running" || r.State == "stopping") {
-				count++
-			}
-		}
-		if count >= p.MaxConcurrent {
-			return fmt.Sprintf("%s has reached its concurrent work cap (%d)", j.Spec.Project, p.MaxConcurrent)
-		}
-	}
-	if j.Spec.Priority != "experiment" || p.MaxConcurrentExperiments == 0 && p.MaxMemoryShare == 0 {
-		return ""
-	}
-	need := j.Spec.Needs.MemoryGB
-	count := 0
-	used, total := 0.0, 0.0
-	for _, m := range q.plannerMachines() {
-		if !m.Gone && !m.Leaving {
-			total += m.TotalMemoryGB
-		}
-	}
-	for _, r := range q.liveJobs() {
-		if r.ID != j.ID && r.Spec.Project == j.Spec.Project && r.Spec.Priority == "experiment" && (r.State == "running" || r.State == "stopping") {
-			count++
-			used += r.Spec.Needs.MemoryGB
-		}
-	}
-	if p.MaxConcurrentExperiments > 0 && count >= p.MaxConcurrentExperiments {
-		return fmt.Sprintf("%s has reached its concurrent experiment cap (%d)", j.Spec.Project, p.MaxConcurrentExperiments)
-	}
-	if p.MaxMemoryShare > 0 && !j.Spec.Needs.cpuOnly() && (total <= 0 || used+need > total*p.MaxMemoryShare+1e-9) {
-		return fmt.Sprintf("%s has reached its GPU memory share cap (%.0f%%)", j.Spec.Project, p.MaxMemoryShare*100)
-	}
-	return ""
-}
-
-// A card group takes only work no single card holds. Decide that before the
-// costly placement checks, which every queued job would otherwise pay again
-// for each multi-card host. A declared plain need is final; learned and
-// extension needs are resolved for this target first.
-func (q *Queue) mayNeedCards(j *Job, m *Machine) bool {
-	if !j.Spec.extensionJob() && j.Spec.Needs.Memory != "auto" {
-		_, hint := admissionMemoryHints(j)
-		if j.Spec.Needs.MinDeviceMemoryGB <= m.groupFloorGB && (hint <= m.groupFloorGB || hint > m.TotalMemoryGB) {
-			return false
-		}
-	}
-	for _, c := range q.memoryCandidates(j, m) {
-		if groupFits(c, m) && (c.MemoryEnvelope == nil || c.MemoryEnvelope.Refusal == "") {
-			return true
-		}
-	}
-	return false
-}
-
-// Ordinary projections depend on the concrete vector and tier; capacity evidence
-// and scarce yields also depend on the exact demand. Reuse within one read-only device scan and only
-// without preparations, whose sharing decision also depends on the recipe.
-type batchResourceKey struct {
-	project, class, priority string
-	yieldDemand              string
-	gpu, host                float64
-	cores                    int
-	shares                   bool
-	ramAlone                 bool
-	sharingRestriction       gpuSharingKey
-}
-type batchResourceRoom struct {
-	machine  Machine
-	memory   float64
-	ok       bool
-	plan     *placementPlan
-	tryYield bool
-}
-
-func resourceKey(j *Job, target ...*Machine) batchResourceKey {
-	id := ""
-	if len(j.LaunchCapacityWait) > 0 || len(j.Spec.RequirementReasons) > 0 || len(j.Extensions) > 0 {
-		id = j.ID
-	}
-	cores := frozenCPUCharge(j)
-	platform := ""
-	if len(target) > 0 {
-		cores = jobCPUCharge(j, target[0])
-		platform = target[0].GPU
-	}
-	return batchResourceKey{j.Spec.Project, j.Spec.Class, j.Spec.Priority, id, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, cores, sharesDevice(j, platform), pooledMemory(j) && exclusiveRAM(memoryPools(j)), gpuSharingKey{}}
-}
-
-// batchResourceKey keys the shared release projection. Scarce-host yield and
-// rank reclaim belong to one exact demand, so such a demand keeps its identity.
-func (q *Queue) batchResourceKey(j *Job, m *Machine) batchResourceKey {
-	key := resourceKey(j, m)
-	key.sharingRestriction = q.gpuSharingRestriction(j, m)
-	if key.yieldDemand == "" && q.rankReclaimDemand(j) {
-		key.yieldDemand = j.ID
-	}
-	return key
-}
-
-func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) bool {
-	if !(q.variantParityHold(j, m) == nil) {
-		return false
-	}
-	key := q.batchResourceKey(j, m)
-	room, found := resources[key]
-	if !found {
-		// #740 made every annotated/extension job miss the whole resource
-		// projection cache, even when no scarce-host yield was possible.
-		// Share ordinary release work; capacity deficits and the yield fallback
-		// retain exact-demand identity.
-		ordinaryKey := key
-		if len(j.LaunchCapacityWait) == 0 {
-			ordinaryKey.yieldDemand = ""
-		}
-		var ok bool
-		room, ok = resources[ordinaryKey]
-		if !ok {
-			room = q.batchResourceProjection(j, m)
-			if resources != nil && len(q.s.PreparationPlans) == 0 {
-				resources[ordinaryKey] = room
-			}
-		}
-		if room.tryYield && key.yieldDemand != "" {
-			if plan, _ := q.scarceYieldPlan(j, m); plan != nil {
-				room = q.batchResourceProjectionWithPlan(j, m, plan)
-			} else if plan := q.rankReclaimPlan(j, m); plan != nil {
-				room = q.batchResourceProjectionWithPlan(j, m, plan)
-			}
-		}
-		if resources != nil && len(q.s.PreparationPlans) == 0 {
-			resources[key] = room
-		}
-	}
-	return (room.ok) && (q.fitsResources(j, &room.machine, room.memory))
-}
-func (q *Queue) batchResourceProjection(j *Job, m *Machine) batchResourceRoom {
-	plan, yield := q.ordinaryRoomPlan(j, m)
-	room := q.batchResourceProjectionWithPlan(j, m, plan)
-	room.tryYield = yield
-	return room
-}
-
-func (q *Queue) batchResourceProjectionWithPlan(j *Job, m *Machine, plan *placementPlan) batchResourceRoom {
-	var projected Machine
-	if plan != nil {
-		projected = q.cpuAfterReleases(m, plan.jobs, plan.preparationCores)
-	} else {
-		// Future queue order still includes work behind an occupied command
-		// slot. Only roomPlan authorizes stops; this estimate cannot admit it.
-		jobs, ok := q.hostReleases(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, j.Spec.Priority, cpuAdmissionSpec(j, m))
-		if !ok {
-			return batchResourceRoom{}
-		}
-		projected = q.cpuAfterReleases(m, jobs, 0)
-	}
-	memory := q.batchReclaimableGB(j, m)
-	if plan != nil && (len(plan.yields) > 0 || len(plan.reclaim) > 0) {
-		memory = m.FreeMemoryGB
-		for _, v := range plan.jobs {
-			if batchOnTarget(v, m) {
-				memory += deviceShareGB(v)
-			}
-		}
-		// Each victim returns its ledger charge, as in every release plan.
-		room := q.hostRoomAfter(m, plan.jobs)
-		projected.FreeHostMemoryGB, projected.hostReservationDebtGB = max(0, room), max(0, -room)
-	}
-	return batchResourceRoom{machine: projected, memory: memory, ok: true, plan: plan}
-}
-
-// A card group offers its smallest card's room once per card.
-func (q *Queue) batchReclaimableGB(j *Job, m *Machine) float64 {
-	if len(m.groupMembers) > 0 {
-		least := math.Inf(1)
-		for _, card := range m.groupMembers {
-			least = min(least, q.batchReclaimableGB(j, card))
-		}
-		return least * float64(len(m.groupMembers))
-	}
-	memory := q.reclaimableGPUMemory(m, j.Spec.Priority, j.Spec)
-	if release, ok := q.s.BatchReleases[batchReleaseKey(m)]; ok && release.Session == m.Session && q.clock.Now().Before(release.Until) {
-		memory += release.MemoryGB
-	}
-	// Status may already project a running batch's memory as free.
-	if m.TotalMemoryGB > 0 {
-		memory = min(memory, m.TotalMemoryGB)
-	}
-	return memory
-}
-
 func (q *Queue) plannerMachines() []*Machine {
 	machines := make([]*Machine, 0, len(q.s.Machines))
 	for _, m := range q.s.Machines {
@@ -416,7 +221,7 @@ func (q *Queue) waitHold(j *Job) *Hold {
 	if h := q.jobHold(j); h != nil {
 		return h
 	}
-	return plannerHold(planner.Reason{Kind: planner.StartingSoon})
+	return plannerHold(placement.Reason{Kind: placement.StartingSoon})
 }
 
 func machineAllowed(allowed []string, machine string) bool {

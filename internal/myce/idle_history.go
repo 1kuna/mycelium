@@ -215,9 +215,8 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 	}
 	slices.SortFunc(demand, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	result := make(map[idleSeries]idleObservation, len(q.s.Machines))
-	q.memoryPlanning = newMemoryPlanningCache()
+	plan := q.statusPlan()
 	defer q.memoizeExtensionQualifications(nil)()
-	scan := q.placementScan()
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
 		m := q.s.Machines[id]
 		if m.Replacement != nil {
@@ -245,7 +244,7 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 		}
 		for _, t := range targets {
 			if len(t.groupMembers) == 0 {
-				result[slotIdleSeries(t)] = q.observeSlot(m, t, bySlot[t], fresh, until, scan)
+				result[slotIdleSeries(t)] = q.observeSlot(m, t, bySlot[t], fresh, until, plan.Waiting)
 			}
 		}
 	}
