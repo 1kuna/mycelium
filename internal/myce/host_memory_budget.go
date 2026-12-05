@@ -63,14 +63,6 @@ func hostMemoryAllowance(gib float64) (HostMemoryBudget, error) {
 	return HostMemoryBudget{GiB: float64(n) / (1 << 30), Bytes: n, Qualification: "UNQUALIFIED"}, nil
 }
 
-func (w Worker) checkHostMemoryBudget(gpu, host float64) error {
-	bytes, err := MemoryCeilingConfig(w.Machine.HostMemoryBudgetGB, 0, 0)
-	if err != nil || (bytes > 0 || w.Machine.HostMemoryBudgetMeasured) && (host <= 0 || hostNeed(&w.Machine, gpu, host) > w.Machine.HostMemoryBudgetGB) {
-		return refuseAdmission("configured_host_allowance", "GiB", hostNeed(&w.Machine, gpu, host), w.Machine.HostMemoryBudgetGB, err != nil || host <= 0)
-	}
-	return nil
-}
-
 func (m Machine) HostMemoryBudgetStatus() string {
 	if (m.hostMemoryAllowanceActive || m.EffectiveHostMemoryBudgetGB > 0 || m.HostMemoryDerivation != nil) && m.HostMemoryInUseGB > m.EffectiveHostMemoryBudgetGB {
 		return fmt.Sprintf("over budget: %g GiB in use > %g GiB", m.HostMemoryInUseGB, m.EffectiveHostMemoryBudgetGB)

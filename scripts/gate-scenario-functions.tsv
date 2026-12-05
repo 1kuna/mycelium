@@ -717,10 +717,7 @@ measured_ram.go	measuredRAMCommitment
 measured_ram.go	sampledPoolAttempt
 measured_ram.go	unsampledRAMCommitment
 measured_ram.go	usesMeasuredRAM
-memory_admission.go	captureMemoryAdmissions
 memory_admission.go	hostMemoryLedger
-memory_admission.go	observeMemoryAdmission
-memory_admission.go	retainMemoryAdmissions
 memory_ceiling.go	MemoryCeilingConfig
 memory_ceiling.go	ceilingDiagnostic
 memory_ceiling.go	memoryBytes
@@ -822,9 +819,6 @@ memory_room.go	hostRoomAfter
 memory_room.go	jobRelease
 memory_room.go	resolveHostAllowance
 memory_room.go	workerLiveReading
-memory_shadow_queue.go	observe
-memory_shadow_queue.go	observePool
-memory_shadow_queue.go	shadowObservation
 memory_stop.go	usesAttemptStopForecast
 memory_stop_worker.go	cardStopKeep
 memory_stop_worker.go	darwinStopKeep
@@ -1320,7 +1314,6 @@ resolve_nas.go	checkin
 resolve_nas.go	expire
 resolve_nas.go	newResolveNASCache
 resolve_nas.go	resolveNASInspections
-resource_basis.go	hostAdmissions
 resource_basis.go	jobCPUResources
 resource_basis.go	jobResources
 scarce_host_yield.go	authorizeYieldStop

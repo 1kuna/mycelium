@@ -481,11 +481,7 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 		}
 		if id == "" {
 			files = q.captureFileStoreStatus()
-			// One allocation-free pass over every retained job; cheaper under
-			// q.mu than copying each envelope into the detached view (#585).
-			admissions := q.hostAdmissions()
-			v.statusAdmissions = &admissions
-		} else if id != "" {
+		} else {
 			// Receipt diagnostics do not need global usage/event history or
 			// upload and enrollment bookkeeping.
 			s.Preemptions, s.ProductionStarts, s.JobInputUploads, s.BundleUploads = nil, nil, nil, nil
@@ -693,11 +689,6 @@ func (q *Queue) findObservationJob(id string) (*Job, error) {
 		}
 	}
 	return FindJob(matches, id)
-}
-
-func (q *Queue) jobSnapshot(id string, contexts ...context.Context) (*Job, error) {
-	j, _, _, err := q.jobSnapshotReceipt(id, contexts...)
-	return j, err
 }
 
 // jobSnapshotRead also reports the freshness of the committed inputs it read.

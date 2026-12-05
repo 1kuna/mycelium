@@ -93,7 +93,7 @@ func TestXPUForecastRequiresMeasuredOverage(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				detail, err := q.jobSnapshot(j.ID)
+				detail, _, _, err := q.jobSnapshotReceipt(j.ID)
 				if err != nil {
 					t.Fatal(err)
 				}

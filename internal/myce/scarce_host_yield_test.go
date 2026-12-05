@@ -33,12 +33,9 @@ func TestScarceHostYieldLeavesNonResumableMemoryHolder(t *testing.T) {
 	demandSpec.AllowedMachines = []string{m.ID}
 	demandSpec.RequirementReasons = map[string]string{"host": "input is local to this host"}
 	demand := submit(t, q, demandSpec)
-	blocked, err := q.jobSnapshot(demand.ID, context.Background())
+	blocked, _, _, err := q.jobSnapshotReceipt(demand.ID, context.Background())
 	if err != nil {
 		t.Fatal(err)
-	}
-	if blocked.LastMemoryAdmission == nil || blocked.LastMemoryAdmission.Ledger.FreeGB != 0 {
-		t.Fatal("missing live RAM refusal", blocked.LastMemoryAdmission)
 	}
 	if blocked.Hold == nil || blocked.Hold.Kind != "waiting_for_room" || blocked.Hold.Owner != ownerQueue {
 		t.Errorf("current RAM blocker hidden: %+v", blocked.Hold)

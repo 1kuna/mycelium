@@ -45,6 +45,20 @@ def trim(root, cap):
         raise ValueError("Go cache object allocation exceeds cap")
 
 
+def trim_alone(root, lock, cap):
+    # Go's build cache is safe for concurrent builds, so gates share it under a
+    # shared lock. Trimming deletes entries, so it runs only when no other gate
+    # holds the cache; otherwise the next gate to find it idle trims.
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    try:
+        trim(root, cap)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+
+
 def run(command, root, lock, cap):
     interrupted = 0
     child = None
@@ -60,7 +74,7 @@ def run(command, root, lock, cap):
 
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, forward)
-    trim(root, cap)
+    trim_alone(root, lock, cap)
     if interrupted:
         return 128 + interrupted
     # Inherit the lock so terminating the supervisor cannot free the cache
@@ -77,7 +91,7 @@ def run(command, root, lock, cap):
     if status < 0:
         return 128 - status
     try:
-        trim(root, cap)
+        trim_alone(root, lock, cap)
     except (OSError, ValueError) as exc:
         print(f"go cache: {exc}", file=sys.stderr)
         if report := os.environ.get("GATE_FAILURE_REPORT"):
@@ -105,7 +119,7 @@ def main(command):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = os.open(root / "gate.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_SH)
         return run(command, root, lock, cap)
     finally:
         os.close(lock)
