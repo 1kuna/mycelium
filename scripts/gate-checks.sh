@@ -72,6 +72,10 @@ step() {
     fi
   fi
 }
+go_deadcode() {
+  go build -o "$scratch/deadcode" golang.org/x/tools/cmd/deadcode || return
+  python3 scripts/gate-deadcode.py "$scratch/deadcode"
+}
 go_tests() {
   go test -race -count=1 -timeout=1h -p=1 -json "$@" | python3 "$repo/scripts/gate-test-output.py"
 }
@@ -121,6 +125,7 @@ if [[ -x $scratch/myce ]]; then
   export MYCE_TEST_CLI="$scratch/myce"
 fi
 step vet go vet ./...
+step deadcode go_deadcode
 if [[ $mode == full ]]; then
   step ci-listener-regressions ci_listener_tests
   step go-tests-core go_core_tests

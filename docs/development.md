@@ -13,7 +13,7 @@ go test -race -count=1 ./internal/myce -run '^TestName$'
 ./scripts/gate.sh full
 ```
 
-**Quick** builds the CLI, vets, checks Markdown links
+**Quick** builds the CLI, vets, checks Go function reachability and Markdown links
 (`scripts/check-doc-links.py`) and race-tests a selection printed in its log:
 changed tests and their consumers (against the merge base with `origin/main`;
 `quick BASE` widens it), plus fixed canaries for status docs, planning, restart
@@ -26,6 +26,11 @@ package's tests. An unmapped core edit can also select `TestScenario` when
 Quick requires full for root module edits or when it finds no related tests.
 Regenerate the scenario coverage list with
 `python3 scripts/gate-related.py --scenario-functions` after adding scenarios.
+
+The deadcode check loads Darwin and Linux builds and reports a declaration
+when it is unreachable in every build that includes it. Test callers count
+for reachability so shared fixtures remain usable. Native Darwin gates
+include cgo. Other hosts load the portable Darwin build.
 
 **Full** runs every Go package under the race detector, the Python client
 suite and the adjacent-release check, in up to four parallel groups within one

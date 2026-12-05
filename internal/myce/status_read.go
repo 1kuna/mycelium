@@ -690,11 +690,6 @@ func (q *Queue) findObservationJob(id string) (*Job, error) {
 	return FindJob(matches, id)
 }
 
-func (q *Queue) jobSnapshot(id string, contexts ...context.Context) (*Job, error) {
-	j, _, _, err := q.jobSnapshotReceipt(id, contexts...)
-	return j, err
-}
-
 // jobSnapshotRead also reports the freshness of the committed inputs it read.
 func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *SnapshotFreshness, error) {
 	j, captured, hit, err := q.jobSnapshotReceipt(id, contexts...)
