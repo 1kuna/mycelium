@@ -53,9 +53,7 @@ func (q *Queue) detectRemainingHealth() {
 		for reason, bad := range reasons {
 			observe("reports/"+m.ID+"/"+reason, !intentional && bad, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: reason})
 		}
-		// Actual copy/staging refusals, never cache occupancy or mere coldness.
-		transferRefused := m.FileTransferError != "" && m.FileTransferError != inputTransferRecoveringReason
-		observe("cache/"+m.ID, !intentional && transferRefused, HealthAlert{Kind: "staging_cache_refused", Host: hostID(m), Reason: "worker_transfer_refused"})
+		seen["cache/"+m.ID] = true // Retire conditions only when their worker is gone.
 	}
 	for _, j := range q.liveJobs() {
 		if terminal(j.State) || cancelled(j) {

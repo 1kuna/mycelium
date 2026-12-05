@@ -1,11 +1,122 @@
 package myce
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+
+	"mycelium/internal/filestore"
 )
+
+// Only fixed codes and HTTP status cross the worker boundary.
+type fileTransferOutcome struct {
+	State      fileTransferState `json:"state"`
+	HTTPStatus int               `json:"http_status,omitempty"`
+	Code       string            `json:"code,omitempty"`
+}
+
+// Optional check-in evidence travels beside the strict predecessor body.
+const fileTransferOutcomeHeader = "X-Myce-File-Transfer-Outcome"
+
+func readFileTransferOutcome(header string) fileTransferOutcome {
+	var out fileTransferOutcome
+	if len(header) > 256 || json.Unmarshal([]byte(header), &out) != nil || out.State > fileTransferRefused {
+		return fileTransferOutcome{}
+	}
+	if !out.fault() {
+		return fileTransferOutcome{State: out.State}
+	}
+	if out.HTTPStatus < 400 || out.HTTPStatus > 599 {
+		out.HTTPStatus = 0
+	}
+	if !publicErrorCode(out.Code) {
+		out.Code = ""
+	}
+	return out
+}
+
+func (o fileTransferOutcome) fault() bool {
+	return o.State == fileTransferRefused || o.State == fileTransferFailed
+}
+
+func (o fileTransferOutcome) diagnostic(pending string) string {
+	switch o.State {
+	case fileTransferRefused:
+		return "file transfer refused"
+	case fileTransferFailed:
+		return "file transfer failed"
+	default:
+		return pending
+	}
+}
+
+func preferFileTransfer(a, b fileTransferOutcome) fileTransferOutcome {
+	if cmp.Or(cmp.Compare(a.State, b.State), cmp.Compare(a.HTTPStatus, b.HTTPStatus), cmp.Compare(a.Code, b.Code)) < 0 {
+		return b
+	}
+	return a
+}
+
+// Capture the decision before finalization folds the error into a result.
+func filePublicationOutcome(err error) fileTransferOutcome {
+	if err == nil {
+		return fileTransferOutcome{}
+	}
+	var direct *directCheckpointTransferError
+	var response *HTTPError
+	switch {
+	case errors.As(err, &direct):
+		response = direct.refusal
+	case errors.Is(err, errCheckpointIOPending), errors.Is(err, errCheckpointMigrationDeferred), errors.Is(err, ErrStale),
+		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return fileTransferOutcome{State: fileTransferPending}
+	case errors.As(err, &response):
+	default:
+		if errors.Is(err, filestore.ErrUploadMissing) {
+			return fileTransferOutcome{State: fileTransferPending}
+		}
+		var capacity *stagingCapacityError
+		if errors.As(err, &capacity) {
+			return fileTransferOutcome{State: fileTransferRefused, Code: capacity.capacity}
+		}
+		return fileTransferOutcome{State: fileTransferFailed}
+	}
+	state := classifyFileStoreResponse(response.Status, response.Code)
+	if state == fileStoreResume || state == fileTransferPending || state == 0 && errors.Is(err, filestore.ErrUploadMissing) {
+		return fileTransferOutcome{State: fileTransferPending}
+	}
+	return fileTransferOutcome{State: cmp.Or(state, fileTransferFailed), HTTPStatus: response.Status, Code: response.Code}
+}
+
+func (s *workerStore) recordFilePublication(outcome fileTransferOutcome, pending string) {
+	if outcome.State == fileTransferPending {
+		s.noteFilePublicationPending(pending)
+		return
+	}
+	s.fileTransfer, s.fileError = outcome, ""
+}
+
+func (s *workerStore) noteFilePublicationPending(pending string) {
+	// An in-flight retry has yet to resolve the last completed failure.
+	if !s.fileTransfer.fault() {
+		s.fileTransfer, s.fileError = fileTransferOutcome{State: fileTransferPending}, pending
+	}
+}
+
+func (w Worker) observeRunningFileCheckpoint(ctx context.Context, s *workerStore, j Job) error {
+	published, err := s.fileProgress.run(attemptCheckpoint(j), func() (int64, error) {
+		return w.publishRunningFileCheckpoint(ctx, j, s.dir)
+	})
+	s.fileGeneration = max(s.fileGeneration, published)
+	// A zero generation can mean that no save was ready to transfer.
+	if published > 0 || err != nil {
+		s.recordFilePublication(filePublicationOutcome(err), "checkpoint transfer pending; only published progress can resume elsewhere")
+	}
+	return err
+}
 
 func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	w.fileCheckpoints = s.state.Job != nil && s.state.Job.FileTransport && !s.state.Job.Spec.localFirst()

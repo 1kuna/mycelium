@@ -446,6 +446,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			c.Machine.AwakeAssertion = &held
 		}
 		acceptPayloadDiskAllocation(&c, r.Header.Get(payloadDiskAllocationHeader))
+		c.Machine.FileTransfer = readFileTransferOutcome(r.Header.Get(fileTransferOutcomeHeader))
 		if value := r.Header.Get(checkinPeriodHeader); value != "" {
 			period, err := time.ParseDuration(value)
 			if err != nil || period <= 0 || period > time.Duration(1<<63-1)/2 {
@@ -711,12 +712,10 @@ func publicErrorCode(code string) bool {
 	return true
 }
 
-// knownServerRefusal reports whether a 5xx code is a queue-authored refusal
-// with a fixed public reason (queue_stopping, file_store_unavailable, release
-// unavailability). Any other 5xx is an internal failure whose message may
-// carry private causes, so it stays request_failed (#593 follow-up).
-func knownServerRefusal(code string) bool {
-	return code == "request_capacity_unavailable" || code == "projection_capacity_exceeded" || code == "checkpoint_mirror_unavailable" || rejectionMessages[code] != "" || fileStoreRefusalCode(code)
+// Typed server decisions can carry their public reason. Other 5xx responses
+// may carry private causes and stay request_failed (#593).
+func publicServerError(status int, code string) bool {
+	return code == "projection_capacity_exceeded" || rejectionMessages[code] != "" || classifyFileStoreResponse(status, code) != 0
 }
 
 func respond(w http.ResponseWriter, v any, err error) {
@@ -760,7 +759,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 		}
 		var apiError *HTTPError
 		var observation *observationRefusal
-		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || knownServerRefusal(apiError.Code)) {
+		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || publicServerError(apiError.Status, apiError.Code)) {
 			if apiError.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.FormatInt(max(1, int64(math.Ceil(apiError.RetryAfter.Seconds()))), 10))
 			}
@@ -771,7 +770,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 			if message == "" {
 				message = rejectionMessages[apiError.Code]
 			}
-			body = map[string]any{"error": message, "code": apiError.Code}
+			code = apiError.Code
+			body = map[string]any{"error": message, "code": code}
 			if apiError.Code == "file_store_capacity" {
 				if cause := safeRuntimeCause(apiError.Cause); cause != nil && cause.FileCapacity != nil {
 					body["cause"] = cause
@@ -800,6 +800,10 @@ func respond(w http.ResponseWriter, v any, err error) {
 				body["job_id"], body["project"], body["submission_key"] = apiError.JobID, nil, nil
 				body["state"], body["release"], body["acknowledged_at"] = "unknown", nil, nil
 			}
+		}
+		// File-transfer HEAD responses carry their meaning without a body.
+		if classifyFileStoreResponse(status, code) != 0 {
+			w.Header().Set("X-Myce-Error-Code", code)
 		}
 		if observation != nil {
 			log.Printf("API rejection status=%d code=%s route=%s client_kind=%s lock_wait_ns=%d lock_baseline_ns=%d observations_in_flight=%d",
@@ -1030,10 +1034,12 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	workerCheckin = workerCheckin && path == "/api/workers/checkin"
 	var payloadDiskUnit uint64
 	var awake *bool
+	var fileTransfer fileTransferOutcome
 	if workerCheckin {
 		// The queue's status fields are not part of the strict check-in body.
 		checkin.Machine.EphemeralRefusal = ""
 		awake, checkin.Machine.AwakeAssertion = checkin.Machine.AwakeAssertion, nil
+		fileTransfer, checkin.Machine.FileTransfer = checkin.Machine.FileTransfer, fileTransferOutcome{}
 		checkin, payloadDiskUnit = payloadDiskCheckinWire(checkin)
 		in = checkin
 	}
@@ -1119,6 +1125,10 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 				value = "held"
 			}
 			req.Header.Set(workerAwakeHeader, value)
+		}
+		if fileTransfer.State != 0 {
+			outcome, _ := json.Marshal(fileTransfer)
+			req.Header.Set(fileTransferOutcomeHeader, string(outcome))
 		}
 		if payloadDiskUnit > 0 {
 			req.Header.Set(payloadDiskAllocationHeader, strconv.FormatUint(payloadDiskUnit, 10))
@@ -1412,7 +1422,7 @@ func (e *HTTPError) Error() string {
 }
 func stale(err error) bool {
 	var e *HTTPError
-	return errors.As(err, &e) && e.Status == http.StatusConflict
+	return errors.As(err, &e) && e.Status == http.StatusConflict && (e.Code == "request_stale" || classifyFileStoreResponse(e.Status, e.Code) == 0)
 }
 
 // Checkpoint publication is a worker report too; GET event streams also bind

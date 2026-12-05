@@ -3,14 +3,19 @@ package myce
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	tus "github.com/tus/tusd/v2/pkg/handler"
 )
 
 func fileGenerationAssignment(t *testing.T, q *Queue) (Job, string) {
@@ -120,6 +125,116 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 	}
 }
 
+type interruptedUploadBody struct{ io.Reader }
+
+func (b interruptedUploadBody) Read(p []byte) (int, error) {
+	n, _ := io.ReadFull(b.Reader, p)
+	return n, os.ErrDeadlineExceeded
+}
+
+type releaseUploadOnLockKey struct{}
+type releaseUploadLocker struct{ tus.Locker }
+type releaseUploadLock struct{ lock tus.Lock }
+
+func (l releaseUploadLocker) NewLock(id string) (tus.Lock, error) {
+	lock, err := l.Locker.NewLock(id)
+	return releaseUploadLock{lock}, err
+}
+
+func (l releaseUploadLock) Lock(ctx context.Context, release func()) error {
+	err := l.lock.Lock(ctx, release)
+	if err == nil && ctx.Value(releaseUploadOnLockKey{}) != nil {
+		release()
+	}
+	return err
+}
+
+func (l releaseUploadLock) Unlock() error { return l.lock.Unlock() }
+
+func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		status     int
+		offset     int
+	}{
+		{"interrupted body", "file_upload_interrupted", http.StatusRequestTimeout, 16},
+		{"competing release", "status_unavailable", http.StatusServiceUnavailable, 0},
+		{"capacity refusal", "file_store_capacity", http.StatusInsufficientStorage, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, _ := fixture(t)
+			refused := tc.status == http.StatusInsufficientStorage
+			limit := int64(128 << 20)
+			if refused {
+				limit = 1
+			}
+			if err := q.ConfigureFileStore(t.TempDir(), limit, false); err != nil {
+				t.Fatal(err)
+			}
+			j, spool := fileGenerationAssignment(t, q)
+			writeFileGeneration(t, j, 1)
+			if tc.status == http.StatusServiceUnavailable {
+				q.files.locks = releaseUploadLocker{q.files.locks}
+			}
+			var patches, firstStatus atomic.Int32
+			var checkedOffset, resumed atomic.Bool
+			api := (API{Queue: q, Token: "test"}).Handler()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead && r.Header.Get("Tus-Resumable") != "" && firstStatus.Load() != 0 {
+					checkedOffset.Store(true)
+				}
+				if r.Method == http.MethodPatch {
+					switch patches.Add(1) {
+					case 1:
+						if tc.status == http.StatusServiceUnavailable {
+							r = r.WithContext(context.WithValue(r.Context(), releaseUploadOnLockKey{}, true))
+						} else {
+							r.Body = io.NopCloser(interruptedUploadBody{io.LimitReader(r.Body, int64(tc.offset))})
+						}
+						reply := httptest.NewRecorder()
+						api.ServeHTTP(reply, r)
+						if reply.Header().Get("X-Myce-Error-Code") == tc.code {
+							firstStatus.Store(int32(reply.Code))
+						}
+						maps.Copy(w.Header(), reply.Header())
+						w.WriteHeader(reply.Code)
+						_, _ = w.Write(reply.Body.Bytes())
+						return
+					case 2:
+						resumed.Store(checkedOffset.Load() && r.Header.Get("Upload-Offset") == strconv.Itoa(tc.offset))
+					}
+				}
+				api.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			w := Worker{Client: Client{URL: server.URL, Token: "test"}, Machine: machine(j.Machine, "fake")}
+			s := &workerStore{dir: spool, fileProgress: checkpointIO[int64]{timeout: -1}}
+			err := w.observeRunningFileCheckpoint(ctx, s, j)
+			wantAlerts := 0
+			if refused {
+				var response *HTTPError
+				if !errors.As(err, &response) || response.Status != tc.status || response.Code != tc.code {
+					t.Fatalf("expected HTTP %d %s, got %v", tc.status, tc.code, err)
+				}
+				wantAlerts = 1
+			} else if !errors.Is(err, errCheckpointMirrorPending) || firstStatus.Load() != int32(tc.status) || !resumed.Load() {
+				t.Fatalf("expected HTTP %d %s and a PATCH at offset %d after HEAD, got status %d, resumed=%t, error=%v",
+					tc.status, tc.code, tc.offset, firstStatus.Load(), resumed.Load(), err)
+			}
+			w.Machine.FileTransfer = s.fileTransfer
+			if _, err := w.fixtureCheckin(ctx, Checkin{Machine: w.Machine, Running: &Execution{ID: j.ID, Attempt: j.Attempt}}); err != nil {
+				t.Fatal(err)
+			}
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			requireIncident(t, q, "staging_cache_refused", "cache/"+j.Machine, wantAlerts, refused)
+		})
+	}
+}
+
 func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
 	q, err := Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), clock,
@@ -153,7 +268,9 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 		t.Fatalf("generation 1 delivery state = %s, want publishing", mirror.Delivery.State)
 	}
 	clock.Advance(time.Second)
-	newer := offer(2)
+	middle := offer(2)
+	clock.Advance(time.Second)
+	newer := offer(3)
 	if got := bestFileCheckpoint(job(t, q, j.ID)); got != nil {
 		t.Fatalf("unverified checkpoint advanced the accepted generation: %+v", got)
 	}
@@ -162,7 +279,7 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 	changed.Checkpoint.Files[generationMarker] = older.Files[generationMarker]
 	var apiErr *HTTPError
 	if err := w.Client.Call(t.Context(), http.MethodPost, "/api/files/checkpoint/status", changed, nil); !errors.As(err, &apiErr) || apiErr.Code != "checkpoint_generation_conflict" {
-		t.Fatalf("changed manifest for pending generation 2: %v", err)
+		t.Fatalf("changed manifest for pending generation 3: %v", err)
 	}
 
 	finishDelivery := func(generation int64) {
@@ -182,15 +299,20 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 	assertNewest := func() {
 		t.Helper()
 		got := bestFileCheckpoint(job(t, q, j.ID))
-		if got == nil || got.Generation != 2 || !maps.Equal(got.Files, newer.Files) {
-			t.Fatalf("newest accepted checkpoint = %+v, want generation 2", got)
+		if got == nil || got.Generation != 3 || !maps.Equal(got.Files, newer.Files) {
+			t.Fatalf("newest accepted checkpoint = %+v, want generation 3", got)
 		}
 	}
-	// Generation 1's transfer fails and backs off, so generation 2 verifies first.
+	// The in-flight transfer finishes first. Of the queued saves, the newest
+	// verifies first, even though generation 2 has waited longer.
 	cancel()
 	finishDelivery(1)
-	finishDelivery(2)
+	finishDelivery(3)
 	assertNewest()
+	finishDelivery(2)
+	if verifiedFileGenerationMirror(job(t, q, j.ID), middle) == nil {
+		t.Fatal("generation 2 did not finish its late NAS delivery")
+	}
 	clock.Advance(deliveryRetryDelay)
 	advanceDelivery(t, q)
 	finishDelivery(1)
