@@ -7,8 +7,8 @@ import (
 
 // AttemptOutcome preserves the existing classifier's facts, not a new cause
 // taxonomy. State is the queue decision after this attempt (queued or terminal).
-// DeviceFault identifies the device loss recorded by the queue. The history
-// preserves diagnostic evidence and does not prove execution release.
+// DeviceFault records the host excluded from this job's accelerator retries.
+// Attempt history does not prove execution release.
 type AttemptOutcome struct {
 	WorkerDataCleanup  *WorkerDataCleanup      `json:"worker_data_cleanup,omitempty"`
 	FaultEvidence      []*FaultEvidence        `json:"fault_evidence,omitempty"`
