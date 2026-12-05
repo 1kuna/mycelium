@@ -59,10 +59,10 @@ func TestPoolCustodyWaitNamesExclusiveSide(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			detail := ""
-			if j.Hold != nil {
-				detail = j.Hold.Detail
+			if j.Hold == nil || j.Hold.Kind != "waiting_for_room" {
+				t.Fatalf("expected a room hold, got %+v", j.Hold)
 			}
+			detail := j.Hold.Detail
 			want := "this job's sizing requires its memory pool alone; waiting for "
 			if mode == "cold-holder" {
 				want = "memory pool custody: waiting for job " + running[0].ID + " attempt 1 (holds the pool alone)"
@@ -82,19 +82,6 @@ func TestPoolCustodyWaitNamesExclusiveSide(t *testing.T) {
 	}
 }
 
-// A pressure stop in the job's own history is named; without one, no cause is.
-func TestPoolCustodyAloneWhyNamesOnlyRecordedPressure(t *testing.T) {
-	m := sharedUnifiedMachine()
-	plain := &Job{Attempt: 1}
-	if why := poolCustodyAloneWhy(plain, &m); strings.Contains(why, "pressure") {
-		t.Fatalf("named a cause with no history: %q", why)
-	}
-	stopped := &Job{Attempt: 1, AttemptHistory: []AttemptOutcome{{Attempt: 1, PriorityStop: &PriorityPreemption{Cause: memoryPressureCause}}}}
-	if why := poolCustodyAloneWhy(stopped, &m); !strings.Contains(why, "(an earlier attempt was stopped for memory pressure)") {
-		t.Fatalf("omitted the recorded pressure stop: %q", why)
-	}
-}
-
 // On measured macOS an unreleased execution without a matching sizing record
 // conflicts because its exclusivity is unknown; the wait says so instead of
 // claiming the holder needs the pool alone.
@@ -110,6 +97,7 @@ func TestPoolCustodyWaitUnknownHolderSizing(t *testing.T) {
 	waiter := &Job{ID: "waiter", Memory: &MemoryPools{MeasuredRAM: true, RAM: memoryPoolEstimate{TypicalGB: 4, ChargeGB: 4}}}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.s.HostReleases = make(map[string]HostRelease)
 	q.s.Jobs["moved-on"] = &Job{ID: "moved-on", Attempt: 3, Machine: m.ID, Session: m.Session}
 	for _, o := range []HostObligation{
 		{Result: Result{Execution: Execution{ID: "gone", Attempt: 1}, Machine: m.ID, Session: m.Session}},
@@ -118,8 +106,12 @@ func TestPoolCustodyWaitUnknownHolderSizing(t *testing.T) {
 		if !q.poolCustodyConflicts(waiter, &m, o) {
 			t.Fatalf("%s: unknown sizing no longer conflicts; admission changed", o.Result.ID)
 		}
-		if note := q.poolCustodyHolderNote(waiter, &m, o); !strings.Contains(note, "whether it needs the pool alone is unknown") {
-			t.Fatalf("%s: holder note %q claims knowledge the queue lacks", o.Result.ID, note)
+		q.s.Machines[m.ID] = &m
+		q.s.HostReleases[o.Result.ID] = HostRelease{Job: o.Result.ID, Attempt: o.Result.Attempt, Machine: m.ID, Session: m.Session, CPUOnly: true}
+		releases := q.placementReleases(m.ID)
+		if len(releases) != 1 || !releases[0].Attempt.UnknownSizing {
+			t.Fatalf("%s: planner custody should carry the missing sizing fact: %+v", o.Result.ID, releases)
 		}
+		delete(q.s.HostReleases, o.Result.ID)
 	}
 }

@@ -3,6 +3,8 @@ package myce
 import (
 	"testing"
 	"time"
+
+	"mycelium/internal/placement"
 )
 
 // A measured allowance moves with idle history. Until the worker acknowledges
@@ -82,6 +84,7 @@ func TestHostMemoryAllowanceCountsResidentAttempt(t *testing.T) {
 		s.Resumable = false
 		s.Needs.MinHostMemoryGB = gib
 		s.AllowedMachines = []string{worker.ID}
+		s.RequirementReasons = map[string]string{"host": "data_residency: this fixture checks custody across workers"}
 		return submit(t, q, s)
 	}
 	holder := submitTo(left, 8)
@@ -99,10 +102,18 @@ func TestHostMemoryAllowanceCountsResidentAttempt(t *testing.T) {
 	left.HostAvailableMemoryGB, right.HostAvailableMemoryGB = 16, 16
 	resident := AttemptReport{
 		Execution: runExecution(run), Session: run.Session, Started: true,
-		CurrentHostMemory: &CurrentHostMemory{NonreclaimableGB: 8},
+		CurrentHostMemory: &CurrentHostMemory{NonreclaimableGB: 8, FootprintGB: shadowGB(8)},
 	}
 	if _, err := q.Checkin(Checkin{Machine: left, period: time.Second, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{resident}}); err != nil {
 		t.Fatal(err)
+	}
+	key := placement.AttemptKey{Job: run.ID, Attempt: run.Attempt}
+	worker := q.s.Machines[left.ID]
+	if fresh := q.placementRAM(worker, clock.Now()).Usage[key]; fresh.Footprint != 8 || fresh.HighWater != 8 {
+		t.Fatalf("fresh sample did not account for resident RAM: %+v", fresh)
+	}
+	if stale := q.placementRAM(worker, clock.Now().Add(hostMemorySampleFreshFor)).Usage[key]; stale.Footprint != 0 || stale.HighWater != 8 {
+		t.Fatalf("an expired sample must retain peak custody and lose resident credit: %+v", stale)
 	}
 	waiting := submitTo(right, 6)
 	if got := assignedJob(machineCheck(t, q, right)); got != nil {

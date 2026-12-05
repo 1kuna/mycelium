@@ -214,15 +214,6 @@ func (q *Queue) fanOutCapHold(j *Job) *Hold {
 	return newHold("fan_out_cap", fmt.Sprintf("max_concurrency %d reached: %d pieces unfinished, %d not started", j.Spec.FanOut.MaxConcurrency, active, len(j.Spec.FanOut.Pieces)-j.FanOut.Next))
 }
 
-func (q *Queue) fanOutCandidateWithResources(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) *Job {
-	for candidate := range q.fanOutPieces(j, m) {
-		if q.capReasonFor(candidate, m) == "" && q.batchResourcesFitWithScan(candidate, m, resources) {
-			return fanOutBatch(j, candidate)
-		}
-	}
-	return nil
-}
-
 func (q *Queue) fanOutPieces(j *Job, m *Machine) func(func(*Job) bool) {
 	return q.fanOutShapes(j, m, true)
 }
@@ -243,7 +234,7 @@ func (q *Queue) fanOutShapes(j *Job, m *Machine, placeable bool) func(func(*Job)
 		candidates, _ := extensionCandidates(j, m, true, true)
 		for _, candidate := range candidates {
 			candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), j.Spec.FanOut.Pieces[j.FanOut.Next].Args...)
-			if !yield(q.memoryCandidateOwned(candidate, m)) {
+			if !yield(candidate) {
 				return
 			}
 		}

@@ -18,7 +18,7 @@ type WaitObserver struct {
 	// Connection reports the first retryable failure and nil on recovery.
 	Connection func(error)
 	// State reports revisions and indicates which consumer-visible fields changed.
-	State func(state WaitState, stateChanged, detailChanged, newPlacementNotice bool) error
+	State func(state WaitState, stateChanged, detailChanged bool) error
 }
 
 // WaitJobs observes revisions until each job is terminal.
@@ -102,10 +102,10 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 				continue
 			}
 			stateChanged := state.State != old.State || !sameStall(state, old)
-			detailChanged := stateChanged || state.Reason != old.Reason || state.PlacementNotice != nil && old.PlacementNotice == nil
+			detailChanged := stateChanged || state.Reason != old.Reason
 			changed = changed || detailChanged
 			if observe.State != nil {
-				if err := observe.State(state, stateChanged, detailChanged, state.PlacementNotice != nil && old.PlacementNotice == nil); err != nil {
+				if err := observe.State(state, stateChanged, detailChanged); err != nil {
 					return err
 				}
 			}

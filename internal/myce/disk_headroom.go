@@ -500,33 +500,6 @@ func (q *Queue) diskCapacityRefusal(j *Job) string {
 	return strings.Join(slices.Compact(reasons), "; ")
 }
 
-// Disk and output-storage space that holds this job, on host when one is named.
-func (q *Queue) diskWait(j *Job, host string, scans ...*placementScan) *Hold {
-	if !q.hasDiskReports(host) {
-		return nil
-	}
-	reasons := []string{}
-	for _, m := range q.planningMachines(scans...) {
-		if !q.jobAllowsMachine(j, m.ID) || host != "" && hostID(m) != host {
-			continue
-		}
-		if !jobTargetMatches(j, m) || !deviceAllowed(j, m) || !j.Spec.platformFits(m.GPU) {
-			continue
-		}
-		reason := q.diskHeadroomReason(j, m)
-		if reason != "" {
-			reasons = append(reasons, reason)
-		} else {
-			return nil
-		}
-	}
-	if len(reasons) == 0 {
-		return nil
-	}
-	slices.Sort(reasons)
-	return newHold("disk_headroom", strings.Join(slices.Compact(reasons), "; "))
-}
-
 func (q *Queue) hasDiskReports(host string) bool {
 	for _, m := range q.s.Machines {
 		if len(m.DiskVolumes) > 0 && (host == "" || hostID(m) == host) {

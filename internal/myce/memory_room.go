@@ -62,13 +62,6 @@ func (q *Queue) hostLiveCapacity(m *Machine) hostLiveReading {
 	return limiting
 }
 
-// Unknown capacity is zero room for admission, but is not measured pressure
-// that authorizes interrupting an execution.
-func (q *Queue) workerLiveMemoryReading(m, w *Machine) (live float64, known bool) {
-	r := q.workerLiveReading(m, w)
-	return r.capacity, r.known
-}
-
 func (q *Queue) workerLiveReading(m, w *Machine) hostLiveReading {
 	return q.hostReading(m, w, func() bool {
 		now := q.clock.Now()

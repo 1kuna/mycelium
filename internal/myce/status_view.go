@@ -358,7 +358,10 @@ func (q *Queue) projectJob(stored *Job, placement queuePlacement, forStatus bool
 	}
 	if !forStatus || j.State != "queued" {
 		if budget := q.startStatusBudget(j); budget != "" {
-			j.Reason = q.startWaitingReason(j) + "; " + budget
+			j.Reason = budget
+			if j.State == "queued" && placement.hold != nil {
+				j.Reason = holdReason(placement.hold) + "; " + budget
+			}
 		}
 	}
 	projectReleasedJobReason(j)
@@ -421,7 +424,6 @@ func (q *Queue) projectStatusJob(stored *Job, placement queuePlacement, receipt 
 
 func (q *Queue) projectJobDiagnostics(j *Job, wait *Hold, forStatus, jobReply bool) {
 	projectCommandStarted(j)
-	j.YieldPlan = q.yieldProjection(j)
 	if j.State == "queued" {
 		if forStatus {
 			j.Reason = q.statusWaitingReason(j, wait)
