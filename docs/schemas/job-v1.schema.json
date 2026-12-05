@@ -1175,6 +1175,24 @@
       ],
       "type": "object"
     },
+    "CheckpointConversionFailure": {
+      "properties": {
+        "attempted_generation": {
+          "type": "integer"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "phase",
+        "reason"
+      ],
+      "type": "object"
+    },
     "CheckpointFloorMissing": {
       "properties": {
         "observed": {
@@ -3087,6 +3105,10 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
+        "checkpoint_conversion_failure": {
+          "$ref": "#/$defs/CheckpointConversionFailure",
+          "x-contract": "diagnostic"
+        },
         "checkpoint_expired": {
           "format": "date-time",
           "type": "string",
@@ -3360,6 +3382,10 @@
         },
         "last_stop_outcome": {
           "type": "string",
+          "x-contract": "diagnostic"
+        },
+        "last_verified_checkpoint": {
+          "$ref": "#/$defs/VerifiedCheckpoint",
           "x-contract": "diagnostic"
         },
         "launch_capacity_wait": {
@@ -6597,6 +6623,21 @@
         "min",
         "peak",
         "positive_error"
+      ],
+      "type": "object"
+    },
+    "VerifiedCheckpoint": {
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "generation": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generation"
       ],
       "type": "object"
     },

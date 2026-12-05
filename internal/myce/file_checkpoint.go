@@ -165,10 +165,10 @@ func (w Worker) prepareFileCheckpoint(ctx context.Context, j Job, stateDir strin
 
 type fileResultPublication struct {
 	result   Result
-	transfer fileTransferOutcome
+	transfer filePublicationEvidence
 }
 
-func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Result, parent string, outcome *fileTransferOutcome, metadata ...string) (finished Result, err error) {
+func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Result, parent string, outcome *filePublicationEvidence, metadata ...string) (finished Result, err error) {
 	done := w.Client.publication.begin(w.Client.clock(), "filesystem/checkpoint_publication")
 	defer done()
 	step, outputName := "checkpoint_publication", ""

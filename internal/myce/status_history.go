@@ -95,7 +95,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 			return
 		}
 	}
-	out.FileStore = files.status(ctx)
+	q.readStorageStatus(ctx, &out, files)
 	out.Freshness = q.snapshotFreshness(readCommitted(v.clock), false)
 	out.QueueRuntime = q.queueRuntimeStatus()
 	out = publicStatusValue(out)

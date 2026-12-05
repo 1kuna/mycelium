@@ -103,6 +103,10 @@ func (q *Queue) publishLegacyCheckpoint(ctx context.Context, p checkpointPublica
 				return err
 			}
 		}
+		if best := bestFileCheckpoint(j); best == nil || p.Checkpoint.Generation > best.Generation {
+			now := q.clock.Now()
+			j.LastVerifiedCheckpoint = &VerifiedCheckpoint{Generation: p.Checkpoint.Generation, At: &now}
+		}
 		j.FileCheckpoints[p.Attempt] = p.Checkpoint
 		noteCheckpointTarget(j, allocationMachine(q.s.Machines[p.Machine], devices), p.Attempt, p.Checkpoint.Generation)
 		return nil
@@ -155,36 +159,32 @@ func captureLegacyCheckpoint(ctx context.Context, root, parent, layout string, o
 	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
 		return "", FileCheckpoint{Generation: -1}, nil
 	}
-	generation, err := jobfiles.ReadLegacy(ctx, root, layout, false)
+	stage, err := os.MkdirTemp(parent, ".file-checkpoint-*.tmp")
+	if err != nil {
+		return "", FileCheckpoint{}, err
+	}
+	generation, err := jobfiles.CaptureLegacy(ctx, root, stage, layout, false, nil)
+	for _, observer := range observers {
+		observer.sample()
+	}
 	if errors.Is(err, os.ErrNotExist) && layout == jobfiles.LegacyLocalFirst {
 		// A missing or torn marker cannot authorize a legacy directory scan.
 		entries, readErr := os.ReadDir(root)
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-			return "", FileCheckpoint{}, readErr
-		}
-		for _, entry := range entries {
-			if filepath.Ext(entry.Name()) == ".json" {
-				return "", FileCheckpoint{}, checkpointRefusal("checkpoint_protocol_unsupported", "save must publish generation.json")
+			err = readErr
+		} else {
+			err = nil
+			for _, entry := range entries {
+				if filepath.Ext(entry.Name()) == ".json" {
+					err = checkpointRefusal("checkpoint_protocol_unsupported", "save must publish generation.json")
+					break
+				}
 			}
+			generation.Number = -1
 		}
-		return "", FileCheckpoint{Generation: -1}, nil
 	}
-	if err != nil {
-		return "", FileCheckpoint{}, err
-	}
-	if generation.Number < 0 {
-		return "", FileCheckpoint{Generation: -1}, nil
-	}
-	stage, err := os.MkdirTemp(parent, ".file-checkpoint-")
-	if err != nil {
-		return "", FileCheckpoint{}, err
-	}
-	err = jobfiles.CaptureLegacy(ctx, root, stage, layout, generation)
-	for _, observer := range observers {
-		observer.sample()
-	}
-	if err != nil {
-		return "", FileCheckpoint{}, errors.Join(err, RemoveOwnedTree(stage))
+	if err != nil || generation.Number < 0 {
+		return "", FileCheckpoint{Generation: -1}, errors.Join(err, RemoveOwnedTree(stage))
 	}
 	return stage, FileCheckpoint{Generation: generation.Number, Files: generation.Files}, nil
 }

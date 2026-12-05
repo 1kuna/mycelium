@@ -124,10 +124,13 @@ type idleHistory struct {
 	allow    uint64
 	measured bool
 
-	db       *sql.DB // Evidence only. Never shares the control writer.
-	flushMu  sync.Mutex
-	retained uint64
-	loaded   bool
+	db          *sql.DB // Evidence only. Never shares the control writer.
+	path        string
+	incremental bool
+	flushMu     sync.Mutex
+	retained    uint64
+	loaded      bool
+	reclaim     bool // More free pages or a truncation blocked by a reader.
 }
 
 // A replaceable mailbox bounds speculative projection under pressure. A

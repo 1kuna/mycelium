@@ -106,6 +106,13 @@ func TestUpgradeCompatProcess(t *testing.T) {
 			seedUpgradeClaim(t, q, claimID, claimSpec, claimFile)
 			return
 		}
+		if q.idleHistory.db == nil {
+			t.Fatal("queue did not open idle history")
+		}
+		var state string
+		if err := q.idleHistory.db.QueryRow("SELECT state FROM host_idle_intervals WHERE host='rollback-idle'").Scan(&state); err != nil || state != "idle" {
+			t.Fatalf("queue lost a retained idle interval: state=%q err=%v", state, err)
+		}
 		if mode == "queue-rollback-seed" {
 			now := q.clock.Now()
 			m := Machine{ID: "rollback-device", HostID: "rollback-host", Session: "rollback-session", GPU: "cpu", FreeMemoryGB: 64, HostMemoryMeasured: true, CapabilityProfile: &CapabilityProfile{Version: 0, OS: runtime.GOOS, Arch: runtime.GOARCH, LogicalCPUs: 16, MemoryLayout: "separate", SystemMemoryBytes: 64 << 30}}

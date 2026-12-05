@@ -912,7 +912,10 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if requiresStore && (!ready || !q.sharedFilesReady()) {
 			return sharedFileStoreUnready()
 		}
-		if q.files != store || q.environmentRevision != environmentRevision {
+		// A payload-free command can cross asynchronous file-store activation.
+		// Preserve the fence for submissions that used the prepared store.
+		if q.environmentRevision != environmentRevision ||
+			q.files != store && (requiresStore || s.extensionJob() || s.ephemeral()) {
 			return ErrStale
 		}
 		if err := q.defaultMemory(&s); err != nil {
@@ -1727,6 +1730,11 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	q.maintainStartDeadlines()
 	q.maintainExtensionQualifications()
 	operatorMatched := q.refundOperatorStop(r)
+	if r.fileTransfer.Conversion != nil {
+		if j, err := q.current(r); err == nil {
+			retainCheckpointConversion(j, r.fileTransfer.Conversion)
+		}
+	}
 	if r.ReleaseOnly {
 		if r.ReleasePending {
 			return errors.New("release-only acknowledgement cannot be pending")
@@ -2653,6 +2661,9 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		reply.Kill = true
 		return reply
 	}
+	if j.Session == report.Session {
+		retainCheckpointConversion(j, report.fileTransfer.Conversion)
+	}
 	if !j.FileTransport && j.Spec.ResumeCompatibility != nil && report.Progress > 0 {
 		// Worker-local publication evidence; final yield still verifies the
 		// durable save at the stop/finalization event, never on status.
@@ -2830,6 +2841,7 @@ func (q *Queue) assign(j *Job, m *Machine) Job {
 	// an uncounted refusal or a recovered older copy never reissues a number.
 	j.Attempt = max(j.Starts+j.AdmissionRequeues, j.Attempt) + 1
 	j.Starts = j.Attempt - j.AdmissionRequeues
+	j.CheckpointConversionFailure = nil
 	j.CheckpointMigration = j.Spec.Resumable && !j.Spec.localFiles() && checkpointResumeRequested(j) &&
 		contains(m.Capabilities, checkpointMigrationCapability)
 	if j.storedFileResults() {

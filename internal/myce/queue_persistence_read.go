@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -57,35 +58,24 @@ func readStartupQueueRecords(db *sql.DB, visit func(string, []byte), workers int
 		group.Add(1)
 		go func(query string, args []any) {
 			defer group.Done()
-			conn, err := db.Conn(ctx)
-			if err != nil {
-				rows.send(ctx, startupRecord{err: err})
-				return
-			}
-			defer conn.Close()
-			// These settings belong to a connection, not the database file. Any
-			// reader may become the one connection retained for ordinary writes.
-			if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000"); err != nil {
-				rows.send(ctx, startupRecord{err: err})
-				return
-			}
-			result, err := conn.QueryContext(ctx, query, args...)
-			if err != nil {
-				rows.send(ctx, startupRecord{err: err})
-				return
-			}
-			defer result.Close()
-			for result.Next() {
-				var record startupRecord
-				if err := result.Scan(&record.key, &record.data); err != nil {
-					rows.send(ctx, startupRecord{err: err})
-					return
+			err := withStartupQueueReader(ctx, db, func(conn *sql.Conn) error {
+				result, err := conn.QueryContext(ctx, query, args...)
+				if err != nil {
+					return err
 				}
-				if !rows.send(ctx, record) {
-					return
+				defer result.Close()
+				for result.Next() {
+					var record startupRecord
+					if err := result.Scan(&record.key, &record.data); err != nil {
+						return err
+					}
+					if !rows.send(ctx, record) {
+						return ctx.Err()
+					}
 				}
-			}
-			if err := result.Err(); err != nil {
+				return result.Err()
+			})
+			if err != nil {
 				rows.send(ctx, startupRecord{err: err})
 			}
 		}(query, args)
@@ -95,6 +85,28 @@ func readStartupQueueRecords(db *sql.DB, visit func(string, []byte), workers int
 	go func() { group.Wait(); close(rows.records); close(rows.done) }()
 	defer db.SetMaxOpenConns(1)
 	return readQueueRecordRows(rows, visit)
+}
+
+func withStartupQueueReader(ctx context.Context, db *sql.DB, read func(*sql.Conn) error) (err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// SQLite can read the main file's overflow pages through a mapping in
+	// place of per-page pread calls. It clamps the 2 GiB request to its VFS
+	// limit and still resolves WAL pages through its snapshot.
+	defer func() {
+		// The pool can keep this connection for writes, even if a sibling
+		// cancelled the scan. Reset the mapping before returning it.
+		if _, resetErr := conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA mmap_size=0"); resetErr != nil {
+			err = errors.Join(err, resetErr)
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA mmap_size=2147483648"); err != nil {
+		return err
+	}
+	return read(conn)
 }
 
 type startupRecord struct {

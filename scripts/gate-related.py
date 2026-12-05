@@ -24,8 +24,8 @@ SUPPLEMENTAL_CONSUMERS = {
     'internal/myce/model_store.go': ('files_test.go',),
     'internal/myce/file_inventory.go': ('files_test.go',),
     'internal/myce/upload_paths.go': ('files_test.go',),
-    'internal/myce/environments.go': ('disk_sweep_review_test.go',),
-    'internal/myce/worker_disk_candidates.go': ('disk_sweep_review_test.go',),
+    'internal/myce/environments.go': ('disk_sweep_dev_test.go',),
+    'internal/myce/worker_disk_candidates.go': ('disk_sweep_dev_test.go',),
     'internal/jobfiles/clone_darwin.go': ('blob_store_test.go',),
     'internal/jobfiles/clone_linux.go': ('blob_store_test.go',),
     'internal/jobfiles/clone_other.go': ('blob_store_test.go',),
@@ -93,8 +93,11 @@ INCIDENT_TESTS = {
         'http.go', 'input_transfer.go', 'jobfiles_worker.go', 'privacy.go', 'types.go', 'worker_attempts.go',
         'worker_data.go', 'worker_files.go', 'worker_recovery.go', 'internal/filestore/uploads.go',
         'internal/filestore/transfer.go', 'internal/filestore/blobs.go'),  # #2695
-    'planner_swap_review_test.go': ('placement_adapter.go', 'environments.go', 'internal/placement/place.go',
-                                    'internal/placement/fences.go'),  # #2723, #2724, #2726, #2727
+    # #2723, #2724, #2726, #2727
+    'preparation_preemption_test.go': ('placement_adapter.go', 'environments.go', 'internal/placement/place.go',
+                                       'internal/placement/fences.go'),
+    'current_protocol_test.go': ('placement_adapter.go', 'internal/placement/place.go'),
+    'rank_reclaim_test.go': ('placement_adapter.go', 'environments.go', 'internal/placement/place.go'),
 }
 # Real workers move, refuse, restart and end attempts in these scenarios
 # (plan item 7b); the worker's launch and stop sources select them.

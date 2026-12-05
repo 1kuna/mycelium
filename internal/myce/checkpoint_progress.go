@@ -145,23 +145,18 @@ func (s *workerStore) checkpointReport(w Worker, j Job, recovery, final bool) (i
 	path := attemptCheckpoint(j)
 	if j.LegacyCheckpointLayout == "local_first" && !final {
 		view := checkpointAppDirectory(j)
-		return s.nasProgress.run(view, func() (int64, error) { return localFirstProgress(view) })
+		return s.nasProgress.run(view, func() (int64, error) {
+			return compatibleCheckpointProgress(path, localFirstProgress, view)
+		})
 	}
 	if j.LegacyCheckpointLayout == implicitCheckpointLayout && !final {
 		// The legacy writer advances its own view. The canonical marker
 		// advances only when publication captures that view.
 		view := checkpointAppDirectory(j)
 		return s.nasProgress.read(w.Clock, w.Interval, view, func() (int64, error) {
-			legacy, err := scanCheckpointProgressContext(context.Background(), view, false, filepath.WalkDir, true)
-			if err != nil {
-				return legacy, err
-			}
-			marker, err := readTimedFileGeneration(path)
-			next := marker.Checkpoint.Number
-			if previous := marker.Checkpoint.LegacyNumber; previous != nil && legacy > *previous && next < math.MaxInt64 {
-				next = max(legacy, next+1)
-			}
-			return next, err
+			return compatibleCheckpointProgress(path, func(view string) (int64, error) {
+				return scanCheckpointProgressContext(context.Background(), view, false, filepath.WalkDir, true)
+			}, view)
 		})
 	}
 	if j.Spec.localFiles() {
@@ -192,6 +187,19 @@ func (s *workerStore) checkpointReport(w Worker, j Job, recovery, final bool) (i
 		}
 		return checkpointProgress(path)
 	})
+}
+
+func compatibleCheckpointProgress(root string, scan func(string) (int64, error), view string) (int64, error) {
+	legacy, err := scan(view)
+	if err != nil {
+		return legacy, err
+	}
+	marker, err := readTimedFileGeneration(root)
+	next := marker.Checkpoint.Number
+	if legacy > legacyCheckpointNumber(marker) && next < math.MaxInt64 {
+		next = max(legacy, next+1)
+	}
+	return next, err
 }
 
 func (n *checkpointProgressReader) read(clock Clock, period time.Duration, path string, scan func() (int64, error)) (int64, error) {

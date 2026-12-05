@@ -29,10 +29,6 @@ type WaitObserver struct {
 func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), ids []string, timeout time.Duration, observe WaitObserver) error {
 	defer func() { conn.closeWaitConnection() }()
 	clock := conn.clock()
-	pause := conn.Pause
-	if pause == nil {
-		pause = waitStatusPause
-	}
 	var limit time.Time
 	if timeout > 0 {
 		limit = clock.Now().Add(timeout)
@@ -52,11 +48,11 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 	}
 
 	seen := map[string]WaitState{}
-	pace := ClientPace{}
+	retryPace := ClientPace{}
 	failed, disconnected := false, false
 	for len(pending) != 0 {
 		start := clock.Now()
-		deadline, event := waitTimes(pending, limit, start)
+		deadline := waitDeadline(pending, limit)
 		if err := waitBound(ctx, start, deadline); err != nil {
 			return err
 		}
@@ -67,7 +63,7 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 				after[id] = revision
 			}
 		}
-		seconds := pace.Seconds(start, event)
+		seconds := waitSeconds(ctx, start, deadline)
 		request := ctx
 		cancel := func() {}
 		if !deadline.IsZero() {
@@ -104,7 +100,6 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 			disconnected = false
 		}
 
-		changed := false
 		for i, state := range reply.Jobs {
 			delete(pending, ids[i])
 			old := seen[state.ID]
@@ -113,7 +108,6 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 			}
 			stateChanged := state.State != old.State || !sameStall(state, old)
 			detailChanged := stateChanged || state.Reason != old.Reason
-			changed = changed || detailChanged
 			if observe.State != nil {
 				if err := observe.State(state, stateChanged, detailChanged); err != nil {
 					return err
@@ -129,23 +123,16 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 				pending[state.ID] = state
 			}
 		}
-		if len(pending) == 0 {
-			break
-		}
-		now := clock.Now()
-		deadline, event = waitTimes(pending, limit, now)
-		if err := waitBound(ctx, now, deadline); err != nil {
-			return err
-		}
-		pace.Observe(now.Sub(start), changed && err == nil)
-		if err == nil && seconds > 0 && len(after) == len(ids) {
+		if err == nil {
 			continue
 		}
-		delay := pace.Delay(now, event, err, conn.Jitter)
+		now := clock.Now()
+		retryPace.Observe(now.Sub(start), false)
+		delay := retryPace.Delay(now, time.Time{}, err, conn.Jitter)
 		if !deadline.IsZero() {
-			delay = min(delay, deadline.Sub(now))
+			delay = min(delay, max(0, deadline.Sub(now)))
 		}
-		if err := pause(ctx, delay); err != nil {
+		if err := conn.pause(ctx, delay); err != nil {
 			return ErrWaitJobsInterrupted
 		}
 	}
@@ -165,8 +152,7 @@ func waitBound(ctx context.Context, now, deadline time.Time) error {
 	return nil
 }
 
-func waitTimes(pending map[string]WaitState, deadline, now time.Time) (time.Time, time.Time) {
-	var event time.Time
+func waitDeadline(pending map[string]WaitState, deadline time.Time) time.Time {
 	for _, state := range pending {
 		if state.Spec == nil {
 			continue
@@ -174,11 +160,8 @@ func waitTimes(pending map[string]WaitState, deadline, now time.Time) (time.Time
 		if end := state.Spec.Deadline; end != nil && (deadline.IsZero() || end.Before(deadline)) {
 			deadline = *end
 		}
-		if next := ClientJobEvent(state.Job(), now); !next.IsZero() && (event.IsZero() || next.Before(event)) {
-			event = next
-		}
 	}
-	return deadline, event
+	return deadline
 }
 
 func sameStall(a, b WaitState) bool {
