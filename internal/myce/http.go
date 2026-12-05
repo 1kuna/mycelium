@@ -974,7 +974,9 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 }
 
 func retryCall(method, path string, out any, err error) bool {
-	if err == nil {
+	// A clean EOF from JSON decoding is an empty reply. A broken connection
+	// arrives as a transport error or an unexpected EOF from a truncated body.
+	if err == nil || err == io.EOF {
 		return false
 	}
 	var stalled *QueueStalledError
