@@ -716,6 +716,11 @@ type uploadPendingError struct{ error }
 
 func (e *uploadPendingError) Unwrap() error { return e.error }
 
+// A resumable upload also probes the blob and its accepted offset with HEAD.
+func retryFileUpload(err error) bool {
+	return retryTransient(err) || retryFileRead(err)
+}
+
 func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) error {
 	return c.downloadFile(ctx, ref, dest, filestore.BlobPath+ref.SHA256)
 }

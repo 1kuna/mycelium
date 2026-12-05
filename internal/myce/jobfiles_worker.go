@@ -153,7 +153,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 		},
 		Offer: func(ctx context.Context) error {
 			upload := func(ctx context.Context, f *os.File, ref jobfiles.Ref) error {
-				return w.Client.retryCheckpointTransfer(ctx, retryTransient, func(c Client) error {
+				return w.Client.retryCheckpointTransfer(ctx, retryFileUpload, func(c Client) error {
 					return c.uploadFileReader(ctx, f, ref, attemptOutputUploadPurpose)
 				})
 			}

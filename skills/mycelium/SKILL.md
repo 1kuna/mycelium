@@ -109,7 +109,7 @@ when the queue is on the previous release. Close every gap each prints.
 A job only one machine kind can run is a gap
 to fix, not a setting. Pin only for architecture or data residency, with
 `advanced.pin: {host: NAME, reason: "architecture: WHY"}` (or `device`, or
-`target: os/arch/platform`, instead of `host`). Status and wait show the planner's hold and the next action.
+`target: os/arch/platform`, instead of `host`). Use `myce status JOB_ID` for the planner's next action.
 [Make a job portable](references/portability.md) has the recipes.
 
 ## 3. Save progress

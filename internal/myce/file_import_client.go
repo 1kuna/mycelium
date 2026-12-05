@@ -69,7 +69,7 @@ func (c Client) ImportStagedInputs(ctx context.Context, spec Spec, inputs map[st
 		if !preflightDone {
 			return RetryStatusRead(err)
 		}
-		return retryTransient(err)
+		return retryFileUpload(err)
 	}, func(cause error, delay time.Duration) {
 		if retry != nil {
 			retry(progress, cause, delay)
