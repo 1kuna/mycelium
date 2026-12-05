@@ -187,6 +187,16 @@ func (p *publishedPlacement) reason(id string) placement.Reason {
 }
 
 func safePlacementReason(j *Job, reason placement.Reason) placement.Reason {
+	// Failed preparation evidence can contain worker paths and build output.
+	// The shared status reason carries its outcome and action without the log.
+	switch reason.Code {
+	case "deterministically_failed":
+		reason.Detail = "environment preparation failed; repair the worker and retry its build, or submit changed recipe inputs"
+	case "waiting_for_builder":
+		if reason.Recipe != "" {
+			reason.Detail = "environment preparation will retry"
+		}
+	}
 	if key := j.Spec.Environment.Key(); key != "" {
 		reason.Detail = strings.ReplaceAll(reason.Detail, key, "required software")
 	}
