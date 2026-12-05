@@ -62,12 +62,13 @@ type MaintenanceAttempt struct {
 }
 
 type HostMaintenanceStatus struct {
-	DeviceUse         []DeviceUse         `json:"device_use"`
+	DeviceUse         []DeviceUse         `json:"device_use,omitzero"`
 	DeviceMaintenance []DeviceMaintenance `json:"device_maintenance"`
 
 	ExternalMemory *ExternalMemoryHistory `json:"external_memory,omitempty"`
 	Host           string                 `json:"host"`
 	Policy         HostMaintenance        `json:"policy"`
+	Hold           *Hold                  `json:"hold,omitempty"`
 
 	Workers         []MaintenanceWorker  `json:"workers"`
 	Attempts        []MaintenanceAttempt `json:"attempts"`
@@ -275,7 +276,26 @@ func (q *Queue) HostMaintenanceStatus(host string, requestContexts ...context.Co
 	return out, nil
 }
 func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
-	out := HostMaintenanceStatus{DeviceUse: q.deviceUseStatus(host), Host: host, DeviceMaintenance: q.deviceMaintenanceStatus(host), Policy: q.s.HostMaintenance[host], Workers: []MaintenanceWorker{}, Attempts: []MaintenanceAttempt{}, PendingReleases: []HostRelease{}}
+	return q.hostStatus(host, true)
+}
+
+func (q *Queue) currentHostStatus(ctx context.Context, host string) (HostMaintenanceStatus, error) {
+	// Use the same committed inputs as compact fleet status. A maintenance
+	// transaction can hold the writer turn while planning or committing; status
+	// can report the last committed room and custody while that work runs.
+	index := q.readIndex(ctx)
+	if q.stopping.Load() || index == nil {
+		return HostMaintenanceStatus{}, queueStopping()
+	}
+	source, err := index.capture.statusQueue(ctx, q.clock.Now(), q, false)
+	if err != nil {
+		return HostMaintenanceStatus{}, err
+	}
+	return source.hostStatus(host, false), nil
+}
+
+func (q *Queue) hostStatus(host string, history bool) HostMaintenanceStatus {
+	out := HostMaintenanceStatus{Host: host, DeviceMaintenance: q.deviceMaintenanceStatus(host), Policy: q.s.HostMaintenance[host], Workers: []MaintenanceWorker{}, Attempts: []MaintenanceAttempt{}, PendingReleases: []HostRelease{}}
 	if out.Policy.Mode == "" {
 		out.Policy.Mode = "enabled"
 	}
@@ -292,7 +312,12 @@ func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
 		budget := *out.Policy.MemoryBudget
 		out.Policy.MemoryBudget = &budget
 	}
-	out.ExternalMemory = q.externalMemoryStatus(host)
+	if history {
+		out.DeviceUse = q.deviceUseStatus(host)
+		out.ExternalMemory = q.externalMemoryStatus(host)
+	} else if q.maintenanceBlocked(host) {
+		out.Hold = q.maintenanceHold(host)
+	}
 	out.Healthy = true
 	operational := true
 	freshEvidence := true
@@ -302,13 +327,18 @@ func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
 			continue
 		}
 		fresh := !q.unreported[m.ID] && q.workerFresh(m, now)
-		copy := cloneMachine(m)
+		var copy Machine
+		if history {
+			copy = cloneMachine(m)
+		} else {
+			copy = hostStatusMachine(m)
+		}
 		copy.Suspect = q.workerSuspect(m, now)
 		out.Workers = append(out.Workers, MaintenanceWorker{Machine: copy, Fresh: fresh})
 		freshEvidence = freshEvidence && fresh
 		operational = operational && fresh && !m.HostMemoryPolicyMismatch && m.MemoryError == "" && m.HostMemoryError == "" && m.InventoryReason == "" && (out.Policy.SharedHost == nil || q.sharedPressureFresh(m))
 		out.Healthy = out.Healthy && operational && len(m.UnavailableRoots) == 0
-		out.Healthy = out.Healthy && q.hostHygieneReasonAt(m, q.clock.Now()) == ""
+		out.Healthy = out.Healthy && q.hostHygieneReasonAt(m, now) == ""
 		out.Healthy = out.Healthy && !slices.ContainsFunc(m.Devices, func(d MachineDevice) bool { return d.Reason != "" })
 		out.MemoryInUseGB = max(out.MemoryInUseGB, m.HostMemoryInUseGB)
 		out.MemoryDebtGB = max(out.MemoryDebtGB, m.hostReservationDebtGB)
@@ -351,11 +381,12 @@ func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
 		if !worker.Fresh {
 			continue
 		}
-		if finding := deviceGroupFinding(worker.Machine); finding != "" {
+		m := q.s.Machines[worker.Machine.ID]
+		if finding := deviceGroupFinding(*m); finding != "" {
 			out.Findings = append(out.Findings, finding)
 		}
-		if slices.Contains(worker.Machine.Capabilities, containerSocketIsolationUnavailable) {
-			out.Findings = append(out.Findings, "worker "+worker.Machine.ID+": container runtime reachable from jobs; namespace isolation unavailable. Grant the bubblewrap launcher user namespace access through AppArmor, or remove the worker account's access to the runtime socket.")
+		if slices.Contains(m.Capabilities, containerSocketIsolationUnavailable) {
+			out.Findings = append(out.Findings, "worker "+m.ID+": container runtime reachable from jobs; namespace isolation unavailable. Grant the bubblewrap launcher user namespace access through AppArmor, or remove the worker account's access to the runtime socket.")
 		}
 	}
 	sort.Slice(out.PendingReleases, func(i, j int) bool { return releaseKey(out.PendingReleases[i]) < releaseKey(out.PendingReleases[j]) })
@@ -372,8 +403,41 @@ func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
 	out.Quiescent = freshEvidence && len(out.Workers) > 0 && q.maintenanceBlocked(host) && len(obligations) == 0
 	return out
 }
+
+func hostStatusMachine(m *Machine) Machine {
+	out := Machine{
+		ID: m.ID, HostID: m.HostID, Session: m.Session, LastSeen: m.LastSeen, GPU: m.GPU, Device: m.Device, Release: m.Release,
+		Leaving: m.Leaving, Gone: m.Gone, Recovering: m.Recovering, RecoveryNeedsAttention: m.RecoveryNeedsAttention,
+		FreeMemoryGB: m.FreeMemoryGB, TotalMemoryGB: m.TotalMemoryGB, FreeHostMemoryGB: m.FreeHostMemoryGB,
+		HostAvailableMemoryGB: m.HostAvailableMemoryGB, FreeCPUCores: m.FreeCPUCores, EffectiveCPUCores: m.EffectiveCPUCores, CPUInUseCores: m.CPUInUseCores,
+		CPUCapacityReason: m.CPUCapacityReason, HostMemoryPolicyMismatch: m.HostMemoryPolicyMismatch, HostMemoryError: m.HostMemoryError,
+		MemoryError: m.MemoryError, InventoryReason: m.InventoryReason, UnavailableRoots: m.UnavailableRoots,
+		AdmissionReason: m.AdmissionReason, SharedHostReason: m.SharedHostReason, SharedHostYieldReason: m.SharedHostYieldReason,
+	}
+	if m.HostMemory != nil {
+		terms := *m.HostMemory
+		terms.OwnersWindow = nil
+		out.HostMemory = &terms
+	}
+	if m.HostHealth != nil && m.HostHealth.DrainReason != "" {
+		out.HostHealth = &HostHealth{DrainReason: m.HostHealth.DrainReason}
+	}
+	for _, d := range m.Devices {
+		out.Devices = append(out.Devices, MachineDevice{
+			ID: d.ID, Platform: d.Platform, Identity: d.Identity, Reason: d.Reason, RepeatedTeardownFault: d.RepeatedTeardownFault,
+			TotalMemoryGB: d.TotalMemoryGB, BudgetGB: d.BudgetGB, FreeMemoryGB: d.FreeMemoryGB, MemoryMode: d.MemoryMode,
+		})
+	}
+	return out
+}
+
 func (a API) registerHostMaintenance(mux *requestMux) {
 	mux.HandleFunc("GET /api/hosts/{id}/maintenance", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("view") == "compact" {
+			status, err := a.Queue.currentHostStatus(r.Context(), r.PathValue("id"))
+			respond(w, status, err)
+			return
+		}
 		status, err := a.Queue.HostMaintenanceStatus(r.PathValue("id"), r.Context())
 		respondOperation(w, status, err, "host_control_invalid")
 	})

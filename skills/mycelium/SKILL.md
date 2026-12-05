@@ -243,7 +243,9 @@ resize.
 - Machines: `myce invite` prints one line to enroll a new machine; paste it on that machine.
   `myce leave` stops accepting new work and prompts if a running job cannot save.
   Run `myce uninstall` on the worker to remove it after
-  its work saves or finishes. `myce host status HOST` shows host health.
+  its work saves or finishes. `myce host status HOST` shows current health,
+  release, room, attempts, and holds. Add `--history` for retained evidence and
+  worker telemetry. The previous queue returns its full report until upgraded.
   If `findings` reports stale Linux device groups, ask the host operator to
   restart the user service manager or reboot once the host is idle.
   Use `myce host status HOST --wait` to confirm the queue sees no remaining work

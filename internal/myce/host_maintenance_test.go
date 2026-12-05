@@ -1,7 +1,11 @@
 package myce
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,6 +40,90 @@ func maintenanceAssign(t *testing.T, q *Queue, m Machine, priority string) *Job 
 		t.Fatal("no assignment", m.ID)
 	}
 	return j
+}
+
+func TestHostStatusBusyHost(t *testing.T) {
+	q, _ := fixture(t)
+	m, sibling := maintenanceMachines()
+	check(t, q, sibling, nil)
+	j := maintenanceAssign(t, q, m, "production")
+	if err := q.Started(result(j, false)); err != nil {
+		t.Fatal(err)
+	}
+	maintenanceChange(t, q, "drain", false)
+	// The incident response was about 430 KB. Keep that much retained driver
+	// evidence alongside a real running attempt in the committed generation.
+	release := &RunningRelease{Version: "fixture-release", Commit: "fixture-commit"}
+	if err := q.update(func() error {
+		q.touchMachine(m.ID)
+		q.s.Machines[m.ID].Release = release
+		q.s.Machines[m.ID].Devices = []MachineDevice{{ID: "0", Platform: "fake", Identity: "card", FreeMemoryGB: 4,
+			FaultEvidence: []*FaultEvidence{{Event: "retained-driver-event", Host: map[string]string{"detail": strings.Repeat("x", 430_000)}}}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(API{Queue: q, Token: "fixture-token"}.Handler())
+	defer server.Close()
+	c := Client{URL: server.URL, Token: "fixture-token", HTTP: server.Client()}
+	t.Run("payload", func(t *testing.T) {
+		got, err := c.ObserveHostMaintenance(t.Context(), "host", nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("default response: %d bytes", len(data))
+		if len(data) > 4<<10 || strings.Contains(string(data), "retained-driver-event") {
+			t.Errorf("default included retained driver evidence (%d bytes)", len(data))
+		}
+		var view struct{ Hold *Hold }
+		if err := json.Unmarshal(data, &view); err != nil {
+			t.Fatal(err)
+		}
+		if !got.Healthy || got.Quiescent || got.Policy.Mode != "drained" || view.Hold == nil || view.Hold.Kind != "host_disabled" || len(got.Attempts) != 1 || got.Attempts[0].ID != j.ID || !got.Attempts[0].Started {
+			t.Fatal("default lost current health, hold or running execution")
+		}
+		if len(got.Workers) != 2 || got.Workers[0].Machine.Release == nil || got.Workers[0].Machine.Release.Version != release.Version || got.Workers[0].Machine.FreeHostMemoryGB <= 0 {
+			t.Fatal("default lost running release or available room")
+		}
+	})
+	t.Run("writer_busy", func(t *testing.T) {
+		// Keep the writer turn occupied until the observer returns. One second
+		// leaves four of the CLI's five seconds for transport and process overhead.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		q.mu.Lock()
+		started := time.Now()
+		got, err := c.ObserveHostMaintenance(ctx, "host", nil, 0)
+		q.mu.Unlock()
+		t.Logf("default response with queue writer occupied: %s", time.Since(started))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.Healthy || got.Quiescent || len(got.Attempts) != 1 || got.Attempts[0].ID != j.ID {
+			t.Fatal("busy read lost committed health or custody")
+		}
+	})
+	t.Run("history", func(t *testing.T) {
+		var got HostMaintenanceStatus
+		if err := c.Call(t.Context(), "GET", "/api/hosts/host/maintenance", nil, &got); err != nil {
+			t.Fatal(err)
+		}
+		evidence := got.Workers[0].Machine.Devices[0].FaultEvidence
+		if len(evidence) != 1 || evidence[0].Event != "retained-driver-event" || len(evidence[0].Host["detail"]) != 430_000 {
+			t.Fatal("history lost retained device evidence")
+		}
+	})
+	t.Run("wait_after_release", func(t *testing.T) {
+		finish(t, q, j, true)
+		got, err := c.ObserveHostMaintenance(t.Context(), "host", nil, time.Second)
+		if err != nil || !got.Quiescent || len(got.Attempts) != 0 {
+			t.Fatalf("wait lost the drained host's release: %v, %+v", err, got)
+		}
+	})
 }
 
 func TestMaintenancePlannedStopsDoNotConsumeRetries(t *testing.T) {
