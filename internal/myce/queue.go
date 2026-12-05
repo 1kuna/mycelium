@@ -1394,6 +1394,7 @@ func (q *Queue) maintainPass(plan bool) {
 	now := q.clock.Now()
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" {
+			continue
 		}
 		if j.State == "running" || j.State == "stopping" {
 			q.retainRelease(j)
@@ -1468,8 +1469,8 @@ func (q *Queue) maintainPass(plan bool) {
 		// Shared handover preserves the same release fence for live legacy
 		// sessions. An expired stop deadline orders a kill; it is not release
 		// evidence. Confirmed worker loss is handled in the loop above.
-		releasePending := q.sharedWriter != nil && m != nil && !m.Gone && !j.ReleaseConfirmed
-		if !releasePending && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && (attemptMove(j) == "" || cancelled(j)) && expired(j.StopAt, now) {
+		sharedLiveWorker := q.sharedWriter != nil && m != nil && !m.Gone
+		if !j.ReleaseConfirmed && !sharedLiveWorker && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && (attemptMove(j) == "" || cancelled(j)) && expired(j.StopAt, now) {
 			if cancelled(j) {
 				q.finishCancellation(j)
 			} else {
@@ -1606,6 +1607,9 @@ func completionStateAllowsVerification(j *Job, r Result, quotaFailure bool) bool
 }
 
 func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPublicationTimings) error {
+	if r.PublicationPending && (!r.ReleaseOnly || r.ReleasePending) {
+		return errors.New("pending publication requires a confirmed release receipt")
+	}
 	started := q.clock.Now()
 	timings := PublicationTimings{Worker: worker}
 	// Retain validated admission evidence durably before unlocking for bulk
@@ -1626,7 +1630,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	// diagnostics in either live state, with the same identity fences as outputs.
 	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && completionStateAllowsVerification(j, r, quotaFailure) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
 	var finalPath string
-	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && missingCheckpointFloor(j, r) == nil {
+	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && !r.PublicationPending && missingCheckpointFloor(j, r) == nil {
 		finalPath = attemptCheckpoint(*j)
 	}
 	var outputs map[string]string
@@ -1803,7 +1807,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			if j.State == "stopping" {
 				if cancelled(j) {
 					q.finishCancellation(j)
-				} else {
+				} else if !r.PublicationPending {
 					if automaticExtensionCheck(j) != nil && plannedMaintenanceStop(j) && unheldNeverLaunched(j, r) {
 						j.ExecutionEvidence = unstartedExecution(j.Attempt)
 					}
@@ -1826,11 +1830,9 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			}
 			retainAttemptStopTimeline(j, r, timeline)
 		}
-		if j := q.s.Jobs[r.ID]; j != nil && j.storedFileResults() && (j.State == "running" || successfulLeaveResult(j, r)) && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
-			// Stored outputs can follow a release in either checkpoint mode.
-			// This successful attempt has no resource to reclaim after release.
-			// Settle time/custody and relations now. Check-in and tick still
-			// plan the waiting set before offering work.
+		if j := q.s.Jobs[r.ID]; r.PublicationPending || j != nil && j.storedFileResults() && (j.State == "running" || successfulLeaveResult(j, r)) && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
+			// Final files can follow the release receipt. Check-in and tick
+			// plan the waiting set after release settles here.
 			q.maintainGate(false)
 		} else {
 			q.maintain()
