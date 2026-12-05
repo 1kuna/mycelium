@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -22,17 +23,12 @@ func TestStatusReadPlanningEquivalence(t *testing.T) {
 		}
 		for _, query := range []string{"?view=snapshot", "?sections=jobs&project=" + first.Spec.Project, "?detail=full"} {
 			status := readStatusOptions(t, q, query)
-			found := false
-			for _, job := range status.Jobs {
-				if job.ID == id {
-					found = true
-					if !reflect.DeepEqual(job.Hold, detail.Hold) {
-						t.Fatalf("%s: hold %+v differs from %+v", query, job.Hold, detail.Hold)
-					}
-				}
-			}
-			if !found {
+			index := slices.IndexFunc(status.Jobs, func(job *Job) bool { return job.ID == id })
+			if index < 0 {
 				t.Fatalf("%s omitted job %s", query, id)
+			}
+			if hold := status.Jobs[index].Hold; !reflect.DeepEqual(hold, detail.Hold) {
+				t.Fatalf("%s: hold %+v differs from %+v", query, hold, detail.Hold)
 			}
 			if status.PlanAgeSeconds == nil || *status.PlanAgeSeconds != age {
 				t.Fatalf("%s: plan age %v, want %.1fs", query, status.PlanAgeSeconds, age)

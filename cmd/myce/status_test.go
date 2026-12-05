@@ -25,6 +25,7 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 	q, err := myce.Open(filepath.Join(root, "queue.db"), root, myce.RealClock{})
 	requireNoError(t, err)
 	t.Cleanup(func() { q.Close() })
+	requireNoError(t, q.Tick())
 	current := httptest.NewServer(myce.API{Queue: q, Token: "test-only"}.Handler())
 	defer current.Close()
 	older := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +60,11 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 				t.Fatalf("queue_capabilities = %v, want frozen windows = %t", status.QueueCapabilities, tc.frozen)
 			}
 		})
+	}
+	text, _, err := captureUsageOutput(t, []string{"status", "--queue", current.URL, "--token", "test-only", "--sections", "idle"})
+	requireNoError(t, err)
+	if !strings.Contains(text, "placement plan age: ") {
+		t.Fatalf("idle status lacks placement plan age: %s", text)
 	}
 }
 
