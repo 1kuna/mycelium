@@ -1040,6 +1040,9 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, bool) {
 		r.Machine = m.ID
 		return r, true
 	}
+	if deviceFaultHostExcluded(c, m) {
+		return hold(newHold("no_eligible_host", "this job previously faulted an accelerator on "+hostID(m)))
+	}
 	if h := workerCapabilityHold(c.Spec, m); h != nil {
 		return hold(h)
 	}
