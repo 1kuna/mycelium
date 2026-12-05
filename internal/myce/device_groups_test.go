@@ -3,9 +3,9 @@ package myce
 import (
 	"context"
 	"net/http/httptest"
-	"os/user"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 func TestHostStatusReportsStaleDeviceGroups(t *testing.T) {
@@ -42,19 +42,13 @@ func TestWorkerCheckinReportsDeviceGroupChanges(t *testing.T) {
 	m := machine("worker", "cpu")
 	client := Client{URL: server.URL, Token: "fixture"}
 	worker := Worker{Clock: clock, Client: client}
-	account := []uint32{1000, 985, 999} // kvm and an unrelated group.
+	accounts := fstest.MapFS{
+		"passwd": {Data: []byte("service:x:1000:1000::/home/service:/bin/sh\n")},
+		"group":  {Data: []byte("service:x:1000:\nkvm:x:985:\nrender:x:986:\nother:x:999:service\n")},
+	}
 	process := []int{1000}
 	worker.deviceGroupProbe = func() []string {
-		return staleDeviceGroups(account, process, func(name string) (*user.Group, error) {
-			switch name {
-			case "kvm":
-				return &user.Group{Gid: "985", Name: name}, nil
-			case "render":
-				return &user.Group{Gid: "986", Name: name}, nil
-			default:
-				return nil, user.UnknownGroupError(name)
-			}
-		})
+		return staleDeviceGroups(accounts, "1000", process)
 	}
 	checkStatus := func(fresh bool, previous, want string) {
 		t.Helper()
@@ -74,10 +68,15 @@ func TestWorkerCheckinReportsDeviceGroupChanges(t *testing.T) {
 			t.Fatalf("host findings = %v, want only %s", status.Findings, want)
 		}
 	}
-	checkStatus(true, "", "kvm")
-	account = append(account, 986)
+	checkStatus(true, "", "")
+	// Switch only the primary GID. The worker process and group file stay put.
+	accounts["passwd"].Data = []byte("service:x:1000:985::/home/service:/bin/sh\n")
+	checkStatus(false, "", "kvm")
+	accounts["group"].Data = []byte("service:x:1000:\nkvm:x:985:\nrender:x:986:service\nother:x:999:service\n")
 	checkStatus(false, "", "kvm, render")
-	process = append(process, 985, 986)
+	accounts["passwd"].Data = []byte("service:x:1000:1000::/home/service:/bin/sh\n")
+	checkStatus(false, "", "render")
+	process = []int{1000, 986, 999}
 	previous := m.Session
 	m.Session = "refreshed-session"
 	checkStatus(true, previous, "")
