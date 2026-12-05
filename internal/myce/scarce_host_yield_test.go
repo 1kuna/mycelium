@@ -33,7 +33,7 @@ func TestScarceHostYieldLeavesNonResumableMemoryHolder(t *testing.T) {
 	demandSpec.AllowedMachines = []string{m.ID}
 	demandSpec.RequirementReasons = map[string]string{"host": "input is local to this host"}
 	demand := submit(t, q, demandSpec)
-	blocked, err := q.jobSnapshot(demand.ID, context.Background())
+	blocked, _, _, err := q.jobSnapshotReceipt(demand.ID, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -196,7 +196,7 @@ func TestOwnerFreezeDevJourney(t *testing.T) {
 		}
 		if frozen {
 			var status Job
-			if err := d.Client().Call(context.Background(), "GET", "/api/jobs/"+j.ID, nil, &status); err != nil {
+			if err := d.client.Call(context.Background(), "GET", "/api/jobs/"+j.ID, nil, &status); err != nil {
 				t.Fatal(err)
 			}
 			if status.Reason != "frozen: owner active" {

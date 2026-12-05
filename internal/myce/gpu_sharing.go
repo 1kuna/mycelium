@@ -59,22 +59,6 @@ type gpuSharingHistory struct {
 	Exclusive   bool
 }
 
-// This is evidence about a new placement only. Existing attempts keep their
-// custody, including when a queue or worker restarts during an overlap.
-// It reads staged evidence, so a grouped writer member sees what earlier
-// members learned.
-func (q *Queue) gpuSharingRestriction(j *Job, m *Machine) gpuSharingKey {
-	learned := q.currentMemoryEvidence().gpuSharing
-	if len(learned) == 0 {
-		return gpuSharingKey{}
-	}
-	key, ok := sharingKey(j, m)
-	if ok && learned[key].Exclusive {
-		return key
-	}
-	return gpuSharingKey{}
-}
-
 // Queue-clock start and exact attempt identity are already fenced by Started.
 // A nil run means the duration cannot establish either a solo run or a pair.
 // PairStart is passed to the second finisher only by a clean first completion.
