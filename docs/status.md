@@ -47,7 +47,8 @@ default shows worker and device health, running releases, CPU and memory room,
 active attempts, pending cleanup, and maintenance holds. It reads room and
 custody from the last committed queue state. Add `--history` for the full
 maintenance report, including external memory history, device assignments,
-fault evidence, and worker telemetry. Without `--wait`, the command exits 0
+fault evidence, and worker telemetry. During a rolling upgrade, the previous
+queue still returns its full report by default. Without `--wait`, the command exits 0
 when healthy, 3 when degraded (fresh, consistent workers with explained faulty
 components), and 1 when worker evidence is missing, stale or inconsistent.
 Host problems open `health_alerts`, which a queue `--health-notify` hook

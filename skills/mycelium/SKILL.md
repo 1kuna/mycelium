@@ -242,7 +242,8 @@ resize.
   Run `myce uninstall` on the worker to remove it after
   its work saves or finishes. `myce host status HOST` shows current health,
   release, room, attempts, and holds. Add `--history` for retained evidence and
-  worker telemetry. Use `--wait` to confirm the queue sees no remaining work or
+  worker telemetry. The previous queue returns its full report until upgraded.
+  Use `--wait` to confirm the queue sees no remaining work or
   cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)

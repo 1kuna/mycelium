@@ -48,17 +48,18 @@ func (c Client) waitHostMaintenance(ctx context.Context, path string, timeout ti
 // until the queue reports that custody has cleared.
 func (c Client) ObserveHostMaintenance(ctx context.Context, host string, request *HostMaintenanceRequest, wait time.Duration) (*HostMaintenanceStatus, error) {
 	if request == nil {
-		return c.observeHost(ctx, host, "/status", nil, wait)
+		// The adjacent queue ignores this query and returns its maintenance report.
+		return c.observeHost(ctx, host, "?view=compact", nil, wait)
 	}
-	return c.observeHost(ctx, host, "/maintenance", request, wait)
+	return c.observeHost(ctx, host, "", request, wait)
 }
 
 func (c Client) ObserveHostHistory(ctx context.Context, host string, wait time.Duration) (*HostMaintenanceStatus, error) {
-	return c.observeHost(ctx, host, "/maintenance", nil, wait)
+	return c.observeHost(ctx, host, "", nil, wait)
 }
 
-func (c Client) observeHost(ctx context.Context, host, view string, request *HostMaintenanceRequest, wait time.Duration) (*HostMaintenanceStatus, error) {
-	path := "/api/hosts/" + url.PathEscape(host) + view
+func (c Client) observeHost(ctx context.Context, host, query string, request *HostMaintenanceRequest, wait time.Duration) (*HostMaintenanceStatus, error) {
+	path := "/api/hosts/" + url.PathEscape(host) + "/maintenance" + query
 	method := http.MethodGet
 	var body any
 	if request != nil {

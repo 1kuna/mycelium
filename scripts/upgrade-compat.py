@@ -226,16 +226,24 @@ def await_file(path, child, predicate=bool, timeout=30):
     raise RuntimeError(f"fixture did not reach {path.name} within {timeout}s")
 
 
-def pairing(name, queue_binary, worker_binary, root, tools, *, config=None, allow_additive_retry=False):
-    with process(queue_binary, "queue", root / "queue") as queue:
+def pairing(name, queue_build, worker_build, root, tools, *, config=None, allow_additive_retry=False):
+    with process(queue_build[0], "queue", root / "queue") as queue:
         url = await_file(root / "queue/url", queue)
-        with process(worker_binary, "worker", root / "worker", queue=url, tools=tools,
+        with process(worker_build[0], "worker", root / "worker", queue=url, tools=tools,
                      config=config) as worker:
             def ready(value):
                 rows = json.loads(value)
                 validate_inventory_receipts(rows, allow_additive_retry)
                 return sum(row["status"] == 200 for row in rows) >= 2
             rows = json.loads(await_file(root / "queue/receipts.json", worker, ready))
+            # The opposite release's default host status must get the original
+            # maintenance view from either queue during a rolling upgrade.
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MYCE_")}
+            env.update(HOME=str(root / "worker/home"), XDG_CONFIG_HOME=str(root / "worker/home/.config"))
+            host = json.loads(command([str(worker_build[1]), "host", "status", "compat-host",
+                                       "--queue", url, "--token", "upgrade-fixture"], env=env, timeout=10))
+            assert host["healthy"] and host["workers"][0]["machine"]["id"] == "compat-worker", host
+            assert "device_use" in host, "mixed-version host status lost the maintenance view"
             # Exercise the bounded history API supported by every predecessor.
             # A full-detail projection of all 6,286 jobs competed with large
             # check-ins and exceeded the request deadline under parallel gates.
@@ -303,8 +311,8 @@ def run(args):
         failures = []
         cases = [
             ("removed reservation commands across versions", lambda: reservation_lists(candidate, previous, scratch)),
-            ("candidate queue + previous worker", lambda: pairing("previous worker", candidate[0], previous[0], scratch / "old-worker", tools)),
-            ("previous queue + candidate worker", lambda: pairing("previous queue", previous[0], candidate[0], scratch / "previous-queue", tools, allow_additive_retry=True)),
+            ("candidate queue + previous worker", lambda: pairing("previous worker", candidate, previous, scratch / "old-worker", tools)),
+            ("previous queue + candidate worker", lambda: pairing("previous queue", previous, candidate, scratch / "previous-queue", tools, allow_additive_retry=True)),
             # Workers upgrade first. Previous workers can check in for custody,
             # and the queue refuses to give them fresh assignments.
             ("current worker completes previous work", lambda: first_work(previous[0], candidate[0], scratch / "current-work", tools, allow_additive_retry=True)),

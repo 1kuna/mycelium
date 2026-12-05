@@ -628,7 +628,8 @@ Production waits when its eligible hosts are disabled. Explicit start and
 give-up deadlines still apply. Resume only maintenance you created. Change a
 budget while the host is drained. Host status shows current health, release,
 room, attempts and holds. Use `--history` to diagnose a fault with retained
-device evidence or worker telemetry. With `--wait`, host maintenance reports
+device evidence or worker telemetry. The previous queue returns its full
+report until upgraded. With `--wait`, host maintenance reports
 whether the queue has confirmed that the host is quiescent. A timeout leaves
 custody as recorded by the queue.
 

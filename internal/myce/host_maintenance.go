@@ -377,11 +377,12 @@ func hostStatusMachine(m *Machine) Machine {
 }
 
 func (a API) registerHostMaintenance(mux *requestMux) {
-	mux.HandleFunc("GET /api/hosts/{id}/status", func(w http.ResponseWriter, r *http.Request) {
-		status, err := a.Queue.currentHostStatus(r.Context(), r.PathValue("id"))
-		respond(w, status, err)
-	})
 	mux.HandleFunc("GET /api/hosts/{id}/maintenance", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("view") == "compact" {
+			status, err := a.Queue.currentHostStatus(r.Context(), r.PathValue("id"))
+			respond(w, status, err)
+			return
+		}
 		status, err := a.Queue.HostMaintenanceStatus(r.PathValue("id"), r.Context())
 		respondOperation(w, status, err, "host_control_invalid")
 	})
