@@ -509,7 +509,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		// owner) applies the same predicate itself, waiting unless critical.
 		if policy.Mode == "enabled" && request.DrainOwner == "" {
 			if reason := q.productionDrainBlocker(host); reason != "" {
-				return &HTTPError{Status: http.StatusConflict, Code: "production_work_open", Message: "drain would strand open production work: " + reason + "; wait for it to close or expire, or use host disable to take the host out of service now"}
+				return &HTTPError{Status: http.StatusConflict, Code: "production_work_open", Message: "drain would strand open production work: " + reason + "; wait for it to close or expire. Taking the host out of service anyway strands that work and is the host owner's decision"}
 			}
 		}
 		policy.Mode = "drained"
