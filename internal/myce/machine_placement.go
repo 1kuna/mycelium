@@ -417,6 +417,13 @@ func buildAllocationMachine(m *Machine, devices []string, cache *memoryPlanningC
 	return m
 }
 
+func releasedAttempt(j *Job, machine string, a AttemptDirective) bool {
+	return j != nil && (j.Machine == machine && j.Session == a.Session && j.Attempt == a.Attempt && j.ReleaseConfirmed ||
+		slices.ContainsFunc(j.Copies, func(c Copy) bool {
+			return c.Machine == machine && c.Session == a.Session && c.Attempt == a.Attempt && c.ReleaseConfirmed
+		}))
+}
+
 func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, progresses []attemptProgress, recovering bool, reply *Reply) {
 	seen := map[attemptKey]bool{}
 	cleanup := false
@@ -429,19 +436,15 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 		// past its kill deadline, fences only its device and charged resources.
 		j := q.s.Jobs[a.ID]
 		owned := j != nil && j.Machine == m.ID && j.Session == a.Session && j.Attempt == a.Attempt && j.State == "stopping"
-		cleanup = cleanup || a.Stop && a.Kill && !owned
+		cleanup = cleanup || a.Stop && a.Kill && !owned && !releasedAttempt(j, m.ID, a)
 	}
 	for _, j := range q.liveJobs() {
-		if j.Machine != m.ID || j.Session != m.Session || seen[jobKey(*j)] {
+		if j.Machine != m.ID || j.Session != m.Session || seen[jobKey(*j)] || !batchReservesCapacity(j) {
 			continue
 		}
 		if j.State == "stopping" {
-			if j.ReleaseConfirmed {
-				q.retry(j, j.Reason)
-				continue
-			}
 			reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
-		} else if !recovering && j.State == "running" && !jobPaused(j) && !j.ReleaseConfirmed && !q.maintenanceBlocked(hostID(m)) && workerDataFits(j.Spec, m) && sharedInputsFit(j.Spec, m) && q.checkpointReady(j, m) {
+		} else if !recovering && !jobPaused(j) && !q.maintenanceBlocked(hostID(m)) && workerDataFits(j.Spec, m) && sharedInputsFit(j.Spec, m) && q.checkpointReady(j, m) {
 			out := cloneJob(j)
 			out.LedgerEntries = nil
 			reply.Attempts = append(reply.Attempts, attemptOffer(&out))

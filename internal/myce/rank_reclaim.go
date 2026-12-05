@@ -109,7 +109,7 @@ func (q *Queue) rankReclaimGuard(v *Job) time.Duration {
 // demand, still waiting, asked to move: a rank reclaim in progress.
 func (q *Queue) rankReclaimInFlight(v *Job, host string) (string, bool) {
 	stop := priorityStop(v)
-	if v.State != "stopping" || stop == nil || stop.Cause != priorityPreemptionCause || q.executionHost(v.Machine) != host ||
+	if v.State != "stopping" || v.ReleaseConfirmed || stop == nil || stop.Cause != priorityPreemptionCause || q.executionHost(v.Machine) != host ||
 		stop.Policy.Index != q.priorityMatch(v.Spec).Index {
 		return "", false
 	}
