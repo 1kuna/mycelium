@@ -181,7 +181,7 @@ class RelatedTests(unittest.TestCase):
                 git('init', '-q')
                 # A private method change selects the consumer that exercises it
                 # through helpers rather than naming it.
-                (root / 'memory_pools.go').write_text('package p\nfunc (q *Queue) room() int { return 1 }\n')
+                (root / 'memory_planning.go').write_text('package p\nfunc (q *Queue) room() int { return 1 }\n')
                 (root / 'memory_pools_test.go').write_text('package p\nfunc TestMemoryPool(t *testing.T) { helper(t) }\n')
                 (root / 'unrelated_test.go').write_text('package p\nfunc TestUnrelated(t *testing.T) {}\n')
                 (root / 'checkin_persistence_benchmark_test.go').write_text(
@@ -190,10 +190,10 @@ class RelatedTests(unittest.TestCase):
                     'package p\nfunc TestPersistenceEquivalence(t *testing.T) { helper(t) }\n')
                 git('add', '.')
                 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture-noreply@example.invalid', 'commit', '-qm', 'base')
-                (root / 'memory_pools.go').write_text('package p\nfunc (q *Queue) room() int { return 2 }\n')
+                (root / 'memory_planning.go').write_text('package p\nfunc (q *Queue) room() int { return 2 }\n')
                 self.assertEqual(related.select('HEAD'), [
                     ('internal/myce', '^(TestMemoryPool|TestWireSchemas)$')])
-                git('restore', 'internal/myce/memory_pools.go')
+                git('restore', 'internal/myce/memory_planning.go')
                 # Benchmark-only fixture edits still select bounded correctness
                 # coverage rather than refusing or selecting all.
                 (root / 'checkin_persistence_benchmark_test.go').write_text(
