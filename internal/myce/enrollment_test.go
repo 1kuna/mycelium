@@ -16,15 +16,39 @@ import (
 )
 
 func TestEnrollmentRunnerSmokeStripsTokenAndRetainsNoCustody(t *testing.T) {
-	t.Setenv("MYCE_TOKEN", "private-smoke-test-token")
-	dir := t.TempDir()
-	if err := enrollmentRunnerSmoke(context.Background(), dir, RealClock{}); err != nil {
-		t.Fatal(err)
-	}
-	files, err := filepath.Glob(filepath.Join(dir, "enrollment-command-*.json"))
-	if err != nil || len(files) != 0 {
-		t.Fatal("smoke custody retained", files, err)
-	}
+	t.Run("runner-smoke", func(t *testing.T) {
+		t.Setenv("MYCE_TOKEN", "private-smoke-test-token")
+		dir := t.TempDir()
+		if err := enrollmentRunnerSmoke(context.Background(), dir, RealClock{}); err != nil {
+			t.Fatal(err)
+		}
+		files, err := filepath.Glob(filepath.Join(dir, "enrollment-command-*.json"))
+		if err != nil || len(files) != 0 {
+			t.Fatal("smoke custody retained", files, err)
+		}
+	})
+	t.Run("prerequisite-probe", func(t *testing.T) {
+		t.Setenv("MYCE_TOKEN", "synthetic-test-secret")
+		dir := t.TempDir()
+		// Exercise the real prerequisite runner with an owned fake uv command.
+		// Hardware probe commands remain guarded in tests.
+		path := filepath.Join(dir, "uv")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nif [ \"${MYCE_TOKEN+x}\" = x ]; then exit 9; fi\nprintf 'uv 0.8.22\\n'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		p := LocalMachineProbe()
+		for _, override := range []bool{false, true} {
+			var err error
+			if override {
+				_, err = p.CommandEnv(context.Background(), map[string]string{"MYCE_TOKEN": "must-not-pass"}, path)
+			} else {
+				_, err = p.Command(context.Background(), path, "--version")
+			}
+			if err != nil {
+				t.Errorf("probe inherited token (override=%v): %v", override, err)
+			}
+		}
+	})
 }
 
 // A crash after the queue drained the host, but before the worker recorded

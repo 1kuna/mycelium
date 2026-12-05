@@ -35,16 +35,15 @@ class CheckpointScheduleTests(unittest.TestCase):
                 return elapsed
         self.fail("checkpoint never became due")
 
-    def test_more_interruptions_trigger_earlier_saves(self):
-        self.assertEqual(self.measure(duration=2, interruption=4), (4, 4))
-        self.assertEqual(self.measure(duration=2, interruption=16), (8, 8))
-
-    def test_expensive_saves_increase_the_interval(self):
-        self.assertEqual(self.measure(duration=2, interruption=4), (4, 4))
-        self.assertEqual(self.measure(duration=8, interruption=4), (8, 8))
-
-    def test_interval_cannot_be_shorter_than_a_save(self):
-        self.assertEqual(self.measure(duration=16, interruption=0.5), (16, 16))
+    def test_save_interval(self):
+        for duration, interruption, expected in (
+            (2, 4, 4),
+            (2, 16, 8),  # Fewer interruptions let the payload save less often.
+            (8, 4, 8),  # A more expensive save lengthens the interval.
+            (16, 0.5, 16),  # An interval cannot be shorter than a save.
+        ):
+            with self.subTest(duration=duration, interruption=interruption):
+                self.assertEqual(self.measure(duration, interruption), (expected, expected))
 
     def test_resume_uses_the_destination_rate(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {

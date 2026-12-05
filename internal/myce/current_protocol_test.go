@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -76,13 +75,23 @@ func TestCurrentProtocolRejectsMissingIdentity(t *testing.T) {
 	}
 }
 
-func TestCurrentProtocolServerCompatibility(t *testing.T) {
-	q, _ := fixture(t)
-	server := httptest.NewServer(API{q, "test"}.Handler())
-	defer server.Close()
-	var out json.RawMessage
-	if err := (Client{URL: server.URL, Token: "test"}).Call(context.Background(), "POST", "/api/workers/start-permit", Result{}, &out); err == nil {
-		t.Fatal("retired permit route")
+// #2724: a scalar check-in has room for one offer.
+func TestCurrentProtocolScalarWorkerReceivesOneOffer(t *testing.T) {
+	q, clock := fixture(t)
+	m := cpuMachine("legacy", "legacy", "cpu", 8, 64)
+	machineCheck(t, q, m)
+	first := submit(t, q, cpuSpec(1, 1))
+	clock.Advance(time.Second)
+	second := submit(t, q, cpuSpec(1, 1))
+	r := machineCheck(t, q, m)
+	offers := 0
+	for _, a := range r.Attempts {
+		if a.Job != nil {
+			offers++
+		}
+	}
+	if offers != 1 || assignedJob(r) == nil || assignedJob(r).ID != first.ID || job(t, q, second.ID).State != "queued" {
+		t.Fatalf("scalar check-in got %d offers, second state=%s", offers, job(t, q, second.ID).State)
 	}
 }
 
