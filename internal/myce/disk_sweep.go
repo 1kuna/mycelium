@@ -47,7 +47,7 @@ type WorkerHygieneCollection struct {
 //  1. applies the queue's release and retention authority to every attempt
 //     folder, reclaiming released, superseded and expired ones at once;
 //  2. removes installer staging that a finished or newer update left;
-//  3. trims retired model copies with independent recovery and frees each
+//  3. trims unreferenced retired model copies and frees each
 //     volume to its target (sweepTarget plus any disk the queue asks for)
 //     from the caches, cheapest to rebuild first; only to hold the floor,
 //     and only once the caches can't, retained failure folders go too,

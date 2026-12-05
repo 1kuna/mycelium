@@ -248,9 +248,8 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest, in
 				idle := (job.State == "queued" || job.State == "paused") &&
 					!held[job.ID] && !attemptReleasePending(job) && !checkpointMirrorsPending(job)
 				exactResume := !job.Spec.Resumable || job.Attempt == 0 || sha256Name.MatchString(expected)
-				// Hub provenance proves the declaration used to fetch this key.
-				// Another declaration can reuse the bytes by key without its Hub
-				// resolution producing the same manifest.
+				// A different declaration can reuse the bytes by key without
+				// resolving to the same manifest when the bytes are evicted.
 				sameSource := expected != r.Key || snapshotIdentity(model) == snapshotIdentity(*r.Model)
 				if !independentSnapshot || !idle || !exactResume || !sameSource {
 					return true
@@ -266,7 +265,7 @@ func (c *SharedInputCache) queueReferenced(ctx context.Context, key string, reco
 	path := "/api/workers/cache-reference"
 	if recovery != nil {
 		request.Model = recovery.Model
-		if recovery.Hub && recovery.Model != nil && len(recovery.Input.Manifest) != 0 && recovery.Model.matchesFiles(recovery.Input.Manifest) {
+		if recovery.Model != nil && len(recovery.Input.Manifest) != 0 && recovery.Model.matchesFiles(recovery.Input.Manifest) {
 			// The previous queue ignores this query and retains its original
 			// reference check. The request body is identical on both releases.
 			path += "?refetchable=1"

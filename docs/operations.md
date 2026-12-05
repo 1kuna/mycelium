@@ -765,11 +765,15 @@ qualify it.
 ### Retired resident model cache
 
 The running worker's disk sweep removes retired, single-file resident model
-copies once it verifies the file's digest and the queue confirms a matching
-blob is kept by a committed reference. It runs even above the disk floor.
-The worker preserves bundles and files whose only verified copy is local.
-Queue-owned copies follow normal file retention. Check the worker's disk
-inventory for the free-space change and confirm a fresh check-in.
+entries after verifying their digests and confirming with the queue that no
+record needs them. It runs even above the disk floor and preserves bundles and
+unrecognized files. Check the worker's disk inventory for the free-space change
+and confirm a fresh check-in.
+
+Model snapshot admission can reclaim an idle entry with verified Hub or NAS
+recovery to cover a space shortfall. Queue file-store copies can expire and
+provide no recovery proof for eviction. Active use and attempt pins keep their
+entries.
 
 ### Shared interactive hosts
 

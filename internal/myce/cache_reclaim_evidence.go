@@ -73,9 +73,7 @@ func (e *CacheReclaimEvidence) record(path string, bytes uint64, removed bool, e
 	count.Entries++
 	count.Bytes = addDiskBytes(count.Bytes, bytes)
 	e.Skipped[reason] = count
-	if len(e.Entries) < reclaimExamples {
-		e.Entries = append(e.Entries, CacheReclaimEntry{Key: filepath.Base(path), Reason: reason, Bytes: bytes, Error: code})
-	}
+	e.Entries = append(e.Entries, CacheReclaimEntry{Key: filepath.Base(path), Reason: reason, Bytes: bytes, Error: code})
 }
 
 func (e *CacheReclaimEvidence) String() string {
@@ -112,6 +110,8 @@ func safeCacheReclaim(e *CacheReclaimEvidence) *CacheReclaimEvidence {
 			out.Skipped[reason] = count
 		}
 	}
+	// Bound the completion header and retained status. The local refusal
+	// includes every blocker.
 	for _, entry := range e.Entries[:min(len(e.Entries), reclaimExamples)] {
 		key := strings.TrimSuffix(entry.Key, ".partial")
 		if !sha256Name.MatchString(key) || !slices.Contains(cacheReclaimReasons, entry.Reason) {

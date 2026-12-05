@@ -8,8 +8,7 @@ import (
 	"regexp"
 )
 
-// The catalog is gone. Recognize its single-file cache names only when their
-// contents match the name and the queue still has a verified independent copy.
+// Recognize retired single-file catalog copies by their names and contents.
 var retiredModelFile = regexp.MustCompile(`^[0-9a-f]{16}-([0-9a-f]{64})\.model$`)
 
 func (w Worker) trimRetiredModelCache(ctx context.Context, root string) error {
@@ -37,10 +36,16 @@ func (w Worker) trimRetiredModelCache(ctx context.Context, root string) error {
 		ref := FileRef{SHA256: match[1], SizeBytes: info.Size()}
 		candidates = append(candidates, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache,
 			evict: func(ctx context.Context, _ diskCacheEviction) (bool, error) {
-				if err := w.Client.verifySharedInputBlob(ctx, ref); err != nil {
+				referenced, err := w.Client.fileCacheReferenced(ctx, ref.SHA256)
+				if err != nil || referenced {
 					return false, err
 				}
 				if err := verifyFile(ctx, path, ref); err != nil {
+					return false, err
+				}
+				// A new reference can arrive while hashing the resident file.
+				referenced, err = w.Client.fileCacheReferenced(ctx, ref.SHA256)
+				if err != nil || referenced {
 					return false, err
 				}
 				current, err := os.Lstat(path)

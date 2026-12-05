@@ -190,6 +190,8 @@ store memory evidence under that field.
 For `model_snapshot_cache` / `cache_space`, read the attempt’s staging
 `cache_reclaim` for bytes considered and the exact cache keys sampled under
 each blocking reason. The reason totals include entries beyond the sample.
+`recovery_unverified` means the worker could not verify an independent Hub
+or NAS source. A queue file-store copy can expire.
 
 For a fan-out job held for `disk_headroom`, the parent's hold and its affected
 extension variants show measured free bytes, the disk floor and the space the

@@ -174,7 +174,7 @@ func (c *SharedInputCache) recoverable(ctx context.Context, source *sharedRecove
 		}
 		return verifyFile(ctx, path, s.ref())
 	}
-	return c.Client.verifySharedInputBlob(ctx, s.ref())
+	return errSharedRecoveryUnverified
 }
 
 func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSet, error) {
@@ -226,8 +226,7 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 					var recovery sharedRecoverySource
 					data, err := os.ReadFile(filepath.Join(path, "recovery.json"))
 					if err != nil || json.Unmarshal(data, &recovery) != nil ||
-						recovery.Input.validate() != nil || recovery.Input.key() != key ||
-						c.recoverable(ctx, &recovery, c.cache.Root) != nil {
+						c.verifySharedSource(ctx, key, &recovery) != nil {
 						return false, cacheReclaimBlock(reclaimRecovery)
 					}
 					if err := c.checkReclaimReferences(ctx, key, &recovery); err != nil {

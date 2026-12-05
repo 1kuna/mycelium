@@ -3,6 +3,7 @@ package myce
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -62,6 +63,29 @@ func tightenModelCache(t *testing.T, w Worker, incoming SharedInput) {
 		t.Fatal(err)
 	}
 	w.modelSnapshots.cache.Limit = used + incoming.bytes()/2
+}
+
+func TestModelCacheAdmissionWithRoom(t *testing.T) {
+	w, q, input := modelReclaimFixture(t)
+	resident, incoming := input("resident"), input("incoming")
+	t.Cleanup(stageModelForReclaim(t, w, resident))
+	s := spec("experiment")
+	s.ModelSnapshots = map[string]ModelSnapshot{"weights": *incoming.model}
+	j := submit(t, q, s)
+	m := machine("room", "fake")
+	m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
+	m.ModelSnapshotBytes = map[string]uint64{snapshotIdentity(*incoming.model): uint64(incoming.bytes())}
+	m.DiskVolumes = []DiskVolume{{ID: "fixture", Roots: []string{"data", "file-cache"}, TotalBytes: 1 << 40, FreeBytes: 1 << 39, SampledAt: w.Clock.Now()}}
+	offer := check(t, q, m, nil).Job
+	if offer == nil || offer.ID != j.ID || offer.Attempt != 1 {
+		t.Fatalf("expected first offer for the submitted job, got %+v, hold %+v", offer, job(t, q, j.ID).Hold)
+	}
+	stageModelForReclaim(t, w, incoming)()
+	for _, entry := range []SharedInput{resident, incoming} {
+		if _, err := os.Stat(filepath.Join(w.modelSnapshots.cache.Root, entry.key(), "ready.json")); err != nil {
+			t.Fatalf("admission with room must stage the incoming entry and keep the resident: %v", err)
+		}
+	}
 }
 
 func TestModelCacheAdmissionReclaimsRefetchableSnapshot(t *testing.T) {
@@ -176,6 +200,46 @@ func testModelCacheAdmissionResume(t *testing.T, local string) {
 	}
 }
 
+func TestModelCacheAdmissionRequiresVerifiedNASRecovery(t *testing.T) {
+	for _, source := range []string{"verified", "corrupt"} {
+		t.Run(source, func(t *testing.T) {
+			w, q, input := modelReclaimFixture(t)
+			idle, incoming := input("idle"), input("incoming")
+			idle.hub = false
+			stageModelForReclaim(t, w, idle)()
+			q.mu.Lock()
+			q.s.Jobs["paused"] = &Job{ID: "paused", State: "paused", Attempt: 1, ReleaseConfirmed: true,
+				Spec:                   Spec{Resumable: true, ModelSnapshots: map[string]ModelSnapshot{"weights": *idle.model}},
+				ResolvedModelSnapshots: map[string]string{"weights": idle.key()}}
+			q.mu.Unlock()
+			if source == "corrupt" {
+				if err := os.WriteFile(idle.sources["weights"], []byte("changed"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tightenModelCache(t, w, incoming)
+			_, release, err := w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
+			path := filepath.Join(w.modelSnapshots.cache.Root, idle.key(), "ready.json")
+			if source == "verified" {
+				if err != nil {
+					t.Fatalf("admission with verified NAS recovery: %v", err)
+				}
+				release()
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("recoverable snapshot still present: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), idle.key()+"="+reclaimRecovery) {
+				t.Fatalf("expected per-entry recovery refusal, got %v", err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("snapshot without verified recovery was removed: %v", err)
+			}
+		})
+	}
+}
+
 func TestModelCacheAdmissionExplainsProtectedSnapshots(t *testing.T) {
 	w, q, input := modelReclaimFixture(t)
 	reader, pinned, noRecovery, linked, incoming := input("reader"), input("pinned"), input("unknown"), input("linked"), input("incoming")
@@ -245,7 +309,53 @@ func TestModelCacheAdmissionExplainsProtectedSnapshots(t *testing.T) {
 	}
 }
 
-func TestWorkerSweepReclaimsVerifiedRetiredResidentCache(t *testing.T) {
+func TestCacheAdmissionKeepsEntryBackedOnlyByQueue(t *testing.T) {
+	w, q, input := modelReclaimFixture(t)
+	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+		t.Fatal(err)
+	}
+	_, ref := retentionUpload(t, w.Client, strings.Repeat("weights", 8192))
+	stored := SharedInput{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
+	s := spec("experiment")
+	s.SharedInputs = map[string]SharedInput{"weights": stored}
+	j := submit(t, q, s)
+	if err := q.Cancel(j.ID); err != nil {
+		t.Fatal(err)
+	}
+	// An old completed entry has only queue file-store provenance. The
+	// cancelled job still retains the queue blob at the time of admission.
+	stageModelForReclaim(t, w, stored)()
+	incoming := input("incoming")
+	tightenModelCache(t, w, incoming)
+	_, release, err := w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
+	if release != nil {
+		release()
+	}
+	if err == nil || !strings.Contains(err.Error(), stored.key()+"="+reclaimRecovery) {
+		t.Fatalf("expected queue-backed entry to block admission, got %v", err)
+	}
+	path := filepath.Join(w.modelSnapshots.cache.Root, stored.key(), "data")
+	if err := verifyFile(t.Context(), path, ref); err != nil {
+		t.Fatalf("queue-backed entry was lost: %v", err)
+	}
+}
+
+func TestCacheAdmissionReportsEveryLocalBlocker(t *testing.T) {
+	var evidence CacheReclaimEvidence
+	for i := range reclaimExamples + 1 {
+		evidence.record(fmt.Sprintf("%064x", i), 4096, false, cacheReclaimBlock(reclaimPin))
+	}
+	last := fmt.Sprintf("%064x", reclaimExamples)
+	if !strings.Contains(evidence.String(), last+"="+reclaimPin) {
+		t.Fatalf("local refusal omitted blocker %s", last)
+	}
+	status := safeCacheReclaim(&evidence)
+	if len(status.Entries) != reclaimExamples || status.Skipped[reclaimPin].Entries != reclaimExamples+1 {
+		t.Fatalf("expected bounded status with complete totals, got %+v", status)
+	}
+}
+
+func TestWorkerSweepReclaimsUnreferencedRetiredResidentCache(t *testing.T) {
 	w, q, _ := modelReclaimFixture(t)
 	w.CacheRoot = filepath.Join(w.StateDir, "model-cache")
 	if err := PrepareStateRoots(w.CacheRoot); err != nil {
@@ -268,10 +378,12 @@ func TestWorkerSweepReclaimsVerifiedRetiredResidentCache(t *testing.T) {
 	}
 	cached := "0123456789abcdef-" + kept.SHA256 + ".model"
 	unreferenced := "0123456789abcdef-" + orphan.SHA256 + ".model"
-	unverified := "0123456789abcdef-" + digestBytes([]byte("only copy")) + ".model"
+	localOnly := "0123456789abcdef-" + digestBytes([]byte("only copy")) + ".model"
+	mismatch := "0123456789abcdef-" + digestBytes([]byte("different bytes")) + ".model"
 	sharedFixtureFile(t, w.CacheRoot, cached, data)
 	sharedFixtureFile(t, w.CacheRoot, unreferenced, orphanData)
-	sharedFixtureFile(t, w.CacheRoot, unverified, "only copy")
+	sharedFixtureFile(t, w.CacheRoot, localOnly, "only copy")
+	sharedFixtureFile(t, w.CacheRoot, mismatch, "unknown file")
 	sharedFixtureFile(t, w.CacheRoot, "operator-file", data)
 	rt, err := startModels(w, w.StateDir)
 	if err != nil {
@@ -283,7 +395,7 @@ func TestWorkerSweepReclaimsVerifiedRetiredResidentCache(t *testing.T) {
 	probe := w.diskBudget.probe
 	w.diskBudget.probe = func(path string) (DiskReading, error) {
 		disk, err := probe(path)
-		if _, statErr := os.Stat(filepath.Join(w.CacheRoot, cached)); errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := os.Stat(filepath.Join(w.CacheRoot, localOnly)); errors.Is(statErr, os.ErrNotExist) {
 			disk.FreeBytes += disk.BlockBytes
 		}
 		return disk, err
@@ -292,8 +404,10 @@ func TestWorkerSweepReclaimsVerifiedRetiredResidentCache(t *testing.T) {
 	if err := sweep.run(t.Context(), w.StateDir, w.Clock.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(w.CacheRoot, cached)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("verified retired resident copy was not reclaimed above the disk floor: %v", err)
+	for _, name := range []string{unreferenced, localOnly} {
+		if _, err := os.Stat(filepath.Join(w.CacheRoot, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("unreferenced entry %s survived above the disk floor: %v", name, err)
+		}
 	}
 	if !slices.ContainsFunc(sweep.snapshot().DiskBudget, func(volume DiskBudgetVolume) bool {
 		return slices.Contains(volume.Roots, "models") && volume.ReclaimedBytes == 4096
@@ -309,7 +423,7 @@ func TestWorkerSweepReclaimsVerifiedRetiredResidentCache(t *testing.T) {
 	if err := verifyFile(t.Context(), q.files.blob(kept), kept); err != nil {
 		t.Errorf("kept queue copy after both sweeps: %v", err)
 	}
-	for _, name := range []string{unreferenced, unverified, "operator-file", FormatMarker} {
+	for _, name := range []string{cached, mismatch, "operator-file", FormatMarker} {
 		if _, err := os.Stat(filepath.Join(w.CacheRoot, name)); err != nil {
 			t.Errorf("sweep removed %s: %v", name, err)
 		}
@@ -317,12 +431,70 @@ func TestWorkerSweepReclaimsVerifiedRetiredResidentCache(t *testing.T) {
 	if err := w.Client.Call(t.Context(), "POST", "/api/workers/disk-demand", workerDiskDemandRequest{}, nil); err != nil {
 		t.Fatalf("queue unavailable after sweep: %v", err)
 	}
-	previous := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, _ *http.Request) {
-		res.WriteHeader(http.StatusNoContent)
+}
+
+func TestWorkerSweepKeepsResidentCopyWhenQueueReferenceExpires(t *testing.T) {
+	w, q, _ := modelReclaimFixture(t)
+	root := filepath.Join(w.StateDir, "model-cache")
+	if err := PrepareStateRoots(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+		t.Fatal(err)
+	}
+	const contents = "resident weights with expiring queue copy"
+	_, ref := retentionUpload(t, w.Client, contents)
+	resident := filepath.Join(root, "0123456789abcdef-"+ref.SHA256+".model")
+	sharedFixtureFile(t, root, filepath.Base(resident), contents)
+	s := spec("experiment")
+	s.Files = FileManifest{"weights": ref}
+	j := submit(t, q, s)
+	if err := q.Cancel(j.ID); err != nil {
+		t.Fatal(err)
+	}
+	blob := q.files.blob(ref)
+	old := w.Clock.Now().Add(-2 * testFileRetention)
+	if err := os.Chtimes(blob, old, old); err != nil {
+		t.Fatal(err)
+	}
+	clock := w.Clock.(*fakeClock)
+	clock.Advance(testFileRetention - time.Second)
+	api := (API{Queue: q, Token: "fixture"}).Handler()
+	var expired atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
+		buffer := httptest.NewRecorder()
+		api.ServeHTTP(buffer, req)
+		if req.URL.Path == "/api/workers/cache-reference" && expired.CompareAndSwap(false, true) {
+			var state struct{ Referenced bool }
+			if err := json.Unmarshal(buffer.Body.Bytes(), &state); err != nil || !state.Referenced {
+				t.Errorf("queue did not report the reference before expiry: %s", buffer.Body)
+			}
+			// Let the queue answer first, but expire its last reference and blob
+			// before the worker can act on the answer.
+			clock.Advance(2 * time.Second)
+			if err := q.Tick(); err != nil {
+				t.Error(err)
+			}
+			if _, err := os.Stat(blob); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("queue copy still present before forwarding response: %v", err)
+			}
+		}
+		for key, values := range buffer.Header() {
+			res.Header()[key] = values
+		}
+		res.WriteHeader(buffer.Code)
+		_, _ = res.Write(buffer.Body.Bytes())
 	}))
-	t.Cleanup(previous.Close)
-	w.Client.URL = previous.URL
-	if err := w.Client.verifySharedInputBlob(t.Context(), orphan); !errors.Is(err, errSharedRecoveryUnverified) {
-		t.Errorf("previous queue's digest-only response counted as custody: %v", err)
+	t.Cleanup(server.Close)
+	w.Client.URL = server.URL
+	sweep := workerDiskSweep{w: w}
+	if err := sweep.run(t.Context(), w.StateDir, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !expired.Load() {
+		t.Fatal("worker never checked the resident entry against the queue")
+	}
+	if err := verifyFile(t.Context(), resident, ref); err != nil {
+		t.Fatalf("worker lost the last copy: %v", err)
 	}
 }
