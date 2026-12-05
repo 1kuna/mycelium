@@ -862,6 +862,7 @@ type Checkin struct {
 }
 type Reply struct {
 	OwnerFreeze                bool                         `json:"owner_freeze,omitempty"`
+	PublicationRelease         bool                         `json:"publication_release,omitempty"`
 	MemoryShadowSettings       *memoryShadowSettings        `json:"memory_shadow_settings,omitempty"`
 	NativeLaunchProtocol       string                       `json:"native_launch_protocol,omitempty"`
 	DeviceRecoveryProtocol     string                       `json:"device_recovery_protocol,omitempty"`
@@ -977,6 +978,7 @@ type Result struct {
 	ExtensionUnavailable      bool                 `json:"extension_unavailable,omitempty"`
 	OperatorStop              bool                 `json:"operator_stop,omitempty"`
 	ReleaseOnly               bool                 `json:"release_only,omitempty"`
+	PublicationPending        bool                 `json:"publication_pending,omitempty"` // Release receipt with final files still owed.
 	Forced                    bool                 `json:"forced,omitempty"`
 	ReleasePending            bool                 `json:"release_pending,omitempty"`
 	Machine                   string               `json:"machine"`
