@@ -4,21 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 
 	"mycelium/internal/myce"
 )
 
 func (a CLI) status(ctx context.Context, args []string) error {
 	f, auth := a.flags("status")
-	f.Usage = func() {
-		fmt.Fprintln(a.Err, "Usage of myce status [flags]:")
-		f.PrintDefaults()
-	}
 	full := f.Bool("full", false, "show full job IDs in the text summary")
 	asJSON := f.Bool("json", false, "write JSON")
 	history := f.Bool("history", false, "show retained evidence as JSON")
@@ -33,10 +29,10 @@ func (a CLI) status(ctx context.Context, args []string) error {
 		{"before", "before", "job history cursor"},
 	} {
 		f.Func(option.flag, option.help, func(value string) error {
-			if value == "" {
-				query.Del(option.key)
-			} else {
+			if value != "" {
 				query.Set(option.key, value)
+			} else {
+				query.Del(option.key)
 			}
 			return nil
 		})
@@ -63,7 +59,9 @@ func (a CLI) status(ctx context.Context, args []string) error {
 	}
 	defer c.close()
 
-	encoder := json.NewEncoder(a.Out)
+	jsonOut := myce.StatusJSONWriter{Writer: a.Out}
+	encoder := json.NewEncoder(jsonOut)
+	a.Out = myce.StatusTextWriter{Writer: a.Out}
 	if !*asJSON {
 		encoder.SetIndent("", "  ")
 	}
@@ -97,17 +95,15 @@ func (a CLI) status(ctx context.Context, args []string) error {
 	if *intervals {
 		query.Set("idle_intervals", "true")
 	}
-	f.Visit(func(option *flag.Flag) {
-		if option.Name == "limit" {
-			query.Set("limit", fmt.Sprint(*limit))
-		}
-	})
+	if flagSet(f, "limit") {
+		query.Set("limit", fmt.Sprint(*limit))
+	}
 	path := "/api/status"
 	if len(query) != 0 {
 		path += "?" + query.Encode()
 	}
-	if *asJSON && *history {
-		return c.Call(ctx, http.MethodGet, path, nil, a.Out)
+	if *asJSON && (*history || query.Get("sections") != "") {
+		return c.Call(ctx, http.MethodGet, path, nil, jsonOut)
 	}
 	var raw json.RawMessage
 	if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
@@ -123,16 +119,6 @@ func (a CLI) status(ctx context.Context, args []string) error {
 			}
 			return a.lines(view.Lines(*full))
 		}
-		if compactEvidence {
-			// Section JSON is the typed snapshot, so fields this release omits
-			// stay omitted whichever supported queue answered.
-			var snapshot myce.Snapshot
-			if err := json.Unmarshal(raw, &snapshot); err != nil {
-				return err
-			}
-			myce.SummarizeStatusEvidence(&snapshot)
-			return encoder.Encode(snapshot)
-		}
 		if !*asJSON && query.Get("sections") == "idle" {
 			var idle struct {
 				Idle *myce.IdleReport `json:"idle"`
@@ -146,10 +132,9 @@ func (a CLI) status(ctx context.Context, args []string) error {
 }
 
 func (a CLI) lines(lines []string) error {
-	for _, line := range lines {
-		if _, err := fmt.Fprintln(a.Out, line); err != nil {
-			return err
-		}
+	if len(lines) == 0 {
+		return nil
 	}
-	return nil
+	_, err := fmt.Fprintln(a.Out, strings.Join(lines, "\n"))
+	return err
 }

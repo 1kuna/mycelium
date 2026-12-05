@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,7 +127,16 @@ func TestEntryQueueFailurePersistsIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var preflights atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/files/preflight" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if preflights.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, `{"code":"internal"}`)
+			return
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, `{"code":"file_store_unavailable"}`)
 	}))
@@ -154,9 +164,14 @@ func TestEntryQueueFailurePersistsIntent(t *testing.T) {
 		t.Fatal("held lock not waited for and named", err, waitLog.String())
 	}
 	held.Close()
-	receipt, err := Run(t.Context(), options, io.Discard)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	receipt, err := Run(ctx, options, io.Discard)
 	if refusalCode(err) != 69 || receipt == nil {
 		t.Fatal("failed submission did not return its intent", err)
+	}
+	if count := preflights.Load(); count != 2 || ctx.Err() != nil {
+		t.Fatalf("preflight made %d requests, want one transient retry before the storage refusal (context: %v)", count, ctx.Err())
 	}
 	if receipt.Key != "stable" || receipt.JobID != "" || receipt.Status != "intent" {
 		t.Fatal("lost intent", receipt)

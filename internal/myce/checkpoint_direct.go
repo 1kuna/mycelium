@@ -173,7 +173,7 @@ func (w Worker) directCheckpointRoot() string {
 
 func (c Client) requestDirectCheckpoint(ctx context.Context, request checkpointDirectRequest) (checkpointDirectPlan, error) {
 	var plan checkpointDirectPlan
-	err := c.retryCheckpointTransfer(ctx, func(one Client) error {
+	err := c.retryCheckpointTransfer(ctx, retryTransient, func(one Client) error {
 		plan = checkpointDirectPlan{}
 		return one.Call(ctx, http.MethodPost, checkpointDirectEndpoint, request, &plan)
 	})

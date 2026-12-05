@@ -7,7 +7,15 @@ import (
 )
 
 func parseExactArgs(f *flag.FlagSet, args []string, count int, usage string) error {
-	if err := f.Parse(args); err != nil {
+	return checkArgs(f, count, usage, f.Parse(args))
+}
+
+func parsePositionals(f *flag.FlagSet, args []string, count int, usage string) error {
+	return checkArgs(f, count, usage, ParseFlags(f, args))
+}
+
+func checkArgs(f *flag.FlagSet, count int, usage string, err error) error {
+	if err != nil {
 		return err
 	}
 	if f.NArg() != count {
@@ -51,4 +59,18 @@ func ParseFlags(f *flag.FlagSet, args []string) error {
 		options = append(options, positional...)
 	}
 	return f.Parse(options)
+}
+
+// flagSet distinguishes an explicit zero from an omitted option.
+func flagSet(f *flag.FlagSet, name string) bool {
+	set := false
+	f.Visit(func(option *flag.Flag) { set = set || option.Name == name })
+	return set
+}
+
+func explicitValue[T any](f *flag.FlagSet, name string, value *T) *T {
+	if flagSet(f, name) {
+		return value
+	}
+	return nil
 }

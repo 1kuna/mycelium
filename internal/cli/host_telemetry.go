@@ -36,10 +36,10 @@ func hostTelemetryCommand(ctx context.Context, args []string, probe myce.Machine
 		c.Cards = append(c.Cards, myce.HostTelemetryCard{Ref: ref, PCI: pci})
 		return nil
 	})
-	if err := f.Parse(args[1:]); err != nil {
+	if err := parseExactArgs(f, args[1:], 0, "capture requires no positional arguments"); err != nil {
 		return err
 	}
-	if f.NArg() != 0 || *duration <= 0 || *interval <= 0 || *interval > *duration {
+	if *duration <= 0 || *interval <= 0 || *interval > *duration {
 		return errors.New("capture requires 0 < interval <= duration and no positional arguments")
 	}
 	if err := c.Init(); err != nil {

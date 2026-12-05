@@ -20,7 +20,7 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 	recoverTransfer := c.Client.recoverInputTransfer
 	if ctx.Value(checkpointRestoreTransferKey{}) != nil {
 		recoverTransfer = func(ctx context.Context, _ FileRef, _ string, read func(Client) error) error {
-			return c.Client.retryCheckpointTransfer(ctx, read)
+			return c.Client.retryCheckpointTransfer(ctx, RetryStatusRead, read)
 		}
 	}
 	dir, err := filepath.EvalSymlinks(c.Root)
@@ -145,7 +145,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 		Dir: path,
 		Status: func(ctx context.Context) (jobfiles.GenerationState, error) {
 			var status jobfiles.GenerationState
-			err := w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+			err := w.Client.retryCheckpointTransfer(ctx, RetryStatusRead, func(c Client) error {
 				status = ""
 				return c.Call(ctx, http.MethodPost, "/api/files/checkpoint/status", publication, &status)
 			})
@@ -153,7 +153,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 		},
 		Offer: func(ctx context.Context) error {
 			upload := func(ctx context.Context, f *os.File, ref jobfiles.Ref) error {
-				return w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+				return w.Client.retryCheckpointTransfer(ctx, retryFileUpload, func(c Client) error {
 					return c.uploadFileReader(ctx, f, ref, attemptOutputUploadPurpose)
 				})
 			}
@@ -161,7 +161,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 			canUseNAS := len(save.Files) != 0 && w.directCheckpointRoot() != ""
 			var err error
 			if canUseNAS {
-				err = w.Client.retryCheckpointTransfer(storeCtx, func(c Client) error {
+				err = w.Client.retryCheckpointTransfer(storeCtx, RetryStatusRead, func(c Client) error {
 					return c.PreflightFileStore(storeCtx, save.Files)
 				})
 			}
@@ -184,7 +184,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 			}
 			// The queue checks the exact attempt and generation before
 			// committing. A duplicate offer returns the existing acceptance.
-			return w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+			return w.Client.retryCheckpointTransfer(ctx, retryTransient, func(c Client) error {
 				return c.Call(ctx, http.MethodPost, "/api/files/checkpoint", publication, nil)
 			})
 		},

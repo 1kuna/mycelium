@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"syscall"
 	"time"
@@ -434,8 +435,24 @@ func (c Client) WithoutRetries() Client { c.singleAttempt = true; return c }
 // report receives each transient cause before the learned, Retry-After-aware
 // pause. The operation's client disables nested retry loops.
 func (c Client) RetryTransient(ctx context.Context, operation func(context.Context, Client) error, report func(error, time.Duration)) error {
+	return c.retryOperation(ctx, operation, retryTransient, report)
+}
+
+// retryObservation applies the wait policy to an idempotent read. In particular,
+// an HTTP 5xx can interrupt observation without invalidating an accepted job.
+func (c Client) retryObservation(ctx context.Context, read func(context.Context, Client) error) error {
+	return c.retryOperation(ctx, read, RetryStatusRead, nil)
+}
+
+func (c Client) retryOperation(ctx context.Context, operation func(context.Context, Client) error, retryable func(error) bool, report func(error, time.Duration)) error {
 	ctx, cancel := c.apiContext(ctx)
 	defer cancel()
+	return c.retryWithin(ctx, operation, retryable, report)
+}
+
+// File transfers already have a progress budget. In particular, opening a
+// response must leave its body readable under the caller's context.
+func (c Client) retryWithin(ctx context.Context, operation func(context.Context, Client) error, retryable func(error) bool, report func(error, time.Duration)) error {
 	pace := ClientPace{}
 	one := c.WithoutRetries()
 	var last error
@@ -448,10 +465,10 @@ func (c Client) RetryTransient(ctx context.Context, operation func(context.Conte
 		}
 		started := c.clock().Now()
 		err := operation(ctx, one)
-		if err == nil || !retryTransient(err) && !errors.Is(err, ctx.Err()) {
+		if err == nil || !retryable(err) && !errors.Is(err, ctx.Err()) {
 			return err
 		}
-		if retryTransient(err) {
+		if retryable(err) {
 			last = err
 		}
 		if stopped := c.ownerError(ctx); stopped != nil {
@@ -502,6 +519,33 @@ func retryTransient(err error) bool {
 		}
 		return api.Status == 408 || api.Status == 429 || api.Status == 500 || api.Status == 502 || api.Status == 503 || api.Status == 504
 	}
+	return retryTransport(err)
+}
+
+// RetryStatusRead classifies failures of idempotent reads. The HTTP status
+// controls recovery even if the server names a new internal failure code.
+func RetryStatusRead(err error) bool {
+	if err == nil || IsTLSIdentityError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var api *HTTPError
+	if errors.As(err, &api) {
+		switch api.Code {
+		case "job_reply_invalid", "file_store_capacity", "file_store_unavailable", "checkpoint_mirror_unavailable":
+			return false
+		}
+		return retryReadStatus(api.Status)
+	}
+	var transport *url.Error
+	var stalled *QueueStalledError
+	return !errors.Is(err, http.ErrSchemeMismatch) && (errors.As(err, &transport) || errors.As(err, &stalled) || retryTransport(err))
+}
+
+func retryReadStatus(status int) bool {
+	return status >= 500 && status < 600 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests
+}
+
+func retryTransport(err error) bool {
 	var dns *net.DNSError
 	if errors.As(err, &dns) && !dns.Timeout() && !dns.Temporary() {
 		return false
