@@ -560,11 +560,10 @@ func (q *Queue) issueEnvironmentOffer(offer environmentOffer) []EnvironmentRecip
 		m := offer.target
 		l := q.issuePreparationFor(m, "environment", r.Key, offer.demand)
 		l.Backend, l.SetupDevice = m.GPU, offer.setupDevice
-		q.s.PreparationPlans[l.Attempt] = l
 		if offer.exclusiveCPU {
 			l.CPUCores, l.PreparationMemoryGB = m.EffectiveCPUCores, m.FreeHostMemoryGB
-			q.s.PreparationPlans[l.Attempt] = l
 		}
+		q.s.PreparationPlans[l.Attempt] = l
 		r.Launch = &l
 	}
 	return []EnvironmentRecipe{r}

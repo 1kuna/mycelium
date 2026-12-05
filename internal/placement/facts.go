@@ -121,6 +121,8 @@ type Machine struct {
 	Silent                       bool    // Past its expected check-in: no new work until it reports again.
 	Dedicated                    bool    // No local user: a node that only runs Mycelium.
 	Builder                      bool    // Prepares environments for work that runs here.
+	SharedHost                   bool    // A build takes the entire shared CPU allowance.
+	SingleBatch                  bool    // Scalar workers accept one new batch offer per check-in.
 	Environments                 []string
 	Preparing                    []Preparation // Issued preparations not yet reported prepared.
 	Isolation                    []string
@@ -203,9 +205,15 @@ type Disk struct {
 }
 
 type Preparation struct {
-	Environment, Job string
-	Cores            int
-	Device           string // The card a device setup runs on; empty for a build on a core.
+	Environment, Job, Launch string
+	Project, Class           string // The work the authorized launch serves.
+	Cores                    int
+	Device                   string // The card a device setup runs on; empty for a build on a core.
+	Started, StopDeadline    time.Time
+	StopFor                  string
+	PreemptionCount          int
+	Stopping, StopOverdue    bool
+	Whole                    bool // A shared-host build holds the host turn.
 }
 
 type Job struct {

@@ -132,13 +132,20 @@ func (q *Queue) placementMachine(m *Machine, now time.Time) placement.Machine {
 		GuardedUnifiedProbe: hostHasUnifiedCUDA(m) && q.freshMemoryPools(m, now) && ramStopKeep(m, t.OS) > 0,
 		LastMemoryStop:      q.poolLastStop[host],
 		Slots:               q.machineJobLimit(m),
+		SingleBatch:         m.Devices == nil,
 		Gone:                m.Leaving || m.Replacement != nil,
 		Disabled: q.maintenanceBlocked(host) || m.Recovering || availabilityBlocked(m) || workerMemoryHold(m) != nil ||
 			q.fleetTakeoverFence(host) || q.hostHygieneReason(m) != "" || m.CPUCapacityReason != "" || q.startupReleaseHold(host).Kind != "",
-		Silent:    q.unreported[m.ID] || q.workerSuspect(m, now),
-		Dedicated: !ownerGated(m),
-		Builder:   m.EnvironmentBuilder && policy.SharedHost == nil && q.sharedFilesReady(),
-		Cached:    slices.Clone(m.CachedSharedInputs),
+		Silent:     q.unreported[m.ID] || q.workerSuspect(m, now),
+		Dedicated:  !ownerGated(m),
+		Builder:    m.EnvironmentBuilder && q.sharedFilesReady(),
+		SharedHost: policy.SharedHost != nil,
+		Cached:     slices.Clone(m.CachedSharedInputs),
+	}
+	if pm.SharedHost {
+		pm.Builder = pm.Builder && m.SharedHost != nil && m.SharedHostReason == "" &&
+			m.EffectiveCPUCores > 0 && m.FreeHostMemoryGB > 0 &&
+			q.hostPressureReason(m) == "" && q.sharedOwnerPressure(m) == ""
 	}
 	pm.Cores, _ = cpuCapacity(m)
 	if b := policy.CPUBudgetCores; b != nil && *b > 0 {
@@ -172,15 +179,32 @@ func (q *Queue) placementMachine(m *Machine, now time.Time) placement.Machine {
 		}
 	}
 	for _, l := range q.s.PreparationPlans {
-		if l.Kind != "environment" || l.Machine != m.ID || l.Session != m.Session {
+		if l.Kind != "environment" || l.Machine != m.ID || l.Session != m.Session || !l.Started {
 			continue
 		}
-		p := placement.Preparation{Environment: environmentToken(l.Demand), Job: l.Demand, Cores: max(1, l.CPUCores), Device: l.acceleratorSetup()}
-		if l.Started {
-			localCores += p.Cores
-			pm.Preparing = append(pm.Preparing, p)
+		p := placement.Preparation{Environment: environmentToken(l.Demand), Job: l.Demand, Launch: l.Attempt,
+			Cores: max(1, l.CPUCores), Device: l.acceleratorSetup(), Whole: l.PreparationMemoryGB > 0}
+		if l.Spec != nil {
+			p.Project, p.Class = l.Spec.Project, jobClass(*l.Spec)
 		}
+		if j := q.s.Jobs[l.Demand]; j != nil {
+			p.PreemptionCount = j.PreemptionCount
+		}
+		if l.StartedAt != nil {
+			p.Started = *l.StartedAt
+		}
+		if l.StopAt != nil {
+			p.Stopping = true
+			p.StopDeadline = l.StopAt.Add(q.preemptionGrace())
+			p.StopOverdue = !now.Before(p.StopDeadline)
+		}
+		if l.PriorityStop != nil {
+			p.StopFor = l.PriorityStop.Demand
+		}
+		localCores += p.Cores
+		pm.Preparing = append(pm.Preparing, p)
 	}
+	slices.SortFunc(pm.Preparing, func(a, b placement.Preparation) int { return cmp.Compare(a.Launch, b.Launch) })
 	pm.OccupiedCores = max(0, m.CPUInUseCores-localCores)
 	physical := 0.0
 	if m.CapabilityProfile != nil {
@@ -512,7 +536,6 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, released bool, now tim
 	if j.ReclaimProtectedSeconds > 0 {
 		pj.Guard = time.Duration(min(j.ReclaimProtectedSeconds, rankReclaimMaxGuard.Seconds()) * float64(time.Second))
 	}
-	pj.MoveCost = measuredMoveGrace(j)
 	if y := j.ScarceHostYield; y != nil && y.Demand != "" {
 		pj.Yield = &placement.Yield{Demand: y.Demand, Machine: y.Machine}
 	}
@@ -621,6 +644,12 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, released bool, now tim
 	}
 	pj.Attempts = q.earlierAttempts(j)
 	if batchReservesCapacity(j) {
+		pj.MoveCost = measuredMoveGrace(j)
+		if m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices); m != nil {
+			if seconds, known := measuredSetupSeconds(j, m, true); known {
+				pj.MoveCost += time.Duration(seconds * float64(time.Second))
+			}
+		}
 		pj.Attempts = append(pj.Attempts, q.liveAttempt(j))
 		pj.Saved, pj.Resume = q.portableSave(j)
 	}
@@ -1089,6 +1118,19 @@ func (q *Queue) planPlacement() (placement.Plan, placementFacts) {
 func (q *Queue) applyStops(plan placement.Plan) {
 	now := q.clock.Now()
 	for _, s := range plan.Stops {
+		if s.Preparation != "" {
+			l, ok := q.s.PreparationPlans[s.Preparation]
+			d := q.s.Jobs[s.For]
+			if ok && d != nil && l.Started && l.StopAt == nil && l.Kind == "environment" && l.Demand == s.Job &&
+				l.Machine == s.Machine && s.Fence.Holds(q.placementRev, l.Session, 0) {
+				if j := q.touchJob(l.Demand); j != nil {
+					j.PreemptionCount++
+					q.recordProductionBackoff(j, allocationMachine(q.s.Machines[l.Machine], []string{l.Device}), d)
+				}
+				q.stopPreparation(&l, q.preemption(d, "preparation/"+l.Attempt))
+			}
+			continue
+		}
 		j := q.s.Jobs[s.Job]
 		if j == nil || j.State != "running" || !s.Fence.Holds(q.placementRev, j.Session, j.Attempt) || j.Machine != s.Machine {
 			continue
@@ -1227,6 +1269,9 @@ func (q *Queue) applyOffers(plan placement.Plan, m *Machine, reply *Reply) {
 }
 
 func (q *Queue) plannedPreparation(j *Job, target *Machine, setup string) environmentOffer {
+	if target.SharedHost != nil {
+		return environmentOffer{target: target, demand: j, recipe: sharedHostEnvironmentRecipe(j, target), exclusiveCPU: true}
+	}
 	offer := q.jobEnvironmentRoute(j, target)
 	if j.Spec.extensionJob() {
 		if recipe := q.pendingExtensionPreparation(j, target); recipe.Key != "" {
