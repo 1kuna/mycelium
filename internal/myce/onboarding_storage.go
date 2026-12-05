@@ -147,7 +147,6 @@ func ResolveOnboardingStorage(ctx context.Context, c ServiceConfig, discover boo
 }
 
 type onboardingStorageFS struct {
-	removeCreated   bool // Preflight removes only directories it created, inside the owned I/O sequence.
 	readOnly        bool // Preview checks existing metadata without creating or probing files.
 	allowMissingNAS bool // Only an unchanged worker installation can run degraded.
 	lstat           func(string) (os.FileInfo, error)
@@ -259,16 +258,7 @@ func onboardingFSError(ctx context.Context, abort context.CancelCauseFunc, fn fu
 	_, err := onboardingFSOperation(ctx, abort, func() (bool, error) { return false, fn() }, operation...)
 	return err
 }
-func validateOnboardingStorageFS(ctx context.Context, abort context.CancelCauseFunc, c ServiceConfig, mount string, fs onboardingStorageFS, missing bool) (result error) {
-	var created []string
-	defer func() {
-		for i := len(created) - 1; i >= 0; i-- {
-			// Cleanup stays in the owned sequence, even after caller cancellation.
-			cleanup, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-			result = errors.Join(result, onboardingFSError(cleanup, func(err error) { abort(err); cancel(err) }, func() error { return removeCreatedProbeDir(created[i]) }))
-			cancel(nil)
-		}
-	}()
+func validateOnboardingStorageFS(ctx context.Context, abort context.CancelCauseFunc, c ServiceConfig, mount string, fs onboardingStorageFS, missing bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -329,13 +319,7 @@ func validateOnboardingStorageFS(ctx context.Context, abort context.CancelCauseF
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if e = onboardingFSError(ctx, abort, func() error {
-					err := fs.mkdir(at, 0700)
-					if err == nil && fs.removeCreated {
-						created = append(created, at)
-					}
-					return err
-				}, "mkdir"); e != nil {
+				if e = onboardingFSError(ctx, abort, func() error { return fs.mkdir(at, 0700) }, "mkdir"); e != nil {
 					return storageRootRefusal(ctx, "mkdir", preflightError("nas_unreachable", "storage", "NAS roots cannot be created; check reachability and write permission"), e)
 				}
 			} else if e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {

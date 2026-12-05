@@ -11,10 +11,11 @@ import (
 
 // ProbeEnrollmentCandidate checks storage writes and service hardware before
 // explicit enrollment acquires a drain. Run it after the read-only install
-// preflight. The manager detects with the candidate binary and a private config
-// while the existing service and its files stay in place.
+// preflight. Storage validation leaves the required roots and fixed probe files
+// for install to reuse. The manager detects with the candidate binary and a
+// private config while the existing service and its files stay in place.
 func ProbeEnrollmentCandidate(ctx context.Context, c ServiceConfig, previous *ServiceConfig, executable string, command func(context.Context, string, ...string) ([]byte, error)) (result error) {
-	mode := installStorageProbe
+	mode := installStorageWrite
 	if previous != nil {
 		mode = c.installStorageMode(mode, *previous)
 	}
