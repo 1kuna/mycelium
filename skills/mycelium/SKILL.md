@@ -82,6 +82,10 @@ A job runs on every machine its `needs`, environment and targets allow.
   (`cuda:0`, `xpu:0`, `mps` or `cpu`).
 - **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
   `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
+- **Command tools:** list executable names in the entry's `needs.tools` and
+  point `environment.lock_file` at the committed lock that supplies them.
+  Run the entry in `myce dev`. If a wrapper checks prerequisites, report each
+  missing executable on stderr and exit 127 before starting work.
 
 Jobs must not start containers, so run the work natively with a locked environment, which Mycelium measures and protects.
   For Python jobs that build native extensions at runtime, declare the
