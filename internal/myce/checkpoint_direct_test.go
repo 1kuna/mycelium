@@ -13,7 +13,90 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
+
+func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
+	q, clock := fixture(t)
+	m := machine("writer", "fake")
+	m.Capabilities = append(m.Capabilities, checkpointMigrationCapability, localFilesProtocol, saveAndExitCapability)
+	run := startedProduction(t, q, m, spec("experiment"))
+	ctx := t.Context()
+	legacy, local := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacy, "save.json"), []byte(`{"myce_checkpoint":{"generation":1},"value":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stage, save, err := captureLegacyCheckpoint(ctx, legacy, local, implicitCheckpointLayout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stageConvertedGeneration(ctx, local, stage, save, 1, implicitCheckpointLayout); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := readFileGeneration(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.update(func() error {
+		j := q.touchJob(run.ID)
+		noteCheckpointTarget(j, &m, j.Attempt, save.Generation)
+		j.CheckpointMigration = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request := checkpointDirectRequest{checkpointPublication: checkpointPublication{
+		Result: result(run, false), Checkpoint: generation, Migration: true,
+	}}
+	plan, err := q.directCheckpoint(ctx, request)
+	if err != nil || plan.State != jobfiles.GenerationUpload {
+		t.Fatalf("deferred migration plan: %+v, %v", plan, err)
+	}
+	dest := filepath.Join(q.root, directCheckpointPath(plan.Prefix, request.Execution))
+	for name := range generation.Files {
+		data, err := os.ReadFile(filepath.Join(local, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dest, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := q.update(func() error {
+		if !q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: maintenanceStopCause, why: "fixture stop during NAS migration"}) {
+			return errors.New("could not stop the migrating attempt")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	release := result(run, false)
+	release.ReleaseOnly, release.PublicationPending, release.Interrupted = true, true, true
+	if err := q.Complete(release); err != nil {
+		t.Fatal(err)
+	}
+	for elapsed := time.Second; elapsed <= StopGrace+time.Second; elapsed += time.Second {
+		clock.Advance(time.Second)
+		machineCheck(t, q, m)
+	}
+	request.Commit = true
+	if plan, err := q.directCheckpoint(ctx, request); err != nil || plan.State != jobfiles.GenerationAccepted {
+		t.Fatalf("deferred migration commit: %+v, %v", plan, err)
+	}
+	machineCheck(t, q, m)
+	pending := job(t, q, run.ID)
+	if pending.State != "stopping" || !pending.ReleaseConfirmed || pending.Attempt != run.Attempt ||
+		pending.CheckpointMigration || !pending.Spec.localFiles() || pending.ResumeFiles == nil || pending.ResumeFiles.Generation != 1 {
+		t.Fatalf("migration changed stopped-attempt custody: state=%s released=%t attempt=%d migrating=%t resume=%v",
+			pending.State, pending.ReleaseConfirmed, pending.Attempt, pending.CheckpointMigration, pending.ResumeFiles)
+	}
+}
 
 func TestCheckpointMigrationAndNewSavesExceedStoreHeadroom(t *testing.T) {
 	root := t.TempDir()
