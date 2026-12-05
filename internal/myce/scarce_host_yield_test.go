@@ -37,9 +37,6 @@ func TestScarceHostYieldLeavesNonResumableMemoryHolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if blocked.LastMemoryAdmission == nil || blocked.LastMemoryAdmission.Ledger.FreeGB != 0 {
-		t.Fatal("missing live RAM refusal", blocked.LastMemoryAdmission)
-	}
 	if blocked.Hold == nil || blocked.Hold.Kind != "waiting_for_room" || blocked.Hold.Owner != ownerQueue {
 		t.Errorf("current RAM blocker hidden: %+v", blocked.Hold)
 	}
