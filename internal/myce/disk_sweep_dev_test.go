@@ -783,6 +783,33 @@ func TestDiskSweep(t *testing.T) {
 		checkSweepFile(t, path, true)
 		checkSweepFile(t, cached, false)
 	})
+	t.Run("local-files-hold-under-pressure", func(t *testing.T) {
+		q, clock := fixture(t)
+		q.fileRetention = 72 * time.Hour
+		finished := clock.Now().Add(-time.Hour)
+		addFailedSweepJob(q, "job", "", finished)
+		j := q.s.Jobs["job"]
+		j.Spec.Resumable, j.Spec.CheckpointPolicy = true, "local_files"
+		server := httptest.NewServer((API{Queue: q, Token: "wire-fixture"}).Handler())
+		defer server.Close()
+		w := Worker{Machine: Machine{ID: "fixture"}, Clock: clock, Client: Client{URL: server.URL, Token: "wire-fixture"}}
+		request := AttemptFilesBatchRequest{Machine: w.Machine.ID, Attempts: []Execution{{ID: j.ID, Attempt: j.Attempt}}}
+		var reply AttemptFilesBatchReply
+		if err := w.Client.Call(t.Context(), http.MethodPost, sweepBatchPath, request, &reply); err != nil {
+			t.Fatal(err)
+		}
+		if len(reply.Dispositions) != 1 {
+			t.Fatalf("expected one disposition, got %d", len(reply.Dispositions))
+		}
+		d := reply.Dispositions[0]
+		if d.Reclaim || d.Reason != "file_retention" || d.Until == nil || !d.Until.Equal(finished.Add(72*time.Hour)) || d.RetainedSince != nil {
+			t.Fatalf("expected a 72-hour hold without eviction authority, got %+v", d)
+		}
+		dir := t.TempDir()
+		path := writeSweepFixtureFile(t, dir, "job-files", j.ID, "1")
+		runSweepWithFreeSpace(t, w, dir, 30<<30, false)
+		checkSweepFile(t, path, true)
+	})
 	t.Run("zero-hold-after-checkpoint-grace", func(t *testing.T) {
 		q, clock := fixture(t)
 		q.fileRetention = 0

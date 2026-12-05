@@ -103,6 +103,17 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { q.Close() }()
+	reopen := func() {
+		t.Helper()
+		if err := q.Close(); err != nil {
+			t.Fatal(err)
+		}
+		next, err := Open(path, root, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q = next
+	}
 	legacy := machine("legacy", "cpu")
 	legacy.HostMemoryMeasured, legacy.HostAvailableMemoryGB, legacy.HostMemoryBudgetGB = true, 24, 24
 	pooled := machine("pooled", "cpu")
@@ -141,14 +152,25 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 
 	// Seed the stored format directly so startup must load it before placing work.
 	ownerRow := "owners-v2/" + ownersKey(&pooled, "ram").Family + "/ram"
-	history := memoryEvidenceKey{Platform: "linux/cpu/separate", Pool: "ram", Family: "retained", Exact: "work"}
+	history := pooledEvidenceKey(a, &legacy)
+	if pooledEvidenceKey(b, &pooled) != history {
+		t.Fatal("attempts must train the same memory evidence series")
+	}
+	encodeKey := func(key memoryEvidenceKey) string {
+		t.Helper()
+		data, err := json.Marshal(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
 	evidenceRows := []struct {
 		kind, key, data string
 	}{
 		{"projection", ownerRow, `{"PeakGB":9,"Window":86400000000000}`},
-		{"exact", `{"Platform":"linux/cpu/separate","Pool":"ram","Family":"retained","Exact":"work"}`, `{"Peaks":[6],"Lower":10}`},
-		{"family", `{"Platform":"linux/cpu/separate","Pool":"ram","Family":"retained","Exact":""}`, `{"Peaks":[7],"Lower":0}`},
-		{"first", `{"Platform":"linux/cpu/separate","Pool":"ram","Family":"","Exact":""}`, `[8]`},
+		{"exact", encodeKey(history), `{"Peaks":[6],"Lower":0}`},
+		{"family", encodeKey(history.familyKey()), `{"Peaks":[6],"Lower":0}`},
+		{"first", encodeKey(history.platformKey()), `[8]`},
 	}
 	for _, row := range evidenceRows {
 		if _, err := q.db.Exec("INSERT INTO memory_evidence(kind,key,data) VALUES(?,?,?)", row.kind, row.key, []byte(row.data)); err != nil {
@@ -170,13 +192,7 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 		[]byte(`{"SoloSeconds":[2],"PairSeconds":6,"Exclusive":true}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Close(); err != nil {
-		t.Fatal(err)
-	}
-	q, err = Open(path, root, clock)
-	if err != nil {
-		t.Fatal(err)
-	}
+	reopen()
 	if hold, _, _ := q.ramOwnersDeduction(&pooled, 24, 0); hold != 9 {
 		t.Fatalf("reopened RAM owner hold = %g GiB, want 9", hold)
 	}
@@ -184,10 +200,10 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 		t.Fatal("reopen lost the exclusive GPU sharing restriction")
 	}
 	loaded := q.currentMemoryEvidence()
-	if exact := loaded.exact[history]; !slices.Equal(exact.Peaks, []float64{6}) || exact.Lower != 10 {
+	if exact := loaded.exact[history]; !slices.Equal(exact.Peaks, []float64{6}) || exact.Lower != 0 {
 		t.Fatalf("reopen changed exact memory evidence: %+v", exact)
 	}
-	if family := loaded.family[history.familyKey()]; !slices.Equal(family.Peaks, []float64{7}) || family.Lower != 0 {
+	if family := loaded.family[history.familyKey()]; !slices.Equal(family.Peaks, []float64{6}) || family.Lower != 0 {
 		t.Fatalf("reopen changed family memory evidence: %+v", family)
 	}
 	if first := loaded.first[history.platformKey()]; !slices.Equal(first, []float64{8}) {
@@ -208,7 +224,7 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 	if stored.State != "running" || stored.Attempt != a.Attempt || stored.Session != a.Session || stored.Memory != nil || stored.MemoryEnvelope == nil || stored.MemoryEnvelope.HostGB != 4 {
 		t.Fatalf("restart rewrote a running legacy envelope: %+v", stored)
 	}
-	peak := 2.4
+	peak := 8.0
 	r.MemoryPeak = &AttemptMemoryPeak{HostGB: &peak}
 	if err := q.Complete(r); err != nil {
 		t.Fatal(err)
@@ -216,12 +232,21 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 	if got := job(t, q, old.ID); got.State != "succeeded" {
 		t.Fatalf("legacy result was not accepted: %s", got.State)
 	}
-	evidence, err := readMemoryEvidence(q.db)
-	if err != nil {
+	machineCheck(t, q, pooled, b)
+	limited := result(b, true)
+	constrainedPeak := 10.0
+	limited.MemoryPeak = &AttemptMemoryPeak{HostGB: &constrainedPeak, Events: &MemoryEventCounts{Max: 1}}
+	if err := q.Complete(limited); err != nil {
 		t.Fatal(err)
 	}
-	if got := evidence.exact[pooledEvidenceKey(a, &legacy)].Peaks; len(got) != 1 || got[0] != peak {
-		t.Fatalf("legacy completion was not projected durably: %v", got)
+	reopen()
+	persisted := q.currentMemoryEvidence()
+	wantPeaks := []float64{6, 8}
+	if exact := persisted.exact[history]; !slices.Equal(exact.Peaks, wantPeaks) || exact.Lower != 10 {
+		t.Errorf("persisted exact evidence = %+v, want peaks %v and lower bound 10", exact, wantPeaks)
+	}
+	if family := persisted.family[history.familyKey()]; !slices.Equal(family.Peaks, wantPeaks) || family.Lower != 0 {
+		t.Errorf("persisted family evidence = %+v, want peaks %v and lower bound 0", family, wantPeaks)
 	}
 	w := Worker{Machine: pooled, Clock: clock, HostMemorySource: func(context.Context) (float64, error) { return 24, nil }}
 	offered := *a
