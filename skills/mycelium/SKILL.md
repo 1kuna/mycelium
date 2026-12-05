@@ -186,9 +186,14 @@ the next action when the queue has one. Read it once and follow the action.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
+
 For `model_snapshot_cache` / `cache_space`, read the attempt’s staging
 `cache_reclaim` for bytes considered and the exact cache keys sampled under
 each blocking reason. The reason totals include entries beyond the sample.
+
+For a fan-out job held for `disk_headroom`, the parent's hold and its affected
+extension variants show measured free bytes, the disk floor and the space the
+next piece needs.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.

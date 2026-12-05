@@ -212,7 +212,8 @@ func (b *workerDiskBudget) reserve(ctx context.Context, root string, need uint64
 	}
 	// Reclaim may have to contact a cache's source to prove recoverability.
 	// Only the final local capacity measurement and reservation share the mutex.
-	if err := b.free(ctx, r.Volume, root, evictionRequest{target: b.sweepTarget(r, need), hard: b.hardTarget(r, need, floor), whole: true}); err != nil {
+	hard := b.hardTarget(r, need, floor)
+	if err := b.free(ctx, r.Volume, root, evictionRequest{target: b.reclaimTarget(r, need, hard), hard: hard, whole: true}); err != nil {
 		return nil, err
 	}
 	b.mu.Lock()
@@ -298,17 +299,26 @@ func cacheFreeFloor(total uint64) uint64 {
 // sweepTarget is the free space the sweep keeps on one volume: the fleet disk
 // floor (MY-58), or the hard floor plus control-state growth if larger, plus
 // other users' measured headroom (at least one filesystem block, so an idle
-// pass acts at the boundary), space promised to writers, and a new need when
-// it fits.
-func (b *workerDiskBudget) sweepTarget(r DiskReading, need uint64) uint64 {
+// pass acts at the boundary) and space promised to writers.
+func (b *workerDiskBudget) sweepTarget(r DiskReading) uint64 {
 	growth, reserved := b.diskCommitments(r.Volume)
 	floor := max(cacheFreeFloor(r.TotalBytes), addDiskBytes(diskFreeFloor(r.TotalBytes), growth))
 	target := addDiskBytes(floor, max(r.BlockBytes, b.foreignHeadroomFor(r.Volume)))
-	target = min(r.TotalBytes, addDiskBytes(target, reserved))
-	if need <= r.TotalBytes-target {
-		target += need
+	return min(r.TotalBytes, addDiskBytes(target, reserved))
+}
+
+// Keep a feasible demand even when the sweep's padded target would overflow
+// the volume. The hard target is set by the admission being unblocked.
+func (b *workerDiskBudget) reclaimTarget(r DiskReading, need, required uint64) uint64 {
+	idle := b.sweepTarget(r)
+	if required > r.TotalBytes {
+		return idle
 	}
-	return target
+	padded := addDiskBytes(idle, need)
+	if padded > r.TotalBytes {
+		return max(required, idle)
+	}
+	return max(required, padded)
 }
 
 // hardTarget is the free space a new need requires above the hard floor.
@@ -535,7 +545,7 @@ func (b *workerDiskBudget) inventory(ctx context.Context, volume string, roots [
 		return DiskBudgetVolume{}, false
 	}
 	growth, reserved := b.diskCommitments(volume)
-	v := DiskBudgetVolume{ID: identityHash(volume), At: b.clock.Now(), FreeBytes: r.FreeBytes, FloorBytes: b.sweepTarget(r, 0), ReservedBytes: reserved, ControlGrowthBytes: growth}
+	v := DiskBudgetVolume{ID: identityHash(volume), At: b.clock.Now(), FreeBytes: r.FreeBytes, FloorBytes: b.sweepTarget(r), ReservedBytes: reserved, ControlGrowthBytes: growth}
 	if r.FreeBytes > before {
 		v.ReclaimedBytes = r.FreeBytes - before
 	}
@@ -576,7 +586,7 @@ func (b *workerDiskBudget) inventory(ctx context.Context, volume string, roots [
 	foreign := b.observeForeign(volume, r.TotalBytes-min(r.TotalBytes, addDiskBytes(r.FreeBytes, uint64(max(0, v.OwnedBytes)))), v.UnexplainedGrowthBytes)
 	v.ForeignBytes, v.ForeignPeakBytes, v.ForeignPeakGrowthBytes, v.ForeignHeadroomBytes = foreign.current, foreign.peak, foreign.peakGrowth, foreign.headroom()
 	// New foreign evidence can raise the target; the caller frees for it now.
-	v.FloorBytes = max(v.FloorBytes, b.sweepTarget(r, 0))
+	v.FloorBytes = max(v.FloorBytes, b.sweepTarget(r))
 	if seen && v.At.After(old.At) {
 		b.observeDecline(volume, &v, old) // Against the final floor.
 	}

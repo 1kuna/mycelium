@@ -88,9 +88,11 @@ def build(source, binary):
     }}))
     env = {key: os.environ[key] for key in os.environ if not key.startswith("MYCE_")}
     env.update(CGO_ENABLED="0", GOWORK="off")
+    lock = env.get("GATE_GOCACHE_LOCK_FD")
     # Build without opening or passing paths to either private input.
     subprocess.run(["go", "test", "-c", "-overlay", str(overlay), "-o", str(binary),
-                    "./internal/myce"], cwd=source, env=env, check=True)
+                    "./internal/myce"], cwd=source, env=env, check=True,
+                   pass_fds=(int(lock),) if lock is not None else ())
 
 
 def copy_backup(source, dest):
