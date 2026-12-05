@@ -155,7 +155,8 @@ func TestLocalFilesPublicationSurvivesQueueRestart(t *testing.T) {
 		switch {
 		case r.URL.Path == "/api/files/checkpoint/status" && !statusLost.Swap(true):
 			response := httptest.NewRecorder()
-			respond(response, nil, &HTTPError{Status: http.StatusInternalServerError, Code: "internal"})
+			response.WriteHeader(http.StatusInternalServerError)
+			_, _ = response.WriteString(`{"code":"internal","error":"fixture"}`)
 			return response.Result(), nil
 		case r.Method == http.MethodPatch && !uploadLost.Swap(true):
 			return nil, context.DeadlineExceeded
