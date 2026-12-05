@@ -417,7 +417,8 @@ type route struct {
 	prepare      bool
 	recipe       string
 	dependencies []string
-	variant      *route // The target variant shared by these card counts.
+	build        *holder // The preparation holding the worker's build turn.
+	variant      *route  // The target variant shared by these card counts.
 	reservation  Reason
 	ramWait      Reason
 	needs        Needs
@@ -636,6 +637,12 @@ func (p *pass) shape(j *Job, rt *route, count int, preserves func(*route) Reason
 			return nil, cannot("environment", m.ID, "can't prepare its environment")
 		}
 		rt.prepare, rt.cores = true, 1
+		for _, h := range r.holders {
+			if h.prep != nil {
+				rt.build = h
+				break
+			}
+		}
 		if m.SharedHost {
 			rt.cores = m.Cores
 		}
@@ -1004,6 +1011,11 @@ func (rt *route) cardCharge() float64 {
 // reset shared engines and CUDA co-tenants can grow past reservations.
 func isolatesTiers(backend string) bool { return backend == "cuda" || backend == "xpu" }
 
+func (rt *route) sharesBuild() bool {
+	h := rt.build
+	return h != nil && !h.stopping && (h.prep.Environment == rt.recipe || slices.Contains(rt.dependencies, h.prep.Environment))
+}
+
 // build checks a preparation's own needs: the worker's one build turn, a
 // core and the disk floor, and for a device setup its card with no other
 // accelerator work on the worker, which runs the setup alone.
@@ -1018,11 +1030,8 @@ func (p *pass) build(j *Job, rt *route) Reason {
 			}
 		}
 	}
-	for _, h := range r.holders {
-		if h.prep == nil {
-			continue
-		}
-		if !h.stopping && (h.prep.Environment == rt.recipe || slices.Contains(rt.dependencies, h.prep.Environment)) {
+	if rt.build != nil {
+		if rt.sharesBuild() {
 			return Reason{Kind: Preparing, Code: "preparing", Machine: m.ID, Detail: "its environment is being prepared"}
 		}
 		return Reason{Kind: WaitingForRoom, Code: "build_turn", Machine: m.ID, Detail: "another environment is being prepared there"}

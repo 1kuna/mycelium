@@ -225,29 +225,43 @@ func TestBackfillTurns(t *testing.T) {
 		m := Machine{ID: "b", OS: "linux", Arch: "amd64", Builder: true, Cores: 2, RAM: Pool{Free: 16, Capacity: 16}}
 		head := Job{ID: "head", Project: "heavy", Class: "production", Environment: "recipe", History: []Run{{Platform: amdCPU, RAM: 12}}}
 		back := Job{ID: "back", Project: "light", Class: "production", History: []Run{{Platform: amdCPU, RAM: 8}}}
-		s := Snapshot{Machines: []Machine{m}, Jobs: []Job{head, back}, Policy: Policy{Projects: map[string]Project{"heavy": {Weight: 4}}}}
+		policy := Policy{Projects: map[string]Project{"heavy": {Weight: 4}}}
 		for _, tc := range []struct {
 			build    string
+			wait     string
 			prepares int
-		}{{"issued", 1}, {"shared", 0}} {
-			if tc.build == "shared" {
-				s.Machines[0].Preparing = []Preparation{{Job: "other", Environment: "recipe", Launch: "build", Cores: 1, Started: t0}}
-			}
-			got := Place(s, at)
-			if got.Waiting["head"].Kind != Preparing || got.Waiting["back"].Code != "ranked_ahead" || len(got.Prepares) != tc.prepares || len(got.Starts)+len(got.Stops) != 0 {
-				t.Errorf("%s build: %+v", tc.build, got)
-			}
-		}
-		s.Jobs[1].History = []Run{{Platform: amdCPU, RAM: 4}}
-		got := Place(s, at)
-		if len(got.Starts) != 1 || got.Starts[0].Job != "back" {
-			t.Fatalf("backfill fits in the remaining room: %+v", got)
-		}
-		s.Machines[0].Preparing, s.Machines[0].Environments = nil, []string{"recipe"}
-		s.Jobs[1].Attempts = []Attempt{{Number: 1, Machine: m.ID, Platform: amdCPU, Cores: 1, RAM: 4, Live: true}}
-		got = Place(s, at)
-		if len(got.Starts) != 1 || got.Starts[0].Job != "head" || len(got.Stops) != 0 {
-			t.Fatalf("build finished: %+v", got)
+		}{{"issued", "preparing", 1}, {"shared", "preparing", 0}, {"shared during cooldown", "host_cooldown", 0}} {
+			t.Run(tc.build, func(t *testing.T) {
+				s := Snapshot{Machines: []Machine{m}, Jobs: []Job{head, back}, Policy: policy}
+				if tc.prepares == 0 {
+					s.Machines[0].Preparing = []Preparation{{Job: "other", Environment: "recipe", Launch: "build", Cores: 1, Started: t0}}
+				}
+				if tc.wait == "host_cooldown" {
+					s.Jobs[0].Needs.AvoidUntil = map[string]time.Time{m.ID: at.Now().Add(time.Second)}
+				}
+				got := Place(s, at)
+				if got.Waiting["head"].Code != tc.wait || got.Waiting["back"].Code != "ranked_ahead" || len(got.Prepares) != tc.prepares || len(got.Starts)+len(got.Stops) != 0 {
+					t.Errorf("waiting for build: %+v", got)
+				}
+				if tc.wait == "host_cooldown" {
+					s.Jobs[1].History = []Run{{Platform: amdCPU, RAM: 8, Took: time.Second}}
+					got = Place(s, at)
+					if len(got.Starts) != 1 || got.Starts[0].Job != "back" {
+						t.Errorf("backfill fits before the cooldown ends: %+v", got)
+					}
+				}
+				s.Jobs[1].History = []Run{{Platform: amdCPU, RAM: 4}}
+				got = Place(s, at)
+				if len(got.Starts) != 1 || got.Starts[0].Job != "back" {
+					t.Fatalf("backfill fits in the remaining room: %+v", got)
+				}
+				s.Machines[0].Preparing, s.Machines[0].Environments = nil, []string{"recipe"}
+				s.Jobs[1].Attempts = []Attempt{{Number: 1, Machine: m.ID, Platform: amdCPU, Cores: 1, RAM: 4, Live: true}}
+				got = Place(s, fixed(at.Now().Add(2*time.Second)))
+				if len(got.Starts) != 1 || got.Starts[0].Job != "head" || len(got.Stops) != 0 {
+					t.Fatalf("build finished: %+v", got)
+				}
+			})
 		}
 	})
 	t.Run("an exclusive card turn is kept", func(t *testing.T) {
