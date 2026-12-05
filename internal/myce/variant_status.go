@@ -190,7 +190,11 @@ func (q *Queue) projectVariantEligibility(j *Job) {
 							r.Reasons = append(r.Reasons, "attempt already assigned; placement alternatives are evaluated after requeue")
 						} else if r.Freshness == "fresh" && len(r.Reasons) == 0 {
 							if wait := q.targetPlacementWait(&copy, m); wait.Kind != "" {
-								r.Reasons = append(r.Reasons, string(wait.Kind))
+								reason := string(wait.Kind)
+								if wait.Code == "disk_headroom" && wait.Detail != "" {
+									reason = wait.Detail
+								}
+								r.Reasons = append(r.Reasons, reason)
 							}
 						}
 					}
