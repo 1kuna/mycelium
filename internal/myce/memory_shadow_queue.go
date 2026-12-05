@@ -9,19 +9,15 @@ import (
 const shadowWeek = 7 * 24 * time.Hour
 
 type MemoryShadowWeek struct {
-	Since               time.Time      `json:"since"`
-	Through             time.Time      `json:"through"`
-	OverE               int            `json:"r4_over_e"`
-	Victim              int            `json:"r4_victim"`
-	Repeat              map[string]int `json:"repeat_by_cause"`
-	AttemptHours        float64        `json:"r4_attempt_hours"`
-	Raises              int            `json:"raises"`
-	RaiseGiBHours       float64        `json:"raise_gib_hours"`
-	OwnersHolds         int            `json:"owners_holds"`
-	OwnersGiBHours      float64        `json:"owners_hold_gib_hours"`
-	LendingVictims      int            `json:"victims_after_lending"`
-	CurrentStops        int            `json:"current_memory_pressure_stops"`
-	CurrentAttemptHours float64        `json:"current_memory_pressure_attempt_hours"`
+	OverE          int            `json:"r4_over_e"`
+	Victim         int            `json:"r4_victim"`
+	Repeat         map[string]int `json:"repeat_by_cause"`
+	AttemptHours   float64        `json:"r4_attempt_hours"`
+	Raises         int            `json:"raises"`
+	RaiseGiBHours  float64        `json:"raise_gib_hours"`
+	OwnersHolds    int            `json:"owners_holds"`
+	OwnersGiBHours float64        `json:"owners_hold_gib_hours"`
+	LendingVictims int            `json:"victims_after_lending"`
 }
 
 type memoryShadowHost struct {
@@ -159,7 +155,6 @@ type shadowQueueMonitor struct {
 	pools     map[shadowPoolKey]*shadowPoolHistory
 	orders    map[string]uint64
 	hours     map[time.Time]*MemoryShadowWeek
-	first     time.Time
 	lastPrune time.Time
 }
 
@@ -180,7 +175,6 @@ func (s *shadowQueueMonitor) observe(o shadowObservation) {
 		s.hours = map[time.Time]*MemoryShadowWeek{}
 		s.orders = map[string]uint64{}
 		s.pools = map[shadowPoolKey]*shadowPoolHistory{}
-		s.first = o.at
 	}
 	if o.order <= s.orders[o.worker] {
 		return
@@ -318,56 +312,4 @@ func (s *shadowQueueMonitor) observePool(o shadowObservation, p MemoryShadowPool
 		row.Repeat[cause]++
 	}
 	h.lastStop[a.ID] = o.at
-}
-
-func (s *shadowQueueMonitor) week(at time.Time) *MemoryShadowWeek {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.first.IsZero() {
-		return nil
-	}
-	out := &MemoryShadowWeek{Since: maxTime(s.first, at.Add(-shadowWeek).UTC().Truncate(time.Hour)), Through: at, Repeat: map[string]int{}}
-	for when, h := range s.hours {
-		if when.Before(out.Since.UTC().Truncate(time.Hour)) || when.After(at) {
-			continue
-		}
-		out.OverE += h.OverE
-		out.Victim += h.Victim
-		out.Raises += h.Raises
-		out.OwnersHolds += h.OwnersHolds
-		out.LendingVictims += h.LendingVictims
-		out.AttemptHours += h.AttemptHours
-		out.RaiseGiBHours += h.RaiseGiBHours
-		out.OwnersGiBHours += h.OwnersGiBHours
-		for k, n := range h.Repeat {
-			out.Repeat[k] += n
-		}
-	}
-	return out
-}
-
-func (q *Queue) observeCurrentMemoryStops(week *MemoryShadowWeek) {
-	for _, j := range q.s.Jobs {
-		for _, a := range j.AttemptHistory {
-			if a.EndedAt.Before(week.Since) || a.EndedAt.After(week.Through) {
-				continue
-			}
-			if !(a.PriorityStop != nil && a.PriorityStop.Cause == memoryPressureCause || a.ExecutionCause != nil && a.ExecutionCause.Class == memoryPressureCause) {
-				continue
-			}
-			week.CurrentStops++
-			var resources *AttemptResources
-			for _, f := range j.ResourceAttempts {
-				if f.Attempt == a.Attempt && f.Session == a.Session && f.Machine == a.Machine {
-					resources = f.Resources
-					break
-				}
-			}
-			if t := a.LaunchTimings; t != nil && t.CommandStartAt != nil {
-				week.CurrentAttemptHours += max(0, a.EndedAt.Sub(*t.CommandStartAt).Hours())
-			} else if resources != nil {
-				week.CurrentAttemptHours += max(0, resources.ElapsedSeconds) / 3600
-			}
-		}
-	}
 }

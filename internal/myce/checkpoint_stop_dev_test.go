@@ -106,7 +106,7 @@ else:
 	case <-ctx.Done():
 		t.Fatalf("final checkpoint did not reach the upload barrier: %v", ctx.Err())
 	}
-	if next, err := d.Client().Wait(ctx, demand.ID); err != nil || next.State != "succeeded" || next.Machine != run.Machine {
+	if next, err := d.client.Wait(ctx, demand.ID); err != nil || next.State != "succeeded" || next.Machine != run.Machine {
 		t.Fatalf("waiting job did not run on the released host during publication: %+v, %v", next, err)
 	}
 	if pending := job(t, d.Queue, run.ID); pending.State != "stopping" || !pending.ReleaseConfirmed || pending.Attempt != run.Attempt || pending.Progress != 0 {
@@ -128,7 +128,7 @@ else:
 		t.Fatalf("superseded generation was accepted: %v", err)
 	}
 	ref := final.Files[generationMarker]
-	client := d.Client()
+	client := d.client
 	blob, err := d.Queue.files.Open(ref)
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer(t *testing.T) {
 	if err = d.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	client := d.Client()
+	client := d.client
 	call := func(method, path string, in, out any) {
 		t.Helper()
 		if err := client.Call(ctx, method, path, in, out); err != nil {

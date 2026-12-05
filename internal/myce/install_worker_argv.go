@@ -153,13 +153,6 @@ func migrateWorkerUnitArgv(c ServiceConfig, unit []byte) (ServiceConfig, error) 
 	return c, nil
 }
 
-// A reinstall regenerates the base unit from saved config. Compare with the
-// incumbent config, so changes requested by this install can still be applied.
-func validateWorkerUnitArgv(c ServiceConfig, unit []byte) error {
-	_, err := migrateWorkerUnitArgv(c, unit)
-	return err
-}
-
 func mergeLegacyWorkerSettings(c, installed, legacy ServiceConfig) ServiceConfig {
 	if c.CPUReserveCores == installed.CPUReserveCores {
 		c.CPUReserveCores = legacy.CPUReserveCores

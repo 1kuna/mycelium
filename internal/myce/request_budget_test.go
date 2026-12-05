@@ -293,12 +293,11 @@ func TestRequestBudgetBatchAndNegotiatedDeadline(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Jobs) != len(ids) {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	q.requestBudgets.recordControl(100 * time.Millisecond)
 	r = httptest.NewRequest("POST", "/api/wait", nil)
 	r.Header.Set("X-Myce-Request-Budgets", requestBudgetProtocol)
 	r.Header.Set("X-Myce-Transport-Deadline", clock.Now().Add(3*time.Second).Format(time.RFC3339Nano))
 	d, err := q.requestBudgets.waitDuration(r, 100, clock.Now())
-	if err != nil || d != 2900*time.Millisecond {
+	if err != nil || d != 3*time.Second {
 		t.Fatal(d, err)
 	}
 	clock.Advance(4 * time.Second)
@@ -431,10 +430,7 @@ func TestRequestBudgetProjection(t *testing.T) {
 	t.Run("explicit-page-need", func(t *testing.T) {
 		q, c := fixture(t)
 		budgetHost(q, 256<<20, 1)
-		// A slow prior snapshot and cheap control update used to collapse every
-		// history request to one row, even when the caller requests a fitting page.
-		q.requestBudgets.recordControl(time.Microsecond)
-		q.requestBudgets.recordProjection(1, int(reflect.TypeFor[Job]().Size()), time.Second)
+		// A requested page can exceed the default one-row probe if it fits.
 		for _, id := range []string{"first", "second", "third"} {
 			q.s.Jobs[id] = &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: c.Now()}
 		}

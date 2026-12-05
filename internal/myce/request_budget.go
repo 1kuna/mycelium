@@ -47,13 +47,12 @@ type requestAllocation struct {
 // Shares are derived afresh from OS headroom, GC growth and the process limit;
 // they are not installation-sized body ceilings. Charges live through the handler.
 type requestBudgets struct {
-	mu                   sync.Mutex
-	measurement          *requestMemoryMeasurement
-	memory               func(context.Context) (int64, error) // injected physical headroom
-	lanes                int                                  // test seam; production uses runnable CPUs + control
-	held, ceiling        int64
-	rowBytes             int64
-	rowTime, controlTime time.Duration
+	mu            sync.Mutex
+	measurement   *requestMemoryMeasurement
+	memory        func(context.Context) (int64, error) // injected physical headroom
+	lanes         int                                  // test seam; production uses runnable CPUs + control
+	held, ceiling int64
+	rowBytes      int64
 }
 
 func requestMemory(ctx context.Context) (int64, error) {
@@ -464,22 +463,13 @@ func readBudgetJSON(r *http.Request, v any) ([]byte, error) {
 	return data.Bytes(), nil
 }
 
-func (b *requestBudgets) recordControl(d time.Duration) {
-	if d <= 0 {
-		return
-	}
-	b.mu.Lock()
-	b.controlTime = d
-	b.mu.Unlock()
-}
-func (b *requestBudgets) recordProjection(n, bytes int, d time.Duration) {
+func (b *requestBudgets) recordProjection(n, bytes int) {
 	if n == 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.rowBytes = max(1, int64(bytes)/int64(n))
-	b.rowTime = max(1, d/time.Duration(n))
 }
 func (b *requestBudgets) pageLimit(ctx context.Context, element reflect.Type, requested ...int) (int, error) {
 	capacity, err := b.capacity(ctx)
@@ -490,12 +480,12 @@ func (b *requestBudgets) pageLimit(ctx context.Context, element reflect.Type, re
 		capacity = min(capacity, peer)
 	}
 	b.mu.Lock()
-	row, cost, control := b.rowBytes, b.rowTime, b.controlTime
+	row := b.rowBytes
 	b.mu.Unlock()
 	// Detached state, projection and JSON each own a representation. Before the
 	// first sample, Go's actual type size is the only available local cost.
 	if element != reflect.TypeFor[Job]() {
-		row, cost = 0, 0
+		row = 0
 	}
 	row = max(row, int64(element.Size()))
 	if capacity < 3*row {
@@ -507,27 +497,20 @@ func (b *requestBudgets) pageLimit(ctx context.Context, element reflect.Type, re
 		need = max(need, int64(requested[0]))
 	}
 	// Authored page intent supplies the service floor; it cannot enlarge the
-	// physical memory allowance. Callers without a page need use learned cost.
+	// physical memory allowance. Without a page size, probe one row per lane.
 	if element == reflect.TypeFor[Job]() {
-		if cost > 0 && control > 0 {
-			limit = min(limit, max(need, int64(control/cost)))
-		} else {
-			// Before comparable timings exist, probe one row per execution
-			// lane. This physical concurrency bound prevents a cold wide read
-			// monopolizing control; observed costs replace it after check-in.
-			lanes := b.lanes
-			if lanes == 0 {
-				lanes = runtime.GOMAXPROCS(0) + 1
-			}
-			limit = min(limit, max(need, int64(max(1, lanes))))
+		lanes := b.lanes
+		if lanes == 0 {
+			lanes = runtime.GOMAXPROCS(0) + 1
 		}
+		limit = min(limit, max(need, int64(max(1, lanes))))
 	}
 	return int(min(int64(math.MaxInt), max(1, limit))), nil
 }
 
 // Header negotiation leaves strict legacy JSON schemas untouched. Unknown
 // protocols cannot impose new semantics. HTTP contexts and the peer deadline
-// are upper bounds; measured control latency reserves response delivery time.
+// are upper bounds.
 func (b *requestBudgets) waitDuration(r *http.Request, seconds int, now time.Time) (time.Duration, error) {
 	if seconds < 0 || int64(seconds) > math.MaxInt64/int64(time.Second) {
 		return 0, &HTTPError{Status: 400, Code: "wait_invalid", Message: "seconds must be nonnegative and representable as a duration"}
@@ -544,10 +527,7 @@ func (b *requestBudgets) waitDuration(r *http.Request, seconds int, now time.Tim
 		}
 	}
 	if has {
-		b.mu.Lock()
-		delivery := b.controlTime
-		b.mu.Unlock()
-		duration = min(duration, max(0, deadline.Sub(now)-delivery))
+		duration = min(duration, max(0, deadline.Sub(now)))
 	}
 	return duration, nil
 }
