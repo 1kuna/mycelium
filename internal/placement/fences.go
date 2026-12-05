@@ -141,8 +141,8 @@ func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bo
 		known := !h.end.IsZero()
 		released := known && !h.end.After(t) || h.stopping && (releasing || !t.Before(p.stopDeadline(h)))
 		if t.Equal(never) {
-			rank, rankedBy := p.holderRank(h), cmp.Or(h.buildDemand, h.job)
-			ahead := p.rank(head).compare(rank) >= 0 && (rankedBy.Project != head.Project || rank.tier < p.tiers[head.ID] || compareQueueOrder(rankedBy, head) < 0)
+			rank := p.holderRank(h)
+			ahead := p.rank(head).compare(rank) >= 0 && (h.job.Project != head.Project || rank.tier < p.tiers[head.ID] || compareQueueOrder(h.job, head) < 0)
 			released = known && !h.pass || h.stopping || i < held && !h.job.Unbounded && (h.pass || ahead || !h.start.After(head.waitingSince()))
 		}
 		// The payload takes over from its build. Both still have to fit
