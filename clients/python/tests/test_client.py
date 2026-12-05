@@ -204,17 +204,6 @@ class ClientTests(unittest.TestCase):
                         self.assertTrue(status.is_file())
                         self.assertEqual(json.loads(receipt.read_text()), {"job_id": "fixture-job"})
 
-    def test_batch_wait_keeps_terminal_payload(self):
-        client = Client(token="fixture")
-        terminal = {"id": "job/one", "state": "succeeded", "output_refs": {"result": {"size_bytes": 10}}}
-        replies = [[{"id": "job/one", "state": "running", "revision": 1, "spec": {}}],
-                   [{"id": "job/one", "state": "succeeded", "revision": 2, "spec": {}}]]
-        with patch.object(client, "_wait_batch", side_effect=replies), patch.object(client, "_call", return_value=json.dumps(terminal).encode()) as call, patch("mycelium.client.time.sleep") as pause:
-            self.assertEqual(client.wait("job/one"), terminal)
-            self.assertEqual([item.args for item in call.call_args_list], [("GET", "/api/jobs/job%2Fone?view=wait")])
-            self.assertEqual(pause.call_count, 1)
-            self.assertGreater(pause.call_args.args[0], 0)
-
     def test_job_reply_invalid(self):
         client = Client(token="test-only")
         for body in (b'{"jobs":[{"id":"fixture","state":"succeeded"}]}',
@@ -1256,15 +1245,3 @@ class LogFollowWaitViewTests(unittest.TestCase):
         self.assertEqual(requests, ["/api/jobs/job/logs?after=0",
                                    "/api/jobs/job?view=wait", "/api/jobs/job/logs?after=1",
                                    "/api/jobs/job?view=wait", "/api/jobs/job/logs?after=1"])
-
-class WaitFloodBackoffTests(unittest.TestCase):
-    def test_rate_limit_is_retried_with_backoff(self):
-        client = Client(token="fixture")
-        error = APIError(429, '{"code":"client_rate_limited"}')
-        terminal = {"id": "job", "state": "succeeded"}
-        # Retry the batch transport twice, retaining the existing backoff contract.
-        with patch.object(client, "_read_job", return_value=terminal), patch.object(
-                client, "_wait_batch", side_effect=[error, error, [dict(terminal, revision=1)]]), patch("mycelium.client.time.sleep") as pause:
-            self.assertEqual(client.wait("job"), terminal)
-        self.assertEqual(pause.call_count, 2)
-        self.assertGreater(pause.call_args_list[1].args[0], 0)

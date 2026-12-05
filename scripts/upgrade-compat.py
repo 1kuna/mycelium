@@ -543,10 +543,25 @@ def queue_rollback(candidate, previous, scratch):
             exists, = db.execute("SELECT count(*) FROM sqlite_master WHERE name='notify_receivers'").fetchone()
             return db.execute("SELECT id, data FROM notify_receivers").fetchall() if exists else None
 
+    # #2739 stopped reading these calibration rows. Keep their bytes for rollback.
+    calibration = [
+        ("feedback", '{"Platform":"","Pool":"","Family":"","Exact":""}', b"[-0.25]"),
+        ("ratio", '{"Platform":"linux/cuda/discrete","Pool":"card","Level":"exact","From":"","Bucket":1}', b"[1.25]"),
+    ]
+
+    def check_calibration():
+        with sqlite3.connect(database) as db:
+            rows = db.execute("SELECT kind, key, data FROM memory_evidence "
+                              "WHERE kind IN ('feedback', 'ratio') ORDER BY kind, key").fetchall()
+        assert rows == calibration, "rolling upgrade changed stored memory calibration"
+
     phase(previous, "queue-rollback-claim")
     assert claim_rows() == 1, "predecessor fixture must write keyed claim storage"
+    with sqlite3.connect(database) as db:
+        db.executemany("INSERT INTO memory_evidence(kind, key, data) VALUES(?, ?, ?)", calibration)
     phase(candidate, "queue-rollback-seed")
     assert claim_rows() == 1, "candidate did not preserve the predecessor claim"
+    check_calibration()
     # A receiver registered on the candidate, as its own table row.
     assert receiver_rows() == [], "candidate did not create the receiver table"
     with sqlite3.connect(database) as db:
@@ -554,11 +569,13 @@ def queue_rollback(candidate, previous, scratch):
     phase(previous, "queue-rollback-previous")
     assert claim_rows() == 2, "previous release did not write into the keyed claim layout"
     assert receiver_rows() == [receiver], "previous release dropped a receiver registration"
+    check_calibration()
     phase(candidate, "queue-rollback-open")
     assert claim_rows() == 2, "re-upgrade lost a claim row"
     assert receiver_rows() == [receiver], "re-upgrade lost a receiver registration"
+    check_calibration()
     print("upgrade-compat: PASS previous claim -> candidate reopen -> exact previous read/write -> "
-          "current reopen; decisions, pending custody, both claims and receiver registrations intact", flush=True)
+          "current reopen; decisions, pending custody, claims, receivers and calibration rows intact", flush=True)
 
 
 def inspect_queue(binary, root):

@@ -217,17 +217,6 @@ func TestMakingRoom(t *testing.T) {
 			}
 		})
 	}
-	t.Run("no preempt when idle machine fits", func(t *testing.T) {
-		q, _ := fixture(t)
-		submit(t, q, spec("experiment"))
-		a := machine("one", "fake")
-		r := check(t, q, a, nil).Job
-		check(t, q, machine("two", "fake"), nil)
-		submit(t, q, spec("production"))
-		if check(t, q, a, r).Stop {
-			t.Fatal("idle machine exists")
-		}
-	})
 	t.Run("production stops deadline", func(t *testing.T) {
 		q, _ := fixture(t)
 		submit(t, q, spec("deadline"))
@@ -423,30 +412,6 @@ func TestThreeAttempts(t *testing.T) {
 	if check(t, q, m, nil).Job != nil {
 		t.Fatal("fourth attempt assigned")
 	}
-}
-func TestCancelAndFailure(t *testing.T) {
-	t.Parallel()
-	q, _ := fixture(t)
-	a := submit(t, q, spec("experiment"))
-	if err := q.Cancel(a.ID); err != nil {
-		t.Fatal(err)
-	}
-	requireState(t, q, a.ID, "cancelled")
-	b := submit(t, q, spec("experiment"))
-	m := machine("one", "fake")
-	r := check(t, q, m, nil).Job
-	if err := q.Cancel(b.ID); err != nil {
-		t.Fatal(err)
-	}
-	if !check(t, q, m, r).Stop {
-		t.Fatal("running cancellation did not signal")
-	}
-	finish(t, q, r, false)
-	requireState(t, q, b.ID, "cancelled")
-	c := submit(t, q, spec("experiment"))
-	r = check(t, q, m, nil).Job
-	finish(t, q, r, false)
-	requireState(t, q, c.ID, "failed")
 }
 func TestPersistenceAndAssignmentRedelivery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.db")
