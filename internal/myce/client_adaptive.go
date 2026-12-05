@@ -531,7 +531,7 @@ func RetryStatusRead(err error) bool {
 	var api *HTTPError
 	if errors.As(err, &api) {
 		switch api.Code {
-		case "job_reply_invalid", "file_store_capacity", "checkpoint_mirror_unavailable":
+		case "job_reply_invalid", "file_store_capacity", "file_store_unavailable", "checkpoint_mirror_unavailable":
 			return false
 		}
 		return retryReadStatus(api.Status)
