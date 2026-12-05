@@ -193,10 +193,9 @@ Memory protection stops use the `memory_pressure` reason. In attempt history,
 store memory evidence under that field.
 
 For `model_snapshot_cache` / `cache_space`, read the attempt’s staging
-`cache_reclaim` for bytes considered and the exact cache keys sampled under
-each blocking reason. The reason totals include entries beyond the sample.
-`recovery_unverified` means the worker could not verify an independent Hub
-or NAS source. A queue file-store copy can expire.
+`cache_reclaim` for bytes considered, blocker counts and a sample of cache
+keys and referencing job IDs. Running, queued and paused jobs keep their
+snapshots through admission pressure and cache trim.
 
 For a fan-out job held for `disk_headroom`, the parent's hold and its affected
 extension variants show measured free bytes, the disk floor and the space the

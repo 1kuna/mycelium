@@ -4,14 +4,22 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
 
 type cacheReferenceRequest struct {
-	FileSHA string         `json:"file_sha256,omitempty"`
-	Key     string         `json:"key,omitempty"`
-	Model   *ModelSnapshot `json:"model,omitempty"`
+	FileSHA      string          `json:"file_sha256,omitempty"`
+	Key          string          `json:"key,omitempty"`
+	Model        *ModelSnapshot  `json:"model,omitempty"`
+	Aliases      []ModelSnapshot `json:"aliases,omitempty"`
+	UnknownModel bool            `json:"unknown_model,omitempty"`
+}
+
+type cacheReferenceResponse struct {
+	Referenced bool     `json:"referenced"`
+	JobIDs     []string `json:"job_ids"`
 }
 
 type workerDiskDemandRequest struct {
@@ -25,7 +33,6 @@ type workerDiskDemand struct {
 }
 
 func (a API) registerCacheReferences(mux *requestMux) {
-	a.registerSharedInputRecovery(mux)
 	mux.HandleFunc("POST /api/workers/disk-demand", func(w http.ResponseWriter, r *http.Request) {
 		var request workerDiskDemandRequest
 		if !decode(w, r, &request) {
@@ -46,7 +53,7 @@ func (a API) registerCacheReferences(mux *requestMux) {
 			return
 		}
 		if request.FileSHA != "" {
-			if request.Key != "" || request.Model != nil || (FileRef{SHA256: request.FileSHA}).Validate() != nil {
+			if request.Key != "" || request.Model != nil || len(request.Aliases) != 0 || request.UnknownModel || (FileRef{SHA256: request.FileSHA}).Validate() != nil {
 				respond(w, nil, errors.New("invalid file cache reference"))
 				return
 			}
@@ -58,7 +65,8 @@ func (a API) registerCacheReferences(mux *requestMux) {
 			respond(w, nil, errors.New("invalid cache key"))
 			return
 		}
-		respond(w, map[string]bool{"referenced": a.Queue.cacheReferenced(r.Context(), request, r.URL.Query().Get("refetchable") == "1")}, nil)
+		jobs := a.Queue.cacheReferencingJobs(r.Context(), request)
+		respond(w, cacheReferenceResponse{Referenced: len(jobs) > 0, JobIDs: jobs}, r.Context().Err())
 	})
 }
 
@@ -216,7 +224,7 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 	return out
 }
 
-func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest, independentSnapshot bool) bool {
+func (q *Queue) cacheReferencingJobs(ctx context.Context, r cacheReferenceRequest) []string {
 	unlock := requestReadLock(ctx, &q.mu)
 	defer unlock()
 	held := map[string]bool{}
@@ -226,61 +234,43 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest, in
 	for _, plan := range q.s.PreparationPlans {
 		held[plan.Demand] = true
 	}
+	models := r.Aliases
+	if r.Model != nil {
+		models = append(models, *r.Model)
+	}
+	jobs := []string{}
 	for _, job := range q.s.Jobs {
-		if !mutableJob(job) && !held[job.ID] {
-			continue
+		if (mutableJob(job) || held[job.ID]) && jobReferencesCacheEntry(job, r, models) {
+			jobs = append(jobs, job.ID)
 		}
-		for _, input := range job.Spec.SharedInputs {
-			if input.key() == r.Key {
+	}
+	slices.Sort(jobs)
+	return jobs
+}
+
+func jobReferencesCacheEntry(job *Job, r cacheReferenceRequest, models []ModelSnapshot) bool {
+	for _, input := range job.Spec.SharedInputs {
+		if input.key() == r.Key {
+			return true
+		}
+	}
+	for name, model := range job.Spec.ModelSnapshots {
+		if resolved := job.ResolvedModelSnapshots[name]; resolved != "" {
+			if resolved == r.Key {
 				return true
 			}
+			continue
 		}
-		if r.Model != nil {
-			for name, model := range job.Spec.ModelSnapshots {
-				expected := job.ResolvedModelSnapshots[name]
-				sameRevision := model.Repo == r.Model.Repo && model.Revision == r.Model.Revision
-				if !sameRevision && expected != r.Key {
-					continue
-				}
-				// Pending attempts, preparation and host releases retain custody.
-				// A preexisting checkpoint without a recorded manifest may still
-				// need the original cache entry to recover its exact identity.
-				idle := (job.State == "queued" || job.State == "paused") &&
-					!held[job.ID] && !attemptReleasePending(job) && !checkpointMirrorsPending(job)
-				exactResume := !job.Spec.Resumable || job.Attempt == 0 || sha256Name.MatchString(expected)
-				// A different declaration can reuse the bytes by key without
-				// resolving to the same manifest when the bytes are evicted.
-				sameSource := expected != r.Key || snapshotIdentity(model) == snapshotIdentity(*r.Model)
-				if !independentSnapshot || !idle || !exactResume || !sameSource {
-					return true
-				}
+		if r.UnknownModel {
+			return true
+		}
+		for _, cached := range models {
+			if model.Repo == cached.Repo && model.Revision == cached.Revision {
+				return true
 			}
 		}
 	}
 	return false
-}
-
-func (c *SharedInputCache) queueReferenced(ctx context.Context, key string, recovery *sharedRecoverySource) (bool, error) {
-	request := cacheReferenceRequest{Key: key}
-	path := "/api/workers/cache-reference"
-	if recovery != nil {
-		request.Model = recovery.Model
-		if recovery.Model != nil && len(recovery.Input.Manifest) != 0 && recovery.Model.matchesFiles(recovery.Input.Manifest) {
-			// The previous queue ignores this query and retains its original
-			// reference check. The request body is identical on both releases.
-			path += "?refetchable=1"
-		}
-	}
-	var state struct {
-		Referenced *bool `json:"referenced"`
-	}
-	if err := c.Client.Call(ctx, "POST", path, request, &state); err != nil {
-		return false, err
-	}
-	if state.Referenced == nil {
-		return false, errors.New("shared input references unavailable")
-	}
-	return *state.Referenced, nil
 }
 
 func (q *Queue) workerFileCacheReferenced(ctx context.Context, hash string) (bool, error) {

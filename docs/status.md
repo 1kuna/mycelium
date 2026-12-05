@@ -145,7 +145,7 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-cpudemandsample"></a>**CPUDemandSample** | `cores`: number; `basis`: string |
 | <a id="fields-cachecollection"></a>**CacheCollection** | `bytes`: number; `limit`: number; `reclaimed`: number; `busy?`: boolean; `protected?`: boolean; `pending?`: boolean; `error?`: string |
 | <a id="fields-cachereclaimcount"></a>**CacheReclaimCount** | `entries`: number; `bytes`: number |
-| <a id="fields-cachereclaimentry"></a>**CacheReclaimEntry** | `key`: string; `reason`: string; `bytes`: number; `error?`: string |
+| <a id="fields-cachereclaimentry"></a>**CacheReclaimEntry** | `key`: string; `reason`: string; `bytes`: number; `error?`: string; `job_ids?`: array of string |
 | <a id="fields-cachereclaimevidence"></a>**CacheReclaimEvidence** | `considered_bytes`: number; `reclaimed_bytes`: number; `skipped?`: map of [CacheReclaimCount](#fields-cachereclaimcount); `entries?`: array of [CacheReclaimEntry](#fields-cachereclaimentry) |
 | <a id="fields-cancellation"></a>**Cancellation** | `job_id`: string; `project`: string; `submission_key`: string; `state`: string; `will_not_run`: boolean; `release`: string; `acknowledged_at`: string |
 | <a id="fields-cancellationmember"></a>**CancellationMember** | `execution_evidence?`: [ExecutionEvidence](#fields-executionevidence); `job_id`: string; `state`: string; `will_not_run`: boolean; `release`: string |

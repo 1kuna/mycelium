@@ -19,8 +19,7 @@ type SharedInputCache struct {
 	automatic              bool
 	readNAS                func(*os.File, []byte) (int, error)
 	diskProbe              func(string) (DiskReading, error)
-	legacyRecoveryRoot     func() string
-	modelRoot              string
+	modelSnapshots         bool
 	Client                 Client
 	mu                     sync.Mutex
 	verified               map[string]string
@@ -35,6 +34,16 @@ type SharedInputCache struct {
 	misses                 uint64
 	nasBytes               uint64
 	capacity               *SharedInputCapacity
+}
+
+// This legacy cache record still supplies the declaration and inputs for
+// cached acquisition. It confers no eviction authority.
+type sharedRecoverySource struct {
+	Input   SharedInput       `json:"input"`
+	Root    string            `json:"root,omitempty"`
+	Sources map[string]string `json:"sources,omitempty"`
+	Model   *ModelSnapshot    `json:"model,omitempty"`
+	Hub     bool              `json:"hub,omitempty"`
 }
 
 type sharedEntry struct {

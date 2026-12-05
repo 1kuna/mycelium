@@ -1047,6 +1047,12 @@
         "error": {
           "type": "string"
         },
+        "job_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "key": {
           "type": "string"
         },

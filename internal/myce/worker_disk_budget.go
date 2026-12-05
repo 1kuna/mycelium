@@ -210,7 +210,7 @@ func (b *workerDiskBudget) reserve(ctx context.Context, root string, need uint64
 	if err != nil || r.TotalBytes == 0 {
 		return nil, errors.New("disk_headroom: filesystem measurement unavailable")
 	}
-	// Reclaim may have to contact a cache's source to prove recoverability.
+	// Reclaim may have to ask the queue which jobs reference cache entries.
 	// Only the final local capacity measurement and reservation share the mutex.
 	hard := b.hardTarget(r, need, floor)
 	if err := b.free(ctx, r.Volume, root, evictionRequest{target: b.reclaimTarget(r, need, hard), hard: hard, whole: true}); err != nil {
@@ -347,7 +347,7 @@ type evictionRequest struct {
 // free is the one eviction pass. It removes disposable bytes on one volume:
 // every cache on that volume, cheapest to rebuild first and least recently
 // used within a class, then req.last. Each candidate rechecks its own locks,
-// references and recoverability before removal; anything unknown stays. A
+// references before removal; anything unknown stays. A
 // first pass that cannot reach its target waits a minute before inventorying
 // the same volume's caches again for the same or a smaller target.
 func (b *workerDiskBudget) free(ctx context.Context, volume, path string, req evictionRequest) error {

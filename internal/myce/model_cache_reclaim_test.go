@@ -87,286 +87,153 @@ func TestModelCacheAdmissionWithRoom(t *testing.T) {
 	}
 }
 
-func TestModelCacheAdmissionReclaimsRefetchableSnapshot(t *testing.T) {
-	for _, local := range []string{"absent", "partial", "different_manifest", "corrupt_blob", "exact", "hub_changed"} {
-		t.Run(local, func(t *testing.T) { testModelCacheAdmissionResume(t, local) })
-	}
-}
-
-func testModelCacheAdmissionResume(t *testing.T, local string) {
-	w, q, input := modelReclaimFixture(t)
-	pinned, idle, incoming := input("pinned"), input("idle"), input("incoming")
-	stageModelForReclaim(t, w, pinned)()
-	cache := w.modelSnapshots.cache.Root
-	owner := workerStore{dir: t.TempDir()}
-	unpin, err := owner.pinSharedInput(cache, pinned.key())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(unpin)
-	q.clock.(*fakeClock).Advance(time.Second)
-	stageModelForReclaim(t, w, idle)()
-	paused := Job{ID: "paused", State: "paused", Attempt: 1, ReleaseConfirmed: true, Spec: Spec{
-		Resumable: true, ModelSnapshots: map[string]ModelSnapshot{"weights": *idle.model}},
-		ResolvedModelSnapshots: map[string]string{"weights": idle.key()}, ModelLimits: &ModelLimits{}}
-	q.mu.Lock()
-	q.s.Jobs["queued"] = &Job{ID: "queued", State: "queued", Spec: Spec{ModelSnapshots: map[string]ModelSnapshot{"weights": *idle.model}}}
-	q.s.Jobs["paused"] = &paused
-	q.mu.Unlock()
-	tightenModelCache(t, w, incoming)
-
-	stageModelForReclaim(t, w, incoming)()
-	if _, err := os.Stat(filepath.Join(cache, idle.key())); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("refetchable snapshot still present: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(cache, pinned.key())); err != nil {
-		t.Fatalf("pinned snapshot: %v", err)
-	}
-	// The paused attempt can refetch the exact manifest it recorded.
-	var requests atomic.Int32
-	hub := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
-		requests.Add(1)
-		switch req.URL.Path {
-		case "/api/models/" + idle.model.Repo + "/revision/" + idle.model.Revision:
-			ref := idle.Manifest["weights"]
-			if local == "hub_changed" {
-				ref = incoming.Manifest["weights"]
-			}
-			err := json.NewEncoder(res).Encode(map[string]any{"sha": idle.model.Revision, "siblings": []any{
-				map[string]any{"rfilename": "weights", "lfs": map[string]any{"sha256": ref.SHA256, "size": ref.SizeBytes}},
-			}})
-			if err != nil {
-				t.Error(err)
-			}
-		case "/" + idle.model.Repo + "/resolve/" + idle.model.Revision + "/weights":
-			http.ServeFile(res, req, idle.sources["weights"])
-		default:
-			http.NotFound(res, req)
-		}
-	}))
-	t.Cleanup(hub.Close)
-	w.ModelHubURL = hub.URL
-	if local != "absent" && local != "hub_changed" {
-		w.ModelRoot, err = filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		repo := filepath.Join(w.ModelRoot, modelHubDirectory, "models--fixture--idle")
-		snapshot := filepath.Join(repo, "snapshots", idle.model.Revision)
-		contents, err := os.ReadFile(idle.sources["weights"])
-		if err != nil {
-			t.Fatal(err)
-		}
-		switch local {
-		case "partial":
-			sharedFixtureFile(t, snapshot, "config.json", "{}")
-		case "different_manifest":
-			sharedFixtureFile(t, snapshot, "weights", "different weights")
-		case "corrupt_blob":
-			name := idle.Manifest["weights"].SHA256
-			sharedFixtureFile(t, repo, filepath.Join("blobs", name), strings.Repeat("x", len(contents)))
-			if err := os.MkdirAll(snapshot, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(filepath.Join("..", "..", "blobs", name), filepath.Join(snapshot, "weights")); err != nil {
-				t.Fatal(err)
-			}
-		case "exact":
-			sharedFixtureFile(t, snapshot, "weights", string(contents))
-		}
-	}
-	paths, releases, err := w.acquireModelSnapshots(t.Context(), paused)
-	if local == "hub_changed" {
-		var missing *ModelSnapshotResumeMissing
-		if !errors.As(err, &missing) || missing.Identity != idle.key() || requests.Load() != 1 {
-			t.Fatalf("different Hub manifest must be refused before fetching its blob (%d requests): %v", requests.Load(), err)
-		}
-		return
-	}
-	if err != nil {
-		t.Fatalf("resume from exact manifest (%d Hub requests): %v", requests.Load(), err)
-	}
-	defer releases[0]()
-	if err := verifyFile(t.Context(), filepath.Join(paths["MYCE_MODEL_WEIGHTS"], "weights"), idle.Manifest["weights"]); err != nil {
-		t.Fatal(err)
-	}
-	want := int32(2)
-	if local == "exact" {
-		want = 0
-	}
-	if got := requests.Load(); got != want {
-		t.Errorf("Hub requests = %d, want %d", got, want)
-	}
-}
-
-func TestModelCacheAdmissionRequiresVerifiedNASRecovery(t *testing.T) {
-	for _, source := range []string{"verified", "corrupt", "expanded"} {
-		t.Run(source, func(t *testing.T) {
+func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, reason                      string
+		exact, pinned, reader, partial, trimOnly bool
+	}{
+		{name: "unreferenced"},
+		{name: "trim unreferenced", trimOnly: true},
+		{name: "finished", state: "succeeded"},
+		{name: "queued", state: "queued", reason: reclaimReferenced},
+		{name: "queued partial", state: "queued", partial: true, reason: reclaimReferenced},
+		{name: "running", state: "running", exact: true, reason: reclaimReferenced},
+		{name: "released paused with missing Hub", state: "paused", exact: true, reason: reclaimReferenced},
+		{name: "legacy paused", state: "paused", reason: reclaimReferenced},
+		{name: "durable pin", pinned: true, reason: reclaimPin},
+		{name: "active reader", state: "running", reader: true, reason: reclaimLocalUse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			w, q, input := modelReclaimFixture(t)
-			idle, incoming := input("idle"), input("incoming")
-			idle.model.Files = nil
-			w.ModelRoot = t.TempDir()
-			w.modelSnapshots.modelRoot = w.ModelRoot
-			hub := httptest.NewServer(http.HandlerFunc(http.NotFound))
-			t.Cleanup(hub.Close)
+			resident, incoming := input("resident"), input("incoming")
+			const weights = "weights"
+			ref := resident.Manifest[weights]
+			var missing atomic.Bool
+			var hubCalls atomic.Int32
+			hub := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
+				hubCalls.Add(1)
+				if missing.Load() {
+					http.NotFound(res, req)
+					return
+				}
+				switch req.URL.Path {
+				case "/api/models/" + resident.model.Repo + "/revision/" + resident.model.Revision:
+					_ = json.NewEncoder(res).Encode(map[string]any{"sha": resident.model.Revision, "siblings": []any{
+						map[string]any{"rfilename": weights, "lfs": map[string]any{"sha256": ref.SHA256, "size": ref.SizeBytes}},
+					}})
+				case "/" + resident.model.Repo + "/resolve/" + resident.model.Revision + "/weights":
+					http.ServeFile(res, req, resident.sources[weights])
+				default:
+					http.NotFound(res, req)
+				}
+			}))
+			defer hub.Close()
 			w.ModelHubURL = hub.URL
-			repo := filepath.Join(w.ModelRoot, modelHubDirectory, "models--fixture--idle")
-			snapshot := filepath.Join(repo, "snapshots", idle.model.Revision)
-			weights := strings.Repeat("idle", 16<<10)
-			ref := sharedFixtureFile(t, snapshot, "weights", weights)
-			paused := Job{ID: "paused", State: "paused", Attempt: 1, ReleaseConfirmed: true,
-				Spec:                 Spec{Resumable: true, ModelSnapshots: map[string]ModelSnapshot{"weights": *idle.model}},
-				ModelLimits:          &ModelLimits{},
-				stagedModelSnapshots: map[string]string{}}
-			resume := func() {
-				t.Helper()
-				paths, releases, err := w.acquireModelSnapshots(t.Context(), paused)
+			j := Job{ID: ID(), State: tc.state, Attempt: 1, ReleaseConfirmed: tc.state != "running",
+				ModelLimits: &ModelLimits{}, Spec: Spec{Resumable: true, ModelSnapshots: map[string]ModelSnapshot{weights: *resident.model}}}
+			_, initial, err := w.acquireModelSnapshots(t.Context(), j)
+			if err != nil || hubCalls.Load() != 2 {
+				t.Fatalf("stage snapshot from the Hub (%d calls): %v", hubCalls.Load(), err)
+			}
+			missing.Store(true)
+			if tc.reader {
+				defer initial[0]()
+			} else {
+				initial[0]()
+			}
+			key := resident.key()
+			if tc.exact {
+				j.ResolvedModelSnapshots = map[string]string{weights: key}
+				if tc.state == "running" {
+					// An exact reference keeps the bytes even across declarations.
+					j.Spec.ModelSnapshots[weights] = ModelSnapshot{Repo: "fixture/alias", Revision: resident.model.Revision}
+				}
+			}
+			if tc.state != "" {
+				q.mu.Lock()
+				q.s.Jobs[j.ID] = &j
+				q.mu.Unlock()
+			}
+			cache := w.modelSnapshots.cache.Root
+			entry := key
+			if tc.partial {
+				entry = identityHash("input-stage:"+key) + ".partial"
+				if err := os.Rename(filepath.Join(cache, key), filepath.Join(cache, entry)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.pinned {
+				owner := workerStore{dir: t.TempDir(), state: workerState{Job: &j}}
+				unpin, err := owner.pinSharedInput(cache, key)
 				if err != nil {
-					t.Fatalf("acquire exact snapshot: %v", err)
-				}
-				defer releases[0]()
-				if err := verifyFile(t.Context(), filepath.Join(paths["MYCE_MODEL_WEIGHTS"], "weights"), ref); err != nil {
 					t.Fatal(err)
 				}
+				defer unpin()
 			}
-			resume()
-			key := paused.stagedModelSnapshots["weights"]
-			paused.ResolvedModelSnapshots = map[string]string{"weights": key}
-			q.mu.Lock()
-			q.s.Jobs[paused.ID] = &paused
-			q.mu.Unlock()
-			switch source {
-			case "corrupt":
-				if err := os.WriteFile(filepath.Join(snapshot, "weights"), []byte("changed"), 0600); err != nil {
-					t.Fatal(err)
+			if tc.trimOnly || tc.reason != "" && !(tc.state == "paused" && tc.exact) {
+				set, err := w.modelSnapshots.budgetCandidates(t.Context())
+				if err != nil || len(set.entries) != 1 {
+					t.Fatalf("trim candidates: %d, %v", len(set.entries), err)
 				}
-			case "expanded":
-				// The old member still verifies, but exact resume would
-				// now resolve a different unfiltered manifest.
-				sharedFixtureFile(t, snapshot, "config.json", "{}")
+				removed, err := set.entries[0].evict(t.Context(), pressureEviction)
+				var want error
+				if tc.reason != "" {
+					want = cacheReclaimBlock(tc.reason)
+				}
+				if removed != tc.trimOnly || !errors.Is(err, want) {
+					t.Fatalf("trim removed %t, got %v, want %v", removed, err, want)
+				}
+				if tc.trimOnly {
+					if _, err := os.Stat(filepath.Join(cache, key)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("unreferenced entry survived trim: %v", err)
+					}
+					return
+				}
 			}
-			resume()
 			tightenModelCache(t, w, incoming)
 			_, release, err := w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
 			if release != nil {
 				release()
 			}
-			path := filepath.Join(w.modelSnapshots.cache.Root, key, "ready.json")
-			if source == "verified" {
+			if tc.reason == "" {
 				if err != nil {
-					t.Fatalf("admission with verified NAS recovery: %v", err)
+					t.Fatalf("unreferenced cache entry blocked admission: %v", err)
 				}
-				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("recoverable snapshot still present: %v", err)
+				if _, err := os.Stat(filepath.Join(cache, key)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unreferenced entry survived admission: %v", err)
 				}
-				// Admission fit one entry. Make room to prove NAS resume
-				// can stage the evicted manifest independently.
-				w.modelSnapshots.cache.Limit = w.CacheLimit
-			} else if err == nil || !strings.Contains(err.Error(), key+"="+reclaimRecovery) {
-				t.Fatalf("expected per-entry recovery refusal, got %v", err)
+				return
 			}
-			resume()
+			var fault *runtimeError
+			if !errors.As(err, &fault) || fault.diagnostic.Staging == nil || fault.diagnostic.Staging.Capacity != "model_snapshot_cache" {
+				t.Fatalf("expected cache admission refusal, got %v", err)
+			}
+			detail := fault.diagnostic.Staging.String()
+			if !strings.Contains(detail, entry+"="+tc.reason) || !strings.Contains(detail, "[jobs="+j.ID+"]") {
+				t.Fatalf("refusal omitted the entry or owning job: %s", detail)
+			}
+			if err := verifyFile(t.Context(), filepath.Join(cache, entry, "data", weights), ref); err != nil {
+				t.Fatalf("referenced snapshot was lost: %v", err)
+			}
+			if tc.state == "paused" && tc.exact {
+				result, header := cacheReclaimCompletion(Result{ExecutionCause: &fault.diagnostic})
+				attachCacheReclaimCompletion(&result, string(header))
+				if detail := result.ExecutionCause.Staging.String(); !strings.Contains(detail, entry+"="+tc.reason) || !strings.Contains(detail, "[jobs="+j.ID+"]") {
+					t.Fatalf("completion omitted the blocker: %s", detail)
+				}
+				paths, releases, err := w.acquireModelSnapshots(t.Context(), j)
+				if err != nil {
+					t.Fatalf("resume exact manifest with Hub unavailable: %v", err)
+				}
+				defer releases[0]()
+				if err := verifyFile(t.Context(), filepath.Join(paths["MYCE_MODEL_WEIGHTS"], weights), ref); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := hubCalls.Load(); got != 2 {
+				t.Fatalf("eviction or cached resume asked the Hub: %d calls", got)
+			}
 		})
-	}
-}
-
-func TestModelCacheAdmissionExplainsProtectedSnapshots(t *testing.T) {
-	w, q, input := modelReclaimFixture(t)
-	reader, pinned, noRecovery, linked, incoming := input("reader"), input("pinned"), input("unknown"), input("linked"), input("incoming")
-	filtered, otherRepo := input("filtered"), input("other-repo")
-	t.Cleanup(stageModelForReclaim(t, w, reader))
-	stageModelForReclaim(t, w, pinned)()
-	stageModelForReclaim(t, w, noRecovery)()
-	stageModelForReclaim(t, w, linked)()
-	stageModelForReclaim(t, w, filtered)()
-	stageModelForReclaim(t, w, otherRepo)()
-	cache := w.modelSnapshots.cache.Root
-	owner := workerStore{dir: t.TempDir()}
-	unpin, err := owner.pinSharedInput(cache, pinned.key())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(unpin)
-	ready := filepath.Join(cache, noRecovery.key(), "ready.json")
-	if err := os.Chmod(ready, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(ready, []byte(`{"files":{}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(filepath.Dir(ready), "recovery.json")); err != nil {
-		t.Fatal(err)
-	}
-	q.mu.Lock()
-	q.s.Jobs["legacy-pause"] = &Job{ID: "legacy-pause", State: "paused", Attempt: 1, ReleaseConfirmed: true,
-		Spec: Spec{Resumable: true, ModelSnapshots: map[string]ModelSnapshot{"weights": *linked.model}}}
-	for _, fixture := range []struct {
-		input SharedInput
-		model ModelSnapshot
-	}{
-		{filtered, ModelSnapshot{Repo: filtered.model.Repo, Revision: filtered.model.Revision}},
-		{otherRepo, ModelSnapshot{Repo: "fixture/alternative", Revision: otherRepo.model.Revision, Files: otherRepo.model.Files}},
-	} {
-		key := fixture.input.key()
-		q.s.Jobs[key] = &Job{ID: key, State: "paused", Attempt: 1, ReleaseConfirmed: true,
-			Spec:                   Spec{Resumable: true, ModelSnapshots: map[string]ModelSnapshot{"weights": fixture.model}},
-			ResolvedModelSnapshots: map[string]string{"weights": key}}
-	}
-	q.mu.Unlock()
-	tightenModelCache(t, w, incoming)
-
-	_, _, err = w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
-	var fault *runtimeError
-	if !errors.As(err, &fault) || fault.diagnostic.Staging == nil || fault.diagnostic.Staging.Capacity != "model_snapshot_cache" {
-		t.Fatalf("expected cache admission refusal, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "reclaim_reclaimed_bytes=0") {
-		t.Errorf("missing reclaim accounting in %v", err)
-	}
-	for _, check := range []struct {
-		input  SharedInput
-		reason string
-	}{
-		{reader, "local_use"}, {pinned, "durable_pin"}, {noRecovery, "recovery_unverified"}, {linked, "queue_reference"},
-		{filtered, "queue_reference"}, {otherRepo, "queue_reference"},
-	} {
-		if !strings.Contains(fault.diagnostic.Staging.String(), check.input.key()+"="+check.reason) {
-			t.Errorf("missing %s for %s in %v", check.reason, check.input.key(), err)
-		}
-		if _, err := os.Stat(filepath.Join(cache, check.input.key())); err != nil {
-			t.Errorf("protected snapshot %s was removed: %v", check.input.key(), err)
-		}
-	}
-}
-
-func TestCacheAdmissionKeepsEntryBackedOnlyByQueue(t *testing.T) {
-	w, q, input := modelReclaimFixture(t)
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
-		t.Fatal(err)
-	}
-	_, ref := retentionUpload(t, w.Client, strings.Repeat("weights", 8192))
-	stored := SharedInput{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
-	s := spec("experiment")
-	s.SharedInputs = map[string]SharedInput{"weights": stored}
-	j := submit(t, q, s)
-	if err := q.Cancel(j.ID); err != nil {
-		t.Fatal(err)
-	}
-	// An old completed entry has only queue file-store provenance. The
-	// cancelled job still retains the queue blob at the time of admission.
-	stageModelForReclaim(t, w, stored)()
-	incoming := input("incoming")
-	tightenModelCache(t, w, incoming)
-	_, release, err := w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
-	if release != nil {
-		release()
-	}
-	if err == nil || !strings.Contains(err.Error(), stored.key()+"="+reclaimRecovery) {
-		t.Fatalf("expected queue-backed entry to block admission, got %v", err)
-	}
-	path := filepath.Join(w.modelSnapshots.cache.Root, stored.key(), "data")
-	if err := verifyFile(t.Context(), path, ref); err != nil {
-		t.Fatalf("queue-backed entry was lost: %v", err)
 	}
 }
 

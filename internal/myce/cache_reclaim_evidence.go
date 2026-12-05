@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -14,7 +15,6 @@ const (
 	reclaimLocalUse    = "local_use"
 	reclaimLocalBuild  = "local_build"
 	reclaimPin         = "durable_pin"
-	reclaimRecovery    = "recovery_unverified"
 	reclaimReferenced  = "queue_reference"
 	reclaimQueueError  = "queue_reference_unavailable"
 	reclaimChanged     = "entry_changed"
@@ -28,9 +28,15 @@ type cacheReclaimBlock string
 func (b cacheReclaimBlock) Error() string { return string(b) }
 
 var cacheReclaimReasons = []string{
-	reclaimLocalUse, reclaimLocalBuild, reclaimPin, reclaimRecovery, reclaimReferenced,
+	reclaimLocalUse, reclaimLocalBuild, reclaimPin, reclaimReferenced,
 	reclaimQueueError, reclaimChanged, reclaimError,
 }
+
+type cacheReclaimJobs []string
+
+func (jobs cacheReclaimJobs) Error() string { return strings.Join(jobs, ",") }
+
+var cacheReclaimJobID = regexp.MustCompile(`^(?:[0-9a-f]{32}|sim-[0-9]{12})$`)
 
 type CacheReclaimCount struct {
 	Entries uint64 `json:"entries"`
@@ -38,10 +44,11 @@ type CacheReclaimCount struct {
 }
 
 type CacheReclaimEntry struct {
-	Key    string `json:"key"`
-	Reason string `json:"reason"`
-	Bytes  uint64 `json:"bytes"`
-	Error  string `json:"error,omitempty"`
+	Key    string   `json:"key"`
+	Reason string   `json:"reason"`
+	Bytes  uint64   `json:"bytes"`
+	Error  string   `json:"error,omitempty"`
+	JobIDs []string `json:"job_ids,omitempty"`
 }
 
 // CacheReclaimEvidence totals the allocated bytes considered by this admission
@@ -73,7 +80,9 @@ func (e *CacheReclaimEvidence) record(path string, bytes uint64, removed bool, e
 	count.Entries++
 	count.Bytes = addDiskBytes(count.Bytes, bytes)
 	e.Skipped[reason] = count
-	e.Entries = append(e.Entries, CacheReclaimEntry{Key: filepath.Base(path), Reason: reason, Bytes: bytes, Error: code})
+	var jobs cacheReclaimJobs
+	errors.As(err, &jobs)
+	e.Entries = append(e.Entries, CacheReclaimEntry{Key: filepath.Base(path), Reason: reason, Bytes: bytes, Error: code, JobIDs: jobs})
 }
 
 func (e *CacheReclaimEvidence) String() string {
@@ -87,6 +96,9 @@ func (e *CacheReclaimEvidence) String() string {
 	}
 	for _, entry := range e.Entries {
 		fmt.Fprintf(&text, " %s=%s(%d_bytes)", entry.Key, entry.Reason, entry.Bytes)
+		if len(entry.JobIDs) != 0 {
+			fmt.Fprintf(&text, "[jobs=%s]", strings.Join(entry.JobIDs, ","))
+		}
 		if entry.Error != "" {
 			fmt.Fprintf(&text, "[%s]", entry.Error)
 		}
@@ -119,6 +131,15 @@ func safeCacheReclaim(e *CacheReclaimEvidence) *CacheReclaimEvidence {
 		}
 		if !slices.Contains(stagingErrors, entry.Error) {
 			entry.Error = ""
+		}
+		jobs := entry.JobIDs
+		entry.JobIDs = nil
+		for _, job := range jobs {
+			if cacheReclaimJobID.MatchString(job) {
+				// Keep a named blocker per sampled entry within the header budget.
+				entry.JobIDs = []string{job}
+				break
+			}
 		}
 		out.Entries = append(out.Entries, entry)
 	}

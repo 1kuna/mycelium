@@ -419,8 +419,7 @@ func missingLocally(err error) bool {
 }
 
 // acquireHeldSnapshot reuses an entry this worker recorded for the same
-// declaration. Its saved recovery source keeps eviction able to re-obtain it;
-// if the entry was evicted meanwhile, the caller resolves it again.
+// declaration, or the exact manifest recorded by an earlier attempt.
 func (w Worker) acquireHeldSnapshot(ctx context.Context, j Job, id string, m ModelSnapshot, expected string) (string, func(), bool, error) {
 	key := expected
 	if key == "" {

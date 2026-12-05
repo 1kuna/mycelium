@@ -805,11 +805,11 @@ above the disk floor and preserves bundles and unrecognized files. Caches on
 remote workers and shared-queue members are left in place. Check the worker's
 disk inventory for the free-space change and confirm a fresh check-in.
 
-Model snapshot admission can reclaim an idle entry with verified Hub or NAS
-recovery to cover a space shortfall. For a NAS snapshot, the current declaration
-must resolve to the same manifest and its files must verify. Queue file-store
-copies can expire and provide no recovery proof for eviction. Active use and
-attempt pins keep their entries.
+Model snapshot admission and worker cache trim reclaim entries without job
+references. Running, queued and paused jobs (including released resumable
+jobs) keep their snapshots, as do local readers, builders and attempt pins.
+When a snapshot blocks admission, the refusal records its key and referencing
+job IDs.
 
 ### Shared interactive hosts
 
