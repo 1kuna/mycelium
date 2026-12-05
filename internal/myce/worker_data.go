@@ -394,7 +394,9 @@ func (w Worker) finishEphemeralAttempt(ctx context.Context, s *workerStore, conn
 		if r.Success && !r.Interrupted {
 			value := j
 			value.Spec.Run.Workdir = attemptStorageRoot(j, s.dir)
-			r, err = w.finishFileResultContext(ctx, value, r, s.dir)
+			var outcome fileTransferOutcome
+			r, err = w.finishFileResultContext(ctx, value, r, s.dir, &outcome)
+			s.recordFilePublication(outcome, "file publication pending; local results retained")
 			if err != nil && !stale(err) {
 				return false, err
 			}
