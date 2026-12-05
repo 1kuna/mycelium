@@ -21,7 +21,7 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	}
 	f, authority := a.flags("host " + action)
 	request := myce.HostMaintenanceRequest{Action: action}
-	var wait, dryRun, shared, lastResort, measured bool
+	var wait, history, dryRun, shared, lastResort, measured bool
 	var expectedReturn, role string
 	var reserve, budget float64
 	var cores int
@@ -30,7 +30,9 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	case "drain", "disable", "status":
 		f.BoolVar(&wait, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
-		if action != "status" {
+		if action == "status" {
+			f.BoolVar(&history, "history", false, "include retained history and telemetry")
+		} else {
 			f.StringVar(&request.Reason, "reason", "", "maintenance reason shown to affected jobs")
 			f.StringVar(&expectedReturn, "expected-return", "", "recorded return time (RFC3339)")
 		}
@@ -126,7 +128,12 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	if !wait {
 		timeout = 0
 	}
-	status, err := c.ObserveHostMaintenance(ctx, host, input, timeout)
+	var status *myce.HostMaintenanceStatus
+	if history {
+		status, err = c.ObserveHostHistory(ctx, host, timeout)
+	} else {
+		status, err = c.ObserveHostMaintenance(ctx, host, input, timeout)
+	}
 	if status == nil {
 		return err
 	}

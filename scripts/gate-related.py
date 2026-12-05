@@ -62,6 +62,7 @@ SUPPLEMENTAL_CONSUMERS = {
 
 # Each production incident's fix selects the test that reproduces it.
 INCIDENT_TESTS = {
+    'host_maintenance_test.go': ('host_maintenance.go', 'client_host_maintenance.go', 'internal/cli/host.go'),  # #2503
     'disk_demand_floor_test.go': ('cache_references.go', 'disk_headroom.go', 'disk_sweep.go', 'fan_out.go',
                                   'machine_placement.go', 'placement_adapter.go', 'variant_status.go',
                                   'worker_disk_budget.go'),  # #2655
