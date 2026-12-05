@@ -268,6 +268,14 @@ steps:
 ```
 
 Each entry gets one `myce run --out`; the workflow fails if any entry fails.
+The `cancel` step requires Python 3 and prints a directory name under
+`$HOME/.local/state/myce-ci/cancellations` on the runner. From the runner
+account, open `<entry>.json` in that directory for the cancellation command's
+sanitized arguments, exit status, stdout, stderr and elapsed seconds. This
+directory survives Actions job cleanup. Keep the receipts private and remove
+the directory when diagnosis is complete. Receipt storage errors are reported
+separately from the cancellation outcome.
+
 Source modes: **`source-only`** sends committed HEAD without `.git`;
 **`full-history`** needs `fetch-depth: 0` and an entry command of
 `[bash, .myce-ci.sh, restore, bash, scripts/ci.sh]`, which restores the commit
