@@ -22,6 +22,9 @@ type pool struct {
 // listed whether the sample names it, sampled whether it has a footprint.
 // Only the current worker session's sample describes an attempt.
 func (pl pool) use(r *room, h *holder) (footprint, expected float64, listed, sampled, on bool) {
+	if h.prep != nil {
+		return 0, 0, false, false, false
+	}
 	u, ok := pl.Usage[AttemptKey{h.job.ID, h.attempt}]
 	ok = ok && h.session == r.m.Session
 	footprint, expected = h.footprint, h.expected
@@ -29,7 +32,10 @@ func (pl pool) use(r *room, h *holder) (footprint, expected float64, listed, sam
 		if _, held := h.cards[pl.card.ID]; !held {
 			return 0, 0, false, false, false
 		}
-		footprint, expected = u.Footprint, h.execution.Card
+		footprint = u.Footprint
+		if h.execution != nil {
+			expected = h.execution.Card
+		}
 	}
 	// A worker may report zero for an unsized card. Its admission charge
 	// reserves room but provides no evidence for a forecast stop.
@@ -73,7 +79,7 @@ func (p *pass) memoryStops(plan *Plan) {
 	for _, r := range p.rooms {
 		// A departed or silent worker's sample stops nothing
 		// (stopShortMemoryPool requires a fresh, current worker).
-		if r.m.Gone || r.m.Silent || slices.ContainsFunc(r.holders, func(h *holder) bool { return h.stopping }) {
+		if r.m.Gone || r.m.Silent || slices.ContainsFunc(r.holders, func(h *holder) bool { return h.prep == nil && h.stopping }) {
 			continue
 		}
 		pools := []pool{{"ram", &r.m.RAM, nil}}

@@ -17,18 +17,17 @@ const window = 20
 // admission reading less every holder's unspent growth, the allowance arm,
 // when an allowance is in force, the allowance less every holder's charge.
 type room struct {
-	m         *Machine
-	ram       float64 // The live arm.
-	known     bool    // The admission reading exists, and is fresh on a measured route.
-	cores     int     // Free cores; ignored when the machine reports none.
-	slots     int     // Free slots; ignored when the machine has no limit.
-	disk      float64 // Free above the floor on the guarding volume.
-	hasDisk   bool
-	cards     []*cardRoom
-	holders   []*holder
-	preparing map[string]bool // The worker's one build turn, by environment.
-	setup     string          // The card a device setup holds: no other accelerator work starts beside it.
-	fences    []fence
+	m            *Machine
+	ram          float64 // The live arm.
+	known        bool    // The admission reading exists, and is fresh on a measured route.
+	cores        int     // Free cores; ignored when the machine reports none.
+	slots        int     // Free slots; ignored when the machine has no limit.
+	disk         float64 // Free above the floor on the guarding volume.
+	hasDisk      bool
+	cards        []*cardRoom
+	holders      []*holder
+	batchOffered bool // A new payload offer made in this pass.
+	fences       []fence
 }
 
 type cardRoom struct {
@@ -45,6 +44,7 @@ type cardRoom struct {
 type holder struct {
 	job       *Job
 	execution *Attempt
+	prep      *Preparation
 	tier      int
 	attempt   int
 	session   string
@@ -69,6 +69,13 @@ type holder struct {
 	pass      bool
 }
 
+func (h *holder) preparationLaunch() string {
+	if h.prep != nil {
+		return h.prep.Launch
+	}
+	return ""
+}
+
 // admits is the pool's admission reading: the sample on a measured route,
 // where a stale sample admits nothing, and the host's own reading elsewhere.
 func (pl *Pool) admits() (float64, bool) {
@@ -82,7 +89,7 @@ func (pl *Pool) admits() (float64, bool) {
 }
 
 func newRoom(m *Machine) *room {
-	r := &room{m: m, preparing: make(map[string]bool), cores: m.Cores - m.OccupiedCores, slots: m.Slots - m.OccupiedSlots}
+	r := &room{m: m, cores: m.Cores - m.OccupiedCores, slots: m.Slots - m.OccupiedSlots}
 	r.ram, r.known = m.RAM.admits()
 	for i := range m.Cards {
 		c := &cardRoom{Card: &m.Cards[i]}
@@ -97,26 +104,22 @@ func newRoom(m *Machine) *room {
 	if len(m.Disks) > 0 {
 		r.disk, r.hasDisk = m.Disks[0].Free-m.Disks[0].Floor, true
 	}
-	for _, p := range m.Preparing {
-		r.cores -= max(1, p.Cores)
-		r.preparing[p.Environment] = true
-		if p.Device != "" {
-			r.reserveSetup(p.Device)
-		}
-	}
 	return r
 }
 
-// reserveSetup gives a device setup its card, whole, and the worker's
-// accelerator lane until it reports prepared.
-func (r *room) reserveSetup(id string) {
-	r.setup = id
-	for _, c := range r.cards {
-		if c.ID == id {
-			c.holders++
-			c.exclusive = true
+func (r *room) holdPreparation(j *Job, prep *Preparation, tier int, planned bool) {
+	h := &holder{job: j, prep: prep, tier: tier, cores: max(1, prep.Cores), session: r.m.Session,
+		start: prep.Started, started: prep.Started, whole: prep.Whole, stopAt: prep.StopDeadline,
+		stopFor: prep.StopFor, stopping: prep.Stopping, overdue: prep.StopOverdue, pass: planned}
+	if prep.Device != "" {
+		h.cards, h.exclusive = map[string]float64{prep.Device: 0}, true
+		for _, c := range r.cards {
+			if c.ID == prep.Device {
+				c.join(0, tier, true)
+			}
 		}
 	}
+	r.debit(h)
 }
 
 // cold reports work with no measured size on this platform: no clean run and
@@ -204,7 +207,9 @@ func holdsCardsWhole(j *Job, platform string, cards int, measured bool) bool {
 
 func (r *room) debit(h *holder) {
 	r.cores -= h.cores
-	r.slots--
+	if h.prep == nil {
+		r.slots--
+	}
 	r.holders = append(r.holders, h)
 }
 
@@ -258,7 +263,7 @@ func (r *room) devices(keep string) bool {
 // save snapshots the room's counters; the returned function restores them.
 // Tentative reservations (a move's destination) use it to roll back.
 func (r *room) save() func() {
-	ram, cores, slots, disk, n := r.ram, r.cores, r.slots, r.disk, len(r.holders)
+	ram, cores, slots, disk, n, offered := r.ram, r.cores, r.slots, r.disk, len(r.holders), r.batchOffered
 	type card struct {
 		slack     float64
 		holders   int
@@ -270,7 +275,7 @@ func (r *room) save() func() {
 		cards[i] = card{c.slack, c.holders, len(c.tiers), c.exclusive}
 	}
 	return func() {
-		r.ram, r.cores, r.slots, r.disk, r.holders = ram, cores, slots, disk, r.holders[:n]
+		r.ram, r.cores, r.slots, r.disk, r.holders, r.batchOffered = ram, cores, slots, disk, r.holders[:n], offered
 		for i, c := range r.cards {
 			c.slack, c.holders, c.tiers, c.exclusive = cards[i].slack, cards[i].holders, c.tiers[:cards[i].tiers], cards[i].exclusive
 		}
