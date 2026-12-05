@@ -97,6 +97,8 @@ INCIDENT_TESTS = {
     'host_hygiene_test.go': (
         'adaptive_probe.go', 'health_remaining.go', 'host_hygiene.go', 'host_hygiene_mount.go',
         'host_hygiene_queue.go', 'storage_fault.go'),  # #2695
+    'planner_swap_review_test.go': ('placement_adapter.go', 'environments.go', 'internal/placement/place.go',
+                                    'internal/placement/fences.go'),  # #2723, #2724, #2726, #2727
 }
 # Real workers move, refuse, restart and end attempts in these scenarios
 # (plan item 7b); the worker's launch and stop sources select them.
