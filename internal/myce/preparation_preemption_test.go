@@ -3,6 +3,7 @@ package myce
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -126,5 +127,33 @@ func TestProductionPreparationYieldsLowerTier(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestProductionRevokesUnstartedPreparation(t *testing.T) {
+	q, _ := fixture(t)
+	m := sharedUnifiedMachine()
+	m.EnvironmentBuilder = true
+	m.CapabilityProfile.LogicalCPUs = 1
+	r := binaryRecipe(t, "cpu")
+	if err := q.ConfigureEnvironments(EnvironmentCatalog{Environments: map[string]map[string]EnvironmentRecipe{"cold": {"cpu": r}}}); err != nil {
+		t.Fatal(err)
+	}
+	experiment := cpuSpec(1, 1)
+	experiment.Environment.Name = "cold"
+	waiting := submit(t, q, experiment)
+	before := machineCheck(t, q, m)
+	if len(before.EnvironmentPlan) != 1 || before.EnvironmentPlan[0].Launch.Demand != waiting.ID {
+		t.Fatalf("expected an unstarted preparation: %+v", before.EnvironmentPlan)
+	}
+	offer := *before.EnvironmentPlan[0].Launch
+	production := cpuSpec(1, 1)
+	production.Priority, production.Class = "production", "production"
+	demand := submit(t, q, production)
+	if got := assignedJob(machineCheck(t, q, m)); got == nil || got.ID != demand.ID {
+		t.Fatalf("production did not take the worker's turn: %+v", got)
+	}
+	if err := q.AuthorizeLaunch(offer); !errors.Is(err, ErrStale) {
+		t.Fatalf("cached lower-tier preparation still authorizes: %v", err)
 	}
 }

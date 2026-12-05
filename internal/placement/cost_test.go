@@ -9,7 +9,6 @@ import (
 
 // BenchmarkPlace500 is one plan on the cost fixture (scenario.CostScript):
 // twelve hosts and 500 live jobs, as the harness holds them after the replay.
-// The old scheduler's placement scan on the same fixture is the comparison.
 func BenchmarkPlace500(b *testing.B) {
 	var h *harness
 	var snap placement.Snapshot

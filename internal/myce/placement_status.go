@@ -206,7 +206,9 @@ func (q *Queue) recordPlacementDecision(j *Job, m *Machine, relaxed []string) {
 	if len(relaxed) > 0 {
 		note := "used available capacity outside placement preferences: " + strings.Join(relaxed, ", ")
 		reason = note + "; " + reason
-		j.Timing.PlacementReason = reason
+		if j.Timing != nil {
+			j.Timing.PlacementReason = reason
+		}
 	}
 	devices := slices.Clone(j.AllocatedDevices)
 	if len(devices) == 0 && m.GPU != "cpu" && m.Device != "" {

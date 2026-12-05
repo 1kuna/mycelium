@@ -36,6 +36,7 @@ type Worker struct {
 	storageHealth        *hostHealthMonitor
 	diskSweep            *workerDiskSweep
 	HostHealthSource     func(context.Context) (HostHealthReading, error)
+	deviceGroupProbe     func() []string // Fixture seam for the worker's OS group comparison.
 	diskBudgetWire       *workerDiskBudgetWire
 	ownerFreezeWire      *atomic.Bool
 	toolReport           *workerToolReport // Serial check-in negotiation, shared by value copies.
@@ -87,6 +88,7 @@ type Worker struct {
 	nativeGPUDeviceProbe func(Worker, map[string]string) ([]string, error)
 
 	DailyUse       bool
+	Personal       bool // Owner presence doesn't freeze or move work (MY-72).
 	Laptop         bool
 	Desktop        bool
 	OwnerSignals   OwnerSignalSource
@@ -104,6 +106,7 @@ type Worker struct {
 	// else the public hub.
 	ModelHubURL             string
 	fileCheckpoints         bool
+	publicationRelease      bool
 	ExtensionRoot           string
 	JobFileRoot             string
 	extensionFingerprint    string
@@ -1812,7 +1815,7 @@ func (w Worker) Run(stop context.Context) error {
 		}
 	}
 
-	w.availability = newAvailabilityMonitor(w.Clock, w.DailyUse, w.Laptop, w.Desktop)
+	w.availability = newAvailabilityMonitor(w.Clock, w.DailyUse, w.Personal, w.Laptop, w.Desktop)
 	if w.OwnerSignals == nil {
 		w.OwnerSignals = workerOwnerSignals
 	}

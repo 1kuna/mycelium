@@ -103,11 +103,8 @@ func TestUpgradeCompatProcess(t *testing.T) {
 		claimFile := FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
 		claimReceipt := filepath.Join(root, "input-claim.id")
 		if mode == "queue-rollback-claim" {
-			claim, err := q.claimFileInput(ctx, claimSpec, claimFile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(claimReceipt, []byte(claim.ID), 0600); err != nil {
+			claim := upgradeInputClaim(t, ctx, q, claimSpec, claimFile)
+			if err := os.WriteFile(claimReceipt, []byte(claim), 0600); err != nil {
 				t.Fatal(err)
 			}
 			return
@@ -179,9 +176,7 @@ func TestUpgradeCompatProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		if mode == "queue-rollback-previous" {
-			if _, err := q.claimFileInput(ctx, claimSpec, previousFile); err != nil {
-				t.Fatal(err)
-			}
+			upgradeInputClaim(t, ctx, q, claimSpec, previousFile)
 			want := ""
 			if _, known := reflect.TypeFor[Spec]().FieldByName("MemoryLimitGB"); known {
 				want = "2.5"
@@ -213,6 +208,23 @@ func TestUpgradeCompatProcess(t *testing.T) {
 	default:
 		t.Fatal("unknown fixture mode")
 	}
+}
+
+// upgradeInputClaim asks for an input claim the way a client does. The
+// previous release stores one; the candidate keeps files by reference and
+// stores none, so only previous-release phases create claim rows.
+func upgradeInputClaim(t *testing.T, ctx context.Context, q *Queue, s Spec, file FileRef) string {
+	t.Helper()
+	server := httptest.NewServer(API{q, "upgrade-fixture"}.Handler())
+	defer server.Close()
+	var claim struct {
+		ID string `json:"id"`
+	}
+	client := Client{URL: server.URL, Token: "upgrade-fixture"}
+	if err := client.Call(ctx, "POST", "/api/files/input-claims", map[string]any{"project": s.Project, "class": s.Class, "file": file}, &claim); err != nil || claim.ID == "" {
+		t.Fatal("input claim", claim.ID, err)
+	}
+	return claim.ID
 }
 
 type upgradeClock struct{}

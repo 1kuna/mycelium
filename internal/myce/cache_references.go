@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
+	"time"
 )
 
 type cacheReferenceRequest struct {
@@ -31,7 +33,7 @@ func (a API) registerCacheReferences(mux *requestMux) {
 		}
 		demands := a.Queue.workerDiskDemand(r.Context(), request)
 		if volume := r.URL.Query().Get("compiler_volume"); volume != "" {
-			pressure := a.Queue.localFileStorePressure(r.Context(), request.Machine, request.Session, volume)
+			pressure := a.Queue.localFileStorePressure(request.Machine, request.Session, volume)
 			if pressure.ShortfallBytes > 0 {
 				demands = append(demands, workerDiskDemand{FileStore: &pressure})
 			}
@@ -60,6 +62,92 @@ func (a API) registerCacheReferences(mux *requestMux) {
 	})
 }
 
+type workerFileStorePressure struct {
+	TargetFreeBytes uint64 `json:"target_free_bytes"`
+	ShortfallBytes  uint64 `json:"shortfall_bytes"`
+	BlockedWrite    bool   `json:"blocked_write,omitempty"`
+}
+
+// A refused write asks a worker on the store's volume for room this long; a
+// compiler pin held up relief for about 14 minutes in #1921.
+const blockedFileStoreWriteWindow = 15 * time.Minute
+
+// localFileStorePressure asks the registered worker that shares the queue
+// store's volume to free cache for a write the disk floor recently refused.
+func (q *Queue) localFileStorePressure(machine, session, volume string) workerFileStorePressure {
+	index := q.publishedReads.Load()
+	base, err := index.diskDemandBase()
+	if err != nil {
+		return workerFileStorePressure{}
+	}
+	store, host := index.capture.source.files, index.capture.source.diskHost
+	m := base.Machines[machine]
+	if store == nil || m == nil || m.Gone || session == "" || m.Session != session || host == "" || hostID(m) != host {
+		return workerFileStorePressure{}
+	}
+	blocked := store.blocked.Load()
+	if blocked == nil || q.clock.Now().Sub(blocked.at) > blockedFileStoreWriteWindow {
+		return workerFileStorePressure{}
+	}
+	status := store.capacity()
+	disk, err := store.diskProbe(store.root)
+	if status.Error != "" || err != nil || volume != diskVolumeID(host, disk.Volume) {
+		return workerFileStorePressure{}
+	}
+	target := addDiskBytes(addDiskBytes(status.FloorBytes, status.OpenUploadBytes), blocked.need)
+	if target > disk.TotalBytes || target <= disk.FreeBytes {
+		return workerFileStorePressure{}
+	}
+	return workerFileStorePressure{TargetFreeBytes: target, ShortfallBytes: target - disk.FreeBytes, BlockedWrite: true}
+}
+
+func (p *publishedReadIndex) diskDemandBase() (*state, error) {
+	if p == nil {
+		return nil, errors.New("queue read state unavailable")
+	}
+	record := readGet(p.root, "state")
+	if record == nil {
+		return nil, errors.New("queue read state unavailable")
+	}
+	value, err := record.decode("state")
+	if err != nil {
+		return nil, err
+	}
+	return value.(*state), nil
+}
+
+// Load the committed jobs off-lock, with the learned storage records
+// worker-local placement needs.
+func (p *publishedReadIndex) diskDemandQueue(ctx context.Context, base *state, clock Clock) (*Queue, error) {
+	s := *base
+	s.Jobs = map[string]*Job{}
+	s.StorageObservations = map[string]StorageObservation{}
+	var err error
+	readWalk(p.root, true, func(key string, record *readRecord) {
+		id, ok := strings.CutPrefix(key, "jobs/")
+		if !ok || err != nil {
+			return
+		}
+		var value any
+		if value, err = record.decode(key); err == nil {
+			s.Jobs[id] = value.(*Job)
+		}
+	})
+	readWalkPrefix(p.root, "storage_observations/", func(key string, record *readRecord) {
+		if err != nil {
+			return
+		}
+		var value any
+		if value, err = record.decode(key); err == nil {
+			s.StorageObservations[strings.TrimPrefix(key, "storage_observations/")] = *value.(*StorageObservation)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Queue{clock: clock, s: s}, ctx.Err()
+}
+
 // Read only the existing queue manifests/capacity hints. This does not grant
 // placement, release unique data or inspect worker files under the mutex.
 func (q *Queue) workerDiskDemand(ctx context.Context, request workerDiskDemandRequest) []workerDiskDemand {
@@ -72,7 +160,7 @@ func (q *Queue) workerDiskDemand(ctx context.Context, request workerDiskDemandRe
 	if m == nil || m.Gone || request.Session == "" || m.Session != request.Session || len(m.DiskVolumes) == 0 {
 		return nil
 	}
-	source, err := index.diskDemandQueue(ctx, base, q.clock, true)
+	source, err := index.diskDemandQueue(ctx, base, q.clock)
 	if err != nil {
 		return nil
 	}
@@ -85,24 +173,44 @@ func (q *Queue) workerDiskDemand(ctx context.Context, request workerDiskDemandRe
 }
 
 func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
-	var out []workerDiskDemand
-	for _, volume := range m.DiskVolumes {
-		floor := volume.placementFloor()
-		if volume.TotalBytes <= floor {
+	// Placement attaches claims to the legacy view in place. Keep them on
+	// this projection when the demand reader uses a persisted machine.
+	machine := *m
+	targets := q.placementTargets(&machine)
+	if m.Replacement == nil && m.Devices == nil && m.GPU != "cpu" {
+		targets = append(targets, startView(&machine, nil, true))
+	}
+	smallest := make([]uint64, len(m.DiskVolumes))
+	for _, j := range q.s.Jobs {
+		if j.State != "queued" || !q.jobAllowsMachine(j, m.ID) {
 			continue
 		}
-		var smallest uint64
-		for _, j := range q.s.Jobs {
-			if j.State != "queued" || !q.jobAllowsMachine(j, m.ID) || !jobTargetMatches(j, m) || !deviceAllowed(j, m) {
-				continue
+		for _, target := range targets {
+			var candidates []*Job
+			if j.Spec.childFanOut() {
+				candidates = q.fanOutShapes(j, target, true)
+			} else {
+				candidates = extensionJobs(j, target, false)
 			}
-			need, relevant := q.diskVolumeNeed(j, volume, m)
-			if relevant && need > 0 && need <= volume.TotalBytes-floor && (volume.FreeBytes < floor || need > volume.FreeBytes-floor) && (smallest == 0 || need < smallest) {
-				smallest = need
+			for _, candidate := range candidates {
+				if candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") || !memorySizingTargetFits(candidate, target) {
+					continue
+				}
+				for i, volume := range target.DiskVolumes {
+					need, relevant := q.diskVolumeNeed(candidate, volume, target)
+					required := addDiskBytes(volume.placementFloor(), need)
+					if relevant && need > 0 && required <= volume.TotalBytes &&
+						required > volume.FreeBytes && (smallest[i] == 0 || need < smallest[i]) {
+						smallest[i] = need
+					}
+				}
 			}
 		}
-		if smallest > 0 {
-			out = append(out, workerDiskDemand{Roots: volume.Roots, Bytes: smallest})
+	}
+	var out []workerDiskDemand
+	for i, need := range smallest {
+		if need > 0 {
+			out = append(out, workerDiskDemand{Roots: m.DiskVolumes[i].Roots, Bytes: need})
 		}
 	}
 	return out
@@ -170,7 +278,7 @@ func (q *Queue) workerFileCacheReferenced(ctx context.Context, hash string) (boo
 		clock: observationClock{q.clock.Now()}, fileRetention: capture.source.fileRetention,
 	}
 	var referenced bool
-	view.visitFileReferences(false, nil, func(ref FileRef, flags fileReferenceFlags, _ FileKeepingReference) {
+	view.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, _ FileKeepingReference) {
 		referenced = referenced || ref.SHA256 == hash && flags&fileKept != 0
 	})
 	if referenced {

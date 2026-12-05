@@ -55,7 +55,7 @@ func normalizeResources(s *Spec) error {
 			// An authored legacy core count without a platform denotes CPU
 			// work. Keep validation of conflicting GPU fields on that path.
 			n.Platform = Platform{Required: []string{"cpu"}}
-		case n.GPU != nil || n.Model != "" || n.MinDeviceMemoryGB > 0:
+		case n.GPU != nil || n.MinDeviceMemoryGB > 0:
 			n.Platform = Platform{Any: true}
 		case n.MinCPUCores > 0 || n.MemoryGB == 0:
 			// An authored memory_gb alone can mean RAM or VRAM. Preserve the
@@ -69,9 +69,6 @@ func normalizeResources(s *Spec) error {
 		}
 		if n.GPU != nil {
 			return reject("gpu_selector_invalid", errors.New("CPU work cannot select a GPU"))
-		}
-		if n.Model != "" {
-			return reject("job_capacity_invalid", errors.New("CPU commands cannot request a GPU model"))
 		}
 		if !validMemoryValue(n.MemoryGB) {
 			return reject("job_memory_invalid", errors.New("CPU memory_gb must be finite and nonnegative"))
@@ -203,66 +200,6 @@ func (m *Machine) configuredCPUAllowance() int {
 	return max(m.EffectiveCPUCores, m.cpuCapacityBeforeControl)
 }
 
-type batchCPUKey struct {
-	host string
-	tier int
-}
-
-// A necessary condition only: imagine every model/build, stopping attempt,
-// resumable/preemptible job and lower-tier job could release immediately. Even
-// that deliberately generous projection cannot reclaim a running, non-yielding
-// same/higher-tier command. If its residual cores cannot fit the demand, memory
-// sizing and the complete release planner cannot produce an eligible candidate.
-// No release or placement is authorized here; all successful cases still use
-// the existing planner. Unknown ledgers and capacity-refusal projections fall
-// through to that planner without this shortcut.
-func (q *Queue) batchCPUCeilingFits(j *Job, m *Machine, scans ...*placementScan) bool {
-	if !m.cpuLedger || len(j.LaunchCapacityWait) > 0 {
-		return true
-	}
-	key := batchCPUKey{hostID(m), q.priorityMatch(j.Spec).Index}
-	var cache map[batchCPUKey]int
-	if len(scans) > 0 {
-		if scans[0].unreleasableCPU == nil {
-			scans[0].unreleasableCPU = map[batchCPUKey]int{}
-		}
-		cache = scans[0].unreleasableCPU
-	}
-	blocked, found := cache[key]
-	if !found {
-		for _, r := range q.liveJobs() {
-			if r.State != "running" || r.ReleaseConfirmed || r.Spec.Resumable || r.Spec.Preemptible || cancelled(r) || priorityStop(r) != nil || q.comparePriority(r.Spec, j.Spec) > 0 {
-				continue
-			}
-			if owner := q.s.Machines[r.Machine]; owner != nil && hostID(owner) == key.host {
-				blocked += jobCPUCharge(r, m)
-			}
-		}
-		if cache != nil {
-			cache[key] = blocked
-		}
-	}
-	room := m.EffectiveCPUCores - blocked
-	if room <= 0 {
-		return false
-	}
-	if jobCPUCharge(j, m) <= room {
-		return true
-	}
-	// The declared count can rule out a target only after checking whether
-	// comparable CPU evidence lets it fit. Keep the cheap pass for jobs
-	// already within the ceiling and the normal sizing checks after it.
-	charge := q.cpuDemandFor(j, m)
-	if charge == nil {
-		return false
-	}
-	candidate := *j
-	candidate.CPUDemand = charge
-	return jobCPUCharge(&candidate, m) <= room
-}
-
-// Planning may credit only the exact releases chosen by the existing planner.
-// The live ledger stays charged until acknowledgement, including release debt.
 func (q *Queue) cpuAfterReleases(m *Machine, jobs []*Job, preparationCores int) Machine {
 	copy := *m
 	releasedJobs := map[*Job]bool{}

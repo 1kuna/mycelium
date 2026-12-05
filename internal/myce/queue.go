@@ -151,8 +151,6 @@ type Queue struct {
 	sharedFilesBlocked   bool          // Committed file-store availability for a detached reader.
 	hostHealthReports    atomic.Uint64 // Queue receipt order; never worker wall time.
 	requestBudgets       requestBudgets
-	checkinService       recentCheckinService
-	uploadService        [2]recentCheckinService // Store service per upload route: create, chunk.
 	evidencePending      map[string]bool
 	evidenceRows         []string
 	evidenceBytes        uint64
@@ -164,12 +162,12 @@ type Queue struct {
 	evidenceGeneration     uint64
 	evidenceMaintenance    evidenceMaintenance
 	evidenceRetention      *EvidenceRetention
-	waitStates             *waitStateIndex   // scalar committed wait observations; separate reader mutex.
-	efficiencyView         *EfficiencyReport // immutable maintenance projection; published only after commit.
-	nasInspections         *resolveNASCache  // ephemeral evidence shared by every listener for this queue.
+	waitStates             *waitStateIndex  // scalar committed wait observations; separate reader mutex.
+	nasInspections         *resolveNASCache // ephemeral evidence shared by every listener for this queue.
 	// Qualification removes occupancy, but retains diagnostic history/inventory.
 	// Only detached observation views set this page selection.
 	observationSelection *statusSelection
+	statusResume         map[string]bool // Failed-job resume eligibility from the unredacted observation.
 	deliveryMu           sync.Mutex
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
 	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.
@@ -186,6 +184,7 @@ type Queue struct {
 
 	requestLatencies                requestLatencies
 	requestHealth                   requestHealth
+	rejectedRequests                rejectedRequests
 	requestHealthAt                 time.Time
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string
@@ -207,8 +206,7 @@ type Queue struct {
 
 	fileReferenceRevision      uint64
 	environmentRevision        uint64
-	fileLifecycle              sync.RWMutex // Reference publication versus collection; acquire before q.mu.
-	fileCollection             sync.Mutex   // One job-file collection pass at a time; never held by requests.
+	fileCollection             sync.Mutex // One job-file collection pass at a time; never held by requests.
 	fileRetention              time.Duration
 	fileCollectionDeferred     bool // q.mu; warn once per contiguous deferred streak.
 	files                      *FileStore
@@ -229,7 +227,6 @@ type Queue struct {
 	// Status views carry the admissions summary counted under q.mu, so
 	// dependency jobs need no envelope copy (#585).
 	statusAdmissions *[]HostAdmissions
-	observationScan  *placementScan // Only an immutable, detached wide-read generation.
 	observationLive  map[string]*Job
 
 	// simulation bypasses durable storage only; all scheduling/accounting paths remain shared.
@@ -298,7 +295,10 @@ type Queue struct {
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
 	memoryEvidencePending *memoryEvidence      // Staged with the result transaction.
 	poolLastStop          map[string]time.Time
-	memoryShadow          shadowQueueMonitor
+	// placementRev moves with every write turn: a plan applies only at the
+	// revision its snapshot read (q.mu).
+	placementRev uint64
+	memoryShadow shadowQueueMonitor
 }
 
 func (q *Queue) capturedRead(id string) {
@@ -825,8 +825,6 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 // committed runs with the accepted state under the writer lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
 	target := CompletionTarget(ctx)
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	defer func() {
 		if err == nil {
 			return
@@ -959,15 +957,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	}
 
 	var out Job
-	var claimsRevision uint64
-	var nextClaims map[string]FileInputClaim
-	var settledClaims []string
 	commit := func() error {
-		// A changed claim generation must be prepared again without the writer
-		// turn. The verified blobs remain protected by fileLifecycle.
-		if len(fileRefs) > 0 && claimsRevision != q.fileInputClaimsRevision {
-			return errInputClaimsChanged
-		}
 		existing, err := q.existingSubmission(s, fingerprint)
 		if err != nil {
 			return err
@@ -1077,13 +1067,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		if err := normalizeJobClass(&s); err != nil {
 			return specRejection(err)
-		}
-		var declared uint64
-		if s.Disk != nil {
-			declared = s.Disk.OutputBytes
-		}
-		if err := q.submissionFileQuotaRefusal(s, files, declared); err != nil {
-			return err
 		}
 		modelLimits, err := q.modelLimits(s)
 		if err != nil {
@@ -1202,7 +1185,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			return err
 		}
 		q.materializePlainPieces(j)
-		q.settleFileInputClaims(nextClaims, settledClaims)
 		if s.SubmissionKey != "" {
 			if q.s.Submissions == nil {
 				q.s.Submissions = map[string]*submissionRecord{}
@@ -1222,25 +1204,10 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		})
 
 	}
-	for {
-		if len(fileRefs) > 0 {
-			unlock := requestReadLock(ctx, &q.mu)
-			claims := q.s.FileInputClaims
-			claimsRevision = q.fileInputClaimsRevision
-			unlock()
-			nextClaims, settledClaims = prepareInputClaimSettlement(claims, s.Project, fileRefs)
-		}
-		err = q.updateTransaction(ctx, commit, false, committed)
-		if err != errInputClaimsChanged {
-			break
-		}
-		if err = ctx.Err(); err != nil {
-			break
-		}
-	}
+	err = q.updateTransaction(ctx, commit, false, committed)
 	if err == nil && (q.sharedWriter == nil || ready && !q.sharedWriter.storageFault.Load()) {
-		// Submit holds the publication fence through delivery. A replay
-		// can return its committed identity during a shared-store outage.
+		// A replay can return its committed identity during a shared-store
+		// outage.
 		err = store.hydrateJob(&out)
 	}
 	return &out, err
@@ -1463,6 +1430,7 @@ func (q *Queue) maintainPass(plan bool) {
 	now := q.clock.Now()
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" {
+			continue
 		}
 		if j.State == "running" || j.State == "stopping" {
 			q.retainRelease(j)
@@ -1537,8 +1505,8 @@ func (q *Queue) maintainPass(plan bool) {
 		// Shared handover preserves the same release fence for live legacy
 		// sessions. An expired stop deadline orders a kill; it is not release
 		// evidence. Confirmed worker loss is handled in the loop above.
-		releasePending := q.sharedWriter != nil && m != nil && !m.Gone && !j.ReleaseConfirmed
-		if !releasePending && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && (attemptMove(j) == "" || cancelled(j)) && expired(j.StopAt, now) {
+		sharedLiveWorker := q.sharedWriter != nil && m != nil && !m.Gone
+		if !j.ReleaseConfirmed && !sharedLiveWorker && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && (attemptMove(j) == "" || cancelled(j)) && expired(j.StopAt, now) {
 			if cancelled(j) {
 				q.finishCancellation(j)
 			} else {
@@ -1568,10 +1536,12 @@ func (q *Queue) maintainPass(plan bool) {
 	}
 	// Planning can scan the full waiting set. Keep the journal and the writer
 	// turn while releasing the physical mutex; only committed views read now.
-	_ = q.withoutQueueMutex(func() error {
-		q.planBatchReleases()
-		return nil
-	})
+	if !q.networkQuiet {
+		plan, facts := q.planPlacement()
+		q.observePlacementHealth(plan, facts.snapshot)
+		q.revokePreparations(plan)
+		q.applyStops(plan)
+	}
 	q.settleMaintenance()
 }
 
@@ -1583,10 +1553,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	}
 	requestCtx := requestContext(requestContexts)
 	traffic := q.requestHealth.snapshot(q.clock.Now())
-	diagnostics, err := q.prepareEfficiencyDiagnostics(requestCtx)
-	if err != nil {
-		return err
-	}
 
 	// File-store health belongs to existing maintenance, not every control
 	// transaction. Snapshot under the lock, then perform bounded I/O outside it.
@@ -1614,7 +1580,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 			q.controlCPU = cpu
 		}
 		q.applyRequestHealth(traffic)
-		q.applyPlacementDiagnostics(diagnostics)
 		q.observeHealth("queue-files", !fileAvailable, delay, HealthAlert{Kind: "checkpoint_store_unavailable", Store: "queue-file-store"})
 		q.maintain()
 		q.maintainDeadEndWaits()
@@ -1630,7 +1595,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	}); err != nil {
 		return err
 	}
-	q.publishEfficiencyDiagnostics(diagnostics)
 	evidenceErr := q.maintainEvidence(requestCtx)
 	q.flushIdleEvidence(requestCtx)
 	if q.sharedWriter != nil && !fileAvailable {
@@ -1675,10 +1639,11 @@ func completionStateAllowsVerification(j *Job, r Result, quotaFailure bool) bool
 }
 
 func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPublicationTimings) error {
+	if r.PublicationPending && (!r.ReleaseOnly || r.ReleasePending) {
+		return errors.New("pending publication requires a confirmed release receipt")
+	}
 	started := q.clock.Now()
 	timings := PublicationTimings{Worker: worker}
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	// Retain validated admission evidence durably before unlocking for bulk
 	// diagnostic verification. Maintenance during that I/O must see the wait.
 	if launchCapacityRefusal(r) && !r.ReleaseOnly {
@@ -1697,7 +1662,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	// diagnostics in either live state, with the same identity fences as outputs.
 	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && completionStateAllowsVerification(j, r, quotaFailure) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
 	var finalPath string
-	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && missingCheckpointFloor(j, r) == nil {
+	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && !r.PublicationPending && missingCheckpointFloor(j, r) == nil {
 		finalPath = attemptCheckpoint(*j)
 	}
 	var outputs map[string]string
@@ -1874,7 +1839,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			if j.State == "stopping" {
 				if cancelled(j) {
 					q.finishCancellation(j)
-				} else {
+				} else if !r.PublicationPending {
 					if automaticExtensionCheck(j) != nil && plannedMaintenanceStop(j) && unheldNeverLaunched(j, r) {
 						j.ExecutionEvidence = unstartedExecution(j.Attempt)
 					}
@@ -1897,11 +1862,9 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			}
 			retainAttemptStopTimeline(j, r, timeline)
 		}
-		if j := q.s.Jobs[r.ID]; j != nil && j.storedFileResults() && (j.State == "running" || successfulLeaveResult(j, r)) && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
-			// Stored outputs can follow a release in either checkpoint mode.
-			// This successful attempt has no resource to reclaim after release.
-			// Settle time/custody and relations now. Check-in and tick still
-			// plan the waiting set before offering work.
+		if j := q.s.Jobs[r.ID]; r.PublicationPending || j != nil && j.storedFileResults() && (j.State == "running" || successfulLeaveResult(j, r)) && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
+			// Final files can follow the release receipt. Check-in and tick
+			// plan the waiting set after release settles here.
 			q.maintainGate(false)
 		} else {
 			q.maintain()
@@ -2272,7 +2235,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	defer q.memoizeExtensionQualifications(nil)()
 	compact := q.observationSelection != nil && q.observationSelection.compact
 	detailMachines := !compact || q.observationSelection.detailMachines
-	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
+	out := Snapshot{EvidenceRetention: q.evidenceRetention, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
 	out.HealthAlertDelivery = q.healthAlertDelivery()
 	if compact {
 		out.FleetUpgrade = q.observationSelection.upgrade
@@ -2906,7 +2869,7 @@ func (q *Queue) workerHasOtherAttempt(machine, session, job string, attempt int)
 }
 
 // assign persists the exact target before delivering it through either wire form.
-func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
+func (q *Queue) assign(j *Job, m *Machine) Job {
 	_, relaxed := placementPreferences(q.touchJob(j.ID), m)
 	if !memoryHintsFit(j, m) {
 		relaxed = append(relaxed, "memory hints")
@@ -2914,7 +2877,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	if !q.diskHintsFit(j, m) {
 		relaxed = append(relaxed, "disk hints")
 	}
-	values := q.placementValues(q.placementScan(scans...))
 	if j.Spec.childFanOut() {
 		placement := q.s.Jobs[j.ID].PreemptionPlacement
 		q.touchJob(j.ID).PreemptionPlacement = nil
@@ -2976,10 +2938,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	}
 	j.FinishedAt = nil
 	j.StartLatencySeconds = 0
-	if q.s.Machines[m.ID] == m {
-		q.touchMachine(m.ID)
-	}
-	m.FreeMemoryGB = max(0, m.FreeMemoryGB-j.Spec.Needs.MemoryGB)
 	// Starts plus admission requeues is the issued-attempt high-water mark, so
 	// an uncounted refusal or a recovered older copy never reissues a number.
 	j.Attempt = max(j.Starts+j.AdmissionRequeues, j.Attempt) + 1
@@ -3025,7 +2983,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	if measured {
 		j.Timing = &WorkTiming{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: m.ID, Session: m.Session, PlacementReason: estimate.reason()}
 	}
-	q.recordValuePlacement(j, m, values)
 	q.recordPlacementDecision(j, m, relaxed)
 	entry := ledgerAttempt(j, "assigned", "scheduled")
 	entry.Placement = j.Placement

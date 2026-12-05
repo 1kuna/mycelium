@@ -185,8 +185,6 @@ func (r HostRelease) onDevice(id string) bool {
 	return r.Device == id || slices.Contains(r.Devices, id)
 }
 
-func sameTarget(a, b *Machine) bool { return a.ID == b.ID && a.Device == b.Device }
-
 // The current offer/execution reserves capacity until exact release. A job
 // awaiting result publication stays running without retaining compute; a fresh
 // attempt reserves again even when an earlier copy has confirmed release.
@@ -212,7 +210,7 @@ func batchOnTarget(j *Job, m *Machine) bool {
 
 func sharesDevice(j *Job, platform string) bool {
 	n := j.Spec.Needs
-	if n.cpuOnly() || n.Model != "" || j.Spec.ExclusiveDevice {
+	if n.cpuOnly() || j.Spec.ExclusiveDevice {
 		return false
 	}
 	if !pooledMemory(j) {
@@ -273,54 +271,6 @@ func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, boo
 		}
 	}
 	return n, true
-}
-
-func (q *Queue) batchSlotFree(m *Machine, demand *Job) bool {
-	if !q.deviceTiersSettled(m, demand) {
-		return false
-	}
-	if q.workerBatchIdle(m) {
-		return true
-	}
-	_, ok := q.deviceCoTenants(m, demand, true)
-	return ok && q.cardSettled(m) && !m.Gone && !m.Leaving && !q.unreported[m.ID] && !q.gpuSharingBlocked(demand, m)
-}
-
-// Tier isolation: a demand cannot start beside different-tier holders.
-func (q *Queue) deviceTiersSettled(m *Machine, demand *Job) bool {
-	if !isolatesDeviceTiers(m) || demand.Spec.Needs.cpuOnly() {
-		return true
-	}
-	for _, j := range q.liveJobs() {
-		if !j.Spec.Needs.cpuOnly() && batchOnTarget(j, m) && batchReservesCapacity(j) && q.comparePriority(j.Spec, demand.Spec) != 0 {
-			return false
-		}
-	}
-	for _, r := range q.s.HostReleases {
-		if r.CPUOnly || !q.batchReleaseOnTarget(r, m) {
-			continue
-		}
-		if j := q.s.Jobs[r.Job]; j == nil || q.comparePriority(j.Spec, demand.Spec) != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-// A newcomer joins only running holders. A stopping holder or a finished one
-// awaiting exact release keeps the card fenced until that release (custody).
-func (q *Queue) cardSettled(m *Machine) bool {
-	for _, j := range q.liveJobs() {
-		if batchOnTarget(j, m) && batchReservesCapacity(j) && j.State != "running" {
-			return false
-		}
-	}
-	for _, r := range q.s.HostReleases {
-		if j := q.s.Jobs[r.Job]; q.batchReleaseOnTarget(r, m) && (j == nil || j.Machine != r.Machine || j.Session != r.Session || j.Attempt != r.Attempt || j.State != "running") {
-			return false
-		}
-	}
-	return true
 }
 
 // Retained custody owns the command slot even after a job becomes terminal or
@@ -417,6 +367,13 @@ func buildAllocationMachine(m *Machine, devices []string, cache *memoryPlanningC
 	return m
 }
 
+func releasedAttempt(j *Job, machine string, a AttemptDirective) bool {
+	return j != nil && (j.Machine == machine && j.Session == a.Session && j.Attempt == a.Attempt && j.ReleaseConfirmed ||
+		slices.ContainsFunc(j.Copies, func(c Copy) bool {
+			return c.Machine == machine && c.Session == a.Session && c.Attempt == a.Attempt && c.ReleaseConfirmed
+		}))
+}
+
 func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, progresses []attemptProgress, recovering bool, reply *Reply) {
 	seen := map[attemptKey]bool{}
 	cleanup := false
@@ -429,19 +386,15 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 		// past its kill deadline, fences only its device and charged resources.
 		j := q.s.Jobs[a.ID]
 		owned := j != nil && j.Machine == m.ID && j.Session == a.Session && j.Attempt == a.Attempt && j.State == "stopping"
-		cleanup = cleanup || a.Stop && a.Kill && !owned
+		cleanup = cleanup || a.Stop && a.Kill && !owned && !releasedAttempt(j, m.ID, a)
 	}
 	for _, j := range q.liveJobs() {
-		if j.Machine != m.ID || j.Session != m.Session || seen[jobKey(*j)] {
+		if j.Machine != m.ID || j.Session != m.Session || seen[jobKey(*j)] || !batchReservesCapacity(j) {
 			continue
 		}
 		if j.State == "stopping" {
-			if j.ReleaseConfirmed {
-				q.retry(j, j.Reason)
-				continue
-			}
 			reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
-		} else if !recovering && j.State == "running" && !jobPaused(j) && !j.ReleaseConfirmed && !q.maintenanceBlocked(hostID(m)) && workerDataFits(j.Spec, m) && sharedInputsFit(j.Spec, m) && q.checkpointReady(j, m) {
+		} else if !recovering && !jobPaused(j) && !q.maintenanceBlocked(hostID(m)) && workerDataFits(j.Spec, m) && sharedInputsFit(j.Spec, m) && q.checkpointReady(j, m) {
 			out := cloneJob(j)
 			out.LedgerEntries = nil
 			reply.Attempts = append(reply.Attempts, attemptOffer(&out))

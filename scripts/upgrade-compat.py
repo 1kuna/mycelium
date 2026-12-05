@@ -17,15 +17,16 @@ import tarfile
 import tempfile
 import time
 import traceback
+import urllib.error
 import urllib.request
 import urllib.parse
 
 REPO = Path(__file__).resolve().parent.parent
 # MY-42: exercise the exact adjacent release used during rolling upgrades.
 # Advance this pair together at each release.
-PREVIOUS = "acd7d6c5e9087976b5afa4d15d2d2b0f059cc2ee"
-OLD_VERSION = "v3.1.0-rc.20261129.s100r6.68"
-VERSION = "v3.1.0-rc.20261130.s100r6.69"
+PREVIOUS = "de85af7bb9c2e9cab370f034a1ab79de6b8cae00"
+OLD_VERSION = "v3.1.0-rc.20261203.s100r6.73"
+VERSION = "v3.1.0-rc.20261204.s100r6.74"
 FIXTURE = REPO / "scripts/testdata/upgrade_compat_test.go.txt"
 FIXTURE_SUPPORT = "queue_state_fixture_test.go"
 # Top-level source the build needs; `skills` is the consumer skill embedded in
@@ -34,8 +35,12 @@ SOURCE = ("go.mod", "go.sum", "internal", "cmd", "skills")
 
 
 def command(args, *, cwd=REPO, timeout=180, env=None):
+    # These builds run in a separate process group for timeout cleanup. Keep
+    # the gate's cache lease with the Go process if its parent is cancelled.
+    lock = os.environ.get("GATE_GOCACHE_LOCK_FD") if args[0] == "go" else None
     child = subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                             stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                             pass_fds=(int(lock),) if lock is not None else ())
     try:
         output, _ = child.communicate(timeout=timeout)
     except BaseException:
@@ -52,34 +57,24 @@ def command(args, *, cwd=REPO, timeout=180, env=None):
     return output.strip()
 
 
-def cache_root():
-    path = Path(command(["go", "env", "GOCACHE"])) / "myce-upgrade-compat"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def archive(revision, offline=False):
-    cached = cache_root() / f"source-{revision}.tar"
-    if cached.exists():
-        return cached
-    # The normal checkout contains the predecessor. Fleet source archives don't;
-    # profile preparation fetches this exact public commit BEFORE the offline gate.
-    with tempfile.TemporaryDirectory(prefix="upgrade-fetch-", dir=cache_root()) as tmp:
+def extract_revision(revision, destination):
+    # Fleet source archives have no Git database. Only the pinned public
+    # predecessor can be fetched. An explicit candidate must be local.
+    with tempfile.TemporaryDirectory(prefix="upgrade-fetch-", dir=destination.parent) as tmp:
         repo = REPO
         found = subprocess.run(["git", "cat-file", "-e", revision + "^{commit}"],
                                cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
         if not found:
-            if offline:
-                raise RuntimeError("previous source unavailable offline; run scripts/upgrade-compat.py prepare first")
+            if revision != PREVIOUS:
+                raise RuntimeError("candidate revision unavailable in the local checkout")
             repo = Path(tmp)
             command(["git", "init", "--bare"], cwd=repo)
             command(["git", "fetch", "--depth=1", "https://github.com/1kuna/mycelium.git", revision], cwd=repo)
         if command(["git", "rev-parse", revision + "^{commit}"], cwd=repo) != revision:
             raise RuntimeError("previous release source identity mismatch")
-        destination = Path(tmp) / "source.tar"
-        command(["git", "archive", "--format=tar", "-o", str(destination), revision], cwd=repo)
-        os.replace(destination, cached)
-    return cached
+        source = Path(tmp) / "source.tar"
+        command(["git", "archive", "--format=tar", "-o", str(source), revision], cwd=repo)
+        extract(source, destination)
 
 
 def extract(source, destination):
@@ -95,51 +90,19 @@ def extract(source, destination):
             tar.extract(member, destination)
 
 
-def prepare():
-    for revision in (PREVIOUS,):
-        source = archive(revision)
-        with tempfile.TemporaryDirectory(prefix="upgrade-modules-", dir=cache_root()) as tmp:
-            extract(source, tmp)
-            command(["go", "mod", "download"], cwd=tmp)
-        print(f"upgrade-compat: baseline source {revision[:12]} prepared", flush=True)
-
-
-def binaries(source, identity, version, scratch, fixture=FIXTURE, build_cli=True):
-    toolchain = command(["go", "version"])
-    digest = hashlib.sha256((identity + version + toolchain).encode() + fixture.read_bytes()).hexdigest()
-    cached = cache_root() / digest
-    helper, cli = cached / "fixture.test", cached / "myce"
-    if helper.exists() and (cli.exists() or not build_cli):
-        return helper, cli
+def binaries(tree, identity, version):
     print(f"upgrade-compat: building source {identity[:12]}", flush=True)
-    # Build in scratch and publish only completed executables. Go's own cache
-    # shares compilation across gate runs; a failed build never poisons this key.
-    tree = scratch / ("build-" + digest[:12])
-    if isinstance(source, Path) and source.is_file():
-        extract(source, tree)
-    else:
-        tree.mkdir()
-        for name in SOURCE:
-            src = Path(source) / name
-            if not src.exists():
-                continue
-            if src.is_dir():
-                shutil.copytree(src, tree / name)
-            else:
-                shutil.copy2(src, tree / name)
+    # Go's cache shares compilation across runs. The source and executables
+    # belong to this run and leave with its scratch directory.
+    helper, cli = tree.parent / f"{tree.name}.test", tree.parent / f"{tree.name}-myce"
     for path in (tree / "internal/myce").glob("*_test.go"):
         if path.name != FIXTURE_SUPPORT:
             path.unlink()
-    shutil.copy2(fixture, tree / "internal/myce/upgrade_compat_test.go")
+    shutil.copy2(FIXTURE, tree / "internal/myce/upgrade_compat_test.go")
     flags = f"-X mycelium/internal/myce.BuildVersion={version} -X mycelium/internal/myce.BuildCommit={identity}"
     command(["go", "test", "-c", "-race", "-vet=off", "-ldflags", flags,
-             "-o", str(tree / "fixture.test"), "./internal/myce"], cwd=tree)
-    if build_cli:
-        command(["go", "build", "-ldflags", flags, "-o", str(tree / "myce"), "./cmd/myce"], cwd=tree)
-    cached.mkdir(exist_ok=True)
-    os.replace(tree / "fixture.test", helper)
-    if build_cli:
-        os.replace(tree / "myce", cli)
+             "-o", str(helper), "./internal/myce"], cwd=tree)
+    command(["go", "build", "-ldflags", flags, "-o", str(cli), "./cmd/myce"], cwd=tree)
     shutil.rmtree(tree)
     return helper, cli
 
@@ -286,12 +249,22 @@ def run(args):
     scratch_parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="upgrade-compat-", dir=scratch_parent) as tmp:
         scratch = Path(tmp)
-        previous = binaries(archive(PREVIOUS, offline=True), PREVIOUS, OLD_VERSION, scratch)
-        source = REPO
+        baseline = scratch / "previous"
+        extract_revision(PREVIOUS, baseline)
+        command(["go", "mod", "download"], cwd=baseline)
+        previous = binaries(baseline, PREVIOUS, OLD_VERSION)
+        source = scratch / "candidate"
         if args.candidate:
-            source = scratch / "candidate"
-            extract(archive(command(["git", "rev-parse", args.candidate]), offline=True), source)
-        candidate = binaries(source, candidate_identity(source), VERSION, scratch)
+            extract_revision(command(["git", "rev-parse", args.candidate + "^{commit}"]), source)
+        else:
+            source.mkdir()
+            for name in SOURCE:
+                src = REPO / name
+                if src.is_dir():
+                    shutil.copytree(src, source / name)
+                else:
+                    shutil.copy2(src, source / name)
+        candidate = binaries(source, candidate_identity(source), VERSION)
         tools = scratch / "tools"
         tools.mkdir()
         # 2,400 executable names repeated through 40 prepared environments, like
@@ -329,8 +302,8 @@ def run(args):
 
 
 def reservation_lists(candidate, previous, scratch):
-    # myce reserve was removed (single-path item 13). Either CLI gets the typed
-    # refusal, and records retained by the previous queue survive the upgrade.
+    # The previous CLI can refuse reserve locally with its own retired-feature
+    # error. Check the new queue's generic refusal directly.
     for name, queue, cli in (
         ("previous CLI with candidate queue", candidate, previous),
         ("candidate CLI with previous queue", previous, candidate),
@@ -343,10 +316,19 @@ def reservation_lists(candidate, previous, scratch):
             try:
                 command([str(cli[1]), "reserve", "list", "--queue", url, "--token", "upgrade-fixture"], env=env)
             except RuntimeError as error:
-                assert "reservation_removed" in str(error), (name, str(error)[-600:])
+                message = str(error).lower()
+                locally_retired = cli is previous and "reservation_removed" in message
+                assert "unknown command" in message or locally_retired, (name, str(error)[-600:])
             else:
-                raise AssertionError(f"{name}: myce reserve list was not refused")
+                raise AssertionError(f"{name}: myce reserve list was accepted")
             if queue is candidate:
+                retired = urllib.request.Request(url + "/api/reservations", headers={"Authorization": "Bearer upgrade-fixture"})
+                try:
+                    with urllib.request.urlopen(retired, timeout=10):
+                        raise AssertionError("candidate queue accepted the retired reservations route")
+                except urllib.error.HTTPError as error:
+                    with error:
+                        assert error.code == 404 and json.load(error)["code"] == "route_unknown", name
                 request = urllib.request.Request(url + "/api/status?detail=full", headers={"Authorization": "Bearer upgrade-fixture"})
                 with urllib.request.urlopen(request, timeout=10) as response:
                     retained = {r["id"] for r in json.load(response).get("reservations") or []}
@@ -714,29 +696,6 @@ esac
         print("upgrade-compat: PASS candidate install -> previous installer -> previous worker", flush=True)
 
 
-def file_holdings(previous_source):
-    fixture = REPO / "scripts/testdata/file_holdings_upgrade_test.go.txt"
-    source = archive(PREVIOUS) if previous_source is None else previous_source.resolve()
-    if previous_source is not None:
-        with source.open("rb") as archive_stream:
-            identity = subprocess.check_output(
-                ["git", "get-tar-commit-id"], stdin=archive_stream, text=True).strip()
-        if identity != PREVIOUS:
-            raise RuntimeError("previous archive commit does not match --previous")
-    with tempfile.TemporaryDirectory(prefix="file-holdings-upgrade-") as tmp:
-        scratch = Path(tmp)
-        previous, _ = binaries(source, PREVIOUS, OLD_VERSION, scratch, fixture, build_cli=False)
-        candidate, _ = binaries(REPO, candidate_identity(REPO), VERSION, scratch, fixture, build_cli=False)
-        state = scratch / "custody"
-        state.mkdir()
-        env = {k: v for k, v in os.environ.items() if not k.startswith("MYCE_")}
-        env["UPGRADE_ROOT"] = str(state)
-        for binary, mode in ((previous, "seed"), (candidate, "verify")):
-            env["UPGRADE_MODE"] = mode
-            print(command([str(binary), "-test.run=^TestFileHoldingsUpgradeProcess$", "-test.v"],
-                          cwd=state, env=env), flush=True)
-    print(f"upgrade-compat: PASS file holdings from {OLD_VERSION} ({PREVIOUS})", flush=True)
-
 
 class SuiteDeadline(BaseException):
     pass
@@ -764,33 +723,20 @@ def install_signal_handlers():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "run", "file-holdings"])
+    parser.add_argument("action", choices=["run"])
     parser.add_argument("--candidate", help="Git revision for incident reproduction; default actual checkout bytes")
     parser.add_argument("--case", help="run only cases whose names contain this text")
     parser.add_argument("--previous", help="exact adjacent predecessor commit (requires --old-version)")
     parser.add_argument("--old-version", help="version compiled into --previous")
-    parser.add_argument("--previous-source", type=Path, help="predecessor git archive for offline file-holdings proof")
     args = parser.parse_args()
     if bool(args.previous) != bool(args.old_version):
         parser.error("--previous and --old-version must be supplied together")
-    if args.previous_source and args.action != "file-holdings":
-        parser.error("--previous-source requires file-holdings")
-    if args.action == "file-holdings":
-        if not args.previous:
-            parser.error("file-holdings requires --previous and --old-version")
-        if args.candidate or args.case:
-            parser.error("--candidate and --case apply to run only")
     if args.previous:
         PREVIOUS, OLD_VERSION = args.previous, args.old_version
     install_signal_handlers()
     signal.alarm(600)
     try:
-        if args.action == "prepare":
-            prepare()
-        elif args.action == "file-holdings":
-            file_holdings(args.previous_source)
-        else:
-            run(args)
+        run(args)
     except (Exception, KeyboardInterrupt, SuiteDeadline, SuiteTerminated) as error:
         print(f"upgrade-compat: {error}", file=sys.stderr)
         sys.exit(1)

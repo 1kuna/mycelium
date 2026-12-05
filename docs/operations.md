@@ -95,6 +95,7 @@ Install takes only what it can't measure:
 | `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--instance NAME`, `--device SEL` (worker) | One Linux worker per card, and which card it owns. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
+| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Install starts it once to prove it runs. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
@@ -103,6 +104,63 @@ Install takes only what it can't measure:
 An existing installation keeps its saved settings; rerunning install upgrades it
 in place. Settings an older installer saved as options, such as a cache size,
 stay as saved and keep reaching the service.
+
+### Retire shared-wait registrations
+
+The current CLI uses `myce wait JOB_ID` and queue webhooks for completion.
+When upgrading a client that used the retired shared-wait observer, let its
+old waits finish or resume them with `myce wait` using the job IDs from their
+receipts. After the old observer exits and the account has stopped using the
+old CLI, run this once as that account, with the same cache location it used
+before the upgrade. Linux uses an absolute `XDG_CACHE_HOME` when set and
+`$HOME/.cache` otherwise. macOS uses `$HOME/Library/Caches`. The command
+removes only old registrations and interrupted writes in the observer cache,
+without opening them. Project receipts stay in place.
+
+```sh
+python3 - <<'PY'
+from contextlib import ExitStack
+import fcntl
+import os
+from pathlib import Path
+import re
+import sys
+
+xdg_cache = os.environ.get("XDG_CACHE_HOME") if sys.platform != "darwin" else None
+if xdg_cache:
+    cache = Path(xdg_cache)
+    if not cache.is_absolute():
+        raise SystemExit("XDG_CACHE_HOME must be an absolute path.")
+else:
+    home = os.environ.get("HOME")
+    if not home:
+        raise SystemExit("HOME is required to locate the legacy observer cache.")
+    cache = Path(home) / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+with ExitStack() as cleanup:
+    try:
+        # Clean lexically, as the retired Go filepath.Join did, before the OS resolves symlinks.
+        root = os.open(os.path.normpath(cache / "myce/observers"), os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    cleanup.callback(os.close, root)
+    info = os.fstat(root)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SystemExit("The legacy observer cache must be private and owned by this account.")
+
+    for name in ("startup.lock", "observer.lock"):
+        lock = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=root)
+        cleanup.callback(os.close, lock)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("The old shared-wait observer or CLI is still active.") from None
+
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if re.fullmatch(r"[0-9a-f]{64}\.json|\.receipt-[0-9]+", entry.name) and entry.is_file(follow_symlinks=False):
+                os.unlink(entry.name, dir_fd=root)
+PY
+```
 
 ### 3. Make the hub a worker too
 
@@ -292,27 +350,15 @@ Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator
 maintenance you created.
 
-### Upgrading past the NAS output delivery removal
+### Upgrading after request fields are removed
 
-The release that removes NAS output delivery (MY-69) changes how a job that
-still has `output_delivery` publishes its results. Before rolling it out, check
-the status history for unfinished jobs with `output_delivery` set:
+The current queue reads stored jobs from earlier releases with its persisted
+state decoder. Values for fields removed from the request schema are ignored
+there. HTTP request decoding remains strict, so removed fields receive the
+generic unknown-field error. No field-specific migration step is required.
 
-- **None:** upgrade in the usual order.
-- **Some:** let them finish under the previous release first, or update the
-  queue host before the workers that may run them.
-
-Mixed versions behave differently in each direction:
-
-- **Previous-release worker, this queue:** the worker's reservation is refused
-  with `output_delivery_removed`. It keeps the frozen result on disk, and a
-  worker on this release publishes it to the queue store after the upgrade.
-- **This worker, previous-release queue:** the previous queue refuses the
-  completion with `worker_complete_invalid`, because no reservation was made.
-- **Upload already acknowledged before the upgrade:** this release no longer
-  holds pending outputs, so the queue may collect that copy. The worker still
-  has the frozen bytes in the attempt's result folder, and an operator can
-  recover them from there by hand.
+Run the adjacent-release compatibility check before the release, then follow
+the ordinary rolling-upgrade order.
 
 ### Preserve accepted work evidence across a release
 
@@ -607,6 +653,11 @@ The single SQLite queue stays authoritative until stage 3 of the
 - **Shared host under owner pressure:** expected; see
   [shared interactive hosts](#shared-interactive-hosts).
 - **File store full:** see [file store](#file-store).
+- If `myce host status HOST` reports a stale `kvm`, `render` or `video` group,
+  wait until the host is idle, then restart the user service manager itself or
+  reboot the host. The worker inherits its groups from the user service manager.
+  Check host status again after the worker reconnects to confirm the finding
+  cleared.
 - **Profile a slow queue:** start it with `--debug-listen 127.0.0.1:7332`
   (loopback only, off by default, unauthenticated) and fetch
   `/debug/pprof/profile` or `/debug/pprof/heap` through an SSH tunnel. The
@@ -661,15 +712,15 @@ It starts on that card once nothing else holds it, and nothing joins it while
 it runs; the host's other cards and CPU keep working. A check that needs the
 whole host uses `myce extension check --reserve` until whole-host exclusivity
 arrives with the placement rewrite (single-path item 4). `myce reserve` and
-the reservation routes were removed (`reservation_removed`). A reservation opened
+the reservation routes were removed and now receive the generic unknown-route error. A reservation opened
 before the upgrade, or by `myce extension check --reserve`, shows as a
 `reservation_active` hold in `myce status` and ends with its job; cancel the
 job to end it early.
 
 ### Project policy
 
-Project weights, file retention, file-store quotas and production holds live
-in the queue's live policy:
+Project weights, file retention and production holds live in the queue's live
+policy:
 
 ```sh
 myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
@@ -681,9 +732,7 @@ myce policy set policy.yaml --if-revision N --config QUEUE_CONFIG
 projects:
   example:
     weight: 1
-    file_retention: 72h                    # finished jobs release files after 3 days
-    max_retained_file_bytes: 21474836480   # 20 GiB held at once
-    max_added_file_bytes_24h: 2147483648   # 2 GiB added per rolling 24 h
+    file_retention: 72h   # finished jobs release files after 3 days
 ```
 
 To correct a queued job's host RAM charge:
@@ -697,14 +746,6 @@ of it for production work, with byte counts:
 ```sh
 myce install queue --config QUEUE_CONFIG --file-store-bytes 214748364800 \
   --file-store-production-reserve 17179869184 --dry-run   # then without --dry-run
-```
-
-A project owner can release finished jobs' files early. The plan is read-only;
-apply is irreversible for exactly the planned jobs:
-
-```sh
-myce file release plan --project NAME JOB_ID... > release-plan.json
-myce file release apply --accept-expiry release-plan.json
 ```
 
 Use `myce env list` and `myce env get NAME` to inspect the environment

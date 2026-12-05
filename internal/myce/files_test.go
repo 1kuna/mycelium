@@ -41,14 +41,14 @@ func TestStoredCheckpointDurabilityStalenessAndOutputAcceptance(t *testing.T) {
 	if err = c.UploadFile(context.Background(), src, ref); err != nil {
 		t.Fatal(err)
 	}
-	q.files.syncDir = func(string) error { return errors.New("injected fsync failure") }
+	q.files.SyncDir = func(string) error { return errors.New("injected fsync failure") }
 	if err = q.publishCheckpoint(context.Background(), save); err == nil {
 		t.Fatal("accepted failed durability barrier")
 	}
 	if len(job(t, q, j.ID).FileCheckpoints) > 0 {
 		t.Fatal("failed checkpoint published")
 	}
-	q.files.syncDir = syncWorkerDir
+	q.files.SyncDir = nil
 	if err = q.publishCheckpoint(context.Background(), save); err != nil {
 		t.Fatal(err)
 	}

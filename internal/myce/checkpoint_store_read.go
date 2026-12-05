@@ -1,24 +1,23 @@
 package myce
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
-
-	"mycelium/internal/jobfiles"
 )
 
 // A verified local copy is the normal resume source. Releases that discarded
 // the local blob after mirroring can still restore their accepted generation.
 func serveAcceptedCheckpoint(w http.ResponseWriter, r *http.Request, store *FileStore, root, mirror, destination string, ref FileRef) {
 	if store != nil {
-		if mirror == "" {
-			serveStoredJobFileBlob(w, r, store, jobfiles.Store{Dir: store.root}, ref.SHA256, false)
-			return
-		}
-		f, err := store.openVerifiedBlob(r.Context(), ref)
-		if err == nil {
+		f, err := store.Open(ref)
+		if err == nil || mirror == "" && !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				respond(w, nil, &HTTPError{Status: http.StatusServiceUnavailable, Code: "file_blob_unavailable", Message: "queue blob read failed"})
+				return
+			}
 			defer f.Close()
 			serveAcceptedCheckpointBlob(w, r, f, ref)
 			return

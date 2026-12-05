@@ -163,6 +163,7 @@ func TestRankReclaimTwoPhysicalHosts(t *testing.T) {
 	pinned := func(project string, m Machine) Spec {
 		s := projectSpec(project, true)
 		s.AllowedMachines = []string{m.ID}
+		s.RequirementReasons = map[string]string{"host": "data_residency: this fixture exercises independent hosts"}
 		return s
 	}
 	ra := rankGuardStart(t, q, a, submit(t, q, pinned("low", a)).ID, nil)

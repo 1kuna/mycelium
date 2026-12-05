@@ -45,12 +45,6 @@ func (q *Queue) updateRequest(ctx context.Context, fn func() error) error {
 	return q.updateTransaction(ctx, fn, false, nil)
 }
 
-// Upload persistence may abandon a pending transaction before it is applied.
-// Ordinary transactions must still run cleanup when their request is cancelled.
-func (q *Queue) updateUploadRequest(ctx context.Context, fn func() error) error {
-	return q.updateTransaction(ctx, fn, true, nil)
-}
-
 func (q *Queue) updateTransaction(ctx context.Context, fn func() error, cancelWait bool, committed func()) error {
 	return q.updateTransactionMode(ctx, fn, cancelWait, committed, false)
 }
@@ -268,6 +262,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 			q.nasAvailable = r.available
 		}
 		q.maintenance = &queueMaintenance{}
+		q.placementRev++
 		done := q.memoizeExtensionQualifications(nil)
 		if !r.observationOnly {
 			q.accountUsage(q.clock.Now())
@@ -357,9 +352,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		})
 		if q.stopping.Load() {
 			err = queueStopping()
-		}
-		if err == nil {
-			q.releaseFileUploadMarkers()
 		}
 	}
 	if err == nil && audit != nil {

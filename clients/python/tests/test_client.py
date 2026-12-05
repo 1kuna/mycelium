@@ -1,3 +1,4 @@
+import fcntl
 import http.client
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -142,6 +143,67 @@ class FileTransferTimeoutTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
+    def test_retire_shared_wait_registrations(self):
+        guide = (ROOT / "docs/operations.md").read_text()
+        section = guide.partition("\n### Retire shared-wait registrations\n")[2]
+        command = re.search(r"^```sh\npython3 - <<'PY'\n(.*?)^PY\n```$", section, re.M | re.S)
+        self.assertIsNotNone(command, "legacy registrations have no documented cleanup command")
+        launcher = "import sys\nsys.platform = sys.argv[1]\nexec(sys.stdin.read())"
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            receipt = home / "receipt.json"
+            receipt.write_text('{"job_id":"fixture-job"}')
+            marker = "synthetic-secret-marker"
+            xdg_cache = home / "xdg-cache"
+            cases = (
+                ("darwin", home / "Library/Caches", {"HOME": home, "XDG_CACHE_HOME": xdg_cache}),
+                ("linux", home / ".cache", {"HOME": home}),
+                ("linux", xdg_cache, {"XDG_CACHE_HOME": xdg_cache}),
+            )
+            for platform, cache, env in cases:
+                with self.subTest(platform=platform, cache=cache.name):
+                    def run_cleanup(environment):
+                        return subprocess.run([sys.executable, "-c", launcher, platform], cwd=home,
+                                              env=environment, input=command[1], capture_output=True, text=True)
+
+                    observers = cache / "myce" / "observers"
+                    absent = run_cleanup(env)
+                    self.assertEqual(absent.returncode, 0, absent.stderr)
+                    self.assertFalse(observers.exists())
+                    observers.mkdir(parents=True, mode=0o700)
+                    registration = observers / ("a" * 64 + ".json")
+                    interrupted = observers / ".receipt-123"
+                    for path in (registration, interrupted):
+                        path.write_text(json.dumps({"notify_env": [f"FIXTURE_TOKEN={marker}"]}))
+                        path.chmod(0o600)
+                    link = observers / ("b" * 64 + ".json")
+                    link.symlink_to(receipt)
+                    status = observers / "observer.status"
+                    status.touch()
+
+                    if cache == xdg_cache:
+                        relative = run_cleanup({"HOME": home, "XDG_CACHE_HOME": xdg_cache.name})
+                        self.assertEqual(relative.returncode, 1)
+                        self.assertTrue(registration.is_file())
+                    for lock in ("startup.lock", "observer.lock"):
+                        with (observers / lock).open("w") as owner:
+                            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            active = run_cleanup(env)
+                            self.assertEqual(active.returncode, 1)
+                            self.assertEqual(active.stderr, "The old shared-wait observer or CLI is still active.\n")
+                            self.assertFalse(active.stdout)
+                            self.assertTrue(registration.is_file())
+                    for _ in range(2):
+                        result = run_cleanup(env)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertFalse(result.stdout or result.stderr, "cleanup printed output")
+                        self.assertFalse(registration.exists(), "legacy registration survived cleanup")
+                        self.assertFalse(interrupted.exists(), "interrupted registration write survived cleanup")
+                        self.assertTrue(link.is_symlink())
+                        self.assertTrue(status.is_file())
+                        self.assertEqual(json.loads(receipt.read_text()), {"job_id": "fixture-job"})
+
     def test_batch_wait_keeps_terminal_payload(self):
         client = Client(token="fixture")
         terminal = {"id": "job/one", "state": "succeeded", "output_refs": {"result": {"size_bytes": 10}}}
@@ -720,12 +782,15 @@ print('queue accepted local generation', flush=True)
         cli.chmod(0o755)
         environment = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"),
                        "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": "dev-token",
+                       "FIXTURE_SECRET": "synthetic-secret-marker",
                        "T3CODE_THREAD_ID": "fixture-thread", "T3CODE_CLI_PATH": str(cli)}
         myce = self.root / "myce"
         run = subprocess.run([myce, "run", "--adapter", "examples/quickstart.yaml", "--entry", "quickstart",
                               "--key", "wake-wait"], cwd=project, env=environment,
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        cache = home / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+        self.assertFalse((cache / "myce" / "observers").exists(), "detached entry created an observer cache")
         job = json.loads(run.stdout)["job_id"]
         wake_lines = [line for line in run.stderr.splitlines() if line.startswith("wake:")]
         self.assertEqual(wake_lines, [f"wake: myce wait {job}"])
@@ -1059,6 +1124,25 @@ if __name__ == "__main__":
 
 
 class ClientIdentityTests(unittest.TestCase):
+    def test_keyed_notify_submission_preserves_binding_across_endpoints(self):
+        first, second = "https://first.invalid", "https://second.invalid"
+        client = Client(first + "," + second, "fixture", timeout=4)
+        spec = {"extension": "sample@1", "extension_digest": "a" * 64, "submission_key": "exact-wake"}
+        requests = []
+
+        def respond(request, **kwargs):
+            requests.append(request)
+            if request.full_url.startswith(first):
+                raise HTTPError(request.full_url, 503, "fixture", {}, Reply(b"{}"))
+            return Reply(b'{"id":"job"}')
+
+        client._urlopen = respond
+        self.assertEqual(client.submit(spec, notify="orch"), {"id": "job"})
+        self.assertEqual([r.full_url for r in requests], [first + "/api/jobs/notify", second + "/api/jobs/notify"])
+        for request in requests:
+            self.assertEqual(request.get_header("X-myce-completion-target"), "orch")
+            self.assertEqual(json.loads(request.data), {**spec, "authoring_origin": "python"})
+
     def test_endpoint_failover_preserves_replay_and_identity_rules(self):
         from urllib.error import URLError
         from mycelium.transfer import EndpointConnectError

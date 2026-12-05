@@ -12,10 +12,6 @@ import (
 
 // Old Linux units supply these settings in their join argv. New units load
 // them from the same saved config used by the installer.
-// retiredFlags belong to features removed under MY-69. Installed units can
-// still pass them; the runtime commands accept and ignore them.
-var retiredFlags = strings.Join(append([]string{"model-copy-parallel", "model-idle", "model-wait", "models"}, myce.RetiredServiceFlags...), " ")
-
 var legacyJoinFlags = []string{
 	"daily-use", "laptop", "desktop", "cpu-budget-cores", "reserve-cpu-cores",
 	"host-memory-budget-gb", "host-memory-budget-measured", "reserve-host-memory-gb",
@@ -44,8 +40,7 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 			"host-id job-file-root joining-file log-retention max-jobs model-cache model-cache-bytes " +
 			"model-root name " +
 			"native-read-root native-exec-root queue secret-root state-dir token"
-		hidden = "attempt-custodian device-settings enrollment memory-swap-max-bytes service-config shared-queue-proof " +
-			strings.Join(legacyJoinFlags, " ") + " " + retiredFlags
+		hidden = "attempt-custodian device-settings enrollment memory-swap-max-bytes service-config shared-queue-proof " + strings.Join(legacyJoinFlags, " ")
 	case "queue":
 		visible = "allow-downgrade checkpoints db debug-listen deadline-loss-timeout discovery discovery-listen " +
 			"environment-config experiment-loss-timeout file-retention file-store file-store-bytes file-store-production-reserve " +
@@ -53,7 +48,7 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 			"production-infrastructure-retries " +
 			"production-loss-timeout project-config queue release-ca release-key release-manifest release-url restart-grace " +
 			"shared-authority shared-authority-password-file token"
-		hidden = "service-config shared-queue-proof queue-commit-under-lock completion-webhooks upload-spool-bytes upload-spool-dir " + retiredFlags
+		hidden = "service-config shared-queue-proof queue-commit-under-lock upload-spool-bytes upload-spool-dir"
 	case "dev":
 		visible = "checkpoints db environment-cache-bytes environment-config environments extension-root fake-memory-gb " +
 			"fake-unified-memory file-retention file-store file-store-bytes file-store-production-reserve gpu heartbeat host-config " +

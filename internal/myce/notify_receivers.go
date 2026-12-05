@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -70,7 +71,7 @@ type NotifyReceiverReceipt struct {
 // RegisterNotifyReceiver accepts a receiver only after a canary delivery to it
 // succeeds. The canary runs before the writer turn; only the commit holds it.
 func (q *Queue) RegisterNotifyReceiver(ctx context.Context, project, name string, request NotifyReceiverRequest) (NotifyReceiverReceipt, error) {
-	if validateProjectIdentifier(project) != nil || !validFileProject(project) || !ValidCompletionTarget(name) {
+	if validateProjectIdentifier(project) != nil || strings.TrimSpace(project) == "" || strings.ContainsAny(project, "\r\n\x00") || !ValidCompletionTarget(name) {
 		return NotifyReceiverReceipt{}, &HTTPError{Status: 400, Code: "notify_receiver_invalid", Message: "a project and a receiver name of letters, digits, - or _ are required"}
 	}
 	if !q.notifyDestinations.validURL(request.URL) {

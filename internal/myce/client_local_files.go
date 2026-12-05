@@ -2,9 +2,7 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 )
@@ -39,22 +37,4 @@ func (c Client) DownloadNewFile(ctx context.Context, ref FileRef, dest string) e
 		return err
 	}
 	return errors.Join(dir.Sync(), dir.Close())
-}
-
-func ReadFileReleasePlan(path string) (FileReleasePlan, error) {
-	var plan FileReleasePlan
-	file, err := os.Open(path)
-	if err != nil {
-		return plan, err
-	}
-	defer file.Close()
-	decoder := json.NewDecoder(file)
-	if err := decoder.Decode(&plan); err != nil {
-		return plan, err
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return plan, errors.New("expected one release plan")
-	}
-	return plan, nil
 }

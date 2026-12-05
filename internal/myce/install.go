@@ -126,7 +126,11 @@ type ServiceConfig struct {
 	storageWarning           *StoragePreflightFailure // Current invocation only; never configuration authority.
 	InstalledReleaseManifest string                   `json:"-"` // Signed incumbent artifact evidence for local recovery.
 
-	DailyUse       bool            `json:"daily_use"`
+	DailyUse bool `json:"daily_use"`
+	// Personal is the owner's own machine, lent only while they switch it on
+	// (MY-72). Its service doesn't start at login; while it runs, owner
+	// presence neither freezes nor moves work.
+	Personal       bool            `json:"personal,omitempty"`
 	Laptop         bool            `json:"laptop"`
 	Desktop        bool            `json:"desktop"`
 	Enrollment     bool            `json:"enrollment,omitempty"`
@@ -371,7 +375,14 @@ func (c ServiceConfig) ServiceText() string {
 	for _, v := range vals {
 		args += "<string>" + html.EscapeString(v) + "</string>"
 	}
-	return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>local.mycelium." + c.Role + "</string><key>ProgramArguments</key><array>" + args + "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>StandardOutPath</key><string>" + html.EscapeString(filepath.Join(filepath.Dir(c.Config), "service.log")) + "</string><key>StandardErrorPath</key><string>" + html.EscapeString(filepath.Join(filepath.Dir(c.Config), "service.log")) + "</string></dict></plist>\n"
+	// A clean exit (leave) keeps the service down. SuccessfulExit implies
+	// RunAtLoad, so a personal machine, which the owner's switch starts,
+	// is restarted only after a crash.
+	life := "<key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
+	if c.Personal {
+		life = "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>"
+	}
+	return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>local.mycelium." + c.Role + "</string><key>ProgramArguments</key><array>" + args + "</array>" + life + "<key>StandardOutPath</key><string>" + html.EscapeString(filepath.Join(filepath.Dir(c.Config), "service.log")) + "</string><key>StandardErrorPath</key><string>" + html.EscapeString(filepath.Join(filepath.Dir(c.Config), "service.log")) + "</string></dict></plist>\n"
 }
 
 // Install is only called by an explicit install invocation. Tests use plans or
@@ -555,9 +566,12 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 		return installPreparation{}, err
 	}
 	if original := tx.originals[c.Service]; existing && c.Role == "worker" && original.existed {
-		if err := validateWorkerUnitArgv(installed, original.data); err != nil {
+		var err error
+		legacy, err := migrateWorkerUnitArgv(installed, original.data)
+		if err != nil {
 			return installPreparation{}, err
 		}
+		c = mergeLegacyWorkerSettings(c, installed, legacy)
 	}
 	// Preview effective overrides before publication and check again after reload.
 	if c.Detection.OS == "linux" {
@@ -757,7 +771,11 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 			}
 		}
 		_, err = command(ctx, "launchctl", "bootstrap", "gui/"+strconv.Itoa(os.Getuid()), c.Service)
-		if err == nil {
+		if err == nil && c.Personal {
+			// Nothing starts a personal service at load. Install starts it once,
+			// so setup proves it runs; the owner's switch decides after that.
+			err = tx.manager.activity(ctx, tx.units[0], true, false)
+		} else if err == nil {
 			err = tx.manager.waitActivity(ctx, tx.units[0], true)
 		}
 		if err == nil {

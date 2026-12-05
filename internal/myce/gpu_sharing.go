@@ -17,7 +17,7 @@ type gpuSharingKey struct {
 }
 
 func sharingKey(j *Job, m *Machine) (gpuSharingKey, bool) {
-	if m == nil || !m.UnifiedMemory || m.Device == "" || j.Spec.Needs.cpuOnly() || j.Spec.Needs.Model != "" ||
+	if m == nil || !m.UnifiedMemory || m.Device == "" || j.Spec.Needs.cpuOnly() ||
 		j.Spec.ExtensionCheck != nil || len(j.AllocatedDevices) > 1 || j.Batch != nil && (j.Batch.Concurrency != 1 || len(j.Batch.Pieces) != 1) {
 		return gpuSharingKey{}, false
 	}
@@ -73,27 +73,6 @@ func (q *Queue) gpuSharingRestriction(j *Job, m *Machine) gpuSharingKey {
 		return key
 	}
 	return gpuSharingKey{}
-}
-
-func (k gpuSharingKey) conflicts(holder *Job, m *Machine) bool {
-	if k.Device == "" {
-		return false
-	}
-	other, ok := sharingKey(holder, m)
-	return ok && k == other
-}
-
-func (q *Queue) gpuSharingBlocked(j *Job, m *Machine) bool {
-	restriction := q.gpuSharingRestriction(j, m)
-	if restriction.Device == "" {
-		return false
-	}
-	for _, holder := range q.liveJobs() {
-		if holder.ID != j.ID && batchReservesCapacity(holder) && batchOnTarget(holder, m) && restriction.conflicts(holder, m) {
-			return true
-		}
-	}
-	return false
 }
 
 // Queue-clock start and exact attempt identity are already fenced by Started.

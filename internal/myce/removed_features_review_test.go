@@ -43,31 +43,6 @@ func TestRetiredModelCachePreservesUnownedFiles(t *testing.T) {
 	}
 }
 
-// A job accepted before NAS output delivery was removed still returns its
-// outputs through the queue store.
-func TestLegacyOutputDeliveryJobKeepsQueueResultTransport(t *testing.T) {
-	q, _ := fixture(t)
-	s := spec("experiment")
-	s.Resumable = false
-	j := submit(t, q, s)
-	if err := q.update(func() error {
-		seed := q.touchJob(j.ID)
-		seed.Spec.OutputDelivery = "async_nas"
-		seed.Spec.Outputs = map[string]string{"out.txt": "out"}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	m := machine("old-output-worker", "fake")
-	assigned := check(t, q, m, nil).Job
-	if assigned == nil || assigned.ID != j.ID {
-		t.Fatal("legacy job was not assigned", assigned)
-	}
-	if !assigned.storedFileResults() {
-		t.Fatal("retired NAS job was assigned without any queue result transport")
-	}
-}
-
 // Disk pressure on the default model cache root leaves a worker that can
 // restart: the format marker survives.
 func TestRetiredModelCacheLeavesWorkerRestartable(t *testing.T) {

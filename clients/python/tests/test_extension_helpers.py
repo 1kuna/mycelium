@@ -193,9 +193,11 @@ class ExtensionClientTests(unittest.TestCase):
         # Retry ownership now lives in submit itself, shared by both entry points.
         with patch.object(client, "_call", side_effect=[URLError("lost response"), {"id": "original"}]) as submit:
             with patch.object(client, "wait", return_value={"id": "original", "state": "succeeded"}):
-                client.submit_and_wait(spec)
+                client.submit_and_wait(spec, notify="orch")
                 self.assertEqual(submit.call_count, 2)
                 self.assertEqual(submit.call_args_list[0], submit.call_args_list[1])
+                self.assertEqual(submit.call_args.args[1], "/api/jobs/notify")
+                self.assertEqual(submit.call_args.kwargs["headers"], {"X-Myce-Completion-Target": "orch"})
         with patch.object(client, "_call", side_effect=APIError(409, "conflict")) as submit:
             with self.assertRaises(APIError):
                 client.submit_and_wait(spec)
@@ -256,10 +258,11 @@ class ExtensionClientTests(unittest.TestCase):
                  patch.object(client, "submit_and_wait", return_value=job) as submit, \
                  patch.object(client, "_download_ref") as download:
                 self.assertEqual(client.run("example@1", inputs={"input.json": "local.json"},
-                    outputs=directory, project="demo", class_="batch", key="stable", timeout=5), job)
+                    outputs=directory, project="demo", class_="batch", key="stable", timeout=5, notify="orch"), job)
                 upload.assert_called_once_with("local.json", project="demo", class_="batch")
                 submit.assert_called_once_with({"name": "example@1", "project": "demo", "class": "batch",
-                    "extension": "example@1", "submission_key": "stable", "authoring_origin": "extension", "files": {"input.json": ref}}, timeout=5)
+                    "extension": "example@1", "submission_key": "stable", "authoring_origin": "extension", "files": {"input.json": ref}},
+                    timeout=5, notify="orch")
                 download.assert_called_once_with(ref, Path(directory).absolute() / "result.json")
 
     def test_run_consumes_whole_parent_binding(self):

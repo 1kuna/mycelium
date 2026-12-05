@@ -5,6 +5,8 @@ import (
 	"log"
 	"slices"
 	"time"
+
+	"mycelium/internal/placement"
 )
 
 // Budget includes up to 15s accelerator TERM grace, 120s cleanup escalation,
@@ -137,44 +139,6 @@ func withdrawnOfferGivenUp(j *Job, now time.Time) bool {
 	return j.State == "stopping" && j.StartedAt == nil && j.Spec.Priority == "production" && !cancelled(j) && expired(j.Spec.GiveUpAt, now)
 }
 
-func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {
-	if h := q.diskWait(j, "", scans...); h != nil {
-		return h.Detail
-	}
-	machines := q.planningMachines(scans...)
-	for _, m := range machines {
-		if !q.projectAllows(j.Spec.Project, m.ID) || !j.Spec.allowsMachine(m.ID) || !jobBackendAllows(j, m.GPU) {
-			continue
-		}
-		if j.Machine != "" && j.Machine != m.ID {
-			continue
-		}
-		// A matching platform alone does not qualify an extension or satisfy
-		// its OS/architecture target. Explain only routes dispatch can use.
-		if !jobTargetMatches(j, m) || len(extensionJobs(j, m, true)) == 0 {
-			continue
-		}
-		host := hostID(m)
-		if h := q.startupReleaseHold(host); h.Kind != "" {
-			return h.Detail
-		}
-		if q.maintenanceBlocked(host) {
-			if q.s.HostMaintenance[host].Mode == "drained" {
-				return "waiting for drained host " + host + " to return"
-			}
-			return "host " + host + " in planned maintenance"
-		}
-		if j.State == "queued" {
-			continue
-		}
-		if m.Gone || q.unreported[m.ID] {
-			return "waiting for worker " + m.ID + " to report"
-		}
-		return "waiting for command start on " + m.ID + " (preparing environment or command)"
-	}
-	return q.waitReason(j)
-}
-
 // Expire before planning any new reclaim or assignment. Release custody is independent.
 func (q *Queue) maintainStartDeadlines() {
 	now := q.clock.Now()
@@ -186,45 +150,34 @@ func (q *Queue) maintainStartDeadlines() {
 			}
 		}
 	}
-	// Resolve the backlog in one immutable planning pass. Deadline transitions
-	// below can change jobs, so discard this evidence cache before applying them.
-	type capacityStatus struct{ waiting, ready, rearm bool }
-	capacity := func() map[*Job]capacityStatus {
-		previous := q.memoryPlanning
-		q.memoryPlanning = newMemoryPlanningCache()
-		defer func() { q.memoryPlanning = previous }()
-		scan := q.placementScan()
-		status := map[*Job]capacityStatus{}
-		for _, j := range q.liveJobs() {
-			if j.State == "queued" && j.Spec.StartBy != nil && !absoluteStartBy(j) {
-				waiting, ready := q.queuedCapacityStatus(j, scan)
-				// Fence planning sizes the backlog. Keep it off ordinary check-ins;
-				// only an expired production budget needs this final expiry guard.
-				rearm := false
-				if ready && j.Spec.Priority == "production" && !j.Spec.childFanOut() && expired(j.Spec.StartBy, now) {
-					if q.hostBackfillWaitingReason(j, scan) != "" {
-						waiting, ready = true, false
-						rearm = true
-					}
-				}
-				status[j] = capacityStatus{waiting, ready, rearm}
-			}
-		}
-		return status
-	}()
+	// Relative startup time excludes time waiting for schedulable room.
+	// Use the same plan as dispatch, including rank fences and planned releases.
+	var plan placement.Plan
+	var starts map[string]bool
 	for _, j := range q.liveJobs() {
-		if status, ok := capacity[j]; ok {
-			if j.StartCapacityWaiting != status.waiting || j.StartCapacityWaiting && status.ready || status.rearm {
+		if j.State == "queued" && j.Spec.StartBy != nil {
+			plan, _ = q.planPlacement()
+			starts = make(map[string]bool, len(plan.Starts))
+			for _, start := range plan.Starts {
+				starts[start.Job] = true
+			}
+			break
+		}
+	}
+	for _, j := range q.liveJobs() {
+		if j.State == "queued" && j.Spec.StartBy != nil && !absoluteStartBy(j) {
+			why := plan.Waiting[j.ID]
+			waiting := why.Kind == placement.WaitingForRoom && why.Code != "silent" && why.Code != "memory_unknown" ||
+				j.Spec.Priority == "production" && (why.Code == hostMaintenanceJobHold || why.Code == "machine_off" || why.Code == "card_off") ||
+				why.Code == "release" || why.Code == "move" || why.Code == "rank"
+			if j.StartCapacityWaiting != waiting {
 				q.touchJob(j.ID)
+				if j.StartCapacityWaiting && (starts[j.ID] || why.Kind == placement.Preparing) {
+					deadline := now.Add(startCapacityBudget(j))
+					j.Spec.StartBy = &deadline
+				}
+				j.StartCapacityWaiting = waiting
 			}
-			if (j.StartCapacityWaiting && status.ready || status.rearm) && j.Spec.StartBy != nil {
-				// Capacity recovered before dispatch. Restore startup time without
-				// hiding a later unavailable/disabled-route diagnosis. Re-arm a
-				// fenced expiry too, bounding fence checks to once per budget.
-				deadline := now.Add(startCapacityBudget(j))
-				j.Spec.StartBy = &deadline
-			}
-			j.StartCapacityWaiting = status.waiting
 		} else if j.State == "stopping" && j.StartedAt == nil {
 			waiting := q.offLimitsReleaseWait(j, now)
 			if j.StartCapacityWaiting != waiting {
@@ -257,7 +210,10 @@ func (q *Queue) maintainStartDeadlines() {
 			continue
 		}
 		q.touchJob(j.ID)
-		reason := q.startWaitingReason(j)
+		reason := holdReason(plannerHold(plan.Waiting[j.ID]))
+		if j.State != "queued" {
+			reason = "waiting for command start"
+		}
 		if j.State == "queued" && expired(j.Spec.GiveUpAt, now) && j.Spec.GiveUpAt.Before(*j.Spec.StartBy) {
 			j.State = "failed"
 			j.Reason = "give-up time reached"
@@ -437,7 +393,7 @@ func (q *Queue) startPlacementPolicyRejection(j *Job) string {
 	case !cpuFits(j, m):
 		return "cpu_fit"
 	}
-	if j.StartedAt == nil && j.Spec.Needs.Model == "" {
+	if j.StartedAt == nil {
 		root := storageRootBlock(j, m)
 		if root.Reason == mountProbePending {
 			return startStorageProbePending

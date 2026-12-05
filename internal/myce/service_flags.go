@@ -95,21 +95,6 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 	}
 }
 
-// RetiredServiceFlags are flags of features removed under MY-69 that units
-// written by earlier releases can still pass. Runtime commands accept and
-// ignore them for one release; the installer drops them when it compares or
-// rewrites a unit.
-var RetiredServiceFlags = []string{"output-delivery-root", "model-config", "model-listen", "model-advertise"}
-
-// BindRetiredServiceFlags accepts each retired flag and discards its value.
-func BindRetiredServiceFlags(f *flag.FlagSet) {
-	for _, name := range RetiredServiceFlags {
-		if f.Lookup(name) == nil {
-			f.String(name, "", "retired (MY-69); ignored")
-		}
-	}
-}
-
 // ServiceFlagValues renders saved settings in their flag spelling.
 func (c ServiceConfig) ServiceFlagValues() map[string]string {
 	f := flag.NewFlagSet("saved", flag.ContinueOnError)

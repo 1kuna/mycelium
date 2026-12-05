@@ -52,7 +52,8 @@ func ValidCompletionTarget(name string) bool { return completionTargetPattern.Ma
 // webhookUndelivered covers pending and exhausted deliveries: both stay in
 // the index so status can report exhausted ones without a history scan.
 func webhookUndelivered(j *Job) bool {
-	if j == nil || j.Completion == nil || !terminal(j.State) {
+	// Older queues copied the parent's binding onto pieces.
+	if j == nil || j.Batch != nil || j.Completion == nil || !terminal(j.State) {
 		return false
 	}
 	c := j.Completion
@@ -98,6 +99,15 @@ func (q *Queue) readyCompletionWebhook(id string, now time.Time) (*Job, time.Tim
 	j := q.observationJob(id)
 	if !webhookPending(j) {
 		return nil, time.Time{}
+	}
+	// Cancellation and fail-fast can settle the parent while a piece is
+	// still stopping. The piece's next state change wakes the delivery loop.
+	if j.FanOut != nil && j.State != "succeeded" {
+		for _, childID := range j.FanOut.Children {
+			if child := q.s.Jobs[childID]; child != nil && !terminal(child.State) {
+				return nil, time.Time{}
+			}
+		}
 	}
 	if at := j.Completion.WebhookRetryAt; at != nil && now.Before(*at) {
 		return nil, *at
@@ -264,7 +274,7 @@ type NotifyStatus struct {
 
 func notifyStatus(j *Job) *NotifyStatus {
 	c := j.Completion
-	if c == nil || c.WebhookTarget == "" {
+	if j.Batch != nil || c == nil || c.WebhookTarget == "" {
 		return nil
 	}
 	out := &NotifyStatus{Target: c.WebhookTarget, Failures: c.WebhookFailures, Error: c.WebhookError, RetryAt: c.WebhookRetryAt, At: c.DeliveredAt}

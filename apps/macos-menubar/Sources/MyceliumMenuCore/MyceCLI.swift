@@ -1,8 +1,9 @@
 import Foundation
 
-/// The only way the app talks to Mycelium: the installed `myce` command and
-/// its JSON output. The app never reads Mycelium's config files, tokens or
-/// database; `myce` resolves its own authority.
+/// How the app talks to Mycelium: the installed `myce` command and its JSON
+/// output, plus launchd for the worker service. The app never reads
+/// Mycelium's config files, tokens or database; `myce` resolves its own
+/// authority.
 public struct MyceCLI: Sendable {
     public var executable: URL
 
@@ -108,5 +109,12 @@ private final class ProcessBox: @unchecked Sendable {
     func timeOut() {
         lock.withLock { timedOut = true }
         if process.isRunning { process.terminate() }
+    }
+}
+
+extension String {
+    var nonEmpty: String? {
+        let t = trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
     }
 }

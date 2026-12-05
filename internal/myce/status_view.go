@@ -358,7 +358,10 @@ func (q *Queue) projectJob(stored *Job, placement queuePlacement, forStatus bool
 	}
 	if !forStatus || j.State != "queued" {
 		if budget := q.startStatusBudget(j); budget != "" {
-			j.Reason = q.startWaitingReason(j) + "; " + budget
+			j.Reason = budget
+			if j.State == "queued" && placement.hold != nil {
+				j.Reason = holdReason(placement.hold) + "; " + budget
+			}
 		}
 	}
 	projectReleasedJobReason(j)
@@ -421,7 +424,6 @@ func (q *Queue) projectStatusJob(stored *Job, placement queuePlacement, receipt 
 
 func (q *Queue) projectJobDiagnostics(j *Job, wait *Hold, forStatus, jobReply bool) {
 	projectCommandStarted(j)
-	j.YieldPlan = q.yieldProjection(j)
 	if j.State == "queued" {
 		if forStatus {
 			j.Reason = q.statusWaitingReason(j, wait)
@@ -443,6 +445,9 @@ func (q *Queue) projectJobDiagnostics(j *Job, wait *Hold, forStatus, jobReply bo
 		// Status projection owns a fully detached view. Redaction can reuse
 		// its fields without another JSON round-trip for every job.
 		*j = statusJobValue(j)
+		if q.statusResume[j.ID] {
+			j.Finding.Action = "myce resume " + j.ID
+		}
 		if !jobReply && j.Cancellation != nil {
 			ack := *j.Cancellation
 			ack.SubmissionKey = nil

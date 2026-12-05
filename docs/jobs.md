@@ -224,9 +224,8 @@ alternative. A quarantined device still needs its own clearance.
 
 Queued production jobs, including stages waiting on `after:`, are protected
 from drains and upgrades: a planned drain keeps at least one host able to start
-each one. Submit later stages up front with `after:`. Production leases were
-removed (MY-69); `myce fleet lease` and the lease routes return
-`production_lease_removed`.
+each one. Submit later stages up front with `after:`. The removed lease command
+and routes receive generic unknown-command or unknown-route errors.
 
 ## Logs, ledger and waiting
 
@@ -239,5 +238,5 @@ safe to repeat. `myce ledger JOB` prints the job's execution history as JSON.
 ## Containers
 
 Managed Docker was retired ([MY-49](DECISIONS.md#my-49)); `run.docker*` fields
-are refused with `job_docker_retired`. Run the software natively with a locked
-environment and [native sidecars](services.md).
+receive the generic unknown-field error. Run the software natively with a
+locked environment and [native sidecars](services.md).

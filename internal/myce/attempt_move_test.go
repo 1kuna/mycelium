@@ -45,7 +45,8 @@ func TestMovePathCauses(t *testing.T) {
 		running bool // the cause must leave the attempt alone
 	}{
 		{cause: priorityPreemptionCause, grace: save, end: "queued", trigger: inUpdate(func(q *Queue, j *Job, _ Machine) {
-			q.stopBatchFor(j, &Job{ID: "demand", Spec: urgent})
+			demand := &Job{ID: "demand", Spec: urgent}
+			q.moveAttempt(j, moveOrder{cause: priorityPreemptionCause, why: priorityPreemptionCause, stop: q.preemption(demand, j.ID), demand: &demand.Spec})
 		})},
 		{cause: "lower tier", project: "urgent", running: true, trigger: inUpdate(func(q *Queue, j *Job, _ Machine) {
 			lower := spec("experiment")
@@ -167,11 +168,16 @@ func TestMovePathCauses(t *testing.T) {
 			if got.State != tc.end || got.InfrastructureRetries != tc.retries || got.Losses != tc.losses {
 				t.Fatalf("state=%s reason=%q retries=%d losses=%d", got.State, got.Reason, got.InfrastructureRetries, got.Losses)
 			}
-			// The old attempt's late success never counts, even once the next
-			// attempt runs elsewhere: it is refused and commits no outcome. A
-			// cancelled job takes it only as a release receipt.
+			// The old attempt's late success never counts once the next
+			// attempt runs. A cancelled job takes it only as a release receipt.
 			if tc.end == "queued" {
-				if next := check(t, q, machine("two", "fake"), nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
+				target := machine("two", "fake")
+				switch tc.cause {
+				case priorityPreemptionCause, memoryPressureCause, causeUpgrade, causeInterrupted:
+					// The synthetic stop leaves this route eligible after release.
+					target = m
+				}
+				if next := check(t, q, target, nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
 					t.Fatalf("no next attempt: %+v", next)
 				}
 			}
@@ -186,6 +192,33 @@ func TestMovePathCauses(t *testing.T) {
 	}
 }
 
+func TestCancelOverridesPlannedMove(t *testing.T) {
+	q, clock := fixture(t)
+	m := machine("one", "fake")
+	run := startedProduction(t, q, m, spec("production"))
+	if _, err := q.ChangeHostMaintenance(m.ID, HostMaintenanceRequest{Action: "disable", Stop: true}); err != nil {
+		t.Fatal(err)
+	}
+	planned := job(t, q, run.ID)
+	if planned.State != "stopping" || attemptMove(planned) != moveMaintenance {
+		t.Fatalf("maintenance did not request a move: state=%s move=%q", planned.State, attemptMove(planned))
+	}
+	if err := q.Cancel(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	cancelledJob := job(t, q, run.ID)
+	copy := cancelledJob.Copies[len(cancelledJob.Copies)-1]
+	if copy.StopCause != causeCancel || copy.MoveReason != "" {
+		t.Fatalf("cancel did not supersede planned move: cause=%q move=%q", copy.StopCause, copy.MoveReason)
+	}
+
+	clock.Advance(cancelledJob.StopAt.Sub(clock.Now()))
+	directive := q.stoppingAttemptDirective(cancelledJob)
+	if !directive.Stop || !directive.Kill || !directive.UserCancel || directive.MoveReason != "" || attemptResultMoves(directive, &Result{Error: ownerCheckpointStop, Interrupted: true, PoliteStop: true}) {
+		t.Fatalf("cancelled attempt still looked movable: %+v", directive)
+	}
+}
+
 func startedProduction(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 	t.Helper()
 	submit(t, q, s)
@@ -197,6 +230,83 @@ func startedProduction(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 		t.Fatal(err)
 	}
 	return run
+}
+
+func TestReleasedSaveKeepsPublicationAcrossCheckins(t *testing.T) {
+	for _, m := range []Machine{machine("single-device", "fake"), m3Machine()} {
+		t.Run(m.ID, func(t *testing.T) {
+			q, clock := fixture(t)
+			m.MaxJobs = 1
+			m.Capabilities = append(m.Capabilities, localFilesProtocol, saveAndExitCapability)
+			s := spec("experiment")
+			s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+			run := startedProduction(t, q, m, s)
+			submit(t, q, spec("experiment"))
+			clock.Advance(time.Second)
+			demand := submit(t, q, spec("experiment"))
+			// Drive a scarce-host move so the younger of two equal-rank jobs
+			// can claim the slot while the stopped attempt publishes its save.
+			if err := q.update(func() error {
+				stop := q.preemption(demand, run.ID)
+				stop.Cause = scarceHostYieldCause
+				if !q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: scarceHostYieldCause, stop: stop, demand: &demand.Spec, why: "yielding"}) {
+					return errors.New("save-and-exit was not requested")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if next := assignedJob(machineCheck(t, q, m, run)); next != nil {
+				t.Fatalf("admitted %s before release", next.ID)
+			}
+			release := result(run, false)
+			release.ReleaseOnly, release.Interrupted = true, true
+			if err := q.Complete(release); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(time.Second)
+			reply, err := q.Checkin(Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol,
+				Attempts: []AttemptReport{{Execution: runExecution(run), Session: run.Session}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next := assignedJob(reply); next == nil || next.ID != demand.ID {
+				t.Errorf("released capacity did not go to the job that requested it: offer=%v", next)
+			}
+			machineCheck(t, q, m) // A snapshot without the publisher proves nothing about its files.
+			if pending := job(t, q, run.ID); pending.State != "stopping" || !pending.ReleaseConfirmed {
+				t.Fatalf("omission changed file custody: state=%s released=%t", pending.State, pending.ReleaseConfirmed)
+			}
+		})
+	}
+}
+
+func TestPriorityReleaseKeepsQueueOrder(t *testing.T) {
+	q, clock := fixture(t)
+	m := machine("single-device", "fake")
+	m.MaxJobs = 1
+	run := startedProduction(t, q, m, spec("experiment"))
+	demand := submit(t, q, spec("production"))
+	clock.Advance(time.Second)
+	front := submit(t, q, spec("production"))
+	if err := q.update(func() error {
+		if stop := priorityStop(q.s.Jobs[run.ID]); stop == nil || stop.Cause != priorityPreemptionCause || stop.Demand != demand.ID {
+			return errors.New("the first production job did not request the priority stop")
+		}
+		q.s.Front++
+		q.touchJob(front.ID).Front = q.s.Front
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	release := result(run, false)
+	release.ReleaseOnly, release.Interrupted = true, true
+	if err := q.Complete(release); err != nil {
+		t.Fatal(err)
+	}
+	if next := assignedJob(machineCheck(t, q, m)); next == nil || next.ID != front.ID {
+		t.Fatalf("released capacity did not go to the production job at the front: offer=%v", next)
+	}
 }
 
 func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
@@ -243,7 +353,7 @@ func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
 			if mode == "leave-during-verification" {
 				verifying, resume := make(chan struct{}), make(chan struct{})
 				resumeVerification := sync.OnceFunc(func() { close(resume) })
-				q.files.syncDir = func(string) error {
+				q.files.SyncDir = func(string) error {
 					close(verifying)
 					<-resume
 					return nil
@@ -378,7 +488,11 @@ func TestMovePathKeepsCancelledXPUDeadline(t *testing.T) {
 	}
 	urgent := spec("experiment")
 	urgent.Project = "urgent"
-	if err := q.update(func() error { q.stopBatchFor(q.touchJob(run.ID), &Job{ID: "demand", Spec: urgent}); return nil }); err != nil {
+	if err := q.update(func() error {
+		demand := &Job{ID: "demand", Spec: urgent}
+		q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: priorityPreemptionCause, why: priorityPreemptionCause, stop: q.preemption(demand, run.ID), demand: &demand.Spec})
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if got := job(t, q, run.ID); got.StopAt == nil || !got.StopAt.Equal(deadline) {

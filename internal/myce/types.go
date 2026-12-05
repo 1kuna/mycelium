@@ -155,11 +155,10 @@ type Spec struct {
 	// Typed placement reasons keep the corresponding authored selector strict.
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
-	Portable       bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
-	OutputDelivery string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"` // Removed (MY-69); refused at submission for one release.
-	Isolation      string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
-	Reason         string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
-	SharedInputs   map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
+	Portable     bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
+	Isolation    string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
+	Reason       string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
+	SharedInputs map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	// ModelSnapshots name exact hub snapshots exposed read-only as MYCE_MODEL_<NAME>.
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 	// PrepareSource extracts the validated CLI snapshot before member launch,
@@ -221,9 +220,6 @@ type Spec struct {
 }
 
 func (s Spec) Validate() error {
-	if s.Run.AsksForDocker() {
-		return reject("job_docker_retired", ErrDockerRetired)
-	}
 	if s.AuthoringOrigin != "" && s.Origin() != s.AuthoringOrigin {
 		return reject("job_execution_invalid", errors.New("authoring_origin must be a supported reader label"))
 	}
@@ -266,12 +262,6 @@ func (s Spec) Validate() error {
 	}
 	if err := validateLocalFirst(s); err != nil {
 		return err
-	}
-	if s.OutputDelivery != "" {
-		return reject("output_delivery_removed", nil)
-	}
-	if s.Needs.Model != "" {
-		return reject("model_endpoint_removed", nil)
 	}
 	if err := ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
 		return reject("job_execution_invalid", err)
@@ -354,7 +344,7 @@ func (s Spec) Validate() error {
 		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
+	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
 		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
 	}
 	// A missing figure is estimated by the queue, not a
@@ -499,12 +489,11 @@ type Job struct {
 	ResourceAttemptsDropped int                    `json:"resource_attempts_dropped,omitempty"`
 	Hold                    *Hold                  `json:"hold,omitempty"`
 	// Finding is derived on each read and never persisted; see JobFinding.
-	Finding             *JobFinding            `json:"finding,omitempty"`
-	NativeCheckFailures []NativeCheckFailure   `json:"native_check_failures,omitempty"`
-	WallTime            *WallTimeStatus        `json:"wall_time,omitempty"`
-	YieldPlan           *ScarceYieldProjection `json:"yield_plan,omitempty"`
-	ScarceHostYield     *ScarceHostYield       `json:"scarce_host_yield,omitempty"`
-	YieldGeneration     int64                  `json:"yield_generation,omitempty"`
+	Finding             *JobFinding          `json:"finding,omitempty"`
+	NativeCheckFailures []NativeCheckFailure `json:"native_check_failures,omitempty"`
+	WallTime            *WallTimeStatus      `json:"wall_time,omitempty"`
+	ScarceHostYield     *ScarceHostYield     `json:"scarce_host_yield,omitempty"`
+	YieldGeneration     int64                `json:"yield_generation,omitempty"`
 	// The target that wrote the newest accepted checkpoint generation (#1437).
 	CheckpointTarget *CheckpointOrigin `json:"checkpoint_target,omitempty"`
 	FaultEvidence    []*FaultEvidence  `json:"fault_evidence,omitempty"`
@@ -541,7 +530,6 @@ type Job struct {
 	VariantEligibility  []VariantEligibility `json:"variant_eligibility,omitempty"`
 	VariantAdvice       []string             `json:"variant_advice,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
-	PlacementNotice     *PlacementNotice     `json:"placement_notice,omitempty"`
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
 	Liveness            *AttemptLiveness     `json:"liveness,omitempty"`
@@ -871,6 +859,7 @@ type Checkin struct {
 }
 type Reply struct {
 	OwnerFreeze                bool                         `json:"owner_freeze,omitempty"`
+	PublicationRelease         bool                         `json:"publication_release,omitempty"`
 	MemoryShadowSettings       *memoryShadowSettings        `json:"memory_shadow_settings,omitempty"`
 	NativeLaunchProtocol       string                       `json:"native_launch_protocol,omitempty"`
 	DeviceRecoveryProtocol     string                       `json:"device_recovery_protocol,omitempty"`
@@ -986,6 +975,7 @@ type Result struct {
 	ExtensionUnavailable      bool                 `json:"extension_unavailable,omitempty"`
 	OperatorStop              bool                 `json:"operator_stop,omitempty"`
 	ReleaseOnly               bool                 `json:"release_only,omitempty"`
+	PublicationPending        bool                 `json:"publication_pending,omitempty"` // Release receipt with final files still owed.
 	Forced                    bool                 `json:"forced,omitempty"`
 	ReleasePending            bool                 `json:"release_pending,omitempty"`
 	Machine                   string               `json:"machine"`
@@ -1008,15 +998,16 @@ type RestartGraceStatus struct {
 }
 
 type Snapshot struct {
-	Idle                *IdleReport          `json:"idle,omitempty"`
-	Summary             *StatusSummary       `json:"summary,omitempty"`
-	Efficiency          *EfficiencyReport    `json:"efficiency,omitempty"`
+	Idle    *IdleReport    `json:"idle,omitempty"`
+	Summary *StatusSummary `json:"summary,omitempty"`
+
 	EvidenceRetention   *EvidenceRetention   `json:"evidence_retention,omitempty"`
 	Freshness           *SnapshotFreshness   `json:"freshness,omitempty"`
 	RestartGrace        *RestartGraceStatus  `json:"restart_grace,omitempty"`
 	StorageObservations []StorageObservation `json:"storage_observations,omitempty"`
 	JobsPage            *StatusJobsPage      `json:"jobs_page,omitempty"`
 	RequestLatencies    []RequestLatency     `json:"request_latencies,omitempty"`
+	RejectedRequests    []RejectedRequest    `json:"rejected_requests,omitempty"`
 	Reservations        []Reservation        `json:"reservations,omitempty"`
 	ComponentExclusions []ComponentExclusion `json:"component_exclusions,omitempty"`
 	DeviceMaintenance   []DeviceMaintenance  `json:"device_maintenance,omitempty"`

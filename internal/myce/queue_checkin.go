@@ -84,6 +84,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	preparedMachine.EphemeralRefusal = c.ephemeralRefusal
 	preparedMachine.FleetProofIssue = c.fleetProofIssue
 	reply := Reply{OwnerFreeze: true, NativeLaunchProtocol: nativeLaunchProtocol, AttemptProtocol: keyedAttemptProtocol, WorkerDiskBudgetProtocol: workerDiskBudgetProtocol, WorkerDiskHeadroomProtocol: workerDiskHeadroomProtocol, WorkerDiskTrendProtocol: workerDiskTrendProtocol, DeviceHealthProtocol: deviceHealthProtocol, DeviceRecoveryProtocol: deviceRecoveryProtocol, HostMountProgressProtocol: hostMountProgressProtocol, DeviceTelemetryProtocol: deviceTelemetryProtocol, HostProbeProtocol: hostProbeProtocol, ProbeMemoryProtocol: probeMemoryProtocol, HostMemorySampleProtocol: hostMemorySampleProtocol, UnifiedMemoryProtocol: unifiedMemoryProtocol, HostCollectionProtocol: hostCollectionProtocol, HostHygieneProtocol: hostHygieneProtocol, HostForeignProtocol: hostForeignProtocol, ToolInventoryProtocol: toolInventoryProtocol, FileCheckpoints: q.fileCheckpoints, CheckpointRoot: q.root}
+	reply.PublicationRelease = true
 	q.kickCheckpointShards()
 	reports := c.Attempts
 	progresses := make([]attemptProgress, len(reports))
@@ -379,9 +380,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.withdrawUnavailable(&m)
 		q.acceptFaultEvidence(&m)
 		q.quarantineDeviceAttempts(&m)
-		if m.memoryShadowOrder == healthReportOrder {
-			q.stopShortMemoryPool(&m, memoryReceivedAt, c.period)
-		}
 		q.observeRestartService(c.contact)
 		// Reservation accounting and offers share a writer's comparisons.
 		// A detached status projection does not persist admission evidence.
@@ -433,7 +431,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			boundPreparationStops()
 			if len(reply.EnvironmentPlan) == 0 {
-				reply.EnvironmentPlan = q.issueEnvironmentOffer(q.checkinEnvironmentOffer(&m))
+				reply.EnvironmentPlan = q.redeliverPreparation(&m)
 			}
 			for _, target := range q.machineTargets(&m) {
 				reply.ExtensionQualificationPlan = append(reply.ExtensionQualificationPlan, q.extensionQualificationPlan(target)...)
@@ -464,46 +462,33 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 
 		if len(reports) != 0 {
-
 			seen := map[attemptKey]bool{}
+			busy := false
 			for i := range reports {
 				a := q.reconcileAttemptReport(&m, &reports[i], progresses[i])
 				reply.Attempts = append(reply.Attempts, a)
 				seen[attemptKey{a.ID, a.Attempt, a.Session}] = true
+				busy = busy || !releasedAttempt(q.s.Jobs[a.ID], m.ID, a)
 			}
-			// A report for another key neither acknowledges an omitted stop nor
-			// hides it. Keep every outstanding control individually addressed.
-			for _, j := range q.liveJobs() {
-				if j.Machine == m.ID && j.Session == m.Session && j.State == "stopping" && !seen[attemptKey{j.ID, j.Attempt, j.Session}] {
-					if j.ReleaseConfirmed {
-						q.retry(j, j.Reason)
-						continue
+			if busy || m.Leaving {
+				// A report for another key neither acknowledges an omitted stop
+				// nor hides it. Keep outstanding cleanup individually addressed.
+				for _, j := range q.liveJobs() {
+					if j.Machine == m.ID && j.Session == m.Session && j.State == "stopping" && !j.ReleaseConfirmed && !seen[jobKey(*j)] {
+						reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
 					}
-					reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
 				}
+				return nil
 			}
-			return nil
 		}
-		// Re-deliver an assignment if its HTTP response was lost before startup.
 
+		// Re-deliver live assignments and cleanup. A released attempt awaiting
+		// final publication no longer occupies the worker's execution slot.
 		for _, j := range q.liveJobs() {
-			if j.State == "running" && j.ReleaseConfirmed {
-				continue // Final result publication is not an execution offer.
-			}
-			if j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping") {
+			if j.Machine == m.ID && j.Session == m.Session && batchReservesCapacity(j) {
 				if j.State == "stopping" {
-					// Omission only finishes a keyed stop after an exact release ack.
-					if !j.ReleaseConfirmed {
-						reply.Attempts = []AttemptDirective{q.stoppingAttemptDirective(j)}
-						return nil
-					}
-					if cancelled(j) {
-						q.settleRelease(Result{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session}, false)
-						q.finishCancellation(j)
-					} else {
-						q.retry(j, j.Reason)
-					}
-					break
+					reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
+					return nil
 				}
 				if jobPaused(j) || c.Recovering || q.maintenanceBlocked(hostID(&m)) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
 					return nil

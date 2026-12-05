@@ -77,15 +77,8 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 	owner := jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
 	preflightLimit := false
 	purpose := ""
-	// A job accepted before NAS output delivery was removed (MY-69) may hold
-	// its only result copy in the previous release's frozen spool. Recover it
-	// from there, exactly as that release did, before the work copy can go.
-	legacySpool, freeze := "", j.Spec.OutputDelivery != ""
-	if freeze {
-		legacySpool = filepath.Join(attemptStorageRoot(j, parent), ".myce-result-spool")
-	}
 	transfer := jobfiles.ResultTransfer{
-		Directory: root, Parent: parent, Exited: true, LegacySpool: legacySpool, FreezeBeforeUpload: freeze,
+		Directory: root, Parent: parent, Exited: true,
 		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
 		Inputs: jobInputFiles(&j), Now: w.Client.clock().Now,
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {

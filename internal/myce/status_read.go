@@ -380,7 +380,6 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 
 	s := q.s
 	if id == "" {
-		v.efficiencyView = q.efficiencyView
 	}
 	healthEvents, externalMemory := s.Health.Events, maps.Clone(s.ExternalMemory)
 	s.Health.Events, s.ExternalMemory = nil, nil
@@ -488,13 +487,23 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 			s.EnrollmentRelease, s.EnrollmentReleaseKey = nil, nil
 		}
 	}
-	// Preserve declaration/custody inputs before receipt minimization. Build
-	// the descendant index and project cancellation only after unlocking.
+	// Use the original job and release obligations for control guidance.
+	// Receipt minimization drops the checkpoint path and host release fences.
 	cancellations := map[string]cancellationObservationInput{}
 	cancellationSubmissions := map[string]cancellationSubmissionInput{}
 	fullCancellation := false
-	noteCancellation := func(key string) {
-		if original := q.s.Jobs[key]; original != nil && (original.CancelledAt != nil || original.FanOut != nil) {
+	noteCustody := func(key string) {
+		original := q.s.Jobs[key]
+		if original == nil {
+			return
+		}
+		if original.State == "failed" && q.checkJobResume(original, original.PauseRevision) == nil {
+			if v.statusResume == nil {
+				v.statusResume = map[string]bool{}
+			}
+			v.statusResume[key] = true
+		}
+		if original.CancelledAt != nil || original.FanOut != nil {
 			cancellations[key] = cancellationInputs(original)
 			fullCancellation = fullCancellation || original.FanOut != nil
 		}
@@ -502,15 +511,15 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 	if v.observationSelection != nil {
 		for key := range v.observationSelection.ids {
 			if s.Jobs[key] != nil || frozen[key] != nil {
-				noteCancellation(key)
+				noteCustody(key)
 			}
 		}
 	} else {
 		for key := range s.Jobs {
-			noteCancellation(key)
+			noteCustody(key)
 		}
 		for key := range frozen {
-			noteCancellation(key)
+			noteCustody(key)
 		}
 	}
 	if selected != nil {
@@ -576,9 +585,6 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 	}
 	unlockRequest()
 	q.capturedRead(id)
-	if v.efficiencyView != nil {
-		v.efficiencyView = copyObservationValue(reflect.ValueOf(v.efficiencyView)).Interface().(*EfficiencyReport)
-	}
 	if err == nil {
 		err = requestContext(contexts).Err()
 	}
@@ -882,6 +888,7 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 		}
 		out := v.projectSnapshot(true)
 		out.QueueCapabilities = q.queueCapabilities()
+		out.RejectedRequests = q.rejectedRequests.snapshot()
 		out.Machines = dropReplacedStatusMachines(out.Machines)
 		out.Summary, out.HealthAlertDelivery = summary, delivery
 		out.Freshness = q.snapshotFreshness(readCommitted(v.clock), false)
@@ -913,14 +920,12 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 	out := v.projectSnapshot(true, &q.requestBudgets)
 	out.QueueCapabilities = q.queueCapabilities()
 	out.RequestLatencies = q.requestLatencies.snapshot()
+	out.RejectedRequests = q.rejectedRequests.snapshot()
 	if options.includes("usage") {
 		out.Usage, err = v.readUsage(q.usageReader, out.Now.Add(-7*24*time.Hour), ctx)
 	}
 	if err == nil && options != nil && contains(options.sections, "idle") {
 		out.Idle, err = q.readIdleStatus(ctx, options, out.Now)
-	}
-	if err == nil && options != nil && contains(options.sections, "efficiency") {
-		out.Efficiency, err = q.efficiencyStatus(ctx, out.Efficiency, out.Now)
 	}
 	trimStatusSections(&out, options)
 	if options != nil && !options.full {
@@ -960,7 +965,4 @@ func openUsageReader(path string) (*sql.DB, error) {
 // All diagnostics in one detached generation share one planning index.
 func (v *Queue) initStatusPlanning() {
 	v.memoryPlanning = newMemoryPlanningCache()
-	v.observationScan = v.placementScan()
-	v.observationScan.observationOwner = v
-	v.observationScan.memory = v.memoryPlanning
 }

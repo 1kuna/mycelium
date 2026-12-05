@@ -36,10 +36,6 @@ type rankHost struct {
 	// only with work sized by a comparable measurement, so each project runs
 	// one unit first.
 	peakGB float64
-	// holdsRoom pins current behaviour while a wide higher-ranked job waits
-	// for a running holder: true leaves the freed room idle for it; false
-	// starts lower-ranked work there. The hosts disagree today.
-	holdsRoom bool
 }
 
 func rankDevice(platform, id string, gb float64) Device {
@@ -128,19 +124,19 @@ func rankHosts() []rankHost {
 				m.FreeMemoryGB, m.TotalMemoryGB = 64, 64
 				return m
 			},
-			unit: rankCPU(4), wide: rankCPU(8), never: rankCPU(16), holdsRoom: true,
+			unit: rankCPU(4), wide: rankCPU(8), never: rankCPU(16),
 		},
 		{
 			name: "Mac with measured memory", role: "rank-mac", slots: 2,
 			machine: func() Machine { return rankUnifiedHost("rank-mac", "metal", "darwin", "measured_darwin_memory_v1") },
 			unit:    rankAccelerator(20, 0, 0), wide: rankAccelerator(40, 0, 40), never: rankAccelerator(128, 0, 128),
-			peakGB: 20, holdsRoom: true,
+			peakGB: 20,
 		},
 		{
 			name: "unified-memory CUDA", role: "rank-unified-cuda", slots: 2,
 			machine: func() Machine { return rankUnifiedHost("rank-unified-cuda", "cuda", "linux") },
 			unit:    rankAccelerator(24, 0, 0), wide: rankAccelerator(48, 0, 48), never: rankAccelerator(128, 0, 128),
-			peakGB: 24, holdsRoom: true,
+			peakGB: 24,
 		},
 	}
 }
@@ -314,15 +310,9 @@ func (suite suite) rankOrder(t *testing.T) {
 				f.expectRunning(h.role, running, holder...)
 				wide := f.rankJobs(h.wide, rankHigh, "wide-high", 1)
 				low := f.rankJobs(h.unit, rankLow, "low", h.slots)
-				// MY-71: the planner keeps the room on every host, as the
-				// rank property asks (MY-70): the wide job waits only for the
-				// holder, not for lower-ranked work begun after it.
-				if !h.holdsRoom && !suite.planner {
-					// The free slot goes to lower-ranked work and the wide job keeps waiting.
-					f.expectRunning(h.role, f.fill(h.role, running...), append(holder, low[0])...)
-					f.expect(wide[0].ID, "queued", "")
-					return
-				}
+				// The room is kept on every host, as the rank property asks
+				// (MY-70): the wide job waits only for the holder, not for
+				// lower-ranked work begun after it.
 				f.expectRunning(h.role, f.fill(h.role, running...), holder...)
 				f.finishAll(h.role, running)
 				running = f.fill(h.role)

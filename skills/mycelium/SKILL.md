@@ -82,6 +82,10 @@ A job runs on every machine its `needs`, environment and targets allow.
   (`cuda:0`, `xpu:0`, `mps` or `cpu`).
 - **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
   `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
+- **Command tools:** list executable names in the entry's `needs.tools` and
+  point `environment.lock_file` at the committed lock that supplies them.
+  Run the entry in `myce dev`. If a wrapper checks prerequisites, report each
+  missing executable on stderr and exit 127 before starting work.
 
 Jobs must not start containers, so run the work natively with a locked environment, which Mycelium measures and protects.
   For Python jobs that build native extensions at runtime, declare the
@@ -103,9 +107,7 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 Close every gap each prints. A job only one machine kind can run is a gap
 to fix, not a setting. Pin only for architecture or data residency, with
 `advanced.pin: {host: NAME, reason: "architecture: WHY"}` (or `device`, or
-`target: os/arch/platform`, instead of `host`). A `placement_blocked`
-notice in status or wait names the setting to fix and a requeue
-command.
+`target: os/arch/platform`, instead of `host`). Status and wait show the planner's hold and the next action.
 [Make a job portable](references/portability.md) has the recipes.
 
 ## 3. Save progress
@@ -140,8 +142,10 @@ with StopSignal() as stop:
 
 - `checkpoint.due()` decides when to save from the measured save time and
   how often this machine gets interrupted. Check it after each bounded unit.
-- On a stop request, save and exit promptly. Mycelium uploads the final save
-  after the command exits and resumes it on another machine. A command still
+- On a stop request, save and exit promptly. After the command exits and cleanup
+  confirms release, the host can start other work while Mycelium uploads the
+  final save. The queue accepts that save while the attempt still owns the job.
+  A command still
   running past its measured save time (15 minutes before its first measured
   save) is killed and resumes from its last accepted save. A sudden sleep
   or loss resumes from the last accepted save.
@@ -161,10 +165,11 @@ has the rest. Checkpoints hold job progress only, not results or caches.
 
 ## 4. Wait
 
-Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
+Use `--notify TARGET` with `myce run` or `myce submit` and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
 
-The queue sends completion to the receiver your project registered with
-`myce notify set` ([T3 webhook binding](t3-binding.md)). [Waiting](references/waiting.md#wait)
+The queue sends one completion event per submitted job, after its pieces
+settle, to the receiver your project registered with `myce notify set`
+([T3 webhook binding](t3-binding.md)). [Waiting](references/waiting.md#wait)
 covers interactive use and stalled calls.
 
 ## 5. Status and holds
@@ -181,6 +186,9 @@ the next action when the queue has one. Read it once and follow the action.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
+For a fan-out job held for `disk_headroom`, the parent's hold and its affected
+extension variants show measured free bytes, the disk floor and the space the
+next piece needs.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
@@ -206,7 +214,7 @@ myce result JOB_ID --out DIR
 
 It downloads accepted output and verifies each file. Fetch within 72 hours
 (the default retention), then check the content against your task. [Results](references/results.md)
-covers failed-attempt files, large outputs and asynchronous NAS copies.
+covers failed-attempt files and large outputs.
 
 ## Control
 
@@ -215,8 +223,9 @@ covers failed-attempt files, large outputs and asynchronous NAS copies.
 memory-pressure pause from an older release requires an explicit resume.
 Use `myce resume JOB_ID` or Python `client.resume(job_id)` to reopen a failed
 job with a retained checkpoint when a confirmed infrastructure failure stopped
-it before main or sidecars started. It queues a new attempt under the same ID
-with the selected generation. Mycelium keeps the eligible failed job and
+it before main or sidecars started. `myce status JOB_ID` offers this action once
+the failed attempt has released custody. Resume queues a new attempt under the
+same ID with the selected generation. Mycelium keeps the eligible failed job and
 checkpoint until you resume or cancel it.
 [Job control](references/control.md) covers yield, automated control and
 resize.
@@ -225,19 +234,18 @@ resize.
 
 - Classes and preemption:
   [waiting](references/waiting.md#classes-and-preemption).
-- Removed (MY-69): production leases, the `/v1` model endpoint and model
-  catalog (`needs.model`), `output_delivery: async_nas` and scoped project
-  credentials. A call or spec that names one is refused with
-  `production_lease_removed`, `model_endpoint_removed`,
-  `output_delivery_removed` or `scoped_credential_removed`. Submit later stages
-  with `after:`, run model servers as sidecars, fetch outputs with
-  `myce result`, and use the fleet credential.
+- Removed features are ordinary unknown routes, fields, commands or flags and
+  receive the generic error for that input. Submit later stages with `after:`,
+  run model servers as sidecars, fetch outputs with `myce result`, and use the
+  fleet credential.
 - Card sharing and extension checks:
   [execution](references/execution.md).
 - Machines: `myce invite` prints one line to enroll a new machine; paste it on that machine.
   `myce leave` stops accepting new work and prompts if a running job cannot save.
   Run `myce uninstall` on the worker to remove it after
   its work saves or finishes. `myce host status HOST` shows host health.
+  If `findings` reports stale Linux device groups, ask the host operator to
+  restart the user service manager or reboot once the host is idle.
   Use `myce host status HOST --wait` to confirm the queue sees no remaining work
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue

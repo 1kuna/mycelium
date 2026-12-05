@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -34,6 +33,7 @@ func TestLocalFilesRestoreSurvivesQueueRestart(t *testing.T) {
 	}
 	if err := q.update(func() error {
 		q.requeue(q.touchJob(first.ID), "fixture relocation", false)
+		q.touchMachine(first.Machine).Leaving = true
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -267,7 +267,7 @@ func TestCheckpointPreparationInfrastructureRetryBudget(t *testing.T) {
 }
 
 func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
-	for _, kind := range []string{"local-files", "legacy-migration", "payload-failed", "cancelled"} {
+	for _, kind := range []string{"local-files", "legacy-migration", "payload-failed", "cancelled", "release-pending"} {
 		t.Run(kind, func(t *testing.T) {
 			q, clock := fixture(t)
 			j, _ := fileGenerationAssignment(t, q)
@@ -296,6 +296,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := result(&j, false)
+			r.ReleasePending = kind == "release-pending"
 			r.ExecutionEvidence = unstartedExecution(j.Attempt)
 			r.ExecutionCause = &RuntimeCause{Operation: "checkpoint", Class: "io_error"}
 			if kind == "payload-failed" {
@@ -316,7 +317,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 				}
 			}
 			failed := job(t, q, j.ID)
-			if failed.State != "failed" || !failed.ReleaseConfirmed {
+			if failed.State != "failed" || failed.ReleaseConfirmed == r.ReleasePending {
 				t.Fatalf("missing historical settled failure: %s, released=%t", failed.State, failed.ReleaseConfirmed)
 			}
 			if kind == "cancelled" {
@@ -325,12 +326,39 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 				}
 			}
 			client := deliveryClient(t, q)
+			assertStatus := func(wantResume bool) {
+				t.Helper()
+				status, err := client.GetJobForStatus(t.Context(), j.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				command := "myce resume " + j.ID
+				if got := status.Finding != nil && status.Finding.Action == command; got != wantResume {
+					t.Errorf("JSON status resume action = %t, want %t: %+v", got, wantResume, status.Finding)
+				}
+				if line := JobStatusLine(status); strings.Contains(line, command) != wantResume {
+					t.Errorf("text status resume action: %s", line)
+				}
+			}
 			if kind == "payload-failed" || kind == "cancelled" {
+				assertStatus(false)
 				if err := client.SetJobPause(t.Context(), j.ID, nil, io.Discard); err == nil {
 					t.Fatal("resume reopened a payload failure or a cancelled job")
 				}
 				return
 			}
+			if r.ReleasePending {
+				assertStatus(false)
+				if err := client.SetJobPause(t.Context(), j.ID, nil, io.Discard); err == nil {
+					t.Fatal("resume reopened an attempt that still held custody")
+				}
+				release := result(&j, false)
+				release.ReleaseOnly = true
+				if err := q.Complete(release); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertStatus(true)
 			clock.Advance(jobRecordRetention + jobExpiryRecheck)
 			if err := q.update(func() error { q.maintainFileExpiry(); return nil }); err != nil {
 				t.Fatal(err)
@@ -339,7 +367,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			if localFiles {
-				if err := q.reclaimJobFilesContext(t.Context(), true); err != nil {
+				if err := q.sweepFileStore(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				for _, ref := range save.Files {
@@ -354,10 +382,6 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 			}
 			if _, ok := checkpointExpirable(q.root, failed); ok {
 				t.Fatal("recoverable NAS checkpoint could be moved to purge")
-			}
-			plan, err := q.PlanFileRelease(t.Context(), FileReleaseSelection{Project: failed.Spec.Project, Jobs: []string{j.ID}, IncludeCheckpoints: true})
-			if err != nil || len(plan.Jobs) != 1 || !slices.Contains(plan.Jobs[0].Blockers, "checkpoint_retention") {
-				t.Fatalf("explicit release could reclaim the selected checkpoint: %+v, %v", plan.Jobs, err)
 			}
 			if err := client.SetJobPause(t.Context(), j.ID, nil, io.Discard); err != nil {
 				t.Fatal(err)

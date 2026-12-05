@@ -60,18 +60,18 @@ func (p *pass) demand(j *Job, rt *route) demand {
 	switch {
 	case rt.size.ramKnown:
 		d.ram = max(rt.size.ram, rt.minRAM)
-	case rt.measured:
+	case rt.measured || rt.probe:
 		d.ram = max(rt.minRAM, rt.size.prior, minimumRAM)
 	case rt.r.m.RAM.Declared:
-		d.ram = declared(j, rt)
+		d.ram = declared(rt)
 	default:
 		// As room charges it (R6 without runs): the platform's median first
 		// run, else a declared size, else it needs its floor free and is
 		// charged all the room it finds (the queue's cold charge).
 		need := max(rt.minRAM, rt.size.prior, minimumRAM)
-		hint := j.Needs.HostRAM
+		hint := rt.needs.HostRAM
 		if rt.unified {
-			hint += j.Needs.CardHint
+			hint += rt.needs.CardHint
 		}
 		switch first := p.first[sizing(rt.platform)]; {
 		case len(first) > 0:
@@ -82,8 +82,11 @@ func (p *pass) demand(j *Job, rt *route) demand {
 			d.ram, d.cold = need, true
 		}
 	}
-	if !rt.unified && rt.backend != "cpu" {
+	if rt.backend != "cpu" {
 		d.cards, d.cardE, d.wholeCards = rt.cardN, max(rt.size.card, rt.cardMin), !rt.size.cardKnown || j.Needs.Exclusive == "device"
+		if rt.unified {
+			d.cards, d.cardE, d.wholeCards = 1, 0, j.Needs.Exclusive == "device"
+		}
 		for _, c := range rt.usable {
 			d.cardIDs = append(d.cardIDs, c.ID)
 		}
@@ -114,10 +117,11 @@ type view struct {
 // releases, that work has released: the first held holders that rank at or
 // above the head or began by the time it began waiting. So has every earlier
 // attempt with a measured end and all work stopping, while lower-ranked
-// backfill begun beside the head still runs. Each head above (with outranking, only those that outrank
+// backfill begun beside the head still runs, including later backfill from
+// the same project. Each head above (with outranking, only those that outrank
 // the head) takes its need from its own start on (fence.start).
 func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bool, above, held int) view {
-	releasing = releasing || !t.Before(p.now.Add(stopGrace))
+	claimsReleased := releasing || !t.Before(p.now.Add(stopGrace))
 	v := view{ram: r.capped(), cores: r.cores, slots: r.slots, cardSlack: make(map[string]float64, len(r.cards)),
 		cardHolders: make(map[string]int, len(r.cards)), cardWhole: make(map[string]int, len(r.cards)), cardTiers: make(map[string][]int, len(r.cards)),
 		eventual: t.Equal(never)}
@@ -130,11 +134,12 @@ func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bo
 	}
 	for i, h := range r.holders {
 		known := !h.end.IsZero()
-		released := known && !h.end.After(t) || releasing && h.stopping
+		released := known && !h.end.After(t) || h.stopping && (releasing || !t.Before(p.stopDeadline(h)))
 		if t.Equal(never) {
-			released = known && !h.pass || h.stopping || i < held && !h.job.Unbounded && (h.pass || !p.outranks(head, h.job) || !h.start.After(head.waitingSince()))
+			ahead := !p.outranks(head, h.job) && (h.job.Project != head.Project || h.tier < p.tiers[head.ID] || compareQueueOrder(h.job, head) < 0)
+			released = known && !h.pass || h.stopping || i < held && !h.job.Unbounded && (h.pass || ahead || !h.start.After(head.waitingSince()))
 		}
-		if !released {
+		if !released || h.overdue {
 			v.busy = true
 			v.taken = v.taken || h.whole || h.alone
 			for id := range h.cards {
@@ -157,7 +162,7 @@ func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bo
 		// Once stops release, each claim made before takes its need first,
 		// and its job's head is that same need; so is the head's own claim.
 		switch {
-		case f.claim && releasing && f.job != head:
+		case f.claim && claimsReleased && f.job != head:
 			claimed[f.job] = true
 			v.add(r, f)
 		case !f.claim && !f.pending && !f.stuck && !claimed[f.job] && !f.start().After(t) && !f.ended(t) && (!outranking || p.outranks(f.job, head)):
@@ -222,13 +227,11 @@ func (p *pass) occupy(v *view, j *Job, rt *route) {
 	}
 	whole := rt.setup != nil || holdsCardsWhole(j, rt.platform, len(rt.cards), rt.measured)
 	for _, c := range rt.cards {
-		if !c.Unified {
-			v.cardSlack[c.ID] -= rt.cardE
-			v.cardHolders[c.ID]++
-			v.cardTiers[c.ID] = append(v.cardTiers[c.ID], p.tiers[j.ID])
-			if whole {
-				v.cardWhole[c.ID]++
-			}
+		v.cardSlack[c.ID] -= rt.cardE
+		v.cardHolders[c.ID]++
+		v.cardTiers[c.ID] = append(v.cardTiers[c.ID], p.tiers[j.ID])
+		if whole {
+			v.cardWhole[c.ID]++
 		}
 	}
 }
@@ -266,6 +269,13 @@ func (v view) fits(r *room, need demand) bool {
 		len(v.freeCards(r, need)) >= need.cards
 }
 
+func (p *pass) stopDeadline(h *holder) time.Time {
+	if h.stopAt.IsZero() {
+		return p.now.Add(stopGrace)
+	}
+	return h.stopAt
+}
+
 // earliest is the soonest a head fits on the machine below the heads already
 // there (with outranking, those that outrank it), and the cards it takes
 // then: now, a holder's measured end, or the release of the work it waits
@@ -279,7 +289,7 @@ func (p *pass) earliest(r *room, need demand, head *Job, outranking, pending boo
 		if h.end.After(from) {
 			moments = append(moments, h.end)
 		}
-		if deadline := p.now.Add(stopGrace); h.stopping && deadline.After(from) {
+		if deadline := p.stopDeadline(h); h.stopping && !h.overdue && deadline.After(from) {
 			moments = append(moments, deadline)
 		}
 	}
@@ -501,16 +511,13 @@ func setupID(rt *route) string {
 	return rt.setup.ID
 }
 
-// release plans production's claim on lower tiers (MY-56, memory v2 R2) on
+// release plans a higher tier's claim on lower tiers (MY-56, memory v2 R2) on
 // the machine needing the fewest new stops. A preparation needs one core, or
 // for a device setup its card; unrelated CPU and sibling-card work keeps
 // running (MY-30, MY-50). Attempts already stopping count as released, and a
 // higher-ranked job's claim on that room still holds, so its release is
 // never spent twice. Nothing starts until the stops confirm.
 func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason, plan *Plan) *room {
-	if j.Class != "production" {
-		return nil
-	}
 	tier := p.tiers[j.ID]
 	var best *room
 	var bestSet []*holder
@@ -526,10 +533,10 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 			_, onSetup := h.cards[setupID(rt)]
 			switch {
 			case h.pass || h.tier <= tier && h.stopFor != j.ID || rt.setup != nil && !onSetup && len(h.cards) > 0:
-			case !h.stopping && p.protected(h):
+			case !h.stopping && (p.protected(h) || j.Class == "deadline" && !h.job.Resumable):
 				// Repeat-stop grace (batchPreemptible): work production has
 				// stopped twice gets one stop grace from its new start.
-			case h.stopping:
+			case h.stopping && !h.overdue:
 				credit = append(credit, h)
 			case !h.stopping:
 				lower = append(lower, h)
@@ -821,9 +828,9 @@ func (p *pass) reclaim(j *Job, routes map[*room]*route, reasons map[*room]Reason
 		promised := false
 		for _, h := range r.holders {
 			switch {
-			case h.stopping && h.stopCause == "rank" && h.stopFor == j.ID:
+			case h.stopping && !h.overdue && h.stopCause == "rank" && h.stopFor == j.ID:
 				credit = append(credit, h)
-			case h.stopping && h.stopCause == "rank" && p.waiting[h.stopFor]:
+			case h.stopping && !h.overdue && h.stopCause == "rank" && p.waiting[h.stopFor]:
 				promised = true // That room is already promised.
 			case !h.pass && !h.stopping && !h.job.Unbounded && h.job.Resumable && h.job.Class != "production" && h.tier == tier &&
 				p.weight(h.job.Project) < w && !h.xpu() && !h.guarded(p.now) && !p.protected(h) &&
@@ -857,7 +864,7 @@ func (p *pass) reclaim(j *Job, routes map[*room]*route, reasons map[*room]Reason
 }
 
 func (h *holder) xpu() bool {
-	a := h.job.live()
+	a := h.execution
 	return a != nil && slices.Contains(strings.Split(a.Platform, "/"), "xpu")
 }
 
@@ -915,6 +922,9 @@ func (p *pass) stop(plan *Plan, r *room, h *holder, s Stop) {
 // equal-rank head's room starts once lower-tier work releases enough for
 // both). Which stops, if any, do is the release's choice.
 func (p *pass) stoppable(j *Job, r *room, reason Reason) bool {
+	if j.NoPreempt {
+		return false
+	}
 	if freedByStops(reason) {
 		return true
 	}
@@ -963,6 +973,9 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 			switch {
 			case slices.Contains(gone, h):
 				trial.ram += h.footprint
+				if j.Class == "production" && h.execution != nil {
+					trial.ram += h.execution.UnifiedReleaseRAM
+				}
 				for _, c := range trial.cards {
 					c.slack += h.cardUse[c.ID]
 				}
@@ -976,7 +989,7 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 				}
 				trial.debit(h)
 			default:
-				trial.hold(h.job, h.job.live(), h.tier, p.now)
+				trial.hold(h.job, h.execution, h.tier, p.now)
 			}
 		}
 		if r.setup != "" && trial.setup == "" {

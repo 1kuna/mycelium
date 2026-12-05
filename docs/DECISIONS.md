@@ -115,12 +115,12 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 </details>
 
 ### 5. Fleet roles and the queue
-<a id="my-45"></a><a id="my-08"></a><a id="my-40"></a><a id="my-48"></a><a id="my-57"></a>
+<a id="my-45"></a><a id="my-08"></a><a id="my-40"></a><a id="my-48"></a><a id="my-57"></a><a id="my-72"></a>
 
 - The queue host is the only machine running work 24/7: every project's always-on services, kept light so its GPUs stay in the fleet. Every other machine is an on-demand node. The agents' host stays a node under stricter limits. (MY-45)
 - Adding a supported machine type takes one command. (MY-08)
 - The CUDA node keeps a 4 GB owner memory reserve. (MY-48)
-- The RTX 4090 Windows desktop is entirely off limits. (MY-57)
+- The owner's personal machines, including the RTX 4090 Windows desktop, lend compute only while the owner switches them on. They're off by default, with a simple on/off app (#2682). On lends fully: the owner's own use doesn't freeze or move the work, and Off is the only thing that takes it away. This replaces MY-57's "entirely off limits". (MY-72)
 - The queue is shared across machines, so nothing is lost when one goes down and every machine adds to the collective rather than becoming a new dependency. Simplest and best first. The approved design is [design-queue-beyond-one-host.md](design-queue-beyond-one-host.md). (MY-40)
 
 <details><summary>Sources</summary>
@@ -129,6 +129,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-45, 2026-11-11: “the only machine that should be running... work, 24/7, and in the background, is the [dual-GPU queue host]. And then everything else should just be, like, an on demand node.” The agents' host “is still part of Mycelium, but it's got... harsher limits”.
 - MY-48, 2026-11-12: “[the CUDA node] let’s do 4gb”.
 - MY-57, 2026-11-25: “no the 4090 is entirely off limits”.
+- MY-72, 2026-12-02, superseding MY-57: “i want to have mycelium on my personal PC but i want to be able to just turn it on when im away and my pc is on and turn it off when im using it and just off by default honestly.” Same message, on the laptop: “maybe a "enable while closed and plugged in" or something”. Timing: “add it to the plan to have soon”; not joined yet. 2026-12-03, picking the app's design: “i mix between A and C, but i'm leaning C.” On the owner's own activity: “for touching the trackpad i think keep it running even if im using it. sometimes i'll watch youtube while agents use my gpu for harder work”.
 - MY-40, 2026-11-09: “i want the queue to be something the machines share rather than just running on one machine. … that way if a machine goes down, nothing is truly lost.” 2026-11-25: “every machine is meant to be additive to the collective not just cripple it” and “i want simplest and best before we start trying to be cute and safe”. Approving the revised design: “you can implement the shared queue idk what you had to ask me but i trust you got it right”.
 
 </details>

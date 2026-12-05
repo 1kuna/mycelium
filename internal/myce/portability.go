@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/planner"
+	"mycelium/internal/placement"
 )
 
 // PortabilityRequest is advice input, never a registration or submission.
@@ -129,12 +129,7 @@ func (q *Queue) Portability(req PortabilityRequest, contexts ...context.Context)
 			return PortabilityReport{}, errors.New("extension requires a registered name@version")
 		}
 		// Hydrate the exact captured registration, not a later queue generation.
-		if err := lockUploadContext(ctx, q.fileLifecycle.RLock, q.fileLifecycle.RUnlock); err != nil {
-			return PortabilityReport{}, err
-		}
-		err = q.files.hydrateExtension(&e)
-		q.fileLifecycle.RUnlock()
-		if err != nil {
+		if err := q.files.hydrateExtension(&e); err != nil {
 			return PortabilityReport{}, errors.New("extension inputs unavailable")
 		}
 		req.Recipe = &e
@@ -307,7 +302,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		}
 	}
 	anyFresh, anyStale := false, false
-	scan := q.placementScan()
+
 	ids := sortedPortabilityKeys(q.s.Machines)
 	for index, id := range ids {
 		m := q.s.Machines[id]
@@ -454,7 +449,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 				if normalizeResources(&j.Spec) != nil {
 					h.Admission = "incomplete resource metadata"
 				} else {
-					wait := q.plannerTargetWait(j, target, scan)
+					wait := q.targetPlacementWait(j, target)
 					switch {
 					case wait.Kind == "" && e != nil && req.Project == "":
 						h.Admission = "unknown: project policy not selected"
@@ -462,7 +457,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 						h.Admission = "can admit now"
 					case wait.Code == string(predicateSharedHostPressure):
 						h.Admission = "temporarily unavailable: " + strings.TrimPrefix(wait.Detail, "shared host temporarily unavailable: ")
-					case wait.Kind == planner.Preparing && e == nil && q.preparationAvailable(target, false):
+					case wait.Kind == placement.Preparing && e == nil:
 						h.Admission = "can admit after environment preparation"
 					default:
 						// The portability report labels hosts anonymously.

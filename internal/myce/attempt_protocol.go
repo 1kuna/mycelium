@@ -31,6 +31,7 @@ func normalizeAttemptCheckin(c Checkin) (Checkin, error) {
 }
 
 func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
+	w.reportDeviceGroups(&c.Machine)
 	if w.Client.joining != nil {
 		w.Client = w.Client.WithProgressWatch()
 	}

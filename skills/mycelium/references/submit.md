@@ -10,7 +10,14 @@ Detail for "Submit" in [the guide](../SKILL.md#1-submit).
   --output NAME` returns its files. `--gpu cuda|xpu|metal` asks for an
   accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
-  you build in code.
+  you build in code, including exact specs with `extension` and `extension_digest`.
+
+For a completion wake, use `--notify TARGET` or `MYCE_NOTIFY` with `myce run`
+or `myce submit`.
+Python methods `submit`, `submit_yaml`, `submit_and_wait`, `run` and `run_entry`
+take `notify="TARGET"`. Use `submit` or `run_entry(..., wait=False)` to hand
+back with the job ID. Register the target for the submitting project.
+[Completion wakes](../t3-binding.md)
 
 Put requirements, class, command and files at the top level of an entry or
 spec, and opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#advanced-settings).
@@ -102,8 +109,8 @@ A stale lock, or one from an older Pixi, is refused with
 npm projects use `environment: {backend: npm, lock_file: package-lock.json}`.
 `myce status JOB --json` shows the frozen lock's digests as `environment_lock`.
 
-Mycelium doesn't run container images (`job_docker_retired`). Lock the image's
-Python stack instead, declare weights as `model_snapshots`, and run a server
+Mycelium doesn't run container images. Lock the image's Python stack instead,
+declare weights as `model_snapshots`, and run a server
 as a native sidecar; see [a model server in a native job](https://github.com/1kuna/mycelium/blob/main/docs/services.md#a-model-server-in-a-native-job-instead-of-a-container-image).
 
 ## Isolation
@@ -126,9 +133,9 @@ Gated or private repositories need the hub token as the worker's local secret
 found at install); never put a token in a job. Refusals: `model_snapshot_revision`, `model_snapshot_access`,
 `model_snapshot_mismatch`.
 
-The queue-hosted model catalog and `/v1` endpoint were removed: run the
-model server as a sidecar of your job (`needs.model` is refused with
-`model_endpoint_removed`).
+The queue-hosted model catalog and `/v1` endpoint were removed. Input naming
+the old catalog receives the generic unknown-field or unknown-route error. Run
+the model server as a sidecar of your job.
 
 ## Inputs
 
@@ -168,8 +175,8 @@ not reasons. A pin replaces the old fields for its kind: a spec that also sets
 them, or a `requirement_reasons` entry for that kind, is refused. `allowed_machines`, `excluded_machines` and the `host`,
 `device` and `target` keys of `requirement_reasons` still work but are
 deprecated; the submitter notes each one. A host list without a reason only
-steers placement. If a setting blocks placement, status and wait
-show `placement_blocked` with the fix and a requeue command. Never set
+steers placement. Status and wait show the planner's hold and the next action.
+Never set
 `MYCE_DEVICE` yourself.
 
 Production approval names kinds of machine (OS, architecture, platform), never

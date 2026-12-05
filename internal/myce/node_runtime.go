@@ -234,6 +234,7 @@ func (opts *NodeRuntime) applyServiceSettings() {
 	opts.EnvironmentLimit = c.EnvironmentCacheBytes
 	w.Enrollment = c.Enrollment
 	w.DailyUse = c.DailyUse
+	w.Personal = c.Personal
 	w.Laptop = c.Laptop
 	w.Desktop = c.Desktop
 }

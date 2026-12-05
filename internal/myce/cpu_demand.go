@@ -38,7 +38,7 @@ func cpuWorkIdentity(j *Job) string {
 	s := j.Spec
 	if !s.Needs.cpuOnly() || !plainCommandWork(s) || j.Batch != nil || s.FanOut != nil ||
 		s.After != nil || len(s.Inputs) != 0 || s.Needs.Network || s.Run.Workdir != "" ||
-		s.Run.AsksForDocker() || len(s.Run.Sidecars) != 0 || s.Run.MemoryGB > 0 {
+		len(s.Run.Sidecars) != 0 || s.Run.MemoryGB > 0 {
 		return ""
 	}
 	// Unlike the memory family, this identity includes every staged digest
@@ -214,12 +214,6 @@ func cpuDemandPressureMeasured(p *IOPressure, at time.Time) bool {
 	}
 	age := at.Sub(p.SampledAt)
 	return age >= 0 && age <= attemptMemorySamplePeriod && p.AgeSeconds <= attemptMemorySamplePeriod.Seconds()
-}
-
-func cpuAdmissionSpec(j *Job, m *Machine) Spec {
-	s := j.Spec
-	s.Needs.CPUCores = jobCPUCharge(j, m)
-	return s
 }
 
 func cpuBasis(j *Job, cpu *ResourceBasis) {

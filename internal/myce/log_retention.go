@@ -90,7 +90,7 @@ func (w Worker) publishedAttemptFiles(ctx context.Context, st workerState) (*Exe
 		return nil, nil
 	}
 	j, r := st.Job, st.Result
-	if j.Spec.OutputDelivery == "" && !j.Spec.extensionJob() && len(jobInputFiles(j))+len(jobInputPaths(j)) == 0 && !sharedReaders(j.Spec) {
+	if !j.Spec.extensionJob() && len(jobInputFiles(j))+len(jobInputPaths(j)) == 0 && !sharedReaders(j.Spec) {
 		return nil, nil
 	}
 	var accepted Job

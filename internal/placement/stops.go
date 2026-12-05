@@ -29,9 +29,11 @@ func (pl pool) use(r *room, h *holder) (footprint, expected float64, listed, sam
 		if _, held := h.cards[pl.card.ID]; !held {
 			return 0, 0, false, false, false
 		}
-		footprint, expected = u.Footprint, h.job.live().Card
+		footprint, expected = u.Footprint, h.execution.Card
 	}
-	if u.Expected > 0 {
+	// A worker may report zero for an unsized card. Its admission charge
+	// reserves room but provides no evidence for a forecast stop.
+	if ok && (u.Expected > 0 || pl.card != nil && u.ExpectedKnown) {
 		expected = u.Expected
 	}
 	return footprint, expected, ok, ok && u.Sampled, true

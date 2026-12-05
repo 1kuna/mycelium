@@ -40,7 +40,7 @@ func Main() {
 	// decode combined stdout/stderr as JSON.
 	versionProbe := len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "-v")
 	// Release tooling may invoke an unreleased candidate during assembly.
-	if len(os.Args) > 1 && os.Args[1] != "release" && !versionProbe && !strings.HasPrefix(os.Args[1], "_") && os.Args[1] != "skill" && os.Args[1] != "resident" {
+	if len(os.Args) > 1 && os.Args[1] != "release" && !versionProbe && !strings.HasPrefix(os.Args[1], "_") && os.Args[1] != "skill" {
 		skillbundle.New(myce.BuildVersion, os.Stderr).Refresh(skillbundle.LocalDirs())
 	}
 	if err := Run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
@@ -97,7 +97,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	ctx := context.Background()
 	interruptible := false
 	switch name {
-	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "exclude", "host", "run", "result", "job":
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "ledger", "logs", "policy", "exclude", "host", "run", "result", "job":
 		interruptible = true
 	case "dev":
 		interruptible = len(options) > 0 && options[0] == "--"
@@ -132,8 +132,6 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return a.leave(ctx, options)
 	case "usage":
 		return a.usage(ctx, options)
-	case "efficiency":
-		return a.efficiency(ctx, options)
 	case "ledger":
 		return a.ledger(ctx, options)
 	case "logs":
@@ -156,8 +154,6 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return hostTelemetryCommand(ctx, options, probe, os.Stdout)
 	case "gpu-telemetry-client":
 		return gpuTelemetryClientCommand(ctx, options, os.Stdout)
-	case "resident":
-		return &myce.HTTPError{Code: "job_resident_retired", Message: "start a native sidecar (docs/services.md)"}
 	case "fleet":
 		return fleetCommand(ctx, options, os.Stdout)
 	case "fleet-apply":
@@ -186,8 +182,6 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return resolveCustodianStartupCommand(options)
 	case "resolve-native":
 		return resolveNativeCommand(options)
-	case "disable", "enable":
-		return errors.New("retired host control; use myce host drain|disable|resume HOST")
 	case "doctor":
 		if !myce.HasSetupFlag(options, "--project") {
 			return errors.New("myce doctor checks a project: myce doctor --project; myce status reports this machine's health")
@@ -197,18 +191,12 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return setupCommand(args)
 	case "detect":
 		return detectCommand(ctx, options, probe)
-	case "credential":
-		return myce.RemovedScopedCredential()
-	case "reserve":
-		return myce.RemovedReservation()
 	case "notify":
 		return notifyCommand(ctx, options, os.Stdin, os.Stdout)
 	case "service":
 		return serviceCommand(options)
 	case "init":
 		return initCommand(options, os.Stdout, os.Stderr)
-	case "model":
-		return myce.RemovedModelEndpoint()
 	case "dev":
 		if interruptible {
 			return myce.DevCommandSession(ctx, options[1:], os.Stdin, os.Stdout, os.Stderr)
@@ -254,8 +242,6 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.BoolVar(&queue.CommitUnderLock, "queue-commit-under-lock", false, "temporarily commit queue state under the lock")
 	f.StringVar(&queue.HealthNotify, "health-notify", os.Getenv("MYCE_HEALTH_NOTIFY"), "queue health notifier executable (--check and JSON stdin)")
 	f.StringVar(&queue.NotifyAllow, "notify-allow", os.Getenv("MYCE_NOTIFY_ALLOW"), "private hosts, addresses or CIDR ranges project completion receivers may use (comma-separated; default public addresses only)")
-	// Retired: a unit that still passes it must keep starting the queue.
-	f.StringVar(&queue.RetiredCompletionWebhooks, "completion-webhooks", os.Getenv("MYCE_COMPLETION_WEBHOOKS"), "")
 	f.DurationVar(&queue.HealthStorageDelay, "health-storage-delay", myce.DefaultHealthStorageDelay, "storage unavailability duration before health alert")
 	f.DurationVar(&queue.CheckpointExpiryGrace, "checkpoint-expiry-grace", myce.DefaultCheckpointExpiryGrace, "legacy NAS checkpoint ownership reporting grace")
 	f.DurationVar(&queue.FileRetention, "file-retention", myce.DefaultFileRetention, "terminal job input/result retention, default 72h (0 retains until explicit release)")
@@ -266,12 +252,8 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.StringVar(&node.JobFileRoot, "job-file-root", "", "local shared-storage root for extension job inputs/outputs")
 	f.Var((*myce.NativeRootPaths)(&w.NativeReadRoots), "native-read-root", "operator-granted native read-only root (absolute; repeat; empty clears)")
 	f.Var((*myce.NativeRootPaths)(&w.NativeExecuteRoots), "native-exec-root", "operator-granted native read/execute root (absolute; repeat; empty clears)")
-	f.Int("model-copy-parallel", 1, "retired (MY-69); ignored")
 	f.StringVar(&worker.DeviceSettings, "device-settings", "", "saved per-device selector/capacity settings (JSON)")
 	environments := f.String("environments", "", "comma-separated ready environment names or lock-file paths")
-	f.String("models", "", "retired (MY-69); ignored")
-	f.Duration("model-idle", 0, "retired (MY-69); ignored")
-	f.Duration("model-wait", 0, "retired (MY-69); ignored")
 	f.IntVar(&m.MaxJobs, "max-jobs", 0, "optional maximum simultaneous jobs/calls per physical host (0 means unlimited)")
 	f.IntVar(&dev.Workers, "workers", 2, "fake workers in dev mode")
 	f.Float64Var(&dev.MemoryGB, "fake-memory-gb", 0, "simulated memory per fake worker in GiB")
@@ -285,13 +267,9 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 		})
 	}
 	myce.BindServiceFlags(f, &settings)
-	myce.BindRetiredServiceFlags(f)
 	f = runtimeFlags(f)
 	if err := f.Parse(args[1:]); err != nil {
 		return err
-	}
-	if queue.RetiredCompletionWebhooks != "" {
-		fmt.Fprintln(os.Stderr, "--completion-webhooks is retired and its file is no longer read; each project registers its receiver with myce notify set")
 	}
 	if args[0] == "join" {
 		if f.NArg() != 0 {

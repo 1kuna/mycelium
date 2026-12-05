@@ -40,6 +40,7 @@ USER_AGENT = "mycelium-python/" + CLIENT_VERSION
 TERMINAL = {"succeeded", "failed", "cancelled"}
 # Labels the client's own readers send; any other mapping is labelled python.
 _READER_ORIGINS = {"job_spec", "extension"}
+_NOTIFY_SUBMIT_PATH = "/api/jobs/notify"
 
 
 class UnsupportedTLSRuntimeError(RuntimeError):
@@ -516,15 +517,16 @@ class Client:
             raise failure from None
 
     def _call(self, method: str, path: str, body: Any = None,
-              *, timeout: float | None = None, raw: bool = False, retry: bool = True) -> Any:
+              *, timeout: float | None = None, raw: bool = False, retry: bool = True,
+              headers: Mapping[str, str] | None = None) -> Any:
         data = None if body is None else json.dumps(body, default=_json_default, allow_nan=False).encode()
         request = Request(self.url + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json",
-            "User-Agent": USER_AGENT})
+            "User-Agent": USER_AGENT, **(headers or {})})
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
         replay_safe = method == "POST" and (path in {"/api/wait", "/api/resolve", "/api/files/preflight", "/api/extensions"}
-                                            or path == "/api/jobs" and bool(body and body.get("submission_key")))
+                                            or path in {"/api/jobs", _NOTIFY_SUBMIT_PATH} and bool(body and body.get("submission_key")))
         def attempt(remaining: float | None) -> Any:
             def run() -> Any:
                 with self._open_request(request, timeout=remaining, replay_safe=replay_safe) as response:
@@ -604,15 +606,18 @@ class Client:
             wait = max(RECOVERY_PERIOD, min(window / 4, window - quiet))
         return True
 
-    def submit(self, job: Mapping[str, Any] | str | Path, *, timeout: float | None = None) -> dict[str, Any]:
+    def submit(self, job: Mapping[str, Any] | str | Path, *, timeout: float | None = None,
+               notify: str | None = None) -> dict[str, Any]:
         """Submit a mapping, YAML text, or a pathlib.Path to a YAML file.
+
+        notify names a registered completion receiver for the job's project.
 
         after={"job": parent_id, "outputs": {local: "KEY/OUTPUT_NAME"}}
         waits for the whole fan-out parent. Set after.piece for early single-piece
         readiness on an ordinary job. fan_out may accompany the whole-parent form.
         """
         if not isinstance(job, Mapping):
-            return self.submit_yaml(job, timeout=timeout)
+            return self.submit_yaml(job, timeout=timeout, notify=notify)
         spec = _normalize(job)
         # A mapping built here is labelled python; the client's own YAML and
         # extension readers keep theirs. A label copied from a Job reply is replaced.
@@ -621,6 +626,9 @@ class Client:
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
         def attempt(remaining):
+            if notify is not None:
+                return self._call("POST", _NOTIFY_SUBMIT_PATH, spec, timeout=remaining,
+                                  headers={"X-Myce-Completion-Target": notify})
             try:
                 return self._call("POST", "/api/jobs", spec, timeout=remaining)
             except APIError as error:
@@ -634,7 +642,8 @@ class Client:
         return self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
                              expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
 
-    def submit_yaml(self, source: str | Path, *, timeout: float | None = None) -> dict[str, Any]:
+    def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
+                    notify: str | None = None) -> dict[str, Any]:
         """Load YAML safely. Pass Path for a file, str for YAML text."""
         try:
             import yaml
@@ -644,9 +653,10 @@ class Client:
         job = yaml.safe_load(text)
         if not isinstance(job, Mapping):
             raise ValueError("job YAML must contain one mapping")
-        return self.submit({**job, "authoring_origin": "job_spec"}, timeout=timeout)
+        return self.submit({**job, "authoring_origin": "job_spec"}, timeout=timeout, notify=notify)
 
-    def submit_and_wait(self, job: Mapping[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+    def submit_and_wait(self, job: Mapping[str, Any], *, timeout: float | None = None,
+                        notify: str | None = None) -> dict[str, Any]:
         """Retry this call with the same spec/key after an uncertain response.
 
         Transport/overload retries reuse the identical key/spec until the owner timeout.
@@ -657,14 +667,14 @@ class Client:
             raise ValueError("submit_and_wait requires submission_key")
         spec = _normalize(job)
         end = None if timeout is None else self._clock.monotonic() + timeout
-        submitted = self.submit(spec, timeout=timeout)
+        submitted = self.submit(spec, timeout=timeout, notify=notify)
         remaining = None if end is None else max(0, end - self._clock.monotonic())
         return self.wait(submitted["id"], timeout=remaining)
 
     def run(self, extension: str, *, inputs: Mapping[str, str | Path],
             outputs: str | Path, key: str, project: str, class_: str = "",
             after: Mapping[str, Any] | None = None,
-            timeout: float | None = None) -> dict[str, Any]:
+            timeout: float | None = None, notify: str | None = None) -> dict[str, Any]:
         """Upload, submit/wait by key, and download the extension's declared outputs.
 
         Retry identical inputs/extension/project/class/key after a lost response.
@@ -677,7 +687,8 @@ class Client:
         files = {name: self.upload_file(source, project=project, class_=class_) for name, source in inputs.items()}
         job = self.submit_and_wait({"name": extension, "project": project, "class": class_,
                                     "extension": extension, "submission_key": key, "authoring_origin": "extension",
-                                    "files": files, **({"after": copy.deepcopy(dict(after))} if after is not None else {})}, timeout=timeout)
+                                    "files": files, **({"after": copy.deepcopy(dict(after))} if after is not None else {})},
+                                   timeout=timeout, notify=notify)
         if job.get("files_expired"):
             raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
         if job["state"] != "succeeded":
@@ -692,7 +703,8 @@ class Client:
                   inputs: Mapping[str, str | Path] | None = None, key: str | None = None,
                   class_: str | None = None, root: str | Path | None = None,
                   adapter: str | Path | None = None, timeout: float | None = None,
-                  check: bool = True, myce: str | Path | None = None) -> Any:
+                  check: bool = True, myce: str | Path | None = None,
+                  notify: str | None = None) -> Any:
         """Run a .mycelium/adapter.yaml entry: submit, wait, download and verify.
 
         Submission is myce run --entry itself, so source freezing, the key,
@@ -701,6 +713,7 @@ class Client:
         adapter's default entry; args are appended to its command; inputs add
         per-submission files {DEST: PATH}. root is the project directory (default:
         the current directory); adapter overrides root/.mycelium/adapter.yaml.
+        notify names a registered completion receiver for the entry's project.
 
         wait=False returns the receipt (job_id, key, project). Otherwise it waits,
         downloads every accepted output into out and returns an EntryOutcome. A
@@ -733,6 +746,8 @@ class Client:
             command += ["--key", key]
         if class_:
             command += ["--class", class_]
+        if notify is not None:
+            command += ["--notify", notify]
         for dest, local in (inputs or {}).items():
             command += ["--input", f"{dest}={local}"]
         command += ["--", *map(str, args)]
@@ -820,7 +835,7 @@ class Client:
             raise
         return response
 
-    def upload_file(self, source: str | Path, *, project: str = "", class_: str = "", recovery: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def upload_file(self, source: str | Path, *, project: str = "", class_: str = "") -> dict[str, Any]:
         """Upload a job input, eligible for retention if never submitted."""
         from .transfer import UploadTiming
         timing = UploadTiming()
@@ -838,9 +853,7 @@ class Client:
         ref = {"sha256": digest.hexdigest(), "size_bytes": size}
         endpoint = "/api/files/uploads/" + ref["sha256"]
         headers = {"Tus-Resumable": "1.0.0"}
-        if recovery is not None:
-            headers["X-Myce-File-Attempt"] = json.dumps({**{k: recovery[k] for k in ("id", "attempt", "machine", "session")}, "recovery": True})
-        elif project:
+        if project:
             claim = self._call("POST", "/api/files/input-claims", {"project": project, "class": class_, "file": ref})
             headers["X-Myce-Input-Claim"] = claim["id"]
         def verified_blob():
@@ -890,7 +903,7 @@ class Client:
                     "Content-Length": str(length), "Upload-Offset": str(offset)}, size) as response:
                 if body.remaining or int(response.headers["Upload-Offset"]) != size:
                     raise ValueError("invalid upload acknowledgement")
-                if recovery is None and response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
+                if response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
                     return ref
             return verified_blob()
 
@@ -940,53 +953,18 @@ class Client:
                              expired=lambda: TransferStalledError("file transfer owner timeout"),
                              progress=lambda: max(timing.progress or 0, last_body_read))
 
-    def recover_result(self, job_id: str, *, files: Mapping[str, str | Path],
-                       key: str, requested_by: str, reason: str,
-                       source: Mapping[str, str]) -> dict[str, Any]:
-        """Upload and append recovery evidence under operator authority.
-
-        source is {kind: upload|nas, location: relative-label}. requested_by is
-        an operator assertion. The queue independently verifies every byte and
-        fences the exact failed execution captured before uploads begin.
-        """
-        endpoint = f"/api/jobs/{quote(job_id, safe='')}"
-        plan = self._call("GET", endpoint + "/recovery-plan")
-        if not files or not set(files).issubset(plan["outputs"]):
-            raise ValueError("recovery requires declared output names")
-        for path in files.values():
-            source_path = Path(path)
-            if source_path.is_symlink() or not source_path.is_file():
-                raise ValueError("recovery sources must be regular files, not symlinks or special files")
-        refs = {name: self.upload_file(path, recovery=plan) for name, path in files.items()}
-        request = {field: plan[field] for field in ("id", "attempt", "machine", "session")}
-        request.update(key=key, requested_by=requested_by, reason=reason,
-                       source=dict(source), files=refs)
-        with self._file_request("POST", endpoint + "/recovered-results",
-                                json.dumps(request).encode(),
-                                {"Content-Type": "application/json"},
-                                sum(ref["size_bytes"] for ref in refs.values())) as response:
-            return json.load(response)
-
-    def download_result(self, job_id: str, artifact: str, destination: str | Path,
-                        *, recovered_result_id: str | None = None) -> Path:
-        """Fetch an accepted artifact or an explicitly selected recovered result.
+    def download_result(self, job_id: str, artifact: str, destination: str | Path) -> Path:
+        """Fetch an accepted artifact.
 
         artifact is a manifest key; destination is an explicit caller path.
         Queue/worker paths are never interpreted as local paths.
         """
-        if recovered_result_id is not None:
-            record = self._call("GET", f"/api/jobs/{quote(job_id, safe='')}/recovered-results/"
-                                f"{quote(recovered_result_id, safe='')}?require_files=true")
-            if record.get("kind") != "recovered":
-                raise ValueError("expected recovered result evidence")
-            ref = record.get("files", {}).get(artifact)
-        else:
-            job = self.get(job_id)
-            if job.get("files_expired"):
-                raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
-            if job["state"] != "succeeded":
-                raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
-            ref = (job.get("output_refs") or {}).get(artifact)
+        job = self.get(job_id)
+        if job.get("files_expired"):
+            raise APIError(410, json.dumps({"code": "result_expired", "error": "stored job files expired after the retention window"}))
+        if job["state"] != "succeeded":
+            raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
+        ref = (job.get("output_refs") or {}).get(artifact)
         if ref is None:
             raise APIError(404, json.dumps({"code": "artifact_unknown", "error": "accepted artifact not found"}))
         return self._download_ref(ref, destination)

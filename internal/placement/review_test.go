@@ -72,6 +72,23 @@ func TestReviewRelease(t *testing.T) {
 			t.Fatalf("%+v", got)
 		}
 	})
+	t.Run("overdue stop keeps custody and loses release credit", func(t *testing.T) {
+		m := unified(35, map[AttemptKey]Usage{{"loan", 1}: use(65)})
+		loan := live("loan", "experiment", 65, t0, "0")
+		loan.Attempts[0].Stopping = true
+		loan.Attempts[0].StopDeadline = at.Now().Add(time.Second)
+		prod := waiter("prod", "production", 70)
+		got := place([]Machine{m}, loan, prod)
+		if len(got.Starts) != 0 || len(got.Stops) != 0 || got.Waiting[prod.ID].Code != "release" {
+			t.Fatalf("pending release should get forecast credit only: %+v", got)
+		}
+		loan.Attempts[0].StopOverdue = true
+		loan.Attempts[0].StopDeadline = at.Now()
+		got = place([]Machine{m}, loan, prod)
+		if len(got.Starts) != 0 || len(got.Stops) != 0 || got.Waiting[prod.ID].Code == "release" {
+			t.Fatalf("expired release credit changed live custody: %+v", got)
+		}
+	})
 }
 
 func TestReviewMemoryStops(t *testing.T) {

@@ -343,8 +343,6 @@ func readExtensionFolder(folder string, limit int64, read func(string, int64) ([
 func (q *Queue) AddExtension(e Extension, requestContexts ...context.Context) error {
 	requestCtx := requestContext(requestContexts)
 
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	checked, err := extensionFromFiles(e.Files)
 	if err != nil {
 		return err

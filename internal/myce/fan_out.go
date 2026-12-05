@@ -171,6 +171,7 @@ func (q *Queue) materializePlainPieces(parent *Job) {
 		child.Spec.SubmissionKey = ""
 		child.Spec.AuthoringOrigin = OriginFanOutChild
 		child.FanOut = nil
+		child.Completion = nil
 		child.Spec.Run.Command = append(slices.Clone(parent.Spec.Run.Command), piece.Args...)
 		child.Spec.Files = plainPieceFiles(parent.Spec.Files, piece.Key)
 		child.Batch = &BatchWork{Parent: parent.ID, Pieces: []FanOutPiece{piece}, Concurrency: 1}
@@ -213,40 +214,18 @@ func (q *Queue) fanOutCapHold(j *Job) *Hold {
 	return newHold("fan_out_cap", fmt.Sprintf("max_concurrency %d reached: %d pieces unfinished, %d not started", j.Spec.FanOut.MaxConcurrency, active, len(j.Spec.FanOut.Pieces)-j.FanOut.Next))
 }
 
-func (q *Queue) fanOutCandidateWithResources(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) *Job {
-	for candidate := range q.fanOutPieces(j, m) {
-		if q.capReasonFor(candidate, m) == "" && q.batchResourcesFitWithScan(candidate, m, resources) {
-			return fanOutBatch(j, candidate)
-		}
+// fanOutShapes lowers the next piece before disk or placement checks.
+// The piece's arguments are part of its learned storage identity.
+func (q *Queue) fanOutShapes(j *Job, m *Machine, qualified bool) []*Job {
+	if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil {
+		return nil
 	}
-	return nil
-}
-
-func (q *Queue) fanOutPieces(j *Job, m *Machine) func(func(*Job) bool) {
-	return q.fanOutShapes(j, m, true)
-}
-
-// fanOutShapes yields the next piece's candidates on m. With placeable, only
-// when the route's policy and checkpoint storage admit it; without, also to
-// explain a held route.
-func (q *Queue) fanOutShapes(j *Job, m *Machine, placeable bool) func(func(*Job) bool) {
-	return func(yield func(*Job) bool) {
-		if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil {
-			return
-		}
-		if placeable && (!q.placementAllowed(j, m) || !q.checkpointReady(j, m)) {
-			return
-		}
-		// Each piece is an ordinary serial job: reuse ordinary eligibility and
-		// release planning.
-		candidates, _ := extensionCandidates(j, m, true, true)
-		for _, candidate := range candidates {
-			candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), j.Spec.FanOut.Pieces[j.FanOut.Next].Args...)
-			if !yield(q.memoryCandidateOwned(candidate, m)) {
-				return
-			}
-		}
+	candidates, _ := extensionCandidates(j, m, qualified, true)
+	args := j.Spec.FanOut.Pieces[j.FanOut.Next].Args
+	for _, candidate := range candidates {
+		candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), args...)
 	}
+	return candidates
 }
 
 func fanOutBatch(j, candidate *Job) *Job {
@@ -265,6 +244,7 @@ func (q *Queue) assignFanOut(selected *Job, m *Machine) *Job {
 	copy.Spec.SubmissionKey = ""
 	copy.Spec.AuthoringOrigin = OriginFanOutChild
 	copy.FanOut = nil
+	copy.Completion = nil
 	copy.Spec.Outputs = map[string]string{}
 	for name, prefix := range parent.Spec.Outputs {
 		copy.Spec.Outputs[name] = prefix

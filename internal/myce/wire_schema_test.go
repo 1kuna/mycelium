@@ -100,9 +100,6 @@ func generatedJobSchema(t *testing.T) []byte {
 	specProperties := defs["Spec"].(map[string]any)["properties"].(map[string]any)
 	specProperties["files"].(map[string]any)["description"] = "SHA-256/size-addressed inputs, staged into the attempt's work folder. Cannot mix NAS inputs or a caller workdir."
 	specProperties["outputs"].(map[string]any)["description"] = "Declared relative output names to relative publication prefixes. Only verified current-attempt outputs become output_refs after all writers settle."
-	specProperties["output_delivery"].(map[string]any)["description"] = "Removed with NAS output delivery (MY-69). Refused at submission with output_delivery_removed; fetch outputs with myce result."
-	runProperties := defs["RunSpec"].(map[string]any)["properties"].(map[string]any)
-	runProperties["docker"].(map[string]any)["description"] = "Retired with managed Docker (MY-49). Refused at submission, as are docker_network, docker_memory_gb, docker_memory_swap and docker_sidecars; run the work natively with an environment and native sidecars."
 	specProperties["start_window"].(map[string]any)["description"] = "Optional production relative start duration (Go duration string), greater than zero and at most 1h. Defaults to 150s; explicit start_by takes precedence."
 	specProperties["wall_time"].(map[string]any)["description"] = "Optional positive per-attempt Go duration from accepted Started; omission is unlimited. Expiry follows ordinary command-failure policy, never infrastructure loss."
 	job["wall_time"].(map[string]any)["description"] = "Execution allowance, distinct from runtime estimates. Expiry/remaining appear after Started; elapsed grace or terminal state does not prove release."
@@ -343,7 +340,7 @@ func TestWireSchemas(t *testing.T) {
 	if err != nil || !bytes.Equal(actualFileStore, fileStoreSchema) {
 		t.Fatal("file store schema drift: regenerate with MYCE_UPDATE_SCHEMAS=1", err)
 	}
-	validateWireValue(t, compileWireSchema(t, "file-store-v1.schema.json"), FileStoreStatus{Store: "queue-file-store", UsedBytes: 8, FreeBytes: 24, LimitBytes: 32, ProductionReserveBytes: 8, UnidentifiedWritesMayUseReserve: true, UnidentifiedReserveAdmittedBytes: 4})
+	validateWireValue(t, compileWireSchema(t, "file-store-v1.schema.json"), FileStoreStatus{Store: "queue-file-store", UsedBytes: 8, FreeBytes: 24, LimitBytes: 32, ProductionReserveBytes: 8})
 	if os.Getenv("MYCE_UPDATE_SCHEMAS") == "1" {
 		if err := os.WriteFile(ledgerPath, ledgerSchema, 0644); err != nil {
 			t.Fatal(err)

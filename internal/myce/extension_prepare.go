@@ -12,8 +12,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-
-	"mycelium/internal/planner"
 )
 
 func identityHash(v any) string {
@@ -92,35 +90,6 @@ func (q *Queue) extensionPreparationRecipe(e Extension, m *Machine) EnvironmentR
 		}
 	}
 	return EnvironmentRecipe{Key: key, Platform: m.GPU, Preparation: &ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}}
-}
-
-// A setup demand that would lose its device window can use the check-in first
-// if it precedes the command. Only the selected route issues a launch.
-func (q *Queue) offerExtensionPreparationBeforeAssignment(m, target *Machine, next *Job, reply *Reply) bool {
-	if offer := q.productionEnvironmentOffer(m); offer.demand != nil &&
-		q.comparePriority(next.Spec, offer.demand.Spec) > 0 &&
-		(offer.needsPreparationDevice() && !next.Spec.Needs.cpuOnly() ||
-			!cpuAllocationFits(target, 1+jobCPUCharge(next, target))) {
-		reply.EnvironmentPlan = q.issueEnvironmentOffer(offer)
-		return len(reply.EnvironmentPlan) != 0
-	}
-	if next.Spec.Needs.cpuOnly() || !q.environmentPreparationAvailable(target) {
-		return false
-	}
-	offer := q.checkinEnvironmentOffer(m)
-	if offer.recipe.Preparation == nil || offer.recipe.Platform == "cpu" {
-		return false
-	}
-	demand := offer.demand
-	preparationTarget := allocationMachine(m, []string{targetDevice(offer.target)})
-	if demand == nil || demand.State != "queued" || demand.Pause != nil || demand.ID == next.ID ||
-		!jobTargetMatches(demand, preparationTarget) || q.deviceAdmissionBlocked(preparationTarget) ||
-		q.productionAdmissionHold(demand, preparationTarget) != nil ||
-		!planner.Precedes(q.plannerOrder(demand), q.plannerOrder(next)) {
-		return false
-	}
-	reply.EnvironmentPlan = q.issueEnvironmentOffer(offer)
-	return len(reply.EnvironmentPlan) != 0
 }
 
 // Registry bytes are fetched by their frozen digest, then reparsed and verified.
@@ -392,8 +361,6 @@ func uncachedExtensionQualificationReason(e Extension, r ExtensionReport, m *Mac
 func (q *Queue) extensionByDigest(digest string, requestContexts ...context.Context) (Extension, error) {
 	requestCtx := requestContext(requestContexts)
 
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
 	for _, e := range q.s.Extensions {
 		if e.Digest == digest {

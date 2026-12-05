@@ -15,18 +15,6 @@ func diagnostic(value, message string) string {
 	return message
 }
 
-// Release diagnostics disclose only identity/lifecycle within the selection's
-// project. Foreign members remain anonymous, including intermediate path steps.
-func publicFileReleaseCustodyBlocker(j *Job, project string, path []FileReleaseCustodyStep) FileReleaseCustodyBlocker {
-	b := FileReleaseCustodyBlocker{Path: path}
-	if j.Spec.Project != project {
-		b.OtherProject = true
-	} else {
-		b.JobID, b.State = j.ID, j.State
-	}
-	return b
-}
-
 func deviceReasonDiagnostic(reason string) string {
 	if deviceFaultReason(reason) {
 		return reason
@@ -211,7 +199,6 @@ func statusJobValue(job *Job) Job {
 			if j.ExecutionCause != nil {
 				j.Reason += "; last: " + j.ExecutionCause.String()
 			}
-			j.Reason += "; next: resubmit with a new submission key"
 		case j.Spec.ExtensionCheck != nil && strings.HasPrefix(j.Reason, "never started: "):
 			j.Reason = "never started: " + extensionCheckAdmissionReason(strings.TrimPrefix(j.Reason, "never started: "))
 		case j.Spec.ExtensionCheck != nil && j.Reason == "check execution timeout exceeded":
@@ -307,7 +294,7 @@ func statusJobInputs(job *Job) Job {
 		"expected_minutes", "extension", "extension_check.automatic",
 		"extension_check.directory", "extension_check.reserve", "extension_digest",
 		"fan_out", "files", "give_up_at", "inputs", "isolation",
-		"output_delivery", "output_destination", "output_retention", "outputs", "prepare_source", "profile_memory",
+		"output_destination", "output_retention", "outputs", "prepare_source", "profile_memory",
 		"program.args", "program.file", "reason", "require_target", "requirement_reasons", "resident", "resume_compatibility", "run",
 		"shared_inputs", "size_hint", "targets",
 	}}
