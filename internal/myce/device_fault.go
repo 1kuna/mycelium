@@ -558,7 +558,6 @@ func matchingTeardowns(attempts []FaultAttempt, marks []teardownMark, device str
 	return attempts
 }
 
-// Called inside Checkin's existing transaction; all kernel I/O stays in workers.
 // Queue-owned loss evidence survives inventory changes and worker upgrades.
 type DeviceFaultLoss struct {
 	Host     string    `json:"host"`
@@ -567,6 +566,17 @@ type DeviceFaultLoss struct {
 	At       time.Time `json:"at"`
 }
 
+func deviceFaultHostExcluded(j *Job, m *Machine) bool {
+	if m.GPU == "cpu" || j.State != "queued" && j.StartedAt != nil {
+		return false
+	}
+	host := hostID(m)
+	return slices.ContainsFunc(j.AttemptHistory, func(h AttemptOutcome) bool {
+		return h.DeviceFault != nil && h.DeviceFault.Host == host
+	})
+}
+
+// Called inside Checkin's existing transaction; all kernel I/O stays in workers.
 func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 	for _, j := range q.liveJobs() {
 		if j.Machine != m.ID || j.Session != m.Session || j.State != "running" || j.Spec.Needs.cpuOnly() || cancelled(j) {
@@ -587,9 +597,6 @@ func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 		q.settleGone(j, causeDeviceFault, "accelerator driver fault; device quarantined")
 		if held {
 			continue
-		}
-		if j.State == "queued" {
-			q.avoidHost(j, m, "accelerator driver fault", 0)
 		}
 		for i := range j.AttemptHistory {
 			if h := &j.AttemptHistory[i]; h.Attempt == attempt && h.Machine == m.ID && h.Session == m.Session && len(losses) > 0 {

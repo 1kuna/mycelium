@@ -48,7 +48,7 @@ func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
 	for _, m := range machines {
 		s.Machines = append(s.Machines, q.placementMachine(m, now))
 	}
-	released := q.releasedDemands()
+	releasedMoves := q.releasedMoveDemands()
 	evidence := q.currentMemoryEvidence()
 	jobs := append(slices.Collect(maps.Values(q.liveJobs())), extra...)
 	slices.SortFunc(jobs, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
@@ -62,7 +62,7 @@ func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
 				continue
 			}
 		}
-		pj := q.placementJob(j, machines, released[j.ID], now)
+		pj := q.placementJob(j, machines, releasedMoves[j.ID], now)
 		pj.History, pj.FamilyRuns, pj.UnifiedProductionFloor = q.learnedRuns(j, machines, evidence)
 		s.Jobs = append(s.Jobs, pj)
 	}
@@ -485,20 +485,20 @@ func holdWait(h *Hold) placement.Reason {
 	return r
 }
 
-// releasedDemands reports, for each demand some stop was made for, whether
-// every such stop has released: its turn among equal ranks.
-func (q *Queue) releasedDemands() map[string]bool {
+// releasedMoveDemands reports which demands have secured a turn through a
+// scarce-host move. Other stop confirmations only change available room.
+func (q *Queue) releasedMoveDemands() map[string]bool {
 	out := map[string]bool{}
 	pending := map[string]bool{}
 	for _, j := range q.liveJobs() {
-		if stop := priorityStop(j); stop != nil && j.State == "stopping" && stop.Demand != "" {
+		if stop := priorityStop(j); j.State == "stopping" && stop != nil && stop.Cause == scarceHostYieldCause && stop.Demand != "" {
 			out[stop.Demand] = true
 			if !j.ReleaseConfirmed {
 				pending[stop.Demand] = true
 			}
 		}
 		if n := len(j.AttemptHistory); n > 0 {
-			if stop := j.AttemptHistory[n-1].PriorityStop; stop != nil && stop.Demand != "" {
+			if stop := j.AttemptHistory[n-1].PriorityStop; stop != nil && stop.Cause == scarceHostYieldCause && stop.Demand != "" {
 				out[stop.Demand] = true
 			}
 		}
@@ -509,11 +509,12 @@ func (q *Queue) releasedDemands() map[string]bool {
 	return out
 }
 
-func (q *Queue) placementJob(j *Job, machines []*Machine, released bool, now time.Time) placement.Job {
+func (q *Queue) placementJob(j *Job, machines []*Machine, releasedMove bool, now time.Time) placement.Job {
 	s := j.Spec
 	pj := placement.Job{ID: j.ID, Project: s.Project, Class: jobClass(s), QueuedAt: j.Queued, WaitingSince: j.WaitingSince,
 		Experiment: s.Priority == "experiment", DeclaredCardGB: s.Needs.MemoryGB,
-		Front: j.Front, NoPreempt: q.fleetStartReservation(j) != nil, Paused: jobPaused(j) || j.ID == q.rankReclaimPausing, Continuation: j.Dependency != nil || s.After != nil, Released: released && j.State == "queued",
+		Front: j.Front, NoPreempt: q.fleetStartReservation(j) != nil, Paused: jobPaused(j) || j.ID == q.rankReclaimPausing, Continuation: j.Dependency != nil || s.After != nil,
+		ReleasedMove:      releasedMove && j.State == "queued",
 		MaintenanceResume: j.MaintenanceResume != nil && j.State == "queued", Resumable: s.Resumable,
 		Unbounded: !finiteYieldJob(j), PreemptionCount: j.PreemptionCount, PressureStopped: pressureStoppedBefore(j, j.Attempt+1)}
 	if s.Deadline != nil {
@@ -1039,6 +1040,9 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, bool) {
 		r := holdWait(h)
 		r.Machine = m.ID
 		return r, true
+	}
+	if deviceFaultHostExcluded(c, m) {
+		return hold(newHold("no_eligible_host", "this job previously faulted an accelerator on "+hostID(m)))
 	}
 	if h := workerCapabilityHold(c.Spec, m); h != nil {
 		return hold(h)

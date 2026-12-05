@@ -215,10 +215,15 @@ release a fresh window, and one that returns later does not. `start_by` and
 than waiting silently. Infrastructure interruptions requeue production at most
 twice; its own command failures and out-of-memory exits don't retry.
 
-After a driver fault or staging failure on one host, that host cools down for
-the job (`host_cooldown`, recorded in `host_avoidance`); another eligible host
-can take it meanwhile, and after repeated stops placement prefers a ready
-alternative. A quarantined device still needs its own clearance.
+After an accelerator driver fault is recorded against an attempt, the job
+can retry on accelerators on other eligible hosts. The recorded host stays
+excluded from accelerator placement for that job. Healthy cards on that host
+can still run other jobs. The quarantined device needs its own clearance.
+
+After a staging failure on one host, that host cools down for the job
+(`host_cooldown`, recorded in `host_avoidance`). Another eligible host can
+take it meanwhile, and after repeated stops placement prefers a ready
+alternative.
 
 ## Production stages and drains
 

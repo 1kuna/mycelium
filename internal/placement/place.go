@@ -144,7 +144,7 @@ func Place(s Snapshot, clock Clock) Plan {
 }
 
 func compareQueueOrder(a, b *Job) int {
-	return cmp.Or(prefer(a.Released, b.Released), prefer(a.MaintenanceResume, b.MaintenanceResume),
+	return cmp.Or(prefer(a.ReleasedMove, b.ReleasedMove), prefer(a.MaintenanceResume, b.MaintenanceResume),
 		prefer(a.Continuation, b.Continuation), prefer(!a.Deadline.IsZero(), !b.Deadline.IsZero()),
 		a.Deadline.Compare(b.Deadline), cmp.Compare(b.Front, a.Front), a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
 }
@@ -182,8 +182,8 @@ func (p *pass) fairness(j *Job) float64 {
 // strict rank: MY-70, "lower ranked tasks do not run before higher ranked
 // ones unless concurrent space is available and no other higher ranked
 // tasks are remaining". MY-70 is newer than the design's weighted-service
-// admission line and governs it. Only among equal ranks do a released turn,
-// a maintenance resume, fair share and age decide.
+// admission line and governs it. Among equal ranks, a released scarce-host
+// move, maintenance resume, fair share and age decide.
 func (p *pass) next() *Job {
 	var best groupKey
 	var head *Job
@@ -191,7 +191,7 @@ func (p *pass) next() *Job {
 		j := g[0]
 		if head == nil || cmp.Or(cmp.Compare(k.tier, best.tier),
 			cmp.Compare(p.weight(head.Project), p.weight(j.Project)),
-			prefer(j.Released, head.Released), prefer(j.MaintenanceResume, head.MaintenanceResume),
+			prefer(j.ReleasedMove, head.ReleasedMove), prefer(j.MaintenanceResume, head.MaintenanceResume),
 			cmp.Compare(p.fairness(j), p.fairness(head)),
 			j.QueuedAt.Compare(head.QueuedAt), cmp.Compare(j.ID, head.ID)) < 0 {
 			best, head = k, j
