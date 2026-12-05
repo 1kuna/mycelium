@@ -42,7 +42,7 @@ func (c Client) ImportStagedInputs(ctx context.Context, spec Spec, inputs map[st
 	preflightDone := false
 	uploaded := map[string]bool{}
 	var uploadName string
-	err := c.RetryTransient(ctx, func(attempt context.Context, one Client) error {
+	err := c.retryOperation(ctx, func(attempt context.Context, one Client) error {
 		if !preflightDone {
 			if err := one.PreflightFileStore(attempt, spec.StoredInputFiles()); err != nil {
 				return err
@@ -65,6 +65,11 @@ func (c Client) ImportStagedInputs(ctx context.Context, spec Spec, inputs map[st
 			uploaded[name] = true
 		}
 		return nil
+	}, func(err error) bool {
+		if !preflightDone {
+			return RetryStatusRead(err)
+		}
+		return retryTransient(err)
 	}, func(cause error, delay time.Duration) {
 		if retry != nil {
 			retry(progress, cause, delay)
