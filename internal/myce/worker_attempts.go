@@ -526,6 +526,11 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			diagnostics.FileTransferError = inputTransferRecoveringReason
 		}
 		canRelease := record.readyToRelease(s.state.Result, p != nil)
+		if canRelease && !a.admissionReleased.Load() && activeJob.Spec.localFiles() && w.publicationRelease {
+			// A transfer retry from the running attempt must not delay its
+			// exit receipt. The files still replay through the same owner.
+			publicationRetryAt = time.Time{}
+		}
 		if p == nil && s.state.Result != nil {
 			a.publication.resultReady(w.Clock.Now())
 		}
@@ -579,6 +584,17 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			move := resultReady && attemptResultMoves(d, s.state.Result)
 			finalFileGeneration := activeJob.Spec.localFiles() && !d.UserCancel
 			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
+			if canRelease && !releaseSent && w.publicationRelease && finalFileGeneration && !floorRefusal {
+				receipt := *s.state.Result
+				receipt.PublicationPending = true
+				if err := w.ackAttemptRelease(ioCtx, receipt); err != nil {
+					retryPublication(w, err)
+					wait()
+					continue
+				}
+				releaseSent = true
+				a.publication.releaseAcknowledged(w.Clock.Now())
+			}
 			var resultAcknowledged, discarded bool
 			if stopWithoutPublication {
 				if canRelease {
@@ -1519,6 +1535,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			default:
 			}
 			if err == nil {
+				w.publicationRelease = reply.PublicationRelease
 				// A validated check-in enrolls the session, including legacy and dev workers.
 				w.awake.permit(!leaving && !reply.Leave && !recovering && reply.HostMaintenance != "drained" && reply.HostMaintenance != "disabled")
 				if settings := reply.MemoryShadowSettings; settings != nil {
