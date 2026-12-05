@@ -350,6 +350,47 @@ Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator
 maintenance you created.
 
+### Close a stopped worker replacement
+
+When a rollout stops in `worker_update` or `worker_health` and the worker
+has been restored to its pre-update signed release, use the operation ID
+from `myce status` and the publisher's signed manifest for the restored
+release. Run the command on the recovered host as the worker service account,
+with the installed worker config. If the restored binary predates
+`fleet close`, run a CLI that supports it from a separate path.
+
+```sh
+myce fleet close --config WORKER_CONFIG --release-manifest SIGNED_MANIFEST.json OPERATION
+```
+
+Close holds the local update lock through the queue decision, after checking
+the worker's installed binary and service-manager process. Let an active
+update helper finish, and resolve any pending or unconfirmed restart before
+trying again. The queue cross-checks the local process and binary with the
+worker's current check-in.
+
+The queue verifies the manifest against its configured publisher key. The
+selected platform artifact must match the pre-update version and hash, the
+running image, and the installed binary. The worker must report healthy
+runtime proof observed after the rollout stopped. Any retained execution
+must have exact adoption proof from the current session or have released
+through ordinary completion and cleanup.
+
+The receipt reports `state: closed` and retains the stopped phase and
+failure. Closing releases the update's admission fence and any matching
+upgrade-owned drain on the recovered host. If a memory rebase needs that
+drain, the operator retains it for the rebase. The receipt and `myce status`
+name any remaining whole-host exclusion, drain owner, and pending operator
+memory rebase. Remove a whole-host exclusion via the owner API before
+resuming host admission.
+Existing attempts continue. Check `myce status` for the original attempt IDs
+and the next eligible job's start.
+
+If close is refused, check the operation ID, the publisher signature and
+installed release, the current worker proof, and any pending releases in
+`myce host status HOST`. Fix forward and rerun the upgrade for failures
+outside worker replacement.
+
 ### Upgrading after request fields are removed
 
 The current queue reads stored jobs from earlier releases with its persisted
@@ -645,7 +686,8 @@ The single SQLite queue stays authoritative until stage 3 of the
   `--json` streams queue observations, and `myce status JOB_ID --history`
   shows retained detail.
 - **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
-  then [rerun](#rolling-fleet-upgrades).
+  then [close a restored worker replacement](#close-a-stopped-worker-replacement)
+  or [rerun the upgrade](#rolling-fleet-upgrades).
 - **Queue check-ins slow under disk load:** keep the queue database on its own
   local disk. To cap detached job writes, set
   `IOWriteBandwidthMax` on the worker's jobs slice with

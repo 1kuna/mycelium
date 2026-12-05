@@ -116,6 +116,21 @@ func TestEnrollmentDrainRecoversAfterCrash(t *testing.T) {
 	if got := mode(); got != "drained" {
 		t.Fatalf("foreign drain changed: %s", got)
 	}
+
+	drained = drain("enrollment-owner")
+	if err := client.Call(ctx, "POST", path, HostMaintenanceRequest{Action: "rebase-memory"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishEnrollmentUpgrade(ctx, c, client, drained); err != nil {
+		t.Fatal(err)
+	}
+	var held HostMaintenanceStatus
+	if err := client.Call(ctx, "GET", path, nil, &held); err != nil {
+		t.Fatal(err)
+	}
+	if held.Policy.Mode != "drained" || held.Policy.DrainOwner != "" || held.ExternalMemory == nil || held.ExternalMemory.RebaseRequestedAt.IsZero() {
+		t.Fatalf("enrollment cleanup disturbed the operator's rebase: %+v", held)
+	}
 }
 
 // myce invite hands a ticket only to a verified signed release: without one it
