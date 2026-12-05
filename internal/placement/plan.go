@@ -70,11 +70,13 @@ type Prepare struct {
 	Fence                     Fence
 }
 
-// Stop ends a running attempt. Save asks resumable work to save first.
+// Stop ends a running attempt or an authorized preparation. Save asks
+// resumable work to save first.
 type Stop struct {
-	Job     string
-	Attempt int
-	Machine string
+	Job         string
+	Attempt     int
+	Machine     string
+	Preparation string // Exact build launch ID; empty for a payload attempt.
 	// Cause is "memory", "priority" (a higher tier's release), "rank" (rank
 	// reclaim, #2660) or "move" (MY-26). Only "priority" counts toward
 	// production's repeated-stop protection.

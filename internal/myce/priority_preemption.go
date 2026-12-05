@@ -86,6 +86,18 @@ func (q *Queue) preparationStopping(m *Machine) bool {
 	}
 	return false
 }
+
+// A live build holds its lane until exact release, including while it stops.
+func (q *Queue) preparationBlocksPayload(m *Machine, accelerator bool) bool {
+	for _, l := range q.s.PreparationPlans {
+		if l.Machine == m.ID && l.Session == m.Session && l.Kind == "environment" && l.Started &&
+			(l.PreparationMemoryGB > 0 || accelerator && l.acceleratorSetup() != "") {
+			return true
+		}
+	}
+	return false
+}
+
 func (q *Queue) preparationActive(m *Machine) bool {
 	for _, l := range q.s.PreparationPlans {
 		if l.Kind == "environment" && l.Machine == m.ID && l.Session == m.Session && l.Started {
