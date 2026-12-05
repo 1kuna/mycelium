@@ -2,6 +2,7 @@ package myce
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -13,8 +14,7 @@ type ProductionBackoff struct {
 	Until  time.Time `json:"until,omitempty"`
 }
 
-// Use only this recipe's measured preparation history. The placement estimator's
-// fleet averages/default 60s are useful for ranking, not for withholding work.
+// Use the measured preparation history for all recipes on this target.
 func measuredSetupSeconds(j *Job, m *Machine, cold bool) (float64, bool) {
 	if j.Spec.Needs.cpuOnly() && m.Devices != nil {
 		m = cpuMachineView(m)
@@ -23,12 +23,17 @@ func measuredSetupSeconds(j *Job, m *Machine, cold bool) (float64, bool) {
 	for _, r := range extensionEnvironmentRecipes(j, m) {
 		keys[r.Key] = true
 	}
-	if k := environmentKey(j, m); k != "" {
-		keys[k] = true
+	for _, r := range commandEnvironmentRecipes(j, m) {
+		keys[r.Key] = true
+	}
+	if j.CommandDiscovery == nil {
+		if k := environmentKey(j, m); k != "" {
+			keys[k] = true
+		}
 	}
 	seconds := 0.0
-	for k := range keys {
-		if !cold && slices.Contains(m.Environments, k) {
+	for _, k := range slices.Sorted(maps.Keys(keys)) {
+		if k == "" || !cold && slices.Contains(m.Environments, k) {
 			continue
 		}
 		v := m.EnvironmentBuildSeconds[k]
