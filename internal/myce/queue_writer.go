@@ -375,7 +375,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	}
 	q.publishWaitStates()
 	q.invalidateReleaseSnapshots(g.records.base.HostReleases)
-	q.invalidateTerminalStatus()
+	q.invalidateTerminalStatus(g.records.base.FleetUpgrade)
 	// Freeze contact while the group's active-job index is still selected.
 	q.publishReadRuntime()
 	q.commitRecords()
