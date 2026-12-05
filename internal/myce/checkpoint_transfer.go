@@ -20,7 +20,7 @@ type checkpointRestoreTransferKey struct{}
 // operation. Start the reconnect window at the first failure, so healthy
 // transfers do not spend it. RestartGrace covers the observed 44-second
 // listener gap in a managed takeover (#2635).
-func (c Client) retryCheckpointTransfer(ctx context.Context, transfer func(Client) error) error {
+func (c Client) retryCheckpointTransfer(ctx context.Context, retryable func(error) bool, transfer func(Client) error) error {
 	one := c.WithoutRetries()
 	var until time.Time
 	var last error
@@ -42,7 +42,7 @@ func (c Client) retryCheckpointTransfer(ctx context.Context, transfer func(Clien
 		}
 		var local *fs.PathError
 		if errors.Is(err, errFileTransferLocal) || errors.Is(err, jobfiles.ErrIntegrity) || errors.As(err, &local) ||
-			!retryTransient(err) && !errors.Is(err, context.DeadlineExceeded) {
+			!retryable(err) && !errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
 		now := c.clock().Now()

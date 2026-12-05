@@ -350,8 +350,7 @@ def select(base):
                 'TestAdapterQuality', 'TestAdapterDeclaredIsolation', 'TestWallTimeAdapterLowering',
                 'TestAdapterNativeRecipeBeforeResultWrapping', 'TestAdapterPlatformNarrowing',
                 'TestEntryRequirementReasonsResolve', 'TestEntryOSOnlyPrebuiltError',
-                'TestSpecResolveRejectsEscapingInputMappings', 'TestProjectDoctorHolds',
-                'TestProjectDoctorReviewDiagnosticSecret'))
+                'TestSpecResolveRejectsEscapingInputMappings', 'TestExistingEntryDefaultSubmissionKey'))
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
         if path.parent == pathlib.Path('internal/jobfiles') or name in (

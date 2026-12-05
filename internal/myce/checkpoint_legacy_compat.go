@@ -210,14 +210,14 @@ func (w Worker) publishLegacyFileCheckpoint(ctx context.Context, j Job, parent s
 	}()
 	ctx = withFileStoreAttempt(ctx, j)
 	for name, ref := range save.Files {
-		if err = w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+		if err = w.Client.retryCheckpointTransfer(ctx, retryFileUpload, func(c Client) error {
 			return c.UploadFile(ctx, filepath.Join(stage, name), ref)
 		}); err != nil {
 			return 0, err
 		}
 	}
 	p := checkpointPublication{Result: Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}, Checkpoint: save}
-	err = w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+	err = w.Client.retryCheckpointTransfer(ctx, retryTransient, func(c Client) error {
 		return c.Call(ctx, "POST", "/api/files/checkpoint", p, nil)
 	})
 	if err != nil {

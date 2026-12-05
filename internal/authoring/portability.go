@@ -3,6 +3,7 @@ package authoring
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 
 	"mycelium/internal/myce"
@@ -21,7 +22,7 @@ func ReadPortability(ctx context.Context, open func() (myce.Client, error), adap
 		}
 		a, err := DecodeAdapter(data)
 		if err != nil {
-			return report, errors.New("invalid adapter; run myce adapter check for local diagnostics")
+			return report, fmt.Errorf("invalid adapter: %w", err)
 		}
 		name := entry
 		if name == "" {

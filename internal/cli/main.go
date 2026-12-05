@@ -18,37 +18,19 @@ import (
 )
 
 func Main() {
-	if len(os.Args) > 1 && os.Args[1] == "_inspect-custodian-handles" {
-		if err := inspectCustodianHandlesCommand(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+	if err := run(os.Args[1:], runtimeProbe(os.Args[1:]), myce.MDNSDiscovery{}, true); err != nil && !errors.Is(err, flag.ErrHelp) {
+		message := err.Error()
+		if len(os.Args) > 1 {
+			switch os.Args[1] {
+			case "status", "wait", "run", "result", "host", "spec", "portability":
+				message = myce.StatusAdvice(message)
+			}
 		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "_native-exec" {
-		if err := myce.NativeExec(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(125)
-		}
-		return
-	}
-	if err := myce.GuardRootStartup(); err != nil {
-		log.Print(err)
-		os.Exit(ExitStatus(err))
-	}
-	// Version is a read-only probe, including for older fleet helpers that
-	// decode combined stdout/stderr as JSON.
-	versionProbe := len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "-v")
-	// Release tooling may invoke an unreleased candidate during assembly.
-	if len(os.Args) > 1 && os.Args[1] != "release" && !versionProbe && !strings.HasPrefix(os.Args[1], "_") && os.Args[1] != "skill" {
-		skillbundle.New(myce.BuildVersion, os.Stderr).Refresh(skillbundle.LocalDirs())
-	}
-	if err := Run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		var resultErr *myce.ResultError
-		if errors.As(err, &resultErr) {
-			fmt.Fprintln(os.Stderr, err)
+		if errors.As(err, &resultErr) || len(os.Args) > 1 && (os.Args[1] == "_native-exec" || os.Args[1] == "_inspect-custodian-handles") {
+			fmt.Fprintln(os.Stderr, message)
 		} else {
-			log.Print(err)
+			log.Print(message)
 		}
 		os.Exit(ExitStatus(err))
 	}
@@ -60,11 +42,15 @@ func env(k, d string) string {
 	return d
 }
 func Run(args []string) error {
+	return run(args, runtimeProbe(args), myce.MDNSDiscovery{}, false)
+}
+
+func runtimeProbe(args []string) myce.MachineProbe {
 	probe := myce.LocalMachineProbe()
 	if len(args) > 0 && args[0] == "queue" {
 		probe.Command = myce.OnboardingMountCommand()
 	}
-	return RunWithJoiningDiscovery(args, probe, myce.MDNSDiscovery{})
+	return probe
 }
 
 const topLevelUsage = `Usage: myce COMMAND [options]
@@ -81,23 +67,37 @@ To add a machine, run myce invite and paste its output there.
 Run myce COMMAND --help for command options.`
 
 func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDiscovery myce.Discovery) error {
-	if len(args) > 0 && args[0] == "_inspect-custodian-handles" {
-		return inspectCustodianHandlesCommand(args[1:])
-	}
-	if len(args) > 0 && args[0] == "_native-exec" {
-		return myce.NativeExec(args[1:])
-	}
-	if err := myce.GuardRootStartup(); err != nil {
-		return err
-	}
+	return run(args, probe, joiningDiscovery, false)
+}
+
+func run(args []string, probe myce.MachineProbe, joiningDiscovery myce.Discovery, refreshSkill bool) error {
 	if len(args) == 0 {
 		return errors.New(topLevelUsage)
 	}
 	name, options := args[0], args[1:]
+	switch name {
+	case "_inspect-custodian-handles":
+		return inspectCustodianHandlesCommand(options)
+	case "_native-exec":
+		if err := myce.NativeExec(options); err != nil {
+			return &ExitError{125, err}
+		}
+		return nil
+	}
+	if err := myce.GuardRootStartup(); err != nil {
+		return err
+	}
+	switch name {
+	case "release", "version", "--version", "-v", "skill":
+	default:
+		if refreshSkill && !strings.HasPrefix(name, "_") {
+			skillbundle.New(myce.BuildVersion, os.Stderr).Refresh(skillbundle.LocalDirs())
+		}
+	}
 	ctx := context.Background()
 	interruptible := false
 	switch name {
-	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "ledger", "logs", "policy", "exclude", "host", "run", "result", "job":
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "logs", "policy", "host", "run", "result":
 		interruptible = true
 	case "dev":
 		interruptible = len(options) > 0 && options[0] == "--"
@@ -130,16 +130,10 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return a.cancel(ctx, options)
 	case "leave":
 		return a.leave(ctx, options)
-	case "usage":
-		return a.usage(ctx, options)
-	case "ledger":
-		return a.ledger(ctx, options)
 	case "logs":
 		return a.logs(ctx, options)
 	case "policy":
 		return a.policy(ctx, options)
-	case "exclude":
-		return a.exclude(ctx, options)
 	case "host":
 		return a.host(ctx, options)
 	case "run":
@@ -148,14 +142,12 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return a.wait(ctx, options)
 	case "result":
 		return a.result(ctx, options)
-	case "job":
-		return jobCommand(ctx, options, os.Stdout)
 	case "telemetry":
 		return hostTelemetryCommand(ctx, options, probe, os.Stdout)
 	case "gpu-telemetry-client":
 		return gpuTelemetryClientCommand(ctx, options, os.Stdout)
 	case "fleet":
-		return fleetCommand(ctx, options, os.Stdout)
+		return a.fleet(ctx, options)
 	case "fleet-apply":
 		return runFleetApply(ctx, options)
 	case "skill":
@@ -165,34 +157,27 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "spec":
 		return specCommand(options, os.Stdout, os.Stderr)
 	case "file":
-		return fileCommand(options)
+		return a.file(ctx, options)
 	case "parity":
-		return parityCommand(ctx, options, os.Stdout)
+		return a.parity(ctx, options)
 	case "env":
-		return environmentCommand(ctx, options, os.Stdout)
+		return a.environment(ctx, options)
 	case "portability":
 		return portabilityCommand(ctx, options, os.Stdout)
 	case "adapter":
 		return adapterCommand(ctx, options, os.Stdout, os.Stderr)
 	case "extension":
 		return extensionCommand(options)
-	case "device":
-		return deviceCommand(options, os.Stdout)
 	case "resolve-custodian-startup":
 		return resolveCustodianStartupCommand(options)
 	case "resolve-native":
 		return resolveNativeCommand(options)
-	case "doctor":
-		if !myce.HasSetupFlag(options, "--project") {
-			return errors.New("myce doctor checks a project: myce doctor --project; myce status reports this machine's health")
-		}
-		return projectDoctor(ctx, options, os.Stdout, os.Stderr)
 	case "install", "uninstall":
 		return setupCommand(args)
 	case "detect":
 		return detectCommand(ctx, options, probe)
 	case "notify":
-		return notifyCommand(ctx, options, os.Stdin, os.Stdout)
+		return a.notify(ctx, options)
 	case "service":
 		return serviceCommand(options)
 	case "init":
@@ -210,9 +195,13 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		}
 	case "join":
 	default:
-		return &ExitError{2, fmt.Errorf("unknown command %q\n%s", name, topLevelUsage)}
+		return unknownCommand(name)
 	}
 	return runtimeCommand(args, probe, joiningDiscovery)
+}
+
+func unknownCommand(name string) error {
+	return &ExitError{2, fmt.Errorf("unknown command %q\n%s", name, topLevelUsage)}
 }
 
 func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myce.Discovery) error {
@@ -234,7 +223,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.StringVar(&queue.ReleaseURL, "release-url", "", "approved HTTPS release directory")
 	f.StringVar(&queue.ReleaseCA, "release-ca", "", "provisioned publisher CA PEM (default ordinary HTTPS trust)")
 	f.StringVar(&queue.IdentityDir, "identity-dir", "", "durable joining identity directory (default DB.joining)")
-	f.StringVar(&queue.Token, "token", env("MYCE_TOKEN", ""), "shared fleet token (prefer MYCE_TOKEN)")
+	f.StringVar(&queue.Token, "token", os.Getenv("MYCE_TOKEN"), "shared fleet token (prefer MYCE_TOKEN)")
 	// DefValue is only help text; keep the actual environment default private.
 	f.Lookup("token").DefValue = ""
 	f.StringVar(&queue.DebugListen, "debug-listen", "", "optional loopback-only queue profiling address (disabled by default)")
@@ -247,7 +236,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.DurationVar(&queue.FileRetention, "file-retention", myce.DefaultFileRetention, "terminal job input/result retention, default 72h (0 retains until explicit release)")
 	f.StringVar(&w.FileCacheRoot, "file-cache", "", "local reproducible file cache folder")
 	f.StringVar(&queue.Checkpoints, "checkpoints", "./checkpoints", "queue NAS checkpoint root")
-	f.StringVar(&w.CheckpointRoot, "checkpoint-root", env("MYCE_CHECKPOINT_ROOT", ""), "worker-local NAS root (may differ from queue mount path)")
+	f.StringVar(&w.CheckpointRoot, "checkpoint-root", os.Getenv("MYCE_CHECKPOINT_ROOT"), "worker-local NAS root (may differ from queue mount path)")
 	f.StringVar(&node.ExtensionRoot, "extension-root", "", "local extension library/cache (opt in)")
 	f.StringVar(&node.JobFileRoot, "job-file-root", "", "local shared-storage root for extension job inputs/outputs")
 	f.Var((*myce.NativeRootPaths)(&w.NativeReadRoots), "native-read-root", "operator-granted native read-only root (absolute; repeat; empty clears)")
@@ -313,8 +302,8 @@ func detectCommand(ctx context.Context, args []string, probe myce.MachineProbe) 
 }
 
 func split(v string) []string {
-	out := []string{}
-	for _, v := range strings.Split(v, ",") {
+	var out []string
+	for v := range strings.SplitSeq(v, ",") {
 		v = strings.TrimSpace(v)
 		if v != "" {
 			out = append(out, v)

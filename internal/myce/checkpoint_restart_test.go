@@ -155,7 +155,10 @@ func TestLocalFilesPublicationSurvivesQueueRestart(t *testing.T) {
 	w.Client.HTTP = &http.Client{Transport: clientTestTransport(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.URL.Path == "/api/files/checkpoint/status" && !statusLost.Swap(true):
-			return nil, syscall.ECONNREFUSED
+			response := httptest.NewRecorder()
+			response.WriteHeader(http.StatusInternalServerError)
+			_, _ = response.WriteString(`{"code":"internal","error":"fixture"}`)
+			return response.Result(), nil
 		case r.Method == http.MethodPatch && !uploadLost.Swap(true):
 			return nil, context.DeadlineExceeded
 		case r.URL.Path == "/api/files/checkpoint" && !offerLost.Swap(true):
@@ -189,10 +192,11 @@ func TestCheckpointTransferFailsFastForPermanentErrors(t *testing.T) {
 	for _, failure := range []error{
 		&HTTPError{Status: http.StatusNotFound},
 		&HTTPError{Status: http.StatusServiceUnavailable, Code: "checkpoint_mirror_unavailable"},
+		&HTTPError{Status: http.StatusInsufficientStorage, Code: "file_store_capacity"},
 		jobfiles.ErrIntegrity,
 		context.Canceled,
 	} {
-		if got := c.retryCheckpointTransfer(t.Context(), func(Client) error { return failure }); got != failure {
+		if got := c.retryCheckpointTransfer(t.Context(), RetryStatusRead, func(Client) error { return failure }); got != failure {
 			t.Errorf("error changed during restore recovery: got %v, want %v", got, failure)
 		}
 	}
@@ -218,7 +222,7 @@ func TestCheckpointPreparationInfrastructureRetryBudget(t *testing.T) {
 				return ctx.Err()
 			}}
 			started := clock.Now()
-			err := client.retryCheckpointTransfer(t.Context(), func(Client) error { return syscall.ECONNREFUSED })
+			err := client.retryCheckpointTransfer(t.Context(), RetryStatusRead, func(Client) error { return syscall.ECONNREFUSED })
 			if !errors.Is(err, errCheckpointQueueUnavailable) || !errors.Is(err, syscall.ECONNREFUSED) || clock.Now().Sub(started) != RestartGrace {
 				t.Fatalf("wrong reconnect window or failure: %s, %v", clock.Now().Sub(started), err)
 			}

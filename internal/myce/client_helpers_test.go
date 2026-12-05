@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type clientTestTransport func(*http.Request) (*http.Response, error)
@@ -38,5 +39,21 @@ func TestClientJobReplyOldQueue(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestClientEmptyJobReplyIsInvalid(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	c := Client{URL: server.URL, Pause: func(context.Context, time.Duration) error {
+		t.Error("retried an empty job reply")
+		return context.Canceled
+	}}
+	_, err := c.GetJob(t.Context(), "job")
+	var api *HTTPError
+	if !errors.As(err, &api) || api.Code != "job_reply_invalid" {
+		t.Fatalf("expected typed invalid job reply, got %v", err)
 	}
 }

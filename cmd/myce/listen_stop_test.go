@@ -38,9 +38,7 @@ func TestQueueBindStopIsSuccessful(t *testing.T) {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
 			cmd.Env = append(os.Environ(), "MYCE_TEST_BIND_STOP=1", "MYCE_TEST_BIND_LISTENER="+listener, "MYCE_TEST_BIND_DIR="+t.TempDir(), "MYCE_TOKEN=bind-test-only")
 			stderr, err := cmd.StderrPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, err)
 			ready := make(chan bool, 1)
 			go func() {
 				scanner := bufio.NewScanner(stderr)
@@ -55,9 +53,7 @@ func TestQueueBindStopIsSuccessful(t *testing.T) {
 					ready <- false
 				}
 			}()
-			if err = cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, cmd.Start())
 			select {
 			case started := <-ready:
 				if !started {
@@ -68,9 +64,7 @@ func TestQueueBindStopIsSuccessful(t *testing.T) {
 				_ = cmd.Wait()
 				t.Fatal("bind retry readiness timed out")
 			}
-			if err = cmd.Process.Signal(syscall.SIGTERM); err != nil {
-				t.Fatal(err)
-			}
+			requireNoError(t, cmd.Process.Signal(syscall.SIGTERM))
 			if err = cmd.Wait(); err != nil {
 				t.Fatalf("systemd-style stop failed: %v", err)
 			}

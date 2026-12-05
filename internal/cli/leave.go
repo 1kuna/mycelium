@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"strings"
@@ -19,17 +18,13 @@ func (a CLI) leave(ctx context.Context, args []string) error {
 		return err
 	}
 	auth.ForegroundWorker = true
-	explicitName := false
-	f.Visit(func(option *flag.Flag) {
-		explicitName = explicitName || option.Name == "name"
-		auth.ExplicitAddress = auth.ExplicitAddress || option.Name == "queue"
-	})
+	auth.ExplicitAddress = flagSet(f, "queue")
 	c, err := a.connect(*auth)
 	if err != nil {
 		return err
 	}
 	defer c.close()
-	if !explicitName && c.Worker != "" {
+	if !flagSet(f, "name") && c.Worker != "" {
 		*name = c.Worker
 	}
 	waiting, err := c.RequestWorkerLeave(ctx, *name, *now)

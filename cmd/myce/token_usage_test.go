@@ -21,19 +21,17 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 	t.Setenv("MYCE_TOKEN", token)
 	t.Setenv("MYCE_QUEUE", "http://127.0.0.1:1")
 	invitation := filepath.Join(t.TempDir(), "joining.json")
-	if err := os.WriteFile(invitation, []byte(`{"version":1,"fingerprint":"`+strings.Repeat("0", 64)+`","token":"`+invitationToken+`"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(invitation, []byte(`{"version":1,"fingerprint":"`+strings.Repeat("0", 64)+`","token":"`+invitationToken+`"}`), 0600))
 	t.Setenv("MYCE_JOINING_FILE", invitation)
-	// Include every command and nested action, including commands sharing a FlagSet.
+	// Exercise commands with authority flags, including commands sharing a FlagSet.
 	commands := []string{
-		"queue", "join", "leave", "submit", "run", "usage", "status", "logs", "cancel", "dev",
-		"detect", "service", "wait", "job resize",
+		"queue", "join", "leave", "submit", "run", "status", "logs", "cancel", "dev",
+		"detect", "service", "wait",
 		"invite", "install worker", "install queue", "uninstall",
 		"file put", "file get",
-		"extension add", "extension list", "extension setup", "extension check",
-		"host drain", "host disable", "host resume", "host status", "host budget",
-		"exclude add", "exclude remove", "exclude list",
+		"extension add", "extension list", "extension init", "extension check",
+		"host drain", "host disable", "host resume", "host device enable", "host device disable", "host status", "host rebase-memory", "host placement",
+		"host profile", "host role", "host clear-isolation",
 	}
 	for _, command := range commands {
 		for _, option := range []string{"-h", "--help", "--unknown-flag"} {
@@ -58,6 +56,12 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 			})
 		}
 	}
+	t.Run("invalid host device action", func(t *testing.T) {
+		stdout, stderr, err := captureUsageOutput(t, []string{"host", "device", "invalid", "--token", token})
+		if cli.ExitStatus(err) != 2 || strings.Contains(stdout+stderr, token) {
+			t.Fatal("expected an unknown command error with the credential omitted")
+		}
+	})
 }
 
 // Temp files avoid blocking on a pipe when a command prints a large FlagSet.
@@ -69,9 +73,7 @@ func captureUsageOutput(t *testing.T, args []string) (string, string, error) {
 func captureJoiningOutput(t *testing.T, command func() error) string {
 	t.Helper()
 	out, _, err := captureCLIOutput(t, command)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	return out
 }
 
@@ -80,9 +82,7 @@ func captureCLIOutput(t *testing.T, command func() error) (string, string, error
 	var files [2]*os.File
 	for i := range files {
 		f, err := os.CreateTemp(t.TempDir(), "output")
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		defer f.Close()
 		files[i] = f
 	}
@@ -96,9 +96,7 @@ func captureCLIOutput(t *testing.T, command func() error) (string, string, error
 	var output [2]string
 	for i, f := range files {
 		data, readErr := os.ReadFile(f.Name())
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
+		requireNoError(t, readErr)
 		output[i] = string(data)
 	}
 	return output[0], output[1], err

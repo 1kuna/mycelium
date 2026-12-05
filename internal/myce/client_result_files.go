@@ -34,13 +34,30 @@ func NewResultError(code string, err error, token string) *ResultError {
 
 // FetchJobResultWithRetry retries transient failures during verified retrieval.
 func (c Client) FetchJobResultWithRetry(ctx context.Context, id, out string, attempt int, retry func(error, time.Duration)) error {
-	return c.RetryTransient(ctx, func(ctx context.Context, one Client) error {
+	return c.retryOperation(ctx, func(ctx context.Context, one Client) error {
 		return one.FetchJobResult(ctx, id, out, attempt)
-	}, retry)
+	}, RetryStatusRead, retry)
+}
+
+// FetchRunOutputs uses the same verified retrieval as result. Commands
+// without output declarations can also complete successfully under run --out.
+func (c Client) FetchRunOutputs(ctx context.Context, id, out string) (int, error) {
+	var count int
+	err := c.retryOperation(ctx, func(ctx context.Context, one Client) error {
+		var err error
+		count, err = one.fetchJobResult(ctx, id, out, 0, true)
+		return err
+	}, RetryStatusRead, nil)
+	return count, err
 }
 
 // FetchJobResult verifies and retrieves the selected result set.
 func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int) error {
+	_, err := c.fetchJobResult(ctx, id, out, attempt, false)
+	return err
+}
+
+func (c Client) fetchJobResult(ctx context.Context, id, out string, attempt int, allowEmpty bool) (int, error) {
 	failure := func(err error) error {
 		code := "result_download_failed"
 		var api *HTTPError
@@ -57,28 +74,28 @@ func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int)
 	}
 	j, err := c.GetJob(ctx, id)
 	if err != nil {
-		return failure(err)
+		return 0, failure(err)
 	}
 	if j.FilesExpired {
-		return NewResultError("result_expired", errors.New("retained result files expired"), c.Token)
+		return 0, NewResultError("result_expired", errors.New("retained result files expired"), c.Token)
 	}
 	refs := j.OutputRefs
 	if attempt != 0 {
 		refs, err = DiagnosticFiles(j, attempt)
 		if err != nil {
-			return failure(err)
+			return 0, failure(err)
 		}
-	} else if j.State != "succeeded" || len(j.OutputRefs) == 0 {
+	} else if j.State != "succeeded" || len(j.OutputRefs) == 0 && !allowEmpty {
 		msg := "job has no accepted result (state " + j.State + ")"
 		if j.Finding != nil {
 			msg += "; " + j.Finding.Text()
 		}
-		return NewResultError("result_not_accepted", errors.New(msg), c.Token)
+		return 0, NewResultError("result_not_accepted", errors.New(msg), c.Token)
 	}
 	// Validate every manifest key before using it as a local filename.
 	for name := range refs {
 		if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "\\:") {
-			return &ResultError{Code: "result_invalid", Err: errors.New("result names must be clean relative paths")}
+			return 0, &ResultError{Code: "result_invalid", Err: errors.New("result names must be clean relative paths")}
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(refs)) {
@@ -86,19 +103,19 @@ func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int)
 		// Existing parent symlinks must not redirect automatic result placement.
 		root, err := filepath.Abs(out)
 		if err != nil {
-			return failure(err)
+			return 0, failure(err)
 		}
 		absolute, err := filepath.Abs(dest)
 		if err != nil {
-			return failure(err)
+			return 0, failure(err)
 		}
 		for parent := filepath.Dir(absolute); parent != root; parent = filepath.Dir(parent) {
 			info, err := os.Lstat(parent)
 			if err != nil && !os.IsNotExist(err) {
-				return failure(err)
+				return 0, failure(err)
 			}
 			if err == nil && !info.IsDir() {
-				return &ResultError{Code: "result_invalid", Err: errors.New("result parent must be a directory")}
+				return 0, &ResultError{Code: "result_invalid", Err: errors.New("result parent must be a directory")}
 			}
 		}
 		if attempt != 0 {
@@ -107,8 +124,8 @@ func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int)
 			err = c.DownloadFileAtomically(ctx, refs[name], dest)
 		}
 		if err != nil {
-			return failure(err)
+			return 0, failure(err)
 		}
 	}
-	return nil
+	return len(refs), nil
 }

@@ -34,9 +34,7 @@ printf '{"myce_checkpoint":{"generation":7},"value":7}' > "$save"
 printf ready > "$1"
 while :; do sleep 0.02; done`, "sh", ready, effect}
 	var j myce.Job
-	if err := client.Call(ctx, "POST", "/api/jobs", spec, &j); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, client.Call(ctx, "POST", "/api/jobs", spec, &j))
 	wait := func(condition func() bool) {
 		t.Helper()
 		for !condition() {
@@ -48,9 +46,7 @@ while :; do sleep 0.02; done`, "sh", ready, effect}
 	read := func() myce.Job {
 		t.Helper()
 		current, err := client.GetJob(ctx, j.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, err)
 		if current.State == "failed" {
 			t.Fatalf("yield command failed: %+v", current)
 		}
@@ -67,9 +63,7 @@ while :; do sleep 0.02; done`, "sh", ready, effect}
 			t.Fatalf("%s: %v %s", action, err, sanitizeSmokeEvidence(string(out), root, client.Token))
 		}
 		var result myce.Job
-		if err := json.Unmarshal(out, &result); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, json.Unmarshal(out, &result))
 		return result
 	}
 	stopped := cli("pause", "--yield", "--project", "probe", "--reason", "free capacity")
