@@ -55,7 +55,7 @@ func TestPoolCustodyWaitNamesExclusiveSide(t *testing.T) {
 			if got := assignedJob(r5Check(t, q, m, r5RAM(116, 116), running...)); got != nil {
 				t.Fatalf("custody admission changed: offered %s", got.ID)
 			}
-			j, err := q.jobSnapshot(waiter.ID, context.Background())
+			j, _, _, err := q.jobSnapshotReceipt(waiter.ID, context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}

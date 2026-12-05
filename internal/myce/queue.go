@@ -176,7 +176,7 @@ type Queue struct {
 	idleHistory       idleHistory
 	idleRevision      uint64 // Protected by q.mu, advances on scheduling commits only.
 	hostMemorySamples map[string]map[attemptKey]hostMemorySample
-	hostMemoryLedgers map[string]*HostMemoryLedger // Immutable after each refresh; shared by diagnostics.
+	hostMemoryLedgers map[string]*HostMemoryLedger // Immutable after each refresh.
 
 	// Built once on a read-only cancellation projection, never on the live queue.
 	cancellationMembersByParent map[string][]*Job
@@ -2226,8 +2226,6 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	out.ComponentExclusions = q.componentExclusions()
 	out.Reservations = q.reservations()
 	out.PriorityPolicy = q.priorityPolicyRecord()
-	projectionSample := startStatusProjection(budgets)
-	finishJobWork := projectionSample.measure()
 	for _, stored := range q.s.Jobs {
 		if q.observationSelection != nil && !q.observationSelection.ids[stored.ID] {
 			continue
@@ -2242,12 +2240,11 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 		}
 		out.Jobs = append(out.Jobs, job)
 	}
-	finishJobWork()
 	for _, m := range q.s.Machines {
 		copy := q.projectStatusMachine(m, !detailMachines)
 		out.Machines = append(out.Machines, &copy)
 	}
-	projectionSample.finish(out.Jobs)
+	sampleStatusProjection(out.Jobs, budgets)
 	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
 	sort.Slice(out.Machines, func(i, k int) bool { return out.Machines[i].ID < out.Machines[k].ID })
 	return out

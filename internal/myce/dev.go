@@ -296,7 +296,6 @@ func (d *Dev) WaitReady(ctx context.Context) error {
 	}
 }
 
-func (d *Dev) Client() Client       { return d.client }
 func (d *Dev) Errors() <-chan error { return d.errors }
 func (d *Dev) Close() error {
 	// Keep the HTTP service alive while workers leave and finish uploading.

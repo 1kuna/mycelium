@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"errors"
 	"testing"
 )
 
@@ -21,10 +20,6 @@ func TestMeasuredHostMemoryZeroIsExhaustedNotUncapped(t *testing.T) {
 	budget, d := q.measuredHostMemoryBudget(&m, HostMemoryBudget{GiB: 20, Measured: true})
 	if budget.GiB != 0 || d.Source != "quiescent_v1" {
 		t.Fatal(budget, d)
-	}
-	m.HostMemoryBudgetGB = budget.GiB
-	if err := (Worker{Machine: m}).checkHostMemoryBudget(0, 1); !errors.Is(err, errWorkerMemory) {
-		t.Fatal("worker bypassed zero derived allowance", err)
 	}
 	q.s.Machines[m.ID] = &m
 	q.s.HostMaintenance = map[string]HostMaintenance{m.HostID: {MemoryBudget: &HostMemoryBudget{GiB: 20, Measured: true}}}

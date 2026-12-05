@@ -63,7 +63,7 @@ func TestProfileTargetSampledMemoryCapacityAgreesWithResolve(t *testing.T) {
 			if report.Hold == nil || report.Hold.Kind != "waiting_for_room" {
 				t.Fatalf("resolve hold = %+v; want waiting_for_room", report.Hold)
 			}
-			queued, err := q.jobSnapshot(j.ID)
+			queued, _, _, err := q.jobSnapshotReceipt(j.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

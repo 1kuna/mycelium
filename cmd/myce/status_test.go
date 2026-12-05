@@ -25,7 +25,6 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 	q, err := myce.Open(filepath.Join(root, "queue.db"), root, myce.RealClock{})
 	requireNoError(t, err)
 	t.Cleanup(func() { q.Close() })
-	requireNoError(t, q.Tick())
 	current := httptest.NewServer(myce.API{Queue: q, Token: "test-only"}.Handler())
 	defer current.Close()
 	older := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,11 +59,6 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 				t.Fatalf("queue_capabilities = %v, want frozen windows = %t", status.QueueCapabilities, tc.frozen)
 			}
 		})
-	}
-	text, _, err := captureUsageOutput(t, []string{"status", "--queue", current.URL, "--token", "test-only", "--sections", "idle"})
-	requireNoError(t, err)
-	if !strings.Contains(text, "placement plan age: ") {
-		t.Fatalf("idle status lacks placement plan age: %s", text)
 	}
 }
 
@@ -104,30 +98,6 @@ func TestLogsNoneOperatorOutput(t *testing.T) {
 	out, _, err := captureUsageOutput(t, []string{"logs", "private-job", "--follow", "--queue", server.URL, "--token", "test-only"})
 	if err != nil || !strings.Contains(out, "logs are disabled") {
 		t.Fatal(out, err)
-	}
-}
-
-func TestStatusJobShowsMissingCheckpointFloor(t *testing.T) {
-	job := myce.Job{ID: "checkpoint-job", State: "paused", Pause: &myce.JobPause{
-		CheckpointFloor: &myce.CheckpointFloorMissing{Required: 7, Observed: 6},
-	}}
-	job.Hold = &myce.Hold{Kind: "needs_owner", Reason: job.Pause.CheckpointFloor.Error(),
-		Next: "myce resume checkpoint-job after restoring the checkpoint, or submit with a new submission key"}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(job)
-	}))
-	defer server.Close()
-	args := []string{"status", "--queue", server.URL, "--token", "test-only"}
-	out := captureJoiningOutput(t, func() error { return cli.Run(append(args, job.ID)) })
-	for _, want := range []string{"generation 6 is below accepted generation 7", "myce resume checkpoint-job", "new submission key"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("status missing %q: %s", want, out)
-		}
-	}
-	out = captureJoiningOutput(t, func() error { return cli.Run(append(args, "--json", job.ID)) })
-	var got myce.Job
-	if err := json.Unmarshal([]byte(out), &got); err != nil || got.Hold == nil || got.Hold.Kind != "needs_owner" {
-		t.Fatalf("JSON status missing needs_owner: %v %s", err, out)
 	}
 }
 

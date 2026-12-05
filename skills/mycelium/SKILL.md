@@ -187,6 +187,7 @@ file. `upload_stalled` means the transfer timed out and is retrying.
 the next action when the queue has one. Follow the action. Status, wait and run
 use the same committed fleet plan. `plan_age_seconds` is the age of that plan.
 A job awaiting its first plan shows `waiting_for_worker` with “not yet planned”.
+Host memory shows the latest observed room.
 
 The eight job hold kinds are `waiting_for_worker`, `waiting_for_room`,
 `unprepared`, `upstream`, `paused`, `needs_you`, `needs_owner` and

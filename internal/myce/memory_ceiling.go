@@ -410,39 +410,6 @@ func attemptOOMScore(j Job) int {
 	return 1000
 }
 
-func (a *memoryAttempt) updateOOMScore(score int) error {
-	if a == nil || a.oomScore == score {
-		return nil
-	}
-	b, err := a.fs.ReadFile(filepath.Join(a.path, "cgroup.procs"))
-	if err != nil {
-		return err
-	}
-	for _, text := range strings.Fields(string(b)) {
-		pid, err := strconv.Atoi(text)
-		if err != nil {
-			return err
-		}
-		if err := a.fs.setOOMScore(pid, score); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	entries, err := a.fs.ReadDir(a.path)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			child := &memoryAttempt{fs: a.fs, path: filepath.Join(a.path, entry.Name()), oomScore: a.oomScore}
-			if err := child.updateOOMScore(score); err != nil {
-				return err
-			}
-		}
-	}
-	a.oomScore = score
-	return nil
-}
-
 func setAttemptOOMScore(fs memoryFS, pid, score int) error {
 	failure := func(err error) error {
 		return &runtimeError{diagnostic: RuntimeCause{Operation: "launch", Class: oomPriorityUnavailable}, cause: err}

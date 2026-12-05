@@ -614,27 +614,6 @@ func (q *Queue) startedEnvironmentRoute(m *Machine, l HostLaunch) environmentOff
 	return environmentOffer{target: m, demand: j, recipe: r}
 }
 
-func environmentSeconds(j *Job, m *Machine) float64 {
-	if environmentReady(j, m) {
-		return 0
-	}
-	if v := m.EnvironmentBuildSeconds[environmentKey(j, m)]; v > 0 {
-		return v
-	}
-	total := 0.0
-	count := 0
-	for _, v := range m.EnvironmentBuildSeconds {
-		if v > 0 {
-			total += v
-			count++
-		}
-	}
-	if count > 0 {
-		return total / float64(count)
-	}
-	return 60
-}
-
 // EnvironmentCache uses OS file locks, atomic publication and shared use leases.
 // Partial builds and evictions are retired, then purged once use/build locks allow it.
 type EnvironmentCache struct {
