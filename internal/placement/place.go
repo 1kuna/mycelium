@@ -17,18 +17,19 @@ const stopGrace = 10 * time.Second
 var never = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 
 type pass struct {
-	now      time.Time
-	policy   Policy
-	rev      uint64
-	rooms    []*room
-	jobs     map[string]*Job
-	tiers    map[string]int
-	active   map[string]ProjectUsage // Live attempts and this pass's starts, per project.
-	service  map[serviceKey]float64  // Recent service plus live attempts (fair share).
-	starts   map[serviceKey]int      // This pass's starts per project, tier and resource family.
-	groups   map[groupKey][]*Job
-	waiting  map[string]bool // Ready jobs without an attempt.
-	scarcity map[string]int
+	now        time.Time
+	validUntil time.Time
+	policy     Policy
+	rev        uint64
+	rooms      []*room
+	jobs       map[string]*Job
+	tiers      map[string]int
+	active     map[string]ProjectUsage // Live attempts and this pass's starts, per project.
+	service    map[serviceKey]float64  // Recent service plus live attempts (fair share).
+	starts     map[serviceKey]int      // This pass's starts per project, tier and resource family.
+	groups     map[groupKey][]*Job
+	waiting    map[string]bool // Ready jobs without an attempt.
+	scarcity   map[string]int
 	// only is the one machine a waiting job can start on now, and demand how
 	// many waiting jobs have that machine as their only opening (openings): other work
 	// leaves it for them (the queue's pending.only and placement.demand).
@@ -66,6 +67,12 @@ func Place(s Snapshot, clock Clock) Plan {
 	slices.SortFunc(p.rooms, func(a, b *room) int { return cmp.Compare(a.m.ID, b.m.ID) })
 	for i := range s.Jobs {
 		j := &s.Jobs[i]
+		for _, until := range j.Needs.AvoidUntil {
+			p.expires(until)
+		}
+		for _, reason := range j.Barred {
+			p.expires(reason.Until)
+		}
 		p.jobs[j.ID] = j
 		p.tiers[j.ID] = s.Policy.tierIndex(j.Project, j.Class)
 		if a := j.live(); a != nil {
@@ -97,8 +104,15 @@ func Place(s Snapshot, clock Clock) Plan {
 		}
 	}
 	for _, r := range p.rooms {
+		for _, h := range r.holders {
+			p.expires(h.end)
+			if h.execution != nil {
+				p.expires(h.execution.StopDeadline)
+			}
+		}
 		for i := range r.m.Preparing {
 			prep := &r.m.Preparing[i]
+			p.expires(prep.StopDeadline)
 			j := &Job{ID: prep.Job, Project: prep.Project, Class: prep.Class, PreemptionCount: prep.PreemptionCount}
 			r.holdPreparation(j, prep, s.Policy.tierIndex(j.Project, j.Class), false)
 		}
@@ -140,7 +154,14 @@ func Place(s Snapshot, clock Clock) Plan {
 		}
 		p.place(j, &plan)
 	}
+	plan.ValidUntil = p.validUntil
 	return plan
+}
+
+func (p *pass) expires(at time.Time) {
+	if at.After(p.now) && (p.validUntil.IsZero() || at.Before(p.validUntil)) {
+		p.validUntil = at
+	}
 }
 
 func compareQueueOrder(a, b *Job) int {
@@ -226,15 +247,6 @@ func (p *pass) place(j *Job, plan *Plan) {
 	for _, r := range p.rooms {
 		rt, reason := p.fit(j, r)
 		routes[r], reasons[r] = rt, reason
-		if rt != nil && rt.ramWait.Code == "memory" {
-			if plan.RAMWaits == nil {
-				plan.RAMWaits = map[string]Reason{}
-			}
-			old := plan.RAMWaits[j.ID]
-			if old.Kind == "" || rt.ramWait.Need-rt.ramWait.Free < old.Need-old.Free {
-				plan.RAMWaits[j.ID] = rt.ramWait
-			}
-		}
 		if reason.Kind == "" {
 			if (!capped || rt.prepare) && (best == nil || p.better(j, rt, best, false)) {
 				best = rt
@@ -416,7 +428,6 @@ type route struct {
 	dependencies []string
 	variant      *route // The target variant shared by these card counts.
 	reservation  Reason
-	ramWait      Reason
 	needs        Needs
 	setup        *cardRoom // The card a device setup runs on.
 	probe        bool
@@ -654,9 +665,6 @@ func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
 	eligible, reason := p.room(j, rt)
 	if len(rt.usable) > 0 {
 		reason.Device = rt.usable[0].ID
-	}
-	if reason.Code == "memory" {
-		rt.ramWait = reason
 	}
 	if rt.reservation.Kind != "" {
 		return rt, rt.reservation

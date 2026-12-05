@@ -213,9 +213,6 @@ func (o *statusOptions) includes(section string) bool {
 func compactStatusJob(j *Job) Job {
 	started := commandStarted(j)
 	reason := statusStopReason(j)
-	if j.State == "queued" && reason != "" && j.SpecProjection == nil {
-		reason = statusWaitingText(j, reason)
-	}
 	return Job{ID: j.ID, State: j.State, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session, CommandStarted: &started,
 		Copies: compactStatusCopies(j.Copies), OwnerFrozen: j.OwnerFrozen,
 		Spec: Spec{Workload: j.Spec.Workload, ExtensionCheck: compactStatusCheck(j.Spec.ExtensionCheck), Logs: j.Spec.Logs, AuthoringOrigin: j.Spec.Origin(), RequirementReasons: j.Spec.RequirementReasons, AllowedMachines: j.Spec.AllowedMachines, ExcludedMachines: j.Spec.ExcludedMachines, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Class: j.Spec.Class, Priority: j.Spec.Priority,
@@ -223,7 +220,7 @@ func compactStatusJob(j *Job) Job {
 			Program: compactStatusProgram(j.Spec.Program), Kind: j.Spec.Kind, WallTime: j.Spec.WallTime},
 		Queued: j.Queued, AssignedAt: j.AssignedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt,
 		WaitingSince: j.WaitingSince, Starts: j.Starts, AdmissionRequeues: j.AdmissionRequeues, Losses: j.Losses, PreemptionCount: j.PreemptionCount,
-		AllocatedDevices: j.AllocatedDevices, Hold: j.Hold, Finding: j.Finding, StartCapacityWaiting: j.StartCapacityWaiting, Reason: reason, DiagnosticCode: j.DiagnosticCode, Pause: j.Pause, CancelledAt: j.CancelledAt,
+		AllocatedDevices: j.AllocatedDevices, Hold: j.Hold, Finding: j.Finding, StartCapacityWaiting: j.StartCapacityWaiting, Reason: reason, StartBudget: j.StartBudget, DiagnosticCode: j.DiagnosticCode, Pause: j.Pause, CancelledAt: j.CancelledAt,
 		ReleaseConfirmed: j.ReleaseConfirmed, LastStopOutcome: j.LastStopOutcome, StopAt: j.StopAt,
 		PriorityPolicy: j.PriorityPolicy, QueueOrder: j.QueueOrder, ApplicationProgress: j.ApplicationProgress,
 		ExecutionCause: j.ExecutionCause, CleanupCause: j.CleanupCause,
@@ -233,19 +230,6 @@ func compactStatusJob(j *Job) Job {
 		// The whitelist drops the frozen reason maps (raw text). Carry their
 		// sanitized markers so the summary matches the per-job read (#748).
 		RequirementReasons: compactRequirementReasons(j)}
-}
-
-func (q *Queue) compactStartupReason(stored *Job, reason string) string {
-	if reason == "recomputing admission diagnostics" {
-		reason = ""
-	}
-	if budget := q.startStatusBudget(stored); budget != "" {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += budget
-	}
-	return reason
 }
 
 func compactRequirementReasons(j *Job) []RequirementReasonStatus {
@@ -411,6 +395,7 @@ func (q *Queue) compactStatusObservation(o *statusOptions, ctx context.Context) 
 func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retained int, delivery *HealthAlertDelivery, notify []StatusNotify, operator []string) (*Queue, *StatusSummary, *HealthAlertDelivery, error) {
 	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable, simulation: q.simulation,
 		networkQuiet: q.networkQuiet, root: q.root, detachedRead: true}
+	v.publishedPlan.Store(q.publishedPlan.Load())
 	q.captureContactInputs(v.clock).freezeContactView(v)
 	s := state{Jobs: map[string]*Job{}, Machines: map[string]*Machine{}, Hosts: q.s.Hosts,
 		HostReleases: q.s.HostReleases, HostMaintenance: q.s.HostMaintenance, DeviceMaintenance: q.s.DeviceMaintenance,
@@ -452,7 +437,6 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 			s.Jobs[id] = j
 		} else {
 			copy := compactStatusJob(j)
-			copy.Reason = q.compactStartupReason(j, copy.Reason)
 			s.Jobs[id] = &copy
 		}
 		// Filters affect returned rows, never the fleet's capacity/hold context.
@@ -524,10 +508,6 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 			}
 		}
 	}
-	// Recent admission history is diagnostic, never relabel active-only counts
-	// as retained admissions.
-	admissions := []HostAdmissions{}
-	v.statusAdmissions = &admissions
 	// A fleet operation's current projection is small; never copy its retained
 	// signed release/manifest or supersession history into the summary.
 	upgrade := q.fleetUpgradeStatus()
@@ -572,7 +552,6 @@ func trimStatusSections(s *Snapshot, o *statusOptions) {
 	if !o.includes("diagnostics") {
 		s.RequestLatencies = nil
 		s.EvidenceRetention = nil
-		s.Admissions = nil
 	}
 }
 

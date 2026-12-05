@@ -1,62 +1,194 @@
 package myce
 
 import (
+	"context"
+	"maps"
 	"slices"
+	"strings"
+	"time"
 
 	"mycelium/internal/placement"
 )
+
+// A single publication owns the fleet plan, the facts a hypothetical can
+// extend, and the index used by every job projection. Nothing mutates it.
+type publishedPlacement struct {
+	plan           placement.Plan
+	snapshot       placement.Snapshot
+	starts         map[string]int
+	generation     uint64
+	at, validUntil time.Time
+}
+
+func (p *publishedPlacement) age(now time.Time) *float64 {
+	return placementAge(p.stamp().at, now)
+}
+
+type placementStamp struct {
+	generation uint64
+	at         time.Time
+}
+
+func (p *publishedPlacement) stamp() placementStamp {
+	if p == nil {
+		return placementStamp{}
+	}
+	return placementStamp{p.generation, p.at}
+}
+
+func placementAge(at, now time.Time) *float64 {
+	if at.IsZero() {
+		return nil
+	}
+	age := max(0, now.Sub(at).Seconds())
+	return &age
+}
+
+func (q *Queue) readPlan(ctx context.Context) *publishedPlacement {
+	if index := q.readIndex(ctx); index != nil {
+		return index.capture.source.publishedPlan.Load()
+	}
+	return q.publishedPlan.Load()
+}
+
+// Called once the writer's data is durable. Keep the writer turn during the
+// solve, so readers can finish using the previous complete read publication.
+func (q *Queue) publishPlacement() {
+	now := q.clock.Now()
+	current := q.publishedPlan.Load()
+	if current != nil && current.generation == q.planGeneration &&
+		(current.validUntil.IsZero() || now.Before(current.validUntil)) {
+		return
+	}
+	next := &publishedPlacement{generation: q.planGeneration, at: now}
+	deadline := func(t time.Time) {
+		if t.After(now) && (next.validUntil.IsZero() || t.Before(next.validUntil)) {
+			next.validUntil = t
+		}
+	}
+	facts := q.placementSnapshot()
+	next.snapshot = facts.snapshot
+	next.snapshot.Revision = next.generation
+	q.placementDeadlines(deadline)
+	_ = q.withoutQueueMutex(func() error {
+		facts.snapshot = next.snapshot
+		next.plan = facts.place(observationClock{now})
+		next.starts = make(map[string]int, len(next.plan.Starts))
+		for i, start := range next.plan.Starts {
+			next.starts[start.Job] = i + 1
+		}
+		return nil
+	})
+	deadline(next.plan.ValidUntil)
+	for _, reason := range next.plan.Waiting {
+		deadline(reason.Until)
+	}
+	q.publishedPlan.Store(next)
+}
+
+// Time-only changes to the queue facts lowered by placementSnapshot.
+func (q *Queue) placementDeadlines(deadline func(time.Time)) {
+	deadline(q.restartUntil)
+	for _, m := range q.s.Machines {
+		if m.Gone || m.Replacement != nil {
+			continue
+		}
+		if arrival, _ := q.workerArrival(m, true); !arrival.IsZero() {
+			deadline(arrival.Add(q.workerArrivalAllowance(m)))
+		}
+		if a := machineAvailability(m); a != nil && !a.CheckedAt.IsZero() {
+			deadline(a.CheckedAt.Add(a.Probe.freshness()))
+		}
+		if h := m.HostHealth; h != nil && h.Probe != nil && q.hostHealthEvidenceValid(m, q.clock.Now()) {
+			if h.delivery != nil && q.mu.control != nil {
+				deadline(q.clock.Now().Add(h.Probe.freshness() - time.Duration(h.delivery.ageSeconds*float64(time.Second)) - q.hostHealthServiceElapsed(m)))
+			} else {
+				deadline(m.LastSeen.Add(h.Probe.freshness() - time.Duration(h.AgeSeconds*float64(time.Second))))
+			}
+		}
+		if report := m.MemoryShadow; report != nil && !report.sampledAt.IsZero() {
+			deadline(report.sampledAt.Add(report.freshFor))
+		}
+		for key, sample := range q.hostMemorySamples[m.ID] {
+			if key.session == m.Session {
+				deadline(sample.at.Add(sample.freshFor()))
+				deadline(sample.deviceAt.Add(deviceMemorySampleFreshFor))
+			}
+		}
+		for _, volume := range m.DiskVolumes {
+			age := volume.AgeSeconds
+			if slices.Contains(volume.Roots, "checkpoint") && volume.ProbeAgeSeconds != nil && volume.Retained {
+				age = *volume.ProbeAgeSeconds
+			}
+			deadline(m.DiskReceivedAt.Add(checkpointAvailabilityStallBudget - time.Duration(max(0, age)*float64(time.Second))))
+		}
+	}
+	for _, j := range q.liveJobs() {
+		if j.Pause != nil && j.Pause.Until != nil {
+			deadline(*j.Pause.Until)
+		}
+		if j.Spec.GiveUpAt != nil {
+			deadline(*j.Spec.GiveUpAt)
+		}
+		if j.Spec.StartBy != nil {
+			deadline(*j.Spec.StartBy)
+		}
+	}
+	for _, reservation := range q.s.Reservations {
+		if reservation.active() {
+			deadline(reservation.ExpiresAt)
+		}
+	}
+}
 
 type queuePlacement struct {
 	order int
 	hold  *Hold
 }
 
-// queueProjection is every waiting job's reason from one plan, and the order
-// in which the plan starts the jobs it starts now.
-func (q *Queue) queueProjection() map[string]queuePlacement {
-	rows := make(map[string]queuePlacement)
-	plan := q.statusPlan()
+func startingReason(machine, code, detail string) placement.Reason {
+	return placement.Reason{Kind: placement.StartingSoon, Code: code, Machine: machine, Detail: detail}
+}
+
+func (q *Queue) plannedJob(j *Job) queuePlacement {
+	reason := startingReason("", "not_yet_planned", "not yet planned")
 	order := 0
-	for _, start := range plan.Starts {
-		order++
-		rows[start.Job] = queuePlacement{order: order, hold: plannerHold(placement.Reason{Kind: placement.StartingSoon, Code: "starting", Machine: start.Machine})}
-	}
-	for id, reason := range plan.Waiting {
-		rows[id] = queuePlacement{hold: plannerHold(reason)}
-	}
-	return rows
-}
-
-// statusPlan is the plan a read sees: the same function the scheduler
-// applies, over the same facts, so status and scheduling can't disagree.
-func (q *Queue) statusPlan(extra ...*Job) placement.Plan {
-	facts := q.placementSnapshot(extra...)
-	plan := placement.Place(facts.snapshot, q.clock)
-	for id, why := range facts.waits {
-		plan.Waiting[id] = why
-	}
-	return plan
-}
-
-// jobHold is one queued job's reason from the whole plan.
-func (q *Queue) jobHold(j *Job) *Hold {
-	if j.State != "queued" {
-		return nil
-	}
-	var extra []*Job
-	if q.s.Jobs[j.ID] == nil {
-		extra = append(extra, j)
-	}
-	plan := q.statusPlan(extra...)
-	if r, waiting := plan.Waiting[j.ID]; waiting {
-		return plannerHold(r)
-	}
-	for _, s := range plan.Starts {
-		if s.Job == j.ID {
-			return plannerHold(placement.Reason{Kind: placement.StartingSoon, Code: "starting", Machine: s.Machine})
+	if p := q.publishedPlan.Load(); p != nil {
+		if waiting, ok := p.plan.Waiting[j.ID]; ok {
+			reason = waiting
+		} else if order = p.starts[j.ID]; order != 0 {
+			reason = startingReason(p.plan.Starts[order-1].Machine, "starting", "")
 		}
 	}
-	return plannerHold(placement.Reason{Kind: placement.CannotRun, Code: "no_machine", Detail: "no machine can run it"})
+	if key := j.Spec.Environment.Key(); key != "" {
+		reason.Detail = strings.ReplaceAll(reason.Detail, key, "required software")
+	}
+	return queuePlacement{order, plannerHold(reason)}
+}
+
+// Resolve owns a detached queue. Extend only the immutable snapshot's jobs
+// slice and use the same captured clock as the existing fleet facts.
+func (q *Queue) hypotheticalHold(j *Job) *Hold {
+	if reason, held := q.queueWait(j); held {
+		return plannerHold(reason)
+	}
+	p := q.publishedPlan.Load()
+	if p == nil {
+		return q.plannedJob(j).hold
+	}
+	snapshot := p.snapshot
+	machines := slices.Collect(maps.Values(q.s.Machines))
+	slices.SortFunc(machines, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
+	machines = slices.DeleteFunc(machines, func(m *Machine) bool { return m.Gone })
+	job := q.placementJob(j, machines, false, p.at)
+	job.History, job.FamilyRuns, job.UnifiedProductionFloor = q.learnedRuns(j, machines, q.currentMemoryEvidence())
+	snapshot.Jobs = append(slices.Clone(snapshot.Jobs), job)
+	slices.SortFunc(snapshot.Jobs, func(a, b placement.Job) int { return strings.Compare(a.ID, b.ID) })
+	plan := placement.Place(snapshot, observationClock{p.at})
+	if reason, ok := plan.Waiting[j.ID]; ok {
+		return plannerHold(reason)
+	}
+	return plannerHold(startingReason("", "starting", ""))
 }
 
 // plannerHold is the one renderer of a plan's reason: its kind, who acts

@@ -14,10 +14,10 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 	since := now.Add(-90 * time.Second)
 	free, total, ram := 6, 8, 21.5
 	view := statusPageView{CompactStatus: CompactStatus{
-		Now:    now,
-		Counts: map[string]int{"waiting": 1},
-		Holds:  []Hold{scopedHold("host_disabled", "b70", "host b70 disabled by operator; operator action required", true)},
-		Hyphas: []CompactHypha{{ID: "spark", GPU: "cuda", FreeMemoryGB: 38.5, Availability: "available", HostRAMGB: &ram, FreeCPU: &free, CPU: &total}},
+		Now: now, PlanAgeSeconds: &[]float64{2}[0],
+		HostStates: map[string]string{"worker": "disabled by operator"},
+		Counts:     map[string]int{"waiting": 1},
+		Hyphas:     []CompactHypha{{ID: "spark", GPU: "cuda", FreeMemoryGB: 38.5, Availability: "available", HostRAMGB: &ram, FreeCPU: &free, CPU: &total}},
 		Jobs: []CompactJob{{ID: "job-1", Name: "index backlog", Project: "atlas", Class: "experiment", State: "queued", Since: &since,
 			Reason: "atlas is ahead of its fair share; verso goes first", Next: "wait"}},
 		Detail: compactStatusDetail,
@@ -37,7 +37,7 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 	html := rendered.String()
 	text := strings.Join(view.Lines(true), "\n")
 	for _, want := range []string{
-		"disabled by operator", "spark", "cuda", "38.5", "host RAM 21.5 GiB", "CPU 6/8 cores free",
+		"disabled by operator", "placement plan age: 2.0s", "spark", "cuda", "38.5", "host RAM 21.5 GiB", "CPU 6/8 cores free",
 		"index backlog", "atlas is ahead of its fair share; verso goes first", "next: wait", "waited 1m30s",
 	} {
 		if !strings.Contains(html, want) || !strings.Contains(text, want) {

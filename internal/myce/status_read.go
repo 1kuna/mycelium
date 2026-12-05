@@ -29,7 +29,8 @@ type jobSnapshotCache struct {
 	refresh       sync.Mutex        // Never acquired by a queue writer or a cache hit.
 	data          string            // Immutable public JSON for response allocation accounting.
 	reply         *jobSnapshotReply // JSON-normalized immutable reply and sparse copy plan.
-	captured      time.Time         // When the committed inputs behind data were published.
+	plan          placementStamp
+	captured      time.Time // When the committed inputs behind data were published.
 	expires       time.Time
 	dependsOnJobs bool // jobSnapshotsMu; queued guidance and descendant custody use other jobs.
 }
@@ -144,6 +145,7 @@ type statusCache struct {
 	data             string
 	compact          string // the default CompactStatus encoding of the same capture
 	expires          time.Time
+	plan             placementStamp
 	capturedAt       time.Time
 	generation       uint64
 	terminalRevision atomic.Uint64
@@ -191,13 +193,14 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	// An entry is valid for the terminal fence of the publication it was built
 	// from; a later terminal commit publishes a new fence and misses.
 	cached := func() (string, bool, error) {
-		revision := q.statusRevision(ctx)
+		pinned := pinRead(ctx, q.readIndex(ctx))
+		revision, plan := q.statusRevision(pinned), q.readPlan(pinned).stamp()
 		c.mu.Lock()
 		data, captured := c.data, c.capturedAt
 		if compact {
 			data = c.compact
 		}
-		hit := data != "" && c.generation == revision && q.clock.Now().Before(c.expires)
+		hit := data != "" && c.generation == revision && c.plan == plan && q.clock.Now().Before(c.expires)
 		c.mu.Unlock()
 		if !hit {
 			return "", false, nil
@@ -207,7 +210,7 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 			return "", true, projectionRefusal(allocation.limit - allocation.held)
 		}
 		started := q.clock.Now()
-		out, err := q.statusJSONFreshness(data, captured, true)
+		out, err := q.statusJSONFreshness(data, captured, plan.at, true)
 		c.mu.Lock()
 		c.hitCost = q.clock.Now().Sub(started)
 		c.mu.Unlock()
@@ -236,10 +239,11 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	mark := allocation.markProjection()
 	var s Snapshot
 	var revision uint64
+	var plan placementStamp
 	for {
 		index := q.publishedReads.Load()
 		pinned := pinRead(ctx, index)
-		revision = q.statusRevision(pinned)
+		revision, plan = q.statusRevision(pinned), q.readPlan(pinned).stamp()
 		s, err = q.publicStatusSnapshot(&statusOptions{jobs: "active"}, pinned)
 		if err != nil {
 			return "", err
@@ -259,7 +263,7 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 		captured = s.Freshness.CapturedAt
 	}
 	// Freshness and queue runtime belong to each response, not the cache.
-	s.Freshness, s.QueueRuntime = nil, nil
+	s.Freshness, s.QueueRuntime, s.PlanAgeSeconds = nil, nil, nil
 	data, err := json.Marshal(s)
 	if err != nil {
 		return "", err
@@ -270,12 +274,12 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	}
 	c.mu.Lock()
 	c.data, c.compact, c.expires, c.generation = string(data), string(view), q.clock.Now().Add(q.observationCacheBudget.lease(q.clock.Now().Sub(s.Now), c.hitCost)), revision
-	c.capturedAt = captured
+	c.capturedAt, c.plan = captured, plan
 	c.mu.Unlock()
 	if compact {
-		return q.statusJSONFreshness(string(view), captured, false)
+		return q.statusJSONFreshness(string(view), captured, plan.at, false)
 	}
-	return q.statusJSONFreshness(string(data), captured, false)
+	return q.statusJSONFreshness(string(data), captured, plan.at, false)
 }
 
 func (q *Queue) snapshotFreshness(captured time.Time, cached bool) *SnapshotFreshness {
@@ -284,12 +288,13 @@ func (q *Queue) snapshotFreshness(captured time.Time, cached bool) *SnapshotFres
 		AgeSeconds: max(0, now.Sub(captured).Seconds()), Cached: cached}
 }
 
-func (q *Queue) statusJSONFreshness(data string, captured time.Time, cached bool) (string, error) {
+func (q *Queue) statusJSONFreshness(data string, captured, planAt time.Time, cached bool) (string, error) {
 	freshness := q.snapshotFreshness(captured, cached)
 	metadata, err := json.Marshal(struct {
-		Freshness    *SnapshotFreshness  `json:"freshness"`
-		QueueRuntime *QueueRuntimeStatus `json:"queue_runtime"`
-	}{freshness, q.queueRuntimeStatus()})
+		PlanAgeSeconds *float64            `json:"plan_age_seconds,omitempty"`
+		Freshness      *SnapshotFreshness  `json:"freshness"`
+		QueueRuntime   *QueueRuntimeStatus `json:"queue_runtime"`
+	}{placementAge(planAt, freshness.ServedAt), freshness, q.queueRuntimeStatus()})
 	if err != nil {
 		return "", err
 	}
@@ -376,6 +381,7 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 		evidenceRetention: q.evidenceRetention, simulation: q.simulation, lossTimeouts: q.lossTimeouts,
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet:                    q.networkQuiet, root: q.root}
+	v.publishedPlan.Store(q.publishedPlan.Load())
 	q.freezeContactView(v)
 
 	s := q.s
@@ -476,11 +482,7 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 		}
 		if id == "" {
 			files = q.captureFileStoreStatus()
-			// One allocation-free pass over every retained job; cheaper under
-			// q.mu than copying each envelope into the detached view (#585).
-			admissions := q.hostAdmissions()
-			v.statusAdmissions = &admissions
-		} else if id != "" {
+		} else {
 			// Receipt diagnostics do not need global usage/event history or
 			// upload and enrollment bookkeeping.
 			s.Preemptions, s.ProductionStarts, s.JobInputUploads, s.BundleUploads = nil, nil, nil, nil
@@ -728,8 +730,10 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 		q.jobSnapshotLRU.MoveToFront(entry.position)
 	}
 	q.jobSnapshotsMu.Unlock()
+	pinned := pinRead(ctx, q.readIndex(ctx))
+	plan := q.readPlan(pinned).stamp()
 	entry.mu.Lock()
-	data, cached, captured, hit := entry.data, entry.reply, entry.captured, entry.reply != nil && q.clock.Now().Before(entry.expires)
+	data, cached, captured, hit := entry.data, entry.reply, entry.captured, entry.reply != nil && entry.plan == plan && q.clock.Now().Before(entry.expires)
 	entry.mu.Unlock()
 	if !hit {
 		// Published job captures own no live queue work. Physical allocation
@@ -744,11 +748,11 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 			return nil, time.Time{}, false, lockErr
 		}
 		entry.mu.Lock()
-		data, cached, captured, hit = entry.data, entry.reply, entry.captured, entry.reply != nil && q.clock.Now().Before(entry.expires)
+		data, cached, captured, hit = entry.data, entry.reply, entry.captured, entry.reply != nil && entry.plan == plan && q.clock.Now().Before(entry.expires)
 		entry.mu.Unlock()
 		if !hit {
 			now := q.clock.Now()
-			out, at, captureErr := q.jobSnapshotCapture(id, contexts...)
+			out, at, captureErr := q.jobSnapshotCapture(id, pinned)
 			var encoded []byte
 			if captureErr == nil {
 				encoded, captureErr = json.Marshal(out)
@@ -770,6 +774,7 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 					q.trimJobSnapshots()
 					entry.dependsOnJobs = out.State == "queued" || out.FanOut != nil || out.CancelledAt != nil
 					entry.mu.Lock()
+					entry.plan = plan
 					entry.data, entry.reply, entry.captured, entry.expires = data, cached, captured, q.clock.Now().Add(q.observationCacheBudget.lease(q.clock.Now().Sub(now), entry.hitCost))
 					entry.mu.Unlock()
 				}
@@ -799,6 +804,9 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 	// other values can be reused without validating and decoding JSON on every
 	// cache hit. The copy runs outside all cache and queue locks.
 	out, err := cached.clone()
+	if err == nil {
+		out.PlanAgeSeconds = placementAge(plan.at, q.clock.Now())
+	}
 	// This response belongs to its captured committed generation. A later
 	// commit invalidates future cache lookups, never restarts this request.
 	if hit {
@@ -819,14 +827,7 @@ func (q *Queue) jobSnapshotCapture(id string, contexts ...context.Context) (*Job
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	var wait *Hold
-	if j.State == "queued" {
-		// A receipt explains this job; fleet ordering belongs to status.
-		v.initStatusPlanning()
-		wait = v.waitHold(j)
-	}
-	j = v.projectStatusJob(j, queuePlacement{hold: wait}, true)
-	j.DeadlineGuidance = v.deadlineGuidance(j)
+	j = v.projectStatusJob(j, true, true)
 	return j, readCommitted(v.clock), nil
 }
 
@@ -879,7 +880,7 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 	if options != nil && !options.full && len(options.sections) == 1 && options.sections[0] == "idle" {
 		now := q.clock.Now()
 		idle, err := q.readIdleStatus(ctx, options, now)
-		return Snapshot{Now: now, Idle: idle, QueueCapabilities: q.queueCapabilities()}, err
+		return Snapshot{Now: now, PlanAgeSeconds: q.readPlan(ctx).age(now), Idle: idle, QueueCapabilities: q.queueCapabilities()}, err
 	}
 	if options.compact() || options.machinesOnly() {
 		v, summary, delivery, err := q.compactStatusObservation(options, ctx)
@@ -914,9 +915,6 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 	if err := ctx.Err(); err != nil {
 		return Snapshot{}, err
 	}
-	// One detached generation is one immutable planning pass. Without this,
-	// each queued job/target diagnostic rebuilds the retained-evidence catalog.
-	v.initStatusPlanning()
 	out := v.projectSnapshot(true, &q.requestBudgets)
 	out.QueueCapabilities = q.queueCapabilities()
 	out.RequestLatencies = q.requestLatencies.snapshot()
@@ -960,9 +958,4 @@ func openUsageReader(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
-}
-
-// All diagnostics in one detached generation share one planning index.
-func (v *Queue) initStatusPlanning() {
-	v.memoryPlanning = newMemoryPlanningCache()
 }

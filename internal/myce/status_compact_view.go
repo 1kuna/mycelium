@@ -13,6 +13,7 @@ import (
 // hypha and alerts grouped by kind. Full job and machine objects stay behind
 // view=snapshot, sections, job pages, detail=full and per-job reads.
 type CompactStatus struct {
+	PlanAgeSeconds   *float64             `json:"plan_age_seconds,omitempty"`
 	Now              time.Time            `json:"now"`
 	QueueRelease     RunningRelease       `json:"queue_release"`
 	QueueRuntime     *QueueRuntimeStatus  `json:"queue_runtime,omitempty"`
@@ -26,7 +27,6 @@ type CompactStatus struct {
 	AlertDelivery    *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
 	FleetUpgrade     []string             `json:"fleet_upgrade,omitempty"`
 	HostStates       map[string]string    `json:"host_states,omitempty"`
-	Holds            []Hold               `json:"holds,omitempty"`
 	Warning          string               `json:"warning,omitempty"`
 	Hyphas           []CompactHypha       `json:"hyphas"`
 	Jobs             []CompactJob         `json:"jobs,omitempty"`
@@ -109,7 +109,7 @@ func compactJobGroup(j *Job) string {
 // newCompactStatus projects a default (summary) snapshot. Reasons are whole;
 // the text view bounds them to one line.
 func newCompactStatus(s Snapshot) CompactStatus {
-	c := CompactStatus{Now: s.Now, QueueRelease: s.QueueRelease, RestartGrace: s.RestartGrace, Counts: map[string]int{}, Hyphas: []CompactHypha{}, Detail: compactStatusDetail, Freshness: s.Freshness, RejectedRequests: s.RejectedRequests}
+	c := CompactStatus{Now: s.Now, PlanAgeSeconds: s.PlanAgeSeconds, QueueRelease: s.QueueRelease, RestartGrace: s.RestartGrace, Counts: map[string]int{}, Hyphas: []CompactHypha{}, Detail: compactStatusDetail, Freshness: s.Freshness, RejectedRequests: s.RejectedRequests}
 	c.QueueCapabilities = s.QueueCapabilities
 	c.QueueRuntime = s.QueueRuntime
 	if s.Summary != nil {
@@ -143,7 +143,6 @@ func newCompactStatus(s Snapshot) CompactStatus {
 			c.HostStates[host] = state
 		}
 	}
-	c.Holds = s.Holds
 	c.Warning = s.Warning
 	running := map[string]int{}
 	for _, j := range s.Jobs {
@@ -184,8 +183,10 @@ func newCompactStatus(s Snapshot) CompactStatus {
 		c.Hyphas = append(c.Hyphas, h)
 	}
 	for _, j := range s.Jobs {
-		blocker := observeJobReason(j)
-		reason, next := blocker.reason, blocker.next
+		reason, next := JobReason(j), ""
+		if j.Hold != nil {
+			reason, next = holdReason(j.Hold), j.Hold.Next
+		}
 		if compactJobGroup(j) == "paused" {
 			i := slices.IndexFunc(c.Paused, func(p CompactPaused) bool { return p.Project == j.Spec.Project && p.Reason == reason })
 			if i < 0 {
@@ -195,6 +196,12 @@ func newCompactStatus(s Snapshot) CompactStatus {
 			c.Paused[i].Count++
 			c.Paused[i].IDs = append(c.Paused[i].IDs, j.ID)
 			continue
+		}
+		if j.StartBudget != "" && j.StartBudget != reason {
+			if reason != "" {
+				reason += "; "
+			}
+			reason += j.StartBudget
 		}
 		if reason == "running now" {
 			reason = ""
@@ -242,6 +249,9 @@ func (c CompactStatus) header() string {
 // noticeLines are the fleet-wide facts shown before the jobs.
 func (c CompactStatus) noticeLines() []string {
 	var out []string
+	if c.PlanAgeSeconds != nil {
+		out = append(out, fmt.Sprintf("placement plan age: %.1fs", *c.PlanAgeSeconds))
+	}
 	if runtime := c.QueueRuntime; runtime != nil {
 		line := "queue runtime: " + runtime.State
 		if runtime.Session != "" {
@@ -282,9 +292,6 @@ func (c CompactStatus) noticeLines() []string {
 		}
 		parts = append(parts, h.Other...)
 		out = append(out, fmt.Sprintf("not quiescent %s (%s): %s", h.Host, h.Mode, strings.Join(parts, "; ")))
-	}
-	for _, h := range c.Holds {
-		out = append(out, h.Line())
 	}
 	if c.Warning != "" {
 		out = append(out, c.Warning)

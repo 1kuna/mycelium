@@ -25,6 +25,14 @@ type placementFacts struct {
 	waits    map[string]placement.Reason
 }
 
+func (f placementFacts) place(clock Clock) placement.Plan {
+	plan := placement.Place(f.snapshot, clock)
+	for id, why := range f.waits {
+		plan.Waiting[id] = why
+	}
+	return plan
+}
+
 type sizingKey struct {
 	platform string
 	cards    int
@@ -32,7 +40,7 @@ type sizingKey struct {
 
 // placementSnapshot reads the planner's facts. The caller holds q.mu or owns a
 // detached view.
-func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
+func (q *Queue) placementSnapshot() placementFacts {
 	previous := q.memoryPlanning
 	q.memoryPlanning = newMemoryPlanningCache()
 	defer func() { q.memoryPlanning = previous }()
@@ -50,7 +58,7 @@ func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
 	}
 	released := q.releasedDemands()
 	evidence := q.currentMemoryEvidence()
-	jobs := append(slices.Collect(maps.Values(q.liveJobs())), extra...)
+	jobs := slices.Collect(maps.Values(q.liveJobs()))
 	slices.SortFunc(jobs, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	for _, j := range jobs {
 		if j.State != "queued" && j.State != "paused" && !batchReservesCapacity(j) {
@@ -1119,17 +1127,9 @@ func (q *Queue) planPlacement() (placement.Plan, placementFacts) {
 	facts := q.placementSnapshot()
 	var plan placement.Plan
 	_ = q.withoutQueueMutex(func() error {
-		plan = placement.Place(facts.snapshot, q.clock)
+		plan = facts.place(q.clock)
 		return nil
 	})
-	for id, why := range facts.waits {
-		plan.Waiting[id] = why
-	}
-	if q.memoryAdmissionCapture != nil {
-		for id, reason := range plan.RAMWaits {
-			q.observeMemoryAdmission(id, reason)
-		}
-	}
 	return plan, facts
 }
 

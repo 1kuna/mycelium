@@ -2,9 +2,7 @@ package myce
 
 import (
 	"context"
-	"fmt"
 	"slices"
-	"strings"
 )
 
 const variantParityAction = "MY-19 production parity approval required: compare this variant's outputs with the reference within the project's accuracy criteria in a check or experiment on a machine of this kind, then approve the kind with myce parity add --project PROJECT --work WORK --evidence JOB_ID; native qualification alone is not cross-variant parity"
@@ -119,96 +117,3 @@ func (q *Queue) variantParityHold(j *Job, m *Machine) *Hold {
 
 // Diagnostic rows describe frozen variants against live host/device targets.
 // Eligible means currently admissible, not selected, reserved or ranked first.
-type VariantEligibility struct {
-	Extension string          `json:"extension"`
-	Digest    string          `json:"digest"`
-	Variant   ExecutionTarget `json:"variant"`
-	Host      string          `json:"host"`
-	Device    string          `json:"device,omitempty"`
-	Target    ExecutionTarget `json:"target"`
-	Freshness string          `json:"freshness"`
-	Qualified bool            `json:"qualified"`
-	Eligible  bool            `json:"eligible"`
-	Reasons   []string        `json:"reasons"`
-}
-
-func (r VariantEligibility) Summary() string {
-	reason := "eligible now; selection still follows queue priority and least-valuable fit"
-	if len(r.Reasons) > 0 {
-		reason = strings.Join(r.Reasons, "; ")
-	}
-	return fmt.Sprintf("%s %s on %s device %s (%s): %s", r.Extension, targetLabel(r.Variant), r.Host, r.Device, targetLabel(r.Target), reason)
-}
-
-func (q *Queue) variantFreshness(m *Machine) string {
-	if m.LastSeen.IsZero() {
-		return "unknown"
-	}
-	now := q.clock.Now()
-	if !q.workerFresh(m, now) {
-		return "stale"
-	}
-	return "fresh"
-}
-
-// Only detached observations call this; it never hydrates bundles or does I/O.
-// Started attempts expose their fixed assignment instead of hypothetical moves.
-func (q *Queue) projectVariantEligibility(j *Job) {
-	j.VariantEligibility, j.VariantAdvice = nil, nil
-	if terminal(j.State) || j.Spec.ExtensionCheck != nil || !j.Spec.extensionJob() {
-		return
-	}
-	for _, e := range j.Extensions {
-		if len(e.Variants) == 0 {
-			continue
-		}
-		copy := *j
-		copy.Extensions = []Extension{e}
-		for _, v := range e.Variants {
-			for _, m := range q.plannerMachines() {
-				r := VariantEligibility{Extension: safePortabilityID(e.Name) + "@" + safePortabilityID(e.Version), Digest: e.Digest, Variant: portabilityTarget(v.Target), Host: hostID(m), Device: m.Device, Target: portabilityTarget(machineTarget(m)), Freshness: q.variantFreshness(m), Reasons: []string{}}
-				if v.Target != machineTarget(m) {
-					r.Reasons = append(r.Reasons, "variant target does not match host target")
-				} else {
-					r.Qualified = qualifiedExtension(&copy, m) != nil
-					if !r.Qualified {
-						reason := "native qualification required for this exact digest, work, target, device, environment and fingerprint; prepare and check this variant"
-						for _, report := range m.ExtensionReports {
-							if report.Work == j.Spec.workType() && report.Digest == e.Digest && report.Platform == m.GPU {
-								if why := extensionQualificationReason(e, report, m); why != "" {
-									reason = why
-								}
-							}
-						}
-						r.Reasons = append(r.Reasons, reason)
-					}
-					if reason := q.variantParityReason(&copy, m); reason != "" {
-						r.Reasons = append(r.Reasons, reason)
-					}
-					if r.Qualified {
-						if j.State != "queued" {
-							r.Reasons = append(r.Reasons, "attempt already assigned; placement alternatives are evaluated after requeue")
-						} else if r.Freshness == "fresh" && len(r.Reasons) == 0 {
-							if wait := q.targetPlacementWait(&copy, m); wait.Kind != "" {
-								reason := string(wait.Kind)
-								if wait.Code == "disk_headroom" && wait.Detail != "" {
-									reason = wait.Detail
-								}
-								r.Reasons = append(r.Reasons, reason)
-							}
-						}
-					}
-				}
-				if r.Freshness != "fresh" {
-					r.Reasons = append(r.Reasons, "host inventory "+r.Freshness+"; current eligibility unknown")
-				}
-				r.Reasons = slices.Compact(r.Reasons)
-				r.Eligible = len(r.Reasons) == 0
-				j.VariantEligibility = append(j.VariantEligibility, r)
-			}
-		}
-	}
-	slices.SortFunc(j.VariantEligibility, func(a, b VariantEligibility) int {
-		return strings.Compare(a.Extension+targetLabel(a.Variant)+a.Host+"/"+a.Device, b.Extension+targetLabel(b.Variant)+b.Host+"/"+b.Device)
-	})
-}

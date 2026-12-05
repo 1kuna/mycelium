@@ -41,9 +41,6 @@ func (a CLI) submit(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if advice := myce.DeadlineGuidanceText(job); advice != "" {
-		fmt.Fprintln(a.Err, advice)
-	}
 	for _, warning := range myce.CheckpointInputAdvisories(job) {
 		fmt.Fprintln(a.Err, "checkpoint input advisory:", warning)
 	}

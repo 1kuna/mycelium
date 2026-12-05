@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/placement"
-
 	"gopkg.in/yaml.v3"
 )
 
@@ -207,21 +205,6 @@ func (q *Queue) plannerMachines() []*Machine {
 	}
 	slices.SortFunc(machines, func(a, b *Machine) int { return strings.Compare(targetKey(a), targetKey(b)) })
 	return machines
-}
-
-func (q *Queue) waitReason(j *Job) string {
-	h := q.waitHold(j)
-	if h.Detail != "" {
-		return h.Detail
-	}
-	return h.Reason
-}
-
-func (q *Queue) waitHold(j *Job) *Hold {
-	if h := q.jobHold(j); h != nil {
-		return h
-	}
-	return plannerHold(placement.Reason{Kind: placement.StartingSoon})
 }
 
 func machineAllowed(allowed []string, machine string) bool {

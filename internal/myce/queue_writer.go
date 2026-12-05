@@ -278,6 +278,8 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 			done := enter(r)
 			if r.err = r.fn(); r.err == nil {
 				q.settleMaintenance()
+				q.planGeneration++
+				q.publishPlacement()
 				if r.committed != nil {
 					r.committed()
 				}
@@ -342,6 +344,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	}
 	q.installWriteGroup(g)
 	defer q.memoizeExtensionQualifications(nil)()
+	rootBefore := q.readRoot
 	err := error(nil)
 	if !observationOnly {
 		// Derive diagnostics from this group's journal. The writer turn keeps
@@ -368,12 +371,17 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		return
 	}
 	q.memoryEvidencePending = nil
+	if q.readRoot != rootBefore || len(g.machines) != 0 || len(g.contacts.before) != 0 {
+		q.planGeneration++
+	}
+	previousPlan := q.publishedPlan.Load()
+	q.publishPlacement()
 	q.observationCacheBudget.mutation(q.clock.Now())
 	if q.wake != nil {
 		close(q.wake)
 		q.wake = make(chan struct{})
 	}
-	q.publishWaitStates()
+	q.publishWaitStates(previousPlan != q.publishedPlan.Load())
 	q.invalidateReleaseSnapshots(g.records.base.HostReleases)
 	q.invalidateTerminalStatus()
 	// Freeze contact while the group's active-job index is still selected.

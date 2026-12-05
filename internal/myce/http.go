@@ -269,17 +269,19 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			err = readErr
 			if err == nil {
 				state := publicWaitReply(states).Jobs[0]
-				j = &Job{ID: state.ID, State: state.State, Reason: state.Reason}
+				j = state.Job()
 				if terminal(j.State) {
 					j, freshness, err = a.Queue.jobSnapshotRead(j.ID, r.Context())
 				}
 			}
 			if err == nil && !terminal(j.State) {
 				respondOperation(w, struct {
-					ID     string `json:"id"`
-					State  string `json:"state"`
-					Reason string `json:"reason,omitempty"`
-				}{j.ID, j.State, j.Reason}, nil, "status_unavailable")
+					ID             string   `json:"id"`
+					State          string   `json:"state"`
+					Reason         string   `json:"reason,omitempty"`
+					Hold           *Hold    `json:"hold,omitempty"`
+					PlanAgeSeconds *float64 `json:"plan_age_seconds,omitempty"`
+				}{j.ID, j.State, j.Reason, j.Hold, j.PlanAgeSeconds}, nil, "status_unavailable")
 				return
 			}
 		} else {
@@ -350,7 +352,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			}
 			ctx = WithCompletionTarget(ctx, target)
 		}
-		j, err := a.Queue.submitWithDeadlineGuidance(ctx, request.Spec)
+		j, err := a.Queue.submitReceipt(ctx, request.Spec)
 		if j != nil {
 			j.LedgerEntries = nil
 			publicCompletion(j)

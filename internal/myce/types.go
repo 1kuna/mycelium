@@ -463,6 +463,8 @@ type SpecProjection struct {
 }
 
 type Job struct {
+	StartBudget    string   `json:"start_budget,omitempty"`
+	PlanAgeSeconds *float64 `json:"plan_age_seconds,omitempty"`
 	// Set at the start gate for resumable model jobs. Each identity commits to
 	// the exact names, sizes and SHA-256 digests of one staged model tree.
 	ResolvedModelSnapshots map[string]string `json:"resolved_model_snapshots,omitempty"`
@@ -527,8 +529,6 @@ type Job struct {
 
 	RecoveredResults    []RecoveredResult    `json:"recovered_results,omitempty"`
 	PlacementIntent     *PlacementIntent     `json:"placement_intent,omitempty"`
-	VariantEligibility  []VariantEligibility `json:"variant_eligibility,omitempty"`
-	VariantAdvice       []string             `json:"variant_advice,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
@@ -571,9 +571,8 @@ type Job struct {
 
 	ProductionBackoff map[string]ProductionBackoff `json:"production_backoff,omitempty"`
 
-	PriorityPolicy   PriorityMatch     `json:"priority_policy"`
-	ModelLimits      *ModelLimits      `json:"model_limits,omitempty"`
-	DeadlineGuidance *DeadlineGuidance `json:"deadline_guidance,omitempty"`
+	PriorityPolicy PriorityMatch `json:"priority_policy"`
+	ModelLimits    *ModelLimits  `json:"model_limits,omitempty"`
 	// Job GET projection only: declared, learned and used per dimension.
 	Resources      []ResourceBasis `json:"resources,omitempty"`
 	ExecutionCause *RuntimeCause   `json:"execution_cause,omitempty"`
@@ -609,7 +608,6 @@ type Job struct {
 	OutputRefs                FileManifest                 `json:"output_refs,omitempty"`
 	MemoryEnvelope            *JobMemoryEnvelope           `json:"memory_envelope,omitempty"`
 	Memory                    *MemoryPools                 `json:"memory,omitempty"`
-	LastMemoryAdmission       *MemoryAdmissionSnapshot     `json:"last_memory_admission,omitempty"`
 	MemoryAttempts            []AttemptMemoryFacts         `json:"memory_attempts,omitempty"`
 	MemoryAttemptsDropped     int                          `json:"memory_attempts_dropped,omitempty"`
 	MemoryFallback            *SizeHint                    `json:"memory_fallback,omitempty"`
@@ -998,8 +996,9 @@ type RestartGraceStatus struct {
 }
 
 type Snapshot struct {
-	Idle    *IdleReport    `json:"idle,omitempty"`
-	Summary *StatusSummary `json:"summary,omitempty"`
+	PlanAgeSeconds *float64       `json:"plan_age_seconds,omitempty"`
+	Idle           *IdleReport    `json:"idle,omitempty"`
+	Summary        *StatusSummary `json:"summary,omitempty"`
 
 	EvidenceRetention   *EvidenceRetention   `json:"evidence_retention,omitempty"`
 	Freshness           *SnapshotFreshness   `json:"freshness,omitempty"`
@@ -1021,11 +1020,9 @@ type Snapshot struct {
 	FleetUpgrade      *FleetUpgradeStatus  `json:"fleet_upgrade,omitempty"`
 	FileStore         *FileStoreStatus     `json:"file_store,omitempty"`
 	HostStates        map[string]string    `json:"host_states,omitempty"`
-	Admissions        []HostAdmissions     `json:"admissions,omitempty"`
 	WorkCurves        []WorkObservation    `json:"work_curves"`
 	PriorityPolicy    PriorityPolicyRecord `json:"priority_policy"`
 	// Host and device fences, each one hold record.
-	Holds    []Hold      `json:"holds"`
 	Now      time.Time   `json:"now"`
 	Usage    UsageReport `json:"usage"`
 	Warning  string      `json:"warning,omitempty"`

@@ -300,7 +300,7 @@ func jobWaitError(id string, j *Job, cause error) error {
 	if j == nil {
 		return fmt.Errorf("waiting for job %s: %w; status unavailable; job was not cancelled", id, cause)
 	}
-	return fmt.Errorf("waiting for job %s: %w; job is still %s: %s", j.ID, cause, j.State, JobReason(j))
+	return fmt.Errorf("waiting for job %s: %w; job is still %s: %s", j.ID, cause, j.State, JobReason(j)+JobPlanAge(j))
 }
 
 // DownloadResult resolves the accepted current attempt from the queue, rather

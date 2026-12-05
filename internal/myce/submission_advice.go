@@ -6,9 +6,8 @@ import (
 	"reflect"
 )
 
-// Pin the policy of the accepted commit. Job detail computes placement
-// blockers from committed state if the caller asks for them.
-func (q *Queue) submitWithDeadlineGuidance(ctx context.Context, s Spec) (*Job, error) {
+// Pin the policy of the accepted commit.
+func (q *Queue) submitReceipt(ctx context.Context, s Spec) (*Job, error) {
 	var policy *PriorityPolicyRecord
 	j, err := q.submitContext(ctx, s, func() { policy = q.s.PriorityPolicy })
 	if err != nil {
@@ -16,10 +15,6 @@ func (q *Queue) submitWithDeadlineGuidance(ctx context.Context, s Spec) (*Job, e
 	}
 	view := Queue{s: state{PriorityPolicy: policy}}
 	j.PriorityPolicy = view.priorityMatch(j.Spec)
-	receipt := *j
-	receipt.Reason = ""
-	j.DeadlineGuidance = view.deadlineGuidance(&receipt)
-	j.DeadlineGuidance.DetailsDeferred = j.State == "queued"
 	return j, nil
 }
 
@@ -39,6 +34,7 @@ func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
 		networkQuiet:                    q.networkQuiet, root: q.root,
 		hostMemorySamples: q.readSamples, hostMemoryLedgers: q.hostMemoryLedgers,
 		memoryEvidence: q.memoryEvidence, detachedRead: true}
+	v.publishedPlan.Store(q.publishedPlan.Load())
 	v.s.PriorityPolicy = q.s.PriorityPolicy
 	snapshot := &resolveSnapshot{generation: q.readGeneration, view: v,
 		ledgers: make(map[string]observationMachineLedger, len(q.s.Machines))}

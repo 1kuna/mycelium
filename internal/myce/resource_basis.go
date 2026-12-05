@@ -3,8 +3,6 @@ package myce
 import (
 	"cmp"
 	"math"
-	"slices"
-	"strings"
 )
 
 // ResourceBasis is one admission dimension on job GET (#585 step 2): the
@@ -20,19 +18,6 @@ type ResourceBasis struct {
 	Basis string `json:"basis"`
 	Note  string `json:"note,omitempty"`
 }
-
-// HostAdmissions counts memory admissions per host by basis: Current over
-// running attempts, Recent over every retained assigned job.
-type HostAdmissions struct {
-	Host    string         `json:"host"`
-	Current map[string]int `json:"current,omitempty"`
-	Recent  map[string]int `json:"recent"`
-	// Recent explicit figures with a learned comparison beside them.
-	DeclaredWithEvidence int `json:"declared_with_evidence,omitempty"`
-}
-
-// Record the learned comparison once per assignment, from in-memory
-// observations only, so explicit figures show what evidence would reserve.
 
 func jobResources(j *Job) []ResourceBasis {
 	n, e := j.Spec.Needs, j.MemoryEnvelope
@@ -106,40 +91,4 @@ func jobCPUResources(j *Job) ResourceBasis {
 		cpu.Note += ". The observed logical-job peak is a lower bound"
 	}
 	return cpu
-}
-
-func (q *Queue) hostAdmissions() []HostAdmissions {
-	byHost := map[string]*HostAdmissions{}
-	for _, j := range q.s.Jobs {
-		e := j.MemoryEnvelope
-		if e == nil || j.AssignedAt == nil {
-			continue
-		}
-		host := e.Machine
-		if m := q.s.Machines[e.Machine]; m != nil {
-			host = hostID(m)
-		}
-		h := byHost[host]
-		if h == nil {
-			h = &HostAdmissions{Host: host, Recent: map[string]int{}}
-			byHost[host] = h
-		}
-		basis := cmp.Or(e.Basis, "unknown")
-		h.Recent[basis]++
-		if batchReservesCapacity(j) {
-			if h.Current == nil {
-				h.Current = map[string]int{}
-			}
-			h.Current[basis]++
-		}
-		if basis == "declared" && e.Learned != nil {
-			h.DeclaredWithEvidence++
-		}
-	}
-	out := make([]HostAdmissions, 0, len(byHost))
-	for _, h := range byHost {
-		out = append(out, *h)
-	}
-	slices.SortFunc(out, func(a, b HostAdmissions) int { return strings.Compare(a.Host, b.Host) })
-	return out
 }

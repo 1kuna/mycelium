@@ -142,6 +142,8 @@ type Queue struct {
 
 	readGeneration       *readGeneration
 	publishedReads       atomic.Pointer[publishedReadIndex]
+	publishedPlan        atomic.Pointer[publishedPlacement]
+	planGeneration       uint64     // q.mu; advances only after commit
 	readWarm             readWarmer // Decodes new published records off q.mu.
 	readRoot             *readNode  // q.mu; immutable committed input generations.
 	readEnvironments     *EnvironmentCatalog
@@ -172,12 +174,10 @@ type Queue struct {
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
 	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.
 	// Ephemeral exact-attempt samples: restart cannot renew a cached credit.
-	idleHistory            idleHistory
-	idleRevision           uint64 // Protected by q.mu, advances on scheduling commits only.
-	hostMemorySamples      map[string]map[attemptKey]hostMemorySample
-	hostMemoryLedgers      map[string]*HostMemoryLedger // Immutable after each refresh; shared by diagnostics.
-	memoryLedgerGeneration uint64
-	memoryAdmissionCapture *memoryAdmissionCapture // Only a writer's existing planning pass records comparisons.
+	idleHistory       idleHistory
+	idleRevision      uint64 // Protected by q.mu, advances on scheduling commits only.
+	hostMemorySamples map[string]map[attemptKey]hostMemorySample
+	hostMemoryLedgers map[string]*HostMemoryLedger // Immutable after each refresh; shared by diagnostics.
 
 	// Built once on a read-only cancellation projection, never on the live queue.
 	cancellationMembersByParent map[string][]*Job
@@ -226,8 +226,7 @@ type Queue struct {
 
 	// Status views carry the admissions summary counted under q.mu, so
 	// dependency jobs need no envelope copy (#585).
-	statusAdmissions *[]HostAdmissions
-	observationLive  map[string]*Job
+	observationLive map[string]*Job
 
 	// simulation bypasses durable storage only; all scheduling/accounting paths remain shared.
 	checkpointProbe func() bool // Availability seam; bounded real I/O is the default.
@@ -298,7 +297,6 @@ type Queue struct {
 	// placementRev moves with every write turn: a plan applies only at the
 	// revision its snapshot read (q.mu).
 	placementRev uint64
-	memoryShadow shadowQueueMonitor
 }
 
 func (q *Queue) capturedRead(id string) {
@@ -1322,7 +1320,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 		j.Reason = "failed after 3 infrastructure losses: " + why
 		return
 	}
-	j.LastMemoryAdmission = nil // Only an actual new wait episode clears the previous decision.
 	j.WaitingSince = q.clock.Now()
 	q.s.Front++
 	j.Front = q.s.Front
@@ -1418,7 +1415,6 @@ func (q *Queue) maintainPass(plan bool) {
 	q.beginMaintenance()
 	q.maintenance.planned = plan
 	q.expireInventoryObservations()
-	defer q.captureMemoryAdmissions()()
 	q.maintainWallTimeLimits()
 	q.maintainFleetUpgrade()
 	q.maintainFileExpiry()
@@ -2222,8 +2218,11 @@ func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot,
 		return q.statusSnapshot(contexts...)
 	}
 	var out Snapshot
-	err := q.updateRequest(requestContext(contexts), func() error { q.maintain(); out = q.projectSnapshot(false); return nil })
+	err := q.updateRequest(requestContext(contexts), func() error { q.maintain(); return nil })
 	if err == nil {
+		q.mu.Lock()
+		out = q.projectSnapshot(false)
+		q.mu.Unlock()
 		out.QueueCapabilities = q.queueCapabilities()
 		out.Usage, err = q.usageSnapshot(out.Now.Add(-7*24*time.Hour), requestContext(contexts))
 	}
@@ -2235,7 +2234,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	defer q.memoizeExtensionQualifications(nil)()
 	compact := q.observationSelection != nil && q.observationSelection.compact
 	detailMachines := !compact || q.observationSelection.detailMachines
-	out := Snapshot{EvidenceRetention: q.evidenceRetention, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
+	out := Snapshot{EvidenceRetention: q.evidenceRetention, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Jobs: []*Job{}, Machines: []*Machine{}}
 	out.HealthAlertDelivery = q.healthAlertDelivery()
 	if compact {
 		out.FleetUpgrade = q.observationSelection.upgrade
@@ -2246,6 +2245,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 		warnings = append(warnings, "most workers quiet: waiting for the network to return")
 	}
 	out.Now = q.clock.Now()
+	out.PlanAgeSeconds = q.publishedPlan.Load().age(out.Now)
 	out.RestartGrace = q.restartGraceStatus(out.Now)
 	if out.RestartGrace.Active {
 		for id := range q.unreported {
@@ -2286,12 +2286,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	for host := range hosts {
 		out.HostStates[host] = q.hostMaintenanceStatus(host).State
 		out.DeviceMaintenance = append(out.DeviceMaintenance, q.deviceMaintenanceStatus(host)...)
-		if h := q.startupReleaseHold(host); h.Kind != "" {
-			out.Holds = append(out.Holds, h)
-		}
-		if q.maintenanceBlocked(host) {
-			out.Holds = append(out.Holds, *q.maintenanceHold(host))
-		}
+
 	}
 	slices.SortFunc(out.DeviceMaintenance, func(a, b DeviceMaintenance) int {
 		return strings.Compare(a.Host+"/"+deviceMaintenanceKey(a.Platform, a.Identity), b.Host+"/"+deviceMaintenanceKey(b.Platform, b.Identity))
@@ -2308,54 +2303,30 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 		page := q.observationSelection.page
 		out.JobsPage = &page
 	}
-	if q.statusAdmissions != nil {
-		out.Admissions = *q.statusAdmissions
-	} else {
-		out.Admissions = q.hostAdmissions()
-	}
 	out.ComponentExclusions = q.componentExclusions()
 	out.Reservations = q.reservations()
-	out.Holds = append(out.Holds, operatorHolds(out.Reservations, out.ComponentExclusions, out.DeviceMaintenance)...)
-	sortHolds(out.Holds)
 	out.PriorityPolicy = q.priorityPolicyRecord()
-	var placements map[string]queuePlacement
-	// Full history renders its rows separately. Its metadata has no job
-	// rows and needs no second plan.
-	if !compact && (q.observationSelection == nil || len(q.observationSelection.ids) != 0) {
-		placements = q.queueProjection()
-	}
 	projectionSample := startStatusProjection(budgets)
 	finishJobWork := projectionSample.measure()
 	for _, stored := range q.s.Jobs {
 		if q.observationSelection != nil && !q.observationSelection.ids[stored.ID] {
 			continue
 		}
-		if compact {
-			if detailMachines {
-				job := compactStatusJob(stored)
-				job.Reason = q.compactStartupReason(stored, job.Reason)
-				if job.State == "paused" {
-					job.Hold = pauseHold(stored)
-				}
-				stored = &job
-			}
-			out.Jobs = append(out.Jobs, q.projectCompactJob(stored))
-		} else {
-			out.Jobs = append(out.Jobs, q.projectJob(stored, placements[stored.ID], forStatus))
+		if compact && detailMachines {
+			copy := compactStatusJob(stored)
+			stored = &copy
 		}
+		job := q.projectStatusJob(stored, forStatus, false)
+		if compact {
+			job.Timing = nil
+		}
+		out.Jobs = append(out.Jobs, job)
 	}
 	finishJobWork()
 	for _, m := range q.s.Machines {
 		copy := q.projectStatusMachine(m, !detailMachines)
 		out.Machines = append(out.Machines, &copy)
 	}
-	finishJobWork = projectionSample.measure()
-	for _, j := range out.Jobs {
-		if !compact {
-			q.projectJobDiagnostics(j, placements[j.ID].hold, forStatus, false)
-		}
-	}
-	finishJobWork()
 	projectionSample.finish(out.Jobs)
 	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
 	sort.Slice(out.Machines, func(i, k int) bool { return out.Machines[i].ID < out.Machines[k].ID })

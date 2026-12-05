@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"mycelium/internal/placement"
 )
 
 // IdleReport reads the per-slot ledger. Host fields decode reports from
@@ -215,7 +217,10 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 	}
 	slices.SortFunc(demand, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	result := make(map[idleSeries]idleObservation, len(q.s.Machines))
-	plan := q.statusPlan()
+	var waiting map[string]placement.Reason
+	if plan := q.publishedPlan.Load(); plan != nil {
+		waiting = plan.plan.Waiting
+	}
 	defer q.memoizeExtensionQualifications(nil)()
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
 		m := q.s.Machines[id]
@@ -244,7 +249,7 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 		}
 		for _, t := range targets {
 			if len(t.groupMembers) == 0 {
-				result[slotIdleSeries(t)] = q.observeSlot(m, t, bySlot[t], fresh, until, plan.Waiting)
+				result[slotIdleSeries(t)] = q.observeSlot(m, t, bySlot[t], fresh, until, waiting)
 			}
 		}
 	}

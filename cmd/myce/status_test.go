@@ -133,7 +133,8 @@ func TestStatusJobShowsMissingCheckpointFloor(t *testing.T) {
 	job := myce.Job{ID: "checkpoint-job", State: "paused", Pause: &myce.JobPause{
 		CheckpointFloor: &myce.CheckpointFloorMissing{Required: 7, Observed: 6},
 	}}
-	job.Hold = myce.JobHold(&job)
+	job.Hold = &myce.Hold{Kind: "needs_owner", Reason: job.Pause.CheckpointFloor.Error(),
+		Next: "myce resume checkpoint-job after restoring the checkpoint, or submit with a new submission key"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(job)
 	}))

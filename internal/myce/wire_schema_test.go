@@ -86,7 +86,6 @@ func generatedJobSchema(t *testing.T) []byte {
 	release := job["execution_release"].(map[string]any)
 	release["enum"] = []string{"pending", "confirmed", "not_applicable"}
 	release["description"] = "Single-job read of aggregate execution and stage custody. Pending means custody remains, confirmed means an attempted scope has cleared, and not_applicable means there is no pending custody or recorded attempt."
-	job["last_memory_admission"].(map[string]any)["description"] = "Last changed blocking host-memory target comparison in this waiting episode, retained through startup failure and restart. Canonical exact-owner charges, growth and reservation pending state; historical diagnostic, not live usage or proof RAM is the only blocker. Absence is unknown. A retry clears it."
 	job["recovered_results"].(map[string]any)["description"] = "Append-only recovery-time evidence linked to exact failed executions. Never changes state, native outcome, ordinary output_refs or dependency eligibility. Metadata and original provenance survive history pruning; bytes expire at each record's expires_at."
 	recovered := defs["RecoveredResult"].(map[string]any)["properties"].(map[string]any)
 	recovered["kind"].(map[string]any)["const"] = "recovered"
@@ -95,6 +94,7 @@ func generatedJobSchema(t *testing.T) []byte {
 	recovered["manifest_sha256"].(map[string]any)["description"] = "SHA-256 of canonical Go JSON for files (sorted keys, compact encoding), verified at recovery time."
 	job["spec_projection"].(map[string]any)["description"] = "Observation privacy policy: projected is true; omitted lists stripped paths relative to spec, regardless of submitted presence. Empty placeholders do not retain submitted values. Absence of spec.files is not evidence that no files were submitted."
 	job["environment_lock"].(map[string]any)["description"] = "Single-job replies only: the lock_file environment's frozen inputs as sha256 by basename (for Pixi, pixi.lock and pixi.toml) and backend, recorded at acceptance. spec.environment stays projected away."
+	job["plan_age_seconds"].(map[string]any)["description"] = "Age of the committed fleet placement plan used for this observation."
 	job["start_window"].(map[string]any)["description"] = "Effective original production start-window length in nanoseconds, retained across recovery. Available before startup; absent for experiments."
 	job["start_by_explicit"].(map[string]any)["description"] = "Whether submitted start_by was caller-owned and absolute. New jobs persist true or false; absent on older records means preserve their existing cutoff as absolute."
 	specProperties := defs["Spec"].(map[string]any)["properties"].(map[string]any)

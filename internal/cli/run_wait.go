@@ -58,7 +58,7 @@ func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, proje
 	j, err := c.WatchRun(observerCtx, j, func(j *myce.Job) error {
 		line := j.ID + " " + j.State + " " + myce.JobReason(j)
 		if line != lastStatus {
-			if _, e := fmt.Fprintln(a.Err, redact(line, c.Token)); e != nil {
+			if _, e := fmt.Fprintln(a.Err, redact(line+myce.JobPlanAge(j), c.Token)); e != nil {
 				return e
 			}
 			lastStatus = line
@@ -94,7 +94,7 @@ func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, proje
 		fmt.Fprintf(a.Err, "%s outputs verified: %d file(s) in %s\n", j.ID, len(j.OutputRefs), outDir)
 		return nil
 	}
-	message := fmt.Sprintf("job %s %s: %s", j.ID, j.State, myce.JobReason(j))
+	message := fmt.Sprintf("job %s %s: %s", j.ID, j.State, myce.JobReason(j)+myce.JobPlanAge(j))
 	if cause := j.ExecutionCause; j.State == "failed" && cause != nil && cause.Class == "command_exit" && cause.ExitCode != nil && *cause.ExitCode > 0 && *cause.ExitCode <= 255 {
 		return failure(*cause.ExitCode, message)
 	}

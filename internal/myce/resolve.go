@@ -200,10 +200,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	r.Hold = dependencyHold
 	if r.Hold == nil {
-		r.Hold = view.jobHold(j)
-	}
-	if r.Hold != nil && r.Hold.code == "native_qualification" {
-		r.Hold.Kind = r.Hold.code
+		r.Hold = view.hypotheticalHold(j)
 	}
 	// Resolve names missing observations explicitly when every reported
 	// target is stale. The scheduler's host-unavailable hold is broader.

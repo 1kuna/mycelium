@@ -8,12 +8,12 @@ import (
 // Plan is what the queue applies: starts, preparations and stops, and one
 // reason for every waiting job without a start.
 type Plan struct {
-	Revision uint64 // The snapshot's queue revision.
-	Starts   []Start
-	Prepares []Prepare
-	Stops    []Stop
-	Waiting  map[string]Reason
-	RAMWaits map[string]Reason // A live RAM comparison retained for attempt diagnostics.
+	ValidUntil time.Time // Earliest known time-only change to placement inputs.
+	Revision   uint64    // The snapshot's queue revision.
+	Starts     []Start
+	Prepares   []Prepare
+	Stops      []Stop
+	Waiting    map[string]Reason
 }
 
 // Fence is what applying one action must still find true. The adapter
