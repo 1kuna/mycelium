@@ -47,7 +47,7 @@ func (a CLI) wait(ctx context.Context, args []string) error {
 			}
 			fmt.Fprintln(a.Err, "wait: queue unavailable; retrying ("+myce.ClientErrorCause(err)+")")
 		},
-		State: func(state myce.WaitState, _, changed, placement bool) error {
+		State: func(state myce.WaitState, _, changed bool) error {
 			if !changed {
 				return nil
 			}
@@ -57,9 +57,6 @@ func (a CLI) wait(ctx context.Context, args []string) error {
 			out := a.Err
 			if state.Terminal() {
 				out = a.Out
-			}
-			if placement {
-				fmt.Fprintln(a.Err, state.ID, "placement notice:", state.PlacementNotice.String())
 			}
 			_, err := fmt.Fprintln(myce.StatusTextWriter{Writer: out}, state.ID, state.StatusLine())
 			return err

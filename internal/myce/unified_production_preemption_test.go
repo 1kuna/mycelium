@@ -52,7 +52,11 @@ func TestUnifiedProductionPreemptsDeadlineHostMemory(t *testing.T) {
 	}
 	clock.Advance(time.Second)
 	m.HostAvailableMemoryGB, m.MemoryObservation.UsedGB = 90, 6
-	if got := check(t, q, m, nil).Job; got == nil || got.ID != demand.ID {
+	got := check(t, q, m, nil).Job
+	if got == nil || got.ID != demand.ID {
 		t.Fatalf("production not admitted after release: %v reason=%q", got, job(t, q, demand.ID).Reason)
+	}
+	if want := prod.Needs.MinHostMemoryGB + prod.Needs.MinDeviceMemoryGB; got.Memory.RAM.ChargeGB != want {
+		t.Fatalf("unified RAM charge = %g GiB, want %g", got.Memory.RAM.ChargeGB, want)
 	}
 }

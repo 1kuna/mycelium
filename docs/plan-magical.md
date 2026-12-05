@@ -294,7 +294,7 @@ Ten items, keeping their numbers and tracking issues. Items 1, 2, 3 and 10
 are in flight and continue; what changes for each is stated. Items 4 to 9
 change method from replace-and-delete to rewrite-and-swap. Sizes: S is days
 for one worker, M about a week, L longer or several workers. Every item
-reports the three numbers from [MY-52](DECISIONS.md#my-52), read from `myce status --sections efficiency --json`, and
+reports the three numbers from [MY-52](DECISIONS.md#my-52) and
 its line count, before and after.
 
 ### 1. Clear the ground: cuts that need no redesign

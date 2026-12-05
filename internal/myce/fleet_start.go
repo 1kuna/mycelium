@@ -17,20 +17,6 @@ func fleetStartProbeSpec(machine string) Spec {
 	return Spec{Name: fleetStartProbeName, Project: "mycelium", Class: "maintenance", AllowedMachines: []string{machine}, Needs: ResourceNeeds{Platform: Platform{Required: []string{"cpu"}}, CPUCores: 1, HostMemoryGB: fleetStartProbeRAM, MinHostMemoryGB: fleetStartProbeRAM}, Run: RunSpec{Command: []string{"sh", "-c", `test "${MYCE_TOKEN+x}" != x`}}}
 }
 
-// Even an owner policy that ranks maintenance highly cannot make an upgrade
-// smoke interrupt useful work. Apply this after the shared resource-plan cache:
-// another job's identical resource vector must not lend it interruption power.
-func (q *Queue) fleetStartPlan(j *Job, plan *placementPlan) *placementPlan {
-	if u := q.s.FleetUpgrade; u != nil && plan != nil && plan.stops > 0 {
-		for _, h := range u.Hosts {
-			if j.ID == h.StartProbe {
-				return nil
-			}
-		}
-	}
-	return plan
-}
-
 func (q *Queue) fleetSnapshotStarts(h *fleetUpgradeHost) {
 	h.StartBefore = nil
 	for _, j := range q.liveJobs() {
@@ -174,11 +160,6 @@ func (q *Queue) fleetStartReservation(j *Job) *fleetUpgradeHost {
 		}
 	}
 	return nil
-}
-
-func (q *Queue) fleetStartReserves(h *fleetUpgradeHost, m *Machine) bool {
-	return h.Machine == m.ID && q.clock.Now().Before(h.startCapacityDeadline()) &&
-		q.fleetPolicyMatches(h) && q.fleetDeferredRuntimeFailure(h, m) == ""
 }
 
 // Revisit after the other hosts. A measured shortage keeps the deferred host

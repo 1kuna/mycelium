@@ -217,7 +217,7 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 		}
 		h := current.Hold
 		return h.Kind == "needs_owner" && current.DiagnosticCode == "host_maintenance" && h.Owner == "operator" &&
-			strings.Contains(h.Reason, "scheduled service") && strings.Contains(h.Reason, expected.Format(time.RFC3339))
+			strings.Contains(h.Detail, "scheduled service") && strings.Contains(h.Detail, expected.Format(time.RFC3339))
 	})
 	requireNoError(t, client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{Action: "resume"}, &maintenance))
 	waitFor(func() bool {

@@ -119,7 +119,7 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 			}
 			if dimension == "cpu" {
 				low.Needs.CPUCores, low.Needs.MemoryGB = 7, 1
-				high.Needs.CPUCores = 2
+				high.Needs.CPUCores = 8
 			} else if dimension == "device" {
 				low = spec("experiment")
 				low.Needs.HostMemoryGB = 16
@@ -155,7 +155,14 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 				later.Needs.HostMemoryGB = 1
 			}
 			backfill := submit(t, q, later)
-			if got := assignedJob(machineCheck(t, q, m, run)); got != nil {
+			var sibling []*Job
+			got := assignedJob(machineCheck(t, q, m, run))
+			if dimension == "device" {
+				if got == nil || got.ID != backfill.ID || !slices.Equal(got.AllocatedDevices, []string{"1"}) {
+					t.Fatal("another card did not backfill beside the production turn", got)
+				}
+				sibling = append(sibling, got)
+			} else if got != nil {
 				t.Fatal("more backfill deepened production's deficit", got.ID, backfill.ID)
 			}
 			other := cpuMachine("other", "other", "cpu", 8, 24)
@@ -172,7 +179,7 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 				t.Fatal("production did not reclaim the holder after its grace")
 			}
 			finishInterrupted(t, q, run)
-			if got := assignedJob(machineCheck(t, q, m)); got == nil || got.ID != demand.ID {
+			if got := assignedJob(machineCheck(t, q, m, sibling...)); got == nil || got.ID != demand.ID {
 				t.Fatal("production did not follow exact holder release", got)
 			}
 		})

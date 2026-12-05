@@ -71,7 +71,7 @@ func (c Client) WatchRun(ctx context.Context, receipt *Job, observe func(WaitSta
 	var after int64
 	err := c.WaitJobs(ctx, nil, []string{receipt.ID}, 0, WaitObserver{
 		Receipt: receipt,
-		State: func(next WaitState, _, detailChanged, _ bool) error {
+		State: func(next WaitState, _, detailChanged bool) error {
 			state = next
 			if detailChanged {
 				if err := observe(state); err != nil {

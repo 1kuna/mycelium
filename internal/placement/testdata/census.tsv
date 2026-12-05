@@ -1,0 +1,92 @@
+id	main_file	main_function	what_it_decides	outcome	planner_rule_or_property	test	note
+C01	production_hold.go	placementAllowed/offerPolicyHold	paused job takes no offer	ported	Place: Paused	TestScenario/Waits
+C02	production_hold.go	offerPolicyHold: checkpointInputHold	checkpoint inputs not ready veto	adapter	-	-	readiness of checkpoint inputs is a queue fact; the adapter leaves such a job out or marks it waiting
+C03	production_hold.go	offerPolicyHold: CommandDiscovery+inventoryFresh	discovery waits for fresh inventory	adapter	-	-	extension discovery waits on inventory freshness, a queue fact
+C04	production_hold.go	offerPolicyHold: yieldPlacementAllows	a MY-26 mover stays off the machine it left	ported	view: Yield	TestYieldMovesPortableWorkOffTheOnlyMachine	MY-26
+C05	production_hold.go	offerPolicyHold: reservationAllows	validation reservations hold capacity	replaced	MY-69: a reservation is a job asking for its machine alone (Needs.Exclusive host)	TestScenario/Exclusive
+C06	production_hold.go	offerPolicyHold: deviceAdmissionBlocked	device admission closed by maintenance	ported	fit: Card.Off	TestScenario/Custody
+C07	production_hold.go	offerPolicyHold: diskHeadroomReason/storageRootReason	disk floor and storage root veto	ported	room: Disks[0] floor (MY-58)	TestScenario/Custody	storage roots and fan-out headroom are adapter facts at the swap
+C08	production_hold.go	executionPolicyHold: workerSuspect	a suspect worker takes no new work	ported	view: Silent (the queue's workerSuspect as an adapter fact)	TestHarnessSilentIsTheQueueClassification	fencing property: nothing starts or stops on a silent worker
+C09	production_hold.go	demandPolicyHold: workerCapabilityHold	missing worker capability veto	adapter	-	-	worker capability lists are a queue fact; the adapter maps them to Isolation or Targets
+C10	production_hold.go	demandPolicyHold: sharedHostAdmissionHold	shared-host profile admission	adapter	-	-	owner-presence admission (MY-65) is a queue fact
+C11	production_hold.go	demandPolicyHold: nativeIsolationHostHold	native isolation required	ported	fit: Isolation subset	TestScenario/Custody	the "ci" spelling is an adapter mapping
+C12	production_hold.go	demandPolicyHold: variantParityHold	variant parity veto	adapter	-	-	extension variant parity (MY-69 adapter entries with variants)
+C13	production_hold.go	demandPolicyHold: hostCooldown	avoid a host after a failure	ported	view: AvoidUntil; a head waits from the cooldown's end	TestScenario/Waits	rank property: a cooldown is a release at a known time
+C14	production_hold.go	demandPolicyHold: dependencyReady	upstream not done	ported	Place: Upstream	TestRankThenStagesOrderStarts
+C15	production_hold.go	demandPolicyHold: maintenanceBlocked	host maintenance disabled	ported	view: Disabled	TestScenario/Production	Disabled kept apart from Gone so its cards still count for scarcity
+C16	production_hold.go	demandPolicyHold: Recovering	recovering worker takes no work	adapter	-	-	a recovering worker is a queue fact
+C17	production_hold.go	demandPolicyHold: jobAllowsMachine	allowed/excluded machines	replaced	MY-69: one reasoned pin (Pin.Machine)	TestScenario/Placement	allowed/excluded machine lists go with MY-69
+C18	production_hold.go	demandPolicyHold: availabilityBlocked/machineCapacityReason	worker availability window	adapter	-	-	worker availability windows are a queue fact
+C19	production_hold.go	demandPolicyHold: startupReleaseHold/checkpointTargetAdmission/productionAdmissionHold	startup grace, checkpoint targets, production admission	adapter	-	-	startup grace, checkpoint targets and production admission are queue-core state
+C20	machine_placement.go	machineTargets	each card is its own backend view	ported	views: one route per backend	TestRound3DeviceViewsAreBackendQualified	heads are forecast on every backend view
+C21	machine_placement.go	groupTargets/groupView	groups are the cards with most free memory; floor from fewer cards	ported	room: groupSizes, top-k by slack	TestRound3IncomingGroupNeedsIdleCards
+C22	machine_placement.go	batchOnTarget	which holders sit on a card	ported	room.hold: Devices	TestFrozenGroupHoldsItsCards
+C23	machine_placement.go	sharesDevice	exclusive device, cold card, unmeasured group hold cards whole	ported	holdsCardsWhole	TestFrozenGroupHoldsItsCards	model-snapshot jobs go with MY-69 (snapshots fold into inputs)
+C24	machine_placement.go	isolatesDeviceTiers/deviceTiersSettled	no start beside a different tier on CUDA/XPU	ported	room.free and head projections: isolatesTiers	TestRound3TierIsolationOnCards	production property: no lower tier joins a higher tier's card
+C25	machine_placement.go	deviceCoTenants	joiner needs sharing holders; joining never slows a higher tier; unmeasured incoming group joins nobody	ported	room.free	TestRound3IncomingGroupNeedsIdleCards
+C26	machine_placement.go	cardSettled	a stopping or unreleased holder fences its card	ported	room.free and head projections: a stopping holder keeps its card	TestRound3TierIsolationOnCards	release-confirmed copies awaiting their result are an adapter fact
+C27	machine_placement.go	batchSlotFree	slot free: tiers settled, idle or co-tenants, not gone/unreported	ported	room.free + view	TestRound3TierIsolationOnCards	gpuSharingBlocked dropped: no property needs a throughput refusal, and sharing is concurrency (fill)
+C28	machine_placement.go	deviceAllowed	device pins	ported	fit: Pin.Device	TestBypass3
+C29	machine_placement.go	machineRecoveryFits	recovery adopts its own custody only	adapter	-	-	restart recovery adopts custody in the queue core
+C30	priority_preemption.go	batchPreemptible	only lower tiers; repeat-stop grace after two production stops	ported	release: lower tiers, protected	TestRound3ReleaseHonoursRepeatStopGrace	production property: release stops only lower tiers; repeat-stop grace
+C31	priority_preemption.go	preemptionPlacementAllows	a job that released room starts only on that target	replaced	rank and production properties: the claim keeps the released room from lower ranks, and the job is also a head where it could start sooner	TestRound3ReleaseHonoursRepeatStopGrace	the old scheduler pinned the job to the released target
+C32	priority_preemption.go	preemptObligation	unstarted preparation offers are revoked, protected ones kept	ported	placement adapter: revokePreparations	TestProductionRevokesUnstartedPreparation	started preparations retain custody
+C33	priority_preemption.go	batchCreditUntil	stopping holder credits its release until its deadline	ported	placement adapter: StopDeadline and StopOverdue	TestReviewRelease	a forecast loses credit at the cleanup deadline; exact release settles live custody
+C34	memory_stop.go	stopShortMemoryPool: entry	no stop for gone, leaving, replaced, unreported, suspect worker or stale sample	ported	memoryStops: Gone/Silent; trigger: Stale	TestRound3MemoryStopsNeedALiveWorker	fencing property
+C35	memory_stop.go	stopShortMemoryPool: one stop per sample	sample no newer than the last stop stops nothing	ported	trigger: LastMemoryStop	TestReviewMemoryStops	fencing property: one stop per sample
+C36	memory_stop.go	stopShortMemoryPool: none while one stops	no new stop while any attempt there is stopping	ported	memoryStops	TestReviewMemoryStops	fencing property
+C37	memory_stop.go	stopShortMemoryPool: dedicated Mac single attempt	forecast alone doesn't stop a dedicated Mac's only attempt	ported	victim	TestForecastStopsAsTheQueueDoes
+C38	memory_stop.go	stopShortMemoryPool: XPU forecast guard	XPU forecast needs measurable overage; owners' growth alone stops nothing	ported	victim	TestForecastStopsOnlyWorkOverItsSize
+C39	memory_stop.go	stopShortMemoryPool: production cohort	production is a victim only beside another started production attempt and only if resumable	ported	victim	TestMemoryStopCustody	production property (MY-59 cohort)
+C40	memory_stop.go	shadowObservation.victim	order: newest on unified CUDA RAM, else tier, overage, resumable, newest	ported	victim sort	TestMemoryStopTakesTheNewestOvershooter
+C41	memory_stop.go	stopShortMemoryPool: current session only	only the current session's attempts are candidates	ported	pool.use	TestReviewMemoryStops	fencing property
+C42	memory_pools.go	resolvePooledSize: measured route	measured offer starts at floor; exact/family size else 64 KiB	ported	room: measured	TestMeasuredCardRoutes	memory property
+C43	memory_pools.go	resolvePooledSize: R6 family	family peaks on the platform	ported	expectedSize: FamilyRuns	TestDifferential	MY-60 R6
+C44	memory_pools.go	resolvePooledSize: R6 hint	hint when it fits and no platform first run exists	ported	room: default branch	TestDifferential	MY-60 R6
+C45	memory_pools.go	resolvePooledSize: R6 platform median	median first-run peak on the platform	ported	room: Snapshot.FirstRuns	TestDifferential	MY-60 R6
+C46	memory_pools.go	resolvePooledSize: R6 reach	pool reach for an unknown first run	ported	room: whole room	TestUnifiedCUDAAdmitsFromTheHostReading
+C47	memory_pools.go	resolvePooledSize: guarded unified probe	qualified local stop lets unified CUDA learn beside others at 64 KiB	ported	placement adapter: GuardedUnifiedProbe	TestUnifiedCUDAAdmitsFromTheHostReading	fresh memory readings and qualified ramStopKeep allow a shared floor probe
+C48	memory_pools.go	resolvePooledSize: unified alone	unified CUDA accelerator work alone without exact/family evidence or prior peak	ported	view: alone	TestScenario/Admission	metal excluded, as main
+C49	memory_pools.go	resolvePooledSize: card sizing	card: learned, measured floor, declared share (unsampled or unmeasured group), whole card	ported	cardCharge	TestMeasuredCardRoutes	estimate confidence and lower bound dropped with MY-69 (measured-memory rule only)
+C50	memory_pools.go	pooledEvidenceKey	evidence keyed by OS/backend/layout and concurrency	ported	sizing(); Run.Cards	TestRound3IncomingGroupNeedsIdleCards
+C51	memory_pools.go	legacyRAMSize/estimate	unsampled workers: estimate with confidence, ratio rings, platform prior, fitPoolCharge	dropped	-	-	MY-69 keeps the measured-memory rule only, and memory v2 Appendix B deletes rule Q, ratio rings and confidence; the memory property binds
+C52	memory_pools.go	exclusiveRAM	alone RAM unless unified CUDA with a prior peak	ported	room.whole	TestMemoryStopCustody	the pressure-retry Alone is part of the legacy estimate path, dropped with C51
+C53	memory_pools.go	unifiedCUDAProduction/completedRAMFloor	unified CUDA production floored at completed peaks	ported	placement adapter: UnifiedProductionFloor	TestMemoryPoolUnifiedProductionUsesComparableCompletedPeak	uses comparable completed runs
+C54	memory_pools.go	priorAttemptPoolPeak	an earlier attempt's peak floors the charge	ported	expectedSize: prior	TestRetryIsSizedByItsLostPeak
+C55	memory_pools.go	memoryHintsFit	declared hints must fit free memory; orders variants and routes	ported	hintsFit; better	TestReviewCards
+C56	memory_pools.go	fitPoolCharge	charge above allowance falls back to typical	dropped	-	-	estimate path only, dropped with C51
+C57	memory_pools.go	pooledKeep/poolAllowance	keep and allowance per worker kind	ported	adapter facts Keep/Capacity/Allowance	TestAllowanceArmOnlyWhenOneIsInForce
+C58	memory_pools.go	addPoolBackfillHeads	one head per host; ready-elsewhere heads excluded	replaced	rank property: heads on every machine in rank order, each taking its need at its forecast start	TestBypass3	one head per host let two heads count one release (#2680 round 1)
+C59	memory_pools.go	poolBackfillFits	budget: allowance less head charge and late holders; oversized late holders	replaced	rank property: room for both at the head's start, from the live and allowance arms	TestReviewBackfill	the allowance ledger admitted backfill that delayed the head and refused backfill that left it room (Admission scenarios)
+C60	memory_pools.go	finishesBeforePoolStart	timed backfill ends before the head's start	ported	endsBefore	TestBackfillEndsBeforeTheHead	rank property: timed backfill
+C61	memory_pools.go	poolRAMStart/poolHolderEnd	head start from known ends of started current attempts; late admissions excluded	replaced	rank property: work the head waits for (ranked at or above it, or begun by its wait) releases; lower-ranked backfill begun beside it stays	TestBypass3	the window excluded this pass's own starts, so heads fenced the wrong machine
+C62	memory_pools.go	poolCapacityFailure	learned charge above reach needs the submitter	ported	view: memory_capacity/card_capacity	TestScenario/Admission	wording is the status renderer's (milestone 3)
+C63	memory_pools.go	poolCustodyConflicts	measured Mac: floor offers and unknown sizing hold the pool alone	ported	view: alone; hold.alone	TestRound3MeasuredMacFloorCustody
+C64	memory_pools.go	planPoolCustody	exclusivity is part of the release plan	ported	release: solitary freedByStops; a claim needing the machine alone is strict	TestReviewRelease	a claim that needs the machine alone now keeps it
+C65	memory_pools.go	workerRAMGate	worker's live RAM gate with startup loss	adapter	-	-	the worker's live launch gate is a queue fact
+C66	candidate_set.go	buildCandidates	candidates pass hostBackfillAllows	replaced	rank property: lower-ranked routes pass every head and claim (allows)	TestBypass3
+C67	candidate_set.go	groupDemandFence/cardsCanHold	a card stopped for a waiting group is withheld from equal and lower tiers while the group can still fit	replaced	rank property: a reclaiming group is a head and keeps its cards from lower ranks	TestReclaimedGroupDoesNotOutrankHigherRank	#2680 RankBypass case passes
+C68	planner_snapshot.go	checkinPlannerOffers	second offer rechecks policy, launch wait and faster measured lane	dropped	-	-	the faster-measured-lane comparison withholds a start to wait for a faster machine; no property needs it and it costs fill. The lock-held recheck is the adapter's fence check
+C69	planner_snapshot.go	projectScarcity	scarcity = machines lacking each of its backends	ported	scarcities	TestScenario/Placement	MY-18
+C70	planner_snapshot.go	plannerDemand	tier, weight, front, continuation, maintenance resume, released turn, deadline	ported	next; group sort with Front and Deadline	TestRankThenStagesOrderStarts	the adapter carries explicit front and deadline facts
+C71	planner_snapshot.go	plannerJob blockers	fan-out caps, NAS checkpoint, file store capacity	adapter	-	-	fan-out caps, NAS checkpoints and file store capacity are queue-core blockers
+C72	planner_snapshot.go	plannerCandidate	group fence, fleet start reservation, fan-out pieces, extension variants, device_capacity	ported	fit/view	TestReviewCards	group fence replaced (C67); fleet start reservation dropped (C88); fan-out pieces and extension variants are adapter facts
+C73	planner_snapshot.go	plannerLaunchWait: attempt_release	previous execution on the host must release	adapter	-	-	a previous copy's release on the host needs the process-copy fact
+C74	planner_snapshot.go	plannerLaunchWait: project cap	project max_concurrent	ported	place: capped	TestScenario/RankOrder
+C75	planner_snapshot.go	plannerLaunchWait: preparation active/stopping	a worker's one build turn	ported	build	TestDeviceSetupReservesItsCardAndLane
+C76	planner_snapshot.go	plannerLaunchWait: hostFitFailure/fitsResources	RAM and card fit	ported	room	TestHardFloorsBeatLearnedSizes	memory property
+C77	planner_snapshot.go	plannerLaunchWait: cpuFits/batchCPUCeilingFits	cores and CPU ceiling	ported	room: cores	TestScenario/RankOrder	MY-61 learned CPU charge needs per-run core use in Run (adapter)
+C78	planner_snapshot.go	plannerLaunchWait: hostBackfillBlocker	backfill reservation for a head	replaced	rank property (allows)	TestBypass3
+C79	planner/place.go	compareRoutes	fallback, avoid, last resort, preferred, preference misses, hints, only-opening demand, repeated stops, scarcity, interruption risk, runtime, cached, setup, owner present, RAM total, ID	ported	better	TestScenario/Placement	fallback, last resort, preferred machines, preference misses, repeated stops, interruption risk and owner presence dropped: route preferences no property needs (MY-69 keeps one reasoned pin)
+C80	planner/place.go	Place: pending.only/demand	a job's only opening is left to it	ported	openings	TestScenario/Placement	essential-device demand dropped with C79
+C81	planner/place.go	rehomeStart	re-home an earlier offer to free the only route	dropped	-	-	offer exchange chains: the plan fills every free slot in one pass with only-opening steering, and no property needs re-homing
+C82	planner/fit.go	compareVariants	fallback, preference misses, hints, fewer cards, variant ID	ported	variantBefore; view sort	TestRound3DeviceViewsAreBackendQualified
+C83	planner/fairness.go	compareQueueHeads/compareProjectJobs	tier, weight, released turn, maintenance resume, fairness, warm, age	ported	next	TestFairShareByRecentService	warm caches order routes (better), not queue heads; deadline is an adapter fact
+C84	planner/engine.go	chooseReleaseRoute	recheck RAM, stops, disruptions, host value, completion	ported	release: fewest stops, least excess	TestReleaseSelection	disruption count, host value and completion dropped: refinements no property needs; release still stops only lower tiers and keeps the grace
+C85	batch_room.go	makeBatchRoom/planBatchReleases	per-target release winner, release route choice, retained placement	ported	release	TestReleaseSelection	retained placement replaced (C31)
+C86	batch_room.go	workerIdle/workerBatchIdle	no holders and no retained releases on the target	ported	room	TestFrozenGroupHoldsItsCards	retained HostReleases replaced by claims (C31)
+C87	host_backfill.go	hostBackfillBefore	head order on a host	replaced	rank property: heads in rank order	TestBypass3
+C88	host_backfill.go	fleetProbeBackfillAllows	fleet start probes	dropped	-	-	fleet start probes are a rollout tool outside placement (single-path item 1)
+C89	rank_reclaim.go	rankReclaimDemand/Victim/Protected/Guard/InFlight	MY-68 rank reclaim	ported	reclaim	TestRankReclaimEligibility	MY-68, #2660
+C90	round-3 review	waiting head's card	known end protects the head's card; unknown end protects a held card a higher-ranked head needs; idle sibling first	replaced	rank property (#2677 bypass 3)	TestBypass3	Sol's round-3 ruling, now one rule for known and unknown ends
+C91	round-3 review	victim session on stops	a stop carries the victim attempt's session	ported	stop: Fence.Session	TestRound3StopCarriesTheVictimSession	fencing property

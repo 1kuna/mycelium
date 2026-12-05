@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -446,13 +447,15 @@ func (suite suite) admission(t *testing.T) {
 	t.Run("a backfill admitted after the head does not extend its window", func(t *testing.T) {
 		long, timed := cpuMemoryJob("long-backfill", 30), cpuMemoryJob("timed-backfill", 20)
 		f, h := backfillHost(t, learned{long, 30, 300 * time.Second}, learned{timed, 20, 100 * time.Second})
-		first := f.launchOffer(unifiedCUDA, f.submit(long).ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
+		// MY-71: the planner judges a backfill by the room at the head's
+		// start, not by the allowance. 30 GiB would leave the 70 GiB head
+		// 66 of the 96 GiB the holder's release frees, so it waits (MY-70);
+		// 20 GiB leaves 76, room for both, so it starts.
+		f.submit(long)
+		f.noOffers(f.memory(unifiedCUDA, 56, 0, run(h, 40)), "a 30 GiB backfill that would delay the head")
 		f.advance(time.Second)
-		// 20 GiB beside the head's 70 GiB and the 30 GiB backfill exceeds the
-		// allowance, and 100 s outlasts the holder. Crediting the 300 s
-		// backfill's release would stretch the head's window to admit it.
-		f.submit(timed)
-		f.noOffers(f.memory(unifiedCUDA, 26, 0, run(h, 40), run(first, 30)), "a 100 s backfill in the holder's 58 s window")
+		next := f.submit(timed)
+		f.launchOffer(unifiedCUDA, next.ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
 	})
 
 	t.Run("an oversized timed backfill leaves later backfill the head's surplus", func(t *testing.T) {
@@ -468,22 +471,18 @@ func (suite suite) admission(t *testing.T) {
 
 	t.Run("a backfill growing past the head's surplus earns no budget for the next", func(t *testing.T) {
 		grower, small := cpuMemoryJob("grower", 20), cpuMemoryJob("one-gib", 1)
-		for _, tc := range []struct {
-			footprint float64
-			offered   bool
-		}{{44, true}, {46, false}} {
-			t.Run(fmt.Sprintf("at %g GiB", tc.footprint), func(t *testing.T) {
+		for _, footprint := range []float64{44, 46} {
+			t.Run(fmt.Sprintf("at %g GiB", footprint), func(t *testing.T) {
 				f, h := backfillHost(t, learned{grower, 20, 300 * time.Second}, learned{small, 1, 300 * time.Second})
 				first := f.launchOffer(unifiedCUDA, f.submit(grower).ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
 				f.advance(time.Second)
-				f.memory(unifiedCUDA, 56-tc.footprint, 0, run(h, 40), run(first, tc.footprint))
+				f.memory(unifiedCUDA, 56-footprint, 0, run(h, 40), run(first, footprint))
 				f.advance(time.Second)
 				next := f.submit(small)
-				reply := f.memory(unifiedCUDA, 56-tc.footprint, 0, run(h, 40), run(first, tc.footprint))
-				if !tc.offered {
-					f.noOffers(reply, "1 GiB beside a backfill grown past the 45 GiB surplus")
-					return
-				}
+				reply := f.memory(unifiedCUDA, 56-footprint, 0, run(h, 40), run(first, footprint))
+				// MY-71: past the head's surplus the grower already keeps the
+				// head waiting until it ends; 1 GiB beside it then leaves the
+				// head its 70 GiB, so it starts (MY-70: room for both).
 				f.launchOffer(unifiedCUDA, next.ID, reply)
 			})
 		}
@@ -530,9 +529,10 @@ func (suite suite) admission(t *testing.T) {
 		f.advance(time.Second)
 		fits := f.submit(cpuMemoryJob("fits-now", 5))
 		f.launchOffer(unifiedCUDA, fits.ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
-		if j := f.expect(head.ID, "queued", ""); j.Hold == nil || j.Hold.Kind != "needs_you" ||
-			j.Reason != "needs you: RAM needs 130.000 GiB (typical 130.000 GiB); host allowance 115.000 GiB" {
-			t.Fatalf("a head above the host allowance: %q %+v", j.Reason, j.Hold)
+		// The submitter acts, told the need and what the pool holds.
+		if j := f.expect(head.ID, "queued", ""); j.Hold == nil || j.Hold.Owner != "consumer" || j.DiagnosticCode != "memory_capacity" ||
+			!strings.Contains(j.Reason, "130") || !strings.Contains(j.Reason, "115") {
+			t.Fatalf("a head above the host allowance: %s %q %+v", j.DiagnosticCode, j.Reason, j.Hold)
 		}
 	})
 
@@ -629,16 +629,16 @@ func (suite suite) admission(t *testing.T) {
 		f.advance(time.Second)
 		cold := f.submit(memoryJob("cold", 5, true))
 		f.noOffers(f.memory(unifiedCUDA, 91, 0, run(a, 5)), "cold job beside a measured 5 GiB holder")
-		want := "waiting for memory: memory pool custody: this job's sizing requires its memory pool alone; waiting for job " + a.ID + " attempt 1 to release it"
-		if j := f.expect(cold.ID, "queued", ""); j.Reason != want || j.Hold == nil || j.Hold.Kind != "memory_wait" {
-			t.Fatalf("cold waiter explanation: %q %+v", j.Reason, j.Hold)
+		// A first run starts alone: it waits for the room, not for anyone to act.
+		if j := f.expect(cold.ID, "queued", ""); j.DiagnosticCode != "solitary" || j.Hold == nil || j.Hold.Kind != "waiting_for_room" || j.Hold.Owner != "queue" {
+			t.Fatalf("cold waiter explanation: %s %q %+v", j.DiagnosticCode, j.Reason, j.Hold)
 		}
 		f.succeed(a, unifiedCUDA)
 		f.advance(time.Second)
 		f.launchOffer(unifiedCUDA, cold.ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
 	})
 
-	t.Run("a measured job names the cold holder that has the unified host alone", func(t *testing.T) {
+	t.Run("a measured job waits while a cold holder has the unified host alone", func(t *testing.T) {
 		f := unified(t)
 		measured := memoryJob("measured", 5, true)
 		f.learn(unifiedCUDA, measured, 5, time.Minute)
@@ -646,9 +646,8 @@ func (suite suite) admission(t *testing.T) {
 		f.advance(time.Second)
 		waiting := f.submit(measured)
 		f.noOffers(f.memory(unifiedCUDA, 80, 0, run(a, 12)), "measured job beside a cold holder")
-		want := "waiting for memory: memory pool custody: waiting for job " + a.ID + " attempt 1 (holds the pool alone)"
-		if j := f.expect(waiting.ID, "queued", ""); j.Reason != want {
-			t.Fatalf("measured waiter explanation: %q %+v", j.Reason, j.Hold)
+		if j := f.expect(waiting.ID, "queued", ""); j.DiagnosticCode != "solitary" || j.Hold == nil || j.Hold.Kind != "waiting_for_room" {
+			t.Fatalf("measured waiter explanation: %s %q %+v", j.DiagnosticCode, j.Reason, j.Hold)
 		}
 	})
 

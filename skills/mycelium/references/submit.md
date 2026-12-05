@@ -175,8 +175,8 @@ not reasons. A pin replaces the old fields for its kind: a spec that also sets
 them, or a `requirement_reasons` entry for that kind, is refused. `allowed_machines`, `excluded_machines` and the `host`,
 `device` and `target` keys of `requirement_reasons` still work but are
 deprecated; the submitter notes each one. A host list without a reason only
-steers placement. If a setting blocks placement, status and wait
-show `placement_blocked` with the fix and a requeue command. Never set
+steers placement. Status and wait show the planner's hold and the next action.
+Never set
 `MYCE_DEVICE` yourself.
 
 Production approval names kinds of machine (OS, architecture, platform), never

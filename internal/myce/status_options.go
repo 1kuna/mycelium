@@ -58,7 +58,7 @@ func parseStatusOptions(v url.Values) (statusOptions, error) {
 		switch section {
 		case "alerts":
 			o.sections = append(o.sections, "health")
-		case "jobs", "machines", "storage", "work", "health", "efficiency", "usage", "diagnostics", "idle":
+		case "jobs", "machines", "storage", "work", "health", "usage", "diagnostics", "idle":
 			o.sections = append(o.sections, section)
 		default:
 			return o, reject("status_query_invalid", nil)

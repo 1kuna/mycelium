@@ -33,6 +33,7 @@ func TestLocalFilesRestoreSurvivesQueueRestart(t *testing.T) {
 	}
 	if err := q.update(func() error {
 		q.requeue(q.touchJob(first.ID), "fixture relocation", false)
+		q.touchMachine(first.Machine).Leaving = true
 		return nil
 	}); err != nil {
 		t.Fatal(err)

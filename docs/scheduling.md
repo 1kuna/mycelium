@@ -103,18 +103,16 @@ New production offers on unified CUDA reserve at least the observed peak of
 comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.
 
-## Usage and efficiency
+## Usage and idle time
 
 ```sh
 myce status --sections usage --json
-myce status --sections efficiency --json
 myce status --sections idle --json
 ```
 
-The usage report measures allocation time across projects and machines. Use
-`GET /api/usage?since=24h` for a custom period. The efficiency section reports
-the three [MY-52](DECISIONS.md#my-52) numbers. Idle history records why compatible
-work waited during idle time.
+Usage reports allocated device-hours, machine busy percent, idle hours and
+preemptions. Use `GET /api/usage?since=24h` for a custom period. The idle
+section shows why compatible work waited during idle time.
 
 ## Live portability advice
 
