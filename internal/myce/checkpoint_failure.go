@@ -85,7 +85,7 @@ func (w Worker) checkpointFailure(checkpoint string, started, exited time.Time) 
 		}
 		for _, mount := range s.Mounts {
 			if mount.Root == "checkpoint" {
-				evidence = safeCheckpointStorage(&CheckpointStorageEvidence{At: s.At, Reason: string(mount.Reason), OperationAgeSeconds: mount.OperationAgeSeconds})
+				evidence = safeCheckpointStorage(&CheckpointStorageEvidence{At: s.At, Reason: mount.Reason, OperationAgeSeconds: mount.OperationAgeSeconds})
 				break
 			}
 		}
@@ -95,8 +95,12 @@ func (w Worker) checkpointFailure(checkpoint string, started, exited time.Time) 
 		if evidence != nil && evidence.Reason == "mount_probe_failed" && p.failure != nil && !p.failure.At.After(exited) {
 			evidence.Operation, evidence.Errno = p.failure.Operation, p.failure.Errno
 		}
-		if at := p.accessProgress.Load(); at != nil {
-			if age := exited.Sub(*at); age >= checkpointAvailabilityStallBudget {
+		if p.pending != nil && len(p.pending) == 0 && !p.started.IsZero() {
+			progressed := p.started
+			if at := p.progressed.Load(); at != nil {
+				progressed = *at
+			}
+			if age := exited.Sub(progressed); age >= checkpointAvailabilityStallBudget {
 				evidence = &CheckpointStorageEvidence{At: exited, Reason: "mount_probe_stalled", OperationAgeSeconds: age.Seconds()}
 			}
 		}

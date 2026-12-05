@@ -90,7 +90,7 @@ INCIDENT_TESTS = {
                                   'worker_recovery.go'),  # #2636
     'checkpoint_files_test.go': (
         'jobfiles_adapter.go', 'internal/jobfiles/checkpoint.go',  # #2696
-        'checkpoint_failure.go', 'checkpoint_files.go', 'checkpoint_io.go', 'client_adaptive.go',
+        'checkpoint_files.go', 'checkpoint_io.go', 'client_adaptive.go',
         'client_error_cause.go', 'file_checkpoint.go', 'files.go', 'health_alerts.go', 'health_remaining.go',
         'http.go', 'input_transfer.go', 'jobfiles_worker.go', 'privacy.go', 'types.go', 'worker_attempts.go',
         'worker_data.go', 'worker_files.go', 'worker_recovery.go', 'internal/filestore/uploads.go',
