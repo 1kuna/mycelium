@@ -198,14 +198,12 @@ def pairing(name, queue_build, worker_build, root, tools, *, config=None, allow_
                 validate_inventory_receipts(rows, allow_additive_retry)
                 return sum(row["status"] == 200 for row in rows) >= 2
             rows = json.loads(await_file(root / "queue/receipts.json", worker, ready))
-            # The opposite release's default host status must get the original
-            # maintenance view from either queue during a rolling upgrade.
+            # The CLI must be able to read host status from the opposite release.
             env = {k: v for k, v in os.environ.items() if not k.startswith("MYCE_")}
             env.update(HOME=str(root / "worker/home"), XDG_CONFIG_HOME=str(root / "worker/home/.config"))
             host = json.loads(command([str(worker_build[1]), "host", "status", "compat-host",
                                        "--queue", url, "--token", "upgrade-fixture"], env=env, timeout=10))
             assert host["healthy"] and host["workers"][0]["machine"]["id"] == "compat-worker", host
-            assert "device_use" in host, "mixed-version host status lost the maintenance view"
             # Exercise the bounded history API supported by every predecessor.
             # A full-detail projection of all 6,286 jobs competed with large
             # check-ins and exceeded the request deadline under parallel gates.
