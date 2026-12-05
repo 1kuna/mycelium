@@ -85,6 +85,26 @@ entries:
 	}
 }
 
+func TestGoTestAdapterDeclaresLockedTools(t *testing.T) {
+	root := filepath.Join("..", "..")
+	entry, _, _, err := ReadAdapterEntry(filepath.Join(root, ".mycelium", "adapter.yaml"), "mycelium-go-test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"go", "git", "python3", "uv"}; !slices.Equal(entry.Needs.Tools, want) {
+		t.Errorf("needs.tools = %v, want %v", entry.Needs.Tools, want)
+	}
+	lock := entry.Environment.LockFile
+	if entry.Environment.Backend != "pixi" || lock != "env/mycelium-gate/pixi.lock" || entry.Environment.Name != "" {
+		t.Fatalf("environment = %+v, want the project Pixi lock", entry.Environment)
+	}
+	for _, name := range []string{lock, filepath.Join(filepath.Dir(lock), "pixi.toml")} {
+		if _, err := os.Stat(filepath.Join(root, name)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	e := Entry{Spec: myce.Spec{Run: myce.RunSpec{Command: []string{"echo", "work"}}, Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}}, Targets: []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cuda"}}}, Checks: Checks{Result: []string{"true"}, Qualification: []string{"echo", "qualification"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}}
 	lower := func(entry Entry) (SelectedEntry, error) {
