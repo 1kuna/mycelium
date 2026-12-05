@@ -155,13 +155,15 @@ the reference through parity ([MY-19](DECISIONS.md#my-19)). *Consumers:* `extens
 becomes entry variants, through a converter. The consumer's agents run it
 once. **Recommend yes, for timing only.**
 
+<a id="stop-and-move"></a>
+
 **8. Stop and move paths.** *Paths:* owner freeze, scarce-host yield,
 shared-host yield, priority preemption, memory stop, attempt move, critical
 upgrade, sleep and cancellation each stop work with their own graces. 27
 files, 4,600 lines. *Keep:* the one move in the plan's item 7b: freeze, ask
-for a save, wait the measured save time, upload, requeue with an avoid-until
-record. Every cause calls it. *Consumers:* none. `pause --yield` stays as one
-more caller.
+for a [checkpoint save](files.md#resumable-jobs), wait the measured save time,
+upload, requeue with an avoid-until record. Every cause calls it.
+*Consumers:* none. `pause --yield` stays as one more caller.
 
 **9. Placement steering.** *Paths:* `targets` (11,195 jobs) with
 `require_target` (10,470), `needs.platform`, `allowed_machines` (2,276, 20

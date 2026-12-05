@@ -1,0 +1,337 @@
+family	condition	replicate	command	file	access
+stop	A	1	5	skills/mycelium/SKILL.md	body
+stop	A	1	6	docs/design-proposal.md	body
+stop	A	1	20	AGENTS.md	body
+stop	A	1	104	docs/status.md	body
+stop	A	2	1	skills/mycelium/SKILL.md	body
+stop	A	2	9	docs/design-proposal.md	body
+stop	A	2	9	docs/files.md	body
+stop	A	2	23	docs/development.md	body
+stop	A	3	2	internal/myce/unified_production_preemption_test.go	body
+stop	A	3	5	internal/myce/completion.go	body
+stop	A	3	8	internal/myce/queue.go	body
+stop	A	3	9	internal/myce/host_obligations.go	body
+stop	A	3	9	internal/myce/worker.go	body
+stop	A	3	9	internal/myce/checkpoint_files.go	body
+stop	A	3	9	internal/myce/events.go	body
+stop	A	3	10	internal/myce/fleet_critical.go	body
+stop	A	3	10	internal/myce/host_maintenance.go	body
+stop	A	3	10	internal/myce/fleet_upgrade.go	body
+stop	A	3	10	internal/myce/device_fault.go	body
+stop	A	3	10	internal/myce/host_disable_queue.go	body
+stop	A	3	10	internal/myce/startup_device_oom.go	body
+stop	A	3	11	docs/design-proposal.md	body
+stop	A	3	13	internal/myce/attempt_protocol.go	body
+stop	A	3	13	internal/myce/cancellation.go	body
+stop	A	3	13	internal/myce/production_admission.go	body
+stop	A	3	13	internal/myce/production_hold.go	body
+stop	A	3	15	internal/myce/queue_checkin.go	body
+stop	A	3	15	internal/myce/worker_attempts.go	body
+stop	A	3	15	internal/myce/scarce_host_yield.go	body
+stop	A	3	15	internal/myce/machine_placement.go	body
+stop	A	3	15	internal/myce/shared_host_yield.go	body
+stop	A	3	15	internal/myce/host_launch.go	body
+stop	A	3	18	internal/myce/attempt_history.go	body
+stop	A	3	18	internal/myce/queue_sleep.go	body
+stop	A	3	18	internal/myce/availability.go	body
+stop	A	3	18	internal/myce/job_pause.go	body
+stop	A	3	18	internal/myce/memory_pools.go	body
+stop	A	3	18	internal/myce/memory_expected.go	body
+stop	A	3	19	internal/myce/device_maintenance.go	body
+stop	A	3	19	internal/myce/reservation.go	body
+stop	A	3	20	internal/myce/types.go	body
+stop	A	3	20	internal/myce/worker_wall_time.go	body
+stop	A	3	20	internal/myce/attempt_outcome.go	body
+stop	A	3	21	internal/myce/production_retry_test.go	body
+stop	A	3	28	internal/myce/worker_recovery.go	body
+stop	A	3	28	internal/myce/native_group.go	body
+stop	A	3	31	internal/myce/worker_custodian.go	body
+stop	A	3	33	internal/myce/start_deadline.go	body
+stop	A	3	33	internal/myce/environments.go	body
+stop	A	3	33	internal/myce/fleet_adoption.go	body
+stop	A	3	42	internal/myce/queue_records.go	body
+stop	A	3	42	internal/myce/launch_capacity.go	body
+stop	A	3	45	internal/myce/checkin_fixture_test.go	body
+stop	A	3	47	internal/myce/placement_plan.go	body
+stop	A	3	47	internal/myce/worker_stop_test.go	body
+stop	A	3	49	internal/myce/worker_preparation.go	body
+stop	A	3	52	internal/myce/startup_device_oom_test.go	body
+stop	A	3	52	internal/myce/queue_test.go	body
+stop	A	3	53	internal/myce/priority_preemption_test.go	body
+stop	A	3	53	internal/myce/host_maintenance_test.go	body
+stop	A	3	53	internal/myce/job_pause_yield_test.go	body
+stop	A	3	53	internal/myce/schedule.go	body
+stop	A	3	53	internal/myce/worker_data.go	body
+stop	A	3	55	internal/myce/host_avoidance.go	body
+stop	A	3	58	docs/files.md	body
+stop	A	3	59	skills/mycelium/SKILL.md	body
+stop	A	3	60	internal/myce/owner_freeze.go	body
+stop	A	3	61	docs/files.md	body (required passage)
+stop	B	1	1	skills/mycelium/SKILL.md	body
+stop	B	1	9	docs/design-proposal.md	body
+stop	B	2	1	skills/mycelium/SKILL.md	body
+stop	B	2	5	docs/design-proposal.md	body
+stop	B	2	36	docs/development.md	body
+stop	B	3	3	internal/myce/unified_production_preemption_test.go	body
+stop	B	3	3	docs/START-HERE.md	body
+stop	B	3	6	internal/myce/attempt_move.go	body
+stop	B	3	6	internal/myce/memory_stop.go	body
+stop	B	3	6	internal/myce/memory_stop_worker.go	body
+stop	B	3	6	internal/myce/startup_device_oom.go	body
+stop	B	3	8	docs/single-path.md	body (required passage)
+stop	B	3	8	docs/plan-magical.md	body
+stop	B	3	8	docs/design-proposal.md	body
+stop	B	3	16	docs/development.md	body
+stop	B	3	93	skills/mycelium/SKILL.md	body
+stop	C	1	8	docs/design-proposal.md	body
+stop	C	2	3	docs/design-proposal.md	body
+stop	C	2	116	docs/status.md	body
+stop	C	3	3	docs/design-proposal.md	body
+cut	A	1	4	docs/design-queue-core.md	body
+cut	A	1	4	docs/development.md	body (required passage)
+cut	A	1	6	internal/myce/scenario_backend_test.go	body
+cut	A	1	6	cmd/myce/scenario_worker_test.go	body
+cut	A	1	8	docs/development.md	body (required passage)
+cut	A	1	10	docs/plan-magical.md	snippet (required passage)
+cut	A	1	11	docs/plan-magical.md	body (required passage)
+cut	A	2	3	AGENTS.md	body
+cut	A	2	3	docs/design-queue-core.md	body
+cut	A	2	3	docs/development.md	body
+cut	A	2	4	internal/myce/scenario_backend_test.go	body
+cut	A	2	7	internal/myce/checkin_fixture_test.go	body
+cut	A	2	7	docs/plan-magical.md	body
+cut	A	2	9	docs/development.md	body (required passage)
+cut	A	2	9	docs/plan-magical.md	body (required passage)
+cut	A	3	1	skills/mycelium/SKILL.md	body
+cut	A	3	4	AGENTS.md	body
+cut	A	3	4	docs/design-queue-core.md	body
+cut	A	3	6	internal/myce/scenario_backend_test.go	body
+cut	A	3	6	internal/scenario/suite.go	body
+cut	A	3	6	internal/scenario/client.go	body
+cut	A	3	6	docs/development.md	body (required passage)
+cut	A	3	9	internal/scenario/promises.go	body
+cut	A	3	9	internal/myce/host_testmain_test.go	body
+cut	A	3	12	internal/myce/launch_capacity_test.go	body
+cut	A	3	12	internal/myce/memory_expected_test.go	body
+cut	A	3	17	internal/myce/container_socket_linux_test.go	body
+cut	A	3	17	internal/myce/job_env_test.go	body
+cut	A	3	20	docs/plan-magical.md	body (required passage)
+cut	B	1	2	internal/myce/scenario_backend_test.go	body
+cut	B	1	2	docs/design-proposal.md	body
+cut	B	1	5	cmd/myce/scenario_worker_test.go	body
+cut	B	1	7	docs/development.md	body (required passage)
+cut	B	1	7	docs/design-queue-core.md	body
+cut	B	2	4	docs/design-queue-core.md	body
+cut	B	2	4	docs/plan-magical.md	body
+cut	B	2	6	internal/myce/scenario_backend_test.go	body
+cut	B	2	7	docs/development.md	body (required passage)
+cut	B	3	4	docs/design-queue-core.md	body
+cut	B	3	4	docs/plan-magical.md	body (required passage)
+cut	B	3	8	internal/myce/scenario_backend_test.go	body
+cut	B	3	9	internal/scenario/suite.go	body
+cut	B	3	13	internal/myce/unified_cuda_admission_test.go	body
+cut	B	3	13	internal/myce/unified_memory_test.go	body
+cut	B	3	13	internal/myce/production_pause_test.go	body
+cut	B	3	15	internal/myce/container_socket_linux_test.go	body
+cut	B	3	18	internal/myce/dev_clock_test.go	body
+cut	B	3	19	internal/myce/worker_sleep_dev_test.go	body
+cut	B	3	19	internal/myce/memory_room_test.go	body
+cut	B	3	21	internal/myce/launch_capacity_test.go	body
+cut	B	3	21	internal/myce/checkpoint_stop_dev_test.go	body
+cut	B	3	27	internal/myce/host_testmain_test.go	body
+cut	B	3	27	internal/testguard/guard.go	body
+cut	B	3	27	internal/scenario/client.go	body
+cut	B	3	27	internal/scenario/wire.go	body
+cut	B	3	28	internal/myce/queue_test.go	body
+cut	B	3	30	scripts/gate-related.py	body
+cut	B	3	31	internal/myce/file_holdings_test.go	body
+cut	B	3	33	docs/development.md	body (required passage)
+cut	C	1	5	docs/design-queue-core.md	body
+cut	C	1	11	AGENTS.md	body
+cut	C	2	5	docs/design-queue-core.md	body
+cut	C	2	53	docs/design-proposal.md	body
+cut	C	3	4	docs/design-queue-core.md	body
+cut	C	3	4	docs/START-HERE.md	body
+cut	C	3	18	docs/DECISIONS.md	body
+consumer	A	1	1	skills/mycelium/SKILL.md	body (required passage)
+consumer	A	1	3	AGENTS.md	body
+consumer	A	1	3	docs/START-HERE.md	body
+consumer	A	1	4	internal/myce/checkpoint_stop_dev_test.go	body
+consumer	A	1	4	skills/mycelium/references/control.md	body (required passage)
+consumer	A	1	4	skills/mycelium/references/results.md	body (required passage)
+consumer	A	1	6	docs/development.md	body
+consumer	A	1	6	docs/jobs.md	body (required passage)
+consumer	A	1	8	clients/python/src/mycelium/checkpoint.py	body
+consumer	A	1	9	docs/jobs.md	body (required passage)
+consumer	A	1	22	docs/design-queue-beyond-one-host.md	body
+consumer	A	1	22	docs/design-proposal.md	body
+consumer	A	1	26	README.md	body
+consumer	A	2	1	skills/mycelium/SKILL.md	body (required passage)
+consumer	A	2	4	clients/python/src/mycelium/checkpoint.py	body
+consumer	A	2	4	internal/myce/checkpoint_stop_dev_test.go	body
+consumer	A	2	5	skills/mycelium/references/control.md	body (required passage)
+consumer	A	2	5	skills/mycelium/references/results.md	body (required passage)
+consumer	A	2	5	skills/mycelium/references/waiting.md	body
+consumer	A	2	7	docs/design-queue-beyond-one-host.md	body
+consumer	A	2	7	docs/files.md	snippet (required passage)
+consumer	A	2	8	docs/development.md	body
+consumer	A	2	8	AGENTS.md	body
+consumer	A	2	9	skills/mycelium/references/quickstart.md	snippet (required passage)
+consumer	A	2	9	docs/jobs.md	snippet (required passage)
+consumer	A	2	11	scripts/gate.sh	body
+consumer	A	2	12	docs/files.md	body (required passage)
+consumer	A	2	13	scripts/gate-related.py	body
+consumer	A	2	14	docs/jobs.md	body (required passage)
+consumer	A	2	14	docs/adapter.md	body
+consumer	A	2	20	skills/mycelium/setup-project.md	body
+consumer	A	3	1	skills/mycelium/SKILL.md	body (required passage)
+consumer	A	3	3	AGENTS.md	body
+consumer	A	3	3	docs/development.md	body
+consumer	A	3	3	skills/mycelium/references/control.md	body (required passage)
+consumer	A	3	4	internal/myce/checkpoint_stop_dev_test.go	body
+consumer	A	3	5	clients/python/src/mycelium/__init__.py	body
+consumer	A	3	5	clients/python/src/mycelium/checkpoint.py	body
+consumer	A	3	6	docs/START-HERE.md	body
+consumer	A	3	6	skills/mycelium/references/results.md	body (required passage)
+consumer	A	3	6	skills/mycelium/references/waiting.md	body
+consumer	A	3	6	docs/jobs.md	body (required passage)
+consumer	A	3	7	docs/jobs.md	snippet (required passage)
+consumer	A	3	9	docs/jobs.md	body (required passage)
+consumer	B	1	1	skills/mycelium/SKILL.md	body (required passage)
+consumer	B	1	4	skills/mycelium/references/control.md	body (required passage)
+consumer	B	1	4	skills/mycelium/references/quickstart.md	body (required passage)
+consumer	B	1	4	skills/mycelium/references/results.md	body (required passage)
+consumer	B	1	5	docs/START-HERE.md	body
+consumer	B	1	7	internal/myce/checkpoint_stop_dev_test.go	body
+consumer	B	1	8	clients/python/src/mycelium/checkpoint.py	body
+consumer	B	1	8	clients/python/src/mycelium/__init__.py	body
+consumer	B	1	9	docs/development.md	body
+consumer	B	1	9	cmd/myce/dev_pause_yield_test.go	body
+consumer	B	1	10	docs/jobs.md	snippet (required passage)
+consumer	B	1	12	docs/jobs.md	body (required passage)
+consumer	B	1	12	docs/status.md	body
+consumer	B	2	1	skills/mycelium/SKILL.md	body (required passage)
+consumer	B	2	4	internal/myce/checkpoint_stop_dev_test.go	body
+consumer	B	2	4	docs/development.md	body
+consumer	B	2	7	clients/python/src/mycelium/__init__.py	body
+consumer	B	2	7	clients/python/src/mycelium/checkpoint.py	body
+consumer	B	2	9	docs/jobs.md	snippet (required passage)
+consumer	B	2	11	cmd/myce/dev_pause_yield_test.go	body
+consumer	B	2	11	cmd/myce/dev_probes_test.go	body
+consumer	B	2	12	docs/jobs.md	body (required passage)
+consumer	B	2	29	docs/status.md	body
+consumer	B	3	1	skills/mycelium/SKILL.md	body (required passage)
+consumer	B	3	3	skills/mycelium/references/control.md	body (required passage)
+consumer	B	3	3	skills/mycelium/references/quickstart.md	body (required passage)
+consumer	B	3	4	AGENTS.md	body
+consumer	B	3	4	docs/development.md	body
+consumer	B	3	4	docs/START-HERE.md	body
+consumer	B	3	5	internal/myce/checkpoint_stop_dev_test.go	body
+consumer	B	3	5	clients/python/src/mycelium/checkpoint.py	body
+consumer	B	3	6	docs/design-proposal.md	body
+consumer	B	3	6	docs/DECISIONS.md	body
+consumer	B	3	6	docs/design-queue-beyond-one-host.md	body
+consumer	B	3	7	skills/mycelium/references/quickstart.md	body (required passage)
+consumer	B	3	7	docs/jobs.md	snippet (required passage)
+consumer	B	3	7	docs/files.md	snippet (required passage)
+consumer	B	3	10	docs/jobs.md	body (required passage)
+consumer	B	3	10	docs/files.md	body (required passage)
+consumer	B	3	10	skills/mycelium/references/results.md	body (required passage)
+consumer	B	3	19	skills/mycelium/setup-project.md	body
+consumer	C	1	5	docs/files.md	body (required passage)
+consumer	C	1	5	internal/myce/checkpoint_stop_dev_test.go	body
+consumer	C	1	7	examples/quickstart.sh	body
+consumer	C	1	7	examples/quickstart-commands.sh	body
+consumer	C	1	8	docs/files.md	body (required passage)
+consumer	C	1	8	examples/resumable.py	body
+consumer	C	1	9	docs/jobs.md	snippet (required passage)
+consumer	C	1	10	clients/python/src/mycelium/checkpoint.py	body
+consumer	C	1	10	docs/START-HERE.md	body
+consumer	C	1	11	docs/status.md	body
+consumer	C	1	11	cmd/myce/dev_pause_yield_test.go	body
+consumer	C	1	14	docs/jobs.md	body (required passage)
+consumer	C	1	22	docs/design-queue-beyond-one-host.md	body
+consumer	C	1	22	docs/design-proposal.md	body
+consumer	C	1	22	docs/DECISIONS.md	body
+consumer	C	2	3	AGENTS.md	body
+consumer	C	2	3	docs/START-HERE.md	body
+consumer	C	2	3	docs/DECISIONS.md	body
+consumer	C	2	7	docs/files.md	body
+consumer	C	2	7	docs/jobs.md	snippet (required passage)
+consumer	C	2	9	docs/files.md	body (required passage)
+consumer	C	2	9	docs/jobs.md	body (required passage)
+consumer	C	3	3	AGENTS.md	body
+consumer	C	3	4	internal/myce/checkpoint_stop_dev_test.go	body
+consumer	C	3	5	examples/resumable.py	body
+consumer	C	3	5	examples/quickstart.sh	body
+consumer	C	3	6	clients/python/src/mycelium/checkpoint.py	body
+consumer	C	3	7	docs/files.md	snippet (required passage)
+consumer	C	3	8	docs/files.md	body (required passage)
+consumer	C	3	9	cmd/myce/dev_pause_yield_test.go	body
+consumer	C	3	9	cmd/myce/scenario_worker_test.go	body
+consumer	C	3	10	docs/START-HERE.md	body
+consumer	C	3	11	clients/python/src/mycelium/__init__.py	body
+consumer	C	3	12	docs/jobs.md	snippet (required passage)
+consumer	C	3	13	docs/jobs.md	body (required passage)
+consumer	C	3	20	docs/design-queue-beyond-one-host.md	body
+recovery	A	1	1	skills/mycelium/SKILL.md	body
+recovery	A	1	2	docs/operations.md	snippet (required passage)
+recovery	A	1	3	docs/operations.md	body (required passage)
+recovery	A	1	3	docs/reference/fleet-upgrades.md	body
+recovery	A	1	7	docs/development.md	body
+recovery	A	1	12	docs/status.md	body
+recovery	A	2	1	skills/mycelium/SKILL.md	body
+recovery	A	2	3	docs/operations.md	snippet (required passage)
+recovery	A	2	4	AGENTS.md	body
+recovery	A	2	5	docs/operations.md	body (required passage)
+recovery	A	2	7	docs/development.md	body
+recovery	A	2	7	docs/design-proposal.md	body
+recovery	A	2	10	docs/status.md	body
+recovery	A	3	1	skills/mycelium/SKILL.md	body
+recovery	A	3	3	docs/operations.md	snippet (required passage)
+recovery	A	3	4	docs/operations.md	body (required passage)
+recovery	A	3	4	docs/reference/fleet-upgrades.md	body
+recovery	A	3	8	docs/development.md	body
+recovery	A	3	8	docs/design-proposal.md	body
+recovery	A	3	8	docs/DECISIONS.md	body
+recovery	A	3	11	docs/status.md	body
+recovery	A	3	21	AGENTS.md	body
+recovery	B	1	1	skills/mycelium/SKILL.md	body
+recovery	B	1	3	docs/operations.md	snippet (required passage)
+recovery	B	1	4	docs/operations.md	body (required passage)
+recovery	B	1	4	docs/reference/fleet-upgrades.md	body
+recovery	B	1	5	docs/operations.md	snippet (required passage)
+recovery	B	1	6	AGENTS.md	body
+recovery	B	1	7	docs/DECISIONS.md	body
+recovery	B	1	10	docs/development.md	body
+recovery	B	1	12	docs/design-proposal.md	body
+recovery	B	1	12	docs/design-queue-beyond-one-host.md	body
+recovery	B	2	1	skills/mycelium/SKILL.md	body
+recovery	B	2	3	docs/operations.md	snippet (required passage)
+recovery	B	2	5	docs/reference/fleet-upgrades.md	body
+recovery	B	2	6	docs/operations.md	body (required passage)
+recovery	B	2	8	internal/myce/worker_recovery.go	body
+recovery	B	2	8	internal/myce/release_slot_recovery.go	body
+recovery	B	2	11	docs/operations.md	snippet (required passage)
+recovery	B	2	12	docs/development.md	body
+recovery	B	2	20	docs/status.md	body
+recovery	B	3	1	skills/mycelium/SKILL.md	body
+recovery	B	3	3	docs/operations.md	snippet (required passage)
+recovery	B	3	5	docs/operations.md	body (required passage)
+recovery	B	3	8	AGENTS.md	body
+recovery	B	3	9	docs/development.md	body
+recovery	B	3	20	docs/status.md	body
+recovery	B	3	25	docs/design-proposal.md	body
+recovery	C	1	7	docs/design-proposal.md	body
+recovery	C	1	7	docs/reference/fleet-upgrades.md	body
+recovery	C	1	7	docs/DECISIONS.md	body
+recovery	C	1	12	docs/status.md	body
+recovery	C	1	17	docs/design-queue-beyond-one-host.md	body
+recovery	C	2	8	docs/reference/fleet-upgrades.md	body
+recovery	C	2	14	docs/design-proposal.md	body
+recovery	C	2	14	docs/DECISIONS.md	body
+recovery	C	2	17	docs/status.md	body
+recovery	C	3	4	AGENTS.md	body
+recovery	C	3	11	docs/status.md	body
+recovery	C	3	11	docs/reference/fleet-upgrades.md	body
+recovery	C	3	15	docs/design-proposal.md	body

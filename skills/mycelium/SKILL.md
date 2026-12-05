@@ -18,23 +18,9 @@ runs the real queue and worker on a laptop with one fake GPU per worker.
 
 ## 1. Submit
 
-One-off command, files back:
+Follow [runnable submit and verified-fetch examples](references/quickstart.md)
+for inline commands and reusable entries.
 
-```sh
-myce run --out accepted --output result.txt -- sh -c 'uname -sm > result.txt'
-```
-
-Reusable entry, from a committed Git project:
-
-```sh
-myce init --entry report --output report.json -- python scripts/report.py
-myce run --entry report --out accepted
-```
-
-- `myce init` writes `.mycelium/adapter.yaml` and picks up a `uv.lock` or
-  `pixi.lock`. The entry sends committed `HEAD`. Ignore
-  `.mycelium/receipts/` and your output folder; other untracked files refuse
-  the run.
 - Profiles are retired: `myce run --profile` refuses. Move them to entries
   once, as [setup](setup-project.md#existing-project) says.
 - Use `myce extension init FOLDER` to scaffold a version 1 extension for the
@@ -43,8 +29,6 @@ myce run --entry report --out accepted
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.
-- Use `myce run --class CLASS -- COMMAND` to set the class for an inline
-  command.
 - Recover an unconfirmed submission by repeating the original command and
   key, including any `--supersedes` value in the receipt. To run again after
   a job fails, use `--key NEW --supersedes FAILED_JOB_ID` with the original

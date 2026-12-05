@@ -14,6 +14,34 @@ A few words you'll see in commands and output:
 - **fleet token**: the shared password every machine and client uses to talk to
   the queue. Treat it like a password.
 
+## Where to go next
+
+| Task | Reference |
+| --- | --- |
+| Agent submit, checkpoint, pause, resume and fetch | [Agent skill](../skills/mycelium/SKILL.md) |
+| Commands, job YAML, waiting, cancelling, fan-out and dependencies | [Jobs](jobs.md) |
+| One reusable instruction file per project | [Adapter](adapter.md) |
+| Software environments prepared on each machine | [Environments](environments.md) |
+| Input and output files, checkpoints | [Files](files.md) |
+| Model servers and helper processes | [Services](services.md) |
+| Priority, fairness and placement | [Scheduling](scheduling.md) |
+| Install, enroll or upgrade workers | [Operations](operations.md) |
+| Recover a worker missing runtime proof | [Worker recovery](operations.md#recover-a-worker-missing-fleet-runtime-proof) |
+| Checkpoint save, restore and retention | [Resumable jobs](files.md#resumable-jobs) |
+| What status fields mean | [Status](status.md) |
+| What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
+| Quick gate, incident tests and scenario coverage | [Development](development.md#laptop-test-gates) |
+| Stop and move running work | [Stop and move](single-path.md#stop-and-move) |
+| Cut redundant tests | [Test-cut plan](plan-magical.md#8-finish-the-test-cut) |
+| What gets fixed next, and in what order | [Plan](plan-magical.md) |
+| How the queue core rewrite is built and swapped | [Queue core design](design-queue-core.md) |
+| Qualifying a NAS to hold the shared queue database | [NAS qualification](shared-queue-nas-qualification.md) |
+
+For Python, install `./clients/python` into your project's Python 3.10+
+environment. The optional `[yaml]` extra adds YAML job files; submitting a
+plain dict doesn't need it. See the
+[package API](../clients/python/README.md).
+
 <a id="five-minute-start"></a>
 
 ## 1. Try it on one laptop
@@ -201,29 +229,3 @@ has; see [abort and wait for release](jobs.md#abort-and-wait-for-release).
 For programs that submit
 work and must survive their own restarts, see
 [keyed submission and cancellation](jobs.md#keyed-submission-and-cancellation).
-
-## Where to go next
-
-| Task | Reference |
-| --- | --- |
-| Using Mycelium from a coding agent | [Agent skill](../skills/mycelium/SKILL.md) |
-| Commands, job YAML, waiting, cancelling, fan-out and dependencies | [Jobs](jobs.md) |
-| One reusable instruction file per project | [Adapter](adapter.md) |
-| Software environments prepared on each machine | [Environments](environments.md) |
-| Input and output files, checkpoints | [Files](files.md) |
-| Model servers and helper processes | [Services](services.md) |
-| Priority, fairness and placement | [Scheduling](scheduling.md) |
-| Install, enroll or upgrade workers | [Operations](operations.md) |
-| Recover a worker missing runtime proof | [Worker recovery](operations.md#recover-a-worker-missing-fleet-runtime-proof) |
-| Checkpoint retention | [Resumable jobs](files.md#resumable-jobs) |
-| What status fields mean | [Status](status.md) |
-| What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
-| Building and testing Mycelium itself | [Development](development.md) |
-| What gets fixed next, and in what order | [Plan](plan-magical.md) |
-| How the queue core rewrite is built and swapped | [Queue core design](design-queue-core.md) |
-| Qualifying a NAS to hold the shared queue database | [NAS qualification](shared-queue-nas-qualification.md) |
-
-For Python, install `./clients/python` into your project's Python 3.10+
-environment. The optional `[yaml]` extra adds YAML job files; submitting a
-plain dict doesn't need it. See the
-[package API](../clients/python/README.md).
