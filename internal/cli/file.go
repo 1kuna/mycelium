@@ -39,7 +39,10 @@ func (a CLI) file(ctx context.Context, args []string) error {
 	if action == "get" {
 		return c.DownloadNewFile(ctx, myce.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
 	}
-	ref, err := c.UploadLocalFile(myce.WithFileStoreSubmission(ctx, myce.Spec{Project: *project}), f.Arg(0))
+	if *project != "" {
+		ctx = myce.WithFileStoreSubmission(ctx, myce.Spec{Project: *project})
+	}
+	ref, err := c.UploadLocalFile(ctx, f.Arg(0))
 	if err != nil {
 		return err
 	}

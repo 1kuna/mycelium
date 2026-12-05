@@ -984,7 +984,7 @@ func retryCall(method, path string, out any, err error) bool {
 	if errors.As(err, &stalled) || errors.As(err, &streamed) {
 		return false
 	}
-	if method == http.MethodGet || method == http.MethodHead || method == http.MethodPost && readPost[path] {
+	if idempotentRead(method, path) {
 		return RetryStatusRead(err)
 	}
 	if method != http.MethodPost || !replaySafePost[path] {
@@ -1002,8 +1002,19 @@ func requestDecodeRefused(err error) bool {
 	return errors.As(err, &rejected) && rejected.Status == http.StatusBadRequest && rejected.Code == "request_invalid"
 }
 
-// Read-only POSTs carry a query in the request body.
-var readPost = map[string]bool{"/api/resolve": true, "/api/files/preflight": true, "/api/wait": true}
+func idempotentRead(method, path string) bool {
+	if method == http.MethodGet || method == http.MethodHead {
+		return true
+	}
+	if method == http.MethodPost {
+		// Read-only POSTs carry a query in the request body.
+		switch path {
+		case "/api/resolve", "/api/portability", "/api/files/preflight", "/api/files/checkpoint/status", "/api/wait":
+			return true
+		}
+	}
+	return false
+}
 
 // Extension registration replays identically because it is keyed by digest.
 var replaySafePost = map[string]bool{"/api/extensions": true}
@@ -1139,8 +1150,8 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		hc = &http.Client{Transport: clientTransport}
 	}
 	spec, submit := in.(Spec)
-	replaySafe := method == http.MethodGet || method == http.MethodHead ||
-		method == http.MethodPost && (readPost[path] || replaySafePost[path] || (path == "/api/jobs" || path == completionSubmitPath) && submit && spec.SubmissionKey != "")
+	replaySafe := idempotentRead(method, path) ||
+		method == http.MethodPost && (replaySafePost[path] || (path == "/api/jobs" || path == completionSubmitPath) && submit && spec.SubmissionKey != "")
 	res, err := c.doQueueRequest(hc, req, replaySafe)
 	if c.devWorkerTrace != nil {
 		if err != nil {
@@ -1273,10 +1284,7 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	}
 	if out != nil {
 		if stream, ok := out.(io.Writer); ok {
-			if err := copyJSONDocument(stream, res.Body); err != nil {
-				return &streamedReplyError{err}
-			}
-			return nil
+			return copyJSONDocument(stream, res.Body)
 		}
 		// Keep a truncated reply from contaminating a retry's destination.
 		dest := reflect.ValueOf(out)
@@ -1294,18 +1302,37 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	return err
 }
 
-// A streamed reply may have reached its caller before the failure.
+// A streamed reply reached its caller, or the destination refused a write.
 type streamedReplyError struct{ error }
 
 func (e *streamedReplyError) Unwrap() error { return e.error }
 
+type streamDestination struct {
+	io.Writer
+	committed bool
+}
+
+func (w *streamDestination) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.committed = w.committed || n > 0 || err != nil
+	return n, err
+}
+
 // Forward a JSON document with bounded decoder scratch. Token validation makes
 // a truncated successful HTTP body an error even after bytes reached stdout.
-func copyJSONDocument(dst io.Writer, src io.Reader) error {
+func copyJSONDocument(dst io.Writer, src io.Reader) (err error) {
+	delivery := &streamDestination{Writer: dst}
+	defer func() {
+		if err != nil && delivery.committed {
+			err = &streamedReplyError{err}
+		}
+	}()
 	if status, ok := dst.(StatusJSONWriter); ok {
+		delivery.Writer = status.Writer
+		status.Writer = delivery
 		return status.writeJSON(src)
 	}
-	return readJSONDocument(json.NewDecoder(io.TeeReader(src, dst)), func(json.Token) error { return nil })
+	return readJSONDocument(json.NewDecoder(io.TeeReader(src, delivery)), func(json.Token) error { return nil })
 }
 
 func readJSONDocument(decoder *json.Decoder, visit func(json.Token) error) error {

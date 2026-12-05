@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -563,26 +564,27 @@ func (c Client) fileHTTP() *http.Client {
 }
 
 // fileRequest carries one file exchange with the caller's credential and
-// the attempt or submission it belongs to. Reads that the queue sheds with
-// 429 or 503 are paced and repeated; uploads reconcile their own offsets.
+// the attempt or submission it belongs to. Reads use the shared retry policy;
+// upload writes reconcile their own offsets.
 func (c Client) fileRequest(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error) {
 	done := c.publication.request(c.clock(), method, path)
 	defer done()
-	pace := ClientPace{}
-	for {
-		started := c.clock().Now()
-		response, err := c.fileRequestOnce(ctx, method, path, body, headers)
-		if c.singleAttempt || err != nil || method != http.MethodGet && method != http.MethodHead ||
-			response.StatusCode != 429 && response.StatusCode != 503 || response.Header.Get("X-Myce-Error-Code") != "" {
-			return response, err
-		}
-		failure := &HTTPError{Status: response.StatusCode, RetryAfter: retryAfter(response.Header.Get("Retry-After"), c.clock().Now())}
-		response.Body.Close()
-		pace.Observe(c.clock().Now().Sub(started), false)
-		if err := c.pause(ctx, pace.Delay(c.clock().Now(), time.Time{}, failure, c.Jitter)); err != nil {
-			return nil, err
-		}
+	if c.singleAttempt || !idempotentRead(method, path) || body != nil {
+		return c.fileRequestOnce(ctx, method, path, body, headers)
 	}
+	var response *http.Response
+	err := c.retryWithin(ctx, func(ctx context.Context, one Client) error {
+		var err error
+		response, err = one.fileRequestOnce(ctx, method, path, nil, headers)
+		if err != nil || !retryReadStatus(response.StatusCode) {
+			return err
+		}
+		failure := fileTransferError(response, "file read failed", c.clock().Now())
+		response.Body.Close()
+		response = nil
+		return failure
+	}, RetryStatusRead, nil)
+	return response, err
 }
 
 func (c Client) fileRequestOnce(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error) {
@@ -601,7 +603,7 @@ func (c Client) fileRequestOnce(ctx context.Context, method, path string, body i
 		req.Header.Set("X-Myce-Upload-Progress", (c.fileIdle() / 4).String())
 		req.Header.Set("X-Myce-Upload-Finalizing", "1")
 	}
-	response, err := c.doQueueRequest(c.fileHTTP(), req, method == http.MethodGet || method == http.MethodHead)
+	response, err := c.doQueueRequest(c.fileHTTP(), req, idempotentRead(method, path))
 	if err != nil {
 		return nil, fmt.Errorf("file transfer connection failed: %w", err)
 	}
@@ -723,7 +725,17 @@ func (c Client) downloadFile(ctx context.Context, ref FileRef, dest, endpoint st
 	defer func() { stageErr = tracedSharedError(ctx, stageErr) }()
 	done := stagingMeasure(ctx, stageDownload)
 	defer func() { done(stageErr) }()
-	return c.transfer().Download(ctx, ref, dest, endpoint)
+	if c.singleAttempt {
+		return c.transfer().Download(ctx, ref, dest, endpoint)
+	}
+	return c.retryWithin(ctx, func(ctx context.Context, one Client) error {
+		return one.transfer().Download(ctx, ref, dest, endpoint)
+	}, retryFileRead, nil)
+}
+
+func retryFileRead(err error) bool {
+	var local *fs.PathError
+	return !errors.Is(err, errFileTransferLocal) && !errors.As(err, &local) && RetryStatusRead(err)
 }
 
 func fileTransferError(res *http.Response, message string, now time.Time) error {

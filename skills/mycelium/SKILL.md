@@ -100,7 +100,9 @@ myce portability --adapter .mycelium/adapter.yaml --entry NAME
 myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 ```
 
-Close every gap each prints. A job only one machine kind can run is a gap
+Resolve and portability advice uses the installed CLI's command names, including
+when the queue is on the previous release. Close every gap each prints.
+A job only one machine kind can run is a gap
 to fix, not a setting. Pin only for architecture or data residency, with
 `advanced.pin: {host: NAME, reason: "architecture: WHY"}` (or `device`, or
 `target: os/arch/platform`, instead of `host`). A `placement_blocked`
@@ -210,6 +212,9 @@ myce result JOB_ID --out DIR
 
 It downloads accepted output and verifies each file. `myce result` and
 `myce run --out DIR` retry transient result reads within the command's deadline.
+`myce file get` also retries transient reads and verifies the downloaded bytes
+before publishing the destination. `myce file put FILE` can upload an unscoped
+blob. Pass `--project NAME` to request a claim for that project.
 Fetch within 72 hours
 (the default retention), then check the content against your task. [Results](references/results.md)
 covers failed-attempt files and large outputs.

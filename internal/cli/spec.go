@@ -75,7 +75,7 @@ func specCommand(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := myce.WriteResolve(out, report, *asJSON); err != nil {
+	if err := myce.WriteResolve(myce.AdviceWriter(out, *asJSON), report, *asJSON); err != nil {
 		return err
 	}
 	if !slices.ContainsFunc(report.Targets, func(t myce.ResolveTarget) bool { return t.Eligible }) {

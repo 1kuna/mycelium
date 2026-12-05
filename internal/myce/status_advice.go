@@ -26,6 +26,14 @@ func StatusAdvice(text string) string {
 	return retiredStatusCommands.Replace(text)
 }
 
+// AdviceWriter renders a CLI report in the requested format.
+func AdviceWriter(out io.Writer, asJSON bool) io.Writer {
+	if asJSON {
+		return StatusJSONWriter{Writer: out}
+	}
+	return StatusTextWriter{Writer: out}
+}
+
 type StatusTextWriter struct{ io.Writer }
 
 func (w StatusTextWriter) Write(p []byte) (int, error) {
@@ -111,7 +119,7 @@ func (w StatusJSONWriter) writeJSON(src io.Reader) error {
 
 func statusAdviceField(key string) bool {
 	switch key {
-	case "next", "next_step", "action", "reason", "operator_findings", "fleet_upgrade", "findings":
+	case "next", "next_step", "action", "actions", "fix", "notes", "reason", "operator_findings", "fleet_upgrade", "findings":
 		return true
 	default:
 		return false

@@ -22,7 +22,7 @@ func Main() {
 		message := err.Error()
 		if len(os.Args) > 1 {
 			switch os.Args[1] {
-			case "status", "wait", "run", "result", "host":
+			case "status", "wait", "run", "result", "host", "spec", "portability":
 				message = myce.StatusAdvice(message)
 			}
 		}

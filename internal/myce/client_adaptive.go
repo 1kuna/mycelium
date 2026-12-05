@@ -447,6 +447,12 @@ func (c Client) retryObservation(ctx context.Context, read func(context.Context,
 func (c Client) retryOperation(ctx context.Context, operation func(context.Context, Client) error, retryable func(error) bool, report func(error, time.Duration)) error {
 	ctx, cancel := c.apiContext(ctx)
 	defer cancel()
+	return c.retryWithin(ctx, operation, retryable, report)
+}
+
+// File transfers already have a progress budget. In particular, opening a
+// response must leave its body readable under the caller's context.
+func (c Client) retryWithin(ctx context.Context, operation func(context.Context, Client) error, retryable func(error) bool, report func(error, time.Duration)) error {
 	pace := ClientPace{}
 	one := c.WithoutRetries()
 	var last error
@@ -524,11 +530,15 @@ func RetryStatusRead(err error) bool {
 	}
 	var api *HTTPError
 	if errors.As(err, &api) {
-		return api.Code != "job_reply_invalid" && (api.Status >= 500 && api.Status < 600 || api.Status == 408 || api.Status == 429)
+		return api.Code != "job_reply_invalid" && retryReadStatus(api.Status)
 	}
 	var transport *url.Error
 	var stalled *QueueStalledError
 	return !errors.Is(err, http.ErrSchemeMismatch) && (errors.As(err, &transport) || errors.As(err, &stalled) || retryTransport(err))
+}
+
+func retryReadStatus(status int) bool {
+	return status >= 500 && status < 600 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests
 }
 
 func retryTransport(err error) bool {
