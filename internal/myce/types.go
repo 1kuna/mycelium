@@ -1005,8 +1005,9 @@ type RestartGraceStatus struct {
 }
 
 type Snapshot struct {
-	Idle    *IdleReport    `json:"idle,omitempty"`
-	Summary *StatusSummary `json:"summary,omitempty"`
+	Idle               *IdleReport         `json:"idle,omitempty"`
+	Summary            *StatusSummary      `json:"summary,omitempty"`
+	IdleHistoryStorage *IdleHistoryStorage `json:"idle_history_storage,omitempty"`
 
 	EvidenceRetention   *EvidenceRetention   `json:"evidence_retention,omitempty"`
 	Freshness           *SnapshotFreshness   `json:"freshness,omitempty"`

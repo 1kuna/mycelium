@@ -5,11 +5,18 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
+	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 // The original TEXT keys remain readable as legacy host evidence. Slot and
@@ -34,35 +41,162 @@ CREATE INDEX IF NOT EXISTS host_idle_end ON host_idle_intervals(end);
 // database. WAL NORMAL avoids an additional storage sync on every tick. A
 // machine crash can lose recent evidence, which the report exposes as unknown.
 func (q *Queue) openIdleHistory(path string) {
-	path, err := filepath.Abs(path)
-	if err != nil {
+	if err := q.idleHistory.openStorage(path); err != nil {
 		log.Printf("host idle evidence storage unavailable: %v", err)
-		return
 	}
+}
+
+func (h *idleHistory) openStorage(path string) (err error) {
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	path, err = resolveQueueDatabase(path)
+	if err != nil {
+		return err
+	}
+	stage := path + ".rebuild"
+	// The queue owns this path under its startup lock. A crash can leave an
+	// incomplete rebuild, but the canonical file stays intact until rename.
+	if err = os.Remove(stage); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	db, err := connectIdleDatabase(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil && db != nil {
+			_ = db.Close()
+		}
+	}()
+	var pages, free, pageBytes uint64
+	var mode int
+	err = db.QueryRow(`SELECT page_count, freelist_count, page_size, auto_vacuum
+FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size(), pragma_auto_vacuum()`).Scan(&pages, &free, &pageBytes, &mode)
+	if err != nil {
+		return err
+	}
+	incremental := mode == 2
+	switch {
+	case pages == 0:
+		_, err = db.Exec("PRAGMA auto_vacuum=INCREMENTAL")
+		incremental = true
+	case !incremental:
+		err = stageIdleRebuild(path, stage, pages-free, pageBytes)
+		var refusal *idleRebuildSpace
+		if errors.As(err, &refusal) {
+			log.Print(refusal)
+			err = nil
+		} else if err == nil {
+			defer os.Remove(stage)
+			if err = replaceIdleDatabase(db, path, stage); err != nil {
+				return err
+			}
+			db, err = connectIdleDatabase(path)
+			incremental, free = true, 0
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = db.Exec(idleSchema + "PRAGMA journal_mode=WAL;"); err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(2) // One retention writer and one concurrent WAL reader.
+	h.db, h.path, h.incremental, h.reclaim = db, path, incremental, incremental && free > 0
+	return nil
+}
+
+func replaceIdleDatabase(db *sql.DB, path, stage string) error {
+	// SQLite drains any WAL on last close. An outstanding reader can still
+	// pin the old journal, which must be gone before restoring the new file.
+	if err := db.Close(); err != nil {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(path + suffix); !os.IsNotExist(err) {
+			return fmt.Errorf("idle history journal still present or inaccessible (%s): %v", suffix, err)
+		}
+	}
+	// Rename also unlinks the old inode, keeping a complete database at path.
+	if err := os.Rename(stage, path); err != nil {
+		return err
+	}
+	return filestore.SyncDir(filepath.Dir(path))
+}
+
+func connectIdleDatabase(path string) (*sql.DB, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		log.Printf("host idle evidence storage unavailable: %v", err)
-		return
+		return nil, err
 	}
-	err = f.Close()
-	if err != nil {
-		log.Printf("host idle evidence storage unavailable: %v", err)
-		return
+	if err = f.Close(); err != nil {
+		return nil, err
 	}
 	location := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=synchronous(NORMAL)"}
 	db, err := sql.Open("sqlite", location.String())
+	if db != nil {
+		db.SetMaxOpenConns(1) // Keep the startup PRAGMAs on the same connection.
+	}
+	return db, err
+}
+
+type idleRebuildSpace struct{ needed, free, floor uint64 }
+
+func (e *idleRebuildSpace) Error() string {
+	return fmt.Sprintf("kind=idle_history_rebuild_space needed_bytes=%d free_bytes=%d floor_bytes=%d", e.needed, e.free, e.floor)
+}
+
+func stageIdleRebuild(path, stage string, livePages, pageBytes uint64) (err error) {
+	disk, err := workerDiskProbe(filepath.Dir(path)) // Same volume probe as the file store.
+	if err != nil {
+		return err
+	}
+	floor := jobfiles.DiskFloor(disk.TotalBytes)
+	available := disk.FreeBytes - min(disk.FreeBytes, floor)
+	// Estimate the copy from live B-tree pages, plus SQLite's five-byte
+	// pointer-map entries. The hard page limit also covers different packing
+	// in the new B-trees, without borrowing from the volume floor.
+	entriesPerPage := pageBytes / 5
+	needed := (livePages + (livePages+entriesPerPage-1)/entriesPerPage) * pageBytes
+	if available < needed {
+		return &idleRebuildSpace{needed, disk.FreeBytes, floor}
+	}
+	f, err := os.OpenFile(stage, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, f.Close())
+		if err != nil {
+			_ = os.Remove(stage)
+		}
+	}()
+	dst, err := connectIdleDatabase(stage)
+	if err != nil {
+		return err
+	}
+	// The unpublished copy can be discarded after any interruption. Disabling
+	// its journal keeps the copy's peak disk use within max_page_count.
+	pageLimit := available / pageBytes
+	_, err = dst.Exec(fmt.Sprintf("PRAGMA page_size=%d; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=OFF; PRAGMA max_page_count=%d;"+idleSchema, pageBytes, pageLimit))
 	if err == nil {
-		db.SetMaxOpenConns(2) // One retention writer and one concurrent WAL reader.
-		_, err = db.Exec("PRAGMA journal_mode=WAL;" + idleSchema)
+		source := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
+		_, err = dst.Exec("ATTACH DATABASE ? AS legacy", source.String())
+	}
+	if err == nil {
+		_, err = dst.Exec("INSERT INTO host_idle_intervals SELECT * FROM legacy.host_idle_intervals")
+	}
+	err = errors.Join(err, dst.Close())
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_FULL {
+		return &idleRebuildSpace{(pageLimit + 1) * pageBytes, disk.FreeBytes, floor}
 	}
 	if err != nil {
-		if db != nil {
-			_ = db.Close()
-		}
-		log.Printf("host idle evidence storage unavailable: %v", err)
-		return
+		return err
 	}
-	q.idleHistory.db = db
+	return f.Sync()
 }
 
 type idleStored struct {
@@ -134,7 +268,7 @@ func (h *idleHistory) flush(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return h.reclaimPages(ctx)
 }
 
 func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint64) error {
@@ -200,7 +334,8 @@ ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`, data)
 		}
 	}
 
-	if retained > allow {
+	prune := retained > allow
+	if prune {
 		rows, err := tx.QueryContext(ctx, "SELECT end,bytes FROM host_idle_intervals ORDER BY end")
 		if err != nil {
 			return err
@@ -232,7 +367,68 @@ ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`, data)
 		return err
 	}
 	h.retained = retained
+	h.reclaim = h.reclaim || prune && h.incremental
 	return nil
+}
+
+func (h *idleHistory) reclaimPages(ctx context.Context) error {
+	if !h.reclaim {
+		return nil
+	}
+	// Release at most 256 pages (1 MiB at the default page size) in one
+	// transaction. SQLite does one unit of work per returned row, so drain
+	// the result before trying to truncate the WAL.
+	const batch = 256
+	rows, err := h.db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", batch))
+	if err != nil {
+		return err
+	}
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	var busy, frames, checkpointed int
+	err = h.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed)
+	if err == nil {
+		h.reclaim = count == batch || busy != 0
+	}
+	return err
+}
+
+type IdleHistoryStorage struct {
+	PhysicalBytes uint64 `json:"physical_bytes"`
+	FreePages     uint64 `json:"free_pages"`
+	FreePageBytes uint64 `json:"free_page_bytes"`
+	WALBytes      uint64 `json:"wal_bytes"`
+}
+
+func (q *Queue) readStorageStatus(ctx context.Context, out *Snapshot, files fileStoreObservation) {
+	out.FileStore = files.status(ctx)
+	h := &q.idleHistory
+	if h.db == nil {
+		return
+	}
+	var storage IdleHistoryStorage
+	var pageBytes uint64
+	if h.db.QueryRowContext(ctx, `SELECT freelist_count, page_size
+FROM pragma_freelist_count(), pragma_page_size()`).Scan(&storage.FreePages, &pageBytes) != nil {
+		return
+	}
+	storage.FreePageBytes = storage.FreePages * pageBytes
+	file, err := os.Stat(h.path)
+	if err != nil {
+		return
+	}
+	storage.PhysicalBytes = uint64(file.Size())
+	if wal, err := os.Stat(h.path + "-wal"); err == nil {
+		storage.WALBytes = uint64(wal.Size())
+	} else if !os.IsNotExist(err) {
+		return
+	}
+	out.IdleHistoryStorage = &storage
 }
 
 func (q *Queue) readIdleStatus(ctx context.Context, options *statusOptions, now time.Time) (*IdleReport, error) {
