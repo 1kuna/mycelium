@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 const persistedSchema = 3
@@ -27,7 +28,7 @@ func CheckStateRoots(roots ...string) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return withStateDirectoryOwner(root, err)
 		}
 		_, err = f.Readdirnames(1)
 		f.Close()
@@ -35,7 +36,7 @@ func CheckStateRoots(roots ...string) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return withStateDirectoryOwner(root, err)
 		}
 		marker := filepath.Join(root, FormatMarker)
 		st, err := os.Lstat(marker)
@@ -43,20 +44,29 @@ func CheckStateRoots(roots ...string) error {
 			return fmt.Errorf("%w: stop the old services, archive %s, then do a fresh install (preserve config and secret references)", ErrLegacyState, root)
 		}
 		if err != nil {
-			return err
+			return withStateDirectoryOwner(root, err)
 		}
 		if !st.Mode().IsRegular() || st.Size() != int64(len(stateFormat)) {
 			return fmt.Errorf("%w: stop the old services, archive %s, then do a fresh install (preserve config and secret references)", ErrLegacyState, root)
 		}
 		data, err := os.ReadFile(marker)
 		if err != nil {
-			return err
+			return withStateDirectoryOwner(root, err)
 		}
 		if string(data) != stateFormat {
 			return fmt.Errorf("%w: stop the old services, archive %s, then do a fresh install (preserve config and secret references)", ErrLegacyState, root)
 		}
 	}
 	return nil
+}
+
+func withStateDirectoryOwner(path string, err error) error {
+	if errors.Is(err, os.ErrPermission) {
+		if info, statErr := os.Stat(path); statErr == nil {
+			return fmt.Errorf("state directory %s (owner uid %d): %w", path, info.Sys().(*syscall.Stat_t).Uid, err)
+		}
+	}
+	return err
 }
 
 // PrepareStateRoots writes and fsyncs the format marker before any other state
@@ -74,7 +84,7 @@ func markStateRoots(roots ...string) error {
 			continue
 		}
 		if err := os.MkdirAll(root, 0700); err != nil {
-			return err
+			return withStateDirectoryOwner(root, err)
 		}
 		marker := filepath.Join(root, FormatMarker)
 		f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -85,7 +95,7 @@ func markStateRoots(roots ...string) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return withStateDirectoryOwner(root, err)
 		}
 		_, err = f.WriteString(stateFormat)
 		if err == nil {

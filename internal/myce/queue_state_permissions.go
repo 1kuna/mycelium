@@ -82,7 +82,7 @@ func resolveQueueDatabase(path string) (string, error) {
 			return path, nil
 		}
 		if err != nil {
-			return "", err
+			return "", withStateDirectoryOwner(parent, err)
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			return path, nil
