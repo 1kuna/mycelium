@@ -126,7 +126,7 @@ func (q *Queue) hostAdmissions() []HostAdmissions {
 		}
 		basis := cmp.Or(e.Basis, "unknown")
 		h.Recent[basis]++
-		if j.State == "running" || j.State == "stopping" {
+		if batchReservesCapacity(j) {
 			if h.Current == nil {
 				h.Current = map[string]int{}
 			}

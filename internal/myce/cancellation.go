@@ -149,7 +149,7 @@ func (q *Queue) cancelJob(j *Job) {
 	// been recorded before the user request, so the worker must discard the
 	// result instead of publishing a checkpoint for another attempt.
 	recordCause(j, causeCancel)
-	if j.State == "queued" || j.State == "paused" || j.State == "waiting" {
+	if j.State == "queued" || j.State == "paused" || j.State == "waiting" || !terminal(j.State) && j.ReleaseConfirmed {
 		q.finishCancellation(j)
 	} else if !terminal(j.State) {
 		q.moveAttempt(j, moveOrder{cause: causeCancel, why: "cancel requested"})
