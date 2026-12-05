@@ -543,6 +543,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	}
 	q.traceStartup("load_usage_reader")
 	if !q.simulation {
+		q.initShutdown()
 		q.openIdleHistory(path + ".idle")
 	}
 	if checkpointPath != "" {

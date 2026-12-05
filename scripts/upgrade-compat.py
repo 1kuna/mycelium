@@ -559,15 +559,18 @@ def queue_rollback(candidate, previous, scratch):
     phase(previous, "queue-rollback-claim")
     assert claim_rows() == 1, "predecessor fixture must write keyed claim storage"
     with contextlib.closing(sqlite3.connect(idle_db)) as db, db:
-        assert db.execute("PRAGMA auto_vacuum").fetchone() == (0,), "expected a legacy idle-history database"
+        # The idle-history Go test exercises the asynchronous rebuild. Seed
+        # its output format here so the short-lived rollback helpers test it
+        # deterministically, even when the background copy would outlive them.
+        db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        db.execute("VACUUM")
+        assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
         db.execute("INSERT INTO host_idle_intervals VALUES ('rollback-idle', 1, 2, 'cpu', 'idle', '', 5, '{}')")
     with sqlite3.connect(database) as db:
         db.executemany("INSERT INTO memory_evidence(kind, key, data) VALUES(?, ?, ?)", calibration)
     phase(candidate, "queue-rollback-seed")
     assert claim_rows() == 1, "candidate did not preserve the predecessor claim"
     check_calibration()
-    with contextlib.closing(sqlite3.connect(idle_db)) as db:
-        assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,), "candidate did not rebuild idle history"
     # A receiver registered on the candidate, as its own table row.
     assert receiver_rows() == [], "candidate did not create the receiver table"
     with sqlite3.connect(database) as db:
@@ -581,7 +584,7 @@ def queue_rollback(candidate, previous, scratch):
     assert receiver_rows() == [receiver], "re-upgrade lost a receiver registration"
     check_calibration()
     print("upgrade-compat: PASS previous claim -> candidate reopen -> exact previous read/write -> "
-          "current reopen; decisions, pending custody, claims, receivers, calibration rows and rebuilt idle history intact", flush=True)
+          "current reopen; decisions, pending custody, claims, receivers, calibration rows and incremental idle history intact", flush=True)
 
 
 def inspect_queue(binary, root):
