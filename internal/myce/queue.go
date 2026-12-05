@@ -909,7 +909,10 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if requiresStore && (!ready || !q.sharedFilesReady()) {
 			return sharedFileStoreUnready()
 		}
-		if q.files != store || q.environmentRevision != environmentRevision {
+		// A payload-free command can cross asynchronous file-store activation.
+		// Preserve the fence for submissions that used the prepared store.
+		if q.environmentRevision != environmentRevision ||
+			q.files != store && (requiresStore || s.extensionJob() || s.ephemeral()) {
 			return ErrStale
 		}
 		if err := q.defaultMemory(&s); err != nil {
