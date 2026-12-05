@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -57,6 +58,85 @@ func declaredUploadHeaders(data []byte, purpose string) (string, map[string]stri
 	return hash, map[string]string{
 		"Upload-Length":   strconv.Itoa(len(data)),
 		"Upload-Metadata": "sha256 " + b64([]byte(hash)) + ",purpose " + b64([]byte(purpose)),
+	}
+}
+
+type uploadBodyGate struct {
+	io.Reader
+	beforeRead func()
+}
+
+func (b uploadBodyGate) Read(p []byte) (int, error) {
+	b.beforeRead()
+	return b.Reader.Read(p)
+}
+
+func TestReleasedCheckpointPatchCompletesAfterStopGrace(t *testing.T) {
+	q, clock := fixture(t)
+	if err := q.ConfigureFileStore(t.TempDir(), 1<<30, true); err != nil {
+		t.Fatal(err)
+	}
+	m := machine("writer", "fake")
+	m.Capabilities = append(m.Capabilities, localFilesProtocol, saveAndExitCapability)
+	s := spec("experiment")
+	s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+	run := startedProduction(t, q, m, s)
+	if err := q.update(func() error {
+		if !q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: maintenanceStopCause, why: "fixture stop"}) {
+			return errors.New("could not stop the checkpoint writer")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	release := result(run, false)
+	release.ReleaseOnly, release.PublicationPending, release.Interrupted = true, true, true
+	if err := q.Complete(release); err != nil {
+		t.Fatal(err)
+	}
+	handler := API{Queue: q, Token: "test"}.Handler()
+	request := func(method, path string, body io.Reader, size int64, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequestWithContext(withFileStoreAttempt(t.Context(), *run), method, path, body)
+		r.ContentLength = size
+		r.Header.Set("Authorization", "Bearer test")
+		r.Header.Set("Tus-Resumable", "1.0.0")
+		fileStoreSubmissionHeaders(r.Context(), r)
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		reply := httptest.NewRecorder()
+		handler.ServeHTTP(reply, r)
+		return reply
+	}
+	data := []byte("final checkpoint bytes")
+	hash, headers := declaredUploadHeaders(data, "checkpoint")
+	if reply := request(http.MethodPost, filestore.UploadPath, nil, 0, headers); reply.Code != http.StatusCreated {
+		t.Fatalf("start upload: HTTP %d %s", reply.Code, reply.Body)
+	}
+	var read bool
+	body := uploadBodyGate{Reader: bytes.NewReader(data), beforeRead: func() {
+		if read {
+			return
+		}
+		read = true
+		// The handler has already authorized the PATCH. Keep check-ins
+		// healthy while the sender stalls past the former publication cutoff.
+		for elapsed := time.Second; elapsed <= StopGrace+time.Second; elapsed += time.Second {
+			clock.Advance(time.Second)
+			machineCheck(t, q, m)
+		}
+	}}
+	reply := request(http.MethodPatch, filestore.UploadPath+hash, body, int64(len(data)), map[string]string{
+		"Content-Type": "application/offset+octet-stream", "Upload-Offset": "0",
+	})
+	if !read || reply.Code != http.StatusNoContent || reply.Header().Get("Upload-Offset") != strconv.Itoa(len(data)) {
+		t.Fatalf("authorized PATCH finished with HTTP %d offset=%q, body read=%t", reply.Code, reply.Header().Get("Upload-Offset"), read)
+	}
+	if pending := job(t, q, run.ID); pending.State != "stopping" || pending.Attempt != run.Attempt || !pending.ReleaseConfirmed {
+		t.Fatalf("PATCH outlived its file custody: state=%s attempt=%d released=%t", pending.State, pending.Attempt, pending.ReleaseConfirmed)
+	}
+	if err := q.files.verify(t.Context(), filestore.RefOf(data)); err != nil {
+		t.Fatal(err)
 	}
 }
 
