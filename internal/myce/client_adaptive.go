@@ -113,11 +113,6 @@ func (b *retryBackoff) next(failure error, cost time.Duration, jitter func() flo
 	return delay + min(max(0, extra), time.Duration(math.MaxInt64)-delay)
 }
 
-// Seconds is the existing batch-v1 protocol's whole-second, at-most-20s hold.
-// No extra poll sleep is needed when the transport already waited this long.
-func (p *ClientPace) Seconds(now time.Time, event time.Time) int {
-	return min(20, int(p.Delay(now, event, nil, nil)/time.Second))
-}
 func retryAfter(value string, now time.Time) time.Duration {
 	if seconds, err := strconv.ParseUint(value, 10, 63); err == nil {
 		if seconds > uint64(math.MaxInt64/int64(time.Second)) {
@@ -561,23 +556,4 @@ func retryTransport(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, errFileTransferStalled) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.ETIMEDOUT) || errors.As(err, &network) && (network.Timeout() || network.Temporary())
-}
-
-// ClientJobEvent is advisory. It carries metadata across scalar wait replies.
-// A duration is meaningful only after execution starts; an overrun is unknown.
-func ClientJobEvent(j *Job, now time.Time) time.Time {
-	if j == nil {
-		return time.Time{}
-	}
-	event := j.Spec.StartBy
-	if j.StartedAt != nil && j.Spec.ExpectedMinutes > 0 {
-		end := j.StartedAt.Add(time.Duration(j.Spec.ExpectedMinutes * float64(time.Minute)))
-		if end.After(now) {
-			return end
-		}
-	}
-	if event != nil && event.After(now) {
-		return *event
-	}
-	return time.Time{}
 }

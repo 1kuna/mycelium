@@ -11,6 +11,7 @@ import re
 import copy
 import datetime as dt
 import json
+import math
 import os
 import ssl
 import shutil
@@ -406,11 +407,8 @@ class Client:
         return policy in {"read", "keyed", "upload", "wait"}
 
     def _pause(self, pace: Pace, *, end: float | None = None,
-               event: float | None = None, error: Exception | None = None,
-               held: bool = False) -> None:
-        delay = pace.next(self._clock.monotonic(), event, error)
-        if held and error is None:
-            delay = 0
+               error: Exception | None = None) -> None:
+        delay = pace.next(self._clock.monotonic(), error=error)
         # An explicit polling floor applies only to observations. Fresh pressure
         # must follow the current Retry-After rather than an older local floor.
         if error is None:
@@ -518,7 +516,7 @@ class Client:
 
     def _call(self, method: str, path: str, body: Any = None,
               *, timeout: float | None = None, raw: bool = False, retry: bool = True,
-              headers: Mapping[str, str] | None = None) -> Any:
+              headers: Mapping[str, str] | None = None, deadline: float | None = None) -> Any:
         data = None if body is None else json.dumps(body, default=_json_default, allow_nan=False).encode()
         request = Request(self.url + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json",
@@ -532,10 +530,11 @@ class Client:
                 with self._open_request(request, timeout=remaining, replay_safe=replay_safe) as response:
                     reply = _read_reply(response)
                     return reply if raw else json.loads(reply)
-            return self._watched(method, path, run)
+            return self._watched(method, path, run, deadline=deadline)
         return self._request(attempt, policy="read" if retry and method in {"GET", "HEAD"} else "none", end=end)
 
-    def _watched(self, method: str, path: str, run: Callable[[], Any]) -> Any:
+    def _watched(self, method: str, path: str, run: Callable[[], Any],
+                 *, deadline: float | None = None) -> Any:
         """Bound one call by queue progress instead of a fixed timeout.
 
         A call still waiting after one transport recovery period reads
@@ -546,7 +545,7 @@ class Client:
         long. A queue without progress evidence leaves the call to the caller's
         timeout. Held batch waits read the wait index and are not watched.
         """
-        if path.split("?", 1)[0] in {"/api/ping", "/api/wait"}:
+        if deadline is None and path.split("?", 1)[0] in {"/api/ping", "/api/wait"}:
             return run()
         outcome: dict[str, Any] = {}
         done = threading.Event()
@@ -560,7 +559,13 @@ class Client:
                 done.set()
 
         threading.Thread(target=worker, name="mycelium-call", daemon=True).start()
-        if self._watch_progress(method, path, done):
+        if deadline is not None:
+            # Socket timeouts bound individual I/O calls. The owner deadline
+            # also bounds a reply that keeps arriving in small pieces.
+            remaining = max(0, deadline - self._clock.monotonic())
+            if not self._await(done, remaining) or self._clock.monotonic() >= deadline:
+                raise TimeoutError("queue request timed out")
+        elif self._watch_progress(method, path, done):
             done.wait()
         if "error" in outcome:
             raise outcome["error"]
@@ -1071,11 +1076,12 @@ class Client:
             if not before:
                 return result
 
-    def _read_job(self, job_id: str, *, timeout: float | None = None, wait: bool = False, retry: bool = True) -> dict[str, Any]:
+    def _read_job(self, job_id: str, *, timeout: float | None = None, wait: bool = False,
+                  retry: bool = True, deadline: float | None = None) -> dict[str, Any]:
         # A 2xx body cut short in transport is retryable; a complete body that
         # is not a UTF-8 JSON Job is the typed job_reply_invalid.
         query = "?view=wait" if wait else ""
-        body = self._call("GET", f"/api/jobs/{quote(job_id, safe='')}{query}", timeout=timeout, raw=True, retry=retry and not wait)
+        body = self._call("GET", f"/api/jobs/{quote(job_id, safe='')}{query}", timeout=timeout, raw=True, retry=retry and not wait, deadline=deadline)
         try:
             reply = json.loads(body.decode("utf-8"))
         except ValueError:
@@ -1161,10 +1167,10 @@ class Client:
             "project": project, "submission_key": submission_key,
         })
 
-    def _wait_batch(self, job_ids, after, seconds, timeout):
+    def _wait_batch(self, job_ids, after, seconds, timeout, *, deadline=None):
         try:
             reply = self._call("POST", "/api/wait", {"ids": job_ids, "after": after,
-                               "seconds": seconds}, timeout=timeout, retry=False, raw=True)
+                               "seconds": seconds}, timeout=timeout, retry=False, raw=True, deadline=deadline)
         except APIError as error:
             if error.status == 404 and not error.code or error.status == 405:
                 raise APIError(error.status, json.dumps({
@@ -1204,12 +1210,11 @@ class Client:
         pending = dict.fromkeys(ids)
         if len(pending) > 256:
             raise ValueError("wait accepts at most 256 distinct job IDs")
-        jobs, metadata, results = {}, {}, {}
-        owner_end = None if timeout is None else self._clock.monotonic() + timeout
+        jobs, results = {}, {}
+        owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
         end = owner_end
-        after = {}
-        pace = Pace(self.poll_interval or 0, self._jitter)
-        event = None
+        retry_pace = Pace(jitter=self._jitter)
+
         def timed_out():
             job_id = next(iter(pending))
             job = jobs.get(job_id)
@@ -1218,108 +1223,74 @@ class Client:
             fallback = "waiting for a hypha to take this job" if job["state"] == "queued" else "still in progress"
             reason = job.get("reason") or fallback
             return TimeoutError(f"timed out waiting for job {job['id']}; job is still {job['state']}: {reason}")
-        def request_budget():
-            remaining = None if end is None else end - self._clock.monotonic()
-            if remaining is not None and remaining <= 0:
-                raise timed_out()
-            return remaining if self.timeout is None else (self.timeout if remaining is None else min(self.timeout, remaining))
 
-        def observe(original, observed):
-            nonlocal changed, ids, end, event
-            job_id = observed["id"]
-            job = jobs.get(job_id)
-            changed = changed or job is None or any(observed.get(k) != job.get(k) for k in ("state", "reason", "revision"))
-            jobs[job_id] = observed
-            metadata.setdefault(job_id, dict(observed))
-            saved = metadata[job_id]
-            saved["state"] = observed["state"]
-            if "spec" in observed:
-                saved["spec"] = observed["spec"]
-            if observed.get("started_at"):
-                saved["started_at"] = observed["started_at"]
-            if observed["state"] == "running" and not saved.get("started_at"):
-                saved["started_at"] = dt.datetime.fromtimestamp(self._clock.time(), dt.timezone.utc).isoformat()
-            if observed["state"] in TERMINAL or original != job_id:
-                del pending[original]
-            if observed["state"] in TERMINAL:
-                results[job_id] = observed
-            else:
-                pending[job_id] = None
-            # Preserve aliases for the input-order result below.
-            if original != job_id:
-                ids = [job_id if key == original else key for key in ids]
-            refresh_times()
-
-        def refresh_times():
-            nonlocal end, event
-            event = None
+        def refresh_deadline():
+            nonlocal end
             end = owner_end
             for job_id in pending:
-                saved = metadata.get(job_id, {})
-                if saved.get("state") in TERMINAL:
-                    continue
-                spec = saved.get("spec") or {}
-                if spec.get("deadline"):
-                    until = dt.datetime.fromisoformat(spec["deadline"].replace("Z", "+00:00")).timestamp() - self._clock.time()
-                    deadline = self._clock.monotonic() + until
-                    end = deadline if end is None else min(end, deadline)
-                if saved.get("started_at") and spec.get("expected_minutes"):
-                    expected = dt.datetime.fromisoformat(saved["started_at"].replace("Z", "+00:00")).timestamp() + spec["expected_minutes"] * 60
-                    next_event = self._clock.monotonic() + expected - self._clock.time()
-                    if next_event > self._clock.monotonic():
-                        event = next_event if event is None else min(event, next_event)
+                job = jobs.get(job_id, {})
+                deadline = (job.get("spec") or {}).get("deadline")
+                if deadline and job["state"] not in TERMINAL:
+                    until = dt.datetime.fromisoformat(deadline.replace("Z", "+00:00")).timestamp() - self._clock.time()
+                    job_end = self._clock.monotonic() + until
+                    end = job_end if end is None else min(end, job_end)
+
+        def remaining_budget():
+            remaining = math.inf if end is None else end - self._clock.monotonic()
+            if remaining <= 0:
+                raise timed_out()
+            return remaining
 
         while pending:
+            seconds = math.ceil(min(20, remaining_budget()))
             started = self._clock.monotonic()
-            remaining = None if end is None else end - started
-            if remaining is not None and remaining <= 0:
-                raise timed_out()
-            budget = self.timeout
-            if remaining is not None:
-                budget = remaining if budget is None else min(budget, remaining)
             failure = None
-            held = False
-            changed = False
             try:
-                seconds = min(20, int(pace.next(started, event)))
-                if budget is not None:
-                    seconds = min(seconds, int(budget / 2))
-                observations = self._wait_batch(list(pending), after, seconds, budget)
-                held = seconds > 0
-                # Apply all available scalar metadata before any optional/full GET.
-                # A slow payload read cannot delay learning a peer's deadline.
-                for original, row in zip(list(pending), observations):
-                    saved = metadata.setdefault(original, {})
-                    saved["state"] = row["state"]
-                    if "spec" in row:
-                        saved["spec"] = row["spec"]
-                    if row.get("started_at"):
-                        saved["started_at"] = row["started_at"]
-                refresh_times()
-                for original, row in zip(list(pending), observations):
-                    after[row["id"]] = row["revision"]
+                batch = list(pending)
+                after = {key: jobs[key]["revision"] for key in batch if key in jobs}
+                # Allow a transport recovery period for transit beyond the hold.
+                transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
+                observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                for original, row in zip(batch, observations):
+                    if "spec" not in row and "spec" in jobs.get(original, {}):
+                        row["spec"] = jobs[original]["spec"]
+                    jobs[original] = row
+                refresh_deadline()
+                for original, row in zip(batch, observations):
+                    observed = row
                     if row["state"] in TERMINAL:
                         try:
-                            row = self._read_job(row["id"], timeout=request_budget(), wait=True)
+                            budget = min(self.timeout or math.inf, remaining_budget())
+                            observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
+                                                      wait=True, deadline=end)
                         except REQUEST_ERRORS as error:
                             if not self._retryable(error, "wait"):
                                 raise
                             failure = error
                             continue
-                    observe(original, row)
+                    job_id = observed["id"]
+                    terminal = observed["state"] in TERMINAL
+                    if terminal or original != job_id:
+                        del pending[original]
+                    if terminal:
+                        results[job_id] = observed
+                    else:
+                        pending[job_id] = None
+                        jobs[job_id] = {**row, **observed, "revision": row["revision"]}
+                    if original != job_id:
+                        ids = [job_id if key == original else key for key in ids]
+                    if observed is not row:
+                        refresh_deadline()
             except REQUEST_ERRORS as error:
                 if not self._retryable(error, "wait"):
                     raise
                 failure = error
-            if not pending:
-                return [results[job_id] for job_id in ids]
-            if failure is None:
-                pace.observe(self._clock.monotonic() - started, changed)
             if failure is not None:
-                pace.observe(self._clock.monotonic() - started)
-            self._pause(pace, end=end, event=event, error=failure, held=held)
+                remaining_budget()
+                retry_pace.observe(self._clock.monotonic() - started)
+                self._pause(retry_pace, end=end, error=failure)
 
-        return []
+        return [results[job_id] for job_id in ids]
 
     def logs(self, job_id: str, *, follow: bool = False,
              after: int = 0) -> Iterator[dict[str, Any]]:
