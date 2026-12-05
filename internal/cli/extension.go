@@ -26,12 +26,7 @@ func extensionCommand(args []string) error {
 	root := f.String("root", myce.DefaultExtensionRoot(), "local extension library and download cache (default: installed worker root, then user cache)")
 	environmentRoot := f.String("environment-cache", "", "existing local environment cache for variant checks (default: installed worker cache)")
 	environmentLimit := f.Int64("environment-cache-bytes", 0, "environment cache bytes (omitted: auto-size from cache disk)")
-	queue := f.String("queue", env("MYCE_QUEUE", ""), "queue address")
-	token := f.String("token", env("MYCE_TOKEN", ""), "queue token (prefer MYCE_TOKEN)")
-	// DefValue is only help text; keep the actual environment default private.
-	f.Lookup("token").DefValue = ""
-	config := f.String("config", "", "installed config (default: installed worker, then queue)")
-	joining := f.String("joining-file", env("MYCE_JOINING_FILE", ""), "privately supplied invitation (discovery plus saved address)")
+	auth := bindAuthority(f)
 	reserve := f.Bool("reserve", false, "reserve the target device (CPU check: host) until each check is terminal and physically released")
 	reserveOwner := f.String("owner", "", "reservation owner attribution (default: OS username)")
 	reserveReason := f.String("reason", "extension qualification", "reservation reason")
@@ -47,9 +42,7 @@ func extensionCommand(args []string) error {
 		return err
 	}
 	runtimeCheck := args[0] == "check" && !*static
-	explicitRoot := false
-	f.Visit(func(option *flag.Flag) { explicitRoot = explicitRoot || option.Name == "root" })
-	session, err := myce.OpenLocalExtensionSession(*config, *root, *host, explicitRoot, runtimeCheck)
+	session, err := myce.OpenLocalExtensionSession(auth.Config, *root, *host, flagSet(f, "root"), runtimeCheck)
 	if err != nil {
 		return err
 	}
@@ -70,7 +63,7 @@ func extensionCommand(args []string) error {
 	var client myce.Client
 	if args[0] == "add" && !*local || runtimeCheck {
 		var err error
-		client, err = runClient(*config, *joining, *queue, *token)
+		client, err = auth.client()
 		if err != nil {
 			return err
 		}

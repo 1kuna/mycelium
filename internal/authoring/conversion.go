@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -18,13 +17,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type ConversionSource struct {
-	Kind, Path string
-}
-
 type ConversionOptions struct {
 	Root, Project, Default, Output string
-	Sources                        []ConversionSource
+	Extensions                     []string
 	Targets                        []myce.ExecutionTarget
 }
 
@@ -40,14 +35,14 @@ func (e *ConversionRefused) Error() string {
 	return fmt.Sprintf("adapter conversion refused (%d errors); no files written", len(e.Problems))
 }
 
-// ConvertAdapter plans a conversion of explicitly named authoring inputs.
+// ConvertAdapter plans a conversion of explicitly named extension folders.
 func ConvertAdapter(ctx context.Context, options ConversionOptions) (Conversion, error) {
 	root, output := filepath.Clean(options.Root), options.Output
 	project, def := options.Project, options.Default
-	sources, targets := slices.Clone(options.Sources), slices.Clone(options.Targets)
+	sources, targets := slices.Clone(options.Extensions), slices.Clone(options.Targets)
 	// Sort both sources and supplied legacy alternatives so flag order cannot
 	// change the reviewed output or which errors are reported first.
-	slices.SortFunc(sources, func(a, b ConversionSource) int { return strings.Compare(a.Kind+":"+a.Path, b.Kind+":"+b.Path) })
+	slices.Sort(sources)
 	slices.SortFunc(targets, func(a, b myce.ExecutionTarget) int {
 		return strings.Compare(a.OS+"/"+a.Arch+"/"+a.Platform, b.OS+"/"+b.Arch+"/"+b.Platform)
 	})
@@ -64,41 +59,18 @@ func ConvertAdapter(ctx context.Context, options ConversionOptions) (Conversion,
 		if err := ctx.Err(); err != nil {
 			return Conversion{}, err
 		}
-		var name, sourceProject string
-		var entry map[string]any
-		var sourceErrors []error
-		var notes []string
-		if source.Kind == "profile" {
-			name, sourceProject, entry, notes, sourceErrors = convertAdapterProfile(root, source.Path)
-		} else {
-			name, entry, sourceErrors = convertAdapterExtension(root, source.Path, targets, usedTargets)
-		}
+		name, entry, sourceErrors := convertAdapterExtension(root, source, targets, usedTargets)
 		for _, err := range sourceErrors {
-			problems = append(problems, fmt.Errorf("%s %s: %w", source.Kind, source.Path, err))
-		}
-		if sourceProject != "" {
-			if project == "" {
-				project = sourceProject
-			} else if project != sourceProject {
-				problems = append(problems, fmt.Errorf("profile %s: conflicting project %q (expected %q)", source.Path, sourceProject, project))
-			}
+			problems = append(problems, fmt.Errorf("extension %s: %w", source, err))
 		}
 		if name == "" {
 			continue
 		}
 		if previous, exists := owners[name]; exists {
-			problems = append(problems, fmt.Errorf("conflicting entry name %q: %s and %s", name, previous, source.Path))
+			problems = append(problems, fmt.Errorf("conflicting entry name %q: %s and %s", name, previous, source))
 		}
-		owners[name], entries[name] = source.Path, entry
-		if source.Kind == "profile" {
-			extra := ""
-			if len(notes) > 0 {
-				extra = "; " + strings.Join(notes, "; ")
-			}
-			report = append(report, fmt.Sprintf("profile %s -> entry %s: project -> header; check -> checks.result; default-valued fields omitted%s; remaining fields preserved. Caller: %s --entry %s (same appended argv and --input).", source.Path, name, extra, caller, name))
-		} else {
-			report = append(report, fmt.Sprintf("extension %s -> entry %s: directory source; default_class -> class; outputs -> filename: results; check -> checks.qualification; complete native recipes preserved. Caller: %s --entry %s with explicit caller inputs. Frozen bundle identity changes: fresh native qualification required; no reports migrated.", source.Path, name, caller, name))
-		}
+		owners[name], entries[name] = source, entry
+		report = append(report, fmt.Sprintf("extension %s -> entry %s: directory source; default_class -> class; outputs -> filename: results; check -> checks.qualification; complete native recipes preserved. Caller: %s --entry %s with explicit caller inputs. Frozen bundle identity changes: fresh native qualification required; no reports migrated.", source, name, caller, name))
 	}
 	for _, target := range targets {
 		if !usedTargets[target] {
@@ -106,7 +78,7 @@ func ConvertAdapter(ctx context.Context, options ConversionOptions) (Conversion,
 		}
 	}
 	if project == "" {
-		problems = append(problems, errors.New("extension sources have no project: supply --project NAME or a profile with the same project"))
+		problems = append(problems, errors.New("extension conversion requires --project NAME"))
 	}
 	if def == "" && len(entries) > 1 {
 		names := make([]string, 0, len(entries))
@@ -192,121 +164,6 @@ func readConversionYAML(path string, value any) (map[string]any, error) {
 	return authored, err
 }
 
-// legacyProfile is the retired profile grammar, read only to convert it.
-// Delete it with the converter's --profile source once consumers converted.
-type legacyProfile struct {
-	myce.Spec   `yaml:",inline"`
-	Source      jobfiles.Source `yaml:"source"`
-	Check       []string        `yaml:"check"`
-	MemoryClass string          `yaml:"memory_class,omitempty"`
-}
-
-// convertAdapterProfile emits the minimal entry: fields equal to the adapter
-// defaults (name, class experiment, default needs, source git HEAD, no check)
-// are omitted. Targets are kept so the converted job places as before.
-func convertAdapterProfile(root, path string) (string, string, map[string]any, []string, []error) {
-	var p legacyProfile
-	entry, err := readConversionYAML(path, &p)
-	if err != nil {
-		return "", "", nil, nil, []error{err}
-	}
-	var problems []error
-	var notes []string
-	// Fold advanced values as the old reader did, so every decision below
-	// sees the effective field; nestAdvancedKeys keeps that precedence.
-	nested := p.Spec.Advanced
-	if _, err := p.Spec.FoldAdvanced(); err != nil {
-		problems = append(problems, err)
-	}
-	// The entry key is the lowercased job name; an entry name: keeps the exact
-	// job name, so learned memory and status history carry over.
-	key := strings.ToLower(p.Name)
-	if !ValidName(key) {
-		problems = append(problems, errors.New("profile name must be a valid entry name once lowercased; no filename-derived name is guessed"))
-	}
-	if p.Project == "" || len(p.Run.Command) == 0 || p.Run.Command[0] == "" || len(p.Check) > 0 && p.Check[0] == "" {
-		problems = append(problems, errors.New("profile requires project and run.command (check, class, needs, targets and source are optional)"))
-	}
-	// The old profile reader supports only finite plain commands. Do not turn a
-	// previously invalid profile into a different native/execution contract.
-	if p.Execution != nil || len(p.Run.Sidecars) > 0 {
-		problems = append(problems, errors.New("profile execution/sidecars are not representable by the old plain-command profile contract"))
-	}
-	modes := 0
-	for _, value := range []string{p.Source.Git, p.Source.Directory, p.Source.Snapshot} {
-		if value != "" {
-			modes++
-		}
-	}
-	if modes > 1 || modes == 0 && !reflect.ValueOf(p.Source).IsZero() || p.Source.Paths != nil && (len(p.Source.Paths) == 0 || p.Source.Git == "") {
-		problems = append(problems, errors.New("source requires exactly one of git, directory or snapshot; paths require git"))
-	}
-	// Profiles under .mycelium/profiles resolve from their containing project;
-	// other explicit profile paths already resolve from the invocation root.
-	abs, _ := filepath.Abs(path)
-	oldRoot := root
-	if filepath.Base(filepath.Dir(abs)) == "profiles" && filepath.Base(filepath.Dir(filepath.Dir(abs))) == ".mycelium" {
-		oldRoot = filepath.Dir(filepath.Dir(filepath.Dir(abs)))
-	}
-	if oldRoot != root {
-		if p.Source.Git != "" {
-			problems = append(problems, errors.New("Git profile belongs to a different root; invoke conversion from that project to preserve its source"))
-		}
-		relocate := func(m map[string]any, field string) {
-			if value, ok := m[field].(string); ok && value != "" && !filepath.IsAbs(value) {
-				m[field], _ = filepath.Rel(root, filepath.Join(oldRoot, value))
-			}
-		}
-		if source, ok := entry["source"].(map[string]any); ok {
-			relocate(source, "directory")
-			relocate(source, "snapshot")
-		}
-		// An inline lock is read from the project root, like inputs.
-		if environment, ok := entry["environment"].(map[string]any); ok {
-			relocate(environment, "lock_file")
-		}
-		if inputs, ok := entry["inputs"].(map[string]any); ok {
-			for name := range inputs {
-				relocate(inputs, name)
-			}
-		}
-		if shared, ok := entry["shared_inputs"].(map[string]any); ok {
-			for _, input := range shared {
-				if input, ok := input.(map[string]any); ok {
-					relocate(input, "local")
-				}
-			}
-		}
-	}
-	delete(entry, "project")
-	delete(entry, "check")
-	if key == p.Name {
-		delete(entry, "name") // The entry key is the job name.
-	}
-	if len(p.Check) > 0 {
-		entry["checks"] = map[string]any{"result": p.Check}
-	}
-	if p.Class == "experiment" && p.Priority == "" {
-		delete(entry, "class")
-	}
-	if _, ok := entry["needs"]; ok && reflect.DeepEqual(p.Needs, DefaultNeeds()) {
-		delete(entry, "needs")
-	}
-	if reflect.DeepEqual(p.Source, jobfiles.Source{Git: "HEAD"}) {
-		delete(entry, "source")
-	} else if modes == 0 {
-		notes = append(notes, "no source -> git HEAD (adapter default)")
-	}
-	nestAdvancedKeys(entry, nested)
-	if err := validateConvertedEntry(entry); err != nil {
-		problems = append(problems, err)
-	}
-	if IsProduction(p.Spec) && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) {
-		problems = append(problems, errors.New(ProductionTargetsRequired))
-	}
-	return key, p.Project, entry, notes, problems
-}
-
 func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget, used map[myce.ExecutionTarget]bool) (string, map[string]any, []error) {
 	var e myce.Extension
 	entry, err := readConversionYAML(filepath.Join(folder, "extension.yaml"), &e)
@@ -388,7 +245,7 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 			delete(entry, field)
 		}
 	}
-	nestAdvancedKeys(entry, nil)
+	nestAdvancedKeys(entry)
 	if err := validateConvertedEntry(entry); err != nil {
 		problems = append(problems, err)
 	}
@@ -396,19 +253,14 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 }
 
 // Converted entries write settings with good defaults under advanced (MY-54).
-// As in myce.Spec.FoldAdvanced, a set advanced value wins over the top-level
-// one (a conflicting pair was already refused), and a zero one yields to it.
-func nestAdvancedKeys(entry map[string]any, nested *myce.Advanced) {
+func nestAdvancedKeys(entry map[string]any) {
 	advanced, _ := entry["advanced"].(map[string]any)
-	for i, key := range myce.AdvancedKeys() {
+	for _, key := range myce.AdvancedKeys() {
 		value, ok := entry[key]
 		if !ok {
 			continue
 		}
 		delete(entry, key)
-		if nested != nil && !reflect.ValueOf(*nested).Field(i).IsZero() {
-			continue
-		}
 		if advanced == nil {
 			advanced = map[string]any{}
 		}

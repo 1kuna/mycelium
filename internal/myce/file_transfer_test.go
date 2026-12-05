@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,6 +97,64 @@ func transferPayload(t *testing.T, size int) (string, myce.FileRef, []byte) {
 		t.Fatal(err)
 	}
 	return path, myce.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(size)}, data
+}
+
+func TestImportStagedInputsBlobHead(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		status, heads int
+	}{
+		{"transient", http.StatusServiceUnavailable, 2},
+		{"forbidden", http.StatusForbidden, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, ref, _ := transferPayload(t, 64)
+			var preflights, claims, heads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/files/preflight":
+					preflights.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPost && r.URL.Path == "/api/files/input-claims":
+					claims.Add(1)
+					_, _ = io.WriteString(w, `{"id":"claim"}`)
+				case r.Method == http.MethodHead && r.URL.Path == "/api/files/blobs/"+ref.SHA256:
+					if heads.Add(1) == 1 {
+						if tc.status == http.StatusServiceUnavailable {
+							w.Header().Set("X-Myce-Error-Code", "file_blob_unavailable")
+						}
+						w.WriteHeader(tc.status)
+						return
+					}
+					w.Header().Set("Content-Length", strconv.FormatInt(ref.SizeBytes, 10))
+					w.Header().Set("ETag", `"`+ref.SHA256+`"`)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			client := myce.Client{URL: server.URL, HTTP: server.Client(),
+				Pause: func(ctx context.Context, _ time.Duration) error { return ctx.Err() }}
+			_, err := client.ImportStagedInputs(ctx, myce.Spec{}, map[string]myce.StagedInput{
+				"payload": {Path: path, Name: "payload", Ref: ref},
+			}, "payload", nil)
+			if tc.status == http.StatusForbidden {
+				var refusal *myce.HTTPError
+				if !errors.As(err, &refusal) || refusal.Status != tc.status {
+					t.Fatalf("expected HTTP %d, got %v", tc.status, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if preflights.Load() != 1 || int(claims.Load()) != tc.heads || int(heads.Load()) != tc.heads {
+				t.Fatalf("preflight, claim, HEAD counts = %d, %d, %d; want 1, %d, %d",
+					preflights.Load(), claims.Load(), heads.Load(), tc.heads, tc.heads)
+			}
+		})
+	}
 }
 
 // Property: an upload cut part way resumes from the queue's durable offset

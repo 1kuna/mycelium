@@ -42,8 +42,15 @@ func ReadAdapterEntry(file, entry string, platform *string) (SelectedEntry, stri
 		}
 		return SelectedEntry{}, "", nil, err
 	}
-	if rel, err := filepath.Rel(root, abs); err == nil && jobfiles.PortablePath(rel) {
-		p.Source.AdapterFile = rel
-	}
+	p.Source.AdapterFile = adapterSourceFile(root, abs)
 	return p, root, selected, nil
+}
+
+func adapterSourceFile(root, path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		if rel, err := filepath.Rel(root, abs); err == nil && jobfiles.PortablePath(rel) {
+			return rel
+		}
+	}
+	return ""
 }

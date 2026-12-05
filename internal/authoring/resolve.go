@@ -47,11 +47,12 @@ func ReadJobSpec(path string) (myce.Spec, error) {
 }
 
 type SubmitterFindings struct {
-	Linkage  []myce.MachOLinkage
-	Notes    []string
-	unstaged []string
-	Resolved []string
-	Findings []myce.ResolveFinding
+	Linkage       []myce.MachOLinkage
+	Notes         []string
+	unstaged      []string
+	Resolved      []string
+	Findings      []myce.ResolveFinding
+	sourceBlocked bool
 }
 
 func (s *SubmitterFindings) missing(field, problem, fix string, d error) {
@@ -104,6 +105,12 @@ func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) 
 	root, err := os.Getwd()
 	if err != nil {
 		return myce.ResolveRequest{}, found, err
+	}
+	p.Source.AdapterFile = adapterSourceFile(root, path)
+	if _, _, err := jobfiles.IdentifySource(context.Background(), root, p.Source); err != nil {
+		found.sourceBlocked = true
+		found.missing("source.readiness", "", "Commit the selected source, declare allow_dirty if intended, or correct the source declaration.", err)
+		return myce.ResolveRequest{Spec: p.Spec, Recipe: p.Native, RequirementReasons: p.RequirementReasons}, found, nil
 	}
 	InspectSourceLinkage(root, p.Source, &found)
 	if p.Native != nil {
@@ -278,6 +285,9 @@ func sourceBundleFinding(root string, src jobfiles.Source) (*myce.ResolveFinding
 
 // ResolveLive merges submitter-side metadata with the queue's current review.
 func ResolveLive(ctx context.Context, client myce.Client, request myce.ResolveRequest, findings SubmitterFindings) (myce.ResolveReport, error) {
+	if findings.sourceBlocked {
+		return myce.ResolveReport{Targets: []myce.ResolveTarget{}, Findings: findings.Findings, Hold: myce.ResolveFindingHold(findings.Findings)}, nil
+	}
 	var report myce.ResolveReport
 	if err := client.Call(ctx, "POST", "/api/resolve", request, &report); err != nil {
 		var h *myce.HTTPError

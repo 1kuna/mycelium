@@ -49,7 +49,8 @@ func (auth Authority) client() (myce.Client, error) {
 	if auth.Token == "" {
 		auth.Token = os.Getenv("MYCE_TOKEN")
 	}
-	return runClient(auth.Config, auth.Joining, auth.Address, auth.Token)
+	authority := myce.ClientAuthority{Config: auth.Config, Joining: auth.Joining}
+	return authority.Client(auth.Address, auth.Token)
 }
 
 func (c Connection) close() {

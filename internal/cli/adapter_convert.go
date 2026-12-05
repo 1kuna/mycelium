@@ -18,21 +18,19 @@ import (
 // recipe, migrates a report, or changes a saved operation's frozen identity.
 func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] != "convert" {
-		return errors.New("usage: myce adapter convert --profile PATH | --extension DIR [--project NAME] [--target OS/ARCH/PLATFORM] [--default ENTRY] [--out PATH] [--apply]")
+		return errors.New("usage: myce adapter convert --extension DIR [--project NAME] [--target OS/ARCH/PLATFORM] [--default ENTRY] [--out PATH] [--apply]")
 	}
 	f := flag.NewFlagSet("adapter convert", flag.ContinueOnError)
 	f.SetOutput(errOut)
-	var sources []authoring.ConversionSource
-	for _, kind := range []string{"profile", "extension"} {
-		f.Func(kind, "explicit source (repeatable)", func(path string) error {
-			if path == "" {
-				return errors.New("source path cannot be empty")
-			}
-			sources = append(sources, authoring.ConversionSource{Kind: kind, Path: path})
-			return nil
-		})
-	}
-	project := f.String("project", "", "project for extension-only conversion; must match profiles")
+	var sources []string
+	f.Func("extension", "extension source folder (repeatable)", func(path string) error {
+		if path == "" {
+			return errors.New("source path cannot be empty")
+		}
+		sources = append(sources, path)
+		return nil
+	})
+	project := f.String("project", "", "project owning the adapter")
 	def := f.String("default", "", "default entry (otherwise first name in sorted order)")
 	path := f.String("out", "", "reviewed new output path; no write without --apply")
 	apply := f.Bool("apply", false, "create --out exclusively; never overwrite")
@@ -53,14 +51,14 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 		return err
 	}
 	if f.NArg() != 0 || len(sources) == 0 || *apply && *path == "" {
-		return errors.New("conversion requires explicit --profile/--extension sources; --apply requires --out PATH")
+		return errors.New("conversion requires explicit --extension sources; --apply requires --out PATH")
 	}
 	root, err := os.Getwd()
 	if err != nil {
 		return err
 	}
 	plan, err := authoring.ConvertAdapter(ctx, authoring.ConversionOptions{
-		Root: root, Sources: sources, Targets: targets, Project: *project,
+		Root: root, Extensions: sources, Targets: targets, Project: *project,
 		Default: *def, Output: *path,
 	})
 	if err != nil {
@@ -75,7 +73,7 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	for _, line := range plan.Notes {
 		fmt.Fprintln(errOut, line)
 	}
-	fmt.Fprintf(errOut, "Project: %s; default entry: %s. Review source roots, caller inputs and the YAML before apply. Existing profiles/extensions, queued jobs, keys, receipts and checkpoints are unchanged.\n", plan.Project, plan.Default)
+	fmt.Fprintf(errOut, "Project: %s; default entry: %s. Review source roots, caller inputs and the YAML before apply.\n", plan.Project, plan.Default)
 	if _, err = out.Write(plan.YAML); err != nil {
 		return err
 	}

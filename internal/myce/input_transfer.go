@@ -73,7 +73,7 @@ func (c Client) recoverInputTransfer(ctx context.Context, ref FileRef, operation
 		if errors.Is(err, errFileTransferLocal) {
 			return err
 		}
-		transient := retryTransient(err)
+		transient := RetryStatusRead(err)
 		var transport *net.OpError
 		if errors.Is(err, errFileTransferDial) || errors.As(err, &transport) && transport.Op == "dial" {
 			unreachable := withStagingCause("", ref, operation, err).(*stagingError)

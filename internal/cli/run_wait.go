@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -18,27 +17,19 @@ import (
 const RunInfraExit = 125
 const RunDetachedExit = 126
 
-// DetachRunJob performs no queue mutation, including after an uncertain submit.
-func DetachRunJob(id, project, key string) error {
+// detachRunJob performs no queue mutation, including after an uncertain submit.
+func detachRunJob(id, project, key string) error {
 	if id == "" {
 		id = "ID unknown (submission reply interrupted)"
 	}
 	return failure(RunDetachedExit, fmt.Sprintf("detached; job %s continues; re-attach: rerun the same command with the same --key %q (project %q); cancel explicitly: myce cancel --project %q --key %q", id, key, project, project, key))
 }
 
-func RedactRunError(err error, token string) error {
-	if err == nil || token == "" {
+func redactRunError(err error, token string) error {
+	if err == nil || token == "" || !strings.Contains(err.Error(), token) {
 		return err
 	}
-	code := 1
-	var e interface{ ExitCode() int }
-	if errors.As(err, &e) {
-		code = e.ExitCode()
-	}
-	if errors.Is(err, myce.ErrMemoryCeilingsRequired) {
-		code = 78
-	}
-	return failure(code, redact(err.Error(), token))
+	return failure(ExitStatus(err), redact(err.Error(), token))
 }
 
 func redact(message, token string) string {
@@ -48,55 +39,45 @@ func redact(message, token string) string {
 	return strings.ReplaceAll(message, token, "[redacted]")
 }
 
-// FollowRunJob waits for an accepted job, streaming logs and state changes. It detaches on interrupt and preserves
-// the command's exit code.
-func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, project, key string, contract bool, outDir string) error {
-	id := j.ID
-	observerCtx, cancel := a.parentContext(ctx)
+// followRunJob composes the same wait, log and result operations exposed as
+// separate commands. A signal detaches the observer and leaves execution alone.
+func (a CLI) followRunJob(ctx context.Context, c myce.Client, receipt *myce.Job, project, key string, contract bool, outDir string) error {
+	ctx, cancel := a.parentContext(ctx)
 	defer cancel()
-	lastStatus := ""
-	j, err := c.WatchRun(observerCtx, j, func(j *myce.Job) error {
-		line := j.ID + " " + j.State + " " + myce.JobReason(j)
-		if line != lastStatus {
-			if _, e := fmt.Fprintln(a.Err, redact(line+myce.JobPlanAge(j), c.Token)); e != nil {
-				return e
-			}
-			lastStatus = line
-		}
-		return nil
+	id := receipt.ID
+	job, err := c.WatchRun(ctx, receipt, func(state myce.WaitState) error {
+		_, err := fmt.Fprintln(myce.StatusTextWriter{Writer: a.Err}, redact(state.ID+" "+state.StatusLine(), c.Token))
+		return err
 	}, func(chunk myce.Log) error {
 		_, err := io.WriteString(a.Out, chunk.Text)
 		return err
 	})
-	if ctx.Err() != nil || observerCtx.Err() != nil {
-		return DetachRunJob(id, project, key)
+	if ctx.Err() != nil {
+		return detachRunJob(id, project, key)
 	}
 	if err != nil {
-		if contract {
+		if contract || job != nil {
 			return failure(RunInfraExit, err.Error())
 		}
 		return err
 	}
-	if j.State == "succeeded" {
-		if outDir == "" {
-			return nil
-		}
-		if len(j.OutputRefs) == 0 {
-			fmt.Fprintf(a.Err, "%s declared no outputs; nothing to fetch\n", j.ID)
-			return nil
-		}
-		if err = RetryResult(ctx, c, j.ID, outDir, 0, a.Err); err != nil {
-			if ctx.Err() != nil {
-				return DetachRunJob(id, project, key)
-			}
-			return failure(RunInfraExit, err.Error())
-		}
-		fmt.Fprintf(a.Err, "%s outputs verified: %d file(s) in %s\n", j.ID, len(j.OutputRefs), outDir)
+	if job.State != "succeeded" {
+		return failure(job.CommandExitCode(), job.ID+" "+myce.JobStatusLine(job))
+	}
+	if outDir == "" {
 		return nil
 	}
-	message := fmt.Sprintf("job %s %s: %s", j.ID, j.State, myce.JobReason(j)+myce.JobPlanAge(j))
-	if cause := j.ExecutionCause; j.State == "failed" && cause != nil && cause.Class == "command_exit" && cause.ExitCode != nil && *cause.ExitCode > 0 && *cause.ExitCode <= 255 {
-		return failure(*cause.ExitCode, message)
+	count, err := c.FetchRunOutputs(ctx, id, outDir)
+	if err != nil {
+		return runReadError(ctx, id, project, key, err)
 	}
-	return failure(1, message)
+	fmt.Fprintf(a.Err, "%s outputs verified: %d file(s) in %s\n", id, count, outDir)
+	return nil
+}
+
+func runReadError(ctx context.Context, id, project, key string, err error) error {
+	if ctx.Err() != nil {
+		return detachRunJob(id, project, key)
+	}
+	return failure(RunInfraExit, err.Error())
 }

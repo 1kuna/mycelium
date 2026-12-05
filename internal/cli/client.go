@@ -1,24 +1,13 @@
 package cli
 
-import (
-	"context"
-	"encoding/json"
-	"io"
+import "context"
 
-	"mycelium/internal/myce"
-)
-
-// Reuse installed trust even when credentials are supplied explicitly. A queue override
-// changes only the endpoint, never removes installed trust.
-func runClient(config, joining, address, token string) (myce.Client, error) {
-	authority := myce.ClientAuthority{Config: config, Joining: joining}
-	return authority.Client(address, token)
-}
-
-func printQueueResponse[T any](ctx context.Context, client myce.Client, method, path string, body any, out io.Writer) error {
-	var reply T
-	if err := client.Call(ctx, method, path, body, &reply); err != nil {
+// JSON-only commands forward the queue's document directly to stdout.
+func (a CLI) call(ctx context.Context, authority *Authority, method, path string, request any) error {
+	c, err := a.connect(*authority)
+	if err != nil {
 		return err
 	}
-	return json.NewEncoder(out).Encode(reply)
+	defer c.close()
+	return c.Call(ctx, method, path, request, a.Out)
 }

@@ -3,7 +3,7 @@
 set -eu
 
 # Plain run submits a CPU command, follows its state and streams its real logs.
-./myce run --mem 128M -- sh -c 'test -z "${MYCE_TOKEN:-}" && printf "hello from CPU\n"'
+./myce run -- sh -c 'test -z "${MYCE_TOKEN:-}" && printf "hello from CPU\n"'
 
 # Fake GPU inventory exercises placement; the shell command still runs locally.
 receipt=$(./myce run --adapter examples/quickstart.yaml --entry quickstart --key "quickstart-$$-$(date +%s)")

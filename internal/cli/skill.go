@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -78,14 +77,9 @@ func skillCommand(args []string, stdout io.Writer) error {
 		return err
 	}
 	if *asJSON {
-		var b bytes.Buffer
-		enc := json.NewEncoder(&b)
+		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(all); err != nil {
-			return err
-		}
-		_, err := stdout.Write(b.Bytes())
-		return err
+		return enc.Encode(all)
 	}
 	for _, r := range all {
 		fmt.Fprintf(stdout, "%s: %s (binary %s)\n", r.Dir, r.Description(), r.Binary)

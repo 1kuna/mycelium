@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -166,18 +167,9 @@ func IsTLSIdentityError(err error) bool {
 	return false
 }
 
-// RetryStatusRead shares the CLI wait command's idempotent-read policy.
-// Authentication, TLS identity and other permanent HTTP errors return immediately.
-func RetryStatusRead(err error) bool {
-	if IsTLSIdentityError(err) {
-		return false
-	}
-	var httpErr *HTTPError
-	if errors.As(err, &httpErr) && httpErr.Code == "job_reply_invalid" {
-		// Polling cannot repair a reply from the wrong endpoint or protocol.
-		return false
-	}
-	return err != nil && (!errors.As(err, &httpErr) || httpErr.Status >= 500 || httpErr.Status == 408 || httpErr.Status == 429)
+func jobNotVisible(err error) bool {
+	var api *HTTPError
+	return errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == "job_unknown"
 }
 
 func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []func(*Job) error) (*Job, error) {
@@ -236,8 +228,7 @@ func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []fun
 			return last, waitError(ctx.Err())
 		}
 		if err != nil {
-			var api *HTTPError
-			if errors.As(err, &api) && api.Status == 404 && api.Code == "job_unknown" && receipt != nil && initial == nil {
+			if receipt != nil && initial == nil && jobNotVisible(err) {
 				// The accepted keyed receipt is evidence that this job exists.
 				// Retry visibility until the owner deadline, without resubmission.
 			} else if !RetryStatusRead(err) {

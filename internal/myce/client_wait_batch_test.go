@@ -2,11 +2,57 @@ package myce
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func TestWaitJobsRecoversAcceptedReceiptVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, receiptID, first, missing string
+		wantReads                       int32
+		succeeds                        bool
+	}{
+		{name: "accepted", receiptID: "fixture", missing: "job_unknown", wantReads: 2, succeeds: true},
+		{name: "bare wait", missing: "job_unknown", wantReads: 1},
+		{name: "different receipt", receiptID: "another", missing: "job_unknown", wantReads: 1},
+		{name: "unknown route", receiptID: "fixture", missing: "route_unknown", wantReads: 1},
+		{name: "observed job disappeared", receiptID: "fixture", first: "running", missing: "job_unknown", wantReads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/wait" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				n := reads.Add(1)
+				switch {
+				case n == 1 && tc.first != "":
+					io.WriteString(w, `{"jobs":[{"id":"fixture","state":"running","revision":1}]}`)
+				case n == 1 || tc.first != "":
+					w.WriteHeader(http.StatusNotFound)
+					io.WriteString(w, `{"code":"`+tc.missing+`","error":"fixture unavailable"}`)
+				default:
+					io.WriteString(w, `{"jobs":[{"id":"fixture","state":"succeeded","revision":2}]}`)
+				}
+			}))
+			defer server.Close()
+			observe := WaitObserver{}
+			if tc.receiptID != "" {
+				observe.Receipt = &Job{ID: tc.receiptID, State: "running"}
+			}
+			client := Client{URL: server.URL, Pause: func(context.Context, time.Duration) error { return nil }}
+			err := client.WaitJobs(t.Context(), nil, []string{"fixture"}, testWaitTimeout, observe)
+			if (err == nil) != tc.succeeds || reads.Load() != tc.wantReads {
+				t.Fatalf("wait: %v after %d requests, want %d", err, reads.Load(), tc.wantReads)
+			}
+		})
+	}
+}
 
 func TestWaitJobsRejectsInvalidTLSAuthority(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
