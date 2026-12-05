@@ -54,6 +54,7 @@ for entry in "$@"; do
 done
 if [[ $operation == cancel ]]; then
   exec "${client[@]}" python3 - "$sha" "$project" "$attempt" "$@" <<'PY'
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -63,14 +64,36 @@ import sys
 import tempfile
 import time
 
+
+def save_receipts(records):
+    # Actions clears RUNNER_TEMP when the job finishes.
+    location = '~/.local/state/myce-ci/cancellations'
+    root = Path(location).expanduser()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        receipts = Path(tempfile.mkdtemp(prefix='myce-ci-cancel-', dir=root))
+    except OSError:
+        print('Could not create private cancellation receipts.', file=sys.stderr)
+        return
+    print(f'Private cancellation receipts in {location}: {receipts.name}', file=sys.stderr)
+    for entry, record in records.items():
+        pending = receipts / f'{entry}.partial'
+        try:
+            pending.write_text(json.dumps(record) + '\n', encoding='utf-8')
+            pending.rename(receipts / f'{entry}.json')
+        except OSError:
+            with suppress(OSError):
+                pending.unlink()
+            print(f'{entry}: could not save cancellation receipt', file=sys.stderr)
+
+
 # This runs inside the listener's allowlisted environment. Strip its values
 # before writing diagnostics, including local dev authority if present.
 values = sorted({value for value in os.environ.values() if value}, key=len, reverse=True)
 private_values = re.compile('|'.join(map(re.escape, values)))
 
 sha, project, attempt, *entries = sys.argv[1:]
-receipts = Path(tempfile.mkdtemp(prefix='myce-ci-cancel-', dir=os.environ['TMPDIR']))
-print(f'Private cancellation receipts in runner temp: {receipts.name}', file=sys.stderr, flush=True)
+records = {}
 failed = False
 for entry in entries:
     argv = ['myce', 'cancel', '--wait', '--project', project, '--key', f'main-ci:{sha}:{entry}:{attempt}']
@@ -83,17 +106,18 @@ for entry in entries:
         status = 127 if isinstance(error, FileNotFoundError) else 126
         stdout, stderr = '', f'myce: {error.strerror}\n'
     elapsed = time.monotonic() - started
-    with (receipts / f'{entry}.json').open('x', encoding='utf-8') as file:
-        json.dump({
-            'argv': [private_values.sub('[redacted]', arg) for arg in argv],
-            'exit_status': status,
-            'stdout': private_values.sub('[redacted]', stdout),
-            'stderr': private_values.sub('[redacted]', stderr),
-            'elapsed_seconds': elapsed,
-        }, file)
-        file.write('\n')
+    records[entry] = {
+        'argv': [private_values.sub('[redacted]', arg) for arg in argv],
+        'exit_status': status,
+        'stdout': private_values.sub('[redacted]', stdout),
+        'stderr': private_values.sub('[redacted]', stderr),
+        'elapsed_seconds': elapsed,
+    }
     print(f"{entry}: cleanup {'unconfirmed' if status else 'confirmed'}", flush=True)
     failed |= status != 0
+
+# Receipt storage cannot prevent cleanup requests or change their exit status.
+save_receipts(records)
 sys.exit(int(failed))
 PY
 fi
