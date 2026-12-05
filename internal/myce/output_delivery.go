@@ -254,12 +254,26 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 	}
 	var next *deliveryOperation
 	err := q.updateRequest(ctx, func() error {
-
-		jobs := []*Job{}
+		var jobs []*Job
+		newest := make(map[string]*Job)
+		now := q.clock.Now()
 		for _, j := range q.deliveryJobs() {
-			if !q.clock.Now().Before(j.mirror.NextAttemptAt) {
-				jobs = append(jobs, j)
+			if now.Before(j.mirror.NextAttemptAt) {
+				continue
 			}
+			if j.mirror.Kind != localFilesProtocol {
+				jobs = append(jobs, j)
+				continue
+			}
+			// A fast writer can offer several saves between delivery ticks.
+			// Advance the resume point before copying older saves for this job.
+			if prior := newest[j.ID]; prior == nil || j.Attempt > prior.Attempt ||
+				j.Attempt == prior.Attempt && j.mirror.Generation > prior.mirror.Generation {
+				newest[j.ID] = j
+			}
+		}
+		for _, j := range newest {
+			jobs = append(jobs, j)
 		}
 		slices.SortFunc(jobs, func(a, b *Job) int {
 			if c := a.mirror.PendingAt.Compare(b.mirror.PendingAt); c != 0 {
@@ -278,7 +292,6 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 				continue
 			}
 			j := q.touchDelivery(candidate)
-			now := q.clock.Now()
 			j.mirror.State, j.mirror.Cause = "publishing", ""
 			j.mirror.LastAttemptAt, j.mirror.LastProgressAt = &now, &now
 			j.mirror.Attempts++
