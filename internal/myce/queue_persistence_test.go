@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -92,6 +93,27 @@ func TestQueuePersistenceInputClaimsRollbackRestart(t *testing.T) {
 // adjacent-release document decoder, including keyed answers and split fields.
 func TestQueuePersistenceStartupMatchesDocument(t *testing.T) {
 	q, _ := candidateCostFixture(t)
+	t.Run("map_overflow_pages_during_startup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if err := withStartupQueueReader(ctx, q.db, func(conn *sql.Conn) error {
+			var size int64
+			if err := conn.QueryRowContext(ctx, "PRAGMA mmap_size").Scan(&size); err != nil {
+				return err
+			}
+			if size <= 0 {
+				return fmt.Errorf("startup reader did not map the SQLite file")
+			}
+			cancel()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var size int64
+		if err := q.db.QueryRow("PRAGMA mmap_size").Scan(&size); err != nil || size != 0 {
+			t.Fatalf("cancelled scan left writer mmap_size=%d: %v", size, err)
+		}
+	})
 	s := cpuSpec(1, 1)
 	s.SubmissionKey = "cutover-key"
 	if _, err := q.Submit(s); err != nil {
@@ -126,7 +148,7 @@ func TestQueuePersistenceStartupMatchesDocument(t *testing.T) {
 	if q.db.Stats().MaxOpenConnections != 1 {
 		t.Fatal("startup left concurrent connections enabled for ordinary writes")
 	}
-	for pragma, expected := range map[string]int{"busy_timeout": 5000, "synchronous": 2} {
+	for pragma, expected := range map[string]int{"busy_timeout": 5000, "synchronous": 2, "mmap_size": 0} {
 		var got int
 		if err := q.db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != expected {
 			t.Fatalf("startup changed writer %s: %d, %v", pragma, got, err)
