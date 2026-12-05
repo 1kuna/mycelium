@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCurrentProtocolRejectsMissingIdentity(t *testing.T) {
