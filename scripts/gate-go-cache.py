@@ -7,6 +7,7 @@ import re
 import signal
 import stat
 import subprocess
+import time
 import sys
 
 
@@ -30,18 +31,24 @@ def inventory(root):
                     yield obj.st_mtime, obj.st_blocks * 512, path
 
 
-def trim(root, cap):
+# Go refreshes an entry's mtime when it uses one older than an hour, so an
+# entry untouched for two hours isn't in use by a running build.
+BUSY_MIN_AGE = 2 * 3600
+
+
+def trim(root, cap, min_age=0):
     entries = list(inventory(root))
     before = sum(size for _, size, _ in entries)
     remaining = before
-    for _, size, path in sorted(entries):
-        if remaining <= cap:
+    newest = time.time() - min_age
+    for mtime, size, path in sorted(entries):
+        if remaining <= cap or mtime > newest:
             break
         path.unlink(missing_ok=True)
         remaining -= size
     after = sum(size for _, size, _ in inventory(root)) if remaining != before else before
     print(f"go cache: {before} bytes before, {after} bytes after (cap {cap} bytes)", flush=True)
-    if after > cap:
+    if after > cap and not min_age:
         raise ValueError("Go cache object allocation exceeds cap")
 
 
@@ -52,6 +59,8 @@ def trim_alone(root, lock, cap):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        # Other gates are building: trim only entries no build can be using.
+        trim(root, cap, BUSY_MIN_AGE)
         return
     try:
         trim(root, cap)
