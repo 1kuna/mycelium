@@ -127,8 +127,9 @@ func (l *requestLatencies) snapshot() []RequestLatency {
 
 type requestResponse struct {
 	http.ResponseWriter
-	status   int
-	rejected func(code, field string)
+	status         int
+	rejected       func(code, field string)
+	launchConflict *launchConflict
 }
 
 func (w *requestResponse) recordRejection(code, field string) {
@@ -184,7 +185,11 @@ func (q *Queue) measureRequests(next http.Handler, registered map[string]struct{
 			q.requestHealth.recordRequest(q.clock.Now(), route, duration, 0)
 			if slow {
 				status := max(response.status, http.StatusOK)
-				log.Printf("event=slow_request route=%q status=%d duration_ms=%.3f request_id=%q", route, status, holdMS(duration), requestID)
+				attribution := ""
+				if response.launchConflict != nil {
+					attribution = " " + response.launchConflict.attribution()
+				}
+				log.Printf("event=slow_request route=%q status=%d duration_ms=%.3f request_id=%q%s", route, status, holdMS(duration), requestID, attribution)
 			}
 		}()
 		next.ServeHTTP(response, r)

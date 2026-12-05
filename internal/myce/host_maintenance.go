@@ -301,7 +301,13 @@ func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
 	}
 	sort.Slice(out.Workers, func(i, j int) bool { return out.Workers[i].Machine.ID < out.Workers[j].Machine.ID })
 	for _, worker := range out.Workers {
-		if worker.Fresh && slices.Contains(worker.Machine.Capabilities, containerSocketIsolationUnavailable) {
+		if !worker.Fresh {
+			continue
+		}
+		if finding := deviceGroupFinding(worker.Machine); finding != "" {
+			out.Findings = append(out.Findings, finding)
+		}
+		if slices.Contains(worker.Machine.Capabilities, containerSocketIsolationUnavailable) {
 			out.Findings = append(out.Findings, "worker "+worker.Machine.ID+": container runtime reachable from jobs; namespace isolation unavailable. Grant the bubblewrap launcher user namespace access through AppArmor, or remove the worker account's access to the runtime socket.")
 		}
 	}

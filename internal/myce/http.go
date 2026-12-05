@@ -748,9 +748,15 @@ func respond(w http.ResponseWriter, v any, err error) {
 		if field != "" {
 			body["field"] = field
 		}
-		var launchConflict *batchLaunchConflict
-		if errors.As(err, &launchConflict) {
-			body["cause"] = safeRuntimeCause(&RuntimeCause{Operation: "start_authorization", Class: "admission_changed", Predicate: "launch_authorization", LaunchRefusal: launchConflict.boundary})
+		var launch *launchConflict
+		if errors.As(err, &launch) {
+			body["error"] = launch.Error()
+			if response, ok := w.(*requestResponse); ok {
+				response.launchConflict = launch
+			}
+			if launch.batchBoundary != "" {
+				body["cause"] = safeRuntimeCause(&RuntimeCause{Operation: "start_authorization", Class: "admission_changed", Predicate: "launch_authorization", LaunchRefusal: launch.batchBoundary})
+			}
 		}
 		var apiError *HTTPError
 		var observation *observationRefusal
@@ -801,7 +807,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 				observation.lockWait.Nanoseconds(), observation.lockBaseline.Nanoseconds(), observation.inFlight)
 		} else if apiError != nil && apiError.reason != "" {
 			log.Printf("API rejection status=%d code=%s reason=%s", status, body["code"], apiError.reason)
-		} else {
+		} else if launch == nil {
 			log.Printf("API rejection status=%d code=%s", status, body["code"])
 		}
 		w.WriteHeader(status)
@@ -1189,10 +1195,11 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			e.Cause = safeRuntimeCause(body.Cause)
 			e.PathDiagnostic = body.PathDiagnostic
 			e.CurrentRevision = body.CurrentRevision
-			// These endpoints return their own sanitized validation reasons.
-			specificValidation := method == http.MethodPost && (path == "/api/jobs" || path == completionSubmitPath || path == "/api/resolve" ||
+			// These endpoints return their own sanitized reasons.
+			specificMessage := method == http.MethodPost && (path == "/api/jobs" || path == completionSubmitPath || path == "/api/resolve" ||
+				path == "/api/workers/launch" && res.StatusCode == http.StatusConflict && body.Code == "request_stale" ||
 				body.Code == "file_release_invalid" && (path == "/api/files/release/plan" || path == "/api/files/release/apply" || path == "/api/files/release/claim"))
-			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_version_conflict" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificValidation {
+			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_version_conflict" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificMessage {
 				e.Message = message
 			}
 		}
