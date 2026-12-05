@@ -226,15 +226,6 @@ func (p *pass) place(j *Job, plan *Plan) {
 	for _, r := range p.rooms {
 		rt, reason := p.fit(j, r)
 		routes[r], reasons[r] = rt, reason
-		if rt != nil && rt.ramWait.Code == "memory" {
-			if plan.RAMWaits == nil {
-				plan.RAMWaits = map[string]Reason{}
-			}
-			old := plan.RAMWaits[j.ID]
-			if old.Kind == "" || rt.ramWait.Need-rt.ramWait.Free < old.Need-old.Free {
-				plan.RAMWaits[j.ID] = rt.ramWait
-			}
-		}
 		if reason.Kind == "" {
 			if (!capped || rt.prepare) && (best == nil || p.better(j, rt, best, false)) {
 				best = rt
@@ -416,7 +407,6 @@ type route struct {
 	dependencies []string
 	variant      *route // The target variant shared by these card counts.
 	reservation  Reason
-	ramWait      Reason
 	needs        Needs
 	setup        *cardRoom // The card a device setup runs on.
 	probe        bool
@@ -654,9 +644,6 @@ func (p *pass) shape(j *Job, rt *route, count int) (*route, Reason) {
 	eligible, reason := p.room(j, rt)
 	if len(rt.usable) > 0 {
 		reason.Device = rt.usable[0].ID
-	}
-	if reason.Code == "memory" {
-		rt.ramWait = reason
 	}
 	if rt.reservation.Kind != "" {
 		return rt, rt.reservation

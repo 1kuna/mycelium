@@ -185,6 +185,7 @@ file. `upload_stalled` means the transfer timed out and is retrying.
 
 `myce status JOB_ID` prints one line with the state, the current reason and
 the next action when the queue has one. Read it once and follow the action.
+Host memory shows the latest observed room.
 `--history` shows the retained evidence as JSON, including attempt history.
 `--json` alone gives the current job record. A missing field is unknown.
 All status views adapt queue advice to the installed CLI.
