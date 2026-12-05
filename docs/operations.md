@@ -138,7 +138,8 @@ else:
     cache = Path(home) / ("Library/Caches" if sys.platform == "darwin" else ".cache")
 with ExitStack() as cleanup:
     try:
-        root = os.open(cache / "myce/observers", os.O_DIRECTORY | os.O_NOFOLLOW)
+        # Clean lexically, as the retired Go filepath.Join did, before the OS resolves symlinks.
+        root = os.open(os.path.normpath(cache / "myce/observers"), os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
         raise SystemExit(0)
     cleanup.callback(os.close, root)
