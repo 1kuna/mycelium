@@ -113,6 +113,18 @@ func (c *SharedInputCache) verifySharedSource(ctx context.Context, key string, s
 	if input.validate() != nil || input.key() != key {
 		return errSharedRecoveryUnverified
 	}
+	if model := source.Model; model != nil && !source.Hub {
+		if !modelRepoPattern.MatchString(model.Repo) || !modelCommitPattern.MatchString(model.Revision) {
+			return errSharedRecoveryUnverified
+		}
+		// Exact resume resolves the declaration again. Saved member paths can
+		// still verify after an unfiltered revision gains or loses a member.
+		resolved, root, err := resolveModelSnapshot(ctx, c.modelRoot, *model)
+		if err != nil || resolved.key() != key {
+			return errors.Join(errSharedRecoveryUnverified, err)
+		}
+		source = &sharedRecoverySource{Input: resolved, Root: root, Sources: resolved.sources}
+	}
 	// A sibling entry is also managed cache storage and can disappear in
 	// another prune. It cannot serve as evidence of an independent copy.
 	return c.recoverable(ctx, source, c.cache.Root)

@@ -39,6 +39,7 @@ func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	w.modelSnapshots = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "model-snapshots"), Limit: models, Clock: w.Clock}, Client: w.Client}
 	w.modelSnapshots.budget = w.diskBudget
 	w.modelSnapshots.diskProbe = w.DiskProbe
+	w.modelSnapshots.modelRoot = w.ModelRoot
 	if err := w.modelSnapshots.cache.init(); err != nil {
 		return err
 	}

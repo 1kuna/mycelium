@@ -756,16 +756,18 @@ qualify it.
 
 ### Retired resident model cache
 
-The running worker's disk sweep removes retired, single-file resident model
-entries after verifying their digests and confirming with the queue that no
-record needs them. It runs even above the disk floor and preserves bundles and
-unrecognized files. Check the worker's disk inventory for the free-space change
-and confirm a fresh check-in.
+The installed single queue's file sweep also trims retired, single-file model
+entries in its colocated installed worker's local cache. It verifies each
+digest and serializes unlink with accepting new queue references. This runs
+above the disk floor and preserves bundles and unrecognized files. Caches on
+remote workers and shared-queue members are left in place. Check the worker's
+disk inventory for the free-space change and confirm a fresh check-in.
 
 Model snapshot admission can reclaim an idle entry with verified Hub or NAS
-recovery to cover a space shortfall. Queue file-store copies can expire and
-provide no recovery proof for eviction. Active use and attempt pins keep their
-entries.
+recovery to cover a space shortfall. For a NAS snapshot, the current declaration
+must resolve to the same manifest and its files must verify. Queue file-store
+copies can expire and provide no recovery proof for eviction. Active use and
+attempt pins keep their entries.
 
 ### Shared interactive hosts
 

@@ -47,8 +47,7 @@ type WorkerHygieneCollection struct {
 //  1. applies the queue's release and retention authority to every attempt
 //     folder, reclaiming released, superseded and expired ones at once;
 //  2. removes installer staging that a finished or newer update left;
-//  3. trims unreferenced retired model copies and frees each
-//     volume to its target (sweepTarget plus any disk the queue asks for)
+//  3. frees each volume to its target (sweepTarget plus any disk the queue asks for)
 //     from the caches, cheapest to rebuild first; only to hold the floor,
 //     and only once the caches can't, retained failure folders go too,
 //     oldest first, each rechecked with the queue just before removal;
@@ -96,11 +95,6 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 			disk, err := b.probe(roots[0].path)
 			if err != nil {
 				continue
-			}
-			for _, root := range roots {
-				if root.name == "models" {
-					retainErr = errors.Join(retainErr, w.trimRetiredModelCache(ctx, root.path))
-				}
 			}
 			// Only the floor may shrink retention. A waiting job or the queue's
 			// own store frees rebuildable caches alone.

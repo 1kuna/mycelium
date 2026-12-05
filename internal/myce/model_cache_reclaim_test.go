@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -201,41 +200,72 @@ func testModelCacheAdmissionResume(t *testing.T, local string) {
 }
 
 func TestModelCacheAdmissionRequiresVerifiedNASRecovery(t *testing.T) {
-	for _, source := range []string{"verified", "corrupt"} {
+	for _, source := range []string{"verified", "corrupt", "expanded"} {
 		t.Run(source, func(t *testing.T) {
 			w, q, input := modelReclaimFixture(t)
 			idle, incoming := input("idle"), input("incoming")
-			idle.hub = false
-			stageModelForReclaim(t, w, idle)()
-			q.mu.Lock()
-			q.s.Jobs["paused"] = &Job{ID: "paused", State: "paused", Attempt: 1, ReleaseConfirmed: true,
-				Spec:                   Spec{Resumable: true, ModelSnapshots: map[string]ModelSnapshot{"weights": *idle.model}},
-				ResolvedModelSnapshots: map[string]string{"weights": idle.key()}}
-			q.mu.Unlock()
-			if source == "corrupt" {
-				if err := os.WriteFile(idle.sources["weights"], []byte("changed"), 0600); err != nil {
+			idle.model.Files = nil
+			w.ModelRoot = t.TempDir()
+			w.modelSnapshots.modelRoot = w.ModelRoot
+			hub := httptest.NewServer(http.HandlerFunc(http.NotFound))
+			t.Cleanup(hub.Close)
+			w.ModelHubURL = hub.URL
+			repo := filepath.Join(w.ModelRoot, modelHubDirectory, "models--fixture--idle")
+			snapshot := filepath.Join(repo, "snapshots", idle.model.Revision)
+			weights := strings.Repeat("idle", 16<<10)
+			ref := sharedFixtureFile(t, snapshot, "weights", weights)
+			paused := Job{ID: "paused", State: "paused", Attempt: 1, ReleaseConfirmed: true,
+				Spec:                 Spec{Resumable: true, ModelSnapshots: map[string]ModelSnapshot{"weights": *idle.model}},
+				ModelLimits:          &ModelLimits{},
+				stagedModelSnapshots: map[string]string{}}
+			resume := func() {
+				t.Helper()
+				paths, releases, err := w.acquireModelSnapshots(t.Context(), paused)
+				if err != nil {
+					t.Fatalf("acquire exact snapshot: %v", err)
+				}
+				defer releases[0]()
+				if err := verifyFile(t.Context(), filepath.Join(paths["MYCE_MODEL_WEIGHTS"], "weights"), ref); err != nil {
 					t.Fatal(err)
 				}
 			}
+			resume()
+			key := paused.stagedModelSnapshots["weights"]
+			paused.ResolvedModelSnapshots = map[string]string{"weights": key}
+			q.mu.Lock()
+			q.s.Jobs[paused.ID] = &paused
+			q.mu.Unlock()
+			switch source {
+			case "corrupt":
+				if err := os.WriteFile(filepath.Join(snapshot, "weights"), []byte("changed"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "expanded":
+				// The old member still verifies, but exact resume would
+				// now resolve a different unfiltered manifest.
+				sharedFixtureFile(t, snapshot, "config.json", "{}")
+			}
+			resume()
 			tightenModelCache(t, w, incoming)
 			_, release, err := w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
-			path := filepath.Join(w.modelSnapshots.cache.Root, idle.key(), "ready.json")
+			if release != nil {
+				release()
+			}
+			path := filepath.Join(w.modelSnapshots.cache.Root, key, "ready.json")
 			if source == "verified" {
 				if err != nil {
 					t.Fatalf("admission with verified NAS recovery: %v", err)
 				}
-				release()
 				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("recoverable snapshot still present: %v", err)
 				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), idle.key()+"="+reclaimRecovery) {
+				// Admission fit one entry. Make room to prove NAS resume
+				// can stage the evicted manifest independently.
+				w.modelSnapshots.cache.Limit = w.CacheLimit
+			} else if err == nil || !strings.Contains(err.Error(), key+"="+reclaimRecovery) {
 				t.Fatalf("expected per-entry recovery refusal, got %v", err)
 			}
-			if _, err := os.Stat(path); err != nil {
-				t.Fatalf("snapshot without verified recovery was removed: %v", err)
-			}
+			resume()
 		})
 	}
 }
@@ -355,7 +385,7 @@ func TestCacheAdmissionReportsEveryLocalBlocker(t *testing.T) {
 	}
 }
 
-func TestWorkerSweepReclaimsUnreferencedRetiredResidentCache(t *testing.T) {
+func TestQueueSweepReclaimsUnreferencedRetiredResidentCache(t *testing.T) {
 	w, q, _ := modelReclaimFixture(t)
 	w.CacheRoot = filepath.Join(w.StateDir, "model-cache")
 	if err := PrepareStateRoots(w.CacheRoot); err != nil {
@@ -385,37 +415,21 @@ func TestWorkerSweepReclaimsUnreferencedRetiredResidentCache(t *testing.T) {
 	sharedFixtureFile(t, w.CacheRoot, localOnly, "only copy")
 	sharedFixtureFile(t, w.CacheRoot, mismatch, "unknown file")
 	sharedFixtureFile(t, w.CacheRoot, "operator-file", data)
-	rt, err := startModels(w, w.StateDir)
+	install := t.TempDir()
+	queue := ServiceConfig{Config: filepath.Join(install, "queue", "config.json"), HostID: "fixture", Queue: w.Client.URL}
+	worker, err := json.Marshal(ServiceConfig{Role: "worker", HostID: queue.HostID, Queue: queue.Queue, ModelCache: w.CacheRoot})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.close()
-	// Probe the free-space delta at the inventory boundary without relying on
-	// unrelated allocations on the test host.
-	probe := w.diskBudget.probe
-	w.diskBudget.probe = func(path string) (DiskReading, error) {
-		disk, err := probe(path)
-		if _, statErr := os.Stat(filepath.Join(w.CacheRoot, localOnly)); errors.Is(statErr, os.ErrNotExist) {
-			disk.FreeBytes += disk.BlockBytes
-		}
-		return disk, err
-	}
-	sweep := workerDiskSweep{w: w}
-	if err := sweep.run(t.Context(), w.StateDir, w.Clock.Now()); err != nil {
+	sharedFixtureFile(t, install, "worker/config.json", string(worker))
+	q.retiredModelCache = colocatedModelCache(queue)
+	if err := q.sweepFileStore(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{unreferenced, localOnly} {
 		if _, err := os.Stat(filepath.Join(w.CacheRoot, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("unreferenced entry %s survived above the disk floor: %v", name, err)
 		}
-	}
-	if !slices.ContainsFunc(sweep.snapshot().DiskBudget, func(volume DiskBudgetVolume) bool {
-		return slices.Contains(volume.Roots, "models") && volume.ReclaimedBytes == 4096
-	}) {
-		t.Errorf("disk inventory missed resident reclaim: %+v", sweep.snapshot().DiskBudget)
-	}
-	if err := q.sweepFileStore(t.Context()); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := os.Stat(q.files.blob(orphan)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("unreferenced queue copy survived queue sweep: %v", err)
@@ -433,68 +447,61 @@ func TestWorkerSweepReclaimsUnreferencedRetiredResidentCache(t *testing.T) {
 	}
 }
 
-func TestWorkerSweepKeepsResidentCopyWhenQueueReferenceExpires(t *testing.T) {
-	w, q, _ := modelReclaimFixture(t)
-	root := filepath.Join(w.StateDir, "model-cache")
-	if err := PrepareStateRoots(root); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
-		t.Fatal(err)
-	}
-	const contents = "resident weights with expiring queue copy"
-	_, ref := retentionUpload(t, w.Client, contents)
-	resident := filepath.Join(root, "0123456789abcdef-"+ref.SHA256+".model")
-	sharedFixtureFile(t, root, filepath.Base(resident), contents)
-	s := spec("experiment")
-	s.Files = FileManifest{"weights": ref}
-	j := submit(t, q, s)
-	if err := q.Cancel(j.ID); err != nil {
-		t.Fatal(err)
-	}
-	blob := q.files.blob(ref)
-	old := w.Clock.Now().Add(-2 * testFileRetention)
-	if err := os.Chtimes(blob, old, old); err != nil {
-		t.Fatal(err)
-	}
-	clock := w.Clock.(*fakeClock)
-	clock.Advance(testFileRetention - time.Second)
-	api := (API{Queue: q, Token: "fixture"}).Handler()
-	var expired atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
-		buffer := httptest.NewRecorder()
-		api.ServeHTTP(buffer, req)
-		if req.URL.Path == "/api/workers/cache-reference" && expired.CompareAndSwap(false, true) {
-			var state struct{ Referenced bool }
-			if err := json.Unmarshal(buffer.Body.Bytes(), &state); err != nil || !state.Referenced {
-				t.Errorf("queue did not report the reference before expiry: %s", buffer.Body)
+func TestQueueSweepFencesRetiredResidentReferenceChanges(t *testing.T) {
+	for _, change := range []string{"accepted", "expired"} {
+		t.Run(change, func(t *testing.T) {
+			w, q, _ := modelReclaimFixture(t)
+			root := filepath.Join(w.StateDir, "model-cache")
+			if err := PrepareStateRoots(root); err != nil {
+				t.Fatal(err)
 			}
-			// Let the queue answer first, but expire its last reference and blob
-			// before the worker can act on the answer.
-			clock.Advance(2 * time.Second)
-			if err := q.Tick(); err != nil {
-				t.Error(err)
+			if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+				t.Fatal(err)
 			}
-			if _, err := os.Stat(blob); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("queue copy still present before forwarding response: %v", err)
+			const contents = "resident weights"
+			_, ref := retentionUpload(t, w.Client, contents)
+			name := "0123456789abcdef-" + ref.SHA256 + ".model"
+			sharedFixtureFile(t, root, name, contents)
+			s := spec("experiment")
+			s.Files = FileManifest{"weights": ref}
+			clock := w.Clock.(*fakeClock)
+			blob := q.files.blob(ref)
+			if change == "expired" {
+				j := submit(t, q, s)
+				if err := q.Cancel(j.ID); err != nil {
+					t.Fatal(err)
+				}
+				old := clock.Now().Add(-2 * testFileRetention)
+				if err := os.Chtimes(blob, old, old); err != nil {
+					t.Fatal(err)
+				}
+				clock.Advance(testFileRetention - time.Second)
 			}
-		}
-		for key, values := range buffer.Header() {
-			res.Header()[key] = values
-		}
-		res.WriteHeader(buffer.Code)
-		_, _ = res.Write(buffer.Body.Bytes())
-	}))
-	t.Cleanup(server.Close)
-	w.Client.URL = server.URL
-	sweep := workerDiskSweep{w: w}
-	if err := sweep.run(t.Context(), w.StateDir, clock.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if !expired.Load() {
-		t.Fatal("worker never checked the resident entry against the queue")
-	}
-	if err := verifyFile(t.Context(), resident, ref); err != nil {
-		t.Fatalf("worker lost the last copy: %v", err)
+			q.mu.RLock()
+			kept, revision := q.keptFiles(), q.fileReferenceRevision
+			q.mu.RUnlock()
+			if kept[ref.SHA256] != (change == "expired") {
+				t.Fatal("unexpected initial reference state")
+			}
+			if change == "expired" {
+				clock.Advance(2 * time.Second)
+				if err := q.Tick(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(blob); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("queue blob did not expire: %v", err)
+				}
+			} else {
+				// Commit a real reference after the negative verdict,
+				// just as when the old HTTP response was buffered.
+				submit(t, q, s)
+			}
+			if err := q.trimRetiredModelCache(t.Context(), root, kept, revision); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyFile(t.Context(), filepath.Join(root, name), ref); err != nil {
+				t.Fatalf("worker lost its resident copy: %v", err)
+			}
+		})
 	}
 }
