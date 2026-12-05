@@ -118,7 +118,7 @@ func preflightFleetStorageResult(ctx context.Context, c ServiceConfig, command f
 			return nil, storageCheckError(name, "format", time.Since(started), err)
 		}
 	}
-	mode := installStorageProbe
+	mode := installStorageWrite
 	if c.PreservesWorkerStorage(c) {
 		mode |= installStoragePreserveNAS
 	}
