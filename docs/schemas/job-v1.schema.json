@@ -5528,28 +5528,6 @@
       ],
       "type": "object"
     },
-    "RAMOwnersStatus": {
-      "properties": {
-        "below_peak_seconds": {
-          "type": "number"
-        },
-        "source": {
-          "type": "string"
-        },
-        "state": {
-          "type": "string"
-        },
-        "window_seconds": {
-          "type": "number"
-        }
-      },
-      "required": [
-        "state",
-        "window_seconds",
-        "below_peak_seconds"
-      ],
-      "type": "object"
-    },
     "RSSLimitEvidence": {
       "properties": {
         "limit_bytes": {
