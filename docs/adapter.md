@@ -223,11 +223,12 @@ Receiver URLs are credentials. They live in the queue database's own
 downgrade and re-upgrade keeps them. Every SQLite file the queue opens for
 queue state (the database, its `-wal`, `-shm` and `-journal` files,
 shared-queue replicas, and cutover and rollback staging) is owner-only; the
-queue tightens existing files on open. At startup it sets the configured and
+queue sets their mode to `0600` on open. At startup it sets the configured and
 resolved database parent directories and the default `.uploads`, `.files` and
-`.joining` roots to mode `0700`. The queue refuses a directory it cannot make
-private, including one owned by another user or with an ACL granting access
-to others. Backups and copies carry the same secrets
+`.joining` roots to mode `0700`. It removes ACLs from these paths, including
+Linux default ACLs that new state would inherit. If the queue cannot tighten
+a path, the startup error identifies the path and its owner when known.
+Backups and copies carry the same secrets
 ([backups](operations.md#queue-backup-restore-and-relocation)). In a shared
 queue the full URL travels in the PostgreSQL change and snapshot payloads, so
 restrict grants on that database, treat its backups as credentials, and keep

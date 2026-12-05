@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,14 +32,21 @@ func TestQueueStateDirectoryUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.Chmod(db, 0664); err != nil {
+		t.Fatal(err)
+	}
 	open()
-	for _, path := range dirs {
+	for _, path := range append(dirs, db) {
 		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0700 {
-			t.Errorf("%s mode = %04o, want 0700", filepath.Base(path), info.Mode().Perm())
+		want := os.FileMode(0700)
+		if path == db {
+			want = 0600
+		}
+		if info.Mode().Perm() != want {
+			t.Errorf("%s mode = %04o, want %04o", filepath.Base(path), info.Mode().Perm(), want)
 		}
 	}
 }
@@ -98,9 +104,13 @@ func TestQueueStateDirectoryResolvedDatabase(t *testing.T) {
 			if info.Mode().Perm() != 0700 {
 				t.Fatalf("resolved directory mode = %04o, want 0700", info.Mode().Perm())
 			}
-			for _, file := range []string{db, db + "-wal"} {
-				if _, err := os.Stat(file); err != nil {
+			for _, file := range []string{db, db + "-wal", db + "-shm"} {
+				info, err := os.Stat(file)
+				if err != nil {
 					t.Fatalf("%s beside resolved database: %v", filepath.Base(file), err)
+				}
+				if info.Mode().Perm() != 0600 {
+					t.Errorf("%s mode = %04o, want 0600", filepath.Base(file), info.Mode().Perm())
 				}
 			}
 		})
@@ -134,15 +144,16 @@ func TestQueueStateDirectoryACL(t *testing.T) {
 				t.Fatalf("set fixture ACL: %v\n%s", err, output)
 			}
 			q, err := Open(path, t.TempDir(), RealClock{})
-			if err == nil {
-				q.Close()
-				t.Fatal("queue started with an exposed directory ACL")
+			if err != nil {
+				t.Fatal(err)
 			}
-			if !strings.Contains(err.Error(), "ACL") {
-				t.Fatalf("expected an ACL finding, got %v", err)
+			defer q.Close()
+			output, err := exec.Command("/bin/ls", "-lde", target).CombinedOutput()
+			if err != nil {
+				t.Fatalf("inspect fixture ACL: %v\n%s", err, output)
 			}
-			if _, err := os.Lstat(db); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("database created before checking the ACL: %v", err)
+			if strings.Contains(strings.TrimSpace(string(output)), "\n") {
+				t.Fatalf("startup left an ACL on the target: %s", output)
 			}
 		})
 	}

@@ -10,10 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"maps"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -364,42 +362,6 @@ func lockQueueDatabase(path string) (*os.File, error) {
 	return lock, nil
 }
 
-// Queue databases hold credentials (project receiver URLs, credential
-// digests), so the database and its -wal, -shm and -journal files are owner
-// only. SQLite gives new sidecar files the database file's mode.
-func privateQueueFiles(dsn string) error {
-	path := dsn
-	if u, err := url.Parse(dsn); err == nil && u.Scheme == "file" {
-		path = u.Path
-	}
-	if path == "" || path == ":memory:" {
-		return nil
-	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
-	if err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if path, err = filepath.EvalSymlinks(path); err != nil {
-		return err
-	}
-	for _, file := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
-		info, err := os.Stat(file)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err == nil && info.Mode().Perm()&0077 != 0 {
-			err = os.Chmod(file, info.Mode().Perm()&0700)
-		}
-		if err != nil {
-			return fmt.Errorf("make queue database files private: %w", err)
-		}
-	}
-	return nil
-}
-
 func openQueueSQLite(path string) (*sql.DB, error) {
 	if err := privateQueueFiles(path); err != nil {
 		return nil, err
@@ -421,12 +383,6 @@ func openQueueSQLite(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	// WAL mode has now created its sidecars; confirm they stayed private.
-	if err := privateQueueFiles(path); err != nil {
-		db.Close()
-		return nil, err
-	}
-
 	return db, nil
 }
 

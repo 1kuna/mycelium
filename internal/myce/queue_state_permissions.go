@@ -3,6 +3,7 @@ package myce
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -15,10 +16,8 @@ func prepareQueueState(database string) error {
 	if err := CheckStateRoots(parent, uploads); err != nil {
 		return err
 	}
-	for _, dir := range []string{parent, uploads} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
-		}
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return err
 	}
 	if err := privateQueueDirectories(database); err != nil {
 		return err
@@ -29,16 +28,19 @@ func prepareQueueState(database string) error {
 // The configured directory holds the lock and default roots. SQLite places
 // its WAL beside the resolved database, which may have a different parent.
 func privateQueueDirectories(database string) error {
-	parent := filepath.Dir(database)
-	if err := privateQueueDirectory(parent); err != nil {
-		return err
-	}
 	resolved, err := resolveQueueDatabase(database)
 	if err != nil {
 		return fmt.Errorf("resolve queue database %s: %w", database, err)
 	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(database))
+	if err != nil {
+		return err
+	}
+	if err := tightenQueuePath(parent, os.ModeDir|0700, unix.O_DIRECTORY); err != nil {
+		return err
+	}
 	if dir := filepath.Dir(resolved); dir != parent {
-		if err := privateQueueDirectory(dir); err != nil {
+		if err := tightenQueuePath(dir, os.ModeDir|0700, unix.O_DIRECTORY); err != nil {
 			return err
 		}
 	}
@@ -48,7 +50,11 @@ func privateQueueDirectories(database string) error {
 		} else if err != nil {
 			return err
 		}
-		if err := privateQueueDirectory(dir); err != nil {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return err
+		}
+		if err := tightenQueuePath(resolved, os.ModeDir|0700, unix.O_DIRECTORY); err != nil {
 			return err
 		}
 	}
@@ -93,46 +99,76 @@ func resolveQueueDatabase(path string) (string, error) {
 	return "", errors.New("too many database symlinks")
 }
 
-func privateQueueDirectory(path string) error {
-	if err := tightenQueueDirectory(path); err != nil {
-		return fmt.Errorf("queue state directory %s holds credentials: %w", path, err)
+// Queue databases and their sidecars hold credentials. SQLite creates new
+// sidecars with the database mode. Tighten existing files before SQLite
+// takes locks, since closing another descriptor can release its POSIX locks.
+func privateQueueFiles(dsn string) error {
+	path := dsn
+	if u, err := url.Parse(dsn); err == nil && u.Scheme == "file" {
+		path = u.Path
+	}
+	if path == "" || path == ":memory:" {
+		return nil
+	}
+	path, err := resolveQueueDatabase(path)
+	if err != nil {
+		return fmt.Errorf("resolve queue database %s: %w", dsn, err)
+	}
+	if err := tightenQueuePath(path, 0600, unix.O_CREAT); err != nil {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if err := tightenQueuePath(path+suffix, 0600, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
 
-func tightenQueueDirectory(path string) error {
-	resolved, err := filepath.EvalSymlinks(path)
+// Open the resolved path without following a replacement symlink. Apply the
+// mode and remove ACLs on the same descriptor whose owner we checked.
+func tightenQueuePath(path string, mode os.FileMode, flags int) (err error) {
+	fd, err := unix.Open(path, flags|unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, uint32(mode.Perm()))
 	if err != nil {
-		return err
+		if info, statErr := os.Lstat(path); statErr == nil {
+			return fmt.Errorf("open queue state path %s (owner uid %d): %w", path, info.Sys().(*syscall.Stat_t).Uid, err)
+		}
+		return fmt.Errorf("open queue state path %s: %w", path, err)
 	}
-	fd, err := unix.Open(resolved, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
-		return err
-	}
-	dir := os.NewFile(uintptr(fd), resolved)
-	defer dir.Close()
-	info, err := dir.Stat()
-	if err != nil {
-		return err
+		return fmt.Errorf("stat queue state path %s: %w", path, err)
 	}
 	uid := int(info.Sys().(*syscall.Stat_t).Uid)
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("tighten queue state path %s (owner uid %d): %w", path, uid, err)
+		}
+	}()
 	if uid != os.Geteuid() {
-		return fmt.Errorf("owned by uid %d; must be owned by queue uid %d", uid, os.Geteuid())
+		return fmt.Errorf("must be owned by queue uid %d", os.Geteuid())
 	}
-	if err := checkQueueDirectoryACL(dir, info); err != nil {
-		return err
+	if info.Mode().Type() != mode.Type() {
+		return errors.New("unexpected file type")
 	}
-	if info.Mode().Perm() != 0700 {
-		if err := dir.Chmod(0700); err != nil {
-			return fmt.Errorf("set mode 0700: %w", err)
+	// On Linux the group mode bits represent the ACL mask. Clear them
+	// before removing the ACL so they never become owning-group grants.
+	if info.Mode() != mode {
+		if err := file.Chmod(mode.Perm()); err != nil {
+			return fmt.Errorf("set mode %04o: %w", mode.Perm(), err)
 		}
 	}
-	current, err := os.Stat(path)
-	if err != nil {
+	if err := removeQueueACL(file, mode.IsDir()); err != nil {
 		return err
 	}
-	if !os.SameFile(info, current) || current.Mode().Perm() != 0700 {
-		return errors.New("could not verify the directory and mode 0700")
+	current, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("verify queue state path: %w", err)
+	}
+	if !os.SameFile(info, current) || current.Mode() != mode {
+		return fmt.Errorf("could not verify the path and mode %04o", mode.Perm())
 	}
 	return nil
 }
