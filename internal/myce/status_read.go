@@ -241,8 +241,7 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	var revision uint64
 	var plan placementStamp
 	for {
-		index := q.publishedReads.Load()
-		pinned := pinRead(ctx, index)
+		pinned := pinRead(ctx, q.readIndex(ctx))
 		revision, plan = q.statusRevision(pinned), q.readPlan(pinned).stamp()
 		s, err = q.publicStatusSnapshot(&statusOptions{jobs: "active"}, pinned)
 		if err != nil {
