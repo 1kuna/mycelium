@@ -105,6 +105,9 @@ func (a *sharedQueueAuthority) writeSnapshot(ctx context.Context, replica *sql.D
 	if s.sequence <= newest {
 		return sharedSnapshot{}, nil
 	}
+	if err := a.checkReceiverExport(ctx, read); err != nil {
+		return sharedSnapshot{}, err
+	}
 	tx, err := a.begin(ctx)
 	if err != nil {
 		return sharedSnapshot{}, err

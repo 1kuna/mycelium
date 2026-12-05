@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"time"
 )
@@ -77,6 +76,9 @@ func (q *Queue) RegisterNotifyReceiver(ctx context.Context, project, name string
 	if !q.notifyDestinations.validURL(request.URL) {
 		return NotifyReceiverReceipt{}, &HTTPError{Status: 400, Code: "notify_receiver_invalid", Message: "the receiver URL must be HTTPS (plain HTTP only to an operator-allowed host) without credentials or a fragment"}
 	}
+	if q.sharedWriter != nil && !q.sharedWriter.authority.notifyReceiversEnabled {
+		return NotifyReceiverReceipt{}, &HTTPError{Status: http.StatusServiceUnavailable, Code: "notify_receivers_unavailable", Message: errSharedNotifyReceivers.Error()}
+	}
 	canary := completionWebhookEvent{ID: "receiver-canary/" + ID(), State: "canary"}
 	if failure := q.notifyDestinations.post(ctx, request.URL, canary); failure != "" {
 		return NotifyReceiverReceipt{}, &HTTPError{Status: 422, Code: "notify_canary_failed", Message: "canary delivery failed: " + notifySaw(failure) + "; the receiver was not registered"}
@@ -144,14 +146,11 @@ func (q *Queue) checkRetiredCompletionWebhooks() {
 	}
 }
 
-// operatorFindings reads only immutable startup findings and an atomic flag,
-// so status can call it without q.mu.
 func (q *Queue) operatorFindings() []string {
-	out := slices.Clone(q.stateDirFindings)
 	if q.retiredWebhooksPresent.Load() {
-		out = append(out, retiredWebhooksFinding)
+		return []string{retiredWebhooksFinding}
 	}
-	return out
+	return nil
 }
 
 func (a API) registerNotifyReceivers(mux *requestMux) {

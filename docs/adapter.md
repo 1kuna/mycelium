@@ -223,14 +223,29 @@ Receiver URLs are credentials. They live in the queue database's own
 downgrade and re-upgrade keeps them. Every SQLite file the queue opens for
 queue state (the database, its `-wal`, `-shm` and `-journal` files,
 shared-queue replicas, and cutover and rollback staging) is owner-only; the
-queue tightens existing files on open. Its directory must be private too: the
-queue refuses to start when other users can write the database directory or
-its `.uploads`, `.files` or `.joining` roots, and lists an operator finding
-when they can read them. Backups and copies carry the same secrets
+queue sets their mode to `0600` on open. At startup it sets the configured and
+resolved database parent directories and the default `.uploads`, `.files` and
+`.joining` roots to mode `0700`. It removes ACLs from these paths, including
+Linux default ACLs that new state would inherit. If the queue cannot tighten
+a path, the startup error identifies the path and its owner when known.
+Backups and copies carry the same secrets
 ([backups](operations.md#queue-backup-restore-and-relocation)). In a shared
 queue the full URL travels in the PostgreSQL change and snapshot payloads, so
 restrict grants on that database, treat its backups as credentials, and keep
 statement and parameter logging off for the queue's role.
+
+Keep shared receiver registration disabled during a rollout from members
+that predate receiver registration. Once every member and any rollback
+binary understands the `notify_receivers` row, enable it on the PostgreSQL
+authority database and restart the members so their connections pick it up.
+
+```sql
+ALTER DATABASE myce_queue SET myce.notify_receivers TO 'on';
+```
+
+Use the authority's actual database name. Enable the setting before cutover
+if the single queue already has registered receivers. Once receiver rows
+are committed, shared members must support them to join or catch up.
 
 ## Queue health notification
 
