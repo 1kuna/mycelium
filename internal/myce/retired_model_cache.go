@@ -12,11 +12,7 @@ import (
 // contents match the name and the queue still has a verified independent copy.
 var retiredModelFile = regexp.MustCompile(`^[0-9a-f]{16}-([0-9a-f]{64})\.model$`)
 
-func (w Worker) trimRetiredModelCache(ctx context.Context, dir string) error {
-	root := w.CacheRoot
-	if root == "" {
-		root = filepath.Join(dir, "model-cache")
-	}
+func (w Worker) trimRetiredModelCache(ctx context.Context, root string) error {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

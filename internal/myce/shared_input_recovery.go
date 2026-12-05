@@ -10,11 +10,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var errSharedRecoveryUnverified = errors.New("shared input recovery unverified")
 
-const sharedInputBlobRecoveryPath = "/api/workers/shared-input-blob-recovery"
+const (
+	sharedInputBlobRecoveryPath  = "/api/workers/shared-input-blob-recovery"
+	sharedInputBlobCustodyHeader = "X-Myce-Blob-Custody"
+)
 
 func (a API) registerSharedInputRecovery(mux *requestMux) {
 	mux.HandleFunc("GET /api/workers/shared-input-recovery", func(w http.ResponseWriter, r *http.Request) {
@@ -38,45 +42,36 @@ func (a API) registerSharedInputRecovery(mux *requestMux) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		w.Header().Set(sharedInputBlobCustodyHeader, "retained")
 		w.WriteHeader(http.StatusNoContent)
 	})
 }
 
 // A normal blob HEAD refreshes publication grace and can restore from trash.
-// Recovery evidence must come from a committed, verified copy outside cleanup,
-// without extending its retention or writing anything to the store.
+// Recovery evidence requires a verified copy that an existing committed
+// reference keeps. Publication grace alone cannot protect a worker's last copy.
 func (q *Queue) sharedInputBlobRecoverable(ctx context.Context, ref FileRef) bool {
 	index := q.publishedReads.Load()
 	if index == nil {
 		return false
 	}
-	store := index.capture.source.files
+	capture := index.capture
+	store := capture.source.files
 	if store == nil {
 		return false
 	}
 	path := store.blob(ref)
 	before, err := os.Lstat(path)
-	if err != nil || !before.Mode().IsRegular() || before.Size() != ref.SizeBytes || verifyFile(ctx, path, ref) != nil || !q.sharedTurnCurrent(ctx) {
+	if err != nil || !before.Mode().IsRegular() || before.Size() != ref.SizeBytes || !capture.keepsRecoveryBlob(ctx, ref, q.clock.Now()) {
 		return false
 	}
-	// Capture custody after hashing so ordinary check-ins during a large read
-	// cannot invalidate the proof. Walk the committed manifests off-lock.
-	capture := q.publishedReads.Load().capture
-	state, _, err := capture.generation.inputs(ctx)
-	if err != nil || capture.source.files != store {
+	if verifyFile(ctx, path, ref) != nil || !q.sharedTurnCurrent(ctx) {
 		return false
 	}
-	view := Queue{
-		s: state, environments: *capture.environments,
-		clock: observationClock{q.clock.Now()}, fileRetention: capture.source.fileRetention,
-	}
-	var flags fileReferenceFlags
-	view.visitFileReferences(func(file FileRef, state fileReferenceFlags, owner FileKeepingReference) {
-		if file.SHA256 == ref.SHA256 {
-			flags |= state
-		}
-	})
-	if flags&fileExpired != 0 {
+	// Refresh custody after hashing a large blob. A new queue publication may
+	// have removed its keeper or changed the store while the read ran.
+	capture = q.publishedReads.Load().capture
+	if capture.source.files != store || !capture.keepsRecoveryBlob(ctx, ref, q.clock.Now()) {
 		return false
 	}
 	after, err := os.Lstat(path)
@@ -88,6 +83,22 @@ func (q *Queue) sharedInputBlobRecoverable(ctx context.Context, ref FileRef) boo
 	latest := q.publishedReads.Load().capture
 	return ctx.Err() == nil && latest.generation == capture.generation && latest.source.files == store &&
 		latest.environments == capture.environments
+}
+
+func (capture *committedReadCapture) keepsRecoveryBlob(ctx context.Context, ref FileRef, now time.Time) bool {
+	state, _, err := capture.generation.inputs(ctx)
+	if err != nil {
+		return false
+	}
+	view := Queue{
+		s: state, environments: *capture.environments,
+		clock: observationClock{now}, fileRetention: capture.source.fileRetention,
+	}
+	var kept bool
+	view.visitFileReferences(func(file FileRef, flags fileReferenceFlags, _ FileKeepingReference) {
+		kept = kept || file.SHA256 == ref.SHA256 && flags&fileKept != 0
+	})
+	return kept
 }
 
 func (c Client) verifySharedInputBlob(ctx context.Context, ref FileRef) error {
@@ -103,6 +114,10 @@ func (c Client) verifySharedInputBlob(ctx context.Context, ref FileRef) error {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusNoContent {
 		return fileTransferError(response, "file transfer failed", c.clock().Now())
+	}
+	// An older queue's 204 certifies the hash without proving retention.
+	if response.Header.Get(sharedInputBlobCustodyHeader) != "retained" {
+		return errSharedRecoveryUnverified
 	}
 	return nil
 }

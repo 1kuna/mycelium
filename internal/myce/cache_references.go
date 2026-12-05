@@ -217,7 +217,9 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest, in
 		}
 		if r.Model != nil {
 			for name, model := range job.Spec.ModelSnapshots {
-				if model.Repo != r.Model.Repo || model.Revision != r.Model.Revision {
+				expected := job.ResolvedModelSnapshots[name]
+				sameRevision := model.Repo == r.Model.Repo && model.Revision == r.Model.Revision
+				if !sameRevision && expected != r.Key {
 					continue
 				}
 				// Pending attempts, preparation and host releases retain custody.
@@ -225,8 +227,12 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest, in
 				// need the original cache entry to recover its exact identity.
 				idle := (job.State == "queued" || job.State == "paused") &&
 					!held[job.ID] && !attemptReleasePending(job) && !checkpointMirrorsPending(job)
-				exactResume := !job.Spec.Resumable || job.Attempt == 0 || sha256Name.MatchString(job.ResolvedModelSnapshots[name])
-				if !independentSnapshot || !idle || !exactResume {
+				exactResume := !job.Spec.Resumable || job.Attempt == 0 || sha256Name.MatchString(expected)
+				// Hub provenance proves the declaration used to fetch this key.
+				// Another declaration can reuse the bytes by key without its Hub
+				// resolution producing the same manifest.
+				sameSource := expected != r.Key || snapshotIdentity(model) == snapshotIdentity(*r.Model)
+				if !independentSnapshot || !idle || !exactResume || !sameSource {
 					return true
 				}
 			}

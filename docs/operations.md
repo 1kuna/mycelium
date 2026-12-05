@@ -700,6 +700,15 @@ version 1 extension for the local OS and architecture. Use `--name` and
 in `extension.yaml`. Run `myce extension check` on the target worker to
 qualify it.
 
+### Retired resident model cache
+
+The running worker's disk sweep removes retired, single-file resident model
+copies once it verifies the file's digest and the queue confirms a matching
+blob is kept by a committed reference. It runs even above the disk floor.
+The worker preserves bundles and files whose only verified copy is local.
+Queue-owned copies follow normal file retention. Check the worker's disk
+inventory for the free-space change and confirm a fresh check-in.
+
 ### Shared interactive hosts
 
 A machine people also use can lend spare capacity. Read its external-memory

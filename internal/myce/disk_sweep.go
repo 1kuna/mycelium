@@ -47,11 +47,12 @@ type WorkerHygieneCollection struct {
 //  1. applies the queue's release and retention authority to every attempt
 //     folder, reclaiming released, superseded and expired ones at once;
 //  2. removes installer staging that a finished or newer update left;
-//  3. frees each volume to its target (sweepTarget plus any disk the queue
-//     asks for) from the caches, cheapest to rebuild first; only to hold the
-//     floor, and only once the caches can't, retained failure folders go
-//     too, oldest first, each rechecked with the queue just before removal;
-//  4. trims positively identified retired model copies and, at a measured cadence, inventories what Mycelium owns per volume.
+//  3. trims retired model copies with independent recovery and frees each
+//     volume to its target (sweepTarget plus any disk the queue asks for)
+//     from the caches, cheapest to rebuild first; only to hold the floor,
+//     and only once the caches can't, retained failure folders go too,
+//     oldest first, each rechecked with the queue just before removal;
+//  4. at a measured cadence, inventories what Mycelium owns per volume.
 //
 // Writers that need space call the same eviction pass (workerDiskBudget.free)
 // through admission.
@@ -96,6 +97,11 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 			if err != nil {
 				continue
 			}
+			for _, root := range roots {
+				if root.name == "models" {
+					retainErr = errors.Join(retainErr, w.trimRetiredModelCache(ctx, root.path))
+				}
+			}
 			// Only the floor may shrink retention. A waiting job or the queue's
 			// own store frees rebuildable caches alone.
 			var retained []diskBudgetCandidate
@@ -124,7 +130,6 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 			}
 			volumes = append(volumes, v)
 		}
-		retainErr = errors.Join(retainErr, w.trimRetiredModelCache(ctx, dir))
 		if inventory {
 			r = s.inventory(ctx, volumes)
 			r.NextAt = w.Clock.Now().Add(max(diskSweepInterval, w.Clock.Now().Sub(started)*10))
