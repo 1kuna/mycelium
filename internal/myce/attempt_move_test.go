@@ -232,6 +232,55 @@ func startedProduction(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 	return run
 }
 
+func TestReleasedSaveKeepsPublicationAcrossCheckins(t *testing.T) {
+	for _, m := range []Machine{machine("single-device", "fake"), m3Machine()} {
+		t.Run(m.ID, func(t *testing.T) {
+			q, clock := fixture(t)
+			m.MaxJobs = 1
+			m.Capabilities = append(m.Capabilities, localFilesProtocol, saveAndExitCapability)
+			s := spec("experiment")
+			s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+			run := startedProduction(t, q, m, s)
+			submit(t, q, spec("experiment"))
+			clock.Advance(time.Second)
+			demand := submit(t, q, spec("experiment"))
+			// Drive a scarce-host move so the younger of two equal-rank jobs
+			// can claim the slot while the stopped attempt publishes its save.
+			if err := q.update(func() error {
+				stop := q.preemption(demand, run.ID)
+				stop.Cause = scarceHostYieldCause
+				if !q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: scarceHostYieldCause, stop: stop, demand: &demand.Spec, why: "yielding"}) {
+					return errors.New("save-and-exit was not requested")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if next := assignedJob(machineCheck(t, q, m, run)); next != nil {
+				t.Fatalf("admitted %s before release", next.ID)
+			}
+			release := result(run, false)
+			release.ReleaseOnly, release.Interrupted = true, true
+			if err := q.Complete(release); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(time.Second)
+			reply, err := q.Checkin(Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol,
+				Attempts: []AttemptReport{{Execution: runExecution(run), Session: run.Session}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next := assignedJob(reply); next == nil || next.ID != demand.ID {
+				t.Errorf("released capacity did not go to the job that requested it: offer=%v", next)
+			}
+			machineCheck(t, q, m) // A snapshot without the publisher proves nothing about its files.
+			if pending := job(t, q, run.ID); pending.State != "stopping" || !pending.ReleaseConfirmed {
+				t.Fatalf("omission changed file custody: state=%s released=%t", pending.State, pending.ReleaseConfirmed)
+			}
+		})
+	}
+}
+
 func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
 	for _, mode := range []string{"plain", "stored", "leave-during-verification", "release-before-publication", "local-files-exit-before-signal"} {
 		t.Run(mode, func(t *testing.T) {

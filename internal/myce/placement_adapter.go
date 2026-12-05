@@ -472,7 +472,10 @@ func (q *Queue) releasedDemands() map[string]bool {
 	pending := map[string]bool{}
 	for _, j := range q.liveJobs() {
 		if stop := priorityStop(j); stop != nil && j.State == "stopping" && stop.Demand != "" {
-			pending[stop.Demand] = true
+			out[stop.Demand] = true
+			if !j.ReleaseConfirmed {
+				pending[stop.Demand] = true
+			}
 		}
 		if n := len(j.AttemptHistory); n > 0 {
 			if stop := j.AttemptHistory[n-1].PriorityStop; stop != nil && stop.Demand != "" {
