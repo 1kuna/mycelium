@@ -124,9 +124,6 @@ func (s *resolveSnapshot) planner(ctx context.Context) (*Queue, error) {
 		return nil, err
 	}
 	v.memoryPlanning = newMemoryPlanningCache()
-	v.observationScan = v.placementScan()
-	v.observationScan.observationOwner = v
-	v.observationScan.memory = v.memoryPlanning
 	return v, nil
 }
 

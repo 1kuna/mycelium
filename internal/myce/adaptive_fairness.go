@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"time"
+
+	"mycelium/internal/placement"
 )
 
 type fairScope [2]string
@@ -48,8 +50,24 @@ func (q *Queue) accountFairHistory(from, now time.Time) {
 		g.entries[key] = u
 		g.quantum = max(g.quantum, u.QuantumSeconds)
 	}
+	policy := q.placementPolicy()
+	usage := make(map[string]placement.ProjectUsage)
+	for _, j := range q.liveJobs() {
+		if j.State == "running" || j.State == "stopping" {
+			u := usage[j.Spec.Project]
+			u.Add(j.Spec.Priority == "experiment", j.Spec.Needs.MemoryGB)
+			usage[j.Spec.Project] = u
+		}
+	}
 	observeWait := func(j *Job) {
-		if j.State != "queued" || !dependencyReady(j) || cancelled(j) || q.capReason(j) != "" {
+		if j.State != "queued" || !dependencyReady(j) || cancelled(j) {
+			return
+		}
+		probe := placement.Job{Project: j.Spec.Project, Experiment: j.Spec.Priority == "experiment", DeclaredCardGB: j.Spec.Needs.MemoryGB}
+		if !j.Spec.Needs.cpuOnly() {
+			probe.Needs.Backends = []string{"any"}
+		}
+		if policy.ProjectHold(probe, usage[probe.Project]).Kind != "" {
 			return
 		}
 		since := j.WaitingSince
