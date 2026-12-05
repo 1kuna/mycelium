@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"mycelium/internal/myce"
@@ -29,12 +28,6 @@ func (a CLI) pause(ctx context.Context, action string, args []string) error {
 	}
 	if action == "pause" {
 		request.Project = *project
-		if strings.TrimSpace(request.Reason) == "" {
-			return errors.New("pause requires --reason TEXT")
-		}
-		if request.Yield && strings.TrimSpace(request.Project) == "" {
-			return errors.New("pause --yield requires --project NAME")
-		}
 		if request.ConfirmRestart && !request.Yield {
 			return errors.New("--confirm-restart requires --yield")
 		}

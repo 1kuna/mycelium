@@ -2,11 +2,9 @@ package myce
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"time"
 )
 
@@ -56,26 +54,11 @@ func (ack Cancellation) Released() bool {
 func (c Client) RequestWorkerLeave(ctx context.Context, name string, now bool) (bool, error) {
 	path := "/api/workers/" + url.PathEscape(name) + "/leave"
 	request := map[string]bool{"now": now}
-	if now {
-		return false, c.Call(ctx, http.MethodPost, path, request, nil)
-	}
 	var reply struct {
-		Waiting *bool `json:"waiting_for_non_resumable"`
+		Waiting bool `json:"waiting_for_non_resumable"`
 	}
-	if err := c.Call(ctx, http.MethodPost, path, request, &reply); err != nil {
-		return false, err
-	}
-	if reply.Waiting != nil {
-		return *reply.Waiting, nil
-	}
-	// The supported previous release replies with an acknowledgement only.
-	var snapshot Snapshot
-	if err := c.Call(ctx, http.MethodGet, "/api/status?view=snapshot", nil, &snapshot); err != nil {
-		return false, fmt.Errorf("worker is leaving but its running jobs could not be checked: %w", err)
-	}
-	return slices.ContainsFunc(snapshot.Jobs, func(job *Job) bool {
-		return job.Machine == name && job.State == "running" && !job.Spec.Resumable
-	}), nil
+	err := c.Call(ctx, http.MethodPost, path, request, &reply)
+	return reply.Waiting, err
 }
 
 // SetJobPause binds yielding and resuming to observed job state.

@@ -2,10 +2,7 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"flag"
-	"io"
 	"net/url"
 	"time"
 
@@ -17,12 +14,11 @@ const parityUsage = "usage: myce parity list --project P | add --project P --wor
 // parityCommand edits the project's own production approvals, which name
 // kinds of machine (MY-51), with the same authority the project uses to
 // submit (#1341, MY-44, MY-19).
-func parityCommand(ctx context.Context, args []string, out io.Writer) error {
+func (a CLI) parity(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "list" && args[0] != "add" && args[0] != "remove" {
 		return &ExitError{2, errors.New(parityUsage)}
 	}
-	f := flag.NewFlagSet("parity "+args[0], flag.ContinueOnError)
-	authority := bindAuthority(f)
+	f, authority := a.flags("parity " + args[0])
 	project := f.String("project", "", "project that owns the production work")
 	work := f.String("work", "", "exact work identity: kind:<name>, program:<type> or extension:<name>")
 	kind := f.String("kind", "", "kind of machine: OS, architecture and/or platform, e.g. cuda, mac or linux/amd64/cuda; add defaults to the kind the evidence ran as")
@@ -45,27 +41,15 @@ func parityCommand(ctx context.Context, args []string, out io.Writer) error {
 	if bad {
 		return &ExitError{2, errors.New(parityUsage)}
 	}
-	client, err := authority.client()
-	if err != nil {
-		return err
-	}
-	if client.HTTP != nil {
-		defer client.HTTP.CloseIdleConnections()
-	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var record myce.ProjectParity
 	request := myce.ParityRequest{Project: *project, Work: *work, Kind: *kind, Host: *host, Evidence: *evidence}
 	switch args[0] {
 	case "list":
-		err = client.Call(ctx, "GET", "/api/parity?project="+url.QueryEscape(*project), nil, &record)
+		return a.call(ctx, authority, "GET", "/api/parity?project="+url.QueryEscape(*project), nil)
 	case "add":
-		err = client.Call(ctx, "POST", "/api/parity", request, &record)
+		return a.call(ctx, authority, "POST", "/api/parity", request)
 	default:
-		err = client.Call(ctx, "POST", "/api/parity/remove", request, &record)
+		return a.call(ctx, authority, "POST", "/api/parity/remove", request)
 	}
-	if err != nil {
-		return err
-	}
-	return json.NewEncoder(out).Encode(record)
 }

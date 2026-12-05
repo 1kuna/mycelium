@@ -30,7 +30,7 @@ After a completion event, fetch and check accepted outputs.
 A waiting job carries one placement reason in `hold`. Follow `hold.next`.
 When a failed job carries a `finding`, its `action` gives the next step.
 `hold.detail` can include the measured requirement, a policy fence or a retry
-time. Use `myce resolve` to check compatibility before changing a submission.
+time. Use `myce spec check --resolve FILE` to check compatibility before changing a submission.
 
 | Kind | Meaning and next step |
 | --- | --- |
@@ -41,7 +41,7 @@ time. Use `myce resolve` to check compatibility before changing a submission.
 | `paused` | Paused by you. Resume the job when ready or wait for the pause to expire. |
 | `needs_you` | Review the input, requirements or policy detail. |
 | `needs_owner` | Send the job ID, attempt and reason to the host owner. |
-| `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce resolve`. |
+| `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce spec check --resolve FILE`. |
 
 The planner renamed `memory_wait` to `waiting_for_room`.
 

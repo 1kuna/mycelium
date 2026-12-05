@@ -430,7 +430,7 @@ role files. Follow the queue maintenance procedures before removing a queue.
 ## Recover a worker missing fleet runtime proof
 
 Use the verified signed candidate and the worker's exact saved config. Run
-`myce host drain HOST --wait` or preserve the existing drain or disable.
+`myce host drain HOST --wait` or preserve existing maintenance.
 Confirm `myce host status HOST` shows a fresh worker and `quiescent: true`.
 Keep admission closed throughout the install and coordinate with the owner of
 any existing drain or rollout.
@@ -638,8 +638,8 @@ The single SQLite queue stays authoritative until stage 3 of the
   teardown incidents on one card within an hour also quarantine it. Status shows
   `device_fault_*` health, or `fault_monitor_error` when the journal is
   unreadable (add the account to `systemd-journal`). After the driver or card is
-  repaired, clear it on that host with
-  `myce device clear-quarantine --state-dir WORKER_STATE --device ID`.
+  repaired, confirm that work and cleanup have settled on the host before
+  rebooting to clear the quarantine.
 - **Wait interrupted:** use the job ID from the saved receipt to run
   `myce wait JOB_ID` again. Its stdout contains terminal job states by default.
   `--json` streams queue observations, and `myce status JOB_ID --history`
@@ -675,11 +675,10 @@ queue host. Status shows the result of each.
 ### Hosts and devices
 
 ```sh
-myce host status HOST [--wait]
+myce host status HOST [--wait] [--history]
 myce host drain HOST [--wait] [--timeout 30s]     # finish running work, take no more
 myce host disable HOST [--stop] [--wait]          # take no more; --stop requeues running work
 myce host resume HOST                             # undo drain or disable
-myce host budget HOST --cpu-budget-cores N --memory-budget-gb GIB   # --dry-run to preview
 myce host placement HOST --last-resort=true|false # use only when nothing else fits
 myce host role HOST --role node|services|interactive
 myce host device disable HOST DEVICE --reason TEXT
@@ -687,17 +686,14 @@ myce host device enable HOST DEVICE
 ```
 
 Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Change a
-budget while the host is drained. With `--wait`, host maintenance reports whether the queue has
-confirmed that the host is quiescent. A timeout leaves custody as recorded by
-the queue.
+give-up deadlines still apply. Resume only maintenance you created. Host status shows current health, release,
+room, attempts and holds. Use `--history` to diagnose a fault with retained
+device evidence or worker telemetry. The previous queue returns its full
+report until upgraded. With `--wait`, host maintenance reports
+whether the queue has confirmed that the host is quiescent. A timeout leaves
+custody as recorded by the queue.
 
-### Exclusions and whole-machine validation
-
-`myce exclude add SELECTOR --reason TEXT` keeps new work off matching
-components; `exclude list` and `exclude remove SELECTOR` manage them. A selector
-is `host=NAME`, `host=NAME;devices=0,1`, `host=NAME;kind=gpu`, `platform=xpu`
-or `kind=gpu`.
+### Whole-machine validation
 
 To requalify one card after a release, submit the validation job with a
 device pin and `exclusive: device`:
@@ -735,9 +731,6 @@ projects:
     file_retention: 72h   # finished jobs release files after 3 days
 ```
 
-To correct a queued job's host RAM charge:
-`myce job resize --project NAME --host-memory-gb GIB --by WHO --reason TEXT JOB_ID...`.
-
 ### File store
 
 The queue's file store defaults to 100 GiB. Change its size, and protect part
@@ -751,11 +744,10 @@ myce install queue --config QUEUE_CONFIG --file-store-bytes 214748364800 \
 Use `myce env list` and `myce env get NAME` to inspect the environment
 catalog. Inspect checkpoint evidence with `myce status JOB_ID --history`.
 
-Submission resolves the selected entry or profile to a job spec, then archives
+Submission resolves the selected entry to a job spec, then archives
 its selected source. Use `myce run --class CLASS -- COMMAND` to set a job
 class for an inline command. Use
-`myce init` for new entries and `myce adapter convert` for existing
-profiles. Use `myce dev --workers N` to vary worker count in a disposable queue
+`myce init` for new entries. Use `myce dev --workers N` to vary worker count in a disposable queue
 with one fake GPU per worker. `myce extension init FOLDER` scaffolds an
 version 1 extension for the local OS and architecture. Use `--name` and
 `--gpu` to set its name and backend, then edit the command, check and outputs
@@ -778,13 +770,13 @@ entries.
 ### Shared interactive hosts
 
 A machine people also use can lend spare capacity. Read its external-memory
-history in [status](status.md), measure the extra RAM a representative owner
-burst needs (there is no default; leave the host drained until you have it),
-then:
+history in [status](status.md) and measure the extra RAM a representative owner
+burst needs. Drain the host with `myce host drain HOST --wait`. Set the CPU and
+memory allowances through the owner API at `POST /api/hosts/HOST/maintenance`
+with `action: budget`, `cpu_budget_cores`, and `memory_budget_gb`. Then apply
+the measured reserve and resume the host:
 
 ```sh
-myce host drain HOST --wait
-myce host budget HOST --cpu-budget-cores LIGHT_CORES --memory-budget-gb ALLOWANCE_GIB
 myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
 myce host resume HOST
 ```

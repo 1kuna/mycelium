@@ -294,7 +294,7 @@ Ten items, keeping their numbers and tracking issues. Items 1, 2, 3 and 10
 are in flight and continue; what changes for each is stated. Items 4 to 9
 change method from replace-and-delete to rewrite-and-swap. Sizes: S is days
 for one worker, M about a week, L longer or several workers. Every item
-reports the three numbers from [MY-52](DECISIONS.md#my-52), read from `myce efficiency`, and
+reports the three numbers from [MY-52](DECISIONS.md#my-52) and
 its line count, before and after.
 
 ### 1. Clear the ground: cuts that need no redesign
@@ -572,7 +572,7 @@ a 2,276-line operations runbook, and status that prints internals.
 **Change and method.** Four rewrites, each swapped on its own.
 
 - **CLI** (15,100 to 3,000). A thin client: a command parses its own
-  flags, calls one route and prints. One `myce wait`. Profiles fold into
+  flags, calls the existing API and prints. Queue decisions stay on the server. One `myce wait`. Profiles fold into
   adapter entries. It talks to the existing routes, so it can start once
   the census is posted and swap at any release.
 - **Install, upgrade, membership** (13,300 to 4,000). One install that

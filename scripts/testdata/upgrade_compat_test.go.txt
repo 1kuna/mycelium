@@ -101,12 +101,9 @@ func TestUpgradeCompatProcess(t *testing.T) {
 		defer q.Close()
 		claimSpec := Spec{Project: "rollback", Class: "experiment"}
 		claimFile := FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
-		claimReceipt := filepath.Join(root, "input-claim.id")
+		const claimID = "pre-upgrade-claim"
 		if mode == "queue-rollback-claim" {
-			claim := upgradeInputClaim(t, ctx, q, claimSpec, claimFile)
-			if err := os.WriteFile(claimReceipt, []byte(claim), 0600); err != nil {
-				t.Fatal(err)
-			}
+			seedUpgradeClaim(t, q, claimID, claimSpec, claimFile)
 			return
 		}
 		if mode == "queue-rollback-seed" {
@@ -147,11 +144,7 @@ func TestUpgradeCompatProcess(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		claimID, err := os.ReadFile(claimReceipt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		claim := q.s.FileInputClaims[string(claimID)]
+		claim := q.s.FileInputClaims[claimID]
 		if claim.ID == "" || claim.Project != claimSpec.Project || claim.File != claimFile || claim.At.IsZero() || claim.Released {
 			t.Fatal("reopen lost input claim custody")
 		}
@@ -176,7 +169,7 @@ func TestUpgradeCompatProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		if mode == "queue-rollback-previous" {
-			upgradeInputClaim(t, ctx, q, claimSpec, previousFile)
+			seedUpgradeClaim(t, q, "rollback-claim", claimSpec, previousFile)
 			want := ""
 			if _, known := reflect.TypeFor[Spec]().FieldByName("MemoryLimitGB"); known {
 				want = "2.5"
@@ -210,21 +203,16 @@ func TestUpgradeCompatProcess(t *testing.T) {
 	}
 }
 
-// upgradeInputClaim asks for an input claim the way a client does. The
-// previous release stores one; the candidate keeps files by reference and
-// stores none, so only previous-release phases create claim rows.
-func upgradeInputClaim(t *testing.T, ctx context.Context, q *Queue, s Spec, file FileRef) string {
+// Rollback must preserve stored claims from older queues. Seed those records
+// through the queue's writer because r6.74's HTTP receipt creates no row.
+func seedUpgradeClaim(t *testing.T, q *Queue, id string, s Spec, file FileRef) {
 	t.Helper()
-	server := httptest.NewServer(API{q, "upgrade-fixture"}.Handler())
-	defer server.Close()
-	var claim struct {
-		ID string `json:"id"`
+	if err := q.update(func() error {
+		q.editInputClaims(id)[id] = FileInputClaim{ID: id, Project: s.Project, Class: s.Class, File: file, At: q.clock.Now()}
+		return nil
+	}); err != nil {
+		t.Fatal("seed stored input claim", err)
 	}
-	client := Client{URL: server.URL, Token: "upgrade-fixture"}
-	if err := client.Call(ctx, "POST", "/api/files/input-claims", map[string]any{"project": s.Project, "class": s.Class, "file": file}, &claim); err != nil || claim.ID == "" {
-		t.Fatal("input claim", claim.ID, err)
-	}
-	return claim.ID
 }
 
 type upgradeClock struct{}

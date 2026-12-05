@@ -330,7 +330,7 @@ func expectedSize(j *Job, platform string, cards int) size {
 			}
 			// The duration is the last measured one (the queue's
 			// lastAcceptedSeconds); a run without one teaches none.
-			if !s.durationKnow && r.Took > 0 {
+			if !j.Unbounded && !s.durationKnow && r.Took > 0 {
 				s.duration, s.durationKnow = r.Took, true
 			}
 			if n++; n > window {

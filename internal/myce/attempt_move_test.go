@@ -281,6 +281,34 @@ func TestReleasedSaveKeepsPublicationAcrossCheckins(t *testing.T) {
 	}
 }
 
+func TestPriorityReleaseKeepsQueueOrder(t *testing.T) {
+	q, clock := fixture(t)
+	m := machine("single-device", "fake")
+	m.MaxJobs = 1
+	run := startedProduction(t, q, m, spec("experiment"))
+	demand := submit(t, q, spec("production"))
+	clock.Advance(time.Second)
+	front := submit(t, q, spec("production"))
+	if err := q.update(func() error {
+		if stop := priorityStop(q.s.Jobs[run.ID]); stop == nil || stop.Cause != priorityPreemptionCause || stop.Demand != demand.ID {
+			return errors.New("the first production job did not request the priority stop")
+		}
+		q.s.Front++
+		q.touchJob(front.ID).Front = q.s.Front
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	release := result(run, false)
+	release.ReleaseOnly, release.Interrupted = true, true
+	if err := q.Complete(release); err != nil {
+		t.Fatal(err)
+	}
+	if next := assignedJob(machineCheck(t, q, m)); next == nil || next.ID != front.ID {
+		t.Fatalf("released capacity did not go to the production job at the front: offer=%v", next)
+	}
+}
+
 func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
 	for _, mode := range []string{"plain", "stored", "leave-during-verification", "release-before-publication", "local-files-exit-before-signal"} {
 		t.Run(mode, func(t *testing.T) {
