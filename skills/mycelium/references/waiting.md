@@ -27,7 +27,8 @@ After a completion event, fetch and check accepted outputs.
 
 ## Holds
 
-A waiting job carries one placement reason in `hold`. Follow `hold.next`.
+For a queued job, read its current wait reason. Host memory shows
+the latest observed room. Follow `hold.next`.
 When a failed job carries a `finding`, its `action` gives the next step.
 `hold.detail` can include the measured requirement, a policy fence or a retry
 time. Use `myce spec check --resolve FILE` to check compatibility before changing a submission.

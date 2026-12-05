@@ -117,7 +117,7 @@ kept = sorted(int(p.name.removeprefix("generation-")) for p in checkpoint.direct
 while accepted() < 5:
     time.sleep(.01)
 `, root}
-	client := d.Client()
+	client := d.client
 	var submitted Job
 	if err := client.Call(ctx, "POST", "/api/jobs", s, &submitted); err != nil {
 		t.Fatal(err)
