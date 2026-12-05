@@ -487,6 +487,9 @@ func recoveredCustodianTeardown(s *workerStore, now time.Time) teardownMark {
 			}
 		}
 	}
+	if len(mark.times) > 0 {
+		mark.use = readCustodianDeviceUse(custodianDir(s.dir), id)
+	}
 	return mark
 }
 

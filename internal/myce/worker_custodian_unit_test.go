@@ -6,7 +6,45 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestDeviceFaultRecoveredCustodianUsesPayloadCustody(t *testing.T) {
+	now := time.Unix(100, 0)
+	faultAt := now.Add(-2 * time.Second)
+	job := Job{ID: ID(), Attempt: 1, Machine: "worker", Session: "session", AllocatedDevices: []string{"0"}}
+	id := ID()
+	state := workerState{Job: &job, Session: job.Session, Identity: ID(), Custodian: id}
+	spool := filepath.Join(t.TempDir(), "spool")
+	dir := custodianDir(spool)
+	for _, path := range []string{spool, dir} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := custodianSnapshot{Protocol: custodianProtocol, ID: id, Started: true, State: state}
+	if err := saveWorkerJSON(dir, custodianName(id, "snapshot"), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	outcome := memberOutcome{Exit: &memberExit{ObservedAt: now.Add(-time.Second)}}
+	if err := saveWorkerJSON(spool, state.Identity+".outcome.json", outcome); err != nil {
+		t.Fatal(err)
+	}
+	store := &workerStore{dir: spool, state: state}
+	mark := recoveredCustodianTeardown(store, now)
+	if len(mark.times) != 1 || len(faultOwners([]teardownMark{mark}, "0", faultAt, nil)) != 0 {
+		t.Fatal("recovered authorization and teardown alone cannot prove device use")
+	}
+	spans := []deviceUseSpan{{Start: now.Add(-3 * time.Second), End: outcome.Exit.ObservedAt}}
+	if err := saveWorkerJSON(dir, custodianName(id, "device-use"), spans); err != nil {
+		t.Fatal(err)
+	}
+	mark = recoveredCustodianTeardown(store, now)
+	owners := faultOwners([]teardownMark{mark}, "0", faultAt, nil)
+	if len(owners) != 1 || owners[0].ID != job.ID || owners[0].Attempt != job.Attempt {
+		t.Fatalf("recovered fault owner = %+v", owners)
+	}
+}
 
 func TestCustodianRejectsUnprovedIdentity(t *testing.T) {
 	j := Job{ID: ID(), Attempt: 2, Machine: "worker", Session: "session"}
