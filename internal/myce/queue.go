@@ -1724,6 +1724,11 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	q.maintainStartDeadlines()
 	q.maintainExtensionQualifications()
 	operatorMatched := q.refundOperatorStop(r)
+	if r.fileTransfer.Conversion != nil {
+		if j, err := q.current(r); err == nil {
+			retainCheckpointConversion(j, r.fileTransfer.Conversion)
+		}
+	}
 	if r.ReleaseOnly {
 		if r.ReleasePending {
 			return errors.New("release-only acknowledgement cannot be pending")
@@ -2670,7 +2675,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		return reply
 	}
 	if j.Session == report.Session {
-		retainCheckpointConversion(j, report.checkpointConversionFailure)
+		retainCheckpointConversion(j, report.fileTransfer.Conversion)
 	}
 	if !j.FileTransport && j.Spec.ResumeCompatibility != nil && report.Progress > 0 {
 		// Worker-local publication evidence; final yield still verifies the

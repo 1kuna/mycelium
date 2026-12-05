@@ -137,6 +137,15 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 	return files, false, err
 }
 
+// A direct copy can resolve the file-store refusal. If it fails, keep the
+// refusal evidence without changing how callers handle the direct copy error.
+type directCheckpointTransferError struct {
+	error
+	refusal *HTTPError
+}
+
+func (e *directCheckpointTransferError) Unwrap() error { return e.error }
+
 func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckpoint, migration bool) error {
 	publication := w.fileCheckpointPublication(j, save, migration)
 	path := attemptCheckpoint(j)
@@ -171,11 +180,14 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 			var capacity *HTTPError
 			if canUseNAS && errors.As(err, &capacity) && capacity.Code == "file_store_capacity" {
 				if !migration {
-					return w.sendDirectCheckpoint(ctx, j, publication)
+					if err := w.sendDirectCheckpoint(ctx, j, publication); err != nil {
+						return &directCheckpointTransferError{err, capacity}
+					}
+					return nil
 				}
 				request := checkpointDirectRequest{checkpointPublication: publication, CheckOnly: true}
 				if _, err := w.Client.requestDirectCheckpoint(ctx, request); err != nil {
-					return err
+					return &directCheckpointTransferError{err, capacity}
 				}
 				return errCheckpointMigrationDeferred
 			}

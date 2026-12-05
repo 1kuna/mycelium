@@ -57,7 +57,8 @@ type workerState struct {
 	IsolationWarning   *Execution         `json:"isolation_warning,omitempty"`
 	// Written with cleared custody only after the queue confirms terminal,
 	// released publication. Survives a restart before scratch retention runs.
-	PublishedAttempt *Execution `json:"published_attempt,omitempty"`
+	PublishedAttempt *Execution              `json:"published_attempt,omitempty"`
+	FileTransfer     filePublicationEvidence `json:"file_transfer_outcome,omitzero"`
 
 	LaunchOutcome   string                 `json:"launch_outcome,omitempty"`
 	Attempts        []string               `json:"attempts,omitempty"`
@@ -106,7 +107,7 @@ type workerStore struct {
 	environmentLogs       checkpointIO[bool]
 	fileError             string
 	fileProgress          checkpointIO[int64]
-	fileFinish            checkpointIO[Result]
+	fileFinish            checkpointIO[fileResultPublication]
 	fileGeneration        int64
 	extensionFiles        checkpointIO[stagedInputs]
 	checkpointUnavailable bool

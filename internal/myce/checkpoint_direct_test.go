@@ -57,8 +57,23 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	if !errors.Is(err, errDeliveryDestination) {
 		t.Fatalf("publication without worker NAS mount: %v", err)
 	}
+	// A detached launch carries only a generic Result after the error is
+	// folded into its runtime cause. Read the typed evidence from its snapshot.
+	dir, id := t.TempDir(), ID()
+	custodian := &workerStore{state: workerState{Job: &workerJob, Session: run.Session}}
+	custodian.state.Result = custodianStartFailure(custodian, workerJob, err, func() {})
+	snapshot := custodianSnapshot{Protocol: custodianProtocol, ID: id, Finished: true, State: custodian.state}
+	if err := saveWorkerJSON(dir, custodianName(id, "snapshot"), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	reader := &attemptCustodian{dir: dir, id: id}
+	if err := reader.read(workerJob); err != nil {
+		t.Fatal(err)
+	}
+	supervisor := &workerStore{}
+	reader.updateStore(supervisor)
 	report := AttemptReport{Execution: Execution{ID: run.ID, Attempt: run.Attempt}, Session: run.Session,
-		Started: true, checkpointConversionFailure: checkpointConversionFailure(err)}
+		Started: true, fileTransfer: supervisor.state.FileTransfer}
 	if _, err := w.checkin(ctx, Checkin{Machine: w.Machine, Attempts: []AttemptReport{report}}); err != nil {
 		t.Fatal(err)
 	}

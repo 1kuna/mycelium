@@ -735,6 +735,7 @@ type Machine struct {
 	MaxJobs                     int                   `json:"max_jobs,omitempty"`
 	AdmissionReason             string                `json:"admission_reason,omitempty"`
 	FileTransferError           string                `json:"file_transfer_error,omitempty"`
+	FileTransfer                fileTransferOutcome   `json:"file_transfer_outcome,omitzero"`
 	ResultPublications          []ResultPublication   `json:"result_publications,omitempty"`
 	FaultMonitorError           string                `json:"fault_monitor_error,omitempty"`
 	CapabilityProfile           *CapabilityProfile    `json:"capability_profile,omitempty"`
@@ -916,7 +917,7 @@ type Reply struct {
 // AttemptReport binds heartbeat, progress and Started to an exact execution.
 // Collections have no wire cardinality limit; admission remains in the planner.
 type AttemptReport struct {
-	checkpointConversionFailure *CheckpointConversionFailure // Advisory header for strict predecessor queues.
+	fileTransfer filePublicationEvidence // Advisory header for strict predecessor queues.
 
 	OwnerFrozen               bool `json:"owner_frozen,omitempty"`
 	memoryShadow              *shadowAttemptReading
@@ -951,6 +952,8 @@ type AttemptDirective struct {
 	PriorityStop *PriorityPreemption `json:"priority_stop,omitempty"`
 }
 type Result struct {
+	fileTransfer filePublicationEvidence // Advisory header for strict predecessor queues.
+
 	ResolvedModelSnapshots     map[string]string           `json:"resolved_model_snapshots,omitempty"`
 	ModelSnapshotResumeMissing *ModelSnapshotResumeMissing `json:"model_snapshot_resume_missing,omitempty"`
 

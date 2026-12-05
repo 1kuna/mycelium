@@ -162,7 +162,13 @@ func (w Worker) prepareFileCheckpoint(ctx context.Context, j Job, stateDir strin
 	}
 	return dest, nil
 }
-func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Result, parent string, metadata ...string) (finished Result, err error) {
+
+type fileResultPublication struct {
+	result   Result
+	transfer filePublicationEvidence
+}
+
+func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Result, parent string, outcome *filePublicationEvidence, metadata ...string) (finished Result, err error) {
 	done := w.Client.publication.begin(w.Client.clock(), "filesystem/checkpoint_publication")
 	defer done()
 	step, outputName := "checkpoint_publication", ""
@@ -188,6 +194,7 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 		}()
 	}
 	generation, err := w.publishFileCheckpointContext(ctx, j, parent)
+	*outcome = filePublicationOutcome(err)
 	done()
 	if errors.Is(err, os.ErrNotExist) {
 		// Checkpoint files live in the worker's own spool, so a missing one
@@ -217,6 +224,7 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 	// sockets and reconciles accepted offsets without restarting finalization.
 	ctx = withFileStoreAttempt(ctx, j)
 	output, terminal, err := w.publishOutputFiles(ctx, j, parent, &step, &outputName)
+	*outcome = filePublicationOutcome(err)
 	if terminal {
 		return finalizationResult(result, step, outputName, err, true), nil
 	}

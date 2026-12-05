@@ -131,7 +131,7 @@ func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
 			t.Fatalf("replaced = %v, conversion error = %v", replaced, err)
 		}
 		report := AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session,
-			Started: true, checkpointConversionFailure: checkpointConversionFailure(err)}
+			Started: true, fileTransfer: filePublicationOutcome(err)}
 		if _, err := w.checkin(ctx, Checkin{Machine: w.Machine, Attempts: []AttemptReport{report}}); err != nil {
 			t.Fatal(err)
 		}

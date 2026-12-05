@@ -550,6 +550,9 @@ func (g *attemptCustodian) updateStore(s *workerStore) {
 	s.state.Preparation, s.state.CustodyID = v.Preparation, v.CustodyID
 	s.state.Accelerator, s.state.StopGrace = v.Accelerator, v.StopGrace
 	s.state.LaunchOutcome = v.LaunchOutcome
+	if v.FileTransfer.Conversion != nil {
+		s.state.FileTransfer.Conversion = v.FileTransfer.Conversion
+	}
 }
 
 func (g *attemptCustodian) detach() {
@@ -931,6 +934,7 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 }
 
 func custodianStartFailure(s *workerStore, j Job, err error, cancelPreparation context.CancelFunc) *Result {
+	s.recordCheckpointConversion(err)
 	if err == nil || retryableAttemptStart(err) && !s.checkpointUnavailable {
 		return nil
 	}

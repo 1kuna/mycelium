@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -395,37 +394,4 @@ func safeCheckpointConversionFailure(failure *CheckpointConversionFailure) *Chec
 		}
 	}
 	return &value
-}
-
-// Keep advisory diagnostics outside the strict check-in body so a predecessor
-// queue sees the same heartbeat. Indices bind to the body of this request.
-const checkpointConversionHeader = "X-Myce-Checkpoint-Conversion"
-
-func encodeCheckpointConversions(attempts []AttemptReport) string {
-	var failures map[int]*CheckpointConversionFailure
-	for i, report := range attempts {
-		if report.checkpointConversionFailure != nil {
-			if failures == nil {
-				failures = make(map[int]*CheckpointConversionFailure)
-			}
-			failures[i] = safeCheckpointConversionFailure(report.checkpointConversionFailure)
-		}
-	}
-	if len(failures) == 0 {
-		return ""
-	}
-	data, _ := json.Marshal(failures)
-	return string(data)
-}
-
-func decodeCheckpointConversions(attempts []AttemptReport, header string) {
-	var failures map[int]*CheckpointConversionFailure
-	if header == "" || json.Unmarshal([]byte(header), &failures) != nil {
-		return
-	}
-	for i, failure := range failures {
-		if i >= 0 && i < len(attempts) {
-			attempts[i].checkpointConversionFailure = safeCheckpointConversionFailure(failure)
-		}
-	}
 }

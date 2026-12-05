@@ -142,14 +142,7 @@ func finalizationErrorFor(step, output string, err error) error {
 		d.Error = "wrong_type"
 	}
 	var response *HTTPError
-	responseError := err
-	// Folder preflight deliberately keeps limit_exceeded as its terminal class.
-	// Its wrapper retains the HTTP refusal locally without implementing Unwrap.
-	var limit outputLimitError
-	if errors.As(err, &limit) {
-		responseError = limit.cause
-	}
-	if errors.As(responseError, &response) {
+	if errors.As(err, &response) {
 		if d.Error != "limit_exceeded" {
 			d.Error = "http_error"
 		}
