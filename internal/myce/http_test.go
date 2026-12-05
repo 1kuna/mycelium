@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -43,7 +46,34 @@ func TestClientHistoryStreaming(t *testing.T) {
 	}
 }
 
-type historySignalWriter struct{ first chan struct{} }
+func TestClientStatusAdviceStreamsWithoutChangingSpec(t *testing.T) {
+	const head = `{"jobs":[`
+	const rest = `{"hold":{"next":"run myce exclude remove host=example"},"spec":{"env":{"next":"run myce exclude remove host=example"}},"revision":9007199254740993}]}`
+	const want = head + `{"hold":{"next":"use the owner API to remove exclusion host=example"},"spec":{"env":{"next":"run myce exclude remove host=example"}},"revision":9007199254740993}]}`
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	out := &historySignalWriter{first: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- copyJSONDocument(StatusJSONWriter{Writer: out}, reader) }()
+	if _, err := io.WriteString(writer, head); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-out.first:
+	case <-time.After(time.Second):
+		t.Fatal("status output buffered the document")
+	}
+	_, _ = io.WriteString(writer, rest)
+	_ = writer.Close()
+	if err := <-done; err != nil || out.String() != want {
+		t.Fatalf("status = %s, error = %v", out.String(), err)
+	}
+}
+
+type historySignalWriter struct {
+	bytes.Buffer
+	first chan struct{}
+}
 
 func (w *historySignalWriter) Write(b []byte) (int, error) {
 	select {
@@ -51,7 +81,43 @@ func (w *historySignalWriter) Write(b []byte) (int, error) {
 	default:
 		close(w.first)
 	}
-	return len(b), nil
+	return w.Buffer.Write(b)
+}
+
+func TestClientRetryReadPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path string
+		status, calls      int
+	}{
+		{"get", http.MethodGet, "/api/status", 500, 2},
+		{"head", http.MethodHead, "/api/ping", 502, 2},
+		{"query post", http.MethodPost, "/api/resolve", 504, 2},
+		{"write", http.MethodPost, "/api/jobs", 500, 1},
+		{"keyed write", http.MethodPost, "/api/extensions", 500, 1},
+		{"refused read", http.MethodGet, "/api/status", 403, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, `{"code":"internal","error":"fixture"}`)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+			c := Client{URL: server.URL, Pause: func(context.Context, time.Duration) error { return nil }}
+			err := c.Call(t.Context(), tc.method, tc.path, nil, nil)
+			var api *HTTPError
+			if tc.calls == 2 && err != nil || tc.calls == 1 && (!errors.As(err, &api) || api.Status != tc.status) {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			if got := int(calls.Load()); got != tc.calls {
+				t.Fatalf("requests = %d, want %d", got, tc.calls)
+			}
+		})
+	}
 }
 
 func TestAPIAuthenticationAndFlow(t *testing.T) {

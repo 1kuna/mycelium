@@ -59,7 +59,9 @@ func (a CLI) status(ctx context.Context, args []string) error {
 	}
 	defer c.close()
 
-	encoder := json.NewEncoder(a.Out)
+	jsonOut := myce.StatusJSONWriter{Writer: a.Out}
+	encoder := json.NewEncoder(jsonOut)
+	a.Out = myce.StatusTextWriter{Writer: a.Out}
 	if !*asJSON {
 		encoder.SetIndent("", "  ")
 	}
@@ -72,7 +74,6 @@ func (a CLI) status(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		job.RefreshStatusAdvice()
 		if *asJSON || *history {
 			return encoder.Encode(job)
 		}
@@ -102,7 +103,7 @@ func (a CLI) status(ctx context.Context, args []string) error {
 		path += "?" + query.Encode()
 	}
 	if *asJSON && (*history || query.Get("sections") != "") {
-		return c.Call(ctx, http.MethodGet, path, nil, a.Out)
+		return c.Call(ctx, http.MethodGet, path, nil, jsonOut)
 	}
 	var raw json.RawMessage
 	if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
@@ -112,7 +113,6 @@ func (a CLI) status(ctx context.Context, args []string) error {
 	if !*history {
 		var view myce.CompactStatus
 		if err := json.Unmarshal(raw, &view); err == nil && view.Hyphas != nil {
-			view.RefreshStatusAdvice()
 			if *asJSON {
 				view.Local = c.Local
 				return encoder.Encode(view)

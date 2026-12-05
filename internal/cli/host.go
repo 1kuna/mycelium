@@ -127,11 +127,10 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	if status == nil {
 		return err
 	}
-	status.RefreshStatusAdvice()
 	if action == "status" && !wait && !status.Healthy {
 		err = hostStatusError(*status)
 	}
-	if encodeErr := json.NewEncoder(a.Out).Encode(status); encodeErr != nil {
+	if encodeErr := json.NewEncoder(myce.StatusJSONWriter{Writer: a.Out}).Encode(status); encodeErr != nil {
 		return encodeErr
 	}
 	return err
@@ -144,5 +143,5 @@ func hostStatusError(status myce.HostMaintenanceStatus) error {
 	if status.State != "degraded" {
 		return errors.New("host health incomplete: missing, stale or inconsistent worker evidence")
 	}
-	return failure(3, "host degraded: "+strings.Join(status.DegradedReasons(), "; "))
+	return failure(3, "host degraded: "+myce.StatusAdvice(strings.Join(status.DegradedReasons(), "; ")))
 }

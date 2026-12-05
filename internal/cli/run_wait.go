@@ -46,7 +46,7 @@ func (a CLI) followRunJob(ctx context.Context, c myce.Client, receipt *myce.Job,
 	defer cancel()
 	id := receipt.ID
 	job, err := c.WatchRun(ctx, receipt, func(state myce.WaitState) error {
-		_, err := fmt.Fprintln(a.Err, redact(state.ID+" "+state.StatusLine(), c.Token))
+		_, err := fmt.Fprintln(myce.StatusTextWriter{Writer: a.Err}, redact(state.ID+" "+state.StatusLine(), c.Token))
 		return err
 	}, func(chunk myce.Log) error {
 		_, err := io.WriteString(a.Out, chunk.Text)
@@ -62,7 +62,7 @@ func (a CLI) followRunJob(ctx context.Context, c myce.Client, receipt *myce.Job,
 		return err
 	}
 	if job.State != "succeeded" {
-		return failure(job.CommandExitCode(), job.ID+" "+myce.JobStatusLine(job))
+		return failure(job.CommandExitCode(), job.ID+" "+myce.StatusAdvice(myce.JobStatusLine(job)))
 	}
 	if outDir == "" {
 		return nil

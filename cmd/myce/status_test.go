@@ -152,6 +152,47 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 	}
 }
 
+func TestStatusAdviceWithR674Queue(t *testing.T) {
+	// r6.74 projects maintenanceHold.Next into compact rows and keeps
+	// Hold.Next in per-job, sections and full-history documents.
+	const old = "operator: run myce exclude remove host=example when maintenance is done"
+	const want = "operator: use the owner API to remove exclusion host=example when maintenance is done"
+	job := fmt.Sprintf(`{"id":"waiting-job","state":"queued","hold":{"kind":"host_disabled","reason":"host is disabled for planned maintenance","next":%q},"spec":{"name":"example"}}`, old)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case "/api/status":
+			fmt.Fprintf(w, `{"hyphas":[],"jobs":[{"id":"waiting-job","state":"queued","reason":"host is disabled for planned maintenance","next":%q}]}`, old)
+		case "/api/jobs/waiting-job?view=status", "/api/jobs/waiting-job":
+			fmt.Fprint(w, job)
+		case "/api/status?compact_evidence=true&sections=jobs", "/api/status?detail=full&jobs=all":
+			fmt.Fprintf(w, `{"hyphas":[],"jobs":[%s]}`, job)
+		default:
+			t.Errorf("unexpected request %s", r.URL.RequestURI())
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	for name, flags := range map[string][]string{
+		"compact text": nil,
+		"compact JSON": {"--json"},
+		"job text":     {"waiting-job"},
+		"job JSON":     {"--json", "waiting-job"},
+		"job history":  {"--history", "waiting-job"},
+		"job sections": {"--json", "--sections", "jobs"},
+		"JSON history": {"--json", "--history", "--jobs", "all"},
+		"text history": {"--history", "--jobs", "all"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"status", "--queue", server.URL, "--token", "test-only"}, flags...)
+			out, _, err := captureUsageOutput(t, args)
+			requireNoError(t, err)
+			if !strings.Contains(out, want) || strings.Contains(out, "myce exclude remove") {
+				t.Errorf("expected adapted advice, got %s", out)
+			}
+		})
+	}
+}
+
 func TestStatusReportsLocalHealthDuringQueueOutage(t *testing.T) {
 	home := t.TempDir()
 	dir := filepath.Join(home, ".local", "share", "mycelium", "worker")

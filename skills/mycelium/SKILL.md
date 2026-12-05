@@ -179,6 +179,7 @@ file. `upload_stalled` means the transfer timed out and is retrying.
 the next action when the queue has one. Read it once and follow the action.
 `--history` shows the retained evidence as JSON, including attempt history.
 `--json` alone gives the current job record. A missing field is unknown.
+All status views express queue advice using the installed CLI's commands.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
@@ -205,7 +206,9 @@ store memory evidence under that field.
 myce result JOB_ID --out DIR
 ```
 
-It downloads accepted output and verifies each file. Fetch within 72 hours
+It downloads accepted output and verifies each file. `myce result` and
+`myce run --out DIR` retry transient result reads within the command's deadline.
+Fetch within 72 hours
 (the default retention), then check the content against your task. [Results](references/results.md)
 covers failed-attempt files and large outputs.
 

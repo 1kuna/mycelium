@@ -38,7 +38,7 @@ func (a CLI) wait(ctx context.Context, args []string) error {
 	if err != nil {
 		return &ExitError{2, err}
 	}
-	encoder := json.NewEncoder(a.Out)
+	encoder := json.NewEncoder(myce.StatusJSONWriter{Writer: a.Out})
 	err = c.WaitJobs(ctx, auth.client, f.Args(), *timeout, myce.WaitObserver{
 		Connection: func(err error) {
 			if err == nil {
@@ -52,9 +52,7 @@ func (a CLI) wait(ctx context.Context, args []string) error {
 				return nil
 			}
 			if *asJSON {
-				job := state.Job()
-				job.RefreshStatusAdvice()
-				return encoder.Encode(job)
+				return encoder.Encode(state.Job())
 			}
 			out := a.Err
 			if state.Terminal() {
@@ -63,7 +61,7 @@ func (a CLI) wait(ctx context.Context, args []string) error {
 			if placement {
 				fmt.Fprintln(a.Err, state.ID, "placement notice:", state.PlacementNotice.String())
 			}
-			_, err := fmt.Fprintln(out, state.ID, state.StatusLine())
+			_, err := fmt.Fprintln(myce.StatusTextWriter{Writer: out}, state.ID, state.StatusLine())
 			return err
 		},
 	})

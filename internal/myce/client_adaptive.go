@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"syscall"
 	"time"
@@ -512,6 +513,24 @@ func retryTransient(err error) bool {
 		}
 		return api.Status == 408 || api.Status == 429 || api.Status == 500 || api.Status == 502 || api.Status == 503 || api.Status == 504
 	}
+	return retryTransport(err)
+}
+
+// RetryStatusRead classifies failures of idempotent reads. The HTTP status
+// controls recovery even if the server names a new internal failure code.
+func RetryStatusRead(err error) bool {
+	if err == nil || IsTLSIdentityError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var api *HTTPError
+	if errors.As(err, &api) {
+		return api.Code != "job_reply_invalid" && (api.Status >= 500 && api.Status < 600 || api.Status == 408 || api.Status == 429)
+	}
+	var transport *url.Error
+	return !errors.Is(err, http.ErrSchemeMismatch) && (errors.As(err, &transport) || retryTransport(err))
+}
+
+func retryTransport(err error) bool {
 	var dns *net.DNSError
 	if errors.As(err, &dns) && !dns.Timeout() && !dns.Temporary() {
 		return false

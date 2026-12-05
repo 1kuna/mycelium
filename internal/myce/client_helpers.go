@@ -167,20 +167,6 @@ func IsTLSIdentityError(err error) bool {
 	return false
 }
 
-// RetryStatusRead shares the CLI wait command's idempotent-read policy.
-// Authentication, TLS identity and other permanent HTTP errors return immediately.
-func RetryStatusRead(err error) bool {
-	if IsTLSIdentityError(err) {
-		return false
-	}
-	var httpErr *HTTPError
-	if errors.As(err, &httpErr) && httpErr.Code == "job_reply_invalid" {
-		// Polling cannot repair a reply from the wrong endpoint or protocol.
-		return false
-	}
-	return err != nil && (!errors.As(err, &httpErr) || httpErr.Status >= 500 || httpErr.Status == 408 || httpErr.Status == 429)
-}
-
 func jobNotVisible(err error) bool {
 	var api *HTTPError
 	return errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == "job_unknown"

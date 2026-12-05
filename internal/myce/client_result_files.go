@@ -34,20 +34,20 @@ func NewResultError(code string, err error, token string) *ResultError {
 
 // FetchJobResultWithRetry retries transient failures during verified retrieval.
 func (c Client) FetchJobResultWithRetry(ctx context.Context, id, out string, attempt int, retry func(error, time.Duration)) error {
-	return c.RetryTransient(ctx, func(ctx context.Context, one Client) error {
+	return c.retryOperation(ctx, func(ctx context.Context, one Client) error {
 		return one.FetchJobResult(ctx, id, out, attempt)
-	}, retry)
+	}, RetryStatusRead, retry)
 }
 
 // FetchRunOutputs uses the same verified retrieval as result. Commands
 // without output declarations can also complete successfully under run --out.
 func (c Client) FetchRunOutputs(ctx context.Context, id, out string) (int, error) {
 	var count int
-	err := c.RetryTransient(ctx, func(ctx context.Context, one Client) error {
+	err := c.retryOperation(ctx, func(ctx context.Context, one Client) error {
 		var err error
 		count, err = one.fetchJobResult(ctx, id, out, 0, true)
 		return err
-	}, nil)
+	}, RetryStatusRead, nil)
 	return count, err
 }
 
