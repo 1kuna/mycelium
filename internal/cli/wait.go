@@ -61,7 +61,7 @@ func (a CLI) waitJobs(ctx context.Context, conn Connection, reopen func() (Conne
 			}
 			fmt.Fprintln(a.Err, "wait: queue unavailable; retrying ("+myce.ClientErrorCause(err)+")")
 		},
-		State: func(state myce.WaitState, stateChanged, detailChanged, newPlacementNotice bool) error {
+		State: func(state myce.WaitState, stateChanged, detailChanged bool) error {
 			if asJSON && detailChanged {
 				return json.NewEncoder(a.Out).Encode(state.Job())
 			}
@@ -69,9 +69,6 @@ func (a CLI) waitJobs(ctx context.Context, conn Connection, reopen func() (Conne
 				if err := a.printWaitState(state); err != nil {
 					return err
 				}
-			}
-			if !asJSON && newPlacementNotice {
-				fmt.Fprintf(a.Err, "%s placement notice: %s\n", state.ID, state.PlacementNotice)
 			}
 			return nil
 		},

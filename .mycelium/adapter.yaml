@@ -156,13 +156,16 @@ entries:
                 - 'go test: exit=0'
                 - go-test-result.txt
         class: test
-        environment: mycelium-gate
+        environment:
+            backend: pixi
+            lock_file: env/mycelium-gate/pixi.lock
         inputs:
             .mycelium/adapter.yaml: .mycelium/adapter.yaml
         needs:
             cpu_cores: 2
             memory: auto
             platform: cpu
+            tools: [go, git, python3, uv]
         outputs:
             go-test-log.jsonl: results
             go-test-result.txt: results

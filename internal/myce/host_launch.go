@@ -22,6 +22,8 @@ type HostLaunch struct {
 	PreparationMemoryGB float64 `json:"preparation_memory_gb,omitempty"`
 	// Zero preserves legacy preparation sharing with an execution reservation.
 	CPUCores     int                 `json:"cpu_cores,omitempty"`
+	Backend      string              `json:"backend,omitempty"`
+	SetupDevice  string              `json:"setup_device,omitempty"`
 	Device       string              `json:"device,omitempty"`
 	StartedAt    *time.Time          `json:"started_at,omitempty"`
 	Spec         *Spec               `json:"spec,omitempty"`
@@ -270,6 +272,9 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			return nil
 		}
 		target := allocationMachine(m, []string{p.Device})
+		if p.Backend == "cpu" {
+			target = cpuMachineView(m)
+		}
 		if p.PreparationMemoryGB > 0 || q.s.HostMaintenance[hostID(m)].SharedHost != nil {
 			target = cpuMachineView(m)
 			if p.Kind != "environment" || p.PreparationMemoryGB <= 0 || target.SharedHost == nil ||
@@ -282,7 +287,7 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 		} else if j := q.s.Jobs[p.Demand]; p.Kind == "environment" && j != nil && j.CommandDiscovery != nil {
 			// Device-less discovery offers from accelerator hosts use the CPU
 			// target that the planner used to derive the recipe key.
-			if m.Devices != nil && p.Device == "" {
+			if p.Backend == "" && m.Devices != nil && p.Device == "" {
 				target = cpuMachineView(m)
 			}
 			var allowed bool
@@ -300,43 +305,20 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				return nil
 			}
 		}
-		if !p.Started && p.Kind == "environment" && p.PreparationMemoryGB == 0 &&
-			p.Spec != nil && p.Spec.Priority == "production" && q.hasProductionHold(m) {
-			if m.Devices != nil && p.Device == "" {
-				target = cpuMachineView(m)
-			}
-			j := q.s.Jobs[p.Demand]
-			if j == nil || j.State != "queued" || cancelled(j) || j.Pause != nil ||
-				!q.preemptionPlacementAllows(j, target) || q.preemptionReleasesPending(j) {
-				reject("production_preparation_release")
-				return nil
-			}
-			exclusive := target.GPU != "cpu" && slices.ContainsFunc(j.Extensions, func(e Extension) bool {
-				return extensionPreparationKey(e, target) == p.Key
-			})
-			if !q.preparationAvailable(target, exclusive) {
-				reject("production_preparation_capacity")
-				return nil
-			}
-		}
 		if !p.Started && p.Kind == "environment" && q.preparationActive(m) {
 			rejectionReason = "another_preparation_active"
 			reject("preparation_custody")
 			return nil
 		}
-		if !p.Started {
-			if j := q.s.Jobs[p.Demand]; j != nil && q.productionAdmissionHold(j, target) != nil {
-				reject("production_admission")
+		if !p.Started && p.Demand != "" {
+			j := q.s.Jobs[p.Demand]
+			if j == nil || j.State != "queued" || jobPaused(j) || cancelled(j) || q.productionAdmissionHold(j, target) != nil {
+				reject("preparation_demand")
 				return nil
 			}
-			if q.s.FleetUpgrade != nil && q.s.FleetUpgrade.State == "running" && (p.CPUCores > 0 || !q.workerHasCPUReservation(m)) {
-				claim := &Job{ID: p.Attempt}
-				if p.Spec != nil {
-					claim.Spec = *p.Spec
-				}
-				claim.Spec.Needs = ResourceNeeds{CPUCores: max(1, p.CPUCores)}
-				if !q.fleetProbeBackfillAllows(claim, m) {
-					reject("host_capacity_accumulation")
+			if p.acceleratorSetup() != "" {
+				if id, _ := q.acceleratorPreparationHolder(target); id != "" {
+					reject("preparation_device")
 					return nil
 				}
 			}
@@ -388,6 +370,15 @@ func (q *Queue) launchPlanningMatters(l HostLaunch) bool {
 	}
 	p, ok := q.s.PreparationPlans[l.Attempt]
 	return ok && (p.Spec == nil || q.gatePlanningMatters(*p.Spec))
+}
+
+// Accelerator setup uses the selected card. Previously persisted device
+// preparations used Device for both the recipe target and its custody.
+func (p HostLaunch) acceleratorSetup() string {
+	if p.Backend == "" {
+		return p.Device
+	}
+	return p.SetupDevice
 }
 
 func (q *Queue) reconcilePreparationPlans(c Checkin) {
