@@ -160,19 +160,29 @@ class BufferedProgressTests(unittest.TestCase):
 
 class LongPollCompletionTests(unittest.TestCase):
     def test_completion_between_long_polls_is_observed_before_owner_timeout(self):
-        clock = Clock()
-        client = Client(token="fixture")
-        client._clock = clock
-        def respond(request, **kwargs):
-            clock.now += .01
-            state = 'succeeded' if clock.now >= 350 else 'running'
-            job = {'id': 'job', 'state': state}
-            if request.selector == '/api/wait':
-                seconds = json.loads(request.data)['seconds']
-                clock.now += min(seconds, max(0, 350 - clock.now))
-                job.update(state='succeeded' if clock.now >= 350 else 'running', revision=1)
-                job = {'jobs': [job]}
-            return Reply(job, {'X-Myce-Wait': 'batch-v1'})
-        client._urlopen = respond
-        self.assertEqual(client.wait('job', timeout=600)['state'], 'succeeded')
-        self.assertLess(clock.now, 371)
+        for resumed, complete, timeout, bound in ((0, 350, 600, 371), (.1, 18.54, 20, 20)):
+            with self.subTest(resumed=resumed, complete=complete):
+                clock = Clock()
+                client = Client(token="fixture", poll_interval=.05 if resumed else None)
+                client._clock = clock
+                transitions = ((0, "queued"), (resumed, "running"), (complete, "succeeded"))
+
+                def observation():
+                    return max((i, state) for i, (at, state) in enumerate(transitions, 1) if at <= clock.now)
+
+                def respond(request, **kwargs):
+                    if request.selector == "/api/wait":
+                        body = json.loads(request.data)
+                        revision, _ = observation()
+                        if revision < len(transitions) and body["after"].get("job") == revision:
+                            clock.now = min(clock.now + body["seconds"], transitions[revision][0])
+                        clock.now += .01
+                        revision, state = observation()
+                        return Reply({"jobs": [{"id": "job", "state": state, "revision": revision}]})
+                    clock.now += .01
+                    return Reply({"id": "job", "state": observation()[1], "attempt": 2 if resumed else 1})
+
+                client._urlopen = respond
+                result = client.wait("job", timeout=timeout)
+                self.assertEqual((result["state"], result["attempt"]), ("succeeded", 2 if resumed else 1))
+                self.assertLess(clock.now, bound)
