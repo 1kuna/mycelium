@@ -28,16 +28,16 @@ func prepareQueueState(database string) error {
 // The configured directory holds the lock and default roots. SQLite places
 // its WAL beside the resolved database, which may have a different parent.
 func privateQueueDirectories(database string) error {
-	resolved, err := resolveQueueDatabase(database)
-	if err != nil {
-		return fmt.Errorf("resolve queue database %s: %w", database, err)
-	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(database))
 	if err != nil {
 		return err
 	}
 	if err := tightenQueuePath(parent, os.ModeDir|0700, unix.O_DIRECTORY); err != nil {
 		return err
+	}
+	resolved, err := resolveQueueDatabase(database)
+	if err != nil {
+		return fmt.Errorf("resolve queue database %s: %w", database, err)
 	}
 	if dir := filepath.Dir(resolved); dir != parent {
 		if err := tightenQueuePath(dir, os.ModeDir|0700, unix.O_DIRECTORY); err != nil {
