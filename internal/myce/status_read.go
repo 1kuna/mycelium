@@ -152,9 +152,10 @@ type statusCache struct {
 // Called only after a successful durable transaction, before discarding its
 // undo records. Do not take the cache mutex here: refreshes acquire q.mu.
 // Ordinary check-ins keep the cache useful. Settled jobs, retired workers and
-// closed upgrades invalidate even an in-flight refresh to match their receipts.
+// fleet operation transitions invalidate even an in-flight refresh.
 func (q *Queue) invalidateTerminalStatus(before *fleetUpgrade) {
-	if u := q.s.FleetUpgrade; u != nil && u.State == "closed" && (before == nil || before.Operation != u.Operation || before.State != u.State) {
+	after := q.s.FleetUpgrade
+	if (before == nil) != (after == nil) || before != nil && after != nil && (before.Operation != after.Operation || before.State != after.State) {
 		q.statusCache.terminalRevision.Add(1)
 		return
 	}
