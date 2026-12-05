@@ -25,14 +25,15 @@ type readNode struct {
 	warmed       atomic.Bool // The record and both immutable branches have been decoded.
 }
 type readRecord struct {
-	data      []byte              // The persistence journal already owns immutable encodings.
-	stateRoot *publishedStateRoot // Only the state record has reusable attachments.
-	mutable   bool
-	once      sync.Once
-	decoded   atomic.Bool
-	value     any
-	err       error
-	history   statusHistoryEntry
+	data          []byte              // The persistence journal already owns immutable encodings.
+	stateRoot     *publishedStateRoot // Only the state record has reusable attachments.
+	mutable       bool
+	rebasePending bool // Compact status can explain the hold without decoding memory history.
+	once          sync.Once
+	decoded       atomic.Bool
+	value         any
+	err           error
+	history       statusHistoryEntry
 }
 
 type publishedStateRoot struct {
@@ -382,6 +383,10 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, stateRecord *re
 		var record *readRecord
 		if len(data) > 0 {
 			record = &readRecord{data: data, mutable: mutable}
+			if host, ok := strings.CutPrefix(key, "external_memory/"); ok {
+				history := q.s.ExternalMemory[host]
+				record.rebasePending = history != nil && history.Rebase != nil
+			}
 		}
 		q.readRoot = readPut(q.readRoot, key, record)
 	}
@@ -1070,7 +1075,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable, evidenceRetention: base.evidenceRetention,
 		simulation: base.simulation, lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
-		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true}
+		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true, statusReadRoot: capture.generation.root}
 	source.hostMemoryLedgers = base.hostMemoryLedgers
 	source.sharedFilesBlocked = base.sharedFilesBlocked
 	source.fileCheckpoints, source.diskHost = base.fileCheckpoints, base.diskHost

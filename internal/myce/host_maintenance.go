@@ -11,6 +11,7 @@ import (
 )
 
 const maintenanceStopCause = "planned_host_maintenance"
+const memoryRebaseDrainReason = "memory rebase"
 
 // Queue-owned policy, keyed by physical host identity, never by worker session.
 // A nil budget is possible before the first worker report; zero is uncapped.
@@ -94,6 +95,52 @@ func (q *Queue) maintenanceBlocked(host string) bool {
 	return mode == "drained" || mode == "disabled"
 }
 
+func (p HostMaintenance) ownsDrain(owner string, updatedAt time.Time) bool {
+	return p.Mode == "drained" && owner != "" && p.DrainOwner == owner && p.UpdatedAt.Equal(updatedAt)
+}
+
+func (q *Queue) hostResumeExclusion(host string) ComponentExclusion {
+	return q.s.ComponentExclusions["host="+host]
+}
+
+// releaseHostDrain runs in the queue transaction and consumes only the named
+// owner's drain receipt. A pending rebase takes over the drain it still needs.
+func (q *Queue) releaseHostDrain(host, owner string, updatedAt time.Time) error {
+	policy := q.s.HostMaintenance[host]
+	if !policy.ownsDrain(owner, updatedAt) {
+		return ErrStale
+	}
+	if q.hostResumeExclusion(host).Active {
+		return errors.New("remove the host exclusion before resuming this host")
+	}
+	policy.Mode, policy.DrainOwner, policy.Reason = "enabled", "", ""
+	policy.ExpectedReturn, policy.StopAt = time.Time{}, nil
+	if history := q.s.ExternalMemory[host]; history != nil && history.Rebase != nil {
+		policy.Mode, policy.Reason = "drained", memoryRebaseDrainReason
+	}
+	policy.UpdatedAt = q.clock.Now()
+	q.s.HostMaintenance[host] = policy
+	q.invalidateDependentSnapshots()
+	return nil
+}
+
+// The operator's rebase can coexist with another owner's maintenance.
+func (q *Queue) additionalMemoryRebaseHold(host string, policy HostMaintenance) string {
+	if policy.DrainOwner == "" && policy.Reason == memoryRebaseDrainReason {
+		return ""
+	}
+	history := q.s.ExternalMemory[host]
+	pending := history != nil && history.Rebase != nil
+	if q.statusReadRoot != nil {
+		record := readGet(q.statusReadRoot, "external_memory/"+host)
+		pending = record != nil && record.rebasePending
+	}
+	if pending {
+		return "operator: memory rebase pending"
+	}
+	return ""
+}
+
 // Used by detached status projections. DrainOwner is an operation receipt,
 // while Hold.Owner identifies who can take the next action.
 func (q *Queue) maintenanceHold(host string) *Hold {
@@ -106,12 +153,9 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	}
 	h.Next = "operator: run myce host resume " + host + " when maintenance is done"
 	reason := policy.Reason
-	if selector, ok := strings.CutPrefix(policy.DrainOwner, "exclusion:"); ok {
-		h.Reason += " (component exclusion " + selector + ")"
-		h.Clears = "an operator removes the exclusion"
-		h.Next = "operator: remove the exclusion via the owner API when maintenance is done"
-		reason = q.s.ComponentExclusions[selector].Reason
-	} else if policy.DrainOwner != "" {
+	exclusion := q.hostResumeExclusion(host)
+	exclusionOwnsDrain := exclusion.Active && policy.DrainOwner == "exclusion:"+exclusion.Selector
+	if policy.DrainOwner != "" && !exclusionOwnsDrain {
 		operation, state := "", ""
 		if u := q.s.FleetUpgrade; u != nil {
 			operation, state = u.Operation, u.State
@@ -135,8 +179,23 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 			h.Next = "operation owner: finish maintenance and resume " + host
 		}
 	}
+	if exclusion.Active {
+		h.Reason += " (component exclusion " + exclusion.Selector + ")"
+		h.Owner = ownerOperator
+		h.Next = "operator: remove the exclusion " + exclusion.Selector + " via the owner API before resuming the host"
+		if exclusionOwnsDrain {
+			h.Clears = "an operator removes the exclusion"
+			reason = exclusion.Reason
+		} else {
+			h.Clears = "an operator removes the exclusion, then " + h.Clears
+		}
+	}
 	if reason != "" {
 		h.Reason += ": " + reason
+	}
+	if rebase := q.additionalMemoryRebaseHold(host, policy); rebase != "" {
+		h.Reason += ", plus " + rebase
+		h.Clears += " and the operator resumes the host after the rebase"
 	}
 	if !policy.ExpectedReturn.IsZero() {
 		h.Reason += "; expected return " + policy.ExpectedReturn.Format(time.RFC3339Nano)
@@ -473,11 +532,19 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		q.s.HostMaintenance = map[string]HostMaintenance{}
 	}
 	policy := q.s.HostMaintenance[host]
-	if request.Action == "resume" && q.s.ComponentExclusions["host="+host].Active {
+	if request.Action == "resume" && q.hostResumeExclusion(host).Active {
 		return errors.New("remove the host exclusion before resuming this host")
 	}
 	if request.IfUpdatedAt != nil && !policy.UpdatedAt.Equal(*request.IfUpdatedAt) || request.IfMode != "" && policy.Mode != request.IfMode || request.IfDrainOwner != "" && policy.DrainOwner != request.IfDrainOwner {
 		return ErrStale
+	}
+	// Enrollment workers send owner releases as conditional resume requests.
+	// Keep that wire shape across adjacent releases.
+	if request.Action == "resume" && request.IfDrainOwner != "" {
+		if request != (HostMaintenanceRequest{Action: "resume", IfMode: request.IfMode, IfUpdatedAt: request.IfUpdatedAt, IfDrainOwner: request.IfDrainOwner}) {
+			return errors.New("drain release cannot be combined with host policy edits")
+		}
+		return q.releaseHostDrain(host, request.IfDrainOwner, policy.UpdatedAt)
 	}
 	if policy.Mode == "" {
 		policy.Mode = "enabled"
@@ -496,7 +563,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		policy.Reason, policy.ExpectedReturn = "", time.Time{}
 	}
 	// Placement and allowance edits do not transfer drain authority, so an
-	// owner's conditional resume still works after them. Other maintenance
+	// owner can still release its drain after them. Other maintenance
 	// edits, including a re-drain at the same timestamp, revoke it.
 	preservesDrain := request.Action == "placement" || request.Action == "budget" || request.Action == "role"
 	if !preservesDrain {
