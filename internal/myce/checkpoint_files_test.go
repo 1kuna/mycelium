@@ -268,7 +268,9 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 		t.Fatalf("generation 1 delivery state = %s, want publishing", mirror.Delivery.State)
 	}
 	clock.Advance(time.Second)
-	newer := offer(2)
+	middle := offer(2)
+	clock.Advance(time.Second)
+	newer := offer(3)
 	if got := bestFileCheckpoint(job(t, q, j.ID)); got != nil {
 		t.Fatalf("unverified checkpoint advanced the accepted generation: %+v", got)
 	}
@@ -277,7 +279,7 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 	changed.Checkpoint.Files[generationMarker] = older.Files[generationMarker]
 	var apiErr *HTTPError
 	if err := w.Client.Call(t.Context(), http.MethodPost, "/api/files/checkpoint/status", changed, nil); !errors.As(err, &apiErr) || apiErr.Code != "checkpoint_generation_conflict" {
-		t.Fatalf("changed manifest for pending generation 2: %v", err)
+		t.Fatalf("changed manifest for pending generation 3: %v", err)
 	}
 
 	finishDelivery := func(generation int64) {
@@ -297,15 +299,20 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 	assertNewest := func() {
 		t.Helper()
 		got := bestFileCheckpoint(job(t, q, j.ID))
-		if got == nil || got.Generation != 2 || !maps.Equal(got.Files, newer.Files) {
-			t.Fatalf("newest accepted checkpoint = %+v, want generation 2", got)
+		if got == nil || got.Generation != 3 || !maps.Equal(got.Files, newer.Files) {
+			t.Fatalf("newest accepted checkpoint = %+v, want generation 3", got)
 		}
 	}
-	// Generation 1's transfer fails and backs off, so generation 2 verifies first.
+	// The in-flight transfer finishes first. Of the queued saves, the newest
+	// verifies first, even though generation 2 has waited longer.
 	cancel()
 	finishDelivery(1)
-	finishDelivery(2)
+	finishDelivery(3)
 	assertNewest()
+	finishDelivery(2)
+	if verifiedFileGenerationMirror(job(t, q, j.ID), middle) == nil {
+		t.Fatal("generation 2 did not finish its late NAS delivery")
+	}
 	clock.Advance(deliveryRetryDelay)
 	advanceDelivery(t, q)
 	finishDelivery(1)
