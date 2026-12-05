@@ -2686,6 +2686,9 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		reply.Kill = true
 		return reply
 	}
+	if j.Session == report.Session {
+		retainCheckpointConversion(j, report.checkpointConversionFailure)
+	}
 	if !j.FileTransport && j.Spec.ResumeCompatibility != nil && report.Progress > 0 {
 		// Worker-local publication evidence; final yield still verifies the
 		// durable save at the stop/finalization event, never on status.
@@ -2863,6 +2866,7 @@ func (q *Queue) assign(j *Job, m *Machine) Job {
 	// an uncounted refusal or a recovered older copy never reissues a number.
 	j.Attempt = max(j.Starts+j.AdmissionRequeues, j.Attempt) + 1
 	j.Starts = j.Attempt - j.AdmissionRequeues
+	j.CheckpointConversionFailure = nil
 	j.CheckpointMigration = j.Spec.Resumable && !j.Spec.localFiles() && checkpointResumeRequested(j) &&
 		contains(m.Capabilities, checkpointMigrationCapability)
 	if j.storedFileResults() {

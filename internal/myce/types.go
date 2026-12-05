@@ -597,6 +597,9 @@ type Job struct {
 	// Mean time between interruptions on the assigned worker's physical host.
 	CheckpointInterruptionSeconds float64 `json:"checkpoint_interruption_seconds,omitempty"`
 
+	CheckpointConversionFailure *CheckpointConversionFailure `json:"checkpoint_conversion_failure,omitempty"`
+	LastVerifiedCheckpoint      *VerifiedCheckpoint          `json:"last_verified_checkpoint,omitempty"`
+
 	FileTransport             bool                         `json:"file_transport,omitempty"`
 	CheckpointMigration       bool                         `json:"checkpoint_migration,omitempty"`
 	LegacyCheckpointLayout    string                       `json:"legacy_checkpoint_layout,omitempty"`
@@ -914,6 +917,8 @@ type Reply struct {
 // AttemptReport binds heartbeat, progress and Started to an exact execution.
 // Collections have no wire cardinality limit; admission remains in the planner.
 type AttemptReport struct {
+	checkpointConversionFailure *CheckpointConversionFailure // Advisory header for strict predecessor queues.
+
 	OwnerFrozen               bool `json:"owner_frozen,omitempty"`
 	memoryShadow              *shadowAttemptReading
 	LocalCheckpointGeneration int64             `json:"local_checkpoint_generation,omitempty"`

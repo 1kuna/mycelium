@@ -155,6 +155,11 @@ with StopSignal() as stop:
   to the NAS when the queue file store lacks room. The queue verifies those
   bytes before accepting the save. During a large legacy save's conversion,
   the previous NAS generation remains the resume point until acceptance.
+- For a legacy writer, `myce status JOB_ID --json` reports
+  `last_verified_checkpoint` with the accepted generation and verification
+  time when recorded. `checkpoint_conversion_failure` reports the attempted
+  writer generation when known, the phase, and a sanitized reason. The last
+  verified generation remains the resume point until the queue accepts a save.
 - PyTorch: `checkpoint.save(state, format="torch", expected_bytes=N)` and
   `checkpoint.load(format="torch")`. This format can resume on another
   platform.

@@ -267,6 +267,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 	finish := func(err error) { a.mu.Lock(); a.err, a.finished = err, true; a.mu.Unlock() }
 	var publicationBackoff retryBackoff
 	var publicationRetryAt time.Time
+	var conversionFailure *CheckpointConversionFailure
 	var publicationStarted time.Time
 	// Uploaded bytes the queue accepted are progress, like an acknowledged log
 	// batch: a later failure costs only the work since then (#2164).
@@ -407,6 +408,10 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					if p == nil && d.Stop && s.state.Custodian == "" && !errors.Is(err, errWorkerReleasePending) {
 						err = s.startFailureAt(a.job, launchRefused, errAssignmentWithdrawn, now)
 					}
+					if failure := checkpointConversionFailure(err); failure != nil {
+						conversionFailure = failure
+					}
+
 					if err != nil && !retryableAttemptStart(err) {
 						if initial.serviceStop != nil && initial.serviceStop.Err() != nil && errors.Is(err, context.Canceled) {
 							// Cancellation of staging/launch belongs to installed
@@ -543,6 +548,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			if !errors.Is(err, errCheckpointIOPending) {
 				recoveryProgress = false
 			}
+			if activeJob.LegacyCheckpointLayout != "" && err != nil && !errors.Is(err, errCheckpointIOPending) {
+				conversionFailure = checkpointConversionFailure(conversionError(report.Progress, "scan", err))
+			}
 			if !activeJob.Spec.localFirst() {
 				w.observeStorageError(err)
 			}
@@ -556,6 +564,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			}
 		}
 		a.mu.Lock()
+		report.checkpointConversionFailure = conversionFailure
 		a.report, a.diagnostics = report, diagnostics
 		a.released = canRelease && (!a.job.Spec.ephemeral() || s.state.WorkerDataCleanup != nil && s.state.WorkerDataCleanup.State == "complete")
 		releasedLocally := a.released
@@ -653,8 +662,12 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							return w.finishFailureDiagnostics(value, finished, s.dir, logPath)
 						})
 						err = e
+						if failure := checkpointConversionFailure(e); failure != nil {
+							conversionFailure = failure
+						}
 						if e == nil {
 							s.fileError = ""
+							conversionFailure = nil
 							s.state.Result = &finished
 							err = s.save()
 						} else {
@@ -679,7 +692,11 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					})
 					if e == nil {
 						s.fileGeneration, s.fileError = max(s.fileGeneration, published), ""
+						conversionFailure = nil
 					} else {
+						if failure := checkpointConversionFailure(e); failure != nil {
+							conversionFailure = failure
+						}
 						s.fileError = "checkpoint transfer pending; only published progress can resume elsewhere"
 						if activeJob.Spec.localFirst() && !errors.Is(e, errCheckpointIOPending) {
 							s.fileError += ": " + e.Error()

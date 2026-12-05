@@ -431,6 +431,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		// Optional status evidence is outside the strict rolling-upgrade body.
+		decodeCheckpointConversions(c.Attempts, r.Header.Get(checkpointConversionHeader))
 		if value := r.Header.Get(workerPowerEpochHeader); value != "" {
 			epoch, err := parseWorkerPowerEpoch(value)
 			if err != nil {
@@ -1123,6 +1124,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		}
 		if checkin.period > 0 {
 			req.Header.Set(checkinPeriodHeader, checkin.period.String())
+		}
+		if value := encodeCheckpointConversions(checkin.Attempts); value != "" {
+			req.Header.Set(checkpointConversionHeader, value)
 		}
 		if issue := safeFleetProofIssue(checkin.fleetProofIssue); issue != "" {
 			req.Header.Set(fleetProofIssueHeader, string(issue))

@@ -31,7 +31,7 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stageConvertedGeneration(ctx, local, stage, save, 1, implicitCheckpointLayout); err != nil {
+	if err := jobfiles.InstallLegacy(ctx, local, stage, implicitCheckpointLayout, jobFileGeneration(save), 1); err != nil {
 		t.Fatal(err)
 	}
 	generation, err := readFileGeneration(local)
