@@ -24,7 +24,7 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	}
 	f, authority := a.flags("host " + action)
 	request := myce.HostMaintenanceRequest{Action: action}
-	var wait, shared, lastResort bool
+	var wait, history, shared, lastResort bool
 	var expectedReturn, role string
 	var reserve float64
 	timeout := 30 * time.Second
@@ -35,7 +35,9 @@ func (a CLI) host(ctx context.Context, args []string) error {
 		if action == "off" {
 			request.Action = "drain"
 		}
-		if action != "status" {
+		if action == "status" {
+			f.BoolVar(&history, "history", false, "include retained history and telemetry")
+		} else {
 			f.StringVar(&request.Reason, "reason", "", "maintenance reason shown to affected jobs")
 			f.StringVar(&expectedReturn, "expected-return", "", "recorded return time (RFC3339)")
 		}
@@ -123,7 +125,12 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	if !wait {
 		timeout = 0
 	}
-	status, err := c.ObserveHostMaintenance(ctx, host, input, timeout)
+	var status *myce.HostMaintenanceStatus
+	if history {
+		status, err = c.ObserveHostHistory(ctx, host, timeout)
+	} else {
+		status, err = c.ObserveHostMaintenance(ctx, host, input, timeout)
+	}
 	if status == nil {
 		return err
 	}

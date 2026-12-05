@@ -138,11 +138,19 @@ else:
 	}
 	health, err := runCLI(client.URL, "host", "status", "dev-host")
 	var activeHost struct {
-		Healthy   bool `json:"healthy"`
-		Quiescent bool `json:"quiescent"`
+		Healthy   bool            `json:"healthy"`
+		Quiescent bool            `json:"quiescent"`
+		DeviceUse json.RawMessage `json:"device_use"`
+		Attempts  []struct {
+			ID string `json:"id"`
+		} `json:"attempts"`
 	}
-	if err != nil || json.Unmarshal(health, &activeHost) != nil || !activeHost.Healthy || activeHost.Quiescent {
+	if err != nil || json.Unmarshal(health, &activeHost) != nil || !activeHost.Healthy || activeHost.Quiescent || len(activeHost.Attempts) != 1 || activeHost.Attempts[0].ID != receipt.ID || activeHost.DeviceUse != nil {
 		t.Fatalf("host status should show the running attempt: %v\n%s", err, health)
+	}
+	hostHistory, err := runCLI(client.URL, "host", "status", "dev-host", "--history")
+	if err != nil || json.Unmarshal(hostHistory, &activeHost) != nil || activeHost.DeviceUse == nil {
+		t.Fatalf("host status --history should include assignment history: %v\n%s", err, hostHistory)
 	}
 	dependent := scenario.Spec{Name: "pending", Project: "scenarios",
 		After: &scenario.PieceDependency{Job: receipt.ID, Outputs: map[string]string{"upstream.txt": "result.txt"}}}

@@ -675,21 +675,23 @@ queue host. Status shows the result of each.
 ### Hosts and devices
 
 ```sh
-myce host status HOST [--wait]
-myce host drain HOST [--wait] [--timeout 30s]   # finish running work, take no more
-myce host disable HOST [--stop] [--wait]        # with --stop, stop and requeue running work
-myce host resume HOST
-myce host placement HOST --last-resort=true|false
+myce host status HOST [--wait] [--history]
+myce host drain HOST [--wait] [--timeout 30s]     # finish running work, take no more
+myce host disable HOST [--stop] [--wait]          # take no more; --stop requeues running work
+myce host resume HOST                             # undo drain or disable
+myce host placement HOST --last-resort=true|false # use only when nothing else fits
 myce host role HOST --role node|services|interactive
 myce host device disable HOST DEVICE --reason TEXT
 myce host device enable HOST DEVICE
 ```
 
 Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Change a
-budget while the host is drained. With `--wait`, host maintenance reports whether the queue has
-confirmed that the host is quiescent. A timeout leaves custody as recorded by
-the queue.
+give-up deadlines still apply. Resume only maintenance you created. Host status shows current health, release,
+room, attempts and holds. Use `--history` to diagnose a fault with retained
+device evidence or worker telemetry. The previous queue returns its full
+report until upgraded. With `--wait`, host maintenance reports
+whether the queue has confirmed that the host is quiescent. A timeout leaves
+custody as recorded by the queue.
 
 ### Whole-machine validation
 

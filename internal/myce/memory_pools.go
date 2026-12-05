@@ -403,9 +403,6 @@ func (q *Queue) recordLegacyPoolEvidence(j *Job, r Result) {
 			if point.Key.Pool == "card" && pools.Card != nil {
 				estimate = *pools.Card
 			}
-			if point.Key.Pool == "ram" {
-				evidence.observeFeedback(estimate.ChargeGB, point.Peak, pressure || r.OutOfMemory, r.Success && !limited)
-			}
 			if pressure && point.Peak <= estimate.ChargeGB {
 				continue // A bystander stop provides no new estimate.
 			}
