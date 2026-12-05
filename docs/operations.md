@@ -112,8 +112,10 @@ When upgrading a client that used the retired shared-wait observer, let its
 old waits finish or resume them with `myce wait` using the job IDs from their
 receipts. After the old observer exits and the account has stopped using the
 old CLI, run this once as that account, with the same cache location it used
-before the upgrade. It removes only old registrations and interrupted writes
-in the observer cache, without opening them. Project receipts stay in place.
+before the upgrade. Linux uses an absolute `XDG_CACHE_HOME` when set and
+`$HOME/.cache` otherwise. macOS uses `$HOME/Library/Caches`. The command
+removes only old registrations and interrupted writes in the observer cache,
+without opening them. Project receipts stay in place.
 
 ```sh
 python3 - <<'PY'
@@ -124,10 +126,16 @@ from pathlib import Path
 import re
 import sys
 
-home = Path(os.environ["HOME"])
-cache = home / "Library/Caches" if sys.platform == "darwin" else Path(
-    os.environ.get("XDG_CACHE_HOME") or home / ".cache"
-)
+xdg_cache = os.environ.get("XDG_CACHE_HOME") if sys.platform != "darwin" else None
+if xdg_cache:
+    cache = Path(xdg_cache)
+    if not cache.is_absolute():
+        raise SystemExit("XDG_CACHE_HOME must be an absolute path.")
+else:
+    home = os.environ.get("HOME")
+    if not home:
+        raise SystemExit("HOME is required to locate the legacy observer cache.")
+    cache = Path(home) / ("Library/Caches" if sys.platform == "darwin" else ".cache")
 with ExitStack() as cleanup:
     try:
         root = os.open(cache / "myce/observers", os.O_DIRECTORY | os.O_NOFOLLOW)
