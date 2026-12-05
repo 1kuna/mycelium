@@ -2,6 +2,7 @@ package myce
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -29,16 +30,19 @@ var launchRefusalMessages = map[string]string{
 
 var errAssignmentWithdrawn = errors.New("assignment withdrawn before command started")
 
-// Preserve request_stale and HTTP 409 for existing callers. Only batch
-// launch reports whether the request passed the exact custody check.
-type batchLaunchConflict struct{ boundary string }
+// Preserve request_stale and HTTP 409 for existing callers.
+type launchConflict struct {
+	kind, job, attempt string
+	fence, reason      string
+	batchBoundary      string
+}
 
-func (e *batchLaunchConflict) Error() string { return ErrStale.Error() }
-func (e *batchLaunchConflict) Unwrap() error { return ErrStale }
+func (e *launchConflict) Error() string { return "launch authorization refused: " + e.attribution() }
+func (e *launchConflict) Unwrap() error { return ErrStale }
 
 // Launch identities come from request data. Only queue-generated opaque IDs
-// and normalized batch attempt numbers belong in the journal.
-func logLaunchConflict(l HostLaunch, fence, reason string) {
+// and normalized batch attempt numbers are included in the attribution.
+func newLaunchConflict(l HostLaunch, fence, reason, batchBoundary string) *launchConflict {
 	kind, job, attempt := l.Kind, "", safeLogID(l.Attempt)
 	switch kind {
 	case "batch":
@@ -50,14 +54,18 @@ func logLaunchConflict(l HostLaunch, fence, reason string) {
 	default:
 		kind = "unknown"
 	}
-	if fence == "" {
-		fence = "conflict"
-	}
 	if reason == "" {
 		reason = fence
 	}
-	log.Printf("event=launch_rejected fence=%s status=409 kind=%s job=%q attempt=%q reason=%s",
-		fence, kind, job, attempt, reason)
+	return &launchConflict{kind: kind, job: job, attempt: attempt, fence: fence, reason: reason, batchBoundary: batchBoundary}
+}
+
+func (e *launchConflict) attribution() string {
+	return fmt.Sprintf("job=%q attempt=%q reason=%s", e.job, e.attempt, e.reason)
+}
+
+func (e *launchConflict) log() {
+	log.Printf("event=launch_rejected fence=%s status=409 kind=%s %s", e.fence, e.kind, e.attribution())
 }
 
 // Only /api/workers/launch supplies this wrapper. Started and custody reports
