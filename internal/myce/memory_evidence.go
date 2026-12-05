@@ -109,9 +109,8 @@ const gpuSharingSchema = `CREATE TABLE IF NOT EXISTS gpu_sharing_evidence (
 	key TEXT PRIMARY KEY, data BLOB NOT NULL)`
 
 type memoryEvidenceRowKey struct {
-	kind  string
-	key   memoryEvidenceKey
-	ratio memoryRatioKey
+	kind string
+	key  memoryEvidenceKey
 }
 
 func (e *memoryEvidence) write(key memoryEvidenceRowKey, value any) {
@@ -136,11 +135,7 @@ func (e *memoryEvidence) prepareWrite(batch *queueWriteBatch) error {
 				ON CONFLICT(kind,key) DO UPDATE SET data=excluded.data`, ownersRowPrefix+row.key.Family+"/"+row.key.Pool, data)
 			continue
 		}
-		var key any = row.key
-		if row.kind == "ratio" {
-			key = row.ratio
-		}
-		encodedKey, err := json.Marshal(key)
+		encodedKey, err := json.Marshal(row.key)
 		if err != nil {
 			return err
 		}
@@ -345,15 +340,8 @@ func (e *memoryEvidence) readMemoryEvidenceRow(kind, key string, data []byte) er
 		}
 		return decodeQueueRecord(e.owners, memoryEvidenceKey{Family: host, Pool: pool}, data)
 	}
-	if kind == "feedback" {
-		return json.Unmarshal(data, &e.feedback)
-	}
-	if kind == "ratio" {
-		var id memoryRatioKey
-		if err := json.Unmarshal([]byte(key), &id); err != nil {
-			return err
-		}
-		return decodeQueueRecord(e.ratios, id, data)
+	if kind == "feedback" || kind == "ratio" {
+		return nil
 	}
 	var id memoryEvidenceKey
 	if err := json.Unmarshal([]byte(key), &id); err != nil {
@@ -363,15 +351,7 @@ func (e *memoryEvidence) readMemoryEvidenceRow(kind, key string, data []byte) er
 	case "exact":
 		return decodeQueueRecord(e.exact, id, data)
 	case "family":
-		if err := decodeQueueRecord(e.family, id, data); err != nil {
-			return err
-		}
-		work := id.workKey()
-		if e.foreign[work] == nil {
-			e.foreign[work] = map[string]bool{}
-		}
-		e.foreign[work][id.Platform] = true
-		return nil
+		return decodeQueueRecord(e.family, id, data)
 	case "first":
 		return decodeQueueRecord(e.first, id, data)
 	default:
