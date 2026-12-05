@@ -189,6 +189,9 @@ Host memory shows the latest observed room.
 `--history` shows the retained evidence as JSON, including attempt history.
 `--json` alone gives the current job record. A missing field is unknown.
 All status views adapt queue advice to the installed CLI.
+Use `myce status --sections storage --json` to see the queue's idle-history
+database bytes, free pages and their total in bytes, and WAL bytes under
+`idle_history_storage`.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
