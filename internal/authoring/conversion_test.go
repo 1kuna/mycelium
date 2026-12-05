@@ -1,222 +1,10 @@
 package authoring
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 )
-
-func TestConvertProfilePreservesEntry(t *testing.T) {
-	// Reduced consumer shapes with synthetic commands, paths and data.
-	for _, tc := range []struct {
-		name, path, key, profile string
-	}{
-		{
-			"mixed-case catalog job", ".mycelium/profiles/bootstrap.yaml", "catalog-bootstrap-v2",
-			`name: catalog-bootstrap-V2
-project: fixture
-class: experiment
-source: {git: HEAD, paths: [tools/]}
-run: {command: [python3, -m, tools.bootstrap]}
-needs: {platform: cpu, cpu_cores: 1, memory: auto}
-advanced: {wall_time: 15m}
-targets: [{os: linux, arch: amd64, platform: cpu}]
-environment: cpu-tools
-outputs: {result.json: results}
-check: [test, -s, result.json]
-`,
-		},
-		{
-			"Darwin-only CI with a project lock", ".mycelium/profiles/native-darwin.yaml", "native-darwin",
-			`name: native-darwin
-project: fixture
-class: test
-source: {git: HEAD}
-targets: [{os: darwin, arch: arm64}]
-needs: {cpu_cores: 2, memory: auto, platform: cpu}
-environment: {backend: pixi, lock_file: env/pixi.lock}
-inputs: {checkout.bundle: .mycelium/receipts/checkout.bundle}
-run: {command: [sh, scripts/verify.sh], env: {CI: "1", PYTHONUNBUFFERED: "1"}}
-advanced: {isolation: ci, portable: true, disk: {scratch_bytes: 1073741824}}
-outputs: {run.log: results}
-`,
-		},
-		{
-			"multi-arch build with a queue-side lock", ".mycelium/profiles/frontend.yaml", "frontend-build",
-			`name: frontend-build
-project: fixture
-class: test
-source: {git: HEAD}
-run: {command: [sh, scripts/build.sh]}
-needs: {cpu_cores: 1, memory: auto, platform: cpu}
-targets:
-  - {os: linux, arch: amd64, platform: cpu}
-  - {os: linux, arch: arm64, platform: cpu}
-  - {os: darwin, arch: arm64, platform: cpu}
-environment: {lock_file: /queue/env/requirements.txt, python: "3.13", platforms: [cpu]}
-outputs: {frontend.tar.gz: results, logs/: results}
-check: [test, -s, frontend.tar.gz]
-`,
-		},
-		{
-			"per-run JSON with frozen Git and overlays", "scratch/generated profile.json", "per-run-cpu",
-			`{
-  "name":"per-run-cpu","project":"fixture","class":"experiment",
-  "source":{"git":"frozen-ref","paths":["scripts/run.py"]},
-  "needs":{"platform":"cpu","cpu_cores":2},
-  "targets":[{"os":"linux","arch":"amd64","platform":"cpu"},{"os":"darwin","arch":"arm64","platform":"cpu"}],
-  "environment":{"lock_file":"env/requirements.txt","python":"3.12","platforms":["cpu"]},
-  "run":{"command":["python","scripts/run.py","--plan","plan.json"],"env":{"OMP_NUM_THREADS":"2"}},
-  "inputs":{"plan.json":"scratch/plan.json"},
-  "outputs":{"result.tar":"results","report.json":"results"},
-  "check":["test","-s","report.json"],
-  "advanced":{"resumable":true},"memory_class":"per_item"
-}
-`,
-		},
-		{
-			"GPU experiment with scoped source and shared data", ".mycelium/profiles/gpu.yaml", "gpu-experiment",
-			`name: gpu-experiment
-project: fixture
-class: experiment
-source: {git: HEAD, paths: [src, scripts/run.py]}
-targets: [{os: linux, arch: arm64, platform: cuda}]
-needs: {platform: cuda, cpu_cores: 2, memory: auto}
-resumable: false
-isolation: sandboxed
-environment: {lock_file: /queue/env/requirements.txt, python: "3.12", platforms: [cuda]}
-shared_inputs:
-  cache: {nas: data/cache, manifest_file: data/manifest.json, size_bytes: 17}
-run: {command: [python, scripts/run.py], env: {RUN_MODE: gpu}}
-outputs: {result.json: results}
-`,
-		},
-		{
-			// A zero top-level value yields to advanced, as in FoldAdvanced.
-			"zero top-level isolation under an advanced sandbox", ".mycelium/profiles/sandboxed.yaml", "sandboxed",
-			`name: sandboxed
-project: fixture
-class: experiment
-source: {git: HEAD}
-run: {command: [sh, run.sh]}
-needs: {cpu_cores: 1, platform: cpu}
-isolation: ""
-resumable: false
-advanced: {isolation: sandboxed, wall_time: 10m}
-outputs: {result.txt: results}
-`,
-		},
-		{
-			// Production without targets depends on the folded portable flag.
-			"production portable discovery set under advanced", ".mycelium/profiles/discovered.yaml", "discovered",
-			`name: discovered
-project: fixture
-class: production
-source: {git: HEAD}
-run: {command: [sh, run.sh]}
-needs: {cpu_cores: 1, platform: cpu}
-environment: cpu-tools
-advanced: {portable: true}
-outputs: {result.txt: results}
-`,
-		},
-		{
-			// The queue reads device memory without a platform as any accelerator.
-			"device memory without a platform", ".mycelium/profiles/device.yaml", "device",
-			`name: device
-project: fixture
-class: experiment
-source: {git: HEAD}
-run: {command: [python, run.py]}
-needs: {min_device_memory_gb: 24}
-targets: [{os: linux, arch: amd64, platform: cuda}]
-outputs: {result.txt: results}
-`,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			path := filepath.Join(root, tc.path)
-			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte(tc.profile), 0600); err != nil {
-				t.Fatal(err)
-			}
-			plan, err := ConvertAdapter(t.Context(), ConversionOptions{
-				Root: root, Sources: []ConversionSource{{Kind: "profile", Path: path}},
-			})
-			if refused, ok := err.(*ConversionRefused); ok {
-				t.Fatal(refused.Problems)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if plan.Default != tc.key {
-				t.Fatalf("entry key = %q, want %q", plan.Default, tc.key)
-			}
-			adapter, err := DecodeAdapter(plan.YAML)
-			if err != nil {
-				t.Fatal(err)
-			}
-			selected, _, err := SelectEntry(adapter, tc.key)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			// Compare the whole lowered spec with the authored profile after
-			// its old advanced-field normalization.
-			var original legacyProfile
-			if err := yaml.Unmarshal([]byte(tc.profile), &original); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := original.Spec.FoldAdvanced(); err != nil {
-				t.Fatal(err)
-			}
-			want := SelectedEntry{
-				Spec: original.Spec, Source: original.Source, Check: original.Check,
-				MemoryClass: original.MemoryClass,
-			}
-			gotSpec, err := json.Marshal(selected.Spec)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantSpec, err := json.Marshal(want.Spec)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(gotSpec) != string(wantSpec) {
-				t.Fatalf("lowered spec changed:\n got %s\nwant %s", gotSpec, wantSpec)
-			}
-			if !reflect.DeepEqual(selected.Source, want.Source) || !reflect.DeepEqual(selected.Check, want.Check) ||
-				selected.MemoryClass != want.MemoryClass || selected.Native != nil {
-				t.Fatalf("lowered recipe changed: source=%+v check=%v memory_class=%q native=%v",
-					selected.Source, selected.Check, selected.MemoryClass, selected.Native != nil)
-			}
-
-			if selected.Environment.LockFile != "env/requirements.txt" {
-				return
-			}
-			lock := []byte("fixture==1.2.3\n")
-			if err := os.Mkdir(filepath.Join(root, "env"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(root, selected.Environment.LockFile), lock, 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := AttachEnvironmentLock(&selected.Spec, root); err != nil {
-				t.Fatal(err)
-			}
-			if got := selected.Environment.Files["requirements.txt"]; string(got) != string(lock) {
-				t.Fatalf("frozen lock = %q, want %q", got, lock)
-			}
-		})
-	}
-}
 
 func TestExistingEntryDefaultSubmissionKey(t *testing.T) {
 	root := t.TempDir()
@@ -263,30 +51,15 @@ entries:
 	}
 }
 
-func TestConvertProfileRelocatesRootPaths(t *testing.T) {
-	// A profile under another project's .mycelium/profiles read its paths from
-	// that project; the entry reads them from the conversion root.
-	root := t.TempDir()
-	path := filepath.Join(root, "other", ".mycelium", "profiles", "work.yaml")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+func TestConvertExtensionToQualifiedAdapterVariant(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
 		t.Fatal(err)
 	}
-	profile := `name: work
-project: fixture
-class: experiment
-source: {directory: payload}
-run: {command: [sh, run.sh]}
-needs: {cpu_cores: 1, platform: cpu}
-inputs: {plan.json: plans/plan.json}
-shared_inputs:
-  data: {local: data/blob.bin}
-environment: {lock_file: env/requirements.txt}
-outputs: {result.txt: results}
-`
-	if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
-		t.Fatal(err)
-	}
-	plan, err := ConvertAdapter(t.Context(), ConversionOptions{Root: root, Sources: []ConversionSource{{Kind: "profile", Path: path}}})
+	folder := filepath.Join(root, "examples", "extensions", "http-stage")
+	plan, err := ConvertAdapter(t.Context(), ConversionOptions{
+		Root: root, Project: "fixture", Extensions: []string{folder},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,9 +67,45 @@ outputs: {result.txt: results}
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := adapter.Entries["work"]
-	if e.Source.Directory != "other/payload" || e.Inputs["plan.json"] != "other/plans/plan.json" ||
-		e.SharedInputs["data"].Local != "other/data/blob.bin" || e.Environment.LockFile != "other/env/requirements.txt" {
-		t.Fatalf("paths not relocated: source=%q inputs=%v shared=%q lock=%q", e.Source.Directory, e.Inputs, e.SharedInputs["data"].Local, e.Environment.LockFile)
+	entry, _, err := SelectEntry(adapter, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.Source.Directory != "examples/extensions/http-stage" || entry.Native == nil || len(entry.Native.Variants) != 1 {
+		t.Fatalf("conversion changed the extension's source or variant: %+v", entry)
+	}
+	variant := entry.Native.Variants[0]
+	if variant.Environments["app"].LockFile != "requirements.txt" || len(variant.Execution.Sidecars) != 1 ||
+		len(variant.Check) == 0 || variant.Baselines["extension:http-stage"].Output != "output.json" {
+		t.Fatalf("conversion lost the lock, sidecar or native check: %+v", variant)
+	}
+}
+
+func TestScaffoldNPMProject(t *testing.T) {
+	root := t.TempDir()
+	for name, data := range map[string]string{
+		"package.json":      `{"name":"fixture","scripts":{"test":"node test.js"}}`,
+		"package-lock.json": `{"lockfileVersion":3,"packages":{"":{}}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := ScaffoldAdapter(root, ScaffoldOptions{Entry: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, out.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := DecodeAdapter(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := adapter.Entries["test"]
+	if entry.Environment.Backend != "npm" || entry.Environment.LockFile != "package-lock.json" ||
+		len(entry.Run.Command) != 2 || entry.Run.Command[0] != "npm" || entry.Run.Command[1] != "test" {
+		t.Fatalf("npm scaffold: %s", data)
 	}
 }

@@ -200,7 +200,9 @@ func checkExtensionPixiLocks(ctx context.Context, e Extension) error {
 			}
 		}) {
 			r := v.Environments[name]
-			if r.Backend != "pixi" {
+			if r.Backend == "npm" && len(r.Files["pixi.lock"]) > 0 {
+				r.Environment = "" // npm's Node layer always uses Pixi default.
+			} else if r.Backend != "pixi" {
 				continue
 			}
 			files := map[string][]byte{}

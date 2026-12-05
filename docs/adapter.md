@@ -8,8 +8,7 @@ with `myce run --entry NAME`.
 | One installed command | `myce run -- CMD` |
 | Reusable project work | `myce init`, then `myce run --entry NAME --wait --out DIR` |
 | A spec built in code | `myce submit job.yaml` or Python `client.submit(spec)` ([jobs](jobs.md)) |
-| A retired profile | [Move it to an entry](#move-profiles-to-entries) |
-| Native implementations per backend, qualified against a recorded baseline | An [extension](#write-an-extension) |
+| Native implementations per backend, qualified against a recorded baseline | [An entry with variants](#write-an-extension) |
 
 ## Project instruction file
 
@@ -120,8 +119,7 @@ bytes, near the end) before exiting nonzero:
 
 `code` is required: lowercase, at most 64 characters, starting with a letter.
 `exception_type` and `missing_module` are optional dotted identifiers. The
-useful job's status then names the check job and these fields. Fix, register a
-new version, and resubmit with a new key.
+useful job's status then names the check job and these fields. Fix the recipe and resubmit with a new key.
 
 ## Run, wait and fetch in one command
 
@@ -161,9 +159,9 @@ myce init --entry report --output report.json -- python scripts/report.py
 myce init --resumable --entry train -- python train.py
 ```
 
-`myce init` picks up `pixi.lock` (with `pixi.toml`) or `uv.lock` (with
-`pyproject.toml`; Python version from `.python-version`, `requires-python` or
-`--python 3.X`); `--lock` chooses when both exist. Repeat `--output` for files,
+`myce init` picks up `pixi.lock`, `uv.lock` or `package-lock.json` with its
+matching manifest. Choose with `--lock` when more than one exists. For uv,
+Python comes from `.python-version`, `requires-python` or `--python 3.X`. Repeat `--output` for files,
 folders or quoted globs. It never overwrites an existing adapter and never
 submits. See the [fresh-project journey](../skills/mycelium/setup-project.md#try-a-fresh-project-on-a-laptop).
 
@@ -242,165 +240,81 @@ its closing appends `/closed`; failures retry the same ID, so deduplicate.
 an alert. Status `health_alerts` lists open and recent problems. The hook gets
 no fleet token.
 
-## Write an extension
+<a id="write-an-extension"></a>
+## Write an entry with native variants
 
-An extension teaches Mycelium a **kind of work** or **program type** with one
-native implementation per target, each qualified against a recorded baseline
-before it gets real work. `myce extension init FOLDER` writes a version 1
-skeleton for the local OS and architecture. Use `--name` and `--gpu` to set
-its name and backend. Edit the generated `extension.yaml` to describe the
-app's command, check and outputs.
+Give each variant its exact OS, architecture and backend. Set the member
+commands, resources, locks and native comparison in that variant.
 
 ```yaml
-name: example
-version: '1'
-purpose: Describe the useful work in one sentence.
-platforms: [metal, cuda, xpu]
-kinds: [example-work]
-memory_gb: 2
-host_memory_gb: 1
-setup: [python3, setup.py]
-run: [python3, '{extension}/run.py']
-check: [python3, check.py]
-notes: |
-  Prerequisites, model identity and limitations.
+project: example
+entries:
+  analyze:
+    source: {git: HEAD, paths: [app/]}
+    outputs: {result.json: results}
+    variants:
+      - target: {os: linux, arch: amd64, platform: cuda}
+        needs: {memory: auto}
+        environments:
+          app: {backend: uv, python: '3.11', lock_file: app/uv.lock}
+        execution:
+          main:
+            environment: app
+            command: ['{env.app.python}', '{extension}/app/analyze.py']
+        checks:
+          qualification: ['{env.app.python}', '{extension}/app/check.py']
+        baselines:
+          extension:analyze:
+            input: app/baseline/input.json
+            output: app/baseline/native-output.json
+            measure: exact
+            native: Baseline recorded on CUDA with the locked Python environment
+            variation: Three recorded runs produced identical outputs
 ```
 
-Or compose per-target variants, each with its own environment, command and
-check:
+The check reads `MYCE_CHECK_INPUT` and writes its output to
+`MYCE_CHECK_OUTPUT`. Record the baseline on a native target. Numeric checks
+use `measure: numeric` and measured `absolute` and `relative` tolerances.
+Keep scripts and baseline files in the selected source. Large immutable data
+can use input or asset references. Commands use `{extension}`,
+`{env.NAME.python}`, `{assets.NAME}` and `MYCE_DEVICE` as needed.
 
-```yaml
-variants:
-  - target: {os: linux, arch: amd64, platform: cuda}
-    environments:
-      app: {backend: uv, python: '3.11', lock_file: gpu/requirements.txt}
-    needs: {memory: auto}
-    execution:
-      main:
-        environment: app
-        command: ['{env.app.python}', '{extension}/existing_gpu_app.py']
-    check: [sh, check.sh]
-```
-
-- Only regular files, small enough for the queue's memory; models and packages
-  download in `setup` into `MYCE_EXTENSION_CACHE`, once per worker and version.
-- Scripts get `MYCE_EXTENSION_DIR`, `MYCE_EXTENSION_CACHE`, `MYCE_DEVICE`,
-  `MYCE_PLATFORM` and `MYCE_WORK`; argv expands `{extension}`, `{cache}`,
-  `{work}`, `{env.NAME.python}` and `{assets.NAME}` without a shell.
-- New registrations are sandboxed; `isolation: unsandboxed` needs a public
-  `reason`.
-- Editing files means a new version.
-
-### Bundle a native baseline
-
-Record inputs **and actual outputs** on hardware that runs the work natively,
-with allowances from measured variation:
-
-```yaml
-baselines:
-  kind:example-work:
-    input: baseline/input.json
-    output: baseline/native-output.json
-    measure: numeric
-    absolute: 0
-    relative: 0
-    native: Describe the native backend, software, model and precision.
-    variation: Describe the repeated measurements supporting these allowances.
-```
-
-`platform_baselines.PLATFORM.KEY` records a different baseline per backend.
-Never fabricate a baseline or widen an allowance to pass.
-
-## Install and qualify
-
-On the worker, with its queue running:
+<a id="install-and-qualify"></a>
+### Qualify and run the entry
 
 ```sh
-myce extension add ./extensions/example
-myce extension check --gpu xpu --device 0 example@1     # --gpu cpu without --device for CPU
-myce extension list --gpu xpu --device 0
+myce portability --adapter .mycelium/adapter.yaml --entry analyze
+myce run --entry analyze --wait --out accepted
 ```
 
-`add` registers the frozen folder (identical re-adds are no-ops). `check` runs
-setup and the qualification check through the worker; `--timeout` (default 10
-minutes) bounds each check's execution, and a check gets an hour to start. A
-check that never started leaves the earlier result unchanged. On failure the
-CLI prints the check log path; fix, bump the version, add and check again.
-`myce portability --extension NAME@VERSION` lists uncovered targets.
+First demand prepares the chosen target and compares its check output with the
+recorded baseline before running useful work. Inspect the job's history for
+qualification failures. Compare outputs against the project's reference and
+record machine-kind parity before adding a target to production.
 
-Jobs then name the work, not a command:
+### Move an existing extension registration
 
-```yaml
-name: useful-work
-project: demo
-kind: example-work
-args: [--input, input.json, --output, output.json]
-inputs: {input.json: inputs/input.json}
-outputs: {output.json: results}
+The previous release's registrations and selectors remain usable for one
+release. To move a folder, preview the converted entry and repeat with
+`--apply` after review:
+
+```sh
+myce adapter convert --extension DIR --project example --out converted.yaml
 ```
 
-(or `program: {type: pytorch-script, file: train.py, args: [...]}`). Mycelium
-picks a qualified implementation and records its exact name, version and digest
-on every attempt. Production widening needs output parity on each target.
+For a legacy platform without an exact target, supply
+`--target OS/ARCH/PLATFORM` for each intended alternative. Move the reviewed
+entry into `.mycelium/adapter.yaml` and switch callers to `myce run --entry`.
+The converted recipe qualifies on first demand.
 
-## Move profiles to entries
+<a id="move-profiles-to-entries"></a>
+### Move a profile
 
-Profiles (`.mycelium/profiles/NAME.yaml`, `myce run --profile`) are retired
-([MY-22](DECISIONS.md#my-22)); `myce run --profile` now refuses with exit 64.
-Each project still holding profiles makes this one change, from the project
-root:
-
-1. First, with the old CLI and the original profile, rerun any submission
-   whose outcome you don't know (`submission unconfirmed` or
-   `input_import_failed`) with its original key until it returns a job.
-   Conversion changes the default key, and reusing an old key from the same
-   checkout refuses with `submission_key_conflict` (exit 65), because the
-   local receipt holds the profile's intent.
-2. Convert every profile into one new file. The first command prints the
-   plan, the second writes it:
-
-   ```sh
-   myce adapter convert --profile .mycelium/profiles/a.yaml --profile .mycelium/profiles/b.yaml \
-     --out .mycelium/converted.yaml
-   myce adapter convert --profile .mycelium/profiles/a.yaml --profile .mycelium/profiles/b.yaml \
-     --out .mycelium/converted.yaml --apply
-   ```
-
-   Every field carries over, targets included, so each job places as it
-   did. Remove targets afterwards only where the job really runs anywhere
-   ([MY-26](DECISIONS.md#my-26)).
-3. Move the converted entries under `entries:` in `.mycelium/adapter.yaml`,
-   skipping any entry that file already has, then delete `converted.yaml` and
-   `.mycelium/profiles/`.
-4. Replace each caller:
-
-   | Before | After |
-   | --- | --- |
-   | `myce run --profile NAME ARGS` | `myce run --entry ENTRY ARGS` |
-   | `myce spec check --resolve .mycelium/profiles/NAME.yaml` | `myce spec check --resolve --entry ENTRY .mycelium/adapter.yaml` |
-   | `profile_*` refusal codes | `entry_*` (same meaning) |
-
-   `ENTRY` is the profile's `name:` lowercased. The conversion prints each
-   one. Arguments after `--`, `--input`, `--key`, `--class`, `--deadline`,
-   `--supersedes`, `--wait` and `--out` work the same.
-
-Job names and projects are unchanged, so learned memory and history carry
-over. After the switch, use new keys: a converted entry gets a new default
-key, and an old explicit `--key` refuses as in step 1. Queued and running jobs
-are not affected.
-
-**Generated profiles.** A tool that writes a profile file per run (YAML or
-JSON, anywhere on disk) and submits it with `myce run --profile FILE` should
-write an adapter file instead. Use the same fields, with `project` at the
-top, the job under `entries: {KEY: ...}`, and `check` renamed to
-`checks: {result: [...]}`. Submit it with `myce run --adapter FILE --entry KEY`
-from the same working directory as before, since relative paths resolve
-from there. Until the tool changes, `myce adapter convert --profile FILE --out
-FILE.adapter.yaml --apply` converts one generated file the same way.
-
-`myce adapter convert --extension DIR` turns an extension folder into an
-entry the same way. Extension-only conversion needs `--project`. Conversion
-never overwrites a file, switches callers or changes saved jobs.
+Put the project at the top of the adapter and the job under `entries:`.
+Rename `check` to `checks.result` and keep the source, targets and inputs.
+Submit generated adapters with `myce run --adapter FILE --entry NAME` from
+the original working directory. Resolve pending profile submissions with the
+CLI that created them before switching the caller to an entry.
 
 ## Debug a failed job
 

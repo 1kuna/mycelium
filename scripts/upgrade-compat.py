@@ -559,20 +559,36 @@ def queue_rollback(candidate, previous, scratch):
             return db.execute("SELECT id, data FROM notify_receivers").fetchall() if exists else None
 
     phase(previous, "queue-rollback-claim")
-    assert claim_rows() == 1, "predecessor fixture must write keyed claim storage"
+    claim_id = (root / "input-claim.id").read_text()
+    initial_claims = 1
+    if claim_id == "claim-" + "a" * 64:
+        # r6.74 still issues receipts to older clients, with no persistence.
+        # Seed claims a pre-r6.74 queue could have left in the database.
+        assert claim_rows() == 0, "stateless predecessor persisted an input claim"
+        with sqlite3.connect(database) as db:
+            db.executemany("INSERT INTO queue_state(key, data) VALUES(?, ?)", [
+                ("file_input_claims/" + id_, json.dumps({
+                    "id": id_, "project": "rollback", "class": "experiment",
+                    "file": {"sha256": digit * 64, "size_bytes": size},
+                    "at": "2026-11-05T12:00:00Z",
+                }))
+                for id_, digit, size in [(claim_id, "a", 1), ("inherited-claim", "b", 2)]
+            ])
+        initial_claims = 2
+    assert claim_rows() == initial_claims, "predecessor fixture must have keyed claims"
     phase(candidate, "queue-rollback-seed")
-    assert claim_rows() == 1, "candidate did not preserve the predecessor claim"
+    assert claim_rows() == initial_claims, "candidate did not preserve the predecessor claims"
     # A receiver registered on the candidate, as its own table row.
     assert receiver_rows() == [], "candidate did not create the receiver table"
     with sqlite3.connect(database) as db:
         db.execute("INSERT INTO notify_receivers(id, data) VALUES(?, ?)", receiver)
     phase(previous, "queue-rollback-previous")
-    assert claim_rows() == 2, "previous release did not write into the keyed claim layout"
+    assert claim_rows() == 2, "previous release did not preserve or extend the keyed claim layout"
     assert receiver_rows() == [receiver], "previous release dropped a receiver registration"
     phase(candidate, "queue-rollback-open")
     assert claim_rows() == 2, "re-upgrade lost a claim row"
     assert receiver_rows() == [receiver], "re-upgrade lost a receiver registration"
-    print("upgrade-compat: PASS previous claim -> candidate reopen -> exact previous read/write -> "
+    print("upgrade-compat: PASS retained claims -> candidate reopen -> exact previous read/write -> "
           "current reopen; decisions, pending custody, both claims and receiver registrations intact", flush=True)
 
 

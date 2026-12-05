@@ -43,7 +43,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	})
 	adapter := f.String("adapter", "", "project adapter YAML (default: .mycelium/adapter.yaml)")
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
-	profile := f.String("profile", "", "removed; convert profiles to adapter entries (see myce adapter convert)")
 	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
 	notify := completionTargetFlag(f)
@@ -77,13 +76,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 			return failure(64, "entry_input_invalid: duplicate destination")
 		}
 		itemInputs[dest] = local
-	}
-	if *profile != "" {
-		path := *profile
-		if !strings.ContainsAny(path, "/\\") && !strings.HasSuffix(path, ".yaml") && !strings.HasSuffix(path, ".yml") {
-			path = ".mycelium/profiles/" + path + ".yaml"
-		}
-		return failure(64, "profiles were removed: convert once with `myce adapter convert --profile "+myce.ShellQuote(path)+" --out FILE --apply`, move its entries into .mycelium/adapter.yaml, then run `myce run --entry NAME` with the same arguments and flags (a generated profile can stay a file: `myce run --adapter FILE --entry NAME` from the same directory)")
 	}
 	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		entryArgs := runEntry{

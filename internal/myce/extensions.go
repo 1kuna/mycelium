@@ -232,34 +232,34 @@ func (e Extension) validateBaselines(baselines map[string]ExtensionBaseline) err
 	}
 	return nil
 }
+
+// DecodeExtensionBundle reads the frozen bundle format understood by installed
+// workers and the previous release's registration route.
+func DecodeExtensionBundle(files map[string][]byte) (Extension, error) {
+	return extensionFromFiles(files)
+}
+
 func extensionFromFiles(files map[string][]byte) (Extension, error) {
+	var e Extension
 	limit, err := extensionByteLimit()
 	if err != nil {
-		return Extension{}, err
-	}
-	var totalBytes int64
-	for _, b := range files {
-		totalBytes += int64(len(b))
-		if totalBytes > int64(limit) {
-			return Extension{}, budgetRefusal(int64(limit))
-		}
+		return e, err
 	}
 	owned := make(map[string][]byte, len(files))
-	for n, b := range files {
-		owned[n] = slices.Clone(b)
-	}
-	files = owned
-	var e Extension
-	total := 0
-	for n, b := range files {
-		if !safeRelative(n) {
+	var total int64
+	for name, data := range files {
+		if !safeRelative(name) {
 			return e, errors.New("invalid extension file path")
 		}
-		total += len(b)
+		total += int64(len(data))
+		if total > int64(limit) {
+			return e, budgetRefusal(int64(limit))
+		}
 	}
-	if total > limit {
-		return e, budgetRefusal(int64(limit))
+	for name, data := range files {
+		owned[name] = slices.Clone(data)
 	}
+	files = owned
 	d := yaml.NewDecoder(bytes.NewReader(files["extension.yaml"]))
 	d.KnownFields(true)
 	if err := d.Decode(&e); err != nil {

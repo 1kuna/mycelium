@@ -118,7 +118,7 @@ uv credentials, and drop any index setting containing `@`.
 
 ## Extension preparation and pixi
 
-Extension variants declare named `environments` with the same recipe forms and
+Adapter variants declare named `environments` with uv, Pixi or npm locks and
 use them through `{env.NAME.python}` or `{env.NAME.root}`. Preparation runs
 through the worker before the qualification check
 ([adapter](adapter.md#write-an-extension)).

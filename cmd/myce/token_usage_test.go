@@ -27,7 +27,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 		"detect", "service", "wait", "job resize",
 		"invite", "install worker", "install queue", "uninstall",
 		"file put", "file get",
-		"extension add", "extension list", "extension setup", "extension check",
+		"extension add", "extension list", "extension check",
 		"host drain", "host disable", "host resume", "host status", "host budget",
 		"exclude add", "exclude remove", "exclude list",
 	}
@@ -50,6 +50,19 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 				}
 				if !strings.Contains(stdout+stderr, "Usage of ") && !strings.Contains(stdout+stderr, "Usage: myce wait ") {
 					t.Fatal("command did not render flag usage")
+				}
+			})
+		}
+	}
+	for _, action := range []string{"init", "setup"} {
+		for _, option := range []string{"-h", "--help", "--unknown-flag"} {
+			t.Run("extension "+action+"/"+option, func(t *testing.T) {
+				stdout, stderr, err := captureUsageOutput(t, []string{"extension", action, option})
+				if err == nil || err.Error() != "unknown extension command" {
+					t.Fatalf("expected generic unknown-command error, got %T", err)
+				}
+				if output := stdout + stderr; strings.Contains(output, token) || strings.Contains(output, invitationToken) {
+					t.Fatal("credential exposed in command output")
 				}
 			})
 		}

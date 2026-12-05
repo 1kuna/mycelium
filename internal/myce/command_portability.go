@@ -49,7 +49,7 @@ func commandPortabilityTarget(r *PortabilityTarget, s Spec, sets map[string]map[
 		r.Environments = append(r.Environments, env)
 		if env.LockCoverage == "missing target" || recipe.Target != nil && *recipe.Target != r.Target {
 			missing = true
-		} else if env.Inputs != "present" || !strings.HasPrefix(env.LockCoverage, "declared:") {
+		} else if env.Inputs != "present" || recipe.Backend == "npm" || !strings.HasPrefix(env.LockCoverage, "declared:") {
 			unknown = true
 		}
 	}

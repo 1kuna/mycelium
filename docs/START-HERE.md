@@ -172,7 +172,7 @@ command's exit code. Running it again with the same code and arguments returns
 the same job instead of starting a duplicate; pass `--key NAME` to run it again
 on purpose. The entry needs no list of machine types unless it is production
 work. [The adapter reference](adapter.md) covers sources, environments, inputs,
-many pieces, checks and profiles, and the [agent skill](../skills/mycelium/SKILL.md)
+many pieces, checks and variants, and the [agent skill](../skills/mycelium/SKILL.md)
 walks the same ladder further.
 
 ## What happens after you submit

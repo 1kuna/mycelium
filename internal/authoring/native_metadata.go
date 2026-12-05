@@ -36,7 +36,15 @@ func BundleNativeMetadata(recipe *myce.Extension, source jobfiles.Source, root s
 	recipe.Files = map[string][]byte{}
 	for _, v := range recipe.Variants {
 		for _, r := range v.Environments {
-			inputs := []string{r.LockFile, path.Join(path.Dir(r.LockFile), "uv.lock"), path.Join(path.Dir(r.LockFile), "pyproject.toml"), path.Join(path.Dir(r.LockFile), "pixi.lock"), path.Join(path.Dir(r.LockFile), "pixi.toml")}
+			dir := path.Dir(r.LockFile)
+			_, names, _ := myce.EnvironmentLockInputs(r.Backend, r.LockFile)
+			if r.Backend == "npm" {
+				names = append(names, "pixi.lock", "pixi.toml")
+			}
+			var inputs []string
+			for _, name := range names {
+				inputs = append(inputs, path.Join(dir, name))
+			}
 			for _, arg := range r.Build {
 				if file, ok := strings.CutPrefix(arg, "{extension}/"); ok {
 					inputs = append(inputs, file)

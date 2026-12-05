@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -232,7 +232,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 	}
 	e := req.Recipe
 	if e != nil && e.Digest == "" {
-		report.Notes = append(report.Notes, "Local authored metadata has no frozen registration digest; preparation, qualification and admission remain unknown. Use --extension name@version for registered evidence.")
+		report.Notes = append(report.Notes, "Run the entry to prepare and qualify its frozen recipe. This report shows authored coverage.")
 	}
 	if e != nil {
 		for _, v := range e.Variants {
@@ -295,7 +295,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 	if req.Spec != nil && !req.Spec.extensionJob() {
 		for _, recipes := range sets {
 			for platform, recipe := range recipes {
-				for _, target := range environmentLockCoverage(recipe, nil, platform).Targets {
+				for _, target := range advisoryLockCoverage(recipe, nil, platform).Targets {
 					row(target)
 				}
 			}
@@ -389,19 +389,11 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 						}
 					}
 					for _, env := range r.Environments {
-						h.Builds[env.Name] = "not built"
-						if slices.Contains(target.Environments, env.Key) && env.Key != "" {
-							h.Builds[env.Name] = "ready"
-						}
-						for _, b := range target.EnvironmentReports {
-							if b.Key == env.Key && env.Key != "" {
-								h.Builds[env.Name] = portabilityBuildState(b.State)
-							}
-						}
+						h.Builds[env.Name] = portabilityBuild(target, env.Key, "not built")
 					}
-					for _, b := range target.EnvironmentReports {
-						if b.Key == extensionPreparationKey(*e, target) {
-							h.Builds["preparation"] = portabilityBuildState(b.State)
+					if key := extensionPreparationKey(*e, target); key != "" {
+						if state, ok := environmentBuildReport(target, key); ok {
+							h.Builds["preparation"] = state
 						}
 					}
 					s := selected
@@ -424,15 +416,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 					}
 					state := "unknown: recipe unavailable"
 					if recipe, ok := commandEnvironmentRecipe(j, recipes, target); ok {
-						state = "prepare-needed"
-						if slices.Contains(target.Environments, recipe.Key) && recipe.Key != "" {
-							state = "ready"
-						}
-						for _, b := range target.EnvironmentReports {
-							if b.Key == recipe.Key && recipe.Key != "" && state != "ready" {
-								state = portabilityBuildState(b.State)
-							}
-						}
+						state = portabilityBuild(target, recipe.Key, "prepare-needed")
 					}
 					h.Builds[safePortabilityID(name)] = state
 				}
@@ -469,6 +453,9 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 				h.Prepared = "unknown: authored metadata only"
 				h.Qualification = "unknown: frozen registration required"
 				h.Admission = "unknown: frozen registration required"
+			}
+			if e != nil && r.Declared && !e.workerReadsBundle(target) {
+				h.Admission = "blocked: upgrade the worker to read adapter bundles with npm locks"
 			}
 			if h.Freshness != "fresh" {
 				h.Admission = "unknown: inventory " + h.Freshness
@@ -520,7 +507,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 			platform = r.Target.OS + "/" + r.Target.Arch + " (verify package-manager target name)"
 		}
 		if !strings.HasPrefix(r.EnvironmentCoverage, "declared:") {
-			r.Actions = append(r.Actions, "Cover "+platform+" with uv.lock + pyproject.toml or pixi.lock + pixi.toml; reuse a multi-target lock when valid, otherwise split recipes. Verify frozen installation on this target; never solve on workers.")
+			r.Actions = append(r.Actions, "Check lock coverage for "+platform+" and verify a frozen install there. Use a uv, Pixi or npm lock with its matching manifest.")
 		}
 		for _, env := range r.Environments {
 			if env.Inputs == "unknown: selected source not inspected" {
@@ -542,20 +529,16 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		} else {
 			r.Actions = append(r.Actions, "Investigate a CPU alternative where feasible; GPU qualification must exercise "+r.Target.Platform+", never silently fall back to CPU.")
 		}
-		r.Actions = append(r.Actions, "Prepare environments through the existing operator catalog or bundled variant mechanism, then qualify each native variant against its recorded baseline. Plain commands retain result checks.")
+		r.Actions = append(r.Actions, "Run the entry to prepare its environment and qualify the variant against its recorded baseline.")
 		report.Targets = append(report.Targets, *r)
 	}
 	slices.SortFunc(report.Targets, func(a, b PortabilityTarget) int { return strings.Compare(targetLabel(a.Target), targetLabel(b.Target)) })
 	return report
 }
 func sortedPortabilityKeys[M ~map[string]V, V any](m M) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
+	return slices.Sorted(maps.Keys(m))
 }
+
 func portabilityWorkID(work string) string {
 	kind, name, ok := strings.Cut(work, ":")
 	if !ok {
@@ -573,12 +556,32 @@ func portabilityHash(s string) string { // Identity fields can originate on work
 	}
 	return identityHash(s)
 }
-func portabilityBuildState(s string) string {
-	switch s {
-	case "ready", "building", "failed", "uploading", "queued":
-		return s
+func portabilityBuild(target *Machine, key, absent string) string {
+	if key == "" {
+		return absent
 	}
-	return "unknown"
+	if slices.Contains(target.Environments, key) {
+		return "ready"
+	}
+	if state, ok := environmentBuildReport(target, key); ok {
+		return state
+	}
+	return absent
+}
+
+func environmentBuildReport(target *Machine, key string) (string, bool) {
+	for _, report := range target.EnvironmentReports {
+		if report.Key != key {
+			continue
+		}
+		switch report.State {
+		case "ready", "building", "failed", "uploading", "queued":
+			return report.State, true
+		default:
+			return "unknown", true
+		}
+	}
+	return "", false
 }
 
 func portabilityEnvironment(name string, r EnvironmentRecipe, files map[string][]byte, t ExecutionTarget) PortabilityEnvironment {
@@ -591,23 +594,17 @@ func portabilityEnvironment(name string, r EnvironmentRecipe, files map[string][
 	if len(out.Key) != 64 || strings.Trim(out.Key, "0123456789abcdef") != "" {
 		out.Key = ""
 	}
-	read := func(name string) []byte { return environmentInput(r, files, name) }
-	names := []string{"uv.lock", "pyproject.toml"}
-	if backend == "pixi" {
-		names = []string{"pixi.lock", "pixi.toml"}
-	} else if backend == "npm" {
-		names = []string{"package-lock.json", "package.json"}
-	} else if path.Base(r.LockFile) == "requirements.txt" {
-		names = []string{"requirements.txt"}
+	_, inputs, err := EnvironmentLockInputs(backend, r.LockFile)
+	if err != nil && r.LockFile != "" {
+		out.Inputs, out.LockCoverage = "unknown: invalid lock file", "unknown: invalid lock file"
 	}
-	for _, name := range names {
-		if len(read(name)) == 0 {
+	for _, name := range inputs {
+		if len(environmentInput(r, files, name)) == 0 {
 			out.MissingInputs = append(out.MissingInputs, name)
 		}
 	}
 	if len(out.MissingInputs) > 0 {
-		out.Inputs = "missing"
-		out.LockCoverage = "unknown: missing inputs"
+		out.Inputs, out.LockCoverage = "missing", "unknown: missing inputs"
 	}
 	for i, arg := range r.Build {
 		if file, ok := strings.CutPrefix(arg, "{extension}/"); ok && safeRelative(file) && len(files[file]) == 0 && len(r.Files["extension/"+file]) == 0 {
@@ -624,19 +621,39 @@ func portabilityEnvironment(name string, r EnvironmentRecipe, files map[string][
 		out.LockCoverage = "not applicable: binary build"
 		out.MissingInputs = nil
 	}
-	if (backend == "pixi" || backend == "uv") && out.Inputs == "present" {
-		var coverage EnvironmentLockCoverage
-		if backend == "uv" {
-			coverage = uvPortabilityCoverage(environmentInput(r, files, "uv.lock"), t.Platform)
-		} else {
-			coverage = environmentLockCoverage(r, files, t.Platform)
-		}
+	if out.Inputs == "present" {
+		coverage := advisoryLockCoverage(r, files, t.Platform)
 		out.LockCoverage = coverage.State
 		if strings.HasPrefix(coverage.State, "declared:") && !slices.Contains(coverage.Targets, t) {
 			out.LockCoverage = "missing target"
 		}
 	}
 	return out
+}
+
+// Report a dependency manager's declared coverage, independent of placement.
+func advisoryLockCoverage(r EnvironmentRecipe, files map[string][]byte, platform string) EnvironmentLockCoverage {
+	switch r.Backend {
+	case "", "uv":
+		if len(environmentInput(r, files, "pyproject.toml")) > 0 {
+			return uvPortabilityCoverage(environmentInput(r, files, "uv.lock"), platform)
+		}
+	case "npm":
+		lock := environmentInput(r, files, "pixi.lock")
+		manifest := environmentInput(r, files, "pixi.toml")
+		if (len(lock) > 0) != (len(manifest) > 0) {
+			return EnvironmentLockCoverage{State: "unknown: incomplete Pixi Node layer"}
+		}
+		if len(lock) > 0 {
+			r.Backend, r.Environment = "pixi", ""
+			coverage := environmentLockCoverage(r, files, platform)
+			if strings.HasPrefix(coverage.State, "declared:") {
+				coverage.State = "declared: Node layer only; native npm ci required"
+			}
+			return coverage
+		}
+	}
+	return environmentLockCoverage(r, files, platform)
 }
 
 func WritePortability(dest io.Writer, r PortabilityReport, asJSON bool) error {

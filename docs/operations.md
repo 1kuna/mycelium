@@ -689,16 +689,11 @@ myce install queue --config QUEUE_CONFIG --file-store-bytes 214748364800 \
 Use `myce env list` and `myce env get NAME` to inspect the environment
 catalog. Inspect checkpoint evidence with `myce status JOB_ID --history`.
 
-Submission resolves the selected entry or profile to a job spec, then archives
-its selected source. Use `myce run --class CLASS -- COMMAND` to set a job
-class for an inline command. Use
-`myce init` for new entries and `myce adapter convert` for existing
-profiles. Use `myce dev --workers N` to vary worker count in a disposable queue
-with one fake GPU per worker. `myce extension init FOLDER` scaffolds an
-version 1 extension for the local OS and architecture. Use `--name` and
-`--gpu` to set its name and backend, then edit the command, check and outputs
-in `extension.yaml`. Run `myce extension check` on the target worker to
-qualify it.
+Submission resolves the selected adapter entry and archives its selected source.
+Use `myce init` for a new adapter and `myce run --class CLASS -- COMMAND` for
+an inline command. Use `myce dev --workers N` for a disposable queue with fake
+GPU inventory. See [entry variants and qualification](adapter.md#write-an-extension)
+for workloads with different implementations across targets.
 
 ### Shared interactive hosts
 

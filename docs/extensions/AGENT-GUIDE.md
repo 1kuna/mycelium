@@ -1,9 +1,5 @@
-# Extension authoring reference
+# Native variant authoring
 
-For new reusable integrations, read [the adapter and extension reference](../adapter.md).
-It contains the recommended one-file path, complete native variants, baseline
-recording/replay, registry callers and the unchanged-app example. This path is
-retained because current `myce extension init` output points here.
-
+[Write a variant in the project adapter](../adapter.md#write-an-extension).
 Use the [qualification error contract](../adapter.md#report-a-qualification-error)
-to surface a bounded diagnostic on the useful job when an automatic check fails.
+to surface a bounded diagnostic when an automatic check fails.

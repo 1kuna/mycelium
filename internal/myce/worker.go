@@ -910,7 +910,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	if environmentPath != "" {
 		bindEnvironment(env, environmentPath)
-		if j.Spec.Run.Workdir == executionWork {
+		if j.Extension != nil || j.Spec.Run.Workdir == executionWork {
 			if err := linkNodeModules(executionWork, environmentPath); err != nil {
 				return nil, s.startFailure(j, environmentFailed, err)
 			}

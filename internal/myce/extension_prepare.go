@@ -85,6 +85,9 @@ func extensionEnvironmentsReady(recipes map[string]EnvironmentRecipe, m *Machine
 }
 
 func (q *Queue) extensionPreparationRecipe(e Extension, m *Machine) EnvironmentRecipe {
+	if !e.workerReadsBundle(m) {
+		return EnvironmentRecipe{}
+	}
 	key := extensionPreparationKey(e, m)
 	for _, r := range m.EnvironmentReports {
 		if r.Key == key && environmentReportMatches(r, m) && q.environmentReportBlocked(r) {

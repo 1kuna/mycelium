@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -54,6 +55,26 @@ func (g *nativeGroup) sidecarEnvironment(j Job, side NativeSidecar, inherited st
 	return g.worker.environmentCache.Acquire(withLaunchGate(g.ctx, func(ctx context.Context) error {
 		return g.worker.authorizeLaunchContext(ctx, HostLaunch{Machine: g.worker.Machine.ID, Session: g.session, Kind: "batch", Key: j.ID, Attempt: fmt.Sprint(j.Attempt)})
 	}), recipe)
+}
+
+// A Node import resolves relative to its source file. Give a sidecar with its
+// own npm recipe a private source directory, so the same module name can be
+// resolved against different locks by different members.
+func sidecarNPMSource(j Job, source, root, mainRoot string) (string, error) {
+	if j.Extension == nil || root == mainRoot || !npmEnvironment(root) {
+		return source, nil
+	}
+	private, err := os.MkdirTemp(j.stagedWork, ".myce-extension-sidecar-")
+	if err != nil {
+		return "", err
+	}
+	if err = os.CopyFS(private, os.DirFS(source)); err == nil {
+		err = linkPreparedNodeModules(private, root)
+	}
+	if err != nil {
+		return "", errors.Join(err, RemoveOwnedTree(private))
+	}
+	return private, nil
 }
 
 func expandNativeExtension(s *Spec, env map[string]string) {

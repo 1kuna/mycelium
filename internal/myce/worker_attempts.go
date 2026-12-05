@@ -1012,6 +1012,7 @@ func firstDevice(j Job, m Machine) string {
 }
 
 func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(time.Time)) error {
+	w.Machine.Capabilities = append(slices.Clone(w.Machine.Capabilities), entryNPMLockCapability)
 	w.batchAdmission = rt.checkBatchLaunchMemory
 	w.hostChargesExcept = rt.hostChargesExcept
 	ctx, cancel := context.WithCancel(context.Background())

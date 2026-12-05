@@ -5,11 +5,10 @@ description: "Use for fleet compute and Mycelium jobs: make work portable across
 
 # Mycelium
 
-Mycelium is one job queue over a mixed fleet: Linux and macOS, arm64 and
-amd64, with CUDA, Intel XPU, Apple Metal and plain CPU. You say what a job
-needs; Mycelium picks a machine that fits, runs the command there, and hands
-back verified output files. It creates no work of its own: you keep it full
-(MY-52), and every restriction your job carries leaves machines idle (MY-26).
+Mycelium runs jobs on Linux and macOS, arm64 and amd64, with CUDA, Intel XPU,
+Apple Metal and CPU. Declare requirements and output files. The queue picks
+a compatible machine and verifies the results. Submit ready work (MY-52)
+and keep requirements portable (MY-26).
 
 Use the installed `myce` CLI or Python `Client.from_installed()`. If `myce` is
 missing, start with [setup](setup-project.md#find-the-installed-cli).
@@ -31,20 +30,18 @@ myce init --entry report --output report.json -- python scripts/report.py
 myce run --entry report --out accepted
 ```
 
-- `myce init` writes `.mycelium/adapter.yaml` and picks up a `uv.lock` or
-  `pixi.lock`. The entry sends committed `HEAD`. Ignore
+- `myce init` writes `.mycelium/adapter.yaml` and picks up `uv.lock`,
+  `pixi.lock` or `package-lock.json` with its manifest. The entry sends committed `HEAD`. Ignore
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
-- Profiles are retired: `myce run --profile` refuses. Move them to entries
-  once, as [setup](setup-project.md#existing-project) says.
-- Use `myce extension init FOLDER` to scaffold a version 1 extension for the
-  local OS and architecture. Set the app command, check and outputs in
-  `extension.yaml`, then run `myce extension check` on the target worker.
+- When implementations differ, declare exact OS/arch/backend `variants` under
+  one adapter entry. Give each variant its command, lock and native check with
+  a recorded baseline. The first run prepares and qualifies the selected variant
+  before useful work. Use `myce portability --adapter .mycelium/adapter.yaml
+  --entry NAME` to see coverage and gaps.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.
-- Use `myce run --class CLASS -- COMMAND` to set the class for an inline
-  command.
 - Recover an unconfirmed submission by repeating the original command and
   key, including any `--supersedes` value in the receipt. To run again after
   a job fails, use `--key NEW --supersedes FAILED_JOB_ID` with the original
@@ -54,17 +51,9 @@ myce run --entry report --out accepted
   naming its `job_id`. For an inline command, `--detach` prints the job ID.
 - Use `--class` (default `experiment`) and, for a real deadline,
   `--deadline RFC3339`.
-- Leave sizes out. Mycelium learns memory and cores from each job's own
-  runs. On measured-memory routes a first run starts at its minimum.
-  A retained RAM peak sets a floor for later attempts on the same platform.
-  On unified CUDA, comparable completed work also sets a floor for new
-  production jobs.
-  Unified CUDA retries can share when their own measured peak and the other
-  attempts' outstanding memory commitments fit the live pool. A first run
-  without a comparable measurement can share where the worker's immediate
-  pressure stop has been measured and qualified. Other unified CUDA first
-  runs and macOS jobs sized at the floor can need exclusive memory custody.
-  Declare a minimum only when it is a hard requirement.
+- Let Mycelium learn memory and cores from your runs. Declare a minimum only
+  for a hard requirement. See [submit](references/submit.md) for memory
+  admission.
 - Submit everything you know about now: `pieces:` for many items of one
   command, `after:` for later stages.
 
@@ -80,20 +69,18 @@ A job runs on every machine its `needs`, environment and targets allow.
 - **Accelerators:** accept every backend the code supports
   (`needs: {platform: any}`) and read the device from `MYCE_DEVICE`
   (`cuda:0`, `xpu:0`, `mps` or `cpu`).
-- **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
-  `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
+- **Environment:** use `uv.lock`, `pixi.lock` or `package-lock.json` with its
+  manifest. Check coverage for Linux x86_64, Linux arm64 and macOS arm64.
+  Use relative paths and portable tools.
 
-Jobs must not start containers, so run the work natively with a locked environment, which Mycelium measures and protects.
-  For Python jobs that build native extensions at runtime, declare the
-  `uv.lock` or pinned `requirements.txt` as the job environment and run
-  `python` from its PATH. Mycelium prepares CPython with `Python.h`. A venv
-  built from the worker's system Python depends on the host's headers.
+Run natively in the locked environment. For runtime Python extension builds,
+declare `uv.lock` or pinned `requirements.txt` and use its `python` on PATH.
+Mycelium prepares CPython with `Python.h`.
 
 For an inline command, put Mycelium flags before `--` and command arguments
 after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
 
-The submitter resolves the selected adapter entry
-into a job spec and packages its source. Before submitting, check where it can run:
+Check coverage before submitting:
 
 ```sh
 myce portability --adapter .mycelium/adapter.yaml --entry NAME
