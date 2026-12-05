@@ -161,3 +161,48 @@ func TestMountStallRecoverySurvivesAutomountTrigger(t *testing.T) {
 		t.Fatalf("expected only the stall to fire a degradation alert, got %d", n)
 	}
 }
+
+func TestMountAccessStallFinishesBetweenSamples(t *testing.T) {
+	q, clock := fixture(t)
+	accessStarted, finishAccess := make(chan struct{}), make(chan struct{})
+	p := hostMountProbe{
+		root: "checkpoint", clock: clock, period: checkpointMetadataInterval,
+		timing: probeTiming{base: 15 * time.Second},
+		probe: func(_ string, progress func(), accessing func(bool)) mountAccessResult {
+			accessing(true)
+			close(accessStarted)
+			select {
+			case <-finishAccess:
+			case <-t.Context().Done():
+			}
+			progress() // The filesystem call reports progress as it returns.
+			accessing(false)
+			return mountAccessResult{}
+		},
+	}
+	p.sample(clock.Now(), nil)
+	<-accessStarted
+	clock.Advance(29 * time.Second)
+	if got := p.sample(clock.Now(), nil); got.Reason != mountProbePending || got.OperationAgeSeconds != 29 {
+		t.Fatalf("expected the access to be pending at 29 seconds, got %+v", got)
+	}
+	clock.Advance(2 * time.Second)
+	close(finishAccess)
+	completed := <-p.pending
+	p.pending <- completed
+	clock.Advance(time.Second)
+	now := clock.Now()
+	got := p.sample(now, nil)
+	if got.Reason != mountProbeStalled || got.OperationAgeSeconds != 31 || p.recoveryRemaining != hostHealthConfirmation {
+		t.Fatalf("expected the completed 31-second stall to require fresh recovery, got %+v with %d confirmations owed", got, p.recoveryRemaining)
+	}
+	m := machine("worker", "fake")
+	m.HostHealth = &HostHealth{History: []HostHealthSample{{At: now, Mounts: []HostMountHealth{got}}}}
+	check(t, q, m, nil)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	events := alertsOf(q, "host_mount_degraded")
+	if n := firings(q, "host_mount_degraded"); n != 1 || events[0].Reason != string(mountProbeStalled) {
+		t.Fatalf("expected one degradation alert for the completed stall, got %d: %+v", n, events)
+	}
+}

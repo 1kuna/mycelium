@@ -182,9 +182,10 @@ func recoveryMountProbe(w Worker, role, path string) func(string, func(), func(b
 
 type hostMountResult struct {
 	mountAccessResult
-	latency    time.Duration
-	generation uint64
-	dataProof  bool
+	latency     time.Duration
+	accessDelay time.Duration // Longest interval without filesystem progress.
+	generation  uint64
+	dataProof   bool
 }
 type hostMountProbe struct {
 	period            time.Duration
@@ -245,11 +246,20 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 		select {
 		case r = <-p.pending:
 			p.pending, completed = nil, true
+			if r.accessDelay >= checkpointAvailabilityStallBudget {
+				p.stalled = true
+				if !r.outcome.accessFailure() {
+					r.outcome = mountProbeStalled
+				}
+			}
 			if p.storage != nil && !p.storage.storageResult(p, r, now) {
 				completed = false
 				break
 			}
 			p.last = HostMountHealth{Root: p.root, LatencySeconds: r.latency.Seconds(), Reason: r.outcome}
+			if r.outcome == mountProbeStalled {
+				p.last.OperationAgeSeconds = r.accessDelay.Seconds()
+			}
 			if p.root == "checkpoint" && r.err != nil {
 				p.failure = checkpointProbeFailure(r.err, now)
 			} else if r.outcome == "" {
@@ -263,6 +273,7 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 	result.StallAllowanceSeconds = checkpointAvailabilityStallBudget.Seconds()
 	if p.pending != nil {
 		result.PendingSeconds = max(0, now.Sub(p.started).Seconds())
+		result.OperationAgeSeconds = 0
 		// The stall allowance covers two 15 s intervals, from the observed
 		// 14.90 s contended filesystem operation (#289). Check it only while
 		// a filesystem access is running. Inventory and follow-up may wait.
@@ -308,12 +319,15 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 			clock = RealClock{}
 		}
 		go func() {
+			var accessDelay time.Duration
 			accessing := func(active bool) {
+				now := clock.Now()
+				var next *time.Time
 				if active {
-					at := clock.Now()
-					p.accessProgress.Store(&at)
-				} else {
-					p.accessProgress.Store(nil)
+					next = &now
+				}
+				if previous := p.accessProgress.Swap(next); previous != nil {
+					accessDelay = max(accessDelay, now.Sub(*previous))
 				}
 			}
 			progress := func() {
@@ -323,7 +337,7 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 			}
 			started := time.Now() // OS elapsed I/O measurement, never a scheduling clock.
 			result := probe(path, progress, accessing)
-			done <- hostMountResult{mountAccessResult: result, latency: time.Since(started), generation: generation, dataProof: data}
+			done <- hostMountResult{mountAccessResult: result, latency: time.Since(started), accessDelay: accessDelay, generation: generation, dataProof: data}
 		}()
 	}
 	return result

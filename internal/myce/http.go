@@ -771,7 +771,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 			if message == "" {
 				message = rejectionMessages[apiError.Code]
 			}
-			body = map[string]any{"error": message, "code": apiError.Code}
+			code = apiError.Code
+			body = map[string]any{"error": message, "code": code}
 			if apiError.Code == "file_store_capacity" {
 				if cause := safeRuntimeCause(apiError.Cause); cause != nil && cause.FileCapacity != nil {
 					body["cause"] = cause
@@ -800,6 +801,10 @@ func respond(w http.ResponseWriter, v any, err error) {
 				body["job_id"], body["project"], body["submission_key"] = apiError.JobID, nil, nil
 				body["state"], body["release"], body["acknowledged_at"] = "unknown", nil, nil
 			}
+		}
+		// File-transfer HEAD responses carry their meaning without a body.
+		if classifyFileStoreCode(code) != 0 {
+			w.Header().Set("X-Myce-Error-Code", code)
 		}
 		if observation != nil {
 			log.Printf("API rejection status=%d code=%s route=%s client_kind=%s lock_wait_ns=%d lock_baseline_ns=%d observations_in_flight=%d",

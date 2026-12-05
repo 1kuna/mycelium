@@ -803,10 +803,11 @@ missing mount. When a mount comes back, held work starts without restarting
 anything.
 
 `host_mount_degraded` reports failed filesystem access or a stalled access
-probe. A stalled probe has made no filesystem progress for 30 seconds. The
-allowance covers two 15-second intervals, based on a measured 14.90-second
-contended operation (#289). A successful automount trigger waits for a separate
-access check before Mycelium qualifies the mount for storage-dependent work.
+probe. An access that goes 30 seconds without filesystem progress counts as a
+stall even if it finishes before the next sample. The allowance covers two
+15-second intervals, based on a measured 14.90-second contended operation
+(#289). A successful automount trigger waits for a separate access check before
+Mycelium qualifies the mount for storage-dependent work.
 
 - **Linux CIFS:** mount with `_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=30s`
   and keep `soft`. Add [deploy/checkpoint-mount-start-limit.conf](../deploy/checkpoint-mount-start-limit.conf)

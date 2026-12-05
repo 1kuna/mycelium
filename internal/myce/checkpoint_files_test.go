@@ -11,9 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	tus "github.com/tus/tusd/v2/pkg/handler"
 )
 
 func fileGenerationAssignment(t *testing.T, q *Queue) (Job, string) {
@@ -133,6 +136,27 @@ func (b interruptedUploadBody) Read(p []byte) (int, error) {
 	return n, b.err
 }
 
+type releaseUploadOnLockKey struct{}
+
+type releaseUploadLocker struct{ tus.Locker }
+
+func (l releaseUploadLocker) NewLock(id string) (tus.Lock, error) {
+	lock, err := l.Locker.NewLock(id)
+	return releaseUploadLock{lock}, err
+}
+
+type releaseUploadLock struct{ lock tus.Lock }
+
+func (l releaseUploadLock) Lock(ctx context.Context, requestUnlock func()) error {
+	err := l.lock.Lock(ctx, requestUnlock)
+	if err == nil && ctx.Value(releaseUploadOnLockKey{}) != nil {
+		requestUnlock()
+	}
+	return err
+}
+
+func (l releaseUploadLock) Unlock() error { return l.lock.Unlock() }
+
 func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -140,10 +164,12 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 		code      string
 		info      []byte
 		interrupt error
+		release   bool
 	}{
 		{name: "waiting for durable delivery", limit: 128 << 20},
 		{name: "short upload resumes without an alert", limit: 128 << 20, interrupt: io.ErrUnexpectedEOF},
 		{name: "upload body timeout resumes without an alert", limit: 128 << 20, interrupt: os.ErrDeadlineExceeded},
+		{name: "upload lock release before authorization resumes without an alert", limit: 128 << 20, release: true},
 		{name: "file store refused the upload", limit: 1, code: "file_store_capacity"},
 		{name: "upload store unavailable", limit: 128 << 20, code: "file_upload_unavailable", info: []byte("{")},
 	} {
@@ -152,6 +178,9 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 			root := t.TempDir()
 			if err := q.ConfigureFileStore(root, tc.limit, false); err != nil {
 				t.Fatal(err)
+			}
+			if tc.release {
+				q.files.locks = releaseUploadLocker{q.files.locks}
 			}
 			j, spool := fileGenerationAssignment(t, q)
 			save := writeFileGeneration(t, j, 1)
@@ -164,21 +193,32 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 			}
 			retry, releaseRetry := context.WithCancel(t.Context())
 			var posts atomic.Int32
-			const prefix = 16
+			prefix, status, code := 16, http.StatusRequestTimeout, "file_upload_interrupted"
+			if tc.release {
+				prefix, status, code = 0, http.StatusServiceUnavailable, "status_unavailable"
+			}
 			var patches, interruptedStatus atomic.Int32
-			var resumed atomic.Bool
+			var resumed, bodyRead, offsetChecked atomic.Bool
 			api := (API{Queue: q, Token: "test"}).Handler()
 			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 				if tc.code == "file_store_capacity" && r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/" && posts.Add(1) == 2 {
 					<-retry.Done()
 				}
-				if tc.interrupt != nil && r.Method == http.MethodPatch {
+				if tc.release && r.Method == http.MethodHead && r.Header.Get("Tus-Resumable") != "" && interruptedStatus.Load() != 0 {
+					offsetChecked.Store(true)
+				}
+				if (tc.interrupt != nil || tc.release) && r.Method == http.MethodPatch {
 					switch patches.Add(1) {
 					case 1:
-						r.Body = io.NopCloser(interruptedUploadBody{io.LimitReader(r.Body, prefix), tc.interrupt})
+						if tc.release {
+							r = r.WithContext(context.WithValue(r.Context(), releaseUploadOnLockKey{}, true))
+							r.Body = io.NopCloser(uploadBodyGate{Reader: r.Body, beforeRead: func() { bodyRead.Store(true) }})
+						} else {
+							r.Body = io.NopCloser(interruptedUploadBody{io.LimitReader(r.Body, int64(prefix)), tc.interrupt})
+						}
 						reply := httptest.NewRecorder()
 						api.ServeHTTP(reply, r)
-						if reply.Header().Get("X-Myce-Error-Code") == "file_upload_interrupted" {
+						if reply.Header().Get("X-Myce-Error-Code") == code || tc.release && strings.Contains(reply.Body.String(), `"code":"`+code+`"`) {
 							interruptedStatus.Store(int32(reply.Code))
 						}
 						maps.Copy(rw.Header(), reply.Header())
@@ -186,7 +226,7 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 						_, _ = rw.Write(reply.Body.Bytes())
 						return
 					case 2:
-						resumed.Store(r.Header.Get("Upload-Offset") == strconv.Itoa(prefix))
+						resumed.Store(r.Header.Get("Upload-Offset") == strconv.Itoa(prefix) && (!tc.release || offsetChecked.Load()))
 					}
 				}
 				api.ServeHTTP(rw, r)
@@ -231,10 +271,13 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 			case "":
 				incident(0, false)
 				if !errors.Is(err, errCheckpointMirrorPending) {
-					t.Fatalf("expected a pending checkpoint publication, got %v", err)
+					t.Fatalf("expected a pending checkpoint publication, got %v (PATCHes=%d, first status=%d, transfer=%+v)", err, patches.Load(), interruptedStatus.Load(), s.fileTransfer)
 				}
-				if tc.interrupt != nil && (interruptedStatus.Load() != http.StatusRequestTimeout || !resumed.Load()) {
-					t.Fatalf("expected real upload handler to return 408 and resume at offset %d, status=%d resumed=%t", prefix, interruptedStatus.Load(), resumed.Load())
+				if (tc.interrupt != nil || tc.release) && (interruptedStatus.Load() != int32(status) || !resumed.Load()) {
+					t.Fatalf("expected real upload handler to return %d %s and resume at offset %d, status=%d resumed=%t", status, code, prefix, interruptedStatus.Load(), resumed.Load())
+				}
+				if tc.release && (bodyRead.Load() || !offsetChecked.Load()) {
+					t.Fatalf("expected release before body read and a fresh offset check, body read=%t offset checked=%t", bodyRead.Load(), offsetChecked.Load())
 				}
 			case "file_upload_unavailable":
 				expectRefusal(err, http.StatusServiceUnavailable)
@@ -415,6 +458,35 @@ func TestFilePublicationOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := filePublicationOutcome(tc.err); got.State != tc.state {
 				t.Fatalf("outcome=%+v, want state %d for %v", got, tc.state, tc.err)
+			}
+		})
+	}
+}
+
+func TestUploadHeadResponseClassification(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		code  string
+		state fileTransferState
+		retry bool
+	}{
+		{context.Canceled, "status_unavailable", fileTransferPending, true},
+		{&HTTPError{Status: http.StatusServiceUnavailable, Code: "request_capacity_unavailable"}, "request_capacity_unavailable", fileTransferPending, true},
+		{queueStopping(), "queue_stopping", fileTransferPending, true},
+		{sharedFileStoreUnready(), "shared_file_store_unready", fileTransferPending, true},
+		{sharedQueueControlRetry(), "shared_queue_control_retry", fileTransferPending, true},
+		{ErrStale, "request_stale", fileTransferPending, false},
+		{queueAuthenticationRequired(), "authentication_required", fileTransferRefused, false},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			reply := httptest.NewRecorder()
+			respondError(reply, tc.err)
+			response := reply.Result()
+			response.Body = http.NoBody // The HTTP server omits the response body on HEAD.
+			err := fileTransferError(response, "fixture upload HEAD", time.Time{})
+			var api *HTTPError
+			if !errors.As(err, &api) || api.Code != tc.code || retryTransient(err) != tc.retry || filePublicationOutcome(err).State != tc.state {
+				t.Fatalf("HEAD reply = %v, outcome=%+v, retry=%t", err, filePublicationOutcome(err), retryTransient(err))
 			}
 		})
 	}

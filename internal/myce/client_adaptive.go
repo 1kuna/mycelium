@@ -497,8 +497,7 @@ func retryTransient(err error) bool {
 			return kind == fileStoreResume
 		}
 		switch api.Code {
-		case "", "request_failed", "queue_stopping", "client_rate_limited", "observation_shed_control_pressure",
-			"shared_queue_control_retry":
+		case "", "request_failed", "client_rate_limited", "observation_shed_control_pressure":
 		default:
 			return false
 		}
