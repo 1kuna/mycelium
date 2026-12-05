@@ -69,12 +69,12 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
     print("payload_bytes_written", sum(pool.map(write, range(4))))
 `
 	s := Spec{Name: "queue-disk-io-reproduction", Project: "disk-io", Class: "test", Targets: []ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}}, Needs: ResourceNeeds{CPUCores: 1, HostMemoryGB: .25, Platform: Platform{Required: []string{"cpu"}}}, Run: RunSpec{Command: []string{python, "-c", command}}}
-	j, err := d.Client().Submit(ctx, s)
+	j, err := d.client.Submit(ctx, s)
 	if err != nil {
 		t.Fatal(err)
 	}
 	started := time.Now()
-	finished, err := d.Client().Wait(ctx, j.ID)
+	finished, err := d.client.Wait(ctx, j.ID)
 	if err != nil {
 		t.Error(err)
 	}

@@ -226,33 +226,13 @@ func (m *requestMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.ServeMux.ServeHTTP(w, r)
 }
 
-// Only selected-job projection and its wire encoding teach row cost.
-type statusProjectionSample struct {
-	budgets *requestBudgets
-	elapsed time.Duration
-}
-
-func startStatusProjection(budgets []*requestBudgets) *statusProjectionSample {
+// Only selected job rows contribute to the measured wire size.
+func sampleStatusProjection(jobs []*Job, budgets []*requestBudgets) {
 	if len(budgets) == 0 {
-		return nil
-	}
-	return &statusProjectionSample{budgets: budgets[0]}
-}
-func (sample *statusProjectionSample) measure() func() {
-	if sample == nil {
-		return func() {}
-	}
-	started := time.Now()
-	return func() { sample.elapsed += time.Since(started) }
-}
-func (sample *statusProjectionSample) finish(jobs []*Job) {
-	if sample == nil {
 		return
 	}
-	done := sample.measure()
 	data, err := json.Marshal(jobs)
-	done()
 	if err == nil {
-		sample.budgets.recordProjection(len(jobs), len(data), sample.elapsed)
+		budgets[0].recordProjection(len(jobs), len(data))
 	}
 }

@@ -58,7 +58,7 @@ func TestQueueSQLiteWriteBlocksOtherWritersButServesCommittedRead(t *testing.T) 
 			}
 			before := make(chan error, 1)
 			go func() {
-				got, err := q.jobSnapshot(j.ID)
+				got, _, _, err := q.jobSnapshotReceipt(j.ID)
 				if err == nil && (got.State != "queued" || got.Attempt != 0) {
 					err = fmt.Errorf("uncommitted assignment visible: %s attempt %d", got.State, got.Attempt)
 				}

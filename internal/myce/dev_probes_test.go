@@ -56,7 +56,7 @@ func TestDevProbeQueueRestart(t *testing.T) {
 	s.Run.Command = []string{"sh", "-c", `printf x >> "$1"`, "fixture", marker}
 	var accepted Job
 	// Lose the HTTP response after the real server commits the submission.
-	lost := d.Client()
+	lost := d.client
 	lost.HTTP = &http.Client{Transport: lostDevSubmitResponse{http.DefaultTransport}}
 	if err := lost.Call(ctx, "POST", "/api/jobs", s, nil); err == nil {
 		t.Fatal("lost POST returned a response")
@@ -65,7 +65,7 @@ func TestDevProbeQueueRestart(t *testing.T) {
 	if err != nil || len(committed.Jobs) != 1 || committed.Jobs[0].Spec.SubmissionKey != s.SubmissionKey {
 		t.Fatal("lost response did not leave exactly one committed job", err)
 	}
-	if err := d.Client().Call(ctx, "POST", "/api/jobs", s, &accepted); err != nil {
+	if err := d.client.Call(ctx, "POST", "/api/jobs", s, &accepted); err != nil {
 		t.Fatal(err)
 	}
 	if accepted.ID != committed.Jobs[0].ID {
@@ -92,10 +92,10 @@ func TestDevProbeQueueRestart(t *testing.T) {
 	d.wg.Wait()
 	// Observe one failed request while the queue is deliberately offline; the
 	// consumer's retry loop would otherwise outlive this test-owned outage.
-	if err := d.Client().WithoutRetries().Call(ctx, "GET", "/api/status", nil, nil); err == nil {
+	if err := d.client.WithoutRetries().Call(ctx, "GET", "/api/status", nil, nil); err == nil {
 		t.Fatal("queue outage not exercised")
 	}
-	if err := d.Client().Call(ctx, "POST", "/api/hosts/dev-host/maintenance", HostMaintenanceRequest{Action: "disable", Stop: true}, nil); err == nil {
+	if err := d.client.Call(ctx, "POST", "/api/hosts/dev-host/maintenance", HostMaintenanceRequest{Action: "disable", Stop: true}, nil); err == nil {
 		t.Fatal("offline maintenance succeeded")
 	}
 	clock := d.Queue.clock
@@ -121,23 +121,23 @@ func TestDevProbeQueueRestart(t *testing.T) {
 	if _, err := q.ChangeHostMaintenance("dev-host", HostMaintenanceRequest{Action: "drain"}); err != nil {
 		t.Fatal(err)
 	}
-	ack, err := d.Client().CancelSubmission(ctx, consumer.project, consumer.key)
+	ack, err := d.client.CancelSubmission(ctx, consumer.project, consumer.key)
 	if err != nil || !consumer.completeCancellation(ack) || ack.State != "absent" {
 		t.Fatal("reservation acknowledgement", ack, err)
 	}
 	reserved := s
 	reserved.SubmissionKey = consumer.key
 	var cancelled Job
-	if err = d.Client().Call(ctx, "POST", "/api/jobs", reserved, &cancelled); err != nil || cancelled.State != "cancelled" || cancelled.Attempt != 0 {
+	if err = d.client.Call(ctx, "POST", "/api/jobs", reserved, &cancelled); err != nil || cancelled.State != "cancelled" || cancelled.Attempt != 0 {
 		t.Fatal("reservation lost precedence", cancelled, err)
 	}
 	// Exercise both serializations and a real concurrent API race while drained.
 	for _, order := range []string{"cancel-first", "submit-first", "concurrent"} {
 		raced := s
 		raced.SubmissionKey = order
-		submit := func() error { return d.Client().Call(ctx, "POST", "/api/jobs", raced, nil) }
+		submit := func() error { return d.client.Call(ctx, "POST", "/api/jobs", raced, nil) }
 		cancel := func() error {
-			_, err := d.Client().CancelSubmission(ctx, raced.Project, raced.SubmissionKey)
+			_, err := d.client.CancelSubmission(ctx, raced.Project, raced.SubmissionKey)
 			return err
 		}
 		if order == "concurrent" {
@@ -163,17 +163,17 @@ func TestDevProbeQueueRestart(t *testing.T) {
 			}
 		}
 		var replay Job
-		if err := d.Client().Call(ctx, "POST", "/api/jobs", raced, &replay); err != nil || replay.State != "cancelled" || replay.Attempt != 0 {
+		if err := d.client.Call(ctx, "POST", "/api/jobs", raced, &replay); err != nil || replay.State != "cancelled" || replay.Attempt != 0 {
 			t.Fatal("submit/cancel admitted work", order, replay, err)
 		}
 	}
 	var replay Job
-	if err = d.Client().Call(ctx, "POST", "/api/jobs", s, &replay); err != nil || replay.ID != accepted.ID || replay.State != "succeeded" || replay.Attempt != 1 {
+	if err = d.client.Call(ctx, "POST", "/api/jobs", s, &replay); err != nil || replay.ID != accepted.ID || replay.State != "succeeded" || replay.Attempt != 1 {
 		t.Fatal("lost POST replay reran", replay, err)
 	}
 	conflict := s
 	conflict.Name = "changed-body"
-	err = d.Client().Call(ctx, "POST", "/api/jobs", conflict, nil)
+	err = d.client.Call(ctx, "POST", "/api/jobs", conflict, nil)
 	var apiError *HTTPError
 	if !errors.As(err, &apiError) || apiError.Status != 409 || apiError.Code != "submission_key_conflict" {
 		t.Fatal("changed body did not conflict", err)
@@ -189,25 +189,25 @@ func TestDevProbeQueueRestart(t *testing.T) {
 		t.Fatal("completed command duplicated or missing", err)
 	}
 	// Unbound cancellation intent survives elapsed time and prevents execution.
-	if ack, err = d.Client().CancelSubmission(ctx, s.Project, "expires"); err != nil || ack.State != "absent" {
+	if ack, err = d.client.CancelSubmission(ctx, s.Project, "expires"); err != nil || ack.State != "absent" {
 		t.Fatal(ack, err)
 	}
-	if err = d.Client().Call(ctx, "POST", "/api/dev/clock/advance", map[string]float64{"seconds": (30*24*time.Hour + time.Second).Seconds()}, nil); err != nil {
+	if err = d.client.Call(ctx, "POST", "/api/dev/clock/advance", map[string]float64{"seconds": (30*24*time.Hour + time.Second).Seconds()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	expired := s
 	expired.SubmissionKey = "expires"
-	err = d.Client().Call(ctx, "POST", "/api/jobs", expired, nil)
+	err = d.client.Call(ctx, "POST", "/api/jobs", expired, nil)
 	if err != nil {
 		t.Fatal("aged cancellation could not bind", err)
 	}
-	if ack, err = d.Client().CancelSubmission(ctx, s.Project, "expires"); err != nil || ack.State != "cancelled" || !ack.WillNotRun {
+	if ack, err = d.client.CancelSubmission(ctx, s.Project, "expires"); err != nil || ack.State != "cancelled" || !ack.WillNotRun {
 		t.Fatal(ack, err)
 	}
-	if ack, err = d.Client().CancelSubmission(ctx, s.Project, "unseen"); err != nil || ack.State != "absent" {
+	if ack, err = d.client.CancelSubmission(ctx, s.Project, "unseen"); err != nil || ack.State != "absent" {
 		t.Fatal(ack, err)
 	}
-	if err = d.Client().Call(ctx, "POST", "/api/jobs", reserved, &replay); err != nil || replay.ID != cancelled.ID || replay.State != "cancelled" {
+	if err = d.client.Call(ctx, "POST", "/api/jobs", reserved, &replay); err != nil || replay.ID != cancelled.ID || replay.State != "cancelled" {
 		t.Fatal("retained cancellation expired", replay, err)
 	}
 	t.Log("PASS: real queue stop/reopen, lost POST replay once, 409, cancellation reservation, consumer gate, 30d reservation expiry")
