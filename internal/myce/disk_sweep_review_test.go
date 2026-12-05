@@ -341,7 +341,7 @@ func TestReviewSweepDevZeroRetentionLocalFiles(t *testing.T) {
 	if err = d.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	client := d.Client()
+	client := d.client
 	run := func(name string, resumable bool, command string) Job {
 		t.Helper()
 		s := spec("experiment")

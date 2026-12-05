@@ -95,30 +95,6 @@ type MemoryShadowReport struct {
 	ReactionSeconds float64 `json:"reaction_seconds"`
 }
 
-func (p MemoryShadowPool) shortage() string {
-	switch {
-	case p.PressureWarning && p.Name == "ram":
-		return "host_pressure"
-	case p.FreeGB != nil && *p.FreeGB < 0:
-		return "below_reserve"
-	case p.ForecastFreeGB != nil && *p.ForecastFreeGB+p.unattributedCardForecastLoss() < 0:
-		return "attempt_forecast"
-	default:
-		return ""
-	}
-}
-
-// Adjacent workers can still subtract a card's unattributed residual growth
-// from the forecast. The driver free reading and attempt samples are taken on
-// separate cadences, so their difference cannot establish another owner's
-// growth. Actual free memory and the attempt forecasts still govern stops.
-func (p MemoryShadowPool) unattributedCardForecastLoss() float64 {
-	if p.Name == "ram" {
-		return 0
-	}
-	return max(0, p.OwnersForecastGB-p.OwnersGB)
-}
-
 type MemoryShadowPool struct {
 	Name             string                `json:"pool"`
 	CapacityGB       float64               `json:"capacity_gb"`

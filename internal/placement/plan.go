@@ -13,7 +13,6 @@ type Plan struct {
 	Prepares []Prepare
 	Stops    []Stop
 	Waiting  map[string]Reason
-	RAMWaits map[string]Reason // A live RAM comparison retained for attempt diagnostics.
 }
 
 // Fence is what applying one action must still find true. The adapter

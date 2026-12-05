@@ -89,7 +89,7 @@ func TestCheckpointMigrationResumesBothLegacyLayouts(t *testing.T) {
 			}
 			defer dev.Close()
 			ctx := t.Context()
-			client := dev.Client()
+			client := dev.client
 			spec := Spec{Name: "legacy-save", Project: "scenarios", Resumable: true, CheckpointPolicy: policy,
 				Outputs: map[string]string{"result.txt": "results"}}
 			input := filepath.Join(root, "source.txt")
