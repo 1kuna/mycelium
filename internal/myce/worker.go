@@ -105,6 +105,7 @@ type Worker struct {
 	// else the public hub.
 	ModelHubURL             string
 	fileCheckpoints         bool
+	publicationRelease      bool
 	ExtensionRoot           string
 	JobFileRoot             string
 	extensionFingerprint    string
