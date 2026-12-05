@@ -18,7 +18,7 @@ retain the figures from their original replays.
 2. Every time two of them disagreed we added a special case. There are now about 36 of them, in 8,750 lines.
 3. v2 makes the live reading of free memory the truth, and learns each job's size from what its earlier runs actually used.
 4. A job starts when its expected peak fits in memory nobody else has claimed. Every decision counts a running job the same way: the larger of its expected peak and the most it has used so far.
-5. Memory is counted the same way everywhere. One rule per platform, so the scheduler, the stop logic, the learning and `myce efficiency` agree.
+5. Memory is counted the same way everywhere. One rule per platform, so the scheduler, the stop logic, learning and status agree.
 6. A job loading inside its own size is never stopped. Where the OS can't fence GPU memory, the worker kills a job that outgrows its size once the machine is into its reserve. That reserve is sized from the fastest growth measured (8 GiB a second) times how long the kill takes.
 7. After any memory stop, the retry waits for room for what ended the attempt: a larger size if the job outgrew its own, or the other owners' measured peak if their growth ended it, held twice as long each time the same burst returns. Otherwise it waits with a reason that says what is missing. Any repeat stops left are bounded, and stage 0 counts them.
 8. Over 14 days of real runs, these sizes would have reserved 1.08–1.19× what repeat jobs used. Today's charges reserve 1.41–2.17×. "Alone" becomes a number: the whole pool.
@@ -56,7 +56,7 @@ The evidence:
 |---|---|---|
 | **Pool** | Host RAM, and each discrete card; a unified host has only RAM. Each pool has one live **free** reading, sampled by the worker: the OS's available memory less keep, or for a card, the driver's free figure. Its **capacity** is the host allowance for RAM, or the card's size. | F1 |
 | **Keep** | What the pool leaves free: the measured idle burst or the owner reserve, unchanged. A pool the kernel doesn't contain adds a **stop term**, its platform's fastest measured growth × the worker's stop time (detection plus kill latency), so growth during an immediate stop (R4) can't reach the owners' part. | F2, F4, F5 |
-| **Footprint** | One number per attempt per pool, from one counting rule per platform (table below). Admission, holds, stops, learning, status and `myce efficiency` all call the same function. | F1 |
+| **Footprint** | One number per attempt per pool, from one counting rule per platform (table below). Admission, holds, stops, learning and status use the same counting rule. | F1 |
 | **Expected peak (E)** | The largest clean footprint among the last 20 runs of this work on this platform family. A stop over E or a kernel kill raises it until the next clean run (R5). | F3 |
 | **Hold** | What a running attempt keeps others out of: `max(E, high-water) − footprint`, never below 0, where high-water is its own peak so far. On a *contained* pool, once the attempt has stopped growing for one reaction time, its hold drops to `high-water − footprint`. An E raised by a stop is never lent this way. | F3, F4, F5 |
 | **Slack (S)** | `free − Σ holds`: memory nobody has claimed. An attempt's **commitment** is `max(footprint + hold, high-water)`: the larger of its E and its high-water, or its high-water once a contained pool lends. An attempt that has gone past its E counts at what it has proven it reaches. S rises by exactly its commitment when it ends. On RAM, S is also capped at `allowance − Σ commitments` (MY-45). A pool's **reach**, `S + Σ commitments`, is its slack with nothing running. Every projection below uses these sums. | F1 |
@@ -405,7 +405,7 @@ On the unified host, the current pool estimate charges 24.2× the host-only peak
 - **Status.**
   - Job GET `memory`, per pool: `expected_gb`, `evidence {level, runs}`, `hold_gb`, `footprint_gb`, `peak_gb` and `limit_gb`.
   - `typical_gb` and `charge_gb` stay for one release.
-  - There is one waiting reason, `memory_wait`, giving need, free, keep and held by others.
+  - The placement hold for memory is `waiting_for_room` (formerly `memory_wait`). Its detail gives the memory requirement and room available.
   - `needs.memory: auto`, typed figures and size hints all still mean a first-run estimate.
 
 ## Appendix D. Alternatives considered

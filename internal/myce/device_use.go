@@ -37,15 +37,6 @@ func (q *Queue) recordDeviceUse(m *Machine) {
 	}
 }
 
-func (q *Queue) deviceUseOn(m *Machine) DeviceUse {
-	for _, d := range m.Devices {
-		if d.ID == m.Device {
-			return q.s.DeviceUse[deviceUseKey(hostID(m), d)]
-		}
-	}
-	return DeviceUse{}
-}
-
 func (q *Queue) deviceUseStatus(host string) []DeviceUse {
 	out := []DeviceUse{}
 	for _, use := range q.s.DeviceUse {
