@@ -23,24 +23,25 @@ func CheckStateRoots(roots ...string) error {
 		if root == "" {
 			continue
 		}
-		f, err := os.Open(root)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return withStateDirectoryOwner(root, err)
-		}
-		_, err = f.Readdirnames(1)
-		f.Close()
-		if err == io.EOF {
-			continue
-		}
-		if err != nil {
-			return withStateDirectoryOwner(root, err)
-		}
+		// An initialized root can be verified without permission to list it.
 		marker := filepath.Join(root, FormatMarker)
 		st, err := os.Lstat(marker)
 		if errors.Is(err, os.ErrNotExist) {
+			f, err := os.Open(root)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return withStateDirectoryOwner(root, err)
+			}
+			_, err = f.Readdirnames(1)
+			f.Close()
+			if err == io.EOF {
+				continue
+			}
+			if err != nil {
+				return withStateDirectoryOwner(root, err)
+			}
 			return fmt.Errorf("%w: stop the old services, archive %s, then do a fresh install (preserve config and secret references)", ErrLegacyState, root)
 		}
 		if err != nil {

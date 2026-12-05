@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-
-	"golang.org/x/sys/unix"
 )
 
 func prepareQueueState(database string) error {
@@ -32,7 +30,7 @@ func privateQueueDirectories(database string) error {
 	if err != nil {
 		return err
 	}
-	if err := tightenQueuePath(parent, os.ModeDir|0700, unix.O_DIRECTORY); err != nil {
+	if err := tightenQueuePath(parent, os.ModeDir|0700); err != nil {
 		return err
 	}
 	resolved, err := resolveQueueDatabase(database)
@@ -40,7 +38,7 @@ func privateQueueDirectories(database string) error {
 		return fmt.Errorf("resolve queue database %s: %w", database, err)
 	}
 	if dir := filepath.Dir(resolved); dir != parent {
-		if err := tightenQueuePath(dir, os.ModeDir|0700, unix.O_DIRECTORY); err != nil {
+		if err := tightenQueuePath(dir, os.ModeDir|0700); err != nil {
 			return err
 		}
 	}
@@ -54,7 +52,7 @@ func privateQueueDirectories(database string) error {
 		if err != nil {
 			return err
 		}
-		if err := tightenQueuePath(resolved, os.ModeDir|0700, unix.O_DIRECTORY); err != nil {
+		if err := tightenQueuePath(resolved, os.ModeDir|0700); err != nil {
 			return err
 		}
 	}
@@ -114,11 +112,21 @@ func privateQueueFiles(dsn string) error {
 	if err != nil {
 		return fmt.Errorf("resolve queue database %s: %w", dsn, err)
 	}
-	if err := tightenQueuePath(path, 0600, unix.O_CREAT); err != nil {
+	// Create the database privately before SQLite opens it. An existing
+	// database and all sidecars use the same permission-only open below.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err == nil {
+		if err := file.Close(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create queue database %s: %w", path, withStateDirectoryOwner(filepath.Dir(path), err))
+	}
+	if err := tightenQueuePath(path, 0600); err != nil {
 		return err
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if err := tightenQueuePath(path+suffix, 0600, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := tightenQueuePath(path+suffix, 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -127,15 +135,14 @@ func privateQueueFiles(dsn string) error {
 
 // Open the resolved path without following a replacement symlink. Apply the
 // mode and remove ACLs on the same descriptor whose owner we checked.
-func tightenQueuePath(path string, mode os.FileMode, flags int) (err error) {
-	fd, err := unix.Open(path, flags|unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, uint32(mode.Perm()))
+func tightenQueuePath(path string, mode os.FileMode) (err error) {
+	file, err := openQueuePathForPermissions(path)
 	if err != nil {
 		if info, statErr := os.Lstat(path); statErr == nil {
 			return fmt.Errorf("open queue state path %s (owner uid %d): %w", path, info.Sys().(*syscall.Stat_t).Uid, err)
 		}
 		return fmt.Errorf("open queue state path %s: %w", path, err)
 	}
-	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
@@ -156,7 +163,7 @@ func tightenQueuePath(path string, mode os.FileMode, flags int) (err error) {
 	// On Linux the group mode bits represent the ACL mask. Clear them
 	// before removing the ACL so they never become owning-group grants.
 	if info.Mode() != mode {
-		if err := file.Chmod(mode.Perm()); err != nil {
+		if err := chmodQueuePath(file, mode.Perm()); err != nil {
 			return fmt.Errorf("set mode %04o: %w", mode.Perm(), err)
 		}
 	}

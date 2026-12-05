@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,14 @@ import (
 )
 
 func TestQueueStateDirectoryUpgrade(t *testing.T) {
+	for _, mode := range []os.FileMode{0775, 0300} {
+		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
+			testQueueStateDirectoryUpgrade(t, mode)
+		})
+	}
+}
+
+func testQueueStateDirectoryUpgrade(t *testing.T, mode os.FileMode) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "queue.db")
 	open := func() {
@@ -24,15 +33,20 @@ func TestQueueStateDirectoryUpgrade(t *testing.T) {
 	}
 	open()
 	dirs := []string{dir, db + ".uploads", db + ".files", db + ".joining"}
-	if err := os.Mkdir(db+".joining", 0700); err != nil {
+	if err := PrepareStateRoots(dirs...); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range dirs {
-		if err := os.Chmod(path, 0775); err != nil {
+		t.Cleanup(func() { _ = os.Chmod(path, 0700) })
+		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Chmod(db, 0664); err != nil {
+	if err := os.Chmod(db, mode&0666); err != nil {
+		t.Fatal(err)
+	}
+	// The queue service checks every configured root before opening SQLite.
+	if err := PrepareStateRoots(dirs...); err != nil {
 		t.Fatal(err)
 	}
 	open()
@@ -55,11 +69,13 @@ func TestQueueStateDirectoryResolvedDatabase(t *testing.T) {
 	for _, test := range []struct {
 		name            string
 		existing, chain bool
+		reopen          bool
 		mode            os.FileMode
 	}{
 		{name: "existing", existing: true, mode: 0775},
 		{name: "new_private", mode: 0700},
 		{name: "new_relative_chain", chain: true, mode: 0775},
+		{name: "reopen_search_only", reopen: true, mode: 0300},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -71,13 +87,11 @@ func TestQueueStateDirectoryResolvedDatabase(t *testing.T) {
 			if err := os.Mkdir(target, 0700); err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = os.Chmod(target, 0700) })
 			if test.existing {
 				if err := os.WriteFile(db, nil, 0600); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if err := os.Chmod(target, test.mode); err != nil {
-				t.Fatal(err)
 			}
 			destination := db
 			if test.chain {
@@ -90,6 +104,18 @@ func TestQueueStateDirectoryResolvedDatabase(t *testing.T) {
 				destination = "next.db"
 			}
 			if err := os.Symlink(destination, path); err != nil {
+				t.Fatal(err)
+			}
+			if test.reopen {
+				q, err := Open(path, t.TempDir(), RealClock{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := q.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(target, test.mode); err != nil {
 				t.Fatal(err)
 			}
 			q, err := Open(path, t.TempDir(), RealClock{})
