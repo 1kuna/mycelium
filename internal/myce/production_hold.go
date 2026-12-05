@@ -301,6 +301,9 @@ func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
 		return h
 	}
 	if j.StartedAt == nil || j.State == "queued" {
+		if deviceFaultHostExcluded(j, m) {
+			return newHold("no_eligible_host", "this job previously faulted an accelerator on "+hostID(m))
+		}
 		if h := q.hostCooldown(j, m); h != nil {
 			return h
 		}
