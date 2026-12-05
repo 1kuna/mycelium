@@ -114,7 +114,7 @@ func filePublicationOutcome(err error) fileTransferOutcome {
 	}
 	var response *HTTPError
 	if errors.As(err, &response) {
-		switch classifyFileStoreCode(response.Code) {
+		switch classifyFileStoreResponse(response.Status, response.Code) {
 		case fileStoreResume, fileStorePending:
 			return fileTransferOutcome{State: fileTransferPending}
 		case fileStoreRefused:

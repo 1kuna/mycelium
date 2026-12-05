@@ -493,7 +493,7 @@ func retryTransient(err error) bool {
 	}
 	var api *HTTPError
 	if errors.As(err, &api) {
-		if kind := classifyFileStoreCode(api.Code); kind != 0 {
+		if kind := classifyFileStoreResponse(api.Status, api.Code); kind != 0 {
 			return kind == fileStoreResume
 		}
 		switch api.Code {

@@ -450,6 +450,7 @@ func TestFilePublicationOutcomes(t *testing.T) {
 		{name: "upload state conflict", err: &HTTPError{Status: http.StatusConflict, Code: "file_upload_conflict"}, state: fileTransferRefused},
 		{name: "stale attempt", err: &HTTPError{Status: http.StatusConflict, Code: "request_stale"}, state: fileTransferPending},
 		{name: "queue authentication rejected", err: &HTTPError{Status: http.StatusUnauthorized, Code: "authentication_required"}, state: fileTransferRefused},
+		{name: "invalid status query", err: &HTTPError{Status: http.StatusBadRequest, Code: "status_unavailable"}, state: fileTransferFailed},
 		{name: "untyped conflict", err: &HTTPError{Status: http.StatusConflict}, state: fileTransferFailed},
 		{name: "untyped insufficient storage", err: &HTTPError{Status: http.StatusInsufficientStorage}, state: fileTransferFailed},
 		{name: "local write failed", err: &os.PathError{Op: "write", Err: os.ErrPermission}, state: fileTransferFailed},
@@ -458,6 +459,9 @@ func TestFilePublicationOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := filePublicationOutcome(tc.err); got.State != tc.state {
 				t.Fatalf("outcome=%+v, want state %d for %v", got, tc.state, tc.err)
+			}
+			if tc.state == fileTransferFailed && retryTransient(tc.err) {
+				t.Fatalf("unexpected retry for %v", tc.err)
 			}
 		})
 	}
@@ -479,14 +483,33 @@ func TestUploadHeadResponseClassification(t *testing.T) {
 		{queueAuthenticationRequired(), "authentication_required", fileTransferRefused, false},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
-			reply := httptest.NewRecorder()
-			respondError(reply, tc.err)
-			response := reply.Result()
-			response.Body = http.NoBody // The HTTP server omits the response body on HEAD.
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if requests.Add(1) == 3 {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				respondError(w, tc.err)
+			}))
+			defer server.Close()
+			client := Client{URL: server.URL, Pause: func(ctx context.Context, _ time.Duration) error { return ctx.Err() }}
+			request := func(c Client) *http.Response {
+				t.Helper()
+				response, err := c.fileRequest(t.Context(), http.MethodHead, "/api/files/uploads/session", nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { response.Body.Close() })
+				return response
+			}
+			response := request(client.WithoutRetries())
 			err := fileTransferError(response, "fixture upload HEAD", time.Time{})
 			var api *HTTPError
 			if !errors.As(err, &api) || api.Code != tc.code || retryTransient(err) != tc.retry || filePublicationOutcome(err).State != tc.state {
 				t.Fatalf("HEAD reply = %v, outcome=%+v, retry=%t", err, filePublicationOutcome(err), retryTransient(err))
+			}
+			if got := request(client); (got.StatusCode == http.StatusOK) != tc.retry {
+				t.Fatalf("paced HEAD got HTTP %d after %d requests, want retry=%t", got.StatusCode, requests.Load()-1, tc.retry)
 			}
 		})
 	}

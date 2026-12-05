@@ -715,8 +715,8 @@ func publicErrorCode(code string) bool {
 // with a fixed public reason (queue_stopping, file_store_unavailable, release
 // unavailability). Any other 5xx is an internal failure whose message may
 // carry private causes, so it stays request_failed (#593 follow-up).
-func knownServerRefusal(code string) bool {
-	return code == "request_capacity_unavailable" || code == "projection_capacity_exceeded" || rejectionMessages[code] != "" || classifyFileStoreCode(code) == fileStoreRefused
+func knownServerRefusal(status int, code string) bool {
+	return code == "request_capacity_unavailable" || code == "projection_capacity_exceeded" || rejectionMessages[code] != "" || classifyFileStoreResponse(status, code) == fileStoreRefused
 }
 
 func respond(w http.ResponseWriter, v any, err error) {
@@ -760,7 +760,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 		}
 		var apiError *HTTPError
 		var observation *observationRefusal
-		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || knownServerRefusal(apiError.Code)) {
+		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || knownServerRefusal(apiError.Status, apiError.Code)) {
 			if apiError.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.FormatInt(max(1, int64(math.Ceil(apiError.RetryAfter.Seconds()))), 10))
 			}
@@ -803,7 +803,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 			}
 		}
 		// File-transfer HEAD responses carry their meaning without a body.
-		if classifyFileStoreCode(code) != 0 {
+		if classifyFileStoreResponse(status, code) != 0 {
 			w.Header().Set("X-Myce-Error-Code", code)
 		}
 		if observation != nil {
@@ -1350,7 +1350,7 @@ func (e *HTTPError) Error() string {
 }
 func stale(err error) bool {
 	var e *HTTPError
-	return errors.As(err, &e) && e.Status == http.StatusConflict && (e.Code == "request_stale" || classifyFileStoreCode(e.Code) == 0)
+	return errors.As(err, &e) && e.Status == http.StatusConflict && (e.Code == "request_stale" || classifyFileStoreResponse(e.Status, e.Code) == 0)
 }
 
 // Checkpoint publication is a worker report too; GET event streams also bind

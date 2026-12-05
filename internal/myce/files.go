@@ -343,10 +343,13 @@ const (
 
 // A resumable exchange can recover by checking the blob and accepted offset.
 // A store decision ends the exchange and may require intervention.
-func classifyFileStoreCode(code string) fileStoreResponseKind {
+func classifyFileStoreResponse(status int, code string) fileStoreResponseKind {
 	switch code {
-	case "file_upload_interrupted", "file_upload_locked", "file_upload_not_found", "file_upload_offset_mismatch",
-		"status_unavailable", "request_capacity_unavailable", "queue_stopping", "shared_file_store_unready", "shared_queue_control_retry":
+	case "status_unavailable", "request_capacity_unavailable", "queue_stopping", "shared_file_store_unready", "shared_queue_control_retry":
+		if status == http.StatusServiceUnavailable {
+			return fileStoreResume
+		}
+	case "file_upload_interrupted", "file_upload_locked", "file_upload_not_found", "file_upload_offset_mismatch":
 		return fileStoreResume
 	case "checkpoint_mirror_pending", "request_stale":
 		return fileStorePending
@@ -356,9 +359,8 @@ func classifyFileStoreCode(code string) fileStoreResponseKind {
 		"file_upload_method_unsupported", "file_upload_version_unsupported", "file_upload_size_exceeded",
 		"checkpoint_mirror_unavailable", "result_expired", "authentication_required", "job_spec_invalid", "request_invalid", "request_budget_invalid":
 		return fileStoreRefused
-	default:
-		return 0
 	}
+	return 0
 }
 
 const attemptOutputUploadPurpose = "attempt-output"
@@ -596,7 +598,11 @@ func (c Client) fileRequest(ctx context.Context, method, path string, body io.Re
 		started := c.clock().Now()
 		response, err := c.fileRequestOnce(ctx, method, path, body, headers)
 		if c.singleAttempt || err != nil || method != http.MethodGet && method != http.MethodHead ||
-			response.StatusCode != 429 && response.StatusCode != 503 || response.Header.Get("X-Myce-Error-Code") != "" {
+			response.StatusCode != http.StatusTooManyRequests && response.StatusCode != http.StatusServiceUnavailable {
+			return response, err
+		}
+		code := response.Header.Get("X-Myce-Error-Code")
+		if code != "" && classifyFileStoreResponse(response.StatusCode, code) != fileStoreResume {
 			return response, err
 		}
 		failure := &HTTPError{Status: response.StatusCode, RetryAfter: retryAfter(response.Header.Get("Retry-After"), c.clock().Now())}
@@ -759,7 +765,7 @@ func fileTransferError(res *http.Response, message string, now time.Time) error 
 		Error string `json:"error"`
 	}
 	if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&body) == nil {
-		if classifyFileStoreCode(body.Code) == fileStoreRefused {
+		if classifyFileStoreResponse(res.StatusCode, body.Code) == fileStoreRefused {
 			return &HTTPError{Status: res.StatusCode, Code: body.Code, Message: body.Error, RetryAfter: delay}
 		}
 		if publicErrorCode(body.Code) || body.Code == "request_failed" {
