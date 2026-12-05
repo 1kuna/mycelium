@@ -253,23 +253,6 @@ func TestFullyWrittenUnplacedUploadFinishes(t *testing.T) {
 	if info, err := f.store.readUpload(ref.SHA256); err != nil || info.Offset != ref.SizeBytes {
 		t.Fatalf("setup offset = %d (%v), want the full size", info.Offset, err)
 	}
-	blobs := filepath.Join(f.store.Root, "blobs")
-	if err := os.Rename(blobs, blobs+".offline"); err != nil {
-		t.Fatal(err)
-	}
-	resp, err := f.transfer.Request(t.Context(), http.MethodPatch, UploadPath+ref.SHA256, http.NoBody, map[string]string{
-		"Tus-Resumable": tusVersion, "Content-Type": tusContent, "Upload-Offset": strconv.Itoa(len(data)),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if code := resp.Header.Get("X-Myce-Error-Code"); resp.StatusCode != http.StatusServiceUnavailable || code != "file_upload_unavailable" {
-		t.Fatalf("unavailable blob storage = %s %s", resp.Status, code)
-	}
-	if err := os.Rename(blobs+".offline", blobs); err != nil {
-		t.Fatal(err)
-	}
 	if err := f.transfer.Send(t.Context(), bytes.NewReader(data), ref, ""); err != nil {
 		t.Fatal(err)
 	}

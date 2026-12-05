@@ -711,12 +711,10 @@ func publicErrorCode(code string) bool {
 	return true
 }
 
-// knownServerRefusal reports whether a 5xx code is a queue-authored refusal
-// with a fixed public reason (queue_stopping, file_store_unavailable, release
-// unavailability). Any other 5xx is an internal failure whose message may
-// carry private causes, so it stays request_failed (#593 follow-up).
-func knownServerRefusal(status int, code string) bool {
-	return code == "request_capacity_unavailable" || code == "projection_capacity_exceeded" || rejectionMessages[code] != "" || classifyFileStoreResponse(status, code) == fileStoreRefused
+// Typed server decisions can carry their public reason. Other 5xx responses
+// may carry private causes and stay request_failed (#593).
+func publicServerError(status int, code string) bool {
+	return code == "projection_capacity_exceeded" || rejectionMessages[code] != "" || classifyFileStoreResponse(status, code) != 0
 }
 
 func respond(w http.ResponseWriter, v any, err error) {
@@ -760,7 +758,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 		}
 		var apiError *HTTPError
 		var observation *observationRefusal
-		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || knownServerRefusal(apiError.Status, apiError.Code)) {
+		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || publicServerError(apiError.Status, apiError.Code)) {
 			if apiError.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.FormatInt(max(1, int64(math.Ceil(apiError.RetryAfter.Seconds()))), 10))
 			}
@@ -1120,8 +1118,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			}
 			req.Header.Set(workerAwakeHeader, value)
 		}
-		if outcome := fileTransfer.header(); outcome != "" {
-			req.Header.Set(fileTransferOutcomeHeader, outcome)
+		if fileTransfer.State != 0 {
+			outcome, _ := json.Marshal(fileTransfer)
+			req.Header.Set(fileTransferOutcomeHeader, string(outcome))
 		}
 		if payloadDiskUnit > 0 {
 			req.Header.Set(payloadDiskAllocationHeader, strconv.FormatUint(payloadDiskUnit, 10))

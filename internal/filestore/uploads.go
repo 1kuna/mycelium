@@ -225,16 +225,10 @@ var errUploadInterrupted = errors.New("upload request interrupted")
 
 // Tag errors at the request reader. A failed write, sync or other storage
 // operation may return the same underlying error as the request body.
-type uploadRequestBody struct {
-	ctx  context.Context
-	body io.Reader
-}
+type uploadRequestBody struct{ contextReader }
 
 func (r uploadRequestBody) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, errors.Join(errUploadInterrupted, err)
-	}
-	n, err := r.body.Read(p)
+	n, err := r.contextReader.Read(p)
 	if err != nil && err != io.EOF {
 		err = errors.Join(errUploadInterrupted, err)
 	}
@@ -252,7 +246,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 		failure(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
 		return
 	case errors.Is(err, errUploadInterrupted):
-		failure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
+		interruptedUpload(w)
 		return
 	case err != nil:
 		unavailable(w)
@@ -260,10 +254,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 	}
 	if end == info.Size {
 		ref := uploadRef(info)
-		// The work runs beside the 102 responses, so it builds its headers
-		// apart from the response's.
-		var headers http.Header
-		var placedErr error
+		var fresh bool
 		err := finalize(w, r, func() error {
 			var verifyErr error
 			if digest == "" {
@@ -277,31 +268,28 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 			if verifyErr != nil {
 				return verifyErr
 			}
-			fresh, err := u.Store.placeUpload(ref)
-			if err != nil {
-				return err
-			}
-			if headers, placedErr = u.Placed(r, ref, fresh); placedErr != nil {
-				return placedErr
-			}
-			if !fresh {
-				headers.Del(VerifiedUploadHeader)
-			}
-			return nil
+			var err error
+			fresh, err = u.Store.placeUpload(ref)
+			return err
 		})
 		switch {
-		case placedErr != nil:
-			u.Error(w, placedErr)
-			return
 		case errors.Is(err, ErrIntegrity):
 			failure(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
 			return
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			failure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
+			interruptedUpload(w)
 			return
 		case err != nil:
 			unavailable(w)
 			return
+		}
+		headers, err := u.Placed(r, ref, fresh)
+		if err != nil {
+			u.Error(w, err)
+			return
+		}
+		if !fresh {
+			headers.Del(VerifiedUploadHeader)
 		}
 		maps.Copy(w.Header(), headers)
 	}
@@ -330,6 +318,10 @@ func finalize(w http.ResponseWriter, r *http.Request, work func() error) error {
 			w.Header().Del(finalizingHeader)
 		}
 	}
+}
+
+func interruptedUpload(w http.ResponseWriter) {
+	failure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
 }
 
 func unavailable(w http.ResponseWriter) {
@@ -450,7 +442,8 @@ func writeRecord(path string, data []byte, durable bool) error {
 // appendUpload adds bytes at the accepted offset and returns the digest if the
 // upload is complete and every byte was hashed. A cut request keeps its prefix.
 func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Reader) (int64, string, error) {
-	src := uploadRequestBody{ctx, body}
+	// Network reads are independent of stored-byte progress.
+	src := uploadRequestBody{contextReader{context.WithValue(ctx, progressKey{}, nil), body}}
 	path := s.uploadPath(info.ID)
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) && info.Offset == info.Size {
