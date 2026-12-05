@@ -1,9 +1,6 @@
 package myce
 
-import (
-	"slices"
-	"time"
-)
+import "time"
 
 const priorityPreemptionCause = "priority_preemption"
 
@@ -23,74 +20,6 @@ func (q *Queue) clearPreemptionPlacements(machine, session string) {
 			q.touchJob(j.ID).PreemptionPlacement = nil
 		}
 	}
-}
-
-// Unrelated free capacity cannot repay the teardown this demand requested.
-// Reuse exact retained obligations; timers and projected headroom prove nothing.
-func (q *Queue) preemptionReleasesPending(j *Job) bool {
-	p := j.PreemptionPlacement
-	if p == nil || len(p.Releases) == 0 || q.preemptionTargetLostDisk(j) {
-		return false
-	}
-	for _, o := range q.hostObligations(q.executionHost(p.Machine)) {
-		if slices.Contains(p.Releases, obligationKey(o)) {
-			return true
-		}
-	}
-	return false
-}
-
-// A planned target that no longer has the disk room this job needs cannot
-// repay the teardown; any host with room may take the job instead.
-func (q *Queue) preemptionTargetLostDisk(j *Job) bool {
-	p := j.PreemptionPlacement
-	if p == nil {
-		return false
-	}
-	owner := q.s.Machines[p.Machine]
-	return owner != nil && q.diskHeadroomReason(j, owner) != ""
-}
-
-func (q *Queue) retainPlacementReleases(p *placementPlan, demand *Job) {
-	if demand.PreemptionPlacement == nil {
-		return
-	}
-	add := func(o HostObligation) {
-		key := obligationKey(o)
-		if !slices.Contains(demand.PreemptionPlacement.Releases, key) {
-			q.touchJob(demand.ID)
-			demand.PreemptionPlacement.Releases = append(demand.PreemptionPlacement.Releases, key)
-		}
-	}
-	for _, j := range p.jobs {
-		add(HostObligation{Result: resultIdentity(j)})
-	}
-	if p.environment != nil {
-		add(HostObligation{Launch: p.environment})
-	}
-	if p.preparations {
-		for _, l := range q.s.PreparationPlans {
-			if l.Machine == p.machine.ID && l.Session == p.machine.Session && l.Started && l.PriorityStop != nil && l.PriorityStop.Demand == demand.ID {
-				copy := l
-				add(HostObligation{Launch: &copy})
-			}
-		}
-	}
-}
-
-func (q *Queue) preemptionPlacementAllows(j *Job, m *Machine) bool {
-	p := j.PreemptionPlacement
-	if p == nil || j.State != "queued" {
-		return true
-	}
-	owner := q.s.Machines[p.Machine]
-	if owner == nil || owner.Gone || owner.Session != p.Session {
-		return true
-	}
-	if q.preemptionTargetLostDisk(j) {
-		return true
-	}
-	return m.ID == p.Machine && m.Session == p.Session && m.Device == p.Device
 }
 
 // PriorityPreemption is planned intent, not proof of delivery or release. D5's
@@ -146,84 +75,8 @@ func (q *Queue) batchCreditUntil(j *Job) time.Time {
 	return until
 }
 
-// After two displacements a resumed payload gets one full checkpoint grace to
-// make progress. Strict tiers still win after that bounded interval. Unstarted
-// offers are always revocable; the protection begins only at Started.
-func (q *Queue) batchPreemptible(j *Job, demand Spec) bool {
-	if !batchReservesCapacity(j) || q.comparePriority(j.Spec, demand) <= 0 {
-		return false
-	}
-	// Deadline retains its cooperative-only legacy interruption contract.
-	if demand.Priority == "deadline" && !j.Spec.Resumable {
-		return false
-	}
-	if j.State == "stopping" && !q.clock.Now().Before(q.batchCreditUntil(j)) {
-		return false
-	}
-	return j.State == "stopping" || !q.preemptionProtected(j.PreemptionCount, j.StartedAt)
-}
-func (q *Queue) preemptionProtected(count int, since *time.Time) bool {
-	return count >= 2 && since != nil && q.clock.Now().Before(since.Add(q.preemptionGrace()))
-}
 func (q *Queue) preemption(demand *Job, victim string) *PriorityPreemption {
 	return &PriorityPreemption{Cause: priorityPreemptionCause, Demand: demand.ID, Victim: victim, Policy: q.priorityMatch(demand.Spec)}
-}
-func (q *Queue) stopBatchFor(j *Job, demand *Job) {
-	if !q.batchPreemptible(j, demand.Spec) || cancelled(j) && j.State != "stopping" {
-		return
-	}
-	m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
-	if q.moveAttempt(j, moveOrder{cause: priorityPreemptionCause, why: "making room for " + demand.Spec.Priority + " job",
-		stop: q.preemption(demand, j.ID), demand: &demand.Spec, asker: demand.Spec.Priority}) {
-		q.recordProductionBackoff(j, m, demand)
-	}
-}
-
-// The same enumeration as host maintenance supplies every stop adapter. Native
-// sidecars belong to the batch obligation and stop under its exact-attempt gate.
-func (q *Queue) preemptObligation(p HostObligation, demand *Job) {
-	switch {
-	case p.Launch != nil:
-		l, ok := q.s.PreparationPlans[p.Launch.Attempt]
-		if !ok || l.Spec == nil || q.comparePriority(*l.Spec, demand.Spec) <= 0 {
-			return
-		}
-		// An unstarted offer has no process custody. Revoke its exact launch
-		// rather than inventing a cleanup wait that can block a free worker.
-		if !l.Started {
-			delete(q.s.PreparationPlans, l.Attempt)
-			return
-		}
-		if j := q.touchJob(l.Demand); j != nil && l.PriorityStop == nil {
-			if q.preemptionProtected(j.PreemptionCount, l.StartedAt) {
-				return
-			}
-			j.PreemptionCount++
-			q.recordProductionBackoff(j, allocationMachine(q.s.Machines[l.Machine], []string{l.Device}), demand)
-		}
-		q.stopPreparation(&l, q.preemption(demand, "preparation/"+l.Attempt))
-	default:
-		r := p.Result
-		if j := q.touchJob(r.ID); j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session {
-			q.stopBatchFor(j, demand)
-		}
-	}
-}
-func (q *Queue) applyPreparationRelease(m *Machine, o HostObligation, demand *Job) {
-	l, ok := q.s.PreparationPlans[o.Launch.Attempt]
-	if !ok || l.Session != m.Session || l.Machine != m.ID {
-		return
-	}
-	// A preparation shared with the winning demand inherits its tier.
-	if q.preparationShared(m, demand, &l) && l.PriorityStop == nil {
-		if l.Spec == nil || q.comparePriority(demand.Spec, *l.Spec) < 0 {
-			l.Spec = &Spec{Project: demand.Spec.Project, Class: demand.Spec.Class, Priority: demand.Spec.Priority}
-			l.Demand = demand.ID
-			q.s.PreparationPlans[l.Attempt] = l
-		}
-		return
-	}
-	q.preemptObligation(o, demand)
 }
 func (q *Queue) preparationStopping(m *Machine) bool {
 	for _, l := range q.s.PreparationPlans {
@@ -240,12 +93,4 @@ func (q *Queue) preparationActive(m *Machine) bool {
 		}
 	}
 	return false
-}
-
-func (q *Queue) preparationShared(m *Machine, demand *Job, l *HostLaunch) bool {
-	key := environmentKey(demand, m)
-	if e := qualifiedExtension(demand, m); e != nil {
-		key = extensionPreparationKey(*e, m)
-	}
-	return l.Kind == "environment" && l.PreparationMemoryGB == 0 && l.Key == key
 }

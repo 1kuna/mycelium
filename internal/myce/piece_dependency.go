@@ -47,15 +47,6 @@ func dependencyParents(s Spec) []string {
 	return out
 }
 
-func freshPipelineRoot(j *Job) bool {
-	return j.Spec.After == nil && j.Attempt == 0 && j.PreemptionPlacement == nil
-}
-
-func (q *Queue) pipelineStagePrecedes(stage, root *Job) bool {
-	return freshPipelineRoot(root) && stage.Spec.After != nil && dependencyReady(stage) &&
-		stage.Spec.Project == root.Spec.Project && q.comparePriority(stage.Spec, root.Spec) == 0
-}
-
 func validatePieceDependency(s Spec) error {
 	a := s.After
 	if a == nil {

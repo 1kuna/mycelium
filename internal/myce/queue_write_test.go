@@ -268,6 +268,7 @@ func TestQueueSQLiteCustodySurvivesUncleanRestart(t *testing.T) {
 		}
 		s := spec("production")
 		s.AllowedMachines = []string{worker.ID}
+		s.RequirementReasons = map[string]string{"host": "architecture: crash fixture contacts this worker"}
 		submitted := submit(t, q, s)
 		reply, err := q.Checkin(report)
 		if err != nil || reply.Job == nil || reply.Job.ID != submitted.ID || reply.Job.Attempt != 1 {

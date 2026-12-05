@@ -60,15 +60,15 @@ func TestProfileTargetSampledMemoryCapacityAgreesWithResolve(t *testing.T) {
 			if err != nil || j.ID == "" || j.State != "queued" || j.Attempt != 0 {
 				t.Fatalf("submit returned ID %q, state %q, attempt %d, error %v; want queued with no attempt", j.ID, j.State, j.Attempt, err)
 			}
-			if report.Hold == nil || report.Hold.Kind != memoryWaitReason {
-				t.Fatalf("resolve hold = %+v; want memory_wait", report.Hold)
+			if report.Hold == nil || report.Hold.Kind != "waiting_for_room" {
+				t.Fatalf("resolve hold = %+v; want waiting_for_room", report.Hold)
 			}
 			queued, err := q.jobSnapshot(j.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if queued.Hold == nil || queued.Hold.Kind != memoryWaitReason {
-				t.Fatalf("queued hold = %+v; want memory_wait", queued.Hold)
+			if queued.Hold == nil || queued.Hold.Kind != "waiting_for_room" {
+				t.Fatalf("queued hold = %+v; want waiting_for_room", queued.Hold)
 			}
 			if offered := assignedJob(r5Check(t, q, m, r5RAM(47, 4))); offered != nil {
 				t.Fatalf("job %s offered before there was room", offered.ID)

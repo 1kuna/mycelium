@@ -347,43 +347,6 @@ func mergeMemoryPeaks(old, next *AttemptMemoryPeak) *AttemptMemoryPeak {
 	return &out
 }
 
-// Size qualified target copies in dispatch order, leaving the queued job intact.
-func (q *Queue) memoryCandidates(j *Job, m *Machine) []*Job {
-	candidates := extensionJobs(j, m, true)
-	for i, candidate := range candidates {
-		if candidate.State == "running" || candidate.State == "stopping" {
-			continue
-		}
-		candidates[i] = q.sizeQualifiedCandidate(j, candidate, m, i)
-	}
-	return candidates
-}
-
-// Resolve on the existing planner's target copy. Explicit declarations retain
-// their behavior. Never resize an attempt that has acquired execution custody.
-func (q *Queue) memoryCandidate(j *Job, m *Machine) *Job {
-	if j.State == "running" || j.State == "stopping" {
-		return j
-	}
-	copy := *j
-	return q.memoryCandidateOwned(&copy, m)
-}
-
-// The variant index is in the target's qualified extension order. Lowering
-// already owns its target-specific copy, so only copy the original job.
-func (q *Queue) sizeQualifiedCandidate(j, candidate *Job, m *Machine, variant int) *Job {
-	if candidate == j {
-		copy := *j
-		candidate = &copy
-	}
-	return q.applyPooledSize(candidate, m, q.pooledSize(j, candidate, m, variant))
-}
-
-// The caller owns this candidate. A modified copy gets its own memory estimate.
-func (q *Queue) memoryCandidateOwned(j *Job, m *Machine) *Job {
-	return q.applyPooledSize(j, m, q.resolvePooledSize(j, m))
-}
-
 func memoryConfiguration(needs ResourceNeeds, args []string, program *Program) string {
 	needs.Memory, needs.MemoryGB, needs.HostMemoryGB = "", 0, 0
 	needs.Platform, needs.GPU = Platform{}, nil
