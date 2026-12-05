@@ -390,6 +390,13 @@ again. Never delete a reference or a file to make the report clean.
 
 ### Cut over
 
+**Before stopping the single queue**, if it has registered completion
+receivers, confirm that every shared member binary supports `notify_receivers`
+and set `myce.notify_receivers` to `on` on the
+[PostgreSQL authority database](adapter.md#completion-notification). The import
+requires this setting to carry the registrations into the shared queue.
+Verify-only checks file references only.
+
 1. Stop and disable the single queue service so its supervisor cannot restart
    it, and verify the process is gone. This holds writes: running attempts
    continue and workers retry, while submissions and new starts wait.

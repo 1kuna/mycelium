@@ -11,7 +11,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,7 +173,7 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 		closeIdle = transport.CloseIdleConnections
 		cfg.peerTransport = transport
 	}
-	if err := PrepareStateRoots(filepath.Dir(cfg.Database), cfg.Database+".uploads"); err != nil {
+	if err := prepareQueueState(cfg.Database); err != nil {
 		return nil, err
 	}
 	lock, err := lockQueueDatabase(cfg.Database)
