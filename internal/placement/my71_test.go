@@ -631,14 +631,57 @@ func TestReleasePreservesTheHeadsCardTurn(t *testing.T) {
 				t.Fatalf("stops for next = %v, want %v\n%s", got.Stops, want, Describe(s, got, at))
 			}
 			if tc.stop {
-				s.Jobs = []Job{live, head, next} // The stop confirmed before the card freed.
+				// Confirmation returns the CPU cores before the card frees.
+				low.Attempts[0].Live = false
+				low.Attempts[0].Ended, low.Attempts[0].StopFor = "priority", next.ID
+				low.Paused = true
+				s.Jobs = []Job{live, low, head, next}
 				if got := Place(s, fixed(at.Now().Add(time.Second))); acts(got, "next") {
 					t.Fatalf("the claimant took the head's card: %+v", got)
 				}
-				s.Jobs = []Job{head, next}
+				s.Jobs = []Job{low, head, next}
 				if got := Place(s, fixed(at.Now().Add(tc.left))); !acts(got, "head") || acts(got, "next") {
 					t.Fatalf("the head did not get its card turn: %+v", got)
 				}
+			}
+		})
+	}
+}
+
+func TestUnboundedBackfillKeepsItsCores(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  time.Duration
+	}{
+		{"measured release", 6 * time.Second},
+		{"unknown release", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := t0.Add(3 * time.Second)
+			m := Machine{ID: "h", Session: "s-h", OS: "linux", Arch: "amd64", Cores: 4, RAM: Pool{Free: 60, Capacity: 64}}
+			holder := on(cpuJob("holder", "w4", "", 3, 1, tc.end), m.ID, 1, t0, "")
+			head := cpuJob("head", "w4", "", 4, 1, time.Minute)
+			head.QueuedAt = t0.Add(time.Second)
+			backfill := cpuJob("backfill", "low", "", 1, 1, 2*time.Second)
+			backfill.QueuedAt, backfill.Unbounded = t0.Add(2*time.Second), true
+			s := Snapshot{Machines: []Machine{m}, Jobs: []Job{holder, head, backfill}, Policy: weights}
+			bad := Plan{Starts: []Start{{Job: backfill.ID, Machine: m.ID, Platform: amdCPU, Cores: 1, RAM: 1}}}
+			if got := Place(s, fixed(now)); len(got.Starts) != 0 {
+				t.Fatalf("unbounded backfill took the head's cores: %+v", got.Starts)
+			}
+			without := s
+			without.Jobs = without.Jobs[1:]
+			release := fixed(now.Add(3 * time.Second))
+			if !acts(Place(without, release), head.ID) || acts(Place(installed(without, bad, now), release), head.ID) {
+				t.Fatal("the head should start after the holder releases only if backfill stayed queued")
+			}
+			if got := CheckRank(s, bad.Starts, nil, fixed(now)); len(got) != 1 {
+				t.Fatalf("MY-70 rank violations = %d, want 1: %v", len(got), got)
+			}
+			// With the same history, finite work would release before the head.
+			s.Jobs[2].Unbounded = false
+			if got := CheckRank(s, bad.Starts, nil, fixed(now)); len(got) != 0 {
+				t.Fatalf("finite measured backfill delays the head: %v", got)
 			}
 		})
 	}
