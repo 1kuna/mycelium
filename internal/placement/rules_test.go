@@ -193,9 +193,63 @@ func TestReleaseSelection(t *testing.T) {
 			t.Fatalf("%+v", got)
 		}
 	})
+	t.Run("a two-card release leaves the pinned head its card", func(t *testing.T) {
+		m := cardMachine("cuda", Pool{Free: 16, Capacity: 16}, Pool{Free: 14, Capacity: 16}, Pool{Free: 14, Capacity: 16})
+		m.Cores = 4
+		holder := func(id, class string, duration time.Duration) Job {
+			j := cpuHolder(id, "q", 2, t0)
+			j.Class, j.Attempts[0].Machine, j.History[0] = class, m.ID, Run{Platform: amdCPU, RAM: 2, Took: duration}
+			j.Attempts[0].RAM = 2
+			return j
+		}
+		head := cardJob("head", cudaCard, 2, 12, 0, t0)
+		head.Class, head.Project, head.Needs.Cores, head.Needs.Pin.Device = "production", "heavy", 3, "0"
+		wide := cardJob("wide", cudaCard, 2, 12, 0, t0)
+		wide.Class, wide.Needs.MinCard, wide.History[0].Cards = "production", 24, 2
+		s := Snapshot{Machines: []Machine{m}, Policy: Policy{Projects: map[string]Project{"heavy": {Weight: 4}}},
+			Jobs: []Job{holder("prod", "production", time.Minute), holder("exp", "experiment", 2*time.Minute), head, wide}}
+		got := Place(s, at)
+		if len(got.Stops) != 1 || got.Stops[0].Job != "exp" || got.Stops[0].For != "wide" || got.Stops[0].Cause != "priority" {
+			t.Fatalf("release: %+v", got)
+		}
+		s.Jobs = slices.Delete(s.Jobs, 1, 2)
+		got = Place(s, at)
+		if len(got.Starts) != 1 || got.Starts[0].Job != "wide" || !slices.Equal(got.Starts[0].Devices, []string{"1", "2"}) {
+			t.Fatalf("after release: %+v", got)
+		}
+	})
 }
 
 func TestBackfillTurns(t *testing.T) {
+	t.Run("a shared build keeps its waiting payload's RAM", func(t *testing.T) {
+		m := Machine{ID: "b", OS: "linux", Arch: "amd64", Builder: true, Cores: 2, RAM: Pool{Free: 16, Capacity: 16}}
+		head := Job{ID: "head", Project: "heavy", Class: "production", Environment: "recipe", History: []Run{{Platform: amdCPU, RAM: 12}}}
+		back := Job{ID: "back", Project: "light", Class: "production", History: []Run{{Platform: amdCPU, RAM: 8}}}
+		s := Snapshot{Machines: []Machine{m}, Jobs: []Job{head, back}, Policy: Policy{Projects: map[string]Project{"heavy": {Weight: 4}}}}
+		for _, tc := range []struct {
+			build    string
+			prepares int
+		}{{"issued", 1}, {"shared", 0}} {
+			if tc.build == "shared" {
+				s.Machines[0].Preparing = []Preparation{{Job: "other", Environment: "recipe", Launch: "build", Cores: 1, Started: t0}}
+			}
+			got := Place(s, at)
+			if got.Waiting["head"].Kind != Preparing || got.Waiting["back"].Code != "ranked_ahead" || len(got.Prepares) != tc.prepares || len(got.Starts)+len(got.Stops) != 0 {
+				t.Errorf("%s build: %+v", tc.build, got)
+			}
+		}
+		s.Jobs[1].History = []Run{{Platform: amdCPU, RAM: 4}}
+		got := Place(s, at)
+		if len(got.Starts) != 1 || got.Starts[0].Job != "back" {
+			t.Fatalf("backfill fits in the remaining room: %+v", got)
+		}
+		s.Machines[0].Preparing, s.Machines[0].Environments = nil, []string{"recipe"}
+		s.Jobs[1].Attempts = []Attempt{{Number: 1, Machine: m.ID, Platform: amdCPU, Cores: 1, RAM: 4, Live: true}}
+		got = Place(s, at)
+		if len(got.Starts) != 1 || got.Starts[0].Job != "head" || len(got.Stops) != 0 {
+			t.Fatalf("build finished: %+v", got)
+		}
+	})
 	t.Run("an exclusive card turn is kept", func(t *testing.T) {
 		m := cardMachine("cuda", Pool{Free: 28, Capacity: 32, Usage: map[AttemptKey]Usage{{"holder", 1}: use(4)}})
 		holder := cardJob("holder", cudaCard, 1, 4, time.Hour, t0)
