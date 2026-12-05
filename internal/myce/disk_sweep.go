@@ -105,9 +105,14 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 			floor := func(target uint64) {
 				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: target, hard: b.hardTarget(disk, 0, 0), last: retained, whole: true})
 			}
-			floor(b.sweepTarget(disk, 0))
+			floor(b.sweepTarget(disk))
 			if n := need[volume]; n > 0 {
-				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: b.sweepTarget(disk, n), hard: b.hardTarget(disk, n, 0), whole: true})
+				placementFloor := diskFreeFloor(disk.TotalBytes)
+				if volume == attempts.Volume {
+					placementFloor = cacheFreeFloor(disk.TotalBytes)
+				}
+				required := addDiskBytes(placementFloor, n)
+				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: b.reclaimTarget(disk, n, required), hard: required, whole: true})
 			}
 			if target := store[volume]; target > 0 {
 				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: target})
@@ -182,7 +187,7 @@ func (s *workerDiskSweep) inventory(ctx context.Context, volumes []DiskBudgetVol
 // queueDiskDemand asks the queue what this machine's disk holds back: the
 // smallest waiting job each volume can't admit, and the queue's own file
 // store when it shares a volume with this worker. need is extra free space on
-// top of a volume's target; store is the free space the queue store's volume
+// top of the placement floor; store is the free space the queue store's volume
 // must reach.
 func (w Worker) queueDiskDemand(ctx context.Context) (need, store map[string]uint64) {
 	b := w.diskBudget

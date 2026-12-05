@@ -54,6 +54,11 @@ components), and 1 when worker evidence is missing, stale or inconsistent.
 Host problems open `health_alerts`, which a queue `--health-notify` hook
 receives ([adapter](adapter.md#queue-health-notification)).
 
+The `findings` array includes a warning when an installed Linux worker's process
+lacks `kvm`, `render` or `video` membership that its account already has. When
+the host is idle, restart the user service manager itself or reboot the host.
+The next check-in with current groups clears the finding.
+
 ## Queue runtime
 
 `queue_runtime` reports the installed queue's latest self-check: `state` is

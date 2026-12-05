@@ -288,9 +288,6 @@ func (q *Queue) hostStatus(host string, history bool) HostMaintenanceStatus {
 		}
 		copy.Suspect = q.workerSuspect(m, now)
 		out.Workers = append(out.Workers, MaintenanceWorker{Machine: copy, Fresh: fresh})
-		if fresh && slices.Contains(m.Capabilities, containerSocketIsolationUnavailable) {
-			out.Findings = append(out.Findings, "worker "+m.ID+": container runtime reachable from jobs; namespace isolation unavailable. Grant the bubblewrap launcher user namespace access through AppArmor, or remove the worker account's access to the runtime socket.")
-		}
 		freshEvidence = freshEvidence && fresh
 		operational = operational && fresh && !m.HostMemoryPolicyMismatch && m.MemoryError == "" && m.HostMemoryError == "" && m.InventoryReason == "" && (out.Policy.SharedHost == nil || q.sharedPressureFresh(m))
 		out.Healthy = out.Healthy && operational && len(m.UnavailableRoots) == 0
@@ -333,7 +330,18 @@ func (q *Queue) hostStatus(host string, history bool) HostMaintenanceStatus {
 		}
 	}
 	sort.Slice(out.Workers, func(i, j int) bool { return out.Workers[i].Machine.ID < out.Workers[j].Machine.ID })
-	slices.Sort(out.Findings)
+	for _, worker := range out.Workers {
+		if !worker.Fresh {
+			continue
+		}
+		m := q.s.Machines[worker.Machine.ID]
+		if finding := deviceGroupFinding(*m); finding != "" {
+			out.Findings = append(out.Findings, finding)
+		}
+		if slices.Contains(m.Capabilities, containerSocketIsolationUnavailable) {
+			out.Findings = append(out.Findings, "worker "+m.ID+": container runtime reachable from jobs; namespace isolation unavailable. Grant the bubblewrap launcher user namespace access through AppArmor, or remove the worker account's access to the runtime socket.")
+		}
+	}
 	sort.Slice(out.PendingReleases, func(i, j int) bool { return releaseKey(out.PendingReleases[i]) < releaseKey(out.PendingReleases[j]) })
 	operational = operational && len(out.Workers) > 0 && out.Policy.MemoryBudget != nil
 	out.Healthy = out.Healthy && operational

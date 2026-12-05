@@ -186,6 +186,9 @@ the next action when the queue has one. Read it once and follow the action.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.
+For a fan-out job held for `disk_headroom`, the parent's hold and its affected
+extension variants show measured free bytes, the disk floor and the space the
+next piece needs.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
@@ -243,8 +246,10 @@ resize.
   its work saves or finishes. `myce host status HOST` shows current health,
   release, room, attempts, and holds. Add `--history` for retained evidence and
   worker telemetry. The previous queue returns its full report until upgraded.
-  Use `--wait` to confirm the queue sees no remaining work or
-  cleanup on the host.
+  If `findings` reports stale Linux device groups, ask the host operator to
+  restart the user service manager or reboot once the host is idle.
+  Use `myce host status HOST --wait` to confirm the queue sees no remaining work
+  or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
   covers exclusions, queue policy, and publisher-side release signing.
