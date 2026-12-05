@@ -2,9 +2,11 @@ package myce
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -237,47 +239,119 @@ func TestDeviceFaultRejectsUnmatchedExecution(t *testing.T) {
 }
 
 func TestDeviceFaultEvidenceFencesPriorOffer(t *testing.T) {
-	q, clock := fixture(t)
-	m := m3Machine()
-	s := spec("production")
-	s.StartWindow = "10m"
-	j := submit(t, q, s)
-	run := assignedJob(machineCheck(t, q, m))
-	if run == nil || !slices.Equal(run.AllocatedDevices, []string{"0"}) {
-		t.Fatalf("expected an offer on card 0, got %+v", run)
-	}
-	if err := q.Started(result(run, true)); err != nil {
-		t.Fatal(err)
-	}
-	clock.Advance(time.Second)
-	faultAt := clock.Now()
-	if _, err := q.PauseJob(j.ID, PauseJobRequest{Project: s.Project, Reason: "fixture yield", Yield: true, IfAttempt: &run.Attempt}); err != nil {
-		t.Fatal(err)
-	}
-	release := result(run, false)
-	release.Interrupted = true
-	if err := q.Complete(release); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := q.ResumeJob(j.ID, job(t, q, j.ID).PauseRevision); err != nil {
-		t.Fatal(err)
-	}
-	m.Devices[0].Reason, m.Devices[0].FreeMemoryGB = "device_probe_unavailable", 0
-	retry := assignedJob(machineCheck(t, q, m))
-	if retry == nil || retry.ID != j.ID || retry.Attempt != run.Attempt+1 || !slices.Equal(retry.AllocatedDevices, []string{"1"}) {
-		t.Fatalf("expected a retry offer before evidence reached the queue, got %+v", retry)
-	}
-	m.Devices[0].Reason = "device_fault_xe"
-	m.Devices[0].FaultEvidence = []*FaultEvidence{attributedFixtureFault(run, faultAt)}
-	other := submit(t, q, s)
-	if next := assignedJob(machineCheck(t, q, m)); next == nil || next.ID != other.ID || !slices.Equal(next.AllocatedDevices, []string{"1"}) {
-		t.Fatalf("late fault must free the unreceived offer's card for the other job, got %+v", next)
-	}
-	if err := q.Started(result(retry, true)); err != ErrStale {
-		t.Fatalf("expected start gate to reject the previously offered retry, got %v", err)
-	}
-	if got := job(t, q, j.ID); got.State != "queued" || got.InfrastructureRetries != 0 || got.Losses != 0 {
-		t.Fatalf("fenced offer must return to the queue without a loss, got %s, retries=%d, losses=%d", got.State, got.InfrastructureRetries, got.Losses)
+	for _, phase := range []string{"unreceived", "reserved", "supervisor-started", "authorized", "payload-released", "payload-reported-earlier"} {
+		t.Run(phase, func(t *testing.T) {
+			q, clock := fixture(t)
+			m := m3Machine()
+			s := spec("production")
+			s.StartWindow = "10m"
+			j := submit(t, q, s)
+			run := assignedJob(machineCheck(t, q, m))
+			if run == nil || !slices.Equal(run.AllocatedDevices, []string{"0"}) {
+				t.Fatalf("expected an offer on card 0, got %+v", run)
+			}
+			if err := q.Started(result(run, true)); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(time.Second)
+			faultAt := clock.Now()
+			if _, err := q.PauseJob(j.ID, PauseJobRequest{Project: s.Project, Reason: "fixture yield", Yield: true, IfAttempt: &run.Attempt}); err != nil {
+				t.Fatal(err)
+			}
+			release := result(run, false)
+			release.Interrupted = true
+			if err := q.Complete(release); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.ResumeJob(j.ID, job(t, q, j.ID).PauseRevision); err != nil {
+				t.Fatal(err)
+			}
+			m.Devices[0].Reason, m.Devices[0].FreeMemoryGB = "device_probe_unavailable", 0
+			retry := assignedJob(machineCheck(t, q, m))
+			if retry == nil || retry.ID != j.ID || retry.Attempt != run.Attempt+1 || !slices.Equal(retry.AllocatedDevices, []string{"1"}) {
+				t.Fatalf("expected a retry offer before evidence reached the queue, got %+v", retry)
+			}
+			if phase != "unreceived" {
+				ledgerCustody(t, q, retry, "retry-supervisor", "reserved")
+			}
+			if phase != "unreceived" && phase != "reserved" {
+				ledgerCustody(t, q, retry, "retry-supervisor", "started")
+			}
+			payloadReleased := phase == "payload-released" || phase == "payload-reported-earlier"
+			if phase == "authorized" || payloadReleased {
+				if err := q.Started(result(retry, true)); err != nil {
+					t.Fatal(err)
+				}
+				// Authorization and native custody leave the local payload gate closed.
+			}
+			start := result(retry, true)
+			if phase == "payload-reported-earlier" {
+				at := clock.Now()
+				report := AttemptReport{Execution: start.Execution, Session: retry.Session, Started: true,
+					LaunchTimings: &LaunchTimings{AssignmentReceivedAt: at, ObservedAt: at, CommandStartAt: &at, CommandStartBoundary: launchGateReleased}}
+				if _, err := q.Checkin(Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{report}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			m.Devices[0].Reason = "device_fault_xe"
+			m.Devices[0].FaultEvidence = []*FaultEvidence{attributedFixtureFault(run, faultAt)}
+			other := submit(t, q, s)
+			var reports []*Job
+			if phase == "payload-released" {
+				reports = append(reports, retry)
+			}
+			reply := machineCheck(t, q, m, reports...)
+			next := assignedJob(reply)
+			got := job(t, q, j.ID)
+			first := findAttemptOutcome(got, run.Attempt, run.Machine, run.Session)
+			if first == nil || first.DeviceFault == nil || first.DeviceFault.Host != hostID(&m) {
+				t.Fatalf("the earlier attempt must retain the attributed fault, got %+v", first)
+			}
+			if err := q.Started(start); err != ErrStale {
+				t.Fatalf("expected start gate to reject the previously offered retry, got %v", err)
+			}
+			attempt := strconv.Itoa(retry.Attempt)
+			if err := q.AuthorizeLaunch(HostLaunch{Kind: "batch", Key: retry.ID, Attempt: attempt, Machine: retry.Machine, Session: retry.Session}); !errors.Is(err, ErrStale) {
+				t.Fatalf("expected launch authorization to reject the retry, got %v", err)
+			}
+			if phase != "unreceived" {
+				custody := NativeCustodyReport{Execution: start.Execution, Machine: retry.Machine, Session: retry.Session,
+					ProcessID: "exec-" + attempt, CustodyID: "retry-supervisor", Phase: "started"}
+				if err := q.NativeCustody(custody); err != ErrStale {
+					t.Fatalf("expected custody authorization to reject the retry, got %v", err)
+				}
+			}
+			stop := slices.ContainsFunc(reply.Attempts, func(a AttemptDirective) bool {
+				return a.Execution == start.Execution && a.Session == retry.Session && a.Stop && a.Kill
+			})
+			if payloadReleased {
+				if got.State != "running" || got.Attempt != retry.Attempt || stop {
+					t.Fatalf("confirmed payload must keep running, state=%s attempt=%d stop=%t", got.State, got.Attempt, stop)
+				}
+				return
+			}
+			if !stop {
+				t.Fatal("fault check-in must return the withdrawn retry's stop directive")
+			}
+			if phase != "unreceived" {
+				if next != nil {
+					t.Fatalf("the reserved card must stay charged until exact release, got %+v", next)
+				}
+				r := result(retry, false)
+				r.ReleaseOnly = true
+				if err := q.Complete(r); err != nil {
+					t.Fatal(err)
+				}
+				next = assignedJob(machineCheck(t, q, m))
+			}
+			if next == nil || next.ID != other.ID || !slices.Equal(next.AllocatedDevices, []string{"1"}) {
+				t.Fatalf("the released card must be offered to the other job, got %+v", next)
+			}
+			if got := job(t, q, j.ID); got.State != "queued" || got.InfrastructureRetries != 0 || got.Losses != 0 {
+				t.Fatalf("fenced offer must return to the queue without a loss, got %s, retries=%d, losses=%d", got.State, got.InfrastructureRetries, got.Losses)
+			}
+		})
 	}
 }
 

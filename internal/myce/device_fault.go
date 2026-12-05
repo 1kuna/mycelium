@@ -608,7 +608,7 @@ type DeviceFaultLoss struct {
 }
 
 func deviceFaultHostExcluded(j *Job, m *Machine) bool {
-	if m.GPU == "cpu" || j.State != "queued" && j.StartedAt != nil {
+	if m.GPU == "cpu" || j.Spec.Needs.cpuOnly() {
 		return false
 	}
 	host := hostID(m)
@@ -622,12 +622,21 @@ func deviceFaultHostExcluded(j *Job, m *Machine) bool {
 // An offer without launch custody can be withdrawn without holding room for
 // cleanup. If a worker already reserved a supervisor, retain its exact charge
 // until cleanup is acknowledged, as with other superseded copies.
-func (q *Queue) fenceDeviceFaultOffer(j *Job, host string) {
-	if j.State != "running" || j.StartedAt != nil || j.ReleaseConfirmed || cancelled(j) || len(j.AllocatedDevices) == 0 {
+func (q *Queue) fenceDeviceFaultOffer(j *Job, reporter *Machine, reports []AttemptReport, host string) {
+	if j.State != "running" || j.ReleaseConfirmed || cancelled(j) || len(j.AllocatedDevices) == 0 {
 		return
 	}
 	m := q.s.Machines[j.Machine]
 	if m == nil || hostID(m) != host {
+		return
+	}
+	// StartedAt authorizes the gate. Only worker evidence of main crossing
+	// it protects an already executing retry. Faults are reconciled before
+	// heartbeats, so also consider the exact report in this check-in.
+	if j.LaunchTimings != nil && j.LaunchTimings.CommandStartAt != nil ||
+		j.Machine == reporter.ID && slices.ContainsFunc(reports, func(r AttemptReport) bool {
+			return r.Started && r.ID == j.ID && r.Attempt == j.Attempt && r.Session == j.Session
+		}) {
 		return
 	}
 	if c := currentAttemptCopy(j); c != nil && c.ProcessID == "" {

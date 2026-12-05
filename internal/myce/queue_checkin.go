@@ -272,7 +272,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 		reply.HostMaintenance = q.s.HostMaintenance[hostID(&m)].Mode
 		q.reconcileHostReleases(c)
-		releaseStops = q.unheldCopyStops(c.Machine.ID, c.Machine.Session, reports)
 		if m.TotalMemoryGB == 0 {
 			m.TotalMemoryGB = m.FreeMemoryGB
 			if old != nil {
@@ -377,7 +376,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if e := q.reconcileEnvironments(&m); e != nil {
 			return e
 		}
-		q.acceptFaultEvidence(&m)
+		q.acceptFaultEvidence(&m, reports)
+		releaseStops = q.unheldCopyStops(m.ID, m.Session, reports)
 		q.withdrawUnavailable(&m)
 		q.quarantineDeviceAttempts(&m)
 		if m.memoryShadowOrder == healthReportOrder {

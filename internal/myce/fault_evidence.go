@@ -207,20 +207,20 @@ func (w *Worker) captureFault(d MachineDevice, line KernelLogLine, key, kind, at
 
 // Called in Checkin's transaction. Only immutable, bounded worker data is used;
 // host/proc/kernel/core reads all happened outside the queue process.
-func (q *Queue) acceptFaultEvidence(m *Machine) {
+func (q *Queue) acceptFaultEvidence(m *Machine, reports []AttemptReport) {
 	for _, d := range m.Devices {
 		for _, e := range d.FaultEvidence {
 			if e == nil || e.Device != d.ID {
 				continue
 			}
 			for _, a := range e.Attempts {
-				q.acceptAttemptFaultEvidence(m, d, e, a)
+				q.acceptAttemptFaultEvidence(m, d, e, a, reports)
 			}
 		}
 	}
 }
 
-func (q *Queue) acceptAttemptFaultEvidence(m *Machine, d MachineDevice, e *FaultEvidence, a FaultAttempt) {
+func (q *Queue) acceptAttemptFaultEvidence(m *Machine, d MachineDevice, e *FaultEvidence, a FaultAttempt, reports []AttemptReport) {
 	j := q.s.Jobs[a.ID]
 	if j == nil {
 		return
@@ -253,7 +253,7 @@ func (q *Queue) acceptAttemptFaultEvidence(m *Machine, d MachineDevice, e *Fault
 		*evidence, *loss = nextEvidence, nextLoss
 	}
 	if nextLoss != nil && (j.Attempt != c.Attempt || j.Machine != c.Machine || j.Session != c.Session) {
-		q.fenceDeviceFaultOffer(j, nextLoss.Host)
+		q.fenceDeviceFaultOffer(j, m, reports, nextLoss.Host)
 	}
 }
 

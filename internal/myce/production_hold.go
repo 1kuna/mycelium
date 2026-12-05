@@ -300,10 +300,10 @@ func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
 	if h := q.variantParityHold(j, m); h != nil {
 		return h
 	}
+	if deviceFaultHostExcluded(j, m) {
+		return newHold("no_eligible_host", "this job previously faulted an accelerator on "+hostID(m))
+	}
 	if j.StartedAt == nil || j.State == "queued" {
-		if deviceFaultHostExcluded(j, m) {
-			return newHold("no_eligible_host", "this job previously faulted an accelerator on "+hostID(m))
-		}
 		if h := q.hostCooldown(j, m); h != nil {
 			return h
 		}
