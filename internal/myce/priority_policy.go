@@ -339,15 +339,6 @@ func (a API) registerPriorityPolicy(mux *requestMux) {
 	})
 }
 
-// Demand identities accompany legacy stop-grace arguments through existing
-// reclamation helpers. Tests/older callers without an identity use the default.
-func priorityDemand(priority string, identity []Spec) Spec {
-	if len(identity) > 0 {
-		return identity[0]
-	}
-	return Spec{Priority: priority}
-}
-
 // ApplyPriorityPolicyFile reads the desired policy and applies it under the
 // caller's observed revision.
 func (c Client) ApplyPriorityPolicyFile(ctx context.Context, path string, expected uint64) (PriorityPolicyRecord, error) {

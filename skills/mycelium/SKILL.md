@@ -82,6 +82,10 @@ A job runs on every machine its `needs`, environment and targets allow.
   (`cuda:0`, `xpu:0`, `mps` or `cpu`).
 - **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
   `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
+- **Command tools:** list executable names in the entry's `needs.tools` and
+  point `environment.lock_file` at the committed lock that supplies them.
+  Run the entry in `myce dev`. If a wrapper checks prerequisites, report each
+  missing executable on stderr and exit 127 before starting work.
 
 Jobs must not start containers, so run the work natively with a locked environment, which Mycelium measures and protects.
   For Python jobs that build native extensions at runtime, declare the
@@ -103,9 +107,7 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 Close every gap each prints. A job only one machine kind can run is a gap
 to fix, not a setting. Pin only for architecture or data residency, with
 `advanced.pin: {host: NAME, reason: "architecture: WHY"}` (or `device`, or
-`target: os/arch/platform`, instead of `host`). A `placement_blocked`
-notice in status or wait names the setting to fix and a requeue
-command.
+`target: os/arch/platform`, instead of `host`). Status and wait show the planner's hold and the next action.
 [Make a job portable](references/portability.md) has the recipes.
 
 ## 3. Save progress

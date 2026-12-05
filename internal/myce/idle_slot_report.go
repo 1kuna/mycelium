@@ -11,21 +11,6 @@ import (
 
 const idleReportWindow = 168 * time.Hour
 
-func (q *Queue) efficiencyStatus(ctx context.Context, report *EfficiencyReport, now time.Time) (*EfficiencyReport, error) {
-	if report == nil {
-		return nil, nil
-	}
-	utilization, err := q.slotReport(ctx, now.Add(-idleReportWindow), now, false)
-	if err != nil {
-		return nil, err
-	}
-	out := *report
-	out.Utilization = utilization
-	metrics := out.efficiencyMetrics()
-	out.Metrics = &metrics
-	return &out, nil
-}
-
 func (q *Queue) slotReport(ctx context.Context, since, through time.Time, intervals bool) (*UtilizationReport, error) {
 	r := &UtilizationReport{Since: since, Through: through, Cards: []CardUtilization{},
 		Coverage: "elapsed hours per accelerator or CPU pool; unknown spans show the reason."}

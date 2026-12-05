@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -312,107 +311,6 @@ func memoryPoolReading(m *Machine, pool string) *MemoryShadowPool {
 		}
 	}
 	return nil
-}
-
-func (q *Queue) memoryReach(m *Machine, pool string) (reach, ownersPeak float64, known bool) {
-	if pool == "ram" && usesMeasuredRAM(m) {
-		if terms := m.HostMemory; terms != nil {
-			return max(0, terms.RoomGB+terms.ChargedGB), 0, true
-		}
-		return 0, 0, false
-	}
-	if pool == "ram" && !m.hostMemoryAllowanceActive {
-		if l := q.hostMemoryLedgers[m.ID]; l != nil && l.AvailableKnown && l.RawAvailableGB != nil {
-			return max(0, l.SignedRoomGB+l.ReservedGB), l.OwnersPeakGB, true
-		}
-	}
-	reach, known = q.poolAllowance(m), q.poolAllowance(m) > 0 || m.HostMemoryBudgetMeasured
-	if pool != "ram" {
-		reach = m.TotalMemoryGB
-		known = reach > 0
-	}
-	if p := memoryPoolReading(m, pool); p != nil && p.ReachGB != nil {
-		if !known {
-			reach = *p.ReachGB
-		} else {
-			reach = min(reach, *p.ReachGB)
-		}
-		known = true
-	}
-	if pool != "ram" {
-		return max(0, reach), 0, known
-	}
-	hold, ownersPeak, _ := q.ramOwnersDeduction(m, reach, 0)
-	return max(0, reach-hold), ownersPeak, known
-}
-
-func (p *memoryPoolEstimate) capacityAt(reach float64, known bool) {
-	p.CapacityWait = p.Learned && known && (p.ChargeGB > reach || p.RetryFloorGB > 0 && p.RetryFloorGB >= reach)
-}
-
-func memoryCapacityReason(name string, estimate memoryPoolEstimate, reach, owners float64) string {
-	return fmt.Sprintf("%s needs %.3f GiB; measured peak or previous E %.3f GiB, owners' peak %.3f GiB, reach %.3f GiB",
-		name, estimate.ChargeGB, max(estimate.PeakGB, estimate.PriorPeakGB, estimate.RetryFloorGB), owners, reach)
-}
-
-func (q *Queue) cardMemoryReach(m *Machine) (float64, bool) {
-	if len(m.groupMembers) == 0 {
-		reach, _, known := q.memoryReach(m, "card/"+m.Device)
-		return reach, known
-	}
-	reach, known := m.TotalMemoryGB/float64(len(m.groupMembers)), true
-	for _, card := range m.groupMembers {
-		r, _, ok := q.memoryReach(card, "card/"+card.Device)
-		reach, known = min(reach, r), known && ok
-	}
-	return reach, known
-}
-
-// A raise uses the largest reachable pool of the same platform family. Check
-// only raised candidates, on placement, so finishing an attempt cannot scan
-// the waiting routes or fail a job on a temporary capacity comparison.
-func (q *Queue) raiseReach(j *Job, current *Machine, key memoryEvidenceKey, reach float64, known bool) (float64, bool) {
-	if q.currentMemoryEvidence().exact[key.v2()].Raise == nil {
-		return reach, known
-	}
-	for _, m := range q.s.Machines {
-		if key.Pool == "ram" && m.ID == current.ID || m.Gone || m.Leaving || m.Replacement != nil || !q.jobAllowsMachine(j, m.ID) ||
-			workerMemoryHold(m) != nil || m.MemoryShadow == nil || !m.MemoryShadow.stopForecast {
-			continue
-		}
-		consider := func(target *Machine) {
-			if !memorySizingTargetFits(j, target) || !toolsFit(j, target) || !nativeNetworkFits(j, target) ||
-				!environmentCanRun(j, target) || !extensionCanRun(j, target) {
-				return
-			}
-			profile := machineTarget(target)
-			if j.Spec.Needs.cpuOnly() {
-				profile.Platform = "cpu"
-			}
-			if memoryPlatform(profile, target.UnifiedMemory) != key.Platform {
-				return
-			}
-			name := "ram"
-			if key.Pool == "card" {
-				name = "card/" + target.Device
-			}
-			if candidate, _, ok := q.memoryReach(target, name); ok {
-				reach, known = max(reach, candidate), true
-			}
-		}
-		switch {
-		case m.Devices == nil:
-			consider(m)
-		case j.Spec.Needs.cpuOnly():
-			consider(cpuMachineView(m))
-		default:
-			for _, device := range m.Devices {
-				target := device.machine(*m)
-				consider(&target)
-			}
-		}
-	}
-	return reach, known
 }
 
 // Use a terminal pair of the same footprint sampler R4 reads. Peak remains

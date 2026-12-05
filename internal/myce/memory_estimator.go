@@ -39,7 +39,6 @@ type memoryPoolEstimate struct {
 	PriorPeakGB  float64                `json:"prior_peak_gb,omitempty"`
 	Learned      bool                   `json:"learned,omitempty"`
 	RetryFloorGB float64                `json:"-"`
-	CapacityWait bool                   `json:"-"`
 }
 
 type memoryEstimateEvidence struct {

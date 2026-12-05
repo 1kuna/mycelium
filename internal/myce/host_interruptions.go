@@ -40,13 +40,3 @@ func (q *Queue) recordHostRun(j *Job, end time.Time, interrupted bool) {
 	}
 	q.s.HostInterruptions[id] = history
 }
-
-func (q *Queue) interruptionAdjustedSeconds(j *Job, m *Machine, seconds float64) float64 {
-	h := q.s.HostInterruptions[hostID(m)]
-	if j.Spec.Resumable || h.Count == 0 || h.Seconds <= 0 || !validRate(seconds) {
-		return seconds
-	}
-	// Rate times run length estimates interruptions. Each loses half of
-	// that run on average for uniformly distributed interruptions.
-	return seconds + (float64(h.Count)/h.Seconds*seconds)*(seconds/2)
-}
