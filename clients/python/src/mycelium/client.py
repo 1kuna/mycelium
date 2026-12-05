@@ -1314,14 +1314,12 @@ class Client:
             if not pending:
                 return [results[job_id] for job_id in ids]
             now = self._clock.monotonic()
-            elapsed = now - started
-            pace.observe(elapsed, changed and failure is None)
+            pace.observe(now - started, changed and failure is None)
             pause_end = end
             if end is not None and failure is None and not held:
-                # A snapshot cannot wake on a revision change. Reserve half
-                # the remaining budget for observation, while allowing at
-                # least the last snapshot's cost between reads.
-                pause_end = min(end, now + max(elapsed, (end - now) / 2))
+                # A snapshot cannot wake on a revision change. Keep half of
+                # the remaining budget for observation even after a slow reply.
+                pause_end = now + (end - now) / 2
             self._pause(pace, end=pause_end, event=event, error=failure, held=held)
 
         return []

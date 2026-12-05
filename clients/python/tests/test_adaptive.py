@@ -160,12 +160,18 @@ class BufferedProgressTests(unittest.TestCase):
 
 class LongPollCompletionTests(unittest.TestCase):
     def test_completion_between_long_polls_is_observed_before_owner_timeout(self):
-        for resumed, complete, timeout, bound in ((0, 350, 600, 371), (.1, 18.54, 20, 20)):
-            with self.subTest(resumed=resumed, complete=complete):
+        for name, resumed, complete, timeout, bound, slow_at, slow_cost in (
+            ("long wait", 0, 350, 600, 371, None, 0),
+            ("resumed", .1, 18.54, 20, 20, None, 0),
+            ("slow early snapshot", .1, 8, 20, 20, .19, 12),
+            ("slow late snapshot", .1, 18.54, 20, 20, 18.45, .85),
+        ):
+            with self.subTest(case=name):
                 clock = Clock()
                 client = Client(token="fixture", poll_interval=.05 if resumed else None)
                 client._clock = clock
                 transitions = ((0, "queued"), (resumed, "running"), (complete, "succeeded"))
+                captured = []
 
                 def observation():
                     return max((i, state) for i, (at, state) in enumerate(transitions, 1) if at <= clock.now)
@@ -173,11 +179,17 @@ class LongPollCompletionTests(unittest.TestCase):
                 def respond(request, **kwargs):
                     if request.selector == "/api/wait":
                         body = json.loads(request.data)
-                        revision, _ = observation()
-                        if revision < len(transitions) and body["after"].get("job") == revision:
-                            clock.now = min(clock.now + body["seconds"], transitions[revision][0])
-                        clock.now += .01
                         revision, state = observation()
+                        if round(clock.now, 2) == slow_at:
+                            self.assertEqual((body["seconds"], state), (0, "running"))
+                            captured.append(state)
+                            clock.now += slow_cost
+                            self.assertEqual(observation()[1], "succeeded")
+                        else:
+                            if revision < len(transitions) and body["after"].get("job") == revision:
+                                clock.now = min(clock.now + body["seconds"], transitions[revision][0])
+                            clock.now += .01
+                            revision, state = observation()
                         return Reply({"jobs": [{"id": "job", "state": state, "revision": revision}]})
                     clock.now += .01
                     return Reply({"id": "job", "state": observation()[1], "attempt": 2 if resumed else 1})
@@ -186,3 +198,4 @@ class LongPollCompletionTests(unittest.TestCase):
                 result = client.wait("job", timeout=timeout)
                 self.assertEqual((result["state"], result["attempt"]), ("succeeded", 2 if resumed else 1))
                 self.assertLess(clock.now, bound)
+                self.assertEqual(captured, ["running"] if slow_at is not None else [])

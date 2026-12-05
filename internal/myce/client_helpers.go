@@ -270,15 +270,18 @@ func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []fun
 		if err != nil {
 			pace.Observe(clock.Now().Sub(started), false)
 		}
-		delay := pace.Delay(clock.Now(), ClientJobEvent(initial, clock.Now()), err, c.Jitter)
+		now := clock.Now()
+		delay := pace.Delay(now, ClientJobEvent(initial, now), err, c.Jitter)
 		if err == nil && held {
 			// The batch hold paces reads and wakes on changes. Sleeping
 			// between holds would leave completion unobserved as pacing grows.
 			delay = 0
 		}
+		var deadline time.Time
 		if jobDeadline != nil {
-			delay = min(delay, max(0, jobDeadline.Sub(clock.Now())))
+			deadline = *jobDeadline
 		}
+		delay = waitPauseDelay(ctx, now, deadline, delay, err)
 		if err := c.pause(ctx, delay); err != nil {
 			return last, waitError(err)
 		}

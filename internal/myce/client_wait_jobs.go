@@ -141,10 +141,7 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 		if err == nil && seconds > 0 && len(after) == len(ids) {
 			continue
 		}
-		delay := pace.Delay(now, event, err, conn.Jitter)
-		if !deadline.IsZero() {
-			delay = min(delay, deadline.Sub(now))
-		}
+		delay := waitPauseDelay(ctx, now, deadline, pace.Delay(now, event, err, conn.Jitter), err)
 		if err := pause(ctx, delay); err != nil {
 			return ErrWaitJobsInterrupted
 		}
@@ -153,6 +150,23 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 		return ErrWaitJobsFailed
 	}
 	return nil
+}
+
+func waitPauseDelay(ctx context.Context, now, deadline time.Time, delay time.Duration, failure error) time.Duration {
+	if failure == nil {
+		if end, ok := ctx.Deadline(); ok && (deadline.IsZero() || end.Before(deadline)) {
+			deadline = end
+		}
+	}
+	if !deadline.IsZero() {
+		remaining := max(0, deadline.Sub(now))
+		if failure == nil {
+			// Leave time to observe progress that occurred after capture.
+			remaining /= 2
+		}
+		delay = min(delay, remaining)
+	}
+	return delay
 }
 
 func waitBound(ctx context.Context, now, deadline time.Time) error {

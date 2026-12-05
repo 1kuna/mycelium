@@ -52,6 +52,46 @@ func TestWaitJobsRecoversAcceptedReceiptVisibility(t *testing.T) {
 			}
 		})
 	}
+	t.Run("completion during snapshot delivery", func(t *testing.T) {
+		for _, batch := range []bool{true, false} {
+			clock := &fakeClock{now: RealClock{}.Now()}
+			start := clock.Now()
+			deadline := start.Add(20 * time.Second)
+			reads := 0
+			client := Client{
+				URL: "http://fixture.invalid", Clock: clock,
+				Pause: func(_ context.Context, delay time.Duration) error {
+					clock.Advance(delay)
+					return nil
+				},
+				HTTP: &http.Client{Transport: clientTestTransport(func(r *http.Request) (*http.Response, error) {
+					reads++
+					body := `{"id":"fixture","state":"succeeded","revision":2,"attempt":2}`
+					if reads == 1 {
+						body = `{"id":"fixture","state":"running","revision":1,"attempt":2}`
+						// The job completes at 8s, after capture but before delivery.
+						clock.Advance(12 * time.Second)
+					}
+					if r.URL.Path == "/api/wait" {
+						body = `{"jobs":[` + body + `]}`
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})},
+			}
+			var err error
+			wantReads := 2
+			if batch {
+				err = client.WaitJobs(t.Context(), nil, []string{"fixture"}, 20*time.Second, WaitObserver{})
+			} else {
+				wantReads = 3
+				_, err = client.WaitSubmitted(t.Context(), &Job{ID: "fixture", Spec: Spec{Deadline: &deadline}})
+			}
+			if err != nil || reads != wantReads || !clock.Now().Before(deadline) {
+				t.Errorf("batch=%t: wait: %v after %d reads and %v, want %d reads before deadline",
+					batch, err, reads, clock.Now().Sub(start), wantReads)
+			}
+		}
+	})
 }
 
 func TestWaitJobsRejectsInvalidTLSAuthority(t *testing.T) {
