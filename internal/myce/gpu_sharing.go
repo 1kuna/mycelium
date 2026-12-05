@@ -75,27 +75,6 @@ func (q *Queue) gpuSharingRestriction(j *Job, m *Machine) gpuSharingKey {
 	return gpuSharingKey{}
 }
 
-func (k gpuSharingKey) conflicts(holder *Job, m *Machine) bool {
-	if k.Device == "" {
-		return false
-	}
-	other, ok := sharingKey(holder, m)
-	return ok && k == other
-}
-
-func (q *Queue) gpuSharingBlocked(j *Job, m *Machine) bool {
-	restriction := q.gpuSharingRestriction(j, m)
-	if restriction.Device == "" {
-		return false
-	}
-	for _, holder := range q.liveJobs() {
-		if holder.ID != j.ID && batchReservesCapacity(holder) && batchOnTarget(holder, m) && restriction.conflicts(holder, m) {
-			return true
-		}
-	}
-	return false
-}
-
 // Queue-clock start and exact attempt identity are already fenced by Started.
 // A nil run means the duration cannot establish either a solo run or a pair.
 // PairStart is passed to the second finisher only by a clean first completion.

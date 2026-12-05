@@ -9,14 +9,17 @@ import (
 
 func TestPriorityPreemptionRevokesUnstartedOffer(t *testing.T) {
 	q, _ := fixture(t)
-	submitted := submit(t, q, spec("experiment"))
+	work := spec("experiment")
+	work.Needs.MinDeviceMemoryGB = 8
+	submitted := submit(t, q, work)
 	m := machine("one", "fake")
 	m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 32
 	offer := check(t, q, m, nil).Job
 	if offer == nil || offer.ID != submitted.ID {
 		t.Fatal("missing attempt offer")
 	}
-	submit(t, q, spec("production"))
+	work.Priority = "production"
+	submit(t, q, work)
 	if got := job(t, q, offer.ID); got.State != "stopping" && got.State != "queued" {
 		t.Fatalf("unstarted offer still owns the turn: %s", got.State)
 	}
@@ -109,7 +112,11 @@ func TestPriorityPreemptionCheckpointQueueRestart(t *testing.T) {
 	d := spec("experiment")
 	d.Project = "urgent"
 	demand := submit(t, q, d)
-	deadline := *job(t, q, victim.ID).StopAt
+	stopping := job(t, q, victim.ID)
+	if stopping.StopAt == nil {
+		t.Fatalf("no planned stop: %s; demand: %s", stopping.State, job(t, q, demand.ID).Reason)
+	}
+	deadline := *stopping.StopAt
 	var path string
 	if err := q.db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
 		t.Fatal(err)

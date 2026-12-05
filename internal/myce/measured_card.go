@@ -71,15 +71,6 @@ func (q *Queue) applyMeasuredCardRoom(m *Machine, d MachineDevice) {
 	m.FreeMemoryGB, m.deviceReservationDebtGB = max(0, room), max(0, -room)
 }
 
-func (q *Queue) cardReleaseCommitment(j *Job, m *Machine) float64 {
-	if measuredXPUCard(m) {
-		if a := sampledPoolAttempt(m, "card/"+m.Device, Execution{ID: j.ID, Attempt: j.Attempt}, j.Session); a != nil && a.CommitmentGB != nil {
-			return *a.CommitmentGB
-		}
-	}
-	return deviceShareGB(j)
-}
-
 func (w Worker) checkMeasuredCard(ctx context.Context, d MachineDevice, need, committed, hold float64) error {
 	source := workerMachineProbe().XeFreeMemory
 	if source == nil || d.pciAddress == "" {

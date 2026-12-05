@@ -80,14 +80,6 @@ func (q *Queue) placementTargets(m *Machine) []*Machine {
 	return append(targets, q.cardGroupTargets(m, targets)...)
 }
 
-func (q *Queue) plannerTargets(m *Machine) []*Machine {
-	targets := q.placementTargets(m)
-	if m.Replacement == nil && m.Devices == nil && m.GPU != "cpu" {
-		targets = append(targets, cpuMachineView(m))
-	}
-	return targets
-}
-
 func (q *Queue) cardGroupTargets(m *Machine, targets []*Machine) []*Machine {
 	groups := groupTargets(targets)
 	if len(m.Devices) <= 2 || len(groups) == 0 {
@@ -193,8 +185,6 @@ func (r HostRelease) onDevice(id string) bool {
 	return r.Device == id || slices.Contains(r.Devices, id)
 }
 
-func sameTarget(a, b *Machine) bool { return a.ID == b.ID && a.Device == b.Device }
-
 // The current offer/execution reserves capacity until exact release. A job
 // awaiting result publication stays running without retaining compute; a fresh
 // attempt reserves again even when an earlier copy has confirmed release.
@@ -281,54 +271,6 @@ func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, boo
 		}
 	}
 	return n, true
-}
-
-func (q *Queue) batchSlotFree(m *Machine, demand *Job) bool {
-	if !q.deviceTiersSettled(m, demand) {
-		return false
-	}
-	if q.workerBatchIdle(m) {
-		return true
-	}
-	_, ok := q.deviceCoTenants(m, demand, true)
-	return ok && q.cardSettled(m) && !m.Gone && !m.Leaving && !q.unreported[m.ID] && !q.gpuSharingBlocked(demand, m)
-}
-
-// Tier isolation: a demand cannot start beside different-tier holders.
-func (q *Queue) deviceTiersSettled(m *Machine, demand *Job) bool {
-	if !isolatesDeviceTiers(m) || demand.Spec.Needs.cpuOnly() {
-		return true
-	}
-	for _, j := range q.liveJobs() {
-		if !j.Spec.Needs.cpuOnly() && batchOnTarget(j, m) && batchReservesCapacity(j) && q.comparePriority(j.Spec, demand.Spec) != 0 {
-			return false
-		}
-	}
-	for _, r := range q.s.HostReleases {
-		if r.CPUOnly || !q.batchReleaseOnTarget(r, m) {
-			continue
-		}
-		if j := q.s.Jobs[r.Job]; j == nil || q.comparePriority(j.Spec, demand.Spec) != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-// A newcomer joins only running holders. A stopping holder or a finished one
-// awaiting exact release keeps the card fenced until that release (custody).
-func (q *Queue) cardSettled(m *Machine) bool {
-	for _, j := range q.liveJobs() {
-		if batchOnTarget(j, m) && batchReservesCapacity(j) && j.State != "running" {
-			return false
-		}
-	}
-	for _, r := range q.s.HostReleases {
-		if j := q.s.Jobs[r.Job]; q.batchReleaseOnTarget(r, m) && (j == nil || j.Machine != r.Machine || j.Session != r.Session || j.Attempt != r.Attempt || j.State != "running") {
-			return false
-		}
-	}
-	return true
 }
 
 // Retained custody owns the command slot even after a job becomes terminal or

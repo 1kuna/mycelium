@@ -158,7 +158,6 @@ func (q *Queue) projectVariantEligibility(j *Job) {
 	if terminal(j.State) || j.Spec.ExtensionCheck != nil || !j.Spec.extensionJob() {
 		return
 	}
-	scan := q.placementScan()
 	for _, e := range j.Extensions {
 		if len(e.Variants) == 0 {
 			continue
@@ -166,7 +165,7 @@ func (q *Queue) projectVariantEligibility(j *Job) {
 		copy := *j
 		copy.Extensions = []Extension{e}
 		for _, v := range e.Variants {
-			for _, m := range scan.machines {
+			for _, m := range q.plannerMachines() {
 				r := VariantEligibility{Extension: safePortabilityID(e.Name) + "@" + safePortabilityID(e.Version), Digest: e.Digest, Variant: portabilityTarget(v.Target), Host: hostID(m), Device: m.Device, Target: portabilityTarget(machineTarget(m)), Freshness: q.variantFreshness(m), Reasons: []string{}}
 				if v.Target != machineTarget(m) {
 					r.Reasons = append(r.Reasons, "variant target does not match host target")
@@ -190,9 +189,8 @@ func (q *Queue) projectVariantEligibility(j *Job) {
 						if j.State != "queued" {
 							r.Reasons = append(r.Reasons, "attempt already assigned; placement alternatives are evaluated after requeue")
 						} else if r.Freshness == "fresh" && len(r.Reasons) == 0 {
-							if wait := q.plannerTargetWait(&copy, m, scan); wait.Kind != "" {
+							if wait := q.targetPlacementWait(&copy, m); wait.Kind != "" {
 								reason := string(wait.Kind)
-								// Disk detail is a queue-generated measurement.
 								if wait.Code == "disk_headroom" && wait.Detail != "" {
 									reason = wait.Detail
 								}

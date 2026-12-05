@@ -176,7 +176,10 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 	// Placement attaches claims to the legacy view in place. Keep them on
 	// this projection when the demand reader uses a persisted machine.
 	machine := *m
-	targets := q.plannerTargets(&machine)
+	targets := q.placementTargets(&machine)
+	if m.Replacement == nil && m.Devices == nil && m.GPU != "cpu" {
+		targets = append(targets, startView(&machine, nil, true))
+	}
 	smallest := make([]uint64, len(m.DiskVolumes))
 	for _, j := range q.s.Jobs {
 		if j.State != "queued" || !q.jobAllowsMachine(j, m.ID) {
@@ -185,7 +188,7 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 		for _, target := range targets {
 			var candidates []*Job
 			if j.Spec.childFanOut() {
-				candidates = q.fanOutShapes(j, target)
+				candidates = q.fanOutShapes(j, target, true)
 			} else {
 				candidates = extensionJobs(j, target, false)
 			}

@@ -114,51 +114,6 @@ func sharedEnvironmentRecipeFits(r EnvironmentRecipe) bool {
 		r.LockFile != "" && (r.Backend == "pixi" || r.Backend == "uv" || r.Backend == "")
 }
 
-// Hold the existing host CPU allowance exclusively while building. The build
-// and payload use separate turns, so their RAM charges cannot overlap.
-func (q *Queue) sharedHostEnvironmentRoute(m *Machine) environmentOffer {
-	if m.GPU != "cpu" || m.SharedHost == nil || m.SharedHostReason != "" ||
-		!q.hostLaunchAllowed(m, m.Session) || !m.EnvironmentBuilder || q.preparationStopping(m) ||
-		q.hostPressureReason(m) != "" || q.sharedOwnerPressure(m) != "" {
-		return environmentOffer{}
-	}
-	for _, p := range q.s.PreparationPlans {
-		if owner := q.s.Machines[p.Machine]; !p.Started || owner == nil || hostID(owner) != hostID(m) {
-			continue
-		}
-		if p.Machine == m.ID && p.Session == m.Session && p.Kind == "environment" && p.PreparationMemoryGB > 0 {
-			if r := q.sharedHostPreparationRecipe(m, p); r.Key != "" {
-				r.Launch = &p
-				return environmentOffer{target: m, demand: q.s.Jobs[p.Demand], recipe: r}
-			}
-		}
-		return environmentOffer{}
-	}
-	if m.EffectiveCPUCores <= 0 || !cpuAllocationFits(m, m.EffectiveCPUCores) || m.FreeHostMemoryGB <= 0 {
-		return environmentOffer{}
-	}
-	scan := q.placementScan()
-	j := q.plannerTurn(m, scan, nil)
-	if j == nil || environmentReady(j, m) {
-		return environmentOffer{}
-	}
-	r := sharedHostEnvironmentRecipe(j, m)
-	if r.Key == "" {
-		return environmentOffer{}
-	}
-	for _, other := range scan.machines {
-		if other.SharedHost != nil || q.s.HostMaintenance[hostID(other)].LastResort ||
-			!q.workerIdle(other, j) || !q.placementAllowed(j, other) || !q.fits(j, other, other.FreeMemoryGB) ||
-			(!environmentReady(j, other) && !q.preparationAvailable(other, false)) {
-			continue
-		}
-		if winner := q.plannerTurn(other, scan, nil); winner != nil && winner.ID == j.ID {
-			return environmentOffer{}
-		}
-	}
-	return environmentOffer{target: m, demand: j, recipe: r, exclusiveCPU: true}
-}
-
 func (q *Queue) sharedHostPreparationRecipe(m *Machine, p HostLaunch) EnvironmentRecipe {
 	j := q.s.Jobs[p.Demand]
 	if j == nil || j.State != "queued" || j.Pause != nil || p.PriorityStop != nil ||

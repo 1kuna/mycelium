@@ -214,36 +214,13 @@ func (q *Queue) fanOutCapHold(j *Job) *Hold {
 	return newHold("fan_out_cap", fmt.Sprintf("max_concurrency %d reached: %d pieces unfinished, %d not started", j.Spec.FanOut.MaxConcurrency, active, len(j.Spec.FanOut.Pieces)-j.FanOut.Next))
 }
 
-func (q *Queue) fanOutCandidateWithResources(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) *Job {
-	for _, candidate := range q.fanOutShapes(j, m) {
-		if q.fanOutPieceHold(candidate, m) != nil {
-			continue
-		}
-		candidate = q.memoryCandidateOwned(candidate, m)
-		if q.capReasonFor(candidate, m) == "" && q.batchResourcesFitWithScan(candidate, m, resources) {
-			return fanOutBatch(j, candidate)
-		}
-	}
-	return nil
-}
-
-func (q *Queue) fanOutPieceHold(piece *Job, m *Machine) *Hold {
-	if h := q.offerPolicyHold(piece, m); h != nil {
-		return h
-	}
-	if !q.checkpointReady(piece, m) {
-		return newHold("checkpoint_root", "waiting for NAS checkpoint storage")
-	}
-	return nil
-}
-
-// fanOutShapes lowers the next piece before any disk or placement checks.
+// fanOutShapes lowers the next piece before disk or placement checks.
 // The piece's arguments are part of its learned storage identity.
-func (q *Queue) fanOutShapes(j *Job, m *Machine) []*Job {
+func (q *Queue) fanOutShapes(j *Job, m *Machine, qualified bool) []*Job {
 	if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil {
 		return nil
 	}
-	candidates, _ := extensionCandidates(j, m, true, true)
+	candidates, _ := extensionCandidates(j, m, qualified, true)
 	args := j.Spec.FanOut.Pieces[j.FanOut.Next].Args
 	for _, candidate := range candidates {
 		candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), args...)

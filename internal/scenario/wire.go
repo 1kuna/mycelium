@@ -248,18 +248,19 @@ type MemorySample struct {
 }
 
 type MemoryPool struct {
-	Name           string          `json:"pool"`
-	CapacityGB     float64         `json:"capacity_gb"`
-	KeepGB         float64         `json:"keep_gb"`
-	FreeGB         *float64        `json:"free_gb,omitempty"`
-	FootprintGB    float64         `json:"footprint_gb"`
-	HeldGB         float64         `json:"held_gb"`
-	CommitmentGB   float64         `json:"commitment_gb"`
-	SlackGB        *float64        `json:"slack_gb,omitempty"`
-	ForecastFreeGB *float64        `json:"forecast_free_gb,omitempty"`
-	OwnersGB       float64         `json:"owners_gb"`
-	OwnersForecast float64         `json:"owners_forecast_gb,omitempty"`
-	Attempts       []MemoryAttempt `json:"attempts,omitempty"`
+	Name            string          `json:"pool"`
+	CapacityGB      float64         `json:"capacity_gb"`
+	KeepGB          float64         `json:"keep_gb"`
+	FreeGB          *float64        `json:"free_gb,omitempty"`
+	FootprintGB     float64         `json:"footprint_gb"`
+	HeldGB          float64         `json:"held_gb"`
+	CommitmentGB    float64         `json:"commitment_gb"`
+	SlackGB         *float64        `json:"slack_gb,omitempty"`
+	ForecastFreeGB  *float64        `json:"forecast_free_gb,omitempty"`
+	OwnersGB        float64         `json:"owners_gb"`
+	OwnersForecast  float64         `json:"owners_forecast_gb,omitempty"`
+	PressureWarning bool            `json:"pressure_warning,omitempty"`
+	Attempts        []MemoryAttempt `json:"attempts,omitempty"`
 }
 
 type MemoryAttempt struct {
