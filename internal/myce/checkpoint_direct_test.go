@@ -23,15 +23,21 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	m.Capabilities = append(m.Capabilities, checkpointMigrationCapability, localFilesProtocol, saveAndExitCapability)
 	run := startedProduction(t, q, m, spec("experiment"))
 	ctx := t.Context()
-	legacy, local := t.TempDir(), t.TempDir()
-	if err := os.WriteFile(filepath.Join(legacy, "save.json"), []byte(`{"myce_checkpoint":{"generation":1},"value":1}`), 0600); err != nil {
+	workerJob := *run
+	workerJob.Checkpoint = t.TempDir()
+	workerJob.LegacyCheckpointLayout, workerJob.CheckpointMigration = implicitCheckpointLayout, true
+	legacy, local := checkpointAppDirectory(workerJob), attemptCheckpoint(workerJob)
+	if err := os.MkdirAll(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "save.json"), []byte(`{"myce_checkpoint":{"generation":3},"value":1}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	stage, save, err := captureLegacyCheckpoint(ctx, legacy, local, implicitCheckpointLayout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := jobfiles.InstallLegacy(ctx, local, stage, implicitCheckpointLayout, jobFileGeneration(save), 1); err != nil {
+	if err := jobfiles.InstallLegacy(ctx, local, stage, implicitCheckpointLayout, jobFileGeneration(save), 3); err != nil {
 		t.Fatal(err)
 	}
 	generation, err := readFileGeneration(local)
@@ -45,6 +51,28 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	w := localWorker(t, q, workerJob) // The queue has a NAS root, but this worker has no mount.
+	_, err = w.publishCompatibleCheckpoint(ctx, workerJob)
+	if !errors.Is(err, errDeliveryDestination) {
+		t.Fatalf("publication without worker NAS mount: %v", err)
+	}
+	report := AttemptReport{Execution: Execution{ID: run.ID, Attempt: run.Attempt}, Session: run.Session,
+		Started: true, checkpointConversionFailure: checkpointConversionFailure(err)}
+	if _, err := w.checkin(ctx, Checkin{Machine: w.Machine, Attempts: []AttemptReport{report}}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := w.Client.GetJobForStatus(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure, verified := status.CheckpointConversionFailure, status.LastVerifiedCheckpoint
+	if failure == nil || failure.Phase != "publish" || failure.Reason != "storage_unreachable" ||
+		failure.AttemptedGeneration == nil || *failure.AttemptedGeneration != 3 {
+		t.Errorf("deferred migration failure = %+v", failure)
+	}
+	if verified == nil || verified.Generation != 3 || verified.At != nil {
+		t.Errorf("last verified NAS generation = %+v", verified)
 	}
 	request := checkpointDirectRequest{checkpointPublication: checkpointPublication{
 		Result: result(run, false), Checkpoint: generation, Migration: true,
@@ -92,9 +120,13 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	machineCheck(t, q, m)
 	pending := job(t, q, run.ID)
 	if pending.State != "stopping" || !pending.ReleaseConfirmed || pending.Attempt != run.Attempt ||
-		pending.CheckpointMigration || !pending.Spec.localFiles() || pending.ResumeFiles == nil || pending.ResumeFiles.Generation != 1 {
+		pending.CheckpointMigration || !pending.Spec.localFiles() || pending.ResumeFiles == nil || pending.ResumeFiles.Generation != 3 {
 		t.Fatalf("migration changed stopped-attempt custody: state=%s released=%t attempt=%d migrating=%t resume=%v",
 			pending.State, pending.ReleaseConfirmed, pending.Attempt, pending.CheckpointMigration, pending.ResumeFiles)
+	}
+	verified = pending.LastVerifiedCheckpoint
+	if pending.CheckpointConversionFailure != nil || verified == nil || verified.Generation != 3 || verified.At == nil || !verified.At.Equal(clock.Now()) {
+		t.Fatalf("after acceptance: failure = %+v, last verified = %+v", pending.CheckpointConversionFailure, verified)
 	}
 }
 
