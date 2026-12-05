@@ -199,7 +199,7 @@ func (q *Queue) ChangeComponentExclusion(r ComponentExclusionRequest) (Component
 			// selector must never resume that independently maintained host.
 			if !p.Active && policy.Mode == "drained" && policy.DrainOwner == owner {
 				q.s.ComponentExclusions[p.Selector] = p
-				if err := q.changeHostMaintenance(p.Host, HostMaintenanceRequest{Action: "resume", IfMode: policy.Mode, IfUpdatedAt: &policy.UpdatedAt, IfDrainOwner: owner}); err != nil {
+				if err := q.releaseHostDrain(p.Host, owner, policy.UpdatedAt); err != nil {
 					return err
 				}
 			}

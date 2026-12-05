@@ -371,7 +371,7 @@ func collectionAllocatedBytes(ctx context.Context, paths ...string) (int64, erro
 // helper holds the update lock while it runs, so holding the lock proves none
 // is writing.
 func collectFailedFleetStaging(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error)) (result error) {
-	unlock, err := commandLock(c.State, "fleet-update.lock", false)
+	unlock, err := commandLock(c.State, fleetUpdateLockFile, false)
 	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 		return nil
 	}

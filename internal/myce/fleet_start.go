@@ -79,7 +79,7 @@ func (q *Queue) fleetVerifyStart(h *fleetUpgradeHost) bool {
 	}
 	if h.StartProbe == "" {
 		if h.Owned && h.Policy.Mode == "drained" {
-			if err := q.changeHostMaintenance(h.Host, HostMaintenanceRequest{Action: "resume", IfMode: "drained", IfUpdatedAt: &h.Policy.UpdatedAt, IfDrainOwner: h.Policy.DrainOwner}); err != nil {
+			if err := q.releaseHostDrain(h.Host, h.Policy.DrainOwner, h.Policy.UpdatedAt); err != nil {
 				q.fleetStop(h, "resume_conflict")
 				return false
 			}
