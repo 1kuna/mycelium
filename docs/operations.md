@@ -653,6 +653,11 @@ The single SQLite queue stays authoritative until stage 3 of the
 - **Shared host under owner pressure:** expected; see
   [shared interactive hosts](#shared-interactive-hosts).
 - **File store full:** see [file store](#file-store).
+- If `myce host status HOST` reports a stale `kvm`, `render` or `video` group,
+  wait until the host is idle, then restart the user service manager itself or
+  reboot the host. The worker inherits its groups from the user service manager.
+  Check host status again after the worker reconnects to confirm the finding
+  cleared.
 - **Profile a slow queue:** start it with `--debug-listen 127.0.0.1:7332`
   (loopback only, off by default, unauthenticated) and fetch
   `/debug/pprof/profile` or `/debug/pprof/heap` through an SSH tunnel. The
