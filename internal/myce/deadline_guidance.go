@@ -3,7 +3,6 @@ package myce
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -76,19 +75,4 @@ func (q *Queue) deadlineGuidance(j *Job) *DeadlineGuidance {
 	slices.Sort(d.Blockers)
 	d.Blockers = slices.Compact(d.Blockers)
 	return d
-}
-
-// DeadlineGuidanceText preserves submit's job-ID stdout and wait's final-state
-// output while sharing the API's current-policy advice with CLI observers.
-func DeadlineGuidanceText(j *Job) string {
-	d := j.DeadlineGuidance
-	if d == nil || terminal(j.State) || jobClass(j.Spec) != "deadline" {
-		return ""
-	}
-	p := j.PriorityPolicy
-	blockers := ""
-	if len(d.Blockers) > 0 {
-		blockers = "Blockers: " + strings.Join(d.Blockers, "; ") + ". "
-	}
-	return fmt.Sprintf("priority advisory: tier %s selector %s revision %d; deadline class matches tier %s selector %s revision %d (%s tier precedence). %sETA %s. %s %s Example: %s", p.Tier, p.Selector, p.Revision, d.DeadlinePolicy.Tier, d.DeadlinePolicy.Selector, d.DeadlinePolicy.Revision, d.PrecedenceChange, blockers, d.ETA, d.Message, d.NextAction, strings.ReplaceAll(d.Example, "\n", "; "))
 }
