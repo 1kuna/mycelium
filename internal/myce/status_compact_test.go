@@ -13,7 +13,7 @@ import (
 )
 
 // Synthetic retained queue: eight current jobs, sixteen workers and independent
-// per-execution storage, work, alert and efficiency evidence. No fleet data.
+// per-execution storage, work and alert evidence. No fleet data.
 func retainedStatusFixture(tb testing.TB, retained int) *Queue {
 	tb.Helper()
 	c := &fakeClock{now: time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)}
@@ -24,7 +24,6 @@ func retainedStatusFixture(tb testing.TB, retained int) *Queue {
 	tb.Cleanup(func() { q.Close() })
 	q.s.WorkObservations = map[string]WorkObservation{}
 	q.s.StorageObservations = map[string]StorageObservation{}
-	q.efficiencyView = &EfficiencyReport{At: c.Now(), Restrictions: []ProjectRestrictions{{Project: "example", UnjustifiedHostPins: 3}}}
 	for i := 0; i < 16; i++ {
 		id := fmt.Sprintf("worker-%02d", i)
 		q.s.Machines[id] = &Machine{ID: id, HostID: id, GPU: "fake", LastSeen: c.Now(), TotalMemoryGB: 24, FreeMemoryGB: 16, HostAvailableMemoryGB: 32, FreeHostMemoryGB: 24}
@@ -95,7 +94,7 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	if err = json.Unmarshal([]byte(largeJSON), &s); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Jobs) != 8 || len(s.Machines) != 16 || s.Summary.RetainedJobs != 8008 || s.Efficiency != nil || len(s.WorkCurves) != 0 || len(s.StorageObservations) != 0 || len(s.HealthAlerts) != 0 || s.FileStore != nil {
+	if len(s.Jobs) != 8 || len(s.Machines) != 16 || s.Summary.RetainedJobs != 8008 || len(s.WorkCurves) != 0 || len(s.StorageObservations) != 0 || len(s.HealthAlerts) != 0 || s.FileStore != nil {
 		t.Fatal("default retained diagnostics or hid current work")
 	}
 	if len(large.s.WorkObservations) != 8000 || len(large.s.Health.Events) != 8000 {

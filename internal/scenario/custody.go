@@ -344,9 +344,9 @@ func (suite suite) custody(t *testing.T) {
 		j := f.submit(s)
 		f.noOffers(f.cards(), "a 20 GiB learned peak on an 8 GiB card")
 		got := f.expect(j.ID, "queued", "")
-		// The need and the card's reach, not the wording between them.
-		if got.DiagnosticCode != "memory_capacity" || got.Hold == nil || got.Hold.Kind != "needs_you" ||
-			!strings.HasPrefix(got.Reason, "needs you: card needs 20.000 GiB;") || !strings.HasSuffix(got.Reason, "reach 8.000 GiB") {
+		// The submitter acts, told the need and the card's reach.
+		if got.DiagnosticCode != "card_capacity" || got.Hold == nil || got.Hold.Owner != "consumer" ||
+			!strings.Contains(got.Reason, "needs 20 GiB") || !strings.Contains(got.Reason, "holds 8") {
 			t.Fatalf("learned peak above the card: %s %q %+v", got.DiagnosticCode, got.Reason, got.Hold)
 		}
 	})

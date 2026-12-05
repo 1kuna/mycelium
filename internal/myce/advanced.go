@@ -227,16 +227,3 @@ func restoreCPUFallback(j *Job) {
 		j.CPUFallbackFrom = nil
 	}
 }
-
-// A CPU target takes opted-in GPU work only while no GPU target fits it now.
-func (q *Queue) gpuTargetFits(j *Job, scans ...*placementScan) bool {
-	for _, m := range q.planningMachines(scans...) {
-		if m.GPU == "cpu" || m.Gone || m.Leaving || !q.jobAllowsMachine(j, m.ID) {
-			continue
-		}
-		if q.fitsResources(j, m, m.FreeMemoryGB) {
-			return true
-		}
-	}
-	return false
-}

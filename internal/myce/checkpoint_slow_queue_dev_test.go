@@ -112,7 +112,8 @@ while not (root / "more").exists():
 for n in range(2, 6):
     save(n)
 kept = sorted(int(p.name.removeprefix("generation-")) for p in checkpoint.directory.glob("generation-*"))
-(root / "kept").write_text(json.dumps(kept))
+(root / "kept.tmp").write_text(json.dumps(kept))
+(root / "kept.tmp").replace(root / "kept")
 while accepted() < 5:
     time.sleep(.01)
 `, root}

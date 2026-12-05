@@ -3,6 +3,8 @@ package myce
 import (
 	"fmt"
 	"testing"
+
+	"mycelium/internal/placement"
 )
 
 func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
@@ -53,8 +55,8 @@ func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
 			}
 			discrete := sharedDiscreteMachine("xpu")
 			xpu := discrete.Devices[0].machine(discrete)
-			if got := q.resolvePooledSize(queued, &xpu).pools.RAM.PriorPeakGB; got != 0 {
-				t.Fatalf("unified CUDA peak leaked to a different platform: %g", got)
+			if start, _ := q.qualificationPlacement(queued, &xpu); start.PriorPeak != 0 {
+				t.Fatalf("unified CUDA peak leaked to a different platform: %g", start.PriorPeak)
 			}
 			peer := m
 			peer.ID, peer.HostID, peer.Session = "peer", "peer-host", "peer-session"
@@ -66,6 +68,38 @@ func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
 			other := r5Start(t, q, r5Check(t, q, m, pool), unrelated.ID)
 			if ram := other.Memory.RAM; ram.ChargeGB != 7.71 || ram.PriorPeakGB != 0 {
 				t.Fatalf("one job's partial sample changed another job's estimate: %+v", ram)
+			}
+		})
+	}
+}
+
+func TestPlacementXPUCardEvidenceRequiresCoveredInput(t *testing.T) {
+	q, _ := fixture(t)
+	m := machine("xpu", "xpu")
+	j := &Job{Spec: Spec{
+		Kind: "audio", Workload: &Workload{InputShape: "recording", Units: 2},
+		Files: FileManifest{"recording.wav": {SHA256: "first"}},
+	}}
+	key := pooledEvidenceKey(j, &m)
+	evidence := newMemoryEvidence()
+	evidence.observeExpected(key, 3)
+	key.Pool = "card"
+	evidence.observeExpectedInput(key, 5, xpuCardInput(j), 0)
+	for _, tc := range []struct {
+		name, digest string
+		card         float64
+	}{{"same input", "first", 5}, {"uncovered input", "second", 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			j.Spec.Files["recording.wav"] = FileRef{SHA256: tc.digest}
+			history, family, _ := q.learnedRuns(j, []*Machine{&m}, evidence)
+			var card float64
+			for _, runs := range [][]placement.Run{history, family} {
+				for _, r := range runs {
+					card = max(card, r.Card, r.CardFloor)
+				}
+			}
+			if card != tc.card {
+				t.Fatalf("comparable card evidence = %g GiB, want %g", card, tc.card)
 			}
 		})
 	}

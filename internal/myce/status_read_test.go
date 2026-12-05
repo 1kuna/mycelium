@@ -39,9 +39,6 @@ func TestStatusReadPlanningEquivalence(t *testing.T) {
 			before.observationLive = nil
 			want := before.projectSnapshot(true)
 			after.memoryPlanning = newMemoryPlanningCache()
-			after.observationScan = after.placementScan()
-			after.observationScan.observationOwner = after
-			after.observationScan.memory = after.memoryPlanning
 			got := after.projectSnapshot(true)
 			if !reflect.DeepEqual(want, got) {
 				for i := range want.Jobs {

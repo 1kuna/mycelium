@@ -253,13 +253,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	})
 	// Administrative inspection must remain fresh for migration custody and
 	// measurement safety. It never consumes the observational status cache.
-	mux.HandleFunc("GET /api/efficiency", func(w http.ResponseWriter, r *http.Request) {
-		a.Queue.mu.RLock()
-		report := a.Queue.efficiencyView
-		a.Queue.mu.RUnlock()
-		out, err := a.Queue.efficiencyStatus(r.Context(), report, a.Queue.clock.Now())
-		respondOperation(w, out, err, "efficiency_unavailable")
-	})
 	mux.HandleFunc("GET /api/inspection", func(w http.ResponseWriter, r *http.Request) {
 		s, err := a.Queue.publicSnapshot(r.Context())
 		respondOperation(w, s, err, "status_unavailable")

@@ -262,6 +262,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 			q.nasAvailable = r.available
 		}
 		q.maintenance = &queueMaintenance{}
+		q.placementRev++
 		done := q.memoizeExtensionQualifications(nil)
 		if !r.observationOnly {
 			q.accountUsage(q.clock.Now())

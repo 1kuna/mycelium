@@ -157,17 +157,6 @@ func callerDeviceAllowed(j *Job, m *Machine) bool {
 	return !hardDevicePin(j.Spec) || deviceAllowed(j, m)
 }
 
-// Use the frozen queue job when a candidate already carries variant-specific
-// needs. CPU/GPU, release custody and last-resort policy are decided separately.
-func (q *Queue) comparePlacementPreferences(j *Job, a, b *Machine) int {
-	if original := q.s.Jobs[j.ID]; original != nil {
-		j = original
-	}
-	x, _ := placementPreferences(j, a)
-	y, _ := placementPreferences(j, b)
-	return x - y
-}
-
 func placementPreferences(j *Job, m *Machine) (misses int, relaxed []string) {
 	s := j.Spec
 	if !s.matchesHostPin(m.ID) && !s.hardHostPin() {
