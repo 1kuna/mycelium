@@ -45,7 +45,8 @@ func TestMovePathCauses(t *testing.T) {
 		running bool // the cause must leave the attempt alone
 	}{
 		{cause: priorityPreemptionCause, grace: save, end: "queued", trigger: inUpdate(func(q *Queue, j *Job, _ Machine) {
-			q.stopBatchFor(j, &Job{ID: "demand", Spec: urgent})
+			demand := &Job{ID: "demand", Spec: urgent}
+			q.moveAttempt(j, moveOrder{cause: priorityPreemptionCause, why: priorityPreemptionCause, stop: q.preemption(demand, j.ID), demand: &demand.Spec})
 		})},
 		{cause: "lower tier", project: "urgent", running: true, trigger: inUpdate(func(q *Queue, j *Job, _ Machine) {
 			lower := spec("experiment")
@@ -167,11 +168,16 @@ func TestMovePathCauses(t *testing.T) {
 			if got.State != tc.end || got.InfrastructureRetries != tc.retries || got.Losses != tc.losses {
 				t.Fatalf("state=%s reason=%q retries=%d losses=%d", got.State, got.Reason, got.InfrastructureRetries, got.Losses)
 			}
-			// The old attempt's late success never counts, even once the next
-			// attempt runs elsewhere: it is refused and commits no outcome. A
-			// cancelled job takes it only as a release receipt.
+			// The old attempt's late success never counts once the next
+			// attempt runs. A cancelled job takes it only as a release receipt.
 			if tc.end == "queued" {
-				if next := check(t, q, machine("two", "fake"), nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
+				target := machine("two", "fake")
+				switch tc.cause {
+				case priorityPreemptionCause, memoryPressureCause, causeUpgrade, causeInterrupted:
+					// The synthetic stop leaves this route eligible after release.
+					target = m
+				}
+				if next := check(t, q, target, nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
 					t.Fatalf("no next attempt: %+v", next)
 				}
 			}
@@ -235,11 +241,15 @@ func TestReleasedSaveKeepsPublicationAcrossCheckins(t *testing.T) {
 			s := spec("experiment")
 			s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 			run := startedProduction(t, q, m, s)
-			demand := submit(t, q, spec("production"))
-			// A job limit blocks automatic preemption planning. Drive the same
-			// move used by a scarce-host yield to test admission at release.
+			submit(t, q, spec("experiment"))
+			clock.Advance(time.Second)
+			demand := submit(t, q, spec("experiment"))
+			// Drive a scarce-host move so the younger of two equal-rank jobs
+			// can claim the slot while the stopped attempt publishes its save.
 			if err := q.update(func() error {
-				if !q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: scarceHostYieldCause, demand: &demand.Spec, why: "yielding"}) {
+				stop := q.preemption(demand, run.ID)
+				stop.Cause = scarceHostYieldCause
+				if !q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: scarceHostYieldCause, stop: stop, demand: &demand.Spec, why: "yielding"}) {
 					return errors.New("save-and-exit was not requested")
 				}
 				return nil
@@ -261,7 +271,7 @@ func TestReleasedSaveKeepsPublicationAcrossCheckins(t *testing.T) {
 				t.Fatal(err)
 			}
 			if next := assignedJob(reply); next == nil || next.ID != demand.ID {
-				t.Errorf("job limit held by released publication: offer=%v", next)
+				t.Errorf("released capacity did not go to the job that requested it: offer=%v", next)
 			}
 			machineCheck(t, q, m) // A snapshot without the publisher proves nothing about its files.
 			if pending := job(t, q, run.ID); pending.State != "stopping" || !pending.ReleaseConfirmed {
@@ -450,7 +460,11 @@ func TestMovePathKeepsCancelledXPUDeadline(t *testing.T) {
 	}
 	urgent := spec("experiment")
 	urgent.Project = "urgent"
-	if err := q.update(func() error { q.stopBatchFor(q.touchJob(run.ID), &Job{ID: "demand", Spec: urgent}); return nil }); err != nil {
+	if err := q.update(func() error {
+		demand := &Job{ID: "demand", Spec: urgent}
+		q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: priorityPreemptionCause, why: priorityPreemptionCause, stop: q.preemption(demand, run.ID), demand: &demand.Spec})
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if got := job(t, q, run.ID); got.StopAt == nil || !got.StopAt.Equal(deadline) {

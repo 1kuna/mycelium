@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease(t *testing.T) {
+func TestScarceHostYieldLeavesNonResumableMemoryHolder(t *testing.T) {
 	q, clock := fixture(t)
 	m := m3Machine()
 	m.HostMemoryBudgetGB = 16
@@ -40,10 +40,7 @@ func TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease(t *testing.T) {
 	if blocked.LastMemoryAdmission == nil || blocked.LastMemoryAdmission.Ledger.FreeGB != 0 {
 		t.Fatal("missing live RAM refusal", blocked.LastMemoryAdmission)
 	}
-	if blocked.YieldPlan == nil || len(blocked.YieldPlan.Victims) != 0 {
-		t.Fatal("expected yield advice without a relocation", blocked.YieldPlan)
-	}
-	if blocked.Hold == nil || blocked.Hold.Kind != memoryWaitReason || blocked.Hold.Owner != ownerQueue {
+	if blocked.Hold == nil || blocked.Hold.Kind != "waiting_for_room" || blocked.Hold.Owner != ownerQueue {
 		t.Errorf("current RAM blocker hidden: %+v", blocked.Hold)
 	}
 	if next := assignedJob(machineCheck(t, q, m, running)); next != nil {

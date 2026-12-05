@@ -2,10 +2,9 @@ package myce
 
 import (
 	"encoding/json"
-	"strings"
 	"time"
 
-	"mycelium/internal/planner"
+	"mycelium/internal/placement"
 )
 
 const (
@@ -72,7 +71,7 @@ type idleSlotDemand struct {
 	unknown bool
 }
 
-func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh bool, until time.Time, scan *placementScan) (e idleObservation) {
+func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh bool, until time.Time, waits map[string]placement.Reason) (e idleObservation) {
 	now := q.clock.Now()
 	e = idleObservation{slotEvidence: slotEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
 	switch {
@@ -123,7 +122,12 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh b
 				continue
 			}
 			waiting = true
-			refusal, decisionUntil := q.observeSlotRefusal(j, route.target, scan)
+			reason := waits[j.ID]
+			if reason.Machine != m.ID || reason.Code == "" {
+				continue
+			}
+			refusal := SlotRefusal{Predicate: AdmissionPredicate(reason.Code), Source: "placement"}
+			decisionUntil := reason.Until
 			cause := refusalCause(refusal.Predicate)
 			// Prefer the first typed refusal in stable job order. A missing reason
 			// on one job cannot hide a known refusal on another job on this slot.
@@ -202,38 +206,4 @@ func refusalCause(p AdmissionPredicate) string {
 		// Preserve a new predicate verbatim until it can be assigned a family.
 		return string(p)
 	}
-}
-
-func (q *Queue) observeSlotRefusal(j *Job, m *Machine, scan *placementScan) (SlotRefusal, time.Time) {
-	wait, ok := j.LaunchCapacityWait[targetKey(m)]
-	if ok && wait.Session == m.Session && wait.Attempt == j.Attempt && wait.Admission != nil &&
-		q.launchCapacityBlocked(j, m) {
-		return SlotRefusal{Predicate: AdmissionPredicate(wait.Admission.Subcheck), Source: "worker_report"}, time.Time{}
-	}
-	reason := q.plannerTargetWait(j, m, scan)
-	if reason.Code == hostAvoidanceHold {
-		return SlotRefusal{Predicate: predicateHostCooldown, HoldKind: hostAvoidanceHold, Source: "target_resources"}, reason.Until
-	}
-	if p := slotPredicate(reason); p != "" {
-		return SlotRefusal{Predicate: p, Source: "target_resources"}, time.Time{}
-	}
-	return SlotRefusal{}, time.Time{}
-}
-
-func slotPredicate(wait planner.Reason) AdmissionPredicate {
-	switch {
-	case wait.Code != "":
-		return AdmissionPredicate(wait.Code)
-	case wait.Kind == planner.WaitingForMemory && strings.HasPrefix(wait.Pool, "card/"):
-		return predicateSlotDeviceMemory
-	case wait.Kind == planner.WaitingForMemory:
-		return predicateSlotHostMemory
-	case wait.Kind == planner.Preparing:
-		return predicateSlotPreparation
-	case wait.Pool == "cores":
-		return predicateSlotCPU
-	case wait.Pool == "disk":
-		return predicateDiskHeadroom
-	}
-	return ""
 }
