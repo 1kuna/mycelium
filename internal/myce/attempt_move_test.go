@@ -226,6 +226,51 @@ func startedProduction(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 	return run
 }
 
+func TestReleasedSaveKeepsPublicationAcrossCheckins(t *testing.T) {
+	for _, m := range []Machine{machine("single-device", "fake"), m3Machine()} {
+		t.Run(m.ID, func(t *testing.T) {
+			q, clock := fixture(t)
+			m.MaxJobs = 1
+			m.Capabilities = append(m.Capabilities, localFilesProtocol, saveAndExitCapability)
+			s := spec("experiment")
+			s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+			run := startedProduction(t, q, m, s)
+			demand := submit(t, q, spec("production"))
+			// A job limit blocks automatic preemption planning. Drive the same
+			// move used by a scarce-host yield to test admission at release.
+			if err := q.update(func() error {
+				if !q.moveAttempt(q.touchJob(run.ID), moveOrder{cause: scarceHostYieldCause, demand: &demand.Spec, why: "yielding"}) {
+					return errors.New("save-and-exit was not requested")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if next := assignedJob(machineCheck(t, q, m, run)); next != nil {
+				t.Fatalf("admitted %s before release", next.ID)
+			}
+			release := result(run, false)
+			release.ReleaseOnly, release.Interrupted = true, true
+			if err := q.Complete(release); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(time.Second)
+			reply, err := q.Checkin(Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol,
+				Attempts: []AttemptReport{{Execution: runExecution(run), Session: run.Session}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next := assignedJob(reply); next == nil || next.ID != demand.ID {
+				t.Errorf("job limit held by released publication: offer=%v", next)
+			}
+			machineCheck(t, q, m) // A snapshot without the publisher proves nothing about its files.
+			if pending := job(t, q, run.ID); pending.State != "stopping" || !pending.ReleaseConfirmed {
+				t.Fatalf("omission changed file custody: state=%s released=%t", pending.State, pending.ReleaseConfirmed)
+			}
+		})
+	}
+}
+
 func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
 	for _, mode := range []string{"plain", "stored", "leave-during-verification", "release-before-publication", "local-files-exit-before-signal"} {
 		t.Run(mode, func(t *testing.T) {

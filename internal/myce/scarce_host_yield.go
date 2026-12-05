@@ -186,7 +186,7 @@ func (q *Queue) yieldDemandNeedsHost(y *ScarceHostYield) bool {
 		return false
 	}
 	if d.State == "running" || d.State == "stopping" {
-		return q.executionHost(d.Machine) == q.executionHost(y.Machine)
+		return !d.ReleaseConfirmed && q.executionHost(d.Machine) == q.executionHost(y.Machine)
 	}
 	host, _ := q.scarceDemandHost(d)
 	return host != "" && host == q.executionHost(y.Machine)
