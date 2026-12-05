@@ -3,6 +3,7 @@ package myce_test
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -125,6 +126,8 @@ func (tr *item4Trace) append(clock *scenario.Clock, path string, data any) {
 	line := strings.ReplaceAll(string(dataJSON), tr.root, "<fixture>")
 	for _, id := range slices.Sorted(maps.Keys(tr.labels)) {
 		line = strings.ReplaceAll(line, id, tr.labels[id])
+		// One fan-out fixture publishes the job ID as its output bytes.
+		line = strings.ReplaceAll(line, fmt.Sprintf("%x", sha256.Sum256([]byte(id))), "<hash:"+tr.labels[id]+">")
 	}
 	tr.log.WriteString(line + "\n")
 }
@@ -178,13 +181,10 @@ func (tr *item4Trace) serve(t *testing.T, clock *scenario.Clock, handler http.Ha
 		if err := json.Unmarshal(body, &spec); err != nil {
 			t.Error(err)
 		}
-		bind := func(j map[string]any, key string) {
-			if id, ok := j["id"].(string); ok && tr.labels[id] == "" {
-				tr.labels[id] = fmt.Sprintf("<job:%s:%d>", key, len(tr.labels)+1)
-			}
-		}
 		if j, ok := data.(map[string]any); ok {
-			bind(j, spec.SubmissionKey)
+			if id, ok := j["id"].(string); ok && tr.labels[id] == "" {
+				tr.labels[id] = fmt.Sprintf("<job:%s:%d>", spec.SubmissionKey, len(tr.labels)+1)
+			}
 		}
 	}
 	if path == "/api/workers/checkin" {

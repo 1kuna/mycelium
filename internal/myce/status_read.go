@@ -29,8 +29,8 @@ type jobSnapshotCache struct {
 	refresh       sync.Mutex        // Never acquired by a queue writer or a cache hit.
 	data          string            // Immutable public JSON for response allocation accounting.
 	reply         *jobSnapshotReply // JSON-normalized immutable reply and sparse copy plan.
-	plan          placementStamp
-	captured      time.Time // When the committed inputs behind data were published.
+	plan          *placementStamp   // Nil for replies with no planned reason.
+	captured      time.Time         // When the committed inputs behind data were published.
 	expires       time.Time
 	dependsOnJobs bool // jobSnapshotsMu; queued guidance and descendant custody use other jobs.
 }
@@ -733,7 +733,7 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 	pinned := pinRead(ctx, q.readIndex(ctx))
 	plan := q.readPlan(pinned).stamp()
 	entry.mu.Lock()
-	data, cached, captured, hit := entry.data, entry.reply, entry.captured, entry.reply != nil && entry.plan == plan && q.clock.Now().Before(entry.expires)
+	data, cached, captured, hit := entry.data, entry.reply, entry.captured, entry.validAt(plan, q.clock.Now())
 	entry.mu.Unlock()
 	if !hit {
 		// Published job captures own no live queue work. Physical allocation
@@ -748,7 +748,7 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 			return nil, time.Time{}, false, lockErr
 		}
 		entry.mu.Lock()
-		data, cached, captured, hit = entry.data, entry.reply, entry.captured, entry.reply != nil && entry.plan == plan && q.clock.Now().Before(entry.expires)
+		data, cached, captured, hit = entry.data, entry.reply, entry.captured, entry.validAt(plan, q.clock.Now())
 		entry.mu.Unlock()
 		if !hit {
 			now := q.clock.Now()
@@ -774,7 +774,10 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 					q.trimJobSnapshots()
 					entry.dependsOnJobs = out.State == "queued" || out.FanOut != nil || out.CancelledAt != nil
 					entry.mu.Lock()
-					entry.plan = plan
+					entry.plan = nil
+					if out.State == "queued" {
+						entry.plan = &plan
+					}
 					entry.data, entry.reply, entry.captured, entry.expires = data, cached, captured, q.clock.Now().Add(q.observationCacheBudget.lease(q.clock.Now().Sub(now), entry.hitCost))
 					entry.mu.Unlock()
 				}
@@ -815,6 +818,12 @@ func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job
 		entry.mu.Unlock()
 	}
 	return out, captured, hit, err
+}
+
+// The entry mutex is held. Settled and running rows only use the plan's age,
+// which is added at response time.
+func (c *jobSnapshotCache) validAt(plan placementStamp, now time.Time) bool {
+	return c.reply != nil && (c.plan == nil || *c.plan == plan) && now.Before(c.expires)
 }
 
 // jobSnapshotCapture also reports when its committed inputs were published.
