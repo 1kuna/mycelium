@@ -161,7 +161,7 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 	var placementCPUFits bool
 	reject := func(fence string) {
 		rejectionFence = fence
-		if fence == "host_launch" || fence == "preparation_stopping" {
+		if fence == "host_launch" {
 			q.recordStartRefusal(batch, fence)
 		}
 		if l.Kind == "batch" {
@@ -219,10 +219,6 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 		}
 		if q.s.HostMaintenance[hostID(q.s.Machines[l.Machine])].SharedHost != nil && l.Kind != "batch" && l.Kind != "environment" {
 			reject("shared_host_preparation")
-			return nil
-		}
-		if (l.Kind == "batch" || l.Kind == "engine") && q.preparationStopping(q.s.Machines[l.Machine]) {
-			reject("preparation_stopping")
 			return nil
 		}
 		if l.Kind == "batch" {

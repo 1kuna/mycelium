@@ -380,8 +380,8 @@ func (q *Queue) startPlacementPolicyRejection(j *Job) string {
 	if m == nil {
 		return "machine_unavailable"
 	}
-	if q.preparationStopping(m) {
-		return "preparation_stopping"
+	if q.preparationBlocksPayload(m, !j.Spec.Needs.cpuOnly()) {
+		return "preparation_custody"
 	}
 	switch {
 	case j.StartedAt == nil && j.ScarceHostYield != nil && !q.yieldPlacementAllows(j, m):
