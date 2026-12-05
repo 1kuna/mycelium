@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the listener with a stub, and with myce dev when --dev CLI is given."""
 
+import json
 import os
 from pathlib import Path
 import platform
@@ -98,7 +99,14 @@ set -eu
 test -z "${MYCE_TOKEN+x}"
 test -z "${GITHUB_STEP_SUMMARY+x}"
 case $* in
-  "cancel --wait --project sample --key main-ci:"*) echo "$*" >> "$TMPDIR/cancel"; exit ;;
+  "cancel --wait --project sample --key main-ci:"*)
+    echo "$*" >> "$TMPDIR/cancel"
+    printf 'cancel stdout\n'
+    case $6 in
+      *:refused:*) echo 'authority refused' >&2; exit 78 ;;
+      *:unconfirmed:*) echo 'release not confirmed' >&2; exit 75 ;;
+      *) echo 'cancel acknowledged' >&2; exit 0 ;;
+    esac ;;
 esac
 test "$1" = run && test "$2" = --entry && test "$4" = --key && test "$6" = --out
 entry=$3 key=$5
@@ -165,6 +173,51 @@ esac
         self.assertEqual(result.returncode, 0, result)
         self.assertEqual((self.scratch / "cancel").read_text().strip(),
                          f"cancel --wait --project sample --key main-ci:{self.sha}:interrupted:50:1")
+
+    def test_cancel_receipts(self):
+        self.install_stub()
+        for entry, code, diagnostic in (
+            ("source", 0, "cancel acknowledged"),
+            ("refused", 78, "authority refused"),
+            ("unconfirmed", 75, "release not confirmed"),
+        ):
+            with self.subTest(entry=entry):
+                result = self.call([str(SCRIPT), "cancel", self.sha, "sample", "50:1", entry])
+                self.assertEqual(result.returncode, int(code != 0), result)
+                state = "unconfirmed" if code else "confirmed"
+                self.assertEqual(result.stdout, f"{entry}: cleanup {state}\n")
+                label = "Private cancellation receipts in runner temp: "
+                self.assertTrue(result.stderr.startswith(label), result)
+                directory = self.scratch / result.stderr.removeprefix(label).strip()
+                self.assertEqual(directory.parent, self.scratch)
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                path = directory / f"{entry}.json"
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                record = json.loads(path.read_text())
+                self.assertEqual(record["argv"], ["myce", "cancel", "--wait", "--project", "sample",
+                                                  "--key", f"main-ci:{self.sha}:{entry}:50:1"])
+                self.assertEqual(record["exit_status"], code)
+                self.assertEqual(record["stdout"], "cancel stdout\n")
+                self.assertEqual(record["stderr"], f"{diagnostic}\n")
+                self.assertGreater(record["elapsed_seconds"], 0)
+                self.assertNotIn("ambient-fixture-token", path.read_text())
+
+    def test_cancel_receipt_strips_client_environment_values(self):
+        token = "dev-fixture-token"
+        self.env.update(MYCE_TOKEN=token, MYCE_QUEUE="http://127.0.0.1:12345",
+                        MYCE_DEV_SESSION_ROOT=str(self.root / "dev-session"))
+        stub = self.bin / "myce"
+        stub.write_text('#!/bin/sh\nprintf "endpoint %s token %s\\n" "$MYCE_QUEUE" "$MYCE_TOKEN"\n'
+                        'printf "session %s\\n" "$MYCE_DEV_SESSION_ROOT" >&2\nexit 78\n')
+        stub.chmod(0o700)
+        result = self.call([str(SCRIPT), "--dev", "cancel", self.sha, token, "50:1", "source"])
+        self.assertEqual(result.returncode, 1, result)
+        path, = self.scratch.glob("myce-ci-cancel-*/source.json")
+        record = json.loads(path.read_text())
+        self.assertEqual(record["argv"][4], "[redacted]")
+        self.assertEqual(record["stdout"], "endpoint [redacted] token [redacted]\n")
+        self.assertEqual(record["stderr"], "session [redacted]\n")
+        self.assertNotIn(token, result.stdout + result.stderr)
 
     def test_real_dev(self):
         if DEV is None:

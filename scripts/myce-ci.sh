@@ -27,8 +27,6 @@ if [[ ${1:-} == --dev ]]; then
     die '--dev requires a local myce dev command session'
   client+=(MYCE_DEV_SESSION_ROOT="$MYCE_DEV_SESSION_ROOT" MYCE_QUEUE="$MYCE_QUEUE" MYCE_TOKEN="${MYCE_TOKEN:?}")
 fi
-client+=(myce)
-
 operation=${1:-}
 case $operation in
   run)
@@ -55,18 +53,52 @@ for entry in "$@"; do
   [[ ${#key} -le 128 ]] || die 'The CI submission key exceeds 128 characters. Shorten the entry name.'
 done
 if [[ $operation == cancel ]]; then
-  failed=0
-  for entry in "$@"; do
-    if "${client[@]}" cancel --wait --project "$project" --key "$(job_key "$entry")" >/dev/null 2>&1; then
-      printf '%s: cleanup confirmed\n' "$entry"
-    else
-      printf '%s: cleanup unconfirmed\n' "$entry"
-      failed=1
-    fi
-  done
-  exit "$failed"
+  exec "${client[@]}" python3 - "$sha" "$project" "$attempt" "$@" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+# This runs inside the listener's allowlisted environment. Strip its values
+# before writing diagnostics, including local dev authority if present.
+values = sorted({value for value in os.environ.values() if value}, key=len, reverse=True)
+private_values = re.compile('|'.join(map(re.escape, values)))
+
+sha, project, attempt, *entries = sys.argv[1:]
+receipts = Path(tempfile.mkdtemp(prefix='myce-ci-cancel-', dir=os.environ['TMPDIR']))
+print(f'Private cancellation receipts in runner temp: {receipts.name}', file=sys.stderr, flush=True)
+failed = False
+for entry in entries:
+    argv = ['myce', 'cancel', '--wait', '--project', project, '--key', f'main-ci:{sha}:{entry}:{attempt}']
+    started = time.monotonic()
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8', errors='replace')
+        status = result.returncode if result.returncode >= 0 else 128 - result.returncode
+        stdout, stderr = result.stdout, result.stderr
+    except OSError as error:
+        status = 127 if isinstance(error, FileNotFoundError) else 126
+        stdout, stderr = '', f'myce: {error.strerror}\n'
+    elapsed = time.monotonic() - started
+    with (receipts / f'{entry}.json').open('x', encoding='utf-8') as file:
+        json.dump({
+            'argv': [private_values.sub('[redacted]', arg) for arg in argv],
+            'exit_status': status,
+            'stdout': private_values.sub('[redacted]', stdout),
+            'stderr': private_values.sub('[redacted]', stderr),
+            'elapsed_seconds': elapsed,
+        }, file)
+        file.write('\n')
+    print(f"{entry}: cleanup {'unconfirmed' if status else 'confirmed'}", flush=True)
+    failed |= status != 0
+sys.exit(int(failed))
+PY
 fi
 
+client+=(myce)
 [[ $(git rev-parse --show-prefix 2>/dev/null) == "" &&
    $(git rev-parse --verify HEAD 2>/dev/null) == "$sha" ]] ||
   die 'Check out the exact event SHA and run from the repository root.'

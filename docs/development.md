@@ -259,6 +259,11 @@ steps:
 ```
 
 Each entry gets one `myce run --out`; the workflow fails if any entry fails.
+The `cancel` step requires Python 3. It prints a directory name under the
+runner's temporary directory. Open `<entry>.json` there for the cancellation
+command's sanitized arguments, exit status, stdout, stderr and elapsed seconds.
+Keep these receipts on the runner as private diagnostics.
+
 Source modes: **`source-only`** sends committed HEAD without `.git`;
 **`full-history`** needs `fetch-depth: 0` and an entry command of
 `[bash, .myce-ci.sh, restore, bash, scripts/ci.sh]`, which restores the commit
