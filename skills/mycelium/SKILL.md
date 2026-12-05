@@ -171,8 +171,10 @@ Use `--notify TARGET` with `myce run` or `myce submit` and hand back with the jo
 
 The queue sends one completion event per submitted job, after its pieces
 settle, to the receiver your project registered with `myce notify set`
-([T3 webhook binding](t3-binding.md)). [Waiting](references/waiting.md#wait)
-covers interactive use and stalled calls.
+([T3 webhook binding](t3-binding.md)). If a shared queue returns
+`notify_receivers_unavailable` during registration, the queue operator must
+finish upgrading the members and enable receiver registration on the authority.
+[Waiting](references/waiting.md#wait) covers interactive use and stalled calls.
 
 ## 5. Status and holds
 
@@ -267,7 +269,10 @@ resize.
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
-  covers exclusions, queue policy, and publisher-side release signing.
+  covers exclusions, queue policy, and publisher-side release signing. A
+  `fleet close` receipt and `myce status` name any remaining whole-host
+  exclusion, drain owner, and pending operator memory rebase on the recovered
+  host. Remove the exclusion via the owner API before resuming host admission.
 - [Completion wakes](t3-binding.md) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 

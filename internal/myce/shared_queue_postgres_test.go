@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -403,6 +404,82 @@ func TestSharedQueueRowsReplayLostCommitReply(t *testing.T) {
 		return nil
 	}); err != nil || versions.Len() != 64 {
 		t.Fatalf("stable operations length=%d error=%v", versions.Len(), err)
+	}
+}
+
+// The v1 reader before #2619 applied ordinary changes and rejected any
+// notify_receivers row before committing its cursor.
+func TestSharedQueueRowsReceiverRollout(t *testing.T) {
+	pg := startProofPostgres(t)
+	a := pg.authority(t)
+	ctx := t.Context()
+	turn, err := a.acquire(ctx, "receiver-rollout", "", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies := make([]*sql.DB, 2)
+	for i := range copies {
+		db, err := openQueueSQLite(filepath.Join(t.TempDir(), "queue.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if err := (&sharedQueueMember{replica: db, authority: a}).bindReplica(ctx); err != nil {
+			t.Fatal(err)
+		}
+		copies[i] = db
+	}
+	leader, follower := copies[0], copies[1]
+	writer := &sharedQueueWriter{authority: a, turn: turn, timeout: 5 * time.Second}
+	var receiver, normal queueWriteBatch
+	receiver.add("INSERT INTO notify_receivers(id,data) VALUES(?,?)", "fixture/receiver", []byte("{}"))
+	normal.add(upsertQueueState, "sample", []byte("ordinary queue write"))
+	receiverErr := writer.apply(ctx, leader, &receiver, nil)
+	if err := writer.apply(ctx, leader, &normal, nil); err != nil {
+		t.Fatal(err)
+	}
+	err = a.changes(ctx, 0, writer.sequence, func(c sharedQueueChange) error {
+		var payload sharedQueueRows
+		if err := json.Unmarshal(c.payload, &payload); err != nil {
+			return err
+		}
+		for _, row := range payload.Rows {
+			if row.Table == "notify_receivers" {
+				return errors.New("pre-#2619 shared reader rejects notify_receivers")
+			}
+		}
+		return replaySharedQueueChange(ctx, follower, c)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sequence, receivers int
+	if err := follower.QueryRow("SELECT sequence FROM myce_shared_cursor").Scan(&sequence); err != nil {
+		t.Fatal(err)
+	}
+	if err := leader.QueryRow("SELECT count(*) FROM notify_receivers").Scan(&receivers); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(receiverErr, errSharedNotifyReceivers) || sequence != 1 || receivers != 0 {
+		t.Fatalf("mixed rollout: receiver error = %v, follower sequence = %d, leader registrations = %d", receiverErr, sequence, receivers)
+	}
+	// The operator has upgraded the remaining member. New connections see
+	// the database-wide setting and use the original receiver row format.
+	if _, err := a.db.ExecContext(ctx, "ALTER DATABASE postgres SET myce.notify_receivers TO 'on'"); err != nil {
+		t.Fatal(err)
+	}
+	writer.authority = pg.authority(t)
+	if err := writer.apply(ctx, leader, &receiver, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.authority.changes(ctx, 1, 2, func(c sharedQueueChange) error {
+		return replaySharedQueueChange(ctx, follower, c)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var data []byte
+	if err := follower.QueryRow("SELECT data FROM notify_receivers WHERE id='fixture/receiver'").Scan(&data); err != nil || string(data) != "{}" {
+		t.Fatalf("upgraded follower did not replay the receiver: %v", err)
 	}
 }
 

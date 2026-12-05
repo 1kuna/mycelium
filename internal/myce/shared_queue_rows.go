@@ -285,6 +285,9 @@ func (w *sharedQueueWriter) apply(ctx context.Context, db *sql.DB, batch *queueW
 	}
 	change := sharedQueueChange{sequence: w.sequence + 1, handover: w.turn.number, operation: ID(), payload: payload}
 	for _, row := range rows.Rows {
+		if row.Table == "notify_receivers" && !w.authority.notifyReceiversEnabled {
+			return errSharedNotifyReceivers
+		}
 		change.credentialFormat = change.credentialFormat || row.Table == "scoped_credential_format"
 	}
 	if err := setSharedQueueCursor(ctx, tx, change.sequence); err != nil {
