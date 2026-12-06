@@ -221,7 +221,7 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 	}
 	slices.SortFunc(demand, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	result := make(map[idleSeries]idleObservation, len(q.s.Machines))
-	plan := q.statusPlan()
+	plan, _ := q.placementPlan()
 	defer q.memoizeExtensionQualifications(nil)()
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
 		m := q.s.Machines[id]

@@ -516,20 +516,27 @@ func (b *requestBudgets) waitDuration(r *http.Request, seconds int, now time.Tim
 		return 0, &HTTPError{Status: 400, Code: "wait_invalid", Message: "seconds must be nonnegative and representable as a duration"}
 	}
 	duration := time.Duration(seconds) * time.Second
+	remaining, has, err := transportRemaining(r, now)
+	if has {
+		duration = min(duration, remaining)
+	}
+	return duration, err
+}
+
+// transportRemaining is how long the caller's HTTP context and negotiated
+// transport deadline still allow, at the queue clock's now.
+func transportRemaining(r *http.Request, now time.Time) (time.Duration, bool, error) {
 	deadline, has := r.Context().Deadline()
 	if r.Header.Get("X-Myce-Request-Budgets") == requestBudgetProtocol && r.Header.Get("X-Myce-Transport-Deadline") != "" {
 		peer, err := time.Parse(time.RFC3339Nano, r.Header.Get("X-Myce-Transport-Deadline"))
 		if err != nil {
-			return 0, &HTTPError{Status: 400, Code: "wait_invalid", Message: "transport deadline must be RFC3339"}
+			return 0, false, &HTTPError{Status: 400, Code: "wait_invalid", Message: "transport deadline must be RFC3339"}
 		}
 		if !has || peer.Before(deadline) {
 			deadline, has = peer, true
 		}
 	}
-	if has {
-		duration = min(duration, max(0, deadline.Sub(now)))
-	}
-	return duration, nil
+	return max(0, deadline.Sub(now)), has, nil
 }
 
 // Read to the measured allowance even if a source file grows after stat.

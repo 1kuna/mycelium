@@ -78,7 +78,7 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 			allocation := projectionAllocation(ctx)
 			mark := allocation.markProjection()
 			defer allocation.rewindProjection(mark)
-			q.statusCache.data = ""
+			q.statusCache.generation = 0
 			if _, err := q.cachedStatusJSON(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -100,8 +100,8 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	if len(large.s.WorkObservations) != 8000 || len(large.s.Health.Events) != 8000 {
 		t.Fatal("projection changed retained evidence")
 	}
-	// Published inputs must stay cold: default status never materializes the
-	// immutable retained generation just to omit it again at encoding time.
+	// Default status never materializes the retained generation. The plan its
+	// waiting row reads decodes only current work and the planner's catalogs.
 	q, c := fixture(t)
 	j := submit(t, q, spec("experiment"))
 	const workKey = "work_observations/cold-status-curve"
@@ -115,15 +115,11 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := q.readGeneration
-	record := readGet(before.root, workKey)
-	if record == nil || record.decoded.Load() {
-		t.Fatal("fixture must publish a cold diagnostic record")
-	}
 	_ = readStatusOptions(t, q, "")
-	if before.state.Jobs != nil || before.liveState.Jobs != nil || record.decoded.Load() {
-		t.Fatal("default materialized retained jobs or diagnostic planning inputs")
+	if before.state.Jobs != nil {
+		t.Fatal("default materialized retained jobs")
 	}
-	q.statusCache.data = ""
+	q.statusCache.generation = 0
 	if err := q.update(func() error {
 		q.touchMachine("ghost")
 		q.s.Machines["ghost"] = &Machine{ID: "ghost", Gone: true, Replacement: &MachineReplacement{Machine: "worker", Device: "0"}}

@@ -268,7 +268,9 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			states, _, _, readErr := waitStates.readContext(r.Context(), WaitRequest{IDs: []string{r.PathValue("id")}})
 			err = readErr
 			if err == nil {
-				state := publicWaitReply(states).Jobs[0]
+				reply := publicWaitReply(states)
+				a.Queue.waitReasons(r.Context(), reply.Jobs)
+				state := reply.Jobs[0]
 				j = &Job{ID: state.ID, State: state.State, Reason: state.Reason}
 				if terminal(j.State) {
 					j, freshness, err = a.Queue.jobSnapshotRead(j.ID, r.Context())
@@ -350,7 +352,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			}
 			ctx = WithCompletionTarget(ctx, target)
 		}
-		j, err := a.Queue.submitWithDeadlineGuidance(ctx, request.Spec)
+		j, err := a.Queue.submitWithPolicy(ctx, request.Spec)
 		if j != nil {
 			j.LedgerEntries = nil
 			publicCompletion(j)

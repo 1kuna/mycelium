@@ -106,7 +106,7 @@ func TestWriteGroupFailedCommitPublishesNothing(t *testing.T) {
 	if q.s.Front != before || q.s.Jobs[j.ID].Reason == "lost" {
 		t.Fatalf("failed commit left front=%d reason=%q", q.s.Front, q.s.Jobs[j.ID].Reason)
 	}
-	if got, _, _, err := q.jobSnapshotReceipt(j.ID); err != nil || got.Reason == "lost" {
+	if got, _, err := q.jobSnapshotRead(j.ID); err != nil || got.Reason == "lost" {
 		t.Fatalf("failed commit was published: %+v %v", got, err)
 	}
 }
@@ -453,7 +453,7 @@ func TestWriteGroupKeepsRunningAttemptsUnderHistoryContention(t *testing.T) {
 		}
 		for i := range 30 {
 			traffic.Go(func() {
-				if _, _, _, err := q.jobSnapshotReceipt(fmt.Sprintf("queued-%03d", i)); err != nil {
+				if _, _, err := q.jobSnapshotRead(fmt.Sprintf("queued-%03d", i)); err != nil {
 					t.Error(err)
 				}
 			})
@@ -566,7 +566,7 @@ func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), testWaitTimeout)
 	defer cancel()
 	readDone := make(chan error, 1)
-	go func() { _, _, err := q.captureReadObservation("retained-000", nil, ctx); readDone <- err }()
+	go func() { _, _, err := q.statusSource(ctx, "retained-000", false, false); readDone <- err }()
 	<-captured
 	writeDone := make(chan error, 1)
 	go func() {
@@ -589,7 +589,7 @@ func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.observeRead = nil
-	if got, _, _, err := q.jobSnapshotReceipt("retained-000"); err != nil || got.Spec.Name != "committed" {
+	if got, _, err := q.jobSnapshotRead("retained-000"); err != nil || got.Spec.Name != "committed" {
 		t.Fatal("the new root did not expose the commit", got, err)
 	}
 }

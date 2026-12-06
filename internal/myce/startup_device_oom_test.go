@@ -67,7 +67,7 @@ func TestStartupDeviceOOMRequeuesWithoutLoss(t *testing.T) {
 			if err := q.Complete(r); err != nil {
 				t.Fatal(err)
 			}
-			got, _, _, err := q.jobSnapshotReceipt(j.ID)
+			got, _, err := q.jobSnapshotRead(j.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

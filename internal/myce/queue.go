@@ -2,7 +2,6 @@ package myce
 
 import (
 	"cmp"
-	"container/list"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -16,7 +15,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,18 +125,18 @@ type state struct {
 	Front    int64               `json:"front"`
 }
 type Queue struct {
-	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
-	uploadLocks             tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
-	diskHost                string             // Physical hostname for co-located disk relief.
-	controlCPUSampler       *controlCPUSampler
-	walCheckpoint           queueWALCheckpoint
-	controlCPU              controlCPUObservation // q.mu; local queue host only.
-	startupTrace            func(string)          // Startup only; controlled phase names, no state values.
-	startupReadWorkers      int
-	readInvalidations       map[string]bool // q.mu; applied atomically with capture publication.
-	readDependenciesInvalid bool
+	sharedWriter       *sharedQueueWriter // Set only for an active shared-queue proof turn.
+	uploadLocks        tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
+	diskHost           string             // Physical hostname for co-located disk relief.
+	controlCPUSampler  *controlCPUSampler
+	walCheckpoint      queueWALCheckpoint
+	controlCPU         controlCPUObservation // q.mu; local queue host only.
+	startupTrace       func(string)          // Startup only; controlled phase names, no state values.
+	startupReadWorkers int
 
 	readGeneration       *readGeneration
+	readSeq              uint64 // q.mu; numbers committed read generations.
+	planOwner            *Queue // A detached view reads its queue's published plan.
 	publishedReads       atomic.Pointer[publishedReadIndex]
 	readWarm             readWarmer // Decodes new published records off q.mu.
 	readRoot             *readNode  // q.mu; immutable committed input generations.
@@ -156,20 +154,19 @@ type Queue struct {
 	evidenceLearned      map[string]bool
 	evidenceLedgerCounts map[string]int
 
-	observationCacheBudget observationCacheBudget
-	evidenceGeneration     uint64
-	evidenceMaintenance    evidenceMaintenance
-	evidenceRetention      *EvidenceRetention
-	waitStates             *waitStateIndex  // scalar committed wait observations; separate reader mutex.
-	nasInspections         *resolveNASCache // ephemeral evidence shared by every listener for this queue.
-	// Qualification removes occupancy, but retains diagnostic history/inventory.
-	// Only detached observation views set this page selection.
-	observationSelection *statusSelection
-	statusReadRoot       *readNode       // Detached views consult hold metadata without loading retained evidence.
-	statusResume         map[string]bool // Failed-job resume eligibility from the unredacted observation.
-	deliveryMu           sync.Mutex
-	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
-	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.
+	evidenceGeneration  uint64
+	evidenceMaintenance evidenceMaintenance
+	evidenceRetention   *EvidenceRetention
+	waitStates          *waitStateIndex  // scalar committed wait observations; separate reader mutex.
+	nasInspections      *resolveNASCache // ephemeral evidence shared by every listener for this queue.
+	statusReadRoot      *readNode        // Detached views consult hold metadata without loading retained evidence.
+	statusResume        map[string]bool  // Failed-job resume eligibility, taken from the originals of a live copy.
+	statusCustody       *Queue           // A status source's cancellation view.
+	statusOwned         bool             // A status source whose rows are private copies.
+	plans               planSolver       // The published fleet plan.
+	deliveryMu          sync.Mutex
+	deliveryActive      *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
+	deliveryPublish     func(Job, *FileStore, string, func()) error // Test seam; set before use.
 	// Ephemeral exact-attempt samples: restart cannot renew a cached credit.
 	idleHistory       idleHistory
 	idleRevision      uint64 // Protected by q.mu, advances on scheduling commits only.
@@ -243,8 +240,6 @@ type Queue struct {
 	workerPolls     map[string]map[string]*workerPoll              // contactMu; machine -> session; request lifecycle, not transactional.
 	healthPreparing map[string]map[*hostHealthPreparation]struct{} // contactMu; request lifecycle, not transactional.
 	statusCache     statusCache
-	jobSnapshotsMu  sync.Mutex // Only cache metadata; never acquired across projection or q.mu acquisition.
-	jobSnapshots    map[string]*jobSnapshotCache
 	observeRequest  func(string, time.Duration)
 	observeRead     func(kind string) // Test seam: runs after a capture, before its projection.
 	writer          queueWriter
@@ -265,9 +260,6 @@ type Queue struct {
 	lossTimeouts       [3]time.Duration
 	usageWrites        []usageSample
 	s                  state
-
-	jobSnapshotLRU   list.List // jobSnapshotsMu, most recent lookup first.
-	jobSnapshotBytes int       // jobSnapshotsMu, total encoded bytes held by the cache.
 
 	restartControlUntil  time.Duration // Available startup service, not blocked wall time.
 	restartGraceDuration time.Duration
@@ -2141,139 +2133,24 @@ func (q *Queue) leaveMachine(m *Machine, now bool) (waiting bool) {
 }
 func (q *Queue) Snapshot() (Snapshot, error) { return q.snapshot(false) }
 
+// snapshot is the status document, or for an in-process caller the writer's
+// own unredacted snapshot after maintenance.
 func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot, error) {
 	if forStatus {
 		return q.statusSnapshot(contexts...)
 	}
+	ctx := requestContext(contexts)
 	var out Snapshot
-	err := q.updateRequest(requestContext(contexts), func() error { q.maintain(); out = q.projectSnapshot(false); return nil })
+	err := q.updateRequest(ctx, func() error {
+		q.maintain()
+		var err error
+		out, err = q.writerSnapshot(ctx)
+		return err
+	})
 	if err == nil {
-		out.QueueCapabilities = q.queueCapabilities()
-		out.Usage, err = q.usageSnapshot(out.Now.Add(-7*24*time.Hour), requestContext(contexts))
+		out.Usage, err = q.usageSnapshot(out.Now.Add(-7*24*time.Hour), ctx)
 	}
 	return out, err
-}
-
-// Projection runs against either the locked queue or a fully detached read view.
-func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snapshot {
-	defer q.memoizeExtensionQualifications(nil)()
-	compact := q.observationSelection != nil && q.observationSelection.compact
-	detailMachines := !compact || q.observationSelection.detailMachines
-	out := Snapshot{EvidenceRetention: q.evidenceRetention, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
-	out.HealthAlertDelivery = q.healthAlertDelivery()
-	if compact {
-		out.FleetUpgrade = q.observationSelection.upgrade
-	}
-	// Concurrent outages must remain visible; one probe cannot hide another.
-	warnings := []string{}
-	if q.networkQuiet {
-		warnings = append(warnings, "most workers quiet: waiting for the network to return")
-	}
-	out.Now = q.clock.Now()
-	out.RestartGrace = q.restartGraceStatus(out.Now)
-	if out.RestartGrace.Active {
-		for id := range q.unreported {
-			if m := q.s.Machines[id]; m != nil && !q.maintenanceBlocked(hostID(m)) {
-				warnings = append(warnings, "queue restarted: waiting for workers to report")
-				break
-			}
-		}
-	}
-	if !q.checkpointsAvailable() {
-		warnings = append(warnings, "NAS checkpoint root is unreachable; checkpoint-dependent jobs will not start")
-	}
-	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
-		m := q.s.Machines[id]
-		if m.Replacement == nil && !m.Gone && m.CheckpointUnavailable {
-			warnings = append(warnings, "NAS checkpoint root is unreachable on worker "+m.ID)
-		}
-	}
-	out.Warning = strings.Join(warnings, "; ")
-	hosts := map[string]bool{}
-	for _, m := range q.s.Machines {
-		hosts[hostID(m)] = true
-	}
-	// Also report fences without a configured production policy or live worker.
-	for _, r := range q.s.HostReleases {
-		if _, ok := hosts[r.Host]; !ok {
-			hosts[r.Host] = false
-		}
-	}
-
-	for host := range q.s.HostMaintenance {
-		if _, ok := hosts[host]; !ok {
-			hosts[host] = false
-		}
-	}
-
-	out.HostStates = make(map[string]string, len(hosts))
-	for host := range hosts {
-		out.HostStates[host] = q.hostMaintenanceStatus(host).State
-		out.DeviceMaintenance = append(out.DeviceMaintenance, q.deviceMaintenanceStatus(host)...)
-		if h := q.startupReleaseHold(host); h.Kind != "" {
-			out.Holds = append(out.Holds, h)
-		}
-		if q.maintenanceBlocked(host) {
-			out.Holds = append(out.Holds, *q.maintenanceHold(host))
-		}
-	}
-	slices.SortFunc(out.DeviceMaintenance, func(a, b DeviceMaintenance) int {
-		return strings.Compare(a.Host+"/"+deviceMaintenanceKey(a.Platform, a.Identity), b.Host+"/"+deviceMaintenanceKey(b.Platform, b.Identity))
-	})
-	// Retained diagnostics are absent from compact captures; explicit section/full
-	// reads preserve every existing evidence field.
-	for _, key := range slices.Sorted(maps.Keys(q.s.StorageObservations)) {
-		out.StorageObservations = append(out.StorageObservations, q.s.StorageObservations[key])
-	}
-	for _, key := range slices.Sorted(maps.Keys(q.s.WorkObservations)) {
-		out.WorkCurves = append(out.WorkCurves, q.s.WorkObservations[key])
-	}
-	if q.observationSelection != nil {
-		page := q.observationSelection.page
-		out.JobsPage = &page
-	}
-	out.ComponentExclusions = q.componentExclusions()
-	out.Reservations = q.reservations()
-	out.Holds = append(out.Holds, operatorHolds(out.Reservations, out.ComponentExclusions, out.DeviceMaintenance)...)
-	sortHolds(out.Holds)
-	out.PriorityPolicy = q.priorityPolicyRecord()
-	var placements map[string]queuePlacement
-	// Full history renders its rows separately. Its metadata has no job
-	// rows and needs no second plan.
-	if !compact && (q.observationSelection == nil || len(q.observationSelection.ids) != 0) {
-		placements = q.queueProjection()
-	}
-	for _, stored := range q.s.Jobs {
-		if q.observationSelection != nil && !q.observationSelection.ids[stored.ID] {
-			continue
-		}
-		if compact {
-			if detailMachines {
-				job := compactStatusJob(stored)
-				job.Reason = q.compactStartupReason(stored, job.Reason)
-				if job.State == "paused" {
-					job.Hold = pauseHold(stored)
-				}
-				stored = &job
-			}
-			out.Jobs = append(out.Jobs, q.projectCompactJob(stored))
-		} else {
-			out.Jobs = append(out.Jobs, q.projectJob(stored, placements[stored.ID], forStatus))
-		}
-	}
-	for _, m := range q.s.Machines {
-		copy := q.projectStatusMachine(m, !detailMachines)
-		out.Machines = append(out.Machines, &copy)
-	}
-	for _, j := range out.Jobs {
-		if !compact {
-			q.projectJobDiagnostics(j, placements[j.ID].hold, forStatus, false)
-		}
-	}
-	sampleStatusProjection(out.Jobs, budgets)
-	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
-	sort.Slice(out.Machines, func(i, k int) bool { return out.Machines[i].ID < out.Machines[k].ID })
-	return out
 }
 
 func (q *Queue) AppendLog(l LogChunk, requestContexts ...context.Context) error {

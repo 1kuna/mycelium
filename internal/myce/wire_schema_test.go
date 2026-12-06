@@ -410,7 +410,7 @@ func TestWireSchemas(t *testing.T) {
 	qUnkeyed, _ := fixture(t)
 	unkeyed := submit(t, qUnkeyed, spec("experiment"))
 	cancelAck(t, qUnkeyed, unkeyed.ID)
-	unkeyedGET, _, _, err := qUnkeyed.jobSnapshotReceipt(unkeyed.ID)
+	unkeyedGET, _, err := qUnkeyed.jobSnapshotRead(unkeyed.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

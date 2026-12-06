@@ -11,6 +11,14 @@
   state, then current jobs. A waiting job shows one hold: its reason and the
   next action. The queue's web page at `/` shows the same lines from the same
   document, plus seven-day usage charts when opened with `?sections=usage`.
+- Waiting reasons come from one published fleet plan, the plan that makes
+  offers, solved for the last committed state. Default, filtered and detailed
+  status, `myce wait`, run and history print the same reason and next action.
+  `freshness.plan_age_seconds` is the plan's age and the text footer prints
+  it. A job committed after the plan reads `not yet planned`. If the plan's
+  refresh misses the read deadline, the reason is `refresh in progress` and
+  `freshness.plan_refreshing` is true. Host fences appear in the machine's
+  availability and in `myce host status HOST`.
 - `myce status JOB_ID` prints a single line with the state, reason and next
   action when available. `--history` prints retained job or fleet evidence
   as indented JSON. Selected sections also print JSON, with a text summary
@@ -20,7 +28,7 @@
   `--jobs all` pages through history (`StatusJobsPage`); `--history` returns
   retained state (`Snapshot`).
 - `myce status JOB_ID --json`: the job's `hold` (`kind`, `owner`, `reason`,
-  `clears`, `next`, `detail`), its resource charges and their basis
+  `clears`, `next`, `detail`, `expires`), its resource charges and their basis
   (`resources`, `memory_envelope`, `cpu_cores` with declared, learned and
   charged cores), `runtime`, `application_progress`, findings and attempt
   history. A field the queue doesn't return is unknown, not false.

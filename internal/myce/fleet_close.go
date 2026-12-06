@@ -163,7 +163,6 @@ func (q *Queue) CloseFleetUpgrade(ctx context.Context, request FleetCloseRequest
 		// admission, so release it while retaining the failed phase and proof.
 		h.Takeover = false
 		u.State = "closed"
-		q.invalidateDependentSnapshots()
 		out = q.fleetUpgradeStatus()
 		return nil
 	})

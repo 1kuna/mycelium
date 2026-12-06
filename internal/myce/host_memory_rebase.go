@@ -79,9 +79,6 @@ func (q *Queue) setHostMemoryRebase(host string, rebase *hostMemoryRebase) {
 	next.Rebase = rebase
 	q.touchCatalog("external_memory/" + host)
 	q.s.ExternalMemory[host] = &next
-	if (r != nil && r.Rebase != nil) != (rebase != nil) {
-		q.invalidateDependentSnapshots()
-	}
 }
 
 func (q *Queue) cancelHostMemoryRebase(host string) {

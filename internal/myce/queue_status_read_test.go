@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -91,5 +92,46 @@ func BenchmarkQueueStatusRetainedHistory(b *testing.B) {
 		if _, err := q.publicSnapshot(); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// Reads take reasons from the published plan. A cooldown that ends between
+// commits changes the reason with no writer turn, and a solve that misses the
+// read deadline answers "refresh in progress" instead of holding the reader.
+func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
+	q, c := fixture(t)
+	m := machine("worker", "fake")
+	check(t, q, m, nil)
+	j := submit(t, q, spec("experiment"))
+	if err := q.update(func() error {
+		q.touchJob(j.ID).HostAvoidance = map[string][]HostAvoidance{hostID(&m): {{Cause: "fixture", Until: c.Now().Add(time.Minute)}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(ctx context.Context) (*Job, *SnapshotFreshness) {
+		t.Helper()
+		got, freshness, err := q.jobSnapshotRead(j.ID, ctx)
+		if err != nil || got.Hold == nil || freshness == nil {
+			t.Fatal("receipt without a hold or freshness", err)
+		}
+		return got, freshness
+	}
+	if got, _ := read(t.Context()); got.Hold.code != "host_cooldown" || got.Hold.Expires == nil {
+		t.Fatalf("hold before the cooldown ends = %+v", got.Hold)
+	}
+	c.Advance(2 * time.Minute)
+	if got, f := read(t.Context()); got.Hold.code == "host_cooldown" || f.PlanAgeSeconds == nil || *f.PlanAgeSeconds != 0 {
+		t.Fatalf("the cooldown's end did not refresh the plan: %+v %+v", got.Hold, f)
+	}
+	// The published solve overlays live contact; holding that lock blocks it.
+	q.contactMu.Lock()
+	c.Advance(time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	got, f := read(ctx)
+	cancel()
+	q.contactMu.Unlock()
+	if got.Hold.Reason != "refresh in progress" || !f.PlanRefreshing {
+		t.Fatalf("a blocked solve held the read or answered a stale plan: %+v %+v", got.Hold, f)
 	}
 }

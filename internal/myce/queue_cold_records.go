@@ -73,9 +73,6 @@ func (q *Queue) coldReadRecord(key string) *readRecord {
 		source := q.s.Jobs[id]
 		job := freeze(source)
 		r.value = job
-		inputs := statusJobInputs(job)
-		r.history = statusHistoryEntry{source: job, inputs: &inputs, dependency: statusDependencyJob(job)}
-		q.storeStatusHistory(id, source, r.history)
 	} else {
 		answer := *q.s.Submissions[id]
 		answer.Job = freeze(answer.Job)

@@ -121,7 +121,7 @@ func (q *Queue) refreshHostCPU() {
 			baseline = min(baseline, *policy.CPUBudgetCores)
 			capacity = min(capacity, *policy.CPUBudgetCores)
 		}
-		used := q.hostCPUInUse(m, nil, false)
+		used := q.hostCPUInUse(m)
 		m.cpuLedger = true
 		m.cpuCapacityBeforeControl, m.ControlPlaneCPUCores = baseline, control
 		m.EffectiveCPUCores, m.CPUInUseCores = capacity, used
@@ -129,14 +129,14 @@ func (q *Queue) refreshHostCPU() {
 	}
 }
 
-// Live admission and release projections share this ledger. Environment builds
-// run beside unrelated CPU commands and retain their own single core.
-func (q *Queue) hostCPUInUse(m *Machine, releasedJobs map[*Job]bool, releasePreparation bool) int {
+// Environment builds run beside unrelated CPU commands and retain their own
+// single core.
+func (q *Queue) hostCPUInUse(m *Machine) int {
 	used := 0
 	covered := map[string]bool{}
 	for _, j := range q.liveJobs() {
 		owner := q.s.Machines[j.Machine]
-		if !releasedJobs[j] && !j.ReleaseConfirmed && owner != nil && hostID(owner) == hostID(m) && (j.State == "running" || j.State == "stopping") {
+		if !j.ReleaseConfirmed && owner != nil && hostID(owner) == hostID(m) && (j.State == "running" || j.State == "stopping") {
 			used += jobCPUCharge(j, m)
 			covered[j.Machine] = true
 		}
@@ -146,9 +146,6 @@ func (q *Queue) hostCPUInUse(m *Machine, releasedJobs map[*Job]bool, releasePrep
 			continue
 		}
 		j := q.s.Jobs[r.Job]
-		if j != nil && releasedJobs[j] && j.Machine == r.Machine && j.Session == r.Session && j.Attempt == r.Attempt {
-			continue
-		}
 		if j != nil && j.Machine == r.Machine && j.Session == r.Session && j.Attempt == r.Attempt && !j.ReleaseConfirmed && (j.State == "running" || j.State == "stopping") {
 			continue
 		}
@@ -156,7 +153,7 @@ func (q *Queue) hostCPUInUse(m *Machine, releasedJobs map[*Job]bool, releasePrep
 	}
 	for _, p := range q.s.PreparationPlans {
 		owner := q.s.Machines[p.Machine]
-		if p.Started && !(releasePreparation && p.Machine == m.ID) && owner != nil && hostID(owner) == hostID(m) {
+		if p.Started && owner != nil && hostID(owner) == hostID(m) {
 			if p.CPUCores > 0 {
 				used += p.CPUCores
 			} else if !covered[p.Machine] {
@@ -198,17 +195,6 @@ func cpuKeepsReservation(m *Machine) bool {
 // transient control-plane sample changes current admission only.
 func (m *Machine) configuredCPUAllowance() int {
 	return max(m.EffectiveCPUCores, m.cpuCapacityBeforeControl)
-}
-
-func (q *Queue) cpuAfterReleases(m *Machine, jobs []*Job, preparationCores int) Machine {
-	copy := *m
-	releasedJobs := map[*Job]bool{}
-	for _, j := range jobs {
-		releasedJobs[j] = true
-	}
-	copy.CPUInUseCores = max(0, q.hostCPUInUse(m, releasedJobs, preparationCores > 0))
-	copy.FreeCPUCores = max(0, copy.EffectiveCPUCores-copy.CPUInUseCores)
-	return copy
 }
 
 func cpuTargetReason(m *Machine) string {

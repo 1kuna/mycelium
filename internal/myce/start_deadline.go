@@ -210,7 +210,7 @@ func (q *Queue) maintainStartDeadlines() {
 			continue
 		}
 		q.touchJob(j.ID)
-		reason := holdReason(plannerHold(plan.Waiting[j.ID]))
+		reason := holdReason(planHold(plan.Waiting[j.ID]))
 		if j.State != "queued" {
 			reason = "waiting for command start"
 		}

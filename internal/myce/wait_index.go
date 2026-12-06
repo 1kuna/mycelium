@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -268,6 +269,21 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 		}
 	}
 }
+
+// waitReasons gives queued jobs the plan's reason and next action.
+func (q *Queue) waitReasons(ctx context.Context, jobs []WaitState) {
+	if !slices.ContainsFunc(jobs, func(j WaitState) bool { return j.State == "queued" }) {
+		return
+	}
+	read := q.readPlan(ctx)
+	for i := range jobs {
+		if jobs[i].State == "queued" {
+			h := read.hold(&Job{ID: jobs[i].ID, State: "queued"})
+			jobs[i].Reason = holdReason(h) + "; next: " + h.Next
+		}
+	}
+}
+
 func publicWaitReply(jobs []WaitState) WaitReply {
 	for i := range jobs {
 		jobs[i].Reason = statusJobValue(&Job{State: jobs[i].State, Reason: jobs[i].Reason}).Reason
@@ -298,7 +314,19 @@ func (a API) registerWait(mux *requestMux) {
 			respond(w, nil, &HTTPError{Status: 413, Code: "wait_capacity_exceeded", Message: fmt.Sprintf("wait requires 1..%d IDs at current queue capacity", limit)})
 			return
 		}
+		start := a.Queue.clock.Now()
 		result, err := index.waitFor(r.Context(), request, duration)
+		if err == nil {
+			// The plan read gets only what the transport still allows; none
+			// left answers "refresh in progress" at once.
+			remaining, has, _ := transportRemaining(r, start)
+			ctx, cancel := r.Context(), context.CancelFunc(func() {})
+			if has {
+				ctx, cancel = context.WithTimeout(ctx, max(0, remaining-duration))
+			}
+			a.Queue.waitReasons(ctx, result.Jobs)
+			cancel()
+		}
 		respondOperation(w, result, err, "status_unavailable")
 	})
 }

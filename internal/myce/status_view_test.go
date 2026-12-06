@@ -57,10 +57,11 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The waiting job's reason is the plan's, never its stale stored text.
 	for _, path := range []string{"/api/status", "/api/status?view=snapshot"} {
 		body := statusViewResponse(t, q, path)
-		if strings.Contains(body, "/private/example") || !strings.Contains(body, "software not ready: required software") {
-			t.Errorf("%s must word the committed software wait without its private key", path)
+		if strings.Contains(body, "/private/example") || strings.Contains(body, "not ready") {
+			t.Errorf("%s must word the plan's wait without the stored text or its private key: %s", path, body)
 		}
 	}
 	for _, path := range []string{"/?sections=jobs,machines", "/api/status?sections=jobs,machines"} {
@@ -71,7 +72,7 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 			}
 		}
 		if !strings.Contains(body, "planned host maintenance") {
-			t.Errorf("%s missing the maintenance explanation", path)
+			t.Errorf("%s missing the maintenance explanation: %s", path, body)
 		}
 	}
 	var snap Snapshot

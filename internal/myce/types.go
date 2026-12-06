@@ -527,8 +527,6 @@ type Job struct {
 
 	RecoveredResults    []RecoveredResult    `json:"recovered_results,omitempty"`
 	PlacementIntent     *PlacementIntent     `json:"placement_intent,omitempty"`
-	VariantEligibility  []VariantEligibility `json:"variant_eligibility,omitempty"`
-	VariantAdvice       []string             `json:"variant_advice,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
@@ -571,9 +569,8 @@ type Job struct {
 
 	ProductionBackoff map[string]ProductionBackoff `json:"production_backoff,omitempty"`
 
-	PriorityPolicy   PriorityMatch     `json:"priority_policy"`
-	ModelLimits      *ModelLimits      `json:"model_limits,omitempty"`
-	DeadlineGuidance *DeadlineGuidance `json:"deadline_guidance,omitempty"`
+	PriorityPolicy PriorityMatch `json:"priority_policy"`
+	ModelLimits    *ModelLimits  `json:"model_limits,omitempty"`
 	// Job GET projection only: declared, learned and used per dimension.
 	Resources      []ResourceBasis `json:"resources,omitempty"`
 	ExecutionCause *RuntimeCause   `json:"execution_cause,omitempty"`
@@ -1031,13 +1028,11 @@ type Snapshot struct {
 	HostStates        map[string]string    `json:"host_states,omitempty"`
 	WorkCurves        []WorkObservation    `json:"work_curves"`
 	PriorityPolicy    PriorityPolicyRecord `json:"priority_policy"`
-	// Host and device fences, each one hold record.
-	Holds    []Hold      `json:"holds"`
-	Now      time.Time   `json:"now"`
-	Usage    UsageReport `json:"usage"`
-	Warning  string      `json:"warning,omitempty"`
-	Jobs     []*Job      `json:"jobs"`
-	Machines []*Machine  `json:"machines"`
+	Now               time.Time            `json:"now"`
+	Usage             UsageReport          `json:"usage"`
+	Warning           string               `json:"warning,omitempty"`
+	Jobs              []*Job               `json:"jobs"`
+	Machines          []*Machine           `json:"machines"`
 }
 
 // Ages describe observation only; they confer no scheduling or release authority.
@@ -1046,6 +1041,10 @@ type SnapshotFreshness struct {
 	ServedAt   time.Time `json:"served_at"`
 	AgeSeconds float64   `json:"age_seconds"`
 	Cached     bool      `json:"cached"`
+	// The age of the plan behind job reasons, and whether its refresh missed
+	// this read's deadline.
+	PlanAgeSeconds *float64 `json:"plan_age_seconds,omitempty"`
+	PlanRefreshing bool     `json:"plan_refreshing,omitempty"`
 }
 
 func terminal(s string) bool { return s == "succeeded" || s == "failed" || s == "cancelled" }

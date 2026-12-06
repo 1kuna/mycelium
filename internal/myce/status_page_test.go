@@ -14,10 +14,10 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 	since := now.Add(-90 * time.Second)
 	free, total, ram := 6, 8, 21.5
 	view := statusPageView{CompactStatus: CompactStatus{
-		Now:    now,
-		Counts: map[string]int{"waiting": 1},
-		Holds:  []Hold{scopedHold("host_disabled", "b70", "host b70 disabled by operator; operator action required", true)},
-		Hyphas: []CompactHypha{{ID: "spark", GPU: "cuda", FreeMemoryGB: 38.5, Availability: "available", HostRAMGB: &ram, FreeCPU: &free, CPU: &total}},
+		Now:        now,
+		Counts:     map[string]int{"waiting": 1},
+		HostStates: map[string]string{"b70": "disabled by operator"},
+		Hyphas:     []CompactHypha{{ID: "spark", GPU: "cuda", FreeMemoryGB: 38.5, Availability: "available", HostRAMGB: &ram, FreeCPU: &free, CPU: &total}},
 		Jobs: []CompactJob{{ID: "job-1", Name: "index backlog", Project: "atlas", Class: "experiment", State: "queued", Since: &since,
 			Reason: "atlas is ahead of its fair share; verso goes first", Next: "wait"}},
 		Detail: compactStatusDetail,

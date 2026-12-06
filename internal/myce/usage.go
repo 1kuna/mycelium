@@ -213,7 +213,6 @@ func (q *Queue) persistUsage(observationOnly bool) error {
 		q.persisted = map[string][]byte{}
 	}
 	q.commitPersistenceRoot(next)
-	changedJobs := false
 	for key, value := range next.records {
 		if key != "state" {
 			if cold, ok := q.coldRecords[key]; ok {
@@ -225,24 +224,12 @@ func (q *Queue) persistUsage(observationOnly bool) error {
 				q.noteEvidenceRecord(key, q.persisted[key], value)
 			}
 		}
-		// Preparation reuses the immutable byte slice for unchanged records.
-		// Invalidate only after SQLite commit, including removal, and never on
-		// ordinary check-ins that merely journal an unchanged live job.
-		if id, ok := strings.CutPrefix(key, "jobs/"); ok && (len(value) == 0 || len(q.persisted[key]) == 0 || &value[0] != &q.persisted[key][0]) {
-			changedJobs = true
-			q.invalidateJobSnapshot(id)
-		}
 		delete(q.coldRecords, key)
 		if value == nil {
 			delete(q.persisted, key)
 		} else {
 			q.persisted[key] = value
 		}
-	}
-	if changedJobs {
-		// Preserve immediate cancellation-custody and blocker transitions even
-		// when the selected job's own durable envelope did not change.
-		q.invalidateDependentSnapshots()
 	}
 	if q.readRoot == nil {
 		q.publishReadRecords(q.persisted)
