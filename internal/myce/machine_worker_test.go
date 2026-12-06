@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -112,13 +113,17 @@ func syntheticNativeGPUDeviceProbe(devices ...MachineDevice) func(Worker, map[st
 				continue
 			}
 			selected := w.selectedDevice
-			if d.Identity != "" && selected == nil {
+			if (d.Identity != "" || d.Platform == "cuda") && selected == nil {
 				continue
 			}
-			if selected != nil && (selected.ID != d.ID || selected.Platform != d.Platform || selected.Identity != d.Identity || selected.Selector != d.Selector || selected.pciAddress != "" || selected.pciFact != nil) {
+			if selected != nil && (selected.ID != d.ID || selected.Platform != d.Platform || selected.Identity != d.Identity || selected.Selector != d.Selector || selected.pciBusAddress() != d.pciBusAddress() || selected.pciFact != nil) {
 				continue
 			}
-			for key, value := range selectedDeviceEnv(d.Platform, d.Selector) {
+			mask := d.Selector
+			if d.Platform == "cuda" {
+				mask = selected.cudaOrdinal
+			}
+			for key, value := range selectedDeviceEnv(d.Platform, mask) {
 				if env[key] != value {
 					return nil, fmt.Errorf("synthetic native GPU binding mismatch: %s=%q", key, env[key])
 				}
@@ -209,17 +214,40 @@ func awaitFile(t *testing.T, path string) {
 }
 
 func TestMachineWorkerConcurrentDevicesCPUAndNeighborStop(t *testing.T) {
+	t.Run("host-device-view", func(t *testing.T) { checkMachineWorkerDeviceLaunch(t, "", "1") })
+	t.Run("isolated-device-view", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("CUDA device-node isolation requires Linux")
+		}
+		checkMachineWorkerDeviceLaunch(t, "sandboxed", "0")
+	})
+}
+
+func checkMachineWorkerDeviceLaunch(t *testing.T, isolation, mask string) {
+	t.Helper()
 	t.Setenv("MYCE_TOKEN", "must-not-reach-payload")
+	t.Setenv("CUDA_DEVICE_ORDER", "FASTEST_FIRST")
 	command := func(name, checks string) string {
 		return checks + `; echo $$ > {work}/` + name + `; echo ready; while :; do sleep 1; done`
 	}
 	h := &machineHarness{controls: map[string]AttemptDirective{}}
 	h.jobs = []Job{
-		harnessJob(t, "cuda", "0", command("cuda", `test "$CUDA_VISIBLE_DEVICES" = GPU-fake-a && test "$ZE_AFFINITY_MASK" = 2147483647 && test "$ONEAPI_DEVICE_SELECTOR" = '!*:*' && test "$ZE_ENABLE_PCI_ID_DEVICE_ORDER" = 1 && test -z "$MYCE_TOKEN" || exit 42`)),
+		harnessJob(t, "cuda", "0", command("cuda", `test "$CUDA_VISIBLE_DEVICES" = `+mask+` && test "$CUDA_DEVICE_ORDER" = PCI_BUS_ID && test "$ZE_AFFINITY_MASK" = 2147483647 && test "$ONEAPI_DEVICE_SELECTOR" = '!*:*' && test "$ZE_ENABLE_PCI_ID_DEVICE_ORDER" = 1 && test -z "$MYCE_TOKEN" || exit 42`)),
 		harnessJob(t, "xpu", "1", command("xpu", `test -z "$CUDA_VISIBLE_DEVICES" && test "$ZE_AFFINITY_MASK" = 3 && test "$ONEAPI_DEVICE_SELECTOR" = level_zero:0 && test "$ZE_ENABLE_PCI_ID_DEVICE_ORDER" = 1 && test -z "$MYCE_TOKEN" || exit 42`)),
 		harnessJob(t, "cpu", "", `test -z "$CUDA_VISIBLE_DEVICES" && test "$ZE_AFFINITY_MASK" = 2147483647 && test "$ONEAPI_DEVICE_SELECTOR" = '!*:*' && test "$ZE_ENABLE_PCI_ID_DEVICE_ORDER" = 1 && test -z "$MYCE_TOKEN" && touch {work}/cpu`),
 	}
+	h.jobs[0].Spec.Isolation = isolation
 	w := harnessWorker(t, h)
+	devices := w.Machine.Devices
+	devices[0].pciAddress = "00000000:42:00.0"
+	// A card outside the worker's advertised allowance still occupies host ordinal 0.
+	neighbor := devices[0]
+	neighbor.ID, neighbor.Identity, neighbor.Selector, neighbor.pciAddress = "2", "GPU-fake-b", "GPU-fake-b", "0000:08:00.0"
+	w.Machine.Device = "GPU-fake-a,fixture-xpu-uuid"
+	w.InventoryProbe = func(context.Context) ([]MachineDevice, error) {
+		return append(slices.Clone(devices), neighbor), nil
+	}
+	w.nativeGPUDeviceProbe = syntheticNativeGPUDeviceProbe(devices...)
 	startHarness(t, w, h)
 	for _, name := range []string{"cuda", "xpu", "cpu"} {
 		awaitFile(t, filepath.Join(w.StateDir, "job-files", name, "1", name))

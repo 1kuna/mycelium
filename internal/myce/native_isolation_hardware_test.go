@@ -26,7 +26,8 @@ import (
 // Build with CGO_ENABLED=0 GOOS=linux GOARCH=arm64 (or linux/amd64,
 // darwin/arm64) go test -c -o myce-hardware.test ./internal/myce.
 // Run ONLY as an explicitly reserved scheduler GPU job, with no production
-// active, retaining its MYCE_PLATFORM, MYCE_DEVICES and runtime masks:
+// active, retaining its MYCE_PLATFORM, MYCE_DEVICES and runtime masks. Run
+// the outer CUDA job unsandboxed so its ordinal uses the full host PCI order:
 //
 //	MYCE_TEST_NATIVE_HARDWARE=cuda|xpu|metal
 //	MYCE_TEST_NATIVE_ENVROOT=/absolute/trusted/runtime-and-probe-root
@@ -108,9 +109,16 @@ func TestNativeIsolationHardware(t *testing.T) {
 	selector := "0"
 	switch platform {
 	case "cuda":
-		selector = os.Getenv("CUDA_VISIBLE_DEVICES")
-		if !strings.HasPrefix(selector, "GPU-") || strings.Contains(selector, ",") {
-			t.Fatal("requires the scheduler's single CUDA UUID mask; numeric CUDA ordinals cannot establish physical PCI identity")
+		ordinal := os.Getenv("CUDA_VISIBLE_DEVICES")
+		if !canonicalDeviceID(ordinal) || os.Getenv("CUDA_DEVICE_ORDER") != "PCI_BUS_ID" {
+			t.Fatal("requires the outer scheduler's single CUDA ordinal in PCI order")
+		}
+		selector = ""
+		for uuid, index := range cudaPCIOrdinals(devices) {
+			if index == ordinal {
+				selector = uuid
+				break
+			}
 		}
 	case "xpu":
 		selector = os.Getenv("ZE_AFFINITY_MASK")
@@ -185,9 +193,15 @@ func TestNativeIsolationHardware(t *testing.T) {
 		}
 	}
 	w.ServiceConfig = &ServiceConfig{JoiningFile: credential}
+	if err := w.verifyDevice(); err != nil {
+		t.Fatal(err)
+	}
 	bound, err := w.deviceEnvironment()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if platform == "cuda" {
+		bound["CUDA_VISIBLE_DEVICES"] = "0"
 	}
 	config := nativeHardwareConfig{Platform: platform, Assigned: assigned, Masks: bound, Protected: protected, Command: command}
 	for _, group := range []bool{false, true} {

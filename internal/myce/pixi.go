@@ -54,7 +54,7 @@ func (c *EnvironmentCache) installPixi(ctx context.Context, r EnvironmentRecipe,
 	return saveWorkerJSON(dir, "activation.json", result.EnvironmentVariables)
 }
 func reservedActivation(k string) bool {
-	return strings.HasPrefix(k, "MYCE_") || k == "CUDA_VISIBLE_DEVICES" || k == "ZE_AFFINITY_MASK" || k == "ONEAPI_DEVICE_SELECTOR"
+	return strings.HasPrefix(k, "MYCE_") || k == "CUDA_VISIBLE_DEVICES" || k == "CUDA_DEVICE_ORDER" || k == "ZE_AFFINITY_MASK" || k == "ONEAPI_DEVICE_SELECTOR"
 }
 func environmentActivation(root string) map[string]string {
 	var env map[string]string

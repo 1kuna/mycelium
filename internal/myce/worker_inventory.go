@@ -25,6 +25,7 @@ type MachineDevice struct {
 	Recovery              *DeviceRecovery    `json:"quarantine_recovery,omitempty"`
 	Telemetry             *DeviceTelemetry   `json:"telemetry,omitempty"`
 	pciFact               *pciAccelerator    // Physical facts from the shared probe.
+	cudaOrdinal           string             // Verified launch ordinal in the host CUDA view.
 	pciAddress            string             // Local probe fact; never part of the queue protocol.
 	Attempts              []Execution        `json:"attempts,omitempty"`
 	RetiredModels         json.RawMessage    `json:"models,omitempty"` // Previous-release catalog engines (MY-69); ignored.
@@ -78,6 +79,13 @@ func validateInventory(devices []MachineDevice) error {
 		ids[d.ID], identities[d.Platform+":"+d.Identity] = true, true
 	}
 	return nil
+}
+
+func (d MachineDevice) pciBusAddress() string {
+	if d.pciFact != nil {
+		return normalizePCIAddress(d.pciFact.address)
+	}
+	return normalizePCIAddress(d.pciAddress)
 }
 
 func (d MachineDevice) machine(base Machine) Machine {
@@ -296,7 +304,7 @@ func (w *Worker) refreshInventory(ctx context.Context, observed []MachineDevice,
 
 // Verify both the full physical mapping and the selected runtime view before
 // each member exec. Probes run with private env; the worker env never changes.
-func (w Worker) verifyDevice() error {
+func (w *Worker) verifyDevice() error {
 	if w.cpuIsolation {
 		if w.CPUIsolationProbe != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -320,11 +328,11 @@ func (w Worker) verifyDevice() error {
 	devices, err := w.InventoryProbe(ctx)
 	expected := *w.selectedDevice
 	matches := 0
-	currentReason := ""
+	var current MachineDevice
 	for _, d := range devices {
 		if d.Platform == expected.Platform && d.Selector == expected.Selector && d.Identity == expected.Identity {
 			matches++
-			currentReason = d.Reason
+			current = d
 		}
 	}
 	if err != nil {
@@ -344,8 +352,19 @@ func (w Worker) verifyDevice() error {
 	if matches != 1 {
 		return reject("device_identity_mismatch", errors.New("device runtime mapping no longer matches saved identity"))
 	}
-	if currentReason != "" {
-		return reject(currentReason, errors.New(rejectionMessages[currentReason]))
+	if current.Reason != "" {
+		return reject(current.Reason, errors.New(rejectionMessages[current.Reason]))
+	}
+	if expected.Platform == "cuda" {
+		ordinal := cudaPCIOrdinals(devices)[expected.Selector]
+		address := expected.pciBusAddress()
+		if ordinal == "" || expected.cudaOrdinal != "" && ordinal != expected.cudaOrdinal || address != "" && address != current.pciBusAddress() {
+			return reject("device_identity_mismatch", errors.New("CUDA PCI ordinal no longer matches the attempt binding"))
+		}
+		if expected.cudaOrdinal == "" {
+			expected.cudaOrdinal, expected.pciAddress = ordinal, current.pciBusAddress()
+			w.selectedDevice = &expected
+		}
 	}
 	return nil
 }
@@ -439,7 +458,7 @@ func (w Worker) forCards(ids []string) (Worker, error) {
 		if err != nil {
 			return w, err
 		}
-		cards, sources, measured = append(cards, d), append(sources, source), measured && d.MemoryMeasured
+		cards, sources, measured = append(cards, *probe.selectedDevice), append(sources, source), measured && d.MemoryMeasured
 	}
 	// Launch admission compares memory_gb with the smallest card's free times
 	// the count: an equal share must fit on every card.
@@ -643,7 +662,12 @@ func (w Worker) deviceEnvironment() (map[string]string, error) {
 		return cardsEnvironment(w.Machine.GPU, w.selectedDevices)
 	}
 	selector := w.Machine.Device
-	if w.DeviceBinding != "" {
+	if w.Machine.GPU == "cuda" {
+		selector = ""
+		if w.selectedDevice != nil {
+			selector = w.selectedDevice.cudaOrdinal
+		}
+	} else if w.DeviceBinding != "" {
 		selector = w.DeviceBinding
 	}
 	return deviceSelectionEnv(w.Machine.GPU, selector)

@@ -77,17 +77,7 @@ func detectCUDAAccelerator(p MachineProbe, ctx context.Context, device MachineDe
 		// A PCI transport can exist inside an integrated SoC (GB10 has
 		// current_link_width=1). N/A is not topology evidence. Ask the
 		// CUDA driver for the selected PCI device's integrated property.
-		run := p.Command
-		if p.CommandEnv != nil {
-			bound, bindErr := deviceSelectionEnv("cuda", device.Selector)
-			if bindErr != nil {
-				return d, bindErr
-			}
-			run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				return p.CommandEnv(ctx, bound, name, args...)
-			}
-		}
-		b, propertyErr := run(ctx, "python3", "-c", cudaIntegratedAttribute, fact.address)
+		b, propertyErr := p.Command(ctx, "python3", "-c", cudaIntegratedAttribute, fact.address)
 		if propertyErr == nil && strings.TrimSpace(string(b)) == "1" {
 			fact.integrated, fact.topologyKnown = true, true
 			d.MemoryMode = "unified"
@@ -145,7 +135,8 @@ func detectXPUAccelerator(p MachineProbe, ctx context.Context, device MachineDev
 	return d, nil
 }
 
-const cudaIntegratedAttribute = `import ctypes as c, sys
+const cudaIntegratedAttribute = `import ctypes as c, os, sys
+os.environ.pop("CUDA_VISIBLE_DEVICES", None)
 driver=c.CDLL("libcuda.so.1")
 assert driver.cuInit(0)==0
 device=c.c_int()
