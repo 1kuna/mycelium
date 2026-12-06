@@ -5,8 +5,6 @@ A field your queue doesn't return is unknown, not false.
 
 ## Wait
 
-Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
-
 The [bound orchestrator thread](../t3-binding.md) gets one completion wake
 per submitted job. For a job with pieces, only the parent wakes the thread
 after its pieces settle. Individual pieces and intermediate attempts never
@@ -44,13 +42,15 @@ time. Use `myce spec check --resolve FILE` to check compatibility before changin
 | `needs_owner` | Send the job ID, attempt and reason to the host owner. |
 | `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce spec check --resolve FILE`. |
 
-The planner renamed `memory_wait` to `waiting_for_room`.
-
 During a rolling upgrade, `worker_capability_pending` means an eligible worker
 must report support for a required capability. Keep the same job and key.
 
-Never resubmit, raise shared budgets or run heavy work locally to get around
-a hold.
+Keep the same key and let the owner decide shared budget changes.
+
+For upload, cache, disk or stop evidence, see
+[status](https://github.com/1kuna/mycelium/blob/main/docs/status.md). A
+`startup_device_oom` records a startup failure on the selected accelerator.
+Mycelium requeues the same job and tries another eligible host when it can.
 
 ## Classes and preemption
 
@@ -87,8 +87,7 @@ still checkpoint and requeue it (MY-39).
 
 ## Later production stages
 
-Submit later stages with `after:` up front: drains and upgrades keep a host
-able to start them. Removed commands receive the generic unknown-command error.
+Submit later stages with `after:` up front so drains and upgrades can account for them.
 
 ## A machine to itself
 
@@ -96,7 +95,6 @@ For isolated validation of one card, submit the job with
 `advanced: {exclusive: device}` and a device pin, not a pause or higher
 class: it starts on a card nobody else holds, and nothing joins it. For a
 check that needs a whole host, use `myce extension check --reserve`.
-`myce reserve` is an unknown command.
 
 Read `idle.slots` from `myce status --sections idle --json` for the intervals
 and recorded wait reasons for each accelerator and CPU pool.

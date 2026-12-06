@@ -3,17 +3,6 @@
 This page takes you from one laptop to two of your own machines, then through a
 first real job: submit it, follow it and get its output.
 
-A few words you'll see in commands and output:
-
-- **queue** (or hub): the one machine that keeps the job list. It's a single
-  `myce` process with a SQLite file.
-- **worker**: a `myce` process on a machine that runs jobs. The hub can run a
-  worker too.
-- **hypha**: Mycelium's name for one machine in your cluster. Status output uses
-  it, for example `hypha=laptop`.
-- **fleet token**: the shared password every machine and client uses to talk to
-  the queue. Treat it like a password.
-
 <a id="five-minute-start"></a>
 
 ## 1. Try it on one laptop
@@ -22,13 +11,8 @@ Follow the [README quick start](../README.md#quick-start) to build `myce` and
 run a real CPU command and a command on fake GPU inventory. Continue from
 that checkout.
 
-`./myce dev -- COMMAND` starts a temporary queue with two pretend machines on a
-free local port, points COMMAND at it (ignoring any other Mycelium settings),
-waits for both workers to advertise their inventory before starting COMMAND,
-and removes everything except your downloaded results when COMMAND finishes or
-you press Ctrl-C. No token setup or second terminal is needed. To try your own
-command, run `./myce dev -- ./myce run -- echo hello`. Plain `./myce dev` keeps
-running until Ctrl-C and keeps its state in the current folder.
+Try your own command with `./myce dev -- ./myce run -- echo hello`. The
+temporary cluster needs no installed configuration.
 
 For a fresh project with an input file, its own command and an output folder,
 follow the [six-step project journey](../skills/mycelium/setup-project.md#try-a-fresh-project-on-a-laptop).
@@ -99,108 +83,22 @@ who has it can run commands on your machines.
 
 ## 3. Run a first real job
 
-With `mycelium.env` loaded, or on any machine of an installed setup (which reads
-its own saved settings):
+From an installed client or a terminal with the private settings loaded:
 
 ```sh
-./myce run -- uname -a
-./myce run --cpu 2 --detach -- sh -c 'sleep 20; echo done'
+./myce run --out accepted --output report.txt -- sh -c 'uname -sm > report.txt'
+cat accepted/report.txt
 ```
 
-The first command waits, printing state changes and streaming the command's
-output.
-Mycelium picks the machine; `myce status` shows which one ran each job.
-`--detach` prints only the job ID and returns at once. Follow that job with:
-
-```sh
-./myce wait JOB_ID      # one line per state change; exit 0 on success
-./myce logs JOB_ID      # the command's output
-./myce status           # every machine and recent job, with a reason when a job waits
-./myce cancel JOB_ID    # stop it
-```
-
-Ask for hardware with `--gpu cuda`, `--gpu xpu` (Intel) or `--gpu metal`
-(Apple). Mycelium measures what the job uses and learns from it.
-`run` passes arguments literally, so use
-`sh -c '...'` for pipes or `&&`. [Jobs](jobs.md#one-line-commands) lists every
-option, and [status](status.md) explains what the fields mean.
-
-To get files back, name them and give a folder:
-
-```sh
-./myce run --out results --output report.txt -- sh -c 'uname -a > report.txt'
-```
-
-`--out` waits, downloads each `--output` the command wrote into `results/` and
-checks its size and SHA-256. The command runs in an empty folder with the
-machine's installed tools; to send your own code, use an entry (next section).
+Use [job commands](jobs.md) to follow a detached job, fetch results or
+confirm a cancelled attempt has released its machine.
 
 ## 4. Make work reusable
 
-If a non-interactive shell cannot find an installed `myce`, use the
-[installed-path setup step](../skills/mycelium/setup-project.md#find-the-installed-cli).
-
-For a project you'll run more than once, describe its work in one file,
-`.mycelium/adapter.yaml`. From the project's root (a Git repository):
-
-```sh
-myce init --output report.json -- python3 scripts/report.py
-```
-
-This writes one entry named `test` that runs your command. If the project has a
-`pixi.lock` or `uv.lock`, the entry uses it as its environment. `--output`
-declares what comes back; repeat it for files, folders (`plots/`) or quoted
-globs (`"logs/*.txt"`). The generated entry is:
-
-```yaml
-project: example
-entries:
-  test:
-    run: {command: [python3, scripts/report.py]}
-    outputs: {report.json: results}
-```
-
-The entry sends your committed `HEAD`, so commit the code it runs and add
-`.mycelium/receipts/` and your results folder to `.gitignore`. Then:
-
-```sh
-myce run --entry test --wait --out results
-```
-
-This submits, waits, downloads `results/report.json` and exits with the
-command's exit code. Running it again with the same code and arguments returns
-the same job instead of starting a duplicate; pass `--key NAME` to run it again
-on purpose. The entry needs no list of machine types unless it is production
-work. [The adapter reference](adapter.md) covers sources, environments, inputs,
-many pieces, checks and profiles, and the [agent skill](../skills/mycelium/SKILL.md)
-walks the same ladder further.
-
-## What happens after you submit
-
-1. The queue saves the job before it replies, so it survives a queue restart. A
-   repeated submission with the same project and key returns the same job, as
-   long as the request is identical.
-2. The scheduler picks a machine with the hardware and free capacity the job
-   needs. A waiting job shows the reason in `myce status`.
-3. A worker runs the command, then any check, and makes sure its processes have
-   exited. Jobs never see the fleet token.
-4. Only output files from an attempt that passed its checks become the result.
-   `myce result` verifies each file's size and SHA-256 hash as it downloads;
-   whether the content is right is still yours to judge.
-
-A job can run more than once: when a machine disappears, or when more important
-work needs its machine. Its class decides how often: `production` work is
-never stopped for a lower class and can stop `experiment` work (the default).
-Choose the class before you submit; see
-[classes and preemption](../skills/mycelium/references/waiting.md#classes-and-preemption). Set `advanced: {resumable: true}` only for commands that save
-[checkpoints](files.md#resumable-jobs) and can pick up from them. Cancelling
-asks the job to stop. `cancelled` means it won't run again, but it doesn't mean
-the machine has confirmed its processes are gone; if a machine dropped out, it
-may not have. `myce status JOB_ID` shows the release as `confirmed` once it
-has; see [abort and wait for release](jobs.md#abort-and-wait-for-release).
-For programs that submit
-work and must survive their own restarts, see
-[keyed submission and cancellation](jobs.md#keyed-submission-and-cancellation).
+Use [the runnable entry example](../skills/mycelium/references/quickstart.md#create-and-run-a-reusable-entry)
+for your first committed adapter. Use a [checkpoint](files.md#resumable-jobs)
+for work that should survive departure or preemption. For repeatable
+submissions, keep the [job key](jobs.md#keyed-submission-and-cancellation).
 
 ## Where to go next
 

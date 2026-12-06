@@ -318,9 +318,3 @@ MYCE_DEV_SMOKE_BINARY="$PWD/.reports/myce" go test -race -count=3 ./cmd/myce -ru
 
 `TestMaintenancePlannedStopsDoNotConsumeRetries` and `TestDevProbeQueueRestart`
 cover maintenance, restart and keyed replay with injected time.
-
-## Generated status documentation
-
-Run `go generate ./internal/statusdoc` after changing status types; it
-rewrites the [field inventory](status.md#generated-field-inventory).
-`TestStatusFieldsCurrent` runs in every quick gate.

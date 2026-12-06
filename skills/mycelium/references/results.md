@@ -18,11 +18,10 @@ Don't exit 0 just to return logs. Declare
 a failed attempt publishes them as `kept/NAME`, fetched with
 `myce result JOB_ID --attempt N --out DIR`.
 
-## Outputs on the NAS
+## Standalone files
 
-Outputs come back only through the queue: fetch them with `myce result`.
-Unknown output delivery fields receive the generic unknown-field error. Don't
-write to the NAS from job code.
+`myce file get` verifies downloaded bytes before publishing the destination.
+`myce file put FILE` uploads a blob. Add `--project NAME` for a project claim.
 
 ## Retention
 
