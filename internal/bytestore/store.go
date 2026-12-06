@@ -2,10 +2,8 @@ package bytestore
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,68 +20,84 @@ type Store struct {
 	SyncDir func(string) error
 }
 
+const (
+	blobsDir   = "blobs"
+	uploadsDir = "uploads"
+	trashDir   = "trash"
+)
+
 func Open(root string, now func() time.Time) (*Store, error) {
-	for _, dir := range []string{"blobs", "uploads", "trash"} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+	s := &Store{Root: root, Now: now}
+	for _, dir := range []string{blobsDir, uploadsDir, trashDir} {
+		if err := os.MkdirAll(s.path(dir), 0700); err != nil {
 			return nil, err
 		}
 	}
-	return &Store{Root: root, Now: now}, nil
+	return s, nil
 }
 
-func (s *Store) BlobPath(hash string) string { return filepath.Join(s.Root, "blobs", hash) }
+func (s *Store) path(parts ...string) string {
+	return filepath.Join(append([]string{s.Root}, parts...)...)
+}
 
-func (s *Store) sync(dir string) error {
-	if s.SyncDir != nil {
-		return s.SyncDir(filepath.Join(s.Root, dir))
+func (s *Store) BlobPath(digest string) string { return s.path(blobsDir, digest) }
+
+// durable syncs one of the store's directories.
+func (s *Store) durable(dir string) error {
+	sync := s.SyncDir
+	if sync == nil {
+		sync = SyncDir
 	}
-	return SyncDir(filepath.Join(s.Root, dir))
+	return sync(s.path(dir))
 }
+
+// SyncBlobs makes placed blobs durable: a retry after a failed sync repeats
+// the barrier rather than trusting a visible name.
+func (s *Store) SyncBlobs() error { return s.durable(blobsDir) }
 
 // Open returns a stored blob of the expected size. Its name is the digest
 // checked when the bytes arrived; a reader that needs proof hashes them.
 func (s *Store) Open(ref Ref) (*os.File, error) {
-	if err := ref.Validate(); err != nil {
-		return nil, err
+	if ref.Validate() != nil {
+		return nil, errBadRef
 	}
-	f, err := s.open(ref.SHA256)
+	f, err := s.OpenAny(ref.SHA256)
 	if err != nil {
 		return nil, err
 	}
-	if st, err := f.Stat(); err != nil || st.Size() != ref.SizeBytes {
-		return nil, errors.Join(ErrIntegrity, err, f.Close())
+	if info, err := f.Stat(); err != nil || info.Size() != ref.SizeBytes {
+		f.Close()
+		return nil, errors.Join(ErrIntegrity, err)
 	}
 	return f, nil
 }
 
-// OpenAny returns a stored blob of any size, for a reader with only a digest.
-func (s *Store) OpenAny(hash string) (*os.File, error) {
-	if !validHash(hash) {
-		return nil, errors.New("file requires lowercase SHA-256 and nonnegative size")
+// OpenAny returns a stored blob of any size, for a reader with only a
+// digest. A blob a sweep moved to trash comes back first.
+func (s *Store) OpenAny(digest string) (*os.File, error) {
+	if !validHash(digest) {
+		return nil, errBadRef
 	}
-	return s.open(hash)
-}
-
-func (s *Store) open(hash string) (*os.File, error) {
-	root, err := os.OpenRoot(filepath.Join(s.Root, "blobs"))
+	blobs, err := os.OpenRoot(s.path(blobsDir))
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	f, err := OpenRegular(root, hash)
-	if errors.Is(err, os.ErrNotExist) && s.restore(hash) {
-		f, err = OpenRegular(root, hash)
+	defer blobs.Close()
+	for restored := false; ; restored = true {
+		f, err := OpenRegular(blobs, digest)
+		if restored || !errors.Is(err, os.ErrNotExist) || !s.restore(digest) {
+			return f, err
+		}
 	}
-	return f, err
 }
 
 // Has reports whether the exact bytes are stored.
 func (s *Store) Has(ref Ref) error {
 	f, err := s.Open(ref)
-	if err != nil {
-		return err
+	if err == nil {
+		f.Close()
 	}
-	return f.Close()
+	return err
 }
 
 // Verify reads a stored blob end to end, for when the disk is in doubt.
@@ -92,42 +106,38 @@ func (s *Store) Verify(ctx context.Context, ref Ref) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(verifyOpen(ctx, f, ref), f.Close())
+	defer f.Close()
+	return verifyOpen(ctx, f, ref)
 }
 
 // Touch restarts a blob's retention window: someone is about to reference it.
-func (s *Store) Touch(hash string) error {
-	now := s.Now()
-	return os.Chtimes(s.BlobPath(hash), now, now)
+func (s *Store) Touch(digest string) error {
+	at := s.Now()
+	return os.Chtimes(s.BlobPath(digest), at, at)
 }
 
 // Put installs streamed bytes under their digest once they match it.
 func (s *Store) Put(ctx context.Context, ref Ref, src io.Reader) error {
-	if err := ref.Validate(); err != nil {
-		return err
+	if ref.Validate() != nil {
+		return errBadRef
 	}
-	root, err := os.OpenRoot(filepath.Join(s.Root, "blobs"))
+	blobs, err := os.OpenRoot(s.path(blobsDir))
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	tmp, err := stage(ctx, root, ref, src)
-	if err != nil {
+	defer blobs.Close()
+	if err := install(ctx, blobs, ref.SHA256, ref, src); err != nil {
 		return err
 	}
-	defer root.Remove(tmp)
-	if err := root.Rename(tmp, ref.SHA256); err != nil {
-		return err
-	}
-	return errors.Join(s.Touch(ref.SHA256), s.sync("blobs"))
+	return errors.Join(s.Touch(ref.SHA256), s.durable(blobsDir))
 }
 
-// restore returns a blob a sweep moved to trash while someone referenced it.
-func (s *Store) restore(hash string) bool {
-	entries, _ := filepath.Glob(filepath.Join(s.Root, "trash", hash+".*"))
-	for _, entry := range entries {
-		if os.Rename(entry, s.BlobPath(hash)) == nil {
-			return s.sync("blobs") == nil
+// restore moves a swept copy of a blob back from trash.
+func (s *Store) restore(digest string) bool {
+	copies, _ := filepath.Glob(s.path(trashDir, digest+".*"))
+	for _, copy := range copies {
+		if os.Rename(copy, s.BlobPath(digest)) == nil {
+			return s.durable(blobsDir) == nil
 		}
 	}
 	return false
@@ -140,94 +150,80 @@ type Blob struct {
 	Modified time.Time
 }
 
-func (s *Store) walk(dir string) ([]Blob, error) {
-	entries, err := os.ReadDir(filepath.Join(s.Root, dir))
-	if err != nil {
-		return nil, err
-	}
+// list returns the digest-named regular files of dir; trash names carry a
+// suffix after the digest.
+func (s *Store) list(dir string) ([]Blob, error) {
+	entries, err := os.ReadDir(s.path(dir))
 	var blobs []Blob
 	for _, entry := range entries {
-		hash, _, _ := strings.Cut(entry.Name(), ".")
-		if !entry.Type().IsRegular() || !validHash(hash) || dir == "blobs" && hash != entry.Name() {
+		digest, _, _ := strings.Cut(entry.Name(), ".")
+		if !validHash(digest) || !entry.Type().IsRegular() || dir == blobsDir && digest != entry.Name() {
 			continue
 		}
-		info, err := entry.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+		if info, err := entry.Info(); err == nil {
+			blobs = append(blobs, Blob{digest, info.Size(), info.ModTime()})
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		blobs = append(blobs, Blob{hash, info.Size(), info.ModTime()})
 	}
-	return blobs, nil
+	return blobs, err
 }
 
-// Stored is the bytes of the blobs in the store, from one walk.
-func (s *Store) Stored() (stored uint64, err error) {
-	blobs, err := s.walk("blobs")
+// Stored is the bytes of the blobs in the store, from one listing.
+func (s *Store) Stored() (uint64, error) {
+	blobs, err := s.list(blobsDir)
+	return totalSize(blobs), err
+}
+
+func totalSize(blobs []Blob) (total uint64) {
 	for _, b := range blobs {
-		stored += uint64(b.Size)
+		total += uint64(b.Size)
 	}
-	return stored, err
+	return total
 }
 
 // Pending is the bytes unfinished uploads declared but have not yet written.
-func (s *Store) Pending() (pending uint64, err error) {
+func (s *Store) Pending() (uint64, error) {
 	uploads, err := s.uploads()
+	var pending uint64
 	for _, u := range uploads {
-		pending += uint64(max(0, u.Size-u.Offset))
+		if u.Size > u.Offset {
+			pending += uint64(u.Size - u.Offset)
+		}
 	}
 	return pending, err
 }
 
 // Sweep frees blobs, unfinished uploads and trash that nothing live references
-// and nobody wrote or touched within keep. A blob moves to trash first and
-// returns if a reference or touch arrived meanwhile; live is asked again for
-// each candidate, so a reference committed during the sweep keeps its bytes.
-// stored is the bytes of the blobs that remain. Retention zero frees nothing.
-func (s *Store) Sweep(ctx context.Context, keep time.Duration, live func(hash string) bool) (freed, stored uint64, err error) {
-	blobs, err := s.walk("blobs")
-	trash, trashErr := s.walk("trash")
-	if err = errors.Join(err, trashErr); err != nil {
+// and nobody wrote or touched within keep. stored is the bytes of the blobs
+// that remain. Retention zero frees nothing.
+func (s *Store) Sweep(ctx context.Context, keep time.Duration, live func(digest string) bool) (freed, stored uint64, err error) {
+	blobs, err := s.list(blobsDir)
+	if err != nil {
 		return 0, 0, err
 	}
-	for _, b := range blobs {
-		stored += uint64(b.Size)
+	trash, err := s.list(trashDir)
+	if err != nil {
+		return 0, 0, err
 	}
+	stored = totalSize(blobs)
 	if keep <= 0 {
 		return 0, stored, nil
 	}
 	cutoff := s.Now().Add(-keep)
 	for _, b := range blobs {
-		if err := ctx.Err(); err != nil {
-			return freed, stored, err
+		if ctx.Err() != nil {
+			return freed, stored, ctx.Err()
 		}
-		if b.Modified.After(cutoff) || live(b.Hash) {
-			continue
-		}
-		gone := filepath.Join(s.Root, "trash", b.Hash+"."+rand.Text())
-		if os.Rename(s.BlobPath(b.Hash), gone) != nil {
-			continue // Already gone, or the next sweep tries again.
-		}
-		if st, err := os.Stat(gone); err != nil || st.ModTime().After(cutoff) || live(b.Hash) {
-			_ = os.Rename(gone, s.BlobPath(b.Hash))
-		} else if os.Remove(gone) == nil {
-			freed += uint64(b.Size)
-			stored -= uint64(b.Size)
+		if !b.Modified.After(cutoff) && !live(b.Hash) && s.retire(b, cutoff, live) {
+			freed, stored = freed+uint64(b.Size), stored-uint64(b.Size)
 		}
 	}
-	// A previous sweep interrupted between its two steps.
-	for _, b := range trash {
+	for _, b := range trash { // Left by a sweep interrupted between its steps.
 		if live(b.Hash) {
 			s.restore(b.Hash)
-			continue
-		}
-		matches, _ := filepath.Glob(filepath.Join(s.Root, "trash", b.Hash+".*"))
-		for _, m := range matches {
-			if os.Remove(m) == nil {
-				freed += uint64(b.Size)
-			}
+		} else {
+			freed += s.emptyTrash(b)
 		}
 	}
 	uploads, err := s.uploads()
@@ -237,5 +233,29 @@ func (s *Store) Sweep(ctx context.Context, keep time.Duration, live func(hash st
 			freed += uint64(u.Offset)
 		}
 	}
-	return freed, stored, errors.Join(err, s.sync("blobs"), s.sync("trash"), s.sync("uploads"))
+	return freed, stored, errors.Join(err, s.durable(blobsDir), s.durable(trashDir), s.durable(uploadsDir))
+}
+
+// retire moves a blob to trash, then unlinks it unless a reference or a
+// touch arrived during the move; in that case it goes back.
+func (s *Store) retire(b Blob, cutoff time.Time, live func(string) bool) bool {
+	moved := s.path(trashDir, b.Hash+"."+tempName(""))
+	if os.Rename(s.BlobPath(b.Hash), moved) != nil {
+		return false // Already gone; or the next sweep tries again.
+	}
+	if info, err := os.Stat(moved); err == nil && !info.ModTime().After(cutoff) && !live(b.Hash) {
+		return os.Remove(moved) == nil
+	}
+	os.Rename(moved, s.BlobPath(b.Hash))
+	return false
+}
+
+func (s *Store) emptyTrash(b Blob) (freed uint64) {
+	copies, _ := filepath.Glob(s.path(trashDir, b.Hash+".*"))
+	for _, copy := range copies {
+		if os.Remove(copy) == nil {
+			freed += uint64(b.Size)
+		}
+	}
+	return freed
 }

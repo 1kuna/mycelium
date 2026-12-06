@@ -31,7 +31,7 @@ func preservesLegacyCheckpoint(j *Job, old *FileCheckpoint, save FileCheckpoint)
 	if save.Generation != max(1, old.Generation) {
 		return false
 	}
-	return bytestore.SameLegacyPayload(jobFileGeneration(*old), jobFileGeneration(save))
+	return jobFileGeneration(save).Embeds(jobFileGeneration(*old))
 }
 
 func localCheckpointRoot(stateDir string, j Job) string {
@@ -98,7 +98,7 @@ func (w Worker) prepareCheckpointApp(ctx context.Context, j Job) (string, error)
 			}
 		}
 	}
-	if err := syncModelDirectory(stage); err != nil {
+	if err := syncModelDirectoryContext(context.Background(), stage); err != nil {
 		return "", err
 	}
 	if err := renameStoragePath(ctx, stage, dest); err != nil {
@@ -258,7 +258,7 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 		if legacy.Number < newest {
 			return 0, conversionError(newest, "validate", bytestore.ErrIntegrity)
 		}
-		if !bytestore.SameLegacyPayload(legacy, marker.Checkpoint.Generation) {
+		if !marker.Checkpoint.Embeds(legacy) {
 			if current.Generation == math.MaxInt64 {
 				return 0, conversionError(legacy.Number, "install", errInvalidCheckpointGeneration)
 			}

@@ -246,7 +246,7 @@ func (w Worker) restoreFileGeneration(ctx context.Context, j Job, stage string) 
 	defer release()
 	return bytestore.RestoreGeneration(ctx, stage, jobFileGeneration(save), func(ctx context.Context, ref bytestore.Ref, path string) error {
 		return w.Client.retryCheckpointTransfer(ctx, RetryStatusRead, func(c Client) error {
-			return c.downloadFile(ctx, ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
+			return c.downloadFrom(ctx, ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
 		})
 	})
 }

@@ -3,6 +3,7 @@ package bytestore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,7 +15,8 @@ import (
 // DiskFloor is the free space kept on a volume: 40 GiB, or a quarter of a
 // volume below 160 GiB, never under 1% or 256 MiB.
 func DiskFloor(total uint64) uint64 {
-	return max(min(40<<30, total/4), max(total/100, 256<<20))
+	const ceiling, minimum = 40 << 30, 256 << 20
+	return max(min(ceiling, total/4), total/100, minimum)
 }
 
 type AttemptKey struct {
@@ -78,11 +80,12 @@ func ReadWorkerCustody(dir string, decode func([]byte) (WorkerRecord, error)) (W
 // Protects reports a live attempt's workdir or staging, or a hidden file of
 // a job with any live attempt.
 func (c WorkerCustody) Protects(id, name string) bool {
-	n, ok := WorkerAttemptNumber(name)
-	if ok && strings.HasPrefix(name, ".inputs-") {
-		return c.active[AttemptKey{id, n}]
+	n, attempt := WorkerAttemptNumber(name)
+	live := attempt && c.active[AttemptKey{id, n}]
+	if attempt && strings.HasPrefix(name, ".inputs-") {
+		return live // Input staging belongs to its own attempt only.
 	}
-	return ok && c.active[AttemptKey{id, n}] || strings.HasPrefix(name, ".") && c.jobs[id]
+	return live || c.jobs[id] && strings.HasPrefix(name, ".")
 }
 
 func (c WorkerCustody) Published(id, name string) bool {
@@ -94,7 +97,7 @@ func (c WorkerCustody) JobActive(id string) bool { return c.jobs[id] }
 
 // InputStagePattern names private input staging beside the workdir with its
 // attempt, so custody survives a worker exit before publication.
-func InputStagePattern(attempt int) string { return ".inputs-" + strconv.Itoa(attempt) + "-" }
+func InputStagePattern(attempt int) string { return fmt.Sprintf(".inputs-%d-", attempt) }
 
 // WorkerAttemptNumber recognizes workdirs and their private staging and
 // launch siblings. Legacy .inputs-RANDOM names carry no attempt.

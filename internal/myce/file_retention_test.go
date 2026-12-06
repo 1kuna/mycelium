@@ -20,7 +20,7 @@ func retentionClient(t *testing.T, q *Queue) Client {
 
 func retentionUpload(t *testing.T, c Client, content string) (string, FileRef) {
 	t.Helper()
-	return retentionUploadFile(t, c.UploadFile, content)
+	return retentionUploadFile(t, func(ctx context.Context, path string, ref FileRef) error { return c.uploadPath(ctx, path, ref, "") }, content)
 }
 
 func retentionUploadFile(t *testing.T, upload func(context.Context, string, FileRef) error, content string) (string, FileRef) {

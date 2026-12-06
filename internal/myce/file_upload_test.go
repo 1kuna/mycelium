@@ -156,9 +156,12 @@ func TestSlowFinalPlacementSendsProgressWithoutSharingHeaders(t *testing.T) {
 	headers["Content-Type"] = "application/offset+octet-stream"
 	headers["X-Myce-Upload-Finalizing"] = "1"
 	headers["X-Myce-Upload-Progress"] = "250ms"
-	resp := uploadRequest(t, server, http.MethodPost, bytestore.UploadPath, data, headers)
-	if resp.StatusCode != http.StatusCreated || resp.Header.Get(bytestore.VerifiedUploadHeader) != hash {
-		t.Fatalf("slow final upload = %s verified=%q, want 201 verified=%s", resp.Status, resp.Header.Get(bytestore.VerifiedUploadHeader), hash)
+	// A repeated creation-with-upload finds the stored blob and still names it.
+	for _, attempt := range []string{"first", "repeated"} {
+		resp := uploadRequest(t, server, http.MethodPost, bytestore.UploadPath, data, headers)
+		if resp.StatusCode != http.StatusCreated || resp.Header.Get(bytestore.VerifiedUploadHeader) != hash {
+			t.Fatalf("%s upload = %s verified=%q, want 201 verified=%s", attempt, resp.Status, resp.Header.Get(bytestore.VerifiedUploadHeader), hash)
+		}
 	}
 }
 

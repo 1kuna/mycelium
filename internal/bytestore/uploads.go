@@ -8,15 +8,14 @@ import (
 	"encoding"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"maps"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,12 +29,44 @@ const (
 	BlobPath   = "/api/files/blobs/"
 	tusVersion = "1.0.0"
 	tusContent = "application/offset+octet-stream"
-	// VerifiedUploadHeader names the digest a final PATCH placed in the store.
+	// VerifiedUploadHeader names the digest a request placed in the store.
 	VerifiedUploadHeader = "X-Myce-Verified-Upload"
 	finalizingHeader     = "X-Myce-Upload-Finalizing"
 	digestSuffix         = ".sha256"
 	digestMagic          = "myce upload sha256 v1\n"
 )
+
+// reply is one refusal of the file routes, as JSON with its code also in a
+// header, because HEAD has no body.
+type reply struct {
+	status        int
+	code, message string
+}
+
+var (
+	replyInvalid     = reply{http.StatusBadRequest, "file_upload_invalid", "invalid upload request"}
+	replyVersion     = reply{http.StatusPreconditionFailed, "file_upload_version_unsupported", "missing or unsupported Tus-Resumable version"}
+	replyMethod      = reply{http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported"}
+	replyLocked      = reply{http.StatusLocked, "file_upload_locked", "upload session is locked"}
+	replyMissing     = reply{http.StatusNotFound, "file_upload_not_found", "upload session not found; check the verified blob before resuming"}
+	replyBroken      = reply{http.StatusInternalServerError, "file_upload_unavailable", "upload storage unavailable"}
+	replyUnavailable = reply{http.StatusServiceUnavailable, "file_upload_unavailable", "upload storage unavailable"}
+	replyOffset      = reply{http.StatusConflict, "file_upload_offset_mismatch", "upload offset does not match accepted progress"}
+	replyConflict    = reply{http.StatusConflict, "file_upload_conflict", "upload conflicts with stored state"}
+	replyTooLarge    = reply{http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size"}
+	replyMismatch    = reply{http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size"}
+	replyCut         = reply{http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted"}
+	replyBlobFailed  = reply{http.StatusServiceUnavailable, "file_blob_unavailable", "queue blob read failed"}
+	replyExpired     = reply{http.StatusGone, "result_expired", "stored job files expired after the retention window"}
+)
+
+func (e reply) send(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Myce-Error-Code", e.code)
+	w.WriteHeader(e.status)
+	json.NewEncoder(w).Encode(map[string]string{"code": e.code, "error": e.message})
+}
 
 // Uploads serves resumable uploads with the tus 1.0 core protocol, keyed by
 // the digest the client declares. Bytes become a blob only when they match.
@@ -60,28 +91,27 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Header.Get("Tus-Resumable") != tusVersion {
-		failure(w, http.StatusPreconditionFailed, "file_upload_version_unsupported", "missing or unsupported Tus-Resumable version")
+		replyVersion.send(w)
 		return
 	}
-	hash := strings.TrimPrefix(r.URL.Path, UploadPath)
+	digest := strings.TrimPrefix(r.URL.Path, UploadPath)
 	var declared tus.FileInfo
-	switch {
-	case hash == "" && r.Method == http.MethodPost:
+	if digest == "" && r.Method == http.MethodPost {
 		var err error
 		if declared, err = declaredUpload(r); err != nil {
-			failure(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
+			replyInvalid.send(w)
 			return
 		}
-		hash = declared.ID
-	case !validHash(hash):
-		failure(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
+		digest = declared.ID
+	} else if !validHash(digest) {
+		replyInvalid.send(w)
 		return
-	case r.Method != http.MethodHead && r.Method != http.MethodPatch:
-		failure(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")
+	} else if r.Method != http.MethodHead && r.Method != http.MethodPatch {
+		replyMethod.send(w)
 		return
 	}
 	if r.Method != http.MethodHead {
-		ctx, unlock, ok := u.lock(w, r, hash)
+		ctx, unlock, ok := u.hold(w, r, digest)
 		if !ok {
 			return
 		}
@@ -92,147 +122,166 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		u.create(w, r, declared)
 		return
 	}
-	info, err := u.Store.readUpload(hash)
-	if errors.Is(err, os.ErrNotExist) {
-		failure(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the verified blob before resuming")
-		return
-	}
+	info, err := u.Store.readUpload(digest)
 	if err != nil {
-		failure(w, http.StatusInternalServerError, "file_upload_unavailable", "upload storage unavailable")
+		if errors.Is(err, os.ErrNotExist) {
+			replyMissing.send(w)
+		} else {
+			replyBroken.send(w)
+		}
 		return
 	}
-	if err := u.Authorize(r, uploadRef(info)); err != nil {
+	if err := u.Authorize(r, Ref{info.ID, info.Size}); err != nil {
 		u.Error(w, err)
 		return
 	}
 	if r.Method == http.MethodHead {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
-		h.Set("Upload-Offset", strconv.FormatInt(info.Offset, 10))
-		h.Set("Upload-Length", strconv.FormatInt(info.Size, 10))
+		h.Set("Upload-Offset", fmt.Sprint(info.Offset))
+		h.Set("Upload-Length", fmt.Sprint(info.Size))
 		h.Set("Upload-Metadata", tus.SerializeMetadataHeader(info.MetaData))
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	offset, err := strconv.ParseInt(r.Header.Get("Upload-Offset"), 10, 64)
-	if r.Header.Get("Content-Type") != tusContent || err != nil || offset < 0 {
-		failure(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
-		return
+	at, err := strconv.ParseInt(r.Header.Get("Upload-Offset"), 10, 64)
+	switch {
+	case err != nil || at < 0 || r.Header.Get("Content-Type") != tusContent:
+		replyInvalid.send(w)
+	case at != info.Offset:
+		replyOffset.send(w)
+	default:
+		u.write(w, r, info, http.StatusNoContent)
 	}
-	if offset != info.Offset {
-		failure(w, http.StatusConflict, "file_upload_offset_mismatch", "upload offset does not match accepted progress")
-		return
-	}
-	u.write(w, r, info, http.StatusNoContent)
 }
 
-// lock holds the digest's upload lock. A release request from another holder
-// cancels the request; a body read already blocked on a silent sender is cut
-// before the lock is given up.
-func (u Uploads) lock(w http.ResponseWriter, r *http.Request, hash string) (context.Context, func(), bool) {
-	lock, err := u.Locks.NewLock(hash)
+// hold takes the digest's upload lock for this request. Another request may
+// ask for the lock; that cancels this one, and a body read blocked on a
+// silent sender is cut before the lock is given up.
+func (u Uploads) hold(w http.ResponseWriter, r *http.Request, digest string) (context.Context, func(), bool) {
+	lock, err := u.Locks.NewLock(digest)
 	if err != nil {
-		unavailable(w)
+		replyUnavailable.send(w)
 		return nil, nil, false
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	if err := lock.Lock(ctx, cancel); err != nil {
-		cancel()
-		if errors.Is(err, tus.ErrLockTimeout) || ctx.Err() != nil {
-			failure(w, http.StatusLocked, "file_upload_locked", "upload session is locked")
+	ctx, release := context.WithCancel(r.Context())
+	if err := lock.Lock(ctx, release); err != nil {
+		busy := errors.Is(err, tus.ErrLockTimeout) || ctx.Err() != nil
+		release()
+		if busy {
+			replyLocked.send(w)
 		} else {
-			unavailable(w)
+			replyUnavailable.send(w)
 		}
 		return nil, nil, false
 	}
 	cut := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(cut)
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	pending := context.AfterFunc(ctx, func() {
+		http.NewResponseController(w).SetReadDeadline(time.Now())
+		close(cut)
 	})
 	return ctx, func() {
-		if !stop() {
+		if !pending() {
 			<-cut
 		}
-		_ = lock.Unlock()
-		cancel()
+		lock.Unlock()
+		release()
 	}, true
 }
 
 func declaredUpload(r *http.Request) (tus.FileInfo, error) {
-	size, err := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
-	if err != nil || r.Header.Get("Upload-Defer-Length") != "" || r.Header.Get("Upload-Concat") != "" {
-		return tus.FileInfo{}, errors.New("invalid upload length")
+	if r.Header.Get("Upload-Defer-Length") != "" || r.Header.Get("Upload-Concat") != "" {
+		return tus.FileInfo{}, errors.New("unsupported upload extension")
 	}
-	meta := map[string]string{}
-	for _, pair := range strings.Split(r.Header.Get("Upload-Metadata"), ",") {
-		if key, encoded, ok := strings.Cut(strings.TrimSpace(pair), " "); ok {
-			value, err := base64.StdEncoding.DecodeString(encoded)
-			if err != nil {
-				return tus.FileInfo{}, err
-			}
-			meta[key] = string(value)
-		}
+	size, err := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
+	if err != nil {
+		return tus.FileInfo{}, err
+	}
+	meta, err := UploadMetadata(r.Header.Get("Upload-Metadata"))
+	if err != nil {
+		return tus.FileInfo{}, err
 	}
 	info := tus.FileInfo{ID: meta["sha256"], Size: size, MetaData: meta}
-	return info, uploadRef(info).Validate()
+	return info, Ref{info.ID, info.Size}.Validate()
 }
 
-func uploadRef(info tus.FileInfo) Ref { return Ref{SHA256: info.ID, SizeBytes: info.Size} }
+// UploadMetadata decodes a tus Upload-Metadata header. It returns the pairs
+// it could decode with the first error.
+func UploadMetadata(header string) (map[string]string, error) {
+	meta := map[string]string{}
+	var first error
+	for _, field := range strings.Split(header, ",") {
+		key, value, ok := strings.Cut(strings.TrimSpace(field), " ")
+		if !ok {
+			continue
+		}
+		decoded, err := base64.StdEncoding.DecodeString(value)
+		if err != nil {
+			first = cmp.Or(first, err)
+			continue
+		}
+		meta[key] = string(decoded)
+	}
+	return meta, first
+}
 
 func (u Uploads) create(w http.ResponseWriter, r *http.Request, info tus.FileInfo) {
-	ref := uploadRef(info)
+	ref := Ref{info.ID, info.Size}
 	if err := u.Authorize(r, ref); err != nil {
 		u.Error(w, err)
 		return
 	}
 	w.Header().Set("Location", UploadPath+info.ID)
 	if u.Store.Has(ref) == nil {
-		// Already stored: refresh the window and send no offset, so the
-		// client confirms the blob before it relies on it.
-		if err := u.Store.Touch(ref.SHA256); err != nil {
-			unavailable(w)
-			return
+		// Stored already: refresh its window and send no offset, so the
+		// client confirms the blob before relying on it.
+		if u.Store.Touch(ref.SHA256) != nil {
+			replyUnavailable.send(w)
+		} else {
+			u.respondPlaced(w, r, ref, false, true, "", http.StatusCreated)
 		}
-		u.placed(w, r, ref, false, "", http.StatusCreated)
 		return
 	}
-	switch existing, err := u.Store.readUpload(info.ID); {
-	case err == nil && existing.Size != info.Size:
-		failure(w, http.StatusConflict, "file_upload_conflict", "upload conflicts with stored state")
+	existing, err := u.Store.readUpload(info.ID)
+	if err == nil {
+		if existing.Size != info.Size {
+			replyConflict.send(w)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
 		return
-	case err == nil:
-		w.WriteHeader(http.StatusCreated)
-		return
-	case !errors.Is(err, os.ErrNotExist):
-		unavailable(w)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		replyUnavailable.send(w)
 		return
 	}
 	if err := u.Admit(r, ref); err != nil {
 		u.Error(w, err)
 		return
 	}
-	if err := u.Store.createUpload(info); err != nil {
-		unavailable(w)
+	if u.Store.createUpload(info) != nil {
+		replyUnavailable.send(w)
 		return
 	}
-	if info.Size == 0 || r.Header.Get("Content-Type") == tusContent {
-		u.write(w, r, info, http.StatusCreated)
+	if info.Size != 0 && r.Header.Get("Content-Type") != tusContent {
+		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
+	u.write(w, r, info, http.StatusCreated)
 }
 
-func (u Uploads) placed(w http.ResponseWriter, r *http.Request, ref Ref, fresh bool, offset string, status int) {
+// respondPlaced answers for stored bytes. A PATCH that found its bytes
+// already placed by someone else does not claim to have verified them.
+func (u Uploads) respondPlaced(w http.ResponseWriter, r *http.Request, ref Ref, fresh, claim bool, offset string, status int) {
 	headers, err := u.Placed(r, ref, fresh)
 	if err != nil {
 		u.Error(w, err)
 		return
 	}
-	if !fresh {
-		headers.Del(VerifiedUploadHeader)
-	}
 	maps.Copy(w.Header(), headers)
+	if !claim {
+		w.Header().Del(VerifiedUploadHeader)
+	}
 	if offset != "" {
 		w.Header().Set("Upload-Offset", offset)
 	}
@@ -244,47 +293,47 @@ var (
 	errUploadInterrupted = errors.New("upload request interrupted")
 )
 
-// requestBody tags errors from the request itself; a failed write or sync
-// may wrap the same underlying error.
-type requestBody struct{ reader }
+// requestBody marks errors that come from reading the request, which a
+// storage failure wrapping the same error must not be mistaken for.
+type requestBody struct{ io.Reader }
 
-func (r requestBody) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
+func (b requestBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
 	if err != nil && err != io.EOF {
-		err = errors.Join(errUploadInterrupted, err)
+		return n, fmt.Errorf("%w: %w", errUploadInterrupted, err)
 	}
 	return n, err
 }
 
 func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo, status int) {
 	if r.ContentLength > info.Size-info.Offset {
-		failure(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
+		replyTooLarge.send(w)
 		return
 	}
 	end, digest, err := u.Store.appendUpload(r.Context(), info, r.Body)
-	switch {
-	case errors.Is(err, errExcessUpload):
-		failure(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
-		return
-	case errors.Is(err, errUploadInterrupted):
-		interrupted(w)
-		return
-	case err != nil:
-		unavailable(w)
+	if err != nil {
+		switch {
+		case errors.Is(err, errExcessUpload):
+			replyTooLarge.send(w)
+		case errors.Is(err, errUploadInterrupted):
+			replyCut.send(w)
+		default:
+			replyUnavailable.send(w)
+		}
 		return
 	}
-	offset := strconv.FormatInt(end, 10)
+	offset := fmt.Sprint(end)
 	if end < info.Size {
 		w.Header().Set("Upload-Offset", offset)
 		w.WriteHeader(status)
 		return
 	}
-	ref, fresh := uploadRef(info), false
-	err = finalize(w, r, func() (err error) {
-		switch {
-		case digest == "":
+	ref, fresh := Ref{info.ID, info.Size}, false
+	err = finalize(w, r, func() error {
+		var err error
+		if digest == "" {
 			err = u.Store.verifyUpload(r.Context(), ref)
-		case digest != ref.SHA256:
+		} else if digest != ref.SHA256 {
 			err = ErrIntegrity
 		}
 		if errors.Is(err, ErrIntegrity) {
@@ -296,86 +345,78 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 		return err
 	})
 	switch {
+	case err == nil:
+		u.respondPlaced(w, r, ref, fresh, fresh, offset, status)
 	case errors.Is(err, ErrIntegrity):
-		failure(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		interrupted(w)
-	case err != nil:
-		unavailable(w)
+		replyMismatch.send(w)
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		replyCut.send(w)
 	default:
-		u.placed(w, r, ref, fresh, offset, status)
+		replyUnavailable.send(w)
 	}
 }
 
-// finalize sends 102 responses, when the client asked for them, while a
-// large final upload is verified and placed, so its idle check sees progress.
+// finalize runs the final verification and placement. When the client asked
+// for progress, a ticker sends 102 responses meanwhile, so the client's idle
+// check sees a live server. Only one goroutine writes to w at a time.
 func finalize(w http.ResponseWriter, r *http.Request, work func() error) error {
-	period, err := time.ParseDuration(r.Header.Get("X-Myce-Upload-Progress"))
-	if r.Header.Get(finalizingHeader) != "1" || err != nil || period <= 0 {
+	every, err := time.ParseDuration(r.Header.Get("X-Myce-Upload-Progress"))
+	if err != nil || every <= 0 || r.Header.Get(finalizingHeader) != "1" {
 		return work()
 	}
-	tick := time.NewTicker(max(period, 250*time.Millisecond))
-	defer tick.Stop()
-	result := make(chan error, 1)
-	go func() { result <- work() }()
-	for {
-		select {
-		case err := <-result:
-			return err
-		case <-tick.C:
-			w.Header().Set(finalizingHeader, "1")
-			w.WriteHeader(http.StatusProcessing)
-			w.Header().Del(finalizingHeader)
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		tick := time.NewTicker(max(every, 250*time.Millisecond))
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				w.Header().Set(finalizingHeader, "1")
+				w.WriteHeader(http.StatusProcessing)
+				w.Header().Del(finalizingHeader)
+			}
 		}
-	}
+	}()
+	err = work()
+	close(done)
+	<-stopped
+	return err
 }
 
-func interrupted(w http.ResponseWriter) {
-	failure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
-}
-
-func unavailable(w http.ResponseWriter) {
-	failure(w, http.StatusServiceUnavailable, "file_upload_unavailable", "upload storage unavailable")
-}
-
-func failure(w http.ResponseWriter, status int, code, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Myce-Error-Code", code)
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "error": message})
-}
-
-// Blobs serves stored files by digest. GET supports ranges so a reader that
-// holds a prefix resumes; the ETag is the digest. HEAD confirms the exact bytes
-// are stored and restarts their window. metadata answers with the FileRef.
-func (s *Store) ServeBlob(w http.ResponseWriter, r *http.Request, hash string, metadata bool,
+// ServeBlob serves a stored file by digest. GET supports ranges, so a reader
+// holding a prefix resumes, with the digest as ETag. HEAD confirms the exact
+// bytes are stored and restarts their window. metadata answers the FileRef.
+func (s *Store) ServeBlob(w http.ResponseWriter, r *http.Request, digest string, metadata bool,
 	gone func(string) bool, head func(*http.Request, Ref) error, respond func(http.ResponseWriter, error)) {
-	if !validHash(hash) {
+	if !validHash(digest) {
 		http.Error(w, "invalid file", http.StatusBadRequest)
 		return
 	}
-	f, err := s.OpenAny(hash)
-	if errors.Is(err, os.ErrNotExist) {
-		if gone(hash) {
-			failure(w, http.StatusGone, "result_expired", "stored job files expired after the retention window")
-		} else {
-			http.NotFound(w, r)
-		}
+	f, err := s.OpenAny(digest)
+	switch {
+	case errors.Is(err, os.ErrNotExist) && gone(digest):
+		replyExpired.send(w)
+		return
+	case errors.Is(err, os.ErrNotExist):
+		http.NotFound(w, r)
+		return
+	case err != nil:
+		replyBlobFailed.send(w)
 		return
 	}
-	var st os.FileInfo
-	if err == nil {
-		defer f.Close()
-		st, err = f.Stat()
-	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
-		failure(w, http.StatusServiceUnavailable, "file_blob_unavailable", "queue blob read failed")
+		replyBlobFailed.send(w)
 		return
 	}
-	ref := Ref{SHA256: hash, SizeBytes: st.Size()}
+	ref := Ref{digest, info.Size()}
 	if metadata {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ref)
+		json.NewEncoder(w).Encode(ref)
 		return
 	}
 	if r.Method == http.MethodHead {
@@ -383,20 +424,21 @@ func (s *Store) ServeBlob(w http.ResponseWriter, r *http.Request, hash string, m
 			respond(w, err)
 			return
 		}
-		if err := s.Touch(hash); err != nil {
-			failure(w, http.StatusServiceUnavailable, "file_blob_unavailable", "queue blob read failed")
+		if s.Touch(digest) != nil {
+			replyBlobFailed.send(w)
 			return
 		}
 	}
-	w.Header().Set("ETag", `"`+hash+`"`)
+	w.Header().Set("ETag", strconv.Quote(digest))
 	w.Header().Set("Cache-Control", "private, immutable")
-	http.ServeContent(w, r, hash, time.Time{}, f)
+	http.ServeContent(w, r, digest, time.Time{}, f)
 }
 
-// The upload record on disk: tus's FileInfo beside the bytes, as earlier
-// releases wrote it, and an optional digest record of the bytes so far.
+// Upload records on disk: tus's FileInfo in uploads/<digest>.info beside the
+// bytes, as earlier releases wrote it, and an optional digest record of the
+// bytes accepted so far.
 
-func (s *Store) uploadPath(hash string) string { return filepath.Join(s.Root, "uploads", hash) }
+func (s *Store) uploadPath(digest string) string { return s.path(uploadsDir, digest) }
 
 // Upload is one unfinished upload as the sweep sees it.
 type Upload struct {
@@ -406,99 +448,104 @@ type Upload struct {
 }
 
 func (s *Store) uploads() ([]Upload, error) {
-	entries, err := os.ReadDir(filepath.Join(s.Root, "uploads"))
+	records, err := os.ReadDir(s.path(uploadsDir))
 	if err != nil {
 		return nil, err
 	}
-	var out []Upload
-	for _, entry := range entries {
-		hash, ok := strings.CutSuffix(entry.Name(), ".info")
-		record, err := entry.Info()
-		if !ok || !validHash(hash) || err != nil {
+	var found []Upload
+	for _, record := range records {
+		digest, isRecord := strings.CutSuffix(record.Name(), ".info")
+		info, statErr := record.Info()
+		if !isRecord || !validHash(digest) || statErr != nil {
 			continue
 		}
-		u := Upload{Hash: hash, Modified: record.ModTime()}
-		if info, err := s.readUpload(hash); err == nil {
-			u.Size, u.Offset = info.Size, info.Offset
+		u := Upload{Hash: digest, Modified: info.ModTime()}
+		if state, err := s.readUpload(digest); err == nil {
+			u.Size, u.Offset = state.Size, state.Offset
 		}
-		if data, err := os.Stat(s.uploadPath(hash)); err == nil && data.ModTime().After(u.Modified) {
+		if data, err := os.Stat(s.uploadPath(digest)); err == nil && data.ModTime().After(u.Modified) {
 			u.Modified = data.ModTime()
 		}
-		out = append(out, u)
+		found = append(found, u)
 	}
-	return out, nil
+	return found, nil
 }
 
-// readUpload reads the record and the bytes accepted so far.
-func (s *Store) readUpload(hash string) (tus.FileInfo, error) {
-	data, err := os.ReadFile(s.uploadPath(hash) + ".info")
-	if err != nil {
-		return tus.FileInfo{}, err
-	}
+// readUpload reads an upload's record and the bytes accepted so far.
+func (s *Store) readUpload(digest string) (tus.FileInfo, error) {
 	var info tus.FileInfo
-	if err := json.Unmarshal(data, &info); err != nil || info.ID != hash || info.MetaData["sha256"] != hash || info.Size < 0 || info.SizeIsDeferred {
-		return tus.FileInfo{}, errors.Join(ErrIntegrity, err)
+	data, err := os.ReadFile(s.uploadPath(digest) + ".info")
+	if err != nil {
+		return info, err
 	}
-	st, err := os.Lstat(s.uploadPath(hash))
+	if json.Unmarshal(data, &info) != nil || info.ID != digest || info.MetaData["sha256"] != digest || info.Size < 0 || info.SizeIsDeferred {
+		return tus.FileInfo{}, ErrIntegrity
+	}
+	held, err := os.Lstat(s.uploadPath(digest))
 	if errors.Is(err, os.ErrNotExist) {
 		// Placed, then stopped before the record was cleared.
-		if st, err = os.Lstat(s.BlobPath(hash)); err == nil && st.Size() != info.Size {
+		held, err = os.Lstat(s.BlobPath(digest))
+		if err == nil && held.Size() != info.Size {
 			return tus.FileInfo{}, ErrIntegrity
 		}
 	}
-	if err != nil {
+	switch {
+	case err != nil:
 		return tus.FileInfo{}, err
-	}
-	if !st.Mode().IsRegular() || st.Size() > info.Size {
+	case !held.Mode().IsRegular() || held.Size() > info.Size:
 		return tus.FileInfo{}, ErrIntegrity
 	}
-	info.Offset = st.Size()
+	info.Offset = held.Size()
 	return info, nil
 }
 
-func (s *Store) createUpload(info tus.FileInfo) error {
-	path := s.uploadPath(info.ID)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+func (s *Store) createUpload(info tus.FileInfo) (err error) {
+	data := s.uploadPath(info.ID)
+	f, err := os.OpenFile(data, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	_ = os.Remove(path + digestSuffix)
+	defer func() {
+		if err = errors.Join(err, f.Sync(), f.Close(), s.durable(uploadsDir)); err != nil {
+			os.Remove(data)
+			os.Remove(data + ".info")
+		}
+	}()
+	os.Remove(data + digestSuffix)
 	// The previous release reads the same record after a handover.
-	info.Storage = map[string]string{"Type": "filestore", "Path": path, "InfoPath": path + ".info"}
+	info.Storage = map[string]string{"Type": "filestore", "Path": data, "InfoPath": data + ".info"}
 	record, err := json.Marshal(info)
-	if err == nil {
-		err = s.writeUploadRecord(info.ID+".info", record, true)
+	if err != nil {
+		return err
 	}
-	if now := s.Now(); err == nil {
-		err = errors.Join(os.Chtimes(path, now, now), os.Chtimes(path+".info", now, now))
+	if err := s.writeUploadRecord(info.ID+".info", record, true); err != nil {
+		return err
 	}
-	if err = errors.Join(err, f.Sync(), f.Close(), s.sync("uploads")); err != nil {
-		_ = os.Remove(path)
-		_ = os.Remove(path + ".info")
-	}
-	return err
+	at := s.Now()
+	return errors.Join(os.Chtimes(data, at, at), os.Chtimes(data+".info", at, at))
 }
 
 func (s *Store) writeUploadRecord(name string, data []byte, durable bool) error {
-	root, err := os.OpenRoot(filepath.Join(s.Root, "uploads"))
+	uploads, err := os.OpenRoot(s.path(uploadsDir))
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	return writeRecord(root, name, data, 0600, durable)
+	defer uploads.Close()
+	return writeRecord(uploads, name, data, 0600, durable)
 }
 
 // appendUpload adds bytes at the accepted offset. It returns the digest when
-// the upload is complete and every byte was hashed. A cut keeps its prefix.
+// the upload is complete and every byte was hashed; a cut keeps its prefix.
 func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Reader) (int64, string, error) {
-	src := requestBody{reader{context.WithValue(ctx, progressKey{}, nil), body}}
-	path := s.uploadPath(info.ID)
-	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	// The request body reports no copy progress; it cancels with ctx.
+	src := requestBody{cancelReader{ctx, body}}
+	data := s.uploadPath(info.ID)
+	f, err := os.OpenFile(data, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) && info.Offset == info.Size {
 		// Placed, then stopped before the record was cleared (readUpload
-		// checked the blob's size).
-		if _, err := io.ReadFull(src, make([]byte, 1)); err != io.EOF {
-			return info.Offset, "", cmp.Or(err, errExcessUpload)
+		// checked the blob's size). Only an empty body may follow.
+		if err := endOfBody(src); err != nil {
+			return info.Offset, "", err
 		}
 		return info.Offset, info.ID, nil
 	}
@@ -506,112 +553,148 @@ func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Rea
 		return info.Offset, "", err
 	}
 	defer f.Close()
-	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() != info.Offset {
+	if held, err := f.Stat(); err != nil || !held.Mode().IsRegular() || held.Size() != info.Offset {
 		return info.Offset, "", errors.Join(ErrIntegrity, err)
 	}
-	// Without a record vouching for the whole prefix, verify once at
-	// placement rather than rereading a growing prefix on every PATCH.
-	at, h := loadDigest(path, f)
-	var dst io.Writer = io.NewOffsetWriter(f, info.Offset)
-	if at == info.Offset {
-		dst = io.MultiWriter(dst, h)
+	// A digest record vouching for the whole prefix lets the hash continue;
+	// otherwise placement hashes the upload once, rather than every PATCH
+	// rereading a growing prefix.
+	h, hashing := loadDigest(data, f, info.Offset)
+	sink := io.Writer(io.NewOffsetWriter(f, info.Offset))
+	if hashing {
+		sink = io.MultiWriter(sink, h)
 	}
-	remaining := info.Size - info.Offset
-	n, copyErr := io.Copy(dst, io.LimitReader(src, remaining))
-	if copyErr == nil && n == remaining {
-		if _, err := io.ReadFull(src, make([]byte, 1)); err == nil {
-			return info.Offset, "", cmp.Or(f.Truncate(info.Offset), errExcessUpload)
-		} else if err != io.EOF {
-			copyErr = err
+	want := info.Size - info.Offset
+	n, copyErr := io.Copy(sink, io.LimitReader(src, want))
+	if copyErr == nil && n == want {
+		if copyErr = endOfBody(src); errors.Is(copyErr, errExcessUpload) {
+			return info.Offset, "", errors.Join(copyErr, f.Truncate(info.Offset))
 		}
 	}
-	end, now := info.Offset+n, s.Now()
-	if err := errors.Join(f.Sync(), os.Chtimes(path, now, now), os.Chtimes(path+".info", now, now)); err != nil {
+	at := s.Now()
+	if err := errors.Join(f.Sync(), os.Chtimes(data, at, at), os.Chtimes(data+".info", at, at)); err != nil {
 		return info.Offset, "", err
 	}
-	if at != info.Offset {
+	end := info.Offset + n
+	if !hashing {
 		return end, "", copyErr
 	}
 	s.saveDigest(info.ID, h, end)
-	if end == info.Size {
-		return end, hex.EncodeToString(h.Sum(nil)), copyErr
+	if end < info.Size {
+		return end, "", copyErr
 	}
-	return end, "", copyErr
+	return end, sumRef(h, end).SHA256, copyErr
+}
+
+// endOfBody requires the body to end here.
+func endOfBody(src io.Reader) error {
+	switch _, err := io.ReadFull(src, make([]byte, 1)); err {
+	case io.EOF:
+		return nil
+	case nil:
+		return errExcessUpload
+	default:
+		return err
+	}
+}
+
+// cancelReader stops reading the request body once ctx ends.
+type cancelReader struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (r cancelReader) Read(p []byte) (int, error) {
+	if r.ctx.Err() != nil {
+		return 0, r.ctx.Err()
+	}
+	return r.src.Read(p)
 }
 
 func (s *Store) verifyUpload(ctx context.Context, ref Ref) error {
-	root, err := os.OpenRoot(filepath.Join(s.Root, "uploads"))
+	uploads, err := os.OpenRoot(s.path(uploadsDir))
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	return verifyAt(ctx, root, ref.SHA256, ref)
+	defer uploads.Close()
+	return verifyAt(ctx, uploads, ref.SHA256, ref)
 }
 
-// loadDigest trusts a digest record only when it was written after the last
-// change to the upload's bytes.
-func loadDigest(path string, data *os.File) (int64, hash.Hash) {
+// A digest record is the magic line, the big-endian byte count hashed, the
+// SHA-256 state and a SHA-256 of all that.
+const digestRecordMax = 512
+
+// loadDigest resumes the hash of the first offset bytes when a record says
+// it covers them and was written after the bytes last changed.
+func loadDigest(data string, f *os.File, offset int64) (hash.Hash, bool) {
 	h := sha256.New()
-	record, err := os.Lstat(path + digestSuffix)
-	written, statErr := data.Stat()
-	if err != nil || statErr != nil || !record.Mode().IsRegular() {
-		return 0, h
+	record, err := os.Lstat(data + digestSuffix)
+	if err != nil || !record.Mode().IsRegular() {
+		return h, offset == 0
 	}
-	_, changed, ok1 := stat(written)
-	_, recorded, ok2 := stat(record)
-	if !ok1 || !ok2 || !changed.time().Before(recorded.time()) {
-		return 0, h
+	held, err := f.Stat()
+	if err != nil {
+		return h, offset == 0
 	}
-	b, err := os.ReadFile(path + digestSuffix)
-	start := len(digestMagic)
-	if err != nil || len(b) < start+8+sha256.Size || len(b) > 512 || string(b[:start]) != digestMagic {
-		return 0, h
+	bytesChanged, ok := changeTime(held)
+	recordWritten, stamped := changeTime(record)
+	if !ok || !stamped || !recordWritten.After(bytesChanged) {
+		return h, offset == 0
 	}
-	body := b[:len(b)-sha256.Size]
-	end := int64(binary.BigEndian.Uint64(body[start:]))
-	if sum := sha256.Sum256(body); !bytes.Equal(sum[:], b[len(body):]) || end < 0 ||
-		h.(encoding.BinaryUnmarshaler).UnmarshalBinary(body[start+8:]) != nil {
-		return 0, sha256.New()
+	raw, err := os.ReadFile(data + digestSuffix)
+	head := len(digestMagic) + 8
+	if err != nil || len(raw) > digestRecordMax || len(raw) < head+sha256.Size || !bytes.HasPrefix(raw, []byte(digestMagic)) {
+		return h, offset == 0
 	}
-	return end, h
+	body, check := raw[:len(raw)-sha256.Size], raw[len(raw)-sha256.Size:]
+	if sum := sha256.Sum256(body); !bytes.Equal(sum[:], check) {
+		return sha256.New(), offset == 0
+	}
+	covered := int64(binary.BigEndian.Uint64(body[len(digestMagic):head]))
+	if covered != offset || h.(encoding.BinaryUnmarshaler).UnmarshalBinary(body[head:]) != nil {
+		return sha256.New(), offset == 0
+	}
+	return h, true
 }
 
-func (s *Store) saveDigest(hash string, h hash.Hash, size int64) {
+func (s *Store) saveDigest(digest string, h hash.Hash, covered int64) {
 	state, err := h.(encoding.BinaryMarshaler).MarshalBinary()
 	if err != nil {
 		return
 	}
-	record := append(binary.BigEndian.AppendUint64([]byte(digestMagic), uint64(size)), state...)
-	sum := sha256.Sum256(record)
+	var record bytes.Buffer
+	record.WriteString(digestMagic)
+	binary.Write(&record, binary.BigEndian, uint64(covered))
+	record.Write(state)
+	sum := sha256.Sum256(record.Bytes())
+	record.Write(sum[:])
 	// Losing this record on a crash costs one rehash of the prefix.
-	if s.writeUploadRecord(hash+digestSuffix, append(record, sum[:]...), false) != nil {
-		_ = os.Remove(s.uploadPath(hash) + digestSuffix)
+	if s.writeUploadRecord(digest+digestSuffix, record.Bytes(), false) != nil {
+		os.Remove(s.uploadPath(digest) + digestSuffix)
 	}
 }
 
 // placeUpload moves verified bytes to their blob name; fresh is false when
 // the blob was already there. The caller holds the digest's upload lock.
-func (s *Store) placeUpload(ref Ref) (fresh bool, err error) {
-	dest := s.BlobPath(ref.SHA256)
-	if _, err = os.Lstat(dest); errors.Is(err, os.ErrNotExist) {
-		if err = os.Rename(s.uploadPath(ref.SHA256), dest); err != nil {
-			return false, err
-		}
-		fresh = true
-	} else if err != nil {
-		return false, err
+func (s *Store) placeUpload(ref Ref) (bool, error) {
+	_, err := os.Lstat(s.BlobPath(ref.SHA256))
+	fresh := errors.Is(err, os.ErrNotExist)
+	if fresh {
+		err = os.Rename(s.uploadPath(ref.SHA256), s.BlobPath(ref.SHA256))
 	}
-	if err := errors.Join(s.Touch(ref.SHA256), s.sync("blobs")); err != nil {
+	if err == nil {
+		err = errors.Join(s.Touch(ref.SHA256), s.durable(blobsDir))
+	}
+	if err != nil {
 		return false, err
 	}
 	s.clearUpload(ref.SHA256)
 	return fresh, nil
 }
 
-func (s *Store) clearUpload(hash string) {
-	path := s.uploadPath(hash)
-	for _, name := range []string{path, path + ".info", path + digestSuffix} {
-		_ = os.Remove(name)
+func (s *Store) clearUpload(digest string) {
+	for _, suffix := range []string{"", ".info", digestSuffix} {
+		os.Remove(s.uploadPath(digest) + suffix)
 	}
-	_ = s.sync("uploads")
+	s.durable(uploadsDir)
 }

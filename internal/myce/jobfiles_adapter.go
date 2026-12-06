@@ -66,7 +66,7 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 		}
 		// A retry after a failed directory sync repeats the barrier rather
 		// than trusting a visible blob name.
-		if err := store.syncDir(filepath.Join(store.root, "blobs")); err != nil {
+		if err := store.SyncBlobs(); err != nil {
 			return err
 		}
 	}

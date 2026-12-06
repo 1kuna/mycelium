@@ -151,7 +151,7 @@ func proveQueueOperations(t *testing.T, c Client, dir, phase string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.UploadFile(ctx, source, ref); err != nil {
+	if err := c.uploadPath(ctx, source, ref, ""); err != nil {
 		t.Fatal(err)
 	}
 	s := proofSpec(phase + "-plain")
@@ -245,7 +245,7 @@ func TestSharedQueueCutoverVerifiesFileBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := c.UploadFile(t.Context(), source, ref); err != nil {
+		if err := c.uploadPath(t.Context(), source, ref, ""); err != nil {
 			t.Fatal(err)
 		}
 		s := proofSpec("verify-" + name)

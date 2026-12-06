@@ -6,12 +6,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// clone makes name a copy-on-write copy of src, when the volume supports it.
+// clone makes name a copy-on-write copy of src when the volume supports it.
 func clone(root *os.Root, name string, src *os.File) error {
 	dir, err := root.Open(".")
-	if err != nil {
-		return err
+	if err == nil {
+		err = unix.Fclonefileat(int(src.Fd()), int(dir.Fd()), name, unix.CLONE_NOFOLLOW)
+		dir.Close()
 	}
-	defer dir.Close()
-	return unix.Fclonefileat(int(src.Fd()), int(dir.Fd()), name, 0)
+	return err
 }

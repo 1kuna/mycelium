@@ -70,7 +70,7 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 	if err != nil {
 		return err
 	}
-	queueOptions := []QueueOption{WithNotifyDestinations(destinations), WithRetiredCompletionWebhooks(c.RetiredCompletionWebhooks), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, c.FileStoreBytes, !c.NASConfigured), WithHealthStorageDelay(c.HealthStorageDelay), WithCheckpointExpiryGrace(c.CheckpointExpiryGrace)}
+	queueOptions := []QueueOption{WithNotifyDestinations(destinations), WithRetiredCompletionWebhooks(c.RetiredCompletionWebhooks), WithCheckpointShards(), func(q *Queue) { q.fileStoreProductionReserve = c.FileStoreProductionReserve }, WithFileStore(c.FileStore, c.FileStoreBytes, !c.NASConfigured), WithHealthStorageDelay(c.HealthStorageDelay), WithCheckpointExpiryGrace(c.CheckpointExpiryGrace)}
 	// The single queue applies these settings once. A shared member
 	// applies them to the queue that each of its coordinator turns opens.
 	configureQueue := func(ctx context.Context, q *Queue, shared bool) (err error) {

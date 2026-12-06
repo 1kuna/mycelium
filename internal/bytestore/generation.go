@@ -1,10 +1,11 @@
 package bytestore
 
 import (
+	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"maps"
@@ -13,7 +14,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -47,7 +47,7 @@ type Marker struct {
 	} `json:"myce_checkpoint"`
 }
 
-func GenerationDir(n int64) string { return "generation-" + strconv.FormatInt(n, 10) }
+func GenerationDir(n int64) string { return fmt.Sprintf("generation-%d", n) }
 
 var (
 	ErrGenerationInvalid  = errors.New("expected a complete local-files generation manifest")
@@ -56,44 +56,66 @@ var (
 	ErrGenerationPending  = errors.New("file generation is waiting for durable NAS delivery")
 )
 
+// Equal reports the same number naming the same files.
+func (g Generation) Equal(other Generation) bool {
+	return g.Number == other.Number && maps.Equal(g.Files, other.Files)
+}
+
+// Embeds reports whether g is old converted: each of old's files, under
+// generation-N/legacy/, plus g's marker.
+func (g Generation) Embeds(old Generation) bool {
+	under := path.Join(GenerationDir(g.Number), "legacy")
+	return len(g.Files) == len(old.Files)+1 && !slices.ContainsFunc(slices.Collect(maps.Keys(old.Files)),
+		func(name string) bool { return g.Files[path.Join(under, name)] != old.Files[name] })
+}
+
 // DecodeMarker checks a marker and adds the marker's own identity to its files.
 func DecodeMarker(data []byte) (Marker, error) {
-	var marker Marker
-	saved := &marker.Checkpoint
-	if len(data) > maxMarkerBytes || json.Unmarshal(data, &marker) != nil ||
-		marker.Protocol != CheckpointProtocol || saved.Number <= 0 || len(saved.Files) == 0 ||
-		saved.LegacyLayout != "" && (saved.LegacyNumber == nil || saved.LegacyLayout != LegacyImplicit && saved.LegacyLayout != LegacyLocalFirst) {
+	var m Marker
+	c := &m.Checkpoint
+	if len(data) > maxMarkerBytes || json.Unmarshal(data, &m) != nil || m.Protocol != CheckpointProtocol || c.Number <= 0 || len(c.Files) == 0 {
 		return Marker{}, ErrGenerationInvalid
 	}
-	if err := saved.Files.Validate(); err != nil {
+	switch c.LegacyLayout {
+	case "":
+	case LegacyImplicit, LegacyLocalFirst:
+		if c.LegacyNumber == nil {
+			return Marker{}, ErrGenerationInvalid
+		}
+	default:
+		return Marker{}, ErrGenerationInvalid
+	}
+	if err := c.Files.Validate(); err != nil {
 		return Marker{}, errors.Join(ErrGenerationInvalid, err)
 	}
-	for name := range saved.Files {
-		if !strings.HasPrefix(name, GenerationDir(saved.Number)+"/") {
+	folder := GenerationDir(c.Number) + "/"
+	for name := range c.Files {
+		if !strings.HasPrefix(name, folder) {
 			return Marker{}, ErrGenerationInvalid
 		}
 	}
-	saved.Files[GenerationMarker] = RefOf(data)
-	return marker, nil
+	c.Files[GenerationMarker] = RefOf(data)
+	return m, nil
 }
 
-func readMarker(root *os.Root, name string) (Marker, []byte, error) {
-	data, err := readRecord(root, name, maxMarkerBytes+1)
+// markerIn reads and decodes dir's current marker, returning its bytes too.
+func markerIn(dir string) (Marker, []byte, error) {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return Marker{}, nil, err
 	}
-	marker, err := DecodeMarker(data)
-	return marker, data, err
+	defer root.Close()
+	data, err := readRecord(root, GenerationMarker, maxMarkerBytes+1)
+	if err != nil {
+		return Marker{}, nil, err
+	}
+	m, err := DecodeMarker(data)
+	return m, data, err
 }
 
 func ReadMarker(dir string) (Marker, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return Marker{}, err
-	}
-	defer root.Close()
-	marker, _, err := readMarker(root, GenerationMarker)
-	return marker, err
+	m, _, err := markerIn(dir)
+	return m, err
 }
 
 // SendingMarker picks the newest generation to publish. It withdraws the
@@ -108,24 +130,18 @@ func SendingMarker(dir string) (Marker, error) {
 	if err := removeIfPresent(root, GenerationSending); err != nil {
 		return Marker{}, err
 	}
-	marker, data, err := readMarker(root, GenerationMarker)
-	if err != nil {
-		return Marker{}, err
+	m, data, err := markerIn(dir)
+	if err == nil {
+		err = writeRecord(root, GenerationSending, data, 0600, false)
 	}
-	return marker, writeRecord(root, GenerationSending, data, 0600, false)
+	return m, err
 }
+
+// sentFrom maps a published file to the local file it is read from.
+var sentFrom = map[string]string{GenerationMarker: GenerationSending}
 
 // SentName is the local file a published generation's file is read from.
-func SentName(name string) string {
-	if name == GenerationMarker {
-		return GenerationSending
-	}
-	return name
-}
-
-func sameGeneration(a, b Generation) bool {
-	return a.Number == b.Number && maps.Equal(a.Files, b.Files)
-}
+func SentName(name string) string { return cmp.Or(sentFrom[name], name) }
 
 type GenerationState string
 
@@ -146,104 +162,97 @@ type GenerationView struct {
 	Pending          *Generation // For the offered attempt and generation.
 }
 
+// State decides what the queue does with an offered save: upload it, wait
+// for its NAS delivery, or acknowledge what it already accepted.
 func (v GenerationView) State(next Generation, migration bool) (GenerationState, error) {
-	if !v.FenceLive || migration && !v.Migration && !v.MigrationApplied {
+	converting := migration && v.Migration
+	if !v.FenceLive || migration && !converting && !v.MigrationApplied {
 		return "", ErrGenerationStale
 	}
-	migrating := migration && v.Migration
+	// An empty conversion offer: the job had no save to convert.
 	if migration && next.Number == 0 && len(next.Files) == 0 {
-		switch {
-		case v.Accepted != nil || v.Floor > 0:
+		if v.Accepted != nil || v.Floor > 0 {
 			return "", ErrGenerationStale
-		case migrating:
+		}
+		if converting {
 			return GenerationUpload, nil
 		}
 		return GenerationAccepted, nil
 	}
-	if migrating && !preservesLegacy(v.Accepted, next, v.Floor) {
+	if converting && !v.preserves(next) {
 		return "", ErrGenerationStale
 	}
 	if next.Number <= 0 || next.Files[GenerationMarker].SizeBytes <= 0 {
 		return "", ErrGenerationInvalid
 	}
-	if v.Accepted != nil && next.Number < v.Accepted.Number {
-		return "", ErrGenerationStale
-	}
-	if v.Accepted != nil && next.Number == v.Accepted.Number && !migrating {
-		if !sameGeneration(next, *v.Accepted) {
+	if a := v.Accepted; a != nil {
+		switch {
+		case next.Number < a.Number:
+			return "", ErrGenerationStale
+		case next.Number == a.Number && !converting && !next.Equal(*a):
 			return "", ErrGenerationConflict
+		case next.Number == a.Number && !converting:
+			return GenerationAccepted, nil
 		}
-		return GenerationAccepted, nil
 	}
-	if migration && !migrating {
+	switch {
+	case migration && !converting:
 		return "", ErrGenerationStale
-	}
-	if v.Pending == nil {
+	case v.Pending == nil:
 		return GenerationUpload, nil
-	}
-	if !sameGeneration(next, *v.Pending) {
+	case !next.Equal(*v.Pending):
 		return "", ErrGenerationConflict
 	}
 	return GenerationPending, nil
 }
 
-// A conversion embeds the old application directory beneath the accepted
-// generation, keeping names and digests, so old commands resume unchanged.
-func preservesLegacy(old *Generation, next Generation, floor int64) bool {
-	if old == nil {
-		return next.Number >= floor
+// preserves reports a conversion that keeps the old application files at
+// the accepted generation's number, or starts at the floor when none was.
+func (v GenerationView) preserves(next Generation) bool {
+	if v.Accepted == nil {
+		return next.Number >= v.Floor
 	}
-	return next.Number == max(1, old.Number) && SameLegacyPayload(*old, next)
-}
-
-// SameLegacyPayload compares the application files embedded in a generation.
-func SameLegacyPayload(old, next Generation) bool {
-	if len(next.Files) != len(old.Files)+1 {
-		return false
-	}
-	prefix := GenerationDir(next.Number) + "/legacy"
-	for name, ref := range old.Files {
-		if next.Files[path.Join(prefix, name)] != ref {
-			return false
-		}
-	}
-	return true
+	return next.Number == max(1, v.Accepted.Number) && next.Embeds(*v.Accepted)
 }
 
 // VerifyGeneration checks the marker and every file it names before the
 // queue accepts a save. open returns only verified bytes.
 func VerifyGeneration(ctx context.Context, expected Generation, open func(context.Context, string, Ref) (*os.File, error)) (float64, error) {
-	ref, ok := expected.Files[GenerationMarker]
-	if !ok || ref.SizeBytes > maxMarkerBytes {
+	markerRef, ok := expected.Files[GenerationMarker]
+	if !ok || markerRef.SizeBytes > maxMarkerBytes {
 		return 0, ErrGenerationInvalid
 	}
-	f, err := open(ctx, GenerationMarker, ref)
-	if err != nil {
-		return 0, err
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxMarkerBytes+1))
-	if err = errors.Join(err, f.Close()); err != nil {
-		return 0, err
-	}
-	marker, err := DecodeMarker(data)
-	if err != nil {
-		return 0, err
-	}
-	if !sameGeneration(expected, marker.Checkpoint.Generation) {
-		return 0, ErrGenerationConflict
-	}
-	for name, ref := range expected.Files {
-		if name == GenerationMarker {
-			continue
-		}
-		if f, err = open(ctx, name, ref); err == nil {
-			err = f.Close()
-		}
+	// The marker first: a conflicting save is refused before its files are read.
+	var saveSeconds float64
+	names := slices.DeleteFunc(slices.Sorted(maps.Keys(expected.Files)), func(n string) bool { return n == GenerationMarker })
+	for _, name := range append([]string{GenerationMarker}, names...) {
+		f, err := open(ctx, name, expected.Files[name])
 		if err != nil {
 			return 0, err
 		}
+		if name == GenerationMarker {
+			saveSeconds, err = markerMatches(f, expected)
+		}
+		if err = errors.Join(err, f.Close()); err != nil {
+			return 0, err
+		}
 	}
-	return marker.Checkpoint.SaveSeconds, ctx.Err()
+	return saveSeconds, ctx.Err()
+}
+
+func markerMatches(f io.Reader, expected Generation) (float64, error) {
+	data, err := io.ReadAll(io.LimitReader(f, maxMarkerBytes+1))
+	if err != nil {
+		return 0, err
+	}
+	m, err := DecodeMarker(data)
+	if err != nil {
+		return 0, err
+	}
+	if !m.Checkpoint.Equal(expected) {
+		return 0, ErrGenerationConflict
+	}
+	return m.Checkpoint.SaveSeconds, nil
 }
 
 // RestoreGeneration fetches a generation into an attempt-private directory,
@@ -255,20 +264,26 @@ func RestoreGeneration(ctx context.Context, dir string, expected Generation, fet
 	if _, ok := expected.Files[GenerationMarker]; !ok {
 		return ErrGenerationInvalid
 	}
-	names := slices.DeleteFunc(slices.Sorted(maps.Keys(expected.Files)), func(name string) bool { return name == GenerationMarker })
-	for _, name := range append(names, GenerationMarker) {
+	order := slices.SortedFunc(maps.Keys(expected.Files), func(a, b string) int {
+		return cmp.Or(cmp.Compare(boolRank(a == GenerationMarker), boolRank(b == GenerationMarker)), strings.Compare(a, b))
+	})
+	for _, name := range order {
 		if err := fetch(ctx, expected.Files[name], filepath.Join(dir, name)); err != nil {
 			return err
 		}
 	}
-	marker, err := ReadMarker(dir)
-	if err != nil {
-		return err
+	m, err := ReadMarker(dir)
+	if err == nil && !m.Checkpoint.Equal(expected) {
+		err = ErrGenerationConflict
 	}
-	if !sameGeneration(marker.Checkpoint.Generation, expected) {
-		return ErrGenerationConflict
+	return cmp.Or(err, ctx.Err())
+}
+
+func boolRank(b bool) int {
+	if b {
+		return 1
 	}
-	return ctx.Err()
+	return 0
 }
 
 type CheckpointTransfer struct {
@@ -299,7 +314,7 @@ func (x CheckpointTransfer) Publish(ctx context.Context, generation Generation, 
 	return WriteGenerationAck(x.Dir, CheckpointProtocol, generation)
 }
 
-// SendGeneration sends each file of a generation from dir.
+// SendGeneration sends each file of a generation, in name order, from dir.
 func SendGeneration(ctx context.Context, dir string, generation Generation, send func(context.Context, *os.File, Ref) error) error {
 	if err := generation.Files.Validate(); err != nil {
 		return err
@@ -310,27 +325,35 @@ func SendGeneration(ctx context.Context, dir string, generation Generation, send
 	}
 	defer root.Close()
 	for _, name := range slices.Sorted(maps.Keys(generation.Files)) {
-		f, err := OpenRegular(root, SentName(name))
-		if err != nil {
-			return err
-		}
-		if err := errors.Join(send(ctx, f, generation.Files[name]), f.Close()); err != nil {
+		if err := sendOne(ctx, root, name, generation.Files[name], send); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func sendOne(ctx context.Context, root *os.Root, name string, ref Ref, send func(context.Context, *os.File, Ref) error) error {
+	f, err := OpenRegular(root, SentName(name))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return send(ctx, f, ref)
+}
+
+// WriteGenerationAck records, for the application's helper, the generation
+// the queue accepted.
 func WriteGenerationAck(dir, protocol string, generation Generation) error {
-	ref, ok := generation.Files[GenerationMarker]
+	marker, ok := generation.Files[GenerationMarker]
 	if !ok {
 		return ErrGenerationInvalid
 	}
-	data, err := json.Marshal(struct {
+	type ack struct {
 		Protocol   string `json:"protocol"`
 		Generation int64  `json:"generation"`
 		Marker     Ref    `json:"marker"`
-	}{protocol, generation.Number, ref})
+	}
+	data, err := json.Marshal(ack{protocol, generation.Number, marker})
 	if err != nil {
 		return err
 	}
@@ -349,7 +372,7 @@ type LegacyError struct {
 	Err   error
 }
 
-func (e *LegacyError) Error() string { return e.Phase + ": " + e.Err.Error() }
+func (e *LegacyError) Error() string { return fmt.Sprintf("%s: %v", e.Phase, e.Err) }
 func (e *LegacyError) Unwrap() error { return e.Err }
 
 // CaptureLegacy copies a predecessor-layout save into an empty private stage,
@@ -466,50 +489,60 @@ func CaptureLegacy(ctx context.Context, source, stage, layout string, jobRoot bo
 	return save, syncTree(ctx, dst, save.Files)
 }
 
-// legacyNumber reads an optional myce_checkpoint.generation from saved JSON.
+// legacyNumber reads an optional myce_checkpoint.generation from saved JSON;
+// a save without one reports zero.
 func legacyNumber(data []byte) (int64, error) {
-	var save, meta map[string]json.RawMessage
-	var number int64
-	if json.Unmarshal(data, &save) != nil || json.Unmarshal(save["myce_checkpoint"], &meta) != nil || meta["generation"] == nil {
+	var save struct {
+		Checkpoint *struct {
+			Generation json.RawMessage `json:"generation"`
+		} `json:"myce_checkpoint"`
+	}
+	if json.Unmarshal(data, &save) != nil || save.Checkpoint == nil || save.Checkpoint.Generation == nil {
 		return 0, nil
 	}
-	if json.Unmarshal(meta["generation"], &number) != nil || number <= 0 {
+	var n int64
+	if json.Unmarshal(save.Checkpoint.Generation, &n) != nil || n <= 0 {
 		return 0, ErrGenerationInvalid
 	}
-	return number, nil
+	return n, nil
 }
 
-// copyBetween copies one file between roots, opened once for copy and hash.
+// copyBetween copies one file between roots through a single open of the
+// source, which is hashed as it is copied.
 func copyBetween(ctx context.Context, src, dst *os.Root, name string, expected *Ref, limit int64, reserve func(int64) (func(), error)) (Ref, error) {
 	if err := mkdirs(dst, path.Dir(name)); err != nil {
 		return Ref{}, err
 	}
-	f, err := OpenRegular(src, name)
+	in, err := OpenRegular(src, name)
 	if err != nil {
 		return Ref{}, err
 	}
-	defer f.Close()
-	release := func() {}
-	defer func() { release() }()
-	return CopyInput(ctx, f, filepath.Join(dst.Name(), name), expected, InputOptions{Admit: func(size int64) error {
+	defer in.Close()
+	var releases []func()
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
+	admit := func(size int64) error {
 		if limit >= 0 && size > limit {
 			return ErrGenerationInvalid
 		}
 		if reserve == nil {
 			return nil
 		}
-		var err error
-		release, err = reserve(size)
-		if release == nil {
-			release = func() {}
+		release, err := reserve(size)
+		if release != nil {
+			releases = append(releases, release)
 		}
 		return err
-	}})
+	}
+	return CopyInput(ctx, in, filepath.Join(dst.Name(), name), expected, InputOptions{Admit: admit})
 }
 
-// InstallLegacy publishes a captured save as a generation. The numbered
-// folder appears whole, and the previous marker stays current until the
-// final rename.
+// InstallLegacy publishes a captured save as a generation numbered at least
+// number. The numbered folder appears whole, and the previous marker stays
+// current until the final rename.
 func InstallLegacy(ctx context.Context, dest, captured, layout string, save Generation, number int64) (err error) {
 	defer func() {
 		if err != nil {
@@ -524,63 +557,77 @@ func InstallLegacy(ctx context.Context, dest, captured, layout string, save Gene
 		return err
 	}
 	defer root.Close()
-	// An interrupted install or older worker can leave a numbered folder
-	// without a marker; leave it until an accepted save retires it.
-	for {
-		if _, err := root.Lstat(GenerationDir(number)); errors.Is(err, os.ErrNotExist) {
-			break
-		} else if err != nil {
-			return err
-		}
-		if number == math.MaxInt64 {
-			return ErrGenerationInvalid
-		}
-		number++
-	}
-	dir, stage := GenerationDir(number), ".generation-"+rand.Text()+".tmp"
-	if err := root.Mkdir(stage, 0700); err != nil {
+	if number, err = unusedNumber(root, number); err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, root.RemoveAll(stage)) }()
-	if err := os.Rename(captured, filepath.Join(dest, stage, "legacy")); err != nil {
+	folder := GenerationDir(number)
+	staging := tempName(".generation-") + ".tmp"
+	if err := root.Mkdir(staging, 0700); err != nil {
 		return err
 	}
-	if err := syncDir(root, stage); err != nil {
+	defer func() { err = errors.Join(err, root.RemoveAll(staging)) }()
+	if err := os.Rename(captured, filepath.Join(dest, staging, "legacy")); err != nil {
 		return err
 	}
-	var marker Marker
-	marker.Protocol = CheckpointProtocol
-	files := make(Manifest, len(save.Files))
-	for name, ref := range save.Files {
-		files[path.Join(dir, "legacy", name)] = ref
+	if err := syncDir(root, staging); err != nil {
+		return err
 	}
-	marker.Checkpoint.Generation = Generation{Number: number, Files: files}
-	marker.Checkpoint.LegacyNumber, marker.Checkpoint.LegacyLayout = &save.Number, layout
-	data, err := json.Marshal(marker)
+	data, err := legacyMarker(save, number, layout)
 	if err != nil {
 		return err
 	}
-	if len(data) > maxMarkerBytes {
-		return ErrGenerationInvalid
-	}
-	record := stage + ".marker.tmp"
-	if err := writeRecord(root, record, data, 0600, true); err != nil {
+	marker := staging + ".marker.tmp"
+	if err := writeRecord(root, marker, data, 0600, true); err != nil {
 		return err
 	}
-	defer root.Remove(record)
-	if err := ctx.Err(); err != nil {
+	defer root.Remove(marker)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := root.Rename(staging, folder); err != nil {
 		return err
 	}
-	if err := root.Rename(stage, dir); err != nil {
-		return err
+	err = syncDir(root, ".")
+	if err == nil {
+		err = root.Rename(marker, GenerationMarker)
 	}
-	if err := syncDir(root, "."); err != nil {
-		return errors.Join(err, root.RemoveAll(dir))
-	}
-	if err := root.Rename(record, GenerationMarker); err != nil {
-		return errors.Join(err, root.RemoveAll(dir))
+	if err != nil {
+		return errors.Join(err, root.RemoveAll(folder))
 	}
 	return syncDir(root, ".")
+}
+
+// unusedNumber skips numbered folders an interrupted install or an older
+// worker left without a marker; an accepted save retires them later.
+func unusedNumber(root *os.Root, number int64) (int64, error) {
+	for {
+		_, err := root.Lstat(GenerationDir(number))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return number, nil
+		case err != nil:
+			return 0, err
+		case number == math.MaxInt64:
+			return 0, ErrGenerationInvalid
+		}
+		number++
+	}
+}
+
+func legacyMarker(save Generation, number int64, layout string) ([]byte, error) {
+	var m Marker
+	m.Protocol = CheckpointProtocol
+	m.Checkpoint.Number = number
+	m.Checkpoint.Files = Manifest{}
+	for name, ref := range save.Files {
+		m.Checkpoint.Files[path.Join(GenerationDir(number), "legacy", name)] = ref
+	}
+	m.Checkpoint.LegacyNumber, m.Checkpoint.LegacyLayout = &save.Number, layout
+	data, err := json.Marshal(m)
+	if err == nil && len(data) > maxMarkerBytes {
+		err = ErrGenerationInvalid
+	}
+	return data, err
 }
 
 // MaterializeFiles fills a private stage with the named files of source,
@@ -599,7 +646,8 @@ func MaterializeFiles(ctx context.Context, source, stage string, files Manifest)
 		return err
 	}
 	defer dst.Close()
-	for name, ref := range files {
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		ref := files[name]
 		if _, err := copyBetween(ctx, src, dst, name, &ref, -1, nil); err != nil {
 			return err
 		}
@@ -607,17 +655,18 @@ func MaterializeFiles(ctx context.Context, source, stage string, files Manifest)
 	return syncTree(ctx, dst, files)
 }
 
-// syncTree syncs every directory that holds files, deepest first.
+// syncTree syncs every directory holding files, deepest first, and the root.
 func syncTree(ctx context.Context, root *os.Root, files Manifest) error {
-	dirs := map[string]bool{".": true}
+	dirs := []string{"."}
 	for name := range files {
-		for dir := filepath.Dir(name); !dirs[dir]; dir = filepath.Dir(dir) {
-			dirs[dir] = true
+		for dir := filepath.Dir(name); dir != "."; dir = filepath.Dir(dir) {
+			dirs = append(dirs, dir)
 		}
 	}
-	for _, dir := range slices.Backward(slices.Sorted(maps.Keys(dirs))) {
-		if err := ctx.Err(); err != nil {
-			return err
+	slices.Sort(dirs)
+	for _, dir := range slices.Backward(slices.Compact(dirs)) {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if err := syncDir(root, dir); err != nil {
 			return err

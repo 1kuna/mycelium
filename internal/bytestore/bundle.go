@@ -17,7 +17,7 @@ import (
 )
 
 // Bundle is a file tree staged from one identity: a manifest of files, a
-// single file, or an archive unpacked to a manifest it produces.
+// single file, or an archive unpacked to the manifest it produces.
 type Bundle struct {
 	Key           string // The cache key, independent of where the bytes come from.
 	Files         Manifest
@@ -28,8 +28,10 @@ type Bundle struct {
 	LoadManifest  func(context.Context) (Manifest, error) // The source manifest, read only on a cold build.
 }
 
-// BundleCache builds bundles under Dir/<key>/data, sharing build and use
-// locks with predecessor workers. The callbacks fence each step for its owner.
+// BundleCache builds bundles in Dir. A built bundle is Dir/<key> holding
+// data/ (read-only), ready.json (its manifest) and verified.json (a witness
+// of the tree when it was last hashed). Build and use locks, stage names and
+// reservations are shared on disk with predecessor workers.
 type BundleCache struct {
 	Cache
 	Fetch        func(ctx context.Context, name string, ref Ref, dest string) error
@@ -47,99 +49,103 @@ type bundleRecord struct {
 	Recovery json.RawMessage `json:"recovery,omitempty"`
 }
 
-// AcquireBundle returns the bundle's data directory and holds its use lock
+// AcquireBundle returns the bundle's data directory, holding its use lock
 // until release. Only owners of this key wait for its build.
 func (c BundleCache) AcquireBundle(ctx context.Context, bundle Bundle) (string, func(), error) {
 	if !validHash(bundle.Key) {
-		return "", nil, errors.New("file requires lowercase SHA-256 and nonnegative size")
+		return "", nil, errBadRef
 	}
 	if err := os.MkdirAll(c.LockDir, 0700); err != nil {
 		return "", nil, err
 	}
-	use, err := c.lock(ctx, bundle.Key+".use", syscall.LOCK_SH, true)
+	release, err := c.lock(ctx, bundle.Key+".use", syscall.LOCK_SH, true)
 	if err != nil {
 		return "", nil, err
 	}
-	dir, err := c.prepare(ctx, bundle)
+	data, err := c.shared(ctx, bundle)
 	if err != nil {
-		return "", nil, errors.Join(err, use.Close())
+		release()
+		return "", nil, err
 	}
-	return dir, func() { _ = use.Close() }, nil
+	return data, release, nil
 }
 
-func (c BundleCache) prepare(ctx context.Context, bundle Bundle) (string, error) {
-	build, err := c.lock(ctx, bundle.Key+".build", syscall.LOCK_EX, true)
+// shared returns the built bundle, building it under its key's build lock.
+func (c BundleCache) shared(ctx context.Context, bundle Bundle) (string, error) {
+	release, err := c.lock(ctx, bundle.Key+".build", syscall.LOCK_EX, true)
 	if err != nil {
 		return "", err
 	}
-	defer build.Close()
-	root, err := os.OpenRoot(c.Dir)
+	defer release()
+	dir, err := os.OpenRoot(c.Dir)
 	if err != nil {
 		return "", err
 	}
-	defer root.Close()
-	if _, err := root.Lstat(bundle.Key); err == nil {
-		dir, files, err := c.ready(ctx, root, bundle.Key, bundle)
+	defer dir.Close()
+	switch _, err := dir.Lstat(bundle.Key); {
+	case err == nil:
+		data, files, err := c.check(ctx, dir, bundle.Key, bundle)
 		if err == nil && c.OnReady != nil {
 			c.OnReady(true, files)
 		}
-		return dir, err
-	} else if !errors.Is(err, os.ErrNotExist) {
+		return data, err
+	case !errors.Is(err, os.ErrNotExist):
 		return "", err
 	}
-	// Older workers built in a disposable directory under the same build lock.
-	if _, err := root.Lstat(bundle.Key + ".partial"); err == nil && c.DiscardTree != nil {
+	// Older workers built in Dir/<key>.partial under the same build lock.
+	switch _, err := dir.Lstat(bundle.Key + ".partial"); {
+	case err == nil && c.DiscardTree != nil:
 		if err := c.DiscardTree(ctx, filepath.Join(c.Dir, bundle.Key+".partial")); err != nil {
 			return "", err
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
 		return "", err
 	}
-	name, _ := json.Marshal("input-stage:" + bundle.Key)
-	stageKey := RefOf(name).SHA256
-	stageBuild, err := c.lock(ctx, stageKey+".build", syscall.LOCK_EX, true)
+	label, _ := json.Marshal("input-stage:" + bundle.Key)
+	stageKey := RefOf(label).SHA256
+	releaseStage, err := c.lock(ctx, stageKey+".build", syscall.LOCK_EX, true)
 	if err != nil {
 		return "", err
 	}
-	defer stageBuild.Close()
+	defer releaseStage()
 	stage := stageKey + ".partial"
-	// A crashed predecessor's reservation no longer owns these bytes; retire
+	// A crashed predecessor's reservation no longer owns these bytes. Retire
 	// it before extraction resets the prefix another admission measures.
-	if err := c.withLock(ctx, "admission", func() error { return removeIfPresent(root, stageKey+".reservation") }); err != nil {
+	if err := c.withLock(ctx, "admission", func() error { return removeIfPresent(dir, stageKey+".reservation") }); err != nil {
 		return "", err
 	}
-	if err := mkdirs(root, stage); err != nil {
-		return "", err
+	records := map[string][]byte{"resume": []byte(bundle.Key)}
+	if len(bundle.Recovery) > 0 {
+		records["recovery.json"] = bundle.Recovery
 	}
-	if err := writeRecord(root, filepath.Join(stage, "resume"), []byte(bundle.Key), 0600, true); err != nil {
-		return "", err
-	}
-	if len(bundle.Recovery) != 0 {
-		if err := writeRecord(root, filepath.Join(stage, "recovery.json"), bundle.Recovery, 0600, true); err != nil {
-			return "", err
+	err = mkdirs(dir, stage)
+	for _, name := range slices.Sorted(maps.Keys(records)) {
+		if err == nil {
+			err = writeRecord(dir, filepath.Join(stage, name), records[name], 0600, true)
 		}
 	}
-	_, err = c.build(ctx, root, stage, bundle, func(files Manifest) error {
+	if err != nil {
+		return "", err
+	}
+	_, err = c.build(ctx, dir, stage, bundle, func(files Manifest) error {
 		if c.BeforeCommit != nil {
 			if err := c.BeforeCommit(ctx); err != nil {
 				return err
 			}
 		}
-		if err := c.withLock(ctx, "admission", func() error {
-			if err := ctx.Err(); err != nil {
-				return err
+		err := c.withLock(ctx, "admission", func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			return root.Rename(stage, bundle.Key)
-		}); err != nil {
-			return err
+			return dir.Rename(stage, bundle.Key)
+		})
+		if err == nil {
+			err = syncDir(dir, ".")
 		}
-		if err := syncDir(root, "."); err != nil {
-			return err
-		}
-		if c.OnReady != nil {
+		if err == nil && c.OnReady != nil {
 			c.OnReady(false, files)
 		}
-		return nil
+		return err
 	})
 	if err != nil {
 		return "", err
@@ -147,69 +153,71 @@ func (c BundleCache) prepare(ctx context.Context, bundle Bundle) (string, error)
 	return filepath.Join(c.Dir, bundle.Key, "data"), nil
 }
 
-// PreparePrivate builds the bundle at an attempt's private path, which the
-// attempt owns along with its execution fence.
+// PreparePrivate builds the bundle at an attempt's private path name, which
+// the attempt owns along with its execution fence.
 func (c BundleCache) PreparePrivate(ctx context.Context, bundle Bundle, name string) (string, error) {
-	if !validName(name) || filepath.Base(name) != name {
+	if !validName(name) || strings.Contains(name, "/") {
 		return "", errors.New("invalid private input name")
 	}
 	if err := os.MkdirAll(c.Dir, 0700); err != nil {
 		return "", err
 	}
-	root, err := os.OpenRoot(c.Dir)
+	dir, err := os.OpenRoot(c.Dir)
 	if err != nil {
 		return "", err
 	}
-	defer root.Close()
-	if err := mkdirs(root, name); err != nil {
+	defer dir.Close()
+	if err := mkdirs(dir, name); err != nil {
 		return "", err
 	}
-	return c.build(ctx, root, name, bundle, nil)
+	return c.build(ctx, dir, name, bundle, nil)
 }
 
-// build fills stage/data unless stage/ready.json already records it, checks
-// it and calls publish.
-func (c BundleCache) build(ctx context.Context, root *os.Root, stage string, bundle Bundle, publish func(Manifest) error) (string, error) {
-	ready := filepath.Join(stage, "ready.json")
-	_, err := readBundle(root, ready)
-	if malformed := new(json.SyntaxError); errors.As(err, &malformed) {
-		if err := root.Remove(ready); err != nil {
-			return "", err
+// build makes stage/data hold the bundle, unless stage/ready.json says it
+// does already, checks it and hands its manifest to publish.
+func (c BundleCache) build(ctx context.Context, dir *os.Root, stage string, bundle Bundle, publish func(Manifest) error) (string, error) {
+	record := filepath.Join(stage, "ready.json")
+	_, err := readBundle(dir, record)
+	var torn *json.SyntaxError
+	if errors.As(err, &torn) {
+		err = dir.Remove(record)
+		if err == nil {
+			err = os.ErrNotExist
 		}
-		err = os.ErrNotExist
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		err = c.fill(ctx, root, stage, bundle)
+		err = c.fill(ctx, dir, stage, bundle)
 	}
 	if err != nil {
 		return "", err
 	}
-	path, files, err := c.ready(ctx, root, stage, bundle)
-	if err != nil {
-		return "", err
+	data, files, err := c.check(ctx, dir, stage, bundle)
+	if err == nil && bundle.Archive != "" {
+		err = removeIfPresent(dir, filepath.Join(stage, "archive"))
 	}
-	if bundle.Archive != "" {
-		if err := removeIfPresent(root, filepath.Join(stage, "archive")); err != nil {
-			return "", err
-		}
-	}
-	if publish != nil {
+	if err == nil && publish != nil {
 		err = publish(files)
 	}
-	return path, err
+	if err != nil {
+		return "", err
+	}
+	return data, nil
 }
 
-func (c BundleCache) fill(ctx context.Context, root *os.Root, stage string, bundle Bundle) error {
+// fill admits the bundle's bytes and unpacks them into stage. Damaged bytes
+// discard the stage so the next try starts clean.
+func (c BundleCache) fill(ctx context.Context, dir *os.Root, stage string, bundle Bundle) error {
 	if bundle.LoadManifest != nil {
-		var err error
-		if bundle.Files, err = bundle.LoadManifest(ctx); err != nil {
+		files, err := bundle.LoadManifest(ctx)
+		if err != nil {
 			return err
 		}
+		bundle.Files = files
 	}
 	data := filepath.Join(stage, "data")
 	if bundle.Archive != "" {
 		// A discarded extraction must never count toward the reservation.
-		if _, err := root.Lstat(data); err == nil {
+		if _, err := dir.Lstat(data); err == nil {
 			if err := c.DiscardTree(ctx, filepath.Join(c.Dir, data)); err != nil {
 				return err
 			}
@@ -229,189 +237,197 @@ func (c BundleCache) fill(ctx context.Context, root *os.Root, stage string, bund
 			return err
 		}
 	}
-	err := c.unpack(ctx, root, stage, bundle)
+	files, err := c.unpack(ctx, dir, stage, bundle)
+	if err == nil {
+		err = c.seal(ctx, dir, stage, files, bundle.Recovery)
+	}
 	if errors.Is(err, ErrIntegrity) && c.DiscardTree != nil {
 		err = errors.Join(err, c.DiscardTree(context.WithoutCancel(ctx), filepath.Join(c.Dir, stage)))
 	}
 	return err
 }
 
-func (c BundleCache) unpack(ctx context.Context, root *os.Root, stage string, bundle Bundle) error {
+// unpack writes the bundle's files to stage/data and returns its manifest.
+func (c BundleCache) unpack(ctx context.Context, dir *os.Root, stage string, bundle Bundle) (Manifest, error) {
 	data := filepath.Join(stage, "data")
-	files := bundle.Files
-	switch {
-	case len(files) > 0:
-		if err := files.Validate(); err != nil {
-			return err
+	if len(bundle.Files) > 0 {
+		if err := bundle.Files.Validate(); err != nil {
+			return nil, err
 		}
-		for _, name := range slices.Sorted(maps.Keys(files)) {
+		for _, name := range slices.Sorted(maps.Keys(bundle.Files)) {
 			target := filepath.Join(data, name)
-			if err := mkdirs(root, filepath.Dir(target)); err != nil {
-				return err
+			if err := mkdirs(dir, filepath.Dir(target)); err != nil {
+				return nil, err
 			}
-			if err := c.fetch(ctx, root, name, target, files[name]); err != nil {
-				return err
+			if err := c.fetch(ctx, dir, name, target, bundle.Files[name]); err != nil {
+				return nil, err
 			}
 		}
-	case bundle.Archive == "":
-		if err := c.fetch(ctx, root, ".", data, bundle.Source); err != nil {
-			return err
-		}
-		files = Manifest{".": bundle.Source}
-	default:
-		archive := filepath.Join(stage, "archive")
-		err := c.fetch(ctx, root, ".", archive, bundle.Source)
-		if err == nil {
-			err = verifyAt(ctx, root, archive, bundle.Source)
-		}
-		if err == nil {
-			files, err = extract(ctx, root, archive, data, bundle.Archive, bundle.UnpackedBytes)
-		}
-		if err != nil {
-			return err
-		}
+		return bundle.Files, nil
 	}
-	if err := c.freeze(ctx, root, data); err != nil {
+	if bundle.Archive == "" {
+		return Manifest{".": bundle.Source}, c.fetch(ctx, dir, ".", data, bundle.Source)
+	}
+	archive := filepath.Join(stage, "archive")
+	if err := c.fetch(ctx, dir, ".", archive, bundle.Source); err != nil {
+		return nil, err
+	}
+	if err := verifyAt(ctx, dir, archive, bundle.Source); err != nil {
+		return nil, err
+	}
+	return extract(ctx, dir, archive, data, bundle.Archive, bundle.UnpackedBytes)
+}
+
+// seal makes the tree read-only, hashes it against files, then records the
+// witness and the manifest, the manifest last.
+func (c BundleCache) seal(ctx context.Context, dir *os.Root, stage string, files Manifest, recovery json.RawMessage) error {
+	data := filepath.Join(stage, "data")
+	if err := c.freeze(ctx, dir, data); err != nil {
 		return err
 	}
-	signature, err := TreeSignature(filepath.Join(c.Dir, data), true)
+	witness, err := TreeSignature(filepath.Join(c.Dir, data), true)
 	if err != nil {
 		return err
 	}
-	if err := verifyTree(ctx, root, data, files); err != nil {
+	if err := verifyTree(ctx, dir, data, files); err != nil {
 		return err
 	}
-	if err := writeRecord(root, filepath.Join(stage, "verified.json"), []byte(signature), 0600, true); err != nil {
+	if err := writeRecord(dir, filepath.Join(stage, "verified.json"), []byte(witness), 0600, true); err != nil {
 		return err
 	}
-	record, err := json.Marshal(bundleRecord{files, bundle.Recovery})
+	record, err := json.Marshal(bundleRecord{Files: files, Recovery: recovery})
 	if err != nil {
 		return err
 	}
-	return writeRecord(root, filepath.Join(stage, "ready.json"), record, 0400, true)
+	return writeRecord(dir, filepath.Join(stage, "ready.json"), record, 0400, true)
 }
 
-func (c BundleCache) fetch(ctx context.Context, root *os.Root, name, target string, ref Ref) error {
-	if info, err := root.Lstat(target); err == nil && info.Mode().IsRegular() && info.Size() == ref.SizeBytes {
-		return verifyAt(ctx, root, target, ref)
+// fetch reuses a complete file left by an earlier try once its bytes check
+// out, and otherwise asks the caller's source for it.
+func (c BundleCache) fetch(ctx context.Context, dir *os.Root, name, target string, ref Ref) error {
+	info, err := dir.Lstat(target)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != ref.SizeBytes {
+		return c.Fetch(ctx, name, ref, filepath.Join(c.Dir, target))
 	}
-	return c.Fetch(ctx, name, ref, filepath.Join(c.Dir, target))
+	return verifyAt(ctx, dir, target, ref)
 }
 
-func readBundle(root *os.Root, name string) (bundleRecord, error) {
+func readBundle(dir *os.Root, name string) (bundleRecord, error) {
 	var record bundleRecord
-	data, err := readRecord(root, name, 1<<62)
-	if err == nil {
-		err = json.Unmarshal(data, &record)
+	data, err := readRecord(dir, name, 1<<40)
+	if err != nil {
+		return record, err
 	}
-	return record, err
+	return record, json.Unmarshal(data, &record)
 }
 
-// ready checks a built bundle against its record. A tree whose signature
-// still matches its witness is not hashed again.
-func (c BundleCache) ready(ctx context.Context, root *os.Root, dir string, bundle Bundle) (string, Manifest, error) {
-	record, err := readBundle(root, filepath.Join(dir, "ready.json"))
+// check accepts a built bundle that matches what was asked for. Its tree is
+// hashed again only when the witness no longer matches.
+func (c BundleCache) check(ctx context.Context, dir *os.Root, built string, bundle Bundle) (string, Manifest, error) {
+	record, err := readBundle(dir, filepath.Join(built, "ready.json"))
 	if err != nil {
 		return "", nil, err
 	}
-	single := Manifest{".": bundle.Source}
-	if record.Files == nil || len(bundle.Files) > 0 && !maps.Equal(bundle.Files, record.Files) ||
-		len(bundle.Files) == 0 && bundle.Archive == "" && bundle.LoadManifest == nil && !maps.Equal(record.Files, single) {
+	asked := bundle.Files
+	if len(asked) == 0 && bundle.Archive == "" && bundle.LoadManifest == nil {
+		asked = Manifest{".": bundle.Source}
+	}
+	if record.Files == nil || len(asked) > 0 && !maps.Equal(asked, record.Files) {
 		return "", nil, ErrIntegrity
 	}
-	data := filepath.Join(dir, "data")
-	signature, err := TreeSignature(filepath.Join(c.Dir, data), true)
+	data := filepath.Join(built, "data")
+	witness, err := TreeSignature(filepath.Join(c.Dir, data), true)
 	if err != nil {
 		return "", nil, err
 	}
-	witness := filepath.Join(dir, "verified.json")
-	if seen, err := readRecord(root, witness, 256); err != nil || string(seen) != signature {
-		if dir == bundle.Key && c.CheckChanged != nil {
+	recorded := filepath.Join(built, "verified.json")
+	if seen, err := readRecord(dir, recorded, 256); err != nil || string(seen) != witness {
+		if built == bundle.Key && c.CheckChanged != nil {
 			if err := c.CheckChanged(); err != nil {
 				return "", nil, err
 			}
 		}
-		if err := verifyTree(ctx, root, data, record.Files); err != nil {
+		if err := verifyTree(ctx, dir, data, record.Files); err != nil {
 			return "", nil, err
 		}
-		if err := writeRecord(root, witness, []byte(signature), 0600, true); err != nil {
+		if err := writeRecord(dir, recorded, []byte(witness), 0600, true); err != nil {
 			return "", nil, err
 		}
 	}
-	now := c.Now()
-	if err := root.Chtimes(filepath.Join(dir, "ready.json"), now, now); err != nil {
+	at := c.Now()
+	if err := dir.Chtimes(filepath.Join(built, "ready.json"), at, at); err != nil {
 		return "", nil, err
 	}
 	return filepath.Join(c.Dir, data), record.Files, nil
 }
 
-// verifyTree checks that dir holds exactly files.
-func verifyTree(ctx context.Context, root *os.Root, dir string, files Manifest) error {
-	if ref, single := files["."]; single && len(files) == 1 {
-		return verifyAt(ctx, root, dir, ref)
+// verifyTree checks that tree holds exactly files: "." names a tree that is
+// a single file.
+func verifyTree(ctx context.Context, dir *os.Root, tree string, files Manifest) error {
+	if single, ok := files["."]; ok && len(files) == 1 {
+		return verifyAt(ctx, dir, tree, single)
 	}
 	if err := files.Validate(); err != nil {
 		return err
 	}
-	seen := 0
-	err := fs.WalkDir(root.FS(), dir, func(name string, entry fs.DirEntry, err error) error {
+	unseen := maps.Clone(files)
+	err := fs.WalkDir(dir.FS(), tree, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
-		ref, ok := files[strings.TrimPrefix(name, dir+"/")]
+		rel := strings.TrimPrefix(name, tree+"/")
+		ref, ok := unseen[rel]
 		if !ok {
 			return ErrIntegrity
 		}
-		seen++
-		return verifyAt(ctx, root, name, ref)
+		delete(unseen, rel)
+		return verifyAt(ctx, dir, name, ref)
 	})
-	if err == nil && seen != len(files) {
-		err = ErrIntegrity
+	if err == nil && len(unseen) > 0 {
+		return ErrIntegrity
 	}
 	return err
 }
 
-// freeze makes the tree read-only, directories last.
-func (c BundleCache) freeze(ctx context.Context, root *os.Root, dir string) error {
-	progress := ctx.Err
-	if c.Progress != nil {
-		progress = func() error { return c.Progress(ctx) }
+// freeze makes files read-only, keeping execute bits, then directories,
+// deepest first, syncing each.
+func (c BundleCache) freeze(ctx context.Context, dir *os.Root, tree string) error {
+	progress := func() error {
+		if c.Progress != nil {
+			return c.Progress(ctx)
+		}
+		return ctx.Err()
 	}
 	var dirs []string
-	err := fs.WalkDir(root.FS(), dir, func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err := fs.WalkDir(dir.FS(), tree, func(name string, entry fs.DirEntry, err error) error {
+		if err == nil {
+			err = progress()
 		}
-		if err := progress(); err != nil {
-			return err
-		}
-		if entry.IsDir() {
+		if err != nil || entry.IsDir() {
 			dirs = append(dirs, name)
-			return nil
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return ErrIntegrity
 		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() {
-			return ErrIntegrity
-		}
-		return root.Chmod(name, 0400|info.Mode().Perm()&0111)
+		return dir.Chmod(name, 0400|info.Mode().Perm()&0111)
 	})
-	for _, name := range slices.Backward(dirs) {
-		if err == nil {
-			err = progress()
-		}
-		if err == nil {
-			err = errors.Join(root.Chmod(name, 0500), syncDir(root, name))
+	for i := len(dirs) - 1; i >= 0 && err == nil; i-- {
+		if err = progress(); err == nil {
+			err = errors.Join(dir.Chmod(dirs[i], 0500), syncDir(dir, dirs[i]))
 		}
 	}
 	return err
 }
 
-// TreeSignature records each entry's inode and change time with its size,
-// mode and mtime, in the witness format predecessors wrote.
-func TreeSignature(dir string, immutable bool) (string, error) {
+// TreeSignature identifies a tree without reading it: each entry's name,
+// size, mode, mtime, inode and change time, in the witness format earlier
+// releases wrote. immutable refuses anything writable, linked or special.
+func TreeSignature(tree string, immutable bool) (string, error) {
 	type entry struct {
 		Name   string
 		Size   int64
@@ -421,23 +437,24 @@ func TreeSignature(dir string, immutable bool) (string, error) {
 		Change timespec
 	}
 	var entries []entry
-	err := filepath.WalkDir(dir, func(name string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(tree, func(name string, d os.DirEntry, err error) error {
+		var info os.FileInfo
+		if err == nil {
+			info, err = d.Info()
+		}
 		if err != nil {
 			return err
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
+		mode := info.Mode()
+		if mode&os.ModeSymlink != 0 || immutable && (mode&0222 != 0 || !mode.IsDir() && !mode.IsRegular()) {
+			return ErrIntegrity
 		}
-		st, change, ok := stat(info)
+		st, change, ok := statOf(info)
 		if !ok {
 			return errors.New("bundle change time unavailable")
 		}
-		if info.Mode()&os.ModeSymlink != 0 || immutable && (!info.IsDir() && !info.Mode().IsRegular() || info.Mode().Perm()&0222 != 0) {
-			return ErrIntegrity
-		}
-		rel, err := filepath.Rel(dir, name)
-		entries = append(entries, entry{rel, info.Size(), info.Mode(), info.ModTime().UnixNano(), uint64(st.Ino), change})
+		rel, err := filepath.Rel(tree, name)
+		entries = append(entries, entry{rel, info.Size(), mode, info.ModTime().UnixNano(), uint64(st.Ino), change})
 		return err
 	})
 	if err != nil {
@@ -447,30 +464,29 @@ func TreeSignature(dir string, immutable bool) (string, error) {
 	return RefOf(data).SHA256, err
 }
 
-func extract(ctx context.Context, root *os.Root, archive, dir, format string, limit int64) (Manifest, error) {
-	f, err := OpenRegular(root, archive)
+// extract unpacks a tar or tar.gz archive into a new directory, allowing
+// only directories and regular files within limit bytes in total.
+func extract(ctx context.Context, dir *os.Root, archive, into, format string, limit int64) (Manifest, error) {
+	f, err := OpenRegular(dir, archive)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	var stream io.Reader = reader{ctx, f}
-	switch format {
-	case "tar.gz":
-		zip, err := gzip.NewReader(stream)
+	if format == "tar.gz" {
+		unzipped, err := gzip.NewReader(stream)
 		if err != nil {
 			return nil, err
 		}
-		defer zip.Close()
-		stream = zip
-	case "tar":
-	default:
+		defer unzipped.Close()
+		stream = unzipped
+	} else if format != "tar" {
 		return nil, errors.New("unsupported bundle archive format")
 	}
-	if err := root.Mkdir(dir, 0700); err != nil {
+	if err := dir.Mkdir(into, 0700); err != nil {
 		return nil, err
 	}
-	members := tar.NewReader(reader{ctx, stream})
-	files := Manifest{}
+	members, files := tar.NewReader(reader{ctx, stream}), Manifest{}
 	for {
 		h, err := members.Next()
 		if err == io.EOF {
@@ -480,34 +496,35 @@ func extract(ctx context.Context, root *os.Root, archive, dir, format string, li
 			return nil, err
 		}
 		name := strings.TrimSuffix(strings.TrimPrefix(h.Name, "./"), "/")
-		if name == "" && h.Typeflag == tar.TypeDir {
+		isDir := h.Typeflag == tar.TypeDir
+		switch {
+		case isDir && name == "":
 			continue
-		}
-		if !validName(name) {
+		case !validName(name):
 			return nil, errors.New("invalid bundle member path")
-		}
-		dest := filepath.Join(dir, name)
-		if h.Typeflag == tar.TypeDir {
-			if err := mkdirs(root, dest); err != nil {
+		case isDir:
+			if err := mkdirs(dir, filepath.Join(into, name)); err != nil {
 				return nil, err
 			}
 			continue
-		}
-		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA || h.Size < 0 || h.Size > limit {
+		case h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA || h.Size < 0 || h.Size > limit:
 			return nil, errors.New("invalid bundle member type or size")
 		}
 		limit -= h.Size
-		if err := mkdirs(root, filepath.Dir(dest)); err != nil {
+		if files[name], err = writeMember(ctx, dir, filepath.Join(into, name), os.FileMode(h.Mode)&0111, members, h.Size); err != nil {
 			return nil, err
 		}
-		out, err := root.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600|os.FileMode(h.Mode)&0111)
-		if err != nil {
-			return nil, err
-		}
-		ref, err := Copy(ctx, out, members, h.Size)
-		if err := errors.Join(err, out.Sync(), out.Close()); err != nil {
-			return nil, err
-		}
-		files[name] = ref
 	}
+}
+
+func writeMember(ctx context.Context, dir *os.Root, name string, exec os.FileMode, src io.Reader, size int64) (Ref, error) {
+	if err := mkdirs(dir, filepath.Dir(name)); err != nil {
+		return Ref{}, err
+	}
+	out, err := dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600|exec)
+	if err != nil {
+		return Ref{}, err
+	}
+	ref, err := Copy(ctx, out, src, size)
+	return ref, errors.Join(err, out.Sync(), out.Close())
 }

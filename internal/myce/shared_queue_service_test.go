@@ -260,7 +260,7 @@ func TestSharedQueueMemberServiceRemoteAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := second.client.UploadFile(ctx, seed, ref); err != nil {
+	if err := second.client.uploadPath(ctx, seed, ref, ""); err != nil {
 		t.Fatal(err)
 	}
 	s.Files = FileManifest{"seed": ref}

@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"mycelium/internal/bytestore"
@@ -28,51 +27,56 @@ const (
 	fileStoreResume
 )
 
-// Only explicit store decisions are refusals. A resumable exchange recovers
-// by checking the blob and the accepted offset.
-func classifyFileStoreResponse(status int, code string) fileTransferState {
-	switch code {
-	case "status_unavailable", "request_capacity_unavailable", "queue_stopping", "shared_file_store_unready", "shared_queue_control_retry", "file_blob_unavailable":
-		if status == http.StatusServiceUnavailable {
-			return fileStoreResume
+// fileStoreCodes classifies the queue's file error codes. Only explicit
+// store decisions are refusals; a resumable exchange recovers by checking
+// the blob and its accepted offset. busyCodes resume only as a 503.
+var fileStoreCodes, busyCodes = func() (map[string]fileTransferState, map[string]bool) {
+	codes := map[string]fileTransferState{}
+	for state, names := range map[fileTransferState]string{
+		fileStoreResume:     "file_upload_interrupted file_upload_locked file_upload_not_found file_upload_offset_mismatch",
+		fileTransferPending: "checkpoint_mirror_pending request_stale",
+		fileTransferRefused: "file_store_capacity file_store_unavailable file_input_claim_required input_blob_missing " +
+			"input_blob_corrupt input_blob_unavailable file_upload_unavailable file_upload_conflict file_upload_integrity " +
+			"file_upload_invalid file_upload_method_unsupported file_upload_version_unsupported file_upload_size_exceeded " +
+			"checkpoint_mirror_unavailable result_expired authentication_required job_spec_invalid request_invalid request_budget_invalid",
+	} {
+		for _, name := range strings.Fields(names) {
+			codes[name] = state
 		}
-	case "file_upload_interrupted", "file_upload_locked", "file_upload_not_found", "file_upload_offset_mismatch":
+	}
+	busy := map[string]bool{}
+	for _, name := range strings.Fields("status_unavailable request_capacity_unavailable queue_stopping shared_file_store_unready shared_queue_control_retry file_blob_unavailable") {
+		busy[name] = true
+	}
+	return codes, busy
+}()
+
+func classifyFileStoreResponse(status int, code string) fileTransferState {
+	if !busyCodes[code] {
+		return fileStoreCodes[code]
+	}
+	if status == http.StatusServiceUnavailable {
 		return fileStoreResume
-	case "checkpoint_mirror_pending", "request_stale":
-		return fileTransferPending
-	case "file_store_capacity", "file_store_unavailable", "file_input_claim_required",
-		"input_blob_missing", "input_blob_corrupt", "input_blob_unavailable",
-		"file_upload_unavailable", "file_upload_conflict", "file_upload_integrity", "file_upload_invalid",
-		"file_upload_method_unsupported", "file_upload_version_unsupported", "file_upload_size_exceeded",
-		"checkpoint_mirror_unavailable", "result_expired", "authentication_required", "job_spec_invalid", "request_invalid", "request_budget_invalid":
-		return fileTransferRefused
 	}
 	return 0
 }
 
-// fileStoreSpaceRefusal reports a refusal that freeing store space relieves.
-func fileStoreSpaceRefusal(err error) bool {
-	var he *HTTPError
-	return errors.As(err, &he) && he.Code == "file_store_capacity"
-}
-
-func fileTransferError(res *http.Response, message string, now time.Time) error {
-	// HEAD has no body; older queues may send the code only in JSON.
-	var body struct {
-		Code  string `json:"code"`
-		Error string `json:"error"`
-	}
+// fileTransferError reads a refusal from a file route. HEAD has no body, and
+// older queues may send the code only in the JSON body.
+func fileTransferError(res *http.Response, fallback string, now time.Time) error {
+	var body struct{ Code, Error string }
 	if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&body) != nil {
-		body.Code, body.Error = "", ""
+		body = struct{ Code, Error string }{}
 	}
-	code := cmp.Or(body.Code, res.Header.Get("X-Myce-Error-Code"))
-	if classifyFileStoreResponse(res.StatusCode, code) == fileTransferRefused {
-		message = cmp.Or(body.Error, rejectionMessages[code], message)
+	failure := &HTTPError{Status: res.StatusCode, Code: cmp.Or(body.Code, res.Header.Get("X-Myce-Error-Code")),
+		Message: fallback, RetryAfter: retryAfter(res.Header.Get("Retry-After"), now)}
+	if classifyFileStoreResponse(failure.Status, failure.Code) == fileTransferRefused {
+		failure.Message = cmp.Or(body.Error, rejectionMessages[failure.Code], fallback)
 	}
-	if !publicErrorCode(code) && code != "request_failed" {
-		code = ""
+	if failure.Code != "request_failed" && !publicErrorCode(failure.Code) {
+		failure.Code = ""
 	}
-	return &HTTPError{Status: res.StatusCode, Code: code, Message: message, RetryAfter: retryAfter(res.Header.Get("Retry-After"), now)}
+	return failure
 }
 
 // File transfers have no whole-request deadline, since files have no size
@@ -92,82 +96,81 @@ const (
 
 func (c Client) fileIdle() time.Duration { return cmp.Or(c.transferIdle, fileTransferIdle) }
 
+// idleConn fails a read or write after idle without progress.
 type idleConn struct {
 	net.Conn
 	idle time.Duration
 }
 
-func (c idleConn) Read(p []byte) (int, error) {
-	_ = c.SetReadDeadline(time.Now().Add(c.idle))
-	n, err := c.Conn.Read(p)
-	return n, c.stalled(err)
-}
+func (c idleConn) Read(p []byte) (int, error) { return c.timed(c.SetReadDeadline, c.Conn.Read, p) }
 
-func (c idleConn) Write(p []byte) (int, error) {
-	_ = c.SetWriteDeadline(time.Now().Add(c.idle))
-	n, err := c.Conn.Write(p)
-	return n, c.stalled(err)
-}
+func (c idleConn) Write(p []byte) (int, error) { return c.timed(c.SetWriteDeadline, c.Conn.Write, p) }
 
-func (c idleConn) stalled(err error) error {
-	if timeout := net.Error(nil); errors.As(err, &timeout) && timeout.Timeout() {
-		return fmt.Errorf("%w: no network progress for %s", errFileTransferStalled, c.idle)
+func (c idleConn) timed(deadline func(time.Time) error, io func([]byte) (int, error), p []byte) (int, error) {
+	deadline(time.Now().Add(c.idle))
+	n, err := io(p)
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		err = fmt.Errorf("%w: no network progress for %s", errFileTransferStalled, c.idle)
 	}
-	return err
+	return n, err
 }
 
-// fileHTTP is the caller's client with an idle check on every connection.
+// fileHTTP is the caller's client, without a whole-request timeout or
+// redirects, and with an idle check on each connection it dials.
 func (c Client) fileHTTP() *http.Client {
-	hc := http.Client{}
+	var hc http.Client
 	if c.HTTP != nil {
 		hc = *c.HTTP
 	}
 	hc.Timeout = 0
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	base, ok := hc.Transport.(*http.Transport)
-	if hc.Transport == nil {
-		base, ok = clientTransport, true
-	}
-	if !ok {
+	var base *http.Transport
+	switch t := hc.Transport.(type) {
+	case nil:
+		base = clientTransport
+	case *http.Transport:
+		base = t
+	default:
 		return &hc // A test or custom transport owns its connections.
 	}
-	transport, idle := base.Clone(), c.fileIdle()
-	dial := transport.DialContext
-	if dial == nil {
-		dial = (&net.Dialer{Timeout: idle, KeepAlive: 30 * time.Second}).DialContext
+	idle := c.fileIdle()
+	dialer := base.DialContext
+	if dialer == nil {
+		dialer = (&net.Dialer{Timeout: idle, KeepAlive: 30 * time.Second}).DialContext
 	}
+	transport := base.Clone()
+	transport.ResponseHeaderTimeout = 0
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := dial(ctx, network, address)
+		conn, err := dialer(ctx, network, address)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", errFileTransferDial, err)
 		}
 		return idleConn{conn, idle}, nil
 	}
-	transport.ResponseHeaderTimeout = 0
 	hc.Transport = transport
 	return &hc
 }
 
-// fileRequest sends one file exchange with the caller's credential and the
-// attempt or submission it belongs to. Reads use the shared retry policy;
-// upload writes reconcile their own offsets.
+// fileRequest sends one file exchange. Reads retry under the shared read
+// policy; uploads reconcile their own offsets instead.
 func (c Client) fileRequest(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error) {
 	defer c.publication.request(c.clock(), method, path)()
-	if c.singleAttempt || !idempotentRead(method, path) || body != nil {
+	read := idempotentRead(method, path) && body == nil
+	if !read || c.singleAttempt {
 		return c.fileRequestOnce(ctx, method, path, body, headers)
 	}
-	var response *http.Response
-	err := c.retryWithin(ctx, func(ctx context.Context, one Client) error {
-		var err error
-		if response, err = one.fileRequestOnce(ctx, method, path, nil, headers); err != nil || !retryReadStatus(response.StatusCode) {
-			return err
+	var res *http.Response
+	err := c.retryWithin(ctx, func(ctx context.Context, one Client) (err error) {
+		res, err = one.fileRequestOnce(ctx, method, path, nil, headers)
+		if err == nil && retryReadStatus(res.StatusCode) {
+			err = fileTransferError(res, "file read failed", c.clock().Now())
+			res.Body.Close()
+			res = nil
 		}
-		failure := fileTransferError(response, "file read failed", c.clock().Now())
-		response.Body.Close()
-		response = nil
-		return failure
+		return err
 	}, RetryStatusRead, nil)
-	return response, err
+	return res, err
 }
 
 func (c Client) fileRequestOnce(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error) {
@@ -178,95 +181,84 @@ func (c Client) fileRequestOnce(ctx context.Context, method, path string, body i
 	}
 	fileStoreSubmissionHeaders(ctx, req)
 	req.Header.Set("Authorization", "Bearer "+c.Token)
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
 	if method == http.MethodPatch {
-		// Ask for progress while a large final upload is placed.
-		req.Header.Set("X-Myce-Upload-Progress", (c.fileIdle() / 4).String())
+		// Ask for 102 progress while a large final upload is placed.
 		req.Header.Set("X-Myce-Upload-Finalizing", "1")
+		req.Header.Set("X-Myce-Upload-Progress", (c.fileIdle() / 4).String())
 	}
-	response, err := c.doQueueRequest(c.fileHTTP(), req, idempotentRead(method, path))
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	res, err := c.doQueueRequest(c.fileHTTP(), req, idempotentRead(method, path))
 	if err != nil {
-		return nil, fmt.Errorf("file transfer connection failed: %w", err)
+		err = fmt.Errorf("file transfer connection failed: %w", err)
 	}
-	return response, nil
+	return res, err
 }
 
 func (c Client) transfer() bytestore.Transfer {
-	return bytestore.Transfer{
-		Request: c.fileRequest,
-		Error:   func(r *http.Response, message string) error { return fileTransferError(r, message, c.clock().Now()) },
-	}
+	return bytestore.Transfer{Request: c.fileRequest, Error: func(res *http.Response, fallback string) error {
+		return fileTransferError(res, fallback, c.clock().Now())
+	}}
 }
 
 // PreflightFileStore asks the queue whether a manifest fits before uploading it.
 func (c Client) PreflightFileStore(ctx context.Context, files FileManifest) error {
-	return c.Call(ctx, http.MethodPost, "/api/files/preflight", files, nil)
+	return c.Call(ctx, http.MethodPost, filePreflightPath, files, nil)
 }
 
 func (c Client) HasFile(ctx context.Context, ref FileRef) (err error) {
 	done := stagingMeasure(ctx, stageBlobHead)
 	defer func() { done(err) }()
-	present, err := c.transfer().Has(ctx, ref)
-	if err == nil && !present {
-		err = &HTTPError{Status: http.StatusNotFound, Message: "file unavailable"}
-	}
-	if err == nil {
-		c.publication.confirm(ref)
-	}
-	return err
-}
-
-func (c Client) UploadFile(ctx context.Context, path string, ref FileRef) error {
-	return c.uploadFile(ctx, path, ref, "")
-}
-
-// UploadJobInput uploads a submission's input file.
-func (c Client) UploadJobInput(ctx context.Context, path string, ref FileRef) error {
-	return c.uploadFile(ctx, path, ref, jobInputUploadPurpose)
-}
-
-// UploadJobInputFile uploads from a handle the caller owns, without reopening
-// a pathname. Its bytes must still be ref.
-func (c Client) UploadJobInputFile(ctx context.Context, f *os.File, ref FileRef) error {
-	if actual, err := bytestore.Identify(ctx, f); err != nil || actual != ref {
-		return cmp.Or(err, errors.New("file changed before upload"))
-	}
-	return c.uploadFileReader(ctx, f, ref, jobInputUploadPurpose)
-}
-
-func (c Client) uploadFile(ctx context.Context, path string, ref FileRef, purpose string) error {
-	if err := verifyFile(ctx, path, ref); err != nil {
+	if present, err := c.transfer().Has(ctx, ref); err != nil {
 		return err
+	} else if !present {
+		return &HTTPError{Status: http.StatusNotFound, Message: "file unavailable"}
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	c.publication.confirm(ref)
+	return nil
+}
+
+// uploadPath uploads the file at path, opened once and checked to still
+// hold ref before any byte is sent.
+func (c Client) uploadPath(ctx context.Context, path string, ref FileRef, purpose string) error {
+	measured := stagingMeasure(ctx, stageVerify)
+	f, err := bytestore.OpenPath(path)
 	if err != nil {
+		measured(err)
 		return err
 	}
 	defer f.Close()
-	return c.uploadFileReader(ctx, f, ref, purpose)
+	held, err := bytestore.Identify(ctx, f)
+	if err == nil && held != ref {
+		err = bytestore.ErrIntegrity
+	}
+	if measured(err); err != nil {
+		return err
+	}
+	return c.upload(ctx, f, ref, purpose)
 }
 
-// uploadFileReader sends a file, resuming after a cut connection from the
-// queue's durable offset until the owner's context ends.
-func (c Client) uploadFileReader(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string) error {
-	if s, ok := ctx.Value(fileStoreSubmissionKey{}).(Spec); ok && ctx.Value(fileStoreAttemptKey{}) == nil {
-		// Earlier queues may require a claim for each input.
-		var claim struct {
-			ID string `json:"id"`
-		}
-		if err := c.Call(ctx, http.MethodPost, "/api/files/input-claims", map[string]any{"project": s.Project, "class": s.Class, "file": ref}, &claim); err != nil {
+type acceptedOffsetKey struct{}
+
+// upload sends a file, resuming from the queue's durable offset after each
+// transient failure until the owner's context ends. An input for a
+// submission first takes the claim earlier queues ask for.
+func (c Client) upload(ctx context.Context, src io.ReadSeeker, ref FileRef, purpose string) error {
+	if id := fileIdentityOf(ctx); id.submission != nil && id.attempt == nil {
+		var claim struct{ ID string }
+		request := map[string]any{"project": id.submission.Project, "class": id.submission.Class, "file": ref}
+		if err := c.Call(ctx, http.MethodPost, "/api/files/input-claims", request, &claim); err != nil {
 			return err
 		}
 		ctx = context.WithValue(ctx, fileInputClaimKey{}, claim.ID)
 	}
-	transfer := c.transfer()
-	report, _ := ctx.Value(jobInputUploadProgressKey{}).(func(JobInputUploadProgress))
-	transfer.Accepted = func(offset int64) {
+	reportAccepted, _ := ctx.Value(acceptedOffsetKey{}).(func(int64))
+	sender := c.transfer()
+	sender.Accepted = func(offset int64) {
 		c.publication.acceptOffset(ref, offset, c.clock().Now())
-		if report != nil {
-			report(JobInputUploadProgress{ReadThrough: offset, ConfirmedOffset: &offset})
+		if reportAccepted != nil {
+			reportAccepted(offset)
 		}
 	}
 	var backoff retryBackoff
@@ -274,58 +266,56 @@ func (c Client) uploadFileReader(ctx context.Context, f io.ReadSeeker, ref FileR
 		if err := c.ownerError(ctx); err != nil {
 			return err
 		}
-		started := c.clock().Now()
-		err := transfer.Send(ctx, f, ref, purpose)
+		began := c.clock().Now()
+		err := sender.Send(ctx, src, ref, purpose)
 		if err == nil {
 			c.publication.confirm(ref)
+			return nil
 		}
-		if err == nil || c.singleAttempt || !retryTransient(err) {
+		if c.singleAttempt || !retryTransient(err) {
 			return err
 		}
 		c.publication.failed(err)
-		if stopped := c.pause(ctx, backoff.next(err, c.clock().Now().Sub(started), c.Jitter)); stopped != nil {
+		wait := backoff.next(err, c.clock().Now().Sub(began), c.Jitter)
+		if stopped := c.pause(ctx, wait); stopped != nil {
 			return &clientRetryStopped{err, stopped}
 		}
 	}
 }
 
-// A resumable upload also probes the blob and its accepted offset with HEAD.
-func retryFileUpload(err error) bool { return retryTransient(err) || retryFileRead(err) }
-
+// retryFileRead retries a read unless the local disk failed.
 func retryFileRead(err error) bool {
-	var local *fs.PathError
-	return !errors.Is(err, errFileTransferLocal) && !errors.As(err, &local) && RetryStatusRead(err)
+	var pathErr *fs.PathError
+	if errors.Is(err, errFileTransferLocal) || errors.As(err, &pathErr) {
+		return false
+	}
+	return RetryStatusRead(err)
 }
 
+// retryFileUpload also retries what an upload resumes by probing the blob
+// and its offset with HEAD.
+func retryFileUpload(err error) bool { return retryFileRead(err) || retryTransient(err) }
+
+// DownloadFile downloads a blob, resuming a partial dest.
 func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) error {
-	return c.downloadFile(ctx, ref, dest, bytestore.BlobPath+ref.SHA256)
+	return c.downloadFrom(ctx, ref, dest, "")
 }
 
-func (c Client) downloadFile(ctx context.Context, ref FileRef, dest, endpoint string) (err error) {
+// downloadFrom downloads ref from a route other than the blob route when
+// from is set.
+func (c Client) downloadFrom(ctx context.Context, ref FileRef, dest, from string) (err error) {
 	traceSharedFile(ctx, ref)
-	defer func() { err = tracedSharedError(ctx, err) }()
 	done := stagingMeasure(ctx, stageDownload)
-	defer func() { done(err) }()
+	defer func() {
+		done(err)
+		err = tracedSharedError(ctx, err)
+	}()
 	if c.singleAttempt {
-		return c.transfer().Download(ctx, ref, dest, endpoint)
+		return c.transfer().Download(ctx, ref, dest, from)
 	}
 	return c.retryWithin(ctx, func(ctx context.Context, one Client) error {
-		return one.transfer().Download(ctx, ref, dest, endpoint)
+		return one.transfer().Download(ctx, ref, dest, from)
 	}, retryFileRead, nil)
-}
-
-// JobInputUploadProgress separates local reads from the latest offset the
-// queue confirmed durable. A nil offset means none was observed yet.
-type JobInputUploadProgress struct {
-	ReadThrough     int64
-	ConfirmedOffset *int64
-}
-
-type jobInputUploadProgressKey struct{}
-
-// WithJobInputUploadProgress reports each offset the queue accepts.
-func WithJobInputUploadProgress(ctx context.Context, report func(JobInputUploadProgress)) context.Context {
-	return context.WithValue(ctx, jobInputUploadProgressKey{}, report)
 }
 
 type StagedInput struct {
@@ -341,21 +331,21 @@ type InputImportProgress struct {
 	Shared       bool
 }
 
+// InputImportTransfer is one upload's local reads and the latest offset the
+// queue confirmed durable; nil until one is confirmed.
 type InputImportTransfer struct {
 	SizeBytes       int64  `json:"size_bytes"`
 	ReadThrough     int64  `json:"read_through_bytes"`
 	ConfirmedOffset *int64 `json:"confirmed_offset_bytes,omitempty"`
 }
 
-func (t *InputImportTransfer) observe(p JobInputUploadProgress) {
-	t.ReadThrough = max(t.ReadThrough, p.ReadThrough)
-	if p.ConfirmedOffset != nil {
-		t.ConfirmedOffset = p.ConfirmedOffset
-	}
+func (t *InputImportTransfer) accepted(offset int64) {
+	t.ReadThrough = max(t.ReadThrough, offset)
+	t.ConfirmedOffset = &offset
 }
 
 // ImportStagedInputs preflights a submission, then uploads its inputs,
-// retrying only the incomplete ones.
+// retrying only the ones not yet uploaded.
 func (c Client) ImportStagedInputs(ctx context.Context, spec Spec, inputs map[string]StagedInput, names string, retry func(InputImportProgress, error, time.Duration)) (InputImportProgress, error) {
 	ctx = WithFileStoreSubmission(ctx, spec)
 	progress := InputImportProgress{Phase: "preflight", Input: names, Started: time.Now()}
@@ -363,7 +353,7 @@ func (c Client) ImportStagedInputs(ctx context.Context, spec Spec, inputs map[st
 		progress.Shared = progress.Shared || input.Shared
 	}
 	preflighted, uploaded, current := false, map[string]bool{}, ""
-	err := c.retryOperation(ctx, func(ctx context.Context, one Client) error {
+	step := func(ctx context.Context, one Client) error {
 		if !preflighted {
 			if err := one.PreflightFileStore(ctx, spec.StoredInputFiles()); err != nil {
 				return err
@@ -374,23 +364,26 @@ func (c Client) ImportStagedInputs(ctx context.Context, spec Spec, inputs map[st
 			if uploaded[name] {
 				continue
 			}
-			if progress.Transfer == nil || current != name {
+			if current != name || progress.Transfer == nil {
 				current = name
 				progress = InputImportProgress{Phase: "upload", Input: input.Name, Started: time.Now(), Shared: input.Shared,
 					Transfer: &InputImportTransfer{SizeBytes: input.Ref.SizeBytes}}
 			}
-			if err := one.UploadJobInput(WithJobInputUploadProgress(ctx, progress.Transfer.observe), input.Path, input.Ref); err != nil {
+			watched := context.WithValue(ctx, acceptedOffsetKey{}, progress.Transfer.accepted)
+			if err := one.uploadPath(watched, input.Path, input.Ref, jobInputUploadPurpose); err != nil {
 				return err
 			}
 			uploaded[name] = true
 		}
 		return nil
-	}, func(err error) bool {
-		if !preflighted {
-			return RetryStatusRead(err)
+	}
+	retryable := func(err error) bool {
+		if preflighted {
+			return retryFileUpload(err)
 		}
-		return retryFileUpload(err)
-	}, func(cause error, delay time.Duration) {
+		return RetryStatusRead(err)
+	}
+	err := c.retryOperation(ctx, step, retryable, func(cause error, delay time.Duration) {
 		if retry != nil {
 			retry(progress, cause, delay)
 		}
@@ -398,80 +391,90 @@ func (c Client) ImportStagedInputs(ctx context.Context, spec Spec, inputs map[st
 	return progress, err
 }
 
-// StageLocalInputs uploads the mappings declared from folder and replaces
-// them with content IDs.
+// StageLocalInputs uploads the inputs mapped from folder and replaces the
+// mapping with their content IDs.
 func (c Client) StageLocalInputs(ctx context.Context, spec *Spec, folder string) error {
 	if len(spec.Files) > 0 {
 		return errors.New("files-from cannot be combined with files")
 	}
-	resolved, err := filepath.EvalSymlinks(folder)
+	base, err := filepath.EvalSymlinks(folder)
 	if err == nil {
-		resolved, err = filepath.Abs(resolved)
+		base, err = filepath.Abs(base)
 	}
 	if err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(resolved)
+	dir, err := os.OpenRoot(base)
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer dir.Close()
 	ctx = WithFileStoreSubmission(ctx, *spec)
-	files := FileManifest{}
+	staged := FileManifest{}
 	for name, source := range spec.Inputs {
 		if filepath.IsAbs(source) {
 			return errors.New("input source must be relative")
 		}
-		target, err := filepath.EvalSymlinks(filepath.Join(resolved, source))
+		ref, err := c.uploadFrom(ctx, dir, base, source)
 		if err != nil {
 			return err
 		}
-		relative, err := filepath.Rel(resolved, target)
-		if err != nil || !filepath.IsLocal(relative) {
-			return errors.New("input escapes files-from folder")
-		}
-		file, err := bytestore.OpenRegular(root, relative)
-		if err != nil {
-			return err
-		}
-		ref, err := bytestore.Identify(ctx, file)
-		if err == nil {
-			err = c.UploadJobInputFile(ctx, file, ref)
-		}
-		if err = errors.Join(err, file.Close()); err != nil {
-			return err
-		}
-		files[name] = ref
+		staged[name] = ref
 	}
-	spec.Files, spec.Inputs = files, nil
+	spec.Files, spec.Inputs = staged, nil
 	return nil
 }
 
-func (c Client) UploadLocalFile(ctx context.Context, path string) (FileRef, error) {
-	ref, err := IdentifyFile(path)
+// uploadFrom uploads one input below base through a single open handle,
+// refusing a path that resolves outside base.
+func (c Client) uploadFrom(ctx context.Context, dir *os.Root, base, source string) (FileRef, error) {
+	resolved, err := filepath.EvalSymlinks(filepath.Join(base, source))
 	if err != nil {
 		return FileRef{}, err
 	}
-	return ref, c.UploadFile(ctx, path, ref)
+	rel, err := filepath.Rel(base, resolved)
+	if err != nil || !filepath.IsLocal(rel) {
+		return FileRef{}, errors.New("input escapes files-from folder")
+	}
+	f, err := bytestore.OpenRegular(dir, rel)
+	if err != nil {
+		return FileRef{}, err
+	}
+	defer f.Close()
+	ref, err := bytestore.Identify(ctx, f)
+	if err != nil {
+		return FileRef{}, err
+	}
+	return ref, c.upload(ctx, f, ref, jobInputUploadPurpose)
 }
 
-// DownloadNewFile resumes a verified download and publishes it under an
-// unused name.
+// UploadLocalFile identifies a file and uploads it with no purpose.
+func (c Client) UploadLocalFile(ctx context.Context, path string) (ref FileRef, err error) {
+	if ref, err = IdentifyFile(path); err == nil {
+		err = c.uploadPath(ctx, path, ref, "")
+	}
+	return ref, err
+}
+
+// DownloadNewFile downloads beside dest and links the verified file into
+// place, so dest never exists partly written and is never replaced.
 func (c Client) DownloadNewFile(ctx context.Context, ref FileRef, dest string) error {
-	if _, err := os.Lstat(dest); err == nil {
+	switch _, err := os.Lstat(dest); {
+	case err == nil:
 		return errors.New("destination exists")
-	} else if !os.IsNotExist(err) {
+	case !os.IsNotExist(err):
 		return err
 	}
 	partial := dest + ".myce-partial"
-	if err := c.DownloadFile(ctx, ref, partial); err != nil {
-		return err
+	err := c.DownloadFile(ctx, ref, partial)
+	if err == nil {
+		err = os.Link(partial, dest)
 	}
-	if err := os.Link(partial, dest); err != nil {
-		return err
+	if err == nil {
+		err = os.Remove(partial)
 	}
-	if err := os.Remove(partial); err != nil {
-		return err
+	if err == nil {
+		err = bytestore.SyncDir(filepath.Dir(dest))
 	}
-	return bytestore.SyncDir(filepath.Dir(dest))
+	return err
 }

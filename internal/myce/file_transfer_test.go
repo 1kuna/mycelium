@@ -171,7 +171,7 @@ func TestUploadResumesAfterConnectionLoss(t *testing.T) {
 		return cutAt - offset, cut
 	})
 	path, ref, data := transferPayload(t, size)
-	if err := client.UploadFile(t.Context(), path, ref); err != nil {
+	if _, err := client.UploadLocalFile(t.Context(), path); err != nil {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(t.TempDir(), "copy")
@@ -201,7 +201,7 @@ func TestUploadResumesAfterConnectionLoss(t *testing.T) {
 func TestDownloadResumesFromHeldBytes(t *testing.T) {
 	client, proxy := fileTransferQueue(t, func(*http.Request) (int64, bool) { return 0, false })
 	path, ref, data := transferPayload(t, 3<<20)
-	if err := client.UploadFile(t.Context(), path, ref); err != nil {
+	if _, err := client.UploadLocalFile(t.Context(), path); err != nil {
 		t.Fatal(err)
 	}
 	const held = 1 << 20

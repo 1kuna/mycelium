@@ -114,7 +114,7 @@ var ErrInlineSubmitInterrupted = errors.New("inline submit interrupted before it
 func (r PreparedRun) Submit(ctx context.Context, c Client) (*Job, error) {
 	s := r.Spec
 	if r.manifest != "" {
-		if err := c.UploadJobInput(WithFileStoreSubmission(ctx, s), r.manifest, s.Files[RunOutputManifest]); err != nil {
+		if err := c.uploadPath(WithFileStoreSubmission(ctx, s), r.manifest, s.Files[RunOutputManifest], jobInputUploadPurpose); err != nil {
 			if ctx.Err() != nil {
 				return nil, errors.New("run interrupted before submission; nothing submitted")
 			}

@@ -197,7 +197,7 @@ func TestCheckpointMigrationResumesBothLegacyLayouts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := client.UploadJobInput(ctx, input, ref); err != nil {
+			if err := client.uploadPath(ctx, input, ref, jobInputUploadPurpose); err != nil {
 				t.Fatal(err)
 			}
 			spec.Files = FileManifest{"source.txt": ref}

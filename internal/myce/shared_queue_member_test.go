@@ -340,7 +340,7 @@ func proofBlockingJob(t *testing.T, c Client, dir string) (*Job, func(), func())
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := c.UploadFile(ctx, source, ref); err != nil {
+	if err := c.uploadPath(ctx, source, ref, ""); err != nil {
 		t.Fatal(err)
 	}
 	s.Files = FileManifest{"seed": ref}

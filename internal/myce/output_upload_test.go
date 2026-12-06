@@ -8,7 +8,7 @@ import (
 
 func (c Client) uploadOutputFile(ctx context.Context, path string, ref FileRef) error {
 	if ref.SizeBytes > fileUploadChunkSize {
-		return c.UploadFile(ctx, path, ref)
+		return c.uploadPath(ctx, path, ref, "")
 	}
 	if err := ref.Validate(); err != nil {
 		return err

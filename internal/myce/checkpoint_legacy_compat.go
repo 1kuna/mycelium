@@ -33,7 +33,7 @@ func (q *Queue) publishLegacyCheckpoint(ctx context.Context, p checkpointPublica
 			if ref.SizeBytes > 1<<20 {
 				return errors.New("checkpoint JSON metadata exceeds 1 MiB")
 			}
-			data, err := readStoredFile(q.files, ref)
+			data, err := q.files.readSmall(ref)
 			if err != nil {
 				return err
 			}
@@ -118,7 +118,7 @@ func verifyLocalFirstStore(store *FileStore, save FileCheckpoint) error {
 	if !ok || ref.SizeBytes > 1<<20 {
 		return checkpointRefusal("checkpoint_generation_invalid", "generation manifest missing")
 	}
-	data, err := readStoredFile(store, ref)
+	data, err := store.readSmall(ref)
 	if err != nil {
 		return err
 	}
@@ -136,7 +136,7 @@ func verifyLocalFirstStore(store *FileStore, save FileCheckpoint) error {
 		if name == generationMarker {
 			continue
 		}
-		data, err = readStoredFile(store, ref)
+		data, err = store.readSmall(ref)
 		if err != nil {
 			return err
 		}
@@ -211,7 +211,7 @@ func (w Worker) publishLegacyFileCheckpoint(ctx context.Context, j Job, parent s
 	ctx = withFileStoreAttempt(ctx, j)
 	for name, ref := range save.Files {
 		if err = w.Client.retryCheckpointTransfer(ctx, retryFileUpload, func(c Client) error {
-			return c.UploadFile(ctx, filepath.Join(stage, name), ref)
+			return c.uploadPath(ctx, filepath.Join(stage, name), ref, "")
 		}); err != nil {
 			return 0, err
 		}

@@ -125,7 +125,7 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 	if limit == 0 {
 		limit = 100 << 30
 	}
-	q, err := Open(c.Database, c.Checkpoints, clock, WithLoopbackReceivers(), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, limit, c.FileStore != "" && !c.NASCheckpoints))
+	q, err := Open(c.Database, c.Checkpoints, clock, WithLoopbackReceivers(), WithCheckpointShards(), func(q *Queue) { q.fileStoreProductionReserve = c.FileStoreProductionReserve }, WithFileStore(c.FileStore, limit, c.FileStore != "" && !c.NASCheckpoints))
 	if err != nil {
 		return nil, err
 	}

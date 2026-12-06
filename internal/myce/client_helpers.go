@@ -350,7 +350,7 @@ func (c Client) Run(ctx context.Context, extension string, inputs map[string]str
 		if err != nil {
 			return nil, err
 		}
-		if err = c.UploadJobInput(ctx, source, ref); err != nil {
+		if err = c.uploadPath(ctx, source, ref, jobInputUploadPurpose); err != nil {
 			return nil, err
 		}
 		files[name] = ref

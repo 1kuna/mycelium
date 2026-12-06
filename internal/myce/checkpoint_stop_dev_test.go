@@ -134,7 +134,7 @@ else:
 		t.Fatal(err)
 	}
 	defer blob.Close()
-	if err := client.uploadFileReader(withFileStoreAttempt(ctx, *run), blob, ref, "checkpoint"); !stale(err) {
+	if err := client.upload(withFileStoreAttempt(ctx, *run), blob, ref, "checkpoint"); !stale(err) {
 		t.Fatalf("superseded file upload was accepted: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "resume-exit"), nil, 0600); err != nil {

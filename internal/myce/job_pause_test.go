@@ -77,7 +77,7 @@ func TestJobPauseResumeReopen(t *testing.T) {
 	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
 	client := Client{URL: server.URL, Token: "test"}
 	path, ref := policyInput(t, "immutable input")
-	if err := client.UploadFile(context.Background(), path, ref); err != nil {
+	if err := client.uploadPath(context.Background(), path, ref, ""); err != nil {
 		t.Fatal(err)
 	}
 	s.Files = FileManifest{"input": ref}

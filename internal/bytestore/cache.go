@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -36,316 +35,348 @@ type CacheCapacityError struct {
 }
 
 func (e *CacheCapacityError) Error() string {
-	return fmt.Sprintf("file cache requires %d bytes; %d available (limit %d)", e.Required, e.Available, e.Limit)
+	return "file cache needs " + strconv.FormatInt(e.Required, 10) + " bytes, has " +
+		strconv.FormatInt(e.Available, 10) + " of a " + strconv.FormatInt(e.Limit, 10) + "-byte limit"
 }
 
-func (c Cache) measure(ctx context.Context, phase string) func(error) {
+// phase runs f as one measured staging phase.
+func (c Cache) phase(ctx context.Context, name string, f func() error) error {
 	if c.Measure == nil {
-		return func(error) {}
+		return f()
 	}
-	return c.Measure(ctx, phase)
-}
-
-func (c Cache) count(ctx context.Context, what string) {
-	if c.Count != nil {
-		c.Count(ctx, what)
-	}
-}
-
-// timed runs one measured phase.
-func (c Cache) timed(ctx context.Context, phase string, f func() error) error {
-	done := c.measure(ctx, phase)
+	done := c.Measure(ctx, name)
 	err := f()
 	done(err)
 	return err
 }
 
+func (c Cache) note(ctx context.Context, event string) {
+	if c.Count != nil {
+		c.Count(ctx, event)
+	}
+}
+
+// entryNames are a digest's lock and reservation names, shared on disk with
+// predecessor workers.
+func (c Cache) entryNames(digest string) (lock, reservation string) {
+	lock = c.LockKey + "-" + digest
+	return lock, filepath.Join(c.LockDir, lock+".reservation")
+}
+
 // Stage copies ref to the private path dest, downloading it into the cache
 // first on a miss.
 func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
-	if err := ref.Validate(); err != nil {
-		return err
+	if ref.Validate() != nil {
+		return errBadRef
 	}
-	if err := errors.Join(os.MkdirAll(c.Dir, 0700), os.MkdirAll(c.LockDir, 0700)); err != nil {
-		return err
+	for _, dir := range []string{c.Dir, c.LockDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
 	}
-	var release func()
-	if err := c.timed(ctx, "disk_budget", func() (err error) {
-		release, err = c.Reserve(ctx, filepath.Dir(dest), ref.SizeBytes)
-		return err
-	}); err != nil {
-		return err
-	}
-	defer release()
-	var held []*os.File
+	var releases []func()
 	defer func() {
-		for _, f := range held {
-			f.Close()
+		for _, release := range slices.Backward(releases) {
+			release()
 		}
 	}()
-	for _, l := range []struct{ phase, key string }{{"collection_lock", c.LockKey}, {"cache_lock", c.entryKey(ref.SHA256)}} {
-		mode := syscall.LOCK_SH
-		if l.phase == "cache_lock" {
-			mode = syscall.LOCK_EX
-		}
-		if err := c.timed(ctx, l.phase, func() error {
-			f, err := c.lock(ctx, l.key, mode, true)
-			held = append(held, f)
+	hold := func(name string, f func() (func(), error)) error {
+		return c.phase(ctx, name, func() error {
+			release, err := f()
+			if release != nil {
+				releases = append(releases, release)
+			}
 			return err
-		}); err != nil {
-			return err
-		}
+		})
+	}
+	entryLock, reservation := c.entryNames(ref.SHA256)
+	// Old custodians and collectors take the collection lock exclusively
+	// during takeover; staging shares it and serializes only one digest.
+	if err := hold("disk_budget", func() (func(), error) { return c.Reserve(ctx, filepath.Dir(dest), ref.SizeBytes) }); err != nil {
+		return err
+	}
+	if err := hold("collection_lock", func() (func(), error) { return c.lock(ctx, c.LockKey, syscall.LOCK_SH, true) }); err != nil {
+		return err
+	}
+	if err := hold("cache_lock", func() (func(), error) { return c.lock(ctx, entryLock, syscall.LOCK_EX, true) }); err != nil {
+		return err
 	}
 	blobs := Blobs{c.Dir}
-	var found bool
-	materialize := func() (err error) {
-		found, err = blobs.Materialize(ctx, ref, dest)
+	var hit bool
+	place := func() (err error) {
+		return c.phase(ctx, "placement", func() error {
+			hit, err = blobs.Materialize(ctx, ref, dest)
+			return err
+		})
+	}
+	if err := c.phase(ctx, "cache_lookup", place); err != nil {
 		return err
 	}
-	if err := c.timed(ctx, "cache_lookup", func() error { return c.timed(ctx, "placement", materialize) }); err != nil {
-		return err
+	if hit {
+		c.note(ctx, "hit")
+		return c.touch(ref)
 	}
-	if found {
-		c.count(ctx, "hit")
-		return c.used(ref)
-	}
-	c.count(ctx, "miss")
+	c.note(ctx, "miss")
 	if err := c.Verify(ctx, ref); err != nil {
 		return err
 	}
-	if err := c.timed(ctx, "disk_budget", func() (err error) {
-		release, err = c.Reserve(ctx, c.Dir, ref.SizeBytes)
-		return err
-	}); err != nil {
+	if err := hold("disk_budget", func() (func(), error) { return c.Reserve(ctx, c.Dir, ref.SizeBytes) }); err != nil {
 		return err
 	}
-	defer release()
-	if err := c.timed(ctx, "cache_eviction", func() error {
-		return c.withLock(ctx, c.LockKey+".admission", func() error { return c.admit(ctx, ref) })
+	admission := c.LockKey + ".admission"
+	if err := c.phase(ctx, "cache_eviction", func() error {
+		return c.withLock(ctx, admission, func() error { return c.admit(ctx, ref) })
 	}); err != nil {
 		return err
 	}
 	partial := filepath.Join(c.Dir, ref.SHA256+".partial")
-	downloadErr := c.download(ctx, ref, partial)
-	if err := c.timed(ctx, "cache_publish", func() error {
-		err := c.withLock(context.WithoutCancel(ctx), c.LockKey+".admission", func() error {
-			err := cmp.Or(downloadErr, ctx.Err())
+	fetched := c.download(ctx, ref, partial)
+	if err := c.phase(ctx, "cache_publish", func() error {
+		published := c.withLock(context.WithoutCancel(ctx), admission, func() error {
+			err := cmp.Or(fetched, ctx.Err())
 			if err == nil {
 				err = os.Rename(partial, filepath.Join(c.Dir, ref.SHA256))
 			}
-			if removed := os.Remove(c.reservation(ref.SHA256)); !errors.Is(removed, os.ErrNotExist) {
+			if removed := os.Remove(reservation); !errors.Is(removed, os.ErrNotExist) {
 				err = errors.Join(err, removed)
 			}
 			return err
 		})
-		return errors.Join(err, SyncDir(c.Dir))
+		return errors.Join(published, SyncDir(c.Dir))
 	}); err != nil {
 		return err
 	}
-	if err := c.timed(ctx, "placement", materialize); err != nil {
+	if err := place(); err != nil {
 		return err
 	}
-	if !found {
+	if !hit {
 		return ErrIntegrity
 	}
-	return c.used(ref)
+	return c.touch(ref)
 }
 
-// download fetches into partial and verifies the bytes before the cache
-// name can hold them: Download is only a transport.
+// download fetches into partial, then hashes what arrived before the cache
+// name may hold it: Download is only a transport.
 func (c Cache) download(ctx context.Context, ref Ref, partial string) error {
 	if err := c.Download(ctx, ref, partial); err != nil {
 		return err
 	}
-	return c.timed(ctx, "verify", func() error {
-		root, err := os.OpenRoot(c.Dir)
+	return c.phase(ctx, "verify", func() error {
+		dir, err := os.OpenRoot(c.Dir)
 		if err != nil {
 			return err
 		}
-		defer root.Close()
-		f, err := OpenRegular(root, filepath.Base(partial))
+		defer dir.Close()
+		f, err := OpenRegular(dir, filepath.Base(partial))
 		if err != nil {
 			return err
 		}
-		return errors.Join(verifyOpen(ctx, f, ref), f.Sync(), f.Close(), ctx.Err())
+		defer f.Close()
+		if err := verifyOpen(ctx, f, ref); err != nil {
+			return err
+		}
+		return cmp.Or(f.Sync(), ctx.Err())
 	})
 }
 
-// used restarts a cached blob's age; a private copy already owns its bytes.
-func (c Cache) used(ref Ref) error {
-	now := c.Now()
-	if err := os.Chtimes(filepath.Join(c.Dir, ref.SHA256), now, now); !errors.Is(err, os.ErrNotExist) {
-		return err
+// touch restarts a cached blob's age; a private copy already owns its bytes.
+func (c Cache) touch(ref Ref) error {
+	at := c.Now()
+	err := os.Chtimes(filepath.Join(c.Dir, ref.SHA256), at, at)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return nil
+	return err
 }
 
-func (c Cache) entryKey(hash string) string { return c.LockKey + "-" + hash }
-
-func (c Cache) reservation(hash string) string {
-	return filepath.Join(c.LockDir, c.entryKey(hash)+".reservation")
-}
-
-func (c Cache) withLock(ctx context.Context, key string, f func() error) error {
-	lock, err := c.lock(ctx, key, syscall.LOCK_EX, true)
+func (c Cache) withLock(ctx context.Context, name string, f func() error) error {
+	release, err := c.lock(ctx, name, syscall.LOCK_EX, true)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer release()
 	return f()
 }
 
-// lock takes a file lock under LockDir. Without wait it returns nil, nil
-// when someone else holds the lock.
-func (c Cache) lock(ctx context.Context, name string, mode int, wait bool) (*os.File, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+// lock takes a file lock under LockDir and returns its release. Without
+// wait, a lock someone else holds returns a nil release and no error.
+func (c Cache) lock(ctx context.Context, name string, mode int, wait bool) (func(), error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	f, err := os.OpenFile(filepath.Join(c.LockDir, name), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
+	retry := time.NewTicker(20 * time.Millisecond)
+	defer retry.Stop()
 	for {
-		err := syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB)
-		switch {
+		switch err := syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB); {
 		case err == nil:
-			return f, nil
-		case err != syscall.EWOULDBLOCK && err != syscall.EAGAIN:
-			return nil, errors.Join(err, f.Close())
+			return func() { f.Close() }, nil
+		case !errors.Is(err, syscall.EWOULDBLOCK):
+			f.Close()
+			return nil, err
 		case !wait:
 			return nil, f.Close()
 		}
 		select {
 		case <-ctx.Done():
-			return nil, errors.Join(ctx.Err(), f.Close())
-		case <-time.After(20 * time.Millisecond):
+			f.Close()
+			return nil, ctx.Err()
+		case <-retry.C:
 		}
 	}
 }
 
+// cacheEntry is a file in Dir that admission may evict.
 type cacheEntry struct {
-	name, hash string
-	size       int64
-	used       time.Time
+	name, digest string
+	size         int64
+	used         time.Time
 }
 
-// admit makes room for ref under the admission lock: other downloads'
-// reservations stay committed, and the least recently used entries nobody
-// holds go first. It then publishes the partial and its reservation together.
-func (c Cache) admit(ctx context.Context, ref Ref) error {
+// cacheScan is Dir as admission sees it: bytes on disk, the partial for the
+// digest being admitted, and what other downloads have committed to.
+type cacheScan struct {
+	used, prefix, committed, growth int64
+	evictable                       []cacheEntry
+}
+
+func (c Cache) scan(ctx context.Context, digest string) (cacheScan, error) {
+	var s cacheScan
 	entries, err := os.ReadDir(c.Dir)
 	if err != nil {
-		return err
+		return s, err
 	}
-	var used, prefix, held, growth int64
-	var candidates []cacheEntry
 	for _, entry := range entries {
-		hash, partial := strings.CutSuffix(entry.Name(), ".partial")
+		name := entry.Name()
+		hash, partial := strings.CutSuffix(name, ".partial")
 		if !validHash(hash) {
 			continue // A state marker or another cache family.
 		}
 		info, err := entry.Info()
 		if err != nil {
-			return err
+			return s, err
 		}
-		if !info.Mode().IsRegular() || info.Size() > math.MaxInt64-used {
-			return ErrIntegrity
+		if !info.Mode().IsRegular() || info.Size() > math.MaxInt64-s.used {
+			return s, ErrIntegrity
 		}
-		used += info.Size()
-		if partial && hash == ref.SHA256 {
-			prefix = info.Size()
+		s.used += info.Size()
+		switch {
+		case partial && hash == digest:
+			s.prefix = info.Size()
 			continue
-		}
-		if partial {
-			size, active, err := c.activeReservation(ctx, hash)
+		case partial:
+			committed, active, err := c.reservationOf(ctx, hash)
 			if err != nil {
-				return err
+				return s, err
 			}
 			if active {
-				if size > math.MaxInt64-held {
-					return ErrIntegrity
+				if committed > math.MaxInt64-s.committed {
+					return s, ErrIntegrity
 				}
-				held += size
-				growth += max(0, size-info.Size())
+				s.committed += committed
+				s.growth += max(0, committed-info.Size())
 				continue
 			}
 		}
-		candidates = append(candidates, cacheEntry{entry.Name(), hash, info.Size(), info.ModTime()})
+		s.evictable = append(s.evictable, cacheEntry{name, hash, info.Size(), info.ModTime()})
 	}
-	if prefix > ref.SizeBytes {
+	return s, nil
+}
+
+// admit makes room for ref under the admission lock, evicting the least
+// recently used entries nobody holds, then publishes the partial and its
+// reservation together.
+func (c Cache) admit(ctx context.Context, ref Ref) error {
+	s, err := c.scan(ctx, ref.SHA256)
+	if err != nil {
+		return err
+	}
+	if s.prefix > ref.SizeBytes {
 		return ErrIntegrity
 	}
-	need := ref.SizeBytes - prefix
-	limit, free, err := c.Budget(used)
+	need := ref.SizeBytes - s.prefix
+	limit, free, err := c.Budget(s.used)
 	if err != nil {
 		return err
 	}
-	room := func() int64 { return min(max(0, limit-used)-growth, free-held) }
-	slices.SortFunc(candidates, func(a, b cacheEntry) int {
-		return cmp.Or(a.used.Compare(b.used), strings.Compare(a.name, b.name))
+	room := func() int64 { return min(max(0, limit-s.used)-s.growth, free-s.committed) }
+	slices.SortFunc(s.evictable, func(a, b cacheEntry) int {
+		return cmp.Or(a.used.Compare(b.used), cmp.Compare(a.name, b.name))
 	})
-	for _, entry := range candidates {
-		if need <= room() {
+	for _, entry := range s.evictable {
+		if room() >= need {
 			break
 		}
-		if removed, err := c.evict(ctx, ref.SHA256, entry); err != nil {
+		evicted, err := c.evict(ctx, ref.SHA256, entry)
+		if err != nil {
 			return err
-		} else if removed {
-			c.count(ctx, "evicted")
-			used -= entry.size
-			if limit, free, err = c.Budget(used); err != nil {
-				return err
-			}
+		}
+		if !evicted {
+			continue
+		}
+		c.note(ctx, "evicted")
+		s.used -= entry.size
+		if limit, free, err = c.Budget(s.used); err != nil {
+			return err
 		}
 	}
-	if need > room() {
-		return &CacheCapacityError{need, max(0, room()), limit}
+	if have := room(); have < need {
+		return &CacheCapacityError{Required: need, Available: max(0, have), Limit: limit}
 	}
+	_, reservation := c.entryNames(ref.SHA256)
 	partial, err := os.OpenFile(filepath.Join(c.Dir, ref.SHA256+".partial"), os.O_CREATE|os.O_RDONLY|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		return err
+	if err == nil {
+		err = partial.Close()
 	}
-	if err := partial.Close(); err != nil {
-		return err
+	if err == nil {
+		err = os.WriteFile(reservation, []byte(strconv.FormatInt(ref.SizeBytes, 10)), 0600)
 	}
-	return os.WriteFile(c.reservation(ref.SHA256), []byte(strconv.FormatInt(ref.SizeBytes, 10)), 0600)
+	return err
 }
 
-// activeReservation reads another download's committed size. A reservation
-// whose entry lock is free belongs to a download that ended, and goes.
-func (c Cache) activeReservation(ctx context.Context, hash string) (int64, bool, error) {
-	data, err := os.ReadFile(c.reservation(hash))
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, false, nil
-	}
+// reservationOf reads the size another download committed. A reservation
+// whose entry lock is free outlived its download, and is removed.
+func (c Cache) reservationOf(ctx context.Context, digest string) (int64, bool, error) {
+	entryLock, reservation := c.entryNames(digest)
+	data, err := os.ReadFile(reservation)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
 		return 0, false, err
 	}
-	entry, err := c.lock(ctx, c.entryKey(hash), syscall.LOCK_EX, false)
-	if err != nil {
+	release, err := c.lock(ctx, entryLock, syscall.LOCK_EX, false)
+	switch {
+	case err != nil:
 		return 0, false, err
+	case release != nil:
+		defer release()
+		return 0, false, os.Remove(reservation)
 	}
-	if entry != nil {
-		defer entry.Close()
-		return 0, false, os.Remove(c.reservation(hash))
-	}
-	size, err := strconv.ParseInt(string(data), 10, 64)
-	if err != nil || size < 0 {
+	committed, err := strconv.ParseInt(string(data), 10, 64)
+	if err != nil || committed < 0 {
 		return 0, false, ErrIntegrity
 	}
-	return size, true, nil
+	return committed, true, nil
 }
 
+// evict removes an entry nobody else is staging. The digest being admitted
+// is already held by the caller.
 func (c Cache) evict(ctx context.Context, held string, entry cacheEntry) (bool, error) {
-	if entry.hash != held {
-		owner, err := c.lock(ctx, c.entryKey(entry.hash), syscall.LOCK_EX, false)
-		if err != nil || owner == nil {
+	if entry.digest != held {
+		entryLock, _ := c.entryNames(entry.digest)
+		release, err := c.lock(ctx, entryLock, syscall.LOCK_EX, false)
+		if release == nil {
 			return false, err
 		}
-		defer owner.Close()
+		defer release()
 	}
-	if err := os.Remove(filepath.Join(c.Dir, entry.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
+	err := os.Remove(filepath.Join(c.Dir, entry.name))
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
 	}
-	return true, nil
+	return err == nil, err
 }

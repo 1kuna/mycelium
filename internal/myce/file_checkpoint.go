@@ -68,7 +68,7 @@ func verifyStoredManifest(ctx context.Context, store *FileStore, ready bool, m F
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := store.syncDir(filepath.Join(store.root, "blobs")); err != nil {
+	if err := store.SyncBlobs(); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -146,7 +146,7 @@ func (w Worker) prepareFileCheckpoint(ctx context.Context, j Job, stateDir strin
 			return "", errors.New("resume checkpoint generation mismatch")
 		}
 	}
-	if err = syncModelDirectory(stage); err != nil {
+	if err = syncModelDirectoryContext(context.Background(), stage); err != nil {
 		return "", err
 	}
 	if err = renameStoragePath(ctx, stage, dest); err != nil {

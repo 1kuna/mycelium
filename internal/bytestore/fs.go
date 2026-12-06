@@ -15,129 +15,147 @@ import (
 
 // SyncDir makes a directory's entries durable.
 func SyncDir(dir string) error {
-	f, err := os.Open(dir)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	return errors.Join(f.Sync(), f.Close())
+	defer root.Close()
+	return syncDir(root, ".")
 }
 
-func syncDir(root *os.Root, name string) error {
-	f, err := root.Open(name)
+func syncDir(root *os.Root, name string) (err error) {
+	dir, err := root.Open(name)
 	if err != nil {
 		return err
 	}
-	return errors.Join(f.Sync(), f.Close())
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	return dir.Sync()
 }
 
-// syncParents syncs name and each of its parents up to the root.
-func syncParents(root *os.Root, name string, sync func(*os.Root, string) error) error {
-	for ; ; name = filepath.Dir(name) {
-		if err := sync(root, name); err != nil || name == "." {
+// syncUp syncs name and every directory above it within root.
+func syncUp(root *os.Root, name string, sync func(*os.Root, string) error) error {
+	for {
+		if err := sync(root, name); err != nil {
 			return err
 		}
+		if name == "." {
+			return nil
+		}
+		name = filepath.Dir(name)
 	}
 }
 
-// writeRecord replaces a small file atomically. Durable records are synced
-// with their directory before it returns.
-func writeRecord(root *os.Root, name string, data []byte, mode os.FileMode, durable bool) error {
-	tmp := filepath.Join(filepath.Dir(name), ".record-"+rand.Text()+".tmp")
-	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+func tempName(prefix string) string { return prefix + rand.Text() }
+
+// writeRecord replaces a small file atomically. A durable record is synced
+// with its directory before writeRecord returns.
+func writeRecord(root *os.Root, name string, data []byte, mode os.FileMode, durable bool) (err error) {
+	tmp := filepath.Join(filepath.Dir(name), tempName(".record-")+".tmp")
+	defer root.Remove(tmp)
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
-	defer root.Remove(tmp)
-	_, err = f.Write(data)
-	if err == nil && mode != 0600 {
-		err = f.Chmod(mode)
+	_, werr := f.Write(data)
+	if werr == nil && durable {
+		werr = f.Sync()
+	}
+	if err = errors.Join(werr, f.Close()); err == nil {
+		err = root.Chmod(tmp, mode) // OpenFile's mode passes through the umask.
+	}
+	if err == nil {
+		err = root.Rename(tmp, name)
 	}
 	if err == nil && durable {
-		err = f.Sync()
+		err = syncDir(root, filepath.Dir(name))
 	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	if err := root.Rename(tmp, name); err != nil || !durable {
-		return err
-	}
-	return syncDir(root, filepath.Dir(name))
+	return err
 }
 
+// readRecord reads at most limit bytes of a regular file below root.
 func readRecord(root *os.Root, name string, limit int64) ([]byte, error) {
 	f, err := OpenRegular(root, name)
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(io.LimitReader(f, limit))
-	return data, errors.Join(err, f.Close())
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, limit))
 }
 
-// mkdirs creates each missing directory of name and refuses a component that
-// is anything but a real directory.
+// mkdirs creates each missing directory of name and refuses any component
+// that is not a real directory.
 func mkdirs(root *os.Root, name string) error {
 	if name == "." {
 		return nil
 	}
-	current := ""
-	for _, part := range strings.Split(name, string(filepath.Separator)) {
-		current = filepath.Join(current, part)
-		if err := root.Mkdir(current, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-			return err
+	parts := strings.Split(name, string(filepath.Separator))
+	for i := range parts {
+		dir := filepath.Join(parts[:i+1]...)
+		err := root.Mkdir(dir, 0700)
+		if errors.Is(err, os.ErrExist) {
+			var info os.FileInfo
+			if info, err = root.Lstat(dir); err == nil && !info.IsDir() {
+				err = errors.New("parent is not a real directory")
+			}
 		}
-		if st, err := root.Lstat(current); err != nil {
+		if err != nil {
 			return err
-		} else if !st.IsDir() {
-			return errors.New("parent is not a real directory")
 		}
 	}
 	return nil
 }
 
 func removeIfPresent(root *os.Root, name string) error {
-	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := root.Remove(name); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
 }
 
-// stat returns the platform stat record and inode change time. The change
-// time keeps syscall.Timespec's JSON shape, which on-disk witnesses record.
+// timespec keeps syscall.Timespec's JSON shape, which on-disk witnesses and
+// result stamps record.
 type timespec struct{ Sec, Nsec int64 }
 
-func stat(info os.FileInfo) (*syscall.Stat_t, timespec, bool) {
+// statOf returns a file's stat record and inode change time.
+func statOf(info os.FileInfo) (*syscall.Stat_t, timespec, bool) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return nil, timespec{}, false
 	}
-	fields := reflect.ValueOf(st).Elem()
-	change := fields.FieldByName("Ctim")
-	if !change.IsValid() {
-		change = fields.FieldByName("Ctimespec")
+	for _, field := range []string{"Ctim", "Ctimespec"} { // Linux, Darwin
+		if v := reflect.ValueOf(st).Elem().FieldByName(field); v.IsValid() {
+			return st, timespec{v.FieldByName("Sec").Int(), v.FieldByName("Nsec").Int()}, true
+		}
 	}
-	if !change.IsValid() {
-		return nil, timespec{}, false
-	}
-	return st, timespec{change.FieldByName("Sec").Int(), change.FieldByName("Nsec").Int()}, true
+	return nil, timespec{}, false
 }
 
-func (t timespec) time() time.Time { return time.Unix(t.Sec, t.Nsec) }
+// changeTime is a file's inode change time, where the platform has one.
+func changeTime(info os.FileInfo) (time.Time, bool) {
+	_, change, ok := statOf(info)
+	return time.Unix(change.Sec, change.Nsec), ok
+}
 
 // stage writes src to a fresh temporary name in root, verifies it is ref and
 // syncs it. The caller renames or links the result and removes the name.
 func stage(ctx context.Context, root *os.Root, ref Ref, src io.Reader) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
+	if ctx.Err() != nil {
+		return "", ctx.Err()
 	}
-	name := ".blob-" + rand.Text()
-	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	tmp := tempName(".blob-")
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return "", err
 	}
-	if err := errors.Join(copyExact(ctx, f, src, ref), f.Sync(), f.Close()); err != nil {
-		return "", errors.Join(err, root.Remove(name))
+	err = copyExact(ctx, f, src, ref)
+	if err == nil {
+		err = f.Sync()
 	}
-	return name, nil
+	if err = errors.Join(err, f.Close()); err != nil {
+		root.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
 }
 
 // install is the one blob installation: verified bytes appear under name
@@ -148,20 +166,21 @@ func install(ctx context.Context, root *os.Root, name string, ref Ref, src io.Re
 		return err
 	}
 	defer root.Remove(tmp)
-	if err := ctx.Err(); err != nil {
-		return err
+	if err = ctx.Err(); err == nil {
+		err = root.Rename(tmp, name)
 	}
-	if err := root.Rename(tmp, name); err != nil {
-		return err
+	if err == nil {
+		err = syncDir(root, filepath.Dir(name))
 	}
-	return syncDir(root, filepath.Dir(name))
+	return err
 }
 
-// verifyAt hashes a regular file below root.
+// verifyAt hashes a regular file below root against ref.
 func verifyAt(ctx context.Context, root *os.Root, name string, ref Ref) error {
 	f, err := OpenRegular(root, name)
 	if err != nil {
 		return err
 	}
-	return errors.Join(verifyOpen(ctx, f, ref), f.Close())
+	defer f.Close()
+	return verifyOpen(ctx, f, ref)
 }

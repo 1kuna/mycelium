@@ -372,7 +372,7 @@ func (m *sharedQueueMember) promote(ctx context.Context, turn sharedQueueTurn) s
 	held := make(chan error, 1)
 	go func() { held <- m.holdTurn(hold, turn) }()
 	writer := &sharedQueueWriter{authority: m.authority, turn: turn, sequence: turn.head, timeout: m.timeout}
-	options := append([]QueueOption{WithFileStore(m.cfg.FileStore, m.cfg.FileStoreBytes, true), withUploadLocks(m.uploads)}, m.cfg.Options...)
+	options := append([]QueueOption{WithFileStore(m.cfg.FileStore, m.cfg.FileStoreBytes, true), func(q *Queue) { q.uploadLocks = m.uploads }}, m.cfg.Options...)
 	q, err := openQueue(m.cfg.Database, m.cfg.Checkpoints, m.cfg.Clock, writer, m.lock, options...)
 	if err != nil {
 		stopHold()

@@ -1,19 +1,23 @@
 package bytestore
 
 import (
-	"errors"
 	"os"
 
 	"golang.org/x/sys/unix"
 )
 
+// clone makes name a reflink of src when the volume supports it.
 func clone(root *os.Root, name string, src *os.File) error {
-	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	dst, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	if err := errors.Join(unix.IoctlFileClone(int(f.Fd()), int(src.Fd())), f.Close()); err != nil {
-		return errors.Join(err, root.Remove(name))
+	err = unix.IoctlFileClone(int(dst.Fd()), int(src.Fd()))
+	if closeErr := dst.Close(); err == nil {
+		err = closeErr
 	}
-	return nil
+	if err != nil {
+		root.Remove(name)
+	}
+	return err
 }

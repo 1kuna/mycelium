@@ -3,14 +3,16 @@ package bytestore
 import (
 	"archive/tar"
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -51,20 +53,18 @@ func git(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// SourceInputName is a portable name that does not collide with the names
-// a staged source reserves.
-func SourceInputName(name string) bool {
-	return PortablePath(name) && name != ".myce-source.tar" && name != ".myce-inputs" && !strings.HasPrefix(name, ".myce-inputs/")
+// reservedName is a name the staged source itself uses.
+func reservedName(name string) bool {
+	return name == ".myce-source.tar" || name == ".myce-inputs" || strings.HasPrefix(name, ".myce-inputs/")
 }
 
+// SourceInputName is a portable name that a staged source does not reserve.
+func SourceInputName(name string) bool { return PortablePath(name) && !reservedName(name) }
+
+// valid is a source with exactly one kind, and paths only to scope a Git one.
 func (s Source) valid() bool {
-	modes := 0
-	for _, mode := range []string{s.Git, s.Directory, s.Snapshot} {
-		if mode != "" {
-			modes++
-		}
-	}
-	return modes == 1 && (s.Paths == nil || len(s.Paths) > 0 && s.Git != "")
+	kinds := slices.DeleteFunc([]string{s.Git, s.Directory, s.Snapshot}, func(k string) bool { return k == "" })
+	return len(kinds) == 1 && (s.Paths == nil || s.Git != "" && len(s.Paths) > 0)
 }
 
 func (s Source) adapter(root, name string) bool {
@@ -205,67 +205,79 @@ func (w sourceWriter) copyTar(input io.Reader, adapter string) error {
 // IdentifySource resolves and hashes a source in place, before any staging
 // space is allocated, and returns its identity key.
 func IdentifySource(ctx context.Context, root string, source Source) (Source, string, error) {
-	if !source.valid() {
-		return source, "", errors.New("declare exactly one source")
-	}
 	switch {
+	case !source.valid():
+		return source, "", errors.New("declare exactly one source")
 	case source.Git != "":
-		if source.Git == "HEAD" && !source.AllowDirty {
-			paths := []string{"."}
-			if len(source.Paths) > 0 {
-				var err error
-				if paths, err = cleanPaths(source.Paths); err != nil {
-					return source, "", err
-				}
-				for i := range paths {
-					paths[i] = ":(literal)" + paths[i]
-				}
-			}
-			args := append([]string{"-C", root, "status", "--porcelain", "--untracked-files=normal", "--"}, paths...)
-			args = append(args, ":(exclude).mycelium/receipts")
-			if source.AdapterFile != "" {
-				args = append(args, ":(exclude,literal)"+source.AdapterFile)
-			}
-			dirty, err := git(ctx, args...).Output()
-			if err != nil {
-				return source, "", err
-			}
-			if len(dirty) != 0 {
-				return source, "", errors.New("git HEAD source is dirty; commit it or explicitly allow_dirty")
-			}
-		}
-		tree, err := git(ctx, "-C", root, "rev-parse", "--verify", "--end-of-options", source.Git+"^{tree}").Output()
-		source.Git = strings.TrimSpace(string(tree))
-		if err != nil {
-			return source, "", err
-		}
-		if len(source.Paths) == 0 && source.AdapterFile == "" {
-			return source, "git:" + source.Git, nil
-		}
-		if source.Paths, err = cleanPaths(source.Paths); err != nil {
-			return source, "", err
-		}
-		entries, err := gitEntries(ctx, root, source)
-		return source, "git-paths:" + digest(entries), err
+		return identifyGit(ctx, root, source)
 	case source.Snapshot != "":
 		ref, err := IdentifyPath(ctx, source.snapshotPath(root))
 		return source, "snapshot:" + digest(ref), err
 	}
-	type entry struct {
+	type file struct {
 		Ref  Ref
 		Mode uint32
 	}
-	files := map[string]entry{}
-	err := WalkSourceDirectory(ctx, root, source.Directory, func(name, path string, info os.FileInfo) error {
-		if source.adapter(root, path) {
+	tree := map[string]file{}
+	err := WalkSourceDirectory(ctx, root, source.Directory, func(name, full string, info os.FileInfo) error {
+		if source.adapter(root, full) {
 			return nil
 		}
-		ref, err := IdentifyPath(ctx, path)
-		files[name] = entry{ref, uint32(info.Mode().Perm())}
+		ref, err := IdentifyPath(ctx, full)
+		tree[name] = file{ref, uint32(info.Mode().Perm())}
 		return err
 	})
-	return source, "directory:" + digest(files), err
+	return source, "directory:" + digest(tree), err
 }
+
+// identifyGit pins a Git source to its tree. HEAD must be clean unless the
+// source allows otherwise; a scoped source is keyed by its selected blobs.
+func identifyGit(ctx context.Context, root string, source Source) (Source, string, error) {
+	if source.Git == "HEAD" && !source.AllowDirty {
+		if err := requireClean(ctx, root, source); err != nil {
+			return source, "", err
+		}
+	}
+	tree, err := git(ctx, "-C", root, "rev-parse", "--verify", "--end-of-options", source.Git+"^{tree}").Output()
+	if source.Git = strings.TrimSpace(string(tree)); err != nil {
+		return source, "", err
+	}
+	if source.AdapterFile == "" && len(source.Paths) == 0 {
+		return source, "git:" + source.Git, nil
+	}
+	if source.Paths, err = cleanPaths(source.Paths); err != nil {
+		return source, "", err
+	}
+	entries, err := gitEntries(ctx, root, source)
+	return source, "git-paths:" + digest(entries), err
+}
+
+func requireClean(ctx context.Context, root string, source Source) error {
+	scope := []string{"."}
+	if len(source.Paths) > 0 {
+		paths, err := cleanPaths(source.Paths)
+		if err != nil {
+			return err
+		}
+		scope = scope[:0]
+		for _, p := range paths {
+			scope = append(scope, ":(literal)"+p)
+		}
+	}
+	args := slices.Concat([]string{"-C", root, "status", "--porcelain", "--untracked-files=normal", "--"}, scope,
+		[]string{":(exclude).mycelium/receipts"})
+	if source.AdapterFile != "" {
+		args = append(args, ":(exclude,literal)"+source.AdapterFile)
+	}
+	status, err := git(ctx, args...).Output()
+	if err == nil && len(status) > 0 {
+		err = errors.New("git HEAD source is dirty; commit it or explicitly allow_dirty")
+	}
+	return err
+}
+
+// skippedSource are directory entries a source walk never sends.
+var skippedSource = map[string]bool{".git": true, filepath.Join(".mycelium", "receipts"): true}
 
 // WalkSourceDirectory visits each regular file below directory, skipping
 // .git and .mycelium/receipts and refusing anything else that is not a file.
@@ -273,81 +285,78 @@ func WalkSourceDirectory(ctx context.Context, root, directory string, visit func
 	if !filepath.IsAbs(directory) {
 		directory = filepath.Join(root, directory)
 	}
-	return filepath.WalkDir(directory, func(path string, item os.DirEntry, err error) error {
-		if err == nil {
-			err = ctx.Err()
-		}
+	return filepath.WalkDir(directory, func(full string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		name, err := filepath.Rel(directory, path)
-		if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rel, err := filepath.Rel(directory, full)
+		switch {
+		case err != nil:
 			return err
-		}
-		if name == ".git" || name == filepath.Join(".mycelium", "receipts") {
-			if item.IsDir() {
-				return filepath.SkipDir
-			}
+		case skippedSource[rel] && entry.IsDir():
+			return fs.SkipDir
+		case skippedSource[rel] || entry.IsDir():
 			return nil
 		}
-		if item.IsDir() {
-			return nil
-		}
-		info, err := item.Info()
+		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
 		if !info.Mode().IsRegular() {
 			return errors.New("source requires regular files")
 		}
-		return visit(filepath.ToSlash(name), path, info)
+		return visit(filepath.ToSlash(rel), full, info)
 	})
 }
 
+// cleanPaths returns source.paths sorted and unique, without trailing slashes.
 func cleanPaths(paths []string) ([]string, error) {
 	if paths == nil {
 		return nil, nil
 	}
-	clean := make([]string, len(paths))
-	for i, name := range paths {
-		if clean[i] = strings.TrimSuffix(name, "/"); !PortablePath(clean[i]) {
+	clean := map[string]bool{}
+	for _, p := range paths {
+		p = strings.TrimSuffix(p, "/")
+		if !PortablePath(p) {
 			return nil, errors.New("source.paths requires clean relative paths")
 		}
+		clean[p] = true
 	}
-	slices.Sort(clean)
-	return slices.Compact(clean), nil
+	return slices.Sorted(maps.Keys(clean)), nil
 }
 
 type gitEntry struct{ Name, Mode, Object string }
 
+// gitEntries lists the blobs a scoped source selects: regular files, and
+// symlinks only for an adapter-file source; each path must select something.
 func gitEntries(ctx context.Context, root string, source Source) ([]gitEntry, error) {
 	paths, err := cleanPaths(source.Paths)
 	if err != nil {
 		return nil, err
 	}
-	args := append([]string{"-C", root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", source.Git, "--"}, paths...)
-	data, err := git(ctx, args...).Output()
+	listing, err := git(ctx, slices.Concat([]string{"-C", root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", source.Git, "--"}, paths)...).Output()
 	if err != nil {
 		return nil, err
 	}
+	modes := map[string]bool{"100644": true, "100755": true, "120000": source.AdapterFile != ""}
 	var entries []gitEntry
-	for _, row := range bytes.Split(data, []byte{0}) {
-		if len(row) == 0 {
+	for _, row := range strings.Split(string(listing), "\x00") {
+		header, name, tabbed := strings.Cut(row, "\t")
+		if row == "" || name == source.AdapterFile {
 			continue
 		}
-		header, name, ok := strings.Cut(string(row), "\t")
-		fields := strings.Fields(header)
-		if name == source.AdapterFile {
-			continue
-		}
-		if !ok || len(fields) != 3 || fields[1] != "blob" || !SourceInputName(name) ||
-			fields[0] != "100644" && fields[0] != "100755" && !(source.AdapterFile != "" && fields[0] == "120000") {
+		f := strings.Fields(header) // mode, type, object
+		if !tabbed || len(f) != 3 || f[1] != "blob" || !modes[f[0]] || !SourceInputName(name) {
 			return nil, errors.New("source.paths requires regular files")
 		}
-		entries = append(entries, gitEntry{name, fields[0], fields[2]})
+		entries = append(entries, gitEntry{name, f[0], f[2]})
 	}
-	for _, path := range paths {
-		if !slices.ContainsFunc(entries, func(e gitEntry) bool { return e.Name == path || strings.HasPrefix(e.Name, path+"/") }) {
+	for _, p := range paths {
+		selects := func(e gitEntry) bool { return e.Name == p || strings.HasPrefix(e.Name, p+"/") }
+		if !slices.ContainsFunc(entries, selects) {
 			return nil, errors.New("source path missing from committed tree")
 		}
 	}
@@ -419,63 +428,78 @@ func digest(value any) string {
 	return RefOf(data).SHA256
 }
 
-// ValidateSourceNames requires portable, unreserved names that stay distinct
-// on case-insensitive, normalizing filesystems, and symlinks that resolve
-// inside the source with nothing beneath them, so extraction stays inside.
+// ValidateSourceNames requires names that stay distinct and unreserved on
+// case-insensitive, normalizing filesystems, and symlinks that resolve inside
+// the source with nothing beneath them, so extraction stays inside.
 func ValidateSourceNames(names map[string]bool, links map[string]string) error {
-	key := func(name string) string { return norm.NFD.String(cases.Fold().String(name)) }
-	folded, foldedLinks := map[string]bool{}, map[string]string{}
+	t := sourceTree{links: map[string]string{}}
+	seen := map[string]bool{}
 	for name := range names {
-		k := key(name)
-		if folded[k] || k == ".myce-source.tar" || k == ".myce-inputs" || strings.HasPrefix(k, ".myce-inputs/") {
+		folded := foldName(name)
+		if seen[folded] || reservedName(folded) {
 			return errors.New("source contains filesystem aliases or reserved names")
 		}
-		folded[k] = true
+		seen[folded] = true
 	}
 	for name, target := range links {
-		foldedLinks[key(name)] = key(target)
+		t.links[foldName(name)] = foldName(target)
 	}
-	for name := range folded {
-		for dir := filepath.Dir(name); dir != "."; dir = filepath.Dir(dir) {
-			if _, ok := foldedLinks[dir]; ok {
-				return errors.New("source entry " + name + " is beneath a symlink")
-			}
+	for name := range seen {
+		if dir := t.linkAbove(name); dir != "" {
+			return errors.New("source entry " + name + " is beneath a symlink")
 		}
 	}
-	// Count every expansion, siblings included: a depth limit alone permits
-	// exponential work and paths the OS cannot open.
-	var resolve func(dir []string, target string, hops *int) ([]string, bool)
-	resolve = func(dir []string, target string, hops *int) ([]string, bool) {
-		path := slices.Clone(dir)
-		for _, part := range strings.Split(target, "/") {
-			switch part {
-			case "", ".":
-			case "..":
-				if len(path) == 0 {
-					return nil, false
-				}
-				path = path[:len(path)-1]
-			default:
-				path = append(path, part)
-				if next, ok := foldedLinks[strings.Join(path, "/")]; ok {
-					inside := false
-					if *hops++; *hops <= 40 {
-						path, inside = resolve(path[:len(path)-1], next, hops)
-					}
-					if !inside {
-						return nil, false
-					}
-				}
-			}
-		}
-		return path, true
-	}
-	for name, target := range foldedLinks {
-		parts := strings.Split(name, "/")
-		hops := 1
-		if _, inside := resolve(parts[:len(parts)-1], target, &hops); !inside {
+	for name, target := range t.links {
+		budget := 39 // Every expansion counts: depth alone allows exponential work.
+		if _, inside := t.resolve(strings.Split(path.Dir(name), "/"), target, &budget); !inside {
 			return errors.New("source symlink " + name + " leaves the source tree")
 		}
 	}
 	return nil
+}
+
+// foldName is the name a case-insensitive, decomposing filesystem sees.
+func foldName(name string) string { return norm.NFD.String(cases.Fold().String(name)) }
+
+// sourceTree holds a source's symlinks by folded name.
+type sourceTree struct{ links map[string]string }
+
+func (t sourceTree) linkAbove(name string) string {
+	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+		if _, ok := t.links[dir]; ok {
+			return dir
+		}
+	}
+	return ""
+}
+
+// resolve follows target from the directory at, expanding links as they are
+// reached, and reports whether it stays inside the tree.
+func (t sourceTree) resolve(at []string, target string, budget *int) ([]string, bool) {
+	where := slices.DeleteFunc(slices.Clone(at), func(p string) bool { return p == "." })
+	for _, part := range strings.Split(target, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			if len(where) == 0 {
+				return nil, false
+			}
+			where = where[:len(where)-1]
+			continue
+		}
+		where = append(where, part)
+		next, isLink := t.links[strings.Join(where, "/")]
+		if !isLink {
+			continue
+		}
+		if *budget--; *budget < 0 {
+			return nil, false
+		}
+		var inside bool
+		if where, inside = t.resolve(where[:len(where)-1], next, budget); !inside {
+			return nil, false
+		}
+	}
+	return where, true
 }

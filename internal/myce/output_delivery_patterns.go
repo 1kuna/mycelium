@@ -111,7 +111,7 @@ func collectOutputFiles(workdir string, outputs map[string]string, inputs FileMa
 // larger than the queue's measured request capacity (the file-count bound).
 func fileStoreLimitRefusal(err error) bool {
 	var he *HTTPError
-	return fileStoreSpaceRefusal(err) || errors.As(err, &he) && he.Code == "request_too_large"
+	return errors.As(err, &he) && (he.Code == "file_store_capacity" || he.Code == "request_too_large")
 }
 
 // Folder and glob declarations need one execution that collects from its own

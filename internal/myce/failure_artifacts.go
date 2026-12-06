@@ -304,7 +304,7 @@ func (w Worker) finishFailureDiagnostics(j Job, result Result, parent, logPath s
 	refs := FileManifest{}
 	for _, name := range slices.Sorted(maps.Keys(kept)) {
 		// Kept files stream from the workdir; their identity was taken above.
-		if err = w.Client.UploadJobInput(ctx, kept[name], keptRefs[name]); err != nil {
+		if err = w.Client.uploadPath(ctx, kept[name], keptRefs[name], jobInputUploadPurpose); err != nil {
 			return result, err
 		}
 		refs["kept/"+name] = keptRefs[name]
@@ -322,7 +322,7 @@ func (w Worker) finishFailureDiagnostics(j Job, result Result, parent, logPath s
 			return result, e
 		}
 		// Job-input upload eligibility also reclaims diagnostics orphaned before completion.
-		if err = w.Client.UploadJobInput(ctx, path, ref); err != nil {
+		if err = w.Client.uploadPath(ctx, path, ref, jobInputUploadPurpose); err != nil {
 			return result, err
 		}
 		refs[name] = ref

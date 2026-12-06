@@ -38,7 +38,7 @@ func TestStoredCheckpointDurabilityStalenessAndOutputAcceptance(t *testing.T) {
 	if err = q.publishCheckpoint(context.Background(), save); err == nil {
 		t.Fatal("accepted missing payload")
 	}
-	if err = c.UploadFile(context.Background(), src, ref); err != nil {
+	if err = c.uploadPath(context.Background(), src, ref, ""); err != nil {
 		t.Fatal(err)
 	}
 	q.files.SyncDir = func(string) error { return errors.New("injected fsync failure") }

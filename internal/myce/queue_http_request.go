@@ -40,35 +40,36 @@ func requestObservationLock(ctx context.Context, mu sync.Locker) (func(), error)
 	return mu.Unlock, nil
 }
 
-// lockUploadContext waits for a queue lock until ctx ends, so an abandoned
-// request stops waiting. The waiter only takes and gives back the lock.
+// lockUploadContext takes a queue lock unless ctx ends first, so an
+// abandoned request stops waiting. When it gives up, the lock is released
+// as soon as the waiting goroutine gets it; nothing runs under it.
 func lockUploadContext(ctx context.Context, lock, unlock func()) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if ctx.Done() == nil {
 		lock()
 		return nil
 	}
-	acquired := make(chan struct{})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	held := make(chan struct{})
 	go func() {
 		lock()
-		select {
-		case acquired <- struct{}{}:
-		case <-ctx.Done():
-			unlock()
-		}
+		close(held)
 	}()
 	select {
-	case <-acquired:
-		if err := ctx.Err(); err != nil {
-			unlock()
-			return err
-		}
-		return nil
+	case <-held:
 	case <-ctx.Done():
+		go func() {
+			<-held
+			unlock()
+		}()
 		return ctx.Err()
 	}
+	if err := ctx.Err(); err != nil {
+		unlock()
+		return err
+	}
+	return nil
 }
 
 func holdMS(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
