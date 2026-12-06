@@ -45,27 +45,20 @@ type state struct {
 	DeviceUse map[string]DeviceUse `json:"device_use,omitempty"`
 	// Frozen accepted-contact validity is only for stopped-queue conversion.
 	// A running/restarted queue always requires live session contact evidence.
-	ContactEvidence    map[string]contactEvidence    `json:"contact_evidence,omitempty"`
-	PublicationHorizon time.Duration                 `json:"publication_horizon,omitempty"`
-	PublicationTimings *filePublicationTimings       `json:"publication_timings,omitempty"`
-	ToolInventories    map[string]toolInventoryFence `json:"tool_inventories,omitempty"`
-	FileInputClaims    map[string]FileInputClaim     `json:"file_input_claims,omitempty"`
-	// Read-only parked policy. Preserve retained DB records; these fields no
-	// longer activate admission or replace the configured file-store guards.
-	StorageMigration       json.RawMessage                `json:"storage_migration,omitempty"`
-	StorageProtection      json.RawMessage                `json:"storage_protection,omitempty"`
-	StorageAdmissionActive bool                           `json:"storage_admission_active,omitempty"`
-	StorageObservations    map[string]StorageObservation  `json:"storage_observations,omitempty"`
-	ExternalMemory         map[string]*externalMemoryRing `json:"external_memory,omitempty"`
-	AttemptOutputUploads   map[string]time.Time           `json:"attempt_output_uploads,omitempty"`
-	Health                 healthAlerts                   `json:"health_alerts,omitempty"`
-	FleetUpgrade           *fleetUpgrade                  `json:"fleet_upgrade,omitempty"`
-	WorkerHandovers        map[string]workerHandover      `json:"worker_handovers,omitempty"`
-	WorkerRestarts         map[string]workerRestart       `json:"worker_restarts,omitempty"`
-	WorkerRemovals         map[string]workerRemoval       `json:"worker_removals,omitempty"`
-	WorkerPowerEpochs      map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
-	HostInterruptions      map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
-	FleetSuperseded        []fleetAbandoned               `json:"fleet_superseded,omitempty"`
+	ContactEvidence      map[string]contactEvidence     `json:"contact_evidence,omitempty"`
+	ToolInventories      map[string]toolInventoryFence  `json:"tool_inventories,omitempty"`
+	FileInputClaims      map[string]FileInputClaim      `json:"file_input_claims,omitempty"`
+	StorageObservations  map[string]StorageObservation  `json:"storage_observations,omitempty"`
+	ExternalMemory       map[string]*externalMemoryRing `json:"external_memory,omitempty"`
+	AttemptOutputUploads map[string]time.Time           `json:"attempt_output_uploads,omitempty"`
+	Health               healthAlerts                   `json:"health_alerts,omitempty"`
+	FleetUpgrade         *fleetUpgrade                  `json:"fleet_upgrade,omitempty"`
+	WorkerHandovers      map[string]workerHandover      `json:"worker_handovers,omitempty"`
+	WorkerRestarts       map[string]workerRestart       `json:"worker_restarts,omitempty"`
+	WorkerRemovals       map[string]workerRemoval       `json:"worker_removals,omitempty"`
+	WorkerPowerEpochs    map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
+	HostInterruptions    map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
+	FleetSuperseded      []fleetAbandoned               `json:"fleet_superseded,omitempty"`
 
 	// Positive orphan eligibility, persisted with the existing queue state.
 	// Zero time means an input upload has not finished publication yet.

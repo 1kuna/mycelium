@@ -1569,7 +1569,7 @@ func (w Worker) replayWithProgress(ctx context.Context, s *workerStore, acknowle
 		return nil
 	}
 	buf := make([]byte, logReplayBatchSize)
-	batchRecords, legacy := logReplayBatchRecords, false
+	batchRecords := logReplayBatchRecords
 	for s.state.Offset < limit {
 		n := s.state.Pending
 		if n == 0 {
@@ -1591,17 +1591,13 @@ func (w Worker) replayWithProgress(ctx context.Context, s *workerStore, acknowle
 			end := min(n, at+logReplayRecordSize)
 			batch.Chunks = append(batch.Chunks, LogChunk{Result: r, Offset: s.state.Offset + int64(at) + 1, Text: string(buf[at:end])})
 		}
-		if legacy || n <= logReplayRecordSize {
+		if n <= logReplayRecordSize {
 			err = w.Client.Call(ctx, "POST", "/api/workers/log", batch.Chunks[0], nil)
 		} else {
 			err = w.Client.Call(ctx, "POST", "/api/workers/log-batch", batch, nil)
 		}
 		var api *HTTPError
 		if errors.As(err, &api) {
-			if !legacy && api.Status == 404 {
-				legacy, batchRecords = true, 1 // Adjacent queue has no batch route.
-				continue
-			}
 			if api.Status == 413 && api.Code == "request_too_large" && len(batch.Chunks) > 1 {
 				batchRecords = max(1, len(batch.Chunks)/2)
 				continue // Same records/offsets, even after a previous lost ACK.

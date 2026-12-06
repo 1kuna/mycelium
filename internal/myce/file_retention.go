@@ -85,18 +85,6 @@ func (q *Queue) forgetFileInputClaims(hash string, before time.Time) {
 	}
 }
 
-// The previous release's publication-grace record, kept in queue state.
-type filePublicationSample struct {
-	At    time.Time     `json:"at"`
-	Delay time.Duration `json:"delay"`
-}
-
-type filePublicationTimings struct {
-	MeasuredSince time.Time               `json:"measured_since"`
-	LegacyGrace   time.Duration           `json:"legacy_grace"`
-	Peaks         []filePublicationSample `json:"peaks"`
-}
-
 // RecoveredResult is a previous release's recovered-result record, kept on job
 // records so either release reads the other's state. Nothing keeps its files.
 type RecoveredResult struct {
