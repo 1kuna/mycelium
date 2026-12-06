@@ -244,9 +244,11 @@ type observationState struct {
 	Unreported   map[string]bool
 }
 
-type observationClock struct{ at time.Time }
+// frozenClock is a clock stopped at one instant: a detached view's or a
+// solve's projection time.
+type frozenClock time.Time
 
-func (c observationClock) Now() time.Time { return c.at }
+func (c frozenClock) Now() time.Time { return time.Time(c) }
 
 // statusSummaryInputs are the published counts a summary reports.
 type statusSummaryInputs struct {
@@ -406,7 +408,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 	if shape == shapeIdle {
 		now := q.clock.Now()
 		idle, err := q.readIdleStatus(ctx, o, now)
-		return Snapshot{Now: now, Idle: idle, QueueCapabilities: queueCapabilities()}, planRead{}, err
+		return Snapshot{Now: now, Idle: idle, QueueCapabilities: servedCapabilities}, planRead{}, err
 	}
 	summary := shape == shapeSummary || shape == shapeMachines
 	if o != nil && !summary {
@@ -486,7 +488,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 func (v *Queue) statusDocument(ctx context.Context, sel statusSelection, read planRead, stream bool, budgets ...*requestBudgets) (Snapshot, error) {
 	defer v.memoizeExtensionQualifications(nil)()
 	out := Snapshot{Now: v.clock.Now(), EvidenceRetention: v.evidenceRetention, HealthAlerts: slices.Clone(v.s.Health.Events), FleetUpgrade: v.fleetUpgradeStatus(),
-		QueueRelease: CurrentRelease(), QueueCapabilities: queueCapabilities(), Jobs: []*Job{}, Machines: []*Machine{}, JobsPage: sel.page,
+		QueueRelease: CurrentRelease(), QueueCapabilities: servedCapabilities, Jobs: []*Job{}, Machines: []*Machine{}, JobsPage: sel.page,
 		HealthAlertDelivery: v.healthAlertDelivery(), ComponentExclusions: v.componentExclusions(), Reservations: v.reservations(), PriorityPolicy: v.priorityPolicyRecord()}
 	out.RestartGrace = v.restartGraceStatus(out.Now)
 	var warnings []string
@@ -600,27 +602,18 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 	if stored.CancelledAt != nil || stored.FanOut != nil {
 		v.custody().projectCancellation(&j, stored)
 	}
+	// A queued job's reason is the plan's alone. Start-window facts stay in
+	// their own fields (start_by, start_window, start_capacity_waiting).
 	budget := v.startStatusBudget(stored)
 	switch {
-	case j.State == "queued" && mode == rowPrivate:
-		hold := read.hold(stored)
-		j.Reason = holdReason(hold)
-		if j.RequeuedByOperator {
-			j.Reason = "requeued: disabled by operator; " + j.Reason
-		}
-		if budget != "" {
-			j.Reason = holdReason(hold) + "; " + budget
-		}
-		j.DiagnosticCode, j.QueueOrder = cmp.Or(hold.code, j.DiagnosticCode), read.order(stored.ID)
 	case j.State == "queued":
 		hold := read.hold(stored)
-		if budget != "" {
-			copy := *hold
-			copy.Detail = strings.TrimPrefix(copy.Detail+"; "+budget, "; ")
-			hold = &copy
+		j.Reason, j.DiagnosticCode, j.QueueOrder = holdReason(hold), cmp.Or(hold.code, j.DiagnosticCode), read.order(stored.ID)
+		if mode != rowPrivate {
+			j.Hold = hold
+		} else if j.RequeuedByOperator {
+			j.Reason = "requeued: disabled by operator; " + j.Reason
 		}
-		j.Hold, j.Reason = hold, holdReason(hold)
-		j.DiagnosticCode, j.QueueOrder = cmp.Or(hold.code, j.DiagnosticCode), read.order(stored.ID)
 	default:
 		if budget != "" {
 			j.Reason = budget
@@ -840,9 +833,6 @@ func statusBefore(a, b *Job) bool {
 	return a.ID < b.ID
 }
 
-// The serving queue owns this list. Client projections only forward it.
-func queueCapabilities() []string { return []string{"paused_start_window_frozen"} }
-
 func (q *Queue) statusFreshness(captured time.Time, read planRead, cached bool) *SnapshotFreshness {
 	now := q.clock.Now()
 	f := &SnapshotFreshness{CapturedAt: captured, ServedAt: now, AgeSeconds: max(0, now.Sub(captured).Seconds()), Cached: cached}
@@ -857,7 +847,7 @@ func (q *Queue) statusFreshness(captured time.Time, read planRead, cached bool) 
 // statusCache holds the two documents of the last read without a query, for
 // one committed generation and until its plan, or the samples behind it, age.
 type statusCache struct {
-	refresh           sync.Mutex
+	refresh           chan struct{} // One refresh at a time; see takeRefresh.
 	mu                sync.Mutex
 	generation        uint64
 	expires, captured time.Time
@@ -894,13 +884,12 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	if data, ok, err := hit(); ok || err != nil {
 		return data, err
 	}
-	unlock, err := requestObservationLock(ctx, &c.refresh)
-	if err != nil {
-		return "", err
-	}
-	defer unlock()
-	if data, ok, err := hit(); ok || err != nil {
-		return data, err
+	owner := c.takeRefresh(ctx)
+	if owner {
+		defer func() { <-c.refresh }()
+		if data, ok, err := hit(); ok || err != nil {
+			return data, err
+		}
 	}
 	s, read, err := q.statusRead(&statusOptions{jobs: "active"}, ctx)
 	if err != nil {
@@ -917,7 +906,7 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	if err != nil {
 		return "", err
 	}
-	if generation != 0 && !read.refreshing {
+	if owner && generation != 0 && !read.refreshing {
 		expires := q.clock.Now().Add(planMaxAge)
 		if read.plan != nil {
 			expires = read.plan.validUntil
@@ -930,6 +919,26 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 		return q.withFreshness(string(view), captured, read, false)
 	}
 	return q.withFreshness(string(snapshot), captured, read, false)
+}
+
+// takeRefresh waits, for readWait, to be the read that refreshes the cache;
+// false means another read still is, and this one answers on its own.
+func (c *statusCache) takeRefresh(ctx context.Context) bool {
+	c.mu.Lock()
+	if c.refresh == nil {
+		c.refresh = make(chan struct{}, 1)
+	}
+	slot := c.refresh
+	c.mu.Unlock()
+	timer := time.NewTimer(readWait(ctx))
+	defer timer.Stop()
+	select {
+	case slot <- struct{}{}:
+		return true
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return false
 }
 
 // withFreshness splices this response's freshness and runtime into a cached
@@ -962,7 +971,7 @@ func (q *Queue) findObservationJob(id string) (*Job, error) {
 	}
 	prefixed := slices.Collect(func(yield func(*Job) bool) {
 		for key, j := range q.s.Jobs {
-			if len(id) >= 8 && strings.HasPrefix(key, id) && !yield(j) {
+			if len(id) >= jobPrefixLength && strings.HasPrefix(key, id) && !yield(j) {
 				return
 			}
 		}

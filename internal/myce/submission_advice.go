@@ -29,7 +29,7 @@ type resolveSnapshot struct {
 // q.mu is held. Only pin immutable records/configuration and small per-worker
 // scalar ledgers/contact timestamps; never walk jobs or decode/copy payloads.
 func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
-	v := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable,
+	v := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable,
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts,
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet:                    q.networkQuiet, root: q.root,

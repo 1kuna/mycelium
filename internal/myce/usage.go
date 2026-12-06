@@ -257,7 +257,7 @@ func (q *Queue) usageSnapshot(since time.Time, requestContexts ...context.Contex
 		if err != nil {
 			return UsageReport{}, err
 		}
-		v := &Queue{clock: observationClock{q.clock.Now()}, s: *value.(*state)}
+		v := &Queue{clock: frozenClock(q.clock.Now()), s: *value.(*state)}
 		return v.readUsage(q.usageReader, since, requestCtx)
 	}
 	if err := admitObservationProjection(requestCtx); err != nil {
@@ -265,7 +265,7 @@ func (q *Queue) usageSnapshot(since time.Time, requestContexts ...context.Contex
 	}
 
 	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
-	v := &Queue{clock: observationClock{q.clock.Now()}, s: state{
+	v := &Queue{clock: frozenClock(q.clock.Now()), s: state{
 		Preemptions:      append([]Preemption(nil), q.s.Preemptions...),
 		ProductionStarts: append([]ProductionStart(nil), q.s.ProductionStarts...),
 	}}

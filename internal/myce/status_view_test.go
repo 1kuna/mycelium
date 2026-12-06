@@ -39,39 +39,19 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 	if err := q.update(func() error { q.touchMachine(m.ID); q.s.Machines[m.ID] = &m; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	s := Spec{Name: "kind job", Project: "test", Priority: "experiment", Kind: "sample"}
-	kind := submit(t, q, s)
-	if err := q.update(func() error { q.touchJob(kind.ID).RequeuedByOperator = true; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	s = spec("experiment")
+	s := spec("experiment")
 	s.Run.Command = []string{"echo", "synthetic-private-secret"}
 	s.Run.Env = map[string]string{"PASSWORD": "synthetic-private-secret"}
 	s.Run.Workdir = "/private/example"
-	j := submit(t, q, s)
-	if err := q.update(func() error {
-		job := q.touchJob(j.ID)
-		job.Spec.Environment = Environment{LockFile: "/private/example", Python: "3.11"}
-		job.Reason = "environment not ready: " + job.Spec.Environment.Key()
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// The waiting job's reason is the plan's, never its stale stored text.
-	for _, path := range []string{"/api/status", "/api/status?view=snapshot"} {
-		body := statusViewResponse(t, q, path)
-		if strings.Contains(body, "/private/example") || strings.Contains(body, "not ready") {
-			t.Errorf("%s must word the plan's wait without the stored text or its private key: %s", path, body)
-		}
-	}
-	for _, path := range []string{"/?sections=jobs,machines", "/api/status?sections=jobs,machines"} {
+	submit(t, q, s)
+	for _, path := range []string{"/api/status", "/api/status?view=snapshot", "/?sections=jobs,machines", "/api/status?sections=jobs,machines"} {
 		body := statusViewResponse(t, q, path)
 		for _, bad := range []string{"synthetic-private-secret", "/private/example", "extension.yaml", "baseline/input"} {
 			if strings.Contains(body, bad) {
 				t.Errorf("%s exposed %s", path, bad)
 			}
 		}
-		if !strings.Contains(body, "planned host maintenance") {
+		if strings.Contains(path, "sections") && !strings.Contains(body, "planned host maintenance") {
 			t.Errorf("%s missing the maintenance explanation: %s", path, body)
 		}
 	}

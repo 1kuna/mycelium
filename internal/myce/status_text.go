@@ -132,7 +132,9 @@ func JobState(j *Job) string {
 
 func displayState(state string) string { return cmp.Or(strings.ReplaceAll(state, "_", " "), "unknown") }
 
-func ShortID(id string) string { return id[:min(len(id), 8)] }
+// ShortID is the shortest prefix of id that the queue resolves back to it, so
+// a printed ID can be pasted into any job command.
+func ShortID(id string) string { return id[:min(len(id), jobPrefixLength)] }
 
 // elapsed is whole seconds, or "<1s" for a positive span under one.
 func elapsed(start, end time.Time) string {

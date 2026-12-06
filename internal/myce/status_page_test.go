@@ -16,17 +16,17 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 	view := statusPageView{CompactStatus: CompactStatus{
 		Now:        now,
 		Counts:     map[string]int{"waiting": 1},
-		HostStates: map[string]string{"b70": "disabled by operator"},
-		Hyphas:     []CompactHypha{{ID: "spark", GPU: "cuda", FreeMemoryGB: 38.5, Availability: "available", HostRAMGB: &ram, FreeCPU: &free, CPU: &total}},
+		HostStates: map[string]string{"host-a": "disabled by operator"},
+		Hyphas:     []CompactHypha{{ID: "worker-a", GPU: "cuda", FreeMemoryGB: 38.5, Availability: "available", HostRAMGB: &ram, FreeCPU: &free, CPU: &total}},
 		Jobs: []CompactJob{{ID: "job-1", Name: "index backlog", Project: "atlas", Class: "experiment", State: "queued", Since: &since,
 			Reason: "atlas is ahead of its fair share; verso goes first", Next: "wait"}},
 		Detail: compactStatusDetail,
 	}, Usage: UsageReport{
 		Projects: []ProjectUsage{{Name: "atlas", GPUHours: 9.5}},
-		Machines: []UsageSummary{{Name: "spark", BusyPercent: 72, IdleHours: 2}},
+		Machines: []UsageSummary{{Name: "worker-a", BusyPercent: 72, IdleHours: 2}},
 		Daily: []DailyUsage{
 			{Date: "2026-10-08", Project: "atlas", GPUHours: 2.25},
-			{Date: "2026-10-08", Machine: "spark", BusyPercent: &[]float64{72}[0]},
+			{Date: "2026-10-08", Machine: "worker-a", BusyPercent: &[]float64{72}[0]},
 		},
 	}}
 
@@ -37,7 +37,7 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 	html := rendered.String()
 	text := strings.Join(view.Lines(true), "\n")
 	for _, want := range []string{
-		"disabled by operator", "spark", "cuda", "38.5", "host RAM 21.5 GiB", "CPU 6/8 cores free",
+		"disabled by operator", "worker-a", "cuda", "38.5", "host RAM 21.5 GiB", "CPU 6/8 cores free",
 		"index backlog", "atlas is ahead of its fair share; verso goes first", "next: wait", "waited 1m30s",
 	} {
 		if !strings.Contains(html, want) || !strings.Contains(text, want) {

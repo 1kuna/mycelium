@@ -1001,6 +1001,9 @@ type RestartGraceStatus struct {
 	RemainingSeconds float64 `json:"remaining_seconds"`
 }
 
+// servedCapabilities are the behaviours this queue tells clients it has.
+var servedCapabilities = []string{"paused_start_window_frozen"}
+
 type Snapshot struct {
 	Idle               *IdleReport         `json:"idle,omitempty"`
 	Summary            *StatusSummary      `json:"summary,omitempty"`

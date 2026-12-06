@@ -405,7 +405,11 @@ func localResultPath(root, name string) (string, error) {
 	return dest, nil
 }
 
-// FindJob accepts an exact ID or an unambiguous prefix of at least eight characters.
+// jobPrefixLength is the shortest job ID prefix the queue resolves.
+const jobPrefixLength = 8
+
+// FindJob accepts an exact ID or an unambiguous prefix of at least
+// jobPrefixLength characters.
 func FindJob(jobs []*Job, id string) (*Job, error) {
 	for _, j := range jobs {
 		if j.ID == id {
@@ -413,7 +417,7 @@ func FindJob(jobs []*Job, id string) (*Job, error) {
 		}
 	}
 	var match *Job
-	if len(id) >= 8 {
+	if len(id) >= jobPrefixLength {
 		for _, j := range jobs {
 			if strings.HasPrefix(j.ID, id) {
 				if match != nil && match.ID != j.ID {

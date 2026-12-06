@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -34,12 +35,20 @@ const planMaxAge = hostMemorySampleFreshFor
 // answers "refresh in progress": one refresh period of the status page.
 const planReadWait = 5 * time.Second
 
+// planSolver keeps one plan per committed generation for the newest
+// planGenerations generations, and runs one solve per generation at a time
+// for every reader waiting on it.
 type planSolver struct {
 	mu      sync.Mutex
-	done    chan struct{} // Closed when the solve in progress finishes.
+	solving map[uint64]chan struct{}
+	plans   map[uint64]*publishedPlan
 	solves  atomic.Uint64
-	current atomic.Pointer[publishedPlan]
 }
+
+// A read pinned to an older generation lags only by the commits that land
+// while it runs; four generations let overlapping reads share one solve each
+// while holding at most four fleet snapshots.
+const planGenerations = 4
 
 // planRead is the plan one read uses. Refreshing means the solve for the
 // read's generation missed the read's deadline; it then carries no plan.
@@ -61,41 +70,33 @@ func (q *Queue) planGeneration(index *publishedReadIndex) uint64 {
 // transportDeadlineKey carries a caller's negotiated transport deadline.
 type transportDeadlineKey struct{}
 
-// readPlan returns the plan solved from the generation the read pins, so
-// its reasons describe the same committed facts as the read's rows. The
-// queue solves; the caller only waits, for at most half the time its context
-// or transport deadline leaves (the other half answers), or planReadWait.
-func (q *Queue) readPlan(ctx context.Context) planRead {
+// readWait is how long a read may wait on work it shares with others (a
+// solve, another read's cache refresh): half of what its context or
+// transport deadline leaves, so the other half answers; at most planReadWait.
+func readWait(ctx context.Context) time.Duration {
 	wait := planReadWait
-	for _, d := range []time.Time{contextDeadline(ctx), transportDeadline(ctx)} {
-		if !d.IsZero() {
-			wait = min(wait, time.Until(d)/2)
+	for _, deadline := range []time.Time{contextDeadline(ctx), transportDeadline(ctx)} {
+		if !deadline.IsZero() {
+			wait = min(wait, time.Until(deadline)/2)
 		}
 	}
-	timer := time.NewTimer(max(0, wait))
+	return max(0, wait)
+}
+
+// readPlan returns the plan solved from the generation the read pins, so its
+// reasons describe the same committed facts as the read's rows. The queue
+// solves once per generation; the caller only waits, for readWait.
+func (q *Queue) readPlan(ctx context.Context) planRead {
+	timer := time.NewTimer(readWait(ctx))
 	defer timer.Stop()
 	index := q.readIndex(ctx)
 	generation, asked := q.planGeneration(index), q.plans.solves.Load()
-	var pinned chan *publishedPlan
 	for {
-		p := q.plans.current.Load()
-		if p != nil && q.clock.Now().Before(p.validUntil) && (generation != 0 && p.generation == generation || generation == 0 && p.solve > asked) {
+		if p := q.plans.plan(generation); p != nil && q.clock.Now().Before(p.validUntil) && (generation != 0 || p.solve > asked) {
 			return planRead{plan: p}
 		}
-		var done <-chan struct{}
-		if generation != 0 && generation != q.planGeneration(q.publishedReads.Load()) {
-			// An older pinned generation is solved for this read alone.
-			if pinned == nil {
-				pinned = make(chan *publishedPlan, 1)
-				go func() { pinned <- q.solvePlan(index) }()
-			}
-		} else {
-			done = q.startPlanSolve()
-		}
 		select {
-		case p := <-pinned:
-			return planRead{plan: p, refreshing: p == nil}
-		case <-done:
+		case <-q.startPlanSolve(index):
 		case <-timer.C:
 			return planRead{refreshing: true}
 		case <-ctx.Done():
@@ -114,31 +115,45 @@ func transportDeadline(ctx context.Context) time.Time {
 	return d
 }
 
-// publishPlan starts a solve after a commit, so readers usually find the
-// plan already current. Fixtures without a serving queue solve on demand.
+func (s *planSolver) plan(generation uint64) *publishedPlan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.plans[generation]
+}
+
+// publishPlan starts the new generation's solve after a commit, so readers
+// usually find it ready. Fixtures without a serving queue solve on demand.
 func (q *Queue) publishPlan() {
 	if q.readWarm.enabled.Load() {
-		q.startPlanSolve()
+		q.startPlanSolve(q.publishedReads.Load())
 	}
 }
 
-// startPlanSolve solves the latest publication once for every waiting reader.
-func (q *Queue) startPlanSolve() <-chan struct{} {
-	s := &q.plans
+// startPlanSolve solves index's generation once for every waiting reader and
+// keeps the result among the newest planGenerations.
+func (q *Queue) startPlanSolve(index *publishedReadIndex) <-chan struct{} {
+	generation, s := q.planGeneration(index), &q.plans
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.done != nil {
-		return s.done
+	if done := s.solving[generation]; done != nil {
+		return done
+	}
+	if s.solving == nil {
+		s.solving, s.plans = map[uint64]chan struct{}{}, map[uint64]*publishedPlan{}
 	}
 	done := make(chan struct{})
-	s.done = done
+	s.solving[generation] = done
 	go func() {
-		if p := q.solvePlan(q.publishedReads.Load()); p != nil {
-			for old := s.current.Load(); (old == nil || old.solve < p.solve) && !s.current.CompareAndSwap(old, p); old = s.current.Load() {
+		p := q.solvePlan(index)
+		s.mu.Lock()
+		if old := s.plans[generation]; p != nil && (old == nil || old.solve < p.solve) {
+			s.plans[generation] = p
+			kept := slices.Sorted(maps.Keys(s.plans))
+			for _, g := range kept[:max(0, len(kept)-planGenerations)] {
+				delete(s.plans, g)
 			}
 		}
-		s.mu.Lock()
-		s.done = nil
+		delete(s.solving, generation)
 		s.mu.Unlock()
 		close(done)
 	}()
@@ -162,7 +177,7 @@ func (q *Queue) solvePlan(index *publishedReadIndex) *publishedPlan {
 	if err != nil {
 		return nil
 	}
-	source.clock = observationClock{p.at}
+	source.clock = frozenClock(p.at)
 	p.plan, p.facts = source.placementPlan()
 	for i, start := range p.plan.Starts {
 		p.order[start.Job] = i + 1
@@ -215,15 +230,12 @@ func (q *Queue) planDeadline(p *publishedPlan) time.Time {
 // freshPlan is the latest generation's plan when it is still valid, without
 // waiting for a solve; a detached view reads its queue's.
 func (q *Queue) freshPlan() *publishedPlan {
-	owner := q
-	if q.planOwner != nil {
-		owner = q.planOwner
+	owner := cmp.Or(q.planOwner, q)
+	generation := owner.planGeneration(owner.publishedReads.Load())
+	if p := owner.plans.plan(generation); generation != 0 && p != nil && owner.clock.Now().Before(p.validUntil) {
+		return p
 	}
-	p := owner.plans.current.Load()
-	if generation := owner.planGeneration(owner.publishedReads.Load()); p == nil || generation == 0 || p.generation != generation || !owner.clock.Now().Before(p.validUntil) {
-		return nil
-	}
-	return p
+	return nil
 }
 
 // placementPlan is the fleet plan over this queue's facts at its clock.
@@ -339,7 +351,7 @@ func (q *Queue) hypotheticalHold(ctx context.Context, view *Queue, j *Job) *Hold
 	view.memoryPlanning = previous
 	s := read.plan.facts.snapshot
 	s.Jobs = append(slices.Clone(s.Jobs), pj)
-	plan := placement.Place(s, observationClock{now})
+	plan := placement.Place(s, frozenClock(now))
 	if why, waiting := plan.Waiting[j.ID]; waiting {
 		return planHold(why)
 	}

@@ -91,13 +91,14 @@ type waitStateIndex struct {
 	priorities *observationPrefix
 	revision   uint64
 	changed    chan struct{}
+	index      *publishedReadIndex // The publication the rows were committed with.
 }
 
 func (q *Queue) waitIndex() *waitStateIndex {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.waitStates == nil {
-		q.waitStates = &waitStateIndex{jobs: map[string]WaitState{}, changed: make(chan struct{})}
+		q.waitStates = &waitStateIndex{jobs: map[string]WaitState{}, changed: make(chan struct{}), index: q.publishedReads.Load()}
 		q.waitStates.policy = q.effectivePriorityPolicy()
 		for _, r := range q.s.Submissions {
 			if r.Kind == submissionBinding && r.Job != nil {
@@ -164,12 +165,19 @@ func (q *Queue) publishWaitStates() {
 			}
 		}
 	}
+}
+
+// publishWaitRows publishes the commit's wait rows with the read publication
+// they belong to, so a wait reply's reasons come from that generation's plan.
+// Called after publishReadRuntime, before the journal is discarded.
+func (q *Queue) publishWaitRows() {
 	s := q.waitStates
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.index = q.publishedReads.Load()
 	policy := q.effectivePriorityPolicy() // committed tiers are immutable
 	if !reflect.DeepEqual(s.policy.Tiers, policy.Tiers) {
 		s.policy = policy
@@ -203,48 +211,48 @@ func (s *waitStateIndex) observationPriority(id string) (int, bool) {
 		if node.exact != nil {
 			return node.exact.tier, node.exact.production
 		}
-		if len(id) >= 8 && node.best != nil {
+		if len(id) >= jobPrefixLength && node.best != nil {
 			return node.best.tier, node.best.production
 		}
 	}
 	return len(s.policy.Tiers), false
 }
-func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) ([]WaitState, <-chan struct{}, bool, error) {
+func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) ([]WaitState, <-chan struct{}, bool, *publishedReadIndex, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if allocation := projectionAllocation(ctx); allocation != nil {
 		// Three fixed slices can coexist through public reply and encoding.
 		width := 3 * int64(reflect.TypeFor[WaitState]().Size())
 		if int64(len(request.IDs)) > (allocation.limit-allocation.held)/width || !allocation.charge(width*int64(len(request.IDs))) {
-			return nil, nil, false, projectionRefusal(allocation.limit - allocation.held)
+			return nil, nil, false, nil, projectionRefusal(allocation.limit - allocation.held)
 		}
 	}
 	jobs := make([]WaitState, 0, len(request.IDs))
 	changed := false
 	for _, id := range request.IDs {
 		j, ok := s.jobs[id]
-		if !ok && len(id) >= 8 {
+		if !ok && len(id) >= jobPrefixLength {
 			for key, candidate := range s.jobs {
 				if strings.HasPrefix(key, id) {
 					if ok {
-						return nil, nil, false, &HTTPError{Status: 409, Code: "job_ambiguous", Message: "job prefix is ambiguous"}
+						return nil, nil, false, nil, &HTTPError{Status: 409, Code: "job_ambiguous", Message: "job prefix is ambiguous"}
 					}
 					j, ok = candidate, true
 				}
 			}
 		}
 		if !ok {
-			return nil, nil, false, &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
+			return nil, nil, false, nil, &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
 		}
 		changed = changed || request.After[j.ID] != j.Revision || terminal(j.State)
 		if err := chargeProjectionValue(ctx, j); err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, nil, err
 		}
 		jobs = append(jobs, j)
 	}
-	return jobs, s.changed, changed, nil
+	return jobs, s.changed, changed, s.index, nil
 }
-func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, duration time.Duration) (WaitReply, error) {
+func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, duration time.Duration) (WaitReply, *publishedReadIndex, error) {
 	// This is an HTTP transport wait, not queue/scheduler time. One bounded timer
 	// per request; cancellation releases it. State/limits use the injected Clock.
 	timer := time.NewTimer(duration)
@@ -258,24 +266,25 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 		if allocation != nil {
 			allocation.rewind(mark)
 		}
-		jobs, wake, changed, err := s.readContext(ctx, request)
+		jobs, wake, changed, index, err := s.readContext(ctx, request)
 		if err != nil {
-			return WaitReply{}, err
+			return WaitReply{}, nil, err
 		}
 		if changed || duration == 0 {
-			return publicWaitReply(jobs), nil
+			return publicWaitReply(jobs), index, nil
 		}
 		select {
 		case <-ctx.Done():
-			return WaitReply{}, ctx.Err()
+			return WaitReply{}, nil, ctx.Err()
 		case <-timer.C:
-			return publicWaitReply(jobs), nil
+			return publicWaitReply(jobs), index, nil
 		case <-wake:
 		}
 	}
 }
 
-// waitReasons gives queued jobs the plan's reason and next action.
+// waitReasons gives queued jobs the reason and next action of the plan of
+// the publication ctx pins: the one the rows were committed with.
 func (q *Queue) waitReasons(ctx context.Context, jobs []WaitState) {
 	if !slices.ContainsFunc(jobs, func(j WaitState) bool { return j.State == "queued" }) {
 		return
@@ -319,9 +328,9 @@ func (a API) registerWait(mux *requestMux) {
 			respond(w, nil, &HTTPError{Status: 413, Code: "wait_capacity_exceeded", Message: fmt.Sprintf("wait requires 1..%d IDs at current queue capacity", limit)})
 			return
 		}
-		result, err := index.waitFor(r.Context(), request, duration)
+		result, publication, err := index.waitFor(r.Context(), request, duration)
 		if err == nil {
-			a.Queue.waitReasons(r.Context(), result.Jobs)
+			a.Queue.waitReasons(pinRead(r.Context(), publication), result.Jobs)
 		}
 		respondOperation(w, result, err, "status_unavailable")
 	})

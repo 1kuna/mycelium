@@ -375,6 +375,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	q.publishWaitStates()
 	// Freeze contact while the group's active-job index is still selected.
 	q.publishReadRuntime()
+	q.publishWaitRows()
 	q.commitRecords()
 	q.publishFleetQueueInstructionGate()
 	if !observationOnly && q.idleHistory.path != "" {

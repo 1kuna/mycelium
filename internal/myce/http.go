@@ -263,11 +263,11 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		var err error
 		if r.URL.Query().Get("view") == "wait" {
 			jobGets.record(r.UserAgent(), true)
-			states, _, _, readErr := waitStates.readContext(r.Context(), WaitRequest{IDs: []string{r.PathValue("id")}})
+			states, _, _, publication, readErr := waitStates.readContext(r.Context(), WaitRequest{IDs: []string{r.PathValue("id")}})
 			err = readErr
 			if err == nil {
 				reply := publicWaitReply(states)
-				a.Queue.waitReasons(r.Context(), reply.Jobs)
+				a.Queue.waitReasons(pinRead(r.Context(), publication), reply.Jobs)
 				state := reply.Jobs[0]
 				j = &Job{ID: state.ID, State: state.State, Reason: state.Reason}
 				if terminal(j.State) {

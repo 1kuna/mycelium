@@ -249,9 +249,8 @@ func item4Decision(path string, data any) any {
 
 // Competing jobs, stale and silent workers, owner pressure and maintenance.
 // Under MYCE_ITEM4_CAPTURE/COMPARE the offers, stops and reads pair with main;
-// each beat, status and wait print one reason and next action per waiting job
-// (status adds a production start window's remaining time), and every job
-// is offered and completes.
+// each beat, status and wait print the same reason and next action for every
+// waiting job, and every job is offered and completes.
 func TestItem4StatusReasons(t *testing.T) {
 	gpu := func(label, project, class string) scenario.ScriptStep {
 		return scenario.ScriptStep{Op: "submit", Label: label, Job: &scenario.ScriptJob{Work: label, Project: project, Class: class, Backend: "cuda", PeakRAM: 20, PeakCard: 12, Seconds: 3}}
@@ -271,23 +270,20 @@ func TestItem4StatusReasons(t *testing.T) {
 		b.Tick = func() error {
 			var view myce.CompactStatus
 			var reply myce.WaitReply
-			rows := map[string]myce.CompactJob{}
-			if err := errors.Join(tick(), item4Read(b.Handler, "/api/status", nil, &view)); err != nil {
+			if err := errors.Join(tick(), item4Read(b.Handler, "/api/status", nil, &view)); err != nil || len(view.Jobs) == 0 {
 				return err
 			}
+			rows := map[string]myce.CompactJob{}
 			for _, j := range view.Jobs {
-				if j.State == "queued" {
-					rows[j.ID] = j
-				}
+				rows[j.ID] = j
 			}
-			if len(rows) == 0 {
-				return nil
-			} else if err := item4Read(b.Handler, "/api/wait", myce.WaitRequest{IDs: slices.Sorted(maps.Keys(rows))}, &reply); err != nil {
+			if err := item4Read(b.Handler, "/api/wait", myce.WaitRequest{IDs: slices.Sorted(maps.Keys(rows))}, &reply); err != nil {
 				return err
 			}
 			for _, j := range reply.Jobs {
-				reason, next, _ := strings.Cut(j.Reason, "; next: ")
-				if row := rows[j.ID]; j.State == "queued" && (reason == "" || next != row.Next || !strings.HasPrefix(row.Reason, reason)) {
+				if row := rows[j.ID]; j.State != "queued" {
+					continue
+				} else if j.Reason != row.Reason+"; next: "+row.Next {
 					return fmt.Errorf("status %q next %q, wait %q", row.Reason, row.Next, j.Reason)
 				}
 				waited++

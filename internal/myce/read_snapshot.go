@@ -526,7 +526,7 @@ func (q *Queue) detachedClock(at time.Time) Clock {
 	if c, ok := q.clock.(committedClock); ok {
 		return committedClock{at: at, committed: c.committed}
 	}
-	return observationClock{at}
+	return frozenClock(at)
 }
 
 // Offline imports and test fixtures may install records without a commit.
@@ -860,7 +860,7 @@ type committedReadCapture struct {
 
 func (q *Queue) freezeReadCapture() *committedReadCapture {
 	generation, environments, runtime := q.readGeneration, q.readEnvironments, q.readRuntime
-	source := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
+	source := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true, planOwner: q}
 	source.hostMemoryLedgers = q.hostMemoryLedgers
@@ -909,7 +909,7 @@ func (capture *committedReadCapture) readQueue(ctx context.Context, id string, r
 // as contact rather than silence (#684); the reader takes only contactMu.
 func (capture *committedReadCapture) statusContactInputs(q *Queue, at time.Time) *Queue {
 	base := capture.contactInputs
-	v := &Queue{clock: observationClock{at}, simulation: base.simulation, lossTimeouts: base.lossTimeouts,
+	v := &Queue{clock: frozenClock(at), simulation: base.simulation, lossTimeouts: base.lossTimeouts,
 		restartUntil: base.restartUntil, restartControlUntil: base.restartControlUntil, restartGraceDuration: base.restartGraceDuration, restartService: base.restartService,
 		s: base.s, contacts: make(map[string]*workerContact, len(base.s.Machines))}
 	if base.mu.control != nil {
@@ -1074,7 +1074,7 @@ func resolveReadIndex(ctx context.Context, root *readNode, id string) (string, e
 		return id, nil
 	}
 	var matches []*Job
-	if len(id) >= 8 {
+	if len(id) >= jobPrefixLength {
 		prefix := "jobs/" + id
 		var visit func(*readNode)
 		visit = func(n *readNode) {
