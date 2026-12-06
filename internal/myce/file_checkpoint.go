@@ -90,7 +90,11 @@ func (a API) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &p) {
 		return
 	}
-	respondOperation(w, map[string]bool{"ok": true}, a.Queue.publishCheckpoint(r.Context(), p), "checkpoint_invalid")
+	err := a.Queue.publishCheckpoint(r.Context(), p)
+	if err == nil {
+		a.Queue.transferLedger.classify("checkpoint", p.Checkpoint.Files)
+	}
+	respondOperation(w, map[string]bool{"ok": true}, err, "checkpoint_invalid")
 }
 
 func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent string) (int64, error) {

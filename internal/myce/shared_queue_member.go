@@ -52,15 +52,16 @@ type SharedQueueMemberConfig struct {
 type SharedQueueMember = sharedQueueMember
 
 type sharedQueueMember struct {
-	cfg       SharedQueueMemberConfig
-	authority *sharedQueueAuthority
-	replica   *sql.DB
-	lock      *os.File
-	owner     string
-	endpoint  string
-	sequence  int64 // Member loop only.
-	timeout   time.Duration
-	closeIdle func()
+	transferLedger *transferLedger
+	cfg            SharedQueueMemberConfig
+	authority      *sharedQueueAuthority
+	replica        *sql.DB
+	lock           *os.File
+	owner          string
+	endpoint       string
+	sequence       int64 // Member loop only.
+	timeout        time.Duration
+	closeIdle      func()
 
 	credentialFormatVerified bool // Member loop only.
 
@@ -208,6 +209,7 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 		return nil, err
 	}
 	m.fileProbePurpose = sharedMemberFileProbePurpose(replicaPath)
+	m.transferLedger = newTransferLedger(replicaPath+".transfer-telemetry", cfg.Clock.Now)
 	return m, nil
 }
 
@@ -217,6 +219,9 @@ func (m *sharedQueueMember) Run(ctx context.Context) { m.run(ctx) }
 // Close releases the member's database handles and locks after Run returns.
 func (m *sharedQueueMember) Close() error {
 	m.closeIdle()
+	if m.transferLedger != nil {
+		m.transferLedger.close()
+	}
 	return errors.Join(m.replica.Close(), m.authority.db.Close(), m.lock.Close())
 }
 
@@ -388,6 +393,7 @@ func (m *sharedQueueMember) promote(ctx context.Context, turn sharedQueueTurn) s
 		}
 		return promotionQueue
 	}
+	q.transferLedger = m.transferLedger
 	tickCtx, stop := context.WithCancel(ctx)
 	failed := func(reason sharedPromotionFailure) sharedPromotionFailure {
 		stop()
@@ -746,7 +752,7 @@ func (m *sharedQueueMember) forward(w http.ResponseWriter, r *http.Request, turn
 			respond(w, nil, queueStoppingBecause("forward_failed"))
 		},
 	}
-	proxy.ServeHTTP(w, r)
+	m.transferLedger.serveHTTPPayload(w, r, proxy.ServeHTTP, true)
 }
 
 func (m *sharedQueueMember) serveReplica(w http.ResponseWriter, r *http.Request) {

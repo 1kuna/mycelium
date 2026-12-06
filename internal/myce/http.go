@@ -545,7 +545,14 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			c.Resources.CPUFinalWindow = r.Header.Get(cpuFinalWindowHeader) == "1"
 		}
 		timings := parsePublicationTimings(r.Header.Get(publicationTimingsHeader))
-		respondOperation(w, map[string]bool{"ok": true}, a.Queue.completeContext(r.Context(), c, timings), "worker_complete_invalid")
+		err := a.Queue.completeContext(r.Context(), c, timings)
+		if err == nil {
+			a.Queue.transferLedger.classify("result", c.OutputRefs)
+			if c.Diagnostics != nil {
+				a.Queue.transferLedger.classify("result", c.Diagnostics.Files)
+			}
+		}
+		respondOperation(w, map[string]bool{"ok": true}, err, "worker_complete_invalid")
 	})
 	mux.HandleFunc("POST /api/workers/environment-log", func(w http.ResponseWriter, r *http.Request) {
 		var c EnvironmentLog
@@ -676,7 +683,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		defer finishObservation()
-		mux.ServeHTTP(w, r)
+		a.Queue.transferLedger.serveHTTPPayload(w, r, mux.ServeHTTP, false)
 	}), mux.patterns))
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -885,6 +892,7 @@ func (q *Queue) Run(ctx context.Context) error {
 var clientTransport = &http.Transport{Proxy: http.ProxyFromEnvironment}
 
 type Client struct {
+	transferLedger *transferLedger
 	// SharedQueueProof requires durable acceptance of worker control decisions
 	// through the worker's local member.
 	SharedQueueProof bool
@@ -1179,6 +1187,7 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	spec, submit := in.(Spec)
 	replaySafe := idempotentRead(method, path) ||
 		method == http.MethodPost && (replaySafePost[path] || (path == "/api/jobs" || path == completionSubmitPath) && submit && spec.SubmissionKey != "")
+	defer c.transferLedger.workerLog(req)()
 	res, err := c.doQueueRequest(hc, req, replaySafe)
 	if c.devWorkerTrace != nil {
 		if err != nil {

@@ -49,24 +49,25 @@ func (c *EnvironmentCache) downloadLimit() (int64, bool) {
 // across one build's installation. Concurrent builders can only inflate it,
 // which errs toward keeping downloads; the caller holds the shared downloads
 // lock, so no prune runs in between.
-func (c *EnvironmentCache) recordDownloadNeed(ctx context.Context, before int64) error {
+func (c *EnvironmentCache) recordDownloadNeed(ctx context.Context, before int64) (int64, error) {
 	after, err := environmentSize(filepath.Join(c.Root, ".downloads"))
 	if err != nil || after <= before {
-		return err
+		return 0, err
 	}
+	bytes := after - before
 	gate, err := c.lock(ctx, "download-need", syscall.LOCK_EX)
 	if err != nil {
-		return err
+		return bytes, err
 	}
 	defer unlockEnvironment(gate)
 	var need downloadNeed
 	if b, err := os.ReadFile(filepath.Join(c.Root, downloadNeedFile)); err == nil {
 		_ = json.Unmarshal(b, &need)
 	}
-	if after-before <= need.Bytes {
-		return nil
+	if bytes <= need.Bytes {
+		return bytes, nil
 	}
-	return saveWorkerJSON(c.Root, downloadNeedFile, downloadNeed{Bytes: after - before})
+	return bytes, saveWorkerJSON(c.Root, downloadNeedFile, downloadNeed{Bytes: bytes})
 }
 
 // Package managers own cache contents and locking. Never remove wheel files by

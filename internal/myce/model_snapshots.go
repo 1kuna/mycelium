@@ -360,6 +360,9 @@ func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot
 		if path, done, held, err = w.acquireHeldSnapshot(ctx, j, id, m, expected); err != nil || held {
 			return err
 		}
+		l := w.Client.transferLedger
+		t := l.cacheMiss(traffic(ctx, "model"), id)
+		ctx := context.WithValue(ctx, trafficKey{}, t)
 		var input SharedInput
 		var root string
 		var resolveErr error = modelSnapshotError("model_snapshot_missing", "not_found", nil)
@@ -435,6 +438,9 @@ func (w Worker) acquireHeldSnapshot(ctx context.Context, j Job, id string, m Mod
 	if s.hub {
 		s.fetch = func(context.Context, string, string, FileRef) error { return errModelIndexStale }
 	}
+	t := traffic(ctx, "model")
+	t.cache = id
+	ctx = context.WithValue(ctx, trafficKey{}, t)
 	path, done, err := w.acquireResolvedSnapshot(ctx, j, s, r.Root)
 	if errors.Is(err, errModelIndexStale) {
 		return "", nil, false, nil

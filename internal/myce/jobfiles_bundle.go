@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -17,6 +18,18 @@ import (
 
 func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedInput, nasRoot string) (_ string, stageErr error) {
 	key := input.key()
+	t := traffic(ctx, "input")
+	l := c.Client.transferLedger
+	if t.miss == 0 {
+		t = l.cacheMiss(t, key)
+	}
+	via := "queue_store"
+	switch {
+	case input.hub:
+		via = "upstream"
+	case input.NAS != "":
+		via = "nas"
+	}
 	ctx = context.WithValue(ctx, sharedInputTraceKey{}, &sharedInputTrace{detail: StagingCause{Operation: "shared_input", Stage: "prepare", PathClass: "cache"}})
 	traceSharedFile(ctx, input.ref())
 	defer func() {
@@ -70,6 +83,16 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 			return err
 		},
 		OnReady: func(warm bool, files jobfiles.Manifest) {
+			var bytes int64
+			if input.Archive != "" || len(files) == 0 || input.ManifestFile != "" {
+				bytes = input.SizeBytes
+			}
+			if input.Archive == "" {
+				for _, ref := range files {
+					bytes += ref.SizeBytes
+				}
+			}
+			l.cacheReady(t, via, bytes, warm)
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.verified == nil {
@@ -93,6 +116,7 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 		},
 	}
 	return c.watchBundle(ctx, key, func(ctx context.Context) (string, error) {
+		ctx = context.WithValue(ctx, trafficKey{}, t)
 		ctx = jobfiles.WithCopyProgress(ctx, ctx.Value(ioProgressKey{}).(func()))
 		dest, release, err := cache.AcquireBundle(ctx, bundle)
 		if err != nil {
@@ -146,7 +170,14 @@ func jobBundleManifest(ctx context.Context, c *SharedInputCache, input SharedInp
 	}
 	defer manifest.Close()
 	var data bytes.Buffer
-	actual, err := jobfiles.Copy(ctx, &data, manifest, input.SizeBytes)
+	l := c.Client.transferLedger
+	var source io.Reader = manifest
+	if l != nil {
+		counted := &transferReader{Reader: source}
+		source = counted
+		defer func() { l.record(traffic(ctx, "input").record("nas", "in", input.SHA256, counted.n.Load())) }()
+	}
+	actual, err := jobfiles.Copy(ctx, &data, source, input.SizeBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +215,12 @@ func stageJobBundleFile(ctx context.Context, c *SharedInputCache, input SharedIn
 		source = path
 	}
 	converted := FileRef(ref)
-	return copyNASInput(ctx, c.Client, source, dest, &converted, c.readNAS)
+	client := c.Client
+	if input.hub {
+		// Small hub files are placed from local scratch after downloading.
+		client.transferLedger = nil
+	}
+	return copyNASInput(ctx, client, source, dest, &converted, c.readNAS)
 }
 
 func bundleSize(bundle jobfiles.Bundle) (int64, error) {
