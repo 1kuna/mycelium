@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,6 +46,13 @@ func TestStartupDeviceOOMRequeuesWithoutLoss(t *testing.T) {
 			defer store.close()
 			store.state.Session = w.Machine.Session
 			a.Checkpoint = filepath.Join(t.TempDir(), "job")
+			if tc.backend == "cuda" {
+				card := fakeMachineDevices()[0]
+				w.selectedDevice, w.DeviceBinding = &card, card.Selector
+				w.InventoryProbe = func(context.Context) ([]MachineDevice, error) {
+					return []MachineDevice{card}, nil
+				}
+			}
 			w = workerWithPreparedCheckpoint(t, w, store, *a)
 			p, err := startAfterFixtureInputs(t, w, store, *a)
 			if err != nil {
