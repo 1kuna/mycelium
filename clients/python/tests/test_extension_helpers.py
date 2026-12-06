@@ -11,6 +11,16 @@ from test_adaptive import Clock
 from mycelium import Client
 
 
+def pending_long_poll(clock, job):
+    def reply(_ids, after, _seconds, _timeout, *, deadline):
+        if after:
+            clock.now = deadline
+            raise TimeoutError("queue request timed out")
+        return [dict(job, revision=1)]
+
+    return reply
+
+
 class ExtensionClientTests(unittest.TestCase):
     def test_project_upload_carries_claim_through_resume(self):
         client = Client(token="fixture")
@@ -314,13 +324,10 @@ class ExtensionClientTests(unittest.TestCase):
         job = {"id": "12345678abcdef", "state": "queued",
                "reason": "no hypha has a qualified extension for this kind of work"}
         for run in (False, True):
-            elapsed = [0.0]
-            with patch.object(client, "_read_job", return_value=job), \
-                 patch.object(client, "_wait_batch", return_value=[dict(job, revision=1)]), \
+            client._clock = Clock()
+            with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)), \
                  patch.object(client, "submit", return_value=job), \
-                 patch.object(client, "cancel_submission") as cancel, \
-                 patch("mycelium.client.time.monotonic", side_effect=lambda: elapsed[0]), \
-                 patch("mycelium.client.time.sleep", side_effect=lambda d: elapsed.__setitem__(0, elapsed[0]+d)):
+                 patch.object(client, "cancel_submission") as cancel:
                 with self.assertRaises(TimeoutError) as caught:
                     if run:
                         client.run("sample@1", inputs={}, outputs="unused", project="demo", key="key", timeout=.05)
@@ -334,11 +341,8 @@ class ExtensionClientTests(unittest.TestCase):
     def test_wait_timeout_for_running_job_does_not_claim_waiting_for_hypha(self):
         client = Client(token="fixture")
         job = {"id": "12345678abcdef", "state": "running"}
-        elapsed = [0.0]
-        with patch.object(client, "_read_job", return_value=job), \
-             patch.object(client, "_wait_batch", return_value=[dict(job, revision=1)]), \
-             patch("mycelium.client.time.monotonic", side_effect=lambda: elapsed[0]), \
-             patch("mycelium.client.time.sleep", side_effect=lambda d: elapsed.__setitem__(0, elapsed[0]+d)):
+        client._clock = Clock()
+        with patch.object(client, "_wait_batch", side_effect=pending_long_poll(client._clock, job)):
             with self.assertRaises(TimeoutError) as caught:
                 client.wait(job["id"], timeout=.05)
         message = str(caught.exception)
