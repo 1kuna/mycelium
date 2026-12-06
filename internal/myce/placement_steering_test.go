@@ -212,23 +212,26 @@ func TestPinLowersToTheReasonedForm(t *testing.T) {
 // survives reasons the caller sends separately, so only the pin is eligible.
 func TestResolveKeepsPinReason(t *testing.T) {
 	q, _ := fixture(t)
-	for _, id := range []string{"a", "b"} {
-		check(t, q, machine(id, "fake", "host-"+id), nil)
-	}
+	check(t, q, machine("a", "fake"), nil)
 	s := spec("experiment")
 	pinOf(Pin{Host: "b"})(&s)
-	r, err := q.Resolve(ResolveRequest{Spec: s, RequirementReasons: map[string]string{"min_cpu_cores": "architecture: fixture"}})
-	if err != nil {
-		t.Fatal(err)
+	req := ResolveRequest{Spec: s, RequirementReasons: map[string]string{"min_cpu_cores": "architecture: fixture"}}
+	q.observeRead = func(string) {
+		q.observeRead = nil
+		check(t, q, machine("b", "fake"), nil)
 	}
+	if r, err := q.Resolve(req); err != nil || r.Hold == nil || len(r.Targets) != 1 || r.Targets[0].Machine != "a" {
+		t.Fatalf("resolve used a worker that joined after capture: %+v, %v", r, err)
+	}
+	r, err := q.Resolve(req)
 	var eligible []string
 	for _, target := range r.Targets {
 		if target.Eligible {
 			eligible = append(eligible, target.Machine)
 		}
 	}
-	if strings.Join(eligible, ",") != "b" {
-		t.Fatalf("resolve eligible %v, want only the pinned machine: %+v", eligible, r.Targets)
+	if err != nil || strings.Join(eligible, ",") != "b" || r.Hold != nil {
+		t.Fatalf("resolve did not start on the newly captured pin: %+v, %v", r, err)
 	}
 }
 

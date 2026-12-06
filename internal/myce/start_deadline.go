@@ -281,20 +281,13 @@ func (q *Queue) startupReleaseHold(host string) Hold {
 	return h
 }
 
-func pausedStartBudget(j *Job) string {
-	return fmt.Sprintf("%.0fs left to start (paused for capacity)", startCapacityBudget(j).Seconds())
-}
-
-// startStatusBudget uses only lifecycle facts. Compact status can show the
-// clock without diagnosing placement for every waiting job.
-func (q *Queue) startStatusBudget(j *Job) string {
-	if q.startCapacityPaused(j) {
-		return pausedStartBudget(j)
+// statusStartup reports the startup clock from lifecycle facts.
+func (q *Queue) statusStartup(j *Job) *StatusStartup {
+	paused := q.startCapacityPaused(j)
+	if paused || q.startupPending(j) {
+		return &StatusStartup{StartBy: *j.Spec.StartBy, StartWindow: j.StartWindow, StartCapacityBudget: startCapacityBudget(j), StartCapacityWaiting: paused}
 	}
-	if q.startupPending(j) {
-		return fmt.Sprintf("%.0fs left to start", max(0, j.Spec.StartBy.Sub(q.clock.Now()).Seconds()))
-	}
-	return ""
+	return nil
 }
 
 // startEligibleHosts lists the physical hosts whose policy and capacity could

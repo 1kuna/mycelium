@@ -369,7 +369,7 @@ func (j CompactJob) lines(full bool, now time.Time) []string {
 		stall = j.Stall.String()
 	}
 	key = when(j.SubmissionKey != "", "submission_key=%q", j.SubmissionKey)
-	out := []string{clauses("; ", title, reason, stall, key)}
+	out := []string{clauses("; ", title, reason, j.StatusStartup.text(now), stall, key)}
 	if j.Next != "" && !findingIsReason {
 		out = append(out, "  next: "+j.Next)
 	}
@@ -377,6 +377,16 @@ func (j CompactJob) lines(full bool, now time.Time) []string {
 		out = append(out, "  "+j.Finding.Text())
 	}
 	return out
+}
+
+func (s *StatusStartup) text(now time.Time) string {
+	if s == nil {
+		return ""
+	}
+	if s.StartCapacityWaiting {
+		return fmt.Sprintf("%.0fs left to start (paused for capacity)", s.StartCapacityBudget.Seconds())
+	}
+	return fmt.Sprintf("%.0fs left to start", max(0, s.StartBy.Sub(now).Seconds()))
 }
 
 func (p CompactPaused) lines() []string {

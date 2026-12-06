@@ -263,7 +263,7 @@ func TestItem4StatusReasons(t *testing.T) {
 	script := scenario.Script{Steps: append(steps, slices.Repeat([]scenario.ScriptStep{beat}, 10)...), Machines: []scenario.ScriptMachine{
 		{ID: "gpu", Kind: "cuda", Cores: 8, RAM: 32, Cards: []scenario.ScriptCard{{Backend: "cuda", GB: 16}}, Slots: 2, Sampled: true, Measured: true},
 		{ID: "cpu", Kind: "cpu", Cores: 4, RAM: 16, Sampled: true}}}
-	traced, waited := item4ScenarioTrace(t, openScenarioQueue), 0
+	traced, waited, startup := item4ScenarioTrace(t, openScenarioQueue), 0, false
 	open := func(root string, clock *scenario.Clock) (scenario.Backend, error) {
 		b, err := traced(root, clock)
 		tick := b.Tick
@@ -273,6 +273,10 @@ func TestItem4StatusReasons(t *testing.T) {
 			if err := errors.Join(tick(), item4Read(b.Handler, "/api/status", nil, &view)); err != nil || len(view.Jobs) == 0 {
 				return err
 			}
+			jobs := myce.CompactStatus{Jobs: view.Jobs, Now: view.Now}
+			startup = startup || slices.ContainsFunc(jobs.Lines(true), func(line string) bool {
+				return strings.Contains(line, " c [one/production]") && strings.Contains(line, "149s left to start")
+			})
 			rows := map[string]myce.CompactJob{}
 			for _, j := range view.Jobs {
 				rows[j.ID] = j
@@ -293,8 +297,8 @@ func TestItem4StatusReasons(t *testing.T) {
 		return b, err
 	}
 	trace, err := scenario.Replay(t.Context(), t.TempDir(), open, script, scenario.ReplayOptions{})
-	if err != nil || waited == 0 || len(trace.Refused) != 0 || trace.Fill.Done != 4 {
-		t.Fatalf("every job must wait, run and complete: compared %d, %+v, %v", waited, trace, err)
+	if err != nil || !startup || waited == 0 || len(trace.Refused) != 0 || trace.Fill.Done != 4 {
+		t.Fatalf("every job must wait, run and complete: startup countdown %t, compared %d, %+v, %v", startup, waited, trace, err)
 	}
 }
 

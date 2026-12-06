@@ -87,11 +87,7 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 	}
 }
 
-// Reads take reasons from the plan of the generation they read, solved once
-// per generation. Time-only changes (a cooldown, a worker's contact allowance)
-// refresh it with no writer turn. A solve, or another read's cache refresh,
-// that outlasts the read or transport deadline answers "refresh in progress".
-// Wait rows keep their own generation's reasons and a pause's action.
+// Pinned reasons survive eviction; cooldown and contact refresh without writes.
 func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
 	q, c := fixture(t)
 	m := machine("worker", "fake")
@@ -114,8 +110,21 @@ func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	codes, solves := []string{read(t.Context()).code, read(pinned).code}, q.plans.solves.Load()
-	if q.waitReasons(pinRead(t.Context(), rowsIndex), rows); read(pinned).code != "starting" || read(pinned).code != "starting" || q.plans.solves.Load() != solves || !strings.HasPrefix(rows[0].Reason, "starting soon") {
+	if q.waitReasons(pinRead(t.Context(), rowsIndex), rows); read(pinned).code != "starting" || q.plans.solves.Load() != solves || !strings.HasPrefix(rows[0].Reason, "starting soon") {
 		t.Fatalf("an older generation was solved per read or paired with a newer plan: %d solves, wait %q", q.plans.solves.Load()-solves, rows[0].Reason)
+	}
+	for range planGenerations {
+		if err := q.update(func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		read(t.Context())
+	}
+	short, cancel := context.WithTimeout(pinned, 50*time.Millisecond)
+	solves = q.plans.solves.Load()
+	got := read(short).code
+	cancel()
+	if n := q.plans.solves.Load() - solves; got != "starting" || n != 1 {
+		t.Fatalf("evicted pin: %q after %d solves, want starting after one solve", got, n)
 	}
 	for _, step := range []time.Duration{31 * time.Second, 28 * time.Second, 2 * time.Second} { // The last crosses the contact allowance.
 		c.Advance(step)
@@ -127,8 +136,8 @@ func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
 	if c.Advance(planMaxAge); q.freshPlan() != nil {
 		t.Fatal("an expired plan stayed readable without a solve")
 	}
-	blocked := make(chan struct{}) // A solve that never finishes.
-	q.plans.solving[q.planGeneration(q.publishedReads.Load())] = blocked
+	blocked := &planSolve{done: make(chan struct{})}
+	q.plans.plans[q.planGeneration(q.publishedReads.Load())] = blocked
 	get := func(path string, d time.Duration) (*httptest.ResponseRecorder, time.Duration) {
 		ctx, cancel := context.WithTimeout(t.Context(), d)
 		defer cancel()
@@ -148,13 +157,8 @@ func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
 			t.Errorf("%s under a blocked solve: %d after %s: %.300s", path, w.Code, took, w.Body.String())
 		}
 	}
-	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	if r, err := q.ResolveContext(short, ResolveRequest{Spec: spec("experiment")}); err != nil || r.Hold == nil || r.Hold.code != "refreshing" || read(short).code != "refreshing" {
-		t.Fatalf("resolve or status dropped the refresh: %+v %v", r.Hold, err)
-	}
 	<-held
-	close(blocked)
+	close(blocked.done)
 	if _, err := q.PauseJob(j.ID, PauseJobRequest{Reason: "fixture pause"}); err != nil {
 		t.Fatal(err)
 	}

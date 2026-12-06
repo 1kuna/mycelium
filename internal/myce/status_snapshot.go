@@ -602,9 +602,7 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 	if stored.CancelledAt != nil || stored.FanOut != nil {
 		v.custody().projectCancellation(&j, stored)
 	}
-	// A queued job's reason is the plan's alone. Start-window facts stay in
-	// their own fields (start_by, start_window, start_capacity_waiting).
-	budget := v.startStatusBudget(stored)
+	j.statusStartup = v.statusStartup(stored)
 	switch {
 	case j.State == "queued":
 		hold := read.hold(stored)
@@ -615,8 +613,8 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 			j.Reason = "requeued: disabled by operator; " + j.Reason
 		}
 	default:
-		if budget != "" {
-			j.Reason = budget
+		if mode != rowSummary && j.statusStartup != nil {
+			j.Reason = j.statusStartup.text(v.clock.Now())
 		}
 		if j.State == "paused" && mode != rowPrivate {
 			j.Hold = pauseHold(stored)
@@ -684,7 +682,7 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 // unredacted, with the writer's plan of it. The caller holds the writer turn.
 func (q *Queue) writerSnapshot(ctx context.Context) (Snapshot, error) {
 	p := &publishedPlan{order: map[string]int{}}
-	p.plan, p.facts = q.placementPlan()
+	p.plan, _ = q.placementPlan()
 	for i, start := range p.plan.Starts {
 		p.order[start.Job] = i + 1
 	}
@@ -720,7 +718,8 @@ func compactStatusJob(j *Job) Job {
 	return Job{ID: j.ID, State: j.State, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session, CommandStarted: j.CommandStarted, Copies: copies, OwnerFrozen: j.OwnerFrozen,
 		Spec: j.Spec, SpecProjection: j.SpecProjection, Queued: j.Queued, AssignedAt: j.AssignedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt,
 		WaitingSince: j.WaitingSince, Starts: j.Starts, AdmissionRequeues: j.AdmissionRequeues, Losses: j.Losses, PreemptionCount: j.PreemptionCount,
-		AllocatedDevices: j.AllocatedDevices, Hold: j.Hold, Finding: j.Finding, StartCapacityWaiting: j.StartCapacityWaiting, Reason: j.Reason, DiagnosticCode: j.DiagnosticCode,
+		AllocatedDevices: j.AllocatedDevices, Hold: j.Hold, Finding: j.Finding, Reason: j.Reason, DiagnosticCode: j.DiagnosticCode,
+		StartWindow: j.StartWindow, StartCapacityWaiting: j.StartCapacityWaiting, StartCapacityBudget: j.StartCapacityBudget, statusStartup: j.statusStartup,
 		Pause: j.Pause, CancelledAt: j.CancelledAt, ReleaseConfirmed: j.ReleaseConfirmed, LastStopOutcome: j.LastStopOutcome, StopAt: j.StopAt,
 		PriorityPolicy: j.PriorityPolicy, QueueOrder: j.QueueOrder, ApplicationProgress: j.ApplicationProgress, ExecutionCause: j.ExecutionCause, CleanupCause: j.CleanupCause,
 		NativeIsolationRefusals: j.NativeIsolationRefusals, Liveness: j.Liveness, WallTime: j.WallTime, Progress: j.Progress, Stall: j.currentStall(), Runtime: j.Runtime,

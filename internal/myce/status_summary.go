@@ -281,7 +281,16 @@ type CompactHypha struct {
 	ResultPublications []ResultPublication `json:"result_publications,omitempty"`
 }
 
+// StatusStartup is the active startup clock and its capacity pause.
+type StatusStartup struct {
+	StartBy              time.Time     `json:"start_by"`
+	StartWindow          time.Duration `json:"start_window"`
+	StartCapacityBudget  time.Duration `json:"start_capacity_budget"`
+	StartCapacityWaiting bool          `json:"start_capacity_waiting,omitempty"`
+}
+
 type CompactJob struct {
+	*StatusStartup
 	ID             string        `json:"id"`
 	Name           string        `json:"name"`
 	Project        string        `json:"project"`
@@ -342,7 +351,7 @@ func newCompactStatus(s Snapshot) CompactStatus {
 			}
 			c.Jobs = append(c.Jobs, CompactJob{ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Class: j.Spec.Class, State: j.State,
 				Attempt: j.Attempt, Machine: j.Machine, Since: statusJobSince(j), Reason: reason, Next: next,
-				Finding: j.Finding, CommandStarted: commandStarted(j), Stall: j.Stall})
+				Finding: j.Finding, CommandStarted: commandStarted(j), Stall: j.Stall, StatusStartup: j.statusStartup})
 			continue
 		}
 		i := slices.IndexFunc(c.Paused, func(p CompactPaused) bool { return p.Project == j.Spec.Project && p.Reason == reason })

@@ -31,6 +31,7 @@ the same reason and `hold.next`. `freshness.plan_age_seconds` is the plan's
 age. A job newer than the plan reads `not yet planned`. `refresh in progress`
 means the plan was being recomputed when you read; read again. Follow
 `hold.next`.
+Compact status shows an active startup window alongside the placement reason.
 When a failed job carries a `finding`, its `action` gives the next step.
 `hold.detail` can include the measured requirement, a policy fence or a retry
 time. Use `myce spec check --resolve FILE` to check compatibility before changing a submission.

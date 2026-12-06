@@ -89,6 +89,9 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if err != nil {
 		return ResolveReport{}, err
 	}
+	if q.observeRead != nil {
+		q.observeRead("resolve")
+	}
 	s := cloneJob(&Job{Spec: req.Spec}).Spec
 	s.RequirementReasons = req.RequirementReasons
 	if err := s.Validate(); err != nil {
@@ -200,7 +203,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	r.Hold = dependencyHold
 	if r.Hold == nil {
-		r.Hold = q.hypotheticalHold(ctx, view, j)
+		r.Hold = view.hypotheticalHold(j)
 	}
 	if r.Hold != nil && r.Hold.code == "native_qualification" {
 		r.Hold.Kind = r.Hold.code

@@ -478,6 +478,7 @@ type Job struct {
 
 	StartCapacityWaiting bool           `json:"start_capacity_waiting,omitempty"`
 	StartCapacityBudget  *time.Duration `json:"start_capacity_budget,omitempty"`
+	statusStartup        *StatusStartup
 
 	LaunchCapacityWait map[string]LaunchCapacityWait `json:"launch_capacity_wait,omitempty"`
 	ExecutionEvidence  *ExecutionEvidence            `json:"execution_evidence,omitempty"`

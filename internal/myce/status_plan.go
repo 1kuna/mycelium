@@ -17,11 +17,8 @@ import (
 // status, wait, run and history read takes its job reasons from it; readers
 // never plan.
 type publishedPlan struct {
-	generation uint64 // The committed read generation it was solved from; 0 for a live solve.
-	solve      uint64 // Solve sequence, so an older solve never replaces a newer one.
 	at         time.Time
 	validUntil time.Time // The earliest time a time-only input can change it.
-	facts      placementFacts
 	plan       placement.Plan
 	order      map[string]int // Start order, from 1.
 }
@@ -39,15 +36,17 @@ const planReadWait = 5 * time.Second
 // planGenerations generations, and runs one solve per generation at a time
 // for every reader waiting on it.
 type planSolver struct {
-	mu      sync.Mutex
-	solving map[uint64]chan struct{}
-	plans   map[uint64]*publishedPlan
-	solves  atomic.Uint64
+	mu     sync.Mutex
+	plans  map[uint64]*planSolve
+	solves atomic.Uint64
 }
 
-// A read pinned to an older generation lags only by the commits that land
-// while it runs; four generations let overlapping reads share one solve each
-// while holding at most four fleet snapshots.
+type planSolve struct {
+	done chan struct{}
+	plan *publishedPlan // Read under planSolver.mu or after done closes.
+}
+
+// Retain four completed plans so overlapping reads can share recent solves.
 const planGenerations = 4
 
 // planRead is the plan one read uses. Refreshing means the solve for the
@@ -84,25 +83,27 @@ func readWait(ctx context.Context) time.Duration {
 }
 
 // readPlan returns the plan solved from the generation the read pins, so its
-// reasons describe the same committed facts as the read's rows. The queue
-// solves once per generation; the caller only waits, for readWait.
+// reasons describe the same committed facts as the read's rows. Each read
+// takes one result and waits at most readWait for it.
 func (q *Queue) readPlan(ctx context.Context) planRead {
-	timer := time.NewTimer(readWait(ctx))
-	defer timer.Stop()
-	index := q.readIndex(ctx)
-	generation, asked := q.planGeneration(index), q.plans.solves.Load()
-	for {
-		if p := q.plans.plan(generation); p != nil && q.clock.Now().Before(p.validUntil) && (generation != 0 || p.solve > asked) {
-			return planRead{plan: p}
-		}
+	solve := q.startPlanSolve(q.readIndex(ctx))
+	select {
+	case <-solve.done:
+	default:
+		timer := time.NewTimer(readWait(ctx))
+		defer timer.Stop()
 		select {
-		case <-q.startPlanSolve(index):
+		case <-solve.done:
 		case <-timer.C:
 			return planRead{refreshing: true}
 		case <-ctx.Done():
 			return planRead{refreshing: true}
 		}
 	}
+	if p := solve.plan; p != nil && q.clock.Now().Before(p.validUntil) {
+		return planRead{plan: p}
+	}
+	return planRead{refreshing: true}
 }
 
 func contextDeadline(ctx context.Context) time.Time {
@@ -118,7 +119,10 @@ func transportDeadline(ctx context.Context) time.Time {
 func (s *planSolver) plan(generation uint64) *publishedPlan {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.plans[generation]
+	if solve := s.plans[generation]; solve != nil {
+		return solve.plan
+	}
+	return nil
 }
 
 // publishPlan starts the new generation's solve after a commit, so readers
@@ -129,44 +133,52 @@ func (q *Queue) publishPlan() {
 	}
 }
 
-// startPlanSolve solves index's generation once for every waiting reader and
-// keeps the result among the newest planGenerations.
-func (q *Queue) startPlanSolve(index *publishedReadIndex) <-chan struct{} {
+// Readers keep the solve they joined. Eviction only affects future lookups,
+// so even an evicted pin can use its own result after a single solve.
+func (q *Queue) startPlanSolve(index *publishedReadIndex) *planSolve {
 	generation, s := q.planGeneration(index), &q.plans
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if done := s.solving[generation]; done != nil {
-		return done
+	if existing := s.plans[generation]; existing != nil && (existing.plan == nil || q.clock.Now().Before(existing.plan.validUntil)) {
+		return existing
 	}
-	if s.solving == nil {
-		s.solving, s.plans = map[uint64]chan struct{}{}, map[uint64]*publishedPlan{}
+	if s.plans == nil {
+		s.plans = map[uint64]*planSolve{}
 	}
-	done := make(chan struct{})
-	s.solving[generation] = done
+	solve := &planSolve{done: make(chan struct{})}
+	s.plans[generation] = solve
 	go func() {
 		p := q.solvePlan(index)
 		s.mu.Lock()
-		if old := s.plans[generation]; p != nil && (old == nil || old.solve < p.solve) {
-			s.plans[generation] = p
-			kept := slices.Sorted(maps.Keys(s.plans))
-			for _, g := range kept[:max(0, len(kept)-planGenerations)] {
+		solve.plan = p
+		if p == nil || generation == 0 {
+			delete(s.plans, generation)
+		} else {
+			var completed []uint64
+			for g, entry := range s.plans {
+				if entry.plan != nil {
+					completed = append(completed, g)
+				}
+			}
+			slices.Sort(completed)
+			for _, g := range completed[:max(0, len(completed)-planGenerations)] {
 				delete(s.plans, g)
 			}
 		}
-		delete(s.solving, generation)
+		close(solve.done)
 		s.mu.Unlock()
-		close(done)
 	}()
-	return done
+	return solve
 }
 
 // solvePlan plans index's committed generation (or a copy of the live queue)
 // at the current clock, outside q.mu. Nil when its inputs cannot be read.
 func (q *Queue) solvePlan(index *publishedReadIndex) *publishedPlan {
-	p := &publishedPlan{solve: q.plans.solves.Add(1), at: q.clock.Now(), generation: q.planGeneration(index), order: map[string]int{}}
+	q.plans.solves.Add(1)
+	p := &publishedPlan{at: q.clock.Now(), order: map[string]int{}}
 	var source *Queue
 	var err error
-	if p.generation == 0 {
+	if q.planGeneration(index) == 0 {
 		source, _, err = q.liveSource(context.Background(), "", liveCopy{collections: true})
 	} else {
 		source, err = index.capture.detachedQueue(context.Background(), p.at, q, func(g *readGeneration) (state, *queueRecords, error) {
@@ -178,18 +190,19 @@ func (q *Queue) solvePlan(index *publishedReadIndex) *publishedPlan {
 		return nil
 	}
 	source.clock = frozenClock(p.at)
-	p.plan, p.facts = source.placementPlan()
+	var facts placementFacts
+	p.plan, facts = source.placementPlan()
 	for i, start := range p.plan.Starts {
 		p.order[start.Job] = i + 1
 	}
-	p.validUntil = source.planDeadline(p)
+	p.validUntil = source.planDeadline(p, facts.snapshot)
 	return p
 }
 
 // planDeadline is the first time a time-only input of p changes: a worker's
 // contact allowance or loss timeout, a memory sample's freshness, a
 // cooldown, a stop deadline or a reason's expiry; at most planMaxAge.
-func (q *Queue) planDeadline(p *publishedPlan) time.Time {
+func (q *Queue) planDeadline(p *publishedPlan, snapshot placement.Snapshot) time.Time {
 	now := p.at
 	until := now.Add(planMaxAge)
 	at := func(t time.Time) {
@@ -213,7 +226,7 @@ func (q *Queue) planDeadline(p *publishedPlan) time.Time {
 			at(s.deviceAt.Add(deviceMemorySampleFreshFor))
 		}
 	}
-	for _, j := range p.facts.snapshot.Jobs {
+	for _, j := range snapshot.Jobs {
 		for _, t := range j.Needs.AvoidUntil {
 			at(t)
 		}
@@ -239,8 +252,8 @@ func (q *Queue) freshPlan() *publishedPlan {
 }
 
 // placementPlan is the fleet plan over this queue's facts at its clock.
-func (q *Queue) placementPlan() (placement.Plan, placementFacts) {
-	facts := q.placementSnapshot()
+func (q *Queue) placementPlan(extra ...*Job) (placement.Plan, placementFacts) {
+	facts := q.placementSnapshot(extra...)
 	plan := placement.Place(facts.snapshot, q.clock)
 	maps.Copy(plan.Waiting, facts.waits)
 	return plan, facts
@@ -331,27 +344,9 @@ func pauseHold(j *Job) *Hold {
 	return h
 }
 
-// hypotheticalHold plans j, which the queue does not hold, on a copy of the
-// published snapshot at the current clock. view supplies j's facts.
-func (q *Queue) hypotheticalHold(ctx context.Context, view *Queue, j *Job) *Hold {
-	if why, held := view.queueWait(j); held {
-		return planHold(why)
-	}
-	read := q.readPlan(ctx)
-	if read.refreshing || read.plan == nil {
-		return read.hold(j)
-	}
-	now := view.clock.Now()
-	machines := slices.DeleteFunc(slices.Collect(maps.Values(view.s.Machines)), func(m *Machine) bool { return m.Gone })
-	slices.SortFunc(machines, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
-	previous := view.memoryPlanning
-	view.memoryPlanning = newMemoryPlanningCache()
-	pj := view.placementJob(j, machines, false, now)
-	pj.History, pj.FamilyRuns, pj.UnifiedProductionFloor = view.learnedRuns(j, machines, view.currentMemoryEvidence())
-	view.memoryPlanning = previous
-	s := read.plan.facts.snapshot
-	s.Jobs = append(slices.Clone(s.Jobs), pj)
-	plan := placement.Place(s, frozenClock(now))
+// Resolve's detached view owns both the inventory and the hypothetical plan.
+func (q *Queue) hypotheticalHold(j *Job) *Hold {
+	plan, _ := q.placementPlan(j)
 	if why, waiting := plan.Waiting[j.ID]; waiting {
 		return planHold(why)
 	}

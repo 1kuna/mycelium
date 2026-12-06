@@ -103,44 +103,33 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	// Default status never materializes the retained generation. The plan its
 	// waiting row reads decodes only current work and the planner's catalogs.
 	q, c := fixture(t)
-	j := submit(t, q, spec("experiment"))
-	const workKey = "work_observations/cold-status-curve"
-	if err := q.update(func() error {
-		q.touchCatalog(workKey)
-		q.s.WorkObservations = map[string]WorkObservation{
-			"cold-status-curve": {Job: j.ID, RecordedAt: c.Now(), Samples: 3},
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	j := submit(t, q, spec("production"))
+	c.Advance(time.Second)
 	before := q.readGeneration
-	_ = readStatusOptions(t, q, "")
+	data, err := q.cachedStatus(true)
+	var compact CompactStatus
+	if err != nil || json.Unmarshal([]byte(data), &compact) != nil || len(compact.Jobs) != 1 {
+		t.Fatalf("compact startup row: %s, %v", data, err)
+	}
+	row := compact.Jobs[0]
+	if row.StatusStartup == nil || !row.StartBy.Equal(*j.Spec.StartBy) || row.StartWindow != ProductionStartTimeout || row.StartCapacityBudget != ProductionStartTimeout ||
+		row.StartCapacityWaiting || strings.Contains(row.Reason, "left to start") {
+		t.Fatalf("compact startup evidence: %s", data)
+	}
 	if before.state.Jobs != nil {
 		t.Fatal("default materialized retained jobs")
 	}
-	q.statusCache.generation = 0
 	if err := q.update(func() error {
 		q.touchMachine("ghost")
 		q.s.Machines["ghost"] = &Machine{ID: "ghost", Gone: true, Replacement: &MachineReplacement{Machine: "worker", Device: "0"}}
+		row := q.touchJob(j.ID)
+		row.Attempt, row.State = 1, "failed" // Pending physical cleanup stays visible.
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Duplicate conditions fold into one group per kind (live: 18 work profiles
-	// with one regression were 18 lines); recipe identities never leak.
+	// Synthetic conditions fold by kind. Publish directly to avoid maintenance clearing them.
 	since := c.Now()
-	// Status reads committed state; commit the job mutation.
-	if err := q.update(func() error {
-		q.touchJob(j.ID)
-		q.s.Jobs[j.ID].Attempt = 1
-		q.s.Jobs[j.ID].State = "failed" // Pending physical cleanup stays visible.
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Commit maintenance clears managed conditions that have no live source,
-	// so publish these grouping inputs directly as committed base state.
 	q.mu.Lock()
 	q.s.Health.Conditions = map[string]healthCondition{
 		"recipe/worker/private/path":              {Active: true, Since: since},
@@ -154,14 +143,14 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	q.publishReadRuntime()
 	q.mu.Unlock()
 	current := readStatusOptions(t, q, "")
-	data, _ := json.Marshal(current.Summary)
+	summary, _ := json.Marshal(current.Summary)
 	want := []StatusAlertGroup{
 		{Kind: "efficiency/reservation_gap_gb", Count: 2, Since: since},
 		{Kind: "recipe", Count: 2, Since: since, Scopes: map[string]int{"worker": 1, "peer": 1}},
 		{Kind: "efficiency/wasted_attempts", Count: 1, Since: since, Scopes: map[string]int{"worker": 1}},
 	}
-	if len(current.Jobs) != 1 || strings.Contains(string(data), "private") || strings.Contains(string(data), "profile") || len(current.Summary.Alerts) != len(want) {
-		t.Fatal("cleanup/alert projection", string(data))
+	if len(current.Jobs) != 1 || strings.Contains(string(summary), "private") || strings.Contains(string(summary), "profile") || len(current.Summary.Alerts) != len(want) {
+		t.Fatal("cleanup/alert projection", string(summary))
 	}
 	for i, g := range current.Summary.Alerts {
 		if g.Kind != want[i].Kind || g.Count != want[i].Count || !g.Since.Equal(want[i].Since) || !maps.Equal(g.Scopes, want[i].Scopes) {

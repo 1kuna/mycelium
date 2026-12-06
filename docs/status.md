@@ -27,6 +27,9 @@
   limits it; `--section-detail` adds history, curves and fault evidence;
   `--jobs all` pages through history (`StatusJobsPage`); `--history` returns
   retained state (`Snapshot`).
+- Active startup windows show the time left to start alongside the placement
+  reason. Compact JSON carries `start_by`, `start_window`,
+  `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.
 - `myce status JOB_ID --json`: the job's `hold` (`kind`, `owner`, `reason`,
   `clears`, `next`, `detail`, `expires`), its resource charges and their basis
   (`resources`, `memory_envelope`, `cpu_cores` with declared, learned and

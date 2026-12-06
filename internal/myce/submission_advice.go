@@ -36,6 +36,7 @@ func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
 		hostMemorySamples: q.readSamples, hostMemoryLedgers: q.hostMemoryLedgers,
 		memoryEvidence: q.memoryEvidence, detachedRead: true, planOwner: q}
 	v.s.PriorityPolicy = q.s.PriorityPolicy
+	v.sharedFilesBlocked = !q.sharedFilesReady()
 	snapshot := &resolveSnapshot{generation: q.readGeneration, view: v,
 		ledgers: make(map[string]observationMachineLedger, len(q.s.Machines))}
 	for key, m := range q.s.Machines {
