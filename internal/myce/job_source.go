@@ -12,6 +12,42 @@ import (
 	"mycelium/internal/jobfiles"
 )
 
+// stageAttemptFiles builds the work tree independently of the blob transport.
+func stageAttemptFiles(ctx context.Context, dir string, source bool, files FileManifest, copyFile func(context.Context, string, FileRef, string) error) error {
+	const archive = ".myce-source.tar"
+	if source {
+		ref, ok := files[archive]
+		if !ok {
+			return errors.New("missing frozen source archive")
+		}
+		dest := filepath.Join(dir, archive)
+		if err := copyFile(ctx, archive, ref, dest); err != nil {
+			return withStagingCause(archive, ref, "copy", err)
+		}
+		if err := extractJobSourceContext(ctx, dest, dir); err != nil {
+			return withStagingCause(archive, ref, "source_extract", err)
+		}
+	}
+	for name, ref := range files {
+		if err := sharedInputProgress(ctx); err != nil {
+			return withStagingCause(name, ref, "source_replace", err)
+		}
+		if source {
+			if name == archive {
+				continue
+			}
+			// Explicit inputs replace source files only after archive extraction.
+			if err := removeSourceInput(dir, name); err != nil {
+				return withStagingCause(name, ref, "source_replace", err)
+			}
+		}
+		if err := copyFile(ctx, name, ref, filepath.Join(dir, name)); err != nil {
+			return withStagingCause(name, ref, "source_replace", err)
+		}
+	}
+	return nil
+}
+
 // Walk each ancestry before replacing a source file. An explicit input must
 // never follow an archived link, including a link to another source directory.
 func removeSourceInput(root, name string) error {

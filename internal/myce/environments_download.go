@@ -17,6 +17,9 @@ const environmentBuildStallWindow = 5 * time.Minute
 var errEnvironmentBuildStalled = errors.New("environment build stalled: no log or download-cache growth for 5 minutes (one retry permitted)")
 
 func (c *EnvironmentCache) downloadCache(tool string) string {
+	if c.packageCache != "" {
+		return filepath.Join(c.packageCache, tool)
+	}
 	return filepath.Join(c.Root, ".downloads", tool)
 }
 
@@ -75,6 +78,10 @@ func (c *EnvironmentCache) recordDownloadNeed(ctx context.Context, before int64)
 // in the download cache itself: pixi reads a project manifest from its working
 // directory and refuses a uv environment's pyproject.toml (#1480).
 func (c *EnvironmentCache) pruneDownloads(ctx context.Context, env []string, out io.Writer, run func(context.Context, []string, string, []string, io.Writer, io.Writer) error) error {
+	if c.packageCache != "" {
+		// Keep the build monitor's directory local without pruning user caches.
+		return os.MkdirAll(filepath.Join(c.Root, ".downloads"), 0700)
+	}
 	gate, err := c.lock(ctx, "downloads", syscall.LOCK_EX)
 	if err != nil {
 		return err

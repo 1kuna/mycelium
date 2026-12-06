@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,7 +17,8 @@ import (
 type commandScope struct {
 	StateDir    string
 	Clock       Clock
-	Stderr      io.Writer       // nil combines diagnostics with stdout
+	Stderr      io.Writer // nil combines diagnostics with stdout
+	offline     bool
 	beforeStart func(int) error // Runs with the supervisor still behind its gate.
 }
 
@@ -25,6 +27,14 @@ type commandScope struct {
 func runRecordedCommand(ctx context.Context, argv []string, dir string, env []string, out io.Writer, scope commandScope, record string) error {
 	if scope.Clock == nil {
 		scope.Clock = RealClock{}
+	}
+	argv = environmentCommand(argv, env)
+	if scope.offline {
+		var err error
+		argv, err = OfflineCommand(argv)
+		if err != nil {
+			return err
+		}
 	}
 	identity := ID()
 	var stateMu sync.Mutex
@@ -38,7 +48,7 @@ func runRecordedCommand(ctx context.Context, argv []string, dir string, env []st
 		return e
 	}
 	args := []string{"-c", `read gate || exit 125; "$@" < /dev/null & child=$!; wait "$child"; exit $?`, "myce-supervisor-" + identity}
-	args = append(args, environmentCommand(argv, env)...)
+	args = append(args, argv...)
 	cmd := exec.CommandContext(ctx, "sh", args...)
 	cmd.Dir = dir
 	cmd.Env = processSessionEnvironment(append(env, "MYCE_PROCESS_ID="+identity, "ZE_ENABLE_PCI_ID_DEVICE_ORDER=1"))
@@ -121,4 +131,20 @@ func runRecordedCommand(ctx context.Context, argv []string, dir string, env []st
 		}
 	}
 	return errors.Join(e, waitErr, groupErr)
+}
+
+// OfflineCommand restricts subprocesses too, including package lifecycle hooks.
+func OfflineCommand(argv []string) ([]string, error) {
+	switch runtime.GOOS {
+	case "darwin":
+		return append([]string{"/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", "/bin/sh", "-c", `exec "$@"`, "myce-offline"}, argv...), nil
+	case "linux":
+		executable, err := os.Executable()
+		if err != nil {
+			return nil, err
+		}
+		return append([]string{executable, "_native-exec", "offline", "/bin/sh", "-c", `exec "$@"`, "myce-offline"}, argv...), nil
+	default:
+		return nil, errors.New("offline smoke requires macOS or Linux")
+	}
 }

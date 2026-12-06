@@ -97,7 +97,7 @@ func run(args []string, probe myce.MachineProbe, joiningDiscovery myce.Discovery
 	ctx := context.Background()
 	interruptible := false
 	switch name {
-	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "logs", "policy", "host", "run", "result":
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "logs", "policy", "host", "run", "result", "spec":
 		interruptible = true
 	case "dev":
 		interruptible = len(options) > 0 && options[0] == "--"
@@ -155,7 +155,7 @@ func run(args []string, probe myce.MachineProbe, joiningDiscovery myce.Discovery
 	case "invite":
 		return inviteCommand(options)
 	case "spec":
-		return specCommand(options, os.Stdout, os.Stderr)
+		return specCommand(ctx, options, os.Stdout, os.Stderr)
 	case "file":
 		return a.file(ctx, options)
 	case "parity":

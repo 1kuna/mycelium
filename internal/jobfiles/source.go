@@ -28,6 +28,28 @@ type Source struct {
 	Snapshot    string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`
 }
 
+type localSourceGitKey struct{}
+
+type localSourceGit struct {
+	argv, env []string
+}
+
+// WithLocalSourceGit runs source Git through a caller-supplied offline launcher
+// and disables transports so reading objects in a partial clone stays local.
+func WithLocalSourceGit(ctx context.Context, argv, env []string) context.Context {
+	return context.WithValue(ctx, localSourceGitKey{}, localSourceGit{argv: argv, env: env})
+}
+
+func sourceGit(ctx context.Context, args ...string) *exec.Cmd {
+	if local, ok := ctx.Value(localSourceGitKey{}).(localSourceGit); ok {
+		argv := append(slices.Clone(local.argv), "-c", "protocol.allow=never", "-c", "core.fsmonitor=false")
+		cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], args...)...)
+		cmd.Env = local.env
+		return cmd
+	}
+	return exec.CommandContext(ctx, "git", args...)
+}
+
 func SourceInputName(name string) bool {
 	return PortablePath(name) && name != ".myce-source.tar" && name != ".myce-inputs" && !strings.HasPrefix(name, ".myce-inputs/")
 }
@@ -116,13 +138,13 @@ func FreezeSource(ctx context.Context, root string, source Source, dest string) 
 		})
 	} else {
 		if source.Git != "" {
-			tree, resolveErr := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--verify", "--end-of-options", source.Git+"^{tree}").Output()
+			tree, resolveErr := sourceGit(ctx, "-C", root, "rev-parse", "--verify", "--end-of-options", source.Git+"^{tree}").Output()
 			if resolveErr != nil {
 				tw.Close()
 				out.Close()
 				return ref, resolveErr
 			}
-			cmd = exec.CommandContext(ctx, "git", "-C", root, "archive", "--format=tar", strings.TrimSpace(string(tree)))
+			cmd = sourceGit(ctx, "-C", root, "archive", "--format=tar", strings.TrimSpace(string(tree)))
 			input, err = cmd.StdoutPipe()
 			if err == nil {
 				err = cmd.Start()
@@ -208,7 +230,7 @@ func IdentifySource(ctx context.Context, root string, source Source) (Source, st
 			if source.AdapterFile != "" {
 				command = append(command, ":(exclude,literal)"+source.AdapterFile)
 			}
-			dirty, err := exec.CommandContext(ctx, "git", command...).Output()
+			dirty, err := sourceGit(ctx, command...).Output()
 			if err != nil {
 				return source, "", err
 			}
@@ -216,7 +238,7 @@ func IdentifySource(ctx context.Context, root string, source Source) (Source, st
 				return source, "", errors.New("git HEAD source is dirty; commit it or explicitly allow_dirty")
 			}
 		}
-		tree, err := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--verify", "--end-of-options", source.Git+"^{tree}").Output()
+		tree, err := sourceGit(ctx, "-C", root, "rev-parse", "--verify", "--end-of-options", source.Git+"^{tree}").Output()
 		source.Git = strings.TrimSpace(string(tree))
 		if err != nil {
 			return source, "", err
@@ -319,7 +341,7 @@ func scopedGitEntries(ctx context.Context, root string, source Source) ([]gitPro
 		return nil, err
 	}
 	args := append([]string{"-C", root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", source.Git, "--"}, paths...)
-	data, err := exec.CommandContext(ctx, "git", args...).Output()
+	data, err := sourceGit(ctx, args...).Output()
 	if err != nil {
 		return nil, err
 	}
@@ -356,7 +378,7 @@ func scopedGitEntries(ctx context.Context, root string, source Source) ([]gitPro
 // Read selected Git blobs directly: archive attributes outside source.paths
 // cannot alter selected bytes, and export-subst cannot inject a whole-tree ID.
 func archiveGitEntries(ctx context.Context, root string, entries []gitProfileEntry, write func(string, int64, int64, io.Reader) error, links ...func(string, string) error) error {
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "cat-file", "--batch")
+	cmd := sourceGit(ctx, "-C", root, "cat-file", "--batch")
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return err
