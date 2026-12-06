@@ -41,8 +41,8 @@ func confinedPath(root, relative string) (string, error) {
 func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateDir string) (stageErr error) {
 	ctx = w.storageIOContext(ctx)
 	defer func() { observeStorageContext(ctx, stageErr) }()
-	operation, input, ref := "prepare", "", (FileRef{})
-	defer func() { stageErr = withStagingCause(input, ref, operation, stageErr) }()
+	operation := "prepare"
+	defer func() { stageErr = withStagingCause("", FileRef{}, operation, stageErr) }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -74,7 +74,6 @@ func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateD
 		return err
 	}
 	defer RemoveOwnedTree(staged)
-	inputRoot := staged
 	operation = "extension_write"
 	if j.Extension != nil {
 		var files map[string][]byte
@@ -103,40 +102,12 @@ func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateD
 			}
 		}
 	}
-	if j.Spec.PrepareSource {
-		ref, ok := jobInputFiles(j)[".myce-source.tar"]
-		if !ok {
-			return errors.New("missing frozen source archive")
-		}
-		input = ".myce-source.tar"
-		err = w.copyAttemptInput(ctx, *j, ref, filepath.Join(staged, ".myce-source.tar"))
-		if err != nil {
-			return withStagingCause(input, ref, "copy", err)
-		}
-		if err = extractJobSourceContext(ctx, filepath.Join(staged, ".myce-source.tar"), staged); err != nil {
-			return withStagingCause(input, ref, "source_extract", err)
-		}
+	if err := stageAttemptFiles(ctx, staged, j.Spec.PrepareSource, jobInputFiles(j), func(ctx context.Context, _ string, ref FileRef, dest string) error {
+		return w.copyAttemptInput(ctx, *j, ref, dest)
+	}); err != nil {
+		return err
 	}
-	for name, file := range jobInputFiles(j) {
-		input, ref, operation = name, file, "source_replace"
-		if err := sharedInputProgress(ctx); err != nil {
-			return err
-		}
-		if j.Spec.PrepareSource && name == ".myce-source.tar" {
-			continue
-		}
-		if j.Spec.PrepareSource {
-			// Explicit inputs replace source files only after archive extraction.
-			if err := removeSourceInput(staged, name); err != nil {
-				return err
-			}
-		}
-		err := w.copyAttemptInput(ctx, *j, ref, filepath.Join(inputRoot, name))
-		if err != nil {
-			return err
-		}
-	}
-	input, ref, operation = "", FileRef{}, "nas_read"
+	operation = "nas_read"
 	nasDone := stagingMeasure(ctx, stageNasInputs)
 	nasErr := stageJobFilesContext(ctx, jobInputPaths(j), func(name, source string) error {
 		p, err := sharedInputPath(ctx, w.JobFileRoot, source)
@@ -149,7 +120,6 @@ func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateD
 	if nasErr != nil {
 		return nasErr
 	}
-	input, ref = "", FileRef{}
 	publishDone := stagingMeasure(ctx, stageWorkPublish)
 	defer func() { publishDone(stageErr) }()
 	operation = "sync"

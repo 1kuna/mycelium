@@ -297,25 +297,45 @@ func runWorkerCancelScenario(t *testing.T, ctx context.Context, client scenario.
 }
 
 func runWorkerSourceScenario(t *testing.T, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error)) {
-	document := fmt.Sprintf(`project: scenarios
+	const document = `project: scenarios
 entries:
   stage:
-    source: {directory: source}
-    run: {command: [sh, run.sh]}
+    source: {git: HEAD, paths: [%s]}
+    run: {command: [sh, -c, 'snapshot=$(sh run.sh) && printf "%%s\n" "$snapshot" > result.txt']}
     inputs: {input.txt: fixture.txt}
     needs: {cpu_cores: 1, memory_gb: 1}
     targets: [{os: %s, arch: %s, platform: cpu}]
     outputs: {result.txt: results}
-`, runtime.GOOS, runtime.GOARCH)
-	source := filepath.Join(root, "source")
-	requireNoError(t, os.MkdirAll(source, 0700))
+`
+	adapter := filepath.Join(root, "adapter.yaml")
+	writeAdapter := func(scope string) {
+		requireNoError(t, os.WriteFile(adapter, fmt.Appendf(nil, document, scope, runtime.GOOS, runtime.GOARCH), 0600))
+	}
 	for path, contents := range map[string]string{
-		"source/run.sh": `test -z "$MYCE_TOKEN" && cat input.txt > result.txt`,
+		"run.sh": `set -eu
+test -z "${MYCE_TOKEN:-}"
+. ./dependency.sh
+cat input.txt
+printf "\n"
+find . -type f -exec cksum {} \; | sort`,
+		"dependency.sh": `test "$(cat input.txt)" = "staged input"`,
+		"input.txt":     "source copy",
 		"fixture.txt":   "staged input",
-		"adapter.yaml":  document,
 	} {
 		requireNoError(t, os.WriteFile(filepath.Join(root, path), []byte(contents), 0600))
 	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "run.sh", "dependency.sh", "input.txt"},
+		{"-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir, cmd.Env = root, []string{"HOME=" + root, "PATH=/usr/bin:/bin"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git fixture: %v\n%s", err, out)
+		}
+	}
+	writeAdapter("run.sh, input.txt")
 	out, err := runCLI(client.URL, "portability", "--adapter", "adapter.yaml", "--entry", "stage", "--json")
 	if err != nil || !json.Valid(out) {
 		t.Fatalf("portability did not return a JSON review: %v\n%s", err, out)
@@ -343,13 +363,22 @@ entries:
 	if err != nil || string(before) != string(after) {
 		t.Fatal("spec check changed adapter", err)
 	}
+	smoke := []string{"spec", "check", "--smoke", "--entry", "stage", "adapter.yaml", "--", "sh", "run.sh"}
+	if out, err := runCLI("unavailable", smoke...); err == nil || !strings.Contains(string(out), "dependency.sh") {
+		t.Fatalf("smoke with missing import: %v\n%s", err, out)
+	}
+	writeAdapter("run.sh, input.txt, dependency.sh")
+	local, err := runCLI("unavailable", smoke...)
+	if err != nil {
+		t.Fatalf("local smoke: %v\n%s", err, local)
+	}
 	dest := filepath.Join(root, "adapter-outputs")
 	out, err = runCLI(client.URL, "run", "--adapter", "adapter.yaml", "--wait", "--out", dest)
 	if err != nil {
 		t.Fatalf("run adapter: %v\n%s", err, out)
 	}
-	if bytes, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(bytes) != "staged input" {
-		t.Fatalf("adapter staged result = %q (%v)", bytes, err)
+	if bytes, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(bytes) != string(local) {
+		t.Fatalf("worker staged tree = %q (%v), local = %q", bytes, err, local)
 	}
 	t.Run("inline-output", func(t *testing.T) {
 		dest := filepath.Join(root, "inline-outputs")

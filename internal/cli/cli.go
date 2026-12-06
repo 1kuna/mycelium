@@ -37,10 +37,14 @@ func (a CLI) flags(name string) (*flag.FlagSet, *Authority) {
 }
 
 func bindAuthority(f *flag.FlagSet) *Authority {
+	return bindAuthorityFlags(f, os.Getenv("MYCE_JOINING_FILE"), os.Getenv("MYCE_QUEUE"))
+}
+
+func bindAuthorityFlags(f *flag.FlagSet, joining, address string) *Authority {
 	auth := new(Authority)
 	f.StringVar(&auth.Config, "config", "", "installed config (default: installed worker, then queue)")
-	f.StringVar(&auth.Joining, "joining-file", os.Getenv("MYCE_JOINING_FILE"), "private pinned joining authority")
-	f.StringVar(&auth.Address, "queue", os.Getenv("MYCE_QUEUE"), "queue address (default: installed config)")
+	f.StringVar(&auth.Joining, "joining-file", joining, "private pinned joining authority")
+	f.StringVar(&auth.Address, "queue", address, "queue address (default: installed config)")
 	f.StringVar(&auth.Token, "token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
 	return auth
 }

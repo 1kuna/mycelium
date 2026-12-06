@@ -29,6 +29,20 @@ Declare genuine requirements so Mycelium can place the job. Use native commands,
 
 Run `myce portability --adapter .mycelium/adapter.yaml --entry NAME` and `myce spec check --resolve --entry NAME .mycelium/adapter.yaml`. Fix gaps the resolver identifies. [Portability recipes](references/portability.md) cover backends, tools and locks.
 
+Check for imports or data files missing from the frozen source scope by running
+a short command locally from the project root:
+
+```sh
+myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
+```
+
+Smoke stages the worker's source and input overlay in a temporary directory,
+then runs one plain command with local permissions. Use installed tools or a
+project-relative lock that installs on this host, and supply shared inputs
+with `local:` files. Locked installers may download packages. A staging,
+environment or command failure exits nonzero. Smoke needs no queue connection,
+file-store claim or submission.
+
 ## 3. Save progress
 
 Give long jobs a tested save and restore. Work without a checkpoint can start over after a departure, loss or preemption. Work with a checkpoint resumes from the last accepted generation after a sudden stop.

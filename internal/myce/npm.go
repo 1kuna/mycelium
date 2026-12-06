@@ -228,7 +228,7 @@ func (c *EnvironmentCache) npmStale(ctx context.Context, key string) (bool, stri
 	if err != nil || json.Unmarshal(b, &record) != nil || !record.Host {
 		return false, ""
 	}
-	env := environmentList(buildEnvironmentFrom(os.Environ()))
+	env := c.buildEnvironment()
 	node, err := c.nodeVersion(ctx, env, c.Root)
 	if err != nil {
 		return false, ""
