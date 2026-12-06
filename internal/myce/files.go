@@ -70,13 +70,13 @@ type FileStore struct {
 	// When the next sweep may walk the store; sweepFileStore owns both.
 	sweepAt   time.Time
 	sweepCost time.Duration
-	// The latest write the disk floor refused, for a worker sharing the volume.
+	// The latest write a worker sharing the volume could make room for.
 	blocked atomic.Pointer[blockedFileStoreWrite]
 }
 
 type blockedFileStoreWrite struct {
-	at   time.Time
-	need uint64
+	at       time.Time
+	headroom uint64 // Payload plus any production reserve it must leave free.
 }
 
 type FileConfig struct {
@@ -211,7 +211,8 @@ type FileStoreStatus struct {
 	DiskFreeBytes          uint64 `json:"disk_free_bytes"`
 	FloorBytes             uint64 `json:"floor_bytes"`
 	Error                  string `json:"error,omitempty"`
-	volumeFree             uint64 // What the disk floor alone leaves.
+	volumeFree             uint64 // Headroom after the disk floor and open uploads.
+	quotaFree              uint64 // Headroom under the store limit after open uploads.
 }
 
 // capacity reads the volume now; stored bytes come from the running count.
@@ -233,7 +234,8 @@ func (s *FileStore) capacity() FileStoreStatus {
 	status.DiskFreeBytes, status.FloorBytes = disk.FreeBytes, jobfiles.DiskFloor(disk.TotalBytes)
 	committed := addDiskBytes(status.UsedBytes, pending)
 	status.volumeFree = disk.FreeBytes - min(disk.FreeBytes, addDiskBytes(status.FloorBytes, pending))
-	status.FreeBytes = min(status.LimitBytes-min(status.LimitBytes, committed), status.volumeFree)
+	status.quotaFree = status.LimitBytes - min(status.LimitBytes, committed)
+	status.FreeBytes = min(status.quotaFree, status.volumeFree)
 	return status
 }
 
@@ -281,13 +283,15 @@ func (s *FileStore) admit(ctx context.Context, need uint64, production bool) err
 	if status.Error != "" {
 		return &HTTPError{Status: http.StatusServiceUnavailable, Code: "file_store_unavailable", Message: "queue-file-store capacity unavailable; retry when storage is healthy"}
 	}
-	free := status.FreeBytes
+	var reserve uint64
 	if !production {
-		free -= min(free, status.ProductionReserveBytes)
+		reserve = status.ProductionReserveBytes
 	}
+	free := status.FreeBytes - min(status.FreeBytes, reserve)
 	if need > free {
-		if need > status.volumeFree {
-			s.blocked.Store(&blockedFileStoreWrite{s.Now(), need})
+		headroom := addDiskBytes(need, reserve)
+		if headroom > status.volumeFree && headroom <= status.quotaFree {
+			s.blocked.Store(&blockedFileStoreWrite{at: s.Now(), headroom: headroom})
 		}
 		return &HTTPError{Status: http.StatusInsufficientStorage, Code: "file_store_capacity", Message: fmt.Sprintf(
 			"queue-file-store: need=%d bytes free=%d bytes used=%d bytes disk_free=%d bytes floor=%d bytes production_reserve=%d bytes; files nothing references go when retention ends, or raise --file-store-bytes or free space on the queue volume",
