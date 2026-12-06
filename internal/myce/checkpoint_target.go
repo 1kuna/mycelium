@@ -157,5 +157,8 @@ func (q *Queue) checkpointTargetRefusal(j *Job, m *Machine) string {
 }
 
 func (q *Queue) checkpointTargetAdmission(j *Job, m *Machine) *Hold {
-	return reasonHold(checkpointTargetHold, q.checkpointTargetRefusal(j, m))
+	if why := q.checkpointTargetRefusal(j, m); why != "" {
+		return newHold(checkpointTargetHold, why)
+	}
+	return nil
 }

@@ -25,9 +25,9 @@ type publishedPlan struct {
 	order      map[string]int // Start order, from 1.
 }
 
-// A host memory sample feeding the plan stops counting as fresh this long
-// after it arrives, and contact and fair-share decay have no single boundary.
-// Re-solving at that window keeps a plan no staler than the samples it used.
+// Fair-share decay and sampled memory growth move with time continuously and
+// have no boundary to wait for. A plan older than one host memory sample
+// window is re-solved, so neither drifts further than a sample would.
 const planMaxAge = hostMemorySampleFreshFor
 
 // How long a read with no deadline of its own waits for a solve before it
@@ -42,48 +42,76 @@ type planSolver struct {
 }
 
 // planRead is the plan one read uses. Refreshing means the solve for the
-// current generation missed the read deadline.
+// read's generation missed the read's deadline; it then carries no plan.
 type planRead struct {
 	plan       *publishedPlan
 	refreshing bool
 }
 
-// The committed generation a solve would read now; 0 when planning must
-// copy the live queue (simulation, or before the first publication). Records
-// installed without a commit are newer than the plan until one publishes them.
-func (q *Queue) planGeneration() uint64 {
-	index := q.publishedReads.Load()
+// planGeneration is the committed generation behind a published read; 0
+// when there is none to solve from (simulation, or before the first
+// publication), and plans copy the live queue instead.
+func (q *Queue) planGeneration(index *publishedReadIndex) uint64 {
 	if q.simulation || index == nil || index.capture == nil || index.capture.generation == nil {
 		return 0
 	}
 	return index.capture.generation.seq
 }
 
-// readPlan returns the plan for the current generation. The queue's solver
-// computes it; the caller only waits, until its own deadline or planReadWait.
+// transportDeadlineKey carries a caller's negotiated transport deadline.
+type transportDeadlineKey struct{}
+
+// readPlan returns the plan solved from the generation the read pins, so
+// its reasons describe the same committed facts as the read's rows. The
+// queue solves; the caller only waits, for at most half the time its context
+// or transport deadline leaves (the other half answers), or planReadWait.
 func (q *Queue) readPlan(ctx context.Context) planRead {
 	wait := planReadWait
-	if deadline, ok := ctx.Deadline(); ok {
-		wait = min(wait, time.Until(deadline))
+	for _, d := range []time.Time{contextDeadline(ctx), transportDeadline(ctx)} {
+		if !d.IsZero() {
+			wait = min(wait, time.Until(d)/2)
+		}
 	}
 	timer := time.NewTimer(max(0, wait))
 	defer timer.Stop()
-	generation, asked := q.planGeneration(), q.plans.solves.Load()
+	index := q.readIndex(ctx)
+	generation, asked := q.planGeneration(index), q.plans.solves.Load()
+	var pinned chan *publishedPlan
 	for {
 		p := q.plans.current.Load()
-		if p != nil && q.clock.Now().Before(p.validUntil) &&
-			(generation != 0 && p.generation >= generation || generation == 0 && p.solve > asked) {
+		if p != nil && q.clock.Now().Before(p.validUntil) && (generation != 0 && p.generation == generation || generation == 0 && p.solve > asked) {
 			return planRead{plan: p}
 		}
-		done := q.startPlanSolve()
+		var done <-chan struct{}
+		if generation != 0 && generation != q.planGeneration(q.publishedReads.Load()) {
+			// An older pinned generation is solved for this read alone.
+			if pinned == nil {
+				pinned = make(chan *publishedPlan, 1)
+				go func() { pinned <- q.solvePlan(index) }()
+			}
+		} else {
+			done = q.startPlanSolve()
+		}
 		select {
+		case p := <-pinned:
+			return planRead{plan: p, refreshing: p == nil}
 		case <-done:
 		case <-timer.C:
-			return planRead{plan: q.plans.current.Load(), refreshing: true}
+			return planRead{refreshing: true}
 		case <-ctx.Done():
-			return planRead{plan: q.plans.current.Load(), refreshing: true}
+			return planRead{refreshing: true}
 		}
 	}
+}
+
+func contextDeadline(ctx context.Context) time.Time {
+	d, _ := ctx.Deadline()
+	return d
+}
+
+func transportDeadline(ctx context.Context) time.Time {
+	d, _ := ctx.Value(transportDeadlineKey{}).(time.Time)
+	return d
 }
 
 // publishPlan starts a solve after a commit, so readers usually find the
@@ -94,6 +122,7 @@ func (q *Queue) publishPlan() {
 	}
 }
 
+// startPlanSolve solves the latest publication once for every waiting reader.
 func (q *Queue) startPlanSolve() <-chan struct{} {
 	s := &q.plans
 	s.mu.Lock()
@@ -104,7 +133,10 @@ func (q *Queue) startPlanSolve() <-chan struct{} {
 	done := make(chan struct{})
 	s.done = done
 	go func() {
-		q.solvePlan()
+		if p := q.solvePlan(q.publishedReads.Load()); p != nil {
+			for old := s.current.Load(); (old == nil || old.solve < p.solve) && !s.current.CompareAndSwap(old, p); old = s.current.Load() {
+			}
+		}
 		s.mu.Lock()
 		s.done = nil
 		s.mu.Unlock()
@@ -113,51 +145,85 @@ func (q *Queue) startPlanSolve() <-chan struct{} {
 	return done
 }
 
-func (q *Queue) solvePlan() {
-	solve := q.plans.solves.Add(1)
-	now := q.clock.Now()
-	generation := q.planGeneration()
+// solvePlan plans index's committed generation (or a copy of the live queue)
+// at the current clock, outside q.mu. Nil when its inputs cannot be read.
+func (q *Queue) solvePlan(index *publishedReadIndex) *publishedPlan {
+	p := &publishedPlan{solve: q.plans.solves.Add(1), at: q.clock.Now(), generation: q.planGeneration(index), order: map[string]int{}}
 	var source *Queue
 	var err error
-	if generation == 0 {
+	if p.generation == 0 {
 		source, _, err = q.liveSource(context.Background(), "", liveCopy{collections: true})
 	} else {
-		index := q.publishedReads.Load()
-		generation = index.capture.generation.seq
-		source, err = index.capture.detachedQueue(context.Background(), now, q, func(g *readGeneration) (state, *queueRecords, error) {
+		source, err = index.capture.detachedQueue(context.Background(), p.at, q, func(g *readGeneration) (state, *queueRecords, error) {
 			s, err := g.liveInputs(context.Background())
 			return s, nil, err
 		})
 	}
 	if err != nil {
-		return
+		return nil
 	}
-	source.clock = observationClock{now}
-	p := &publishedPlan{generation: generation, solve: solve, at: now, validUntil: now.Add(planMaxAge), order: map[string]int{}}
+	source.clock = observationClock{p.at}
 	p.plan, p.facts = source.placementPlan()
 	for i, start := range p.plan.Starts {
 		p.order[start.Job] = i + 1
 	}
-	for _, r := range p.plan.Waiting {
-		if r.Until.After(now) && r.Until.Before(p.validUntil) {
-			p.validUntil = r.Until
-		}
-	}
-	for {
-		old := q.plans.current.Load()
-		if old != nil && old.solve > solve || q.plans.current.CompareAndSwap(old, p) {
-			return
-		}
-	}
+	p.validUntil = source.planDeadline(p)
+	return p
 }
 
-// publishedPlanNow is the newest plan without waiting for a solve; a
-// detached view reads its queue's.
-func (q *Queue) publishedPlanNow() *publishedPlan {
-	if q.planOwner != nil {
-		return q.planOwner.plans.current.Load()
+// planDeadline is the first time a time-only input of p changes: a worker's
+// contact allowance or loss timeout, a memory sample's freshness, a
+// cooldown, a stop deadline or a reason's expiry; at most planMaxAge.
+func (q *Queue) planDeadline(p *publishedPlan) time.Time {
+	now := p.at
+	until := now.Add(planMaxAge)
+	at := func(t time.Time) {
+		if t.After(now) && t.Before(until) {
+			until = t
+		}
 	}
-	return q.plans.current.Load()
+	for _, m := range q.s.Machines {
+		if m.Gone || m.LastSeen.IsZero() {
+			continue
+		}
+		if arrival, _ := q.workerArrival(m, true); !arrival.IsZero() {
+			at(arrival.Add(q.workerArrivalAllowance(m)))
+		}
+		at(q.contactTime(m, now, true).Add(q.machineLossTimeout(m.ID)))
+		if r := m.MemoryShadow; r != nil && !r.sampledAt.IsZero() {
+			at(r.sampledAt.Add(r.freshFor))
+		}
+		for _, s := range q.hostMemorySamples[m.ID] {
+			at(s.at.Add(s.freshFor()))
+			at(s.deviceAt.Add(deviceMemorySampleFreshFor))
+		}
+	}
+	for _, j := range p.facts.snapshot.Jobs {
+		for _, t := range j.Needs.AvoidUntil {
+			at(t)
+		}
+		for _, a := range j.Attempts {
+			at(a.StopDeadline)
+		}
+	}
+	for _, r := range p.plan.Waiting {
+		at(r.Until)
+	}
+	return until
+}
+
+// freshPlan is the latest generation's plan when it is still valid, without
+// waiting for a solve; a detached view reads its queue's.
+func (q *Queue) freshPlan() *publishedPlan {
+	owner := q
+	if q.planOwner != nil {
+		owner = q.planOwner
+	}
+	p := owner.plans.current.Load()
+	if generation := owner.planGeneration(owner.publishedReads.Load()); p == nil || generation == 0 || p.generation != generation || !owner.clock.Now().Before(p.validUntil) {
+		return nil
+	}
+	return p
 }
 
 // placementPlan is the fleet plan over this queue's facts at its clock.
@@ -174,7 +240,7 @@ func (r planRead) hold(j *Job) *Hold {
 		return nil
 	}
 	if r.refreshing || r.plan == nil {
-		return &Hold{Kind: "waiting_for_worker", Owner: ownerQueue, Reason: "refresh in progress", Clears: "the queue finishes planning", Next: "wait"}
+		return &Hold{Kind: "waiting_for_worker", Owner: ownerQueue, Reason: "refresh in progress", Clears: "the queue finishes planning", Next: "wait", code: "refreshing"}
 	}
 	return r.plan.hold(j.ID)
 }
@@ -186,7 +252,7 @@ func (p *publishedPlan) hold(id string) *Hold {
 	if n := p.order[id]; n > 0 {
 		return planHold(placement.Reason{Kind: placement.StartingSoon, Code: "starting", Machine: p.plan.Starts[n-1].Machine})
 	}
-	return &Hold{Kind: "waiting_for_worker", Owner: ownerQueue, Reason: "not yet planned", Clears: "the next plan includes it", Next: "wait"}
+	return &Hold{Kind: "waiting_for_worker", Owner: ownerQueue, Reason: "not yet planned", Clears: "the next plan includes it", Next: "wait", code: "not_planned"}
 }
 
 // age is how old the plan a read used is, at the read's clock.
@@ -197,35 +263,27 @@ func (r planRead) age(now time.Time) (float64, bool) {
 	return max(0, now.Sub(r.plan.at).Seconds()), r.refreshing
 }
 
-// planKinds are the eight public kinds of a waiting job's hold.
-var planKinds = map[placement.Wait]string{
-	placement.StartingSoon: "waiting_for_worker", placement.WaitingForRoom: "waiting_for_room", placement.Preparing: "unprepared",
-	placement.WaitingUpstream: "upstream", placement.PausedByYou: "paused", placement.NeedsYou: "needs_you",
-	placement.NeedsOwner: "needs_owner", placement.CannotRun: "no_eligible_host",
+// planKinds is the plan's table: each plan kind's public hold kind, who
+// acts next, what clears it and the one action.
+var planKinds = map[placement.Wait]holdKind{
+	placement.StartingSoon:    {ownerQueue, "waiting_for_worker", "the plan finds it room", "wait"},
+	placement.WaitingForRoom:  {ownerQueue, "waiting_for_room", "the plan finds it room", "wait"},
+	placement.Preparing:       {ownerQueue, "unprepared", "the worker finishes preparing software", "wait"},
+	placement.WaitingUpstream: {ownerProducer, "upstream", "the upstream job publishes verified output", "check the upstream job"},
+	placement.PausedByYou:     {ownerConsumer, "paused", "the pause expires or is lifted", "resume the job"},
+	placement.NeedsYou:        {ownerConsumer, "needs_you", "the plan finds it room", "fix the job and resubmit it"},
+	placement.NeedsOwner:      {ownerOperator, "needs_owner", "the plan finds it room", "turn the machine or card back on"},
+	placement.CannotRun:       {ownerConsumer, "no_eligible_host", "the plan finds it room", "change what the job needs, or add a machine that can run it"},
 }
 
-// planHold is the one renderer of a plan reason: its public kind, who acts
-// next and what they do.
+// planHold renders a plan reason through the plan's table: the plan's words
+// are the reason, its evidence the detail, its machine the scope.
 func planHold(r placement.Reason) *Hold {
-	h := &Hold{Kind: planKinds[r.Kind], Owner: ownerQueue, Reason: string(r.Kind), Detail: r.Detail, Next: r.Next(), Scope: r.Machine, code: r.Code,
-		Clears: "the plan finds it room"}
-	switch r.Owner() {
-	case "you":
-		h.Owner = ownerConsumer
-	case "machine owner":
-		h.Owner = ownerOperator
-	}
-	switch r.Kind {
-	case placement.WaitingUpstream:
-		h.Owner, h.Clears, h.Next = ownerProducer, "the upstream job publishes verified output", "check the upstream job"
-	case placement.PausedByYou:
-		h.Clears = "the pause expires or is lifted"
-	case placement.Preparing:
-		h.Clears = "the worker finishes preparing software"
-	}
+	row := planKinds[r.Kind]
+	h := holdKind{row.owner, string(r.Kind), row.clears, row.next}.hold(row.reason, r.Detail)
+	h.Scope, h.code = r.Machine, r.Code
 	if !r.Until.IsZero() {
-		until := r.Until
-		h.Expires = &until
+		h.Expires = &r.Until
 	}
 	return h
 }

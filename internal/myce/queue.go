@@ -2137,7 +2137,7 @@ func (q *Queue) Snapshot() (Snapshot, error) { return q.snapshot(false) }
 // own unredacted snapshot after maintenance.
 func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot, error) {
 	if forStatus {
-		return q.statusSnapshot(contexts...)
+		return q.statusSnapshotOptions(nil, contexts...)
 	}
 	ctx := requestContext(contexts)
 	var out Snapshot

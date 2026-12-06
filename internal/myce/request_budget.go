@@ -224,6 +224,12 @@ func (q *Queue) withRequestBudget(w http.ResponseWriter, r *http.Request) (*http
 		}
 		r = r.WithContext(context.WithValue(r.Context(), peerResponseBudgetKey{}, peer))
 	}
+	if r.Header.Get("X-Myce-Request-Budgets") == requestBudgetProtocol {
+		if peer, err := time.Parse(time.RFC3339Nano, r.Header.Get("X-Myce-Transport-Deadline")); err == nil {
+			// Plan reads stop waiting in time for the caller's own deadline.
+			r = r.WithContext(context.WithValue(r.Context(), transportDeadlineKey{}, peer))
+		}
+	}
 	allocation := &requestAllocation{budgets: &q.requestBudgets, limit: n}
 	w.Header().Set("X-Myce-Request-Budgets", requestBudgetProtocol)
 	// Growing input and decoder buffers each need up to two copies; token and

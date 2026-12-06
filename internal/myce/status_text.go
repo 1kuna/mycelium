@@ -3,6 +3,7 @@ package myce
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -13,6 +14,34 @@ import (
 	"strings"
 	"time"
 )
+
+// Status text is built from clauses: a line is its non-empty clauses joined
+// by one separator, and free text is folded to one line before it is shown.
+
+func clauses(sep string, parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), sep)
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// truncated bounds s to n runes, marking the cut.
+func truncated(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n-3]) + "..."
+	}
+	return s
+}
+
+// compactLine bounds a free-form reason to a line; status JOB_ID has it whole.
+func compactLine(s string) string { return truncated(oneLine(s), 160) }
+
+// when is format applied to args, or "" when ok is false.
+func when(ok bool, format string, args ...any) string {
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf(format, args...)
+}
 
 // jobReason is a job's one current reason and next action, as every view
 // prints them: its hold (the plan's reason, or a paused job's lifecycle hold)
@@ -26,61 +55,48 @@ func jobReason(j *Job) (reason, next string) {
 		return holdReason(hold), hold.Next
 	case hold == nil && j.HealthRecovery != nil:
 		return j.HealthRecovery.Summary, j.HealthRecovery.NextStep
-	case hold == nil && j.Reason != "":
+	}
+	idle := map[string]string{"queued": "waiting for a hypha to take this job", "running": "running now", "stopping": "waiting for this attempt to stop"}
+	if hold == nil && j.Reason != "" {
 		return j.Reason, ""
 	}
-	switch j.State {
-	case "queued":
-		return "waiting for a hypha to take this job", ""
-	case "running":
-		return "running now", ""
-	case "stopping":
-		return "waiting for this attempt to stop", ""
-	}
-	return "", ""
+	return idle[j.State], ""
 }
 
 // JobHold is a queued job's plan reason or a paused job's lifecycle hold.
 func JobHold(j *Job) *Hold {
-	switch j.State {
-	case "queued":
-		return j.Hold
-	case "paused":
-		if j.Hold != nil {
-			return j.Hold
-		}
+	if j.State == "paused" && j.Hold == nil {
 		return pauseHold(j)
+	}
+	if j.State == "queued" || j.State == "paused" {
+		return j.Hold
 	}
 	return nil
 }
 
-// JobStatusLine is the state with the job's reason and next action.
+// JobStatusLine is the state, reason and next action, then checkpoint facts,
+// as sentences.
 func JobStatusLine(j *Job) string {
 	reason, next := jobReason(j)
-	line := JobState(j)
-	if j.Machine != "" {
-		line += " on " + j.Machine
-	}
-	if reason != "" {
-		line += ". " + strings.Join(strings.Fields(reason), " ")
-	}
-	if next != "" {
-		line += "; next: " + strings.Join(strings.Fields(next), " ")
-	}
+	var conversion, verified string
 	if f := j.CheckpointConversionFailure; f != nil {
-		line += ". Checkpoint conversion"
+		generation := ""
 		if f.AttemptedGeneration != nil {
-			line += fmt.Sprintf(" of generation %d", *f.AttemptedGeneration)
+			generation = fmt.Sprintf(" of generation %d", *f.AttemptedGeneration)
 		}
-		line += fmt.Sprintf(" failed during %s (%s)", f.Phase, f.Reason)
+		conversion = fmt.Sprintf("Checkpoint conversion%s failed during %s (%s)", generation, f.Phase, f.Reason)
 	}
 	if c := j.LastVerifiedCheckpoint; c != nil {
-		line += fmt.Sprintf(". Last verified checkpoint generation %d", c.Generation)
+		verified = fmt.Sprintf("Last verified checkpoint generation %d", c.Generation)
 		if c.At != nil {
-			line += " at " + c.At.UTC().Format(time.RFC3339)
+			verified += " at " + c.At.UTC().Format(time.RFC3339)
 		}
 	}
-	return line
+	head := clauses(" on ", JobState(j), j.Machine)
+	if reason == "" && next != "" {
+		head, next = head+"; next: "+oneLine(next), ""
+	}
+	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)), conversion, verified)
 }
 
 // JobReason is the reason and action with recovery, isolation refusals and
@@ -90,130 +106,100 @@ func JobReason(j *Job) string {
 		return j.Finding.Text()
 	}
 	reason, next := jobReason(j)
-	if j.Finding != nil && (JobHold(j) == nil || j.DiagnosticCode == deadEndWait) {
-		reason = j.Finding.Text()
-	} else if next != "" {
-		reason += "; next: " + next
+	held := JobHold(j) != nil
+	if j.Finding != nil && !held {
+		reason, next = j.Finding.Text(), ""
 	}
-	parts := []string{reason}
-	if r := j.HealthRecovery; r != nil && JobHold(j) != nil {
-		parts = append(parts, r.Summary)
-		if r.NextStep != "" {
-			parts = append(parts, r.NextStep)
-		}
+	var recovery []string // Unless recovery already is the reason.
+	if r := j.HealthRecovery; r != nil && (held || j.Finding != nil) {
+		recovery = []string{r.Summary, r.NextStep}
 	}
-	if j.State == "queued" && len(j.NativeIsolationRefusals) != 0 {
-		parts = append(parts, "native isolation refused on "+nativeIsolationRefusalDetails(j))
-	}
+	refused := when(j.State == "queued" && len(j.NativeIsolationRefusals) != 0, "native isolation refused on %s", nativeIsolationRefusalDetails(j))
+	return clauses("; ", append(append([]string{clauses("; next: ", reason, next)}, recovery...), refused, cleanupClause(j))...)
+}
+
+func cleanupClause(j *Job) string {
 	if c := j.WorkerDataCleanup; c != nil {
-		parts = append(parts, "worker data cleanup: "+c.State)
+		return "worker data cleanup: " + c.State
 	}
-	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), "; ")
+	return ""
 }
 
 func JobState(j *Job) string {
-	state := displayState(j.State)
-	if j.Spec.ExtensionCheck != nil {
-		state = "internal extension check · " + state
-	}
-	if j.Attempt > 0 {
-		state += fmt.Sprintf(" · attempt %d", j.Attempt)
-	}
-	return state
+	check := when(j.Spec.ExtensionCheck != nil, "internal extension check")
+	return clauses(" · ", check, displayState(j.State), when(j.Attempt > 0, "attempt %d", j.Attempt))
 }
 
-func displayState(state string) string {
-	if state == "" {
-		return "unknown"
-	}
-	return strings.ReplaceAll(state, "_", " ")
-}
+func displayState(state string) string { return cmp.Or(strings.ReplaceAll(state, "_", " "), "unknown") }
 
-func ShortID(id string) string {
-	if len(id) > 8 {
-		return id[:8]
-	}
-	return id
-}
+func ShortID(id string) string { return id[:min(len(id), 8)] }
 
+// elapsed is whole seconds, or "<1s" for a positive span under one.
 func elapsed(start, end time.Time) string {
-	d := max(0, end.Sub(start))
-	if d > 0 && d < time.Second {
+	if d := end.Sub(start); d > 0 && d < time.Second {
 		return "<1s"
 	}
-	return (d / time.Second * time.Second).String()
+	return max(0, end.Sub(start)).Truncate(time.Second).String()
 }
 
-// compactLine bounds a free-form reason to one line; status JOB_ID has it whole.
-func compactLine(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if r := []rune(s); len(r) > 160 {
-		return string(r[:157]) + "..."
-	}
-	return s
+// availability rules, first match wins: what a machine's facts say about
+// taking new work.
+var availabilityRules = []func(m *Machine) string{
+	func(m *Machine) string { return when(m.Disabled != "", "disabled by operator") },
+	func(m *Machine) string { return when(m.Gone, "offline; waiting for this hypha to return") },
+	func(m *Machine) string { return when(m.Leaving, "leaving; no new work") },
+	func(m *Machine) string {
+		if !m.Recovering {
+			return ""
+		}
+		since := ""
+		if m.RecoveringSince != nil {
+			since = " since " + m.RecoveringSince.UTC().Format(time.RFC3339)
+		}
+		return clauses("; ", when(m.Suspect, "suspect; waiting for worker contact"), "recovering saved attempts; no new work"+since,
+			when(m.RecoveryNeedsAttention, "needs attention (recovery longer than 2 minutes)"))
+	},
+	func(m *Machine) string { return when(m.Suspect, "suspect; waiting for worker contact; no new work") },
+	func(m *Machine) string { return when(m.GPU == "cpu", "%s", m.CPUCapacityReason) },
+	inventoryWaitingReason,
+	capabilityUnavailableReason,
+	func(m *Machine) string {
+		if a := machineAvailability(m); a != nil && !a.Available {
+			return availabilityWords(a.Reason)
+		}
+		switch {
+		case m.AdmissionReason == "planned host maintenance":
+			return m.AdmissionReason
+		case strings.HasPrefix(m.AdmissionReason, "maximum simultaneous jobs reached"):
+			return "simultaneous job limit reached; reservations do not measure utilization"
+		case m.AdmissionReason != "":
+			return availabilityWords(m.AdmissionReason)
+		}
+		return when(m.MemoryError != "" || m.HostMemoryError != "", "waiting for memory readings")
+	},
+	func(m *Machine) string {
+		a := machineAvailability(m)
+		return when(a != nil && a.Reason == "CPU thermal coverage waived for desktop", "available for work; CPU thermal coverage waived for desktop")
+	},
+	func(m *Machine) string {
+		return when(m.CPUIsolation == "not-enforced", "available for work; GPU isolation is not enforced for CPU work (Metal has no device mask)")
+	},
 }
 
-// HyphaAvailability is a machine's availability in words, from its facts.
+// HyphaAvailability is a machine's availability in words, with its awake
+// assertion while it is in contact.
 func HyphaAvailability(m *Machine) string {
-	state := hyphaAvailability(m)
+	state := "available for work"
+	for _, rule := range availabilityRules {
+		if words := rule(m); words != "" {
+			state = words
+			break
+		}
+	}
 	if m.AwakeAssertion == nil || m.Gone || m.Suspect {
 		return state
 	}
-	if *m.AwakeAssertion {
-		return state + "; awake assertion held"
-	}
-	return state + "; awake assertion released"
-}
-
-func hyphaAvailability(m *Machine) string {
-	switch {
-	case m.Disabled != "":
-		return "disabled by operator"
-	case m.Gone:
-		return "offline; waiting for this hypha to return"
-	case m.Leaving:
-		return "leaving; no new work"
-	case m.Recovering:
-		state := "recovering saved attempts; no new work"
-		if m.Suspect {
-			state = "suspect; waiting for worker contact; " + state
-		}
-		if m.RecoveringSince != nil {
-			state += " since " + m.RecoveringSince.UTC().Format(time.RFC3339)
-		}
-		if m.RecoveryNeedsAttention {
-			state += "; needs attention (recovery longer than 2 minutes)"
-		}
-		return state
-	case m.Suspect:
-		return "suspect; waiting for worker contact; no new work"
-	case m.CPUCapacityReason != "" && m.GPU == "cpu":
-		return m.CPUCapacityReason
-	}
-	if why := inventoryWaitingReason(m); why != "" {
-		return why
-	}
-	if why := capabilityUnavailableReason(m); why != "" {
-		return why
-	}
-	a := machineAvailability(m)
-	switch {
-	case a != nil && !a.Available:
-		return availabilityWords(a.Reason)
-	case m.AdmissionReason == "planned host maintenance":
-		return m.AdmissionReason
-	case strings.HasPrefix(m.AdmissionReason, "maximum simultaneous jobs reached"):
-		return "simultaneous job limit reached; reservations do not measure utilization"
-	case m.AdmissionReason != "":
-		return availabilityWords(m.AdmissionReason)
-	case m.MemoryError != "" || m.HostMemoryError != "":
-		return "waiting for memory readings"
-	case a != nil && a.Reason == "CPU thermal coverage waived for desktop":
-		return "available for work; CPU thermal coverage waived for desktop"
-	case m.CPUIsolation == "not-enforced":
-		return "available for work; GPU isolation is not enforced for CPU work (Metal has no device mask)"
-	}
-	return "available for work"
+	return state + "; awake assertion " + map[bool]string{true: "held", false: "released"}[*m.AwakeAssertion]
 }
 
 var availabilityPhrases = map[string]string{
@@ -267,104 +253,93 @@ func compactMountStatus(m *Machine) string {
 // Lines is the text view: the same fields, reasons bounded to one line. The
 // status page shows these same lines.
 func (c CompactStatus) Lines(full bool) []string {
-	out := append([]string{c.header()}, c.noticeLines()...)
+	var jobs, hyphas []string
 	for _, j := range c.Jobs {
-		out = append(out, j.lines(full, c.Now)...)
+		jobs = append(jobs, j.lines(full, c.Now)...)
 	}
 	for _, p := range c.Paused {
-		out = append(out, p.lines()...)
+		jobs = append(jobs, p.lines()...)
 	}
-	if len(c.Jobs) == 0 && len(c.Paused) == 0 {
-		out = append(out, "No jobs yet.")
+	if jobs == nil {
+		jobs = []string{"No jobs yet."}
 	}
 	for _, h := range c.Hyphas {
-		out = append(out, "hypha "+h.ID+": "+h.summary())
-		for _, line := range h.details() {
-			out = append(out, "  "+line)
+		hyphas = append(hyphas, "hypha "+h.ID+": "+h.summary())
+		for _, d := range h.details() {
+			hyphas = append(hyphas, "  "+d)
 		}
 	}
-	return append(out, c.footerLines()...)
+	return slices.Concat([]string{c.header()}, c.noticeLines(), jobs, hyphas, c.footerLines())
 }
+
+var compactGroups = []string{"running", "waiting", "paused", "other"}
 
 func (c CompactStatus) header() string {
-	header := fmt.Sprintf("jobs: %d current / %d retained", c.Counts["running"]+c.Counts["waiting"]+c.Counts["paused"]+c.Counts["other"], c.RetainedJobs)
-	for _, group := range []string{"running", "waiting", "paused", "other"} {
-		if c.Counts[group] > 0 {
-			header += fmt.Sprintf(" · %d %s", c.Counts[group], group)
-		}
+	total, groups := 0, []string{}
+	for _, g := range compactGroups {
+		total += c.Counts[g]
+		groups = append(groups, when(c.Counts[g] > 0, "%d %s", c.Counts[g], g))
 	}
-	return header + "; " + c.Detail
+	counts := clauses(" · ", append([]string{fmt.Sprintf("jobs: %d current / %d retained", total, c.RetainedJobs)}, groups...)...)
+	return counts + "; " + c.Detail
 }
 
+// noticeLines are the fleet-wide facts shown before the jobs.
 func (c CompactStatus) noticeLines() []string {
 	var out []string
+	add := func(s string) {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
 	if r := c.QueueRuntime; r != nil {
-		line := "queue runtime: " + r.State
-		if r.Session != "" {
-			line += " session=" + r.Session
-		}
+		age := ""
 		if r.AgeSeconds != nil {
-			line += fmt.Sprintf(" age=%.1fs", *r.AgeSeconds)
+			age = fmt.Sprintf("age=%.1fs", *r.AgeSeconds)
 		}
-		if r.Failure != "" {
-			line += " failure=" + r.Failure
-		}
-		out = append(out, line)
+		add(clauses(" ", "queue runtime: "+r.State, when(r.Session != "", "session=%s", r.Session), age, when(r.Failure != "", "failure=%s", r.Failure)))
 	}
 	for _, host := range slices.Sorted(maps.Keys(c.HostStates)) {
-		out = append(out, fmt.Sprintf("host %s: %s", host, c.HostStates[host]))
+		add("host " + host + ": " + c.HostStates[host])
 	}
-	for _, finding := range c.Operator {
-		out = append(out, "operator: "+finding)
+	for _, f := range c.Operator {
+		add("operator: " + f)
 	}
-	if len(c.RejectedRequests) > 0 {
-		out = append(out, fmt.Sprintf("rejected requests: %d kinds; detail: myce status --json", len(c.RejectedRequests)))
-	}
+	add(when(len(c.RejectedRequests) > 0, "rejected requests: %d kinds; detail: myce status --json", len(c.RejectedRequests)))
 	for _, n := range c.Notify {
-		out = append(out, fmt.Sprintf("notify %s job %s (%s): %s", n.Target, ShortID(n.JobID), n.Project, n.Finding.Text()))
+		add(fmt.Sprintf("notify %s job %s (%s): %s", n.Target, ShortID(n.JobID), n.Project, n.Finding.Text()))
 	}
 	for _, h := range c.NotQuiescent {
-		var parts []string
+		holders := make([]string, 0, len(h.Attempts)+len(h.Other))
 		for _, a := range h.Attempts {
-			part := "job " + ShortID(a.JobID)
-			if a.Name != "" {
-				part += " " + a.Name
-			}
-			part += fmt.Sprintf(" attempt %d %s", a.Attempt, a.State)
-			if a.Reason != "" {
-				part += " (" + a.Reason + ")"
-			}
-			parts = append(parts, part)
+			holders = append(holders, clauses(" ", "job "+ShortID(a.JobID), a.Name, fmt.Sprintf("attempt %d %s", a.Attempt, a.State), when(a.Reason != "", "(%s)", a.Reason)))
 		}
-		out = append(out, fmt.Sprintf("not quiescent %s (%s): %s", h.Host, h.Mode, strings.Join(append(parts, h.Other...), "; ")))
+		add(fmt.Sprintf("not quiescent %s (%s): %s", h.Host, h.Mode, strings.Join(append(holders, h.Other...), "; ")))
 	}
-	if c.Warning != "" {
-		out = append(out, c.Warning)
-	}
+	add(c.Warning)
 	return out
 }
 
+// footerLines are the plan's age, alert totals, the queue release and fleet
+// upgrade progress.
 func (c CompactStatus) footerLines() []string {
-	var out []string
-	if f := c.Freshness; f != nil && f.PlanRefreshing {
-		out = append(out, "plan: refresh in progress")
-	} else if f != nil && f.PlanAgeSeconds != nil {
-		out = append(out, fmt.Sprintf("plan: %.0fs old", *f.PlanAgeSeconds))
+	var plan, delivery, alerts, release string
+	if f := c.Freshness; f != nil {
+		plan = when(f.PlanRefreshing, "plan: refresh in progress")
+		if plan == "" && f.PlanAgeSeconds != nil {
+			plan = fmt.Sprintf("plan: %.0fs old", *f.PlanAgeSeconds)
+		}
 	}
 	if c.AlertDelivery != nil {
-		out = append(out, c.AlertDelivery.Summary())
+		delivery = c.AlertDelivery.Summary()
 	}
-	if len(c.Alerts) > 0 {
-		total := 0
-		for _, g := range c.Alerts {
-			total += g.Count
-		}
-		out = append(out, fmt.Sprintf("alerts: %d active in %d kinds; detail: myce status --sections alerts", total, len(c.Alerts)))
+	active := 0
+	for _, g := range c.Alerts {
+		active += g.Count
 	}
-	if c.QueueRelease.Version != "" {
-		out = append(out, fmt.Sprintf("queue release: %s (%s)", c.QueueRelease.Version, c.QueueRelease.Commit))
-	}
-	return append(out, c.FleetUpgrade...)
+	alerts = when(len(c.Alerts) > 0, "alerts: %d active in %d kinds; detail: myce status --sections alerts", active, len(c.Alerts))
+	release = when(c.QueueRelease.Version != "", "queue release: %s (%s)", c.QueueRelease.Version, c.QueueRelease.Commit)
+	return slices.DeleteFunc(append([]string{plan, delivery, alerts, release}, c.FleetUpgrade...), func(s string) bool { return s == "" })
 }
 
 // lines is the job's row and its unclipped next action and finding.
@@ -373,29 +348,26 @@ func (j CompactJob) lines(full bool, now time.Time) []string {
 	if !full {
 		id = ShortID(id)
 	}
-	line := fmt.Sprintf("%s %s [%s/%s] %s", id, j.Name, j.Project, j.Class, displayState(j.State))
-	if j.Attempt > 0 {
-		line += fmt.Sprintf(" · attempt %d", j.Attempt)
-	}
-	if j.Machine != "" {
-		line += " on " + j.Machine
-	}
-	if j.Since != nil && j.State == "queued" {
-		line += " waited " + elapsed(*j.Since, now)
-	} else if j.Since != nil && (j.State == "running" || j.State == "stopping") {
-		line += " running for " + elapsed(*j.Since, now)
+	title := fmt.Sprintf("%s %s [%s/%s] %s", id, j.Name, j.Project, j.Class, clauses(" · ", displayState(j.State), when(j.Attempt > 0, "attempt %d", j.Attempt)))
+	title = clauses(" on ", title, j.Machine)
+	if j.Since != nil {
+		switch j.State {
+		case "queued":
+			title += " waited " + elapsed(*j.Since, now)
+		case "running", "stopping":
+			title += " running for " + elapsed(*j.Since, now)
+		}
 	}
 	findingIsReason := j.Finding != nil && j.Finding.What == j.Reason && j.Finding.Action == j.Next
-	if j.Reason != "" && !findingIsReason {
-		line += "; " + compactLine(j.Reason)
+	var reason, stall, key string
+	if !findingIsReason {
+		reason = compactLine(j.Reason)
 	}
 	if j.Stall != nil {
-		line += "; " + j.Stall.String()
+		stall = j.Stall.String()
 	}
-	if j.SubmissionKey != "" {
-		line += fmt.Sprintf("; submission_key=%q", j.SubmissionKey)
-	}
-	out := []string{line}
+	key = when(j.SubmissionKey != "", "submission_key=%q", j.SubmissionKey)
+	out := []string{clauses("; ", title, reason, stall, key)}
 	if j.Next != "" && !findingIsReason {
 		out = append(out, "  next: "+j.Next)
 	}
@@ -406,55 +378,61 @@ func (j CompactJob) lines(full bool, now time.Time) []string {
 }
 
 func (p CompactPaused) lines() []string {
-	out := []string{fmt.Sprintf("paused %d %s: %s", p.Count, p.Project, compactLine(p.Reason))}
-	if p.Next != "" {
-		out = append(out, "  next: "+p.Next)
+	head := fmt.Sprintf("paused %d %s: %s", p.Count, p.Project, compactLine(p.Reason))
+	if p.Next == "" {
+		return []string{head}
 	}
-	return out
+	return []string{head, "  next: " + p.Next}
 }
 
+// summary is the hypha's one line after its ID.
 func (h CompactHypha) summary() string {
-	line := fmt.Sprintf("%s, %.1f GiB free, %s", h.GPU, h.FreeMemoryGB, h.Availability)
+	var ram, cpu string
 	if h.HostRAMGB != nil {
-		line += fmt.Sprintf("; host RAM %.1f GiB for admission", *h.HostRAMGB)
+		ram = fmt.Sprintf("host RAM %.1f GiB for admission", *h.HostRAMGB)
 	}
 	if h.CPU != nil {
-		line += fmt.Sprintf("; CPU %d/%d cores free", *h.FreeCPU, *h.CPU)
+		cpu = fmt.Sprintf("CPU %d/%d cores free", *h.FreeCPU, *h.CPU)
 	}
-	if h.ControlPlaneCPUCores > 0 {
-		line += fmt.Sprintf("; control plane uses %.2f CPU cores", h.ControlPlaneCPUCores)
-	}
-	if h.Running > 0 {
-		line += fmt.Sprintf("; running %d", h.Running)
-	}
-	if h.Release != "" {
-		line += "; release " + h.Release
-	}
-	if h.FleetProofIssue != "" {
-		line += "; fleet runtime proof unavailable: " + string(h.FleetProofIssue)
-	}
-	return line
+	return clauses("; ", fmt.Sprintf("%s, %.1f GiB free, %s", h.GPU, h.FreeMemoryGB, h.Availability), ram, cpu,
+		when(h.ControlPlaneCPUCores > 0, "control plane uses %.2f CPU cores", h.ControlPlaneCPUCores),
+		when(h.Running > 0, "running %d", h.Running), when(h.Release != "", "release %s", h.Release),
+		when(h.FleetProofIssue != "", "fleet runtime proof unavailable: %s", h.FleetProofIssue))
 }
 
+// details are the hypha's memory, containment, publication and preparation
+// lines.
 func (h CompactHypha) details() []string {
-	out := h.MemoryShadow.lines()
+	var containment []string
 	if h.MemoryContainment != nil {
-		out = append(out, h.MemoryContainment.String())
+		containment = []string{h.MemoryContainment.String()}
 	}
+	lines := append(h.MemoryShadow.lines(), containment...)
 	for _, p := range h.ResultPublications {
-		out = append(out, p.String())
+		lines = append(lines, p.String())
 	}
-	for _, p := range h.Preparing {
-		out = append(out, "preparing "+p)
+	for _, key := range h.Preparing {
+		lines = append(lines, "preparing "+key)
 	}
-	return out
+	return lines
 }
 
-// statusPageView is the web page: the default document, plus seven days of
-// usage when the page asks for the usage section.
+// statusPageView is the web page's document: the default status, plus seven
+// days of usage when the page asks for the usage section.
 type statusPageView struct {
 	CompactStatus
 	Usage UsageReport
+}
+
+// statusPageData is what the template renders: the text view's own lines
+// laid out per section.
+type statusPageData struct {
+	Header, Detail  string
+	Notices, Footer []string
+	Hyphas          []statusPageHypha
+	Jobs            []statusPageJob
+	Paused          []CompactPaused
+	Usage           UsageReport
 }
 
 type statusPageJob struct {
@@ -463,31 +441,21 @@ type statusPageJob struct {
 }
 
 type statusPageHypha struct {
-	CompactHypha
-	Badge, Summary string
-	Details        []string
+	ID, Platform, Badge, Summary string
+	Details                      []string
 }
 
-func (v statusPageView) PageJobs() []statusPageJob {
-	out := make([]statusPageJob, 0, len(v.Jobs))
+func (v statusPageView) page() statusPageData {
+	d := statusPageData{Header: v.header(), Detail: v.Detail, Notices: v.noticeLines(), Footer: v.footerLines(), Paused: v.Paused, Usage: v.Usage}
 	for _, j := range v.Jobs {
-		out = append(out, statusPageJob{j, j.lines(true, v.Now)})
+		d.Jobs = append(d.Jobs, statusPageJob{j, j.lines(true, v.Now)})
 	}
-	return out
-}
-
-func (v statusPageView) PageHyphas() []statusPageHypha {
-	out := make([]statusPageHypha, 0, len(v.Hyphas))
 	for _, h := range v.Hyphas {
-		badge, _, _ := strings.Cut(h.Availability, ";")
-		out = append(out, statusPageHypha{h, badge, h.summary(), h.details()})
+		badge, _, _ := strings.Cut(h.Availability, ";") // The first clause; the summary has it whole.
+		d.Hyphas = append(d.Hyphas, statusPageHypha{h.ID, cmp.Or(h.GPU, "platform unknown"), badge, h.summary(), h.details()})
 	}
-	return out
+	return d
 }
-
-func (v statusPageView) Header() string    { return v.header() }
-func (v statusPageView) Notices() []string { return v.noticeLines() }
-func (v statusPageView) Footer() []string  { return v.footerLines() }
 
 var statusPage = template.Must(template.New("status").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
@@ -506,9 +474,9 @@ code{font:12px ui-monospace,monospace;color:var(--muted)}.chart{display:block;wi
 <body><main id="status-root">
 <header><h1>Mycelium</h1><p class="muted">{{.Header}}</p><p class="muted" data-refresh-state>Live · every 5s</p></header>
 {{range .Notices}}<div class="notice" role="status">{{.}}</div>{{end}}
-<section><h2>Hyphae</h2><div class="grid">{{range .PageHyphas}}<article class="card"><strong>{{.ID}}</strong> <span class="badge">{{.Badge}}</span><div class="muted">{{if .GPU}}{{.GPU}}{{else}}platform unknown{{end}}</div><div>{{.Summary}}</div>{{range .Details}}<div class="muted">{{.}}</div>{{end}}</article>{{else}}<p class="muted">No hyphae have joined your mycelium.</p>{{end}}</div></section>
+<section><h2>Hyphae</h2><div class="grid">{{range .Hyphas}}<article class="card"><strong>{{.ID}}</strong> <span class="badge">{{.Badge}}</span><div class="muted">{{.Platform}}</div><div>{{.Summary}}</div>{{range .Details}}<div class="muted">{{.}}</div>{{end}}</article>{{else}}<p class="muted">No hyphae have joined your mycelium.</p>{{end}}</div></section>
 <section><h2>Queue</h2><p class="muted">{{.Detail}}</p><div class="card">
-{{range .PageJobs}}<div class="job"><div><strong>{{.Name}}</strong><div class="muted">{{.Project}}/{{.Class}}</div><code>{{.ID}}</code></div><div>{{.State}}</div><div>{{if .Machine}}{{.Machine}}{{else}}Unassigned{{end}}</div><div>{{range .Lines}}<div>{{.}}</div>{{end}}</div></div>
+{{range .Jobs}}<div class="job"><div><strong>{{.Name}}</strong><div class="muted">{{.Project}}/{{.Class}}</div><code>{{.ID}}</code></div><div>{{.State}}</div><div>{{if .Machine}}{{.Machine}}{{else}}Unassigned{{end}}</div><div>{{range .Lines}}<div>{{.}}</div>{{end}}</div></div>
 {{end}}{{range .Paused}}<div class="job"><div><strong>{{.Count}} paused</strong><div class="muted">{{.Project}}</div></div><div>paused</div><div></div><div>{{.Reason}}{{if .Next}}<div>next: {{.Next}}</div>{{end}}</div></div>
 {{end}}{{if not (or .Jobs .Paused)}}<p class="muted">No jobs yet.</p>{{end}}</div></section>
 {{if or .Usage.Projects .Usage.Machines}}<section><h2>Last 7 days</h2>
@@ -549,33 +517,36 @@ async function refresh() {
 setInterval(refresh, 5000);
 </script></body></html>`))
 
-// Adapt operator instructions sent by the previous release to commands this
-// CLI understands. Stored evidence keeps its original wording.
-var retiredStatusCommands = strings.NewReplacer(
-	"run myce exclude remove ", "use the owner API to remove exclusion ",
-	"myce exclude remove ", "remove the exclusion via the owner API for ",
-	"myce resolve to check compatibility", "myce spec check --resolve FILE to check compatibility",
-)
-
-var retiredQuarantineAdvice = regexp.MustCompile("after repair clear it on the host with `myce device clear-quarantine [^`]+`, or reboot \\(a new boot clears it\\)")
+// Previous releases' operator instructions name commands this CLI replaced.
+// Each rule rewrites one; stored evidence keeps the original wording.
+var adviceRules = []struct {
+	old  *regexp.Regexp
+	with string
+}{
+	{regexp.MustCompile("after repair clear it on the host with `myce device clear-quarantine [^`]+`, or reboot \\(a new boot clears it\\)"), "after repair, confirm work and cleanup have settled, then reboot the host"},
+	{regexp.MustCompile(regexp.QuoteMeta("run myce exclude remove ")), "use the owner API to remove exclusion "},
+	{regexp.MustCompile(regexp.QuoteMeta("myce exclude remove ")), "remove the exclusion via the owner API for "},
+	{regexp.MustCompile(regexp.QuoteMeta("myce resolve to check compatibility")), "myce spec check --resolve FILE to check compatibility"},
+}
 
 func StatusAdvice(text string) string {
-	text = retiredQuarantineAdvice.ReplaceAllString(text, "after repair, confirm work and cleanup have settled, then reboot the host")
-	return retiredStatusCommands.Replace(text)
-}
-
-// AdviceWriter renders a CLI report in the requested format.
-func AdviceWriter(out io.Writer, asJSON bool) io.Writer {
-	if asJSON {
-		return StatusJSONWriter{Writer: out}
+	for _, r := range adviceRules {
+		text = r.old.ReplaceAllLiteralString(text, r.with)
 	}
-	return StatusTextWriter{Writer: out}
+	return text
 }
 
+// StatusTextWriter rewrites advice in text output.
 type StatusTextWriter struct{ io.Writer }
 
 func (w StatusTextWriter) Write(p []byte) (int, error) {
-	if _, err := io.WriteString(w.Writer, StatusAdvice(string(p))); err != nil {
+	_, err := fmt.Fprint(w.Writer, StatusAdvice(string(p)))
+	return writeAll(p, err)
+}
+
+// writeAll reports p consumed whole once its rendering succeeded.
+func writeAll(p []byte, err error) (int, error) {
+	if err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -586,10 +557,7 @@ func (w StatusTextWriter) Write(p []byte) (int, error) {
 type StatusJSONWriter struct{ io.Writer }
 
 func (w StatusJSONWriter) Write(p []byte) (int, error) {
-	if err := w.writeJSON(bytes.NewReader(p)); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return writeAll(p, w.writeJSON(bytes.NewReader(p)))
 }
 
 func (w StatusJSONWriter) writeJSON(src io.Reader) error {

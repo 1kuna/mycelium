@@ -2,7 +2,6 @@ package myce
 
 import (
 	"cmp"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -46,10 +45,9 @@ type PlacementDecision struct {
 	LimitedBy    []string  `json:"limited_by"`
 }
 
+// placementStrings is values sorted, each once.
 func placementStrings(values []string) []string {
-	values = slices.Clone(values)
-	slices.Sort(values)
-	return slices.Compact(values)
+	return slices.Compact(slices.Sorted(slices.Values(values)))
 }
 
 func placementTargets(values []ExecutionTarget) []ExecutionTarget {
@@ -124,82 +122,59 @@ func submissionPlacementIntent(s Spec, j *Job) *PlacementIntent {
 	return p
 }
 
+// recordPlacementDecision records which authority chose j's host and device
+// on m and which constraints limited the choice.
 func (q *Queue) recordPlacementDecision(j *Job, m *Machine, relaxed []string) {
 	if q.s.Jobs[j.ID] == j {
 		q.touchJob(j.ID)
 	}
-	intent := j.PlacementIntent
-	hostChoice, deviceChoice, limited := "unknown", "unknown", []string{}
-	if intent != nil {
-		hostChoice, deviceChoice = "scheduler", "scheduler"
-		if intent.HostConstraint != "none" {
-			switch {
-			case !j.Spec.hardHostPin():
-				hostChoice = "scheduler_with_authored_preference"
-			case intent.HostConstraint == "pin":
-				hostChoice = "authored_pin"
-			default:
-				hostChoice = "scheduler_with_authored_constraint"
-			}
-			if j.Spec.hardHostPin() {
-				limited = append(limited, "authored_host")
-			}
-		}
-		if intent.DeviceConstraint != "none" {
-			deviceChoice = "scheduler_with_authored_preference"
-			if hardDevicePin(j.Spec) {
-				deviceChoice = "authored_selector"
-				limited = append(limited, "authored_device")
-			}
-		}
-		if j.Extension != nil {
-			for _, e := range j.Extensions {
-				if v := e.variant(machineTarget(m)); e.Digest == j.Extension.Digest && v != nil && v.Needs.GPU != nil && len(v.Needs.GPU.Devices) > 0 {
-					if deviceChoice == "scheduler" {
-						deviceChoice = "authored_recipe_selector"
-					}
-					limited = append(limited, "authored_recipe_device")
-				}
-			}
-		}
-		if len(intent.Targets) > 0 && !slices.Contains(relaxed, "targets") || len(intent.RequiredBackends) > 0 && !slices.Contains(relaxed, "needs.platform") {
-			limited = append(limited, "authored_platform")
-		}
-		if intent.Environment.State != "not_required" {
-			limited = append(limited, "environment_coverage")
-		}
-		if intent.Qualification == "required" {
-			limited = append(limited, "qualification")
-		}
+	d := &PlacementDecision{Origin: "scheduler", Attempt: j.Attempt, AssignedAt: q.clock.Now(), Host: hostID(m), Devices: slices.Clone(j.AllocatedDevices),
+		HostChoice: "unknown", DeviceChoice: "unknown", Reason: "normal admission", LimitedBy: []string{}}
+	if len(d.Devices) == 0 && m.GPU != "cpu" && m.Device != "" {
+		d.Devices = []string{m.Device}
 	}
-	if len(q.s.Policies[j.Spec.Project].AllowedMachines) > 0 {
-		limited = append(limited, "project_policy")
-	}
-	reason := "normal admission"
 	if j.Timing != nil && j.Timing.PlacementReason != "" {
-		reason = j.Timing.PlacementReason
+		d.Reason = j.Timing.PlacementReason
 	}
 	if len(relaxed) > 0 {
-		reason = "used available capacity outside placement preferences: " + strings.Join(relaxed, ", ") + "; " + reason
+		d.Reason = "used available capacity outside placement preferences: " + strings.Join(relaxed, ", ") + "; " + d.Reason
 		if j.Timing != nil {
-			j.Timing.PlacementReason = reason
+			j.Timing.PlacementReason = d.Reason
 		}
 	}
-	devices := slices.Clone(j.AllocatedDevices)
-	if len(devices) == 0 && m.GPU != "cpu" && m.Device != "" {
-		devices = []string{m.Device}
+	var limits []string
+	if p := j.PlacementIntent; p != nil {
+		hard := j.Spec.hardHostPin()
+		d.HostChoice = map[bool]string{false: "scheduler", true: "scheduler_with_authored_constraint"}[p.HostConstraint != "none"]
+		if p.HostConstraint != "none" && !hard {
+			d.HostChoice = "scheduler_with_authored_preference"
+		} else if p.HostConstraint == "pin" {
+			d.HostChoice = "authored_pin"
+		}
+		d.DeviceChoice = map[bool]string{false: "scheduler", true: "scheduler_with_authored_preference"}[p.DeviceConstraint != "none"]
+		if p.DeviceConstraint != "none" && hardDevicePin(j.Spec) {
+			d.DeviceChoice = "authored_selector"
+		}
+		recipeDevice := j.Extension != nil && slices.ContainsFunc(j.Extensions, func(e Extension) bool {
+			v := e.variant(machineTarget(m))
+			return e.Digest == j.Extension.Digest && v != nil && v.Needs.GPU != nil && len(v.Needs.GPU.Devices) > 0
+		})
+		if recipeDevice && d.DeviceChoice == "scheduler" {
+			d.DeviceChoice = "authored_recipe_selector"
+		}
+		limits = []string{when(p.HostConstraint != "none" && hard, "authored_host"), when(p.DeviceConstraint != "none" && hardDevicePin(j.Spec), "authored_device"),
+			when(recipeDevice, "authored_recipe_device"),
+			when(len(p.Targets) > 0 && !slices.Contains(relaxed, "targets") || len(p.RequiredBackends) > 0 && !slices.Contains(relaxed, "needs.platform"), "authored_platform"),
+			when(p.Environment.State != "not_required", "environment_coverage"), when(p.Qualification == "required", "qualification")}
 	}
-	j.Placement = &PlacementDecision{Origin: "scheduler", Attempt: j.Attempt, AssignedAt: q.clock.Now(), Host: hostID(m), Devices: devices,
-		HostChoice: hostChoice, DeviceChoice: deviceChoice, Reason: reason, LimitedBy: limited}
+	limits = append(limits, when(len(q.s.Policies[j.Spec.Project].AllowedMachines) > 0, "project_policy"))
+	d.LimitedBy = append(d.LimitedBy, slices.DeleteFunc(limits, func(s string) bool { return s == "" })...)
+	j.Placement = d
 }
 
-// placementStatus marks a job submitted before intents were frozen.
-func placementStatus(j *Job) {
-	if j.PlacementIntent == nil {
-		j.PlacementIntent = &PlacementIntent{Origin: "unknown", Scope: "unknown", HostConstraint: "unknown", DeviceConstraint: "unknown",
-			Environment: PlacementCoverage{Origin: "unknown", State: "unknown"}, Qualification: "unknown", Parity: "unknown"}
-	}
-}
+// unknownPlacementIntent marks a job submitted before intents were frozen.
+var unknownPlacementIntent = PlacementIntent{Origin: "unknown", Scope: "unknown", HostConstraint: "unknown", DeviceConstraint: "unknown",
+	Environment: PlacementCoverage{Origin: "unknown", State: "unknown"}, Qualification: "unknown", Parity: "unknown"}
 
 // RequirementReasonStatus says whether a constraint has an authored reason
 // and where it lives. Raw prose and arbitrary keys stay in frozen intent.
@@ -207,10 +182,6 @@ type RequirementReasonStatus struct {
 	Constraint   string `json:"constraint"`
 	ReasonSource string `json:"reason_source"` // authored or missing; never proof
 	Source       string `json:"source"`
-}
-
-func (r RequirementReasonStatus) Summary() string {
-	return fmt.Sprintf("%s: reason %s; consult %s (raw text omitted)", r.Constraint, r.ReasonSource, r.Source)
 }
 
 var requirementConstraints = []string{"host", "device", "target", "platform", "backend:cpu", "backend:cuda", "backend:xpu", "backend:metal", "backend:fake",

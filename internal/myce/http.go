@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -134,7 +135,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			respondOperation(w, nil, err, "extension_invalid")
 			return
 		}
-		respond(w, ExtensionRegistration{OK: true, Warnings: a.Queue.extensionRegistrationWarnings(e, r.Context())}, nil)
+		respond(w, ExtensionRegistration{OK: true, Warnings: a.Queue.registrationWarnings(e, r.Context())}, nil)
 	})
 	mux.HandleFunc("GET /api/extensions/{digest}", func(w http.ResponseWriter, r *http.Request) {
 		e, err := a.Queue.extensionByDigest(r.PathValue("digest"), r.Context())
@@ -159,11 +160,11 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		options, err := parseStatusOptions(r.URL.Query())
 		if err == nil {
 			var data string
-			if data, err = a.Queue.cachedCompactStatusJSON(r.Context()); err == nil {
+			if data, err = a.Queue.cachedStatus(true, r.Context()); err == nil {
 				err = json.Unmarshal([]byte(data), &view.CompactStatus)
 			}
 		}
-		usage := len(r.URL.Query()) != 0 && options.includes("usage")
+		usage := len(r.URL.Query()) != 0 && (options.full || slices.Contains(options.sections, "usage"))
 		if err == nil && (usage || options.jobs != "active") {
 			var s Snapshot
 			if s, err = a.Queue.publicStatusSnapshot(&options, r.Context()); err == nil {
@@ -182,7 +183,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = statusPage.Execute(w, view)
+		_ = statusPage.Execute(w, view.page())
 	})
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		options, err := parseStatusOptions(r.URL.Query())
@@ -209,19 +210,16 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		query.Del("view")
 		var data string
 		if len(query) == 0 && view == "" {
-			data, err = a.Queue.cachedCompactStatusJSON(r.Context())
+			data, err = a.Queue.cachedStatus(true, r.Context())
 		} else if len(query) == 0 {
-			data, err = a.Queue.cachedStatusJSON(r.Context())
+			data, err = a.Queue.cachedStatus(false, r.Context())
 		} else {
 			var snapshot Snapshot
 			snapshot, err = a.Queue.publicStatusSnapshot(&options, r.Context())
 			var encoded []byte
-			if err == nil && view == "" && options.compact() {
+			if err == nil && view == "" && options.shape() == shapeSummary {
 				encoded, err = json.Marshal(newCompactStatus(snapshot))
 			} else if err == nil {
-				if options.compactEvidence {
-					SummarizeStatusEvidence(&snapshot)
-				}
 				encoded, err = json.Marshal(snapshot)
 			}
 			data = string(encoded)

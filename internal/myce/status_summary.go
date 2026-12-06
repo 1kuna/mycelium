@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -54,17 +55,15 @@ type StatusAlertGroup struct {
 	Scopes map[string]int `json:"scopes,omitempty"`
 }
 
-// Called under q.mu; the index holds only undelivered webhook jobs.
+// notifyFailures are the failing completion deliveries, in job order. Called
+// under q.mu; the pending index holds only undelivered webhook jobs.
 func (q *Queue) notifyFailures() []StatusNotify {
 	var out []StatusNotify
-	for id := range q.completionPending {
-		if j := q.observationJob(id); j != nil {
-			if f := notifyFinding(j); f != nil {
-				out = append(out, StatusNotify{JobID: j.ID, Project: j.Spec.Project, Target: j.Completion.WebhookTarget, Finding: f})
-			}
+	for _, id := range slices.Sorted(maps.Keys(q.completionPending)) {
+		if j := q.observationJob(id); j != nil && notifyFinding(j) != nil {
+			out = append(out, StatusNotify{j.ID, j.Spec.Project, j.Completion.WebhookTarget, notifyFinding(j)})
 		}
 	}
-	slices.SortFunc(out, func(a, b StatusNotify) int { return strings.Compare(a.JobID, b.JobID) })
 	return out
 }
 
@@ -79,56 +78,49 @@ func (v *Queue) statusSummary(o *statusOptions, in statusSummaryInputs, operator
 	return s
 }
 
-// notQuiescentHosts covers only hosts in maintenance or the active fleet
-// step, with what still holds each.
+// notQuiescentHosts are the hosts a drain, disable or the active fleet step
+// waits on, each with the attempts and conditions still holding it.
 func (q *Queue) notQuiescentHosts() []StatusQuiescence {
 	upgrading := ""
 	if h := q.fleetActiveHost(); h != nil {
 		upgrading = h.Host
 	}
-	hosts := map[string]bool{}
-	for _, m := range q.s.Machines {
-		if host := hostID(m); m.Replacement == nil && (q.maintenanceBlocked(host) || host == upgrading) {
-			hosts[host] = true
-		}
-	}
 	var out []StatusQuiescence
-	for _, host := range slices.Sorted(maps.Keys(hosts)) {
+	for _, host := range slices.Sorted(maps.Keys(q.hostsWaitedOn(upgrading))) {
 		st := q.hostMaintenanceStatus(host)
 		if st.Quiescent {
 			continue
 		}
-		row := StatusQuiescence{Host: host, Mode: st.Policy.Mode}
-		if host == upgrading {
-			row.Mode += "; fleet upgrade"
-		}
+		row := StatusQuiescence{Host: host, Mode: clauses("; ", st.Policy.Mode, when(host == upgrading, "fleet upgrade"))}
 		for _, a := range st.Attempts {
-			holder := StatusHolder{JobID: a.ID, Attempt: a.Attempt, State: a.State, Reason: a.StopCause}
+			name := ""
 			if j := q.s.Jobs[a.ID]; j != nil {
-				holder.Name = j.Spec.Name
+				name = j.Spec.Name
 			}
-			row.Attempts = append(row.Attempts, holder)
+			row.Attempts = append(row.Attempts, StatusHolder{a.ID, name, a.Attempt, a.State, a.StopCause})
 		}
-		if len(st.Workers) == 0 {
-			row.Other = append(row.Other, "no worker has reported")
-		}
+		stale := []string{when(len(st.Workers) == 0, "no worker has reported")}
 		for _, w := range st.Workers {
-			if !w.Fresh {
-				row.Other = append(row.Other, "worker "+w.Machine.ID+" has no fresh custody report")
-			}
+			stale = append(stale, when(!w.Fresh, "worker %s has no fresh custody report", w.Machine.ID))
 		}
-		if st.Sidecars > 0 {
-			row.Other = append(row.Other, fmt.Sprintf("%d sidecars", st.Sidecars))
-		}
-		if st.Preparations > 0 {
-			row.Other = append(row.Other, fmt.Sprintf("%d preparations", st.Preparations))
-		}
-		if !q.maintenanceBlocked(host) {
-			row.Other = append(row.Other, "admission still enabled until its next idle moment")
+		row.Other = slices.DeleteFunc(append(stale, when(st.Sidecars > 0, "%d sidecars", st.Sidecars), when(st.Preparations > 0, "%d preparations", st.Preparations),
+			when(!q.maintenanceBlocked(host), "admission still enabled until its next idle moment")), func(s string) bool { return s == "" })
+		if len(row.Other) == 0 {
+			row.Other = nil
 		}
 		out = append(out, row)
 	}
 	return out
+}
+
+func (q *Queue) hostsWaitedOn(upgrading string) map[string]bool {
+	hosts := map[string]bool{}
+	for _, m := range q.s.Machines {
+		if host := hostID(m); m.Replacement == nil && (host == upgrading || q.maintenanceBlocked(host)) {
+			hosts[host] = true
+		}
+	}
+	return hosts
 }
 
 // "efficiency/<subject>/<metric>" and "reports/<host>/<code>" group by their
@@ -320,29 +312,13 @@ const compactStatusDetail = "status JOB_ID for one job, --sections jobs,machines
 // view bounds them to one line.
 func newCompactStatus(s Snapshot) CompactStatus {
 	c := CompactStatus{Now: s.Now, QueueRelease: s.QueueRelease, QueueRuntime: s.QueueRuntime, RestartGrace: s.RestartGrace, Counts: map[string]int{}, Hyphas: []CompactHypha{},
-		Detail: compactStatusDetail, Freshness: s.Freshness, RejectedRequests: s.RejectedRequests, QueueCapabilities: s.QueueCapabilities, Warning: s.Warning}
-	if s.Summary != nil {
-		c.RetainedJobs, c.Alerts, c.NotQuiescent, c.Notify, c.Operator = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.NotQuiescent, s.Summary.Notify, s.Summary.Operator
+		Detail: compactStatusDetail, Freshness: s.Freshness, RejectedRequests: s.RejectedRequests, QueueCapabilities: s.QueueCapabilities, Warning: s.Warning,
+		FleetUpgrade: fleetUpgradeLines(s.FleetUpgrade)}
+	if sum := s.Summary; sum != nil {
+		c.RetainedJobs, c.Alerts, c.NotQuiescent, c.Notify, c.Operator = sum.RetainedJobs, sum.Alerts, sum.NotQuiescent, sum.Notify, sum.Operator
 	}
 	if d := s.HealthAlertDelivery; d != nil && d.Pending > 0 {
 		c.AlertDelivery = d
-	}
-	if u := s.FleetUpgrade; u != nil && (u.State != "complete" || slices.ContainsFunc(u.Hosts, func(h FleetHostStatus) bool { return h.Outcome == FleetHostDeferred })) {
-		line := fmt.Sprintf("fleet upgrade %s: release=%s state=%s", u.Operation, u.Release, u.State)
-		if u.Host != "" {
-			line += " host=" + u.Host
-		}
-		c.FleetUpgrade = append(c.FleetUpgrade, line)
-		for _, h := range u.Hosts {
-			line := fmt.Sprintf("host %s: phase=%s wait=%s failure=%s outcome=%s deferred_reason=%s", h.Host, h.Phase, h.Wait, h.Failure, h.Outcome, h.DeferredReason)
-			if h.AuthorizationCause != "" {
-				line += fmt.Sprintf(" authorization_cause=%q", h.AuthorizationCause)
-			}
-			if h.TakeoverWait != "" {
-				line += " takeover_wait=" + h.TakeoverWait
-			}
-			c.FleetUpgrade = append(c.FleetUpgrade, line)
-		}
 	}
 	for host, state := range s.HostStates {
 		if state != "healthy" {
@@ -352,88 +328,93 @@ func newCompactStatus(s Snapshot) CompactStatus {
 			c.HostStates[host] = state
 		}
 	}
-	running := map[string]int{}
+	working := map[string]int{} // Attempts on each machine, paused ones aside.
 	for _, j := range s.Jobs {
 		group := compactJobGroup(j.State)
 		c.Counts[group]++
 		if j.Machine != "" && group != "paused" {
-			running[j.Machine]++
+			working[j.Machine]++
 		}
-	}
-	for _, m := range s.Machines {
-		h := CompactHypha{ID: m.ID, GPU: m.GPU, FreeMemoryGB: m.FreeMemoryGB, Availability: HyphaAvailability(m), Running: running[m.ID], FleetProofIssue: m.FleetProofIssue,
-			MemoryContainment: m.MemoryContainment, MemoryShadow: m.MemoryShadow, ResultPublications: m.ResultPublications, ControlPlaneCPUCores: m.ControlPlaneCPUCores}
-		if !m.Gone && !m.Suspect {
-			h.AwakeAssertion = m.AwakeAssertion
-			h.Availability += compactMountStatus(m)
-		}
-		if m.HostMemoryMeasured {
-			ram := m.FreeHostMemoryGB
-			h.HostRAMGB = &ram
-		}
-		if m.CapabilityProfile != nil {
-			free, total := m.FreeCPUCores, m.EffectiveCPUCores
-			h.FreeCPU, h.CPU = &free, &total
-		}
-		if m.Release == nil {
-			h.Release = "unknown"
-		} else if s.QueueRelease.Version != "" && m.Release.Version != s.QueueRelease.Version {
-			h.Release = m.Release.Version
-		}
-		for _, r := range m.EnvironmentReports {
-			if r.State == "building" || r.State == "uploading" {
-				h.Preparing = append(h.Preparing, r.Key+": "+r.State)
-			}
-		}
-		c.Hyphas = append(c.Hyphas, h)
-	}
-	for _, j := range s.Jobs {
 		reason, next := jobReason(j)
-		if compactJobGroup(j.State) == "paused" {
-			i := slices.IndexFunc(c.Paused, func(p CompactPaused) bool { return p.Project == j.Spec.Project && p.Reason == reason })
-			if i < 0 {
-				c.Paused = append(c.Paused, CompactPaused{Project: j.Spec.Project, Reason: reason, Next: strings.ReplaceAll(next, j.ID, "JOB_ID")})
-				i = len(c.Paused) - 1
+		if group != "paused" {
+			if reason == "running now" {
+				reason = "" // The state says so.
 			}
-			c.Paused[i].Count++
-			c.Paused[i].IDs = append(c.Paused[i].IDs, j.ID)
+			c.Jobs = append(c.Jobs, CompactJob{ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Class: j.Spec.Class, State: j.State,
+				Attempt: j.Attempt, Machine: j.Machine, Since: statusJobSince(j), Reason: reason, Next: next,
+				Finding: j.Finding, CommandStarted: commandStarted(j), Stall: j.Stall})
 			continue
 		}
-		if reason == "running now" {
-			reason = ""
+		i := slices.IndexFunc(c.Paused, func(p CompactPaused) bool { return p.Project == j.Spec.Project && p.Reason == reason })
+		if i < 0 {
+			i = len(c.Paused)
+			c.Paused = append(c.Paused, CompactPaused{Project: j.Spec.Project, Reason: reason, Next: strings.ReplaceAll(next, j.ID, "JOB_ID")})
 		}
-		c.Jobs = append(c.Jobs, CompactJob{ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Class: j.Spec.Class, State: j.State,
-			Attempt: j.Attempt, Machine: j.Machine, Since: statusJobSince(j), Reason: reason, Next: next, Finding: j.Finding, CommandStarted: commandStarted(j), Stall: j.Stall})
+		c.Paused[i].Count, c.Paused[i].IDs = c.Paused[i].Count+1, append(c.Paused[i].IDs, j.ID)
 	}
 	slices.SortStableFunc(c.Paused, func(a, b CompactPaused) int { return b.Count - a.Count })
+	for _, m := range s.Machines {
+		c.Hyphas = append(c.Hyphas, compactHypha(m, working[m.ID], s.QueueRelease.Version))
+	}
 	return c
 }
 
-func compactJobGroup(state string) string {
-	switch state {
-	case "running", "stopping":
-		return "running"
-	case "queued":
-		return "waiting"
-	case "paused":
-		return "paused"
+// compactHypha is one machine's summary row. Release is shown only when it
+// is unknown or differs from the queue's.
+func compactHypha(m *Machine, running int, queueRelease string) CompactHypha {
+	h := CompactHypha{ID: m.ID, GPU: m.GPU, FreeMemoryGB: m.FreeMemoryGB, Availability: HyphaAvailability(m), Running: running, FleetProofIssue: m.FleetProofIssue,
+		MemoryContainment: m.MemoryContainment, MemoryShadow: m.MemoryShadow, ResultPublications: m.ResultPublications, ControlPlaneCPUCores: m.ControlPlaneCPUCores}
+	if contact := !m.Gone && !m.Suspect; contact {
+		h.AwakeAssertion, h.Availability = m.AwakeAssertion, h.Availability+compactMountStatus(m)
 	}
-	return "other"
+	if ram := m.FreeHostMemoryGB; m.HostMemoryMeasured {
+		h.HostRAMGB = &ram
+	}
+	if free, total := m.FreeCPUCores, m.EffectiveCPUCores; m.CapabilityProfile != nil {
+		h.FreeCPU, h.CPU = &free, &total
+	}
+	switch {
+	case m.Release == nil:
+		h.Release = "unknown"
+	case queueRelease != "" && m.Release.Version != queueRelease:
+		h.Release = m.Release.Version
+	}
+	for _, r := range m.EnvironmentReports {
+		if r.State == "building" || r.State == "uploading" {
+			h.Preparing = append(h.Preparing, r.Key+": "+r.State)
+		}
+	}
+	return h
 }
 
+// fleetUpgradeLines describe an unfinished fleet operation, or a finished one
+// that deferred a host, one line for the operation and one per host.
+func fleetUpgradeLines(u *FleetUpgradeStatus) []string {
+	if u == nil || u.State == "complete" && !slices.ContainsFunc(u.Hosts, func(h FleetHostStatus) bool { return h.Outcome == FleetHostDeferred }) {
+		return nil
+	}
+	lines := []string{clauses(" ", fmt.Sprintf("fleet upgrade %s: release=%s state=%s", u.Operation, u.Release, u.State), when(u.Host != "", "host=%s", u.Host))}
+	for _, h := range u.Hosts {
+		lines = append(lines, clauses(" ", fmt.Sprintf("host %s: phase=%s wait=%s failure=%s outcome=%s deferred_reason=%s", h.Host, h.Phase, h.Wait, h.Failure, h.Outcome, h.DeferredReason),
+			when(h.AuthorizationCause != "", "authorization_cause=%q", h.AuthorizationCause), when(h.TakeoverWait != "", "takeover_wait=%s", h.TakeoverWait)))
+	}
+	return lines
+}
+
+var jobGroups = map[string]string{"running": "running", "stopping": "running", "queued": "waiting", "paused": "paused"}
+
+func compactJobGroup(state string) string { return cmp.Or(jobGroups[state], "other") }
+
+// statusJobSince is when a waiting job began waiting, or when a started one
+// was assigned or started.
 func statusJobSince(j *Job) *time.Time {
-	if j.State == "queued" {
-		since := j.WaitingSince
-		if since.IsZero() {
-			since = j.Queued
-		}
-		if since.IsZero() {
-			return nil
-		}
-		return &since
+	if j.State != "queued" {
+		return cmp.Or(j.StartedAt, j.AssignedAt)
 	}
-	if j.StartedAt != nil {
-		return j.StartedAt
+	for _, since := range []time.Time{j.WaitingSince, j.Queued} {
+		if !since.IsZero() {
+			return &since
+		}
 	}
-	return j.AssignedAt
+	return nil
 }

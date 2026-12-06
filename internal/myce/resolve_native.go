@@ -45,7 +45,9 @@ func (q *Queue) resolveNative(req ResolveRequest, ctx context.Context) (ResolveR
 			return t.Target.OS == "darwin" && t.Freshness == "fresh"
 		})
 		if !hasDarwin {
-			r.Hold = darwinDeveloperToolsHold()
+			h := withAction(newHold("execution_coverage", ""), ownerConsumer, darwinToolsAction)
+			h.Reason = darwinToolsReason
+			r.Hold = holdSource(h, darwinToolsSource)
 		}
 	}
 	if r.Hold == nil {

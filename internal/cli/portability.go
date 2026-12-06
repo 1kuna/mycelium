@@ -28,5 +28,9 @@ func portabilityCommand(ctx context.Context, args []string, out io.Writer) error
 	if err != nil {
 		return err
 	}
-	return myce.WritePortability(myce.AdviceWriter(out, *asJSON), report, *asJSON)
+	var w io.Writer = myce.StatusTextWriter{Writer: out}
+	if *asJSON {
+		w = myce.StatusJSONWriter{Writer: out}
+	}
+	return myce.WritePortability(w, report, *asJSON)
 }

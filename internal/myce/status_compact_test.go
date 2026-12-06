@@ -50,11 +50,11 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	// Retained driver snapshots must stay out of the default fleet response.
 	large.s.Machines["worker-00"].Devices = []MachineDevice{{ID: "0", FaultEvidence: []*FaultEvidence{{Event: "retained-driver-event", Host: map[string]string{"meminfo": strings.Repeat("0", 8192)}}}}}
 	small.s.Machines["worker-00"].Devices = []MachineDevice{{ID: "0"}}
-	smallJSON, err := small.cachedStatusJSON()
+	smallJSON, err := small.cachedStatus(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	largeJSON, err := large.cachedStatusJSON()
+	largeJSON, err := large.cachedStatus(false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 			mark := allocation.markProjection()
 			defer allocation.rewindProjection(mark)
 			q.statusCache.generation = 0
-			if _, err := q.cachedStatusJSON(ctx); err != nil {
+			if _, err := q.cachedStatus(false, ctx); err != nil {
 				t.Fatal(err)
 			}
 		})

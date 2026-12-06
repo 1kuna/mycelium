@@ -31,7 +31,7 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 	}}
 
 	var rendered bytes.Buffer
-	if err := statusPage.Execute(&rendered, view); err != nil {
+	if err := statusPage.Execute(&rendered, view.page()); err != nil {
 		t.Fatal(err)
 	}
 	html := rendered.String()

@@ -97,17 +97,45 @@ func parseStatusOptions(v url.Values) (statusOptions, error) {
 	return o, nil
 }
 
-// compact is the default summary: current work only, no sections or pages.
-func (o *statusOptions) compact() bool {
-	return o != nil && !o.full && len(o.sections) == 0 && o.jobs == "active" && o.before == "" && o.limit == 0
+// statusShape is the document a status query asks for.
+type statusShape int
+
+const (
+	shapeDocument statusShape = iota // sections, pages, history or detail=full
+	shapeSummary                     // the default: current work, no sections
+	shapeMachines                    // the machines section of current work
+	shapeIdle                        // the idle section alone
+)
+
+func (o *statusOptions) shape() statusShape {
+	switch {
+	case o == nil || o.full:
+		return shapeDocument
+	case slices.Equal(o.sections, []string{"idle"}):
+		return shapeIdle
+	case o.jobs != "active" || o.before != "":
+		return shapeDocument
+	case len(o.sections) == 0 && o.limit == 0:
+		return shapeSummary
+	case slices.Equal(o.sections, []string{"machines"}):
+		return shapeMachines
+	}
+	return shapeDocument
 }
 
-func (o *statusOptions) machinesOnly() bool {
-	return o != nil && !o.full && o.jobs == "active" && o.before == "" && slices.Equal(o.sections, []string{"machines"})
-}
-
-func (o *statusOptions) includes(section string) bool {
-	return o == nil || o.full || slices.Contains(o.sections, section)
+// sectionTrims drop what a section read did not ask for.
+var sectionTrims = map[string]func(*Snapshot){
+	"storage":     func(s *Snapshot) { s.StorageObservations, s.FileStore = nil, nil },
+	"work":        func(s *Snapshot) { s.WorkCurves = nil },
+	"health":      func(s *Snapshot) { s.HealthAlerts = nil },
+	"usage":       func(s *Snapshot) { s.Usage = UsageReport{} },
+	"diagnostics": func(s *Snapshot) { s.RequestLatencies, s.EvidenceRetention = nil, nil },
+	"machines": func(s *Snapshot) {
+		for i, m := range s.Machines {
+			c := compactMachine(m)
+			s.Machines[i] = &c
+		}
+	},
 }
 
 // statusSelection is the rows one read returns. Filters select rows; they
@@ -134,7 +162,7 @@ func (o *statusOptions) selectJobs(jobs map[string]*Job) (statusSelection, error
 	if o == nil {
 		return statusSelection{}, nil
 	}
-	sel := statusSelection{ids: map[string]bool{}, page: &StatusJobsPage{Mode: o.jobs}, summary: o.compact() || o.machinesOnly(), machines: o.machinesOnly()}
+	sel := statusSelection{ids: map[string]bool{}, page: &StatusJobsPage{Mode: o.jobs}, summary: o.shape() == shapeSummary || o.shape() == shapeMachines, machines: o.shape() == shapeMachines}
 	var history []*Job
 	for _, j := range jobs {
 		if o.project != "" && j.Spec.Project != o.project || !o.since.IsZero() && j.Queued.Before(o.since) || o.jobs == "active" && !mutableJob(j) {
@@ -361,10 +389,6 @@ func (v *Queue) custody() *Queue {
 	return v.statusCustody
 }
 
-func (q *Queue) statusSnapshot(contexts ...context.Context) (Snapshot, error) {
-	return q.statusSnapshotOptions(nil, contexts...)
-}
-
 func (q *Queue) statusSnapshotOptions(o *statusOptions, contexts ...context.Context) (Snapshot, error) {
 	s, _, err := q.statusRead(o, contexts...)
 	return s, err
@@ -373,17 +397,18 @@ func (q *Queue) statusSnapshotOptions(o *statusOptions, contexts ...context.Cont
 // statusRead projects one status document from one publication and, when a
 // returned row waits, the plan of that generation.
 func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snapshot, planRead, error) {
-	ctx, finish, err := q.requestBudgets.projectionContext(requestContext(contexts))
+	ctx, finish, err := q.requestBudgets.projectionContext(q.pinStatusRead(requestContext(contexts)))
 	if err != nil {
 		return Snapshot{}, planRead{}, err
 	}
 	defer finish()
-	if o != nil && !o.full && slices.Equal(o.sections, []string{"idle"}) {
+	shape := o.shape()
+	if shape == shapeIdle {
 		now := q.clock.Now()
 		idle, err := q.readIdleStatus(ctx, o, now)
 		return Snapshot{Now: now, Idle: idle, QueueCapabilities: queueCapabilities()}, planRead{}, err
 	}
-	summary := o.compact() || o.machinesOnly()
+	summary := shape == shapeSummary || shape == shapeMachines
 	if o != nil && !summary {
 		owned := *o
 		limit, err := q.requestBudgets.pageLimit(ctx, reflect.TypeFor[Job](), owned.limit)
@@ -393,7 +418,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 		owned.limit = min(cmp.Or(owned.limit, limit), limit)
 		o = &owned
 	}
-	v, inputs, err := q.statusSource(ctx, "", summary, o.machinesOnly())
+	v, inputs, err := q.statusSource(ctx, "", summary, shape == shapeMachines)
 	if err != nil {
 		return Snapshot{}, planRead{}, err
 	}
@@ -413,25 +438,40 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 	out.RejectedRequests = q.rejectedRequests.snapshot()
 	if summary {
 		out.Machines = slices.DeleteFunc(out.Machines, func(m *Machine) bool { return m.Replacement != nil })
-		if !o.machinesOnly() {
+		if shape == shapeSummary {
 			out.Summary = v.statusSummary(o, inputs, q.operatorFindings())
 		}
 		delivery := inputs.delivery
 		out.HealthAlertDelivery = &delivery
 	} else {
 		out.RequestLatencies = q.requestLatencies.snapshot()
-		if o.includes("usage") {
+		asked := func(section string) bool { return o == nil || o.full || slices.Contains(o.sections, section) }
+		if asked("usage") {
 			out.Usage, err = v.readUsage(q.usageReader, out.Now.Add(-7*24*time.Hour), ctx)
 		}
 		if err == nil && o != nil && contains(o.sections, "idle") {
 			out.Idle, err = q.readIdleStatus(ctx, o, out.Now)
 		}
-		trimStatusSections(&out, o)
-		if o != nil && !o.full {
-			out.Machines = slices.DeleteFunc(out.Machines, func(m *Machine) bool { return m.Replacement != nil })
-		}
-		if err == nil && o.includes("storage") {
+		if err == nil && asked("storage") {
 			q.readStorageStatus(ctx, &out, v.captureFileStoreStatus())
+		}
+		if o != nil && !o.full {
+			for section, trim := range sectionTrims {
+				if !asked(section) {
+					trim(&out)
+				}
+			}
+			if !asked("jobs") && o.jobs == "active" {
+				for i, j := range out.Jobs {
+					c := compactStatusJob(j)
+					c.Timing = nil
+					out.Jobs[i] = &c
+				}
+			}
+			if o.compactEvidence {
+				dropRetainedEvidence(&out)
+			}
+			out.Machines = slices.DeleteFunc(out.Machines, func(m *Machine) bool { return m.Replacement != nil })
 		}
 	}
 	out.Freshness = q.statusFreshness(readCommitted(v.clock), read, false)
@@ -727,92 +767,53 @@ func compactMachine(m *Machine) Machine {
 	return c
 }
 
-// statusMachine projects one machine for status from a copy of source; m
-// supplies the private ledgers the copy does not carry.
+// statusMachine projects one machine from a copy of source; m supplies the
+// private ledgers a copy does not carry. Contact, ages and admission are
+// judged at the read's clock.
 func (v *Queue) statusMachine(source, m *Machine) Machine {
-	now := v.clock.Now()
+	now, host := v.clock.Now(), hostID(m)
 	c := cloneMachine(source)
-	c.Suspect = v.workerSuspect(m, now)
-	if m.Gone || c.Suspect || v.unreported[m.ID] {
-		c.MemoryShadow, c.AwakeAssertion = nil, nil
-	}
-	c.ExternalMemory = v.externalMemoryStatus(hostID(m))
-	if c.IOPressure != nil {
-		c.IOPressure.AgeSeconds += max(0, now.Sub(c.IOPressure.ReceivedAt).Seconds())
-	}
-	for i, d := range c.DiskVolumes {
-		c.DiskVolumes[i] = v.currentDiskVolume(d, m.DiskReceivedAt)
-	}
+	contact := v.workerSuspect(m, now)
+	silent := m.Gone || contact || v.unreported[m.ID]
+	c.Suspect, c.ExternalMemory, c.LastResort = contact, v.externalMemoryStatus(host), v.s.HostMaintenance[host].LastResort
+	c.MemoryShadow, c.AwakeAssertion = map[bool]*MemoryShadowReport{false: c.MemoryShadow}[silent], map[bool]*bool{false: c.AwakeAssertion}[silent]
 	c.RecoveryNeedsAttention = m.Recovering && m.RecoveringSince != nil && now.Sub(*m.RecoveringSince) > 2*time.Minute
-	v.machineDeviceStatus(&c, m)
-	c.AdmissionReason, c.Disabled = v.machineLimitReason(m), ""
-	c.LastResort = v.s.HostMaintenance[hostID(m)].LastResort
-	if v.maintenanceBlocked(hostID(m)) {
-		c.Disabled = "planned host maintenance"
+	if p := c.IOPressure; p != nil {
+		p.AgeSeconds += max(0, now.Sub(p.ReceivedAt).Seconds())
 	}
+	for i := range c.DiskVolumes {
+		c.DiskVolumes[i] = v.currentDiskVolume(c.DiskVolumes[i], m.DiskReceivedAt)
+	}
+	v.machineDeviceStatus(&c, m)
+	c.Disabled = when(v.maintenanceBlocked(host), "planned host maintenance")
+	c.AdmissionReason = v.machineLimitReason(m)
 	if a := machineAvailability(m); a != nil && !a.Available {
 		c.AdmissionReason = a.Reason
 	}
-	c.ReservedMemoryGB, c.MemoryUsedGB = 0, 0
-	c.retiredModelReports = retiredModelReports{}
+	c.ReservedMemoryGB, c.MemoryUsedGB, c.retiredModelReports = 0, 0, retiredModelReports{} // Used is total − free.
 	return c
 }
 
-func trimStatusSections(s *Snapshot, o *statusOptions) {
-	if o == nil || o.full {
-		return
-	}
-	if !o.includes("storage") {
-		s.StorageObservations, s.FileStore = nil, nil
-	}
-	if !o.includes("work") {
-		s.WorkCurves = nil
-	}
-	if !o.includes("health") {
-		s.HealthAlerts = nil
-	}
-	if !o.includes("usage") {
-		s.Usage = UsageReport{}
-	}
-	if !o.includes("machines") {
-		for i, m := range s.Machines {
-			c := compactMachine(m)
-			s.Machines[i] = &c
-		}
-	}
-	if !o.includes("jobs") && o.jobs == "active" {
-		for i, j := range s.Jobs {
-			c := compactStatusJob(j)
-			c.Timing = nil
-			s.Jobs[i] = &c
-		}
-	}
-	if !o.includes("diagnostics") {
-		s.RequestLatencies, s.EvidenceRetention = nil, nil
-	}
-}
-
-// SummarizeStatusEvidence keeps current machine state and drops retained
-// curves, health baselines and fault evidence from a section read.
-func SummarizeStatusEvidence(s *Snapshot) {
+// dropRetainedEvidence keeps current machine state for a compact section
+// read: no curves, health baselines, older health samples or fault evidence.
+// Machines are copied, because published status can share their layers.
+func dropRetainedEvidence(s *Snapshot) {
 	s.WorkCurves = nil
-	s.Machines = slices.Clone(s.Machines)
-	for i, machine := range s.Machines {
-		m := *machine
-		if health := m.HostHealth; health != nil {
-			h := *health
-			h.Baseline = nil
-			if len(h.History) > 1 {
-				h.History = h.History[len(h.History)-1:]
-			}
-			m.HostHealth = &h
-		}
+	machines := make([]*Machine, len(s.Machines))
+	for i, source := range s.Machines {
+		m := *source
 		m.Devices = slices.Clone(m.Devices)
-		for i := range m.Devices {
-			m.Devices[i].FaultEvidence = nil
+		for d := range m.Devices {
+			m.Devices[d].FaultEvidence = nil
 		}
-		s.Machines[i] = &m
+		if source.HostHealth != nil {
+			health := *source.HostHealth
+			health.Baseline, health.History = nil, health.History[max(0, len(health.History)-1):]
+			m.HostHealth = &health
+		}
+		machines[i] = &m
 	}
+	s.Machines = machines
 }
 
 // statusBefore orders rows by priority tier, then running, waiting and
@@ -864,22 +865,14 @@ type statusCache struct {
 	snapshot, compact string
 }
 
-func (q *Queue) cachedStatusJSON(contexts ...context.Context) (string, error) {
-	return q.cachedStatus(false, contexts...)
-}
-
-func (q *Queue) cachedCompactStatusJSON(contexts ...context.Context) (string, error) {
-	return q.cachedStatus(true, contexts...)
-}
-
 func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string, error) {
-	ctx, finish, err := q.requestBudgets.projectionContext(requestContext(contexts))
+	ctx, finish, err := q.requestBudgets.projectionContext(q.pinStatusRead(requestContext(contexts)))
 	if err != nil {
 		return "", err
 	}
 	defer finish()
 	c := &q.statusCache
-	generation := q.planGeneration()
+	generation := q.planGeneration(q.readIndex(ctx))
 	hit := func() (string, bool, error) {
 		c.mu.Lock()
 		data, captured, read := c.snapshot, c.captured, c.read
@@ -952,27 +945,35 @@ func (q *Queue) withFreshness(data string, captured time.Time, read planRead, ca
 	return data[:len(data)-1] + "," + string(metadata[1:]), nil
 }
 
-// findObservationJob resolves an exact ID or a unique prefix of at least
-// eight characters.
-func (q *Queue) findObservationJob(id string) (*Job, error) {
-	if j := q.s.Jobs[id]; j != nil {
-		return j, nil
+// pinStatusRead pins one publication for a whole read, so its rows and the
+// plan it reads come from the same committed generation.
+func (q *Queue) pinStatusRead(ctx context.Context) context.Context {
+	if _, pinned := ctx.Value(pinnedReadKey{}).(*publishedReadIndex); pinned {
+		return ctx
 	}
-	var matches []*Job
-	if len(id) >= 8 {
+	return pinRead(ctx, q.publishedReads.Load())
+}
+
+// findObservationJob resolves an exact ID, else a unique prefix of at least
+// eight characters; FindJob words a miss or an ambiguity.
+func (q *Queue) findObservationJob(id string) (*Job, error) {
+	if exact, ok := q.s.Jobs[id]; ok {
+		return exact, nil
+	}
+	prefixed := slices.Collect(func(yield func(*Job) bool) {
 		for key, j := range q.s.Jobs {
-			if strings.HasPrefix(key, id) {
-				matches = append(matches, j)
+			if len(id) >= 8 && strings.HasPrefix(key, id) && !yield(j) {
+				return
 			}
 		}
-	}
-	return FindJob(matches, id)
+	})
+	return FindJob(prefixed, id)
 }
 
 // jobSnapshotRead is one job's status receipt and the freshness of the
 // committed state and plan behind it.
 func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *SnapshotFreshness, error) {
-	ctx, finish, err := q.requestBudgets.projectionContext(requestContext(contexts))
+	ctx, finish, err := q.requestBudgets.projectionContext(q.pinStatusRead(requestContext(contexts)))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1108,22 +1109,22 @@ func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, v *Queu
 	return nil
 }
 
-// A separate read-only WAL connection gives usage its own SQLite snapshot and
-// never borrows the queue's single writer connection.
+// openUsageReader opens a separate read-only WAL connection: usage and log
+// reads get their own SQLite snapshot and never borrow the writer's.
 func openUsageReader(path string) (*sql.DB, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
-	u := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return nil, err
+	dsn := (&url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err == nil {
+		db.SetMaxOpenConns(1)
+		err = db.Ping()
 	}
-	db.SetMaxOpenConns(1)
-	if err = db.Ping(); err != nil {
+	if err != nil && db != nil {
 		db.Close()
 		return nil, err
 	}
-	return db, nil
+	return db, err
 }

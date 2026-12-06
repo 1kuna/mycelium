@@ -265,13 +265,17 @@ func (q *Queue) maintainStartDeadlines() {
 // Keep a failed startup's resources fenced until its exact execution is released.
 // The zero Hold means no fence.
 func (q *Queue) startupReleaseHold(host string) Hold {
-	h, operator := Hold{}, false
+	h := Hold{}
 	for _, r := range q.s.HostReleases {
 		j := q.s.Jobs[r.Job]
 		if r.Host == host && j != nil && terminal(j.State) && j.Spec.StartBy != nil {
-			m := q.s.Machines[r.Machine]
-			operator = operator || m == nil || m.Gone
-			h = scopedHold("startup_release", host, fmt.Sprintf("host %s: production startup release pending", host), operator)
+			if h.Kind == "" {
+				h = *newHold("startup_release", fmt.Sprintf("host %s: production startup release pending", host))
+				h.Scope = host
+			}
+			if m := q.s.Machines[r.Machine]; m == nil || m.Gone {
+				h.Owner = ownerOperator // No automatic path clears a gone machine's release.
+			}
 		}
 	}
 	return h

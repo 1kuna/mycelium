@@ -120,6 +120,11 @@ func (s *waitStateIndex) set(id string, j *Job) {
 	} else {
 		s.setIntent(id, j)
 		next := WaitState{ID: id, State: j.State, Reason: j.Reason, StartedAt: waitTimestamp(j.StartedAt), Stall: j.currentStall()}
+		if h := pauseHold(j); j.State == "paused" && h != nil {
+			// A paused job's lifecycle hold is committed fact; queued reasons
+			// come from the plan when a wait is answered (waitReasons).
+			next.Reason = holdReason(h) + "; next: " + h.Next
+		}
 		if c := j.WorkerDataCleanup; c != nil {
 			if next.Reason != "" {
 				next.Reason += "; "
@@ -314,18 +319,9 @@ func (a API) registerWait(mux *requestMux) {
 			respond(w, nil, &HTTPError{Status: 413, Code: "wait_capacity_exceeded", Message: fmt.Sprintf("wait requires 1..%d IDs at current queue capacity", limit)})
 			return
 		}
-		start := a.Queue.clock.Now()
 		result, err := index.waitFor(r.Context(), request, duration)
 		if err == nil {
-			// The plan read gets only what the transport still allows; none
-			// left answers "refresh in progress" at once.
-			remaining, has, _ := transportRemaining(r, start)
-			ctx, cancel := r.Context(), context.CancelFunc(func() {})
-			if has {
-				ctx, cancel = context.WithTimeout(ctx, max(0, remaining-duration))
-			}
-			a.Queue.waitReasons(ctx, result.Jobs)
-			cancel()
+			a.Queue.waitReasons(r.Context(), result.Jobs)
 		}
 		respondOperation(w, result, err, "status_unavailable")
 	})

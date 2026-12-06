@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -95,40 +97,63 @@ func BenchmarkQueueStatusRetainedHistory(b *testing.B) {
 	}
 }
 
-// Reads take reasons from the published plan. A cooldown that ends between
-// commits changes the reason with no writer turn, and a solve that misses the
-// read deadline answers "refresh in progress" instead of holding the reader.
+// Reads take reasons from the plan of the generation they read. Time-only
+// changes (a cooldown, a worker's contact allowance) refresh it with no writer
+// turn; a solve that misses the read or transport deadline answers "refresh in
+// progress"; a paused job's wait keeps its lifecycle action.
 func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
 	q, c := fixture(t)
 	m := machine("worker", "fake")
 	check(t, q, m, nil)
 	j := submit(t, q, spec("experiment"))
+	read := func(ctx context.Context) *Hold {
+		got, f, err := q.jobSnapshotRead(j.ID, ctx)
+		if err != nil || got.Hold == nil || f == nil || (f.PlanAgeSeconds == nil) != f.PlanRefreshing {
+			t.Fatal("receipt without a hold or plan freshness", err)
+		}
+		return got.Hold
+	}
+	pinned := pinRead(t.Context(), q.publishedReads.Load())
+	until := c.Now().Add(30 * time.Second)
 	if err := q.update(func() error {
-		q.touchJob(j.ID).HostAvoidance = map[string][]HostAvoidance{hostID(&m): {{Cause: "fixture", Until: c.Now().Add(time.Minute)}}}
+		q.touchJob(j.ID).HostAvoidance = map[string][]HostAvoidance{hostID(&m): {{Cause: "fixture", Until: until}}}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	read := func(ctx context.Context) (*Hold, *SnapshotFreshness) {
-		got, freshness, err := q.jobSnapshotRead(j.ID, ctx)
-		if err != nil || got.Hold == nil || freshness == nil {
-			t.Fatal("receipt without a hold or freshness", err)
-		}
-		return got.Hold, freshness
+	codes := []string{read(pinned).code, read(t.Context()).code}
+	for _, step := range []time.Duration{31 * time.Second, 28 * time.Second, 2 * time.Second} { // The last crosses the contact allowance.
+		c.Advance(step)
+		codes = append(codes, read(t.Context()).code)
 	}
-	before, _ := read(t.Context())
-	c.Advance(2 * time.Minute)
-	after, f := read(t.Context())
-	if before.code != "host_cooldown" || after.code == "host_cooldown" || *f.PlanAgeSeconds != 0 {
-		t.Fatalf("the cooldown's end did not refresh the plan: %+v then %+v", before, after)
+	if want := []string{"starting", "host_cooldown", "starting", "starting", "silent"}; !slices.Equal(codes, want) {
+		t.Fatalf("plan did not follow its generation and time: %v, want %v", codes, want)
 	}
-	q.contactMu.Lock() // The published solve overlays live contact under this lock.
-	c.Advance(time.Minute)
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	if c.Advance(planMaxAge); q.freshPlan() != nil {
+		t.Fatal("an expired plan stayed readable without a solve")
+	}
+	q.plans.done = make(chan struct{}) // A solve that never finishes.
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
-	blocked, f := read(ctx)
-	q.contactMu.Unlock()
-	if blocked.Reason != "refresh in progress" || !f.PlanRefreshing {
-		t.Fatalf("a blocked solve held the read or answered a stale plan: %+v %+v", blocked, f)
+	short, cancelShort := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelShort()
+	if r, err := q.ResolveContext(short, ResolveRequest{Spec: spec("experiment")}); err != nil || r.Hold == nil || r.Hold.code != "refreshing" || read(short).code != "refreshing" {
+		t.Fatalf("resolve or status dropped the refresh: %+v %v", r.Hold, err)
+	}
+	for _, path := range []string{"/api/status", "/api/status?jobs=active&sections=jobs", "/api/status?detail=full", "/api/jobs/" + j.ID + "?view=wait"} {
+		r := httptest.NewRequest("GET", path, nil).WithContext(ctx)
+		r.Header = http.Header{"Authorization": {"Bearer test"}, "X-Myce-Request-Budgets": {requestBudgetProtocol}, "X-Myce-Transport-Deadline": {time.Now().Add(50 * time.Millisecond).Format(time.RFC3339Nano)}}
+		w, started := httptest.NewRecorder(), time.Now()
+		if (API{Queue: q, Token: "test"}).Handler().ServeHTTP(w, r); w.Code != 200 || !strings.Contains(w.Body.String(), "refresh in progress") || time.Since(started) > 150*time.Millisecond {
+			t.Errorf("%s under a blocked solve: %d after %s: %.300s", path, w.Code, time.Since(started), w.Body.String())
+		}
+	}
+	close(q.plans.done)
+	q.plans.done = nil
+	if _, err := q.PauseJob(j.ID, PauseJobRequest{Reason: "fixture pause"}); err != nil {
+		t.Fatal(err)
+	}
+	if waits, _, _, err := q.waitIndex().readContext(t.Context(), WaitRequest{IDs: []string{j.ID}}); err != nil || !strings.HasSuffix(waits[0].Reason, "next: myce resume "+j.ID+" when it should run") {
+		t.Fatalf("paused wait lost its action: %+v %v", waits, err)
 	}
 }

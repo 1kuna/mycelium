@@ -220,7 +220,7 @@ func deferredObservationProjection(r *http.Request) bool {
 			return true
 		}
 		options, err := parseStatusOptions(query)
-		return err == nil && options.machinesOnly()
+		return err == nil && options.shape() == shapeMachines
 	}
 	id, ok := strings.CutPrefix(r.URL.Path, "/api/jobs/")
 	return ok && id != "" && !strings.Contains(id, "/") && r.URL.Query().Get("view") != "wait"

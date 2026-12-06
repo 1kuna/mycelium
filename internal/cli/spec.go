@@ -96,7 +96,11 @@ func specCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 	if err != nil {
 		return err
 	}
-	if err := myce.WriteResolve(myce.AdviceWriter(out, *asJSON), report, *asJSON); err != nil {
+	var w io.Writer = myce.StatusTextWriter{Writer: out}
+	if *asJSON {
+		w = myce.StatusJSONWriter{Writer: out}
+	}
+	if err := myce.WriteResolve(w, report, *asJSON); err != nil {
 		return err
 	}
 	if !slices.ContainsFunc(report.Targets, func(t myce.ResolveTarget) bool { return t.Eligible }) {

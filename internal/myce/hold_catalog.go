@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"cmp"
 	"strings"
 	"time"
 )
@@ -20,30 +21,17 @@ type Hold struct {
 	code    string
 }
 
-// Text is the reason and its next action.
-func (h *Hold) Text() string {
+// FullText is the reason, its action, its expiry and its evidence, as
+// Resolve prints a hold.
+func (h *Hold) FullText() string {
 	if h == nil {
 		return ""
 	}
-	if h.Next == "" {
-		return h.Reason
-	}
-	return h.Reason + "; next: " + h.Next
-}
-
-// FullText adds the expiry and the mechanism's evidence.
-func (h *Hold) FullText() string {
-	text := h.Text()
-	if h == nil {
-		return text
-	}
+	expires := ""
 	if h.Expires != nil {
-		text += "; expires " + h.Expires.UTC().Format(time.RFC3339)
+		expires = "expires " + h.Expires.UTC().Format(time.RFC3339)
 	}
-	if h.Detail != "" && h.Detail != h.Reason {
-		text += "; " + strings.Join(strings.Fields(h.Detail), " ")
-	}
-	return text
+	return clauses("; ", h.Reason, when(h.Next != "", "next: %s", h.Next), expires, when(h.Detail != h.Reason, "%s", oneLine(h.Detail)))
 }
 
 // holdReason is the reason with its evidence, as every view prints it.
@@ -109,29 +97,12 @@ var holdKinds = map[string]holdKind{
 	"production_parity":           {ownerConsumer, "production needs reference-output parity for this variant", "the project accepts parity for a machine kind that can run it", "compare outputs with the reference on an eligible host, then myce parity add --evidence JOB_ID"},
 }
 
-// newHold fills kind's owner, sentence, clear condition and action.
-func newHold(kind, detail string) *Hold {
-	k, ok := holdKinds[kind]
-	if !ok {
-		k = holdKinds["unclassified"]
-	}
+// hold is this catalog row as kind's hold, with the mechanism's evidence.
+func (k holdKind) hold(kind, detail string) *Hold {
 	return &Hold{Kind: kind, Owner: k.owner, Reason: k.reason, Clears: k.clears, Next: k.next, Detail: detail}
 }
 
-// reasonHold is nil when the check passed (no reason).
-func reasonHold(kind, reason string) *Hold {
-	if reason == "" {
-		return nil
-	}
-	return newHold(kind, reason)
-}
-
-// scopedHold is a host or device fence; operator marks one no automatic path clears.
-func scopedHold(kind, scope, detail string, operator bool) Hold {
-	h := *newHold(kind, detail)
-	h.Scope = scope
-	if operator {
-		h.Owner = ownerOperator
-	}
-	return h
+// newHold is kind's catalog row; a kind the catalog lacks is unclassified.
+func newHold(kind, detail string) *Hold {
+	return cmp.Or(holdKinds[kind], holdKinds["unclassified"]).hold(kind, detail)
 }

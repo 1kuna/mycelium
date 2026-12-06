@@ -211,7 +211,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		!slices.ContainsFunc(r.Targets, func(target ResolveTarget) bool { return target.Freshness != "stale" }) {
 		r.Hold = staleInventoryHold()
 	}
-	if r.Hold != nil && r.Hold.Kind == "waiting_for_worker" {
+	if r.Hold != nil && r.Hold.code == "starting" {
 		r.Hold = nil
 	}
 

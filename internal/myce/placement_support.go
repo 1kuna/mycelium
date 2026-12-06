@@ -67,7 +67,7 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 			reason = "its native check " + ShortID(j.ID) + " is running on " + host
 		default:
 			reason = "its native check " + ShortID(j.ID) + " on " + host + " is " + j.State
-			if p := q.publishedPlanNow(); p != nil && j.State == "queued" {
+			if p := q.freshPlan(); p != nil && j.State == "queued" {
 				h := p.hold(j.ID)
 				detail := compactLine(h.Detail)
 				if h.code == "memory" {
