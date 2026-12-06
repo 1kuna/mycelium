@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/url"
 	"os"
@@ -34,35 +35,67 @@ CREATE INDEX IF NOT EXISTS host_idle_end ON host_idle_intervals(end);
 // database. WAL NORMAL avoids an additional storage sync on every tick. A
 // machine crash can lose recent evidence, which the report exposes as unknown.
 func (q *Queue) openIdleHistory(path string) {
-	path, err := filepath.Abs(path)
-	if err != nil {
+	if err := q.idleHistory.openStorage(q.shutdownContext, path); err != nil {
 		log.Printf("host idle evidence storage unavailable: %v", err)
-		return
 	}
+}
+
+func (h *idleHistory) openStorage(ctx context.Context, path string) (err error) {
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	path, err = resolveQueueDatabase(path)
+	if err != nil {
+		return err
+	}
+	db, err := connectIdleDatabase(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = db.Close()
+		}
+	}()
+	var pages, free, pageBytes uint64
+	var mode int
+	err = db.QueryRow(`SELECT page_count, freelist_count, page_size, auto_vacuum
+FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size(), pragma_auto_vacuum()`).Scan(&pages, &free, &pageBytes, &mode)
+	if err != nil {
+		return err
+	}
+	incremental := mode == 2 || pages == 0
+	if pages == 0 {
+		if _, err = db.Exec("PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+			return err
+		}
+	}
+	if _, err = db.Exec(idleSchema + "PRAGMA journal_mode=WAL;"); err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(2) // One retention writer and one concurrent WAL reader.
+	h.db, h.path, h.incremental, h.reclaim = db, path, incremental, incremental && free > 0
+	if !incremental {
+		h.startRebuild(ctx, pageBytes, workerDiskProbe)
+	}
+	return nil
+}
+
+func connectIdleDatabase(path string) (*sql.DB, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		log.Printf("host idle evidence storage unavailable: %v", err)
-		return
+		return nil, err
 	}
-	err = f.Close()
-	if err != nil {
-		log.Printf("host idle evidence storage unavailable: %v", err)
-		return
+	if err = f.Close(); err != nil {
+		return nil, err
 	}
 	location := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=synchronous(NORMAL)"}
 	db, err := sql.Open("sqlite", location.String())
-	if err == nil {
-		db.SetMaxOpenConns(2) // One retention writer and one concurrent WAL reader.
-		_, err = db.Exec("PRAGMA journal_mode=WAL;" + idleSchema)
+	if db != nil {
+		db.SetMaxOpenConns(1) // Keep the startup PRAGMAs on the same connection.
 	}
-	if err != nil {
-		if db != nil {
-			_ = db.Close()
-		}
-		log.Printf("host idle evidence storage unavailable: %v", err)
-		return
-	}
-	q.idleHistory.db = db
+	return db, err
 }
 
 type idleStored struct {
@@ -95,20 +128,30 @@ func (q *Queue) closeIdleHistory() error {
 	if done != nil {
 		<-done
 	}
+	if h.rebuildDone != nil {
+		<-h.rebuildDone
+	}
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
+	h.flushMu.Lock()
+	defer h.flushMu.Unlock()
 	if h.db == nil {
 		return nil
 	}
-	h.flushMu.Lock()
-	defer h.flushMu.Unlock()
-	return errors.Join(h.flush(context.Background()), h.db.Close())
+	err := errors.Join(h.flush(context.Background()), h.db.Close())
+	h.db = nil
+	return err
 }
 
 func (q *Queue) flushIdleEvidence(ctx context.Context) {
 	h := &q.idleHistory
-	if h.db == nil || !h.flushMu.TryLock() {
+	if !h.flushMu.TryLock() {
 		return
 	}
 	defer h.flushMu.Unlock()
+	if h.db == nil {
+		return
+	}
 	if busy, _ := q.evidencePressure(); busy {
 		return
 	}
@@ -134,8 +177,16 @@ func (h *idleHistory) flush(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return h.reclaimPages(ctx)
 }
+
+const idleUpsert = `INSERT INTO host_idle_intervals(host,start,end,class,state,reason,bytes,data)
+SELECT CAST(value->>'Key' AS BLOB),
+  value->>'Start',value->>'End',value->>'Class',value->>'State',value->>'Reason',value->>'Bytes',value->'Data'
+FROM json_each(?) WHERE true
+ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`
+
+const idlePrune = "DELETE FROM host_idle_intervals WHERE end<=?"
 
 func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint64) error {
 	if !h.loaded {
@@ -190,22 +241,19 @@ FROM json_each(?) j JOIN host_idle_intervals i
 			return err
 		}
 		retained += incoming - min(incoming, existing)
-		_, err = tx.ExecContext(ctx, `INSERT INTO host_idle_intervals(host,start,end,class,state,reason,bytes,data)
-SELECT CAST(value->>'Key' AS BLOB),
-  value->>'Start',value->>'End',value->>'Class',value->>'State',value->>'Reason',value->>'Bytes',value->'Data'
-FROM json_each(?) WHERE true
-ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`, data)
+		_, err = tx.ExecContext(ctx, idleUpsert, data)
 		if err != nil {
 			return err
 		}
 	}
 
-	if retained > allow {
+	prune := retained > allow
+	var end int64
+	if prune {
 		rows, err := tx.QueryContext(ctx, "SELECT end,bytes FROM host_idle_intervals ORDER BY end")
 		if err != nil {
 			return err
 		}
-		var end int64
 		for rows.Next() {
 			var stop int64
 			var size uint64
@@ -224,15 +272,85 @@ ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`, data)
 			return err
 		}
 		rows.Close()
-		if _, err := tx.ExecContext(ctx, "DELETE FROM host_idle_intervals WHERE end<=?", end); err != nil {
+		if _, err := tx.ExecContext(ctx, idlePrune, end); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	if h.rebuild != nil {
+		delta := idleRebuildDelta{end: end, prune: prune}
+		if len(writes) > 0 {
+			delta.upsert = data
+		}
+		*h.rebuild = append(*h.rebuild, delta)
+	}
 	h.retained = retained
+	h.reclaim = h.reclaim || prune && h.incremental
 	return nil
+}
+
+func (h *idleHistory) reclaimPages(ctx context.Context) error {
+	if !h.reclaim {
+		return nil
+	}
+	// Release at most 256 pages (1 MiB at the default page size) in one
+	// transaction. SQLite does one unit of work per returned row, so drain
+	// the result before trying to truncate the WAL.
+	const batch = 256
+	rows, err := h.db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", batch))
+	if err != nil {
+		return err
+	}
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	var busy, frames, checkpointed int
+	err = h.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed)
+	if err == nil {
+		h.reclaim = count == batch || busy != 0
+	}
+	return err
+}
+
+type IdleHistoryStorage struct {
+	PhysicalBytes uint64 `json:"physical_bytes"`
+	FreePages     uint64 `json:"free_pages"`
+	FreePageBytes uint64 `json:"free_page_bytes"`
+	WALBytes      uint64 `json:"wal_bytes"`
+}
+
+func (q *Queue) readStorageStatus(ctx context.Context, out *Snapshot, files fileStoreObservation) {
+	out.FileStore = files.status(ctx)
+	h := &q.idleHistory
+	h.readMu.RLock()
+	defer h.readMu.RUnlock()
+	if h.db == nil {
+		return
+	}
+	var storage IdleHistoryStorage
+	var pageBytes uint64
+	if h.db.QueryRowContext(ctx, `SELECT freelist_count, page_size
+FROM pragma_freelist_count(), pragma_page_size()`).Scan(&storage.FreePages, &pageBytes) != nil {
+		return
+	}
+	storage.FreePageBytes = storage.FreePages * pageBytes
+	file, err := os.Stat(h.path)
+	if err != nil {
+		return
+	}
+	storage.PhysicalBytes = uint64(file.Size())
+	if wal, err := os.Stat(h.path + "-wal"); err == nil {
+		storage.WALBytes = uint64(wal.Size())
+	} else if !os.IsNotExist(err) {
+		return
+	}
+	out.IdleHistoryStorage = &storage
 }
 
 func (q *Queue) readIdleStatus(ctx context.Context, options *statusOptions, now time.Time) (*IdleReport, error) {

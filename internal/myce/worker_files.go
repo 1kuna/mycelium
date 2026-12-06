@@ -18,24 +18,46 @@ type fileTransferOutcome struct {
 	Code       string            `json:"code,omitempty"`
 }
 
+type filePublicationEvidence struct {
+	fileTransferOutcome
+	Conversion *CheckpointConversionFailure `json:"checkpoint_conversion,omitempty"`
+}
+
 // Optional check-in evidence travels beside the strict predecessor body.
 const fileTransferOutcomeHeader = "X-Myce-File-Transfer-Outcome"
 
-func readFileTransferOutcome(header string) fileTransferOutcome {
-	var out fileTransferOutcome
-	if len(header) > 256 || json.Unmarshal([]byte(header), &out) != nil || out.State > fileTransferRefused {
-		return fileTransferOutcome{}
+// Machine faults have no job identity. Conversion details are indexed by
+// the exact attempt reports in this request, or belong to the completion body.
+type fileTransferEvidence struct {
+	filePublicationEvidence
+	Attempts map[int]*CheckpointConversionFailure `json:"attempts,omitempty"`
+}
+
+func (e fileTransferEvidence) header() string {
+	if e.filePublicationEvidence == (filePublicationEvidence{}) && len(e.Attempts) == 0 {
+		return ""
 	}
-	if !out.fault() {
-		return fileTransferOutcome{State: out.State}
+	data, _ := json.Marshal(e)
+	return string(data)
+}
+
+func readFileTransferEvidence(header string) fileTransferEvidence {
+	var evidence fileTransferEvidence
+	if json.Unmarshal([]byte(header), &evidence) != nil {
+		return fileTransferEvidence{}
 	}
-	if out.HTTPStatus < 400 || out.HTTPStatus > 599 {
+	out := &evidence.filePublicationEvidence
+	out.Conversion = safeCheckpointConversionFailure(out.Conversion)
+	if out.State > fileTransferRefused {
+		out.State = 0
+	}
+	if !out.fault() || out.HTTPStatus < 400 || out.HTTPStatus > 599 {
 		out.HTTPStatus = 0
 	}
-	if !publicErrorCode(out.Code) {
+	if !out.fault() || !publicErrorCode(out.Code) {
 		out.Code = ""
 	}
-	return out
+	return evidence
 }
 
 func (o fileTransferOutcome) fault() bool {
@@ -61,7 +83,11 @@ func preferFileTransfer(a, b fileTransferOutcome) fileTransferOutcome {
 }
 
 // Capture the decision before finalization folds the error into a result.
-func filePublicationOutcome(err error) fileTransferOutcome {
+func filePublicationOutcome(err error) filePublicationEvidence {
+	return filePublicationEvidence{fileTransferOutcome: classifyFilePublication(err), Conversion: checkpointConversionFailure(err)}
+}
+
+func classifyFilePublication(err error) fileTransferOutcome {
 	if err == nil {
 		return fileTransferOutcome{}
 	}
@@ -91,18 +117,27 @@ func filePublicationOutcome(err error) fileTransferOutcome {
 	return fileTransferOutcome{State: cmp.Or(state, fileTransferFailed), HTTPStatus: response.Status, Code: response.Code}
 }
 
-func (s *workerStore) recordFilePublication(outcome fileTransferOutcome, pending string) {
+func (s *workerStore) recordCheckpointConversion(err error) {
+	if failure := checkpointConversionFailure(err); failure != nil {
+		s.state.FileTransfer.Conversion = failure
+	}
+}
+
+func (s *workerStore) recordFilePublication(outcome filePublicationEvidence, pending string) {
 	if outcome.State == fileTransferPending {
+		if outcome.Conversion != nil {
+			s.state.FileTransfer.Conversion = outcome.Conversion
+		}
 		s.noteFilePublicationPending(pending)
 		return
 	}
-	s.fileTransfer, s.fileError = outcome, ""
+	s.state.FileTransfer, s.fileError = outcome, ""
 }
 
 func (s *workerStore) noteFilePublicationPending(pending string) {
 	// An in-flight retry has yet to resolve the last completed failure.
-	if !s.fileTransfer.fault() {
-		s.fileTransfer, s.fileError = fileTransferOutcome{State: fileTransferPending}, pending
+	if !s.state.FileTransfer.fault() {
+		s.state.FileTransfer.State, s.fileError = fileTransferPending, pending
 	}
 }
 
@@ -114,6 +149,8 @@ func (w Worker) observeRunningFileCheckpoint(ctx context.Context, s *workerStore
 	// A zero generation can mean that no save was ready to transfer.
 	if published > 0 || err != nil {
 		s.recordFilePublication(filePublicationOutcome(err), "checkpoint transfer pending; only published progress can resume elsewhere")
+	} else if j.LegacyCheckpointLayout != "" {
+		s.state.FileTransfer.Conversion = nil
 	}
 	return err
 }

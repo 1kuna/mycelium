@@ -155,6 +155,11 @@ with StopSignal() as stop:
   to the NAS when the queue file store lacks room. The queue verifies those
   bytes before accepting the save. During a large legacy save's conversion,
   the previous NAS generation remains the resume point until acceptance.
+- For a legacy writer, `myce status JOB_ID --json` reports
+  `last_verified_checkpoint` with the accepted generation and verification
+  time when recorded. `checkpoint_conversion_failure` reports the attempted
+  writer generation when known, the phase, and a sanitized reason. The last
+  verified generation remains the resume point until the queue accepts a save.
 - PyTorch: `checkpoint.save(state, format="torch", expected_bytes=N)` and
   `checkpoint.load(format="torch")`. This format can resume on another
   platform.
@@ -189,6 +194,9 @@ Host memory shows the latest observed room.
 `--history` shows the retained evidence as JSON, including attempt history.
 `--json` alone gives the current job record. A missing field is unknown.
 All status views adapt queue advice to the installed CLI.
+Use `myce status --sections storage --json` to see the queue's idle-history
+database bytes, free pages and their total in bytes, and WAL bytes under
+`idle_history_storage`.
 Memory protection stops use the `memory_pressure` reason. In attempt history,
 `priority_stop.cause` identifies the stop, including on older records that
 store memory evidence under that field.

@@ -122,10 +122,16 @@ type idleHistory struct {
 	allow    uint64
 	measured bool
 
-	db       *sql.DB // Evidence only. Never shares the control writer.
-	flushMu  sync.Mutex
-	retained uint64
-	loaded   bool
+	db          *sql.DB // Replacement takes both readMu and flushMu.
+	readMu      sync.RWMutex
+	rebuildDone <-chan struct{}
+	rebuild     *[]idleRebuildDelta // Set only while copying, under flushMu.
+	path        string
+	incremental bool
+	flushMu     sync.Mutex
+	retained    uint64
+	loaded      bool
+	reclaim     bool // More free pages or a truncation blocked by a reader.
 }
 
 // A replaceable mailbox bounds speculative projection under pressure. A

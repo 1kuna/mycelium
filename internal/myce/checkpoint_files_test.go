@@ -224,7 +224,7 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 				t.Fatalf("expected HTTP %d %s and a PATCH at offset %d after HEAD, got status %d, resumed=%t, error=%v",
 					tc.status, tc.code, tc.offset, firstStatus.Load(), resumed.Load(), err)
 			}
-			w.Machine.FileTransfer = s.fileTransfer
+			w.Machine.FileTransfer = s.state.FileTransfer.fileTransferOutcome
 			if _, err := w.fixtureCheckin(ctx, Checkin{Machine: w.Machine, Running: &Execution{ID: j.ID, Attempt: j.Attempt}}); err != nil {
 				t.Fatal(err)
 			}

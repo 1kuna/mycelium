@@ -929,7 +929,7 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 	}
 	if err == nil {
 		if options.includes("storage") {
-			out.FileStore = files.status(ctx)
+			q.readStorageStatus(ctx, &out, files)
 		}
 		err = ctx.Err()
 	}

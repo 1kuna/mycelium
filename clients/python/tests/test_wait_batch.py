@@ -39,8 +39,8 @@ class BatchWaitTests(unittest.TestCase):
                 self.assertEqual([row["id"] for row in rows], ids)
                 self.assertTrue(all(row["output_refs"] for row in rows))
                 self.assertCountEqual(gets, [f"/api/jobs/{quote(key, safe='')}?view=wait" for key in ids])
-                self.assertTrue(all(delay > 0 for delay in clock.sleeps))
-                self.assertEqual(len(clock.sleeps), len(batches) - 1)
+                self.assertTrue(all(batch["seconds"] == 20 for batch in batches))
+                self.assertEqual(clock.sleeps, [])
                 self.assertEqual(len(batches), 6)
 
     def test_completed_job_deadline_does_not_bound_peer(self):
@@ -117,7 +117,7 @@ class BatchWaitTests(unittest.TestCase):
         client = Client(token="fixture")
         clock = client._clock = Clock()
         calls, reads = [], []
-        def batch(ids, after, seconds, timeout):
+        def batch(ids, after, seconds, timeout, *, deadline):
             calls.append(ids)
             clock.now += min(.01, timeout) if timeout is not None else .01
             if len(calls) > 1:
