@@ -10,7 +10,7 @@ import (
 
 // A verified local copy is the normal resume source. Releases that discarded
 // the local blob after mirroring can still restore their accepted generation.
-func serveAcceptedCheckpoint(w http.ResponseWriter, r *http.Request, store *FileStore, root, mirror, destination string, ref FileRef) {
+func serveAcceptedCheckpoint(w http.ResponseWriter, r *http.Request, store *FileStore, root, mirror, destination string, ref FileRef, ledger *transferLedger) {
 	if store != nil {
 		f, err := store.Open(ref)
 		if err == nil || mirror == "" && !errors.Is(err, os.ErrNotExist) {
@@ -27,12 +27,12 @@ func serveAcceptedCheckpoint(w http.ResponseWriter, r *http.Request, store *File
 		respond(w, nil, sharedFileStoreUnready())
 		return
 	}
-	if err := serveFileGenerationMirror(w, r, root, mirror, destination, ref); err != nil {
+	if err := serveFileGenerationMirror(w, r, root, mirror, destination, ref, ledger); err != nil {
 		respond(w, nil, &HTTPError{Status: http.StatusServiceUnavailable, Code: "checkpoint_mirror_unavailable", Message: "accepted NAS checkpoint file is unavailable: " + stagingErrorName(err)})
 	}
 }
 
-func serveFileGenerationMirror(w http.ResponseWriter, r *http.Request, path, name, destination string, ref FileRef) error {
+func serveFileGenerationMirror(w http.ResponseWriter, r *http.Request, path, name, destination string, ref FileRef, ledger *transferLedger) error {
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return err
@@ -48,6 +48,14 @@ func serveFileGenerationMirror(w http.ResponseWriter, r *http.Request, path, nam
 		return err
 	}
 	defer f.Close()
+	if ledger != nil && r.Method != http.MethodHead {
+		out := &transferResponse{ResponseWriter: w}
+		serveAcceptedCheckpointBlob(out, r, f, ref)
+		if out.status == http.StatusOK || out.status == http.StatusPartialContent {
+			ledger.record(transferRecord{Kind: "checkpoint", Via: "nas", Dir: "in", Bytes: out.n})
+		}
+		return nil
+	}
 	serveAcceptedCheckpointBlob(w, r, f, ref)
 	return nil
 }

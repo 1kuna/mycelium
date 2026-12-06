@@ -71,6 +71,7 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 			return nil, err
 		}
 		actual, err := IdentifyOpenFile(ctx, f)
+		q.transferLedger.record(transferRecord{Kind: "checkpoint", Via: "nas", Dir: "in", Bytes: actual.SizeBytes})
 		if actual != ref || err != nil {
 			return nil, errors.Join(jobfiles.ErrIntegrity, err, f.Close())
 		}
@@ -245,7 +246,7 @@ func (w Worker) copyDirectCheckpoint(ctx context.Context, j Job, p checkpointPub
 		Open: func(_ context.Context, ref jobfiles.Ref) (*os.File, error) {
 			return openGenerationFile(local, jobfiles.SentName(names[ref]), ref)
 		},
-		SyncDir: syncDeliveryDirectory,
+		SyncDir: syncDeliveryDirectory, ObserveWrite: w.Client.transferLedger.nasMirror("checkpoint", plan.DestinationID),
 	}
 	return mirror.Publish(ctx, nas)
 }

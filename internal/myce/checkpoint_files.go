@@ -246,7 +246,7 @@ func (w Worker) restoreFileGeneration(ctx context.Context, j Job, stage string) 
 	defer release()
 	return jobfiles.RestoreGeneration(ctx, stage, jobFileGeneration(save), func(ctx context.Context, ref jobfiles.Ref, path string) error {
 		return w.Client.retryCheckpointTransfer(ctx, RetryStatusRead, func(c Client) error {
-			return c.downloadFile(ctx, ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
+			return c.downloadFile(withTrafficKind(ctx, "checkpoint"), ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
 		})
 	})
 }
@@ -289,7 +289,7 @@ func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request
 		respond(w, nil, ErrStale)
 		return
 	}
-	serveAcceptedCheckpoint(w, r, store, rootPath, mirrorPath, destination, ref)
+	serveAcceptedCheckpoint(w, r, store, rootPath, mirrorPath, destination, ref, a.Queue.transferLedger)
 }
 
 // No worker-side force deadline: the detached custodian sets its own, and an
