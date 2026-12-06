@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"mycelium/internal/placement"
 )
 
 // Prefer eligible targets, then the fewest failed checks, then the smallest
@@ -248,7 +250,7 @@ func (q *Queue) nativeQualificationRefusal(candidate *Job, m *Machine) string {
 
 const submitToQualify = "submit the job without require_target to request native qualification"
 
-func (q *Queue) resolveQualification(j *Job, m *Machine) (state, reason string) {
+func (q *Queue) resolveQualification(j *Job, m *Machine, waits map[string]placement.Reason) (state, reason string) {
 	state, reason = "unavailable", "no compatible variant for "+targetLabel(portabilityTarget(jobTargetOn(j, m)))
 	if len(m.groupMembers) != 0 {
 		return "unavailable", "card groups require a qualified variant on every card; see the individual device targets"
@@ -263,7 +265,7 @@ func (q *Queue) resolveQualification(j *Job, m *Machine) (state, reason string) 
 			}
 			continue
 		}
-		h, blocked, active := q.nativeCheckProgress(candidate, m, true)
+		h, blocked, active := q.nativeCheckProgress(candidate, m, waits)
 		switch {
 		case active:
 			return "qualifying", h.Reason

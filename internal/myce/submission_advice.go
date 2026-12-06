@@ -34,7 +34,7 @@ func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet:                    q.networkQuiet, root: q.root,
 		hostMemorySamples: q.readSamples, hostMemoryLedgers: q.hostMemoryLedgers,
-		memoryEvidence: q.memoryEvidence, detachedRead: true, planOwner: q}
+		memoryEvidence: q.memoryEvidence, detachedRead: true}
 	v.s.PriorityPolicy = q.s.PriorityPolicy
 	v.sharedFilesBlocked = !q.sharedFilesReady()
 	snapshot := &resolveSnapshot{generation: q.readGeneration, view: v,

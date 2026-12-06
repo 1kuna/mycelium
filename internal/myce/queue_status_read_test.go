@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,13 +14,7 @@ import (
 )
 
 func retainedStatusQueue(t testing.TB) *Queue {
-	t.Helper()
-	clock := &fakeClock{now: time.Date(2026, 10, 22, 0, 0, 0, 0, time.UTC)}
-	q, err := Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), clock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { q.Close() })
+	q, clock := fixture(t)
 	// Approximately 37 MB JSON, matching retained jobs, keyed answers and registry
 	// at the incident. Public status has no reason to copy frozen extension files.
 	e := Extension{Name: "retained", Files: map[string][]byte{"fixture": make([]byte, 45<<10)}}
@@ -57,10 +50,7 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 			t.Fatal("private retained payload in status")
 		}
 	}
-	// Exercise the stock Go client's transparent gzip support: the realistic
-	// history must remain readable without transferring its repetitive JSON.
-	// Request the page needed for compression: the full read above teaches real
-	// row cost and can legitimately replace the fixture's synthetic timing.
+	// Check transparent gzip on the page whose row cost the full read taught.
 	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
 	defer server.Close()
 	req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/status?jobs=recent&limit=%d", server.URL, defaultStatusJobs), nil)
@@ -133,11 +123,22 @@ func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
 	if want := []string{"host_cooldown", "starting", "starting", "starting", "silent"}; !slices.Equal(codes, want) {
 		t.Fatalf("plan did not follow its generation and time: %v, want %v", codes, want)
 	}
-	if c.Advance(planMaxAge); q.freshPlan() != nil {
-		t.Fatal("an expired plan stayed readable without a solve")
+	const section = "?sections=jobs,machines"
+	silent := readStatusOptions(t, q, section)
+	readStatusOptions(t, q, "")
+	index := q.publishedReads.Load()
+	_, settle := q.trackWorkerCheckin(m.ID, m.Session, time.Second, true)
+	c.Advance(time.Second)
+	for _, query := range []string{section, ""} {
+		fresh := readStatusOptions(t, q, query)
+		if !silent.Machines[0].Suspect || fresh.Machines[0].Suspect || !strings.HasPrefix(fresh.Jobs[0].Reason, "starting soon") || q.publishedReads.Load() != index {
+			t.Fatalf("pending contact did not refresh inventory and reason together: %s, suspect=%t, reason=%q", query, fresh.Machines[0].Suspect, fresh.Jobs[0].Reason)
+		}
 	}
+	settle(false)
+	c.Advance(planMaxAge)
 	blocked := &planSolve{done: make(chan struct{})}
-	q.plans.plans[q.planGeneration(q.publishedReads.Load())] = blocked
+	q.plans.plans[q.planKey(q.publishedReads.Load(), q.contactRevision.Load())] = blocked
 	get := func(path string, d time.Duration) (*httptest.ResponseRecorder, time.Duration) {
 		ctx, cancel := context.WithTimeout(t.Context(), d)
 		defer cancel()

@@ -271,9 +271,9 @@ func (q *Queue) statusSource(ctx context.Context, id string, summary, machines b
 	var v *Queue
 	var err error
 	if summary {
-		v, err = index.capture.statusQueue(ctx, readAt, q, machines)
+		v, err = index.capture.statusQueue(ctx, readAt, machines)
 	} else {
-		v, err = index.capture.readQueue(ctx, id, readAt, q)
+		v, err = index.capture.readQueue(ctx, id, readAt)
 	}
 	if err != nil {
 		return nil, inputs, err
@@ -304,7 +304,7 @@ func (q *Queue) liveSource(ctx context.Context, id string, scope liveCopy) (*Que
 	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention, simulation: q.simulation,
 		lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries, networkQuiet: q.networkQuiet, root: q.root,
 		files: q.files, memoryEvidence: q.memoryEvidence, hostMemoryLedgers: q.hostMemoryLedgers, detachedRead: true, statusResume: map[string]bool{},
-		statusOwned: true, planOwner: q}
+		statusOwned: true}
 	q.freezeContactView(v)
 	v.hostMemorySamples = make(map[string]map[attemptKey]hostMemorySample, len(q.hostMemorySamples))
 	for machine, samples := range q.hostMemorySamples {
@@ -420,6 +420,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 		owned.limit = min(cmp.Or(owned.limit, limit), limit)
 		o = &owned
 	}
+	ctx = q.pinStatusContact(ctx)
 	v, inputs, err := q.statusSource(ctx, "", summary, shape == shapeMachines)
 	if err != nil {
 		return Snapshot{}, planRead{}, err
@@ -848,7 +849,7 @@ func (q *Queue) statusFreshness(captured time.Time, read planRead, cached bool) 
 type statusCache struct {
 	refresh           chan struct{} // One refresh at a time; see takeRefresh.
 	mu                sync.Mutex
-	generation        uint64
+	key               planKey
 	expires, captured time.Time
 	read              planRead
 	snapshot, compact string
@@ -861,14 +862,14 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	}
 	defer finish()
 	c := &q.statusCache
-	generation := q.planGeneration(q.readIndex(ctx))
+	index := q.readIndex(ctx)
 	hit := func() (string, bool, error) {
 		c.mu.Lock()
 		data, captured, read := c.snapshot, c.captured, c.read
 		if compact {
 			data = c.compact
 		}
-		ok := data != "" && generation != 0 && c.generation == generation && q.clock.Now().Before(c.expires)
+		ok := data != "" && c.key.generation != 0 && c.key == q.planKey(index, q.contactRevision.Load()) && q.clock.Now().Before(c.expires)
 		c.mu.Unlock()
 		if !ok {
 			return "", false, nil
@@ -890,6 +891,7 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 			return data, err
 		}
 	}
+	ctx = q.pinStatusContact(ctx)
 	s, read, err := q.statusRead(&statusOptions{jobs: "active"}, ctx)
 	if err != nil {
 		return "", err
@@ -905,13 +907,13 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	if err != nil {
 		return "", err
 	}
-	if owner && generation != 0 && !read.refreshing {
+	if contacts, _ := ctx.Value(planContactKey{}).(*Queue); owner && contacts != nil && !read.refreshing {
 		expires := q.clock.Now().Add(planMaxAge)
 		if read.plan != nil {
 			expires = read.plan.validUntil
 		}
 		c.mu.Lock()
-		c.generation, c.expires, c.captured, c.read, c.snapshot, c.compact = generation, expires, captured, read, string(snapshot), string(view)
+		c.key, c.expires, c.captured, c.read, c.snapshot, c.compact = q.planKey(index, contacts.contactRevision.Load()), expires, captured, read, string(snapshot), string(view)
 		c.mu.Unlock()
 	}
 	if compact {
@@ -989,6 +991,7 @@ func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *
 	if id, err = q.resolveReadJobID(ctx, id); err != nil {
 		return nil, nil, err
 	}
+	ctx = q.pinStatusContact(ctx)
 	v, _, err := q.statusSource(ctx, id, false, false)
 	if err != nil {
 		return nil, nil, err
@@ -1027,6 +1030,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, o sta
 		return
 	}
 	defer finish()
+	ctx = q.pinStatusContact(ctx)
 	v, _, err := q.statusSource(ctx, "", false, false)
 	if err == nil {
 		var sel statusSelection

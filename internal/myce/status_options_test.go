@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"encoding/json"
-	"net/http/httptest"
 	"testing"
 )
 
@@ -20,15 +19,8 @@ func readStatusOptions(t *testing.T, q *Queue, query string) Snapshot {
 	if query == "" {
 		query = "?view=snapshot" // the summary snapshot; the default is CompactStatus
 	}
-	r := httptest.NewRequest("GET", "/api/status"+query, nil)
-	r.Header.Set("Authorization", "Bearer test")
-	w := httptest.NewRecorder()
-	API{Queue: q, Token: "test"}.Handler().ServeHTTP(w, r)
-	if w.Code != 200 {
-		t.Fatalf("%s: %d %s", query, w.Code, w.Body.String())
-	}
 	var s Snapshot
-	if err := json.Unmarshal(w.Body.Bytes(), &s); err != nil {
+	if err := json.Unmarshal([]byte(statusViewResponse(t, q, "/api/status"+query)), &s); err != nil {
 		t.Fatal(err)
 	}
 	return s

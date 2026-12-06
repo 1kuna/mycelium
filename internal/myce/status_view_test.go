@@ -10,11 +10,7 @@ import (
 func statusViewResponse(t *testing.T, q *Queue, path string) string {
 	t.Helper()
 	r := httptest.NewRequest("GET", path, nil)
-	if strings.HasPrefix(path, "/api/jobs/") {
-		r.Header.Set("Authorization", "Bearer status-test")
-	} else {
-		r.SetBasicAuth("myce", "status-test")
-	}
+	r.Header.Set("Authorization", "Bearer status-test")
 	w := httptest.NewRecorder()
 	API{Queue: q, Token: "status-test"}.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {

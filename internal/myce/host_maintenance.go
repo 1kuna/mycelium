@@ -295,7 +295,8 @@ func (q *Queue) currentHostStatus(ctx context.Context, host string) (HostMainten
 	if q.stopping.Load() || index == nil {
 		return HostMaintenanceStatus{}, queueStopping()
 	}
-	source, err := index.capture.statusQueue(ctx, q.clock.Now(), q, false)
+	ctx = q.pinStatusContact(pinRead(ctx, index))
+	source, err := index.capture.statusQueue(ctx, q.clock.Now(), false)
 	if err != nil {
 		return HostMaintenanceStatus{}, err
 	}

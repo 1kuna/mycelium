@@ -240,6 +240,7 @@ func (q *Queue) captureContactInputs(clock Clock) *Queue {
 	}
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()
+	v.contactRevision.Store(q.contactRevision.Load())
 	for id, m := range q.s.Machines {
 		v.s.Machines[id] = &Machine{ID: m.ID, Session: m.Session, LastSeen: m.LastSeen, Gone: m.Gone}
 		if c := q.contacts[id]; c != nil {

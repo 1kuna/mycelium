@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -224,14 +225,44 @@ func TestResolveKeepsPinReason(t *testing.T) {
 		t.Fatalf("resolve used a worker that joined after capture: %+v, %v", r, err)
 	}
 	r, err := q.Resolve(req)
-	var eligible []string
-	for _, target := range r.Targets {
-		if target.Eligible {
-			eligible = append(eligible, target.Machine)
-		}
-	}
-	if err != nil || strings.Join(eligible, ",") != "b" || r.Hold != nil {
+	if err != nil || r.Hold != nil || len(r.Targets) != 2 || slices.ContainsFunc(r.Targets, func(row ResolveTarget) bool {
+		return row.Eligible != (row.Machine == "b")
+	}) {
 		t.Fatalf("resolve did not start on the newly captured pin: %+v, %v", r, err)
+	}
+
+	q, _ = fixture(t)
+	e := fakeExtension(t)
+	if err := q.AddExtension(e); err != nil {
+		t.Fatal(err)
+	}
+	m := placementMachine("b", "separate", 32, 16, e)
+	m.ExtensionFingerprint, m.ExtensionReports = "fixture", nil
+	check(t, q, m, nil)
+	work := Spec{Name: "adapter", Project: "test", Kind: "sample", AllowedMachines: []string{m.ID}}
+	report := newExtensionReport(e, &m, "kind:sample")
+	if err := q.update(func() error {
+		// The queued check has matching identity but no compatible frozen variant.
+		j := &Job{ID: "fixture-check", State: "queued", Queued: q.clock.Now(), Spec: work}
+		j.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: report.Work, Automatic: &report}
+		q.putJob(j.ID, j)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q.readPlan(t.Context())
+	q.observeRead = func(string) {
+		q.observeRead = nil
+		if err := q.Cancel("fixture-check"); err != nil {
+			t.Fatal(err)
+		}
+		q.readPlan(t.Context())
+	}
+	r, err = q.Resolve(ResolveRequest{Spec: work})
+	if err != nil || !slices.ContainsFunc(r.Targets, func(row ResolveTarget) bool {
+		return row.Machine == m.ID && row.Qualification == "qualifying" && strings.HasSuffix(row.Reason, ": no compatible workload variant runs here")
+	}) {
+		t.Fatalf("resolve lost its captured native check reason: %+v, %v", r.Targets, err)
 	}
 }
 

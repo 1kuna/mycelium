@@ -4,8 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
-	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -15,13 +14,7 @@ import (
 // Synthetic retained queue: eight current jobs, sixteen workers and independent
 // per-execution storage, work and alert evidence. No fleet data.
 func retainedStatusFixture(tb testing.TB, retained int) *Queue {
-	tb.Helper()
-	c := &fakeClock{now: time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)}
-	q, err := Open(filepath.Join(tb.TempDir(), "queue.db"), tb.TempDir(), c)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	tb.Cleanup(func() { q.Close() })
+	q, c := fixture(tb)
 	q.s.WorkObservations = map[string]WorkObservation{}
 	q.s.StorageObservations = map[string]StorageObservation{}
 	for i := 0; i < 16; i++ {
@@ -36,13 +29,11 @@ func retainedStatusFixture(tb testing.TB, retained int) *Queue {
 		q.s.Health.Events = append(q.s.Health.Events, HealthAlert{DeliveryID: id, Kind: "production_attempt_lost", JobID: id, At: c.Now(), Delivered: true})
 	}
 	for i := 0; i < 8; i++ {
-		id := fmt.Sprintf("current-%02d", i)
-		q.s.Jobs[id] = &Job{ID: id, State: "running", Machine: fmt.Sprintf("worker-%02d", i), Queued: c.Now(), StartedAt: statusTestTime(c.Now()), Spec: Spec{Project: "example", Name: id}, Attempt: 1}
+		id, now := fmt.Sprintf("current-%02d", i), c.Now()
+		q.s.Jobs[id] = &Job{ID: id, State: "running", Machine: fmt.Sprintf("worker-%02d", i), Queued: now, StartedAt: &now, Spec: Spec{Project: "example", Name: id}, Attempt: 1}
 	}
 	return q
 }
-
-func statusTestTime(t time.Time) *time.Time { return &t }
 
 func TestStatusCompactRetainedEvidence(t *testing.T) {
 	small := retainedStatusFixture(t, 8)
@@ -50,19 +41,12 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	// Retained driver snapshots must stay out of the default fleet response.
 	large.s.Machines["worker-00"].Devices = []MachineDevice{{ID: "0", FaultEvidence: []*FaultEvidence{{Event: "retained-driver-event", Host: map[string]string{"meminfo": strings.Repeat("0", 8192)}}}}}
 	small.s.Machines["worker-00"].Devices = []MachineDevice{{ID: "0"}}
-	smallJSON, err := small.cachedStatus(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	largeJSON, err := large.cachedStatus(false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	smallJSON := statusViewResponse(t, small, "/api/status?view=snapshot")
+	largeJSON := statusViewResponse(t, large, "/api/status?view=snapshot")
 	if strings.Contains(largeJSON, "retained-driver-event") || len(large.s.Machines["worker-00"].Devices[0].FaultEvidence) != 1 {
 		t.Fatal("compact projection leaked or mutated fault evidence")
 	}
-	// Only the retained count's decimal width changes. No retained collection
-	// should enter the default capture, projection, or wire response.
+	// Only the retained count's decimal width should change the response size.
 	if len(largeJSON) > len(smallJSON)+16 {
 		t.Fatalf("retention amplified default: %d -> %d", len(smallJSON), len(largeJSON))
 	}
@@ -78,20 +62,19 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 			allocation := projectionAllocation(ctx)
 			mark := allocation.markProjection()
 			defer allocation.rewindProjection(mark)
-			q.statusCache.generation = 0
+			q.statusCache.key = planKey{}
 			if _, err := q.cachedStatus(false, ctx); err != nil {
 				t.Fatal(err)
 			}
 		})
 	}
 	smallAllocs, largeAllocs := refreshAllocs(small), refreshAllocs(large)
-	// Two times the small capture allows runtime noise while detecting a return
-	// to per-retained-row copies (a 1000-fold fixture cardinality difference).
+	// Allow runtime noise while detecting copies across 1000 times more rows.
 	if largeAllocs > 2*smallAllocs {
 		t.Fatalf("retention amplified construction allocations: %.0f -> %.0f", smallAllocs, largeAllocs)
 	}
 	var s Snapshot
-	if err = json.Unmarshal([]byte(largeJSON), &s); err != nil {
+	if err := json.Unmarshal([]byte(largeJSON), &s); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.Jobs) != 8 || len(s.Machines) != 16 || s.Summary.RetainedJobs != 8008 || len(s.WorkCurves) != 0 || len(s.StorageObservations) != 0 || len(s.HealthAlerts) != 0 || s.FileStore != nil {
@@ -104,17 +87,21 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	// waiting row reads decodes only current work and the planner's catalogs.
 	q, c := fixture(t)
 	j := submit(t, q, spec("production"))
-	c.Advance(time.Second)
 	before := q.readGeneration
-	data, err := q.cachedStatus(true)
 	var compact CompactStatus
-	if err != nil || json.Unmarshal([]byte(data), &compact) != nil || len(compact.Jobs) != 1 {
-		t.Fatalf("compact startup row: %s, %v", data, err)
+	for i, want := range []string{"150s left to start", "147s left to start"} {
+		data := statusViewResponse(t, q, "/api/status")
+		if err := json.Unmarshal([]byte(data), &compact); err != nil || len(compact.Jobs) != 1 || compact.Freshness == nil ||
+			compact.Freshness.Cached != (i == 1) || !strings.Contains(strings.Join(compact.Lines(true), "\n"), want) ||
+			!strings.Contains(statusViewResponse(t, q, "/"), want) {
+			t.Fatalf("compact startup countdown missing %q on read %d: %s, %v", want, i, data, err)
+		}
+		c.Advance(3 * time.Second)
 	}
 	row := compact.Jobs[0]
 	if row.StatusStartup == nil || !row.StartBy.Equal(*j.Spec.StartBy) || row.StartWindow != ProductionStartTimeout || row.StartCapacityBudget != ProductionStartTimeout ||
 		row.StartCapacityWaiting || strings.Contains(row.Reason, "left to start") {
-		t.Fatalf("compact startup evidence: %s", data)
+		t.Fatalf("compact startup evidence: %+v", row)
 	}
 	if before.state.Jobs != nil {
 		t.Fatal("default materialized retained jobs")
@@ -149,13 +136,8 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 		{Kind: "recipe", Count: 2, Since: since, Scopes: map[string]int{"worker": 1, "peer": 1}},
 		{Kind: "efficiency/wasted_attempts", Count: 1, Since: since, Scopes: map[string]int{"worker": 1}},
 	}
-	if len(current.Jobs) != 1 || strings.Contains(string(summary), "private") || strings.Contains(string(summary), "profile") || len(current.Summary.Alerts) != len(want) {
+	if len(current.Jobs) != 1 || strings.Contains(string(summary), "private") || strings.Contains(string(summary), "profile") || !reflect.DeepEqual(current.Summary.Alerts, want) {
 		t.Fatal("cleanup/alert projection", string(summary))
-	}
-	for i, g := range current.Summary.Alerts {
-		if g.Kind != want[i].Kind || g.Count != want[i].Count || !g.Since.Equal(want[i].Since) || !maps.Equal(g.Scopes, want[i].Scopes) {
-			t.Fatalf("alert group %d: %+v want %+v", i, g, want[i])
-		}
 	}
 	if slices.ContainsFunc(current.Machines, func(m *Machine) bool { return m.ID == "ghost" }) {
 		t.Fatal("default listed a replaced worker identity")

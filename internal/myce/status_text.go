@@ -256,8 +256,9 @@ func compactMountStatus(m *Machine) string {
 // status page shows these same lines.
 func (c CompactStatus) Lines(full bool) []string {
 	var jobs, hyphas []string
+	now := c.renderTime()
 	for _, j := range c.Jobs {
-		jobs = append(jobs, j.lines(full, c.Now)...)
+		jobs = append(jobs, j.lines(full, now)...)
 	}
 	for _, p := range c.Paused {
 		jobs = append(jobs, p.lines()...)
@@ -272,6 +273,13 @@ func (c CompactStatus) Lines(full bool) []string {
 		}
 	}
 	return slices.Concat([]string{c.header()}, c.noticeLines(), jobs, hyphas, c.footerLines())
+}
+
+func (c CompactStatus) renderTime() time.Time {
+	if c.Freshness != nil && !c.Freshness.ServedAt.IsZero() {
+		return c.Freshness.ServedAt
+	}
+	return c.Now
 }
 
 var compactGroups = []string{"running", "waiting", "paused", "other"}
@@ -459,8 +467,9 @@ type statusPageHypha struct {
 
 func (v statusPageView) page() statusPageData {
 	d := statusPageData{Header: v.header(), Detail: v.Detail, Notices: v.noticeLines(), Footer: v.footerLines(), Paused: v.Paused, Usage: v.Usage}
+	now := v.renderTime()
 	for _, j := range v.Jobs {
-		d.Jobs = append(d.Jobs, statusPageJob{j, j.lines(true, v.Now)})
+		d.Jobs = append(d.Jobs, statusPageJob{j, j.lines(true, now)})
 	}
 	for _, h := range v.Hyphas {
 		badge, _, _ := strings.Cut(h.Availability, ";") // The first clause; the summary has it whole.

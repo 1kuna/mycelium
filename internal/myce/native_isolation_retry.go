@@ -72,7 +72,7 @@ func (q *Queue) nativeIsolationAlternative(j *Job) bool {
 		}
 		alternate = fit.failures == 0 || fit.failures == 1 && fit.first == "shared input cache" && target.SharedInputCache == nil
 		if !alternate && fit.first == "extension" {
-			state, _ := q.resolveQualification(&probe, target)
+			state, _ := q.resolveQualification(&probe, target, nil)
 			alternate = state != "unavailable"
 		}
 		return !alternate

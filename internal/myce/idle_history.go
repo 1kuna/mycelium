@@ -185,7 +185,7 @@ func (h *idleHistory) build() {
 }
 
 func projectIdleCapture(c idleCapture, at time.Time) (map[idleSeries]idleObservation, error) {
-	source, err := c.index.capture.detachedQueue(context.Background(), at, nil, func(g *readGeneration) (state, *queueRecords, error) {
+	source, err := c.index.capture.detachedQueue(context.Background(), at, func(g *readGeneration) (state, *queueRecords, error) {
 		s, err := g.controlState()
 		if err != nil {
 			return state{}, nil, err

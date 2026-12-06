@@ -136,7 +136,6 @@ type Queue struct {
 
 	readGeneration       *readGeneration
 	readSeq              uint64 // q.mu; numbers committed read generations.
-	planOwner            *Queue // A detached view reads its queue's published plan.
 	publishedReads       atomic.Pointer[publishedReadIndex]
 	readWarm             readWarmer // Decodes new published records off q.mu.
 	readRoot             *readNode  // q.mu; immutable committed input generations.
@@ -236,6 +235,7 @@ type Queue struct {
 	shutdownContext context.Context
 	shutdownCancel  context.CancelFunc
 	contactMu       sync.Mutex
+	contactRevision atomic.Uint64 // Live contact changes outside committed generations.
 	contacts        map[string]*workerContact
 	workerPolls     map[string]map[string]*workerPoll              // contactMu; machine -> session; request lifecycle, not transactional.
 	healthPreparing map[string]map[*hostHealthPreparation]struct{} // contactMu; request lifecycle, not transactional.

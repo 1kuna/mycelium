@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"mycelium/internal/myce"
 	"mycelium/internal/scenario"
@@ -39,19 +40,8 @@ func item4ScenarioTrace(t *testing.T, open scenario.Open) scenario.Open {
 			}
 			if compare != "" {
 				want, err := os.ReadFile(filepath.Join(compare, path))
-				if err != nil {
-					t.Error(err)
-					continue
-				}
-				gotLines, wantLines := bytes.Split(trace.log.Bytes(), []byte("\n")), bytes.Split(want, []byte("\n"))
-				for i := range min(len(gotLines), len(wantLines)) {
-					if !bytes.Equal(gotLines[i], wantLines[i]) {
-						t.Errorf("%s record %d\nmain: %s\n got: %s", path, i+1, wantLines[i], gotLines[i])
-						break
-					}
-				}
-				if len(gotLines) != len(wantLines) {
-					t.Errorf("%s: main has %d records, candidate has %d", path, len(wantLines)-1, len(gotLines)-1)
+				if err != nil || !bytes.Equal(trace.log.Bytes(), want) {
+					t.Errorf("%s differs from main (capture both traces to inspect the records): %v", path, err)
 				}
 			}
 		}
@@ -198,15 +188,13 @@ func item4Fields(v any, keys ...string) map[string]any {
 func item4Job(v any) map[string]any {
 	job := item4Fields(v, "id", "state", "attempt", "machine", "session", "allocated_devices", "memory",
 		"reason", "diagnostic_code", "hold", "next", "expires", "preparation", "priority_preemption",
-		"started_at", "release_confirmed", "release_pending", "stop_at", "move_reason", "memory_envelope")
-	if m, ok := v.(map[string]any); ok {
-		if copies, ok := m["copies"]; ok {
-			var receipts []any
-			for _, copy := range item4Array(copies) {
-				receipts = append(receipts, item4Fields(copy, "attempt", "machine", "session", "release_confirmed", "release_pending", "reason"))
-			}
-			job["copies"] = receipts
+		"started_at", "release_confirmed", "release_pending", "stop_at", "move_reason", "memory_envelope", "copies")
+	if copies, ok := job["copies"]; ok {
+		var receipts []any
+		for _, copy := range item4Array(copies) {
+			receipts = append(receipts, item4Fields(copy, "attempt", "machine", "session", "release_confirmed", "release_pending", "reason"))
 		}
+		job["copies"] = receipts
 	}
 	return job
 }
@@ -273,10 +261,19 @@ func TestItem4StatusReasons(t *testing.T) {
 			if err := errors.Join(tick(), item4Read(b.Handler, "/api/status", nil, &view)); err != nil || len(view.Jobs) == 0 {
 				return err
 			}
-			jobs := myce.CompactStatus{Jobs: view.Jobs, Now: view.Now}
-			startup = startup || slices.ContainsFunc(jobs.Lines(true), func(line string) bool {
-				return strings.Contains(line, " c [one/production]") && strings.Contains(line, "149s left to start")
-			})
+			countdown := func(want string) bool {
+				view.Hyphas = nil
+				return slices.ContainsFunc(view.Lines(true), func(line string) bool {
+					return strings.Contains(line, " c [one/production]") && strings.Contains(line, want)
+				})
+			}
+			if !startup && countdown("149s left to start") {
+				clock.Advance(3 * time.Second)
+				if err := item4Read(b.Handler, "/api/status", nil, &view); err != nil {
+					return err
+				}
+				startup = countdown("146s left to start")
+			}
 			rows := map[string]myce.CompactJob{}
 			for _, j := range view.Jobs {
 				rows[j.ID] = j
@@ -285,9 +282,10 @@ func TestItem4StatusReasons(t *testing.T) {
 				return err
 			}
 			for _, j := range reply.Jobs {
-				if row := rows[j.ID]; j.State != "queued" {
+				if j.State != "queued" {
 					continue
-				} else if j.Reason != row.Reason+"; next: "+row.Next {
+				}
+				if row := rows[j.ID]; j.Reason != row.Reason+"; next: "+row.Next {
 					return fmt.Errorf("status %q next %q, wait %q", row.Reason, row.Next, j.Reason)
 				}
 				waited++
