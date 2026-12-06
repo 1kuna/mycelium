@@ -14,10 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 func uploadTestServer(t *testing.T) (*Queue, *httptest.Server) {
@@ -223,6 +225,85 @@ func TestBundleWriteNeedsStoreRoom(t *testing.T) {
 	}
 	if reserved.FilesRef != nil {
 		t.Fatal("a refused bundle got a reference")
+	}
+}
+
+func TestFileStoreRefusalRequestsDiskReclaim(t *testing.T) {
+	const gib = 1 << 30
+	const total = 1 << 40
+	floor := jobfiles.DiskFloor(total)
+	for _, tc := range []struct {
+		name, class string
+		need        int64
+		target      uint64 // Free bytes above the disk floor, including open uploads.
+		refused     bool
+	}{
+		{name: "reserve blocks ordinary write", class: "experiment", need: gib, target: 18 * gib, refused: true},
+		{name: "production can use reserve", class: "production", need: gib},
+		{name: "disk blocks production write", class: "production", need: 9 * gib, target: 10 * gib, refused: true},
+		{name: "quota blocks ordinary write", class: "experiment", need: 16 * gib, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, _ := fixture(t)
+			q.fileStoreProductionReserve = 16 * gib
+			if err := q.ConfigureFileStore(t.TempDir(), 32*gib, true); err != nil {
+				t.Fatal(err)
+			}
+			var free atomic.Uint64
+			free.Store(floor + 9*gib)
+			q.files.diskProbe = func(string) (DiskReading, error) {
+				return DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: free.Load()}, nil
+			}
+			m := machine("worker", "fake", q.diskHost)
+			check(t, q, m, nil)
+			server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
+			defer server.Close()
+			hash, headers := declaredUploadHeaders([]byte("pending"), "")
+			headers["Upload-Length"] = strconv.Itoa(gib)
+			if resp := uploadRequest(t, server, http.MethodPost, filestore.UploadPath, nil, headers); resp.StatusCode != http.StatusCreated {
+				t.Fatalf("declare open upload %s: %s", hash, resp.Status)
+			}
+			client := Client{URL: server.URL, Token: "test"}
+			ctx := WithFileStoreSubmission(t.Context(), Spec{Project: "fixture", Class: tc.class})
+			ref := filestore.RefOf([]byte("new output"))
+			ref.SizeBytes = tc.need
+			files := FileManifest{"output": ref}
+			err := client.PreflightFileStore(ctx, files)
+			if (err != nil) != tc.refused || (tc.refused && !fileStoreLimitRefusal(err)) {
+				t.Fatalf("preflight = %v, want capacity refusal: %t", err, tc.refused)
+			}
+			demand := func() []workerDiskDemand {
+				t.Helper()
+				var out []workerDiskDemand
+				path := "/api/workers/disk-demand?compiler_volume=" + diskVolumeID(q.diskHost, "fixture")
+				if err := client.Call(t.Context(), "POST", path, workerDiskDemandRequest{Machine: m.ID, Session: m.Session}, &out); err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			if tc.target == 0 {
+				if got := demand(); len(got) != 0 {
+					t.Fatalf("worker got disk demand for a write that disk cleanup cannot help: %+v", got)
+				}
+				return
+			}
+			want := workerFileStorePressure{TargetFreeBytes: floor + tc.target, ShortfallBytes: tc.target - 9*gib, BlockedWrite: true}
+			got := demand()
+			if len(got) != 1 || got[0].FileStore == nil || *got[0].FileStore != want {
+				var pressure *workerFileStorePressure
+				if len(got) == 1 {
+					pressure = got[0].FileStore
+				}
+				t.Fatalf("worker pressure = %+v, want %+v", pressure, want)
+			}
+			free.Store(want.TargetFreeBytes)
+			if got := demand(); len(got) != 0 {
+				t.Fatalf("worker still got pressure at the target: %+v", got)
+			}
+			if err := client.PreflightFileStore(ctx, files); err != nil {
+				t.Fatalf("preflight still refused at the target: %v", err)
+			}
+		})
 	}
 }
 
