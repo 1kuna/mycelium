@@ -22,6 +22,17 @@ import (
 // cgroup/authorization gate. Restrictions apply to this OS thread and all of
 // the payload's descendants; never call it in the worker process itself.
 func NativeExec(args []string) error {
+	if len(args) >= 2 && args[0] == "offline" {
+		runtime.LockOSThread()
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			return fmt.Errorf("offline no_new_privs: %w", err)
+		}
+		// Deny socket creation, while retaining local stream socketpairs.
+		if err := nativeApplySeccomp(true, false); err != nil {
+			return fmt.Errorf("offline seccomp: %w", err)
+		}
+		return unix.Exec(args[1], args[1:], os.Environ())
+	}
 	if len(args) > 0 && args[0] == "namespace-monitor" {
 		return nativeNamespaceMonitor(args[1:])
 	}
