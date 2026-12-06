@@ -54,13 +54,13 @@ func stageModelForReclaim(t *testing.T, w Worker, input SharedInput) func() {
 	return release
 }
 
-func tightenModelCache(t *testing.T, w Worker, incoming SharedInput) {
+func setModelCacheHeadroom(t *testing.T, w Worker, headroom int64) {
 	t.Helper()
 	used, err := w.modelSnapshots.cache.DiskUsage()
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.modelSnapshots.cache.Limit = used + incoming.bytes()/2
+	w.modelSnapshots.cache.Limit = used + headroom
 }
 
 func TestModelCacheAdmissionWithRoom(t *testing.T) {
@@ -195,14 +195,15 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 				}
 			}
 			if tc.quotaShortfall {
-				w.modelSnapshots.cache.Limit = 207_000_000_000 / scale
-				_, available, free, err := w.modelSnapshots.sharedSpace(t.Context())
 				const reportedAvailable = 10_500_000_000 / scale
-				if err != nil || available <= 0 || available > reportedAvailable+8<<10 || free < incoming.bytes() {
+				// The cache accounts for allocated blocks, which vary by filesystem.
+				setModelCacheHeadroom(t, w, reportedAvailable)
+				_, available, free, err := w.modelSnapshots.sharedSpace(t.Context())
+				if err != nil || available != reportedAvailable || free < incoming.bytes() {
 					t.Fatalf("expected quota pressure with physical room, available=%d free=%d: %v", available, free, err)
 				}
 			} else {
-				tightenModelCache(t, w, incoming)
+				setModelCacheHeadroom(t, w, incoming.bytes()/2)
 			}
 			_, release, err := w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
 			if release != nil {
