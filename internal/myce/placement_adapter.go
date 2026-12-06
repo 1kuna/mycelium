@@ -419,6 +419,10 @@ func (q *Queue) placementSample(dst *placement.Pool, m *Machine, p *MemoryShadow
 	dst.OwnersGrowth = max(0, p.OwnersForecastGB-p.OwnersGB)
 	if p.FreeGB != nil {
 		dst.Free, dst.Forecast = *p.FreeGB, p.ForecastFreeGB
+		if dst.Forecast != nil && dst.OwnersGrowth > 0 && q.unpairedCUDAOwners(m, p) {
+			forecast := *dst.Forecast + dst.OwnersGrowth
+			dst.Forecast, dst.OwnersGrowth = &forecast, 0
+		}
 	} else {
 		dst.Free -= p.KeepGB
 	}
@@ -435,6 +439,23 @@ func (q *Queue) placementSample(dst *placement.Pool, m *Machine, p *MemoryShadow
 		}
 		dst.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = u
 	}
+}
+
+// Unified CUDA device counters update independently of physical RAM. The
+// residual between them can include an attempt's own allocations, so it
+// cannot establish an external owner's growth rate.
+func (q *Queue) unpairedCUDAOwners(m *Machine, p *MemoryShadowPool) bool {
+	if p.Name != "ram" || !hostHasUnifiedCUDA(m) {
+		return false
+	}
+	for _, a := range p.Attempts {
+		j := q.s.Jobs[a.ID]
+		if j != nil && j.Attempt == a.Attempt && j.Machine == m.ID && j.Session == m.Session &&
+			!j.Spec.Needs.cpuOnly() && unifiedCUDA(allocationMachine(m, j.AllocatedDevices)) {
+			return true
+		}
+	}
+	return false
 }
 
 // queueWait is the wait of a job a queue-core blocker keeps out of placement.
@@ -1002,6 +1023,12 @@ func (q *Queue) placementBar(j *Job, m *Machine) (placement.Reason, bool) {
 			return bar(placement.StartingSoon, "attempt_release", "waiting for the previous attempt here to release")
 		}
 	}
+	// A staging refusal has no known time when storage will fit. The
+	// cooldown controls retries, so this route cannot reserve capacity.
+	if until := storageRetryUntil(j, m); until.After(q.clock.Now()) {
+		return placement.Reason{Kind: placement.WaitingForRoom, Code: hostAvoidanceHold, Machine: m.ID, Until: until,
+			Detail: "worker storage refused input staging; waiting to retry"}, true
+	}
 	if j.CommandDiscovery != nil && !q.inventoryFresh(m) {
 		return bar(placement.StartingSoon, "host_unavailable", "waiting for a fresh worker inventory")
 	}
@@ -1229,7 +1256,10 @@ func (q *Queue) applyMemoryStop(j *Job, m *Machine, s placement.Stop, now time.T
 		}
 		if p := memoryPoolReading(m, "ram"); p != nil {
 			stop.MemorySample.OwnersGB = p.OwnersGB
-			stop.MemorySample.OwnersPeakGB = max(p.OwnersGB, p.OwnersForecastGB)
+			stop.MemorySample.OwnersPeakGB = p.OwnersGB
+			if !q.unpairedCUDAOwners(m, p) {
+				stop.MemorySample.OwnersPeakGB = max(p.OwnersGB, p.OwnersForecastGB)
+			}
 		}
 		stop.MemoryPool = r
 	}

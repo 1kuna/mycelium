@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func modelReclaimFixture(t *testing.T) (Worker, *Queue, func(string, int) SharedInput) {
@@ -84,6 +85,59 @@ func TestModelCacheAdmissionWithRoom(t *testing.T) {
 			t.Fatalf("admission with room must stage the incoming entry and keep the resident: %v", err)
 		}
 	}
+}
+
+func TestModelCacheAdmissionWithRoomBackfillsAfterRefusal(t *testing.T) {
+	w, q, input := modelReclaimFixture(t)
+	resident, incoming := input("resident", 64<<10), input("incoming", 64<<10)
+	release := stageModelForReclaim(t, w, resident)
+	defer release()
+	setModelCacheHeadroom(t, w, 8<<10)
+	s := spec("deadline")
+	s.Needs.Platform = Platform{Required: []string{"cuda"}}
+	s.ModelSnapshots = map[string]ModelSnapshot{"weights": *incoming.model}
+	head := submit(t, q, s)
+	m := unifiedCUDAAdmissionMachine()
+	m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
+	m.ModelSnapshotBytes = map[string]uint64{snapshotIdentity(*incoming.model): uint64(incoming.bytes())}
+	m.DiskVolumes = []DiskVolume{{ID: "fixture", Roots: []string{"data", "file-cache"}, TotalBytes: 1 << 40, FreeBytes: 256 << 30, SampledAt: w.Clock.Now()}}
+	offer := check(t, q, m, nil).Job
+	if offer == nil || offer.ID != head.ID {
+		t.Fatalf("expected first offer for the model job, got %+v", offer)
+	}
+	_, _, err := w.acquireResolvedSnapshot(t.Context(), *offer, incoming, "")
+	var fault *runtimeError
+	if !errors.As(err, &fault) || fault.diagnostic.Staging == nil || fault.diagnostic.Staging.Capacity != "model_snapshot_cache" {
+		t.Fatalf("expected model cache refusal, got %v", err)
+	}
+	r := result(offer, false)
+	r.Interrupted, r.ExecutionCause = true, &fault.diagnostic
+	r.StagingTimings = &StagingTimings{ElapsedSeconds: 60}
+	if err := q.Complete(r); err != nil {
+		t.Fatal(err)
+	}
+	clock := w.Clock.(*fakeClock)
+	if hold := q.hostCooldown(job(t, q, head.ID), &m); hold == nil {
+		t.Fatal("the refusing host is not cooling down")
+	}
+	clock.Advance(time.Second)
+	lower := spec("experiment")
+	lower.Needs.Platform = s.Needs.Platform
+	backfill := submit(t, q, lower)
+	got := check(t, q, m, nil).Job
+	if got == nil || got.ID != backfill.ID {
+		t.Fatalf("cache-blocked job kept the device idle, backfill hold: %+v", job(t, q, backfill.ID).Hold)
+	}
+	finish(t, q, got, true)
+	release()
+	setModelCacheHeadroom(t, w, 128<<10)
+	clock.Advance(time.Minute)
+	m.DiskVolumes[0].SampledAt = clock.Now()
+	got = check(t, q, m, nil).Job
+	if got == nil || got.ID != head.ID || got.Attempt != 2 {
+		t.Fatalf("expected the model job to retry after its cooldown, got %+v", got)
+	}
+	stageModelForReclaim(t, w, incoming)()
 }
 
 func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
