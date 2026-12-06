@@ -618,6 +618,7 @@ func (q *Queue) startedEnvironmentRoute(m *Machine, l HostLaunch) environmentOff
 // Partial builds and evictions are retired, then purged once use/build locks allow it.
 type EnvironmentCache struct {
 	buildBase   map[string]string // Explicit environment for local, credential-free preparation.
+	ledger      *transferLedger
 	budget      *workerDiskBudget
 	references  func(context.Context, string) (bool, error)
 	Tools       *EnvironmentToolSource
@@ -1097,9 +1098,18 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 		return e
 	}
 	defer unlockEnvironment(build)
+	t := traffic(ctx, "environment")
+	t.cache = r.Key
 	if c.ready(r.Key) {
+		var assets int64
+		for _, ref := range r.Assets {
+			assets += ref.SizeBytes
+		}
+		c.ledger.cacheReady(t, "queue_store", assets, true)
 		return nil
 	}
+	t = c.ledger.cacheMiss(t, r.Key)
+	ctx = context.WithValue(ctx, trafficKey{}, t)
 	shared, _ := ctx.Value(sharedEnvironmentKey{}).(sharedEnvironment)
 	var initialBytes uint64
 	if shared.worker != nil {
@@ -1371,7 +1381,11 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 	}
 	stopMonitor()
 	e = errors.Join(e, budgetErr)
-	if err := c.recordDownloadNeed(ctx, downloadsBefore); err != nil {
+	downloadBytes, err := c.recordDownloadNeed(ctx, downloadsBefore)
+	if downloadBytes > 0 && r.LockFile != "" {
+		c.ledger.record(transferRecord{Kind: "environment", Via: "upstream", Dir: "in", Event: "package_cache_growth", Bytes: downloadBytes})
+	}
+	if err != nil {
 		fmt.Fprintln(output, "download need not recorded:", err)
 	}
 	unlockEnvironment(downloads)
@@ -1438,7 +1452,11 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 		return e
 	}
 	defer dir.Close()
-	return dir.Sync()
+	if err := dir.Sync(); err != nil {
+		return err
+	}
+	c.ledger.cacheReady(t, "queue_store", 0, false)
+	return nil
 }
 func (c *EnvironmentCache) cleanupBuild(path string) error {
 	if err := CheckStateRoots(c.Root); err != nil {

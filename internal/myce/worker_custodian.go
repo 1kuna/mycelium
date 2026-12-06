@@ -643,7 +643,7 @@ func (w *Worker) initAttemptRuntime(stop context.Context, s *workerStore) error 
 	if w.EnvironmentRoot == "" {
 		w.EnvironmentRoot = filepath.Join(s.dir, "environment-cache")
 	}
-	w.environmentCache = &EnvironmentCache{Root: w.EnvironmentRoot, Limit: w.EnvironmentLimit, Clock: w.Clock, Fetch: w.fileCache.copyTo, Run: w.environmentRun, sizeLimit: w.environmentSizeLimit, growToNeed: w.devEnvironmentSizing}
+	w.environmentCache = &EnvironmentCache{Root: w.EnvironmentRoot, Limit: w.EnvironmentLimit, Clock: w.Clock, Fetch: w.fileCache.copyTo, ledger: w.Client.transferLedger, Run: w.environmentRun, sizeLimit: w.environmentSizeLimit, growToNeed: w.devEnvironmentSizing}
 	w.environmentCache.budget = w.diskBudget
 	w.environmentCache.references = w.environmentReferenced
 	if err := w.environmentCache.initStorage(); err != nil {
@@ -730,6 +730,7 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 	w.launchCtx = stop
 	w.batchAdmission = func(ctx context.Context, launch HostLaunch) error { return custodianLaunchGate(ctx, dir, id, launch) }
 	w.hostChargesExcept = custodianHostCharges(dir, id)
+	defer w.startTransferLedger(s.dir)()
 	if err := w.initAttemptRuntime(stop, s); err != nil {
 		return err
 	}

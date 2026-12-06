@@ -250,7 +250,7 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 			<-ctx.Done()
 			return errDeliveryDestination
 		}
-		return publishOutputDelivery(j, store, root, progress)
+		return publishOutputDelivery(j, store, root, progress, nil)
 	}
 	j, _ := fileGenerationAssignment(t, q)
 	w := localWorker(t, q, j)

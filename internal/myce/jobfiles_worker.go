@@ -27,9 +27,25 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 	if err != nil {
 		return err
 	}
+	l := c.Client.transferLedger
+	t := traffic(ctx, "input")
+	t.cache = ref.SHA256
+	if ctx.Value(checkpointRestoreTransferKey{}) != nil {
+		t.kind = "checkpoint"
+	}
+	miss := false
 	cache := jobfiles.Cache{
 		Dir: dir, LockDir: filepath.Join(locks.Root, "locks"), LockKey: key, Now: c.Clock.Now,
-		Count: stagingCount,
+		Count: func(ctx context.Context, event string) {
+			stagingCount(ctx, event)
+			if event == "hit" {
+				l.cacheReady(t, "queue_store", ref.SizeBytes, true)
+			}
+			if event == "miss" {
+				miss = true
+				t = l.cacheMiss(t, ref.SHA256)
+			}
+		},
 		Measure: func(ctx context.Context, name string) func(error) {
 			for phase, stage := range stagingPhaseNames {
 				if stage == name {
@@ -44,6 +60,7 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 			})
 		},
 		Download: func(ctx context.Context, ref jobfiles.Ref, dest string) error {
+			ctx = context.WithValue(ctx, trafficKey{}, t)
 			return recoverTransfer(ctx, FileRef(ref), "cache_download", func(one Client) error {
 				return one.DownloadFile(ctx, FileRef(ref), dest)
 			})
@@ -60,6 +77,9 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 		},
 	}
 	err = cache.Stage(ctx, jobfiles.Ref(ref), dest)
+	if err == nil && miss {
+		l.cacheReady(t, "queue_store", 0, false)
+	}
 	var capacity *jobfiles.CacheCapacityError
 	if errors.As(err, &capacity) {
 		err = &stagingCapacityError{required: capacity.Required, available: capacity.Available, limit: capacity.Limit, capacity: "file_cache"}
@@ -117,7 +137,7 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 			return nil
 		},
 		Upload: func(ctx context.Context, ref jobfiles.Ref, file *os.File) error {
-			return w.Client.uploadOutputFileReader(ctx, file, FileRef(ref), purpose)
+			return w.Client.uploadOutputFileReader(withTrafficKind(ctx, "result"), file, FileRef(ref), purpose)
 		},
 	}
 	files, err := transfer.Publish(ctx)
@@ -163,7 +183,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 		Offer: func(ctx context.Context) error {
 			upload := func(ctx context.Context, f *os.File, ref jobfiles.Ref) error {
 				return w.Client.retryCheckpointTransfer(ctx, retryFileUpload, func(c Client) error {
-					return c.uploadFileReader(ctx, f, ref, attemptOutputUploadPurpose)
+					return c.uploadFileReader(withTrafficKind(ctx, "checkpoint"), f, ref, attemptOutputUploadPurpose)
 				})
 			}
 			storeCtx := withFileStoreAttempt(ctx, j)
@@ -237,7 +257,7 @@ func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir str
 		},
 		Prepare: func(_ context.Context, files, pending jobfiles.Manifest) error {
 			j.OutputRefs = files
-			return publishJobFileMirror(j, w.JobFileRoot, store.Open, nil)
+			return publishJobFileMirror(j, w.JobFileRoot, store.Open, nil, w.Client.transferLedger)
 		},
 		Upload: func(context.Context, jobfiles.Ref, *os.File) error { return nil },
 	}

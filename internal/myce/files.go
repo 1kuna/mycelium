@@ -446,7 +446,8 @@ func (a API) serveUploads(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil, nil
 		},
-		Error: respondError,
+		Error:        respondError,
+		ObserveWrite: q.transferLedger.queueUpload(r, store.Root),
 	}.ServeHTTP(w, r)
 }
 
@@ -711,6 +712,19 @@ func (c Client) uploadFileReader(ctx context.Context, f io.ReadSeeker, ref FileR
 		ctx = context.WithValue(ctx, fileInputClaimKey{}, claim.ID)
 	}
 	transfer := c.transfer()
+	if l := c.transferLedger; l != nil {
+		t := traffic(ctx, uploadKind(purpose))
+		transfer.ObserveBytes = func(n int64) {
+			r := t.record("queue_store", "out", ref.SHA256, n)
+			r.Event = "worker_http"
+			if n > 0 {
+				l.record(r)
+			}
+		}
+		transfer.UploadHit = func(n int64) {
+			l.record(transferRecord{Kind: t.kind, Via: "queue_store", Dir: "out", Event: "cache_hit", Bytes: n})
+		}
+	}
 	report, _ := ctx.Value(jobInputUploadProgressKey{}).(func(JobInputUploadProgress))
 	transfer.Accepted = func(offset int64) {
 		c.publication.acceptOffset(ref, offset, c.clock().Now())
@@ -753,12 +767,24 @@ func (c Client) downloadFile(ctx context.Context, ref FileRef, dest, endpoint st
 	defer func() { stageErr = tracedSharedError(ctx, stageErr) }()
 	done := stagingMeasure(ctx, stageDownload)
 	defer func() { done(stageErr) }()
-	if c.singleAttempt {
-		return c.transfer().Download(ctx, ref, dest, endpoint)
+	read := func(ctx context.Context, one Client) error {
+		transfer := one.transfer()
+		if l := c.transferLedger; l != nil {
+			t := traffic(ctx, "input")
+			transfer.ObserveBytes = func(n int64) {
+				r := t.record("queue_store", "in", ref.SHA256, n)
+				r.Event = "worker_http"
+				if n > 0 {
+					l.record(r)
+				}
+			}
+		}
+		return transfer.Download(ctx, ref, dest, endpoint)
 	}
-	return c.retryWithin(ctx, func(ctx context.Context, one Client) error {
-		return one.transfer().Download(ctx, ref, dest, endpoint)
-	}, retryFileRead, nil)
+	if c.singleAttempt {
+		return read(ctx, c)
+	}
+	return c.retryWithin(ctx, read, retryFileRead, nil)
 }
 
 func retryFileRead(err error) bool {

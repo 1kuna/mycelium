@@ -867,3 +867,25 @@ the NAS asynchronously ([files](files.md)).
 - [Read-only GPU telemetry broker](../deploy/gpu-telemetry/README.md) for
   Intel GPU memory readings that need root.
 - [xe preemption timeout](../deploy/xe-preempt-timeout/README.md).
+
+### Daily transfer telemetry
+
+Queue records live beside the local database in `<database>.transfer-telemetry/`.
+Worker records live in `transfer-telemetry/` inside the worker state directory.
+Copy the dated JSONL files into one subdirectory per machine, including earlier
+days for cache history and the following day for writes that crossed midnight.
+From the source checkout run `python3 scripts/transfer-day.py YYYY-MM-DD collected/`.
+
+The report assigns application payload bytes to the UTC day of observation.
+`fleet_payload_bytes` counts the queue side of HTTP plus separate peer, NAS and
+upstream legs. Worker HTTP rows show the worker side of the same exchange.
+Cache hits show bytes avoided. Refetches are miss bytes for an entry observed
+ready on that machine within the preceding seven days. Groups with an unknown
+or ambiguous blob purpose retain the blob or attempt-file label. Package-cache
+growth is a proxy for installer downloads, outside the payload total. Transport
+overhead and traffic from job commands are outside the measurement.
+
+The peak counts overlapping observed writes of files at least 64 MiB by opaque
+configured destination ID. It depends on synchronized host clocks and records
+from every writer. Each local ledger retains nine UTC dates and caps each file
+at 64 MiB. Saturation, write failures and abrupt process exits can lose samples.
