@@ -49,13 +49,14 @@ type FileStore struct {
 	productionReserve uint64
 	locks             tus.Locker
 	diskProbe         func(string) (DiskReading, error)
-	// stored counts the bytes in blobs/: a walk when the store opens, each
-	// sweep's walk, and placements in between. counted closes after the first
-	// walk that succeeds; recounting keeps walks from overlapping.
-	stored      atomic.Uint64
-	counted     chan struct{}
-	countedOnce sync.Once
-	recounting  sync.Mutex
+	// The bytes in blobs/ are base+placed: placed counts every placement
+	// since the store opened, and each walk resets base to its total less
+	// what was placed before it began. counted closes after the first walk
+	// that succeeds; recounting keeps walks from overlapping.
+	base, placed atomic.Uint64
+	counted      chan struct{}
+	countedOnce  sync.Once
+	recounting   sync.Mutex
 	// When the next sweep may walk the store; sweepFileStore owns both.
 	sweepAt   time.Time
 	sweepCost time.Duration
@@ -134,21 +135,22 @@ func resolveStateRoot(root string) (string, error) {
 	return resolved, noModelSymlinks(resolved, false)
 }
 
-// recount sets the count from a walk. Placements made while it walked stay
-// on top, so one the walk also saw counts twice until the next walk, which
-// errs toward refusing.
+// recount rebases the count on a walk. A placement made while it walked
+// counts on top, so one the walk also saw counts twice until the next walk,
+// which errs toward refusing. The sums wrap, and come out right.
 func (s *FileStore) recount(walk func() (uint64, error)) error {
 	s.recounting.Lock()
 	defer s.recounting.Unlock()
-	start := s.stored.Load()
+	placedBefore := s.placed.Load()
 	total, err := walk()
-	if err != nil {
-		return err
+	if err == nil {
+		s.base.Store(total - placedBefore)
+		s.countedOnce.Do(func() { close(s.counted) })
 	}
-	s.stored.Add(total - start) // Modular arithmetic: right even as the count shrinks.
-	s.countedOnce.Do(func() { close(s.counted) })
-	return nil
+	return err
 }
+
+func (s *FileStore) used() uint64 { return s.base.Load() + s.placed.Load() }
 
 func (q *Queue) ConfigureFileStore(root string, limit int64, checkpoints bool) error {
 	reserve := q.fileStoreProductionReserve
@@ -168,8 +170,6 @@ func (q *Queue) ConfigureFileStore(root string, limit int64, checkpoints bool) e
 	q.republishReads()
 	return nil
 }
-
-func (s *FileStore) blob(ref FileRef) string { return s.BlobPath(ref.SHA256) }
 
 // FileStoreStatus is the store's size against its limit and the disk floor.
 // Store is a public role name, never a private filesystem path.
@@ -192,7 +192,7 @@ func (s *FileStore) capacity() *FileStoreStatus {
 	if s == nil {
 		return nil
 	}
-	status := &FileStoreStatus{Store: "queue-file-store", UsedBytes: s.stored.Load(),
+	status := &FileStoreStatus{Store: "queue-file-store", UsedBytes: s.used(),
 		LimitBytes: uint64(s.limit), ProductionReserveBytes: s.productionReserve}
 	select {
 	case <-s.counted:
@@ -218,20 +218,27 @@ func (s *FileStore) capacity() *FileStoreStatus {
 // fileStoreObservation feeds the status page; reading it walks no store.
 type fileStoreObservation struct{ store *FileStore }
 
-func (q *Queue) captureFileStoreStatus() fileStoreObservation { return fileStoreObservation{q.files} }
-
 func (v fileStoreObservation) status(context.Context) *FileStoreStatus { return v.store.capacity() }
+
+// writeTarget is the store a file write lands in and whether the request
+// may spend the production share there.
+func (q *Queue) writeTarget(r *http.Request) (*FileStore, bool, error) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.files == nil {
+		return nil, false, sharedFileStoreUnready()
+	}
+	return q.files, q.productionFileWrite(r), nil
+}
 
 // admitFileWrite refuses need new bytes the store can't hold for this request.
 func (q *Queue) admitFileWrite(r *http.Request, need uint64) error {
 	if need == 0 {
 		return nil
 	}
-	q.mu.RLock()
-	store, production := q.files, q.productionFileWrite(r)
-	q.mu.RUnlock()
-	if store == nil {
-		return sharedFileStoreUnready()
+	store, production, err := q.writeTarget(r)
+	if err != nil {
+		return err
 	}
 	return store.admit(r.Context(), need, production)
 }
@@ -288,11 +295,9 @@ func (q *Queue) PreflightFileStore(r *http.Request, files FileManifest) error {
 	if err := files.Validate(); err != nil {
 		return err
 	}
-	q.mu.RLock()
-	store := q.files
-	q.mu.RUnlock()
-	if store == nil {
-		return sharedFileStoreUnready()
+	store, _, err := q.writeTarget(r)
+	if err != nil {
+		return err
 	}
 	missing := map[string]uint64{}
 	for _, ref := range files {
@@ -351,7 +356,7 @@ func (a API) registerFiles(mux *requestMux) {
 		return func(w http.ResponseWriter, r *http.Request) {
 			a.withFileStore(w, r, func(r *http.Request, store *FileStore) {
 				store.ServeBlob(w, r, r.PathValue("hash"), metadata, q.expiredBlob,
-					func(r *http.Request, _ FileRef) error { return q.checkFileStoreAttempt(r.Context()) }, respondError)
+					func(r *http.Request, _ FileRef) error { return q.checkFileStoreAttempt(r.Context()) }, respond)
 			})
 		}
 	}
@@ -392,7 +397,7 @@ func (a API) uploads(store *FileStore) bytestore.Uploads {
 		Admit:     func(r *http.Request, ref FileRef) error { return q.admitFileWrite(r, uint64(ref.SizeBytes)) },
 		Placed: func(r *http.Request, ref FileRef, fresh bool) (http.Header, error) {
 			if fresh {
-				store.stored.Add(uint64(ref.SizeBytes))
+				store.placed.Add(uint64(ref.SizeBytes))
 			}
 			// The queue verified a submission's input for its client.
 			meta, _ := bytestore.UploadMetadata(r.Header.Get("Upload-Metadata"))
@@ -401,11 +406,9 @@ func (a API) uploads(store *FileStore) bytestore.Uploads {
 			}
 			return nil, nil
 		},
-		Error: respondError,
+		Respond: respond,
 	}
 }
-
-func respondError(w http.ResponseWriter, err error) { respond(w, nil, err) }
 
 // A file request names the attempt it writes for, or the submission whose
 // input it uploads with the claim earlier queues issued. It travels in
@@ -442,7 +445,11 @@ func fileIdentityOf(ctx context.Context) fileIdentity {
 
 // WithFileStoreSubmission names the submission an input upload belongs to.
 func WithFileStoreSubmission(ctx context.Context, s Spec) context.Context {
-	return context.WithValue(ctx, fileStoreSubmissionKey{}, fileSubmission{Project: s.Project, Class: jobClass(s)})
+	return fileSubmission{s.Project, jobClass(s)}.into(ctx)
+}
+
+func (s fileSubmission) into(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fileStoreSubmissionKey{}, s)
 }
 
 func withFileStoreAttempt(ctx context.Context, j Job) context.Context {
@@ -483,7 +490,7 @@ func fileStoreSubmissionRequest(r *http.Request) (*http.Request, error) {
 		if err := normalizeJobClass(&Spec{Project: s.Project, Class: s.Class}); err != nil {
 			return nil, err
 		}
-		ctx = context.WithValue(ctx, fileStoreSubmissionKey{}, s)
+		ctx = s.into(ctx)
 	}
 	return r.WithContext(ctx), nil
 }

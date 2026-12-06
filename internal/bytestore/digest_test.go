@@ -26,7 +26,9 @@ func digestUploads(t *testing.T, root string) Uploads {
 	allow := func(*http.Request, Ref) error { return nil }
 	return Uploads{Store: store, Locks: filelocker.New(filepath.Join(root, "uploads")), Authorize: allow, Admit: allow,
 		Placed: func(*http.Request, Ref, bool) (http.Header, error) { return nil, nil },
-		Error:  func(w http.ResponseWriter, err error) { http.Error(w, err.Error(), http.StatusInternalServerError) }}
+		Respond: func(w http.ResponseWriter, _ any, err error) {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}}
 }
 
 func digestContent(size int) ([]byte, Ref) {

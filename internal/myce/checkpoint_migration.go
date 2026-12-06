@@ -321,7 +321,7 @@ type checkpointConversionError struct {
 func conversionError(generation int64, phase string, err error) error {
 	var operation *bytestore.LegacyError
 	if !errors.As(err, &operation) {
-		operation = &bytestore.LegacyError{Phase: phase, Err: err}
+		operation = bytestore.LegacyFailure(phase, err)
 	}
 	return &checkpointConversionError{LegacyError: operation, generation: generation}
 }
@@ -331,7 +331,7 @@ func checkpointConversionFailure(err error) *CheckpointConversionFailure {
 	if !errors.As(err, &failure) {
 		return nil
 	}
-	reason := stagingErrorName(failure.Err)
+	reason := stagingErrorName(failure.Unwrap())
 	var capacity *stagingCapacityError
 	switch {
 	case errors.Is(err, bytestore.ErrGenerationInvalid), errors.Is(err, errInvalidCheckpointGeneration):

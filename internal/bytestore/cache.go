@@ -50,10 +50,12 @@ func (c Cache) phase(ctx context.Context, name string, f func() error) error {
 	return err
 }
 
-func (c Cache) note(ctx context.Context, event string) {
+// counter is Count, or a no-op when the caller counts nothing.
+func (c Cache) counter() func(context.Context, string) {
 	if c.Count != nil {
-		c.Count(ctx, event)
+		return c.Count
 	}
+	return func(context.Context, string) {}
 }
 
 // entryNames are a digest's lock and reservation names, shared on disk with
@@ -66,6 +68,7 @@ func (c Cache) entryNames(digest string) (lock, reservation string) {
 // Stage copies ref to the private path dest, downloading it into the cache
 // first on a miss.
 func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
+	count := c.counter()
 	if ref.Validate() != nil {
 		return errBadRef
 	}
@@ -113,10 +116,10 @@ func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
 		return err
 	}
 	if hit {
-		c.note(ctx, "hit")
+		count(ctx, "hit")
 		return c.touch(ref)
 	}
-	c.note(ctx, "miss")
+	count(ctx, "miss")
 	if err := c.Verify(ctx, ref); err != nil {
 		return err
 	}
@@ -189,13 +192,14 @@ func (c Cache) touch(ref Ref) error {
 	return err
 }
 
+// withLock runs f holding name exclusively, waiting for it until ctx ends.
 func (c Cache) withLock(ctx context.Context, name string, f func() error) error {
 	release, err := c.lock(ctx, name, syscall.LOCK_EX, true)
-	if err != nil {
-		return err
+	if err == nil {
+		defer release()
+		err = f()
 	}
-	defer release()
-	return f()
+	return err
 }
 
 // lock takes a file lock under LockDir and returns its release. Without
@@ -290,6 +294,7 @@ func (c Cache) scan(ctx context.Context, digest string) (cacheScan, error) {
 // recently used entries nobody holds, then publishes the partial and its
 // reservation together.
 func (c Cache) admit(ctx context.Context, ref Ref) error {
+	count := c.counter()
 	s, err := c.scan(ctx, ref.SHA256)
 	if err != nil {
 		return err
@@ -317,7 +322,7 @@ func (c Cache) admit(ctx context.Context, ref Ref) error {
 		if !evicted {
 			continue
 		}
-		c.note(ctx, "evicted")
+		count(ctx, "evicted")
 		s.used -= entry.size
 		if limit, free, err = c.Budget(s.used); err != nil {
 			return err

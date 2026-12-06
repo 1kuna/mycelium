@@ -105,6 +105,14 @@ func mkdirs(root *os.Root, name string) error {
 	return nil
 }
 
+// made opens dir as a root, creating it first if needed.
+func made(dir string) (*os.Root, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(dir)
+}
+
 func removeIfPresent(root *os.Root, name string) error {
 	if err := root.Remove(name); !errors.Is(err, os.ErrNotExist) {
 		return err

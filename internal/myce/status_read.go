@@ -480,7 +480,7 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 			}
 		}
 		if id == "" {
-			files = q.captureFileStoreStatus()
+			files = fileStoreObservation{q.files}
 		} else {
 			// Receipt diagnostics do not need global usage/event history or
 			// upload and enrollment bookkeeping.

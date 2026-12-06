@@ -79,7 +79,8 @@ type Uploads struct {
 	Admit func(*http.Request, Ref) error
 	// Placed runs once verified bytes are stored and returns response headers.
 	Placed func(r *http.Request, ref Ref, fresh bool) (http.Header, error)
-	Error  func(http.ResponseWriter, error)
+	// Respond writes the caller's reply for a refusal its callbacks returned.
+	Respond func(w http.ResponseWriter, body any, err error)
 }
 
 func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -132,7 +133,7 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := u.Authorize(r, Ref{info.ID, info.Size}); err != nil {
-		u.Error(w, err)
+		u.Respond(w, nil, err)
 		return
 	}
 	if r.Method == http.MethodHead {
@@ -228,7 +229,7 @@ func UploadMetadata(header string) (map[string]string, error) {
 func (u Uploads) create(w http.ResponseWriter, r *http.Request, info tus.FileInfo) {
 	ref := Ref{info.ID, info.Size}
 	if err := u.Authorize(r, ref); err != nil {
-		u.Error(w, err)
+		u.Respond(w, nil, err)
 		return
 	}
 	w.Header().Set("Location", UploadPath+info.ID)
@@ -256,7 +257,7 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, info tus.FileInf
 		return
 	}
 	if err := u.Admit(r, ref); err != nil {
-		u.Error(w, err)
+		u.Respond(w, nil, err)
 		return
 	}
 	if u.Store.createUpload(info) != nil {
@@ -275,7 +276,7 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, info tus.FileInf
 func (u Uploads) respondPlaced(w http.ResponseWriter, r *http.Request, ref Ref, fresh, claim bool, offset string, status int) {
 	headers, err := u.Placed(r, ref, fresh)
 	if err != nil {
-		u.Error(w, err)
+		u.Respond(w, nil, err)
 		return
 	}
 	maps.Copy(w.Header(), headers)
@@ -390,7 +391,7 @@ func finalize(w http.ResponseWriter, r *http.Request, work func() error) error {
 // holding a prefix resumes, with the digest as ETag. HEAD confirms the exact
 // bytes are stored and restarts their window. metadata answers the FileRef.
 func (s *Store) ServeBlob(w http.ResponseWriter, r *http.Request, digest string, metadata bool,
-	gone func(string) bool, head func(*http.Request, Ref) error, respond func(http.ResponseWriter, error)) {
+	gone func(string) bool, head func(*http.Request, Ref) error, respond func(http.ResponseWriter, any, error)) {
 	if !validHash(digest) {
 		http.Error(w, "invalid file", http.StatusBadRequest)
 		return
@@ -421,7 +422,7 @@ func (s *Store) ServeBlob(w http.ResponseWriter, r *http.Request, digest string,
 	}
 	if r.Method == http.MethodHead {
 		if err := head(r, ref); err != nil {
-			respond(w, err)
+			respond(w, nil, err)
 			return
 		}
 		if s.Touch(digest) != nil {
@@ -521,8 +522,7 @@ func (s *Store) createUpload(info tus.FileInfo) (err error) {
 	if err := s.writeUploadRecord(info.ID+".info", record, true); err != nil {
 		return err
 	}
-	at := s.Now()
-	return errors.Join(os.Chtimes(data, at, at), os.Chtimes(data+".info", at, at))
+	return s.stampNow(data, data+".info")
 }
 
 func (s *Store) writeUploadRecord(name string, data []byte, durable bool) error {
@@ -573,8 +573,7 @@ func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Rea
 			return info.Offset, "", errors.Join(copyErr, f.Truncate(info.Offset))
 		}
 	}
-	at := s.Now()
-	if err := errors.Join(f.Sync(), os.Chtimes(data, at, at), os.Chtimes(data+".info", at, at)); err != nil {
+	if err := errors.Join(f.Sync(), s.stampNow(data, data+".info")); err != nil {
 		return info.Offset, "", err
 	}
 	end := info.Offset + n

@@ -34,10 +34,10 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.store = store
-	respond := func(w http.ResponseWriter, err error) { http.Error(w, err.Error(), http.StatusForbidden) }
+	respond := func(w http.ResponseWriter, _ any, err error) { http.Error(w, err.Error(), http.StatusForbidden) }
 	allow := func(*http.Request, Ref) error { return nil }
 	uploads := Uploads{Store: store, Locks: filelocker.New(filepath.Join(store.Root, "uploads")), Authorize: allow, Admit: allow,
-		Placed: func(*http.Request, Ref, bool) (http.Header, error) { return nil, nil }, Error: respond}
+		Placed: func(*http.Request, Ref, bool) (http.Header, error) { return nil, nil }, Respond: respond}
 	mux := http.NewServeMux()
 	mux.Handle(UploadPath, uploads)
 	mux.HandleFunc("GET "+BlobPath+"{hash}", func(w http.ResponseWriter, r *http.Request) {

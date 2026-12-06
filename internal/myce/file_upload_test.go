@@ -254,7 +254,7 @@ func TestStoredBytesCountedFromOpen(t *testing.T) {
 		t.Fatalf("used bytes after open = %d, want 1500", got)
 	}
 	err = q.files.recount(func() (uint64, error) {
-		q.files.stored.Add(100) // Placed while the sweep walked.
+		q.files.placed.Add(100) // Placed while the sweep walked.
 		return 1000, nil
 	})
 	if got := q.files.capacity().UsedBytes; err != nil || got != 1100 {

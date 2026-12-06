@@ -56,9 +56,13 @@ var (
 	ErrGenerationPending  = errors.New("file generation is waiting for durable NAS delivery")
 )
 
-// Equal reports the same number naming the same files.
-func (g Generation) Equal(other Generation) bool {
-	return g.Number == other.Number && maps.Equal(g.Files, other.Files)
+// conflicts refuses other unless it is g: the same number naming the same
+// files. An accepted generation's bytes never change.
+func (g Generation) conflicts(other Generation) error {
+	if g.Number != other.Number || !maps.Equal(g.Files, other.Files) {
+		return ErrGenerationConflict
+	}
+	return nil
 }
 
 // Embeds reports whether g is old converted: each of old's files, under
@@ -185,23 +189,22 @@ func (v GenerationView) State(next Generation, migration bool) (GenerationState,
 	if next.Number <= 0 || next.Files[GenerationMarker].SizeBytes <= 0 {
 		return "", ErrGenerationInvalid
 	}
-	if a := v.Accepted; a != nil {
-		switch {
-		case next.Number < a.Number:
-			return "", ErrGenerationStale
-		case next.Number == a.Number && !converting && !next.Equal(*a):
-			return "", ErrGenerationConflict
-		case next.Number == a.Number && !converting:
-			return GenerationAccepted, nil
+	if a := v.Accepted; a != nil && next.Number < a.Number {
+		return "", ErrGenerationStale
+	} else if a != nil && next.Number == a.Number && !converting {
+		if err := next.conflicts(*a); err != nil {
+			return "", err
 		}
+		return GenerationAccepted, nil
 	}
 	switch {
 	case migration && !converting:
 		return "", ErrGenerationStale
 	case v.Pending == nil:
 		return GenerationUpload, nil
-	case !next.Equal(*v.Pending):
-		return "", ErrGenerationConflict
+	}
+	if err := next.conflicts(*v.Pending); err != nil {
+		return "", err
 	}
 	return GenerationPending, nil
 }
@@ -249,8 +252,8 @@ func markerMatches(f io.Reader, expected Generation) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if !m.Checkpoint.Equal(expected) {
-		return 0, ErrGenerationConflict
+	if err := m.Checkpoint.conflicts(expected); err != nil {
+		return 0, err
 	}
 	return m.Checkpoint.SaveSeconds, nil
 }
@@ -273,8 +276,8 @@ func RestoreGeneration(ctx context.Context, dir string, expected Generation, fet
 		}
 	}
 	m, err := ReadMarker(dir)
-	if err == nil && !m.Checkpoint.Equal(expected) {
-		err = ErrGenerationConflict
+	if err == nil {
+		err = m.Checkpoint.conflicts(expected)
 	}
 	return cmp.Or(err, ctx.Err())
 }
@@ -369,11 +372,13 @@ func WriteGenerationAck(dir, protocol string, generation Generation) error {
 // paths and is for the local caller only.
 type LegacyError struct {
 	Phase string
-	Err   error
+	cause
 }
 
-func (e *LegacyError) Error() string { return fmt.Sprintf("%s: %v", e.Phase, e.Err) }
-func (e *LegacyError) Unwrap() error { return e.Err }
+func (e *LegacyError) Error() string { return fmt.Sprintf("%s: %v", e.Phase, e.error) }
+
+// LegacyFailure is a conversion failure in phase.
+func LegacyFailure(phase string, err error) *LegacyError { return &LegacyError{phase, cause{err}} }
 
 // CaptureLegacy copies a predecessor-layout save into an empty private stage,
 // identifying the bytes copied through each opened source file.
@@ -381,7 +386,7 @@ func CaptureLegacy(ctx context.Context, source, stage, layout string, jobRoot bo
 	phase := "open_source"
 	defer func() {
 		if err != nil {
-			err = &LegacyError{Phase: phase, Err: err}
+			err = LegacyFailure(phase, err)
 		}
 	}()
 	src, err := os.OpenRoot(source)
@@ -490,18 +495,22 @@ func CaptureLegacy(ctx context.Context, source, stage, layout string, jobRoot bo
 }
 
 // legacyNumber reads an optional myce_checkpoint.generation from saved JSON;
-// a save without one reports zero.
+// a save without one reports zero. Keys match exactly, as earlier releases
+// read them: struct decoding would match any letter case.
 func legacyNumber(data []byte) (int64, error) {
-	var save struct {
-		Checkpoint *struct {
-			Generation json.RawMessage `json:"generation"`
-		} `json:"myce_checkpoint"`
+	member := func(object json.RawMessage, key string) json.RawMessage {
+		var members map[string]json.RawMessage
+		if json.Unmarshal(object, &members) != nil {
+			return nil
+		}
+		return members[key]
 	}
-	if json.Unmarshal(data, &save) != nil || save.Checkpoint == nil || save.Checkpoint.Generation == nil {
+	generation := member(member(data, "myce_checkpoint"), "generation")
+	if generation == nil {
 		return 0, nil
 	}
 	var n int64
-	if json.Unmarshal(save.Checkpoint.Generation, &n) != nil || n <= 0 {
+	if json.Unmarshal(generation, &n) != nil || n <= 0 {
 		return 0, ErrGenerationInvalid
 	}
 	return n, nil
@@ -546,7 +555,7 @@ func copyBetween(ctx context.Context, src, dst *os.Root, name string, expected *
 func InstallLegacy(ctx context.Context, dest, captured, layout string, save Generation, number int64) (err error) {
 	defer func() {
 		if err != nil {
-			err = &LegacyError{Phase: "install", Err: err}
+			err = LegacyFailure("install", err)
 		}
 	}()
 	if len(save.Files) == 0 || number < max(1, save.Number) {

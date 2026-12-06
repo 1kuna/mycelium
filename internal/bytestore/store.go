@@ -111,9 +111,17 @@ func (s *Store) Verify(ctx context.Context, ref Ref) error {
 }
 
 // Touch restarts a blob's retention window: someone is about to reference it.
-func (s *Store) Touch(digest string) error {
+func (s *Store) Touch(digest string) error { return s.stampNow(s.BlobPath(digest)) }
+
+// stampNow sets each file's times to the store's clock, which retention
+// reads; a file written or touched later than the cutoff is kept.
+func (s *Store) stampNow(files ...string) error {
 	at := s.Now()
-	return os.Chtimes(s.BlobPath(digest), at, at)
+	var errs []error
+	for _, name := range files {
+		errs = append(errs, os.Chtimes(name, at, at))
+	}
+	return errors.Join(errs...)
 }
 
 // Put installs streamed bytes under their digest once they match it.

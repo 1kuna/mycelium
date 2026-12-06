@@ -2,9 +2,7 @@
 
 package bytestore
 
-import (
-	"errors"
-	"os"
-)
+import "os"
 
-func clone(*os.Root, string, *os.File) error { return errors.ErrUnsupported }
+// clone is nil where no copy-on-write call is known: imports copy instead.
+var clone func(root *os.Root, name string, src *os.File) error

@@ -47,7 +47,7 @@ func (b Blobs) Import(ctx context.Context, ref Ref, src *os.File, reserve func()
 		return err
 	}
 	defer root.Close()
-	if tmp := ".blob-" + rand.Text(); clone(root, tmp, src) == nil {
+	if tmp := ".blob-" + rand.Text(); clone != nil && clone(root, tmp, src) == nil {
 		defer root.Remove(tmp)
 		f, err := OpenRegular(root, tmp)
 		if err != nil {

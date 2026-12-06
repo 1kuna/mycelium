@@ -41,24 +41,32 @@ type ResultRecord struct {
 	Frozen   bool              `json:"frozen,omitempty"`
 }
 
+// cause makes a failure read as, and unwrap to, the error behind it; the
+// types embedding it say where that error happened.
+type cause struct{ error }
+
+func (c cause) Unwrap() error { return c.error }
+
 // ResultManifestError is an absent or invalid command output: the result can
 // settle with it. A transport or storage failure keeps the attempt for retry.
 type ResultManifestError struct {
 	Step, Name string
-	Cause      error
+	cause
 }
-
-func (e *ResultManifestError) Error() string { return e.Cause.Error() }
-func (e *ResultManifestError) Unwrap() error { return e.Cause }
 
 // ResultTransferError names the declared file whose delivery needs retry.
 type ResultTransferError struct {
-	Name  string
-	Cause error
+	Name string
+	cause
 }
 
-func (e *ResultTransferError) Error() string { return e.Cause.Error() }
-func (e *ResultTransferError) Unwrap() error { return e.Cause }
+func manifestError(step, name string, err error) error {
+	return &ResultManifestError{step, name, cause{err}}
+}
+
+func transferError(name string, err error) *ResultTransferError {
+	return &ResultTransferError{name, cause{err}}
+}
 
 // declaration is one parsed output: a file, a folder written "name/", or a
 // glob matched against a file or any of its parent directories.
@@ -132,7 +140,7 @@ func ListOutputs(root *os.Root, outputs map[string]string, inputs Manifest) ([]s
 	found := map[string]bool{}
 	for _, text := range slices.Sorted(maps.Keys(outputs)) {
 		refuse := func(step string, err error) ([]string, error) {
-			return nil, &ResultManifestError{Step: step, Name: text, Cause: err}
+			return nil, manifestError(step, text, err)
 		}
 		d := parseDeclaration(text)
 		if !d.valid() {
@@ -248,7 +256,7 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 	if !result.Frozen && r.FreezeBeforeUpload {
 		for name, ref := range pending {
 			if err := r.freeze(ctx, stage, result.Workdir, name, ref); err != nil {
-				return nil, &ResultTransferError{Name: name, Cause: err}
+				return nil, transferError(name, err)
 			}
 		}
 		if err := r.unchanged(ctx, result); err != nil {
@@ -313,7 +321,7 @@ func (r ResultTransfer) send(ctx context.Context, dir *os.Root, accepted *journa
 		}
 		if err != nil {
 			if failed == nil {
-				failed = &ResultTransferError{Name: done.name, Cause: err}
+				failed = transferError(done.name, err)
 				cancel()
 			}
 			continue
@@ -412,7 +420,7 @@ func (r ResultTransfer) load(ctx context.Context, dir *os.Root) (ResultRecord, e
 	result := r.Record
 	work, err := os.OpenRoot(result.Workdir)
 	if err != nil {
-		return ResultRecord{}, &ResultManifestError{Step: "output_path", Cause: err}
+		return ResultRecord{}, manifestError("output_path", "", err)
 	}
 	defer work.Close()
 	names, err := ListOutputs(work, result.Outputs, r.Inputs)
@@ -422,7 +430,7 @@ func (r ResultTransfer) load(ctx context.Context, dir *os.Root) (ResultRecord, e
 	result.Files, result.Metadata = make(Manifest, len(names)), map[string]string{}
 	for _, name := range names {
 		if err := r.identify(ctx, work, name, &result); err != nil {
-			return ResultRecord{}, &ResultManifestError{Step: "output_validation", Name: name, Cause: err}
+			return ResultRecord{}, manifestError("output_validation", name, err)
 		}
 	}
 	if err := result.check(); err != nil {
@@ -483,11 +491,11 @@ func (r ResultTransfer) unchanged(ctx context.Context, result ResultRecord) erro
 			return ctx.Err()
 		}
 		if now, err := stamp(work, name); err != nil || now != result.Metadata[name] {
-			return &ResultManifestError{Step: "output_validation", Name: name, Cause: errors.New("output changed after publication began")}
+			return manifestError("output_validation", name, errors.New("output changed after publication began"))
 		}
 	}
 	setChanged := func(name string) error {
-		return &ResultManifestError{Step: "output_validation", Name: name, Cause: errors.New("output set changed after publication began")}
+		return manifestError("output_validation", name, errors.New("output set changed after publication began"))
 	}
 	names, err := ListOutputs(work, result.Outputs, r.Inputs)
 	if err != nil || len(names) != len(result.Files) {

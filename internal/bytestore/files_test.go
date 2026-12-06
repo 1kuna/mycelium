@@ -70,6 +70,17 @@ func TestLegacyCaptureHashesTheOpenedFile(t *testing.T) {
 			t.Fatalf("installed file %s: %v", name, err)
 		}
 	}
+	// Only the exact myce_checkpoint.generation key numbers a save; other
+	// letter cases are application data, as earlier releases read them.
+	for _, data := range []string{`{"MYCE_CHECKPOINT":{"generation":42},"value":"user data"}`, `{"myce_checkpoint":{"Generation":"user data"},"value":1}`} {
+		source := t.TempDir()
+		if err := os.WriteFile(filepath.Join(source, "payload.json"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if save, err := CaptureLegacy(t.Context(), source, t.TempDir(), LegacyImplicit, false, nil); err != nil || save.Number != 0 || len(save.Files) != 1 {
+			t.Fatalf("capture of %s = %+v, %v; want one file at generation 0", data, save, err)
+		}
+	}
 }
 
 func TestProfileSourceKeepsInTreeSymlinks(t *testing.T) {

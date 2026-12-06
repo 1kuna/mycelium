@@ -52,7 +52,7 @@ func (s *FileStore) freezeFiles(files *map[string][]byte, ref **FileRef, digest 
 		// Bundles come with submissions and extension registrations, which
 		// may not use the production share.
 		if err = s.Put(requestContext(contexts), next, bytes.NewReader(data)); err == nil {
-			s.stored.Add(uint64(next.SizeBytes))
+			s.placed.Add(uint64(next.SizeBytes))
 		}
 	}
 	if err != nil {

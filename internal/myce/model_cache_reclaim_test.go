@@ -282,7 +282,7 @@ func TestQueueSweepReclaimsUnreferencedRetiredResidentCache(t *testing.T) {
 	submit(t, q, s)
 	old := w.Clock.Now().Add(-2 * testFileRetention)
 	for _, ref := range []FileRef{kept, orphan} {
-		if err := os.Chtimes(q.files.blob(ref), old, old); err != nil {
+		if err := os.Chtimes(q.files.BlobPath(ref.SHA256), old, old); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -311,10 +311,10 @@ func TestQueueSweepReclaimsUnreferencedRetiredResidentCache(t *testing.T) {
 			t.Errorf("unreferenced entry %s survived above the disk floor: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(q.files.blob(orphan)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(q.files.BlobPath(orphan.SHA256)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("unreferenced queue copy survived queue sweep: %v", err)
 	}
-	if err := verifyFile(t.Context(), q.files.blob(kept), kept); err != nil {
+	if err := verifyFile(t.Context(), q.files.BlobPath(kept.SHA256), kept); err != nil {
 		t.Errorf("kept queue copy after both sweeps: %v", err)
 	}
 	for _, name := range []string{cached, mismatch, "operator-file", FormatMarker} {

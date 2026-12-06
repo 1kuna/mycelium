@@ -199,7 +199,7 @@ func (c *inputCopy) copyFrom(out *os.File, size, held int64) (Ref, error) {
 // cloneSynced clones source to name and syncs the clone, leaving nothing
 // behind when either fails.
 func cloneSynced(dir *os.Root, name string, source *os.File) bool {
-	if clone(dir, name, source) != nil {
+	if clone == nil || clone(dir, name, source) != nil {
 		return false
 	}
 	f, err := dir.Open(name)

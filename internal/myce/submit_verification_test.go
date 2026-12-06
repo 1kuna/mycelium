@@ -56,7 +56,7 @@ func submitVerificationInput(t *testing.T, q *Queue) Spec {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(q.files.blob(ref), data, 0600); err != nil {
+	if err := os.WriteFile(q.files.BlobPath(ref.SHA256), data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	s := spec("experiment")

@@ -33,18 +33,20 @@ type WorkerRecord struct {
 }
 
 type WorkerCustody struct {
+	// Jobs holds each job with a live attempt; the worker keeps their folders.
+	Jobs             map[string]bool
 	active, accepted map[AttemptKey]bool
-	jobs, logs       map[string]bool
+	logs             map[string]bool
 }
 
 func ReadWorkerCustody(dir string, decode func([]byte) (WorkerRecord, error)) (WorkerCustody, error) {
-	c := WorkerCustody{map[AttemptKey]bool{}, map[AttemptKey]bool{}, map[string]bool{}, map[string]bool{}}
+	c := WorkerCustody{Jobs: map[string]bool{}, active: map[AttemptKey]bool{}, accepted: map[AttemptKey]bool{}, logs: map[string]bool{}}
 	names, err := filepath.Glob(filepath.Join(dir, "state-attempt-*.json"))
 	if err != nil {
 		return c, err
 	}
 	hold := func(key *AttemptKey, log string, logged bool) {
-		c.active[*key], c.jobs[key.ID] = true, true
+		c.active[*key], c.Jobs[key.ID] = true, true
 		if logged {
 			c.logs[log] = true
 		}
@@ -85,15 +87,13 @@ func (c WorkerCustody) Protects(id, name string) bool {
 	if attempt && strings.HasPrefix(name, ".inputs-") {
 		return live // Input staging belongs to its own attempt only.
 	}
-	return live || c.jobs[id] && strings.HasPrefix(name, ".")
+	return live || c.Jobs[id] && strings.HasPrefix(name, ".")
 }
 
 func (c WorkerCustody) Published(id, name string) bool {
 	n, ok := WorkerAttemptNumber(name)
 	return ok && c.accepted[AttemptKey{id, n}]
 }
-
-func (c WorkerCustody) JobActive(id string) bool { return c.jobs[id] }
 
 // InputStagePattern names private input staging beside the workdir with its
 // attempt, so custody survives a worker exit before publication.

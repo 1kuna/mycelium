@@ -146,7 +146,7 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 	_, err = bytestore.SweepWorker(ctx, now, files, custody, 0)
 	for _, root := range roots {
 		for _, job := range root.jobs {
-			if !custody.JobActive(job.name) {
+			if !custody.Jobs[job.name] {
 				_ = root.dir.removeEmptyChild(job.name)
 			}
 		}

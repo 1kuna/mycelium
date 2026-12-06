@@ -63,7 +63,8 @@ func classifyFileStoreResponse(status int, code string) fileTransferState {
 
 // fileTransferError reads a refusal from a file route. HEAD has no body, and
 // older queues may send the code only in the JSON body.
-func fileTransferError(res *http.Response, fallback string, now time.Time) error {
+func (c Client) fileError(res *http.Response, fallback string) error {
+	now := c.clock().Now()
 	var body struct{ Code, Error string }
 	if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&body) != nil {
 		body = struct{ Code, Error string }{}
@@ -164,7 +165,7 @@ func (c Client) fileRequest(ctx context.Context, method, path string, body io.Re
 	err := c.retryWithin(ctx, func(ctx context.Context, one Client) (err error) {
 		res, err = one.fileRequestOnce(ctx, method, path, nil, headers)
 		if err == nil && retryReadStatus(res.StatusCode) {
-			err = fileTransferError(res, "file read failed", c.clock().Now())
+			err = c.fileError(res, "file read failed")
 			res.Body.Close()
 			res = nil
 		}
@@ -197,9 +198,7 @@ func (c Client) fileRequestOnce(ctx context.Context, method, path string, body i
 }
 
 func (c Client) transfer() bytestore.Transfer {
-	return bytestore.Transfer{Request: c.fileRequest, Error: func(res *http.Response, fallback string) error {
-		return fileTransferError(res, fallback, c.clock().Now())
-	}}
+	return bytestore.Transfer{Request: c.fileRequest, Error: c.fileError}
 }
 
 // PreflightFileStore asks the queue whether a manifest fits before uploading it.

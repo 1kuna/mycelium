@@ -7,7 +7,7 @@ import (
 )
 
 // clone makes name a reflink of src when the volume supports it.
-func clone(root *os.Root, name string, src *os.File) error {
+var clone = func(root *os.Root, name string, src *os.File) error {
 	dst, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err

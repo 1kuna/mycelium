@@ -76,7 +76,8 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	source := &hashing{src: file, h: sha256.New()}
+	sent := &tally{h: sha256.New()}
+	source := io.TeeReader(file, sent)
 	if _, err := io.CopyN(io.Discard, source, offset); err != nil {
 		return fmt.Errorf("upload source is shorter than the accepted offset: %w", ErrIntegrity)
 	}
@@ -91,7 +92,7 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 	if _, err := io.Copy(io.Discard, source); err != nil {
 		return err
 	}
-	if sumRef(source.h, source.n) != ref {
+	if sumRef(sent.h, sent.n) != ref {
 		return fmt.Errorf("upload source size or SHA-256 mismatch: %w", ErrIntegrity)
 	}
 	return t.confirm(ctx, ref)
@@ -191,18 +192,15 @@ func (t Transfer) drain(res *http.Response, want int) error {
 	return failure
 }
 
-// hashing hashes and counts every byte read from the source.
-type hashing struct {
-	src io.Reader
-	h   hash.Hash
-	n   int64
+// tally hashes and counts the bytes written to it.
+type tally struct {
+	h hash.Hash
+	n int64
 }
 
-func (r *hashing) Read(p []byte) (int, error) {
-	n, err := r.src.Read(p)
-	r.h.Write(p[:n])
-	r.n += int64(n)
-	return n, err
+func (t *tally) Write(p []byte) (int, error) {
+	t.n += int64(len(p))
+	return t.h.Write(p)
 }
 
 // Download writes a file to dest, continuing from bytes already there. The

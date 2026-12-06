@@ -156,18 +156,15 @@ func (c BundleCache) shared(ctx context.Context, bundle Bundle) (string, error) 
 // PreparePrivate builds the bundle at an attempt's private path name, which
 // the attempt owns along with its execution fence.
 func (c BundleCache) PreparePrivate(ctx context.Context, bundle Bundle, name string) (string, error) {
-	if !validName(name) || strings.Contains(name, "/") {
+	if strings.Contains(name, "/") || !validName(name) {
 		return "", errors.New("invalid private input name")
 	}
-	if err := os.MkdirAll(c.Dir, 0700); err != nil {
-		return "", err
+	dir, err := made(c.Dir)
+	if err == nil {
+		defer dir.Close()
+		err = mkdirs(dir, name)
 	}
-	dir, err := os.OpenRoot(c.Dir)
 	if err != nil {
-		return "", err
-	}
-	defer dir.Close()
-	if err := mkdirs(dir, name); err != nil {
 		return "", err
 	}
 	return c.build(ctx, dir, name, bundle, nil)

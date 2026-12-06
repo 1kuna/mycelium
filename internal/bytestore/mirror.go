@@ -181,7 +181,7 @@ func (m Mirror) fill(ctx context.Context, root *os.Root) (map[string]bool, error
 			err = m.copy(ctx, root, name, dest)
 		}
 		if err != nil {
-			return nil, &ResultTransferError{Name: name, Cause: err}
+			return nil, transferError(name, err)
 		}
 	}
 	if m.ReceiptName != "" {
