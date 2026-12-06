@@ -316,17 +316,58 @@ func (w *Worker) verifyDevice() error {
 		}
 		return w.verifyCPUIsolation()
 	}
-	if w.selectedDevice == nil {
+	cards := w.boundCards()
+	if len(cards) == 0 {
 		return nil
 	}
-	// The exact attempt owns cancellation. A fixed discovery deadline turns
-	// slow post-restart driver calls into repeated assign/refuse cycles.
+	// One snapshot supplies both identity and ordinal for the whole binding.
+	// The exact attempt owns cancellation.
 	ctx := w.launchCtx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	devices, err := w.InventoryProbe(ctx)
-	expected := *w.selectedDevice
+	if err != nil {
+		var partial *acceleratorProbeError
+		if !errors.As(err, &partial) || partial.failed(cards[0].Platform) {
+			return reject("device_probe_unavailable", errors.New("device inventory probe unavailable before launch"))
+		}
+	}
+	var ordinals map[string]string
+	if cards[0].Platform == "cuda" {
+		ordinals = cudaPCIOrdinals(devices)
+	}
+	var binding []MachineDevice
+	for i, expected := range cards {
+		current, err := verifyAssignedCard(expected, devices)
+		if err != nil {
+			return err
+		}
+		if expected.Platform != "cuda" {
+			continue
+		}
+		ordinal := ordinals[expected.Selector]
+		address := expected.pciBusAddress()
+		if ordinal == "" || expected.cudaOrdinal != "" && ordinal != expected.cudaOrdinal || address != "" && address != current.pciBusAddress() {
+			return reject("device_identity_mismatch", errors.New("CUDA PCI ordinal no longer matches the attempt binding"))
+		}
+		if expected.cudaOrdinal == "" {
+			if binding == nil {
+				binding = slices.Clone(cards)
+			}
+			binding[i].cudaOrdinal, binding[i].pciAddress = ordinal, current.pciBusAddress()
+		}
+	}
+	if binding != nil {
+		w.selectedDevice = &binding[0]
+		if len(binding) > 1 {
+			w.selectedDevices = binding
+		}
+	}
+	return nil
+}
+
+func verifyAssignedCard(expected MachineDevice, devices []MachineDevice) (MachineDevice, error) {
 	matches := 0
 	var current MachineDevice
 	for _, d := range devices {
@@ -335,38 +376,18 @@ func (w *Worker) verifyDevice() error {
 			current = d
 		}
 	}
-	if err != nil {
-		var partial *acceleratorProbeError
-		if !errors.As(err, &partial) || partial.failed(expected.Platform) {
-			return reject("device_probe_unavailable", errors.New("device inventory probe unavailable before launch"))
-		}
-	}
-	// Background observation expiry withholds new queue admission, but is
-	// not a device fault. This direct launch probe can establish recovery for
-	// an already assigned attempt. Its current error, exact identity and
-	// current health reason still fence execution below; saved policy and
-	// identity refusals remain independent of observation freshness.
+	// A direct launch probe can establish recovery from an expired observation.
+	// Saved policy and identity refusals still fence an assigned attempt.
 	if expected.Reason != "" && expected.Reason != "device_probe_unavailable" {
-		return reject(expected.Reason, errors.New(rejectionMessages[expected.Reason]))
+		return current, reject(expected.Reason, errors.New(rejectionMessages[expected.Reason]))
 	}
 	if matches != 1 {
-		return reject("device_identity_mismatch", errors.New("device runtime mapping no longer matches saved identity"))
+		return current, reject("device_identity_mismatch", errors.New("device runtime mapping no longer matches saved identity"))
 	}
 	if current.Reason != "" {
-		return reject(current.Reason, errors.New(rejectionMessages[current.Reason]))
+		return current, reject(current.Reason, errors.New(rejectionMessages[current.Reason]))
 	}
-	if expected.Platform == "cuda" {
-		ordinal := cudaPCIOrdinals(devices)[expected.Selector]
-		address := expected.pciBusAddress()
-		if ordinal == "" || expected.cudaOrdinal != "" && ordinal != expected.cudaOrdinal || address != "" && address != current.pciBusAddress() {
-			return reject("device_identity_mismatch", errors.New("CUDA PCI ordinal no longer matches the attempt binding"))
-		}
-		if expected.cudaOrdinal == "" {
-			expected.cudaOrdinal, expected.pciAddress = ordinal, current.pciBusAddress()
-			w.selectedDevice = &expected
-		}
-	}
-	return nil
+	return current, nil
 }
 
 func (w Worker) forAttempt(j Job) (Worker, error) {
@@ -377,7 +398,7 @@ func (w Worker) forAttempt(j Job) (Worker, error) {
 		}
 		w.extensionFingerprint = w.Machine.ExtensionFingerprint
 		w.MemorySource = nil
-		w.selectedDevice = nil
+		w.selectedDevice, w.selectedDevices = nil, nil
 		w.cpuIsolation = true
 		if w.CPUIsolationProbe != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -405,7 +426,7 @@ func (w Worker) forAttempt(j Job) (Worker, error) {
 		if d.ID != ids[0] {
 			continue
 		}
-		w.selectedDevice = &d
+		w.selectedDevice, w.selectedDevices = &d, nil
 		w.Machine = d.machine(w.Machine)
 		w.extensionFingerprint = w.Machine.ExtensionFingerprint
 		w.DeviceBinding = d.Selector
@@ -438,8 +459,7 @@ func (w Worker) forAttempt(j Job) (Worker, error) {
 // A multi-card attempt binds every assigned card: each present, discrete, on
 // one backend and verified against its saved identity before launch.
 func (w Worker) forCards(ids []string) (Worker, error) {
-	cards, sources := []MachineDevice{}, []MemorySource{}
-	measured := true
+	cards := make([]MachineDevice, 0, len(ids))
 	for _, id := range ids {
 		i := slices.IndexFunc(w.Machine.Devices, func(d MachineDevice) bool { return d.ID == id })
 		if i < 0 {
@@ -449,16 +469,21 @@ func (w Worker) forCards(ids []string) (Worker, error) {
 		if d.UnifiedMemory || len(cards) > 0 && d.Platform != cards[0].Platform {
 			return w, reject("gpu_count_unsupported", errors.New("a multi-card attempt needs discrete cards of one backend"))
 		}
-		probe := w
-		probe.selectedDevice = &d
-		if err := probe.verifyDevice(); err != nil {
-			return w, err
-		}
+		cards = append(cards, d)
+	}
+	w.selectedDevice, w.selectedDevices = &cards[0], cards
+	if err := w.verifyDevice(); err != nil {
+		return w, err
+	}
+	cards = w.selectedDevices
+	sources := make([]MemorySource, 0, len(cards))
+	measured := true
+	for _, d := range cards {
 		source, err := NewDeviceMemorySource(d.Platform, d.Selector, d.BudgetGB, 0, d.MemoryMode)
 		if err != nil {
 			return w, err
 		}
-		cards, sources, measured = append(cards, *probe.selectedDevice), append(sources, source), measured && d.MemoryMeasured
+		sources, measured = append(sources, source), measured && d.MemoryMeasured
 	}
 	// Launch admission compares memory_gb with the smallest card's free times
 	// the count: an equal share must fit on every card.
@@ -474,7 +499,6 @@ func (w Worker) forCards(ids []string) (Worker, error) {
 		return least * float64(len(sources)), nil
 	}
 	w.MemoryMeasured = measured
-	w.selectedDevice, w.selectedDevices = &cards[0], cards
 	w.Machine = cards[0].machine(w.Machine)
 	w.Machine.group = slices.Clone(ids)
 	w.extensionFingerprint = w.Machine.ExtensionFingerprint

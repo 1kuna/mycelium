@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -220,6 +221,36 @@ func TestMachineWorkerConcurrentDevicesCPUAndNeighborStop(t *testing.T) {
 			t.Skip("CUDA device-node isolation requires Linux")
 		}
 		checkMachineWorkerDeviceLaunch(t, "sandboxed", "0")
+	})
+	t.Run("second-assigned-ordinal-changed", func(t *testing.T) {
+		devices := make([]MachineDevice, 4)
+		for i := range devices {
+			d := fakeMachineDevices()[0]
+			d.ID, d.Selector, d.pciAddress = fmt.Sprint(i), fmt.Sprintf("GPU-fixture-%d", i), fmt.Sprintf("0000:%02x:00.0", i+1)
+			d.Identity = d.Selector
+			devices[i] = d
+		}
+		probes := 0
+		w := Worker{Machine: Machine{Devices: devices}, InventoryProbe: func(context.Context) ([]MachineDevice, error) {
+			probes++
+			return devices, nil
+		}}
+		bound, err := w.forCards([]string{"0", "2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := bound.deviceEnvironment()
+		if err != nil || env["CUDA_VISIBLE_DEVICES"] != "0,2" {
+			t.Fatalf("initial CUDA binding = %v, %v", env, err)
+		}
+		// Removing the unassigned card between the two assigned cards leaves
+		// the first ordinal unchanged and makes the second point at a neighbor.
+		devices = slices.Delete(slices.Clone(devices), 1, 2)
+		err = bound.verifyDevice()
+		var refusal *rejectionError
+		if !errors.As(err, &refusal) || refusal.code != "device_identity_mismatch" || probes != 2 {
+			t.Fatalf("expected stale-binding refusal and one probe per verification, got %v after %d probes", err, probes)
+		}
 	})
 }
 
