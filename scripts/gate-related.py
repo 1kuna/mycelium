@@ -274,6 +274,9 @@ def select(base):
             packages.setdefault(core_directory, set()).update(incident_tests)
         if path.parent == pathlib.Path('internal/filestore') and not path.exists():
             continue  # The package moved to jobfiles, which selects the replacement tests.
+        if path.parent == pathlib.Path('cmd/statusdoc'):
+            packages.setdefault(pathlib.Path('internal/statusdoc'), set()).add('TestStatusFields')
+            continue
         cli_directory = pathlib.Path('cmd/myce')
         if path.parent == cli_directory or path.parent == pathlib.Path('internal/cli'):
             packages.setdefault(cli_directory, set()).update(
