@@ -117,6 +117,10 @@ func RunLocalSmoke(ctx context.Context, spec Spec, scratch, packageCache string,
 			delete(env, k)
 		}
 	}
+	// The worker writes the shared-input manifest too (#2770 review).
+	if err := bindManagedInputs(work, Job{Spec: spec}, maps.Clone(env), env); err != nil {
+		return err
+	}
 	jobCPUEnvironment(env, nil, spec.Needs.CPUCores)
 	if timeout := spec.wallTimeDuration(); timeout > 0 {
 		var cancel context.CancelFunc

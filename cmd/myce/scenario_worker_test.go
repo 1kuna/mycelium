@@ -340,6 +340,7 @@ entries:
     source: {git: HEAD, paths: [%s]}
     run: {command: [sh, -c, 'snapshot=$(sh run.sh) && printf "%%s\n" "$snapshot" > result.txt']}
     inputs: {input.txt: fixture.txt}
+    shared_inputs: {data: {local: fixture.txt}}
     needs: {cpu_cores: 1, memory_gb: 1}
     targets: [{os: %s, arch: %s, platform: cpu}]
     outputs: {result.txt: results}
@@ -354,7 +355,8 @@ test -z "${MYCE_TOKEN:-}"
 . ./dependency.sh
 cat input.txt
 printf "\n"
-find . -type f -exec cksum {} \; | sort`,
+grep -q '"data"' "$MYCE_BINDINGS_FILE"
+find . -type f ! -name '.myce-bindings-*' -exec cksum {} \; | sort`,
 		"dependency.sh": `test "$(cat input.txt)" = "staged input"`,
 		"input.txt":     "source copy",
 		"fixture.txt":   "staged input",
