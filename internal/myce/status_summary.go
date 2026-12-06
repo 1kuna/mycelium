@@ -390,7 +390,7 @@ func compactHypha(m *Machine, running int, queueRelease string) CompactHypha {
 	}
 	for _, r := range m.EnvironmentReports {
 		if r.State == "building" || r.State == "uploading" {
-			h.Preparing = append(h.Preparing, r.Key+": "+r.State)
+			h.Preparing = append(h.Preparing, "required software: "+r.State)
 		}
 	}
 	return h

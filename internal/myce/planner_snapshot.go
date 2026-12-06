@@ -45,9 +45,8 @@ func (q *Queue) observePlacementHealth(plan placement.Plan, snapshot placement.S
 				continue
 			}
 			for _, route := range targets {
-				reason := route.Barred
-				if reason.Code == "deterministically_failed" && reason.Recipe != "" {
-					key := "recipe/" + id + "/" + reason.Recipe
+				if route.Barred.Code == "deterministically_failed" && route.FailedRecipe != "" {
+					key := "recipe/" + id + "/" + route.FailedRecipe
 					observe(key, HealthAlert{Kind: "environment_recipe_failed", Host: hostID(m), Reason: "deterministic_recipe_failure"})
 				}
 			}

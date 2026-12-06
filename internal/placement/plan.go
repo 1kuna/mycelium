@@ -123,7 +123,6 @@ type Reason struct {
 	Machine    string
 	Device     string
 	Detail     string
-	Recipe     string // Queue observation that explains a failed preparation.
 	Need, Free float64
 	Until      time.Time
 }

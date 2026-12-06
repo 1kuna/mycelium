@@ -79,6 +79,18 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 
 // Pinned reasons survive eviction; cooldown and contact refresh without writes.
 func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
+	t.Run("idle worker", func(t *testing.T) {
+		q, c := fixture(t)
+		check(t, q, machine("worker", "fake"), nil)
+		c.Advance(59 * time.Second)
+		if before := readStatusOptions(t, q, ""); len(before.Jobs) != 0 || before.Machines[0].Suspect {
+			t.Fatal("expected a healthy idle worker before its contact deadline")
+		}
+		c.Advance(2 * time.Second)
+		if summary, machines := readStatusOptions(t, q, ""), readStatusOptions(t, q, "?sections=machines"); !summary.Machines[0].Suspect || !machines.Machines[0].Suspect {
+			t.Errorf("after contact deadline: summary suspect=%t, machines suspect=%t", summary.Machines[0].Suspect, machines.Machines[0].Suspect)
+		}
+	})
 	q, c := fixture(t)
 	m := machine("worker", "fake")
 	check(t, q, m, nil)

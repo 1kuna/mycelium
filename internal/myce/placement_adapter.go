@@ -612,7 +612,7 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, releasedMove bool, now
 						Code: "extension_variant", Machine: view.ID, Detail: "no compatible workload variant runs here"}}
 					continue
 				}
-				reason, _ := q.viewBar(target, view)
+				reason, failedRecipe := q.viewBar(target, view)
 				var reservation placement.Reason
 				if !q.reservationAllows(target, view) {
 					reservation = placement.Reason{Kind: placement.WaitingForRoom, Code: "reservation", Machine: m.ID, Detail: "capacity here is reserved or draining"}
@@ -645,7 +645,7 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, releasedMove bool, now
 				if cpu := q.cpuDemandFor(target, view); cpu != nil {
 					cores = cpu.ChargeCores
 				}
-				routes[device] = placement.TargetFacts{Barred: reason, Reservation: reservation, Preparation: recipe, RequiredRecipes: dependencies,
+				routes[device] = placement.TargetFacts{Barred: reason, Reservation: reservation, FailedRecipe: failedRecipe, Preparation: recipe, RequiredRecipes: dependencies,
 					Resources: placement.TargetResources{Cores: max(1, cores), HostRAM: host, MinRAM: minimum,
 						MinCard: max(n.MinDeviceMemoryGB, target.DeviceMemoryFloorGB), CardHint: card}}
 			}
@@ -1034,12 +1034,13 @@ func (q *Queue) placementTarget(j *Job, m *Machine) *Job {
 	return j
 }
 
-// viewBar checks the lowered job on one view of a machine.
-func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, bool) {
-	hold := func(h *Hold) (placement.Reason, bool) {
+// viewBar checks the lowered job on one view of a machine. A failed recipe's
+// report key goes to health accounting separately from the reason.
+func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, string) {
+	hold := func(h *Hold) (placement.Reason, string) {
 		r := holdWait(h)
 		r.Machine = m.ID
-		return r, true
+		return r, ""
 	}
 	if deviceFaultHostExcluded(c, m) {
 		return hold(newHold("no_eligible_host", "this job previously faulted an accelerator on "+hostID(m)))
@@ -1060,7 +1061,7 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, bool) {
 		return hold(newHold("storage_root", why))
 	}
 	if why := q.diskHeadroomReason(c, m); why != "" {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: "disk_headroom", Machine: m.ID, Detail: why}, true
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "disk_headroom", Machine: m.ID, Detail: why}, ""
 	}
 	if h := q.checkpointTargetAdmission(c, m); h != nil {
 		return hold(h)
@@ -1072,45 +1073,44 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, bool) {
 	// waits for a reading taken after that release (launchCapacityBlocked),
 	// and its own RAM gate must hold the earlier attempt's charge.
 	if q.launchCapacityBlocked(c, m) || q.workerRAMGate(c, m) != nil {
-		return placement.Reason{Kind: placement.WaitingForRoom, Code: "launch_refused", Machine: m.ID, Detail: "the worker refused a launch here for want of free memory; waiting for a new reading"}, true
+		return placement.Reason{Kind: placement.WaitingForRoom, Code: "launch_refused", Machine: m.ID, Detail: "the worker refused a launch here for want of free memory; waiting for a new reading"}, ""
 	}
 	if !q.checkpointReady(c, m) {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: "checkpoint_root", Machine: m.ID, Detail: "waiting for NAS checkpoint storage"}, true
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "checkpoint_root", Machine: m.ID, Detail: "waiting for NAS checkpoint storage"}, ""
 	}
 	if !sharedInputsFit(c.Spec, m) || !toolsFit(c, m) || !nativeNetworkFits(c, m) || !workerDataFits(c.Spec, m) {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: "worker_capability", Machine: m.ID, Detail: "the worker lacks a tool, capability or network isolation it needs"}, true
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "worker_capability", Machine: m.ID, Detail: "the worker lacks a tool, capability or network isolation it needs"}, ""
 	}
 	if c.Spec.Needs.cpuOnly() && cpuIsolationDiagnostic(m.CPUIsolation) == cpuIsolationUnavailable {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: cpuIsolationUnavailable, Machine: m.ID, Detail: cpuTargetReason(m)}, true
+		return placement.Reason{Kind: placement.NeedsOwner, Code: cpuIsolationUnavailable, Machine: m.ID, Detail: cpuTargetReason(m)}, ""
 	}
 	if why := sharedInputCacheReason(c.Spec, m, false); why != "" {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: "shared_input_cache", Machine: m.ID, Detail: why}, true
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "shared_input_cache", Machine: m.ID, Detail: why}, ""
 	}
 	if r := q.blockedEnvironmentReport(c, m); r != nil {
-		return failedPreparation(c, r, m.ID), true
+		return failedPreparation(r, m.ID), r.Key
 	}
 	// Readiness (a built environment, a qualified extension) is the
 	// planner's preparation; only what can never change bars the machine.
 	if !capabilityFits(c, m) || !memorySizingTargetShapeFits(c, m) || !npmNodeLayersAllow(c, m) ||
 		c.CommandDiscovery != nil && !commandDiscoveryAllows(c, m) {
-		return placement.Reason{Kind: placement.CannotRun, Code: "target", Machine: m.ID, Detail: "it can't run on this machine's platform"}, true
+		return placement.Reason{Kind: placement.CannotRun, Code: "target", Machine: m.ID, Detail: "it can't run on this machine's platform"}, ""
 	}
 	if host := hostID(m); q.maintenanceBlocked(host) {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: hostMaintenanceJobHold, Machine: m.ID, Detail: q.maintenanceHold(host).Reason}, true
+		return placement.Reason{Kind: placement.NeedsOwner, Code: hostMaintenanceJobHold, Machine: m.ID, Detail: q.maintenanceHold(host).Reason}, ""
 	}
-	return placement.Reason{}, false
+	return placement.Reason{}, ""
 }
 
-func failedPreparation(j *Job, r *EnvironmentReport, machine string) placement.Reason {
-	reason := placement.Reason{Kind: placement.NeedsYou, Code: "deterministically_failed", Machine: machine, Recipe: r.Key,
-		Detail: environmentFailureReason(*r, j.Spec.Logs != "none")}
+func failedPreparation(r *EnvironmentReport, machine string) placement.Reason {
 	if environmentFailureKind(*r) == "transient" {
-		reason.Kind, reason.Code = placement.Preparing, "waiting_for_builder"
+		reason := placement.Reason{Kind: placement.Preparing, Code: "waiting_for_builder", Machine: machine, Detail: "waiting to retry environment preparation"}
 		if r.RetryAt != nil {
 			reason.Until = *r.RetryAt
 		}
+		return reason
 	}
-	return reason
+	return placement.Reason{Kind: placement.NeedsYou, Code: "deterministically_failed", Machine: machine, Detail: "environment preparation failed"}
 }
 
 // planPlacement plans from a snapshot taken under q.mu, with the physical

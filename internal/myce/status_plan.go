@@ -54,7 +54,7 @@ func (q *Queue) planKey(index *publishedReadIndex, revision uint64) planKey {
 type planContactKey struct{}
 
 func (q *Queue) frozenStatusContact() *Queue {
-	view := &Queue{clock: q.clock}
+	view := &Queue{clock: q.clock, s: q.s, lossTimeouts: q.lossTimeouts}
 	q.freezeContactView(view)
 	view.contactRevision.Store(q.contactRevision.Load())
 	return view
@@ -244,15 +244,15 @@ func (q *Queue) solvePlan(index *publishedReadIndex, contact *Queue) *publishedP
 	for i, start := range p.plan.Starts {
 		p.order[start.Job] = i + 1
 	}
-	p.validUntil = source.planDeadline(p, facts.snapshot)
+	p.validUntil = source.statusDeadline(facts.snapshot.Jobs, p.plan.Waiting)
 	return p
 }
 
-// planDeadline is the first time a time-only input of p changes: a worker's
+// statusDeadline is the first time a time-only input of status changes: a worker's
 // contact allowance or loss timeout, a memory sample's freshness, a
 // cooldown, a stop deadline or a reason's expiry; at most planMaxAge.
-func (q *Queue) planDeadline(p *publishedPlan, snapshot placement.Snapshot) time.Time {
-	now := p.at
+func (q *Queue) statusDeadline(jobs []placement.Job, waiting map[string]placement.Reason) time.Time {
+	now := q.clock.Now()
 	until := now.Add(planMaxAge)
 	at := func(t time.Time) {
 		if t.After(now) && t.Before(until) {
@@ -275,7 +275,7 @@ func (q *Queue) planDeadline(p *publishedPlan, snapshot placement.Snapshot) time
 			at(s.deviceAt.Add(deviceMemorySampleFreshFor))
 		}
 	}
-	for _, j := range snapshot.Jobs {
+	for _, j := range jobs {
 		for _, t := range j.Needs.AvoidUntil {
 			at(t)
 		}
@@ -283,7 +283,7 @@ func (q *Queue) planDeadline(p *publishedPlan, snapshot placement.Snapshot) time
 			at(a.StopDeadline)
 		}
 	}
-	for _, r := range p.plan.Waiting {
+	for _, r := range waiting {
 		at(r.Until)
 	}
 	return until

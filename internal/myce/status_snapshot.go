@@ -908,9 +908,11 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 		return "", err
 	}
 	if contacts, _ := ctx.Value(planContactKey{}).(*Queue); owner && contacts != nil && !read.refreshing {
-		expires := q.clock.Now().Add(planMaxAge)
+		var expires time.Time
 		if read.plan != nil {
 			expires = read.plan.validUntil
+		} else {
+			expires = contacts.statusDeadline(nil, nil)
 		}
 		c.mu.Lock()
 		c.key, c.expires, c.captured, c.read, c.snapshot, c.compact = q.planKey(index, contacts.contactRevision.Load()), expires, captured, read, string(snapshot), string(view)
