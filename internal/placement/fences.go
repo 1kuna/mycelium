@@ -905,11 +905,10 @@ func (h *holder) guarded(now time.Time) bool {
 	return h.job.Guard > 0 && now.Before(h.start.Add(min(h.job.Guard, reclaimMaxGuard)))
 }
 
-// protected is the queue's repeated-preemption protection
-// (preemptionProtected): work stopped twice by production isn't stopped
-// again within the stop grace of its new start.
+// Consumer rank cannot stop a rollout probe. Work stopped twice by
+// production also gets the stop grace of its new start.
 func (p *pass) protected(h *holder) bool {
-	return h.job.PreemptionCount >= 2 && !h.started.IsZero() && p.now.Before(h.started.Add(stopGrace))
+	return h.job.StartProof || h.job.PreemptionCount >= 2 && !h.started.IsZero() && p.now.Before(h.started.Add(stopGrace))
 }
 
 // fewest is the smallest set of candidates, taken in order, whose release
@@ -955,9 +954,6 @@ func (p *pass) stop(plan *Plan, r *room, h *holder, s Stop) {
 // equal-rank head's room starts once lower-tier work releases enough for
 // both). Which stops, if any, do is the release's choice.
 func (p *pass) stoppable(j *Job, r *room, reason Reason) bool {
-	if j.NoPreempt {
-		return false
-	}
 	if freedByStops(reason) {
 		return true
 	}

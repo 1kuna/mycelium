@@ -35,10 +35,9 @@ func (q *Queue) fleetUsefulStart(h *fleetUpgradeHost, m *Machine) *Job {
 	return nil
 }
 
-// Health and RunnerSmoke qualify the service process, not its detached
-// assignment launcher (#1709). Use an ordinary, queue-owned CPU assignment to
-// prove that path, including on an otherwise idle host. There is no scheduler,
-// resource, maintenance, custody or start-authorization exception for the probe.
+// Health and RunnerSmoke qualify the service process. The queue-owned CPU
+// probe also proves its detached assignment launcher (#1709). It uses free
+// capacity ahead of consumer ranking and runs through the usual launch gates.
 func (q *Queue) fleetVerifyStart(h *fleetUpgradeHost) bool {
 	m := q.s.Machines[h.Machine]
 	if m == nil || m.CapabilityProfile == nil || m.Fleet != nil && (m.Fleet.Session != m.Session || !q.fleetCurrent(m.Fleet, m.CapabilityProfile.OS, m.CapabilityProfile.Arch) || fleetHealthIdentity(m.Fleet) != h.StartIdentity) {
@@ -66,10 +65,8 @@ func (q *Queue) fleetVerifyStart(h *fleetUpgradeHost) bool {
 	if h.StartProbe != "" && !q.fleetStartProbeValid(h, m, j) {
 		return false
 	}
-	// Useful work may win ordinary admission ahead of the smoke. A newly
-	// assigned execution reaching Started on this verified session proves the
-	// same start path without waiting for customer work to finish. Retained
-	// pre-upgrade attempts and their replays cannot supply this evidence.
+	// A fresh consumer execution reaching Started on this session can also
+	// prove the launcher. Ignore replays of pre-upgrade attempts.
 	if useful := q.fleetUsefulStart(h, m); useful != nil {
 		if j != nil && !terminal(j.State) {
 			q.cancelJob(j)
@@ -92,7 +89,7 @@ func (q *Queue) fleetVerifyStart(h *fleetUpgradeHost) bool {
 		id := ID()
 		now := q.clock.Now()
 		s := fleetStartProbeSpec(m.ID)
-		q.putJob(id, &Job{ID: id, Spec: s, State: "queued", Queued: now, WaitingSince: now, Checkpoint: q.checkpointPath(id), FileTransport: q.fileCheckpoints, PriorityPolicy: q.priorityMatch(s)})
+		q.putJob(id, &Job{ID: id, Spec: s, State: "queued", Queued: now, WaitingSince: now, Checkpoint: q.checkpointPath(id), FileTransport: q.fileCheckpoints})
 		h.StartProbe = id
 		h.ProgressAt = now
 	}
@@ -145,21 +142,15 @@ func (h *fleetUpgradeHost) startCapacityDeadline() time.Time {
 	return h.StepAt.Add(fleetStepTimeout) // An in-flight deferral written by an older queue.
 }
 
-// Protect the start check during active verification and capacity deferral.
-// One late heartbeat keeps the reservation while the worker refreshes proof
-// of the same runtime. Invalid identities, owner maintenance and expiry fence
-// both reservation and admission.
-func (q *Queue) fleetStartReservation(j *Job) *fleetUpgradeHost {
+// Only a job owned by the active rollout can run outside consumer ranking.
+func (q *Queue) isFleetStartProbe(j *Job) bool {
 	u := q.s.FleetUpgrade
-	if u == nil || u.State != "running" || !fleetProbePending(j) || j.Spec.Name != fleetStartProbeName {
-		return nil
+	if u == nil || u.State != "running" || j.Spec.Name != fleetStartProbeName {
+		return false
 	}
-	for _, h := range u.Hosts {
-		if h.StartProbe == j.ID && (h.Phase == "worker_start" || h.Phase == "deferred" && h.Outcome == FleetHostDeferred) {
-			return h
-		}
-	}
-	return nil
+	return slices.ContainsFunc(u.Hosts, func(h *fleetUpgradeHost) bool {
+		return h.StartProbe == j.ID && (h.Phase == "worker_start" || h.Phase == "deferred" && h.Outcome == FleetHostDeferred)
+	})
 }
 
 // Revisit after the other hosts. A measured shortage keeps the deferred host

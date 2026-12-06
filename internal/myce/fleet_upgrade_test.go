@@ -1,6 +1,8 @@
 package myce
 
 import (
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -127,9 +129,9 @@ func fleetCompleteStartProbe(t *testing.T, q *Queue) {
 	if j.Attempt == 0 {
 		q.clock.(*fakeClock).Advance(time.Nanosecond)
 		reply := check(t, q, *q.s.Machines[h.Machine], nil)
-		// The ordinary scheduler can prefer useful resumed work. Its fresh
-		// Started is equally valid proof; do not finish that customer's job.
-		if offered := reply.Job; offered != nil && offered.ID != j.ID {
+		// Only a fresh execution can supply the proof. Ignore replays of
+		// retained assignments in the check-in reply.
+		if offered := reply.Job; offered != nil && offered.ID != j.ID && !slices.Contains(h.StartBefore, runExecution(offered)) {
 			if err := q.Started(result(offered, true)); err != nil {
 				t.Fatal(err)
 			}
@@ -142,6 +144,9 @@ func fleetCompleteStartProbe(t *testing.T, q *Queue) {
 		t.Fatalf("start probe not assigned: state=%s attempt=%d reason=%s", j.State, j.Attempt, job(t, q, j.ID).Reason)
 	}
 	r := cloneJob(j)
+	if err := q.AuthorizeLaunch(HostLaunch{Machine: r.Machine, Session: r.Session, Kind: "batch", Key: r.ID, Attempt: strconv.Itoa(r.Attempt)}); err != nil {
+		t.Fatal(err)
+	}
 	if err := q.Started(result(&r, true)); err != nil {
 		t.Fatal(err)
 	}

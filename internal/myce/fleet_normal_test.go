@@ -18,6 +18,14 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 			s.Needs.HostMemoryGB = 1
 			s.Resumable = false
 			run := fleetRun(t, q, m, s)
+			var waiting *Job
+			if kind == "normal" {
+				// The next production job needs the retained card and every core.
+				// The scheduler keeps its turn even though it cannot start yet.
+				s.Needs.CPUCores = m.CapabilityProfile.LogicalCPUs
+				s.Needs.MinHostMemoryGB = 1
+				waiting = submit(t, q, s)
+			}
 			urgency := kind
 			if kind == "preparing" || kind == "finalizing" {
 				urgency = "normal"
@@ -113,6 +121,16 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 			}
 			if !h.WorkerDone {
 				t.Fatalf("same-session replacement not verified: %+v", h)
+			}
+			if waiting != nil {
+				if h.StartAccepted == "" || h.StartAccepted != h.StartProbe || job(t, q, waiting.ID).Attempt != 0 {
+					t.Fatal("rollout did not verify the probe while consumer work waited")
+				}
+				fleetTick(t, q)
+				fleetActivate(t, q, c)
+				if u := q.fleetUpgradeStatus(); u.State != "complete" || !q.fleetQueue.Proof.ServiceHealthy || q.fleetQueue.Proof.Version != "v1.0.1" {
+					t.Fatalf("queue upgrade did not complete: %+v", u)
+				}
 			}
 			if kind == "preparing" && got.StartedAt != nil {
 				t.Fatal("upgrade waited for preparation to start the payload")

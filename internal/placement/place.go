@@ -64,13 +64,16 @@ func Place(s Snapshot, clock Clock) Plan {
 		byID[r.m.ID] = r
 	}
 	slices.SortFunc(p.rooms, func(a, b *room) int { return cmp.Compare(a.m.ID, b.m.ID) })
+	var probes []*Job
 	for i := range s.Jobs {
 		j := &s.Jobs[i]
 		p.jobs[j.ID] = j
 		p.tiers[j.ID] = s.Policy.tierIndex(j.Project, j.Class)
 		if a := j.live(); a != nil {
-			p.recordActive(j)
-			p.service[p.serviceKey(j)]++
+			if !j.StartProof {
+				p.recordActive(j)
+				p.service[p.serviceKey(j)]++
+			}
 			if r := byID[a.Machine]; r != nil {
 				r.hold(j, a, p.tiers[j.ID], p.now)
 			}
@@ -83,6 +86,8 @@ func Place(s Snapshot, clock Clock) Plan {
 			plan.Waiting[j.ID] = Reason{Kind: NeedsYou, Code: "needs_you", Detail: j.NeedsYou}
 		case j.Upstream != "":
 			plan.Waiting[j.ID] = Reason{Kind: WaitingUpstream, Code: "upstream", Detail: "waits for " + j.Upstream}
+		case j.StartProof:
+			probes = append(probes, j)
 		default:
 			k := groupKey{p.tiers[j.ID], j.Project}
 			p.groups[k] = append(p.groups[k], j)
@@ -120,6 +125,20 @@ func Place(s Snapshot, clock Clock) Plan {
 		slices.SortFunc(g, compareQueueOrder)
 	}
 	p.memoryStops(&plan)
+	// A probe uses the same admission and capacity accounting as any start.
+	// Give it one fit check on its worker before consumer claims are built.
+	for _, j := range probes {
+		r := byID[j.Needs.Pin.Machine]
+		if r == nil {
+			plan.Waiting[j.ID] = cannot("no_machine", "", "the worker has not reported")
+			continue
+		}
+		if rt, why := p.fit(j, r); why.Kind == "" {
+			p.apply(j, rt, &plan)
+		} else {
+			plan.Waiting[j.ID] = why
+		}
+	}
 	for _, g := range p.groups {
 		for _, j := range g {
 			var open []string
@@ -376,8 +395,10 @@ func (p *pass) apply(j *Job, rt *route, plan *Plan) {
 		plan.Waiting[j.ID] = Reason{Kind: Preparing, Code: "preparing", Machine: r.m.ID, Detail: "its environment is being prepared"}
 		return
 	}
-	p.recordActive(j)
-	p.starts[p.serviceKey(j)]++
+	if !j.StartProof {
+		p.recordActive(j)
+		p.starts[p.serviceKey(j)]++
+	}
 	start := Start{Job: j.ID, Machine: r.m.ID, Platform: rt.platform, Cores: rt.cores, RAM: rt.ram, Card: rt.cardE,
 		PriorPeak: rt.size.prior, Measured: rt.measured, Solitary: rt.alone, MinimumRAM: rt.minRAM, RAMEvidence: cmp.Or(rt.size.evidence, "unknown"), Fence: fence}
 	for _, c := range rt.cards {
