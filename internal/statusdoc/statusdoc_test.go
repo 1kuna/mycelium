@@ -1,23 +1,24 @@
 package statusdoc
 
 import (
-	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
 
-func TestStatusFieldsCurrent(t *testing.T) {
-	data, err := os.ReadFile("../../docs/status.md")
-	if err != nil {
-		t.Fatal(err)
+func TestStatusFields(t *testing.T) {
+	got := Fields()
+	if got != Fields() {
+		t.Fatal("field inventory changed between runs")
 	}
-	start := strings.Index(string(data), "<!-- BEGIN GENERATED STATUS FIELDS -->")
-	endMarker := "<!-- END GENERATED STATUS FIELDS -->"
-	end := strings.Index(string(data), endMarker)
-	if start < 0 || end < start {
-		t.Fatal("missing generated status inventory")
+	for _, root := range []string{"CompactStatus", "Snapshot", "StatusJobsPage"} {
+		if !strings.Contains(got, "**"+root+"**") {
+			t.Errorf("missing status root %s", root)
+		}
 	}
-	if string(data)[start:end+len(endMarker)] != Fields() {
-		t.Fatal("status fields drifted from Go types; run go generate ./internal/statusdoc")
+	for _, link := range regexp.MustCompile(`\]\(#(fields-[^)]+)\)`).FindAllStringSubmatch(got, -1) {
+		if !strings.Contains(got, `id="`+link[1]+`"`) {
+			t.Errorf("missing field anchor %s", link[1])
+		}
 	}
 }

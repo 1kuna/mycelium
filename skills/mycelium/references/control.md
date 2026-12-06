@@ -20,3 +20,9 @@ with exact job IDs and the job's current `pause_revision` as `if_revision`.
 After a lost reply, read the job before sending a new intent. The fenced
 `/control` routes and `control_generation` were removed.
 
+An owner pause survives worker loss and replacement. Explicitly resume a saved
+memory-pressure pause from an older release. For an infrastructure failure
+before main or sidecars started, `myce status JOB_ID` can offer resume once
+custody is released. Use the same ID with `myce resume` or `client.resume()`
+to reuse the retained checkpoint. The queue holds eligible recovery data until
+you resume or cancel.

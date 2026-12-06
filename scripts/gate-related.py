@@ -274,6 +274,9 @@ def select(base):
             packages.setdefault(core_directory, set()).update(incident_tests)
         if path.parent == pathlib.Path('internal/filestore') and not path.exists():
             continue  # The package moved to jobfiles, which selects the replacement tests.
+        if path.parent == pathlib.Path('cmd/statusdoc'):
+            packages.setdefault(pathlib.Path('internal/statusdoc'), set()).add('TestStatusFields')
+            continue
         cli_directory = pathlib.Path('cmd/myce')
         if path.parent == cli_directory or path.parent == pathlib.Path('internal/cli'):
             packages.setdefault(cli_directory, set()).update(
@@ -465,8 +468,9 @@ def select(base):
 # missed on 2026-11-11 (planning digest, status rendering, durable restart).
 # About 12 s of race test time. A canary renamed away fails test-gate-related.py.
 CANARIES = {
-    'internal/statusdoc': ('TestStatusFieldsCurrent',),
-    'internal/myce': ('TestScenario', 'TestStatusReadPlanningEquivalence',
+    'internal/statusdoc': ('TestStatusFields',),
+    'internal/myce': ('TestScenario', 'TestQueueClockSource', 'TestQueueClockLintPolicy',
+                      'TestMovePathRepeatedLeaveIsFree', 'TestMovePathPreviousQueueLeaveIsFree', 'TestStatusReadPlanningEquivalence',
                       'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersCompactStatus',
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',

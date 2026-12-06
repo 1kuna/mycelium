@@ -24,6 +24,11 @@ declare `preemptible: true` so it can restart elsewhere. When writing to a NAS
 yourself, write files in their final folder and publish a small manifest
 last; don't rename fresh folders over SMB.
 
+A past-due stop or sudden loss resumes at the last accepted generation. During
+legacy NAS conversion, the previous verified generation stays authoritative
+until the queue verifies and accepts the replacement. Check
+`last_verified_checkpoint` and `checkpoint_conversion_failure` in job status.
+
 ## Card sharing
 
 Measured single-card jobs can share a card. The queue learns a card charge
