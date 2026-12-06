@@ -465,8 +465,9 @@ def select(base):
 # missed on 2026-11-11 (planning digest, status rendering, durable restart).
 # About 12 s of race test time. A canary renamed away fails test-gate-related.py.
 CANARIES = {
-    'internal/statusdoc': ('TestStatusFieldsCurrent',),
-    'internal/myce': ('TestScenario', 'TestStatusReadPlanningEquivalence',
+    'internal/statusdoc': ('TestStatusFields',),
+    'internal/myce': ('TestScenario', 'TestQueueClockSource', 'TestQueueClockLintPolicy',
+                      'TestMovePathRepeatedLeaveIsFree', 'TestMovePathPreviousQueueLeaveIsFree', 'TestStatusReadPlanningEquivalence',
                       'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersCompactStatus',
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',
