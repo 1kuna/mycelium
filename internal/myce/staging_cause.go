@@ -18,21 +18,22 @@ import (
 // StagingCause names logical inputs and operations, never expanded worker paths
 // or untrusted transport text. The underlying error remains in the local chain.
 type StagingCause struct {
-	Stage          string `json:"stage,omitempty"`
-	PathClass      string `json:"path_class,omitempty"`
-	BytesCopied    int64  `json:"bytes_copied,omitempty"`
-	ExpectedBytes  int64  `json:"expected_bytes,omitempty"`
-	Errno          int    `json:"errno,omitempty"`
-	RequiredBytes  int64  `json:"required_bytes,omitempty"`
-	AvailableBytes int64  `json:"available_bytes,omitempty"`
-	LimitBytes     int64  `json:"limit_bytes,omitempty"`
-	Capacity       string `json:"capacity,omitempty"`
-	Input          string `json:"input,omitempty"`
-	Blob           string `json:"blob,omitempty"`
-	Operation      string `json:"operation"`
-	Error          string `json:"error"`
-	Syscall        string `json:"syscall,omitempty"`
-	Status         int    `json:"status,omitempty"`
+	Reclaim        *CacheReclaimEvidence `json:"cache_reclaim,omitempty"`
+	Stage          string                `json:"stage,omitempty"`
+	PathClass      string                `json:"path_class,omitempty"`
+	BytesCopied    int64                 `json:"bytes_copied,omitempty"`
+	ExpectedBytes  int64                 `json:"expected_bytes,omitempty"`
+	Errno          int                   `json:"errno,omitempty"`
+	RequiredBytes  int64                 `json:"required_bytes,omitempty"`
+	AvailableBytes int64                 `json:"available_bytes,omitempty"`
+	LimitBytes     int64                 `json:"limit_bytes,omitempty"`
+	Capacity       string                `json:"capacity,omitempty"`
+	Input          string                `json:"input,omitempty"`
+	Blob           string                `json:"blob,omitempty"`
+	Operation      string                `json:"operation"`
+	Error          string                `json:"error"`
+	Syscall        string                `json:"syscall,omitempty"`
+	Status         int                   `json:"status,omitempty"`
 }
 
 func (d StagingCause) String() string {
@@ -56,6 +57,9 @@ func (d StagingCause) String() string {
 			text += "; free space on the worker storage volume, use a worker with more disk headroom, or reduce the input size"
 		}
 	}
+	if d.Reclaim != nil {
+		text += d.Reclaim.String()
+	}
 	return text
 }
 
@@ -70,6 +74,7 @@ func (e *stagingError) Unwrap() error { return e.cause }
 type stagingCapacityError struct {
 	required, available, limit int64
 	capacity                   string
+	reclaim                    *CacheReclaimEvidence
 }
 
 func (e *stagingCapacityError) Error() string {
@@ -147,6 +152,7 @@ func withStagingCause(input string, ref FileRef, operation string, err error) er
 			d.Operation = "cache_admission"
 		}
 		d.Error = "cache_space"
+		d.Reclaim = capacity.reclaim
 	}
 	var se *stagingError
 	if errors.As(err, &se) {
@@ -201,6 +207,11 @@ func safeStagingCause(d *StagingCause) *StagingCause {
 	if !contains([]string{"shared_input_cache", "model_snapshot_cache", "file_cache", "disk_free_floor"}, out.Capacity) || out.RequiredBytes < 0 || out.AvailableBytes < 0 || out.LimitBytes < 0 {
 		out.Capacity = ""
 		out.RequiredBytes, out.AvailableBytes, out.LimitBytes = 0, 0, 0
+	}
+	if out.Capacity != "" && out.Error == "cache_space" {
+		out.Reclaim = safeCacheReclaim(out.Reclaim)
+	} else {
+		out.Reclaim = nil
 	}
 	if !contains(strings.Fields("open read write close mkdir mkdirat lstat stat chmod chtimes rename unlink unlinkat remove sync fsync symlink readlink readdir seek truncate"), out.Syscall) {
 		out.Syscall = ""

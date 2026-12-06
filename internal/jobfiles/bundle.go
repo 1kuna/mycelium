@@ -77,9 +77,6 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 	defer root.Close()
 	if _, err := root.Lstat(bundle.Key); err == nil {
 		dir, files, err := c.readyBundle(ctx, root, bundle.Key, bundle)
-		if err == nil && len(bundle.Recovery) != 0 {
-			err = writeRecord(root, filepath.Join(bundle.Key, "recovery.json"), bundle.Recovery)
-		}
 		if err == nil && c.OnReady != nil {
 			c.OnReady(true, files)
 		}

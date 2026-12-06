@@ -74,12 +74,15 @@ func (s *workerStore) pinSharedInput(root, key string) (func(), error) {
 	}
 	pin := sharedInputPin(root, key, s.sharedInputOwnerID())
 	if err = os.MkdirAll(filepath.Dir(pin), 0700); err == nil {
-		// An empty pin has no partial representation: writing the final name
-		// directly avoids orphaned atomic-write temporary files after a crash.
+		// The final name protects custody even if a crash interrupts the job
+		// ID write. No temporary pin is needed.
 		var f *os.File
-		f, err = os.OpenFile(pin, os.O_CREATE|os.O_WRONLY, 0600)
+		f, err = os.OpenFile(pin, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err == nil {
-			err = errors.Join(f.Sync(), f.Close(), syncWorkerDir(filepath.Dir(pin)), syncWorkerDir(filepath.Join(root, "pins")), syncWorkerDir(root))
+			if s.state.Job != nil {
+				_, err = f.WriteString(s.state.Job.ID)
+			}
+			err = errors.Join(err, f.Sync(), f.Close(), syncWorkerDir(filepath.Dir(pin)), syncWorkerDir(filepath.Join(root, "pins")), syncWorkerDir(root))
 		}
 	}
 	return func() { _ = removeSharedInputPin(pin) }, err
@@ -91,6 +94,23 @@ func sharedInputPinned(root, key string) (bool, error) {
 		return false, nil
 	}
 	return len(entries) != 0, err
+}
+
+// Older pins are empty. Their presence still protects the entry.
+func sharedInputPinJobs(root, key string) cacheReclaimJobs {
+	dir := filepath.Join(root, "pins", key)
+	entries, _ := os.ReadDir(dir)
+	var jobs cacheReclaimJobs
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err == nil && cacheReclaimJobID.Match(data) {
+			jobs = append(jobs, string(data))
+		}
+	}
+	return jobs
 }
 
 func (s *workerStore) releaseSharedInputPins() error {

@@ -28,11 +28,13 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 		stageErr = tracedSharedError(ctx, stageErr)
 	}()
 	bundle := jobFileBundle(c, input, nasRoot)
-	recovery, err := json.Marshal(sharedRecoverySource{Input: input, Root: nasRoot, Sources: input.sources, Model: input.model, Hub: input.hub})
-	if err != nil {
-		return "", err
+	if input.model != nil {
+		var err error
+		bundle.Recovery, err = json.Marshal(cachedSnapshot{Input: input, Model: input.model})
+		if err != nil {
+			return "", err
+		}
 	}
-	bundle.Recovery = recovery
 	cache := jobfiles.BundleCache{
 		Cache: jobfiles.Cache{Dir: c.cache.Root, LockDir: filepath.Join(c.cache.Root, "locks"), Now: c.cache.Clock.Now},
 		Fetch: func(ctx context.Context, name string, ref jobfiles.Ref, dest string) error {
@@ -271,11 +273,21 @@ func (c *SharedInputCache) commitBundleReservation(ctx context.Context, path str
 		return err
 	}
 	sortDiskCandidates(candidates.entries)
+	var reclaim CacheReclaimEvidence
+	stage := strings.TrimSuffix(path, ".reservation") + ".partial"
 	for _, candidate := range candidates.entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		removed, _ := candidate.evict(ctx, budgetEviction)
+		if path != "" && candidate.path == stage {
+			continue // Its prefix and remaining bytes belong to this admission.
+		}
+		bytes, sizeErr := cacheEntryAllocation(ctx, candidate.path)
+		removed, err := candidate.evict(ctx, budgetEviction)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		reclaim.record(candidate.path, uint64(max(0, bytes)), removed, errors.Join(err, sizeErr))
 		if removed {
 			err := reserve()
 			if !errors.As(err, &capacity) {
@@ -283,6 +295,7 @@ func (c *SharedInputCache) commitBundleReservation(ctx context.Context, path str
 			}
 		}
 	}
+	capacity.reclaim = &reclaim
 	return capacity
 }
 

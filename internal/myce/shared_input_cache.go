@@ -19,7 +19,7 @@ type SharedInputCache struct {
 	automatic              bool
 	readNAS                func(*os.File, []byte) (int, error)
 	diskProbe              func(string) (DiskReading, error)
-	legacyRecoveryRoot     func() string
+	modelSnapshots         bool
 	Client                 Client
 	mu                     sync.Mutex
 	verified               map[string]string
@@ -36,9 +36,15 @@ type SharedInputCache struct {
 	capacity               *SharedInputCapacity
 }
 
+// Keep the existing on-disk fields for model identity and cached acquisition.
+type cachedSnapshot struct {
+	Input SharedInput    `json:"input"`
+	Model *ModelSnapshot `json:"model,omitempty"`
+}
+
 type sharedEntry struct {
-	Files    FileManifest          `json:"files"`
-	Recovery *sharedRecoverySource `json:"recovery,omitempty"`
+	Files    FileManifest    `json:"files"`
+	Recovery *cachedSnapshot `json:"recovery,omitempty"`
 }
 
 func (c *SharedInputCache) nasPathContext(ctx context.Context, root, relative string) (string, error) {

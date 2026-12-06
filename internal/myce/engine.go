@@ -93,8 +93,6 @@ func startModels(w Worker, dir string) (*modelRuntime, error) {
 	if e := cleanupRecordedProcesses(dir, "engine-*.json", w.Clock); e != nil {
 		return nil, e
 	}
-	// The removed catalog's model cache (MY-69) is left as it is: nothing
-	// here can prove which of its entries are catalog copies.
 	rt := &modelRuntime{availability: w.availability, session: w.Machine.Session, dir: dir, clock: w.Clock}
 	rt.worker = &w
 	rt.secretRoot = w.SecretRoot
