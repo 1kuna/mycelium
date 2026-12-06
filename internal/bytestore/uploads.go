@@ -538,7 +538,9 @@ func (s *Store) writeUploadRecord(name string, data []byte, durable bool) error 
 // the upload is complete and every byte was hashed; a cut keeps its prefix.
 func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Reader) (int64, string, error) {
 	// The request body reports no copy progress; it cancels with ctx.
-	src := requestBody{cancelReader{ctx, body}}
+	// The body stops with ctx but reports no copy progress: progress means
+	// stored bytes, not network reads.
+	src := requestBody{reader{context.WithValue(ctx, progressKey{}, progressFunc(nil)), body}}
 	data := s.uploadPath(info.ID)
 	f, err := os.OpenFile(data, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) && info.Offset == info.Size {
@@ -596,19 +598,6 @@ func endOfBody(src io.Reader) error {
 	default:
 		return err
 	}
-}
-
-// cancelReader stops reading the request body once ctx ends.
-type cancelReader struct {
-	ctx context.Context
-	src io.Reader
-}
-
-func (r cancelReader) Read(p []byte) (int, error) {
-	if r.ctx.Err() != nil {
-		return 0, r.ctx.Err()
-	}
-	return r.src.Read(p)
 }
 
 func (s *Store) verifyUpload(ctx context.Context, ref Ref) error {
