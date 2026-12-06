@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -137,7 +138,7 @@ func nativeCanonical(path string) (string, error) {
 }
 
 func (w Worker) nativeLinuxPolicy(cmd *exec.Cmd, spool, work string, env map[string]string, ports []string) (nativeLinuxPolicy, error) {
-	p := nativeLinuxPolicy{Ephemeral: w.nativeEphemeral, Env: environmentList(env), MetricCgroups: slices.Clone(w.nativeMetricCgroups)}
+	p := nativeLinuxPolicy{Ephemeral: w.nativeEphemeral, MetricCgroups: slices.Clone(w.nativeMetricCgroups)}
 	work, err := nativeCanonical(work)
 	if err != nil {
 		return p, nativeIsolationRefusal("native_isolation_work_root", err)
@@ -272,24 +273,34 @@ func (w Worker) nativeLinuxPolicy(cmd *exec.Cmd, spool, work string, env map[str
 		return p, err
 	}
 	p.Devices, err = w.nativeGPUDevices(env)
-	cards := w.selectedDevices
-	if len(cards) == 0 && w.selectedDevice != nil {
-		cards = []MachineDevice{*w.selectedDevice}
+	if err != nil {
+		return p, err
 	}
+	cards := w.boundCards()
+	if w.Machine.GPU == "cuda" && env["CUDA_VISIBLE_DEVICES"] != "" {
+		// Namespace mounts and Landlock grants expose only the assigned cards.
+		ordinals := cudaPCIOrdinals(cards)
+		if len(ordinals) == 0 {
+			return p, nativeIsolationRefusal("native_isolation_gpu_pci_mapping", nil)
+		}
+		mask := make([]string, 0, len(cards))
+		for _, d := range cards {
+			mask = append(mask, ordinals[d.Selector])
+		}
+		env = maps.Clone(env)
+		env["CUDA_VISIBLE_DEVICES"] = strings.Join(mask, ",")
+	}
+	p.Env = environmentList(env)
 	for _, d := range cards {
 		root := backendFor(d.Platform).nativeReadRoot
 		if root == "" {
 			continue
 		}
-		pci := d.pciAddress
-		if d.pciFact != nil {
-			pci = d.pciFact.address
-		}
-		if pci != "" {
-			p.Read = append(p.Read, filepath.Join(root, normalizePCIAddress(pci)))
+		if pci := d.pciBusAddress(); pci != "" {
+			p.Read = append(p.Read, filepath.Join(root, pci))
 		}
 	}
-	return p, err
+	return p, nil
 }
 
 // Resolve exact nodes using the already selected physical device. An ordinal
@@ -325,24 +336,19 @@ func (w Worker) nativeGPUDevices(env map[string]string) ([]string, error) {
 	}
 	var pci string
 	if w.selectedDevice != nil {
-		pci = w.selectedDevice.pciAddress
-		if w.selectedDevice.pciFact != nil {
-			pci = w.selectedDevice.pciFact.address
-		}
+		pci = w.selectedDevice.pciBusAddress()
 	}
-	for _, d := range w.Machine.Devices {
-		if d.Platform == w.Machine.GPU && (d.Selector == selector || d.ID == w.Machine.Device) {
-			pci = d.pciAddress
-			if d.pciFact != nil {
-				pci = d.pciFact.address
+	if pci == "" {
+		for _, d := range w.Machine.Devices {
+			if d.Platform == w.Machine.GPU && (d.Selector == selector || d.ID == w.Machine.Device) {
+				pci = d.pciBusAddress()
+				break
 			}
-			break
 		}
 	}
 	if pci == "" {
 		return nil, nativeIsolationRefusal("native_isolation_gpu_pci_mapping", nil)
 	}
-	pci = normalizePCIAddress(pci)
 	if nodes := backendFor(w.Machine.GPU).nativeNodes; nodes != nil {
 		return nodes(pci, acceleratorNodeProbe{readFile: os.ReadFile, glob: filepath.Glob, evalSymlinks: filepath.EvalSymlinks})
 	}

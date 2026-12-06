@@ -20,7 +20,6 @@ type acceleratorBackend struct {
 	memoryCommand, memorySelectorFlag string
 	liveFreeMemory                    func(context.Context, func(context.Context, string, ...string) ([]byte, error)) (float64, error)
 	attemptMemory                     func(Worker, context.Context, map[int]bool, memoryFS, *float64, ...map[int]bool) (float64, bool, error)
-	resolveDevice                     func(context.Context, string) (string, error)
 
 	hostOS, hostArch          string
 	telemetryPendingSource    string
@@ -60,7 +59,7 @@ func init() {
 			memoryCommand: "nvidia-smi", memorySelectorFlag: "--id=",
 			platform: "cuda", pciVendor: "0x10de", extensionDevice: "cuda:0", resourceName: "NVIDIA (CUDA)",
 			autoUnifiedMemory: true, isolateTiers: true, multipleDevices: true, unifiedProcessAdmission: true,
-			resolveDevice: ResolveCUDADevice, attemptMemory: cudaAttemptDeviceMemory,
+			attemptMemory:  cudaAttemptDeviceMemory,
 			nativeReadRoot: "/proc/driver/nvidia/gpus", isolationPresence: "dev/nvidiactl",
 			visibleDevicesVariable: "CUDA_VISIBLE_DEVICES", accessNodes: "/dev/nvidia[0-9]*",
 			detect: detectCUDAAccelerator, inventory: cudaAccelerators, liveFreeMemory: cudaFreeMemory,

@@ -27,6 +27,8 @@ Choose the [job class](references/waiting.md#classes-and-preemption) for the wor
 
 Declare genuine requirements so Mycelium can place the job. Use native commands, relative paths, compatible locks and all backends the code supports. Leave memory and CPU sizes to measurement. Declare a minimum only for a hard requirement. Pin only for a concrete architecture or data-residency constraint, with a reason.
 
+CUDA jobs receive integer ordinals in `CUDA_VISIBLE_DEVICES` with `CUDA_DEVICE_ORDER=PCI_BUS_ID`. The ordinals refer to the job’s device view, so a single assigned GPU under native device-node isolation has mask `0`. Let Mycelium set both variables.
+
 Run `myce portability --adapter .mycelium/adapter.yaml --entry NAME` and `myce spec check --resolve --entry NAME .mycelium/adapter.yaml`. Fix gaps the resolver identifies. [Portability recipes](references/portability.md) cover backends, tools and locks.
 
 Check for imports or data files missing from the frozen source scope by running

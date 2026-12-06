@@ -229,31 +229,6 @@ func newDeviceMemorySource(platform, device string, budget, reserve float64, mod
 	}, observedFree...)
 }
 
-// ResolveCUDADevice maps the operator's physical selector to the stable UUID
-// used by both CUDA_VISIBLE_DEVICES and NVIDIA-SMI, regardless of CUDA ordering.
-func ResolveCUDADevice(ctx context.Context, selector string) (string, error) {
-	return resolveCUDADevice(ctx, selector, func(c context.Context, name string, args ...string) ([]byte, error) {
-		probeguard.Check()
-		return exec.CommandContext(c, name, args...).Output()
-	})
-}
-func resolveCUDADevice(ctx context.Context, selector string, command func(context.Context, string, ...string) ([]byte, error)) (string, error) {
-	if selector == "" || strings.ContainsAny(selector, ",\r\n") {
-		return "", errors.New("one CUDA device selector required")
-	}
-	c, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	b, e := command(c, "nvidia-smi", "--id="+selector, "--query-gpu=uuid", "--format=csv,noheader")
-	if e != nil {
-		return "", fmt.Errorf("resolve physical CUDA UUID: %w", e)
-	}
-	uuid := strings.TrimSpace(string(b))
-	if !strings.HasPrefix(uuid, "GPU-") || strings.ContainsAny(uuid, " \t\r\n,") {
-		return "", errors.New("CUDA selector did not resolve to exactly one GPU UUID")
-	}
-	return uuid, nil
-}
-
 // NewHostMemorySource reports live reclaimable RAM after the operator reserve.
 func NewHostMemorySource(reserve float64) (MemorySource, error) {
 	fallback, err := newHostMemorySource(reserve, runtime.GOOS, guardedHardwareReadFile, func(c context.Context, name string, args ...string) ([]byte, error) {

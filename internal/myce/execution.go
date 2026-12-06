@@ -113,7 +113,7 @@ func validateMemberEnv(env map[string]string) error {
 
 // The worker sets these from the attempt's device binding.
 func deviceSelectorEnvironment(name string) bool {
-	return slices.Contains([]string{"CUDA_VISIBLE_DEVICES", "ONEAPI_DEVICE_SELECTOR", "ZE_AFFINITY_MASK", "ZE_ENABLE_PCI_ID_DEVICE_ORDER"}, name)
+	return slices.Contains([]string{"CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "ONEAPI_DEVICE_SELECTOR", "ZE_AFFINITY_MASK", "ZE_ENABLE_PCI_ID_DEVICE_ORDER"}, name)
 }
 
 // Old run descriptions and composed descriptions meet at this one adapter.
