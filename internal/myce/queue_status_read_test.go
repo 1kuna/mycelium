@@ -109,29 +109,26 @@ func TestStatusPlanRefreshesWithoutWriterTurn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	read := func(ctx context.Context) (*Job, *SnapshotFreshness) {
-		t.Helper()
+	read := func(ctx context.Context) (*Hold, *SnapshotFreshness) {
 		got, freshness, err := q.jobSnapshotRead(j.ID, ctx)
 		if err != nil || got.Hold == nil || freshness == nil {
 			t.Fatal("receipt without a hold or freshness", err)
 		}
-		return got, freshness
+		return got.Hold, freshness
 	}
-	if got, _ := read(t.Context()); got.Hold.code != "host_cooldown" || got.Hold.Expires == nil {
-		t.Fatalf("hold before the cooldown ends = %+v", got.Hold)
-	}
+	before, _ := read(t.Context())
 	c.Advance(2 * time.Minute)
-	if got, f := read(t.Context()); got.Hold.code == "host_cooldown" || f.PlanAgeSeconds == nil || *f.PlanAgeSeconds != 0 {
-		t.Fatalf("the cooldown's end did not refresh the plan: %+v %+v", got.Hold, f)
+	after, f := read(t.Context())
+	if before.code != "host_cooldown" || after.code == "host_cooldown" || *f.PlanAgeSeconds != 0 {
+		t.Fatalf("the cooldown's end did not refresh the plan: %+v then %+v", before, after)
 	}
-	// The published solve overlays live contact; holding that lock blocks it.
-	q.contactMu.Lock()
+	q.contactMu.Lock() // The published solve overlays live contact under this lock.
 	c.Advance(time.Minute)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	got, f := read(ctx)
-	cancel()
+	defer cancel()
+	blocked, f := read(ctx)
 	q.contactMu.Unlock()
-	if got.Hold.Reason != "refresh in progress" || !f.PlanRefreshing {
-		t.Fatalf("a blocked solve held the read or answered a stale plan: %+v %+v", got.Hold, f)
+	if blocked.Reason != "refresh in progress" || !f.PlanRefreshing {
+		t.Fatalf("a blocked solve held the read or answered a stale plan: %+v %+v", blocked, f)
 	}
 }

@@ -22,8 +22,6 @@ type fakeClock = workerFakeClock
 const AttemptFilesGrace = 24 * time.Hour
 const diagnosticTailBytes = 64 << 10
 
-const statusCacheLifetime = time.Second
-
 const externalBucketWidth = 15 * time.Minute
 const externalBucketCount = 7*24*4 + 1
 

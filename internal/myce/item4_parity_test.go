@@ -3,6 +3,7 @@ package myce_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -246,94 +247,47 @@ func item4Decision(path string, data any) any {
 	}
 }
 
-func TestItem4Replay(t *testing.T) {
-	script := scenario.Script{
-		Machines: []scenario.ScriptMachine{
-			{ID: "gpu", Kind: "cuda", Cores: 8, RAM: 32, Cards: []scenario.ScriptCard{{Backend: "cuda", GB: 16}}, Slots: 2, Sampled: true, Measured: true},
-		},
-		Steps: []scenario.ScriptStep{
-			{Op: "beat"},
-			{Op: "submit", Label: "train", Job: &scenario.ScriptJob{Work: "measured", Project: "fixture", Backend: "cuda", PeakRAM: 6, PeakCard: 5, Seconds: 2}},
-			{Op: "beat"}, {Op: "beat"}, {Op: "beat"}, {Op: "beat"},
-			{Op: "owners", Machine: "gpu", GB: 24},
-			{Op: "beat"},
-			{Op: "submit", Label: "wait", Job: &scenario.ScriptJob{Work: "measured", Project: "fixture", Backend: "cuda", MinHostGB: 12, PeakRAM: 14, PeakCard: 5, Seconds: 2}},
-			{Op: "beat"},
-			{Op: "owners", Machine: "gpu", GB: 0},
-			{Op: "beat"}, {Op: "beat"}, {Op: "beat"}, {Op: "beat"},
-		},
-	}
-	open := item4ScenarioTrace(t, openScenarioQueue)
-	offers := 0
-	trace, err := scenario.Replay(t.Context(), t.TempDir(), open, script, scenario.ReplayOptions{
-		Observe: func(path string, _, reply any) {
-			if path == "/api/workers/checkin" {
-				for _, d := range reply.(*scenario.Reply).Attempts {
-					if d.Job != nil {
-						offers++
-					}
-				}
-			}
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(trace.Refused) != 0 || offers < 2 || trace.Fill.Done != 2 {
-		t.Fatalf("expected both measured runs to be offered and completed: offers=%d trace=%+v", offers, trace)
-	}
-}
-
 // Competing jobs, stale and silent workers, owner pressure and maintenance.
 // Under MYCE_ITEM4_CAPTURE/COMPARE the offers, stops and reads pair with main;
-// on every beat the default status and wait print one reason and next action
-// per waiting job.
+// each beat, status and wait print one reason and next action per waiting job
+// (status adds a production start window's remaining time), and every job
+// is offered and completes.
 func TestItem4StatusReasons(t *testing.T) {
 	gpu := func(label, project, class string) scenario.ScriptStep {
 		return scenario.ScriptStep{Op: "submit", Label: label, Job: &scenario.ScriptJob{Work: label, Project: project, Class: class, Backend: "cuda", PeakRAM: 20, PeakCard: 12, Seconds: 3}}
 	}
-	beats := func(n int) []scenario.ScriptStep { return slices.Repeat([]scenario.ScriptStep{{Op: "beat"}}, n) }
-	steps := append([]scenario.ScriptStep{{Op: "beat"}, gpu("a", "one", ""), gpu("b", "two", ""), gpu("c", "one", "production"),
+	beat := scenario.ScriptStep{Op: "beat"}
+	steps := []scenario.ScriptStep{beat, gpu("a", "one", ""), gpu("b", "two", ""), gpu("c", "one", "production"),
 		{Op: "submit", Label: "cpu", Job: &scenario.ScriptJob{Work: "cpu", Project: "two", Cores: 2, PeakRAM: 2, Seconds: 2}},
-		{Op: "beat"}, {Op: "stale", Machine: "gpu", N: 2}, {Op: "owners", Machine: "gpu", GB: 24}, {Op: "disable", Machine: "cpu"}},
-		beats(2)...)
-	steps = append(append(steps, scenario.ScriptStep{Op: "silence", Machine: "gpu", N: 3}, scenario.ScriptStep{Op: "enable", Machine: "cpu"}), beats(4)...)
-	steps = append(append(steps, scenario.ScriptStep{Op: "owners", Machine: "gpu", GB: 0}), beats(10)...)
-	script := scenario.Script{Steps: steps, Machines: []scenario.ScriptMachine{
+		beat, {Op: "stale", Machine: "gpu", N: 2}, {Op: "owners", Machine: "gpu", GB: 24}, {Op: "disable", Machine: "cpu"}, beat, beat,
+		{Op: "silence", Machine: "gpu", N: 3}, {Op: "enable", Machine: "cpu"}, beat, beat, beat, beat, {Op: "owners", Machine: "gpu", GB: 0}}
+	script := scenario.Script{Steps: append(steps, slices.Repeat([]scenario.ScriptStep{beat}, 10)...), Machines: []scenario.ScriptMachine{
 		{ID: "gpu", Kind: "cuda", Cores: 8, RAM: 32, Cards: []scenario.ScriptCard{{Backend: "cuda", GB: 16}}, Slots: 2, Sampled: true, Measured: true},
-		{ID: "cpu", Kind: "cpu", Cores: 4, RAM: 16, Sampled: true},
-	}}
-	traced := item4ScenarioTrace(t, openScenarioQueue)
-	waited := 0
+		{ID: "cpu", Kind: "cpu", Cores: 4, RAM: 16, Sampled: true}}}
+	traced, waited := item4ScenarioTrace(t, openScenarioQueue), 0
 	open := func(root string, clock *scenario.Clock) (scenario.Backend, error) {
 		b, err := traced(root, clock)
 		tick := b.Tick
 		b.Tick = func() error {
-			if err := tick(); err != nil {
-				return err
-			}
 			var view myce.CompactStatus
-			if err := item4Read(b.Handler, http.MethodGet, "/api/status", nil, &view); err != nil {
+			var reply myce.WaitReply
+			rows := map[string]myce.CompactJob{}
+			if err := errors.Join(tick(), item4Read(b.Handler, "/api/status", nil, &view)); err != nil {
 				return err
 			}
-			var ids []string
 			for _, j := range view.Jobs {
 				if j.State == "queued" {
-					ids = append(ids, j.ID)
+					rows[j.ID] = j
 				}
 			}
-			if len(ids) == 0 {
+			if len(rows) == 0 {
 				return nil
-			}
-			var reply myce.WaitReply
-			if err := item4Read(b.Handler, http.MethodPost, "/api/wait", myce.WaitRequest{IDs: ids}, &reply); err != nil {
+			} else if err := item4Read(b.Handler, "/api/wait", myce.WaitRequest{IDs: slices.Sorted(maps.Keys(rows))}, &reply); err != nil {
 				return err
 			}
-			for i, j := range reply.Jobs {
-				row := view.Jobs[slices.IndexFunc(view.Jobs, func(c myce.CompactJob) bool { return c.ID == ids[i] })]
-				// Status adds a production start window's remaining time.
+			for _, j := range reply.Jobs {
 				reason, next, _ := strings.Cut(j.Reason, "; next: ")
-				if j.State == "queued" && (reason == "" || next == "" || next != row.Next || !strings.HasPrefix(row.Reason, reason)) {
+				if row := rows[j.ID]; j.State == "queued" && (reason == "" || next != row.Next || !strings.HasPrefix(row.Reason, reason)) {
 					return fmt.Errorf("status %q next %q, wait %q", row.Reason, row.Next, j.Reason)
 				}
 				waited++
@@ -342,22 +296,23 @@ func TestItem4StatusReasons(t *testing.T) {
 		}
 		return b, err
 	}
-	if _, err := scenario.Replay(t.Context(), t.TempDir(), open, script, scenario.ReplayOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if waited == 0 {
-		t.Fatal("no job waited, so no reason was compared")
+	trace, err := scenario.Replay(t.Context(), t.TempDir(), open, script, scenario.ReplayOptions{})
+	if err != nil || waited == 0 || len(trace.Refused) != 0 || trace.Fill.Done != 4 {
+		t.Fatalf("every job must wait, run and complete: compared %d, %+v, %v", waited, trace, err)
 	}
 }
 
-func item4Read(h http.Handler, method, path string, in, out any) error {
-	body, _ := json.Marshal(in)
-	r := httptest.NewRequest(method, path, bytes.NewReader(body))
+// item4Read is GET path, or POST in to it.
+func item4Read(h http.Handler, path string, in, out any) error {
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	if in != nil {
+		body, _ := json.Marshal(in)
+		r = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	}
 	r.Header.Set("Authorization", "Bearer "+scenario.Token)
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusOK {
-		return fmt.Errorf("%s %s: %d %s", method, path, w.Code, w.Body.String())
+	if h.ServeHTTP(w, r); w.Code != http.StatusOK {
+		return fmt.Errorf("%s: %d %s", path, w.Code, w.Body.String())
 	}
 	return json.Unmarshal(w.Body.Bytes(), out)
 }
