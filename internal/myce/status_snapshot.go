@@ -614,9 +614,6 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 			j.Reason = "requeued: disabled by operator; " + j.Reason
 		}
 	default:
-		if mode != rowSummary && j.statusStartup != nil {
-			j.Reason = j.statusStartup.text(v.clock.Now())
-		}
 		if j.State == "paused" && mode != rowPrivate {
 			j.Hold = pauseHold(stored)
 		}
@@ -845,7 +842,7 @@ func (q *Queue) statusFreshness(captured time.Time, read planRead, cached bool) 
 }
 
 // statusCache holds the two documents of the last read without a query, for
-// one committed generation and until its plan, or the samples behind it, age.
+// one committed generation, bounded by plan, contact and startup deadlines.
 type statusCache struct {
 	refresh           chan struct{} // One refresh at a time; see takeRefresh.
 	mu                sync.Mutex
@@ -913,6 +910,11 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 			expires = read.plan.validUntil
 		} else {
 			expires = contacts.statusDeadline(nil, nil)
+		}
+		for _, j := range s.Jobs {
+			if startup := j.statusStartup; startup != nil && startup.cacheDeadline.After(s.Now) && startup.cacheDeadline.Before(expires) {
+				expires = startup.cacheDeadline
+			}
 		}
 		c.mu.Lock()
 		c.key, c.expires, c.captured, c.read, c.snapshot, c.compact = q.planKey(index, contacts.contactRevision.Load()), expires, captured, read, string(snapshot), string(view)
