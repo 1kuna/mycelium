@@ -81,7 +81,7 @@ type workerFileStorePressure struct {
 const blockedFileStoreWriteWindow = 15 * time.Minute
 
 // localFileStorePressure asks the registered worker that shares the queue
-// store's volume to free cache for a write the disk floor recently refused.
+// store's volume to free cache for a write recently refused for disk headroom.
 func (q *Queue) localFileStorePressure(machine, session, volume string) workerFileStorePressure {
 	index := q.publishedReads.Load()
 	base, err := index.diskDemandBase()
@@ -99,10 +99,10 @@ func (q *Queue) localFileStorePressure(machine, session, volume string) workerFi
 	}
 	status := store.capacity()
 	disk, err := store.diskProbe(store.root)
-	if status.Error != "" || err != nil || volume != diskVolumeID(host, disk.Volume) {
+	if status.Error != "" || blocked.headroom > status.quotaFree || err != nil || volume != diskVolumeID(host, disk.Volume) {
 		return workerFileStorePressure{}
 	}
-	target := addDiskBytes(addDiskBytes(status.FloorBytes, status.OpenUploadBytes), blocked.need)
+	target := addDiskBytes(addDiskBytes(status.FloorBytes, status.OpenUploadBytes), blocked.headroom)
 	if target > disk.TotalBytes || target <= disk.FreeBytes {
 		return workerFileStorePressure{}
 	}
