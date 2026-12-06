@@ -46,8 +46,9 @@ type Uploads struct {
 	Admit func(*http.Request, Ref) error
 	// Placed runs after verified bytes reach the store and returns headers
 	// for the response.
-	Placed func(*http.Request, Ref, bool) (http.Header, error)
-	Error  func(http.ResponseWriter, error)
+	Placed       func(*http.Request, Ref, bool) (http.Header, error)
+	Error        func(http.ResponseWriter, error)
+	ObserveWrite func(Ref, string) func(int64)
 }
 
 func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -240,7 +241,18 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 		failure(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
 		return
 	}
-	end, digest, err := u.Store.appendUpload(r.Context(), info, r.Body)
+	body := io.Reader(r.Body)
+	var measured *countedReader
+	var finish func(int64)
+	if u.ObserveWrite != nil {
+		finish = u.ObserveWrite(uploadRef(info), info.MetaData["purpose"])
+		measured = &countedReader{Reader: body}
+		body = measured
+	}
+	end, digest, err := u.Store.appendUpload(r.Context(), info, body)
+	if finish != nil {
+		finish(measured.n)
+	}
 	switch {
 	case errors.Is(err, errExcessUpload):
 		failure(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")

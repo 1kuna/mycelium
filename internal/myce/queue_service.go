@@ -186,6 +186,8 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 		return err
 	}
 	defer q.Close()
+	q.transferLedger = newTransferLedger(c.Database+".transfer-telemetry", q.clock.Now)
+	defer q.transferLedger.close()
 	startupPhase("load_state")
 	if err = configureQueue(ctx, q, false); err != nil {
 		return err

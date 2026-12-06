@@ -60,7 +60,14 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 		}
 		defer in.Close()
 		hooks := sharedInputHooks(ctx)
-		hooks.Read = func(io.Reader) io.Reader { return sharedInputReader{ctx, nasInputReader{in, read}, "source"} }
+		l := client.transferLedger
+		var reader io.Reader = sharedInputReader{ctx, nasInputReader{in, read}, "source"}
+		if l != nil {
+			counted := &transferReader{Reader: reader}
+			reader = counted
+			defer func() { l.record(traffic(ctx, "input").record("nas", "in", ref.SHA256, counted.n.Load())) }()
+		}
+		hooks.Read = func(io.Reader) io.Reader { return reader }
 		opts := jobfiles.InputOptions{
 			Hooks: hooks, Original: original, ResumeUnidentified: resume, TryClone: read == nil,
 			Admit: func(need int64) error {

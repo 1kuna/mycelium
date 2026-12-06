@@ -125,6 +125,7 @@ type state struct {
 	Front    int64               `json:"front"`
 }
 type Queue struct {
+	transferLedger     *transferLedger
 	sharedWriter       *sharedQueueWriter // Set only for an active shared-queue proof turn.
 	uploadLocks        tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
 	diskHost           string             // Physical hostname for co-located disk relief.

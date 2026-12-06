@@ -23,14 +23,15 @@ import (
 // delivery durably before calling Publish, then rechecks the fence when it
 // commits the acknowledgement.
 type Mirror struct {
-	Path, Stage string
-	ReceiptName string
-	Receipt     []byte
-	Files       Manifest
-	Resume      bool // Checkpoint stages retain the predecessor's offset ledger.
-	Open        func(context.Context, Ref) (*os.File, error)
-	SyncDir     func(*os.Root, string) error
-	Progress    func()
+	Path, Stage  string
+	ReceiptName  string
+	Receipt      []byte
+	Files        Manifest
+	Resume       bool // Checkpoint stages retain the predecessor's offset ledger.
+	Open         func(context.Context, Ref) (*os.File, error)
+	SyncDir      func(*os.Root, string) error
+	Progress     func()
+	ObserveWrite func(Ref, int64) func(int64)
 }
 
 func (m Mirror) Publish(ctx context.Context, root *os.Root) error {
@@ -239,7 +240,14 @@ func (m Mirror) copy(ctx context.Context, root *os.Root, src *os.File, dest, led
 		return err
 	}
 	reader := contextReader{ctx, io.NewSectionReader(src, offset.Offset, ref.SizeBytes-offset.Offset)}
-	dst := io.MultiWriter(mirrorProgress{io.NewOffsetWriter(f, offset.Offset), m.Progress}, digest)
+	var out io.Writer = io.NewOffsetWriter(f, offset.Offset)
+	if m.ObserveWrite != nil {
+		finish := m.ObserveWrite(ref, ref.SizeBytes-offset.Offset)
+		measured := &mirrorWritten{Writer: out}
+		out = measured
+		defer func() { finish(measured.n) }()
+	}
+	dst := io.MultiWriter(mirrorProgress{out, m.Progress}, digest)
 	for offset.Offset < ref.SizeBytes {
 		n, err := io.CopyN(dst, reader, min(mirrorBlock, ref.SizeBytes-offset.Offset))
 		if err != nil {
@@ -390,5 +398,16 @@ func (w mirrorProgress) Write(p []byte) (int, error) {
 	if n != 0 && w.progress != nil {
 		w.progress()
 	}
+	return n, err
+}
+
+type mirrorWritten struct {
+	io.Writer
+	n int64
+}
+
+func (w *mirrorWritten) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.n += int64(n)
 	return n, err
 }

@@ -77,9 +77,10 @@ entries:
 		} {
 			requireNoError(t, os.WriteFile(filepath.Join(root, name), []byte(data), 0600))
 		}
+		binary := devTestBinary(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, devTestBinary(t), "spec", "check", "--smoke", "adapter.yaml", "--", "node", "probe.js")
+		cmd := exec.CommandContext(ctx, binary, "spec", "check", "--smoke", "adapter.yaml", "--", "node", "probe.js")
 		cmd.Dir, cmd.Env = root, []string{"HOME=" + root, "PATH=" + os.Getenv("PATH"), "GORACE=atexit_sleep_ms=0"}
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "ENOTCACHED") {
 			t.Fatalf("smoke with an empty npm cache: %v\n%s", err, out)
