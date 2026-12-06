@@ -226,7 +226,7 @@ func (c *SharedInputCache) checkReclaimReferences(ctx context.Context, path, key
 	}
 	request := cacheReferenceRequest{Key: key}
 	if c.modelSnapshots {
-		var declaration sharedRecoverySource
+		var declaration cachedSnapshot
 		if partial {
 			_ = readCustodianJSON(path, "recovery.json", &declaration)
 		} else {

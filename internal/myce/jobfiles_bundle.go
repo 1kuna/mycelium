@@ -28,11 +28,13 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 		stageErr = tracedSharedError(ctx, stageErr)
 	}()
 	bundle := jobFileBundle(c, input, nasRoot)
-	recovery, err := json.Marshal(sharedRecoverySource{Input: input, Root: nasRoot, Sources: input.sources, Model: input.model, Hub: input.hub})
-	if err != nil {
-		return "", err
+	if input.model != nil {
+		var err error
+		bundle.Recovery, err = json.Marshal(cachedSnapshot{Input: input, Model: input.model})
+		if err != nil {
+			return "", err
+		}
 	}
-	bundle.Recovery = recovery
 	cache := jobfiles.BundleCache{
 		Cache: jobfiles.Cache{Dir: c.cache.Root, LockDir: filepath.Join(c.cache.Root, "locks"), Now: c.cache.Clock.Now},
 		Fetch: func(ctx context.Context, name string, ref jobfiles.Ref, dest string) error {

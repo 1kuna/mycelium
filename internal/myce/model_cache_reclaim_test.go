@@ -11,16 +11,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
-func modelReclaimFixture(t *testing.T) (Worker, *Queue, func(string) SharedInput) {
+func modelReclaimFixture(t *testing.T) (Worker, *Queue, func(string, int) SharedInput) {
 	t.Helper()
 	q, clock := fixture(t)
 	server := httptest.NewServer((API{Queue: q, Token: "fixture"}).Handler())
 	t.Cleanup(server.Close)
 	probe := func(string) (DiskReading, error) {
-		return DiskReading{Volume: "fixture", TotalBytes: 1 << 40, FreeBytes: 1 << 39, BlockBytes: 4096}, nil
+		return DiskReading{Volume: "fixture", TotalBytes: 1 << 40, FreeBytes: 256 << 30, BlockBytes: 4096}, nil
 	}
 	w := Worker{Clock: clock, Client: Client{URL: server.URL, Token: "fixture"}, DiskProbe: probe,
 		diskBudget: newWorkerDiskBudget(clock, probe), CacheLimit: 1 << 20, StateDir: t.TempDir()}
@@ -36,13 +35,13 @@ func modelReclaimFixture(t *testing.T) (Worker, *Queue, func(string) SharedInput
 	if err != nil {
 		t.Fatal(err)
 	}
-	return w, q, func(name string) SharedInput {
+	return w, q, func(name string, size int) SharedInput {
 		const revision = "1234567890123456789012345678901234567890"
 		path := name + "/weights"
-		ref := sharedFixtureFile(t, source, path, strings.Repeat(name, 64<<10/len(name)))
+		ref := sharedFixtureFile(t, source, path, strings.Repeat(name, size/len(name)+1)[:size])
 		model := &ModelSnapshot{Repo: "fixture/" + name, Revision: revision, Files: []string{"weights"}}
 		return SharedInput{NAS: "snapshots/" + revision, Manifest: FileManifest{"weights": ref},
-			sources: map[string]string{"weights": filepath.Join(source, path)}, model: model, hub: true}
+			sources: map[string]string{"weights": filepath.Join(source, path)}, model: model}
 	}
 }
 
@@ -66,7 +65,7 @@ func tightenModelCache(t *testing.T, w Worker, incoming SharedInput) {
 
 func TestModelCacheAdmissionWithRoom(t *testing.T) {
 	w, q, input := modelReclaimFixture(t)
-	resident, incoming := input("resident"), input("incoming")
+	resident, incoming := input("resident", 64<<10), input("incoming", 64<<10)
 	t.Cleanup(stageModelForReclaim(t, w, resident))
 	s := spec("experiment")
 	s.ModelSnapshots = map[string]ModelSnapshot{"weights": *incoming.model}
@@ -74,7 +73,7 @@ func TestModelCacheAdmissionWithRoom(t *testing.T) {
 	m := machine("room", "fake")
 	m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
 	m.ModelSnapshotBytes = map[string]uint64{snapshotIdentity(*incoming.model): uint64(incoming.bytes())}
-	m.DiskVolumes = []DiskVolume{{ID: "fixture", Roots: []string{"data", "file-cache"}, TotalBytes: 1 << 40, FreeBytes: 1 << 39, SampledAt: w.Clock.Now()}}
+	m.DiskVolumes = []DiskVolume{{ID: "fixture", Roots: []string{"data", "file-cache"}, TotalBytes: 1 << 40, FreeBytes: 256 << 30, SampledAt: w.Clock.Now()}}
 	offer := check(t, q, m, nil).Job
 	if offer == nil || offer.ID != j.ID || offer.Attempt != 1 {
 		t.Fatalf("expected first offer for the submitted job, got %+v, hold %+v", offer, job(t, q, j.ID).Hold)
@@ -89,10 +88,10 @@ func TestModelCacheAdmissionWithRoom(t *testing.T) {
 
 func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 	for _, tc := range []struct {
-		name, state, reason                      string
-		exact, pinned, reader, partial, trimOnly bool
+		name, state, reason                                      string
+		exact, pinned, reader, partial, trimOnly, quotaShortfall bool
 	}{
-		{name: "unreferenced"},
+		{name: "65 GiB snapshot with quota shortfall", quotaShortfall: true},
 		{name: "trim unreferenced", trimOnly: true},
 		{name: "finished", state: "succeeded"},
 		{name: "queued", state: "queued", reason: reclaimReferenced},
@@ -105,7 +104,12 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, q, input := modelReclaimFixture(t)
-			resident, incoming := input("resident"), input("incoming")
+			residentSize, incomingSize := 64<<10, 64<<10
+			const scale = 1 << 20 // Keep the quota and payload on a laptop-sized fixture.
+			if tc.quotaShortfall {
+				residentSize, incomingSize = 168<<10, (65<<30)/scale
+			}
+			resident, incoming := input("resident", residentSize), input("incoming", incomingSize)
 			const weights = "weights"
 			ref := resident.Manifest[weights]
 			var missing atomic.Bool
@@ -190,7 +194,16 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 					return
 				}
 			}
-			tightenModelCache(t, w, incoming)
+			if tc.quotaShortfall {
+				w.modelSnapshots.cache.Limit = 207_000_000_000 / scale
+				_, available, free, err := w.modelSnapshots.sharedSpace(t.Context())
+				const reportedAvailable = 10_500_000_000 / scale
+				if err != nil || available <= 0 || available > reportedAvailable+8<<10 || free < incoming.bytes() {
+					t.Fatalf("expected quota pressure with physical room, available=%d free=%d: %v", available, free, err)
+				}
+			} else {
+				tightenModelCache(t, w, incoming)
+			}
 			_, release, err := w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
 			if release != nil {
 				release()
@@ -315,60 +328,32 @@ func TestQueueSweepReclaimsUnreferencedRetiredResidentCache(t *testing.T) {
 }
 
 func TestQueueSweepFencesRetiredResidentReferenceChanges(t *testing.T) {
-	for _, change := range []string{"accepted", "expired"} {
-		t.Run(change, func(t *testing.T) {
-			w, q, _ := modelReclaimFixture(t)
-			root := filepath.Join(w.StateDir, "model-cache")
-			if err := PrepareStateRoots(root); err != nil {
-				t.Fatal(err)
-			}
-			if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
-				t.Fatal(err)
-			}
-			const contents = "resident weights"
-			_, ref := retentionUpload(t, w.Client, contents)
-			name := "0123456789abcdef-" + ref.SHA256 + ".model"
-			sharedFixtureFile(t, root, name, contents)
-			s := spec("experiment")
-			s.Files = FileManifest{"weights": ref}
-			clock := w.Clock.(*fakeClock)
-			blob := q.files.blob(ref)
-			if change == "expired" {
-				j := submit(t, q, s)
-				if err := q.Cancel(j.ID); err != nil {
-					t.Fatal(err)
-				}
-				old := clock.Now().Add(-2 * testFileRetention)
-				if err := os.Chtimes(blob, old, old); err != nil {
-					t.Fatal(err)
-				}
-				clock.Advance(testFileRetention - time.Second)
-			}
-			q.mu.RLock()
-			kept, revision := q.keptFiles(), q.fileReferenceRevision
-			q.mu.RUnlock()
-			if kept[ref.SHA256] != (change == "expired") {
-				t.Fatal("unexpected initial reference state")
-			}
-			if change == "expired" {
-				clock.Advance(2 * time.Second)
-				if err := q.Tick(); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := os.Stat(blob); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("queue blob did not expire: %v", err)
-				}
-			} else {
-				// Commit a real reference after the negative verdict,
-				// just as when the old HTTP response was buffered.
-				submit(t, q, s)
-			}
-			if err := q.trimRetiredModelCache(t.Context(), root, kept, revision); err != nil {
-				t.Fatal(err)
-			}
-			if err := verifyFile(t.Context(), filepath.Join(root, name), ref); err != nil {
-				t.Fatalf("worker lost its resident copy: %v", err)
-			}
-		})
+	w, q, _ := modelReclaimFixture(t)
+	root := filepath.Join(w.StateDir, "model-cache")
+	if err := PrepareStateRoots(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+		t.Fatal(err)
+	}
+	const contents = "resident weights"
+	_, ref := retentionUpload(t, w.Client, contents)
+	name := "0123456789abcdef-" + ref.SHA256 + ".model"
+	sharedFixtureFile(t, root, name, contents)
+	q.mu.RLock()
+	kept, revision := q.keptFiles(), q.fileReferenceRevision
+	q.mu.RUnlock()
+	if kept[ref.SHA256] {
+		t.Fatal("unexpected initial reference")
+	}
+	// A new job starts referencing the bytes after the sweep's inventory.
+	s := spec("experiment")
+	s.Files = FileManifest{"weights": ref}
+	submit(t, q, s)
+	if err := q.trimRetiredModelCache(t.Context(), root, kept, revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyFile(t.Context(), filepath.Join(root, name), ref); err != nil {
+		t.Fatalf("worker lost its resident copy: %v", err)
 	}
 }

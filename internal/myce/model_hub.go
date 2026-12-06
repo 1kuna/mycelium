@@ -343,7 +343,7 @@ func (w Worker) resolveHubSnapshot(ctx context.Context, hub *modelHub, m ModelSn
 	for _, f := range m.Files {
 		missing[f] = true
 	}
-	input := SharedInput{NAS: "snapshots/" + m.Revision, Manifest: FileManifest{}, sources: map[string]string{}, hub: true}
+	input := SharedInput{NAS: "snapshots/" + m.Revision, Manifest: FileManifest{}, sources: map[string]string{}}
 	large := map[string]bool{}
 	for _, f := range info.Siblings {
 		if len(m.Files) > 0 && !missing[f.Name] {

@@ -442,11 +442,8 @@ func (w Worker) acquireHeldSnapshot(ctx context.Context, j Job, id string, m Mod
 		return "", nil, false, nil
 	}
 	s := r.Input
-	s.sources, s.model, s.hub = r.Sources, &m, r.Hub
-	if s.hub {
-		s.fetch = func(context.Context, string, string, FileRef) error { return errModelIndexStale }
-	}
-	path, done, err := w.acquireResolvedSnapshot(ctx, j, s, r.Root)
+	s.fetch = func(context.Context, string, string, FileRef) error { return errModelIndexStale }
+	path, done, err := w.acquireResolvedSnapshot(ctx, j, s, "")
 	if errors.Is(err, errModelIndexStale) {
 		return "", nil, false, nil
 	}
