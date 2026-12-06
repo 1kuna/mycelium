@@ -45,7 +45,6 @@ func fixture(t testing.TB) (*Queue, *fakeClock) {
 	q.fileRetention, q.logRetention = testFileRetention, testLogRetention
 	// These fixtures exercise explicit historical operator minimums.
 	q.lossTimeouts = [3]time.Duration{ProductionLossAfter, DeadlineLossAfter, LossAfter}
-	q.s.PublicationHorizon = filePublicationGrace
 	return q, c
 }
 
@@ -486,9 +485,6 @@ func observer() Machine {
 	m.FreeMemoryGB, m.HostAvailableMemoryGB, m.FreeHostMemoryGB = 0, 0, 0
 	return m
 }
-
-// Operator-authored publication window used only by lifecycle fixtures.
-const filePublicationGrace = 6 * time.Hour
 
 func (q *Queue) dbPathForTest(t *testing.T) string {
 	t.Helper()

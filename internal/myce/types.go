@@ -845,18 +845,15 @@ type Checkin struct {
 	ToolInventoryHash    string           `json:"tool_inventory_hash,omitempty"`
 	ToolInventoryVersion uint64           `json:"tool_inventory_version,omitempty"`
 	NASPathReports       []NASPathReport  `json:"nas_path_reports,omitempty"`
-	// Decode in-flight reports from an adjacent worker during queue replacement.
-	CheckpointExpiryProtocol string          `json:"checkpoint_expiry_protocol,omitempty"`
-	CheckpointExpiryReports  json.RawMessage `json:"checkpoint_expiry_reports,omitempty"`
-	AttemptProtocol          string          `json:"attempt_protocol,omitempty"`
-	Attempts                 []AttemptReport `json:"attempts,omitempty"`
-	Recovering               bool            `json:"recovering,omitempty"` // Reconcile custody without offering new work.
-	Started                  bool            `json:"started,omitempty"`
-	RetiredModelReports      json.RawMessage `json:"model_reports,omitempty"` // Previous-release catalog engines (MY-69); ignored.
-	PreviousSession          string          `json:"previous_session,omitempty"`
-	Fresh                    bool            `json:"fresh,omitempty"`
-	Machine                  Machine         `json:"machine"`
-	Running                  *Execution      `json:"running,omitempty"`
+	AttemptProtocol      string           `json:"attempt_protocol,omitempty"`
+	Attempts             []AttemptReport  `json:"attempts,omitempty"`
+	Recovering           bool             `json:"recovering,omitempty"` // Reconcile custody without offering new work.
+	Started              bool             `json:"started,omitempty"`
+	RetiredModelReports  json.RawMessage  `json:"model_reports,omitempty"` // Previous-release catalog engines (MY-69); ignored.
+	PreviousSession      string           `json:"previous_session,omitempty"`
+	Fresh                bool             `json:"fresh,omitempty"`
+	Machine              Machine          `json:"machine"`
+	Running              *Execution       `json:"running,omitempty"`
 }
 type Reply struct {
 	OwnerFreeze                bool                         `json:"owner_freeze,omitempty"`

@@ -786,13 +786,6 @@ func respond(w http.ResponseWriter, v any, err error) {
 			}
 			code = apiError.Code
 			body = map[string]any{"error": message, "code": code}
-			if apiError.Code == "file_store_capacity" {
-				if cause := safeRuntimeCause(apiError.Cause); cause != nil && cause.FileCapacity != nil {
-					body["cause"] = cause
-					snapshot, _ := json.Marshal(cause)
-					log.Printf("event=file_store_capacity cause=%s", snapshot)
-				}
-			}
 			if apiError.Code == "client_rate_limited" {
 				body["code_alias"] = "observation_shed_control_pressure"
 				if observation = apiError.observation; observation != nil {
