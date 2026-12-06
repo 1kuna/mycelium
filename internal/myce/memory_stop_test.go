@@ -111,3 +111,47 @@ func TestXPUForecastRequiresMeasuredOverage(t *testing.T) {
 		})
 	}
 }
+
+func TestUnifiedCUDAForecastSeparatesUnpairedOwnerGrowth(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		free, forecast, ownersGrowth float64
+		want                         string
+	}{
+		{name: "unattributed host drop", free: 92, forecast: -79, ownersGrowth: 171},
+		{name: "measured attempt growth", free: 6, forecast: -8, ownersGrowth: 1, want: "attempt_forecast"},
+		{name: "already below reserve", free: -1, forecast: -172, ownersGrowth: 171, want: "below_reserve"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, clock := fixture(t)
+			m := unifiedCUDAAdmissionMachine()
+			s := spec("experiment")
+			s.Needs.Platform = Platform{Required: []string{"cuda"}}
+			queued := submit(t, q, s)
+			j := r5Start(t, q, machineCheck(t, q, m), queued.ID)
+			observation := AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Started: true}
+			clock.Advance(time.Second)
+			pool := MemoryShadowPool{Name: "ram", CapacityGB: 116, KeepGB: 5, FreeGB: &tc.free, ForecastFreeGB: &tc.forecast,
+				OwnersGB: 24, OwnersForecastGB: 24 + tc.ownersGrowth,
+				Attempts: []MemoryShadowAttempt{{ID: j.ID, Attempt: j.Attempt, ExpectedGB: 21, FootprintGB: shadowGB(0.5), HighWaterGB: 0.5}}}
+			if tc.name == "measured attempt growth" {
+				pool.Attempts[0].FootprintGB, pool.Attempts[0].HighWaterGB = shadowGB(22), 22
+				pool.Attempts[0].Growth = 13.0 / 11
+			}
+			m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, ReactionSeconds: 11, stopForecast: true}
+			if _, err := q.Checkin(Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol,
+				Attempts: []AttemptReport{observation}}); err != nil {
+				t.Fatal(err)
+			}
+			got := job(t, q, j.ID)
+			stop := priorityStop(got)
+			if tc.want == "" {
+				if got.State != "running" || stop != nil {
+					t.Fatalf("unpaired host drop stopped the attempt: %+v", stop)
+				}
+			} else if stop == nil || stop.MemoryPool == nil || stop.MemoryPool.Trigger != tc.want || stop.MemorySample.OwnersPeakGB != pool.OwnersGB {
+				t.Fatalf("expected %s with only observed owner memory, got %+v", tc.want, stop)
+			}
+		})
+	}
+}

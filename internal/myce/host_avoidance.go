@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const hostAvoidanceHold = "host_cooldown"
+const (
+	hostAvoidanceHold       = "host_cooldown"
+	storageFullStagingCause = "input_staging: storage_full"
+)
 
 type HostAvoidance struct {
 	Cause    string        `json:"cause"`
@@ -61,6 +64,15 @@ func (q *Queue) hostCooldown(j *Job, m *Machine) *Hold {
 	h := newHold(hostAvoidanceHold, fmt.Sprintf("%s: %s", hostID(m), active.Cause))
 	h.Expires = &active.Until
 	return h
+}
+
+func storageRetryUntil(j *Job, m *Machine) time.Time {
+	for _, a := range j.HostAvoidance[hostID(m)] {
+		if a.Cause == storageFullStagingCause {
+			return a.Until
+		}
+	}
+	return time.Time{}
 }
 
 func (q *Queue) recordSharedHostStop(j *Job, r Result) {
