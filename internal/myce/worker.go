@@ -1690,6 +1690,7 @@ func (w Worker) Run(stop context.Context) error {
 		return err
 	}
 	defer s.close()
+	defer w.startTransferLedger(s.dir)()
 	if err = w.initAttemptRuntime(stop, s); err != nil {
 		return err
 	}

@@ -362,11 +362,16 @@ func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot
 		if path, done, held, err = w.acquireHeldSnapshot(ctx, j, id, m, expected); err != nil || held {
 			return err
 		}
-		stage := func(input SharedInput, root string) error {
+		l := w.Client.transferLedger
+		t := l.cacheMiss(traffic(ctx, "model"), id)
+		ctx := context.WithValue(ctx, trafficKey{}, t)
+		stage := func(input SharedInput, root, via string) error {
 			input.model = &m
 			// Learn the size before admission so a disk refusal informs placement.
 			w.modelIndex.learn(id, snapshotBytes(input))
-			path, done, err = w.acquireResolvedSnapshot(ctx, j, input, root)
+			source := t
+			source.via = via
+			path, done, err = w.acquireResolvedSnapshot(context.WithValue(ctx, trafficKey{}, source), j, input, root)
 			if err == nil && m.matchesFiles(input.Manifest) {
 				w.modelIndex.record(c.cache.Root, m, input)
 			}
@@ -376,7 +381,7 @@ func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot
 			input, root, localErr := resolveModelSnapshot(ctx, w.ModelRoot, m)
 			switch {
 			case localErr == nil && (expected == "" || input.key() == expected):
-				localErr = stage(input, root)
+				localErr = stage(input, root, "nas")
 				// A matching manifest can still point at a corrupt or vanished blob.
 				if expected == "" || !errors.Is(localErr, jobfiles.ErrIntegrity) && !errors.Is(localErr, fs.ErrNotExist) {
 					return localErr
@@ -401,7 +406,7 @@ func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot
 		if expected != "" && input.key() != expected {
 			return errModelIndexStale
 		}
-		return stage(input, "")
+		return stage(input, "", "upstream")
 	})
 	return path, done, err
 }
@@ -443,6 +448,10 @@ func (w Worker) acquireHeldSnapshot(ctx context.Context, j Job, id string, m Mod
 	}
 	s := r.Input
 	s.fetch = func(context.Context, string, string, FileRef) error { return errModelIndexStale }
+	t := traffic(ctx, "model")
+	t.cache = id
+	t.via = "unknown" // Main no longer persists cached model source provenance.
+	ctx = context.WithValue(ctx, trafficKey{}, t)
 	path, done, err := w.acquireResolvedSnapshot(ctx, j, s, "")
 	if errors.Is(err, errModelIndexStale) {
 		return "", nil, false, nil

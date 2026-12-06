@@ -211,7 +211,7 @@ func (w Worker) publishLegacyFileCheckpoint(ctx context.Context, j Job, parent s
 	ctx = withFileStoreAttempt(ctx, j)
 	for name, ref := range save.Files {
 		if err = w.Client.retryCheckpointTransfer(ctx, retryFileUpload, func(c Client) error {
-			return c.UploadFile(ctx, filepath.Join(stage, name), ref)
+			return c.UploadFile(withTrafficKind(ctx, "checkpoint"), filepath.Join(stage, name), ref)
 		}); err != nil {
 			return 0, err
 		}

@@ -32,7 +32,9 @@ type Transfer struct {
 	Request func(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error)
 	Error   func(*http.Response, string) error
 	// Accepted observes each offset the queue confirms durable.
-	Accepted func(int64)
+	Accepted     func(int64)
+	ObserveBytes func(int64)
+	UploadHit    func(int64)
 }
 
 // Has reports whether the queue stores the exact bytes, restarting their
@@ -64,6 +66,9 @@ func (t Transfer) Has(ctx context.Context, ref Ref, headers map[string]string) (
 // that changed underneath fails with ErrIntegrity.
 func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose string) (err error) {
 	if present, err := t.Has(ctx, ref, nil); err != nil || present {
+		if present && t.UploadHit != nil {
+			t.UploadHit(ref.SizeBytes)
+		}
 		return err
 	}
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
@@ -104,7 +109,10 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 		response, err := t.Request(ctx, http.MethodPatch, endpoint, body, map[string]string{
 			"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent,
 		})
-		body.close()
+		sent := body.close()
+		if t.ObserveBytes != nil {
+			t.ObserveBytes(sent)
+		}
 		if err != nil {
 			return err
 		}
@@ -205,6 +213,7 @@ func (s *uploadSource) verify(ref Ref) error {
 type uploadBody struct {
 	mu     sync.Mutex
 	reader io.Reader
+	n      int64
 }
 
 func (b *uploadBody) Read(p []byte) (int, error) {
@@ -213,13 +222,16 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 	if b.reader == nil {
 		return 0, io.EOF
 	}
-	return b.reader.Read(p)
+	n, err := b.reader.Read(p)
+	b.n += int64(n)
+	return n, err
 }
 
-func (b *uploadBody) close() {
+func (b *uploadBody) close() int64 {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.reader = nil
-	b.mu.Unlock()
+	return b.n
 }
 
 // Download writes a file to dest, continuing from bytes already there. The
@@ -285,7 +297,13 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 			return err
 		}
 	}
-	actual, err := ResumeCopy(ctx, localWriter{io.NewOffsetWriter(f, offset)}, response.Body, ref.SizeBytes, io.NewSectionReader(f, 0, offset), offset)
+	body := io.Reader(response.Body)
+	if t.ObserveBytes != nil {
+		counted := &countedReader{Reader: body}
+		body = counted
+		defer func() { t.ObserveBytes(counted.n) }()
+	}
+	actual, err := ResumeCopy(ctx, localWriter{io.NewOffsetWriter(f, offset)}, body, ref.SizeBytes, io.NewSectionReader(f, 0, offset), offset)
 	if err == nil {
 		if err = f.Sync(); err != nil {
 			err = fmt.Errorf("%w: %w", ErrLocal, err)
@@ -307,5 +325,16 @@ func (w localWriter) Write(p []byte) (int, error) {
 	if err != nil {
 		err = fmt.Errorf("%w: %w", ErrLocal, err)
 	}
+	return n, err
+}
+
+type countedReader struct {
+	io.Reader
+	n int64
+}
+
+func (r *countedReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.n += int64(n)
 	return n, err
 }

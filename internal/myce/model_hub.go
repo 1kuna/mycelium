@@ -198,6 +198,7 @@ func writeFileAtomic(path string, b []byte) error {
 
 // modelHub is the worker's configured hub endpoint and optional credential.
 type modelHub struct {
+	ledger   *transferLedger
 	endpoint *url.URL
 	token    string
 	client   *http.Client
@@ -218,7 +219,7 @@ func (w Worker) modelHub() (*modelHub, error) {
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || !(u.Scheme == "https" || u.Scheme == "http" && loopbackHost(u.Hostname())) {
 		return nil, errors.New("model hub endpoint must be an HTTPS URL")
 	}
-	hub := &modelHub{endpoint: u, client: http.DefaultClient}
+	hub := &modelHub{endpoint: u, client: http.DefaultClient, ledger: w.Client.transferLedger}
 	if w.SecretRoot != "" {
 		if _, err := os.Lstat(filepath.Join(w.SecretRoot, modelHubSecret)); err == nil {
 			secrets, err := readLocalSecrets(w.SecretRoot, map[string]string{"token": modelHubSecret}, w.Client.Token)
@@ -448,7 +449,13 @@ func (h *modelHub) download(ctx context.Context, raw, target string, offset int6
 		_, err = f.Seek(offset, io.SeekStart)
 	}
 	if err == nil {
-		_, err = io.Copy(f, contextReader{ctx, res.Body})
+		var body io.Reader = res.Body
+		if h.ledger != nil {
+			counted := &transferReader{Reader: body}
+			body = counted
+			defer func() { h.ledger.record(traffic(ctx, "model").record("upstream", "in", "", counted.n.Load())) }()
+		}
+		_, err = io.Copy(f, contextReader{ctx, body})
 	}
 	err = errors.Join(err, f.Sync(), f.Close())
 	if err != nil {

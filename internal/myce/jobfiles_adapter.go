@@ -95,7 +95,7 @@ func jobFileGeneration(save FileCheckpoint) jobfiles.Generation {
 	return jobfiles.Generation{Number: save.Generation, Files: save.Files}
 }
 
-func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfiles.Ref) (*os.File, error), progress func()) error {
+func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfiles.Ref) (*os.File, error), progress func(), ledger *transferLedger) error {
 	if j.mirror != nil && deliveryDigest(j) != j.mirror.ManifestSHA256 {
 		return ErrStale
 	}
@@ -112,7 +112,12 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 	groups := map[string]FileManifest{}
 	resume := j.mirror != nil && j.mirror.Kind == localFilesProtocol
 	policy := mirrorPolicy
+	kind, target := "result", deliveryRootID(dest)
+	if j.mirror != nil {
+		target = j.mirror.DestinationID
+	}
 	if resume {
+		kind = "checkpoint"
 		policy = localFilesProtocol
 		groups[j.Spec.Outputs[generationMarker]] = j.OutputRefs
 	} else {
@@ -148,7 +153,7 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 		mirror := jobfiles.Mirror{
 			Path: filepath.Join(base, attempt), Stage: filepath.Join(base, ".delivery-"+attempt),
 			ReceiptName: receiptName, Receipt: receipt, Files: files, Resume: resume,
-			Open: open, SyncDir: syncDeliveryDirectory, Progress: progress,
+			Open: open, SyncDir: syncDeliveryDirectory, Progress: progress, ObserveWrite: ledger.nasMirror(kind, target),
 		}
 		if err := mirror.Publish(context.Background(), root); err != nil {
 			var failed *jobfiles.ResultTransferError
@@ -162,9 +167,9 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 	return nil
 }
 
-func publishOutputDelivery(j Job, previous *FileStore, root string, progress func()) error {
+func publishOutputDelivery(j Job, previous *FileStore, root string, progress func(), ledger *transferLedger) error {
 	if previous == nil {
 		return ErrStale
 	}
-	return publishJobFileMirror(j, root, func(_ context.Context, ref jobfiles.Ref) (*os.File, error) { return previous.Open(ref) }, progress)
+	return publishJobFileMirror(j, root, func(_ context.Context, ref jobfiles.Ref) (*os.File, error) { return previous.Open(ref) }, progress, ledger)
 }
