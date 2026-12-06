@@ -637,6 +637,8 @@ type EnvironmentCache struct {
 	// growToNeed sizes a dev session's cache from what its environments
 	// measure, bounded by the host's room above the disk floor (#1540).
 	growToNeed bool
+
+	packageCache string // Optional submitter package caches, outside worker retention.
 }
 
 const environmentRecentWindow = 24 * time.Hour
@@ -1163,7 +1165,11 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 	// Package installers also honor the operator's safe uv settings, such as the
 	// documented UV_LINK_MODE, but never uv credentials (buildUVVariables).
 	env := c.buildEnvironment()
-	env = append(env, "PIXI_CACHE_DIR="+c.downloadCache("pixi"), "PIXI_NO_PROGRESS=true", "UV_CACHE_DIR="+c.downloadCache("uv"), "UV_HTTP_TIMEOUT=60", "UV_HTTP_RETRIES=3", "UV_PYTHON_INSTALL_DIR="+filepath.Join(partial, "python"), "UV_PROJECT_ENVIRONMENT="+filepath.Join(partial, "venv"))
+	pythonDir := filepath.Join(partial, "python")
+	if c.packageCache != "" {
+		pythonDir = filepath.Join(c.packageCache, "python")
+	}
+	env = append(env, "PIXI_CACHE_DIR="+c.downloadCache("pixi"), "PIXI_NO_PROGRESS=true", "UV_CACHE_DIR="+c.downloadCache("uv"), "UV_HTTP_TIMEOUT=60", "UV_HTTP_RETRIES=3", "UV_PYTHON_INSTALL_DIR="+pythonDir, "UV_PROJECT_ENVIRONMENT="+filepath.Join(partial, "venv"))
 	// The environment carries its own interpreter, with headers, instead of a
 	// host Python that happens to match the version: Triton and other JIT
 	// compilers build C launchers against Python.h at run time, and a distro

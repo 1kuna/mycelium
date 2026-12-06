@@ -37,11 +37,13 @@ myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import
 ```
 
 Smoke stages the worker's source and input overlay in a temporary directory,
-then runs one plain command with local permissions. Use installed tools or a
-project-relative lock that installs on this host, and supply shared inputs
-with `local:` files. Locked installers may download packages. A staging,
-environment or command failure exits nonzero. Smoke needs no queue connection,
-file-store claim or submission.
+then runs one plain command offline on macOS or Linux. Use installed tools or
+a project-relative lock. Supply shared inputs with `local:` files. For locked
+dependencies, pass `--package-cache DIR` before the adapter path and populate
+the relevant `DIR/npm`, `DIR/uv` or `DIR/pixi` package cache with its tool
+beforehand. Put uv-managed Python installations in `DIR/python`. Smoke
+fails on a cache miss and needs no queue connection, file-store claim or
+submission.
 
 ## 3. Save progress
 

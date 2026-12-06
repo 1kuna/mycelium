@@ -15,7 +15,7 @@ import (
 
 func specCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
 	const usage = `usage: myce spec check [--resolve [--files-from DIR] [--inspect-nas] [--entry NAME] [--platform P] [--json]] FILE|ADAPTER
-       myce spec check --smoke [--entry NAME] ADAPTER -- COMMAND [ARG ...]`
+       myce spec check --smoke [--entry NAME] [--package-cache DIR] ADAPTER -- COMMAND [ARG ...]`
 	help := func() {
 		fmt.Fprintln(errOut, usage)
 		fmt.Fprintln(errOut, "Checks YAML or JSON locally. Add --resolve for read-only queue eligibility and dependency checks.")
@@ -34,6 +34,7 @@ func specCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 	f.Usage = help
 	resolve := f.Bool("resolve", false, "ask the queue which targets can run this job (read-only)")
 	smoke := f.Bool("smoke", false, "stage a frozen adapter entry and run a local command")
+	packageCache := f.String("package-cache", "", "local package cache root (requires --smoke)")
 	inspectNAS := f.Bool("inspect-nas", false, "request cached worker NAS existence checks; repeat after a heartbeat for results")
 	filesFrom := f.String("files-from", "", "local folder the job's inputs are submitted from")
 	entry := f.String("entry", "", "adapter entry (default: adapter default)")
@@ -51,7 +52,7 @@ func specCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 		if f.NArg() < 3 || f.Arg(1) != "--" || f.Arg(2) == "" || slices.ContainsFunc(queueOptions, func(name string) bool { return flagSet(f, name) }) {
 			return failure(2, usage)
 		}
-		if err := authoring.SmokeEntry(ctx, f.Arg(0), *entry, f.Args()[2:], out, errOut); err != nil {
+		if err := authoring.SmokeEntry(ctx, f.Arg(0), *entry, *packageCache, f.Args()[2:], out, errOut); err != nil {
 			return &ExitError{1, fmt.Errorf("smoke: %w", err)}
 		}
 		return nil
@@ -60,7 +61,7 @@ func specCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 	if flagSet(f, "platform") {
 		narrowing = []string{*platform}
 	}
-	if f.NArg() != 1 || !*resolve && (*entry != "" || len(narrowing) > 0 || *asJSON || *filesFrom != "" || *inspectNAS) {
+	if f.NArg() != 1 || flagSet(f, "package-cache") || !*resolve && (*entry != "" || len(narrowing) > 0 || *asJSON || *filesFrom != "" || *inspectNAS) {
 		return failure(2, usage)
 	}
 	path := f.Arg(0)

@@ -48,6 +48,43 @@ func TestScenarioWorker(t *testing.T) {
 		}
 		return
 	}
+	t.Run("locked-cache-miss", func(t *testing.T) {
+		for _, tool := range []string{"node", "npm"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				t.Skipf("%s is required for the locked npm smoke scenario", tool)
+			}
+		}
+		registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("offline smoke reached the package registry: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}))
+		defer registry.Close()
+		root := t.TempDir()
+		requireNoError(t, os.Mkdir(filepath.Join(root, "source"), 0700))
+		for name, data := range map[string]string{
+			"adapter.yaml": `project: scenarios
+entries:
+  stage:
+    source: {directory: source}
+    run: {command: [node, probe.js]}
+    environment: {backend: npm, lock_file: package-lock.json}
+`,
+			"source/probe.js": `require("fixture")`,
+			"package.json":    `{"name":"smoke","version":"1.0.0","dependencies":{"fixture":"1.0.0"}}`,
+			"package-lock.json": fmt.Sprintf(`{"name":"smoke","version":"1.0.0","lockfileVersion":3,"packages":{
+"":{"name":"smoke","version":"1.0.0","dependencies":{"fixture":"1.0.0"}},
+"node_modules/fixture":{"version":"1.0.0","resolved":%q}}}`, registry.URL+"/fixture.tgz"),
+		} {
+			requireNoError(t, os.WriteFile(filepath.Join(root, name), []byte(data), 0600))
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, devTestBinary(t), "spec", "check", "--smoke", "adapter.yaml", "--", "node", "probe.js")
+		cmd.Dir, cmd.Env = root, []string{"HOME=" + root, "PATH=" + os.Getenv("PATH"), "GORACE=atexit_sleep_ms=0"}
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "ENOTCACHED") {
+			t.Fatalf("smoke with an empty npm cache: %v\n%s", err, out)
+		}
+	})
 	for _, scenarioName := range []string{"checkpoint-move", "source-staging", "cancel-by-key"} {
 		t.Run(scenarioName, func(t *testing.T) { runDevWorkerScenario(t, scenarioName) })
 	}

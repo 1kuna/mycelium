@@ -7,7 +7,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -17,7 +16,7 @@ import (
 
 // RunLocalSmoke stages a frozen plain-command entry from local files, then
 // runs the caller's command with the main environment on this CPU host.
-func RunLocalSmoke(ctx context.Context, spec Spec, scratch string, copyFile func(context.Context, string, FileRef, string) error, argv []string, out, errOut io.Writer) error {
+func RunLocalSmoke(ctx context.Context, spec Spec, scratch, packageCache string, copyFile func(context.Context, string, FileRef, string) error, argv []string, out, errOut io.Writer) error {
 	if err := lowerExecution(&spec); err != nil {
 		return err
 	}
@@ -53,19 +52,22 @@ func RunLocalSmoke(ctx context.Context, spec Spec, scratch string, copyFile func
 		if !ok {
 			return errors.New("inline lock has no valid platform recipe")
 		}
+		if packageCache != "" {
+			packageCache, err = filepath.Abs(packageCache)
+			if err != nil {
+				return err
+			}
+		}
 		cache := EnvironmentCache{
-			Root: filepath.Join(scratch, "environment"), buildBase: base,
-			Tools: &EnvironmentToolSource{
-				Home: func() (string, error) { return scratch, nil },
-				Probe: ToolBootstrapProbe{Command: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-					cmd := exec.CommandContext(ctx, name, args...)
-					cmd.Dir, cmd.Env = scratch, environmentList(base)
-					return cmd.Output()
-				}},
-				// Use installed backends on the submitter's laptop.
-				Releases: func(string, string) ([]ToolRelease, error) { return nil, nil },
+			Root: filepath.Join(scratch, "environment"), buildBase: maps.Clone(base), packageCache: packageCache,
+			Run: func(ctx context.Context, args []string, dir string, env []string, stdout, stderr io.Writer) error {
+				return runRecordedCommand(ctx, args, dir, env, stdout,
+					commandScope{StateDir: dir, Stderr: stderr, offline: true}, "build-state.json")
 			},
 		}
+		cache.buildBase["UV_OFFLINE"] = "1"
+		cache.buildBase["UV_PYTHON_DOWNLOADS"] = "never"
+		cache.buildBase["PIXI_OFFLINE"] = "true"
 		path, release, err := cache.Acquire(ctx, recipe)
 		if err != nil {
 			if log, openErr := os.Open(filepath.Join(cache.Root, recipe.Key+".build.log")); openErr == nil {
@@ -121,7 +123,7 @@ func RunLocalSmoke(ctx context.Context, spec Spec, scratch string, copyFile func
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	err = runRecordedCommand(ctx, spec.Run.Command, spec.Run.Workdir, environmentList(env), out, commandScope{StateDir: scratch, Stderr: errOut}, "smoke-state.json")
+	err = runRecordedCommand(ctx, spec.Run.Command, spec.Run.Workdir, environmentList(env), out, commandScope{StateDir: scratch, Stderr: errOut, offline: true}, "smoke-state.json")
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

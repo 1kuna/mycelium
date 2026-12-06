@@ -13,7 +13,7 @@ import (
 )
 
 // SmokeEntry freezes the same bytes as run, entirely in private local scratch.
-func SmokeEntry(ctx context.Context, adapter, entry string, argv []string, out, errOut io.Writer) (smokeErr error) {
+func SmokeEntry(ctx context.Context, adapter, entry, packageCache string, argv []string, out, errOut io.Writer) (smokeErr error) {
 	p, root, data, err := ReadAdapterEntry(adapter, entry, nil)
 	if err != nil {
 		return err
@@ -32,7 +32,11 @@ func SmokeEntry(ctx context.Context, adapter, entry string, argv []string, out, 
 			return fmt.Errorf("shared input %q requires a local file for smoke", name)
 		}
 	}
-	ctx = jobfiles.WithLocalSourceGit(ctx, []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1"})
+	git, err := myce.OfflineCommand([]string{"git"})
+	if err != nil {
+		return err
+	}
+	ctx = jobfiles.WithLocalSourceGit(ctx, git, []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1"})
 	plan, err := PlanSubmission(ctx, root, p, data, nil, nil, SubmissionOverrides{})
 	if err != nil {
 		return err
@@ -54,7 +58,7 @@ func SmokeEntry(ctx context.Context, adapter, entry string, argv []string, out, 
 	if err != nil {
 		return err
 	}
-	return myce.RunLocalSmoke(ctx, frozen.Spec, scratch, func(ctx context.Context, key string, ref myce.FileRef, dest string) error {
+	return myce.RunLocalSmoke(ctx, frozen.Spec, scratch, packageCache, func(ctx context.Context, key string, ref myce.FileRef, dest string) error {
 		file, ok := frozen.Uploads[key]
 		if !ok {
 			return fmt.Errorf("no local bytes for %q", key)

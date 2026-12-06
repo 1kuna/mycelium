@@ -191,7 +191,11 @@ func (c *EnvironmentCache) installNPM(ctx context.Context, r EnvironmentRecipe, 
 		return err
 	}
 	list := environmentList(build)
-	if err := run(ctx, []string{"npm", "ci", "--cache", c.downloadCache("npm"), "--prefer-offline", "--no-audit", "--no-fund"}, dir, list, out, out); err != nil {
+	cachePolicy := "--prefer-offline"
+	if c.buildBase != nil {
+		cachePolicy = "--offline"
+	}
+	if err := run(ctx, []string{"npm", "ci", "--cache", c.downloadCache("npm"), cachePolicy, "--no-audit", "--no-fund"}, dir, list, out, out); err != nil {
 		return err
 	}
 	node, err := c.nodeVersion(ctx, list, dir)

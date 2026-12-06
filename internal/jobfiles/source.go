@@ -30,17 +30,21 @@ type Source struct {
 
 type localSourceGitKey struct{}
 
-// WithLocalSourceGit limits source Git processes to an explicit environment
+type localSourceGit struct {
+	argv, env []string
+}
+
+// WithLocalSourceGit runs source Git through a caller-supplied offline launcher
 // and disables transports so reading objects in a partial clone stays local.
-func WithLocalSourceGit(ctx context.Context, env []string) context.Context {
-	return context.WithValue(ctx, localSourceGitKey{}, env)
+func WithLocalSourceGit(ctx context.Context, argv, env []string) context.Context {
+	return context.WithValue(ctx, localSourceGitKey{}, localSourceGit{argv: argv, env: env})
 }
 
 func sourceGit(ctx context.Context, args ...string) *exec.Cmd {
-	if env, ok := ctx.Value(localSourceGitKey{}).([]string); ok {
-		args = append([]string{"-c", "protocol.allow=never", "-c", "core.fsmonitor=false"}, args...)
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Env = env
+	if local, ok := ctx.Value(localSourceGitKey{}).(localSourceGit); ok {
+		argv := append(slices.Clone(local.argv), "-c", "protocol.allow=never", "-c", "core.fsmonitor=false")
+		cmd := exec.CommandContext(ctx, argv[0], append(argv[1:], args...)...)
+		cmd.Env = local.env
 		return cmd
 	}
 	return exec.CommandContext(ctx, "git", args...)
