@@ -122,14 +122,14 @@ func (q *Queue) offLimitsReleaseWait(j *Job, now time.Time) bool {
 	if j.State != "stopping" || j.StartedAt != nil || j.Spec.Priority != "production" || j.Spec.StartBy == nil || absoluteStartBy(j) || cancelled(j) {
 		return false
 	}
-	return withinReleaseWaitBound(j, now) && q.offLimitsRoute(j)
+	return now.Before(releaseWaitDeadline(j)) && q.offLimitsRoute(j)
 }
 
-// withinReleaseWaitBound reports whether now is less than
-// MaxProductionStartWindow after the current attempt's stop request.
-func withinReleaseWaitBound(j *Job, now time.Time) bool {
-	c := currentAttemptCopy(j)
-	return c != nil && c.StopRequestedAt != nil && now.Before(c.StopRequestedAt.Add(MaxProductionStartWindow))
+func releaseWaitDeadline(j *Job) time.Time {
+	if c := currentAttemptCopy(j); c != nil && c.StopRequestedAt != nil {
+		return c.StopRequestedAt.Add(MaxProductionStartWindow)
+	}
+	return time.Time{}
 }
 
 // withdrawnOfferGivenUp reports whether a withdrawn, never-started production
@@ -182,7 +182,7 @@ func (q *Queue) maintainStartDeadlines() {
 			waiting := q.offLimitsReleaseWait(j, now)
 			if j.StartCapacityWaiting != waiting {
 				q.touchJob(j.ID)
-				if j.StartCapacityWaiting && !q.offLimitsRoute(j) && j.Spec.StartBy != nil && withinReleaseWaitBound(j, now) {
+				if j.StartCapacityWaiting && !q.offLimitsRoute(j) && j.Spec.StartBy != nil && now.Before(releaseWaitDeadline(j)) {
 					// The route came back before the release arrived and within
 					// the pause bound. Give the release the relative budget
 					// again, as a queued wait gets. Past the bound, the expired
@@ -284,10 +284,16 @@ func (q *Queue) startupReleaseHold(host string) Hold {
 // statusStartup reports the startup clock from lifecycle facts.
 func (q *Queue) statusStartup(j *Job) *StatusStartup {
 	paused := q.startCapacityPaused(j)
-	if paused || q.startupPending(j) {
-		return &StatusStartup{StartBy: *j.Spec.StartBy, StartWindow: j.StartWindow, StartCapacityBudget: startCapacityBudget(j), StartCapacityWaiting: paused}
+	if !paused && !q.startupPending(j) {
+		return nil
 	}
-	return nil
+	s := &StatusStartup{StartBy: *j.Spec.StartBy, StartWindow: j.StartWindow, StartCapacityBudget: startCapacityBudget(j), StartCapacityWaiting: paused}
+	if !paused {
+		s.cacheDeadline = s.StartBy
+	} else if q.offLimitsReleaseWait(j, q.clock.Now()) {
+		s.cacheDeadline = releaseWaitDeadline(j)
+	}
+	return s
 }
 
 // startEligibleHosts lists the physical hosts whose policy and capacity could

@@ -52,6 +52,24 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 	if strings.Contains(strings.ToLower(html), "authorization") || strings.Contains(strings.ToLower(html), "myce_token") {
 		t.Error("refresh script must not read or send the fleet token")
 	}
+
+	q, c := fixture(t)
+	m, _ := singleRouteOffer(t, q, spec("production"))
+	for _, path := range []string{"/", "/?jobs=recent"} {
+		if count := strings.Count(statusViewResponse(t, q, path), "left to start"); count != 1 {
+			t.Errorf("%s rendered %d startup countdowns, want 1", path, count)
+		}
+	}
+
+	takeOffLimits(t, q, m, "host")
+	c.Advance(MaxProductionStartWindow - time.Second)
+	if body := statusViewResponse(t, q, "/"); !strings.Contains(body, "paused for capacity") {
+		t.Fatal("startup clock should pause while release is pending")
+	}
+	c.Advance(2 * time.Second)
+	if body := statusViewResponse(t, q, "/"); !strings.Contains(body, "0s left to start") || strings.Contains(body, "paused for capacity") {
+		t.Error("startup clock should resume after the release wait expires")
+	}
 }
 
 // The usage page is the default page plus charts: same document and counts,

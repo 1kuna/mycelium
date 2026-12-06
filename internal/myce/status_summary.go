@@ -287,6 +287,7 @@ type StatusStartup struct {
 	StartWindow          time.Duration `json:"start_window"`
 	StartCapacityBudget  time.Duration `json:"start_capacity_budget"`
 	StartCapacityWaiting bool          `json:"start_capacity_waiting,omitempty"`
+	cacheDeadline        time.Time
 }
 
 type CompactJob struct {
