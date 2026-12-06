@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
@@ -118,7 +118,7 @@ func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
 		name := save(2)
 		write(name+".tmp", []byte(`{"myce_checkpoint":{"generation":2},"value":3}`))
 		replaced := false
-		copyCtx := jobfiles.WithCopyProgress(ctx, func() {
+		copyCtx := bytestore.WithProgress(ctx, func() {
 			if !replaced {
 				if err := os.Rename(filepath.Join(view, name+".tmp"), filepath.Join(view, name)); err != nil {
 					t.Fatal(err)
@@ -127,7 +127,7 @@ func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
 			}
 		})
 		_, err := w.publishCompatibleCheckpoint(copyCtx, j)
-		if !replaced || !errors.Is(err, jobfiles.ErrIntegrity) {
+		if !replaced || !errors.Is(err, bytestore.ErrIntegrity) {
 			t.Fatalf("replaced = %v, conversion error = %v", replaced, err)
 		}
 		report := AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session,
@@ -281,7 +281,7 @@ else:
 			if storedMigration.ResumeFiles == nil {
 				t.Fatal("small migration did not select its accepted generation")
 			}
-			if err := dev.Queue.files.verify(ctx, storedMigration.ResumeFiles.Files[generationMarker]); err != nil {
+			if err := dev.Queue.files.Has(storedMigration.ResumeFiles.Files[generationMarker]); err != nil {
 				t.Fatalf("small migration did not use the queue store: %v", err)
 			}
 			predecessor := machine("previous-worker", "fake")

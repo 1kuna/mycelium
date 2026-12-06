@@ -46,7 +46,7 @@ func (q *Queue) resolveFileInputs(parent context.Context, req ResolveRequest, re
 	q.mu.Unlock()
 	var check func(context.Context, FileRef) error
 	if store != nil {
-		check = store.verify // read-only; never the manifest publication fsync
+		check = func(_ context.Context, ref FileRef) error { return store.Has(ref) } // read-only; never the manifest publication fsync
 	}
 	resolveFileChecks(parent, report.FileInputs, verify, check, slot)
 	for _, input := range report.FileInputs {

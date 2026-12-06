@@ -6,13 +6,11 @@ import (
 	"log"
 	"maps"
 	"time"
-
-	"mycelium/internal/jobfiles"
 )
 
 // Finished jobs' files are kept for 3 days, then reclaimed (MY-47). An explicit
 // zero keeps every file.
-const DefaultFileRetention = jobfiles.FinishedFilesRetention
+const DefaultFileRetention = 72 * time.Hour
 
 // Stored on job records by the previous release's collector. Kept so either
 // release reads the other's records; this release no longer writes it.
@@ -257,12 +255,17 @@ func (q *Queue) fileExpiryDeadline(j *Job) time.Time {
 	return q.jobFileRetentionDeadline(j)
 }
 
+// A pending mirror or an unreleased attempt keeps files past the finish.
 func (q *Queue) jobFileRetentionDeadline(j *Job) time.Time {
-	return jobfiles.Retention{
-		Age: q.jobFileRetention(j), FinishedAt: j.FinishedAt, Finished: terminal(j.State),
-		HasFiles: hasJobFiles(j), Expired: j.FilesExpired, PendingCopy: checkpointMirrorsPending(j),
-		PendingExit: j.Spec.localFirst() && attemptReleasePending(j),
-	}.Deadline(q.clock.Now())
+	age := q.jobFileRetention(j)
+	switch {
+	case age == 0 || !terminal(j.State) || !hasJobFiles(j) || j.FilesExpired || checkpointMirrorsPending(j) ||
+		j.Spec.localFirst() && attemptReleasePending(j):
+		return time.Time{}
+	case j.FinishedAt == nil:
+		return q.clock.Now()
+	}
+	return j.FinishedAt.Add(age)
 }
 
 // Runs under q.mu after a committed project-policy change. Re-derives expiry

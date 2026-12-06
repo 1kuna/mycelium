@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 type nasInputReader struct {
@@ -41,10 +41,10 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 		return err
 	}
 	ref := FileRef{SizeBytes: original.Size()}
-	var declared *jobfiles.Ref
+	var declared *bytestore.Ref
 	if expected != nil {
 		ref = *expected
-		identity := jobfiles.Ref(ref)
+		identity := bytestore.Ref(ref)
 		declared = &identity
 	}
 	traceSharedFile(ctx, ref)
@@ -61,7 +61,7 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 		defer in.Close()
 		hooks := sharedInputHooks(ctx)
 		hooks.Read = func(io.Reader) io.Reader { return sharedInputReader{ctx, nasInputReader{in, read}, "source"} }
-		opts := jobfiles.InputOptions{
+		opts := bytestore.InputOptions{
 			Hooks: hooks, Original: original, ResumeUnidentified: resume, TryClone: read == nil,
 			Admit: func(need int64) error {
 				_, free, err := inputCacheBudget(filepath.Dir(target), 0, 0, nil, 0)
@@ -72,7 +72,7 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 			},
 		}
 		resume = true
-		_, err = jobfiles.CopyInput(ctx, in, target, declared, opts)
+		_, err = bytestore.CopyInput(ctx, in, target, declared, opts)
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			observeStorageContext(ctx, &os.PathError{Op: "read", Path: source, Err: io.ErrUnexpectedEOF})
 		}
@@ -81,8 +81,8 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 }
 
 // sharedInputHooks measure and trace each phase of one input copy.
-func sharedInputHooks(ctx context.Context) jobfiles.DownloadHooks {
-	return jobfiles.DownloadHooks{
+func sharedInputHooks(ctx context.Context) bytestore.InputHooks {
+	return bytestore.InputHooks{
 		Stage: func(stage string) func(error) {
 			switch stage {
 			case "read":

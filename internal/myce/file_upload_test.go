@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/bytestore"
 )
 
 func uploadTestServer(t *testing.T) (*Queue, *httptest.Server) {
@@ -110,7 +110,7 @@ func TestReleasedCheckpointPatchCompletesAfterStopGrace(t *testing.T) {
 	}
 	data := []byte("final checkpoint bytes")
 	hash, headers := declaredUploadHeaders(data, "checkpoint")
-	if reply := request(http.MethodPost, filestore.UploadPath, nil, 0, headers); reply.Code != http.StatusCreated {
+	if reply := request(http.MethodPost, bytestore.UploadPath, nil, 0, headers); reply.Code != http.StatusCreated {
 		t.Fatalf("start upload: HTTP %d %s", reply.Code, reply.Body)
 	}
 	var read bool
@@ -126,7 +126,7 @@ func TestReleasedCheckpointPatchCompletesAfterStopGrace(t *testing.T) {
 			machineCheck(t, q, m)
 		}
 	}}
-	reply := request(http.MethodPatch, filestore.UploadPath+hash, body, int64(len(data)), map[string]string{
+	reply := request(http.MethodPatch, bytestore.UploadPath+hash, body, int64(len(data)), map[string]string{
 		"Content-Type": "application/offset+octet-stream", "Upload-Offset": "0",
 	})
 	if !read || reply.Code != http.StatusNoContent || reply.Header().Get("Upload-Offset") != strconv.Itoa(len(data)) {
@@ -135,7 +135,7 @@ func TestReleasedCheckpointPatchCompletesAfterStopGrace(t *testing.T) {
 	if pending := job(t, q, run.ID); pending.State != "stopping" || pending.Attempt != run.Attempt || !pending.ReleaseConfirmed {
 		t.Fatalf("PATCH outlived its file custody: state=%s attempt=%d released=%t", pending.State, pending.Attempt, pending.ReleaseConfirmed)
 	}
-	if err := q.files.verify(t.Context(), filestore.RefOf(data)); err != nil {
+	if err := q.files.Has(bytestore.RefOf(data)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -148,7 +148,7 @@ func TestSlowFinalPlacementSendsProgressWithoutSharingHeaders(t *testing.T) {
 		if filepath.Base(dir) == "blobs" {
 			time.Sleep(time.Second)
 		}
-		return filestore.SyncDir(dir)
+		return bytestore.SyncDir(dir)
 	}
 	data := []byte("input bytes placed slowly")
 	hash, headers := declaredUploadHeaders(data, jobInputUploadPurpose)
@@ -156,9 +156,9 @@ func TestSlowFinalPlacementSendsProgressWithoutSharingHeaders(t *testing.T) {
 	headers["Content-Type"] = "application/offset+octet-stream"
 	headers["X-Myce-Upload-Finalizing"] = "1"
 	headers["X-Myce-Upload-Progress"] = "250ms"
-	resp := uploadRequest(t, server, http.MethodPost, filestore.UploadPath, data, headers)
-	if resp.StatusCode != http.StatusCreated || resp.Header.Get(filestore.VerifiedUploadHeader) != hash {
-		t.Fatalf("slow final upload = %s verified=%q, want 201 verified=%s", resp.Status, resp.Header.Get(filestore.VerifiedUploadHeader), hash)
+	resp := uploadRequest(t, server, http.MethodPost, bytestore.UploadPath, data, headers)
+	if resp.StatusCode != http.StatusCreated || resp.Header.Get(bytestore.VerifiedUploadHeader) != hash {
+		t.Fatalf("slow final upload = %s verified=%q, want 201 verified=%s", resp.Status, resp.Header.Get(bytestore.VerifiedUploadHeader), hash)
 	}
 }
 
@@ -168,7 +168,7 @@ func TestResumedPatchTakesUploadFromSilentSender(t *testing.T) {
 	q, server := uploadTestServer(t)
 	data := bytes.Repeat([]byte("resumable "), 100_000)
 	hash, headers := declaredUploadHeaders(data, "")
-	if resp := uploadRequest(t, server, http.MethodPost, filestore.UploadPath, nil, headers); resp.StatusCode != http.StatusCreated {
+	if resp := uploadRequest(t, server, http.MethodPost, bytestore.UploadPath, nil, headers); resp.StatusCode != http.StatusCreated {
 		t.Fatal("create:", resp.Status)
 	}
 
@@ -178,7 +178,7 @@ func TestResumedPatchTakesUploadFromSilentSender(t *testing.T) {
 	}
 	defer silent.Close()
 	_, err = fmt.Fprintf(silent, "PATCH %s%s HTTP/1.1\r\nHost: queue\r\nAuthorization: Bearer test\r\nTus-Resumable: 1.0.0\r\n"+
-		"Content-Type: application/offset+octet-stream\r\nUpload-Offset: 0\r\nContent-Length: %d\r\n\r\n", filestore.UploadPath, hash, len(data))
+		"Content-Type: application/offset+octet-stream\r\nUpload-Offset: 0\r\nContent-Length: %d\r\n\r\n", bytestore.UploadPath, hash, len(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestResumedPatchTakesUploadFromSilentSender(t *testing.T) {
 	}
 
 	start := time.Now()
-	resp := uploadRequest(t, server, http.MethodPatch, filestore.UploadPath+hash, data, map[string]string{
+	resp := uploadRequest(t, server, http.MethodPatch, bytestore.UploadPath+hash, data, map[string]string{
 		"Content-Type": "application/offset+octet-stream", "Upload-Offset": "0",
 	})
 	if resp.StatusCode != http.StatusNoContent || resp.Header.Get("Upload-Offset") != strconv.Itoa(len(data)) {
@@ -235,7 +235,7 @@ func TestStoredBytesCountedFromOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := bytes.Repeat([]byte{3}, 1500)
-	if err := first.files.Put(t.Context(), filestore.RefOf(held), bytes.NewReader(held)); err != nil {
+	if err := first.files.Put(t.Context(), bytestore.RefOf(held), bytes.NewReader(held)); err != nil {
 		t.Fatal(err)
 	}
 	q, _ := fixture(t)

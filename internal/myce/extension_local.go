@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 var errExtensionUnavailable = errors.New("extension qualification unavailable")
@@ -448,7 +448,7 @@ func (library *extensionReportLibrary) read(root string) ([]Extension, error) {
 }
 
 func extensionLibrarySignature(root, folder string, e Extension) (string, error) {
-	signature, err := jobfiles.TreeSignature(folder, false)
+	signature, err := bytestore.TreeSignature(folder, false)
 	if err != nil {
 		return "", err
 	}

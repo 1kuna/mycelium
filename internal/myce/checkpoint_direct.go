@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 const checkpointDirectEndpoint = "/api/files/checkpoint/direct"
@@ -22,9 +22,9 @@ type checkpointDirectRequest struct {
 }
 
 type checkpointDirectPlan struct {
-	State         jobfiles.GenerationState `json:"state"`
-	Prefix        string                   `json:"prefix,omitempty"`
-	DestinationID string                   `json:"destination_id,omitempty"`
+	State         bytestore.GenerationState `json:"state"`
+	Prefix        string                    `json:"prefix,omitempty"`
+	DestinationID string                    `json:"destination_id,omitempty"`
 }
 
 func (a API) checkpointDirect(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +46,7 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 	root := q.root
 	plan, mirror, err := q.directCheckpointLocked(p, request.CheckOnly && !request.Commit)
 	q.mu.RUnlock()
-	if err != nil || request.CheckOnly || plan.State != jobfiles.GenerationUpload {
+	if err != nil || request.CheckOnly || plan.State != bytestore.GenerationUpload {
 		return plan, err
 	}
 	nas, err := os.OpenRoot(root)
@@ -65,14 +65,14 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 		return plan, directCheckpointUnavailable(err)
 	}
 	path := directCheckpointPath(plan.Prefix, p.Execution)
-	seconds, err := jobfiles.VerifyGeneration(ctx, jobFileGeneration(p.Checkpoint), func(ctx context.Context, name string, ref jobfiles.Ref) (*os.File, error) {
+	seconds, err := bytestore.VerifyGeneration(ctx, jobFileGeneration(p.Checkpoint), func(ctx context.Context, name string, ref bytestore.Ref) (*os.File, error) {
 		f, err := openGenerationFile(nas, filepath.Join(path, name), ref)
 		if err != nil {
 			return nil, err
 		}
-		actual, err := IdentifyOpenFile(ctx, f)
+		actual, err := bytestore.Identify(ctx, f)
 		if actual != ref || err != nil {
-			return nil, errors.Join(jobfiles.ErrIntegrity, err, f.Close())
+			return nil, errors.Join(bytestore.ErrIntegrity, err, f.Close())
 		}
 		if name == generationMarker {
 			if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -86,7 +86,7 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 	}
 	err = q.updateRequest(ctx, func() error {
 		current, _, err := q.directCheckpointLocked(p, false)
-		if err != nil || current.State == jobfiles.GenerationAccepted {
+		if err != nil || current.State == bytestore.GenerationAccepted {
 			return err
 		}
 		if current != plan || q.root != root {
@@ -106,7 +106,7 @@ func (q *Queue) directCheckpoint(ctx context.Context, request checkpointDirectRe
 		return nil
 	})
 	if err == nil {
-		plan.State = jobfiles.GenerationAccepted
+		plan.State = bytestore.GenerationAccepted
 	}
 	return plan, err
 }
@@ -123,7 +123,7 @@ func (q *Queue) directCheckpointLocked(p checkpointPublication, checkOnly bool) 
 	if !checkOnly && j.StartedAt == nil {
 		return plan, nil, ErrStale
 	}
-	if state != jobfiles.GenerationUpload {
+	if state != bytestore.GenerationUpload {
 		return plan, nil, nil
 	}
 	if q.fileCheckpoints || q.root == "" {
@@ -186,10 +186,10 @@ func (w Worker) sendDirectCheckpoint(ctx context.Context, j Job, p checkpointPub
 	if err != nil {
 		return err
 	}
-	if plan.State == jobfiles.GenerationPending {
+	if plan.State == bytestore.GenerationPending {
 		return errCheckpointMirrorPending
 	}
-	if plan.State == jobfiles.GenerationUpload {
+	if plan.State == bytestore.GenerationUpload {
 		if err := w.copyDirectCheckpoint(ctx, j, p, plan); err != nil {
 			return err
 		}
@@ -199,7 +199,7 @@ func (w Worker) sendDirectCheckpoint(ctx context.Context, j Job, p checkpointPub
 			return err
 		}
 	}
-	if plan.State != jobfiles.GenerationAccepted {
+	if plan.State != bytestore.GenerationAccepted {
 		return errCheckpointMirrorPending
 	}
 	return writeCheckpointAck(attemptCheckpoint(j), localFilesProtocol, p.Checkpoint)
@@ -239,11 +239,11 @@ func (w Worker) copyDirectCheckpoint(ctx context.Context, j Job, p checkpointPub
 		return err
 	}
 	final := directCheckpointPath(plan.Prefix, p.Execution)
-	mirror := jobfiles.Mirror{
+	mirror := bytestore.Mirror{
 		Path: final, Stage: filepath.Join(filepath.Dir(final), ".delivery-"+filepath.Base(final)),
 		ReceiptName: deliveryReceiptName, Receipt: receipt, Files: p.Checkpoint.Files, Resume: true,
-		Open: func(_ context.Context, ref jobfiles.Ref) (*os.File, error) {
-			return openGenerationFile(local, jobfiles.SentName(names[ref]), ref)
+		Open: func(_ context.Context, ref bytestore.Ref) (*os.File, error) {
+			return openGenerationFile(local, bytestore.SentName(names[ref]), ref)
 		},
 		SyncDir: syncDeliveryDirectory,
 	}

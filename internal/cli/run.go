@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"mycelium/internal/authoring"
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 )
 
@@ -61,7 +61,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	itemInputs := map[string]string{}
 	for _, value := range inputFlags {
 		dest, local, ok := strings.Cut(value, "=")
-		if !ok || !jobfiles.SourceInputName(dest) || local == "" {
+		if !ok || !bytestore.SourceInputName(dest) || local == "" {
 			return failure(64, "entry_input_invalid: expected a clean DEST=PATH")
 		}
 		if _, exists := itemInputs[dest]; exists {

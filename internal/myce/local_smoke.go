@@ -11,7 +11,7 @@ import (
 	"runtime"
 	"strings"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // RunLocalSmoke stages a frozen plain-command entry from local files, then
@@ -92,9 +92,9 @@ func RunLocalSmoke(ctx context.Context, spec Spec, scratch, packageCache string,
 	}
 	maps.Copy(env, spec.Run.Env)
 	for name, input := range spec.SharedInputs {
-		cache := jobfiles.BundleCache{
-			Cache: jobfiles.Cache{Dir: filepath.Join(scratch, "shared"), Now: RealClock{}.Now},
-			Fetch: func(ctx context.Context, _ string, ref jobfiles.Ref, dest string) error {
+		cache := bytestore.BundleCache{
+			Cache: bytestore.Cache{Dir: filepath.Join(scratch, "shared"), Now: RealClock{}.Now},
+			Fetch: func(ctx context.Context, _ string, ref bytestore.Ref, dest string) error {
 				return copyFile(ctx, "shared/"+name, FileRef(ref), dest)
 			},
 		}

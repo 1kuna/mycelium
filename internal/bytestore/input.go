@@ -1,4 +1,4 @@
-package jobfiles
+package bytestore
 
 import (
 	"context"
@@ -9,8 +9,8 @@ import (
 	"syscall"
 )
 
-// DownloadHooks let a caller measure and trace each phase of an input copy.
-type DownloadHooks struct {
+// InputHooks let a caller measure and trace each phase of an input copy.
+type InputHooks struct {
 	Stage  func(string) func(error)
 	Offset func(int64)
 	Read   func(io.Reader) io.Reader
@@ -18,40 +18,37 @@ type DownloadHooks struct {
 	Sync   func(func() error) error
 }
 
-func (h DownloadHooks) stage(name string) func(error) {
-	if h.Stage != nil {
-		return h.Stage(name)
-	}
-	return func(error) {}
-}
-
 type InputOptions struct {
-	Hooks              DownloadHooks
-	Original           os.FileInfo
+	Hooks InputHooks
+	// Original is the source as first seen; a different file is refused.
+	Original os.FileInfo
+	// ResumeUnidentified keeps a prefix even without a declared digest, for
+	// a retry fenced by Original.
 	ResumeUnidentified bool
-	Admit              func(int64) error
+	Admit              func(need int64) error
 	TryClone           bool
 }
 
-// CopyInput imports a confined regular source into worker-local custody. The
-// source's earlier identity can fence retries of a legacy, digestless locator;
-// a prefix from a previous owner is reusable only with a declared digest.
-func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref, options ...InputOptions) (result Ref, copyErr error) {
-	var input InputOptions
-	if len(options) != 0 {
-		input = options[0]
+// CopyInput copies a confined regular source into worker-local custody. A
+// prefix left by an earlier try is reused only with a declared digest or an
+// Original fence; the whole result is hashed again before it is accepted.
+func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref, opt InputOptions) (_ Ref, err error) {
+	h := opt.Hooks
+	phase := func(string) func(error) { return func(error) {} }
+	if h.Stage != nil {
+		phase = h.Stage
 	}
-	h := input.Hooks
-	finish := h.stage("stat")
-	defer func() { finish(copyErr) }()
+	finish := phase("stat")
+	next := func(name string) { finish(nil); finish = phase(name) }
+	defer func() { finish(err) }()
 	before, err := source.Stat()
 	if err != nil {
 		return Ref{}, err
 	}
-	if !before.Mode().IsRegular() || input.Original != nil && !sameInput(input.Original, before) {
+	size := before.Size()
+	if !before.Mode().IsRegular() || opt.Original != nil && !sameInput(opt.Original, before) {
 		return Ref{}, ErrIntegrity
 	}
-	size := before.Size()
 	if expected != nil {
 		if err := expected.Validate(); err != nil {
 			return Ref{}, err
@@ -60,58 +57,50 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 			return Ref{}, ErrIntegrity
 		}
 	}
-	finish(nil)
-	finish = h.stage("prepare")
-	parent := filepath.Dir(dest)
-	if err := os.MkdirAll(parent, 0700); err != nil {
+	next("prepare")
+	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
 		return Ref{}, err
 	}
-	root, err := os.OpenRoot(parent)
+	root, err := os.OpenRoot(filepath.Dir(dest))
 	if err != nil {
 		return Ref{}, err
 	}
 	defer root.Close()
 	name := filepath.Base(dest)
 	var offset int64
-	if info, err := root.Lstat(name); err == nil {
-		if !info.Mode().IsRegular() || info.Size() > size || os.SameFile(info, before) {
+	if held, err := root.Lstat(name); err == nil {
+		if !held.Mode().IsRegular() || held.Size() > size || os.SameFile(held, before) {
 			return Ref{}, ErrIntegrity
 		}
-		if expected != nil || input.ResumeUnidentified {
-			offset = info.Size()
+		if expected != nil || opt.ResumeUnidentified {
+			offset = held.Size()
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Ref{}, err
 	}
-	if input.Admit != nil {
-		if err := input.Admit(size - offset); err != nil {
+	if opt.Admit != nil {
+		if err := opt.Admit(size - offset); err != nil {
 			return Ref{}, err
 		}
 	}
 	mode := os.FileMode(0600) | before.Mode().Perm()&0111
-	if expected != nil && offset == 0 && input.TryClone && cloneInput(root, name, source) {
-		finish(nil)
-		finish = h.stage("verify")
+	if expected != nil && offset == 0 && opt.TryClone && cloneInput(root, name, source) {
+		next("verify")
 		if err := verifyAt(ctx, root, name, *expected); err != nil {
 			return Ref{}, err
 		}
 		return *expected, root.Chmod(name, mode)
 	}
-	finish(nil)
-	finish = h.stage("open")
+	next("open")
 	f, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return Ref{}, err
 	}
-	defer func() { copyErr = errors.Join(copyErr, f.Close()) }()
-	info, err := f.Stat()
-	if err != nil {
-		return Ref{}, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > size || os.SameFile(info, before) || offset != 0 && info.Size() != offset {
-		return Ref{}, ErrIntegrity
-	}
-	if offset == 0 && info.Size() != 0 {
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if held, err := f.Stat(); err != nil || !held.Mode().IsRegular() || held.Size() > size || os.SameFile(held, before) ||
+		offset != 0 && held.Size() != offset {
+		return Ref{}, errors.Join(ErrIntegrity, err)
+	} else if offset == 0 && held.Size() != 0 {
 		if err := f.Truncate(0); err != nil {
 			return Ref{}, err
 		}
@@ -122,8 +111,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 	if h.Offset != nil {
 		h.Offset(offset)
 	}
-	finish(nil)
-	finish = h.stage("read")
+	next("read")
 	var src io.Reader = source
 	var dst io.Writer = io.NewOffsetWriter(f, offset)
 	if h.Read != nil {
@@ -134,7 +122,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 	}
 	ref, err := ResumeCopy(ctx, dst, src, size, io.NewSectionReader(f, 0, offset), offset)
 	finish(err)
-	finish = h.stage("sync")
+	finish = phase("sync")
 	sync := f.Sync
 	if h.Sync != nil {
 		sync = func() error { return h.Sync(f.Sync) }
@@ -142,8 +130,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 	if err := errors.Join(err, sync()); err != nil {
 		return Ref{}, err
 	}
-	finish(nil)
-	finish = h.stage("verify")
+	next("verify")
 	after, err := source.Stat()
 	if err != nil {
 		return Ref{}, err
@@ -151,8 +138,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 	if !sameInput(before, after) || expected != nil && ref != *expected {
 		return Ref{}, ErrIntegrity
 	}
-	copied, err := IdentifyOpen(ctx, f)
-	if err != nil || copied != ref {
+	if copied, err := Identify(ctx, f); err != nil || copied != ref {
 		return Ref{}, errors.Join(err, ErrIntegrity)
 	}
 	return ref, errors.Join(f.Chmod(mode), sync(), syncDir(root, "."))
@@ -163,7 +149,7 @@ func sameInput(a, b os.FileInfo) bool {
 }
 
 func cloneInput(root *os.Root, name string, source *os.File) bool {
-	if err := cloneFrom(root, name, source); err != nil {
+	if clone(root, name, source) != nil {
 		return false
 	}
 	f, err := root.Open(name)
@@ -172,7 +158,6 @@ func cloneInput(root *os.Root, name string, source *os.File) bool {
 	}
 	if err != nil {
 		_ = root.Remove(name)
-		return false
 	}
-	return true
+	return err == nil
 }

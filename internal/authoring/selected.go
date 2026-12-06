@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 )
 
@@ -17,7 +17,7 @@ import (
 // the header's project applied, defaults filled and a native recipe built.
 type SelectedEntry struct {
 	myce.Spec
-	Source      jobfiles.Source
+	Source      bytestore.Source
 	Check       []string
 	MemoryClass string
 	Native      *myce.Extension

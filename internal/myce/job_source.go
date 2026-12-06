@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // stageAttemptFiles builds the work tree independently of the blob transport.
@@ -138,7 +138,7 @@ func extractJobSourceContext(ctx context.Context, archive, root string) error {
 			return errors.New("source archive contains unsupported file type")
 		}
 	}
-	if err = jobfiles.ValidateSourceNames(seen, links); err != nil {
+	if err = bytestore.ValidateSourceNames(seen, links); err != nil {
 		return err
 	}
 	// Publish links after regular files, so no archive member can traverse one.

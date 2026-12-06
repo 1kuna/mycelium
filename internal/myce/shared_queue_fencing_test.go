@@ -877,7 +877,7 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	if err := old.sweepFileStore(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := next.files.verify(ctx, kept); err != nil {
+	if err := next.files.Has(kept); err != nil {
 		t.Fatalf("a reader did not restore the committed input: %v", err)
 	}
 	if err := next.sweepFileStore(ctx); err != nil {
@@ -889,7 +889,7 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	if entries, _ := filepath.Glob(filepath.Join(next.files.root, "trash", "*")); len(entries) != 0 {
 		t.Fatalf("trash entries remain: %v", entries)
 	}
-	if err := next.files.verify(ctx, kept); err != nil {
+	if err := next.files.Has(kept); err != nil {
 		t.Fatalf("the committed input lost its bytes: %v", err)
 	}
 }

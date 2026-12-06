@@ -18,7 +18,7 @@ CLI_FILES = re.compile(r"file|result|worker_cache")
 
 def belongs_to_file_subsystem(path):
     directory = str(path.parent)
-    if directory in ("internal/jobfiles", "internal/filestore"):
+    if directory in ("internal/bytestore", "internal/jobfiles", "internal/filestore"):
         return True
     if directory == "internal/scenario":
         return path.name == "files.go"

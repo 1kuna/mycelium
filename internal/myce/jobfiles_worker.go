@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error {
@@ -27,7 +27,7 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 	if err != nil {
 		return err
 	}
-	cache := jobfiles.Cache{
+	cache := bytestore.Cache{
 		Dir: dir, LockDir: filepath.Join(locks.Root, "locks"), LockKey: key, Now: c.Clock.Now,
 		Count: stagingCount,
 		Measure: func(ctx context.Context, name string) func(error) {
@@ -38,12 +38,12 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 			}
 			return func(error) {}
 		},
-		Verify: func(ctx context.Context, ref jobfiles.Ref) error {
+		Verify: func(ctx context.Context, ref bytestore.Ref) error {
 			return recoverTransfer(ctx, FileRef(ref), "cache_verify", func(one Client) error {
 				return one.HasFile(ctx, FileRef(ref))
 			})
 		},
-		Download: func(ctx context.Context, ref jobfiles.Ref, dest string) error {
+		Download: func(ctx context.Context, ref bytestore.Ref, dest string) error {
 			return recoverTransfer(ctx, FileRef(ref), "cache_download", func(one Client) error {
 				return one.DownloadFile(ctx, FileRef(ref), dest)
 			})
@@ -59,8 +59,8 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 			return inputCacheBudget(dir, used, limit, c.diskProbe, c.budget.foreignHeadroom(dir))
 		},
 	}
-	err = cache.Stage(ctx, jobfiles.Ref(ref), dest)
-	var capacity *jobfiles.CacheCapacityError
+	err = cache.Stage(ctx, bytestore.Ref(ref), dest)
+	var capacity *bytestore.CacheCapacityError
 	if errors.As(err, &capacity) {
 		err = &stagingCapacityError{required: capacity.Required, available: capacity.Available, limit: capacity.Limit, capacity: "file_cache"}
 	}
@@ -74,23 +74,23 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 		return nil, false, errors.New("result staging requires local worker storage")
 	}
 	ctx = withFileStoreAttempt(ctx, j)
-	owner := jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
+	owner := bytestore.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
 	preflightLimit := false
 	purpose := ""
-	transfer := jobfiles.ResultTransfer{
+	transfer := bytestore.ResultTransfer{
 		Directory: root, Parent: parent, Exited: true,
-		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
+		Record: bytestore.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
 		Inputs: jobInputFiles(&j), Now: w.Client.clock().Now,
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
 			return w.diskBudget.reserve(ctx, path, uint64(size), 0)
 		},
-		Fence: func(ctx context.Context, attempt jobfiles.Attempt) error {
+		Fence: func(ctx context.Context, attempt bytestore.Attempt) error {
 			if attempt != owner {
 				return ErrStale
 			}
 			return ctx.Err()
 		},
-		Prepare: func(ctx context.Context, files, pending jobfiles.Manifest) error {
+		Prepare: func(ctx context.Context, files, pending bytestore.Manifest) error {
 			if len(pending) > 0 && outputPatterns(j.Spec.Outputs) {
 				*step = "output_preflight"
 				err := w.Client.PreflightFileStore(ctx, pending)
@@ -98,7 +98,7 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 				// an ordinary attempt only before any digest has been accepted.
 				if fileStoreLimitRefusal(err) {
 					preflightLimit = true
-					digests := make(map[jobfiles.Ref]bool, len(pending))
+					digests := make(map[bytestore.Ref]bool, len(pending))
 					for _, ref := range pending {
 						digests[ref] = true
 					}
@@ -116,7 +116,7 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 			*step = "output_upload"
 			return nil
 		},
-		Upload: func(ctx context.Context, ref jobfiles.Ref, file *os.File) error {
+		Upload: func(ctx context.Context, ref bytestore.Ref, file *os.File) error {
 			return w.Client.uploadOutputFileReader(ctx, file, FileRef(ref), purpose)
 		},
 	}
@@ -124,13 +124,13 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 	if preflightLimit {
 		return nil, true, outputLimitError{err}
 	}
-	var manifest *jobfiles.ResultManifestError
+	var manifest *bytestore.ResultManifestError
 	if errors.As(err, &manifest) {
 		*step = manifest.Step
 		*outputName, _ = outputDeclarationFor(j.Spec.Outputs, manifest.Name)
 		return nil, ctx.Err() == nil, err
 	}
-	var upload *jobfiles.ResultTransferError
+	var upload *bytestore.ResultTransferError
 	if errors.As(err, &upload) {
 		*outputName, _ = outputDeclarationFor(j.Spec.Outputs, upload.Name)
 	}
@@ -150,10 +150,10 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 	publication := w.fileCheckpointPublication(j, save, migration)
 	path := attemptCheckpoint(j)
 	generation := jobFileGeneration(save)
-	transfer := jobfiles.CheckpointTransfer{
+	transfer := bytestore.CheckpointTransfer{
 		Dir: path,
-		Status: func(ctx context.Context) (jobfiles.GenerationState, error) {
-			var status jobfiles.GenerationState
+		Status: func(ctx context.Context) (bytestore.GenerationState, error) {
+			var status bytestore.GenerationState
 			err := w.Client.retryCheckpointTransfer(ctx, RetryStatusRead, func(c Client) error {
 				status = ""
 				return c.Call(ctx, http.MethodPost, "/api/files/checkpoint/status", publication, &status)
@@ -161,7 +161,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 			return status, err
 		},
 		Offer: func(ctx context.Context) error {
-			upload := func(ctx context.Context, f *os.File, ref jobfiles.Ref) error {
+			upload := func(ctx context.Context, f *os.File, ref bytestore.Ref) error {
 				return w.Client.retryCheckpointTransfer(ctx, retryFileUpload, func(c Client) error {
 					return c.uploadFileReader(ctx, f, ref, attemptOutputUploadPurpose)
 				})
@@ -175,7 +175,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 				})
 			}
 			if err == nil && len(save.Files) != 0 {
-				err = jobfiles.SendGeneration(storeCtx, path, generation, upload)
+				err = bytestore.SendGeneration(storeCtx, path, generation, upload)
 			}
 			var capacity *HTTPError
 			if canUseNAS && errors.As(err, &capacity) && capacity.Code == "file_store_capacity" {
@@ -202,7 +202,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 		},
 	}
 	err := transfer.Publish(ctx, generation, migration)
-	if errors.Is(err, jobfiles.ErrGenerationPending) {
+	if errors.Is(err, bytestore.ErrGenerationPending) {
 		return errCheckpointMirrorPending
 	}
 	return err
@@ -220,26 +220,26 @@ func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir str
 		return errors.New("result staging requires local worker storage")
 	}
 	root := filepath.Join(attemptPublicationRoot(j, stateDir), "outputs")
-	store := jobfiles.Store{Dir: root}
-	owner := jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
-	transfer := jobfiles.ResultTransfer{
+	store := bytestore.Blobs{Dir: root}
+	owner := bytestore.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
+	transfer := bytestore.ResultTransfer{
 		Directory: root, Parent: stateDir, Exited: true, FreezeBeforeUpload: true, RetainStage: true,
-		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
+		Record: bytestore.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
 		Inputs: jobInputFiles(&j), Now: w.Client.clock().Now,
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
 			return w.diskBudget.reserve(ctx, path, uint64(size), 0)
 		},
-		Fence: func(ctx context.Context, attempt jobfiles.Attempt) error {
+		Fence: func(ctx context.Context, attempt bytestore.Attempt) error {
 			if attempt != owner {
 				return ErrStale
 			}
 			return ctx.Err()
 		},
-		Prepare: func(_ context.Context, files, pending jobfiles.Manifest) error {
+		Prepare: func(_ context.Context, files, pending bytestore.Manifest) error {
 			j.OutputRefs = files
 			return publishJobFileMirror(j, w.JobFileRoot, store.Open, nil)
 		},
-		Upload: func(context.Context, jobfiles.Ref, *os.File) error { return nil },
+		Upload: func(context.Context, bytestore.Ref, *os.File) error { return nil },
 	}
 	_, err := transfer.Publish(ctx)
 	return err

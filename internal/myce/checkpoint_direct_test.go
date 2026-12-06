@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
@@ -37,7 +37,7 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := jobfiles.InstallLegacy(ctx, local, stage, implicitCheckpointLayout, jobFileGeneration(save), 3); err != nil {
+	if err := bytestore.InstallLegacy(ctx, local, stage, implicitCheckpointLayout, jobFileGeneration(save), 3); err != nil {
 		t.Fatal(err)
 	}
 	generation, err := readFileGeneration(local)
@@ -93,7 +93,7 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 		Result: result(run, false), Checkpoint: generation, Migration: true,
 	}}
 	plan, err := q.directCheckpoint(ctx, request)
-	if err != nil || plan.State != jobfiles.GenerationUpload {
+	if err != nil || plan.State != bytestore.GenerationUpload {
 		t.Fatalf("deferred migration plan: %+v, %v", plan, err)
 	}
 	dest := filepath.Join(q.root, directCheckpointPath(plan.Prefix, request.Execution))
@@ -135,7 +135,7 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 		machineCheck(t, q, m)
 	}
 	request.Commit = true
-	if plan, err := q.directCheckpoint(ctx, request); err != nil || plan.State != jobfiles.GenerationAccepted {
+	if plan, err := q.directCheckpoint(ctx, request); err != nil || plan.State != bytestore.GenerationAccepted {
 		t.Fatalf("deferred migration commit: %+v, %v", plan, err)
 	}
 	machineCheck(t, q, m)

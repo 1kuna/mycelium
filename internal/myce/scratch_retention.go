@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // AttemptFilesRequest identifies an exact worker copy, including legacy folders
@@ -318,7 +318,7 @@ func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time
 // between (a new hold, a resume) then wins; any failure keeps the folder.
 func (c *attemptFilesCollector) fresh(job, name string) (AttemptFilesDisposition, error) {
 	keep := AttemptFilesDisposition{Reason: "queue_unavailable"}
-	attempt, ok := jobfiles.WorkerAttemptNumber(name)
+	attempt, ok := bytestore.WorkerAttemptNumber(name)
 	if c == nil || c.batch == nil || !ok {
 		return keep, nil
 	}
@@ -336,7 +336,7 @@ func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (
 	if c == nil {
 		return AttemptFilesDisposition{Reason: "unique_unreleased"}, nil
 	}
-	attempt, ok := jobfiles.WorkerAttemptNumber(name)
+	attempt, ok := bytestore.WorkerAttemptNumber(name)
 	if !ok {
 		return AttemptFilesDisposition{Reason: "unknown_folder"}, nil
 	}

@@ -7,7 +7,7 @@ import (
 	"io/fs"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 const checkpointQueueUnavailable = "queue_unavailable"
@@ -41,7 +41,7 @@ func (c Client) retryCheckpointTransfer(ctx context.Context, retryable func(erro
 			return nil
 		}
 		var local *fs.PathError
-		if errors.Is(err, errFileTransferLocal) || errors.Is(err, jobfiles.ErrIntegrity) || errors.As(err, &local) ||
+		if errors.Is(err, errFileTransferLocal) || errors.Is(err, bytestore.ErrIntegrity) || errors.As(err, &local) ||
 			!retryable(err) && !errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}

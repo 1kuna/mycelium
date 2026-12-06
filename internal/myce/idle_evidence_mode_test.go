@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 func init() { synchronousIdleHistoryDefault = true }
@@ -138,7 +138,7 @@ DELETE FROM host_idle_intervals WHERE end=99 AND (host='expired' OR start>2048)`
 	defer func() { workerDiskProbe = probe }()
 	workerDiskProbe = func(string) (DiskReading, error) {
 		const total = 1 << 40
-		return DiskReading{TotalBytes: total, FreeBytes: jobfiles.DiskFloor(total)}, nil
+		return DiskReading{TotalBytes: total, FreeBytes: bytestore.DiskFloor(total)}, nil
 	}
 	q = open()
 	<-q.idleHistory.rebuildDone

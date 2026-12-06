@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 
 	"gopkg.in/yaml.v3"
@@ -45,7 +45,7 @@ type Variant struct {
 }
 type Entry struct {
 	myce.Spec    `yaml:",inline"`
-	Source       jobfiles.Source   `yaml:"source,omitempty"`
+	Source       bytestore.Source  `yaml:"source,omitempty"`
 	Checks       Checks            `yaml:"checks,omitempty"`
 	MemoryClass  string            `yaml:"memory_class,omitempty"`
 	Variants     []Variant         `yaml:"variants,omitempty"`
@@ -203,12 +203,12 @@ func ValidateEntry(e Entry) error {
 		return errors.New("kind/program are low-level selectors; declare kinds/program_types on the native recipe")
 	}
 	for dest, local := range s.Inputs {
-		if !jobfiles.SourceInputName(dest) || local == "" {
+		if !bytestore.SourceInputName(dest) || local == "" {
 			return errors.New("inputs require clean destination names and local paths")
 		}
 	}
 	for dest, prefix := range s.Outputs {
-		if !myce.ValidOutputDeclaration(dest) || !jobfiles.PortablePath(prefix) {
+		if !myce.ValidOutputDeclaration(dest) || !bytestore.PortablePath(prefix) {
 			return errors.New("outputs require clean relative names and prefixes")
 		}
 	}

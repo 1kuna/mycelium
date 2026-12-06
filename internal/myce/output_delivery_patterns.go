@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // Output declarations (#1341, MY-11). "name" is one regular file, "dir/" is
@@ -39,7 +39,7 @@ func outputKind(decl string) (int, string) {
 	return outputFile, decl
 }
 
-func validOutputDeclaration(decl string) bool { return jobfiles.ValidOutputDeclaration(decl) }
+func validOutputDeclaration(decl string) bool { return bytestore.ValidOutputDeclaration(decl) }
 
 // ValidOutputDeclaration lets clients (adapter entries) accept the same folder
 // and glob declarations.
@@ -54,7 +54,7 @@ func outputPatterns(outputs map[string]string) bool {
 	return false
 }
 
-func outputCovers(decl, name string) bool { return jobfiles.CoversOutput(decl, name) }
+func outputCovers(decl, name string) bool { return bytestore.CoversOutput(decl, name) }
 
 // outputDeclarationFor names the declaration that owns a result file: an exact
 // file declaration first, otherwise the first covering declaration in sorted
@@ -74,7 +74,7 @@ func outputDeclarationFor(outputs map[string]string, name string) (string, bool)
 }
 
 func validateOutputManifest(outputs map[string]string, refs FileManifest) error {
-	return jobfiles.MatchOutputNames(outputs, maps.Keys(refs))
+	return bytestore.MatchOutputNames(outputs, maps.Keys(refs))
 }
 
 func collectOutputFiles(workdir string, outputs map[string]string, inputs FileManifest) (map[string]string, error) {
@@ -86,9 +86,9 @@ func collectOutputFiles(workdir string, outputs map[string]string, inputs FileMa
 		return nil, finalizationErrorFor("output_path", "", err)
 	}
 	defer root.Close()
-	names, err := jobfiles.ListOutputs(root, outputs, inputs)
+	names, err := bytestore.ListOutputs(root, outputs, inputs)
 	if err != nil {
-		var failure *jobfiles.ResultManifestError
+		var failure *bytestore.ResultManifestError
 		if errors.As(err, &failure) {
 			return nil, finalizationErrorFor(failure.Step, failure.Name, err)
 		}

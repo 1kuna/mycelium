@@ -7,11 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 )
 
-func BundleNativeMetadata(recipe *myce.Extension, source jobfiles.Source, root string) bool {
+func BundleNativeMetadata(recipe *myce.Extension, source bytestore.Source, root string) bool {
 	// Working-tree files are evidence only for a declared directory source.
 	// Git path selection and snapshot contents need their own archive reader;
 	// until then, never substitute unrelated working-tree bytes.
@@ -43,10 +43,10 @@ func BundleNativeMetadata(recipe *myce.Extension, source jobfiles.Source, root s
 				}
 			}
 			for _, file := range inputs {
-				if !jobfiles.PortablePath(file) || strings.Contains(file, "\\") || recipe.Files[file] != nil {
+				if !bytestore.PortablePath(file) || strings.Contains(file, "\\") || recipe.Files[file] != nil {
 					continue
 				}
-				input, err := jobfiles.OpenRegular(files, filepath.FromSlash(file))
+				input, err := bytestore.OpenRegular(files, filepath.FromSlash(file))
 				if err != nil {
 					continue
 				}

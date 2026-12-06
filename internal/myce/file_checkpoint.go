@@ -59,7 +59,7 @@ func verifyStoredManifest(ctx context.Context, store *FileStore, ready bool, m F
 		return err
 	}
 	for _, ref := range m {
-		if err := store.verify(ctx, ref); err != nil {
+		if err := store.Has(ref); err != nil {
 			return errors.New("manifest file unavailable or corrupt")
 		}
 	}

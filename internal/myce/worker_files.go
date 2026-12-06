@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/bytestore"
 )
 
 // Only fixed codes and HTTP status cross the worker boundary.
@@ -101,7 +101,7 @@ func classifyFilePublication(err error) fileTransferOutcome {
 		return fileTransferOutcome{State: fileTransferPending}
 	case errors.As(err, &response):
 	default:
-		if errors.Is(err, filestore.ErrUploadMissing) {
+		if errors.Is(err, bytestore.ErrUploadMissing) {
 			return fileTransferOutcome{State: fileTransferPending}
 		}
 		var capacity *stagingCapacityError
@@ -111,7 +111,7 @@ func classifyFilePublication(err error) fileTransferOutcome {
 		return fileTransferOutcome{State: fileTransferFailed}
 	}
 	state := classifyFileStoreResponse(response.Status, response.Code)
-	if state == fileStoreResume || state == fileTransferPending || state == 0 && errors.Is(err, filestore.ErrUploadMissing) {
+	if state == fileStoreResume || state == fileTransferPending || state == 0 && errors.Is(err, bytestore.ErrUploadMissing) {
 		return fileTransferOutcome{State: fileTransferPending}
 	}
 	return fileTransferOutcome{State: cmp.Or(state, fileTransferFailed), HTTPStatus: response.Status, Code: response.Code}

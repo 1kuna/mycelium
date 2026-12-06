@@ -14,8 +14,7 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
-	"mycelium/internal/filestore"
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 type idleRebuildDelta struct {
@@ -106,7 +105,7 @@ func (h *idleHistory) rebuildStorage(ctx context.Context, pageBytes uint64, prob
 	if err != nil {
 		return err
 	}
-	floor := jobfiles.DiskFloor(disk.TotalBytes)
+	floor := bytestore.DiskFloor(disk.TotalBytes)
 	available := disk.FreeBytes - min(disk.FreeBytes, floor)
 	// Estimate live B-tree pages plus SQLite's five-byte pointer-map entries.
 	// The hard page limit covers different packing without using the floor.
@@ -215,7 +214,7 @@ func (h *idleHistory) swapIdleDatabase(stage string) error {
 		h.incremental = true
 		// Delta replay may have freed pages after the bulk copy.
 		h.reclaim = true
-		err = filestore.SyncDir(filepath.Dir(h.path))
+		err = bytestore.SyncDir(filepath.Dir(h.path))
 	}
 	db, openErr := connectIdleDatabase(h.path)
 	if openErr == nil {

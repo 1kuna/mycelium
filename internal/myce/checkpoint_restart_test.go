@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 func TestLocalFilesRestoreSurvivesQueueRestart(t *testing.T) {
@@ -193,7 +193,7 @@ func TestCheckpointTransferFailsFastForPermanentErrors(t *testing.T) {
 		&HTTPError{Status: http.StatusNotFound},
 		&HTTPError{Status: http.StatusServiceUnavailable, Code: "checkpoint_mirror_unavailable"},
 		&HTTPError{Status: http.StatusInsufficientStorage, Code: "file_store_capacity"},
-		jobfiles.ErrIntegrity,
+		bytestore.ErrIntegrity,
 		context.Canceled,
 	} {
 		if got := c.retryCheckpointTransfer(t.Context(), RetryStatusRead, func(Client) error { return failure }); got != failure {
@@ -375,7 +375,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, ref := range save.Files {
-					if err := q.files.verify(t.Context(), ref); err != nil {
+					if err := q.files.Has(ref); err != nil {
 						t.Fatalf("selected checkpoint blob was reclaimed: %v", err)
 					}
 				}

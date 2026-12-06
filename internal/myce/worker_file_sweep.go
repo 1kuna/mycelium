@@ -12,31 +12,31 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
-func readWorkerFileCustody(dir string) (jobfiles.WorkerCustody, error) {
-	return jobfiles.ReadWorkerCustody(dir, fileWorkerRecord)
+func readWorkerFileCustody(dir string) (bytestore.WorkerCustody, error) {
+	return bytestore.ReadWorkerCustody(dir, fileWorkerRecord)
 }
 
-func fileWorkerRecord(data []byte) (jobfiles.WorkerRecord, error) {
+func fileWorkerRecord(data []byte) (bytestore.WorkerRecord, error) {
 	var state workerState
 	if err := decodeWorkerState(data, &state); err != nil {
-		return jobfiles.WorkerRecord{}, err
+		return bytestore.WorkerRecord{}, err
 	}
-	record := jobfiles.WorkerRecord{
+	record := bytestore.WorkerRecord{
 		Log: state.Log,
 		HasLiveCustody: state.PID != 0 || state.LaunchPending || state.Pending != 0 ||
 			state.InputWriterPending || state.Preparation != "",
 	}
 	if state.Job != nil {
-		record.Job = &jobfiles.AttemptKey{ID: state.Job.ID, Attempt: state.Job.Attempt}
+		record.Job = &bytestore.AttemptKey{ID: state.Job.ID, Attempt: state.Job.Attempt}
 	}
 	if state.Result != nil {
-		record.Result = &jobfiles.AttemptKey{ID: state.Result.ID, Attempt: state.Result.Attempt}
+		record.Result = &bytestore.AttemptKey{ID: state.Result.ID, Attempt: state.Result.Attempt}
 	}
 	if state.PublishedAttempt != nil {
-		record.Published = &jobfiles.AttemptKey{ID: state.PublishedAttempt.ID, Attempt: state.PublishedAttempt.Attempt}
+		record.Published = &bytestore.AttemptKey{ID: state.PublishedAttempt.ID, Attempt: state.PublishedAttempt.Attempt}
 	}
 	return record, nil
 }
@@ -109,7 +109,7 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 			}
 			for _, job := range root.jobs {
 				for _, name := range job.files {
-					attempt, ok := jobfiles.WorkerAttemptNumber(name)
+					attempt, ok := bytestore.WorkerAttemptNumber(name)
 					key := Execution{ID: job.name, Attempt: attempt}
 					if ok && !custody.Protects(job.name, name) && !custody.Published(job.name, name) && !seen[key] {
 						seen[key] = true
@@ -120,12 +120,12 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 		}
 		result = errors.Join(result, c.prefetch(queries))
 	}
-	var files []jobfiles.WorkerFile
+	var files []bytestore.WorkerFile
 	for _, path := range logs {
 		if filepath.Base(path) == pending {
 			continue
 		}
-		files = append(files, jobfiles.WorkerFile{
+		files = append(files, bytestore.WorkerFile{
 			LogPath: filepath.Base(path), Deadline: now,
 			Claim: func(ctx context.Context, _ bool) (func() error, func(), error) {
 				return claimWorkerLog(ctx, path, now.Add(-age))
@@ -143,7 +143,7 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 	if c != nil && c.ctx != nil {
 		ctx = c.ctx
 	}
-	_, err = jobfiles.SweepWorker(ctx, now, files, custody, 0)
+	_, err = bytestore.SweepWorker(ctx, now, files, custody, 0)
 	for _, root := range roots {
 		for _, job := range root.jobs {
 			if !custody.JobActive(job.name) {
@@ -211,7 +211,7 @@ func (c *attemptFilesCollector) mountError(err error) error {
 	return err
 }
 
-func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mounts []string, c *attemptFilesCollector) jobfiles.WorkerFile {
+func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mounts []string, c *attemptFilesCollector) bytestore.WorkerFile {
 	open := func() (cleanupDir, error) {
 		job, err := root.dir.openChild(id)
 		if err != nil {
@@ -223,7 +223,7 @@ func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mount
 		}
 		return job, nil
 	}
-	return jobfiles.WorkerFile{
+	return bytestore.WorkerFile{
 		JobID: id, Name: name, Checkpoint: root.checkpoint, Deadline: now,
 		Keep: func(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {

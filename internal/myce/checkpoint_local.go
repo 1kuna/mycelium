@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"syscall"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 const localFirstProtocol = "checkpoint-local-first-v1"
@@ -72,7 +72,7 @@ type checkpointAcknowledgement struct {
 }
 
 func writeCheckpointAck(root, protocol string, save FileCheckpoint) error {
-	return jobfiles.WriteGenerationAck(root, protocol, jobFileGeneration(save))
+	return bytestore.WriteGenerationAck(root, protocol, jobFileGeneration(save))
 }
 
 // CheckpointMirror retains NAS custody independently of compute and later

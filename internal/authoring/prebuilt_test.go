@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 )
 
@@ -26,7 +26,7 @@ func TestEntryOSOnlyPrebuiltError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "source", "program"), data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	p := SelectedEntry{Spec: myce.Spec{Name: "binary", Project: "test", Class: "experiment", Targets: []myce.ExecutionTarget{{OS: "linux"}}, Run: myce.RunSpec{Command: []string{"./program"}}}, Source: jobfiles.Source{Directory: "source"}, Check: []string{"true"}}
+	p := SelectedEntry{Spec: myce.Spec{Name: "binary", Project: "test", Class: "experiment", Targets: []myce.ExecutionTarget{{OS: "linux"}}, Run: myce.RunSpec{Command: []string{"./program"}}}, Source: bytestore.Source{Directory: "source"}, Check: []string{"true"}}
 	plan, err := PlanSubmission(t.Context(), root, p, []byte("binary-fixture"), nil, nil, SubmissionOverrides{})
 	if err != nil {
 		t.Fatal(err)

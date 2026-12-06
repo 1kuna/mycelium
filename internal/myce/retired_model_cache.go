@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/internal/bytestore"
 )
 
 // Recognize retired single-file catalog copies by their names and contents.
@@ -89,7 +91,7 @@ func (q *Queue) unlinkRetiredModel(ctx context.Context, dir int, name, hash stri
 	if unix.Fstat(fd, &before) != nil || before.Mode&unix.S_IFMT != unix.S_IFREG || !modelRootLocalFD(fd) {
 		return nil
 	}
-	ref, err := IdentifyOpenFile(ctx, f)
+	ref, err := bytestore.Identify(ctx, f)
 	if err != nil || ref.SHA256 != hash {
 		return ctx.Err()
 	}

@@ -10,15 +10,15 @@ import (
 	"slices"
 	"strconv"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // These adapters project queue records into jobfiles without changing their
 // SQLite or worker-wire representation.
 
-func jobFileGenerationStateLocked(q *Queue, j *Job, p checkpointPublication) (jobfiles.GenerationState, error) {
+func jobFileGenerationStateLocked(q *Queue, j *Job, p checkpointPublication) (bytestore.GenerationState, error) {
 	_, live := q.fileGenerationCopy(j, p)
-	view := jobfiles.GenerationView{FenceLive: live}
+	view := bytestore.GenerationView{FenceLive: live}
 	if live {
 		view.Migration = j.CheckpointMigration
 		view.MigrationApplied = j.LegacyCheckpointLayout != ""
@@ -35,11 +35,11 @@ func jobFileGenerationStateLocked(q *Queue, j *Job, p checkpointPublication) (jo
 	}
 	state, err := view.State(jobFileGeneration(p.Checkpoint), p.Migration)
 	switch {
-	case errors.Is(err, jobfiles.ErrGenerationStale):
+	case errors.Is(err, bytestore.ErrGenerationStale):
 		return "", ErrStale
-	case errors.Is(err, jobfiles.ErrGenerationConflict):
+	case errors.Is(err, bytestore.ErrGenerationConflict):
 		return "", checkpointRefusal("checkpoint_generation_conflict", err.Error())
-	case errors.Is(err, jobfiles.ErrGenerationInvalid):
+	case errors.Is(err, bytestore.ErrGenerationInvalid):
 		return "", checkpointRefusal("checkpoint_generation_invalid", err.Error())
 	}
 	return state, err
@@ -52,13 +52,13 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 	q.mu.RLock()
 	state, err := jobFileGenerationStateLocked(q, q.s.Jobs[p.ID], p)
 	q.mu.RUnlock()
-	if err != nil || state != jobfiles.GenerationUpload {
+	if err != nil || state != bytestore.GenerationUpload {
 		return err
 	}
 	var seconds float64
 	if len(p.Checkpoint.Files) != 0 {
 		var err error
-		seconds, err = jobfiles.VerifyGeneration(ctx, jobFileGeneration(p.Checkpoint), func(_ context.Context, _ string, ref jobfiles.Ref) (*os.File, error) {
+		seconds, err = bytestore.VerifyGeneration(ctx, jobFileGeneration(p.Checkpoint), func(_ context.Context, _ string, ref bytestore.Ref) (*os.File, error) {
 			return store.Open(ref)
 		})
 		if err != nil {
@@ -76,7 +76,7 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 		}
 		j := q.touchJob(p.ID)
 		state, err := jobFileGenerationStateLocked(q, j, p)
-		if err != nil || state != jobfiles.GenerationUpload {
+		if err != nil || state != bytestore.GenerationUpload {
 			return err
 		}
 		if runner := currentAttemptCopy(j); runner != nil && saveDuration(seconds) > 0 {
@@ -91,11 +91,11 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 
 }
 
-func jobFileGeneration(save FileCheckpoint) jobfiles.Generation {
-	return jobfiles.Generation{Number: save.Generation, Files: save.Files}
+func jobFileGeneration(save FileCheckpoint) bytestore.Generation {
+	return bytestore.Generation{Number: save.Generation, Files: save.Files}
 }
 
-func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfiles.Ref) (*os.File, error), progress func()) error {
+func publishJobFileMirror(j Job, dest string, open func(context.Context, bytestore.Ref) (*os.File, error), progress func()) error {
 	if j.mirror != nil && deliveryDigest(j) != j.mirror.ManifestSHA256 {
 		return ErrStale
 	}
@@ -145,13 +145,13 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 		}
 		base := filepath.Join(prefix, j.ID)
 		attempt := strconv.Itoa(j.Attempt)
-		mirror := jobfiles.Mirror{
+		mirror := bytestore.Mirror{
 			Path: filepath.Join(base, attempt), Stage: filepath.Join(base, ".delivery-"+attempt),
 			ReceiptName: receiptName, Receipt: receipt, Files: files, Resume: resume,
 			Open: open, SyncDir: syncDeliveryDirectory, Progress: progress,
 		}
 		if err := mirror.Publish(context.Background(), root); err != nil {
-			var failed *jobfiles.ResultTransferError
+			var failed *bytestore.ResultTransferError
 			if j.mirror == nil && errors.As(err, &failed) {
 				name, _ := outputDeclarationFor(j.Spec.Outputs, failed.Name)
 				return finalizationErrorFor("output_publication", name, err)
@@ -166,5 +166,5 @@ func publishOutputDelivery(j Job, previous *FileStore, root string, progress fun
 	if previous == nil {
 		return ErrStale
 	}
-	return publishJobFileMirror(j, root, func(_ context.Context, ref jobfiles.Ref) (*os.File, error) { return previous.Open(ref) }, progress)
+	return publishJobFileMirror(j, root, func(_ context.Context, ref bytestore.Ref) (*os.File, error) { return previous.Open(ref) }, progress)
 }

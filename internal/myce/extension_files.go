@@ -11,7 +11,7 @@ import (
 	"sync"
 	"syscall"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // Existing shared storage is the transport in slice 1. Only relative names go
@@ -66,7 +66,7 @@ func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateD
 		if err = os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
 			return err
 		}
-		if staged, err = os.MkdirTemp(filepath.Dir(dir), jobfiles.InputStagePattern(j.Attempt)); !errors.Is(err, os.ErrNotExist) {
+		if staged, err = os.MkdirTemp(filepath.Dir(dir), bytestore.InputStagePattern(j.Attempt)); !errors.Is(err, os.ErrNotExist) {
 			break
 		}
 	}

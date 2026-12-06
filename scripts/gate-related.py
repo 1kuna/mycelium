@@ -27,9 +27,6 @@ SUPPLEMENTAL_CONSUMERS = {
     'internal/myce/upload_paths.go': ('files_test.go',),
     'internal/myce/environments.go': ('disk_sweep_dev_test.go',),
     'internal/myce/worker_disk_candidates.go': ('disk_sweep_dev_test.go',),
-    'internal/jobfiles/clone_darwin.go': ('blob_store_test.go',),
-    'internal/jobfiles/clone_linux.go': ('blob_store_test.go',),
-    'internal/jobfiles/clone_other.go': ('blob_store_test.go',),
     'internal/myce/worker_file_sweep.go': ('privacy_recovery_test.go',),
     'internal/myce/queue_contact.go': ('control_clock_test.go',),
     'internal/myce/queue_http_request.go': ('request_health_test.go', 'output_upload_test.go'),
@@ -89,12 +86,12 @@ INCIDENT_TESTS = {
                                   'jobfiles_worker.go', 'queue.go', 'worker.go', 'worker_attempts.go',
                                   'worker_recovery.go'),  # #2636
     'checkpoint_files_test.go': (
-        'jobfiles_adapter.go', 'internal/jobfiles/checkpoint.go',  # #2696
+        'jobfiles_adapter.go', 'internal/bytestore/generation.go',  # #2696
         'checkpoint_files.go', 'checkpoint_io.go', 'client_adaptive.go',
-        'client_error_cause.go', 'file_checkpoint.go', 'files.go', 'health_alerts.go', 'health_remaining.go',
-        'http.go', 'input_transfer.go', 'jobfiles_worker.go', 'privacy.go', 'types.go', 'worker_attempts.go',
-        'worker_data.go', 'worker_files.go', 'worker_recovery.go', 'internal/filestore/uploads.go',
-        'internal/filestore/transfer.go', 'internal/filestore/blobs.go'),  # #2695
+        'client_error_cause.go', 'file_checkpoint.go', 'file_client.go', 'file_store.go', 'health_alerts.go',
+        'health_remaining.go', 'http.go', 'input_transfer.go', 'jobfiles_worker.go', 'privacy.go', 'types.go',
+        'worker_attempts.go', 'worker_data.go', 'worker_files.go', 'worker_recovery.go',
+        'internal/bytestore/uploads.go', 'internal/bytestore/transfer.go', 'internal/bytestore/blobs.go'),  # #2695
     # #2723, #2724, #2726, #2727
     'preparation_preemption_test.go': ('placement_adapter.go', 'environments.go', 'internal/placement/place.go',
                                        'internal/placement/fences.go'),
@@ -272,8 +269,8 @@ def select(base):
                 incident_tests.update(re.findall(r'^func (Test\w+)\(', test_file.read_text(), re.M))
         if incident_tests:
             packages.setdefault(core_directory, set()).update(incident_tests)
-        if path.parent == pathlib.Path('internal/filestore') and not path.exists():
-            continue  # The package moved to jobfiles, which selects the replacement tests.
+        if path.parent in (pathlib.Path('internal/filestore'), pathlib.Path('internal/jobfiles')) and not path.exists():
+            continue  # Replaced by bytestore, which selects the replacement tests.
         if path.parent == pathlib.Path('cmd/statusdoc'):
             packages.setdefault(pathlib.Path('internal/statusdoc'), set()).add('TestStatusFields')
             continue
@@ -310,12 +307,9 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/myce'), set()).update((
                 'TestWireSchemas', 'TestSharedQueueMemberServiceRemoteAuthority'))
             continue
-        if name in ('internal/jobfiles/source.go', 'internal/jobfiles/source_links.go', 'internal/jobfiles/identify.go'):
-            packages.setdefault(pathlib.Path('internal/jobfiles'), set()).update((
-                'TestProfileSourceExplicitAndStable', 'TestProfileSourceKeepsInTreeSymlinks',
-                'TestProfileSourceBoundsBranchingSymlinks'))
-            if path.name == 'identify.go':
-                packages.setdefault(pathlib.Path('internal/jobfiles'), set()).add('TestFreezePathVerifiesAndCleansPartialFile')
+        if name == 'internal/bytestore/source.go':
+            packages.setdefault(path.parent, set()).update((
+                'TestProfileSourceKeepsInTreeSymlinks', 'TestProfileSourceBoundsBranchingSymlinks'))
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
@@ -333,7 +327,6 @@ def select(base):
                 'TestStatusFullIDsAndOneBasedAttempts'))
             continue
         client_tests = {
-            'client_submit_files.go': ('TestStageLocalInputsRejectsEscapingSymlink',),
             'client_wait_jobs.go': ('TestWaitJobsRejectsInvalidTLSAuthority',),
             'client_result_files.go': ('TestClientResultFilesStayUnderSelectedRoot',),
         }
@@ -342,8 +335,8 @@ def select(base):
             packages.setdefault(cli_directory, set()).update(('TestScenarioWorker', 'TestWaitExitsAfterRealParentExit'))
             continue
         cli_client_source = path.parent == pathlib.Path('internal/myce') and path.name in (
-            'client_authority.go', 'client_local_files.go', 'client_logs.go',
-            'dev_command.go', 'extension_skeleton.go', 'extension_local_workflow.go', 'file_import_client.go',
+            'client_authority.go', 'client_logs.go', 'dev_command.go', 'extension_skeleton.go',
+            'extension_local_workflow.go', 'file_client.go',
             'invite_creation.go',
         )
         if cli_client_source:
@@ -362,10 +355,10 @@ def select(base):
                 'TestSpecResolveRejectsEscapingInputMappings', 'TestExistingEntryDefaultSubmissionKey'))
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
-        if path.parent == pathlib.Path('internal/jobfiles') or name in (
+        if path.parent == pathlib.Path('internal/bytestore') or name in (
                 'internal/myce/jobfiles_adapter.go', 'internal/myce/jobfiles_bundle.go',
                 'internal/myce/jobfiles_worker.go', 'internal/myce/checkpoint_legacy_compat.go'):
-            if path.parent == pathlib.Path('internal/jobfiles'):
+            if path.parent == pathlib.Path('internal/bytestore'):
                 test_files = path.parent.glob('*_test.go')
                 packages.setdefault(path.parent, set()).update(
                     test for source in test_files
@@ -377,7 +370,7 @@ def select(base):
                              'TestLocalFilesQueueStoreAndLateMirrorFence'))
             if path.name == 'jobfiles_worker.go':
                 core.add('TestSmallOutputPublicationChangedSourceAndFence')
-            if path.name in ('checkpoint_legacy.go', 'checkpoint_legacy_compat.go'):
+            if path.name in ('generation.go', 'checkpoint_legacy_compat.go'):
                 core.update(('TestCheckpointMigrationResumesBothLegacyLayouts',
                              'TestLocalFirstTornAndUnsupportedGenerations',
                              'TestStoredCheckpointDurabilityStalenessAndOutputAcceptance'))

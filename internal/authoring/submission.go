@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 )
 
@@ -79,7 +79,7 @@ func PlanSubmission(ctx context.Context, root string, p SelectedEntry, data []by
 	itemRefs := myce.FileManifest{}
 	for dest, local := range itemInputs {
 		authored := local
-		if !jobfiles.SourceInputName(dest) || local == "" {
+		if !bytestore.SourceInputName(dest) || local == "" {
 			return SubmissionPlan{}, submissionError(64, "entry_input_invalid: invalid per-submission input")
 		}
 		if _, exists := p.Inputs[dest]; exists {
@@ -140,13 +140,13 @@ func (plan *SubmissionPlan) Identify(ctx context.Context, key string) (string, e
 	inputRefs := myce.FileManifest{}
 	commonRefs := myce.FileManifest{}
 	sharedRefs := myce.FileManifest{}
-	p.Source, plan.sourceIdentity, err = jobfiles.IdentifySource(ctx, root, p.Source)
+	p.Source, plan.sourceIdentity, err = bytestore.IdentifySource(ctx, root, p.Source)
 	if err != nil {
 		return "", submissionError(64, "entry_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
 	}
 	for dest, local := range p.Inputs {
 		authored := local
-		if !jobfiles.SourceInputName(dest) {
+		if !bytestore.SourceInputName(dest) {
 			return "", submissionError(64, "entry_invalid: invalid input name")
 		}
 		if !filepath.IsAbs(local) {
@@ -229,11 +229,11 @@ type FrozenSubmission struct {
 func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (FrozenSubmission, error) {
 	p, root, args := plan.Entry, plan.root, plan.args
 	source := filepath.Join(stage, "source.tar")
-	ref, err := jobfiles.FreezeSource(ctx, root, p.Source, source)
+	ref, err := bytestore.FreezeSource(ctx, root, p.Source, source)
 	if err != nil {
 		return FrozenSubmission{}, submissionError(64, "entry_source_invalid: cannot snapshot declared source")
 	}
-	_, afterIdentity, err := jobfiles.IdentifySource(ctx, root, p.Source)
+	_, afterIdentity, err := bytestore.IdentifySource(ctx, root, p.Source)
 	if err != nil || afterIdentity != plan.sourceIdentity {
 		return FrozenSubmission{}, submissionError(65, "entry_source_changed: source changed while freezing")
 	}
@@ -246,7 +246,7 @@ func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (Froze
 	// before prelaunch. Existing receipts retain their frozen wire spec.
 	uploads := map[string]string{"files/.myce-source.tar": "source.tar"}
 	for dest, local := range p.Inputs {
-		if !jobfiles.PortablePath(dest) || dest == ".myce-source.tar" {
+		if !bytestore.PortablePath(dest) || dest == ".myce-source.tar" {
 			return FrozenSubmission{}, submissionError(64, "entry_invalid: invalid input name")
 		}
 		if !filepath.IsAbs(local) {
@@ -338,13 +338,13 @@ func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (Froze
 }
 
 func identifySubmissionFile(ctx context.Context, path string) (myce.FileRef, error) {
-	ref, err := jobfiles.IdentifyPath(ctx, path)
+	ref, err := bytestore.IdentifyPath(ctx, path)
 	return myce.FileRef(ref), err
 }
 
 func freezeSubmissionFile(ctx context.Context, path, dest string, ref myce.FileRef, label string) error {
-	if err := jobfiles.FreezePath(ctx, path, dest, jobfiles.Ref(ref)); err != nil {
-		if errors.Is(err, jobfiles.ErrIntegrity) {
+	if err := bytestore.FreezePath(ctx, path, dest, bytestore.Ref(ref)); err != nil {
+		if errors.Is(err, bytestore.ErrIntegrity) {
 			return submissionError(65, "entry_input_changed: "+label+" changed while freezing")
 		}
 		return err

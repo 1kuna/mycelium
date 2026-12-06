@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 func generationDirectory(generation int64) string {
-	return jobfiles.GenerationDir(generation)
+	return bytestore.GenerationDir(generation)
 }
 
 func readFileGeneration(root string) (FileCheckpoint, error) {
@@ -25,29 +25,29 @@ func readFileGeneration(root string) (FileCheckpoint, error) {
 }
 
 // sendingFileGeneration picks the newest generation for publication; every
-// path that sends a generation reads it this way (jobfiles.SendingMarker).
+// path that sends a generation reads it this way (bytestore.SendingMarker).
 func sendingFileGeneration(root string) (FileCheckpoint, error) {
 	return fileGeneration(sendingTimedFileGeneration(root))
 }
 
-func fileGeneration(marker jobfiles.Marker, err error) (FileCheckpoint, error) {
+func fileGeneration(marker bytestore.Marker, err error) (FileCheckpoint, error) {
 	return FileCheckpoint{Generation: marker.Checkpoint.Number, Files: marker.Checkpoint.Files}, err
 }
 
-func readTimedFileGeneration(root string) (jobfiles.Marker, error) {
-	return timedFileGeneration(jobfiles.ReadMarker(root))
+func readTimedFileGeneration(root string) (bytestore.Marker, error) {
+	return timedFileGeneration(bytestore.ReadMarker(root))
 }
 
-func sendingTimedFileGeneration(root string) (jobfiles.Marker, error) {
-	return timedFileGeneration(jobfiles.SendingMarker(root))
+func sendingTimedFileGeneration(root string) (bytestore.Marker, error) {
+	return timedFileGeneration(bytestore.SendingMarker(root))
 }
 
-func timedFileGeneration(marker jobfiles.Marker, err error) (jobfiles.Marker, error) {
+func timedFileGeneration(marker bytestore.Marker, err error) (bytestore.Marker, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		marker.Checkpoint.Number = -1
 		return marker, nil
 	}
-	if errors.Is(err, jobfiles.ErrGenerationInvalid) {
+	if errors.Is(err, bytestore.ErrGenerationInvalid) {
 		err = checkpointRefusal("checkpoint_generation_invalid", err.Error())
 	}
 	return marker, err
@@ -166,7 +166,7 @@ func (w Worker) sendFileGeneration(ctx context.Context, j Job, save FileCheckpoi
 }
 
 func openGenerationFile(root *os.Root, name string, ref FileRef) (*os.File, error) {
-	f, err := jobfiles.OpenRegular(root, name)
+	f, err := bytestore.OpenRegular(root, name)
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +205,7 @@ func disposableFileGeneration(ctx context.Context, path string, save FileCheckpo
 		if entry.IsDir() && (name == "." || name == dir || strings.HasPrefix(name, dir+"/")) {
 			return nil
 		}
-		if entry.Type().IsRegular() && (name == checkpointAck || name == checkpointAwait || name == jobfiles.GenerationSending || name == ".myce-writer.lock") {
+		if entry.Type().IsRegular() && (name == checkpointAck || name == checkpointAwait || name == bytestore.GenerationSending || name == ".myce-writer.lock") {
 			return nil
 		}
 		ref, ok := save.Files[name]
@@ -216,7 +216,7 @@ func disposableFileGeneration(ctx context.Context, path string, save FileCheckpo
 		if err != nil {
 			return err
 		}
-		actual, err := IdentifyOpenFile(ctx, f)
+		actual, err := bytestore.Identify(ctx, f)
 		if err = errors.Join(err, f.Close()); err != nil {
 			return err
 		}
@@ -244,7 +244,7 @@ func (w Worker) restoreFileGeneration(ctx context.Context, j Job, stage string) 
 		return err
 	}
 	defer release()
-	return jobfiles.RestoreGeneration(ctx, stage, jobFileGeneration(save), func(ctx context.Context, ref jobfiles.Ref, path string) error {
+	return bytestore.RestoreGeneration(ctx, stage, jobFileGeneration(save), func(ctx context.Context, ref bytestore.Ref, path string) error {
 		return w.Client.retryCheckpointTransfer(ctx, RetryStatusRead, func(c Client) error {
 			return c.downloadFile(ctx, ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
 		})
@@ -338,7 +338,7 @@ func (p *process) recordCheckpointStop() (time.Duration, error) {
 	if p.checkpointStopDir == "" {
 		return 0, nil
 	}
-	marker, _ := jobfiles.ReadMarker(attemptCheckpoint(p.job))
+	marker, _ := bytestore.ReadMarker(attemptCheckpoint(p.job))
 	name := checkpointStopName(p.job)
 	if _, err := os.Stat(filepath.Join(p.checkpointStopDir, name)); os.IsNotExist(err) {
 		if err := saveWorkerJSON(p.checkpointStopDir, name, marker.Checkpoint.Number); err != nil {

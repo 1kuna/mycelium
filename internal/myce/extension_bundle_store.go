@@ -393,7 +393,7 @@ func (q *Queue) verifyBundleFiles() error {
 
 func verifyFrozenBundleFiles(ctx context.Context, store *FileStore, refs map[FileRef]bool) error {
 	for ref := range refs {
-		if err := store.verify(ctx, ref); err != nil {
+		if err := store.Has(ref); err != nil {
 			return fmt.Errorf("verify frozen bundle: %w", err)
 		}
 	}

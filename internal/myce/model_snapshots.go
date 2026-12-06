@@ -22,7 +22,7 @@ import (
 	"strings"
 	"syscall"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // ModelSnapshot declares one exact Hugging Face snapshot. Workers resolve it in
@@ -378,7 +378,7 @@ func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot
 			case localErr == nil && (expected == "" || input.key() == expected):
 				localErr = stage(input, root)
 				// A matching manifest can still point at a corrupt or vanished blob.
-				if expected == "" || !errors.Is(localErr, jobfiles.ErrIntegrity) && !errors.Is(localErr, fs.ErrNotExist) {
+				if expected == "" || !errors.Is(localErr, bytestore.ErrIntegrity) && !errors.Is(localErr, fs.ErrNotExist) {
 					return localErr
 				}
 			case expected == "" && !missingLocally(localErr):

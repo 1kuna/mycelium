@@ -9,8 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mycelium/internal/filestore"
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -238,7 +237,7 @@ func TestSmallOutputPublicationChangedSourceAndFence(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if err := w.Client.uploadOutputFile(ctx, path, jobfiles.Ref(filestore.RefOf([]byte("different")))); !errors.Is(err, context.Canceled) {
+		if err := w.Client.uploadOutputFile(ctx, path, bytestore.Ref(bytestore.RefOf([]byte("different")))); !errors.Is(err, context.Canceled) {
 			t.Fatal("cancellation ignored", err)
 		}
 	})

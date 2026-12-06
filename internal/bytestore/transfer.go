@@ -1,4 +1,4 @@
-package filestore
+package bytestore
 
 import (
 	"context"
@@ -17,17 +17,19 @@ import (
 	"syscall"
 )
 
-const BlobPath = "/api/files/blobs/"
-
-// ChunkBytes is one upload request's body, small enough that a cut costs
-// little and large enough that per-request latency does not dominate.
+// ChunkBytes is one upload request's body: small enough that a cut costs
+// little, large enough that request latency does not dominate.
 const ChunkBytes = 4 << 20
 
-// ErrUploadMissing means the queue has neither the upload nor the blob.
-var ErrUploadMissing = errors.New("upload session is missing")
+var (
+	// ErrUploadMissing means the queue has neither the upload nor the blob.
+	ErrUploadMissing = errors.New("upload session is missing")
+	// ErrLocal marks a download that failed writing to the local disk.
+	ErrLocal = errors.New("local download storage failed")
+)
 
 // Transfer moves files over a queue's file routes. Request carries one HTTP
-// exchange with the caller's authentication and attempt identity.
+// exchange with the caller's credential and attempt identity.
 type Transfer struct {
 	Request func(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error)
 	Error   func(*http.Response, string) error
@@ -37,11 +39,11 @@ type Transfer struct {
 
 // Has reports whether the queue stores the exact bytes, restarting their
 // retention window so a reference that follows finds them.
-func (t Transfer) Has(ctx context.Context, ref Ref, headers map[string]string) (bool, error) {
+func (t Transfer) Has(ctx context.Context, ref Ref) (bool, error) {
 	if err := ref.Validate(); err != nil {
 		return false, err
 	}
-	response, err := t.Request(ctx, http.MethodHead, BlobPath+ref.SHA256, nil, headers)
+	response, err := t.Request(ctx, http.MethodHead, BlobPath+ref.SHA256, nil, nil)
 	if err != nil {
 		return false, err
 	}
@@ -54,16 +56,15 @@ func (t Transfer) Has(ctx context.Context, ref Ref, headers map[string]string) (
 		return true, nil
 	case http.StatusNotFound, http.StatusGone:
 		return false, nil
-	default:
-		return false, t.Error(response, "file unavailable")
 	}
+	return false, t.Error(response, "file unavailable")
 }
 
 // Send uploads a file unless the queue already has it, resuming from the
-// queue's accepted offset. It hashes exactly the bytes it sends; a source
+// queue's accepted offset. It hashes exactly the bytes it sends, so a source
 // that changed underneath fails with ErrIntegrity.
-func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose string) (err error) {
-	if present, err := t.Has(ctx, ref, nil); err != nil || present {
+func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose string) error {
+	if present, err := t.Has(ctx, ref); err != nil || present {
 		return err
 	}
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
@@ -71,39 +72,36 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 		meta += ",purpose " + base64.StdEncoding.EncodeToString([]byte(purpose))
 	}
 	response, err := t.Request(ctx, http.MethodPost, UploadPath, nil, map[string]string{
-		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta,
-	})
-	if err != nil {
-		return err
+		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta})
+	if err == nil {
+		err = t.expect(response, http.StatusCreated)
 	}
-	if err := t.expect(response, http.StatusCreated); err != nil {
+	if err != nil {
 		return err
 	}
 	endpoint := UploadPath + ref.SHA256
 	offset, err := t.offset(ctx, endpoint, ref.SizeBytes)
 	if errors.Is(err, ErrUploadMissing) {
-		// Placed already (an empty file, or a concurrent sender finished).
-		return t.confirm(ctx, ref)
+		return t.confirm(ctx, ref) // Placed already: empty, or a concurrent sender finished.
 	}
 	if err != nil {
 		return err
 	}
-	if t.Accepted != nil {
-		t.Accepted(offset) // Where this attempt starts: what the queue already holds.
-	}
-	source := &uploadSource{reader: file, digest: sha256.New()}
-	if err := source.skip(offset); err != nil {
+	t.accepted(offset)
+	source := &hashingReader{src: file, digest: sha256.New()}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	// Send at least once: a full offset with no blob still needs the final
-	// PATCH that places it, after a queue stop between the last byte and the
-	// rename or a lost reply.
+	if _, err := io.CopyN(io.Discard, source, offset); err != nil {
+		return fmt.Errorf("upload source is shorter than the accepted offset: %w", ErrIntegrity)
+	}
+	// Send at least once: a full offset without a blob still needs the final
+	// PATCH that places it, after a lost reply or a queue stop before placement.
 	for first := true; first || offset < ref.SizeBytes; first = false {
 		n := min(ChunkBytes, ref.SizeBytes-offset)
-		body := &uploadBody{reader: io.LimitReader(source, n)}
+		body := &fencedBody{src: io.LimitReader(source, n)}
 		response, err := t.Request(ctx, http.MethodPatch, endpoint, body, map[string]string{
-			"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent,
-		})
+			"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent})
 		body.close()
 		if err != nil {
 			return err
@@ -116,35 +114,42 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 			return errors.New("invalid upload acknowledgement")
 		}
 		offset = next
-		if t.Accepted != nil {
-			t.Accepted(offset)
-		}
+		t.accepted(offset)
 	}
-	if err := source.verify(ref); err != nil {
+	if _, err := io.Copy(io.Discard, source); err != nil {
 		return err
+	}
+	if source.size != ref.SizeBytes || hex.EncodeToString(source.digest.Sum(nil)) != ref.SHA256 {
+		return fmt.Errorf("upload source size or SHA-256 mismatch: %w", ErrIntegrity)
 	}
 	return t.confirm(ctx, ref)
 }
 
+func (t Transfer) accepted(offset int64) {
+	if t.Accepted != nil {
+		t.Accepted(offset)
+	}
+}
+
 func (t Transfer) confirm(ctx context.Context, ref Ref) error {
-	present, err := t.Has(ctx, ref, nil)
+	present, err := t.Has(ctx, ref)
 	if err == nil && !present {
 		err = ErrUploadMissing
 	}
 	return err
 }
 
-func (t Transfer) offset(ctx context.Context, endpoint string, length int64) (int64, error) {
+func (t Transfer) offset(ctx context.Context, endpoint string, size int64) (int64, error) {
 	response, err := t.Request(ctx, http.MethodHead, endpoint, nil, map[string]string{"Tus-Resumable": tusVersion})
 	if err != nil {
 		return 0, err
 	}
 	offset, offsetErr := strconv.ParseInt(response.Header.Get("Upload-Offset"), 10, 64)
-	size, sizeErr := strconv.ParseInt(response.Header.Get("Upload-Length"), 10, 64)
+	length, lengthErr := strconv.ParseInt(response.Header.Get("Upload-Length"), 10, 64)
 	if err := t.expect(response, http.StatusOK); err != nil {
 		return 0, err
 	}
-	if offsetErr != nil || sizeErr != nil || size != length || offset < 0 || offset > size {
+	if offsetErr != nil || lengthErr != nil || length != size || offset < 0 || offset > size {
 		return 0, errors.New("invalid resumable upload offset/size")
 	}
 	return offset, nil
@@ -152,79 +157,59 @@ func (t Transfer) offset(ctx context.Context, endpoint string, length int64) (in
 
 func (t Transfer) expect(r *http.Response, status int) error {
 	defer r.Body.Close()
-	if r.StatusCode != status {
-		err := t.Error(r, "file transfer failed")
-		switch {
-		case r.StatusCode == http.StatusNotFound || r.StatusCode == http.StatusGone:
-			return errors.Join(ErrUploadMissing, err)
-		case r.Header.Get("X-Myce-Error-Code") == "file_upload_integrity":
-			return errors.Join(ErrIntegrity, err) // The source changed or was never these bytes.
-		}
+	if r.StatusCode == status {
+		_, err := io.Copy(io.Discard, r.Body)
 		return err
 	}
-	_, err := io.Copy(io.Discard, r.Body)
+	err := t.Error(r, "file transfer failed")
+	switch {
+	case r.StatusCode == http.StatusNotFound || r.StatusCode == http.StatusGone:
+		return errors.Join(ErrUploadMissing, err)
+	case r.Header.Get("X-Myce-Error-Code") == "file_upload_integrity":
+		return errors.Join(ErrIntegrity, err) // The source changed or never had these bytes.
+	}
 	return err
 }
 
-// uploadSource hashes every byte read from the file, from the start.
-type uploadSource struct {
-	reader io.ReadSeeker
+// hashingReader hashes every byte read from the file, from its start.
+type hashingReader struct {
+	src    io.Reader
 	digest hash.Hash
 	size   int64
 }
 
-func (s *uploadSource) Read(p []byte) (int, error) {
-	n, err := s.reader.Read(p)
-	s.digest.Write(p[:n])
-	s.size += int64(n)
+func (r *hashingReader) Read(p []byte) (int, error) {
+	n, err := r.src.Read(p)
+	r.digest.Write(p[:n])
+	r.size += int64(n)
 	return n, err
 }
 
-func (s *uploadSource) skip(offset int64) error {
-	if _, err := s.reader.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if _, err := io.CopyN(io.Discard, s, offset); err != nil {
-		return fmt.Errorf("upload source is shorter than the accepted offset: %w", ErrIntegrity)
-	}
-	return nil
+// fencedBody stops reads once its request returns: net/http may still read a
+// body after RoundTrip, and the next request seeks the same source.
+type fencedBody struct {
+	mu  sync.Mutex
+	src io.Reader
 }
 
-func (s *uploadSource) verify(ref Ref) error {
-	if _, err := io.Copy(io.Discard, s); err != nil {
-		return err
-	}
-	if s.size != ref.SizeBytes || hex.EncodeToString(s.digest.Sum(nil)) != ref.SHA256 {
-		return fmt.Errorf("upload source size or SHA-256 mismatch: %w", ErrIntegrity)
-	}
-	return nil
-}
-
-// net/http may read a request body after RoundTrip returns. Fence reads so
-// the next request can seek the same source.
-type uploadBody struct {
-	mu     sync.Mutex
-	reader io.Reader
-}
-
-func (b *uploadBody) Read(p []byte) (int, error) {
+func (b *fencedBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.reader == nil {
+	if b.src == nil {
 		return 0, io.EOF
 	}
-	return b.reader.Read(p)
+	return b.src.Read(p)
 }
 
-func (b *uploadBody) close() {
+func (b *fencedBody) close() {
 	b.mu.Lock()
-	b.reader = nil
+	b.src = nil
 	b.mu.Unlock()
 }
 
 // Download writes a file to dest, continuing from bytes already there. The
-// held prefix and the new bytes are verified together; a mismatch empties dest
-// and fails with ErrIntegrity, so the next call starts clean.
+// held prefix and the new bytes are verified together; a mismatch empties
+// dest and fails with ErrIntegrity, so the next call starts clean.
 func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) (err error) {
 	if err := ref.Validate(); err != nil {
 		return err
@@ -248,10 +233,10 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 		return err
 	}
 	offset := st.Size()
-	if offset > ref.SizeBytes {
+	switch {
+	case offset > ref.SizeBytes:
 		return errors.Join(ErrIntegrity, f.Truncate(0))
-	}
-	if offset == ref.SizeBytes && offset != 0 {
+	case offset == ref.SizeBytes && offset != 0:
 		if actual, err := Identify(ctx, f); err != nil || actual == ref {
 			return err
 		}
@@ -296,9 +281,6 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 	}
 	return err
 }
-
-// ErrLocal marks a download that failed writing to the local disk.
-var ErrLocal = errors.New("local download storage failed")
 
 type localWriter struct{ io.Writer }
 

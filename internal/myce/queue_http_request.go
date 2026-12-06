@@ -40,6 +40,37 @@ func requestObservationLock(ctx context.Context, mu sync.Locker) (func(), error)
 	return mu.Unlock, nil
 }
 
+// lockUploadContext waits for a queue lock until ctx ends, so an abandoned
+// request stops waiting. The waiter only takes and gives back the lock.
+func lockUploadContext(ctx context.Context, lock, unlock func()) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Done() == nil {
+		lock()
+		return nil
+	}
+	acquired := make(chan struct{})
+	go func() {
+		lock()
+		select {
+		case acquired <- struct{}{}:
+		case <-ctx.Done():
+			unlock()
+		}
+	}()
+	select {
+	case <-acquired:
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func holdMS(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
 // Per registered route, one bin per bit of a nanosecond duration with the

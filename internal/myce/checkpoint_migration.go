@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 const checkpointMigrationCapability = "checkpoint_migration_v1"
@@ -31,7 +31,7 @@ func preservesLegacyCheckpoint(j *Job, old *FileCheckpoint, save FileCheckpoint)
 	if save.Generation != max(1, old.Generation) {
 		return false
 	}
-	return jobfiles.SameLegacyPayload(jobFileGeneration(*old), jobFileGeneration(save))
+	return bytestore.SameLegacyPayload(jobFileGeneration(*old), jobFileGeneration(save))
 }
 
 func localCheckpointRoot(stateDir string, j Job) string {
@@ -89,7 +89,7 @@ func (w Worker) prepareCheckpointApp(ctx context.Context, j Job) (string, error)
 			return "", err
 		}
 		defer release()
-		if err := jobfiles.MaterializeFiles(ctx, filepath.Join(root, prefix), stage, files); err != nil {
+		if err := bytestore.MaterializeFiles(ctx, filepath.Join(root, prefix), stage, files); err != nil {
 			return "", err
 		}
 		if j.LegacyCheckpointLayout == "local_first" {
@@ -180,12 +180,12 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 			if err != nil {
 				return conversionError(source.generation, "stage", err)
 			}
-			legacy, err := w.captureConversion(ctx, source.path, captured, jobfiles.LegacyImplicit, source.path == old.Checkpoint)
+			legacy, err := w.captureConversion(ctx, source.path, captured, bytestore.LegacyImplicit, source.path == old.Checkpoint)
 			if err != nil {
 				return conversionError(source.generation, "copy", err)
 			}
 			if legacy.Number != source.generation {
-				return conversionError(source.generation, "validate", jobfiles.ErrIntegrity)
+				return conversionError(source.generation, "validate", bytestore.ErrIntegrity)
 			}
 			save = FileCheckpoint{Generation: legacy.Number, Files: legacy.Files}
 		}
@@ -194,7 +194,7 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 		return &CheckpointFloorMissing{Required: checkpointResumeFloor(&old), Observed: save.Generation}
 	}
 	if captured != "" {
-		if err := jobfiles.InstallLegacy(ctx, stage, captured, checkpointAppLayout(old), jobFileGeneration(save), max(1, save.Generation)); err != nil {
+		if err := bytestore.InstallLegacy(ctx, stage, captured, checkpointAppLayout(old), jobFileGeneration(save), max(1, save.Generation)); err != nil {
 			return conversionError(save.Generation, "install", err)
 		}
 		if err := RemoveOwnedTree(filepath.Join(stage, "source")); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -256,14 +256,14 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 			return 0, conversionError(newest, "copy", err)
 		}
 		if legacy.Number < newest {
-			return 0, conversionError(newest, "validate", jobfiles.ErrIntegrity)
+			return 0, conversionError(newest, "validate", bytestore.ErrIntegrity)
 		}
-		if !jobfiles.SameLegacyPayload(legacy, marker.Checkpoint.Generation) {
+		if !bytestore.SameLegacyPayload(legacy, marker.Checkpoint.Generation) {
 			if current.Generation == math.MaxInt64 {
 				return 0, conversionError(legacy.Number, "install", errInvalidCheckpointGeneration)
 			}
 			next := max(1, legacy.Number, current.Generation+1)
-			if err := jobfiles.InstallLegacy(ctx, root, captured, j.LegacyCheckpointLayout, legacy, next); err != nil {
+			if err := bytestore.InstallLegacy(ctx, root, captured, j.LegacyCheckpointLayout, legacy, next); err != nil {
 				return 0, conversionError(legacy.Number, "install", err)
 			}
 			attempted = legacy.Number
@@ -289,15 +289,15 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	return published, nil
 }
 
-func legacyCheckpointNumber(marker jobfiles.Marker) int64 {
+func legacyCheckpointNumber(marker bytestore.Marker) int64 {
 	if n := marker.Checkpoint.LegacyNumber; n != nil {
 		return *n
 	}
 	return marker.Checkpoint.Number
 }
 
-func (w Worker) captureConversion(ctx context.Context, source, stage, layout string, jobRoot bool) (jobfiles.Generation, error) {
-	return jobfiles.CaptureLegacy(ctx, source, stage, layout, jobRoot, func(bytes int64) (func(), error) {
+func (w Worker) captureConversion(ctx context.Context, source, stage, layout string, jobRoot bool) (bytestore.Generation, error) {
+	return bytestore.CaptureLegacy(ctx, source, stage, layout, jobRoot, func(bytes int64) (func(), error) {
 		return w.diskBudget.reserve(ctx, stage, uint64(bytes), 0)
 	})
 }
@@ -314,14 +314,14 @@ type VerifiedCheckpoint struct {
 }
 
 type checkpointConversionError struct {
-	*jobfiles.LegacyError
+	*bytestore.LegacyError
 	generation int64
 }
 
 func conversionError(generation int64, phase string, err error) error {
-	var operation *jobfiles.LegacyError
+	var operation *bytestore.LegacyError
 	if !errors.As(err, &operation) {
-		operation = &jobfiles.LegacyError{Phase: phase, Err: err}
+		operation = &bytestore.LegacyError{Phase: phase, Err: err}
 	}
 	return &checkpointConversionError{LegacyError: operation, generation: generation}
 }
@@ -334,7 +334,7 @@ func checkpointConversionFailure(err error) *CheckpointConversionFailure {
 	reason := stagingErrorName(failure.Err)
 	var capacity *stagingCapacityError
 	switch {
-	case errors.Is(err, jobfiles.ErrGenerationInvalid), errors.Is(err, errInvalidCheckpointGeneration):
+	case errors.Is(err, bytestore.ErrGenerationInvalid), errors.Is(err, errInvalidCheckpointGeneration):
 		reason = "invalid_generation"
 	case errors.As(err, &capacity):
 		reason = "insufficient_disk_space"

@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 
 	"gopkg.in/yaml.v3"
@@ -349,7 +349,7 @@ func missingConversionBytes(folder string, e myce.Extension) []error {
 	slices.Sort(ordered)
 	var problems []error
 	for _, name := range ordered {
-		if !jobfiles.PortablePath(name) {
+		if !bytestore.PortablePath(name) {
 			problems = append(problems, fmt.Errorf("native reference %q must name bundled relative bytes", name))
 			continue
 		}

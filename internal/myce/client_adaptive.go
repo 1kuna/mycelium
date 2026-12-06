@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/bytestore"
 )
 
 // ClientPace learns the cost of an observation. Unchanged observations double
@@ -518,7 +518,7 @@ func retryRequest(err error, read bool) bool {
 			return kind == fileStoreResume
 		}
 	}
-	if errors.Is(err, filestore.ErrUploadMissing) {
+	if errors.Is(err, bytestore.ErrUploadMissing) {
 		return true
 	}
 	if hasResponse {

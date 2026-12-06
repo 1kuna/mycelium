@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // RunOutputManifest carries inline --output names as the job's one stored
@@ -29,7 +29,7 @@ var ErrRunOutputPath = errors.New("--output must be a clean relative path")
 func AttachRunOutputs(s *Spec, outputs []string) (string, func(), error) {
 	s.Outputs = map[string]string{}
 	for _, name := range outputs {
-		if !jobfiles.PortablePath(name) || name == RunOutputManifest {
+		if !bytestore.PortablePath(name) || name == RunOutputManifest {
 			return "", nil, ErrRunOutputPath
 		}
 		s.Outputs[name] = "results"

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"syscall"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // StagingCause names logical inputs and operations, never expanded worker paths
@@ -93,7 +93,7 @@ func stagingErrorName(err error) string {
 		err  error
 		name string
 	}{
-		{jobfiles.ErrIntegrity, "identity_mismatch"},
+		{bytestore.ErrIntegrity, "identity_mismatch"},
 		{errInputTransferUnreachable, "storage_unreachable"},
 		{context.DeadlineExceeded, "timeout"}, {errFileTransferStalled, "timeout"}, {errCheckpointIOTimeout, "timeout"}, {context.Canceled, "cancelled"},
 		{io.ErrUnexpectedEOF, "unexpected_EOF"}, {io.EOF, "EOF"},

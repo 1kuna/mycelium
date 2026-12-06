@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"strings"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // Legacy workers may finish the attempt they already own during a rolling
@@ -163,11 +163,11 @@ func captureLegacyCheckpoint(ctx context.Context, root, parent, layout string, o
 	if err != nil {
 		return "", FileCheckpoint{}, err
 	}
-	generation, err := jobfiles.CaptureLegacy(ctx, root, stage, layout, false, nil)
+	generation, err := bytestore.CaptureLegacy(ctx, root, stage, layout, false, nil)
 	for _, observer := range observers {
 		observer.sample()
 	}
-	if errors.Is(err, os.ErrNotExist) && layout == jobfiles.LegacyLocalFirst {
+	if errors.Is(err, os.ErrNotExist) && layout == bytestore.LegacyLocalFirst {
 		// A missing or torn marker cannot authorize a legacy directory scan.
 		entries, readErr := os.ReadDir(root)
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {

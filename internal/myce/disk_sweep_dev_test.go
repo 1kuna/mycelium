@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // One worker's disk sweep, through the real dev queue and worker: a succeeded
@@ -28,7 +28,7 @@ import (
 // staging folder without an attempt identity stays.
 func TestDevDiskSweepReclaimsOnlyWhatNothingNeeds(t *testing.T) {
 	const total, block, mib = uint64(4 << 30), uint64(64 << 20), uint64(1 << 20)
-	floor := jobfiles.DiskFloor(total)
+	floor := bytestore.DiskFloor(total)
 	target := floor + block
 	var foreign atomic.Uint64
 	d, root, state, _, probe := diskSweepDev(t, block, 96*mib, DefaultFileRetention, &foreign)
@@ -85,7 +85,7 @@ func TestDevDiskSweepReclaimsOnlyWhatNothingNeeds(t *testing.T) {
 	await(t, func() bool { return released(older) })
 	newer := finish(run("newer-failure", write(32)+"; exit 3"), "failed")
 	await(t, func() bool { return released(newer) })
-	staged, legacy := folder(older, jobfiles.InputStagePattern(1)+"777"), folder(older, ".inputs-legacy")
+	staged, legacy := folder(older, bytestore.InputStagePattern(1)+"777"), folder(older, ".inputs-legacy")
 	for _, dir := range []string{staged, legacy} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -445,7 +445,7 @@ func TestDiskSweep(t *testing.T) {
 	})
 	t.Run("dev-zero-retention-local-files", func(t *testing.T) {
 		const total, block, mib = uint64(4 << 30), uint64(4096), uint64(1 << 20)
-		target := jobfiles.DiskFloor(total) + block
+		target := bytestore.DiskFloor(total) + block
 		var foreign atomic.Uint64
 		d, _, state, clock, _ := diskSweepDev(t, block, 128*mib, 0, &foreign)
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -824,7 +824,7 @@ func diskSweepDev(t *testing.T, block, headroom uint64, retention time.Duration,
 	root := t.TempDir()
 	state := filepath.Join(root, "workers", "fake-1")
 	const total = uint64(4 << 30)
-	target := jobfiles.DiskFloor(total) + block
+	target := bytestore.DiskFloor(total) + block
 	foreign.Store(total - target - headroom)
 	owned := func() uint64 {
 		seen := map[uint64]bool{}

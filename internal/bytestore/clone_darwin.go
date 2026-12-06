@@ -1,4 +1,4 @@
-package jobfiles
+package bytestore
 
 import (
 	"os"
@@ -6,7 +6,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func cloneFrom(root *os.Root, name string, src *os.File) error {
+// clone makes name a copy-on-write copy of src, when the volume supports it.
+func clone(root *os.Root, name string, src *os.File) error {
 	dir, err := root.Open(".")
 	if err != nil {
 		return err

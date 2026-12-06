@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 )
 
 // The worker has one ledger, keyed by physical filesystem rather than cache.
@@ -293,7 +293,7 @@ func diskReservationRefusal(r DiskReading, need, floor, reserved uint64) error {
 }
 
 func cacheFreeFloor(total uint64) uint64 {
-	return jobfiles.DiskFloor(total)
+	return bytestore.DiskFloor(total)
 }
 
 // sweepTarget is the free space the sweep keeps on one volume: the fleet disk

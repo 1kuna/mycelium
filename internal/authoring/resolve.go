@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"strings"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 
 	"gopkg.in/yaml.v3"
@@ -107,7 +107,7 @@ func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) 
 		return myce.ResolveRequest{}, found, err
 	}
 	p.Source.AdapterFile = adapterSourceFile(root, path)
-	if _, _, err := jobfiles.IdentifySource(context.Background(), root, p.Source); err != nil {
+	if _, _, err := bytestore.IdentifySource(context.Background(), root, p.Source); err != nil {
 		found.sourceBlocked = true
 		found.missing("source.readiness", "", "Commit the selected source, declare allow_dirty if intended, or correct the source declaration.", err)
 		return myce.ResolveRequest{Spec: p.Spec, Recipe: p.Native, RequirementReasons: p.RequirementReasons}, found, nil
@@ -189,7 +189,7 @@ func lowerInputs(s *myce.Spec, root, base string, found *SubmitterFindings) {
 		found.unstaged = append(found.unstaged, "files/"+name)
 		source := s.Inputs[name]
 		local := source
-		if base == "files-from" && !jobfiles.PortablePath(source) {
+		if base == "files-from" && !bytestore.PortablePath(source) {
 			found.missing("inputs."+name, "input source must be relative and stay within "+base, "Use a relative input mapping under "+base+".", nil)
 			files[name] = placeholderRef(name, 1)
 			continue
@@ -229,7 +229,7 @@ const largeSourceMember = 16 << 20
 
 // sourceBundleFinding warns when large members dominate a source archive. It
 // lists the existing inventory (directory walk or Git tree) without hashing.
-func sourceBundleFinding(root string, src jobfiles.Source) (*myce.ResolveFinding, int64) {
+func sourceBundleFinding(root string, src bytestore.Source) (*myce.ResolveFinding, int64) {
 	type member struct {
 		name string
 		size int64
@@ -244,7 +244,7 @@ func sourceBundleFinding(root string, src jobfiles.Source) (*myce.ResolveFinding
 	}
 	switch {
 	case src.Directory != "":
-		_ = jobfiles.WalkSourceDirectory(context.Background(), root, src.Directory, func(name, _ string, info os.FileInfo) error {
+		_ = bytestore.WalkSourceDirectory(context.Background(), root, src.Directory, func(name, _ string, info os.FileInfo) error {
 			add(name, info.Size())
 			return nil
 		})

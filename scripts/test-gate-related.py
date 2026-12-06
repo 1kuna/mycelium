@@ -203,7 +203,7 @@ class RelatedTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    def test_jobfiles_source_edits_select_checkpoint_incidents(self):
+    def test_file_layer_edits_select_checkpoint_incidents(self):
         previous = os.getcwd()
         with tempfile.TemporaryDirectory() as directory:
             os.chdir(directory)
@@ -214,7 +214,7 @@ class RelatedTests(unittest.TestCase):
                 direct = 'TestCheckpointMigrationAndNewSavesExceedStoreHeadroom'
                 restart = 'TestLocalFilesPublicationSurvivesQueueRestart'
                 sources = {
-                    'internal/jobfiles/checkpoint.go': (overlap,),
+                    'internal/bytestore/generation.go': (overlap,),
                     'internal/myce/jobfiles_adapter.go': (overlap, direct),
                     'internal/myce/jobfiles_worker.go': (direct, restart),
                 }

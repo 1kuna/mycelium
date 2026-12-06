@@ -1,99 +1,74 @@
-package jobfiles
+package bytestore
 
 import (
 	"archive/tar"
 	"context"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
-func TestProfileSourceExplicitAndStable(t *testing.T) {
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "script"), []byte("hello"), 0755); err != nil {
+func TestOpenRegularRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "actual"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(filepath.Join(root, "script"), 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "actual", "file"), []byte("payload"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	a, err := FreezeSource(context.Background(), root, Source{Directory: "."}, filepath.Join(t.TempDir(), "source.tar"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := FreezeSource(context.Background(), root, Source{Directory: "."}, filepath.Join(t.TempDir(), "source.tar"))
-	if err != nil || a != b {
-		t.Fatal("unstable directory snapshot", a, b, err)
-	}
-	for _, args := range [][]string{{"init", "--quiet"}, {"add", "script"}, {"-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = root
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git: %v %s", err, out)
+	for link, target := range map[string]string{"link": "actual", "file": "actual/file"} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	gitRef, err := FreezeSource(context.Background(), root, Source{Git: "HEAD"}, filepath.Join(t.TempDir(), "source.tar"))
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gitAgain, err := FreezeSource(context.Background(), root, Source{Git: "HEAD"}, filepath.Join(t.TempDir(), "source.tar"))
-	if err != nil || gitAgain != gitRef {
-		t.Fatal("unstable git tree snapshot", err)
+	defer root.Close()
+	for _, name := range []string{"file", "link/file", "actual/../file", "../file"} {
+		if file, err := OpenRegular(root, name); err == nil {
+			file.Close()
+			t.Fatalf("opened %q", name)
+		}
 	}
-	receipts := filepath.Join(root, ".mycelium", "receipts")
-	if err = os.MkdirAll(receipts, 0700); err != nil {
+}
+
+func TestLegacyCaptureHashesTheOpenedFile(t *testing.T) {
+	source, captured, dest := t.TempDir(), t.TempDir(), t.TempDir()
+	original := []byte(`{"myce_checkpoint":{"generation":2},"value":"first"}`)
+	replacement := []byte(`{"myce_checkpoint":{"generation":3},"value":"other"}`)
+	name := filepath.Join(source, "save.json")
+	for path, data := range map[string][]byte{name: original, name + ".tmp": replacement} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replaced := false
+	ctx := WithProgress(t.Context(), func() {
+		if !replaced {
+			if err := os.Rename(name+".tmp", name); err != nil {
+				t.Fatal(err)
+			}
+			replaced = true
+		}
+	})
+	save, err := CaptureLegacy(ctx, source, captured, LegacyImplicit, false, nil)
+	if err != nil || !replaced || save.Number != 2 || save.Files["save.json"] != RefOf(original) {
+		t.Fatalf("captured = %+v, replaced = %v, err = %v", save, replaced, err)
+	}
+	if err := InstallLegacy(t.Context(), dest, captured, LegacyImplicit, save, 2); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(receipts, "submit.lock"), nil, 0600); err != nil {
-		t.Fatal(err)
+	marker, err := ReadMarker(dest)
+	if err != nil || marker.Checkpoint.Number != 2 {
+		t.Fatalf("installed marker = %+v, err = %v", marker, err)
 	}
-	if _, _, err = IdentifySource(context.Background(), root, Source{Git: "HEAD"}); err != nil {
-		t.Fatal("own unignored receipts made HEAD dirty", err)
-	}
-	if err = os.WriteFile(filepath.Join(root, "script"), []byte("dirty"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err = IdentifySource(context.Background(), root, Source{Git: "HEAD"}); err == nil {
-		t.Fatal("dirty HEAD silently archived")
-	}
-	if _, _, err = IdentifySource(context.Background(), root, Source{Git: "HEAD", AllowDirty: true}); err != nil {
-		t.Fatal("explicit dirty opt-in refused", err)
-	}
-	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
-	raw, err := os.Create(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tw := tar.NewWriter(raw)
-	if err = tw.WriteHeader(&tar.Header{Name: "./script", Mode: 0755, Size: 5, Typeflag: tar.TypeReg}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = io.WriteString(tw, "hello"); err != nil {
-		t.Fatal(err)
-	}
-	if err = tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	raw.Close()
-	canonical := filepath.Join(t.TempDir(), "canonical.tar")
-	if _, err = FreezeSource(context.Background(), root, Source{Snapshot: snapshot}, canonical); err != nil {
-		t.Fatal("normal tar ./ member rejected", err)
-	}
-	f, err := os.Open(canonical)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	h, err := tar.NewReader(f).Next()
-	if err != nil || h.Name != "script" {
-		t.Fatal("tar ./ name not normalized", h, err)
-	}
-	if err = os.Symlink(filepath.Join(root, "script"), filepath.Join(root, "link")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = FreezeSource(context.Background(), root, Source{Directory: "."}, filepath.Join(t.TempDir(), "source.tar")); err == nil {
-		t.Fatal("followed undeclared symlink")
+	for name, ref := range marker.Checkpoint.Files {
+		if err := VerifyPath(t.Context(), filepath.Join(dest, name), ref); err != nil {
+			t.Fatalf("installed file %s: %v", name, err)
+		}
 	}
 }
 

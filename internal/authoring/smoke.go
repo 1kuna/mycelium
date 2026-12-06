@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"mycelium/internal/jobfiles"
+	"mycelium/internal/bytestore"
 	"mycelium/internal/myce"
 )
 
@@ -36,7 +36,7 @@ func SmokeEntry(ctx context.Context, adapter, entry, packageCache string, argv [
 	if err != nil {
 		return err
 	}
-	ctx = jobfiles.WithLocalSourceGit(ctx, git, []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1"})
+	ctx = bytestore.WithLocalSourceGit(ctx, git, []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1"})
 	plan, err := PlanSubmission(ctx, root, p, data, nil, nil, SubmissionOverrides{})
 	if err != nil {
 		return err
@@ -66,6 +66,6 @@ func SmokeEntry(ctx context.Context, adapter, entry, packageCache string, argv [
 		if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
 			return err
 		}
-		return jobfiles.FreezePath(ctx, filepath.Join(stage, file), dest, jobfiles.Ref(ref))
+		return bytestore.FreezePath(ctx, filepath.Join(stage, file), dest, bytestore.Ref(ref))
 	}, argv, out, errOut)
 }
