@@ -120,7 +120,6 @@ func (q *Queue) releaseHostDrain(host, owner string, updatedAt time.Time) error 
 	}
 	policy.UpdatedAt = q.clock.Now()
 	q.s.HostMaintenance[host] = policy
-	q.invalidateDependentSnapshots()
 	return nil
 }
 
@@ -158,9 +157,6 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	if policy.DrainOwner != "" && !exclusionOwnsDrain {
 		operation, state := "", ""
 		if u := q.s.FleetUpgrade; u != nil {
-			operation, state = u.Operation, u.State
-		} else if q.observationSelection != nil && q.observationSelection.upgrade != nil {
-			u := q.observationSelection.upgrade
 			operation, state = u.Operation, u.State
 		}
 		if operation == policy.DrainOwner {
@@ -299,7 +295,8 @@ func (q *Queue) currentHostStatus(ctx context.Context, host string) (HostMainten
 	if q.stopping.Load() || index == nil {
 		return HostMaintenanceStatus{}, queueStopping()
 	}
-	source, err := index.capture.statusQueue(ctx, q.clock.Now(), q, false)
+	ctx = q.pinStatusContact(pinRead(ctx, index))
+	source, err := index.capture.statusQueue(ctx, q.clock.Now(), false)
 	if err != nil {
 		return HostMaintenanceStatus{}, err
 	}
@@ -721,9 +718,6 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		policy.UpdatedAt = q.clock.Now()
 	}
 	q.s.HostMaintenance[host] = policy
-	if maintenance || request.Action == "resume" {
-		q.invalidateDependentSnapshots()
-	}
 	return nil
 }
 

@@ -285,7 +285,7 @@ func (q *Queue) workerFileCacheReferenced(ctx context.Context, hash string) (boo
 	}
 	view := Queue{
 		s: state, environments: *capture.environments,
-		clock: observationClock{q.clock.Now()}, fileRetention: capture.source.fileRetention,
+		clock: frozenClock(q.clock.Now()), fileRetention: capture.source.fileRetention,
 	}
 	var referenced bool
 	view.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, _ FileKeepingReference) {

@@ -62,6 +62,6 @@ func (r *rejectedRequests) snapshot() []RejectedRequest {
 func (q *Queue) recordRejectedRequest(route, code, field string) {
 	q.rejectedRequests.record(route, code, field, q.clock.Now())
 	q.statusCache.mu.Lock()
-	q.statusCache.data, q.statusCache.compact = "", ""
+	q.statusCache.key = planKey{}
 	q.statusCache.mu.Unlock()
 }

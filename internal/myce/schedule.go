@@ -2,14 +2,6 @@ package myce
 
 import "time"
 
-func (q *Queue) fits(j *Job, m *Machine, memory float64) bool {
-	for _, candidate := range extensionJobs(j, m, true) {
-		if hostFits(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && q.fitsResources(candidate, m, memory) {
-			return true
-		}
-	}
-	return false
-}
 func (q *Queue) fitsWithoutHostMemory(j *Job, m *Machine, memory float64) bool {
 	for _, candidate := range extensionJobs(j, m, true) {
 		if q.fitsResources(candidate, m, memory) {

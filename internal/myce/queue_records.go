@@ -19,7 +19,6 @@ var auditQueueRecords func(*Queue) func() error
 type queueRecords struct {
 	healthCount               int
 	healthChanged             map[int]bool
-	statusHistory             map[string]statusHistoryEntry
 	catalogUndo               map[string]catalogPrevious
 	machines                  map[string]*Machine
 	staleness                 map[string]string
@@ -129,7 +128,6 @@ func (q *Queue) indexJob(id string, j *Job) {
 		delete(q.records.stopEvents, id)
 	}
 	if j == nil {
-		delete(q.records.statusHistory, id)
 		delete(q.records.live, id)
 		q.records.files.set(id, time.Time{})
 		q.records.history.set(id, time.Time{})
@@ -139,10 +137,8 @@ func (q *Queue) indexJob(id string, j *Job) {
 	}
 	if mutableJob(j) {
 		q.records.live[id] = j
-		delete(q.records.statusHistory, id)
 	} else {
 		delete(q.records.live, id)
-		q.indexStatusHistory(id, j)
 	}
 	q.records.files.set(id, q.fileExpiryDeadline(j))
 	var history time.Time

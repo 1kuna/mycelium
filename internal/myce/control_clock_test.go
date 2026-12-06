@@ -70,7 +70,7 @@ func TestControlClockSlowQueuePreservesAttempts(t *testing.T) {
 				if err != nil || len(status.Workers) != 1 || status.Workers[0].Fresh || !status.Workers[0].Machine.Suspect {
 					t.Fatalf("maintenance freshness disagrees: %+v %v", status.Workers, err)
 				}
-				view, _, err := q.captureStatusObservation("", nil)
+				view, _, err := q.statusSource(t.Context(), "", false, false)
 				if err != nil || view.workerFresh(view.s.Machines[worker.ID], view.clock.Now()) || !view.workerSuspect(view.s.Machines[worker.ID], view.clock.Now()) {
 					t.Fatal("detached status lost the service-time fence", err)
 				}

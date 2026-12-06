@@ -33,7 +33,6 @@ type readRecord struct {
 	decoded       atomic.Bool
 	value         any
 	err           error
-	history       statusHistoryEntry
 }
 
 type publishedStateRoot struct {
@@ -253,11 +252,6 @@ func (r *readRecord) decode(key string) (any, error) {
 		switch group {
 		case "jobs":
 			r.value, r.err = decodeReadJob(r.data)
-			if r.err == nil && !r.mutable {
-				j := r.value.(*Job)
-				input := statusJobInputs(j)
-				r.history = statusHistoryEntry{source: j, inputs: &input, dependency: statusDependencyJob(j)}
-			}
 		case "state":
 			out := &state{}
 			r.err = json.Unmarshal(r.data, out)
@@ -346,9 +340,6 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, stateRecord *re
 		// Hash the durable bytes, since next may carry a view-only marker.
 		_, cold := q.coldRecords[key]
 		if cold || q.compactColdRecord(key, q.persisted[key]) {
-			if id, ok := strings.CutPrefix(key, "jobs/"); ok {
-				q.invalidateJobSnapshot(id)
-			}
 			q.readRoot = readPut(q.readRoot, key, q.coldReadRecord(key))
 			continue
 		}
@@ -402,35 +393,15 @@ func (q *Queue) publishReadRuntime() {
 	}
 	value := copyObservation(observationState{Unreported: q.unreported})
 	q.readRuntime = &value
-	q.readGeneration = &readGeneration{root: q.readRoot}
+	q.readSeq++
+	q.readGeneration = &readGeneration{root: q.readRoot, seq: q.readSeq}
 	q.readSamples = make(map[string]map[attemptKey]hostMemorySample, len(q.hostMemorySamples))
 	for id, samples := range q.hostMemorySamples {
 		q.readSamples[id] = maps.Clone(samples)
 	}
-	// The terminal revision is read after invalidateTerminalStatus and stored
-	// with the capture, so a status cache entry built from this publication
-	// can never claim a later terminal fence it does not contain.
-	published := &publishedReadIndex{root: q.readRoot, capture: q.freezeReadCapture(), terminal: q.statusCache.terminalRevision.Load()}
-	// Cache lookups/removal and capture publication share this short fence.
-	// Projection and metadata copying remain outside it; unchanged commits keep
-	// their entries. An in-flight old response may finish but cannot repopulate
-	// a cache entry after the matching new generation is published.
-	q.jobSnapshotsMu.Lock()
-	for id := range q.readInvalidations {
-		q.evictJobSnapshot(id)
-	}
-	if q.readDependenciesInvalid {
-		for id, entry := range q.jobSnapshots {
-			if entry.dependsOnJobs {
-				q.evictJobSnapshot(id)
-			}
-		}
-	}
-	q.publishedReads.Store(published)
-	q.jobSnapshotsMu.Unlock()
-	q.readInvalidations = nil
-	q.readDependenciesInvalid = false
+	q.publishedReads.Store(&publishedReadIndex{root: q.readRoot, capture: q.freezeReadCapture()})
 	q.readWarm.start(&q.publishedReads)
+	q.publishPlan()
 }
 
 // readWarmer decodes newly published immutable records once, in one background
@@ -513,9 +484,8 @@ func (q *Queue) republishContact() {
 // Prefix resolution needs only immutable committed identities. A cache hit
 // must not queue behind the writer merely to resolve the same job again.
 type publishedReadIndex struct {
-	root     *readNode
-	capture  *committedReadCapture
-	terminal uint64 // statusCache.terminalRevision at publication
+	root    *readNode
+	capture *committedReadCapture
 }
 
 // One response projects one publication. Pinning it in the request context lets
@@ -534,14 +504,6 @@ func (q *Queue) readIndex(ctx context.Context) *publishedReadIndex {
 		return index
 	}
 	return q.publishedReads.Load()
-}
-
-// The terminal fence of the publication a status read would use now.
-func (q *Queue) statusRevision(ctx context.Context) uint64 {
-	if index := q.readIndex(ctx); index != nil {
-		return index.terminal
-	}
-	return q.statusCache.terminalRevision.Load()
 }
 
 // committedClock is a detached view's projection clock plus the time its
@@ -564,7 +526,7 @@ func (q *Queue) detachedClock(at time.Time) Clock {
 	if c, ok := q.clock.(committedClock); ok {
 		return committedClock{at: at, committed: c.committed}
 	}
-	return observationClock{at}
+	return frozenClock(at)
 }
 
 // Offline imports and test fixtures may install records without a commit.
@@ -583,6 +545,7 @@ func (q *Queue) unpublishedRecords() bool {
 // It never shares a mutable diagnostic planner or a projected response.
 type readGeneration struct {
 	root      *readNode
+	seq       uint64 // Publication order; the published plan names the generation it read.
 	once      sync.Once
 	liveOnce  sync.Once
 	liveState state
@@ -619,7 +582,7 @@ func (g *readGeneration) inputs(ctx context.Context) (state, *queueRecords, erro
 		s.WorkObservations = map[string]WorkObservation{}
 		s.StorageObservations = map[string]StorageObservation{}
 		s.ExternalMemory = map[string]*externalMemoryRing{}
-		g.records = &queueRecords{statusHistory: map[string]statusHistoryEntry{}, live: map[string]*Job{}}
+		g.records = &queueRecords{live: map[string]*Job{}}
 		readWalk(g.root, false, func(key string, record *readRecord) {
 			if g.err != nil {
 				return
@@ -636,9 +599,6 @@ func (g *readGeneration) inputs(ctx context.Context) (state, *queueRecords, erro
 				s.Jobs[name] = job
 				if record.mutable {
 					g.records.live[name] = job
-				}
-				if record.history.source != nil {
-					g.records.statusHistory[name] = record.history
 				}
 			case "submissions":
 				s.Submissions[name] = value.(*submissionRecord)
@@ -900,7 +860,7 @@ type committedReadCapture struct {
 
 func (q *Queue) freezeReadCapture() *committedReadCapture {
 	generation, environments, runtime := q.readGeneration, q.readEnvironments, q.readRuntime
-	source := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
+	source := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true}
 	source.hostMemoryLedgers = q.hostMemoryLedgers
@@ -929,55 +889,8 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 		retained: len(q.s.Jobs), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
 }
 
-// Reference walks, cancellation, capacity scans and recursive copying run on
-// an immutable private source after releasing the live queue mutex.
-func (q *Queue) captureReadObservation(id string, options *statusOptions, contexts ...context.Context) (*Queue, fileStoreObservation, error) {
-	ctx := requestContext(contexts)
-	var capture *committedReadCapture
-	if published := q.readIndex(ctx); published != nil {
-		capture = published.capture
-	}
-	imported := capture != nil && q.unpublishedRecords()
-	if capture == nil {
-		if err := admitObservationProjection(ctx); err != nil {
-			return nil, fileStoreObservation{}, err
-		}
-		unlock, err := requestObservationLock(ctx, &q.mu)
-		if err != nil {
-			return nil, fileStoreObservation{}, err
-		}
-		imported = q.records != nil && (q.records.jobCount != len(q.s.Jobs) || q.records.submissionCount != len(q.s.Submissions))
-		capture = q.freezeReadCapture()
-		unlock()
-	}
-	// Capture the read clock before any off-lock projection or observation I/O.
-	// Published inputs use the current injected read time rather than the older
-	// commit's runtime clock; freshness reports the commit's age separately.
-	readAt := q.clock.Now()
-	q.capturedRead(id)
-	if err := ctx.Err(); err != nil {
-		return nil, fileStoreObservation{}, err
-	}
-	if imported || capture.generation == nil {
-		if err := admitObservationProjection(ctx); err != nil {
-			return nil, fileStoreObservation{}, err
-		}
-		return q.captureStatusObservation(id, options, ctx)
-	}
-	source, err := capture.readQueue(ctx, id, readAt, q)
-	if err != nil {
-		return nil, fileStoreObservation{}, err
-	}
-	return source.captureStatusObservation(id, options, ctx)
-}
-
-// Status (id "") derives worker contact from live contact state; see
-// statusContactInputs. A receipt keeps the commit-time contact view.
-func (capture *committedReadCapture) readQueue(ctx context.Context, id string, readAt time.Time, live *Queue) (*Queue, error) {
-	if id != "" {
-		live = nil
-	}
-	return capture.detachedQueue(ctx, readAt, live, func(g *readGeneration) (state, *queueRecords, error) {
+func (capture *committedReadCapture) readQueue(ctx context.Context, id string, readAt time.Time) (*Queue, error) {
+	return capture.detachedQueue(ctx, readAt, func(g *readGeneration) (state, *queueRecords, error) {
 		if id == "" {
 			return g.inputs(ctx)
 		}
@@ -991,7 +904,7 @@ func (capture *committedReadCapture) readQueue(ctx context.Context, id string, r
 // as contact rather than silence (#684); the reader takes only contactMu.
 func (capture *committedReadCapture) statusContactInputs(q *Queue, at time.Time) *Queue {
 	base := capture.contactInputs
-	v := &Queue{clock: observationClock{at}, simulation: base.simulation, lossTimeouts: base.lossTimeouts,
+	v := &Queue{clock: frozenClock(at), simulation: base.simulation, lossTimeouts: base.lossTimeouts,
 		restartUntil: base.restartUntil, restartControlUntil: base.restartControlUntil, restartGraceDuration: base.restartGraceDuration, restartService: base.restartService,
 		s: base.s, contacts: make(map[string]*workerContact, len(base.s.Machines))}
 	if base.mu.control != nil {
@@ -999,6 +912,7 @@ func (capture *committedReadCapture) statusContactInputs(q *Queue, at time.Time)
 	}
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()
+	v.contactRevision.Store(q.contactRevision.Load())
 	for id := range base.s.Machines {
 		if c := q.contacts[id]; c != nil {
 			copy := *c
@@ -1016,8 +930,8 @@ func (capture *committedReadCapture) statusContactInputs(q *Queue, at time.Time)
 
 // statusQueue materializes current work and the exact records referenced by
 // current reservations or startup-release fences.
-func (capture *committedReadCapture) statusQueue(ctx context.Context, readAt time.Time, live *Queue, detailMachines bool) (*Queue, error) {
-	return capture.detachedQueue(ctx, readAt, live, func(g *readGeneration) (state, *queueRecords, error) {
+func (capture *committedReadCapture) statusQueue(ctx context.Context, readAt time.Time, detailMachines bool) (*Queue, error) {
+	return capture.detachedQueue(ctx, readAt, func(g *readGeneration) (state, *queueRecords, error) {
 		s, err := g.compactInputs(ctx, detailMachines)
 		if err != nil {
 			return state{}, nil, err
@@ -1061,17 +975,16 @@ func (capture *committedReadCapture) statusQueue(ctx context.Context, readAt tim
 	})
 }
 
-func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt time.Time, live *Queue, load func(*readGeneration) (state, *queueRecords, error)) (*Queue, error) {
+func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt time.Time, load func(*readGeneration) (state, *queueRecords, error)) (*Queue, error) {
 	base := capture.source
 	// Preserve the original capture clock and service opportunity while deriving
 	// contact. A later read clock may age suspicion, but cannot renew its grace.
-	contact := &Queue{clock: base.clock}
-	inputs := capture.contactInputs
-	if live != nil {
-		inputs = capture.statusContactInputs(live, readAt)
-		contact.clock = inputs.clock
+	contact, _ := ctx.Value(planContactKey{}).(*Queue)
+	if contact == nil {
+		contact = capture.contactInputs.frozenStatusContact()
+	} else {
+		readAt = contact.clock.Now()
 	}
-	inputs.freezeContactView(contact)
 	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable, evidenceRetention: base.evidenceRetention,
 		simulation: base.simulation, lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
@@ -1121,7 +1034,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 // Prefix resolution walks the immutable key range outside q.mu. Cache/commit
 // fences still recheck the resolved exact ID before publishing a receipt.
 func (q *Queue) resolveReadJobID(ctx context.Context, id string) (string, error) {
-	if index := q.publishedReads.Load(); index != nil {
+	if index := q.readIndex(ctx); index != nil {
 		resolved, err := resolveReadIndex(ctx, index.root, id)
 		// Offline import/test callers can install unpublished jobs. Preserve
 		// that path only while the writer is free; an unknown or ambiguous ID
@@ -1156,7 +1069,7 @@ func resolveReadIndex(ctx context.Context, root *readNode, id string) (string, e
 		return id, nil
 	}
 	var matches []*Job
-	if len(id) >= 8 {
+	if len(id) >= jobPrefixLength {
 		prefix := "jobs/" + id
 		var visit func(*readNode)
 		visit = func(n *readNode) {

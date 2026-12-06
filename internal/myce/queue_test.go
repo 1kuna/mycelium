@@ -22,8 +22,6 @@ type fakeClock = workerFakeClock
 const AttemptFilesGrace = 24 * time.Hour
 const diagnosticTailBytes = 64 << 10
 
-const statusCacheLifetime = time.Second
-
 const externalBucketWidth = 15 * time.Minute
 const externalBucketCount = 7*24*4 + 1
 
@@ -386,7 +384,7 @@ func TestThreeAttempts(t *testing.T) {
 		}
 		if i == 1 {
 			// The owner sees a Mycelium-side requeue, not a command failure.
-			if public, _, _, err := q.jobSnapshotReceipt(j.ID); err != nil || public.Finding == nil || public.Finding.Code != "infrastructure_retry" {
+			if public, _, err := q.jobSnapshotRead(j.ID); err != nil || public.Finding == nil || public.Finding.Code != "infrastructure_retry" {
 				t.Fatalf("requeue finding: %+v %v", public, err)
 			}
 			if f := compactStatusFinding(t, q, "/api/status", j.ID); f == nil || f.Code != "infrastructure_retry" {
@@ -398,7 +396,7 @@ func TestThreeAttempts(t *testing.T) {
 	if !strings.Contains(job(t, q, j.ID).Reason, "3 infrastructure losses") {
 		t.Fatal("missing plain failure reason")
 	}
-	public, _, _, err := q.jobSnapshotReceipt(j.ID)
+	public, _, err := q.jobSnapshotRead(j.ID)
 	if err != nil || public.Finding == nil || public.Finding.Owner != "mycelium" || !strings.Contains(public.Finding.What, "3 attempts") {
 		t.Fatalf("exhaustion finding: %+v %v", public, err)
 	}

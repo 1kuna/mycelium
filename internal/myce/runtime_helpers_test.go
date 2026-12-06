@@ -46,7 +46,8 @@ func (q *Queue) beginWorkerCheckin(machine, session string, period time.Duration
 }
 
 func (s *waitStateIndex) wait(ctx context.Context, request WaitRequest) (WaitReply, error) {
-	return s.waitFor(ctx, request, time.Duration(request.Seconds)*time.Second)
+	reply, _, err := s.waitFor(ctx, request, time.Duration(request.Seconds)*time.Second)
+	return reply, err
 }
 
 func (m *hostInventoryObserver) snapshot() ([]MachineDevice, error) {

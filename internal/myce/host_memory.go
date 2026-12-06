@@ -30,10 +30,6 @@ func hostNeed(m *Machine, gpu, host float64) float64 {
 	}
 	return need
 }
-func hostFits(m *Machine, gpu, host float64) bool {
-	return hostFitFailure(m, gpu, host) == ""
-}
-
 func hostFitFailure(m *Machine, gpu, host float64) string {
 	if host == 0 {
 		if strings.HasPrefix(m.MemoryEnforcement, "memory ceilings enforced") || m.HostMemoryBudgetGB != 0 || m.EffectiveHostMemoryBudgetGB != 0 || m.HostMemoryDerivation != nil || m.HostMemoryBudgetMeasured {

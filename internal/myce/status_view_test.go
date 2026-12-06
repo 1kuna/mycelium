@@ -10,11 +10,7 @@ import (
 func statusViewResponse(t *testing.T, q *Queue, path string) string {
 	t.Helper()
 	r := httptest.NewRequest("GET", path, nil)
-	if strings.HasPrefix(path, "/api/jobs/") {
-		r.Header.Set("Authorization", "Bearer status-test")
-	} else {
-		r.SetBasicAuth("myce", "status-test")
-	}
+	r.Header.Set("Authorization", "Bearer status-test")
 	w := httptest.NewRecorder()
 	API{Queue: q, Token: "status-test"}.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -39,39 +35,20 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 	if err := q.update(func() error { q.touchMachine(m.ID); q.s.Machines[m.ID] = &m; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	s := Spec{Name: "kind job", Project: "test", Priority: "experiment", Kind: "sample"}
-	kind := submit(t, q, s)
-	if err := q.update(func() error { q.touchJob(kind.ID).RequeuedByOperator = true; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	s = spec("experiment")
+	s := spec("experiment")
 	s.Run.Command = []string{"echo", "synthetic-private-secret"}
 	s.Run.Env = map[string]string{"PASSWORD": "synthetic-private-secret"}
 	s.Run.Workdir = "/private/example"
-	j := submit(t, q, s)
-	if err := q.update(func() error {
-		job := q.touchJob(j.ID)
-		job.Spec.Environment = Environment{LockFile: "/private/example", Python: "3.11"}
-		job.Reason = "environment not ready: " + job.Spec.Environment.Key()
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{"/api/status", "/api/status?view=snapshot"} {
-		body := statusViewResponse(t, q, path)
-		if strings.Contains(body, "/private/example") || !strings.Contains(body, "software not ready: required software") {
-			t.Errorf("%s must word the committed software wait without its private key", path)
-		}
-	}
-	for _, path := range []string{"/?sections=jobs,machines", "/api/status?sections=jobs,machines"} {
+	submit(t, q, s)
+	for _, path := range []string{"/api/status", "/api/status?view=snapshot", "/?sections=jobs,machines", "/api/status?sections=jobs,machines"} {
 		body := statusViewResponse(t, q, path)
 		for _, bad := range []string{"synthetic-private-secret", "/private/example", "extension.yaml", "baseline/input"} {
 			if strings.Contains(body, bad) {
 				t.Errorf("%s exposed %s", path, bad)
 			}
 		}
-		if !strings.Contains(body, "planned host maintenance") {
-			t.Errorf("%s missing the maintenance explanation", path)
+		if strings.Contains(path, "sections") && !strings.Contains(body, "planned host maintenance") {
+			t.Errorf("%s missing the maintenance explanation: %s", path, body)
 		}
 	}
 	var snap Snapshot

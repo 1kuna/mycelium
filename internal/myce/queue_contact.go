@@ -56,6 +56,7 @@ type contactEvidence struct {
 
 // Caller holds q.mu and contactMu.
 func (q *Queue) editContact(id string) *workerContact {
+	q.contactRevision.Add(1)
 	current := q.contacts[id]
 	if tx := q.contactTransaction; tx != nil {
 		if tx.before == nil {
@@ -77,6 +78,9 @@ func (q *Queue) editContact(id string) *workerContact {
 func (q *Queue) rollbackContacts(tx *contactTransaction) {
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()
+	if len(tx.before) != 0 {
+		q.contactRevision.Add(1)
+	}
 	for id, before := range tx.before {
 		current := q.contacts[id]
 		if before == nil {
@@ -180,6 +184,7 @@ func (q *Queue) trackWorkerCheckin(machine, session string, period time.Duration
 	c := q.contacts[machine]
 	pending := &checkinContact{arrived: q.clock.Now(), opportunity: q.controlNow(), period: checkinPeriod(period), advertised: period > 0, inFlight: active}
 	if c != nil && c.session == session {
+		q.contactRevision.Add(1)
 		if c.pending == nil {
 			c.pending = map[*checkinContact]struct{}{}
 		}
@@ -200,6 +205,7 @@ func (q *Queue) trackWorkerCheckin(machine, session string, period time.Duration
 			return
 		}
 		settled = true
+		q.contactRevision.Add(1)
 		pending.inFlight = false
 		pending.discarded = requestContext(contexts).Err() == nil
 		// Acceptance can attach a first/new-session request after begin. Settle
@@ -301,11 +307,13 @@ func (q *Queue) trackWorkerPoll(ctx context.Context, machine, session string) fu
 		sessions[session] = p
 	}
 	p.open++
+	q.contactRevision.Add(1)
 	p.last = q.controlNow()
 	return func() {
 		q.contactMu.Lock()
 		defer q.contactMu.Unlock()
 		p.open--
+		q.contactRevision.Add(1)
 		if ctx.Err() == nil {
 			p.last = q.controlNow()
 		}

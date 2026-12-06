@@ -140,7 +140,7 @@ func TestFleetInstructionInactiveAvoidsWriter(t *testing.T) {
 				readable := q.mu.TryRLock()
 				if readable {
 					q.mu.RUnlock()
-					if got, _, _, err := q.jobSnapshotReceipt(j.ID); err != nil || got.ID != j.ID {
+					if got, _, err := q.jobSnapshotRead(j.ID); err != nil || got.ID != j.ID {
 						t.Errorf("concurrent job read: %+v %v", got, err)
 					}
 				}

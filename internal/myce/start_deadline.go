@@ -210,7 +210,7 @@ func (q *Queue) maintainStartDeadlines() {
 			continue
 		}
 		q.touchJob(j.ID)
-		reason := holdReason(plannerHold(plan.Waiting[j.ID]))
+		reason := holdReason(planHold(plan.Waiting[j.ID]))
 		if j.State != "queued" {
 			reason = "waiting for command start"
 		}
@@ -265,32 +265,29 @@ func (q *Queue) maintainStartDeadlines() {
 // Keep a failed startup's resources fenced until its exact execution is released.
 // The zero Hold means no fence.
 func (q *Queue) startupReleaseHold(host string) Hold {
-	h, operator := Hold{}, false
+	h := Hold{}
 	for _, r := range q.s.HostReleases {
 		j := q.s.Jobs[r.Job]
 		if r.Host == host && j != nil && terminal(j.State) && j.Spec.StartBy != nil {
-			m := q.s.Machines[r.Machine]
-			operator = operator || m == nil || m.Gone
-			h = scopedHold("startup_release", host, fmt.Sprintf("host %s: production startup release pending", host), operator)
+			if h.Kind == "" {
+				h = *newHold("startup_release", fmt.Sprintf("host %s: production startup release pending", host))
+				h.Scope = host
+			}
+			if m := q.s.Machines[r.Machine]; m == nil || m.Gone {
+				h.Owner = ownerOperator // No automatic path clears a gone machine's release.
+			}
 		}
 	}
 	return h
 }
 
-func pausedStartBudget(j *Job) string {
-	return fmt.Sprintf("%.0fs left to start (paused for capacity)", startCapacityBudget(j).Seconds())
-}
-
-// startStatusBudget uses only lifecycle facts. Compact status can show the
-// clock without diagnosing placement for every waiting job.
-func (q *Queue) startStatusBudget(j *Job) string {
-	if q.startCapacityPaused(j) {
-		return pausedStartBudget(j)
+// statusStartup reports the startup clock from lifecycle facts.
+func (q *Queue) statusStartup(j *Job) *StatusStartup {
+	paused := q.startCapacityPaused(j)
+	if paused || q.startupPending(j) {
+		return &StatusStartup{StartBy: *j.Spec.StartBy, StartWindow: j.StartWindow, StartCapacityBudget: startCapacityBudget(j), StartCapacityWaiting: paused}
 	}
-	if q.startupPending(j) {
-		return fmt.Sprintf("%.0fs left to start", max(0, j.Spec.StartBy.Sub(q.clock.Now()).Seconds()))
-	}
-	return ""
+	return nil
 }
 
 // startEligibleHosts lists the physical hosts whose policy and capacity could

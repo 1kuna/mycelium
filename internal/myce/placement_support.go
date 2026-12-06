@@ -3,6 +3,8 @@ package myce
 import (
 	"fmt"
 	"strings"
+
+	"mycelium/internal/placement"
 )
 
 // withAction gives a hold a site-specific owner and next action, keeping the
@@ -41,7 +43,7 @@ func (q *Queue) inventoryFresh(m *Machine) bool {
 
 // Classify the check on this exact native target. Active work and dispatchable
 // offers outrank pending work and retained terminal reports on other targets.
-func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) (hold *Hold, terminalReport, active bool) {
+func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, waits map[string]placement.Reason) (hold *Hold, terminalReport, active bool) {
 	e, work := candidate.Extensions[0], candidate.Spec.workType()
 	host := hostID(m)
 	view, _ := e.forMachine(m)
@@ -67,15 +69,14 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 			reason = "its native check " + ShortID(j.ID) + " is running on " + host
 		default:
 			reason = "its native check " + ShortID(j.ID) + " on " + host + " is " + j.State
-			copy := *j
-			if h := q.waitHold(&copy); h != nil {
-				detail := compactLine(h.Detail)
-				if h.code == "memory" {
+			if why := waits[j.ID]; j.State == "queued" && why.Detail != "" {
+				detail := compactLine(why.Detail)
+				if why.Code == "memory" {
 					// A check is bound to one target. Keep the measured
 					// operands, which usually come last in the explanation.
-					detail = strings.Join(strings.Fields(h.Detail), " ")
+					detail = oneLine(why.Detail)
 				}
-				reason += ": " + detail
+				reason = clauses(": ", reason, detail)
 			}
 		}
 		return progress(reason, "queued native check job", "wait; nothing to do"), false, true
@@ -119,12 +120,10 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 		h.Reason = tools + "; " + toolObservation
 		return holdSource(h, "worker tool inventory"), true, false
 	}
-	if resolving {
-		if reason := q.nativeQualificationRefusal(candidate, m); reason != "" {
-			h := newHold("no_eligible_host", reason)
-			h.Reason = reason
-			return holdSource(h, "registered variant and worker admission"), true, false
-		}
+	if reason := q.nativeQualificationRefusal(candidate, m); reason != "" {
+		h := newHold("no_eligible_host", reason)
+		h.Reason = reason
+		return holdSource(h, "registered variant and worker admission"), true, false
 	}
 	reason, source := "native qualification on "+host+" is waiting for preparation or dispatch eligibility; no check has been submitted", "worker preparation and check admission"
 	if releasedWithoutVerdict {
@@ -139,7 +138,7 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 			return progress(offer, "dispatchable native check offer", "wait; nothing to do"), false, true
 		}
 	}
-	if resolving && !q.extensionQualificationDemand(e, m) {
+	if !q.extensionQualificationDemand(e, m) {
 		if !releasedWithoutVerdict {
 			reason, source = "automatic native qualification requires submitted demand; resolve creates no check", "registered variant and queue qualification demand"
 		}

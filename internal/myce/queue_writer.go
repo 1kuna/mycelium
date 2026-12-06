@@ -368,16 +368,14 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		return
 	}
 	q.memoryEvidencePending = nil
-	q.observationCacheBudget.mutation(q.clock.Now())
 	if q.wake != nil {
 		close(q.wake)
 		q.wake = make(chan struct{})
 	}
 	q.publishWaitStates()
-	q.invalidateReleaseSnapshots(g.records.base.HostReleases)
-	q.invalidateTerminalStatus(g.records.base.FleetUpgrade)
 	// Freeze contact while the group's active-job index is still selected.
 	q.publishReadRuntime()
+	q.publishWaitRows()
 	q.commitRecords()
 	q.publishFleetQueueInstructionGate()
 	if !observationOnly && q.idleHistory.path != "" {

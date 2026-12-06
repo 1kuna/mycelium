@@ -33,15 +33,13 @@ SUPPLEMENTAL_CONSUMERS = {
     'internal/myce/worker_file_sweep.go': ('privacy_recovery_test.go',),
     'internal/myce/queue_contact.go': ('control_clock_test.go',),
     'internal/myce/queue_http_request.go': ('request_health_test.go', 'output_upload_test.go'),
-    'internal/myce/hold_portability.go': ('scenario_backend_test.go',),
     'internal/myce/planner_snapshot.go': ('scenario_backend_test.go',),
     'internal/myce/placement_adapter.go': ('scenario_backend_test.go',),
-    'internal/myce/planner_status.go': ('scenario_backend_test.go',),
+    'internal/myce/status_plan.go': ('scenario_backend_test.go', 'queue_status_read_test.go'),
     'internal/myce/model_placement.go': ('scenario_backend_test.go',),
     'internal/myce/worker_memory_refusal.go': ('launch_capacity_test.go',),
     'internal/myce/owner_signals_darwin.go': ('owner_freeze_test.go',),
     'internal/myce/worker.go': ('machine_worker_test.go',),
-    'internal/myce/observation_cache_budget.go': ('status_read_test.go',),
     'internal/myce/telemetry_budget.go': ('request_timing_test.go', 'queue_mutex_test.go'),
     'internal/myce/checkin_persistence_benchmark_test.go': ('queue_persistence_test.go',),
     'internal/myce/queue_persistence_read.go': ('queue_persistence_test.go',),
@@ -64,7 +62,7 @@ SUPPLEMENTAL_CONSUMERS = {
 INCIDENT_TESTS = {
     'host_maintenance_test.go': ('host_maintenance.go', 'client_host_maintenance.go', 'internal/cli/host.go'),  # #2503
     'disk_demand_floor_test.go': ('cache_references.go', 'disk_headroom.go', 'disk_sweep.go', 'fan_out.go',
-                                  'machine_placement.go', 'placement_adapter.go', 'variant_status.go',
+                                  'machine_placement.go', 'placement_adapter.go', 'variant_checks.go',
                                   'worker_disk_budget.go'),  # #2655
     'worker_custodian_linux_test.go': ('worker_custodian.go', 'worker_custodian_recovery.go', 'worker_recovery.go'),  # #2583
     'measured_ram_test.go': ('engine.go', 'measured_ram.go', 'memory_pools.go', 'memory_stop.go', 'start_deadline.go'),  # #2584
@@ -470,7 +468,7 @@ def select(base):
 CANARIES = {
     'internal/statusdoc': ('TestStatusFields',),
     'internal/myce': ('TestScenario', 'TestQueueClockSource', 'TestQueueClockLintPolicy',
-                      'TestMovePathRepeatedLeaveIsFree', 'TestMovePathPreviousQueueLeaveIsFree', 'TestStatusReadPlanningEquivalence',
+                      'TestMovePathRepeatedLeaveIsFree', 'TestMovePathPreviousQueueLeaveIsFree', 'TestStatusPlanRefreshesWithoutWriterTurn',
                       'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersCompactStatus',
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',

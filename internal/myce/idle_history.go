@@ -185,7 +185,7 @@ func (h *idleHistory) build() {
 }
 
 func projectIdleCapture(c idleCapture, at time.Time) (map[idleSeries]idleObservation, error) {
-	source, err := c.index.capture.detachedQueue(context.Background(), at, nil, func(g *readGeneration) (state, *queueRecords, error) {
+	source, err := c.index.capture.detachedQueue(context.Background(), at, func(g *readGeneration) (state, *queueRecords, error) {
 		s, err := g.controlState()
 		if err != nil {
 			return state{}, nil, err
@@ -221,7 +221,7 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 	}
 	slices.SortFunc(demand, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	result := make(map[idleSeries]idleObservation, len(q.s.Machines))
-	plan := q.statusPlan()
+	plan, _ := q.placementPlan()
 	defer q.memoizeExtensionQualifications(nil)()
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
 		m := q.s.Machines[id]

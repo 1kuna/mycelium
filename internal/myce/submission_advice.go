@@ -6,9 +6,9 @@ import (
 	"reflect"
 )
 
-// Pin the policy of the accepted commit. Job detail computes placement
-// blockers from committed state if the caller asks for them.
-func (q *Queue) submitWithDeadlineGuidance(ctx context.Context, s Spec) (*Job, error) {
+// The receipt carries the priority match of the accepted commit's policy.
+// Where a queued job waits is its ordinary status reason.
+func (q *Queue) submitWithPolicy(ctx context.Context, s Spec) (*Job, error) {
 	var policy *PriorityPolicyRecord
 	j, err := q.submitContext(ctx, s, func() { policy = q.s.PriorityPolicy })
 	if err != nil {
@@ -16,10 +16,6 @@ func (q *Queue) submitWithDeadlineGuidance(ctx context.Context, s Spec) (*Job, e
 	}
 	view := Queue{s: state{PriorityPolicy: policy}}
 	j.PriorityPolicy = view.priorityMatch(j.Spec)
-	receipt := *j
-	receipt.Reason = ""
-	j.DeadlineGuidance = view.deadlineGuidance(&receipt)
-	j.DeadlineGuidance.DetailsDeferred = j.State == "queued"
 	return j, nil
 }
 
@@ -33,13 +29,14 @@ type resolveSnapshot struct {
 // q.mu is held. Only pin immutable records/configuration and small per-worker
 // scalar ledgers/contact timestamps; never walk jobs or decode/copy payloads.
 func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
-	v := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable,
+	v := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable,
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts,
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet:                    q.networkQuiet, root: q.root,
 		hostMemorySamples: q.readSamples, hostMemoryLedgers: q.hostMemoryLedgers,
 		memoryEvidence: q.memoryEvidence, detachedRead: true}
 	v.s.PriorityPolicy = q.s.PriorityPolicy
+	v.sharedFilesBlocked = !q.sharedFilesReady()
 	snapshot := &resolveSnapshot{generation: q.readGeneration, view: v,
 		ledgers: make(map[string]observationMachineLedger, len(q.s.Machines))}
 	for key, m := range q.s.Machines {
@@ -143,7 +140,7 @@ func (q *Queue) captureResolveView(ctx context.Context) (*Queue, error) {
 	imported := q.records != nil && (q.records.jobCount != len(q.s.Jobs) || q.records.submissionCount != len(q.s.Submissions))
 	if imported || q.readGeneration == nil && !q.simulation {
 		unlock()
-		v, _, err := q.captureObservation("", ctx)
+		v, _, err := q.liveSource(ctx, "", liveCopy{history: true, collections: true})
 		return v, err
 	}
 	snapshot := q.captureResolveSnapshot()

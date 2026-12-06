@@ -224,48 +224,50 @@ func TestAPIRejectsMalformedRequests(t *testing.T) {
 func TestAPIJobReplyRedactsExecutionPayload(t *testing.T) {
 	q, _ := fixture(t)
 	s := spec("experiment")
-	s.SubmissionKey = "projection-test"
-	s.Logs = "keep"
+	s.SubmissionKey, s.Logs = "projection-test", "keep"
 	s.Run.Command = []string{"echo", "private-command"}
 	s.Run.Env = map[string]string{"PRIVATE": "private-env", "MYCE_TOKEN": "private-token"}
 	_, ref := retentionUpload(t, retentionClient(t, q), "submitted input")
 	s.Files = FileManifest{"private-input.txt": ref}
 	j := submit(t, q, s)
+	const recipe = "/private/recipe.lock"
 	if err := q.update(func() error {
 		stored := q.touchJob(j.ID)
 		stored.Spec.Args = []string{"private-args"}
-		stored.Spec.Environment = Environment{LockFile: "/private/recipe.lock"}
-		stored.EnvironmentRecipes = map[string]EnvironmentRecipe{"fake": {LockFile: "/private/recipe.lock"}}
+		stored.Spec.Environment = Environment{LockFile: recipe}
+		stored.EnvironmentRecipes = map[string]EnvironmentRecipe{"fake": {Key: recipe, LockFile: recipe}}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
-	defer server.Close()
-	// Metadata does not bypass the existing fleet-token read authorization.
+	m := machine("worker", "fake")
+	m.EnvironmentReports = []EnvironmentReport{
+		{Key: recipe, State: "uploading", FailureKind: "deterministic", Error: "lockfile is not up-to-date: /private/worker.lock", Log: "private-build-log"},
+		{Key: "private-worker-key", State: "building"},
+	}
+	check(t, q, m, nil)
+	receipt := "/api/jobs/" + j.ID
+	h := API{Queue: q, Token: "test"}.Handler()
 	for _, token := range []string{"", "wrong"} {
-		r := httptest.NewRequest("GET", "/api/jobs/"+j.ID, nil)
+		r := httptest.NewRequest("GET", receipt, nil)
 		if token != "" {
 			r.Header.Set("Authorization", "Bearer "+token)
 		}
 		w := httptest.NewRecorder()
-		API{Queue: q, Token: "test"}.Handler().ServeHTTP(w, r)
+		h.ServeHTTP(w, r)
 		if w.Code != http.StatusUnauthorized || strings.Contains(w.Body.String(), "spec_projection") {
 			t.Errorf("unauthorized GET: status=%d body=%s", w.Code, w.Body.String())
 		}
 	}
+	body := statusViewResponse(t, q, receipt)
 	var reply map[string]json.RawMessage
-	c := Client{URL: server.URL, Token: "test"}
-	if err := c.Call(context.Background(), "GET", "/api/jobs/"+j.ID, nil, &reply); err != nil {
+	if err := json.Unmarshal([]byte(body), &reply); err != nil {
 		t.Fatal(err)
 	}
 	validateWireValue(t, compileWireSchema(t, "job-v1.schema.json"), reply)
 	var projection SpecProjection
-	if err := json.Unmarshal(reply["spec_projection"], &projection); err != nil {
-		t.Fatal(err)
-	}
-	if !projection.Projected {
-		t.Error("GET must explicitly mark spec as projected")
+	if err := json.Unmarshal(reply["spec_projection"], &projection); err != nil || !projection.Projected {
+		t.Fatalf("GET must explicitly mark spec as projected: %+v, %v", projection, err)
 	}
 	for _, field := range []string{"files", "run", "args", "environment"} {
 		if !slices.Contains(projection.Omitted, field) {
@@ -276,11 +278,10 @@ func TestAPIJobReplyRedactsExecutionPayload(t *testing.T) {
 	if err := json.Unmarshal(reply["spec"], &specView); err != nil {
 		t.Fatal(err)
 	}
-	if string(specView["submission_key"]) != `"projection-test"` || slices.Contains(projection.Omitted, "submission_key") {
-		t.Error("GET must retain submission_key without declaring it omitted")
-	}
-	if string(specView["logs"]) != `"keep"` || slices.Contains(projection.Omitted, "logs") {
-		t.Error("GET must retain logs policy without declaring it omitted")
+	for field, value := range map[string]string{"submission_key": `"projection-test"`, "logs": `"keep"`} {
+		if string(specView[field]) != value || slices.Contains(projection.Omitted, field) {
+			t.Errorf("GET must retain %s without declaring it omitted", field)
+		}
 	}
 	var run map[string]json.RawMessage
 	if raw, present := specView["run"]; present {
@@ -288,37 +289,34 @@ func TestAPIJobReplyRedactsExecutionPayload(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, field := range []string{"command", "env"} {
-		if _, exposed := run[field]; exposed {
-			t.Errorf("GET exposed run.%s", field)
-		}
+	if run["command"] != nil || run["env"] != nil {
+		t.Error("GET exposed command or environment variables")
 	}
-	if _, exposed := specView["files"]; exposed {
-		t.Error("GET exposed submitted file references")
+	if specView["files"] != nil || specView["args"] != nil || reply["environment_recipes"] != nil {
+		t.Error("GET exposed files, args or environment recipes")
 	}
-	var compact json.RawMessage
-	if err := c.Call(context.Background(), "GET", "/api/status", nil, &compact); err != nil {
-		t.Fatal(err)
-	}
+	compact := statusViewResponse(t, q, "/api/status")
 	var compactStatus CompactStatus
-	if err := json.Unmarshal(compact, &compactStatus); err != nil {
+	if err := json.Unmarshal([]byte(compact), &compactStatus); err != nil {
 		t.Fatal(err)
 	}
 	if len(compactStatus.Jobs) != 1 || compactStatus.Jobs[0].Project != s.Project || compactStatus.Jobs[0].SubmissionKey != s.SubmissionKey {
 		t.Fatal("default compact status lost job ownership")
 	}
-	if strings.Contains(string(compact), "private-token") || strings.Contains(string(compact), "private-input") {
-		t.Fatal("default compact status disclosed execution payload")
-	}
-	// Only the CLI on a machine knows its own installed host; the queue
-	// must never answer for it.
-	if compactStatus.Local != (*CompactLocal)(nil) {
+	if compactStatus.Local != nil {
 		t.Fatalf("queue filled the CLI's local field: %+v", compactStatus.Local)
 	}
-	var status Snapshot
-	if err := c.Call(context.Background(), "GET", "/api/status?view=snapshot", nil, &status); err != nil {
-		t.Fatal(err)
+	for path, data := range map[string]string{"/": statusViewResponse(t, q, "/"), "/api/status": compact, "wait": statusViewResponse(t, q, receipt+"?view=wait")} {
+		if !strings.Contains(data, "environment preparation failed") {
+			t.Errorf("%s lost the preparation failure reason", path)
+		}
+		for _, private := range []string{recipe, "/private/worker.lock", "private-build-log", "private-worker-key", "private-token", "private-input"} {
+			if strings.Contains(data, private) {
+				t.Errorf("%s exposed %q", path, private)
+			}
+		}
 	}
+	status := readStatusOptions(t, q, "")
 	if len(status.Jobs) != 1 || status.Jobs[0].SpecProjection == nil {
 		t.Fatal("status must declare its spec projection")
 	}
@@ -335,20 +333,10 @@ func TestAPIJobReplyRedactsExecutionPayload(t *testing.T) {
 	if !unchanged {
 		t.Fatal("projection changed submitted payload")
 	}
-	if _, exposed := specView["args"]; exposed {
-		t.Error("GET exposed args")
-	}
-	if _, exposed := reply["environment_recipes"]; exposed {
-		t.Error("GET exposed environment recipe")
-	}
-	body, _ := json.Marshal(reply)
 	statusBody, _ := json.Marshal(status)
-	for _, private := range []string{"private-command", "private-env", "private-token", "private-args", "/private/recipe.lock", "private-input.txt", ref.SHA256} {
-		if strings.Contains(string(body), private) {
-			t.Errorf("GET exposed %q", private)
-		}
-		if strings.Contains(string(statusBody), private) {
-			t.Errorf("status exposed %q", private)
+	for _, private := range []string{"private-command", "private-env", "private-token", "private-args", recipe, "private-input.txt", ref.SHA256} {
+		if strings.Contains(body, private) || strings.Contains(string(statusBody), private) {
+			t.Errorf("receipt or snapshot exposed %q", private)
 		}
 	}
 }

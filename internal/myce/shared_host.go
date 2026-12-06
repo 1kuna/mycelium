@@ -56,7 +56,10 @@ func (q *Queue) sharedHostAdmissionHold(j *Job, m *Machine) (*Hold, AdmissionPre
 	if m.SharedHostReason != "" && m.SharedHostReason == q.hostPressureReason(m) {
 		return newHold("shared_host_pressure", why), predicateSharedHostPressure
 	}
-	return reasonHold("capability", why), predicateSharedHostProfile
+	if why == "" {
+		return nil, predicateSharedHostProfile
+	}
+	return newHold("capability", why), predicateSharedHostProfile
 }
 
 // sharedHostRefusal names the failed shared-host condition and its fix, so a

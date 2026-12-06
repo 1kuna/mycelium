@@ -269,7 +269,10 @@ func statusJobInputs(job *Job) Job {
 	if j.SpecProjection == nil && j.RequirementReasons == nil {
 		j.RequirementReasons = requirementReasonStatus(job)
 	}
-	placementStatus(&j)
+	if j.PlacementIntent == nil {
+		intent := unknownPlacementIntent
+		j.PlacementIntent = &intent
+	}
 	j.LedgerEntries = nil
 	if j.Ledger == nil {
 		j.Ledger = &JobLedgerInfo{}

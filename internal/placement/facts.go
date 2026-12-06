@@ -276,6 +276,7 @@ type Job struct {
 type TargetFacts struct {
 	Barred          Reason
 	Reservation     Reason
+	FailedRecipe    string   // Worker report key for queue health accounting.
 	Preparation     string   // The exact recipe that would be offered on this route.
 	RequiredRecipes []string // Missing prerequisites when a job has several recipes.
 	Resources       TargetResources

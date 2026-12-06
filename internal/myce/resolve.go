@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"mycelium/internal/placement"
 )
 
 // ResolveRequest asks which targets could run a job as authored. Resolve is
@@ -88,6 +90,9 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	view, err := q.captureResolveView(ctx)
 	if err != nil {
 		return ResolveReport{}, err
+	}
+	if q.observeRead != nil {
+		q.observeRead("resolve")
 	}
 	s := cloneJob(&Job{Spec: req.Spec}).Spec
 	s.RequirementReasons = req.RequirementReasons
@@ -186,7 +191,8 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if !environmentPlatformsMatch(j.Spec.Needs, recipes) {
 		r.Findings = append(r.Findings, ResolveFinding{Field: "environment.platforms", Side: "queue", Problem: "the environment has no recipe for the platform this job's needs select", Fix: "Add a recipe for that platform (for CPU work, a cpu recipe), or change needs to match an existing recipe."})
 	}
-	r.Targets = view.resolveTargets(j)
+	plan, _ := view.placementPlan(j)
+	r.Targets = view.resolveTargets(j, plan.Waiting)
 	if !s.extensionJob() {
 		sets := map[string]map[string]EnvironmentRecipe{}
 		if s.Environment.Key() != "" {
@@ -200,7 +206,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	r.Hold = dependencyHold
 	if r.Hold == nil {
-		r.Hold = view.jobHold(j)
+		r.Hold = hypotheticalHold(plan, j.ID)
 	}
 	if r.Hold != nil && r.Hold.code == "native_qualification" {
 		r.Hold.Kind = r.Hold.code
@@ -211,7 +217,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		!slices.ContainsFunc(r.Targets, func(target ResolveTarget) bool { return target.Freshness != "stale" }) {
 		r.Hold = staleInventoryHold()
 	}
-	if r.Hold != nil && r.Hold.Kind == "waiting_for_worker" {
+	if r.Hold != nil && r.Hold.code == "starting" {
 		r.Hold = nil
 	}
 
@@ -226,7 +232,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		probe := *j
 		probe.Spec.AllowedMachines, probe.Spec.ExcludedMachines = nil, nil
 		var extra []string
-		for _, t := range view.resolveTargets(&probe) {
+		for _, t := range view.resolveTargets(&probe, plan.Waiting) {
 			if t.Eligible && !s.matchesHostPin(t.Machine) {
 				extra = append(extra, t.Machine)
 			}
@@ -336,7 +342,7 @@ func (q *Queue) resolveRecipes(s Spec, r *ResolveReport) (map[string]Environment
 
 // resolveTargets reports the closest fit per target. Stale inventory is
 // unknown rather than eligible.
-func (q *Queue) resolveTargets(j *Job) []ResolveTarget {
+func (q *Queue) resolveTargets(j *Job, waits map[string]placement.Reason) []ResolveTarget {
 	best := map[string]targetFit{}
 	rows := map[string]*ResolveTarget{}
 	q.evaluateTargets(j, func(fit targetFit, candidate *Job, m *Machine) bool {
@@ -412,7 +418,7 @@ func (q *Queue) resolveTargets(j *Job) []ResolveTarget {
 			case row.Eligible:
 				row.Qualification = "ready"
 			case fit.first == "extension":
-				row.Qualification, row.Reason = q.resolveQualification(j, m)
+				row.Qualification, row.Reason = q.resolveQualification(j, m, waits)
 			default:
 				row.Qualification = "unavailable"
 			}
