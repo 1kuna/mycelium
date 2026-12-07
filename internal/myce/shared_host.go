@@ -7,7 +7,6 @@ import (
 	"log"
 	"math"
 	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 )
@@ -88,14 +87,6 @@ func sharedHostRefusal(j *Job, m *Machine) string {
 		}
 		if !m.EnvironmentBuilder {
 			return "locked environment is unprepared and this shared host has no environment builder"
-		}
-	}
-	for _, side := range j.Spec.Run.Sidecars {
-		if side.Environment != "" {
-			r, ok := j.SidecarEnvironmentRecipes[side.Name][m.GPU]
-			if !ok || !slices.Contains(m.Environments, r.Key) {
-				return "sidecar " + side.Name + " environment must already be prepared on this shared host"
-			}
 		}
 	}
 	return ""

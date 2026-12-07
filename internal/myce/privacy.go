@@ -307,7 +307,6 @@ func statusJobInputs(job *Job) Job {
 	}}
 	j.Extensions = nil
 	j.EnvironmentRecipes = nil
-	j.SidecarEnvironmentRecipes = nil
 	// Single-job replies restore this compact identity; lists stay small.
 	j.EnvironmentLock = nil
 	j.EnvironmentFailureLog = ""

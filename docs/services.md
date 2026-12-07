@@ -30,8 +30,9 @@ run:
 before main starts; a helper that exits early fails the attempt. Every member
 gets `MYCE_SIDECAR_NAME_PORT` and `MYCE_SIDECAR_NAME_URL` (the name uppercased,
 dots and hyphens as underscores), and `{sidecars.NAME.url}` expands in argv
-and env. A helper may name its own `environment`. On stop, main gets TERM
-first, then the helpers, each with a bounded grace before KILL. Extensions use
+and env. Helpers run in the job's environment; in an entry variant, a helper
+may name another of the variant's `environments`. On stop, main gets TERM
+first, then the helpers, each with a bounded grace before KILL. Variants use
 the same schema as `execution.main` and `execution.sidecars`.
 
 ## A model server in a native job instead of a container image

@@ -204,18 +204,12 @@ func (q *Queue) priorityPolicyRecord() PriorityPolicyRecord {
 	p.Projects = map[string]ProjectPolicy{}
 	for name, v := range q.s.Policies {
 		v.AllowedMachines = slices.Clone(v.AllowedMachines)
-		v.ProductionParityHosts = cloneProductionParityHosts(v.ProductionParityHosts)
 		p.Projects[name] = v
 	}
 	if hosts := q.hostPolicies(); len(hosts) > 0 {
 		p.Hosts = hosts
 	}
 	warnings, _ := p.validate()
-	for _, name := range slices.Sorted(maps.Keys(p.Projects)) {
-		if p.Projects[name].ProductionParityHosts != nil {
-			warnings = append(warnings, "projects."+name+".production_parity_hosts is a read-only host mirror of the project's machine-kind production approvals for rollback (MY-51, MY-42) and is removed next release; use myce parity list|add|remove")
-		}
-	}
 	return PriorityPolicyRecord{q.policyRevision(), p, warnings}
 }
 func (q *Queue) SetPriorityPolicy(expected uint64, p PriorityPolicy, requestContexts ...context.Context) (PriorityPolicyRecord, error) {
@@ -233,7 +227,6 @@ func (q *Queue) SetPriorityPolicy(expected uint64, p PriorityPolicy, requestCont
 				v.Weight = 1
 			}
 			v.AllowedMachines = slices.Clone(v.AllowedMachines)
-			v.ProductionParityHosts = cloneProductionParityHosts(v.ProductionParityHosts)
 			projectsCopy[name] = v
 		}
 		projects = projectsCopy
@@ -260,19 +253,12 @@ func (q *Queue) SetPriorityPolicy(expected uint64, p PriorityPolicy, requestCont
 		if expected != q.policyRevision() {
 			return ErrPolicyRevision
 		}
-		q.migrateParityKinds()
-		for name, v := range projects {
-			if err := q.checkPolicyParityUnchanged(name, v.ProductionParityHosts); err != nil {
-				return err
-			}
-		}
 		if err := q.validateMachineNames(slices.Collect(maps.Keys(hosts))); err != nil {
 			return err
 		}
 		q.s.PriorityPolicy = &PriorityPolicyRecord{Revision: expected + 1, Policy: p}
 		if projects != nil {
 			q.s.Policies = projects
-			q.mirrorProjectParity()
 		}
 		if hosts != nil {
 			q.replaceHostPolicies(hosts)

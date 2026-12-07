@@ -119,13 +119,6 @@ func (q *Queue) environmentReferenced(ctx context.Context, key string) bool {
 				return true
 			}
 		}
-		for _, recipes := range j.SidecarEnvironmentRecipes {
-			for _, r := range recipes {
-				if r.Key == key {
-					return true
-				}
-			}
-		}
 		for _, e := range j.Extensions {
 			// Setup/assets have their own prepared prefix in this same cache.
 			// Derive its key from inventory only, without running the planner.

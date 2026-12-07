@@ -360,7 +360,6 @@ failure_artifacts.go	capturesFailure
 failure_artifacts.go	retainFinalizationSummary
 failure_artifacts.go	validateDiagnosticSpec
 fairness.go	allowsMachine
-fairness.go	cloneProductionParityHosts
 fairness.go	decayed
 fairness.go	fairKey
 fairness.go	fairResourceFamily
@@ -647,8 +646,6 @@ launch_refusal.go	log
 launch_refusal.go	newLaunchConflict
 launch_timings.go	retainLaunchTimings
 log_retention.go	pruneBatchLogs
-machine_kind.go	String
-machine_kind.go	exactKind
 machine_placement.go	allocationMachine
 machine_placement.go	allocationMachineCached
 machine_placement.go	batchOnTarget
@@ -800,7 +797,6 @@ model_snapshots.go	init
 model_snapshots.go	modelLimits
 model_snapshots.go	validate
 model_snapshots.go	validateModelSnapshots
-native_environment.go	resolveSidecarEnvironments
 native_group.go	nativeSidecarCount
 native_isolation_refusal.go	confirmedNativeIsolationRefusal
 native_isolation_retry.go	nativeIsolationHostHold
@@ -974,17 +970,10 @@ production_hold.go	replaceHostPolicies
 production_hold.go	retainRelease
 production_hold.go	settleRelease
 profile_target.go	executionTargetShapeMatches
-project_parity.go	checkPolicyParityUnchanged
-project_parity.go	convertPendingParity
-project_parity.go	convertedParity
-project_parity.go	hostKinds
-project_parity.go	migrateParityKinds
-project_parity.go	mirrorProjectParity
 project_parity.go	parityApprovals
 project_parity.go	parityApproved
 project_parity.go	productionParityAllowed
 project_parity.go	registerProjectParity
-project_parity.go	workRunsAs
 publication_timings.go	finishPublicationTimings
 publication_timings.go	parsePublicationTimings
 queue.go	BeginShutdown

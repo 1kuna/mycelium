@@ -584,7 +584,7 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 			if input.SpecProjection == nil && input.RequirementReasons == nil {
 				input.RequirementReasons = requirementReasonStatus(stored)
 			}
-			input.LedgerEntries, input.Extensions, input.EnvironmentRecipes, input.SidecarEnvironmentRecipes = nil, nil, nil, nil
+			input.LedgerEntries, input.Extensions, input.EnvironmentRecipes = nil, nil, nil
 		}
 		if err := chargeProjectionValue(ctx, &input); err != nil {
 			return nil, err

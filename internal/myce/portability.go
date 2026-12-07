@@ -191,11 +191,6 @@ func (q *Queue) portability(req PortabilityRequest) PortabilityReport {
 					sets["main"], _ = portabilityCatalog(q.environments, s.Environment)
 				}
 			}
-			for _, side := range s.Run.Sidecars {
-				if side.Environment != "" {
-					sets[side.Name], _ = portabilityCatalog(q.environments, Environment{Name: side.Environment})
-				}
-			}
 		}
 	}
 	return q.portabilityWithRecipes(req, sets)
@@ -394,13 +389,9 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 				j = &Job{ID: "portability", State: "queued", Spec: s}
 				h.Qualification = "plain command: native qualification not applicable; result acceptance is separate"
 				j.EnvironmentRecipes = sets["main"]
-				j.SidecarEnvironmentRecipes = map[string]map[string]EnvironmentRecipe{}
 				h.Prepared = "not required: installed tools unverified"
 				for _, name := range sortedPortabilityKeys(sets) {
 					recipes := sets[name]
-					if name != "main" {
-						j.SidecarEnvironmentRecipes[name] = recipes
-					}
 					state := "unknown: recipe unavailable"
 					if recipe, ok := recipes[target.GPU]; ok {
 						state = "prepare-needed"
