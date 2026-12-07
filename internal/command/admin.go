@@ -2,6 +2,7 @@ package command
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -336,26 +337,14 @@ func leave(ctx context.Context, std stdio, args []string) error {
 	if err := parseExactArgs(f, args, 0, "leave accepts flags only"); err != nil {
 		return err
 	}
-	token := a.token
-	if token == "" {
-		token = os.Getenv("MYCE_TOKEN")
-	}
-	var c myce.Client
-	var err error
-	worker := ""
-	if a.config == "" && (token != "" || a.joining != "") {
-		c, err = myce.ForegroundWorkerClient(a.address, token, a.joining, flagSet(f, "queue"))
-	} else {
-		auth := a.resolved()
-		c, err = auth.Client(a.address, token)
-		worker = auth.WorkerName
-	}
+	auth := a.resolved()
+	c, err := auth.Client(a.address, cmp.Or(a.token, os.Getenv("MYCE_TOKEN")))
 	if err != nil {
 		return err
 	}
 	defer closeClient(c)
-	if !flagSet(f, "name") && worker != "" {
-		*name = worker
+	if !flagSet(f, "name") && auth.WorkerName != "" {
+		*name = auth.WorkerName
 	}
 	send := func(now bool) (bool, error) {
 		var reply struct {

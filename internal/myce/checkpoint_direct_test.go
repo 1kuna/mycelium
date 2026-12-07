@@ -77,7 +77,7 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	if _, err := w.checkin(ctx, Checkin{Machine: w.Machine, Attempts: []AttemptReport{report}}); err != nil {
 		t.Fatal(err)
 	}
-	status, err := w.Client.GetJobForStatus(ctx, run.ID)
+	status, err := w.Client.GetJob(ctx, run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
