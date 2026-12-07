@@ -71,7 +71,7 @@ func workerLocalPlacementPath(s Spec) string {
 			}
 		}
 	}
-	if slices.ContainsFunc(s.Args, local) || s.Program != nil && slices.ContainsFunc(s.Program.Args, local) {
+	if slices.ContainsFunc(s.Args, local) {
 		return "job arguments"
 	}
 	return ""
@@ -129,16 +129,7 @@ func jobTargetShapeMatches(j *Job, m *Machine) bool {
 	if s.extensionJob() {
 		return slices.ContainsFunc(j.Extensions, func(e Extension) bool { return e.variant(target) != nil })
 	}
-	if !s.Portable || !s.Needs.cpuOnly() || workerLocalPlacementPath(s) != "" {
-		return false
-	}
-	target.Platform = "cpu"
-	if j.PlacementIntent != nil && j.PlacementIntent.Environment.State == commandLockTargets {
-		return slices.Contains(j.PlacementIntent.Environment.Targets, target)
-	}
-	return slices.ContainsFunc(s.Targets, func(t ExecutionTarget) bool {
-		return t.OS == target.OS && (t.Platform == "" || t.Platform == target.Platform)
-	})
+	return false
 }
 
 func matchesDevices(devices []string, m *Machine) bool {

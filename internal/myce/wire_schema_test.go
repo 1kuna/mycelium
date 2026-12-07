@@ -291,24 +291,6 @@ func validateWireValue(t *testing.T, schema *validate.Schema, value any) {
 
 func TestWireSchemas(t *testing.T) {
 
-	environmentReflector := generate.Reflector{Anonymous: true, AllowAdditionalProperties: true}
-	environmentSchema, err := json.MarshalIndent(environmentReflector.Reflect(&EnvironmentEntry{}), "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	environmentSchema = append(environmentSchema, '\n')
-	environmentPath := filepath.Join(schemaRoot, "environment-v1.schema.json")
-	if os.Getenv("MYCE_UPDATE_SCHEMAS") == "1" {
-		if err := os.WriteFile(environmentPath, environmentSchema, 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	actualEnvironment, err := os.ReadFile(environmentPath)
-	if err != nil || !bytes.Equal(actualEnvironment, environmentSchema) {
-		t.Fatal("environment schema drift: regenerate with MYCE_UPDATE_SCHEMAS=1", err)
-	}
-	validateWireValue(t, compileWireSchema(t, "environment-v1.schema.json"), EnvironmentEntry{Name: "tools", Platforms: []EnvironmentPlatform{{Platform: "cpu", Backend: "uv", Key: "digest", InputDigests: map[string]string{"requirements.txt": "digest"}}}})
-
 	generated := generatedJobSchema(t)
 	ledgerReflector := generate.Reflector{Anonymous: true, AllowAdditionalProperties: true}
 	ledgerSchema, ledgerErr := json.MarshalIndent(ledgerReflector.Reflect(&JobLedgerPage{}), "", "  ")

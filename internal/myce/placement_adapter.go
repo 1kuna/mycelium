@@ -657,13 +657,6 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, releasedMove bool, now
 					if recipe == "" {
 						reason = placement.Reason{Kind: placement.CannotRun, Code: "environment", Machine: m.ID, Detail: "can't prepare its environment"}
 					}
-					if target.CommandDiscovery != nil {
-						for _, member := range commandEnvironmentRecipes(target, view) {
-							if !slices.Contains(view.Environments, member.Key) {
-								dependencies = append(dependencies, member.Key)
-							}
-						}
-					}
 				}
 				host, card := admissionMemoryHints(target)
 				n := target.Spec.Needs
@@ -762,7 +755,7 @@ func (q *Queue) portableSave(j *Job) (bool, []string) {
 
 // environmentNeeded reports a job that runs in a prepared environment.
 func environmentNeeded(j *Job) bool {
-	return j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || j.CommandDiscovery != nil || j.Spec.extensionJob()
+	return j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || j.Spec.extensionJob()
 }
 
 // liveAttempt is the job's current execution, which holds its resources until
@@ -1038,9 +1031,6 @@ func (q *Queue) placementBar(j *Job, m *Machine) (placement.Reason, bool) {
 		return placement.Reason{Kind: placement.WaitingForRoom, Code: hostAvoidanceHold, Machine: m.ID, Until: until,
 			Detail: "worker storage refused input staging; waiting to retry"}, true
 	}
-	if j.CommandDiscovery != nil && !q.inventoryFresh(m) {
-		return bar(placement.StartingSoon, "host_unavailable", "waiting for a fresh worker inventory")
-	}
 	return placement.Reason{}, false
 }
 
@@ -1131,8 +1121,7 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, string) {
 	}
 	// Readiness (a built environment, a qualified extension) is the
 	// planner's preparation; only what can never change bars the machine.
-	if !capabilityFits(c, m) || !memorySizingTargetShapeFits(c, m) || !npmNodeLayersAllow(c, m) ||
-		c.CommandDiscovery != nil && !commandDiscoveryAllows(c, m) {
+	if !capabilityFits(c, m) || !memorySizingTargetShapeFits(c, m) || !npmNodeLayersAllow(c, m) {
 		return placement.Reason{Kind: placement.CannotRun, Code: "target", Machine: m.ID, Detail: "it can't run on this machine's platform"}, ""
 	}
 	if host := hostID(m); q.maintenanceBlocked(host) {

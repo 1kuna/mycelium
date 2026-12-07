@@ -36,7 +36,7 @@ func TestEntryOSOnlyPrebuiltError(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = plan.Freeze(t.Context(), t.TempDir(), key)
-	if err == nil || !strings.Contains(err.Error(), "declare portable: true if this runs on any arch, or name the arch") || strings.Contains(err.Error(), root) {
+	if err == nil || !strings.Contains(err.Error(), "targets must name the arch") || strings.Contains(err.Error(), root) {
 		t.Fatalf("freeze lost actionable or sanitized reason: %v", err)
 	}
 }

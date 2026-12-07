@@ -444,7 +444,7 @@ func (q *Queue) validateMachineNames(names []string) error {
 func (q *Queue) machineDeviceStatus(copy, m *Machine) {
 	for i := range copy.Devices {
 		d := &copy.Devices[i]
-		d.Attempts, d.RetiredModels, d.Releases = nil, nil, nil
+		d.Attempts, d.Releases = nil, nil
 		for _, target := range q.machineTargets(m) {
 			if target.Device == d.ID {
 				d.FreeMemoryGB = target.FreeMemoryGB

@@ -143,12 +143,6 @@ checkpoint_target.go	knownBelowCheckpointFloor
 checkpoint_target.go	missingCheckpointFloor
 checkpoint_target.go	noteCheckpointTarget
 client_adaptive.go	safeLogID
-command_discovery.go	WantsCommandDiscovery
-command_discovery.go	commandDiscoveryProduction
-command_discovery.go	commandEnvironmentRecipe
-command_discovery.go	commandEnvironmentRecipes
-command_discovery.go	deriveCommandDiscovery
-command_discovery.go	validateCommandDiscovery
 command_started.go	commandStarted
 command_started.go	projectCommandStarted
 completion.go	supersedeCompletion
@@ -269,6 +263,7 @@ environment_failure.go	environmentLogExcerpt
 environment_failure.go	environmentReportBlocked
 environment_failure.go	environmentReportMatches
 environments.go	EnvironmentLockInputs
+environments.go	commandEnvironmentRecipes
 environments.go	environmentCanRun
 environments.go	environmentKey
 environments.go	environmentLock
@@ -316,6 +311,7 @@ extension_composition.go	machineTarget
 extension_composition.go	matches
 extension_composition.go	matchesTarget
 extension_composition.go	platforms
+extension_composition.go	resolveExplicitExtension
 extension_composition.go	snapshotVariantEnvironments
 extension_composition.go	targetUnavailableReason
 extension_composition.go	validateExtensionSelector
@@ -338,7 +334,6 @@ extension_qualification.go	structuralDemandPolicy
 extension_qualification.go	structuralDemandPolicyIgnoringMaintenance
 extension_qualification.go	validateAutomaticExtensionCheck
 extensions.go	AddExtension
-extensions.go	baseline
 extensions.go	extensionByteLimit
 extensions.go	extensionByteLimitFrom
 extensions.go	extensionCanRun
@@ -1246,7 +1241,6 @@ retention_capacity.go	measureIdleBudget
 retention_capacity.go	queueRetentionCapacity
 retention_capacity.go	spareCapacity
 retention_capacity.go	writerBusy
-retired_model_cache.go	trimRetiredModelCache
 scarce_host_yield.go	authorizeYieldStop
 scarce_host_yield.go	finiteYieldJob
 scarce_host_yield.go	validateYieldContract
@@ -1427,7 +1421,6 @@ usage.go	maxTime
 usage.go	minTime
 usage.go	persistUsage
 usage.go	targetUsage
-variant_checks.go	frozenCommandLockCoverage
 variant_checks.go	jobHasVariants
 variant_checks.go	memoryMemberFloor
 variant_checks.go	parityHostListHolds

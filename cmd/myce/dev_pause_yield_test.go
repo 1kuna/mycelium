@@ -18,10 +18,10 @@ import (
 func proveDevPauseYield(t *testing.T, ctx context.Context, binary string, client myce.Client, root string, env []string) {
 	t.Helper()
 	ready, effect := filepath.Join(root, "yield-ready"), filepath.Join(root, "yield-effect")
-	spec := myce.Spec{Name: "checkpoint-yield", Project: "probe", Priority: "experiment", Portable: true}
+	spec := myce.Spec{Name: "checkpoint-yield", Project: "probe", Priority: "experiment"}
 	spec.Advanced = &myce.Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	spec.RequireTarget = true
-	spec.Targets = []myce.ExecutionTarget{{OS: runtime.GOOS}}
+	spec.Targets = []myce.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH}}
 	spec.Needs.CPUCores, spec.Needs.MemoryGB = 1, 1
 	pythonPath, err := filepath.Abs("../../clients/python/src")
 	requireNoError(t, err)

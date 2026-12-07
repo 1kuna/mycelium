@@ -266,26 +266,6 @@ func parity(ctx context.Context, std stdio, args []string) error {
 	return call(ctx, std, a, false, http.MethodPost, "/api/parity/remove", request)
 }
 
-func environments(ctx context.Context, std stdio, args []string) error {
-	const usage = "usage: myce env list | get NAME"
-	if len(args) == 0 {
-		return errors.New(usage)
-	}
-	if args[0] != "list" && args[0] != "get" {
-		return unknownCommand("env " + args[0])
-	}
-	f, a := newFlags(std, "env "+args[0])
-	count := map[string]int{"list": 0, "get": 1}[args[0]]
-	if err := parseExactArgs(f, args[1:], count, usage); err != nil {
-		return err
-	}
-	path := "/api/environments"
-	if count == 1 {
-		path += "/" + url.PathEscape(f.Arg(0))
-	}
-	return call(ctx, std, a, false, http.MethodGet, path, nil)
-}
-
 func file(ctx context.Context, std stdio, args []string) error {
 	const usage = "usage: myce file put [--project NAME] FILE | get --size-bytes N SHA256 DEST"
 	if len(args) == 0 {

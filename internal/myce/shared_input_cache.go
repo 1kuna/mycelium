@@ -2,8 +2,6 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sort"
@@ -132,5 +130,3 @@ func (c *SharedInputCache) Acquire(ctx context.Context, s SharedInput, nasRoot s
 func (c *SharedInputCache) ensure(ctx context.Context, input SharedInput, nasRoot string) (string, error) {
 	return stageJobFileBundle(ctx, c, input, nasRoot)
 }
-
-func digestBytes(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }

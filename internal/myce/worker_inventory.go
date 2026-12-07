@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -28,7 +27,6 @@ type MachineDevice struct {
 	cudaOrdinal           string             // Verified launch ordinal in the host CUDA view.
 	pciAddress            string             // Local probe fact; never part of the queue protocol.
 	Attempts              []Execution        `json:"attempts,omitempty"`
-	RetiredModels         json.RawMessage    `json:"models,omitempty"` // Previous-release catalog engines (MY-69); ignored.
 	Releases              []HostRelease      `json:"releases,omitempty"`
 	ExtensionFingerprint  string             `json:"extension_fingerprint,omitempty"`
 	ExtensionReports      []ExtensionReport  `json:"extension_reports,omitempty"`

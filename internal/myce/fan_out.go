@@ -49,8 +49,8 @@ func validateFanOut(s Spec) error {
 	if !s.extensionJob() {
 		return validatePlainFanOut(s)
 	}
-	if !s.extensionJob() || s.ExtensionCheck != nil || s.Program != nil || s.Workload == nil || !s.Workload.valid() || len(f.Pieces) == 0 || len(f.Pieces) > 256 || f.MaxConcurrency < 1 || f.MaxConcurrency > 64 {
-		return errors.New("fan_out requires extension work, a homogeneous workload, 1..256 pieces and max_concurrency in 1..64; programs and checks are unsupported")
+	if !s.extensionJob() || s.ExtensionCheck != nil || s.Workload == nil || !s.Workload.valid() || len(f.Pieces) == 0 || len(f.Pieces) > 256 || f.MaxConcurrency < 1 || f.MaxConcurrency > 64 {
+		return errors.New("fan_out requires extension work, a homogeneous workload, 1..256 pieces and max_concurrency in 1..64; checks are unsupported")
 	}
 	seen := map[string]bool{}
 	names := []string{}
@@ -97,8 +97,8 @@ func validatePlainFanOut(s Spec) error {
 	if f.MaxConcurrency != 0 || f.ShareXPU {
 		return errors.New("plain-command pieces are ordinary jobs; omit max_concurrency and share_xpu")
 	}
-	if s.After != nil || s.Run.Workdir != "" || s.Kind != "" || s.Program != nil || s.Workload != nil || s.ExtensionCheck != nil || len(s.Inputs) > 0 {
-		return errors.New("plain-command pieces cannot combine with after, workdir, kind/program, workload, checks or NAS inputs")
+	if s.After != nil || s.Run.Workdir != "" || s.Workload != nil || s.ExtensionCheck != nil || len(s.Inputs) > 0 {
+		return errors.New("plain-command pieces cannot combine with after, workdir, workload, checks or NAS inputs")
 	}
 	return validatePieceFiles(s)
 }

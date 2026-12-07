@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"mycelium/internal/placement"
@@ -55,7 +54,7 @@ func productionJob(j *Job) bool {
 // parityHostListHolds: the owner's production machine kinds exclude m.
 // Placement and the wait read this one decision.
 func (q *Queue) parityHostListHolds(j *Job, m *Machine) bool {
-	return !q.commandDiscoveryProduction(j) && j.Spec.ExtensionCheck == nil && productionJob(j) && !q.productionParityAllowed(j, m)
+	return j.Spec.ExtensionCheck == nil && productionJob(j) && !q.productionParityAllowed(j, m)
 }
 
 // variantParityReason is why production may not use j's variant on m: an
@@ -63,8 +62,6 @@ func (q *Queue) parityHostListHolds(j *Job, m *Machine) bool {
 // required parity is unmeasured. "" when one qualified variant may run.
 func (q *Queue) variantParityReason(j *Job, m *Machine) string {
 	switch {
-	case q.commandDiscoveryProduction(j):
-		return commandDiscoveryParityAction
 	case j.Spec.ExtensionCheck != nil:
 		return ""
 	case q.parityHostListHolds(j, m):
@@ -150,43 +147,6 @@ func darwinDeveloperToolsRequired(j *Job) bool {
 	return len(j.Extensions) > 0 && !slices.ContainsFunc(j.Extensions, func(e Extension) bool {
 		return len(e.Variants) == 0 || slices.ContainsFunc(e.Variants, func(v ExtensionVariant) bool { return !needsXcode(v) })
 	})
-}
-
-const commandLockTargets = "selected_member_lock_targets"
-
-// frozenCommandLockCoverage is the intersection of the selected immutable
-// member locks' targets, as myce portability computes it.
-func frozenCommandLockCoverage(s Spec, main map[string]EnvironmentRecipe, sides map[string]map[string]EnvironmentRecipe) ([]ExecutionTarget, bool) {
-	if s.extensionJob() || !s.Needs.cpuOnly() || len(s.Targets) == 0 || s.Environment.Key() == "" {
-		return nil, false
-	}
-	member := func(recipes map[string]EnvironmentRecipe) ([]ExecutionTarget, bool) {
-		r, ok := recipes["cpu"]
-		if !ok {
-			return nil, len(recipes) != 0
-		}
-		c := commandDiscoveryLockCoverage(r)
-		if !strings.HasPrefix(c.State, "declared:") {
-			return nil, false
-		}
-		if r.Target != nil {
-			c.Targets = slices.DeleteFunc(c.Targets, func(t ExecutionTarget) bool { return t != *r.Target })
-		}
-		return c.Targets, true
-	}
-	targets, known := member(main)
-	for _, recipes := range sides {
-		if !known {
-			break
-		}
-		var others []ExecutionTarget
-		others, known = member(recipes)
-		targets = slices.DeleteFunc(targets, func(t ExecutionTarget) bool { return !slices.Contains(others, t) })
-	}
-	if !known {
-		return nil, false
-	}
-	return targets, true
 }
 
 // plannedJob is j as the planner sees it, with its learned memory runs on

@@ -216,20 +216,6 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		}
 		return rows[t]
 	}
-	var discovery *CommandDiscovery
-	var discoveryError error
-	if req.Spec != nil && WantsCommandDiscovery(*req.Spec) {
-		sides := map[string]map[string]EnvironmentRecipe{}
-		for name, recipes := range sets {
-			if name != "main" {
-				sides[name] = recipes
-			}
-		}
-		discovery, discoveryError = deriveCommandDiscovery(*req.Spec, sets["main"], sides)
-		if discoveryError != nil {
-			discovery = &CommandDiscovery{}
-		}
-	}
 	e := req.Recipe
 	if e != nil && e.Digest == "" {
 		report.Notes = append(report.Notes, "Local authored metadata has no frozen registration digest; preparation, qualification and admission remain unknown. Use --extension name@version for registered evidence.")
@@ -347,13 +333,6 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 						r.VariantDigest = identityHash(e)
 					}
 					selected := Spec{Extension: extensionKey(*e), ExtensionDigest: e.Digest, Project: req.Project, Class: e.DefaultClass, Resumable: e.Resumable}
-					if len(e.Variants) == 0 {
-						if len(e.Kinds) > 0 {
-							selected.Kind = e.Kinds[0]
-						} else if len(e.ProgramTypes) > 0 {
-							selected.Program = &Program{Type: e.ProgramTypes[0]}
-						}
-					}
 					h.Work = portabilityWorkID(selected.workType())
 					h.Prepared = "not prepared"
 					h.Qualification = "not qualified"
@@ -412,7 +391,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 				}
 			} else if req.Spec != nil {
 				s := *req.Spec
-				j = &Job{ID: "portability", State: "queued", Spec: s, CommandDiscovery: discovery}
+				j = &Job{ID: "portability", State: "queued", Spec: s}
 				h.Qualification = "plain command: native qualification not applicable; result acceptance is separate"
 				j.EnvironmentRecipes = sets["main"]
 				j.SidecarEnvironmentRecipes = map[string]map[string]EnvironmentRecipe{}
@@ -423,7 +402,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 						j.SidecarEnvironmentRecipes[name] = recipes
 					}
 					state := "unknown: recipe unavailable"
-					if recipe, ok := commandEnvironmentRecipe(j, recipes, target); ok {
+					if recipe, ok := recipes[target.GPU]; ok {
 						state = "prepare-needed"
 						if slices.Contains(target.Environments, recipe.Key) && recipe.Key != "" {
 							state = "ready"
@@ -492,19 +471,6 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 	for _, r := range rows {
 		if req.Spec != nil && !req.Spec.extensionJob() {
 			commandPortabilityTarget(r, *req.Spec, sets)
-			if discovery != nil {
-				r.AuthoredEligibility = "excluded: outside discovered member-lock/runtime intersection"
-				if slices.Contains(discovery.Targets, r.Target) {
-					r.AuthoredEligibility = "discovered candidate: fresh inventory and admission required"
-				}
-				if discoveryError != nil {
-					r.Actions = append(r.Actions, discoveryError.Error())
-				}
-				if q.commandDiscoveryProduction(&Job{Spec: *req.Spec, CommandDiscovery: discovery}) {
-					r.Parity = "held: exact target/recipe parity required"
-					r.Actions = append(r.Actions, commandDiscoveryParityAction)
-				}
-			}
 		}
 		if !r.Observed {
 			r.Actions = append(r.Actions, "Target absent from inventory; add a native worker before claiming cluster support.")

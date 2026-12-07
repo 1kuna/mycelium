@@ -141,7 +141,7 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	m := placementMachine("worker", "unified", 16, 16, e)
 	m.DiskVolumes = []DiskVolume{demandVolume(shortVolumeFree(), clock.Now())}
 	m.DiskVolumes[0].AllocationUnit = 4096
-	s := Spec{Name: "stage", Project: "test", Priority: "experiment", Kind: "sample", Needs: e.Variants[0].Needs}
+	s := Spec{Name: "stage", Project: "test", Priority: "experiment", Extension: "sample", Needs: e.Variants[0].Needs}
 	parent := &Job{ID: "stage", State: "queued", Spec: s, Extensions: []Extension{e}, Queued: clock.Now(), WaitingSince: clock.Now(), FanOut: &FanOutProgress{}}
 	parent.Spec.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "a", Args: []string{"piece-a"}}, {Key: "b"}}}
 	parent.Completion = &CompletionState{WebhookTarget: "orch"}

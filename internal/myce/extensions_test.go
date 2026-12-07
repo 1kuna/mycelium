@@ -11,22 +11,13 @@ func fakeExtension(t testing.TB) Extension {
 version: '1'
 purpose: Test real commands with fake resources.
 platforms: [fake]
-kinds: [sample]
-program_types: [sample-script]
 memory_gb: 1
 host_memory_gb: 0.1
 resumable: true
 run: [sh, '{extension}/run.sh']
 check: [sh, check.sh]
 baselines:
-  kind:sample:
-    input: baseline/input
-    output: baseline/output
-    measure: numeric
-    absolute: 0.01
-    native: fake native fixture, not hardware qualification
-    variation: fixture repeated outputs differ by at most 0.01
-  program:sample-script:
+  extension:sample:
     input: baseline/input
     output: baseline/output
     measure: numeric
@@ -39,7 +30,6 @@ cat "$MYCE_CHECK_INPUT" > "$MYCE_CHECK_OUTPUT"
 `),
 		"run.sh": []byte(`test -z "$MYCE_TOKEN" || exit 99
 test "$MYCE_DEVICE" = cpu || exit 98
-if test "$MYCE_WORK" = program:sample-script; then exec sh "$@"; fi
 cat input > output
 `),
 		"baseline/input": []byte("[1,2]\n"), "baseline/output": []byte("[1,2]\n")}

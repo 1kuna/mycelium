@@ -54,29 +54,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		progress.P99MS = float64(a.Queue.requestLatencies.p99("GET /api/ping")) / float64(time.Millisecond)
 		respond(w, map[string]any{"version": 1, "fingerprint": joiningPin, "queue_progress": progress}, nil)
 	})
-	mux.HandleFunc("GET /api/environments", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, a.Queue.EnvironmentEntries(), nil)
-	})
-	mux.HandleFunc("POST /api/environments/{key}/retry", func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			Worker string          `json:"worker"`
-			Target ExecutionTarget `json:"target"`
-		}
-		if !decode(w, r, &request) {
-			return
-		}
-		respondOperation(w, map[string]bool{"ok": true}, a.Queue.RetryEnvironment(request.Worker, r.PathValue("key"), request.Target, r.Context()), "environment_retry_invalid")
-	})
 	a.registerCacheReferences(mux)
-	mux.HandleFunc("GET /api/environments/{name}", func(w http.ResponseWriter, r *http.Request) {
-		for _, entry := range a.Queue.EnvironmentEntries() {
-			if entry.Name == r.PathValue("name") {
-				respond(w, entry, nil)
-				return
-			}
-		}
-		respond(w, nil, &HTTPError{Status: 404, Code: "environment_unknown", Message: "unknown environment"})
-	})
 	mux.HandleFunc("GET /api/environments/{key}/reference", func(w http.ResponseWriter, r *http.Request) {
 		key := r.PathValue("key")
 		if (FileRef{SHA256: key}).Validate() != nil {
@@ -84,10 +62,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		respond(w, map[string]bool{"referenced": a.Queue.environmentReferenced(r.Context(), key)}, nil)
-	})
-	mux.HandleFunc("GET /api/portability", func(w http.ResponseWriter, r *http.Request) {
-		report, err := a.Queue.Portability(PortabilityRequest{Extension: r.URL.Query().Get("extension"), Project: r.URL.Query().Get("project")}, r.Context())
-		respondOperation(w, report, err, "portability_invalid")
 	})
 	mux.HandleFunc("POST /api/portability", func(w http.ResponseWriter, r *http.Request) {
 		var request PortabilityRequest
@@ -139,7 +113,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		e, err := a.Queue.extensionByDigest(r.PathValue("digest"), r.Context())
 		respondOperation(w, e, err, "extension_unknown")
 	})
-	mux.HandleFunc("GET /api/extensions", func(w http.ResponseWriter, r *http.Request) { respond(w, a.Queue.Extensions(r.Context()), nil) })
 	mux.HandleFunc("GET /api/workers/{id}/events", a.workerEvent)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		// Every page view is the default status document, with its counts and

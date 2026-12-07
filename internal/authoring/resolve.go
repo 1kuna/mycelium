@@ -81,7 +81,7 @@ func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) 
 		}
 		if filesFrom != "" {
 			lowerInputs(&s, filesFrom, "files-from", &found)
-		} else if live && len(s.Inputs) > 0 && s.Kind == "" && s.Program == nil {
+		} else if live && len(s.Inputs) > 0 {
 			found.missing("inputs", "plain-command inputs are uploaded from a local folder, but no --files-from was given", "Pass the same --files-from DIR you will give myce submit.", nil)
 			lowerInputs(&s, "", "files-from", &found)
 		} else if len(s.Inputs) > 0 {

@@ -72,10 +72,10 @@ matched its reference (MY-19, MY-51). Production then runs only on those kinds,
 including hosts that join later:
 
 ```sh
-myce parity add --project transcribe --work kind:asr --evidence JOB_ID              # the kind it ran as
-myce parity add --project transcribe --work kind:asr --kind cuda --evidence JOB_ID  # a broader kind
+myce parity add --project transcribe --work extension:asr --evidence JOB_ID              # the kind it ran as
+myce parity add --project transcribe --work extension:asr --kind cuda --evidence JOB_ID  # a broader kind
 myce parity list --project transcribe
-myce parity remove --project transcribe --work kind:asr --kind cuda
+myce parity remove --project transcribe --work extension:asr --kind cuda
 ```
 
 Kinds are words (`cuda`, `mac`, `linux,x86`, `arm,metal`) or `os/arch/platform`

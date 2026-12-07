@@ -40,16 +40,15 @@ them in `needs.tools`.
 
 ## Discover CPU targets from locks
 
-On a non-production CPU entry, `advanced: {portable: true}` with no `targets`
-lets the lock decide where it can run:
+A non-production CPU entry with no `targets` runs where its lock covers:
 
 - **Pixi:** the platforms listed in `pixi.toml` (`[workspace] platforms`).
 - **uv:** set `tool.uv.environments` to `sys_platform`/`platform_machine`
   pairs and run `uv lock`; Mycelium reads the resulting `supported-markers`.
 
-All member locks (including sidecars) are intersected. Unknown coverage needs
-explicit targets. A target where preparation fails is skipped for that recipe
-without failing the job.
+Unknown coverage leaves every machine type open. A type where the entry's first
+run fails is skipped as a coverage finding
+([entries without targets](adapter.md#entries-without-targets)).
 
 ## CPU tools with pixi
 
@@ -83,9 +82,7 @@ environments:
 
 Jobs select one by name (`environment: torch-cuda`). Each name maps platforms
 to a recipe: Python (`python` and `lock_file`), Pixi, a `binary`, or a `build`
-command that writes executables under `{root}/bin`. `myce env list` and
-`myce env get NAME` show recipes, keys and lock coverage without exposing paths.
-Submitted jobs keep the recipe they were frozen with.
+command that writes executables under `{root}/bin`. Submitted jobs keep the recipe they were frozen with.
 
 ## Cache, placement and failures
 

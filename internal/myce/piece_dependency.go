@@ -49,8 +49,8 @@ func validatePieceDependency(s Spec) error {
 	if a == nil {
 		return nil
 	}
-	if a.Job == "" || len(a.Outputs) == 0 || s.FanOut != nil && a.Piece != "" || s.ExtensionCheck != nil || s.Program != nil || s.Run.Workdir != "" {
-		return errors.New("after requires one parent job and output mapping without check, program or workdir; fan_out consumers require the whole parent (omit piece)")
+	if a.Job == "" || len(a.Outputs) == 0 || s.FanOut != nil && a.Piece != "" || s.ExtensionCheck != nil || s.Run.Workdir != "" {
+		return errors.New("after requires one parent job and output mapping without check or workdir; fan_out consumers require the whole parent (omit piece)")
 	}
 	names := []string{}
 	for name := range s.Files {
@@ -99,8 +99,8 @@ func (q *Queue) validatePieceSource(s Spec) error {
 
 func (q *Queue) validateProducer(s Spec, a *PieceDependency) (*Job, error) {
 	p := q.retainedJob(a.Job)
-	if p == nil || p.Spec.Project != s.Project || p.Batch != nil || p.Spec.ExtensionCheck != nil || p.Spec.Program != nil {
-		return nil, errors.New("after.job must be a full producer job ID in the same project, not an internal piece, check or program")
+	if p == nil || p.Spec.Project != s.Project || p.Batch != nil || p.Spec.ExtensionCheck != nil {
+		return nil, errors.New("after.job must be a full producer job ID in the same project, not an internal piece or check")
 	}
 	declared := map[string]bool{}
 	if p.Spec.FanOut != nil {

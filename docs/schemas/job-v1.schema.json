@@ -123,9 +123,6 @@
         "pin": {
           "$ref": "#/$defs/Pin"
         },
-        "portable": {
-          "type": "boolean"
-        },
         "preemptible": {
           "type": "boolean"
         },
@@ -1316,23 +1313,6 @@
       ],
       "type": "object"
     },
-    "CommandDiscovery": {
-      "properties": {
-        "targets": {
-          "items": {
-            "$ref": "#/$defs/ExecutionTarget"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "targets"
-      ],
-      "type": "object"
-    },
     "Copy": {
       "properties": {
         "allocated_devices": {
@@ -1962,15 +1942,6 @@
         "isolation": {
           "type": "string"
         },
-        "kinds": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
         "memory_gb": {
           "type": "number"
         },
@@ -2015,15 +1986,6 @@
         },
         "production_parity_required": {
           "type": "boolean"
-        },
-        "program_types": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
         },
         "purpose": {
           "type": "string"
@@ -3174,10 +3136,6 @@
         },
         "cleanup_cause": {
           "$ref": "#/$defs/RuntimeCause",
-          "x-contract": "diagnostic"
-        },
-        "command_discovery": {
-          "$ref": "#/$defs/CommandDiscovery",
           "x-contract": "diagnostic"
         },
         "command_started": {
@@ -5345,30 +5303,6 @@
       ],
       "type": "object"
     },
-    "Program": {
-      "properties": {
-        "args": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "file": {
-          "type": "string"
-        },
-        "type": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "type",
-        "file"
-      ],
-      "type": "object"
-    },
     "PublicationTimings": {
       "properties": {
         "completion_queue_seconds": {
@@ -6063,10 +5997,6 @@
           ],
           "x-contract": "diagnostic"
         },
-        "kind": {
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
         "logs": {
           "type": "string",
           "x-contract": "diagnostic"
@@ -6104,10 +6034,6 @@
           ],
           "x-contract": "diagnostic"
         },
-        "portable": {
-          "type": "boolean",
-          "x-contract": "diagnostic"
-        },
         "preemptible": {
           "type": "boolean",
           "x-contract": "diagnostic"
@@ -6128,10 +6054,6 @@
         },
         "profile_memory": {
           "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "program": {
-          "$ref": "#/$defs/Program",
           "x-contract": "diagnostic"
         },
         "project": {

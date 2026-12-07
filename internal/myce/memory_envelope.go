@@ -347,14 +347,14 @@ func mergeMemoryPeaks(old, next *AttemptMemoryPeak) *AttemptMemoryPeak {
 	return &out
 }
 
-func memoryConfiguration(needs ResourceNeeds, args []string, program *Program) string {
+func memoryConfiguration(needs ResourceNeeds, args []string) string {
 	needs.Memory, needs.MemoryGB, needs.HostMemoryGB = "", 0, 0
 	needs.Platform, needs.GPU = Platform{}, nil
 	return identityHash(struct {
 		Needs   ResourceNeeds
 		Args    []string
-		Program *Program
-	}{needs, args, program})
+		Program any // Always nil since program jobs were removed; it keeps learned identities byte-identical.
+	}{needs, args, nil})
 }
 
 // RAM and VRAM have independent locality: sibling cards share the host pool,

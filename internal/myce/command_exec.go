@@ -57,7 +57,7 @@ func CommandExec(args []string) error {
 	return err
 }
 
-const execFormatMessage = "program was built for another architecture; name its required arch in targets, or declare portable: true if this runs on any arch"
+const execFormatMessage = "program was built for another architecture; name its required arch in targets"
 
 // Only an exec/launch error, never captured stderr, can supply this explanation.
 // It changes the failure message, not placement or future submissions.

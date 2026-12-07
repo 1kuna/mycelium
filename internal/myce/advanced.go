@@ -59,7 +59,6 @@ type Advanced struct {
 	AllowedMachines    []string          `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
 	ExcludedMachines   []string          `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
-	Portable           bool              `json:"portable,omitempty" yaml:"portable,omitempty"`
 	RequireTarget      bool              `json:"require_target,omitempty" yaml:"require_target,omitempty"`
 
 	// Results, logs and failure evidence.
@@ -151,10 +150,10 @@ func AdvancedStatus(s *Spec) *Advanced {
 	if logs == "keep" {
 		logs = "" // The default.
 	}
-	if s.CheckpointPolicy == "" && s.WorkerData == "" && !s.AllowCPUFallback && !s.ExclusiveDevice && !s.Resumable && !s.Preemptible && s.Isolation == "" && s.Reason == "" && s.WallTime == "" && s.GiveUpAt == nil && s.ExpectedMinutes == 0 && s.StartBy == nil && s.StartWindow == "" && len(s.AllowedMachines) == 0 && len(s.ExcludedMachines) == 0 && !s.Portable && !s.RequireTarget && logs == "" {
+	if s.CheckpointPolicy == "" && s.WorkerData == "" && !s.AllowCPUFallback && !s.ExclusiveDevice && !s.Resumable && !s.Preemptible && s.Isolation == "" && s.Reason == "" && s.WallTime == "" && s.GiveUpAt == nil && s.ExpectedMinutes == 0 && s.StartBy == nil && s.StartWindow == "" && len(s.AllowedMachines) == 0 && len(s.ExcludedMachines) == 0 && !s.RequireTarget && logs == "" {
 		return nil
 	}
-	return &Advanced{CheckpointPolicy: s.CheckpointPolicy, WorkerData: s.WorkerData, AllowCPUFallback: s.AllowCPUFallback, Exclusive: s.exclusive(), ExclusiveDevice: s.ExclusiveDevice, Resumable: s.Resumable, Preemptible: s.Preemptible, Isolation: s.Isolation, Reason: s.Reason, WallTime: s.WallTime, GiveUpAt: s.GiveUpAt, ExpectedMinutes: s.ExpectedMinutes, StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, Portable: s.Portable, RequireTarget: s.RequireTarget, Logs: logs}
+	return &Advanced{CheckpointPolicy: s.CheckpointPolicy, WorkerData: s.WorkerData, AllowCPUFallback: s.AllowCPUFallback, Exclusive: s.exclusive(), ExclusiveDevice: s.ExclusiveDevice, Resumable: s.Resumable, Preemptible: s.Preemptible, Isolation: s.Isolation, Reason: s.Reason, WallTime: s.WallTime, GiveUpAt: s.GiveUpAt, ExpectedMinutes: s.ExpectedMinutes, StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, RequireTarget: s.RequireTarget, Logs: logs}
 }
 
 const exclusiveDevice = "device"

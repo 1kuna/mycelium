@@ -718,7 +718,6 @@ func durableMachine(m *Machine) *Machine {
 	d.IOPressure, d.SharedHostPressure, d.MemoryObservation, d.Fleet = nil, nil, nil, nil
 	d.HostAvailableMemoryGB, d.FreeMemoryGB, d.MemoryUsedGB = 0, 0, 0
 	d.SharedInputEvidence, d.SharedInputCache = nil, nil
-	d.retiredModelReports = retiredModelReports{}
 	if d.EnvironmentReports != nil {
 		// Workers list these from a map; store one order so it is not a change.
 		d.EnvironmentReports = slices.Clone(d.EnvironmentReports)

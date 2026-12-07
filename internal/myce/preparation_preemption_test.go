@@ -41,7 +41,7 @@ func TestProductionPreparationYieldsLowerTier(t *testing.T) {
 				if err := q.AddExtension(extension); err != nil {
 					t.Fatal(err)
 				}
-				demandSpec = Spec{Name: "cold extension", Project: "production-fixture", Class: "production", Kind: "sample"}
+				demandSpec = Spec{Name: "cold extension", Project: "production-fixture", Class: "production", Extension: "sample"}
 			}
 			if err := q.ConfigureHosts(map[string]HostPolicy{hostID(&m): {ProductionHold: true, ProductionHoldScope: "device"}}); err != nil {
 				t.Fatal(err)
@@ -255,7 +255,6 @@ func TestProductionRevokesUnstartedPreparation(t *testing.T) {
 	t.Run("cold-setup-includes-every-locked-member", func(t *testing.T) {
 		m := cpuMachine("node", "node", "cpu", 4, 64)
 		j := &Job{
-			CommandDiscovery:          &CommandDiscovery{Targets: []ExecutionTarget{machineTarget(&m)}},
 			EnvironmentRecipes:        map[string]EnvironmentRecipe{"cpu": {Key: "main"}},
 			SidecarEnvironmentRecipes: map[string]map[string]EnvironmentRecipe{"sidecar": {"cpu": {Key: "sidecar"}}},
 		}

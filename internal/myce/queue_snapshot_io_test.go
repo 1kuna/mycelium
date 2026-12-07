@@ -30,6 +30,7 @@ func TestQueueHistoryDoesNotAmplifyControlWrites(t *testing.T) {
 		name := fmt.Sprintf("fixture-%d", i)
 		e := fakeExtension(t)
 		e.Name = name
+		e.Baselines = map[string]ExtensionBaseline{"extension:" + name: e.Baselines["extension:sample"]}
 		e.Files["fixture"] = make([]byte, 600<<10)
 		e = freezeComposition(t, e)
 		if err := q.files.freezeExtension(&e); err != nil {

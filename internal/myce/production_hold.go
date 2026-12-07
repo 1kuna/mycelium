@@ -231,7 +231,6 @@ func (q *Queue) reconcileHostReleases(c Checkin) {
 // New offers and work preparation share the durable route fences.
 func (q *Queue) placementAllowed(j *Job, m *Machine) bool {
 	if jobPaused(j) || q.checkpointInputHold(j) != nil ||
-		j.CommandDiscovery != nil && !q.inventoryFresh(q.s.Machines[m.ID]) ||
 		!q.yieldPlacementAllows(j, m) || !q.reservationAllows(j, m) ||
 		!j.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(m) || q.diskHeadroomReason(j, m) != "" {
 		return false

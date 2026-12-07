@@ -15,8 +15,8 @@ restriction with no recorded reason. All three commands are read-only.
 
 ## CPU work
 
-For a CPU entry with a uv or Pixi lock, set `advanced: {portable: true}` and
-omit `targets`. Usual restrictions, most common first:
+For a CPU entry with a uv or Pixi lock, omit `targets`; the lock decides where
+it runs. Usual restrictions, most common first:
 
 - **Authored targets or host lists.** Delete `targets`, `allowed_machines`
   and `excluded_machines`. Write a hard requirement as `advanced.pin`.

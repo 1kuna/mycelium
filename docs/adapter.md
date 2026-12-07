@@ -62,10 +62,8 @@ platform, Pixi lock and `needs.tools` fit. The first failure on a type where
 the recipe (command, checks, inputs, environment, lock, tools, platform) never
 succeeded is a **coverage finding**: the queue skips that type for the entry
 and requeues elsewhere, and `entry_coverage.findings` in status names the type
-and fix. Any recipe change clears the skips. `advanced: {portable: true}` with a
-uv or Pixi lock asserts the whole payload runs on every target the lock covers
-([CPU target discovery](environments.md#discover-cpu-targets-from-locks)).
-Production entries keep explicit targets until each machine kind has accepted
+and fix. Any recipe change clears the skips. Targets that are listed must
+name the OS and architecture. Production entries keep explicit targets until each machine kind has accepted
 output parity (MY-19, MY-51).
 
 Before authoring, `myce portability --adapter .mycelium/adapter.yaml --entry
@@ -259,32 +257,16 @@ no fleet token.
 
 ## Write an extension
 
-An extension teaches Mycelium a **kind of work** or **program type** with one
-native implementation per target, each qualified against a recorded baseline
-before it gets real work. `myce extension init FOLDER` writes a version 1
-skeleton for the local OS and architecture. Use `--name` and `--gpu` to set
-its name and backend. Edit the generated `extension.yaml` to describe the
-app's command, check and outputs.
+New integrations use adapter entries with `variants` ([MY-22](DECISIONS.md#my-22)).
+An existing extension folder names its work by the extension's own name
+(`extension:NAME`), with one native implementation per target, each qualified
+against a recorded baseline before it gets real work. Each variant has its own
+environment, command and check:
 
 ```yaml
 name: example
 version: '1'
 purpose: Describe the useful work in one sentence.
-platforms: [metal, cuda, xpu]
-kinds: [example-work]
-memory_gb: 2
-host_memory_gb: 1
-setup: [python3, setup.py]
-run: [python3, '{extension}/run.py']
-check: [python3, check.py]
-notes: |
-  Prerequisites, model identity and limitations.
-```
-
-Or compose per-target variants, each with its own environment, command and
-check:
-
-```yaml
 variants:
   - target: {os: linux, arch: amd64, platform: cuda}
     environments:
@@ -313,7 +295,7 @@ with allowances from measured variation:
 
 ```yaml
 baselines:
-  kind:example-work:
+  extension:example:
     input: baseline/input.json
     output: baseline/native-output.json
     measure: numeric
@@ -333,7 +315,6 @@ On the worker, with its queue running:
 ```sh
 myce extension add ./extensions/example
 myce extension check --gpu xpu --device 0 example@1     # --gpu cpu without --device for CPU
-myce extension list --gpu xpu --device 0
 ```
 
 `add` registers the frozen folder (identical re-adds are no-ops). `check` runs
@@ -343,19 +324,18 @@ check that never started leaves the earlier result unchanged. On failure the
 CLI prints the check log path; fix, bump the version, add and check again.
 `myce portability --extension NAME@VERSION` lists uncovered targets.
 
-Jobs then name the work, not a command:
+Jobs then name the extension, not a command:
 
 ```yaml
 name: useful-work
 project: demo
-kind: example-work
+extension: example@1
 args: [--input, input.json, --output, output.json]
 inputs: {input.json: inputs/input.json}
 outputs: {output.json: results}
 ```
 
-(or `program: {type: pytorch-script, file: train.py, args: [...]}`). Mycelium
-picks a qualified implementation and records its exact name, version and digest
+Mycelium picks a qualified implementation and records its exact name, version and digest
 on every attempt. Production widening needs output parity on each target.
 
 ## Move profiles to entries

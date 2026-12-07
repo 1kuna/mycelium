@@ -71,10 +71,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		return Reply{}, err
 	}
 	c.Machine.ToolInventory, c.Machine.toolInventory = nil, nil
-	c.Machine.retiredModelReports = retiredModelReports{}
-	for i := range c.Machine.Devices {
-		c.Machine.Devices[i].RetiredModels = nil
-	}
 	if machineTarget(&c.Machine).OS != "darwin" || c.Machine.DarwinDeveloperTools.reason() == "" {
 		c.Machine.DarwinDeveloperTools = ""
 	}

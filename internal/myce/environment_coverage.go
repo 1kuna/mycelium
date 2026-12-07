@@ -84,14 +84,6 @@ func environmentInput(r EnvironmentRecipe, files map[string][]byte, name string)
 	return files[path.Join(path.Dir(r.LockFile), name)]
 }
 
-// Select lock coverage for opt-in CPU discovery from each frozen member recipe.
-func commandDiscoveryLockCoverage(r EnvironmentRecipe) EnvironmentLockCoverage {
-	if (r.Backend == "uv" || r.Backend == "") && len(environmentInput(r, nil, "pyproject.toml")) > 0 {
-		return uvPortabilityCoverage(environmentInput(r, nil, "uv.lock"), "cpu")
-	}
-	return environmentLockCoverage(r, nil, "cpu")
-}
-
 func environmentLockCoverage(r EnvironmentRecipe, files map[string][]byte, platform string) EnvironmentLockCoverage {
 	out := EnvironmentLockCoverage{State: "unknown: native frozen install required", Targets: []ExecutionTarget{}}
 	if r.Backend != "pixi" {

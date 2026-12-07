@@ -40,7 +40,7 @@ func (suite suite) rankBypass(t *testing.T) {
 			Files: map[string][]byte{"requirements.txt": []byte("fixture-high==1.0.0\n")}}
 		high := f.rankJob(spec, "high-ahead")
 		f.advance(time.Second)
-		low := f.rankJob(Spec{Name: "cold extension", Project: rankLow, Kind: "sample"}, "low-extension")
+		low := f.rankJob(Spec{Name: "cold extension", Project: rankLow, Extension: "sample"}, "low-extension")
 		reply := f.check(h.role)
 		if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != high.ID {
 			t.Fatalf("expected the weight-4 build ahead, got %+v (high %s, low extension %s)", reply.EnvironmentPlan, high.ID, low.ID)
@@ -57,7 +57,7 @@ func (suite suite) rankBypass(t *testing.T) {
 		f.check(h.role)
 		f.setWeights(map[string]float64{rankHigh: 4, rankLow: 1})
 		f.call("/api/extensions", map[string]any{"files": rankExtensionFiles("cuda")}, nil)
-		low := f.rankJob(Spec{Name: "cold extension", Project: rankLow, Kind: "sample"}, "low-extension")
+		low := f.rankJob(Spec{Name: "cold extension", Project: rankLow, Extension: "sample"}, "low-extension")
 		reply := f.check(h.role)
 		if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != low.ID {
 			t.Fatalf("expected the extension setup, got %+v (low extension %s)", reply.EnvironmentPlan, low.ID)
@@ -114,13 +114,12 @@ func rankExtensionFiles(platform string) map[string][]byte {
 version: '1'
 purpose: Test real commands with fake resources.
 platforms: [` + platform + `]
-kinds: [sample]
 memory_gb: 1
 host_memory_gb: 0.1
 run: [sh, '{extension}/run.sh']
 check: [sh, check.sh]
 baselines:
-  kind:sample:
+  extension:sample:
     input: baseline/input
     output: baseline/output
     measure: exact

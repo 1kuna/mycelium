@@ -1,7 +1,5 @@
 entries:
     quickstart:
-        advanced:
-            portable: true
         checks:
             result:
                 - grep
@@ -21,9 +19,4 @@ entries:
                 - test -z "${MYCE_TOKEN:-}" && cat hello.txt > result.txt
         source:
             directory: examples/quickstart-input
-        targets:
-            - os: darwin
-              platform: fake
-            - os: linux
-              platform: fake
 project: quickstart

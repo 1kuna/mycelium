@@ -378,12 +378,6 @@ func extensionWorks(e Extension) []string {
 	if len(e.Variants) > 0 {
 		out = append(out, "extension:"+e.Name)
 	}
-	for _, k := range e.Kinds {
-		out = append(out, "kind:"+k)
-	}
-	for _, p := range e.ProgramTypes {
-		out = append(out, "program:"+p)
-	}
 	return out
 }
 func LocalExtensionReports(root, platform, fingerprint string, machines ...*Machine) []ExtensionReport {
@@ -662,12 +656,7 @@ func (w Worker) prepareExtensionExecution(j *Job) (envOut map[string]string, rel
 		arg = strings.ReplaceAll(arg, "{cache}", env["MYCE_EXTENSION_CACHE"])
 		argv[i] = arg
 	}
-	if j.Spec.Program != nil {
-		argv = append(argv, j.Spec.Program.File)
-		argv = append(argv, j.Spec.Program.Args...)
-	} else {
-		argv = append(argv, j.Spec.Args...)
-	}
+	argv = append(argv, j.Spec.Args...)
 	if len(e.Variants) == 0 && !strings.Contains(argv[0], "/") {
 		for _, bin := range []string{filepath.Join(env["MYCE_EXTENSION_CACHE"], "venv", "bin"), filepath.Join(env["MYCE_EXTENSION_CACHE"], "bin")} {
 			candidate := filepath.Join(bin, argv[0])

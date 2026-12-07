@@ -478,12 +478,6 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 				r.ExecutionCause.Finalization.CommandExitCode = &zero
 			}
 		}
-		if j.Spec.Program != nil {
-			main := g.members[len(g.members)-1]
-			if main.cmd != nil {
-				collectProgramUsage(&r, main.cmd.ProcessState, programUsageFile(g.dir, identity))
-			}
-		}
 		// Control delivery can record a priority stop while cleanup drains the
 		// group. Retain that provenance, but keep the selected member facts from
 		// before cleanup so its signals cannot rewrite an independent exit.

@@ -373,10 +373,22 @@ func environmentPlatformsMatch(needs ResourceNeeds, recipes map[string]Environme
 	}
 	return false
 }
-func environmentKey(j *Job, m *Machine) string {
-	if j.CommandDiscovery != nil {
-		return commandPreparationRecipe(j, m).Key
+
+// commandEnvironmentRecipes are a command job's main and sidecar recipes on m.
+func commandEnvironmentRecipes(j *Job, m *Machine) []EnvironmentRecipe {
+	out := []EnvironmentRecipe{}
+	if r, ok := j.EnvironmentRecipes[m.GPU]; ok {
+		out = append(out, r)
 	}
+	for _, name := range sortedPortabilityKeys(j.SidecarEnvironmentRecipes) {
+		if r, ok := j.SidecarEnvironmentRecipes[name][m.GPU]; ok && !slices.ContainsFunc(out, func(old EnvironmentRecipe) bool { return old.Key == r.Key }) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func environmentKey(j *Job, m *Machine) string {
 	if j.Spec.extensionJob() {
 		if e := qualifiedExtension(j, m); e != nil {
 			if r, ok := extensionRecipe(*e, m); ok {
@@ -419,17 +431,6 @@ func environmentReady(j *Job, m *Machine) bool {
 	if !npmNodeLayersAllow(j, m) {
 		return false
 	}
-	if j.CommandDiscovery != nil {
-		if !commandDiscoveryAllows(j, m) {
-			return false
-		}
-		for _, r := range commandEnvironmentRecipes(j, m) {
-			if !slices.Contains(m.Environments, r.Key) {
-				return false
-			}
-		}
-		return len(commandEnvironmentRecipes(j, m)) > 0
-	}
 	// Checks can run before qualification, but never before worker preparation.
 	// A no-environment/no-setup variant still needs its installed frozen files.
 	if e := qualifiedExtension(j, m); e != nil && j.Spec.ExtensionCheck != nil {
@@ -455,9 +456,6 @@ func environmentReady(j *Job, m *Machine) bool {
 func environmentCanRun(j *Job, m *Machine) bool {
 	if !npmNodeLayersAllow(j, m) {
 		return false
-	}
-	if j.CommandDiscovery != nil {
-		return commandDiscoveryAllows(j, m) && (environmentReady(j, m) || m.EnvironmentBuilder)
 	}
 	if j.Spec.Environment.Key() == "" && environmentKey(j, m) == "" {
 		return true
@@ -577,8 +575,6 @@ func (q *Queue) jobEnvironmentRoute(j *Job, m *Machine) environmentOffer {
 		} else {
 			return environmentOffer{}
 		}
-	} else if j.CommandDiscovery != nil {
-		r = commandPreparationRecipe(j, m)
 	}
 	return environmentOffer{target: m, demand: j, recipe: r}
 }
@@ -598,14 +594,6 @@ func (q *Queue) startedEnvironmentRoute(m *Machine, l HostLaunch) environmentOff
 		}
 		r = q.extensionPreparationRecipe(e, m)
 		break
-	}
-	if j.CommandDiscovery != nil && r.Key != l.Key {
-		for _, recipe := range commandEnvironmentRecipes(j, m) {
-			if recipe.Key == l.Key {
-				r = recipe
-				break
-			}
-		}
 	}
 	if r.Key != l.Key {
 		return environmentOffer{}

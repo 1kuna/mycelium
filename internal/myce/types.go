@@ -155,7 +155,6 @@ type Spec struct {
 	// Typed placement reasons keep the corresponding authored selector strict.
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
-	Portable     bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
 	Isolation    string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason       string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
 	SharedInputs map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
@@ -178,8 +177,6 @@ type Spec struct {
 	SubmissionKey string            `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
 
 	Files            FileManifest           `json:"files,omitempty" yaml:"files,omitempty"`
-	Kind             string                 `json:"kind,omitempty" yaml:"kind,omitempty"`
-	Program          *Program               `json:"program,omitempty" yaml:"program,omitempty"`
 	Args             []string               `json:"args,omitempty" yaml:"args,omitempty"`
 	SizeHint         SizeHint               `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
 	MemoryLimitGB    *float64               `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
@@ -344,8 +341,8 @@ func (s Spec) Validate() error {
 		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
-		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
+	if !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
+		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require an extension job"))
 	}
 	// A missing figure is estimated by the queue, not a
 	// static error: the CLI cannot see that local policy (#585).
@@ -581,7 +578,6 @@ type Job struct {
 	EligibleUnknownMachines []string  `json:"eligible_unknown_machines,omitempty"`
 	EligibleUnrestricted    bool      `json:"eligible_unrestricted,omitempty"`
 
-	CommandDiscovery          *CommandDiscovery                       `json:"command_discovery,omitempty"`
 	EntryCoverage             *EntryCoverage                          `json:"entry_coverage,omitempty"`
 	SidecarEnvironmentRecipes map[string]map[string]EnvironmentRecipe `json:"sidecar_environment_recipes,omitempty"`
 
@@ -663,9 +659,6 @@ type Job struct {
 	CheckpointInputExpiries []CheckpointInputExpiry `json:"checkpoint_input_expiries,omitempty"`
 }
 type Machine struct {
-	// Previous-release workers still report their catalog models (MY-69).
-	// Strict check-in decoding accepts these keys; check-in drops them.
-	retiredModelReports
 	AwakeAssertion    *bool               `json:"awake_assertion,omitempty"` // Last reported macOS lending assertion.
 	MemoryShadow      *MemoryShadowReport `json:"memory_shadow,omitempty"`
 	memoryShadowOrder uint64
@@ -1043,17 +1036,3 @@ type SnapshotFreshness struct {
 }
 
 func terminal(s string) bool { return s == "succeeded" || s == "failed" || s == "cancelled" }
-
-// retiredModelReports are the catalog-model keys a previous-release worker
-// sends in its machine report (MY-69). They are decoded and discarded.
-type retiredModelReports struct {
-	RetiredModelCopySeconds   json.RawMessage `json:"model_copy_seconds,omitempty"`
-	RetiredCopyReports        json.RawMessage `json:"copy_reports,omitempty"`
-	RetiredCopyBytesPerSecond json.RawMessage `json:"copy_bytes_per_second,omitempty"`
-	RetiredCachedModels       json.RawMessage `json:"cached_models,omitempty"`
-	RetiredCacheFreeBytes     json.RawMessage `json:"cache_free_bytes,omitempty"`
-	RetiredCacheError         json.RawMessage `json:"cache_error,omitempty"`
-	RetiredModelConfigHash    json.RawMessage `json:"model_config_hash,omitempty"`
-	RetiredModelURL           json.RawMessage `json:"model_url,omitempty"`
-	RetiredModels             json.RawMessage `json:"models,omitempty"`
-}

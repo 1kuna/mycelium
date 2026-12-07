@@ -83,8 +83,8 @@ func validateWorkerData(s Spec) error {
 	if s.Resumable || s.ResumeCompatibility != nil {
 		return errors.New("ephemeral worker data does not support resumable jobs or resume compatibility")
 	}
-	if s.Program != nil || s.ExtensionCheck != nil {
-		return errors.New("ephemeral worker data does not cover program usage files or extension-check publication")
+	if s.ExtensionCheck != nil {
+		return errors.New("ephemeral worker data does not cover extension-check publication")
 	}
 	if s.Diagnostics != nil || len(s.KeepOnFailure) != 0 {
 		return errors.New("ephemeral worker data does not cover diagnostics or keep_on_failure")
