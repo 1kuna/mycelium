@@ -113,6 +113,9 @@ func TestLaunchCapacityInitialRouteDisappeared(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := q.Tick(); err != nil { // The next plan sees the route gone.
+		t.Fatal(err)
+	}
 	got := job(t, q, j.ID)
 	if got.State != "failed" || got.StartCapacityWaiting || !strings.Contains(got.Reason, "production") {
 		t.Fatal("stale capacity flag suppressed unavailable diagnosis", got)

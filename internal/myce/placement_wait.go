@@ -69,24 +69,8 @@ func (q *Queue) failDeadEnds(plan placement.Plan) {
 	now := q.clock.Now()
 	for _, id := range slices.Sorted(maps.Keys(plan.Here)) {
 		j := q.s.Jobs[id]
-		// A fan-out parent is the placement unit until its first piece exists.
-		started := j != nil && j.Spec.childFanOut() && j.FanOut != nil && len(j.FanOut.Children) > 0
-		if j == nil || j.State != "queued" || cancelled(j) || started || j.Batch != nil || j.Attempt > 0 && !j.ReleaseConfirmed {
-			continue
-		}
-		var why placement.Reason
-		here := plan.Here[id]
-		for _, m := range slices.Sorted(maps.Keys(here)) {
-			r := here[m]
-			if !r.Rules() {
-				why = placement.Reason{}
-				break
-			}
-			if why.Kind == "" && r.Kind == placement.NeedsYou {
-				why = r
-			}
-		}
-		if why.Kind == "" {
+		why, dead := q.deadEnd(plan, j)
+		if !dead {
 			continue
 		}
 		q.touchJob(j.ID)
@@ -95,6 +79,27 @@ func (q *Queue) failDeadEnds(plan placement.Plan) {
 			j.Copies[i].Recoverable = false
 		}
 	}
+}
+
+// deadEnd is the reason a queued job is a dead end in the plan.
+func (q *Queue) deadEnd(plan placement.Plan, j *Job) (placement.Reason, bool) {
+	// A fan-out parent is the placement unit until its first piece exists.
+	started := j != nil && j.Spec.childFanOut() && j.FanOut != nil && len(j.FanOut.Children) > 0
+	if j == nil || j.State != "queued" || cancelled(j) || started || j.Batch != nil || j.Attempt > 0 && !j.ReleaseConfirmed {
+		return placement.Reason{}, false
+	}
+	var why placement.Reason
+	here := plan.Here[j.ID]
+	for _, m := range slices.Sorted(maps.Keys(here)) {
+		r := here[m]
+		if !r.Rules() {
+			return placement.Reason{}, false
+		}
+		if why.Kind == "" && r.Kind == placement.NeedsYou {
+			why = r
+		}
+	}
+	return why, why.Kind != ""
 }
 
 const deadEndWait = "dead_end_wait"

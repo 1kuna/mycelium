@@ -30,9 +30,17 @@ type sizingKey struct {
 	cards    int
 }
 
+// planScope narrows a snapshot to one machine and the waiting jobs a plan
+// placed there. Every live attempt stays in it: attempts hold their
+// machine's room and count toward project limits wherever they run.
+type planScope struct {
+	machine string          // Empty is the whole fleet.
+	jobs    map[string]bool // Waiting jobs it may place; nil is all of them.
+}
+
 // placementSnapshot reads the planner's facts. The caller holds q.mu or owns a
 // detached view.
-func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
+func (q *Queue) placementSnapshot(scope planScope, extra ...*Job) placementFacts {
 	previous := q.memoryPlanning
 	q.memoryPlanning = newMemoryPlanningCache()
 	defer func() { q.memoryPlanning = previous }()
@@ -44,7 +52,7 @@ func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
 	s.Policy = q.placementPolicy()
 	machines := slices.Collect(maps.Values(q.s.Machines))
 	slices.SortFunc(machines, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
-	machines = slices.DeleteFunc(machines, func(m *Machine) bool { return m.Gone })
+	machines = slices.DeleteFunc(machines, func(m *Machine) bool { return m.Gone || scope.machine != "" && m.ID != scope.machine })
 	for _, m := range machines {
 		s.Machines = append(s.Machines, q.placementMachine(m, now))
 	}
@@ -54,6 +62,9 @@ func (q *Queue) placementSnapshot(extra ...*Job) placementFacts {
 	slices.SortFunc(jobs, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	for _, j := range jobs {
 		if j.State != "queued" && j.State != "paused" && !batchReservesCapacity(j) {
+			continue
+		}
+		if scope.jobs != nil && !batchReservesCapacity(j) && !scope.jobs[j.ID] {
 			continue
 		}
 		if j.State == "queued" || j.State == "paused" {
@@ -1141,22 +1152,6 @@ func failedPreparation(r *EnvironmentReport, machine string) placement.Reason {
 	return placement.Reason{Kind: placement.NeedsYou, Code: "deterministically_failed", Machine: machine, Detail: "environment preparation failed"}
 }
 
-// planPlacement plans from a snapshot taken under q.mu, with the physical
-// lock released while the planner runs. The writer turn stays held, so the
-// facts can't change before the plan is applied; the fences still say so.
-func (q *Queue) planPlacement() (placement.Plan, placementFacts) {
-	facts := q.placementSnapshot()
-	var plan placement.Plan
-	_ = q.withoutQueueMutex(func() error {
-		plan = placement.Place(facts.snapshot, q.clock)
-		return nil
-	})
-	for id, why := range facts.waits {
-		plan.Waiting[id] = why
-	}
-	return plan, facts
-}
-
 // applyStops carries out the plan's stops on any machine, each only while its
 // fence holds: the revision the plan was made at, and the victim's live
 // attempt under its own session.
@@ -1332,6 +1327,12 @@ func (q *Queue) plannedPreparation(j *Job, target *Machine, setup string) enviro
 // revokePreparations invalidates cached, unstarted lower-tier offers once
 // the current plan gives their turn to production on the same machine.
 func (q *Queue) revokePreparations(plan placement.Plan) {
+	for _, id := range q.revocations(plan) {
+		delete(q.s.PreparationPlans, id)
+	}
+}
+
+func (q *Queue) revocations(plan placement.Plan) (out []string) {
 	winners := map[string][]*Job{}
 	for _, start := range plan.Starts {
 		if j := q.s.Jobs[start.Job]; j != nil && jobClass(j.Spec) == "production" {
@@ -1352,9 +1353,10 @@ func (q *Queue) revokePreparations(plan placement.Plan) {
 		}) && !slices.ContainsFunc(plan.Prepares, func(p placement.Prepare) bool {
 			return p.Machine == offer.Machine && p.Job == offer.Demand && p.Environment == offer.Key
 		}) {
-			delete(q.s.PreparationPlans, id)
+			out = append(out, id)
 		}
 	}
+	return out
 }
 
 // startView is the target view a start or preparation runs on: the CPU view,

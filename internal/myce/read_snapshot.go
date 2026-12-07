@@ -696,7 +696,7 @@ func (g *readGeneration) liveInputs(ctx context.Context) (state, error) {
 		s.Extensions = map[string]Extension{}
 		s.WorkObservations = map[string]WorkObservation{}
 		s.StorageObservations = map[string]StorageObservation{}
-		s.ExternalMemory = nil
+		s.ExternalMemory = map[string]*externalMemoryRing{}
 		s.Health.Events = nil
 		readWalk(g.root, true, func(key string, record *readRecord) {
 			if g.liveErr != nil {
@@ -732,6 +732,8 @@ func (g *readGeneration) liveInputs(ctx context.Context) (state, error) {
 				s.Extensions[name] = *value.(*Extension)
 			case "storage_observations":
 				s.StorageObservations[name] = *value.(*StorageObservation)
+			case "external_memory":
+				s.ExternalMemory[name] = value.(*externalMemoryRing)
 			}
 		}
 		for _, prefix := range liveReadCatalogs {
@@ -745,7 +747,8 @@ func (g *readGeneration) liveInputs(ctx context.Context) (state, error) {
 	return g.nativeCheckInputs(ctx, g.liveState)
 }
 
-var liveReadCatalogs = [...]string{"extensions/", "work_observations/", "storage_observations/"}
+// External memory history decides a shared host's room, so planning reads it.
+var liveReadCatalogs = [...]string{"extensions/", "work_observations/", "storage_observations/", "external_memory/"}
 
 // Fetch terminal unqualified checks referenced by current inventory for diagnostics
 // and no-execution proof. Decode only those immutable answers, outside q.mu.
@@ -864,7 +867,8 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 	generation, environments, runtime := q.readGeneration, q.readEnvironments, q.readRuntime
 	source := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
 		lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
-		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true}
+		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true,
+		placementRev: q.placementRev, poolLastStop: maps.Clone(q.poolLastStop)}
 	source.hostMemoryLedgers = q.hostMemoryLedgers
 	source.fleetQueue = q.fleetQueueSnapshot()
 	source.sharedFilesBlocked = !q.sharedFilesReady()
@@ -991,7 +995,8 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable, evidenceRetention: base.evidenceRetention,
 		lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
-		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true, statusReadRoot: capture.generation.root}
+		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true, statusReadRoot: capture.generation.root,
+		placementRev: base.placementRev, poolLastStop: base.poolLastStop}
 	source.hostMemoryLedgers = base.hostMemoryLedgers
 	source.sharedFilesBlocked = base.sharedFilesBlocked
 	source.fileCheckpoints, source.diskHost = base.fileCheckpoints, base.diskHost
@@ -1054,7 +1059,7 @@ func (g *readGeneration) chargeDecode(ctx context.Context, live bool, selected s
 		if live && (group == "jobs" || group == "submissions") && !r.mutable {
 			return
 		}
-		if live && (group == "external_memory" || group == "health_events") {
+		if live && group == "health_events" {
 			return
 		}
 		failure = chargeReadRecord(allocation, group, r)

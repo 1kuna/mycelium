@@ -151,45 +151,40 @@ func (q *Queue) maintainStartDeadlines() {
 			}
 		}
 	}
-	// Relative startup time excludes time waiting for schedulable room.
-	// Use the same plan as dispatch, including rank fences and planned releases.
-	var plan placement.Plan
-	var starts map[string]bool
+	// A queued window's capacity wait follows the plan (applyPlanEffects).
 	for _, j := range q.liveJobs() {
-		if j.State == "queued" && j.Spec.StartBy != nil {
-			plan, starts = q.startPlan()
-			break
-		}
-	}
-	for _, j := range q.liveJobs() {
-		q.updateStartCapacity(j, now, plan, starts)
+		q.updateReleaseCapacity(j, now)
 	}
 }
 
-func (q *Queue) startPlan() (placement.Plan, map[string]bool) {
-	plan, _ := q.planPlacement()
-	starts := make(map[string]bool, len(plan.Starts))
-	for _, start := range plan.Starts {
-		starts[start.Job] = true
+// startCapacityWaiting is whether the plan has a queued relative window
+// waiting for schedulable room, which pauses the window; ok is false when the
+// job has no such window.
+func startCapacityWaiting(j *Job, plan placement.Plan) (waiting, ok bool) {
+	if j.State != "queued" || j.Spec.StartBy == nil || absoluteStartBy(j) {
+		return false, false
 	}
-	return plan, starts
+	why := plan.Waiting[j.ID]
+	return why.Kind == placement.WaitingForRoom && why.Code != "silent" && why.Code != "memory_unknown" ||
+		j.Spec.Priority == "production" && (why.Code == hostMaintenanceJobHold || why.Code == "machine_off" || why.Code == "card_off") ||
+		why.Code == "release" || why.Code == "move" || why.Code == "rank", true
 }
 
-func (q *Queue) updateStartCapacity(j *Job, now time.Time, plan placement.Plan, starts map[string]bool) {
-	if j.State == "queued" && j.Spec.StartBy != nil && !absoluteStartBy(j) {
-		why := plan.Waiting[j.ID]
-		waiting := why.Kind == placement.WaitingForRoom && why.Code != "silent" && why.Code != "memory_unknown" ||
-			j.Spec.Priority == "production" && (why.Code == hostMaintenanceJobHold || why.Code == "machine_off" || why.Code == "card_off") ||
-			why.Code == "release" || why.Code == "move" || why.Code == "rank"
-		if j.StartCapacityWaiting != waiting {
-			q.touchJob(j.ID)
-			if j.StartCapacityWaiting && (starts[j.ID] || why.Kind == placement.Preparing) {
-				deadline := now.Add(startCapacityBudget(j))
-				j.Spec.StartBy = &deadline
-			}
-			j.StartCapacityWaiting = waiting
-		}
-	} else if j.State == "stopping" && j.StartedAt == nil {
+// updateStartCapacity records a queued window's capacity wait. A wait that
+// ends with a start or a preparation gives the window its budget again.
+func (q *Queue) updateStartCapacity(j *Job, now time.Time, plan placement.Plan, waiting bool) {
+	q.touchJob(j.ID)
+	if j.StartCapacityWaiting && (plan.Waiting[j.ID].Kind == placement.Preparing || slices.ContainsFunc(plan.Starts, func(s placement.Start) bool { return s.Job == j.ID })) {
+		deadline := now.Add(startCapacityBudget(j))
+		j.Spec.StartBy = &deadline
+	}
+	j.StartCapacityWaiting = waiting
+}
+
+// updateReleaseCapacity pauses a withdrawn production offer's window while its
+// only route is off limits.
+func (q *Queue) updateReleaseCapacity(j *Job, now time.Time) {
+	if j.State == "stopping" && j.StartedAt == nil {
 		waiting := q.offLimitsReleaseWait(j, now)
 		if j.StartCapacityWaiting != waiting {
 			q.touchJob(j.ID)
@@ -225,11 +220,15 @@ func (q *Queue) expireStartDeadline(j *Job, now time.Time) {
 	if !expired(j.Spec.StartBy, now) && !executionExpired && !giveUp {
 		return
 	}
-	var plan placement.Plan // Only a queued window that ran out plans.
+	var plan placement.Plan // Only a queued window that ran out reads the plan.
 	if j.State == "queued" {
-		var starts map[string]bool
-		plan, starts = q.startPlan()
-		if q.updateStartCapacity(j, now, plan, starts); !q.startupPending(j) || !expired(j.Spec.StartBy, now) {
+		if p := q.latestPlan(); p != nil {
+			plan = p.plan
+		}
+		if waiting, ok := startCapacityWaiting(j, plan); ok && waiting != j.StartCapacityWaiting {
+			q.updateStartCapacity(j, now, plan, waiting)
+		}
+		if !q.startupPending(j) || !expired(j.Spec.StartBy, now) {
 			return
 		}
 	}

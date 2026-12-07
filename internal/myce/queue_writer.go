@@ -25,6 +25,7 @@ type writeRequest struct {
 	committed  func()
 	cancelWait bool         // An upload request: cancellation before its turn skips it.
 	available  bool         // Checkpoint availability, probed by the caller.
+	planned    bool         // It ran the maintenance pass, so it applies the plan of its commit.
 	state      atomic.Int32 // writeWaiting, writeTaken or writeAbandoned
 	err        error
 	done       chan struct{}
@@ -45,13 +46,27 @@ func (q *Queue) updateRequest(ctx context.Context, fn func() error) error {
 	return q.updateTransaction(ctx, fn, false, nil)
 }
 
+// A request whose member ran the maintenance pass then applies the plan
+// computed from its own commit, as the request's own effect (applyPlan).
 func (q *Queue) updateTransaction(ctx context.Context, fn func() error, cancelWait bool, committed func()) error {
+	planned, err := q.write(ctx, fn, cancelWait, committed)
+	if err == nil && planned {
+		// The request's own change is committed; a later planning request
+		// applies what this turn could not.
+		_ = q.applyPlan(ctx, nil)
+	}
+	return err
+}
+
+// write commits fn in the next group and reports whether its member ran the
+// maintenance pass.
+func (q *Queue) write(ctx context.Context, fn func() error, cancelWait bool, committed func()) (bool, error) {
 	if q.stopping.Load() {
-		return queueStopping()
+		return false, queueStopping()
 	}
 	if cancelWait {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	// Probe on the caller's goroutine, never inside the writer: a probe may be
@@ -80,14 +95,14 @@ func (q *Queue) updateTransaction(ctx context.Context, fn func() error, cancelWa
 		case <-ctx.Done():
 			if r.state.CompareAndSwap(writeWaiting, writeAbandoned) {
 				q.mu.waiting.Add(-1)
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			<-r.done
 		}
 	} else {
 		<-r.done
 	}
-	return r.err
+	return r.planned && r.err == nil, r.err
 }
 
 // The goroutine exits when nothing waits, so an idle or closed queue leaks none.
@@ -259,7 +274,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	enter := func(r *writeRequest) func() {
 		q.nasAvailable = r.available
 		q.maintenance = &queueMaintenance{}
-		q.placementRev++
 		done := q.memoizeExtensionQualifications(nil)
 		q.accountUsage(q.clock.Now())
 		return done
@@ -303,6 +317,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		if err == nil {
 			q.settleMaintenance()
 			q.applyDue(nil)
+			r.planned = q.maintenance.passed
 		}
 		done()
 		if err != nil {
@@ -316,6 +331,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		// Later members see this one as committed: a revision fence taken
 		// before the group no longer matches the rows this member changed.
 		q.fileReferenceRevision++
+		q.placementRev++
 		applied = append(applied, r)
 	}
 	if g == nil {

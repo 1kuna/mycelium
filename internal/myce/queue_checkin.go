@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -124,9 +123,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 	}
 	var releaseStops []AttemptDirective
-	var controlReply []byte
-	var controlReplyErr error
-	err = q.updateTransaction(ctx, func() error {
+	offer := &offerTurn{machine: c.Machine.ID, session: c.Machine.Session}
+	planned, err := q.write(ctx, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -446,7 +444,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 		}
 		if m.Devices != nil {
-			q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply)
+			offer.offers = q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply)
 			q.settleMaintenance()
 			return nil
 		}
@@ -489,26 +487,20 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				return nil
 			}
 		}
-		if !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil {
-			q.checkinPlannerOffers(&m, &reply)
-		}
+		offer.offers = !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil
 		if m.Leaving {
 			q.touchMachine(m.ID)
 			m.Gone = true
 		}
 		q.settleMaintenance()
 		return nil
-	}, false, func() {
-		if q.sharedWriter != nil || len(reply.EnvironmentPlan) != 0 ||
-			slices.ContainsFunc(reply.Attempts, func(d AttemptDirective) bool { return d.Job != nil }) {
-			return
+	}, false, nil)
+	if err == nil && planned {
+		if err := q.applyPlan(ctx, offer); err != nil {
+			return Reply{}, err
 		}
-		// A standalone reply with only control needs no file-store access.
-		// Detach any pointers into queue state before releasing this turn.
-		reply.Attempts = append(reply.Attempts, releaseStops...)
-		releaseStops = nil
-		controlReply, controlReplyErr = json.Marshal(reply)
-	})
+		mergeOfferTurn(&reply, offer.reply)
+	}
 	for i := range reply.Attempts {
 		if j := reply.Attempts[i].Job; j != nil {
 			relative, e := filepath.Rel(q.root, j.Checkpoint)
@@ -519,18 +511,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 	}
 	if err == nil {
-		switch {
-		case controlReplyErr != nil:
-			err = controlReplyErr
-		case controlReply != nil:
-			var owned Reply
-			if err = json.Unmarshal(controlReply, &owned); err == nil {
-				reply = owned
-			}
-		default:
-			reply.Attempts = append(reply.Attempts, releaseStops...)
-			err = q.hydrateReply(&reply, ctx)
-		}
+		// Hydration detaches the reply from queue state under the read lock.
+		reply.Attempts = append(reply.Attempts, releaseStops...)
+		err = q.hydrateReply(&reply, ctx)
 	}
 	return reply, err
 }
