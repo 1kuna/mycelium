@@ -147,6 +147,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			} else {
 				m.FleetProofIssue = ""
 				m.Fleet.ObservedAt = q.clock.Now().Add(-time.Duration(age * float64(time.Second)))
+				m.Fleet.heldAttempts = c.Machine.Fleet.heldAttempts
 				var prev *FleetRuntimeProof
 				if old := q.s.Machines[m.ID]; old != nil {
 					prev = old.Fleet

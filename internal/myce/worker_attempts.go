@@ -1356,7 +1356,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			m.Fleet = w.fleet.observe(ctx, m, !leaving)
 			if m.Fleet != nil && w.fleet.adoptionProtocol == custodianProtocol && (!startupHeld || environments.cores() == 0) {
 				m.Fleet.Adoption = workerAdoptionProof(actors, now, w.Interval)
-				m.Fleet.HeldAttempts = held
+				m.Fleet.heldAttempts = held
 			}
 			if startupHeld {
 				m.AdmissionReason = startupCustodyHold

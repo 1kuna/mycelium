@@ -430,7 +430,13 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
-		// Optional status evidence is outside the strict rolling-upgrade body.
+		// Optional check-in evidence is outside the strict rolling-upgrade body.
+		if value := r.Header.Get(heldAttemptsHeader); value != "" && c.Machine.Fleet != nil && c.holdsStartupCustody() {
+			var held []Execution
+			if json.Unmarshal([]byte(value), &held) == nil {
+				c.Machine.Fleet.heldAttempts = held
+			}
+		}
 		if value := r.Header.Get(workerPowerEpochHeader); value != "" {
 			epoch, err := parseWorkerPowerEpoch(value)
 			if err != nil {
@@ -1035,7 +1041,10 @@ func (c Client) callOnce(ctx context.Context, method, path string, in, out any) 
 	return c.queueRequestClient().callOnceShared(ctx, method, path, in, out, "")
 }
 
-const workerAwakeHeader = "X-Myce-Worker-Awake"
+const (
+	workerAwakeHeader  = "X-Myce-Worker-Awake"
+	heldAttemptsHeader = "X-Myce-Held-Attempts"
+)
 
 func (c Client) callOnceShared(ctx context.Context, method, path string, in, out any, handover string) error {
 	checkin, workerCheckin := in.(Checkin)
@@ -1139,6 +1148,10 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		}
 	}
 	if workerCheckin {
+		if fleet := checkin.Machine.Fleet; fleet != nil && len(fleet.heldAttempts) != 0 {
+			data, _ := json.Marshal(fleet.heldAttempts)
+			req.Header.Set(heldAttemptsHeader, string(data))
+		}
 		if epoch := checkin.powerEpoch; epoch.Incarnation != 0 {
 			req.Header.Set(workerPowerEpochHeader, fmt.Sprintf("%d.%d", epoch.Incarnation, epoch.Transition))
 		}

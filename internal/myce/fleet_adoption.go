@@ -87,7 +87,7 @@ func (q *Queue) fleetAdoptionReason(h *fleetUpgradeHost) string {
 		}
 		// Saved custody can survive replacement. Only Adoption can clear a handover.
 		if !slices.ContainsFunc(proof.Attempts, owner.key.matches) &&
-			!(startupHeld && slices.ContainsFunc(m.Fleet.HeldAttempts, owner.key.matches)) {
+			!(startupHeld && slices.ContainsFunc(m.Fleet.heldAttempts, owner.key.matches)) {
 			return "a retained attempt is absent from the live takeover proof"
 		}
 	}

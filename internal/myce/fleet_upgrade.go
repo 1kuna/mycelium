@@ -363,7 +363,6 @@ func cloneFleetProof(p *FleetRuntimeProof) *FleetRuntimeProof {
 		return nil
 	}
 	out := *p
-	out.HeldAttempts = slices.Clone(p.HeldAttempts)
 	if p.Adoption != nil {
 		v := *p.Adoption
 		v.Attempts = slices.Clone(v.Attempts)

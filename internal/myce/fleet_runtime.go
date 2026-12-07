@@ -25,7 +25,7 @@ import (
 // never prevents an ordinary worker joining or finishing its work.
 type FleetRuntimeProof struct {
 	Adoption              *WorkerAdoptionProof `json:"adoption,omitempty"`
-	HeldAttempts          []Execution          `json:"held_attempts,omitempty"`
+	heldAttempts          []Execution          // Check-in header only. Held keys are never adoption proof.
 	InstalledSlot         *ReleaseSlotIdentity `json:"installed_slot,omitempty"`
 	SlotMismatch          bool                 `json:"slot_mismatch,omitempty"`
 	SlotError             string               `json:"slot_error,omitempty"`
