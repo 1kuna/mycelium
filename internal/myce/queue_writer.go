@@ -254,13 +254,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	var g *writeUndo
 	var applied []*writeRequest
 	timed := false
-	begin := func() (*writeUndo, error) {
-		u, err := q.beginWriteMember()
-		if err == nil && audit == nil && auditQueueRecords != nil {
-			audit = auditQueueRecords(q)
-		}
-		return u, err
-	}
 	// Each member is its own transaction at its own clock reading: its own
 	// cancellation, checkpoint probe, usage accounting, maintenance pass and
 	// frozen qualification predicates. Nothing one member computed is a fence
@@ -288,27 +281,24 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 				continue
 			}
 		}
-		// Time-driven changes come due at the group's clock reading, as their
-		// own member, before any request reads the rows they change.
-		if now := q.clock.Now(); !timed && q.timersDue(now) {
-			if u, err := begin(); err == nil {
-				q.nasAvailable = r.available
-				q.maintenance = &queueMaintenance{}
-				q.placementRev++
-				q.applyTimers(now)
-				q.settleMaintenance()
-				g = q.mergeWriteMember(g, u)
-				q.fileReferenceRevision++
-			}
-		}
-		timed = true
-		u, err := begin()
+		u, err := q.beginWriteMember()
 		if err != nil {
 			r.err = err
 			continue
 		}
+		if audit == nil && auditQueueRecords != nil {
+			audit = auditQueueRecords(q)
+		}
 		usageRows := len(q.usageWrites)
 		done := enter(r)
+		// Time-driven changes come due at the group's clock reading, in the
+		// first member that commits, before its request reads the rows they
+		// change. A member that fails takes them with it; the next reapplies.
+		carriesTimers := !timed
+		if carriesTimers {
+			q.applyTimers(q.clock.Now())
+			q.settleMaintenance()
+		}
 		err = r.fn()
 		// A request that loses the shutdown race retries from durable worker
 		// state. Do not publish its speculative decisions after the fence.
@@ -326,6 +316,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 			q.rollbackWrite(u)
 			continue
 		}
+		timed = timed || carriesTimers
 		g = q.mergeWriteMember(g, u)
 		// Later members see this one as committed: a revision fence taken
 		// before the group no longer matches the rows this member changed.

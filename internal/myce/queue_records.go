@@ -227,6 +227,7 @@ func (q *Queue) rebuildRecords() {
 	for id := range q.s.Machines {
 		q.markMachineTimer(id)
 	}
+	q.reservationsChanged = true
 	q.records.catalogCounts = q.catalogCounts()
 	q.records.machineCount = len(q.s.Machines)
 	for id, r := range q.s.Submissions {

@@ -191,10 +191,14 @@ func nonZero(t time.Time) *time.Time {
 	return &t
 }
 
-// applyTimers runs at the start of a write group. Check-ins waiting in the
-// group are reconnects, not survivors: each first decides whether the fleet
-// it returns to was quiet, and its own pass then applies what stays due.
+// applyTimers runs in a write group's first member, before its request.
+// Check-ins waiting in the group are reconnects, not survivors: each first
+// decides whether the fleet it returns to was quiet, and its own pass then
+// applies what stays due.
 func (q *Queue) applyTimers(now time.Time) {
+	if q.stopping.Load() || !q.timersDue(now) {
+		return
+	}
 	q.networkQuiet = q.fleetQuiet(now, false)
 	q.applyDue(now)
 }
