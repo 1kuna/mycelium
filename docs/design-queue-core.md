@@ -110,7 +110,7 @@ attempt moved planning to the background and still measured 108–146 ms of
 maintenance per turn, with the same number of transactions as its parent.
 Per-request planning from committed state paid to decode committed records
 first (315 ms on the first check-in), because committed state is kept as
-encoded bytes (`readGeneration.inputs` in `read_snapshot.go`).
+encoded bytes (`read_snapshot.go`).
 
 ## The three options
 

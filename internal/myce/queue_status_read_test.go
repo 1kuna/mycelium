@@ -18,13 +18,18 @@ func retainedStatusQueue(t testing.TB) *Queue {
 	// Approximately 37 MB JSON, matching retained jobs, keyed answers and registry
 	// at the incident. Public status has no reason to copy frozen extension files.
 	e := Extension{Name: "retained", Files: map[string][]byte{"fixture": make([]byte, 45<<10)}}
-	q.s.Submissions = map[string]*submissionRecord{}
-	q.s.Extensions = map[string]Extension{"retained": e}
-	for i := 0; i < 300; i++ {
-		id := fmt.Sprintf("retained-%03d", i)
-		j := &Job{ID: id, State: "succeeded", Queued: clock.Now(), Spec: Spec{Name: "retained", Project: "fixture", Needs: ResourceNeeds{Platform: Platform{Any: true}}}, Extensions: []Extension{e}}
-		q.s.Jobs[id] = j
-		q.s.Submissions[id] = &submissionRecord{Kind: submissionBinding, JobID: id, Job: j}
+	if err := q.update(func() error {
+		q.s.Extensions = map[string]Extension{"retained": e}
+		q.touchCatalog("extensions/retained")
+		for i := 0; i < 300; i++ {
+			id := fmt.Sprintf("retained-%03d", i)
+			j := &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: Spec{Name: "retained", Project: "fixture", Needs: ResourceNeeds{Platform: Platform{Any: true}}}, Extensions: []Extension{e}}
+			q.putJob(id, j)
+			q.putSubmission(id, &submissionRecord{Kind: submissionBinding, JobID: id, Job: j})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	return q
 }
@@ -64,10 +69,15 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&received); err != nil || !response.Uncompressed || len(received.Jobs) != defaultStatusJobs {
 		t.Fatalf("compressed read-only status: gzip=%v jobs=%d error=%v", response.Uncompressed, len(received.Jobs), err)
 	}
+	// The default document never reads retained history.
 	result := testing.Benchmark(func(b *testing.B) {
 		for b.Loop() {
-			if _, err := q.publicStatusSnapshot(nil); err != nil {
-				b.Fatal(err)
+			r := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+			r.Header.Set("Authorization", "Bearer test")
+			w := httptest.NewRecorder()
+			server.Config.Handler.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				b.Fatal(w.Code)
 			}
 		}
 	})

@@ -161,13 +161,14 @@ func settledRows(ctx context.Context, db *sql.DB, ids []string) (map[string]*Job
 		if _, ok := out[id]; ok {
 			continue
 		}
-		_, j, err := readCommittedJob(db, id)
+		records, err := readQueueRecordsVisit(db, nil, "jobs/"+id)
 		if err != nil {
 			return nil, err
 		}
-		if j != nil {
-			j.LedgerEntries = nil // The ledger route pages them.
-			out[id] = j
+		if data := records["jobs/"+id]; data != nil {
+			if out[id], err = decodeStatusRow(data); err != nil {
+				return nil, err
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err

@@ -808,10 +808,10 @@ observation_copy.go	observationHasReferences
 observation_copy.go	observationPlan
 observation_limit.go	acquire
 observation_limit.go	admit
-observation_limit.go	deferredObservationProjection
 observation_limit.go	newObservationLimit
 observation_limit.go	observationRouteClass
 observation_limit.go	observationScope
+observation_limit.go	publishedObservation
 observation_prefix.go	indexIntent
 observation_prefix.go	observationJob
 observation_prefix.go	setIntent
@@ -1049,7 +1049,6 @@ queue_http_request.go	requestReadLock
 queue_mutex.go	Lock
 queue_mutex.go	RLock
 queue_mutex.go	RUnlock
-queue_mutex.go	TryLock
 queue_mutex.go	Unlock
 queue_mutex.go	acquired
 queue_mutex.go	commitOutsideLock
@@ -1157,17 +1156,16 @@ queue_writer.go	withoutQueueMutex
 queue_writer.go	write
 read_snapshot.go	Now
 read_snapshot.go	UnmarshalJSON
-read_snapshot.go	controlState
+read_snapshot.go	addCheckAnswers
 read_snapshot.go	decode
 read_snapshot.go	decodeReadJob
 read_snapshot.go	decodeReadSubmission
+read_snapshot.go	decodeStatusRow
+read_snapshot.go	decodeView
 read_snapshot.go	detachedQueue
 read_snapshot.go	freezeReadCapture
-read_snapshot.go	inputs
 read_snapshot.go	job
-read_snapshot.go	jobInputs
-read_snapshot.go	liveInputs
-read_snapshot.go	nativeCheckInputs
+read_snapshot.go	live
 read_snapshot.go	pinRead
 read_snapshot.go	preparePublishedStateRoot
 read_snapshot.go	publishReadRecordChanges
@@ -1187,9 +1185,8 @@ read_snapshot.go	readRotateRight
 read_snapshot.go	readWalk
 read_snapshot.go	readWalkPrefix
 read_snapshot.go	republishReads
-read_snapshot.go	resolveReadSubmissionJobs
 read_snapshot.go	statusContactInputs
-read_snapshot.go	unpublishedRecords
+read_snapshot.go	withResident
 rejected_requests.go	record
 rejected_requests.go	recordRejectedRequest
 request_budget.go	budgetFields
@@ -1323,7 +1320,6 @@ status_plan.go	hold
 status_plan.go	pauseHold
 status_plan.go	pinStatusContact
 status_plan.go	placementPlan
-status_plan.go	planGeneration
 status_plan.go	planHold
 status_plan.go	planKey
 status_plan.go	publishPlan
@@ -1337,6 +1333,7 @@ status_snapshot.go	Now
 status_snapshot.go	custody
 status_snapshot.go	findObservationJob
 status_snapshot.go	jobSnapshotRead
+status_snapshot.go	machineLedger
 status_snapshot.go	openUsageReader
 status_snapshot.go	order
 status_snapshot.go	parseStatusOptions
@@ -1374,9 +1371,7 @@ submission.go	submissionDigest
 submission.go	submissionFailure
 submission.go	submissionFingerprint
 submission.go	validateSubmissionKey
-submission_advice.go	captureResolveSnapshot
 submission_advice.go	captureResolveView
-submission_advice.go	planner
 submission_advice.go	submitWithPolicy
 submit_verification.go	verifySubmissionInputs
 submit_verification.go	verifySubmissionManifest
@@ -1405,7 +1400,6 @@ usage.go	maxTime
 usage.go	minTime
 usage.go	persistUsage
 usage.go	targetUsage
-variant_checks.go	jobHasVariants
 variant_checks.go	memoryMemberFloor
 variant_checks.go	parityHostListHolds
 variant_checks.go	plannedJob

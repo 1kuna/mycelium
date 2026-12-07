@@ -112,52 +112,6 @@ func terminalAutomaticCheckReport(r ExtensionReport) bool {
 	return strings.HasPrefix(r.CheckID, "auto-") && !r.Qualified && (r.CheckState == "failed" || r.CheckState == "cancelled")
 }
 
-// Receipt projections omit cold terminal jobs. Retain only the accepted
-// facts needed by current native reports, never their frozen payload or logs.
-func (q *Queue) qualificationReportInputs() map[string]*submissionRecord {
-	inputs := map[string]*submissionRecord{}
-	for _, owner := range q.s.Machines {
-		for _, m := range q.machineTargets(owner) {
-			for _, r := range m.ExtensionReports {
-				if !terminalAutomaticCheckReport(r) {
-					continue
-				}
-				key := submissionDigest("extension-check", r.CheckID)
-				j := q.qualificationCheckJob(r.CheckID)
-				if j == nil {
-					continue
-				}
-				proof := &Job{ID: j.ID, Machine: j.Machine, State: j.State, Attempt: j.Attempt,
-					StartedAt: j.StartedAt, ReleaseConfirmed: j.ReleaseConfirmed,
-					NativeCheckFailures: j.NativeCheckFailures}
-				proof.Spec.ExtensionCheck = &ExtensionCheckRequest{Automatic: automaticExtensionCheck(j)}
-				if j.State == "cancelled" {
-					proof.Reason = j.Reason
-				}
-				if j.ExecutionCause != nil && j.ExecutionCause.Class == "command_exit" {
-					proof.ExecutionCause = &RuntimeCause{Class: "command_exit"}
-				}
-				if q.automaticCheckRetryable(m.ID, r) {
-					proof.ExecutionEvidence = safeExecutionEvidence(j.ExecutionEvidence, j.Attempt)
-					if c := j.ExecutionCause; c != nil {
-						proof.ExecutionCause = &RuntimeCause{Operation: c.Operation, Class: c.Class, Predicate: c.Predicate, PrelaunchRefused: c.PrelaunchRefused}
-					}
-					if h := qualificationStartupInterruption(j); h != nil {
-						proof.Session = j.Session
-						if c := maintenanceStoppedCopy(j); c != nil {
-							proof.Copies = []Copy{{Attempt: c.Attempt, Machine: c.Machine, Session: c.Session, StartedAt: c.StartedAt, StopCause: c.StopCause}}
-						}
-						proof.AttemptHistory = []AttemptOutcome{{Attempt: h.Attempt, Machine: h.Machine, Session: h.Session,
-							State: h.State, Interrupted: true, OperatorStop: h.OperatorStop, PriorityStop: h.PriorityStop}}
-					}
-				}
-				inputs[key] = &submissionRecord{JobID: j.ID, Job: proof}
-			}
-		}
-	}
-	return inputs
-}
-
 func (q *Queue) qualificationCheckJob(key string) *Job {
 	record := q.s.Submissions[submissionDigest("extension-check", key)]
 	if record == nil {

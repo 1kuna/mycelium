@@ -45,7 +45,7 @@ func (q *Queue) slotReport(ctx context.Context, since, through time.Time) (*Util
 	// time before the first retained observation. Retired slots can still be
 	// reported from overlapping history.
 	if index := q.readIndex(ctx); index != nil {
-		state, err := index.capture.generation.controlState()
+		state, err := index.capture.generation.live(ctx)
 		if err != nil {
 			return nil, err
 		}

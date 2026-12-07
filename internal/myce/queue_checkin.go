@@ -519,7 +519,7 @@ func (q *Queue) mayReadLegacyCheckpoint(reports []AttemptReport) bool {
 		return true
 	}
 	for _, report := range reports {
-		j, err := index.capture.generation.job(context.Background(), report.ID)
+		j, err := index.capture.generation.job(report.ID)
 		if err != nil || j == nil || j.Spec.Resumable && !j.FileTransport {
 			return true
 		}
