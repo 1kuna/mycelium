@@ -35,11 +35,12 @@ machine at once. Thermal recovery needs normal readings spanning the host's
 measured cooling time. A sampling gap or clock change needs fresh evidence
 before lending again. No fixed idle or cooling duration is configured.
 
-Shared interactive hosts sample memory pressure (macOS pressure level, Linux
-PSI) and a scheduling-latency probe against the session's own healthy
-baseline. A reading outside it yields; recovery needs readings back at the
-baseline. Missing readings withhold new work without stopping running work
-([shared hosts](operations.md#shared-interactive-hosts)).
+Shared interactive hosts sample memory pressure and normal-priority timer wake
+lateness. macOS yields at 20 ms of wake lateness, beyond a 60 Hz interaction
+frame, and recovers at 5 ms or less with normal memory pressure. Linux compares
+CPU and memory PSI and wake lateness to the session's learned healthy baseline.
+Fresh recovery clears an owner-latency hold. Missing readings withhold new work
+without stopping running work ([shared hosts](operations.md#shared-interactive-hosts)).
 
 ## Optional xe CCS preemption timeout
 

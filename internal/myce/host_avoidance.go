@@ -18,6 +18,12 @@ type HostAvoidance struct {
 	Repeated bool          `json:"repeated,omitempty"`
 }
 
+func (a HostAvoidance) activeAt(now time.Time) bool {
+	// Fresh host pressure owns re-admission after a latency yield. Old job
+	// records can still carry the redundant, exponentially grown timer.
+	return a.Cause != sharedOwnerLatencyReason && a.Until.After(now)
+}
+
 func (q *Queue) avoidHost(j *Job, m *Machine, cause string, measured time.Duration) {
 	q.touchJob(j.ID)
 	if j.HostAvoidance == nil {
@@ -52,13 +58,14 @@ func (q *Queue) hostCooldown(j *Job, m *Machine) *Hold {
 	if m == nil {
 		return nil
 	}
+	now := q.clock.Now()
 	var active HostAvoidance
 	for _, a := range j.HostAvoidance[hostID(m)] {
-		if a.Until.After(active.Until) {
+		if a.activeAt(now) && a.Until.After(active.Until) {
 			active = a
 		}
 	}
-	if !q.clock.Now().Before(active.Until) {
+	if active.Until.IsZero() {
 		return nil
 	}
 	h := newHold(hostAvoidanceHold, fmt.Sprintf("%s: %s", hostID(m), active.Cause))
@@ -90,6 +97,9 @@ func (q *Queue) recordSharedHostStop(j *Job, r Result) {
 }
 
 func (q *Queue) recordSharedHostAvoidance(j *Job, m *Machine, started time.Time, cause string) {
+	if cause == sharedOwnerLatencyReason {
+		return
+	}
 	span := q.clock.Now().Sub(started)
 	if p := m.SharedHostPressure; p != nil {
 		span = max(span, p.Probe.freshness())
