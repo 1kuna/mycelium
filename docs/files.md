@@ -66,7 +66,10 @@ advanced:
 
 A failed attempt publishes these as `kept/NAME` in its diagnostics; fetch them
 with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
-`format` is optional: `pytest-junit` or `vitest-junit`.
+`format` is optional: `pytest-junit` or `vitest-junit`. A formatted report's
+failed tests are also listed in the attempt's `summary.json`. This replaces
+the removed `diagnostics.reports` field, which now gets the generic
+unknown-field error.
 
 ## Outputs come back through the queue
 

@@ -1329,10 +1329,12 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		// commit: usage samples and health diagnostics.
 		// The previous release kept conditions for alerts that no longer
 		// open: job target, recipe, stall, update failure, queue overload,
-		// client flood and reservation readiness. Their records close with
-		// them. Remove after one release (MY-42).
+		// client flood, reservation readiness, staging refusal, infrastructure
+		// streak and mount degradation. Their records close with them. Remove
+		// after one release (MY-42).
 		for key := range q.s.Health.Conditions {
-			if slices.ContainsFunc([]string{"target/", "recipe/", "stalled/", "update/", "queue-overload", "client-flood/", "reservation-never-ready/"}, func(p string) bool { return strings.HasPrefix(key, p) }) {
+			if slices.ContainsFunc([]string{"target/", "recipe/", "stalled/", "update/", "queue-overload", "client-flood/", "reservation-never-ready/",
+				"cache/", "attempt-endings/", "attempt-staging/", "infrastructure-streak/", "hygiene-mount/"}, func(p string) bool { return strings.HasPrefix(key, p) }) {
 				delete(q.s.Health.Conditions, key)
 			}
 		}

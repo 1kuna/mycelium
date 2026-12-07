@@ -25,7 +25,7 @@ func coverageStore(t *testing.T, q *Queue, dir string) {
 		t.Fatal(err)
 	}
 	coverageSource = ref
-	if err := os.WriteFile(q.files.blob(ref), []byte("source"), 0600); err != nil {
+	if err := os.WriteFile(q.files.BlobPath(ref.SHA256), []byte("source"), 0600); err != nil {
 		t.Fatal(err)
 	}
 }

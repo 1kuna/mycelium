@@ -86,8 +86,8 @@ func validateWorkerData(s Spec) error {
 	if s.ExtensionCheck != nil {
 		return errors.New("ephemeral worker data does not cover extension-check publication")
 	}
-	if s.Diagnostics != nil || len(s.KeepOnFailure) != 0 {
-		return errors.New("ephemeral worker data does not cover diagnostics or keep_on_failure")
+	if len(s.KeepOnFailure) != 0 {
+		return errors.New("ephemeral worker data does not cover keep_on_failure")
 	}
 	if !s.extensionJob() && len(s.Args) != 0 {
 		return errors.New("ephemeral plain commands put arguments in run.command")

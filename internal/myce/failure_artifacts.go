@@ -22,14 +22,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type DiagnosticSpec struct {
-	Reports []DiagnosticReport `json:"reports,omitempty" yaml:"reports,omitempty"`
-}
-type DiagnosticReport struct {
-	Path   string `json:"path" yaml:"path"`
-	Format string `json:"format" yaml:"format"`
-}
-
 // KeepFile is one keep_on_failure entry: a file, folder ("dir/") or glob, given
 // as a plain string or as {path, format}; replies use the object form. An
 // optional pytest-junit or vitest-junit format also parses failed test
@@ -56,7 +48,7 @@ func (k *KeepFile) UnmarshalYAML(node *yaml.Node) error {
 	return node.Decode((*plain)(k))
 }
 
-func (s Spec) capturesFailure() bool { return s.Diagnostics != nil || len(s.KeepOnFailure) > 0 }
+func (s Spec) capturesFailure() bool { return len(s.KeepOnFailure) > 0 }
 
 func junitFormat(format string) bool { return format == "pytest-junit" || format == "vitest-junit" }
 
@@ -82,19 +74,12 @@ type FailureSummary struct {
 	ReportErrors   []string      `json:"report_errors,omitempty"`
 }
 
-func validateDiagnosticSpec(s Spec) error {
+func validateKeepOnFailure(s Spec) error {
 	if !s.capturesFailure() {
 		return nil
 	}
 	if len(s.Files) == 0 || s.Execution != nil || s.extensionJob() {
-		return errors.New("diagnostics and keep_on_failure require a plain command with stored input files")
-	}
-	if s.Diagnostics != nil {
-		for _, r := range s.Diagnostics.Reports {
-			if !safeRelative(r.Path) || !junitFormat(r.Format) {
-				return errors.New("diagnostic reports require a relative path and pytest-junit or vitest-junit format")
-			}
-		}
+		return errors.New("keep_on_failure requires a plain command with stored input files")
 	}
 	seen := map[string]bool{}
 	for _, k := range s.KeepOnFailure {
@@ -259,29 +244,6 @@ func (w Worker) finishFailureDiagnostics(j Job, result Result, parent, logPath s
 	}
 	files["log-tail.txt"] = tail
 	remaining -= int64(len(tail))
-	var reports []DiagnosticReport
-	if j.Spec.Diagnostics != nil {
-		reports = j.Spec.Diagnostics.Reports
-	}
-	for i, report := range reports {
-		path, e := confinedPath(j.Spec.Run.Workdir, report.Path)
-		var data []byte
-		if e == nil {
-			data, e = readDiagnostic(path, remaining, false)
-		}
-		if e != nil {
-			summary.ReportErrors = append(summary.ReportErrors, fmt.Sprintf("report %d unavailable or oversized", i))
-			continue
-		}
-		files[fmt.Sprintf("reports/%d.xml", i)] = data
-		remaining -= int64(len(data))
-		tests, e := junitFailures(data, report.Format)
-		if e != nil {
-			summary.ReportErrors = append(summary.ReportErrors, fmt.Sprintf("report %d invalid or lacks exact identifiers", i))
-			continue
-		}
-		summary.FailedTests = append(summary.FailedTests, tests...)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ctx = withFileStoreAttempt(ctx, j)
@@ -407,6 +369,8 @@ func validateDiagnosticManifest(keep []KeepFile, d *AttemptDiagnostics) error {
 				}
 				continue
 			}
+			// r6.77 workers may still upload reports/N.xml for the removed
+			// diagnostics.reports field (MY-42); drop this with that release.
 			index, ok := strings.CutPrefix(name, "reports/")
 			index, suffix := strings.CutSuffix(index, ".xml")
 			n, err := strconv.Atoi(index)

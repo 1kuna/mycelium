@@ -135,7 +135,7 @@ func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
 		if _, err := w.checkin(ctx, Checkin{Machine: w.Machine, Attempts: []AttemptReport{report}}); err != nil {
 			t.Fatal(err)
 		}
-		status, err := w.Client.GetJobForStatus(ctx, j.ID)
+		status, err := w.Client.GetJob(ctx, j.ID)
 		if err != nil {
 			t.Fatal(err)
 		}

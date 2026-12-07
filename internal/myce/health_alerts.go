@@ -33,7 +33,6 @@ type HealthAlert struct {
 	Device      string           `json:"device,omitempty"`
 	Reservation string           `json:"reservation,omitempty"`
 	JobID       string           `json:"job_id,omitempty"`
-	Attempt     int              `json:"attempt,omitempty"`
 	At          time.Time        `json:"at"` // current episode's opening
 	Delivered   bool             `json:"delivered"`
 	Mount       *HostMountHealth `json:"mount,omitempty"`
@@ -68,9 +67,7 @@ type healthDelivery struct {
 }
 
 // healthNotifyKinds are the host-level problems the notifier receives (MY-49):
-// a host, its worker, its storage or its devices needs someone. Advisory
-// mount slowness (host_mount_unavailable escalates a real stall), staging
-// refusals and infrastructure-loss streaks stay in status only.
+// a host, its worker, its storage or its devices needs someone.
 var healthNotifyKinds = []string{
 	"host_degraded", "host_unhealthy_or_stale", "worker_stale_flapping", "worker_reports_missing",
 	"host_mount_unavailable", "host_mount_action_required", "host_disk_exhaustion_forecast",
@@ -114,7 +111,6 @@ func (q *Queue) pendingHealthDeliveries() []healthDelivery {
 }
 
 type healthCondition struct {
-	Endings     []healthEnding `json:"endings,omitempty"`
 	Since       time.Time      `json:"since"`
 	LastAlert   time.Time      `json:"last_alert,omitempty"`
 	Active      bool           `json:"active"`
@@ -333,8 +329,6 @@ func (q *Queue) detectHealth() {
 		host := hostID(m)
 		maintenance := q.s.HostMaintenance[host].Mode
 		intentional := m.Leaving || maintenance == "disabled" || maintenance == "drained" || maintenance == "draining"
-		// Record transient refusals with the check-in that carried them.
-		q.observeCurrentHealth("cache/"+m.ID, !intentional && m.FileTransfer.State == fileTransferRefused, HealthAlert{Kind: "staging_cache_refused", Host: host, Reason: "worker_transfer_refused"})
 		stale := !q.workerFresh(m, now)
 		if q.restartProtectsWorker(m, now) {
 			stale = false
@@ -357,7 +351,6 @@ func (q *Queue) detectHealth() {
 		}
 	}
 	q.detectIncidentHealth()
-	q.detectAttemptEndingHealth()
 }
 
 // ConfigureHealthNotifier validates the operator's local executable. It reuses

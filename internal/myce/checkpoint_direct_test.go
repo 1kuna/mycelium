@@ -77,7 +77,7 @@ func TestReleasedAttemptCanCommitDeferredNASMigration(t *testing.T) {
 	if _, err := w.checkin(ctx, Checkin{Machine: w.Machine, Attempts: []AttemptReport{report}}); err != nil {
 		t.Fatal(err)
 	}
-	status, err := w.Client.GetJobForStatus(ctx, run.ID)
+	status, err := w.Client.GetJob(ctx, run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +355,7 @@ while True:
 		if err := verifyFile(ctx, filepath.Join(nas, directCheckpointPath(mirror.Prefix, mirror.Delivery.Execution), name), ref); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := os.Stat(q.files.blob(ref)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(q.files.BlobPath(ref.SHA256)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("direct generation used queue store for %s: %v", name, err)
 		}
 	}

@@ -81,7 +81,7 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	if err := json.Unmarshal([]byte(largeJSON), &s); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Jobs) != 8 || len(s.Machines) != 16 || s.Summary.RetainedJobs != 8008 || len(s.WorkCurves) != 0 || len(s.StorageObservations) != 0 || len(s.HealthAlerts) != 0 || s.FileStore != nil {
+	if len(s.Jobs) != 8 || len(s.Machines) != 16 || s.Summary.RetainedJobs != 8008 || len(s.WorkCurves) != 0 || len(s.HealthAlerts) != 0 || s.FileStore != nil {
 		t.Fatal("default retained diagnostics or hid current work")
 	}
 	if len(large.s.WorkObservations) != 8000 || len(large.s.Health.Events) != 8000 {

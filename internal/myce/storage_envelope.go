@@ -184,10 +184,10 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 		Inputs                   map[string]string
 		Shared                   map[string]SharedInput
 		Resumable, FileTransport bool
-		Diagnostics              *DiagnosticSpec
+		Diagnostics              any                      // Always nil since diagnostics.reports was removed, for the same reason.
 		Models                   map[string]ModelSnapshot `json:"models,omitempty"`
 		WorkerData               string                   `json:"worker_data,omitempty"`
-	}{s.Project, s.Args, nil, FileRef{}, memoryConfiguration(s.Needs, nil), s.Run.Env, s.Outputs, s.Inputs, s.SharedInputs, s.Resumable, j.FileTransport, s.Diagnostics, s.ModelSnapshots, s.WorkerData})
+	}{s.Project, s.Args, nil, FileRef{}, memoryConfiguration(s.Needs, nil), s.Run.Env, s.Outputs, s.Inputs, s.SharedInputs, s.Resumable, j.FileTransport, nil, s.ModelSnapshots, s.WorkerData})
 
 	shape := map[string]int64{}
 	for name, ref := range jobInputFiles(j) {

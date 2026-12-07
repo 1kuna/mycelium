@@ -104,7 +104,7 @@ func (o *statusOptions) shape() statusShape {
 
 // sectionTrims drop what a section read did not ask for.
 var sectionTrims = map[string]func(*Snapshot){
-	"storage":     func(s *Snapshot) { s.StorageObservations, s.FileStore = nil, nil },
+	"storage":     func(s *Snapshot) { s.FileStore = nil },
 	"work":        func(s *Snapshot) { s.WorkCurves = nil },
 	"health":      func(s *Snapshot) { s.HealthAlerts = nil },
 	"usage":       func(s *Snapshot) { s.Usage = UsageReport{} },
@@ -482,7 +482,7 @@ func (v *Queue) statusDocument(ctx context.Context, sel statusSelection, read pl
 	defer v.memoizeExtensionQualifications(nil)()
 	out := Snapshot{Now: v.clock.Now(), HealthAlerts: slices.Clone(v.s.Health.Events), FleetUpgrade: v.fleetUpgradeStatus(),
 		QueueRelease: CurrentRelease(), QueueCapabilities: servedCapabilities, Jobs: []*Job{}, Machines: []*Machine{}, JobsPage: sel.page,
-		HealthAlertDelivery: v.healthAlertDelivery(), ComponentExclusions: v.componentExclusions(), Reservations: v.reservations(), PriorityPolicy: v.priorityPolicyRecord()}
+		HealthAlertDelivery: v.healthAlertDelivery(), Reservations: v.reservations()}
 	out.RestartGrace = v.restartGraceStatus(out.Now)
 	var warnings []string
 	if v.networkQuiet {
@@ -516,13 +516,6 @@ func (v *Queue) statusDocument(ctx context.Context, sel statusSelection, read pl
 	out.HostStates = make(map[string]string, len(hosts))
 	for host := range hosts {
 		out.HostStates[host] = v.hostMaintenanceStatus(host).State
-		out.DeviceMaintenance = append(out.DeviceMaintenance, v.deviceMaintenanceStatus(host)...)
-	}
-	slices.SortFunc(out.DeviceMaintenance, func(a, b DeviceMaintenance) int {
-		return strings.Compare(a.Host+"/"+deviceMaintenanceKey(a.Platform, a.Identity), b.Host+"/"+deviceMaintenanceKey(b.Platform, b.Identity))
-	})
-	for _, key := range slices.Sorted(maps.Keys(v.s.StorageObservations)) {
-		out.StorageObservations = append(out.StorageObservations, v.s.StorageObservations[key])
 	}
 	for _, key := range slices.Sorted(maps.Keys(v.s.WorkObservations)) {
 		out.WorkCurves = append(out.WorkCurves, v.s.WorkObservations[key])

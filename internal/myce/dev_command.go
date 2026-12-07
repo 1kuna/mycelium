@@ -52,7 +52,7 @@ func DevCommandSession(ctx context.Context, args []string, in io.Reader, out, er
 			result = errors.Join(result, RemoveOwnedTree(root))
 		}
 	}()
-	commandCtx, cancel := ContextUntilParentExit(ctx, os.Getppid(), time.Second, os.Getppid)
+	commandCtx, cancel := ContextUntilParentExit(ctx)
 	defer cancel()
 	if err := d.WaitReady(commandCtx); err != nil {
 		if commandCtx.Err() != nil {
