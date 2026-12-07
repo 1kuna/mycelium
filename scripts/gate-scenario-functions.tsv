@@ -554,7 +554,6 @@ host_launch.go	reconcilePreparationPlans
 host_launch.go	untrackedPreparations
 host_launch.go	workerAwaitingLaunchCheckin
 host_maintenance.go	ChangeHostMaintenance
-host_maintenance.go	additionalMemoryRebaseHold
 host_maintenance.go	changeHostMaintenance
 host_maintenance.go	hostMaintenanceStatus
 host_maintenance.go	hostResumeExclusion
@@ -580,8 +579,6 @@ host_memory.go	updateHostMemorySamples
 host_memory_budget.go	HostMemoryBudgetStatus
 host_memory_budget.go	hostMemoryAllowance
 host_memory_budget.go	migrateDedicatedMemoryBudgets
-host_memory_rebase.go	cancelHostMemoryRebase
-host_memory_rebase.go	observeHostMemoryRebase
 host_obligations.go	collectHostObligations
 host_obligations.go	executionHost
 host_obligations.go	hostObligations
@@ -595,6 +592,7 @@ http.go	decode
 http.go	errorField
 http.go	handler
 http.go	publicErrorCode
+http.go	publicServerError
 http.go	respond
 http.go	respondOperation
 http.go	serveMux
@@ -701,9 +699,8 @@ measured_card.go	applyMeasuredCardRoom
 measured_card.go	hasMeasuredXPU
 measured_card.go	measuredCardOffer
 measured_card.go	measuredXPUCard
-measured_host_memory.go	hostMemoryQuiescence
+measured_host_memory.go	hostMemoryQuiescent
 measured_host_memory.go	idleMemoryBurst
-measured_host_memory.go	measuredHostMemoryBudget
 measured_ram.go	applyMeasuredRAMRoom
 measured_ram.go	attemptRAMCommitment
 measured_ram.go	dedicatedDarwinMemory
@@ -738,11 +735,9 @@ memory_evidence.go	memoryEvidenceExact
 memory_evidence.go	memoryPlatform
 memory_evidence.go	memoryValue
 memory_evidence.go	prepareWrite
-memory_evidence.go	projectMemoryEvidence
 memory_evidence.go	readGPUSharing
 memory_evidence.go	readMemoryEvidence
 memory_evidence.go	readMemoryEvidenceRow
-memory_evidence.go	seedXPUHighWater
 memory_evidence.go	write
 memory_expected.go	acceptedGB
 memory_expected.go	completedRAMFloor

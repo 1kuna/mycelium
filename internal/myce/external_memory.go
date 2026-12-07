@@ -33,16 +33,12 @@ type externalMemoryBucket struct {
 	ByteMax    map[uint8]float64     `json:"byte_max,omitempty"`
 	// Idle quantiles use lower endpoints: binning must never erase variation.
 	ByteMin map[uint8]float64 `json:"byte_min,omitempty"`
-	Values  map[uint64]uint64 `json:"values,omitempty"`
 	End     time.Time         `json:"end,omitempty"`
 	Start   time.Time         `json:"start"`
-	Counts  map[uint8]uint32  `json:"counts"`
 	MaxGB   float64           `json:"max_gb"`
 	PeakAt  time.Time         `json:"peak_at"`
 }
 type externalMemoryRing struct {
-	Rebase       *hostMemoryRebase             `json:"rebase,omitempty"`
-	RebasedFrom  time.Time                     `json:"rebased_from,omitzero"`
 	WasQuiescent bool                          `json:"was_quiescent,omitempty"`
 	Slots        int                           `json:"slots,omitempty"`
 	LastAt       time.Time                     `json:"last_at,omitempty"`
@@ -71,24 +67,15 @@ func (w ExternalMemoryWindow) Summary() string {
 
 type ExternalMemoryHistory struct {
 	// This separately qualified history never consumes legacy RSS residuals.
-	Quiescent         *ExternalMemoryHistory    `json:"quiescent_v1,omitempty"`
-	RebaseRequestedAt time.Time                 `json:"rebase_requested_at,omitzero"`
-	RebaseProgress    *HostMemoryRebaseProgress `json:"rebase_progress,omitempty"`
-	RebasedFrom       time.Time                 `json:"rebased_from,omitzero"`
-	Day               ExternalMemoryWindow      `json:"24h"`
-	Week              ExternalMemoryWindow      `json:"7d"`
+	Quiescent *ExternalMemoryHistory `json:"quiescent_v1,omitempty"`
+	Day       ExternalMemoryWindow   `json:"24h"`
+	Week      ExternalMemoryWindow   `json:"7d"`
 }
 
-func externalBinUpper(i int) float64 {
-	if i == 0 {
-		return 0
-	}
-	return .125 * math.Pow(1.2, float64(i-1))
-}
-func (q *Queue) recordExternalMemory(m *Machine) hostMemoryQuiescence {
+func (q *Queue) recordExternalMemory(m *Machine) {
 	o := m.MemoryObservation
 	if !validHostMemoryObservation(o) {
-		return memoryUnavailable
+		return
 	}
 	host := hostID(m)
 	if o.AttributionUnknown {
@@ -100,7 +87,7 @@ func (q *Queue) recordExternalMemory(m *Machine) hostMemoryQuiescence {
 			q.touchCatalog("external_memory/" + host)
 			q.s.ExternalMemory[host] = &next
 		}
-		return memoryDevWorkload
+		return
 	}
 	if q.s.ExternalMemory == nil {
 		q.s.ExternalMemory = map[string]*externalMemoryRing{}
@@ -119,8 +106,7 @@ func (q *Queue) recordExternalMemory(m *Machine) hostMemoryQuiescence {
 	q.s.ExternalMemory[host] = r
 	now := q.clock.Now()
 	wasQuiescent := r.WasQuiescent && !r.LastAt.IsZero() && !now.Before(r.LastAt) && now.Sub(r.LastAt) < q.machineLossTimeout(m.ID)
-	qualification := q.hostMemoryQuiescence(m)
-	r.WasQuiescent = qualification == memoryIdle
+	r.WasQuiescent = q.hostMemoryQuiescent(m)
 	r.LastAt = now
 	width := externalBucketSpan(r.Slots)
 	start := now.Truncate(width)
@@ -162,7 +148,6 @@ func (q *Queue) recordExternalMemory(m *Machine) hostMemoryQuiescence {
 		idle.observeIdle(now, o.UsedGB)
 		b.Quiescent = idle
 	}
-	return qualification
 }
 
 // observeIdle mutates only this generation, including the histogram.
@@ -202,20 +187,12 @@ func (r *externalMemoryRing) window(now time.Time, duration time.Duration) Exter
 		if b.Start.After(w.LastAt) {
 			w.LastAt = b.Start
 		}
-		for i, n := range b.Counts {
-			values[externalBinUpper(int(i))] += uint64(n)
-			w.Samples += uint64(n)
-		}
 		for bin, n := range b.ByteCounts {
 			value := b.ByteMax[bin]
 			if lower, ok := b.ByteMin[bin]; ok {
 				value = lower
 			}
 			values[value] += n
-			w.Samples += n
-		}
-		for value, n := range b.Values {
-			values[math.Float64frombits(value)] += n
 			w.Samples += n
 		}
 		if w.PeakAt.IsZero() || b.MaxGB > w.MaxGB || b.MaxGB == w.MaxGB && b.PeakAt.Before(w.PeakAt) {
@@ -250,13 +227,6 @@ func (q *Queue) externalMemoryStatus(host string) *ExternalMemoryHistory {
 	}
 	now := q.clock.Now()
 	h := &ExternalMemoryHistory{Day: r.window(now, 24*time.Hour), Week: r.window(now, 7*24*time.Hour)}
-	if r.Rebase != nil {
-		h.RebaseRequestedAt = r.Rebase.RequestedAt
-		h.RebaseProgress = r.Rebase.progress()
-	}
-	if now.Sub(r.RebasedFrom) < 7*24*time.Hour {
-		h.RebasedFrom = r.RebasedFrom
-	}
 	idle := r.quiescentRing()
 	if len(idle.Buckets) > 0 {
 		h.Quiescent = &ExternalMemoryHistory{Day: idle.window(now, 24*time.Hour), Week: idle.window(now, 7*24*time.Hour)}
