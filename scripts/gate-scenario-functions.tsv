@@ -413,7 +413,6 @@ file_checkpoint.go	checkpointHandler
 file_checkpoint.go	publishCheckpoint
 file_checkpoint.go	verifyStoredManifest
 file_paths.go	noModelSymlinks
-file_retention.go	collectDurableFileReferences
 file_retention.go	expireJobFiles
 file_retention.go	expiredBlob
 file_retention.go	fileExpiryDeadline
