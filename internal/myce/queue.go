@@ -1115,10 +1115,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 
 const queueRestartLossReason = "queue restart grace expired before worker reconciliation"
 
-func workerLossReason(why string) bool {
-	return why == queueRestartLossReason || strings.HasPrefix(why, "machine quiet for ")
-}
-
 func (q *Queue) retry(j *Job, why string) {
 	q.touchJob(j.ID)
 	if wallTimeStopped(j) && !cancelled(j) {
