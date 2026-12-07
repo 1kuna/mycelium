@@ -26,8 +26,6 @@ type queueRecords struct {
 	machineCount              int
 	removed                   map[string]*Job
 	stopEvents                map[string]*Job // Includes legacy terminal stop receipts.
-	references                map[string]bool
-	referenceAdds             map[string]bool
 	live                      map[string]*Job
 	bindings                  map[string]string // retained job ID -> submission digest
 	jobs                      map[string]*Job   // transaction undo; nil means absent before insertion
@@ -214,7 +212,6 @@ func (q *Queue) rebuildRecords() {
 			q.records.removed[r.JobID] = r.Job
 		}
 	}
-	q.records.references = q.collectDurableFileReferences(nil)
 }
 func (q *Queue) liveJobs() map[string]*Job {
 	if q.observationLive != nil {
@@ -437,7 +434,6 @@ func (q *Queue) rollbackRecords(old recordUndo) {
 	}
 
 	q.records.jobCount, q.records.submissionCount = len(q.s.Jobs), len(q.s.Submissions)
-	q.records.referenceAdds = nil
 	q.commitRecords()
 	q.refreshHostMemory()
 }
@@ -445,10 +441,6 @@ func (q *Queue) commitRecords() {
 	q.records.healthCount = len(q.s.Health.Events)
 	q.records.healthChanged = nil
 	q.indexTouchedRecords()
-	for hash := range q.records.referenceAdds {
-		q.records.references[hash] = true
-	}
-	q.records.referenceAdds = nil
 	q.records.catalogUndo = nil
 	q.records.machines, q.records.staleness = nil, nil
 	q.records.updating = false
