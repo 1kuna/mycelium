@@ -8,15 +8,13 @@ import (
 	"time"
 )
 
-// StatusSummary marks the default projection. A missing diagnostic is not
-// absent evidence; sections and detail=full return the rest.
+// StatusSummary is the default projection's fleet-wide counts and notices;
+// sections and detail=full return the rest.
 type StatusSummary struct {
 	RetainedJobs int                `json:"retained_jobs"`
 	Alerts       []StatusAlertGroup `json:"alert_groups"`
 	NotQuiescent []StatusQuiescence `json:"not_quiescent,omitempty"`
 	Notify       []StatusNotify     `json:"notify_failures,omitempty"`
-	Operator     []string           `json:"operator_findings,omitempty"`
-	Diagnostics  string             `json:"diagnostics"`
 }
 
 // StatusNotify is a settled job whose completion notification is failing. It
@@ -65,9 +63,8 @@ func (q *Queue) notifyFailures() []StatusNotify {
 	return out
 }
 
-func (v *Queue) statusSummary(o *statusOptions, in statusSummaryInputs, operator []string) *StatusSummary {
-	s := &StatusSummary{RetainedJobs: in.retained, Alerts: statusAlertGroups(v.s.Health.Conditions), NotQuiescent: v.notQuiescentHosts(), Operator: operator,
-		Diagnostics: "summary; use sections or detail=full; job reasons come from the published plan"}
+func (v *Queue) statusSummary(o *statusOptions, in statusSummaryInputs) *StatusSummary {
+	s := &StatusSummary{RetainedJobs: in.retained, Alerts: statusAlertGroups(v.s.Health.Conditions), NotQuiescent: v.notQuiescentHosts()}
 	for _, n := range in.notify {
 		if o.project == "" || n.Project == o.project {
 			s.Notify = append(s.Notify, n)
@@ -175,7 +172,6 @@ type CompactStatus struct {
 	Alerts           []StatusAlertGroup   `json:"alert_groups,omitempty"`
 	NotQuiescent     []StatusQuiescence   `json:"not_quiescent,omitempty"`
 	Notify           []StatusNotify       `json:"notify_failures,omitempty"`
-	Operator         []string             `json:"operator_findings,omitempty"`
 	AlertDelivery    *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
 	FleetUpgrade     []string             `json:"fleet_upgrade,omitempty"`
 	HostStates       map[string]string    `json:"host_states,omitempty"`
@@ -263,7 +259,7 @@ func newCompactStatus(s Snapshot) CompactStatus {
 		Detail: compactStatusDetail, Freshness: s.Freshness, RejectedRequests: s.RejectedRequests, QueueCapabilities: s.QueueCapabilities, Warning: s.Warning,
 		FleetUpgrade: fleetUpgradeLines(s.FleetUpgrade)}
 	if sum := s.Summary; sum != nil {
-		c.RetainedJobs, c.Alerts, c.NotQuiescent, c.Notify, c.Operator = sum.RetainedJobs, sum.Alerts, sum.NotQuiescent, sum.Notify, sum.Operator
+		c.RetainedJobs, c.Alerts, c.NotQuiescent, c.Notify = sum.RetainedJobs, sum.Alerts, sum.NotQuiescent, sum.Notify
 	}
 	if d := s.HealthAlertDelivery; d != nil && d.Pending > 0 {
 		c.AlertDelivery = d

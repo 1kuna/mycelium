@@ -798,16 +798,11 @@ func (q *Queue) Run(ctx context.Context) error {
 
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
-	q.checkRetiredCompletionWebhooks()
-	for ticks := 1; ; ticks++ {
+	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
-			if ticks%60 == 0 {
-				// The operator finding clears within a minute of removal.
-				q.checkRetiredCompletionWebhooks()
-			}
 			if err := q.TickContext(ctx); err != nil {
 				if ctx.Err() != nil {
 					return nil

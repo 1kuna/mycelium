@@ -256,9 +256,6 @@ func (c CompactStatus) noticeLines() []string {
 	for _, host := range slices.Sorted(maps.Keys(c.HostStates)) {
 		add("host " + host + ": " + c.HostStates[host])
 	}
-	for _, f := range c.Operator {
-		add("operator: " + f)
-	}
 	add(when(len(c.RejectedRequests) > 0, "rejected requests: %d kinds; detail: myce status --json", len(c.RejectedRequests)))
 	for _, n := range c.Notify {
 		add(fmt.Sprintf("notify %s job %s (%s): %s", n.Target, ShortID(n.JobID), n.Project, n.Finding.Text()))

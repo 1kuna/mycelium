@@ -13,9 +13,7 @@ import (
 	"time"
 )
 
-// The original TEXT keys remain readable as legacy host evidence. Slot and
-// measured-fit keys use tagged BLOBs in the same table, sharing the writer,
-// indexes, and byte budget without rewriting the retained host history.
+// Slot rows are keyed by a tagged BLOB, slotSeries then the slot's identity.
 const idleSchema = `
 CREATE TABLE IF NOT EXISTS host_idle_intervals (
   host TEXT NOT NULL,
@@ -104,7 +102,7 @@ type idleStored struct {
 }
 
 func (r idleStored) size() uint64 {
-	return uint64(len(r.data) + len(r.series.key) + len(r.series.kind) + len(r.evidence.Class) + len(r.evidence.State) + len(r.evidence.Reason) + 3*8)
+	return uint64(len(r.data) + len(slotSeries) + len(r.series) + len(r.evidence.Class) + len(r.evidence.State) + len(r.evidence.Reason) + 3*8)
 }
 
 func (h *idleHistory) setBudget(measured bool, allow uint64) {
@@ -195,11 +193,11 @@ func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint
 	// Build and encode before acquiring SQLite's writer. Neither this write
 	// nor any projection reads or takes the queue mutex.
 	type write struct {
-		Key, Kind, Class, State string
-		Reason                  AdmissionPredicate
-		Start, End              int64
-		Bytes                   uint64
-		Data                    json.RawMessage
+		Key, Class, State string
+		Reason            AdmissionPredicate
+		Start, End        int64
+		Bytes             uint64
+		Data              json.RawMessage
 	}
 	writes := make([]write, 0, len(rows))
 	var incoming uint64
@@ -207,7 +205,7 @@ func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint
 		if r.size() > allow {
 			continue
 		}
-		writes = append(writes, write{r.series.kind + r.series.key, r.series.kind, r.evidence.Class, r.evidence.State, r.evidence.Reason, r.start, r.end, r.size(), r.data})
+		writes = append(writes, write{slotSeries + string(r.series), r.evidence.Class, r.evidence.State, r.evidence.Reason, r.start, r.end, r.size(), r.data})
 		incoming += r.size()
 	}
 	if len(writes) == 0 && h.retained <= allow {
@@ -229,8 +227,7 @@ func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint
 		var existing uint64
 		err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(i.bytes),0)
 FROM json_each(?) j JOIN host_idle_intervals i
-  ON i.host=CASE WHEN j.value->>'Kind'='' THEN j.value->>'Key' ELSE CAST(j.value->>'Key' AS BLOB) END
-  AND i.start=j.value->>'Start'`, data).Scan(&existing)
+  ON i.host=CAST(j.value->>'Key' AS BLOB) AND i.start=j.value->>'Start'`, data).Scan(&existing)
 		if err != nil {
 			return err
 		}

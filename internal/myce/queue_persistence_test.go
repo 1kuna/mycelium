@@ -99,7 +99,7 @@ func TestQueuePersistenceStartupMatchesDocument(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := q.update(func() error {
-		q.appendHealthAlert(HealthAlert{Kind: "storage_unavailable", Store: "synthetic", At: q.clock.Now()})
+		q.recordHealthAlert(HealthAlert{Kind: "storage_unavailable", Store: "synthetic", At: q.clock.Now()})
 		return nil
 	}); err != nil {
 		t.Fatal(err)

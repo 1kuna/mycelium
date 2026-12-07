@@ -174,17 +174,17 @@ func deadEndFinding(raw string) *JobFinding {
 		what, action = darwinToolsReason+"; source: "+darwinToolsSource, darwinToolsAction
 	case strings.Contains(raw, "no registered implementation"):
 		what, action = "No registered implementation matches a known host.", "register a variant for a compatible target, then resubmit."
-	case strings.Contains(raw, "declares no native check"), strings.Contains(raw, "declares no native qualification check"):
+	case strings.Contains(raw, "declares no native check"):
 		what, action = "The implementation declares no native qualification check.", "add a check command and baseline, register a new version, then resubmit."
-	case strings.Contains(raw, "declares no native baseline"), strings.Contains(raw, "declares no native qualification baseline"):
+	case strings.Contains(raw, "declares no native baseline"):
 		what, action = "The implementation declares no native qualification baseline.", "add the required baseline, register a new version, then resubmit."
 	case strings.Contains(raw, "no known host can fit the native check"):
 		what, action = "No known host can fit the native check's resource requirements.", "reduce its resource requirements or provide a capable host, then resubmit."
-	case strings.Contains(raw, "the native check"), strings.Contains(raw, "native qualification check failed"), strings.HasPrefix(raw, nativeFailureReason):
+	case strings.Contains(raw, "the native check"), strings.HasPrefix(raw, nativeFailureReason):
 		what, action = nativeFailureReason+"; source: "+nativeFailureSource, nativeFailureAction
 	case strings.Contains(raw, "environment preparation failed"):
 		what, action = "Environment preparation failed on every compatible builder.", "fix the environment recipe or repair a builder, then resubmit."
-	case strings.Contains(raw, "no host can size"), strings.Contains(raw, "out of memory"), strings.Contains(raw, "no known host can fit"):
+	case strings.Contains(raw, "out of memory"), strings.Contains(raw, "no known host can fit"):
 		what, action = "No known host can fit the job's memory requirement.", "reduce the workload's memory use or provide a host with enough memory, then resubmit."
 	}
 	return &JobFinding{deadEndWait, findingOwnerJob, what, action}
@@ -312,16 +312,12 @@ var ceilingReason = regexp.MustCompile(`^command failed: exceeded its ([0-9.]+) 
 func memoryExhaustedFinding(j *Job, raw string) *JobFinding {
 	reduce := "reduce the job's memory use or split the work into smaller jobs."
 	switch {
-	case raw == "out of memory after one retry on a larger hypha", raw == "out of memory after one retry above the OOM envelope":
+	case raw == "out of memory after one retry on a larger hypha":
 		return &JobFinding{"out_of_memory", findingOwnerJob,
 			"Your command ran out of memory, and again after Mycelium retried it once with more memory.", reduce}
 	case raw == "out of memory; previous capability unavailable":
 		return &JobFinding{"out_of_memory", findingOwnerJob,
 			"Your command ran out of memory, and no host with more memory is available to retry it.", reduce}
-	case strings.HasPrefix(raw, "needs more memory than any eligible host allows"):
-		return &JobFinding{"memory_exceeds_hosts", findingOwnerJob,
-			"Your command ran out of memory, and its inferred memory demand exceeds every eligible host.",
-			"reduce the job's memory use, or allow it on hosts with more memory."}
 	}
 	if m := ceilingReason.FindStringSubmatch(raw); m != nil {
 		return &JobFinding{"memory_limit", findingOwnerJob,
