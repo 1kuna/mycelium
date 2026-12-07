@@ -190,11 +190,13 @@ type queuePersistenceUpdate struct {
 	records     map[string][]byte
 	stateFields map[string]json.RawMessage
 	stateSize   int
+	files       *fileReferenceUpdate
 }
 
 func (q *Queue) commitPersistenceRoot(next *queuePersistenceUpdate) {
 	q.replaceEvidenceBytes(q.persistedStateSize, next.stateSize)
 	q.persistedStateSize, q.persistedStateFields = next.stateSize, next.stateFields
+	q.commitFileReferences(next.files)
 }
 
 // Immutable history stays in SQLite but is not rewritten by each heartbeat.
@@ -393,6 +395,7 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch) (*queuePersistenceUpda
 		next[key] = nil
 		batch.add("DELETE FROM queue_state WHERE key=?", key)
 	}
+	update.files = q.prepareFileReferences(batch)
 	// A fresh database publishes its first full state and marker atomically.
 	if q.persisted == nil {
 		batch.add("INSERT INTO queue(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", normalizedQueueMarker)

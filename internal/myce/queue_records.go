@@ -40,6 +40,7 @@ type queueRecords struct {
 	inputClaims               map[string]struct{}
 	after                     map[string][]string        // Job ID -> the parents its after: bindings name.
 	dependents                map[string]map[string]bool // Parent ID -> retained jobs naming it in after:.
+	fanOutParent              map[string]string          // Fan-out child ID -> a parent whose record lists it.
 	timers                    recordDeadlines            // Each live job's next clock fence (queue_timers.go).
 }
 
@@ -118,6 +119,7 @@ func (q *Queue) indexJob(id string, j *Job) {
 		q.evidenceGeneration++
 	}
 	q.indexDependency(id, j)
+	q.indexFanOut(id, j)
 	q.records.timers.set(id, q.jobDue(j))
 	if j != nil && workerStopEventJob(j) {
 		if q.records.stopEvents == nil {
@@ -196,6 +198,20 @@ func (q *Queue) indexDependency(id string, j *Job) {
 		}
 	}
 }
+
+// indexFanOut finds a child's parent without scanning history. Children are
+// only appended, and readers confirm the parent still lists the child.
+func (q *Queue) indexFanOut(id string, j *Job) {
+	if j == nil || j.FanOut == nil {
+		return
+	}
+	if q.records.fanOutParent == nil {
+		q.records.fanOutParent = map[string]string{}
+	}
+	for _, child := range j.FanOut.Children {
+		q.records.fanOutParent[child] = id
+	}
+}
 func (q *Queue) indexSubmission(id string, r *submissionRecord) {
 	if r != nil && r.JobID != "" {
 		q.records.bindings[r.JobID] = id
@@ -213,8 +229,11 @@ func (q *Queue) rebuildRecords() {
 			r.Job = j
 		}
 		q.indexSubmission(id, r)
-		if q.s.Jobs[r.JobID] == nil && r.Job != nil && mutableJob(r.Job) {
-			q.records.removed[r.JobID] = r.Job
+		if q.s.Jobs[r.JobID] == nil && r.Job != nil {
+			q.indexFanOut(r.JobID, r.Job)
+			if mutableJob(r.Job) {
+				q.records.removed[r.JobID] = r.Job
+			}
 		}
 	}
 }

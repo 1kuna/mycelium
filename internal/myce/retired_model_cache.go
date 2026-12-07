@@ -29,7 +29,7 @@ func colocatedModelCache(queue ServiceConfig) string {
 	return worker.ModelCache
 }
 
-func (q *Queue) trimRetiredModelCache(ctx context.Context, root string, kept map[string]bool, revision uint64) error {
+func (q *Queue) trimRetiredModelCache(ctx context.Context, root string) error {
 	if root == "" {
 		return nil
 	}
@@ -68,17 +68,24 @@ func (q *Queue) trimRetiredModelCache(ctx context.Context, root string, kept map
 			return err
 		}
 		match := retiredModelFile.FindStringSubmatch(entry.Name())
-		if match == nil || !entry.Type().IsRegular() || kept[match[1]] {
+		if match == nil || !entry.Type().IsRegular() {
 			continue
 		}
-		if err := q.unlinkRetiredModel(ctx, fd, entry.Name(), match[1], revision); err != nil {
+		kept, err := q.fileKept(match[1])
+		if err != nil {
+			return err
+		}
+		if kept {
+			continue
+		}
+		if err := q.unlinkRetiredModel(ctx, fd, entry.Name(), match[1]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (q *Queue) unlinkRetiredModel(ctx context.Context, dir int, name, hash string, revision uint64) error {
+func (q *Queue) unlinkRetiredModel(ctx context.Context, dir int, name, hash string) error {
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil // The candidate may have disappeared or been replaced.
@@ -101,8 +108,8 @@ func (q *Queue) unlinkRetiredModel(ctx context.Context, dir int, name, hash stri
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if q.fileReferenceRevision != revision && q.keptFiles()[hash] {
-		return nil
+	if kept, err := q.fileKeptLocked(hash); err != nil || kept {
+		return err
 	}
 	var current unix.Stat_t
 	if unix.Fstatat(dir, name, &current, unix.AT_SYMLINK_NOFOLLOW) != nil ||

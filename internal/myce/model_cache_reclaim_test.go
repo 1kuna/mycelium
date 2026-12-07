@@ -395,17 +395,14 @@ func TestQueueSweepFencesRetiredResidentReferenceChanges(t *testing.T) {
 	_, ref := retentionUpload(t, w.Client, contents)
 	name := "0123456789abcdef-" + ref.SHA256 + ".model"
 	sharedFixtureFile(t, root, name, contents)
-	q.mu.RLock()
-	kept, revision := q.keptFiles(), q.fileReferenceRevision
-	q.mu.RUnlock()
-	if kept[ref.SHA256] {
-		t.Fatal("unexpected initial reference")
+	if kept, err := q.fileKept(ref.SHA256); err != nil || kept {
+		t.Fatalf("unexpected initial reference (%v)", err)
 	}
-	// A new job starts referencing the bytes after the sweep's inventory.
+	// A new job starts referencing the bytes before the sweep.
 	s := spec("experiment")
 	s.Files = FileManifest{"weights": ref}
 	submit(t, q, s)
-	if err := q.trimRetiredModelCache(t.Context(), root, kept, revision); err != nil {
+	if err := q.trimRetiredModelCache(t.Context(), root); err != nil {
 		t.Fatal(err)
 	}
 	if err := verifyFile(t.Context(), filepath.Join(root, name), ref); err != nil {

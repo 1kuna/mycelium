@@ -462,16 +462,11 @@ func verifySharedFileReferences(ctx context.Context, cfg SharedQueueMigration, l
 	if err != nil {
 		return report, err
 	}
-	holders := map[FileRef][]FileKeepingReference{}
+	holders, err := q.fileHolders(ctx)
 	q.mu.RLock()
-	q.collectDurableFileReferences(func(ref FileRef, holder FileKeepingReference) {
-		if holder.Kind != "model_catalog" {
-			holders[ref] = append(holders[ref], holder)
-		}
-	})
 	store := q.files
 	q.mu.RUnlock()
-	if err := q.Close(); err != nil {
+	if err = errors.Join(err, q.Close()); err != nil {
 		return report, err
 	}
 	refs := make([]FileRef, 0, len(holders))

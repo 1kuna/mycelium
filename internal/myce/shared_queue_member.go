@@ -524,9 +524,7 @@ func (m *sharedQueueMember) prepareStorageOnce(ctx context.Context, q *Queue) *F
 	if err != nil || ctx.Err() != nil {
 		return nil
 	}
-	q.mu.RLock()
-	refs, err := q.frozenBundleFiles()
-	q.mu.RUnlock()
+	refs, err := q.frozenBundleFiles(ctx, q.usageReader)
 	if err != nil || m.cfg.verifyBundles(ctx, store, refs) != nil {
 		return nil
 	}

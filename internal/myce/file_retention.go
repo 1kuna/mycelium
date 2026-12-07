@@ -218,162 +218,6 @@ func hasJobFiles(j *Job) bool {
 	return false
 }
 
-type fileReferenceFlags uint8
-
-const (
-	fileReferenced fileReferenceFlags = 1 << iota
-	fileExpired
-	fileKept
-)
-
-// q.mu held. Each digest a record names is reported with fileKept while its
-// record still needs it, or fileExpired once its retention has ended.
-func (q *Queue) visitFileReferences(note func(FileRef, fileReferenceFlags, FileKeepingReference), subset ...map[string]*Job) {
-	owner := FileKeepingReference{}
-	keep := func(kind string, files FileManifest) {
-		for name, ref := range files {
-			r := owner
-			r.Kind, r.Name = kind, name
-			note(ref, fileKept|fileReferenced, r)
-		}
-	}
-	expire := func(files FileManifest) {
-		for _, ref := range files {
-			note(ref, fileExpired|fileReferenced, FileKeepingReference{})
-		}
-	}
-	bundle := func(ref *FileRef) {
-		if ref != nil {
-			keep("extension_environment_bundle", FileManifest{"bundle": *ref})
-		}
-	}
-	recipe := func(r EnvironmentRecipe) {
-		keep("environment_asset", r.Assets)
-		bundle(r.FilesRef)
-	}
-	extension := func(e Extension) {
-		keep("extension_asset", e.Assets)
-		bundle(e.FilesRef)
-		for _, v := range e.Variants {
-			for _, r := range v.Environments {
-				recipe(r)
-			}
-		}
-	}
-	var custody *Queue
-	job := func(j *Job) {
-		if j == nil {
-			return
-		}
-		owner = FileKeepingReference{JobID: j.ID, Project: j.Spec.Project}
-		mirroring := checkpointMirrorsPending(j)
-		if mirroring || j.Spec.localFirst() && attemptReleasePending(j) {
-			keep("pending_delivery", j.OutputRefs)
-		}
-		expired := terminal(j.State) && j.FilesExpired && !mirroring
-		if expired {
-			if custody == nil {
-				custody = q.cancellationObservation()
-			}
-			expired = !custody.jobReleasePending(j)
-		}
-		if expired {
-			visitJobFileManifests(j, func(_ string, files FileManifest) { expire(files) })
-		} else {
-			visitJobFileManifests(j, keep)
-		}
-		for _, mirror := range j.CheckpointMirrors {
-			if mirror.Delivery.State == "verified" && j.Spec.localFiles() {
-				expire(mirror.Checkpoint.Files)
-			}
-		}
-		bestAttempt, _ := bestFileCheckpointAttempt(j)
-		for attempt, save := range j.FileCheckpoints {
-			if expired {
-				expire(save.Files)
-			} else if attempt == bestAttempt || !j.Spec.localFiles() || verifiedFileGenerationMirror(j, save) == nil {
-				keep("checkpoint", save.Files)
-			}
-		}
-		if j.ResumeFiles != nil && !expired {
-			keep("resume_checkpoint", j.ResumeFiles.Files)
-		}
-		for _, e := range j.Extensions {
-			extension(e)
-		}
-		for _, r := range j.EnvironmentRecipes {
-			recipe(r)
-		}
-		for _, recipes := range j.SidecarEnvironmentRecipes {
-			for _, r := range recipes {
-				recipe(r)
-			}
-		}
-	}
-	jobs := q.s.Jobs
-	if len(subset) > 0 {
-		jobs = subset[0]
-	}
-	for _, j := range jobs {
-		job(j)
-	}
-	if len(subset) > 0 {
-		return
-	}
-	for _, record := range q.s.Submissions {
-		// A pruned answer keeps its spec for replay, never its files.
-		if record.Job != nil && !record.FileCustodyPruned && jobs[record.Job.ID] == nil {
-			job(record.Job)
-		}
-	}
-	owner = FileKeepingReference{}
-	for _, e := range q.s.Extensions {
-		extension(e)
-	}
-	for _, recipes := range q.environments.Environments {
-		for _, r := range recipes {
-			recipe(r)
-		}
-	}
-}
-
-// q.mu held. referenced holds every digest a record names.
-func (q *Queue) collectDurableFileReferences(report func(FileRef, FileKeepingReference), subset ...map[string]*Job) (referenced map[string]bool) {
-	referenced = map[string]bool{}
-	q.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
-		referenced[ref.SHA256] = true
-		if flags&fileKept != 0 && report != nil {
-			report(ref, owner)
-		}
-	}, subset...)
-	return referenced
-}
-
-// keptFiles is the set of digests some record still needs, read under q.mu.
-func (q *Queue) keptFiles() map[string]bool {
-	kept := map[string]bool{}
-	q.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, _ FileKeepingReference) {
-		if flags&fileKept != 0 {
-			kept[ref.SHA256] = true
-		}
-	})
-	return kept
-}
-
-// expiredBlob reports a digest that only expired records name: a reader
-// gets result_expired rather than not found.
-func (q *Queue) expiredBlob(hash string) bool {
-	q.mu.RLock()
-	defer q.mu.RUnlock()
-	var flags fileReferenceFlags
-	q.visitFileReferences(func(ref FileRef, f fileReferenceFlags, _ FileKeepingReference) {
-		if ref.SHA256 == hash {
-			flags |= f
-		}
-	})
-	return flags&(fileExpired|fileKept) == fileExpired
-}
-
 // Both real ticks and fast-forwarded dev time use this order so a job row
 // cannot disappear before its file and log retention decisions are recorded.
 func (q *Queue) sweepQueueFiles(ctx context.Context, filesAvailable bool) error {
@@ -385,8 +229,8 @@ func (q *Queue) sweepQueueFiles(ctx context.Context, filesAvailable bool) error 
 }
 
 // sweepFileStore frees stored bytes nothing keeps once retention allows. The
-// reference walk runs under a read lock; the store's I/O runs outside q.mu,
-// and each candidate is checked again against references committed since.
+// store's I/O runs outside q.mu; each candidate reads the committed reference
+// table under a read lock.
 // In a shared queue only the current turn holder sweeps.
 //
 // A sweep walks the whole store, which took 80–93 s on a network share
@@ -408,19 +252,14 @@ func (q *Queue) sweepFileStore(ctx context.Context) error {
 		store.sweepCost = q.clock.Now().Sub(started)
 		store.sweepAt = q.clock.Now().Add(100 * store.sweepCost)
 	}()
-	q.mu.RLock()
-	kept, revision := q.keptFiles(), q.fileReferenceRevision
-	q.mu.RUnlock()
-	if err := q.trimRetiredModelCache(ctx, q.retiredModelCache, kept, revision); err != nil {
+	if err := q.trimRetiredModelCache(ctx, q.retiredModelCache); err != nil {
 		log.Printf("retired model cache trim deferred error=%q", err)
 	}
+	// Unlinking is irreversible, so a reference that cannot be read keeps
+	// the bytes until the next sweep.
 	live := func(hash string) bool {
-		q.mu.RLock()
-		defer q.mu.RUnlock()
-		if q.fileReferenceRevision != revision {
-			kept, revision = q.keptFiles(), q.fileReferenceRevision
-		}
-		return kept[hash]
+		kept, err := q.fileKept(hash)
+		return kept || err != nil
 	}
 	err := store.recount(func() (uint64, error) {
 		_, stored, err := store.Sweep(ctx, retention, live)
