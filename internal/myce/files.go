@@ -79,10 +79,6 @@ type blockedFileStoreWrite struct {
 	headroom uint64 // Payload plus any production reserve it must leave free.
 }
 
-type FileConfig struct {
-	Checkpoints bool `json:"checkpoints"`
-}
-
 type fileStoreConfiguration struct {
 	root        string
 	limit       int64
@@ -191,8 +187,6 @@ func (q *Queue) ConfigureFileStore(root string, limit int64, checkpoints bool) e
 func WithFileStoreProductionReserve(bytes int64) QueueOption {
 	return func(q *Queue) { q.fileStoreProductionReserve = bytes }
 }
-
-func (s *FileStore) blob(ref FileRef) string { return s.BlobPath(ref.SHA256) }
 
 // verify confirms the exact bytes are stored. Their name is their digest,
 // checked when they arrived.
@@ -369,7 +363,7 @@ func classifyFileStoreResponse(status int, code string) fileTransferState {
 		return fileStoreResume
 	case "checkpoint_mirror_pending", "request_stale":
 		return fileTransferPending
-	case "file_store_capacity", "file_store_unavailable", "file_input_claim_required",
+	case "file_store_capacity", "file_store_unavailable",
 		"input_blob_missing", "input_blob_corrupt", "input_blob_unavailable",
 		"file_upload_unavailable", "file_upload_conflict", "file_upload_integrity", "file_upload_invalid",
 		"file_upload_method_unsupported", "file_upload_version_unsupported", "file_upload_size_exceeded",
@@ -384,12 +378,12 @@ const jobInputUploadPurpose = "job-input"
 
 func (a API) registerFiles(mux *requestMux) {
 	q := a.Queue
-	mux.HandleFunc("GET /api/files/config", func(w http.ResponseWriter, r *http.Request) { respond(w, FileConfig{q.fileCheckpoints}, nil) })
 	if q.files == nil && q.sharedWriter == nil {
 		return
 	}
-	// The previous release's clients ask for a claim before each input upload.
-	// Bytes are kept by reference and retention now, so any claim is good.
+	// r6.77 clients ask for a claim before each input upload (MY-42). Bytes
+	// are kept by reference and retention, so any claim is good. Remove this
+	// route and the stored claim rows together once r6.77 is out of the window.
 	mux.HandleFunc("POST /api/files/input-claims", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Project string  `json:"project"`
@@ -709,16 +703,6 @@ func (c Client) uploadFile(ctx context.Context, path string, ref FileRef, purpos
 // uploadFileReader sends a file, resuming after a cut connection from the
 // queue's durable offset until the owner's context ends.
 func (c Client) uploadFileReader(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string) error {
-	if s, ok := ctx.Value(fileStoreSubmissionKey{}).(Spec); ok && ctx.Value(fileStoreAttemptKey{}) == nil {
-		// The previous release's queue may require a claim for each input.
-		var claim struct {
-			ID string `json:"id"`
-		}
-		if err := c.Call(ctx, http.MethodPost, "/api/files/input-claims", map[string]any{"project": s.Project, "class": s.Class, "file": ref}, &claim); err != nil {
-			return err
-		}
-		ctx = context.WithValue(ctx, fileInputClaimKey{}, claim.ID)
-	}
 	transfer := c.transfer()
 	if l := c.transferLedger; l != nil {
 		t := traffic(ctx, uploadKind(purpose))
@@ -822,7 +806,6 @@ func fileTransferError(res *http.Response, message string, now time.Time) error 
 // The attempt or submission a file request belongs to travels in headers.
 type fileStoreSubmissionKey struct{}
 type fileStoreAttemptKey struct{}
-type fileInputClaimKey struct{}
 type fileStoreAttempt struct {
 	Execution
 	Machine string `json:"machine"`
@@ -839,9 +822,6 @@ func withFileStoreAttempt(ctx context.Context, j Job) context.Context {
 }
 
 func fileStoreSubmissionHeaders(ctx context.Context, r *http.Request) {
-	if id, ok := ctx.Value(fileInputClaimKey{}).(string); ok {
-		r.Header.Set("X-Myce-Input-Claim", id)
-	}
 	if s, ok := ctx.Value(fileStoreSubmissionKey{}).(Spec); ok {
 		r.Header.Set("X-Myce-Project", s.Project)
 		r.Header.Set("X-Myce-Class", s.Class)

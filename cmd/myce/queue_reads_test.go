@@ -114,19 +114,16 @@ func TestFilePutScopesOnlyNamedProjects(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "plain.txt")
 	requireNoError(t, os.WriteFile(file, []byte("ok"), 0600))
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("ok")))
-	var claims atomic.Int32
+	var scoped atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "POST /api/files/input-claims":
-			claims.Add(1)
-			var scope struct{ Project string }
-			if err := json.NewDecoder(r.Body).Decode(&scope); err != nil || scope.Project != "review" {
-				w.WriteHeader(http.StatusBadRequest)
-				fmt.Fprint(w, `{"code":"job_spec_invalid"}`)
-				return
-			}
-			fmt.Fprint(w, `{"id":"fixture-claim"}`)
 		case "HEAD /api/files/blobs/" + digest:
+			if project := r.Header.Get("X-Myce-Project"); project != "" {
+				if project != "review" {
+					t.Errorf("file put scoped to %q", project)
+				}
+				scoped.Add(1)
+			}
 			w.Header().Set("ETag", fmt.Sprintf("%q", digest))
 			w.Header().Set("Content-Length", "2")
 		default:
@@ -142,8 +139,8 @@ func TestFilePutScopesOnlyNamedProjects(t *testing.T) {
 			t.Fatalf("file put %v = %q (%v)", flags, out, err)
 		}
 	}
-	if claims.Load() != 1 {
-		t.Fatalf("claims = %d, want one for the named project", claims.Load())
+	if scoped.Load() != 1 {
+		t.Fatalf("scoped requests = %d, want one for the named project", scoped.Load())
 	}
 }
 

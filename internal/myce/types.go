@@ -166,7 +166,6 @@ type Spec struct {
 	// ProfileMemory binds the CLI's base command/check and common input bytes.
 	// Per-item arguments and files remain in the submitted execution spec.
 	ProfileMemory string            `json:"profile_memory,omitempty" yaml:"-"`
-	Diagnostics   *DiagnosticSpec   `json:"diagnostics,omitempty" yaml:"diagnostics,omitempty"`
 	KeepOnFailure []KeepFile        `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
 	Disk          *DiskNeeds        `json:"disk,omitempty" yaml:"disk,omitempty"`
 	After         *PieceDependency  `json:"after,omitempty" yaml:"after,omitempty"`
@@ -274,7 +273,7 @@ func (s Spec) Validate() error {
 	if s.ProfileMemory != "" && (!profileMemoryWork(s) || (FileRef{SHA256: s.ProfileMemory}).Validate() != nil) {
 		return reject("job_profile_invalid", errors.New("profile_memory requires an entry submission and SHA-256 identity"))
 	}
-	if err := validateDiagnosticSpec(s); err != nil {
+	if err := validateKeepOnFailure(s); err != nil {
 		return reject("job_diagnostics_invalid", err)
 	}
 	for _, target := range s.Targets {

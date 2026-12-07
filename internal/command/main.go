@@ -189,7 +189,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.StringVar(&queue.HealthNotify, "health-notify", os.Getenv("MYCE_HEALTH_NOTIFY"), "queue health notifier executable (--check and JSON stdin)")
 	f.StringVar(&queue.NotifyAllow, "notify-allow", os.Getenv("MYCE_NOTIFY_ALLOW"), "private hosts, addresses or CIDR ranges project completion receivers may use (comma-separated; default public addresses only)")
 	f.DurationVar(&queue.HealthStorageDelay, "health-storage-delay", myce.DefaultHealthStorageDelay, "storage unavailability duration before health alert")
-	f.DurationVar(&queue.CheckpointExpiryGrace, "checkpoint-expiry-grace", myce.DefaultCheckpointExpiryGrace, "legacy NAS checkpoint ownership reporting grace")
+	f.DurationVar(&queue.CheckpointExpiryGrace, "checkpoint-expiry-grace", myce.DefaultCheckpointExpiryGrace, "least retention for legacy local checkpoints")
 	f.DurationVar(&queue.FileRetention, "file-retention", myce.DefaultFileRetention, "terminal job input/result retention, default 72h (0 retains until explicit release)")
 	f.StringVar(&w.FileCacheRoot, "file-cache", "", "local reproducible file cache folder")
 	f.StringVar(&queue.Checkpoints, "checkpoints", "./checkpoints", "queue NAS checkpoint root")

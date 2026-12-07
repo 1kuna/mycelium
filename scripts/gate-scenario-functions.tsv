@@ -357,7 +357,7 @@ external_memory.go	recordExternalMemory
 external_memory.go	window
 failure_artifacts.go	capturesFailure
 failure_artifacts.go	retainFinalizationSummary
-failure_artifacts.go	validateDiagnosticSpec
+failure_artifacts.go	validateKeepOnFailure
 fairness.go	allowsMachine
 fairness.go	cloneProductionParityHosts
 fairness.go	decayed

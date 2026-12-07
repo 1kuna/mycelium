@@ -240,9 +240,6 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 			return retained(&r, 69, "queue_unavailable: submission unconfirmed; retry the saved key (cause: "+r.SubmitUnconfirmed+")")
 		}
 		r.JobID, r.Status = j.ID, j.State
-		for _, warning := range myce.CheckpointInputAdvisories(j) {
-			fmt.Fprintln(notices, "checkpoint input advisory: "+warning)
-		}
 		r.SubmissionReused = j.SubmissionReused
 		r.SubmitUnconfirmed = ""
 		r.RefusalCode, r.RefusalReason = "", ""

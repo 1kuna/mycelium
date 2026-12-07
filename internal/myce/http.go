@@ -93,10 +93,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	a.registerPriorityPolicy(mux)
 	a.registerProjectParity(mux)
 	a.registerFiles(mux)
-	mux.HandleFunc("GET /api/files/checkpoint-owners", func(w http.ResponseWriter, r *http.Request) {
-		owners, err := a.Queue.checkpointOwners(r.Context())
-		respond(w, owners, err)
-	})
 	a.registerAttemptFiles(mux)
 	mux.HandleFunc("POST /api/extensions", func(w http.ResponseWriter, r *http.Request) {
 		var e Extension
