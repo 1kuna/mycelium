@@ -52,7 +52,7 @@ func reconcileNativeAttempt(ctx context.Context, dir, identity string, members f
 		return err
 	}
 	var selected *workerStore
-	for _, path := range append(paths, filepath.Join(dir, "state.json"), filepath.Join(dir, "legacy-state.json")) {
+	for _, path := range append(paths, filepath.Join(dir, "state.json")) {
 		data, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue

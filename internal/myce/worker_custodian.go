@@ -644,7 +644,7 @@ func (w *Worker) initAttemptRuntime(stop context.Context, s *workerStore) error 
 	if w.EnvironmentRoot == "" {
 		w.EnvironmentRoot = filepath.Join(s.dir, "environment-cache")
 	}
-	w.environmentCache = &EnvironmentCache{Root: w.EnvironmentRoot, Limit: w.EnvironmentLimit, Clock: w.Clock, Fetch: w.fileCache.copyTo, ledger: w.Client.transferLedger, Run: w.environmentRun, sizeLimit: w.environmentSizeLimit, growToNeed: w.devEnvironmentSizing}
+	w.environmentCache = &EnvironmentCache{Root: w.EnvironmentRoot, Limit: w.EnvironmentLimit, Clock: w.Clock, Fetch: w.fileCache.copyTo, ledger: w.Client.transferLedger, sizeLimit: w.environmentSizeLimit, growToNeed: w.devEnvironmentSizing}
 	w.environmentCache.budget = w.diskBudget
 	w.environmentCache.references = w.environmentReferenced
 	if err := w.environmentCache.initStorage(); err != nil {
@@ -691,8 +691,6 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 	}
 	w.initInventoryProbe()
 	w.Client.Clock = w.Clock
-	w.Client.launchTimingWire = &atomic.Bool{}
-	w.Client.hostRAMGateWire = &atomic.Bool{}
 	w.Client.sharedWire = &atomic.Bool{}
 	w.rootMonitor = &workerRootMonitor{expected: map[string]string{}}
 	// Linux adoption requires the delegated worker leaf. Refuse before the first
@@ -740,11 +738,7 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 	if err != nil {
 		return err
 	}
-	isolation := w.custodianIsolation
-	if isolation == nil {
-		isolation = ownCustodianIsolation
-	}
-	cgroup, err := isolation(id)
+	cgroup, err := ownCustodianIsolation(id)
 	if err != nil {
 		return err
 	}

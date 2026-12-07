@@ -155,7 +155,7 @@ func checkQuietWorkerSpool(dir, session string) error {
 	children := map[string]bool{}
 	for _, entry := range entries {
 		name := entry.Name()
-		if name != "legacy-state.json" && !(strings.HasPrefix(name, "state-attempt-") && strings.HasSuffix(name, ".json")) {
+		if !strings.HasPrefix(name, "state-attempt-") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
 		var child workerState

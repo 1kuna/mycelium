@@ -225,5 +225,5 @@ func (w Worker) immediateCardStop(j Job, d MachineDevice) immediateMemoryStop {
 }
 
 func (w Worker) supportsMemoryStops() bool {
-	return w.custodianMemoryStop || w.Client.memoryStopWire != nil && w.Client.memoryStopWire.Load()
+	return w.Custodian == "" || w.custodianMemoryStop
 }

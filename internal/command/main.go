@@ -55,7 +55,7 @@ func Main() {
 		return
 	}
 	var resultErr *resultError
-	if errors.As(err, &resultErr) || len(args) > 0 && (args[0] == "_native-exec" || args[0] == "_inspect-custodian-handles") {
+	if errors.As(err, &resultErr) || len(args) > 0 && args[0] == "_native-exec" {
 		fmt.Fprintln(os.Stderr, err)
 	} else {
 		log.Print(err)
@@ -85,8 +85,6 @@ func dispatch(args []string, probe myce.MachineProbe, joiningDiscovery myce.Disc
 	}
 	name, options := args[0], args[1:]
 	switch name {
-	case "_inspect-custodian-handles":
-		return inspectCustodianHandlesCommand(options)
 	case "_native-exec":
 		if err := myce.NativeExec(options); err != nil {
 			return &ExitError{125, err}
@@ -136,8 +134,6 @@ func dispatch(args []string, probe myce.MachineProbe, joiningDiscovery myce.Disc
 		return adapterCommand(ctx, options, os.Stdout, os.Stderr)
 	case "extension":
 		return extensionCommand(options)
-	case "resolve-custodian-startup":
-		return resolveCustodianStartupCommand(options)
 	case "resolve-native":
 		return resolveNativeCommand(options)
 	case "install", "uninstall":

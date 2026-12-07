@@ -95,8 +95,8 @@ func yieldMatches(j *Job) bool {
 }
 
 // authorizeYieldStop answers previous-release workers, which ask before they
-// deliver a scarce-host stop. The stop is an ordinary move now: it is allowed
-// for the exact attempt the queue is stopping.
+// deliver a scarce-host stop. Current workers deliver it as an ordinary move.
+// Remove the route once no previous-release worker asks.
 func (q *Queue) authorizeYieldStop(ctx context.Context, r Result) (bool, error) {
 	allowed := false
 	err := q.updateRequest(ctx, func() error {
