@@ -55,7 +55,7 @@ func TestRemovedCommandsUseUnknownCommand(t *testing.T) {
 	for _, name := range []string{
 		"device", "doctor", "efficiency", "exclude", "job", "ledger", "usage",
 		"credential", "disable", "enable", "model", "profile", "reserve", "resident", "worker",
-		"fleet lease", "fleet checkpoint", "file holdings", "file release", "file pin",
+		"fleet", "file holdings", "file release", "file pin",
 		"host budget",
 	} {
 		t.Run(name, func(t *testing.T) {
