@@ -7,11 +7,6 @@ func modelRootLocalFilesystem(path string) bool {
 	return syscall.Statfs(path, &st) == nil && localLinuxFilesystem(uint64(st.Type))
 }
 
-func modelRootLocalFD(fd int) bool {
-	var st syscall.Statfs_t
-	return syscall.Fstatfs(fd, &st) == nil && localLinuxFilesystem(uint64(st.Type))
-}
-
 func localLinuxFilesystem(kind uint64) bool {
 	// Known local disk filesystems. Unknown/FUSE/network filesystems cannot
 	// establish local staging, even when absent from network mount inventory.
