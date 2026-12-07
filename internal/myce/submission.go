@@ -38,8 +38,7 @@ type submissionRecord struct {
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
 	// Last durable answer, retained after transactional job removal.
 	Job *Job `json:"job,omitempty"`
-	// The history transaction left only a replay receipt and transferred any
-	// remaining collection to RetiredJobFiles.
+	// The history transaction left only a replay receipt.
 	FileCustodyPruned bool `json:"file_custody_pruned,omitempty"`
 }
 
