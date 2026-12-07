@@ -39,8 +39,7 @@ type HealthAlert struct {
 	Delivered   bool             `json:"delivered"`
 	Mount       *HostMountHealth `json:"mount,omitempty"`
 	Stall       *AttemptStall    `json:"stall,omitempty"`
-	// Record fields. An empty State is a previous-release per-firing row; the
-	// next transaction folds those into records (migrateHealthEvents).
+	// Record fields.
 	State           string     `json:"state,omitempty"` // "open" or "closed"
 	FirstAt         *time.Time `json:"first_at,omitempty"`
 	LastAt          *time.Time `json:"last_at,omitempty"`
@@ -153,7 +152,7 @@ func (d HealthAlertDelivery) Summary() string {
 func (q *Queue) healthAlertDelivery() *HealthAlertDelivery {
 	d := &HealthAlertDelivery{Configured: q.s.Health.DeliveryConfigured}
 	for _, e := range q.s.Health.Events {
-		if healthAlertNotifies(e) && ((!e.Delivered && (e.State == "" || e.State == "open" || e.OpeningAttempted)) || (!e.ClosedDelivered && (e.Delivered || e.ClosingAttempted))) {
+		if healthAlertNotifies(e) && ((!e.Delivered && (e.State == "open" || e.OpeningAttempted)) || (!e.ClosedDelivered && (e.Delivered || e.ClosingAttempted))) {
 			d.Pending++
 		}
 	}
@@ -296,7 +295,7 @@ func (q *Queue) reconcileHealthRecords() {
 	}
 	for i := len(current) - 1; i >= 0; i-- {
 		r := current[i]
-		if !(r.Kind == "efficiency_regression" && retiredPredictionAlert(r.Reason)) && (r.State != "closed" || r.ClosedAt == nil || now.Sub(*r.ClosedAt) < HealthAlertRetention || healthAlertNotifies(r) && (r.Delivered || r.OpeningAttempted) && !r.ClosedDelivered) {
+		if (r.State != "closed" || r.ClosedAt == nil || now.Sub(*r.ClosedAt) < HealthAlertRetention || healthAlertNotifies(r) && (r.Delivered || r.OpeningAttempted) && !r.ClosedDelivered) {
 			continue
 		}
 		edit()
@@ -313,78 +312,7 @@ func (q *Queue) reconcileHealthRecords() {
 	}
 }
 
-// migrateHealthEvents folds previous-release per-firing rows (empty State) into
-// records, and rearms active conditions without a record so they reopen one in
-// this pass. Migrated history is closed at its last firing; undelivered history
-// stays in status unless its opening already has delivery custody.
-func (q *Queue) migrateHealthEvents() {
-	for key, c := range q.s.Health.Conditions {
-		if c.Active && c.Record == "" {
-			c.Active = false
-			q.s.Health.Conditions[key] = c
-		}
-	}
-	if !slices.ContainsFunc(q.s.Health.Events, func(e HealthAlert) bool { return e.State == "" }) {
-		return
-	}
-	var out []HealthAlert
-	index := map[string]int{}
-	for _, e := range q.s.Health.Events {
-		if e.State != "" {
-			index[healthAlertKey(e)] = len(out)
-			out = append(out, e)
-		}
-	}
-	created := map[string]bool{}
-	for _, e := range q.s.Health.Events {
-		if e.State != "" {
-			continue
-		}
-		key, at := healthAlertKey(e), e.At
-		i, ok := index[key]
-		if !ok {
-			n := e
-			n.State, n.Count, n.FirstAt, n.LastAt, n.ClosedAt, n.Delivered = "closed", 0, &at, &at, &at, true
-			i, index[key], created[key] = len(out), len(out), true
-			out = append(out, n)
-		}
-		r := &out[i]
-		r.Count++
-		if r.FirstAt == nil || at.Before(*r.FirstAt) {
-			r.FirstAt = &at
-		}
-		later := r.LastAt == nil || !at.Before(*r.LastAt)
-		if later {
-			r.LastAt = &at
-		}
-		if !created[key] {
-			continue // a previous-release firing on an existing record: count only
-		}
-		if later {
-			r.DeliveryID, r.At, r.Attempt, r.Recovery, r.Mount, r.ClosedAt = e.DeliveryID, e.At, e.Attempt, e.Recovery, e.Mount, &at
-		}
-		r.Delivered = r.Delivered && e.Delivered
-		r.ClosedDelivered = r.Delivered
-	}
-	q.s.Health.Events = out
-	for i := range out {
-		q.healthEventChanged(i)
-	}
-}
-
-// Prediction accuracy no longer drives a corrective action: placement uses the
-// last accepted duration and peak. Remove the old conditions and records too.
-func retiredPredictionAlert(metric string) bool {
-	return metric == "memory_prediction_relative_error" || metric == "duration_prediction_relative_error"
-}
-
 func (q *Queue) detectHealth() {
-	for key := range q.s.Health.Conditions {
-		if strings.HasPrefix(key, "efficiency/") || strings.HasPrefix(key, "learned-envelope/") {
-			delete(q.s.Health.Conditions, key)
-		}
-	}
-	q.migrateHealthEvents()
 	defer q.reconcileHealthRecords()
 	q.detectHostHygiene()
 	// Job-specific pressure conditions follow live demand, rather than growing
