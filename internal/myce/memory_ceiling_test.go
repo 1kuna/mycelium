@@ -128,7 +128,7 @@ func TestMemoryCeilingWorkerOOMIsCommandFailure(t *testing.T) {
 		if got.State != "failed" || got.Losses != 0 {
 			t.Fatalf("OOM treated as loss: %+v", got)
 		}
-		public, err := q.publicSnapshot()
+		public, err := q.publicStatusSnapshot(nil)
 		if err != nil {
 			t.Fatal(err)
 		}

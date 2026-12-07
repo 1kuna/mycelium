@@ -67,10 +67,6 @@ func observationRouteClass(r *http.Request) string {
 		return "page"
 	case "/api/status":
 		return "status"
-	case "/api/inspection":
-		return "inspection"
-	case "/api/usage":
-		return "usage"
 	case "/api/portability":
 		return "portability"
 	}
@@ -210,9 +206,6 @@ func admitObservationProjection(ctx context.Context) error {
 func deferredObservationProjection(r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
-	}
-	if r.URL.Path == "/api/usage" {
-		return true
 	}
 	if r.URL.Path == "/api/status" {
 		query := r.URL.Query()

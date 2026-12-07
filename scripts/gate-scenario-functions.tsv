@@ -21,8 +21,6 @@ advanced.go	foldAdvanced
 advanced.go	platformFits
 advanced.go	restoreCPUFallback
 advanced.go	validateCPUFallback
-alert_recovery.go	memoryRefusalEvidence
-alert_recovery.go	recoverHealthAlert
 application_progress.go	retainApplicationProgress
 application_progress.go	valid
 attempt_disk.go	attemptDiskLimitFailure

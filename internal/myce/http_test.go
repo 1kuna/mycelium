@@ -46,31 +46,6 @@ func TestClientHistoryStreaming(t *testing.T) {
 	}
 }
 
-func TestClientStatusAdviceStreamsWithoutChangingSpec(t *testing.T) {
-	const head = `{"jobs":[`
-	const evidence = `,"spec":{"env":{"next":"run myce exclude remove host=example"}},"revision":9007199254740993}],`
-	const rest = `{"hold":{"next":"run myce exclude remove host=example"}` + evidence + `"summary":{"operator_findings":["run myce resolve to check compatibility"]}}`
-	const want = head + `{"hold":{"next":"use the owner API to remove exclusion host=example"}` + evidence + `"summary":{"operator_findings":["run myce spec check --resolve FILE to check compatibility"]}}`
-	reader, writer := io.Pipe()
-	defer reader.Close()
-	out := &historySignalWriter{first: make(chan struct{})}
-	done := make(chan error, 1)
-	go func() { done <- copyJSONDocument(StatusJSONWriter{Writer: out}, reader) }()
-	if _, err := io.WriteString(writer, head); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-out.first:
-	case <-time.After(time.Second):
-		t.Fatal("status output buffered the document")
-	}
-	_, _ = io.WriteString(writer, rest)
-	_ = writer.Close()
-	if err := <-done; err != nil || out.String() != want {
-		t.Fatalf("status = %s, error = %v", out.String(), err)
-	}
-}
-
 type historySignalWriter struct {
 	bytes.Buffer
 	first chan struct{}

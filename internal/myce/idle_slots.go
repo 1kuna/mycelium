@@ -55,15 +55,6 @@ type SlotRefusal struct {
 	WouldFit  string             `json:"would_fit,omitempty"`
 }
 
-type SlotIdleInterval struct {
-	IdleSlotIdentity
-	Start  time.Time `json:"start"`
-	End    time.Time `json:"end"`
-	State  string    `json:"state"`
-	Reason string    `json:"reason,omitempty"`
-	SlotRefusal
-}
-
 // slotDemand is a job that uses the slot, and the plan's reason it isn't
 // starting on the slot's machine (empty when it fits there).
 type slotDemand struct {

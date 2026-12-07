@@ -1,15 +1,10 @@
 package myce
 
 import (
-	"bufio"
-	"bytes"
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"html/template"
-	"io"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -53,8 +48,6 @@ func jobReason(j *Job) (reason, next string) {
 		return j.Finding.What, j.Finding.Action
 	case hold != nil && hold.Reason != "":
 		return holdReason(hold), hold.Next
-	case hold == nil && j.HealthRecovery != nil:
-		return j.HealthRecovery.Summary, j.HealthRecovery.NextStep
 	}
 	idle := map[string]string{"queued": "waiting for a hypha to take this job", "running": "running now", "stopping": "waiting for this attempt to stop"}
 	if hold == nil && j.Reason != "" {
@@ -348,14 +341,6 @@ func (s *StatusStartup) text(now time.Time) string {
 	return fmt.Sprintf("%.0fs left to start", max(0, s.StartBy.Sub(now).Seconds()))
 }
 
-func (p CompactPaused) lines() []string {
-	head := fmt.Sprintf("paused %d %s: %s", p.Count, p.Project, compactLine(p.Reason))
-	if p.Next == "" {
-		return []string{head}
-	}
-	return []string{head, "  next: " + p.Next}
-}
-
 // summary is the hypha's one line after its ID.
 func (h CompactHypha) summary() string {
 	var ram, cpu string
@@ -488,113 +473,3 @@ async function refresh() {
 }
 setInterval(refresh, 5000);
 </script></body></html>`))
-
-// Previous releases' operator instructions name commands this CLI replaced.
-// Each rule rewrites one; stored evidence keeps the original wording.
-var adviceRules = []struct {
-	old  *regexp.Regexp
-	with string
-}{
-	{regexp.MustCompile("after repair clear it on the host with `myce device clear-quarantine [^`]+`, or reboot \\(a new boot clears it\\)"), "after repair, confirm work and cleanup have settled, then reboot the host"},
-	{regexp.MustCompile(regexp.QuoteMeta("run myce exclude remove ")), "use the owner API to remove exclusion "},
-	{regexp.MustCompile(regexp.QuoteMeta("myce exclude remove ")), "remove the exclusion via the owner API for "},
-	{regexp.MustCompile(regexp.QuoteMeta("myce resolve to check compatibility")), "myce spec check --resolve FILE to check compatibility"},
-}
-
-func StatusAdvice(text string) string {
-	for _, r := range adviceRules {
-		text = r.old.ReplaceAllLiteralString(text, r.with)
-	}
-	return text
-}
-
-// writeAll reports p consumed whole once its rendering succeeded.
-func writeAll(p []byte, err error) (int, error) {
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-// StatusJSONWriter rewrites only advice strings, keeping every other byte of
-// the document: field order, numbers and unknown fields.
-type StatusJSONWriter struct{ io.Writer }
-
-func (w StatusJSONWriter) Write(p []byte) (int, error) {
-	return writeAll(p, w.writeJSON(bytes.NewReader(p)))
-}
-
-func (w StatusJSONWriter) writeJSON(src io.Reader) error {
-	var pending bytes.Buffer
-	out := bufio.NewWriter(w.Writer)
-	decoder := json.NewDecoder(io.TeeReader(src, &pending))
-	decoder.UseNumber()
-	type frame struct {
-		object    bool
-		key       string
-		authored  bool // inside a spec, where any key is author text
-		expectKey bool
-	}
-	var stack []frame
-	var offset int64
-	err := readJSONDocument(decoder, func(token json.Token) error {
-		end := decoder.InputOffset()
-		raw := pending.Next(int(end - offset))
-		offset = end
-		var top *frame
-		if len(stack) > 0 {
-			top = &stack[len(stack)-1]
-		}
-		switch t := token.(type) {
-		case json.Delim:
-			if t == '{' || t == '[' {
-				f := frame{object: t == '{', expectKey: t == '{'}
-				if top != nil {
-					f.key, f.authored = top.key, top.authored || top.key == "spec"
-					top.expectKey = top.object
-				}
-				stack = append(stack, f)
-			} else {
-				stack = stack[:len(stack)-1]
-				if len(stack) > 0 {
-					stack[len(stack)-1].expectKey = stack[len(stack)-1].object
-				}
-			}
-		case string:
-			if top != nil && top.object && top.expectKey {
-				top.key, top.expectKey = t, false
-			} else {
-				if top != nil && !top.authored && statusAdviceFields[top.key] {
-					if rewritten := StatusAdvice(t); rewritten != t {
-						quoted, _ := json.Marshal(rewritten)
-						raw = append(bytes.Clone(raw[:bytes.IndexByte(raw, '"')]), quoted...)
-					}
-				}
-				if top != nil {
-					top.expectKey = top.object
-				}
-			}
-		default:
-			if top != nil {
-				top.expectKey = top.object
-			}
-		}
-		if _, err := out.Write(raw); err != nil {
-			return err
-		}
-		if pending.Len() == 0 {
-			return out.Flush()
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if _, err := pending.WriteTo(out); err != nil {
-		return err
-	}
-	return out.Flush()
-}
-
-var statusAdviceFields = map[string]bool{"next": true, "next_step": true, "action": true, "actions": true, "fix": true, "notes": true, "reason": true,
-	"operator_findings": true, "fleet_upgrade": true, "findings": true}
