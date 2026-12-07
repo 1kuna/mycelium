@@ -637,12 +637,7 @@ func TestSharedQueueMemberRetriesLaunchAcrossHandover(t *testing.T) {
 	if _, err := w.controlHandshake("/api/workers/started", execution, &result); err != nil || !result.OK {
 		t.Fatalf("Started did not authorize the original attempt: %v (last reply %+v, last check-in turn %q)", err, last, checkedIn)
 	}
-	var got *Job
-	err = next.client.RetryTransient(ctx, func(ctx context.Context, c Client) error {
-		var err error
-		got, err = c.GetJob(ctx, j.ID)
-		return err
-	}, nil)
+	got, err := next.client.GetJob(ctx, j.ID) // Reads retry transient failures.
 	if err != nil || got.Attempt != j.Attempt || got.Session != j.Session || got.StartedAt == nil || got.State != "running" {
 		t.Fatalf("successor did not start the original attempt: %v", err)
 	}

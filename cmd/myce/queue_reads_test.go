@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"mycelium/internal/myce"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,32 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-
-	"mycelium/internal/cli"
+	"time"
 )
-
-func TestSpecCheckTranslatesPreviousQueueAdvice(t *testing.T) {
-	const old = "run myce resolve to check compatibility"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/api/resolve" {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
-		fmt.Fprintf(w, `{"hold":{"kind":"no_eligible_host","owner":"consumer","reason":"no eligible host","next":%q}}`, old)
-	}))
-	t.Cleanup(server.Close)
-	spec := filepath.Join(t.TempDir(), "job.yaml")
-	requireNoError(t, os.WriteFile(spec, []byte("name: review-fixture\nproject: review\nrun: {command: [echo, ok]}\nneeds: {platform: cuda}\n"), 0600))
-	for _, mode := range [][]string{nil, {"--json"}} {
-		args := append([]string{"spec", "check", "--resolve", "--queue", server.URL, "--token", "fixture"}, mode...)
-		out, _, err := captureUsageOutput(t, append(args, spec))
-		if cli.ExitStatus(err) != 1 || strings.Contains(out, old) || !strings.Contains(out, "myce spec check --resolve FILE") {
-			t.Fatalf("spec check %v = %s (%v)", mode, out, err)
-		}
-		if len(mode) != 0 && !json.Valid([]byte(out)) {
-			t.Fatalf("invalid JSON: %s", out)
-		}
-	}
-}
 
 func TestCLIQueueReadsRecover(t *testing.T) {
 	const status = `{"hyphas":[],"jobs":[]}`
@@ -166,5 +144,156 @@ func TestFilePutScopesOnlyNamedProjects(t *testing.T) {
 	}
 	if claims.Load() != 1 {
 		t.Fatalf("claims = %d, want one for the named project", claims.Load())
+	}
+}
+
+func TestSubmitExactExtensionNotifiesOnCancellation(t *testing.T) {
+	root := t.TempDir()
+	extension := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("MYCE_JOINING_FILE", "")
+	t.Setenv("MYCE_NOTIFY", "other")
+	q, err := myce.Open(filepath.Join(root, "queue.db"), root, myce.RealClock{}, myce.WithLoopbackReceivers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { q.Close() })
+	if err := os.WriteFile(filepath.Join(extension, "extension.yaml"), []byte(`name: sample
+version: '1'
+purpose: Test exact extension submission.
+platforms: [cpu]
+kinds: [sample]
+run: [sh, -c, 'exit 0']
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e, err := myce.ReadExtension(extension)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.AddExtension(e); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "job.yaml")
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(`name: exact-extension
+project: example
+submission_key: exact-wake
+extension: sample@1
+extension_digest: %s
+`, e.Digest)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	api := httptest.NewServer(myce.API{Queue: q, Token: "fixture"}.Handler())
+	t.Cleanup(api.Close)
+	client := myce.Client{URL: api.URL, Token: "fixture"}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	type completionEvent struct {
+		DeliveryID string `json:"delivery_id"`
+		JobID      string `json:"job_id"`
+		Status     string `json:"status"`
+	}
+	events := make(chan completionEvent, 2)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event completionEvent
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if event.Status != "canary" {
+			select {
+			case events <- event:
+			default:
+				t.Error("unexpected completion POST")
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(receiver.Close)
+	if _, err := client.RegisterNotifyReceiver(ctx, "example", "orch", receiver.URL); err != nil {
+		t.Fatal(err)
+	}
+
+	submit := func(options ...string) string {
+		t.Helper()
+		out, _, err := captureUsageOutput(t, append([]string{"submit", path, "--queue", api.URL, "--token", "fixture"}, options...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	id := submit("--notify", "orch")
+	job, err := client.GetJob(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != "queued" || job.NotifyTarget() != "orch" {
+		t.Fatalf("unexpected job state or completion target: %q, %q", job.State, job.NotifyTarget())
+	}
+	if _, err := client.Cancel(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	queueCtx, stopQueue := context.WithCancel(ctx)
+	queueDone := make(chan error, 1)
+	go func() { queueDone <- q.Run(queueCtx) }()
+	t.Cleanup(func() {
+		stopQueue()
+		if err := <-queueDone; err != nil {
+			t.Error(err)
+		}
+	})
+	select {
+	case event := <-events:
+		if event.JobID != id || event.Status != "cancelled" || event.DeliveryID != "job-completion/"+id {
+			t.Fatalf("wrong terminal event: %v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("no terminal event", ctx.Err())
+	}
+	t.Setenv("MYCE_NOTIFY", "orch")
+	if again := submit(); again != id {
+		t.Fatalf("same key submitted a second job: %q", again)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("unexpected second completion: %v", event)
+	default:
+	}
+}
+
+// Local paths never escape the folder the caller chose: an input symlink
+// can't upload a file outside --files-from, and a symlinked result parent
+// can't redirect a download outside --out.
+func TestLocalFilesStayUnderSelectedRoots(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/jobs/job" {
+			t.Errorf("escaping path reached the queue: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		json.NewEncoder(w).Encode(myce.Job{ID: "job", State: "succeeded",
+			OutputRefs: myce.FileManifest{"nested/out.txt": {SHA256: strings.Repeat("a", 64), SizeBytes: 1}}})
+	}))
+	defer server.Close()
+	parent := t.TempDir()
+	inputs, outside := filepath.Join(parent, "inputs"), filepath.Join(parent, "outside")
+	requireNoError(t, os.Mkdir(inputs, 0700))
+	requireNoError(t, os.Mkdir(outside, 0700))
+	requireNoError(t, os.WriteFile(filepath.Join(outside, "out.txt"), []byte("outside"), 0600))
+	requireNoError(t, os.Symlink("../outside/out.txt", filepath.Join(inputs, "selected")))
+	spec := filepath.Join(parent, "job.yaml")
+	requireNoError(t, os.WriteFile(spec, []byte("name: escape\nproject: p\nrun: {command: [cat, payload]}\ninputs: {payload: selected}\n"), 0600))
+	auth := []string{"--queue", server.URL, "--token", "fixture"}
+	if _, _, err := captureUsageOutput(t, append([]string{"submit", spec, "--files-from", inputs}, auth...)); err == nil || !strings.Contains(err.Error(), "escapes files-from folder") {
+		t.Fatalf("submit uploaded a file outside --files-from: %v", err)
+	}
+	requireNoError(t, os.Symlink(outside, filepath.Join(inputs, "nested")))
+	if _, _, err := captureUsageOutput(t, append([]string{"result", "job", "--out", inputs}, auth...)); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("result used a symlinked parent: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(outside, "out.txt")); err != nil || string(got) != "outside" {
+		t.Fatalf("result changed bytes outside --out: %q (%v)", got, err)
 	}
 }

@@ -426,21 +426,6 @@ func (c Client) watchProgress(ctx context.Context, method, path string) error {
 // avoiding nested retries that conceal overload or consume its whole deadline.
 func (c Client) WithoutRetries() Client { c.singleAttempt = true; return c }
 
-// RetryTransient runs a replay-safe operation under one owner deadline. The
-// operation must reconcile uploads/accepted results rather than replaying a
-// mutation blindly. No retry count or installation-specific timeout is imposed.
-// report receives each transient cause before the learned, Retry-After-aware
-// pause. The operation's client disables nested retry loops.
-func (c Client) RetryTransient(ctx context.Context, operation func(context.Context, Client) error, report func(error, time.Duration)) error {
-	return c.retryOperation(ctx, operation, retryTransient, report)
-}
-
-// retryObservation applies the wait policy to an idempotent read. In particular,
-// an HTTP 5xx can interrupt observation without invalidating an accepted job.
-func (c Client) retryObservation(ctx context.Context, read func(context.Context, Client) error) error {
-	return c.retryOperation(ctx, read, RetryStatusRead, nil)
-}
-
 func (c Client) retryOperation(ctx context.Context, operation func(context.Context, Client) error, retryable func(error) bool, report func(error, time.Duration)) error {
 	ctx, cancel := c.apiContext(ctx)
 	defer cancel()

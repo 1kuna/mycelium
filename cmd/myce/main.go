@@ -1,5 +1,5 @@
 package main
 
-import "mycelium/internal/cli"
+import "mycelium/internal/command"
 
-func main() { cli.Main() }
+func main() { command.Main() }

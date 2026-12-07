@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"mycelium/internal/cli"
+	"mycelium/internal/command"
 	"mycelium/internal/myce"
 )
 
@@ -58,7 +58,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 	}
 	t.Run("invalid host device action", func(t *testing.T) {
 		stdout, stderr, err := captureUsageOutput(t, []string{"host", "device", "invalid", "--token", token})
-		if cli.ExitStatus(err) != 2 || strings.Contains(stdout+stderr, token) {
+		if command.ExitStatus(err) != 2 || strings.Contains(stdout+stderr, token) {
 			t.Fatal("expected an unknown command error with the credential omitted")
 		}
 	})
@@ -67,7 +67,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 // Temp files avoid blocking on a pipe when a command prints a large FlagSet.
 func captureUsageOutput(t *testing.T, args []string) (string, string, error) {
 	t.Helper()
-	return captureCLIOutput(t, func() error { return cli.Run(args) })
+	return captureCLIOutput(t, func() error { return command.Run(args) })
 }
 
 func captureJoiningOutput(t *testing.T, command func() error) string {
