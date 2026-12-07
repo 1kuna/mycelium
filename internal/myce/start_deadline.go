@@ -225,8 +225,7 @@ func (q *Queue) expireStartDeadline(j *Job, now time.Time) {
 	if !expired(j.Spec.StartBy, now) && !executionExpired && !giveUp {
 		return
 	}
-	// Only a queued window that ran out plans: waiting for room pauses it.
-	var plan placement.Plan
+	var plan placement.Plan // Only a queued window that ran out plans.
 	if j.State == "queued" {
 		var starts map[string]bool
 		plan, starts = q.startPlan()

@@ -43,9 +43,7 @@ func (q *Queue) jobDue(j *Job) (due time.Time) {
 			at(j.Pause.Until)
 		}
 	}
-	// The start window counts only while expireStartDeadline can act on it.
-	// A parent waiting on children, a paused window or an absolute refusal
-	// awaiting its report comes due again when its own row changes.
+	// Only a window expireStartDeadline can act on; others wait for their row.
 	if live && q.startupPending(j) && !(j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "") {
 		at(j.Spec.StartBy)
 	}
@@ -57,9 +55,8 @@ func (q *Queue) jobDue(j *Job) (due time.Time) {
 	return
 }
 
-// machineDue reports whether a machine's owner-signal or inventory freshness,
-// a handover, a restart without a report, or silence past its loss timeout
-// may act now.
+// machineDue reports whether a machine's freshness, handover, unreported
+// restart or silence past its loss timeout may act now.
 func (q *Queue) machineDue(m *Machine, now time.Time) bool {
 	if a := machineAvailability(m); a != nil && a.Available && (a.Mode == "daily" || a.Signals.Laptop) && !hostAvailabilityFresh(m, now) {
 		return true
@@ -74,10 +71,8 @@ func (q *Queue) machineDue(m *Machine, now time.Time) bool {
 }
 
 // applyDue applies every clock fence due at the member's clock reading, in
-// the fleet pass's order. Rows this member touched are timed first, so a
-// request's own edits and the job it names are checked at its own reading. A
-// job another condition still holds (a quiet network, a pending release)
-// stays due.
+// the fleet pass's order, timing this member's touched rows first. A job
+// another condition still holds (a quiet network, a release) stays due.
 func (q *Queue) applyDue(assess func(time.Time)) {
 	if q.stopping.Load() {
 		return
