@@ -50,7 +50,6 @@ func installSyntheticWorkerHost() {
 		return &processMemoryProbe{OwnedResident: func(map[int]string) (uint64, int, error) { return 0, 1, nil }}
 	}
 	workerMemoryRSS = nil
-	workerLivenessCPU = nil
 	workerResourceCPU = nil
 	workerIOPressure = nil
 	probeguard.Before = func() { panic("test invoked a real hardware probe; inject a fake") }

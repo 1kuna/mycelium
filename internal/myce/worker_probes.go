@@ -40,8 +40,6 @@ type WorkerProbeDefaults struct {
 	// Nil disables per-attempt process sampling on hosts without cgroups.
 	ProcessMemory    func() *processMemoryProbe
 	DevProcessMemory func() *processMemoryProbe
-	// Nil disables process-tree CPU observation; cgroup accounting remains available.
-	ProcessCPU func(context.Context, int, string) (float64, string, error)
 	// Nil disables host I/O pressure and sampled per-attempt process-tree CPU.
 	IOPressure  func(Clock) *IOPressure
 	ResourceCPU func(context.Context, map[int]string, map[string]float64) (float64, error)
@@ -71,7 +69,6 @@ func SetWorkerProbeDefaults(p WorkerProbeDefaults) {
 	workerProcessMemory = p.ProcessMemory
 	workerDevProcessMemory = p.DevProcessMemory
 	workerMemoryRSS = p.MemoryRSS
-	workerLivenessCPU = p.ProcessCPU
 	workerIOPressure = p.IOPressure
 	workerResourceCPU = p.ResourceCPU
 	extensionIdentityProbe = p.Identity

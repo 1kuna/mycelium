@@ -19,7 +19,7 @@ type acceleratorBackend struct {
 	processFootprint                  bool
 	memoryCommand, memorySelectorFlag string
 	liveFreeMemory                    func(context.Context, func(context.Context, string, ...string) ([]byte, error)) (float64, error)
-	attemptMemory                     func(Worker, context.Context, map[int]bool, memoryFS, *float64, ...map[int]bool) (float64, bool, error)
+	attemptMemory                     func(Worker, context.Context, map[int]bool, memoryFS) (float64, error)
 
 	hostOS, hostArch          string
 	telemetryPendingSource    string
