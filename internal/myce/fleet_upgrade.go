@@ -13,13 +13,9 @@ import (
 	"time"
 )
 
-// One rollout path (MY-21, MY-35, MY-49), the sequence the per-host release
-// rollouts proved: for each host in turn, drain it, wait for its running work,
-// let each Mycelium service on it fetch, verify and swap in the approved
-// release and restart, check health, resume the drain, then advance. The
-// queue's own host goes last. An unhealthy result stops advancement. A worker
-// refusal proven to precede replacement can leave that host drained while a
-// protocol-compatible rollout continues. The operation lives in queue state.
+// One managed rollout (MY-21, MY-35, MY-49). The queue activates first and
+// serves previous-release workers (MY-42). Workers then replace and verify
+// their services one at a time under the new queue's admission policy.
 type FleetUpgradeStatus struct {
 	// Host names the one worker host a scoped operation updates (#2140).
 	Host      string            `json:"host,omitempty"`
@@ -66,7 +62,6 @@ type fleetUpgrade struct {
 	CreatedAt    time.Time           `json:"created_at,omitempty"`
 }
 type fleetUpgradeHost struct {
-	StartRevisited     bool        `json:"start_revisited,omitempty"`
 	StartBefore        []Execution `json:"start_before,omitempty"`
 	StartAccepted      string      `json:"start_accepted,omitempty"`
 	StartProbe         string      `json:"start_probe,omitempty"`
@@ -206,8 +201,12 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 			return fleetError("fleet_downgrade_refused")
 		}
 		queue := q.fleetQueueSnapshot()
-		if queue == nil || !q.fleetProofFresh(queue.Proof) {
-			return q.fleetProofRefusal("fleet_queue_unmanaged")
+		var proof *FleetRuntimeProof
+		if queue != nil {
+			proof = queue.Proof
+		}
+		if !q.fleetProofFresh(proof) {
+			return &HTTPError{Status: 409, Code: "fleet_queue_unmanaged", Message: "queue: " + q.fleetProofGap(proof)}
 		}
 		a, err := approved.Manifest.Select(queue.OS, queue.Arch)
 		if err != nil {
@@ -222,7 +221,6 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 		u := &fleetUpgrade{Scope: request.Host, Urgency: request.Urgency, Operation: ID(), Revision: 1, Release: *approved, PublisherKey: bytes.Clone(q.s.EnrollmentReleaseKey), State: "running", CreatedAt: q.clock.Now()}
 		byHost := map[string]*fleetUpgradeHost{queue.Host: {FleetHostStatus: FleetHostStatus{Host: queue.Host, Phase: "pending"}, Queue: true, QueueDone: q.fleetCurrent(queue.Proof, queue.OS, queue.Arch)}}
 		if request.Host != "" {
-
 			if queue.Host == request.Host {
 				byHost[queue.Host].Queue, byHost[queue.Host].QueueDone = false, false
 			} else {
@@ -246,42 +244,15 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 				fleetOutOfScope(h, request.Host, previous)
 				continue
 			}
-			if reason := q.fleetWorkerFailure(m, approved); reason != "" && request.Host != "" {
-
-				why := q.fleetProofGap(m.Fleet)
-				if reason == "worker_runtime_unavailable" {
-					why = q.fleetInitialRuntimeReason(m)
+			if request.Host != "" && q.fleetUnavailable(h) == "" {
+				if reason := q.fleetWorkerFailure(m, approved); reason != "" && reason != "worker_runtime_unavailable" {
+					return &HTTPError{Status: 409, Code: "fleet_" + reason, Message: fmt.Sprintf("worker %s on host %s: %s", m.ID, h.Host, reason)}
 				}
-				if why == "" {
-					why = reason
-				}
-				return &HTTPError{Status: 409, Code: "fleet_" + reason, Message: fmt.Sprintf("worker %s on host %s: %s", m.ID, h.Host, why)}
-			} else if reason != "" {
-				if reason == "worker_runtime_unavailable" && !q.maintenanceBlocked(h.Host) {
-					h.Phase, h.Outcome = "deferred", FleetHostDeferred
-					h.DeferredReason = q.fleetInitialRuntimeReason(m)
-					h.Wait = "managed worker unavailable before update: " + h.DeferredReason + "; will revisit in this operation"
-					h.Policy, h.Before, h.ProgressAt = q.s.HostMaintenance[h.Host], cloneFleetProof(m.Fleet), q.clock.Now()
-					continue
-				}
-				if !q.maintenanceBlocked(h.Host) {
-					if reason == "worker_unmanaged" {
-						return q.fleetProofRefusal("fleet_worker_unmanaged")
-					}
-					return fleetError("fleet_" + reason)
-				}
-
-				h.Phase, h.Failure = "skipped", reason
-				h.Wait = "out of service without a usable runtime proof; rerun myce fleet upgrade once it is back"
-				continue
 			}
-			h.WorkerDone = q.fleetCurrent(m.Fleet, m.CapabilityProfile.OS, m.CapabilityProfile.Arch)
-
-			if h.WorkerDone && previous != nil {
+			if previous != nil {
 				for _, old := range previous.Hosts {
-					if old.Host == h.Host && old.StartIdentity != "" && !old.WorkerDone {
-						h.WorkerDone = false
-						h.StartIdentity = fleetHealthIdentity(m.Fleet)
+					if old.Host == h.Host && !old.WorkerDone {
+						h.StartIdentity = old.StartIdentity
 					}
 				}
 			}
@@ -305,18 +276,9 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 			if policy := q.s.HostMaintenance[h.Host]; policy.Mode == "drained" && policy.DrainOwner != "" && abandoned[policy.DrainOwner] {
 				h.Policy, h.Owned = policy, true
 			}
-			if h.Phase == "pending" && (h.Machine == "" || h.WorkerDone) && (!h.Queue || h.QueueDone) {
-				h.Phase, h.Wait = "complete", "already on the release"
-				if h.Owned {
-					h.Phase, h.Wait = "verified", ""
-				}
-			}
 			u.Hosts = append(u.Hosts, h)
 		}
 		sort.Slice(u.Hosts, func(i, j int) bool { return u.Hosts[i].Host < u.Hosts[j].Host })
-		if !slicesContainsPhase(u.Hosts, "pending") && !slicesContainsPhase(u.Hosts, "verified") && !slicesContainsPhase(u.Hosts, "deferred") {
-			u.State = "complete"
-		}
 		q.s.FleetSuperseded = nil
 		q.s.FleetUpgrade = u
 		out = q.fleetUpgradeStatus()
@@ -410,19 +372,6 @@ func (q *Queue) fleetWorkerFailure(m *Machine, release *EnrollmentRelease) strin
 		return "worker_runtime_unavailable"
 	}
 	return ""
-}
-
-func (q *Queue) fleetInitialRuntimeReason(m *Machine) string {
-	if m == nil || m.Fleet == nil {
-		return "worker_runtime_unavailable: waiting for the managed worker's runtime proof"
-	}
-	if reason := fleetProofFailure(m.Fleet); reason != "" {
-		return "worker_runtime_unavailable: " + reason
-	}
-	if m.Fleet.Session != m.Session {
-		return "worker_runtime_unavailable: waiting for the managed worker's current session proof"
-	}
-	return fmt.Sprintf("worker_runtime_unavailable: proof age %.1fs exceeds freshness bound %.1fs", q.clock.Now().Sub(m.Fleet.ObservedAt).Seconds(), q.fleetProofBound(m.Fleet).Seconds())
 }
 
 func fleetProofReady(p *FleetRuntimeProof) bool {
@@ -522,13 +471,52 @@ func (q *Queue) fleetDrainTemporary(host string) bool {
 	return false
 }
 
-// fleetSelectHost picks the next pending host: hosts idle now first, hosts
-// running production after, the queue's host last. A normal update leaves a
-// host enabled while draining it would strand open production work (#1387).
+// A worker may be temporarily unavailable even though it is still enrolled.
+// Use check-in freshness independently of whether it can prove its runtime.
+func (q *Queue) fleetUnavailable(h *fleetUpgradeHost) string {
+	if q.maintenanceBlocked(h.Host) && (!h.Owned || !q.fleetPolicyMatches(h)) {
+		return "worker_maintenance"
+	}
+	m := q.s.Machines[h.Machine]
+	if q.unreported[h.Machine] || !q.workerFresh(m, q.clock.Now()) {
+		return "worker_offline"
+	}
+	return ""
+}
+
+func (h *fleetUpgradeHost) awaitingWorker() bool {
+	return h.Phase == "deferred" && (h.DeferredReason == "worker_offline" || h.DeferredReason == "worker_maintenance" ||
+		h.DeferredReason == "worker_runtime_unavailable")
+}
+
+func (q *Queue) fleetDeferWorker(h *fleetUpgradeHost, reason string) {
+	if j := q.s.Jobs[h.StartProbe]; j != nil && !terminal(j.State) {
+		q.cancelJob(j)
+	}
+	h.StartProbe, h.StartCapacityUntil = "", nil
+	h.Owned = h.Owned && q.fleetPolicyMatches(h)
+	h.Phase, h.Outcome, h.DeferredReason = "deferred", FleetHostDeferred, reason
+	h.Wait, h.ProgressAt = "will resume after a healthy check-in with admission enabled", q.clock.Now()
+}
+
+// Select available workers after queue activation. Idle hosts go before
+// busy ones, and hosts running production go last.
 func (q *Queue) fleetSelectHost(u *fleetUpgrade) *fleetUpgradeHost {
 	var pending []*fleetUpgradeHost
 	for _, h := range u.Hosts {
 		if h.Phase == "pending" {
+			if h.Machine == "" || h.WorkerDone {
+				h.Phase = "verified"
+				return h
+			}
+			if reason := q.fleetUnavailable(h); reason != "" {
+				q.fleetDeferWorker(h, reason)
+			}
+		}
+		if h.awaitingWorker() && (q.fleetUnavailable(h) != "" || q.fleetWorkerFailure(q.s.Machines[h.Machine], &u.Release) != "") {
+			continue
+		}
+		if h.Phase == "pending" || h.awaitingWorker() {
 			pending = append(pending, h)
 		}
 	}
@@ -539,9 +527,6 @@ func (q *Queue) fleetSelectHost(u *fleetUpgrade) *fleetUpgradeHost {
 	}
 	sort.SliceStable(pending, func(i, j int) bool {
 		a, b := pending[i], pending[j]
-		if a.Queue != b.Queue {
-			return !a.Queue
-		}
 		if (a.StartIdentity != "") != (b.StartIdentity != "") {
 			return a.StartIdentity != "" // Retry unaccepted current bytes first.
 		}
@@ -555,24 +540,35 @@ func (q *Queue) fleetSelectHost(u *fleetUpgrade) *fleetUpgradeHost {
 	})
 	critical := fleetUrgency(u.Urgency) == "critical"
 	for _, h := range pending {
+		m := q.s.Machines[h.Machine]
+		if reason := q.fleetWorkerFailure(m, &u.Release); reason != "" {
+			if reason == "worker_runtime_unavailable" {
+				q.fleetDeferWorker(h, reason)
+				continue
+			}
+			h.Phase = "worker_preflight"
+			q.fleetStop(h, reason)
+			return nil
+		}
+		h.Phase, h.Outcome, h.DeferredReason = "pending", "", ""
+		u.State = "running"
+		if q.fleetCurrent(m.Fleet, m.CapabilityProfile.OS, m.CapabilityProfile.Arch) {
+			if h.StartIdentity == "" {
+				h.WorkerDone, h.Phase = true, "verified"
+				return h
+			}
+			h.StartIdentity = fleetHealthIdentity(m.Fleet)
+		} else {
+			h.StartIdentity = ""
+		}
+		if !critical && q.deferFleetRunningBatch(h) {
+			if u.State == "stopped" {
+				return nil
+			}
+			continue
+		}
 		wait := ""
-		failure := ""
-		if h.Machine != "" && !h.WorkerDone {
-			failure = q.fleetWorkerFailure(q.s.Machines[h.Machine], &u.Release)
-		}
-		if failure != "" && !h.Owned && q.maintenanceBlocked(h.Host) {
-			// Taken out of service while waiting: leave it, visibly.
-			h.Phase, h.Failure, h.ProgressAt = "skipped", failure, q.clock.Now()
-			h.Wait = "out of service without a usable runtime proof; rerun myce fleet upgrade once it is back"
-			continue
-		}
-		if h.Queue && q.fleetOthersPending(u, h) {
-			wait = "the queue's host goes last"
-		} else if failure != "" {
-			wait = "waiting for a fresh worker runtime proof"
-		} else if !critical && q.deferFleetRunningBatch(h) {
-			continue
-		} else if reason := q.productionDrainBlocker(h.Host); reason != "" && !critical && !h.Owned && !q.maintenanceBlocked(h.Host) {
+		if reason := q.productionDrainBlocker(h.Host); reason != "" && !critical && !h.Owned {
 			if adoptionReason := q.fleetAdoptionReason(h); adoptionReason != "" {
 				wait = "waiting for open production work: " + reason + "; host admission remains enabled; takeover unavailable: " + adoptionReason
 			}
@@ -587,14 +583,10 @@ func (q *Queue) fleetSelectHost(u *fleetUpgrade) *fleetUpgradeHost {
 	return nil
 }
 
-// fleetBeginHost drains a selected host. An operator's drain or disable stays
-// theirs: the operation updates the host but never resumes it.
+// Begin worker replacement under the existing admission and custody fences.
 func (q *Queue) fleetBeginHost(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 	h.Phase, h.ProgressAt = "draining", q.clock.Now()
-	if h.Queue && h.WorkerDone || q.fleetAdoptionReason(h) == "" {
-		// Once its worker is accepted, replacing only the queue service
-		// cannot replace that worker's command owners. Keep those jobs;
-		// fleetDrain still waits for model HTTP calls/streams to finish.
+	if q.fleetAdoptionReason(h) == "" {
 		h.Takeover = true
 		h.Policy = q.s.HostMaintenance[h.Host]
 		return true
@@ -613,7 +605,6 @@ func (q *Queue) fleetBeginHost(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 			return false
 		}
 		h.Owned = true
-	case "drained", "disabled":
 	default:
 		q.fleetStop(h, "maintenance_unavailable")
 		return false
@@ -647,7 +638,7 @@ func (q *Queue) deferFleetRunningBatch(h *fleetUpgradeHost) bool {
 			return true
 		}
 	}
-	h.Owned, h.Takeover, h.StartRevisited = false, false, true
+	h.Owned, h.Takeover = false, false
 	h.Policy = q.s.HostMaintenance[h.Host]
 	h.Phase, h.Outcome = "deferred", FleetHostDeferred
 	h.TakeoverWait, h.DeferredReason = adoptionReason, adoptionReason
@@ -660,83 +651,68 @@ func (q *Queue) deferFleetRunningBatch(h *fleetUpgradeHost) bool {
 // are inspected here. Hashing, signature checks and manager probes stay outside.
 func (q *Queue) maintainFleetUpgrade() {
 	u := q.s.FleetUpgrade
-	if u == nil || u.State != "running" {
+	if u == nil || (u.State != "running" && u.State != "complete") {
 		return
 	}
-	// Deferred hosts keep their exact policy/process/probe fences while other
-	// hosts advance. Unhealthy evidence still stops the entire operation.
+	h := q.fleetActiveHost()
+	if h == nil && u.State == "running" {
+		for _, host := range u.Hosts {
+			if host.Queue && !host.QueueDone && host.Phase == "pending" {
+				now := q.clock.Now()
+				host.Phase, host.StepAt, host.ProgressAt = "queue_update", now, now
+				h = host
+				break
+			}
+		}
+	}
+	if h != nil && (h.Phase == "queue_update" || h.Phase == "queue_health") {
+		q.fleetVerifyQueue(h)
+		return
+	}
+
+	// Availability deferrals owe new work once the worker returns. A probe
+	// deferred for measured capacity still belongs to its exact runtime.
 	awaitingProof := map[*fleetUpgradeHost]bool{}
 	for _, deferred := range u.Hosts {
-		if deferred.Phase != "deferred" {
+		if u.State != "running" || deferred.Phase != "deferred" || deferred.StartProbe == "" {
+			continue
+		}
+		if reason := q.fleetUnavailable(deferred); reason != "" {
+			q.fleetDeferWorker(deferred, reason)
 			continue
 		}
 		if !q.fleetPolicyMatches(deferred) {
 			q.fleetStop(deferred, "maintenance_changed")
 			return
 		}
-		m := q.s.Machines[deferred.Machine]
-		if deferred.StartIdentity == "" {
-			// This host was unavailable before any update began. Its retained
-			// managed proof is history, not an upgraded-runtime acceptance fence.
-			// Fresh health is required before issuing any update instruction.
-			if reason := q.fleetWorkerFailure(m, &u.Release); reason == "worker_target_incompatible" || reason == "worker_downgrade_refused" {
-				q.fleetStop(deferred, reason)
-				return
-			}
-			continue
-		}
-		if !q.fleetDeferredStartProofReady(deferred, m) {
+		if !q.fleetDeferredStartProofReady(deferred, q.s.Machines[deferred.Machine]) {
 			if u.State == "stopped" {
 				return
 			}
 			awaitingProof[deferred] = true
 		}
 	}
-	h := q.fleetActiveHost()
 	if h == nil {
 		h = q.fleetSelectHost(u)
 		if h == nil {
-			pending := slicesContainsPhase(u.Hosts, "pending")
-			nonQueuePending := slices.ContainsFunc(u.Hosts, func(host *fleetUpgradeHost) bool { return host.Phase == "pending" && !host.Queue })
+			if u.State != "running" || slicesContainsPhase(u.Hosts, "pending") {
+				return
+			}
 			waitingForStart := false
 			for _, deferred := range u.Hosts {
-				if deferred.Phase != "deferred" {
+				if deferred.Phase != "deferred" || deferred.StartProbe == "" {
 					continue
 				}
-				initial := deferred.StartIdentity == ""
-				if pending && (!initial || nonQueuePending) || initial && deferred.StartRevisited {
-					continue
-				}
-				if !initial {
-					ready, waiting := q.fleetReturnToStart(deferred, awaitingProof[deferred])
-					waitingForStart = waitingForStart || waiting
-					if !ready {
-						continue
-					}
-				}
-				deferred.StartRevisited = true
-				if initial {
-					m := q.s.Machines[deferred.Machine]
-					if q.fleetWorkerFailure(m, &u.Release) != "" {
-						deferred.DeferredReason = q.fleetInitialRuntimeReason(m)
-						deferred.Wait = "managed worker still deferred before update: " + deferred.DeferredReason
-						continue
-					}
-					deferred.Outcome, deferred.DeferredReason = "", ""
-					deferred.Phase = "pending"
-					// Current bytes still need a start proof after an initially
-					// unhealthy/stale service recovers; do not reinstall them.
-					if q.fleetCurrent(m.Fleet, m.CapabilityProfile.OS, m.CapabilityProfile.Arch) {
-						deferred.StartIdentity = fleetHealthIdentity(m.Fleet)
-					}
-				} else {
+				ready, waiting := q.fleetReturnToStart(deferred, awaitingProof[deferred])
+				waitingForStart = waitingForStart || waiting
+				if ready {
 					deferred.Phase, deferred.StepAt = "worker_start", q.clock.Now()
+					h = deferred
+					break
 				}
-				h = deferred
-				break
 			}
 			if h == nil {
-				if !pending && !waitingForStart {
+				if !waitingForStart {
 					q.fleetFinishDeferred(u)
 				}
 				return
@@ -746,7 +722,13 @@ func (q *Queue) maintainFleetUpgrade() {
 			return
 		}
 	}
-	if !q.fleetPolicyMatches(h) {
+	if h.Phase == "draining" || h.Phase == "worker_start" {
+		if reason := q.fleetUnavailable(h); reason != "" {
+			q.fleetDeferWorker(h, reason)
+			return
+		}
+	}
+	if (h.Phase != "verified" || h.Owned) && !q.fleetPolicyMatches(h) {
 		q.fleetStop(h, "maintenance_changed")
 		h.Wait = "maintenance was replaced; the operator's policy stays; rerun myce fleet upgrade to continue"
 		return
@@ -755,7 +737,7 @@ func (q *Queue) maintainFleetUpgrade() {
 		return
 	}
 	if h.Phase == "worker_update" && h.Failure != "" {
-		q.fleetVerifyPreflightRefusal(u, h)
+		q.fleetStop(h, h.Failure)
 		return
 	}
 	if h.Phase == "worker_update" || h.Phase == "worker_health" {
@@ -778,7 +760,6 @@ func (q *Queue) maintainFleetUpgrade() {
 		h.StartIdentity = fleetHealthIdentity(m.Fleet)
 		q.fleetSnapshotStarts(h)
 		h.Phase, h.StepAt = "worker_start", q.clock.Now()
-		h.StartRevisited = false
 	}
 	if h.Phase == "worker_start" {
 		if !q.fleetVerifyStart(h) {
@@ -787,29 +768,6 @@ func (q *Queue) maintainFleetUpgrade() {
 		h.WorkerDone = true
 		h.Outcome, h.DeferredReason = "", ""
 		h.Phase = "verified"
-		if h.Queue && !h.QueueDone {
-			// Start acceptance resumed ordinary admission. Re-enter host
-			// selection's normal takeover/drain path for the queue service.
-			h.Owned = false
-			if !q.fleetBeginHost(u, h) || !q.fleetDrain(u, h) {
-				return
-			}
-		}
-	}
-	if h.Phase == "queue_update" || h.Phase == "queue_health" {
-		p := q.fleetQueueSnapshot()
-		var proof *FleetRuntimeProof
-		goos, arch := "", ""
-		if p != nil && p.Host == h.Host {
-			proof, goos, arch = p.Proof, p.OS, p.Arch
-		}
-		if h.QueueBefore == nil && h.Phase == "queue_update" && q.fleetProofFresh(proof) {
-			h.QueueBefore = cloneFleetProof(proof)
-		}
-		if !q.fleetVerify(h, proof, h.QueueBefore, goos, arch, "queue") {
-			return
-		}
-		h.QueueDone, h.Phase = true, "verified"
 	}
 	if h.Phase == "verified" {
 		if h.Owned && h.Policy.Mode == "drained" {
@@ -828,34 +786,34 @@ func (q *Queue) maintainFleetUpgrade() {
 	}
 }
 
-// Finishing with deferred hosts is partial acceptance, not an unhealthy rollout.
-// Cancel only this operation's never-assigned probes; retain binary, policy,
-// runtime identity and WorkerDone=false so a later operation retries the debt.
-// An assigned probe re-enters verification above even if it was already revisited:
-// admission racing the final pass must not cancel an execution as "deferred".
-func (q *Queue) fleetFinishDeferred(u *fleetUpgrade) {
-	for _, h := range u.Hosts {
-		if h.Phase == "deferred" {
-			if probe := q.s.Jobs[h.StartProbe]; probe != nil && !terminal(probe.State) {
-				q.cancelJob(probe)
-			}
-			if h.StartIdentity == "" {
-				h.Wait = "worker replacement deferred: " + h.DeferredReason + "; rerun myce fleet upgrade when ready"
-			} else {
-				h.Wait = "start proof still deferred: " + h.DeferredReason + "; rerun myce fleet upgrade when capacity recovers"
-			}
-		}
+// Queue replacement leaves every worker and its command owners in place,
+// including a worker sharing the queue host's maintenance policy.
+func (q *Queue) fleetVerifyQueue(h *fleetUpgradeHost) {
+	var proof *FleetRuntimeProof
+	goos, arch := "", ""
+	if runtime := q.fleetQueueSnapshot(); runtime != nil && runtime.Host == h.Host {
+		proof, goos, arch = runtime.Proof, runtime.OS, runtime.Arch
 	}
-	u.State = "complete"
+	if h.QueueBefore == nil && h.Phase == "queue_update" && q.fleetProofFresh(proof) {
+		h.QueueBefore = cloneFleetProof(proof)
+	}
+	if q.fleetVerify(h, proof, h.QueueBefore, goos, arch, "queue") {
+		h.QueueDone, h.Phase, h.Wait, h.ProgressAt = true, "pending", "", q.clock.Now()
+	}
 }
 
-func (q *Queue) fleetOthersPending(u *fleetUpgrade, self *fleetUpgradeHost) bool {
+func (q *Queue) fleetFinishDeferred(u *fleetUpgrade) {
 	for _, h := range u.Hosts {
-		if h != self && (h.Phase == "pending" || h.Phase == "deferred" && h.StartIdentity == "" && !h.StartRevisited) {
-			return true
+		if h.Phase != "deferred" || h.awaitingWorker() {
+			continue
 		}
+		if probe := q.s.Jobs[h.StartProbe]; probe != nil && !terminal(probe.State) {
+			q.cancelJob(probe)
+		}
+		h.StartProbe = ""
+		h.Wait = "worker deferred: " + h.DeferredReason + "; rerun myce fleet upgrade when ready"
 	}
-	return false
+	u.State = "complete"
 }
 
 func slicesContainsPhase(hosts []*fleetUpgradeHost, phase string) bool {
@@ -871,9 +829,6 @@ func slicesContainsPhase(hosts []*fleetUpgradeHost, phase string) bool {
 // work. Only an explicit critical request can initiate maintenance stops.
 func (q *Queue) fleetDrain(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 	if h.StartIdentity != "" && !h.WorkerDone {
-		if h.StartProbe == "" {
-			h.StartRevisited = false
-		}
 		q.fleetSnapshotStarts(h)
 		h.Phase, h.StepAt = "worker_start", q.clock.Now()
 		return true
@@ -885,10 +840,7 @@ func (q *Queue) fleetDrain(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 		h.Wait = "waiting for exact release of checkpointed attempts"
 		return false
 	}
-	adoptionReason := ""
-	if !h.Queue || !h.WorkerDone {
-		adoptionReason = q.fleetAdoptionReason(h)
-	}
+	adoptionReason := q.fleetAdoptionReason(h)
 	takeover := adoptionReason == ""
 	if takeover {
 		h.Takeover = true
@@ -907,24 +859,9 @@ func (q *Queue) fleetDrain(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 		return false
 	}
 	h.Wait, h.StepAt, h.HealthSince, h.HealthIdentity = "", q.clock.Now(), time.Time{}, ""
-	// The pre-update identity comes from a fresh proof only; a late one is
-	// captured once it arrives, before any instruction can be issued.
-	switch {
-	case h.StartIdentity != "" && !h.WorkerDone:
-		h.Phase = "worker_start"
-	case h.Machine != "" && !h.WorkerDone:
-		h.Phase, h.Before = "worker_update", nil
-		if m := q.s.Machines[h.Machine]; m != nil && q.fleetProofFresh(m.Fleet) {
-			h.Before = cloneFleetProof(m.Fleet)
-		}
-	case h.Queue && !h.QueueDone:
-		var proof *FleetRuntimeProof
-		if runtime := q.fleetQueueSnapshot(); runtime != nil && q.fleetProofFresh(runtime.Proof) {
-			proof = cloneFleetProof(runtime.Proof)
-		}
-		h.Phase, h.QueueBefore = "queue_update", proof
-	default:
-		h.Phase = "verified"
+	h.Phase, h.Before = "worker_update", nil
+	if m := q.s.Machines[h.Machine]; m != nil && q.fleetProofFresh(m.Fleet) {
+		h.Before = cloneFleetProof(m.Fleet)
 	}
 	h.ProgressAt = q.clock.Now()
 	return true
@@ -975,50 +912,6 @@ func (q *Queue) fleetVerify(h *fleetUpgradeHost, p, before *FleetRuntimeProof, g
 	return false
 }
 
-func (q *Queue) fleetPreflightSkewSafe(u *fleetUpgrade, worker *FleetRuntimeProof) bool {
-	runtime := q.fleetQueueSnapshot()
-	if runtime == nil || !q.fleetProofFresh(runtime.Proof) {
-		return false
-	}
-	manifest := u.Release.Manifest
-	queue := runtime.Proof
-	return worker != nil && worker.StartGate != "" && worker.AttemptProtocol != "" &&
-		worker.StartGate == manifest.StartGate && worker.AttemptProtocol == manifest.AttemptProtocol &&
-		queue.StartGate == manifest.StartGate && queue.AttemptProtocol == manifest.AttemptProtocol
-}
-
-// The running image can still be old after an interrupted swap. Require an
-// observation of the installed slot after the refusal. The recorded failure
-// closes update authorization while we wait, including across queue restarts.
-func (q *Queue) fleetVerifyPreflightRefusal(u *fleetUpgrade, h *fleetUpgradeHost) {
-	m := q.s.Machines[h.Machine]
-	if m != nil && q.fleetProofFresh(m.Fleet) && m.Fleet.ObservedAt.After(h.StepAt) {
-		p := m.Fleet
-		if m.Session != p.Session || fleetHealthIdentity(p) != fleetHealthIdentity(h.Before) || p.Version != h.Before.Version ||
-			!q.fleetPreflightSkewSafe(u, p) || p.SlotMismatch || p.SlotError != "" || p.InstalledSlot == nil || p.InstalledSlot.SHA256 != p.SHA256 {
-			q.fleetStop(h, h.Failure)
-			h.Wait = "the worker could not prove its installed release can safely stay in service; fix forward, then rerun myce fleet upgrade"
-			return
-		}
-		if !q.maintenanceBlocked(h.Host) {
-			if err := q.changeHostMaintenance(h.Host, HostMaintenanceRequest{Action: "drain", IfMode: h.Policy.Mode, IfUpdatedAt: &h.Policy.UpdatedAt, DrainOwner: u.Operation}); err != nil {
-				q.fleetStop(h, "drain_conflict")
-				return
-			}
-			h.Policy, h.Owned = q.s.HostMaintenance[h.Host], true
-		}
-		// Keep skipped as the terminal phase so the previous queue release can
-		// still read this operation if the queue service needs a rollback.
-		h.Phase, h.Outcome, h.ProgressAt = "skipped", FleetHostDeferred, q.clock.Now()
-		h.DeferredReason = h.FailureCode
-		h.Wait = "repair the worker preflight refusal, then rerun myce fleet upgrade"
-		return
-	}
-	if q.clock.Now().Sub(h.StepAt) >= fleetStepTimeout {
-		q.fleetStop(h, h.Failure)
-	}
-}
-
 func (q *Queue) fleetInstruction(host, machine, session string) (FleetUpdateInstruction, error) {
 	return q.fleetInstructionWithRuntime(host, machine, session, q.fleetQueueSnapshot())
 }
@@ -1028,22 +921,26 @@ func (q *Queue) fleetInstructionWithRuntime(host, machine, session string, runti
 	if u == nil || u.State != "running" || h == nil || h.Host != host {
 		return FleetUpdateInstruction{}, nil
 	}
-	if !q.fleetPolicyMatches(h) {
-		return FleetUpdateInstruction{}, fleetError("fleet_maintenance_changed")
-	}
-	ok := false
-	switch {
-	case machine == "@queue":
-		ok = h.Phase == "queue_update" && h.QueueBefore != nil && h.QueueBefore.Session == session && runtime != nil && q.fleetProofFresh(runtime.Proof) && runtime.Proof.Session == session
-	case machine == h.Machine:
+	switch machine {
+	case "@queue":
+		if h.Phase != "queue_update" || h.QueueBefore == nil || h.QueueBefore.Session != session || runtime == nil || !q.fleetProofFresh(runtime.Proof) || runtime.Proof.Session != session {
+			return FleetUpdateInstruction{}, nil
+		}
+	case h.Machine:
+		if h.Phase != "worker_update" || h.Failure != "" {
+			return FleetUpdateInstruction{}, nil
+		}
+		if !q.fleetPolicyMatches(h) {
+			return FleetUpdateInstruction{}, fleetError("fleet_maintenance_changed")
+		}
 		m := q.s.Machines[machine]
-		ok = h.Phase == "worker_update" && h.Failure == "" && h.Before != nil && h.Before.Session == session && m != nil && m.Session == session && q.fleetProofFresh(m.Fleet)
-	}
-	// Updating only the queue cannot replace the already accepted worker or
-	// its command owners. Keep the ordinary worker takeover/custody fence;
-	// queue calls/streams are independently fenced in the role check above.
-	takeoverReady := h.Takeover && (machine == "@queue" && h.WorkerDone || q.fleetAdoptionReason(h) == "")
-	if !ok || !q.fleetHostQuiet(h) && !takeoverReady {
+		if h.Before == nil || h.Before.Session != session || m == nil || m.Session != session || !q.fleetProofFresh(m.Fleet) {
+			return FleetUpdateInstruction{}, nil
+		}
+		if !q.fleetHostQuiet(h) && !(h.Takeover && q.fleetAdoptionReason(h) == "") {
+			return FleetUpdateInstruction{}, nil
+		}
+	default:
 		return FleetUpdateInstruction{}, nil
 	}
 	return FleetUpdateInstruction{AuthorizationDiagnostics: true, StorageDiagnostics: true, StorageWarnings: true, Revision: u.Revision, Operation: u.Operation, Host: host, Machine: machine, Session: session, Release: u.Release, PublisherKey: bytes.Clone(u.PublisherKey)}, nil
@@ -1100,13 +997,6 @@ func (q *Queue) AckFleetUpgrade(ack FleetUpgradeAck, requestContexts ...context.
 			case "fleet_health_failed":
 				reason = "service_health_failed"
 			}
-			if worker && h.Phase == "worker_update" && fleetWorkerPreflightFailure(h.FailureCode) && q.fleetPreflightSkewSafe(u, h.Before) {
-				h.Failure = reason
-				h.StepAt = q.clock.Now()
-				h.ProgressAt = h.StepAt
-				h.Wait = "waiting for proof that worker preflight left the installed binary unchanged"
-				return nil
-			}
 			q.fleetStop(h, reason)
 		default:
 			return errors.New("invalid fleet acknowledgement")
@@ -1125,32 +1015,6 @@ func (q *Queue) fleetOperationRefusal(u *fleetUpgrade) error {
 	}
 	msg := fmt.Sprintf("fleet operation %s is running (release %s, urgency %s, %s); wait for it to finish or stop (myce status), then rerun", u.Operation, u.Release.Manifest.Version, fleetUrgency(u.Urgency), scope)
 	return &HTTPError{Status: 409, Code: "fleet_upgrade_target_conflict", Message: msg}
-}
-
-func (q *Queue) fleetProofRefusal(code string) error {
-	var gaps []string
-	if runtime := q.fleetQueueSnapshot(); runtime == nil {
-		gaps = append(gaps, "queue: no fleet runtime proof")
-	} else if why := q.fleetProofGap(runtime.Proof); why != "" {
-		gaps = append(gaps, "queue on host "+runtime.Host+": "+why)
-	}
-	var workers []string
-	for _, m := range q.s.Machines {
-		if m.Replacement != nil || q.maintenanceBlocked(hostID(m)) {
-			continue
-		}
-		why := q.fleetProofGap(m.Fleet)
-		if why == "" && m.CapabilityProfile == nil {
-			why = "no capability profile"
-		}
-		if why != "" {
-			workers = append(workers, fmt.Sprintf("worker %s on host %s: %s", m.ID, hostID(m), why))
-		}
-	}
-	sort.Strings(workers)
-	msg := strings.Join(append(gaps, workers...), "; ")
-	msg += "; install the release as a service on each named host (docs/operations.md#rolling-fleet-upgrades), or drain it to leave it out; a healthy service presents its proof on its next poll"
-	return &HTTPError{Status: 409, Code: code, Message: msg}
 }
 
 func (q *Queue) fleetProofGap(p *FleetRuntimeProof) string {

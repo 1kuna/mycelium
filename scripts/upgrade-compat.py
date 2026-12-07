@@ -290,8 +290,8 @@ def run(args):
             ("removed reservation commands across versions", lambda: reservation_lists(candidate, previous, scratch)),
             ("candidate queue + previous worker", lambda: pairing("previous worker", candidate, previous, scratch / "old-worker", tools)),
             ("previous queue + candidate worker", lambda: pairing("previous queue", previous, candidate, scratch / "previous-queue", tools, allow_additive_retry=True)),
-            # Workers upgrade first. Previous workers can check in for custody,
-            # and the queue refuses to give them fresh assignments.
+            # Cover the reverse pairing as well. A previous queue accepts
+            # check-ins for custody and withholds incompatible assignments.
             ("current worker completes previous work", lambda: first_work(previous[0], candidate[0], scratch / "current-work", tools, allow_additive_retry=True)),
             ("previous worker spool", lambda: previous_worker_spool(candidate[0], scratch / "worker-spool")),
             ("saved config downgrade", lambda: downgrade(previous, candidate, scratch, tools)),

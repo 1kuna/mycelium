@@ -83,7 +83,8 @@ func (q *Queue) fleetVerifyStart(h *fleetUpgradeHost) bool {
 			h.Policy = q.s.HostMaintenance[h.Host]
 		}
 		if q.maintenanceBlocked(h.Host) {
-			q.fleetStop(h, "worker_start_maintenance_blocked")
+			h.Owned = false
+			q.fleetDeferWorker(h, "worker_maintenance")
 			return false
 		}
 		id := ID()

@@ -12,7 +12,7 @@ func runExecution(j *Job) Execution { return Execution{ID: j.ID, Attempt: j.Atte
 func TestFleetUpgradeLiveTakeover(t *testing.T) {
 	for _, kind := range []string{"normal", "critical", "preparing", "finalizing"} {
 		t.Run(kind, func(t *testing.T) {
-			q, c, workers := fleetFixture(t, "q", "a")
+			q, c, workers := fleetFixture(t, "a", "a")
 			m := workers[0]
 			s := spec("production")
 			s.Needs.HostMemoryGB = 1
@@ -59,6 +59,17 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 				t.Fatal(err)
 			}
 			fleetTick(t, q)
+			// The worker shares the queue's host and still owns the running
+			// attempt. The queue must activate before this worker can update
+			// or run a start proof under any placement policy.
+			if i := fleetInstructionFor(t, q); i.Machine != "@queue" || q.fleetTakeoverFence(m.HostID) {
+				t.Fatalf("queue did not activate independently of the worker: %+v", q.fleetUpgradeStatus())
+			}
+			fleetActivate(t, q, c)
+			fleetTick(t, q)
+			if !q.fleetCurrent(q.fleetQueue.Proof, q.fleetQueue.OS, q.fleetQueue.Arch) {
+				t.Fatal("worker replacement preceded queue activation")
+			}
 			h := q.fleetActiveHost()
 			if h == nil || !h.Takeover || h.Phase != "worker_update" || h.Owned || q.maintenanceBlocked(m.HostID) {
 				t.Fatalf("live takeover drained or waited: %+v", h)
@@ -126,10 +137,8 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 				if h.StartAccepted == "" || h.StartAccepted != h.StartProbe || job(t, q, waiting.ID).Attempt != 0 {
 					t.Fatal("rollout did not verify the probe while consumer work waited")
 				}
-				fleetTick(t, q)
-				fleetActivate(t, q, c)
-				if u := q.fleetUpgradeStatus(); u.State != "complete" || !q.fleetQueue.Proof.ServiceHealthy || q.fleetQueue.Proof.Version != "v1.0.1" {
-					t.Fatalf("queue upgrade did not complete: %+v", u)
+				if u := q.fleetUpgradeStatus(); u.State != "complete" {
+					t.Fatalf("queue-first rollout did not complete: %+v", u)
 				}
 			}
 			if kind == "preparing" && got.StartedAt != nil {

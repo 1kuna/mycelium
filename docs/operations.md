@@ -320,10 +320,13 @@ release, so generate new invites after approval.
 
 ## Rolling fleet upgrades
 
-Use `myce fleet upgrade` for managed hosts. The queue processes one host at a
-time, with the queue host last. It preserves running attempts through live
-takeover when proved and defers worker replacement when takeover cannot be
-proved. Check [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs)
+Use `myce fleet upgrade` for managed hosts. A full rollout first updates the
+queue and verifies its health. The new queue accepts previous-release worker
+check-ins and then updates workers one at a time. A worker on the queue host
+follows the same order. Worker start proofs use the new queue's placement
+policy. The rollout preserves running attempts through live takeover when
+proved and defers normal worker replacement when takeover cannot be proved.
+Check [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs)
 for a stopped rollout.
 
 ### Upgrade the approved release
@@ -343,8 +346,14 @@ as indented JSON or add `--json` for the queue's JSON response.
 Compare worker sessions, release and service health,
 preserved job IDs and attempts, accepted outputs, and retained history with
 the before snapshot. Verify the installed consumer skill if the release
-changed it. Rerun deferred hosts after they have fresh runtime proof or
-become idle.
+changed it.
+
+The rollout can report `complete` with offline, drained or disabled workers
+recorded as `deferred`. A deferred worker resumes the same rollout on a healthy
+check-in once admission is enabled. Keep operator maintenance in place until
+its owner is ready to lift it. An explicit new rollout supersedes the previous
+operation. For deferrals that require a rerun, status gives the reason and the
+next step. `--host` selects only the named worker service.
 
 Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator

@@ -80,7 +80,7 @@ func fleetRestart(t *testing.T, q *Queue, c *fakeClock, i FleetUpdateInstruction
 }
 
 // fleetActivate updates the active service and waits out its stability window.
-func fleetActivate(t *testing.T, q *Queue, c *fakeClock) string {
+func fleetActivate(t *testing.T, q *Queue, c *fakeClock, silent ...string) string {
 	t.Helper()
 	if h := q.fleetActiveHost(); h != nil && h.Phase == "worker_start" {
 		host := h.Host + "/" + h.Machine
@@ -102,7 +102,7 @@ func fleetActivate(t *testing.T, q *Queue, c *fakeClock) string {
 			step = min(step, q.machineLossTimeout(id)/2)
 		}
 		c.Advance(step)
-		fleetRefresh(t, q, c)
+		fleetRefresh(t, q, c, silent...)
 		remaining -= step
 	}
 	return i.Host + "/" + i.Machine
@@ -110,9 +110,30 @@ func fleetActivate(t *testing.T, q *Queue, c *fakeClock) string {
 
 // fleetRefresh delivers one current check-in from every worker, with its
 // running attempts, and fresh proofs, then ticks.
-func fleetRefresh(t *testing.T, q *Queue, c *fakeClock) {
+func fleetRefresh(t *testing.T, q *Queue, c *fakeClock, silent ...string) {
 	t.Helper()
-	fleetRefreshWithoutStart(t, q, c)
+	for id, m := range q.s.Machines {
+		if slices.Contains(silent, id) {
+			continue
+		}
+		if m.Fleet != nil {
+			m.Fleet.ObservedAt = c.Now()
+		}
+		checkin := Checkin{Machine: *m, period: time.Second}
+		for _, j := range q.liveJobs() {
+			if j.Machine == m.ID && !j.ReleaseConfirmed && (j.State == "running" || j.State == "stopping") {
+				checkin.AttemptProtocol = keyedAttemptProtocol
+				checkin.Attempts = append(checkin.Attempts, AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt, Progress: j.Progress}, Session: j.Session, Started: j.StartedAt != nil})
+			}
+		}
+		if _, err := q.Checkin(checkin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q.fleetQueue != nil && q.fleetQueue.Proof != nil {
+		q.fleetQueue.Proof.ObservedAt = c.Now()
+	}
+	fleetTick(t, q)
 	fleetCompleteStartProbe(t, q)
 }
 
@@ -154,30 +175,6 @@ func fleetCompleteStartProbe(t *testing.T, q *Queue) {
 	fleetTick(t, q)
 }
 
-func fleetRefreshWithoutStart(t *testing.T, q *Queue, c *fakeClock) {
-	t.Helper()
-	for _, m := range q.s.Machines {
-		if m.Fleet != nil {
-			m.Fleet.ObservedAt = c.Now()
-		}
-		checkin := Checkin{Machine: *m, period: time.Second}
-		for _, j := range q.liveJobs() {
-			if j.Machine == m.ID && !j.ReleaseConfirmed && (j.State == "running" || j.State == "stopping") {
-				checkin.AttemptProtocol = keyedAttemptProtocol
-				checkin.Attempts = append(checkin.Attempts, AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt, Progress: j.Progress}, Session: j.Session, Started: j.StartedAt != nil})
-			}
-		}
-		if _, err := q.Checkin(checkin); err != nil {
-			t.Fatal(err)
-		}
-	}
-	q.s.LastWorkerContact = c.Now()
-	if q.fleetQueue != nil && q.fleetQueue.Proof != nil {
-		q.fleetQueue.Proof.ObservedAt = c.Now()
-	}
-	fleetTick(t, q)
-}
-
 func fleetRun(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 	t.Helper()
 	s.AllowedMachines = []string{m.ID}
@@ -190,4 +187,69 @@ func fleetRun(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func TestFleetUpgradeDeferredWorkersReturn(t *testing.T) {
+	for _, reason := range []string{"worker_offline", "worker_maintenance"} {
+		t.Run(reason, func(t *testing.T) {
+			q, c, workers := fleetFixture(t, "q", "a", "b")
+			deferred, available := workers[0], workers[1]
+			var silent []string
+			if reason == "worker_offline" {
+				deferred.Fleet = nil
+				check(t, q, deferred, nil)
+				silent = []string{deferred.ID}
+				c.Advance(q.workerArrivalAllowance(q.s.Machines[deferred.ID]))
+				fleetRefresh(t, q, c, silent...)
+				deferred.Fleet = fleetTestProof(c, deferred.Session, 200, false)
+			} else {
+				// The previous rollout installed these bytes but stopped
+				// before proving assignment launch on this worker.
+				deferred.Fleet = fleetTestProof(c, deferred.Session, 300, true)
+				check(t, q, deferred, nil)
+				q.s.FleetUpgrade = &fleetUpgrade{State: "stopped", Release: *q.s.EnrollmentRelease, Hosts: []*fleetUpgradeHost{
+					{FleetHostStatus: FleetHostStatus{Host: deferred.HostID}, StartIdentity: fleetHealthIdentity(deferred.Fleet)},
+				}}
+				if _, err := q.ChangeHostMaintenance(deferred.HostID, HostMaintenanceRequest{Action: "drain"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			policy := q.s.HostMaintenance[deferred.HostID]
+			started, err := q.StartFleetUpgrade(FleetUpgradeRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fleetTick(t, q)
+			if got := fleetActivate(t, q, c, silent...); got != "q/@queue" {
+				t.Fatalf("first replacement = %s", got)
+			}
+			fleetTick(t, q)
+			if got := fleetActivate(t, q, c, silent...); got != available.HostID+"/"+available.ID {
+				t.Fatalf("second replacement = %s", got)
+			}
+			fleetTick(t, q)
+			h := q.s.FleetUpgrade.Hosts[0]
+			if q.s.FleetUpgrade.State != "complete" || h.Host != deferred.HostID || h.Outcome != FleetHostDeferred ||
+				h.DeferredReason != reason || h.StartProbe != "" || q.s.HostMaintenance[h.Host] != policy {
+				t.Fatalf("unavailable worker blocked the rollout or changed policy: %+v", q.fleetUpgradeStatus())
+			}
+			if reason == "worker_maintenance" {
+				if _, err := q.ChangeHostMaintenance(deferred.HostID, HostMaintenanceRequest{Action: "resume"}); err != nil {
+					t.Fatal(err)
+				}
+				check(t, q, deferred, nil)
+				fleetCompleteStartProbe(t, q)
+			} else {
+				if reply := check(t, q, deferred, nil); !reply.FleetInstructionWaiting {
+					t.Fatal("returning worker did not receive the managed instruction signal")
+				}
+				if got := fleetActivate(t, q, c); got != deferred.HostID+"/"+deferred.ID {
+					t.Fatalf("catch-up replacement = %s", got)
+				}
+			}
+			if u := q.fleetUpgradeStatus(); u.Operation != started.Operation || u.State != "complete" || !h.WorkerDone || h.StartAccepted == "" {
+				t.Fatalf("worker did not finish in the original operation: %+v", u)
+			}
+		})
+	}
 }

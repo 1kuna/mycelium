@@ -180,19 +180,19 @@ func (a API) fleetArtifact(w http.ResponseWriter, r *http.Request) {
 // only while FleetInstructionWaiting is set, instead of on every heartbeat.
 const fleetInstructionProtocol = "fleet-instruction-waiting-v1"
 
-// q.mu held, after maintenance. fleetInstruction can only return work for the
-// active host of a running upgrade, so only that host's workers need to ask.
-// The instruction request itself keeps every proof, custody and session fence.
+// q.mu held, after maintenance. The instruction request itself rechecks
+// every proof, custody and session fence.
 func (q *Queue) fleetInstructionWaiting(host string) bool {
-	u, h := q.s.FleetUpgrade, q.fleetActiveHost()
-	return u != nil && u.State == "running" && h != nil && h.Host == host
+	return q.fleetRoleInstructionWaiting(host, "worker_update")
 }
 
-// q.mu held. fleetInstruction issues the queue's own instruction only in its
-// host's queue_update phase.
 func (q *Queue) fleetQueueInstructionWaiting(host string) bool {
-	h := q.fleetActiveHost()
-	return q.fleetInstructionWaiting(host) && h.Phase == "queue_update"
+	return q.fleetRoleInstructionWaiting(host, "queue_update")
+}
+
+func (q *Queue) fleetRoleInstructionWaiting(host, phase string) bool {
+	u, h := q.s.FleetUpgrade, q.fleetActiveHost()
+	return u != nil && u.State == "running" && h != nil && h.Host == host && h.Phase == phase
 }
 
 // fleetInstructionCaller names who asked, for log attribution: the queue's

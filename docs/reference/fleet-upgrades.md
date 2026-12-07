@@ -1,7 +1,14 @@
 # Fleet upgrade failure codes
 
-`myce fleet upgrade` stops a host's rollout with one of these codes. The
-[runbook](../operations.md#rolling-fleet-upgrades) covers running the upgrade.
+A full `myce fleet upgrade` verifies the queue on the approved release before
+updating workers. The [runbook](../operations.md#rolling-fleet-upgrades) covers
+running the upgrade.
+
+Worker rows can report `outcome: deferred` while the rest of the fleet completes.
+Availability deferrals include `worker_offline`, `worker_maintenance` for a drain
+or disable, and `worker_runtime_unavailable` for a previously managed worker
+with stale or unhealthy runtime proof. When the worker checks in with healthy
+runtime proof and admission enabled, the same operation resumes that worker.
 
 ## Failure codes and repairs
 
@@ -17,10 +24,9 @@ release](../operations.md#close-a-stopped-worker-replacement). Queue-side failur
 | `worker_start_proof_unavailable` | A deferred worker's healthy runtime proof did not return within the worker-start step budget. Check the missing or stale proof detail in `wait` and restore the worker's check-ins before rerunning. |
 | `worker_start_probe_failed` | The probe failed, was cancelled, retried/lost or executed on another session. Inspect its exact attempt's finding and retained release obligations; rerun only after repair. |
 | `worker_start_runtime_changed` | Runtime identity or health contradicted the start check. For a deferred host, `wait` names the failed predicate. Restore healthy runtime evidence and rerun. An old probe never accepts a replacement process. |
-| `worker_start_maintenance_blocked` | An operator-owned drain or disable prevents ordinary probe admission. Keep that policy; its owner must resolve it before rerunning. |
 | `maintenance_changed` | Someone changed the host's maintenance during the update; their policy is kept. Rerun when ready. |
 | `drain_conflict`, `resume_conflict`, `maintenance_unavailable` | The host's maintenance policy changed between read and write. Check `myce host status HOST`, then rerun. |
-| `worker_unmanaged`, `worker_target_incompatible`, `worker_downgrade_refused` | The worker has no fresh runtime proof, no artifact for its platform, or is newer than the release. |
+| `worker_unmanaged`, `worker_target_incompatible`, `worker_downgrade_refused` | A checking-in worker lacks managed runtime proof, has no artifact for its platform, or is newer than the release. |
 | `fleet_host_no_worker` | `myce fleet upgrade --host HOST` named a host with no installed worker. A scoped operation updates one worker service; update the queue service with a full rollout. |
 | `service_health_failed`, `storage_preflight_failed` | Aliases of `fleet_health_failed` and `fleet_storage_preflight_failed` below. |
 

@@ -134,18 +134,6 @@ func fleetFailureCode(code string) string {
 	}
 }
 
-// Only these typed installation refusals are candidates for deferral. The
-// queue must still verify that the helper never changed the installed image.
-func fleetWorkerPreflightFailure(code string) bool {
-	switch code {
-	case "fleet_preflight_failed", "fleet_storage_preflight_failed", "fleet_disk_preflight_failed",
-		"fleet_darwin_identity_refused", "fleet_publisher_mismatch", "fleet_publisher_unavailable", "fleet_signature_refused":
-		return true
-	default:
-		return false
-	}
-}
-
 func fleetControlFailure(err error, fallback string) error {
 	var rejection *HTTPError
 	if errors.As(err, &rejection) {
