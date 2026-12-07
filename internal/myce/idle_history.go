@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"mycelium/internal/placement"
 )
 
 // IdleReport reads the per-slot ledger. Host fields decode reports from
@@ -209,19 +211,24 @@ func projectIdleCapture(c idleCapture, at time.Time) (map[idleSeries]idleObserva
 	return source.idleObservations(at), nil
 }
 
+// idleObservations reads each slot's demand from the plan: a ready or paused
+// job uses a slot when the plan doesn't rule its machine out for the job and
+// the job runs on that slot. The plan's reason there is the slot's
+// refusal.
 func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
+	plan, facts := q.placementPlan()
+	needs := make(map[string]placement.Needs, len(facts.snapshot.Jobs))
+	for _, j := range facts.snapshot.Jobs {
+		needs[j.ID] = j.Needs
+	}
 	var demand []*Job
-	for _, j := range q.liveJobs() {
-		if (j.State == "queued" || j.State == "paused" && j.Pause != nil) && !cancelled(j) &&
-			dependencyReady(j) && !expired(j.Spec.GiveUpAt, now) &&
-			(!j.Spec.childFanOut() || j.FanOut == nil || j.FanOut.Next < len(j.Spec.FanOut.Pieces)) {
+	for id := range plan.Here {
+		if j := q.s.Jobs[id]; j != nil && (j.State == "queued" || j.State == "paused" && j.Pause != nil) && !expired(j.Spec.GiveUpAt, now) {
 			demand = append(demand, j)
 		}
 	}
 	slices.SortFunc(demand, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	result := make(map[idleSeries]idleObservation, len(q.s.Machines))
-	plan, _ := q.placementPlan()
-	defer q.memoizeExtensionQualifications(nil)()
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
 		m := q.s.Machines[id]
 		if m.Replacement != nil {
@@ -229,86 +236,20 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 		}
 		until := m.LastSeen.Add(q.machineLossTimeout(m.ID))
 		fresh := !q.unreported[m.ID] && now.Before(until) && q.workerFresh(m, now)
-		targets := q.placementTargets(m)
-		bySlot := make(map[*Machine][]idleSlotDemand, len(targets))
-		for _, t := range targets {
-			route := idleSlotDemand{target: t}
-			for _, job := range demand {
-				compatibility, qualification := q.idleCompatibility(job, t, fresh)
-				route.unknown = route.unknown || compatibility == "unknown"
-				if compatibility == "compatible" && qualification == "accepted" {
-					route.jobs = append(route.jobs, job)
+		for _, t := range q.machineTargets(m) {
+			var slot []slotDemand
+			for _, j := range demand {
+				why := plan.Here[j.ID][m.ID]
+				// A host without per-card inventory is one slot for all its work.
+				uses := needs[j.ID].Uses(t.GPU, t.Device) || m.Devices == nil && needs[j.ID].Uses("cpu", "")
+				if !why.Rules() && uses {
+					slot = append(slot, slotDemand{j, why})
 				}
 			}
-			if len(t.groupMembers) == 0 {
-				bySlot[t] = append(bySlot[t], route)
-			}
-			for _, card := range t.groupMembers {
-				bySlot[card] = append(bySlot[card], route)
-			}
-		}
-		for _, t := range targets {
-			if len(t.groupMembers) == 0 {
-				result[slotIdleSeries(t)] = q.observeSlot(m, t, bySlot[t], fresh, until, plan.Waiting)
-			}
+			result[slotIdleSeries(t)] = q.observeSlot(m, t, slot, fresh, until)
 		}
 	}
 	return result
-}
-
-func (q *Queue) idleCompatibility(j *Job, m *Machine, fresh bool) (string, string) {
-	const compatible, incompatible, unknown = "compatible", "incompatible", "unknown"
-	if !q.jobAllowsMachine(j, m.ID) || j.Spec.Needs.cpuOnly() && m.Devices != nil && m.GPU != "cpu" {
-		return incompatible, ""
-	}
-	if !fresh {
-		if m.Gone {
-			return incompatible, ""
-		}
-		return unknown, unknown
-	}
-	if j.State == "paused" {
-		copy := *j
-		copy.State = "queued"
-		j = &copy
-	}
-	if j.Spec.childFanOut() {
-		j = q.fanOutTemplate(j)
-		if j == nil {
-			return unknown, unknown
-		}
-	}
-	if !j.Spec.Needs.cpuOnly() && inventoryWaitingReason(q.s.Machines[m.ID]) != "" {
-		return unknown, unknown
-	}
-	matched, unqualified := false, false
-	for _, candidate := range extensionJobs(j, m, false) {
-		if !memorySizingTargetFits(candidate, m) || !groupFits(candidate, m) ||
-			!toolsFit(candidate, m) || !nativeNetworkFits(candidate, m) {
-			continue
-		}
-		matched = true
-		if candidate.Spec.extensionJob() && !extensionCanRun(candidate, m) || q.variantParityHold(candidate, m) != nil {
-			unqualified = true
-			continue
-		}
-		if !environmentCanRun(candidate, m) {
-			continue
-		}
-		if _, _, known := jobCapabilityCapacity(candidate, m); !known {
-			return unknown, "accepted"
-		}
-		if capabilityFits(candidate, m) && (candidate.Spec.Needs.cpuOnly() || m.TotalMemoryGB >= candidate.Spec.Needs.MemoryGB) {
-			return compatible, "accepted"
-		}
-	}
-	if unqualified {
-		return compatible, "unqualified"
-	}
-	if matched {
-		return incompatible, "accepted"
-	}
-	return incompatible, ""
 }
 
 func (e *idleObservation) expire(at time.Time) {

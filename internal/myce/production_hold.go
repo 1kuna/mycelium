@@ -230,114 +230,57 @@ func (q *Queue) reconcileHostReleases(c Checkin) {
 
 // New offers and work preparation share the durable route fences.
 func (q *Queue) placementAllowed(j *Job, m *Machine) bool {
-	return q.offerPolicyHold(j, m) == nil
-}
-
-func (q *Queue) offerPolicyHold(j *Job, m *Machine) *Hold {
-	if jobPaused(j) {
-		return newHold("paused", "job is paused")
+	if jobPaused(j) || q.checkpointInputHold(j) != nil ||
+		j.CommandDiscovery != nil && !q.inventoryFresh(q.s.Machines[m.ID]) ||
+		!q.yieldPlacementAllows(j, m) || !q.reservationAllows(j, m) ||
+		!j.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(m) || q.diskHeadroomReason(j, m) != "" {
+		return false
 	}
-	if h := q.checkpointInputHold(j); h != nil {
-		return h
-	}
-	if j.CommandDiscovery != nil && !q.inventoryFresh(q.s.Machines[m.ID]) {
-		return newHold("host_unavailable", "waiting for a fresh worker inventory")
-	}
-	if !q.yieldPlacementAllows(j, m) || !q.reservationAllows(j, m) {
-		return newHold("reservation", "capacity is reserved for another job")
-	}
-	if !j.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(m) {
-		return newHold(hostMaintenanceJobHold, "device admission is closed")
-	}
-	if why := q.diskHeadroomReason(j, m); why != "" {
-		if root := q.storageRootReason(j, m); root != "" {
-			return newHold("storage_root", root)
-		}
-		return newHold("disk_headroom", why)
-	}
-	return q.executionPolicyHold(j, m)
+	return q.executionPolicyAllows(j, m)
 }
 
 // An already started preparation retains its demand across contact gaps.
 func (q *Queue) placementDemandAllowed(j *Job, m *Machine) bool {
 	return q.yieldPlacementAllows(j, m) && (j.Spec.Needs.cpuOnly() || !q.deviceAdmissionBlocked(m)) &&
-		q.diskHeadroomReason(j, m) == "" && q.reservationAllows(j, m) && q.placementDemandPolicy(j, m)
+		q.diskHeadroomReason(j, m) == "" && q.reservationAllows(j, m) && q.demandPolicyAllows(j, m)
 }
 
 func (q *Queue) placementPolicyAllowed(j *Job, m *Machine, _ bool) bool {
-	return q.reservationAllows(j, m) && q.executionPolicyHold(j, m) == nil
+	return q.reservationAllows(j, m) && q.executionPolicyAllows(j, m)
 }
 
-func (q *Queue) executionPolicyHold(j *Job, m *Machine) *Hold {
+func (q *Queue) executionPolicyAllows(j *Job, m *Machine) bool {
 	if q.workerSuspect(m, q.clock.Now()) && !currentExecutionOn(j, m) && !q.maintenanceBlocked(hostID(m)) {
-		return newHold("host_unavailable", "worker contact is stale")
+		return false
 	}
-	return q.demandPolicyHold(j, m)
+	return q.demandPolicyAllows(j, m)
 }
 
 func currentExecutionOn(j *Job, m *Machine) bool {
 	return j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping")
 }
 
-func (q *Queue) placementDemandPolicy(j *Job, m *Machine) bool {
-	return q.demandPolicyHold(j, m) == nil
-}
-
-func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
-	if j.State != "running" && j.State != "stopping" {
-		if h := workerCapabilityHold(j.Spec, m); h != nil {
-			return h
-		}
+func (q *Queue) demandPolicyAllows(j *Job, m *Machine) bool {
+	if j.State != "running" && j.State != "stopping" && workerCapabilityHold(j.Spec, m) != nil {
+		return false
 	}
 	if j.StartedAt == nil {
-		if h, _ := q.sharedHostAdmissionHold(j, m); h != nil {
-			return h
-		}
-		if h := nativeIsolationHostHold(j, m); h != nil {
-			return h
+		if h, _ := q.sharedHostAdmissionHold(j, m); h != nil || nativeIsolationHostHold(j, m) != nil {
+			return false
 		}
 	}
-	if h := q.variantParityHold(j, m); h != nil {
-		return h
+	if q.variantParityHold(j, m) != nil {
+		return false
 	}
-	if j.StartedAt == nil || j.State == "queued" {
-		if deviceFaultHostExcluded(j, m) {
-			return newHold("no_eligible_host", "this job previously faulted an accelerator on "+hostID(m))
-		}
-		if h := q.hostCooldown(j, m); h != nil {
-			return h
-		}
-		if why := q.storageRootReason(j, m); why != "" {
-			return newHold("storage_root", why)
-		}
+	if (j.StartedAt == nil || j.State == "queued") &&
+		(deviceFaultHostExcluded(j, m) || q.hostCooldown(j, m) != nil || q.storageRootReason(j, m) != "") {
+		return false
 	}
-	if !dependencyReady(j) {
-		return newHold("upstream", "")
-	}
-	if q.maintenanceBlocked(hostID(m)) {
-		h := q.maintenanceHold(hostID(m))
-		h.Kind = hostMaintenanceJobHold
-		return h
-	}
-	if m.Recovering {
-		return newHold(hostMaintenanceJobHold, "")
-	}
-	if cancelled(j) || !q.jobAllowsMachine(j, m.ID) {
-		return newHold("no_eligible_host", "")
-	}
-	if availabilityBlocked(m) {
-		return newHold("host_unavailable", HyphaAvailability(m))
-	}
-	if why := q.machineCapacityReason(m); why != "" && !currentExecutionOn(j, m) {
-		return newHold("host_unavailable", why)
-	}
-	if h := q.startupReleaseHold(hostID(m)); h.Kind != "" {
-		return &h
-	}
-	if h := q.checkpointTargetAdmission(j, m); h != nil {
-		return h
-	}
-	return q.productionAdmissionHold(j, m)
+	return dependencyReady(j) && !q.maintenanceBlocked(hostID(m)) && !m.Recovering && !cancelled(j) &&
+		q.jobAllowsMachine(j, m.ID) && !availabilityBlocked(m) &&
+		(q.machineCapacityReason(m) == "" || currentExecutionOn(j, m)) &&
+		q.startupReleaseHold(hostID(m)).Kind == "" && q.checkpointTargetAdmission(j, m) == nil &&
+		q.productionAdmissionHold(j, m) == nil
 }
 
 // Host maintenance settles a preparation release only once no background

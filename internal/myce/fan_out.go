@@ -188,13 +188,6 @@ func (q *Queue) materializePlainPieces(parent *Job) {
 	parent.FanOut.Next = len(parent.Spec.FanOut.Pieces)
 }
 
-func (q *Queue) fanOutTemplate(j *Job) *Job {
-	copy := *j
-	copy.Spec.FanOut = nil
-	copy.FanOut = nil
-	return &copy
-}
-
 // fanOutCapHold reports when a parent already has max_concurrency unfinished
 // children; zero means no cap. Requeued retries count, so they cannot push the
 // parent over its cap when they start again.

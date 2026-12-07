@@ -2,6 +2,7 @@ package placement
 
 import (
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -13,6 +14,24 @@ type Plan struct {
 	Prepares []Prepare
 	Stops    []Stop
 	Waiting  map[string]Reason
+	// Here is, for each ready or paused job, each machine's reason the job
+	// can't start there at its turn in this pass; an empty Reason means it
+	// fits there. It is the plan's own answer to "why not here".
+	Here map[string]map[string]Reason
+}
+
+// Rules reports whether the reason rules the machine out for the job
+// rather than making it wait for room, preparation or an owner.
+func (r Reason) Rules() bool { return r.Kind == CannotRun || r.Kind == NeedsYou }
+
+// Uses reports whether work with these needs runs on one slot of a machine:
+// the CPU route ("cpu") for CPU work or opted-in fallback, or an accepted
+// card (device "" is a host without per-card inventory).
+func (n Needs) Uses(backend, device string) bool {
+	if backend == "cpu" {
+		return len(n.Backends) == 0 || slices.Contains(n.Backends, "cpu")
+	}
+	return accepts(n.Backends, backend) && (n.Pin.Device == "" || device == "" || n.Pin.Device == device)
 }
 
 // Fence is what applying one action must still find true. The adapter
