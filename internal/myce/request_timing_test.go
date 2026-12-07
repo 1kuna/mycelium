@@ -9,7 +9,6 @@ import (
 	"time"
 )
 
-const testLatencyBurst = 256
 const testRouteBurst = 128
 
 func TestRequestTimingEarlyRouteLabels(t *testing.T) {

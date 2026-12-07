@@ -66,14 +66,6 @@ func init() {
 	}
 }
 
-func checkQueueRecords(q *Queue) error {
-	records, err := readQueueRecordsVisit(q.db, nil)
-	if err != nil {
-		return err
-	}
-	return checkQueueRecordsAgainst(q, records, true)
-}
-
 // Stored machine records hold only the durable half; the in-memory audit
 // still diffs whole machines, since rollback must restore reported fields too.
 func checkQueueRecordsAgainst(q *Queue, beforeRecords map[string][]byte, stored bool) error {

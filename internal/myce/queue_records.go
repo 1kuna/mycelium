@@ -40,11 +40,7 @@ type queueRecords struct {
 	inputClaims               map[string]struct{}
 	after                     map[string][]string        // Job ID -> the parents its after: bindings name.
 	dependents                map[string]map[string]bool // Parent ID -> retained jobs naming it in after:.
-	// Each live row's next time-driven change, applied at the start of the
-	// next write group (queue_timers.go). A machine is rescheduled there when
-	// its row, its custody or its contact changes: all set its loss timeout.
-	timers, machineTimers recordDeadlines
-	staleMachineTimers    map[string]bool
+	timers                    recordDeadlines            // Each live job's next clock fence (queue_timers.go).
 }
 
 type recordDeadline struct {
@@ -77,17 +73,6 @@ func (d *recordDeadlines) set(id string, at time.Time) {
 	}
 	d.scheduled[id] = at
 	heap.Push(&d.heap, recordDeadline{id, at})
-}
-
-// next is the earliest scheduled time, or zero.
-func (d *recordDeadlines) next() time.Time {
-	for len(d.heap) > 0 && d.scheduled[d.heap[0].id] != d.heap[0].at {
-		heap.Pop(&d.heap)
-	}
-	if len(d.heap) == 0 {
-		return time.Time{}
-	}
-	return d.heap[0].at
 }
 func (d *recordDeadlines) due(now time.Time) []string {
 	// Reuse the existing reclamation budget so equal-expiry producer waves do
@@ -134,9 +119,6 @@ func (q *Queue) indexJob(id string, j *Job) {
 	}
 	q.indexDependency(id, j)
 	q.records.timers.set(id, q.jobDue(j))
-	if j != nil && (j.State == "running" || j.State == "stopping") && j.Machine != "" {
-		q.markMachineTimer(j.Machine)
-	}
 	if j != nil && workerStopEventJob(j) {
 		if q.records.stopEvents == nil {
 			q.records.stopEvents = make(map[string]*Job)
@@ -224,10 +206,6 @@ func (q *Queue) rebuildRecords() {
 	for id, j := range q.s.Jobs {
 		q.indexJob(id, j)
 	}
-	for id := range q.s.Machines {
-		q.markMachineTimer(id)
-	}
-	q.reservationsChanged = true
 	q.records.catalogCounts = q.catalogCounts()
 	q.records.machineCount = len(q.s.Machines)
 	for id, r := range q.s.Submissions {
@@ -244,7 +222,7 @@ func (q *Queue) liveJobs() map[string]*Job {
 	if q.observationLive != nil {
 		return q.observationLive
 	}
-	if q.records == nil || q.simulation || !q.records.updating {
+	if q.records == nil || !q.records.updating {
 		return q.s.Jobs
 	}
 	return q.records.live
@@ -485,9 +463,6 @@ func (q *Queue) indexTouchedRecords() {
 	q.records.machineCount = len(q.s.Machines)
 	for id := range q.records.jobs {
 		q.indexJob(id, q.s.Jobs[id])
-	}
-	for id := range q.records.machines {
-		q.markMachineTimer(id)
 	}
 	for id, old := range q.records.submissions {
 		r := q.s.Submissions[id]

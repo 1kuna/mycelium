@@ -6,6 +6,7 @@ import (
 	"maps"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // One goroutine applies every waiting request, each with its own undo, then
@@ -56,7 +57,7 @@ func (q *Queue) updateTransaction(ctx context.Context, fn func() error, cancelWa
 	// Probe on the caller's goroutine, never inside the writer: a probe may be
 	// slow or itself submit a write.
 	available := true
-	if !q.simulation && q.sharedWriter == nil {
+	if q.sharedWriter == nil {
 		if q.checkpointProbe != nil {
 			available = q.checkpointProbe()
 		} else {
@@ -158,10 +159,6 @@ func (q *Queue) rollbackWrite(u *writeUndo) {
 	q.rollbackRecords(u.records)
 	q.hostMemoryLedgers = nil // Never retain diagnostic inputs from an aborted writer.
 	q.maintenance = &queueMaintenance{}
-	for id := range u.unreported {
-		q.markMachineTimer(id)
-	}
-	q.reservationsChanged = true
 }
 
 // Fold a committed member's journal into the group's, keeping first touches.
@@ -291,13 +288,11 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		}
 		usageRows := len(q.usageWrites)
 		done := enter(r)
-		// Time-driven changes come due at the group's clock reading, in the
-		// first member that commits, before its request reads the rows they
-		// change. A member that fails takes them with it; the next reapplies.
+		// The first member that commits carries the group's timers. Check-ins
+		// in the group are reconnects, not survivors, until each reports.
 		carriesTimers := !timed
 		if carriesTimers {
-			q.applyTimers(q.clock.Now())
-			q.settleMaintenance()
+			q.applyDue(func(now time.Time) { q.networkQuiet = q.fleetQuiet(now, false) })
 		}
 		err = r.fn()
 		// A request that loses the shutdown race retries from durable worker
@@ -307,7 +302,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		}
 		if err == nil {
 			q.settleMaintenance()
-			q.applyTouchedTimers()
+			q.applyDue(nil)
 		}
 		done()
 		if err != nil {

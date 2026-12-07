@@ -256,10 +256,8 @@ func (q *Queue) HostMaintenanceStatus(host string, requestContexts ...context.Co
 	requestUnlock1 := requestLock(requestCtx, &q.mu)
 	defer requestUnlock1()
 	// A closed/failed queue cannot certify health using its in-memory snapshot.
-	if !q.simulation {
-		if err := q.db.Ping(); err != nil {
-			return HostMaintenanceStatus{}, err
-		}
+	if err := q.db.Ping(); err != nil {
+		return HostMaintenanceStatus{}, err
 	}
 	q.refreshHostMemory()
 	out := q.hostMaintenanceStatus(host)

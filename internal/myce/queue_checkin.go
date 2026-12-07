@@ -157,9 +157,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if err := inventoryTarget(&m); err != nil {
 			return err
 		}
-		// Dev and the event simulator intentionally use synthetic per-component
-		// workers on one shared host ledger; neither creates native workers.
-		if _, simulated := q.clock.(*devClock); !simulated && !q.simulation {
+		// Dev intentionally uses synthetic per-component workers on one shared
+		// host ledger; it creates no native workers.
+		if _, simulated := q.clock.(*devClock); !simulated {
 			for _, owner := range q.s.Machines {
 				if owner.ID != m.ID && (m.Devices != nil || owner.Devices != nil) && owner.Replacement == nil && !owner.Gone && hostID(owner) == hostID(&m) {
 					return &HTTPError{Status: 409, Code: "machine_worker_conflict", Message: rejectionMessages["machine_worker_conflict"]}
@@ -353,9 +353,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				idleQualification = memoryWorkerBusy
 			}
 			q.observeHostMemoryRebase(&m, memoryReceivedAt, idleQualification)
-		}
-		if workerUsesMemoryPools(&m) && m.HostMemoryMeasured && m.HostMemoryError == "" {
-			q.maintenance.memoryCheckin = m.ID
 		}
 		if q.hostMemorySamples == nil {
 			q.hostMemorySamples = map[string]map[attemptKey]hostMemorySample{}

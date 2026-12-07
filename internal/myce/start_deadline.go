@@ -157,13 +157,22 @@ func (q *Queue) maintainStartDeadlines() {
 	var starts map[string]bool
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" && j.Spec.StartBy != nil {
-			plan, starts = q.lazyStartPlan()()
+			plan, starts = q.startPlan()
 			break
 		}
 	}
 	for _, j := range q.liveJobs() {
 		q.updateStartCapacity(j, now, plan, starts)
 	}
+}
+
+func (q *Queue) startPlan() (placement.Plan, map[string]bool) {
+	plan, _ := q.planPlacement()
+	starts := make(map[string]bool, len(plan.Starts))
+	for _, start := range plan.Starts {
+		starts[start.Job] = true
+	}
+	return plan, starts
 }
 
 func (q *Queue) updateStartCapacity(j *Job, now time.Time, plan placement.Plan, starts map[string]bool) {
@@ -198,8 +207,8 @@ func (q *Queue) updateStartCapacity(j *Job, now time.Time, plan placement.Plan, 
 }
 
 // expireStartDeadline fails a job whose startup window, give-up time or
-// qualification execution budget ran out. A queued job's reason reads the plan.
-func (q *Queue) expireStartDeadline(j *Job, now time.Time, plan func() (placement.Plan, map[string]bool)) {
+// qualification execution budget ran out.
+func (q *Queue) expireStartDeadline(j *Job, now time.Time, plan placement.Plan) {
 	giveUp := withdrawnOfferGivenUp(j, now)
 	pending := q.startupPending(j) || giveUp
 	executionExpired := false
@@ -217,10 +226,9 @@ func (q *Queue) expireStartDeadline(j *Job, now time.Time, plan func() (placemen
 		return
 	}
 	q.touchJob(j.ID)
-	reason := "waiting for command start"
-	if j.State == "queued" {
-		p, _ := plan()
-		reason = holdReason(planHold(p.Waiting[j.ID]))
+	reason := holdReason(planHold(plan.Waiting[j.ID]))
+	if j.State != "queued" {
+		reason = "waiting for command start"
 	}
 	if j.State == "queued" && expired(j.Spec.GiveUpAt, now) && j.Spec.GiveUpAt.Before(*j.Spec.StartBy) {
 		j.State = "failed"

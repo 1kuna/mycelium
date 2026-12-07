@@ -141,11 +141,6 @@ func copyObservationValue(v reflect.Value) reflect.Value {
 
 // Keep only declaration, identity and custody for cancellation projection. Cold
 // execution payloads and ledger history are not inputs to descendant traversal.
-type cancellationSubmissionInput struct {
-	Kind, JobID string
-	Job         cancellationObservationInput
-}
-
 type cancellationObservationInput struct {
 	ID, State, Project, SubmissionKey string
 	Attempt                           int

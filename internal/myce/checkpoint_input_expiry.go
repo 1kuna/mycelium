@@ -13,8 +13,6 @@ const (
 	checkpointInputReplacement = "import the bytes with myce file put or use a retained NAS path, then submit with the updated input and a new key if replacing an accepted job"
 )
 
-const predicateCheckpointInputExpiry AdmissionPredicate = checkpointInputExpiryDue
-
 // CheckpointInputExpiry is queue evidence for a declared shared input backed by
 // a settled NAS checkpoint. The deadline is the earliest permitted removal.
 // ExpiredAt is the time the queue accepted a worker's removal report.

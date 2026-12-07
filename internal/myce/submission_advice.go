@@ -30,7 +30,7 @@ type resolveSnapshot struct {
 // scalar ledgers/contact timestamps; never walk jobs or decode/copy payloads.
 func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
 	v := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable,
-		simulation: q.simulation, lossTimeouts: q.lossTimeouts,
+		lossTimeouts:                    q.lossTimeouts,
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet:                    q.networkQuiet, root: q.root,
 		hostMemorySamples: q.readSamples, hostMemoryLedgers: q.hostMemoryLedgers,
@@ -46,14 +46,8 @@ func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
 			deviceReservationDebtGB: m.deviceReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB}
 	}
 	q.freezeContactView(v)
-	if q.simulation {
-		// Simulators bypass persistence and own no immutable record generation.
-		owned := copyObservation(observationState{State: q.s, Environments: q.environments, Unreported: q.unreported})
-		v.s, v.environments, v.unreported = owned.State, owned.Environments, owned.Unreported
-	} else {
-		v.environments = *q.readEnvironments
-		v.unreported = q.readRuntime.Unreported
-	}
+	v.environments = *q.readEnvironments
+	v.unreported = q.readRuntime.Unreported
 	return snapshot
 }
 
@@ -138,29 +132,27 @@ func (q *Queue) captureResolveView(ctx context.Context) (*Queue, error) {
 	}
 	// Offline imports can install records the committed generation lacks.
 	imported := q.records != nil && (q.records.jobCount != len(q.s.Jobs) || q.records.submissionCount != len(q.s.Submissions))
-	if imported || q.readGeneration == nil && !q.simulation {
+	if imported || q.readGeneration == nil {
 		unlock()
 		v, _, err := q.liveSource(ctx, "", liveCopy{history: true, collections: true})
 		return v, err
 	}
 	snapshot := q.captureResolveSnapshot()
 	snapshot.view.evidenceRetention = q.evidenceRetention
-	if !q.simulation {
-		// Configuration setters do not commit, so the published copies can lag
-		// a registered environment or model. Small; charged before copying.
-		// Check-ins can update machines (contact, inventory) without a commit,
-		// and eligibility depends on them. Machines are few; copy them live.
-		config := observationState{State: state{Machines: q.s.Machines}, Environments: q.environments, Unreported: q.unreported}
-		if err := chargeProjectionValue(ctx, config); err != nil {
-			unlock()
-			return nil, err
-		}
-		owned := copyObservation(config)
-		snapshot.view.environments, snapshot.view.unreported = owned.Environments, owned.Unreported
-		snapshot.machines = owned.State.Machines
-		if snapshot.machines == nil {
-			snapshot.machines = map[string]*Machine{}
-		}
+	// Configuration setters do not commit, so the published copies can lag
+	// a registered environment or model. Small; charged before copying.
+	// Check-ins can update machines (contact, inventory) without a commit,
+	// and eligibility depends on them. Machines are few; copy them live.
+	config := observationState{State: state{Machines: q.s.Machines}, Environments: q.environments, Unreported: q.unreported}
+	if err := chargeProjectionValue(ctx, config); err != nil {
+		unlock()
+		return nil, err
+	}
+	owned := copyObservation(config)
+	snapshot.view.environments, snapshot.view.unreported = owned.Environments, owned.Unreported
+	snapshot.machines = owned.State.Machines
+	if snapshot.machines == nil {
+		snapshot.machines = map[string]*Machine{}
 	}
 	unlock()
 	return snapshot.planner(ctx)

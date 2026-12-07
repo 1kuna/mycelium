@@ -195,7 +195,6 @@ type Queue struct {
 	environmentRevision        uint64
 	fileCollection             sync.Mutex // One job-file collection pass at a time; never held by requests.
 	fileRetention              time.Duration
-	fileCollectionDeferred     bool // q.mu; warn once per contiguous deferred streak.
 	files                      *FileStore
 	startupFiles               *fileStoreConfiguration
 	fileStoreProductionReserve int64
@@ -209,14 +208,9 @@ type Queue struct {
 	checkpointGrace            time.Duration
 	nasAvailable               bool
 
-	nextApprovalWarning time.Time
-
 	observationLive map[string]*Job
 
-	// simulation bypasses durable storage only; all scheduling/accounting paths remain shared.
 	checkpointProbe func() bool // Availability seam; bounded real I/O is the default.
-	simulation      bool
-	simID           int64
 	logRetention    time.Duration
 	environments    EnvironmentCatalog
 
@@ -248,11 +242,6 @@ type Queue struct {
 	restartUntil    time.Time
 	unreported      map[string]bool
 	networkQuiet    bool
-	contactTimers   map[string]bool // contactMu; machines whose loss timeout may have shortened.
-	// The earliest unreleased reservation's lifetime end; recomputed when
-	// reservationsChanged.
-	reservationDue      time.Time
-	reservationsChanged bool
 	// rankReclaimPausing names a job a pause request is pausing, so the
 	// maintenance that request runs first can't reclaim room for it.
 	rankReclaimPausing string
@@ -275,7 +264,6 @@ type Queue struct {
 	persistedStateSize      int                        // Logical JSON size for evidence accounting; q.mu.
 	observeQueueRow         func(string, []any)
 	maintenance             *queueMaintenance
-	observeMemoryHistory    func(int, bool) // Test observer: jobs visited by a full evidence scan.
 
 	memoryPlanning        *memoryPlanningCache // Only while a read-only placement scan is active.
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
@@ -536,10 +524,8 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		return nil, err
 	}
 	q.traceStartup("load_usage_reader")
-	if !q.simulation {
-		q.initShutdown()
-		q.openIdleHistory(path + ".idle")
-	}
+	q.initShutdown()
+	q.openIdleHistory(path + ".idle")
 	if checkpointPath != "" {
 		q.initShutdown()
 		q.walCheckpoint.start(q.shutdownContext, checkpointPath, q.persistencePageBytes)
@@ -593,9 +579,6 @@ func (q *Queue) SetLossTimeouts(production, deadline, experiment time.Duration) 
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.lossTimeouts = [3]time.Duration{production, deadline, experiment}
-	for id := range q.s.Machines {
-		q.markMachineTimer(id)
-	}
 	q.republishReads()
 	return nil
 }
@@ -651,7 +634,7 @@ func (q *Queue) custodyLossTimeout(id string) time.Duration {
 }
 
 // Simulated workers have an always-available pretend NAS; production still probes it.
-func (q *Queue) checkpointsAvailable() bool { return q.simulation || q.nasAvailable }
+func (q *Queue) checkpointsAvailable() bool { return q.nasAvailable }
 
 // Caller holds q.mu. A plain job can use authority during a file-store
 // outage. Jobs depending on bulk custody wait before the first payload start.
@@ -858,7 +841,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		for _, side := range sidecarRecipes {
 			requiresStore = requiresStore || recipesNeedFreeze(side)
 		}
-		if recipeErr == nil && !q.simulation && (ready || !requiresStore) {
+		if recipeErr == nil && (ready || !requiresStore) {
 			verified := map[FileRef]bool{}
 			recipeErr = store.freezeRecipes(recipes, verified, ctx)
 			for _, side := range sidecarRecipes {
@@ -1017,13 +1000,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			return reject("job_environment_platform_mismatch", nil)
 		}
 		s.AuthoringOrigin = submittedOrigin(s)
-		var id string
-		if q.simulation {
-			q.simID++
-			id = fmt.Sprintf("sim-%012d", q.simID)
-		} else {
-			id = ID()
-		}
+		id := ID()
 		j := &Job{EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
 		if target != "" {
 			j.Completion = &CompletionState{WebhookTarget: target}
@@ -1280,11 +1257,9 @@ func (q *Queue) fleetQuiet(now time.Time, includePending bool) bool {
 	return q.s.NetworkRecoveryAt.IsZero() && active > 0 && (healthy == 0 || healthy*2 < active && now.Sub(q.s.LastWorkerContact) >= quietFor)
 }
 
-// maintain is the state half of maintenance: decisions that follow from the
-// fleet's facts, run once per transaction before it offers work. The clock
-// half runs as timers at the start of the write group (queue_timers.go).
-// Later mutations close only affected relations; the transaction settles them
-// again before persistence.
+// maintain is the state half of maintenance, run once per transaction before
+// it offers work; the clock half is timers (queue_timers.go). Later mutations
+// close only affected relations; the transaction settles them again.
 func (q *Queue) maintain() {
 	if q.stopping.Load() {
 		return
@@ -1315,16 +1290,7 @@ func (q *Queue) maintain() {
 	for _, m := range q.s.Machines {
 		q.withdrawUnavailable(m)
 	}
-	for id := range q.s.WorkerHandovers {
-		if m := q.s.Machines[id]; m != nil {
-			q.retainWorkerHandover(m)
-		}
-	}
-	// This request's own report can end a quiet spell. Rows held by it are
-	// still due.
 	q.networkQuiet = q.fleetQuiet(now, true)
-	q.applyDue(now)
-	q.settleNetworkRecovery()
 	for _, j := range q.liveJobs() {
 		if len(j.NativeIsolationRefusals) != 0 {
 			q.maintainNativeIsolationPause(j)
@@ -1333,7 +1299,9 @@ func (q *Queue) maintain() {
 	q.settleMaintenance()
 	q.maintainStartDeadlines()
 	q.settleMaintenance()
-	q.applyTouchedTimers()
+	// This request's own edits, or its own report ending a quiet spell, can
+	// make a clock fence act now.
+	q.applyDue(nil)
 	q.maintainReservations()
 	q.settleMaintenance()
 	q.refreshHostMemory()
@@ -1370,7 +1338,7 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	fileAvailable := true
 	if q.sharedWriter != nil {
 		fileAvailable = files != nil && !q.sharedWriter.storageFault.Load()
-	} else if !q.simulation && files != nil {
+	} else if files != nil {
 		fileAvailable, _ = q.healthStoreProbe.runProgress(files.root, func(progress func()) (bool, error) {
 			return checkpointAvailable(files.root, "queue-files", progress), nil
 		})
@@ -1387,9 +1355,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		q.observeHealth("queue-files", !fileAvailable, delay, HealthAlert{Kind: "checkpoint_store_unavailable", Store: "queue-file-store"})
 		q.maintain()
 		q.settleMaintenance()
-		if q.simulation {
-			return nil
-		}
 		// Bookkeeping belongs to the tick, not to every worker or client
 		// commit: usage samples and health diagnostics, from current state.
 		q.usageFlush = true
@@ -1559,7 +1524,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 				return queueStopping()
 			}
 			q.retainLaunchCapacityRefusal(r)
-			q.applyJobTimer(r.ID)
+			q.applyDue(nil)
 			j, err := q.wallTimeVerificationJob(r)
 			m := q.s.Machines[r.Machine]
 			if err != nil || !completionStateAllowsVerification(j, r, quotaFailure) || cancelled(j) || m == nil || m.Session != r.Session ||
@@ -1575,7 +1540,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 			(j.Attempt != r.Attempt || j.Machine != r.Machine || j.Session != r.Session || !terminal(j.State) && j.State != "running" && j.State != "stopping") {
 			rejected = ErrStale
 		}
-		q.applyJobTimer(r.ID)
+		q.applyDue(nil)
 		if j := q.s.Jobs[r.ID]; j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && wallTimeStopped(j) && r.Success && !r.ReleaseOnly {
 			rejected = ErrStale
 		}
@@ -1608,7 +1573,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		return err
 	}
 	q.retainLaunchCapacityRefusal(r)
-	q.applyJobTimer(r.ID)
+	q.applyDue(nil)
 	if r.MemoryPeak.constrained() && !r.MemoryPeak.Constrained {
 		peak := *r.MemoryPeak
 		peak.Constrained = true
@@ -2282,7 +2247,7 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 	var rejected error
 	err := q.updateRequest(ctx, func() error {
 
-		q.applyJobTimer(r.ID)
+		q.applyDue(nil)
 		j, e := q.current(r)
 		if e != nil {
 			rejected = e

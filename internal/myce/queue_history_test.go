@@ -2,48 +2,8 @@ package myce
 
 import (
 	"errors"
-	"fmt"
-	"path/filepath"
-	"strings"
 	"testing"
 )
-
-func queueHistorySeed(t *testing.T, count int) (string, *fakeClock, []Machine) {
-	t.Helper()
-	q, c := fixture(t)
-	// Enroll before loading retained history: enrollment is fixture setup, not
-	// part of either measured heartbeat/launch burst. Every measured operation
-	// below still sees the complete persisted 1k/10k history.
-	workers := make([]Machine, 8)
-	for i := range workers {
-		workers[i] = machine(fmt.Sprintf("worker-%d", i), "fake")
-		check(t, q, workers[i], nil)
-	}
-	// Approximate the incident's 4.6 MB jobs + 4.7 MB keyed answers per 1k.
-	q.mu.Lock()
-	q.s.Submissions = map[string]*submissionRecord{}
-	for i := 0; i < count; i++ {
-		id := fmt.Sprintf("history-%06d", i)
-		s := spec("experiment")
-		s.SubmissionKey = id
-		s.Run.Command = []string{"echo", strings.Repeat("x", 3000)}
-		j := &Job{ID: id, Spec: s, State: "succeeded", Queued: c.Now(), FinishedAt: &c.now, ReleaseConfirmed: true}
-		q.s.Jobs[id] = j
-		q.s.Submissions[submissionDigest(s.Project, id)] = &submissionRecord{Kind: submissionBinding, Project: s.Project, Key: id, JobID: id, Job: j, Created: &c.now}
-	}
-	q.mu.Unlock()
-	// Fixtures seed history once, just like startup loading the existing DB.
-	if err := q.update(func() error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	// Consistent SQLite backup of immutable retained history. Each median sample
-	// still opens its own database and executes every real burst and commit.
-	path := filepath.Join(t.TempDir(), "history.db")
-	if _, err := q.db.Exec("VACUUM INTO ?", path); err != nil {
-		t.Fatal(err)
-	}
-	return path, c, workers
-}
 
 // Cold terminal records still accept durable exclusion and exact-attempt release;
 // a failed SQLite write must restore both the job and its keyed retained answer.

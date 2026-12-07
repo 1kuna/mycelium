@@ -20,15 +20,9 @@ type fakeClock = workerFakeClock
 // Explicit policies and historical spans used by regression fixtures. These
 // are intentionally not production retention defaults.
 const AttemptFilesGrace = 24 * time.Hour
-const diagnosticTailBytes = 64 << 10
-
-const externalBucketWidth = 15 * time.Minute
-const externalBucketCount = 7*24*4 + 1
 
 const jobHistoryRetention = 7 * 24 * time.Hour
 const submissionRetention = 30 * 24 * time.Hour
-const workCurveMaxAge = 30 * 24 * time.Hour
-const attemptHistoryLimit = 4
 
 const testFileRetention = 7 * 24 * time.Hour
 const testLogRetention = 7 * 24 * time.Hour
@@ -136,7 +130,7 @@ func check(t testing.TB, q *Queue, m Machine, r *Job) Reply {
 	}
 	// Resolve checkpoints as a worker does against the queue's root, so tests
 	// that hand the job to worker internals never write into the package
-	// directory. Use checkRelative to see the wire's relative paths.
+	// directory.
 	// Job and Attempts may share one record; resolve each path once.
 	resolve := func(j *Job) {
 		if j != nil && j.Checkpoint != "" && !filepath.IsAbs(j.Checkpoint) {
@@ -150,14 +144,6 @@ func check(t testing.TB, q *Queue, m Machine, r *Job) Reply {
 	return v
 }
 
-func checkRelative(t testing.TB, q *Queue, m Machine) *Job {
-	t.Helper()
-	v, err := q.Checkin(Checkin{Machine: m, period: time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return v.Job
-}
 func finish(t *testing.T, q *Queue, j *Job, success bool) {
 	t.Helper()
 	err := q.Complete(result(j, success))
@@ -508,14 +494,4 @@ func observer() Machine {
 	// still take a first attempt when the requested size is only a hint.
 	m.FreeMemoryGB, m.HostAvailableMemoryGB, m.FreeHostMemoryGB = 0, 0, 0
 	return m
-}
-
-func (q *Queue) dbPathForTest(t *testing.T) string {
-	t.Helper()
-	var seq int
-	var name, path string
-	if err := q.db.QueryRow("PRAGMA database_list").Scan(&seq, &name, &path); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }

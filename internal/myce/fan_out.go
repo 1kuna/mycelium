@@ -175,12 +175,7 @@ func (q *Queue) materializePlainPieces(parent *Job) {
 		child.Spec.Run.Command = append(slices.Clone(parent.Spec.Run.Command), piece.Args...)
 		child.Spec.Files = plainPieceFiles(parent.Spec.Files, piece.Key)
 		child.Batch = &BatchWork{Parent: parent.ID, Pieces: []FanOutPiece{piece}, Concurrency: 1}
-		if q.simulation {
-			q.simID++
-			child.ID = fmt.Sprintf("sim-%012d", q.simID)
-		} else {
-			child.ID = ID()
-		}
+		child.ID = ID()
 		child.Checkpoint = q.checkpointPath(child.ID)
 		parent.FanOut.Children = append(parent.FanOut.Children, child.ID)
 		q.putJob(child.ID, &child)
@@ -242,12 +237,7 @@ func (q *Queue) assignFanOut(selected *Job, m *Machine) *Job {
 	for name, prefix := range parent.Spec.Outputs {
 		copy.Spec.Outputs[name] = prefix
 	}
-	if q.simulation {
-		q.simID++
-		copy.ID = fmt.Sprintf("sim-%012d", q.simID)
-	} else {
-		copy.ID = ID()
-	}
+	copy.ID = ID()
 	copy.Checkpoint = q.checkpointPath(copy.ID)
 	copy.Queued = q.clock.Now()
 	copy.WaitingSince = parent.WaitingSince

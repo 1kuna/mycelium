@@ -85,10 +85,10 @@ type planRead struct {
 }
 
 // planGeneration is the committed generation behind a published read; 0
-// when there is none to solve from (simulation, or before the first
-// publication), and plans copy the live queue instead.
+// when there is none to solve from (before the first publication), and plans
+// copy the live queue instead.
 func (q *Queue) planGeneration(index *publishedReadIndex) uint64 {
-	if q.simulation || index == nil || index.capture == nil || index.capture.generation == nil {
+	if index == nil || index.capture == nil || index.capture.generation == nil {
 		return 0
 	}
 	return index.capture.generation.seq

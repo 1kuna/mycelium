@@ -172,9 +172,7 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 		}
 	}
 	err := q.updateRequest(ctx, func() error {
-		if l.Kind == "batch" {
-			q.applyJobTimer(l.Key)
-		}
+		q.applyDue(nil)
 		q.refreshHostMemory()
 		if l.Kind == "batch" {
 			attempt, err := strconv.Atoi(l.Attempt)

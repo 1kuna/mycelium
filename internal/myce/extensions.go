@@ -354,10 +354,8 @@ func (q *Queue) AddExtension(e Extension, requestContexts ...context.Context) er
 	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
 	store := q.files
 	requestUnlock1()
-	if !q.simulation {
-		if err := store.freezeExtension(&checked, requestCtx); err != nil {
-			return err
-		}
+	if err := store.freezeExtension(&checked, requestCtx); err != nil {
+		return err
 	}
 	return q.updateRequest(requestCtx, func() error {
 		if q.files != store {

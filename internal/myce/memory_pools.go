@@ -412,9 +412,6 @@ func (q *Queue) recordLegacyPoolEvidence(j *Job, r Result) {
 }
 
 func (q *Queue) stagedMemoryEvidence() *memoryEvidence {
-	if q.simulation {
-		return q.memoryEvidence
-	}
 	if q.memoryEvidencePending == nil {
 		q.memoryEvidencePending = q.memoryEvidence.stage()
 	}

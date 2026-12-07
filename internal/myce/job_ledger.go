@@ -236,7 +236,7 @@ func (q *Queue) NativeCustody(r NativeCustodyReport, requestContexts ...context.
 			return err
 		}
 		if r.Phase != "released" {
-			q.applyJobTimer(j.ID)
+			q.applyDue(nil)
 			if j.State != "running" || cancelled(j) || j.ReleaseConfirmed {
 				return ErrStale
 			}

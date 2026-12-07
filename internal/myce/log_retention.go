@@ -33,10 +33,6 @@ func (q *Queue) pruneBatchLogs(requestContexts ...context.Context) error {
 	requestCtx := requestContext(requestContexts)
 
 	requestUnlock1 := requestLock(requestCtx, &q.mu)
-	if q.simulation {
-		requestUnlock1()
-		return nil
-	}
 	if q.records == nil {
 		q.rebuildRecords()
 	}

@@ -78,7 +78,6 @@ func (q *Queue) AnnounceRestart(id, session string, requestContexts ...context.C
 			q.s.WorkerRestarts = map[string]workerRestart{}
 		}
 		q.s.WorkerRestarts[id] = workerRestart{Session: session, At: q.clock.Now()}
-		q.markMachineTimer(id)
 		return nil
 	})
 

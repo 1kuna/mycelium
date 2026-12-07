@@ -258,12 +258,12 @@ type statusSummaryInputs struct {
 }
 
 // statusSource is one read's private committed source: the pinned
-// publication, or a copy of the live queue before the first publication and
-// in simulation. id selects a receipt, read from its committed row when
-// settled; summary loads current work only.
+// publication, or a copy of the live queue before the first publication. id
+// selects a receipt, read from its committed row when settled; summary loads
+// current work only.
 func (q *Queue) statusSource(ctx context.Context, id string, settled *Job, summary, machines bool) (*Queue, statusSummaryInputs, error) {
 	index := q.readIndex(ctx)
-	if settled == nil && (q.simulation || index == nil || index.capture == nil || index.capture.generation == nil || q.unpublishedRecords()) {
+	if settled == nil && (index == nil || index.capture == nil || index.capture.generation == nil || q.unpublishedRecords()) {
 		return q.liveSource(ctx, id, liveCopy{history: !summary, collections: !summary || machines})
 	}
 	readAt := q.clock.Now()
@@ -302,7 +302,7 @@ func (q *Queue) liveSource(ctx context.Context, id string, scope liveCopy) (*Que
 	if err != nil {
 		return nil, statusSummaryInputs{}, err
 	}
-	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention, simulation: q.simulation,
+	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
 		lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries, networkQuiet: q.networkQuiet, root: q.root,
 		files: q.files, memoryEvidence: q.memoryEvidence, hostMemoryLedgers: q.hostMemoryLedgers, detachedRead: true, statusResume: map[string]bool{},
 		statusOwned: true}

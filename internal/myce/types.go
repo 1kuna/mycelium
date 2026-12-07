@@ -553,8 +553,6 @@ type Job struct {
 	Cancellation      *Cancellation      `json:"cancellation,omitempty"`
 	CancellationScope *CancellationScope `json:"cancellation_scope,omitempty"`
 
-	// Simulator-only baseline barrier; never persisted or exposed as an API.
-	simGatherWait    bool
 	Dependency       *PieceBinding   `json:"dependency,omitempty"`
 	FanOut           *FanOutProgress `json:"fan_out,omitempty"`
 	Batch            *BatchWork      `json:"batch,omitempty"`

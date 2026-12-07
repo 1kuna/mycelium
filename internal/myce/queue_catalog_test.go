@@ -2,8 +2,6 @@ package myce
 
 import (
 	"errors"
-	"fmt"
-	"syscall"
 	"testing"
 )
 
@@ -78,30 +76,4 @@ func TestQueueCatalogRollbackAndRestart(t *testing.T) {
 	if *q.s.WorkObservations["curve"].MemoryPeak.HostGB != 7 || len(q.s.Extensions) != 0 {
 		t.Fatal("restart lost accepted nested change or restored removed registration")
 	}
-}
-
-// Use retained executions with real provenance, not empty terminal receipts.
-// Queue decisions use the fixture's injected clock; SQLite commits are included.
-func queueRecordsCostFixture(b testing.TB) (*Queue, []Machine) {
-	b.Helper()
-	q, workers := candidateCostFixture(b)
-	for i := 160; i < 6500; i++ {
-		source := q.s.Jobs[fmt.Sprintf("retained-%03d", i%160)]
-		j := *source
-		j.ID = fmt.Sprintf("retained-%04d", i)
-		timing := *source.Timing
-		timing.Execution.ID = j.ID
-		j.Timing = &timing
-		q.s.Jobs[j.ID] = &j
-	}
-	if err := q.update(func() error { return nil }); err != nil {
-		b.Fatal(err)
-	}
-	return q, workers
-}
-
-func benchmarkCPU() int64 {
-	var r syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &r)
-	return int64(r.Utime.Sec+r.Stime.Sec)*1e9 + int64(r.Utime.Usec+r.Stime.Usec)*1000
 }

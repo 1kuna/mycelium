@@ -177,7 +177,7 @@ func (q *Queue) evidencePressure() (bool, time.Duration) {
 
 func (q *Queue) maintainEvidence(ctx context.Context) error {
 	m := &q.evidenceMaintenance
-	if q.simulation || !m.mu.TryLock() {
+	if !m.mu.TryLock() {
 		return nil
 	}
 	defer m.mu.Unlock()
