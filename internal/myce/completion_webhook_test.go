@@ -136,7 +136,7 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	if len(status.Notify) != 1 || status.Notify[0].JobID != j.ID || status.Notify[0].Finding.Code != "notify_failed" || strings.Contains(string(encoded), "secret-token") {
 		t.Fatal("status finding", status.Notify)
 	}
-	if !strings.Contains(strings.Join(status.Lines(false), "\n"), "notify orch job") {
+	if !strings.Contains(strings.Join(status.Lines(), "\n"), "notify orch job") {
 		t.Fatal("status text omits the finding")
 	}
 	// Rotation after a fix redelivers what the receiver missed, same ID.

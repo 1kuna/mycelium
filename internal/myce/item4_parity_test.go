@@ -263,7 +263,7 @@ func TestItem4StatusReasons(t *testing.T) {
 			}
 			countdown := func(want string) bool {
 				view.Hyphas = nil
-				return slices.ContainsFunc(view.Lines(true), func(line string) bool {
+				return slices.ContainsFunc(view.Lines(), func(line string) bool {
 					return strings.Contains(line, " c [one/production]") && strings.Contains(line, want)
 				})
 			}

@@ -72,16 +72,8 @@ func TestDevProbeQueueRestart(t *testing.T) {
 		t.Fatal("lost response replay changed job identity")
 	}
 	probeWait(t, ctx, func() bool {
-		snapshot, err := d.Queue.Snapshot()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, job := range snapshot.Jobs {
-			if job.ID == accepted.ID {
-				return job.State == "succeeded" && job.ReleaseConfirmed
-			}
-		}
-		return false
+		settled := job(t, d.Queue, accepted.ID)
+		return settled.State == "succeeded" && settled.ReleaseConfirmed
 	})
 	consumer := probeConsumer{project: s.Project, key: "reserved-offline", execution: Execution{ID: accepted.ID, Attempt: 1}}
 	consumer.cancelPending = true

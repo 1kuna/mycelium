@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -164,41 +163,20 @@ func finishInterrupted(t *testing.T, q *Queue, j *Job) {
 		t.Fatal(err)
 	}
 }
-// Snapshot is the writer's own unredacted document after maintenance, with
-// every settled row, for tests that inspect queue state through status rows.
-func (q *Queue) Snapshot() (Snapshot, error) {
-	ctx := context.Background()
-	var out Snapshot
-	err := q.updateRequest(ctx, func() error {
+
+// Snapshot is the writer's own unredacted document of resident jobs, after
+// maintenance; job() reads a settled job's committed row.
+func (q *Queue) Snapshot() (out Snapshot, err error) {
+	err = q.updateRequest(context.Background(), func() error {
 		q.maintain()
 		p := &publishedPlan{order: map[string]int{}}
 		p.plan, _ = q.placementPlan()
 		for i, start := range p.plan.Starts {
 			p.order[start.Job] = i + 1
 		}
-		var err error
-		out, err = q.statusDocument(ctx, statusSelection{private: true}, planRead{plan: p}, false)
+		out, err = q.statusDocument(context.Background(), statusSelection{private: true}, planRead{plan: p}, false)
 		return err
 	})
-	if err != nil {
-		return out, err
-	}
-	listed := make(map[string]bool, len(out.Jobs))
-	for _, j := range out.Jobs {
-		listed[j.ID] = true
-	}
-	err = scanJobRows(ctx, q.committedReader(), func(id string, _ []byte, j *Job) error {
-		if !listed[id] {
-			projectCommandStarted(j)
-			j.Spec.Class = jobClass(j.Spec)
-			out.Jobs = append(out.Jobs, j)
-		}
-		return nil
-	})
-	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
-	if err == nil {
-		out.Usage, err = readUsage(ctx, q.usageReader, out.Now)
-	}
 	return out, err
 }
 
@@ -404,8 +382,8 @@ func compactStatusFinding(t *testing.T, q *Queue, path, id string) *JobFinding {
 		}
 		for _, j := range view.Jobs {
 			if j.ID == id {
-				if j.Finding != nil && (strings.Contains(j.Reason, "finding (") || !slices.Contains(view.Lines(true), "  "+j.Finding.Text())) {
-					t.Fatalf("compact finding duplicated or clipped: %q %q", j.Reason, view.Lines(true))
+				if j.Finding != nil && (strings.Contains(j.Reason, "finding (") || !slices.Contains(view.Lines(), "  "+j.Finding.Text())) {
+					t.Fatalf("compact finding duplicated or clipped: %q %q", j.Reason, view.Lines())
 				}
 				return j.Finding
 			}
