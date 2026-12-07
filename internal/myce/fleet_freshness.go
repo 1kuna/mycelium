@@ -79,11 +79,3 @@ func (q *Queue) fleetProofFresh(p *FleetRuntimeProof) bool {
 	age, ok := q.fleetProofAge(p)
 	return ok && age < q.fleetProofBound(p)
 }
-
-// fleetProofLate reports one late proof from the process whose health window
-// is running: younger than one further bound, so a single slow delivery keeps
-// the window while a process that stopped proving still resets it.
-func (q *Queue) fleetProofLate(h *fleetUpgradeHost, p *FleetRuntimeProof) bool {
-	age, ok := q.fleetProofAge(p)
-	return ok && !h.HealthSince.IsZero() && h.HealthIdentity == fleetHealthIdentity(p) && age < min(2*q.fleetProofBound(p), fleetProofMaxAge)
-}

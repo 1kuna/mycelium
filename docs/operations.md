@@ -287,7 +287,7 @@ On first setup, provision publisher trust locally on the queue host with
 `--release-manifest RELEASE_JSON --release-key PUBLIC_PEM --release-url
 HTTPS_PUBLISHER_DIRECTORY` on the normal queue command. Keep the existing
 queue config and state. The same local route rotates the publisher key.
-For subsequent releases, [advance the stored default](#advance-the-default-after-a-signed-update).
+For subsequent releases, [approve the fleet target](#rolling-fleet-upgrades).
 
 ## Check queue activation
 
@@ -300,9 +300,10 @@ for a proof whose `observed_at` follows activation. This read works outside
 fleet upgrades. A pending, late, failed, unmanaged or missing row leaves
 activation unverified. See [queue runtime status](status.md#queue-runtime).
 
-## Advance the default after a signed update
+## Rolling fleet upgrades
 
-Approve the published release with the queue's existing publisher public key.
+Collect complete status history with `myce status --history --json`, then
+approve the published release with the queue's existing publisher public key.
 On the queue host, use the installed configuration:
 
 ```sh
@@ -312,84 +313,32 @@ myce release approve --config QUEUE_CONFIG \
 ```
 
 Include `--release-ca PUBLIC_CA_PEM` for private publisher trust. If the queue
-reports `release_publisher_key_unavailable`, provision trust through the
-local queue startup route above. Approval sets the stored onboarding default.
-It leaves running binaries in place. An identical retry is safe after a
-lost response. Previously printed invites stay bound to their original
-release, so generate new invites after approval.
+reports `release_publisher_key_unavailable`, provision trust through the local
+queue startup route above. Previously printed invites stay bound to their
+original release. Generate new invites after approval.
 
-## Rolling fleet upgrades
+Approval sets the fleet target and the onboarding default. The queue replaces
+its own service first. Once it reports stable health on the target, workers
+pick up the release on eligible check-ins. Offline workers catch up when they
+return. An online drained worker upgrades and retains its drain. Running
+attempts continue through live takeover when the worker proves exact custody.
+When custody cannot transfer, the worker upgrades after its obligations clear.
+If an urgent repair requires stopping work, use the existing authorized host
+maintenance controls.
 
-Use `myce fleet upgrade` for managed hosts. The queue processes one host at a
-time, with the queue host last. It preserves running attempts through live
-takeover when proved and defers worker replacement when takeover cannot be
-proved. Check [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs)
-for a stopped rollout.
+`myce status` shows the fleet target, running versions and any reason a service
+has yet to converge. Compare worker sessions, release and service health,
+preserved job IDs and attempts, accepted outputs, and retained history with the
+before snapshot. Verify the installed consumer skill if the release changed it.
+See [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs)
+when a service reports an update failure.
 
-### Upgrade the approved release
-
-Before upgrading, approve the signed release and collect complete status
-history using `myce status --history --json`.
-
-```sh
-myce fleet upgrade
-myce fleet upgrade --release VERSION
-myce fleet upgrade --host HOST
-```
-
-The command starts an operation. Read `myce status` for each host's phase,
-wait, failure, or deferral. Use `myce status --history` for retained detail
-as indented JSON or add `--json` for the queue's JSON response.
-Compare worker sessions, release and service health,
-preserved job IDs and attempts, accepted outputs, and retained history with
-the before snapshot. Verify the installed consumer skill if the release
-changed it. Rerun deferred hosts after they have fresh runtime proof or
-become idle.
-
-Use `--urgency critical` only when an authorized fix requires the interruption
-fallback. A critical upgrade first tries live takeover. Restore only operator
-maintenance you created.
-
-### Close a stopped worker replacement
-
-When a rollout stops in `worker_update` or `worker_health` and the worker
-has been restored to its pre-update signed release, use the operation ID
-from `myce status` and the publisher's signed manifest for the restored
-release. Run the command on the recovered host as the worker service account,
-with the installed worker config. If the restored binary predates
-`fleet close`, run a CLI that supports it from a separate path.
-
-```sh
-myce fleet close --config WORKER_CONFIG --release-manifest SIGNED_MANIFEST.json OPERATION
-```
-
-Close holds the local update lock through the queue decision, after checking
-the worker's installed binary and service-manager process. Let an active
-update helper finish, and resolve any pending or unconfirmed restart before
-trying again. The queue cross-checks the local process and binary with the
-worker's current check-in.
-
-The queue verifies the manifest against its configured publisher key. The
-selected platform artifact must match the pre-update version and hash, the
-running image, and the installed binary. The worker must report healthy
-runtime proof observed after the rollout stopped. Any retained execution
-must have exact adoption proof from the current session or have released
-through ordinary completion and cleanup.
-
-The receipt reports `state: closed` and retains the stopped phase and
-failure. Closing releases the update's admission fence and any matching
-upgrade-owned drain on the recovered host. If a memory rebase needs that
-drain, the operator retains it for the rebase. The receipt and `myce status`
-name any remaining whole-host exclusion, drain owner, and pending operator
-memory rebase. Remove a whole-host exclusion via the owner API before
-resuming host admission.
-Existing attempts continue. Check `myce status` for the original attempt IDs
-and the next eligible job's start.
-
-If close is refused, check the operation ID, the publisher signature and
-installed release, the current worker proof, and any pending releases in
-`myce host status HOST`. Fix forward and rerun the upgrade for failures
-outside worker replacement.
+For the first release with automatic convergence, approve it on the old queue,
+then replace the queue locally with the verified queue artifact. Run that
+artifact as `./myce install queue --config QUEUE_CONFIG` using the existing
+installed settings. Let any in-flight update helper settle before replacing
+the queue. The new queue uses the persisted approval and retires the prior
+rollout record. [Check queue activation](#check-queue-activation) after restart.
 
 ### Upgrading after request fields are removed
 
@@ -657,7 +606,7 @@ Success only clears the exact result's pending release locally, preserving its
 failure outcome, scratch, process evidence and other attempts. It does not contact
 the queue, change maintenance or rerun the payload. Restart the unchanged installed
 worker and require fresh queue maintenance status confirming release before
-rerunning the normal upgrade. Preserve existing drain/disable ownership throughout.
+checking convergence. Preserve existing drain/disable ownership throughout.
 No manual spool or database edits are needed.
 
 <a id="shared-queue-cutover-and-rollback"></a>
@@ -684,9 +633,7 @@ The single SQLite queue stays authoritative until stage 3 of the
 - **Wait interrupted:** use the job ID from the saved receipt to run
   `myce wait JOB_ID` again. Its stdout contains terminal job states, and
   `myce status JOB_ID --history` shows retained detail.
-- **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
-  then [close a restored worker replacement](#close-a-stopped-worker-replacement)
-  or [rerun the upgrade](#rolling-fleet-upgrades).
+- **Fleet service behind its target:** see [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs).
 - **Queue check-ins slow under disk load:** keep the queue database on its own
   local disk. To cap detached job writes, set
   `IOWriteBandwidthMax` on the worker's jobs slice with

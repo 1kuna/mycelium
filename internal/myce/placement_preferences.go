@@ -18,7 +18,7 @@ func (s Spec) hardHostPin() bool {
 	// Exact-machine system probes and hardware qualification must run on the
 	// machine being tested, including jobs accepted by older queues.
 	return hardPlacementReason(s.RequirementReasons["host"]) || s.ExtensionCheck != nil ||
-		s.Name == fleetStartProbeName && s.Project == "mycelium" && s.Class == "maintenance" ||
+		s.Name == "fleet-start-probe" && s.Project == "mycelium" && s.Class == "maintenance" ||
 		len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 && workerLocalPlacementPath(s) != ""
 }
 

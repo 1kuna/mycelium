@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -402,50 +401,4 @@ func leave(ctx context.Context, std stdio, args []string) error {
 		return err
 	}
 	return errors.New("expected wait or stop. Worker remains leaving and waiting")
-}
-
-const fleetUsage = "usage: myce fleet upgrade [--release VERSION] [--urgency normal|critical] [--host HOST]\n       myce fleet close --config WORKER_CONFIG --release-manifest FILE OPERATION"
-
-func fleet(ctx context.Context, std stdio, args []string) error {
-	if len(args) == 0 {
-		return errors.New(fleetUsage)
-	}
-	if args[0] != "upgrade" && args[0] != "close" {
-		return unknownCommand("fleet " + args[0])
-	}
-	if args[0] == "close" {
-		return fleetClose(ctx, std, args[1:])
-	}
-	f, a := newFlags(std, "fleet upgrade")
-	var request myce.FleetUpgradeRequest
-	f.StringVar(&request.Release, "release", "", "approved signed release (default: current approval)")
-	f.StringVar(&request.Urgency, "urgency", "normal", "normal: take over running work or defer; critical: may stop work")
-	f.StringVar(&request.Host, "host", "", "update only this host's worker service")
-	if err := parseExactArgs(f, args[1:], 0, fleetUsage); err != nil {
-		return err
-	}
-	return call(ctx, std, a, false, http.MethodPost, "/api/fleet/upgrade", request)
-}
-
-// fleetClose records, on a recovered worker, how its fleet upgrade ended.
-func fleetClose(ctx context.Context, std stdio, args []string) error {
-	f := flag.NewFlagSet("fleet close", flag.ContinueOnError)
-	f.SetOutput(std.Err)
-	config := f.String("config", "", "the recovered worker's installed config")
-	manifest := f.String("release-manifest", "", "signed manifest for the restored worker release")
-	if err := parsePositionals(f, args, 1, fleetUsage); err != nil {
-		return err
-	}
-	if *config == "" || *manifest == "" {
-		return errors.New(fleetUsage)
-	}
-	signed, err := os.ReadFile(*manifest)
-	if err != nil {
-		return err
-	}
-	closed, err := myce.CloseFleetUpgradeOnWorker(ctx, *config, f.Arg(0), signed)
-	if err != nil {
-		return err
-	}
-	return printJSON(std.Out, closed)
 }

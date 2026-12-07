@@ -458,16 +458,13 @@ files.go	verify
 fleet_adoption.go	fleetTakeoverFence
 fleet_failure.go	safeFleetProofIssue
 fleet_handover.go	retainWorkerHandover
-fleet_http.go	fleetInstructionWaiting
 fleet_http.go	registerFleetUpgrade
 fleet_queue_runtime.go	publishFleetQueueInstructionGate
 fleet_queue_runtime.go	queueRuntimeStatus
 fleet_runtime.go	captureFleetImage
 fleet_runtime_darwin.go	openFleetRunningImage
-fleet_start.go	fleetStartReservation
-fleet_upgrade.go	fleetActiveHost
 fleet_upgrade.go	fleetUpgradeStatus
-fleet_upgrade.go	maintainFleetUpgrade
+fleet_upgrade.go	maintainFleetUpdates
 gpu_host_memory.go	gpuHostPeakGB
 gpu_memory.go	hostAvailableMemory
 gpu_memory.go	parseVMStat

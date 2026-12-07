@@ -52,13 +52,13 @@ type state struct {
 	ExternalMemory       map[string]*externalMemoryRing `json:"external_memory,omitempty"`
 	AttemptOutputUploads map[string]time.Time           `json:"attempt_output_uploads,omitempty"`
 	Health               healthAlerts                   `json:"health_alerts,omitempty"`
-	FleetUpgrade         *fleetUpgrade                  `json:"fleet_upgrade,omitempty"`
+	RetiredFleetUpgrade  *retiredFleetUpgrade           `json:"fleet_upgrade,omitempty"`
+	FleetUpdates         map[string]fleetUpdate         `json:"fleet_updates,omitempty"`
 	WorkerHandovers      map[string]workerHandover      `json:"worker_handovers,omitempty"`
 	WorkerRestarts       map[string]workerRestart       `json:"worker_restarts,omitempty"`
 	WorkerRemovals       map[string]workerRemoval       `json:"worker_removals,omitempty"`
 	WorkerPowerEpochs    map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
 	HostInterruptions    map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
-	FleetSuperseded      []fleetAbandoned               `json:"fleet_superseded,omitempty"`
 
 	// Positive orphan eligibility, persisted with the existing queue state.
 	// Zero time means an input upload has not finished publication yet.
@@ -513,6 +513,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	var migratedMemoryBudgets []string
 	if err = q.update(func() error {
 		migratedMemoryBudgets = q.migrateDedicatedMemoryBudgets()
+		q.retireFleetUpgrade()
 		return nil
 	}); err != nil {
 		db.Close()
@@ -1325,7 +1326,7 @@ func (q *Queue) maintainPass(plan bool) {
 	q.maintenance.planned = plan
 	q.expireInventoryObservations()
 	q.maintainWallTimeLimits()
-	q.maintainFleetUpgrade()
+	q.maintainFleetUpdates()
 	q.maintainFileExpiry()
 	q.maintainHostMaintenance()
 	q.maintainSharedHosts()

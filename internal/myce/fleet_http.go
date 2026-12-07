@@ -28,22 +28,6 @@ func logFleetAuthorizationDecision(r *http.Request, proof *FleetRuntimeProof, er
 }
 
 func (a API) registerFleetUpgrade(mux *requestMux) {
-	mux.HandleFunc("POST /api/fleet/upgrade", func(w http.ResponseWriter, r *http.Request) {
-		var request FleetUpgradeRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		out, err := a.Queue.StartFleetUpgrade(request, r.Context())
-		respond(w, out, err)
-	})
-	mux.HandleFunc("POST "+fleetClosePath, func(w http.ResponseWriter, r *http.Request) {
-		var request FleetCloseRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		out, err := a.Queue.CloseFleetUpgrade(r.Context(), request)
-		respond(w, out, err)
-	})
 	mux.HandleFunc("GET /api/fleet/publisher", func(w http.ResponseWriter, r *http.Request) {
 		requestUnlock1 := requestReadLock(r.Context(), &a.Queue.mu)
 		key := bytes.Clone(a.Queue.s.EnrollmentReleaseKey)
@@ -53,37 +37,31 @@ func (a API) registerFleetUpgrade(mux *requestMux) {
 			PublicKey []byte `json:"public_key"`
 		}{key}, nil)
 	})
-	// Current workers fetch only when their check-in reply says an instruction
-	// may be waiting (plus once at start); the queue's own runtime only in its
-	// queue_update phase. Previous-release workers poll every heartbeat.
+	// Missing and already issued instructions are reads. Only granting a
+	// replacement needs a write to commit the admission fence.
 	mux.HandleFunc("GET /api/fleet/instruction", func(w http.ResponseWriter, r *http.Request) {
 		v := r.URL.Query()
-		var out FleetUpdateInstruction
-		unlock := requestReadLock(r.Context(), &a.Queue.mu)
-		inactive := a.Queue.s.FleetUpgrade == nil || a.Queue.s.FleetUpgrade.State != "running"
-		unlock()
+		host, machine, session := v.Get("host"), v.Get("machine"), v.Get("session")
+		operation := v.Get("operation")
 		w.Header().Set("Cache-Control", "no-store")
-		if inactive && v.Get("operation") == "" {
-			// Expected only once per worker start; anything more is a caller
-			// polling without the check-in gate (#1393).
-			log.Printf("event=fleet_instruction_idle_request caller=%s host=%q machine=%q", fleetInstructionCaller(v), v.Get("host"), v.Get("machine"))
-			respond(w, out, nil)
-			return
+		q := a.Queue
+		unlock := requestReadLock(r.Context(), &q.mu)
+		candidate := q.fleetCandidateFor(host, machine, q.fleetQueueSnapshot())
+		out := q.fleetInstruction(candidate, session)
+		issue := operation == "" && out.Operation == "" && q.fleetCandidateWaiting(candidate) && candidate.proof.Session == session
+		unlock()
+		var err error
+		switch {
+		case issue:
+			err = q.updateRequest(r.Context(), func() error {
+				out = q.issueFleetInstruction(host, machine, session)
+				return nil
+			})
+		case operation != "" && operation != out.Operation:
+			err = fleetError("fleet_instruction_stale")
+		case out.Operation == "":
+			log.Printf("event=fleet_instruction_idle_request caller=%s host=%q machine=%q", fleetInstructionCaller(v), host, machine)
 		}
-		// The selection and drain run in the same transaction as the answer.
-		err := a.Queue.updateRequest(r.Context(), func() error {
-			a.Queue.maintain()
-			var e error
-			out, e = a.Queue.fleetInstruction(v.Get("host"), v.Get("machine"), v.Get("session"))
-			// A helper asking about its own operation learns when it is obsolete.
-			if operation := v.Get("operation"); e == nil && operation != "" && out.Operation != operation {
-				u := a.Queue.s.FleetUpgrade
-				if u == nil || u.State != "running" || u.Operation != operation {
-					e = fleetError("fleet_instruction_stale")
-				}
-			}
-			return e
-		})
 		respond(w, out, err)
 	})
 	mux.HandleFunc("GET "+fleetAuthorizePath, func(w http.ResponseWriter, r *http.Request) {
@@ -97,9 +75,8 @@ func (a API) registerFleetUpgrade(mux *requestMux) {
 			if a.Queue.stopping.Load() {
 				return queueStopping()
 			}
-			u := a.Queue.s.FleetUpgrade
 			revision, e := strconv.Atoi(v.Get("revision"))
-			if e != nil || u == nil || revision != u.Revision {
+			if e != nil || revision != fleetInstructionRevision {
 				return fleetError("fleet_instruction_stale")
 			}
 			proof, e = a.Queue.authorizeFleetUpdateProof(v.Get("operation"), v.Get("host"), v.Get("machine"), v.Get("session"))
@@ -127,36 +104,38 @@ func (a API) registerFleetUpgrade(mux *requestMux) {
 func (a API) fleetArtifact(w http.ResponseWriter, r *http.Request) {
 	q := a.Queue
 	unlockRequest := requestReadLock(r.Context(), &q.mu)
-	u := q.s.FleetUpgrade
-	var release EnrollmentRelease
+	var origin, ca string
 	var artifact ReleaseArtifact
-	valid := false
-	if u != nil && u.State == "running" && u.Operation == r.URL.Query().Get("operation") {
-		release = cloneFleetRelease(u.Release)
-		for _, v := range release.Manifest.Artifacts {
-			if v.File == r.URL.Query().Get("target") {
-				artifact = v
-				valid = true
-				break
+	release := q.s.EnrollmentRelease
+	if release != nil {
+		for machine, update := range q.s.FleetUpdates {
+			if update.Operation != r.URL.Query().Get("operation") {
+				continue
 			}
+			c := q.fleetCandidateFor(update.Host, machine, q.fleetQueueSnapshot())
+			if c.reason == "update_available" && update.active(q.clock.Now()) && update.matches(c, release) &&
+				c.artifact.File == r.URL.Query().Get("target") {
+				origin, ca, artifact = release.Origin, release.CACert, c.artifact
+			}
+			break
 		}
 	}
 	unlockRequest()
-	if !valid {
+	if origin == "" {
 		respond(w, nil, fleetError("fleet_artifact_stale"))
 		return
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	defer transport.CloseIdleConnections()
-	if release.CACert != "" {
+	if ca != "" {
 		roots := x509.NewCertPool()
-		roots.AppendCertsFromPEM([]byte(release.CACert))
+		roots.AppendCertsFromPEM([]byte(ca))
 		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	}
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(release.Origin, "/")+"/"+artifact.File, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(origin, "/")+"/"+artifact.File, nil)
 	if err != nil {
 		respond(w, nil, fleetError("fleet_artifact_unavailable"))
 		return
@@ -179,21 +158,6 @@ func (a API) fleetArtifact(w http.ResponseWriter, r *http.Request) {
 // Workers that see this protocol in the check-in reply fetch their instruction
 // only while FleetInstructionWaiting is set, instead of on every heartbeat.
 const fleetInstructionProtocol = "fleet-instruction-waiting-v1"
-
-// q.mu held, after maintenance. fleetInstruction can only return work for the
-// active host of a running upgrade, so only that host's workers need to ask.
-// The instruction request itself keeps every proof, custody and session fence.
-func (q *Queue) fleetInstructionWaiting(host string) bool {
-	u, h := q.s.FleetUpgrade, q.fleetActiveHost()
-	return u != nil && u.State == "running" && h != nil && h.Host == host
-}
-
-// q.mu held. fleetInstruction issues the queue's own instruction only in its
-// host's queue_update phase.
-func (q *Queue) fleetQueueInstructionWaiting(host string) bool {
-	h := q.fleetActiveHost()
-	return q.fleetInstructionWaiting(host) && h.Phase == "queue_update"
-}
 
 // fleetInstructionCaller names who asked, for log attribution: the queue's
 // own runtime, an update helper checking its operation, or a worker.

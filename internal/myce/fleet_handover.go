@@ -1,7 +1,7 @@
 package myce
 
 // A planned replacement is distinct from sudden host loss. Unknown custodian
-// ownership survives an unhealthy update and operation rerun; a timeout is not
+// ownership survives an unhealthy update and a new release target; a timeout is not
 // permission to duplicate still-running non-resumable work on another host.
 type workerHandover struct {
 	Session  string      `json:"session"`
@@ -9,13 +9,12 @@ type workerHandover struct {
 	Attempts []Execution `json:"attempts"`
 }
 
-func (q *Queue) beginWorkerHandover(h *fleetUpgradeHost) {
-	m := q.s.Machines[h.Machine]
-	if m == nil || m.Fleet == nil || m.Fleet.Adoption == nil {
+func (q *Queue) beginWorkerHandover(m *Machine) {
+	if _, pending := q.s.WorkerHandovers[m.ID]; pending {
 		return
 	}
 	v := workerHandover{Session: m.Session, PID: m.Fleet.PID}
-	for _, o := range q.hostObligations(h.Host) {
+	for _, o := range q.hostObligations(hostID(m)) {
 		if o.Launch != nil {
 			// Only unstarted offers can pass preparation proof, and they
 			// have no custody to transfer.

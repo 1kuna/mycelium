@@ -577,8 +577,8 @@ a 2,276-line operations runbook, and status that prints internals.
   the census is posted and swap at any release.
 - **Install, upgrade, membership** (13,300 to 4,000). One install that
   detects the machine and asks nothing it can measure; `myce join` is one
-  pasted line; live binary replacement ([MY-55](DECISIONS.md#my-55)) and one fleet upgrade
-  command ([MY-21](DECISIONS.md#my-21)).
+  pasted line; live binary replacement ([MY-55](DECISIONS.md#my-55)) and one
+  approved fleet target ([MY-21](DECISIONS.md#my-21)).
 - **Environments and extensions** (10,300 to 4,500). uv, Pixi and npm
   locks; one instruction file kind; qualification; portability advice.
 - **Models and services** (3,800 to 2,000). Scope set by the census.

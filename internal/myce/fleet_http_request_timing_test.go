@@ -17,12 +17,10 @@ import (
 // A log prune holding the sole connection must not stall authorization or reads.
 func TestFleetAuthorizationAvoidsWriter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		q, _, _ := fleetFixture(t, "queue", "worker")
-		if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{}); err != nil {
-			t.Fatal(err)
-		}
-		fleetTick(t, q)
-		i := fleetInstructionFor(t, q)
+		q, c, workers := fleetFixture(t, "queue", "worker")
+		fleetStartTargetQueue(q, c)
+		m := workers[0]
+		i := fleetInstructionFor(t, q, m.HostID, m.ID, m.Session)
 		writer, err := q.db.Conn(context.Background())
 		if err != nil {
 			t.Fatal(err)
@@ -108,68 +106,61 @@ func TestFleetProgressPingIndependentOfMemoryAdmission(t *testing.T) {
 // Reproduce a log prune owning the sole connection outside q.mu. An inactive
 // instruction poll must neither queue for that connection nor block job reads.
 func TestFleetInstructionInactiveAvoidsWriter(t *testing.T) {
-	for _, state := range []string{"absent", "complete", "stopped"} {
-		t.Run(state, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				q, _ := fixture(t)
-				j := submit(t, q, spec("experiment"))
-				if state != "absent" {
-					q.s.FleetUpgrade = &fleetUpgrade{State: state}
-				}
-				writer, err := q.db.Conn(context.Background())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer writer.Close()
-				before := q.db.Stats().WaitCount
-				var logs testLogBuffer
-				old := log.Writer()
-				log.SetOutput(&logs)
-				defer log.SetOutput(old)
-				mux := newRequestMux()
-				API{Queue: q}.registerFleetUpgrade(mux)
-				response := httptest.NewRecorder()
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					mux.ServeHTTP(response, httptest.NewRequest("GET", "/api/fleet/instruction?host=fixture&machine=fixture&session=fixture", nil))
-				}()
-				synctest.Wait()
-				// Do not start a mutex-blocked reader in the synctest bubble:
-				// mutex waits are not durable waits. Probe before the real read.
-				readable := q.mu.TryRLock()
-				if readable {
-					q.mu.RUnlock()
-					if got, _, err := q.jobSnapshotRead(j.ID); err != nil || got.ID != j.ID {
-						t.Errorf("concurrent job read: %+v %v", got, err)
-					}
-				}
-				waiting := q.db.Stats().WaitCount != before
-				select {
-				case <-done:
-				default:
-					t.Error("inactive poll waited for the prune's writer connection")
-				}
-				// Release before reporting failures so the old implementation also
-				// exits cleanly and demonstrates the regression without a timeout.
-				if err := writer.Close(); err != nil {
-					t.Error(err)
-				}
-				<-done
-				if waiting || !readable || response.Code != http.StatusOK {
-					t.Fatalf("writer_wait=%t reader_available=%t status=%d", waiting, readable, response.Code)
-				}
-				var instruction FleetUpdateInstruction
-				if err := json.Unmarshal(response.Body.Bytes(), &instruction); err != nil || instruction.Operation != "" || response.Header().Get("Cache-Control") != "no-store" {
-					t.Fatalf("inactive instruction: %+v %v", instruction, err)
-				}
-				// Idle requests name their caller for live attribution (#1393).
-				if !strings.Contains(logs.String(), `event=fleet_instruction_idle_request caller=worker host="fixture" machine="fixture"`) {
-					t.Fatal(logs.String())
-				}
-			})
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		q, _ := fixture(t)
+		j := submit(t, q, spec("experiment"))
+		writer, err := q.db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		before := q.db.Stats().WaitCount
+		var logs testLogBuffer
+		old := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(old)
+		mux := newRequestMux()
+		API{Queue: q}.registerFleetUpgrade(mux)
+		response := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			mux.ServeHTTP(response, httptest.NewRequest("GET", "/api/fleet/instruction?host=fixture&machine=fixture&session=fixture", nil))
+		}()
+		synctest.Wait()
+		// Do not start a mutex-blocked reader in the synctest bubble:
+		// mutex waits are not durable waits. Probe before the real read.
+		readable := q.mu.TryRLock()
+		if readable {
+			q.mu.RUnlock()
+			if got, _, err := q.jobSnapshotRead(j.ID); err != nil || got.ID != j.ID {
+				t.Errorf("concurrent job read: %+v %v", got, err)
+			}
+		}
+		waiting := q.db.Stats().WaitCount != before
+		select {
+		case <-done:
+		default:
+			t.Error("inactive poll waited for the prune's writer connection")
+		}
+		// Release before reporting failures so the old implementation also
+		// exits cleanly and demonstrates the regression without a timeout.
+		if err := writer.Close(); err != nil {
+			t.Error(err)
+		}
+		<-done
+		if waiting || !readable || response.Code != http.StatusOK {
+			t.Fatalf("writer_wait=%t reader_available=%t status=%d", waiting, readable, response.Code)
+		}
+		var instruction FleetUpdateInstruction
+		if err := json.Unmarshal(response.Body.Bytes(), &instruction); err != nil || instruction.Operation != "" || response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("inactive instruction: %+v %v", instruction, err)
+		}
+		// Idle requests name their caller for live attribution (#1393).
+		if !strings.Contains(logs.String(), `event=fleet_instruction_idle_request caller=worker host="fixture" machine="fixture"`) {
+			t.Fatal(logs.String())
+		}
+	})
 }
 
 func TestFleetInstructionPruneAndQueueWrite(t *testing.T) {
@@ -180,9 +171,6 @@ func TestFleetInstructionPruneAndQueueWrite(t *testing.T) {
 				var c *fakeClock
 				if active {
 					q, c, _ = fleetFixture(t, "host", "host")
-					if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{}); err != nil {
-						t.Fatal(err)
-					}
 				} else {
 					q, c = fixture(t)
 				}

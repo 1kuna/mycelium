@@ -85,7 +85,7 @@ func (q *Queue) ConfigureFleetService(c ServiceConfig) error {
 	q.controlCPUSampler, q.controlCPU = sampler, controlCPUObservation{}
 	q.fleetRuntimeMu.Lock()
 	q.fleetService = &c
-	q.fleetQueue = &fleetQueueRuntime{Session: ID(), Host: c.HostID, OS: c.Detection.OS, Arch: c.Detection.Arch, instructionWaiting: q.fleetQueueInstructionWaiting(c.HostID)}
+	q.fleetQueue = &fleetQueueRuntime{Session: ID(), Host: c.HostID, OS: c.Detection.OS, Arch: c.Detection.Arch}
 	q.publishQueueRuntimeReading(fleetProofPending)
 	q.fleetRuntimeMu.Unlock()
 	q.republishReads()
@@ -135,7 +135,7 @@ func (q *Queue) publishFleetQueueInstructionGate() {
 	if q.fleetQueue == nil {
 		return
 	}
-	waiting := q.fleetQueueInstructionWaiting(q.fleetQueue.Host)
+	waiting := q.fleetCandidateWaiting(q.queueFleetCandidate(q.fleetQueueSnapshot()))
 	q.fleetRuntimeMu.Lock()
 	q.fleetQueue.instructionWaiting = waiting
 	q.fleetRuntimeMu.Unlock()
@@ -167,6 +167,12 @@ func (q *Queue) observeFleetQueue(ctx context.Context, observer *workerFleetRunt
 	}
 	if proof != nil && (current.Proof == nil || !proof.ObservedAt.Equal(current.Proof.ObservedAt)) {
 		q.noteFleetProof(current.Proof, proof, q.clock.Now())
+	}
+	if !q.fleetProofFresh(proof) {
+		current.healthySince = time.Time{}
+	} else if current.healthySince.IsZero() || current.Proof == nil || current.Proof.PID != proof.PID ||
+		current.Proof.Session != proof.Session || current.Proof.SHA256 != proof.SHA256 {
+		current.healthySince = proof.ObservedAt
 	}
 	current.Proof = cloneFleetProof(proof)
 	q.publishQueueRuntimeReading(observer.proofIssue())

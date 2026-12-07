@@ -1,28 +1,19 @@
-# Fleet upgrade failure codes
+# Fleet release convergence
 
-`myce fleet upgrade` stops a host's rollout with one of these codes. The
-[runbook](../operations.md#rolling-fleet-upgrades) covers running the upgrade.
+The [runbook](../operations.md#rolling-fleet-upgrades) covers approving a target
+and checking the queue and worker versions. A status row names the current
+reason a service is behind. An offline worker waits for its next check-in.
+An online worker with unproven takeover waits for its execution obligations
+to settle.
 
 ## Failure codes and repairs
 
-Apply repairs locally through the authorized owner, then rerun
-`myce fleet upgrade` or [close a stopped worker replacement on its restored
-release](../operations.md#close-a-stopped-worker-replacement). Queue-side failures:
-
-| Failure | Next step |
-| --- | --- |
-| `worker_running_hash_mismatch`, `queue_running_hash_mismatch` | A new process runs other bytes. Compare the running and installed hashes in status; reinstall the release or approve a fixed one. |
-| `worker_update_not_verified`, `queue_update_not_verified` | No healthy new process in 15 minutes. Check the service is online, its updater's receipt (`fleet-update.json` in the state directory) and the service manager. |
-| `worker_start_not_verified` | The upgraded worker did not prove its CPU probe started, succeeded and released within 15 minutes after health passed. Inspect the job ID in `wait` and the `fleet-start-probe` job history, start/custody records and admission holds. Keep existing jobs and checkpoints; fix forward, then rerun. |
-| `worker_start_proof_unavailable` | A deferred worker's healthy runtime proof did not return within the worker-start step budget. Check the missing or stale proof detail in `wait` and restore the worker's check-ins before rerunning. |
-| `worker_start_probe_failed` | The probe failed, was cancelled, retried/lost or executed on another session. Inspect its exact attempt's finding and retained release obligations; rerun only after repair. |
-| `worker_start_runtime_changed` | Runtime identity or health contradicted the start check. For a deferred host, `wait` names the failed predicate. Restore healthy runtime evidence and rerun. An old probe never accepts a replacement process. |
-| `worker_start_maintenance_blocked` | An operator-owned drain or disable prevents ordinary probe admission. Keep that policy; its owner must resolve it before rerunning. |
-| `maintenance_changed` | Someone changed the host's maintenance during the update; their policy is kept. Rerun when ready. |
-| `drain_conflict`, `resume_conflict`, `maintenance_unavailable` | The host's maintenance policy changed between read and write. Check `myce host status HOST`, then rerun. |
-| `worker_unmanaged`, `worker_target_incompatible`, `worker_downgrade_refused` | The worker has no fresh runtime proof, no artifact for its platform, or is newer than the release. |
-| `fleet_host_no_worker` | `myce fleet upgrade --host HOST` named a host with no installed worker. A scoped operation updates one worker service; update the queue service with a full rollout. |
-| `service_health_failed`, `storage_preflight_failed` | Aliases of `fleet_health_failed` and `fleet_storage_preflight_failed` below. |
+Repair the cause locally through the authorized owner. An eligible service
+can retry after the 15-minute helper budget. A new service process or target
+can retry sooner. If a helper stops reporting before verification, status
+shows `update_not_verified`. Inspect the service manager and the local
+`fleet-update.json` receipt. Preserve existing attempts and their custody when
+recovering a service.
 
 Local installer and service updater failures. Updater reports expose a fixed
 `failure_code`.
@@ -30,8 +21,8 @@ Local installer and service updater failures. Updater reports expose a fixed
 | Code | Next step |
 | --- | --- |
 | `fleet_authorization_refused` | The authorization call failed, or its returned proof failed readiness/session checks. Inspect `authorization_cause` and the diagnostics below. |
-| `fleet_authorization_transient_load` | The authorization request received HTTP 429 and the existing client retry ended before authorization succeeded. Check queue pressure and retry the upgrade when the queue has capacity. |
-| `fleet_instruction_stale`, `fleet_ack_stale`, `fleet_maintenance_changed` | The queue no longer authorizes this operation or session. Check the operation's state and the host's maintenance. |
+| `fleet_authorization_transient_load` | The authorization request received HTTP 429 and the existing client retry ended before authorization succeeded. Restore queue capacity and check service health. |
+| `fleet_instruction_stale`, `fleet_ack_stale`, `fleet_maintenance_changed` | The queue no longer authorizes the update. Check the target and running session. |
 | `fleet_ack_failed` | Restore authenticated queue connectivity. |
 | `fleet_artifact_download_failed`, `fleet_artifact_transfer_failed` | Restore connectivity to the queue and its publisher; check local disk space. |
 | `fleet_artifact_refused` | The bytes did not match the signed size or hash, or the publisher refused. Repair publication or approve a corrected release. |
@@ -62,6 +53,6 @@ Local installer and service updater failures. Updater reports expose a fixed
 For `fleet_authorization_refused`, the worker's service log records
 `event=fleet_authorization`, and the updater writes its sanitized cause to
 `fleet-update.log` in the service's state directory. The queue shows
-`authorization_cause` in the operation status. Correlate the worker and queue
+`authorization_cause` in the service status. Correlate the worker and queue
 records at the failing call; a later healthy status does not explain a past
 failure.

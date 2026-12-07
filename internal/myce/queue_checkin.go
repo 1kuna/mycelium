@@ -378,7 +378,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.quarantineDeviceAttempts(&m)
 		q.observeRestartService(c.contact)
 		q.maintainPass(true)
-		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetInstructionWaiting(hostID(&m))
+		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetCandidateWaiting(q.workerFleetCandidate(&m, q.queueFleetCandidate(q.fleetQueueSnapshot())))
 		reply.CustodianProtocol = custodianProtocol
 		prepareReply := func() {
 			budget, _ := q.measuredHostMemoryBudget(&m, *q.s.HostMaintenance[hostID(&m)].MemoryBudget)

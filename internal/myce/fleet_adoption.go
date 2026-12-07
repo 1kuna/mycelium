@@ -54,9 +54,12 @@ func workerAdoptionProof(actors map[attemptKey]*attemptSupervisor, now time.Time
 	return proof
 }
 
-func (q *Queue) fleetAdoptionReason(h *fleetUpgradeHost) string {
-	m := q.s.Machines[h.Machine]
-	if m == nil || !q.fleetProofFresh(m.Fleet) || m.Fleet.Session != m.Session || m.Fleet.Adoption == nil || m.Fleet.Adoption.Protocol != custodianProtocol {
+func (q *Queue) fleetAdoptionReason(m *Machine) string {
+	obligations := q.hostObligations(hostID(m))
+	if len(obligations) == 0 {
+		return ""
+	}
+	if !q.fleetProofFresh(m.Fleet) || m.Fleet.Session != m.Session || m.Fleet.Adoption == nil || m.Fleet.Adoption.Protocol != custodianProtocol {
 		return "worker has no current live takeover proof"
 	}
 	proof := m.Fleet.Adoption
@@ -67,7 +70,7 @@ func (q *Queue) fleetAdoptionReason(h *fleetUpgradeHost) string {
 		}
 		return "worker cannot prove detached attempt readiness"
 	}
-	for _, p := range q.hostObligations(h.Host) {
+	for _, p := range obligations {
 		if p.Launch != nil && !p.Launch.Started {
 			continue // AuthorizeLaunch fences the still-unstarted offer at cutover.
 		}
@@ -95,6 +98,10 @@ func (q *Queue) fleetTakeoverFence(host string) bool {
 			return true
 		}
 	}
-	h := q.fleetActiveHost()
-	return h != nil && h.Host == host && h.Machine != "" && !h.WorkerDone && h.Takeover && h.Phase != "worker_start"
+	for machine, update := range q.s.FleetUpdates {
+		if machine != "@queue" && update.Host == host && update.active(q.clock.Now()) {
+			return true
+		}
+	}
+	return false
 }
