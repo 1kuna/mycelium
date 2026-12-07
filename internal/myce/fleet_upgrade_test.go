@@ -56,7 +56,12 @@ func fleetInstructionFor(t *testing.T, q *Queue) FleetUpdateInstruction {
 	if h.Phase == "queue_update" {
 		machine, session = "@queue", h.QueueBefore.Session
 	}
-	i, err := q.fleetInstruction(h.Host, machine, session)
+	var i FleetUpdateInstruction
+	err := q.update(func() error {
+		var err error
+		i, err = q.issueFleetInstruction(h.Host, machine, session)
+		return err
+	})
 	if err != nil || i.Operation == "" {
 		t.Fatalf("instruction at %s: %+v %v", h.Phase, i, err)
 	}
@@ -190,57 +195,99 @@ func fleetRun(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 }
 
 func TestFleetUpgradeDeferredWorkersReturn(t *testing.T) {
-	for _, reason := range []string{"worker_offline", "worker_maintenance"} {
-		t.Run(reason, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		selected     bool
+	}{
+		{"offline", "worker_offline", false},
+		{"operator drain with start proof owed", "worker_maintenance", false},
+		{"offline after selection", "worker_offline", true},
+		{"operator drain after selection", "worker_maintenance", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			q, c, workers := fleetFixture(t, "q", "a", "b")
 			deferred, available := workers[0], workers[1]
+			var started *FleetUpgradeStatus
+			start := func() {
+				t.Helper()
+				var err error
+				started, err = q.StartFleetUpgrade(FleetUpgradeRequest{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fleetTick(t, q)
+			}
+			drained := tc.reason == "worker_maintenance"
+			if tc.selected {
+				q.fleetQueue.Proof = fleetTestProof(c, "queue-new", 101, true)
+				if drained {
+					deferred.Fleet.Adoption = &WorkerAdoptionProof{Protocol: custodianProtocol}
+					check(t, q, deferred, nil)
+				}
+				start()
+				fleetTick(t, q)
+				if h := q.fleetActiveHost(); h == nil || h.Host != deferred.HostID || h.Phase != "worker_update" {
+					t.Fatalf("worker was not selected before becoming unavailable: %+v", q.fleetUpgradeStatus())
+				}
+				if _, err := q.authorizeFleetUpdateProof(started.Operation, deferred.HostID, deferred.ID, deferred.Session); err == nil {
+					t.Fatal("worker replacement was authorized before the instruction was issued")
+				}
+			}
+
 			var silent []string
-			if reason == "worker_offline" {
-				deferred.Fleet = nil
-				check(t, q, deferred, nil)
+			if !drained {
 				silent = []string{deferred.ID}
-				c.Advance(q.workerArrivalAllowance(q.s.Machines[deferred.ID]))
+				if tc.selected {
+					c.Advance(fleetStepTimeout + time.Second)
+				} else {
+					withoutProof := deferred
+					withoutProof.Fleet = nil
+					check(t, q, withoutProof, nil)
+					c.Advance(q.workerArrivalAllowance(q.s.Machines[deferred.ID]))
+				}
 				fleetRefresh(t, q, c, silent...)
-				deferred.Fleet = fleetTestProof(c, deferred.Session, 200, false)
 			} else {
-				// The previous rollout installed these bytes but stopped
-				// before proving assignment launch on this worker.
-				deferred.Fleet = fleetTestProof(c, deferred.Session, 300, true)
-				check(t, q, deferred, nil)
-				q.s.FleetUpgrade = &fleetUpgrade{State: "stopped", Release: *q.s.EnrollmentRelease, Hosts: []*fleetUpgradeHost{
-					{FleetHostStatus: FleetHostStatus{Host: deferred.HostID}, StartIdentity: fleetHealthIdentity(deferred.Fleet)},
-				}}
+				if !tc.selected {
+					// The previous rollout installed these bytes before
+					// proving assignment launch on this worker.
+					deferred.Fleet = fleetTestProof(c, deferred.Session, 300, true)
+					check(t, q, deferred, nil)
+					q.s.FleetUpgrade = &fleetUpgrade{State: "stopped", Release: *q.s.EnrollmentRelease, Hosts: []*fleetUpgradeHost{
+						{FleetHostStatus: FleetHostStatus{Host: deferred.HostID}, StartIdentity: fleetHealthIdentity(deferred.Fleet)},
+					}}
+				}
 				if _, err := q.ChangeHostMaintenance(deferred.HostID, HostMaintenanceRequest{Action: "drain"}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			policy := q.s.HostMaintenance[deferred.HostID]
-			started, err := q.StartFleetUpgrade(FleetUpgradeRequest{})
-			if err != nil {
-				t.Fatal(err)
+			if !tc.selected {
+				start()
+				if got := fleetActivate(t, q, c, silent...); got != "q/@queue" {
+					t.Fatalf("first replacement = %s", got)
+				}
 			}
 			fleetTick(t, q)
-			if got := fleetActivate(t, q, c, silent...); got != "q/@queue" {
-				t.Fatalf("first replacement = %s", got)
+			if h := q.fleetActiveHost(); h == nil || h.Host != available.HostID {
+				t.Fatalf("rollout did not advance to the available worker: %+v", q.fleetUpgradeStatus())
 			}
-			fleetTick(t, q)
-			if got := fleetActivate(t, q, c, silent...); got != available.HostID+"/"+available.ID {
-				t.Fatalf("second replacement = %s", got)
-			}
+			fleetActivate(t, q, c, silent...)
 			fleetTick(t, q)
 			h := q.s.FleetUpgrade.Hosts[0]
 			if q.s.FleetUpgrade.State != "complete" || h.Host != deferred.HostID || h.Outcome != FleetHostDeferred ||
-				h.DeferredReason != reason || h.StartProbe != "" || q.s.HostMaintenance[h.Host] != policy {
+				h.DeferredReason != tc.reason || h.StartProbe != "" || q.s.HostMaintenance[h.Host] != policy {
 				t.Fatalf("unavailable worker blocked the rollout or changed policy: %+v", q.fleetUpgradeStatus())
 			}
-			if reason == "worker_maintenance" {
+			if drained {
 				if _, err := q.ChangeHostMaintenance(deferred.HostID, HostMaintenanceRequest{Action: "resume"}); err != nil {
 					t.Fatal(err)
 				}
-				check(t, q, deferred, nil)
+			}
+			reply := check(t, q, deferred, nil)
+			if drained && !tc.selected {
 				fleetCompleteStartProbe(t, q)
 			} else {
-				if reply := check(t, q, deferred, nil); !reply.FleetInstructionWaiting {
+				if !reply.FleetInstructionWaiting {
 					t.Fatal("returning worker did not receive the managed instruction signal")
 				}
 				if got := fleetActivate(t, q, c); got != deferred.HostID+"/"+deferred.ID {

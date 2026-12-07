@@ -349,11 +349,14 @@ the before snapshot. Verify the installed consumer skill if the release
 changed it.
 
 The rollout can report `complete` with offline, drained or disabled workers
-recorded as `deferred`. A deferred worker resumes the same rollout on a healthy
-check-in once admission is enabled. Keep operator maintenance in place until
-its owner is ready to lift it. An explicit new rollout supersedes the previous
-operation. For deferrals that require a rerun, status gives the reason and the
-next step. `--host` selects only the named worker service.
+recorded as `deferred`. This includes selected workers whose instructions the
+queue has yet to issue. Once the queue issues an instruction, it keeps the
+replacement fenced until it verifies the outcome or stops for repair. A
+deferred worker resumes the same rollout on a healthy check-in once admission
+is enabled. Keep operator maintenance in place until its owner is ready to
+lift it. An explicit new rollout supersedes the previous operation. For
+deferrals that require a rerun, status gives the reason and the next step.
+`--host` selects only the named worker service.
 
 Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator

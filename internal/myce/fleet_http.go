@@ -74,7 +74,7 @@ func (a API) registerFleetUpgrade(mux *requestMux) {
 		err := a.Queue.updateRequest(r.Context(), func() error {
 			a.Queue.maintain()
 			var e error
-			out, e = a.Queue.fleetInstruction(v.Get("host"), v.Get("machine"), v.Get("session"))
+			out, e = a.Queue.issueFleetInstruction(v.Get("host"), v.Get("machine"), v.Get("session"))
 			// A helper asking about its own operation learns when it is obsolete.
 			if operation := v.Get("operation"); e == nil && operation != "" && out.Operation != operation {
 				u := a.Queue.s.FleetUpgrade

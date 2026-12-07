@@ -72,6 +72,10 @@ type fleetUpgradeHost struct {
 	StepAt             time.Time   `json:"step_at,omitempty"`
 	HealthSince        time.Time   `json:"health_since,omitempty"`
 	HealthIdentity     string      `json:"health_identity,omitempty"`
+
+	// Cleared in the transaction that first issues the instruction. An
+	// operation written by an older queue may already have issued it.
+	WorkerInstructionPending bool `json:"worker_instruction_pending,omitempty"`
 	FleetHostStatus
 	Queue       bool               `json:"queue"`
 	QueueDone   bool               `json:"queue_done"`
@@ -244,6 +248,7 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 				fleetOutOfScope(h, request.Host, previous)
 				continue
 			}
+			h.WorkerInstructionPending = true
 			if request.Host != "" && q.fleetUnavailable(h) == "" {
 				if reason := q.fleetWorkerFailure(m, approved); reason != "" && reason != "worker_runtime_unavailable" {
 					return &HTTPError{Status: 409, Code: "fleet_" + reason, Message: fmt.Sprintf("worker %s on host %s: %s", m.ID, h.Host, reason)}
@@ -722,7 +727,7 @@ func (q *Queue) maintainFleetUpgrade() {
 			return
 		}
 	}
-	if h.Phase == "draining" || h.Phase == "worker_start" {
+	if h.Phase == "worker_start" || h.WorkerInstructionPending && (h.Phase == "draining" || h.Phase == "worker_update") {
 		if reason := q.fleetUnavailable(h); reason != "" {
 			q.fleetDeferWorker(h, reason)
 			return
@@ -912,12 +917,19 @@ func (q *Queue) fleetVerify(h *fleetUpgradeHost, p, before *FleetRuntimeProof, g
 	return false
 }
 
-func (q *Queue) fleetInstruction(host, machine, session string) (FleetUpdateInstruction, error) {
-	return q.fleetInstructionWithRuntime(host, machine, session, q.fleetQueueSnapshot())
+// Called in the queue's write transaction. Once issued, the helper can use
+// the read-only authorization path and may replace the binary before its ack.
+func (q *Queue) issueFleetInstruction(host, machine, session string) (FleetUpdateInstruction, error) {
+	h := q.fleetActiveHost()
+	i, err := q.fleetInstruction(h, host, machine, session, q.fleetQueueSnapshot())
+	if i.Operation != "" && machine != "@queue" {
+		h.WorkerInstructionPending = false
+	}
+	return i, err
 }
 
-func (q *Queue) fleetInstructionWithRuntime(host, machine, session string, runtime *fleetQueueRuntime) (FleetUpdateInstruction, error) {
-	u, h := q.s.FleetUpgrade, q.fleetActiveHost()
+func (q *Queue) fleetInstruction(h *fleetUpgradeHost, host, machine, session string, runtime *fleetQueueRuntime) (FleetUpdateInstruction, error) {
+	u := q.s.FleetUpgrade
 	if u == nil || u.State != "running" || h == nil || h.Host != host {
 		return FleetUpdateInstruction{}, nil
 	}
@@ -928,6 +940,9 @@ func (q *Queue) fleetInstructionWithRuntime(host, machine, session string, runti
 		}
 	case h.Machine:
 		if h.Phase != "worker_update" || h.Failure != "" {
+			return FleetUpdateInstruction{}, nil
+		}
+		if h.WorkerInstructionPending && q.fleetUnavailable(h) != "" {
 			return FleetUpdateInstruction{}, nil
 		}
 		if !q.fleetPolicyMatches(h) {
@@ -948,11 +963,12 @@ func (q *Queue) fleetInstructionWithRuntime(host, machine, session string, runti
 
 func (q *Queue) authorizeFleetUpdateProof(operation, host, machine, session string) (*FleetRuntimeProof, error) {
 	runtime := q.fleetQueueSnapshot()
-	i, err := q.fleetInstructionWithRuntime(host, machine, session, runtime)
+	h := q.fleetActiveHost()
+	i, err := q.fleetInstruction(h, host, machine, session, runtime)
 	if err != nil {
 		return nil, err
 	}
-	if i.Operation == "" || i.Operation != operation {
+	if i.Operation == "" || i.Operation != operation || machine != "@queue" && h.WorkerInstructionPending {
 		return nil, fleetError("fleet_instruction_stale")
 	}
 	if machine == "@queue" {
@@ -970,7 +986,7 @@ func (q *Queue) AckFleetUpgrade(ack FleetUpgradeAck, requestContexts ...context.
 			return fleetError("fleet_ack_stale")
 		}
 		queue := ack.Machine == "@queue" && h.QueueBefore != nil && ack.Session == h.QueueBefore.Session && strings.HasPrefix(h.Phase, "queue_")
-		worker := ack.Machine == h.Machine && h.Before != nil && ack.Session == h.Before.Session && strings.HasPrefix(h.Phase, "worker_")
+		worker := ack.Machine == h.Machine && !h.WorkerInstructionPending && h.Before != nil && ack.Session == h.Before.Session && strings.HasPrefix(h.Phase, "worker_")
 		if !queue && !worker || h.Phase == "worker_update" && h.Failure != "" {
 			return fleetError("fleet_ack_stale")
 		}
