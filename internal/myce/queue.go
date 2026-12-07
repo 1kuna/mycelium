@@ -2226,7 +2226,7 @@ type Log struct {
 func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context) ([]Log, error) {
 	requestCtx := requestContext(requestContexts)
 	// Log settings come from the job's committed row, never under q.mu.
-	full, data, err := q.committedJob(requestCtx, id)
+	_, data, err := q.committedJob(requestCtx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -2234,7 +2234,6 @@ func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context)
 		_, err = FindJob(nil, id)
 		return nil, err
 	}
-	id = full
 	job, err := decodeReadJob(data)
 	if err != nil {
 		return nil, err
@@ -2252,7 +2251,7 @@ func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context)
 		return nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(requestCtx, "SELECT seq,attempt,text FROM logs WHERE job=? AND seq>? ORDER BY seq LIMIT 256", id, after)
+	rows, err := tx.QueryContext(requestCtx, "SELECT seq,attempt,text FROM logs WHERE job=? AND seq>? ORDER BY seq LIMIT 256", job.ID, after)
 	if err != nil {
 		return nil, err
 	}
@@ -2270,7 +2269,7 @@ func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context)
 	}
 	if text != "" && len(out) < 256 {
 		var seq int64
-		if err := tx.QueryRowContext(requestCtx, "SELECT COALESCE(MAX(seq),0)+1 FROM logs WHERE job=?", id).Scan(&seq); err != nil {
+		if err := tx.QueryRowContext(requestCtx, "SELECT COALESCE(MAX(seq),0)+1 FROM logs WHERE job=?", job.ID).Scan(&seq); err != nil {
 			return nil, err
 		}
 		if seq > after {

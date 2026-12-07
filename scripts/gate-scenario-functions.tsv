@@ -1463,6 +1463,7 @@ variant_checks.go	reason
 variant_checks.go	registrationWarnings
 variant_checks.go	variantParityHold
 variant_checks.go	variantParityReason
+wait_index.go	live
 wait_index.go	observationPriority
 wait_index.go	publicWaitReply
 wait_index.go	publishWaitRows

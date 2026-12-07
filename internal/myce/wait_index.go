@@ -223,6 +223,12 @@ func (s *waitStateIndex) observationPriority(id string) (int, bool) {
 	}
 	return len(s.policy.Tiers), false
 }
+func (s *waitStateIndex) live(id string) (WaitState, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[id]
+	return j, ok
+}
 func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) ([]WaitState, <-chan struct{}, bool, *publishedReadIndex, error) {
 	if allocation := projectionAllocation(ctx); allocation != nil {
 		// Three fixed slices can coexist through public reply and encoding.
@@ -232,31 +238,28 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 		}
 	}
 	jobs := make([]WaitState, len(request.IDs))
-	live := make([]bool, len(request.IDs))
 	s.mu.Lock()
 	wake, index := s.changed, s.index
-	for i, id := range request.IDs {
-		jobs[i], live[i] = s.jobs[id]
-	}
 	s.mu.Unlock()
 	changed := false
 	for i, id := range request.IDs {
-		if !live[i] {
-			// Settled jobs and prefixes are read from committed rows, outside mu.
-			// The wait contract needs a positive revision; a settled job always
-			// answers as changed, whatever revision the caller holds.
-			_, data, err := s.committed(ctx, id)
-			var j *Job
-			if err == nil && data == nil {
+		// Live jobs answer from the index, a prefix after resolving outside mu. A
+		// settled row always answers as changed, so any positive revision fits.
+		live := false
+		if jobs[i], live = s.live(id); !live {
+			full, data, err := s.committed(ctx, id)
+			if jobs[i], live = s.live(full); err == nil && !live && data == nil {
 				err = &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
-			} else if err == nil {
-				j, err = decodeCommittedJob(ctx, data)
+			} else if err == nil && !live {
+				var j *Job
+				if j, err = decodeCommittedJob(ctx, data); err == nil {
+					jobs[i] = waitState(j.ID, j)
+					jobs[i].Revision = 1
+				}
 			}
 			if err != nil {
 				return nil, nil, false, nil, err
 			}
-			jobs[i] = waitState(j.ID, j)
-			jobs[i].Revision = 1
 		}
 		changed = changed || request.After[jobs[i].ID] != jobs[i].Revision || terminal(jobs[i].State)
 		if err := chargeProjectionValue(ctx, jobs[i]); err != nil {

@@ -65,12 +65,11 @@ func (q *Queue) settledJob(ctx context.Context, id string) (string, *Job, error)
 }
 
 func liveRecord(index *publishedReadIndex, id string) bool {
-	r := readGet(index.root, "jobs/"+id)
-	if r == nil || !r.mutable {
-		return false
+	if r := readGet(index.root, "jobs/"+id); r != nil && r.mutable {
+		value, err := r.decode("jobs/" + id)
+		return err != nil || !terminal(value.(*Job).State)
 	}
-	value, err := r.decode("jobs/" + id)
-	return err != nil || !terminal(value.(*Job).State)
+	return false
 }
 
 func decodeCommittedJob(ctx context.Context, data []byte) (*Job, error) {
