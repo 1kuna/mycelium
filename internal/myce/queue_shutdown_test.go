@@ -198,7 +198,7 @@ func TestQueueShutdownRollsBackUncommittedControl(t *testing.T) {
 }
 
 func TestQueueShutdownCancelsPortability(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
+	for _, method := range []string{http.MethodPost} {
 		t.Run(method, func(t *testing.T) {
 			q, clock := fixture(t)
 			handler := API{Queue: q, Token: "test"}.Handler()

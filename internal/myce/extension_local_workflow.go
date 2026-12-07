@@ -160,25 +160,3 @@ func (s LocalExtensionSession) CheckTarget(ctx context.Context, client Client, h
 	}
 	return ResolveExtensionCheckTarget(ctx, client, host, platform, device, cache)
 }
-
-type LocalExtensionInventory struct {
-	Extensions []Extension
-	Reports    []ExtensionReport
-}
-
-func (s LocalExtensionSession) Inventory(ctx context.Context, platform, device string) (LocalExtensionInventory, error) {
-	extensions, err := LocalExtensions(s.Root)
-	if err != nil {
-		return LocalExtensionInventory{}, err
-	}
-	if platform == "" {
-		for i := range extensions {
-			extensions[i].Files = nil
-		}
-		return LocalExtensionInventory{Extensions: extensions}, nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	fingerprint, _ := ExtensionFingerprint(ctx, platform, device)
-	cancel()
-	return LocalExtensionInventory{Reports: LocalExtensionReports(s.Root, platform, fingerprint)}, nil
-}

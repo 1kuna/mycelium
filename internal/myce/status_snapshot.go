@@ -735,7 +735,7 @@ func compactMachine(m *Machine) Machine {
 	c.EnvironmentBuildSeconds, c.EnvironmentBytes, c.Environments = nil, nil, nil
 	for _, r := range m.EnvironmentReports {
 		switch r.State {
-		case "failed", "uploading", "retry":
+		case "failed", "uploading":
 			r.Log = ""
 			c.EnvironmentReports = append(c.EnvironmentReports, r)
 		case "building":

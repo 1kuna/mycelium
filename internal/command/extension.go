@@ -2,7 +2,6 @@ package command
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,10 +16,7 @@ import (
 
 func extensionCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: myce extension init|add|list|check [flags] [folder|name@version]")
-	}
-	if args[0] == "init" {
-		return extensionInit(args[1:])
+		return errors.New("usage: myce extension add|check [flags] [folder|name@version]")
 	}
 	f := flag.NewFlagSet("extension "+args[0], flag.ContinueOnError)
 	root := f.String("root", myce.DefaultExtensionRoot(), "local extension library and download cache (default: installed worker root, then user cache)")
@@ -85,21 +81,6 @@ func extensionCommand(args []string) error {
 			return err
 		}
 		fmt.Printf("added %s@%s %s\n", e.Name, e.Version, e.Digest)
-		return nil
-	case "list":
-		if f.NArg() != 0 {
-			return errors.New("extension list accepts no positional arguments")
-		}
-		inventory, err := session.Inventory(ctx, *platform, *device)
-		if err != nil {
-			return err
-		}
-		if *platform == "" {
-			return json.NewEncoder(os.Stdout).Encode(inventory.Extensions)
-		}
-		for _, report := range inventory.Reports {
-			fmt.Println(myce.FormatExtensionReport(report))
-		}
 		return nil
 	case "check":
 		if *static {

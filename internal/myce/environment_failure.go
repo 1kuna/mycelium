@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -126,10 +125,10 @@ func (q *Queue) acceptEnvironmentFailures(m, old *Machine) {
 	incoming := slices.Clone(m.EnvironmentReports)
 	m.EnvironmentReports = nil
 	// Reports are a worker map, not a complete ledger. Omission and worker
-	// restarts must not erase deterministic evidence or a requested retry.
+	// restarts must not erase deterministic evidence.
 	if old != nil {
 		for _, p := range old.EnvironmentReports {
-			if p.State == "retry" || (p.State == "failed" || p.State == "uploading") && environmentFailureKind(p) != "transient" {
+			if (p.State == "failed" || p.State == "uploading") && environmentFailureKind(p) != "transient" {
 				m.EnvironmentReports = append(m.EnvironmentReports, p)
 			}
 		}
@@ -177,9 +176,9 @@ func (q *Queue) acceptEnvironmentFailures(m, old *Machine) {
 				target = m
 			}
 		}
-		// A cached completion cannot undo a retry or follow an identity change.
-		// Only a newly issued exact preparation attempt supplies new evidence.
-		if previous.Key != "" && (!environmentReportMatches(previous, target) || previous.State == "retry" || previous.Attempt != r.Attempt) && !offered {
+		// A cached completion cannot follow an identity change. Only a newly
+		// issued exact preparation attempt supplies new evidence.
+		if previous.Key != "" && (!environmentReportMatches(previous, target) || previous.Attempt != r.Attempt) && !offered {
 			continue
 		}
 		if !offered && previous.Attempt == r.Attempt && (previous.State == "ready" && r.State != "ready" || (previous.State == "failed" || previous.State == "uploading") && environmentFailureKind(previous) != "transient" && r.State != "failed" && r.State != "uploading") {
@@ -214,31 +213,6 @@ func (q *Queue) acceptEnvironmentFailures(m, old *Machine) {
 		m.EnvironmentReports = slices.DeleteFunc(m.EnvironmentReports, func(p EnvironmentReport) bool { return p.Key == r.Key })
 		m.EnvironmentReports = append(m.EnvironmentReports, r)
 	}
-}
-
-// RetryEnvironment clears only one worker/key/target exclusion. Retaining the
-// old attempt as a tombstone fences delayed worker receipts across restart.
-func (q *Queue) RetryEnvironment(worker, key string, target ExecutionTarget, contexts ...context.Context) error {
-	return q.updateRequest(requestContext(contexts), func() error {
-		m := q.s.Machines[worker]
-		if m == nil {
-			return errors.New("unknown environment worker")
-		}
-		for i, r := range m.EnvironmentReports {
-			if r.Key != key || r.Target == nil || *r.Target != target || (r.State != "failed" && r.State != "uploading" && r.State != "retry") {
-				continue
-			}
-			if r.State == "retry" {
-				return nil
-			}
-			m = q.touchMachine(worker)
-			m.EnvironmentReports = slices.Clone(m.EnvironmentReports)
-			m.EnvironmentReports[i].State = "retry"
-			return nil
-		}
-		return errors.New("no failed environment build for worker, key and target")
-	})
-
 }
 
 func (q *Queue) blockedEnvironmentReport(j *Job, m *Machine) *EnvironmentReport {

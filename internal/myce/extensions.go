@@ -385,19 +385,6 @@ func (q *Queue) AddExtension(e Extension, requestContexts ...context.Context) er
 	})
 
 }
-func (q *Queue) Extensions(requestContexts ...context.Context) []Extension {
-	requestCtx := requestContext(requestContexts)
-
-	requestUnlock1 := requestLock(requestCtx, &q.mu)
-	defer requestUnlock1()
-	out := []Extension{}
-	for _, e := range q.s.Extensions {
-		e.Files = nil
-		out = append(out, e)
-	}
-	slices.SortFunc(out, func(a, b Extension) int { return strings.Compare(extensionKey(a), extensionKey(b)) })
-	return out
-}
 func (q *Queue) resolveExtensions(s *Spec) ([]Extension, error) {
 	if !s.extensionJob() {
 		return nil, nil
