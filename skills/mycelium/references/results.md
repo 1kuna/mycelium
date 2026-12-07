@@ -16,12 +16,13 @@ An empty folder or unmatched glob fails the output contract, even after exit
 Don't exit 0 just to return logs. Declare
 `advanced: {keep_on_failure: [logs/, {path: junit.xml, format: pytest-junit}]}`;
 a failed attempt publishes them as `kept/NAME`, fetched with
-`myce result JOB_ID --attempt N --out DIR`.
+`myce result JOB_ID --attempt N --out DIR`. A `format` also lists the failed
+tests in its `summary.json`; it replaces the removed `diagnostics.reports`.
 
 ## Standalone files
 
 `myce file get` verifies downloaded bytes before publishing the destination.
-`myce file put FILE` uploads a blob. Add `--project NAME` for a project claim.
+`myce file put FILE` uploads a blob. Add `--project NAME` to upload it as that project's.
 
 ## Retention
 

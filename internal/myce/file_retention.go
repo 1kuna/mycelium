@@ -85,32 +85,6 @@ func (q *Queue) forgetFileInputClaims(hash string, before time.Time) {
 	}
 }
 
-// FileCapacityEvidence is what a previous-release worker may still attach to
-// an output failure. The queue accepts it and keeps none of it.
-type FileCapacityEvidence struct {
-	Bound                   string    `json:"bound,omitempty"`
-	StoreLimitBytes         *uint64   `json:"store_limit_bytes,omitempty"`
-	StoredBytes             *uint64   `json:"stored_bytes,omitempty"`
-	ObservedAt              time.Time `json:"observed_at"`
-	JobID                   string    `json:"job_id,omitempty"`
-	Attempt                 int       `json:"attempt"`
-	RequestID               string    `json:"request_id"`
-	Production              bool      `json:"production"`
-	Identified              *bool     `json:"identified,omitempty"`
-	NeedBytes               uint64    `json:"need_bytes"`
-	GrowthBytes             uint64    `json:"growth_bytes"`
-	AvailableBytes          uint64    `json:"available_bytes"`
-	FreeBytes               uint64    `json:"free_bytes"`
-	UploadCommitmentBytes   *uint64   `json:"upload_commitment_bytes,omitempty"`
-	StoreFreeBytes          *uint64   `json:"store_free_bytes,omitempty"`
-	VolumeFreeBytes         *uint64   `json:"volume_free_bytes,omitempty"`
-	DiskFreeBytes           *uint64   `json:"disk_free_bytes,omitempty"`
-	DiskFloorBytes          *uint64   `json:"disk_floor_bytes,omitempty"`
-	ProductionReserveBytes  uint64    `json:"production_reserve_bytes"`
-	ProductionWithheldBytes uint64    `json:"production_withheld_bytes"`
-	ProjectWithheldBytes    uint64    `json:"project_withheld_bytes"`
-}
-
 // One expiry per pass keeps equal-deadline waves from holding q.mu.
 const fileReclaimBatch = 1
 

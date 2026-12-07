@@ -62,9 +62,8 @@ type Advanced struct {
 	RequireTarget      bool              `json:"require_target,omitempty" yaml:"require_target,omitempty"`
 
 	// Results, logs and failure evidence.
-	Logs          string          `json:"logs,omitempty" yaml:"logs,omitempty"`
-	KeepOnFailure []KeepFile      `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
-	Diagnostics   *DiagnosticSpec `json:"diagnostics,omitempty" yaml:"diagnostics,omitempty"`
+	Logs          string     `json:"logs,omitempty" yaml:"logs,omitempty"`
+	KeepOnFailure []KeepFile `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
 }
 
 func advancedKeys() []string {

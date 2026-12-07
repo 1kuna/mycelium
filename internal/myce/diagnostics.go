@@ -147,7 +147,6 @@ func specRejection(err error) error {
 // command arguments, environment values, endpoint URLs, or worker filesystem paths.
 // Linkage explicitly retains install names from payload load commands.
 type RuntimeCause struct {
-	FileCapacity      *FileCapacityEvidence      `json:"file_capacity,omitempty"`
 	CheckpointStorage *CheckpointStorageEvidence `json:"checkpoint_storage,omitempty"`
 	Finalization      *FinalizationDetail        `json:"finalization,omitempty"`
 	Linkage           *MachOLinkage              `json:"linkage,omitempty"`
@@ -416,7 +415,6 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	if c.Operation == "launch" && c.Predicate == "memory_capacity" {
 		out.Admission = safeAdmissionDetail(c.Admission)
 	}
-	out.FileCapacity = nil
 	out.Predicate, out.Reason = "", ""
 	out.LaunchRefusal = ""
 	if reason := launchPredicateMessages[c.Predicate]; reason != "" {

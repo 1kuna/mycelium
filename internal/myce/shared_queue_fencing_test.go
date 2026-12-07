@@ -844,10 +844,10 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	write := func(content string) FileRef {
 		body := []byte(content)
 		ref := FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(body)), SizeBytes: int64(len(body))}
-		if err := os.WriteFile(old.files.blob(ref), body, 0600); err != nil {
+		if err := os.WriteFile(old.files.BlobPath(ref.SHA256), body, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chtimes(old.files.blob(ref), at, at); err != nil {
+		if err := os.Chtimes(old.files.BlobPath(ref.SHA256), at, at); err != nil {
 			t.Fatal(err)
 		}
 		return ref
@@ -868,7 +868,7 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 		t.Fatal(err)
 	}
 	// The stale sweep's move lands late; it only hides the bytes.
-	if err := os.Rename(old.files.blob(kept), filepath.Join(old.files.root, "trash", kept.SHA256+".late")); err != nil {
+	if err := os.Rename(old.files.BlobPath(kept.SHA256), filepath.Join(old.files.root, "trash", kept.SHA256+".late")); err != nil {
 		t.Fatal(err)
 	}
 	if err := old.sweepFileStore(ctx); err != nil {
@@ -880,7 +880,7 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	if err := next.sweepFileStore(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(next.files.blob(unreferenced)); !os.IsNotExist(err) {
+	if _, err := os.Stat(next.files.BlobPath(unreferenced.SHA256)); !os.IsNotExist(err) {
 		t.Fatalf("unreferenced bytes were not purged: %v", err)
 	}
 	if entries, _ := filepath.Glob(filepath.Join(next.files.root, "trash", "*")); len(entries) != 0 {

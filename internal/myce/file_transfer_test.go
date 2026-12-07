@@ -109,15 +109,12 @@ func TestImportStagedInputsBlobHead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path, ref, _ := transferPayload(t, 64)
-			var preflights, claims, heads atomic.Int32
+			var preflights, heads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodPost && r.URL.Path == "/api/files/preflight":
 					preflights.Add(1)
 					w.WriteHeader(http.StatusNoContent)
-				case r.Method == http.MethodPost && r.URL.Path == "/api/files/input-claims":
-					claims.Add(1)
-					_, _ = io.WriteString(w, `{"id":"claim"}`)
 				case r.Method == http.MethodHead && r.URL.Path == "/api/files/blobs/"+ref.SHA256:
 					if heads.Add(1) == 1 {
 						if tc.status == http.StatusServiceUnavailable {
@@ -149,9 +146,9 @@ func TestImportStagedInputsBlobHead(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			if preflights.Load() != 1 || int(claims.Load()) != tc.heads || int(heads.Load()) != tc.heads {
-				t.Fatalf("preflight, claim, HEAD counts = %d, %d, %d; want 1, %d, %d",
-					preflights.Load(), claims.Load(), heads.Load(), tc.heads, tc.heads)
+			if preflights.Load() != 1 || int(heads.Load()) != tc.heads {
+				t.Fatalf("preflight, HEAD counts = %d, %d; want 1, %d",
+					preflights.Load(), heads.Load(), tc.heads)
 			}
 		})
 	}

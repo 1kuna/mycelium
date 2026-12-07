@@ -14,26 +14,14 @@ const (
 )
 
 // CheckpointInputExpiry is queue evidence for a declared shared input backed by
-// a settled NAS checkpoint. The deadline is the earliest permitted removal.
-// ExpiredAt is the time the queue accepted a worker's removal report.
+// a settled NAS checkpoint whose removal a worker confirmed at ExpiredAt.
 type CheckpointInputExpiry struct {
 	Field     string    `json:"field"`
-	Deadline  time.Time `json:"deadline,omitempty,omitzero"`
 	ExpiredAt time.Time `json:"expired_at,omitempty,omitzero"`
 }
 
 func (e CheckpointInputExpiry) removedMessage() string {
 	return fmt.Sprintf("%s references a NAS checkpoint whose removal was confirmed at %s", e.Field, e.ExpiredAt.UTC().Format(time.RFC3339))
-}
-
-func CheckpointInputAdvisories(j *Job) []string {
-	var messages []string
-	for _, e := range j.CheckpointInputExpiries {
-		if e.ExpiredAt.IsZero() {
-			messages = append(messages, fmt.Sprintf("%s references a NAS checkpoint eligible for removal at %s; for a durable input, %s", e.Field, e.Deadline.UTC().Format(time.RFC3339), checkpointInputReplacement))
-		}
-	}
-	return messages
 }
 
 // Only the two supported folder layouts can name a checkpoint. Match the
