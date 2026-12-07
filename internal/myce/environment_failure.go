@@ -241,10 +241,6 @@ func (q *Queue) RetryEnvironment(worker, key string, target ExecutionTarget, con
 
 }
 
-func (q *Queue) environmentFailureBlocked(j *Job, m *Machine) bool {
-	return !environmentReady(j, m) && q.blockedEnvironmentReport(j, m) != nil
-}
-
 func (q *Queue) blockedEnvironmentReport(j *Job, m *Machine) *EnvironmentReport {
 	keys := environmentFailureKeys(j, m)
 	for i := range m.EnvironmentReports {

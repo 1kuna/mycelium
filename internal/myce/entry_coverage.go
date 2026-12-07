@@ -179,7 +179,7 @@ func (q *Queue) entryCoverageFailure(j *Job, r Result) bool {
 	updated.Findings = append(slices.Clone(c.Findings), finding)
 	j.EntryCoverage = &updated
 	reason := "coverage finding: entry never succeeded on " + label + "; skipped for this entry until its recipe changes"
-	if ok, _ := q.qualifiedTarget(j); ok {
+	if ok, _ := runsSomewhere(q.planVerdict(j)); ok {
 		q.requeue(j, reason+"; trying another machine type", false)
 		return true
 	}

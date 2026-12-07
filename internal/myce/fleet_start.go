@@ -2,6 +2,7 @@ package myce
 
 import (
 	"fmt"
+	"mycelium/internal/placement"
 	"slices"
 	"strconv"
 	"strings"
@@ -251,43 +252,16 @@ func (q *Queue) fleetStartProbeValid(h *fleetUpgradeHost, m *Machine, j *Job) bo
 	return true
 }
 
-// Use current scheduler accounting, never asynchronous diagnostic snapshots.
-// Only measured owner pressure or an occupied CPU/RAM budget can defer a
-// never-assigned probe. Unknown telemetry and structural/policy refusals retain
-// the ordinary failure path. All work here is in-memory under the queue lock.
+// A never-assigned probe defers while the plan has it waiting on its own
+// machine for room or for the owner. A reason that rules the machine out, or
+// one that is starting or preparing it, keeps the ordinary path.
 func (q *Queue) fleetStartAdmissionReason(m *Machine, j *Job) string {
 	if !fleetProbePending(j) {
 		return ""
 	}
 	q.refreshHostMemory()
-	m = cpuMachineView(m)
-	if !m.HostMemoryMeasured || m.HostMemoryError != "" || m.CPUCapacityReason != "" {
-		return ""
-	}
-	pressure := m.SharedHost != nil && q.sharedPressureFresh(m) && m.SharedHostYieldReason != "" && m.SharedHostReason == q.hostPressureReason(m)
-	if why := q.sharedHostAdmissionRefusal(j, m); why != "" && !pressure {
-		return ""
-	}
-	copy := *m
-	if pressure {
-		copy.SharedHostReason = ""
-	}
-	var fit targetFit
-	q.fitsResourcesChecked(j, &copy, copy.FreeMemoryGB, &fit)
-	for _, failed := range fit.failed {
-		if failed != "cores" || !m.cpuLedger || m.EffectiveCPUCores <= 0 || m.FreeCPUCores >= j.Spec.Needs.cores() {
-			return ""
-		}
-	}
-	if pressure {
-		return "shared_host_owner_pressure: " + m.SharedHostYieldReason
-	}
-	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why == "host memory" {
-		need := hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)
-		return fmt.Sprintf("no_capacity: start probe needs %.3f GiB host RAM; %.3f GiB admissible; %.3f GiB short", need, m.FreeHostMemoryGB, need-m.FreeHostMemoryGB+m.hostReservationDebtGB)
-	}
-	if len(fit.failed) > 0 {
-		return fmt.Sprintf("no_capacity: start probe needs %d CPU core; %d admissible; %d short", j.Spec.Needs.cores(), m.FreeCPUCores, j.Spec.Needs.cores()-m.FreeCPUCores)
+	if why := q.targetPlacementWait(j, cpuMachineView(m)); why.Kind == placement.WaitingForRoom || why.Kind == placement.NeedsOwner {
+		return why.String()
 	}
 	return ""
 }

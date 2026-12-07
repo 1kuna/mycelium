@@ -49,11 +49,11 @@ func TestProfileTargetSampledMemoryCapacityAgreesWithResolve(t *testing.T) {
 			j, err := q.Submit(s)
 			if !tc.fits {
 				var api *HTTPError
-				if j.ID != "" || !errors.As(err, &api) || api.Code != "no_qualified_target" || !strings.Contains(api.Message, "memory_capacity") {
-					t.Fatalf("submit returned job ID %q and error %v; want no_qualified_target / memory_capacity", j.ID, err)
+				if j.ID != "" || !errors.As(err, &api) || api.Code != "no_qualified_target" || !strings.Contains(api.Message, "the pool holds 47") {
+					t.Fatalf("submit returned job ID %q and error %v; want no_qualified_target for the pool", j.ID, err)
 				}
-				if len(report.Targets) == 1 && !strings.Contains(report.Targets[0].Reason, "memory_capacity") {
-					t.Fatalf("resolve reason = %q; want memory_capacity", report.Targets[0].Reason)
+				if len(report.Targets) == 1 && !strings.Contains(report.Targets[0].Reason, "the pool holds 47") {
+					t.Fatalf("resolve reason = %q; want the pool capacity", report.Targets[0].Reason)
 				}
 				return
 			}

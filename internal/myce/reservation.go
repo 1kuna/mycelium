@@ -2,6 +2,7 @@ package myce
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -111,21 +112,23 @@ func (q *Queue) acquireReservation(request ReservationRequest) (Reservation, err
 			return out, reservationRefusal("job or target already has an active reservation")
 		}
 	}
-	// Reuse permanent target/qualification/capacity validation, scoped to the
-	// selected physical components. Temporary occupancy and maintenance can drain.
-	view := &Queue{clock: q.clock, s: q.s}
-	view.s.Machines = map[string]*Machine{}
-	for _, m := range q.s.Machines {
-		for _, target := range q.machineTargets(m) {
+	// The plan's verdict on each selected component: a reservation binds only
+	// work that some selected component doesn't rule out. Occupancy and
+	// maintenance are waits there, which a reservation drains.
+	probe := *j
+	probe.State, probe.Pause = "queued", nil
+	fits, reason := false, "no selected component"
+	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
+		for _, target := range q.machineTargets(q.s.Machines[id]) {
 			if !p.matchesTarget(target) {
 				continue
 			}
-			copy := *target
-			copy.Devices = nil // qualifiedTarget sees only this selected view.
-			view.s.Machines[targetKey(target)] = &copy
+			why := q.targetPlacementWait(&probe, target)
+			fits = fits || !why.Rules()
+			reason = why.String()
 		}
 	}
-	if ok, reason := view.qualifiedTarget(j); !ok {
+	if !fits {
 		return out, reservationRefusal("bound job cannot run on reservation target: " + reason)
 	}
 	if j.Machine != "" && !terminal(j.State) && !p.matchesTarget(allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)) {
