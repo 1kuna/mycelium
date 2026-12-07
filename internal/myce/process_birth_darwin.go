@@ -14,7 +14,15 @@ func savedCustodianBoot(v custodianSnapshot) string {
 	if validBootID(v.BootID) {
 		return v.BootID
 	}
-	return ""
+	// Snapshots written before boot_id existed: a custodian that started
+	// before the current boot belongs to a previous one.
+	sec, _, _ := strings.Cut(v.Birth, ":")
+	started, err := strconv.ParseInt(sec, 10, 64)
+	boot, bootErr := unix.SysctlTimeval("kern.boottime")
+	if err != nil || started <= 0 || bootErr != nil || started >= boot.Sec {
+		return ""
+	}
+	return "before-current-boot"
 }
 
 func currentCustodianBoot() (string, error) {

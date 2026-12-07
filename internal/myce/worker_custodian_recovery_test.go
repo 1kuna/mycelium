@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -67,7 +69,11 @@ func savePriorBootCustodian(t *testing.T, s *workerStore, started bool) custodia
 }
 
 func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
-	for _, stage := range []string{"preparing", "launch-between-snapshots", "started"} {
+	stages := []string{"preparing", "launch-between-snapshots", "started"}
+	if runtime.GOOS == "darwin" {
+		stages = append(stages, "started-before-boot-id") // Snapshot from a build without boot_id.
+	}
+	for _, stage := range stages {
 		t.Run(stage, func(t *testing.T) {
 			q, clock := fixture(t)
 			w := recoveryWorker(t)
@@ -96,7 +102,7 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 			if lost == nil || lost.ID != j.ID {
 				t.Fatal("expected an assigned attempt")
 			}
-			if stage == "started" {
+			if strings.HasPrefix(stage, "started") {
 				if err := q.Started(result(lost, false)); err != nil {
 					t.Fatal(err)
 				}
@@ -106,6 +112,12 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 				t.Fatal(err)
 			}
 			v := savePriorBootCustodian(t, s, stage != "preparing")
+			if stage == "started-before-boot-id" {
+				v.BootID = ""
+				if err := saveWorkerJSON(custodianDir(s.dir), custodianName(v.ID, "snapshot"), v); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if stage == "launch-between-snapshots" {
 				dir := custodianDir(s.dir)
 				var req custodianRequest
@@ -192,7 +204,7 @@ func TestPriorBootCustodianRetainsUncertainCustody(t *testing.T) {
 			case "malformed-birth":
 				v.Birth = "not-a-boot:1234"
 			case "missing-boot":
-				v.BootID = ""
+				v.BootID, v.Birth = "", fmt.Sprintf("%d:0", time.Now().Unix()) // Started in this boot.
 			case "current-process":
 				birth, err := processBirth(os.Getpid())
 				if err != nil {
