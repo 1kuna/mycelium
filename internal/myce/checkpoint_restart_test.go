@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -346,14 +345,14 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 			}
 			if kind == "payload-failed" || kind == "cancelled" {
 				assertStatus(false)
-				if err := client.SetJobPause(t.Context(), j.ID, nil, io.Discard); err == nil {
+				if err := resumeJob(t, client, j.ID); err == nil {
 					t.Fatal("resume reopened a payload failure or a cancelled job")
 				}
 				return
 			}
 			if r.ReleasePending {
 				assertStatus(false)
-				if err := client.SetJobPause(t.Context(), j.ID, nil, io.Discard); err == nil {
+				if err := resumeJob(t, client, j.ID); err == nil {
 					t.Fatal("resume reopened an attempt that still held custody")
 				}
 				release := result(&j, false)
@@ -387,7 +386,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 			if _, ok := checkpointExpirable(q.root, failed); ok {
 				t.Fatal("recoverable NAS checkpoint could be moved to purge")
 			}
-			if err := client.SetJobPause(t.Context(), j.ID, nil, io.Discard); err != nil {
+			if err := resumeJob(t, client, j.ID); err != nil {
 				t.Fatal(err)
 			}
 			reopened := job(t, q, j.ID)
@@ -410,4 +409,13 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// resumeJob resumes the pause it observes, as myce resume does.
+func resumeJob(t *testing.T, c Client, id string) error {
+	j, err := c.GetJob(t.Context(), id)
+	if err != nil {
+		return err
+	}
+	return c.Call(t.Context(), "POST", "/api/jobs/"+id+"/resume", ResumeJobRequest{IfRevision: j.PauseRevision}, nil)
 }

@@ -682,9 +682,8 @@ The single SQLite queue stays authoritative until stage 3 of the
   repaired, confirm that work and cleanup have settled on the host before
   rebooting to clear the quarantine.
 - **Wait interrupted:** use the job ID from the saved receipt to run
-  `myce wait JOB_ID` again. Its stdout contains terminal job states by default.
-  `--json` streams queue observations, and `myce status JOB_ID --history`
-  shows retained detail.
+  `myce wait JOB_ID` again. Its stdout contains terminal job states, and
+  `myce status JOB_ID --history` shows retained detail.
 - **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
   then [close a restored worker replacement](#close-a-stopped-worker-replacement)
   or [rerun the upgrade](#rolling-fleet-upgrades).

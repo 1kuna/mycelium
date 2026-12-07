@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"mycelium/internal/command"
 	"mycelium/internal/myce"
 )
 
@@ -140,11 +140,11 @@ func TestReleaseVersionRefusesWrongArtifactProtocolOrTarget(t *testing.T) {
 }
 
 func versionCommand(args []string) error {
-	err := cli.Run(append([]string{"version"}, args...))
+	err := command.Run(append([]string{"version"}, args...))
 	return err
 }
 
 func releaseCommand(args []string) error {
-	err := cli.Run(append([]string{"release"}, args...))
+	err := command.Run(append([]string{"release"}, args...))
 	return err
 }

@@ -7,26 +7,24 @@
 
 ## Reading `myce status`
 
-- Default text: each machine (`hypha`) with its CPUs, memory, GPUs and
-  state, then current jobs. A waiting job shows one hold: its reason and the
-  next action. The queue's web page at `/` shows the same lines from the same
+- Default text: two lines. The first is the state (`ok` or `attention`),
+  the counts of running, waiting and paused jobs and available hyphae, and
+  the first thing that needs someone; the second is `next:` and its action.
+  The queue's web page at `/` shows each machine and job from the same
   document, plus seven-day usage charts when opened with `?sections=usage`.
 - Waiting reasons come from one published fleet plan, the plan that makes
   offers, solved for the last committed state. Default, filtered and detailed
   status, `myce wait`, run and history print the same reason and next action.
-  `freshness.plan_age_seconds` is the plan's age and the text footer prints
-  it. A job committed after the plan reads `not yet planned`. If the plan's
+  `freshness.plan_age_seconds` is the plan's age. A job committed after the plan reads `not yet planned`. If the plan's
   refresh misses the read deadline, the reason is `refresh in progress` and
   `freshness.plan_refreshing` is true. Host fences appear in the machine's
   availability and in `myce host status HOST`.
 - `myce status JOB_ID` prints a single line with the state, reason and next
-  action when available. `--history` prints retained job or fleet evidence
-  as indented JSON. Selected sections also print JSON, with a text summary
-  for `--sections idle`.
-- `--json`: the compact view (`CompactStatus`). `--sections jobs,machines`
-  limits it; `--section-detail` adds history, curves and fault evidence;
-  `--jobs all` pages through history (`StatusJobsPage`); `--history` returns
-  retained state (`Snapshot`).
+  action when available.
+- Everything else is the queue's JSON, printed as it arrives. `--json` is the
+  compact view (`CompactStatus`); `--sections jobs,machines` prints only those
+  sections; `--history` returns retained state (`Snapshot`), or the job's
+  whole record with a job ID.
 - Active startup windows show the time left to start alongside the placement
   reason. Compact JSON carries `start_by`, `start_window`,
   `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.
@@ -86,15 +84,13 @@ reports or is confirmed gone.
 
 ## Idle slot-hours while compatible work waited
 
-`myce status --sections idle --json` covers the last 168 hours
-(`--idle-since RFC3339` for another start). `idle.slots` gives each
+`myce status --sections idle` covers the last 168 hours. `idle.slots` gives each
 accelerator and CPU pool hours `busy`, `busy_with_work_waiting`,
 `idle_with_work_waiting`, `idle_no_demand`, `held` and `unknown`, with the
 cause of waiting where known (memory, CPU, disk, staging, storage,
-preparation, target, maintenance, fairness). `--idle-intervals` adds
-timestamped intervals.
+preparation, target, maintenance, fairness).
 
-`myce status --sections storage --json` reports `idle_history_storage` with
+`myce status --sections storage` reports `idle_history_storage` with
 the idle-history database size in bytes, SQLite free pages, their total in
 bytes (`free_page_bytes`), and the separate WAL size in bytes.
 

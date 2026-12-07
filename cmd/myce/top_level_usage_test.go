@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"mycelium/internal/cli"
+	"mycelium/internal/command"
 )
 
 func TestTopLevelUsage(t *testing.T) {
@@ -52,16 +52,16 @@ func TestTopLevelUsage(t *testing.T) {
 }
 
 func TestRemovedCommandsUseUnknownCommand(t *testing.T) {
-	for _, command := range []string{
+	for _, name := range []string{
 		"device", "doctor", "efficiency", "exclude", "job", "ledger", "usage",
 		"credential", "disable", "enable", "model", "profile", "reserve", "resident", "worker",
 		"fleet lease", "fleet checkpoint", "file holdings", "file release", "file pin",
 		"host budget",
 	} {
-		t.Run(command, func(t *testing.T) {
-			err := cli.Run(strings.Fields(command))
-			if cli.ExitStatus(err) != 2 || !strings.HasPrefix(err.Error(), "unknown command "+strconv.Quote(command)+"\n") {
-				t.Fatalf("%s: %v", command, err)
+		t.Run(name, func(t *testing.T) {
+			err := command.Run(strings.Fields(name))
+			if command.ExitStatus(err) != 2 || !strings.HasPrefix(err.Error(), "unknown command "+strconv.Quote(name)+"\n") {
+				t.Fatalf("%s: %v", name, err)
 			}
 		})
 	}

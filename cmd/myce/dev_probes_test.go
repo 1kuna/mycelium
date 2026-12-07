@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"mycelium/internal/cli"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -21,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/command"
 	"mycelium/internal/myce"
 )
 
@@ -150,9 +150,6 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	if row := compact.QueueRuntime; row == nil || row.State != "unmanaged" || row.Session != "" || row.Failure != "" || row.AgeSeconds != nil {
 		t.Fatalf("dev queue runtime row = %+v", row)
 	}
-	if local := compact.Local; local == nil || local.Queue != strings.TrimRight(client.URL, "/") || local.Host != "" {
-		t.Fatalf("dev status local = %+v", local)
-	}
 	unauthorized := client
 	unauthorized.Token = "wrong-fixture-token"
 	var apiError *myce.HTTPError
@@ -248,7 +245,7 @@ func TestDevJoiningWorkerFixture(t *testing.T) {
 		t.Fatal("missing worker arguments")
 	}
 	probe := myce.MachineProbe{OS: runtime.GOOS, Arch: runtime.GOARCH}
-	requireNoError(t, cli.RunWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{}))
+	requireNoError(t, command.RunWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{}))
 }
 
 type unavailableJoiningDiscovery struct{}

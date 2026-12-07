@@ -24,7 +24,7 @@ def belongs_to_file_subsystem(path):
         return path.name == "files.go"
     if directory == "internal/myce":
         return QUEUE_FILES.match(path.name) is not None
-    if directory in ("cmd/myce", "internal/cli"):
+    if directory in ("cmd/myce", "internal/command"):
         return CLI_FILES.match(path.name) is not None
     return False
 

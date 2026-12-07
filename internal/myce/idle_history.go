@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -327,20 +326,4 @@ func (h *idleHistory) closeSpan(series idleSeries) {
 		h.closed = append(h.closed, old)
 		h.bytes += old.size()
 	}
-}
-
-func (r IdleReport) Lines() []string {
-	if r.Slots != nil {
-		return r.Slots.lines()
-	}
-	// Readers can still format a host-only report from an older queue.
-	lines := []string{fmt.Sprintf("idle machine-hours while runnable work waited: %.3f (%s to %s)", r.MachineHours, r.Since.Format(time.RFC3339), r.Through.Format(time.RFC3339))}
-	for _, kind := range slices.Sorted(maps.Keys(r.ByMachineClass)) {
-		class := r.ByMachineClass[kind]
-		lines = append(lines, fmt.Sprintf("  %s: %.3f idle with refused work, %.3f unknown machine-hours", kind, class.States[idleRefused], class.States[idleUnknown]))
-		for _, reason := range slices.Sorted(maps.Keys(class.ByReason)) {
-			lines = append(lines, fmt.Sprintf("    %s: %.3f", reason, class.ByReason[reason]))
-		}
-	}
-	return lines
 }

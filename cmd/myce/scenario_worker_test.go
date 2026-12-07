@@ -257,7 +257,7 @@ else:
 	if !released {
 		t.Fatal("former worker did not confirm the stopped attempt's release")
 	}
-	summary, err := runCLI(client.URL, "status", finished.ID, "--full")
+	summary, err := runCLI(client.URL, "status", finished.ID)
 	if err != nil || !strings.HasPrefix(string(summary), finished.ID+" succeeded") ||
 		strings.Count(string(summary), "\n") != 1 {
 		t.Fatalf("job status: %v\n%s", err, summary)

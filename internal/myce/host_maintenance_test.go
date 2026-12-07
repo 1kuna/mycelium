@@ -66,8 +66,12 @@ func TestHostStatusBusyHost(t *testing.T) {
 	server := httptest.NewServer(API{Queue: q, Token: "fixture-token"}.Handler())
 	defer server.Close()
 	c := Client{URL: server.URL, Token: "fixture-token", HTTP: server.Client()}
+	compact := func(ctx context.Context) (*HostMaintenanceStatus, error) {
+		var got HostMaintenanceStatus
+		return &got, c.Call(ctx, "GET", "/api/hosts/host/maintenance?view=compact", nil, &got)
+	}
 	t.Run("payload", func(t *testing.T) {
-		got, err := c.ObserveHostMaintenance(t.Context(), "host", nil, 0)
+		got, err := compact(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,7 +101,7 @@ func TestHostStatusBusyHost(t *testing.T) {
 		defer cancel()
 		q.mu.Lock()
 		started := time.Now()
-		got, err := c.ObserveHostMaintenance(ctx, "host", nil, 0)
+		got, err := compact(ctx)
 		q.mu.Unlock()
 		t.Logf("default response with queue writer occupied: %s", time.Since(started))
 		if err != nil {
@@ -117,11 +121,11 @@ func TestHostStatusBusyHost(t *testing.T) {
 			t.Fatal("history lost retained device evidence")
 		}
 	})
-	t.Run("wait_after_release", func(t *testing.T) {
+	t.Run("after_release", func(t *testing.T) {
 		finish(t, q, j, true)
-		got, err := c.ObserveHostMaintenance(t.Context(), "host", nil, time.Second)
+		got, err := compact(t.Context())
 		if err != nil || !got.Quiescent || len(got.Attempts) != 0 {
-			t.Fatalf("wait lost the drained host's release: %v, %+v", err, got)
+			t.Fatalf("report lost the drained host's release: %v, %+v", err, got)
 		}
 	})
 }

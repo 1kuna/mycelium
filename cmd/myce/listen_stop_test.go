@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"mycelium/internal/cli"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"mycelium/internal/command"
 )
 
 // Exercise each real command call site without a fleet queue or built binary.
@@ -23,11 +24,11 @@ func queueBindStopHelper() int {
 	} else {
 		args = append(args, "--listen", "192.0.2.1:0", "--discovery=false")
 	}
-	err := cli.Run(args)
+	err := command.Run(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
-	return cli.ExitStatus(err)
+	return command.ExitStatus(err)
 }
 
 func TestQueueBindStopIsSuccessful(t *testing.T) {

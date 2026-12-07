@@ -50,14 +50,3 @@ func (c Client) WaitBatch(ctx context.Context, ids []string, after map[string]ui
 func invalidWaitReply() error {
 	return &HTTPError{Status: 502, Code: "job_reply_invalid", Message: "queue returned an invalid wait reply"}
 }
-
-func waitSeconds(ctx context.Context, now, deadline time.Time) int {
-	if end, ok := ctx.Deadline(); ok && (deadline.IsZero() || end.Before(deadline)) {
-		deadline = end
-	}
-	if deadline.IsZero() {
-		return WaitBatchMaxSeconds
-	}
-	remaining := min(time.Duration(WaitBatchMaxSeconds)*time.Second, deadline.Sub(now))
-	return max(1, int((remaining+time.Second-1)/time.Second))
-}

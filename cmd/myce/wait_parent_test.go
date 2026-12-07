@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/internal/cli"
+	"mycelium/internal/command"
 )
 
 func TestWaitParentProcessHelper(t *testing.T) {
@@ -39,10 +39,10 @@ func TestWaitParentProcessHelper(t *testing.T) {
 	if os.Getenv("MYCE_PARENT_TEST_COMMAND") == "run" {
 		args = append([]string{"run"}, append(auth, "--", "true")...)
 	}
-	err := cli.Run(args)
+	err := command.Run(args)
 	// Publish only complete contents; the parent reads as soon as exit exists.
 	exit := filepath.Join(dir, "exit")
-	if e := os.WriteFile(exit+".tmp", []byte(strconv.Itoa(cli.ExitStatus(err))), 0600); e != nil {
+	if e := os.WriteFile(exit+".tmp", []byte(strconv.Itoa(command.ExitStatus(err))), 0600); e != nil {
 		t.Fatal(e)
 	}
 	if e := os.Rename(exit+".tmp", exit); e != nil {
@@ -51,7 +51,7 @@ func TestWaitParentProcessHelper(t *testing.T) {
 }
 func TestWaitExitsAfterRealParentExit(t *testing.T) { testObserverParentExit(t, "wait") }
 func TestRunExitsAfterRealParentExit(t *testing.T)  { testObserverParentExit(t, "run") }
-func testObserverParentExit(t *testing.T, command string) {
+func testObserverParentExit(t *testing.T, name string) {
 	dir := t.TempDir()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
@@ -71,7 +71,7 @@ func testObserverParentExit(t *testing.T, command string) {
 	}))
 	defer server.Close()
 	parent := exec.Command(os.Args[0], "-test.run=^TestWaitParentProcessHelper$")
-	parent.Env = append(os.Environ(), "MYCE_PARENT_TEST_COMMAND="+command, "MYCE_PARENT_TEST_MODE=parent", "MYCE_PARENT_TEST_DIR="+dir, "MYCE_PARENT_TEST_QUEUE="+server.URL)
+	parent.Env = append(os.Environ(), "MYCE_PARENT_TEST_COMMAND="+name, "MYCE_PARENT_TEST_MODE=parent", "MYCE_PARENT_TEST_DIR="+dir, "MYCE_PARENT_TEST_QUEUE="+server.URL)
 	if out, err := parent.CombinedOutput(); err != nil {
 		t.Fatalf("parent helper: %v %s", err, out)
 	}
@@ -79,8 +79,8 @@ func testObserverParentExit(t *testing.T, command string) {
 	for time.Now().Before(deadline) {
 		if data, err := os.ReadFile(filepath.Join(dir, "exit")); err == nil {
 			expected := 4
-			if command == "run" {
-				expected = cli.RunDetachedExit
+			if name == "run" {
+				expected = command.RunDetachedExit
 			}
 			if string(data) != strconv.Itoa(expected) {
 				t.Fatalf("orphan exit code %s, want %d", data, expected)
