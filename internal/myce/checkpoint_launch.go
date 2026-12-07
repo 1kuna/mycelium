@@ -133,11 +133,7 @@ func (w Worker) cleanupRefusedCheckpoint(ctx context.Context, s *workerStore) er
 		if !info.IsDir() {
 			return false, errors.New("unexpected refused checkpoint parent")
 		}
-		remove := w.checkpointRemove
-		if remove == nil {
-			remove = os.RemoveAll
-		}
-		return true, remove(attemptCheckpoint(*j))
+		return true, os.RemoveAll(attemptCheckpoint(*j))
 	}, false)
 	return err
 }

@@ -14,11 +14,9 @@ import (
 	"time"
 )
 
-// v2 also confines native groups and checks frozen extension executions. A v1
-// worker must never receive a newly supported job through a v2 queue.
+// v2 also confines native groups and checks frozen extension executions.
 const (
-	ephemeralCapability       = "worker_data_ephemeral_v2"
-	ephemeralLegacyCapability = "worker_data_ephemeral_v1"
+	ephemeralCapability = "worker_data_ephemeral_v2"
 	// Older v2 workers bypassed all shared staging for ephemeral attempts,
 	// including the declared model snapshot bindings.
 	ephemeralSnapshotsCapability = "worker_data_ephemeral_model_snapshots_v1"
@@ -174,9 +172,6 @@ func ephemeralLogName(j Job) string {
 	return filepath.Join("ephemeral-logs", j.ID+"-"+strconv.Itoa(j.Attempt)+"-"+identityHash(j.Session)+".log")
 }
 func (w Worker) checkEphemeralSupport() (ephemeralRefusal, error) {
-	if w.ephemeralProbe != nil {
-		return "", w.ephemeralProbe()
-	}
 	return w.ephemeralWorkerSupport()
 }
 
@@ -230,26 +225,6 @@ type WorkerDataCleanup struct {
 	Paths          []WorkerDataRemoval `json:"paths,omitempty"`
 }
 
-// The filesystem seam exercises failed unlink, missing-path and sync behavior
-// with the same state machine as the real filesystem. No I/O runs under q.mu.
-type workerDataFS interface {
-	Lstat(string) (fs.FileInfo, error)
-	WalkDir(string, fs.WalkDirFunc) error
-	RemoveAll(string) error
-	SyncDir(string) error
-}
-type osWorkerDataFS struct{ root string }
-
-func (osWorkerDataFS) Lstat(p string) (fs.FileInfo, error)      { return os.Lstat(p) }
-func (osWorkerDataFS) WalkDir(p string, f fs.WalkDirFunc) error { return filepath.WalkDir(p, f) }
-func (f osWorkerDataFS) RemoveAll(p string) error {
-	if f.root == "" {
-		return RemoveOwnedTree(p)
-	}
-	return removeOwnedTreeBelow(f.root, p)
-}
-func (osWorkerDataFS) SyncDir(p string) error { return syncWorkerDir(p) }
-
 func (w Worker) removeEphemeralPaths(s *workerStore, logs bool) error {
 	j := *s.state.Job
 	receipt := s.state.WorkerDataCleanup
@@ -263,10 +238,6 @@ func (w Worker) removeEphemeralPaths(s *workerStore, logs bool) error {
 	paths := []string{ephemeralRoot(s.dir, j)}
 	if logs {
 		paths = append(paths, filepath.Join(s.dir, ephemeralLogName(j)))
-	}
-	fsys := w.cleanupFS
-	if fsys == nil {
-		fsys = osWorkerDataFS{root: s.dir}
 	}
 	var failure error
 	for _, path := range paths {
@@ -282,7 +253,7 @@ func (w Worker) removeEphemeralPaths(s *workerStore, logs bool) error {
 		item := &receipt.Paths[index]
 		// Preserve the original byte census over retries and crashes before unlink.
 		var bytes int64
-		err = fsys.WalkDir(path, func(_ string, d fs.DirEntry, e error) error {
+		err = filepath.WalkDir(path, func(_ string, d fs.DirEntry, e error) error {
 			if errors.Is(e, os.ErrNotExist) {
 				return nil
 			}
@@ -310,9 +281,9 @@ func (w Worker) removeEphemeralPaths(s *workerStore, logs bool) error {
 		if err = s.save(); err != nil {
 			return err
 		}
-		err = fsys.RemoveAll(path)
+		err = removeOwnedTreeBelow(s.dir, path)
 		if err == nil {
-			_, e := fsys.Lstat(path)
+			_, e := os.Lstat(path)
 			if !errors.Is(e, os.ErrNotExist) {
 				err = errors.New("path still present or absence unverifiable")
 			}
@@ -321,7 +292,7 @@ func (w Worker) removeEphemeralPaths(s *workerStore, logs bool) error {
 			// Sync the closest existing parent (also handles an unstarted attempt).
 			parent := filepath.Dir(path)
 			for {
-				_, e := fsys.Lstat(parent)
+				_, e := os.Lstat(parent)
 				if !errors.Is(e, os.ErrNotExist) {
 					break
 				}
@@ -331,7 +302,7 @@ func (w Worker) removeEphemeralPaths(s *workerStore, logs bool) error {
 				}
 				parent = next
 			}
-			err = fsys.SyncDir(parent)
+			err = syncWorkerDir(parent)
 		}
 		if err != nil {
 			item.Error = "removal_or_sync_failed"

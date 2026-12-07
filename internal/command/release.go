@@ -46,14 +46,14 @@ func releaseCommand(ctx context.Context, std stdio, args []string) error {
 		return nil
 	}
 	if len(args) == 0 || args[0] != "manifest" {
-		return errors.New("usage: myce release manifest --dir DIR --version VERSION --signing-key PRIVATE_PEM [--assembly-receipt FILE --assembly-sha256 SHA256 --commit COMMIT]\n       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--config CONFIG] [--release-ca PUBLIC_PEM] [--allow-downgrade] [--verify-only]")
+		return errors.New("usage: myce release manifest --dir DIR --version VERSION --commit COMMIT --assembly-receipt FILE --assembly-sha256 SHA256 --signing-key PRIVATE_PEM\n       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--config CONFIG] [--release-ca PUBLIC_PEM] [--allow-downgrade] [--verify-only]")
 	}
 	f := flag.NewFlagSet("release manifest", flag.ContinueOnError)
 	f.SetOutput(std.Err)
 	dir := f.String("dir", "", "release artifacts directory")
 	version := f.String("version", "", "release version")
 	key := f.String("signing-key", "", "private Ed25519 PKCS8 PEM")
-	receipt := f.String("assembly-receipt", "", "verified assembly receipt (avoids executing Darwin)")
+	receipt := f.String("assembly-receipt", "", "verified assembly receipt")
 	receiptHash := f.String("assembly-sha256", "", "independently retained assembly receipt SHA-256")
 	commit := f.String("commit", "", "expected assembly source commit")
 	if err := f.Parse(args[1:]); err != nil {

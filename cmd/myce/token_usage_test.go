@@ -26,7 +26,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 	// Exercise commands with authority flags, including commands sharing a FlagSet.
 	commands := []string{
 		"queue", "join", "leave", "submit", "run", "status", "logs", "cancel", "dev",
-		"detect", "service", "wait",
+		"service", "wait",
 		"invite", "install worker", "install queue", "uninstall",
 		"file put", "file get",
 		"extension add", "extension check",

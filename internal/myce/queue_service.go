@@ -107,7 +107,7 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 					return e
 				}
 			}
-			if e = q.ConfigureStartupEnrollmentRelease(data, key, c.ReleaseURL, string(ca), c.AllowReleaseDowngrade); e != nil {
+			if e = q.ConfigureEnrollmentRelease(data, key, c.ReleaseURL, string(ca), c.AllowReleaseDowngrade); e != nil {
 				return e
 			}
 		}

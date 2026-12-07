@@ -97,7 +97,7 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	for name, apply := range map[string]func(){
 		"queue": func() { c.Queue = values.Queue }, "listen": func() { c.Listen = values.Listen },
 		"device": func() { c.Device = values.Device }, "name": func() { c.Name = values.Name },
-		"host-id": func() { c.HostID = values.HostID }, "enrollment": func() { c.Enrollment = values.Enrollment },
+		"host-id":                        func() { c.HostID = values.HostID },
 		"personal":                       func() { c.Personal = values.Personal },
 		"reserve-host-memory-gb":         func() { c.ReserveHostMemoryGB = values.ReserveHostMemoryGB },
 		"native-read-root":               func() { c.NativeReadRoots = values.NativeReadRoots },
@@ -123,7 +123,7 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	if secrets := filepath.Join(home, ".config", "myce", "secrets"); role == "worker" && c.SecretRoot == "" && fileExists(secrets) {
 		c.SecretRoot = secrets // Named secrets for jobs live in this conventional folder.
 	}
-	if role == "worker" && c.Detection.Platform != "fake" && (installed == nil || c.Enrollment) {
+	if role == "worker" && c.Detection.Platform != "fake" && (installed == nil || c.JoiningFile != "") {
 		// Saved selectors and per-device budgets stay; the components are measured.
 		found, err := PreflightHardware(ctx, c, probe)
 		if err != nil {

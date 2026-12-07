@@ -5,7 +5,6 @@ package command
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -55,7 +54,7 @@ func Main() {
 		return
 	}
 	var resultErr *resultError
-	if errors.As(err, &resultErr) || len(args) > 0 && (args[0] == "_native-exec" || args[0] == "_inspect-custodian-handles") {
+	if errors.As(err, &resultErr) || len(args) > 0 && args[0] == "_native-exec" {
 		fmt.Fprintln(os.Stderr, err)
 	} else {
 		log.Print(err)
@@ -85,8 +84,6 @@ func dispatch(args []string, probe myce.MachineProbe, joiningDiscovery myce.Disc
 	}
 	name, options := args[0], args[1:]
 	switch name {
-	case "_inspect-custodian-handles":
-		return inspectCustodianHandlesCommand(options)
 	case "_native-exec":
 		if err := myce.NativeExec(options); err != nil {
 			return &ExitError{125, err}
@@ -136,14 +133,10 @@ func dispatch(args []string, probe myce.MachineProbe, joiningDiscovery myce.Disc
 		return adapterCommand(ctx, options, os.Stdout, os.Stderr)
 	case "extension":
 		return extensionCommand(options)
-	case "resolve-custodian-startup":
-		return resolveCustodianStartupCommand(options)
 	case "resolve-native":
 		return resolveNativeCommand(options)
 	case "install", "uninstall":
 		return setupCommand(args)
-	case "detect":
-		return detectCommand(ctx, options, probe)
 	case "service":
 		return serviceCommand(options)
 	case "init":
@@ -221,6 +214,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 		f.BoolVar(&dev.FakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
 	}
 	if args[0] == "join" {
+		f.Bool("enrollment", false, "") // Joined previous-release units still pass it.
 		f.BoolFunc("onboarding-benchmark", "", func(value string) error {
 			_, err := strconv.ParseBool(value)
 			return err
@@ -248,28 +242,6 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return node.Start(ctx, args[0], f.NArg(), explicit, os.Stdout, os.Stderr)
-}
-
-func detectCommand(ctx context.Context, args []string, probe myce.MachineProbe) error {
-	f := flag.NewFlagSet("detect", flag.ContinueOnError)
-	path := f.String("config", "", "installed worker config (no credentials read)")
-	if err := f.Parse(args); err != nil {
-		return err
-	}
-	if f.NArg() != 0 || *path == "" {
-		return errors.New("detect requires --config")
-	}
-	c, err := myce.ReadServiceConfig(*path)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := myce.SetupTimeout(ctx)
-	defer cancel()
-	d, err := myce.DetectServiceHardware(ctx, c, probe, myce.LocalGPUAccessProbe())
-	if err != nil {
-		return err
-	}
-	return json.NewEncoder(os.Stdout).Encode(d)
 }
 
 func split(v string) []string {

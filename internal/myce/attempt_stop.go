@@ -93,27 +93,3 @@ func retainAttemptStopTimeline(j *Job, r Result, timeline *AttemptStopTimeline) 
 		}
 	}
 }
-
-// Take a copy so negotiation and strict-decoder fallback leave saved results intact.
-func stopTimelineWireInput(in any, supported bool) (any, bool) {
-	switch r := in.(type) {
-	case *Result:
-		if r != nil {
-			return stopTimelineWireInput(*r, supported)
-		}
-	case Result:
-		if supported {
-			return r, r.StopTimeline != nil
-		}
-		r.StopTimeline = nil
-		return r, false
-	case *LogChunk:
-		if r != nil {
-			return stopTimelineWireInput(*r, supported)
-		}
-	case LogChunk:
-		r.StopTimeline = nil // Stop evidence belongs to completion, not logs.
-		return r, false
-	}
-	return in, false
-}
