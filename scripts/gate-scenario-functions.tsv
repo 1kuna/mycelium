@@ -689,7 +689,6 @@ machine_placement.go	releasedAttempt
 machine_placement.go	targetDevices
 machine_placement.go	targetKey
 machine_placement.go	validateMachineNames
-maintenance_relations.go	dependents
 maintenance_relations.go	enqueueMaintenance
 maintenance_relations.go	maintenanceJob
 maintenance_relations.go	relationVersion
@@ -1154,7 +1153,6 @@ queue_records.go	indexSubmission
 queue_records.go	indexTouchedRecords
 queue_records.go	liveJobs
 queue_records.go	mutableJob
-queue_records.go	next
 queue_records.go	putJob
 queue_records.go	putSubmission
 queue_records.go	rebuildRecords
@@ -1177,25 +1175,11 @@ queue_state_permissions.go	tightenQueuePath
 queue_state_permissions_darwin.go	openQueuePathForPermissions
 queue_state_permissions_darwin.go	removeQueueACL
 queue_timers.go	applyDue
-queue_timers.go	applyJobTimer
-queue_timers.go	applyTimers
-queue_timers.go	applyTouchedTimers
-queue_timers.go	earliest
-queue_timers.go	giveUpTimer
 queue_timers.go	jobDue
-queue_timers.go	lazyStartPlan
+queue_timers.go	jobTimer
 queue_timers.go	machineDue
 queue_timers.go	machineTimer
-queue_timers.go	markContactTimer
-queue_timers.go	markMachineTimer
-queue_timers.go	nonZero
-queue_timers.go	rescheduleMachines
-queue_timers.go	reservationTimer
 queue_timers.go	settleNetworkRecovery
-queue_timers.go	startDeadlineTimer
-queue_timers.go	stopDeadlineTimer
-queue_timers.go	timersDue
-queue_timers.go	wallTimeTimer
 queue_wal_checkpoint.go	queueCheckpointDatabasePath
 queue_wal_checkpoint.go	queueCheckpointWriterDSN
 queue_wal_checkpoint.go	start
@@ -1249,8 +1233,6 @@ read_snapshot.go	readRotateRight
 read_snapshot.go	readWalk
 read_snapshot.go	readWalkPrefix
 read_snapshot.go	republishReads
-read_snapshot.go	resolveReadIndex
-read_snapshot.go	resolveReadJobID
 read_snapshot.go	resolveReadSubmissionJobs
 read_snapshot.go	start
 read_snapshot.go	statusContactInputs
@@ -1288,6 +1270,7 @@ request_projection.go	chargeRetained
 request_projection.go	projectionAllocation
 request_projection.go	projectionContext
 request_projection.go	rewind
+reservation.go	expireReservations
 reservation.go	maintainReservations
 reservation.go	reservationAllows
 reservation.go	reservations
@@ -1360,6 +1343,7 @@ start_deadline.go	startEligibilityTargets
 start_deadline.go	startEligibleHosts
 start_deadline.go	startPlacementPolicyRejection
 start_deadline.go	startPlacementRejection
+start_deadline.go	startPlan
 start_deadline.go	startupPending
 start_deadline.go	startupReleaseHold
 start_deadline.go	statusStartup
