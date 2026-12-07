@@ -251,7 +251,12 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		}
 	}()
 	defer func() { q.maintenance = nil; q.contactTransaction = nil }()
-	q.usageWrites = nil
+	// Usage samples wait in memory for the maintenance tick's commit. A group
+	// that fails drops only the samples its own members accounted.
+	if q.simulation {
+		q.usageWrites = nil
+	}
+	usageStart := len(q.usageWrites)
 	// Each member is its own transaction at its own clock reading: its own
 	// cancellation, checkpoint probe, usage accounting, maintenance pass and
 	// frozen qualification predicates. Nothing one member computed is a fence
@@ -342,19 +347,8 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	}
 	q.installWriteGroup(g)
 	defer q.memoizeExtensionQualifications(nil)()
-	err := error(nil)
-	if !observationOnly {
-		// Derive diagnostics from this group's journal. The writer turn keeps
-		// the inputs stable while readers use the last commit.
-		_ = q.withoutQueueMutex(func() error {
-			q.detectHealth()
-			return nil
-		})
-		if q.stopping.Load() {
-			err = queueStopping()
-		}
-	}
-	if err == nil && audit != nil {
+	var err error
+	if audit != nil {
 		err = audit()
 	}
 	if err == nil {
@@ -362,6 +356,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	}
 	if err != nil {
 		q.rollbackWrite(g)
+		q.usageWrites = q.usageWrites[:usageStart]
 		for _, r := range applied {
 			r.err = err
 		}
