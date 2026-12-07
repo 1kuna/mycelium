@@ -78,11 +78,7 @@ func (w Worker) reconcileFinishedCompilerPin(ctx context.Context, dir, id string
 		st.Result.ReleasePending || st.LaunchPending || st.InputWriterPending || st.Preparation != "" {
 		return
 	}
-	birthOf := w.custodianBirth
-	if birthOf == nil {
-		birthOf = processBirth
-	}
-	birth, err := birthOf(snap.PID)
+	birth, err := processBirth(snap.PID)
 	if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && (birth == "" || birth == snap.Birth) {
 		return
 	}

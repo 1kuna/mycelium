@@ -24,6 +24,13 @@ func currentProtocolError(message string) error {
 	return &HTTPError{Status: 426, Code: "worker_protocol_invalid", Message: message}
 }
 
+// Previous-release workers send these additive fields only after the queue
+// advertises them on a worker reply. Current workers always send them.
+const faultEvidenceProtocol = "fault-evidence-v1"
+const faultEvidenceHeader = "X-Myce-Fault-Evidence"
+const hostRAMGateHeader = "X-Myce-Host-RAM-Gate"
+const hostRAMGateProtocol = "host-ram-gate-v1"
+
 const resourceProtocol = "attempt-resources-v1"
 const resourceProtocolHeader = "X-Myce-Resource-Telemetry"
 const cpuPressureProtocolHeader = "X-Myce-CPU-Pressure"
