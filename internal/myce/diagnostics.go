@@ -15,11 +15,6 @@ import (
 var rejectionMessages = map[string]string{
 	"job_tools_invalid":                     "needs.tools requires executable basenames for native command prerequisites",
 	"status_query_invalid":                  "status requires jobs=recent|active|all, limit=1..1000, an RFC3339 since, an existing before cursor and detail=full when requested",
-	"recovery_invalid":                      "recovery requires valid metadata, declared outputs and matching execution identity",
-	"recovery_stale":                        "recovery requires the exact retained failed execution",
-	"recovery_conflict":                     "recovery key already identifies different evidence; use a new key to append another record",
-	"recovery_verification_failed":          "recovery bytes are missing or do not match SHA-256 and size",
-	"recovery_unknown":                      "recovered result not found",
 	"native_workdir_containment":            "native isolation requires workdir beneath {work}; stage source with inputs or an adapter entry",
 	"shared_queue_control_retry":            "queue control is waiting for the current coordinator or worker contact; retry the request",
 	"shared_file_store_unready":             "shared queue file storage is unavailable; retry the request",
@@ -79,14 +74,10 @@ var rejectionMessages = map[string]string{
 	"extension_version_conflict":            "extension version is frozen; bump the version",
 	"extension_invalid":                     "extension folder or schema is invalid; run extension check --static",
 	"extension_unknown":                     "extension digest is not registered",
-	"environment_unknown":                   "unknown environment",
 	"job_id_ambiguous":                      "job ID prefix is ambiguous; use a longer ID",
 	"policy_revision_conflict":              "policy revision changed",
 	"policy_invalid":                        "policy or expected_revision is invalid; export the current policy before editing",
 	"status_unavailable":                    "queue status could not be read",
-	"model_sync_invalid":                    "model sync request is invalid or unavailable",
-	"model_pin_invalid":                     "model pin request is invalid",
-	"model_unpin_invalid":                   "model unpin request is invalid",
 	"job_submit_failed":                     "job submission could not be stored",
 	"job_cancel_invalid":                    "job cancellation requires a known job or project and submission_key",
 	"job_pause_invalid":                     "pause requires a reason and an optional future absolute time",
@@ -341,7 +332,7 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	if c == nil {
 		return nil
 	}
-	operations := map[string]bool{"main": true, "group": true, "command": true, "process_group": true, "outputs": true, "launch": true, "readiness": true, "reconcile": true, "persist": true, "ps": true, "inspect": true, "create": true, "start": true, "update": true, "unpause": true, "kill": true, "stop": true, "logs": true, "network.ls": true, "network.inspect": true, "network.rm": true, "network.create": true, "network.disconnect": true, "retain_evidence": true, "observe_group": true, "remove_networks": true}
+	operations := map[string]bool{"main": true, "group": true, "command": true, "process_group": true, "outputs": true, "launch": true, "readiness": true, "reconcile": true, "persist": true, "ps": true, "create": true, "start": true, "kill": true, "stop": true, "logs": true}
 	classes := map[string]bool{cpuIsolationUnavailable: true, "admission_changed": true, "resource_limit": true, "stage_failed": true, "oom": true, "io_error": true, "timeout": true, "cancelled": true, "permission_denied": true, "not_found": true, "storage_full": true, "connection_refused": true, "command_exit": true, "invalid_response": true}
 	classes["memory_pressure"] = true
 	classes[startupDeviceOOM] = startupDeviceOOMDriver(c) != ""
@@ -359,8 +350,7 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	classes[payloadDiskPressure] = c.Operation == "command"
 	classes[rssLimitExceeded] = true
 	classes["input_unavailable"], classes["invalid_input"] = true, true
-	classes["control_unreachable"] = c.Operation == "start_authorization" || c.Operation == "start_handoff" || c.Operation == "warm_settle"
-	operations["warm_settle"] = true
+	classes["control_unreachable"] = c.Operation == "start_authorization" || c.Operation == "start_handoff"
 	operations["start_authorization"] = true
 	operations["start_handoff"] = true
 	operations["input_staging"] = true

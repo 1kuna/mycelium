@@ -114,9 +114,6 @@ func fleetSummary(s myce.CompactStatus) (state, sentence, next string) {
 	if s.Warning != "" {
 		attention(s.Warning, "myce status --history")
 	}
-	for _, finding := range s.Operator {
-		attention("operator: "+finding, "myce status --history")
-	}
 	for _, host := range slices.Sorted(maps.Keys(s.HostStates)) {
 		attention("host "+host+" is "+s.HostStates[host], "myce host status "+host)
 	}

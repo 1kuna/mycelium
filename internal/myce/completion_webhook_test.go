@@ -444,34 +444,6 @@ func TestQueueDatabaseFilesArePrivate(t *testing.T) {
 	}
 }
 
-// The retired operator file stays an operator finding until it is removed,
-// and the queue never opens it.
-func TestRetiredWebhookFileFinding(t *testing.T) {
-	q, _ := fixture(t)
-	path := filepath.Join(t.TempDir(), "webhooks.json")
-	if err := os.WriteFile(path, nil, 0); err != nil { // unreadable: an open would fail
-		t.Fatal(err)
-	}
-	q.retiredWebhooks = path
-	q.checkRetiredCompletionWebhooks()
-	api := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
-	defer api.Close()
-	var status CompactStatus
-	if err := (Client{URL: api.URL, Token: "test"}).Call(t.Context(), http.MethodGet, "/api/status", nil, &status); err != nil || !slices.Contains(status.Operator, retiredWebhooksFinding) {
-		t.Fatal("operator finding missing", status.Operator, err)
-	}
-	if !strings.Contains(strings.Join(status.Lines(false), "\n"), "operator: the retired --completion-webhooks") {
-		t.Fatal("status text omits the operator finding")
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	q.checkRetiredCompletionWebhooks()
-	if slices.Contains(q.operatorFindings(), retiredWebhooksFinding) {
-		t.Fatal("finding outlived the file")
-	}
-}
-
 // Registrations live in their own table, so they survive a reopen and a
 // previous release rewriting queue_state (scripts/upgrade-compat.py checks
 // the real previous binary).
