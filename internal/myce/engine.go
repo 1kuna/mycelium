@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,7 +65,7 @@ type modelRuntime struct {
 	deviceEnv              map[string]string
 	authorize              func(context.Context, HostLaunch) error
 	availability           *availabilityMonitor
-	admissionBlocked       bool
+	custodyHeld            bool
 	requireMemoryCeilings  bool
 	memoryCeilings         *memoryCeilings
 	memoryMachine          Machine
@@ -87,12 +88,7 @@ type modelRuntime struct {
 	secretRoot            string
 }
 
-func startModels(w Worker, dir string) (*modelRuntime, error) {
-	// Drain engine processes recorded by the previous release's catalog
-	// models; nothing records them now.
-	if e := cleanupRecordedProcesses(dir, "engine-*.json", w.Clock); e != nil {
-		return nil, e
-	}
+func startModels(w Worker, dir string) *modelRuntime {
 	rt := &modelRuntime{availability: w.availability, session: w.Machine.Session, dir: dir, clock: w.Clock}
 	rt.worker = &w
 	rt.secretRoot = w.SecretRoot
@@ -138,7 +134,7 @@ func startModels(w Worker, dir string) (*modelRuntime, error) {
 	rt.memorySource = w.MemorySource
 	rt.memoryMeasured = w.MemoryMeasured
 	rt.batchMemory = w.batchMemory
-	return rt, nil
+	return rt
 }
 
 // All blocking sensors run before this exact-attempt accounting snapshot.
@@ -211,6 +207,9 @@ func (rt *modelRuntime) checkBatchLaunchMemory(ctx context.Context, launch HostL
 	defer rt.mu.Unlock()
 	rt.admissionMu.Lock()
 	defer rt.admissionMu.Unlock()
+	if rt.custodyHeld {
+		return errors.New(startupCustodyHold)
+	}
 	if err != nil || actor == nil || rt.batchSupervisors[key] != actor || launch.Machine != rt.machine || actor.admissionJob().State == "stopping" || actor.admissionJob().ReleaseConfirmed {
 		return fmt.Errorf("%w: batch admission custody changed", errWorkerMemory)
 	}

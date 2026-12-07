@@ -220,7 +220,7 @@ func (q *Queue) reconcileHostReleases(c Checkin) {
 		}
 		old := q.s.Machines[c.Machine.ID]
 		fresh := c.Fresh && old != nil && c.PreviousSession == old.Session && c.Machine.Session != old.Session && r.Session == c.PreviousSession
-		stopped := r.Preparation && r.Session == c.Machine.Session && !q.backgroundPreparing(&c.Machine)
+		stopped := r.Preparation && r.Session == c.Machine.Session && !q.backgroundPreparing(&c.Machine) && !c.holdsStartupCustody()
 		if fresh || stopped {
 			q.confirmCopyRelease(Result{Execution: Execution{ID: r.Job, Attempt: r.Attempt}, Machine: r.Machine, Session: r.Session}, fresh)
 			delete(q.s.HostReleases, key)

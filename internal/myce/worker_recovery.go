@@ -186,10 +186,6 @@ func (w Worker) openStore() (*workerStore, error) {
 		s.close()
 		return nil, fmt.Errorf("read worker state: %w", err)
 	}
-	if err = s.readOperatorStop(); err != nil {
-		s.close()
-		return nil, err
-	}
 	return s, nil
 }
 

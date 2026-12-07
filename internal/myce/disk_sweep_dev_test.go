@@ -758,12 +758,6 @@ func TestDiskSweep(t *testing.T) {
 		b := newWorkerDiskBudget(clock, func(string) (DiskReading, error) {
 			return DiskReading{Volume: "fixture", TotalBytes: 1 << 40, FreeBytes: 20 << 30, BlockBytes: 4096}, nil
 		})
-		w := Worker{Clock: clock, Machine: Machine{ID: "fixture", GPU: "cpu"}, CacheRoot: cache, diskBudget: b}
-		rt, err := startModels(w, state)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rt.close()
 		if err := b.free(t.Context(), "fixture", cache, evictionRequest{target: 40 << 30, whole: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -801,11 +795,6 @@ func TestDiskSweep(t *testing.T) {
 		if err := os.WriteFile(stale, make([]byte, 8192), 0600); err != nil {
 			t.Fatal(err)
 		}
-		rt, err := startModels(w, state)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rt.close()
 		if err := b.free(t.Context(), "fixture", cache, evictionRequest{target: 40 << 30, whole: true}); err != nil {
 			t.Fatal(err)
 		}

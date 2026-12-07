@@ -820,6 +820,9 @@ func (w Worker) currentAttemptHostMemory(p *process, j Job, cgroup string) *Curr
 }
 
 func (w Worker) recoverAttempt(s *workerStore) (*process, error) {
+	if s.state.Job.Machine != w.Machine.ID {
+		return nil, errors.New("saved attempt belongs to another worker")
+	}
 	if s.state.Custodian != "" {
 		return w.adoptCustodian(s)
 	}
@@ -868,6 +871,9 @@ func (w Worker) recoverAttempt(s *workerStore) (*process, error) {
 // Persist child state before indexing. Reopen scans children too, so a crash
 // between those writes cannot discard accepted custody.
 func (s *workerStore) attemptStores() ([]*workerStore, error) {
+	if err := s.readOperatorStop(); err != nil {
+		return nil, err
+	}
 	stores := []*workerStore{}
 	var retired []*workerStore
 	for _, name := range s.state.Attempts {
@@ -920,7 +926,7 @@ func (s *workerStore) attemptStores() ([]*workerStore, error) {
 	activeCustodians := map[string]bool{}
 	for _, child := range stores {
 		key := jobKey(*child.state.Job)
-		if key.session != s.state.Session || key.session != child.state.Session || seen[key] {
+		if key.job == "" || key.attempt < 1 || key.session == "" || key.session != s.state.Session || key.session != child.state.Session || seen[key] {
 			return nil, errors.New("mismatched or duplicate saved attempt custody")
 		}
 		seen[key] = true
@@ -1025,7 +1031,10 @@ func firstDevice(j Job, m Machine) string {
 	return ""
 }
 
-func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(time.Time)) error {
+const startupCustodyHold = "saved attempt custody unconfirmed; no new work"
+
+func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, startupHeld bool, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(time.Time)) error {
+	rt.custodyHeld = startupHeld || len(stores) > 0
 	w.batchAdmission = rt.checkBatchLaunchMemory
 	w.hostChargesExcept = rt.hostChargesExcept
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1106,7 +1115,17 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	for _, s := range stores {
 		recovered[jobKey(*s.state.Job)] = true
 	}
-	recovering := recoverySession
+	var held []Execution
+	hold := func(j Job, err error) {
+		startupHeld = true
+		rt.mu.Lock()
+		rt.custodyHeld = true
+		rt.mu.Unlock()
+		log.Printf("worker custody retained for attempt %s/%d: %v", j.ID, j.Attempt, err)
+		if j.Machine == w.Machine.ID {
+			held = append(held, Execution{ID: j.ID, Attempt: j.Attempt})
+		}
+	}
 	spawn := func(s *workerStore, p *process) {
 		j := *s.state.Job
 		a := &attemptSupervisor{store: s, job: j, worker: w, report: AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session}, wake: make(chan struct{}, 1), done: make(chan struct{}), recovering: p, publication: &publicationProgress{}}
@@ -1135,13 +1154,17 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	for _, s := range stores {
 		p, err := w.recoverAttempt(s)
 		if err != nil {
-			return err
+			hold(*s.state.Job, err)
+			continue
 		}
 		if p != nil && p.custodian != nil && !s.priorBootRelease {
 			delete(recovered, jobKey(*s.state.Job))
 		}
 		spawn(s, p)
 	}
+	rt.mu.Lock()
+	rt.custodyHeld = startupHeld
+	rt.mu.Unlock()
 	tick := time.NewTicker(min(w.Interval, 100*time.Millisecond))
 	defer tick.Stop()
 	var cpuQualification checkpointIO[string]
@@ -1166,8 +1189,12 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		retry = workerRetry{} // Try a leaving check-in even during reconnect backoff.
 	}
 	base := w.Machine.FreeMemoryGB
-	fresh := root.state.Fresh && !recovering
+	fresh := root.state.Fresh && !recoverySession && !startupHeld
 	persistIndex := func() error {
+		if startupHeld {
+			// Preserve the original index, including any unreadable entries.
+			return nil
+		}
 		root.state.Attempts = nil
 		for _, a := range actors {
 			root.state.Attempts = append(root.state.Attempts, a.store.stateName)
@@ -1181,7 +1208,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	var unreportedFileTransfer fileTransferOutcome
 	for {
 		now := w.Clock.Now()
-		if !now.Before(nextRetention) {
+		if !startupHeld && !now.Before(nextRetention) {
 			requestRetention(now)
 			nextRetention = now.Add(diskSweepInterval)
 		}
@@ -1198,21 +1225,24 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			report, status, finished, err := a.snapshot()
 			if finished {
 				<-a.done
-				if err != nil {
-					return err
-				}
 				if status.FileTransfer.fault() {
 					// Retirement can happen before a heartbeat samples the
 					// outcome. Keep it until the queue accepts a check-in.
 					unreportedFileTransfer = preferFileTransfer(unreportedFileTransfer, status.FileTransfer)
 				}
 				delete(actors, key)
+				if err != nil {
+					hold(a.job, err)
+					continue
+				}
 				if err = persistIndex(); err != nil {
 					return err
 				}
 				// Use the existing serialized collector immediately after release;
 				// bulk deletion never blocks a command actor or machine heartbeat.
-				requestRetention(now)
+				if !startupHeld {
+					requestRetention(now)
+				}
 				retry = workerRetry{}
 				continue
 			}
@@ -1261,13 +1291,13 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			}
 			continue
 		}
-		recovering = false
+		recovering := startupHeld
 		for key := range recovered {
 			if a := actors[key]; a != nil && (a.store.priorBootRelease || !a.admissionReleased.Load()) {
 				recovering = true
 			}
 		}
-		if recoverySession && len(actors) == 0 {
+		if recoverySession && len(actors) == 0 && !startupHeld {
 			recovering = false
 			recoverySession = false
 			w.awake.permit(false)
@@ -1303,9 +1333,15 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			}
 			release := CurrentRelease()
 			m.Release = &release
-			m.Fleet = w.fleet.observe(ctx, m, !recovering && !leaving)
-			if m.Fleet != nil && w.fleet.adoptionProtocol == custodianProtocol {
+			m.Fleet = w.fleet.observe(ctx, m, !leaving)
+			if m.Fleet != nil && w.fleet.adoptionProtocol == custodianProtocol && (!startupHeld || environments.cores() == 0) {
 				m.Fleet.Adoption = workerAdoptionProof(actors, now, w.Interval)
+				// These assignments stay on disk for replacement startup. The proof
+				// transfers the records without claiming live execution or release.
+				m.Fleet.Adoption.Attempts = append(m.Fleet.Adoption.Attempts, held...)
+			}
+			if startupHeld {
+				m.AdmissionReason = startupCustodyHold
 			}
 			m.UnavailableRoots = w.sampleStorageRoots(ctx, root.state.CheckpointRoot)
 			w.Machine.UnavailableRoots = slices.Clone(m.UnavailableRoots)
@@ -1632,7 +1668,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				applyHostMountHealth(w, &admissionWorker.Machine)
 				for _, d := range reply.Attempts {
 					key := attemptKey{d.ID, d.Attempt, d.Session}
-					if d.Job != nil {
+					if d.Job != nil && !startupHeld {
 						j := *d.Job
 						admissionWorker.acceptMemoryOffer(&j)
 						j.LaunchTimings = &LaunchTimings{AssignmentReceivedAt: received, ObservedAt: received, CurrentPhase: launchDispatch}
@@ -1685,7 +1721,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					}
 					if a := actors[key]; a != nil {
 						// Maintenance fences new starts, not log/result replay.
-						a.update(w, d, true, reply.AdmissionBlocked)
+						a.update(w, d, true, reply.AdmissionBlocked || startupHeld)
 					}
 				}
 				for key, a := range actors {
@@ -1696,7 +1732,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 						}
 					}
 					if !found {
-						a.update(w, AttemptDirective{}, true, reply.AdmissionBlocked)
+						a.update(w, AttemptDirective{}, true, reply.AdmissionBlocked || startupHeld)
 					}
 				}
 				unavailable := leaving || recovering || reply.AdmissionBlocked || w.checkAvailability() != nil
@@ -1726,7 +1762,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				rt.mu.Lock()
 				rt.batchJobs = currentJobs
 				rt.batchSupervisors = maps.Clone(actors)
-				rt.admissionBlocked = reply.AdmissionBlocked
 				rt.publishHostLedgerLocked()
 				rt.mu.Unlock()
 				if leaving && !leaveSent {

@@ -216,7 +216,9 @@ is never treated as release.
 
 - The queue's database is fully on disk before it confirms anything. After a
   restart it waits for workers to report before requeueing what nobody reported.
-- A restarted worker cleans up leftover job processes before reporting in.
+- A restarted worker reconciles retained custody before taking new work. If
+  custody remains uncertain, it checks in with admission held so managed
+  replacement can carry the saved records across to the next worker.
 - A worker that loses the network keeps running its jobs, keeps their logs and
   results, starts nothing new and sends everything on reconnect.
 - If most workers go quiet at once, the queue treats it as a network problem and

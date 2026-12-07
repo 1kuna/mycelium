@@ -72,6 +72,10 @@ func (q *Queue) fleetAdoptionReason(h *fleetUpgradeHost) string {
 			continue // AuthorizeLaunch fences the still-unstarted offer at cutover.
 		}
 		if p.Launch != nil || p.Preparation {
+			machine, session := obligationSession(p)
+			if m.Recovering && m.AdmissionReason == startupCustodyHold && machine == m.ID && session == m.Session {
+				continue // Startup holds this preparation with admission fenced.
+			}
 			// Standalone background preparation belongs to the worker's
 			// goroutine/cache writer, unlike staging inside an exact attempt.
 			return "preparation has no detached custodian"

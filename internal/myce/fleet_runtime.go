@@ -96,17 +96,19 @@ type fleetSmokeResult struct {
 
 var fleetSmokeResults sync.Map // state directory -> *fleetSmokeResult
 
-func fleetRunnerSmoke(ctx context.Context, dir string) error {
-	value, _ := fleetSmokeResults.LoadOrStore(dir, &fleetSmokeResult{})
+func fleetRunnerSmoke(ctx context.Context, c ServiceConfig) error {
+	value, _ := fleetSmokeResults.LoadOrStore(c.State, &fleetSmokeResult{})
 	r := value.(*fleetSmokeResult)
 	r.once.Do(func() {
 		// A failed smoke withholds fleet activation for this process; normal work
 		// continues. No retry can silently turn a failed startup into readiness.
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		if err := cleanupRecordedProcesses(dir, "enrollment-command-*.json", RealClock{}); err != nil {
+		// Worker startup owns retained smoke custody. Prove this process with its
+		// own smoke command, whose receipt has an independent identity.
+		if c.Role == "queue" && cleanupRecordedProcesses(c.State, "enrollment-command-*.json", RealClock{}) != nil {
 			r.err = fleetProofSmokeCleanup
-		} else if err := enrollmentRunnerSmoke(probe, dir, RealClock{}); err != nil {
+		} else if err := enrollmentRunnerSmoke(probe, c.State, RealClock{}); err != nil {
 			r.err = fleetProofSmokeFailed
 		}
 	})
@@ -145,7 +147,7 @@ func collectFleetRuntimeAt(ctx context.Context, c ServiceConfig, session string,
 		}
 	}
 
-	if err := fleetRunnerSmoke(ctx, c.State); err != nil {
+	if err := fleetRunnerSmoke(ctx, c); err != nil {
 		p.Failure = "runner_smoke_failed"
 		return p, err
 	}

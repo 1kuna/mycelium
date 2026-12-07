@@ -89,9 +89,6 @@ func (w *Worker) prepareEnrollment(ctx context.Context, s *workerStore) error {
 	if !w.Enrollment {
 		return nil
 	}
-	if err := cleanupRecordedProcesses(s.dir, "enrollment-command-*.json", w.Clock); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := enrollmentRunnerSmoke(ctx, s.dir, w.Clock); err != nil {

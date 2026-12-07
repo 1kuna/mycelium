@@ -346,6 +346,12 @@ the before snapshot. Verify the installed consumer skill if the release
 changed it. Rerun deferred hosts after they have fresh runtime proof or
 become idle.
 
+When recovery cannot confirm saved attempt custody, the worker keeps checking
+in under its existing session and withholds new work. `myce host status HOST`
+shows the recovery hold and pending releases. A managed takeover preserves the
+saved custody across the binary replacement. The replacement reconciles it on
+startup and resumes admission after custody is confirmed and local policy allows it.
+
 Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator
 maintenance you created.

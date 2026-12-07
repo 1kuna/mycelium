@@ -1834,7 +1834,7 @@ func syncEnvironmentFiles(root string) error {
 	return nil
 }
 
-func (rt *environmentRuntime) restore() error {
+func (rt *environmentRuntime) restore(cleaned bool) error {
 	for _, item := range []struct {
 		name  string
 		value any
@@ -1864,7 +1864,7 @@ func (rt *environmentRuntime) restore() error {
 			r.State, r.Error = "paused", ""
 			rt.reports[key] = r
 		}
-		if r.State == "building" {
+		if r.State == "building" && cleaned {
 			r.State = "paused"
 			r.Error = ""
 			rt.reports[key] = r

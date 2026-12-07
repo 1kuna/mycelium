@@ -132,7 +132,11 @@ var availabilityRules = []func(m *Machine) string{
 		if m.RecoveringSince != nil {
 			since = " since " + m.RecoveringSince.UTC().Format(time.RFC3339)
 		}
-		return clauses("; ", when(m.Suspect, "suspect; waiting for worker contact"), "recovering saved attempts; no new work"+since,
+		reason := "recovering saved attempts; no new work"
+		if m.AdmissionReason == startupCustodyHold {
+			reason = startupCustodyHold
+		}
+		return clauses("; ", when(m.Suspect, "suspect; waiting for worker contact"), reason+since,
 			when(m.RecoveryNeedsAttention, "needs attention (recovery longer than 2 minutes)"))
 	},
 	func(m *Machine) string { return when(m.Suspect, "suspect; waiting for worker contact; no new work") },

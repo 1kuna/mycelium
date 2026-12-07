@@ -11,6 +11,10 @@ type checkinConnectionLost struct{ error }
 
 func (e *checkinConnectionLost) Unwrap() error { return e.error }
 
+func (c Checkin) holdsStartupCustody() bool {
+	return c.Recovering && c.Machine.AdmissionReason == startupCustodyHold
+}
+
 // Every supported release addresses reports and controls by exact attempt key.
 func normalizeAttemptCheckin(c Checkin) (Checkin, error) {
 	if c.AttemptProtocol != keyedAttemptProtocol || c.Running != nil || c.Started {
@@ -135,6 +139,9 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 	}
 	if w.ownerFreezeWire != nil {
 		w.ownerFreezeWire.Store(reply.OwnerFreeze)
+	}
+	if c.holdsStartupCustody() {
+		return validated, nil // Omitted attempts can still have unresolved local custody.
 	}
 	// A lost/discarded assignment leaves no local custody to stop. Validate
 	// the whole reply first, then explicitly release only unheld own-session

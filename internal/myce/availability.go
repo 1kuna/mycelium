@@ -303,6 +303,9 @@ func (q *Queue) machineJobLimit(m *Machine) int {
 	return limit
 }
 func (q *Queue) machineLimitReason(m *Machine) string {
+	if m.Recovering && m.AdmissionReason == startupCustodyHold {
+		return startupCustodyHold
+	}
 	if q.workerSuspect(m, q.clock.Now()) {
 		return "worker suspect; waiting for contact"
 	}

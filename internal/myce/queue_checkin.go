@@ -384,7 +384,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			budget, _ := q.measuredHostMemoryBudget(&m, *q.s.HostMaintenance[hostID(&m)].MemoryBudget)
 			reply.HostMemoryBudget = &budget
 			m.AdmissionReason = q.machineLimitReason(&m)
-			if a := machineAvailability(&m); a != nil && !a.Available {
+			if a := machineAvailability(&m); a != nil && !a.Available && m.AdmissionReason != startupCustodyHold {
 				m.AdmissionReason = a.Reason
 			}
 
@@ -400,7 +400,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			// Onboarding reports health and exact custody before any ordinary
 			// admission. Do not return offers that this startup phase cannot run.
-			if hold := workerMemoryHold(&m); hold != nil {
+			if hold := workerMemoryHold(&m); hold != nil && m.AdmissionReason != startupCustodyHold {
 				m.AdmissionReason = hold.Kind + ": " + hold.Reason
 			}
 			boundPreparationStops := func() {

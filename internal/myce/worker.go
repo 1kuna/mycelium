@@ -1698,11 +1698,9 @@ func (w Worker) Run(stop context.Context) error {
 		w.Machine.CapabilityProfile = &profile
 	}
 
-	if err = w.environmentCache.Cleanup(context.Background()); err != nil {
-		return err
-	}
+	environmentCleanupErr := w.environmentCache.Cleanup(stop)
 	environments := &environmentRuntime{authorize: w.authorizeLaunchContext, dir: s.dir, cache: w.environmentCache, reports: map[string]EnvironmentReport{}}
-	if err = environments.restore(); err != nil {
+	if err = environments.restore(environmentCleanupErr == nil); err != nil {
 		return err
 	}
 	defer environments.stop()
@@ -1713,12 +1711,21 @@ func (w Worker) Run(stop context.Context) error {
 		}
 		s.state.CheckpointRoot = root
 	}
-	stores, err := s.attemptStores()
-	if err != nil {
-		return err
+	stores, startupErr := s.attemptStores()
+	// Legacy catalog engines and enrollment commands have separate custody records.
+	startupErr = errors.Join(startupErr, environmentCleanupErr,
+		cleanupRecordedProcesses(s.dir, "engine-*.json", w.Clock),
+		cleanupRecordedProcesses(s.dir, "enrollment-command-*.json", w.Clock))
+	if startupErr != nil {
+		if s.state.Session == "" {
+			return startupErr // No trusted session can report this spool's custody.
+		}
+		log.Printf("worker startup custody retained: %v", startupErr)
 	}
-	w.reconcileFinishedCompilerPins(stop, s, stores)
-	if len(stores) > 0 {
+	if startupErr == nil {
+		w.reconcileFinishedCompilerPins(stop, s, stores)
+	}
+	if len(stores) > 0 || startupErr != nil {
 		w.Machine.Session = s.state.Session
 	} else {
 		if !s.state.Fresh || s.state.Session == "" {
@@ -1738,7 +1745,9 @@ func (w Worker) Run(stop context.Context) error {
 	if err = w.prepareEnrollment(stop, s); err != nil {
 		return err
 	}
-	w.fleet = w.newFleetRuntime()
+	if w.fleet == nil {
+		w.fleet = w.newFleetRuntime()
+	}
 	// Startup may rotate an idle session after exact orphan recovery. The first
 	// queue checkin binds the recovered session before admission.
 	if w.MemorySource == nil {
@@ -1845,10 +1854,7 @@ func (w Worker) Run(stop context.Context) error {
 	}
 	w.storageHealth = health
 	defer func() { availabilityCancel(); health.wait() }()
-	rt, err := startModels(w, s.dir)
-	if err != nil {
-		return err
-	}
+	rt := startModels(w, s.dir)
 	rt.authorize = w.authorizeLaunchContext
 	defer func() {
 		availabilityCancel()
@@ -1864,7 +1870,7 @@ func (w Worker) Run(stop context.Context) error {
 	probeCtx, cancel = context.WithTimeout(stop, 15*time.Second)
 	w.Machine.CPUExtensionFingerprint, _ = ExtensionFingerprint(probeCtx, "cpu", "")
 	cancel()
-	return w.runAttempts(stop, stopLocally, s, stores, rt, environments, rawMemory, requestRetention)
+	return w.runAttempts(stop, stopLocally, s, stores, startupErr != nil, rt, environments, rawMemory, requestRetention)
 }
 
 func (w Worker) String() string {

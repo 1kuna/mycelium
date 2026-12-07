@@ -777,7 +777,7 @@ func (v *Queue) statusMachine(source, m *Machine) Machine {
 	v.machineDeviceStatus(&c, m)
 	c.Disabled = when(v.maintenanceBlocked(host), "planned host maintenance")
 	c.AdmissionReason = v.machineLimitReason(m)
-	if a := machineAvailability(m); a != nil && !a.Available {
+	if a := machineAvailability(m); a != nil && !a.Available && c.AdmissionReason != startupCustodyHold {
 		c.AdmissionReason = a.Reason
 	}
 	c.ReservedMemoryGB, c.MemoryUsedGB, c.retiredModelReports = 0, 0, retiredModelReports{} // Used is total − free.

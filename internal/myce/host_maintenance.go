@@ -344,7 +344,7 @@ func (q *Queue) hostStatus(host string, history bool) HostMaintenanceStatus {
 		}
 		copy.Suspect = q.workerSuspect(m, now)
 		out.Workers = append(out.Workers, MaintenanceWorker{Machine: copy, Fresh: fresh})
-		freshEvidence = freshEvidence && fresh
+		freshEvidence = freshEvidence && fresh && !(m.Recovering && m.AdmissionReason == startupCustodyHold)
 		operational = operational && fresh && !m.HostMemoryPolicyMismatch && m.MemoryError == "" && m.HostMemoryError == "" && m.InventoryReason == "" && (out.Policy.SharedHost == nil || q.sharedPressureFresh(m))
 		out.Healthy = out.Healthy && operational && len(m.UnavailableRoots) == 0
 		out.Healthy = out.Healthy && q.hostHygieneReasonAt(m, now) == ""

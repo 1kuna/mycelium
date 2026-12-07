@@ -16,9 +16,8 @@ func (q *Queue) beginWorkerHandover(h *fleetUpgradeHost) {
 	}
 	v := workerHandover{Session: m.Session, PID: m.Fleet.PID}
 	for _, o := range q.hostObligations(h.Host) {
-		if o.Launch != nil {
-			// Only unstarted offers can pass preparation proof, and they
-			// have no custody to transfer.
+		if o.Preparation {
+			// The queue retains preparation plans and releases by session.
 			continue
 		}
 		v.Attempts = append(v.Attempts, Execution{ID: o.Result.ID, Attempt: o.Result.Attempt})
