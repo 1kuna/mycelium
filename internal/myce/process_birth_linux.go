@@ -8,6 +8,36 @@ import (
 	"syscall"
 )
 
+func savedCustodianBoot(v custodianSnapshot) string {
+	return processBirthBoot(v.Birth)
+}
+
+func processBirthBoot(birth string) string {
+	// Linux process births contain the kernel boot UUID followed by start ticks.
+	boot, ticks, ok := strings.Cut(birth, ":")
+	start, err := strconv.ParseUint(ticks, 10, 64)
+	if !ok || !validBootID(boot) || err != nil || start == 0 {
+		return ""
+	}
+	return boot
+}
+
+func currentCustodianBoot() (string, error) {
+	birth, err := processBirth(os.Getpid())
+	if err != nil {
+		return "", err
+	}
+	boot := processBirthBoot(birth)
+	if boot == "" {
+		return "", errors.New("invalid Linux boot identity")
+	}
+	return boot, nil
+}
+
+func priorBootProcess(_ int, birth, boot string) bool {
+	return processBirthBoot(birth) == boot
+}
+
 func processBirth(pid int) (string, error) {
 	return processBirthUsing(pid, os.ReadFile)
 }

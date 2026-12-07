@@ -209,15 +209,22 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 </details>
 
 ### 10. Files
-<a id="my-36"></a><a id="my-47"></a>
+<a id="my-73"></a><a id="my-36"></a><a id="my-47"></a>
 
 - Every NAS input is copied to the executing machine's local disk and processed there, so the network is never the bottleneck. (MY-36)
 - Finished jobs' files are kept for 3 days, then reclaimed. (MY-47)
+- Retire the six consumer-facing file features named in plan item 7's retirement inventory, as recommended there (MY-73):
+  - per-project file retention: drop now;
+  - legacy checkpoint formats: set a cutoff, then drop them in the next release, after the queued work that still uses them has moved to the current format;
+  - old off-limits command spellings and old recovered-result fields: drop once the previous-release window (MY-42) has passed;
+  - old input maps: retire once consumers have switched;
+  - NAS result delivery for extensions and downstream jobs: retire after migration.
 
 <details><summary>Sources</summary>
 
 - MY-36, 2026-11-08: “i think any files should transfer to the machines it's being processed on from the nas because processing bottleneck shouldn't be network because then local benchmarks become entirely irrelevant.”
 - MY-47, 2026-11-11: “keep finished job files for 3 days but clear out whatever’s stale right now so we can make space”. 2026-11-27: “ill keep it at 3 days”.
+- MY-73, 2026-12-07, on the orchestrator's six item 7 recommendations ([inventory](https://github.com/1kuna/mycelium/issues/2470#issuecomment-7456672689)): “i’ll go with your recs”.
 
 </details>
 
