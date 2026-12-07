@@ -86,10 +86,7 @@ func (w Worker) captureSignalEvidencePID(pid int, dir string, e *memberExit, can
 	if e.Signal == "" && !possible {
 		return
 	}
-	source := w.SignalEvidenceSource
-	if source == nil {
-		source = workerSignalEvidence
-	}
+	source := workerSignalEvidence
 	request := SignalCapture{PID: pid, ObservedAt: e.ObservedAt, Directory: dir, StartedAt: e.ObservedAt}
 	if len(scopes) > 0 {
 		request = scopes[0]

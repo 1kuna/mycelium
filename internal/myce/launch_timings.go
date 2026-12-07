@@ -217,39 +217,3 @@ func (t *LaunchTimings) String() string {
 	}
 	return strings.Join(parts, " ")
 }
-
-// Adjacent older queues reject unknown worker fields. Keep local receipts and
-// omit them on the old wire, independently of staging and fault telemetry.
-func launchTimingWireInput(in any, supported bool) (any, bool) {
-	switch c := in.(type) {
-	case *Checkin:
-		if c != nil {
-			return launchTimingWireInput(*c, supported)
-		}
-	case *Result:
-		if c != nil {
-			return launchTimingWireInput(*c, supported)
-		}
-	case Checkin:
-		for _, report := range c.Attempts {
-			if report.LaunchTimings == nil {
-				continue
-			}
-			if supported {
-				return c, true
-			}
-			c.Attempts = slices.Clone(c.Attempts)
-			for i := range c.Attempts {
-				c.Attempts[i].LaunchTimings = nil
-			}
-			return c, false
-		}
-	case Result:
-		if supported {
-			return c, c.LaunchTimings != nil
-		}
-		c.LaunchTimings = nil
-		return c, false
-	}
-	return in, false
-}

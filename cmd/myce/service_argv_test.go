@@ -29,7 +29,7 @@ func TestInstalledServiceArgv(t *testing.T) {
 		"--model-root models --model-cache model-cache --model-cache-bytes 10000 --environment-root environments " +
 		"--environment-cache environment-cache --environment-cache-bytes 10000 "
 	cardWorker := strings.Fields(worker + "--file-cache-bytes 10000 --gpu-telemetry-helper /fixture/probe " +
-		"--daily-use=false --laptop=false --desktop=false --device-settings {} --log-retention 72h --host-id fixture " +
+		"--daily-use=false --laptop=false --desktop=false --device-settings {} --enrollment --log-retention 72h --host-id fixture " +
 		"--reserve-host-memory-gb 4 --heartbeat 1s --device 0 --environment-config environments.yaml")
 	multiDeviceWorker := strings.Fields(worker + "--secret-root secrets " +
 		"--daily-use=false --laptop=false --desktop=false " + strings.Repeat("--native-read-root /fixture/input ", 14) +

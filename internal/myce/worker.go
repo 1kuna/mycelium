@@ -31,14 +31,9 @@ type Worker struct {
 	custodianMemoryStop  bool
 	compactNativeLaunch  bool            // Queue capability from check-in, inherited by the attempt owner.
 	launchTiming         *launchRecorder // Set only on the attempt runner copy.
-	cleanupFS            workerDataFS    // nil uses the real filesystem; tests inject unlink/sync faults.
-	ephemeralProbe       func() error    // test-only capability seam; production always probes the kernel.
 	storageHealth        *hostHealthMonitor
 	diskSweep            *workerDiskSweep
-	HostHealthSource     func(context.Context) (HostHealthReading, error)
-	deviceGroupProbe     func() []string // Fixture seam for the worker's OS group comparison.
-	diskBudgetWire       *workerDiskBudgetWire
-	ownerFreezeWire      *atomic.Bool
+	deviceGroupProbe     func() []string   // Fixture seam for the worker's OS group comparison.
 	toolReport           *workerToolReport // Serial check-in negotiation, shared by value copies.
 	nasInspection        *workerNASInspection
 	storageObserver      *storageObserver
@@ -50,7 +45,6 @@ type Worker struct {
 	rootMonitor          *workerRootMonitor
 	MountRoots           func(context.Context) ([]string, error)
 	AcceleratorStopGrace time.Duration
-	Enrollment           bool
 	DeviceSettings       []DeviceInstall
 
 	// Set only by the installed-service command path, never ordinary join.
@@ -59,9 +53,6 @@ type Worker struct {
 	Custodian string
 	fleet     *workerFleetRuntime
 
-	FaultProcessSource      func(map[int]string) ([]int, error)
-	FaultHostSource         func() (map[string]string, []string)
-	SignalEvidenceSource    func(SignalCapture) *SignalEvidence
 	DeviceFaultSource       DeviceFaultSource
 	DeviceHealthProbe       DeviceHealthProbe
 	DeviceHealthReportProbe DeviceHealthReportProbe
@@ -78,7 +69,6 @@ type Worker struct {
 	faultHealthDue          map[string]deviceHealthDue
 	InventoryProbe          func(context.Context) ([]MachineDevice, error)
 	CPUIsolationProbe       func(context.Context) error
-	cpuRuntimeProbe         *MachineProbe // Runtime/OS seam; tests still exercise real verification rules.
 	selectedDevice          *MachineDevice
 	selectedDevices         []MachineDevice // Every card of a multi-card attempt.
 	cpuIsolation            bool
@@ -136,7 +126,6 @@ type Worker struct {
 	Restart context.Context
 
 	checkpointPrepare func(Job) (string, error) // Filesystem fault seam.
-	checkpointRemove  func(string) error        // Refused-copy cleanup fault seam.
 	control           *processControl
 	cancelStart       context.CancelFunc
 	controlLatency    *workerControlLatency
@@ -152,7 +141,6 @@ type Worker struct {
 	EnvironmentLimit      int64
 	environmentCache      *EnvironmentCache
 	environmentSizeLimit  func(string) (int64, error) // Test seam for cache filesystem headroom.
-	environmentRun        func(context.Context, []string, string, []string, io.Writer, io.Writer) error
 	CacheRoot, ModelRoot  string
 	// Operator-owned local runtime/model grants; never derived from run.env.
 	NativeReadRoots        []string
@@ -177,9 +165,7 @@ type Worker struct {
 	MemoryMeasured         bool
 	FixedAcceleratorMemory bool
 	batchMemory            *atomic.Uint64
-	custodianIsolation     func(string) (string, error)        // Test seam for native manager membership only.
 	custodianAbsent        func(context.Context, string) error // Test seam for exact native manager absence.
-	custodianBirth         func(int) (string, error)           // Test seam for exact detached helper identity.
 }
 type workerFinish struct {
 	result Result
@@ -1621,14 +1607,6 @@ func (w Worker) Run(stop context.Context) error {
 	if w.Custodian != "" {
 		return w.runCustodian(stop, custodianDescendantCheck)
 	}
-	w.Client.inventoryWire = &atomic.Bool{}
-	w.Client.inventoryWire.Store(true)
-	w.Client.publicationWire = &atomic.Bool{}
-	w.Client.publicationWire.Store(true)
-	w.Client.faultWire = &atomic.Bool{}
-	w.Client.stopTimelineWire = &atomic.Bool{}
-	w.Client.stagingWire = &atomic.Bool{}
-	w.Client.launchTimingWire = &atomic.Bool{}
 	w.Client.sharedWire = &atomic.Bool{}
 	var stopLocally context.CancelFunc
 	if w.ServiceConfig != nil {
@@ -1646,8 +1624,6 @@ func (w Worker) Run(stop context.Context) error {
 	w.launchCtx = stop
 	w.controlLatency = &workerControlLatency{}
 	w.toolReport = &workerToolReport{}
-	w.ownerFreezeWire = &atomic.Bool{}
-	w.diskBudgetWire = &workerDiskBudgetWire{}
 	if w.rootMonitor == nil {
 		w.rootMonitor = &workerRootMonitor{expected: map[string]string{}}
 	}
@@ -1729,9 +1705,6 @@ func (w Worker) Run(stop context.Context) error {
 		return err
 	}
 	if err = w.initDeviceFaults(stop, s, stores...); err != nil {
-		return err
-	}
-	if err = w.prepareEnrollment(stop, s); err != nil {
 		return err
 	}
 	w.fleet = w.newFleetRuntime()

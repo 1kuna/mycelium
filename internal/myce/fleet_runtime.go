@@ -106,11 +106,25 @@ func fleetRunnerSmoke(ctx context.Context, dir string) error {
 		defer cancel()
 		if err := cleanupRecordedProcesses(dir, "enrollment-command-*.json", RealClock{}); err != nil {
 			r.err = fleetProofSmokeCleanup
-		} else if err := enrollmentRunnerSmoke(probe, dir, RealClock{}); err != nil {
+		} else if err := runnerSmoke(probe, dir); err != nil {
 			r.err = fleetProofSmokeFailed
 		}
 	})
 	return r.err
+}
+
+// runnerSmoke exercises the ordinary recorded process-group runner, its gate
+// and cleanup, without the fleet credential or any device.
+func runnerSmoke(ctx context.Context, dir string) error {
+	env := []string{}
+	for _, v := range os.Environ() {
+		k, _, _ := strings.Cut(v, "=")
+		if k != "MYCE_TOKEN" && k != "CUDA_VISIBLE_DEVICES" && k != "ZE_AFFINITY_MASK" && k != "ONEAPI_DEVICE_SELECTOR" {
+			env = append(env, v)
+		}
+	}
+	env = append(env, "CUDA_VISIBLE_DEVICES=", "ZE_AFFINITY_MASK=2147483647", "ONEAPI_DEVICE_SELECTOR=!*:*", "MYCE_DEVICE=cpu", "MYCE_PLATFORM=cpu")
+	return runRecordedCommand(ctx, []string{"sh", "-c", `test "${MYCE_TOKEN+x}" != x && test "$MYCE_DEVICE" = cpu && n=0 && while test "$n" -lt 32; do n=$((n+1)); done && test "$n" -eq 32`}, dir, env, io.Discard, commandScope{StateDir: dir, Clock: RealClock{}}, "enrollment-command-"+ID()+".json")
 }
 
 // CollectFleetRuntime performs local hashing, recorded runner smoke, and a fresh
@@ -153,7 +167,7 @@ func collectFleetRuntimeAt(ctx context.Context, c ServiceConfig, session string,
 	// A stuck service manager must not monopolize the asynchronous observer.
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	identity, err := EnrollmentServiceHealth(probe, c, command)
+	identity, err := ServiceHealth(probe, c, command)
 	pid, _, _ := strings.Cut(identity, "/")
 	if err != nil {
 		return p, fleetProofManagerUnhealthy

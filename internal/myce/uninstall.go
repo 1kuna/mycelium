@@ -62,7 +62,7 @@ func Uninstall(ctx context.Context, c ServiceConfig, dry, now bool, command func
 			if reply.Ready {
 				return nil
 			}
-			if err := enrollmentPause(ctx, interval); err != nil {
+			if err := sleepContext(ctx, interval); err != nil {
 				return err
 			}
 		}

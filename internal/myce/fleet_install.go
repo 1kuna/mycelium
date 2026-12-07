@@ -67,7 +67,6 @@ type fleetInstallDeps struct {
 	storageFS      *onboardingStorageFS
 	command        func(context.Context, string, ...string) ([]byte, error)
 	client         func(ServiceConfig) (Client, error)
-	health         EnrollmentWait
 }
 
 func fleetCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -184,18 +183,11 @@ func fleetArtifact(c ServiceConfig, i FleetUpdateInstruction) (ReleaseArtifact, 
 // fleetAuthorize asks the queue whether this exact operation and process may
 // still proceed. A momentarily stale answer (a late proof) is retried for one
 // proof-freshness window. Client.Call already paces overload retries.
-func fleetAuthorize(ctx context.Context, client Client, i FleetUpdateInstruction, wait func(context.Context, time.Duration) error) (FleetRuntimeProof, error) {
-	return fleetAuthorizeWithLog(ctx, client, i, wait, log.Default())
-}
-
-func fleetAuthorizeWithLog(ctx context.Context, client Client, i FleetUpdateInstruction, wait func(context.Context, time.Duration) error, diagnostics *log.Logger) (FleetRuntimeProof, error) {
+func fleetAuthorize(ctx context.Context, client Client, i FleetUpdateInstruction, diagnostics *log.Logger) (FleetRuntimeProof, error) {
 	// No authorization can outlive the queue's service step. Bound the
 	// existing client retry owner so sustained pressure cannot hold the helper.
 	ctx, cancel := context.WithTimeout(ctx, fleetStepTimeout)
 	defer cancel()
-	if wait == nil {
-		wait = enrollmentPause
-	}
 	v := url.Values{"operation": {i.Operation}, "revision": {strconv.Itoa(i.Revision)}, "host": {i.Host}, "machine": {i.Machine}, "session": {i.Session}}
 	for tries := 0; ; tries++ {
 		var proof FleetRuntimeProof
@@ -206,7 +198,7 @@ func fleetAuthorizeWithLog(ctx context.Context, client Client, i FleetUpdateInst
 		cause := fleetAuthorizationCause(err, &proof, i.Session)
 		diagnostics.Printf("event=fleet_authorization side=worker cause=%q", cause)
 		err = fleetAuthorizationFailure(err, cause)
-		if !fleetStaleControl(err) || tries >= 4 || wait(ctx, fleetRuntimeFreshFor/4) != nil {
+		if !fleetStaleControl(err) || tries >= 4 || sleepContext(ctx, fleetRuntimeFreshFor/4) != nil {
 			return proof, err
 		}
 	}
@@ -294,7 +286,7 @@ func launchFleetUpdate(ctx context.Context, requested ServiceConfig, i FleetUpda
 	}
 	client = fleetNoRedirect(client)
 	defer client.HTTP.CloseIdleConnections()
-	proof, err := fleetAuthorize(ctx, client, i, d.health.Wait)
+	proof, err := fleetAuthorize(ctx, client, i, log.Default())
 	if err != nil {
 		var stall *QueueStalledError
 		if fleetStaleControl(err) || errors.As(err, &stall) {
@@ -317,7 +309,7 @@ func launchFleetUpdate(ctx context.Context, requested ServiceConfig, i FleetUpda
 	if before != proof.SHA256 && before != a.SHA256 {
 		return errors.New("fleet_install_changed")
 	}
-	identity, err := EnrollmentServiceHealth(ctx, c, d.command)
+	identity, err := ServiceHealth(ctx, c, d.command)
 	pidText, _, _ := strings.Cut(identity, "/")
 	pid, _ := strconv.Atoi(pidText)
 	if err != nil || pid <= 0 || proof.PID != pid {
@@ -465,7 +457,7 @@ func applyFleetUpdate(ctx context.Context, configPath, receiptPath string, d fle
 	// This update and process still hold. When the bytes are already
 	// in place (an earlier helper stopped before its restart), this is the
 	// last check before the restart.
-	if _, err := fleetAuthorizeWithLog(ctx, client, r.Instruction, d.health.Wait, diagnostics); err != nil {
+	if _, err := fleetAuthorize(ctx, client, r.Instruction, diagnostics); err != nil {
 		r.AuthorizationCause = fleetAuthorizationDetail(err)
 		return fail(err.Error())
 	}
@@ -488,7 +480,7 @@ func applyFleetUpdate(ctx context.Context, configPath, receiptPath string, d fle
 	if configErr != nil || currentConfig != configHash || ValidateInstallIdentity(c, current) != nil || hashErr != nil || currentHash != a.SHA256 {
 		return fail("fleet_install_changed")
 	}
-	identity, err := EnrollmentServiceHealth(ctx, c, d.command)
+	identity, err := ServiceHealth(ctx, c, d.command)
 	if pid, _, _ := strings.Cut(identity, "/"); err != nil || pid != strconv.Itoa(r.BeforePID) {
 		return fail("fleet_recovery_runtime_changed")
 	}
@@ -536,7 +528,7 @@ func swapFleetBinary(ctx context.Context, c ServiceConfig, client Client, r *fle
 	if err != nil || fleetBytesHash(data) != a.SHA256 || int64(len(data)) != a.Size {
 		return errors.New("fleet_artifact_refused")
 	}
-	if _, err := fleetAuthorizeWithLog(ctx, client, r.Instruction, d.health.Wait, diagnostics); err != nil {
+	if _, err := fleetAuthorize(ctx, client, r.Instruction, diagnostics); err != nil {
 		return err
 	}
 	if current, err := FileSHA256(c.Binary); err != nil || current != r.BeforeSHA256 {
@@ -624,30 +616,20 @@ func fleetStagingPath(c ServiceConfig, i FleetUpdateInstruction) string {
 	return filepath.Join(filepath.Dir(c.Binary), "."+fleetHelperLabel(c, i)+".partial")
 }
 
-// waitFleetManager waits up to a minute, enrollment's readiness budget, for
-// the manager to report a new healthy process. It never retries the restart;
-// the queue then checks that process's runtime proof and stability.
+// waitFleetManager waits up to a minute for the manager to report a new
+// healthy process. It never retries the restart; the queue then checks that
+// process's runtime proof and stability.
 func waitFleetManager(ctx context.Context, c ServiceConfig, beforePID int, d fleetInstallDeps) error {
-	opt := d.health
-	if opt.Clock == nil {
-		opt.Clock = RealClock{}
-	}
-	if opt.Wait == nil {
-		opt.Wait = enrollmentPause
-	}
-	if opt.Timeout <= 0 {
-		opt.Timeout = time.Minute
-	}
-	deadline := opt.Clock.Now().Add(opt.Timeout)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-		identity, err := EnrollmentServiceHealth(probe, c, d.command)
+		identity, err := ServiceHealth(probe, c, d.command)
 		cancel()
 		pid, _, _ := strings.Cut(identity, "/")
 		if err == nil && pid != strconv.Itoa(beforePID) {
 			return nil
 		}
-		if ctx.Err() != nil || !opt.Clock.Now().Before(deadline) || opt.Wait(ctx, time.Second) != nil {
+		if ctx.Err() != nil || !time.Now().Before(deadline) || sleepContext(ctx, time.Second) != nil {
 			return errors.New("fleet_health_failed")
 		}
 	}

@@ -90,9 +90,6 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 			hideFlags(f, "enroll", "pin", "ticket-stdin", "release-version", "release-sha")
 		}
 	}
-	if myce.HasSetupFlag(flags, "--ticket") {
-		return errors.New("enrollment ticket requires --ticket-stdin; argv tickets are refused")
-	}
 	if err := f.Parse(flags); err != nil {
 		return err
 	}

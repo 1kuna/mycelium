@@ -36,3 +36,16 @@ func TestFleetEnvironmentPrivacyAndLiteralValues(t *testing.T) {
 		})
 	}
 }
+
+// A config saved by an earlier installer still loads after a binary-only
+// upgrade: retired keys are read and ignored, never a startup failure.
+func TestReadServiceConfigAcceptsRetiredKeys(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	saved := `{"role":"worker","version":1,"enrollment":true,"onboarding_benchmark":false,"local_disable_receipts":true,"docker_endpoint":"","container_retention":0,"model_catalog":"","model_listen":"","model_advertise":""}`
+	if err := os.WriteFile(p, []byte(saved), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadServiceConfig(p); err != nil {
+		t.Fatal(err)
+	}
+}

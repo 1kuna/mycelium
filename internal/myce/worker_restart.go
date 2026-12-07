@@ -130,7 +130,7 @@ func (w Worker) announceRestart(session string) <-chan struct{} {
 		defer cancel()
 		path := "/api/workers/" + url.PathEscape(w.Machine.ID) + workerRestartPath
 		if err := w.Client.Call(ctx, "POST", path, map[string]string{"session": session}, nil); err != nil {
-			// An older queue has no such route. The ordinary loss allowance applies.
+			// Undelivered, the ordinary loss allowance applies.
 			log.Printf("restart notice not delivered: %v", err)
 		}
 	}()

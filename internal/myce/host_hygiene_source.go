@@ -385,7 +385,7 @@ func hostHealthOwnedPIDs(dir string) (map[int]bool, error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if name != "state.json" && name != "legacy-state.json" && !(strings.HasPrefix(name, "state-attempt-") && strings.HasSuffix(name, ".json")) {
+		if name != "state.json" && !(strings.HasPrefix(name, "state-attempt-") && strings.HasSuffix(name, ".json")) {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(dir, name))

@@ -246,7 +246,6 @@ disk_headroom.go	startDiskFloorReason
 disk_headroom.go	total
 disk_headroom.go	uncachedSnapshotBytes
 efficiency_utilization.go	targetActivity
-enrollment.go	registerEnrollment
 enrollment_release.go	registerEnrollmentRelease
 enrollment_ticket.go	registerInvites
 entry_coverage.go	coverageTarget

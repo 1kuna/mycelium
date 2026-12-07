@@ -32,12 +32,10 @@ type acceleratorBackend struct {
 	visibleDevicesVariable, runtimeSelectorPrefix, onlyDevice string
 	onlyDeviceError                                           string
 	selectWithoutDevice, multipleDevices, isolateTiers        bool
-	accessNodes, nativeReadRoot, isolationPresence            string
+	nativeReadRoot, isolationPresence                         string
 	nativeNodes                                               func(string, acceleratorNodeProbe) ([]string, error)
 	cooperativeCPUIsolation                                   bool
 	verifyCPUIsolation                                        func(MachineProbe) error
-
-	prepareServiceProbe func(MachineProbe, string) (MachineProbe, error)
 
 	faultReasons              []string
 	faultMatcher              DeviceFaultMatcher
@@ -61,8 +59,7 @@ func init() {
 			autoUnifiedMemory: true, isolateTiers: true, multipleDevices: true, unifiedProcessAdmission: true,
 			attemptMemory:  cudaAttemptDeviceMemory,
 			nativeReadRoot: "/proc/driver/nvidia/gpus", isolationPresence: "dev/nvidiactl",
-			visibleDevicesVariable: "CUDA_VISIBLE_DEVICES", accessNodes: "/dev/nvidia[0-9]*",
-			detect: detectCUDAAccelerator, inventory: cudaAccelerators, liveFreeMemory: cudaFreeMemory,
+			visibleDevicesVariable: "CUDA_VISIBLE_DEVICES", detect: detectCUDAAccelerator, inventory: cudaAccelerators, liveFreeMemory: cudaFreeMemory,
 			nativeNodes: cudaDeviceNodes, verifyCPUIsolation: verifyCUDASelectNone, fingerprint: cudaFingerprint, faultReasons: []string{"device_fault_nvidia_xid"},
 			faultMatcher: cudaKernelFault, allocationFault: cudaAllocationKernelFault, healthName: "nvidia-smi recovery action", health: cudaDeviceHealth,
 		},
@@ -71,8 +68,7 @@ func init() {
 			telemetryPendingSource: "XPU telemetry not yet sampled",
 			fixedMemoryDefault:     true, optionalIntegratedRuntime: true, isolateTiers: true, multipleDevices: true, deviceHostMemory: true, repeatedTeardownAttention: true,
 			attemptMemory: xpuAttemptDeviceMemory, isolationPresence: "dev/dri/renderD*",
-			visibleDevicesVariable: "ZE_AFFINITY_MASK", runtimeSelectorPrefix: "level_zero:", accessNodes: "/dev/dri/renderD*",
-			detect: detectXPUAccelerator, inventory: xpuAccelerators, prepareServiceProbe: xpuServiceProbe,
+			visibleDevicesVariable: "ZE_AFFINITY_MASK", runtimeSelectorPrefix: "level_zero:", detect: detectXPUAccelerator, inventory: xpuAccelerators,
 			nativeNodes: xpuDeviceNodes, verifyCPUIsolation: verifyXPUSelectNone, fingerprint: xpuFingerprint, faultReasons: []string{"device_fault_xe", "device_fault_i915"},
 			faultMatcher: intelKernelFault, healthName: "xpu-smi health", health: xpuDeviceHealth,
 			healthReport: MachineProbe.XPUHealthReport, telemetry: Worker.sampleXPUTelemetry,
