@@ -22,7 +22,6 @@ func recoverableFailedCheckpoint(j *Job) bool {
 	legacyNAS := !j.FileTransport && j.Checkpoint != "" && checkpointResumeFloor(j) > 0
 	save := bestFileCheckpoint(j)
 	storedFiles := j.FileTransport && save != nil && save.Generation > 0 &&
-		(j.FileReclamation == nil || !j.FileReclamation.LegacyCheckpointsExpired) &&
 		(!j.Spec.localFirst() || !j.FilesExpired)
 	if !legacyNAS && !storedFiles {
 		return false
@@ -45,7 +44,7 @@ func (q *Queue) reopenFailedCheckpoint(j *Job) {
 	j.Machine, j.Session = "", ""
 	j.FinishedAt, j.AssignedAt = nil, nil
 	j.WaitingSince = q.clock.Now()
-	j.FilesExpired, j.FileReclamation = false, nil
+	j.FilesExpired = false
 }
 
 func (q *Queue) pauseExhaustedCheckpointRetry(j *Job) bool {

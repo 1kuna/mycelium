@@ -66,8 +66,6 @@ type state struct {
 	JobInputUploads map[string]time.Time `json:"job_input_uploads,omitempty"`
 	// Internally created bundles remain eligible after their last reference goes.
 	BundleUploads map[string]time.Time `json:"bundle_uploads,omitempty"`
-	// Expired blob cleanup survives removal of its job/key answer, deduplicated by hash.
-	RetiredJobFiles map[string]bool `json:"retired_job_files,omitempty"`
 	// The token of this database's file reference table (file_references.go).
 	FileReferences string `json:"file_references,omitempty"`
 	// The jobs startup loads: live work and settled jobs still owing work
