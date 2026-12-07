@@ -444,7 +444,9 @@ func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
 			if !j.Spec.Needs.cpuOnly() && !m.UnifiedMemory {
 				cardLower = e.exact[card].Lower
 			}
-			if (allowance <= 0 || 2*lower <= allowance) && (cardLower == 0 || 2*cardLower <= m.TotalMemoryGB) {
+			// R5 caps the doubled retry at the pool: it can do better while
+			// the measured lower bound is below what the pool holds.
+			if (allowance <= 0 || lower < allowance) && (cardLower == 0 || cardLower < m.TotalMemoryGB) {
 				q.requeue(j, memoryPressureCause, false)
 				return
 			}
@@ -457,7 +459,7 @@ func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
 		return
 	}
 	j.State, j.DiagnosticCode = "failed", "memory_capacity"
-	j.Reason = fmt.Sprintf("memory_capacity: %.3f GiB measured under memory pressure, and the retry charge exceeds every eligible memory pool", largestLowerBound)
+	j.Reason = fmt.Sprintf("memory_capacity: %.3f GiB measured under memory pressure fills every eligible memory pool", largestLowerBound)
 }
 
 // HostRAMGate pairs the physical read with the worker's competing custody at

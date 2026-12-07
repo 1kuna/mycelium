@@ -739,8 +739,9 @@ remote workers and shared-queue members are left in place. Check the worker's
 disk inventory for the free-space change and confirm a fresh check-in.
 
 Model snapshot admission and worker cache trim reclaim entries without job
-references. Running, queued and paused jobs (including released resumable
-jobs) keep their snapshots, as do local readers, builders and attempt pins.
+references. Running and stopping attempts, unreleased attempts, host releases
+and preparation plans keep their snapshots, as do local readers, builders and
+attempt pins. Queued and paused jobs fetch their snapshots again when placed.
 When a snapshot blocks admission, the refusal records its key and referencing
 job IDs.
 
