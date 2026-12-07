@@ -37,7 +37,6 @@ type HealthAlert struct {
 	At          time.Time        `json:"at"` // current episode's opening
 	Delivered   bool             `json:"delivered"`
 	Mount       *HostMountHealth `json:"mount,omitempty"`
-	Stall       *AttemptStall    `json:"stall,omitempty"`
 	// Record fields.
 	State           string     `json:"state,omitempty"` // "open" or "closed"
 	FirstAt         *time.Time `json:"first_at,omitempty"`
@@ -69,9 +68,9 @@ type healthDelivery struct {
 }
 
 // healthNotifyKinds are the host-level problems the notifier receives (MY-49):
-// a host, its worker, its storage or its devices needs someone. Efficiency,
-// recipe, job, project and queue-load findings, and advisory mount slowness
-// (host_mount_unavailable escalates a real stall), stay in status only.
+// a host, its worker, its storage or its devices needs someone. Advisory
+// mount slowness (host_mount_unavailable escalates a real stall), staging
+// refusals and infrastructure-loss streaks stay in status only.
 var healthNotifyKinds = []string{
 	"host_degraded", "host_unhealthy_or_stale", "worker_stale_flapping", "worker_reports_missing",
 	"host_mount_unavailable", "host_mount_action_required", "host_disk_exhaustion_forecast",
@@ -359,25 +358,6 @@ func (q *Queue) detectHealth() {
 	}
 	q.detectIncidentHealth()
 	q.detectAttemptEndingHealth()
-}
-func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome) {
-	if j.Spec.Priority != "production" || ignoredAttemptHealth(j, outcome) {
-		return
-	}
-	timeout := func(c *RuntimeCause) bool { return c != nil && c.Class == "timeout" }
-	if !outcome.lossAlert && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
-		return
-	}
-	if outcome.Attempt <= j.LastHealthAlertAttempt {
-		return
-	}
-	q.touchJob(j.ID)
-	j.LastHealthAlertAttempt = outcome.Attempt
-	host := outcome.Machine
-	if m := q.s.Machines[outcome.Machine]; m != nil {
-		host = hostID(m)
-	}
-	q.appendHealthAlert(HealthAlert{Kind: "production_attempt_lost", Host: host, JobID: j.ID, Attempt: outcome.Attempt})
 }
 
 // ConfigureHealthNotifier validates the operator's local executable. It reuses

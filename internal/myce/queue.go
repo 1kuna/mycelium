@@ -99,7 +99,6 @@ type state struct {
 	HostReleases     map[string]HostRelease       `json:"host_releases,omitempty"`
 	BatchReleases    map[string]batchRelease      `json:"batch_releases,omitempty"`
 	UsageMaintenance time.Time                    `json:"usage_maintenance,omitempty"`
-	ProductionStarts []ProductionStart            `json:"production_starts,omitempty"`
 	Policies         map[string]ProjectPolicy     `json:"project_policies,omitempty"`
 	// Project-owned production approvals by machine kind (MY-51, #1503); nil
 	// until converted from the host form below.
@@ -110,7 +109,6 @@ type state struct {
 	FairUsageVersion int                  `json:"fair_usage_version,omitempty"`
 	FairUsage        map[string]FairUsage `json:"fair_usage,omitempty"`
 	UsageAt          time.Time            `json:"usage_at,omitempty"`
-	Preemptions      []Preemption         `json:"preemptions,omitempty"`
 
 	// Per adapter entry without targets (#853): recipe, proven and skipped types.
 	EntryCoverage map[string]entryCoverageRecord `json:"entry_coverage,omitempty"`
@@ -172,9 +170,7 @@ type Queue struct {
 	cancellationMembersByParent map[string][]*Job
 
 	requestLatencies                requestLatencies
-	requestHealth                   requestHealth
 	rejectedRequests                rejectedRequests
-	requestHealthAt                 time.Time
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string
 	completionPending               map[string]struct{}       // Terminal jobs with an undelivered queue webhook, protected by q.mu.
@@ -1119,10 +1115,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 
 const queueRestartLossReason = "queue restart grace expired before worker reconciliation"
 
-func workerLossReason(why string) bool {
-	return why == queueRestartLossReason || strings.HasPrefix(why, "machine quiet for ")
-}
-
 func (q *Queue) retry(j *Job, why string) {
 	q.touchJob(j.ID)
 	if wallTimeStopped(j) && !cancelled(j) {
@@ -1157,7 +1149,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	maintenance := plannedMaintenanceStop(j)
 	// Snapshot identity before requeue clears it, including loss without a result.
 	outcome := attemptOutcome(j, Result{Interrupted: true, PoliteStop: historyPlannedStop(j), PriorityStop: priorityStop(j)})
-	outcome.lossAlert = chargeInfrastructure && workerLossReason(why)
 	q.recordAttemptMemory(j, Result{Interrupted: true})
 	defer func() { q.recordAttemptOutcome(j, outcome) }()
 	if cancelled(j) {
@@ -1333,7 +1324,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		return queueStopping()
 	}
 	requestCtx := requestContext(requestContexts)
-	traffic := q.requestHealth.snapshot(q.clock.Now())
 
 	// File-store health belongs to existing maintenance, not every control
 	// transaction. Snapshot under the lock, then perform bounded I/O outside it.
@@ -1360,16 +1350,17 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		if cpu.at.After(q.controlCPU.at) {
 			q.controlCPU = cpu
 		}
-		q.applyRequestHealth(traffic)
 		q.observeHealth("queue-files", !fileAvailable, delay, HealthAlert{Kind: "checkpoint_store_unavailable", Store: "queue-file-store"})
 		q.maintain()
 		q.settleMaintenance()
 		// Bookkeeping belongs to the tick, not to every worker or client
 		// commit: usage samples and health diagnostics.
-		// The previous release kept job-target and recipe alerts open; the
-		// job's plan reason carries both now. Remove after one release (MY-42).
+		// The previous release kept conditions for alerts that no longer
+		// open: job target, recipe, stall, update failure, queue overload,
+		// client flood and reservation readiness. Their records close with
+		// them. Remove after one release (MY-42).
 		for key := range q.s.Health.Conditions {
-			if strings.HasPrefix(key, "target/") || strings.HasPrefix(key, "recipe/") {
+			if slices.ContainsFunc([]string{"target/", "recipe/", "stalled/", "update/", "queue-overload", "client-flood/", "reservation-never-ready/"}, func(p string) bool { return strings.HasPrefix(key, p) }) {
 				delete(q.s.Health.Conditions, key)
 			}
 		}
@@ -2020,7 +2011,7 @@ func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot,
 		return err
 	})
 	if err == nil {
-		out.Usage, err = q.usageSnapshot(out.Now.Add(-7*24*time.Hour), ctx)
+		out.Usage, err = readUsage(ctx, q.usageReader, out.Now)
 	}
 	return out, err
 }
@@ -2236,9 +2227,6 @@ func (q *Queue) markStarted(j *Job) {
 			since = *j.Dependency.ReadyAt
 		}
 		j.StartLatencySeconds = now.Sub(since.Round(0)).Seconds()
-		if j.Spec.Priority == "production" {
-			q.s.ProductionStarts = append(q.s.ProductionStarts, ProductionStart{At: now, Job: j.ID, Seconds: j.StartLatencySeconds})
-		}
 	}
 }
 func (q *Queue) Started(r Result, requestContexts ...context.Context) error {

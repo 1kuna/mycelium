@@ -23,8 +23,9 @@
   action when available.
 - Everything else is the queue's JSON, printed as it arrives. `--json` is the
   compact view (`CompactStatus`); `--sections jobs,machines` prints only those
-  sections; `--history` returns retained state (`Snapshot`), or the job's
-  whole record with a job ID.
+  sections, with current machine state only; `--history` returns retained
+  state (`Snapshot`) including health baselines and fault evidence, or the
+  job's whole record with a job ID.
 - Active startup windows show the time left to start alongside the placement
   reason. Compact JSON carries `start_by`, `start_window`,
   `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.
@@ -88,11 +89,10 @@ reports or is confirmed gone.
 accelerator and CPU pool hours `busy`, `busy_with_work_waiting`,
 `idle_with_work_waiting`, `idle_no_demand`, `held` and `unknown`, with the
 cause of waiting where known (memory, CPU, disk, staging, storage,
-preparation, target, maintenance, fairness).
-
-`myce status --sections storage` reports `idle_history_storage` with
-the idle-history database size in bytes, SQLite free pages, their total in
-bytes (`free_page_bytes`), and the separate WAL size in bytes.
+preparation, target, maintenance, fairness). Its totals are MY-52's first
+and third measures: `idle_card_hours_while_work_waited` and
+`non_production_gpu_busy_share`, the busy share of accelerator time outside
+production work.
 
 ## Attempt publication timings
 

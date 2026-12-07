@@ -273,7 +273,6 @@ func (q *Queue) expireStartDeadline(j *Job, now time.Time) {
 	for i := range j.Copies {
 		j.Copies[i].Recoverable = false
 	}
-	outcome.lossAlert = !executionExpired && expired(j.Spec.StartBy, now)
 	// Public receipts deliberately redact internal placement detail. Keep
 	// one queue-local diagnostic even when no attempt was ever assigned.
 	event := "production_start_failed"

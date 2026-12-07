@@ -116,7 +116,7 @@ func (q *Queue) accountFairHistory(from, now time.Time) {
 		}
 		// Retain a still-custodied allocation's covered age even when its
 		// worker is unreported. Unknown time adds neither age nor usage.
-		for _, r := range q.deviceUsage(m) {
+		for _, r := range q.targetUsage(m) {
 			if r.Fair <= 0 || r.Project == "" {
 				continue
 			}
