@@ -596,7 +596,6 @@ type Job struct {
 	FileCheckpoints           map[int]FileCheckpoint       `json:"file_checkpoints,omitempty"`
 	ResumeFiles               *FileCheckpoint              `json:"resume_files,omitempty"`
 	FilesExpired              bool                         `json:"files_expired,omitempty"`
-	FileReclamation           *FileReclamation             `json:"file_reclamation,omitempty"`
 	OutputRefs                FileManifest                 `json:"output_refs,omitempty"`
 	MemoryEnvelope            *JobMemoryEnvelope           `json:"memory_envelope,omitempty"`
 	Memory                    *MemoryPools                 `json:"memory,omitempty"`

@@ -423,7 +423,10 @@ func TestWriteGroupKeepsRunningAttemptsUnderHistoryContention(t *testing.T) {
 }
 
 // A history sweep cancelled behind a writer returns promptly and writes
-// nothing; the next sweep leaves the summary and removes the record.
+// nothing; the next sweep leaves the summaries and removes the records. A
+// succeeded record with files goes too once its files expire: expiry once
+// waited on a reclamation mark nothing wrote, so those records never went
+// (#2821).
 func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	q, clock := fixture(t)
 	if err := q.ConfigureLogRetention(0); err != nil {
@@ -433,10 +436,27 @@ func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	if err := q.Cancel(j.ID); err != nil {
 		t.Fatal(err)
 	}
+	if err := q.ConfigureFileStore(t.TempDir(), 128<<20, true); err != nil {
+		t.Fatal(err)
+	}
+	submit(t, q, spec("experiment"))
+	done := check(t, q, machine("worker", "fake"), nil).Job
+	if err := q.Complete(result(done, true)); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.update(func() error {
+		q.touchJob(done.ID).OutputRefs = FileManifest{"out.bin": {SHA256: strings.Repeat("a", 64), SizeBytes: 1}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	clock.Advance(jobRecordRetention + time.Second)
 	check(t, q, machine("worker", "fake"), nil)
+	if !testJob(q, done.ID).FilesExpired {
+		t.Fatal("files did not expire")
+	}
 	summaries := func() (n int) {
-		if err := q.db.QueryRow("SELECT count(*) FROM job_summaries WHERE id=?", j.ID).Scan(&n); err != nil {
+		if err := q.db.QueryRow("SELECT count(*) FROM job_summaries WHERE id IN (?,?)", j.ID, done.ID).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
@@ -455,8 +475,8 @@ func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	if err := q.pruneJobHistory(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if summaries() != 1 || testJob(q, j.ID) != nil {
-		t.Fatalf("sweep after cancellation: summaries=%d retained=%t", summaries(), testJob(q, j.ID) != nil)
+	if summaries() != 2 || testJob(q, j.ID) != nil || testJob(q, done.ID) != nil {
+		t.Fatalf("sweep after cancellation: summaries=%d retained=%t/%t", summaries(), testJob(q, j.ID) != nil, testJob(q, done.ID) != nil)
 	}
 }
 
