@@ -77,22 +77,10 @@ func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 		recoverableFailedCheckpoint(j) ||
 		now.Sub(*j.FinishedAt) < jobRecordRetention ||
 		j.Spec.ExtensionCheck != nil || // Native qualification reads the accepted check job.
-		q.recordKeepsFiles(id, j) ||
+		hasJobFiles(j) && !j.FilesExpired || // File retention sets FilesExpired.
 		!q.records.logs.scheduled[id].IsZero() ||
 		q.retainsLegacyCheckpoint(j) ||
 		len(q.records.dependents[id]) > 0
-}
-
-// recordKeepsFiles reports whether the record's file reference rows keep any
-// digest. Once its file retention ends they name expired files only, and the
-// store sweep frees whatever no other record keeps after the record goes.
-func (q *Queue) recordKeepsFiles(id string, j *Job) bool {
-	for _, r := range jobFileReferences(j, q.fileReferencePending[id]) {
-		if r.kept {
-			return true
-		}
-	}
-	return false
 }
 
 // pruneJobHistory expires a bounded batch per maintenance pass. Settled rows

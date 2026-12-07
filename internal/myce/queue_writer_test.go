@@ -424,9 +424,10 @@ func TestWriteGroupKeepsRunningAttemptsUnderHistoryContention(t *testing.T) {
 
 // A history sweep cancelled behind a writer returns promptly and writes
 // nothing; the next sweep leaves the summaries and removes the records. A
-// succeeded record with files goes too once its files expire: expiry once
-// waited on a reclamation mark nothing wrote, so those records never went
-// (#2821).
+// succeeded record with files and a frozen extension bundle goes too once its
+// files expire. Expiry once waited on a reclamation mark nothing wrote, and a
+// fix that read the record's reference rows waited on the bundle snapshot's
+// row, which is always kept (#2821).
 func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	q, clock := fixture(t)
 	if err := q.ConfigureLogRetention(0); err != nil {
@@ -445,7 +446,9 @@ func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := q.update(func() error {
-		q.touchJob(done.ID).OutputRefs = FileManifest{"out.bin": {SHA256: strings.Repeat("a", 64), SizeBytes: 1}}
+		d := q.touchJob(done.ID)
+		d.OutputRefs = FileManifest{"out.bin": {SHA256: strings.Repeat("a", 64), SizeBytes: 1}}
+		d.Extensions = []Extension{{Name: "x", FilesRef: &FileRef{SHA256: strings.Repeat("b", 64), SizeBytes: 1}}}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
