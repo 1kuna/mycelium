@@ -85,9 +85,6 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 			if e = q.ConfigureFleetService(c); e != nil {
 				return e
 			}
-			if !shared {
-				q.retiredModelCache = colocatedModelCache(c)
-			}
 		}
 
 		if err = q.ConfigureFileRetention(c.FileRetention); err != nil {

@@ -252,9 +252,6 @@ func (q *Queue) sweepFileStore(ctx context.Context) error {
 		store.sweepCost = q.clock.Now().Sub(started)
 		store.sweepAt = q.clock.Now().Add(100 * store.sweepCost)
 	}()
-	if err := q.trimRetiredModelCache(ctx, q.retiredModelCache); err != nil {
-		log.Printf("retired model cache trim deferred error=%q", err)
-	}
 	// Unlinking is irreversible, so a reference that cannot be read keeps
 	// the bytes until the next sweep.
 	live := func(hash string) bool {

@@ -745,7 +745,7 @@ func compactMachine(m *Machine) Machine {
 	c.Devices = slices.Clone(m.Devices)
 	for i := range c.Devices {
 		d := &c.Devices[i]
-		d.FaultEvidence, d.ExtensionReports, d.RetiredModels, d.Releases, d.Attempts = nil, nil, nil, nil, nil
+		d.FaultEvidence, d.ExtensionReports, d.Releases, d.Attempts = nil, nil, nil, nil
 	}
 	if m.HostHealth != nil {
 		h := *m.HostHealth
@@ -781,7 +781,7 @@ func (v *Queue) statusMachine(source, m *Machine) Machine {
 	if a := machineAvailability(m); a != nil && !a.Available {
 		c.AdmissionReason = a.Reason
 	}
-	c.ReservedMemoryGB, c.MemoryUsedGB, c.retiredModelReports = 0, 0, retiredModelReports{} // Used is total − free.
+	c.ReservedMemoryGB, c.MemoryUsedGB = 0, 0 // Used is total − free.
 	return c
 }
 

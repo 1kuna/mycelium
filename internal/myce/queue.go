@@ -195,7 +195,6 @@ type Queue struct {
 	fileReferenceRevision      uint64
 	fileReferenceSums          map[string]uint64 // Holder -> fileReferenceSum of its committed rows.
 	fileReferencePending       map[string]bool   // releasePendingJobs at the last commit.
-	retiredModelCache          string            // Installed single queue's colocated worker cache.
 	environmentRevision        uint64
 	fileCollection             sync.Mutex // One job-file collection pass at a time; never held by requests.
 	fileRetention              time.Duration
