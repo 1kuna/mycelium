@@ -176,7 +176,7 @@ func (q *Queue) workObservationKey(j *Job) (*ObservationKey, string) {
 		return nil, "owner availability withdrawn"
 	}
 	if plainCommandWork(j.Spec) {
-		key, reason := referenceObservationKey(Extension{}, m, WorkReference{}, profileMemoryIdentity(j), j.Spec.Needs, j.Spec.Args, j.Spec.Program, component, hardware)
+		key, reason := referenceObservationKey(Extension{}, m, WorkReference{}, profileMemoryIdentity(j), j.Spec.Needs, j.Spec.Args, component, hardware)
 		key.Environment = environmentKey(j, m)
 		return key, reason
 	}
@@ -192,7 +192,7 @@ func (q *Queue) workObservationKey(j *Job) (*ObservationKey, string) {
 	if !ok || j.Spec.ExtensionCheck == nil && ref.InputShape != j.Spec.Workload.InputShape {
 		return nil, "input shape has no matching reference"
 	}
-	key, reason := referenceObservationKey(*e, m, ref, j.Spec.workType(), j.Spec.Needs, j.Spec.Args, j.Spec.Program, component, hardware)
+	key, reason := referenceObservationKey(*e, m, ref, j.Spec.workType(), j.Spec.Needs, j.Spec.Args, component, hardware)
 	if key != nil {
 		key.Check = j.Spec.ExtensionCheck != nil
 	}
@@ -219,7 +219,7 @@ func profileMemoryIdentity(j *Job) string {
 func profileMemoryIdentityForConfiguration(j *Job, configuration string) string {
 	if configuration == "" {
 		s := j.Spec
-		configuration = memoryConfiguration(s.Needs, s.Args, s.Program)
+		configuration = memoryConfiguration(s.Needs, s.Args)
 	}
 	if j.planningMemoryIdentity != "" && j.planningMemoryConfiguration == configuration {
 		return j.planningMemoryIdentity
@@ -235,7 +235,7 @@ func (j *Job) preparePlanningIdentities() {
 		return
 	}
 	s := j.Spec
-	configuration := memoryConfiguration(s.Needs, s.Args, s.Program)
+	configuration := memoryConfiguration(s.Needs, s.Args)
 	j.planningMemoryIdentity = plainMemoryIdentity(j, configuration)
 	j.planningMemoryConfiguration = configuration
 }
@@ -264,7 +264,7 @@ func plainMemoryIdentity(j *Job, configuration string) string {
 	}{s.Project, s.Name, configuration, s.Run, s.Environment, j.EnvironmentRecipes, inputs})
 }
 
-func referenceObservationKey(e Extension, m *Machine, ref WorkReference, work string, needs ResourceNeeds, args []string, program *Program, component, hardware string) (*ObservationKey, string) {
+func referenceObservationKey(e Extension, m *Machine, ref WorkReference, work string, needs ResourceNeeds, args []string, component, hardware string) (*ObservationKey, string) {
 	power, mode := "", ""
 	if p := m.CapabilityProfile; p != nil && p.Availability != nil {
 		power, mode = p.Availability.Signals.Power, p.Availability.Mode
@@ -281,8 +281,8 @@ func referenceObservationKey(e Extension, m *Machine, ref WorkReference, work st
 		Arguments                                     string
 	}{needs, m.CPUReserveCores, m.configuredCPUAllowance(), m.EffectiveHostMemoryBudgetGB, m.TotalMemoryGB, m.ReservedMemoryGB, power, mode, identityHash(struct {
 		Args    []string
-		Program *Program
-	}{args, program})})
+		Program any // Always nil since program jobs were removed; it keeps learned identities byte-identical.
+	}{args, nil})})
 	return &ObservationKey{Work: work, ExtensionDigest: e.Digest, Target: machineTarget(m), Reference: ref,
 		Host: hostID(m), Component: component, Hardware: hardware, Fingerprint: m.ExtensionFingerprint,
 		Environment: extensionEnvironmentIdentity(e, m), Allowance: observationAllowance(m), Configuration: configuration, Concurrency: 1, BatchSize: 1}, ""

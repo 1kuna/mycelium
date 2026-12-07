@@ -347,13 +347,6 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 						r.VariantDigest = identityHash(e)
 					}
 					selected := Spec{Extension: extensionKey(*e), ExtensionDigest: e.Digest, Project: req.Project, Class: e.DefaultClass, Resumable: e.Resumable}
-					if len(e.Variants) == 0 {
-						if len(e.Kinds) > 0 {
-							selected.Kind = e.Kinds[0]
-						} else if len(e.ProgramTypes) > 0 {
-							selected.Program = &Program{Type: e.ProgramTypes[0]}
-						}
-					}
 					h.Work = portabilityWorkID(selected.workType())
 					h.Prepared = "not prepared"
 					h.Qualification = "not qualified"

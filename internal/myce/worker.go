@@ -1061,11 +1061,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		env["MYCE_CHECKPOINT_INTERRUPTION_SECONDS"] = strconv.FormatFloat(j.CheckpointInterruptionSeconds, 'g', -1, 64)
 	}
 	env["MYCE_PROGRESS_FILE"] = applicationProgressFile(s.dir, j)
-	if j.Spec.Program != nil {
-		env["MYCE_USAGE_FILE"] = programUsageFile(s.dir, identity)
-	} else {
-		delete(env, "MYCE_USAGE_FILE")
-	}
+	delete(env, "MYCE_USAGE_FILE")
 	delete(env, "MYCE_TOKEN")
 	jobCPUEnvironment(env, w.Machine.SharedHost, j.Spec.Needs.cores())
 	// TMPDIR is worker-owned, even when run.env or activation supplied one.
@@ -1459,10 +1455,6 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		// Payload success is independent of physical release. Uncertain cleanup
 		// retains custody while normal output checks and publication proceed.
 		result.Success = oomErr == nil && launchErr == nil && waitErr == nil && syncErr == nil && closeErr == nil
-		if j.Spec.Program != nil {
-			collectProgramUsage(&result, cmd.ProcessState, programUsageFile(s.dir, identity))
-			result.OutOfMemory = result.OutOfMemory || (oomErr != nil && strings.HasPrefix(ceilingDiagnostic(oomErr.Error(), ""), "exceeded its "))
-		}
 		if errors.Is(oomErr, errMemoryPoolExhausted) {
 			result.ExecutionCause = &RuntimeCause{Operation: "command", Class: "memory_pressure"}
 			result.Interrupted = true

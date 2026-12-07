@@ -143,7 +143,7 @@ func pooledEvidenceKeyForExtension(j *Job, m *Machine, extension *Extension) (me
 	if j.Spec.Needs.cpuOnly() {
 		target.Platform = "cpu"
 	}
-	configuration := memoryConfiguration(j.Spec.Needs, j.Spec.Args, j.Spec.Program)
+	configuration := memoryConfiguration(j.Spec.Needs, j.Spec.Args)
 	key := ObservationKey{Concurrency: 1, BatchSize: 1}
 	identity := *j
 	if j.Spec.extensionJob() {

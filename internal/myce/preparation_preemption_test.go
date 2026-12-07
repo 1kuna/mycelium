@@ -41,7 +41,7 @@ func TestProductionPreparationYieldsLowerTier(t *testing.T) {
 				if err := q.AddExtension(extension); err != nil {
 					t.Fatal(err)
 				}
-				demandSpec = Spec{Name: "cold extension", Project: "production-fixture", Class: "production", Kind: "sample"}
+				demandSpec = Spec{Name: "cold extension", Project: "production-fixture", Class: "production", Extension: "sample"}
 			}
 			if err := q.ConfigureHosts(map[string]HostPolicy{hostID(&m): {ProductionHold: true, ProductionHoldScope: "device"}}); err != nil {
 				t.Fatal(err)

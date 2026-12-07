@@ -162,7 +162,6 @@ func TestSubmitExactExtensionNotifiesOnCancellation(t *testing.T) {
 version: '1'
 purpose: Test exact extension submission.
 platforms: [cpu]
-kinds: [sample]
 run: [sh, -c, 'exit 0']
 `), 0600); err != nil {
 		t.Fatal(err)

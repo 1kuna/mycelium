@@ -53,8 +53,6 @@ type Extension struct {
 	Version           string                                  `json:"version" yaml:"version"`
 	Purpose           string                                  `json:"purpose" yaml:"purpose"`
 	Platforms         []string                                `json:"platforms" yaml:"platforms"`
-	Kinds             []string                                `json:"kinds,omitempty" yaml:"kinds,omitempty"`
-	ProgramTypes      []string                                `json:"program_types,omitempty" yaml:"program_types,omitempty"`
 	MemoryGB          float64                                 `json:"memory_gb" yaml:"memory_gb"`
 	HostMemoryGB      float64                                 `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
 	Resumable         bool                                    `json:"resumable,omitempty" yaml:"resumable,omitempty"`
@@ -84,11 +82,6 @@ type ExtensionBaseline struct {
 	Native    string  `json:"native" yaml:"native"`
 	Variation string  `json:"variation" yaml:"variation"`
 }
-type Program struct {
-	Type string   `json:"type" yaml:"type"`
-	File string   `json:"file" yaml:"file"` // local name in inputs, never a machine path
-	Args []string `json:"args,omitempty" yaml:"args,omitempty"`
-}
 type SizeHint struct {
 	MemoryGB     float64 `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
 	HostMemoryGB float64 `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
@@ -109,30 +102,18 @@ func safeRelative(p string) bool {
 }
 func extensionKey(e Extension) string { return e.Name + "@" + e.Version }
 func (s Spec) extensionJob() bool {
-	return s.Kind != "" || s.Program != nil || s.Extension != "" || s.ExtensionDigest != "" || s.ExtensionCheck != nil
+	return s.Extension != "" || s.ExtensionDigest != "" || s.ExtensionCheck != nil
 }
 func (s Spec) workType() string {
 	if s.ExtensionCheck != nil {
 		return s.ExtensionCheck.Work
 	}
-	if s.Program != nil {
-		return "program:" + s.Program.Type
-	}
-	if s.Kind != "" {
-		return "kind:" + s.Kind
-	}
 	name, _, _ := strings.Cut(s.Extension, "@")
 	return "extension:" + name
 }
 func (e Extension) handles(s Spec) bool {
-	if s.Kind == "" && s.Program == nil {
-		name, _, _ := strings.Cut(s.Extension, "@")
-		return name == e.Name
-	}
-	if s.Program != nil {
-		return slices.Contains(e.ProgramTypes, s.Program.Type)
-	}
-	return slices.Contains(e.Kinds, s.Kind)
+	name, _, _ := strings.Cut(s.Extension, "@")
+	return name == e.Name
 }
 func (e Extension) validate() error {
 	if err := ValidateNativeIsolation(e.Isolation, e.Reason); err != nil {
@@ -157,8 +138,8 @@ func (e Extension) validate() error {
 	if len(e.Variants) > 0 {
 		return e.validateVariants()
 	}
-	if !extensionName.MatchString(e.Name) || !extensionName.MatchString(e.Version) || e.Purpose == "" || len(e.Platforms) == 0 || len(e.Kinds)+len(e.ProgramTypes) == 0 || len(e.Run) == 0 || e.Run[0] == "" {
-		return errors.New("extension requires name, version, purpose, platforms, work types and run argv")
+	if !extensionName.MatchString(e.Name) || !extensionName.MatchString(e.Version) || e.Purpose == "" || len(e.Platforms) == 0 || len(e.Run) == 0 || e.Run[0] == "" {
+		return errors.New("extension requires name, version, purpose, platforms and run argv")
 	}
 	if !validMemoryValue(e.MemoryGB) || !validMemoryValue(e.HostMemoryGB) {
 		return errors.New("extension memory hints must be finite and nonnegative")
@@ -166,11 +147,6 @@ func (e Extension) validate() error {
 	for _, p := range e.Platforms {
 		if !validGPU(p) {
 			return fmt.Errorf("unknown extension platform %s", p)
-		}
-	}
-	for _, n := range append(slices.Clone(e.Kinds), e.ProgramTypes...) {
-		if !extensionName.MatchString(n) {
-			return errors.New("invalid extension work type")
 		}
 	}
 	if len(e.PlatformBaselines) > 0 && len(e.Baselines) > 0 {
@@ -203,15 +179,11 @@ func (e Extension) baseline(work, platform string) (ExtensionBaseline, bool) {
 
 func (e Extension) validateBaselines(baselines map[string]ExtensionBaseline) error {
 	for k, b := range baselines {
-		s := Spec{Kind: strings.TrimPrefix(k, "kind:")}
-		if strings.HasPrefix(k, "program:") {
-			s = Spec{Program: &Program{Type: strings.TrimPrefix(k, "program:")}}
-		} else if strings.HasPrefix(k, "extension:") {
-			s = Spec{Extension: strings.TrimPrefix(k, "extension:")}
-		} else if !strings.HasPrefix(k, "kind:") {
-			return errors.New("baseline key must be kind:NAME or program:TYPE")
+		name, ok := strings.CutPrefix(k, "extension:")
+		if !ok {
+			return errors.New("baseline key must be extension:NAME")
 		}
-		if !e.handles(s) || !safeRelative(b.Input) || !safeRelative(b.Output) || b.Native == "" || b.Variation == "" || !validMemoryValue(b.Absolute) || !validMemoryValue(b.Relative) {
+		if !e.handles(Spec{Extension: name}) || !safeRelative(b.Input) || !safeRelative(b.Output) || b.Native == "" || b.Variation == "" || !validMemoryValue(b.Absolute) || !validMemoryValue(b.Relative) {
 			return errors.New("baseline requires handled work, bundled input/output, native provenance and measured variation")
 		}
 		if b.Measure != "exact" && b.Measure != "numeric" {

@@ -173,19 +173,11 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 			key.Source = identityHash(jobInputFiles(j))
 		}
 	}
-	// Program bytes must not be confused with similarly sized input data.
-	programSource := FileRef{}
-	if s.Program != nil {
-		programSource = s.Files[s.Program.File]
-		if programSource.Validate() != nil {
-			return nil
-		}
-	}
 	key.Configuration = identityHash(struct {
 		Project                  string
 		Args                     []string
-		Program                  *Program
-		ProgramSource            FileRef
+		Program                  any     // Always nil since program jobs were removed; it keeps learned identities byte-identical.
+		ProgramSource            FileRef // Always zero, for the same reason.
 		Configuration            string
 		Env                      map[string]string
 		Outputs                  map[string]string
@@ -195,7 +187,7 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 		Diagnostics              *DiagnosticSpec
 		Models                   map[string]ModelSnapshot `json:"models,omitempty"`
 		WorkerData               string                   `json:"worker_data,omitempty"`
-	}{s.Project, s.Args, s.Program, programSource, memoryConfiguration(s.Needs, nil, nil), s.Run.Env, s.Outputs, s.Inputs, s.SharedInputs, s.Resumable, j.FileTransport, s.Diagnostics, s.ModelSnapshots, s.WorkerData})
+	}{s.Project, s.Args, nil, FileRef{}, memoryConfiguration(s.Needs, nil), s.Run.Env, s.Outputs, s.Inputs, s.SharedInputs, s.Resumable, j.FileTransport, s.Diagnostics, s.ModelSnapshots, s.WorkerData})
 
 	shape := map[string]int64{}
 	for name, ref := range jobInputFiles(j) {

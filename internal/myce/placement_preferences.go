@@ -71,7 +71,7 @@ func workerLocalPlacementPath(s Spec) string {
 			}
 		}
 	}
-	if slices.ContainsFunc(s.Args, local) || s.Program != nil && slices.ContainsFunc(s.Program.Args, local) {
+	if slices.ContainsFunc(s.Args, local) {
 		return "job arguments"
 	}
 	return ""

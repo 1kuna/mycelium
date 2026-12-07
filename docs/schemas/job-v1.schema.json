@@ -2015,15 +2015,6 @@
         "isolation": {
           "type": "string"
         },
-        "kinds": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
         "memory_gb": {
           "type": "number"
         },
@@ -2068,15 +2059,6 @@
         },
         "production_parity_required": {
           "type": "boolean"
-        },
-        "program_types": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
         },
         "purpose": {
           "type": "string"
@@ -5406,30 +5388,6 @@
       ],
       "type": "object"
     },
-    "Program": {
-      "properties": {
-        "args": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "file": {
-          "type": "string"
-        },
-        "type": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "type",
-        "file"
-      ],
-      "type": "object"
-    },
     "PublicationTimings": {
       "properties": {
         "completion_queue_seconds": {
@@ -6124,10 +6082,6 @@
           ],
           "x-contract": "diagnostic"
         },
-        "kind": {
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
         "logs": {
           "type": "string",
           "x-contract": "diagnostic"
@@ -6189,10 +6143,6 @@
         },
         "profile_memory": {
           "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "program": {
-          "$ref": "#/$defs/Program",
           "x-contract": "diagnostic"
         },
         "project": {

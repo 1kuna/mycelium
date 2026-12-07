@@ -178,8 +178,6 @@ type Spec struct {
 	SubmissionKey string            `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
 
 	Files            FileManifest           `json:"files,omitempty" yaml:"files,omitempty"`
-	Kind             string                 `json:"kind,omitempty" yaml:"kind,omitempty"`
-	Program          *Program               `json:"program,omitempty" yaml:"program,omitempty"`
 	Args             []string               `json:"args,omitempty" yaml:"args,omitempty"`
 	SizeHint         SizeHint               `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
 	MemoryLimitGB    *float64               `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
@@ -344,8 +342,8 @@ func (s Spec) Validate() error {
 		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
-		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
+	if !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
+		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require an extension job"))
 	}
 	// A missing figure is estimated by the queue, not a
 	// static error: the CLI cannot see that local policy (#585).

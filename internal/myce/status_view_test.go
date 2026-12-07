@@ -26,7 +26,7 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := placementMachine("test-hypha", "unified", 16, 16, e)
-	m.ExtensionReports = []ExtensionReport{{Name: e.Name, Version: e.Version, Digest: e.Digest, Work: "kind:sample", Platform: "fake", Reason: "synthetic-private-secret /private/example"}}
+	m.ExtensionReports = []ExtensionReport{{Name: e.Name, Version: e.Version, Digest: e.Digest, Work: "extension:sample", Platform: "fake", Reason: "synthetic-private-secret /private/example"}}
 	m.LastSeen = c.Now()
 	if err := setMaintenance(t, q, hostID(&m), "disable"); err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 	}
 	// Stored commands and extension contents remain intact for execution.
 	for _, j := range q.s.Jobs {
-		if j.Spec.Kind == "" && j.Spec.Run.Env["PASSWORD"] != "synthetic-private-secret" {
+		if j.Spec.Run.Env["PASSWORD"] != "synthetic-private-secret" {
 			t.Fatal("status mutated job")
 		}
 	}

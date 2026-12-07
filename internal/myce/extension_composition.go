@@ -45,11 +45,6 @@ func (e Extension) validateVariants() error {
 	if len(e.Run) > 0 || len(e.Platforms) > 0 || e.MemoryGB != 0 || e.HostMemoryGB != 0 || len(e.Setup) > 0 || len(e.Check) > 0 || len(e.Baselines) > 0 || len(e.PlatformBaselines) > 0 {
 		return errors.New("variants are complete recipes; do not mix legacy execution fields with variants")
 	}
-	for _, n := range append(slices.Clone(e.Kinds), e.ProgramTypes...) {
-		if !extensionName.MatchString(n) {
-			return errors.New("invalid extension work type")
-		}
-	}
 	seen := map[ExecutionTarget]bool{}
 	for _, v := range e.Variants {
 		if err := e.validateQuality(v.Quality); err != nil {
@@ -198,9 +193,6 @@ func (q *Queue) resolveExplicitExtension(s *Spec) ([]Extension, error) {
 	for key, e := range q.s.Extensions {
 		name, _, versioned := strings.Cut(s.Extension, "@")
 		if s.Extension != "" && (versioned && key != s.Extension || !versioned && e.Name != name) || s.ExtensionDigest != "" && e.Digest != s.ExtensionDigest {
-			continue
-		}
-		if (s.Kind != "" || s.Program != nil) && !e.handles(*s) {
 			continue
 		}
 		matches = append(matches, e)

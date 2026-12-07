@@ -44,17 +44,15 @@ type Variant struct {
 	References   map[string]myce.WorkReference     `yaml:"references,omitempty"`
 }
 type Entry struct {
-	myce.Spec    `yaml:",inline"`
-	Source       jobfiles.Source   `yaml:"source,omitempty"`
-	Checks       Checks            `yaml:"checks,omitempty"`
-	MemoryClass  string            `yaml:"memory_class,omitempty"`
-	Variants     []Variant         `yaml:"variants,omitempty"`
-	Version      string            `yaml:"version,omitempty"`
-	Purpose      string            `yaml:"purpose,omitempty"`
-	Kinds        []string          `yaml:"kinds,omitempty"`
-	ProgramTypes []string          `yaml:"program_types,omitempty"`
-	Assets       myce.FileManifest `yaml:"assets,omitempty"`
-	Notes        string            `yaml:"notes,omitempty"`
+	myce.Spec   `yaml:",inline"`
+	Source      jobfiles.Source   `yaml:"source,omitempty"`
+	Checks      Checks            `yaml:"checks,omitempty"`
+	MemoryClass string            `yaml:"memory_class,omitempty"`
+	Variants    []Variant         `yaml:"variants,omitempty"`
+	Version     string            `yaml:"version,omitempty"`
+	Purpose     string            `yaml:"purpose,omitempty"`
+	Assets      myce.FileManifest `yaml:"assets,omitempty"`
+	Notes       string            `yaml:"notes,omitempty"`
 	// Plain-command pieces (#1341): see adapter_pieces.go.
 	Pieces []Piece `yaml:"pieces,omitempty"`
 	// Legacy native recipes are converted to exact variants. These shared fields
@@ -189,8 +187,8 @@ func ValidateEntry(e Entry) error {
 	if s.After != nil && s.FanOut != nil && s.After.Piece != "" {
 		return errors.New("fan_out consumers require the whole parent (omit after.piece)")
 	}
-	if s.After != nil && (len(e.Checks.Result) > 0 || s.Program != nil) {
-		return errors.New("unsupported after/check/program combination (#180)")
+	if s.After != nil && len(e.Checks.Result) > 0 {
+		return errors.New("unsupported after/check combination (#180)")
 	}
 	if s.After != nil {
 		for _, v := range e.Variants {
@@ -198,9 +196,6 @@ func ValidateEntry(e Entry) error {
 				return errors.New("unsupported after/check combination in variant (#180)")
 			}
 		}
-	}
-	if s.Kind != "" || s.Program != nil {
-		return errors.New("kind/program are low-level selectors; declare kinds/program_types on the native recipe")
 	}
 	for dest, local := range s.Inputs {
 		if !jobfiles.SourceInputName(dest) || local == "" {
@@ -239,9 +234,9 @@ func SelectEntry(a Adapter, name string, platform ...string) (SelectedEntry, []b
 	if reflect.ValueOf(p.Source).IsZero() {
 		p.Source.Git = "HEAD"
 	}
-	native := len(e.Variants) > 0 || len(e.Checks.Qualification) > 0 || len(e.Baselines) > 0 || len(e.Environments) > 0 || len(e.Setup) > 0 || len(e.Kinds)+len(e.ProgramTypes)+len(e.Assets)+len(e.References) > 0
+	native := len(e.Variants) > 0 || len(e.Checks.Qualification) > 0 || len(e.Baselines) > 0 || len(e.Environments) > 0 || len(e.Setup) > 0 || len(e.Assets)+len(e.References) > 0
 	if native {
-		x := myce.Extension{RequirementReasons: e.RequirementReasons, Name: p.Name, Version: e.Version, Purpose: e.Purpose, DefaultClass: p.Class, Resumable: p.Resumable, Kinds: e.Kinds, ProgramTypes: e.ProgramTypes, Assets: e.Assets, Notes: e.Notes, Isolation: e.Isolation, Reason: e.Reason}
+		x := myce.Extension{RequirementReasons: e.RequirementReasons, Name: p.Name, Version: e.Version, Purpose: e.Purpose, DefaultClass: p.Class, Resumable: p.Resumable, Assets: e.Assets, Notes: e.Notes, Isolation: e.Isolation, Reason: e.Reason}
 		for name := range e.Outputs {
 			x.Outputs = append(x.Outputs, name)
 		}

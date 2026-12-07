@@ -224,31 +224,12 @@ func validateExtensionJob(s Spec) error {
 		return err
 	}
 	if c := s.ExtensionCheck; c != nil {
-		if s.Extension == "" || s.ExtensionDigest == "" || len(s.AllowedMachines) != 1 || !filepath.IsAbs(c.Directory) || c.Work == "" || s.Kind != "" || s.Program != nil || len(s.Args)+len(s.Inputs)+len(s.Outputs)+len(s.Files) != 0 || s.Resumable {
+		if s.Extension == "" || s.ExtensionDigest == "" || len(s.AllowedMachines) != 1 || !filepath.IsAbs(c.Directory) || c.Work == "" || len(s.Args)+len(s.Inputs)+len(s.Outputs)+len(s.Files) != 0 || s.Resumable {
 			return errors.New("extension checks require an exact extension, one local worker, a check work type and an absolute scratch directory")
 		}
 	}
-	if s.Kind != "" && s.Program != nil {
-		return errors.New("choose kind or program, not both")
-	}
-	if s.Kind != "" && !extensionName.MatchString(s.Kind) {
-		return errors.New("invalid kind of work")
-	}
-	if s.Program != nil {
-		if !extensionName.MatchString(s.Program.Type) || !safeRelative(s.Program.File) {
-			return errors.New("program requires type and an input file name")
-		}
-		_, nas := s.Inputs[s.Program.File]
-		_, stored := s.Files[s.Program.File]
-		if !nas && !stored {
-			return errors.New("program file must name an input")
-		}
-		if len(s.Args) > 0 {
-			return errors.New("program arguments belong in program.args")
-		}
-	}
-	if s.Execution != nil || (s.Kind == "" && s.Program == nil && len(s.Run.Env) > 0) || len(s.Run.Sidecars) > 0 || len(s.Run.Command) > 0 || s.Run.Workdir != "" || s.Environment.Key() != "" || s.Needs.CPUCores != 0 || s.Needs.MemoryGB != 0 || s.Needs.HostMemoryGB != 0 {
-		return errors.New("kind/program jobs use extension-owned commands, environments and hardware reservations; use size_hint")
+	if s.Execution != nil || len(s.Run.Env) > 0 || len(s.Run.Sidecars) > 0 || len(s.Run.Command) > 0 || s.Run.Workdir != "" || s.Environment.Key() != "" || s.Needs.CPUCores != 0 || s.Needs.MemoryGB != 0 || s.Needs.HostMemoryGB != 0 {
+		return errors.New("extension jobs use extension-owned commands, environments and hardware reservations; use size_hint")
 	}
 	if !validMemoryValue(s.SizeHint.MemoryGB) || !validMemoryValue(s.SizeHint.HostMemoryGB) {
 		return errors.New("size hints must be finite and nonnegative")

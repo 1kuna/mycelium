@@ -76,7 +76,7 @@ func TestPlacementXPUCardEvidenceRequiresCoveredInput(t *testing.T) {
 	q, _ := fixture(t)
 	m := machine("xpu", "xpu")
 	j := &Job{Spec: Spec{
-		Kind: "audio", Workload: &Workload{InputShape: "recording", Units: 2},
+		Extension: "audio", Workload: &Workload{InputShape: "recording", Units: 2},
 		Files: FileManifest{"recording.wav": {SHA256: "first"}},
 	}}
 	key := pooledEvidenceKey(j, &m)
