@@ -251,8 +251,12 @@ while True:
 			t.Fatal(err)
 		}
 	}
-	call(http.MethodPost, "/api/jobs", spec, &receipt)
 	q := dev.Queue
+	retained, err := submitRetained(q, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt = *retained
 	current := func() Job { return storedTestJob(t, q, receipt.ID) }
 	waitJob := func(matched func(Job) bool) Job {
 		t.Helper()

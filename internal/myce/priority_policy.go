@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -220,15 +219,7 @@ func (q *Queue) priorityPolicyRecord() PriorityPolicyRecord {
 	return PriorityPolicyRecord{q.policyRevision(), p, warnings}
 }
 func (q *Queue) SetPriorityPolicy(expected uint64, p PriorityPolicy, requestContexts ...context.Context) (PriorityPolicyRecord, error) {
-	return q.setPriorityPolicy(expected, p, false, requestContexts...)
-}
-
-// keepFileLimits preserves a project's file retention that a caller left
-// empty. An older CLI cannot carry that field, so its get/set round-trip would
-// otherwise clear it silently. Current CLIs mark their requests instead.
-func (q *Queue) setPriorityPolicy(expected uint64, p PriorityPolicy, keepFileLimits bool, requestContexts ...context.Context) (PriorityPolicyRecord, error) {
 	requestCtx := requestContext(requestContexts)
-
 	var out PriorityPolicyRecord
 	if _, err := p.validate(); err != nil {
 		return out, err
@@ -262,9 +253,7 @@ func (q *Queue) setPriorityPolicy(expected uint64, p PriorityPolicy, keepFileLim
 		p.Tiers[i].Selectors = slices.Clone(p.Tiers[i].Selectors)
 	}
 	p.Projects, p.Hosts = nil, nil
-	var previous map[string]ProjectPolicy
 	err := q.updateTransaction(requestCtx, func() error {
-		previous = q.s.Policies
 		if expected == ^uint64(0) {
 			return errors.New("policy revision exhausted")
 		}
@@ -275,11 +264,6 @@ func (q *Queue) setPriorityPolicy(expected uint64, p PriorityPolicy, keepFileLim
 		for name, v := range projects {
 			if err := q.checkPolicyParityUnchanged(name, v.ProductionParityHosts); err != nil {
 				return err
-			}
-			if keepFileLimits {
-				old := q.s.Policies[name]
-				v.FileRetention = cmp.Or(v.FileRetention, old.FileRetention)
-				projects[name] = v
 			}
 		}
 		if err := q.validateMachineNames(slices.Collect(maps.Keys(hosts))); err != nil {
@@ -295,13 +279,9 @@ func (q *Queue) setPriorityPolicy(expected uint64, p PriorityPolicy, keepFileLim
 		}
 		out = q.priorityPolicyRecord()
 		return nil
-	}, false, func() { q.reindexProjectFileDeadlines(previous) })
-
+	}, false, nil)
 	return out, err
 }
-
-// Marks a policy PUT whose project file retention is authoritative.
-const policyFileLimitsParam = "file_store_limits"
 
 func (a API) registerPriorityPolicy(mux *requestMux) {
 	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, r *http.Request) { respond(w, a.Queue.PriorityPolicy(r.Context()), nil) })
@@ -317,9 +297,7 @@ func (a API) registerPriorityPolicy(mux *requestMux) {
 			respond(w, nil, reject("policy_invalid", errors.New("expected_revision required")))
 			return
 		}
-		// Older queues ignore this query; older clients omit it (see setPriorityPolicy).
-		keep := r.URL.Query().Get(policyFileLimitsParam) != "1"
-		record, err := a.Queue.setPriorityPolicy(*request.ExpectedRevision, request.Policy, keep, r.Context())
+		record, err := a.Queue.SetPriorityPolicy(*request.ExpectedRevision, request.Policy, r.Context())
 		if errors.Is(err, ErrPolicyRevision) {
 			revision := a.Queue.PriorityPolicy(r.Context()).Revision
 			respond(w, nil, &HTTPError{Status: http.StatusConflict, Code: "policy_revision_conflict", CurrentRevision: &revision, Message: fmt.Sprintf("policy revision changed; current revision %d; export policy and retry with --if-revision %d", revision, revision)})
@@ -345,7 +323,6 @@ func (c Client) ApplyPriorityPolicyFile(ctx context.Context, path string, expect
 		ExpectedRevision uint64         `json:"expected_revision"`
 		Policy           PriorityPolicy `json:"policy"`
 	}{expected, policy}
-	// An older queue ignores the file-store limits switch.
-	err = c.Call(ctx, http.MethodPut, "/api/policy?file_store_limits=1", request, &record)
+	err = c.Call(ctx, http.MethodPut, "/api/policy", request, &record)
 	return record, err
 }

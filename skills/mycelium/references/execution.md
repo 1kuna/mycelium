@@ -5,7 +5,13 @@ Opt-in features named in [the guide](../SKILL.md).
 ## Checkpoints
 
 `advanced: {resumable: true, checkpoint: local_files}` makes a command
-resumable. With the Python `Checkpoint` helper:
+resumable; it is the only checkpoint format new submissions accept. A spec
+with `resumable: true` alone, or `checkpoint: local_first`, is refused with
+`checkpoint_policy_unsupported`: add `checkpoint: local_files` and save with
+the helper (a JSON `local_first` writer becomes `save(value)`). Pieces,
+`after:` stages and extensions keep `resumable: true` with no policy for now.
+Without Python, write the [same layout](https://github.com/1kuna/mycelium/blob/main/docs/files.md#writers-without-the-python-helper).
+With the Python `Checkpoint` helper:
 
 - `load()` / `save(value)` for JSON state; `save(state, format="torch",
   expected_bytes=N)` / `load(format="torch")` for PyTorch state that can resume
@@ -24,8 +30,9 @@ declare `preemptible: true` so it can restart elsewhere. When writing to a NAS
 yourself, write files in their final folder and publish a small manifest
 last; don't rename fresh folders over SMB.
 
-A past-due stop or sudden loss resumes at the last accepted generation. During
-legacy NAS conversion, the previous verified generation stays authoritative
+A past-due stop or sudden loss resumes at the last accepted generation. Work
+queued in an older format converts on its next start. During that
+conversion, the previous verified generation stays authoritative
 until the queue verifies and accepts the replacement. Check
 `last_verified_checkpoint` and `checkpoint_conversion_failure` in job status.
 

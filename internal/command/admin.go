@@ -19,7 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const hostUsage = "usage: myce host drain|disable|resume|off|on|status|device|rebase-memory|placement|profile|role|clear-isolation HOST [flags]"
+const hostUsage = "usage: myce host off|on|status|rebase-memory|placement|profile|role|clear-isolation HOST [flags]"
 
 // host sends one maintenance request for a machine or one of its devices.
 // --wait then reads the host's report until its work and cleanup are done.
@@ -28,12 +28,6 @@ func host(ctx context.Context, std stdio, args []string) error {
 		return errors.New(hostUsage)
 	}
 	action := args[0]
-	if action == "device" {
-		if len(args) < 2 || args[1] != "disable" && args[1] != "enable" {
-			return unknownCommand("host device")
-		}
-		action, args = "device "+args[1], args[1:]
-	}
 	f, a := newFlags(std, "host "+action)
 	request := myce.HostMaintenanceRequest{Action: action}
 	var waitFlag, history, shared, lastResort bool
@@ -41,7 +35,7 @@ func host(ctx context.Context, std stdio, args []string) error {
 	var reserve float64
 	timeout := 30 * time.Second
 	switch action {
-	case "off", "drain", "disable", "status":
+	case "off", "status":
 		f.BoolVar(&waitFlag, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
 		if action == "status" {
@@ -49,12 +43,8 @@ func host(ctx context.Context, std stdio, args []string) error {
 		} else {
 			f.StringVar(&request.Reason, "reason", "", "maintenance reason shown to affected jobs")
 			f.StringVar(&expectedReturn, "expected-return", "", "recorded return time (RFC3339)")
-		}
-		if action == "off" || action == "disable" {
 			f.BoolVar(&request.Stop, "stop", false, "disable and stop exact current attempts")
 		}
-	case "device disable":
-		f.StringVar(&request.Reason, "reason", "", "operator reason for withholding this device")
 	case "placement":
 		f.BoolVar(&lastResort, "last-resort", false, "prefer ordinary admissible hosts before this host")
 	case "profile":
@@ -62,18 +52,15 @@ func host(ctx context.Context, std stdio, args []string) error {
 		f.Float64Var(&reserve, "interactive-reserve-gb", 0, "interactive RAM reserve; required with --shared=true")
 	case "role":
 		f.StringVar(&role, "role", "", "host role: node, services or interactive")
-	case "on", "resume", "device enable", "rebase-memory", "clear-isolation":
+	case "on", "rebase-memory", "clear-isolation":
 	default:
 		return unknownCommand("host " + action)
 	}
 	if err := parseMixed(f, args[1:]); err != nil {
 		return err
 	}
-	deviceAction, device := strings.CutPrefix(action, "device ")
-	if f.NArg() == 2 && (action == "off" || action == "on") {
-		deviceAction, device = map[string]string{"off": "disable", "on": "enable"}[action], true
-	}
-	if device && f.NArg() != 2 || !device && f.NArg() != 1 {
+	device := f.NArg() == 2 && (action == "off" || action == "on")
+	if !device && f.NArg() != 1 {
 		return fmt.Errorf("usage: myce host %s HOST [flags]", action)
 	}
 	if device && (flagSet(f, "wait") || flagSet(f, "timeout") || flagSet(f, "stop") || flagSet(f, "expected-return")) {
@@ -119,7 +106,7 @@ func host(ctx context.Context, std stdio, args []string) error {
 	defer closeClient(c)
 	path := "/api/hosts/" + url.PathEscape(f.Arg(0))
 	if device {
-		return hostDevice(ctx, std, c, path, f.Arg(1), deviceAction, request.Reason)
+		return hostDevice(ctx, std, c, path, f.Arg(1), map[string]string{"off": "disable", "on": "enable"}[action], request.Reason)
 	}
 	path += "/maintenance"
 	method, body := http.MethodPost, any(request)

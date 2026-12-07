@@ -30,14 +30,16 @@ func (s Spec) checkpointProtocol() string {
 func checkpointRefusal(code, message string) error {
 	return &HTTPError{Status: 400, Code: code, Message: message}
 }
-func validateLocalFirst(s Spec) error {
-	if s.CheckpointPolicy == "" {
+
+// New submissions use only local_files (MY-73). Retained work in the
+// local_first and implicit layouts converts to it on its next start
+// (checkpoint_migration.go); that reader goes in the next release.
+func validateCheckpointPolicy(s Spec) error {
+	individual := s.Resumable && !s.extensionJob() && s.FanOut == nil && s.After == nil && s.WorkerData == ""
+	if individual && s.localFiles() || !individual && s.CheckpointPolicy == "" {
 		return nil
 	}
-	if !s.localFirst() || !s.Resumable || s.extensionJob() || s.FanOut != nil || s.After != nil || s.WorkerData != "" {
-		return rejectFieldRule("checkpoint_policy_unsupported", errors.New("local checkpoint policies require an individual resumable plain command"))
-	}
-	return nil
+	return rejectFieldRule("checkpoint_policy_unsupported", errors.New("a resumable individual plain command declares advanced.checkpoint: local_files; other jobs declare no checkpoint"))
 }
 
 type checkpointGeneration struct {

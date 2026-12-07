@@ -320,7 +320,7 @@ policy and the current plan.
 | The submitter's requests | `Pause`, `PauseRevision`, `Control`, `Cancellation`, `CancellationScope`, `CancelledAt` |
 | Pieces and dependencies | `Dependency`, `FanOut`, `Batch` |
 | Accepted files and saves | `OutputRefs`, `OutputFiles`, `PendingOutputRefs`, `FileCheckpoints`, `ResumeFiles`, `CheckpointMirrors`, `Delivery`, `FilesExpired`, `FileReclamation` |
-| Outcomes | `ExecutionCause`, `CleanupCause`, `DiagnosticCode`, `LastStopOutcome`, `RecoveredResults`, `WallTime` |
+| Outcomes | `ExecutionCause`, `CleanupCause`, `DiagnosticCode`, `LastStopOutcome`, `WallTime` |
 | Avoid-until records | `HostAvoidance` |
 
 | Computed when status asks | Fields today |

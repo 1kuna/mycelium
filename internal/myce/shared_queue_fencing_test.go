@@ -266,8 +266,10 @@ func TestSharedQueueMemberHungStorePromotion(t *testing.T) {
 	second := proofLeader(t, a, survivor, first.number)
 	plain := proofSubmit(t, survivor.client, proofSpec("while-store-blocked"))
 	backedSpec := proofSpec("requires-store")
-	backedSpec.Resumable = true
+	backedSpec.Resumable, backedSpec.CheckpointPolicy = true, "local_files"
 	backed := proofSubmit(t, survivor.client, backedSpec)
+	backedWorker := machine("backed-worker", "cpu", "backed-host")
+	backedWorker.Capabilities = append(backedWorker.Capabilities, localFilesProtocol)
 	m := machine("plain-worker", "cpu", "plain-host")
 	assigned := proofAssignment(t, survivor.client, m, plain.ID)
 	execution := Result{Machine: m.ID, Session: m.Session, Execution: Execution{ID: assigned.ID, Attempt: assigned.Attempt}}
@@ -278,7 +280,7 @@ func TestSharedQueueMemberHungStorePromotion(t *testing.T) {
 	if err := survivor.client.Call(t.Context(), http.MethodPost, "/api/workers/complete", execution, nil); err != nil {
 		t.Fatal(err)
 	}
-	reply := proofCheckin(t, survivor.client, machine("backed-worker", "cpu", "backed-host"))
+	reply := proofCheckin(t, survivor.client, backedWorker)
 	for _, d := range reply.Attempts {
 		if d.ID == backed.ID && d.Job != nil {
 			t.Fatal("assigned file-dependent work before the backing was ready")
@@ -296,7 +298,7 @@ func TestSharedQueueMemberHungStorePromotion(t *testing.T) {
 	}
 	proofEventually(t, "file-dependent work to resume", func() bool {
 		var reply Reply
-		m := machine("backed-worker", "cpu", "backed-host")
+		m := backedWorker
 		err := survivor.client.Call(t.Context(), http.MethodPost, "/api/workers/checkin",
 			Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol, period: time.Second}, &reply)
 		if err != nil {

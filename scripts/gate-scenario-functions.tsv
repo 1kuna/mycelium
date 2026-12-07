@@ -130,7 +130,7 @@ checkpoint_local.go	decodeGeneration
 checkpoint_local.go	deliveryJobs
 checkpoint_local.go	localFiles
 checkpoint_local.go	localFirst
-checkpoint_local.go	validateLocalFirst
+checkpoint_local.go	validateCheckpointPolicy
 checkpoint_migration.go	checkpointResumeRequested
 checkpoint_migration.go	retainCheckpointConversion
 checkpoint_migration.go	safeCheckpointConversionFailure
@@ -431,8 +431,6 @@ file_retention.go	jobFileRetention
 file_retention.go	jobFileRetentionDeadline
 file_retention.go	keptFiles
 file_retention.go	maintainFileExpiry
-file_retention.go	parseProjectFileRetention
-file_retention.go	reindexProjectFileDeadlines
 file_retention.go	sharedTurnCurrent
 file_retention.go	sweepFileStore
 file_retention.go	sweepQueueFiles
@@ -972,7 +970,6 @@ priority_policy.go	policyRevision
 priority_policy.go	priorityMatch
 priority_policy.go	priorityPolicyRecord
 priority_policy.go	registerPriorityPolicy
-priority_policy.go	setPriorityPolicy
 priority_policy.go	validate
 priority_policy.go	validateProjectIdentifier
 priority_preemption.go	batchCreditUntil

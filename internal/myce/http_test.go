@@ -142,7 +142,7 @@ func TestAPIAuthenticationAndFlow(t *testing.T) {
 	}
 	c.Token = "secret"
 	var j Job
-	s := spec("experiment")
+	s := projectSpec("test", false)
 	s.Name = "<script>alert(1)</script>"
 	if err := c.Call(ctx, "POST", "/api/jobs", s, &j); err != nil {
 		t.Fatal(err)

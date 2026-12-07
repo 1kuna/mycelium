@@ -260,7 +260,7 @@ func (s Spec) Validate() error {
 			return reject("job_placement_invalid", errors.New("excluded_machines excludes every job allowed_machines entry"))
 		}
 	}
-	if err := validateLocalFirst(s); err != nil {
+	if err := validateCheckpointPolicy(s); err != nil {
 		return err
 	}
 	if err := ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
@@ -526,7 +526,6 @@ type Job struct {
 	SpecProjection         *SpecProjection            `json:"spec_projection,omitempty"`
 	EnvironmentLock        *EnvironmentLock           `json:"environment_lock,omitempty"`
 
-	RecoveredResults    []RecoveredResult    `json:"recovered_results,omitempty"`
 	PlacementIntent     *PlacementIntent     `json:"placement_intent,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`

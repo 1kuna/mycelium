@@ -130,7 +130,7 @@ The router is a separate, host-wide, privileged install
 (`deploy/myce-core-router`, `deploy/myce-crash-router.service`); it forwards
 non-Mycelium crashes to the saved apport handler and discards ephemeral cores.
 
-Withhold the host (`myce host drain HOST --wait`) and confirm no pending
+Withhold the host (`myce host off HOST --wait`) and confirm no pending
 ephemeral custody. Then, from the release's checkout on the worker, with the
 real unit and state folder:
 
