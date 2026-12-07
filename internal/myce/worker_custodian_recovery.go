@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -31,13 +30,12 @@ func (w Worker) recoverDetachedCustodian(parent *workerStore) error {
 	if !v.belongsTo(id, a) || !a.ownsState(parent.state) || v.Finished || v.PID <= 0 || v.Birth == "" {
 		return errors.New("detached custodian has uncertain execution custody")
 	}
-	if runtime.GOOS == "linux" {
-		boot := custodianBoot(v.Birth)
-		current, err := processBirth(os.Getpid())
+	if boot := savedCustodianBoot(v); boot != "" {
+		current, err := currentCustodianBoot()
 		if err != nil {
 			return fmt.Errorf("inspect current worker boot: %w", err)
 		}
-		if currentBoot := custodianBoot(current); boot != "" && currentBoot != "" && boot != currentBoot {
+		if boot != current && priorBootProcess(v.PID, v.Birth, boot) {
 			return w.recoverPriorBootCustodian(parent, dir, v, a, boot)
 		}
 	}
@@ -98,26 +96,25 @@ func (w Worker) recoverUnstartedCustodian(parent *workerStore, dir string, v cus
 	return saveWorkerJSON(dir, custodianName(id, "snapshot"), v)
 }
 
-// Linux process births contain the kernel boot UUID followed by start ticks.
-func custodianBoot(birth string) string {
-	boot, ticks, ok := strings.Cut(birth, ":")
+func validBootID(boot string) bool {
 	id, uuidErr := uuid.Parse(boot)
-	start, startErr := strconv.ParseUint(ticks, 10, 64)
-	if !ok || uuidErr != nil || id == uuid.Nil || id.String() != boot || startErr != nil || start == 0 {
-		return ""
-	}
-	return boot
+	return uuidErr == nil && id != uuid.Nil && id.String() == boot
 }
 
 // A changed kernel boot proves the old local processes exited. The exact
-// scope and owner lock also fence a launch in the new boot. Leave explicit
+// manager identity and owner lock fence a launch in the new boot. Leave explicit
 // preparation cleanup and external execution to their own custody checks.
 func (w Worker) recoverPriorBootCustodian(parent *workerStore, dir string, v custodianSnapshot, a attemptRecord, boot string) error {
 	id := v.ID
-	if !filepath.IsAbs(v.Cgroup) || filepath.Clean(v.Cgroup) != v.Cgroup || filepath.Base(v.Cgroup) != custodianUnit(id) {
+	scope := ""
+	if runtime.GOOS == "linux" {
+		if !filepath.IsAbs(v.Cgroup) || filepath.Clean(v.Cgroup) != v.Cgroup || filepath.Base(v.Cgroup) != custodianUnit(id) {
+			return errors.New("prior-boot custodian scope identity unconfirmed")
+		}
+		scope = filepath.Join("/sys/fs/cgroup", v.Cgroup)
+	} else if v.Cgroup != "" {
 		return errors.New("prior-boot custodian scope identity unconfirmed")
 	}
-	scope := filepath.Join("/sys/fs/cgroup", v.Cgroup)
 	if a.machine != w.Machine.ID || a.key.session == "" || a.key.attempt < 1 ||
 		!validAttemptIdentity(v.State.Identity) || !priorBootCustodianState(v.State, parent.dir, boot, scope) ||
 		!priorBootCustodianState(parent.state, parent.dir, boot, scope) || v.State.Custodian != "" ||
@@ -159,8 +156,10 @@ func (w Worker) recoverPriorBootCustodian(parent *workerStore, dir string, v cus
 	if err := absent(w.launchContext(), id); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(scope); !errors.Is(err, os.ErrNotExist) {
-		return errors.New("prior-boot custodian cgroup absence unconfirmed")
+	if scope != "" {
+		if _, err := os.Lstat(scope); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("prior-boot custodian cgroup absence unconfirmed")
+		}
 	}
 	physical := workerStore{dir: parent.dir, state: v.State}
 	r, err := physical.resultReceipt(a)
@@ -188,7 +187,7 @@ func priorBootCustodianState(s workerState, spool, boot, scope string) bool {
 	if s.Preparation != "" || s.PID < 0 {
 		return false
 	}
-	if s.Cgroup != "" && (filepath.Clean(s.Cgroup) != s.Cgroup || !strings.HasPrefix(s.Cgroup, scope+"/")) {
+	if s.Cgroup != "" && (scope == "" || filepath.Clean(s.Cgroup) != s.Cgroup || !strings.HasPrefix(s.Cgroup, scope+"/")) {
 		return false
 	}
 	if s.PID > 0 && s.Birth == "" {
@@ -202,13 +201,13 @@ func priorBootCustodianState(s workerState, spool, boot, scope string) bool {
 		}
 		s.Birth = receipt.Groups[s.PID][s.PID]
 	}
-	return (s.PID == 0 && s.Birth == "" || custodianBoot(s.Birth) == boot) && priorBootProcessGroups(s.Groups, boot)
+	return (s.PID == 0 && s.Birth == "" || priorBootProcess(s.PID, s.Birth, boot)) && priorBootProcessGroups(s.Groups, boot)
 }
 
 func priorBootProcessGroups(groups map[int]map[int]string, boot string) bool {
 	for _, members := range groups {
-		for _, birth := range members {
-			if custodianBoot(birth) != boot {
+		for pid, birth := range members {
+			if !priorBootProcess(pid, birth, boot) {
 				return false
 			}
 		}

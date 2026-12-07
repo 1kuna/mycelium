@@ -7,11 +7,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
 
-const fixturePriorBootBirth = "d163a1ad-93ae-459f-925c-0e012c813aff:1234"
+const fixturePriorBoot = "d163a1ad-93ae-459f-925c-0e012c813aff"
 
 func savePriorBootCustodian(t *testing.T, s *workerStore, started bool) custodianSnapshot {
 	t.Helper()
@@ -22,14 +23,19 @@ func savePriorBootCustodian(t *testing.T, s *workerStore, started bool) custodia
 	}
 	req := custodianRequest{Protocol: custodianProtocol, ID: id, Machine: Machine{ID: s.state.Job.Machine}, State: s.state}
 	v := custodianSnapshot{
-		Protocol: custodianProtocol, ID: id, PID: os.Getpid(), Birth: fixturePriorBootBirth,
+		Protocol: custodianProtocol, ID: id, PID: os.Getpid(), Birth: fixturePriorBoot + ":1234",
 		Cgroup: "/mycelium-test/" + custodianUnit(id), Started: started, State: req.State,
+	}
+	if runtime.GOOS == "darwin" {
+		v.Birth, v.Cgroup, v.BootID = "1:0", "", fixturePriorBoot
 	}
 	if started {
 		v.State.Identity = ID() // The launch uses its own physical execution ID.
-		v.State.PID, v.State.Birth = os.Getpid(), fixturePriorBootBirth
+		v.State.PID, v.State.Birth = os.Getpid(), v.Birth
 		v.State.Groups = map[int]map[int]string{v.State.PID: {v.State.PID: v.State.Birth}}
-		v.State.Cgroup = filepath.Join("/sys/fs/cgroup", v.Cgroup, "attempt-"+v.State.Identity)
+		if v.Cgroup != "" {
+			v.State.Cgroup = filepath.Join("/sys/fs/cgroup", v.Cgroup, "attempt-"+v.State.Identity)
+		}
 	} else {
 		v.State.InputWriterPending = true
 	}
@@ -169,7 +175,11 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 }
 
 func TestPriorBootCustodianRetainsUncertainCustody(t *testing.T) {
-	for _, kind := range []string{"manager", "malformed-birth", "current-process", "missing-physical-receipt", "execution", "scope", "preparation"} {
+	kinds := []string{"manager", "malformed-birth", "current-process", "missing-physical-receipt", "execution", "scope", "preparation"}
+	if runtime.GOOS == "darwin" {
+		kinds = append(kinds, "missing-boot")
+	}
+	for _, kind := range kinds {
 		t.Run(kind, func(t *testing.T) {
 			w := recoveryWorker(t)
 			w.custodianAbsent = func(context.Context, string) error { return nil }
@@ -181,6 +191,8 @@ func TestPriorBootCustodianRetainsUncertainCustody(t *testing.T) {
 				w.custodianAbsent = func(context.Context, string) error { return errors.New("scope still loaded") }
 			case "malformed-birth":
 				v.Birth = "not-a-boot:1234"
+			case "missing-boot":
+				v.BootID = ""
 			case "current-process":
 				birth, err := processBirth(os.Getpid())
 				if err != nil {

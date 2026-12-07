@@ -109,6 +109,7 @@ type custodianSnapshot struct {
 	ID             string                `json:"id"`
 	PID            int                   `json:"pid"`
 	Birth          string                `json:"birth"`
+	BootID         string                `json:"boot_id,omitempty"`
 	Cgroup         string                `json:"cgroup,omitempty"`
 	At             time.Time             `json:"at"`
 	Started        bool                  `json:"started"`
@@ -755,6 +756,12 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 		checkDescendants = nil
 	}
 	v := custodianSnapshot{Protocol: custodianProtocol, ID: id, PID: pid, Birth: birth, Cgroup: cgroup, SaveAndExit: true}
+	if runtime.GOOS == "darwin" {
+		v.BootID, err = currentCustodianBoot()
+		if err != nil {
+			return fmt.Errorf("inspect custodian boot: %w", err)
+		}
+	}
 	publish := func(p *process, finished bool) error {
 		v.At, v.State, v.Finished = w.Clock.Now(), s.state, finished
 		if !finished {
