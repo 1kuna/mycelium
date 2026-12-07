@@ -224,7 +224,18 @@ func waitJobs(ctx context.Context, c myce.Client, ids []string, observe func(myc
 		}
 		reply, err := c.WaitBatch(ctx, ids, after, myce.WaitBatchMaxSeconds)
 		if err != nil {
-			return failed, err
+			// A queue restart outlasts one request's retries. Keep waiting
+			// until the caller's own deadline; a refusal still ends the wait.
+			var api *myce.HTTPError
+			if ctx.Err() != nil || errors.As(err, &api) && api.Status < 500 && api.Status != 429 {
+				return failed, err
+			}
+			select {
+			case <-ctx.Done():
+				return failed, err
+			case <-time.After(time.Second):
+			}
+			continue
 		}
 		for i, s := range reply.Jobs {
 			// Two IDs, such as a prefix and the full ID, can name one job.
