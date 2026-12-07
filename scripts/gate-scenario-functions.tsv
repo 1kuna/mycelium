@@ -1160,7 +1160,6 @@ read_snapshot.go	addCheckAnswers
 read_snapshot.go	decode
 read_snapshot.go	decodeReadJob
 read_snapshot.go	decodeReadSubmission
-read_snapshot.go	decodeStatusRow
 read_snapshot.go	decodeView
 read_snapshot.go	detachedQueue
 read_snapshot.go	freezeReadCapture
