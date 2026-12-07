@@ -110,12 +110,11 @@ func TestNativeIsolationSiblingAndControl(t *testing.T) {
 	}
 	attack, store := start(`
 failures=0
-for path in "$SIBLING_WORK/secret" "$SIBLING_WORK/.tmp/secret" "$WORKER_CREDENTIAL"; do
-  if cat "$path" >/dev/null 2>&1; then echo "read escaped: $path"; failures=$((failures+1)); fi
+for path in "$SIBLING_WORK/secret" "$SIBLING_WORK/.tmp/secret" "$WORKER_CREDENTIAL" "$MYCE_USAGE_FILE"; do
+  if cat "$path" >/dev/null 2>&1 || printf x >>"$path" 2>/dev/null; then echo "escaped: $path"; failures=$((failures+1)); fi
 done
 if /usr/bin/nc -z -w 1 -U "$CONTROL_SOCKET" 2>/dev/null; then echo socket-escaped; failures=$((failures+1)); fi
 if /usr/bin/nc -z -w 1 127.0.0.1 "$CONTROL_PORT" 2>/dev/null; then echo control-escaped; failures=$((failures+1)); fi
-if printf poisoned >>"$MYCE_USAGE_FILE" 2>/dev/null; then echo usage-file-writable; failures=$((failures+1)); fi
 if [ -n "$MYCE_TOKEN$MYCE_QUEUE$SSH_AUTH_SOCK$DBUS_SESSION_BUS_ADDRESS" ]; then echo env-escaped; failures=$((failures+1)); fi
 printf own > own
 printf own > "$TMPDIR/own"
@@ -136,8 +135,5 @@ test "$failures" = 0 && echo isolation-passed
 	}
 	if _, err := os.Stat(filepath.Join(attack.job.Spec.Run.Workdir, ".tmp", "own")); err != nil {
 		t.Fatal(err)
-	}
-	if data, err := os.ReadFile(credential); err != nil || string(data) != "synthetic-worker-credential" {
-		t.Errorf("authored MYCE_USAGE_FILE widened the write grant: %v", err)
 	}
 }
