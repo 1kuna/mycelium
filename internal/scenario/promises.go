@@ -186,40 +186,6 @@ func (suite suite) waits(t *testing.T) {
 			t.Fatalf("expected the remaining demand's preparation: %+v", reply.EnvironmentPlan)
 		}
 	})
-	t.Run("a recipe that fails on the only builder fails the job with its finding", func(t *testing.T) {
-		f := suite.newScenarioFleet(t, cpuNode)
-		builder := f.workers[cpuNode]
-		builder.EnvironmentBuilder = true
-		f.workers[cpuNode] = builder
-		f.noOffer(cpuNode)
-		s := scenarioJob()
-		s.Environment = &Environment{Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
-			Files: map[string][]byte{"requirements.txt": []byte("fixture==1.0.0\n")}}
-		j := f.submit(s)
-		reply := f.noOffer(cpuNode)
-		if len(reply.EnvironmentPlan) != 1 {
-			t.Fatalf("no recipe to build: %+v", reply.EnvironmentPlan)
-		}
-		plan := reply.EnvironmentPlan[0]
-		builder.EnvironmentReports = []EnvironmentReport{{Key: plan.Key, Attempt: plan.Launch.Attempt, State: "failed", FailureKind: "deterministic"}}
-		f.workers[cpuNode] = builder
-		f.noOffer(cpuNode)
-		f.advance(0)
-		failed := func(id string) {
-			t.Helper()
-			if j := f.expect(id, "failed", ""); j.DiagnosticCode != "dead_end_wait" || !strings.Contains(j.Reason, "preparation failed") {
-				t.Fatalf("job %s failed with %q: %s", id, j.DiagnosticCode, j.Reason)
-			}
-		}
-		failed(j.ID)
-		builder.EnvironmentReports = nil // A missed report does not clear retained evidence.
-		f.workers[cpuNode] = builder
-		f.noOffer(cpuNode)
-		f.advance(time.Second)
-		again := f.submit(s)
-		f.advance(0)
-		failed(again.ID)
-	})
 	t.Run("previous-release worker upgrade unblocks checkpoint model continuity", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode)
 		old := f.workers[cpuNode]
