@@ -52,7 +52,6 @@ const (
 	ownerOperator = "operator"
 	ownerConsumer = "consumer"
 	ownerProducer = "producer"
-	ownerBuilder  = "builder"
 	ownerStorage  = "storage owner"
 	ownerPolicy   = "queue owner"
 )

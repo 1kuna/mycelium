@@ -349,7 +349,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 	if summary {
 		out.Machines = slices.DeleteFunc(out.Machines, func(m *Machine) bool { return m.Replacement != nil })
 		if shape == shapeSummary {
-			out.Summary = v.statusSummary(o, inputs, q.operatorFindings())
+			out.Summary = v.statusSummary(o, inputs)
 		}
 		delivery := inputs.delivery
 		out.HealthAlertDelivery = &delivery

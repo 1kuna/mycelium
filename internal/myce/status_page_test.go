@@ -23,7 +23,7 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 		Detail: compactStatusDetail,
 	}, Usage: UsageReport{
 		Projects: []ProjectUsage{{Name: "atlas", GPUHours: 9.5}},
-		Machines: []UsageSummary{{Name: "worker-a", BusyPercent: 72, IdleHours: 2}},
+		Machines: []UsageSummary{{Name: "worker-a", BusyPercent: 72}},
 		Daily: []DailyUsage{
 			{Date: "2026-10-08", Project: "atlas", GPUHours: 2.25},
 			{Date: "2026-10-08", Machine: "worker-a", BusyPercent: &[]float64{72}[0]},

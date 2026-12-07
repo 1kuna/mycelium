@@ -14,10 +14,9 @@ const (
 	idleAwaitingAdmission = "awaiting_admission"
 )
 
-type idleSeries struct {
-	kind string
-	key  string
-}
+// idleSeries is a slot's JSON identity. Stored rows prefix it with
+// slotSeries, which keeps them apart from other rows in the shared table.
+type idleSeries string
 
 const slotSeries = "s"
 
@@ -35,7 +34,7 @@ func slotIdleSeries(m *Machine) idleSeries {
 	}
 	// JSON preserves the boundaries even when identifiers contain separators.
 	data, _ := json.Marshal(IdleSlotIdentity{hostID(m), m.ID, device, m.GPU})
-	return idleSeries{slotSeries, string(data)}
+	return idleSeries(data)
 }
 
 const (

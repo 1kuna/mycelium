@@ -213,9 +213,6 @@ Clients from before the queue webhook ran a local notifier executable from
 calls; it no longer offers the claim protocol, so such a client runs its
 notifier itself after it sees the job finish, without queue deduplication or
 placement-blocked alerts. Switch those projects to a registered receiver.
-`--completion-webhooks` is retired: the queue never reads the file, and while
-the file exists `myce status` lists an operator finding (`operator_findings`)
-until the file and the flag are removed.
 
 Receiver URLs are credentials. They live in the queue database's own
 `notify_receivers` table, which the previous release leaves alone, so a

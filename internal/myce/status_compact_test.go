@@ -26,7 +26,7 @@ func retainedStatusFixture(tb testing.TB, retained int) *Queue {
 		q.s.Jobs[id] = &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: c.Now().Add(-time.Duration(i+1) * time.Second), Spec: Spec{Project: "example", Name: id}, Attempt: 1}
 		q.s.WorkObservations[id] = WorkObservation{Job: id, Machine: "worker-00", Attempt: 1, Samples: 8, LastSeconds: 20, RecordedAt: c.Now(), Key: ObservationKey{Work: id, Hardware: strings.Repeat("h", 64), Fingerprint: strings.Repeat("f", 64), Environment: strings.Repeat("e", 64), Configuration: strings.Repeat("c", 64)}}
 		q.s.StorageObservations[id] = StorageObservation{RecordedAt: c.Now(), Execution: Execution{ID: id, Attempt: 1}, LowerBoundReason: strings.Repeat("retained evidence ", 32)}
-		q.s.Health.Events = append(q.s.Health.Events, HealthAlert{DeliveryID: id, Kind: "repeated_launch_refusals", JobID: id, At: c.Now(), Delivered: true})
+		q.s.Health.Events = append(q.s.Health.Events, HealthAlert{DeliveryID: id, Kind: "repeated_launch_refusals", Host: id, At: c.Now(), Delivered: true})
 	}
 	for i := 0; i < 8; i++ {
 		id, now := fmt.Sprintf("current-%02d", i), c.Now()

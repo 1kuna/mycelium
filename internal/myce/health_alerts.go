@@ -16,26 +16,20 @@ import (
 const DefaultHealthStorageDelay = 5 * time.Minute
 
 // HealthAlert is one record per open or recently closed problem: a kind and its
-// subject (host, job, project, store...). Repeated firings update the record's
+// subject (host, device or store). Repeated firings update the record's
 // last_at and count instead of adding rows. It contains identities and fixed
 // diagnostic codes, never worker text. Receivers deduplicate DeliveryID, including
 // after an ambiguous hook exit; a closing notification uses DeliveryID+"/closed".
 type HealthAlert struct {
-	Machine     string           `json:"machine,omitempty"`
-	ClientKind  string           `json:"client_kind,omitempty"`
-	Project     string           `json:"project,omitempty"`
-	Reason      string           `json:"reason,omitempty"`
-	Recipients  []string         `json:"recipients,omitempty"`
-	DeliveryID  string           `json:"delivery_id"`
-	Kind        string           `json:"kind"`
-	Store       string           `json:"store,omitempty"`
-	Host        string           `json:"host,omitempty"`
-	Device      string           `json:"device,omitempty"`
-	Reservation string           `json:"reservation,omitempty"`
-	JobID       string           `json:"job_id,omitempty"`
-	At          time.Time        `json:"at"` // current episode's opening
-	Delivered   bool             `json:"delivered"`
-	Mount       *HostMountHealth `json:"mount,omitempty"`
+	Reason     string           `json:"reason,omitempty"`
+	DeliveryID string           `json:"delivery_id"`
+	Kind       string           `json:"kind"`
+	Store      string           `json:"store,omitempty"`
+	Host       string           `json:"host,omitempty"`
+	Device     string           `json:"device,omitempty"`
+	At         time.Time        `json:"at"` // current episode's opening
+	Delivered  bool             `json:"delivered"`
+	Mount      *HostMountHealth `json:"mount,omitempty"`
 	// Record fields.
 	State           string     `json:"state,omitempty"` // "open" or "closed"
 	FirstAt         *time.Time `json:"first_at,omitempty"`
@@ -53,10 +47,11 @@ type HealthAlert struct {
 // stay even while delivery is disabled; the record count is bounded by distinct kinds and subjects.
 const HealthAlertRetention = 72 * time.Hour
 
-// healthAlertKey is the record identity: kind and subject. Attempt is the latest
-// firing's detail, not a separate problem.
+// healthAlertKey is the record identity: kind and subject. Conditions store it,
+// so the empty positions of retired subjects keep its layout for keys the
+// previous release wrote.
 func healthAlertKey(e HealthAlert) string {
-	return strings.Join([]string{e.Kind, e.Reason, e.Host, e.Machine, e.Device, e.Project, e.ClientKind, e.Store, e.Reservation, e.JobID, strings.Join(e.Recipients, ",")}, "\x00")
+	return strings.Join([]string{e.Kind, e.Reason, e.Host, "", e.Device, "", "", e.Store, "", "", ""}, "\x00")
 }
 
 type healthDelivery struct {
@@ -117,8 +112,6 @@ type healthCondition struct {
 	Samples     []healthSample `json:"samples,omitempty"`
 	WasBad      bool           `json:"was_bad,omitempty"`
 	SeenHealthy bool           `json:"seen_healthy,omitempty"`
-	// Only rejected, oversized auto-memory demand needs a retained probe.
-	// Accepted jobs already live in the queue. Drop the probe on recovery.
 	// Record is the healthAlertKey this active condition keeps open.
 	Record string `json:"record,omitempty"`
 }
@@ -175,15 +168,11 @@ func (q *Queue) observeHealth(key string, bad bool, delay time.Duration, e Healt
 		}
 		if !c.Active && now.Sub(c.Since) >= delay {
 			c.Active, c.LastAlert = true, now
-			c.Record = q.recordHealthAlert(e, false)
+			c.Record = q.recordHealthAlert(e)
 		}
 	}
 	q.s.Health.Conditions[key] = c
 }
-
-// appendHealthAlert records a point event (no condition clears it): the record
-// closes at once and delivers one notification per episode.
-func (q *Queue) appendHealthAlert(e HealthAlert) { q.recordHealthAlert(e, true) }
 
 // Records are a handful of rows; copy before editing because rollback and read
 // snapshots may still own the previous slice. Every edited index is persisted.
@@ -201,16 +190,13 @@ func (q *Queue) healthEventChanged(i int) {
 // recordHealthAlert opens, reopens or updates the one record for e's kind and
 // subject and returns its key. A reopen whose closing was never delivered
 // continues the receiver's open episode instead of notifying again.
-func (q *Queue) recordHealthAlert(e HealthAlert, point bool) string {
+func (q *Queue) recordHealthAlert(e HealthAlert) string {
 	now := q.clock.Now()
 	key := healthAlertKey(e)
 	events := q.editHealthEvents()
 	i := slices.IndexFunc(events, func(r HealthAlert) bool { return r.State != "" && healthAlertKey(r) == key })
 	n := e
 	n.LastAt, n.State, n.ClosedAt, n.Delivered, n.ClosedDelivered = &now, "open", nil, false, false
-	if point {
-		n.State, n.ClosedAt = "closed", &now
-	}
 	if i < 0 {
 		n.DeliveryID, n.At, n.FirstAt, n.Count = ID(), now, &now, 1
 		events = append(events, n)
@@ -226,9 +212,6 @@ func (q *Queue) recordHealthAlert(e HealthAlert, point bool) string {
 			n.DeliveryID, n.At, n.OpeningAttempted = ID(), now, false
 		} else {
 			n.DeliveryID, n.At, n.Delivered = r.DeliveryID, r.At, r.Delivered
-			if point {
-				n.ClosedDelivered = r.ClosedDelivered
-			}
 		}
 		events[i] = n
 	}
@@ -497,7 +480,7 @@ func (q *Queue) ackHealthDelivery(ctx context.Context, d healthDelivery) error {
 func (q *Queue) healthRecoverySustain(e HealthAlert) time.Duration {
 	var window time.Duration
 	for _, m := range q.s.Machines {
-		if (e.Host != "" && hostID(m) == e.Host) || (e.Machine != "" && m.ID == e.Machine) {
+		if e.Host != "" && hostID(m) == e.Host {
 			window = max(window, hostDegradedSustain(m))
 		}
 	}

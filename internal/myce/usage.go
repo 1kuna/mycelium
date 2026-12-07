@@ -14,7 +14,6 @@ type UsageSummary struct {
 	Name        string  `json:"name"`
 	GPUHours    float64 `json:"gpu_hours"`
 	BusyPercent float64 `json:"busy_percent"`
-	IdleHours   float64 `json:"idle_hours"`
 }
 
 // ProjectUsage has no occupancy: a project has no observed-time denominator.
@@ -301,7 +300,6 @@ func readUsage(ctx context.Context, db *sql.DB, now time.Time) (UsageReport, err
 			machines[key.machine] = m
 		}
 		m.GPUHours += busy / 3600
-		m.IdleHours += max(0, sample.Observed-busy) / 3600
 		coverage[key.machine] += sample.Observed
 		date := time.Unix(key.at, 0).UTC().Format("2006-01-02")
 		mk := date + "/machine/" + key.machine

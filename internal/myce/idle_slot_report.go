@@ -63,7 +63,7 @@ func (q *Queue) slotReport(ctx context.Context, since, through time.Time) (*Util
 			}
 			for _, t := range targets {
 				series := slotIdleSeries(t)
-				c, err := card(series.key)
+				c, err := card(string(series))
 				if err != nil {
 					return nil, err
 				}
@@ -125,7 +125,7 @@ WHERE host>=x'73' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 	for _, key := range slices.Sorted(maps.Keys(cards)) {
 		c := cards[key]
 		from, reason := maxTime(since, cursors[key]), idleMissingReport
-		if e, ok := current[idleSeries{slotSeries, key}]; ok && revision >= latest && !observed.After(through) {
+		if e, ok := current[idleSeries(key)]; ok && revision >= latest && !observed.After(through) {
 			cut := time.Time{}
 			switch {
 			case e.State == cardUnknown:

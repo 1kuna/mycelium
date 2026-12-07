@@ -162,8 +162,6 @@ type Queue struct {
 	completionPending               map[string]struct{}       // Terminal jobs with an undelivered queue webhook, protected by q.mu.
 	notifyDestinations              NotifyDestinations        // Immutable after Open.
 	notifyReceivers                 map[string]notifyReceiver // project/name; protected by q.mu; mirrors notify_receivers
-	retiredWebhooks                 string                    // Retired --completion-webhooks path; never read.
-	retiredWebhooksPresent          atomic.Bool
 	healthStorageDelay              time.Duration
 	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
