@@ -178,12 +178,35 @@ func maxTime(a, b time.Time) time.Time {
 }
 
 // Encode the group's changed rows off the physical lock, then commit them.
+// Usage samples are bookkeeping: only a maintenance tick's group records them,
+// so worker and client commits carry their own rows and the root alone.
 func (q *Queue) persistUsage(observationOnly bool) error {
 	var batch queueWriteBatch
 	var next *queuePersistenceUpdate
 	var stateRecord *readRecord
+	var samples []usageSample
+	if q.usageFlush {
+		samples = q.usageWrites
+	}
 	prepare := func() error {
-		for _, r := range q.usageWrites {
+		// The table adds every write into its bucket, so one row per key.
+		type bucket struct {
+			at                                   int64
+			span                                 int
+			machine, device, project, job, model string
+		}
+		rows := map[bucket]*usageSample{}
+		var order []*usageSample
+		for _, r := range samples {
+			k := bucket{r.At, r.Span, r.Machine, r.Device, r.Project, r.Job, r.Model}
+			if o := rows[k]; o != nil {
+				o.Busy, o.Idle, o.Pinned, o.Memory, o.Observed = o.Busy+r.Busy, o.Idle+r.Idle, o.Pinned+r.Pinned, o.Memory+r.Memory, o.Observed+r.Observed
+				continue
+			}
+			rows[k] = &r
+			order = append(order, &r)
+		}
+		for _, r := range order {
 			batch.add(`INSERT INTO usage_samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(at,span,machine,device,project,job,model) DO UPDATE SET busy=busy+excluded.busy,idle=idle+excluded.idle,pinned=pinned+excluded.pinned,memory_seconds=memory_seconds+excluded.memory_seconds,observed=observed+excluded.observed`, r.At, r.Span, r.Machine, r.Device, r.Project, r.Job, r.Model, r.Busy, r.Idle, r.Pinned, r.Memory, r.Observed)
 		}
 		if err := q.memoryEvidencePending.prepareWrite(&batch); err != nil {
@@ -203,6 +226,9 @@ func (q *Queue) persistUsage(observationOnly bool) error {
 	}
 	if err := q.commitRows(context.Background(), &batch, true); err != nil {
 		return err
+	}
+	if q.usageFlush {
+		q.usageWrites, q.usageFlush = nil, false
 	}
 	if q.memoryEvidencePending != nil {
 		q.memoryEvidencePending.writes = nil

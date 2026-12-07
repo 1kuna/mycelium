@@ -225,8 +225,8 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 					tc.status, tc.code, tc.offset, firstStatus.Load(), resumed.Load(), err)
 			}
 			w.Machine.FileTransfer = s.state.FileTransfer.fileTransferOutcome
-			if _, err := w.fixtureCheckin(ctx, Checkin{Machine: w.Machine, Running: &Execution{ID: j.ID, Attempt: j.Attempt}}); err != nil {
-				t.Fatal(err)
+			if _, err := w.fixtureCheckin(ctx, Checkin{Machine: w.Machine, Running: &Execution{ID: j.ID, Attempt: j.Attempt}}); err != nil || q.Tick() != nil {
+				t.Fatal("check-in then tick:", err)
 			}
 			q.mu.Lock()
 			defer q.mu.Unlock()
