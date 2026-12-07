@@ -8,18 +8,6 @@ package myce
 #include <mach/mach.h>
 #include <errno.h>
 
-// Resident bytes and birth of one process from a single kernel call, or -errno.
-static int myce_task_resident(int pid, unsigned long long *rss, long long *sec, long long *usec) {
-    struct proc_taskallinfo info;
-    errno = 0;
-    int n = proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, sizeof(info));
-    if (n != (int)sizeof(info)) return errno ? -errno : -ESRCH;
-    *rss = info.ptinfo.pti_resident_size;
-    *sec = (long long)info.pbsd.pbi_start_tvsec;
-    *usec = (long long)info.pbsd.pbi_start_tvusec;
-    return 0;
-}
-
 // Physical footprint and resident size of one process, then its birth, or
 // -errno. The footprint includes Metal buffers (IOKit/graphics memory charged
 // to the task) and compressed pages, which the resident size omits. Birth is
@@ -76,18 +64,8 @@ import (
 // was three 1 s samples, so overshoot was the job's growth rate times ~3 s.
 const processMemorySamplePeriod = attemptMemorySamplePeriod
 
-// ok=false means this sample needs the ps fallback (process table unreadable,
-// or an owned process this user cannot inspect, such as a sandbox account).
-func darwinFastOwnedResident(roots map[int]string) (uint64, int, error, bool) {
-	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
-	if err != nil {
-		return 0, 0, nil, false
-	}
-	return ownedResidentFromTable(roots, darwinProcRows(procs), func(pid int) (int, error) { return unix.Getsid(pid) }, libprocResident, processBirth)
-}
-
-// The same owned tree as darwinFastOwnedResident, summing phys_footprint and
-// RSS. Measured on M4 Macs (#1044), private and shared MTLBuffers filled by a
+// The owned tree (process group or session, then descendants) summing
+// phys_footprint and RSS. Measured on M4 Macs (#1044), private and shared MTLBuffers filled by a
 // GPU blit raise the footprint 1:1 while RSS sees none of them. There is no ps
 // fallback: a process this user cannot inspect makes the sample unavailable,
 // and Metal work then keeps its envelope.
@@ -119,15 +97,6 @@ func libprocFootprint(pid int) ([2]uint64, string, error) {
 		return [2]uint64{}, "", syscall.Errno(-rc)
 	}
 	return [2]uint64{uint64(footprint), uint64(rss)}, fmt.Sprintf("%d:%d", int64(sec), int64(usec)), nil
-}
-
-func libprocResident(pid int) (uint64, string, error) {
-	var rss C.ulonglong
-	var sec, usec C.longlong
-	if rc := C.myce_task_resident(C.int(pid), &rss, &sec, &usec); rc < 0 {
-		return 0, "", syscall.Errno(-rc)
-	}
-	return uint64(rss), fmt.Sprintf("%d:%d", int64(sec), int64(usec)), nil
 }
 
 func darwinFastPressure() (*gpuHostState, error, bool) {
@@ -167,24 +136,10 @@ type darwinProcRow struct {
 }
 
 // One process-table snapshot supplies membership (process group or session),
-// descendants and births together. Each owned process's resident size is read
+// descendants and births together. Each owned process's two counters are read
 // with its birth in one call; a successor under a reused PID, or a process
 // that exited, is skipped rather than charged. Roots stay strictly fenced.
-// ok=false asks for the ps fallback (an owned process could not be inspected).
-func ownedResidentFromTable(roots map[int]string, rows []darwinProcRow, sid func(int) (int, error), resident func(int) (uint64, string, error), birthOf func(int) (string, error)) (uint64, int, error, bool) {
-	var read func(int) ([2]uint64, string, error)
-	if resident != nil {
-		read = func(pid int) ([2]uint64, string, error) {
-			rss, birth, err := resident(pid)
-			return [2]uint64{rss}, birth, err
-		}
-	}
-	total, members, err, ok := ownedPairFromTable(roots, rows, sid, read, birthOf)
-	return total[0], members, err, ok
-}
-
-// ownedPairFromTable sums two counters read together per owned process (the
-// footprint probe reads phys_footprint and RSS in one call).
+// ok=false means an owned process could not be inspected.
 func ownedPairFromTable(roots map[int]string, rows []darwinProcRow, sid func(int) (int, error), read func(int) ([2]uint64, string, error), birthOf func(int) (string, error)) ([2]uint64, int, error, bool) {
 	var total [2]uint64
 	byPID := make(map[int]darwinProcRow, len(rows))

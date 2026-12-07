@@ -13,11 +13,9 @@ import (
 
 func localProcessMemory() *processMemoryProbe {
 	return &processMemoryProbe{
+		// Used only where the footprint reader is unavailable (non-cgo builds).
 		OwnedResident: func(roots map[int]string) (uint64, int, error) {
 			probeguard.Check()
-			if bytes, members, err, ok := darwinFastOwnedResident(roots); ok {
-				return bytes, members, err
-			}
 			return ownedSessionResident(roots)
 		},
 		OwnedFootprint: darwinOwnedFootprintProbe(),
