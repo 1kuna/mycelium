@@ -869,19 +869,13 @@ type Client struct {
 	// sharedWire lets a worker follow a cutover or rollback without a
 	// restart: a shared member advertises its control protocol on refusal,
 	// and only a single queue answers worker control without a turn.
-	sharedWire       *atomic.Bool
-	publication      *publicationProgress
-	publicationWire  *atomic.Bool
-	inventoryWire    *atomic.Bool
-	stagingWire      *atomic.Bool
-	launchTimingWire *atomic.Bool
-	faultWire        *atomic.Bool
-	stopTimelineWire *atomic.Bool
-	URL              string
-	Token            string
-	endpoints        *queueEndpoints
-	joining          *joiningEndpoints
-	HTTP             *http.Client // Its Timeout bounds API calls; file transfers use progress budgets.
+	sharedWire  *atomic.Bool
+	publication *publicationProgress
+	URL         string
+	Token       string
+	endpoints   *queueEndpoints
+	joining     *joiningEndpoints
+	HTTP        *http.Client // Its Timeout bounds API calls; file transfers use progress budgets.
 	// Tests shorten the file transfer budgets; zero uses the defaults.
 	transferIdle   time.Duration
 	Clock          Clock // Optional observation clock.
@@ -907,34 +901,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 	var last error
 	for {
 		started := clock.Now()
-		prepared, stagingFields := stagingWireInput(in, c.stagingWire != nil && c.stagingWire.Load())
-		prepared, launchFields := launchTimingWireInput(prepared, c.launchTimingWire != nil && c.launchTimingWire.Load())
-		wireIn, faultFields := faultWireInput(prepared, c.faultWire != nil && c.faultWire.Load())
-		wireIn, stopFields := stopTimelineWireInput(wireIn, c.stopTimelineWire != nil && c.stopTimelineWire.Load())
-		err := c.callWatched(ctx, method, path, wireIn, out)
-		if stopFields && requestDecodeRefused(err) && !c.stopTimelineWire.Load() {
-			wireIn, _ = stopTimelineWireInput(wireIn, false)
-			err = c.callWatched(ctx, method, path, wireIn, out)
-		}
-		if (faultFields || stagingFields || launchFields) && requestDecodeRefused(err) {
-			// A staging-capable predecessor can reject launch timings alone.
-			launchDowngrade := launchFields && !c.launchTimingWire.Load()
-			keepStaging := launchDowngrade && c.stagingWire != nil && c.stagingWire.Load()
-			keepFaults := launchDowngrade && c.faultWire != nil && c.faultWire.Load()
-			if c.faultWire != nil && !keepFaults {
-				c.faultWire.Store(false)
-			}
-			if c.stagingWire != nil && !keepStaging {
-				c.stagingWire.Store(false)
-			}
-			if c.launchTimingWire != nil {
-				c.launchTimingWire.Store(false)
-			}
-			legacy, _ := faultWireInput(wireIn, keepFaults)
-			legacy, _ = stagingWireInput(legacy, keepStaging)
-			legacy, _ = launchTimingWireInput(legacy, false)
-			err = c.callWatched(ctx, method, path, legacy, out)
-		}
+		err := c.callWatched(ctx, method, path, in, out)
 		if err == nil {
 			c.publication.failed(nil) // A complete, acknowledged request clears history.
 		}
@@ -974,11 +941,6 @@ func retryCall(method, path string, out any, err error) bool {
 	_, streaming := out.(io.Writer)
 	return errors.As(err, &api) && (api.Status == 429 || api.Status == 503) ||
 		!streaming && !IsTLSIdentityError(err) && (errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF))
-}
-
-func requestDecodeRefused(err error) bool {
-	var rejected *HTTPError
-	return errors.As(err, &rejected) && rejected.Status == http.StatusBadRequest && rejected.Code == "request_invalid"
 }
 
 func idempotentRead(method, path string) bool {
@@ -1181,19 +1143,6 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			c.sharedWire.Store(false)
 			proposal, mutation = false, false
 		}
-	}
-	advertisesWorkerProtocol := workerProtocolEndpoint(path) && !(mutation && handover == "")
-	if c.stagingWire != nil && advertisesWorkerProtocol {
-		c.stagingWire.Store(res.Header.Get(stagingPhasesHeader) == stagingPhasesProtocol)
-	}
-	if c.launchTimingWire != nil && advertisesWorkerProtocol {
-		c.launchTimingWire.Store(res.Header.Get(launchTimingsHeader) == launchTimingsWire)
-	}
-	if c.faultWire != nil && advertisesWorkerProtocol {
-		c.faultWire.Store(res.Header.Get(faultEvidenceHeader) == faultEvidenceProtocol)
-	}
-	if c.stopTimelineWire != nil && advertisesWorkerProtocol {
-		c.stopTimelineWire.Store(res.Header.Get(stopTimelineHeader) == stopTimelineProtocol)
 	}
 	if res.StatusCode >= 300 {
 		e := &HTTPError{Status: res.StatusCode, RetryAfter: retryAfter(res.Header.Get("Retry-After"), c.clock().Now()), Message: "request failed"}

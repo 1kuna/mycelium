@@ -38,64 +38,14 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 	if w.Client.Clock == nil {
 		w.Client.Clock = w.Clock
 	}
-	if w.Client.publicationWire != nil && !w.Client.publicationWire.Load() {
-		c.Machine.ResultPublications = nil
-	}
-	if w.Client.inventoryWire != nil && !w.Client.inventoryWire.Load() {
-		c.Machine.InventoryProbe = nil
-	}
 	c.period = checkinPeriod(w.Interval)
 	c.AttemptProtocol = keyedAttemptProtocol
-	ownerFreezeSent := false
-	for i, report := range c.Attempts {
-		if !report.OwnerFrozen {
-			continue
-		}
-		if w.ownerFreezeWire != nil && w.ownerFreezeWire.Load() {
-			ownerFreezeSent = true
-		} else {
-			c.Attempts[i].OwnerFrozen = false
-		}
-	}
 	c = w.deviceTelemetryCheckin(c)
 	if w.toolReport != nil {
 		c = w.toolReport.checkin(c)
 	}
-	c = w.diskBudgetCheckin(c)
 	var reply Reply
 	err := w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
-	if ownerFreezeSent && requestDecodeRefused(err) {
-		w.ownerFreezeWire.Store(false)
-		for i := range c.Attempts {
-			c.Attempts[i].OwnerFrozen = false
-		}
-		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
-	}
-	var refusal *HTTPError
-	if c.Machine.InventoryProbe != nil && errors.As(err, &refusal) && refusal.Status == 400 && refusal.Code == "request_invalid" {
-		// Rolling upgrades: predecessor queues still consume device reasons.
-		if w.Client.inventoryWire != nil {
-			w.Client.inventoryWire.Store(false)
-		}
-		c.Machine.InventoryProbe = nil
-		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
-	}
-	if len(c.Machine.ResultPublications) > 0 && errors.As(err, &refusal) && refusal.Status == 400 && refusal.Code == "request_invalid" {
-		c.Machine.ResultPublications = nil
-		if w.Client.publicationWire != nil {
-			w.Client.publicationWire.Store(false)
-		}
-		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
-	}
-	if (hasDiskBudgetWireFields(c) || hasForeignDetailFields(c)) && errors.As(err, &refusal) && refusal.Status == 400 && refusal.Code == "request_invalid" {
-		// A strict predecessor queue (for example after a queue rollback)
-		// refuses the additive field sets; retry once with none.
-		c = withoutForeignDetailFields(withoutDiskBudgetFields(c))
-		if w.diskBudgetWire != nil {
-			w.diskBudgetWire.supported, w.diskBudgetWire.foreign = false, false
-		}
-		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
-	}
 	if err != nil {
 		if w.Client.joining != nil && !w.Client.joining.fixed && joiningConnectionLost(ctx, err) {
 			return Reply{}, &checkinConnectionLost{err}
@@ -110,17 +60,8 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 	if err != nil {
 		return Reply{}, err
 	}
-	if w.diskBudgetWire != nil {
-		w.diskBudgetWire.supported = reply.WorkerDiskBudgetProtocol == workerDiskBudgetProtocol &&
-			reply.WorkerDiskHeadroomProtocol == workerDiskHeadroomProtocol &&
-			reply.WorkerDiskTrendProtocol == workerDiskTrendProtocol
-		w.diskBudgetWire.foreign = reply.HostForeignProtocol == hostForeignProtocol
-	}
 	if w.toolReport != nil {
 		w.toolReport.accept(c, reply)
-	}
-	if w.ownerFreezeWire != nil {
-		w.ownerFreezeWire.Store(reply.OwnerFreeze)
 	}
 	// A lost/discarded assignment leaves no local custody to stop. Validate
 	// the whole reply first, then explicitly release only unheld own-session

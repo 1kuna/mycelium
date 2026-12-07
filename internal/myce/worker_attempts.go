@@ -171,22 +171,6 @@ func (a *attemptSupervisor) update(w Worker, d AttemptDirective, connected, admi
 	}
 }
 
-// A previous-release queue authorizes a scarce-host stop just before delivery;
-// the current queue allows the exact attempt it is stopping.
-func (a *attemptSupervisor) authorizeYieldStop(ctx context.Context, w Worker) (bool, error) {
-	var authorization struct {
-		Allowed bool `json:"allowed"`
-	}
-	identity := Result{Machine: w.Machine.ID, Session: a.job.Session, Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}}
-	err := w.Client.Call(ctx, "POST", "/api/workers/yield-stop", identity, &authorization)
-	if err == nil && authorization.Allowed {
-		// Authorization is durable stop custody, before persistence or signal
-		// delivery can block. Reconnect never clears this latch.
-		a.stopAdmission()
-	}
-	return err == nil && authorization.Allowed, err
-}
-
 func (a *attemptSupervisor) run(ctx context.Context) {
 	defer close(a.done)
 	a.mu.Lock()
@@ -438,11 +422,6 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				if err := s.save(); err != nil {
 					finish(err)
 					return
-				}
-			}
-			if p != nil && d.Stop && !d.UserCancel && scarceYieldStop(d.PriorityStop) && s.state.PriorityStop == nil {
-				if allowed, e := a.authorizeYieldStop(ioCtx, w); e != nil || !allowed {
-					d.Stop = false
 				}
 			}
 			if p != nil && d.Stop {
@@ -871,7 +850,7 @@ func (s *workerStore) attemptStores() ([]*workerStore, error) {
 	stores := []*workerStore{}
 	var retired []*workerStore
 	for _, name := range s.state.Attempts {
-		if filepath.Base(name) != name || name != "legacy-state.json" && (!strings.HasPrefix(name, "state-attempt-") || !strings.HasSuffix(name, ".json")) {
+		if filepath.Base(name) != name || !strings.HasPrefix(name, "state-attempt-") || !strings.HasSuffix(name, ".json") {
 			return nil, errors.New("invalid saved attempt index")
 		}
 		if _, err := os.Stat(filepath.Join(s.dir, name)); err != nil {
@@ -880,20 +859,6 @@ func (s *workerStore) attemptStores() ([]*workerStore, error) {
 	}
 	if s.state.Job != nil {
 		return nil, errors.New("retired single-attempt root spool; archive it and install a current worker")
-	}
-	// r6.8 may retain a child already adopted before the release floor. Its
-	// exact process/result custody must still be recovered, never imported anew.
-	data, err := os.ReadFile(filepath.Join(s.dir, "legacy-state.json"))
-	if err == nil {
-		child := &workerStore{dir: s.dir, stateName: "legacy-state.json"}
-		if err = decodeWorkerState(data, &child.state); err != nil {
-			return nil, err
-		}
-		if child.state.Job != nil {
-			stores = append(stores, child)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
 	}
 	paths, err := filepath.Glob(filepath.Join(s.dir, "state-attempt-*.json"))
 	if err != nil {
@@ -1469,14 +1434,12 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
 			}
 			m.Capabilities = slices.DeleteFunc(m.Capabilities, func(c string) bool {
-				return c == ephemeralCapability || c == ephemeralLegacyCapability || c == ephemeralSnapshotsCapability || c == "native_network" || c == "native_sidecars" || c == "native_network_partial" || strings.HasPrefix(c, "native_isolation_")
+				return c == ephemeralCapability || c == ephemeralSnapshotsCapability || c == "native_network" || c == "native_sidecars" || c == "native_network_partial" || strings.HasPrefix(c, "native_isolation_")
 			})
 			m.Capabilities = append(m.Capabilities, w.nativeIsolationCapabilities()...)
 			refusal, supportErr := w.checkEphemeralSupport()
 			if supportErr == nil {
-				// Keep accepting the older queue's plain-command contract during
-				// a rolling upgrade; v2 queues require the expanded contract.
-				m.Capabilities = append(m.Capabilities, ephemeralLegacyCapability, ephemeralCapability)
+				m.Capabilities = append(m.Capabilities, ephemeralCapability)
 				if w.modelSnapshots != nil {
 					m.Capabilities = append(m.Capabilities, ephemeralSnapshotsCapability)
 				}

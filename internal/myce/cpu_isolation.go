@@ -11,9 +11,6 @@ import (
 const cpuIsolationUnavailable = "cpu_accelerator_isolation_unavailable"
 
 func (w Worker) cpuRuntime() MachineProbe {
-	if w.cpuRuntimeProbe != nil {
-		return *w.cpuRuntimeProbe
-	}
 	return LocalMachineProbe()
 }
 

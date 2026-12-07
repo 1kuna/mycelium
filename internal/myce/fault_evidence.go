@@ -142,11 +142,7 @@ func faultAttempt(j Job) FaultAttempt {
 func (w *Worker) captureFault(d MachineDevice, line KernelLogLine, key, kind, attribution string) *FaultEvidence {
 	started := time.Now() // Measurement only; event/decision times use Clock.
 	e := &FaultEvidence{Event: key, Kind: kind, Device: d.ID, KernelAt: line.At, CapturedAt: w.Clock.Now(), DeviceAttribution: attribution}
-	source := w.FaultHostSource
-	if source == nil {
-		source = workerFaultHost
-	}
-	e.Host, e.Unavailable = source()
+	e.Host, e.Unavailable = workerFaultHost()
 	var processes []*process
 	if w.control != nil {
 		w.control.mu.Lock()
@@ -172,13 +168,7 @@ func (w *Worker) captureFault(d MachineDevice, line KernelLogLine, key, kind, at
 		if memory != nil {
 			a.PIDError = memory.processIDs(ids) != nil
 		} else {
-			source := w.FaultProcessSource
-			if source == nil {
-				source = func(roots map[int]string) ([]int, error) {
-					return faultOwnedPIDs(roots, processBirth, workerGroupMembers)
-				}
-			}
-			members, err := source(roots)
+			members, err := faultOwnedPIDs(roots, processBirth, workerGroupMembers)
 			a.PIDError = err != nil
 			for _, pid := range members {
 				ids[pid] = true

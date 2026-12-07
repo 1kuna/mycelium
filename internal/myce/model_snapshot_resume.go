@@ -180,7 +180,7 @@ func (w Worker) legacyCheckpointModelSnapshots(dir string, j *Job, writer int) m
 	}
 	keys := map[string]string{}
 	ambiguous := map[string]bool{}
-	for _, path := range append(paths, filepath.Join(dir, "legacy-state.json")) {
+	for _, path := range paths {
 		old := workerStore{dir: dir, stateName: filepath.Base(path)}
 		if readCustodianJSON(dir, old.stateName, &old.state) != nil || old.state.Session != copy.Session || !validCustodianID(old.state.Identity) {
 			continue

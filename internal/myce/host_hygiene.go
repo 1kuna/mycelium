@@ -450,10 +450,7 @@ func cloneHostHealth(h HostHealth) HostHealth {
 func startWorkerHealth(ctx context.Context, w Worker, root *workerStore) (*hostHealthMonitor, error) {
 	dir := root.dir
 	w.CheckpointRoot = root.state.CheckpointRoot
-	source := w.HostHealthSource
-	if source == nil {
-		source = workerHostHealthSource
-	}
+	source := workerHostHealthSource
 	if source == nil {
 		return nil, nil
 	}

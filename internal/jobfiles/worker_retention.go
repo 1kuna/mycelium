@@ -40,7 +40,7 @@ func ReadWorkerCustody(dir string, decode func([]byte) (WorkerRecord, error)) (W
 		custody.active[*key] = true
 		custody.jobs[key.ID] = true
 	}
-	for _, name := range append(names, filepath.Join(dir, "legacy-state.json"), filepath.Join(dir, "state.json")) {
+	for _, name := range append(names, filepath.Join(dir, "state.json")) {
 		data, err := os.ReadFile(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
