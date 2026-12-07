@@ -129,21 +129,33 @@ database mode 0600. Capture worker readings in the same operation using an
 authorized read of `GET /api/status?view=snapshot&sections=machines`. Save
 that response as a private 0600 file. The queue drops volatile worker readings
 from SQLite on purpose. Capture on a stable fleet so the report's worker
-sessions match the backup. Copy frozen bundle blobs to a private `blobs/`
-directory when the snapshot has them. Keep the backup, blobs and replay report
-on those hosts. The report contains job and machine IDs.
+sessions match the backup. Use the completed SQLite backup to list the frozen
+bundle digests, including references in split and compressed records. Copy
+those blobs into the private file store's `blobs/` directory. Keep the backup,
+manifest, blobs and replay report on those hosts. The report contains job and
+machine IDs.
 
 ```sh
-umask 077
-sqlite3 -bail -readonly "$LIVE_DB" ".timeout 5000" \
-  "BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;" ".backup $PRIVATE_COPY" "ROLLBACK;"
-./scripts/gate.sh release --state "$PRIVATE_COPY" --at "$SNAPSHOT_UTC" \
-  --baseline "$DEPLOYED_SHA" --workers "$PRIVATE_WORKERS" --files "$PRIVATE_FILE_STORE"
+(
+  set -e
+  umask 077
+  sqlite3 -bail -readonly "$LIVE_DB" ".timeout 5000" \
+    "BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;" ".backup $PRIVATE_COPY" "ROLLBACK;"
+  go run ./scripts/replay-blobs "$PRIVATE_COPY" > "${PRIVATE_COPY}.blobs"
+  set --
+  if [ -s "${PRIVATE_COPY}.blobs" ]; then
+    mkdir -p "$PRIVATE_FILE_STORE/blobs"
+    rsync -rt --files-from="${PRIVATE_COPY}.blobs" "$LIVE_FILE_STORE/blobs/" "$PRIVATE_FILE_STORE/blobs/"
+    set -- --files "$PRIVATE_FILE_STORE"
+  fi
+  ./scripts/gate.sh release --state "$PRIVATE_COPY" --at "$SNAPSHOT_UTC" \
+    --baseline "$DEPLOYED_SHA" --workers "$PRIVATE_WORKERS" "$@"
+)
 ```
 
 Use the deployed queue's full commit SHA. The candidate is the current
 checkout or the full SHA supplied with `--candidate`. Omit `--files` if
-there are no frozen bundles. The gate opens separate copies under a filesystem
+the manifest is empty. The gate opens separate copies under a filesystem
 and network sandbox. On Linux, the sandbox uses bubblewrap with namespaces
 enabled. Prefer the queue host for a cold-storage comparison.
 

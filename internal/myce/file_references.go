@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"iter"
 	"slices"
 )
 
@@ -214,6 +215,23 @@ func (q *Queue) fileReferenceHolder(id string) *Job {
 	return nil
 }
 
+func (q *Queue) fileReferenceHolders() iter.Seq2[string, *Job] {
+	return func(yield func(string, *Job) bool) {
+		for id, j := range q.s.Jobs {
+			if j != nil && !yield(id, j) {
+				return
+			}
+		}
+		for id := range q.records.bindings {
+			if q.s.Jobs[id] == nil {
+				if j := q.fileReferenceHolder(id); j != nil && !yield(id, j) {
+					return
+				}
+			}
+		}
+	}
+}
+
 // releasePendingJobs is every retained job jobReleasePending reports: each
 // job whose own release is pending, and each job it is a member of through
 // fan-out or after:, found upward from the few unreleased ones.
@@ -354,20 +372,7 @@ func (q *Queue) openFileReferences() (string, error) {
 		return "", err
 	}
 	defer insert.Close()
-	holders := map[string]bool{}
-	for id := range q.s.Jobs {
-		holders[id] = true
-	}
-	for _, r := range q.s.Submissions {
-		if r.JobID != "" {
-			holders[r.JobID] = true
-		}
-	}
-	for id := range holders {
-		j := q.fileReferenceHolder(id)
-		if j == nil {
-			continue
-		}
+	for id, j := range q.fileReferenceHolders() {
 		if err := frozenJob(j); err != nil {
 			return "", err
 		}
@@ -415,9 +420,7 @@ func (q *Queue) expiredBlob(hash string) bool {
 	return kept.Valid && kept.Int64 == 0 && !q.catalogKeeps(hash)
 }
 
-// frozenBundleFiles lists every bundle a retained record or the extension
-// catalog names.
-func (q *Queue) frozenBundleFiles(ctx context.Context, db *sql.DB) (map[FileRef]bool, error) {
+func (q *Queue) frozenCatalogBundles() (map[FileRef]bool, error) {
 	refs := map[FileRef]bool{}
 	var err error
 	q.mu.RLock()
@@ -434,6 +437,16 @@ func (q *Queue) frozenBundleFiles(ctx context.Context, db *sql.DB) (map[FileRef]
 	q.mu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("verify frozen bundle: %w", err)
+	}
+	return refs, nil
+}
+
+// frozenBundleFiles lists every bundle a retained record or the extension
+// catalog names.
+func (q *Queue) frozenBundleFiles(ctx context.Context, db *sql.DB) (map[FileRef]bool, error) {
+	refs, err := q.frozenCatalogBundles()
+	if err != nil {
+		return nil, err
 	}
 	rows, err := db.QueryContext(ctx, "SELECT DISTINCT sha256, size_bytes FROM file_references WHERE kind='"+bundleKind+"'")
 	if err != nil {

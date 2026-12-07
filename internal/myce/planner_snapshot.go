@@ -31,7 +31,13 @@ func (q *Queue) applyPlan(ctx context.Context, turn *offerTurn) error {
 	if q.stopping.Load() {
 		return nil
 	}
-	p := q.awaitPlan(ctx)
+	waitCtx := ctx
+	if turn != nil {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, readWait(ctx))
+		defer cancel()
+	}
+	p := q.awaitPlan(waitCtx)
 	if p == nil || !p.effects && (turn == nil || !p.concerns(turn.machine, turn.offers)) {
 		return nil
 	}
