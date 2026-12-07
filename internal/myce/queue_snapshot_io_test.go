@@ -1,11 +1,17 @@
 package myce
 
 import (
+	"encoding/base64"
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"mycelium/internal/filestore"
 )
 
 // Replay the retained-history trigger with real SQLite and current frozen refs.
@@ -32,14 +38,43 @@ func TestQueueHistoryDoesNotAmplifyControlWrites(t *testing.T) {
 		q.s.Extensions[extensionKey(e)] = e
 	}
 	want := map[string]Extension{}
-	for key := range q.s.Extensions {
+	digests := map[string]bool{}
+	for key, e := range q.s.Extensions {
 		want[key] = registeredExtension(t, q, key)
+		digests[e.FilesRef.SHA256] = true
 	}
-	if err := q.update(func() error { return nil }); err != nil {
+	recipe := EnvironmentRecipe{
+		Files:  map[string][]byte{"fixture": []byte("job bundle")},
+		Build:  []string{strings.Repeat("a", q.persistencePageBytes)},
+		Assets: FileManifest{"asset": filestore.RefOf([]byte("ordinary asset"))},
+	}
+	if err := q.files.freezeRecipe(&recipe, nil); err != nil {
+		t.Fatal(err)
+	}
+	digests[recipe.FilesRef.SHA256] = true
+	recipes := map[string]EnvironmentRecipe{"fixture": recipe}
+	if err := q.update(func() error {
+		q.putJob("fixture", &Job{
+			ID: "fixture", Spec: spec("experiment"), State: "succeeded", ReleaseConfirmed: true,
+			EnvironmentRecipes: recipes, SidecarEnvironmentRecipes: map[string]map[string]EnvironmentRecipe{"sidecar": recipes},
+		})
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var err error
+	var splitRefs bool
+	refsKey := fieldPrefix("jobs/fixture") + base64.RawURLEncoding.EncodeToString([]byte("$refs"))
+	if err = q.db.QueryRow("SELECT EXISTS(SELECT 1 FROM queue_state WHERE key=?)", refsKey).Scan(&splitRefs); err != nil || !splitRefs {
+		t.Fatalf("fixture needs a split shared-reference table: %v, %v", splitRefs, err)
+	}
+	if _, err = q.db.Exec("DROP TABLE file_references; DROP TABLE file_reference_index"); err != nil {
+		t.Fatal(err)
+	}
 	q.Close()
+	if got, err := ReplayBlobDigests(path); err != nil || !slices.Equal(got, slices.Sorted(maps.Keys(digests))) {
+		t.Fatalf("replay digest list = %v, %v", got, err)
+	}
 	q, err = Open(path, root, c)
 	if err != nil {
 		t.Fatal(err)

@@ -275,6 +275,9 @@ def select(base):
         if path.parent == pathlib.Path('cmd/statusdoc'):
             packages.setdefault(pathlib.Path('internal/statusdoc'), set()).add('TestStatusFields')
             continue
+        if name == 'scripts/replay-blobs/main.go':
+            packages.setdefault(core_directory, set()).add('TestQueueHistoryDoesNotAmplifyControlWrites')
+            continue
         cli_directory = pathlib.Path('cmd/myce')
         if path.parent == cli_directory or path.parent == pathlib.Path('internal/command'):
             packages.setdefault(cli_directory, set()).update(

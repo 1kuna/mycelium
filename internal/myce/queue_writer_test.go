@@ -573,12 +573,15 @@ func TestWriteGroupMemberSeesEarlierDependents(t *testing.T) {
 	}
 }
 
-// A control commit progresses while a reader is blocked decoding a cold job
-// record, and the next published root exposes it. (A check-in's reply waits
-// for the plan of its commit, which reads that record.)
+// A control commit and a check-in reply progress during a cold job decode,
+// even when the check-in's plan needs that record.
 func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 	q, clock := fixture(t)
 	disableIdleCaptureForReadTest(q)
+	s := spec("experiment")
+	s.Resumable = false
+	job := submit(t, q, s)
+	checkin := Checkin{Machine: machine("control", "fake"), period: time.Second}
 	q.s.Jobs["retained-000"] = &Job{ID: "retained-000", State: "paused", Queued: clock.Now(), Spec: spec("experiment")}
 	if err := q.update(func() error { return nil }); err != nil {
 		t.Fatal(err)
@@ -600,6 +603,13 @@ func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 	<-captured
 	writeDone := make(chan error, 1)
 	go func() {
+		request, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		reply, err := q.CheckinContext(request, checkin)
+		if err != nil || request.Err() != nil || !reply.OwnerFreeze || len(reply.Attempts) != 0 {
+			writeDone <- fmt.Errorf("check-in during cold decode: first-turn reply = %t, directives = %d, request = %v, error = %v", reply.OwnerFreeze, len(reply.Attempts), request.Err(), err)
+			return
+		}
 		writeDone <- q.update(func() error { q.touchJob("retained-000").Spec.Name = "committed"; return nil })
 	}()
 	select {
@@ -617,6 +627,9 @@ func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 	q.observeRead = nil
 	if got, _, err := q.jobSnapshotRead("retained-000"); err != nil || got.Spec.Name != "committed" {
 		t.Fatal("the new root did not expose the commit", got, err)
+	}
+	if reply, err := q.CheckinContext(ctx, checkin); err != nil || reply.Job == nil || reply.Job.ID != job.ID {
+		t.Fatalf("next check-in did not offer %s: %v, %v", job.ID, reply.Job, err)
 	}
 }
 
