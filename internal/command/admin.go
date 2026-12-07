@@ -238,7 +238,7 @@ func parity(ctx context.Context, std stdio, args []string) error {
 	f, a := newFlags(std, "parity "+args[0])
 	var request myce.ParityRequest
 	f.StringVar(&request.Project, "project", "", "project that owns the production work")
-	f.StringVar(&request.Work, "work", "", "exact work identity: kind:<name>, program:<type> or extension:<name>")
+	f.StringVar(&request.Work, "work", "", "exact work identity: extension:<name>")
 	f.StringVar(&request.Kind, "kind", "", "kind of machine: OS, architecture and/or platform, e.g. cuda, mac or linux/amd64/cuda; add defaults to the kind the evidence ran as")
 	f.StringVar(&request.Evidence, "evidence", "", "succeeded check or experiment job that compared outputs on a machine of that kind")
 	if err := f.Parse(args[1:]); err != nil {

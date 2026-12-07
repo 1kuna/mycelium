@@ -35,11 +35,8 @@ type downloadNeed struct {
 // next lock revision) before standard pruning, so a rebuild never re-downloads
 // and re-unpacks what it just fetched (#1480). Before any measurement there is
 // no separate limit. Real disk pressure still prunes downloads through the
-// worker disk floor (MY-34). An explicit DownloadLimit overrides measurement.
+// worker disk floor (MY-34).
 func (c *EnvironmentCache) downloadLimit() (int64, bool) {
-	if c.DownloadLimit > 0 {
-		return c.DownloadLimit, true
-	}
 	var need downloadNeed
 	b, err := os.ReadFile(filepath.Join(c.Root, downloadNeedFile))
 	if err != nil || json.Unmarshal(b, &need) != nil || need.Bytes <= 0 {

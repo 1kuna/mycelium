@@ -104,12 +104,8 @@ type state struct {
 	BatchReleases    map[string]batchRelease      `json:"batch_releases,omitempty"`
 	UsageMaintenance time.Time                    `json:"usage_maintenance,omitempty"`
 	Policies         map[string]ProjectPolicy     `json:"project_policies,omitempty"`
-	// Project-owned production approvals by machine kind (MY-51, #1503); nil
-	// until converted from the host form below.
-	ParityKinds *parityKindStore `json:"parity_kinds,omitempty"`
-	// Host-form mirror of ParityKinds for a rollback to the previous release
-	// (#1341, MY-42); removed next release.
-	ProjectParity    *projectParityStore  `json:"project_parity,omitempty"`
+	// Project-owned production approvals by machine kind (MY-51, #1503).
+	ParityKinds      *parityKindStore     `json:"parity_kinds,omitempty"`
 	FairUsageVersion int                  `json:"fair_usage_version,omitempty"`
 	FairUsage        map[string]FairUsage `json:"fair_usage,omitempty"`
 	UsageAt          time.Time            `json:"usage_at,omitempty"`
@@ -827,7 +823,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	}
 	var recipes map[string]EnvironmentRecipe
 	var frozenLock *EnvironmentLock
-	var sidecarRecipes map[string]map[string]EnvironmentRecipe
 	var recipeErr error
 	requiresStore := len(files) > 0
 	var entryCoverage *EntryCoverage
@@ -836,24 +831,12 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		// Digest before freezeRecipes moves the bytes to the file store.
 		frozenLock = environmentLock(recipes)
 		if recipeErr == nil {
-			sidecarRecipes, recipeErr = catalog.resolveSidecarEnvironments(prepared)
-		}
-		if recipeErr == nil {
 			entryCoverage = deriveEntryCoverage(prepared, recipes)
 		}
 		requiresStore = requiresStore || recipesNeedFreeze(recipes)
-		for _, side := range sidecarRecipes {
-			requiresStore = requiresStore || recipesNeedFreeze(side)
-		}
 		if recipeErr == nil && (ready || !requiresStore) {
 			verified := map[FileRef]bool{}
 			recipeErr = store.freezeRecipes(recipes, verified, ctx)
-			for _, side := range sidecarRecipes {
-				if recipeErr != nil {
-					break
-				}
-				recipeErr = store.freezeRecipes(side, verified, ctx)
-			}
 		}
 	}
 
@@ -1005,7 +988,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		s.AuthoringOrigin = submittedOrigin(s)
 		id := ID()
-		j := &Job{EntryCoverage: entryCoverage, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
+		j := &Job{EntryCoverage: entryCoverage, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
 		if target != "" {
 			j.Completion = &CompletionState{WebhookTarget: target}
 		}

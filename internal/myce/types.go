@@ -300,6 +300,13 @@ func (s Spec) Validate() error {
 		if err := lowerExecution(&s); err != nil {
 			return reject("job_execution_invalid", err)
 		}
+		// A command's sidecars run in its environment; only extension
+		// variants give a sidecar its own.
+		for _, side := range s.Run.Sidecars {
+			if side.Environment != "" {
+				return reject("job_execution_invalid", fmt.Errorf("sidecar %s: sidecars run in the job's environment", side.Name))
+			}
+		}
 	}
 	if err := normalizeJobClass(&s); err != nil {
 		return err
@@ -577,8 +584,7 @@ type Job struct {
 	EligibleUnknownMachines []string  `json:"eligible_unknown_machines,omitempty"`
 	EligibleUnrestricted    bool      `json:"eligible_unrestricted,omitempty"`
 
-	EntryCoverage             *EntryCoverage                          `json:"entry_coverage,omitempty"`
-	SidecarEnvironmentRecipes map[string]map[string]EnvironmentRecipe `json:"sidecar_environment_recipes,omitempty"`
+	EntryCoverage *EntryCoverage `json:"entry_coverage,omitempty"`
 
 	HostMemoryCharge *AttemptHostMemoryCharge `json:"host_memory_charge,omitempty"`
 

@@ -374,18 +374,12 @@ func environmentPlatformsMatch(needs ResourceNeeds, recipes map[string]Environme
 	return false
 }
 
-// commandEnvironmentRecipes are a command job's main and sidecar recipes on m.
+// commandEnvironmentRecipes are a command job's recipes on m.
 func commandEnvironmentRecipes(j *Job, m *Machine) []EnvironmentRecipe {
-	out := []EnvironmentRecipe{}
 	if r, ok := j.EnvironmentRecipes[m.GPU]; ok {
-		out = append(out, r)
+		return []EnvironmentRecipe{r}
 	}
-	for _, name := range sortedPortabilityKeys(j.SidecarEnvironmentRecipes) {
-		if r, ok := j.SidecarEnvironmentRecipes[name][m.GPU]; ok && !slices.ContainsFunc(out, func(old EnvironmentRecipe) bool { return old.Key == r.Key }) {
-			out = append(out, r)
-		}
-	}
-	return out
+	return []EnvironmentRecipe{}
 }
 
 func environmentKey(j *Job, m *Machine) string {
@@ -620,9 +614,6 @@ type EnvironmentCache struct {
 	Clock       Clock
 	Fetch       func(context.Context, FileRef, string) error
 	Run         func(context.Context, []string, string, []string, io.Writer, io.Writer) error
-	// DownloadLimit overrides the measured download-cache limit
-	// (downloadLimit); zero derives it from builds on this host.
-	DownloadLimit int64
 	// growToNeed sizes a dev session's cache from what its environments
 	// measure, bounded by the host's room above the disk floor (#1540).
 	growToNeed bool

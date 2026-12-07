@@ -252,20 +252,13 @@ func TestProductionRevokesUnstartedPreparation(t *testing.T) {
 			t.Fatalf("authorize CPU beside the stopping accelerator build: %v", err)
 		}
 	})
-	t.Run("cold-setup-includes-every-locked-member", func(t *testing.T) {
+	t.Run("cold-setup-includes-the-locked-environment", func(t *testing.T) {
 		m := cpuMachine("node", "node", "cpu", 4, 64)
-		j := &Job{
-			EnvironmentRecipes:        map[string]EnvironmentRecipe{"cpu": {Key: "main"}},
-			SidecarEnvironmentRecipes: map[string]map[string]EnvironmentRecipe{"sidecar": {"cpu": {Key: "sidecar"}}},
-		}
-		recipes := commandEnvironmentRecipes(j, &m)
-		if len(recipes) != 2 || recipes[0].Key == recipes[1].Key {
-			t.Fatalf("want two locked member recipes, got %+v", recipes)
-		}
-		m.Environments = []string{recipes[0].Key, recipes[1].Key}
-		m.EnvironmentBuildSeconds = map[string]float64{recipes[0].Key: 1, recipes[1].Key: 450}
-		if got, known := measuredSetupSeconds(j, &m, true); !known || got != 451 {
-			t.Errorf("cold cost = %g, known=%v, want 451 seconds", got, known)
+		j := &Job{EnvironmentRecipes: map[string]EnvironmentRecipe{"cpu": {Key: "main"}}}
+		m.Environments = []string{"main"}
+		m.EnvironmentBuildSeconds = map[string]float64{"main": 450}
+		if got, known := measuredSetupSeconds(j, &m, true); !known || got != 450 {
+			t.Errorf("cold cost = %g, known=%v, want 450 seconds", got, known)
 		}
 		if got, known := measuredSetupSeconds(j, &m, false); !known || got != 0 {
 			t.Errorf("warm cost = %g, known=%v, want 0 seconds", got, known)

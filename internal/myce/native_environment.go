@@ -8,30 +8,12 @@ import (
 	"strings"
 )
 
-func (c EnvironmentCatalog) resolveSidecarEnvironments(s Spec) (map[string]map[string]EnvironmentRecipe, error) {
-	out := map[string]map[string]EnvironmentRecipe{}
-	for _, side := range s.Run.Sidecars {
-		if side.Environment != "" {
-			recipes, err := c.resolveEnvironment(Environment{Name: side.Environment})
-			if err != nil {
-				return nil, err
-			}
-			// Unlike legacy advertised environments, helpers need a cache root to bind.
-			if len(recipes) == 0 {
-				return nil, rejectFieldRule("job_environment_invalid", fmt.Errorf("sidecar %s requires a registered environment recipe", side.Name))
-			}
-			out[side.Name] = recipes
-		}
-	}
-	return out, nil
-}
-
 func (g *nativeGroup) sidecarEnvironment(j Job, side NativeSidecar, inherited string) (string, func(), error) {
 	if side.Environment == "" {
 		return inherited, nil, nil
 	}
-	recipes := j.SidecarEnvironmentRecipes[side.Name]
-	recipe, ok := recipes[g.worker.Machine.GPU]
+	var recipe EnvironmentRecipe
+	ok := false
 	if j.Extension != nil {
 		for _, e := range j.Extensions {
 			if e.Digest == j.Extension.Digest {

@@ -210,9 +210,6 @@ func storageRootBlock(j *Job, m *Machine) UnavailableRoot {
 			}
 			missing := missingRelativeSource(j.EnvironmentRecipes[m.GPU]) ||
 				slices.ContainsFunc(extensionEnvironmentRecipes(j, m), missingRelativeSource)
-			for _, recipes := range j.SidecarEnvironmentRecipes {
-				missing = missing || missingRelativeSource(recipes[m.GPU])
-			}
 			if missing {
 				return UnavailableRoot{Root: "environment-source", Reason: noNASReason}
 			}
@@ -240,11 +237,8 @@ func storageRootBlock(j *Job, m *Machine) UnavailableRoot {
 			for _, recipe := range extensionEnvironmentRecipes(j, m) {
 				needs = needs || environmentRecipeNeedsSource(recipe, m)
 			}
-			for _, recipes := range j.SidecarEnvironmentRecipes {
-				needs = needs || environmentRecipeNeedsSource(recipes[m.GPU], m)
-			}
 		case "environment":
-			needs = j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || len(j.SidecarEnvironmentRecipes) > 0 || j.Spec.Extension != "" || len(j.Extensions) > 0
+			needs = j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || j.Spec.Extension != "" || len(j.Extensions) > 0
 		}
 		if !needs {
 			continue

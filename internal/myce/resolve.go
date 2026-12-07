@@ -128,7 +128,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if err != nil {
 		r.Findings = append(r.Findings, ResolveFinding{Field: "extension", Side: "queue", Problem: err.Error(), Fix: "Reference exactly one registered extension (name@version or extension_digest); `myce portability --extension NAME@VERSION` shows its targets."})
 	}
-	recipes, sidecars, ok := view.resolveRecipes(s, &r)
+	recipes, ok := view.resolveRecipes(s, &r)
 	r.Findings = append(r.Findings, resolvePathFindings(s)...)
 	var nasInputs []string
 	for name, input := range s.SharedInputs {
@@ -154,7 +154,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		r.Notes = append(r.Notes, "file_inputs reports ready only after a read-only SHA-256/size verification of file-store bytes, which waits for the shared verification slot for as long as the caller waits; local placeholders need staging, and a check the caller abandoned stays unknown. Submit verifies all bytes again before admission.")
 	}
 	job := func(s Spec) *Job {
-		j := &Job{ID: "resolve", State: "queued", Spec: s, Extensions: extensions, EnvironmentRecipes: recipes, SidecarEnvironmentRecipes: sidecars}
+		j := &Job{ID: "resolve", State: "queued", Spec: s, Extensions: extensions, EnvironmentRecipes: recipes}
 		_ = normalizeJobClass(&j.Spec)
 		_ = normalizeResources(&j.Spec)
 		if !j.Spec.extensionJob() {
@@ -177,9 +177,6 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		sets := map[string]map[string]EnvironmentRecipe{}
 		if s.Environment.Key() != "" {
 			sets["main"] = recipes
-		}
-		for name, recipes := range sidecars {
-			sets[name] = recipes
 		}
 		p := view.portabilityWithRecipes(PortabilityRequest{Spec: &s, RequirementReasons: req.RequirementReasons}, sets)
 		r.Portability = &p
@@ -268,7 +265,7 @@ func (q *Queue) resolvePieceDependency(j *Job, observedAt time.Time) *Hold {
 // resolveRecipes reads catalog or inline recipes exactly as submit does,
 // without freezing them into the store. Inline lock files are small reads
 // relative to the queue's working directory, done outside q.mu.
-func (q *Queue) resolveRecipes(s Spec, r *ResolveReport) (map[string]EnvironmentRecipe, map[string]map[string]EnvironmentRecipe, bool) {
+func (q *Queue) resolveRecipes(s Spec, r *ResolveReport) (map[string]EnvironmentRecipe, bool) {
 	library := sortedPortabilityKeys(q.environments.Environments)
 	fix := "Select a recipe from the queue-visible environment library with `environment: NAME`"
 	if len(library) > 0 {
@@ -278,10 +275,6 @@ func (q *Queue) resolveRecipes(s Spec, r *ResolveReport) (map[string]Environment
 	}
 	fix += ", or run without a managed environment using tools already on the worker PATH."
 	recipes, err := q.environments.resolveEnvironment(s.Environment)
-	var sidecars map[string]map[string]EnvironmentRecipe
-	if err == nil {
-		sidecars, err = q.environments.resolveSidecarEnvironments(s)
-	}
 	if err != nil {
 		f := ResolveFinding{Field: "environment", Side: "queue", Problem: "the queue cannot read this environment", Fix: fix, PathDiagnostic: pathDiagnostic(err)}
 		if d := f.PathDiagnostic; d != nil {
@@ -301,7 +294,7 @@ func (q *Queue) resolveRecipes(s Spec, r *ResolveReport) (map[string]Environment
 			}
 		}
 		r.Findings = append(r.Findings, f)
-		return nil, nil, false
+		return nil, false
 	}
 	platforms := sortedPortabilityKeys(recipes)
 	switch {
@@ -318,7 +311,7 @@ func (q *Queue) resolveRecipes(s Spec, r *ResolveReport) (map[string]Environment
 	default:
 		r.Resolved = append(r.Resolved, "environment: none; the command uses tools on each worker's PATH")
 	}
-	return recipes, sidecars, true
+	return recipes, true
 }
 
 // resolveTargets is the plan's verdict for the job on each machine: eligible

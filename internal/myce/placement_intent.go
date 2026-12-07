@@ -2,6 +2,7 @@ package myce
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -76,26 +77,14 @@ func submissionPlacementIntent(s Spec, j *Job) *PlacementIntent {
 	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 {
 		p.DeviceConstraint, p.Scope = "selector", "host_device_restriction"
 	}
-	var sets []map[string]EnvironmentRecipe
 	if s.Environment.Key() != "" {
-		sets = append(sets, j.EnvironmentRecipes)
-	}
-	for _, recipes := range j.SidecarEnvironmentRecipes {
-		sets = append(sets, recipes)
-	}
-	if len(sets) > 0 {
-		// Platforms every member's recipe set covers.
+		// Platforms the job's recipe set covers.
 		p.Environment = PlacementCoverage{Origin: "catalog_snapshot", State: "platforms_only"}
 		if s.Environment.Name == "" {
 			p.Environment.Origin = "submission_snapshot"
 		}
-		for name := range sets[0] {
-			if !slices.ContainsFunc(sets, func(r map[string]EnvironmentRecipe) bool { _, ok := r[name]; return !ok }) {
-				p.Environment.Platforms = append(p.Environment.Platforms, name)
-			}
-		}
-		p.Environment.Platforms = placementStrings(p.Environment.Platforms)
-		if slices.ContainsFunc(sets, func(r map[string]EnvironmentRecipe) bool { return len(r) == 0 }) {
+		p.Environment.Platforms = placementStrings(slices.Collect(maps.Keys(j.EnvironmentRecipes)))
+		if len(j.EnvironmentRecipes) == 0 {
 			p.Environment.State = "unknown"
 		}
 	}
