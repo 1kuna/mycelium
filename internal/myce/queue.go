@@ -133,7 +133,6 @@ type Queue struct {
 	serving            atomic.Bool // Run serves this queue: commits start the plan solve.
 	readRoot           *readNode   // q.mu; immutable committed input generations.
 	readEnvironments   *EnvironmentCatalog
-	readRuntime        *observationState
 	readSamples        map[string]map[attemptKey]hostMemorySample
 	detachedRead       bool          // Private immutable source: never owns the live writer mutex.
 	sharedFilesBlocked bool          // Committed file-store availability for a detached reader.
@@ -142,10 +141,7 @@ type Queue struct {
 	retentionCapacity  func(context.Context) (RetentionCapacity, error) // Test seam for the idle budget.
 	waitStates         *waitStateIndex                                  // scalar committed wait observations; separate reader mutex.
 	nasInspections     *resolveNASCache                                 // ephemeral evidence shared by every listener for this queue.
-	statusReadRoot     *readNode                                        // Detached views consult hold metadata without loading retained evidence.
-	statusResume       map[string]bool                                  // Failed-job resume eligibility, taken from the originals of a live copy.
 	statusCustody      *Queue                                           // A status source's cancellation view.
-	statusOwned        bool                                             // A status source whose rows are private copies.
 	plans              planSolver                                       // The published fleet plan.
 	deliveryMu         sync.Mutex
 	deliveryActive     *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
