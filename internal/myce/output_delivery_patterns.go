@@ -39,12 +39,6 @@ func outputKind(decl string) (int, string) {
 	return outputFile, decl
 }
 
-func validOutputDeclaration(decl string) bool { return jobfiles.ValidOutputDeclaration(decl) }
-
-// ValidOutputDeclaration lets clients (adapter entries) accept the same folder
-// and glob declarations.
-func ValidOutputDeclaration(decl string) bool { return validOutputDeclaration(decl) }
-
 func outputPatterns(outputs map[string]string) bool {
 	for decl := range outputs {
 		if kind, _ := outputKind(decl); kind != outputFile {
@@ -53,8 +47,6 @@ func outputPatterns(outputs map[string]string) bool {
 	}
 	return false
 }
-
-func outputCovers(decl, name string) bool { return jobfiles.CoversOutput(decl, name) }
 
 // outputDeclarationFor names the declaration that owns a result file: an exact
 // file declaration first, otherwise the first covering declaration in sorted
@@ -66,7 +58,7 @@ func outputDeclarationFor(outputs map[string]string, name string) (string, bool)
 		}
 	}
 	for _, decl := range slices.Sorted(maps.Keys(outputs)) {
-		if outputCovers(decl, name) {
+		if jobfiles.CoversOutput(decl, name) {
 			return decl, true
 		}
 	}

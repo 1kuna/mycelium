@@ -1196,21 +1196,6 @@
       ],
       "type": "object"
     },
-    "CheckpointInputExpiry": {
-      "properties": {
-        "expired_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "field": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "field"
-      ],
-      "type": "object"
-    },
     "CheckpointMirror": {
       "properties": {
         "checkpoint": {
@@ -2935,16 +2920,6 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
-        "checkpoint_input_expiries": {
-          "items": {
-            "$ref": "#/$defs/CheckpointInputExpiry"
-          },
-          "type": [
-            "array",
-            "null"
-          ],
-          "x-contract": "diagnostic"
-        },
         "checkpoint_interruption_seconds": {
           "type": "number",
           "x-contract": "diagnostic"
@@ -4581,20 +4556,11 @@
         "progress": {
           "type": "integer"
         },
-        "progress_operations": {
-          "type": "integer"
-        },
-        "protocol": {
-          "type": "string"
-        },
         "session": {
           "type": "string"
         },
         "state": {
           "type": "string"
-        },
-        "verification_round": {
-          "type": "integer"
         },
         "verified_at": {
           "format": "date-time",

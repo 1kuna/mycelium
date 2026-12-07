@@ -52,7 +52,6 @@ const (
 	ownerOperator = "operator"
 	ownerConsumer = "consumer"
 	ownerProducer = "producer"
-	ownerBuilder  = "builder"
 	ownerStorage  = "storage owner"
 	ownerPolicy   = "queue owner"
 )
@@ -76,7 +75,6 @@ var holdKinds = map[string]holdKind{
 	"storage_root":                {ownerStorage, "a worker's storage root is unreachable", "the storage root is reachable again", "restore the worker's storage mount"},
 	productionParityHostHold:      {ownerConsumer, "production work is held to the machine kinds its project approved", "the project approves a machine kind that can run it", "compare outputs with the reference on a machine of a kind that can run it, then myce parity add --evidence JOB_ID"},
 	"production_admission":        {ownerQueue, "waiting for production to finish starting", "the production arrival or setup window passes", "wait; nothing to do"},
-	checkpointInputExpiryDue:      {ownerConsumer, "a shared input's NAS checkpoint has reached its removal deadline", "the job is replaced with one using a durable input", checkpointInputReplacement},
 	"capability":                  {ownerConsumer, "no eligible host has a required capability", "a host with the capability is eligible", "drop the capability requirement, or add a capable host"},
 	"no_eligible_host":            {ownerConsumer, "no host can run this job right now", "an eligible host with enough capacity is online", "check the job's needs and allowed machines"},
 	"unknown_observation":         {ownerPolicy, "a required observation is missing or stale", "fresh worker observations arrive", "restore the missing observation named in the detail"},

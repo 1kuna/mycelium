@@ -412,8 +412,7 @@ func (a API) registerFiles(mux *requestMux) {
 		respondOperation(w, map[string]bool{"ok": true}, q.PreflightFileStore(r, files), "job_spec_invalid")
 	})
 	mux.HandleFunc(filestore.UploadPath, a.serveUploads)
-	mux.HandleFunc("GET "+filestore.BlobPath+"{hash}", func(w http.ResponseWriter, r *http.Request) { a.serveBlob(w, r, false) })
-	mux.HandleFunc("GET "+filestore.BlobPath+"{hash}/metadata", func(w http.ResponseWriter, r *http.Request) { a.serveBlob(w, r, true) })
+	mux.HandleFunc("GET "+filestore.BlobPath+"{hash}", a.serveBlob)
 	mux.HandleFunc("POST /api/files/checkpoint", a.checkpointHandler)
 	mux.HandleFunc("POST /api/files/checkpoint/status", a.checkpointGenerationStatus)
 	mux.HandleFunc("POST "+checkpointDirectEndpoint, a.checkpointDirect)
@@ -468,7 +467,7 @@ func (c Client) PreflightFileStore(ctx context.Context, files FileManifest) erro
 	return c.Call(ctx, http.MethodPost, "/api/files/preflight", files, nil)
 }
 
-func (a API) serveBlob(w http.ResponseWriter, r *http.Request, metadata bool) {
+func (a API) serveBlob(w http.ResponseWriter, r *http.Request) {
 	q := a.Queue
 	q.mu.RLock()
 	store := q.files
@@ -487,7 +486,7 @@ func (a API) serveBlob(w http.ResponseWriter, r *http.Request, metadata bool) {
 		Gone:  func(_ *http.Request, hash string) bool { return q.expiredBlob(hash) },
 		Head:  func(r *http.Request, _ filestore.Ref) error { return q.checkFileStoreAttempt(r.Context()) },
 		Error: respondError,
-	}.Serve(w, r, r.PathValue("hash"), metadata)
+	}.Serve(w, r, r.PathValue("hash"))
 }
 
 // Queue waits must not keep abandoned HTTP requests alive. The waiter only

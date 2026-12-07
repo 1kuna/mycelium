@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"mycelium/internal/authoring"
-	"mycelium/internal/myce"
+	"mycelium/internal/jobfiles"
 )
 
 // initCommand writes the smallest adapter: one entry whose command runs in the
@@ -25,7 +25,7 @@ func initCommand(args []string, out, errOut io.Writer) error {
 	python := f.String("python", "", "Python version for a uv lock (default: .python-version, then requires-python)")
 	outputs := map[string]string{}
 	f.Func("output", "file, folder/ or glob to return (repeatable; quote globs)", func(name string) error {
-		if !myce.ValidOutputDeclaration(name) {
+		if !jobfiles.ValidOutputDeclaration(name) {
 			return errors.New("init: --output must be a clean relative file, folder/ or glob")
 		}
 		outputs[name] = "results"

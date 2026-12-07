@@ -162,8 +162,6 @@ type Queue struct {
 	completionPending               map[string]struct{}       // Terminal jobs with an undelivered queue webhook, protected by q.mu.
 	notifyDestinations              NotifyDestinations        // Immutable after Open.
 	notifyReceivers                 map[string]notifyReceiver // project/name; protected by q.mu; mirrors notify_receivers
-	retiredWebhooks                 string                    // Retired --completion-webhooks path; never read.
-	retiredWebhooksPresent          atomic.Bool
 	healthStorageDelay              time.Duration
 	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
@@ -906,12 +904,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if err := validationErr; err != nil {
 			return specRejection(err)
 		}
-		inputExpiries := q.checkpointInputExpiries(s)
-		for _, expiry := range inputExpiries {
-			if !expiry.ExpiredAt.IsZero() {
-				return &HTTPError{Status: 410, Code: checkpointInputExpired, Message: expiry.removedMessage() + ". To run, " + checkpointInputReplacement + "."}
-			}
-		}
 		if s.ephemeral() {
 			if err := validateEphemeralExtensions(s, extensions); err != nil {
 				return rejectFieldRule("job_worker_data_unsupported", err)
@@ -987,7 +979,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if target != "" {
 			j.Completion = &CompletionState{WebhookTarget: target}
 		}
-		j.CheckpointInputExpiries = inputExpiries
 		// Uploaded lock bytes are frozen in EnvironmentRecipes (with their digest);
 		// do not keep a second copy in every stored job spec.
 		j.Spec.Environment.Files = nil
@@ -1202,7 +1193,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	} else if len(j.NativeIsolationRefusals) != 0 {
 		q.maintainNativeIsolationPause(j)
 	}
-	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
 func currentAttemptCopy(j *Job) *Copy {
 	for i := range j.Copies {

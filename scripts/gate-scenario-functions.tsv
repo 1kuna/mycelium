@@ -104,9 +104,6 @@ checkpoint_files.go	saveAndExit
 checkpoint_files.go	stoppingAttemptDirective
 checkpoint_files.go	verifiedFileGenerationMirror
 checkpoint_fs_other.go	checkpointCIFS
-checkpoint_input_expiry.go	checkpointInputExpiries
-checkpoint_input_expiry.go	checkpointInputHold
-checkpoint_input_expiry.go	maintainCheckpointInputs
 checkpoint_io.go	needsCheckpoint
 checkpoint_io.go	needsNASCheckpoint
 checkpoint_io.go	run
@@ -819,7 +816,6 @@ observation_pressure.go	release
 observation_pressure.go	wait
 output_delivery.go	advanceOutputDelivery
 output_delivery_patterns.go	outputKind
-output_delivery_patterns.go	validOutputDeclaration
 output_delivery_patterns.go	validateOutputManifest
 owner_freeze.go	ownerStopReason
 path_diagnostics.go	pathDiagnostic

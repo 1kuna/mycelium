@@ -199,7 +199,7 @@ func ValidateEntry(e Entry) error {
 		}
 	}
 	for dest, prefix := range s.Outputs {
-		if !myce.ValidOutputDeclaration(dest) || !jobfiles.PortablePath(prefix) {
+		if !jobfiles.ValidOutputDeclaration(dest) || !jobfiles.PortablePath(prefix) {
 			return errors.New("outputs require clean relative names and prefixes")
 		}
 	}

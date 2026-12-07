@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 )
@@ -128,29 +127,6 @@ func (q *Queue) RegisterNotifyReceiver(ctx context.Context, project, name string
 		return NotifyReceiverReceipt{}, err
 	}
 	return out, nil
-}
-
-// WithRetiredCompletionWebhooks names the retired operator file so status can
-// say it still exists. The queue never opens it.
-func WithRetiredCompletionWebhooks(path string) QueueOption {
-	return func(q *Queue) { q.retiredWebhooks = path }
-}
-
-const retiredWebhooksFinding = "the retired --completion-webhooks file still exists and is no longer read: each project registers its receiver with myce notify set; then remove the file and the flag"
-
-// checkRetiredCompletionWebhooks runs outside q.mu: one local stat.
-func (q *Queue) checkRetiredCompletionWebhooks() {
-	if q.retiredWebhooks != "" {
-		_, err := os.Lstat(q.retiredWebhooks)
-		q.retiredWebhooksPresent.Store(err == nil)
-	}
-}
-
-func (q *Queue) operatorFindings() []string {
-	if q.retiredWebhooksPresent.Load() {
-		return []string{retiredWebhooksFinding}
-	}
-	return nil
 }
 
 func (a API) registerNotifyReceivers(mux *requestMux) {

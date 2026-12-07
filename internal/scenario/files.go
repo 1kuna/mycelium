@@ -15,10 +15,10 @@ import (
 	"time"
 )
 
-// blobStatus reads a blob's metadata without refreshing its age.
+// blobStatus reads a blob without refreshing its age; only HEAD refreshes it.
 func (f *scenarioFleet) blobStatus(ref FileRef) int {
 	f.t.Helper()
-	response, err := f.client.request(f.ctx, http.MethodGet, "/api/files/blobs/"+ref.SHA256+"/metadata", nil, nil)
+	response, err := f.client.request(f.ctx, http.MethodGet, "/api/files/blobs/"+ref.SHA256, nil, nil)
 	if err != nil {
 		f.t.Fatal(err)
 	}

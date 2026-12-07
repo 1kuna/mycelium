@@ -349,7 +349,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 	if summary {
 		out.Machines = slices.DeleteFunc(out.Machines, func(m *Machine) bool { return m.Replacement != nil })
 		if shape == shapeSummary {
-			out.Summary = v.statusSummary(o, inputs, q.operatorFindings())
+			out.Summary = v.statusSummary(o, inputs)
 		}
 		delivery := inputs.delivery
 		out.HealthAlertDelivery = &delivery
@@ -620,7 +620,7 @@ func compactStatusJob(j *Job) Job {
 		Pause: j.Pause, CancelledAt: j.CancelledAt, ReleaseConfirmed: j.ReleaseConfirmed, LastStopOutcome: j.LastStopOutcome, StopAt: j.StopAt,
 		PriorityPolicy: j.PriorityPolicy, QueueOrder: j.QueueOrder, ApplicationProgress: j.ApplicationProgress, ExecutionCause: j.ExecutionCause, CleanupCause: j.CleanupCause,
 		NativeIsolationRefusals: j.NativeIsolationRefusals, Liveness: j.Liveness, WallTime: j.WallTime, Progress: j.Progress, Stall: j.currentStall(), Runtime: j.Runtime,
-		CheckpointInputExpiries: j.CheckpointInputExpiries, CheckpointConversionFailure: j.CheckpointConversionFailure, LastVerifiedCheckpoint: j.LastVerifiedCheckpoint,
+		CheckpointConversionFailure: j.CheckpointConversionFailure, LastVerifiedCheckpoint: j.LastVerifiedCheckpoint,
 		RequirementReasons: j.RequirementReasons, Ledger: j.Ledger}
 }
 
