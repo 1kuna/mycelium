@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1951,51 +1950,6 @@ func (q *Queue) leaveMachine(m *Machine, now bool) (waiting bool) {
 	}
 	return waiting
 }
-func (q *Queue) Snapshot() (Snapshot, error) { return q.snapshot(false) }
-
-// snapshot is the status document, or for an in-process caller the writer's
-// own unredacted snapshot after maintenance.
-func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot, error) {
-	if forStatus {
-		return q.statusSnapshotOptions(nil, contexts...)
-	}
-	ctx := requestContext(contexts)
-	var out Snapshot
-	err := q.updateRequest(ctx, func() error {
-		q.maintain()
-		var err error
-		out, err = q.writerSnapshot(ctx)
-		return err
-	})
-	if err == nil {
-		err = q.appendSettledRows(ctx, &out)
-	}
-	if err == nil {
-		out.Usage, err = readUsage(ctx, q.usageReader, out.Now)
-	}
-	return out, err
-}
-
-// appendSettledRows adds every settled job's committed row to the in-process
-// snapshot, read after the writer's turn.
-func (q *Queue) appendSettledRows(ctx context.Context, out *Snapshot) error {
-	listed := make(map[string]bool, len(out.Jobs))
-	for _, j := range out.Jobs {
-		listed[j.ID] = true
-	}
-	err := scanJobRows(ctx, q.committedReader(), func(id string, _ []byte, j *Job) error {
-		if listed[id] {
-			return nil
-		}
-		projectCommandStarted(j)
-		j.Spec.Class = jobClass(j.Spec)
-		out.Jobs = append(out.Jobs, j)
-		return nil
-	})
-	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
-	return err
-}
-
 func (q *Queue) AppendLog(l LogChunk, requestContexts ...context.Context) error {
 	return q.appendLogs([]LogChunk{l}, requestContext(requestContexts))
 }

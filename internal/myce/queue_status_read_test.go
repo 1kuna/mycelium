@@ -32,7 +32,7 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 	if _, err := q.db.Exec("PRAGMA query_only=ON"); err != nil {
 		t.Fatal(err)
 	}
-	s, err := q.publicStatusSnapshot(nil)
+	s, err := statusDoc(q, nil)
 	if err != nil || len(s.Jobs) != 300 {
 		t.Fatalf("read-only status failed: %v", err)
 	}

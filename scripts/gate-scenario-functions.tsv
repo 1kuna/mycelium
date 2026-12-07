@@ -619,8 +619,6 @@ job_pause.go	maintainJobPause
 job_pause.go	pauseJob
 job_pause.go	resumeJob
 job_record_codec.go	expandJobRecord
-job_record_codec.go	skipJSONString
-job_record_codec.go	skipJSONValue
 job_runtime.go	projectRuntime
 jobfiles_adapter.go	jobFileGeneration
 jobfiles_adapter.go	jobFileGenerationStateLocked
@@ -933,10 +931,7 @@ priority_preemption.go	preemptionGrace
 priority_preemption.go	preparationBlocksPayload
 priority_preemption.go	priorityStop
 privacy.go	diagnostic
-privacy.go	publicStatusSnapshot
-privacy.go	publicStatusValue
 privacy.go	statusEligibility
-privacy.go	statusJobCopy
 privacy.go	statusJobInputs
 privacy.go	statusJobValue
 production_admission.go	findPendingProductionGap
@@ -1060,7 +1055,6 @@ queue_persistence.go	encodeStateRoot
 queue_persistence.go	equal
 queue_persistence.go	fieldPrefix
 queue_persistence.go	loadPersistedState
-queue_persistence.go	marshalPersistenceValue
 queue_persistence.go	parallel
 queue_persistence.go	persistenceFields
 queue_persistence.go	prepareStateWrite
@@ -1330,11 +1324,10 @@ status_snapshot.go	openUsageReader
 status_snapshot.go	order
 status_snapshot.go	parseStatusOptions
 status_snapshot.go	pinStatusRead
+status_snapshot.go	projectStatus
 status_snapshot.go	shape
 status_snapshot.go	statusFreshness
-status_snapshot.go	statusRead
 status_snapshot.go	statusRow
-status_snapshot.go	statusSnapshotOptions
 status_snapshot.go	statusSource
 status_summary.go	notifyFailures
 status_text.go	when

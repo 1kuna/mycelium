@@ -378,29 +378,22 @@ func TestRequestBudgetProjection(t *testing.T) {
 			t.Fatal("projection charge survived response")
 		}
 	})
-	t.Run("cached-peer-and-unavailable-capacity", func(t *testing.T) {
+	t.Run("unavailable-capacity", func(t *testing.T) {
 		q, _ := fixture(t)
 		budgetHost(q, 64<<20, 2)
 		handler := API{q, "test"}.Handler()
-		request := func(negotiated bool) *httptest.ResponseRecorder {
+		request := func() *httptest.ResponseRecorder {
 			r := httptest.NewRequest("GET", "/api/status", nil)
 			r.Header.Set("Authorization", "Bearer test")
-			if negotiated {
-				r.Header.Set("X-Myce-Request-Budgets", requestBudgetProtocol)
-				r.Header.Set("X-Myce-Max-Response-Bytes", "1")
-			}
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)
 			return w
 		}
-		if w := request(false); w.Code != 200 {
+		if w := request(); w.Code != 200 {
 			t.Fatal(w.Code, w.Body.String())
 		}
-		if w := request(true); w.Code != 503 || !strings.Contains(w.Body.String(), "projection_capacity_exceeded") || !strings.Contains(w.Body.String(), "fitting bytes=1") {
-			t.Fatal("cached peer capacity bypass", w.Code, w.Body.String())
-		}
 		q.requestBudgets.memory = func(context.Context) (int64, error) { return 0, errors.New("private measurement failure") }
-		w := request(false)
+		w := request()
 		if w.Code != 503 || !strings.Contains(w.Body.String(), "request_capacity_unavailable") || !strings.Contains(w.Body.String(), "fitting bytes=0") || strings.Contains(w.Body.String(), "private") {
 			t.Fatal("capacity refusal lost or unsanitized", w.Code, w.Body.String())
 		}
@@ -441,14 +434,6 @@ func TestRequestBudgetProjection(t *testing.T) {
 		q.requestBudgets.mu.Unlock()
 		if row != int64(len(data)) {
 			t.Fatalf("job sample includes independent fleet/usage work: got %d, job bytes %d", row, len(data))
-		}
-		q.requestBudgets.mu.Lock()
-		q.requestBudgets.rowBytes = int64(reflect.TypeFor[Job]().Size())
-		q.requestBudgets.mu.Unlock()
-		ctx := context.WithValue(t.Context(), peerResponseBudgetKey{}, int64(3*reflect.TypeFor[Job]().Size()))
-		limit, err := q.requestBudgets.pageLimit(ctx, reflect.TypeFor[Job](), 100)
-		if err != nil || limit != 1 {
-			t.Fatal("requested page bypassed physical peer capacity", limit, err)
 		}
 	})
 }

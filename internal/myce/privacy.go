@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"sort"
 	"strings"
 )
@@ -25,14 +24,6 @@ func deviceReasonDiagnostic(reason string) string {
 	default:
 		return diagnostic(reason, "memory probe failed")
 	}
-}
-
-func (q *Queue) publicStatusSnapshot(options *statusOptions, contexts ...context.Context) (Snapshot, error) {
-	s, err := q.statusSnapshotOptions(options, contexts...)
-	if s.Freshness != nil {
-		s.QueueRuntime = q.queueRuntimeStatus()
-	}
-	return publicStatusValue(s), err
 }
 
 func publicStatusValue(s Snapshot) Snapshot {
@@ -169,13 +160,8 @@ func (q *Queue) statusEligibility(j *Job) {
 	}
 }
 
-func statusJobCopy(job *Job) Job {
-	j := statusJobValue(job)
-	return cloneJob(&j)
-}
-
-// Final redaction; nested fields remain borrowed. Observation projection already
-// owns its detached inputs; other callers use statusJobCopy before publishing.
+// Final redaction; nested fields remain borrowed from job, so callers redact
+// a copy they own.
 func statusJobValue(job *Job) Job {
 	value := statusJobInputs(job)
 	j := &value

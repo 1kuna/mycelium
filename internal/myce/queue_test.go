@@ -1,11 +1,13 @@
 package myce
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -162,6 +164,50 @@ func finishInterrupted(t *testing.T, q *Queue, j *Job) {
 		t.Fatal(err)
 	}
 }
+// Snapshot is the writer's own unredacted document after maintenance, with
+// every settled row, for tests that inspect queue state through status rows.
+func (q *Queue) Snapshot() (Snapshot, error) {
+	ctx := context.Background()
+	var out Snapshot
+	err := q.updateRequest(ctx, func() error {
+		q.maintain()
+		p := &publishedPlan{order: map[string]int{}}
+		p.plan, _ = q.placementPlan()
+		for i, start := range p.plan.Starts {
+			p.order[start.Job] = i + 1
+		}
+		var err error
+		out, err = q.statusDocument(ctx, statusSelection{private: true}, planRead{plan: p}, false)
+		return err
+	})
+	if err != nil {
+		return out, err
+	}
+	listed := make(map[string]bool, len(out.Jobs))
+	for _, j := range out.Jobs {
+		listed[j.ID] = true
+	}
+	err = scanJobRows(ctx, q.committedReader(), func(id string, _ []byte, j *Job) error {
+		if !listed[id] {
+			projectCommandStarted(j)
+			j.Spec.Class = jobClass(j.Spec)
+			out.Jobs = append(out.Jobs, j)
+		}
+		return nil
+	})
+	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
+	if err == nil {
+		out.Usage, err = readUsage(ctx, q.usageReader, out.Now)
+	}
+	return out, err
+}
+
+// statusDoc is the public status document o selects; nil is all of it.
+func statusDoc(q *Queue, o *statusOptions) (Snapshot, error) {
+	p, err := q.projectStatus(context.Background(), o, false)
+	return p.doc, err
+}
+
 func result(j *Job, success bool) Result {
 	return Result{Machine: j.Machine, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Success: success, Error: "test error"}
 }

@@ -149,7 +149,7 @@ func fleetAuthorizationHTTPCode(code string) string {
 	switch code {
 	case "fleet_instruction_stale", "fleet_ack_stale", "fleet_maintenance_changed",
 		"authentication_required", "request_invalid", "queue_stopping", "status_unavailable",
-		"request_capacity_unavailable", "request_budget_invalid", "client_rate_limited":
+		"request_capacity_unavailable", "client_rate_limited":
 		return code
 	}
 	return "request_failed"
