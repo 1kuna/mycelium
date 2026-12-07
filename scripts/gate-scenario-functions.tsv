@@ -587,7 +587,6 @@ http.go	decode
 http.go	errorField
 http.go	handler
 http.go	publicErrorCode
-http.go	publicServerError
 http.go	respond
 http.go	respondOperation
 http.go	serveMux
