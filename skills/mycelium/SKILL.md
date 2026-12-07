@@ -67,6 +67,8 @@ Agents submit with `--notify TARGET` and hand back the job IDs. The [registered 
 
 Use `myce status JOB_ID` for the current reason and next action from the queue's plan, `--json` for the job record, and `--history` for retained attempt evidence. A missing field is unknown. A worker that refused input staging for lack of storage leaves its compute capacity available to other jobs during the retry cooldown. Keep the same ID and key through a hold. Fix your inputs, requirements, lock or recipe. Send operator-owned holds to the host owner with the job ID, attempt and typed reason. Keep heavy work in the queue.
 
+After a shared host yields to owner scheduling latency, fresh pressure readings govern when the job can run there again.
+
 [Hold guide](references/waiting.md#holds) covers placement, capacity, preemption and retry evidence.
 
 ## 6. Results

@@ -592,7 +592,7 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, releasedMove bool, now
 	}
 	for host, spans := range j.HostAvoidance {
 		for _, a := range spans {
-			if !a.Until.After(now) {
+			if !a.activeAt(now) {
 				continue
 			}
 			for _, m := range machines {

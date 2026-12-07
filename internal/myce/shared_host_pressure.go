@@ -36,7 +36,15 @@ type SharedHostPressure struct {
 	sampledAt      time.Time
 }
 
-const sharedHostPressureCause = "shared_host_pressure"
+const (
+	sharedHostPressureCause  = "shared_host_pressure"
+	sharedOwnerLatencyReason = "shared host owner scheduling latency"
+	// A wake delayed beyond a 60 Hz interaction frame is material. Use the
+	// documented 20/5 ms foreground bands for the macOS timer, whose routine
+	// sub-millisecond variation can exceed the learned prediction (#2786).
+	darwinWakeYieldMS   = 20
+	darwinWakeRecoverMS = 5
+)
 
 // Compatibility only for legacy pressure reports with no frozen probe validity.
 // This does not control worker freshness or loss; host-probe-v1 uses its sample.
@@ -93,7 +101,13 @@ func (q *Queue) acceptSharedPressure(m, old *Machine, received, processed time.T
 	// Only fresh observations can train, and an adverse episode freezes the
 	// healthy baseline. OS warning/critical levels remain physical signals.
 	first := learned.At.IsZero()
+	darwin := m.CapabilityProfile != nil && m.CapabilityProfile.OS == "darwin"
 	wakeHigh := !first && p.WakeDelayMS > learned.Wake.upper()
+	wakeRecovered := p.WakeDelayMS <= learned.Wake.Mean
+	if darwin {
+		wakeHigh = p.WakeDelayMS >= darwinWakeYieldMS
+		wakeRecovered = p.WakeDelayMS <= darwinWakeRecoverMS
+	}
 	psiHigh := !first && p.MemoryPSI > learned.PSI.upper()
 	if p.MemoryLevel >= 2 {
 		m.SharedHostYieldReason = "shared host memory pressure"
@@ -102,8 +116,8 @@ func (q *Queue) acceptSharedPressure(m, old *Machine, received, processed time.T
 	} else if p.CPUKnown && (!learned.CPUKnown && p.CPUPSI > 0 || learned.CPUKnown && p.CPUPSI > learned.CPU.upper()) {
 		m.SharedHostYieldReason = "shared host CPU PSI"
 	} else if wakeHigh {
-		m.SharedHostYieldReason = "shared host owner scheduling latency"
-	} else if first || p.MemoryLevel <= 1 && p.MemoryPSI <= learned.PSI.Mean && p.WakeDelayMS <= learned.Wake.Mean && (!p.CPUKnown || !learned.CPUKnown || p.CPUPSI <= learned.CPU.Mean) {
+		m.SharedHostYieldReason = sharedOwnerLatencyReason
+	} else if first || p.MemoryLevel <= 1 && p.MemoryPSI <= learned.PSI.Mean && wakeRecovered && (!p.CPUKnown || !learned.CPUKnown || p.CPUPSI <= learned.CPU.Mean) {
 		m.SharedHostYieldReason = ""
 	}
 	if m.SharedHostYieldReason == "" && (first || p.ReceivedAt.After(learned.At)) {
@@ -111,7 +125,9 @@ func (q *Queue) acceptSharedPressure(m, old *Machine, received, processed time.T
 			learned.CPU.observe(p.CPUPSI)
 			learned.CPUKnown = true
 		}
-		learned.Wake.observe(p.WakeDelayMS)
+		if !darwin {
+			learned.Wake.observe(p.WakeDelayMS)
+		}
 		learned.PSI.observe(p.MemoryPSI)
 		learned.At = p.ReceivedAt
 	}
