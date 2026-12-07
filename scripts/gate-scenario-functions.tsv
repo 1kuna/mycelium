@@ -21,8 +21,6 @@ advanced.go	foldAdvanced
 advanced.go	platformFits
 advanced.go	restoreCPUFallback
 advanced.go	validateCPUFallback
-alert_recovery.go	memoryRefusalEvidence
-alert_recovery.go	recoverHealthAlert
 application_progress.go	retainApplicationProgress
 application_progress.go	valid
 attempt_disk.go	attemptDiskLimitFailure
@@ -155,7 +153,6 @@ completion_webhook.go	notifyFinding
 completion_webhook.go	notifyStatus
 completion_webhook.go	publicCompletion
 component_exclusion.go	componentExcluded
-component_exclusion.go	componentExclusions
 component_exclusion.go	registerComponentExclusions
 control_clock.go	captureContactInputs
 control_clock.go	checkinPeriod
@@ -165,7 +162,6 @@ control_clock.go	freezeContactView
 control_clock.go	inRestartGrace
 control_clock.go	observeRestartService
 control_clock.go	restartGraceRemaining
-control_clock.go	restartGraceStatus
 control_clock.go	restartProtectsWorker
 control_clock.go	workerArrival
 control_clock.go	workerArrivalAllowance
@@ -243,7 +239,6 @@ disk_headroom.go	projectedDiskNeed
 disk_headroom.go	startDiskFloorReason
 disk_headroom.go	total
 disk_headroom.go	uncachedSnapshotBytes
-disk_sweep.go	publicWorkerCollection
 efficiency_utilization.go	targetActivity
 enrollment.go	registerEnrollment
 enrollment_release.go	registerEnrollmentRelease
@@ -303,6 +298,7 @@ execution.go	validateMemberEnv
 execution.go	validateNativeMemory
 execution_evidence.go	safeExecutionEvidence
 execution_findings.go	checkpointStorageFinding
+execution_findings.go	deadEndFinding
 execution_findings.go	dependencyFinding
 execution_findings.go	failedJobFinding
 execution_findings.go	infrastructureExhaustedFinding
@@ -460,12 +456,10 @@ fleet_handover.go	retainWorkerHandover
 fleet_http.go	registerFleetUpgrade
 fleet_queue_runtime.go	fleetQueueSnapshot
 fleet_queue_runtime.go	publishFleetQueueInstructionGate
-fleet_queue_runtime.go	queueRuntimeStatus
 fleet_runtime.go	captureFleetImage
 fleet_runtime_darwin.go	openFleetRunningImage
 fleet_upgrade.go	fleetCandidateWaiting
 fleet_upgrade.go	fleetReleaseCandidate
-fleet_upgrade.go	fleetUpgradeStatus
 fleet_upgrade.go	maintainFleetUpdates
 fleet_upgrade.go	queueFleetCandidate
 fleet_upgrade.go	retireFleetUpgrade
@@ -504,7 +498,6 @@ health_remaining.go	ignoredAttemptHealth
 health_remaining.go	observeCurrentHealth
 health_remaining.go	recordRemainingAttemptHealth
 health_remaining.go	sameHealthEnding
-health_remaining.go	toolInventoryUnknown
 history_retention.go	expiredJobError
 history_retention.go	loadExpiredLearning
 history_retention.go	pruneJobHistory
@@ -556,7 +549,6 @@ host_launch.go	reconcilePreparationPlans
 host_launch.go	untrackedPreparations
 host_launch.go	workerAwaitingLaunchCheckin
 host_maintenance.go	ChangeHostMaintenance
-host_maintenance.go	additionalMemoryRebaseHold
 host_maintenance.go	changeHostMaintenance
 host_maintenance.go	hostMaintenanceStatus
 host_maintenance.go	hostResumeExclusion
@@ -582,8 +574,6 @@ host_memory.go	updateHostMemorySamples
 host_memory_budget.go	HostMemoryBudgetStatus
 host_memory_budget.go	hostMemoryAllowance
 host_memory_budget.go	migrateDedicatedMemoryBudgets
-host_memory_rebase.go	cancelHostMemoryRebase
-host_memory_rebase.go	observeHostMemoryRebase
 host_obligations.go	collectHostObligations
 host_obligations.go	executionHost
 host_obligations.go	hostObligations
@@ -632,7 +622,6 @@ idle_storage.go	size
 input_staging.go	retainInputsStagedAt
 inventory_observation.go	inventoryWaitingReason
 inventory_observation.go	retainInventoryRefusals
-inventory_observation.go	safeInventoryObservation
 io_progress.go	diskFree
 job_get_volume.go	jobGetClient
 job_get_volume.go	newJobGetVolume
@@ -689,7 +678,6 @@ machine_placement.go	deviceAllowed
 machine_placement.go	deviceShareGB
 machine_placement.go	groupTargets
 machine_placement.go	groupView
-machine_placement.go	machineDeviceStatus
 machine_placement.go	machineTargets
 machine_placement.go	onDevice
 machine_placement.go	placementTargets
@@ -706,9 +694,8 @@ measured_card.go	applyMeasuredCardRoom
 measured_card.go	hasMeasuredXPU
 measured_card.go	measuredCardOffer
 measured_card.go	measuredXPUCard
-measured_host_memory.go	hostMemoryQuiescence
+measured_host_memory.go	hostMemoryQuiescent
 measured_host_memory.go	idleMemoryBurst
-measured_host_memory.go	measuredHostMemoryBudget
 measured_ram.go	applyMeasuredRAMRoom
 measured_ram.go	attemptRAMCommitment
 measured_ram.go	dedicatedDarwinMemory
@@ -724,7 +711,6 @@ memory_admission.go	hostMemoryLedger
 memory_ceiling.go	MemoryCeilingConfig
 memory_ceiling.go	ceilingDiagnostic
 memory_ceiling.go	memoryBytes
-memory_ceiling.go	memoryEnforcementDiagnostic
 memory_envelope.go	constrained
 memory_envelope.go	memoryConfiguration
 memory_envelope.go	mergeMemoryEvents
@@ -744,11 +730,9 @@ memory_evidence.go	memoryEvidenceExact
 memory_evidence.go	memoryPlatform
 memory_evidence.go	memoryValue
 memory_evidence.go	prepareWrite
-memory_evidence.go	projectMemoryEvidence
 memory_evidence.go	readGPUSharing
 memory_evidence.go	readMemoryEvidence
 memory_evidence.go	readMemoryEvidenceRow
-memory_evidence.go	seedXPUHighWater
 memory_evidence.go	write
 memory_expected.go	acceptedGB
 memory_expected.go	completedRAMFloor
@@ -869,7 +853,6 @@ owner_freeze.go	ownerStopReason
 path_diagnostics.go	pathDiagnostic
 path_diagnostics.go	safeAttemptRuntimeCause
 path_diagnostics.go	safeJobRuntimeCause
-path_diagnostics.go	safeWorkerPathDiagnostic
 payload_disk_pressure.go	acceptPayloadDiskAllocation
 payload_disk_pressure.go	decodePayloadDiskPressure
 payload_disk_pressure.go	payloadDiskInterrupted
@@ -956,7 +939,6 @@ planner_snapshot.go	applyPlan
 planner_snapshot.go	applyPlanEffects
 planner_snapshot.go	concerns
 planner_snapshot.go	mergeOfferTurn
-planner_snapshot.go	observePlacementHealth
 planner_snapshot.go	offerPlanned
 planner_snapshot.go	planEffects
 portability.go	Portability
@@ -982,12 +964,10 @@ priority_preemption.go	preemption
 priority_preemption.go	preemptionGrace
 priority_preemption.go	preparationBlocksPayload
 priority_preemption.go	priorityStop
-privacy.go	deviceReasonDiagnostic
 privacy.go	diagnostic
 privacy.go	publicStatusSnapshot
 privacy.go	publicStatusValue
 privacy.go	statusEligibility
-privacy.go	statusEnvironmentName
 privacy.go	statusJobCopy
 privacy.go	statusJobInputs
 privacy.go	statusJobValue
@@ -1021,7 +1001,6 @@ project_parity.go	parityApproved
 project_parity.go	productionParityAllowed
 project_parity.go	registerProjectParity
 project_parity.go	workRunsAs
-publication_progress.go	safeResultPublications
 publication_timings.go	finishPublicationTimings
 publication_timings.go	parsePublicationTimings
 queue.go	BeginShutdown
@@ -1037,7 +1016,6 @@ queue.go	beginRestartGrace
 queue.go	capturedRead
 queue.go	checkpointAvailable
 queue.go	checkpointReady
-queue.go	checkpointsAvailable
 queue.go	cloneJob
 queue.go	cloneMachine
 queue.go	complete
@@ -1098,7 +1076,6 @@ queue_http_request.go	ServeHTTP
 queue_http_request.go	Write
 queue_http_request.go	WriteHeader
 queue_http_request.go	holdMS
-queue_http_request.go	latencyPercentile
 queue_http_request.go	measureRequests
 queue_http_request.go	newRequestMux
 queue_http_request.go	record
@@ -1107,8 +1084,6 @@ queue_http_request.go	requestContext
 queue_http_request.go	requestLock
 queue_http_request.go	requestObservationLock
 queue_http_request.go	requestReadLock
-queue_http_request.go	sampleStatusProjection
-queue_http_request.go	snapshot
 queue_mutex.go	Lock
 queue_mutex.go	RLock
 queue_mutex.go	RUnlock
@@ -1256,8 +1231,6 @@ read_snapshot.go	statusContactInputs
 read_snapshot.go	unpublishedRecords
 rejected_requests.go	record
 rejected_requests.go	recordRejectedRequest
-rejected_requests.go	snapshot
-release.go	CurrentRelease
 request_budget.go	budgetFields
 request_budget.go	capacity
 request_budget.go	charge
@@ -1268,7 +1241,6 @@ request_budget.go	jsonFieldType
 request_budget.go	measureMemory
 request_budget.go	pageLimit
 request_budget.go	readBudgetJSON
-request_budget.go	recordProjection
 request_budget.go	requestMemory
 request_budget.go	transportRemaining
 request_budget.go	waitDuration
@@ -1290,7 +1262,6 @@ request_projection.go	rewind
 reservation.go	expireReservations
 reservation.go	maintainReservations
 reservation.go	reservationAllows
-reservation.go	reservations
 resolve_nas.go	checkin
 resolve_nas.go	expire
 resolve_nas.go	newResolveNASCache
@@ -1378,7 +1349,6 @@ status_plan.go	awaitPlan
 status_plan.go	contextDeadline
 status_plan.go	frozenStatusContact
 status_plan.go	hold
-status_plan.go	latestPlan
 status_plan.go	pauseHold
 status_plan.go	pinStatusContact
 status_plan.go	placementPlan
@@ -1393,23 +1363,15 @@ status_plan.go	startPlanSolve
 status_plan.go	statusDeadline
 status_plan.go	transportDeadline
 status_snapshot.go	Now
-status_snapshot.go	compactMachine
-status_snapshot.go	compactStatusJob
 status_snapshot.go	custody
 status_snapshot.go	findObservationJob
-status_snapshot.go	has
 status_snapshot.go	jobSnapshotRead
-status_snapshot.go	mode
 status_snapshot.go	openUsageReader
 status_snapshot.go	order
 status_snapshot.go	parseStatusOptions
 status_snapshot.go	pinStatusRead
-status_snapshot.go	planFor
-status_snapshot.go	selectJobs
 status_snapshot.go	shape
-status_snapshot.go	statusDocument
 status_snapshot.go	statusFreshness
-status_snapshot.go	statusMachine
 status_snapshot.go	statusRead
 status_snapshot.go	statusRow
 status_snapshot.go	statusSnapshotOptions
@@ -1526,7 +1488,6 @@ worker_data.go	retainWorkerDataCleanup
 worker_data.go	safeEphemeralRefusal
 worker_data.go	validateWorkerData
 worker_data.go	workerDataFits
-worker_files.go	fault
 worker_files.go	readFileTransferEvidence
 worker_inventory.go	canonicalDeviceID
 worker_inventory.go	inventoryTarget

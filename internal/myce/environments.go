@@ -373,6 +373,7 @@ func environmentPlatformsMatch(needs ResourceNeeds, recipes map[string]Environme
 	}
 	return false
 }
+
 // commandEnvironmentRecipes are a command job's main and sidecar recipes on m.
 func commandEnvironmentRecipes(j *Job, m *Machine) []EnvironmentRecipe {
 	out := []EnvironmentRecipe{}

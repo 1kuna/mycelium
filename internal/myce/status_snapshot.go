@@ -30,10 +30,9 @@ type StatusJobsPage struct {
 
 type statusOptions struct {
 	jobs, project, before string
-	since, idleSince      time.Time
+	since                 time.Time
 	limit                 int
 	full, compactEvidence bool
-	idleIntervals         bool
 	sections              []string
 }
 
@@ -55,20 +54,6 @@ func parseStatusOptions(v url.Values) (statusOptions, error) {
 		}
 	}
 	var err error
-	if s := v.Get("idle_since"); s != "" {
-		if o.idleSince, err = time.Parse(time.RFC3339Nano, s); err != nil || !o.idleSince.Equal(time.Unix(0, o.idleSince.UnixNano())) {
-			return invalid(err)
-		}
-	}
-	if s := v.Get("idle_intervals"); s != "" {
-		if s != "true" {
-			return invalid(nil)
-		}
-		o.idleIntervals = true
-	}
-	if (!o.idleSince.IsZero() || o.idleIntervals) && !contains(o.sections, "idle") {
-		return invalid(nil)
-	}
 	if s := v.Get("limit"); s != "" {
 		if o.limit, err = strconv.Atoi(s); err != nil || o.limit < 1 {
 			return invalid(err)
@@ -408,7 +393,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 	shape := o.shape()
 	if shape == shapeIdle {
 		now := q.clock.Now()
-		idle, err := q.readIdleStatus(ctx, o, now)
+		idle, err := q.readIdleStatus(ctx, now)
 		return Snapshot{Now: now, Idle: idle, QueueCapabilities: servedCapabilities}, planRead{}, err
 	}
 	summary := shape == shapeSummary || shape == shapeMachines
@@ -454,7 +439,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 			out.Usage, err = v.readUsage(q.usageReader, out.Now.Add(-7*24*time.Hour), ctx)
 		}
 		if err == nil && o != nil && contains(o.sections, "idle") {
-			out.Idle, err = q.readIdleStatus(ctx, o, out.Now)
+			out.Idle, err = q.readIdleStatus(ctx, out.Now)
 		}
 		if err == nil && asked("storage") {
 			q.readStorageStatus(ctx, &out, v.captureFileStoreStatus())
@@ -1079,7 +1064,7 @@ func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, v *Queu
 		return err
 	}
 	if contains(o.sections, "idle") {
-		if out.Idle, err = q.readIdleStatus(ctx, &o, out.Now); err != nil {
+		if out.Idle, err = q.readIdleStatus(ctx, out.Now); err != nil {
 			return err
 		}
 	}

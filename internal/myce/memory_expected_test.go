@@ -127,7 +127,7 @@ func r5Clean(t *testing.T, q *Queue, j *Job, ram, card memoryRunPool) {
 func r5Machine(budget float64) Machine {
 	m := cpuMachine("worker", "host", "cpu", 8, budget)
 	m.Devices = []MachineDevice{}
-	m.HostMemoryBudgetGB, m.HostMemoryBudgetMeasured = budget, true
+	m.HostMemoryBudgetGB = budget
 	m.CapabilityProfile.SystemMemoryBytes = 100 << 30
 	m.Capabilities = append(m.Capabilities, pooledMemoryCapability, sampledMemoryCapability)
 	return m

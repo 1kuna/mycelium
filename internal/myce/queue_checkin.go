@@ -129,7 +129,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			return err
 		}
 		m.ExternalMemory = nil // Summary is queue-owned, never worker-supplied.
-		m.HostMemoryDerivation = nil
 		// Worker clocks are unrelated to queue time. Translate local proof age
 		// into a queue-owned receipt timestamp; cached observations keep aging.
 		// Freshness is judged later against the process's own cadence.
@@ -338,15 +337,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			ownersAge = max(ownersAge, min(q.workerArrivalAllowanceFrom(&m, ownersAge), fleetProofMaxAge))
 		}
 		q.acceptContactPeriod(&m, c.period, c.contact)
-		idleQualification := q.recordExternalMemory(&m)
-		if m.memoryShadowOrder == healthReportOrder {
-			if !measuredDarwinMemory(&m) {
-				q.observeMemoryOwners(&m, old, memoryReceivedAt, ownersAge)
-			}
-			if idleQualification == memoryWorkerLeaving && len(reports) != 0 {
-				idleQualification = memoryWorkerBusy
-			}
-			q.observeHostMemoryRebase(&m, memoryReceivedAt, idleQualification)
+		q.recordExternalMemory(&m)
+		if m.memoryShadowOrder == healthReportOrder && !measuredDarwinMemory(&m) {
+			q.observeMemoryOwners(&m, old, memoryReceivedAt, ownersAge)
 		}
 		if q.hostMemorySamples == nil {
 			q.hostMemorySamples = map[string]map[attemptKey]hostMemorySample{}
@@ -372,7 +365,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetCandidateWaiting(q.workerFleetCandidate(&m, q.queueFleetCandidate(q.fleetQueueSnapshot())))
 		reply.CustodianProtocol = custodianProtocol
 		prepareReply := func() {
-			budget, _ := q.measuredHostMemoryBudget(&m, *q.s.HostMaintenance[hostID(&m)].MemoryBudget)
+			budget := *q.s.HostMaintenance[hostID(&m)].MemoryBudget
 			reply.HostMemoryBudget = &budget
 			m.AdmissionReason = q.machineLimitReason(&m)
 			if a := machineAvailability(&m); a != nil && !a.Available {

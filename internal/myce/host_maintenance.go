@@ -11,7 +11,6 @@ import (
 )
 
 const maintenanceStopCause = "planned_host_maintenance"
-const memoryRebaseDrainReason = "memory rebase"
 
 // Queue-owned policy, keyed by physical host identity, never by worker session.
 // A nil budget is possible before the first worker report; zero is uncapped.
@@ -43,7 +42,6 @@ type HostMaintenanceRequest struct {
 	Action               string             `json:"action"`
 	Stop                 bool               `json:"stop,omitempty"`
 	MemoryBudgetGB       *float64           `json:"memory_budget_gb,omitempty"`
-	MemoryBudgetMeasured *bool              `json:"memory_budget_measured,omitempty"`
 	Role                 *string            `json:"role,omitempty"`
 }
 
@@ -104,7 +102,7 @@ func (q *Queue) hostResumeExclusion(host string) ComponentExclusion {
 }
 
 // releaseHostDrain runs in the queue transaction and consumes only the named
-// owner's drain receipt. A pending rebase takes over the drain it still needs.
+// owner's drain receipt.
 func (q *Queue) releaseHostDrain(host, owner string, updatedAt time.Time) error {
 	policy := q.s.HostMaintenance[host]
 	if !policy.ownsDrain(owner, updatedAt) {
@@ -115,29 +113,9 @@ func (q *Queue) releaseHostDrain(host, owner string, updatedAt time.Time) error 
 	}
 	policy.Mode, policy.DrainOwner, policy.Reason = "enabled", "", ""
 	policy.ExpectedReturn, policy.StopAt = time.Time{}, nil
-	if history := q.s.ExternalMemory[host]; history != nil && history.Rebase != nil {
-		policy.Mode, policy.Reason = "drained", memoryRebaseDrainReason
-	}
 	policy.UpdatedAt = q.clock.Now()
 	q.s.HostMaintenance[host] = policy
 	return nil
-}
-
-// The operator's rebase can coexist with another owner's maintenance.
-func (q *Queue) additionalMemoryRebaseHold(host string, policy HostMaintenance) string {
-	if policy.DrainOwner == "" && policy.Reason == memoryRebaseDrainReason {
-		return ""
-	}
-	history := q.s.ExternalMemory[host]
-	pending := history != nil && history.Rebase != nil
-	if q.statusReadRoot != nil {
-		record := readGet(q.statusReadRoot, "external_memory/"+host)
-		pending = record != nil && record.rebasePending
-	}
-	if pending {
-		return "operator: memory rebase pending"
-	}
-	return ""
 }
 
 // Used by detached status projections. DrainOwner is an operation receipt,
@@ -174,10 +152,6 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	if reason != "" {
 		h.Reason += ": " + reason
 	}
-	if rebase := q.additionalMemoryRebaseHold(host, policy); rebase != "" {
-		h.Reason += ", plus " + rebase
-		h.Clears += " and the operator resumes the host after the rebase"
-	}
 	if !policy.ExpectedReturn.IsZero() {
 		h.Reason += "; expected return " + policy.ExpectedReturn.Format(time.RFC3339Nano)
 	}
@@ -207,16 +181,8 @@ func (q *Queue) registerMaintenanceHost(m *Machine) error {
 		// Preserve the reported admission precision; Bytes uses the existing
 		// floor conversion for kernel enforcement and status.
 		budget.GiB = m.HostMemoryBudgetGB
-		budget.Measured = m.HostMemoryBudgetMeasured
-		if budget.Measured && budget.GiB <= 0 {
-			return errors.New("measured host allowance requires a positive authored fallback")
-		}
 		if policy.SharedHost == nil {
-			if budget.Measured {
-				budget, _ = hostMemoryAllowance(0)
-			} else {
-				budget.ManualOverride = budget.GiB > 0
-			}
+			budget.ManualOverride = budget.GiB > 0
 		}
 		policy.MemoryBudget = &budget
 		policy.UpdatedAt = q.clock.Now()
@@ -563,16 +529,10 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	case "disable":
 		policy.Mode = "disabled"
 	case "resume":
-		q.cancelHostMemoryRebase(host)
 		policy.Mode = "enabled"
 	case "budget":
-	case "rebase-memory":
-		if request.Stop || request.SharedHost != nil || request.LastResort != nil || request.Role != nil || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil {
-			return errors.New("rebase-memory cannot be combined with policy edits")
-		}
-		return q.requestHostMemoryRebase(host)
 	case "profile":
-		if request.SharedHost == nil || request.LastResort != nil || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil {
+		if request.SharedHost == nil || request.LastResort != nil || request.MemoryBudgetGB != nil || request.CPUBudgetCores != nil {
 			return errors.New("profile requires shared_host and no other policy edits")
 		}
 		if policy.Mode == "enabled" {
@@ -609,7 +569,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	case "role":
 		// Capacity re-derives from the role on the next refresh; workers
 		// acknowledge the resulting allowance before new starts, so no drain.
-		if request.Role == nil || request.SharedHost != nil || request.LastResort != nil || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil {
+		if request.Role == nil || request.SharedHost != nil || request.LastResort != nil || request.MemoryBudgetGB != nil || request.CPUBudgetCores != nil {
 			return errors.New("role requires role and no other policy edits")
 		}
 		if err := validHostRole(*request.Role); err != nil {
@@ -623,7 +583,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		}
 		policy.Role = *request.Role
 	default:
-		return errors.New("expected drain, disable, resume, budget, rebase-memory, placement, profile or role")
+		return errors.New("expected drain, disable, resume, budget, placement, profile or role")
 	}
 	if request.Role != nil && request.Action != "role" {
 		return errors.New("role requires the role action")
@@ -643,7 +603,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	if request.Stop && request.Action != "disable" {
 		return errors.New("--stop requires disable")
 	}
-	if request.Action == "budget" && request.MemoryBudgetGB == nil && request.MemoryBudgetMeasured == nil && request.CPUBudgetCores == nil {
+	if request.Action == "budget" && request.MemoryBudgetGB == nil && request.CPUBudgetCores == nil {
 		return errors.New("budget requires RAM GiB or CPU cores")
 	}
 	if request.CPUBudgetCores != nil {
@@ -669,23 +629,6 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		}
 		budget.ManualOverride = policy.SharedHost == nil && budget.Bytes > 0
 		policy.MemoryBudget = &budget
-	}
-	if request.MemoryBudgetMeasured != nil {
-		if request.Action != "budget" || policy.Mode == "enabled" {
-			return errors.New("measured memory mode requires a drained or disabled host budget action")
-		}
-		if policy.SharedHost == nil && *request.MemoryBudgetMeasured {
-			return errors.New("dedicated hosts use live RAM; use --memory-budget-gb 0 to clear a manual cap")
-		}
-		if policy.MemoryBudget == nil || policy.MemoryBudget.GiB <= 0 {
-			return errors.New("measured memory mode requires a positive authored fallback")
-		}
-		budget := *policy.MemoryBudget
-		budget.Measured = *request.MemoryBudgetMeasured
-		policy.MemoryBudget = &budget
-	}
-	if policy.SharedHost != nil && policy.MemoryBudget != nil && !policy.MemoryBudget.Measured {
-		q.cancelHostMemoryRebase(host)
 	}
 	if request.Action == "resume" || request.Action == "drain" {
 		policy.StopAt = nil

@@ -138,7 +138,7 @@ func TestQueueShutdownShedsBlockedObservations(t *testing.T) {
 	start(client, "/api/status?sections=usage")
 	await(t, func() bool { return q.usageReader.Stats().InUse == 1 && q.usageReader.Stats().WaitCount > 0 })
 	start(client, "/api/status?sections=usage")
-	start(Client{URL: joining.URL, Token: "test", HTTP: joining.Client()}, "/api/inspection")
+	start(Client{URL: joining.URL, Token: "test", HTTP: joining.Client()}, "/api/status?sections=jobs")
 
 	// q.mu stays held until after the fence, so BeginShutdown can only finish
 	// without the mutex; the long deadline is a deadlock backstop, not a bound.

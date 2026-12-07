@@ -87,7 +87,7 @@ func workerMemoryHold(m *Machine) *Hold {
 	}
 	// A dedicated worker can confirm delegation and the parent slice's
 	// uncapped state. The live RAM gate and per-attempt cgroups still apply.
-	liveRAM := m.HostMemoryBudgetGB == 0 && !m.HostMemoryBudgetMeasured &&
+	liveRAM := m.HostMemoryBudgetGB == 0 &&
 		m.SharedHost == nil && !m.hostMemoryAllowanceActive &&
 		slices.Contains(m.Capabilities, jointMemoryCapability)
 	if m.MemoryContainment != nil && m.MemoryContainment.State == "available" && (m.HostMemoryBudgetGB > 0 || liveRAM) {
@@ -224,9 +224,6 @@ func (q *Queue) pooledBaseKeep(m *Machine) float64 {
 	if o := m.MemoryObservation; o != nil {
 		keep = max(keep, o.ReserveGB)
 	}
-	if d := m.HostMemoryDerivation; d != nil {
-		keep = max(keep, d.ReserveGB)
-	}
 	if p := q.s.HostMaintenance[hostID(m)].SharedHost; p != nil {
 		keep = max(keep, p.InteractiveReserveGB)
 	}
@@ -255,7 +252,7 @@ func (q *Queue) pooledKeep(m *Machine) float64 {
 // poolAllowance is an upper bound for qualification and release planning.
 // The physical-total fallback does not constrain the live admission ledger.
 func (q *Queue) poolAllowance(m *Machine) float64 {
-	if m.hostMemoryAllowanceActive || m.HostMemoryDerivation != nil || m.EffectiveHostMemoryBudgetGB > 0 {
+	if m.hostMemoryAllowanceActive || m.EffectiveHostMemoryBudgetGB > 0 {
 		return m.EffectiveHostMemoryBudgetGB
 	}
 	if m.HostMemoryBudgetGB > 0 {
@@ -478,7 +475,7 @@ func (s HostRAMGate) valid() bool {
 }
 
 func (s HostRAMGate) available(m *Machine, keep float64) float64 {
-	if budget := m.HostMemoryBudgetGB; budget > 0 || m.HostMemoryBudgetMeasured {
+	if budget := m.HostMemoryBudgetGB; budget > 0 {
 		return min(s.RawGB, budget-max(0, s.HeldGB-s.PendingGB)+keep)
 	}
 	return s.RawGB

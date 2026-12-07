@@ -510,7 +510,7 @@ func holdWait(h *Hold) placement.Reason {
 		r.Kind = placement.NeedsYou
 	case "native_qualification", "building", "waiting_for_builder", "unprepared":
 		r.Kind = placement.Preparing
-	case "no_eligible_host", "pinned_model", "host_requirement", "capability", "production_parity", productionParityHostHold:
+	case "no_eligible_host", "host_requirement", "capability", "production_parity", productionParityHostHold:
 		// A shared host's profile and an unapproved production machine kind
 		// rule the machine out; the job itself isn't broken.
 		r.Kind = placement.CannotRun

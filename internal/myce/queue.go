@@ -1350,10 +1350,13 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		q.maintain()
 		q.settleMaintenance()
 		// Bookkeeping belongs to the tick, not to every worker or client
-		// commit: usage samples and health diagnostics, from current state
-		// and the newest plan.
-		if p := q.latestPlan(); p != nil {
-			q.observePlacementHealth(p.plan, p.facts.snapshot)
+		// commit: usage samples and health diagnostics.
+		// The previous release kept job-target and recipe alerts open; the
+		// job's plan reason carries both now. Remove after one release (MY-42).
+		for key := range q.s.Health.Conditions {
+			if strings.HasPrefix(key, "target/") || strings.HasPrefix(key, "recipe/") {
+				delete(q.s.Health.Conditions, key)
+			}
 		}
 		q.usageFlush = true
 		return q.withoutQueueMutex(func() error {
