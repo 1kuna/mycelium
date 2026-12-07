@@ -41,7 +41,7 @@ func newFixture(t *testing.T) *fixture {
 	blobs := Blobs{Store: store, Head: allow, Error: respond, Gone: func(*http.Request, string) bool { return false }}
 	mux := http.NewServeMux()
 	mux.Handle(UploadPath, uploads)
-	mux.HandleFunc("GET "+BlobPath+"{hash}", func(w http.ResponseWriter, r *http.Request) { blobs.Serve(w, r, r.PathValue("hash"), false) })
+	mux.HandleFunc("GET "+BlobPath+"{hash}", func(w http.ResponseWriter, r *http.Request) { blobs.Serve(w, r, r.PathValue("hash")) })
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	f.transfer = Transfer{

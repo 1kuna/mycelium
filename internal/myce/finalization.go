@@ -3,6 +3,7 @@ package myce
 import (
 	"errors"
 	"fmt"
+	"mycelium/internal/jobfiles"
 	"syscall"
 )
 
@@ -56,7 +57,7 @@ func safeFinalization(d *FinalizationDetail) *FinalizationDetail {
 		return nil
 	}
 	out := *d
-	if !validOutputDeclaration(out.Output) {
+	if !jobfiles.ValidOutputDeclaration(out.Output) {
 		out.Output = ""
 	}
 	if !safeRelative(out.Destination) {

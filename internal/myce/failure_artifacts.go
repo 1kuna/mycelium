@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"mycelium/internal/jobfiles"
 	"os"
 	"path/filepath"
 	"slices"
@@ -83,7 +84,7 @@ func validateKeepOnFailure(s Spec) error {
 	}
 	seen := map[string]bool{}
 	for _, k := range s.KeepOnFailure {
-		if !validOutputDeclaration(k.Path) || k.Format != "" && !junitFormat(k.Format) || seen[k.Path] {
+		if !jobfiles.ValidOutputDeclaration(k.Path) || k.Format != "" && !junitFormat(k.Format) || seen[k.Path] {
 			return errors.New("keep_on_failure requires unique relative files, folders (dir/) or globs, with optional pytest-junit or vitest-junit format")
 		}
 		seen[k.Path] = true
@@ -362,7 +363,7 @@ func validateDiagnosticManifest(keep []KeepFile, d *AttemptDiagnostics) error {
 			if kept, ok := strings.CutPrefix(name, "kept/"); ok {
 				covered := false
 				for _, k := range keep {
-					covered = covered || outputCovers(k.Path, kept)
+					covered = covered || jobfiles.CoversOutput(k.Path, kept)
 				}
 				if !covered {
 					return errors.New("kept file is not declared by keep_on_failure")

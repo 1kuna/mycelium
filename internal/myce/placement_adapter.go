@@ -477,9 +477,6 @@ func (q *Queue) queueWait(j *Job) (placement.Reason, bool) {
 	case jobPaused(j):
 		return placement.Reason{}, false
 	}
-	if h := q.checkpointInputHold(j); h != nil {
-		return holdWait(h), true
-	}
 	if h := q.fanOutCapHold(j); h != nil {
 		return placement.Reason{Kind: placement.WaitingUpstream, Code: h.Kind, Detail: h.Reason}, true
 	}
@@ -506,7 +503,7 @@ func holdWait(h *Hold) placement.Reason {
 		r.Kind = placement.WaitingUpstream
 	case "reservation", hostAvoidanceHold, checkpointTargetHold, "startup_release", "production_admission", "attempt_release":
 		r.Kind = placement.StartingSoon
-	case checkpointInputExpiryDue, "deterministically_failed":
+	case "deterministically_failed":
 		r.Kind = placement.NeedsYou
 	case "native_qualification", "building", "waiting_for_builder", "unprepared":
 		r.Kind = placement.Preparing
