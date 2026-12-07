@@ -208,7 +208,7 @@ func (q *Queue) updateStartCapacity(j *Job, now time.Time, plan placement.Plan, 
 
 // expireStartDeadline fails a job whose startup window, give-up time or
 // qualification execution budget ran out.
-func (q *Queue) expireStartDeadline(j *Job, now time.Time, plan placement.Plan) {
+func (q *Queue) expireStartDeadline(j *Job, now time.Time) {
 	giveUp := withdrawnOfferGivenUp(j, now)
 	pending := q.startupPending(j) || giveUp
 	executionExpired := false
@@ -224,6 +224,15 @@ func (q *Queue) expireStartDeadline(j *Job, now time.Time, plan placement.Plan) 
 	}
 	if !expired(j.Spec.StartBy, now) && !executionExpired && !giveUp {
 		return
+	}
+	// Only a queued window that ran out plans: waiting for room pauses it.
+	var plan placement.Plan
+	if j.State == "queued" {
+		var starts map[string]bool
+		plan, starts = q.startPlan()
+		if q.updateStartCapacity(j, now, plan, starts); !q.startupPending(j) || !expired(j.Spec.StartBy, now) {
+			return
+		}
 	}
 	q.touchJob(j.ID)
 	reason := holdReason(planHold(plan.Waiting[j.ID]))

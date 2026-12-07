@@ -191,6 +191,20 @@ func TestWriteGroupMemberChecksItsOwnStartDeadline(t *testing.T) {
 	if state != "failed" || reason != "give-up time reached" {
 		t.Fatalf("give-up did not apply at the next request: %s %q", state, reason)
 	}
+	// A fully dispatched parent's absolute window can't fail it while its
+	// children run, so it is not due: no request re-plans for it (review #2800).
+	parent := &Job{ID: "parent", State: "queued", Spec: s, Queued: clock.Now(), StartByExplicit: new(bool)}
+	*parent.StartByExplicit = true
+	parent.Spec.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "a"}}, MaxConcurrency: 1}
+	parent.FanOut = &FanOutProgress{Next: 1, Children: []string{"child"}}
+	child := &Job{ID: "child", State: "queued", Spec: spec("experiment"), Queued: clock.Now(), Batch: &BatchWork{Parent: "parent", Pieces: parent.Spec.FanOut.Pieces, Concurrency: 1}}
+	clock.Advance(2 * time.Second)
+	if err := q.update(func() error { q.putJob(parent.ID, parent); q.putJob(child.ID, child); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if due := q.records.timers.scheduled[parent.ID]; !due.IsZero() {
+		t.Fatalf("fully dispatched parent stays due at %v", due)
+	}
 }
 
 // A failed member's claim edit never reaches an earlier member's copy.

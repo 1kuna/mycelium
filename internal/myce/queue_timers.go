@@ -31,7 +31,7 @@ func (q *Queue) jobDue(j *Job) (due time.Time) {
 		}
 		if live && unstarted && j.Spec.Priority == "production" {
 			at(j.Spec.GiveUpAt)
-			if wait := releaseWaitDeadline(j); !wait.IsZero() && j.Spec.StartBy != nil && !absoluteStartBy(j) {
+			if wait := releaseWaitDeadline(j); wait.After(q.clock.Now()) && j.Spec.StartBy != nil && !absoluteStartBy(j) {
 				at(&wait)
 			}
 		}
@@ -43,8 +43,10 @@ func (q *Queue) jobDue(j *Job) (due time.Time) {
 			at(j.Pause.Until)
 		}
 	}
-	waiting := j.State == "queued" && j.StartCapacityWaiting || j.Spec.childFanOut() && j.FanOut != nil
-	if live && (j.State == "queued" || unstarted) && !(waiting && !absoluteStartBy(j)) && !relativeStartPaused(j) {
+	// The start window counts only while expireStartDeadline can act on it.
+	// A parent waiting on children, a paused window or an absolute refusal
+	// awaiting its report comes due again when its own row changes.
+	if live && q.startupPending(j) && !(j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "") {
 		at(j.Spec.StartBy)
 	}
 	if check := j.Spec.ExtensionCheck; live && check != nil && check.Timeout != "" && !unstarted {
@@ -144,16 +146,10 @@ func (q *Queue) jobTimer(j *Job, now time.Time) {
 		}
 	}
 	q.settleMaintenance()
-	// A queued window's capacity wait and failure reason read the plan.
-	var plan placement.Plan
-	if j.State == "queued" && j.Spec.StartBy != nil {
-		var starts map[string]bool
-		plan, starts = q.startPlan()
-		q.updateStartCapacity(j, now, plan, starts)
-	} else if j.State == "stopping" && j.StartedAt == nil {
-		q.updateStartCapacity(j, now, plan, nil)
+	if j.State == "stopping" && j.StartedAt == nil {
+		q.updateStartCapacity(j, now, placement.Plan{}, nil)
 	}
-	q.expireStartDeadline(j, now, plan)
+	q.expireStartDeadline(j, now)
 	// Device recovery resolves competing absolute cutoffs before the generic
 	// queued/paused expiry.
 	if (j.State == "queued" || j.State == "paused") && !(j.Spec.childFanOut() && j.FanOut != nil && j.FanOut.Next > 0) && expired(j.Spec.GiveUpAt, now) {
