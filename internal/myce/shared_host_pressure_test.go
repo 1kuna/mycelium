@@ -12,13 +12,14 @@ const sharedPSIHigh = 1.0
 const sharedPSILow = 0.0
 
 func TestSharedHostPressureYieldHysteresisAndExactRelease(t *testing.T) {
-	for _, sensor := range []string{"darwin memory", "linux PSI", "owner latency"} {
+	for _, sensor := range []string{"darwin memory", "linux PSI", "owner latency", "owner latency before baseline"} {
 		t.Run(sensor, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := sharedHostFixture(t, q)
 			m.SharedHost = &SharedHostProfile{InteractiveReserveGB: 4}
 			cores := 1
-			ownerLatency := sensor == "owner latency"
+			beforeBaseline := sensor == "owner latency before baseline"
+			ownerLatency := sensor == "owner latency" || beforeBaseline
 			if ownerLatency {
 				cores = 4
 				m.CPUBudgetCores = cores
@@ -27,12 +28,15 @@ func TestSharedHostPressureYieldHysteresisAndExactRelease(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			p := *m.SharedHostPressure
+			if beforeBaseline {
+				m.SharedHostPressure = nil
+			}
 			check(t, q, m, nil)
 			if _, err := q.ChangeHostMaintenance(m.ID, HostMaintenanceRequest{Action: "resume"}); err != nil {
 				t.Fatal(err)
 			}
-			p := *m.SharedHostPressure
-			if ownerLatency {
+			if sensor == "owner latency" {
 				// Replay the learned 00:35:41 band and later clear 00:37:48 sample from #2786.
 				q.s.Machines[m.ID].SharedHostPressure.Learning.Wake = probeEstimate{Mean: 0.082199, Deviation: 0.009827}
 				p.WakeDelayMS = 0.176465
@@ -42,6 +46,21 @@ func TestSharedHostPressureYieldHysteresisAndExactRelease(t *testing.T) {
 			s := cpuSpec(cores, 1)
 			s.Resumable, s.SubmissionKey = true, "owner-pressure-logical-job"
 			submitted := submit(t, q, s)
+			if beforeBaseline {
+				for _, reading := range []struct {
+					wakeMS float64
+					reason string
+				}{{20, sharedOwnerLatencyReason}, {10, sharedOwnerLatencyReason}, {5, ""}} {
+					clock.Advance(time.Second)
+					p.WakeDelayMS = reading.wakeMS
+					offer := check(t, q, m, nil).Job
+					reason := q.s.Machines[m.ID].SharedHostYieldReason
+					if reason != reading.reason || (offer != nil) != (reading.reason == "") || offer != nil && offer.ID != submitted.ID {
+						t.Fatalf("at %.0f ms: reason=%q offered=%t", reading.wakeMS, reason, offer != nil)
+					}
+				}
+				return
+			}
 			run := check(t, q, m, nil).Job
 			if run == nil || run.ID != submitted.ID {
 				t.Fatalf("missing %d-core assignment at %.6f ms wake lateness", cores, p.WakeDelayMS)

@@ -117,7 +117,7 @@ func (q *Queue) acceptSharedPressure(m, old *Machine, received, processed time.T
 		m.SharedHostYieldReason = "shared host CPU PSI"
 	} else if wakeHigh {
 		m.SharedHostYieldReason = sharedOwnerLatencyReason
-	} else if first || p.MemoryLevel <= 1 && p.MemoryPSI <= learned.PSI.Mean && wakeRecovered && (!p.CPUKnown || !learned.CPUKnown || p.CPUPSI <= learned.CPU.Mean) {
+	} else if first && !darwin || p.MemoryLevel <= 1 && p.MemoryPSI <= learned.PSI.Mean && wakeRecovered && (!p.CPUKnown || !learned.CPUKnown || p.CPUPSI <= learned.CPU.Mean) {
 		m.SharedHostYieldReason = ""
 	}
 	if m.SharedHostYieldReason == "" && (first || p.ReceivedAt.After(learned.At)) {
