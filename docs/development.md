@@ -136,16 +136,21 @@ manifest, blobs and replay report on those hosts. The report contains job and
 machine IDs.
 
 ```sh
-umask 077
-sqlite3 -bail -readonly "$LIVE_DB" ".timeout 5000" \
-  "BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;" ".backup $PRIVATE_COPY" "ROLLBACK;"
-go run ./scripts/replay-blobs "$PRIVATE_COPY" > "${PRIVATE_COPY}.blobs"
-if [ -s "${PRIVATE_COPY}.blobs" ]; then
-  mkdir -p "$PRIVATE_FILE_STORE/blobs"
-  rsync -rt --files-from="${PRIVATE_COPY}.blobs" "$LIVE_FILE_STORE/blobs/" "$PRIVATE_FILE_STORE/blobs/"
-fi
-./scripts/gate.sh release --state "$PRIVATE_COPY" --at "$SNAPSHOT_UTC" \
-  --baseline "$DEPLOYED_SHA" --workers "$PRIVATE_WORKERS" --files "$PRIVATE_FILE_STORE"
+(
+  set -e
+  umask 077
+  sqlite3 -bail -readonly "$LIVE_DB" ".timeout 5000" \
+    "BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;" ".backup $PRIVATE_COPY" "ROLLBACK;"
+  go run ./scripts/replay-blobs "$PRIVATE_COPY" > "${PRIVATE_COPY}.blobs"
+  set --
+  if [ -s "${PRIVATE_COPY}.blobs" ]; then
+    mkdir -p "$PRIVATE_FILE_STORE/blobs"
+    rsync -rt --files-from="${PRIVATE_COPY}.blobs" "$LIVE_FILE_STORE/blobs/" "$PRIVATE_FILE_STORE/blobs/"
+    set -- --files "$PRIVATE_FILE_STORE"
+  fi
+  ./scripts/gate.sh release --state "$PRIVATE_COPY" --at "$SNAPSHOT_UTC" \
+    --baseline "$DEPLOYED_SHA" --workers "$PRIVATE_WORKERS" "$@"
+)
 ```
 
 Use the deployed queue's full commit SHA. The candidate is the current
