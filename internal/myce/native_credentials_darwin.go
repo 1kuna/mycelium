@@ -26,7 +26,7 @@ func (w Worker) withholdNativeCredentials(cmd *exec.Cmd, spool, work string, env
 	if !nativeCredentialSupport() {
 		return nil
 	}
-	deny, allow, err := w.nativeCredentialPaths(spool, []string{work, env["MYCE_CHECKPOINT_DIR"], env["MYCE_USAGE_FILE"]})
+	deny, allow, err := w.nativeCredentialPaths(spool, []string{work, env["MYCE_CHECKPOINT_DIR"]})
 	if err != nil || len(deny) == 0 {
 		return err
 	}

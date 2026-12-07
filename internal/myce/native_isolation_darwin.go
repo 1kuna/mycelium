@@ -48,10 +48,6 @@ func (w Worker) isolateNativeCommand(cmd *exec.Cmd, spool, work string, env map[
 	}
 	read := []string{work, canonical(env["MYCE_CHECKPOINT_DIR"])}
 	write := slices.Clone(read)
-	if path := env["MYCE_USAGE_FILE"]; path != "" {
-		write = append(write, canonical(path))
-		read = append(read, canonical(path))
-	}
 	// These roots are worker configuration, never paths supplied by run.env.
 	modelCache := w.CacheRoot
 	if modelCache == "" {

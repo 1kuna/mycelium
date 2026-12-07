@@ -1047,7 +1047,6 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		env["MYCE_CHECKPOINT_INTERRUPTION_SECONDS"] = strconv.FormatFloat(j.CheckpointInterruptionSeconds, 'g', -1, 64)
 	}
 	env["MYCE_PROGRESS_FILE"] = applicationProgressFile(s.dir, j)
-	delete(env, "MYCE_USAGE_FILE")
 	delete(env, "MYCE_TOKEN")
 	jobCPUEnvironment(env, w.Machine.SharedHost, j.Spec.Needs.cores())
 	// TMPDIR is worker-owned, even when run.env or activation supplied one.

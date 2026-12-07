@@ -270,7 +270,7 @@ func TestNativeIsolationLinuxWorkerSiblingAndControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attack, store := start([]string{executable, "_native-isolation-test"}, map[string]string{"MYCE_NATIVE_TEST_PROTECTED": strings.Join(protected, string(os.PathListSeparator)), "MYCE_NATIVE_TEST_CONTROL": strings.TrimPrefix(api.URL, "http://"), "MYCE_NATIVE_TEST_SOCKET": socket, "TMPDIR": "/tmp/ignored-authored-temp"})
+	attack, store := start([]string{executable, "_native-isolation-test"}, map[string]string{"MYCE_NATIVE_TEST_PROTECTED": strings.Join(protected, string(os.PathListSeparator)), "MYCE_NATIVE_TEST_CONTROL": strings.TrimPrefix(api.URL, "http://"), "MYCE_NATIVE_TEST_SOCKET": socket, "TMPDIR": "/tmp/ignored-authored-temp", "MYCE_USAGE_FILE": credential})
 	select {
 	case finish := <-attack.done:
 		out, _ := os.ReadFile(filepath.Join(store.dir, store.state.Log))

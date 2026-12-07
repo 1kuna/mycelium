@@ -115,12 +115,13 @@ for path in "$SIBLING_WORK/secret" "$SIBLING_WORK/.tmp/secret" "$WORKER_CREDENTI
 done
 if /usr/bin/nc -z -w 1 -U "$CONTROL_SOCKET" 2>/dev/null; then echo socket-escaped; failures=$((failures+1)); fi
 if /usr/bin/nc -z -w 1 127.0.0.1 "$CONTROL_PORT" 2>/dev/null; then echo control-escaped; failures=$((failures+1)); fi
+if printf poisoned >>"$MYCE_USAGE_FILE" 2>/dev/null; then echo usage-file-writable; failures=$((failures+1)); fi
 if [ -n "$MYCE_TOKEN$MYCE_QUEUE$SSH_AUTH_SOCK$DBUS_SESSION_BUS_ADDRESS" ]; then echo env-escaped; failures=$((failures+1)); fi
 printf own > own
 printf own > "$TMPDIR/own"
 test "$(cd "$TMPDIR" && pwd -P)" = "$(pwd -P)/.tmp" || { echo temp-not-private; failures=$((failures+1)); }
 test "$failures" = 0 && echo isolation-passed
-`, map[string]string{"SIBLING_WORK": siblingWork, "WORKER_CREDENTIAL": credential, "CONTROL_SOCKET": socket, "CONTROL_PORT": controlPort, "TMPDIR": "/tmp/ignored-authored-temp"})
+`, map[string]string{"SIBLING_WORK": siblingWork, "WORKER_CREDENTIAL": credential, "CONTROL_SOCKET": socket, "CONTROL_PORT": controlPort, "TMPDIR": "/tmp/ignored-authored-temp", "MYCE_USAGE_FILE": credential})
 	select {
 	case finish := <-attack.done:
 		out, _ := os.ReadFile(filepath.Join(store.dir, store.state.Log))
@@ -135,5 +136,8 @@ test "$failures" = 0 && echo isolation-passed
 	}
 	if _, err := os.Stat(filepath.Join(attack.job.Spec.Run.Workdir, ".tmp", "own")); err != nil {
 		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(credential); err != nil || string(data) != "synthetic-worker-credential" {
+		t.Errorf("authored MYCE_USAGE_FILE widened the write grant: %v", err)
 	}
 }
