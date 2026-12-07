@@ -53,11 +53,11 @@ func TestQueueHistoryDoesNotAmplifyControlWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	digests[recipe.FilesRef.SHA256] = true
-	recipes := map[string]EnvironmentRecipe{"fixture": recipe}
+	recipes := map[string]EnvironmentRecipe{"fixture": recipe, "repeat": recipe}
 	if err := q.update(func() error {
 		q.putJob("fixture", &Job{
 			ID: "fixture", Spec: spec("experiment"), State: "succeeded", ReleaseConfirmed: true,
-			EnvironmentRecipes: recipes, SidecarEnvironmentRecipes: map[string]map[string]EnvironmentRecipe{"sidecar": recipes},
+			EnvironmentRecipes: recipes,
 		})
 		return nil
 	}); err != nil {

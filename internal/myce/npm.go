@@ -31,15 +31,7 @@ func npmNodeLayersAllow(j *Job, m *Machine) bool {
 		targets := recipes[m.GPU].NodeLayerTargets
 		return len(targets) == 0 || slices.Contains(targets, machineTarget(m))
 	}
-	if !allows(j.EnvironmentRecipes) {
-		return false
-	}
-	for _, recipes := range j.SidecarEnvironmentRecipes {
-		if !allows(recipes) {
-			return false
-		}
-	}
-	return true
+	return allows(j.EnvironmentRecipes)
 }
 
 // npmToolCaches are tools' standard download-cache variables. Post-install

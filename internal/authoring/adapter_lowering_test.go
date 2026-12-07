@@ -107,25 +107,13 @@ func TestGoTestAdapterDeclaresLockedTools(t *testing.T) {
 }
 
 func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
-	e := Entry{Spec: myce.Spec{Run: myce.RunSpec{Command: []string{"echo", "work"}}, Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}}, Targets: []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cuda"}}}, Checks: Checks{Result: []string{"true"}, Qualification: []string{"echo", "qualification"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}}
 	lower := func(entry Entry) (SelectedEntry, error) {
 		p, _, err := SelectEntry(Adapter{Project: "fixture", Default: "work", Entries: map[string]Entry{"work": entry}}, "")
 		return p, err
 	}
-	e.Needs.GPU = &myce.GPUSelection{Devices: []string{"0"}}
-	p, err := lower(e)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := p.Native.Variants[0].Needs.GPU.Devices; len(got) != 1 || got[0] != "0" {
-		t.Fatal("lowering changed native device restriction", got)
-	}
-	conflict := e
-	conflict.Targets = append(slices.Clone(e.Targets), myce.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"})
-	if _, err := lower(conflict); err == nil {
-		t.Fatal("native lowering widened required platforms")
-	}
-	v := Entry{Variants: []Variant{{Target: e.Targets[0], Needs: myce.ResourceNeeds{MemoryGB: 1}, Checks: e.Checks, Baselines: e.Baselines}}}
+	target := myce.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}
+	checks := Checks{Result: []string{"true"}, Qualification: []string{"echo", "qualification"}}
+	v := Entry{Variants: []Variant{{Target: target, Needs: myce.ResourceNeeds{MemoryGB: 1}, Checks: checks, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}}}}
 	if _, err := lower(v); err == nil {
 		t.Fatal("result check manufactured a missing native main command")
 	}

@@ -44,11 +44,13 @@ func TestAdapterDeclaredIsolation(t *testing.T) {
 	if err != nil || flatErr != nil || string(frozenNested) != string(frozenFlat) {
 		t.Fatal("advanced and top-level placement froze differently", err, flatErr)
 	}
-	// Exercise native entry conversion and the actual extension author schema.
+	// Exercise a variant entry and the actual extension author schema.
 	e := a.Entries["work"]
 	e.Version, e.Purpose = "1", "native isolation fixture"
-	e.Checks.Qualification = []string{"sh", "check.sh"}
-	e.Baselines = map[string]myce.ExtensionBaseline{"extension:work": {Input: "baseline", Output: "baseline", Measure: "exact", Native: "synthetic", Variation: "exact"}}
+	e.Variants = []Variant{{Target: e.Targets[0], Needs: e.Needs, Execution: myce.ExecutionSpec{Main: myce.ExecutionMember{Command: e.Run.Command}},
+		Checks:    Checks{Qualification: []string{"sh", "check.sh"}},
+		Baselines: map[string]myce.ExtensionBaseline{"extension:work": {Input: "baseline", Output: "baseline", Measure: "exact", Native: "synthetic", Variation: "exact"}}}}
+	e.Run, e.Needs, e.Targets, e.Checks = myce.RunSpec{}, myce.ResourceNeeds{}, nil, EntryChecks{}
 	a.Entries["work"] = e
 	p, _, err = SelectEntry(a, "work")
 	if err != nil || p.Native == nil || p.Native.Isolation != "unsandboxed" || p.Native.Reason != reason || p.Isolation != "" || p.Reason != "" {

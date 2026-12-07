@@ -157,15 +157,6 @@ func (s *FileStore) hydrateJob(j *Job) error {
 		}
 		j.EnvironmentRecipes[name] = r
 	}
-	for name, recipes := range j.SidecarEnvironmentRecipes {
-		for key, r := range recipes {
-			if err := s.hydrateRecipe(&r); err != nil {
-				return err
-			}
-			recipes[key] = r
-		}
-		j.SidecarEnvironmentRecipes[name] = recipes
-	}
 	return nil
 }
 func recipesNeedFreeze(recipes map[string]EnvironmentRecipe) bool {
@@ -180,11 +171,6 @@ func recipesNeedFreeze(recipes map[string]EnvironmentRecipe) bool {
 func jobHasFrozenFiles(j *Job) bool {
 	if recipesNeedFreeze(j.EnvironmentRecipes) {
 		return true
-	}
-	for _, r := range j.SidecarEnvironmentRecipes {
-		if recipesNeedFreeze(r) {
-			return true
-		}
 	}
 	for _, e := range j.Extensions {
 		if e.FilesRef != nil {

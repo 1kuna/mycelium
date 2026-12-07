@@ -95,11 +95,6 @@ func jobFileReferences(j *Job, releasePending bool) []fileReference {
 	for _, r := range j.EnvironmentRecipes {
 		recipeFiles(r, keep)
 	}
-	for _, recipes := range j.SidecarEnvironmentRecipes {
-		for _, r := range recipes {
-			recipeFiles(r, keep)
-		}
-	}
 	return out
 }
 
@@ -131,11 +126,6 @@ func frozenJob(j *Job) error {
 	}
 	for _, r := range j.EnvironmentRecipes {
 		err = errors.Join(err, frozenRecipe(r))
-	}
-	for _, recipes := range j.SidecarEnvironmentRecipes {
-		for _, r := range recipes {
-			err = errors.Join(err, frozenRecipe(r))
-		}
 	}
 	if err != nil {
 		return fmt.Errorf("verify job bundle: %w", err)

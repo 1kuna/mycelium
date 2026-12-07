@@ -43,10 +43,15 @@ type Variant struct {
 	Baselines    map[string]myce.ExtensionBaseline `yaml:"baselines,omitempty"`
 	References   map[string]myce.WorkReference     `yaml:"references,omitempty"`
 }
+
+// An entry's own checks validate its result; qualification belongs to a variant.
+type EntryChecks struct {
+	Result []string `yaml:"result,omitempty"`
+}
 type Entry struct {
 	myce.Spec   `yaml:",inline"`
 	Source      jobfiles.Source   `yaml:"source,omitempty"`
-	Checks      Checks            `yaml:"checks,omitempty"`
+	Checks      EntryChecks       `yaml:"checks,omitempty"`
 	MemoryClass string            `yaml:"memory_class,omitempty"`
 	Variants    []Variant         `yaml:"variants,omitempty"`
 	Version     string            `yaml:"version,omitempty"`
@@ -55,12 +60,6 @@ type Entry struct {
 	Notes       string            `yaml:"notes,omitempty"`
 	// Plain-command pieces (#1341): see adapter_pieces.go.
 	Pieces []Piece `yaml:"pieces,omitempty"`
-	// Legacy native recipes are converted to exact variants. These shared fields
-	// also make a flat native recipe possible, using the same recipe types.
-	Environments map[string]myce.EnvironmentRecipe `yaml:"environments,omitempty"`
-	Setup        []string                          `yaml:"setup,omitempty"`
-	Baselines    map[string]myce.ExtensionBaseline `yaml:"baselines,omitempty"`
-	References   map[string]myce.WorkReference     `yaml:"references,omitempty"`
 }
 
 var adapterName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -113,11 +112,8 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 			for k := 0; k < len(node.Content); k += 2 {
 				present[node.Content[k].Value] = true
 			}
-			if present["environment"] && present["environments"] {
-				return a, errors.New("choose environment or environments")
-			}
 			if present["variants"] {
-				for _, key := range []string{"run", "execution", "needs", "targets", "environment", "environments", "setup", "checks", "baselines", "references"} {
+				for _, key := range []string{"run", "execution", "needs", "targets", "environment", "checks"} {
 					if present[key] {
 						return a, fmt.Errorf("variants cannot accompany flat %s", key)
 					}
@@ -160,10 +156,13 @@ func ValidateEntry(e Entry) error {
 		return errors.New("source entries use an isolated attempt directory and native commands")
 	}
 	if len(e.Variants) > 0 {
-		if !reflect.ValueOf(s.Run).IsZero() || s.Execution != nil || !reflect.ValueOf(s.Needs).IsZero() || len(s.Targets) > 0 || !reflect.ValueOf(s.Environment).IsZero() || len(e.Environments) > 0 || len(e.Setup) > 0 || len(e.Checks.Result)+len(e.Checks.Qualification)+len(e.Baselines)+len(e.References) > 0 {
+		if !reflect.ValueOf(s.Run).IsZero() || s.Execution != nil || !reflect.ValueOf(s.Needs).IsZero() || len(s.Targets) > 0 || !reflect.ValueOf(s.Environment).IsZero() || len(e.Checks.Result) > 0 {
 			return errors.New("variants are complete recipes; flat recipe fields cannot accompany variants")
 		}
 	} else {
+		if len(e.Assets) > 0 {
+			return errors.New("assets belong to an entry with variants")
+		}
 		if (len(s.Run.Command) > 0) == (s.Execution != nil) {
 			return errors.New("declare exactly one of run or execution")
 		}
@@ -177,9 +176,6 @@ func ValidateEntry(e Entry) error {
 		if len(s.Targets) == 0 && IsProduction(s) {
 			return errors.New(ProductionTargetsRequired)
 		}
-	}
-	if !reflect.ValueOf(s.Environment).IsZero() && len(e.Environments) > 0 {
-		return errors.New("choose environment or environments")
 	}
 	if s.Environment.Name != "" && s.Environment.LockFile != "" {
 		return errors.New("environment requires name or lock_file, not both")
@@ -234,8 +230,7 @@ func SelectEntry(a Adapter, name string, platform ...string) (SelectedEntry, []b
 	if reflect.ValueOf(p.Source).IsZero() {
 		p.Source.Git = "HEAD"
 	}
-	native := len(e.Variants) > 0 || len(e.Checks.Qualification) > 0 || len(e.Baselines) > 0 || len(e.Environments) > 0 || len(e.Setup) > 0 || len(e.Assets)+len(e.References) > 0
-	if native {
+	if len(e.Variants) > 0 {
 		x := myce.Extension{RequirementReasons: e.RequirementReasons, Name: p.Name, Version: e.Version, Purpose: e.Purpose, DefaultClass: p.Class, Resumable: p.Resumable, Assets: e.Assets, Notes: e.Notes, Isolation: e.Isolation, Reason: e.Reason}
 		for name := range e.Outputs {
 			x.Outputs = append(x.Outputs, name)
@@ -247,36 +242,12 @@ func SelectEntry(a Adapter, name string, platform ...string) (SelectedEntry, []b
 		if x.Purpose == "" {
 			x.Purpose = "Project entry " + name
 		}
-		variants := e.Variants
-		if len(variants) == 0 {
-			execution := e.Execution
-			if execution == nil {
-				execution = &myce.ExecutionSpec{Main: myce.ExecutionMember{Command: e.Run.Command, Env: e.Run.Env, MemoryGB: e.Run.MemoryGB}, Sidecars: e.Run.Sidecars}
-			}
-			if e.Environment.Key() != "" {
-				return p, nil, errors.New("native recipes use existing named environments, not a flat catalog override")
-			}
-			if len(e.Targets) == 0 {
-				return p, nil, errors.New("native recipes declare targets or complete variants")
-			}
-			for _, target := range e.Targets {
-				needs := e.Needs
-				if len(needs.Platform.Preferred) > 0 {
-					return p, nil, errors.New("flat native platform preferences cannot be retained; declare complete variants with explicit targets")
-				}
-				if len(needs.Platform.Required) > 0 && !slices.Contains(needs.Platform.Required, target.Platform) {
-					return p, nil, errors.New("flat native targets conflict with needs.platform requirements")
-				}
-				needs.Platform = myce.Platform{}
-				variants = append(variants, Variant{Target: target, Needs: needs, Execution: *execution, Environments: e.Environments, Setup: e.Setup, Checks: e.Checks, Baselines: e.Baselines, References: e.References})
-			}
-		}
-		for _, v := range variants {
+		for _, v := range e.Variants {
 			if len(v.Execution.Main.Command) == 0 || v.Execution.Main.Command[0] == "" {
 				return p, nil, errors.New("native execution.main requires application argv before result checks")
 			}
 			if _, ok := v.Baselines["extension:"+x.Name]; !ok {
-				return p, nil, fmt.Errorf("direct native entry requires its authored extension:%s baseline; kind/program-only recipes retain their low-level registry callers", x.Name)
+				return p, nil, fmt.Errorf("each variant requires its authored extension:%s baseline", x.Name)
 			}
 			execution := v.Execution
 			execution.Main.Command = CheckedCommand(execution.Main.Command, v.Checks.Result)

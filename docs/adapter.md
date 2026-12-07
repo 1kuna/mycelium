@@ -75,24 +75,25 @@ requirement as `advanced.pin`.
 
 `needs.tools` checks that executables exist (and that `xcodebuild` and `xcrun`
 work, on supporting workers). For anything deeper, such as a library, SDK or
-rendering path, add a qualification check and a recorded baseline to the
-entry; workers where the check fails stay unqualified for it:
+rendering path, give the entry a variant with a qualification check and a
+recorded baseline; workers where the check fails stay unqualified for it:
 
 ```yaml
 entries:
   app-build:
-    targets: [{os: darwin, arch: arm64, platform: cpu}]
-    needs: {platform: cpu, tools: [xcodebuild, xcrun]}
-    run: {command: [sh, build.sh]}
-    checks:
-      qualification: [sh, '{extension}/scripts/check-xcode.sh']
-    baselines:
-      extension:app-build:
-        input: probes/xcode.input
-        output: probes/xcode.ok
-        measure: exact
-        native: Full Xcode and the iOS Simulator SDK are usable
-        variation: Exact marker after developer-tool and SDK checks pass
+    variants:
+      - target: {os: darwin, arch: arm64, platform: cpu}
+        needs: {platform: cpu, tools: [xcodebuild, xcrun]}
+        execution: {main: {command: [sh, '{extension}/build.sh']}}
+        checks:
+          qualification: [sh, '{extension}/scripts/check-xcode.sh']
+        baselines:
+          extension:app-build:
+            input: probes/xcode.input
+            output: probes/xcode.ok
+            measure: exact
+            native: Full Xcode and the iOS Simulator SDK are usable
+            variation: Exact marker after developer-tool and SDK checks pass
 ```
 
 ```sh
