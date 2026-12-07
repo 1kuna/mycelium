@@ -37,7 +37,7 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 	if _, err := q.db.Exec("PRAGMA query_only=ON"); err != nil {
 		t.Fatal(err)
 	}
-	s, err := q.publicSnapshot()
+	s, err := q.publicStatusSnapshot(nil)
 	if err != nil || len(s.Jobs) != 300 {
 		t.Fatalf("read-only status failed: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 	}
 	result := testing.Benchmark(func(b *testing.B) {
 		for b.Loop() {
-			if _, err := q.publicSnapshot(); err != nil {
+			if _, err := q.publicStatusSnapshot(nil); err != nil {
 				b.Fatal(err)
 			}
 		}

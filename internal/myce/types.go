@@ -482,7 +482,6 @@ type Job struct {
 
 	LaunchCapacityWait map[string]LaunchCapacityWait `json:"launch_capacity_wait,omitempty"`
 	ExecutionEvidence  *ExecutionEvidence            `json:"execution_evidence,omitempty"`
-	HealthRecovery     *AlertRecovery                `json:"health_recovery,omitempty"`
 
 	CPUDemand               *JobCPUDemand          `json:"cpu_demand,omitempty"`
 	CPUObservation          *SharedCPUObservation  `json:"cpu_observation,omitempty"`
