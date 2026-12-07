@@ -2,6 +2,7 @@ package myce
 
 import (
 	"errors"
+	"mycelium/internal/jobfiles"
 	"strings"
 	"sync"
 )
@@ -37,7 +38,7 @@ func validateJobFiles(s Spec) error {
 		all[n] = f
 	}
 	for n, p := range s.Outputs {
-		if !validOutputDeclaration(n) || !safeRelative(p) {
+		if !jobfiles.ValidOutputDeclaration(n) || !safeRelative(p) {
 			return errors.New("outputs require clean relative names, folders (dir/) or globs, and prefixes")
 		}
 		if kind, _ := outputKind(n); kind != outputFile {

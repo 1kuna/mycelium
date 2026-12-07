@@ -1,6 +1,6 @@
 id	main_file	main_function	what_it_decides	outcome	planner_rule_or_property	test	note
 C01	production_hold.go	placementAllowed/offerPolicyHold	paused job takes no offer	ported	Place: Paused	TestScenario/Waits
-C02	production_hold.go	offerPolicyHold: checkpointInputHold	checkpoint inputs not ready veto	adapter	-	-	readiness of checkpoint inputs is a queue fact; the adapter leaves such a job out or marks it waiting
+C02	production_hold.go	offerPolicyHold: checkpointInputHold	checkpoint inputs not ready veto	dropped	-	-	nothing has confirmed a NAS checkpoint folder's removal since the scheduled cleanup retired, so the veto could not fire
 C03	production_hold.go	offerPolicyHold: CommandDiscovery+inventoryFresh	discovery waits for fresh inventory	adapter	-	-	extension discovery waits on inventory freshness, a queue fact
 C04	production_hold.go	offerPolicyHold: yieldPlacementAllows	a MY-26 mover stays off the machine it left	ported	view: Yield	TestYieldMovesPortableWorkOffTheOnlyMachine	MY-26
 C05	production_hold.go	offerPolicyHold: reservationAllows	validation reservations hold capacity	replaced	MY-69: a reservation is a job asking for its machine alone (Needs.Exclusive host)	TestScenario/Exclusive

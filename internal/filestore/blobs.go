@@ -1,7 +1,6 @@
 package filestore
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -22,7 +21,7 @@ type Blobs struct {
 	Error func(http.ResponseWriter, error)
 }
 
-func (b Blobs) Serve(w http.ResponseWriter, r *http.Request, hash string, metadata bool) {
+func (b Blobs) Serve(w http.ResponseWriter, r *http.Request, hash string) {
 	if (Ref{SHA256: hash}).Validate() != nil {
 		http.Error(w, "invalid file", http.StatusBadRequest)
 		return
@@ -46,14 +45,8 @@ func (b Blobs) Serve(w http.ResponseWriter, r *http.Request, hash string, metada
 		failure(w, http.StatusServiceUnavailable, "file_blob_unavailable", "queue blob read failed")
 		return
 	}
-	ref := Ref{SHA256: hash, SizeBytes: st.Size()}
-	if metadata {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ref)
-		return
-	}
 	if r.Method == http.MethodHead {
-		if err := b.Head(r, ref); err != nil {
+		if err := b.Head(r, Ref{SHA256: hash, SizeBytes: st.Size()}); err != nil {
 			b.Error(w, err)
 			return
 		}

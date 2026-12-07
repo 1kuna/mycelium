@@ -104,12 +104,9 @@ func (q *Queue) registerDeliveryDestinations() error {
 }
 
 type OutputDelivery struct {
-	Generation         int64  `json:"generation,omitempty"`
-	VerificationRound  uint64 `json:"verification_round,omitempty"`
-	ProgressOperations uint64 `json:"progress_operations,omitempty"`
-	Protocol           string `json:"protocol,omitempty"`
-	Kind               string `json:"kind,omitempty"`
-	DestinationID      string `json:"destination_id"`
+	Generation    int64  `json:"generation,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	DestinationID string `json:"destination_id"`
 	Execution
 	Machine        string     `json:"machine"`
 	Session        string     `json:"session"`
@@ -159,7 +156,6 @@ func sameDelivery(current *Job, snapshot Job) bool {
 		current.mirror != nil && snapshot.mirror != nil &&
 		current.mirror.Execution.ID == current.ID && current.mirror.Execution.Attempt == current.Attempt &&
 		current.mirror.Execution == snapshot.mirror.Execution &&
-		current.mirror.VerificationRound == snapshot.mirror.VerificationRound &&
 		current.mirror.Kind == snapshot.mirror.Kind && current.mirror.Generation == snapshot.mirror.Generation &&
 		current.mirror.Machine == snapshot.Machine && current.mirror.Session == snapshot.Session &&
 		current.mirror.ManifestSHA256 == snapshot.mirror.ManifestSHA256 &&

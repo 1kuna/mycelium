@@ -660,7 +660,6 @@ type Job struct {
 	Checkpoint            string                       `json:"checkpoint"`                   // Always emitted, empty when unset: consumers pin it as required (#1439 regression).
 	CheckpointExpired     *time.Time                   `json:"checkpoint_expired,omitempty"` // Worker-confirmed removal of this settled job's NAS checkpoint folder (#894).
 
-	CheckpointInputExpiries []CheckpointInputExpiry `json:"checkpoint_input_expiries,omitempty"`
 }
 type Machine struct {
 	AwakeAssertion    *bool               `json:"awake_assertion,omitempty"` // Last reported macOS lending assertion.
