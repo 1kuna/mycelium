@@ -154,25 +154,6 @@ func decodeReadJob(data []byte) (*Job, error) {
 	return out, json.Unmarshal(data, &wire)
 }
 
-// decodeStatusRow decodes a settled row for status without the payloads its
-// redaction drops: the ledger, frozen extensions and environment recipes.
-func decodeStatusRow(data []byte) (*Job, error) {
-	type job Job
-	out := &Job{}
-	data, err := expandJobRecord(data)
-	if err != nil {
-		return out, err
-	}
-	wire := struct {
-		*job
-		LedgerEntries             discardReadJSON `json:"ledger_entries"`
-		Extensions                discardReadJSON `json:"extensions"`
-		EnvironmentRecipes        discardReadJSON `json:"environment_recipes"`
-		SidecarEnvironmentRecipes discardReadJSON `json:"sidecar_environment_recipes"`
-	}{job: (*job)(out)}
-	return out, json.Unmarshal(data, &wire)
-}
-
 type readSubmissionJob Job
 
 func (j *readSubmissionJob) UnmarshalJSON(data []byte) error {

@@ -166,7 +166,7 @@ func settledRows(ctx context.Context, db *sql.DB, ids []string) (map[string]*Job
 			return nil, err
 		}
 		if data := records["jobs/"+id]; data != nil {
-			if out[id], err = decodeStatusRow(data); err != nil {
+			if out[id], err = decodeReadJob(data); err != nil {
 				return nil, err
 			}
 		}

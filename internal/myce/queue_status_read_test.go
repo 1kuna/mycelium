@@ -16,11 +16,11 @@ import (
 func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 	q, clock := fixture(t)
 	// Public status has no reason to copy frozen extension files.
-	e := Extension{Name: "retained", Files: map[string][]byte{"fixture": make([]byte, 45<<10)}}
+	e := Extension{Name: "retained", Files: map[string][]byte{"fixture": make([]byte, 45<<10)}, Isolation: "unsandboxed", Reason: "needs the host toolchain"}
 	if err := q.update(func() error {
 		for i := 0; i < 300; i++ {
 			id := fmt.Sprintf("retained-%03d", i)
-			q.putJob(id, &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: Spec{Name: "retained", Project: "fixture", Needs: ResourceNeeds{Platform: Platform{Any: true}}}, Extensions: []Extension{e}})
+			q.putJob(id, &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: Spec{Name: "retained", Project: "fixture", Extension: "retained", Needs: ResourceNeeds{Platform: Platform{Any: true}}}, Extensions: []Extension{e}})
 		}
 		return nil
 	}); err != nil {
@@ -41,8 +41,9 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 		t.Fatal("status mutated durable state")
 	}
 	for _, j := range s.Jobs {
-		if len(j.Extensions) > 0 {
-			t.Fatal("private retained payload in status")
+		// The isolation disclosure is derived from the frozen payload before redaction.
+		if len(j.Extensions) > 0 || j.Isolation != "unsandboxed: needs the host toolchain" {
+			t.Fatalf("private retained payload or lost isolation in status: %q", j.Isolation)
 		}
 	}
 	// Check transparent gzip on the page whose row cost the full read taught.

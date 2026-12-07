@@ -545,7 +545,7 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 	}
 	lock := stored.EnvironmentLock
 	j = statusJobValue(&j)
-	if j.Finding != nil && (stored.State == "failed" && v.checkJobResume(stored, stored.PauseRevision) == nil) {
+	if j.Finding != nil && stored.State == "failed" && v.checkJobResume(stored, stored.PauseRevision) == nil {
 		j.Finding.Action = "myce resume " + j.ID
 	}
 	switch mode {
