@@ -60,7 +60,7 @@ SUPPLEMENTAL_CONSUMERS = {
 
 # Each production incident's fix selects the test that reproduces it.
 INCIDENT_TESTS = {
-    'host_maintenance_test.go': ('host_maintenance.go', 'client_host_maintenance.go', 'internal/cli/host.go'),  # #2503
+    'host_maintenance_test.go': ('host_maintenance.go', 'internal/command/admin.go'),  # #2503
     'disk_demand_floor_test.go': ('cache_references.go', 'disk_headroom.go', 'disk_sweep.go', 'fan_out.go',
                                   'machine_placement.go', 'placement_adapter.go', 'variant_checks.go',
                                   'worker_disk_budget.go'),  # #2655
@@ -276,7 +276,7 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/statusdoc'), set()).add('TestStatusFields')
             continue
         cli_directory = pathlib.Path('cmd/myce')
-        if path.parent == cli_directory or path.parent == pathlib.Path('internal/cli'):
+        if path.parent == cli_directory or path.parent == pathlib.Path('internal/command'):
             packages.setdefault(cli_directory, set()).update(
                 test for source in cli_directory.glob('*_test.go')
                 for test in re.findall(r'^func (Test\w+)\(', source.read_text(), re.M))
@@ -317,30 +317,12 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
-        if name == 'internal/myce/client_run_outputs.go':
-            # The dev scenario preflights, uploads, runs, and verifies an inline
-            # output. PreparedRun.Close and Submit are too broad for text matching.
-            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
-            continue
-        if name == 'internal/myce/client_controls.go':
-            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
-            continue
-        if name == 'internal/myce/client_status_view.go':
-            packages.setdefault(cli_directory, set()).update((
-                'TestScenarioWorker', 'TestStatusJSONQueueCapabilities',
-                'TestStatusFullIDsAndOneBasedAttempts'))
-            continue
-        client_tests = {
-            'client_submit_files.go': ('TestStageLocalInputsRejectsEscapingSymlink',),
-            'client_wait_jobs.go': ('TestWaitJobsRejectsInvalidTLSAuthority',),
-            'client_result_files.go': ('TestClientResultFilesStayUnderSelectedRoot',),
-        }
-        if path.parent == pathlib.Path('internal/myce') and path.name in client_tests:
-            packages.setdefault(path.parent, set()).update(client_tests[path.name])
+        if name == 'internal/myce/client_wait_batch.go':
+            packages.setdefault(path.parent, set()).add('TestWaitRejectsInvalidTLSAuthority')
             packages.setdefault(cli_directory, set()).update(('TestScenarioWorker', 'TestWaitExitsAfterRealParentExit'))
             continue
         cli_client_source = path.parent == pathlib.Path('internal/myce') and path.name in (
-            'client_authority.go', 'client_local_files.go', 'client_logs.go',
+            'client_authority.go', 'client_helpers.go', 'local_health.go',
             'dev_command.go', 'extension_skeleton.go', 'extension_local_workflow.go', 'file_import_client.go',
             'invite_creation.go',
         )
@@ -475,7 +457,7 @@ CANARIES = {
                       'TestInventoryObservationRestartAdmission',
                       'TestHostMemoryAllowanceCountsResidentAttempt',
                       'TestScarceHostYieldLeavesNonResumableMemoryHolder'),
-    'cmd/myce': ('TestStatusFullIDsAndOneBasedAttempts',
+    'cmd/myce': ('TestStatusDefaultIsStateSentenceAndAction',
                  'TestStatusJobShowsOneReasonLine',
                  'TestScenarioWorker'),
 }

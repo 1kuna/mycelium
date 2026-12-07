@@ -192,21 +192,6 @@ func ForegroundWorkerClient(address, token, joining string, addressExplicit bool
 	return Client{URL: address, Token: token}, nil
 }
 
-// StatusLocal adds queue and worker identifiers from local configuration to
-// a client's status view.
-func (authority ClientAuthority) StatusLocal(address string) *CompactLocal {
-	local := &CompactLocal{}
-	if !strings.Contains(address, ",") {
-		local.Queue = strings.TrimRight(queueDisplayURL(address), "/")
-	}
-	if authority.Config != "" {
-		if config, err := ReadServiceConfig(authority.Config); err == nil && config.Role == "worker" {
-			local.Host = config.HostID
-		}
-	}
-	return local
-}
-
 // queueDisplayURL strips private URL components from a display copy.
 func queueDisplayURL(address string) string {
 	u, err := url.Parse(address)

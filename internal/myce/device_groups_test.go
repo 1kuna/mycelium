@@ -56,7 +56,8 @@ func TestWorkerCheckinReportsDeviceGroupChanges(t *testing.T) {
 		if _, err := worker.checkin(ctx, Checkin{Machine: m, Fresh: fresh, PreviousSession: previous}); err != nil {
 			t.Fatal(err)
 		}
-		status, err := client.ObserveHostMaintenance(ctx, hostID(&m), nil, 0)
+		var status HostMaintenanceStatus
+		err := client.Call(ctx, "GET", "/api/hosts/"+hostID(&m)+"/maintenance?view=compact", nil, &status)
 		if err != nil {
 			t.Fatal(err)
 		}

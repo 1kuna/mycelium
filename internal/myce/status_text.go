@@ -99,32 +99,6 @@ func JobStatusLine(j *Job) string {
 	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)), conversion, verified)
 }
 
-// JobReason is the reason and action with recovery, isolation refusals and
-// worker cleanup appended, as wait and run print it.
-func JobReason(j *Job) string {
-	if j.Finding != nil && j.DiagnosticCode == deadEndWait {
-		return j.Finding.Text()
-	}
-	reason, next := jobReason(j)
-	held := JobHold(j) != nil
-	if j.Finding != nil && !held {
-		reason, next = j.Finding.Text(), ""
-	}
-	var recovery []string // Unless recovery already is the reason.
-	if r := j.HealthRecovery; r != nil && (held || j.Finding != nil) {
-		recovery = []string{r.Summary, r.NextStep}
-	}
-	refused := when(j.State == "queued" && len(j.NativeIsolationRefusals) != 0, "native isolation refused on %s", nativeIsolationRefusalDetails(j))
-	return clauses("; ", append(append([]string{clauses("; next: ", reason, next)}, recovery...), refused, cleanupClause(j))...)
-}
-
-func cleanupClause(j *Job) string {
-	if c := j.WorkerDataCleanup; c != nil {
-		return "worker data cleanup: " + c.State
-	}
-	return ""
-}
-
 func JobState(j *Job) string {
 	check := when(j.Spec.ExtensionCheck != nil, "internal extension check")
 	return clauses(" · ", check, displayState(j.State), when(j.Attempt > 0, "attempt %d", j.Attempt))
@@ -250,29 +224,6 @@ func compactMountStatus(m *Machine) string {
 		}
 	}
 	return status
-}
-
-// Lines is the text view: the same fields, reasons bounded to one line. The
-// status page shows these same lines.
-func (c CompactStatus) Lines(full bool) []string {
-	var jobs, hyphas []string
-	now := c.renderTime()
-	for _, j := range c.Jobs {
-		jobs = append(jobs, j.lines(full, now)...)
-	}
-	for _, p := range c.Paused {
-		jobs = append(jobs, p.lines()...)
-	}
-	if jobs == nil {
-		jobs = []string{"No jobs yet."}
-	}
-	for _, h := range c.Hyphas {
-		hyphas = append(hyphas, "hypha "+h.ID+": "+h.summary())
-		for _, d := range h.details() {
-			hyphas = append(hyphas, "  "+d)
-		}
-	}
-	return slices.Concat([]string{c.header()}, c.noticeLines(), jobs, hyphas, c.footerLines())
 }
 
 func (c CompactStatus) renderTime() time.Time {
@@ -555,14 +506,6 @@ func StatusAdvice(text string) string {
 		text = r.old.ReplaceAllLiteralString(text, r.with)
 	}
 	return text
-}
-
-// StatusTextWriter rewrites advice in text output.
-type StatusTextWriter struct{ io.Writer }
-
-func (w StatusTextWriter) Write(p []byte) (int, error) {
-	_, err := fmt.Fprint(w.Writer, StatusAdvice(string(p)))
-	return writeAll(p, err)
 }
 
 // writeAll reports p consumed whole once its rendering succeeded.

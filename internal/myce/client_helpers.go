@@ -5,10 +5,8 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -27,7 +25,24 @@ func (c Client) SubmitAndWait(ctx context.Context, spec Spec) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.WaitSubmitted(ctx, j)
+	return c.Wait(ctx, j.ID)
+}
+
+// Wait follows a job through the queue's wait route until it ends, then
+// reads its whole record. Waiting never cancels the job.
+func (c Client) Wait(ctx context.Context, id string) (*Job, error) {
+	var after map[string]uint64
+	for {
+		reply, err := c.WaitBatch(ctx, []string{id}, after, WaitBatchMaxSeconds)
+		if err != nil {
+			return nil, err
+		}
+		if state := reply.Jobs[0]; state.Terminal() {
+			return c.GetJob(ctx, state.ID)
+		} else {
+			after = map[string]uint64{state.ID: state.Revision}
+		}
+	}
 }
 
 // Submit retries only identical keyed intent after an ambiguous transport
@@ -82,13 +97,6 @@ func (c Client) GetJobForStatus(ctx context.Context, id string) (*Job, error) {
 	return j, nil
 }
 
-// GetJobForWait returns only identity, state and stored reason while pending,
-// and the ordinary full Job at completion. Older queues ignore the query and
-// return full replies. Use GetJob for live placement and deadline diagnostics.
-func (c Client) GetJobForWait(ctx context.Context, id string) (*Job, error) {
-	return c.getJob(ctx, id, "?view=wait")
-}
-
 func (c Client) getJob(ctx context.Context, id, query string) (*Job, error) {
 	var j Job
 	invalid := &HTTPError{Status: 502, Code: "job_reply_invalid", Message: "queue returned an invalid Job reply: nonempty id and state are required"}
@@ -104,23 +112,6 @@ func (c Client) getJob(ctx context.Context, id, query string) (*Job, error) {
 		return nil, invalid
 	}
 	return &j, nil
-}
-
-// Wait observes a job through terminal state. Optional updates run on each
-// successful job read, including completion, and may drain logs. The first
-// read includes diagnostics; later pending updates carry only state and reason. Transient
-// read errors from an update use the same retry policy as status reads.
-func (c Client) Wait(ctx context.Context, id string, updates ...func(*Job) error) (*Job, error) {
-	return c.wait(ctx, id, nil, updates)
-}
-
-// WaitSubmitted uses the accepted receipt to tolerate transient visibility
-// failures until the owner deadline. It never resubmits or cancels the job.
-func (c Client) WaitSubmitted(ctx context.Context, receipt *Job, updates ...func(*Job) error) (*Job, error) {
-	if receipt == nil || receipt.ID == "" {
-		return nil, errors.New("wait-submitted requires an accepted job receipt")
-	}
-	return c.wait(ctx, receipt.ID, receipt, updates)
 }
 
 func waitStatusPause(ctx context.Context, delay time.Duration) error {
@@ -167,152 +158,6 @@ func IsTLSIdentityError(err error) bool {
 	return false
 }
 
-func jobNotVisible(err error) bool {
-	var api *HTTPError
-	return errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == "job_unknown"
-}
-
-func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []func(*Job) error) (*Job, error) {
-	retryPace := ClientPace{}
-	c = c.WithoutRetries()
-	last := receipt
-	bootstrapComplete := false
-	revisions := map[string]uint64{}
-	var initial *Job
-	waitError := func(cause error) error {
-		err := jobWaitError(id, last, cause)
-		if initial != nil && last != nil && initial.State == last.State && initial.Reason != last.Reason {
-			return fmt.Errorf("%w; initial status advice: %s; refresh with myce status %s", err, JobReason(initial), id)
-		}
-		return err
-	}
-	clock := c.clock()
-	var jobDeadline *time.Time
-	if receipt != nil {
-		jobDeadline = receipt.Spec.Deadline
-	}
-	for {
-		if ctx.Err() != nil {
-			return last, waitError(ctx.Err())
-		}
-		started := clock.Now()
-		if jobDeadline != nil && !started.Before(*jobDeadline) {
-			return last, waitError(context.DeadlineExceeded)
-		}
-		var deadline time.Time
-		requestCtx := ctx
-		cancel := func() {}
-		if jobDeadline != nil {
-			deadline = *jobDeadline
-			requestCtx, cancel = context.WithTimeout(ctx, deadline.Sub(started))
-		}
-		var j *Job
-		var err error
-		poll := bootstrapComplete
-		if !poll {
-			// Preserve the initial diagnostic read, switching to the
-			// shed-exempt wait index if the queue declines the full read.
-			j, err = c.GetJob(requestCtx, id)
-			var api *HTTPError
-			poll = errors.As(err, &api) && api.Status == http.StatusTooManyRequests
-			bootstrapComplete = err == nil || poll
-		}
-		if poll {
-			seconds := waitSeconds(ctx, clock.Now(), deadline)
-			var reply WaitReply
-			reply, err = c.WaitBatch(requestCtx, []string{id}, revisions, seconds)
-			if err == nil {
-				state := reply.Jobs[0]
-				revisions[state.ID] = state.Revision
-				j = state.Job()
-				if terminal(j.State) {
-					j, err = c.GetJobForWait(requestCtx, state.ID)
-				}
-			}
-		}
-		expired := requestCtx.Err()
-		cancel()
-		if expired != nil {
-			return last, waitError(expired)
-		}
-		if jobDeadline != nil && !clock.Now().Before(*jobDeadline) {
-			return last, waitError(context.DeadlineExceeded)
-		}
-		if err != nil {
-			if receipt != nil && initial == nil && jobNotVisible(err) {
-				// The accepted keyed receipt is evidence that this job exists.
-				// Retry visibility until the owner deadline, without resubmission.
-			} else if !RetryStatusRead(err) {
-				return last, err
-			}
-		} else {
-			last = j
-			if j.Spec.Deadline != nil {
-				jobDeadline = j.Spec.Deadline
-			}
-			if initial == nil {
-				initial = j
-			}
-			for _, update := range updates {
-				if err = update(j); err != nil {
-					break
-				}
-			}
-			if err != nil {
-				var httpErr *HTTPError
-				var transport *url.Error
-				if !RetryStatusRead(err) || (!errors.As(err, &httpErr) && !errors.As(err, &transport)) {
-					return last, err
-				}
-			}
-			if err == nil && terminal(j.State) {
-				return j, nil
-			}
-		}
-		if err == nil {
-			continue
-		}
-		now := clock.Now()
-		retryPace.Observe(now.Sub(started), false)
-		delay := retryPace.Delay(now, time.Time{}, err, c.Jitter)
-		if jobDeadline != nil {
-			delay = min(delay, max(0, jobDeadline.Sub(now)))
-		}
-		if err := c.pause(ctx, delay); err != nil {
-			return last, waitError(err)
-		}
-	}
-}
-
-// Waiting never cancels the queued/running job. Preserve context error matching
-// and the latest authoritative status reason so callers can recover by job ID.
-func jobWaitError(id string, j *Job, cause error) error {
-	if j == nil {
-		return fmt.Errorf("waiting for job %s: %w; status unavailable; job was not cancelled", id, cause)
-	}
-	return fmt.Errorf("waiting for job %s: %w; job is still %s: %s", j.ID, cause, j.State, JobReason(j))
-}
-
-// DownloadResult resolves the accepted current attempt from the queue, rather
-// than trusting an output reference supplied by a caller or stale worker.
-func (c Client) DownloadResult(ctx context.Context, id, name, dest string) error {
-	j, err := c.GetJob(ctx, id)
-	if err != nil {
-		return err
-	}
-	if j.FilesExpired {
-		return resultExpired()
-	}
-	ref, ok := j.OutputRefs[name]
-	if j.State != "succeeded" {
-		return &HTTPError{Status: 409, Code: "request_stale", Message: fmt.Sprintf("job is %s, no accepted result", j.State)}
-	}
-	if !ok {
-		return &HTTPError{Status: 404, Code: "artifact_unknown", Message: "accepted artifact not found"}
-	}
-	return c.DownloadFileAtomically(ctx, ref, dest)
-}
-
 // DownloadFileAtomically verifies one referenced blob before replacing dest.
 func (c Client) DownloadFileAtomically(ctx context.Context, ref FileRef, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
@@ -331,78 +176,6 @@ func (c Client) DownloadFileAtomically(ctx context.Context, ref FileRef, dest st
 		return err
 	}
 	return os.Rename(temporary, dest)
-}
-
-// Run uploads local inputs, submits one keyed extension job, waits and downloads
-// its declared outputs into outputs. Repeat the same key and inputs to recover
-// a lost response. The extension declares output filenames; no app adapter is needed.
-func (c Client) Run(ctx context.Context, extension string, inputs map[string]string, outputs string, options RunOptions) (*Job, error) {
-	ctx = WithFileStoreSubmission(ctx, Spec{Project: options.Project, Class: options.Class})
-	if extension == "" || outputs == "" || options.Key == "" || options.Project == "" {
-		return nil, errors.New("run requires extension, outputs directory, key and project")
-	}
-	files := FileManifest{}
-	for name, source := range inputs {
-		if !safeRelative(name) {
-			return nil, errors.New("input names must be clean relative paths")
-		}
-		ref, err := IdentifyFile(source)
-		if err != nil {
-			return nil, err
-		}
-		if err = c.UploadJobInput(ctx, source, ref); err != nil {
-			return nil, err
-		}
-		files[name] = ref
-	}
-	j, err := c.SubmitAndWait(ctx, Spec{AuthoringOrigin: OriginExtension, Name: extension, Project: options.Project, Class: options.Class, Extension: extension, SubmissionKey: options.Key, Files: files, After: options.After})
-	if err != nil {
-		return j, err
-	}
-	if j.State != "succeeded" {
-		return j, &HTTPError{Status: 409, Code: "job_" + j.State, JobID: j.ID, Message: fmt.Sprintf("job %s %s: %s; run myce logs %s for the traceback", ShortID(j.ID), j.State, j.Reason, ShortID(j.ID))}
-	}
-	for name := range j.OutputRefs {
-		if !safeRelative(name) {
-			return j, errors.New("result names must be clean relative paths")
-		}
-	}
-	for name := range j.OutputRefs {
-		dest, err := localResultPath(outputs, name)
-		if err != nil {
-			return j, err
-		}
-		if err = c.DownloadResult(ctx, j.ID, name, dest); err != nil {
-			return j, err
-		}
-	}
-	return j, nil
-}
-
-type RunOptions struct {
-	Key, Project, Class string
-	// After selects one accepted piece, or the whole fan-out parent when Piece is empty.
-	After *PieceDependency
-}
-
-// Refuse symlink ancestors so automatic result placement stays in the caller's
-// directory. DownloadResult remains available for explicit arbitrary destinations.
-func localResultPath(root, name string) (string, error) {
-	root, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
-	}
-	dest := filepath.Join(root, filepath.FromSlash(name))
-	for parent := filepath.Dir(dest); parent != root; parent = filepath.Dir(parent) {
-		info, err := os.Lstat(parent)
-		if err == nil && !info.IsDir() {
-			return "", errors.New("result parent must be a directory, not a symlink")
-		}
-		if err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
-	}
-	return dest, nil
 }
 
 // jobPrefixLength is the shortest job ID prefix the queue resolves.

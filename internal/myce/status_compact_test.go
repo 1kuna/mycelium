@@ -149,3 +149,26 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 		t.Fatal("full status hid replaced worker history")
 	}
 }
+
+// Lines is the text view: the same fields, reasons bounded to one line. The
+// status page shows these same lines.
+func (c CompactStatus) Lines(full bool) []string {
+	var jobs, hyphas []string
+	now := c.renderTime()
+	for _, j := range c.Jobs {
+		jobs = append(jobs, j.lines(full, now)...)
+	}
+	for _, p := range c.Paused {
+		jobs = append(jobs, p.lines()...)
+	}
+	if jobs == nil {
+		jobs = []string{"No jobs yet."}
+	}
+	for _, h := range c.Hyphas {
+		hyphas = append(hyphas, "hypha "+h.ID+": "+h.summary())
+		for _, d := range h.details() {
+			hyphas = append(hyphas, "  "+d)
+		}
+	}
+	return slices.Concat([]string{c.header()}, c.noticeLines(), jobs, hyphas, c.footerLines())
+}

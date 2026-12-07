@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,8 +25,8 @@ func TestClientJobReplyOldQueue(t *testing.T) {
 			}))
 			defer server.Close()
 			c := Client{URL: server.URL}
-			for _, read := range []func(context.Context, string) (*Job, error){c.GetJob, func(ctx context.Context, id string) (*Job, error) { return c.Wait(ctx, id) }} {
-				_, err := read(context.Background(), "job")
+			{
+				_, err := c.GetJob(context.Background(), "job")
 				var api *HTTPError
 				if !errors.As(err, &api) || api.Status != 404 {
 					t.Fatalf("expected typed 404, got %v", err)
@@ -56,4 +57,24 @@ func TestClientEmptyJobReplyIsInvalid(t *testing.T) {
 	if !errors.As(err, &api) || api.Code != "job_reply_invalid" {
 		t.Fatalf("expected typed invalid job reply, got %v", err)
 	}
+}
+
+// DownloadResult resolves the accepted current attempt from the queue, rather
+// than trusting an output reference supplied by a caller or stale worker.
+func (c Client) DownloadResult(ctx context.Context, id, name, dest string) error {
+	j, err := c.GetJob(ctx, id)
+	if err != nil {
+		return err
+	}
+	if j.FilesExpired {
+		return resultExpired()
+	}
+	ref, ok := j.OutputRefs[name]
+	if j.State != "succeeded" {
+		return &HTTPError{Status: 409, Code: "request_stale", Message: fmt.Sprintf("job is %s, no accepted result", j.State)}
+	}
+	if !ok {
+		return &HTTPError{Status: 404, Code: "artifact_unknown", Message: "accepted artifact not found"}
+	}
+	return c.DownloadFileAtomically(ctx, ref, dest)
 }

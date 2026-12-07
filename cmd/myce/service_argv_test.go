@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"mycelium/internal/cli"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/command"
 	"mycelium/internal/myce"
 )
 
@@ -120,7 +120,7 @@ func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 	nas := filepath.Join(home, "nas")
 	plan := func(extra ...string) string {
 		return captureJoiningOutput(t, func() error {
-			return cli.RunSetupWithInstaller(append([]string{"install", "queue", "--nas", nas, "--dry-run"}, extra...),
+			return command.RunSetupWithInstaller(append([]string{"install", "queue", "--nas", nas, "--dry-run"}, extra...),
 				probe, home, myce.LookupWorkerAccount,
 				func(context.Context, myce.ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error {
 					t.Fatal("dry run reached activation")
@@ -173,9 +173,4 @@ func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "without credentials") || hasPrivateURL(out+stderr) {
 		t.Fatal("status must reject the saved credential-bearing URL without displaying it")
 	}
-	local, err := json.Marshal((myce.ClientAuthority{}).StatusLocal(queueURL))
-	if err != nil || !strings.Contains(string(local), displayURL) || hasPrivateURL(string(local)) {
-		t.Fatal("local status JSON must redact queue URL credentials")
-	}
-
 }
