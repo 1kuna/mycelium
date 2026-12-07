@@ -47,7 +47,7 @@ func parseStatusOptions(v url.Values) (statusOptions, error) {
 		case "":
 		case "alerts":
 			o.sections = append(o.sections, "health")
-		case "jobs", "machines", "storage", "health", "usage", "diagnostics", "idle":
+		case "jobs", "machines", "storage", "work", "health", "usage", "diagnostics", "idle":
 			o.sections = append(o.sections, section)
 		default:
 			return invalid(nil)
@@ -105,6 +105,7 @@ func (o *statusOptions) shape() statusShape {
 // sectionTrims drop what a section read did not ask for.
 var sectionTrims = map[string]func(*Snapshot){
 	"storage":     func(s *Snapshot) { s.StorageObservations, s.FileStore = nil, nil },
+	"work":        func(s *Snapshot) { s.WorkCurves = nil },
 	"health":      func(s *Snapshot) { s.HealthAlerts = nil },
 	"usage":       func(s *Snapshot) { s.Usage = UsageReport{} },
 	"diagnostics": func(s *Snapshot) { s.RequestLatencies, s.EvidenceRetention = nil, nil },
@@ -438,7 +439,6 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 			out.FileStore = v.captureFileStoreStatus().status(ctx)
 		}
 		if o != nil && !o.full {
-			out.WorkCurves = nil // Learned curves are retained history.
 			for section, trim := range sectionTrims {
 				if !asked(section) {
 					trim(&out)

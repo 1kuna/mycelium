@@ -24,8 +24,8 @@
 - Everything else is the queue's JSON, printed as it arrives. `--json` is the
   compact view (`CompactStatus`); `--sections jobs,machines` prints only those
   sections, with current machine state only; `--history` returns retained
-  state (`Snapshot`) including learned work curves, health baselines and
-  fault evidence, or the job's whole record with a job ID.
+  state (`Snapshot`) including health baselines and fault evidence, or the
+  job's whole record with a job ID.
 - Active startup windows show the time left to start alongside the placement
   reason. Compact JSON carries `start_by`, `start_window`,
   `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.
