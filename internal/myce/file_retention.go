@@ -14,13 +14,6 @@ import (
 // zero keeps every file.
 const DefaultFileRetention = jobfiles.FinishedFilesRetention
 
-// Stored on job records by the previous release's collector. Kept so either
-// release reads the other's records; this release no longer writes it.
-type FileReclamation struct {
-	Pending                  []string `json:"pending,omitempty"`
-	LegacyCheckpointsExpired bool     `json:"legacy_checkpoints_expired,omitempty"`
-}
-
 // FileInputClaim is the previous release's per-upload record, still read
 // from the queue database. This release issues no stored claims.
 type FileInputClaim struct {

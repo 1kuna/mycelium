@@ -118,25 +118,8 @@ func (h *idleHistory) build() {
 }
 
 func projectIdleCapture(c idleCapture, at time.Time) (map[idleSeries]idleObservation, error) {
-	source, err := c.index.capture.detachedQueue(context.Background(), at, func(g *readGeneration) (state, *queueRecords, error) {
-		s, err := g.controlState()
-		if err != nil {
-			return state{}, nil, err
-		}
-		s.Jobs = map[string]*Job{}
-		readWalk(g.root, true, func(key string, record *readRecord) {
-			if err != nil || !strings.HasPrefix(key, "jobs/") {
-				return
-			}
-			var value any
-			value, err = record.decode(key)
-			if err == nil {
-				job := value.(*Job)
-				s.Jobs[job.ID] = job
-			}
-		})
-		return s, nil, err
-	})
+	ctx := context.Background()
+	source, err := c.index.capture.detachedQueue(ctx, at, func(g *readGeneration) (state, error) { return g.live(ctx) })
 	if err != nil {
 		return nil, err
 	}

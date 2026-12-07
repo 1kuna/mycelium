@@ -55,7 +55,7 @@ func (q *Queue) committedJob(ctx context.Context, id string) (string, []byte, er
 // as live work, and the ID it resolved to.
 func (q *Queue) settledJob(ctx context.Context, id string) (string, *Job, error) {
 	index := q.readIndex(ctx)
-	if index == nil || index.capture == nil || liveRecord(index, id) {
+	if index == nil || liveRecord(index, id) {
 		return id, nil, nil
 	}
 	full, data, err := q.committedJob(ctx, id)

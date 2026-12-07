@@ -611,14 +611,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		defer finishBudget()
-		if deferredObservationProjection(r) {
-			projection := &observationProjection{limit: observationLimit, request: r, rejected: func() { jobGets.recordRejection(r) }}
-			defer func() {
-				if projection.finish != nil {
-					projection.finish()
-				}
-			}()
-			r = r.WithContext(context.WithValue(r.Context(), observationProjectionKey{}, projection))
+		if publishedObservation(r) {
 			mux.ServeHTTP(w, r)
 			return
 		}

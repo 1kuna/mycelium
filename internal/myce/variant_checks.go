@@ -99,10 +99,6 @@ func (q *Queue) variantParityHold(j *Job, m *Machine) *Hold {
 	return nil
 }
 
-func jobHasVariants(j *Job) bool {
-	return slices.ContainsFunc(j.Extensions, func(e Extension) bool { return len(e.Variants) > 0 })
-}
-
 const (
 	nativeFailureReason = "the recorded native check failed"
 	nativeFailureSource = "matching native qualification report"

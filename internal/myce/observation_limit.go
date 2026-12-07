@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"math"
 	"net/http"
 	"strings"
@@ -178,32 +177,9 @@ func (l *observationLimit) acquire(r *http.Request) (func(), error) {
 	}, nil
 }
 
-type observationProjectionKey struct{}
-type observationProjection struct {
-	limit    *observationLimit
-	request  *http.Request
-	finish   func()
-	rejected func()
-}
-
-// Completed responses own only decode/encoding allocations and never take
-// q.mu. Apply control-pressure admission when a request actually needs a new
-// projection, so a slow inspector cannot shed an already-published receipt.
-func admitObservationProjection(ctx context.Context) error {
-	p, _ := ctx.Value(observationProjectionKey{}).(*observationProjection)
-	if p == nil || p.finish != nil {
-		return nil
-	}
-	finish, err := p.limit.acquire(p.request)
-	if err != nil {
-		p.rejected()
-		return err
-	}
-	p.finish = finish
-	return nil
-}
-
-func deferredObservationProjection(r *http.Request) bool {
+// Status documents and job receipts project the committed publication off
+// q.mu, so control pressure does not shed them.
+func publishedObservation(r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}

@@ -91,7 +91,6 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	// waiting row reads decodes only current work and the planner's catalogs.
 	q, c := fixture(t)
 	j := submit(t, q, spec("production"))
-	before := q.readGeneration
 	var compact CompactStatus
 	for i, want := range []string{"150s left to start", "147s left to start"} {
 		data := statusViewResponse(t, q, "/api/status")
@@ -106,9 +105,6 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	if row.StatusStartup == nil || !row.StartBy.Equal(*j.Spec.StartBy) || row.StartWindow != ProductionStartTimeout || row.StartCapacityBudget != ProductionStartTimeout ||
 		row.StartCapacityWaiting || strings.Contains(row.Reason, "left to start") {
 		t.Fatalf("compact startup evidence: %+v", row)
-	}
-	if before.state.Jobs != nil {
-		t.Fatal("default materialized retained jobs")
 	}
 	if err := q.update(func() error {
 		q.touchMachine("ghost")

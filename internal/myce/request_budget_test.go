@@ -409,8 +409,13 @@ func TestRequestBudgetProjection(t *testing.T) {
 		q, c := fixture(t)
 		budgetHost(q, 256<<20, 1)
 		// A requested page can exceed the default one-row probe if it fits.
-		for _, id := range []string{"first", "second", "third"} {
-			q.s.Jobs[id] = &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: c.Now()}
+		if err := q.update(func() error {
+			for _, id := range []string{"first", "second", "third"} {
+				q.putJob(id, &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: c.Now()})
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 		s := readStatusOptions(t, q, "?jobs=all&limit=3")
 		if len(s.Jobs) != 3 || s.JobsPage.NextBefore != "" {
@@ -420,7 +425,12 @@ func TestRequestBudgetProjection(t *testing.T) {
 	t.Run("row-sample-excludes-fleet-envelope", func(t *testing.T) {
 		q, c := fixture(t)
 		budgetHost(q, 256<<20, 1)
-		q.s.Jobs["sample"] = &Job{ID: "sample", State: "queued", Queued: c.Now(), Spec: Spec{Project: "sample", Run: RunSpec{Command: []string{strings.Repeat("omitted-payload", 4096)}}}}
+		if err := q.update(func() error {
+			q.putJob("sample", &Job{ID: "sample", State: "queued", Queued: c.Now(), Spec: Spec{Project: "sample", Run: RunSpec{Command: []string{strings.Repeat("omitted-payload", 4096)}}}})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		snapshot := readStatusOptions(t, q, "?jobs=all&limit=1")
 		data, err := json.Marshal(snapshot.Jobs)
 		if err != nil {

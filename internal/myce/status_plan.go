@@ -48,10 +48,7 @@ type planKey struct {
 }
 
 func (q *Queue) planKey(index *publishedReadIndex, revision uint64) planKey {
-	if generation := q.planGeneration(index); generation != 0 {
-		return planKey{generation, revision, index.capture.source}
-	}
-	return planKey{}
+	return planKey{index.capture.generation.seq, revision, index.capture.source}
 }
 
 type planContactKey struct{}
@@ -65,7 +62,7 @@ func (q *Queue) frozenStatusContact() *Queue {
 
 func (q *Queue) pinStatusContact(ctx context.Context) context.Context {
 	index := q.readIndex(ctx)
-	if q.planGeneration(index) == 0 || ctx.Value(planContactKey{}) != nil {
+	if ctx.Value(planContactKey{}) != nil {
 		return ctx
 	}
 	return context.WithValue(ctx, planContactKey{}, index.capture.statusContactInputs(q, q.clock.Now()).frozenStatusContact())
@@ -85,16 +82,6 @@ const planGenerations = 4
 type planRead struct {
 	plan       *publishedPlan
 	refreshing bool
-}
-
-// planGeneration is the committed generation behind a published read; 0
-// when there is none to solve from (before the first publication), and plans
-// copy the live queue instead.
-func (q *Queue) planGeneration(index *publishedReadIndex) uint64 {
-	if index == nil || index.capture == nil || index.capture.generation == nil {
-		return 0
-	}
-	return index.capture.generation.seq
 }
 
 // transportDeadlineKey carries a caller's negotiated transport deadline.
@@ -157,23 +144,16 @@ func transportDeadline(ctx context.Context) time.Time {
 // usually find it ready. Fixtures without a serving queue solve on demand.
 func (q *Queue) publishPlan() {
 	if q.serving.Load() {
-		index := q.publishedReads.Load()
-		if q.planGeneration(index) != 0 {
-			q.startPlanSolve(index, nil)
-		}
+		q.startPlanSolve(q.publishedReads.Load(), nil)
 	}
 }
 
 // Readers keep the solve they joined. Eviction only affects future lookups,
 // so even an evicted pin can use its own result after a single solve.
 func (q *Queue) startPlanSolve(index *publishedReadIndex, contact *Queue) *planSolve {
-	key, s := planKey{}, &q.plans
-	at := q.clock.Now()
-	if q.planGeneration(index) != 0 {
-		inputs := cmp.Or(contact, index.capture.contactInputs)
-		key = q.planKey(index, inputs.contactRevision.Load())
-		at = inputs.clock.Now()
-	}
+	s := &q.plans
+	inputs := cmp.Or(contact, index.capture.contactInputs)
+	key, at := q.planKey(index, inputs.contactRevision.Load()), inputs.clock.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	existing := s.plans[key]
@@ -194,10 +174,10 @@ func (q *Queue) startPlanSolve(index *publishedReadIndex, contact *Queue) *planS
 		p := q.solvePlan(index, contact)
 		s.mu.Lock()
 		solve.plan = p
-		if p != nil && key.generation != 0 && (s.latest == nil || p.plan.Revision >= s.latest.plan.Revision) {
+		if p != nil && (s.latest == nil || p.plan.Revision >= s.latest.plan.Revision) {
 			s.latest = p
 		}
-		if p == nil || key.generation == 0 {
+		if p == nil {
 			if s.plans[key] == solve {
 				delete(s.plans, key)
 			}
@@ -221,26 +201,18 @@ func (q *Queue) startPlanSolve(index *publishedReadIndex, contact *Queue) *planS
 	return solve
 }
 
-// solvePlan plans index's committed generation (or a copy of the live queue)
+// solvePlan plans index's committed generation
 // at the current clock, outside q.mu. Nil when its inputs cannot be read.
 func (q *Queue) solvePlan(index *publishedReadIndex, contact *Queue) *publishedPlan {
 	q.plans.solves.Add(1)
-	p := &publishedPlan{at: q.clock.Now(), order: map[string]int{}}
-	var source *Queue
-	var err error
-	if q.planGeneration(index) == 0 {
-		source, _, err = q.liveSource(context.Background(), "", liveCopy{collections: true})
-	} else {
-		if contact == nil {
-			contact = index.capture.contactInputs.frozenStatusContact()
-		}
-		p.at = contact.clock.Now()
-		ctx := context.WithValue(context.Background(), planContactKey{}, contact)
-		source, err = index.capture.detachedQueue(ctx, p.at, func(g *readGeneration) (state, *queueRecords, error) {
-			s, err := g.liveInputs(context.Background())
-			return s, nil, err
-		})
+	if contact == nil {
+		contact = index.capture.contactInputs.frozenStatusContact()
 	}
+	p := &publishedPlan{at: contact.clock.Now(), order: map[string]int{}}
+	ctx := context.WithValue(context.Background(), planContactKey{}, contact)
+	source, err := index.capture.detachedQueue(ctx, p.at, func(g *readGeneration) (state, error) {
+		return g.live(ctx)
+	})
 	if err != nil {
 		return nil
 	}

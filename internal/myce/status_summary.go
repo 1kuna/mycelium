@@ -2,7 +2,6 @@ package myce
 
 import (
 	"cmp"
-	"context"
 	"maps"
 	"slices"
 	"strings"
@@ -161,53 +160,6 @@ func statusAlertGroups(conditions map[string]healthCondition) []StatusAlertGroup
 		return strings.Compare(a.Kind, b.Kind)
 	})
 	return out
-}
-
-// compactInputs decodes the state record and current work only; the machines
-// section adds each host's external memory ring.
-func (g *readGeneration) compactInputs(ctx context.Context, detailMachines bool) (state, error) {
-	load := func(key string, record *readRecord) (any, error) {
-		return record.decode(key)
-	}
-	value, err := load("state", readGet(g.root, "state"))
-	if err != nil {
-		return state{}, err
-	}
-	s := *value.(*state)
-	s.Jobs, s.Submissions = map[string]*Job{}, map[string]*submissionRecord{}
-	readWalk(g.root, true, func(key string, record *readRecord) {
-		if err == nil {
-			err = ctx.Err()
-		}
-		if err != nil {
-			return
-		}
-		group, id, _ := strings.Cut(key, "/")
-		var value any
-		if value, err = load(key, record); err != nil {
-			return
-		}
-		switch group {
-		case "jobs":
-			s.Jobs[id] = value.(*Job)
-		case "submissions":
-			s.Submissions[id] = value.(*submissionRecord)
-		}
-	})
-	if detailMachines && err == nil {
-		s.ExternalMemory = map[string]*externalMemoryRing{}
-		for _, m := range s.Machines {
-			key := "external_memory/" + hostID(m)
-			if record := readGet(g.root, key); record != nil && s.ExternalMemory[hostID(m)] == nil {
-				if value, err = load(key, record); err != nil {
-					return state{}, err
-				}
-				s.ExternalMemory[hostID(m)] = value.(*externalMemoryRing)
-			}
-		}
-	}
-	resolveReadSubmissionJobs(&s)
-	return s, err
 }
 
 // CompactStatus is the default GET /api/status document, rendered by `myce

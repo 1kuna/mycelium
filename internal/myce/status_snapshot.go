@@ -240,16 +240,6 @@ func (q *Queue) machineLedger(m *Machine) observationMachineLedger {
 		hostMemoryAllowanceActive: m.hostMemoryAllowanceActive, hostRAMGateSeen: m.hostRAMGateSeen}
 }
 
-func (l observationMachineLedger) restore(m *Machine) {
-	m.toolInventory, m.cpuLedger, m.cpuCapacityBeforeControl = l.toolInventory, l.cpuLedger, l.cpuCapacityBeforeControl
-	m.MemoryShadow, m.ramOwners = l.memoryShadow, l.ramOwners
-	m.deviceReservationDebtGB, m.hostReservationDebtGB = l.deviceReservationDebtGB, l.hostReservationDebtGB
-	m.hostMemoryIdleBurstGB, m.hostMemoryAllowanceActive, m.hostRAMGateSeen = l.hostMemoryIdleBurstGB, l.hostMemoryAllowanceActive, l.hostRAMGateSeen
-	if m.HostHealth != nil {
-		m.HostHealth.delivery = l.healthDelivery
-	}
-}
-
 type observationState struct {
 	State        state
 	Environments EnvironmentCatalog
@@ -269,15 +259,11 @@ type statusSummaryInputs struct {
 	notify   []StatusNotify
 }
 
-// statusSource is one read's private committed source: the pinned
-// publication, or a copy of the live queue before the first publication. id
+// statusSource is one read's private source over the pinned publication. id
 // selects a receipt, read from its committed row when settled; summary loads
 // current work only.
 func (q *Queue) statusSource(ctx context.Context, id string, settled *Job, summary, machines bool) (*Queue, statusSummaryInputs, error) {
 	index := q.readIndex(ctx)
-	if settled == nil && (index == nil || index.capture == nil || index.capture.generation == nil || q.unpublishedRecords()) {
-		return q.liveSource(ctx, id, liveCopy{collections: !summary || machines})
-	}
 	readAt := q.clock.Now()
 	q.capturedRead(id)
 	inputs := statusSummaryInputs{index.capture.retained, index.capture.delivery, index.capture.notify}
@@ -286,7 +272,7 @@ func (q *Queue) statusSource(ctx context.Context, id string, settled *Job, summa
 	if summary {
 		v, err = index.capture.statusQueue(ctx, readAt, machines)
 	} else {
-		v, err = index.capture.readQueue(ctx, id, settled, readAt)
+		v, err = index.capture.readQueue(ctx, settled, readAt)
 	}
 	if err != nil {
 		return nil, inputs, err
@@ -298,77 +284,6 @@ func (q *Queue) statusSource(ctx context.Context, id string, settled *Job, summa
 		}
 	}
 	return v, inputs, nil
-}
-
-// liveSource copies the resident queue under q.mu into rows this read owns.
-// Settled rows are read from SQLite by the caller (selectStatusJobs).
-type liveCopy struct{ collections bool }
-
-func (q *Queue) liveSource(ctx context.Context, id string, scope liveCopy) (*Queue, statusSummaryInputs, error) {
-	if err := admitObservationProjection(ctx); err != nil {
-		return nil, statusSummaryInputs{}, err
-	}
-	unlock, err := requestObservationLock(ctx, &q.mu)
-	if err != nil {
-		return nil, statusSummaryInputs{}, err
-	}
-	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable,
-		lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries, networkQuiet: q.networkQuiet, root: q.root,
-		files: q.files, memoryEvidence: q.memoryEvidence, hostMemoryLedgers: q.hostMemoryLedgers, detachedRead: true, statusResume: map[string]bool{},
-		statusOwned: true}
-	q.freezeContactView(v)
-	v.hostMemorySamples = make(map[string]map[attemptKey]hostMemorySample, len(q.hostMemorySamples))
-	for machine, samples := range q.hostMemorySamples {
-		v.hostMemorySamples[machine] = maps.Clone(samples)
-	}
-	inputs := statusSummaryInputs{q.retainedCount(), *q.healthAlertDelivery(), q.notifyFailures()}
-	s := q.s
-	s.Jobs, s.Submissions = make(map[string]*Job, len(q.s.Jobs)), map[string]*submissionRecord{}
-	if !scope.collections {
-		s.Health.Events, s.WorkObservations, s.StorageObservations, s.ExternalMemory = nil, nil, nil, nil
-	}
-	for key, j := range q.s.Jobs {
-		row := statusJobInputs(j)
-		if mutableJob(j) {
-			row = *j
-		}
-		row.LedgerEntries = nil
-		s.Jobs[key] = &row
-		if j.State == "failed" && q.checkJobResume(j, j.PauseRevision) == nil {
-			v.statusResume[key] = true
-		}
-	}
-	for key, r := range q.s.Submissions {
-		if r.Job != nil && q.s.Jobs[r.JobID] == nil && mutableJob(r.Job) {
-			s.Submissions[key] = r
-		}
-	}
-	maps.Copy(s.Submissions, q.qualificationReportInputs())
-	ledgers := make(map[string]observationMachineLedger, len(s.Machines))
-	for key, m := range s.Machines {
-		ledgers[key] = q.machineLedger(m)
-	}
-	captured := observationState{State: s, Environments: q.environments, Unreported: q.unreported}
-	var detached observationState
-	if err = chargeProjectionValue(ctx, captured); err == nil {
-		detached = copyObservation(captured)
-	}
-	unlock()
-	q.capturedRead(id)
-	if err != nil {
-		return nil, inputs, err
-	}
-	for key, m := range detached.State.Machines {
-		ledgers[key].restore(m)
-	}
-	v.s, v.environments, v.unreported = detached.State, detached.Environments, detached.Unreported
-	v.observationLive = map[string]*Job{}
-	for key, j := range v.s.Jobs {
-		if mutableJob(j) {
-			v.observationLive[key] = j
-		}
-	}
-	return v, inputs, ctx.Err()
 }
 
 // custody is the cancellation view rows are projected against. The live
@@ -564,11 +479,10 @@ const (
 // statusRow projects one job: a private copy, its reason from the plan (or
 // its lifecycle hold), then the public redaction.
 func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode rowMode) (*Job, error) {
-	j := *stored // A live copy's rows are already this read's own.
-	switch {
-	case mode == rowPrivate:
+	var j Job
+	if mode == rowPrivate {
 		j = cloneJob(stored)
-	case !v.statusOwned:
+	} else {
 		input := statusJobInputs(stored)
 		if mutableJob(stored) || mode == rowReceipt {
 			// Payloads the redaction drops are never copied; their markers
@@ -631,7 +545,7 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 	}
 	lock := stored.EnvironmentLock
 	j = statusJobValue(&j)
-	if j.Finding != nil && (v.statusResume[j.ID] || v.statusResume == nil && stored.State == "failed" && v.checkJobResume(stored, stored.PauseRevision) == nil) {
+	if j.Finding != nil && stored.State == "failed" && v.checkJobResume(stored, stored.PauseRevision) == nil {
 		j.Finding.Action = "myce resume " + j.ID
 	}
 	switch mode {
@@ -850,7 +764,7 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 		if compact {
 			data = c.compact
 		}
-		ok := data != "" && c.key.generation != 0 && c.key == q.planKey(index, q.contactRevision.Load()) && q.clock.Now().Before(c.expires)
+		ok := data != "" && c.key == q.planKey(index, q.contactRevision.Load()) && q.clock.Now().Before(c.expires)
 		c.mu.Unlock()
 		if !ok {
 			return "", false, nil

@@ -151,10 +151,7 @@ func decodeReadJob(data []byte) (*Job, error) {
 		*job
 		LedgerEntries discardReadJSON `json:"ledger_entries"`
 	}{job: (*job)(out)}
-	err = json.Unmarshal(data, &wire)
-	if err == nil {
-	}
-	return out, err
+	return out, json.Unmarshal(data, &wire)
 }
 
 type readSubmissionJob Job
@@ -316,16 +313,13 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, stateRecord *re
 	}
 }
 
-// Configuration is replaced by its setters; compare with detached copies so
-// unchanged commits reuse it. Unreported contacts are small ephemeral control
-// records and are frozen once per commit, rather than once per reader.
+// Configuration is replaced by its setters; compare with a detached copy so
+// unchanged commits reuse it.
 func (q *Queue) publishReadRuntime() {
 	if q.readEnvironments == nil || !reflect.DeepEqual(*q.readEnvironments, q.environments) {
 		value := copyObservationValue(reflect.ValueOf(q.environments)).Interface().(EnvironmentCatalog)
 		q.readEnvironments = &value
 	}
-	value := copyObservation(observationState{Unreported: q.unreported})
-	q.readRuntime = &value
 	q.readSeq++
 	q.readGeneration = &readGeneration{root: q.readRoot, seq: q.readSeq}
 	q.readSamples = make(map[string]map[attemptKey]hostMemorySample, len(q.hostMemorySamples))
@@ -350,7 +344,7 @@ func (q *Queue) republishReads() {
 // so committed reads see that contact without taking q.mu themselves.
 func (q *Queue) republishContact() {
 	index := q.publishedReads.Load()
-	if index == nil || index.capture == nil {
+	if index == nil {
 		return
 	}
 	next := *index
@@ -398,117 +392,85 @@ func readCommitted(c Clock) time.Time {
 	return c.Now()
 }
 
-// detachedClock freezes a view's clock at at, carrying the source's commit time.
-func (q *Queue) detachedClock(at time.Time) Clock {
-	if c, ok := q.clock.(committedClock); ok {
-		return committedClock{at: at, committed: c.committed}
-	}
-	return frozenClock(at)
-}
-
-// Offline imports and test fixtures may install records without a commit.
-// Inspect that only when no writer holds or waits for the queue: TryLock never
-// queues, so a committed read never waits behind a writer.
-func (q *Queue) unpublishedRecords() bool {
-	if !q.mu.TryLock() {
-		return false
-	}
-	defer q.mu.Unlock()
-	return q.records != nil && (q.records.jobCount != len(q.s.Jobs) || q.records.submissionCount != len(q.s.Submissions))
-}
-
-// A generation materializes the immutable input maps once, off the writer path.
-// Concurrent readers share that assembly and the unchanged records' decoders.
-// It never shares a mutable diagnostic planner or a projected response.
+// A generation decodes its committed view once, off the writer path.
+// Concurrent readers share it read-only; they never share a planner or a
+// projected response.
 type readGeneration struct {
-	root      *readNode
-	seq       uint64 // Publication order; the published plan names the generation it read.
-	once      sync.Once
-	liveOnce  sync.Once
-	liveState state
-	liveErr   error
-	state     state
-	records   *queueRecords
-	err       error
+	root *readNode
+	seq  uint64 // Publication order; the published plan names the generation it read.
+	once sync.Once
+	view state
+	err  error
 }
 
-// controlState reads committed state without decoding the appended file claims.
-func (g *readGeneration) controlState() (state, error) {
-	record := readGet(g.root, "state")
-	var result state
-	err := json.Unmarshal(record.data, &result)
-	return result, err
+// live decodes the generation's view: the state record, live jobs and
+// submissions, catalogs, health events and the terminal qualification
+// answers current inventory names. Settled history is neither decoded nor
+// charged; a settled job a reader needs is read by ID.
+func (g *readGeneration) live(ctx context.Context) (state, error) {
+	g.once.Do(func() { g.view, g.err = g.decodeView() })
+	if g.err != nil {
+		return state{}, g.err
+	}
+	return g.view, ctx.Err()
 }
 
-func (g *readGeneration) inputs(ctx context.Context) (state, *queueRecords, error) {
-	g.once.Do(func() {
-		base := readGet(g.root, "state")
-		value, err := base.decode("state")
+func (g *readGeneration) decodeView() (state, error) {
+	value, err := readGet(g.root, "state").decode("state")
+	if err != nil {
+		return state{}, err
+	}
+	s := *(value.(*state))
+	s.Jobs = map[string]*Job{}
+	s.Submissions = map[string]*submissionRecord{}
+	s.Extensions = map[string]Extension{}
+	s.WorkObservations = map[string]WorkObservation{}
+	s.StorageObservations = map[string]StorageObservation{}
+	s.ExternalMemory = map[string]*externalMemoryRing{}
+	visit := func(key string, record *readRecord) {
 		if err != nil {
-			g.err = err
 			return
 		}
-		g.state = *(value.(*state))
-		s := &g.state
-		s.Jobs = map[string]*Job{}
-		s.Submissions = map[string]*submissionRecord{}
-		s.Extensions = map[string]Extension{}
-		s.WorkObservations = map[string]WorkObservation{}
-		s.StorageObservations = map[string]StorageObservation{}
-		s.ExternalMemory = map[string]*externalMemoryRing{}
-		g.records = &queueRecords{live: map[string]*Job{}}
-		readWalk(g.root, false, func(key string, record *readRecord) {
-			if g.err != nil {
+		var value any
+		if value, err = record.decode(key); err != nil {
+			return
+		}
+		group, name, _ := strings.Cut(key, "/")
+		switch group {
+		case "jobs":
+			s.Jobs[name] = value.(*Job)
+		case "submissions":
+			s.Submissions[name] = value.(*submissionRecord)
+		case "extensions":
+			s.Extensions[name] = *value.(*Extension)
+		case "work_observations":
+			s.WorkObservations[name] = *value.(*WorkObservation)
+		case "storage_observations":
+			s.StorageObservations[name] = *value.(*StorageObservation)
+		case "external_memory":
+			s.ExternalMemory[name] = value.(*externalMemoryRing)
+		case "health_events":
+			index, e := strconv.Atoi(name)
+			if e != nil {
+				err = e
 				return
 			}
-			value, err := record.decode(key)
-			if err != nil {
-				g.err = err
-				return
+			for len(s.Health.Events) <= index {
+				s.Health.Events = append(s.Health.Events, HealthAlert{})
 			}
-			group, name, _ := strings.Cut(key, "/")
-			switch group {
-			case "jobs":
-				job := value.(*Job)
-				s.Jobs[name] = job
-				if record.mutable {
-					g.records.live[name] = job
-				}
-			case "submissions":
-				s.Submissions[name] = value.(*submissionRecord)
-			case "extensions":
-				s.Extensions[name] = *value.(*Extension)
-			case "work_observations":
-				s.WorkObservations[name] = *value.(*WorkObservation)
-			case "storage_observations":
-				s.StorageObservations[name] = *value.(*StorageObservation)
-			case "external_memory":
-				s.ExternalMemory[name] = value.(*externalMemoryRing)
-			case "health_events":
-				index, e := strconv.Atoi(name)
-				if e != nil {
-					g.err = e
-					return
-				}
-				for len(s.Health.Events) <= index {
-					s.Health.Events = append(s.Health.Events, HealthAlert{})
-				}
-				s.Health.Events[index] = *value.(*HealthAlert)
-			}
-		})
-		resolveReadSubmissionJobs(s)
-		g.records.jobCount, g.records.submissionCount = len(s.Jobs), len(s.Submissions)
-	})
-	if g.err != nil {
-		return state{}, nil, g.err
+			s.Health.Events[index] = *value.(*HealthAlert)
+		}
 	}
-	return g.state, g.records, ctx.Err()
-}
-
-// Live keyed answers share the job in this committed generation. Copy only the
-// reference wrapper: decoded records can be shared by older generations whose
-// job bytes differ. Removed-job answers already contain their retained snapshot.
-func resolveReadSubmissionJobs(s *state) {
+	readWalk(g.root, true, visit)
+	for _, prefix := range [...]string{"extensions/", "work_observations/", "storage_observations/", "external_memory/", "health_events/"} {
+		readWalkPrefix(g.root, prefix, visit)
+	}
+	if err != nil {
+		return state{}, err
+	}
+	// Live keyed answers share the job in this generation. Copy only the
+	// reference wrapper: decoded records can be shared by older generations
+	// whose job bytes differ.
 	for key, record := range s.Submissions {
 		if record.Job == nil && s.Jobs[record.JobID] != nil {
 			copy := *record
@@ -516,124 +478,20 @@ func resolveReadSubmissionJobs(s *state) {
 			s.Submissions[key] = &copy
 		}
 	}
+	return s, g.addCheckAnswers(&s)
 }
 
-// Selected receipts do not materialize retained execution payloads. A queued
-// receipt shares one live/context assembly per revision; started work and a
-// settled job's committed row use the current policy/machine identities.
-func (g *readGeneration) jobInputs(ctx context.Context, id string, settled *Job) (state, *queueRecords, error) {
-	j := settled
-	if selected := readGet(g.root, "jobs/"+id); j == nil && selected != nil {
-		value, err := selected.decode("jobs/" + id)
-		if err != nil {
-			return state{}, nil, err
-		}
-		j = value.(*Job)
-	}
-	if j != nil {
-		if j.FanOut != nil {
-			return g.inputs(ctx)
-		}
-		if j == settled || j.State != "queued" && j.StartedAt != nil && !jobHasVariants(j) {
-			value, err := readGet(g.root, "state").decode("state")
-			if err != nil {
-				return state{}, nil, err
-			}
-			base := value.(*state)
-			s := state{Jobs: map[string]*Job{id: j}, PriorityPolicy: base.PriorityPolicy, Policies: base.Policies, Machines: base.Machines, HostReleases: base.HostReleases}
-			return s, nil, ctx.Err()
-		}
-	}
-	s, err := g.liveInputs(ctx)
-	return s, nil, err
-}
-
-// Live work, catalogs and references, shared by queued receipts and status.
-// Retained history is neither decoded nor charged.
-func (g *readGeneration) liveInputs(ctx context.Context) (state, error) {
-	g.liveOnce.Do(func() {
-		value, err := readGet(g.root, "state").decode("state")
-		if err != nil {
-			g.liveErr = err
-			return
-		}
-		g.liveState = *(value.(*state))
-		s := &g.liveState
-		s.Jobs = map[string]*Job{}
-		s.Submissions = map[string]*submissionRecord{}
-		s.Extensions = map[string]Extension{}
-		s.WorkObservations = map[string]WorkObservation{}
-		s.StorageObservations = map[string]StorageObservation{}
-		s.ExternalMemory = map[string]*externalMemoryRing{}
-		s.Health.Events = nil
-		readWalk(g.root, true, func(key string, record *readRecord) {
-			if g.liveErr != nil {
-				return
-			}
-			value, err := record.decode(key)
-			if err != nil {
-				g.liveErr = err
-				return
-			}
-			group, name, _ := strings.Cut(key, "/")
-			switch group {
-			case "jobs":
-				s.Jobs[name] = value.(*Job)
-			case "submissions":
-				s.Submissions[name] = value.(*submissionRecord)
-			}
-		})
-		loadCatalog := func(key string, record *readRecord) {
-			if g.liveErr != nil {
-				return
-			}
-			group, name, _ := strings.Cut(key, "/")
-			value, err := record.decode(key)
-			if err != nil {
-				g.liveErr = err
-				return
-			}
-			switch group {
-			case "work_observations":
-				s.WorkObservations[name] = *value.(*WorkObservation)
-			case "extensions":
-				s.Extensions[name] = *value.(*Extension)
-			case "storage_observations":
-				s.StorageObservations[name] = *value.(*StorageObservation)
-			case "external_memory":
-				s.ExternalMemory[name] = value.(*externalMemoryRing)
-			}
-		}
-		for _, prefix := range liveReadCatalogs {
-			readWalkPrefix(g.root, prefix, loadCatalog)
-		}
-		resolveReadSubmissionJobs(s)
-	})
-	if g.liveErr != nil {
-		return state{}, g.liveErr
-	}
-	return g.nativeCheckInputs(ctx, g.liveState)
-}
-
-// External memory history decides a shared host's room, so planning reads it.
-var liveReadCatalogs = [...]string{"extensions/", "work_observations/", "storage_observations/", "external_memory/"}
-
-// Fetch terminal unqualified checks referenced by current inventory for diagnostics
-// and no-execution proof. Decode only those immutable answers, outside q.mu.
-// The maps in liveState stay shared.
-func (g *readGeneration) nativeCheckInputs(ctx context.Context, s state) (state, error) {
-	var extra map[string]*submissionRecord
+// addCheckAnswers adds the terminal unqualified checks current inventory
+// names, for diagnostics and no-execution proof.
+func (g *readGeneration) addCheckAnswers(s *state) error {
 	visit := func(reports []ExtensionReport) error {
 		for _, r := range reports {
 			if !terminalAutomaticCheckReport(r) {
 				continue
 			}
 			key := submissionDigest("extension-check", r.CheckID)
-			if s.Submissions[key] != nil || extra[key] != nil {
-				continue
-			}
 			record := readGet(g.root, "submissions/"+key)
-			if record == nil {
+			if s.Submissions[key] != nil || record == nil {
 				continue
 			}
 			value, err := record.decode("submissions/" + key)
@@ -642,42 +500,60 @@ func (g *readGeneration) nativeCheckInputs(ctx context.Context, s state) (state,
 			}
 			answer := *value.(*submissionRecord)
 			if answer.Job == nil {
-				answer.Job, err = g.job(ctx, answer.JobID)
-				if err != nil {
+				if answer.Job, err = g.job(answer.JobID); err != nil {
 					return err
 				}
 			}
 			if answer.Job != nil && answer.Job.State == r.CheckState {
-				if extra == nil {
-					extra = map[string]*submissionRecord{}
-				}
-				extra[key] = &answer
+				s.Submissions[key] = &answer
 			}
 		}
 		return nil
 	}
 	for _, m := range s.Machines {
 		if err := visit(m.ExtensionReports); err != nil {
-			return state{}, err
+			return err
 		}
 		for _, d := range m.Devices {
 			if err := visit(d.ExtensionReports); err != nil {
-				return state{}, err
+				return err
 			}
 		}
 	}
-	if extra != nil {
-		s.Submissions = maps.Clone(s.Submissions)
-		maps.Copy(s.Submissions, extra)
+	return nil
+}
+
+// withResident is the view plus the resident settled jobs ids names, or every
+// resident job when ids is nil: a reservation or host release consults its
+// job after it became history.
+func (g *readGeneration) withResident(ctx context.Context, ids []string) (state, error) {
+	s, err := g.live(ctx)
+	if err != nil {
+		return state{}, err
 	}
+	extra := map[string]*Job{}
+	add := func(id string) {
+		if j, e := g.job(id); e != nil {
+			err = e
+		} else if j != nil && s.Jobs[id] == nil {
+			extra[id] = j
+		}
+	}
+	if ids == nil {
+		readWalkPrefix(g.root, "jobs/", func(key string, _ *readRecord) { add(strings.TrimPrefix(key, "jobs/")) })
+	}
+	for _, id := range ids {
+		add(id)
+	}
+	if err != nil {
+		return state{}, err
+	}
+	s.Jobs = withJobs(s.Jobs, extra)
 	return s, ctx.Err()
 }
 
-// The compact status view: live inputs plus per-host external memory rings,
-// which maintenance diagnostics read. Both are bounded by fleet size and
-// current work, not retained history.
-// job decodes one committed job record, charging only that record.
-func (g *readGeneration) job(ctx context.Context, id string) (*Job, error) {
+// job decodes one committed job record.
+func (g *readGeneration) job(id string) (*Job, error) {
 	record := readGet(g.root, "jobs/"+id)
 	if record == nil {
 		return nil, nil
@@ -713,7 +589,6 @@ type readFreshness struct {
 type committedReadCapture struct {
 	generation    *readGeneration
 	environments  *EnvironmentCatalog
-	runtime       *observationState
 	source        *Queue
 	contactInputs *Queue // Immutable scalar inputs; derive contact diagnostics off-lock.
 	ledgers       map[string]observationMachineLedger
@@ -724,7 +599,7 @@ type committedReadCapture struct {
 }
 
 func (q *Queue) freezeReadCapture() *committedReadCapture {
-	generation, environments, runtime := q.readGeneration, q.readEnvironments, q.readRuntime
+	generation, environments := q.readGeneration, q.readEnvironments
 	source := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable,
 		lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true,
@@ -744,24 +619,23 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 	ledgers := make(map[string]observationMachineLedger, len(q.s.Machines))
 	fresh := make(map[string]readFreshness, len(q.s.Machines))
 	for key, m := range q.s.Machines {
-		ledgers[key] = observationMachineLedger{healthDelivery: q.freezeHostHealthDelivery(m),
-			toolInventory: m.toolInventory, cpuLedger: m.cpuLedger, cpuCapacityBeforeControl: m.cpuCapacityBeforeControl,
-			memoryShadow: m.MemoryShadow, ramOwners: m.ramOwners,
-			deviceReservationDebtGB: m.deviceReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB, hostMemoryIdleBurstGB: m.hostMemoryIdleBurstGB,
-			hostMemoryAllowanceActive: m.hostMemoryAllowanceActive, hostRAMGateSeen: m.hostRAMGateSeen}
+		ledgers[key] = q.machineLedger(m)
 		fresh[key] = readFreshness{m.LastSeen, q.unreported[key]}
 	}
-	return &committedReadCapture{generation: generation, environments: environments, runtime: runtime, source: source,
+	return &committedReadCapture{generation: generation, environments: environments, source: source,
 		contactInputs: q.captureContactInputs(source.clock), ledgers: ledgers, fresh: fresh,
 		retained: q.retainedCount(), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
 }
 
-func (capture *committedReadCapture) readQueue(ctx context.Context, id string, settled *Job, readAt time.Time) (*Queue, error) {
-	return capture.detachedQueue(ctx, readAt, func(g *readGeneration) (state, *queueRecords, error) {
-		if id == "" {
-			return g.inputs(ctx)
+// readQueue is the view for a receipt or a full document. A settled
+// receipt's job comes from its committed row.
+func (capture *committedReadCapture) readQueue(ctx context.Context, settled *Job, readAt time.Time) (*Queue, error) {
+	return capture.detachedQueue(ctx, readAt, func(g *readGeneration) (state, error) {
+		s, err := g.withResident(ctx, nil)
+		if err == nil && settled != nil {
+			s.Jobs = withJobs(s.Jobs, map[string]*Job{settled.ID: settled})
 		}
-		return g.jobInputs(ctx, id, settled)
+		return s, err
 	})
 }
 
@@ -795,54 +669,34 @@ func (capture *committedReadCapture) statusContactInputs(q *Queue, at time.Time)
 	return v
 }
 
-// statusQueue materializes current work and the exact records referenced by
-// current reservations or startup-release fences.
+// statusQueue is the summary view: current work and the jobs current
+// reservations or startup-release fences name, without catalogs. The machines
+// section keeps each host's external memory ring.
 func (capture *committedReadCapture) statusQueue(ctx context.Context, readAt time.Time, detailMachines bool) (*Queue, error) {
-	return capture.detachedQueue(ctx, readAt, func(g *readGeneration) (state, *queueRecords, error) {
-		s, err := g.compactInputs(ctx, detailMachines)
+	return capture.detachedQueue(ctx, readAt, func(g *readGeneration) (state, error) {
+		s, err := g.live(ctx)
 		if err != nil {
-			return state{}, nil, err
+			return state{}, err
 		}
-		// Reservation cleanup consults its job even after it became history.
-		// Decode just those records instead of all retained work.
-		var extra map[string]*Job
-		loadJob := func(id string) error {
-			if id == "" || s.Jobs[id] != nil || extra[id] != nil {
-				return nil
-			}
-			j, err := g.job(ctx, id)
-			if err != nil {
-				return err
-			}
-			if j != nil {
-				if extra == nil {
-					extra = map[string]*Job{}
-				}
-				extra[id] = j
-			}
-			return nil
-		}
+		var ids []string
 		for _, r := range s.Reservations {
-			if err := loadJob(r.Job); err != nil {
-				return state{}, nil, err
-			}
+			ids = append(ids, r.Job)
 		}
 		if detailMachines {
 			for _, r := range s.HostReleases {
-				if err := loadJob(r.Job); err != nil {
-					return state{}, nil, err
-				}
+				ids = append(ids, r.Job)
 			}
 		}
-		if extra != nil {
-			s.Jobs = maps.Clone(s.Jobs)
-			maps.Copy(s.Jobs, extra)
+		s, err = g.withResident(ctx, ids)
+		s.Extensions, s.WorkObservations, s.StorageObservations, s.Health.Events = nil, nil, nil, nil
+		if !detailMachines {
+			s.ExternalMemory = nil
 		}
-		return s, nil, nil
+		return s, err
 	})
 }
 
-func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt time.Time, load func(*readGeneration) (state, *queueRecords, error)) (*Queue, error) {
+func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt time.Time, load func(*readGeneration) (state, error)) (*Queue, error) {
 	base := capture.source
 	// Preserve the original capture clock and service opportunity while deriving
 	// contact. A later read clock may age suspicion, but cannot renew its grace.
@@ -855,7 +709,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable,
 		lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
-		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true, statusReadRoot: capture.generation.root,
+		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true,
 		placementRev: base.placementRev, poolLastStop: base.poolLastStop}
 	source.hostMemoryLedgers = base.hostMemoryLedgers
 	source.sharedFilesBlocked = base.sharedFilesBlocked
@@ -867,7 +721,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 	generation, environments := capture.generation, capture.environments
 	ledgers, fresh := capture.ledgers, capture.fresh
 	var err error
-	source.s, source.records, err = load(generation)
+	source.s, err = load(generation)
 	if err != nil {
 		return nil, err
 	}
