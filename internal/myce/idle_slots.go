@@ -11,7 +11,6 @@ const (
 	idleMissingReport     = "missing_report"
 	idleStaleInventory    = "stale_inventory"
 	idleDisplacedCapture  = "displaced_capture"
-	idleUnknownTarget     = "unknown_target"
 	idleAwaitingAdmission = "awaiting_admission"
 )
 
@@ -65,13 +64,14 @@ type SlotIdleInterval struct {
 	SlotRefusal
 }
 
-type idleSlotDemand struct {
-	target  *Machine
-	jobs    []*Job
-	unknown bool
+// slotDemand is a job that uses the slot, and the plan's reason it isn't
+// starting on the slot's machine (empty when it fits there).
+type slotDemand struct {
+	job *Job
+	why placement.Reason
 }
 
-func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh bool, until time.Time, waits map[string]placement.Reason) (e idleObservation) {
+func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool, until time.Time) (e idleObservation) {
 	now := q.clock.Now()
 	e = idleObservation{slotEvidence: slotEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
 	switch {
@@ -113,29 +113,18 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh b
 		return e
 	}
 
-	var waiting, unknown, paused bool
-	for _, route := range demand {
-		unknown = unknown || route.unknown
-		for _, j := range route.jobs {
-			if j.State == "paused" {
-				paused = true
-				continue
-			}
-			waiting = true
-			reason := waits[j.ID]
-			if reason.Machine != m.ID || reason.Code == "" {
-				continue
-			}
-			refusal := SlotRefusal{Predicate: AdmissionPredicate(reason.Code), Source: "placement"}
-			decisionUntil := reason.Until
-			cause := refusalCause(refusal.Predicate)
-			// Prefer the first typed refusal in stable job order. A missing reason
-			// on one job cannot hide a known refusal on another job on this slot.
-			if e.slot.Predicate == "" && refusal.Predicate != "" {
-				e.slot, e.Reason = refusal, AdmissionPredicate(cause)
-				if !decisionUntil.IsZero() {
-					e.expire(decisionUntil)
-				}
+	var waiting, paused bool
+	for _, d := range demand {
+		if d.job.State == "paused" {
+			paused = true
+			continue
+		}
+		waiting = true
+		// The first typed refusal in stable job order names the slot's.
+		if predicate := AdmissionPredicate(d.why.Code); e.slot.Predicate == "" && predicate != "" {
+			e.slot, e.Reason = SlotRefusal{Predicate: predicate, Source: "placement"}, AdmissionPredicate(refusalCause(predicate))
+			if !d.why.Until.IsZero() {
+				e.expire(d.why.Until)
 			}
 		}
 	}
@@ -151,8 +140,6 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh b
 		}
 	case busy:
 		e.State = cardBusy
-	case unknown:
-		e.State, e.Reason = cardUnknown, idleUnknownTarget
 	case paused:
 		e.State, e.Reason = cardHeld, "consumer_paused"
 	default:

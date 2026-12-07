@@ -56,7 +56,7 @@ func Place(s Snapshot, clock Clock) Plan {
 		active: make(map[string]ProjectUsage), service: make(map[serviceKey]float64), starts: make(map[serviceKey]int),
 		groups: make(map[groupKey][]*Job), waiting: make(map[string]bool), scarcity: scarcities(s.Machines),
 		only: make(map[string]string), openings: make(map[string]int), first: s.FirstRuns}
-	plan := Plan{Revision: s.Revision, Waiting: make(map[string]Reason)}
+	plan := Plan{Revision: s.Revision, Waiting: make(map[string]Reason), Here: make(map[string]map[string]Reason)}
 	byID := make(map[string]*room)
 	for i := range s.Machines {
 		r := newRoom(&s.Machines[i])
@@ -158,6 +158,16 @@ func Place(s Snapshot, clock Clock) Plan {
 			p.openings[m]--
 		}
 		p.place(j, &plan)
+	}
+	// A paused job's reasons are where it could start once resumed.
+	for _, j := range p.jobs {
+		if j.Paused && j.live() == nil {
+			here := make(map[string]Reason, len(p.rooms))
+			for _, r := range p.rooms {
+				_, here[r.m.ID] = p.fit(j, r)
+			}
+			plan.Here[j.ID] = here
+		}
 	}
 	return plan
 }
@@ -261,9 +271,11 @@ func (p *pass) place(j *Job, plan *Plan) {
 	var why Reason
 	routes := make(map[*room]*route)
 	reasons := make(map[*room]Reason)
+	here := make(map[string]Reason, len(p.rooms))
+	plan.Here[j.ID] = here
 	for _, r := range p.rooms {
 		rt, reason := p.fit(j, r)
-		routes[r], reasons[r] = rt, reason
+		routes[r], reasons[r], here[r.m.ID] = rt, reason, reason
 		if reason.Kind == "" {
 			if (!capped || rt.prepare) && (best == nil || p.better(j, rt, best, false)) {
 				best = rt
