@@ -295,7 +295,7 @@ func (q *Queue) reconcileHealthRecords() {
 	}
 	for i := len(current) - 1; i >= 0; i-- {
 		r := current[i]
-		if (r.State != "closed" || r.ClosedAt == nil || now.Sub(*r.ClosedAt) < HealthAlertRetention || healthAlertNotifies(r) && (r.Delivered || r.OpeningAttempted) && !r.ClosedDelivered) {
+		if r.State != "closed" || r.ClosedAt == nil || now.Sub(*r.ClosedAt) < HealthAlertRetention || healthAlertNotifies(r) && (r.Delivered || r.OpeningAttempted) && !r.ClosedDelivered {
 			continue
 		}
 		edit()
