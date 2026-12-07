@@ -65,8 +65,6 @@ func migrateWorkerUnitArgv(c ServiceConfig, unit []byte) (ServiceConfig, error) 
 		f.String(name, "", "")
 	}
 	f.Bool("shared-queue-proof", false, "")
-	// Old units can still pass this now-ignored option.
-	f.Bool("onboarding-benchmark", false, "")
 	for _, name := range retiredWorkerUnitFlags {
 		if f.Lookup(name) == nil {
 			if name == "require-memory-ceilings" || name == "host-memory-budget-measured" {
@@ -127,8 +125,6 @@ func migrateWorkerUnitArgv(c ServiceConfig, unit []byte) (ServiceConfig, error) 
 	var differing []string
 	f.Visit(func(v *flag.Flag) {
 		switch v.Name {
-		case "onboarding-benchmark":
-			return
 		case "device-settings":
 			if *deviceSettings == "" {
 				return // The runtime uses the saved devices.

@@ -173,25 +173,6 @@ func (authority *ClientAuthority) OwnerClient(address, token string) (Client, er
 	return client, nil
 }
 
-// ForegroundWorkerClient uses the authority the operator supplied to a
-// foreground worker. Installed workers resolve their saved authority instead.
-func ForegroundWorkerClient(address, token, joining string, addressExplicit bool) (Client, error) {
-	if joining != "" {
-		invite, err := ReadInvitation(joining)
-		if err != nil {
-			return Client{}, err
-		}
-		if !addressExplicit {
-			address = invite.Address
-		}
-		return invite.Client(address)
-	}
-	if address == "" {
-		address = "http://127.0.0.1:7331"
-	}
-	return Client{URL: address, Token: token}, nil
-}
-
 // queueDisplayURL strips private URL components from a display copy.
 func queueDisplayURL(address string) string {
 	u, err := url.Parse(address)

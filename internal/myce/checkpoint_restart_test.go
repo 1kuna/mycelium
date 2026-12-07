@@ -331,7 +331,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 			client := deliveryClient(t, q)
 			assertStatus := func(wantResume bool) {
 				t.Helper()
-				status, err := client.GetJobForStatus(t.Context(), j.ID)
+				status, err := client.GetJob(t.Context(), j.ID)
 				if err != nil {
 					t.Fatal(err)
 				}

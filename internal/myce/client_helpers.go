@@ -68,8 +68,8 @@ func (c Client) Submit(ctx context.Context, spec Spec) (*Job, error) {
 		if spec.SubmissionKey == "" || !retry || ctx.Err() != nil {
 			return nil, err
 		}
-		pace.Observe(c.clock().Now().Sub(started), false)
-		if err := c.pause(ctx, pace.Delay(c.clock().Now(), time.Time{}, err, c.Jitter)); err != nil {
+		pace.Observe(c.clock().Now().Sub(started))
+		if err := c.pause(ctx, pace.Delay(err, c.Jitter)); err != nil {
 			return nil, err
 		}
 	}
@@ -85,16 +85,6 @@ func (c Client) Submit(ctx context.Context, spec Spec) (*Job, error) {
 // detects truncation only from transport framing (Content-Length or chunking).
 func (c Client) GetJob(ctx context.Context, id string) (*Job, error) {
 	return c.getJob(ctx, id, "")
-}
-
-// GetJobForStatus omits retained admission transitions, including when an
-// older queue ignores the view selector.
-func (c Client) GetJobForStatus(ctx context.Context, id string) (*Job, error) {
-	j, err := c.getJob(ctx, id, "?view=status")
-	if err != nil {
-		return nil, err
-	}
-	return j, nil
 }
 
 func (c Client) getJob(ctx context.Context, id, query string) (*Job, error) {

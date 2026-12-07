@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -19,17 +18,10 @@ import (
 	"mycelium/internal/filestore"
 )
 
-// ClientPace learns the cost of an observation. Unchanged observations double
-// the spacing, without an installation-specific ceiling.
-// A change resets it to the measured service cost. Event times and owner
-// deadlines can shorten healthy spacing. Failures use the current Retry-After
-// or measured service cost with the transport recovery floor, independently
-// of unchanged-observation history.
-// The factors express exponential search and randomized contention avoidance,
-// not a duration calibrated to one installation.
-type ClientPace struct {
-	cost, delay time.Duration
-}
+// ClientPace measures what a failing operation costs. A retry waits for the
+// server's Retry-After, or else for that cost with the transport recovery
+// floor, stretched by jitter so contenders spread out.
+type ClientPace struct{ cost time.Duration }
 
 // RFC 6298 sections 2.1 and 2.4 specify a one-second initial/minimum TCP
 // retransmission timeout. A fast refusal is not evidence that the failed
@@ -38,47 +30,34 @@ type ClientPace struct {
 // a fast recovery. Slower measured service still extends it, without a cap.
 const clientRecoveryPeriod = time.Second
 
-func (p *ClientPace) recoveryDelay(failure error) time.Duration {
-	var api *HTTPError
-	if errors.As(failure, &api) && api.RetryAfter > 0 {
-		return api.RetryAfter // The current server signal remains authoritative.
-	}
-	return max(p.cost, clientRecoveryPeriod)
-}
-
 func growDuration(d time.Duration) time.Duration {
 	if d > time.Duration(math.MaxInt64/2) {
 		return time.Duration(math.MaxInt64)
 	}
 	return d * 2
 }
-func (p *ClientPace) Observe(elapsed time.Duration, changed bool) {
+
+func (p *ClientPace) Observe(elapsed time.Duration) {
 	elapsed = max(elapsed, time.Nanosecond) // Clock representation, not a polling floor.
 	if p.cost == 0 {
 		p.cost = elapsed
 	} else {
 		p.cost += (elapsed - p.cost) / 2
 	}
-	if changed || p.delay == 0 {
-		p.delay = p.cost
-	} else {
-		p.delay = max(p.cost, growDuration(p.delay))
-	}
 }
-func (p *ClientPace) Delay(now time.Time, event time.Time, failure error, jitter func() float64) time.Duration {
-	delay := p.delay
+
+// Delay is the pause before retrying after failure. Positive jitter never
+// retries before the server's not-before signal.
+func (p *ClientPace) Delay(failure error, jitter func() float64) time.Duration {
+	delay := max(p.cost, clientRecoveryPeriod)
+	var api *HTTPError
+	if errors.As(failure, &api) && api.RetryAfter > 0 {
+		delay = api.RetryAfter // The current server signal remains authoritative.
+	}
 	if jitter == nil {
 		jitter = rand.Float64
 	}
-	// Positive jitter never retries before the server's not-before signal.
-	if failure != nil {
-		delay = p.recoveryDelay(failure)
-		delay = time.Duration(min(float64(math.MaxInt64), float64(delay)*(1+jitter())))
-	} else if !event.IsZero() && event.After(now) {
-		// Approach an expected event geometrically, down to the measured read cost.
-		delay = min(delay, max(p.cost, event.Sub(now)/2))
-	}
-	return max(delay, time.Nanosecond)
+	return max(time.Duration(min(float64(math.MaxInt64), float64(delay)*(1+jitter()))), time.Nanosecond)
 }
 
 // retryBackoff paces one operation's retries after consecutive failures with
@@ -181,17 +160,6 @@ func (c Client) apiContext(ctx context.Context) (context.Context, context.Cancel
 // owner's deadline. Opt-in: workers pace their own check-ins.
 func (c Client) WithProgressWatch() Client { c.watch = true; return c }
 
-const logRequestIDHeader = "X-Myce-Request-ID"
-
-type stalledRequestKey struct{}
-type stalledRequest struct {
-	RequestID string `json:"request_id"`
-	Job       string `json:"job"`
-	Attempt   int    `json:"attempt"`
-	Offset    int64  `json:"offset"`
-	Length    int    `json:"length"`
-}
-
 // IDs are opaque 128-bit queue identities. Never echo arbitrary header/body text.
 func safeLogID(id string) string {
 	if len(id) != 32 {
@@ -203,46 +171,6 @@ func safeLogID(id string) string {
 		}
 	}
 	return id
-}
-
-func logRequestEvidence(chunks []LogChunk) stalledRequest {
-	var r stalledRequest
-	if len(chunks) > 0 {
-		r.Job, r.Attempt, r.Offset = safeLogID(chunks[0].ID), chunks[0].Attempt, chunks[0].Offset
-		for _, c := range chunks {
-			r.Length += len(c.Text)
-		}
-	}
-	return r
-}
-
-// A bounded tail preserves per-probe timing and typed outcomes without retaining
-// transport strings or growing with a long-running healthy request. At the usual
-// four probes/window, eight entries include the preceding window as well.
-type stalledProbe struct {
-	Started          time.Time     `json:"started"`
-	Ended            time.Time     `json:"ended"`
-	RTT              time.Duration `json:"rtt_ns"`
-	Error            string        `json:"error_class"`
-	HTTPStatus       int           `json:"http_status,omitempty"`
-	Seen             bool          `json:"seen"`
-	PreviousReleases uint64        `json:"previous_releases"`
-	Releases         uint64        `json:"releases"`
-	Waiters          int64         `json:"waiters"`
-	P99MS            float64       `json:"p99_ms"`
-}
-
-type queueStallEvidence struct {
-	stalledRequest
-	Branch        string         `json:"branch"`
-	Route         string         `json:"route"`
-	Started       time.Time      `json:"started"`
-	Ended         time.Time      `json:"ended"`
-	Waited        time.Duration  `json:"waited_ns"`
-	Window        time.Duration  `json:"window_ns"`
-	LastProgress  time.Time      `json:"last_progress"`
-	Probes        []stalledProbe `json:"probes"`
-	DroppedProbes int            `json:"dropped_probes"`
 }
 
 func typedProbeError(err error) (string, int) {
@@ -280,16 +208,6 @@ func typedProbeError(err error) (string, int) {
 	}
 }
 
-// Literal routes only. No endpoints, dynamic IDs, query strings or caller text.
-func stalledRoute(method, path string) string {
-	switch method + " " + path {
-	case "POST /api/workers/log", "POST /api/workers/log-batch", "POST /api/workers/checkin", "POST /api/workers/complete", "POST /api/resolve", "GET /api/status":
-		return method + " " + path
-	default:
-		return "other"
-	}
-}
-
 // QueueStalledError reports a queue that stopped making progress while this
 // call waited. The request may still complete on the queue.
 type QueueStalledError struct {
@@ -310,15 +228,6 @@ func (e *QueueStalledError) Error() string {
 func (e *QueueStalledError) Unwrap() error { return e.Cause }
 
 func (c Client) callWatched(ctx context.Context, method, path string, in, out any) error {
-	var evidence stalledRequest
-	switch v := in.(type) {
-	case LogChunk:
-		evidence = logRequestEvidence([]LogChunk{v})
-	case logBatch:
-		evidence = logRequestEvidence(v.Chunks)
-	}
-	evidence.RequestID = ID()
-	ctx = context.WithValue(ctx, stalledRequestKey{}, evidence)
 	// A batch wait is held on purpose and reads the wait index, never the lock.
 	if !c.watch || path == "/api/ping" || path == "/api/wait" {
 		return c.callOnce(ctx, method, path, in, out)
@@ -360,9 +269,6 @@ func (c Client) watchProgress(ctx context.Context, method, path string) error {
 	var releases uint64
 	seen := false
 	var cause error
-	evidence, _ := ctx.Value(stalledRequestKey{}).(stalledRequest)
-	record := queueStallEvidence{stalledRequest: evidence, Route: stalledRoute(method, path), Started: started}
-	var last QueueProgress
 	for {
 		if c.pause(ctx, wait) != nil {
 			return nil
@@ -378,8 +284,6 @@ func (c Client) watchProgress(ctx context.Context, method, path string) error {
 			return nil
 		}
 		now := clock.Now()
-		probe := stalledProbe{Started: probeStarted, Ended: now, RTT: now.Sub(probeStarted), Seen: seen, PreviousReleases: releases, Releases: releases, Waiters: last.Waiting, P99MS: last.P99MS}
-		probe.Error, probe.HTTPStatus = typedProbeError(err)
 		var api *HTTPError
 		var syntax *json.SyntaxError
 		var shape *json.UnmarshalTypeError
@@ -397,24 +301,9 @@ func (c Client) watchProgress(ctx context.Context, method, path string) error {
 				progressAt = now
 			}
 			seen, releases = true, p.Releases
-			last = *p
-			probe.Seen, probe.Releases, probe.Waiters, probe.P99MS = true, p.Releases, p.Waiting, p.P99MS
 		}
-		if len(record.Probes) == 8 {
-			copy(record.Probes, record.Probes[1:])
-			record.Probes = record.Probes[:7]
-			record.DroppedProbes++
-		}
-		record.Probes = append(record.Probes, probe)
 		quiet := now.Sub(progressAt)
 		if quiet >= window {
-			record.Branch = "lock_no_progress"
-			if cause != nil {
-				record.Branch = "probe_failed"
-			}
-			record.Ended, record.Waited, record.Window, record.LastProgress = now, now.Sub(started), window, progressAt
-			data, _ := json.Marshal(record) // Only typed fields and allowlisted identities.
-			log.Printf("event=queue_stalled evidence=%s", data)
 			return &QueueStalledError{Method: method, Path: path, Waited: now.Sub(started), Window: window, Cause: cause}
 		}
 		// Probe about four times per window, and again just as it would close.
@@ -459,8 +348,8 @@ func (c Client) retryWithin(ctx context.Context, operation func(context.Context,
 			}
 			return err
 		}
-		pace.Observe(c.clock().Now().Sub(started), false)
-		delay := pace.Delay(c.clock().Now(), time.Time{}, err, c.Jitter)
+		pace.Observe(c.clock().Now().Sub(started))
+		delay := pace.Delay(err, c.Jitter)
 		if end, ok := ctx.Deadline(); ok {
 			// The owner may end recovery before the server permits a retry.
 			// A shortened pause ends observation; it never starts an early retry.

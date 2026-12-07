@@ -23,7 +23,7 @@ type QueueServiceConfig struct {
 	ReleaseManifest, ReleaseKey, ReleaseURL, ReleaseCA                              string
 	SharedAuthority, SharedAuthorityPasswordFile                                    string
 	NotifyAllow, RetiredCompletionWebhooks                                          string
-	Discovery, NASConfigured, AllowReleaseDowngrade, CommitUnderLock                bool
+	Discovery, NASConfigured, AllowReleaseDowngrade                                 bool
 	FileRetention, LogRetention, HealthStorageDelay, CheckpointExpiryGrace          time.Duration
 	ProductionLossTimeout, DeadlineLossTimeout, ExperimentLossTimeout, RestartGrace time.Duration
 	ProductionRetries                                                               int
