@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -124,8 +123,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 	}
 	var releaseStops []AttemptDirective
-	var controlReply []byte
-	var controlReplyErr error
 	offer := &offerTurn{machine: c.Machine.ID, session: c.Machine.Session}
 	planned, err := q.write(ctx, func() error {
 		if err := ctx.Err(); err != nil {
@@ -497,33 +494,12 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 		q.settleMaintenance()
 		return nil
-	}, false, func() {
-		if q.sharedWriter != nil || len(reply.EnvironmentPlan) != 0 ||
-			slices.ContainsFunc(reply.Attempts, func(d AttemptDirective) bool { return d.Job != nil }) {
-			return
-		}
-		// A standalone reply with only control needs no file-store access.
-		// Detach any pointers into queue state before releasing this turn.
-		reply.Attempts = append(reply.Attempts, releaseStops...)
-		releaseStops = nil
-		controlReply, controlReplyErr = json.Marshal(reply)
-	})
+	}, false, nil)
 	if err == nil && planned {
 		if err := q.applyPlan(ctx, offer); err != nil {
 			return Reply{}, err
 		}
-		if len(offer.reply.Attempts) != 0 || len(offer.reply.EnvironmentPlan) != 0 {
-			if controlReply != nil {
-				// The second turn's offers need the file store; reopen the
-				// detached control reply.
-				reply = Reply{}
-				if err := json.Unmarshal(controlReply, &reply); err != nil {
-					return Reply{}, err
-				}
-				controlReply = nil
-			}
-			mergeOfferTurn(&reply, offer.reply)
-		}
+		mergeOfferTurn(&reply, offer.reply)
 	}
 	for i := range reply.Attempts {
 		if j := reply.Attempts[i].Job; j != nil {
@@ -535,18 +511,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 	}
 	if err == nil {
-		switch {
-		case controlReplyErr != nil:
-			err = controlReplyErr
-		case controlReply != nil:
-			var owned Reply
-			if err = json.Unmarshal(controlReply, &owned); err == nil {
-				reply = owned
-			}
-		default:
-			reply.Attempts = append(reply.Attempts, releaseStops...)
-			err = q.hydrateReply(&reply, ctx)
-		}
+		// Hydration detaches the reply from queue state under the read lock.
+		reply.Attempts = append(reply.Attempts, releaseStops...)
+		err = q.hydrateReply(&reply, ctx)
 	}
 	return reply, err
 }

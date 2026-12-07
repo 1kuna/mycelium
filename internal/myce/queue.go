@@ -1365,7 +1365,11 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		q.maintain()
 		q.settleMaintenance()
 		// Bookkeeping belongs to the tick, not to every worker or client
-		// commit: usage samples and health diagnostics, from current state.
+		// commit: usage samples and health diagnostics, from current state
+		// and the newest plan.
+		if p := q.latestPlan(); p != nil {
+			q.observePlacementHealth(p.plan, p.facts.snapshot)
+		}
 		q.usageFlush = true
 		return q.withoutQueueMutex(func() error {
 			q.detectRemainingHealth()

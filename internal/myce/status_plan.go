@@ -250,7 +250,7 @@ func (q *Queue) solvePlan(index *publishedReadIndex, contact *Queue) *publishedP
 		p.order[start.Job] = i + 1
 	}
 	p.validUntil = source.statusDeadline(p.facts.snapshot.Jobs, p.plan.Waiting)
-	p.effects = source.planEffects(p.plan, p.facts.snapshot)
+	p.effects = source.planEffects(p.plan)
 	return p
 }
 

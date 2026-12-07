@@ -91,7 +91,6 @@ func mergeOfferTurn(reply *Reply, add Reply) {
 // applyPlanEffects carries out the plan's fleet-wide actions. The caller has
 // checked that the plan was made from the current committed state.
 func (q *Queue) applyPlanEffects(p *publishedPlan) {
-	q.applyPlacementHealth(q.placementHealth(p.plan, p.facts.snapshot))
 	q.revokePreparations(p.plan)
 	q.applyStops(p.plan)
 	q.failDeadEnds(p.plan)
@@ -106,8 +105,8 @@ func (q *Queue) applyPlanEffects(p *publishedPlan) {
 
 // planEffects reports whether applyPlanEffects would change anything. The
 // caller is the plan's own detached source.
-func (q *Queue) planEffects(plan placement.Plan, snapshot placement.Snapshot) bool {
-	if len(plan.Stops) != 0 || len(q.revocations(plan)) != 0 || q.placementHealthChanges(q.placementHealth(plan, snapshot)) {
+func (q *Queue) planEffects(plan placement.Plan) bool {
+	if len(plan.Stops) != 0 || len(q.revocations(plan)) != 0 {
 		return true
 	}
 	for _, j := range q.liveJobs() {
@@ -163,10 +162,12 @@ func (q *Queue) offerPlanned(plan placement.Plan, t *offerTurn, reply *Reply) {
 	}
 }
 
-// placementHealth is the set of placement alerts the plan raises: work no
-// enabled machine can run, and deterministic environment recipe failures.
-func (q *Queue) placementHealth(plan placement.Plan, snapshot placement.Snapshot) map[string]HealthAlert {
-	active := map[string]HealthAlert{}
+func (q *Queue) observePlacementHealth(plan placement.Plan, snapshot placement.Snapshot) {
+	active := map[string]bool{}
+	observe := func(key string, alert HealthAlert) {
+		active[key] = true
+		q.observeCurrentHealth(key, true, alert)
+	}
 	readable := len(snapshot.Machines) > 0
 	for _, pm := range snapshot.Machines {
 		m := q.s.Machines[pm.ID]
@@ -181,7 +182,7 @@ func (q *Queue) placementHealth(plan placement.Plan, snapshot placement.Snapshot
 		}
 		if readable && plan.Waiting[j.ID].Kind == placement.CannotRun &&
 			!slices.ContainsFunc(snapshot.Machines, func(pm placement.Machine) bool { return toolInventoryUnknown(j, q.s.Machines[pm.ID]) }) {
-			active["target/"+j.ID] = HealthAlert{Kind: "job_target_unsatisfied", Project: j.Spec.Project, JobID: j.ID, Reason: "no_enabled_target"}
+			observe("target/"+j.ID, HealthAlert{Kind: "job_target_unsatisfied", Project: j.Spec.Project, JobID: j.ID, Reason: "no_enabled_target"})
 		}
 		for id, targets := range pj.Routes {
 			m := q.s.Machines[id]
@@ -190,41 +191,15 @@ func (q *Queue) placementHealth(plan placement.Plan, snapshot placement.Snapshot
 			}
 			for _, route := range targets {
 				if route.Barred.Code == "deterministically_failed" && route.FailedRecipe != "" {
-					active["recipe/"+id+"/"+route.FailedRecipe] = HealthAlert{Kind: "environment_recipe_failed", Host: hostID(m), Reason: "deterministic_recipe_failure"}
+					key := "recipe/" + id + "/" + route.FailedRecipe
+					observe(key, HealthAlert{Kind: "environment_recipe_failed", Host: hostID(m), Reason: "deterministic_recipe_failure"})
 				}
 			}
 		}
 	}
-	return active
-}
-
-func placementHealthKey(key string) bool {
-	return strings.HasPrefix(key, "target/") || strings.HasPrefix(key, "recipe/")
-}
-
-func (q *Queue) applyPlacementHealth(active map[string]HealthAlert) {
-	for key, alert := range active {
-		q.observeCurrentHealth(key, true, alert)
-	}
 	for key := range q.s.Health.Conditions {
-		if _, ok := active[key]; placementHealthKey(key) && !ok {
+		if (strings.HasPrefix(key, "target/") || strings.HasPrefix(key, "recipe/")) && !active[key] {
 			q.observeCurrentHealth(key, false, HealthAlert{})
 		}
 	}
-}
-
-// placementHealthChanges reports whether applyPlacementHealth would change a
-// condition.
-func (q *Queue) placementHealthChanges(active map[string]HealthAlert) bool {
-	for key := range active {
-		if !q.s.Health.Conditions[key].Active {
-			return true
-		}
-	}
-	for key, c := range q.s.Health.Conditions {
-		if _, ok := active[key]; placementHealthKey(key) && !ok && (len(c.Samples) == 0 || c.Active || !c.Since.IsZero()) {
-			return true
-		}
-	}
-	return false
 }

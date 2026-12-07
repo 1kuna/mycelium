@@ -956,15 +956,12 @@ placement_wait.go	failDeadEnds
 placement_wait.go	fanOutDispatchedHold
 placement_wait.go	planVerdict
 placement_wait.go	runsSomewhere
-planner_snapshot.go	applyPlacementHealth
 planner_snapshot.go	applyPlan
 planner_snapshot.go	applyPlanEffects
 planner_snapshot.go	concerns
 planner_snapshot.go	mergeOfferTurn
+planner_snapshot.go	observePlacementHealth
 planner_snapshot.go	offerPlanned
-planner_snapshot.go	placementHealth
-planner_snapshot.go	placementHealthChanges
-planner_snapshot.go	placementHealthKey
 planner_snapshot.go	planEffects
 portability.go	Portability
 portability.go	sortedPortabilityKeys
@@ -1387,6 +1384,7 @@ status_plan.go	awaitPlan
 status_plan.go	contextDeadline
 status_plan.go	frozenStatusContact
 status_plan.go	hold
+status_plan.go	latestPlan
 status_plan.go	pauseHold
 status_plan.go	pinStatusContact
 status_plan.go	placementPlan
