@@ -644,9 +644,10 @@ func resolveReadSubmissionJobs(s *state) {
 	}
 }
 
-// Selected receipts do not materialize retained execution payloads. A queued
-// receipt shares one live/context assembly per revision; started/terminal work
+// Selected live receipts do not materialize retained execution payloads. A
+// queued receipt shares one live/context assembly per revision; started work
 // uses just its own immutable record and the current policy/machine identities.
+// Settled receipts read their committed row (settledSource).
 func (g *readGeneration) jobInputs(ctx context.Context, id string) (state, *queueRecords, error) {
 	if err := g.chargeDecode(ctx, false, id); err != nil {
 		return state{}, nil, err
@@ -661,7 +662,7 @@ func (g *readGeneration) jobInputs(ctx context.Context, id string) (state, *queu
 		if j.FanOut != nil {
 			return g.inputs(ctx)
 		}
-		if terminal(j.State) || j.State != "queued" && j.StartedAt != nil && !jobHasVariants(j) {
+		if j.State != "queued" && j.StartedAt != nil && !jobHasVariants(j) {
 			value, err := readGet(g.root, "state").decode("state")
 			if err != nil {
 				return state{}, nil, err

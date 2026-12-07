@@ -280,9 +280,15 @@ func TestRequestBudgetBatchAndNegotiatedDeadline(t *testing.T) {
 	q, clock := fixture(t)
 	budgetHost(q, 64<<20, 2)
 	ids := make([]string, 600)
-	for i := range ids {
-		ids[i] = fmt.Sprintf("budget-job-%08d", i)
-		q.s.Jobs[ids[i]] = &Job{ID: ids[i], State: "succeeded"}
+	if err := q.update(func() error {
+		for i := range ids {
+			ids[i] = fmt.Sprintf("budget-job-%08d", i)
+			q.s.Jobs[ids[i]] = &Job{ID: ids[i], State: "succeeded"}
+			q.touchJob(ids[i])
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	data, _ := json.Marshal(WaitRequest{IDs: ids})
 	r := httptest.NewRequest("POST", "/api/wait", bytes.NewReader(data))

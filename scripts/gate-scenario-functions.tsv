@@ -1085,6 +1085,7 @@ queue_cold_records.go	coldReadRecord
 queue_cold_records.go	coldRecordCandidate
 queue_cold_records.go	compactColdRecord
 queue_cold_records.go	matches
+queue_cold_records.go	readColdQueueRecord
 queue_contact.go	acceptContactPeriod
 queue_contact.go	checkinContact
 queue_contact.go	cloneWorkerPolls
@@ -1310,6 +1311,14 @@ schedule.go	groupFits
 schedule.go	memorySizingTargetFits
 schedule.go	memorySizingTargetShapeFits
 scratch_retention.go	registerAttemptFiles
+settled_read.go	committedJob
+settled_read.go	committedRow
+settled_read.go	decodeCommittedJob
+settled_read.go	liveRecord
+settled_read.go	settledFanOut
+settled_read.go	settledJob
+settled_read.go	settledRow
+settled_read.go	settledSource
 shared_host.go	cloneSharedHost
 shared_host.go	sharedHostAdmissionHold
 shared_host.go	sharedHostAdmissionRefusal
@@ -1484,6 +1493,7 @@ wait_index.go	spec
 wait_index.go	waitFor
 wait_index.go	waitIndex
 wait_index.go	waitReasons
+wait_index.go	waitState
 wait_index.go	waitTimestamp
 wall_time.go	completionVerificationJob
 wall_time.go	maintainWallTimeLimits

@@ -127,35 +127,51 @@ func (q *Queue) JobLedger(id string, after, highWater, limit int, requestContext
 		limit = min(limit, capacity)
 	}
 
-	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
-	locked := true
-	defer func() {
-		if locked {
-			requestUnlock1()
+	var source []JobLedgerEntry
+	complete := false
+	window := func(entries []JobLedgerEntry, info *JobLedgerInfo) error {
+		n := len(entries)
+		if highWater == -1 {
+			highWater = n
 		}
-	}()
-	j := q.s.Jobs[id]
-	if j == nil && q.records != nil {
-		if r := q.s.Submissions[q.records.bindings[id]]; r != nil {
-			j = r.Job
+		if after < 0 || highWater < 0 || highWater > n || after > highWater || limit < 1 {
+			return &HTTPError{Status: 400, Code: "job_ledger_cursor_invalid", Message: "require 0 <= after <= high_water and positive limit fitting queue capacity"}
+		}
+		source = entries[after : after+min(limit, highWater-after)]
+		complete = info != nil && info.Complete
+		return nil
+	}
+	// A settled job's ledger is read from its committed row, without q.mu.
+	_, data, err := q.settledRow(requestCtx, id, false)
+	if err != nil {
+		return JobLedgerPage{}, err
+	}
+	if data != nil {
+		info, entries, err := settledLedger(requestCtx, data)
+		if err == nil {
+			err = window(entries, info)
+		}
+		if err != nil {
+			return JobLedgerPage{}, err
+		}
+	} else {
+		unlock := requestReadLock(requestCtx, &q.mu)
+		j := q.s.Jobs[id]
+		if j == nil && q.records != nil {
+			if r := q.s.Submissions[q.records.bindings[id]]; r != nil {
+				j = r.Job
+			}
+		}
+		if j == nil {
+			unlock()
+			return JobLedgerPage{}, &HTTPError{Status: 410, Code: "job_ledger_unavailable", Message: "job ledger is unknown or has expired under history retention"}
+		}
+		err := window(j.LedgerEntries, j.Ledger)
+		unlock()
+		if err != nil {
+			return JobLedgerPage{}, err
 		}
 	}
-	if j == nil {
-		return JobLedgerPage{}, &HTTPError{Status: 410, Code: "job_ledger_unavailable", Message: "job ledger is unknown or has expired under history retention"}
-	}
-	n := len(j.LedgerEntries)
-	if highWater == -1 {
-		highWater = n
-	}
-
-	if after < 0 || highWater < 0 || highWater > n || after > highWater || limit < 1 {
-		return JobLedgerPage{}, &HTTPError{Status: 400, Code: "job_ledger_cursor_invalid", Message: "require 0 <= after <= high_water and positive limit fitting queue capacity"}
-	}
-	end := after + min(limit, highWater-after)
-	source := j.LedgerEntries[after:end]
-	complete := j.Ledger != nil && j.Ledger.Complete
-	requestUnlock1()
-	locked = false
 	// Entries are immutable. Size pointed-to placement data and strings outside
 	// the queue lock before allocating the page, preserving the next cursor.
 	count := 0
@@ -168,7 +184,7 @@ func (q *Queue) JobLedger(id string, after, highWater, limit int, requestContext
 		}
 		count++
 	}
-	end = after + count
+	end := after + count
 	entries := make([]JobLedgerEntry, count)
 	copy(entries, source[:count])
 	// Timestamp pointers belong to immutable entries and are copied for callers.

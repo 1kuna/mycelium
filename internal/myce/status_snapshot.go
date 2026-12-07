@@ -992,17 +992,27 @@ func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *
 		return nil, nil, err
 	}
 	defer finish()
-	if id, err = q.resolveReadJobID(ctx, id); err != nil {
-		return nil, nil, err
-	}
-	ctx = q.pinStatusContact(ctx)
-	v, _, err := q.statusSource(ctx, id, false, false)
+	stored, err := q.settledJob(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	stored, err := v.findObservationJob(id)
-	if err != nil {
-		return nil, nil, err
+	var v *Queue
+	if stored != nil {
+		ctx = q.pinStatusContact(ctx)
+		if v, err = q.settledSource(ctx, stored); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if id, err = q.resolveReadJobID(ctx, id); err != nil {
+			return nil, nil, err
+		}
+		ctx = q.pinStatusContact(ctx)
+		if v, _, err = q.statusSource(ctx, id, false, false); err != nil {
+			return nil, nil, err
+		}
+		if stored, err = v.findObservationJob(id); err != nil {
+			return nil, nil, err
+		}
 	}
 	var read planRead
 	if stored.State == "queued" {

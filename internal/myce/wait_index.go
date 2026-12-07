@@ -2,12 +2,12 @@ package myce
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -82,8 +82,9 @@ func (i observationIntent) spec() Spec {
 }
 
 type waitStateIndex struct {
-	mu   sync.Mutex
-	jobs map[string]WaitState
+	mu        sync.Mutex
+	jobs      map[string]WaitState // live jobs
+	committed func(context.Context, string) (*Job, error)
 	// Only scalar intent and immutable policy tiers, never Job payloads. This
 	// lets observation protect production without waiting for the control lock.
 	intents    map[string]observationIntent
@@ -98,7 +99,7 @@ func (q *Queue) waitIndex() *waitStateIndex {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.waitStates == nil {
-		q.waitStates = &waitStateIndex{jobs: map[string]WaitState{}, changed: make(chan struct{}), index: q.publishedReads.Load()}
+		q.waitStates = &waitStateIndex{jobs: map[string]WaitState{}, committed: q.committedJob, changed: make(chan struct{}), index: q.publishedReads.Load()}
 		q.waitStates.policy = q.effectivePriorityPolicy()
 		for _, r := range q.s.Submissions {
 			if r.Kind == submissionBinding && r.Job != nil {
@@ -111,33 +112,21 @@ func (q *Queue) waitIndex() *waitStateIndex {
 	}
 	return q.waitStates
 }
+
+// set keeps live jobs only; a settled job's wait state is read from its
+// committed row (readContext).
 func (s *waitStateIndex) set(id string, j *Job) {
+	if j != nil {
+		s.setIntent(id, j)
+	}
 	old, exists := s.jobs[id]
-	if j == nil {
+	if j == nil || terminal(j.State) {
 		if !exists {
 			return
 		}
 		delete(s.jobs, id)
 	} else {
-		s.setIntent(id, j)
-		next := WaitState{ID: id, State: j.State, Reason: j.Reason, StartedAt: waitTimestamp(j.StartedAt), Stall: j.currentStall()}
-		if h := pauseHold(j); j.State == "paused" && h != nil {
-			// A paused job's lifecycle hold is committed fact; queued reasons
-			// come from the plan when a wait is answered (waitReasons).
-			next.Reason = holdReason(h) + "; next: " + h.Next
-		}
-		if c := j.WorkerDataCleanup; c != nil {
-			if next.Reason != "" {
-				next.Reason += "; "
-			}
-			next.Reason += "worker data cleanup: " + c.State
-		}
-		if j.State == "failed" && (!exists || old.State != "failed") {
-			next.Finding = terminalJobFinding(j)
-		} else if exists && old.State == "failed" {
-			next.Finding = old.Finding
-		}
-		next.Spec = &WaitSpec{Deadline: waitTimestamp(j.Spec.Deadline), StartBy: waitTimestamp(j.Spec.StartBy), ExpectedMinutes: j.Spec.ExpectedMinutes}
+		next := waitState(id, j)
 		if exists && old.State == next.State && old.Reason == next.Reason && reflect.DeepEqual(old.Spec, next.Spec) && reflect.DeepEqual(old.StartedAt, next.StartedAt) && reflect.DeepEqual(old.Stall, next.Stall) {
 			return
 		}
@@ -147,6 +136,26 @@ func (s *waitStateIndex) set(id string, j *Job) {
 	}
 	close(s.changed)
 	s.changed = make(chan struct{})
+}
+
+func waitState(id string, j *Job) WaitState {
+	next := WaitState{ID: id, State: j.State, Reason: j.Reason, StartedAt: waitTimestamp(j.StartedAt), Stall: j.currentStall()}
+	if h := pauseHold(j); j.State == "paused" && h != nil {
+		// A paused job's lifecycle hold is committed fact; queued reasons
+		// come from the plan when a wait is answered (waitReasons).
+		next.Reason = holdReason(h) + "; next: " + h.Next
+	}
+	if c := j.WorkerDataCleanup; c != nil {
+		if next.Reason != "" {
+			next.Reason += "; "
+		}
+		next.Reason += "worker data cleanup: " + c.State
+	}
+	if j.State == "failed" {
+		next.Finding = terminalJobFinding(j)
+	}
+	next.Spec = &WaitSpec{Deadline: waitTimestamp(j.Spec.Deadline), StartBy: waitTimestamp(j.Spec.StartBy), ExpectedMinutes: j.Spec.ExpectedMinutes}
+	return next
 }
 
 // Called under q.mu, before transaction records are discarded. Cold retained
@@ -218,8 +227,6 @@ func (s *waitStateIndex) observationPriority(id string) (int, bool) {
 	return len(s.policy.Tiers), false
 }
 func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) ([]WaitState, <-chan struct{}, bool, *publishedReadIndex, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if allocation := projectionAllocation(ctx); allocation != nil {
 		// Three fixed slices can coexist through public reply and encoding.
 		width := 3 * int64(reflect.TypeFor[WaitState]().Size())
@@ -227,30 +234,58 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 			return nil, nil, false, nil, projectionRefusal(allocation.limit - allocation.held)
 		}
 	}
-	jobs := make([]WaitState, 0, len(request.IDs))
-	changed := false
-	for _, id := range request.IDs {
-		j, ok := s.jobs[id]
-		if !ok && len(id) >= jobPrefixLength {
-			for key, candidate := range s.jobs {
-				if strings.HasPrefix(key, id) {
-					if ok {
-						return nil, nil, false, nil, &HTTPError{Status: 409, Code: "job_ambiguous", Message: "job prefix is ambiguous"}
-					}
-					j, ok = candidate, true
-				}
-			}
+	jobs := make([]WaitState, len(request.IDs))
+	var missing []int
+	s.mu.Lock()
+	wake, index := s.changed, s.index
+	for i, id := range request.IDs {
+		if j, ok := s.jobs[id]; ok {
+			jobs[i] = j
+		} else {
+			missing = append(missing, i)
 		}
-		if !ok {
+	}
+	s.mu.Unlock()
+	// Settled jobs and prefixes are answered from committed rows, outside mu.
+	// A prefix of live work then takes the live row.
+	var live []int
+	for _, i := range missing {
+		j, err := s.committed(ctx, request.IDs[i])
+		var refusal *HTTPError
+		if errors.As(err, &refusal) && refusal.Code == "job_id_ambiguous" {
+			return nil, nil, false, nil, &HTTPError{Status: 409, Code: "job_ambiguous", Message: "job prefix is ambiguous"}
+		}
+		if err != nil {
+			return nil, nil, false, nil, err
+		}
+		if j == nil {
 			return nil, nil, false, nil, &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
 		}
+		// The wait contract needs a positive revision; a settled job always
+		// answers as changed, whatever revision the caller holds.
+		jobs[i] = waitState(j.ID, j)
+		jobs[i].Revision = 1
+		if !terminal(j.State) {
+			live = append(live, i)
+		}
+	}
+	if len(live) > 0 {
+		s.mu.Lock()
+		for _, i := range live {
+			if j, ok := s.jobs[jobs[i].ID]; ok {
+				jobs[i] = j
+			}
+		}
+		s.mu.Unlock()
+	}
+	changed := false
+	for _, j := range jobs {
 		changed = changed || request.After[j.ID] != j.Revision || terminal(j.State)
 		if err := chargeProjectionValue(ctx, j); err != nil {
 			return nil, nil, false, nil, err
 		}
-		jobs = append(jobs, j)
 	}
-	return jobs, s.changed, changed, s.index, nil
+	return jobs, wake, changed, index, nil
 }
 func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, duration time.Duration) (WaitReply, *publishedReadIndex, error) {
 	// This is an HTTP transport wait, not queue/scheduler time. One bounded timer
