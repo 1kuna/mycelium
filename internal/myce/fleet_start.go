@@ -251,21 +251,26 @@ func (q *Queue) fleetStartProbeValid(h *fleetUpgradeHost, m *Machine, j *Job) bo
 	return true
 }
 
-// A never-assigned probe defers only while the plan finds its measured
-// machine short of room: its memory or cores are taken, or its owner's
-// pressure holds it. Missing telemetry, a silent or refusing worker and
-// everything else keep the ordinary path, which stops the rollout at that
-// host when the upgraded worker never starts its probe.
+// A never-assigned probe defers only while the plan finds its machine short
+// of measured room: its measured memory or its accounted cores are taken, or
+// freshly measured owner pressure holds it. Missing or stale telemetry, a
+// silent or refusing worker and everything else keep the ordinary path, which
+// stops the rollout at that host when the upgraded worker never starts its
+// probe.
 func (q *Queue) fleetStartAdmissionReason(m *Machine, j *Job) string {
 	if !fleetProbePending(j) {
 		return ""
 	}
 	q.refreshHostMemory()
+	m = cpuMachineView(m)
 	if !m.HostMemoryMeasured || m.HostMemoryError != "" || m.CPUCapacityReason != "" {
 		return ""
 	}
-	switch why := q.targetPlacementWait(j, cpuMachineView(m)); why.Code {
-	case "memory", "cores", "shared_host_pressure":
+	why := q.targetPlacementWait(j, m)
+	switch {
+	case why.Code == "memory",
+		why.Code == "cores" && m.cpuLedger && m.EffectiveCPUCores > 0,
+		why.Code == "shared_host_pressure" && m.SharedHost != nil && q.sharedPressureFresh(m) && m.SharedHostYieldReason != "":
 		return why.String()
 	}
 	return ""
