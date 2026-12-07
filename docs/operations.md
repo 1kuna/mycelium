@@ -101,8 +101,8 @@ Install takes only what it can't measure:
 | `--config PATH` | An existing installation outside the default place. |
 
 An existing installation keeps its saved settings; rerunning install upgrades it
-in place and restarts the service. A failed install changes nothing it hasn't
-written yet; fix the cause and rerun it. Settings an older installer saved as
+in place and restarts the service. If an install fails partway, fix the cause
+and rerun it; there is no automatic rollback. Settings an older installer saved as
 options, such as a cache size, stay as saved and keep reaching the service.
 
 ### Retire shared-wait registrations
