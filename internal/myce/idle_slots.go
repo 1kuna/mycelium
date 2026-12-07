@@ -19,10 +19,7 @@ type idleSeries struct {
 	key  string
 }
 
-const (
-	slotSeries = "s"
-	fitSeries  = "f" // Read retained counterfactual intervals from older queues.
-)
+const slotSeries = "s"
 
 type IdleSlotIdentity struct {
 	Host     string `json:"host"`
@@ -52,7 +49,6 @@ type SlotRefusal struct {
 	Predicate AdmissionPredicate `json:"predicate,omitempty"`
 	HoldKind  string             `json:"hold_kind,omitempty"`
 	Source    string             `json:"source,omitempty"`
-	WouldFit  string             `json:"would_fit,omitempty"`
 }
 
 // slotDemand is a job that uses the slot, and the plan's reason it isn't

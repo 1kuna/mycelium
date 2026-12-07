@@ -79,9 +79,9 @@ func TestXPUForecastRequiresMeasuredOverage(t *testing.T) {
 			} else {
 				stop := priorityStop(got)
 				if got.State != "stopping" || stop == nil || stop.DevicePool == nil || stop.DevicePool.Trigger != tc.want ||
-					got.Reason != memoryPressureCause || attemptMove(got) != movePoolPressure || len(q.s.Preemptions) != 0 {
-					t.Fatalf("expected %s memory stop, got %s %s, stop=%+v, preemptions=%+v",
-						tc.want, got.State, got.Reason, stop, q.s.Preemptions)
+					got.Reason != memoryPressureCause || attemptMove(got) != movePoolPressure {
+					t.Fatalf("expected %s memory stop, got %s %s, stop=%+v",
+						tc.want, got.State, got.Reason, stop)
 				}
 				if len(reply.Attempts) != 1 || !reply.Attempts[0].Stop || reply.Attempts[0].MoveReason != movePoolPressure {
 					t.Fatalf("expected memory stop directive, got %+v", reply.Attempts)

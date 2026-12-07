@@ -470,7 +470,6 @@ gpu_sharing.go	gpuSharingCompetingCustody
 gpu_sharing.go	observeGPUSharing
 gpu_sharing.go	recordGPUSharingRun
 gpu_sharing.go	sharingKey
-health_alerts.go	alertAttemptLoss
 health_alerts.go	detectHealth
 health_alerts.go	editHealthEvents
 health_alerts.go	healthAlertDelivery
@@ -521,7 +520,6 @@ host_health_delivery.go	beginHostHealthPreparation
 host_health_delivery.go	finishHostHealthPreparation
 host_health_delivery.go	freezeHostHealthDelivery
 host_health_delivery.go	hostHealthEvidenceValid
-host_hygiene.go	absHealth
 host_hygiene.go	hostHealthEvidenceValid
 host_hygiene.go	hostHygieneReason
 host_hygiene.go	hostHygieneReasonAt
@@ -1036,7 +1034,6 @@ queue.go	submitContext
 queue.go	successfulLeaveResult
 queue.go	traceStartup
 queue.go	unheldCopyStops
-queue.go	workerLossReason
 queue_catalog.go	catalogValue
 queue_catalog.go	durableWorkObservation
 queue_catalog.go	queueBase
@@ -1230,14 +1227,6 @@ request_budget.go	requestMemory
 request_budget.go	transportRemaining
 request_budget.go	waitDuration
 request_budget.go	withRequestBudget
-request_health.go	add
-request_health.go	applyRequestHealth
-request_health.go	band
-request_health.go	high
-request_health.go	recordClient
-request_health.go	recordRequest
-request_health.go	snapshot
-request_health.go	start
 request_memory_other.go	processMemoryHeadroom
 request_projection.go	chargeProjectionValue
 request_projection.go	projectionAllocation
@@ -1434,7 +1423,6 @@ types.go	validate
 unified_cuda_admission.go	hostHasUnifiedCUDA
 unified_cuda_admission.go	unifiedCUDA
 usage.go	accountUsage
-usage.go	deviceUsage
 usage.go	maxTime
 usage.go	minTime
 usage.go	persistUsage
