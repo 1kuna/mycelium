@@ -304,6 +304,11 @@ func replayWorkerReports(snapshot Snapshot, evidence []Machine, proof *releaseRe
 		if m.Gone || m.Suspect {
 			continue
 		}
+		// A worker stamps its memory sample when it sends it; the stamp isn't
+		// part of the captured JSON. The capture is the sample at snapshot time.
+		if m.MemoryShadow != nil {
+			m.MemoryShadow.sampledAt = snapshot.Now
+		}
 		reports = append(reports, Checkin{Machine: m, Recovering: m.Recovering, AttemptProtocol: keyedAttemptProtocol, period: time.Second})
 	}
 	slices.SortFunc(reports, func(a, b Checkin) int { return strings.Compare(a.Machine.ID, b.Machine.ID) })

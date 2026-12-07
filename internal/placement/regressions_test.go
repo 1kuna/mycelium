@@ -884,6 +884,22 @@ func TestReviewSizing(t *testing.T) {
 			t.Fatalf("%+v", got)
 		}
 	})
+	// #2467: a 63 GiB peak raised to 126 left a CUDA job "can't run
+	// anywhere" on a 98 GiB pool. R5 caps the raise at the largest pool.
+	t.Run("a memory raise is capped at the largest pool", func(t *testing.T) {
+		for _, tc := range []struct {
+			peak  float64
+			start bool
+		}{{63, true}, {120, false}} {
+			j := waiter("raised", "experiment", 20)
+			j.History = append(j.History, Run{Platform: unifiedCUDA, RAMFloor: 2 * tc.peak})
+			got := place([]Machine{unified(115, nil)}, j)
+			if tc.start && (len(got.Starts) != 1 || got.Starts[0].RAM != 115) ||
+				!tc.start && (len(got.Starts) != 0 || got.Waiting["raised"].Code != "memory_capacity") {
+				t.Fatalf("peak %g: %+v", tc.peak, got)
+			}
+		}
+	})
 	t.Run("a retry on a worker that doesn't sample is charged its lost peak", func(t *testing.T) {
 		m := Machine{ID: "c", OS: "linux", Arch: "amd64", Cores: 8, RAM: Pool{Free: 25, Capacity: 64, Declared: true}}
 		j := Job{ID: "r", Project: "p", Needs: Needs{HostRAM: 4}, Attempts: []Attempt{{Number: 1, Machine: "c", Platform: "linux/amd64/cpu/host", RAM: 4, HighWaterRAM: 26, Ended: "lost"}}}
