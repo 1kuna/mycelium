@@ -123,7 +123,6 @@ type writeUndo struct {
 	staleness      map[string]string
 	healthChanged  map[int]bool
 	inputClaims    map[string]struct{}
-	referenceAdds  map[string]bool
 	contacts       *contactTransaction
 	unreported     map[string]bool
 	networkQuiet   bool
@@ -141,7 +140,7 @@ func (q *Queue) beginWriteMember() (*writeUndo, error) {
 	}
 	// commitRecords closes these between transactions; members of one group
 	// never reach it, so each member starts its own copy-on-write state.
-	q.records.editingInputClaims, q.records.inputClaims, q.records.referenceAdds = false, nil, nil
+	q.records.editingInputClaims, q.records.inputClaims = false, nil
 	u := &writeUndo{records: old, networkQuiet: q.networkQuiet, restartService: q.restartService,
 		environments: q.environments, environmentRev: q.environmentRevision,
 		unreported: maps.Clone(q.unreported),
@@ -172,7 +171,7 @@ func (q *Queue) mergeWriteMember(g *writeUndo, m *writeUndo) *writeUndo {
 	if g == nil {
 		g = m
 		g.jobs, g.submissions, g.machines, g.catalogs = map[string]*Job{}, map[string]*submissionRecord{}, map[string]*Machine{}, map[string]catalogPrevious{}
-		g.staleness, g.healthChanged, g.inputClaims, g.referenceAdds = map[string]string{}, map[int]bool{}, map[string]struct{}{}, map[string]bool{}
+		g.staleness, g.healthChanged, g.inputClaims = map[string]string{}, map[int]bool{}, map[string]struct{}{}
 		g.contacts = &contactTransaction{before: map[string]*workerContact{}}
 	}
 	for id, v := range r.jobs {
@@ -207,11 +206,9 @@ func (q *Queue) mergeWriteMember(g *writeUndo, m *writeUndo) *writeUndo {
 	}
 	maps.Copy(g.healthChanged, r.healthChanged)
 	maps.Copy(g.inputClaims, r.inputClaims)
-	maps.Copy(g.referenceAdds, r.referenceAdds)
 	g.editingClaims = g.editingClaims || r.editingInputClaims
 	// Later members read this member's rows through the indexes, and the next
-	// beginRecords compares the counts to detect imported rows. Reference adds
-	// stay pending until the commit: only the commit phase reads them.
+	// beginRecords compares the counts to detect imported rows.
 	q.indexTouchedRecords()
 	return g
 }
@@ -222,7 +219,7 @@ func (q *Queue) installWriteGroup(g *writeUndo) {
 	r := q.records
 	r.updating = true
 	r.jobs, r.submissions, r.machines, r.catalogUndo, r.staleness = g.jobs, g.submissions, g.machines, g.catalogs, g.staleness
-	r.healthChanged, r.referenceAdds = g.healthChanged, g.referenceAdds
+	r.healthChanged = g.healthChanged
 	r.editingInputClaims = g.editingClaims
 	r.inputClaims = nil
 	if len(g.inputClaims) != 0 {
