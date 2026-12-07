@@ -5,7 +5,6 @@ package command
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -142,8 +141,6 @@ func dispatch(args []string, probe myce.MachineProbe, joiningDiscovery myce.Disc
 		return resolveNativeCommand(options)
 	case "install", "uninstall":
 		return setupCommand(args)
-	case "detect":
-		return detectCommand(ctx, options, probe)
 	case "service":
 		return serviceCommand(options)
 	case "init":
@@ -249,28 +246,6 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return node.Start(ctx, args[0], f.NArg(), explicit, os.Stdout, os.Stderr)
-}
-
-func detectCommand(ctx context.Context, args []string, probe myce.MachineProbe) error {
-	f := flag.NewFlagSet("detect", flag.ContinueOnError)
-	path := f.String("config", "", "installed worker config (no credentials read)")
-	if err := f.Parse(args); err != nil {
-		return err
-	}
-	if f.NArg() != 0 || *path == "" {
-		return errors.New("detect requires --config")
-	}
-	c, err := myce.ReadServiceConfig(*path)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := myce.SetupTimeout(ctx)
-	defer cancel()
-	d, err := myce.DetectServiceHardware(ctx, c, probe, myce.LocalGPUAccessProbe())
-	if err != nil {
-		return err
-	}
-	return json.NewEncoder(os.Stdout).Encode(d)
 }
 
 func split(v string) []string {
