@@ -3,6 +3,7 @@ package myce
 import (
 	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,14 +20,20 @@ func readMutexFixture(t testing.TB, retained int) *Queue {
 		q.s.Jobs[j.ID] = &j
 	}
 	q.mu.Unlock()
-	if err := q.update(func() error { return nil }); err != nil {
+	// Commit every row: settled reads come from committed rows.
+	if err := q.update(func() error {
+		for id := range q.s.Jobs {
+			q.touchJob(id)
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	budgetHost(q, 8<<30, 4)
 	return q
 }
 
-var readMutexPaths = []string{"/api/status", "/api/status?jobs=active", "/api/status?jobs=all&limit=8000", "/api/jobs/queued-001", "/api/jobs/running-1", "/api/jobs/retained-001"}
+var readMutexPaths = []string{"/api/status", "/api/status?jobs=active", "/api/status?jobs=all&limit=8000", "/api/jobs/queued-001", "/api/jobs/running-1", "/api/jobs/retained-001", "/api/jobs/retained-001/ledger", "/api/jobs/retained-001/logs"}
 
 // Retained history must not add queue-lock turns, and response I/O must never
 // own the queue mutex. Unlike elapsed time, these checks are independent of
@@ -55,8 +62,9 @@ func TestReadHandlersQueueMutexBound(t *testing.T) {
 			if w.Code != 200 {
 				t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
 			}
-			if holds > 1 {
-				t.Errorf("read acquired queue mutex %d times; budget 1", holds)
+			// A settled job is read from its committed row without q.mu.
+			if budget := 1 - strings.Count(path, "/retained-"); holds > budget {
+				t.Errorf("read acquired queue mutex %d times; budget %d", holds, budget)
 			}
 		})
 	}

@@ -50,6 +50,14 @@ func awaitWaitIndexBlocked(t *testing.T, ctx context.Context, index *waitStateIn
 }
 
 func TestWaitIndexCancellation(t *testing.T) {
+	// A prefix of a live job answers from the index, so a start is a change.
+	live, _ := fixture(t)
+	queued := submit(t, live, spec("experiment"))
+	before, _ := live.waitIndex().wait(t.Context(), WaitRequest{IDs: []string{queued.ID[:jobPrefixLength]}})
+	check(t, live, machine("one", "fake"), nil)
+	if after, err := live.waitIndex().wait(t.Context(), WaitRequest{IDs: []string{queued.ID[:jobPrefixLength]}, After: map[string]uint64{queued.ID: before.Jobs[0].Revision}}); err != nil || after.Jobs[0].State != "running" || after.Jobs[0].Revision == before.Jobs[0].Revision {
+		t.Fatal("prefix wait missed a live change", before, after, err)
+	}
 	q, _ := fixture(t)
 	j := submit(t, q, spec("experiment"))
 	// Create the notification channel inside the bubble; queue persistence

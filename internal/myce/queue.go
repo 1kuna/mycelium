@@ -2225,27 +2225,23 @@ type Log struct {
 
 func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context) ([]Log, error) {
 	requestCtx := requestContext(requestContexts)
-
-	unlock := requestReadLock(requestCtx, &q.mu)
-	if q.s.Jobs[id] == nil {
-		jobs := []*Job{}
-		for _, j := range q.s.Jobs {
-			jobs = append(jobs, j)
-		}
-		j, err := FindJob(jobs, id)
-		if err != nil {
-			unlock()
-			return nil, err
-		}
-		id = j.ID
+	// Log settings come from the job's committed row, never under q.mu.
+	_, data, err := q.committedJob(requestCtx, id)
+	if err != nil {
+		return nil, err
 	}
-	job := q.s.Jobs[id]
+	if data == nil {
+		_, err = FindJob(nil, id)
+		return nil, err
+	}
+	job, err := decodeReadJob(data)
+	if err != nil {
+		return nil, err
+	}
 	if job.Spec.Logs == "none" {
-		unlock()
 		return []Log{}, nil
 	}
 	text := job.EnvironmentFailureLog
-	unlock()
 
 	// The existing read-only WAL connection leaves the writer available
 	// while reading log payloads. Keep the page and any synthetic sequence
@@ -2255,7 +2251,7 @@ func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context)
 		return nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(requestCtx, "SELECT seq,attempt,text FROM logs WHERE job=? AND seq>? ORDER BY seq LIMIT 256", id, after)
+	rows, err := tx.QueryContext(requestCtx, "SELECT seq,attempt,text FROM logs WHERE job=? AND seq>? ORDER BY seq LIMIT 256", job.ID, after)
 	if err != nil {
 		return nil, err
 	}
@@ -2273,7 +2269,7 @@ func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context)
 	}
 	if text != "" && len(out) < 256 {
 		var seq int64
-		if err := tx.QueryRowContext(requestCtx, "SELECT COALESCE(MAX(seq),0)+1 FROM logs WHERE job=?", id).Scan(&seq); err != nil {
+		if err := tx.QueryRowContext(requestCtx, "SELECT COALESCE(MAX(seq),0)+1 FROM logs WHERE job=?", job.ID).Scan(&seq); err != nil {
 			return nil, err
 		}
 		if seq > after {

@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -105,8 +106,8 @@ func ledgerAttempt(j *Job, kind, reason string) JobLedgerEntry {
 	return JobLedgerEntry{Attempt: j.Attempt, Machine: j.Machine, Session: j.Session, Kind: kind, Reason: reason, State: j.State}
 }
 
-// JobLedger copies only a bounded page under the lock. Encoding/network I/O is
-// outside it. highWater == -1 begins a snapshot (including an empty snapshot).
+// JobLedger pages one job's committed ledger. highWater == -1 begins a
+// snapshot (including an empty snapshot).
 func (q *Queue) JobLedger(id string, after, highWater, limit int, requestContexts ...context.Context) (JobLedgerPage, error) {
 	requestCtx := requestContext(requestContexts)
 	requestCtx, finishBudget, budgetErr := q.requestBudgets.projectionContext(requestCtx)
@@ -127,76 +128,40 @@ func (q *Queue) JobLedger(id string, after, highWater, limit int, requestContext
 		limit = min(limit, capacity)
 	}
 
-	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
-	locked := true
-	defer func() {
-		if locked {
-			requestUnlock1()
-		}
-	}()
-	j := q.s.Jobs[id]
-	if j == nil && q.records != nil {
-		if r := q.s.Submissions[q.records.bindings[id]]; r != nil {
-			j = r.Job
-		}
+	// The ledger is read from the job's committed row, never under q.mu.
+	data, err := q.readColdQueueRecord(requestCtx, "jobs/"+id)
+	if err == nil && data == nil {
+		err = &HTTPError{Status: 410, Code: "job_ledger_unavailable", Message: "job ledger is unknown or has expired under history retention"}
+	} else if err == nil {
+		data, err = expandJobRecord(data)
 	}
-	if j == nil {
-		return JobLedgerPage{}, &HTTPError{Status: 410, Code: "job_ledger_unavailable", Message: "job ledger is unknown or has expired under history retention"}
+	var j Job
+	if err == nil {
+		err = json.Unmarshal(data, &j)
+	}
+	if err != nil {
+		return JobLedgerPage{}, err
 	}
 	n := len(j.LedgerEntries)
 	if highWater == -1 {
 		highWater = n
 	}
-
 	if after < 0 || highWater < 0 || highWater > n || after > highWater || limit < 1 {
 		return JobLedgerPage{}, &HTTPError{Status: 400, Code: "job_ledger_cursor_invalid", Message: "require 0 <= after <= high_water and positive limit fitting queue capacity"}
 	}
-	end := after + min(limit, highWater-after)
-	source := j.LedgerEntries[after:end]
-	complete := j.Ledger != nil && j.Ledger.Complete
-	requestUnlock1()
-	locked = false
-	// Entries are immutable. Size pointed-to placement data and strings outside
-	// the queue lock before allocating the page, preserving the next cursor.
-	count := 0
-	for i := range source {
-		if err := chargeProjectionValue(requestCtx, source[i]); err != nil {
-			if count == 0 {
+	// Size the page before encoding it, preserving the next cursor.
+	entries := append([]JobLedgerEntry{}, j.LedgerEntries[after:after+min(limit, highWater-after)]...)
+	for i := range entries {
+		if err := chargeProjectionValue(requestCtx, entries[i]); err != nil {
+			if i == 0 {
 				return JobLedgerPage{}, err
 			}
+			entries = entries[:i]
 			break
 		}
-		count++
 	}
-	end = after + count
-	entries := make([]JobLedgerEntry, count)
-	copy(entries, source[:count])
-	// Timestamp pointers belong to immutable entries and are copied for callers.
-	for i := range entries {
-		if entries[i].Resize != nil {
-			resize := *entries[i].Resize
-			entries[i].Resize = &resize
-		}
-		if entries[i].WorkLearning != nil {
-			change := *entries[i].WorkLearning
-			entries[i].WorkLearning = &change
-		}
-		if entries[i].Placement != nil {
-			p := *entries[i].Placement
-			p.Devices = slices.Clone(p.Devices)
-			p.LimitedBy = slices.Clone(p.LimitedBy)
-			entries[i].Placement = &p
-		}
-		if entries[i].CustodyStart != nil {
-			at := *entries[i].CustodyStart
-			entries[i].CustodyStart = &at
-		}
-		if entries[i].CustodyEnd != nil {
-			at := *entries[i].CustodyEnd
-			entries[i].CustodyEnd = &at
-		}
-	}
-	return JobLedgerPage{JobID: id, Complete: complete, HighWater: highWater, Next: end, HasMore: end < highWater, Entries: entries}, nil
+	end := after + len(entries)
+	return JobLedgerPage{JobID: id, Complete: j.Ledger != nil && j.Ledger.Complete, HighWater: highWater, Next: end, HasMore: end < highWater, Entries: entries}, nil
 }
 
 func (c Client) JobLedger(ctx context.Context, id string, after, highWater, limit int) (JobLedgerPage, error) {

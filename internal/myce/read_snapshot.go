@@ -645,23 +645,25 @@ func resolveReadSubmissionJobs(s *state) {
 }
 
 // Selected receipts do not materialize retained execution payloads. A queued
-// receipt shares one live/context assembly per revision; started/terminal work
-// uses just its own immutable record and the current policy/machine identities.
-func (g *readGeneration) jobInputs(ctx context.Context, id string) (state, *queueRecords, error) {
-	if err := g.chargeDecode(ctx, false, id); err != nil {
-		return state{}, nil, err
-	}
-	selected := readGet(g.root, "jobs/"+id)
-	if selected != nil {
+// receipt shares one live/context assembly per revision; started work and a
+// settled job's committed row use the current policy/machine identities.
+func (g *readGeneration) jobInputs(ctx context.Context, id string, settled *Job) (state, *queueRecords, error) {
+	j := settled
+	if selected := readGet(g.root, "jobs/"+id); j == nil && selected != nil {
+		if err := g.chargeDecode(ctx, false, id); err != nil {
+			return state{}, nil, err
+		}
 		value, err := selected.decode("jobs/" + id)
 		if err != nil {
 			return state{}, nil, err
 		}
-		j := value.(*Job)
+		j = value.(*Job)
+	}
+	if j != nil {
 		if j.FanOut != nil {
 			return g.inputs(ctx)
 		}
-		if terminal(j.State) || j.State != "queued" && j.StartedAt != nil && !jobHasVariants(j) {
+		if j == settled || j.State != "queued" && j.StartedAt != nil && !jobHasVariants(j) {
 			value, err := readGet(g.root, "state").decode("state")
 			if err != nil {
 				return state{}, nil, err
@@ -890,12 +892,12 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 		retained: len(q.s.Jobs), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
 }
 
-func (capture *committedReadCapture) readQueue(ctx context.Context, id string, readAt time.Time) (*Queue, error) {
+func (capture *committedReadCapture) readQueue(ctx context.Context, id string, settled *Job, readAt time.Time) (*Queue, error) {
 	return capture.detachedQueue(ctx, readAt, func(g *readGeneration) (state, *queueRecords, error) {
 		if id == "" {
 			return g.inputs(ctx)
 		}
-		return g.jobInputs(ctx, id)
+		return g.jobInputs(ctx, id, settled)
 	})
 }
 
@@ -1030,70 +1032,6 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		source.s.Machines[key] = &copy
 	}
 	return source, nil
-}
-
-// Prefix resolution walks the immutable key range outside q.mu. Cache/commit
-// fences still recheck the resolved exact ID before publishing a receipt.
-func (q *Queue) resolveReadJobID(ctx context.Context, id string) (string, error) {
-	if index := q.readIndex(ctx); index != nil {
-		resolved, err := resolveReadIndex(ctx, index.root, id)
-		// Offline import/test callers can install unpublished jobs. Preserve
-		// that path only while the writer is free; an unknown or ambiguous ID
-		// is answered from committed state rather than waiting for a writer.
-		if err == nil || !q.unpublishedRecords() {
-			return resolved, err
-		}
-	}
-	if err := admitObservationProjection(ctx); err != nil {
-		return "", err
-	}
-	unlock, err := requestObservationLock(ctx, &q.mu)
-	if err != nil {
-		return "", err
-	}
-	root := q.readRoot
-	imported := q.records != nil && q.records.jobCount != len(q.s.Jobs)
-	if root == nil || imported {
-		j, e := q.findObservationJob(id)
-		unlock()
-		if e != nil {
-			return "", e
-		}
-		return j.ID, nil
-	}
-	unlock()
-	return resolveReadIndex(ctx, root, id)
-}
-
-func resolveReadIndex(ctx context.Context, root *readNode, id string) (string, error) {
-	if readGet(root, "jobs/"+id) != nil {
-		return id, nil
-	}
-	var matches []*Job
-	if len(id) >= jobPrefixLength {
-		prefix := "jobs/" + id
-		var visit func(*readNode)
-		visit = func(n *readNode) {
-			if n == nil {
-				return
-			}
-			if n.key >= prefix {
-				visit(n.left)
-			}
-			if strings.HasPrefix(n.key, prefix) {
-				matches = append(matches, &Job{ID: strings.TrimPrefix(n.key, "jobs/")})
-			}
-			if n.key < prefix || strings.HasPrefix(n.key, prefix) {
-				visit(n.right)
-			}
-		}
-		visit(root)
-	}
-	j, err := FindJob(matches, id)
-	if err != nil {
-		return "", err
-	}
-	return j.ID, ctx.Err()
 }
 
 // The immutable input cache belongs to the queue. Charge its cold decode before

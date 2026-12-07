@@ -126,7 +126,7 @@ func TestReadSnapshotKeyedCompletionClearsLiveReference(t *testing.T) {
 		if visited != sample.want {
 			t.Fatal("reference liveness changed in the wrong generation", visited, sample.want)
 		}
-		live, _, err := sample.generation.jobInputs(context.Background(), queued.ID)
+		live, _, err := sample.generation.jobInputs(context.Background(), queued.ID, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
