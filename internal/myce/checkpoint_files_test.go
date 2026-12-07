@@ -213,13 +213,11 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 			w := Worker{Client: Client{URL: server.URL, Token: "test"}, Machine: machine(j.Machine, "fake")}
 			s := &workerStore{dir: spool, fileProgress: checkpointIO[int64]{timeout: -1}}
 			err := w.observeRunningFileCheckpoint(ctx, s, j)
-			wantAlerts := 0
 			if refused {
 				var response *HTTPError
 				if !errors.As(err, &response) || response.Status != tc.status || response.Code != tc.code {
 					t.Fatalf("expected HTTP %d %s, got %v", tc.status, tc.code, err)
 				}
-				wantAlerts = 1
 			} else if !errors.Is(err, errCheckpointMirrorPending) || firstStatus.Load() != int32(tc.status) || !resumed.Load() {
 				t.Fatalf("expected HTTP %d %s and a PATCH at offset %d after HEAD, got status %d, resumed=%t, error=%v",
 					tc.status, tc.code, tc.offset, firstStatus.Load(), resumed.Load(), err)
@@ -230,7 +228,10 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 			}
 			q.mu.Lock()
 			defer q.mu.Unlock()
-			requireIncident(t, q, "staging_cache_refused", "cache/"+j.Machine, wantAlerts, refused)
+			// The machine row carries the worker's refusal.
+			if got := q.s.Machines[j.Machine].FileTransfer.State == fileTransferRefused; got != refused {
+				t.Fatalf("machine file transfer refused=%t, want %t", got, refused)
+			}
 		})
 	}
 }

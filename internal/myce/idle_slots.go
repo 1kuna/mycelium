@@ -135,49 +135,46 @@ func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool,
 	return e
 }
 
+// AdmissionPredicate is a slot refusal's code: a policy hold below, or the
+// plan's reason code for the first waiting job.
+type AdmissionPredicate string
+
 const (
-	predicateSlotHostMemory   AdmissionPredicate = "host_memory"
-	predicateSlotDeviceMemory AdmissionPredicate = "device_memory"
-	predicateSlotCPU          AdmissionPredicate = "cpu_allowance"
-	predicateSlotPreparation  AdmissionPredicate = "environment_preparation"
-	predicateSlotInputCache   AdmissionPredicate = "shared_input_cache"
-	predicateSlotPoolCustody  AdmissionPredicate = "memory_pool_custody"
+	predicateDeviceAdmission    AdmissionPredicate = "device_admission"
+	predicateLeaving            AdmissionPredicate = "leaving"
+	predicateMaintenance        AdmissionPredicate = "maintenance"
+	predicateSharedHostProfile  AdmissionPredicate = "shared_host_profile"
+	predicateSharedHostPressure AdmissionPredicate = "shared_host_pressure"
+	predicateStorageRoot        AdmissionPredicate = "storage_root"
 )
 
+// refusalCause is the family of a code the planner or its adapter emits.
 func refusalCause(p AdmissionPredicate) string {
 	switch p {
 	case "":
 		return ""
-	case predicateSlotHostMemory, predicateSlotDeviceMemory, predicateSlotPoolCustody, predicateWorkerMemoryContract, predicateLaunchCapacity, "memory_capacity",
-		"device_budget", "aggregate_host_allowance", "configured_host_allowance", "live_host_ram", "live_host_growth",
-		"live_gpu_memory", memoryWaitReason, "exploratory_capacity_unavailable", "custodian_ledger_read_failed",
+	case "memory_capacity", "memory_pool_custody", "device_budget", "aggregate_host_allowance", "configured_host_allowance", "live_host_ram",
+		"live_host_growth", "live_gpu_memory", memoryWaitReason, "exploratory_capacity_unavailable", "custodian_ledger_read_failed",
 		"exploratory_host_memory_unavailable", "exploratory_memory_room":
 		return "memory"
-	case predicateCPUCeiling, predicateSlotCPU, "aggregate_cpu_allowance", "shared_cpu_controller":
+	case "aggregate_cpu_allowance", "shared_cpu_controller":
 		return "cpu"
-	case predicateDiskHeadroom:
+	case "disk_headroom":
 		return "scratch_disk"
-	case predicateSlotInputCache:
+	case "shared_input_cache":
 		return "staging"
-	case predicateStorageRoot, predicateCheckpoint, "checkpoint_root":
+	case predicateStorageRoot, "checkpoint", "checkpoint_root":
 		return "nas_storage"
-	case predicatePreparationActive, predicatePreparationStopping, predicateSlotPreparation, predicateEnvironmentFailure,
-		predicateCleanup, predicateReleasePending, predicateStartupRelease, predicateAttemptReports, predicateRecovering, "attempt_release":
+	case "environment_preparation", "cleanup", "release_pending", "startup_release", "attempt_release":
 		return "preparation"
-	case predicateLeaving, predicateMaintenance, predicateDeviceAdmission, predicateAvailability, predicateSharedHostPressure, hostMaintenanceJobHold:
+	case predicateMaintenance, predicateDeviceAdmission, "availability", predicateSharedHostPressure, hostMaintenanceJobHold:
 		return "drain_maintenance"
-	case predicateAllowedMachine, predicateCheckpointTarget, predicateCPUFallback, predicateCardGroup,
-		predicateExtensionCandidates, predicateEnvironment, predicateTargetMismatch,
-		predicateModelFence, predicateModelProject, predicateNativeNetwork, predicateTools,
-		predicateVariantParity, predicateSharedHostProfile:
+	case checkpointTargetHold, "environment", "native_network", "tools", predicateSharedHostProfile:
 		return "target_portability"
-	case predicateBatchSlot, predicateExistingAssignment, predicateHostBackfill, predicateMachineCapacity,
-		predicatePlacementElsewhere, predicatePreemptionPlacement, predicateProductionAdmission, predicateProjectCapacity,
-		predicateReservation, predicateHostCooldown, predicateSelectionOrder, predicateYieldPlacement,
-		"local_device_reservation", "local_max_jobs":
+	case "production_admission", "reservation", hostAvoidanceHold, "local_device_reservation", "local_max_jobs":
 		return "fairness"
 	default:
-		// Preserve a new predicate verbatim until it can be assigned a family.
+		// Preserve a new code verbatim until it can be assigned a family.
 		return string(p)
 	}
 }

@@ -119,9 +119,3 @@ a new submission key frees nothing.
 
 Worker `file_transfer_outcome.state` is `1` for pending, `2` for failed and
 `3` for refused. `http_status` and `code` record the response when available.
-A refused outcome can open `staging_cache_refused`.
-
-## Generated field inventory
-
-Run `go run ./cmd/statusdoc` from the repository root to render the declared JSON
-fields from the Go types. A field may be absent in a projected or redacted reply.
