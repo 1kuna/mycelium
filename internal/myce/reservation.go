@@ -140,6 +140,7 @@ func (q *Queue) acquireReservation(request ReservationRequest) (Reservation, err
 		q.s.Reservations = map[string]Reservation{}
 	}
 	q.s.Reservations[o.ID] = out
+	q.reservationsChanged = true
 	return out, nil
 }
 
@@ -170,10 +171,40 @@ func (q *Queue) releaseReservation(r Reservation, reason string) {
 	now := q.clock.Now()
 	r.ReleasedAt, r.ReleaseReason, r.Revision = &now, reason, r.Revision+1
 	q.s.Reservations[r.ID] = r
+	q.reservationsChanged = true
 }
 
 const reservationStopCause = "validation_reservation_withdrawal"
 
+// A queued bound job's unready reservation expires at the end of its lifetime.
+func (q *Queue) reservationExpires(r Reservation, j *Job, now time.Time) bool {
+	return r.ExpiredAt == nil && r.ReadyAt == nil && !now.Before(r.ExpiresAt) && j != nil && j.State == "queued" && !q.reservationCleanupPending(r, j)
+}
+
+// The time half: lifetime expiry, and the lost-job backstop.
+func (q *Queue) expireReservations(now time.Time) (changed bool) {
+	for _, r := range q.s.Reservations {
+		if r.ReleasedAt != nil || now.Before(r.ExpiresAt) {
+			continue
+		}
+		j := q.retainedJob(r.Job)
+		if q.reservationExpires(r, j, now) {
+			r.ExpiredAt = &now
+			r.Revision++
+			q.s.Reservations[r.ID] = r
+			changed = true
+		}
+		if j == nil && !q.reservationCleanupPending(r, j) {
+			q.releaseReservation(r, "maximum lifetime elapsed (lost-job backstop); bound job absent and no retained execution custody")
+			changed = true
+		}
+	}
+	q.reservationsChanged = q.reservationsChanged || changed
+	return changed
+}
+
+// The state half: a reservation becomes ready, releases with its terminal
+// job, and withdraws unstarted offers it no longer allows.
 func (q *Queue) maintainReservations() {
 	now := q.clock.Now()
 	for _, r := range q.s.Reservations {
@@ -190,21 +221,12 @@ func (q *Queue) maintainReservations() {
 				}
 			}
 		}
-		if r.ExpiredAt == nil && r.ReadyAt == nil {
-			if !now.Before(r.ExpiresAt) && j != nil && j.State == "queued" && !q.reservationCleanupPending(r, j) {
-				r.ExpiredAt = &now
-				r.Revision++
-				q.s.Reservations[r.ID] = r
-			} else if len(q.reservationPending(r)) == 0 || j != nil && j.StartedAt != nil {
-				r.ReadyAt = &now
-				q.s.Reservations[r.ID] = r
-			}
+		if r.ExpiredAt == nil && r.ReadyAt == nil && !q.reservationExpires(r, j, now) && (len(q.reservationPending(r)) == 0 || j != nil && j.StartedAt != nil) {
+			r.ReadyAt = &now
+			q.s.Reservations[r.ID] = r
 		}
-		switch {
-		case j != nil && terminal(j.State) && !q.reservationCleanupPending(r, j):
+		if j != nil && terminal(j.State) && !q.reservationCleanupPending(r, j) {
 			q.releaseReservation(r, "bound job terminal and all attempts and preparations physically released")
-		case j == nil && !now.Before(r.ExpiresAt) && !q.reservationCleanupPending(r, j):
-			q.releaseReservation(r, "maximum lifetime elapsed (lost-job backstop); bound job absent and no retained execution custody")
 		}
 	}
 	// Reuse maintenance's planned, no-retry-charge withdrawal of unstarted

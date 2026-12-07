@@ -172,7 +172,9 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 		}
 	}
 	err := q.updateRequest(ctx, func() error {
-		q.maintainGate(q.launchPlanningMatters(l))
+		if l.Kind == "batch" {
+			q.applyJobTimer(l.Key)
+		}
 		q.refreshHostMemory()
 		if l.Kind == "batch" {
 			attempt, err := strconv.Atoi(l.Attempt)
@@ -351,19 +353,6 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 	}
 	conflict.log()
 	return conflict
-}
-
-// Planning never creates the exact job, slot or preparation attempt a stale
-// request names, so a missing one refuses either way. An undemanded
-// preparation has no tier to compare: plan.
-func (q *Queue) launchPlanningMatters(l HostLaunch) bool {
-	switch l.Kind {
-	case "batch":
-		j := q.s.Jobs[l.Key]
-		return j != nil && q.gatePlanningMatters(j.Spec)
-	}
-	p, ok := q.s.PreparationPlans[l.Attempt]
-	return ok && (p.Spec == nil || q.gatePlanningMatters(*p.Spec))
 }
 
 // Accelerator setup uses the selected card. Previously persisted device

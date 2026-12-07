@@ -19,15 +19,14 @@ type queueWriter struct {
 }
 
 type writeRequest struct {
-	ctx             context.Context
-	fn              func() error
-	committed       func()
-	cancelWait      bool // An upload request: cancellation before its turn skips it.
-	observationOnly bool
-	available       bool         // Checkpoint availability, probed by the caller.
-	state           atomic.Int32 // writeWaiting, writeTaken or writeAbandoned
-	err             error
-	done            chan struct{}
+	ctx        context.Context
+	fn         func() error
+	committed  func()
+	cancelWait bool         // An upload request: cancellation before its turn skips it.
+	available  bool         // Checkpoint availability, probed by the caller.
+	state      atomic.Int32 // writeWaiting, writeTaken or writeAbandoned
+	err        error
+	done       chan struct{}
 }
 
 const (
@@ -46,10 +45,6 @@ func (q *Queue) updateRequest(ctx context.Context, fn func() error) error {
 }
 
 func (q *Queue) updateTransaction(ctx context.Context, fn func() error, cancelWait bool, committed func()) error {
-	return q.updateTransactionMode(ctx, fn, cancelWait, committed, false)
-}
-
-func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, cancelWait bool, committed func(), observationOnly bool) error {
 	if q.stopping.Load() {
 		return queueStopping()
 	}
@@ -61,14 +56,14 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, canc
 	// Probe on the caller's goroutine, never inside the writer: a probe may be
 	// slow or itself submit a write.
 	available := true
-	if !q.simulation && !observationOnly && q.sharedWriter == nil {
+	if !q.simulation && q.sharedWriter == nil {
 		if q.checkpointProbe != nil {
 			available = q.checkpointProbe()
 		} else {
 			available = q.recentCheckpointAvailability()
 		}
 	}
-	r := &writeRequest{ctx: ctx, fn: fn, committed: committed, cancelWait: cancelWait, observationOnly: observationOnly, available: available, done: make(chan struct{})}
+	r := &writeRequest{ctx: ctx, fn: fn, committed: committed, cancelWait: cancelWait, available: available, done: make(chan struct{})}
 	w := &q.writer
 	q.mu.waiting.Add(1) // Queue progress counts requests waiting for the writer.
 	w.mu.Lock()
@@ -163,6 +158,10 @@ func (q *Queue) rollbackWrite(u *writeUndo) {
 	q.rollbackRecords(u.records)
 	q.hostMemoryLedgers = nil // Never retain diagnostic inputs from an aborted writer.
 	q.maintenance = &queueMaintenance{}
+	for id := range u.unreported {
+		q.markMachineTimer(id)
+	}
+	q.reservationsChanged = true
 }
 
 // Fold a committed member's journal into the group's, keeping first touches.
@@ -250,48 +249,31 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	defer func() { q.maintenance = nil; q.contactTransaction = nil }()
 	// Usage samples wait in memory for the maintenance tick's commit. A group
 	// that fails drops only the samples its own members accounted.
-	if q.simulation {
-		q.usageWrites = nil
-	}
 	usageStart := len(q.usageWrites)
+	var audit func() error
+	var g *writeUndo
+	var applied []*writeRequest
+	timed := false
+	begin := func() (*writeUndo, error) {
+		u, err := q.beginWriteMember()
+		if err == nil && audit == nil && auditQueueRecords != nil {
+			audit = auditQueueRecords(q)
+		}
+		return u, err
+	}
 	// Each member is its own transaction at its own clock reading: its own
 	// cancellation, checkpoint probe, usage accounting, maintenance pass and
 	// frozen qualification predicates. Nothing one member computed is a fence
 	// for the next, and each sees the members before it as committed; only
 	// the SQLite commit is shared.
 	enter := func(r *writeRequest) func() {
-		if !r.observationOnly {
-			q.nasAvailable = r.available
-		}
+		q.nasAvailable = r.available
 		q.maintenance = &queueMaintenance{}
 		q.placementRev++
 		done := q.memoizeExtensionQualifications(nil)
-		if !r.observationOnly {
-			q.accountUsage(q.clock.Now())
-		}
+		q.accountUsage(q.clock.Now())
 		return done
 	}
-	if q.simulation {
-		for _, r := range pending {
-			if !take(r) {
-				continue
-			}
-			// Simulation aborts on any error; it never resumes a failed mutation.
-			done := enter(r)
-			if r.err = r.fn(); r.err == nil {
-				q.settleMaintenance()
-				if r.committed != nil {
-					r.committed()
-				}
-			}
-			done()
-		}
-		return
-	}
-	var audit func() error
-	var g *writeUndo
-	var applied []*writeRequest
-	observationOnly := true
 	for _, r := range pending {
 		if !take(r) {
 			continue
@@ -306,13 +288,24 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 				continue
 			}
 		}
-		u, err := q.beginWriteMember()
+		// Time-driven changes come due at the group's clock reading, as their
+		// own member, before any request reads the rows they change.
+		if now := q.clock.Now(); !timed && q.timersDue(now) {
+			if u, err := begin(); err == nil {
+				q.nasAvailable = r.available
+				q.maintenance = &queueMaintenance{}
+				q.placementRev++
+				q.applyTimers(now)
+				q.settleMaintenance()
+				g = q.mergeWriteMember(g, u)
+				q.fileReferenceRevision++
+			}
+		}
+		timed = true
+		u, err := begin()
 		if err != nil {
 			r.err = err
 			continue
-		}
-		if audit == nil && auditQueueRecords != nil {
-			audit = auditQueueRecords(q)
 		}
 		usageRows := len(q.usageWrites)
 		done := enter(r)
@@ -322,8 +315,9 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		if err == nil && q.stopping.Load() {
 			err = queueStopping()
 		}
-		if err == nil && !r.observationOnly {
+		if err == nil {
 			q.settleMaintenance()
+			q.applyTouchedTimers()
 		}
 		done()
 		if err != nil {
@@ -337,7 +331,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		// before the group no longer matches the rows this member changed.
 		q.fileReferenceRevision++
 		applied = append(applied, r)
-		observationOnly = observationOnly && r.observationOnly
 	}
 	if g == nil {
 		return
@@ -349,7 +342,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		err = audit()
 	}
 	if err == nil {
-		err = q.persistUsage(observationOnly)
+		err = q.persistUsage()
 	}
 	if err != nil {
 		q.rollbackWrite(g)
@@ -370,7 +363,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	q.publishWaitRows()
 	q.commitRecords()
 	q.publishFleetQueueInstructionGate()
-	if !observationOnly && q.idleHistory.path != "" {
+	if q.idleHistory.path != "" {
 		q.idleRevision++
 		idle = idleCapture{index: q.publishedReads.Load(), revision: q.idleRevision}
 	}

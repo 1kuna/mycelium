@@ -248,6 +248,11 @@ type Queue struct {
 	restartUntil    time.Time
 	unreported      map[string]bool
 	networkQuiet    bool
+	contactTimers   map[string]bool // contactMu; machines whose loss timeout may have shortened.
+	// The earliest unreleased reservation's lifetime end; recomputed when
+	// reservationsChanged.
+	reservationDue      time.Time
+	reservationsChanged bool
 	// rankReclaimPausing names a job a pause request is pausing, so the
 	// maintenance that request runs first can't reclaim room for it.
 	rankReclaimPausing string
@@ -588,6 +593,9 @@ func (q *Queue) SetLossTimeouts(production, deadline, experiment time.Duration) 
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.lossTimeouts = [3]time.Duration{production, deadline, experiment}
+	for id := range q.s.Machines {
+		q.markMachineTimer(id)
+	}
 	q.republishReads()
 	return nil
 }
@@ -1272,54 +1280,25 @@ func (q *Queue) fleetQuiet(now time.Time, includePending bool) bool {
 	return q.s.NetworkRecoveryAt.IsZero() && active > 0 && (healthy == 0 || healthy*2 < active && now.Sub(q.s.LastWorkerContact) >= quietFor)
 }
 
-// Run time/custody fences before offering work. Later mutations close only
-// affected relations; the transaction settles them again before persistence.
+// maintain is the state half of maintenance: decisions that follow from the
+// fleet's facts, run once per transaction before it offers work. The clock
+// half runs as timers at the start of the write group (queue_timers.go).
+// Later mutations close only affected relations; the transaction settles them
+// again before persistence.
 func (q *Queue) maintain() {
-	q.maintainPass(true)
-}
-
-// An exact launch or Started gate needs every time and custody fence fresh.
-// The fleet-wide planning pass (release planning for the waiting set, display
-// reasons) is what grows with the waiting set (#2179), and it changes a gate's
-// outcome only by preempting the gate's own attempt for strictly higher-tier
-// demand. Without such
-// demand the gate runs fences only; its other planning lands at the next
-// check-in, tick or submission.
-func (q *Queue) maintainGate(plan bool) {
-	if plan {
-		q.maintain()
-		return
-	}
-	q.maintainPass(false)
-}
-
-func (q *Queue) gatePlanningMatters(attempt Spec) bool {
-	for _, j := range q.liveJobs() {
-		if j.State == "queued" && q.comparePriority(attempt, j.Spec) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (q *Queue) maintainPass(plan bool) {
 	if q.stopping.Load() {
 		return
 	}
-	// A fence-only pass satisfies a later fence-only request; a planning
-	// request in the same transaction still runs the complete pass.
-	if q.maintenance != nil && q.maintenance.ran && (q.maintenance.planned || !plan) {
+	if q.maintenance == nil {
+		q.maintenance = &queueMaintenance{}
+		defer func() { q.maintenance = nil }()
+	}
+	if q.maintenance.passed {
 		q.settleMaintenance()
 		return
 	}
-	if q.maintenance == nil {
-		defer func() { q.maintenance = nil }()
-	}
 	defer q.memoizeExtensionQualifications(nil)()
-	q.beginMaintenance()
-	q.maintenance.planned = plan
-	q.expireInventoryObservations()
-	q.maintainWallTimeLimits()
+	q.maintenance.passed = true
 	q.maintainFleetUpdates()
 	q.maintainFileExpiry()
 	q.maintainHostMaintenance()
@@ -1329,111 +1308,35 @@ func (q *Queue) maintainPass(plan bool) {
 	q.maintainExtensionQualifications()
 	now := q.clock.Now()
 	for _, j := range q.liveJobs() {
-		if j.State == "queued" {
-			continue
-		}
 		if j.State == "running" || j.State == "stopping" {
 			q.retainRelease(j)
 		}
 	}
 	for _, m := range q.s.Machines {
-		if a := machineAvailability(m); a != nil && a.Available && (a.Mode == "daily" || a.Signals.Laptop) && !hostAvailabilityFresh(m, now) {
-			q.touchMachine(m.ID)
-			a.Available = false
-			a.Reason = ownerSignalsStale
-		}
 		q.withdrawUnavailable(m)
 	}
-	for machine, release := range q.s.BatchReleases {
-		if !now.Before(release.Until) {
-			delete(q.s.BatchReleases, machine)
+	for id := range q.s.WorkerHandovers {
+		if m := q.s.Machines[id]; m != nil {
+			q.retainWorkerHandover(m)
 		}
 	}
+	// This request's own report can end a quiet spell. Rows held by it are
+	// still due.
 	q.networkQuiet = q.fleetQuiet(now, true)
-	for _, m := range q.s.Machines {
-		unreported := q.unreported[m.ID]
-		if q.retainWorkerHandover(m) {
-			continue // Service replacement cannot turn live custody into a retry.
-		}
-		restartLapsed := q.settleWorkerRestart(m, now)
-		grace := q.restartProtectsWorker(m, now) || q.workerRestartHeld(m, now)
-		restartExpired := unreported && !grace
-		if !m.Gone && !grace && (restartExpired || (!q.networkQuiet && q.workerSuspect(m, now) && now.Sub(q.lastContact(m, now)) >= q.machineLossTimeout(m.ID))) {
-			q.touchMachine(m.ID)
-			m.Gone = true
-			q.discontinueContactCadence(m.ID)
-			q.clearPreemptionPlacements(m.ID, m.Session)
-			delete(q.unreported, m.ID)
-			reason := queueRestartLossReason
-			if !restartExpired {
-				quiet := q.machineLossTimeout(m.ID)
-				if restartLapsed {
-					quiet = max(quiet, q.workerRestartGrace)
-				}
-				reason = fmt.Sprintf("machine quiet for %s", quiet)
-			}
-			for _, j := range q.liveJobs() {
-				if j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping") {
-					if j.State == "running" && !restartExpired && !cancelled(j) && !q.launchCapacityPending(j) {
-						q.recordHostRun(j, m.LastSeen, true)
-					}
-					q.settleGone(j, causeWorkerLoss, reason)
-				}
-			}
-		}
-	}
-	if !q.s.NetworkRecoveryAt.IsZero() {
-		pending := false
-		for _, m := range q.s.Machines {
-			if !m.Gone && !m.Leaving && m.LastSeen.Before(q.s.NetworkRecoveryAt) {
-				pending = true
-				break
-			}
-		}
-		if !pending {
-			q.s.NetworkRecoveryAt = time.Time{}
-		}
-	}
-
+	q.applyDue(now)
+	q.settleNetworkRecovery()
 	for _, j := range q.liveJobs() {
-		// Machine attempts retain their exact device and host charge through kill;
-		// only their release acknowledgement can retire the stopping attempt.
 		if len(j.NativeIsolationRefusals) != 0 {
 			q.maintainNativeIsolationPause(j)
-		}
-		m := q.s.Machines[j.Machine]
-		// Shared handover preserves the same release fence for live legacy
-		// sessions. An expired stop deadline orders a kill; it is not release
-		// evidence. Confirmed worker loss is handled in the loop above.
-		sharedLiveWorker := q.sharedWriter != nil && m != nil && !m.Gone
-		if !j.ReleaseConfirmed && !sharedLiveWorker && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && (attemptMove(j) == "" || cancelled(j)) && expired(j.StopAt, now) {
-			if cancelled(j) {
-				q.finishCancellation(j)
-			} else {
-				q.retry(j, j.Reason)
-			}
 		}
 	}
 	q.settleMaintenance()
 	q.maintainStartDeadlines()
 	q.settleMaintenance()
-	// Device recovery resolves competing absolute cutoffs before the generic
-	// queued/paused expiry. Every terminal decision must carry its own timestamp;
-	// later maintenance need not see a job after it leaves the live set.
-	for _, j := range q.liveJobs() {
-		if (j.State == "queued" || j.State == "paused") && !(j.Spec.childFanOut() && j.FanOut != nil && j.FanOut.Next > 0) && expired(j.Spec.GiveUpAt, now) {
-			q.touchJob(j.ID)
-			j.State, j.Reason, j.FinishedAt = "failed", "give-up time reached", &now
-		}
-	}
-	q.settleMaintenance()
+	q.applyTouchedTimers()
 	q.maintainReservations()
 	q.settleMaintenance()
 	q.refreshHostMemory()
-	if !plan {
-		q.settleMaintenance()
-		return
-	}
 	// Planning can scan the full waiting set. Keep the journal and the writer
 	// turn while releasing the physical mutex; only committed views read now.
 	if !q.networkQuiet {
@@ -1656,7 +1559,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 				return queueStopping()
 			}
 			q.retainLaunchCapacityRefusal(r)
-			q.maintainStartDeadlines()
+			q.applyJobTimer(r.ID)
 			j, err := q.wallTimeVerificationJob(r)
 			m := q.s.Machines[r.Machine]
 			if err != nil || !completionStateAllowsVerification(j, r, quotaFailure) || cancelled(j) || m == nil || m.Session != r.Session ||
@@ -1672,7 +1575,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 			(j.Attempt != r.Attempt || j.Machine != r.Machine || j.Session != r.Session || !terminal(j.State) && j.State != "running" && j.State != "stopping") {
 			rejected = ErrStale
 		}
-		q.maintainWallTimeLimits()
+		q.applyJobTimer(r.ID)
 		if j := q.s.Jobs[r.ID]; j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && wallTimeStopped(j) && r.Success && !r.ReleaseOnly {
 			rejected = ErrStale
 		}
@@ -1705,13 +1608,12 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		return err
 	}
 	q.retainLaunchCapacityRefusal(r)
-	q.maintainWallTimeLimits()
+	q.applyJobTimer(r.ID)
 	if r.MemoryPeak.constrained() && !r.MemoryPeak.Constrained {
 		peak := *r.MemoryPeak
 		peak.Constrained = true
 		r.MemoryPeak = &peak
 	}
-	q.maintainStartDeadlines()
 	q.maintainExtensionQualifications()
 	operatorMatched := q.refundOperatorStop(r)
 	if r.fileTransfer.Conversion != nil {
@@ -1771,11 +1673,9 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			}
 			retainAttemptStopTimeline(j, r, timeline)
 		}
-		if j := q.s.Jobs[r.ID]; r.PublicationPending || j != nil && j.storedFileResults() && (j.State == "running" || successfulLeaveResult(j, r)) && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
-			// Final files can follow the release receipt. Check-in and tick
-			// plan the waiting set after release settles here.
-			q.maintainGate(false)
-		} else {
+		// Final files can follow the release receipt. Check-in and tick plan
+		// the waiting set after release settles here.
+		if j := q.s.Jobs[r.ID]; !r.PublicationPending && (j == nil || !j.storedFileResults() || j.State != "running" && !successfulLeaveResult(j, r) || j.Attempt != r.Attempt || j.Machine != r.Machine || j.Session != r.Session || !r.Success || r.Interrupted) {
 			q.maintain()
 		}
 		return nil
@@ -2080,9 +1980,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	}
 	q.recordAttemptOutcome(j, outcome)
 	q.recordAttemptAvoidance(j, outcome)
-	if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed {
-		q.maintainGate(false)
-	} else {
+	if !filesVerified || j.State != "succeeded" || !j.ReleaseConfirmed {
 		q.maintain()
 	}
 	// Requeues may clear the current attempt's fields. Attach the observation
@@ -2384,8 +2282,7 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 	var rejected error
 	err := q.updateRequest(ctx, func() error {
 
-		live := q.s.Jobs[r.ID]
-		q.maintainGate(live != nil && q.gatePlanningMatters(live.Spec))
+		q.applyJobTimer(r.ID)
 		j, e := q.current(r)
 		if e != nil {
 			rejected = e

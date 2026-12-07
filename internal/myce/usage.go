@@ -180,7 +180,7 @@ func maxTime(a, b time.Time) time.Time {
 // Encode the group's changed rows off the physical lock, then commit them.
 // Usage samples are bookkeeping: only a maintenance tick's group records them,
 // so worker and client commits carry their own rows and the root alone.
-func (q *Queue) persistUsage(observationOnly bool) error {
+func (q *Queue) persistUsage() error {
 	var batch queueWriteBatch
 	var next *queuePersistenceUpdate
 	var stateRecord *readRecord
@@ -213,7 +213,7 @@ func (q *Queue) persistUsage(observationOnly bool) error {
 			return err
 		}
 		var err error
-		next, err = q.prepareStateWrite(&batch, observationOnly)
+		next, err = q.prepareStateWrite(&batch)
 		if err == nil && q.readRoot != nil {
 			if _, changed := next.records["state"]; changed {
 				stateRecord = q.preparePublishedStateRoot()

@@ -92,7 +92,7 @@ func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 		hasJobFiles(j) && (!j.FilesExpired || j.FileReclamation == nil) ||
 		!q.records.logs.scheduled[id].IsZero() ||
 		q.retainsLegacyCheckpoint(j) ||
-		q.records.dependents[id] > 0
+		len(q.records.dependents[id]) > 0
 }
 
 // pruneJobHistory expires a bounded batch per maintenance pass. Encoding and

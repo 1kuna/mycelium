@@ -377,7 +377,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.acceptFaultEvidence(&m)
 		q.quarantineDeviceAttempts(&m)
 		q.observeRestartService(c.contact)
-		q.maintainPass(true)
+		q.maintain()
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetCandidateWaiting(q.workerFleetCandidate(&m, q.queueFleetCandidate(q.fleetQueueSnapshot())))
 		reply.CustodianProtocol = custodianProtocol
 		prepareReply := func() {

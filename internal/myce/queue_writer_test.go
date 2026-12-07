@@ -145,7 +145,8 @@ func enqueueTogether(t *testing.T, q *Queue, ops ...func() error) []error {
 }
 
 // A later member checks its own deadline at its own clock reading; an
-// earlier member's maintenance pass is not its fence.
+// earlier member's maintenance pass is not its fence. Another job's deadline
+// comes due at the next group, whatever request it carries.
 func TestWriteGroupMemberChecksItsOwnStartDeadline(t *testing.T) {
 	q, clock := fixture(t)
 	m := machine("worker", "xpu")
@@ -175,6 +176,20 @@ func TestWriteGroupMemberChecksItsOwnStartDeadline(t *testing.T) {
 	q.mu.RUnlock()
 	if !errors.Is(errs[1], ErrStale) || started != nil {
 		t.Fatalf("late Started = %v, persisted start=%v, cutoff=%v", errs[1], started, deadline)
+	}
+	waiting := spec("experiment")
+	giveUp := clock.Now().Add(time.Second)
+	waiting.GiveUpAt = &giveUp
+	w := submit(t, q, waiting)
+	clock.Advance(time.Second)
+	if err := q.update(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	q.mu.RLock()
+	state, reason := q.s.Jobs[w.ID].State, q.s.Jobs[w.ID].Reason
+	q.mu.RUnlock()
+	if state != "failed" || reason != "give-up time reached" {
+		t.Fatalf("give-up did not apply at the next request: %s %q", state, reason)
 	}
 }
 

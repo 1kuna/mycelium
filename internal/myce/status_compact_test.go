@@ -121,10 +121,7 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	q.s.Health.Conditions = map[string]healthCondition{
 		"recipe/worker/private/path":              {Active: true, Since: since},
 		"recipe/peer/" + strings.Repeat("ab", 16): {Active: true, Since: since},
-		"efficiency/work:profile:" + strings.Repeat("1", 64) + ":declared/reservation_gap_gb": {Active: true, Since: since.Add(time.Minute)},
-		"efficiency/work:profile:" + strings.Repeat("2", 64) + ":learned/reservation_gap_gb":  {Active: true, Since: since},
-		"efficiency/worker/wasted_attempts":                                                   {Active: true, Since: since},
-		"efficiency/project:p/wait_holds_seconds":                                             {Active: false, Since: since},
+		"recipe/worker/inactive":                  {Active: false, Since: since},
 	}
 	q.publishReadRecords(map[string][]byte{"state": nil})
 	q.publishReadRuntime()
@@ -132,11 +129,9 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	current := readStatusOptions(t, q, "")
 	summary, _ := json.Marshal(current.Summary)
 	want := []StatusAlertGroup{
-		{Kind: "efficiency/reservation_gap_gb", Count: 2, Since: since},
 		{Kind: "recipe", Count: 2, Since: since, Scopes: map[string]int{"worker": 1, "peer": 1}},
-		{Kind: "efficiency/wasted_attempts", Count: 1, Since: since, Scopes: map[string]int{"worker": 1}},
 	}
-	if len(current.Jobs) != 1 || strings.Contains(string(summary), "private") || strings.Contains(string(summary), "profile") || !reflect.DeepEqual(current.Summary.Alerts, want) {
+	if len(current.Jobs) != 1 || strings.Contains(string(summary), "private") || !reflect.DeepEqual(current.Summary.Alerts, want) {
 		t.Fatal("cleanup/alert projection", string(summary))
 	}
 	if slices.ContainsFunc(current.Machines, func(m *Machine) bool { return m.ID == "ghost" }) {

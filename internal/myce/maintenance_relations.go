@@ -1,8 +1,9 @@
 package myce
 
-// A transaction-local worklist propagates decisions through batch relations.
-// The version contains only relation inputs, never a serialized job comparison.
-// Ordinary progress/diagnostic touches do not repeat relation work.
+// A transaction-local worklist propagates decisions through batch relations,
+// starting from the rows the request touched. The version contains only
+// relation inputs, never a serialized job comparison. Ordinary
+// progress/diagnostic touches do not repeat relation work.
 type maintenanceVersion struct {
 	state                                              string
 	attempt                                            int
@@ -20,44 +21,47 @@ func relationVersion(j *Job) maintenanceVersion {
 }
 
 type queueMaintenance struct {
-	pending       []string
-	queued        map[string]bool
-	forced        map[string]bool
-	seen          map[string]maintenanceVersion
+	pending []string
+	queued  map[string]bool
+	forced  map[string]bool
+	// A job's version when this transaction first touched it.
+	seen map[string]maintenanceVersion
+	// Dependents put in this transaction; committed ones are in records.
 	dependents    map[string]map[string]bool
 	draining      bool
-	ran           bool
-	planned       bool // ran includes the fleet-wide planning pass
+	passed        bool // The fleet state pass ran in this transaction.
 	memoryCheckin string
 }
 
-func (q *Queue) beginMaintenance() {
-	var memoryCheckin string
-	if q.maintenance != nil {
-		memoryCheckin = q.maintenance.memoryCheckin
-	}
-	q.maintenance = &queueMaintenance{ran: true, queued: map[string]bool{}, forced: map[string]bool{}, seen: map[string]maintenanceVersion{}, dependents: map[string]map[string]bool{}}
-	q.maintenance.memoryCheckin = memoryCheckin
-	for _, j := range q.liveJobs() {
-		q.maintenanceJob(j)
-	}
-}
 func (q *Queue) maintenanceJob(j *Job) {
-	if q.maintenance == nil || !q.maintenance.ran || j == nil {
+	m := q.maintenance
+	if m == nil || j == nil {
 		return
 	}
 	for _, parent := range dependencyParents(j.Spec) {
-		if q.maintenance.dependents[parent] == nil {
-			q.maintenance.dependents[parent] = map[string]bool{}
+		if m.dependents == nil {
+			m.dependents = map[string]map[string]bool{}
 		}
-		q.maintenance.dependents[parent][j.ID] = true
+		if m.dependents[parent] == nil {
+			m.dependents[parent] = map[string]bool{}
+		}
+		m.dependents[parent][j.ID] = true
 	}
-	q.enqueueMaintenance(j.ID, false)
+	// A new or replaced row runs every relation once, whatever it was before.
+	q.enqueueMaintenance(j.ID, true)
 }
 func (q *Queue) enqueueMaintenance(id string, force bool) {
 	m := q.maintenance
-	if m == nil || !m.ran || id == "" {
+	if m == nil || id == "" {
 		return
+	}
+	if m.queued == nil {
+		m.queued, m.forced, m.seen = map[string]bool{}, map[string]bool{}, map[string]maintenanceVersion{}
+	}
+	if _, ok := m.seen[id]; !ok {
+		if j := q.s.Jobs[id]; j != nil {
+			m.seen[id] = relationVersion(j)
+		}
 	}
 	if force {
 		m.forced[id] = true
@@ -67,9 +71,28 @@ func (q *Queue) enqueueMaintenance(id string, force bool) {
 		m.pending = append(m.pending, id)
 	}
 }
+
+// dependents names every job whose after: binding names id.
+func (q *Queue) dependents(id string) []string {
+	var out []string
+	if q.records != nil {
+		for dependent := range q.records.dependents[id] {
+			out = append(out, dependent)
+		}
+	}
+	if m := q.maintenance; m != nil {
+		for dependent := range m.dependents[id] {
+			if q.records == nil || !q.records.dependents[id][dependent] {
+				out = append(out, dependent)
+			}
+		}
+	}
+	return out
+}
+
 func (q *Queue) settleMaintenance() {
 	m := q.maintenance
-	if m == nil || !m.ran || m.draining {
+	if m == nil || m.draining {
 		return
 	}
 	m.draining = true
@@ -111,20 +134,20 @@ func (q *Queue) settleMaintenance() {
 				q.enqueueMaintenance(child, true)
 			}
 		}
-		for dependent := range m.dependents[id] {
+		for _, dependent := range q.dependents(id) {
 			q.enqueueMaintenance(dependent, true)
 		}
 	}
 }
 
 func (q *Queue) maintenanceRemoved(j *Job) {
-	if q.maintenance == nil || !q.maintenance.ran || j == nil {
+	if q.maintenance == nil || j == nil {
 		return
 	}
 	if j.Batch != nil {
 		q.enqueueMaintenance(j.Batch.Parent, true)
 	}
-	for dependent := range q.maintenance.dependents[j.ID] {
+	for _, dependent := range q.dependents(j.ID) {
 		q.enqueueMaintenance(dependent, true)
 	}
 }

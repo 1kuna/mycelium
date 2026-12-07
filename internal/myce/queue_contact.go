@@ -57,6 +57,7 @@ type contactEvidence struct {
 // Caller holds q.mu and contactMu.
 func (q *Queue) editContact(id string) *workerContact {
 	q.contactRevision.Add(1)
+	q.markContactTimer(id)
 	current := q.contacts[id]
 	if tx := q.contactTransaction; tx != nil {
 		if tx.before == nil {
@@ -82,6 +83,7 @@ func (q *Queue) rollbackContacts(tx *contactTransaction) {
 		q.contactRevision.Add(1)
 	}
 	for id, before := range tx.before {
+		q.markContactTimer(id)
 		current := q.contacts[id]
 		if before == nil {
 			delete(q.contacts, id)
@@ -246,6 +248,7 @@ func (q *Queue) trackWorkerCheckin(machine, session string, period time.Duration
 				if pending.advertised {
 					current.period = pending.period
 				}
+				q.markContactTimer(machine)
 				if requestContext(contexts).Err() == nil {
 					current.retry = workerRetry{}
 					for p := range current.pending {

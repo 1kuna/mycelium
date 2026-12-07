@@ -544,7 +544,6 @@ host_launch.go	hostSessionLaunchAllowed
 host_launch.go	hostSessionOpen
 host_launch.go	issuePreparationFor
 host_launch.go	launchAttempt
-host_launch.go	launchPlanningMatters
 host_launch.go	reconcilePreparationPlans
 host_launch.go	untrackedPreparations
 host_launch.go	workerAwaitingLaunchCheckin
@@ -622,7 +621,6 @@ idle_storage.go	reclaimPages
 idle_storage.go	setBudget
 idle_storage.go	size
 input_staging.go	retainInputsStagedAt
-inventory_observation.go	expireInventoryObservations
 inventory_observation.go	inventoryWaitingReason
 inventory_observation.go	retainInventoryRefusals
 inventory_observation.go	safeInventoryObservation
@@ -691,7 +689,7 @@ machine_placement.go	releasedAttempt
 machine_placement.go	targetDevices
 machine_placement.go	targetKey
 machine_placement.go	validateMachineNames
-maintenance_relations.go	beginMaintenance
+maintenance_relations.go	dependents
 maintenance_relations.go	enqueueMaintenance
 maintenance_relations.go	maintenanceJob
 maintenance_relations.go	relationVersion
@@ -1036,14 +1034,11 @@ queue.go	current
 queue.go	currentAttemptCopy
 queue.go	custodyLossTimeout
 queue.go	fleetQuiet
-queue.go	gatePlanningMatters
 queue.go	leave
 queue.go	leaveMachine
 queue.go	lockQueueDatabase
 queue.go	machineLossTimeout
 queue.go	maintain
-queue.go	maintainGate
-queue.go	maintainPass
 queue.go	markStarted
 queue.go	openQueue
 queue.go	openQueueSQLite
@@ -1159,6 +1154,7 @@ queue_records.go	indexSubmission
 queue_records.go	indexTouchedRecords
 queue_records.go	liveJobs
 queue_records.go	mutableJob
+queue_records.go	next
 queue_records.go	putJob
 queue_records.go	putSubmission
 queue_records.go	rebuildRecords
@@ -1180,6 +1176,26 @@ queue_state_permissions.go	resolveQueueDatabase
 queue_state_permissions.go	tightenQueuePath
 queue_state_permissions_darwin.go	openQueuePathForPermissions
 queue_state_permissions_darwin.go	removeQueueACL
+queue_timers.go	applyDue
+queue_timers.go	applyJobTimer
+queue_timers.go	applyTimers
+queue_timers.go	applyTouchedTimers
+queue_timers.go	earliest
+queue_timers.go	giveUpTimer
+queue_timers.go	jobDue
+queue_timers.go	lazyStartPlan
+queue_timers.go	machineDue
+queue_timers.go	machineTimer
+queue_timers.go	markContactTimer
+queue_timers.go	markMachineTimer
+queue_timers.go	nonZero
+queue_timers.go	rescheduleMachines
+queue_timers.go	reservationTimer
+queue_timers.go	settleNetworkRecovery
+queue_timers.go	startDeadlineTimer
+queue_timers.go	stopDeadlineTimer
+queue_timers.go	timersDue
+queue_timers.go	wallTimeTimer
 queue_wal_checkpoint.go	queueCheckpointDatabasePath
 queue_wal_checkpoint.go	queueCheckpointWriterDSN
 queue_wal_checkpoint.go	start
@@ -1197,7 +1213,6 @@ queue_writer.go	runWriter
 queue_writer.go	update
 queue_writer.go	updateRequest
 queue_writer.go	updateTransaction
-queue_writer.go	updateTransactionMode
 queue_writer.go	withoutQueueMutex
 read_snapshot.go	Now
 read_snapshot.go	UnmarshalJSON
@@ -1332,6 +1347,7 @@ staging_cause.go	bindStagingCause
 staging_cause.go	safeStagingCause
 staging_phases.go	retainStagingTimings
 start_deadline.go	absoluteStartBy
+start_deadline.go	expireStartDeadline
 start_deadline.go	findStartEligibleHosts
 start_deadline.go	initializeStartDeadline
 start_deadline.go	maintainStartDeadlines
@@ -1347,6 +1363,7 @@ start_deadline.go	startPlacementRejection
 start_deadline.go	startupPending
 start_deadline.go	startupReleaseHold
 start_deadline.go	statusStartup
+start_deadline.go	updateStartCapacity
 start_deadline.go	withdrawnOfferGivenUp
 start_refusal.go	clearStartRefusal
 start_refusal.go	recordedStartRefusal
@@ -1478,7 +1495,6 @@ wait_index.go	waitReasons
 wait_index.go	waitState
 wait_index.go	waitTimestamp
 wall_time.go	completionVerificationJob
-wall_time.go	maintainWallTimeLimits
 wall_time.go	projectWallTime
 wall_time.go	validateWallTime
 wall_time.go	wallTimeDeadline
