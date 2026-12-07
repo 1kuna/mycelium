@@ -35,7 +35,7 @@ func TestEnrollmentReleaseSignedUpdatePreservesCatalogs(t *testing.T) {
 	}
 	oldPayload, _ := json.Marshal(old)
 	data, _ := json.Marshal(SignedRelease{Manifest: oldPayload, Signature: ed25519.Sign(private, oldPayload)})
-	if err = q.ConfigureEnrollmentRelease(data, pub, "https://publisher.invalid/old"); err != nil {
+	if err = q.ConfigureEnrollmentRelease(data, pub, "https://publisher.invalid/old", "", false); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate installing the next signed runtime, then approving its release

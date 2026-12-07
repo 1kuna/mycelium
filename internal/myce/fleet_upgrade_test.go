@@ -21,7 +21,7 @@ func fleetFixture(t *testing.T, queueHost string, hosts ...string) (*Queue, *fak
 	t.Helper()
 	q, c := fixture(t)
 	signed, key, _ := signedTestRelease(t)
-	if err := q.ConfigureEnrollmentRelease(signed, key, "https://publisher.invalid/release"); err != nil {
+	if err := q.ConfigureEnrollmentRelease(signed, key, "https://publisher.invalid/release", "", false); err != nil {
 		t.Fatal(err)
 	}
 	q.fleetQueue = &fleetQueueRuntime{Host: queueHost, OS: "linux", Arch: "amd64", Proof: fleetTestProof(c, "queue-old", 100, false)}

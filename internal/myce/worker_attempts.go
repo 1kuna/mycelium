@@ -1566,11 +1566,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					shadow.keepGB = settings.KeepGB
 					shadow.reactionGrace = time.Duration(settings.GraceSeconds * float64(time.Second))
 				}
-				if receiptErr := saveEnrollmentReceipt(root.dir, m); receiptErr != nil {
-					// Enrollment is an observer, never authority to terminate live work.
-					// Retry next successful check-in; no filesystem paths or errors in logs.
-					log.Printf("enrollment receipt unavailable; will retry")
-				}
 				w.compactNativeLaunch = reply.NativeLaunchProtocol == nativeLaunchProtocol
 				w.fleet.noteReply(reply)
 				w.inspectNASPaths(reply.NASPathChecks, root.state.CheckpointRoot)

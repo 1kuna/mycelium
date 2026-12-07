@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -48,33 +47,6 @@ func gpuRuntimeEnvironment(environment []string) string {
 }
 func (c ServiceConfig) GPUEnvironmentFile() string {
 	return filepath.Join(filepath.Dir(c.Config), "gpu.env")
-}
-
-func validateWorkerService(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error)) error {
-	if c.AllowDeviceless {
-		return nil
-	}
-	b, err := command(ctx, "systemd-run", "--user", "--wait", "--pipe", "--collect", "--property=UMask=0077", "--property=UnsetEnvironment=MYCE_TOKEN", "--property=EnvironmentFile="+c.GPUEnvironmentFile(), c.Binary, "detect", "--config", c.Config)
-	if err != nil {
-		if typed := serviceProbeFailure(b, err); typed != nil {
-			return typed
-		}
-	}
-	var detected HardwarePreflight
-	if err == nil {
-		err = json.Unmarshal(b, &detected)
-	}
-	if err == nil {
-		err = validateServiceHardware(c, detected)
-	}
-	if err != nil {
-		var typed *PreflightError
-		if errors.As(err, &typed) {
-			return typed
-		}
-		return preflightError("service_environment_invalid", "service", "worker service GPU validation failed; run detect --config under the user manager and check saved PATH, runtime and device permissions")
-	}
-	return nil
 }
 
 // GPUAccessProbe checks the service user's actual node access, not assumed sudo privileges.

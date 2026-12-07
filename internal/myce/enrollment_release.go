@@ -35,20 +35,29 @@ type EnrollmentReleaseApproval struct {
 	AllowDowngrade bool              `json:"allow_downgrade,omitempty"`
 }
 
-func (q *Queue) ConfigureEnrollmentRelease(data []byte, key ed25519.PublicKey, origin string, allowDowngrade ...bool) error {
-	return q.ConfigureEnrollmentReleaseWithCA(data, key, origin, "", allowDowngrade...)
-}
-
-// ConfigureEnrollmentReleaseWithCA is local queue-host provisioning, including
-// publisher key rotation. Never call it from an HTTP handler.
-func (q *Queue) ConfigureEnrollmentReleaseWithCA(data []byte, key ed25519.PublicKey, origin, caCert string, allowDowngrade ...bool) error {
-	return q.configureEnrollmentRelease(data, key, origin, caCert, len(allowDowngrade) > 0 && allowDowngrade[0], false)
-}
-
-// ConfigureStartupEnrollmentRelease preserves a newer/equal persisted default
-// when old service flags are replayed, while provisioning the local publisher key.
-func (q *Queue) ConfigureStartupEnrollmentRelease(data []byte, key ed25519.PublicKey, origin, caCert string, allowDowngrade bool) error {
-	return q.configureEnrollmentRelease(data, key, origin, caCert, allowDowngrade, true)
+// ConfigureEnrollmentRelease is local queue-host provisioning at startup,
+// including publisher key rotation. Never call it from an HTTP handler. It
+// keeps a newer or equal persisted approval unless allowDowngrade is set.
+func (q *Queue) ConfigureEnrollmentRelease(data []byte, key ed25519.PublicKey, origin, caCert string, allowDowngrade bool) error {
+	key = bytes.Clone(key)
+	approved, err := verifiedEnrollmentRelease(data, key, origin, caCert)
+	if err != nil {
+		return err
+	}
+	var keptVersion string
+	err = q.update(func() error {
+		if current := q.s.EnrollmentRelease; current != nil && semver.Compare(approved.Manifest.Version, current.Manifest.Version) <= 0 && !allowDowngrade {
+			keptVersion = current.Manifest.Version
+		} else if err := q.applyEnrollmentRelease(approved, allowDowngrade); err != nil {
+			return err
+		}
+		q.s.EnrollmentReleaseKey = key
+		return nil
+	})
+	if err == nil && keptVersion != "" {
+		log.Printf("startup release %s skipped: retaining persisted approval %s; use --allow-downgrade explicitly to replace it", approved.Manifest.Version, keptVersion)
+	}
+	return err
 }
 
 func verifiedEnrollmentRelease(data []byte, key ed25519.PublicKey, origin, caCert string) (*EnrollmentRelease, error) {
@@ -63,28 +72,6 @@ func verifiedEnrollmentRelease(data []byte, key ed25519.PublicKey, origin, caCer
 		return nil, reject("release_approval_invalid", err)
 	}
 	return &EnrollmentRelease{Manifest: m, Origin: origin, CACert: caCert, SignedRelease: bytes.Clone(data), PublisherKey: bytes.Clone(key)}, nil
-}
-
-func (q *Queue) configureEnrollmentRelease(data []byte, key ed25519.PublicKey, origin, caCert string, allowDowngrade, startup bool) error {
-	key = bytes.Clone(key)
-	approved, err := verifiedEnrollmentRelease(data, key, origin, caCert)
-	if err != nil {
-		return err
-	}
-	var keptVersion string
-	err = q.update(func() error {
-		if current := q.s.EnrollmentRelease; startup && current != nil && semver.Compare(approved.Manifest.Version, current.Manifest.Version) <= 0 && !allowDowngrade {
-			keptVersion = current.Manifest.Version
-		} else if err := q.applyEnrollmentRelease(approved, allowDowngrade); err != nil {
-			return err
-		}
-		q.s.EnrollmentReleaseKey = key
-		return nil
-	})
-	if err == nil && keptVersion != "" {
-		log.Printf("startup release %s skipped: retaining persisted approval %s; use --allow-downgrade explicitly to replace it", approved.Manifest.Version, keptVersion)
-	}
-	return err
 }
 
 // applyEnrollmentRelease runs inside the committing queue transaction.

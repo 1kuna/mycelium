@@ -50,7 +50,6 @@ type Worker struct {
 	rootMonitor          *workerRootMonitor
 	MountRoots           func(context.Context) ([]string, error)
 	AcceleratorStopGrace time.Duration
-	Enrollment           bool
 	DeviceSettings       []DeviceInstall
 
 	// Set only by the installed-service command path, never ordinary join.
@@ -1729,9 +1728,6 @@ func (w Worker) Run(stop context.Context) error {
 		return err
 	}
 	if err = w.initDeviceFaults(stop, s, stores...); err != nil {
-		return err
-	}
-	if err = w.prepareEnrollment(stop, s); err != nil {
 		return err
 	}
 	w.fleet = w.newFleetRuntime()

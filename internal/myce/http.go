@@ -111,7 +111,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	})
 	a.registerInvites(mux, joiningPin)
 	a.registerEnrollmentRelease(mux)
-	a.registerEnrollment(mux)
 	a.registerFleetUpgrade(mux)
 	a.registerDevClock(mux)
 	a.registerNotifyReceivers(mux)

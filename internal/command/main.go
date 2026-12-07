@@ -221,6 +221,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 		f.BoolVar(&dev.FakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
 	}
 	if args[0] == "join" {
+		f.Bool("enrollment", false, "") // Joined previous-release units still pass it.
 		f.BoolFunc("onboarding-benchmark", "", func(value string) error {
 			_, err := strconv.ParseBool(value)
 			return err

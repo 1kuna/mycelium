@@ -57,7 +57,6 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 		{"daily-use", "wait for owner inactivity and safe power and heat", &c.DailyUse},
 		{"laptop", "require external power", &c.Laptop},
 		{"desktop", "daily-use desktop", &c.Desktop},
-		{"enrollment", "enrolled worker", &c.Enrollment},
 		{"log-retention", "completed log retention", &c.LogRetention},
 		{"file-retention", "terminal job file retention", &c.FileRetention},
 		{"file-store", "authoritative file store folder", &c.FileStore},

@@ -697,7 +697,7 @@ type Machine struct {
 	FleetProofIssue        FleetProofIssue        `json:"fleet_proof_issue,omitempty"`
 	DiskReceivedAt         time.Time              `json:"disk_received_at,omitempty"` // Queue-owned receipt time; only disk check-ins renew it.
 	DiskVolumes            []DiskVolume           `json:"disk_volumes,omitempty"`
-	Enrollment             *EnrollmentProof       `json:"enrollment,omitempty"`
+	Enrollment             json.RawMessage        `json:"enrollment,omitempty"` // Previous-release workers still send it; nothing reads it.
 	Recovering             bool                   `json:"recovering,omitempty"`
 	RecoveringSince        *time.Time             `json:"recovering_since,omitempty"`
 	RecoveryNeedsAttention bool                   `json:"recovery_needs_attention,omitempty"` // Status-only projection.

@@ -131,7 +131,6 @@ type ServiceConfig struct {
 	Personal       bool            `json:"personal,omitempty"`
 	Laptop         bool            `json:"laptop"`
 	Desktop        bool            `json:"desktop"`
-	Enrollment     bool            `json:"enrollment,omitempty"`
 	MachineDevices []DeviceInstall `json:"machine_devices,omitempty"`
 
 	ProductionInfrastructureRetries int `json:"production_infrastructure_retries"`
@@ -464,20 +463,12 @@ func Install(ctx context.Context, c ServiceConfig, executable, token string, com
 		if _, err = command(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
 			return err
 		}
-		if c.Role == "worker" {
-			if err = ValidateWorkerServiceEnvironment(ctx, c, RealClock{}, command); err != nil {
-				return err
-			}
-		}
 		if _, err = command(ctx, "systemctl", "--user", "enable", "--now", filepath.Base(c.Service)); err != nil {
 			return err
 		}
 		if plan.existing {
 			_, err = command(ctx, "systemctl", "--user", "restart", filepath.Base(c.Service))
 		}
-		return err
-	}
-	if err = ValidateWorkerServiceEnvironment(ctx, c, RealClock{}, command); err != nil {
 		return err
 	}
 	manager := installManager{c.Detection.OS, command}
@@ -676,6 +667,7 @@ func ReadServiceConfig(path string) (ServiceConfig, error) {
 		LocalDisableReceipts json.RawMessage `json:"local_disable_receipts"`
 		ContainerRetention   json.RawMessage `json:"container_retention"`
 		OnboardingBenchmark  json.RawMessage `json:"onboarding_benchmark"`
+		Enrollment           json.RawMessage `json:"enrollment"`
 		ModelCatalog         json.RawMessage `json:"model_catalog"`   // Removed (MY-69).
 		ModelListen          json.RawMessage `json:"model_listen"`    // Removed (MY-69).
 		ModelAdvertise       json.RawMessage `json:"model_advertise"` // Removed (MY-69).
@@ -813,10 +805,6 @@ func (c ServiceConfig) Args() []string {
 		if len(c.MachineDevices) > 0 {
 			data, _ := json.Marshal(c.MachineDevices)
 			args = append(args, "--device-settings", string(data))
-		}
-
-		if c.Enrollment {
-			args = append(args, "--enrollment")
 		}
 	}
 	if c.LogRetention > 0 {
