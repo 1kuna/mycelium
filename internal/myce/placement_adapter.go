@@ -495,12 +495,13 @@ func holdWait(h *Hold) placement.Reason {
 		r.Kind = placement.WaitingUpstream
 	case "reservation", hostAvoidanceHold, checkpointTargetHold, "startup_release", "production_admission", "attempt_release":
 		r.Kind = placement.StartingSoon
-	case "capability", "production_parity", productionParityHostHold, checkpointInputExpiryDue,
-		"deterministically_failed", "no_buildable_worker":
+	case checkpointInputExpiryDue, "deterministically_failed":
 		r.Kind = placement.NeedsYou
 	case "native_qualification", "building", "waiting_for_builder", "unprepared":
 		r.Kind = placement.Preparing
-	case "no_eligible_host", "pinned_model", "host_requirement":
+	case "no_eligible_host", "pinned_model", "host_requirement", "capability", "production_parity", productionParityHostHold:
+		// A shared host's profile and an unapproved production machine kind
+		// rule the machine out; the job itself isn't broken.
 		r.Kind = placement.CannotRun
 	}
 	return r
@@ -1102,8 +1103,11 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, string) {
 	if !q.checkpointReady(c, m) {
 		return placement.Reason{Kind: placement.NeedsOwner, Code: "checkpoint_root", Machine: m.ID, Detail: "waiting for NAS checkpoint storage"}, ""
 	}
-	if !sharedInputsFit(c.Spec, m) || !toolsFit(c, m) || !nativeNetworkFits(c, m) || !workerDataFits(c.Spec, m) {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: "worker_capability", Machine: m.ID, Detail: "the worker lacks a tool, capability or network isolation it needs"}, ""
+	if !nativeNetworkFits(c, m) {
+		return placement.Reason{Kind: placement.CannotRun, Code: "isolation", Machine: m.ID, Detail: "can't isolate it as required"}, ""
+	}
+	if !sharedInputsFit(c.Spec, m) || !toolsFit(c, m) || !workerDataFits(c.Spec, m) {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "worker_capability", Machine: m.ID, Detail: "the worker lacks a tool or capability it needs"}, ""
 	}
 	if c.Spec.Needs.cpuOnly() && cpuIsolationDiagnostic(m.CPUIsolation) == cpuIsolationUnavailable {
 		return placement.Reason{Kind: placement.NeedsOwner, Code: cpuIsolationUnavailable, Machine: m.ID, Detail: cpuTargetReason(m)}, ""

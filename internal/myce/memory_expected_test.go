@@ -2,6 +2,7 @@ package myce
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"mycelium/internal/placement"
@@ -53,10 +54,8 @@ func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
 			if queued.State != "queued" || len(queued.Copies) != 1 || queued.Copies[0].Memory.RAM.PeakGB != 26 {
 				t.Fatalf("retry lost prior memory evidence: state=%s copies=%+v", queued.State, queued.Copies)
 			}
-			discrete := sharedDiscreteMachine("xpu")
-			xpu := discrete.Devices[0].machine(discrete)
-			if start, _ := q.qualificationPlacement(queued, &xpu); start.PriorPeak != 0 {
-				t.Fatalf("unified CUDA peak leaked to a different platform: %g", start.PriorPeak)
+			if a := q.earlierAttempts(queued); len(a) != 1 || a[0].Platform == "" || strings.Contains(a[0].Platform, "xpu") {
+				t.Fatalf("unified CUDA peak lost its platform and could size another: %+v", a)
 			}
 			peer := m
 			peer.ID, peer.HostID, peer.Session = "peer", "peer-host", "peer-session"

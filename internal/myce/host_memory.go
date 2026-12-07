@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -29,23 +28,6 @@ func hostNeed(m *Machine, gpu, host float64) float64 {
 		return max(need, minimumHostMemoryGB)
 	}
 	return need
-}
-func hostFitFailure(m *Machine, gpu, host float64) string {
-	if host == 0 {
-		if strings.HasPrefix(m.MemoryEnforcement, "memory ceilings enforced") || m.HostMemoryBudgetGB != 0 || m.EffectiveHostMemoryBudgetGB != 0 || m.HostMemoryDerivation != nil || m.HostMemoryBudgetMeasured {
-			return "host memory declaration is 0 GiB; allowance or enforced ceilings require a positive declaration"
-		}
-		if !unifiedCUDA(m) || gpu == 0 {
-			return ""
-		}
-	}
-	if !m.HostMemoryMeasured || m.HostMemoryError != "" {
-		return "host memory capacity unavailable"
-	}
-	if !hostMemoryAvailableFits(m, gpu, host, m.FreeHostMemoryGB) {
-		return "host memory"
-	}
-	return ""
 }
 func (q *Queue) refreshHostMemory() {
 	// Only committed scheduling passes grow durable reservations; detached
@@ -103,13 +85,6 @@ func (q *Queue) refreshHostMemory() {
 		q.hostMemoryLedgers[m.ID] = ledger
 		m.HostMemory = q.hostMemoryTerms(m)
 	}
-}
-
-// Plan releases first. Never credit stopping/draining work as free until its
-// acknowledgement arrives. GPU releases are local; RAM releases may be on any
-// card on the same physical host.
-func hostMemoryAvailableFits(m *Machine, gpu, host, available float64) bool {
-	return validMemoryValue(available) && available >= hostNeed(m, gpu, host)
 }
 
 // CurrentHostMemory reports uniquely charged host RAM and an optional direct

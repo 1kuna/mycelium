@@ -207,7 +207,6 @@ measured boundary.
 | Current caller | Required replacement input or output |
 | --- | --- |
 | `nativeQualificationRefusal`, `resolveQualification`, `evaluateTargetsMemory` | Use exact target results from permanent capacity, invariant route facts, and applicable live prep availability. Preserve first failure, all blockers and shortfall order for callers that use them. Preserve grouped-card qualification, real tool/isolation/extension/parity checks and cold preparation eligibility. Existing `qualificationPlacement` establishes the memory sizing calculation but does not supply the other checks. |
-| `fleetStartAdmissionReason` | Use one named target's live result. Defer a never-assigned probe only for known temporary CPU/RAM shortage or fresh owner pressure. Keep structural, policy and missing-measurement failures on the ordinary failure path and keep current diagnostic codes and actionable values. |
 | `validateProjectCapacity` | Use per-target permanent capacity and policy on the accepted allow/exclude list. Preserve hard minimums, candidate-specific frozen isolation intent and the unknown-input-cache case. Concurrent occupancy must not cause a permanent submit rejection. |
 | `idleCompatibility` | Use the same per-target route facts for compatible, unqualified, incompatible and unknown. Keep paused/cold demand, stale sample treatment, group handling and slot-hour attribution. [MY-52](DECISIONS.md#my-52) |
 | `pendingDiskDemand`, `sharedHostPreparationRecipe` | Use structural per-target eligibility. Keep disk-pressure demand visible when the disk check would block the start, and allow feasible preparation before the environment exists. [MY-58 and MY-70](DECISIONS.md#my-58) |
@@ -226,8 +225,8 @@ consumer behavior change. [MY-56, MY-60, MY-63 and MY-70](DECISIONS.md#my-56)
 **`TestItem4TargetFit`.** Present the same jobs with occupied, free and
 unknown RAM/CPU and fresh and stale owner pressure. Include grouped cards,
 native qualification, missing tool/isolation, unapproved production parity,
-a cold environment and disk below the floor. Compare submits, probe
-deferrals versus failures, Resolve readiness and its ordered reasons, disk
+a cold environment and disk below the floor. Compare submits,
+Resolve readiness and its ordered reasons, disk
 sweep/prep requests, idle evidence states, offers, stops and primary status
 reason. Include a failed launch and exact release on a production start
 window. A result that rejects a runnable job, masks demand for a sweep or

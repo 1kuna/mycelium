@@ -2,6 +2,10 @@ package myce
 
 import (
 	"fmt"
+	"maps"
+	"slices"
+
+	"mycelium/internal/placement"
 )
 
 // A fully dispatched parent is an aggregate. Its pieces own any remaining
@@ -17,25 +21,76 @@ func fanOutDispatchedHold(j *Job) *Hold {
 	return newHold("fan_out_dispatched", detail)
 }
 
-// A dead end is a wait the queue itself judges waiting cannot clear. It fails
-// the job at once with one sentence and one action instead of leaving it
-// queued for days. Capacity, preparation, qualification the queue runs itself,
-// dependencies and holds all stay waits. Runs once per queue tick.
-func (q *Queue) maintainDeadEndWaits() {
+// planVerdict is the plan's reason for j on each machine of the fleet, j
+// planned alone as ready work: an empty reason fits there now, a reason that
+// Rules() rules the machine out, and anything else is a wait there. Whether a
+// machine rules a job out doesn't depend on other work, so the one-job plan
+// answers it for a job the fleet plan doesn't hold yet. why is the plan's
+// one reason for the job when it can't start now.
+func (q *Queue) planVerdict(j *Job) (here map[string]placement.Reason, why placement.Reason) {
 	now := q.clock.Now()
-	for _, j := range q.liveJobs() {
+	var machines []*Machine
+	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
+		if m := q.s.Machines[id]; !m.Gone {
+			machines = append(machines, m)
+		}
+	}
+	probe := *j
+	probe.State = "queued"
+	pj := q.plannedJob(&probe, machines, machines, now)
+	pj.Upstream, pj.Paused = "", false
+	s := placement.Snapshot{Jobs: []placement.Job{pj}, Policy: q.placementPolicy()}
+	for _, m := range machines {
+		s.Machines = append(s.Machines, q.placementMachine(m, now))
+	}
+	plan := placement.Place(s, q.clock)
+	return plan.Here[j.ID], plan.Waiting[j.ID]
+}
+
+// runsSomewhere reports whether some machine doesn't rule the job out, and
+// otherwise the plan's reason.
+func runsSomewhere(here map[string]placement.Reason, why placement.Reason) (bool, string) {
+	for _, r := range here {
+		if !r.Rules() {
+			return true, ""
+		}
+	}
+	if len(here) == 0 {
+		return false, "no known machine targets"
+	}
+	return false, why.String()
+}
+
+// A dead end is a queued job that every machine rules out while one of them
+// needs the submitter to fix it: only changing the job clears it, so it
+// fails at once with the plan's reason instead of staying queued for days.
+// Waits, preparation, owners and machines that can never run it don't.
+func (q *Queue) failDeadEnds(plan placement.Plan) {
+	now := q.clock.Now()
+	for _, id := range slices.Sorted(maps.Keys(plan.Here)) {
+		j := q.s.Jobs[id]
 		// A fan-out parent is the placement unit until its first piece exists.
-		started := j.Spec.childFanOut() && j.FanOut != nil && len(j.FanOut.Children) > 0
-		if j.State != "queued" || cancelled(j) || started || j.Batch != nil || !dependencyReady(j) || j.Attempt > 0 && !j.ReleaseConfirmed {
+		started := j != nil && j.Spec.childFanOut() && j.FanOut != nil && len(j.FanOut.Children) > 0
+		if j == nil || j.State != "queued" || cancelled(j) || started || j.Batch != nil || j.Attempt > 0 && !j.ReleaseConfirmed {
 			continue
 		}
-		reason, failures := q.deadEndReason(j)
-		if reason == "" {
+		var why placement.Reason
+		here := plan.Here[id]
+		for _, m := range slices.Sorted(maps.Keys(here)) {
+			r := here[m]
+			if !r.Rules() {
+				why = placement.Reason{}
+				break
+			}
+			if why.Kind == "" && r.Kind == placement.NeedsYou {
+				why = r
+			}
+		}
+		if why.Kind == "" {
 			continue
 		}
 		q.touchJob(j.ID)
-		j.State, j.Reason, j.DiagnosticCode, j.FinishedAt = "failed", reason, deadEndWait, &now
-		j.NativeCheckFailures = failures
+		j.State, j.Reason, j.DiagnosticCode, j.FinishedAt = "failed", why.String(), deadEndWait, &now
 		for i := range j.Copies {
 			j.Copies[i].Recoverable = false
 		}
@@ -43,13 +98,3 @@ func (q *Queue) maintainDeadEndWaits() {
 }
 
 const deadEndWait = "dead_end_wait"
-
-func (q *Queue) deadEndReason(j *Job) (string, []NativeCheckFailure) {
-	if why, failures := q.extensionDeadEnd(j); why != "" {
-		return why, failures
-	}
-	if why := q.environmentDeadEnd(j); why != "" {
-		return why, nil
-	}
-	return "", nil
-}

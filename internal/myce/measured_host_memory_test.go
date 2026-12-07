@@ -24,7 +24,7 @@ func TestMeasuredHostMemoryZeroIsExhaustedNotUncapped(t *testing.T) {
 	q.s.Machines[m.ID] = &m
 	q.s.HostMaintenance = map[string]HostMaintenance{m.HostID: {MemoryBudget: &HostMemoryBudget{GiB: 20, Measured: true}}}
 	q.refreshHostMemory()
-	if m.FreeHostMemoryGB != 0 || hostFitFailure(&m, 0, 1) == "" {
+	if m.FreeHostMemoryGB != 0 {
 		t.Fatal("queue bypassed exhausted allowance", m)
 	}
 }
