@@ -1,51 +1,13 @@
 package myce
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 )
-
-// Legacy retained observations contain maxima, not the individual samples
-// that produced them. Project each row once. Component availability, driver
-// identity and resource policy are irrelevant to the new evidence key.
-func projectMemoryEvidence(points map[string]WorkObservation) []memoryEvidencePoint {
-	var out []memoryEvidencePoint
-	for _, p := range points {
-		key, ok := legacyMemoryEvidenceKey(p)
-		if !ok || p.MemoryPeak == nil {
-			continue
-		}
-		limited := legacyWorkloadLimited(p.MemoryPeak)
-		if limited || !p.MemoryRecordedAt.IsZero() && !p.MemoryPeak.constrained() {
-			out = appendProjectedMemoryPeaks(out, key, memoryEvidencePoint{At: p.MemoryRecordedAt, Limited: limited}, p.MemoryPeak)
-		}
-	}
-	slices.SortFunc(out, func(a, b memoryEvidencePoint) int {
-		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.Key.Platform, b.Key.Platform), cmp.Compare(a.Key.Pool, b.Key.Pool), cmp.Compare(a.Key.Family, b.Key.Family), cmp.Compare(a.Key.Exact, b.Key.Exact), cmp.Compare(a.Peak, b.Peak))
-	})
-	return out
-}
-
-func legacyMemoryEvidenceKey(p WorkObservation) (memoryEvidenceKey, bool) {
-	if p.MemoryFamily == "" || p.MemoryConfiguration == "" || p.Key.Target.OS == "" || p.Key.Target.Platform == "" {
-		return memoryEvidenceKey{}, false
-	}
-	return memoryEvidenceKey{
-		Platform: memoryPlatform(p.Key.Target, p.MemoryLayout == "unified"),
-		Family:   p.MemoryFamily,
-		Exact:    memoryEvidenceExact(p.Key, p.MemoryConfiguration),
-	}, true
-}
-
-func legacyWorkloadLimited(p *AttemptMemoryPeak) bool {
-	return pooledSampleLimited(p) || p.Events != nil && p.Events.High > 0
-}
 
 func memoryEvidenceExact(k ObservationKey, configuration string) string {
 	return identityHash(struct {
@@ -161,13 +123,13 @@ func (e *memoryEvidence) prepareWrite(batch *queueWriteBatch) error {
 	return nil
 }
 
-// Load or project before the queue begins serving requests. The projection
-// marker commits with its rows, so an interrupted upgrade can safely retry.
+// Load before the queue begins serving requests. A new queue writes the
+// projection markers the previous release checks, so a rollback adds nothing.
 func loadMemoryEvidence(db *sql.DB, s state) (*memoryEvidence, error) {
 	return (queueSQLiteWriter{db: db}).loadMemoryEvidence(s)
 }
 
-func (w queueSQLiteWriter) loadMemoryEvidence(s state) (*memoryEvidence, error) {
+func (w queueSQLiteWriter) loadMemoryEvidence(state) (*memoryEvidence, error) {
 	db := w.db
 	if _, err := db.Exec(memoryEvidenceSchema); err != nil {
 		return nil, err
@@ -177,113 +139,17 @@ func (w queueSQLiteWriter) loadMemoryEvidence(s state) (*memoryEvidence, error) 
 	}
 	evidence, err := readMemoryEvidence(db)
 	if err == nil {
-		if err := evidence.readGPUSharing(db); err != nil {
-			return nil, err
-		}
-		return w.seedXPUHighWater(s, evidence)
+		return evidence, evidence.readGPUSharing(db)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	evidence = newMemoryEvidence().stage()
-	for _, point := range projectMemoryEvidence(s.WorkObservations) {
-		evidence.observe(point)
-	}
 	var batch queueWriteBatch
-	if err := evidence.prepareWrite(&batch); err != nil {
-		return nil, err
-	}
-	batch.add(`INSERT INTO memory_evidence(kind,key,data) VALUES ('projection','v1','true'), ('projection','v2','true'), ('projection','v3','true')`)
+	batch.add(`INSERT INTO memory_evidence(kind,key,data) VALUES ('projection','v1','true'), ('projection','v2','true'), ('projection','v3','true'), ('projection','xpu-ram-v2','true')`)
 	if err := w.apply(context.Background(), &batch); err != nil {
 		return nil, err
 	}
-	evidence.writes = nil
-	return w.seedXPUHighWater(s, evidence)
-}
-
-// Older workers report the RAM peak in the retained attempt even when the
-// coordinator could not use it as a complete R5 footprint. Import the latest
-// settled attempt only when its original allocation can still be identified.
-func (w queueSQLiteWriter) seedXPUHighWater(s state, evidence *memoryEvidence) (*memoryEvidence, error) {
-	var projected bool
-	err := w.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE kind='projection' AND key='xpu-ram-v2')`).Scan(&projected)
-	if err != nil || projected {
-		return evidence, err
-	}
-	e := evidence.stage()
-	for _, j := range s.Jobs {
-		if j.Spec.Needs.Memory != "auto" || len(j.AllocatedDevices) != 1 ||
-			j.StartedAt == nil || (j.State != "succeeded" && j.State != "failed") {
-			continue
-		}
-		m := retainedXPUAllocation(j, s.Machines[j.Machine])
-		if m == nil {
-			continue
-		}
-		var extension *Extension
-		if j.Spec.extensionJob() {
-			// The selected digest and the frozen variant describe the
-			// attempt even when today's qualification has been withdrawn.
-			if j.Extension == nil || j.Extension.Digest == "" {
-				continue
-			}
-			i := slices.IndexFunc(j.Extensions, func(e Extension) bool { return e.Digest == j.Extension.Digest })
-			if i < 0 || !j.Extensions[i].matchesTarget(m) {
-				continue
-			}
-			extension = &j.Extensions[i]
-		}
-		key, _ := pooledEvidenceKeyForExtension(j, m, extension)
-		if !xpuAutoRAM(j, key, len(j.AllocatedDevices)) {
-			continue
-		}
-		for _, fact := range j.MemoryAttempts {
-			if fact.Attempt == j.Attempt && fact.Machine == j.Machine && fact.Session == j.Session &&
-				(fact.LearningReason == "eligible" || fact.LearningReason == "attempt_failed") {
-				if peak := xpuRAMHighWater(fact.MemoryPeak); validRate(peak) {
-					e.observeHighWater(key, peak)
-				}
-				break
-			}
-		}
-	}
-	var batch queueWriteBatch
-	if err := e.prepareWrite(&batch); err != nil {
-		return nil, err
-	}
-	batch.add(`INSERT INTO memory_evidence(kind,key,data) VALUES ('projection','xpu-ram-v2','true')`)
-	if err := w.apply(context.Background(), &batch); err != nil {
-		return nil, err
-	}
-	e.writes = nil
-	return e, nil
-}
-
-func retainedXPUAllocation(j *Job, worker *Machine) *Machine {
-	if worker == nil {
-		return nil
-	}
-	m := allocationMachine(worker, j.AllocatedDevices)
-	if m.Device != j.AllocatedDevices[0] || m.GPU != "xpu" || m.UnifiedMemory {
-		return nil
-	}
-	if worker.Session == j.Session {
-		return m
-	}
-	// A worker restart can change the session without changing the card.
-	// Require the recorded attempt, selection and physical card to agree.
-	t := j.Timing
-	if j.Extension == nil || t == nil || t.Key == nil || t.Machine != j.Machine || t.Session != j.Session ||
-		t.Execution.ID != j.ID || t.Execution.Attempt != j.Attempt || t.Key.Target != machineTarget(m) ||
-		t.Key.ExtensionDigest != j.Extension.Digest || t.Key.Component != m.Device || t.Key.Hardware == "" {
-		return nil
-	}
-	if slices.ContainsFunc(worker.Devices, func(d MachineDevice) bool {
-		return d.ID == m.Device && d.Identity == t.Key.Hardware
-	}) {
-		return m
-	}
-	return nil
+	return newMemoryEvidence(), nil
 }
 
 func (e *memoryEvidence) readGPUSharing(db *sql.DB) error {

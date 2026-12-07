@@ -9,7 +9,6 @@ import (
 	"errors"
 	"maps"
 	"math"
-	"math/bits"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -468,7 +467,6 @@ func mergeExternalMemoryBucket(a, b *externalMemoryBucket) *externalMemoryBucket
 	}
 	if a == nil {
 		copy := *b
-		copy.Counts, copy.Values = maps.Clone(b.Counts), maps.Clone(b.Values)
 		copy.ByteCounts, copy.ByteMax = maps.Clone(b.ByteCounts), maps.Clone(b.ByteMax)
 		copy.ByteMin = maps.Clone(b.ByteMin)
 		copy.Quiescent = mergeExternalMemoryBucket(nil, b.Quiescent)
@@ -492,18 +490,6 @@ func mergeExternalMemoryBucket(a, b *externalMemoryBucket) *externalMemoryBucket
 		}
 		a.ByteCounts[bin] += n
 		a.ByteMax[bin] = max(a.ByteMax[bin], b.ByteMax[bin])
-	}
-	for bin, n := range b.Counts {
-		value := externalBinUpper(int(bin))
-		byteBin := uint8(bits.Len64(uint64(math.Ceil(value * (1 << 30)))))
-		a.ByteCounts[byteBin] += uint64(n)
-		a.ByteMax[byteBin] = max(a.ByteMax[byteBin], value)
-	}
-	for encoded, n := range b.Values {
-		value := math.Float64frombits(encoded)
-		byteBin := uint8(bits.Len64(uint64(math.Ceil(value * (1 << 30)))))
-		a.ByteCounts[byteBin] += n
-		a.ByteMax[byteBin] = max(a.ByteMax[byteBin], value)
 	}
 	if b.MaxGB > a.MaxGB {
 		a.MaxGB, a.PeakAt = b.MaxGB, b.PeakAt

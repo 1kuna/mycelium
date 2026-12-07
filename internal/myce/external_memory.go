@@ -33,10 +33,8 @@ type externalMemoryBucket struct {
 	ByteMax    map[uint8]float64     `json:"byte_max,omitempty"`
 	// Idle quantiles use lower endpoints: binning must never erase variation.
 	ByteMin map[uint8]float64 `json:"byte_min,omitempty"`
-	Values  map[uint64]uint64 `json:"values,omitempty"`
 	End     time.Time         `json:"end,omitempty"`
 	Start   time.Time         `json:"start"`
-	Counts  map[uint8]uint32  `json:"counts"`
 	MaxGB   float64           `json:"max_gb"`
 	PeakAt  time.Time         `json:"peak_at"`
 }
@@ -74,12 +72,6 @@ type ExternalMemoryHistory struct {
 	Week      ExternalMemoryWindow   `json:"7d"`
 }
 
-func externalBinUpper(i int) float64 {
-	if i == 0 {
-		return 0
-	}
-	return .125 * math.Pow(1.2, float64(i-1))
-}
 func (q *Queue) recordExternalMemory(m *Machine) {
 	o := m.MemoryObservation
 	if !validHostMemoryObservation(o) {
@@ -195,20 +187,12 @@ func (r *externalMemoryRing) window(now time.Time, duration time.Duration) Exter
 		if b.Start.After(w.LastAt) {
 			w.LastAt = b.Start
 		}
-		for i, n := range b.Counts {
-			values[externalBinUpper(int(i))] += uint64(n)
-			w.Samples += uint64(n)
-		}
 		for bin, n := range b.ByteCounts {
 			value := b.ByteMax[bin]
 			if lower, ok := b.ByteMin[bin]; ok {
 				value = lower
 			}
 			values[value] += n
-			w.Samples += n
-		}
-		for value, n := range b.Values {
-			values[math.Float64frombits(value)] += n
 			w.Samples += n
 		}
 		if w.PeakAt.IsZero() || b.MaxGB > w.MaxGB || b.MaxGB == w.MaxGB && b.PeakAt.Before(w.PeakAt) {
