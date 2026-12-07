@@ -273,38 +273,6 @@
       ],
       "type": "object"
     },
-    "AttemptHostMemoryCharge": {
-      "properties": {
-        "attempt": {
-          "type": "integer"
-        },
-        "gib": {
-          "type": "number"
-        },
-        "id": {
-          "type": "string"
-        },
-        "observed_gb": {
-          "type": "number"
-        },
-        "progress": {
-          "type": "integer"
-        },
-        "sample_id": {
-          "type": "integer"
-        },
-        "session": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "attempt",
-        "session",
-        "gib"
-      ],
-      "type": "object"
-    },
     "AttemptIO": {
       "properties": {
         "pressure": {
@@ -3035,10 +3003,6 @@
           "$ref": "#/$defs/PieceBinding",
           "x-contract": "stable"
         },
-        "device_memory_floor_gb": {
-          "type": "number",
-          "x-contract": "diagnostic"
-        },
         "diagnostic_code": {
           "type": "string",
           "x-contract": "diagnostic"
@@ -3188,10 +3152,6 @@
           ],
           "x-contract": "diagnostic"
         },
-        "host_memory_charge": {
-          "$ref": "#/$defs/AttemptHostMemoryCharge",
-          "x-contract": "diagnostic"
-        },
         "host_memory_override_gb": {
           "type": "number",
           "x-contract": "diagnostic"
@@ -3271,16 +3231,12 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
-        "measured_needs": {
-          "$ref": "#/$defs/SizeHint",
-          "x-contract": "diagnostic"
-        },
         "memory": {
           "$ref": "#/$defs/MemoryPools",
           "x-contract": "diagnostic"
         },
         "memory_attempts": {
-          "description": "Persisted memory facts, independent of learning and diagnostic history. Retention follows local capacity and evidence dependencies; open attempts and distinct measurements are preserved. memory_attempts_dropped counts historical evictions. Prelaunch attempts without a peak are omitted. Exact attempt/machine/session, observed memory_peak when available, and the resolved memory_envelope. Missing counters are unknown, not zero. Historical readings cannot be reconstructed.",
+          "description": "Persisted memory facts, independent of learning and diagnostic history. Retention follows local capacity and evidence dependencies; open attempts and distinct measurements are preserved. Prelaunch attempts without a peak are omitted. Exact attempt/machine/session, observed memory_peak when available, and the resolved memory_envelope. Missing counters are unknown, not zero. Historical readings cannot be reconstructed.",
           "items": {
             "$ref": "#/$defs/AttemptMemoryFacts"
           },
@@ -3290,25 +3246,11 @@
           ],
           "x-contract": "diagnostic"
         },
-        "memory_attempts_dropped": {
-          "description": "Number of historical memory attempt rows evicted by earlier releases. Omitted zero. Prelaunch attempts without a peak do not create rows or increment this count.",
-          "minimum": 0,
-          "type": "integer",
-          "x-contract": "diagnostic"
-        },
-        "memory_censored_oom_growth_gb": {
-          "type": "number",
-          "x-contract": "diagnostic"
-        },
         "memory_envelope": {
           "$ref": "#/$defs/JobMemoryEnvelope",
           "x-contract": "diagnostic"
         },
         "memory_fallback": {
-          "$ref": "#/$defs/SizeHint",
-          "x-contract": "diagnostic"
-        },
-        "memory_oom_floor": {
           "$ref": "#/$defs/SizeHint",
           "x-contract": "diagnostic"
         },
@@ -3339,14 +3281,6 @@
         "notify": {
           "$ref": "#/$defs/NotifyStatus",
           "description": "Completion webhook delivery for a job submitted with --notify: the registered receiver name and delivery state, never its URL. A failing or failed delivery also sets finding when no other finding applies.",
-          "x-contract": "diagnostic"
-        },
-        "oom_capacity": {
-          "$ref": "#/$defs/SizeHint",
-          "x-contract": "diagnostic"
-        },
-        "oom_retries": {
-          "type": "integer",
           "x-contract": "diagnostic"
         },
         "output_files": {
@@ -3465,7 +3399,7 @@
           "x-contract": "diagnostic"
         },
         "resource_attempts": {
-          "description": "Per-attempt cumulative CPU and block I/O counters with latest I/O PSI, retaining every distinct attempt. resource_attempts_dropped reports historical evictions. Exact attempt/machine/session fenced; missing counters unknown; process-tree CPU a sampled lower bound. Observational only.",
+          "description": "Per-attempt cumulative CPU and block I/O counters with latest I/O PSI, retaining every distinct attempt. Exact attempt/machine/session fenced; missing counters unknown; process-tree CPU a sampled lower bound. Observational only.",
           "items": {
             "$ref": "#/$defs/AttemptResourceFacts"
           },
@@ -3473,11 +3407,6 @@
             "array",
             "null"
           ],
-          "x-contract": "diagnostic"
-        },
-        "resource_attempts_dropped": {
-          "minimum": 0,
-          "type": "integer",
           "x-contract": "diagnostic"
         },
         "resources": {
@@ -3583,10 +3512,6 @@
             "array",
             "null"
           ],
-          "x-contract": "diagnostic"
-        },
-        "storage_attempts_dropped": {
-          "type": "integer",
           "x-contract": "diagnostic"
         },
         "storage_envelope": {

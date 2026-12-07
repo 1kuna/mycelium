@@ -469,9 +469,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				if jobPaused(j) || c.Recovering || q.maintenanceBlocked(hostID(&m)) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
 					return nil
 				}
-				out := cloneJob(j)
-				out.LedgerEntries = nil
-				reply.Attempts = append(reply.Attempts, attemptOffer(&out))
+				reply.Attempts = append(reply.Attempts, q.attemptOffer(cloneJob(j), &m))
 				return nil
 			}
 		}

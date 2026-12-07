@@ -226,7 +226,6 @@ type Queue struct {
 	settledScan      settledScan              // Lists the settled rows startup left in SQLite.
 	loadedSettled    map[string]bool          // Settled rows this write group loaded (loadSettledJob).
 	startupRows      map[string]*Job          // Open only: settled rows a scan decoded, for the reference rebuild.
-	slimJobRecords   bool                     // Write settled job rows with shared values; see job_record_codec.go.
 	records          *queueRecords
 	clock            Clock
 	root             string
@@ -411,7 +410,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 			return nil, err
 		}
 	}
-	q := &Queue{sharedWriter: shared, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
+	q := &Queue{sharedWriter: shared, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.path = path
 	q.diskHost, _ = os.Hostname()
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
@@ -2570,7 +2569,6 @@ func (q *Queue) assign(j *Job, m *Machine) Job {
 	j.Liveness = nil
 	j.Stall, j.stallProgress = nil, stallProgress{}
 	now := q.clock.Now()
-	j.PriorityPolicy = q.priorityMatch(j.Spec)
 	j.FaultEvidence = nil
 	j.AssignedAt = &now
 	if !j.Spec.Needs.cpuOnly() {
@@ -2599,11 +2597,8 @@ func (q *Queue) assign(j *Job, m *Machine) Job {
 		}
 	}
 	j.Progress = 0
-	if j.Spec.localFiles() || j.CheckpointMigration {
-		j.CheckpointInterruptionSeconds = q.s.HostInterruptions[hostID(m)].checkpointInterruptionInterval()
-		if j.ResumeFiles != nil {
-			j.Progress = j.ResumeFiles.Generation
-		}
+	if (j.Spec.localFiles() || j.CheckpointMigration) && j.ResumeFiles != nil {
+		j.Progress = j.ResumeFiles.Generation
 	}
 	j.YieldGeneration = 0
 	if y := j.ScarceHostYield; y != nil {
@@ -2629,7 +2624,5 @@ func (q *Queue) assign(j *Job, m *Machine) Job {
 	entry.Placement = j.Placement
 	q.appendJobLedger(j, entry)
 	q.refreshHostMemory()
-	out := cloneJob(j)
-	out.LedgerEntries = nil
-	return out
+	return cloneJob(j)
 }

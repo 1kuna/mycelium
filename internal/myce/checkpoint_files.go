@@ -90,7 +90,6 @@ func (q *Queue) recordFileGeneration(j *Job, p checkpointPublication) {
 		}
 		j.LegacyCheckpointLayout = checkpointAppLayout(*j)
 		j.Spec.CheckpointPolicy, j.FileTransport, j.CheckpointMigration = "local_files", true, false
-		j.CheckpointInterruptionSeconds = q.s.HostInterruptions[hostID(q.s.Machines[p.Machine])].checkpointInterruptionInterval()
 		if p.Checkpoint.Generation == 0 {
 			return
 		}

@@ -306,24 +306,6 @@ func (s hostMemorySample) identifiedHostForecast(now time.Time) (float64, bool) 
 	return s.hostForecast(now), true
 }
 
-// Durable exact-attempt demand and replaceable forecast survive restart without
-// preserving resident credit. Nil ObservedGB means a pre-provenance opaque floor:
-// it cannot safely be attributed to forecast, so it remains conservative.
-type AttemptHostMemoryCharge struct {
-	Execution
-	Session    string   `json:"session"`
-	GiB        float64  `json:"gib"`
-	ObservedGB *float64 `json:"observed_gb,omitempty"`
-	SampleID   int64    `json:"sample_id,omitempty"`
-}
-
-func retainedHostCharge(j *Job) float64 {
-	if c := j.HostMemoryCharge; c != nil && c.ID == j.ID && c.Attempt == j.Attempt && c.Session == j.Session {
-		return c.GiB
-	}
-	return 0
-}
-
 func (q *Queue) retainHostMemoryCharges(machine string, now time.Time) {
 	m := q.s.Machines[machine]
 	if measuredDarwinMemory(m) {

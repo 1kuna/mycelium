@@ -138,6 +138,13 @@ type attemptKey struct {
 
 func (k attemptKey) matches(e Execution) bool { return k.job == e.ID && k.attempt == e.Attempt }
 
-func attemptOffer(j *Job) AttemptDirective {
-	return AttemptDirective{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Job: j}
+// attemptOffer hands m one attempt. The launch inputs that follow from current
+// policy and the host's measured interruptions are computed here, never stored.
+func (q *Queue) attemptOffer(j Job, m *Machine) AttemptDirective {
+	j.LedgerEntries = nil
+	j.PriorityPolicy = q.priorityMatch(j.Spec)
+	if j.Spec.localFiles() || j.CheckpointMigration {
+		j.CheckpointInterruptionSeconds = q.s.HostInterruptions[hostID(m)].checkpointInterruptionInterval()
+	}
+	return AttemptDirective{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Job: &j}
 }

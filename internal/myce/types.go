@@ -486,11 +486,10 @@ type Job struct {
 	LaunchCapacityWait map[string]LaunchCapacityWait `json:"launch_capacity_wait,omitempty"`
 	ExecutionEvidence  *ExecutionEvidence            `json:"execution_evidence,omitempty"`
 
-	CPUDemand               *JobCPUDemand          `json:"cpu_demand,omitempty"`
-	CPUObservation          *SharedCPUObservation  `json:"cpu_observation,omitempty"`
-	ResourceAttempts        []AttemptResourceFacts `json:"resource_attempts,omitempty"`
-	ResourceAttemptsDropped int                    `json:"resource_attempts_dropped,omitempty"`
-	Hold                    *Hold                  `json:"hold,omitempty"`
+	CPUDemand        *JobCPUDemand          `json:"cpu_demand,omitempty"`
+	CPUObservation   *SharedCPUObservation  `json:"cpu_observation,omitempty"`
+	ResourceAttempts []AttemptResourceFacts `json:"resource_attempts,omitempty"`
+	Hold             *Hold                  `json:"hold,omitempty"`
 	// Finding is derived on each read and never persisted; see JobFinding.
 	Finding             *JobFinding          `json:"finding,omitempty"`
 	NativeCheckFailures []NativeCheckFailure `json:"native_check_failures,omitempty"`
@@ -515,18 +514,17 @@ type Job struct {
 
 	NativeIsolationRefusals map[string]NativeIsolationRefusal `json:"native_isolation_refusals,omitempty"`
 
-	HostAvoidance          map[string][]HostAvoidance `json:"host_avoidance,omitempty"`
-	Pause                  *JobPause                  `json:"pause,omitempty"`
-	YieldPause             *YieldPause                `json:"yield_pause,omitempty"`
-	PauseRevision          uint64                     `json:"pause_revision,omitempty"`
-	ExecutionRelease       string                     `json:"execution_release,omitempty"`
-	PayloadDiskWait        *payloadDiskWait           `json:"payload_disk_wait,omitempty"`
-	StorageEnvelope        *JobStorageEnvelope        `json:"storage_envelope,omitempty"`
-	StorageAttempts        []AttemptStorageFacts      `json:"storage_attempts,omitempty"`
-	StorageAttemptsDropped int                        `json:"storage_attempts_dropped,omitempty"`
-	RequirementReasons     []RequirementReasonStatus  `json:"requirement_reasons,omitempty"`
-	SpecProjection         *SpecProjection            `json:"spec_projection,omitempty"`
-	EnvironmentLock        *EnvironmentLock           `json:"environment_lock,omitempty"`
+	HostAvoidance      map[string][]HostAvoidance `json:"host_avoidance,omitempty"`
+	Pause              *JobPause                  `json:"pause,omitempty"`
+	YieldPause         *YieldPause                `json:"yield_pause,omitempty"`
+	PauseRevision      uint64                     `json:"pause_revision,omitempty"`
+	ExecutionRelease   string                     `json:"execution_release,omitempty"`
+	PayloadDiskWait    *payloadDiskWait           `json:"payload_disk_wait,omitempty"`
+	StorageEnvelope    *JobStorageEnvelope        `json:"storage_envelope,omitempty"`
+	StorageAttempts    []AttemptStorageFacts      `json:"storage_attempts,omitempty"`
+	RequirementReasons []RequirementReasonStatus  `json:"requirement_reasons,omitempty"`
+	SpecProjection     *SpecProjection            `json:"spec_projection,omitempty"`
+	EnvironmentLock    *EnvironmentLock           `json:"environment_lock,omitempty"`
 
 	PlacementIntent     *PlacementIntent     `json:"placement_intent,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
@@ -586,8 +584,6 @@ type Job struct {
 
 	EntryCoverage *EntryCoverage `json:"entry_coverage,omitempty"`
 
-	HostMemoryCharge *AttemptHostMemoryCharge `json:"host_memory_charge,omitempty"`
-
 	// Mean time between interruptions on the assigned worker's physical host.
 	CheckpointInterruptionSeconds float64 `json:"checkpoint_interruption_seconds,omitempty"`
 
@@ -606,15 +602,8 @@ type Job struct {
 	MemoryEnvelope            *JobMemoryEnvelope           `json:"memory_envelope,omitempty"`
 	Memory                    *MemoryPools                 `json:"memory,omitempty"`
 	MemoryAttempts            []AttemptMemoryFacts         `json:"memory_attempts,omitempty"`
-	MemoryAttemptsDropped     int                          `json:"memory_attempts_dropped,omitempty"`
 	MemoryFallback            *SizeHint                    `json:"memory_fallback,omitempty"`
 	HostMemoryOverrideGB      float64                      `json:"host_memory_override_gb,omitempty"`
-	MemoryOOMFloor            *SizeHint                    `json:"memory_oom_floor,omitempty"`
-	MemoryCensoredOOMGrowthGB *float64                     `json:"memory_censored_oom_growth_gb,omitempty"`
-	DeviceMemoryFloorGB       float64                      `json:"device_memory_floor_gb,omitempty"`
-	MeasuredNeeds             *SizeHint                    `json:"measured_needs,omitempty"`
-	OOMCapacity               *SizeHint                    `json:"oom_capacity,omitempty"`
-	OOMRetries                int                          `json:"oom_retries,omitempty"`
 	Extensions                []Extension                  `json:"extensions,omitempty"`
 	Extension                 *ExtensionSelection          `json:"extension,omitempty"`
 	OutputFiles               map[string]string            `json:"output_files,omitempty"`

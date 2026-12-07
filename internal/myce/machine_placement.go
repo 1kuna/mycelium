@@ -397,9 +397,7 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 		if j.State == "stopping" {
 			reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
 		} else if !recovering && !jobPaused(j) && !q.maintenanceBlocked(hostID(m)) && workerDataFits(j.Spec, m) && sharedInputsFit(j.Spec, m) && q.checkpointReady(j, m) {
-			out := cloneJob(j)
-			out.LedgerEntries = nil
-			reply.Attempts = append(reply.Attempts, attemptOffer(&out))
+			reply.Attempts = append(reply.Attempts, q.attemptOffer(cloneJob(j), m))
 		}
 	}
 	// Let supervisors drain immediate-cleanup reports before offering more work.

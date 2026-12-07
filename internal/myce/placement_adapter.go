@@ -670,7 +670,7 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, releasedMove bool, now
 				}
 				routes[device] = placement.TargetFacts{Barred: reason, Reservation: reservation, FailedRecipe: failedRecipe, Preparation: recipe, RequiredRecipes: dependencies,
 					Resources: placement.TargetResources{Cores: max(1, cores), HostRAM: host, MinRAM: minimum,
-						MinCard: max(n.MinDeviceMemoryGB, target.DeviceMemoryFloorGB), CardHint: card}}
+						MinCard: n.MinDeviceMemoryGB, CardHint: card}}
 			}
 			pj.Routes[m.ID] = routes
 		}
@@ -1294,8 +1294,7 @@ func (q *Queue) applyOffers(plan placement.Plan, m *Machine, reply *Reply) {
 			continue
 		}
 		q.setStartMemory(candidate, target, s)
-		out := q.assign(candidate, target)
-		reply.Attempts = append(reply.Attempts, attemptOffer(&out))
+		reply.Attempts = append(reply.Attempts, q.attemptOffer(q.assign(candidate, target), m))
 	}
 }
 

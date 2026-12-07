@@ -483,7 +483,7 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch) (*queuePersistenceUpda
 		return nil
 	}
 	put := func(key string, value any) error {
-		data, err := q.marshalPersistenceValue(key, value)
+		data, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
@@ -1008,15 +1008,6 @@ func assembleQueueRecord(root []byte, members map[string]json.RawMessage) ([]byt
 		object[field] = value
 	}
 	return json.Marshal(object)
-}
-
-// Dirty records are encoded exactly once. No whole-state comparison caches.
-func (q *Queue) marshalPersistenceValue(key string, value any) ([]byte, error) {
-	data, err := json.Marshal(value)
-	if j, ok := value.(*Job); ok && err == nil && q.slimJobRecords && strings.HasPrefix(key, "jobs/") && !mutableJob(j) {
-		data = slimJobRecord(data)
-	}
-	return data, err
 }
 
 // Large attachments already have their own SQLite rows in normalized-state-v3.
