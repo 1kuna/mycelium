@@ -20,7 +20,6 @@ type AttemptOutcome struct {
 	StagingTimings     *StagingTimings         `json:"staging_timings,omitempty"`
 	LaunchTimings      *LaunchTimings          `json:"launch_timings,omitempty"`
 	PublicationTimings *PublicationTimings     `json:"publication_timings,omitempty"`
-	inputsStaged       bool                    // transient positive staging evidence; not part of the wire/history shape.
 	Placement          *PlacementDecision      `json:"placement,omitempty"`
 	Diagnostics        *AttemptDiagnostics     `json:"diagnostics,omitempty"`
 	Attempt            int                     `json:"attempt"`
@@ -56,7 +55,6 @@ func attemptOutcome(j *Job, r Result) AttemptOutcome {
 		FaultEvidence:          j.FaultEvidence, SignalEvidence: r.SignalEvidence,
 		ExecutionEvidence: safeExecutionEvidence(r.ExecutionEvidence, j.Attempt),
 		StopTimeline:      stopTimeline(j, r),
-		inputsStaged:      r.Success || j.StartedAt != nil || j.InputsStagedAt != nil || r.InputsStagedAt != nil,
 		StagingTimings:    j.StagingTimings,
 		LaunchTimings:     j.LaunchTimings,
 		Placement:         j.Placement,
@@ -140,7 +138,6 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 		}
 	}
 	q.recordLaunchRefusalHealth(j, outcome)
-	q.recordRemainingAttemptHealth(j, outcome)
 	for i, old := range j.AttemptHistory {
 		if old.Attempt == outcome.Attempt && old.Machine == outcome.Machine && old.Session == outcome.Session {
 			j.AttemptHistory[i] = outcome

@@ -53,7 +53,6 @@ func (q *Queue) detectRemainingHealth() {
 		for reason, bad := range reasons {
 			observe("reports/"+m.ID+"/"+reason, !intentional && bad, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: reason})
 		}
-		seen["cache/"+m.ID] = true // Retire conditions only when their worker is gone.
 	}
 	for _, m := range q.s.Machines {
 		if m.Replacement != nil {
@@ -64,86 +63,8 @@ func (q *Queue) detectRemainingHealth() {
 		observe("reports/"+m.ID+"/tool_inventory_report_missing", !intentional && toolNeeded[m.ID] && m.toolInventory == nil && m.ToolInventory == nil, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: "tool_inventory_report_missing"})
 	}
 	for key := range q.s.Health.Conditions {
-		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "cache/")
-		if managed && !seen[key] {
+		if strings.HasPrefix(key, "reports/") && !seen[key] {
 			q.observeCurrentHealth(key, false, HealthAlert{})
-		}
-	}
-}
-
-// The two latest non-planned endings are enough to prove repetition. Store
-// replaceable evidence first; detect only after the queue transaction's final
-// classifier has overwritten any provisional requeue record. Two is a protocol
-// definition of repeated loss, not a timed fleet threshold.
-type healthEnding struct {
-	JobID   string `json:"job_id"`
-	Attempt int    `json:"attempt"`
-	Session string `json:"session"`
-	Infra   bool   `json:"infra,omitempty"`
-	Staged  bool   `json:"staged,omitempty"`
-	Refused bool   `json:"refused,omitempty"`
-}
-
-func sameHealthEnding(a healthEnding, j *Job, o AttemptOutcome) bool {
-	return a.JobID == j.ID && a.Attempt == o.Attempt && a.Session == o.Session
-}
-
-func ignoredAttemptHealth(j *Job, o AttemptOutcome) bool {
-	return cancelled(j) || o.PoliteStop || o.OperatorStop || o.PriorityStop != nil || plannedStop(j) || historyPlannedStop(j)
-}
-
-func (q *Queue) recordRemainingAttemptHealth(j *Job, o AttemptOutcome) {
-	key := "attempt-endings/" + o.Machine
-	c := q.s.Health.Conditions[key]
-	c.Endings = slices.Clone(c.Endings)
-	i := slices.IndexFunc(c.Endings, func(e healthEnding) bool { return sameHealthEnding(e, j, o) })
-	if ignoredAttemptHealth(j, o) {
-		if i >= 0 {
-			c.Endings = slices.Delete(c.Endings, i, i+1)
-			q.s.Health.Conditions[key] = c
-		}
-		return
-	}
-	cause := o.ExecutionCause
-	e := healthEnding{JobID: j.ID, Attempt: o.Attempt, Session: o.Session, Infra: o.Interrupted && !o.OutOfMemory && !launchRefusalOutcome(o), Staged: o.inputsStaged, Refused: cause != nil && cause.Operation == "input_staging" && cause.Class != "cancelled"}
-	if i >= 0 {
-		c.Endings[i] = e
-	} else {
-		c.Endings = append(c.Endings, e)
-		if len(c.Endings) > 2 {
-			c.Endings = c.Endings[len(c.Endings)-2:]
-		}
-	}
-	if q.s.Health.Conditions == nil {
-		q.s.Health.Conditions = map[string]healthCondition{}
-	}
-	q.s.Health.Conditions[key] = c
-}
-
-func (q *Queue) detectAttemptEndingHealth() {
-	for key, c := range q.s.Health.Conditions {
-		machine, ok := strings.CutPrefix(key, "attempt-endings/")
-		if !ok {
-			continue
-		}
-		host := machine
-		if m := q.s.Machines[machine]; m != nil {
-			host = hostID(m)
-		}
-		e := healthEnding{}
-		if len(c.Endings) > 0 {
-			e = c.Endings[len(c.Endings)-1]
-		}
-		repeated := len(c.Endings) == 2 && c.Endings[0].Infra && c.Endings[1].Infra
-		q.observeCurrentHealth("infrastructure-streak/"+machine, repeated, HealthAlert{Kind: "infrastructure_loss_streak", Host: host, Machine: machine, JobID: e.JobID, Attempt: e.Attempt, Reason: "consecutive_infrastructure_losses"})
-		// Missing staging facts cannot establish recovery. Use the latest positive
-		// refusal or successful staging/start fact; unknown endings leave it alone.
-		for i := len(c.Endings) - 1; i >= 0; i-- {
-			ending := c.Endings[i]
-			if ending.Refused || ending.Staged {
-				q.observeCurrentHealth("attempt-staging/"+machine, ending.Refused, HealthAlert{Kind: "staging_cache_refused", Host: host, JobID: ending.JobID, Attempt: ending.Attempt, Reason: "input_staging_refused"})
-				break
-			}
 		}
 	}
 }
