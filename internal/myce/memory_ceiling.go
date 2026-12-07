@@ -510,7 +510,7 @@ func jointMemoryRoot(root, slice string) (string, error) {
 
 func (c *memoryCeilings) setJointMemoryLimit(ctx context.Context, root string, budget HostMemoryBudget, swap int64, command func(context.Context, ...string) error) error {
 	bytes, err := memoryBytes(budget.GiB)
-	if err != nil || swap < 0 || budget.Measured && bytes == 0 {
+	if err != nil || swap < 0 {
 		return errors.New("invalid joint memory allowance")
 	}
 	if bytes > 0 {

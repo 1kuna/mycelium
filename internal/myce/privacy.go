@@ -27,10 +27,6 @@ func deviceReasonDiagnostic(reason string) string {
 	}
 }
 
-func (q *Queue) publicSnapshot(contexts ...context.Context) (Snapshot, error) {
-	return q.publicStatusSnapshot(nil, contexts...)
-}
-
 func (q *Queue) publicStatusSnapshot(options *statusOptions, contexts ...context.Context) (Snapshot, error) {
 	s, err := q.statusSnapshotOptions(options, contexts...)
 	if s.Freshness != nil {

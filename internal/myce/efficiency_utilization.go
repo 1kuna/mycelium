@@ -48,15 +48,14 @@ func (q *Queue) targetActivity(t *Machine) (occupied bool, activity string) {
 type UtilizationReport struct {
 	nonProductionHours     float64
 	nonProductionBusyHours float64
-	Since                  time.Time          `json:"since"`
-	Through                time.Time          `json:"through"`
-	IdleCardHoursWhileWait float64            `json:"idle_card_hours_while_work_waited"`
-	BusyCardHoursWhileWait float64            `json:"busy_card_hours_while_work_waited"`
-	UnknownCardHours       float64            `json:"unknown_card_hours"`
-	Cards                  []CardUtilization  `json:"cards"`
-	WouldFit               []WouldFitRow      `json:"would_have_fit_at_measured_size"`
-	Intervals              []SlotIdleInterval `json:"intervals,omitempty"`
-	Coverage               string             `json:"coverage"`
+	Since                  time.Time         `json:"since"`
+	Through                time.Time         `json:"through"`
+	IdleCardHoursWhileWait float64           `json:"idle_card_hours_while_work_waited"`
+	BusyCardHoursWhileWait float64           `json:"busy_card_hours_while_work_waited"`
+	UnknownCardHours       float64           `json:"unknown_card_hours"`
+	Cards                  []CardUtilization `json:"cards"`
+	WouldFit               []WouldFitRow     `json:"would_have_fit_at_measured_size"`
+	Coverage               string            `json:"coverage"`
 }
 
 type CardUtilization struct {

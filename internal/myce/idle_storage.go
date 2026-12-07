@@ -35,12 +35,12 @@ CREATE INDEX IF NOT EXISTS host_idle_end ON host_idle_intervals(end);
 // database. WAL NORMAL avoids an additional storage sync on every tick. A
 // machine crash can lose recent evidence, which the report exposes as unknown.
 func (q *Queue) openIdleHistory(path string) {
-	if err := q.idleHistory.openStorage(q.shutdownContext, path); err != nil {
+	if err := q.idleHistory.openStorage(path); err != nil {
 		log.Printf("host idle evidence storage unavailable: %v", err)
 	}
 }
 
-func (h *idleHistory) openStorage(ctx context.Context, path string) (err error) {
+func (h *idleHistory) openStorage(path string) (err error) {
 	path, err = filepath.Abs(path)
 	if err != nil {
 		return err
@@ -58,10 +58,10 @@ func (h *idleHistory) openStorage(ctx context.Context, path string) (err error) 
 			_ = db.Close()
 		}
 	}()
-	var pages, free, pageBytes uint64
+	var pages, free uint64
 	var mode int
-	err = db.QueryRow(`SELECT page_count, freelist_count, page_size, auto_vacuum
-FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size(), pragma_auto_vacuum()`).Scan(&pages, &free, &pageBytes, &mode)
+	err = db.QueryRow(`SELECT page_count, freelist_count, auto_vacuum
+FROM pragma_page_count(), pragma_freelist_count(), pragma_auto_vacuum()`).Scan(&pages, &free, &mode)
 	if err != nil {
 		return err
 	}
@@ -76,9 +76,6 @@ FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size(), pragma_au
 	}
 	db.SetMaxOpenConns(2) // One retention writer and one concurrent WAL reader.
 	h.db, h.path, h.incremental, h.reclaim = db, path, incremental, incremental && free > 0
-	if !incremental {
-		h.startRebuild(ctx, pageBytes, workerDiskProbe)
-	}
 	return nil
 }
 
@@ -127,9 +124,6 @@ func (q *Queue) closeIdleHistory() error {
 	h.captureMu.Unlock()
 	if done != nil {
 		<-done
-	}
-	if h.rebuildDone != nil {
-		<-h.rebuildDone
 	}
 	h.readMu.Lock()
 	defer h.readMu.Unlock()
@@ -279,13 +273,6 @@ FROM json_each(?) j JOIN host_idle_intervals i
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if h.rebuild != nil {
-		delta := idleRebuildDelta{end: end, prune: prune}
-		if len(writes) > 0 {
-			delta.upsert = data
-		}
-		*h.rebuild = append(*h.rebuild, delta)
-	}
 	h.retained = retained
 	h.reclaim = h.reclaim || prune && h.incremental
 	return nil
@@ -353,12 +340,9 @@ FROM pragma_freelist_count(), pragma_page_size()`).Scan(&storage.FreePages, &pag
 	out.IdleHistoryStorage = &storage
 }
 
-func (q *Queue) readIdleStatus(ctx context.Context, options *statusOptions, now time.Time) (*IdleReport, error) {
-	since := options.idleSince
-	if since.IsZero() {
-		since = now.Add(-idleReportWindow)
-	}
-	slots, err := q.slotReport(ctx, since, now, options.idleIntervals)
+func (q *Queue) readIdleStatus(ctx context.Context, now time.Time) (*IdleReport, error) {
+	since := now.Add(-idleReportWindow)
+	slots, err := q.slotReport(ctx, since, now)
 	if err != nil {
 		return nil, err
 	}

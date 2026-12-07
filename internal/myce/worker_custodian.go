@@ -692,7 +692,6 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 	w.initInventoryProbe()
 	w.Client.Clock = w.Clock
 	w.Client.launchTimingWire = &atomic.Bool{}
-	w.Client.hostRAMGateWire = &atomic.Bool{}
 	w.Client.sharedWire = &atomic.Bool{}
 	w.rootMonitor = &workerRootMonitor{expected: map[string]string{}}
 	// Linux adoption requires the delegated worker leaf. Refuse before the first

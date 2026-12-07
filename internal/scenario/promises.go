@@ -134,37 +134,26 @@ func (suite suite) placement(t *testing.T) {
 	})
 }
 
-func (f *scenarioFleet) expectHealthAlert(kind, job, state string) {
+// expectHold checks a queued job's plan reason, by public hold kind and
+// diagnostic code.
+func (f *scenarioFleet) expectHold(id, want string) {
 	f.t.Helper()
-	var status struct {
-		Alerts []struct {
-			Kind  string `json:"kind"`
-			JobID string `json:"job_id"`
-			State string `json:"state"`
-		} `json:"health_alerts"`
+	j := f.expect(id, "queued", "")
+	if j.Hold == nil || j.Hold.Kind+"/"+j.DiagnosticCode != want {
+		f.t.Fatalf("job %s hold %+v code %q, want %s", id, j.Hold, j.DiagnosticCode, want)
 	}
-	if err := f.client.Call(f.ctx, http.MethodGet, "/api/status?sections=health", nil, &status); err != nil {
-		f.t.Fatal(err)
-	}
-	for _, a := range status.Alerts {
-		if a.Kind == kind && a.JobID == job && a.State == state {
-			return
-		}
-	}
-	f.t.Fatalf("%s alert did not become %s", kind, state)
 }
 
 func (suite suite) waits(t *testing.T) {
-	t.Run("permanent target alert follows the planner wait", func(t *testing.T) {
+	t.Run("a job no machine can run says so until one joins", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, smallGPU)
 		needs := scenarioAccelerator()
 		needs.Needs.MinDeviceMemoryGB = 2 * f.workers[smallGPU].TotalMemoryGB
 		j := f.submit(needs)
 		f.advance(0)
-		f.expectHealthAlert("job_target_unsatisfied", j.ID, "open")
+		f.expectHold(j.ID, "no_eligible_host/card_capacity")
 		f.join(largeGPU)
 		f.advance(0)
-		f.expectHealthAlert("job_target_unsatisfied", j.ID, "closed")
 		f.succeed(f.start(largeGPU, j.ID), largeGPU)
 	})
 
@@ -196,39 +185,6 @@ func (suite suite) waits(t *testing.T) {
 		if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != lower.ID {
 			t.Fatalf("expected the remaining demand's preparation: %+v", reply.EnvironmentPlan)
 		}
-	})
-	t.Run("failed recipe alert follows the waiting route", func(t *testing.T) {
-		f := suite.newScenarioFleet(t, cpuNode, peerCPU)
-		for _, role := range []fleetRole{cpuNode, peerCPU} {
-			builder := f.workers[role]
-			builder.EnvironmentBuilder = true
-			f.workers[role] = builder
-			f.noOffer(role)
-		}
-		s := scenarioJob()
-		s.Environment = &Environment{Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
-			Files: map[string][]byte{"requirements.txt": []byte("fixture==1.0.0\n")}}
-		j := f.submit(s)
-		reply := f.noOffer(cpuNode)
-		if len(reply.EnvironmentPlan) != 1 {
-			t.Fatalf("no recipe to build: %+v", reply.EnvironmentPlan)
-		}
-		builder := f.workers[cpuNode]
-		plan := reply.EnvironmentPlan[0]
-		builder.EnvironmentReports = []EnvironmentReport{{Key: plan.Key, Attempt: plan.Launch.Attempt, State: "failed", FailureKind: "deterministic"}}
-		f.workers[cpuNode] = builder
-		f.noOffer(cpuNode)
-		f.advance(0)
-		f.expectHealthAlert("environment_recipe_failed", "", "open")
-		f.control(j.ID, "cancel", nil)
-		builder.EnvironmentReports = nil // A missed report does not clear retained evidence.
-		f.workers[cpuNode] = builder
-		f.noOffer(cpuNode)
-		f.advance(time.Second)
-		f.expectHealthAlert("environment_recipe_failed", "", "closed")
-		f.submit(s)
-		f.advance(0)
-		f.expectHealthAlert("environment_recipe_failed", "", "open")
 	})
 	t.Run("previous-release worker upgrade unblocks checkpoint model continuity", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode)
