@@ -823,7 +823,7 @@ func errorField(err error) string {
 	return ""
 }
 func (q *Queue) Run(ctx context.Context) error {
-	q.readWarm.enable(&q.publishedReads)
+	q.serving.Store(true)
 	runtimeCtx, stopRuntime := context.WithCancel(ctx)
 	runtimeDone := make(chan struct{})
 	go func() { defer close(runtimeDone); q.runFleetQueueRuntime(runtimeCtx) }()

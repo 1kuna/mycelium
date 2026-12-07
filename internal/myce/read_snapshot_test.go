@@ -3,77 +3,8 @@ package myce
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"net/http/httptest"
-	"strings"
 	"testing"
 )
-
-func TestReadSnapshotColdReceiptDiscardsLedgerBeforeBudgeting(t *testing.T) {
-	q, clock := fixture(t)
-	j := &Job{ID: "retained-ledger", State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: spec("experiment")}
-	for i := range 10000 {
-		j.LedgerEntries = append(j.LedgerEntries, JobLedgerEntry{Sequence: i + 1, Reason: strings.Repeat(`history, \"ledger_entries\": []`, 4)})
-	}
-	if err := q.update(func() error { q.putJob(j.ID, j); return nil }); err != nil {
-		t.Fatal(err)
-	}
-	request := func() *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", "/api/jobs/"+j.ID, nil)
-		r.Header.Set("Authorization", "Bearer test")
-		w := httptest.NewRecorder()
-		API{q, "test"}.Handler().ServeHTTP(w, r)
-		return w
-	}
-	budgetHost(q, 2, 1)
-	if w := request(); w.Code != 503 {
-		t.Fatal("cold decode escaped capacity", w.Code)
-	}
-	budgetHost(q, 2<<20, 1)
-	w := request()
-	var got Job
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.ID != j.ID || len(got.LedgerEntries) != 0 {
-		t.Fatal("discarded ledger prevented receipt recovery", w.Code, w.Body.String())
-	}
-	if q.requestBudgets.held != 0 {
-		t.Fatal("decode capacity leaked")
-	}
-}
-
-func TestReadSnapshotColdKeyedStatusDiscardsLedgerBeforeBudgeting(t *testing.T) {
-	for _, endpoint := range []string{"/api/status", "/api/status?jobs=active"} {
-		t.Run(endpoint, func(t *testing.T) {
-			q, _ := fixture(t)
-			s := spec("experiment")
-			s.SubmissionKey = "keyed-ledger"
-			j := submit(t, q, s)
-			if err := q.update(func() error {
-				live := q.touchJob(j.ID)
-				live.State, live.ReleaseConfirmed = "succeeded", true
-				for i := range 10000 {
-					live.LedgerEntries = append(live.LedgerEntries, JobLedgerEntry{Sequence: i + 1, Reason: strings.Repeat("retained history", 8)})
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			budgetHost(q, 2<<20, 1)
-			r := httptest.NewRequest("GET", endpoint, nil)
-			r.Header.Set("Authorization", "Bearer test")
-			w := httptest.NewRecorder()
-			API{q, "test"}.Handler().ServeHTTP(w, r)
-			if w.Code != 200 {
-				t.Fatal("embedded ledger prevented cold status", w.Code, w.Body.String())
-			}
-			if len(q.s.Submissions[submissionDigest(s.Project, s.SubmissionKey)].Job.LedgerEntries) != 10000 {
-				t.Fatal("read discarded durable ledger")
-			}
-			if q.requestBudgets.held != 0 {
-				t.Fatal("decode capacity leaked")
-			}
-		})
-	}
-}
 
 // Idle diagnostics normally warm active records after commits. These tests
 // own the initial decode so they can block it or verify its request budget.

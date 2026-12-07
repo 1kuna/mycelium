@@ -134,11 +134,10 @@ func (q *Queue) captureResolveView(ctx context.Context) (*Queue, error) {
 	imported := q.records != nil && (q.records.jobCount != len(q.s.Jobs) || q.records.submissionCount != len(q.s.Submissions))
 	if imported || q.readGeneration == nil {
 		unlock()
-		v, _, err := q.liveSource(ctx, "", liveCopy{history: true, collections: true})
+		v, _, err := q.liveSource(ctx, "", liveCopy{collections: true})
 		return v, err
 	}
 	snapshot := q.captureResolveSnapshot()
-	snapshot.view.evidenceRetention = q.evidenceRetention
 	// Configuration setters do not commit, so the published copies can lag
 	// a registered environment or model. Small; charged before copying.
 	// Check-ins can update machines (contact, inventory) without a commit,

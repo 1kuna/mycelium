@@ -10,9 +10,10 @@ import (
 // Set only by test builds; the product path has no full-diff checker.
 var auditQueueRecords func(*Queue) func() error
 
-// Retained answers remain addressable in s.Jobs/s.Submissions. Only live work
-// participates in ordinary transactions and scheduling. Cold mutations must
-// enter through touchJob/touchSubmission; insertions use putJob/putSubmission.
+// s.Jobs holds resident jobs (residentJob). A settled job's committed row
+// joins a transaction through retainedJob and leaves memory after the commit
+// (evictSettled). Mutations enter through touchJob/touchSubmission; insertions
+// use putJob/putSubmission.
 // Touch before the first nested mutation so both rollback and the durable dirty
 // set own the original decision. Derived diagnostics use their view journals.
 // This is an in-memory index, rebuilt from the same SQLite records on startup.
@@ -25,6 +26,7 @@ type queueRecords struct {
 	catalogCounts             [4]int
 	machineCount              int
 	removed                   map[string]*Job
+	loadErr                   error           // A settled row this transaction could not read.
 	stopEvents                map[string]*Job // Includes legacy terminal stop receipts.
 	live                      map[string]*Job
 	bindings                  map[string]string // retained job ID -> submission digest
@@ -95,29 +97,101 @@ func (d *recordDeadlines) dueN(now time.Time, limit int) []string {
 func mutableJob(j *Job) bool {
 	return checkpointMirrorsPending(j) || !terminal(j.State) || attemptReleasePending(j)
 }
-func (q *Queue) indexJob(id string, j *Job) {
-	if q.evidenceLearned == nil {
-		q.evidenceLearned = map[string]bool{}
-		q.evidenceLedgerCounts = map[string]int{}
+
+// residentJob stays in memory: live work, and a settled job that still owes
+// work or feeds placement. That is a job a host release, preparation plan or
+// reservation names, a stop a worker has not confirmed, an undelivered
+// completion webhook, or a qualification check that check-ins read.
+func residentJob(j *Job, held map[string]bool) bool {
+	return mutableJob(j) || held[j.ID] || workerStopEventJob(j) || webhookUndelivered(j) || j.Spec.ExtensionCheck != nil
+}
+
+func (q *Queue) heldJobs() map[string]bool {
+	held := map[string]bool{}
+	for _, r := range q.s.HostReleases {
+		held[r.Job] = true
 	}
-	if j != nil {
-		for _, e := range j.LedgerEntries[min(len(j.LedgerEntries), q.evidenceLedgerCounts[id]):] {
-			if e.WorkLearning != nil {
-				q.evidenceLearned[identityHash(e.WorkLearning.Key)] = true
+	for _, p := range q.s.PreparationPlans {
+		held[p.Demand] = true
+	}
+	for _, r := range q.s.Reservations {
+		held[r.Job] = true
+	}
+	return held
+}
+
+// liveJobIDs is the root's startup list, written in the commit that changes it.
+func (q *Queue) liveJobIDs() []string {
+	held := q.heldJobs()
+	ids := []string{}
+	for id, j := range q.s.Jobs {
+		if residentJob(j, held) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// evictSettled drops committed jobs that no longer need memory. Their rows
+// answer later reads and transactions. Runs between transactions only.
+func (q *Queue) evictSettled() {
+	q.loadedSettled = nil
+	held := q.heldJobs()
+	for id, j := range q.s.Jobs {
+		if _, committed := q.persisted["jobs/"+id]; !committed || residentJob(j, held) {
+			continue // An uncommitted import stays until a commit writes it.
+		}
+		delete(q.s.Jobs, id)
+		delete(q.persisted, "jobs/"+id)
+		if q.records != nil {
+			q.records.jobCount--
+			delete(q.records.live, id)
+			if r := q.s.Submissions[q.records.bindings[id]]; r != nil && r.Job == j {
+				r.Job = nil
 			}
 		}
-		q.evidenceLedgerCounts[id] = len(j.LedgerEntries)
 	}
-	if j == nil || terminal(j.State) {
-		for key := range q.evidenceDeferred {
-			q.enqueueEvidence(key)
-		}
-		q.evidenceDeferred = nil
-	}
+}
 
-	if j == nil || terminal(j.State) {
-		q.evidenceGeneration++
+// deletedJob reports a job this transaction removed. A settled job it touched
+// without loading was never in memory, and its row stays.
+func (q *Queue) deletedJob(id string) bool {
+	old, touched := q.records.jobs[id]
+	return touched && q.s.Jobs[id] == nil && (old != nil || q.loadedSettled[id])
+}
+
+// loadSettledJob brings a settled job's committed row into this transaction
+// with one primary-key read of the local database. evictSettled drops it
+// after the commit unless it became resident again.
+func (q *Queue) loadSettledJob(id string) *Job {
+	if q.db == nil || id == "" || q.records.loadErr != nil {
+		return nil
 	}
+	data, j, err := readCommittedJob(q.db, id) // The writer connection is idle during a turn.
+	if err != nil {
+		q.records.loadErr = err
+		return nil
+	}
+	if j == nil {
+		return nil
+	}
+	q.s.Jobs[id] = j
+	if q.persisted != nil {
+		q.persisted["jobs/"+id] = data
+	}
+	if q.loadedSettled == nil {
+		q.loadedSettled = map[string]bool{}
+	}
+	q.loadedSettled[id] = true
+	q.records.jobCount++
+	if r := q.s.Submissions[q.records.bindings[id]]; r != nil && r.JobID == id && r.Job == nil {
+		r.Job = j
+	}
+	return j
+}
+
+func (q *Queue) indexJob(id string, j *Job) {
 	q.indexDependency(id, j)
 	q.indexFanOut(id, j)
 	q.records.timers.set(id, q.jobDue(j))
@@ -218,7 +292,13 @@ func (q *Queue) indexSubmission(id string, r *submissionRecord) {
 	}
 }
 func (q *Queue) rebuildRecords() {
+	settled := q.records
 	q.records = &queueRecords{logsDone: map[string]bool{}, removed: map[string]*Job{}, live: map[string]*Job{}, bindings: map[string]string{}, jobCount: len(q.s.Jobs), submissionCount: len(q.s.Submissions)}
+	if settled != nil {
+		// Settled jobs left memory but keep their deadlines and relations.
+		q.records.history, q.records.logs, q.records.logsDone, q.records.files = settled.history, settled.logs, settled.logsDone, settled.files
+		q.records.after, q.records.dependents, q.records.fanOutParent = settled.after, settled.dependents, settled.fanOutParent
+	}
 	for id, j := range q.s.Jobs {
 		q.indexJob(id, j)
 	}
@@ -246,9 +326,15 @@ func (q *Queue) liveJobs() map[string]*Job {
 	}
 	return q.records.live
 }
+
+// touchJob journals a job before its first change in this transaction. A
+// settled job's committed row is loaded first (loadSettledJob).
 func (q *Queue) touchJob(id string) *Job {
 	q.enqueueMaintenance(id, false)
 	j := q.s.Jobs[id]
+	if j == nil && q.records != nil && q.records.updating {
+		j = q.loadSettledJob(id)
+	}
 	if q.records != nil && q.records.updating {
 		if _, ok := q.records.jobs[id]; !ok {
 			var old *Job
@@ -409,7 +495,6 @@ func (q *Queue) beginRecords() (recordUndo, error) {
 		inputClaimsJSON: q.fileInputClaimsJSON}, nil
 }
 func (q *Queue) rollbackRecords(old recordUndo) {
-	q.evidenceGeneration++
 	jobs, submissions := q.s.Jobs, q.s.Submissions
 	base := old.base
 	base.Extensions, base.WorkObservations, base.StorageObservations = old.catalogs.Extensions, old.catalogs.WorkObservations, old.catalogs.StorageObservations
@@ -481,7 +566,9 @@ func (q *Queue) indexTouchedRecords() {
 	q.records.catalogCounts = q.catalogCounts()
 	q.records.machineCount = len(q.s.Machines)
 	for id := range q.records.jobs {
-		q.indexJob(id, q.s.Jobs[id])
+		if j := q.s.Jobs[id]; j != nil || q.deletedJob(id) {
+			q.indexJob(id, j)
+		}
 	}
 	for id, old := range q.records.submissions {
 		r := q.s.Submissions[id]

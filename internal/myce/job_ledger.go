@@ -137,7 +137,7 @@ func (q *Queue) JobLedger(id string, after, highWater, limit int, requestContext
 	}
 
 	// The ledger is read from the job's committed row, never under q.mu.
-	data, err := q.readColdQueueRecord(requestCtx, "jobs/"+id)
+	data, err := q.readCommittedRow(requestCtx, "jobs/"+id)
 	if err == nil && data == nil {
 		err = &HTTPError{Status: 410, Code: "job_ledger_unavailable", Message: "job ledger is unknown or has expired under history retention"}
 	} else if err == nil {

@@ -96,10 +96,6 @@ func (q *Queue) existingSubmission(s Spec, fingerprint string) (*Job, error) {
 	if record.CancelledAt == nil && record.Fingerprint != fingerprint {
 		return nil, submissionFailure(false)
 	}
-	j := record.Job
-	if live := q.s.Jobs[record.JobID]; live != nil {
-		j = live
-	}
-	copy := cloneJob(j)
+	copy := cloneJob(q.retainedJob(record.JobID))
 	return &copy, nil
 }

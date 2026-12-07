@@ -252,7 +252,7 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 				err = &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
 			} else if err == nil && !live {
 				var j *Job
-				if j, err = decodeCommittedJob(ctx, data); err == nil {
+				if j, err = decodeReadJob(data); err == nil {
 					jobs[i] = waitState(j.ID, j)
 					jobs[i].Revision = 1
 				}

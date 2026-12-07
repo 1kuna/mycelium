@@ -156,7 +156,7 @@ func transportDeadline(ctx context.Context) time.Time {
 // publishPlan starts the new generation's solve after a commit, so readers
 // usually find it ready. Fixtures without a serving queue solve on demand.
 func (q *Queue) publishPlan() {
-	if q.readWarm.enabled.Load() {
+	if q.serving.Load() {
 		index := q.publishedReads.Load()
 		if q.planGeneration(index) != 0 {
 			q.startPlanSolve(index, nil)

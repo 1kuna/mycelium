@@ -38,7 +38,7 @@ func TestCheckinWaitingOnQueueLockIsNotWorkerSilence(t *testing.T) {
 	})
 	c.Advance(6 * time.Second)
 	q.maintain() // Another update's maintenance runs while the check-in waits.
-	gone, state := q.s.Machines[worker.ID].Gone, q.s.Jobs[j.ID].State
+	gone, state := q.s.Machines[worker.ID].Gone, testJob(q, j.ID).State
 	q.mu.Unlock()
 	if gone || state != "running" {
 		t.Fatalf("queue lock wait judged a reporting worker quiet: gone=%v state=%s", gone, state)
@@ -100,7 +100,7 @@ func TestCheckinCancelledWhileWaitingRetainsBoundedContact(t *testing.T) {
 	c.Advance(12 * time.Second)
 	cancel()
 	q.maintain()
-	gone, state := q.s.Machines[worker.ID].Gone, q.s.Jobs[j.ID].State
+	gone, state := q.s.Machines[worker.ID].Gone, testJob(q, j.ID).State
 	q.mu.Unlock()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled check-in: %v", err)

@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -89,31 +88,11 @@ func TestQueuePersistenceInputClaimsRollbackRestart(t *testing.T) {
 	assertClaims(first)
 }
 
-// The startup fast path must reconstruct exactly the state read by the
-// adjacent-release document decoder, including keyed answers and split fields.
+// Startup reconstructs the durable document's root, machines, keyed answers
+// and catalogs, and of its jobs only the resident ones. A root the previous
+// release wrote has no live list; one scan of the job rows gives the same state.
 func TestQueuePersistenceStartupMatchesDocument(t *testing.T) {
 	q, _ := candidateCostFixture(t)
-	t.Run("map_overflow_pages_during_startup", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		if err := withStartupQueueReader(ctx, q.db, func(conn *sql.Conn) error {
-			var size int64
-			if err := conn.QueryRowContext(ctx, "PRAGMA mmap_size").Scan(&size); err != nil {
-				return err
-			}
-			if size <= 0 {
-				return fmt.Errorf("startup reader did not map the SQLite file")
-			}
-			cancel()
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		var size int64
-		if err := q.db.QueryRow("PRAGMA mmap_size").Scan(&size); err != nil || size != 0 {
-			t.Fatalf("cancelled scan left writer mmap_size=%d: %v", size, err)
-		}
-	})
 	s := cpuSpec(1, 1)
 	s.SubmissionKey = "cutover-key"
 	if _, err := q.Submit(s); err != nil {
@@ -133,58 +112,56 @@ func TestQueuePersistenceStartupMatchesDocument(t *testing.T) {
 	if err := json.Unmarshal(data, &expected); err != nil {
 		t.Fatal(err)
 	}
-	// Keep the document reader as the independent sequential reference. Sparse
-	// rowids exercise the concurrent ranges without assuming dense inserts.
-	if _, err := q.db.Exec("UPDATE queue_state SET rowid=rowid*1000000"); err != nil {
-		t.Fatal(err)
+	held := (&Queue{s: expected}).heldJobs()
+	for id, j := range expected.Jobs {
+		if !residentJob(j, held) {
+			delete(expected.Jobs, id)
+		}
 	}
-	q.s = state{}
-	if err := q.readStartupState(normalizedQueueMarker); err != nil {
-		t.Fatal(err)
+	for _, record := range expected.Submissions {
+		if record.Job == nil {
+			record.Job = expected.Jobs[record.JobID]
+		}
 	}
+	if len(expected.Jobs) == 0 || len(expected.LiveJobs) != len(expected.Jobs) {
+		t.Fatalf("fixture lists %d live jobs for %d resident", len(expected.LiveJobs), len(expected.Jobs))
+	}
+	load := func() {
+		t.Helper()
+		q.s = state{}
+		if err := q.readStartupState(normalizedQueueMarker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load()
 	if !reflect.DeepEqual(expected, q.s) {
 		t.Fatal("record decoding changed the durable state")
 	}
-	if q.db.Stats().MaxOpenConnections != 1 {
-		t.Fatal("startup left concurrent connections enabled for ordinary writes")
-	}
-	for pragma, expected := range map[string]int{"busy_timeout": 5000, "synchronous": 2, "mmap_size": 0} {
-		var got int
-		if err := q.db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != expected {
-			t.Fatalf("startup changed writer %s: %d, %v", pragma, got, err)
-		}
-	}
 	for _, record := range q.s.Submissions {
-		if record.Job != q.s.Jobs[record.JobID] {
-			t.Fatal("keyed answer did not reuse committed job")
+		if j := q.s.Jobs[record.JobID]; j != nil && record.Job != j {
+			t.Fatal("keyed answer did not reuse the loaded job")
 		}
 	}
-	// Both reader and decoder failures must join the bounded startup pipeline.
-	// A following load must still return the complete, unchanged state.
-	for _, tc := range []struct{ name, key, data string }{
-		{"invalid_field_key", "fields/invalid", `{}`},
-		{"invalid_json", "jobs/corrupt", `{"id":`},
-		{"invalid_reference", "jobs/corrupt", `{"$refs":[],"id":{"$ref":0}}`},
-		{"missing_field_root", fieldPrefix("jobs/corrupt") + "cmVhc29u", `"orphan"`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := q.db.Exec("INSERT INTO queue_state(key,data) VALUES(?,?)", tc.key, []byte(tc.data)); err != nil {
-				t.Fatal(err)
-			}
-			if err := q.readStartupState(normalizedQueueMarker); err == nil {
-				t.Fatal("corrupt startup record accepted")
-			}
-			if _, err := q.db.Exec("DELETE FROM queue_state WHERE key=?", tc.key); err != nil {
-				t.Fatal(err)
-			}
-			q.s = state{}
-			if err := q.readStartupState(normalizedQueueMarker); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(expected, q.s) {
-				t.Fatal("failed startup changed the following load")
-			}
-		})
+	root := durableQueueRecord(t, q.db, "state")
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(root, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "live_jobs")
+	previous, _ := json.Marshal(fields)
+	if _, err := q.db.Exec("UPDATE queue_state SET data=? WHERE key='state'", previous); err != nil {
+		t.Fatal(err)
+	}
+	load()
+	expected.LiveJobs = nil
+	if !reflect.DeepEqual(expected, q.s) {
+		t.Fatal("scanning the job rows changed the durable state")
+	}
+	if _, err := q.db.Exec("INSERT INTO queue_state(key,data) VALUES('fields/invalid','{}')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.readStartupState(normalizedQueueMarker); err == nil {
+		t.Fatal("corrupt startup record accepted")
 	}
 }
 
@@ -209,7 +186,7 @@ func TestQueuePersistenceRetiredDockerJob(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ {
 		q = reopenQueue(t, q, clock)
-		stored := q.s.Jobs[original.ID]
+		stored := testJob(q, original.ID)
 		if stored == nil || stored.State != original.State || !reflect.DeepEqual(stored.Spec.Run, original.Spec.Run) {
 			t.Fatalf("restart %d lost Docker history: %+v", i, stored)
 		}
@@ -241,7 +218,7 @@ func TestQueuePersistenceIgnoresRetiredResident(t *testing.T) {
 		t.Fatal(err)
 	}
 	q = reopenQueue(t, q, clock)
-	stored := q.s.Jobs["model-history"]
+	stored := testJob(q, "model-history")
 	if stored == nil || stored.State != "succeeded" || stored.Spec.Name != "historical model job" {
 		t.Fatalf("retired binding affected restored job: %+v", stored)
 	}

@@ -221,6 +221,7 @@ func (q *Queue) persistUsage() error {
 		}
 		return err
 	}
+	q.s.LiveJobs = q.liveJobIDs()
 	if err := q.withoutQueueMutex(prepare); err != nil {
 		return err
 	}
@@ -240,17 +241,6 @@ func (q *Queue) persistUsage() error {
 	}
 	q.commitPersistenceRoot(next)
 	for key, value := range next.records {
-		if key != "state" {
-			if cold, ok := q.coldRecords[key]; ok {
-				q.replaceEvidenceBytes(cold.size, len(value))
-				if strings.HasPrefix(key, "jobs/") {
-					q.enqueueEvidence(key)
-				}
-			} else {
-				q.noteEvidenceRecord(key, q.persisted[key], value)
-			}
-		}
-		delete(q.coldRecords, key)
 		if value == nil {
 			delete(q.persisted, key)
 		} else {

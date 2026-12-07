@@ -302,7 +302,7 @@ func TestAPIJobReplyRedactsExecutionPayload(t *testing.T) {
 		t.Error("status must retain logs policy without declaring it omitted")
 	}
 	q.mu.Lock()
-	stored := q.s.Jobs[j.ID]
+	stored := testJob(q, j.ID)
 	unchanged := stored.Spec.Files["private-input.txt"] == ref && stored.Spec.Run.Env["MYCE_TOKEN"] == "private-token"
 	q.mu.Unlock()
 	if !unchanged {

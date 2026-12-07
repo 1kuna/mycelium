@@ -1004,7 +1004,6 @@ type Snapshot struct {
 	Summary            *StatusSummary      `json:"summary,omitempty"`
 	IdleHistoryStorage *IdleHistoryStorage `json:"idle_history_storage,omitempty"`
 
-	EvidenceRetention   *EvidenceRetention   `json:"evidence_retention,omitempty"`
 	Freshness           *SnapshotFreshness   `json:"freshness,omitempty"`
 	RestartGrace        *RestartGraceStatus  `json:"restart_grace,omitempty"`
 	StorageObservations []StorageObservation `json:"storage_observations,omitempty"`

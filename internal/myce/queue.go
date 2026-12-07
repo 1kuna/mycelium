@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,6 +70,11 @@ type state struct {
 	RetiredJobFiles map[string]bool `json:"retired_job_files,omitempty"`
 	// The token of this database's file reference table (file_references.go).
 	FileReferences string `json:"file_references,omitempty"`
+	// The jobs startup loads: live work and settled jobs still owing work
+	// (residentJob). Every other job row stays in SQLite until a request
+	// names it. The previous release drops the field on its first commit,
+	// so an absent list means one scan of the job rows (readStartupJobs).
+	LiveJobs []string `json:"live_jobs,omitempty"`
 
 	WorkObservations     map[string]WorkObservation `json:"work_observations,omitempty"`
 	EnrollmentRelease    *EnrollmentRelease         `json:"enrollment_release,omitempty"`
@@ -120,48 +126,38 @@ type state struct {
 	Front    int64               `json:"front"`
 }
 type Queue struct {
-	transferLedger     *transferLedger
-	sharedWriter       *sharedQueueWriter // Set only for an active shared-queue proof turn.
-	uploadLocks        tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
-	diskHost           string             // Physical hostname for co-located disk relief.
-	controlCPUSampler  *controlCPUSampler
-	walCheckpoint      queueWALCheckpoint
-	controlCPU         controlCPUObservation // q.mu; local queue host only.
-	startupTrace       func(string)          // Startup only; controlled phase names, no state values.
-	startupReadWorkers int
+	transferLedger    *transferLedger
+	sharedWriter      *sharedQueueWriter // Set only for an active shared-queue proof turn.
+	uploadLocks       tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
+	diskHost          string             // Physical hostname for co-located disk relief.
+	controlCPUSampler *controlCPUSampler
+	walCheckpoint     queueWALCheckpoint
+	controlCPU        controlCPUObservation // q.mu; local queue host only.
+	startupTrace      func(string)          // Startup only; controlled phase names, no state values.
 
-	readGeneration       *readGeneration
-	readSeq              uint64 // q.mu; numbers committed read generations.
-	publishedReads       atomic.Pointer[publishedReadIndex]
-	readWarm             readWarmer // Decodes new published records off q.mu.
-	readRoot             *readNode  // q.mu; immutable committed input generations.
-	readEnvironments     *EnvironmentCatalog
-	readRuntime          *observationState
-	readSamples          map[string]map[attemptKey]hostMemorySample
-	detachedRead         bool          // Private immutable source: never owns the live writer mutex.
-	sharedFilesBlocked   bool          // Committed file-store availability for a detached reader.
-	hostHealthReports    atomic.Uint64 // Queue receipt order; never worker wall time.
-	requestBudgets       requestBudgets
-	evidencePending      map[string]bool
-	evidenceRows         []string
-	evidenceBytes        uint64
-	evidenceDeferred     map[string]bool
-	evidenceLearned      map[string]bool
-	evidenceLedgerCounts map[string]int
-
-	evidenceGeneration  uint64
-	evidenceMaintenance evidenceMaintenance
-	evidenceRetention   *EvidenceRetention
-	waitStates          *waitStateIndex  // scalar committed wait observations; separate reader mutex.
-	nasInspections      *resolveNASCache // ephemeral evidence shared by every listener for this queue.
-	statusReadRoot      *readNode        // Detached views consult hold metadata without loading retained evidence.
-	statusResume        map[string]bool  // Failed-job resume eligibility, taken from the originals of a live copy.
-	statusCustody       *Queue           // A status source's cancellation view.
-	statusOwned         bool             // A status source whose rows are private copies.
-	plans               planSolver       // The published fleet plan.
-	deliveryMu          sync.Mutex
-	deliveryActive      *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
-	deliveryPublish     func(Job, *FileStore, string, func()) error // Test seam; set before use.
+	readGeneration     *readGeneration
+	readSeq            uint64 // q.mu; numbers committed read generations.
+	publishedReads     atomic.Pointer[publishedReadIndex]
+	serving            atomic.Bool // Run serves this queue: commits start the plan solve.
+	readRoot           *readNode   // q.mu; immutable committed input generations.
+	readEnvironments   *EnvironmentCatalog
+	readRuntime        *observationState
+	readSamples        map[string]map[attemptKey]hostMemorySample
+	detachedRead       bool          // Private immutable source: never owns the live writer mutex.
+	sharedFilesBlocked bool          // Committed file-store availability for a detached reader.
+	hostHealthReports  atomic.Uint64 // Queue receipt order; never worker wall time.
+	requestBudgets     requestBudgets
+	retentionCapacity  func(context.Context) (RetentionCapacity, error) // Test seam for the idle budget.
+	waitStates         *waitStateIndex                                  // scalar committed wait observations; separate reader mutex.
+	nasInspections     *resolveNASCache                                 // ephemeral evidence shared by every listener for this queue.
+	statusReadRoot     *readNode                                        // Detached views consult hold metadata without loading retained evidence.
+	statusResume       map[string]bool                                  // Failed-job resume eligibility, taken from the originals of a live copy.
+	statusCustody      *Queue                                           // A status source's cancellation view.
+	statusOwned        bool                                             // A status source whose rows are private copies.
+	plans              planSolver                                       // The published fleet plan.
+	deliveryMu         sync.Mutex
+	deliveryActive     *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
+	deliveryPublish    func(Job, *FileStore, string, func()) error // Test seam; set before use.
 	// Ephemeral exact-attempt samples: restart cannot renew a cached credit.
 	idleHistory       idleHistory
 	idleRevision      uint64 // Protected by q.mu, advances on scheduling commits only.
@@ -218,34 +214,40 @@ type Queue struct {
 	logRetention    time.Duration
 	environments    EnvironmentCatalog
 
-	wake            chan struct{}
-	lock            *os.File
-	borrowedLock    bool // The caller keeps holding the single-writer lock after Close.
-	mu              queueMutex
-	stopping        atomic.Bool // Fence before waiting for a queue transaction or either listener.
-	shutdownOnce    sync.Once
-	shutdownContext context.Context
-	shutdownCancel  context.CancelFunc
-	contactMu       sync.Mutex
-	contactRevision atomic.Uint64 // Live contact changes outside committed generations.
-	contacts        map[string]*workerContact
-	workerPolls     map[string]map[string]*workerPoll              // contactMu; machine -> session; request lifecycle, not transactional.
-	healthPreparing map[string]map[*hostHealthPreparation]struct{} // contactMu; request lifecycle, not transactional.
-	statusCache     statusCache
-	observeRequest  func(string, time.Duration)
-	observeRead     func(kind string) // Test seam: runs after a capture, before its projection.
-	writer          queueWriter
-	usageReader     *sql.DB
-	db              *sql.DB
-	persisted       map[string][]byte
-	coldRecords     map[string]coldQueueRecord
-	slimJobRecords  bool // Write settled job rows with shared values; see job_record_codec.go.
-	records         *queueRecords
-	clock           Clock
-	root            string
-	restartUntil    time.Time
-	unreported      map[string]bool
-	networkQuiet    bool
+	wake             chan struct{}
+	lock             *os.File
+	borrowedLock     bool // The caller keeps holding the single-writer lock after Close.
+	mu               queueMutex
+	stopping         atomic.Bool // Fence before waiting for a queue transaction or either listener.
+	shutdownOnce     sync.Once
+	shutdownContext  context.Context
+	shutdownCancel   context.CancelFunc
+	contactMu        sync.Mutex
+	contactRevision  atomic.Uint64 // Live contact changes outside committed generations.
+	contacts         map[string]*workerContact
+	workerPolls      map[string]map[string]*workerPoll              // contactMu; machine -> session; request lifecycle, not transactional.
+	healthPreparing  map[string]map[*hostHealthPreparation]struct{} // contactMu; request lifecycle, not transactional.
+	statusCache      statusCache
+	observeRequest   func(string, time.Duration)
+	observeRead      func(kind string) // Test seam: runs after a capture, before its projection.
+	writer           queueWriter
+	usageReader      *sql.DB
+	db               *sql.DB
+	persisted        map[string][]byte
+	path             string                   // The queue database; settled scans open their own reader.
+	settledCount     int                      // q.mu; entries in settledRoot.
+	settledRoot      *readNode                // q.mu; settled jobs by ID (settled_index.go).
+	settledPublished atomic.Pointer[readNode] // settledRoot as readers see it.
+	settledScan      settledScan              // Lists the settled rows startup left in SQLite.
+	loadedSettled    map[string]bool          // Settled rows this write group loaded (loadSettledJob).
+	startupRows      map[string]*Job          // Open only: settled rows a scan decoded, for the reference rebuild.
+	slimJobRecords   bool                     // Write settled job rows with shared values; see job_record_codec.go.
+	records          *queueRecords
+	clock            Clock
+	root             string
+	restartUntil     time.Time
+	unreported       map[string]bool
+	networkQuiet     bool
 	// rankReclaimPausing names a job a pause request is pausing, so the
 	// maintenance that request runs first can't reclaim room for it.
 	rankReclaimPausing string
@@ -403,10 +405,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		if err != nil {
 			return nil, err
 		}
-		started := clock.Now()
-		if bytes := warmStartupQueueFile(path); bytes > 0 {
-			log.Printf("event=queue_startup_read_ahead bytes=%d duration_ms=%.3f", bytes, float64(clock.Now().Sub(started))/float64(time.Millisecond))
-		}
 	}
 	db, err := openQueueSQLite(writerDSN)
 	if err != nil {
@@ -428,7 +426,8 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 			return nil, err
 		}
 	}
-	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
+	q := &Queue{sharedWriter: shared, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
+	q.path = path
 	q.diskHost, _ = os.Hostname()
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
 	q.healthStoreProbe.timeout = heartbeatFilesystemBudget
@@ -469,6 +468,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		return nil, err
 	}
 	fileReferences, err := q.openFileReferences()
+	q.startupRows = nil
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("load file references: %w", err)
@@ -548,6 +548,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		q.walCheckpoint.start(q.shutdownContext, checkpointPath, q.persistencePageBytes)
 	}
 	success = true
+	q.startSettledScan()
 	q.kickCheckpointShards()
 	return q, nil
 }
@@ -705,6 +706,9 @@ func (q *Queue) BeginShutdown() {
 func (q *Queue) Close() error {
 	// Fence even no-op control requests, which can skip the SQLite writer.
 	q.BeginShutdown()
+	if q.settledScan.done != nil {
+		<-q.settledScan.done
+	}
 	err := errors.Join(q.closeCheckpointShards(), q.closeIdleHistory())
 	q.walCheckpoint.wait()
 	if q.stopping.Load() {
@@ -1383,12 +1387,12 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	}); err != nil {
 		return err
 	}
-	evidenceErr := q.maintainEvidence(requestCtx)
+	q.measureIdleBudget(requestCtx)
 	q.flushIdleEvidence(requestCtx)
 	if q.sharedWriter != nil && !fileAvailable {
-		return errors.Join(evidenceErr, q.sweepQueueFiles(requestCtx, false))
+		return q.sweepQueueFiles(requestCtx, false)
 	}
-	return errors.Join(evidenceErr, q.advanceOutputDelivery(requestCtx), q.sweepQueueFiles(requestCtx, true))
+	return errors.Join(q.advanceOutputDelivery(requestCtx), q.sweepQueueFiles(requestCtx, true))
 }
 func (q *Queue) current(r Result) (*Job, error) {
 	j := q.touchJob(r.ID)
@@ -2020,9 +2024,32 @@ func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot,
 		return err
 	})
 	if err == nil {
+		err = q.appendSettledRows(ctx, &out)
+	}
+	if err == nil {
 		out.Usage, err = q.usageSnapshot(out.Now.Add(-7*24*time.Hour), ctx)
 	}
 	return out, err
+}
+
+// appendSettledRows adds every settled job's committed row to the in-process
+// snapshot, read after the writer's turn.
+func (q *Queue) appendSettledRows(ctx context.Context, out *Snapshot) error {
+	listed := make(map[string]bool, len(out.Jobs))
+	for _, j := range out.Jobs {
+		listed[j.ID] = true
+	}
+	err := scanJobRows(ctx, q.committedReader(), func(id string, _ []byte, j *Job) error {
+		if listed[id] {
+			return nil
+		}
+		projectCommandStarted(j)
+		j.Spec.Class = jobClass(j.Spec)
+		out.Jobs = append(out.Jobs, j)
+		return nil
+	})
+	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
+	return err
 }
 
 func (q *Queue) AppendLog(l LogChunk, requestContexts ...context.Context) error {

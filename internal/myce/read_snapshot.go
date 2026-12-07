@@ -22,7 +22,6 @@ type readNode struct {
 	record       *readRecord
 	left, right  *readNode
 	height, live int
-	warmed       atomic.Bool // The record and both immutable branches have been decoded.
 }
 type readRecord struct {
 	data      []byte              // The persistence journal already owns immutable encodings.
@@ -178,69 +177,6 @@ func decodeReadSubmission(data []byte) (*submissionRecord, error) {
 	return out, err
 }
 
-// Persisted JSON is already valid and compact. Locate the job's ledger value,
-// without tokenizing its strings or allocating its retained execution history.
-// A submission record contains the job one object level deeper.
-func readJobLedgerSpan(data []byte, jobDepth int) (int, int) {
-	depth, quoted, escaped := 0, false, false
-	for i, c := range data {
-		if quoted {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				quoted = false
-			}
-			continue
-		}
-		if c == '"' {
-			if depth == jobDepth && bytes.HasPrefix(data[i:], []byte(`"ledger_entries":`)) {
-				start := i
-				end := i + len(`"ledger_entries":`)
-				nesting, inString, escape := 0, false, false
-				for ; end < len(data); end++ {
-					v := data[end]
-					if inString {
-						if escape {
-							escape = false
-						} else if v == '\\' {
-							escape = true
-						} else if v == '"' {
-							inString = false
-						}
-						continue
-					}
-					if v == '"' {
-						inString = true
-						continue
-					}
-					if nesting == 0 && (v == ',' || v == '}') {
-						break
-					}
-					if v == '[' || v == '{' {
-						nesting++
-					}
-					if v == ']' || v == '}' {
-						nesting--
-					}
-				}
-				if end < len(data) && data[end] == ',' {
-					end++
-				} else if start > 0 && data[start-1] == ',' {
-					start--
-				}
-				return start, end
-			}
-			quoted = true
-		} else if c == '{' || c == '[' {
-			depth++
-		} else if c == '}' || c == ']' {
-			depth--
-		}
-	}
-	return 0, 0
-}
 func (r *readRecord) decode(key string) (any, error) {
 	if r.decoded.Load() {
 		return r.value, r.err
@@ -322,6 +258,7 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, stateRecord *re
 			}
 		}
 	}
+	held := q.heldJobs()
 	for key, data := range next {
 		// The immutable read schema remains assembled; durable inventories are rows.
 		if strings.HasPrefix(key, "machines/") || strings.HasPrefix(key, inputClaimRowPrefix) {
@@ -334,13 +271,14 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, stateRecord *re
 			continue
 		}
 
-		// An already cold record appears here only for a derived view change.
-		// A durable change first removes its old comparison in persistUsage.
-		// Hash the durable bytes, since next may carry a view-only marker.
-		_, cold := q.coldRecords[key]
-		if cold || q.compactColdRecord(key, q.persisted[key]) {
-			q.readRoot = readPut(q.readRoot, key, q.coldReadRecord(key))
-			continue
+		if id, ok := strings.CutPrefix(key, "jobs/"); ok {
+			if j := q.s.Jobs[id]; len(data) > 0 && j != nil && !residentJob(j, held) {
+				// A settled job leaves the tree for SQLite; its entry lists it.
+				q.readRoot = readPut(q.readRoot, key, nil)
+				q.putSettledEntry(id, settledEntryOf(j))
+				continue
+			}
+			q.dropSettledEntry(id)
 		}
 
 		// Read snapshots include recomputable diagnostics; SQLite keeps decisions.
@@ -395,63 +333,7 @@ func (q *Queue) publishReadRuntime() {
 		q.readSamples[id] = maps.Clone(samples)
 	}
 	q.publishedReads.Store(&publishedReadIndex{root: q.readRoot, capture: q.freezeReadCapture()})
-	q.readWarm.start(&q.publishedReads)
 	q.publishPlan()
-}
-
-// readWarmer decodes newly published immutable records once, in one background
-// goroutine, outside q.mu and outside every request. Without it each
-// concurrent read charged the same shared cold decode to its own request share,
-// and a share smaller than retained history refused every full or paged status
-// (projection_capacity_exceeded) until some read managed to decode it.
-// Decoded records are the queue's resident read cache, like q.s itself; a
-// commit adds only its changed records, so steady-state work is incremental.
-// The serving queue (Run) enables it; library and offline callers decode on
-// demand as before.
-type readWarmer struct {
-	enabled, running, pending atomic.Bool
-	idle                      sync.WaitGroup // tests: wait for a warm pass to finish
-}
-
-func warmReadNode(n *readNode) {
-	if n == nil || n.warmed.Load() {
-		return
-	}
-	warmReadNode(n.left)
-	if !n.record.decoded.Load() {
-		_, _ = n.record.decode(n.key)
-	}
-	warmReadNode(n.right)
-	n.warmed.Store(true)
-}
-
-func (w *readWarmer) enable(published *atomic.Pointer[publishedReadIndex]) {
-	w.enabled.Store(true)
-	w.start(published)
-}
-
-func (w *readWarmer) start(published *atomic.Pointer[publishedReadIndex]) {
-	if !w.enabled.Load() {
-		return
-	}
-	w.pending.Store(true)
-	if !w.running.CompareAndSwap(false, true) {
-		return
-	}
-	w.idle.Add(1)
-	go func() {
-		defer w.idle.Done()
-		for {
-			w.pending.Store(false)
-			if index := published.Load(); index != nil {
-				warmReadNode(index.root)
-			}
-			w.running.Store(false)
-			if !w.pending.Load() || !w.running.CompareAndSwap(false, true) {
-				return
-			}
-		}
-	}()
 }
 
 // q.mu is held. Startup configuration setters change capture inputs (file
@@ -559,9 +441,6 @@ func (g *readGeneration) controlState() (state, error) {
 }
 
 func (g *readGeneration) inputs(ctx context.Context) (state, *queueRecords, error) {
-	if err := g.chargeDecode(ctx, false, ""); err != nil {
-		return state{}, nil, err
-	}
 	g.once.Do(func() {
 		base := readGet(g.root, "state")
 		value, err := base.decode("state")
@@ -645,9 +524,6 @@ func resolveReadSubmissionJobs(s *state) {
 func (g *readGeneration) jobInputs(ctx context.Context, id string, settled *Job) (state, *queueRecords, error) {
 	j := settled
 	if selected := readGet(g.root, "jobs/"+id); j == nil && selected != nil {
-		if err := g.chargeDecode(ctx, false, id); err != nil {
-			return state{}, nil, err
-		}
 		value, err := selected.decode("jobs/" + id)
 		if err != nil {
 			return state{}, nil, err
@@ -675,9 +551,6 @@ func (g *readGeneration) jobInputs(ctx context.Context, id string, settled *Job)
 // Live work, catalogs and references, shared by queued receipts and status.
 // Retained history is neither decoded nor charged.
 func (g *readGeneration) liveInputs(ctx context.Context) (state, error) {
-	if err := g.chargeDecode(ctx, true, ""); err != nil {
-		return state{}, err
-	}
 	g.liveOnce.Do(func() {
 		value, err := readGet(g.root, "state").decode("state")
 		if err != nil {
@@ -763,11 +636,6 @@ func (g *readGeneration) nativeCheckInputs(ctx context.Context, s state) (state,
 			if record == nil {
 				continue
 			}
-			if allocation := projectionAllocation(ctx); allocation != nil && !record.decoded.Load() {
-				if err := chargeReadRecord(allocation, "submissions", record); err != nil {
-					return err
-				}
-			}
 			value, err := record.decode("submissions/" + key)
 			if err != nil {
 				return err
@@ -814,9 +682,6 @@ func (g *readGeneration) job(ctx context.Context, id string) (*Job, error) {
 	if record == nil {
 		return nil, nil
 	}
-	if err := g.chargeDecode(ctx, false, id); err != nil {
-		return nil, err
-	}
 	value, err := record.decode("jobs/" + id)
 	if err != nil {
 		return nil, err
@@ -860,7 +725,7 @@ type committedReadCapture struct {
 
 func (q *Queue) freezeReadCapture() *committedReadCapture {
 	generation, environments, runtime := q.readGeneration, q.readEnvironments, q.readRuntime
-	source := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
+	source := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable,
 		lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true,
 		placementRev: q.placementRev, poolLastStop: maps.Clone(q.poolLastStop)}
@@ -888,7 +753,7 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 	}
 	return &committedReadCapture{generation: generation, environments: environments, runtime: runtime, source: source,
 		contactInputs: q.captureContactInputs(source.clock), ledgers: ledgers, fresh: fresh,
-		retained: len(q.s.Jobs), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
+		retained: q.retainedCount(), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
 }
 
 func (capture *committedReadCapture) readQueue(ctx context.Context, id string, settled *Job, readAt time.Time) (*Queue, error) {
@@ -987,7 +852,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 	} else {
 		readAt = contact.clock.Now()
 	}
-	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable, evidenceRetention: base.evidenceRetention,
+	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable,
 		lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
 		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true, statusReadRoot: capture.generation.root,
@@ -1032,98 +897,4 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		source.s.Machines[key] = &copy
 	}
 	return source, nil
-}
-
-// The immutable input cache belongs to the queue. Charge its cold decode before
-// allocation; warm records are already included in the host's measured RSS.
-// Recursive response copies retain their independent existing charge below.
-func (g *readGeneration) chargeDecode(ctx context.Context, live bool, selected string) error {
-	allocation := projectionAllocation(ctx)
-	if allocation == nil {
-		return ctx.Err()
-	}
-	var failure error
-	charge := func(key string, r *readRecord) {
-		if r == nil || failure != nil || r.decoded.Load() {
-			return
-		}
-		group, name, _ := strings.Cut(key, "/")
-		if selected != "" && key != "state" && (group != "jobs" || name != selected) {
-			return
-		}
-		if live && (group == "jobs" || group == "submissions") && !r.mutable {
-			return
-		}
-		if live && group == "health_events" {
-			return
-		}
-		failure = chargeReadRecord(allocation, group, r)
-	}
-	if selected != "" {
-		charge("state", readGet(g.root, "state"))
-		charge("jobs/"+selected, readGet(g.root, "jobs/"+selected))
-	} else if live {
-		charge("state", readGet(g.root, "state"))
-		readWalk(g.root, true, charge)
-		for _, prefix := range liveReadCatalogs {
-			readWalkPrefix(g.root, prefix, charge)
-		}
-	} else {
-		readWalk(g.root, false, charge)
-	}
-	if failure != nil {
-		return failure
-	}
-	return ctx.Err()
-}
-
-func chargeReadRecord(allocation *requestAllocation, group string, r *readRecord) error {
-	var target reflect.Type
-	switch group {
-	case "state":
-		target = reflect.TypeFor[*state]()
-	case "jobs":
-		target = reflect.TypeFor[*Job]()
-	case "submissions":
-		target = reflect.TypeFor[*submissionRecord]()
-	case "extensions":
-		target = reflect.TypeFor[*Extension]()
-	case "work_observations":
-		target = reflect.TypeFor[*WorkObservation]()
-	case "storage_observations":
-		target = reflect.TypeFor[*StorageObservation]()
-	case "external_memory":
-		target = reflect.TypeFor[*externalMemoryRing]()
-	case "health_events":
-		target = reflect.TypeFor[*HealthAlert]()
-	}
-	fitting := allocation.limit - allocation.held
-	data := r.data
-	start, end := 0, 0
-	if group == "jobs" {
-		// Charge the decoded size: shared values decode once per occurrence.
-		expanded, err := expandJobRecord(data)
-		if err != nil {
-			return projectionRefusal(fitting)
-		}
-		data = expanded
-		start, end = readJobLedgerSpan(data, 1)
-	} else if group == "submissions" {
-		start, end = readJobLedgerSpan(data, 2)
-	}
-	// The immutable source bytes are already resident. Only non-ledger
-	// bytes require token scratch/copies; discarded ledger values are
-	// scanned in place by decodeReadJob, without typed allocations.
-	wire := 6 * int64(len(data)-(end-start))
-	if !allocation.chargeRetained(wire) {
-		return projectionRefusal(fitting)
-	}
-	if end > start {
-		data = append(append(make([]byte, 0, len(data)-(end-start)), data[:start]...), data[end:]...)
-	}
-	cost, err := jsonAllocationCost(data, target, max(0, fitting-wire))
-	if err != nil || !allocation.chargeRetained(cost) {
-		return projectionRefusal(fitting)
-	}
-	return nil
 }

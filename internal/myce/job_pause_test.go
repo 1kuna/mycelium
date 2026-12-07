@@ -205,7 +205,7 @@ func TestJobPauseRetainsStoredPressureHold(t *testing.T) {
 	j := submit(t, q, spec("experiment"))
 	if err := q.update(func() error {
 		// An older release wrote this durable, untimed system hold.
-		q.pauseJob(q.s.Jobs[j.ID], JobPause{Reason: "prior memory stop", MemoryPressure: true})
+		q.pauseJob(testJob(q, j.ID), JobPause{Reason: "prior memory stop", MemoryPressure: true})
 		return nil
 	}); err != nil {
 		t.Fatal(err)

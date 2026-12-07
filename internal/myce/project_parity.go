@@ -633,7 +633,7 @@ func (q *Queue) parityEvidence(r ParityRequest) (ParityEvidence, ExecutionTarget
 }
 
 func (q *Queue) evidenceJob(id string) *Job {
-	if j := q.s.Jobs[id]; j != nil {
+	if j := q.retainedJob(id); j != nil {
 		return j
 	}
 	for _, record := range q.s.Submissions {

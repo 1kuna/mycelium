@@ -101,14 +101,25 @@ def seed_offer(backup, work, at):
             "allowed_machines": [SEED_WORKER],
         },
     }
-    # A previous release has no live index. Removing any candidate index
-    # would change the startup being measured, so use a pre-swap capture.
+    # A queue that keeps a live index lists the seeded job in it, as its own
+    # submit would. The deployed release ignores the list.
     with sqlite3.connect(backup) as state:
         encoded_root = base64.urlsafe_b64encode(b"state").rstrip(b"=").decode()
-        root = state.execute("SELECT data FROM queue_state WHERE key IN ('state', ?)",
+        root = state.execute("SELECT key, data FROM queue_state WHERE key IN ('state', ?)",
                              (f"fields/{encoded_root}/",)).fetchone()
-        if root and "live_jobs" in json.loads(root[0]):
-            raise ValueError("seed the offer using a capture from the deployed pre-swap queue")
+        fields = json.loads(root[1]) if root else {}
+        # A large root keeps the list in its own split row.
+        encoded_field = base64.urlsafe_b64encode(b"live_jobs").rstrip(b"=").decode()
+        split = state.execute("SELECT data FROM queue_state WHERE key=?",
+                              (f"fields/{encoded_root}/{encoded_field}",)).fetchone()
+        if split:
+            listed = sorted(json.loads(split[0]) + [SEED_ID])
+            state.execute("UPDATE queue_state SET data=? WHERE key=?",
+                          (json.dumps(listed, separators=(",", ":")).encode(), f"fields/{encoded_root}/{encoded_field}"))
+        elif isinstance(fields.get("live_jobs"), list):
+            fields["live_jobs"] = sorted(fields["live_jobs"] + [SEED_ID])
+            state.execute("UPDATE queue_state SET data=? WHERE key=?",
+                          (json.dumps(fields, separators=(",", ":")).encode(), root[0]))
         state.execute("INSERT INTO queue_state(key,data) VALUES(?,?)",
                       ("jobs/" + SEED_ID, json.dumps(job).encode()))
     (work / "seed-offer.json").write_text(json.dumps({"job": SEED_ID, "worker": SEED_WORKER}))
@@ -216,6 +227,10 @@ def compare(deployed, candidate, report, *, queue_core=False):
     else:
         print("restart to first offer: missing sample" + (" FAIL" if queue_core else ""), file=report)
         passed &= not queue_core
+    for key, label in (("open_rss_bytes", "peak RSS through open"), ("open_heap_bytes", "live heap at open")):
+        old, new = deployed.get(key, 0), candidate.get(key, 0)
+        if old and new:
+            print(f"{label} (MiB): {old / 2**20:.1f} -> {new / 2**20:.1f} ({new / old:.2f}x)", file=report)
     for phase in sorted(deployed["phases_ns"].keys() | candidate["phases_ns"].keys()):
         old = deployed["phases_ns"].get(phase)
         new = candidate["phases_ns"].get(phase)

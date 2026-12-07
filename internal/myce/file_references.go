@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"iter"
 	"slices"
 )
 
@@ -197,10 +196,10 @@ func (q *Queue) retainedRecord(id string) *Job {
 	if j := q.s.Jobs[id]; j != nil {
 		return j
 	}
-	if r := q.s.Submissions[q.records.bindings[id]]; r != nil {
+	if r := q.s.Submissions[q.records.bindings[id]]; r != nil && r.Job != nil {
 		return r.Job
 	}
-	return nil
+	return q.committedRecord(id)
 }
 
 // fileReferenceHolder is the record that names a holder's files. A pruned
@@ -209,27 +208,68 @@ func (q *Queue) fileReferenceHolder(id string) *Job {
 	if j := q.s.Jobs[id]; j != nil {
 		return j
 	}
-	if r := q.s.Submissions[q.records.bindings[id]]; r != nil && r.Job != nil && r.Job.ID == id && !r.FileCustodyPruned {
+	if r := q.s.Submissions[q.records.bindings[id]]; r != nil && r.Job != nil && r.Job.ID == id {
+		if r.FileCustodyPruned {
+			return nil
+		}
 		return r.Job
 	}
-	return nil
+	return q.committedRecord(id)
 }
 
-func (q *Queue) fileReferenceHolders() iter.Seq2[string, *Job] {
-	return func(yield func(string, *Job) bool) {
-		for id, j := range q.s.Jobs {
-			if j != nil && !yield(id, j) {
-				return
+// committedRecord reads a settled job's committed row without loading it. A
+// job this transaction deleted has none. Read errors fail the commit.
+func (q *Queue) committedRecord(id string) *Job {
+	if id == "" || q.deletedJob(id) || q.db == nil || q.records.loadErr != nil {
+		return nil
+	}
+	_, j, err := readCommittedJob(q.db, id)
+	if err != nil {
+		q.records.loadErr = err
+	}
+	return j
+}
+
+// visitFileReferenceHolders visits every record that can name files: resident
+// jobs, settled job rows in SQLite, and removed jobs' keyed answers.
+func (q *Queue) visitFileReferenceHolders(visit func(string, *Job) error) error {
+	seen := map[string]bool{}
+	for id, j := range q.s.Jobs {
+		seen[id] = true
+		if err := visit(id, j); err != nil {
+			return err
+		}
+	}
+	settled := func(id string, j *Job) error {
+		if seen[id] {
+			return nil
+		}
+		seen[id] = true
+		return visit(id, j)
+	}
+	if q.startupRows != nil {
+		// The startup scan already decoded every row.
+		for id, j := range q.startupRows {
+			if err := settled(id, j); err != nil {
+				return err
 			}
 		}
-		for id := range q.records.bindings {
-			if q.s.Jobs[id] == nil {
-				if j := q.fileReferenceHolder(id); j != nil && !yield(id, j) {
-					return
-				}
+	} else if err := scanJobRows(context.Background(), q.db, func(id string, _ []byte, j *Job) error {
+		return settled(id, j)
+	}); err != nil {
+		return err
+	}
+	for id := range q.records.bindings {
+		if seen[id] {
+			continue
+		}
+		if j := q.fileReferenceHolder(id); j != nil {
+			if err := visit(id, j); err != nil {
+				return err
 			}
 		}
 	}
+	return q.records.loadErr
 }
 
 // releasePendingJobs is every retained job jobReleasePending reports: each
@@ -358,6 +398,25 @@ func (q *Queue) openFileReferences() (string, error) {
 	if err == nil && token == q.s.FileReferences {
 		return "", nil
 	}
+	if q.records.loadErr != nil {
+		return "", q.records.loadErr
+	}
+	// Collect every holder's rows first: the scan and the transaction share
+	// the writer's one connection.
+	type holder struct {
+		id, project string
+		rows        []fileReference
+	}
+	var holders []holder
+	if err := q.visitFileReferenceHolders(func(id string, j *Job) error {
+		if err := frozenJob(j); err != nil {
+			return err
+		}
+		holders = append(holders, holder{id, j.Spec.Project, jobFileReferences(j, q.fileReferencePending[id])})
+		return nil
+	}); err != nil {
+		return "", err
+	}
 	token = ID()
 	tx, err := q.db.Begin()
 	if err != nil {
@@ -372,17 +431,13 @@ func (q *Queue) openFileReferences() (string, error) {
 		return "", err
 	}
 	defer insert.Close()
-	for id, j := range q.fileReferenceHolders() {
-		if err := frozenJob(j); err != nil {
-			return "", err
-		}
-		rows := jobFileReferences(j, q.fileReferencePending[id])
-		for _, r := range rows {
-			if _, err := insert.Exec(id, r.ref.SHA256, r.ref.SizeBytes, r.kept, r.kind, r.name, j.Spec.Project); err != nil {
+	for _, h := range holders {
+		for _, r := range h.rows {
+			if _, err := insert.Exec(h.id, r.ref.SHA256, r.ref.SizeBytes, r.kept, r.kind, r.name, h.project); err != nil {
 				return "", err
 			}
 		}
-		q.fileReferenceSums[id] = fileReferenceSum(rows)
+		q.fileReferenceSums[h.id] = fileReferenceSum(h.rows)
 	}
 	if _, err := tx.Exec("INSERT INTO file_reference_index(id,token) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token", token); err != nil {
 		return "", err

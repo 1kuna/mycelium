@@ -377,14 +377,21 @@ settled is dropped from the list. If the addition is unwanted, the scan is
 the fallback every time: no slower than today, since today decodes every
 retained job.
 
-Two things force loading every retained job today and must be gone
-first: the legacy checkpoint rebase of every job (`rebaseCheckpoint`),
-and evidence accounting over every record (`noteEvidenceRecord`,
-`loadExpiredLearning`). File references and bundle verification read the
-`file_references` table, which each commit maintains. Startup rebuilds it
-only when its token shows another writer committed without it: a rollback
-to the previous release, or another shared-queue member's turn. Live-only
-startup reads the settled rows for that rebuild from the database.
+Live-only startup shipped in slice 5b of #2469. The root's `live_jobs` list
+names the resident jobs: live work, and settled jobs that still owe work or
+feed placement (a host release, preparation plan or reservation names them,
+an unconfirmed stop, an undelivered completion webhook, a qualification
+check). Each commit rewrites the list and drops other settled jobs from
+memory. A writer that names a settled job loads its row by key for that
+transaction. One background scan after startup lists settled jobs for
+history pages and schedules their expiry. Status history, cancellation
+scope and checkpoint ownership read the settled rows they need from the
+database. The evidence budget, cold records and startup read-ahead are gone.
+File references and bundle verification read the `file_references` table,
+which each commit maintains. Startup rebuilds it only when its token shows
+another writer committed without it: a rollback to the previous release, or
+another shared-queue member's turn. The rebuild reads settled rows from the
+database.
 
 ## Latency budget
 

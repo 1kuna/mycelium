@@ -3,7 +3,9 @@ package myce
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"strings"
 )
 
@@ -12,7 +14,7 @@ import (
 
 // committedJob resolves id, exact or a unique prefix, to its committed row.
 func (q *Queue) committedJob(ctx context.Context, id string) (string, []byte, error) {
-	data, err := q.readColdQueueRecord(ctx, "jobs/"+id)
+	data, err := q.readCommittedRow(ctx, "jobs/"+id)
 	if err != nil || data != nil || len(id) < jobPrefixLength {
 		return id, data, err
 	}
@@ -45,7 +47,7 @@ func (q *Queue) committedJob(ctx context.Context, id string) (string, []byte, er
 	if err != nil {
 		return "", nil, err
 	}
-	data, err = q.readColdQueueRecord(ctx, "jobs/"+j.ID)
+	data, err = q.readCommittedRow(ctx, "jobs/"+j.ID)
 	return j.ID, data, err
 }
 
@@ -60,7 +62,7 @@ func (q *Queue) settledJob(ctx context.Context, id string) (string, *Job, error)
 	if err != nil || data == nil || liveRecord(index, full) {
 		return cmp.Or(full, id), nil, err
 	}
-	j, err := decodeCommittedJob(ctx, data)
+	j, err := decodeReadJob(data)
 	return full, j, err
 }
 
@@ -72,11 +74,54 @@ func liveRecord(index *publishedReadIndex, id string) bool {
 	return false
 }
 
-func decodeCommittedJob(ctx context.Context, data []byte) (*Job, error) {
-	if allocation := projectionAllocation(ctx); allocation != nil {
-		if err := chargeReadRecord(allocation, "jobs", &readRecord{data: data}); err != nil {
-			return nil, err
-		}
+// readCommittedRow reads one logical record, split rows included, through the
+// read-only connection. It never takes q.mu.
+func (q *Queue) readCommittedRow(ctx context.Context, key string) ([]byte, error) {
+	rows, err := q.usageReader.QueryContext(ctx,
+		"SELECT key,data FROM queue_state WHERE key=? OR key GLOB ?", key, fieldPrefix(key)+"*")
+	if err != nil {
+		return nil, err
 	}
-	return decodeReadJob(data)
+	records, err := readQueueRecordRows(rows, nil)
+	return records[key], err
+}
+
+// readCommittedJob reads and decodes one job's committed row by primary key.
+func readCommittedJob(db *sql.DB, id string) ([]byte, *Job, error) {
+	records, err := readQueueRecordsVisit(db, nil, "jobs/"+id)
+	data := records["jobs/"+id]
+	if err != nil || data == nil {
+		return nil, nil, err
+	}
+	full, err := expandJobRecord(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	j := &Job{}
+	if err := json.Unmarshal(full, j); err != nil {
+		return nil, nil, err
+	}
+	return data, j, nil
+}
+
+// committedReader reads committed rows: the read-only connection once open,
+// the writer's own before then (startup).
+func (q *Queue) committedReader() *sql.DB {
+	if q.usageReader != nil {
+		return q.usageReader
+	}
+	return q.db
+}
+
+// resolveJobPrefix resolves a unique prefix against committed job rows.
+func (q *Queue) resolveJobPrefix(ctx context.Context, id string) (string, error) {
+	full, data, err := q.committedJob(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if data == nil {
+		_, err = FindJob(nil, id)
+		return "", err
+	}
+	return full, nil
 }
