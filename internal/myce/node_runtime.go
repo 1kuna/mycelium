@@ -210,7 +210,6 @@ func (opts *NodeRuntime) applyServiceSettings() {
 	m.CPUReserveCores = c.CPUReserveCores
 	m.CPUBudgetCores = c.CPUBudgetCores
 	m.HostMemoryBudgetGB = c.HostMemoryBudgetGB
-	m.HostMemoryBudgetMeasured = c.HostMemoryBudgetMeasured
 	m.MemoryCeilingSlackGB = c.MemoryCeilingSlackGB
 	w.RequireMemoryCeilings = c.RequireMemoryCeilings
 	w.MemorySwapMaxBytes = c.MemorySwapMaxBytes

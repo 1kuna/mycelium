@@ -120,7 +120,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			ram.KeepGB = max(ram.KeepGB, linuxCPUStopKeep(m))
 		}
 	}
-	if ram.CapacityGB == 0 && !m.HostMemoryBudgetMeasured {
+	if ram.CapacityGB == 0 {
 		total := 0.0
 		if m.MemoryObservation != nil {
 			total = m.MemoryObservation.TotalGB

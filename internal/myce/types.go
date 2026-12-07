@@ -741,8 +741,6 @@ type Machine struct {
 	HostMemoryAllowanceBytes    int64                 `json:"memory_allowance_bytes,omitempty"` // Deprecated in status (host_memory); see docs/status.md.
 	HostMemoryQualification     string                `json:"memory_allowance_qualification,omitempty"`
 	HostMemoryPolicyMismatch    bool                  `json:"host_memory_policy_mismatch,omitempty"`
-	HostMemoryBudgetMeasured    bool                  `json:"host_memory_budget_measured,omitempty"`
-	HostMemoryDerivation        *HostMemoryDerivation `json:"host_memory_derivation,omitempty"`
 	EffectiveHostMemoryBudgetGB float64               `json:"effective_host_memory_budget_gb,omitempty"` // Deprecated in status (host_memory).
 	HostMemoryInUseGB           float64               `json:"host_memory_in_use_gb,omitempty"`           // Deprecated in status (host_memory.charged_gb).
 	deviceReservationDebtGB     float64               // Reservation deficit hidden by clamping scheduler free GPU memory to zero.

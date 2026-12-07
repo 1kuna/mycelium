@@ -198,7 +198,6 @@ func TestMeasuredDarwinDedicatedSolitaryMemoryScenario(t *testing.T) {
 
 func darwinRAMFixture(gib uint64) Machine {
 	m := r5Machine(0)
-	m.HostMemoryBudgetMeasured = false
 	m.CapabilityProfile.OS, m.CapabilityProfile.Arch = "darwin", "arm64"
 	m.CapabilityProfile.SystemMemoryBytes = gib << 30
 	m.Capabilities = append(m.Capabilities, measuredDarwinMemoryCapability)

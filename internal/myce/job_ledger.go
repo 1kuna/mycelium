@@ -17,6 +17,14 @@ type JobLedgerInfo struct {
 	HighWater int  `json:"high_water"`
 }
 
+// JobResizeAudit is a retained ledger fact from the retired owner resize.
+type JobResizeAudit struct {
+	RequestedBy string  `json:"requested_by"`
+	OldMemoryGB float64 `json:"old_host_memory_gb"`
+	NewMemoryGB float64 `json:"new_host_memory_gb"`
+	OldLimitGB  float64 `json:"old_limit_gb,omitempty"`
+}
+
 type JobLedgerEntry struct {
 	Resize                     *JobResizeAudit     `json:"resize,omitempty"`
 	Placement                  *PlacementDecision  `json:"placement,omitempty"`
