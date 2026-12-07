@@ -142,15 +142,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respondOperation(w, e, err, "extension_unknown")
 	})
 	mux.HandleFunc("GET /api/extensions", func(w http.ResponseWriter, r *http.Request) { respond(w, a.Queue.Extensions(r.Context()), nil) })
-	mux.HandleFunc("GET /api/usage", func(w http.ResponseWriter, r *http.Request) {
-		d, e := time.ParseDuration(r.URL.Query().Get("since"))
-		if e != nil || d <= 0 {
-			respond(w, nil, reject("usage_invalid", nil))
-			return
-		}
-		report, e := a.Queue.usageSnapshot(a.Queue.clock.Now().Add(-d), r.Context())
-		respondOperation(w, report, e, "usage_unavailable")
-	})
 	mux.HandleFunc("GET /api/workers/{id}/events", a.workerEvent)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		// Every page view is the default status document, with its counts and
@@ -248,12 +239,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		respondOperation(w, nil, err, "status_unavailable")
-	})
-	// Administrative inspection must remain fresh for migration custody and
-	// measurement safety. It never consumes the observational status cache.
-	mux.HandleFunc("GET /api/inspection", func(w http.ResponseWriter, r *http.Request) {
-		s, err := a.Queue.publicSnapshot(r.Context())
-		respondOperation(w, s, err, "status_unavailable")
 	})
 	const jobDetailPattern = "GET /api/jobs/{id}"
 	mux.HandleFunc(jobDetailPattern, func(w http.ResponseWriter, r *http.Request) {
@@ -1365,11 +1350,6 @@ func copyJSONDocument(dst io.Writer, src io.Reader) (err error) {
 			err = &streamedReplyError{err}
 		}
 	}()
-	if status, ok := dst.(StatusJSONWriter); ok {
-		delivery.Writer = status.Writer
-		status.Writer = delivery
-		return status.writeJSON(src)
-	}
 	return readJSONDocument(json.NewDecoder(io.TeeReader(src, delivery)), func(json.Token) error { return nil })
 }
 

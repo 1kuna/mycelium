@@ -21,7 +21,6 @@ const DefaultHealthStorageDelay = 5 * time.Minute
 // diagnostic codes, never worker text. Receivers deduplicate DeliveryID, including
 // after an ambiguous hook exit; a closing notification uses DeliveryID+"/closed".
 type HealthAlert struct {
-	Recovery    *AlertRecovery   `json:"recovery,omitempty"`
 	Machine     string           `json:"machine,omitempty"`
 	ClientKind  string           `json:"client_kind,omitempty"`
 	Project     string           `json:"project,omitempty"`
@@ -219,7 +218,6 @@ func (q *Queue) recordHealthAlert(e HealthAlert, point bool) string {
 	}
 	if i < 0 {
 		n.DeliveryID, n.At, n.FirstAt, n.Count = ID(), now, &now, 1
-		n.Recovery = q.recoverHealthAlert(n)
 		events = append(events, n)
 		i = len(events) - 1
 	} else {
@@ -231,16 +229,10 @@ func (q *Queue) recordHealthAlert(e HealthAlert, point bool) string {
 		}
 		if r.State == "closed" && (r.ClosedDelivered || (!r.Delivered && !r.OpeningAttempted)) {
 			n.DeliveryID, n.At, n.OpeningAttempted = ID(), now, false
-			n.Recovery = q.recoverHealthAlert(n)
 		} else {
 			n.DeliveryID, n.At, n.Delivered = r.DeliveryID, r.At, r.Delivered
 			if point {
 				n.ClosedDelivered = r.ClosedDelivered
-			}
-			if r.Delivered {
-				n.Recovery = r.Recovery // published receipts are immutable
-			} else {
-				n.Recovery = q.recoverHealthAlert(n)
 			}
 		}
 		events[i] = n

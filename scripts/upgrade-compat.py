@@ -559,9 +559,8 @@ def queue_rollback(candidate, previous, scratch):
     phase(previous, "queue-rollback-claim")
     assert claim_rows() == 1, "predecessor fixture must write keyed claim storage"
     with contextlib.closing(sqlite3.connect(idle_db)) as db, db:
-        # The idle-history Go test exercises the asynchronous rebuild. Seed
-        # its output format here so the short-lived rollback helpers test it
-        # deterministically, even when the background copy would outlive them.
+        # Seed the incremental format the previous release's background
+        # rebuild produces, so its short-lived rollback helpers start no copy.
         db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         db.execute("VACUUM")
         assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)

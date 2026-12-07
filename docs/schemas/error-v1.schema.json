@@ -46,8 +46,6 @@
         "job_id_ambiguous",
         "policy_revision_conflict",
         "policy_invalid",
-        "usage_invalid",
-        "usage_unavailable",
         "status_unavailable",
         "job_submit_failed",
         "job_cancel_invalid",

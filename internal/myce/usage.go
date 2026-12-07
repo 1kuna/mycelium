@@ -264,15 +264,6 @@ func (q *Queue) persistUsage() error {
 	}
 	return nil
 }
-func (q *Queue) Usage(since time.Time, requestContexts ...context.Context) (UsageReport, error) {
-	requestCtx := requestContext(requestContexts)
-
-	if e := q.TickContext(requestCtx); e != nil {
-		return UsageReport{}, e
-	}
-	return q.usageSnapshot(since, requestCtx)
-}
-
 func (q *Queue) usageSnapshot(since time.Time, requestContexts ...context.Context) (UsageReport, error) {
 	requestCtx := requestContext(requestContexts)
 	// The HTTP observer uses the latest committed accounting; the maintenance

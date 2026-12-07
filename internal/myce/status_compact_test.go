@@ -154,7 +154,7 @@ func (c CompactStatus) Lines(full bool) []string {
 		jobs = append(jobs, j.lines(full, now)...)
 	}
 	for _, p := range c.Paused {
-		jobs = append(jobs, p.lines()...)
+		jobs = append(jobs, fmt.Sprintf("paused %d %s: %s", p.Count, p.Project, compactLine(p.Reason)))
 	}
 	if jobs == nil {
 		jobs = []string{"No jobs yet."}
