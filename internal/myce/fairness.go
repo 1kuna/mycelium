@@ -24,10 +24,6 @@ type ProjectPolicy struct {
 	Weight                   float64             `json:"weight" yaml:"weight"`
 	MaxConcurrentExperiments int                 `json:"max_concurrent_experiments" yaml:"max_concurrent_experiments"`
 	MaxMemoryShare           float64             `json:"max_memory_share" yaml:"max_memory_share"`
-	// Optional Go duration after which this project's terminal job inputs and
-	// results expire. It can only shorten the queue-wide --file-retention; empty
-	// keeps the queue-wide policy (zero there retains until explicit release).
-	FileRetention string `json:"file_retention,omitempty" yaml:"file_retention,omitempty"`
 }
 type FairUsage struct {
 	Seconds float64   `json:"seconds"`
@@ -117,9 +113,6 @@ func validateProjectPolicies(p map[string]ProjectPolicy) error {
 				}
 			}
 		}
-		if _, err := parseProjectFileRetention(v.FileRetention); err != nil {
-			return err
-		}
 		if name == "" || !validMemoryValue(v.Weight) || v.Weight <= 0 || v.MaxConcurrent < 0 || v.MaxConcurrentExperiments < 0 || !validMemoryValue(v.MaxMemoryShare) || v.MaxMemoryShare > 1 {
 			return errors.New("project requires positive finite weight, nonnegative concurrency caps, and memory share in [0,1]")
 		}
@@ -168,9 +161,7 @@ func (q *Queue) configureProjects(p map[string]ProjectPolicy, seedOnly bool) err
 	if err := validateProjectPolicies(p); err != nil {
 		return err
 	}
-	var previous map[string]ProjectPolicy
 	return q.updateTransaction(context.Background(), func() error {
-		previous = q.s.Policies
 		if seedOnly && (q.s.PriorityPolicy != nil || len(q.s.Policies) > 0) {
 			return nil
 		}
@@ -195,8 +186,7 @@ func (q *Queue) configureProjects(p map[string]ProjectPolicy, seedOnly bool) err
 		q.seedProjectParity(copy)
 		q.mirrorProjectParity()
 		return nil
-	}, false, func() { q.reindexProjectFileDeadlines(previous) })
-
+	}, false, nil)
 }
 func (q *Queue) plannerMachines() []*Machine {
 	machines := make([]*Machine, 0, len(q.s.Machines))

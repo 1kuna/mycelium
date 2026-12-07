@@ -121,7 +121,7 @@ func TestStatusJobShowsMissingCheckpointFloor(t *testing.T) {
 func TestStatusJobShowsOneReasonLine(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"id":"waiting-job-0123456789","state":"queued","queued":"2026-11-12T00:00:00Z","isolation":"unsandboxed: evidence-isolation",
-"hold":{"kind":"host_disabled","owner":"queue","reason":"host-a is disabled for maintenance","clears":"the host is on","next":"operator: run myce host resume host-a when maintenance is done","detail":"evidence-detail"},
+"hold":{"kind":"host_disabled","owner":"queue","reason":"host-a is disabled for maintenance","clears":"the host is on","next":"operator: run myce host on host-a when maintenance is done","detail":"evidence-detail"},
 "priority_policy":{"tier":"experiment","selector":"*/*","revision":1},
 "spec":{"name":"waiting sample","project":"p","class":"deadline"}}`)
 	}))
@@ -132,7 +132,7 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 		return captureJoiningOutput(t, func() error { return command.Run(args) })
 	}
 	out := read("waiting-job-0123456789")
-	if !strings.Contains(out, "host-a is disabled for maintenance: evidence-detail; next: operator: run myce host resume host-a when maintenance is done") ||
+	if !strings.Contains(out, "host-a is disabled for maintenance: evidence-detail; next: operator: run myce host on host-a when maintenance is done") ||
 		strings.Count(out, "\n") != 1 || strings.Contains(out, "evidence-isolation") {
 		t.Fatalf("expected one state, reason and action: %s", out)
 	}

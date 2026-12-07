@@ -341,6 +341,20 @@ func stagingInfrastructureFinding(c *RuntimeCause, retrying bool) *JobFinding {
 	return &JobFinding{"input_staging_infrastructure", findingOwnerMycelium, what, action}
 }
 
+const nasPathFindingCode = "nas_path_files"
+
+// Inputs read from NAS paths without a digest, and results Mycelium writes to
+// NAS folders, retire once consumers have switched (MY-73). This finding names
+// the switch; it fills an otherwise empty slot on a job that has not failed.
+func nasPathFinding(j *Job) *JobFinding {
+	if len(jobInputPaths(j)) == 0 && !j.publishesNASOutputs() {
+		return nil
+	}
+	return &JobFinding{nasPathFindingCode, findingOwnerJob,
+		"This job reads inputs from NAS paths or has Mycelium write its results to NAS folders; both are being retired.",
+		"declare each input by digest under files (`myce file put PATH` prints its sha256 and size_bytes), or map it with inputs: {NAME: local/path} in a CLI spec. A job with uploaded inputs returns its results through the queue (`myce result`), and its after: stages receive them by digest."}
+}
+
 func dependencyFinding(j *Job) *JobFinding {
 	switch j.DiagnosticCode {
 	case "upstream_failed":

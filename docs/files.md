@@ -74,11 +74,22 @@ Fetch outputs with `myce result` (or `--out DIR`). NAS output delivery was
 removed (MY-69). An `output_delivery` field or `--output-delivery-root` flag
 receives the generic unknown-input error.
 
+### Moving extensions and stages off NAS paths
+
+Two older paths remain until their consumers switch (MY-73): an API spec's
+`inputs` mapping names to NAS paths without a digest, and extension jobs or
+`after:` stages whose results Mycelium writes to NAS folders because they have
+no uploaded input. Status shows finding `nas_path_files` on such a job. To
+switch, upload each input once (`myce file put PATH` prints its `sha256` and
+`size_bytes`) and declare it under `files`, or map it with
+`inputs: {DEST: local/path}` in a CLI spec. A job with an uploaded input
+returns its results through the queue: fetch them with `myce result`, and its
+`after:` stages receive them by digest.
+
 ## How long files stay
 
 Finished jobs' files are kept for 72 hours by default (queue
-`--file-retention`; `0` keeps every file; a project's `file_retention` policy
-can shorten it), then return `result_expired`. An upload nothing references,
+`--file-retention`; `0` keeps every file), then return `result_expired`. An upload nothing references,
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
 waits. The queue store refuses a new upload with HTTP 507
@@ -163,26 +174,32 @@ resumes from the newest accepted save. `save(value)` and
 `load()` handle JSON; `format="torch"` handles PyTorch state that resumes on
 another platform.
 
-### Custom writers (`local_first`)
+### Writers without the Python helper
 
-`advanced: {resumable: true, checkpoint: local_first}` takes one JSON payload
-of at most 1 MiB per generation. A writer other than the Python helper must:
+A command in another language writes the same layout itself:
 
-1. Write `generation-N.json` containing
-   `{"myce_checkpoint":{"generation":N},"value":...}` atomically (temp file,
-   fsync, rename, sync the folder). N rises strictly.
-2. Write `generation.json` last, the same way:
-   `{"protocol":"checkpoint-local-first-v1","myce_checkpoint":{"generation":N,"files":{"generation-N.json":{"sha256":"...","size_bytes":123}}}}`.
-3. Leave both unchanged until the worker writes `.myce-accepted.json` for that
-   generation; only then publish the next one.
+1. Write the save's files under `generation-N/` in `MYCE_CHECKPOINT_DIR`
+   (N rises strictly), fsync them and the folder.
+2. Write `generation.json` last, atomically (temp name, fsync, rename):
+   `{"protocol":"checkpoint-local-files-v1","myce_checkpoint":{"generation":N,"save_seconds":S,"files":{"generation-N/state.bin":{"sha256":"...","size_bytes":123}}}}`.
+   Every listed path sits under `generation-N/`.
+3. Keep each older `generation-*` folder until `.myce-accepted.json` names a
+   newer generation.
 
-During a rolling upgrade, a running legacy command keeps its checkpoint
-writer. On its next resume on an upgraded worker, Mycelium verifies the
-legacy save and launches the command with the checkpoint directory layout it
-expects. A conversion that fits in the queue store publishes before launch.
-If it exceeds the store's available capacity, the command starts from verified
-local staging and the conversion publishes to the NAS after startup. The
-previous NAS save remains the resume point until publication is accepted.
+### Older checkpoint formats
+
+New submissions use only `checkpoint: local_files`. A resumable plain command
+without it, or with `checkpoint: local_first`, is refused with
+`checkpoint_policy_unsupported`. `local_files` doesn't cover pieces, `after:`
+stages, extensions or `worker_data` jobs yet; those still declare
+`resumable: true` with no checkpoint policy. Queued and paused work
+accepted in an older format keeps its writer: on its next start on a current
+worker, Mycelium verifies the old save and launches the command with the
+checkpoint layout it expects. A conversion that fits in the queue store
+publishes before launch. If it exceeds the store's available capacity, the
+command starts from verified local staging and the conversion publishes to the
+NAS after startup. The previous NAS save remains the resume point until
+publication is accepted. The next release drops this conversion.
 
 ### Where a resume runs
 

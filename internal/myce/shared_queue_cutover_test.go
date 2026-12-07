@@ -184,14 +184,28 @@ func proveQueueOperations(t *testing.T, c Client, dir, phase string) {
 	}
 
 	s = proofSpec(phase + "-resume")
-	s.Resumable = true
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
 	s.Files = FileManifest{"input": ref} // Declared outputs need stored inputs.
 	s.Outputs = map[string]string{"resumed.json": "results"}
-	s.Run.Command = []string{"/bin/sh", "-c", `
-if [ -f "$MYCE_CHECKPOINT_DIR/save.json" ]; then cp "$MYCE_CHECKPOINT_DIR/save.json" resumed.json; exit 0; fi
-printf '{"myce_checkpoint":{"generation":1},"phase":"%s"}' "$1" > "$MYCE_CHECKPOINT_DIR/save.json"
-trap 'exit 143' TERM
-while :; do sleep 0.05; done`, "resume", phase}
+	pythonPath, err := filepath.Abs("../../clients/python/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Run.Env = map[string]string{"PYTHONPATH": pythonPath, "PYTHONDONTWRITEBYTECODE": "1"}
+	s.Run.Command = []string{"python3", "-c", `
+import json, sys, time
+from mycelium import Checkpoint, StopSignal
+
+checkpoint = Checkpoint()
+saved = checkpoint.load()
+if saved is not None:
+    open("resumed.json", "w").write(json.dumps(saved, separators=(",", ":")))
+    sys.exit(0)
+with StopSignal() as stop:
+    checkpoint.save({"phase": sys.argv[1]})
+    while not stop.requested:
+        time.sleep(.05)
+`, phase}
 	job = proofSubmit(t, c, s)
 	// Resume uses the latest accepted generation. A local save alone can lose
 	// the race with release and leave the restarted fixture waiting for a pause.

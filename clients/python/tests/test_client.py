@@ -611,34 +611,6 @@ else:
         self.assertEqual(resumed["state"], "succeeded", resumed)
         self.assertEqual(resumed["attempt"], 2, resumed)
 
-    def test_local_first_worker_queue_and_mirror(self):
-        source = """import os
-from pathlib import Path
-from mycelium import Checkpoint
-assert os.environ['MYCE_CHECKPOINT_PROTOCOL'] == 'checkpoint-local-first-v1'
-c = Checkpoint()
-assert 'local-checkpoints' in c.directory.parts
-assert c.load() is None
-c.save({'step': 7})
-assert c.load() == {'step': 7}
-print('queue accepted local generation', flush=True)
-"""
-        spec = self.spec([sys.executable, "-c", source], advanced={"resumable": True, "checkpoint": "local_first"})
-        spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src")}
-        submitted = self.client.submit(spec)
-        result = self.client.wait(submitted["id"], timeout=30)
-        self.assertEqual(result["state"], "succeeded", result)
-        self.assertEqual(max(c["generation"] for c in result["file_checkpoints"].values()), 1)
-        end = time.monotonic() + 10
-        while True:
-            result = self.client.get(submitted["id"])
-            if all(m["delivery"]["state"] == "verified" for m in result.get("checkpoint_mirrors", {}).values()):
-                break
-            if time.monotonic() >= end:
-                self.fail("local-first mirror did not verify")
-            time.sleep(.05)
-        self.assertEqual(len(result["checkpoint_mirrors"]), 1)
-
 
     @classmethod
     def setUpClass(cls):
@@ -1011,7 +983,7 @@ with StopSignal() as stop:
     checkpoint.save(n)
 print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=True)
 ''')
-        spec = self.spec([sys.executable, str(script)], resumable=True)
+        spec = self.spec([sys.executable, str(script)], advanced={"resumable": True, "checkpoint": "local_files"})
         spec["needs"]["memory_gb"] = 64
         spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src")}
         job = self.client.submit(spec)

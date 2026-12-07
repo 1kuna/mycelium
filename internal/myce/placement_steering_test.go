@@ -96,7 +96,7 @@ func steeringOffers(t *testing.T, shape func(*Spec), order string) string {
 	if _, err := s.FoldAdvanced(); err != nil {
 		return "refused: " + err.Error()
 	}
-	j, err := q.Submit(s)
+	j, err := submitRetained(q, s)
 	if err != nil {
 		return "refused: " + err.Error()
 	}
@@ -214,7 +214,7 @@ func TestPinLowersToTheReasonedForm(t *testing.T) {
 func TestResolveKeepsPinReason(t *testing.T) {
 	q, _ := fixture(t)
 	check(t, q, machine("a", "fake"), nil)
-	s := spec("experiment")
+	s := projectSpec("test", false)
 	pinOf(Pin{Host: "b"})(&s)
 	req := ResolveRequest{Spec: s, RequirementReasons: map[string]string{"min_cpu_cores": "architecture: fixture"}}
 	q.observeRead = func(string) {
@@ -319,7 +319,7 @@ func TestPinCasesAgreeAcrossPaths(t *testing.T) {
 	}
 	build := func(over map[string]any) Spec {
 		var base map[string]any
-		b, _ := json.Marshal(spec("experiment"))
+		b, _ := json.Marshal(projectSpec("test", false))
 		_ = json.Unmarshal(b, &base)
 		mergeJSON(base, over)
 		b, _ = json.Marshal(base)

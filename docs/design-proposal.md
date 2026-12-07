@@ -400,11 +400,11 @@ queue-hosted model catalog and `/v1` endpoint were removed (MY-69). See
 
 ## Host maintenance
 
-`myce host drain`, `disable`, `resume` and `status [--wait]` are the
-operator's whole-host commands. Use `myce host device disable|enable` for
-one device. Queue maintenance survives restart and rejoin. Draining or
-disabling blocks new placement. `myce host disable --stop` also stops
-current work through the move path.
+`myce host off`, `on` and `status [--wait]` are the operator's whole-host
+commands. Use `myce host off|on HOST DEVICE` for one device. Queue
+maintenance survives restart and rejoin. A host that is off takes no new
+placement. `myce host off --stop` also stops current work through the move
+path.
 Worker binary upgrades preserve running work (MY-55). `status --wait` succeeds only when fresh worker
 reports show no known work or cleanup left. See the
 [runbook](operations.md#day-to-day-controls) and

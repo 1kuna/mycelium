@@ -47,7 +47,7 @@ func TestDevRankReclaimMovesLowerRankedJob(t *testing.T) {
 
 	started := filepath.Join(root, "low-started")
 	low := spec("experiment")
-	low.Project, low.Name = "reviews", "review"
+	low.Project, low.Name, low.CheckpointPolicy = "reviews", "review", "local_files"
 	// The first attempt runs until it is stopped; the moved attempt finishes.
 	low.Run.Command = []string{"sh", "-c", `if [ "$MYCE_ATTEMPT" -gt 1 ]; then exit 0; fi; touch "$1"; while :; do sleep 0.05; done`, "low", started}
 	var lowJob Job
@@ -67,7 +67,7 @@ func TestDevRankReclaimMovesLowerRankedJob(t *testing.T) {
 	first := read(lowJob.ID)
 
 	high := spec("experiment")
-	high.Project, high.Name = "robotics", "training"
+	high.Project, high.Name, high.CheckpointPolicy = "robotics", "training", "local_files"
 	var highJob Job
 	call("POST", "/api/jobs", high, &highJob)
 	// Advance past the wait bound in small steps so check-ins stay fresh.

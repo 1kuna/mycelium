@@ -86,11 +86,35 @@ func spec(priority string) Spec {
 }
 func submit(t testing.TB, q *Queue, s Spec) *Job {
 	t.Helper()
-	j, err := q.Submit(s)
+	j, err := submitRetained(q, s)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return j
+}
+
+// spec() is a resumable job without a checkpoint policy: work accepted before
+// the MY-73 cutoff, which new submissions refuse. Seed such a spec as the
+// queue holds retained work; every other spec is an ordinary submission.
+func submitRetained(q *Queue, s Spec) (*Job, error) {
+	legacy := s
+	if _, err := legacy.FoldAdvanced(); err != nil || validateCheckpointPolicy(legacy) == nil {
+		return q.Submit(s)
+	}
+	accepted := legacy
+	accepted.Resumable, accepted.CheckpointPolicy = false, ""
+	j, err := q.Submit(accepted)
+	if err != nil {
+		return j, err
+	}
+	err = q.update(func() error {
+		stored := q.touchJob(j.ID)
+		stored.Spec.Resumable, stored.Spec.CheckpointPolicy = legacy.Resumable, legacy.CheckpointPolicy
+		stored.FileTransport = stored.FileTransport || legacy.localFirst()
+		*j = cloneJob(stored)
+		return nil
+	})
+	return j, err
 }
 func machine(id, gpu string, host ...string) Machine {
 	var physicalHost string
@@ -460,7 +484,7 @@ func TestPersistenceAndAssignmentRedelivery(t *testing.T) {
 }
 func TestValidationAndYAML(t *testing.T) {
 	for _, p := range []string{"[cuda]", "any", "{required: [xpu]}", "{preferred: [metal]}", "{any: true}"} {
-		s := spec("experiment")
+		s := projectSpec("test", false)
 		data := "name: demo\nproject: test\npriority: experiment\nrun:\n  command: [echo, hello]\nneeds:\n  memory_gb: 8\n  platform: " + p + "\nenvironment: torch-cuda\n"
 		if err := yaml.Unmarshal([]byte(data), &s); err != nil {
 			t.Fatal(err)
@@ -470,7 +494,7 @@ func TestValidationAndYAML(t *testing.T) {
 		}
 	}
 	for _, change := range []func(*Spec){func(s *Spec) { s.Needs.MemoryGB = -1 }, func(s *Spec) { s.Priority = "unknown" }, func(s *Spec) { s.Priority = "deadline"; s.Deadline = nil }, func(s *Spec) { s.Needs.Platform = Platform{} }, func(s *Spec) { s.Needs.Platform = Platform{Required: []string{"unknown"}} }, func(s *Spec) { s.Needs.Platform.Required = []string{"cuda"} }, func(s *Spec) { s.Environment = Environment{Name: "a", LockFile: "b"} }, func(s *Spec) { s.Run.Command = nil }} {
-		s := spec("experiment")
+		s := projectSpec("test", false)
 		change(&s)
 		if s.Validate() == nil {
 			t.Fatal("invalid job accepted")

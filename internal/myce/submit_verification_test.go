@@ -59,7 +59,7 @@ func submitVerificationInput(t *testing.T, q *Queue) Spec {
 	if err := os.WriteFile(q.files.blob(ref), data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	s := spec("experiment")
+	s := projectSpec("test", false)
 	s.SubmissionKey = "verified-input"
 	s.Files = FileManifest{"input": ref}
 	return s

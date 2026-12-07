@@ -74,7 +74,7 @@ func (suite suite) rankBypass(t *testing.T) {
 		f.setWeights(map[string]float64{"rank-holder": 1, "rank-group": 2, rankHigh: 4})
 		resumable := func(project string) Spec {
 			s := h.unit(project)
-			s.Advanced = &Advanced{Resumable: true}
+			s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 			return s
 		}
 		holders := f.rankJobs(resumable, "rank-holder", "holder", 2)

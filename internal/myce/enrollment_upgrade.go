@@ -230,7 +230,7 @@ func enrollmentDrainUnproven(c ServiceConfig, policy HostMaintenance) error {
 		if owner == "" {
 			owner = "operator (no onboarding owner recorded)"
 		}
-		message += fmt.Sprintf("; drain owner: %s; operator can resume with: myce host resume %s", owner, c.HostID)
+		message += fmt.Sprintf("; drain owner: %s; operator can resume with: myce host on %s", owner, c.HostID)
 	}
 	return errors.New(message)
 }

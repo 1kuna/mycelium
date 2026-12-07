@@ -148,6 +148,13 @@ verifies it, stages it locally and sets `$MYCE_INPUT_NAME`. Archives add
 for the download and its expansion together. If staging reports insufficient
 space, reduce the input size or ask the host operator to free disk space.
 
+Finding `nas_path_files` means a job still reads inputs from NAS paths without
+a digest, or has its results written to NAS folders; both are being retired.
+Upload each input with `myce file put PATH` and declare the printed `sha256`
+and `size_bytes` under `files: {NAME: {sha256, size_bytes}}`, or map it with
+`inputs: {DEST: local/path}` in a CLI spec. The job then returns results
+through `myce result`, and its `after:` stages receive them by digest.
+
 ## Pieces and stages
 
 `pieces:` (1–256, unique lowercase keys) runs one command per item; each

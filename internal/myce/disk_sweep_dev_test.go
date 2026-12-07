@@ -529,23 +529,16 @@ func TestDiskSweep(t *testing.T) {
 	})
 	t.Run("oldest-failed-attempt", func(t *testing.T) {
 		for _, tc := range []struct {
-			name           string
-			offset         time.Duration
-			newerRetention string
+			name   string
+			offset time.Duration
 		}{
 			{name: "worker-clock-behind", offset: -96 * time.Hour},
 			{name: "worker-clock-ahead", offset: 96 * time.Hour},
-			{name: "oldest-finish-wins-over-earliest-expiry", newerRetention: "2h"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				q, clock := fixture(t)
 				q.fileRetention = 72 * time.Hour
 				addFailedSweepJob(q, "older", "", clock.Now().Add(-2*time.Hour))
-				if tc.newerRetention != "" {
-					if err := q.ConfigureProjects(map[string]ProjectPolicy{"new": {Weight: 1, FileRetention: tc.newerRetention}}); err != nil {
-						t.Fatal(err)
-					}
-				}
 				addFailedSweepJob(q, "newer", "new", clock.Now().Add(-time.Hour))
 				server := httptest.NewServer((API{Queue: q, Token: "wire-fixture"}).Handler())
 				defer server.Close()
@@ -560,72 +553,6 @@ func TestDiskSweep(t *testing.T) {
 				checkSweepFile(t, old, false)
 				checkSweepFile(t, newer, true)
 			})
-		}
-	})
-	t.Run("policy-hold-after-qualification", func(t *testing.T) {
-		q, clock := fixture(t)
-		q.fileRetention = 0
-		if err := q.ConfigureProjects(map[string]ProjectPolicy{"experiment": {Weight: 1, FileRetention: "72h"}}); err != nil {
-			t.Fatal(err)
-		}
-		addFailedSweepJob(q, "job", "experiment", clock.Now().Add(-time.Hour))
-		handler := (API{Queue: q, Token: "wire-fixture"}).Handler()
-		var putOK atomic.Bool
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Disk demand follows the authority read and precedes floor eviction.
-			if r.URL.Path == "/api/workers/disk-demand" {
-				p := q.PriorityPolicy(r.Context())
-				proj := p.Policy.Projects["experiment"]
-				proj.FileRetention = ""
-				p.Policy.Projects["experiment"] = proj
-				data, err := json.Marshal(map[string]any{"expected_revision": p.Revision, "policy": p.Policy})
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				req := httptest.NewRequest(http.MethodPut, "/api/policy?file_store_limits=1", bytes.NewReader(data))
-				req.Header.Set("Authorization", "Bearer wire-fixture")
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
-				if rec.Code != http.StatusOK {
-					t.Errorf("policy hold failed: %d %s", rec.Code, rec.Body)
-					return
-				}
-				var after AttemptFilesBatchReply
-				after, err = q.attemptFilesBatch(r.Context(), AttemptFilesBatchRequest{Machine: "fixture", Attempts: []Execution{{ID: "job", Attempt: 1}}})
-				if err != nil || len(after.Dispositions) != 1 || after.Dispositions[0].Reason != "unique_unreleased" || after.Dispositions[0].RetainedSince != nil {
-					t.Errorf("new policy failed to establish a zero hold: %+v %v", after, err)
-					return
-				}
-				putOK.Store(true)
-				_, _ = w.Write([]byte("[]"))
-				return
-			}
-			if r.URL.Path == sweepBatchPath && !putOK.Load() {
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, r)
-				if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("retained_since")) {
-					t.Errorf("initial qualification missing: %d %s", rec.Code, rec.Body)
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(rec.Code)
-				_, _ = w.Write(rec.Body.Bytes())
-				return
-			}
-			handler.ServeHTTP(w, r)
-		}))
-		defer server.Close()
-		dir := t.TempDir()
-		path := writeSweepFixtureFile(t, dir, "job-files", "job", "1")
-		w := Worker{Machine: Machine{ID: "fixture"}, Clock: clock, Client: Client{URL: server.URL, Token: "wire-fixture"}}
-		s := runSweepWithFreeSpace(t, w, dir, 30<<30, false)
-		if !putOK.Load() {
-			t.Fatal("never committed the hold between qualification and floor eviction")
-		}
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			t.Errorf("stale retained_since deleted the only local diagnostic after the supported policy PUT committed an indefinite hold; swept bytes: %d", s.report.Scratch.ReclaimedBytes)
-		} else if err != nil {
-			t.Fatal(err)
 		}
 	})
 	t.Run("next-attempt-after-qualification", func(t *testing.T) {

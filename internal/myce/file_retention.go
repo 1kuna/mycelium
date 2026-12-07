@@ -85,34 +85,6 @@ func (q *Queue) forgetFileInputClaims(hash string, before time.Time) {
 	}
 }
 
-// RecoveredResult is a previous release's recovered-result record, kept on job
-// records so either release reads the other's state. Nothing keeps its files.
-type RecoveredResult struct {
-	RecoveryRequest
-	ResultID       string    `json:"result_id"`
-	Kind           string    `json:"kind"`
-	RecoveredBy    string    `json:"recovered_by"`
-	RecoveredAt    time.Time `json:"recovered_at"`
-	ExpiresAt      time.Time `json:"expires_at"`
-	ManifestSHA256 string    `json:"manifest_sha256"`
-}
-
-type RecoveryRequest struct {
-	Execution
-	Machine     string         `json:"machine"`
-	Session     string         `json:"session"`
-	Key         string         `json:"key"`
-	RequestedBy string         `json:"requested_by"`
-	Source      RecoverySource `json:"source"`
-	Reason      string         `json:"reason"`
-	Files       FileManifest   `json:"files"`
-}
-
-type RecoverySource struct {
-	Kind     string `json:"kind"`
-	Location string `json:"location"`
-}
-
 // FileCapacityEvidence is what a previous-release worker may still attach to
 // an output failure. The queue accepts it and keeps none of it.
 type FileCapacityEvidence struct {
@@ -198,7 +170,7 @@ func (q *Queue) expireJobFiles(id string, now time.Time) {
 		return
 	}
 	if j.FinishedAt != nil && now.Before(j.FinishedAt.Add(retention)) {
-		// A policy change can leave an early index entry; keep the real deadline.
+		// An entry indexed under a shorter retention is early; keep the real deadline.
 		q.records.files.set(id, j.FinishedAt.Add(retention))
 		return
 	}
@@ -212,25 +184,9 @@ func (q *Queue) expireJobFiles(id string, now time.Time) {
 	j.FilesExpired = !now.Before(j.FinishedAt.Add(retention))
 }
 
-// Validates a project's optional file_retention policy.
-func parseProjectFileRetention(v string) (time.Duration, error) {
-	if v == "" {
-		return 0, nil
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil || d <= 0 {
-		return 0, errors.New("project file_retention must be a positive duration such as 72h")
-	}
-	return d, nil
-}
-
-// Caller holds q.mu. A project's policy can only shorten the queue-wide window.
-// Local checkpoint jobs keep at least the checkpoint grace.
+// Caller holds q.mu. Local checkpoint jobs keep at least the checkpoint grace.
 func (q *Queue) jobFileRetention(j *Job) time.Duration {
 	r := q.fileRetention
-	if p, _ := parseProjectFileRetention(q.s.Policies[j.Spec.Project].FileRetention); p > 0 && (r == 0 || p < r) {
-		r = p
-	}
 	if r > 0 && j.Spec.localFirst() {
 		r = max(r, q.expiryGrace())
 	}
@@ -251,26 +207,6 @@ func (q *Queue) jobFileRetentionDeadline(j *Job) time.Time {
 		HasFiles: hasJobFiles(j), Expired: j.FilesExpired, PendingCopy: checkpointMirrorsPending(j),
 		PendingExit: j.Spec.localFirst() && attemptReleasePending(j),
 	}.Deadline(q.clock.Now())
-}
-
-// Runs under q.mu after a committed project-policy change. Re-derives expiry
-// deadlines only for projects whose file_retention changed.
-func (q *Queue) reindexProjectFileDeadlines(previous map[string]ProjectPolicy) {
-	if q.records == nil {
-		return
-	}
-	changed := map[string]bool{}
-	for name, p := range q.s.Policies {
-		changed[name] = changed[name] || previous[name].FileRetention != p.FileRetention
-	}
-	for name, p := range previous {
-		changed[name] = changed[name] || q.s.Policies[name].FileRetention != p.FileRetention
-	}
-	for id, j := range q.s.Jobs {
-		if j != nil && changed[j.Spec.Project] {
-			q.records.files.set(id, q.fileExpiryDeadline(j))
-		}
-	}
 }
 
 func hasJobFiles(j *Job) bool {
