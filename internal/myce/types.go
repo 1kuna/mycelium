@@ -994,32 +994,28 @@ type Snapshot struct {
 	Idle    *IdleReport    `json:"idle,omitempty"`
 	Summary *StatusSummary `json:"summary,omitempty"`
 
-	Freshness           *SnapshotFreshness   `json:"freshness,omitempty"`
-	RestartGrace        *RestartGraceStatus  `json:"restart_grace,omitempty"`
-	StorageObservations []StorageObservation `json:"storage_observations,omitempty"`
-	JobsPage            *StatusJobsPage      `json:"jobs_page,omitempty"`
-	RequestLatencies    []RequestLatency     `json:"request_latencies,omitempty"`
-	RejectedRequests    []RejectedRequest    `json:"rejected_requests,omitempty"`
-	Reservations        []Reservation        `json:"reservations,omitempty"`
-	ComponentExclusions []ComponentExclusion `json:"component_exclusions,omitempty"`
-	DeviceMaintenance   []DeviceMaintenance  `json:"device_maintenance,omitempty"`
+	Freshness        *SnapshotFreshness  `json:"freshness,omitempty"`
+	RestartGrace     *RestartGraceStatus `json:"restart_grace,omitempty"`
+	JobsPage         *StatusJobsPage     `json:"jobs_page,omitempty"`
+	RequestLatencies []RequestLatency    `json:"request_latencies,omitempty"`
+	RejectedRequests []RejectedRequest   `json:"rejected_requests,omitempty"`
+	Reservations     []Reservation       `json:"reservations,omitempty"`
 
 	HealthAlertDelivery *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
 
-	HealthAlerts      []HealthAlert        `json:"health_alerts,omitempty"`
-	QueueRelease      RunningRelease       `json:"queue_release"`
-	QueueRuntime      *QueueRuntimeStatus  `json:"queue_runtime,omitempty"`
-	QueueCapabilities []string             `json:"queue_capabilities,omitempty"`
-	FleetUpgrade      *FleetUpgradeStatus  `json:"fleet_upgrade,omitempty"`
-	FileStore         *FileStoreStatus     `json:"file_store,omitempty"`
-	HostStates        map[string]string    `json:"host_states,omitempty"`
-	WorkCurves        []WorkObservation    `json:"work_curves"`
-	PriorityPolicy    PriorityPolicyRecord `json:"priority_policy"`
-	Now               time.Time            `json:"now"`
-	Usage             UsageReport          `json:"usage"`
-	Warning           string               `json:"warning,omitempty"`
-	Jobs              []*Job               `json:"jobs"`
-	Machines          []*Machine           `json:"machines"`
+	HealthAlerts      []HealthAlert       `json:"health_alerts,omitempty"`
+	QueueRelease      RunningRelease      `json:"queue_release"`
+	QueueRuntime      *QueueRuntimeStatus `json:"queue_runtime,omitempty"`
+	QueueCapabilities []string            `json:"queue_capabilities,omitempty"`
+	FleetUpgrade      *FleetUpgradeStatus `json:"fleet_upgrade,omitempty"`
+	FileStore         *FileStoreStatus    `json:"file_store,omitempty"`
+	HostStates        map[string]string   `json:"host_states,omitempty"`
+	WorkCurves        []WorkObservation   `json:"work_curves"`
+	Now               time.Time           `json:"now"`
+	Usage             UsageReport         `json:"usage"`
+	Warning           string              `json:"warning,omitempty"`
+	Jobs              []*Job              `json:"jobs"`
+	Machines          []*Machine          `json:"machines"`
 }
 
 // Ages describe observation only; they confer no scheduling or release authority.

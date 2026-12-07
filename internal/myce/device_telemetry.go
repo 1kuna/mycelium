@@ -2,12 +2,15 @@ package myce
 
 import (
 	"context"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 )
 
 const deviceTelemetryProtocol = "device-activity-v1"
+
+var pciAddress = regexp.MustCompile(`^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 
 // DeviceTelemetry is independent of the configured allowance. Nil counters
 // mean unknown, including when a driver/tool prints N/A. At is the beginning
@@ -105,7 +108,7 @@ func xpuSnapshotFreeMemory(s *gpuTelemetrySnapshot) map[string]float64 {
 			continue
 		}
 		seen[pci] = true
-		if hostTelemetryPCI.MatchString(pci) && memory.TotalBytes != nil && memory.UsedBytes != nil && *memory.TotalBytes > 0 && *memory.UsedBytes <= *memory.TotalBytes {
+		if pciAddress.MatchString(pci) && memory.TotalBytes != nil && memory.UsedBytes != nil && *memory.TotalBytes > 0 && *memory.UsedBytes <= *memory.TotalBytes {
 			free[pci] = float64(*memory.TotalBytes-*memory.UsedBytes) / (1 << 30)
 		}
 	}

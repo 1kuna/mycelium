@@ -167,10 +167,7 @@ func (w *requestResponse) Flush() {
 func (q *Queue) measureRequests(next http.Handler, registered map[string]struct{}) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
-		requestID := safeLogID(r.Header.Get(logRequestIDHeader))
-		if requestID == "" {
-			requestID = ID()
-		}
+		requestID := ID()
 		response := &requestResponse{ResponseWriter: w}
 		defer func() {
 			duration := time.Since(started)

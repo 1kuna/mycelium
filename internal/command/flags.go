@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"time"
 
 	"mycelium/internal/myce"
 )
@@ -70,12 +69,6 @@ func closeClient(c myce.Client) {
 }
 
 func printJSON(w io.Writer, v any) error { return json.NewEncoder(w).Encode(v) }
-
-// parentContext ends when this process's parent exits, so a waiter whose
-// caller is gone stops instead of polling forever.
-func parentContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return myce.ContextUntilParentExit(ctx, os.Getppid(), time.Second, os.Getppid)
-}
 
 func parseExactArgs(f *flag.FlagSet, args []string, count int, usage string) error {
 	return checkArgs(f, count, usage, f.Parse(args))

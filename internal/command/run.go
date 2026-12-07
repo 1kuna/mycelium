@@ -233,7 +233,7 @@ func runEntry(ctx context.Context, std stdio, a *authority, receipt *submission.
 // follow waits for an accepted job with the same loop as myce wait, streams
 // its logs and fetches its outputs. A signal or a gone parent detaches.
 func follow(ctx context.Context, std stdio, c myce.Client, id, project, key string, contract bool, outDir string) error {
-	ctx, cancel := parentContext(ctx)
+	ctx, cancel := myce.ContextUntilParentExit(ctx)
 	defer cancel()
 	var cursor int64
 	var last myce.WaitState

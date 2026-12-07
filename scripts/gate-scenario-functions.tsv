@@ -36,7 +36,6 @@ attempt_move.go	measuredMoveGrace
 attempt_move.go	moveAttempt
 attempt_move.go	moveGrace
 attempt_move.go	plannedMaintenanceStop
-attempt_move.go	plannedStop
 attempt_move.go	recordCause
 attempt_move.go	requeueFor
 attempt_move.go	saveDuration
@@ -479,12 +478,8 @@ health_incidents.go	healthSamples
 health_incidents.go	launchRefusalCause
 health_incidents.go	launchRefusalOutcome
 health_incidents.go	recordLaunchRefusalHealth
-health_remaining.go	detectAttemptEndingHealth
 health_remaining.go	detectRemainingHealth
-health_remaining.go	ignoredAttemptHealth
 health_remaining.go	observeCurrentHealth
-health_remaining.go	recordRemainingAttemptHealth
-health_remaining.go	sameHealthEnding
 history_retention.go	expiredJobError
 history_retention.go	pruneJobHistory
 history_retention.go	settleLegacyReplay

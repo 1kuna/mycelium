@@ -80,9 +80,6 @@ func (q *Queue) detectHostHygiene() {
 					evidence = &copy
 				}
 			}
-			q.observeHealth("hygiene-mount/"+m.ID+"/"+role, cause != "", 0, HealthAlert{Kind: "host_mount_degraded", Host: hostID(m), Store: role, Reason: cause, Mount: evidence})
-			// A real stall/failure must wake even if an advisory already opened
-			// the degradation episode on this root.
 			hold := cause != "" && mountHealthWithholds(cause)
 			q.observeHealth("hygiene-mount-hold/"+m.ID+"/"+role, hold, 0, HealthAlert{Kind: "host_mount_unavailable", Host: hostID(m), Store: role, Reason: cause, Mount: evidence})
 			action := cause == "mount_macos_approval_required" || cause == "mount_linux_operator_required"
