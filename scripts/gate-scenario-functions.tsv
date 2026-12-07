@@ -423,8 +423,6 @@ file_references.go	fileKeptLocked
 file_references.go	fileReferenceHolder
 file_references.go	fileReferenceSum
 file_references.go	frozenBundleFiles
-file_references.go	frozenExtension
-file_references.go	frozenRecipe
 file_references.go	jobFileReferences
 file_references.go	openFileReferences
 file_references.go	prepareFileReferences
@@ -1363,7 +1361,6 @@ start_deadline.go	startCapacityPaused
 start_deadline.go	startCapacityWaiting
 start_deadline.go	startEligibilityTargets
 start_deadline.go	startEligibleHosts
-start_deadline.go	startPlacementPolicyAllowed
 start_deadline.go	startPlacementPolicyRejection
 start_deadline.go	startPlacementRejection
 start_deadline.go	startupPending
