@@ -273,8 +273,9 @@ type Queue struct {
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
 	memoryEvidencePending *memoryEvidence      // Staged with the result transaction.
 	poolLastStop          map[string]time.Time
-	// placementRev moves with every write turn: a plan applies only at the
-	// revision its snapshot read (q.mu).
+	// placementRev counts committed write members. Each publication carries
+	// it, so a plan applies only while no member has committed since the state
+	// it was computed from (q.mu).
 	placementRev uint64
 }
 
@@ -1273,9 +1274,10 @@ func (q *Queue) fleetQuiet(now time.Time, includePending bool) bool {
 	return q.s.NetworkRecoveryAt.IsZero() && active > 0 && (healthy == 0 || healthy*2 < active && now.Sub(q.s.LastWorkerContact) >= quietFor)
 }
 
-// maintain is the state half of maintenance, run once per transaction before
-// it offers work; the clock half is timers (queue_timers.go). Later mutations
-// close only affected relations; the transaction settles them again.
+// maintain is the state half of maintenance, run once per transaction; the
+// clock half is timers (queue_timers.go) and the plan is computed off the
+// writer, applied after the commit (applyPlan). Later mutations close only
+// affected relations; the transaction settles them again.
 func (q *Queue) maintain() {
 	if q.stopping.Load() {
 		return
@@ -1321,15 +1323,6 @@ func (q *Queue) maintain() {
 	q.maintainReservations()
 	q.settleMaintenance()
 	q.refreshHostMemory()
-	// Planning can scan the full waiting set. Keep the journal and the writer
-	// turn while releasing the physical mutex; only committed views read now.
-	if !q.networkQuiet {
-		plan, facts := q.planPlacement()
-		q.observePlacementHealth(plan, facts.snapshot)
-		q.revokePreparations(plan)
-		q.applyStops(plan)
-		q.failDeadEnds(plan)
-	}
 	q.settleMaintenance()
 }
 

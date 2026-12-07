@@ -374,7 +374,9 @@ func releasedAttempt(j *Job, machine string, a AttemptDirective) bool {
 		}))
 }
 
-func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, progresses []attemptProgress, recovering bool, reply *Reply) {
+// checkinMachineAttempts reconciles a device worker's attempts and reports
+// whether it may take the plan's starts.
+func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, progresses []attemptProgress, recovering bool, reply *Reply) bool {
 	seen := map[attemptKey]bool{}
 	cleanup := false
 	for i := range reports {
@@ -412,18 +414,11 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 		if !active {
 			m.Gone = true
 		}
-		return
+		return false
 	}
 	// Refuse admission before assign creates an attempt or history. Refunding
 	// an offered identity would allow stale results to match a reused attempt.
-	if workerMemoryHold(m) != nil {
-
-		return
-	}
-	if recovering || cleanup {
-		return
-	}
-	q.checkinPlannerOffers(m, reply)
+	return workerMemoryHold(m) == nil && !recovering && !cleanup
 }
 
 // Historical records carry explicit migration guidance; names are never parsed

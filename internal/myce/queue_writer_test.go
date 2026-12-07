@@ -574,7 +574,8 @@ func TestWriteGroupMemberSeesEarlierDependents(t *testing.T) {
 }
 
 // A control commit progresses while a reader is blocked decoding a cold job
-// record, and the next published root exposes it.
+// record, and the next published root exposes it. (A check-in's reply waits
+// for the plan of its commit, which reads that record.)
 func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 	q, clock := fixture(t)
 	disableIdleCaptureForReadTest(q)
@@ -599,10 +600,6 @@ func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 	<-captured
 	writeDone := make(chan error, 1)
 	go func() {
-		if _, err := q.Checkin(Checkin{Machine: machine("control", "fake")}); err != nil {
-			writeDone <- err
-			return
-		}
 		writeDone <- q.update(func() error { q.touchJob("retained-000").Spec.Name = "committed"; return nil })
 	}()
 	select {

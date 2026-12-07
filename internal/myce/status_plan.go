@@ -14,13 +14,15 @@ import (
 )
 
 // publishedPlan is one complete fleet-wide plan, immutable once stored. Every
-// status, wait, run and history read takes its job reasons from it; readers
-// never plan.
+// status, wait, run and history read takes its job reasons from it, and the
+// writer applies it (applyPlan); neither plans.
 type publishedPlan struct {
 	at         time.Time
 	validUntil time.Time // The earliest time a time-only input can change it.
 	plan       placement.Plan
+	facts      placementFacts
 	order      map[string]int // Start order, from 1.
+	effects    bool           // Its fleet-wide actions would change its source state.
 }
 
 // Fair-share decay and sampled memory growth move with time continuously and
@@ -36,6 +38,7 @@ const planReadWait = 5 * time.Second
 type planSolver struct {
 	mu     sync.Mutex
 	plans  map[planKey]*planSolve
+	latest *publishedPlan // The completed plan of the newest state.
 	solves atomic.Uint64
 }
 
@@ -191,6 +194,9 @@ func (q *Queue) startPlanSolve(index *publishedReadIndex, contact *Queue) *planS
 		p := q.solvePlan(index, contact)
 		s.mu.Lock()
 		solve.plan = p
+		if p != nil && key.generation != 0 && (s.latest == nil || p.plan.Revision >= s.latest.plan.Revision) {
+			s.latest = p
+		}
 		if p == nil || key.generation == 0 {
 			if s.plans[key] == solve {
 				delete(s.plans, key)
@@ -239,13 +245,32 @@ func (q *Queue) solvePlan(index *publishedReadIndex, contact *Queue) *publishedP
 		return nil
 	}
 	source.clock = frozenClock(p.at)
-	var facts placementFacts
-	p.plan, facts = source.placementPlan()
+	p.plan, p.facts = source.placementPlan()
 	for i, start := range p.plan.Starts {
 		p.order[start.Job] = i + 1
 	}
-	p.validUntil = source.statusDeadline(facts.snapshot.Jobs, p.plan.Waiting)
+	p.validUntil = source.statusDeadline(p.facts.snapshot.Jobs, p.plan.Waiting)
+	p.effects = source.planEffects(p.plan, p.facts.snapshot)
 	return p
+}
+
+// awaitPlan is the plan of the newest publication, at least as new as the
+// caller's own commit; nil when the caller's context ends first.
+func (q *Queue) awaitPlan(ctx context.Context) *publishedPlan {
+	solve := q.startPlanSolve(q.publishedReads.Load(), nil)
+	select {
+	case <-solve.done:
+		return solve.plan
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// latestPlan is the newest completed plan, nil before the first.
+func (q *Queue) latestPlan() *publishedPlan {
+	q.plans.mu.Lock()
+	defer q.plans.mu.Unlock()
+	return q.plans.latest
 }
 
 // statusDeadline is the first time a time-only input of status changes: a worker's
@@ -291,7 +316,7 @@ func (q *Queue) statusDeadline(jobs []placement.Job, waiting map[string]placemen
 
 // placementPlan is the fleet plan over this queue's facts at its clock.
 func (q *Queue) placementPlan(extra ...*Job) (placement.Plan, placementFacts) {
-	facts := q.placementSnapshot(extra...)
+	facts := q.placementSnapshot(planScope{}, extra...)
 	plan := placement.Place(facts.snapshot, q.clock)
 	maps.Copy(plan.Waiting, facts.waits)
 	return plan, facts

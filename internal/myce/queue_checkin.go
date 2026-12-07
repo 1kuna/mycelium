@@ -126,7 +126,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	var releaseStops []AttemptDirective
 	var controlReply []byte
 	var controlReplyErr error
-	err = q.updateTransaction(ctx, func() error {
+	offer := &offerTurn{machine: c.Machine.ID, session: c.Machine.Session}
+	planned, err := q.write(ctx, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -446,7 +447,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 		}
 		if m.Devices != nil {
-			q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply)
+			offer.offers = q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply)
 			q.settleMaintenance()
 			return nil
 		}
@@ -489,9 +490,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				return nil
 			}
 		}
-		if !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil {
-			q.checkinPlannerOffers(&m, &reply)
-		}
+		offer.offers = !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil
 		if m.Leaving {
 			q.touchMachine(m.ID)
 			m.Gone = true
@@ -509,6 +508,23 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		releaseStops = nil
 		controlReply, controlReplyErr = json.Marshal(reply)
 	})
+	if err == nil && planned {
+		if err := q.applyPlan(ctx, offer); err != nil {
+			return Reply{}, err
+		}
+		if len(offer.reply.Attempts) != 0 || len(offer.reply.EnvironmentPlan) != 0 {
+			if controlReply != nil {
+				// The second turn's offers need the file store; reopen the
+				// detached control reply.
+				reply = Reply{}
+				if err := json.Unmarshal(controlReply, &reply); err != nil {
+					return Reply{}, err
+				}
+				controlReply = nil
+			}
+			mergeOfferTurn(&reply, offer.reply)
+		}
+	}
 	for i := range reply.Attempts {
 		if j := reply.Attempts[i].Job; j != nil {
 			relative, e := filepath.Rel(q.root, j.Checkpoint)

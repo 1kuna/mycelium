@@ -3,8 +3,6 @@ package myce
 import (
 	"fmt"
 	"time"
-
-	"mycelium/internal/placement"
 )
 
 // jobDue is the earliest time a job's clock fences can change it, indexed
@@ -141,9 +139,7 @@ func (q *Queue) jobTimer(j *Job, now time.Time) {
 		}
 	}
 	q.settleMaintenance()
-	if j.State == "stopping" && j.StartedAt == nil {
-		q.updateStartCapacity(j, now, placement.Plan{}, nil)
-	}
+	q.updateReleaseCapacity(j, now)
 	q.expireStartDeadline(j, now)
 	// Device recovery resolves competing absolute cutoffs before the generic
 	// queued/paused expiry.
