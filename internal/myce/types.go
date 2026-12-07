@@ -155,7 +155,6 @@ type Spec struct {
 	// Typed placement reasons keep the corresponding authored selector strict.
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
-	Portable     bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
 	Isolation    string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason       string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
 	SharedInputs map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
@@ -581,7 +580,6 @@ type Job struct {
 	EligibleUnknownMachines []string  `json:"eligible_unknown_machines,omitempty"`
 	EligibleUnrestricted    bool      `json:"eligible_unrestricted,omitempty"`
 
-	CommandDiscovery          *CommandDiscovery                       `json:"command_discovery,omitempty"`
 	EntryCoverage             *EntryCoverage                          `json:"entry_coverage,omitempty"`
 	SidecarEnvironmentRecipes map[string]map[string]EnvironmentRecipe `json:"sidecar_environment_recipes,omitempty"`
 

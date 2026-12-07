@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"slices"
 	"strconv"
 	"time"
 )
@@ -278,26 +277,6 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				!p.Started && p.PreparationMemoryGB > target.FreeHostMemoryGB ||
 				q.sharedHostPreparationRecipe(target, p).Key == "" {
 				reject("shared_host_preparation")
-				return nil
-			}
-		} else if j := q.s.Jobs[p.Demand]; p.Kind == "environment" && j != nil && j.CommandDiscovery != nil {
-			// Device-less discovery offers from accelerator hosts use the CPU
-			// target that the planner used to derive the recipe key.
-			if p.Backend == "" && m.Devices != nil && p.Device == "" {
-				target = cpuMachineView(m)
-			}
-			var allowed bool
-			if p.Started {
-				allowed = q.placementDemandAllowed(j, target)
-			} else {
-				// A locked environment can build before useful work fits RAM.
-				// Host, device, reservation and core launch fences still apply below.
-				allowed = q.structuralDemandPolicy(j, target) && q.diskHeadroomReason(j, target) == ""
-			}
-			// A delayed offer must retain live demand for this exact frozen
-			// target/recipe, even before another heartbeat withdraws it.
-			if j.State != "queued" || cancelled(j) || j.Pause != nil || !allowed || !commandDiscoveryAllows(j, target) || !slices.ContainsFunc(commandEnvironmentRecipes(j, target), func(r EnvironmentRecipe) bool { return r.Key == p.Key }) {
-				reject("discovery_demand")
 				return nil
 			}
 		}

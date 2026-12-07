@@ -832,10 +832,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	var sidecarRecipes map[string]map[string]EnvironmentRecipe
 	var recipeErr error
 	requiresStore := len(files) > 0
-	var discovery *CommandDiscovery
 	var entryCoverage *EntryCoverage
-	var lockTargets []ExecutionTarget
-	var lockTargetsKnown bool
 	if !replay {
 		recipes, recipeErr = catalog.resolveEnvironment(prepared.Environment)
 		// Digest before freezeRecipes moves the bytes to the file store.
@@ -844,14 +841,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			sidecarRecipes, recipeErr = catalog.resolveSidecarEnvironments(prepared)
 		}
 		if recipeErr == nil {
-			discovery, recipeErr = deriveCommandDiscovery(prepared, recipes, sidecarRecipes)
-			if recipeErr != nil {
-				recipeErr = rejectFieldRule("job_environment_invalid", recipeErr)
-			}
-		}
-		if recipeErr == nil {
-			entryCoverage = deriveEntryCoverage(prepared, recipes, discovery)
-			lockTargets, lockTargetsKnown = frozenCommandLockCoverage(prepared, recipes, sidecarRecipes)
+			entryCoverage = deriveEntryCoverage(prepared, recipes)
 		}
 		requiresStore = requiresStore || recipesNeedFreeze(recipes)
 		for _, side := range sidecarRecipes {
@@ -1017,7 +1007,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		s.AuthoringOrigin = submittedOrigin(s)
 		id := ID()
-		j := &Job{EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
+		j := &Job{EntryCoverage: entryCoverage, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
 		if target != "" {
 			j.Completion = &CompletionState{WebhookTarget: target}
 		}
@@ -1028,10 +1018,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		j.EnvironmentLock = frozenLock
 		j.ModelLimits = modelLimits
 		j.PlacementIntent = submissionPlacementIntent(submitted, j)
-		if lockTargetsKnown {
-			j.PlacementIntent.Environment.State = commandLockTargets
-			j.PlacementIntent.Environment.Targets = lockTargets
-		}
 		explicitStartBy := s.StartBy != nil
 		j.StartByExplicit = &explicitStartBy
 		if s.Priority == "production" {

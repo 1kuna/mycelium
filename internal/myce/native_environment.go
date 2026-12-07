@@ -31,7 +31,7 @@ func (g *nativeGroup) sidecarEnvironment(j Job, side NativeSidecar, inherited st
 		return inherited, nil, nil
 	}
 	recipes := j.SidecarEnvironmentRecipes[side.Name]
-	recipe, ok := commandEnvironmentRecipe(&j, recipes, &g.worker.Machine)
+	recipe, ok := recipes[g.worker.Machine.GPU]
 	if j.Extension != nil {
 		for _, e := range j.Extensions {
 			if e.Digest == j.Extension.Digest {
@@ -47,7 +47,7 @@ func (g *nativeGroup) sidecarEnvironment(j Job, side NativeSidecar, inherited st
 	if recipe.BinaryRelative != "" && g.worker.EnvironmentSourceRoot != "" {
 		recipe.Binary = filepath.Join(g.worker.EnvironmentSourceRoot, recipe.BinaryRelative)
 	}
-	recipe.readyOnly = j.CommandDiscovery != nil || j.Extension != nil || g.worker.Machine.SharedHost != nil
+	recipe.readyOnly = j.Extension != nil || g.worker.Machine.SharedHost != nil
 	if j.ExecutionEvidence != nil {
 		j.ExecutionEvidence.EnvironmentPreparation = executionMayHaveRun
 	}

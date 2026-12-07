@@ -174,7 +174,7 @@ func ValidateEntry(e Entry) error {
 		if len(command) == 0 || command[0] == "" {
 			return errors.New("declare application argv before result checks or appended arguments")
 		}
-		if len(s.Targets) == 0 && !myce.WantsCommandDiscovery(s) && IsProduction(s) {
+		if len(s.Targets) == 0 && IsProduction(s) {
 			return errors.New(ProductionTargetsRequired)
 		}
 	}

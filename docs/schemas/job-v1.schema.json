@@ -123,9 +123,6 @@
         "pin": {
           "$ref": "#/$defs/Pin"
         },
-        "portable": {
-          "type": "boolean"
-        },
         "preemptible": {
           "type": "boolean"
         },
@@ -1366,23 +1363,6 @@
       "required": [
         "at",
         "reason"
-      ],
-      "type": "object"
-    },
-    "CommandDiscovery": {
-      "properties": {
-        "targets": {
-          "items": {
-            "$ref": "#/$defs/ExecutionTarget"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "targets"
       ],
       "type": "object"
     },
@@ -3209,10 +3189,6 @@
         },
         "cleanup_cause": {
           "$ref": "#/$defs/RuntimeCause",
-          "x-contract": "diagnostic"
-        },
-        "command_discovery": {
-          "$ref": "#/$defs/CommandDiscovery",
           "x-contract": "diagnostic"
         },
         "command_started": {
@@ -6117,10 +6093,6 @@
             "object",
             "null"
           ],
-          "x-contract": "diagnostic"
-        },
-        "portable": {
-          "type": "boolean",
           "x-contract": "diagnostic"
         },
         "preemptible": {

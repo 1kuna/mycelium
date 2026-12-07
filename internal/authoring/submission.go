@@ -72,7 +72,7 @@ func PlanSubmission(ctx context.Context, root string, p SelectedEntry, data []by
 		}
 		p.Deadline = &d
 	}
-	if p.Native == nil && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) && IsProduction(p.Spec) {
+	if p.Native == nil && len(p.Targets) == 0 && IsProduction(p.Spec) {
 		return SubmissionPlan{}, submissionError(64, "entry_invalid: "+ProductionTargetsRequired)
 	}
 	var err error

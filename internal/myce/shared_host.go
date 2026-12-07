@@ -92,7 +92,7 @@ func sharedHostRefusal(j *Job, m *Machine) string {
 	}
 	for _, side := range j.Spec.Run.Sidecars {
 		if side.Environment != "" {
-			r, ok := commandEnvironmentRecipe(j, j.SidecarEnvironmentRecipes[side.Name], m)
+			r, ok := j.SidecarEnvironmentRecipes[side.Name][m.GPU]
 			if !ok || !slices.Contains(m.Environments, r.Key) {
 				return "sidecar " + side.Name + " environment must already be prepared on this shared host"
 			}
@@ -103,9 +103,6 @@ func sharedHostRefusal(j *Job, m *Machine) string {
 
 func sharedHostEnvironmentRecipe(j *Job, m *Machine) EnvironmentRecipe {
 	r := j.EnvironmentRecipes["cpu"]
-	if j.CommandDiscovery != nil {
-		r = commandPreparationRecipe(j, m)
-	}
 	if !sharedEnvironmentRecipeFits(r) {
 		return EnvironmentRecipe{}
 	}

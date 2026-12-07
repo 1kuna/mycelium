@@ -255,7 +255,6 @@ func TestProductionRevokesUnstartedPreparation(t *testing.T) {
 	t.Run("cold-setup-includes-every-locked-member", func(t *testing.T) {
 		m := cpuMachine("node", "node", "cpu", 4, 64)
 		j := &Job{
-			CommandDiscovery:          &CommandDiscovery{Targets: []ExecutionTarget{machineTarget(&m)}},
 			EnvironmentRecipes:        map[string]EnvironmentRecipe{"cpu": {Key: "main"}},
 			SidecarEnvironmentRecipes: map[string]map[string]EnvironmentRecipe{"sidecar": {"cpu": {Key: "sidecar"}}},
 		}

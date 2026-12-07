@@ -156,9 +156,9 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	if err := unauthorized.Call(ctx, "GET", "/api/status", nil, nil); !errors.As(err, &apiError) || apiError.Status != 401 {
 		t.Fatal("readiness was not authenticated", err)
 	}
-	// #480: OS-only targets work on both CPU and fake accelerators.
-	spec := myce.Spec{Name: "smoke-os-only", Project: "probe", Priority: "experiment", RequireTarget: true, Portable: true,
-		Targets: []myce.ExecutionTarget{{OS: runtime.GOOS}}}
+	// #480: platform-less targets work on both CPU and fake accelerators.
+	spec := myce.Spec{Name: "smoke-os-only", Project: "probe", Priority: "experiment", RequireTarget: true,
+		Targets: []myce.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH}}}
 	spec.Needs.MemoryGB = 1
 	if backend == "cpu" {
 		spec.Needs.CPUCores = 1

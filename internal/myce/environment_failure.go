@@ -226,18 +226,7 @@ func (q *Queue) blockedEnvironmentReport(j *Job, m *Machine) *EnvironmentReport 
 	return nil
 }
 
-// A known failed sidecar still blocks this target when an earlier member has
-// been evicted. Do not rebuild unrelated missing members of a failed candidate.
 func environmentFailureKeys(j *Job, m *Machine) []string {
-	if j.CommandDiscovery != nil {
-		keys := []string{}
-		for _, r := range commandEnvironmentRecipes(j, m) {
-			if !slices.Contains(m.Environments, r.Key) {
-				keys = append(keys, r.Key)
-			}
-		}
-		return keys
-	}
 	key := environmentKey(j, m)
 	if e := qualifiedExtension(j, m); e != nil {
 		key = extensionPreparationKey(*e, m)

@@ -26,10 +26,8 @@ func measuredSetupSeconds(j *Job, m *Machine, cold bool) (float64, bool) {
 	for _, r := range commandEnvironmentRecipes(j, m) {
 		keys[r.Key] = true
 	}
-	if j.CommandDiscovery == nil {
-		if k := environmentKey(j, m); k != "" {
-			keys[k] = true
-		}
+	if k := environmentKey(j, m); k != "" {
+		keys[k] = true
 	}
 	seconds := 0.0
 	for _, k := range slices.Sorted(maps.Keys(keys)) {
