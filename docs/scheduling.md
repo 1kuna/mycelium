@@ -111,8 +111,7 @@ myce status --sections idle --json
 ```
 
 Usage reports allocated device-hours, machine busy percent, idle hours and
-preemptions. Use `GET /api/usage?since=24h` for a custom period. The idle
-section shows why compatible work waited during idle time.
+preemptions over the last seven days. The idle section shows why compatible work waited during idle time.
 
 ## Live portability advice
 

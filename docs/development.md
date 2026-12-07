@@ -88,37 +88,10 @@ supplies its own adapter and runs the same JSON scenarios.
 Before removing subsystem tests, deliberately break the covered behavior and
 check that its scenario fails.
 
-Outside the queue core, `internal/myce` keeps only these tests beside the
-scenarios. Add a test here only for a guarantee, a security invariant or a
-real incident that no scenario can reach. A test for a production incident
+Beside the scenarios, keep a test only for a guarantee, a security invariant
+or a real incident that no scenario can reach. A test for a production incident
 stays, and the fix's sources map to it in `scripts/gate-related.py`
 (`INCIDENT_TESTS`) so quick selects it.
-
-- Fake-clock loss, leave and retry: `TestControlClock*`, `TestRestartGrace*`,
-  `TestFleetReconnect*`, `TestDevClock*`, `TestProductionInfrastructureRetryLimit`,
-  `TestMaintenancePlannedStopsDoNotConsumeRetries`.
-- Custody and stale results: `TestAttemptProtocol*`, `TestStaleStagingReplay*`,
-  the prior-boot custodian tests, `TestSmallOutputPublicationChangedSourceAndFence`.
-- Checkpoint resume: `TestLocalFirst*`, `TestCheckpointMigration*`,
-  `TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer`.
-- Memory admission and reserve: `TestMemoryAdmission*`, `TestMemoryCeiling*`
-  (Linux cgroup proofs), `TestSharedHost*Reserve*`, `TestMemoryPool*`.
-- Production priority and owner pause: `TestPriorityPreemption*`,
-  `TestProductionPause*`, `TestOwnerFreeze*`, `TestJobPause*`.
-- Token isolation and kernel boundary (MY-23): `TestJobEnvironmentAllowlist*`,
-  `TestPlainNativeJobWithholdsCredentials`, `TestNativeIsolation*SiblingAndControl`,
-  the path-escape tests.
-- Production incidents: idle XPU telemetry (`TestXPUTelemetryDemandInvocationCount`),
-  untimed pressure holds (`TestJobPauseRetainsStoredPressureHold`,
-  `TestJobPauseAfterLossSurvivesWorkerReturn`), unified CUDA charge floors,
-  startup OOM requeue and measured-peak floors (`TestStartupDeviceOOM*`,
-  `TestMemoryExpectedRetryKeepsPriorAttemptPeak`), container refusal and OOM
-  evidence, model RAM reclaim, cold macOS RAM custody and sampled memory waits,
-  disk sweeps that free what placement requires (`TestSweepReclaimsWhatPlacementRequires`,
-  `TestFanOutParentShowsDiskHeadroom`) and the gate's bounded Go cache
-  (`scripts/test-go-test-profile.py`).
-- Adjacent releases: `TestWireSchemas`, `TestJobRepliesSatisfyPinnedConsumerSchemas`,
-  `TestCurrentProtocol*`, `TestFleetUpgradeLiveTakeover`, plus `upgrade-compat.py`.
 
 Run the replay once per release batch before deployment on the private
 operator Mac or queue host. Use an SQLite online backup from a read-only

@@ -8,22 +8,21 @@ import (
 // until the worker acknowledges the change. A pending acknowledgement affects
 // readiness, while admission can still spend room within both limits.
 func (q *Queue) resolveHostAllowance(m *Machine) {
-	m.EffectiveHostMemoryBudgetGB, m.HostMemoryDerivation, m.HostMemoryPolicyMismatch = 0, nil, false
+	m.EffectiveHostMemoryBudgetGB, m.HostMemoryPolicyMismatch = 0, false
 	policy := q.s.HostMaintenance[hostID(m)].MemoryBudget
 	m.hostMemoryAllowanceActive = false
 	if policy != nil {
-		budget, derivation := q.measuredHostMemoryBudget(m, *policy)
-		m.EffectiveHostMemoryBudgetGB, m.HostMemoryDerivation = budget.GiB, derivation
-		m.hostMemoryAllowanceActive = budget.GiB > 0 || budget.Measured
+		m.EffectiveHostMemoryBudgetGB = policy.GiB
+		m.hostMemoryAllowanceActive = policy.GiB > 0
 	}
 	for _, w := range q.s.Machines {
 		if hostID(w) != hostID(m) || w.Gone || w.Replacement != nil {
 			continue
 		}
-		if policy != nil && (w.HostMemoryBudgetMeasured != policy.Measured || !policy.Measured && w.HostMemoryBudgetGB != policy.GiB) {
+		if policy != nil && w.HostMemoryBudgetGB != policy.GiB {
 			m.HostMemoryPolicyMismatch = true
 		}
-		if (w.HostMemoryBudgetGB > 0 || w.HostMemoryBudgetMeasured) && (!m.hostMemoryAllowanceActive || w.HostMemoryBudgetGB < m.EffectiveHostMemoryBudgetGB) {
+		if w.HostMemoryBudgetGB > 0 && (!m.hostMemoryAllowanceActive || w.HostMemoryBudgetGB < m.EffectiveHostMemoryBudgetGB) {
 			m.EffectiveHostMemoryBudgetGB = w.HostMemoryBudgetGB
 			m.hostMemoryAllowanceActive = true
 		}

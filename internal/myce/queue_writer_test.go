@@ -429,7 +429,7 @@ func TestWriteGroupReadsProgressUnderProjectionPressure(t *testing.T) {
 			<-release
 		}
 	}
-	go func() { defer close(projected); request("/api/inspection") }()
+	go func() { defer close(projected); request("/api/status?sections=jobs") }()
 	<-entered
 	recoverPressure := observationPressure(newObservationLimit(pressureClock, q), pressureClock, time.Nanosecond)
 	q.mu.Lock()

@@ -1050,7 +1050,7 @@ class Client:
         limit, before or sections also returns a snapshot. Job reasons are
         last committed facts; sections="jobs" opts into fresh diagnostic planning.
         sections accepts a comma-separated selection of jobs,machines,storage,
-        work,health,efficiency,usage,diagnostics. full=True restores every existing
+        work,health,usage,diagnostics,idle. full=True restores every existing
         field and all retained jobs. The queue streams one consistent document;
         this method materializes the returned dict in client memory.
         jobs="recent" adds a capacity-sized terminal

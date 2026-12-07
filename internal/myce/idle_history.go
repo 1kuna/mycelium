@@ -13,72 +13,11 @@ import (
 	"mycelium/internal/placement"
 )
 
-// IdleReport reads the per-slot ledger. Host fields decode reports from
-// earlier queues for the existing CLI formatter.
+// IdleReport is the per-slot ledger over its window.
 type IdleReport struct {
-	Slots          *UtilizationReport             `json:"slots,omitempty"`
-	Since          time.Time                      `json:"since"`
-	Through        time.Time                      `json:"through"`
-	MachineHours   float64                        `json:"idle_machine_hours_while_runnable_work_waited,omitempty"`
-	ByMachineClass map[string]*IdleClassHours     `json:"by_machine_class,omitempty"`
-	ByReason       map[AdmissionPredicate]float64 `json:"by_refusal_reason,omitempty"`
-	Intervals      []HostIdleInterval             `json:"intervals,omitempty"`
-}
-
-type IdleClassHours struct {
-	States   map[string]float64             `json:"state_machine_hours"`
-	ByReason map[AdmissionPredicate]float64 `json:"by_refusal_reason,omitempty"`
-}
-
-type HostIdleInterval struct {
-	Host  string    `json:"host"`
-	Start time.Time `json:"start"`
-	End   time.Time `json:"end"`
-	HostIdleEvidence
-}
-
-type HostIdleEvidence struct {
-	Class          string             `json:"machine_class"`
-	State          string             `json:"state"`
-	Reason         AdmissionPredicate `json:"refusal_reason,omitempty"`
-	Online         *bool              `json:"online,omitempty"`
-	Maintenance    string             `json:"maintenance,omitempty"`
-	Leaving        bool               `json:"leaving,omitempty"`
-	InFlight       *int               `json:"in_flight,omitempty"`
-	ReleaseCustody *int               `json:"release_custody,omitempty"`
-	ReadyDemand    *int               `json:"dependency_ready_demand,omitempty"`
-	Targets        []IdleTarget       `json:"targets,omitempty"`
-}
-
-type IdleTarget struct {
-	Machine      string       `json:"machine"`
-	Session      string       `json:"session"`
-	Device       string       `json:"device,omitempty"`
-	Platform     string       `json:"platform"`
-	FreeCores    *int         `json:"free_cores,omitempty"`
-	FreeHostGB   *float64     `json:"free_host_gb,omitempty"`
-	FreeDeviceGB *float64     `json:"free_device_gb,omitempty"`
-	Demand       []IdleDemand `json:"demand,omitempty"`
-}
-
-type IdleDemand struct {
-	Job            string        `json:"job"`
-	Attempt        int           `json:"attempt"`
-	Piece          int           `json:"piece,omitempty"`
-	ConsumerPaused bool          `json:"consumer_paused,omitempty"`
-	Compatibility  string        `json:"compatibility"`
-	Qualification  string        `json:"qualification"`
-	NeedsDevice    bool          `json:"needs_device,omitempty"`
-	Decision       *IdleDecision `json:"decision,omitempty"`
-}
-
-type IdleDecision struct {
-	At        time.Time          `json:"at"`
-	ExpiresAt time.Time          `json:"expires_at"`
-	Outcome   AdmissionOutcome   `json:"outcome"`
-	Stage     AdmissionStage     `json:"stage"`
-	Predicate AdmissionPredicate `json:"predicate"`
-	HoldKind  string             `json:"hold_kind,omitempty"`
+	Slots   *UtilizationReport `json:"slots,omitempty"`
+	Since   time.Time          `json:"since"`
+	Through time.Time          `json:"through"`
 }
 
 type idleCapture struct {
@@ -120,8 +59,6 @@ type idleHistory struct {
 
 	db          *sql.DB // Replacement takes both readMu and flushMu.
 	readMu      sync.RWMutex
-	rebuildDone <-chan struct{}
-	rebuild     *[]idleRebuildDelta // Set only while copying, under flushMu.
 	path        string
 	incremental bool
 	flushMu     sync.Mutex

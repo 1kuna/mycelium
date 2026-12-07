@@ -482,7 +482,6 @@ type Job struct {
 
 	LaunchCapacityWait map[string]LaunchCapacityWait `json:"launch_capacity_wait,omitempty"`
 	ExecutionEvidence  *ExecutionEvidence            `json:"execution_evidence,omitempty"`
-	HealthRecovery     *AlertRecovery                `json:"health_recovery,omitempty"`
 
 	CPUDemand               *JobCPUDemand          `json:"cpu_demand,omitempty"`
 	CPUObservation          *SharedCPUObservation  `json:"cpu_observation,omitempty"`
@@ -724,63 +723,64 @@ type Machine struct {
 	SharedInputEvidence *SharedInputEvidence `json:"shared_input_evidence,omitempty"`
 	SharedInputCache    *SharedInputCapacity `json:"shared_input_cache,omitempty"`
 
-	Capabilities                []string              `json:"capabilities,omitempty"`
-	EphemeralRefusal            ephemeralRefusal      `json:"ephemeral_refusal,omitempty"`
-	NativeIsolationWarning      string                `json:"native_isolation_warning,omitempty"`
-	MaxJobs                     int                   `json:"max_jobs,omitempty"`
-	AdmissionReason             string                `json:"admission_reason,omitempty"`
-	FileTransferError           string                `json:"file_transfer_error,omitempty"`
-	FileTransfer                fileTransferOutcome   `json:"file_transfer_outcome,omitzero"`
-	ResultPublications          []ResultPublication   `json:"result_publications,omitempty"`
-	FaultMonitorError           string                `json:"fault_monitor_error,omitempty"`
-	CapabilityProfile           *CapabilityProfile    `json:"capability_profile,omitempty"`
-	CPUExtensionFingerprint     string                `json:"cpu_extension_fingerprint,omitempty"`
-	ExtensionFingerprint        string                `json:"extension_fingerprint,omitempty"`
-	ExtensionReports            []ExtensionReport     `json:"extension_reports,omitempty"`
-	HostMemory                  *HostMemoryTerms      `json:"host_memory,omitempty"`            // Status-only: the one memory rule's terms.
-	HostMemoryAllowanceBytes    int64                 `json:"memory_allowance_bytes,omitempty"` // Deprecated in status (host_memory); see docs/status.md.
-	HostMemoryQualification     string                `json:"memory_allowance_qualification,omitempty"`
-	HostMemoryPolicyMismatch    bool                  `json:"host_memory_policy_mismatch,omitempty"`
-	HostMemoryBudgetMeasured    bool                  `json:"host_memory_budget_measured,omitempty"`
-	HostMemoryDerivation        *HostMemoryDerivation `json:"host_memory_derivation,omitempty"`
-	EffectiveHostMemoryBudgetGB float64               `json:"effective_host_memory_budget_gb,omitempty"` // Deprecated in status (host_memory).
-	HostMemoryInUseGB           float64               `json:"host_memory_in_use_gb,omitempty"`           // Deprecated in status (host_memory.charged_gb).
-	deviceReservationDebtGB     float64               // Reservation deficit hidden by clamping scheduler free GPU memory to zero.
-	hostReservationDebtGB       float64               // Same deficit for the shared host allowance.
-	hostMemoryIdleBurstGB       float64
-	hostMemoryAllowanceActive   bool
-	MemoryContainment           *MemoryContainment  `json:"memory_containment,omitempty"`
-	MemoryEnforcement           string              `json:"memory_enforcement,omitempty"`
-	HostMemoryBudgetGB          float64             `json:"host_memory_budget_gb,omitempty"`
-	MemoryCeilingSlackGB        float64             `json:"memory_ceiling_slack_gb,omitempty"`
-	Disabled                    string              `json:"disabled,omitempty"`    // Status-only queue maintenance projection.
-	LastResort                  bool                `json:"last_resort,omitempty"` // Status-only queue placement policy.
-	HostID                      string              `json:"host_id,omitempty"`
-	HostAvailableMemoryGB       float64             `json:"host_available_memory_gb"`      // Check-in reading; deprecated in status (host_memory).
-	FreeHostMemoryGB            float64             `json:"free_host_memory_gb,omitempty"` // Deprecated in status (host_memory.room_gb).
-	HostMemoryMeasured          bool                `json:"host_memory_measured,omitempty"`
-	HostMemoryError             string              `json:"host_memory_error,omitempty"`
-	UnifiedMemory               bool                `json:"unified_memory,omitempty"`
-	MemoryUsedGB                float64             `json:"memory_used_gb,omitempty"` // Worker-reported accelerator use; status omits it (total − free).
-	TotalMemoryGB               float64             `json:"total_memory_gb"`
-	ReservedMemoryGB            float64             `json:"reserved_memory_gb,omitempty"`
-	Device                      string              `json:"device,omitempty"`
-	EnvironmentBuilder          bool                `json:"environment_builder,omitempty"`
-	EnvironmentReports          []EnvironmentReport `json:"environment_reports,omitempty"`
-	EnvironmentBuildSeconds     map[string]float64  `json:"environment_build_seconds,omitempty"`
-	EnvironmentBytes            map[string]uint64   `json:"environment_bytes,omitempty" jsonschema:"description=Allocated bytes of each ready environment at the end of its build; uncached builds of the same key charge the environment volume."`
-	MemoryError                 string              `json:"memory_error,omitempty"`
-	MemoryMeasured              bool                `json:"memory_measured,omitempty"`
-	UnavailableRoots            []UnavailableRoot   `json:"unavailable_roots,omitempty"`
-	CheckpointUnavailable       bool                `json:"checkpoint_unavailable,omitempty"`
-	ID                          string              `json:"id"`
-	Session                     string              `json:"session"`
-	GPU                         string              `json:"gpu"`
-	FreeMemoryGB                float64             `json:"free_memory_gb"`
-	Environments                []string            `json:"environments,omitempty"`
-	LastSeen                    time.Time           `json:"last_seen"`
-	Leaving                     bool                `json:"leaving,omitempty"`
-	Gone                        bool                `json:"gone,omitempty"`
+	Capabilities             []string            `json:"capabilities,omitempty"`
+	EphemeralRefusal         ephemeralRefusal    `json:"ephemeral_refusal,omitempty"`
+	NativeIsolationWarning   string              `json:"native_isolation_warning,omitempty"`
+	MaxJobs                  int                 `json:"max_jobs,omitempty"`
+	AdmissionReason          string              `json:"admission_reason,omitempty"`
+	FileTransferError        string              `json:"file_transfer_error,omitempty"`
+	FileTransfer             fileTransferOutcome `json:"file_transfer_outcome,omitzero"`
+	ResultPublications       []ResultPublication `json:"result_publications,omitempty"`
+	FaultMonitorError        string              `json:"fault_monitor_error,omitempty"`
+	CapabilityProfile        *CapabilityProfile  `json:"capability_profile,omitempty"`
+	CPUExtensionFingerprint  string              `json:"cpu_extension_fingerprint,omitempty"`
+	ExtensionFingerprint     string              `json:"extension_fingerprint,omitempty"`
+	ExtensionReports         []ExtensionReport   `json:"extension_reports,omitempty"`
+	HostMemory               *HostMemoryTerms    `json:"host_memory,omitempty"`            // Status-only: the one memory rule's terms.
+	HostMemoryAllowanceBytes int64               `json:"memory_allowance_bytes,omitempty"` // Deprecated in status (host_memory); see docs/status.md.
+	HostMemoryQualification  string              `json:"memory_allowance_qualification,omitempty"`
+	HostMemoryPolicyMismatch bool                `json:"host_memory_policy_mismatch,omitempty"`
+	// Sent by previous-release workers whose service still passes the retired
+	// --host-memory-budget-measured flag; accepted and ignored for one release (MY-42).
+	RetiredHostMemoryBudgetMeasured bool    `json:"host_memory_budget_measured,omitempty"`
+	EffectiveHostMemoryBudgetGB     float64 `json:"effective_host_memory_budget_gb,omitempty"` // Deprecated in status (host_memory).
+	HostMemoryInUseGB               float64 `json:"host_memory_in_use_gb,omitempty"`           // Deprecated in status (host_memory.charged_gb).
+	deviceReservationDebtGB         float64 // Reservation deficit hidden by clamping scheduler free GPU memory to zero.
+	hostReservationDebtGB           float64 // Same deficit for the shared host allowance.
+	hostMemoryIdleBurstGB           float64
+	hostMemoryAllowanceActive       bool
+	MemoryContainment               *MemoryContainment  `json:"memory_containment,omitempty"`
+	MemoryEnforcement               string              `json:"memory_enforcement,omitempty"`
+	HostMemoryBudgetGB              float64             `json:"host_memory_budget_gb,omitempty"`
+	MemoryCeilingSlackGB            float64             `json:"memory_ceiling_slack_gb,omitempty"`
+	Disabled                        string              `json:"disabled,omitempty"`    // Status-only queue maintenance projection.
+	LastResort                      bool                `json:"last_resort,omitempty"` // Status-only queue placement policy.
+	HostID                          string              `json:"host_id,omitempty"`
+	HostAvailableMemoryGB           float64             `json:"host_available_memory_gb"`      // Check-in reading; deprecated in status (host_memory).
+	FreeHostMemoryGB                float64             `json:"free_host_memory_gb,omitempty"` // Deprecated in status (host_memory.room_gb).
+	HostMemoryMeasured              bool                `json:"host_memory_measured,omitempty"`
+	HostMemoryError                 string              `json:"host_memory_error,omitempty"`
+	UnifiedMemory                   bool                `json:"unified_memory,omitempty"`
+	MemoryUsedGB                    float64             `json:"memory_used_gb,omitempty"` // Worker-reported accelerator use; status omits it (total − free).
+	TotalMemoryGB                   float64             `json:"total_memory_gb"`
+	ReservedMemoryGB                float64             `json:"reserved_memory_gb,omitempty"`
+	Device                          string              `json:"device,omitempty"`
+	EnvironmentBuilder              bool                `json:"environment_builder,omitempty"`
+	EnvironmentReports              []EnvironmentReport `json:"environment_reports,omitempty"`
+	EnvironmentBuildSeconds         map[string]float64  `json:"environment_build_seconds,omitempty"`
+	EnvironmentBytes                map[string]uint64   `json:"environment_bytes,omitempty" jsonschema:"description=Allocated bytes of each ready environment at the end of its build; uncached builds of the same key charge the environment volume."`
+	MemoryError                     string              `json:"memory_error,omitempty"`
+	MemoryMeasured                  bool                `json:"memory_measured,omitempty"`
+	UnavailableRoots                []UnavailableRoot   `json:"unavailable_roots,omitempty"`
+	CheckpointUnavailable           bool                `json:"checkpoint_unavailable,omitempty"`
+	ID                              string              `json:"id"`
+	Session                         string              `json:"session"`
+	GPU                             string              `json:"gpu"`
+	FreeMemoryGB                    float64             `json:"free_memory_gb"`
+	Environments                    []string            `json:"environments,omitempty"`
+	LastSeen                        time.Time           `json:"last_seen"`
+	Leaving                         bool                `json:"leaving,omitempty"`
+	Gone                            bool                `json:"gone,omitempty"`
 
 	HostRAMGate *HostRAMGate `json:"host_ram_gate,omitempty"`
 	// Queue ingress order of the gate's check-in; in memory only.

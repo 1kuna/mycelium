@@ -142,15 +142,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respondOperation(w, e, err, "extension_unknown")
 	})
 	mux.HandleFunc("GET /api/extensions", func(w http.ResponseWriter, r *http.Request) { respond(w, a.Queue.Extensions(r.Context()), nil) })
-	mux.HandleFunc("GET /api/usage", func(w http.ResponseWriter, r *http.Request) {
-		d, e := time.ParseDuration(r.URL.Query().Get("since"))
-		if e != nil || d <= 0 {
-			respond(w, nil, reject("usage_invalid", nil))
-			return
-		}
-		report, e := a.Queue.usageSnapshot(a.Queue.clock.Now().Add(-d), r.Context())
-		respondOperation(w, report, e, "usage_unavailable")
-	})
 	mux.HandleFunc("GET /api/workers/{id}/events", a.workerEvent)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		// Every page view is the default status document, with its counts and
@@ -248,12 +239,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		respondOperation(w, nil, err, "status_unavailable")
-	})
-	// Administrative inspection must remain fresh for migration custody and
-	// measurement safety. It never consumes the observational status cache.
-	mux.HandleFunc("GET /api/inspection", func(w http.ResponseWriter, r *http.Request) {
-		s, err := a.Queue.publicSnapshot(r.Context())
-		respondOperation(w, s, err, "status_unavailable")
 	})
 	const jobDetailPattern = "GET /api/jobs/{id}"
 	mux.HandleFunc(jobDetailPattern, func(w http.ResponseWriter, r *http.Request) {
@@ -378,14 +363,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		}
 		j, err := a.Queue.ResumeJob(r.PathValue("id"), request.IfRevision, r.Context())
 		respondOperation(w, j, err, "job_resume_invalid")
-	})
-	mux.HandleFunc("POST /api/jobs/resize", func(w http.ResponseWriter, r *http.Request) {
-		var request ResizeJobsRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		receipt, err := a.Queue.ResizeJobs(r.Context(), request)
-		respondOperation(w, receipt, err, "job_resize_failed")
 	})
 	mux.HandleFunc("POST /api/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		ack, err := a.Queue.CancelJob(r.PathValue("id"), r.Context())
@@ -901,10 +878,6 @@ type Client struct {
 	launchTimingWire *atomic.Bool
 	faultWire        *atomic.Bool
 	stopTimelineWire *atomic.Bool
-	hostRAMGateWire  *atomic.Bool
-	memoryShadowWire *atomic.Bool
-	memoryStopWire   *atomic.Bool
-	measuredLinuxRAM *atomic.Bool
 	URL              string
 	Token            string
 	endpoints        *queueEndpoints
@@ -937,7 +910,6 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 		started := clock.Now()
 		prepared, stagingFields := stagingWireInput(in, c.stagingWire != nil && c.stagingWire.Load())
 		prepared, launchFields := launchTimingWireInput(prepared, c.launchTimingWire != nil && c.launchTimingWire.Load())
-		prepared, ramFields := hostRAMGateWireInput(prepared, c.hostRAMGateWire != nil && c.hostRAMGateWire.Load())
 		wireIn, faultFields := faultWireInput(prepared, c.faultWire != nil && c.faultWire.Load())
 		wireIn, stopFields := stopTimelineWireInput(wireIn, c.stopTimelineWire != nil && c.stopTimelineWire.Load())
 		err := c.callWatched(ctx, method, path, wireIn, out)
@@ -945,7 +917,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 			wireIn, _ = stopTimelineWireInput(wireIn, false)
 			err = c.callWatched(ctx, method, path, wireIn, out)
 		}
-		if (faultFields || stagingFields || launchFields || ramFields) && requestDecodeRefused(err) {
+		if (faultFields || stagingFields || launchFields) && requestDecodeRefused(err) {
 			// A staging-capable predecessor can reject launch timings alone.
 			launchDowngrade := launchFields && !c.launchTimingWire.Load()
 			keepStaging := launchDowngrade && c.stagingWire != nil && c.stagingWire.Load()
@@ -959,11 +931,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 			if c.launchTimingWire != nil {
 				c.launchTimingWire.Store(false)
 			}
-			if c.hostRAMGateWire != nil {
-				c.hostRAMGateWire.Store(false) // The newest fields go with any refusal.
-			}
-			legacy, _ := hostRAMGateWireInput(wireIn, false)
-			legacy, _ = faultWireInput(legacy, keepFaults)
+			legacy, _ := faultWireInput(wireIn, keepFaults)
 			legacy, _ = stagingWireInput(legacy, keepStaging)
 			legacy, _ = launchTimingWireInput(legacy, false)
 			err = c.callWatched(ctx, method, path, legacy, out)
@@ -1152,7 +1120,7 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		if payloadDiskUnit > 0 {
 			req.Header.Set(payloadDiskAllocationHeader, strconv.FormatUint(payloadDiskUnit, 10))
 		}
-		if checkin.Machine.MemoryShadow != nil && c.memoryStopWire != nil && c.memoryStopWire.Load() {
+		if checkin.Machine.MemoryShadow != nil {
 			req.Header.Set(memoryStopHeader, memoryStopProtocol)
 			if at := checkin.Machine.MemoryShadow.sampledAt; !at.IsZero() && c.Clock != nil {
 				req.Header.Set(memoryStopSampleAgeHeader, c.Clock.Now().Sub(at).String())
@@ -1227,18 +1195,6 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	}
 	if c.stopTimelineWire != nil && advertisesWorkerProtocol {
 		c.stopTimelineWire.Store(res.Header.Get(stopTimelineHeader) == stopTimelineProtocol)
-	}
-	if c.memoryShadowWire != nil && advertisesWorkerProtocol {
-		c.memoryShadowWire.Store(res.Header.Get(memoryShadowHeader) == memoryShadowProtocol)
-	}
-	if c.memoryStopWire != nil && advertisesWorkerProtocol {
-		c.memoryStopWire.Store(res.Header.Get(memoryStopHeader) == memoryStopProtocol)
-	}
-	if c.measuredLinuxRAM != nil && advertisesWorkerProtocol {
-		c.measuredLinuxRAM.Store(res.Header.Get(measuredLinuxRAMHeader) == measuredLinuxRAMCapability)
-	}
-	if c.hostRAMGateWire != nil && workerProtocolEndpoint(path) {
-		c.hostRAMGateWire.Store(res.Header.Get(hostRAMGateHeader) == hostRAMGateProtocol)
 	}
 	if res.StatusCode >= 300 {
 		e := &HTTPError{Status: res.StatusCode, RetryAfter: retryAfter(res.Header.Get("Retry-After"), c.clock().Now()), Message: "request failed"}
@@ -1365,11 +1321,6 @@ func copyJSONDocument(dst io.Writer, src io.Reader) (err error) {
 			err = &streamedReplyError{err}
 		}
 	}()
-	if status, ok := dst.(StatusJSONWriter); ok {
-		delivery.Writer = status.Writer
-		status.Writer = delivery
-		return status.writeJSON(src)
-	}
 	return readJSONDocument(json.NewDecoder(io.TeeReader(src, delivery)), func(json.Token) error { return nil })
 }
 

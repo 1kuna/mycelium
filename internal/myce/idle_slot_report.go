@@ -11,7 +11,7 @@ import (
 
 const idleReportWindow = 168 * time.Hour
 
-func (q *Queue) slotReport(ctx context.Context, since, through time.Time, intervals bool) (*UtilizationReport, error) {
+func (q *Queue) slotReport(ctx context.Context, since, through time.Time) (*UtilizationReport, error) {
 	r := &UtilizationReport{Since: since, Through: through, Cards: []CardUtilization{},
 		Coverage: "elapsed hours per accelerator or CPU pool; unknown spans show the reason."}
 	if !through.After(since) {
@@ -120,14 +120,14 @@ WHERE host>=x'66' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 			if !until.After(from) {
 				continue
 			}
-			if err := r.addSlot(ctx, c, cursor, from, cardUnknown, idleMissingReport, SlotRefusal{}, intervals); err != nil {
+			if err := r.addSlot(ctx, c, cursor, from, cardUnknown, idleMissingReport, SlotRefusal{}); err != nil {
 				return nil, err
 			}
 			var detail SlotRefusal
 			if err := json.Unmarshal(data, &detail); err != nil {
 				return nil, err
 			}
-			if err := r.addSlot(ctx, c, from, until, state, reason, detail, intervals); err != nil {
+			if err := r.addSlot(ctx, c, from, until, state, reason, detail); err != nil {
 				return nil, err
 			}
 			cursors[key] = until
@@ -150,12 +150,12 @@ WHERE host>=x'66' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 			case !e.inventoryUntil.IsZero() && e.inventoryUntil.Before(through):
 				cut, reason = e.inventoryUntil, idleStaleInventory
 			}
-			if err := r.addSlot(ctx, c, from, cut, cardUnknown, idleMissingReport, SlotRefusal{}, intervals); err != nil {
+			if err := r.addSlot(ctx, c, from, cut, cardUnknown, idleMissingReport, SlotRefusal{}); err != nil {
 				return nil, err
 			}
 			from = maxTime(from, cut)
 		}
-		if err := r.addSlot(ctx, c, from, through, cardUnknown, reason, SlotRefusal{}, intervals); err != nil {
+		if err := r.addSlot(ctx, c, from, through, cardUnknown, reason, SlotRefusal{}); err != nil {
 			return nil, err
 		}
 		r.IdleCardHoursWhileWait += c.Hours[cardIdleWorkWaiting]
@@ -166,16 +166,10 @@ WHERE host>=x'66' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 	slices.SortFunc(r.Cards, func(a, b CardUtilization) int {
 		return strings.Compare(a.Host+"/"+a.Machine+"/"+a.Device, b.Host+"/"+b.Machine+"/"+b.Device)
 	})
-	slices.SortFunc(r.Intervals, func(a, b SlotIdleInterval) int {
-		if order := strings.Compare(a.Host+"/"+a.Machine+"/"+a.Device, b.Host+"/"+b.Machine+"/"+b.Device); order != 0 {
-			return order
-		}
-		return a.Start.Compare(b.Start)
-	})
 	return r, nil
 }
 
-func (r *UtilizationReport) addSlot(ctx context.Context, c *CardUtilization, from, until time.Time, state, reason string, detail SlotRefusal, intervals bool) error {
+func (r *UtilizationReport) addSlot(ctx context.Context, c *CardUtilization, from, until time.Time, state, reason string, detail SlotRefusal) error {
 	if !until.After(from) {
 		return nil
 	}
@@ -198,14 +192,6 @@ func (r *UtilizationReport) addSlot(ctx context.Context, c *CardUtilization, fro
 		addSlotHours(&c.HeldByReason, reason, hours)
 	case cardUnknown:
 		addSlotHours(&c.UnknownByReason, reason, hours)
-	}
-	if intervals {
-		row := SlotIdleInterval{IdleSlotIdentity: IdleSlotIdentity{c.Host, c.Machine, c.Device, c.Platform}, Start: from, End: until,
-			State: state, Reason: reason, SlotRefusal: detail}
-		if err := chargeProjectionValue(ctx, row); err != nil {
-			return err
-		}
-		r.Intervals = append(r.Intervals, row)
 	}
 	return nil
 }

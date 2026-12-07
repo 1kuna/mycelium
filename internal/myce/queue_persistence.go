@@ -470,7 +470,7 @@ func durableMachine(m *Machine) *Machine {
 		slices.SortStableFunc(d.EnvironmentReports, func(a, b EnvironmentReport) int { return strings.Compare(a.Key, b.Key) })
 	}
 	// Recomputed for every machine by refreshHostMemory and status.
-	d.HostMemoryDerivation, d.HostMemoryPolicyMismatch, d.HostMemoryAllowanceBytes, d.HostMemoryQualification = nil, false, 0, ""
+	d.HostMemoryPolicyMismatch, d.HostMemoryAllowanceBytes, d.HostMemoryQualification = false, 0, ""
 	d.EffectiveHostMemoryBudgetGB, d.HostMemoryInUseGB, d.FreeHostMemoryGB, d.HostMemory = 0, 0, 0, nil
 	d.EffectiveCPUCores, d.CPUInUseCores, d.FreeCPUCores, d.CPUCapacityReason = 0, 0, 0, ""
 	d.ControlPlaneCPUCores = 0
