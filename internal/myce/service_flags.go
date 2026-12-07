@@ -139,9 +139,6 @@ func (c ServiceConfig) ValidateInstall() error {
 	if c.Version < 0 || c.Version > 1 {
 		return errors.New("unsupported installed config version")
 	}
-	if c.LocalDisableReceipts {
-		return ErrLegacyLocalDisableReceipts
-	}
 	if _, err := deviceAllowance(c.Device); err != nil {
 		return err
 	}

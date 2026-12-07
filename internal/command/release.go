@@ -35,9 +35,6 @@ func releaseCommand(ctx context.Context, std stdio, args []string) error {
 	if len(args) > 0 && args[0] == "approve" {
 		return releaseApprove(ctx, std, args[1:])
 	}
-	if len(args) == 1 && args[0] == "targets" {
-		return json.NewEncoder(std.Out).Encode(myce.ReleaseTargets)
-	}
 	if len(args) == 1 && args[0] == "build-targets" {
 		for _, target := range myce.ReleaseTargets {
 			cgo := 0

@@ -93,17 +93,17 @@ Install takes only what it can't measure:
 | `--file-store`, `--checkpoints` (queue) | The file store and checkpoint root a shared-queue cutover chose, which every member must use. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
 | `--environment-config` | Where you keep the environment catalog the queue and workers share. |
-| `--instance NAME`, `--device SEL` (worker) | One Linux worker per card, and which card it owns. |
+| `--device SEL` (worker) | The card this worker owns, when it shouldn't use them all. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
 | `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Install starts it once to prove it runs. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
-| `--installed-release-manifest FILE` (worker) | Signed evidence recovery asks for when Linux hides the running binary. |
 
 An existing installation keeps its saved settings; rerunning install upgrades it
-in place. Settings an older installer saved as options, such as a cache size,
-stay as saved and keep reaching the service.
+in place and restarts the service. If an install fails partway, fix the cause
+and rerun it; there is no automatic rollback. Settings an older installer saved as
+options, such as a cache size, stay as saved and keep reaching the service.
 
 ### Retire shared-wait registrations
 
@@ -192,8 +192,9 @@ without a NAS can take regular jobs and use the queue's file store. The line has
 without one it refuses with `release_unavailable` rather than hand a ticket to
 an unverified binary. It prints the queue address this machine uses. If that is
 loopback (a local shared-queue member) or the new machine can't reach it, pass
-`--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on an enrolled machine
-upgrades it in place to the approved release.
+`--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on a machine that already
+joined reinstalls it in place with its saved identity. Upgrades come from
+[approval](#rolling-fleet-upgrades), not new lines.
 
 **Option B: without a signed release.** Copy a `myce` binary for the new
 machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
@@ -419,26 +420,17 @@ role files. Follow the queue maintenance procedures before removing a queue.
 
 ## Recover a worker missing fleet runtime proof
 
-Use the verified signed candidate and the worker's exact saved config. Run
-`myce host off HOST --wait` or preserve existing maintenance.
-Confirm `myce host status HOST` shows a fresh worker and `quiescent: true`.
-Keep admission closed throughout the install and coordinate with the owner of
-any existing drain or rollout.
+A worker that sends no runtime proof can't take a live replacement. On that
+worker, run the approved release's binary with its saved config:
 
 ```sh
 NEW_MYCE install worker --config WORKER_CONFIG --dry-run
 NEW_MYCE install worker --config WORKER_CONFIG
 ```
 
-The preview checks queue custody, the enrollment session, the managed process
-and the installed executable. If Linux reports a private executable mapping,
-the installer checks the saved slot against signed release evidence. If it
-asks for a manifest, pass `--installed-release-manifest INSTALLED_RELEASE_JSON`
-to both commands, using the publisher-signed manifest for the currently
-installed release. The install takes the local update lock, repeats the checks
-and handles stopping and starting the existing service. Check the replacement's fresh
-session, service health and signed release hash before resuming only your own
-drain.
+The install takes the local update lock, replaces the binary and restarts the
+service, as the fleet updater does. Check its fresh session and release in
+`myce status`.
 
 ## Queue backup, restore and relocation
 

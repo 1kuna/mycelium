@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -76,14 +75,12 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 			f.Int64Var(&v.FileStoreBytes, "file-store-bytes", 0, "disk bytes given to job files (default 100 GiB)")
 			f.Int64Var(&v.FileStoreProductionReserve, "file-store-production-reserve", 0, "file store bytes kept for production work")
 		} else {
-			f.StringVar(&options.Instance, "instance", "", "Linux worker instance name, for one worker per card")
 			f.StringVar(&v.Device, "device", "", "card this instance owns")
 			f.Float64Var(&v.ReserveHostMemoryGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 			f.BoolVar(&v.Personal, "personal", false, "the owner's own machine: it lends only while switched on from the menu bar, and fully while on")
 			f.Float64Var(&v.Detection.MemoryGB, "memory-gb", 0, "memory of a card that can't report it")
 			f.Var((*myce.NativeRootPaths)(&v.NativeReadRoots), "native-read-root", "folder native jobs may read (repeat; empty clears)")
 			f.Var((*myce.NativeRootPaths)(&v.NativeExecuteRoots), "native-exec-root", "folder native jobs may read and execute (repeat; empty clears)")
-			f.StringVar(&options.InstalledReleaseManifest, "installed-release-manifest", "", "signed manifest of the installed release, when recovery asks for it")
 			// The pasted join line supplies these; nobody types them.
 			f.Bool("enroll", false, "")
 			f.StringVar(&enrollment.Pin, "pin", "", "")
@@ -125,11 +122,6 @@ func serviceCommand(args []string) error {
 	}
 	if *path == "" {
 		return errors.New("service requires --config")
-	}
-	for _, arg := range f.Args() {
-		if arg == "--local-disable-receipts" || strings.HasPrefix(arg, "--local-disable-receipts=") {
-			return myce.ErrLegacyLocalDisableReceipts
-		}
 	}
 	return myce.RunInstalledService(*path, *custodian, f.Args(), Run)
 }

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -247,4 +248,79 @@ func launchdProgramArguments(unit []byte) []string {
 		}
 	}
 	return argv
+}
+
+func systemdExecStartWords(start string) []string {
+	// Only ':' has the generated unit's ordinary execution semantics. Other
+	// executable prefixes change identity, argv or error handling.
+	literal := strings.HasPrefix(start, ":")
+	start = strings.TrimPrefix(start, ":")
+	words, err := installEnvironmentWords(start)
+	if err != nil || len(words) < 2 {
+		return nil
+	}
+	for i, word := range words {
+		if !literal && strings.Contains(word, "$") {
+			return nil // Environment expansion cannot prove equivalence.
+		}
+		withoutEscapes := strings.ReplaceAll(word, "%%", "")
+		if strings.Contains(withoutEscapes, "%") {
+			return nil // Unknown systemd specifier.
+		}
+		words[i] = strings.ReplaceAll(word, "%%", "%")
+	}
+	return words
+}
+
+// systemd Environment= is a whitespace-separated list with single/double quotes
+// and C escapes, not shell expansion. Never include assignment values in errors.
+func installEnvironmentWords(value string) ([]string, error) {
+	var words []string
+	for value = strings.TrimSpace(value); value != ""; value = strings.TrimSpace(value) {
+		var word strings.Builder
+		var quote byte
+		for value != "" {
+			ch := value[0]
+			if quote == 0 && (ch == ' ' || ch == '\t') {
+				break
+			}
+			if ch == '\'' || ch == '"' {
+				if quote == 0 {
+					quote = ch
+					value = value[1:]
+					continue
+				}
+				if quote == ch {
+					quote = 0
+					value = value[1:]
+					continue
+				}
+			}
+			if ch != '\\' {
+				word.WriteByte(ch)
+				value = value[1:]
+				continue
+			}
+			if strings.HasPrefix(value, `\s`) {
+				word.WriteByte(' ')
+				value = value[2:]
+				continue
+			}
+			decodeQuote := byte('"')
+			if strings.HasPrefix(value, `\'`) {
+				decodeQuote = '\''
+			}
+			r, _, rest, err := strconv.UnquoteChar(value, decodeQuote)
+			if err != nil {
+				return nil, errors.New("invalid unit environment quoting")
+			}
+			word.WriteRune(r)
+			value = rest
+		}
+		if quote != 0 {
+			return nil, errors.New("unterminated unit environment quoting")
+		}
+		words = append(words, word.String())
+	}
+	return words, nil
 }

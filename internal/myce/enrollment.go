@@ -336,7 +336,7 @@ func WaitEnrollment(ctx context.Context, c ServiceConfig, client Client, opt Enr
 		}
 	}
 }
-func (r EnrollmentResult) Summary(c ServiceConfig) string {
+func (r EnrollmentResult) Summary() string {
 	m := r.Machine
 	p := m.CapabilityProfile
 	devices := []string{}
@@ -350,11 +350,7 @@ func (r EnrollmentResult) Summary(c ServiceConfig) string {
 	if p.Availability != nil {
 		participation = p.Availability.Summary()
 	}
-	summary := fmt.Sprintf("%s · %s/%s · %s · CPU %d logical, allowance %d (0=detected minus reserve) · RAM %.1f GiB, allowance %.1f GiB (0=uncapped) · service healthy · %s · NAS · %s · %s", m.ID, p.OS, p.Arch, strings.Join(devices, ", "), p.LogicalCPUs, m.CPUBudgetCores, float64(p.SystemMemoryBytes)/(1<<30), m.HostMemoryBudgetGB, r.State, participation, m.MemoryEnforcement)
-	if r.State == "drained" {
-		summary += "\n" + enrollmentDrainUnproven(c, r.Maintenance).Error()
-	}
-	return summary
+	return fmt.Sprintf("%s · %s/%s · %s · CPU %d logical, allowance %d (0=detected minus reserve) · RAM %.1f GiB, allowance %.1f GiB (0=uncapped) · service healthy · %s · NAS · %s · %s", m.ID, p.OS, p.Arch, strings.Join(devices, ", "), p.LogicalCPUs, m.CPUBudgetCores, float64(p.SystemMemoryBytes)/(1<<30), m.HostMemoryBudgetGB, r.State, participation, m.MemoryEnforcement)
 }
 
 // Configured selectors are the independent expectation. A receipt describes

@@ -13,29 +13,25 @@ import (
 // SetupOptions is one local install or uninstall request. Values holds only
 // the facts install can't measure; Explicit names the ones supplied.
 type SetupOptions struct {
-	Action, Role, Config, Instance, InstalledReleaseManifest string
-	DryRun, UninstallNow                                     bool
-	Values                                                   ServiceConfig
-	Explicit                                                 map[string]bool
+	Action, Role, Config string
+	DryRun, UninstallNow bool
+	Values               ServiceConfig
+	Explicit             map[string]bool
 }
 
 const LegacyWorkerSettingsNotice = "Mycelium: loaded legacy worker settings; newly generated services read machine settings from saved config."
 
 // InstallConfigPath is where an installation of this role keeps its config.
-func InstallConfigPath(home, role, config, instance string) (string, error) {
+func InstallConfigPath(home, role, config string) (string, error) {
 	if config != "" {
 		return filepath.Abs(config)
 	}
-	directory := role
-	if instance != "" {
-		directory = "worker-" + instance
-	}
-	return filepath.Join(home, ".local", "share", "mycelium", directory, "config.json"), nil
+	return filepath.Join(home, ".local", "share", "mycelium", role, "config.json"), nil
 }
 
 // RunUninstall leaves the fleet and moves one installation to recoverable Trash.
 func RunUninstall(ctx context.Context, options SetupOptions, probe MachineProbe, home string, out io.Writer) error {
-	path, err := InstallConfigPath(home, "worker", options.Config, "")
+	path, err := InstallConfigPath(home, "worker", options.Config)
 	if err != nil {
 		return err
 	}
@@ -60,7 +56,7 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	ctx, cancel := setupTimeout(signals)
 	defer cancel()
 	role, values, explicit := options.Role, options.Values, options.Explicit
-	configPath, err := InstallConfigPath(home, role, options.Config, options.Instance)
+	configPath, err := InstallConfigPath(home, role, options.Config)
 	if err != nil {
 		return err
 	}
@@ -78,9 +74,6 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		return err
 	} else if options.Config != "" {
 		return errors.New("--config must select an existing installation")
-	}
-	if options.InstalledReleaseManifest != "" && installed == nil {
-		return errors.New("--installed-release-manifest requires an existing worker")
 	}
 	var c ServiceConfig
 	if installed != nil {
@@ -142,9 +135,6 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	if err := ResolveEnvironmentCacheSizing(&c, false); err != nil {
 		return err
 	}
-	if err := CheckMachineInstallGate(c); err != nil {
-		return err
-	}
 	if err := c.ValidateInstallPolicies(); err != nil {
 		return err
 	}
@@ -185,7 +175,6 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 			return err
 		}
 	}
-	c.InstalledReleaseManifest = options.InstalledReleaseManifest
 	d := c.Detection
 	display := c
 	display.Queue = queueDisplayURL(c.Queue)
@@ -269,12 +258,6 @@ func planFreshInstall(ctx context.Context, options SetupOptions, probe MachinePr
 	}
 	if hardware != nil {
 		c = ApplyHardwarePreflight(c, *hardware)
-	}
-	if options.Instance != "" {
-		c.Name += "-" + options.Instance
-		if err = c.WorkerInstance(options.Instance); err != nil {
-			return c, err
-		}
 	}
 	c.RequireMountedNAS = probe.OS == "linux"
 	// A private fleet credential file, when present, is the credential source.

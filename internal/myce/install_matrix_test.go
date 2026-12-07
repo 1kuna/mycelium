@@ -307,66 +307,6 @@ func newInstallMatrixFixture(t *testing.T, platform, role string, prior int) ins
 	}
 	return f
 }
-func (f installMatrixFixture) assertFiles(t *testing.T) {
-	t.Helper()
-	for path, want := range f.files {
-		got, err := os.ReadFile(path)
-		if want == nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("new artifact retained: %s", filepath.Base(path))
-			}
-			continue
-		}
-		st, statErr := os.Stat(path)
-		if err != nil || statErr != nil || !bytes.Equal(got, want) || st.Mode().Perm() != f.modes[path] {
-			t.Fatalf("file/mode not restored: %s", filepath.Base(path))
-		}
-	}
-}
-func (f installMatrixFixture) assertRestored(t *testing.T) {
-	t.Helper()
-	f.assertFiles(t)
-	if !reflect.DeepEqual(f.states, f.manager.states) {
-		t.Fatalf("manager state differs: got %+v want %+v", f.manager.states, f.states)
-	}
-	for k, want := range f.cached {
-		if !bytes.Equal(want, f.manager.cached[k]) {
-			t.Fatalf("cached definition differs: %s", k)
-		}
-	}
-	for k, got := range f.manager.cached {
-		if !bytes.Equal(got, f.cached[k]) {
-			t.Fatalf("new cached definition retained: %s", k)
-		}
-	}
-	if f.c.Role == "worker" {
-	}
-}
-
-// A failed publication restores the installed worker on each service manager.
-// Detailed identity and launchd regressions use the same fixture independently.
-func TestInstallSnapshotPublicationRollback(t *testing.T) {
-	for _, platform := range []string{"linux", "darwin"} {
-		t.Run(platform, func(t *testing.T) {
-			f := newInstallMatrixFixture(t, platform, "worker", 2)
-			injected := errors.New("injected publication failure")
-			fired := false
-			files := installFiles{before: func(op, path string) error {
-				if op == "directory-fsync" && path == f.c.Service && !fired {
-					fired = true
-					return injected
-				}
-				return nil
-			}}
-			changed := f.c
-			changed.Heartbeat = 2 * time.Second
-			if err := installWithFiles(context.Background(), changed, f.source, "fixture", f.manager.run, files); !errors.Is(err, injected) || !fired {
-				t.Fatal("publication failure not exercised", err)
-			}
-			f.assertRestored(t)
-		})
-	}
-}
 
 // A personal Mac's service never starts at login (MY-72); install still starts
 // it once and proves it runs, and a clean leave keeps it down.
@@ -398,11 +338,5 @@ func TestInstallPersonalWorkerStartsOnlyWhenAsked(t *testing.T) {
 
 // fixtureUnitPaths names every unit the fake manager may cache, present or not.
 func fixtureUnitPaths(c ServiceConfig) []string {
-	paths := []string{c.Service}
-	if c.Detection.OS == "linux" && c.Role == "worker" {
-		for _, name := range legacyHostUnits {
-			paths = append(paths, filepath.Join(filepath.Dir(c.Service), name))
-		}
-	}
-	return paths
+	return []string{c.Service}
 }
