@@ -34,10 +34,6 @@ Local installer and service updater failures. Updater reports expose a fixed
 | `fleet_version_refused` | Downgrade or same-version different bytes; compare running, installed and approved versions. |
 | `fleet_install_changed` | The installed bytes or settings are neither the running nor the release's. Reinstall through the installer owner. |
 | `fleet_binary_unavailable`, `fleet_existing_service_unavailable` | Restore the installed binary and verify the running service. For an enrolled worker sending no runtime proof, follow [missing runtime proof](../operations.md#recover-a-worker-missing-fleet-runtime-proof). |
-| `fleet_recovery_not_quiescent` | Keep the host drained or disabled. Wait for queue and local custody to release, and confirm fresh worker check-ins. |
-| `fleet_recovery_worker_unproven` | Verify the selected worker, its fresh enrollment session and the service-manager PID. |
-| `fleet_recovery_slot_mismatch` | Verify the installed slot matches the active service's kernel executable mapping. Inspect an interrupted publication or unusable process observation before retrying. |
-| `fleet_recovery_manifest_required` | Linux hides the executable mapping and the signed installed slot could not be verified. Supply the installed release's signed manifest with `--installed-release-manifest` and check the slot's version, hash and size. |
 | `fleet_recovery_runtime_changed` | Check the selected service, session and host drain again. The operation's original evidence changed. |
 | `fleet_config_invalid`, `fleet_service_invalid`, `fleet_install_invalid`, `fleet_state_invalid`, `fleet_local_file_invalid`, `fleet_preflight_failed` | Repair saved settings, file permissions or the private state directory through the installer. |
 | `fleet_storage_preflight_failed` | Repair the named state or NAS root or mount through the storage owner. |

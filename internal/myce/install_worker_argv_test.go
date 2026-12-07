@@ -31,7 +31,11 @@ func TestInstallMigratesLegacyWorkerArgvSettings(t *testing.T) {
 		"--laptop",
 		"--desktop=false",
 	)
-	body := "[Service]\nExecStart=\nExecStart=" + queueOverrideCommand(c, legacyArgs) + "\n"
+	quoted := []string{unitQuote(c.Binary)}
+	for _, arg := range legacyArgs {
+		quoted = append(quoted, unitQuote(arg))
+	}
+	body := "[Service]\nExecStart=\nExecStart=:" + strings.Join(quoted, " ") + "\n"
 	if err := os.WriteFile(c.Service, []byte(body), f.modes[c.Service]); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +46,7 @@ func TestInstallMigratesLegacyWorkerArgvSettings(t *testing.T) {
 	if _, err := previewInstall(context.Background(), c, f.source, "synthetic-fixture", f.manager.run); err != nil {
 		t.Fatalf("legacy worker dry run refused: %v", err)
 	}
-	if err := installWithFiles(context.Background(), c, f.source, "synthetic-fixture", f.manager.run, installFiles{}); err != nil {
+	if err := Install(context.Background(), c, f.source, "synthetic-fixture", f.manager.run); err != nil {
 		t.Fatal(err)
 	}
 

@@ -543,7 +543,7 @@ func ListenJoining(queueAddress net.Addr, explicit, configPath, identityDir stri
 		}
 	}
 	if err == nil {
-		err = writeInstallFile(path, data, 0600, installFiles{}, nil)
+		err = writeInstallFile(path, data, 0600, nil)
 	}
 	if err != nil {
 		listener.Close()

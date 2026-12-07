@@ -117,7 +117,7 @@ func StageWorkerUnitMigration(ctx context.Context, c ServiceConfig, command func
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return refuse("worker_unit_migration_write_failed")
 		}
-		if err := writeInstallFile(path, text, 0600, installFiles{}, nil); err != nil {
+		if err := writeInstallFile(path, text, 0600, nil); err != nil {
 			return refuse("worker_unit_migration_write_failed")
 		}
 	}

@@ -281,7 +281,7 @@ running work, and stop at the first failed check.
 
 | Case | Required evidence |
 | --- | --- |
-| Install/redeploy | Saved settings and secret references preserved; an injected failure rolls back through the service manager. |
+| Install/redeploy | Saved settings and secret references preserved; rerunning after an injected failure finishes the install. |
 | Queue maintenance | Drain keeps started work; disable-stop keeps exact custody until cleanup. |
 | Freshness/outage | Missing or stale workers and a queue outage never look healthy or authorize new work. |
 | Reboot | Disabled policy survives; old sessions can't authorize new work. |
