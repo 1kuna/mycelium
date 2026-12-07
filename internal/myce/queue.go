@@ -253,6 +253,7 @@ type Queue struct {
 	rankReclaimPausing string
 	lossTimeouts       [3]time.Duration
 	usageWrites        []usageSample
+	usageFlush         bool // The group includes a maintenance tick, which records usageWrites.
 	s                  state
 
 	restartControlUntil  time.Duration // Available startup service, not blocked wall time.
@@ -1485,8 +1486,12 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		if q.simulation {
 			return nil
 		}
+		// Bookkeeping belongs to the tick, not to every worker or client
+		// commit: usage samples and health diagnostics, from current state.
+		q.usageFlush = true
 		return q.withoutQueueMutex(func() error {
 			q.detectRemainingHealth()
+			q.detectHealth()
 			return nil
 		})
 
