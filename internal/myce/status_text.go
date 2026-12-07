@@ -99,13 +99,6 @@ func JobStatusLine(j *Job) string {
 	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)), conversion, verified)
 }
 
-func cleanupClause(j *Job) string {
-	if c := j.WorkerDataCleanup; c != nil {
-		return "worker data cleanup: " + c.State
-	}
-	return ""
-}
-
 func JobState(j *Job) string {
 	check := when(j.Spec.ExtensionCheck != nil, "internal extension check")
 	return clauses(" · ", check, displayState(j.State), when(j.Attempt > 0, "attempt %d", j.Attempt))

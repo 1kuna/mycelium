@@ -1,10 +1,6 @@
 package myce
 
 import (
-	"fmt"
-	"maps"
-	"slices"
-	"strings"
 	"time"
 )
 
@@ -84,38 +80,4 @@ type WouldFitRow struct {
 	Blocker  string  `json:"blocker"`
 	Episodes int     `json:"job_episodes"`
 	JobHours float64 `json:"job_hours"`
-}
-
-func (r *UtilizationReport) lines() []string {
-	if r == nil {
-		return nil
-	}
-	lines := []string{fmt.Sprintf("  utilization %s to %s: %.1f idle card-hours while compatible work waited; %.1f busy card-hours while more compatible work waited; %.1f unknown card-hours",
-		r.Since.UTC().Format(time.RFC3339), r.Through.UTC().Format(time.RFC3339), r.IdleCardHoursWhileWait, r.BusyCardHoursWhileWait, r.UnknownCardHours)}
-	for _, c := range r.Cards {
-		lines = append(lines, fmt.Sprintf("    card %s/%s (%s, now %s): busy %.1f h; idle while work waited %.1f h%s; busy while more work waited %.1f h%s; idle with no demand %.1f h; held %.1f h%s; unknown %.1f h%s",
-			c.Host, c.Device, c.Platform, c.Current, c.Hours[cardBusy], c.Hours[cardIdleWorkWaiting], reasonWords(c.IdleByReason)+reasonWords(c.IdleWouldFit), c.Hours[cardBusyWorkWaiting], reasonWords(c.BusyByReason)+reasonWords(c.BusyWouldFit), c.Hours[cardIdleNoDemand], c.Hours[cardHeld], reasonWords(c.HeldByReason), c.Hours[cardUnknown], reasonWords(c.UnknownByReason)))
-	}
-	if len(r.WouldFit) == 0 {
-		lines = append(lines, "    would have fit at measured size: none observed")
-	}
-	for _, f := range r.WouldFit {
-		lines = append(lines, fmt.Sprintf("    would have fit at measured size, blocked by %s: %d job episodes, %.1f job-hours", f.Blocker, f.Episodes, f.JobHours))
-	}
-	return lines
-}
-
-func reasonWords(byReason map[string]float64) string {
-	if len(byReason) == 0 {
-		return ""
-	}
-	parts := []string{}
-	for _, reason := range slices.Sorted(maps.Keys(byReason)) {
-		name := reason
-		if name == "" {
-			name = "unknown"
-		}
-		parts = append(parts, fmt.Sprintf("%s %.1f", name, byReason[reason]))
-	}
-	return " (" + strings.Join(parts, ", ") + ")"
 }
