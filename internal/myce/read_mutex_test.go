@@ -63,11 +63,7 @@ func TestReadHandlersQueueMutexBound(t *testing.T) {
 				t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
 			}
 			// A settled job is read from its committed row without q.mu.
-			budget := 1
-			if strings.HasPrefix(path, "/api/jobs/retained-") {
-				budget = 0
-			}
-			if holds > budget {
+			if budget := 1 - strings.Count(path, "/retained-"); holds > budget {
 				t.Errorf("read acquired queue mutex %d times; budget %d", holds, budget)
 			}
 		})

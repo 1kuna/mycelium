@@ -2225,32 +2225,24 @@ type Log struct {
 
 func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context) ([]Log, error) {
 	requestCtx := requestContext(requestContexts)
-	// A settled job's log settings come from its committed row, without q.mu.
-	job, err := q.settledJob(requestCtx, id)
+	// Log settings come from the job's committed row, never under q.mu.
+	full, data, err := q.committedJob(requestCtx, id)
 	if err != nil {
 		return nil, err
 	}
-	var logs, text string
-	if job != nil {
-		id, logs, text = job.ID, job.Spec.Logs, job.EnvironmentFailureLog
-	} else {
-		unlock := requestReadLock(requestCtx, &q.mu)
-		if job = q.s.Jobs[id]; job == nil {
-			jobs := []*Job{}
-			for _, j := range q.s.Jobs {
-				jobs = append(jobs, j)
-			}
-			if job, err = FindJob(jobs, id); err != nil {
-				unlock()
-				return nil, err
-			}
-		}
-		id, logs, text = job.ID, job.Spec.Logs, job.EnvironmentFailureLog
-		unlock()
+	if data == nil {
+		_, err = FindJob(nil, id)
+		return nil, err
 	}
-	if logs == "none" {
+	id = full
+	job, err := decodeReadJob(data)
+	if err != nil {
+		return nil, err
+	}
+	if job.Spec.Logs == "none" {
 		return []Log{}, nil
 	}
+	text := job.EnvironmentFailureLog
 
 	// The existing read-only WAL connection leaves the writer available
 	// while reading log payloads. Keep the page and any synthetic sequence

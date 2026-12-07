@@ -566,7 +566,7 @@ func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), testWaitTimeout)
 	defer cancel()
 	readDone := make(chan error, 1)
-	go func() { _, _, err := q.statusSource(ctx, "retained-000", false, false); readDone <- err }()
+	go func() { _, _, err := q.statusSource(ctx, "retained-000", nil, false, false); readDone <- err }()
 	<-captured
 	writeDone := make(chan error, 1)
 	go func() {

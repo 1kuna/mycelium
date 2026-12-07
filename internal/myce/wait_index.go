@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -84,7 +83,7 @@ func (i observationIntent) spec() Spec {
 type waitStateIndex struct {
 	mu        sync.Mutex
 	jobs      map[string]WaitState // live jobs
-	committed func(context.Context, string) (*Job, error)
+	committed func(context.Context, string) (string, []byte, error)
 	// Only scalar intent and immutable policy tiers, never Job payloads. This
 	// lets observation protect production without waiting for the control lock.
 	intents    map[string]observationIntent
@@ -116,9 +115,7 @@ func (q *Queue) waitIndex() *waitStateIndex {
 // set keeps live jobs only; a settled job's wait state is read from its
 // committed row (readContext).
 func (s *waitStateIndex) set(id string, j *Job) {
-	if j != nil {
-		s.setIntent(id, j)
-	}
+	s.setIntent(id, j)
 	old, exists := s.jobs[id]
 	if j == nil || terminal(j.State) {
 		if !exists {
@@ -235,53 +232,34 @@ func (s *waitStateIndex) readContext(ctx context.Context, request WaitRequest) (
 		}
 	}
 	jobs := make([]WaitState, len(request.IDs))
-	var missing []int
+	live := make([]bool, len(request.IDs))
 	s.mu.Lock()
 	wake, index := s.changed, s.index
 	for i, id := range request.IDs {
-		if j, ok := s.jobs[id]; ok {
-			jobs[i] = j
-		} else {
-			missing = append(missing, i)
-		}
+		jobs[i], live[i] = s.jobs[id]
 	}
 	s.mu.Unlock()
-	// Settled jobs and prefixes are answered from committed rows, outside mu.
-	// A prefix of live work then takes the live row.
-	var live []int
-	for _, i := range missing {
-		j, err := s.committed(ctx, request.IDs[i])
-		var refusal *HTTPError
-		if errors.As(err, &refusal) && refusal.Code == "job_id_ambiguous" {
-			return nil, nil, false, nil, &HTTPError{Status: 409, Code: "job_ambiguous", Message: "job prefix is ambiguous"}
-		}
-		if err != nil {
-			return nil, nil, false, nil, err
-		}
-		if j == nil {
-			return nil, nil, false, nil, &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
-		}
-		// The wait contract needs a positive revision; a settled job always
-		// answers as changed, whatever revision the caller holds.
-		jobs[i] = waitState(j.ID, j)
-		jobs[i].Revision = 1
-		if !terminal(j.State) {
-			live = append(live, i)
-		}
-	}
-	if len(live) > 0 {
-		s.mu.Lock()
-		for _, i := range live {
-			if j, ok := s.jobs[jobs[i].ID]; ok {
-				jobs[i] = j
-			}
-		}
-		s.mu.Unlock()
-	}
 	changed := false
-	for _, j := range jobs {
-		changed = changed || request.After[j.ID] != j.Revision || terminal(j.State)
-		if err := chargeProjectionValue(ctx, j); err != nil {
+	for i, id := range request.IDs {
+		if !live[i] {
+			// Settled jobs and prefixes are read from committed rows, outside mu.
+			// The wait contract needs a positive revision; a settled job always
+			// answers as changed, whatever revision the caller holds.
+			_, data, err := s.committed(ctx, id)
+			var j *Job
+			if err == nil && data == nil {
+				err = &HTTPError{Status: 404, Code: "job_unknown", Message: "unknown job"}
+			} else if err == nil {
+				j, err = decodeCommittedJob(ctx, data)
+			}
+			if err != nil {
+				return nil, nil, false, nil, err
+			}
+			jobs[i] = waitState(j.ID, j)
+			jobs[i].Revision = 1
+		}
+		changed = changed || request.After[jobs[i].ID] != jobs[i].Revision || terminal(jobs[i].State)
+		if err := chargeProjectionValue(ctx, jobs[i]); err != nil {
 			return nil, nil, false, nil, err
 		}
 	}

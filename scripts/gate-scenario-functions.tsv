@@ -1299,13 +1299,9 @@ schedule.go	memorySizingTargetFits
 schedule.go	memorySizingTargetShapeFits
 scratch_retention.go	registerAttemptFiles
 settled_read.go	committedJob
-settled_read.go	committedRow
 settled_read.go	decodeCommittedJob
 settled_read.go	liveRecord
-settled_read.go	settledFanOut
 settled_read.go	settledJob
-settled_read.go	settledRow
-settled_read.go	settledSource
 shared_host.go	cloneSharedHost
 shared_host.go	sharedHostAdmissionHold
 shared_host.go	sharedHostAdmissionRefusal

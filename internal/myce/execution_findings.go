@@ -82,7 +82,7 @@ func jobFinding(j *Job) *JobFinding {
 
 // terminalJobFinding serves the wait index, which publishes scalar states under
 // q.mu without the full status projection. Only the two runtime causes need
-// sanitizing; the result is computed once when a job first becomes failed.
+// sanitizing; the result is computed from the failed job's committed row.
 func terminalJobFinding(stored *Job) *JobFinding {
 	j := *stored
 	j.ExecutionCause, j.CleanupCause = safeRuntimeCause(j.ExecutionCause), safeRuntimeCause(j.CleanupCause)

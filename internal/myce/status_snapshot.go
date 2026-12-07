@@ -259,10 +259,11 @@ type statusSummaryInputs struct {
 
 // statusSource is one read's private committed source: the pinned
 // publication, or a copy of the live queue before the first publication and
-// in simulation. id selects a receipt; summary loads current work only.
-func (q *Queue) statusSource(ctx context.Context, id string, summary, machines bool) (*Queue, statusSummaryInputs, error) {
+// in simulation. id selects a receipt, read from its committed row when
+// settled; summary loads current work only.
+func (q *Queue) statusSource(ctx context.Context, id string, settled *Job, summary, machines bool) (*Queue, statusSummaryInputs, error) {
 	index := q.readIndex(ctx)
-	if q.simulation || index == nil || index.capture == nil || index.capture.generation == nil || q.unpublishedRecords() {
+	if settled == nil && (q.simulation || index == nil || index.capture == nil || index.capture.generation == nil || q.unpublishedRecords()) {
 		return q.liveSource(ctx, id, liveCopy{history: !summary, collections: !summary || machines})
 	}
 	readAt := q.clock.Now()
@@ -273,7 +274,7 @@ func (q *Queue) statusSource(ctx context.Context, id string, summary, machines b
 	if summary {
 		v, err = index.capture.statusQueue(ctx, readAt, machines)
 	} else {
-		v, err = index.capture.readQueue(ctx, id, readAt)
+		v, err = index.capture.readQueue(ctx, id, settled, readAt)
 	}
 	if err != nil {
 		return nil, inputs, err
@@ -421,7 +422,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 		o = &owned
 	}
 	ctx = q.pinStatusContact(ctx)
-	v, inputs, err := q.statusSource(ctx, "", summary, shape == shapeMachines)
+	v, inputs, err := q.statusSource(ctx, "", nil, summary, shape == shapeMachines)
 	if err != nil {
 		return Snapshot{}, planRead{}, err
 	}
@@ -992,27 +993,17 @@ func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *
 		return nil, nil, err
 	}
 	defer finish()
-	stored, err := q.settledJob(ctx, id)
+	id, stored, err := q.settledJob(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	var v *Queue
-	if stored != nil {
-		ctx = q.pinStatusContact(ctx)
-		if v, err = q.settledSource(ctx, stored); err != nil {
-			return nil, nil, err
-		}
-	} else {
-		if id, err = q.resolveReadJobID(ctx, id); err != nil {
-			return nil, nil, err
-		}
-		ctx = q.pinStatusContact(ctx)
-		if v, _, err = q.statusSource(ctx, id, false, false); err != nil {
-			return nil, nil, err
-		}
-		if stored, err = v.findObservationJob(id); err != nil {
-			return nil, nil, err
-		}
+	ctx = q.pinStatusContact(ctx)
+	v, _, err := q.statusSource(ctx, id, stored, false, false)
+	if err == nil && stored == nil {
+		stored, err = v.findObservationJob(id)
+	}
+	if err != nil {
+		return nil, nil, err
 	}
 	var read planRead
 	if stored.State == "queued" {
@@ -1045,7 +1036,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, o sta
 	}
 	defer finish()
 	ctx = q.pinStatusContact(ctx)
-	v, _, err := q.statusSource(ctx, "", false, false)
+	v, _, err := q.statusSource(ctx, "", nil, false, false)
 	if err == nil {
 		var sel statusSelection
 		if sel, err = o.selectJobs(v.s.Jobs); err == nil {

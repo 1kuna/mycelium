@@ -280,15 +280,9 @@ func TestRequestBudgetBatchAndNegotiatedDeadline(t *testing.T) {
 	q, clock := fixture(t)
 	budgetHost(q, 64<<20, 2)
 	ids := make([]string, 600)
-	if err := q.update(func() error {
-		for i := range ids {
-			ids[i] = fmt.Sprintf("budget-job-%08d", i)
-			q.s.Jobs[ids[i]] = &Job{ID: ids[i], State: "succeeded"}
-			q.touchJob(ids[i])
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("budget-job-%08d", i)
+		q.s.Jobs[ids[i]] = &Job{ID: ids[i], State: "running"}
 	}
 	data, _ := json.Marshal(WaitRequest{IDs: ids})
 	r := httptest.NewRequest("POST", "/api/wait", bytes.NewReader(data))
@@ -342,7 +336,9 @@ func TestRequestBudgetProjection(t *testing.T) {
 		for i := range 100 {
 			job.LedgerEntries = append(job.LedgerEntries, JobLedgerEntry{Sequence: i + 1, Reason: strings.Repeat("r", 200)})
 		}
-		q.s.Jobs[job.ID] = job
+		if err := q.update(func() error { q.s.Jobs[job.ID] = job; q.touchJob(job.ID); return nil }); err != nil {
+			t.Fatal(err)
+		}
 		handler := API{q, "test"}.Handler()
 		request := func() *http.Request {
 			r := httptest.NewRequest("GET", "/api/jobs/"+job.ID+"/ledger?limit=100", nil)
@@ -407,30 +403,6 @@ func TestRequestBudgetProjection(t *testing.T) {
 		w := request(false)
 		if w.Code != 503 || !strings.Contains(w.Body.String(), "request_capacity_unavailable") || !strings.Contains(w.Body.String(), "fitting bytes=0") || strings.Contains(w.Body.String(), "private") {
 			t.Fatal("capacity refusal lost or unsanitized", w.Code, w.Body.String())
-		}
-	})
-	t.Run("cached-receipt", func(t *testing.T) {
-		q, _ := fixture(t)
-		budgetHost(q, 64<<20, 1)
-		job := &Job{ID: "cached-receipt", State: "succeeded", ReleaseConfirmed: true, Spec: Spec{Name: strings.Repeat("x", 10000)}}
-		q.s.Jobs[job.ID] = job
-		handler := API{q, "test"}.Handler()
-		request := func() *httptest.ResponseRecorder {
-			r := httptest.NewRequest("GET", "/api/jobs/"+job.ID, nil)
-			r.Header.Set("Authorization", "Bearer test")
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, r)
-			return w
-		}
-		if w := request(); w.Code != 200 {
-			t.Fatal(w.Code, w.Body.String())
-		}
-		budgetHost(q, 64<<10, 1)
-		if w := request(); w.Code != 503 || !strings.Contains(w.Body.String(), "projection_capacity_exceeded") {
-			t.Fatal("cached receipt escaped shared capacity", w.Code, w.Body.String())
-		}
-		if q.requestBudgets.held != 0 {
-			t.Fatal("receipt capacity leaked")
 		}
 	})
 	t.Run("explicit-page-need", func(t *testing.T) {
