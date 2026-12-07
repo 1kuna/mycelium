@@ -222,12 +222,11 @@ func waitJobs(ctx context.Context, c myce.Client, ids []string, observe func(myc
 				after[id] = pending[id]
 			}
 		}
-		reply, err := c.WaitBatch(ctx, ids, after, myce.WaitBatchMaxSeconds)
+		reply, err := c.WithoutRetries().WaitBatch(ctx, ids, after, myce.WaitBatchMaxSeconds)
 		if err != nil {
-			// A queue restart outlasts one request's retries. Keep waiting
-			// until the caller's own deadline; a refusal still ends the wait.
-			var api *myce.HTTPError
-			if ctx.Err() != nil || errors.As(err, &api) && api.Status < 500 && api.Status != 429 {
+			// A queue restart outlasts one request's retries, so this loop
+			// owns them until the caller's deadline; anything else ends the wait.
+			if ctx.Err() != nil || !myce.RetryStatusRead(err) {
 				return failed, err
 			}
 			select {
