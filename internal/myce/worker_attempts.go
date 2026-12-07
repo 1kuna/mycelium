@@ -1551,7 +1551,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 						return fmt.Errorf("%w: joint host ceiling: %v", ErrMemoryCeilingsRequired, err)
 					}
 					w.Machine.HostMemoryBudgetGB = reply.HostMemoryBudget.GiB
-					w.Machine.HostMemoryBudgetMeasured = reply.HostMemoryBudget.Measured
 				}
 				fresh = false
 				qualificationWorker := w

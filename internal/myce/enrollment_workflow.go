@@ -2,12 +2,10 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -20,8 +18,10 @@ type EnrollmentOptions struct {
 	TicketStdin       bool
 }
 
-// RunEnrollment enrolls or upgrades a local installation with pinned authority.
-func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions, probe MachineProbe, home string, lookup func(string) (WorkerAccount, error), input io.Reader, out, notice io.Writer) (resultErr error) {
+// RunEnrollment installs this machine as a worker with the pasted line's
+// pinned authority, then waits until the queue sees it ready. On a machine that
+// already joined, the line reinstalls it in place with its saved identity.
+func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions, probe MachineProbe, home string, lookup func(string) (WorkerAccount, error), input io.Reader, out, notice io.Writer) error {
 	explicit := setup.Explicit
 	if setup.DryRun {
 		return errors.New("enrollment owns joining authority; preview with myce install worker --dry-run")
@@ -60,7 +60,7 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 	if explicit["queue"] {
 		address = setup.Values.Queue
 	}
-	config, err := InstallConfigPath(home, "worker", setup.Config, "")
+	config, err := InstallConfigPath(home, "worker", setup.Config)
 	if err != nil {
 		return err
 	}
@@ -78,157 +78,26 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 		return errors.New("another enrollment is active; wait for it to finish")
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	// Each phase owns its budget. Time spent draining never consumes the
-	// install/readiness budget; the existing installer has its own setup timeout.
-	clock := RealClock{}
-	waitReady := func(c ServiceConfig, client Client) (EnrollmentResult, error) {
-		phase, cancel := context.WithTimeout(ctx, o.Timeout)
-		defer cancel()
-		return WaitEnrollment(phase, c, client, EnrollmentWait{Clock: clock, Timeout: o.Timeout, Command: probe.Command})
-	}
-	var old *ServiceConfig
-	if saved, e := ReadServiceConfig(config); e == nil {
-		old = &saved
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return e
-	}
-	var client Client
-	var drain *HostMaintenanceStatus
-	var previousHash, previousVersion string
-	var rollback func(context.Context) error
-	var resumed bool
-	defer func() {
-		if resultErr == nil || old == nil || drain == nil || drain.Policy.Mode != "drained" || drain.Policy.UpdatedAt.IsZero() {
-			return
+	var authority Invitation
+	if old, e := ReadServiceConfig(config); e == nil {
+		if old.Role != "worker" || old.Config != config || old.Detection.OS != probe.OS || old.Detection.Arch != probe.Arch || old.JoiningFile == "" {
+			return errors.New("existing installation is not a joined worker for this platform; use myce install worker --config with its saved config")
 		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
-		if len(drain.Workers) == 0 {
-			// There was no accepted prior session to restore. Retire only our
-			// admission fence; leave an installed consent-waiting agent alive.
-			resultErr = errors.Join(resultErr, FinishEnrollmentUpgrade(cleanup, *old, client, *drain))
-			return
-		}
-		recoveryFailed := func(reason error) {
-			resultErr = fmt.Errorf("upgrade failed; host could not be resumed: %v; rerun to recover: %w", reason, resultErr)
-		}
-		// If final verification fails after resume, regain quiescence before rollback.
-		if resumed {
-			status, e := PrepareEnrollmentUpgrade(cleanup, *old, client, clock, o.Timeout, nil)
-			if e != nil {
-				recoveryFailed(e)
-				return
-			}
-			drain = &status
-		}
-		if rollback != nil {
-			if e := rollback(cleanup); e != nil {
-				recoveryFailed(e)
-				return
-			}
-		}
-		hash, e := FileSHA256(old.Binary)
-		if e != nil || hash != previousHash || strings.Contains(resultErr.Error(), "rollback incomplete") {
-			recoveryFailed(errors.New("previous installation could not be restored; preserve the drain and repair the install"))
-			return
-		}
-		if old.Enrollment {
-			_, e = WaitEnrollment(cleanup, *old, client, EnrollmentWait{Clock: clock, Timeout: 2 * time.Minute, Command: probe.Command, Version: previousVersion})
-			if e != nil {
-				recoveryFailed(fmt.Errorf("previous release did not become ready: %w", e))
-				return
-			}
-		}
-		if e = FinishEnrollmentUpgrade(cleanup, *old, client, *drain); e != nil {
-			recoveryFailed(e)
-			return
-		}
-		resultErr = fmt.Errorf("upgrade failed; host resumed on previous release: %w", resultErr)
-	}()
-	if old != nil {
-		if old.Role != "worker" || old.Config != config {
-			return errors.New("existing installation is not the selected worker config; select its exact saved worker config")
-		}
-		if old.Detection.OS != probe.OS || old.Detection.Arch != probe.Arch {
-			return errors.New("existing worker platform does not match this release binary; use a release for its saved OS and architecture")
-		}
-		if old.JoiningFile == "" && old.EnvironmentFile != "" {
-			return fmt.Errorf("existing worker uses legacy EnvironmentFile authority; preserve it with the supported in-place installer: drain the host and wait, preview with %s install worker --config %s --dry-run, then repeat without --dry-run; verify health before resuming only your own drain (see docs/operations.md, Legacy EnvironmentFile workers)", ShellQuote(executable), ShellQuote(config))
-		}
-		if old.JoiningFile == "" || old.EnvironmentFile != "" {
-			return errors.New("existing worker requires one saved joining authority; use myce install worker --config with its exact saved config to inspect and repair authority")
-		}
-		authority, e := ReadInvitation(old.JoiningFile)
-		if e != nil {
+		if authority, e = ReadInvitation(old.JoiningFile); e != nil {
 			return e
 		}
 		if o.Pin != "" && o.Pin != authority.Fingerprint || address != "" && address != authority.Address {
 			return errors.New("enrollment cannot change the saved mycelium identity")
 		}
-		client, e = authority.Client(authority.Address)
-		if e != nil {
-			return e
-		}
-		defer client.HTTP.CloseIdleConnections()
-		installedHash, e := FileSHA256(old.Binary)
-		if e != nil {
-			return e
-		}
-		versionCtx, cancelVersion := context.WithTimeout(ctx, 10*time.Second)
-		installedVersion, e := installedEnrollmentVersion(versionCtx, old.Binary)
-		cancelVersion()
-		if e != nil {
-			return e
-		}
-		previousHash, previousVersion = installedHash, installedVersion
-		if e = CheckReleaseUpgrade(o.Version, installedVersion, installedHash == actualHash); e != nil {
-			return e
-		}
-		if old.State == "" {
-			return errors.New("upgrade state directory required")
-		}
-		pendingDrain, e := ResolveEnrollmentUpgrade(ctx, *old, client)
-		if e != nil {
-			return e
-		}
-		if installedHash == actualHash && old.Enrollment {
-			// An earlier process may have installed new bytes without leaving a durable
-			// installer snapshot. Never claim that this invocation can roll those back.
-			if pendingDrain.Policy.Mode == "drained" {
-				drain = &pendingDrain
-			}
-			result, e := waitReady(*old, client)
-			if e != nil {
-				if drain != nil {
-					drain = nil
-					return fmt.Errorf("upgrade failed; rollback unavailable for the already-installed binary; host could not be resumed; rerun to recover: %w", e)
-				}
-				return e
-			}
-			if pendingDrain.Policy.Mode == "drained" {
-				if e = FinishEnrollmentUpgrade(ctx, *old, client, pendingDrain); e != nil {
-					return e
-				}
-				resumed = true
-				result, e = waitReady(*old, client)
-				if e != nil {
-					return e
-				}
-			}
-			if e = cleanupPendingEnrollment(lockDir, *old); e != nil {
-				return e
-			}
-			fmt.Fprintln(out, "Same release: nothing to install.")
-			fmt.Fprintln(out, result.Summary(*old))
-			return nil
-		}
 		setup.Config = config
 		delete(explicit, "queue")
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return e
 	} else {
 		// Keep redeemed authority private and durable if setup is interrupted.
 		// It is outside the worker state roots and never printed.
 		pending := filepath.Join(lockDir, "invitation.json")
-		authority, e := ReadInvitation(pending)
+		authority, e = ReadInvitation(pending)
 		if e == nil {
 			if authority.Address != address || authority.Fingerprint != o.Pin {
 				return errors.New("pending enrollment belongs to another mycelium; preserve its private authority and resolve explicitly")
@@ -247,11 +116,6 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 				return e
 			}
 		}
-		client, e = authority.Client(authority.Address)
-		if e != nil {
-			return e
-		}
-		defer client.HTTP.CloseIdleConnections()
 		setup.Values.JoiningFile, explicit["joining-file"] = pending, true
 		identityPath := filepath.Join(lockDir, "hypha-id")
 		id, e := os.ReadFile(identityPath)
@@ -269,32 +133,13 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 		setup.Values.Name, setup.Values.HostID = string(id), string(id)
 		explicit["name"], explicit["host-id"] = true, true
 	}
-	setup.Values.Enrollment, explicit["enrollment"] = true, true
-	install := func(setupCtx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
-		if err := ProbeEnrollmentCandidate(setupCtx, c, old, executable, command); err != nil {
-			return err
-		}
-		if old != nil {
-			drainCtx, cancelDrain := context.WithTimeout(ctx, o.Timeout)
-			status, e := PrepareEnrollmentUpgrade(drainCtx, *old, client, clock, o.Timeout, nil)
-			cancelDrain()
-			if e != nil {
-				return e
-			}
-			drain = &status
-		}
-		// Preflight's setup budget has continued ticking during drain. Installation
-		// starts a new budget under the same signal cancellation, never that context.
-		installCtx, cancelInstall := context.WithCancel(ctx)
-		defer cancelInstall()
-		if e := EnsureSetupServiceSession(installCtx, c, command); e != nil {
-			return e
-		}
-		var e error
-		rollback, e = InstallWithRollback(installCtx, c, executable, token, command)
-		return e
+	client, err := authority.Client(authority.Address)
+	if err != nil {
+		return err
 	}
-	if err = RunSetup(ctx, setup, probe, home, lookup, install, context.WithCancel, out, notice); err != nil {
+	defer client.HTTP.CloseIdleConnections()
+	setup.Values.Enrollment, explicit["enrollment"] = true, true
+	if err = RunSetup(ctx, setup, probe, home, lookup, SetupWithServiceSession(Install), context.WithCancel, out, notice); err != nil {
 		return err
 	}
 	c, err := ReadServiceConfig(config)
@@ -302,53 +147,18 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 		return err
 	}
 	// The installed joining file is durable now. Drop the bootstrap copy even
-	// if later readiness fails, and also on a resumed same-version invocation.
+	// if later readiness fails.
 	if err = cleanupPendingEnrollment(lockDir, c); err != nil {
 		return err
 	}
-	if drain != nil && len(drain.Workers) == 0 {
-		// First enrollment resumes admission after installation, like a fresh
-		// install. Consent may arrive after the foreground readiness deadline.
-		if err = FinishEnrollmentUpgrade(ctx, c, client, *drain); err != nil {
-			return err
-		}
-		drain = nil
-	}
-	result, err := waitReady(c, client)
+	phase, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	result, err := WaitEnrollment(phase, c, client, EnrollmentWait{Clock: RealClock{}, Timeout: o.Timeout, Command: probe.Command})
 	if err != nil {
 		return err
 	}
-	if drain != nil && drain.Policy.Mode == "drained" {
-		if err = FinishEnrollmentUpgrade(ctx, c, client, *drain); err != nil {
-			return err
-		}
-		resumed = true
-		result, err = waitReady(c, client)
-		if err != nil {
-			return err
-		}
-	}
-	fmt.Fprintln(out, result.Summary(c))
+	fmt.Fprintln(out, result.Summary())
 	return nil
-}
-
-func installedEnrollmentVersion(ctx context.Context, binary string) (string, error) {
-	cmd := exec.CommandContext(ctx, binary, "version", "--json")
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if key != "MYCE_TOKEN" {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
-	data, err := cmd.Output()
-	if err != nil {
-		return "", errors.New("cannot inspect installed release version")
-	}
-	var info VersionInfo
-	if json.Unmarshal(data, &info) != nil || info.Version == "" {
-		return "", errors.New("installed release version unavailable")
-	}
-	return info.Version, nil
 }
 
 func cleanupPendingEnrollment(lockDir string, c ServiceConfig) error {
@@ -376,9 +186,4 @@ func HasSetupFlag(args []string, key string) bool {
 		}
 	}
 	return false
-}
-
-// ShellQuote escapes a single operand for the POSIX installer command.
-func ShellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }

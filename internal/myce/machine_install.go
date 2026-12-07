@@ -2,9 +2,7 @@ package myce
 
 import (
 	"errors"
-	"path/filepath"
 	"slices"
-	"strings"
 )
 
 var ErrUnifiedMemoryReserve = errors.New("unified memory has one reserve; use myce install worker --reserve-host-memory-gb")
@@ -56,31 +54,6 @@ func ValidateDeviceSettings(settings []DeviceInstall) error {
 			return migrationError("machine_migration_conflict", "invalid device memory mode")
 		}
 		seen[s.Selector] = true
-	}
-	return nil
-}
-
-// CheckMachineInstallGate refuses retired per-device service installations.
-// Converters for releases below the supported floor live only in source history.
-func CheckMachineInstallGate(c ServiceConfig) error {
-	if c.Role != "worker" || c.Detection.OS != "linux" {
-		return nil
-	}
-	if strings.Contains(filepath.Base(c.Service), "@") {
-		return &HTTPError{Status: 409, Code: "machine_worker_conflict", Message: "split worker installations are below the supported release floor; archive and install a machine worker"}
-	}
-	paths, err := filepath.Glob(filepath.Join(filepath.Dir(c.Service), "myce-worker@*.service"))
-	if err != nil {
-		return err
-	}
-	links, err := filepath.Glob(filepath.Join(filepath.Dir(c.Service), "*.target.wants", "myce-worker@*.service"))
-	if err != nil {
-		return err
-	}
-	for _, p := range append(paths, links...) {
-		if filepath.Base(p) != "myce-worker@.service" {
-			return &HTTPError{Status: 409, Code: "machine_worker_conflict", Message: "retired split worker service present; archive before a fresh machine installation"}
-		}
 	}
 	return nil
 }

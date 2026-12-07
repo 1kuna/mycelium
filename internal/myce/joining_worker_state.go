@@ -38,7 +38,7 @@ func (c Client) saveJoiningAddress() {
 	route := joiningRoute{Fingerprint: e.invitation.Fingerprint, Anchor: e.invitation.Address, Address: address}
 	data, err := json.Marshal(route)
 	if err == nil {
-		err = writeInstallFile(e.path+".route", data, 0600, installFiles{}, nil)
+		err = writeInstallFile(e.path+".route", data, 0600, nil)
 	}
 	if err != nil {
 		if !e.saveFailed {

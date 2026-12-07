@@ -21,9 +21,6 @@ func RunInstalledService(path, custodian string, override []string, start func([
 			_ = RecordCustodianStartupFailure(c.State, custodian)
 		}
 	}()
-	if c.LocalDisableReceipts {
-		return ErrLegacyLocalDisableReceipts
-	}
 	if e = EnsureXPUHealthAccess(context.Background(), c, LocalMachineProbe().Command); e != nil {
 		return e
 	}

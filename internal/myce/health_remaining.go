@@ -96,13 +96,12 @@ func (q *Queue) detectRemainingHealth() {
 // classifier has overwritten any provisional requeue record. Two is a protocol
 // definition of repeated loss, not a timed fleet threshold.
 type healthEnding struct {
-	Memory  *AdmissionDetail `json:"memory,omitempty"`
-	JobID   string           `json:"job_id"`
-	Attempt int              `json:"attempt"`
-	Session string           `json:"session"`
-	Infra   bool             `json:"infra,omitempty"`
-	Staged  bool             `json:"staged,omitempty"`
-	Refused bool             `json:"refused,omitempty"`
+	JobID   string `json:"job_id"`
+	Attempt int    `json:"attempt"`
+	Session string `json:"session"`
+	Infra   bool   `json:"infra,omitempty"`
+	Staged  bool   `json:"staged,omitempty"`
+	Refused bool   `json:"refused,omitempty"`
 }
 
 func sameHealthEnding(a healthEnding, j *Job, o AttemptOutcome) bool {
@@ -127,7 +126,6 @@ func (q *Queue) recordRemainingAttemptHealth(j *Job, o AttemptOutcome) {
 	}
 	cause := o.ExecutionCause
 	e := healthEnding{JobID: j.ID, Attempt: o.Attempt, Session: o.Session, Infra: o.Interrupted && !o.OutOfMemory && !launchRefusalOutcome(o), Staged: o.inputsStaged, Refused: cause != nil && cause.Operation == "input_staging" && cause.Class != "cancelled"}
-	e.Memory = memoryRefusalEvidence(j, o)
 	if i >= 0 {
 		c.Endings[i] = e
 	} else {
@@ -168,15 +166,4 @@ func (q *Queue) detectAttemptEndingHealth() {
 			}
 		}
 	}
-}
-
-func toolInventoryUnknown(j *Job, m *Machine) bool {
-	if len(j.Spec.Needs.Tools) == 0 {
-		return false
-	}
-	inventory := m.ToolInventory
-	if m.toolInventory != nil {
-		inventory = m.toolInventory.tools
-	}
-	return inventory == nil
 }

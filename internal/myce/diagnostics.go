@@ -83,8 +83,6 @@ var rejectionMessages = map[string]string{
 	"job_id_ambiguous":                      "job ID prefix is ambiguous; use a longer ID",
 	"policy_revision_conflict":              "policy revision changed",
 	"policy_invalid":                        "policy or expected_revision is invalid; export the current policy before editing",
-	"usage_invalid":                         "since must be a positive duration up to 2160h",
-	"usage_unavailable":                     "usage could not be read",
 	"status_unavailable":                    "queue status could not be read",
 	"model_sync_invalid":                    "model sync request is invalid or unavailable",
 	"model_pin_invalid":                     "model pin request is invalid",

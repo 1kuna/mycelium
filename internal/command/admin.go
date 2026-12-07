@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const hostUsage = "usage: myce host off|on|status|rebase-memory|placement|profile|role|clear-isolation HOST [flags]"
+const hostUsage = "usage: myce host off|on|status|placement|profile|role|clear-isolation HOST [flags]"
 
 // host sends one maintenance request for a machine or one of its devices.
 // --wait then reads the host's report until its work and cleanup are done.
@@ -51,7 +51,7 @@ func host(ctx context.Context, std stdio, args []string) error {
 		f.Float64Var(&reserve, "interactive-reserve-gb", 0, "interactive RAM reserve; required with --shared=true")
 	case "role":
 		f.StringVar(&role, "role", "", "host role: node, services or interactive")
-	case "on", "rebase-memory", "clear-isolation":
+	case "on", "clear-isolation":
 	default:
 		return unknownCommand("host " + action)
 	}

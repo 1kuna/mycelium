@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestEnrollmentStoragePreflightReusesProbeFiles(t *testing.T) {
+func TestInstallStoragePreflightReusesProbeFiles(t *testing.T) {
 	for _, fixture := range []struct {
 		name    string
 		mounted bool
@@ -27,7 +27,7 @@ func TestEnrollmentStoragePreflightReusesProbeFiles(t *testing.T) {
 			}
 			preflight := func() {
 				t.Helper()
-				if err := ProbeEnrollmentCandidate(t.Context(), c, nil, "", command); err != nil {
+				if _, err := prepareInstallStorage(t.Context(), c, command, installStorageWrite, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
