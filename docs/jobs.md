@@ -99,7 +99,6 @@ advanced:
 | `preemptible` | `false` | A non-resumable experiment that may restart from scratch to free a scarce host |
 | `isolation` | Unsandboxed | `ci` or `sandboxed` ([native isolation](native-isolation.md)) |
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
-| `portable` | `false` | The payload runs on every target its lock covers |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
 | `keep_on_failure` | None | Files a failed attempt publishes |
 | `logs` | `keep` | `none` discards stdout and stderr |
