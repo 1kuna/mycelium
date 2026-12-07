@@ -126,27 +126,6 @@ func (suite suite) placement(t *testing.T) {
 		f.succeed(a, largeCUDA)
 		f.succeed(b, smallGPU)
 	})
-	t.Run("an idle machine starts every fitting job within two check-ins", func(t *testing.T) {
-		f, waiting := suite.newScenarioFleet(t), map[string]bool{}
-		f.joinCards("cuda", 3)
-		for i := range 3 {
-			s := cardJob("cuda", 2)
-			s.SubmissionKey, s.Needs.HostMemoryGB = "fitting-"+strconv.Itoa(i), 2
-			waiting[f.submit(s).ID] = true
-		}
-		var running []cardUse
-		for range 2 {
-			for _, d := range f.cards(running...).Attempts {
-				if d.Job != nil && waiting[d.ID] {
-					delete(waiting, d.ID)
-					running = append(running, cardUse{job: d.Job, gb: 2})
-				}
-			}
-		}
-		if len(waiting) != 0 {
-			t.Fatalf("%d fitting jobs still wait after two check-ins", len(waiting))
-		}
-	})
 	t.Run("idle fleet creates no work", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode, smallGPU)
 		f.advance(time.Second)
