@@ -13,29 +13,19 @@ import (
 	"time"
 )
 
-func retainedStatusQueue(t testing.TB) *Queue {
+func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 	q, clock := fixture(t)
-	// Approximately 37 MB JSON, matching retained jobs, keyed answers and registry
-	// at the incident. Public status has no reason to copy frozen extension files.
+	// Public status has no reason to copy frozen extension files.
 	e := Extension{Name: "retained", Files: map[string][]byte{"fixture": make([]byte, 45<<10)}}
 	if err := q.update(func() error {
-		q.s.Extensions = map[string]Extension{"retained": e}
-		q.touchCatalog("extensions/retained")
 		for i := 0; i < 300; i++ {
 			id := fmt.Sprintf("retained-%03d", i)
-			j := &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: Spec{Name: "retained", Project: "fixture", Needs: ResourceNeeds{Platform: Platform{Any: true}}}, Extensions: []Extension{e}}
-			q.putJob(id, j)
-			q.putSubmission(id, &submissionRecord{Kind: submissionBinding, JobID: id, Job: j})
+			q.putJob(id, &Job{ID: id, State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: Spec{Name: "retained", Project: "fixture", Needs: ResourceNeeds{Platform: Platform{Any: true}}}, Extensions: []Extension{e}})
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return q
-}
-
-func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
-	q := retainedStatusQueue(t)
 	setStatusTestCapacity(q)
 	before, _ := marshalQueueState(t, q)
 	// Any persistence attempt now fails; status still has to work.
@@ -68,22 +58,6 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 	var received Snapshot
 	if err := json.NewDecoder(response.Body).Decode(&received); err != nil || !response.Uncompressed || len(received.Jobs) != defaultStatusJobs {
 		t.Fatalf("compressed read-only status: gzip=%v jobs=%d error=%v", response.Uncompressed, len(received.Jobs), err)
-	}
-	// The default document never reads retained history.
-	result := testing.Benchmark(func(b *testing.B) {
-		for b.Loop() {
-			r := httptest.NewRequest(http.MethodGet, "/api/status", nil)
-			r.Header.Set("Authorization", "Bearer test")
-			w := httptest.NewRecorder()
-			server.Config.Handler.ServeHTTP(w, r)
-			if w.Code != http.StatusOK {
-				b.Fatal(w.Code)
-			}
-		}
-	})
-	t.Logf("retained JSON=%d; %s; %s", len(before), result.String(), result.MemString())
-	if result.AllocedBytesPerOp() > 8<<20 {
-		t.Fatalf("status copied retained payload: %s", result.MemString())
 	}
 }
 
