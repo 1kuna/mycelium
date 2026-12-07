@@ -36,7 +36,7 @@ func TestEnrollmentBootstrapArgv(t *testing.T) {
 		want  string
 	}{
 		{"bootstrap", nil, "release checksum refused before install"},
-		{"argv ticket", []string{"--ticket=" + ticket}, "enrollment ticket requires --ticket-stdin"},
+		{"argv ticket", []string{"--ticket=" + ticket}, "flag provided but not defined: -ticket"},
 		{"preview", []string{"--dry-run"}, "enrollment owns joining authority"},
 		{"unverified binary", []string{"--release-sha="}, "release checksum refused before install"},
 	} {

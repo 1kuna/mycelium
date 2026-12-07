@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ type EnrollmentOptions struct {
 }
 
 // RunEnrollment installs this machine as a worker with the pasted line's
-// pinned authority, then waits until the queue sees it ready. On a machine that
+// pinned authority, then waits until the queue sees it. On a machine that
 // already joined, the line reinstalls it in place with its saved identity.
 func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions, probe MachineProbe, home string, lookup func(string) (WorkerAccount, error), input io.Reader, out, notice io.Writer) error {
 	explicit := setup.Explicit
@@ -138,7 +139,6 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 		return err
 	}
 	defer client.HTTP.CloseIdleConnections()
-	setup.Values.Enrollment, explicit["enrollment"] = true, true
 	if err = RunSetup(ctx, setup, probe, home, lookup, SetupWithServiceSession(Install), context.WithCancel, out, notice); err != nil {
 		return err
 	}
@@ -147,18 +147,63 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 		return err
 	}
 	// The installed joining file is durable now. Drop the bootstrap copy even
-	// if later readiness fails.
+	// if the queue hasn't seen the worker yet.
 	if err = cleanupPendingEnrollment(lockDir, c); err != nil {
 		return err
 	}
 	phase, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
-	result, err := WaitEnrollment(phase, c, client, EnrollmentWait{Clock: RealClock{}, Timeout: o.Timeout, Command: probe.Command})
+	joined, err := waitJoined(phase, c, client)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(out, result.Summary())
+	p := joined.Machine.CapabilityProfile
+	devices := []string{}
+	for _, d := range joined.Machine.Devices {
+		devices = append(devices, d.Platform+" "+d.ID)
+	}
+	if len(devices) == 0 {
+		devices = append(devices, "CPU only")
+	}
+	platform := ""
+	if p != nil {
+		platform = " · " + p.OS + "/" + p.Arch
+	}
+	fmt.Fprintf(out, "Joined: %s%s · %s. myce status shows its state.\n", joined.Machine.ID, platform, strings.Join(devices, ", "))
 	return nil
+}
+
+// waitJoined waits until the queue reports this worker's fresh session.
+func waitJoined(ctx context.Context, c ServiceConfig, client Client) (MaintenanceWorker, error) {
+	var last error
+	for {
+		var status HostMaintenanceStatus
+		last = client.Call(ctx, "GET", "/api/hosts/"+url.PathEscape(c.HostID)+"/maintenance", nil, &status)
+		if last == nil {
+			for _, worker := range status.Workers {
+				if worker.Machine.ID == c.Name && worker.Fresh {
+					return worker, nil
+				}
+			}
+		}
+		if err := sleepContext(ctx, time.Second); err != nil {
+			if last == nil {
+				last = errors.New("the queue has not seen this worker yet")
+			}
+			return MaintenanceWorker{}, fmt.Errorf("installed, but %w; check the service, then myce status", last)
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func cleanupPendingEnrollment(lockDir string, c ServiceConfig) error {

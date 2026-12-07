@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"slices"
@@ -147,20 +146,6 @@ func ApplyHardwarePreflight(c ServiceConfig, p HardwarePreflight) ServiceConfig 
 	c.Detection = p.Detection
 	c.MachineDevices = slices.Clone(p.Devices)
 	return c
-}
-
-func validateServiceHardware(c ServiceConfig, p HardwarePreflight) error {
-	if p.Platform == "" || p.Platform != c.Detection.Platform {
-		return fmt.Errorf("no device matching the configured GPU platform")
-	}
-	for _, expected := range c.MachineDevices {
-		if !slices.ContainsFunc(p.Devices, func(d DeviceInstall) bool {
-			return d.Selector == expected.Selector && d.Detection.Platform == expected.Detection.Platform && d.Detection.MemoryGB == expected.Detection.MemoryGB && d.Detection.ReserveGB == expected.Detection.ReserveGB && d.Detection.MemoryMode == expected.Detection.MemoryMode
-		}) {
-			return preflightError("service_inventory_incomplete", "gpu", "service cannot observe every configured component and budget")
-		}
-	}
-	return nil
 }
 
 func withoutMyceToken(env []string) []string {

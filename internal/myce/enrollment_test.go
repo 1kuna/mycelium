@@ -15,11 +15,11 @@ import (
 	"time"
 )
 
-func TestEnrollmentRunnerSmokeStripsTokenAndRetainsNoCustody(t *testing.T) {
+func TestRunnerSmokeStripsTokenAndRetainsNoCustody(t *testing.T) {
 	t.Run("runner-smoke", func(t *testing.T) {
 		t.Setenv("MYCE_TOKEN", "private-smoke-test-token")
 		dir := t.TempDir()
-		if err := enrollmentRunnerSmoke(context.Background(), dir, RealClock{}); err != nil {
+		if err := runnerSmoke(context.Background(), dir); err != nil {
 			t.Fatal(err)
 		}
 		files, err := filepath.Glob(filepath.Join(dir, "enrollment-command-*.json"))
@@ -98,7 +98,7 @@ func TestInviteLineRequiresSignedReleaseAndReachableOrigin(t *testing.T) {
 	}
 	payload, _ := json.Marshal(manifest)
 	signed, _ := json.Marshal(SignedRelease{Manifest: payload, Signature: ed25519.Sign(private, payload)})
-	if err := q.ConfigureEnrollmentRelease(signed, pub, "https://publisher.invalid/release"); err != nil {
+	if err := q.ConfigureEnrollmentRelease(signed, pub, "https://publisher.invalid/release", "", false); err != nil {
 		t.Fatal(err)
 	}
 	line, err := IssueInvite(t.Context(), home, reachable, 15*time.Minute)

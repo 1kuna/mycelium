@@ -29,7 +29,7 @@ func LocalHealthFindings(ctx context.Context, home string, probe MachineProbe) [
 			continue
 		}
 		name := filepath.Base(filepath.Dir(path))
-		if _, err := EnrollmentServiceHealth(ctx, c, probe.Command); err != nil {
+		if _, err := ServiceHealth(ctx, c, probe.Command); err != nil {
 			findings = append(findings, fmt.Sprintf("health: %s service: %v", name, err))
 		}
 		if c.NAS != "" && c.RequireMountedNAS {

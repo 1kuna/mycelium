@@ -182,7 +182,8 @@ It uses the same fleet credential file, so there is nothing to pass.
 It prints one line. Run that exact line in a terminal on the new machine. It
 downloads `myce`, checks its size, checksum and reported version against the
 approved signed release, and only then hands it a one-time ticket. It installs
-the worker and waits until the hub sees it. Paste it as printed. A battery or laptop chassis enables personal-machine
+the worker, waits until the hub sees it check in, and prints the machine and
+its devices. `myce status` then shows its state. Paste it as printed. A battery or laptop chassis enables personal-machine
 mode, which lends when the machine is idle, plugged in and cool. A worker
 without a NAS can take regular jobs and use the queue's file store. The line has a one-time ticket that expires after 15 minutes
 (`--expires` allows up to 1h), and it never contains the fleet token.
@@ -388,7 +389,7 @@ foreground interrupt. Ctrl-C drains through a responsive queue. If queue
 contact times out during that drain, the foreground worker stops locally and
 keeps unpublished attempt custody in its spool for the next worker start.
 An unavailable queue cannot authorize a new payload.
-`myce detect --config CONFIG` reports GPU inventory.
+`myce host status HOST` reports a worker's GPU inventory.
 
 A worker using a joining file rediscovers the queue after consecutive check-in
 connection failures. It keeps its running attempts and verifies the invitation's

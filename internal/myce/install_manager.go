@@ -225,3 +225,48 @@ func checkWorkerUnitIdentity(ctx context.Context, c ServiceConfig, command func(
 	}
 	return nil
 }
+
+// ServiceHealth returns a stable process/restart identity, never stdout from
+// a service or its environment.
+func ServiceHealth(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error)) (string, error) {
+	if command == nil {
+		return "", errors.New("service manager unavailable")
+	}
+	var b []byte
+	var err error
+	if c.Detection.OS == "linux" {
+		b, err = command(ctx, "systemctl", "--user", "show", filepath.Base(c.Service), "--property=ActiveState,SubState,MainPID,NRestarts,Result", "--no-pager")
+	} else {
+		u := installUnit{path: c.Service, label: "local.mycelium." + c.Role}
+		b, err = command(ctx, "launchctl", "print", u.target())
+	}
+	if err != nil {
+		return "", errors.New("service manager unhealthy")
+	}
+	fields := map[string]string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		// launchctl prints a service block whose direct children have one tab.
+		// Nested resource/coalition states are unrelated to the service state.
+		if c.Detection.OS != "linux" && (!strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "\t\t")) {
+			continue
+		}
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok {
+			fields[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	if c.Detection.OS == "linux" {
+		pid, _ := strconv.Atoi(fields["MainPID"])
+		_, restartsErr := strconv.ParseUint(fields["NRestarts"], 10, 64)
+		if fields["ActiveState"] != "active" || fields["SubState"] != "running" || pid <= 0 || restartsErr != nil || fields["Result"] != "success" {
+			return "", errors.New("service is stopped, restarting or unhealthy")
+		}
+		return fields["MainPID"] + "/" + fields["NRestarts"], nil
+	}
+	pid, _ := strconv.Atoi(fields["pid"])
+	_, runsErr := strconv.ParseUint(fields["runs"], 10, 64)
+	if fields["state"] != "running" || pid <= 0 || runsErr != nil {
+		return "", errors.New("LaunchAgent is not stably running in the GUI login session")
+	}
+	return fields["pid"] + "/" + fields["runs"], nil
+}
