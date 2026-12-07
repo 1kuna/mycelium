@@ -158,18 +158,6 @@ func (w Worker) nativeLinuxPolicy(cmd *exec.Cmd, spool, work string, env map[str
 		}
 		p.Write = append(p.Write, canonical)
 	}
-	if path := env["MYCE_USAGE_FILE"]; path != "" {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
-		if err != nil {
-			return p, nativeIsolationRefusal("native_isolation_usage_file", err)
-		}
-		f.Close()
-		canonical, err := nativeCanonical(path)
-		if err != nil {
-			return p, nativeIsolationRefusal("native_isolation_usage_file", err)
-		}
-		p.Write = append(p.Write, canonical)
-	}
 	// Do not grant /etc, /run, /proc, home or the worker spool recursively.
 	// Landlock does not mediate stat/chmod and similar metadata operations;
 	// fallback contents/socket protection is not a metadata-isolation claim.

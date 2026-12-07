@@ -871,9 +871,6 @@ func (g *nativeGroup) launch(m *nativeMember, argv []string, env map[string]stri
 		env["HOME"] = filepath.Join(work, ".home")
 		env["MYCE_CHECKPOINT_DIR"] = filepath.Join(ephemeralRoot(g.dir, g.p.job), "checkpoint")
 		env["MYCE_PROGRESS_FILE"] = applicationProgressFile(g.dir, g.p.job)
-		// Program usage is unsupported. An authored helper value must not
-		// create an additional writable grant outside the cleanup inventory.
-		delete(env, "MYCE_USAGE_FILE")
 	}
 	tmp, err := attemptTempDir(tempSpool, work)
 	if err != nil {

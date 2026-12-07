@@ -45,7 +45,7 @@ func (w Worker) protectPlainNativePayload(cmd *exec.Cmd, spool, work string, env
 	p := nativeLinuxPolicy{Plain: true, Namespace: isolation.bwrap != ""}
 	var err error
 	if nativeCredentialSupport() {
-		p.Deny, p.Read, err = w.nativeCredentialPaths(spool, []string{work, env["MYCE_CHECKPOINT_DIR"], env["MYCE_USAGE_FILE"]})
+		p.Deny, p.Read, err = w.nativeCredentialPaths(spool, []string{work, env["MYCE_CHECKPOINT_DIR"]})
 		if err != nil {
 			return err
 		}

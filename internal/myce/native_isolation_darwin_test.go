@@ -110,8 +110,8 @@ func TestNativeIsolationSiblingAndControl(t *testing.T) {
 	}
 	attack, store := start(`
 failures=0
-for path in "$SIBLING_WORK/secret" "$SIBLING_WORK/.tmp/secret" "$WORKER_CREDENTIAL"; do
-  if cat "$path" >/dev/null 2>&1; then echo "read escaped: $path"; failures=$((failures+1)); fi
+for path in "$SIBLING_WORK/secret" "$SIBLING_WORK/.tmp/secret" "$WORKER_CREDENTIAL" "$MYCE_USAGE_FILE"; do
+  if cat "$path" >/dev/null 2>&1 || printf x >>"$path" 2>/dev/null; then echo "escaped: $path"; failures=$((failures+1)); fi
 done
 if /usr/bin/nc -z -w 1 -U "$CONTROL_SOCKET" 2>/dev/null; then echo socket-escaped; failures=$((failures+1)); fi
 if /usr/bin/nc -z -w 1 127.0.0.1 "$CONTROL_PORT" 2>/dev/null; then echo control-escaped; failures=$((failures+1)); fi
@@ -120,7 +120,7 @@ printf own > own
 printf own > "$TMPDIR/own"
 test "$(cd "$TMPDIR" && pwd -P)" = "$(pwd -P)/.tmp" || { echo temp-not-private; failures=$((failures+1)); }
 test "$failures" = 0 && echo isolation-passed
-`, map[string]string{"SIBLING_WORK": siblingWork, "WORKER_CREDENTIAL": credential, "CONTROL_SOCKET": socket, "CONTROL_PORT": controlPort, "TMPDIR": "/tmp/ignored-authored-temp"})
+`, map[string]string{"SIBLING_WORK": siblingWork, "WORKER_CREDENTIAL": credential, "CONTROL_SOCKET": socket, "CONTROL_PORT": controlPort, "TMPDIR": "/tmp/ignored-authored-temp", "MYCE_USAGE_FILE": credential})
 	select {
 	case finish := <-attack.done:
 		out, _ := os.ReadFile(filepath.Join(store.dir, store.state.Log))

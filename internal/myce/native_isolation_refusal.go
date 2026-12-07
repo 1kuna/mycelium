@@ -25,7 +25,6 @@ var nativeIsolationRefusals = map[string]string{
 	"native_isolation_home":                     "could not resolve the worker account home",
 	"native_isolation_container_sockets":        "could not prepare the mount namespace that hides local container runtime sockets",
 	"native_isolation_credentials":              "could not resolve the worker credential protection layout",
-	"native_isolation_usage_file":               "could not create or resolve the managed usage file",
 	"native_isolation_checkpoint_path":          "could not resolve the managed checkpoint path",
 	"native_isolation_grant_invalid":            "a runtime grant must name an existing absolute literal file or directory",
 	"native_isolation_grant_too_broad":          "a runtime grant encloses a protected filesystem, home, or storage root",
