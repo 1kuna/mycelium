@@ -194,9 +194,16 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 							t.Fatalf("host status: %v", err)
 						}
 						m := st.Workers[0].Machine
-						return st.Workers[0].Fresh && m.Session == lost.Session && m.Recovering &&
-							m.AdmissionReason == startupCustodyHold && fleetProofReady(m.Fleet) &&
-							m.Fleet.PID == pid && m.Fleet.Adoption != nil
+						if !st.Workers[0].Fresh || m.Session != lost.Session || !m.Recovering ||
+							m.AdmissionReason != startupCustodyHold || !fleetProofReady(m.Fleet) ||
+							m.Fleet.PID != pid || m.Fleet.Adoption == nil {
+							return false
+						}
+						if len(m.Fleet.Adoption.Attempts) != 0 || len(m.Fleet.HeldAttempts) != 1 ||
+							!jobKey(*lost).matches(m.Fleet.HeldAttempts[0]) {
+							t.Fatal("unreconciled custody must be reported only as held")
+						}
+						return true
 					})
 				}
 				damaged := filepath.Join(root.dir, "operator-stop.json")

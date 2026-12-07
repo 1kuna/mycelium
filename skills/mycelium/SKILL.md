@@ -71,7 +71,7 @@ Finding `nas_path_files` or a `checkpoint_policy_unsupported` refusal names an o
 
 After a shared host yields to owner scheduling latency, fresh pressure readings govern when the job can run there again.
 
-A worker that reports `saved attempt custody unconfirmed` keeps checking in and holds new work on that host. A managed upgrade can transfer the saved custody to a replacement, which reconciles it on startup. Use `myce host status HOST` to check the hold and pending releases.
+A worker that reports `saved attempt custody unconfirmed` keeps checking in and holds new work on that host. The current queue can transfer the saved custody to a replacement, which reconciles it on startup. The previous queue release keeps any existing handover fenced until confirmed adoption or exact release. Use `myce host status HOST` to check the hold and pending releases.
 
 [Hold guide](references/waiting.md#holds) covers placement, capacity, preemption and retry evidence.
 

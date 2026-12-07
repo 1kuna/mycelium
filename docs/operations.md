@@ -351,6 +351,9 @@ in under its existing session and withholds new work. `myce host status HOST`
 shows the recovery hold and pending releases. A managed takeover preserves the
 saved custody across the binary replacement. The replacement reconciles it on
 startup and resumes admission after custody is confirmed and local policy allows it.
+Starting a takeover from held custody requires the current queue. The previous
+queue release retains an existing handover fence until confirmed adoption or
+exact release.
 
 Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator

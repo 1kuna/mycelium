@@ -67,13 +67,14 @@ func (q *Queue) fleetAdoptionReason(h *fleetUpgradeHost) string {
 		}
 		return "worker cannot prove detached attempt readiness"
 	}
+	startupHeld := m.Recovering && m.AdmissionReason == startupCustodyHold
 	for _, p := range q.hostObligations(h.Host) {
 		if p.Launch != nil && !p.Launch.Started {
 			continue // AuthorizeLaunch fences the still-unstarted offer at cutover.
 		}
 		if p.Launch != nil || p.Preparation {
 			machine, session := obligationSession(p)
-			if m.Recovering && m.AdmissionReason == startupCustodyHold && machine == m.ID && session == m.Session {
+			if startupHeld && machine == m.ID && session == m.Session {
 				continue // Startup holds this preparation with admission fenced.
 			}
 			// Standalone background preparation belongs to the worker's
@@ -84,7 +85,9 @@ func (q *Queue) fleetAdoptionReason(h *fleetUpgradeHost) string {
 		if !owner.sameWorker(m.ID, m.Session) {
 			return "an older or different worker session retains execution custody"
 		}
-		if !slices.ContainsFunc(proof.Attempts, owner.key.matches) {
+		// Saved custody can survive replacement. Only Adoption can clear a handover.
+		if !slices.ContainsFunc(proof.Attempts, owner.key.matches) &&
+			!(startupHeld && slices.ContainsFunc(m.Fleet.HeldAttempts, owner.key.matches)) {
 			return "a retained attempt is absent from the live takeover proof"
 		}
 	}

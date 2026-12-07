@@ -41,11 +41,8 @@ func (q *Queue) retainWorkerHandover(m *Machine) bool {
 	if !ok {
 		return false
 	}
-	// The startup hold can prove the records are available to transfer.
-	// Adoption requires a replacement that has reconciled its custody.
 	p := m.Fleet
-	canAdopt := !(m.Recovering && m.AdmissionReason == startupCustodyHold) &&
-		m.Session == v.Session && q.fleetProofFresh(p) && p.Session == v.Session &&
+	canAdopt := m.Session == v.Session && q.fleetProofFresh(p) && p.Session == v.Session &&
 		p.PID != v.PID && p.Adoption != nil && p.Adoption.Protocol == custodianProtocol && p.Adoption.Reason == ""
 	for _, o := range q.hostObligations(hostID(m)) {
 		r := o.Result

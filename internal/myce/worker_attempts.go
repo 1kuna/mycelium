@@ -1356,9 +1356,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			m.Fleet = w.fleet.observe(ctx, m, !leaving)
 			if m.Fleet != nil && w.fleet.adoptionProtocol == custodianProtocol && (!startupHeld || environments.cores() == 0) {
 				m.Fleet.Adoption = workerAdoptionProof(actors, now, w.Interval)
-				// These assignments stay on disk for replacement startup. The proof
-				// transfers the records without claiming live execution or release.
-				m.Fleet.Adoption.Attempts = append(m.Fleet.Adoption.Attempts, held...)
+				m.Fleet.HeldAttempts = held
 			}
 			if startupHeld {
 				m.AdmissionReason = startupCustodyHold
