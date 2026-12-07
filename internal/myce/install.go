@@ -118,9 +118,6 @@ func LocalMachineProbe() MachineProbe {
 		return run(ctx, nil, n, args...)
 	}}
 }
-func (p MachineProbe) Detect(ctx context.Context) (Detection, error) {
-	return p.DetectDevice(ctx, "")
-}
 
 type ServiceConfig struct {
 	storageWarning           *StoragePreflightFailure // Current invocation only; never configuration authority.
