@@ -76,7 +76,7 @@ func TestQueueShutdownPreservesRunningAttempt(t *testing.T) {
 	}
 	assertAttempt := func() {
 		t.Helper()
-		got := q.s.Jobs[j.ID]
+		got := testJob(q, j.ID)
 		if got.State != "running" || got.Attempt != before.Attempt || got.Starts != before.Starts || got.Losses != 0 || got.InfrastructureRetries != 0 || got.Machine != before.Machine || got.Session != before.Session || q.s.Machines[runner.ID].Gone {
 			t.Fatalf("shutdown changed running attempt: %+v", got)
 		}
@@ -99,7 +99,7 @@ func TestQueueShutdownPreservesRunningAttempt(t *testing.T) {
 	// The replacement still detects a genuinely quiet production worker at 5 s.
 	c.Advance(ProductionLossAfter)
 	check(t, q, peer, nil)
-	got := q.s.Jobs[j.ID]
+	got := testJob(q, j.ID)
 	if got.State != "queued" || got.Losses != 1 || got.InfrastructureRetries != 1 || !q.s.Machines[runner.ID].Gone {
 		t.Fatalf("normal worker loss detection changed: %+v", got)
 	}
@@ -192,7 +192,7 @@ func TestQueueShutdownRollsBackUncommittedControl(t *testing.T) {
 	if err := <-done; !errors.As(err, &unavailable) || unavailable.Code != "queue_stopping" {
 		t.Fatalf("uncommitted request did not retry: %v", err)
 	}
-	if q.s.Jobs[j.ID].State != "queued" {
+	if testJob(q, j.ID).State != "queued" {
 		t.Fatal("uncommitted control state survived shutdown")
 	}
 }

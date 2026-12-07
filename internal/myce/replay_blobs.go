@@ -38,15 +38,18 @@ func ReplayBlobDigests(path string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, j := range q.fileReferenceHolders() {
+	if err := q.visitFileReferenceHolders(func(_ string, j *Job) error {
 		if err := frozenJob(j); err != nil {
-			return nil, err
+			return err
 		}
 		for _, r := range jobFileReferences(j, false) {
 			if r.kind == bundleKind {
 				refs[r.ref] = true
 			}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	digests := map[string]bool{}
 	for ref := range refs {

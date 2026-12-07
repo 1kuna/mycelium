@@ -259,6 +259,8 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		}
 	}()
 	defer func() { q.maintenance = nil; q.contactTransaction = nil }()
+	// Settled jobs a group read or finished leave memory, on either outcome.
+	defer q.evictSettled()
 	// Usage samples wait in memory for the maintenance tick's commit. A group
 	// that fails drops only the samples its own members accounted.
 	usageStart := len(q.usageWrites)
@@ -309,6 +311,9 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 			q.applyDue(func(now time.Time) { q.networkQuiet = q.fleetQuiet(now, false) })
 		}
 		err = r.fn()
+		if err == nil {
+			err, q.records.loadErr = q.records.loadErr, nil
+		}
 		// A request that loses the shutdown race retries from durable worker
 		// state. Do not publish its speculative decisions after the fence.
 		if err == nil && q.stopping.Load() {
@@ -320,6 +325,10 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 			r.planned = q.maintenance.passed
 		}
 		done()
+		if err == nil {
+			err = q.records.loadErr
+		}
+		q.records.loadErr = nil
 		if err != nil {
 			r.err = err
 			q.usageWrites = q.usageWrites[:usageRows]

@@ -218,12 +218,12 @@ func TestDiskSweep(t *testing.T) {
 				c := &attemptFilesCollector{ctx: t.Context(), dir: dir, mountPoints: func() ([]string, error) { return nil, nil },
 					report: AttemptFilesCollection{Reasons: map[string]int64{}}}
 				c.checkpoint = func(id string, attempt int) (AttemptFilesDisposition, error) {
-					return q.attemptFilesDisposition(AttemptFilesRequest{Execution: Execution{ID: id, Attempt: attempt}, Machine: "fixture", Checkpoint: true}), nil
+					return q.attemptFilesDispositionWithReleaseCheck(AttemptFilesRequest{Execution: Execution{ID: id, Attempt: attempt}, Machine: "fixture", Checkpoint: true}, nil, q.jobReleasePending), nil
 				}
 				c.batch = func(entries []Execution) ([]AttemptFilesDisposition, error) {
 					var answers []AttemptFilesDisposition
 					for _, e := range entries {
-						answers = append(answers, q.attemptFilesDisposition(AttemptFilesRequest{Execution: e, Machine: "fixture"}))
+						answers = append(answers, q.attemptFilesDispositionWithReleaseCheck(AttemptFilesRequest{Execution: e, Machine: "fixture"}, nil, q.jobReleasePending))
 					}
 					if name == "late-release" {
 						j.ReleaseConfirmed = true
@@ -626,7 +626,7 @@ func TestDiskSweep(t *testing.T) {
 		q.fileRetention = 72 * time.Hour
 		finished := clock.Now().Add(-time.Hour)
 		addFailedSweepJob(q, "job", "", finished)
-		j := q.s.Jobs["job"]
+		j := testJob(q, "job")
 		j.Spec.Resumable, j.Spec.CheckpointPolicy = true, "local_files"
 		server := httptest.NewServer((API{Queue: q, Token: "wire-fixture"}).Handler())
 		defer server.Close()
@@ -652,7 +652,7 @@ func TestDiskSweep(t *testing.T) {
 		q, clock := fixture(t)
 		q.fileRetention = 0
 		addFailedSweepJob(q, "job", "", clock.Now().Add(-q.expiryGrace()-time.Second))
-		j := q.s.Jobs["job"]
+		j := testJob(q, "job")
 		j.Spec.Resumable, j.Spec.CheckpointPolicy = true, "local_files"
 		server := httptest.NewServer((API{Queue: q, Token: "wire-fixture"}).Handler())
 		defer server.Close()

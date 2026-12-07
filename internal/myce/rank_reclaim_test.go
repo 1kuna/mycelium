@@ -312,7 +312,7 @@ func TestRankReclaimGuardProbes(t *testing.T) {
 						t.Fatalf("expected low to get the next offer: %v", offer)
 					}
 					if err := q.update(func() error {
-						q.recordStartRefusal(q.s.Jobs[offer.ID], "fixture_start_fence")
+						q.recordStartRefusal(testJob(q, offer.ID), "fixture_start_fence")
 						return nil
 					}); err != nil {
 						t.Fatal(err)

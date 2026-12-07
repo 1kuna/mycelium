@@ -151,7 +151,7 @@ func checkQueueRecordsAgainst(q *Queue, beforeRecords map[string][]byte, stored 
 		}
 	}
 	for key := range beforeRecords {
-		if id, ok := strings.CutPrefix(key, "jobs/"); ok && q.s.Jobs[id] == nil {
+		if id, ok := strings.CutPrefix(key, "jobs/"); ok && testJob(q, id) == nil {
 			if _, dirty := q.records.jobs[id]; !dirty {
 				return fmt.Errorf("job removed without touchJob: %s", id)
 			}
@@ -206,7 +206,7 @@ func auditSubmission(q *Queue, r *submissionRecord) *submissionRecord {
 		return nil
 	}
 	copy := *r
-	if copy.Job != nil && q.s.Jobs[copy.JobID] == copy.Job {
+	if copy.Job != nil && testJob(q, copy.JobID) == copy.Job {
 		copy.Job = nil
 	}
 	return &copy

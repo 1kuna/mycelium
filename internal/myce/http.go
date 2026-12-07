@@ -36,7 +36,6 @@ func (a API) handler(joiningPin string, observationClocks ...Clock) http.Handler
 
 func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...Clock) http.Handler {
 	jobGets := newJobGetVolume(a.Queue.clock)
-	jobGets.observe = a.Queue.requestHealth.recordClient
 	// All adaptive admission decisions use an injected clock. The optional
 	// override is retained for transport/fake-clock fixtures.
 	var observationClock Clock = a.Queue.clock
@@ -796,7 +795,7 @@ func errorField(err error) string {
 	return ""
 }
 func (q *Queue) Run(ctx context.Context) error {
-	q.readWarm.enable(&q.publishedReads)
+	q.serving.Store(true)
 	runtimeCtx, stopRuntime := context.WithCancel(ctx)
 	runtimeDone := make(chan struct{})
 	go func() { defer close(runtimeDone); q.runFleetQueueRuntime(runtimeCtx) }()

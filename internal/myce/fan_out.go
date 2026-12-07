@@ -278,7 +278,7 @@ func (q *Queue) maintainFanOutJob(parent *Job) {
 	failed, pending := false, false
 	var failedKeys []string
 	for _, id := range parent.FanOut.Children {
-		child := q.s.Jobs[id]
+		child := q.retainedJob(id)
 		if child == nil {
 			failed = true
 			continue

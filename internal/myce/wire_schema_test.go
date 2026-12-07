@@ -418,7 +418,7 @@ func TestWireSchemas(t *testing.T) {
 	}
 	validateWireValue(t, schemas["cancel-ack-v1.schema.json"], ack)
 	finish(t, q, j, true)
-	validateWireValue(t, schemas["job-v1.schema.json"], q.s.Jobs[j.ID])
+	validateWireValue(t, schemas["job-v1.schema.json"], testJob(q, j.ID))
 	ack, err = q.CancelSubmission(s.Project, s.SubmissionKey)
 	if err != nil {
 		t.Fatal(err)

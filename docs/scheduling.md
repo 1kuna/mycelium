@@ -110,8 +110,8 @@ myce status --sections usage --json
 myce status --sections idle --json
 ```
 
-Usage reports allocated device-hours, machine busy percent, idle hours and
-preemptions over the last seven days. The idle section shows why compatible work waited during idle time.
+Usage reports allocated device-hours per project and machine, machine busy
+percent and idle hours over the last seven days. The idle section shows why compatible work waited during idle time.
 
 ## Live portability advice
 

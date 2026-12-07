@@ -2,7 +2,6 @@ package myce
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -63,7 +62,7 @@ func candidateCostFixture(t testing.TB) (*Queue, []Machine) {
 	q.s.WorkObservations = map[string]WorkObservation{}
 	peak := 2.0
 	for i := range 1400 {
-		source := q.s.Jobs[fmt.Sprintf("queued-%03d", i%110)]
+		source := testJob(q, fmt.Sprintf("queued-%03d", i%110))
 		provenance := *source
 		// Half of the recipes are cold, with similar-family history only.
 		if i%12 >= 6 {
@@ -88,7 +87,7 @@ func candidateCostFixture(t testing.TB) (*Queue, []Machine) {
 	}
 	// Retained constrained attempts exercise same-OS diagnostic lower bounds.
 	for i := range 160 {
-		source := q.s.Jobs[fmt.Sprintf("queued-%03d", i%110)]
+		source := testJob(q, fmt.Sprintf("queued-%03d", i%110))
 		j := *source
 		j.ID, j.State, j.Attempt = fmt.Sprintf("retained-%03d", i), "succeeded", 1
 		m := q.machineTargets(q.s.Machines[workers[i%5].ID])[0]
@@ -131,7 +130,7 @@ func candidateCostFixture(t testing.TB) (*Queue, []Machine) {
 func productionCheckinFixture(t testing.TB) (*Queue, []Machine) {
 	t.Helper()
 	q, workers := largeRetainedHistoryFixture(t, 10200)
-	parentSpec := q.s.Jobs["queued-001"].Spec
+	parentSpec := testJob(q, "queued-001").Spec
 	for id, j := range q.s.Jobs {
 		if j.State == "queued" {
 			delete(q.s.Jobs, id)
@@ -158,7 +157,7 @@ func productionCheckinFixture(t testing.TB) (*Queue, []Machine) {
 		id := fmt.Sprintf("stage-%02d", i)
 		q.s.Jobs[id] = &Job{ID: id, Spec: s, State: "queued", Queued: q.clock.Now()}
 	}
-	if len(q.s.Jobs) != 10275 {
+	if len(q.s.Jobs)+q.settledCount != 10275 {
 		t.Fatalf("fixture has %d jobs, want 10275", len(q.s.Jobs))
 	}
 	q.s.Submissions = map[string]*submissionRecord{}
@@ -179,9 +178,14 @@ func backlogCheckin(i int, m Machine) Checkin {
 func largeRetainedHistoryFixture(t testing.TB, retained int) (*Queue, []Machine) {
 	t.Helper()
 	q, workers := candidateCostFixture(t)
+	sources := map[int]Job{}
 	for i := 160; i < retained; i++ {
-		source := q.s.Jobs[fmt.Sprintf("retained-%03d", i%160)]
-		j := *source
+		source, ok := sources[i%160]
+		if !ok {
+			source = storedTestJob(t, q, fmt.Sprintf("retained-%03d", i%160))
+			sources[i%160] = source
+		}
+		j := source
 		j.ID = fmt.Sprintf("retained-%04d", i)
 		timing := *source.Timing
 		timing.Execution.ID = j.ID
@@ -237,13 +241,4 @@ func (w *launchLogWriter) Write(b []byte) (int, error) {
 		}
 	}
 	return w.testLogBuffer.Write(b)
-}
-
-func drainEvidence(t *testing.T, q *Queue) {
-	t.Helper()
-	for len(q.evidenceRows) > 0 || q.evidenceMaintenance.revisiting {
-		if err := q.maintainEvidence(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	}
 }

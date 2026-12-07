@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"database/sql"
-	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -78,20 +77,12 @@ FROM (SELECT * FROM host_idle_intervals ORDER BY host,start)`
 	bytesBefore := size()
 	read(h.db, `SELECT group_concat(quote(host)||start||end||class||state||reason||bytes||quote(data))
 FROM (SELECT * FROM host_idle_intervals WHERE end>=100 ORDER BY host,start)`, &want)
-	h.setBudget(EvidenceRetention{BudgetBytes: 16})
+	h.setBudget(true, 16)
 	if err := h.flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	check(h.db, bytesBefore)
-	options, err := parseStatusOptions(url.Values{"sections": {"storage"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, err := q.statusSnapshotOptions(&options)
-	if s := status.IdleHistoryStorage; err != nil || s == nil || s.PhysicalBytes != size() || s.FreePages != 0 || s.FreePageBytes != 0 || s.WALBytes != 0 {
-		t.Fatalf("idle history storage status = %+v, err = %v", s, err)
-	}
-	if err = q.Close(); err != nil {
+	if err := q.Close(); err != nil {
 		t.Fatal(err)
 	}
 }

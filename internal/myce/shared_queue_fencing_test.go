@@ -356,7 +356,7 @@ func TestSharedQueuePostgresHoldsFrozenEnvironment(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ref := q.s.Jobs[j.ID].EnvironmentRecipes["cpu"].FilesRef
+			ref := testJob(q, j.ID).EnvironmentRecipes["cpu"].FilesRef
 			if ref == nil {
 				t.Fatal("submission did not freeze its environment")
 			}
@@ -396,7 +396,7 @@ func TestSharedQueuePostgresHoldsFrozenEnvironment(t *testing.T) {
 			if err != nil || len(reply.EnvironmentPlan) != 0 || len(reply.Attempts) != 0 {
 				t.Fatalf("unavailable backing offered preparation: plan=%v err=%v", len(reply.EnvironmentPlan), err)
 			}
-			if j := q.s.Jobs[j.ID]; j.State != "queued" || j.Attempt != 0 {
+			if j := testJob(q, j.ID); j.State != "queued" || j.Attempt != 0 {
 				t.Fatalf("file-dependent job was assigned: %s attempt %d", j.State, j.Attempt)
 			}
 			if _, err := q.Submit(s); err != nil {

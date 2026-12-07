@@ -137,7 +137,7 @@ func TestJobRepliesSatisfyPinnedConsumerSchemas(t *testing.T) {
 
 	// Accepted history for this kind of work, as memory learning records it.
 	q.mu.Lock()
-	key := q.s.Jobs[id].Timing.Key
+	key := q.retainedJob(id).Timing.Key
 	if key == nil {
 		q.mu.Unlock()
 		t.Fatal("plain command timing has no observation key")

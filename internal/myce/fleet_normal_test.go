@@ -29,7 +29,7 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 			if kind == "preparing" {
 				// The assignment exists but the payload has not started. The
 				// custodian owns staging and the final launch gate throughout.
-				q.s.Jobs[run.ID].StartedAt = nil
+				testJob(q, run.ID).StartedAt = nil
 			}
 			g := &attemptCustodian{observed: true, last: custodianSnapshot{At: c.Now(), Started: kind != "preparing"}}
 			a := &attemptSupervisor{job: *run, custodian: g}

@@ -94,7 +94,22 @@ func (q *Queue) checkpointOwners(ctx context.Context) (CheckpointOwners, error) 
 			add(submission.Job)
 		}
 	})
-	return out, walkErr
+	if walkErr != nil || q.path == "" {
+		return out, walkErr
+	}
+	// Settled jobs own their folders too; their rows are in SQLite.
+	db, err := openUsageReader(q.path)
+	if err != nil {
+		return out, err
+	}
+	defer db.Close()
+	err = scanJobRows(ctx, db, func(id string, _ []byte, j *Job) error {
+		if readGet(index.root, "jobs/"+id) == nil {
+			add(j)
+		}
+		return nil
+	})
+	return out, err
 }
 
 const checkpointPurgeDirectory = ".myce-expired-checkpoints"

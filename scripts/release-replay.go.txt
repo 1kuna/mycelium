@@ -11,9 +11,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -30,6 +32,21 @@ type releaseReplayReport struct {
 	OfferRound     map[string]int    `json:"offer_round"`
 	Paused         map[string]bool   `json:"paused,omitempty"`
 	Workers        int               `json:"workers"`
+	OpenRSSBytes   int64             `json:"open_rss_bytes"`  // Peak RSS through open.
+	OpenHeapBytes  int64             `json:"open_heap_bytes"` // Live heap after open and one GC.
+}
+
+// releaseReplayRSS is the peak resident set so far: through open, when read
+// right after it.
+func releaseReplayRSS() int64 {
+	var usage syscall.Rusage
+	if syscall.Getrusage(syscall.RUSAGE_SELF, &usage) != nil {
+		return 0
+	}
+	if runtime.GOOS == "darwin" {
+		return usage.Maxrss // bytes
+	}
+	return usage.Maxrss << 10 // kilobytes
 }
 
 type releaseReplayClock struct{ at time.Time }
@@ -92,6 +109,11 @@ func TestReleaseQueueReplay(t *testing.T) {
 			t.Error("could not close the private queue")
 		}
 	}()
+	proof.OpenRSSBytes = releaseReplayRSS()
+	runtime.GC()
+	var memory runtime.MemStats
+	runtime.ReadMemStats(&memory)
+	proof.OpenHeapBytes = int64(memory.HeapAlloc)
 	const token = "offline-queue-replay"
 	handler := API{Queue: q, Token: token}.Handler()
 	client := Client{URL: "http://replay.invalid", Token: token, Clock: clock,

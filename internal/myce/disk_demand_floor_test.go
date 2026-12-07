@@ -75,7 +75,7 @@ func TestSweepReclaimsWhatPlacementRequires(t *testing.T) {
 			if got := offer(); got != nil {
 				t.Fatalf("placement admitted a stage short of the payload floor: %s", got.ID)
 			}
-			held := q.readPlan(t.Context()).hold(q.s.Jobs[j.ID])
+			held := q.readPlan(t.Context()).hold(testJob(q, j.ID))
 			if held == nil || held.code != "disk_headroom" || !strings.Contains(held.Detail, "floor="+strconv.FormatUint(floor, 10)) {
 				t.Fatalf("stage hold = %+v, want disk_headroom against the payload floor", held)
 			}
@@ -233,7 +233,7 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 		t.Fatalf("the sweep did not unblock the next piece: %+v", child)
 	}
 	q.mu.RLock()
-	binding := q.s.Jobs[child.ID].Completion
+	binding := testJob(q, child.ID).Completion
 	q.mu.RUnlock()
 	if binding != nil {
 		t.Fatal("piece created at assignment inherited the parent receiver")

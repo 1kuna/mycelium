@@ -118,7 +118,7 @@ func TestSharedHostPressureYieldHysteresisAndExactRelease(t *testing.T) {
 					t.Fatal("owner latency created a job cooldown", j.HostAvoidance)
 				}
 				// A queued job brought forward from the affected release still has its old cooldown.
-				q.s.Jobs[run.ID].HostAvoidance = map[string][]HostAvoidance{hostID(&m): {{
+				testJob(q, run.ID).HostAvoidance = map[string][]HostAvoidance{hostID(&m): {{
 					Cause: sharedOwnerLatencyReason, Until: clock.Now().Add(48 * time.Hour), Repeated: true,
 				}}}
 				p.WakeDelayMS = 0.176465

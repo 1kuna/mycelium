@@ -107,12 +107,12 @@ func (r idleStored) size() uint64 {
 	return uint64(len(r.data) + len(r.series.key) + len(r.series.kind) + len(r.evidence.Class) + len(r.evidence.State) + len(r.evidence.Reason) + 3*8)
 }
 
-func (h *idleHistory) setBudget(report EvidenceRetention) {
+func (h *idleHistory) setBudget(measured bool, allow uint64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.measured = !report.Unavailable
-	if h.measured {
-		h.allow = report.BudgetBytes - min(report.RetainedBytes, report.BudgetBytes)
+	h.measured = measured
+	if measured {
+		h.allow = allow
 	}
 }
 
@@ -146,7 +146,7 @@ func (q *Queue) flushIdleEvidence(ctx context.Context) {
 	if h.db == nil {
 		return
 	}
-	if busy, _ := q.evidencePressure(); busy {
+	if q.writerBusy() {
 		return
 	}
 	if err := h.flush(ctx); err != nil && ctx.Err() == nil {
@@ -303,41 +303,6 @@ func (h *idleHistory) reclaimPages(ctx context.Context) error {
 		h.reclaim = count == batch || busy != 0
 	}
 	return err
-}
-
-type IdleHistoryStorage struct {
-	PhysicalBytes uint64 `json:"physical_bytes"`
-	FreePages     uint64 `json:"free_pages"`
-	FreePageBytes uint64 `json:"free_page_bytes"`
-	WALBytes      uint64 `json:"wal_bytes"`
-}
-
-func (q *Queue) readStorageStatus(ctx context.Context, out *Snapshot, files fileStoreObservation) {
-	out.FileStore = files.status(ctx)
-	h := &q.idleHistory
-	h.readMu.RLock()
-	defer h.readMu.RUnlock()
-	if h.db == nil {
-		return
-	}
-	var storage IdleHistoryStorage
-	var pageBytes uint64
-	if h.db.QueryRowContext(ctx, `SELECT freelist_count, page_size
-FROM pragma_freelist_count(), pragma_page_size()`).Scan(&storage.FreePages, &pageBytes) != nil {
-		return
-	}
-	storage.FreePageBytes = storage.FreePages * pageBytes
-	file, err := os.Stat(h.path)
-	if err != nil {
-		return
-	}
-	storage.PhysicalBytes = uint64(file.Size())
-	if wal, err := os.Stat(h.path + "-wal"); err == nil {
-		storage.WALBytes = uint64(wal.Size())
-	} else if !os.IsNotExist(err) {
-		return
-	}
-	out.IdleHistoryStorage = &storage
 }
 
 func (q *Queue) readIdleStatus(ctx context.Context, now time.Time) (*IdleReport, error) {

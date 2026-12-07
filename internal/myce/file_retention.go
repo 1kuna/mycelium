@@ -159,6 +159,9 @@ func (q *Queue) maintainFileExpiry() {
 
 func (q *Queue) expireJobFiles(id string, now time.Time) {
 	j := q.s.Jobs[id]
+	if j == nil {
+		j = q.loadSettledJob(id)
+	}
 	if j == nil || !terminal(j.State) || !hasJobFiles(j) || recoverableFailedCheckpoint(j) {
 		return
 	}

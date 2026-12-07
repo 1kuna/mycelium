@@ -166,14 +166,7 @@ func statusAlertGroups(conditions map[string]healthCondition) []StatusAlertGroup
 // compactInputs decodes the state record and current work only; the machines
 // section adds each host's external memory ring.
 func (g *readGeneration) compactInputs(ctx context.Context, detailMachines bool) (state, error) {
-	allocation := projectionAllocation(ctx)
 	load := func(key string, record *readRecord) (any, error) {
-		if allocation != nil && !record.decoded.Load() {
-			group, _, _ := strings.Cut(key, "/")
-			if err := chargeReadRecord(allocation, group, record); err != nil {
-				return nil, err
-			}
-		}
 		return record.decode(key)
 	}
 	value, err := load("state", readGet(g.root, "state"))

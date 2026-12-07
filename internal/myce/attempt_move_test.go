@@ -291,7 +291,7 @@ func TestPriorityReleaseKeepsQueueOrder(t *testing.T) {
 	clock.Advance(time.Second)
 	front := submit(t, q, spec("production"))
 	if err := q.update(func() error {
-		if stop := priorityStop(q.s.Jobs[run.ID]); stop == nil || stop.Cause != priorityPreemptionCause || stop.Demand != demand.ID {
+		if stop := priorityStop(testJob(q, run.ID)); stop == nil || stop.Cause != priorityPreemptionCause || stop.Demand != demand.ID {
 			return errors.New("the first production job did not request the priority stop")
 		}
 		q.s.Front++

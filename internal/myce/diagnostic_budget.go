@@ -52,7 +52,7 @@ var diagnosticExpansion = uint64(unsafe.Sizeof(FailedTest{})+unsafe.Sizeof(Progr
 func (p *diagnosticReservations) reserve(capacity RetentionCapacity, heap, requested, expansion uint64) (uint64, func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	available := evidenceBudget(capacity, 0, heap)
+	available := spareCapacity(capacity, 0, heap)
 	available -= min(available, p.reserved)
 	grant := min(requested, available/max(1, expansion))
 	bytes := grant * max(1, expansion)

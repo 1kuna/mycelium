@@ -109,15 +109,8 @@ func (q *Queue) detectIncidentHealth() {
 				HealthAlert{Kind: "xpu_repeated_teardown_faults", Host: host, Device: d.ID})
 		}
 	}
-	for id, r := range q.s.Reservations {
-		key := "reservation-never-ready/" + id
-		seen[key] = true
-		q.observeHealth(key, r.active() && r.ReadyAt == nil && !now.Before(r.ExpiresAt), 0,
-			HealthAlert{Kind: "reservation_never_ready", Host: r.Target.Host, Reservation: id, JobID: r.Job})
-	}
 	for key := range q.s.Health.Conditions {
-		if !seen[key] && (strings.HasPrefix(key, "stale-flaps/") || strings.HasPrefix(key, "teardown-faults/") ||
-			strings.HasPrefix(key, "reservation-never-ready/")) {
+		if !seen[key] && (strings.HasPrefix(key, "stale-flaps/") || strings.HasPrefix(key, "teardown-faults/")) {
 			q.observeHealth(key, false, 0, HealthAlert{})
 		}
 	}

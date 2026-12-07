@@ -159,16 +159,16 @@ func TestUpgradeCompatProcess(t *testing.T) {
 		// The previous release maintains no file reference table.
 		previousInput := FileRef{SHA256: strings.Repeat("c", 64), SizeBytes: 3}
 		for _, state := range []string{"queued", "paused", "running", "succeeded", "failed"} {
-			j := q.s.Jobs["rollback-"+state]
+			j := q.retainedJob("rollback-" + state) // A settled job may be read from its row.
 			if j == nil || j.State != state {
 				t.Fatal("reopen lost job or decision", state, j)
 			}
 		}
-		j := q.s.Jobs["rollback-succeeded"]
+		j := q.retainedJob("rollback-succeeded")
 		if j.FinishedAt == nil || j.Attempt != 3 || j.Session != "rollback-session" || j.ReleaseConfirmed || len(q.s.HostReleases) != 1 {
 			t.Fatal("reopen lost terminal timestamp or pending custody", j, q.s.HostReleases)
 		}
-		explicit := q.s.Jobs["rollback-queued"]
+		explicit := q.retainedJob("rollback-queued")
 		spec, err := json.Marshal(explicit.Spec)
 		if err != nil {
 			t.Fatal(err)
@@ -197,7 +197,7 @@ func TestUpgradeCompatProcess(t *testing.T) {
 		} else if string(fields["memory_limit_gb"]) != "2.5" {
 			t.Fatalf("candidate lost the explicit RAM limit: %s", fields["memory_limit_gb"])
 		}
-		if mode == "queue-rollback-open" && q.s.Jobs["rollback-paused"].Reason != "updated by rollback release" {
+		if mode == "queue-rollback-open" && q.retainedJob("rollback-paused").Reason != "updated by rollback release" {
 			t.Fatal("candidate lost a previous-release write")
 		}
 		if mode == "queue-rollback-open" {
@@ -312,6 +312,8 @@ printf '{"myce_checkpoint":{"generation":2},"value":8}' > checkpoint.tmp
 }
 
 func seedUpgradeHistory(q *Queue, now time.Time) {
+	q.mu.Lock() // Background readers may already hold the queue.
+	defer q.mu.Unlock()
 	q.s.WorkObservations = map[string]WorkObservation{}
 	q.s.StorageObservations = map[string]StorageObservation{}
 	// Seed disposable in-process state, never a live database. One ordinary queue
