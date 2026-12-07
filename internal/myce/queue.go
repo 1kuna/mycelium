@@ -1070,15 +1070,8 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 
 		j = &copy
 		if s.RequireTarget || nativeNetworkRequired(j) {
-			if ok, reason := q.qualifiedTarget(j); !ok {
+			if ok, reason := runsSomewhere(q.planVerdict(j)); !ok {
 				return &HTTPError{Status: 409, Code: "no_qualified_target", Message: reason + "; intent retained locally"}
-			}
-		}
-		// require_target already checked permanent capacity and project policy;
-		// do not reclassify temporary holds through the legacy capacity diagnostic.
-		if !s.RequireTarget {
-			if e := q.validateProjectCapacity(j); e != nil {
-				return rejectFieldRule("job_capacity_invalid", e)
 			}
 		}
 		if s.FanOut != nil {
@@ -1447,6 +1440,7 @@ func (q *Queue) maintainPass(plan bool) {
 		q.observePlacementHealth(plan, facts.snapshot)
 		q.revokePreparations(plan)
 		q.applyStops(plan)
+		q.failDeadEnds(plan)
 	}
 	q.settleMaintenance()
 }
@@ -1488,7 +1482,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		q.applyRequestHealth(traffic)
 		q.observeHealth("queue-files", !fileAvailable, delay, HealthAlert{Kind: "checkpoint_store_unavailable", Store: "queue-file-store"})
 		q.maintain()
-		q.maintainDeadEndWaits()
 		q.settleMaintenance()
 		if q.simulation {
 			return nil

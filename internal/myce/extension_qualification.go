@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,13 +14,6 @@ import (
 type ExtensionQualificationPlan struct {
 	Machine string          `json:"machine"`
 	Report  ExtensionReport `json:"report"`
-}
-
-func nativeQualificationProbe(candidate *Job) Job {
-	probe := *candidate
-	probe.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: candidate.Spec.workType()}
-	probe.Spec.FanOut, probe.FanOut = nil, nil
-	return probe
 }
 
 func automaticExtensionCheck(j *Job) *ExtensionReport {
@@ -175,30 +167,6 @@ func (q *Queue) qualificationCheckJob(key string) *Job {
 		return record.Job
 	}
 	return q.s.Jobs[record.JobID]
-}
-
-func (q *Queue) qualificationCheckFailure(machine string, r ExtensionReport) *NativeCheckFailure {
-	if !strings.HasPrefix(r.CheckID, "auto-") || r.CheckState != "failed" {
-		return nil
-	}
-	j := q.qualificationCheckJob(r.CheckID)
-	if j == nil || j.State != "failed" || (j.Attempt != 0 && j.Machine != machine) {
-		return nil
-	}
-	if check := automaticExtensionCheck(j); check == nil || extensionReportIdentity(*check) != extensionReportIdentity(r) {
-		return nil
-	}
-	failure := NativeCheckFailure{JobID: j.ID, Attempt: j.Attempt}
-	for _, f := range j.NativeCheckFailures {
-		if f.JobID == j.ID && f.Attempt == j.Attempt {
-			failure = f
-			break
-		}
-	}
-	if failure.Code == "" && j.ExecutionCause != nil && j.ExecutionCause.Class == "command_exit" {
-		failure.Code = "command_exit"
-	}
-	return &failure
 }
 
 // The base key, or a successor whose every predecessor has no native verdict.
@@ -577,159 +545,4 @@ func (w Worker) reconcileExtensionQualification(ctx context.Context, plan Extens
 		report.CheckState = "releasing"
 	}
 	return errors.Join(err, writeExtensionReports(w.ExtensionRoot, e, r.Platform, reports))
-}
-
-// extensionDeadEnd names a qualification or coverage condition only the
-// consumer can change: no compatible variant on any known host, or every
-// compatible variant lacks a native check/baseline or has a failed verdict.
-// Pending preparation, pending or cancelled checks and unknown inventory are
-// the queue's own work and stay waits.
-func (q *Queue) extensionDeadEnd(j *Job) (string, []NativeCheckFailure) {
-	if !j.Spec.extensionJob() || len(j.Extensions) == 0 {
-		return "", nil
-	}
-	for _, name := range j.Spec.AllowedMachines {
-		if q.s.Machines[name] == nil {
-			return "", nil // a named worker may still join
-		}
-	}
-	var dead []string
-	var failures []NativeCheckFailure
-	compatible := false
-	fleet := map[string]bool{}
-	for _, owner := range q.s.Machines {
-		if owner.Replacement != nil || !q.jobAllowsMachine(j, owner.ID) {
-			continue
-		}
-		if owner.CapabilityProfile == nil {
-			return "", nil // unknown OS/arch cannot rule out a variant
-		}
-		for _, t := range possibleTargets(owner) {
-			fleet[targetLabel(t)] = true
-		}
-		for _, m := range q.machineTargets(owner) {
-			for _, candidate := range extensionJobs(j, m, false) {
-				e := candidate.Extensions[0]
-				if j.Spec.Resumable && !e.Resumable {
-					continue
-				}
-				compatible = true
-				why, failure := q.qualificationDeadEnd(candidate, e, m, owner)
-				if why == "" {
-					return "", nil
-				}
-				dead = append(dead, why)
-				if failure != nil {
-					failures = append(failures, *failure)
-				}
-			}
-		}
-	}
-	if compatible {
-		slices.Sort(dead)
-		slices.SortFunc(failures, func(a, b NativeCheckFailure) int { return strings.Compare(a.JobID, b.JobID) })
-		return dead[0], slices.Compact(failures)
-	}
-	if len(fleet) == 0 {
-		return "", nil
-	}
-	var declared []string
-	for _, e := range j.Extensions {
-		if j.Spec.Resumable && !e.Resumable {
-			continue
-		}
-		if len(e.Variants) == 0 {
-			for _, p := range e.platforms() {
-				for label := range fleet {
-					if strings.HasSuffix(label, "/"+p) {
-						return "", nil // a legacy implementation can serve a known host whose device is absent now
-					}
-				}
-				declared = append(declared, "*/*/"+p)
-			}
-		}
-		for _, v := range e.Variants {
-			label := targetLabel(v.Target)
-			if fleet[label] {
-				return "", nil // the host is known; its device may report again
-			}
-			declared = append(declared, label)
-		}
-	}
-	known := make([]string, 0, len(fleet))
-	for label := range fleet {
-		known = append(known, label)
-	}
-	slices.Sort(known)
-	if darwinDeveloperToolsRequired(j) {
-		return "dead end: " + darwinToolsReason + "; action: " + darwinToolsAction, nil
-	}
-	return fmt.Sprintf("dead end: no registered implementation matches a known host (declared %s; hosts offer %s); action: register a variant for one of the offered targets and resubmit", strings.Join(placementStrings(declared), ", "), strings.Join(known, ", ")), nil
-}
-
-// Targets a host can offer even while a device is briefly unreported.
-func possibleTargets(owner *Machine) []ExecutionTarget {
-	base := machineTarget(owner)
-	platforms := []string{"cpu", owner.GPU}
-	for _, d := range owner.Devices {
-		platforms = append(platforms, d.Platform)
-	}
-	for _, a := range owner.CapabilityProfile.Accelerators {
-		platforms = append(platforms, a.Type)
-	}
-	var out []ExecutionTarget
-	for _, p := range platforms {
-		if p != "" {
-			out = append(out, ExecutionTarget{OS: base.OS, Arch: base.Arch, Platform: p})
-		}
-	}
-	return out
-}
-
-func (q *Queue) qualificationDeadEnd(j *Job, e Extension, m, owner *Machine) (string, *NativeCheckFailure) {
-	if qualifiedExtension(j, m) != nil {
-		return "", nil
-	}
-	view, ok := e.forMachine(m)
-	if !ok {
-		return "", nil
-	}
-	work, label := j.Spec.workType(), e.Name+"@"+e.Version
-	target := targetLabel(machineTarget(m))
-	if len(view.Check) == 0 {
-		return fmt.Sprintf("dead end: %s declares no native check for %s on %s, so it cannot be qualified; action: add a check command and baselines[%s], register a new version and resubmit", label, work, target, work), nil
-	}
-	if _, ok := view.baseline(work, m.GPU); !ok {
-		return fmt.Sprintf("dead end: %s declares no native baseline for %s on %s, so it cannot be qualified; action: add baselines[%s], register a new version and resubmit", label, work, target, work), nil
-	}
-	if !q.inventoryFresh(owner) || workerCapabilityHold(j.Spec, m) != nil {
-		return "", nil
-	}
-	// The queue's exact native check needs the variant's resource floors too.
-	// Compare permanent capacity, never another job's current reservations.
-	if m.CapabilityProfile.LogicalCPUs > 0 && m.CapabilityProfile.SystemMemoryBytes > 0 && inventoryWaitingReason(m) == "" && m.MemoryError == "" {
-		capacity := q.qualificationCapacity(m)
-		probe := nativeQualificationProbe(j)
-		if _, wait := q.qualificationPlacement(&probe, &capacity); wait.Kind != "" {
-			return "dead end: no known host can fit the native check's resource requirements; action: reduce its resource requirements or provide a capable host and resubmit", nil
-		}
-	}
-	for _, r := range m.ExtensionReports {
-		if r.Work != work || r.Digest != e.Digest || !matchingExtensionReport(e, m, r) {
-			continue
-		}
-		auto := strings.HasPrefix(r.CheckID, "auto-")
-		if auto && r.CheckState == "failed" && !q.automaticCheckRetryable(m.ID, r) || !auto && r.CheckID != "" && strings.HasPrefix(r.Reason, "check failed") {
-			// An observed tool absence can be repaired on this same target.
-			// Keep the dependent job queued while the recorded verdict stands.
-			if m.toolInventory != nil || m.ToolInventory != nil {
-				if tools, _ := darwinQualificationTools(j, m); tools != "" {
-					return "", nil
-				}
-			}
-			return fmt.Sprintf("dead end: the native check for %s failed on %s (%s); action: fix the implementation or its check, register a new version and resubmit", label, hostID(m), r.Reason), q.qualificationCheckFailure(m.ID, r)
-		}
-		return "", nil
-	}
-	return "", nil
 }

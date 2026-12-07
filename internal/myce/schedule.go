@@ -11,7 +11,8 @@ func (q *Queue) fitsWithoutHostMemory(j *Job, m *Machine, memory float64) bool {
 	return false
 }
 func (q *Queue) fitsResources(j *Job, m *Machine, memory float64) bool {
-	return q.fitsResourcesChecked(j, m, memory, nil)
+	return sharedHostJobFits(j, m) && sharedInputCacheReason(j.Spec, m, j.State != "queued") == "" &&
+		q.diskHeadroomReason(j, m) == "" && fitsTargetResources(j, m, memory)
 }
 
 // Memory sizing changes only the memory vector/envelope. These structural
@@ -24,41 +25,33 @@ func memorySizingTargetShapeFits(j *Job, m *Machine) bool {
 	return jobTargetShapeMatches(j, m) && deviceAllowed(j, m) && j.Spec.platformFits(m.GPU)
 }
 
-// A nil report retains short-circuit dispatch/launch evaluation. Qualification
-// collects failures from these very same checks, without a second fit path.
-func (q *Queue) fitsResourcesChecked(j *Job, m *Machine, memory float64, report *targetFit) bool {
-	return report.check(sharedHostJobFits(j, m), "shared host profile") &&
-		report.check(sharedInputCacheReason(j.Spec, m, j.State != "queued") == "", "shared input cache") &&
-		report.check(q.diskHeadroomReason(j, m) == "", "disk headroom") &&
-		fitsTargetResourcesChecked(j, m, memory, report)
-}
-
 // Shared target eligibility without the disk check. Storage diagnostics must
 // evaluate a shortage instead of discarding its host because of that shortage.
-func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targetFit) bool {
-	return report.check(!deviceFaultHostExcluded(j, m), "previous accelerator fault on this host") &&
-		report.check(toolsFit(j, m), "tools") &&
-		report.check(groupFits(j, m), "card group") &&
-		report.check(jobTargetMatches(j, m), "target") &&
-		report.check(nativeNetworkFits(j, m), "native network isolation") &&
-		report.check(j.MemoryEnvelope == nil || j.MemoryEnvelope.Refusal == "", "memory envelope") &&
-		report.check(!m.Recovering, "recovering") &&
-		report.check(deviceAllowed(j, m), "device") &&
-		report.check(j.Spec.Needs.cpuOnly() || m.GPU != "cpu" || j.Spec.cpuFallback(), "platform") &&
-		report.check(cpuFits(j, m), "cores") &&
-		report.check(!cancelled(j), "cancelled") &&
-		report.check(!availabilityBlocked(m), "availability") &&
-		report.check(capabilityFits(j, m), "hardware capacity") &&
-		report.check(extensionCanRun(j, m), "extension") &&
-		report.check(j.Spec.Needs.cpuOnly() || inventoryWaitingReason(m) == "", "device inventory") &&
-		report.check(j.Spec.Needs.cpuOnly() || m.MemoryError == "", "GPU memory telemetry") &&
-		report.check(!m.Gone, "gone") && report.check(!m.Leaving, "leaving") &&
-		report.check(!needsNASCheckpoint(j) || !m.CheckpointUnavailable, "checkpoint") &&
-		report.check(memory >= j.Spec.Needs.MemoryGB, "GPU memory") &&
-		report.check(machineAllowed(j.Spec.AllowedMachines, m.ID) || !j.Spec.hardHostPin(), "allow-list") &&
-		report.check(!contains(j.Spec.ExcludedMachines, m.ID) || !j.Spec.hardHostPin(), "excluded_machines") &&
-		report.check(j.Spec.platformFits(m.GPU), "platform") &&
-		report.check(environmentCanRun(j, m), "environment")
+func fitsTargetResources(j *Job, m *Machine, memory float64) bool {
+	return !deviceFaultHostExcluded(j, m) &&
+		toolsFit(j, m) &&
+		groupFits(j, m) &&
+		jobTargetMatches(j, m) &&
+		nativeNetworkFits(j, m) &&
+		(j.MemoryEnvelope == nil || j.MemoryEnvelope.Refusal == "") &&
+		!m.Recovering &&
+		deviceAllowed(j, m) &&
+		(j.Spec.Needs.cpuOnly() || m.GPU != "cpu" || j.Spec.cpuFallback()) &&
+		cpuFits(j, m) &&
+		!cancelled(j) &&
+		!availabilityBlocked(m) &&
+		capabilityFits(j, m) &&
+		extensionCanRun(j, m) &&
+		(j.Spec.Needs.cpuOnly() || inventoryWaitingReason(m) == "") &&
+		(j.Spec.Needs.cpuOnly() || m.MemoryError == "") &&
+		!m.Gone &&
+		!m.Leaving &&
+		(!needsNASCheckpoint(j) || !m.CheckpointUnavailable) &&
+		memory >= j.Spec.Needs.MemoryGB &&
+		(machineAllowed(j.Spec.AllowedMachines, m.ID) || !j.Spec.hardHostPin()) &&
+		(!contains(j.Spec.ExcludedMachines, m.ID) || !j.Spec.hardHostPin()) &&
+		j.Spec.platformFits(m.GPU) &&
+		environmentCanRun(j, m)
 }
 
 // Spread across cards only work that no single card of the host can hold.

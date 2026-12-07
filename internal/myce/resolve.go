@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,25 +38,17 @@ type ResolveReport struct {
 	Notes       []string           `json:"notes"`
 }
 
-type ResolveEnvironment struct {
-	Key     string `json:"key"`
-	Backend string `json:"backend"`
-	State   string `json:"state"`
-}
-
 type ResolveTarget struct {
 	session       string
 	freshUntil    time.Time
 	cachedInputs  map[string]bool
 	nasInspection bool
-	Environment   *ResolveEnvironment `json:"environment,omitempty"`
-	NASInputs     []ResolveNASInput   `json:"nas_inputs,omitempty"`
-	Machine       string              `json:"machine"`
-	Target        ExecutionTarget     `json:"target"`
-	Freshness     string              `json:"freshness"`
-	Eligible      bool                `json:"eligible"`
-	Qualification string              `json:"qualification,omitempty"`
-	Reason        string              `json:"reason"`
+	NASInputs     []ResolveNASInput `json:"nas_inputs,omitempty"`
+	Machine       string            `json:"machine"`
+	Target        ExecutionTarget   `json:"target"`
+	Freshness     string            `json:"freshness"`
+	Eligible      bool              `json:"eligible"`
+	Reason        string            `json:"reason"`
 }
 
 // ResolveFinding names the field, the side that cannot see or run it
@@ -117,7 +110,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		}
 	}
 	r := ResolveReport{ObservedAt: view.clock.Now(), Resolved: []string{}, Targets: []ResolveTarget{}, Findings: []ResolveFinding{}, Notes: []string{
-		"Read-only: no job, upload, build, reservation or placement change. Eligibility uses permanent capacity; current load decides when work starts. Submission revalidates everything.",
+		"Read-only: no job, upload, build, reservation or placement change. A target is eligible unless the plan rules it out; its reason is why the job would wait there now. Submission revalidates everything.",
 	}}
 	q.resolveFileInputs(ctx, req, &r)
 	if plainMemoryWork(s) && s.Needs.Memory == "auto" && s.ProfileMemory == "" {
@@ -192,7 +185,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		r.Findings = append(r.Findings, ResolveFinding{Field: "environment.platforms", Side: "queue", Problem: "the environment has no recipe for the platform this job's needs select", Fix: "Add a recipe for that platform (for CPU work, a cpu recipe), or change needs to match an existing recipe."})
 	}
 	plan, _ := view.placementPlan(j)
-	r.Targets = view.resolveTargets(j, plan.Waiting)
+	r.Targets = view.resolveTargets(j, plan.Here[j.ID])
 	if !s.extensionJob() {
 		sets := map[string]map[string]EnvironmentRecipe{}
 		if s.Environment.Key() != "" {
@@ -231,8 +224,9 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if len(s.AllowedMachines) > 0 && !hardPlacementReason(s.RequirementReasons["host"]) && workerLocalPlacementPath(s) != "" {
 		probe := *j
 		probe.Spec.AllowedMachines, probe.Spec.ExcludedMachines = nil, nil
+		unpinned, _ := view.placementPlan(&probe)
 		var extra []string
-		for _, t := range view.resolveTargets(&probe, plan.Waiting) {
+		for _, t := range view.resolveTargets(&probe, unpinned.Here[probe.ID]) {
 			if t.Eligible && !s.matchesHostPin(t.Machine) {
 				extra = append(extra, t.Machine)
 			}
@@ -340,102 +334,33 @@ func (q *Queue) resolveRecipes(s Spec, r *ResolveReport) (map[string]Environment
 	return recipes, sidecars, true
 }
 
-// resolveTargets reports the closest fit per target. Stale inventory is
-// unknown rather than eligible.
-func (q *Queue) resolveTargets(j *Job, waits map[string]placement.Reason) []ResolveTarget {
-	best := map[string]targetFit{}
-	rows := map[string]*ResolveTarget{}
-	q.evaluateTargets(j, func(fit targetFit, candidate *Job, m *Machine) bool {
-		if j.Spec.Needs.cpuOnly() && m.Device != "" {
-			return true
-		}
-		if old, ok := best[fit.key]; ok && !fit.better(old) {
-			return true
-		}
-		best[fit.key] = fit
+// resolveTargets is the plan's verdict for the job on each machine: eligible
+// unless the plan rules the machine out, with the plan's reason it would
+// wait there now.
+func (q *Queue) resolveTargets(j *Job, here map[string]placement.Reason) []ResolveTarget {
+	out := make([]ResolveTarget, 0, len(here))
+	now := q.clock.Now()
+	for _, id := range slices.Sorted(maps.Keys(here)) {
+		m, why := q.s.Machines[id], here[id]
 		target := machineTarget(m)
 		if j.Spec.Needs.cpuOnly() {
 			target.Platform = "cpu"
 		}
-		row := &ResolveTarget{Machine: m.ID, Target: portabilityTarget(target), Freshness: "fresh", Eligible: fit.failures == 0}
-		if key := environmentKey(candidate, m); key != "" {
-			state := "prepare-needed"
-			if environmentReady(candidate, m) {
-				state = "ready"
-			}
-			r := candidate.EnvironmentRecipes[m.GPU]
-			if extension := qualifiedExtension(candidate, m); extension != nil {
-				if recipe, ok := extensionRecipe(*extension, m); ok {
-					r = recipe
-				}
-			}
-			backend := r.Backend
-			if backend == "" {
-				if r.LockFile != "" {
-					backend = "uv"
-				} else if r.Key != "" {
-					backend = "binary"
-				} else {
-					backend = "worker-advertised"
-				}
-			}
-			row.Environment = &ResolveEnvironment{Key: key, Backend: backend, State: state}
+		row := ResolveTarget{Machine: id, Target: portabilityTarget(target), Freshness: "fresh", Eligible: !why.Rules(), Reason: "eligible",
+			session: m.Session, freshUntil: q.lastContact(m, now).Add(q.workerArrivalAllowance(m)),
+			nasInspection: !storageRootUnavailable(m, "checkpoint"), cachedInputs: map[string]bool{}}
+		if why.Kind != "" {
+			row.Reason = why.String()
 		}
-		if row.Eligible {
-			row.Reason = "eligible"
-			if j.Spec.Environment.Key() != "" {
-				if environmentReady(candidate, m) {
-					row.Reason += "; environment prepared"
-				} else {
-					row.Reason += "; environment prepare-needed (built before first launch)"
-				}
-			}
-		} else {
-			row.Reason = q.targetFitReason(fit.first, candidate, m)
-		}
-		row.nasInspection = !storageRootUnavailable(m, "checkpoint")
-		row.cachedInputs = map[string]bool{}
 		for _, key := range m.CachedSharedInputs {
 			row.cachedInputs[key] = true
 		}
-		live := q.s.Machines[m.ID]
-		if live != nil {
-			row.session = live.Session
-			row.freshUntil = q.lastContact(live, q.clock.Now()).Add(q.workerArrivalAllowance(live))
-		}
-		if live == nil || live.LastSeen.IsZero() {
+		if m.LastSeen.IsZero() {
 			row.Freshness = "unknown"
-		} else if !q.workerFresh(live, q.clock.Now()) {
+		} else if !q.workerFresh(m, now) {
 			row.Freshness = "stale"
 		}
-		if row.Freshness != "fresh" && row.Eligible {
-			row.Eligible, row.Reason = false, "unknown: worker inventory "+row.Freshness
-		}
-		if j.Spec.extensionJob() {
-			switch {
-			case row.Freshness != "fresh":
-				row.Qualification = "unknown"
-			case row.Eligible:
-				row.Qualification = "ready"
-			case fit.first == "extension":
-				row.Qualification, row.Reason = q.resolveQualification(j, m, waits)
-			default:
-				row.Qualification = "unavailable"
-			}
-		}
-		if row.Environment != nil {
-			if row.Freshness != "fresh" {
-				row.Environment.State = "unknown"
-			} else if !row.Eligible && row.Environment.State != "ready" {
-				row.Environment.State = "blocked"
-			}
-		}
-		rows[fit.key] = row
-		return true
-	})
-	out := make([]ResolveTarget, 0, len(rows))
-	for _, key := range sortedPortabilityKeys(rows) {
-		out = append(out, *rows[key])
+		out = append(out, row)
 	}
 	return out
 }

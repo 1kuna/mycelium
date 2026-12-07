@@ -242,7 +242,7 @@ func TestAPIJobReplyRedactsExecutionPayload(t *testing.T) {
 	}
 	m := machine("worker", "fake")
 	m.EnvironmentReports = []EnvironmentReport{
-		{Key: recipe, State: "uploading", FailureKind: "deterministic", Error: "lockfile is not up-to-date: /private/worker.lock", Log: "private-build-log"},
+		{Key: recipe, State: "uploading", FailureKind: "transient", Error: "lockfile is not up-to-date: /private/worker.lock", Log: "private-build-log"},
 		{Key: "private-worker-key", State: "building"},
 	}
 	check(t, q, m, nil)
@@ -307,7 +307,7 @@ func TestAPIJobReplyRedactsExecutionPayload(t *testing.T) {
 		t.Fatalf("queue filled the CLI's local field: %+v", compactStatus.Local)
 	}
 	for path, data := range map[string]string{"/": statusViewResponse(t, q, "/"), "/api/status": compact, "wait": statusViewResponse(t, q, receipt+"?view=wait")} {
-		if !strings.Contains(data, "environment preparation failed") {
+		if !strings.Contains(data, "environment preparation") {
 			t.Errorf("%s lost the preparation failure reason", path)
 		}
 		for _, private := range []string{recipe, "/private/worker.lock", "private-build-log", "private-worker-key", "private-token", "private-input"} {
