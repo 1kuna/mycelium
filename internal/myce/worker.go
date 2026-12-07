@@ -1381,7 +1381,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		memoryAttempt.payloadStartedAt = payloadStartedAt
 	}
 	p.resources = w.observeResources(p, memoryAttempt, resourceLaunch)
-	finishMemory := w.observeAttemptMemory(memoryAttempt, j, func() []int { return []int{cmd.Process.Pid} }, p)
+	finishMemory := w.observeAttemptMemory(memoryAttempt, j, p)
 	finishDisk := w.watchPayloadDisk(p, s.dir)
 	go func() {
 		if extensionRelease != nil {

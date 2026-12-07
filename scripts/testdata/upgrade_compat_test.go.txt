@@ -484,7 +484,6 @@ func upgradeWorker(t *testing.T, ctx context.Context, root string) {
 	workerDeviceFaultSource = func() DeviceFaultSource { return nil }
 	workerMemoryRSS = nil
 	workerProcessMemory = nil
-	workerLivenessCPU = nil
 	extensionIdentityProbe = func() MachineProbe {
 		return MachineProbe{Files: fstest.MapFS{}, Command: func(context.Context, string, ...string) ([]byte, error) { return []byte("fixture"), nil }}
 	}

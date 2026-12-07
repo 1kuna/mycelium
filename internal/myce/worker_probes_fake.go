@@ -61,7 +61,6 @@ func init() {
 		return &processMemoryProbe{OwnedResident: func(map[int]string) (uint64, int, error) { return 0, 1, nil }}
 	}
 	workerMemoryRSS = nil
-	workerLivenessCPU = nil
 	workerIOPressure = func(clock Clock) *IOPressure {
 		return &IOPressure{SampledAt: clock.Now(), Some: &PressureStall{TotalUS: 1234}, Full: &PressureStall{}}
 	}

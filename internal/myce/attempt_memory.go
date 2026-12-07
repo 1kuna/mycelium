@@ -174,31 +174,7 @@ type processMemoryProbe struct {
 	// one pass. Metal buffers appear in the footprint and not in RSS. Nil
 	// where it cannot be read.
 	OwnedFootprint func(map[int]string) (footprint, resident uint64, members int, err error)
-	// Resident bytes summed over live members of the process groups, and how
-	// many members were found.
-	Resident func(groups map[int]bool) (uint64, int, error)
-	Pressure func(context.Context) (*gpuHostState, error)
-}
-
-func processGroupResident(out []byte, groups map[int]bool) (uint64, int, error) {
-	var total uint64
-	members := 0
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 3 {
-			continue
-		}
-		pgid, e1 := strconv.Atoi(fields[1])
-		kib, e2 := strconv.ParseUint(fields[2], 10, 64)
-		if e1 != nil || e2 != nil {
-			return 0, 0, errors.New("invalid process inventory")
-		}
-		if groups[pgid] {
-			total += kib << 10
-			members++
-		}
-	}
-	return total, members, nil
+	Pressure       func(context.Context) (*gpuHostState, error)
 }
 
 // Without cgroups (macOS), reuse the birth-fenced cleanup session boundary.
@@ -206,13 +182,7 @@ func processGroupResident(out []byte, groups map[int]bool) (uint64, int, error) 
 // waited process. Shared pages count once per process; compression, deliberate
 // session escape and spikes between observations prevent a hard bound. Host pressure rejects this sample's learning, but cannot
 // attribute the cause to this attempt or invalidate other hosts' learned peaks.
-type attemptMemorySampleSink func(start, at time.Time, sample *AttemptMemoryPeak, period time.Duration, device bool)
-
-func (w Worker) observeProcessMemoryWith(groups func() []int, sink attemptMemorySampleSink, attempts ...*process) func() *AttemptMemoryPeak {
-	var attempt *process
-	if len(attempts) > 0 {
-		attempt = attempts[0]
-	}
+func (w Worker) observeProcessMemory(attempt *process) func() *AttemptMemoryPeak {
 	probe := w.processMemory
 	clock := w.Clock
 	if clock == nil {
@@ -221,22 +191,16 @@ func (w Worker) observeProcessMemoryWith(groups func() []int, sink attemptMemory
 	var peak *AttemptMemoryPeak
 	var growth processMemoryGrowth
 	var guard rssGuard
-	if attempt != nil {
-		guard.limit, _ = w.jobCeilingBytes(attempt.job)
-	}
-	footprint := attempt != nil && probe.OwnedFootprint != nil
-	var immediate immediateMemoryStop
-	if attempt != nil {
-		attempt.shadowMemory.platform = shadowPlatform(w, attempt.job, false)
-		immediate = w.immediateRAMStop(attempt.job)
-	}
+	guard.limit, _ = w.jobCeilingBytes(attempt.job)
+	footprint := probe.OwnedFootprint != nil
+	attempt.shadowMemory.platform = shadowPlatform(w, attempt.job, false)
+	immediate := w.immediateRAMStop(attempt.job)
 	ctx, cancel := context.WithCancel(context.Background())
 	sample := func(enforce bool) {
-		started := clock.Now()
 		var bytes uint64
 		var members int
 		var err error
-		if attempt != nil && (footprint || probe.OwnedResident != nil) {
+		if footprint || probe.OwnedResident != nil {
 			roots := attempt.rssRoots()
 			quality := "owned_session_rss"
 			if footprint {
@@ -251,39 +215,20 @@ func (w Worker) observeProcessMemoryWith(groups func() []int, sink attemptMemory
 					guard.exceeded = attempt.stopRSS(clock.Now(), roots, e)
 				}
 			}
-		} else if probe.Resident != nil {
-			if sink != nil && attempt != nil {
-				bytes, members, err = verifiedProcessGroupResident(probe, attempt.rssRoots(), processBirth)
-			} else {
-				ids := map[int]bool{}
-				for _, id := range groups() {
-					if id > 0 {
-						ids[id] = true
-					}
-				}
-				bytes, members, err = probe.Resident(ids)
-			}
 		}
 		if err != nil || members == 0 {
 			growth = processMemoryGrowth{}
-			if attempt != nil {
-				if enforce {
-					attempt.shadowMemory.observe(clock.Now(), nil, nil, processMemorySamplePeriod)
-				}
-				attempt.rssMemory.Store(nil)
+			if enforce {
+				attempt.shadowMemory.observe(clock.Now(), nil, nil, processMemorySamplePeriod)
 			}
-			if sink != nil && enforce {
-				sink(started, clock.Now(), &AttemptMemoryPeak{}, processMemorySamplePeriod, false)
-			}
+			attempt.rssMemory.Store(nil)
 			return
 		}
 		at := clock.Now()
 		gb := float64(bytes) / (1 << 30)
 		margin := growth.observe(at, gb)
-		if attempt != nil {
-			attempt.rssMemory.Store(&processResidentSample{gb: gb, growth: margin, rate: growth.rate, at: at, observed: growth.horizon > 0})
-		}
-		if attempt != nil && (footprint || attempt.shadowMemory.platform == shadowSynthetic) {
+		attempt.rssMemory.Store(&processResidentSample{gb: gb, growth: margin, rate: growth.rate, at: at, observed: growth.horizon > 0})
+		if footprint || attempt.shadowMemory.platform == shadowSynthetic {
 			attempt.shadowMemory.observe(at, &gb, nil, processMemorySamplePeriod)
 			if enforce && footprint {
 				immediate.sample(ctx, clock, attempt, attempt.shadowMemory.state.Load().RAM)
@@ -292,9 +237,6 @@ func (w Worker) observeProcessMemoryWith(groups func() []int, sink attemptMemory
 		next := &AttemptMemoryPeak{HostGB: &gb, Source: processGroupMemorySource, GrowthGB: &margin, Constrained: guard.exceeded}
 		if footprint {
 			next.DeviceSource = ownedFootprintSource
-		}
-		if sink != nil && enforce {
-			sink(started, at, next, processMemorySamplePeriod, false)
 		}
 		peak = sampledMemoryPeak(peak, next)
 	}
@@ -318,9 +260,7 @@ func (w Worker) observeProcessMemoryWith(groups func() []int, sink attemptMemory
 			cancel()
 			<-done
 			sample(false)
-			if attempt != nil {
-				peak = attempt.shadowMemory.finishPeak(peak, clock.Now(), processMemorySamplePeriod)
-			}
+			peak = attempt.shadowMemory.finishPeak(peak, clock.Now(), processMemorySamplePeriod)
 		})
 		return peak
 	}
@@ -346,20 +286,12 @@ func withExitMaxRSS(peak *AttemptMemoryPeak, state *os.ProcessState) *AttemptMem
 
 // Sample only processes inside this exact attempt. Driver/device totals include
 // other workloads and cannot serve as job peaks. Sampling is a lower bound.
-// groups names the attempt's process groups for hosts without cgroups.
-func (w Worker) observeAttemptMemory(a *memoryAttempt, j Job, groups func() []int, attempts ...*process) func() *AttemptMemoryPeak {
-	return w.observeAttemptMemoryEvery(a, j, groups, deviceMemorySamplePeriod, attempts...)
-}
-
-func (w Worker) observeAttemptMemoryEvery(a *memoryAttempt, j Job, groups func() []int, devicePeriod time.Duration, attempts ...*process) func() *AttemptMemoryPeak {
-	return w.observeAttemptMemoryWith(a, j, groups, devicePeriod, nil, attempts...)
-}
-
-func (w Worker) observeAttemptMemoryWith(a *memoryAttempt, j Job, groups func() []int, devicePeriod time.Duration, sink attemptMemorySampleSink, attempts ...*process) func() *AttemptMemoryPeak {
+// Without a cgroup, the attempt's owned process tree is sampled instead.
+func (w Worker) observeAttemptMemory(a *memoryAttempt, j Job, attempt *process) func() *AttemptMemoryPeak {
 	deviceTelemetry := !j.Spec.Needs.cpuOnly() && backendFor(w.Machine.GPU).attemptMemory != nil
 	if a == nil {
-		if w.processMemory != nil && groups != nil {
-			return w.observeProcessMemoryWith(groups, sink, attempts...)
+		if w.processMemory != nil {
+			return w.observeProcessMemory(attempt)
 		}
 		if deviceTelemetry {
 			return func() *AttemptMemoryPeak { return &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryNoCgroup} }
@@ -374,8 +306,8 @@ func (w Worker) observeAttemptMemoryWith(a *memoryAttempt, j Job, groups func() 
 	var shadow *shadowFootprintSampler
 	var immediateRAM immediateMemoryStop
 	var cardStops map[string]immediateMemoryStop
-	if len(attempts) != 0 && attempts[0] != nil {
-		shadow = &attempts[0].shadowMemory
+	if attempt != nil {
+		shadow = &attempt.shadowMemory
 		shadow.platform = shadowPlatform(w, j, true)
 		immediateRAM = w.immediateRAMStop(j)
 		for _, d := range w.boundCards() {
@@ -402,7 +334,6 @@ func (w Worker) observeAttemptMemoryWith(a *memoryAttempt, j Job, groups func() 
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				start := clock.Now()
 				sample := a.peak()
 				if shadow != nil {
 					deviceAt := shadow.deviceAt
@@ -412,34 +343,25 @@ func (w Worker) observeAttemptMemoryWith(a *memoryAttempt, j Job, groups func() 
 					}
 					shadow.observe(clock.Now(), host, a.device.Load(), attemptMemorySamplePeriod)
 					reading := shadow.state.Load()
-					if !immediateRAM.sample(ctx, clock, attempts[0], reading.RAM) && shadow.deviceAt.After(deviceAt) {
+					if !immediateRAM.sample(ctx, clock, attempt, reading.RAM) && shadow.deviceAt.After(deviceAt) {
 						for id, stop := range cardStops {
 							card := reading.Card
 							if len(reading.Cards) != 0 || len(w.selectedDevices) > 1 {
 								card = reading.Cards[id]
 							}
-							if stop.sample(ctx, clock, attempts[0], card) {
+							if stop.sample(ctx, clock, attempt, card) {
 								break
 							}
 						}
 					}
 				}
 				peak = sampledMemoryPeak(peak, sample)
-				if sink != nil {
-					if sample == nil {
-						sample = &AttemptMemoryPeak{}
-					}
-					sink(start, clock.Now(), sample, attemptMemorySamplePeriod, false)
-				}
 			}
 		}
 	}()
 	var device <-chan deviceMemoryResult
 	if deviceTelemetry {
-		device = w.observeDeviceMemoryWith(ctx, func() (map[int]bool, map[int]bool, error) {
-			ids := map[int]bool{}
-			return ids, nil, a.processIDs(ids)
-		}, a.fs, devicePeriod, clock, a, sink)
+		device = w.observeDeviceMemory(ctx, a, clock)
 	}
 	var once sync.Once
 	return func() *AttemptMemoryPeak {
@@ -496,38 +418,36 @@ const (
 	ownedFootprintSource  = "owned phys_footprint"
 )
 
-// The bool reports another process on the attempt's CUDA device.
-func (w Worker) attemptDeviceMemoryReading(ctx context.Context, ids map[int]bool, fs memoryFS, resident *float64, known ...map[int]bool) (float64, bool, error) {
+func (w Worker) attemptDeviceMemoryReading(ctx context.Context, ids map[int]bool, fs memoryFS) (float64, error) {
 	if len(w.selectedDevices) > 1 {
-		return 0, false, errAttemptMemoryUnsupported // One card's sample cannot describe a multi-card attempt.
+		return 0, errAttemptMemoryUnsupported // One card's sample cannot describe a multi-card attempt.
 	}
 	if sample := backendFor(w.Machine.GPU).attemptMemory; sample != nil {
-		return sample(w, ctx, ids, fs, resident, known...)
+		return sample(w, ctx, ids, fs)
 	}
-	return 0, false, errAttemptMemoryUnsupported
+	return 0, errAttemptMemoryUnsupported
 }
 
 // N/A rows for the attempt's own processes mean "listed, not reported" (some
 // unified-memory drivers); a partial sum would undercount, so none is used.
-func cudaAttemptMemoryReading(b []byte, selector string, ids map[int]bool, resident *float64, known ...map[int]bool) (float64, bool, error) {
+func cudaAttemptMemoryReading(b []byte, selector string, ids map[int]bool) (float64, error) {
 	rows, err := csv.NewReader(strings.NewReader(string(b))).ReadAll()
 	if err != nil {
-		return 0, false, errAttemptMemoryUnsupported
+		return 0, errAttemptMemoryUnsupported
 	}
-	total, largest, found, unreported, foreign := 0.0, 0.0, false, false, false
+	total, unreported := 0.0, false
 	for _, row := range rows {
 		if len(row) != 3 {
-			return 0, false, errAttemptMemoryUnsupported
+			return 0, errAttemptMemoryUnsupported
 		}
 		if strings.TrimSpace(row[0]) != selector {
 			continue
 		}
 		pid, err := strconv.Atoi(strings.TrimSpace(row[1]))
 		if err != nil {
-			return 0, false, errAttemptMemoryUnsupported
+			return 0, errAttemptMemoryUnsupported
 		}
 		if !ids[pid] {
-			foreign = foreign || len(known) == 0 || !known[0][pid]
 			continue
 		}
 		value := strings.TrimSpace(row[2])
@@ -538,30 +458,21 @@ func cudaAttemptMemoryReading(b []byte, selector string, ids map[int]bool, resid
 		}
 		mib, err := strconv.ParseFloat(value, 64)
 		if err != nil || !validMemoryValue(mib) {
-			return 0, false, errAttemptMemoryUnsupported
+			return 0, errAttemptMemoryUnsupported
 		}
 		total += mib / 1024
-		largest = max(largest, mib/1024)
-		found = true
-	}
-	if resident != nil && found && !unreported {
-		// A sum can count one CUDA allocation in several processes. A single
-		// process's counter is a lower bound on their physical union. Keep this
-		// separate from the summed charge and RSS/fallback estimates. A worker can
-		// report this lower bound for host-wide union credit on the queue.
-		*resident = largest
 	}
 	switch {
 	case unreported:
-		return 0, foreign, errDeviceMemoryNotReported
+		return 0, errDeviceMemoryNotReported
 	case len(ids) == 0:
-		return 0, foreign, errAttemptMemoryPending
+		return 0, errAttemptMemoryPending
 	}
 	// A successful complete enumeration before CUDA initialization has no row
 	// for this attempt. That is measured zero, not a stalled sensor. Imports
 	// and CPU-side loading can take arbitrarily longer than one sensor cycle.
 	// Listed N/A counters and failed queries still take their unknown paths.
-	return total, foreign, nil
+	return total, nil
 }
 
 func drmClientMemory(b []byte) (string, string, float64, float64, error) {
@@ -653,23 +564,21 @@ func (a *memoryAttempt) currentHostMemory(clock Clock) *CurrentHostMemory {
 }
 
 type deviceMemoryResult struct {
-	peak               *AttemptMemoryPeak
-	perCardPeak        float64
-	unreported, shared bool
+	peak        *AttemptMemoryPeak
+	perCardPeak float64
 }
 
-// observeDeviceMemoryWith uses inventory to distinguish the attempt's PIDs
-// from other known attempts' PIDs. Only the former contribute to the peak.
-func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (map[int]bool, map[int]bool, error), fs memoryFS, period time.Duration, clock Clock, a *memoryAttempt, sink attemptMemorySampleSink, ticks ...<-chan time.Time) <-chan deviceMemoryResult {
+// observeDeviceMemory samples the device memory of the attempt cgroup's PIDs.
+func (w Worker) observeDeviceMemory(ctx context.Context, a *memoryAttempt, clock Clock) <-chan deviceMemoryResult {
 	result := make(chan deviceMemoryResult, 1)
+	period := deviceMemorySamplePeriod
 	started := clock.Now()
 	discreteXPU := w.Machine.GPU == "xpu" && !w.Machine.UnifiedMemory
-	if discreteXPU && a != nil && !a.payloadStartedAt.IsZero() {
+	if discreteXPU && !a.payloadStartedAt.IsZero() {
 		started = a.payloadStartedAt
 	}
 	go func() {
 		peak := &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryNoSample}
-		unreported := false
 		var growth processMemoryGrowth
 		var perCardPeak float64
 		sampling := deviceSampling{start: started}
@@ -683,32 +592,21 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 				sampling.fail(deviceMemoryNoSample)
 			}
 			peak.DeviceSampling = sampling.finish(clock.Now(), period)
-			result <- deviceMemoryResult{peak: peak, perCardPeak: perCardPeak, unreported: unreported}
+			result <- deviceMemoryResult{peak: peak, perCardPeak: perCardPeak}
 		}()
-		var sampleTick <-chan time.Time
-		if len(ticks) > 0 {
-			// Inject sensor events independently of the observation Clock.
-			sampleTick = ticks[0]
-		} else {
-			tick := time.NewTicker(period)
-			defer tick.Stop()
-			sampleTick = tick.C
-		}
+		tick := time.NewTicker(period)
+		defer tick.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-sampleTick:
+			case <-tick.C:
 				if ctx.Err() != nil {
 					return
 				}
 				tickStart := clock.Now()
-				report := func(sample *AttemptMemoryPeak) {
-					if sink != nil && ctx.Err() == nil {
-						sink(tickStart, clock.Now(), sample, period, true)
-					}
-				}
-				ids, known, err := inventory()
+				ids := map[int]bool{}
+				err := a.processIDs(ids)
 				inventoryEnd := clock.Now()
 				if ctx.Err() != nil {
 					return
@@ -718,7 +616,6 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 				}
 				if err != nil {
 					sampling.fail(deviceMemoryInventory)
-					report(&AttemptMemoryPeak{DeviceUnavailable: deviceMemoryInventory})
 					peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryInventory})
 					continue
 				}
@@ -731,7 +628,7 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 				var cardGB map[string]float64
 				if discreteXPU {
 					var readings map[string]xpuDeviceSample
-					readings, err = xpuAttemptCardSamples(w, ids, fs)
+					readings, err = xpuAttemptCardSamples(w, ids, a.fs)
 					cardGB = make(map[string]float64, len(readings))
 					for id, reading := range readings {
 						cardGB[id] = reading.device
@@ -740,7 +637,7 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 						perCardPeak = max(perCardPeak, reading.device)
 					}
 				} else {
-					gb, _, err = w.attemptDeviceMemoryReading(ctx, ids, fs, nil, known)
+					gb, err = w.attemptDeviceMemoryReading(ctx, ids, a.fs)
 				}
 				now := clock.Now()
 				if discreteXPU {
@@ -755,50 +652,40 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 						reason = deviceMemoryDRMCounter
 					}
 					sampling.fail(reason)
-					failure := &AttemptMemoryPeak{DeviceUnavailable: reason}
-					report(failure)
-					peak = sampledMemoryPeak(peak, failure)
+					peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceUnavailable: reason})
 					continue
 				}
 				if errors.Is(err, errDeviceMemoryNotReported) {
-					unreported = true
 					sampling.fail(deviceMemoryNotReported)
-					report(&AttemptMemoryPeak{DeviceUnavailable: deviceMemoryNotReported})
 					continue
 				}
 				if err != nil {
 					if !errors.Is(err, errAttemptMemoryPending) {
 						sampling.fail(deviceMemoryUnsupported)
-						report(&AttemptMemoryPeak{DeviceUnavailable: deviceMemoryUnsupported})
 						peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryUnsupported})
 						return
 					}
 					sampling.fail(deviceMemoryNoSample)
-					report(&AttemptMemoryPeak{DeviceUnavailable: deviceMemoryNoSample})
 					continue
 				}
 
-				report(&AttemptMemoryPeak{DeviceGB: &gb})
 				sampling.observe(now, gb, period)
 				margin := growth.observe(now, gb)
 				peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceGB: &gb, DeviceGrowthGB: &margin})
-				if a != nil {
-					a.device.Store(&hostMemorySample{gb: gb, pinnedGB: pinned, pinnedKnown: pinnedKnown, at: now, cardGB: cardGB})
-				}
-
+				a.device.Store(&hostMemorySample{gb: gb, pinnedGB: pinned, pinnedKnown: pinnedKnown, at: now, cardGB: cardGB})
 			}
 		}
 	}()
 	return result
 }
 
-func cudaAttemptDeviceMemory(w Worker, ctx context.Context, ids map[int]bool, _ memoryFS, resident *float64, known ...map[int]bool) (float64, bool, error) {
+func cudaAttemptDeviceMemory(w Worker, ctx context.Context, ids map[int]bool, _ memoryFS) (float64, error) {
 	selector := w.Machine.Device
 	if w.selectedDevice != nil {
 		selector = w.selectedDevice.Selector
 	}
 	if !strings.HasPrefix(selector, "GPU-") {
-		return 0, false, errAttemptMemoryUnsupported
+		return 0, errAttemptMemoryUnsupported
 	}
 	query := w.cudaMemoryQuery
 	if query == nil {
@@ -807,12 +694,12 @@ func cudaAttemptDeviceMemory(w Worker, ctx context.Context, ids map[int]bool, _ 
 	b, err := query(ctx)
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			return 0, false, errAttemptMemoryUnsupported
+			return 0, errAttemptMemoryUnsupported
 		}
 		// Driver startup and query timeouts do not establish lack of support.
-		return 0, false, errAttemptMemoryPending
+		return 0, errAttemptMemoryPending
 	}
-	return cudaAttemptMemoryReading(b, selector, ids, resident, known...)
+	return cudaAttemptMemoryReading(b, selector, ids)
 }
 
 func queryCUDAAttemptMemory(ctx context.Context) ([]byte, error) {
@@ -825,31 +712,18 @@ func queryCUDAAttemptMemory(ctx context.Context) ([]byte, error) {
 	cmd.WaitDelay = attemptMemorySamplePeriod
 	return cmd.Output()
 }
-func xpuAttemptDeviceMemory(w Worker, _ context.Context, ids map[int]bool, fs memoryFS, host *float64, _ ...map[int]bool) (float64, bool, error) {
-	device, system, _, err := xpuAttemptDeviceSample(w, ids, fs)
-	if host != nil {
-		*host += system
+func xpuAttemptDeviceMemory(w Worker, _ context.Context, ids map[int]bool, fs memoryFS) (float64, error) {
+	samples, err := xpuAttemptCardSamples(w, ids, fs)
+	device := 0.0
+	for _, sample := range samples {
+		device += sample.device
 	}
-	return device, false, err
+	return device, err
 }
 
 type xpuDeviceSample struct {
 	device, system float64
 	systemKnown    bool
-}
-
-func xpuAttemptDeviceSample(w Worker, ids map[int]bool, fs memoryFS) (device, host float64, hostKnown bool, err error) {
-	samples, err := xpuAttemptCardSamples(w, ids, fs)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	hostKnown = true
-	for _, sample := range samples {
-		device += sample.device
-		host += sample.system
-		hostKnown = hostKnown && sample.systemKnown
-	}
-	return device, host, hostKnown, nil
 }
 
 // One walk covers every selected PCI device. A shared file descriptor counts
