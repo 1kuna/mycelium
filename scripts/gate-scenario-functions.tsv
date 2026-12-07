@@ -549,7 +549,6 @@ host_memory.go	hostNeed
 host_memory.go	identifiedHostForecast
 host_memory.go	refreshHostMemory
 host_memory.go	retainHostMemoryCharges
-host_memory.go	retainedHostCharge
 host_memory.go	updateHostMemorySamples
 host_memory_budget.go	HostMemoryBudgetStatus
 host_memory_budget.go	hostMemoryAllowance
@@ -625,8 +624,6 @@ job_pause.go	resumeJob
 job_record_codec.go	expandJobRecord
 job_record_codec.go	skipJSONString
 job_record_codec.go	skipJSONValue
-job_record_codec.go	slimJobRecord
-job_record_codec.go	spanJSON
 job_runtime.go	projectRuntime
 jobfiles_adapter.go	jobFileGeneration
 jobfiles_adapter.go	jobFileGenerationStateLocked

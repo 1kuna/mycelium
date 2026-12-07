@@ -1103,8 +1103,8 @@ class Client:
         (including events and swap_gb when read), and memory_envelope. Missing
         readings are unknown; numeric zero is a measured zero. Constrained
         observations remain available even when excluded from learning.
-        Retains the first and latest 31 rows; memory_attempts_dropped counts
-        evictions (omitted zero). Peakless prelaunch attempts create no row.
+        Retains the first and latest 31 rows. Peakless prelaunch attempts
+        create no row.
 
         inputs_staged_at, when present, is the current attempt's worker-clock
         input-staging completion time, before launch RAM/checkpoint checks.

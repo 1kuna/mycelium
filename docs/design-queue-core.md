@@ -316,7 +316,7 @@ policy and the current plan.
 | Identity and request | `ID`, `Spec`, `Queued`, `Front`, the resolved environment lock and recipes, `Extensions` |
 | State | `State`, `Reason`, `Attempt`, `Machine`, `Session`, `StopAt`, `FinishedAt`, `StartedAt`, `AssignedAt` |
 | Attempt records | `Copies`: machine, session, attempt, start, stop and release times, release confirmation, devices, progress, stop cause, measured memory and CPU |
-| Counts that decide retries | `Starts`, `Losses`, `InfrastructureRetries`, `AdmissionRequeues`, `OOMRetries` |
+| Counts that decide retries | `Starts`, `Losses`, `InfrastructureRetries`, `AdmissionRequeues` |
 | The submitter's requests | `Pause`, `PauseRevision`, `Control`, `Cancellation`, `CancellationScope`, `CancelledAt` |
 | Pieces and dependencies | `Dependency`, `FanOut`, `Batch` |
 | Accepted files and saves | `OutputRefs`, `OutputFiles`, `PendingOutputRefs`, `FileCheckpoints`, `ResumeFiles`, `CheckpointMirrors`, `Delivery`, `FilesExpired`, `FileReclamation` |
@@ -327,7 +327,7 @@ policy and the current plan.
 | --- | --- |
 | Why it waits and what to do | `Hold`, `Finding`, `WaitingSince`, `DeadlineGuidance`, `RequirementReasons` |
 | Where it could run | `Placement`, `PlacementIntent`, `PlacementNotice`, `VariantEligibility`, `VariantAdvice`, `EligibleHosts` and its two siblings |
-| Copies of a placement decision | `MemoryEnvelope`, `StorageEnvelope`, `LastMemoryAdmission`, `HostMemoryCharge`, `PriorityPolicy`, `ModelLimits`, `QueueOrder` |
+| Copies of a placement decision | `MemoryEnvelope`, `StorageEnvelope`, `LastMemoryAdmission`, `PriorityPolicy`, `ModelLimits`, `QueueOrder` |
 | Waiting history and ledgers | `Ledger`, `LedgerEntries`, `AttemptHistory`, and the capped `…Attempts` lists with their `…Dropped` counters |
 | Timing | `Timing`, `StagingTimings`, `LaunchTimings`, `PublicationTimings`, `StartLatencySeconds` |
 
