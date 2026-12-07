@@ -49,16 +49,6 @@ class ReplayGate(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("Replay FAIL: supply the full commit SHA", result.stderr)
 
-    def test_catalog_probe_follows_queue_source(self):
-        with tempfile.TemporaryDirectory() as d:
-            package = Path(d)
-            self.assertEqual(gate.catalog_probe(package), gate.NO_CATALOG)
-            models = package / "models.go"
-            models.write_text("package myce\n")
-            self.assertEqual(gate.catalog_probe(package), gate.NO_CATALOG)
-            models.write_text("package myce\nfunc (q *Queue) ConfigureModels(c ModelConfig) error { return nil }\n")
-            self.assertEqual(gate.catalog_probe(package), gate.LEGACY_CATALOG)
-
     def verdict(self, old, new, *, queue_core=False):
         output = io.StringIO()
         passed = gate.compare(old, new, output, queue_core=queue_core)

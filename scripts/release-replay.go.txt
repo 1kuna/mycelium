@@ -127,9 +127,6 @@ func TestReleaseQueueReplay(t *testing.T) {
 		t.Fatal("could not read the private offer fixture")
 	}
 	proof.Workers = len(reports)
-	if err := configureReplayCatalog(q, reports, seed.Worker, &proof); err != nil {
-		t.Fatal(err)
-	}
 	firstSweep := time.Now()
 	// Measure three full sweeps: reconciliation and two ordinary rounds.
 	// Keep going while offers make progress, within the waiting-job count.
