@@ -302,6 +302,7 @@ type size struct {
 	ramKnown     bool
 	cardKnown    bool
 	prior        float64 // Largest high-water of earlier attempts here.
+	raisedFrom   float64 // R5: what a raise that sets ram doubled, its peak or the old E.
 	duration     time.Duration
 	durationKnow bool
 }
@@ -375,6 +376,7 @@ func expectedSize(j *Job, platform string, cards int) size {
 			raiseCard = max(raiseCard, 2*max(a.HighWaterCard, a.Card))
 		}
 	}
+	old := s.ram
 	if raise = max(raise, floorRAM); raise > 0 {
 		s.evidence = "exact"
 		s.ram, s.ramKnown = max(s.ram, raise), true
@@ -384,6 +386,9 @@ func expectedSize(j *Job, platform string, cards int) size {
 	}
 	if s.ramKnown {
 		s.ram = max(s.ram, s.prior)
+	}
+	if raise > 0 && s.ram == raise {
+		s.raisedFrom = max(raise/2, old)
 	}
 	return s
 }

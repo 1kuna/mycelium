@@ -148,11 +148,11 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 		{name: "65 GiB snapshot with quota shortfall", quotaShortfall: true},
 		{name: "trim unreferenced", trimOnly: true},
 		{name: "finished", state: "succeeded"},
-		{name: "queued", state: "queued", reason: reclaimReferenced},
-		{name: "queued partial", state: "queued", partial: true, reason: reclaimReferenced},
-		{name: "running", state: "running", exact: true, reason: reclaimReferenced},
-		{name: "released paused with missing Hub", state: "paused", exact: true, reason: reclaimReferenced},
-		{name: "legacy paused", state: "paused", reason: reclaimReferenced},
+		// Waiting work stages again when placed. Paused and queued references
+		// once filled a 207 GB cache and refused every runnable job (#2467).
+		{name: "queued partial", state: "queued", partial: true},
+		{name: "released paused", state: "paused", exact: true},
+		{name: "running with missing Hub", state: "running", exact: true, reason: reclaimReferenced},
 		{name: "durable pin", pinned: true, reason: reclaimPin},
 		{name: "active reader", state: "running", reader: true, reason: reclaimLocalUse},
 	} {
@@ -228,7 +228,7 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 				}
 				defer unpin()
 			}
-			if tc.trimOnly || tc.reason != "" && !(tc.state == "paused" && tc.exact) {
+			if tc.trimOnly || tc.reason != "" {
 				set, err := w.modelSnapshots.budgetCandidates(t.Context())
 				if err != nil || len(set.entries) != 1 {
 					t.Fatalf("trim candidates: %d, %v", len(set.entries), err)
@@ -267,7 +267,7 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 				if err != nil {
 					t.Fatalf("unreferenced cache entry blocked admission: %v", err)
 				}
-				if _, err := os.Stat(filepath.Join(cache, key)); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(filepath.Join(cache, entry)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("unreferenced entry survived admission: %v", err)
 				}
 				return
@@ -283,7 +283,7 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 			if err := verifyFile(t.Context(), filepath.Join(cache, entry, "data", weights), ref); err != nil {
 				t.Fatalf("referenced snapshot was lost: %v", err)
 			}
-			if tc.state == "paused" && tc.exact {
+			if tc.exact {
 				result, header := cacheReclaimCompletion(Result{ExecutionCause: &fault.diagnostic})
 				attachCacheReclaimCompletion(&result, string(header))
 				if detail := result.ExecutionCause.Staging.String(); !strings.Contains(detail, entry+"="+tc.reason) || !strings.Contains(detail, "[jobs="+j.ID+"]") {

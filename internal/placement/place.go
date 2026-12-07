@@ -605,6 +605,20 @@ func (p *pass) views(j *Job, r *room, preserves func(*route) Reason) ([]*route, 
 	return rts, whys, Reason{}
 }
 
+// reach is the largest memory pool among machines that offer the route's
+// sizing platform (memory v2 R5).
+func (p *pass) reach(rt *route) float64 {
+	key, reach := sizing(rt.platform), 0.0
+	for _, r := range p.rooms {
+		m := r.m
+		offers := rt.backend == "cpu" || slices.ContainsFunc(m.Cards, func(c Card) bool { return c.Backend == rt.backend && c.Unified == rt.unified })
+		if !m.Gone && offers && sizing(m.platform(rt.backend, rt.unified)) == key {
+			reach = max(reach, m.RAM.Capacity)
+		}
+	}
+	return reach
+}
+
 // variantBefore is the queue's variant order (compareVariants).
 func variantBefore(a, b *route) bool {
 	ids := func(rt *route) []string {
@@ -635,6 +649,17 @@ func (p *pass) shape(j *Job, rt *route, count int, preserves func(*route) Reason
 	}
 	if m.Cores > 0 && rt.cores > m.Cores {
 		return nil, cannot("cores", m.ID, "needs more cores than it has")
+	}
+	// R5: a raised size is capped at the pool's reach, the largest pool on
+	// this platform. A reach no larger than what the raise doubled can't
+	// do better, so the job waits for a larger pool.
+	if from := rt.size.raisedFrom; from > 0 {
+		if reach := p.reach(rt); rt.size.ram > reach {
+			if reach <= from {
+				return nil, cannot("memory_capacity", m.ID, "it reached "+trim(from)+" GiB, the largest pool holds "+trim(reach))
+			}
+			rt.size.ram = reach
+		}
 	}
 	if need := max(rt.minRAM, known(rt.size.ram, rt.size.ramKnown)); need > m.RAM.Capacity {
 		return nil, cannot("memory_capacity", m.ID, "needs "+trim(need)+" GiB, the pool holds "+trim(m.RAM.Capacity))

@@ -224,6 +224,10 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 	return out
 }
 
+// cacheReferencingJobs names the jobs whose work holds a cache entry: an
+// attempt in custody (running, stopping or not yet released) or a host
+// release or preparation plan for the job. Queued and paused work stages its
+// inputs again when it is placed, so it keeps no room from work starting now.
 func (q *Queue) cacheReferencingJobs(ctx context.Context, r cacheReferenceRequest) []string {
 	unlock := requestReadLock(ctx, &q.mu)
 	defer unlock()
@@ -240,7 +244,8 @@ func (q *Queue) cacheReferencingJobs(ctx context.Context, r cacheReferenceReques
 	}
 	jobs := []string{}
 	for _, job := range q.s.Jobs {
-		if (mutableJob(job) || held[job.ID]) && jobReferencesCacheEntry(job, r, models) {
+		inCustody := job.State == "running" || job.State == "stopping" || attemptReleasePending(job)
+		if (inCustody || held[job.ID]) && jobReferencesCacheEntry(job, r, models) {
 			jobs = append(jobs, job.ID)
 		}
 	}
