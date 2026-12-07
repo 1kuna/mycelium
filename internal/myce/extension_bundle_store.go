@@ -306,89 +306,14 @@ func (q *Queue) hydrateReply(reply *Reply, requestContexts ...context.Context) e
 
 }
 
-// Snapshot frozen references under q.mu when the queue is open. Startup
-// never imports embedded bundles from retired persistence formats.
-func (q *Queue) frozenBundleFiles() (map[FileRef]bool, error) {
-	refs := map[FileRef]bool{}
-	note := func(ref *FileRef) {
-		if ref != nil {
-			refs[*ref] = true
-		}
-	}
-	recipe := func(r *EnvironmentRecipe) error {
-		if len(r.Files) > 0 {
-			return errors.New("unsupported embedded environment bundle; frozen reference required")
-		}
-		note(r.FilesRef)
-		return nil
-	}
-	extension := func(e *Extension) error {
-		if len(e.Files) > 0 {
-			return errors.New("unsupported embedded extension bundle; frozen reference required")
-		}
-		if e.FilesRef != nil && e.FilesRef.SHA256 != e.Digest {
-			return errors.New("extension bundle digest mismatch")
-		}
-		note(e.FilesRef)
-		for i := range e.Variants {
-			for _, r := range e.Variants[i].Environments {
-				if err := recipe(&r); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	job := func(j *Job) error {
-		if j == nil {
-			return nil
-		}
-		for i := range j.Extensions {
-			if err := extension(&j.Extensions[i]); err != nil {
-				return err
-			}
-		}
-		for _, r := range j.EnvironmentRecipes {
-			if err := recipe(&r); err != nil {
-				return err
-			}
-		}
-		for _, recipes := range j.SidecarEnvironmentRecipes {
-			for _, r := range recipes {
-				if err := recipe(&r); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	for _, e := range q.s.Extensions {
-		if err := extension(&e); err != nil {
-			return nil, fmt.Errorf("verify frozen bundle: %w", err)
-		}
-	}
-	for _, j := range q.s.Jobs {
-		if err := job(j); err != nil {
-			return nil, fmt.Errorf("verify job bundle: %w", err)
-		}
-	}
-	for _, r := range q.s.Submissions {
-		if err := job(r.Job); err != nil {
-			return nil, fmt.Errorf("verify keyed bundle: %w", err)
-		}
-	}
-	return refs, nil
-}
-
+// Startup checks every frozen bundle, before the queue serves and before the
+// usage reader opens.
 func (q *Queue) verifyBundleFiles() error {
-	q.mu.RLock()
-	refs, err := q.frozenBundleFiles()
-	store := q.files
-	q.mu.RUnlock()
+	refs, err := q.frozenBundleFiles(context.Background(), q.db)
 	if err != nil {
 		return err
 	}
-	return verifyFrozenBundleFiles(context.Background(), store, refs)
+	return verifyFrozenBundleFiles(context.Background(), q.files, refs)
 }
 
 func verifyFrozenBundleFiles(ctx context.Context, store *FileStore, refs map[FileRef]bool) error {
@@ -398,60 +323,4 @@ func verifyFrozenBundleFiles(ctx context.Context, store *FileStore, refs map[Fil
 		}
 	}
 	return nil
-}
-
-// q.mu held. Retained history and keyed answers own bundles independently of
-// result-file expiry. The sweep asks again for each candidate it frees.
-func (q *Queue) bundleReferences(subset ...map[string]*Job) map[string]bool {
-	refs := map[string]bool{}
-	add := func(ref *FileRef) {
-		if ref != nil {
-			refs[ref.SHA256] = true
-		}
-	}
-	extension := func(e Extension) {
-		add(e.FilesRef)
-		for _, v := range e.Variants {
-			for _, r := range v.Environments {
-				add(r.FilesRef)
-			}
-		}
-	}
-	job := func(j *Job) {
-		if j == nil {
-			return
-		}
-		for _, e := range j.Extensions {
-			extension(e)
-		}
-		for _, r := range j.EnvironmentRecipes {
-			add(r.FilesRef)
-		}
-		for _, recipes := range j.SidecarEnvironmentRecipes {
-			for _, r := range recipes {
-				add(r.FilesRef)
-			}
-		}
-	}
-	for _, e := range q.s.Extensions {
-		extension(e)
-	}
-	for _, recipes := range q.environments.Environments {
-		for _, r := range recipes {
-			add(r.FilesRef)
-		}
-	}
-	jobs := q.s.Jobs
-	if len(subset) > 0 {
-		jobs = subset[0]
-	}
-	for _, j := range jobs {
-		job(j)
-	}
-	if len(subset) == 0 {
-		for _, r := range q.s.Submissions {
-			job(r.Job)
-		}
-	}
-	return refs
 }

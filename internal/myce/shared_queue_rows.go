@@ -103,6 +103,13 @@ func captureSharedRows(ctx context.Context, tx *sql.Tx, batch *queueWriteBatch, 
 				}
 			}
 		}
+		if name == fileReferenceTable {
+			// Each copy keeps its own; see file_references.go.
+			if _, err := tx.ExecContext(ctx, write.query, write.args...); err != nil {
+				return out, err
+			}
+			continue
+		}
 		table, ok := sharedQueueTables[name]
 		if !ok {
 			return out, errors.New("queue write has no shared row format")

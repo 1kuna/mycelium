@@ -278,30 +278,20 @@ func (q *Queue) workerFileCacheReferenced(ctx context.Context, hash string) (boo
 	if index == nil {
 		return false, errors.New("file cache references unavailable")
 	}
-	capture := index.capture
-	state, _, err := capture.generation.inputs(ctx)
-	if err != nil {
-		return false, err
-	}
-	view := Queue{
-		s: state, environments: *capture.environments,
-		clock: frozenClock(q.clock.Now()), fileRetention: capture.source.fileRetention,
-	}
+	generation := index.capture.generation
 	var referenced bool
-	view.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, _ FileKeepingReference) {
-		referenced = referenced || ref.SHA256 == hash && flags&fileKept != 0
-	})
-	if referenced {
-		return true, nil
+	err := q.usageReader.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM file_references WHERE sha256=? AND kept=1)", hash).Scan(&referenced)
+	if err != nil || referenced {
+		return referenced, err
 	}
-	// The manifest walk is outside q.mu. Fence an unreferenced verdict
-	// against commits and wait for any in-progress mutation to settle.
+	// The table read is outside q.mu. Fence an unreferenced verdict against
+	// commits and wait for any in-progress mutation to settle.
 	unlock := requestReadLock(ctx, &q.mu)
 	defer unlock()
-	if q.publishedReads.Load().capture.generation != capture.generation {
+	if q.publishedReads.Load().capture.generation != generation {
 		return false, &HTTPError{Status: http.StatusConflict, Code: "file_cache_references_changed", Message: "file cache references changed during the check"}
 	}
-	return false, ctx.Err()
+	return q.catalogKeeps(hash), ctx.Err()
 }
 
 func (c Client) fileCacheReferenced(ctx context.Context, hash string) (bool, error) {

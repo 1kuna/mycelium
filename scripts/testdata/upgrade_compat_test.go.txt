@@ -156,6 +156,8 @@ func TestUpgradeCompatProcess(t *testing.T) {
 			t.Fatal("reopen lost input claim custody")
 		}
 		previousFile := FileRef{SHA256: strings.Repeat("b", 64), SizeBytes: 2}
+		// The previous release maintains no file reference table.
+		previousInput := FileRef{SHA256: strings.Repeat("c", 64), SizeBytes: 3}
 		for _, state := range []string{"queued", "paused", "running", "succeeded", "failed"} {
 			j := q.s.Jobs["rollback-"+state]
 			if j == nil || j.State != state {
@@ -185,7 +187,9 @@ func TestUpgradeCompatProcess(t *testing.T) {
 				t.Fatalf("previous source read RAM limit %q, want %q", limit, want)
 			}
 			if err := q.update(func() error {
-				q.touchJob("rollback-paused").Reason = "updated by rollback release"
+				j := q.touchJob("rollback-paused")
+				j.Reason = "updated by rollback release"
+				j.Spec.Files = FileManifest{"input": previousInput}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
@@ -203,6 +207,12 @@ func TestUpgradeCompatProcess(t *testing.T) {
 			}
 			if !found {
 				t.Fatal("candidate lost the previous release's new claim")
+			}
+			server := httptest.NewServer(API{q, "upgrade-fixture"}.Handler())
+			referenced, err := Client{URL: server.URL, Token: "upgrade-fixture"}.fileCacheReferenced(ctx, previousInput.SHA256)
+			server.Close()
+			if err != nil || !referenced {
+				t.Fatalf("candidate lost the previous release's new file reference: referenced=%v err=%v", referenced, err)
 			}
 		}
 	default:

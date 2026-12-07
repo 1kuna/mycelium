@@ -377,13 +377,14 @@ settled is dropped from the list. If the addition is unwanted, the scan is
 the fallback every time: no slower than today, since today decodes every
 retained job.
 
-Three things force loading every retained job today and must be gone
-first: the file reference index and bundle verification
-(`collectDurableFileReferences` in `rebuildRecords`, `verifyBundleFiles`
-in `openQueue`), the legacy checkpoint rebase of every job
-(`rebaseCheckpoint`), and evidence accounting over every record
-(`noteEvidenceRecord`, `loadExpiredLearning`). The first two belong to
-item 7a.
+Two things force loading every retained job today and must be gone
+first: the legacy checkpoint rebase of every job (`rebaseCheckpoint`),
+and evidence accounting over every record (`noteEvidenceRecord`,
+`loadExpiredLearning`). File references and bundle verification read the
+`file_references` table, which each commit maintains. Startup rebuilds it
+only when its token shows another writer committed without it: a rollback
+to the previous release, or another shared-queue member's turn. Live-only
+startup reads the settled rows for that rebuild from the database.
 
 ## Latency budget
 
@@ -512,8 +513,6 @@ to the route seam.
   outputs, saves, resume files, delivery. It is written once against
   `internal/jobfiles`, after the old `FileStore` is gone, not against
   both.
-- Live-only startup. The queue can stop loading settled jobs only when
-  reference custody and bundle verification live in the file package.
 - The check-in's legacy checkpoint read (`mayReadLegacyCheckpoint`,
   `nasProgress`). It goes when first-resume custody is verified on the
   migration release. Until then it would have to be carried as work before

@@ -67,6 +67,8 @@ type state struct {
 	BundleUploads map[string]time.Time `json:"bundle_uploads,omitempty"`
 	// Expired blob cleanup survives removal of its job/key answer, deduplicated by hash.
 	RetiredJobFiles map[string]bool `json:"retired_job_files,omitempty"`
+	// The token of this database's file reference table (file_references.go).
+	FileReferences string `json:"file_references,omitempty"`
 
 	WorkObservations     map[string]WorkObservation `json:"work_observations,omitempty"`
 	EnrollmentRelease    *EnrollmentRelease         `json:"enrollment_release,omitempty"`
@@ -191,7 +193,9 @@ type Queue struct {
 	productionInfrastructureRetries int
 
 	fileReferenceRevision      uint64
-	retiredModelCache          string // Installed single queue's colocated worker cache.
+	fileReferenceSums          map[string]uint64 // Holder -> fileReferenceSum of its committed rows.
+	fileReferencePending       map[string]bool   // releasePendingJobs at the last commit.
+	retiredModelCache          string            // Installed single queue's colocated worker cache.
 	environmentRevision        uint64
 	fileCollection             sync.Mutex // One job-file collection pass at a time; never held by requests.
 	fileRetention              time.Duration
@@ -359,6 +363,10 @@ func openQueueSQLite(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if _, err := db.Exec(fileReferenceSchema); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 
@@ -459,6 +467,11 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		db.Close()
 		return nil, err
 	}
+	fileReferences, err := q.openFileReferences()
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load file references: %w", err)
+	}
 	if shared == nil {
 		q.memoryEvidence, err = loadMemoryEvidence(db, q.s)
 	} else {
@@ -508,6 +521,9 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	if err = q.update(func() error {
 		migratedMemoryBudgets = q.migrateDedicatedMemoryBudgets()
 		q.retireFleetUpgrade()
+		if fileReferences != "" {
+			q.s.FileReferences = fileReferences
+		}
 		return nil
 	}); err != nil {
 		db.Close()

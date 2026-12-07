@@ -168,11 +168,20 @@ func (q *Queue) ConfigureFileStore(root string, limit int64, checkpoints bool) e
 	if err != nil {
 		return err
 	}
+	q.mu.RLock()
+	rebinding := q.files != nil && q.files.root != s.root
+	q.mu.RUnlock()
+	if rebinding {
+		bound, err := q.bundlesBound()
+		if err != nil {
+			return err
+		}
+		if bound {
+			return errors.New("bundle storage already bound; select the file store with WithFileStore when opening the queue")
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.files != nil && q.files.root != s.root && len(q.bundleReferences()) > 0 {
-		return errors.New("bundle storage already bound; select the file store with WithFileStore when opening the queue")
-	}
 	q.files = s
 	q.fileCheckpoints = checkpoints
 	q.republishReads()

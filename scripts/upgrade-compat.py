@@ -584,7 +584,7 @@ def queue_rollback(candidate, previous, scratch):
     assert receiver_rows() == [receiver], "re-upgrade lost a receiver registration"
     check_calibration()
     print("upgrade-compat: PASS previous claim -> candidate reopen -> exact previous read/write -> "
-          "current reopen; decisions, pending custody, claims, receivers, calibration rows and incremental idle history intact", flush=True)
+          "current reopen; decisions, pending custody, claims, file references, receivers, calibration rows and incremental idle history intact", flush=True)
 
 
 def inspect_queue(binary, root):
