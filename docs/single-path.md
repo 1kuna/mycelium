@@ -83,15 +83,15 @@ plain sizes are read as a first-run floor for one release, then ignored.
 deletes. **Recommend yes.**
 
 **3. Install, enrollment, upgrade.** *Paths:* `myce install`, enrollment via
-`invite`/`join` (which also upgrades), `fleet upgrade` with its hidden
+`invite`/`join` (which also upgrades), approval-driven convergence with its hidden
 `fleet-apply` and fleet install instruction, an enrollment upgrade fence, and
 a 1,261-line install settings table behind the service flags. The installed
 services use 58 distinct flags: the queue 23, the Linux workers 38, the Mac
 workers only `--config`. 47 files, 12,600 lines. *Keep:* one transaction that installs or
-upgrades from a pinned artifact. `join` runs it once; `fleet upgrade` tells
-each worker to run it ([MY-21](DECISIONS.md#my-21), [MY-55](DECISIONS.md#my-55)). Settings are measured, and the
-config file holds only identity, secrets and paths. *Consumers:* none. The
-commands stay, and a worker rewrites its own service file on upgrade. Open PR
+upgrades from a pinned artifact. `join` runs it once. An approved release converges
+across the fleet ([MY-21](DECISIONS.md#my-21), [MY-55](DECISIONS.md#my-55)). Settings are measured, and the
+config file holds only identity, secrets and paths. *Consumers:* none. A
+worker rewrites its own service file on upgrade. Open PR
 #2564 shadows the install workflow, a second path. Swap without the shadow.
 
 **4. Disk sweeps and retention.** *Paths:* host hygiene, worker hygiene

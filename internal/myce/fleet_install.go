@@ -25,7 +25,7 @@ import (
 
 // FleetUpdateInstruction authorizes no local trust changes. PublisherKey must
 // match the separately provisioned raw 32-byte State/fleet-publisher.pub key.
-// The queue authorizes the exact operation, session and drained host before
+// The queue authorizes the exact update, session and service before
 // the launch and again immediately before the restart.
 type FleetUpdateInstruction struct {
 	AuthorizationDiagnostics bool              `json:"authorization_diagnostics,omitempty"`
@@ -262,7 +262,7 @@ func fleetHelperLabel(c ServiceConfig, i FleetUpdateInstruction) string {
 // LaunchFleetUpdate checks the instruction against local trust and the
 // running service, records it, and starts the SAME installed binary as a
 // finite transient manager job outside the service's kill group, so the
-// service restart cannot kill it. One operation launches once per host.
+// service restart cannot kill it. Each instruction launches once per service.
 func LaunchFleetUpdate(ctx context.Context, c ServiceConfig, i FleetUpdateInstruction) error {
 	return launchFleetUpdate(ctx, c, i, fleetInstallDeps{command: fleetCommand, versionCommand: fleetVersionCommand, client: fleetClient})
 }
@@ -462,7 +462,7 @@ func applyFleetUpdate(ctx context.Context, configPath, receiptPath string, d fle
 	if err != nil {
 		return fail("fleet_binary_unavailable")
 	}
-	// This operation, process and drain still hold. When the bytes are already
+	// This update and process still hold. When the bytes are already
 	// in place (an earlier helper stopped before its restart), this is the
 	// last check before the restart.
 	if _, err := fleetAuthorizeWithLog(ctx, client, r.Instruction, d.health.Wait, diagnostics); err != nil {

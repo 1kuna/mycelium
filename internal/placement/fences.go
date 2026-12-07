@@ -905,10 +905,9 @@ func (h *holder) guarded(now time.Time) bool {
 	return h.job.Guard > 0 && now.Before(h.start.Add(min(h.job.Guard, reclaimMaxGuard)))
 }
 
-// Consumer rank cannot stop a rollout probe. Work stopped twice by
-// production also gets the stop grace of its new start.
+// Work stopped twice by production gets the stop grace of its new start.
 func (p *pass) protected(h *holder) bool {
-	return h.job.StartProof || h.job.PreemptionCount >= 2 && !h.started.IsZero() && p.now.Before(h.started.Add(stopGrace))
+	return h.job.PreemptionCount >= 2 && !h.started.IsZero() && p.now.Before(h.started.Add(stopGrace))
 }
 
 // fewest is the smallest set of candidates, taken in order, whose release

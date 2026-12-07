@@ -10,7 +10,7 @@ import (
 func runExecution(j *Job) Execution { return Execution{ID: j.ID, Attempt: j.Attempt} }
 
 func TestFleetUpgradeLiveTakeover(t *testing.T) {
-	for _, kind := range []string{"normal", "critical", "preparing", "finalizing"} {
+	for _, kind := range []string{"normal", "preparing", "finalizing"} {
 		t.Run(kind, func(t *testing.T) {
 			q, c, workers := fleetFixture(t, "q", "a")
 			m := workers[0]
@@ -25,10 +25,6 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 				s.Needs.CPUCores = m.CapabilityProfile.LogicalCPUs
 				s.Needs.MinHostMemoryGB = 1
 				waiting = submit(t, q, s)
-			}
-			urgency := kind
-			if kind == "preparing" || kind == "finalizing" {
-				urgency = "normal"
 			}
 			if kind == "preparing" {
 				// The assignment exists but the payload has not started. The
@@ -55,13 +51,10 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 				}
 			}
 			q.s.Machines[m.ID].Fleet.Adoption = workerAdoptionProof(map[attemptKey]*attemptSupervisor{jobKey(*run): a}, c.Now(), time.Second)
-			if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{Urgency: urgency}); err != nil {
-				t.Fatal(err)
-			}
-			fleetTick(t, q)
-			h := q.fleetActiveHost()
-			if h == nil || !h.Takeover || h.Phase != "worker_update" || h.Owned || q.maintenanceBlocked(m.HostID) {
-				t.Fatalf("live takeover drained or waited: %+v", h)
+			fleetStartTargetQueue(q, c)
+			i := fleetInstructionFor(t, q, m.HostID, m.ID, m.Session)
+			if q.maintenanceBlocked(m.HostID) {
+				t.Fatal("live takeover drained the host")
 			}
 			if q.machineCapacityReason(q.s.Machines[m.ID]) == "" {
 				t.Fatal("new admission not fenced during cutover")
@@ -74,20 +67,11 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 			if err := q.AuthorizeLaunch(HostLaunch{Machine: m.ID, Session: m.Session, Kind: "batch", Key: run.ID, Attempt: fmt.Sprint(run.Attempt)}); err != nil {
 				t.Fatalf("cutover refused retained attempt member launch: %v", err)
 			}
-			i := fleetInstructionFor(t, q)
-			if len(h.StopRequests) != 0 || job(t, q, run.ID).State != "running" {
-				t.Fatal("takeover stopped work")
-			}
 			// A replacement process must prove custody under the retained session.
 			updated := cloneMachine(q.s.Machines[m.ID])
-			// The current worker can admit the CPU probe beside retained GPU
-			// work. The pre-upgrade legacy fixture had only one execution slot.
-			updated.Devices = m3Machine().Devices[:1]
 			updated.Fleet = fleetTestProof(c, m.Session, 777, true)
 			updated.Fleet.Adoption = &WorkerAdoptionProof{Protocol: custodianProtocol, Attempts: []Execution{runExecution(run)}}
-			if err := q.AckFleetUpgrade(FleetUpgradeAck{Operation: i.Operation, Revision: i.Revision, Host: i.Host, Machine: i.Machine, Session: i.Session, Phase: "restarting"}); err != nil {
-				t.Fatal(err)
-			}
+			fleetRestartAck(t, q, i)
 			var final Result
 			if store != nil {
 				p, err := (Worker{Clock: c}).adoptCustodian(store)
@@ -111,26 +95,15 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 				t.Fatal(err)
 			}
 			fleetTick(t, q)
-			for i := 0; i <= int(fleetStableFor/time.Second); i++ {
-				c.Advance(time.Second)
-				fleetRefresh(t, q, c)
-			}
 			got := job(t, q, run.ID)
 			if got.State != "running" || got.Attempt != run.Attempt || got.Session != run.Session || got.Losses != 0 || got.StopAt != nil {
 				t.Fatalf("takeover changed running attempt: %+v", got)
 			}
-			if !h.WorkerDone {
-				t.Fatalf("same-session replacement not verified: %+v", h)
+			if q.fleetTakeoverFence(m.HostID) || q.fleetUpgradeStatus().Workers[0].Reason != "" {
+				t.Fatal("same-session replacement did not converge")
 			}
-			if waiting != nil {
-				if h.StartAccepted == "" || h.StartAccepted != h.StartProbe || job(t, q, waiting.ID).Attempt != 0 {
-					t.Fatal("rollout did not verify the probe while consumer work waited")
-				}
-				fleetTick(t, q)
-				fleetActivate(t, q, c)
-				if u := q.fleetUpgradeStatus(); u.State != "complete" || !q.fleetQueue.Proof.ServiceHealthy || q.fleetQueue.Proof.Version != "v1.0.1" {
-					t.Fatalf("queue upgrade did not complete: %+v", u)
-				}
+			if waiting != nil && job(t, q, waiting.ID).Attempt != 0 {
+				t.Fatal("replacement changed the queued job's attempt")
 			}
 			if kind == "preparing" && got.StartedAt != nil {
 				t.Fatal("upgrade waited for preparation to start the payload")
@@ -162,22 +135,9 @@ func TestFleetUpgradeHandoverRetainsExactCustody(t *testing.T) {
 	m, peer := workers[0], workers[1]
 	run := fleetRun(t, q, m, spec("experiment"))
 	q.s.Machines[m.ID].Fleet.Adoption = &WorkerAdoptionProof{Protocol: custodianProtocol, Attempts: []Execution{runExecution(run)}}
-	if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{}); err != nil {
-		t.Fatal(err)
-	}
-	fleetTick(t, q)
-	h := q.fleetActiveHost()
-	// The idle peer may precede the running host.
-	for h != nil && h.Host != m.HostID {
-		fleetActivate(t, q, c)
-		fleetTick(t, q)
-		h = q.fleetActiveHost()
-	}
-	i := fleetInstructionFor(t, q)
-	ack := FleetUpgradeAck{Operation: i.Operation, Revision: i.Revision, Host: i.Host, Machine: i.Machine, Session: i.Session, Phase: "restarting"}
-	if err := q.AckFleetUpgrade(ack); err != nil {
-		t.Fatal(err)
-	}
+	fleetStartTargetQueue(q, c)
+	i := fleetInstructionFor(t, q, m.HostID, m.ID, m.Session)
+	fleetRestartAck(t, q, i)
 	oldPID := q.s.WorkerHandovers[m.ID].PID
 	if oldPID == 0 {
 		t.Fatal("missing durable handover")

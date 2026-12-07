@@ -3,7 +3,6 @@ package myce
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -30,7 +29,7 @@ type StatusNotify struct {
 	Finding *JobFinding `json:"finding"`
 }
 
-// StatusQuiescence is a host a drain, disable or fleet upgrade still waits on.
+// StatusQuiescence is a host a drain or disable still waits on.
 type StatusQuiescence struct {
 	Host     string         `json:"host"`
 	Mode     string         `json:"mode"`
@@ -78,20 +77,15 @@ func (v *Queue) statusSummary(o *statusOptions, in statusSummaryInputs, operator
 	return s
 }
 
-// notQuiescentHosts are the hosts a drain, disable or the active fleet step
-// waits on, each with the attempts and conditions still holding it.
+// notQuiescentHosts shows attempts and conditions holding maintenance.
 func (q *Queue) notQuiescentHosts() []StatusQuiescence {
-	upgrading := ""
-	if h := q.fleetActiveHost(); h != nil {
-		upgrading = h.Host
-	}
 	var out []StatusQuiescence
-	for _, host := range slices.Sorted(maps.Keys(q.hostsWaitedOn(upgrading))) {
+	for _, host := range slices.Sorted(maps.Keys(q.hostsWaitedOn())) {
 		st := q.hostMaintenanceStatus(host)
 		if st.Quiescent {
 			continue
 		}
-		row := StatusQuiescence{Host: host, Mode: clauses("; ", st.Policy.Mode, when(host == upgrading, "fleet upgrade"))}
+		row := StatusQuiescence{Host: host, Mode: st.Policy.Mode}
 		for _, a := range st.Attempts {
 			name := ""
 			if j := q.s.Jobs[a.ID]; j != nil {
@@ -103,8 +97,7 @@ func (q *Queue) notQuiescentHosts() []StatusQuiescence {
 		for _, w := range st.Workers {
 			stale = append(stale, when(!w.Fresh, "worker %s has no fresh custody report", w.Machine.ID))
 		}
-		row.Other = slices.DeleteFunc(append(stale, when(st.Sidecars > 0, "%d sidecars", st.Sidecars), when(st.Preparations > 0, "%d preparations", st.Preparations),
-			when(!q.maintenanceBlocked(host), "admission still enabled until its next idle moment")), func(s string) bool { return s == "" })
+		row.Other = slices.DeleteFunc(append(stale, when(st.Sidecars > 0, "%d sidecars", st.Sidecars), when(st.Preparations > 0, "%d preparations", st.Preparations)), func(s string) bool { return s == "" })
 		if len(row.Other) == 0 {
 			row.Other = nil
 		}
@@ -113,10 +106,10 @@ func (q *Queue) notQuiescentHosts() []StatusQuiescence {
 	return out
 }
 
-func (q *Queue) hostsWaitedOn(upgrading string) map[string]bool {
+func (q *Queue) hostsWaitedOn() map[string]bool {
 	hosts := map[string]bool{}
 	for _, m := range q.s.Machines {
-		if host := hostID(m); m.Replacement == nil && (host == upgrading || q.maintenanceBlocked(host)) {
+		if host := hostID(m); m.Replacement == nil && q.maintenanceBlocked(host) {
 			hosts[host] = true
 		}
 	}
@@ -397,16 +390,20 @@ func compactHypha(m *Machine, running int, queueRelease string) CompactHypha {
 	return h
 }
 
-// fleetUpgradeLines describe an unfinished fleet operation, or a finished one
-// that deferred a host, one line for the operation and one per host.
 func fleetUpgradeLines(u *FleetUpgradeStatus) []string {
-	if u == nil || u.State == "complete" && !slices.ContainsFunc(u.Hosts, func(h FleetHostStatus) bool { return h.Outcome == FleetHostDeferred }) {
+	if u == nil {
 		return nil
 	}
-	lines := []string{clauses(" ", fmt.Sprintf("fleet upgrade %s: release=%s state=%s", u.Operation, u.Release, u.State), when(u.Host != "", "host=%s", u.Host))}
-	for _, h := range u.Hosts {
-		lines = append(lines, clauses(" ", fmt.Sprintf("host %s: phase=%s wait=%s failure=%s outcome=%s deferred_reason=%s", h.Host, h.Phase, h.Wait, h.Failure, h.Outcome, h.DeferredReason),
-			when(h.AuthorizationCause != "", "authorization_cause=%q", h.AuthorizationCause), when(h.TakeoverWait != "", "takeover_wait=%s", h.TakeoverWait)))
+	lines := []string{"fleet target " + u.Release}
+	appendService := func(name string, service FleetServiceVersion) {
+		lines = append(lines, clauses(" ", name, "version="+cmp.Or(service.Version, "unknown"),
+			when(service.Reason != "", "reason=%s", service.Reason),
+			when(service.Failure != "", "failure=%s", service.Failure),
+			when(service.AuthorizationCause != "", "authorization_cause=%q", service.AuthorizationCause)))
+	}
+	appendService("queue", u.Queue)
+	for _, worker := range u.Workers {
+		appendService("worker "+worker.Machine, worker)
 	}
 	return lines
 }

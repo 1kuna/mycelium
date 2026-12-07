@@ -155,25 +155,10 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	exclusion := q.hostResumeExclusion(host)
 	exclusionOwnsDrain := exclusion.Active && policy.DrainOwner == "exclusion:"+exclusion.Selector
 	if policy.DrainOwner != "" && !exclusionOwnsDrain {
-		operation, state := "", ""
-		if u := q.s.FleetUpgrade; u != nil {
-			operation, state = u.Operation, u.State
-		}
-		if operation == policy.DrainOwner {
-			h.Reason += " (fleet upgrade " + operation + ")"
-			if state == "running" {
-				h.Owner = ownerQueue
-				h.Clears = "the queue resumes the host after the upgrade"
-				h.Next = "queue: finish the fleet upgrade and resume " + host
-			} else {
-				h.Next = "operator: resolve the stopped fleet upgrade and its retained drain on " + host
-			}
-		} else {
-			h.Reason += " (operation " + policy.DrainOwner + ")"
-			h.Owner = "operation owner"
-			h.Clears = "the operation owner resumes the host"
-			h.Next = "operation owner: finish maintenance and resume " + host
-		}
+		h.Reason += " (operation " + policy.DrainOwner + ")"
+		h.Owner = "operation owner"
+		h.Clears = "the operation owner resumes the host"
+		h.Next = "operation owner: finish maintenance and resume " + host
 	}
 	if exclusion.Active {
 		h.Reason += " (component exclusion " + exclusion.Selector + ")"
@@ -569,8 +554,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	switch request.Action {
 	case "drain":
 		// A planned operator drain never strands open production work; disable
-		// remains the explicit out-of-service action. A fleet upgrade (drain
-		// owner) applies the same predicate itself, waiting unless critical.
+		// remains the explicit out-of-service action.
 		if policy.Mode == "enabled" && request.DrainOwner == "" {
 			if reason := q.productionDrainBlocker(host); reason != "" {
 				return &HTTPError{Status: http.StatusConflict, Code: "production_work_open", Message: "drain would strand open production work: " + reason + "; wait for it to close or expire. Taking the host out of service anyway strands that work and is the host owner's decision"}

@@ -36,9 +36,7 @@ func (q *Queue) productionDemands() []productionDemand {
 }
 
 // productionDrainBlocker names open production work that draining host would
-// leave without any enabled host able to start it, or returns "". A drain owned
-// by the running fleet upgrade counts as enabled: that work waits for the host
-// to return instead of failing (see allStartHostsDisabled).
+// leave without any enabled host able to start it, or returns "".
 func (q *Queue) productionDrainBlocker(host string) string {
 	for _, d := range q.productionDemands() {
 		eligible := q.startEligibleHosts(d.job)
@@ -47,7 +45,7 @@ func (q *Queue) productionDrainBlocker(host string) string {
 		}
 		other := false
 		for _, h := range eligible {
-			if h != host && (!q.maintenanceBlocked(h) || q.fleetDrainTemporary(h)) {
+			if h != host && !q.maintenanceBlocked(h) {
 				other = true
 				break
 			}

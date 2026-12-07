@@ -416,11 +416,12 @@ reports show no known work or cleanup left. See the
   with `legacy_state_present`. Fix forward.
 - **Updates keep running work** (MY-55). Replacing Mycelium's binary on a host
   never stops or waits for its running work; the new release takes it over.
-- **`myce fleet upgrade`** (MY-21, MY-35) replaces only Mycelium's own binary and
-  service on enrolled hosts, one at a time, for a signed release approved with
-  `myce release approve`. Workers fetch and verify it themselves; no SSH, no
-  driver, OS or package changes. A failed health check stops it advancing. An
-  explicit critical update may stop work to apply at once (MY-39).
+- **Fleet release convergence** (MY-21, MY-35). The signed release approved
+  with `myce release approve` is the fleet target. The queue updates first.
+  Workers fetch and verify their own artifact when they check in and can
+  preserve execution custody. Only Mycelium's own binary is replaced.
+  An urgent update may use explicit host maintenance to checkpoint work
+  (MY-39).
 - **Open production work.** Planned drains keep at least one host able to start
   each queued production stage, including stages waiting on `after:`.
 
