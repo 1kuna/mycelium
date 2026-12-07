@@ -131,19 +131,6 @@ var darwinToolIssues = map[darwinDeveloperToolIssue]string{
 
 func (e darwinDeveloperToolIssue) reason() string { return darwinToolIssues[e] }
 
-// darwinQualificationTools: on Darwin, a check needing xcodebuild that the
-// launch inventory lacks, with the worker's toolchain observation.
-func darwinQualificationTools(candidate *Job, m *Machine) (reason, observed string) {
-	lacksXcode := func() bool {
-		probe := nativeQualificationProbe(candidate)
-		return slices.Contains(missingTools(&probe, m), "xcodebuild")
-	}
-	if machineTarget(m).OS == "darwin" && slices.Contains(candidate.Spec.Needs.Tools, "xcodebuild") && lacksXcode() {
-		reason, observed = "tools_missing: the worker does not report usable xcodebuild", m.DarwinDeveloperTools.reason()
-	}
-	return reason, observed
-}
-
 // holdSource prefixes a hold's reason with the evidence it comes from.
 func holdSource(h *Hold, source string) *Hold {
 	h.Reason = fmt.Sprintf("source: %s; %s", source, h.Reason)
@@ -233,52 +220,6 @@ func (q *Queue) targetPlacementWait(j *Job, target *Machine) placement.Reason {
 		}
 	}
 	return placement.Place(s, q.clock).Waiting[j.ID]
-}
-
-// qualificationPlacement plans j alone on target's permanent room.
-func (q *Queue) qualificationPlacement(j *Job, target *Machine) (placement.Start, placement.Reason) {
-	if j.Spec.Needs.cpuOnly() {
-		target = startView(target, nil, true)
-	}
-	now := q.clock.Now()
-	pj := q.plannedJob(j, nil, []*Machine{target}, now)
-	pj.Environment, pj.Upstream, pj.Paused = "", "", false
-	pj.Needs.Pin.Machine, pj.Needs.Pin.Device, pj.Needs.Backends = target.ID, "", nil
-	if target.GPU != "cpu" {
-		pj.Needs.Backends = []string{target.GPU}
-	}
-	pj.Needs.MinRAM = max(pj.Needs.MinRAM, memoryMemberFloor(j, target))
-	p := placement.Place(placement.Snapshot{Machines: []placement.Machine{q.permanentRoom(target, now)}, Jobs: []placement.Job{pj}, Policy: q.placementPolicy()}, q.clock)
-	if len(p.Starts) > 0 {
-		return p.Starts[0], placement.Reason{}
-	}
-	return placement.Start{}, p.Waiting[j.ID]
-}
-
-// permanentRoom is target's planner machine with nothing on it: no other
-// attempts, preparations or contact limits, its RAM whole within any
-// allowance, and every card of its backend present and free.
-func (q *Queue) permanentRoom(target *Machine, now time.Time) placement.Machine {
-	m := q.placementMachine(target, now)
-	m.Gone, m.Disabled, m.Silent, m.Builder, m.Preparing, m.OccupiedCores, m.OccupiedSlots = false, false, false, false, nil, 0, 0
-	ram := max(m.RAM.Capacity, target.FreeHostMemoryGB)
-	if m.RAM.Allowance > 0 {
-		ram = min(ram, m.RAM.Allowance)
-	}
-	m.RAM = placement.Pool{Capacity: ram, Allowance: m.RAM.Allowance, Reading: &ram, Free: ram, Declared: m.RAM.Declared, Measured: m.RAM.Measured}
-	devices := targetDevices(target)
-	cards := m.Cards[:0]
-	for _, c := range m.Cards {
-		if target.GPU != "cpu" && c.Backend == target.GPU && (target.Devices == nil || slices.Contains(devices, c.ID)) {
-			cards = append(cards, c)
-		}
-	}
-	for i := range cards {
-		cards[i].Off, cards[i].Unknown, cards[i].Stale, cards[i].Free = false, false, false, cards[i].Capacity
-		cards[i].Reading = &cards[i].Capacity
-	}
-	m.Cards = cards
-	return m
 }
 
 // memoryMemberFloor is the largest declared member memory, the qualified

@@ -251,10 +251,12 @@ func (q *Queue) fleetStartProbeValid(h *fleetUpgradeHost, m *Machine, j *Job) bo
 	return true
 }
 
-// Use current scheduler accounting, never asynchronous diagnostic snapshots.
-// Only measured owner pressure or an occupied CPU/RAM budget can defer a
-// never-assigned probe. Unknown telemetry and structural/policy refusals retain
-// the ordinary failure path. All work here is in-memory under the queue lock.
+// A never-assigned probe defers only while the plan finds its machine short
+// of measured room: its measured memory or its accounted cores are taken, or
+// freshly measured owner pressure holds it. Missing or stale telemetry, a
+// silent or refusing worker and everything else keep the ordinary path, which
+// stops the rollout at that host when the upgraded worker never starts its
+// probe.
 func (q *Queue) fleetStartAdmissionReason(m *Machine, j *Job) string {
 	if !fleetProbePending(j) {
 		return ""
@@ -264,30 +266,12 @@ func (q *Queue) fleetStartAdmissionReason(m *Machine, j *Job) string {
 	if !m.HostMemoryMeasured || m.HostMemoryError != "" || m.CPUCapacityReason != "" {
 		return ""
 	}
-	pressure := m.SharedHost != nil && q.sharedPressureFresh(m) && m.SharedHostYieldReason != "" && m.SharedHostReason == q.hostPressureReason(m)
-	if why := q.sharedHostAdmissionRefusal(j, m); why != "" && !pressure {
-		return ""
-	}
-	copy := *m
-	if pressure {
-		copy.SharedHostReason = ""
-	}
-	var fit targetFit
-	q.fitsResourcesChecked(j, &copy, copy.FreeMemoryGB, &fit)
-	for _, failed := range fit.failed {
-		if failed != "cores" || !m.cpuLedger || m.EffectiveCPUCores <= 0 || m.FreeCPUCores >= j.Spec.Needs.cores() {
-			return ""
-		}
-	}
-	if pressure {
-		return "shared_host_owner_pressure: " + m.SharedHostYieldReason
-	}
-	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why == "host memory" {
-		need := hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)
-		return fmt.Sprintf("no_capacity: start probe needs %.3f GiB host RAM; %.3f GiB admissible; %.3f GiB short", need, m.FreeHostMemoryGB, need-m.FreeHostMemoryGB+m.hostReservationDebtGB)
-	}
-	if len(fit.failed) > 0 {
-		return fmt.Sprintf("no_capacity: start probe needs %d CPU core; %d admissible; %d short", j.Spec.Needs.cores(), m.FreeCPUCores, j.Spec.Needs.cores()-m.FreeCPUCores)
+	why := q.targetPlacementWait(j, m)
+	switch {
+	case why.Code == "memory",
+		why.Code == "cores" && m.cpuLedger && m.EffectiveCPUCores > 0,
+		why.Code == "shared_host_pressure" && m.SharedHost != nil && q.sharedPressureFresh(m) && m.SharedHostYieldReason != "":
+		return why.String()
 	}
 	return ""
 }

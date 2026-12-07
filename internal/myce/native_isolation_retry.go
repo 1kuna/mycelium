@@ -55,29 +55,20 @@ func (q *Queue) recordNativeIsolationRefusal(j *Job, r Result) {
 	j.NativeIsolationRefusals[host] = NativeIsolationRefusal{Check: j.ExecutionCause.LaunchRefusal, Machine: r.Machine, Attempt: r.Attempt, At: q.clock.Now()}
 }
 
-// A busy host or one still qualifying a compatible extension is a route.
-// Use the existing permanent-capacity view so that temporary load does not
-// turn a host-local refusal into an operator pause.
+// Another machine is a route when the plan doesn't rule it out for the job
+// and its worker is reporting: a busy host or one still preparing or
+// qualifying is a wait there, so temporary load never turns a host-local
+// refusal into an operator pause. A silent worker, one without a memory
+// reading or one refusing launches isn't evidence of a route.
 func (q *Queue) nativeIsolationAlternative(j *Job) bool {
-	probe := *j
-	probe.State = "queued"
-	alternate := false
-	q.evaluateTargets(&probe, func(fit targetFit, candidate *Job, target *Machine) bool {
-		live := q.s.Machines[target.ID]
-		if _, refused := j.NativeIsolationRefusals[hostID(target)]; refused || fit.excluded || live == nil ||
-			!q.hostSessionOpen(live, live.Session) || !q.structuralDemandPolicyIgnoringMaintenance(candidate, target) ||
-			workerMemoryHold(target) != nil ||
-			!candidate.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(target) {
+	here, _ := q.planVerdict(j)
+	for id, why := range here {
+		_, refused := j.NativeIsolationRefusals[hostID(q.s.Machines[id])]
+		if !refused && !why.Rules() && !slices.Contains([]string{"silent", "memory_unknown", "launch_refused"}, why.Code) {
 			return true
 		}
-		alternate = fit.failures == 0 || fit.failures == 1 && fit.first == "shared input cache" && target.SharedInputCache == nil
-		if !alternate && fit.first == "extension" {
-			state, _ := q.resolveQualification(&probe, target, nil)
-			alternate = state != "unavailable"
-		}
-		return !alternate
-	})
-	return alternate
+	}
+	return false
 }
 
 func (q *Queue) maintainNativeIsolationPause(j *Job) {

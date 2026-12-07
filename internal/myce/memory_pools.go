@@ -649,19 +649,6 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, preparationCores []int
 	return nil
 }
 
-func memoryIntent(j *Job) *Job {
-	copy := *j
-	copy.MemoryEnvelope = nil
-	copy.Spec.Needs.Memory = ""
-	n := &copy.Spec.Needs
-	n.HostMemoryGB = max(n.HostMemoryGB, minimumHostMemoryGB, j.Spec.Run.MemoryGB)
-	for _, side := range j.Spec.Run.Sidecars {
-		n.HostMemoryGB = max(n.HostMemoryGB, side.MemoryGB)
-	}
-	n.MemoryGB = max(n.MemoryGB, j.DeviceMemoryFloorGB)
-	return &copy
-}
-
 const declareMemory = "declare positive memory_gb (host RAM for CPU work, GPU memory otherwise)"
 
 // A plain job that states no usable memory figure, judged on normalized needs
