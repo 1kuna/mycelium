@@ -14,9 +14,9 @@ import (
 // the facts install can't measure; Explicit names the ones supplied.
 type SetupOptions struct {
 	Action, Role, Config string
-	DryRun, UninstallNow                                     bool
-	Values                                                   ServiceConfig
-	Explicit                                                 map[string]bool
+	DryRun, UninstallNow bool
+	Values               ServiceConfig
+	Explicit             map[string]bool
 }
 
 const LegacyWorkerSettingsNotice = "Mycelium: loaded legacy worker settings; newly generated services read machine settings from saved config."
