@@ -54,15 +54,7 @@ func capabilityFits(j *Job, m *Machine) bool {
 	if m.CapabilityProfile != nil && m.CapabilityProfile.MemoryLayout == "unified" {
 		systemNeed += j.Spec.Needs.MemoryGB
 	}
-	if !ok || accelerator < j.Spec.Needs.MemoryGB || system < systemNeed {
-		return false
-	}
-	if j.OOMCapacity != nil {
-		// Larger means no smaller in either pool, strictly larger in at least one.
-		old := j.OOMCapacity
-		return accelerator >= old.MemoryGB && system >= old.HostMemoryGB && (accelerator > old.MemoryGB || system > old.HostMemoryGB)
-	}
-	return true
+	return ok && accelerator >= j.Spec.Needs.MemoryGB && system >= systemNeed
 }
 
 func jobCapabilityCapacity(j *Job, m *Machine) (accelerator, system float64, ok bool) {

@@ -332,7 +332,7 @@ func pooledHostCharge(j *Job, m *Machine, sample hostMemorySample, now time.Time
 		charge = j.MemoryEnvelope.HostGB
 	}
 	current := pooledFootprint(sample, unifiedCUDA(m))
-	held = max(charge, sample.peakGB, current, retainedHostCharge(j))
+	held = max(charge, sample.peakGB, current)
 	if j.Memory != nil {
 		held = max(held, j.Memory.RAM.PeakGB)
 	}

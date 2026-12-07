@@ -318,7 +318,7 @@ func shadowAttempt(j Job, expected float64, reading shadowMemoryReading, at time
 
 func stopExpectedCard(j Job, platform string, capacity float64) float64 {
 	if platform == "xpu" {
-		floor := max(j.Spec.Needs.MinDeviceMemoryGB, j.DeviceMemoryFloorGB) / float64(max(1, len(j.AllocatedDevices)))
+		floor := j.Spec.Needs.MinDeviceMemoryGB / float64(max(1, len(j.AllocatedDevices)))
 		if j.Memory != nil && j.Memory.Card != nil {
 			card := j.Memory.Card
 			floor = max(floor, card.PriorPeakGB)

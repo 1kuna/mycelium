@@ -2,6 +2,7 @@ package myce
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -63,11 +64,24 @@ func TestQueueHistoryDoesNotAmplifyControlWrites(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Production still holds split rows in the r6.77 shared-reference form
+	// (their frozen recipes sit only in "$refs"); slice 4's replay missed such
+	// blobs. Rewrite the fixture's recipes into that form.
 	var err error
-	var splitRefs bool
+	var data []byte
+	recipesKey := fieldPrefix("jobs/fixture") + base64.RawURLEncoding.EncodeToString([]byte("environment_recipes"))
+	if err = q.db.QueryRow("SELECT data FROM queue_state WHERE key=?", recipesKey).Scan(&data); err != nil {
+		t.Fatal("fixture needs a split recipe field:", err)
+	}
+	var stored map[string]json.RawMessage
+	if err = json.Unmarshal(data, &stored); err != nil {
+		t.Fatal(err)
+	}
 	refsKey := fieldPrefix("jobs/fixture") + base64.RawURLEncoding.EncodeToString([]byte("$refs"))
-	if err = q.db.QueryRow("SELECT EXISTS(SELECT 1 FROM queue_state WHERE key=?)", refsKey).Scan(&splitRefs); err != nil || !splitRefs {
-		t.Fatalf("fixture needs a split shared-reference table: %v, %v", splitRefs, err)
+	for key, value := range map[string]string{refsKey: "[" + string(stored["fixture"]) + "]", recipesKey: `{"fixture":{"$ref":0},"repeat":{"$ref":0}}`} {
+		if _, err = q.db.Exec(upsertQueueState, key, value); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err = q.db.Exec("DROP TABLE file_references; DROP TABLE file_reference_index"); err != nil {
 		t.Fatal(err)

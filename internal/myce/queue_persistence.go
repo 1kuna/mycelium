@@ -483,7 +483,7 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch) (*queuePersistenceUpda
 		return nil
 	}
 	put := func(key string, value any) error {
-		data, err := q.marshalPersistenceValue(key, value)
+		data, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
@@ -781,24 +781,6 @@ func fieldPrefix(key string) string {
 	return "fields/" + base64.RawURLEncoding.EncodeToString([]byte(key)) + "/"
 }
 func persistenceFields(data []byte, pageBytes int) (map[string]json.RawMessage, error) {
-	// The queue's record codec puts the reference table first. It can be
-	// many pages of immutable history. Borrow that value from the already
-	// encoded record instead of decoding and copying it into a RawMessage.
-	if bytes.HasPrefix(data, jobRecordRefsPrefix) {
-		start := len(jobRecordRefsPrefix) - 1
-		end, ok := skipJSONValue(data, start)
-		if ok && data[end] == ',' && end-start > pageBytes {
-			body := make([]byte, 1, len(data)-end)
-			body[0] = '{'
-			body = append(body, data[end+1:]...)
-			fields, err := persistenceFields(body, pageBytes)
-			if err != nil {
-				return nil, err
-			}
-			fields[base64.RawURLEncoding.EncodeToString([]byte("$refs"))] = data[start:end]
-			return fields, nil
-		}
-	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(data, &object); err != nil {
 		return nil, err
@@ -1008,15 +990,6 @@ func assembleQueueRecord(root []byte, members map[string]json.RawMessage) ([]byt
 		object[field] = value
 	}
 	return json.Marshal(object)
-}
-
-// Dirty records are encoded exactly once. No whole-state comparison caches.
-func (q *Queue) marshalPersistenceValue(key string, value any) ([]byte, error) {
-	data, err := json.Marshal(value)
-	if j, ok := value.(*Job); ok && err == nil && q.slimJobRecords && strings.HasPrefix(key, "jobs/") && !mutableJob(j) {
-		data = slimJobRecord(data)
-	}
-	return data, err
 }
 
 // Large attachments already have their own SQLite rows in normalized-state-v3.
