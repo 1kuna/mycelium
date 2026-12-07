@@ -233,9 +233,6 @@ func (q *Queue) moveAttempt(j *Job, o moveOrder) bool {
 	}
 	if o.stop != nil {
 		j.PriorityPolicy = q.priorityMatch(j.Spec)
-		if o.cause != memoryPressureCause {
-			q.s.Preemptions = append(q.s.Preemptions, Preemption{At: now, Job: j.ID, Project: j.Spec.Project, For: o.asker})
-		}
 	}
 	if row.tiered && !o.rank {
 		j.PreemptionCount++

@@ -182,7 +182,6 @@ func (q *Queue) measureRequests(next http.Handler, registered map[string]struct{
 				q.observeRequest(route, duration)
 			}
 			slow := q.requestLatencies.record(route, duration)
-			q.requestHealth.recordRequest(q.clock.Now(), route, duration, 0)
 			if slow {
 				status := max(response.status, http.StatusOK)
 				attribution := ""

@@ -3398,10 +3398,6 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
-        "last_health_alert_attempt": {
-          "type": "integer",
-          "x-contract": "diagnostic"
-        },
         "last_stop_outcome": {
           "type": "string",
           "x-contract": "diagnostic"

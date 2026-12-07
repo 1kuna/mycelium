@@ -74,9 +74,6 @@ func status(ctx context.Context, std stdio, args []string) error {
 	query := url.Values{}
 	if *sections != "" {
 		query.Set("sections", *sections)
-		if !*history {
-			query.Set("compact_evidence", "true")
-		}
 	}
 	if *history {
 		query.Set("detail", "full")

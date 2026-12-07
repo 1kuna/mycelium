@@ -545,9 +545,8 @@ type Job struct {
 	// runs on a CPU target; a requeue restores them (MY-54).
 	CPUFallbackFrom *ResourceNeeds `json:"cpu_fallback_from,omitempty"`
 	// SubmissionReused is set only on a keyed submit reply, never on stored jobs.
-	SubmissionReused       bool             `json:"submission_reused,omitempty"`
-	LastHealthAlertAttempt int              `json:"last_health_alert_attempt,omitempty"`
-	AttemptHistory         []AttemptOutcome `json:"attempt_history,omitempty"`
+	SubmissionReused bool             `json:"submission_reused,omitempty"`
+	AttemptHistory   []AttemptOutcome `json:"attempt_history,omitempty"`
 	// Read-only observations; never physical-release evidence for another attempt.
 	Cancellation      *Cancellation      `json:"cancellation,omitempty"`
 	CancellationScope *CancellationScope `json:"cancellation_scope,omitempty"`
@@ -1000,9 +999,8 @@ type RestartGraceStatus struct {
 var servedCapabilities = []string{"paused_start_window_frozen"}
 
 type Snapshot struct {
-	Idle               *IdleReport         `json:"idle,omitempty"`
-	Summary            *StatusSummary      `json:"summary,omitempty"`
-	IdleHistoryStorage *IdleHistoryStorage `json:"idle_history_storage,omitempty"`
+	Idle    *IdleReport    `json:"idle,omitempty"`
+	Summary *StatusSummary `json:"summary,omitempty"`
 
 	EvidenceRetention   *EvidenceRetention   `json:"evidence_retention,omitempty"`
 	Freshness           *SnapshotFreshness   `json:"freshness,omitempty"`

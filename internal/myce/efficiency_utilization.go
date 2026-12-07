@@ -38,23 +38,20 @@ func (q *Queue) targetActivity(t *Machine) (occupied bool, activity string) {
 			occupied = true
 		}
 	}
-	unknown := false
-	if unknown {
-		activity = ""
-	}
 	return occupied, activity
 }
 
 type UtilizationReport struct {
 	nonProductionHours     float64
 	nonProductionBusyHours float64
-	Since                  time.Time         `json:"since"`
-	Through                time.Time         `json:"through"`
-	IdleCardHoursWhileWait float64           `json:"idle_card_hours_while_work_waited"`
-	BusyCardHoursWhileWait float64           `json:"busy_card_hours_while_work_waited"`
-	UnknownCardHours       float64           `json:"unknown_card_hours"`
+	Since                  time.Time `json:"since"`
+	Through                time.Time `json:"through"`
+	IdleCardHoursWhileWait float64   `json:"idle_card_hours_while_work_waited"`
+	BusyCardHoursWhileWait float64   `json:"busy_card_hours_while_work_waited"`
+	UnknownCardHours       float64   `json:"unknown_card_hours"`
+	// MY-52's third measure: busy share of accelerator time outside production.
+	NonProductionBusyShare *float64          `json:"non_production_gpu_busy_share,omitempty"`
 	Cards                  []CardUtilization `json:"cards"`
-	WouldFit               []WouldFitRow     `json:"would_have_fit_at_measured_size"`
 	Coverage               string            `json:"coverage"`
 }
 
@@ -71,12 +68,4 @@ type CardUtilization struct {
 	BusyByReason    map[string]float64 `json:"busy_while_waiting_hours_by_reason,omitempty"`
 	HeldByReason    map[string]float64 `json:"held_hours_by_reason,omitempty"`
 	UnknownByReason map[string]float64 `json:"unknown_hours_by_reason,omitempty"`
-	IdleWouldFit    map[string]float64 `json:"idle_while_waiting_hours_by_measured_fit_blocker,omitempty"`
-	BusyWouldFit    map[string]float64 `json:"busy_while_waiting_hours_by_measured_fit_blocker,omitempty"`
-}
-
-type WouldFitRow struct {
-	Blocker  string  `json:"blocker"`
-	Episodes int     `json:"job_episodes"`
-	JobHours float64 `json:"job_hours"`
 }

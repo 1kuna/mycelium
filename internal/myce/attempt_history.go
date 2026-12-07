@@ -21,7 +21,6 @@ type AttemptOutcome struct {
 	LaunchTimings      *LaunchTimings          `json:"launch_timings,omitempty"`
 	PublicationTimings *PublicationTimings     `json:"publication_timings,omitempty"`
 	inputsStaged       bool                    // transient positive staging evidence; not part of the wire/history shape.
-	lossAlert          bool                    // queue-detected loss or startup expiry, before state changes.
 	Placement          *PlacementDecision      `json:"placement,omitempty"`
 	Diagnostics        *AttemptDiagnostics     `json:"diagnostics,omitempty"`
 	Attempt            int                     `json:"attempt"`
@@ -140,7 +139,6 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 			log.Printf("event=launch_outcome job=%s attempt=%d predicate=%s reason=%q detail=%q", j.ID, outcome.Attempt, cause.Predicate, cause.Reason, cause.String())
 		}
 	}
-	q.alertAttemptLoss(j, outcome)
 	q.recordLaunchRefusalHealth(j, outcome)
 	q.recordRemainingAttemptHealth(j, outcome)
 	for i, old := range j.AttemptHistory {

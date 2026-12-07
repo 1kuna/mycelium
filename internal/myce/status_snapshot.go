@@ -32,7 +32,7 @@ type statusOptions struct {
 	jobs, project, before string
 	since                 time.Time
 	limit                 int
-	full, compactEvidence bool
+	full                  bool
 	sections              []string
 }
 
@@ -47,7 +47,7 @@ func parseStatusOptions(v url.Values) (statusOptions, error) {
 		case "":
 		case "alerts":
 			o.sections = append(o.sections, "health")
-		case "jobs", "machines", "storage", "work", "health", "usage", "diagnostics", "idle":
+		case "jobs", "machines", "storage", "health", "usage", "diagnostics", "idle":
 			o.sections = append(o.sections, section)
 		default:
 			return invalid(nil)
@@ -72,12 +72,6 @@ func parseStatusOptions(v url.Values) (statusOptions, error) {
 		if v.Get("jobs") == "" {
 			o.jobs = "all"
 		}
-	}
-	if s := v.Get("compact_evidence"); s != "" {
-		if s != "true" || o.full || len(o.sections) == 0 {
-			return invalid(nil)
-		}
-		o.compactEvidence = true
 	}
 	return o, nil
 }
@@ -111,7 +105,6 @@ func (o *statusOptions) shape() statusShape {
 // sectionTrims drop what a section read did not ask for.
 var sectionTrims = map[string]func(*Snapshot){
 	"storage":     func(s *Snapshot) { s.StorageObservations, s.FileStore = nil, nil },
-	"work":        func(s *Snapshot) { s.WorkCurves = nil },
 	"health":      func(s *Snapshot) { s.HealthAlerts = nil },
 	"usage":       func(s *Snapshot) { s.Usage = UsageReport{} },
 	"diagnostics": func(s *Snapshot) { s.RequestLatencies, s.EvidenceRetention = nil, nil },
@@ -436,15 +429,16 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 		out.RequestLatencies = q.requestLatencies.snapshot()
 		asked := func(section string) bool { return o == nil || o.full || slices.Contains(o.sections, section) }
 		if asked("usage") {
-			out.Usage, err = v.readUsage(q.usageReader, out.Now.Add(-7*24*time.Hour), ctx)
+			out.Usage, err = readUsage(ctx, q.usageReader, out.Now)
 		}
 		if err == nil && o != nil && contains(o.sections, "idle") {
 			out.Idle, err = q.readIdleStatus(ctx, out.Now)
 		}
 		if err == nil && asked("storage") {
-			q.readStorageStatus(ctx, &out, v.captureFileStoreStatus())
+			out.FileStore = v.captureFileStoreStatus().status(ctx)
 		}
 		if o != nil && !o.full {
+			out.WorkCurves = nil // Learned curves are retained history.
 			for section, trim := range sectionTrims {
 				if !asked(section) {
 					trim(&out)
@@ -457,7 +451,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 					out.Jobs[i] = &c
 				}
 			}
-			if o.compactEvidence {
+			if len(o.sections) != 0 {
 				dropRetainedEvidence(&out)
 			}
 			out.Machines = slices.DeleteFunc(out.Machines, func(m *Machine) bool { return m.Replacement != nil })
@@ -770,11 +764,10 @@ func (v *Queue) statusMachine(source, m *Machine) Machine {
 	return c
 }
 
-// dropRetainedEvidence keeps current machine state for a compact section
-// read: no curves, health baselines, older health samples or fault evidence.
-// Machines are copied, because published status can share their layers.
+// dropRetainedEvidence keeps current machine state for a section read: no
+// health baselines, older health samples or fault evidence. Machines are
+// copied, because published status can share their layers.
 func dropRetainedEvidence(s *Snapshot) {
-	s.WorkCurves = nil
 	machines := make([]*Machine, len(s.Machines))
 	for i, source := range s.Machines {
 		m := *source
@@ -1060,7 +1053,7 @@ func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, v *Queu
 	var err error
 	out.RequestLatencies = q.requestLatencies.snapshot()
 	out.RejectedRequests = q.rejectedRequests.snapshot()
-	if out.Usage, err = v.readUsage(q.usageReader, out.Now.Add(-7*24*time.Hour), ctx); err != nil {
+	if out.Usage, err = readUsage(ctx, q.usageReader, out.Now); err != nil {
 		return err
 	}
 	if contains(o.sections, "idle") {
@@ -1068,7 +1061,7 @@ func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, v *Queu
 			return err
 		}
 	}
-	q.readStorageStatus(ctx, &out, v.captureFileStoreStatus())
+	out.FileStore = v.captureFileStoreStatus().status(ctx)
 	out.Freshness = q.statusFreshness(readCommitted(v.clock), read, false)
 	out.QueueRuntime = q.queueRuntimeStatus()
 	out = publicStatusValue(out)

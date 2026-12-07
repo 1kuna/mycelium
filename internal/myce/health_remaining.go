@@ -55,18 +55,6 @@ func (q *Queue) detectRemainingHealth() {
 		}
 		seen["cache/"+m.ID] = true // Retire conditions only when their worker is gone.
 	}
-	for _, j := range q.liveJobs() {
-		if terminal(j.State) || cancelled(j) {
-			continue
-		}
-		if stall := j.currentStall(); stall != nil {
-			host := j.Machine
-			if m := q.s.Machines[j.Machine]; m != nil {
-				host = hostID(m)
-			}
-			observe("stalled/"+j.ID, true, HealthAlert{Kind: stall.Kind, Host: host, Project: j.Spec.Project, JobID: j.ID, Attempt: j.Attempt, Stall: stall})
-		}
-	}
 	for _, m := range q.s.Machines {
 		if m.Replacement != nil {
 			continue
@@ -75,16 +63,8 @@ func (q *Queue) detectRemainingHealth() {
 		intentional := m.Leaving || mode == "disabled" || mode == "drained" || mode == "draining"
 		observe("reports/"+m.ID+"/tool_inventory_report_missing", !intentional && toolNeeded[m.ID] && m.toolInventory == nil && m.ToolInventory == nil, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: "tool_inventory_report_missing"})
 	}
-	if release := q.s.EnrollmentRelease; release != nil {
-		for machine, update := range q.s.FleetUpdates {
-			observe("update/"+machine, update.Release == release.Manifest.Version && update.Failure != "",
-				HealthAlert{Kind: "update_failed", Host: update.Host, Reason: update.Failure})
-		}
-	}
-	// pin-reason/ conditions are no longer raised; the prefix clears the ones
-	// a previous release stored.
 	for key := range q.s.Health.Conditions {
-		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "cache/") || strings.HasPrefix(key, "pin-reason/") || strings.HasPrefix(key, "update/") || strings.HasPrefix(key, "stalled/")
+		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "cache/")
 		if managed && !seen[key] {
 			q.observeCurrentHealth(key, false, HealthAlert{})
 		}

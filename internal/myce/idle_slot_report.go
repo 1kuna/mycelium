@@ -83,12 +83,11 @@ func (q *Queue) slotReport(ctx context.Context, since, through time.Time) (*Util
 	defer h.readMu.RUnlock()
 	if h.db != nil {
 		rows, err := h.db.QueryContext(ctx, `SELECT host,start,end,state,reason,data FROM host_idle_intervals
-WHERE host>=x'66' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, since.UnixNano(), through.UnixNano())
+WHERE host>=x'73' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, since.UnixNano(), through.UnixNano())
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
-		fits := map[string]WouldFitRow{}
 		for rows.Next() {
 			var series, state, reason string
 			var start, end int64
@@ -96,21 +95,8 @@ WHERE host>=x'66' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 			if err := rows.Scan(&series, &start, &end, &state, &reason, &data); err != nil {
 				return nil, err
 			}
-			kind, key := series[:1], series[1:]
+			key := series[1:]
 			from, until := time.Unix(0, start).UTC(), time.Unix(0, end).UTC()
-			if kind == fitSeries {
-				fit := fits[state]
-				fit.Blocker = state
-				if !from.Before(since) {
-					fit.Episodes++
-				}
-				fit.JobHours += minTime(through, until).Sub(maxTime(since, from)).Hours()
-				fits[state] = fit
-				continue
-			}
-			if kind != slotSeries {
-				continue
-			}
 			c, err := card(key)
 			if err != nil {
 				return nil, err
@@ -134,9 +120,6 @@ WHERE host>=x'66' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 		}
 		if err := rows.Err(); err != nil {
 			return nil, err
-		}
-		for _, name := range slices.Sorted(maps.Keys(fits)) {
-			r.WouldFit = append(r.WouldFit, fits[name])
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(cards)) {
@@ -163,6 +146,10 @@ WHERE host>=x'66' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 		r.UnknownCardHours += c.Hours[cardUnknown]
 		r.Cards = append(r.Cards, *c)
 	}
+	if r.nonProductionHours > 0 {
+		share := r.nonProductionBusyHours / r.nonProductionHours
+		r.NonProductionBusyShare = &share
+	}
 	slices.SortFunc(r.Cards, func(a, b CardUtilization) int {
 		return strings.Compare(a.Host+"/"+a.Machine+"/"+a.Device, b.Host+"/"+b.Machine+"/"+b.Device)
 	})
@@ -184,10 +171,8 @@ func (r *UtilizationReport) addSlot(ctx context.Context, c *CardUtilization, fro
 	switch state {
 	case cardIdleWorkWaiting:
 		addSlotHours(&c.IdleByReason, reason, hours)
-		addSlotHours(&c.IdleWouldFit, detail.WouldFit, hours)
 	case cardBusyWorkWaiting:
 		addSlotHours(&c.BusyByReason, reason, hours)
-		addSlotHours(&c.BusyWouldFit, detail.WouldFit, hours)
 	case cardHeld:
 		addSlotHours(&c.HeldByReason, reason, hours)
 	case cardUnknown:

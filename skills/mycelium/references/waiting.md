@@ -101,4 +101,6 @@ class: it starts on a card nobody else holds, and nothing joins it. For a
 check that needs a whole host, use `myce extension check --reserve`.
 
 Read `idle.slots` from `myce status --sections idle --json` for the last
-seven days' hours and recorded wait reasons for each accelerator and CPU pool.
+seven days' hours and recorded wait reasons for each accelerator and CPU pool,
+and `non_production_gpu_busy_share` for how busy the accelerators were outside
+production work.
