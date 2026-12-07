@@ -86,6 +86,9 @@ const (
 	shapeIdle                        // the idle section alone
 )
 
+// current reads current work only, as summary rows.
+func (s statusShape) current() bool { return s == shapeSummary || s == shapeMachines }
+
 func (o *statusOptions) shape() statusShape {
 	switch {
 	case o == nil || o.full:
@@ -120,18 +123,17 @@ var sectionTrims = map[string]func(*Snapshot){
 // statusSelection is the rows one read returns. Filters select rows; they
 // never change the fleet context the rows are projected against.
 type statusSelection struct {
-	ids      map[string]bool // nil selects every job
-	page     *StatusJobsPage
-	summary  bool // compact rows: the default summary and the machines section
-	machines bool // the machines section keeps full machine rows
-	private  bool
+	ids     map[string]bool // nil selects every job
+	page    *StatusJobsPage
+	shape   statusShape
+	private bool
 }
 
 func (s statusSelection) mode() rowMode {
 	switch {
 	case s.private:
 		return rowPrivate
-	case s.summary:
+	case s.shape.current():
 		return rowSummary
 	}
 	return rowDetail
@@ -141,7 +143,7 @@ func (o *statusOptions) selectJobs(jobs map[string]*Job, settled []settledEntry)
 	if o == nil {
 		return statusSelection{}, nil
 	}
-	sel := statusSelection{ids: map[string]bool{}, page: &StatusJobsPage{Mode: o.jobs}, summary: o.shape() == shapeSummary || o.shape() == shapeMachines, machines: o.shape() == shapeMachines}
+	sel := statusSelection{ids: map[string]bool{}, page: &StatusJobsPage{Mode: o.jobs}, shape: o.shape()}
 	var history []*Job
 	candidates := slices.Collect(maps.Values(jobs))
 	for _, e := range settled {
@@ -298,31 +300,38 @@ func (v *Queue) custody() *Queue {
 	return v.statusCustody
 }
 
-func (q *Queue) statusSnapshotOptions(o *statusOptions, contexts ...context.Context) (Snapshot, error) {
-	s, _, err := q.statusRead(o, contexts...)
-	return s, err
+// statusProjection is one status read: the public document projected from
+// one committed publication, and the plan solved for that generation. Every
+// status view renders it: the compact view, the document (view=snapshot,
+// sections, pages), the streamed history and the web page.
+type statusProjection struct {
+	doc  Snapshot
+	read planRead
+	view *Queue // the read's source; nil for the idle section
+	sel  statusSelection
 }
 
-// statusRead projects one status document from one publication and, when a
-// returned row waits, the plan of that generation.
-func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snapshot, planRead, error) {
-	ctx, finish, err := q.requestBudgets.projectionContext(q.pinStatusRead(requestContext(contexts)))
+// projectStatus projects o's status document. nil o is the whole document.
+// stream leaves the rows to streamStatus, which encodes them one at a time;
+// its caller holds the projection allocation until they are written.
+func (q *Queue) projectStatus(ctx context.Context, o *statusOptions, stream bool) (statusProjection, error) {
+	ctx, finish, err := q.requestBudgets.projectionContext(q.pinStatusRead(ctx))
 	if err != nil {
-		return Snapshot{}, planRead{}, err
+		return statusProjection{}, err
 	}
 	defer finish()
 	shape := o.shape()
 	if shape == shapeIdle {
 		now := q.clock.Now()
 		idle, err := q.readIdleStatus(ctx, now)
-		return Snapshot{Now: now, Idle: idle, QueueCapabilities: servedCapabilities}, planRead{}, err
+		return statusProjection{doc: Snapshot{Now: now, Idle: idle, QueueCapabilities: servedCapabilities}}, err
 	}
-	summary := shape == shapeSummary || shape == shapeMachines
-	if o != nil && !summary {
+	summary := shape.current()
+	if o != nil && !summary && !stream {
 		owned := *o
 		limit, err := q.requestBudgets.pageLimit(ctx, reflect.TypeFor[Job](), owned.limit)
 		if err != nil {
-			return Snapshot{}, planRead{}, err
+			return statusProjection{}, err
 		}
 		owned.limit = min(cmp.Or(owned.limit, limit), limit)
 		o = &owned
@@ -330,20 +339,20 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 	ctx = q.pinStatusContact(ctx)
 	v, inputs, err := q.statusSource(ctx, "", nil, summary, shape == shapeMachines)
 	if err != nil {
-		return Snapshot{}, planRead{}, err
+		return statusProjection{}, err
 	}
 	sel, err := q.selectStatusJobs(ctx, v, o, summary)
 	if err != nil {
-		return Snapshot{}, planRead{}, err
+		return statusProjection{}, err
 	}
-	read := q.planFor(ctx, v, sel)
+	p := statusProjection{read: q.planFor(ctx, v, sel), view: v, sel: sel}
 	var budgets []*requestBudgets
 	if !summary {
 		budgets = append(budgets, &q.requestBudgets)
 	}
-	out, err := v.statusDocument(ctx, sel, read, false, budgets...)
+	out, err := v.statusDocument(ctx, sel, p.read, stream, budgets...)
 	if err != nil {
-		return Snapshot{}, planRead{}, err
+		return p, err
 	}
 	out.RejectedRequests = q.rejectedRequests.snapshot()
 	if summary {
@@ -384,11 +393,13 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 			out.Machines = slices.DeleteFunc(out.Machines, func(m *Machine) bool { return m.Replacement != nil })
 		}
 	}
-	out.Freshness = q.statusFreshness(readCommitted(v.clock), read, false)
+	out.Freshness = q.statusFreshness(readCommitted(v.clock), p.read, false)
+	out.QueueRuntime = q.queueRuntimeStatus()
+	p.doc = publicStatusValue(out)
 	if err == nil {
 		err = ctx.Err()
 	}
-	return out, read, err
+	return p, err
 }
 
 // statusDocument projects the fleet fields and the selected rows. stream
@@ -435,12 +446,12 @@ func (v *Queue) statusDocument(ctx context.Context, sel statusSelection, read pl
 	for _, key := range slices.Sorted(maps.Keys(v.s.WorkObservations)) {
 		out.WorkCurves = append(out.WorkCurves, v.s.WorkObservations[key])
 	}
-	if sel.summary {
+	if sel.shape.current() {
 		out.FleetUpgrade = copyObservationValue(reflect.ValueOf(out.FleetUpgrade)).Interface().(*FleetUpgradeStatus)
 	}
 	for _, m := range v.s.Machines {
 		source := m
-		if sel.summary && !sel.machines {
+		if sel.shape == shapeSummary {
 			c := compactMachine(m)
 			source = &c
 		}
@@ -573,17 +584,6 @@ func (v *Queue) statusRow(ctx context.Context, stored *Job, read planRead, mode 
 		}
 	}
 	return &j, nil
-}
-
-// writerSnapshot is the in-process document of the writer's own state,
-// unredacted, with the writer's plan of it. The caller holds the writer turn.
-func (q *Queue) writerSnapshot(ctx context.Context) (Snapshot, error) {
-	p := &publishedPlan{order: map[string]int{}}
-	p.plan, _ = q.placementPlan()
-	for i, start := range p.plan.Starts {
-		p.order[start.Job] = i + 1
-	}
-	return q.statusDocument(ctx, statusSelection{private: true}, planRead{plan: p}, false)
 }
 
 // planFor reads the plan only when a selected row waits for it.
@@ -787,11 +787,11 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 		}
 	}
 	ctx = q.pinStatusContact(ctx)
-	s, read, err := q.statusRead(&statusOptions{jobs: "active"}, ctx)
+	p, err := q.projectStatus(ctx, &statusOptions{jobs: "active"}, false)
 	if err != nil {
 		return "", err
 	}
-	s = publicStatusValue(s)
+	s, read := p.doc, p.read
 	captured := s.Freshness.CapturedAt
 	s.Freshness, s.QueueRuntime = nil, nil
 	snapshot, err := json.Marshal(s)
@@ -936,26 +936,15 @@ func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *
 	return j, q.statusFreshness(readCommitted(v.clock), read, false), nil
 }
 
-// serveStatusHistory streams the full document: fleet fields once, then one
-// private row at a time, so only that row and its encoding are live.
+// serveStatusHistory streams the whole document: fleet fields once, then one
+// detail row at a time, so only that row and its encoding are live.
 func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, o statusOptions) {
-	ctx := pinRead(r.Context(), q.publishedReads.Load())
-	ctx, finish, err := q.requestBudgets.projectionContext(ctx)
-	if err != nil {
-		respond(w, nil, err)
-		return
-	}
-	defer finish()
-	ctx = q.pinStatusContact(ctx)
-	v, _, err := q.statusSource(ctx, "", nil, false, false)
+	ctx, finish, err := q.requestBudgets.projectionContext(pinRead(r.Context(), q.publishedReads.Load()))
 	if err == nil {
-		var sel statusSelection
-		if sel, err = q.selectStatusJobs(ctx, v, &o, false); err == nil {
-			read := q.planFor(ctx, v, sel)
-			var out Snapshot
-			if out, err = v.statusDocument(ctx, sel, read, true); err == nil {
-				err = q.streamStatus(ctx, w, v, out, sel, read, o)
-			}
+		defer finish()
+		var p statusProjection
+		if p, err = q.projectStatus(ctx, &o, true); err == nil {
+			err = q.streamStatus(ctx, w, p)
 		}
 	}
 	if err != nil {
@@ -963,10 +952,11 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, o sta
 	}
 }
 
-func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, v *Queue, out Snapshot, sel statusSelection, read planRead, o statusOptions) error {
+func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, p statusProjection) error {
+	v, read := p.view, p.read
 	var rows []*Job
 	for _, j := range v.s.Jobs {
-		if sel.has(j.ID) {
+		if p.sel.has(j.ID) {
 			rows = append(rows, j)
 		}
 	}
@@ -983,25 +973,10 @@ func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, v *Queu
 		index[j.ID] = j
 	}
 	sort.SliceStable(ordered, func(i, k int) bool { return statusBefore(ordered[i], ordered[k]) })
-	var err error
-	out.RequestLatencies = q.requestLatencies.snapshot()
-	out.RejectedRequests = q.rejectedRequests.snapshot()
-	if out.Usage, err = readUsage(ctx, q.usageReader, out.Now); err != nil {
+	if err := chargeProjectionValue(ctx, p.doc); err != nil {
 		return err
 	}
-	if contains(o.sections, "idle") {
-		if out.Idle, err = q.readIdleStatus(ctx, out.Now); err != nil {
-			return err
-		}
-	}
-	out.FileStore = v.captureFileStoreStatus().status(ctx)
-	out.Freshness = q.statusFreshness(readCommitted(v.clock), read, false)
-	out.QueueRuntime = q.queueRuntimeStatus()
-	out = publicStatusValue(out)
-	if err = chargeProjectionValue(ctx, out); err != nil {
-		return err
-	}
-	data, err := json.Marshal(out)
+	data, err := json.Marshal(p.doc)
 	if err != nil {
 		return err
 	}

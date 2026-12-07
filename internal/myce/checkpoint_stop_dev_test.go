@@ -327,7 +327,7 @@ else:
 					t.Fatalf("partial bytes were lost or mistaken for a verified blob: %+v (%+v)", p, p.Upload)
 				}
 				want := "accepted_bytes=" + strconv.Itoa(fileUploadChunkSize)
-				if !strings.Contains(strings.Join(status.Lines(false), "\n"), want) {
+				if !strings.Contains(strings.Join(status.Lines(), "\n"), want) {
 					t.Fatalf("status text omitted %s", want)
 				}
 				return p.Upload

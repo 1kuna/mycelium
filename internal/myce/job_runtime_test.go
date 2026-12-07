@@ -6,7 +6,7 @@ import (
 
 func runtimeJob(t *testing.T, q *Queue, id string) *Job {
 	t.Helper()
-	snap, err := q.publicStatusSnapshot(nil)
+	snap, err := statusDoc(q, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

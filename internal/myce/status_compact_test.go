@@ -95,7 +95,7 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	for i, want := range []string{"150s left to start", "147s left to start"} {
 		data := statusViewResponse(t, q, "/api/status")
 		if err := json.Unmarshal([]byte(data), &compact); err != nil || len(compact.Jobs) != 1 || compact.Freshness == nil ||
-			compact.Freshness.Cached != (i == 1) || !strings.Contains(strings.Join(compact.Lines(true), "\n"), want) ||
+			compact.Freshness.Cached != (i == 1) || !strings.Contains(strings.Join(compact.Lines(), "\n"), want) ||
 			!strings.Contains(statusViewResponse(t, q, "/"), want) {
 			t.Fatalf("compact startup countdown missing %q on read %d: %s, %v", want, i, data, err)
 		}
@@ -145,25 +145,15 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	}
 }
 
-// Lines is the text view: the same fields, reasons bounded to one line. The
-// status page shows these same lines.
-func (c CompactStatus) Lines(full bool) []string {
-	var jobs, hyphas []string
-	now := c.renderTime()
-	for _, j := range c.Jobs {
-		jobs = append(jobs, j.lines(full, now)...)
+// Lines are the status page's text lines, in page order.
+func (c CompactStatus) Lines() []string {
+	d := statusPageView{CompactStatus: c}.page()
+	lines := append([]string{d.Header}, d.Notices...)
+	for _, j := range d.Jobs {
+		lines = append(lines, j.Lines...)
 	}
-	for _, p := range c.Paused {
-		jobs = append(jobs, fmt.Sprintf("paused %d %s: %s", p.Count, p.Project, compactLine(p.Reason)))
+	for _, h := range d.Hyphas {
+		lines = append(append(lines, h.ID+": "+h.Summary), h.Details...)
 	}
-	if jobs == nil {
-		jobs = []string{"No jobs yet."}
-	}
-	for _, h := range c.Hyphas {
-		hyphas = append(hyphas, "hypha "+h.ID+": "+h.summary())
-		for _, d := range h.details() {
-			hyphas = append(hyphas, "  "+d)
-		}
-	}
-	return slices.Concat([]string{c.header()}, c.noticeLines(), jobs, hyphas, c.footerLines())
+	return append(lines, d.Footer...)
 }

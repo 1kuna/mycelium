@@ -124,13 +124,13 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		}
 		usage := len(r.URL.Query()) != 0 && (options.full || slices.Contains(options.sections, "usage"))
 		if err == nil && (usage || options.jobs != "active") {
-			var s Snapshot
-			if s, err = a.Queue.publicStatusSnapshot(&options, r.Context()); err == nil {
+			var p statusProjection
+			if p, err = a.Queue.projectStatus(r.Context(), &options, false); err == nil {
 				if usage {
-					view.Usage = s.Usage
+					view.Usage = p.doc.Usage
 				}
 				if options.jobs != "active" {
-					rows := newCompactStatus(s)
+					rows := newCompactStatus(p.doc)
 					view.Jobs, view.Paused = rows.Jobs, rows.Paused
 				}
 			}
@@ -158,10 +158,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			respond(w, nil, reject("status_query_invalid", nil))
 			return
 		}
-		// Explicit peer byte ceilings retain the bounded, buffered contract.
-		// Ordinary full-history readers consume a single streamed document.
-		_, peerLimited := r.Context().Value(peerResponseBudgetKey{}).(int64)
-		if options.full && !peerLimited {
+		if options.full {
 			a.Queue.serveStatusHistory(w, r, options)
 			return
 		}
@@ -172,20 +169,15 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		} else if len(query) == 0 {
 			data, err = a.Queue.cachedStatus(false, r.Context())
 		} else {
-			var snapshot Snapshot
-			snapshot, err = a.Queue.publicStatusSnapshot(&options, r.Context())
+			var p statusProjection
+			p, err = a.Queue.projectStatus(r.Context(), &options, false)
 			var encoded []byte
 			if err == nil && view == "" && options.shape() == shapeSummary {
-				encoded, err = json.Marshal(newCompactStatus(snapshot))
+				encoded, err = json.Marshal(newCompactStatus(p.doc))
 			} else if err == nil {
-				encoded, err = json.Marshal(snapshot)
+				encoded, err = json.Marshal(p.doc)
 			}
 			data = string(encoded)
-		}
-		// Current work cannot be paged away to fit a smaller peer. Apply its
-		// negotiated allowance to the actual compact document, including cache hits.
-		if peer, ok := r.Context().Value(peerResponseBudgetKey{}).(int64); ok && err == nil && int64(len(data)) > peer {
-			err = &HTTPError{Status: 503, Code: "projection_capacity_exceeded", Message: fmt.Sprintf("status response requires %d bytes; fitting bytes=%d", len(data), peer)}
 		}
 		w.Header().Add("Vary", "Accept-Encoding")
 		if err == nil {

@@ -35,7 +35,7 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := rendered.String()
-	text := strings.Join(view.Lines(true), "\n")
+	text := strings.Join(view.Lines(), "\n")
 	for _, want := range []string{
 		"disabled by operator", "worker-a", "cuda", "38.5", "host RAM 21.5 GiB", "CPU 6/8 cores free",
 		"index backlog", "atlas is ahead of its fair share; verso goes first", "next: wait", "waited 1m30s",

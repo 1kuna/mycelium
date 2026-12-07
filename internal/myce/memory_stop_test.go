@@ -97,7 +97,7 @@ func TestXPUForecastRequiresMeasuredOverage(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				compact, err := q.statusSnapshotOptions(&statusOptions{jobs: "active"})
+				compact, err := statusDoc(q, &statusOptions{jobs: "active"})
 				if err != nil {
 					t.Fatal(err)
 				}

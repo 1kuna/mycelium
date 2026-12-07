@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -162,6 +163,29 @@ func finishInterrupted(t *testing.T, q *Queue, j *Job) {
 		t.Fatal(err)
 	}
 }
+
+// Snapshot is the writer's own unredacted document of resident jobs, after
+// maintenance; job() reads a settled job's committed row.
+func (q *Queue) Snapshot() (out Snapshot, err error) {
+	err = q.updateRequest(context.Background(), func() error {
+		q.maintain()
+		p := &publishedPlan{order: map[string]int{}}
+		p.plan, _ = q.placementPlan()
+		for i, start := range p.plan.Starts {
+			p.order[start.Job] = i + 1
+		}
+		out, err = q.statusDocument(context.Background(), statusSelection{private: true}, planRead{plan: p}, false)
+		return err
+	})
+	return out, err
+}
+
+// statusDoc is the public status document o selects; nil is all of it.
+func statusDoc(q *Queue, o *statusOptions) (Snapshot, error) {
+	p, err := q.projectStatus(context.Background(), o, false)
+	return p.doc, err
+}
+
 func result(j *Job, success bool) Result {
 	return Result{Machine: j.Machine, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Success: success, Error: "test error"}
 }
@@ -358,8 +382,8 @@ func compactStatusFinding(t *testing.T, q *Queue, path, id string) *JobFinding {
 		}
 		for _, j := range view.Jobs {
 			if j.ID == id {
-				if j.Finding != nil && (strings.Contains(j.Reason, "finding (") || !slices.Contains(view.Lines(true), "  "+j.Finding.Text())) {
-					t.Fatalf("compact finding duplicated or clipped: %q %q", j.Reason, view.Lines(true))
+				if j.Finding != nil && (strings.Contains(j.Reason, "finding (") || !slices.Contains(view.Lines(), "  "+j.Finding.Text())) {
+					t.Fatalf("compact finding duplicated or clipped: %q %q", j.Reason, view.Lines())
 				}
 				return j.Finding
 			}

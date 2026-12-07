@@ -118,7 +118,7 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 	outcome.State = j.State
 	retainFinalizationSummary(j, &outcome)
 	// Reuse status redaction, including availability text supplied by workers.
-	outcome.Reason = statusJobCopy(&Job{State: j.State, Reason: j.Reason, ExecutionCause: outcome.ExecutionCause}).Reason
+	outcome.Reason = statusJobValue(&Job{State: j.State, Reason: j.Reason, ExecutionCause: outcome.ExecutionCause}).Reason
 	e := JobLedgerEntry{Attempt: outcome.Attempt, Machine: outcome.Machine, Session: outcome.Session, Kind: "outcome", Reason: outcome.Reason, State: outcome.State}
 	if e.Reason == "" {
 		e.Reason = e.State

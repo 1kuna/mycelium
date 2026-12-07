@@ -34,7 +34,6 @@ type requestMemoryMeasurement struct {
 }
 
 type requestBudgetKey struct{}
-type peerResponseBudgetKey struct{}
 type requestAllocation struct {
 	budgets     *requestBudgets
 	limit, held int64
@@ -214,13 +213,6 @@ func (q *Queue) withRequestBudget(w http.ResponseWriter, r *http.Request) (*http
 	}
 	if n <= 0 {
 		return r, func() {}, &HTTPError{Status: 503, Code: "request_capacity_unavailable", Message: "queue has no measured request memory capacity; fitting wire bytes=0; retry after headroom recovers"}
-	}
-	if r.Header.Get("X-Myce-Request-Budgets") == requestBudgetProtocol && r.Header.Get("X-Myce-Max-Response-Bytes") != "" {
-		peer, parseErr := strconv.ParseInt(r.Header.Get("X-Myce-Max-Response-Bytes"), 10, 64)
-		if parseErr != nil || peer <= 0 {
-			return r, func() {}, &HTTPError{Status: 400, Code: "request_budget_invalid", Message: "max response bytes must be positive"}
-		}
-		r = r.WithContext(context.WithValue(r.Context(), peerResponseBudgetKey{}, peer))
 	}
 	if r.Header.Get("X-Myce-Request-Budgets") == requestBudgetProtocol {
 		if peer, err := time.Parse(time.RFC3339Nano, r.Header.Get("X-Myce-Transport-Deadline")); err == nil {
@@ -479,9 +471,6 @@ func (b *requestBudgets) pageLimit(ctx context.Context, element reflect.Type, re
 	capacity, err := b.capacity(ctx)
 	if err != nil {
 		return 0, err
-	}
-	if peer, ok := ctx.Value(peerResponseBudgetKey{}).(int64); ok {
-		capacity = min(capacity, peer)
 	}
 	b.mu.Lock()
 	row := b.rowBytes

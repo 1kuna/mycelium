@@ -21,6 +21,9 @@
   availability and in `myce host status HOST`.
 - `myce status JOB_ID` prints a single line with the state, reason and next
   action when available.
+- Every view is a rendering of one projection: the committed state and the
+  plan solved for it, read once per request. `--history` streams that
+  projection's rows one at a time.
 - Everything else is the queue's JSON, printed as it arrives. `--json` is the
   compact view (`CompactStatus`); `--sections jobs,machines` prints only those
   sections, with current machine state only; `--history` returns retained
