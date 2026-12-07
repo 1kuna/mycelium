@@ -44,18 +44,6 @@ func wallTimeDeadline(j *Job) *time.Time {
 	at := j.StartedAt.Add(j.Spec.wallTimeDuration())
 	return &at
 }
-func (q *Queue) maintainWallTimeLimits() {
-	now := q.clock.Now()
-	for _, j := range q.liveJobs() {
-		if j.State != "running" || cancelled(j) {
-			continue
-		}
-		if at := wallTimeDeadline(j); at != nil && !now.Before(*at) {
-			q.moveAttempt(j, moveOrder{cause: wallTimeLimit, why: wallTimeLimit})
-			j.ExecutionCause = wallTimeCause()
-		}
-	}
-}
 
 // Use ordinary command-failure policy (no automatic retry), never loss policy.
 // Terminal state is not release proof: the existing copies/releases retain custody.

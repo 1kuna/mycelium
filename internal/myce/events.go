@@ -81,7 +81,7 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 			entries[eventKey(e)] = e
 		}
 		jobs := q.s.Jobs
-		if q.records != nil && !q.simulation && q.records.jobCount == len(jobs) {
+		if q.records != nil && q.records.jobCount == len(jobs) {
 			jobs = q.records.stopEvents
 		}
 		for _, j := range jobs {

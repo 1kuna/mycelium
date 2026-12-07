@@ -85,7 +85,7 @@ func checkDeliveryDestination(root *os.Root, path, recorded string) error {
 func (q *Queue) registerDeliveryDestinations() error {
 	q.mu.RLock()
 	var roots []string
-	if !q.fileCheckpoints && !q.simulation {
+	if !q.fileCheckpoints {
 		roots = append(roots, q.root)
 	}
 	q.mu.RUnlock()

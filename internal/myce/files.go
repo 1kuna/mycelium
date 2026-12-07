@@ -372,7 +372,6 @@ func classifyFileStoreResponse(status int, code string) fileTransferState {
 
 const attemptOutputUploadPurpose = "attempt-output"
 const jobInputUploadPurpose = "job-input"
-const fileImportUploadPurpose = "import"
 
 func (a API) registerFiles(mux *requestMux) {
 	q := a.Queue

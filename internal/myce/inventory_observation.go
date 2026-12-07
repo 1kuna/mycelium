@@ -73,16 +73,6 @@ func safeInventoryObservation(p *InventoryObservation) *InventoryObservation {
 	return &out
 }
 
-func (q *Queue) expireInventoryObservations() {
-	for _, m := range q.s.Machines {
-		p := m.InventoryProbe
-		if p != nil && (p.State == "ready" || p.State == "partial") && !inventoryObservationFresh(p, q.clock.Now()) {
-			q.touchMachine(m.ID)
-			p.State = "stale"
-		}
-	}
-}
-
 type inventoryProgressKey struct{}
 type inventoryProgress struct {
 	mu        sync.Mutex

@@ -86,7 +86,7 @@ func rebaseCheckpoint(root string, j *Job) {
 
 // checkpointPath runs under q.mu and performs no I/O.
 func (q *Queue) checkpointPath(id string) string {
-	if q.shards.ready.Load() && !q.fileCheckpoints && !q.simulation {
+	if q.shards.ready.Load() && !q.fileCheckpoints {
 		if shard := checkpointShard(id); shard != "" {
 			return filepath.Join(q.root, shard, id)
 		}
@@ -98,7 +98,7 @@ func (q *Queue) checkpointPath(id string) string {
 // must not hold q.mu; the work itself never takes it.
 func (q *Queue) kickCheckpointShards() <-chan struct{} {
 	s := &q.shards
-	if !s.enabled || s.ready.Load() || q.fileCheckpoints || q.simulation {
+	if !s.enabled || s.ready.Load() || q.fileCheckpoints {
 		return nil
 	}
 	s.mu.Lock()

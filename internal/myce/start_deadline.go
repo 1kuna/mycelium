@@ -139,7 +139,8 @@ func withdrawnOfferGivenUp(j *Job, now time.Time) bool {
 	return j.State == "stopping" && j.StartedAt == nil && j.Spec.Priority == "production" && !cancelled(j) && expired(j.Spec.GiveUpAt, now)
 }
 
-// Expire before planning any new reclaim or assignment. Release custody is independent.
+// The state half: production windows start, and capacity waiting pauses and
+// resumes a relative window as the plan sees room. Expiry is the job timer's.
 func (q *Queue) maintainStartDeadlines() {
 	now := q.clock.Now()
 	for _, j := range q.liveJobs() {
@@ -156,110 +157,132 @@ func (q *Queue) maintainStartDeadlines() {
 	var starts map[string]bool
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" && j.Spec.StartBy != nil {
-			plan, _ = q.planPlacement()
-			starts = make(map[string]bool, len(plan.Starts))
-			for _, start := range plan.Starts {
-				starts[start.Job] = true
-			}
+			plan, starts = q.startPlan()
 			break
 		}
 	}
 	for _, j := range q.liveJobs() {
-		if j.State == "queued" && j.Spec.StartBy != nil && !absoluteStartBy(j) {
-			why := plan.Waiting[j.ID]
-			waiting := why.Kind == placement.WaitingForRoom && why.Code != "silent" && why.Code != "memory_unknown" ||
-				j.Spec.Priority == "production" && (why.Code == hostMaintenanceJobHold || why.Code == "machine_off" || why.Code == "card_off") ||
-				why.Code == "release" || why.Code == "move" || why.Code == "rank"
-			if j.StartCapacityWaiting != waiting {
-				q.touchJob(j.ID)
-				if j.StartCapacityWaiting && (starts[j.ID] || why.Kind == placement.Preparing) {
-					deadline := now.Add(startCapacityBudget(j))
-					j.Spec.StartBy = &deadline
-				}
-				j.StartCapacityWaiting = waiting
-			}
-		} else if j.State == "stopping" && j.StartedAt == nil {
-			waiting := q.offLimitsReleaseWait(j, now)
-			if j.StartCapacityWaiting != waiting {
-				q.touchJob(j.ID)
-				if j.StartCapacityWaiting && !q.offLimitsRoute(j) && j.Spec.StartBy != nil && now.Before(releaseWaitDeadline(j)) {
-					// The route came back before the release arrived and within
-					// the pause bound. Give the release the relative budget
-					// again, as a queued wait gets. Past the bound, the expired
-					// window stands and the job fails below.
-					deadline := now.Add(startCapacityBudget(j))
-					j.Spec.StartBy = &deadline
-				}
-				j.StartCapacityWaiting = waiting
-			}
-		}
-		giveUp := withdrawnOfferGivenUp(j, now)
-		pending := q.startupPending(j) || giveUp
-		executionExpired := false
-		if check := j.Spec.ExtensionCheck; check != nil && check.Timeout != "" && j.StartedAt != nil && !terminal(j.State) && !cancelled(j) {
-			timeout, _ := time.ParseDuration(check.Timeout) // validated at submission
-			executionExpired = !now.Before(j.StartedAt.Add(timeout))
-		}
-		if !pending && !executionExpired {
-			continue
-		}
-		if pending && !executionExpired && j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "" {
-			continue // The refusal report requeues it and restores the caller's remainder.
-		}
-		if !expired(j.Spec.StartBy, now) && !executionExpired && !giveUp {
-			continue
-		}
-		q.touchJob(j.ID)
-		reason := holdReason(planHold(plan.Waiting[j.ID]))
-		if j.State != "queued" {
-			reason = "waiting for command start"
-		}
-		if j.State == "queued" && expired(j.Spec.GiveUpAt, now) && j.Spec.GiveUpAt.Before(*j.Spec.StartBy) {
-			j.State = "failed"
-			j.Reason = "give-up time reached"
-			j.FinishedAt = &now
-			continue
-		}
-		if j.State == "running" || j.State == "stopping" {
-			if c := currentAttemptCopy(j); c != nil && c.StopRequestedAt == nil {
-				c.StopRequestedAt = &now
-			}
-			j.StopAt = &now
-			j.LastStopOutcome = "release pending"
-			q.retainRelease(j)
-			key := releaseKey(HostRelease{Job: j.ID, Machine: j.Machine, Session: j.Session, Attempt: j.Attempt})
-			if r, ok := q.s.HostReleases[key]; ok {
-				r.CleanupFailed = true
-				q.s.HostReleases[key] = r
-			}
-		}
-		outcome := attemptOutcome(j, Result{Interrupted: true})
-		j.State = "failed"
-		j.StartCapacityWaiting = false
-		j.Reason = "production start deadline exceeded: " + reason
-		if giveUp {
-			j.Reason = "give-up time reached: " + reason
-		}
-		if j.Spec.ExtensionCheck != nil {
-			j.Reason = "never started: " + reason
-			if executionExpired {
-				j.Reason = "check execution timeout exceeded"
-			}
-		}
-		j.FinishedAt = &now
-		for i := range j.Copies {
-			j.Copies[i].Recoverable = false
-		}
-		outcome.lossAlert = !executionExpired && expired(j.Spec.StartBy, now)
-		// Public receipts deliberately redact internal placement detail. Keep
-		// one queue-local diagnostic even when no attempt was ever assigned.
-		event := "production_start_failed"
-		if j.Spec.ExtensionCheck != nil {
-			event = "extension_check_timeout"
-		}
-		log.Printf("event=%s job=%s attempt=%d reason=%q", event, j.ID, j.Attempt, j.Reason)
-		q.recordAttemptOutcome(j, outcome)
+		q.updateStartCapacity(j, now, plan, starts)
 	}
+}
+
+func (q *Queue) startPlan() (placement.Plan, map[string]bool) {
+	plan, _ := q.planPlacement()
+	starts := make(map[string]bool, len(plan.Starts))
+	for _, start := range plan.Starts {
+		starts[start.Job] = true
+	}
+	return plan, starts
+}
+
+func (q *Queue) updateStartCapacity(j *Job, now time.Time, plan placement.Plan, starts map[string]bool) {
+	if j.State == "queued" && j.Spec.StartBy != nil && !absoluteStartBy(j) {
+		why := plan.Waiting[j.ID]
+		waiting := why.Kind == placement.WaitingForRoom && why.Code != "silent" && why.Code != "memory_unknown" ||
+			j.Spec.Priority == "production" && (why.Code == hostMaintenanceJobHold || why.Code == "machine_off" || why.Code == "card_off") ||
+			why.Code == "release" || why.Code == "move" || why.Code == "rank"
+		if j.StartCapacityWaiting != waiting {
+			q.touchJob(j.ID)
+			if j.StartCapacityWaiting && (starts[j.ID] || why.Kind == placement.Preparing) {
+				deadline := now.Add(startCapacityBudget(j))
+				j.Spec.StartBy = &deadline
+			}
+			j.StartCapacityWaiting = waiting
+		}
+	} else if j.State == "stopping" && j.StartedAt == nil {
+		waiting := q.offLimitsReleaseWait(j, now)
+		if j.StartCapacityWaiting != waiting {
+			q.touchJob(j.ID)
+			if j.StartCapacityWaiting && !q.offLimitsRoute(j) && j.Spec.StartBy != nil && now.Before(releaseWaitDeadline(j)) {
+				// The route came back before the release arrived and within
+				// the pause bound. Give the release the relative budget
+				// again, as a queued wait gets. Past the bound, the expired
+				// window stands and the job fails below.
+				deadline := now.Add(startCapacityBudget(j))
+				j.Spec.StartBy = &deadline
+			}
+			j.StartCapacityWaiting = waiting
+		}
+	}
+}
+
+// expireStartDeadline fails a job whose startup window, give-up time or
+// qualification execution budget ran out.
+func (q *Queue) expireStartDeadline(j *Job, now time.Time) {
+	giveUp := withdrawnOfferGivenUp(j, now)
+	pending := q.startupPending(j) || giveUp
+	executionExpired := false
+	if check := j.Spec.ExtensionCheck; check != nil && check.Timeout != "" && j.StartedAt != nil && !terminal(j.State) && !cancelled(j) {
+		timeout, _ := time.ParseDuration(check.Timeout) // validated at submission
+		executionExpired = !now.Before(j.StartedAt.Add(timeout))
+	}
+	if !pending && !executionExpired {
+		return
+	}
+	if pending && !executionExpired && j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "" {
+		return // The refusal report requeues it and restores the caller's remainder.
+	}
+	if !expired(j.Spec.StartBy, now) && !executionExpired && !giveUp {
+		return
+	}
+	var plan placement.Plan // Only a queued window that ran out plans.
+	if j.State == "queued" {
+		var starts map[string]bool
+		plan, starts = q.startPlan()
+		if q.updateStartCapacity(j, now, plan, starts); !q.startupPending(j) || !expired(j.Spec.StartBy, now) {
+			return
+		}
+	}
+	q.touchJob(j.ID)
+	reason := holdReason(planHold(plan.Waiting[j.ID]))
+	if j.State != "queued" {
+		reason = "waiting for command start"
+	}
+	if j.State == "queued" && expired(j.Spec.GiveUpAt, now) && j.Spec.GiveUpAt.Before(*j.Spec.StartBy) {
+		j.State = "failed"
+		j.Reason = "give-up time reached"
+		j.FinishedAt = &now
+		return
+	}
+	if j.State == "running" || j.State == "stopping" {
+		if c := currentAttemptCopy(j); c != nil && c.StopRequestedAt == nil {
+			c.StopRequestedAt = &now
+		}
+		j.StopAt = &now
+		j.LastStopOutcome = "release pending"
+		q.retainRelease(j)
+		key := releaseKey(HostRelease{Job: j.ID, Machine: j.Machine, Session: j.Session, Attempt: j.Attempt})
+		if r, ok := q.s.HostReleases[key]; ok {
+			r.CleanupFailed = true
+			q.s.HostReleases[key] = r
+		}
+	}
+	outcome := attemptOutcome(j, Result{Interrupted: true})
+	j.State = "failed"
+	j.StartCapacityWaiting = false
+	j.Reason = "production start deadline exceeded: " + reason
+	if giveUp {
+		j.Reason = "give-up time reached: " + reason
+	}
+	if j.Spec.ExtensionCheck != nil {
+		j.Reason = "never started: " + reason
+		if executionExpired {
+			j.Reason = "check execution timeout exceeded"
+		}
+	}
+	j.FinishedAt = &now
+	for i := range j.Copies {
+		j.Copies[i].Recoverable = false
+	}
+	outcome.lossAlert = !executionExpired && expired(j.Spec.StartBy, now)
+	// Public receipts deliberately redact internal placement detail. Keep
+	// one queue-local diagnostic even when no attempt was ever assigned.
+	event := "production_start_failed"
+	if j.Spec.ExtensionCheck != nil {
+		event = "extension_check_timeout"
+	}
+	log.Printf("event=%s job=%s attempt=%d reason=%q", event, j.ID, j.Attempt, j.Reason)
+	q.recordAttemptOutcome(j, outcome)
 }
 
 // Keep a failed startup's resources fenced until its exact execution is released.

@@ -194,9 +194,6 @@ func (q *Queue) maintainJobPause(parent *Job) {
 		q.touchJob(parent.ID)
 		parent.YieldPause = nil
 	}
-	if parent.State == "paused" && parent.Pause != nil && parent.Pause.Parent == "" && expired(parent.Pause.Until, q.clock.Now()) {
-		q.resumeJob(parent)
-	}
 	if parent.FanOut == nil {
 		return
 	}

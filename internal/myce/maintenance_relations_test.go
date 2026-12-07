@@ -53,8 +53,8 @@ func TestQueueMaintenanceClosureRollbackRestart(t *testing.T) {
 		}
 	}
 	clock.Advance(time.Second)
-	// A full pass installs a new pass record; a repeated request in the same
-	// transaction keeps it and settles only changed relations.
+	// A repeated pass in the same transaction keeps its record and settles
+	// only changed relations.
 	onePass := func() error {
 		q.maintain()
 		first := q.maintenance

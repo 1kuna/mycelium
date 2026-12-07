@@ -29,9 +29,6 @@ type PieceBinding struct {
 }
 
 func dependencyReady(j *Job) bool {
-	if j.simGatherWait {
-		return false
-	}
 	if j.Spec.After != nil {
 		return j.Dependency != nil && j.Dependency.State == "ready" && j.Dependency.ReadyAt != nil
 	}

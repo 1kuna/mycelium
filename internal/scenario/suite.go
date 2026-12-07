@@ -1008,6 +1008,11 @@ func (suite suite) pipeline(t *testing.T) {
 		}
 		f.finish(f.launch(largeGPU, run), map[string]string{"result.txt": string(got) + " processed"})
 		f.expectResult(b.ID, "succeeded", largeGPU, map[string]string{"result.txt": data + " processed"})
+		// A consumer submitted after its producer succeeded binds at once.
+		late := f.offer(largeGPU, f.submit(next).ID)
+		if late.Dependency == nil || late.Dependency.Execution.ID != a.ID {
+			t.Fatal("a later consumer did not bind the accepted producer execution")
+		}
 	})
 	t.Run("pieces on different workers return one keyed result", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, smallGPU, peerGPU)

@@ -463,7 +463,7 @@ func (w *readWarmer) start(published *atomic.Pointer[publishedReadIndex]) {
 // store, retention, grace and loss settings) without a commit. Republish the
 // unchanged records with that configuration, so committed reads include it.
 func (q *Queue) republishReads() {
-	if q.readGeneration != nil && !q.simulation && (q.records == nil || !q.records.updating) {
+	if q.readGeneration != nil && (q.records == nil || !q.records.updating) {
 		q.publishReadRuntime()
 	}
 }
@@ -473,7 +473,7 @@ func (q *Queue) republishReads() {
 // so committed reads see that contact without taking q.mu themselves.
 func (q *Queue) republishContact() {
 	index := q.publishedReads.Load()
-	if index == nil || index.capture == nil || q.simulation {
+	if index == nil || index.capture == nil {
 		return
 	}
 	next := *index
@@ -863,7 +863,7 @@ type committedReadCapture struct {
 func (q *Queue) freezeReadCapture() *committedReadCapture {
 	generation, environments, runtime := q.readGeneration, q.readEnvironments, q.readRuntime
 	source := &Queue{clock: frozenClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
-		simulation: q.simulation, lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
+		lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true}
 	source.hostMemoryLedgers = q.hostMemoryLedgers
 	source.fleetQueue = q.fleetQueueSnapshot()
@@ -907,7 +907,7 @@ func (capture *committedReadCapture) readQueue(ctx context.Context, id string, s
 // as contact rather than silence (#684); the reader takes only contactMu.
 func (capture *committedReadCapture) statusContactInputs(q *Queue, at time.Time) *Queue {
 	base := capture.contactInputs
-	v := &Queue{clock: frozenClock(at), simulation: base.simulation, lossTimeouts: base.lossTimeouts,
+	v := &Queue{clock: frozenClock(at), lossTimeouts: base.lossTimeouts,
 		restartUntil: base.restartUntil, restartControlUntil: base.restartControlUntil, restartGraceDuration: base.restartGraceDuration, restartService: base.restartService,
 		s: base.s, contacts: make(map[string]*workerContact, len(base.s.Machines))}
 	if base.mu.control != nil {
@@ -989,7 +989,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		readAt = contact.clock.Now()
 	}
 	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable, evidenceRetention: base.evidenceRetention,
-		simulation: base.simulation, lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
+		lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
 		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true, statusReadRoot: capture.generation.root}
 	source.hostMemoryLedgers = base.hostMemoryLedgers

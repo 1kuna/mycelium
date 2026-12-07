@@ -89,9 +89,6 @@ func (q *Queue) workerArrival(m *Machine, includePending bool) (time.Time, bool)
 	if c := q.contacts[m.ID]; c != nil && c.session == m.Session {
 		suspect = c.suspect
 		arrival = c.processedArrival
-		if q.simulation {
-			arrival = m.LastSeen // The event loop compresses continuous heartbeats.
-		}
 		for p := range c.pending {
 			if includePending {
 				arrival = maxTime(arrival, p.arrived)
@@ -226,7 +223,7 @@ func (q *Queue) freezeContactView(v *Queue) {
 // In particular, machineLossTimeout must not scan retained jobs repeatedly on
 // the live queue merely to copy a worker's contact evidence.
 func (q *Queue) captureContactInputs(clock Clock) *Queue {
-	v := &Queue{clock: clock, simulation: q.simulation, lossTimeouts: q.lossTimeouts,
+	v := &Queue{clock: clock, lossTimeouts: q.lossTimeouts,
 		restartUntil: q.restartUntil, restartControlUntil: q.restartControlUntil, restartGraceDuration: q.restartGraceDuration, restartService: q.restartService,
 		s:        state{Jobs: map[string]*Job{}, Machines: map[string]*Machine{}},
 		contacts: map[string]*workerContact{}}
@@ -261,7 +258,7 @@ func (q *Queue) captureContactInputs(clock Clock) *Queue {
 // contact reads too, including efficiency ticks and pinned status generations.
 // Offline imports may install jobs before the index is built.
 func (q *Queue) contactJobs() map[string]*Job {
-	if q.observationLive == nil && q.records != nil && !q.simulation && q.records.live != nil && q.records.jobCount == len(q.s.Jobs) {
+	if q.observationLive == nil && q.records != nil && q.records.live != nil && q.records.jobCount == len(q.s.Jobs) {
 		return q.records.live
 	}
 	return q.liveJobs()

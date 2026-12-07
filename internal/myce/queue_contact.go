@@ -151,7 +151,7 @@ func (q *Queue) acceptContactPeriod(m *Machine, period time.Duration, pending *c
 		// Qualify a legacy sender on its second arrival, before scheduling this
 		// response. Waiting until response settlement would idle it for an extra
 		// send interval. The contact undo discards learning on commit failure.
-		if c.seenArrival && !q.simulation && !q.networkQuiet && q.s.NetworkRecoveryAt.IsZero() {
+		if c.seenArrival && !q.networkQuiet && q.s.NetworkRecoveryAt.IsZero() {
 			if gap := pending.arrived.Sub(c.arrivalWall); gap > 0 {
 				c.cadence.observe(gap.Seconds())
 			}

@@ -38,8 +38,9 @@ type queueRecords struct {
 	updating                  bool
 	editingInputClaims        bool
 	inputClaims               map[string]struct{}
-	after                     map[string][]string // Job ID -> the parents its after: bindings name.
-	dependents                map[string]int      // Parent ID -> retained jobs naming it in after:.
+	after                     map[string][]string        // Job ID -> the parents its after: bindings name.
+	dependents                map[string]map[string]bool // Parent ID -> retained jobs naming it in after:.
+	timers                    recordDeadlines            // Each live job's next clock fence (queue_timers.go).
 }
 
 type recordDeadline struct {
@@ -80,7 +81,7 @@ func (d *recordDeadlines) due(now time.Time) []string {
 }
 func (d *recordDeadlines) dueN(now time.Time, limit int) []string {
 	var ids []string
-	for len(d.heap) > 0 && !d.heap[0].at.After(now) && len(ids) < limit {
+	for len(d.heap) > 0 && !d.heap[0].at.After(now) && (limit < 0 || len(ids) < limit) {
 		v := heap.Pop(&d.heap).(recordDeadline)
 		if d.scheduled[v.id] == v.at {
 			delete(d.scheduled, v.id)
@@ -117,6 +118,7 @@ func (q *Queue) indexJob(id string, j *Job) {
 		q.evidenceGeneration++
 	}
 	q.indexDependency(id, j)
+	q.records.timers.set(id, q.jobDue(j))
 	if j != nil && workerStopEventJob(j) {
 		if q.records.stopEvents == nil {
 			q.records.stopEvents = make(map[string]*Job)
@@ -168,7 +170,7 @@ func (q *Queue) indexJobLogExpiry(id string, j *Job) {
 // retained job names, without scanning history.
 func (q *Queue) indexDependency(id string, j *Job) {
 	if q.records.after == nil {
-		q.records.after, q.records.dependents = map[string][]string{}, map[string]int{}
+		q.records.after, q.records.dependents = map[string][]string{}, map[string]map[string]bool{}
 	}
 	var parents []string
 	if j != nil {
@@ -179,7 +181,7 @@ func (q *Queue) indexDependency(id string, j *Job) {
 		return
 	}
 	for _, parent := range old {
-		if q.records.dependents[parent]--; q.records.dependents[parent] <= 0 {
+		if delete(q.records.dependents[parent], id); len(q.records.dependents[parent]) == 0 {
 			delete(q.records.dependents, parent)
 		}
 	}
@@ -187,7 +189,10 @@ func (q *Queue) indexDependency(id string, j *Job) {
 	if len(parents) > 0 {
 		q.records.after[id] = parents
 		for _, parent := range parents {
-			q.records.dependents[parent]++
+			if q.records.dependents[parent] == nil {
+				q.records.dependents[parent] = map[string]bool{}
+			}
+			q.records.dependents[parent][id] = true
 		}
 	}
 }
@@ -217,7 +222,7 @@ func (q *Queue) liveJobs() map[string]*Job {
 	if q.observationLive != nil {
 		return q.observationLive
 	}
-	if q.records == nil || q.simulation || !q.records.updating {
+	if q.records == nil || !q.records.updating {
 		return q.s.Jobs
 	}
 	return q.records.live

@@ -116,8 +116,8 @@ func (q *Queue) hostsWaitedOn() map[string]bool {
 	return hosts
 }
 
-// "efficiency/<subject>/<metric>" and "reports/<host>/<code>" group by their
-// final code; other keys by their first segment, scoped by the second.
+// "reports/<host>/<code>" groups by its final code; other keys by their first
+// segment, scoped by the second.
 func statusAlertGroups(conditions map[string]healthCondition) []StatusAlertGroup {
 	groups := map[string]*StatusAlertGroup{}
 	for key, c := range conditions {
@@ -126,12 +126,12 @@ func statusAlertGroups(conditions map[string]healthCondition) []StatusAlertGroup
 		}
 		parts := strings.Split(key, "/")
 		kind, scope := parts[0], ""
-		if len(parts) >= 3 && (kind == "efficiency" || kind == "reports") {
+		if len(parts) >= 3 && kind == "reports" {
 			kind, scope = kind+"/"+parts[len(parts)-1], strings.Join(parts[1:len(parts)-1], "/")
 		} else if len(parts) >= 2 {
 			scope = parts[1]
 		}
-		if strings.HasPrefix(scope, "work:") || len(scope) >= 16 && strings.Trim(scope, "0123456789abcdef") == "" {
+		if len(scope) >= 16 && strings.Trim(scope, "0123456789abcdef") == "" {
 			scope = ""
 		}
 		g := groups[kind]

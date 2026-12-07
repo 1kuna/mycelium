@@ -409,7 +409,7 @@ func (q *Queue) retainedJob(id string) *Job {
 	j := q.s.Jobs[id]
 	// Read-only projections also call this under RLock. Only writers may
 	// journal a job and invalidate the retained-memory index.
-	if q.simulation || q.records != nil && q.records.updating {
+	if q.records != nil && q.records.updating {
 		j = q.touchJob(id)
 	}
 	if j != nil {

@@ -81,11 +81,6 @@ type IdleDecision struct {
 	HoldKind  string             `json:"hold_kind,omitempty"`
 }
 
-const (
-	idleRefused = "idle_compatible_demand_refused"
-	idleUnknown = "unknown"
-)
-
 type idleCapture struct {
 	index    *publishedReadIndex
 	revision uint64

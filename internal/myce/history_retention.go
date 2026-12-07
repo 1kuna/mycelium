@@ -60,8 +60,6 @@ type expiredJobRow struct {
 	learning expiredJobLearning
 }
 
-const jobSummariesSchema = `CREATE TABLE IF NOT EXISTS job_summaries (id TEXT PRIMARY KEY, finished INTEGER NOT NULL, summary BLOB NOT NULL, learned BLOB)`
-
 func summarizeJob(q *Queue, j *Job) JobSummary {
 	s := JobSummary{ID: j.ID, Project: j.Spec.Project, Name: j.Spec.Name, State: j.State, Host: j.Machine}
 	if m := q.s.Machines[j.Machine]; m != nil {
@@ -92,7 +90,7 @@ func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 		hasJobFiles(j) && (!j.FilesExpired || j.FileReclamation == nil) ||
 		!q.records.logs.scheduled[id].IsZero() ||
 		q.retainsLegacyCheckpoint(j) ||
-		q.records.dependents[id] > 0
+		len(q.records.dependents[id]) > 0
 }
 
 // pruneJobHistory expires a bounded batch per maintenance pass. Encoding and
@@ -100,7 +98,7 @@ func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 // record under the lock and removes only records unchanged since the snapshot.
 func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 	ctx := requestContext(requestContexts)
-	if q.simulation || q.db == nil {
+	if q.db == nil {
 		return nil
 	}
 	unlock, err := requestObservationLock(ctx, &q.mu)

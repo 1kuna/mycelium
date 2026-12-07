@@ -174,6 +174,27 @@ func (q *Queue) releaseReservation(r Reservation, reason string) {
 
 const reservationStopCause = "validation_reservation_withdrawal"
 
+// The time half: lifetime expiry, and the lost-job backstop.
+func (q *Queue) expireReservations(now time.Time) (changed bool) {
+	for _, r := range q.s.Reservations {
+		if r.ReleasedAt != nil || now.Before(r.ExpiresAt) {
+			continue
+		}
+		j := q.retainedJob(r.Job)
+		if r.ExpiredAt == nil && r.ReadyAt == nil && j != nil && j.State == "queued" && !q.reservationCleanupPending(r, j) {
+			r.ExpiredAt = &now
+			r.Revision++
+			q.s.Reservations[r.ID] = r
+			changed = true
+		}
+		if j == nil && !q.reservationCleanupPending(r, j) {
+			q.releaseReservation(r, "maximum lifetime elapsed (lost-job backstop); bound job absent and no retained execution custody")
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (q *Queue) maintainReservations() {
 	now := q.clock.Now()
 	for _, r := range q.s.Reservations {
@@ -190,21 +211,12 @@ func (q *Queue) maintainReservations() {
 				}
 			}
 		}
-		if r.ExpiredAt == nil && r.ReadyAt == nil {
-			if !now.Before(r.ExpiresAt) && j != nil && j.State == "queued" && !q.reservationCleanupPending(r, j) {
-				r.ExpiredAt = &now
-				r.Revision++
-				q.s.Reservations[r.ID] = r
-			} else if len(q.reservationPending(r)) == 0 || j != nil && j.StartedAt != nil {
-				r.ReadyAt = &now
-				q.s.Reservations[r.ID] = r
-			}
+		if r.ExpiredAt == nil && r.ReadyAt == nil && (len(q.reservationPending(r)) == 0 || j != nil && j.StartedAt != nil) {
+			r.ReadyAt = &now
+			q.s.Reservations[r.ID] = r
 		}
-		switch {
-		case j != nil && terminal(j.State) && !q.reservationCleanupPending(r, j):
+		if j != nil && terminal(j.State) && !q.reservationCleanupPending(r, j) {
 			q.releaseReservation(r, "bound job terminal and all attempts and preparations physically released")
-		case j == nil && !now.Before(r.ExpiresAt) && !q.reservationCleanupPending(r, j):
-			q.releaseReservation(r, "maximum lifetime elapsed (lost-job backstop); bound job absent and no retained execution custody")
 		}
 	}
 	// Reuse maintenance's planned, no-retry-charge withdrawal of unstarted

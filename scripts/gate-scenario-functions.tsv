@@ -413,7 +413,6 @@ file_checkpoint.go	checkpointHandler
 file_checkpoint.go	publishCheckpoint
 file_checkpoint.go	verifyStoredManifest
 file_paths.go	noModelSymlinks
-file_retention.go	collectDurableFileReferences
 file_retention.go	expireJobFiles
 file_retention.go	expiredBlob
 file_retention.go	fileExpiryDeadline
@@ -544,7 +543,6 @@ host_launch.go	hostSessionLaunchAllowed
 host_launch.go	hostSessionOpen
 host_launch.go	issuePreparationFor
 host_launch.go	launchAttempt
-host_launch.go	launchPlanningMatters
 host_launch.go	reconcilePreparationPlans
 host_launch.go	untrackedPreparations
 host_launch.go	workerAwaitingLaunchCheckin
@@ -622,7 +620,6 @@ idle_storage.go	reclaimPages
 idle_storage.go	setBudget
 idle_storage.go	size
 input_staging.go	retainInputsStagedAt
-inventory_observation.go	expireInventoryObservations
 inventory_observation.go	inventoryWaitingReason
 inventory_observation.go	retainInventoryRefusals
 inventory_observation.go	safeInventoryObservation
@@ -691,7 +688,6 @@ machine_placement.go	releasedAttempt
 machine_placement.go	targetDevices
 machine_placement.go	targetKey
 machine_placement.go	validateMachineNames
-maintenance_relations.go	beginMaintenance
 maintenance_relations.go	enqueueMaintenance
 maintenance_relations.go	maintenanceJob
 maintenance_relations.go	relationVersion
@@ -1036,14 +1032,11 @@ queue.go	current
 queue.go	currentAttemptCopy
 queue.go	custodyLossTimeout
 queue.go	fleetQuiet
-queue.go	gatePlanningMatters
 queue.go	leave
 queue.go	leaveMachine
 queue.go	lockQueueDatabase
 queue.go	machineLossTimeout
 queue.go	maintain
-queue.go	maintainGate
-queue.go	maintainPass
 queue.go	markStarted
 queue.go	openQueue
 queue.go	openQueueSQLite
@@ -1180,6 +1173,12 @@ queue_state_permissions.go	resolveQueueDatabase
 queue_state_permissions.go	tightenQueuePath
 queue_state_permissions_darwin.go	openQueuePathForPermissions
 queue_state_permissions_darwin.go	removeQueueACL
+queue_timers.go	applyDue
+queue_timers.go	jobDue
+queue_timers.go	jobTimer
+queue_timers.go	machineDue
+queue_timers.go	machineTimer
+queue_timers.go	settleNetworkRecovery
 queue_wal_checkpoint.go	queueCheckpointDatabasePath
 queue_wal_checkpoint.go	queueCheckpointWriterDSN
 queue_wal_checkpoint.go	start
@@ -1197,7 +1196,6 @@ queue_writer.go	runWriter
 queue_writer.go	update
 queue_writer.go	updateRequest
 queue_writer.go	updateTransaction
-queue_writer.go	updateTransactionMode
 queue_writer.go	withoutQueueMutex
 read_snapshot.go	Now
 read_snapshot.go	UnmarshalJSON
@@ -1234,8 +1232,6 @@ read_snapshot.go	readRotateRight
 read_snapshot.go	readWalk
 read_snapshot.go	readWalkPrefix
 read_snapshot.go	republishReads
-read_snapshot.go	resolveReadIndex
-read_snapshot.go	resolveReadJobID
 read_snapshot.go	resolveReadSubmissionJobs
 read_snapshot.go	start
 read_snapshot.go	statusContactInputs
@@ -1273,6 +1269,7 @@ request_projection.go	chargeRetained
 request_projection.go	projectionAllocation
 request_projection.go	projectionContext
 request_projection.go	rewind
+reservation.go	expireReservations
 reservation.go	maintainReservations
 reservation.go	reservationAllows
 reservation.go	reservations
@@ -1332,6 +1329,7 @@ staging_cause.go	bindStagingCause
 staging_cause.go	safeStagingCause
 staging_phases.go	retainStagingTimings
 start_deadline.go	absoluteStartBy
+start_deadline.go	expireStartDeadline
 start_deadline.go	findStartEligibleHosts
 start_deadline.go	initializeStartDeadline
 start_deadline.go	maintainStartDeadlines
@@ -1344,9 +1342,11 @@ start_deadline.go	startEligibilityTargets
 start_deadline.go	startEligibleHosts
 start_deadline.go	startPlacementPolicyRejection
 start_deadline.go	startPlacementRejection
+start_deadline.go	startPlan
 start_deadline.go	startupPending
 start_deadline.go	startupReleaseHold
 start_deadline.go	statusStartup
+start_deadline.go	updateStartCapacity
 start_deadline.go	withdrawnOfferGivenUp
 start_refusal.go	clearStartRefusal
 start_refusal.go	recordedStartRefusal
@@ -1478,7 +1478,6 @@ wait_index.go	waitReasons
 wait_index.go	waitState
 wait_index.go	waitTimestamp
 wall_time.go	completionVerificationJob
-wall_time.go	maintainWallTimeLimits
 wall_time.go	projectWallTime
 wall_time.go	validateWallTime
 wall_time.go	wallTimeDeadline
