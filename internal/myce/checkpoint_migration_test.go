@@ -225,10 +225,11 @@ else:
     checkpoint.save(9)
     Path("result.txt").write_text("resumed:9")
 `}
-			var receipt Job
-			if err := client.Call(ctx, http.MethodPost, "/api/jobs", spec, &receipt); err != nil {
+			retained, err := submitRetained(dev.Queue, spec)
+			if err != nil {
 				t.Fatal(err)
 			}
+			receipt := *retained
 			path := "/api/jobs/" + receipt.ID
 			pauseAfterSave := func(ready string) Job {
 				t.Helper()

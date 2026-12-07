@@ -14,25 +14,36 @@ import (
 )
 
 // Runs inside TestDevStandaloneSmoke's owned `myce dev` process. TERM writes a
-// newer generation; resume must read it through the real checkpoint transport.
+// second generation; resume must read it through the real checkpoint transport.
 func proveDevPauseYield(t *testing.T, ctx context.Context, binary string, client myce.Client, root string, env []string) {
 	t.Helper()
 	ready, effect := filepath.Join(root, "yield-ready"), filepath.Join(root, "yield-effect")
-	spec := myce.Spec{Name: "checkpoint-yield", Project: "probe", Priority: "experiment", Resumable: true, Portable: true}
+	spec := myce.Spec{Name: "checkpoint-yield", Project: "probe", Priority: "experiment", Portable: true}
+	spec.Advanced = &myce.Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	spec.RequireTarget = true
 	spec.Targets = []myce.ExecutionTarget{{OS: runtime.GOOS}}
 	spec.Needs.CPUCores, spec.Needs.MemoryGB = 1, 1
-	spec.Run.Command = []string{"sh", "-ec", `test -z "$MYCE_TOKEN"
-save="$MYCE_CHECKPOINT_DIR/state.json"
-if [ -f "$save" ]; then
-  grep -q '"generation":8' "$save"
-  printf resumed > "$2"
-  exit 0
-fi
-trap 'printf '\''{"myce_checkpoint":{"generation":8},"value":8}'\'' > "$save"; exit 0' TERM
-printf '{"myce_checkpoint":{"generation":7},"value":7}' > "$save"
-printf ready > "$1"
-while :; do sleep 0.02; done`, "sh", ready, effect}
+	pythonPath, err := filepath.Abs("../../clients/python/src")
+	requireNoError(t, err)
+	spec.Run.Env = map[string]string{"PYTHONPATH": pythonPath, "PYTHONDONTWRITEBYTECODE": "1"}
+	spec.Run.Command = []string{"python3", "-c", `
+import os, sys, time
+from pathlib import Path
+from mycelium import Checkpoint, StopSignal
+
+assert "MYCE_TOKEN" not in os.environ
+checkpoint = Checkpoint()
+if checkpoint.load() is not None:
+    assert checkpoint.load() == 8
+    Path(sys.argv[2]).write_text("resumed")
+    sys.exit(0)
+with StopSignal() as stop:
+    checkpoint.save(7)
+    Path(sys.argv[1]).write_text("ready")
+    while not stop.requested:
+        time.sleep(.02)
+    checkpoint.save(8)
+`, ready, effect}
 	var j myce.Job
 	requireNoError(t, client.Call(ctx, "POST", "/api/jobs", spec, &j))
 	wait := func(condition func() bool) {
@@ -72,7 +83,7 @@ while :; do sleep 0.02; done`, "sh", ready, effect}
 	}
 	wait(func() bool { return read().State == "paused" })
 	paused := read()
-	if paused.Progress != 8 || paused.Losses != 0 || !paused.ReleaseConfirmed || paused.ID != j.ID || paused.YieldPause != nil {
+	if paused.Progress != 2 || paused.Losses != 0 || !paused.ReleaseConfirmed || paused.ID != j.ID || paused.YieldPause != nil {
 		t.Fatalf("yield lost final save/release: %+v", paused)
 	}
 	if _, err := os.Stat(effect); !os.IsNotExist(err) {

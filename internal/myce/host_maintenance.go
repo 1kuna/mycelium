@@ -150,7 +150,7 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	if policy.Mode == "drained" {
 		h.Reason = "waiting for drained host " + host + " to return from maintenance"
 	}
-	h.Next = "operator: run myce host resume " + host + " when maintenance is done"
+	h.Next = "operator: run myce host on " + host + " when maintenance is done"
 	reason := policy.Reason
 	exclusion := q.hostResumeExclusion(host)
 	exclusionOwnsDrain := exclusion.Active && policy.DrainOwner == "exclusion:"+exclusion.Selector

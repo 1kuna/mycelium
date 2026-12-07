@@ -79,7 +79,7 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 		t.Fatal("canary event shape", receiver.last())
 	}
 	notifyCtx := WithCompletionTarget(ctx, "orch")
-	if _, err := c.Submit(notifyCtx, spec("experiment")); httpCode(err) != "completion_target_unknown" {
+	if _, err := c.Submit(notifyCtx, projectSpec("test", false)); httpCode(err) != "completion_target_unknown" {
 		t.Fatal("unregistered target accepted", err)
 	}
 
@@ -88,7 +88,7 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	if err != nil || receipt.Canary != "delivered" || receipt.Name != "orch" {
 		t.Fatal("registration", receipt, err)
 	}
-	j, err := c.Submit(notifyCtx, spec("experiment"))
+	j, err := c.Submit(notifyCtx, projectSpec("test", false))
 	if err != nil || j.Notify == nil || j.Notify.Target != "orch" || j.Completion != nil {
 		t.Fatal("submission binding", j, err)
 	}
@@ -201,10 +201,10 @@ func TestNotifyOncePerSubmittedJob(t *testing.T) {
 					}
 				}
 			}
-			s := spec("experiment")
+			s := projectSpec("test", false)
 			switch mode {
 			case "retried":
-				s = spec("production")
+				s.Priority = "production"
 			case "pieces", "cancelled pieces":
 				s.FanOut = &FanOut{}
 				for i := range 10 {
@@ -288,7 +288,7 @@ func TestNotifyOncePerSubmittedJob(t *testing.T) {
 func TestNotifyRotationFenceAndSupersede(t *testing.T) {
 	q, receiver, url := notifyFixture(t)
 	ctx := t.Context()
-	j := notifiedJob(t, q, spec("experiment"))
+	j := notifiedJob(t, q, projectSpec("test", false))
 	cancelAck(t, q, j.ID)
 	q.mu.Lock()
 	q.buildCompletionIndex()
@@ -313,8 +313,8 @@ func TestNotifyRotationFenceAndSupersede(t *testing.T) {
 		t.Fatal("current registration's outcome dropped", n)
 	}
 
-	old := notifiedJob(t, q, spec("experiment"))
-	replacement := spec("experiment")
+	old := notifiedJob(t, q, projectSpec("test", false))
+	replacement := projectSpec("test", false)
 	replacement.SubmissionKey, replacement.Supersedes = "retry", old.ID
 	notifiedJob(t, q, replacement)
 	cancelAck(t, q, old.ID)
@@ -398,7 +398,7 @@ func TestNotifyDestinationPolicy(t *testing.T) {
 	// Deliveries are checked too: without the allowance the attempt fails
 	// with a finding that names the setting.
 	q.notifyDestinations = NotifyDestinations{}
-	j := notifiedJob(t, q, spec("experiment"))
+	j := notifiedJob(t, q, projectSpec("test", false))
 	cancelAck(t, q, j.ID)
 	q.mu.Lock()
 	q.buildCompletionIndex()

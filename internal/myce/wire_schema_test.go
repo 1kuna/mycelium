@@ -66,7 +66,7 @@ func generatedJobSchema(t *testing.T) []byte {
 		for _, property := range properties {
 			property.(map[string]any)["x-contract"] = "diagnostic"
 		}
-		stable := []string{"id", "spec", "spec_projection", "state", "attempt", "machine", "session", "release_confirmed", "execution_release", "finished_at", "queued", "pause", "pause_revision", "cancelled_at", "infrastructure_retries", "dependency", "cancellation", "cancellation_scope", "command_started", "ledger", "recovered_results"}
+		stable := []string{"id", "spec", "spec_projection", "state", "attempt", "machine", "session", "release_confirmed", "execution_release", "finished_at", "queued", "pause", "pause_revision", "cancelled_at", "infrastructure_retries", "dependency", "cancellation", "cancellation_scope", "command_started", "ledger"}
 		if definition == "Spec" {
 			stable = []string{"project", "submission_key", "after"}
 		}
@@ -86,12 +86,6 @@ func generatedJobSchema(t *testing.T) []byte {
 	release := job["execution_release"].(map[string]any)
 	release["enum"] = []string{"pending", "confirmed", "not_applicable"}
 	release["description"] = "Single-job read of aggregate execution and stage custody. Pending means custody remains, confirmed means an attempted scope has cleared, and not_applicable means there is no pending custody or recorded attempt."
-	job["recovered_results"].(map[string]any)["description"] = "Append-only recovery-time evidence linked to exact failed executions. Never changes state, native outcome, ordinary output_refs or dependency eligibility. Metadata and original provenance survive history pruning; bytes expire at each record's expires_at."
-	recovered := defs["RecoveredResult"].(map[string]any)["properties"].(map[string]any)
-	recovered["kind"].(map[string]any)["const"] = "recovered"
-	recovered["recovered_by"].(map[string]any)["const"] = "operator"
-	recovered["requested_by"].(map[string]any)["description"] = "Operator-asserted requester label, not a separately authenticated user identity."
-	recovered["manifest_sha256"].(map[string]any)["description"] = "SHA-256 of canonical Go JSON for files (sorted keys, compact encoding), verified at recovery time."
 	job["spec_projection"].(map[string]any)["description"] = "Observation privacy policy: projected is true; omitted lists stripped paths relative to spec, regardless of submitted presence. Empty placeholders do not retain submitted values. Absence of spec.files is not evidence that no files were submitted."
 	job["environment_lock"].(map[string]any)["description"] = "Single-job replies only: the lock_file environment's frozen inputs as sha256 by basename (for Pixi, pixi.lock and pixi.toml) and backend, recorded at acceptance. spec.environment stays projected away."
 	job["start_window"].(map[string]any)["description"] = "Effective original production start-window length in nanoseconds, retained across recovery. Available before startup; absent for experiments."

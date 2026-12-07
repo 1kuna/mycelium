@@ -118,7 +118,6 @@ func TestJobRepliesSatisfyPinnedConsumerSchemas(t *testing.T) {
 	}
 	keyed := func(key string) Spec {
 		s := cpuSpec(1, 2)
-		s.Resumable = true
 		s.SubmissionKey = key
 		return s
 	}

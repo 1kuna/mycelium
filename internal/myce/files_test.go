@@ -21,7 +21,7 @@ func TestStoredCheckpointDurabilityStalenessAndOutputAcceptance(t *testing.T) {
 	defer server.Close()
 	c := Client{URL: server.URL, Token: "test"}
 	s := spec("experiment")
-	j, err := q.Submit(s)
+	j, err := submitRetained(q, s)
 	if err != nil {
 		t.Fatal(err)
 	}

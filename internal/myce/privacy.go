@@ -183,10 +183,14 @@ func statusJobCopy(job *Job) Job {
 func statusJobValue(job *Job) Job {
 	value := statusJobInputs(job)
 	j := &value
+	retiring := j.Finding
 	j.ExecutionCause = safeRuntimeCause(j.ExecutionCause)
 	j.CleanupCause = safeRuntimeCause(j.CleanupCause)
 	j.Finding = jobFinding(j)
 	publicCompletion(j)
+	if j.Finding == nil && j.State != "failed" && retiring != nil && retiring.Code == nasPathFindingCode {
+		j.Finding = retiring
+	}
 	if strings.HasPrefix(j.Reason, "hypha waiting: ") {
 		j.Reason = "hypha waiting: " + availabilityWords(strings.TrimPrefix(j.Reason, "hypha waiting: "))
 	}
@@ -265,6 +269,11 @@ func extensionCheckAdmissionReason(reason string) string {
 // The returned value borrows fields until the caller deep-copies it.
 func statusJobInputs(job *Job) Job {
 	j := *job
+	// The projection below drops the input and output maps, so the NAS-path
+	// finding is taken here; statusJobValue keeps it only in an empty slot.
+	if j.SpecProjection == nil {
+		j.Finding = nasPathFinding(job)
+	}
 	// A compact capture omits the frozen maps but carries their markers.
 	if j.SpecProjection == nil && j.RequirementReasons == nil {
 		j.RequirementReasons = requirementReasonStatus(job)

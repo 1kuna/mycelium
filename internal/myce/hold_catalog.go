@@ -90,7 +90,7 @@ var holdKinds = map[string]holdKind{
 	"deterministically_failed":    {ownerConsumer, "software preparation failed", "the recipe is fixed and resubmitted", "fix the recipe and resubmit with changed inputs"},
 	"unclassified":                {ownerOperator, "a host fence has no known classification", "an operator resolves it", "inspect the host fence"},
 	"startup_release":             {ownerQueue, "a failed production start still holds its resources", "the exact execution is released", "wait; nothing to do"},
-	"host_disabled":               {ownerOperator, "the host is disabled for maintenance", "an operator resumes the host", "myce host resume HOST when maintenance is done"},
+	"host_disabled":               {ownerOperator, "the host is disabled for maintenance", "an operator resumes the host", "myce host on HOST when maintenance is done"},
 	"host_unavailable":            {ownerQueue, "eligible hosts are unavailable", "an eligible host is available again", "wait; check host status if this persists"},
 	"execution_coverage":          {ownerConsumer, "no registered implementation covers an eligible target", "an implementation covers a supported target", "run myce portability and add an implementation for a supported target"},
 	"native_qualification":        {ownerQueue, "the queue is qualifying the implementation on compatible hardware", "the native check passes, or fails the job with its action", "wait; nothing to do"},

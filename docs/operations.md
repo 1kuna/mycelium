@@ -214,7 +214,7 @@ On the hub, with the credential loaded (`set -a; . ~/.config/myce/fleet.env; set
 Every machine should appear with its GPUs, CPU and memory. A machine reporting
 `ready` takes work now. `polite_waiting` means it's waiting for its user to step
 away, which is also a success. `disabled` or `drained` means someone paused it
-(`myce host resume HOST` turns it back on). See [status fields](status.md).
+(`myce host on HOST` turns it back on). See [status fields](status.md).
 
 ### 6. Run a first job
 
@@ -471,7 +471,7 @@ role files. Follow the queue maintenance procedures before removing a queue.
 ## Recover a worker missing fleet runtime proof
 
 Use the verified signed candidate and the worker's exact saved config. Run
-`myce host drain HOST --wait` or preserve existing maintenance.
+`myce host off HOST --wait` or preserve existing maintenance.
 Confirm `myce host status HOST` shows a fresh worker and `quiescent: true`.
 Keep admission closed throughout the install and coordinate with the owner of
 any existing drain or rollout.
@@ -717,13 +717,13 @@ queue host. Status shows the result of each.
 
 ```sh
 myce host status HOST [--wait] [--history]
-myce host drain HOST [--wait] [--timeout 30s]     # finish running work, take no more
-myce host disable HOST [--stop] [--wait]          # take no more; --stop requeues running work
-myce host resume HOST                             # undo drain or disable
+myce host off HOST [--wait] [--timeout 30s]       # finish running work, take no more
+myce host off HOST --stop [--wait]                # take no more; requeue running work
+myce host on HOST                                 # undo off
 myce host placement HOST --last-resort=true|false # use only when nothing else fits
 myce host role HOST --role node|services|interactive
-myce host device disable HOST DEVICE --reason TEXT
-myce host device enable HOST DEVICE
+myce host off HOST DEVICE --reason TEXT
+myce host on HOST DEVICE
 ```
 
 Production waits when its eligible hosts are disabled. Explicit start and
@@ -756,8 +756,7 @@ job to end it early.
 
 ### Project policy
 
-Project weights, file retention and production holds live in the queue's live
-policy:
+Project weights and production holds live in the queue's live policy:
 
 ```sh
 myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
@@ -769,7 +768,6 @@ myce policy set policy.yaml --if-revision N --config QUEUE_CONFIG
 projects:
   example:
     weight: 1
-    file_retention: 72h   # finished jobs release files after 3 days
 ```
 
 ### File store
@@ -814,14 +812,14 @@ job IDs.
 
 A machine people also use can lend spare capacity. Read its external-memory
 history in [status](status.md) and measure the extra RAM a representative owner
-burst needs. Drain the host with `myce host drain HOST --wait`. Set the CPU and
+burst needs. Take the host off with `myce host off HOST --wait`. Set the CPU and
 memory allowances through the owner API at `POST /api/hosts/HOST/maintenance`
 with `action: budget`, `cpu_budget_cores`, and `memory_budget_gb`. Then apply
 the measured reserve and resume the host:
 
 ```sh
 myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
-myce host resume HOST
+myce host on HOST
 ```
 
 The profile makes the host last-resort. When the owner's memory or CPU
