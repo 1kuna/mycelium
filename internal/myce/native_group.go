@@ -362,11 +362,7 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 	g.worker.launchCtx = g.ctx
 	p.resources = w.observeResources(p, memory, time.Time{})
 	// A port-collision retry replaces the supervisor and its process group.
-	finishMemory := w.observeAttemptMemory(memory, j, func() []int {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return []int{g.supervisor.Process.Pid}
-	}, p)
+	finishMemory := w.observeAttemptMemory(memory, j, p)
 	finishDisk := w.watchPayloadDisk(p, s.dir)
 	go func() {
 		defer cancel()
