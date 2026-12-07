@@ -416,8 +416,10 @@ file_references.go	extensionFiles
 file_references.go	fileKept
 file_references.go	fileKeptLocked
 file_references.go	fileReferenceHolder
+file_references.go	fileReferenceHolders
 file_references.go	fileReferenceSum
 file_references.go	frozenBundleFiles
+file_references.go	frozenCatalogBundles
 file_references.go	jobFileReferences
 file_references.go	openFileReferences
 file_references.go	prepareFileReferences
@@ -595,6 +597,7 @@ http.go	decode
 http.go	errorField
 http.go	handler
 http.go	publicErrorCode
+http.go	publicServerError
 http.go	respond
 http.go	respondOperation
 http.go	serveMux

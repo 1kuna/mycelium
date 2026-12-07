@@ -69,7 +69,6 @@ type facts struct {
 type extension struct {
 	Name      string   `yaml:"name"`
 	Platforms []string `yaml:"platforms"`
-	Kinds     []string `yaml:"kinds"`
 	CardGB    float64  `yaml:"memory_gb"`
 	HostGB    float64  `yaml:"host_memory_gb"`
 }
@@ -238,9 +237,7 @@ func (h *harness) registerExtension(r *http.Request) (any, error) {
 	if err := yaml.Unmarshal(in.Files["extension.yaml"], &e); err != nil {
 		return nil, err
 	}
-	for _, kind := range e.Kinds {
-		h.Extensions[kind] = e
-	}
+	h.Extensions[e.Name] = e
 	return map[string]any{}, nil
 }
 
@@ -1076,7 +1073,7 @@ func (h *harness) job(j *job) placement.Job {
 		sum := sha256.Sum256(data)
 		pj.Environment = hex.EncodeToString(sum[:8])
 	}
-	if e, ok := h.Extensions[s.Kind]; ok {
+	if e, ok := h.Extensions[s.Extension]; ok {
 		// An extension's card setup runs on the worker before its first job.
 		pj.Environment, pj.SetupOnDevice = "extension/"+e.Name, true
 		n.Backends, n.CardHint, n.HostRAM = e.Platforms, max(n.CardHint, e.CardGB), max(n.HostRAM, e.HostGB)
