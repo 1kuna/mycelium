@@ -44,7 +44,7 @@ type stdio struct {
 var queueCommands = map[string]func(context.Context, stdio, []string) error{
 	"status": status, "wait": wait, "result": result, "logs": logs,
 	"pause": pause, "resume": resume, "cancel": cancel, "submit": submit, "run": run,
-	"leave": leave, "notify": notify, "host": host, "policy": policy, "fleet": fleet,
+	"leave": leave, "notify": notify, "host": host, "policy": policy,
 	"file": file, "parity": parity, "env": environments,
 }
 

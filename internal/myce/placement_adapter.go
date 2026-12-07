@@ -535,7 +535,7 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, releasedMove bool, now
 	s := j.Spec
 	pj := placement.Job{ID: j.ID, Project: s.Project, Class: jobClass(s), QueuedAt: j.Queued, WaitingSince: j.WaitingSince,
 		Experiment: s.Priority == "experiment", DeclaredCardGB: s.Needs.MemoryGB,
-		Front: j.Front, StartProof: q.isFleetStartProbe(j), Paused: jobPaused(j) || j.ID == q.rankReclaimPausing, Continuation: j.Dependency != nil || s.After != nil,
+		Front: j.Front, Paused: jobPaused(j) || j.ID == q.rankReclaimPausing, Continuation: j.Dependency != nil || s.After != nil,
 		ReleasedMove:      releasedMove && j.State == "queued",
 		MaintenanceResume: j.MaintenanceResume != nil && j.State == "queued", Resumable: s.Resumable,
 		Unbounded: !finiteYieldJob(j), PreemptionCount: j.PreemptionCount, PressureStopped: pressureStoppedBefore(j, j.Attempt+1)}

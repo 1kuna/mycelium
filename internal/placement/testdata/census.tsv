@@ -86,7 +86,7 @@ C84	planner/engine.go	chooseReleaseRoute	recheck RAM, stops, disruptions, host v
 C85	batch_room.go	makeBatchRoom/planBatchReleases	per-target release winner, release route choice, retained placement	ported	release	TestReleaseSelection	retained placement replaced (C31)
 C86	batch_room.go	workerIdle/workerBatchIdle	no holders and no retained releases on the target	ported	room	TestFrozenGroupHoldsItsCards	retained HostReleases replaced by claims (C31)
 C87	host_backfill.go	hostBackfillBefore	head order on a host	replaced	rank property: heads in rank order	TestBypass3
-C88	host_backfill.go	fleetProbeBackfillAllows	fleet start probes	dropped	-	-	fleet start probes are a rollout tool outside placement (single-path item 1)
+C88	host_backfill.go	fleetProbeBackfillAllows	fleet start probes	dropped	-	-	release convergence removed fleet start probes (single-path item 1)
 C89	rank_reclaim.go	rankReclaimDemand/Victim/Protected/Guard/InFlight	MY-68 rank reclaim	ported	reclaim	TestRankReclaimEligibility	MY-68, #2660
 C90	round-3 review	waiting head's card	known end protects the head's card; unknown end protects a held card a higher-ranked head needs; idle sibling first	replaced	rank property (#2677 bypass 3)	TestBypass3	Sol's round-3 ruling, now one rule for known and unknown ends
 C91	round-3 review	victim session on stops	a stop carries the victim attempt's session	ported	stop: Fence.Session	TestRound3StopCarriesTheVictimSession	fencing property

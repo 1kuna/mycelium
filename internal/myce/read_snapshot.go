@@ -864,6 +864,7 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true}
 	source.hostMemoryLedgers = q.hostMemoryLedgers
+	source.fleetQueue = q.fleetQueueSnapshot()
 	source.sharedFilesBlocked = !q.sharedFilesReady()
 	q.fleetCadenceMu.Lock()
 	if len(q.fleetCadence) > 0 {
@@ -992,7 +993,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 	source.hostMemoryLedgers = base.hostMemoryLedgers
 	source.sharedFilesBlocked = base.sharedFilesBlocked
 	source.fileCheckpoints, source.diskHost = base.fileCheckpoints, base.diskHost
-	source.fleetCadence = base.fleetCadence
+	source.fleetCadence, source.fleetQueue = base.fleetCadence, base.fleetQueue
 	if contact.mu.control != nil {
 		source.mu.control = &controlClock{clock: source.clock.Now, at: source.clock.Now(), opportunity: contact.controlNow()}
 	}

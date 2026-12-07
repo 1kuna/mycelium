@@ -236,8 +236,7 @@ type Job struct {
 	// Unbounded is work with no end of its own (a served model, a fan-out
 	// parent): it is never timed backfill and never a rank-reclaim demand or
 	// victim (the queue's finiteYieldJob).
-	Unbounded  bool
-	StartProof bool // A rollout-owned CPU probe uses free room before consumer placement.
+	Unbounded bool
 	// PreemptionCount is how many times production preemption has stopped
 	// it; two or more protect its new attempt briefly from further stops.
 	PreemptionCount int

@@ -75,14 +75,10 @@ func (q *Queue) detectRemainingHealth() {
 		intentional := m.Leaving || mode == "disabled" || mode == "drained" || mode == "draining"
 		observe("reports/"+m.ID+"/tool_inventory_report_missing", !intentional && toolNeeded[m.ID] && m.toolInventory == nil && m.ToolInventory == nil, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: "tool_inventory_report_missing"})
 	}
-	if u := q.s.FleetUpgrade; u != nil {
-		for _, h := range u.Hosts {
-			// A helper's code is allow-listed; otherwise the queue chose the reason.
-			reason := h.Failure
-			if h.FailureCode != "" {
-				reason = fleetFailureCode(h.FailureCode)
-			}
-			observe("update/"+h.Host, h.Failure != "" && h.Phase != "skipped", HealthAlert{Kind: "update_failed", Host: h.Host, Reason: reason})
+	if release := q.s.EnrollmentRelease; release != nil {
+		for machine, update := range q.s.FleetUpdates {
+			observe("update/"+machine, update.Release == release.Manifest.Version && update.Failure != "",
+				HealthAlert{Kind: "update_failed", Host: update.Host, Reason: update.Failure})
 		}
 	}
 	// pin-reason/ conditions are no longer raised; the prefix clears the ones

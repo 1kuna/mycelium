@@ -38,7 +38,7 @@ func (q *Queue) planVerdict(j *Job) (here map[string]placement.Reason, why place
 	probe := *j
 	probe.State = "queued"
 	pj := q.plannedJob(&probe, machines, machines, now)
-	pj.Upstream, pj.Paused, pj.StartProof = "", false, false
+	pj.Upstream, pj.Paused = "", false
 	s := placement.Snapshot{Jobs: []placement.Job{pj}, Policy: q.placementPolicy()}
 	for _, m := range machines {
 		s.Machines = append(s.Machines, q.placementMachine(m, now))
