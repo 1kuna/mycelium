@@ -121,7 +121,7 @@ func (w Worker) controlHandshake(path string, in, out any) (time.Time, error) {
 		}
 		now := c.clock().Now()
 		pace := ClientPace{cost: max(base, measured)}
-		delay := pace.Delay(now, time.Time{}, err, c.Jitter)
+		delay := pace.Delay(err, c.Jitter)
 		if outage.err != nil {
 			delay = min(delay, outage.until.Sub(now))
 			if delay <= 0 {

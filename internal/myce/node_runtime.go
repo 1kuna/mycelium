@@ -131,7 +131,7 @@ func (opts NodeRuntime) Start(ctx context.Context, command string, positionals i
 			return errors.New("file-retention must be nonnegative")
 		}
 		if positionals != 0 {
-			return errors.New("unexpected dev arguments; use myce dev clock advance <duration>")
+			return errors.New("unexpected dev arguments; use myce dev -- COMMAND")
 		}
 		if dev.MemoryGB == 0 {
 			dev.MemoryGB = 64

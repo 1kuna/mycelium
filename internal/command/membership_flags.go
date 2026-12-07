@@ -16,7 +16,6 @@ var legacyJoinFlags = []string{
 	"daily-use", "laptop", "desktop", "cpu-budget-cores", "reserve-cpu-cores",
 	"host-memory-budget-gb", "host-memory-budget-measured", "reserve-host-memory-gb",
 	"memory-gb", "memory-ceiling-slack-gb", "memory-mode", "require-memory-ceilings", "reserve-memory-gb",
-	"onboarding-benchmark",
 }
 
 func filteredFlags(source *flag.FlagSet, include func(string) bool) *flag.FlagSet {
@@ -48,7 +47,7 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 			"production-infrastructure-retries " +
 			"production-loss-timeout project-config queue release-ca release-key release-manifest release-url restart-grace " +
 			"shared-authority shared-authority-password-file token"
-		hidden = "service-config shared-queue-proof queue-commit-under-lock upload-spool-bytes upload-spool-dir"
+		hidden = "service-config shared-queue-proof upload-spool-bytes upload-spool-dir"
 	case "dev":
 		visible = "checkpoints db environment-cache-bytes environment-config environments extension-root fake-memory-gb " +
 			"fake-unified-memory file-retention file-store file-store-bytes file-store-production-reserve gpu heartbeat host-config " +

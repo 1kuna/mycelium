@@ -161,7 +161,7 @@ func wait(ctx context.Context, std stdio, args []string) error {
 	if f.NArg() == 0 || f.NArg() > 256 || flagSet(f, "timeout") && *timeout <= 0 {
 		return failure(2, "wait takes 1 to 256 job IDs and any explicit timeout must be positive")
 	}
-	ctx, cancel := parentContext(ctx)
+	ctx, cancel := myce.ContextUntilParentExit(ctx)
 	defer cancel()
 	if *timeout > 0 {
 		ctx, cancel = context.WithTimeoutCause(ctx, *timeout, errWaitTimeout)
@@ -328,7 +328,7 @@ func fetchResult(ctx context.Context, c myce.Client, id, out string, attempt int
 		if attempt != 0 {
 			err = c.DownloadDiagnostic(ctx, j.ID, attempt, name, dest)
 		} else {
-			err = downloadReplacing(ctx, c, files[name], dest)
+			err = c.DownloadFileAtomically(ctx, files[name], dest)
 		}
 		if err != nil {
 			return 0, fail("", err)
@@ -337,7 +337,6 @@ func fetchResult(ctx context.Context, c myce.Client, id, out string, attempt int
 	return len(files), nil
 }
 
-// downloadReplacing verifies one file in a temporary sibling, then renames it.
 // resultError gives shell callers a stable failure code with its cause.
 type resultError struct {
 	code string
@@ -346,25 +345,6 @@ type resultError struct {
 
 func (e *resultError) Error() string { return e.code + ": " + e.err.Error() }
 func (e *resultError) Unwrap() error { return e.err }
-
-func downloadReplacing(ctx context.Context, c myce.Client, ref myce.FileRef, dest string) error {
-	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(dest), ".myce-result-*")
-	if err != nil {
-		return err
-	}
-	temporary := f.Name()
-	defer os.Remove(temporary)
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = c.DownloadFile(ctx, ref, temporary); err != nil {
-		return err
-	}
-	return os.Rename(temporary, dest)
-}
 
 func logs(ctx context.Context, std stdio, args []string) error {
 	f, a := newFlags(std, "logs")

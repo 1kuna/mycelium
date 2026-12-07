@@ -85,8 +85,8 @@ func (c Client) recoverInputTransfer(ctx context.Context, ref FileRef, operation
 			return err
 		}
 		now := c.clock().Now()
-		pace.Observe(now.Sub(started), false)
-		delay := pace.Delay(now, time.Time{}, err, c.Jitter)
+		pace.Observe(now.Sub(started))
+		delay := pace.Delay(err, c.Jitter)
 		if outage.err != nil {
 			delay = min(delay, outage.until.Sub(now))
 			if delay <= 0 {

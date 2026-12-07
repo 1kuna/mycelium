@@ -12,7 +12,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -113,8 +112,6 @@ func dispatch(args []string, probe myce.MachineProbe, joiningDiscovery myce.Disc
 		return version(options)
 	case "release":
 		return releaseCommand(ctx, std, options)
-	case "telemetry":
-		return hostTelemetryCommand(ctx, options, probe, os.Stdout)
 	case "gpu-telemetry-client":
 		return gpuTelemetryClientCommand(ctx, options, os.Stdout)
 	case "fleet-apply":
@@ -146,9 +143,6 @@ func dispatch(args []string, probe myce.MachineProbe, joiningDiscovery myce.Disc
 			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return myce.DevCommandSession(ctx, options[1:], os.Stdin, os.Stdout, os.Stderr)
-		}
-		if len(options) > 0 && options[0] == "clock" {
-			return devClockCommand(options[1:], os.Stdout)
 		}
 	case "queue":
 		if len(options) > 0 && (options[0] == "cutover" || options[0] == "rollback") {
@@ -192,7 +186,6 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.Lookup("token").DefValue = ""
 	f.StringVar(&queue.DebugListen, "debug-listen", "", "optional loopback-only queue profiling address (disabled by default)")
 	f.BoolVar(&node.SharedQueueProof, "shared-queue-proof", false, "opt in to the loopback PostgreSQL laptop proof (queue or join)")
-	f.BoolVar(&queue.CommitUnderLock, "queue-commit-under-lock", false, "temporarily commit queue state under the lock")
 	f.StringVar(&queue.HealthNotify, "health-notify", os.Getenv("MYCE_HEALTH_NOTIFY"), "queue health notifier executable (--check and JSON stdin)")
 	f.StringVar(&queue.NotifyAllow, "notify-allow", os.Getenv("MYCE_NOTIFY_ALLOW"), "private hosts, addresses or CIDR ranges project completion receivers may use (comma-separated; default public addresses only)")
 	f.DurationVar(&queue.HealthStorageDelay, "health-storage-delay", myce.DefaultHealthStorageDelay, "storage unavailability duration before health alert")
@@ -215,10 +208,6 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	}
 	if args[0] == "join" {
 		f.Bool("enrollment", false, "") // Joined previous-release units still pass it.
-		f.BoolFunc("onboarding-benchmark", "", func(value string) error {
-			_, err := strconv.ParseBool(value)
-			return err
-		})
 	}
 	myce.BindServiceFlags(f, &settings)
 	f = runtimeFlags(f)
@@ -252,13 +241,6 @@ func split(v string) []string {
 		}
 	}
 	return out
-}
-
-func env(k, d string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return d
 }
 
 type ExitError struct {
