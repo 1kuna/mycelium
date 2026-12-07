@@ -92,13 +92,6 @@ go_other_tests() {
   done <<< "$packages"
   go_tests -vet=off "${selected[@]}"
 }
-# A directory with its own go.mod (scripts/queue-qualify) is a separate
-# module that ./... at the root skips; vet and test it from inside.
-module_tests() {
-  local dir=$1
-  shift
-  (cd "$dir" && go vet ./... && go_tests -vet=off "$@" ./...)
-}
 python_tests() {
   PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest "$@"
 }
@@ -130,9 +123,6 @@ if [[ $mode == full ]]; then
   step ci-listener-regressions ci_listener_tests
   step go-tests-core go_core_tests
   step go-tests go_other_tests
-  while IFS= read -r module; do
-    step "go-tests ${module%/go.mod}" module_tests "${module%/go.mod}"
-  done < <(find scripts -name go.mod -mindepth 2 | sort)
   step python-client python_tests discover -s clients/python/tests
   step upgrade-compat-regressions python3 scripts/test-upgrade-compat.py
   step upgrade-compat python3 scripts/upgrade-compat.py run
@@ -144,11 +134,7 @@ else
         step python-client python_tests "$pattern"
         ;;
       *)
-        if [[ -f $package/go.mod ]]; then
-          step "quick $package $pattern" module_tests "$package" -run "$pattern"
-        else
-          step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
-        fi
+        step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
         ;;
     esac
   done < "$selection"

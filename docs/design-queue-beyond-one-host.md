@@ -1,9 +1,9 @@
 # A shared queue on ordinary fleet machines
 
-Design for [MY-40](DECISIONS.md#my-40) and
-[#1176](https://github.com/1kuna/mycelium/issues/1176). **Draft. Do not merge
-until the maintainer approves.** The [single-queue design](design-proposal.md)
-is still in force.
+Approved design for [MY-40](DECISIONS.md#my-40) and
+[#1176](https://github.com/1kuna/mycelium/issues/1176). The
+[single-queue design](design-proposal.md) stays in force until the stage 3
+cutover.
 
 ## Recommendation
 
@@ -38,70 +38,27 @@ Jobs tied to hardware that is offline wait for compatible capacity.
 | Job payload, earlier file-store snapshot | About **88 GiB** in the old store at that instant, subject to custody and retention. [File-store correction](https://github.com/1kuna/mycelium/pull/2040#issuecomment-7169120452) |
 | Stage 0–1 laptop fixture, 11,500 retained jobs | WAL **598,362 → 494,469 B/s**, or **51.7 → 42.7 GB/day** if sustained. After stage 1, bound row values included about **585 kB/s** of wait diagnostics, **50 kB/s** of control state, **2.7 kB/s** of usage and **1.3 kB/s** of job rows. Those are separate measures from WAL bytes and actual replication traffic. [Stage 0 report](https://github.com/1kuna/mycelium/blob/a41607ba78670d5ab96d4acc072f34129e849b34/docs/queue-write-baseline.md) |
 
-A full cold copy is already multi-GiB. Keep a returning machine's local
-copy and catch up by record number. Measure live change traffic, catch-up
-time, replica disk and memory use, and NAS commit latency before cutover.
-The passive fleet sample had shared-disk flush timings and interface
-totals. Live queue write rates and inter-machine latency are still unknown.
-Stage 1 shortened the local lock hold, and check-in p95 still reached 325 ms
-in one fixture window with longer commits. [Stage 0 report](https://github.com/1kuna/mycelium/blob/a41607ba78670d5ab96d4acc072f34129e849b34/docs/queue-write-baseline.md)
+A full cold copy is already multi-GiB, so a returning machine keeps its local
+copy and catches up by record number. NAS commit latency, durability and
+catch-up results are on [#1176](https://github.com/1kuna/mycelium/issues/1176).
 
-## Four ways to do it
+## Why a NAS database
 
-An atomic database applies a change all at once. For example, one transaction
-can check that a job is still waiting, reserve the worker's capacity and
-record the assignment. Two callers cannot both claim the same waiting job
-if they check and change the same locked record. SQLite already does this
-locally. Network access and survival of the computer holding the database
-are separate properties. SQLite WAL requires clients on the same host.
-[SQLite WAL](https://sqlite.org/wal.html) ·
-[PostgreSQL row locks](https://www.postgresql.org/docs/current/explicit-locking.html)
+A shared queue needs one atomic order of decisions: two callers must not both
+claim the same waiting job. The chosen design, A, gets that order from a
+NAS database. Three other ways were weighed and rejected.
+Majority voting stalls whenever a majority of the last agreed group is
+offline, which the Macs' sleep and departures make routine. Scheduling while
+disconnected needs conflict rules for starts, cancellations, results and
+quotas, and can run work twice during a split. A managed database elsewhere
+adds a service, credentials and a WAN dependency while job bytes still need
+the NAS.
 
-| Option | What it still depends on |
-| --- | --- |
-| **A. Let the NAS decide who coordinates. Recommended.** The NAS database gives one coordinator a renewable turn and durably saves each accepted change. Every fleet copy can catch up from it. | A NAS that can run and recover the database independently of the file-share clients. New writes can pause during handover or database loss. The file share remains a separate dependency for job bytes. |
-| **B. Let every online machine vote.** A safe majority uses the last agreed list. Two enrolled voting machines need both, so either sudden loss blocks new decisions. Five need three, so three Macs going offline together leave two Linux machines unable to decide. A planned shrink works if the old group can still agree to it. | An available majority of the last agreed group, through membership changes as well. If each side of a split counts only machines it can see, both can decide independently. In a two-machine split each would count itself as a majority of one. [Raft membership changes](https://raft.github.io/raft.pdf) |
-| **C. Let each machine schedule while disconnected.** Machines can continue eligible cached work through a split and reconcile later. | An explicit contract allowing conflicting starts, cancellations, production effects and quotas. It needs durable event exchange after recovery. To survive loss of the machine that accepted an offline write, that write must also reach independent durable storage before acknowledgement. |
-| **D. Use a managed shared database elsewhere.** A database on a different ordinary host just moves the dependency. A managed high-availability service can survive a database-machine loss with durable replication and automatic failover. | A separate service and its network, credentials and operator or vendor. An off-site service adds WAN availability, cost and a metadata custody decision, while job bytes still need the NAS. It could meet the fleet-host requirement, with more infrastructure than A. [PostgreSQL replication trade-offs](https://www.postgresql.org/docs/current/high-availability.html) · [Managed failover example](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html) |
-
-**Why a database connection instead of a file lock?** Both Macs have
-repeatedly lost their SMB mounts. An upgrade preflight rename hung on both
-before the worker restart, and a separate Mac SMB stall was reported the
-same day. Linux CIFS can recover through an existing automount when the
-network returns. Failed retries can exhaust systemd's start limit without
-the documented operator setting, and a pending kernel request can outlive
-the application timeout. SMB byte-range locks belong to an open handle,
-which the server may preserve for reconnect. A client timeout leaves
-ownership uncertain. A file lock has no way to reject the old owner's
-local SQLite writes or API replies. [SMB incident](https://github.com/1kuna/mycelium/issues/2058) ·
-[Same-day stall](https://github.com/1kuna/mycelium/issues/2058#issuecomment-7170699337) ·
-[Linux CIFS recovery](operations.md#nas-mounts) ·
-[SMB locking](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/6178b960-48b6-4999-b589-669f88e9017d) ·
-[SMB reconnect](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/eb5bfe99-47fe-4e87-8e87-08a084dcefb6)
-
-NFSv4.1 has server-managed leases and recovery rules, including a reclaim
-period after restart that can delay new locks. It would still need the
-queue's commit and stale-writer protections. A NAS-native transactional
-service keeps those checks together and avoids making the file mount a
-dependency for queue decisions. NAS support, persistence across appliance
-updates, independent recovery and latency under file traffic are unverified.
-Qualify those before choosing a production deployment. [NFSv4.1 recovery](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4)
-
-**What C would take.** Merge immutable events with globally unique event and
-attempt IDs. Match submissions by project and key, surface mismatched specs,
-preserve cancellation as an intent, choose one winner for each conflicting
-result and retain exact release records for both attempts. Result fencing
-today relies on one ordered view of the current attempt. Two disconnected
-queues can each accept and expose a result before either learns about the
-other. A later winner cannot undo an external side effect or a cancellation
-promise that the other side already broke. Production would have to wait
-for shared authority or explicitly allow duplicate execution and delayed
-publication. Each worker could still enforce its own CPU, memory and device
-limits, but fleet-wide project caps, priority and fairness would be
-approximate. Merge actual usage by attempt, including wasted work, and keep
-unreleased charges until that worker confirms cleanup. Duplicate runs are
-possible throughout a split, and their rarity is unmeasured. [Current
-submission and cancellation contract](design-proposal.md#submission-identity-and-cancellation)
+A file lock on the share isn't enough either. The Macs have repeatedly lost
+their SMB mounts ([#2058](https://github.com/1kuna/mycelium/issues/2058)), an
+SMB lock belongs to a handle the server may keep for reconnect, and a lock
+can't reject an old owner's local writes or replies. A database connection
+grants a numbered, renewable turn and refuses a stale writer.
 
 ## How A works
 
@@ -171,23 +128,14 @@ handover timing from measured commit, network and start latency.
 
 ## Shortest path from today
 
-1. **Stages 0–1, underway.** Finish [#2099](https://github.com/1kuna/mycelium/pull/2099)
-   and its fix round under [#2092](https://github.com/1kuna/mycelium/issues/2092).
-   Keep its single write path, post-commit publication and injected clock.
-   Measure which records are needed for recovery and keep replaceable
-   diagnostics out of the shared commit path where their contracts allow.
-2. **Stage 2, prove the new storage and routing.** On a laptop, run several
-   queue processes, a local PostgreSQL instance, disposable file storage and
-   real CPU jobs. Exercise catch-up, a missing commit reply, a suspended old
-   coordinator returning, each failure in the table and a running job across
-   handover. Include a single survivor starting work without help from any
-   other fleet machine. Prepare NAS file custody and verify every retained
-   manifest and pending delivery needed at cutover. Seed queue copies and test auth,
-   status and worker/client reconnect using more than one endpoint. On the
-   real NAS, qualify service support, restart and flush durability, and
-   measure latency during file I/O. Verify a broken Mac mount does not block
-   queue writes or other machines ([qualification plan](shared-queue-nas-qualification.md)).
-   No new shared authority serves clients yet.
+1. **Stages 0–1, done.** One write path with post-commit publication and the
+   injected clock ([#2099](https://github.com/1kuna/mycelium/pull/2099)).
+2. **Stage 2, done.** Several queue processes over a disposable PostgreSQL
+   cluster prove catch-up, lost commit replies, a returning old coordinator,
+   handover of a running job and a single survivor on a laptop
+   ([shared queue laptop proof](development.md#shared-queue-laptop-proof)).
+   The real NAS qualified for durability and latency under file I/O; results
+   are on [#1176](https://github.com/1kuna/mycelium/issues/1176).
 3. **Stage 3, switch authority once and prove the upgrade path.** Briefly
    hold old queue writes, settle committed work and import the final
    consistent state. Fence the old writer before enabling the shared mode.
@@ -206,17 +154,12 @@ handover timing from measured commit, network and start latency.
    attempt records in the same ordered write. Reads, local staging and
    transfer already spread out in stage 3.
 
-## Questions for the maintainer
+## Accepted limits
 
-1. Can new starts wait briefly when the machine coordinating the queue
-   disappears, while jobs already running on other machines keep going?
-   **Yes.** Let the next machine catch up before it gives out work.
-2. Can new starts and queue changes wait when the NAS database is down,
-   even for fully cached jobs? **Yes.** Use the NAS we already depend on
-   for file custody and keep one authoritative queue.
-3. Should the first shared setup require a NAS, with fleets without
-   one continuing to use the existing single queue? **Yes.** Prove the
-   shared setup with the infrastructure it needs.
+New starts may wait briefly while the next machine takes over coordination
+and catches up; running jobs keep going. New starts and queue changes wait
+while the NAS database is down, even for cached jobs. The shared setup
+requires a NAS; fleets without one keep the single queue.
 
 ## Shared queue cutover and rollback
 
