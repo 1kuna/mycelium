@@ -88,7 +88,7 @@ func TestPrelaunchMemoryRefusalPublishesWithoutCheckpointFolder(t *testing.T) {
 				if root, err = w.openStore(); err != nil {
 					t.Fatal(err)
 				}
-				stores, err := root.attemptStores()
+				stores, err := root.attemptStores(w.Machine.ID)
 				if err != nil || len(stores) != 1 || stores[0].state.Result == nil {
 					t.Fatalf("restarted worker lost the saved refusal: %d %v", len(stores), err)
 				}

@@ -119,6 +119,7 @@ type workerStore struct {
 	dir                   string
 	lock                  *os.File
 	state                 workerState
+	stateReadErr          error
 }
 
 // StateRoots resolves the worker spool and all effective local cache roots without writing.
@@ -178,36 +179,32 @@ func (w Worker) openStore() (*workerStore, error) {
 	s.nasProbe.timeout = heartbeatFilesystemBudget
 	s.nasProgress.timeout = heartbeatFilesystemBudget
 	s.nasPrepare.timeout = checkpointPreparationBudget
-	data, err := os.ReadFile(filepath.Join(dir, "state.json"))
-	if err == nil {
-		err = decodeWorkerState(data, &s.state)
-	}
+	s.state, err = readWorkerState(dir, "state.json")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.close()
-		return nil, fmt.Errorf("read worker state: %w", err)
+		s.stateReadErr = fmt.Errorf("read worker state: %w", err)
 	}
 	return s, nil
 }
 
-// The binary-free marker is an atomic snapshot of state.json taken before unit stop.
-func (s *workerStore) readOperatorStop() error {
-	data, err := os.ReadFile(filepath.Join(s.dir, "operator-stop.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+func readWorkerState(dir, name string) (workerState, error) {
+	data, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
-		return err
+		return workerState{}, err
 	}
-	var marker workerState
-	if err = decodeWorkerState(data, &marker); err != nil {
-		return fmt.Errorf("read operator-stop marker: %w", err)
+	var state workerState
+	if err := decodeWorkerState(data, &state); err != nil {
+		return workerState{}, err
 	}
+	return state, nil
+}
+
+// The binary-free marker is an atomic snapshot of state.json taken before unit stop.
+func (s *workerStore) applyOperatorStop(marker workerState) error {
 	st := &s.state
-	if s.stateName != "" && marker.Session == st.Session && slices.Contains(marker.Attempts, s.stateName) && st.Job != nil && st.Result == nil {
-		st.OperatorStopped = true
-		return s.save()
-	}
-	if marker.Job != nil && marker.Result == nil && st.Job != nil && marker.Identity != "" && marker.Identity == st.Identity && marker.Session == st.Session && marker.Job.ID == st.Job.ID && marker.Job.Attempt == st.Job.Attempt {
+	indexed := slices.Contains(marker.Attempts, s.stateName) && st.Result == nil
+	single := marker.Job != nil && marker.Result == nil && marker.Identity != "" &&
+		marker.Identity == st.Identity && marker.Job.ID == st.Job.ID && marker.Job.Attempt == st.Job.Attempt
+	if marker.Session == st.Session && (indexed || single) {
 		st.OperatorStopped = true
 		return s.save()
 	}

@@ -1,5 +1,7 @@
 package myce
 
+import "slices"
+
 // A planned replacement is distinct from sudden host loss. Unknown custodian
 // ownership survives an unhealthy update and operation rerun; a timeout is not
 // permission to duplicate still-running non-resumable work on another host.
@@ -39,32 +41,20 @@ func (q *Queue) retainWorkerHandover(m *Machine) bool {
 	if !ok {
 		return false
 	}
-	pending := false
-	for _, e := range v.Attempts {
-		for _, o := range q.hostObligations(hostID(m)) {
-			pending = pending || o.Result.Machine == m.ID && o.Result.Session == v.Session && o.Result.ID == e.ID && o.Result.Attempt == e.Attempt
+	// The startup hold can prove the records are available to transfer.
+	// Adoption requires a replacement that has reconciled its custody.
+	p := m.Fleet
+	canAdopt := !(m.Recovering && m.AdmissionReason == startupCustodyHold) &&
+		m.Session == v.Session && q.fleetProofFresh(p) && p.Session == v.Session &&
+		p.PID != v.PID && p.Adoption != nil && p.Adoption.Protocol == custodianProtocol && p.Adoption.Reason == ""
+	for _, o := range q.hostObligations(hostID(m)) {
+		r := o.Result
+		key := attemptKey{r.ID, r.Attempt, r.Session}
+		if r.Machine == m.ID && r.Session == v.Session && slices.ContainsFunc(v.Attempts, key.matches) &&
+			(!canAdopt || !slices.ContainsFunc(p.Adoption.Attempts, key.matches)) {
+			return true
 		}
 	}
-	adopted := m.Session == v.Session && q.fleetProofFresh(m.Fleet) && m.Fleet.PID != v.PID && m.Fleet.Adoption != nil && m.Fleet.Adoption.Protocol == custodianProtocol && m.Fleet.Adoption.Reason == ""
-	if adopted {
-		for _, e := range v.Attempts {
-			found := false
-			for _, a := range m.Fleet.Adoption.Attempts {
-				found = found || a.ID == e.ID && a.Attempt == e.Attempt
-			}
-			// A released execution no longer needs live adoption evidence.
-			if !found {
-				for _, o := range q.hostObligations(hostID(m)) {
-					if o.Result.Machine == m.ID && o.Result.Session == v.Session && o.Result.ID == e.ID && o.Result.Attempt == e.Attempt {
-						adopted = false
-					}
-				}
-			}
-		}
-	}
-	if !pending || adopted {
-		delete(q.s.WorkerHandovers, m.ID)
-		return false
-	}
-	return true
+	delete(q.s.WorkerHandovers, m.ID)
+	return false
 }

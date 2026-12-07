@@ -69,12 +69,13 @@ func savePriorBootCustodian(t *testing.T, s *workerStore, started bool) custodia
 }
 
 func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
-	stages := []string{"preparing", "launch-between-snapshots", "started", "started-takeover"}
+	stages := []string{"preparing", "launch-between-snapshots", "started", "started-takeover", "started-takeover-damaged-root"}
 	if runtime.GOOS == "darwin" {
 		stages = append(stages, "started-before-boot-id") // Snapshot from a build without boot_id.
 	}
 	for _, stage := range stages {
 		t.Run(stage, func(t *testing.T) {
+			takeover := strings.HasPrefix(stage, "started-takeover")
 			q, clock, _ := fleetFixture(t, "queue-test")
 			w := recoveryWorker(t)
 			w.Machine.HostID = "recovery-test-host"
@@ -112,6 +113,12 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 				t.Fatal(err)
 			}
 			v := savePriorBootCustodian(t, s, stage != "preparing")
+			if takeover {
+				root.state.Attempts = []string{s.stateName}
+				if err := root.save(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if stage == "started-before-boot-id" {
 				v.BootID = ""
 				if err := saveWorkerJSON(custodianDir(s.dir), custodianName(v.ID, "snapshot"), v); err != nil {
@@ -159,7 +166,8 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 				}
 				return http.DefaultTransport.RoundTrip(r)
 			})}
-			if stage == "started-takeover" {
+			replacementPID := 201
+			if takeover {
 				q.fleetQueue.Proof = fleetTestProof(clock, "queue-old", 100, false)
 				// Model the service manager at the fleet runtime boundary. The worker
 				// still discovers and accepts the queue's actual takeover instruction.
@@ -175,20 +183,32 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 				old := w
 				old.fleet, old.ServiceConfig = fleet, &ServiceConfig{}
 				old.custodianAbsent = func(context.Context, string) error { return errors.New("manager absence unconfirmed") }
+				awaitHold := func(stopped func() bool, pid int) {
+					await(t, func() bool {
+						if stopped() {
+							t.Fatal("unreconciled custody stopped the managed worker")
+						}
+						clock.Advance(5 * time.Millisecond)
+						st, err := q.HostMaintenanceStatus(hostID(&w.Machine))
+						if err != nil || len(st.Workers) != 1 {
+							t.Fatalf("host status: %v", err)
+						}
+						m := st.Workers[0].Machine
+						return st.Workers[0].Fresh && m.Session == lost.Session && m.Recovering &&
+							m.AdmissionReason == startupCustodyHold && fleetProofReady(m.Fleet) &&
+							m.Fleet.PID == pid && m.Fleet.Adoption != nil
+					})
+				}
+				damaged := filepath.Join(root.dir, "operator-stop.json")
+				if stage == "started-takeover-damaged-root" {
+					damaged = filepath.Join(root.dir, "state.json")
+				}
+				if err := os.WriteFile(damaged, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
 				stopOld, stopped := startTestForegroundWorker(t, old)
 				t.Cleanup(stopOld)
-				await(t, func() bool {
-					if stopped() {
-						t.Fatal("unreconciled custody stopped the managed worker")
-					}
-					clock.Advance(5 * time.Millisecond)
-					st, err := q.HostMaintenanceStatus(hostID(&w.Machine))
-					if err != nil || len(st.Workers) != 1 {
-						t.Fatalf("host status: %v", err)
-					}
-					m := st.Workers[0].Machine
-					return st.Workers[0].Fresh && m.Recovering && m.AdmissionReason == startupCustodyHold && fleetProofReady(m.Fleet) && m.Fleet.Adoption != nil
-				})
+				awaitHold(stopped, 200)
 				if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{Host: hostID(&w.Machine)}); err != nil {
 					t.Fatal(err)
 				}
@@ -214,17 +234,49 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 				if err := readCustodianJSON(custodianDir(s.dir), custodianName(v.ID, "snapshot"), &v); err != nil || v.Finished {
 					t.Fatalf("old runtime changed the unresolved snapshot: %v", err)
 				}
-				w.fleet = &workerFleetRuntime{config: fleet.config, client: w.Client, clock: clock,
-					collect: func(_ context.Context, _ ServiceConfig, session string) (*FleetRuntimeProof, error) {
-						return fleetTestProof(clock, session, 201, true), nil
-					}}
+				if data, err := os.ReadFile(damaged); err != nil || string(data) != "{" {
+					t.Fatalf("old runtime changed the damaged spool record: %v", err)
+				}
+				// Restore the fixture metadata to isolate the replacement's
+				// custodian reconciliation from the startup inventory failure.
+				if stage == "started-takeover-damaged-root" {
+					if err := root.save(); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Remove(damaged); err != nil {
+					t.Fatal(err)
+				}
+				replacementFleet := func(pid int) *workerFleetRuntime {
+					return &workerFleetRuntime{config: fleet.config, client: w.Client, clock: clock,
+						collect: func(_ context.Context, _ ServiceConfig, session string) (*FleetRuntimeProof, error) {
+							return fleetTestProof(clock, session, pid, true), nil
+						}}
+				}
+				if stage == "started-takeover" {
+					old.fleet = replacementFleet(replacementPID)
+					stopHeld, stopped := startTestForegroundWorker(t, old)
+					t.Cleanup(stopHeld)
+					awaitHold(stopped, replacementPID)
+					fleetTick(t, q)
+					q.mu.Lock()
+					handover, fenced := q.s.WorkerHandovers[w.Machine.ID]
+					q.mu.Unlock()
+					if !fenced || handover.Session != lost.Session || len(handover.Attempts) != 1 ||
+						handover.Attempts[0].ID != lost.ID || handover.Attempts[0].Attempt != lost.Attempt {
+						t.Fatal("the unreconciled replacement cleared exact handover custody")
+					}
+					stopHeld()
+					await(t, stopped)
+					replacementPID++
+				}
+				w.fleet = replacementFleet(replacementPID)
 			}
 			_, stopped := startTestForegroundWorker(t, w)
 			await(t, func() bool {
 				if stopped() {
 					t.Fatal("saved custodian prevented worker startup")
 				}
-				if stage == "started-takeover" {
+				if takeover {
 					clock.Advance(100 * time.Millisecond) // Advance the rollout stability window.
 				} else {
 					clock.Advance(5 * time.Millisecond)
@@ -246,10 +298,16 @@ func TestWorkerRecoversPriorBootCustodian(t *testing.T) {
 			if err != nil || len(st.PendingReleases) != 0 || !st.Healthy {
 				t.Fatalf("worker did not restore host custody: healthy=%t pending=%d, %v", st.Healthy, len(st.PendingReleases), err)
 			}
-			if stage == "started-takeover" {
+			if takeover {
 				m := st.Workers[0].Machine
-				if m.Recovering || !fleetProofReady(m.Fleet) || m.Fleet.PID != 201 || m.Fleet.Version != "v1.0.1" {
+				if m.Recovering || !fleetProofReady(m.Fleet) || m.Fleet.PID != replacementPID || m.Fleet.Version != "v1.0.1" {
 					t.Fatalf("release was not followed by healthy replacement proof: %+v", m.Fleet)
+				}
+				q.mu.Lock()
+				_, fenced := q.s.WorkerHandovers[w.Machine.ID]
+				q.mu.Unlock()
+				if fenced {
+					t.Fatal("exact release left the handover fence in place")
 				}
 			}
 		})

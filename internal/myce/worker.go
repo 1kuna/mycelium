@@ -1700,9 +1700,7 @@ func (w Worker) Run(stop context.Context) error {
 
 	environmentCleanupErr := w.environmentCache.Cleanup(stop)
 	environments := &environmentRuntime{authorize: w.authorizeLaunchContext, dir: s.dir, cache: w.environmentCache, reports: map[string]EnvironmentReport{}}
-	if err = environments.restore(environmentCleanupErr == nil); err != nil {
-		return err
-	}
+	environmentRestoreErr := environments.restore(environmentCleanupErr == nil)
 	defer environments.stop()
 	if w.CheckpointRoot != "" {
 		root, e := filepath.Abs(w.CheckpointRoot)
@@ -1711,9 +1709,9 @@ func (w Worker) Run(stop context.Context) error {
 		}
 		s.state.CheckpointRoot = root
 	}
-	stores, startupErr := s.attemptStores()
+	stores, inventoryErr := s.attemptStores(w.Machine.ID)
 	// Legacy catalog engines and enrollment commands have separate custody records.
-	startupErr = errors.Join(startupErr, environmentCleanupErr,
+	startupErr := errors.Join(inventoryErr, environmentCleanupErr, environmentRestoreErr,
 		cleanupRecordedProcesses(s.dir, "engine-*.json", w.Clock),
 		cleanupRecordedProcesses(s.dir, "enrollment-command-*.json", w.Clock))
 	if startupErr != nil {
@@ -1733,8 +1731,10 @@ func (w Worker) Run(stop context.Context) error {
 		}
 		w.Machine.Session = s.state.Session
 	}
-	if err = s.save(); err != nil {
-		return err
+	if startupErr == nil {
+		if err = s.save(); err != nil {
+			return err
+		}
 	}
 	if err = w.initInventory(stop, s); err != nil {
 		return err
@@ -1870,7 +1870,7 @@ func (w Worker) Run(stop context.Context) error {
 	probeCtx, cancel = context.WithTimeout(stop, 15*time.Second)
 	w.Machine.CPUExtensionFingerprint, _ = ExtensionFingerprint(probeCtx, "cpu", "")
 	cancel()
-	return w.runAttempts(stop, stopLocally, s, stores, startupErr != nil, rt, environments, rawMemory, requestRetention)
+	return w.runAttempts(stop, stopLocally, s, stores, startupErr != nil, inventoryErr != nil, rt, environments, rawMemory, requestRetention)
 }
 
 func (w Worker) String() string {

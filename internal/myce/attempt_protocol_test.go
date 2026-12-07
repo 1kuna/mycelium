@@ -137,7 +137,7 @@ func TestAttemptProtocolOldQueueWorkerRetainsCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.close()
-	stores, e := store.attemptStores()
+	stores, e := store.attemptStores(w.Machine.ID)
 	if e != nil || len(stores) != 1 {
 		t.Fatalf("retained collection: %v", e)
 	}

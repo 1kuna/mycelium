@@ -867,81 +867,96 @@ func (w Worker) recoverAttempt(s *workerStore) (*process, error) {
 	return nil, s.save()
 }
 
-// The root contains one session/index; attempts use independent ordinary stores.
-// Persist child state before indexing. Reopen scans children too, so a crash
-// between those writes cannot discard accepted custody.
-func (s *workerStore) attemptStores() ([]*workerStore, error) {
-	if err := s.readOperatorStop(); err != nil {
-		return nil, err
-	}
-	stores := []*workerStore{}
-	var retired []*workerStore
+func attemptStateName(name string) bool {
+	return name == "legacy-state.json" || filepath.Base(name) == name &&
+		strings.HasPrefix(name, "state-attempt-") && strings.HasSuffix(name, ".json")
+}
+
+// Reopen reads indexed attempts and scans for children saved before an index
+// update. Exact records remain transferable even if inventory errors prevent
+// using the collection for local recovery.
+func (s *workerStore) attemptStores(machine string) ([]*workerStore, error) {
+	entries, err := os.ReadDir(s.dir)
+	inventoryErr := errors.Join(s.stateReadErr, err)
+	names := make(map[string]struct{}, len(s.state.Attempts))
 	for _, name := range s.state.Attempts {
-		if filepath.Base(name) != name || name != "legacy-state.json" && (!strings.HasPrefix(name, "state-attempt-") || !strings.HasSuffix(name, ".json")) {
-			return nil, errors.New("invalid saved attempt index")
+		if !attemptStateName(name) {
+			inventoryErr = errors.Join(inventoryErr, errors.New("invalid saved attempt index"))
+			continue
 		}
-		if _, err := os.Stat(filepath.Join(s.dir, name)); err != nil {
-			return nil, fmt.Errorf("saved attempt custody unavailable: %w", err)
+		names[name] = struct{}{}
+	}
+	for _, entry := range entries {
+		if name := entry.Name(); attemptStateName(name) {
+			names[name] = struct{}{}
 		}
 	}
+	var stores, retired []*workerStore
 	if s.state.Job != nil {
-		return nil, errors.New("retired single-attempt root spool; archive it and install a current worker")
+		inventoryErr = errors.Join(inventoryErr, errors.New("retired single-attempt root spool"))
+		stores = append(stores, s)
 	}
-	// r6.8 may retain a child already adopted before the release floor. Its
-	// exact process/result custody must still be recovered, never imported anew.
-	data, err := os.ReadFile(filepath.Join(s.dir, "legacy-state.json"))
-	if err == nil {
-		child := &workerStore{dir: s.dir, stateName: "legacy-state.json"}
-		if err = decodeWorkerState(data, &child.state); err != nil {
-			return nil, err
-		}
-		if child.state.Job != nil {
-			stores = append(stores, child)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	paths, err := filepath.Glob(filepath.Join(s.dir, "state-attempt-*.json"))
-	if err != nil {
-		return nil, err
-	}
-	for _, path := range paths {
-		child := &workerStore{dir: s.dir, stateName: filepath.Base(path)}
-		data, err := os.ReadFile(path)
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		state, err := readWorkerState(s.dir, name)
 		if err != nil {
-			return nil, err
+			inventoryErr = errors.Join(inventoryErr, fmt.Errorf("read saved attempt: %w", err))
+			continue
 		}
-		if err = decodeWorkerState(data, &child.state); err != nil {
-			return nil, err
-		}
-		if child.state.Job != nil {
+		child := &workerStore{dir: s.dir, stateName: name, state: state}
+		if state.Job != nil {
 			stores = append(stores, child)
-		} else if child.state.Custodian != "" && child.state.Identity != "" &&
-			child.state.Result == nil && child.state.PID == 0 && !child.state.LaunchPending &&
-			!child.state.InputWriterPending && child.state.Preparation == "" {
+		} else if name != "legacy-state.json" && state.Custodian != "" && state.Identity != "" &&
+			state.Result == nil && state.PID == 0 && !state.LaunchPending &&
+			!state.InputWriterPending && state.Preparation == "" {
 			retired = append(retired, child)
 		}
 	}
 	seen := map[attemptKey]bool{}
 	activeCustodians := map[string]bool{}
+	session := s.state.Session
+	exact := stores[:0]
 	for _, child := range stores {
-		key := jobKey(*child.state.Job)
-		if key.job == "" || key.attempt < 1 || key.session == "" || key.session != s.state.Session || key.session != child.state.Session || seen[key] {
-			return nil, errors.New("mismatched or duplicate saved attempt custody")
+		record := attemptRecordFor(child.state.Job, machine)
+		key := record.key
+		if key.attempt < 1 || key.session == "" || !record.ownsState(child.state) || seen[key] {
+			inventoryErr = errors.Join(inventoryErr, errors.New("mismatched or duplicate saved attempt custody"))
+			continue
+		}
+		if session == "" {
+			session = key.session
+		}
+		if session != key.session {
+			inventoryErr = errors.Join(inventoryErr, errors.New("saved attempt custody spans worker sessions"))
+			if s.state.Session == "" {
+				return nil, inventoryErr // The children disagree on the session.
+			}
+			continue
 		}
 		seen[key] = true
+		exact = append(exact, child)
 		if child.state.Custodian != "" {
 			activeCustodians[child.state.Custodian] = true
 		}
 		child.nasProbe.timeout, child.nasPrepare.timeout = heartbeatFilesystemBudget, checkpointPreparationBudget
 		child.nasProgress.timeout = heartbeatFilesystemBudget
-		if err := child.readOperatorStop(); err != nil {
-			return nil, err
+	}
+	if s.state.Session == "" && session != "" {
+		s.state.Session = session
+		inventoryErr = errors.Join(inventoryErr, errors.New("worker session established by saved attempts only"))
+	}
+	marker, err := readWorkerState(s.dir, "operator-stop.json")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		inventoryErr = errors.Join(inventoryErr, fmt.Errorf("read operator-stop marker: %w", err))
+	}
+	if inventoryErr != nil {
+		return exact, inventoryErr
+	}
+	for _, child := range exact {
+		if err := child.applyOperatorStop(marker); err != nil {
+			return exact, err
 		}
 	}
-	// Previous workers could retire the parent after exact release and leave
-	// the detached runner's pin. The saved retired parent still names that
-	// owner. A missing actor or a missing snapshot alone proves nothing.
+	// A retired parent still names the detached owner whose pin it held.
 	for _, child := range retired {
 		if !activeCustodians[child.state.Custodian] {
 			if err := child.releaseCustodianCachePins(); err != nil {
@@ -949,7 +964,7 @@ func (s *workerStore) attemptStores() ([]*workerStore, error) {
 			}
 		}
 	}
-	return stores, nil
+	return exact, nil
 }
 
 func newAttemptStore(root *workerStore, j Job) (*workerStore, error) {
@@ -1033,7 +1048,7 @@ func firstDevice(j Job, m Machine) string {
 
 const startupCustodyHold = "saved attempt custody unconfirmed; no new work"
 
-func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, startupHeld bool, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(time.Time)) error {
+func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, startupHeld, inventoryHeld bool, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(time.Time)) error {
 	rt.custodyHeld = startupHeld || len(stores) > 0
 	w.batchAdmission = rt.checkBatchLaunchMemory
 	w.hostChargesExcept = rt.hostChargesExcept
@@ -1152,6 +1167,11 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		}
 	}()
 	for _, s := range stores {
+		if inventoryHeld {
+			j := s.state.Job
+			held = append(held, Execution{ID: j.ID, Attempt: j.Attempt})
+			continue
+		}
 		p, err := w.recoverAttempt(s)
 		if err != nil {
 			hold(*s.state.Job, err)
@@ -1652,8 +1672,10 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					root.state.CheckpointRoot = reply.CheckpointRoot
 					w.publishCheckpointRoot(reply.CheckpointRoot)
 				}
-				if err = root.save(); err != nil {
-					return err
+				if !startupHeld {
+					if err = root.save(); err != nil {
+						return err
+					}
 				}
 				if reply.Leave && !recovering {
 					leaving, leaveSent = true, true
