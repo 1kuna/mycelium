@@ -2,7 +2,6 @@ package myce
 
 import (
 	"fmt"
-	"mycelium/internal/placement"
 	"slices"
 	"strconv"
 	"strings"
@@ -252,15 +251,21 @@ func (q *Queue) fleetStartProbeValid(h *fleetUpgradeHost, m *Machine, j *Job) bo
 	return true
 }
 
-// A never-assigned probe defers while the plan has it waiting on its own
-// machine for room or for the owner. A reason that rules the machine out, or
-// one that is starting or preparing it, keeps the ordinary path.
+// A never-assigned probe defers only while the plan finds its measured
+// machine short of room: its memory or cores are taken, or its owner's
+// pressure holds it. Missing telemetry, a silent or refusing worker and
+// everything else keep the ordinary path, which stops the rollout at that
+// host when the upgraded worker never starts its probe.
 func (q *Queue) fleetStartAdmissionReason(m *Machine, j *Job) string {
 	if !fleetProbePending(j) {
 		return ""
 	}
 	q.refreshHostMemory()
-	if why := q.targetPlacementWait(j, cpuMachineView(m)); why.Kind == placement.WaitingForRoom || why.Kind == placement.NeedsOwner {
+	if !m.HostMemoryMeasured || m.HostMemoryError != "" || m.CPUCapacityReason != "" {
+		return ""
+	}
+	switch why := q.targetPlacementWait(j, cpuMachineView(m)); why.Code {
+	case "memory", "cores", "shared_host_pressure":
 		return why.String()
 	}
 	return ""

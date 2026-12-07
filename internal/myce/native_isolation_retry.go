@@ -55,13 +55,16 @@ func (q *Queue) recordNativeIsolationRefusal(j *Job, r Result) {
 	j.NativeIsolationRefusals[host] = NativeIsolationRefusal{Check: j.ExecutionCause.LaunchRefusal, Machine: r.Machine, Attempt: r.Attempt, At: q.clock.Now()}
 }
 
-// Another machine is a route when the plan doesn't rule it out for the job:
-// a busy host or one still preparing or qualifying is a wait there, so
-// temporary load never turns a host-local refusal into an operator pause.
+// Another machine is a route when the plan doesn't rule it out for the job
+// and its worker is reporting: a busy host or one still preparing or
+// qualifying is a wait there, so temporary load never turns a host-local
+// refusal into an operator pause. A silent worker, one without a memory
+// reading or one refusing launches isn't evidence of a route.
 func (q *Queue) nativeIsolationAlternative(j *Job) bool {
 	here, _ := q.planVerdict(j)
 	for id, why := range here {
-		if _, refused := j.NativeIsolationRefusals[hostID(q.s.Machines[id])]; !refused && !why.Rules() {
+		_, refused := j.NativeIsolationRefusals[hostID(q.s.Machines[id])]
+		if !refused && !why.Rules() && !slices.Contains([]string{"silent", "memory_unknown", "launch_refused"}, why.Code) {
 			return true
 		}
 	}
