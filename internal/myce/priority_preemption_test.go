@@ -49,7 +49,7 @@ func TestPriorityPreemptionOutcomePrecedence(t *testing.T) {
 				d := spec("experiment")
 				d.Project = "urgent"
 				submit(t, q, d)
-				stop := priorityStop(q.s.Jobs[victim.ID])
+				stop := priorityStop(testJob(q, victim.ID))
 				if stop == nil {
 					t.Fatal("no planned stop")
 				}

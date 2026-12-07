@@ -2,13 +2,18 @@ package myce
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,60 +31,87 @@ type queueRecordReader interface {
 	Query(string, ...any) (*sql.Rows, error)
 }
 
-// Decode each logical record once. Rebuilding one giant JSON document scanned
-// retained jobs repeatedly and copied live keyed answers into it a second time.
-// Retain the original bytes as the writer's comparison base: disk format and
-// adjacent-release compatibility are unchanged.
+// jobFieldsGlob matches the split rows of every job record: base64url of
+// "job", the first three bytes of each "jobs/<id>" key, is "am9i".
+const jobFieldsGlob = "fields/am9i*"
+
+// startupRanges cover every record except job rows, in key order. Each split
+// record's rows share one prefix inside a single range. The largest groups get
+// their own range so the reads overlap.
+var startupRanges = [][2]string{
+	{"", "fields/am9i"}, {"fields/am9j", "fields/c3Vi"}, {"fields/c3Vi", "fields/c3Vj"}, {"fields/c3Vj", "jobs/"},
+	{"jobs0", "storage_observations/"}, {"storage_observations/", "submissions/"},
+	{"submissions/", "work_observations/"}, {"work_observations/", "\xff"},
+}
+
+// startupReader reads committed rows concurrently on a read-only pool. Rows of
+// a fragmented database are random page reads, which parallel requests overlap.
+func (q *Queue) startupReader() (*sql.DB, func(), error) {
+	if q.path == "" {
+		return q.db, func() {}, nil
+	}
+	db, err := openUsageReader(q.path)
+	if err != nil {
+		return nil, nil, err
+	}
+	db.SetMaxOpenConns(startupReadConnections)
+	return db, func() { db.Close() }, nil
+}
+
+const startupReadConnections = 4
+
+// parallel runs work(i) for i < n on startupReadConnections goroutines and
+// returns the first error.
+func parallel(n int, work func(int) error) error {
+	var next atomic.Int64
+	errs := make([]error, startupReadConnections)
+	var wait sync.WaitGroup
+	for w := range startupReadConnections {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for i := int(next.Add(1) - 1); i < n && errs[w] == nil; i = int(next.Add(1) - 1) {
+				errs[w] = work(i)
+			}
+		}()
+	}
+	wait.Wait()
+	return errors.Join(errs...)
+}
+
+// Startup reads every record except job rows, then the jobs the root lists
+// as live (readStartupJobs). Settled job rows stay in SQLite. The original
+// bytes stay the writer's comparison base, so the disk format is unchanged.
 func (q *Queue) readStartupState(marker []byte) error {
 	if !bytes.Equal(marker, normalizedQueueMarker) {
 		return fmt.Errorf("unsupported queue persistence format; current and previous releases require normalized-state-v3")
 	}
-	// One decoder overlaps the SQLite reader and split-record reconstruction.
-	// A single queued record bounds extra retained bytes; only the decoder owns
-	// this map, and startup joins it on every success/error path before returning.
-	type jobRecord struct {
-		id   string
-		data []byte
-	}
-	type jobResult struct {
-		jobs map[string]*Job
-		err  error
-	}
-	jobs := make(chan jobRecord, 1)
-	done := make(chan jobResult, 1)
-	go func() {
-		result := jobResult{jobs: map[string]*Job{}}
-		for record := range jobs {
-			if result.err != nil {
-				continue // Drain the reader even after a malformed record.
-			}
-			data, err := expandJobRecord(record.data)
-			if err == nil {
-				err = decodeQueueRecord(result.jobs, record.id, data)
-			}
-			if err != nil {
-				result.err = fmt.Errorf("decode queue fragment jobs: %w", err)
-				continue
-			}
-			rebaseCheckpoint(q.root, result.jobs[record.id])
-		}
-		done <- result
-	}()
-	records, err := readStartupQueueRecords(q.db, func(key string, data []byte) {
-		if id, ok := strings.CutPrefix(key, "jobs/"); ok {
-			jobs <- jobRecord{id, data}
-		}
-	}, q.startupReadWorkers)
-	q.traceStartup("load_record_rows")
-	close(jobs)
-	decoded := <-done
+	reader, done, err := q.startupReader()
 	if err != nil {
 		return err
 	}
-	if decoded.err != nil {
-		return decoded.err
+	defer done()
+	parts := make([]map[string][]byte, len(startupRanges))
+	err = parallel(len(startupRanges), func(i int) error {
+		rows, err := reader.Query("SELECT key,data FROM queue_state WHERE key>=? AND key<?", startupRanges[i][0], startupRanges[i][1])
+		if err == nil {
+			parts[i], err = readQueueRecordRows(rows, nil)
+		}
+		return err
+	})
+	q.traceStartup("load_record_rows")
+	if err != nil {
+		return err
 	}
-	q.traceStartup("load_job_decode")
+	records := map[string][]byte{}
+	for _, part := range parts {
+		for key, data := range part {
+			if records[key] != nil {
+				return fmt.Errorf("mixed queue record formats")
+			}
+			records[key] = data
+		}
+	}
 	base := records["state"]
 	if len(base) == 0 || bytes.Equal(bytes.TrimSpace(base), []byte("null")) {
 		return fmt.Errorf("queue state fragment missing")
@@ -91,8 +123,8 @@ func (q *Queue) readStartupState(marker []byte) error {
 	if legacyClaims && q.inputClaimRows {
 		return fmt.Errorf("unsupported aggregate input claims; current and previous releases use claim rows")
 	}
-	q.s.Jobs, q.s.Machines = decoded.jobs, map[string]*Machine{}
-	events := map[int]HealthAlert{}
+	q.s.Jobs, q.s.Machines = map[string]*Job{}, map[string]*Machine{}
+	groups := map[string]map[string][]byte{}
 	for key, data := range records {
 		if key == "state" {
 			continue
@@ -101,60 +133,76 @@ func (q *Queue) readStartupState(marker []byte) error {
 		if !ok {
 			return fmt.Errorf("unknown queue state fragment")
 		}
-		switch group {
-		case "jobs":
-			continue // Already decoded while reading/reassembling records.
-		case "machines":
-			err = decodeQueueRecord(q.s.Machines, id, data)
-		case "submissions":
-			if q.s.Submissions == nil {
-				q.s.Submissions = map[string]*submissionRecord{}
+		if groups[group] == nil {
+			groups[group] = map[string][]byte{}
+		}
+		groups[group][id] = data
+	}
+	if legacyClaims && len(groups["file_input_claims"]) > 0 {
+		return fmt.Errorf("mixed queue input claim formats")
+	}
+	q.inputClaimRows = q.inputClaimRows || len(groups["file_input_claims"]) > 0
+	events := map[int]HealthAlert{}
+	present := func(group string) bool { return len(groups[group]) > 0 }
+	if present("submissions") && q.s.Submissions == nil {
+		q.s.Submissions = map[string]*submissionRecord{}
+	}
+	if present("extensions") && q.s.Extensions == nil {
+		q.s.Extensions = map[string]Extension{}
+	}
+	if present("work_observations") && q.s.WorkObservations == nil {
+		q.s.WorkObservations = map[string]WorkObservation{}
+	}
+	if present("storage_observations") && q.s.StorageObservations == nil {
+		q.s.StorageObservations = map[string]StorageObservation{}
+	}
+	if present("external_memory") && q.s.ExternalMemory == nil {
+		q.s.ExternalMemory = map[string]*externalMemoryRing{}
+	}
+	if present("file_input_claims") && q.s.FileInputClaims == nil {
+		q.s.FileInputClaims = map[string]FileInputClaim{}
+	}
+	decoders := map[string]func(id string, data []byte) error{
+		"machines":             func(id string, data []byte) error { return decodeQueueRecord(q.s.Machines, id, data) },
+		"submissions":          func(id string, data []byte) error { return decodeQueueRecord(q.s.Submissions, id, data) },
+		"extensions":           func(id string, data []byte) error { return decodeQueueRecord(q.s.Extensions, id, data) },
+		"work_observations":    func(id string, data []byte) error { return decodeQueueRecord(q.s.WorkObservations, id, data) },
+		"storage_observations": func(id string, data []byte) error { return decodeQueueRecord(q.s.StorageObservations, id, data) },
+		"external_memory":      func(id string, data []byte) error { return decodeQueueRecord(q.s.ExternalMemory, id, data) },
+		"file_input_claims": func(id string, data []byte) error {
+			if err := decodeQueueRecord(q.s.FileInputClaims, id, data); err != nil {
+				return err
 			}
-			err = decodeQueueRecord(q.s.Submissions, id, data)
-		case "extensions":
-			if q.s.Extensions == nil {
-				q.s.Extensions = map[string]Extension{}
+			if id == "" || q.s.FileInputClaims[id].ID != id {
+				return fmt.Errorf("invalid input claim identity")
 			}
-			err = decodeQueueRecord(q.s.Extensions, id, data)
-		case "work_observations":
-			if q.s.WorkObservations == nil {
-				q.s.WorkObservations = map[string]WorkObservation{}
-			}
-			err = decodeQueueRecord(q.s.WorkObservations, id, data)
-		case "storage_observations":
-			if q.s.StorageObservations == nil {
-				q.s.StorageObservations = map[string]StorageObservation{}
-			}
-			err = decodeQueueRecord(q.s.StorageObservations, id, data)
-		case "external_memory":
-			if q.s.ExternalMemory == nil {
-				q.s.ExternalMemory = map[string]*externalMemoryRing{}
-			}
-			err = decodeQueueRecord(q.s.ExternalMemory, id, data)
-		case "file_input_claims":
-			if legacyClaims {
-				return fmt.Errorf("mixed queue input claim formats")
-			}
-			if q.s.FileInputClaims == nil {
-				q.s.FileInputClaims = map[string]FileInputClaim{}
-			}
-			err = decodeQueueRecord(q.s.FileInputClaims, id, data)
-			if err == nil && (id == "" || q.s.FileInputClaims[id].ID != id) {
-				err = fmt.Errorf("invalid input claim identity")
-			}
-			q.inputClaimRows = true
-		case "health_events":
-			index, e := strconv.Atoi(id)
-			if e != nil || index < 0 {
+			return nil
+		},
+		"health_events": func(id string, data []byte) error {
+			index, err := strconv.Atoi(id)
+			if err != nil || index < 0 {
 				return fmt.Errorf("invalid health evidence index")
 			}
-			err = decodeQueueRecord(events, index, data)
-		default:
+			return decodeQueueRecord(events, index, data)
+		},
+	}
+	names := make([]string, 0, len(groups))
+	for group := range groups {
+		if decoders[group] == nil {
 			return fmt.Errorf("unknown queue state fragment")
 		}
-		if err != nil {
-			return fmt.Errorf("decode queue fragment %s: %w", group, err)
+		names = append(names, group)
+	}
+	// Each group decodes into its own map, so groups run concurrently.
+	if err := parallel(len(names), func(i int) error {
+		for id, data := range groups[names[i]] {
+			if err := decoders[names[i]](id, data); err != nil {
+				return fmt.Errorf("decode queue fragment %s: %w", names[i], err)
+			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if len(events) > 0 {
 		q.s.Health.Events = make([]HealthAlert, len(events))
@@ -165,6 +213,11 @@ func (q *Queue) readStartupState(marker []byte) error {
 			q.s.Health.Events[index] = event
 		}
 	}
+	q.traceStartup("load_record_decode")
+	if err := q.readStartupJobs(reader, records); err != nil {
+		return err
+	}
+	q.traceStartup("load_job_decode")
 	for _, record := range q.s.Submissions {
 		if record != nil && record.Job == nil {
 			record.Job = q.s.Jobs[record.JobID]
@@ -173,6 +226,210 @@ func (q *Queue) readStartupState(marker []byte) error {
 	q.persisted = records
 	q.traceStartup("load_decode")
 	return nil
+}
+
+// readStartupJobs loads the jobs the root lists, each by primary key. A root
+// without the list was last written by the previous release, which drops it:
+// scan the job rows once. Either way only resident jobs stay.
+func (q *Queue) readStartupJobs(reader *sql.DB, records map[string][]byte) error {
+	held := q.heldJobs()
+	var mu sync.Mutex
+	keep := func(id string, data []byte) error {
+		full, err := expandJobRecord(data)
+		if err != nil {
+			return fmt.Errorf("decode queue fragment jobs: %w", err)
+		}
+		j := &Job{}
+		if err := json.Unmarshal(full, j); err != nil {
+			return fmt.Errorf("decode queue fragment jobs: %w", err)
+		}
+		if residentJob(j, held) {
+			rebaseCheckpoint(q.root, j)
+			mu.Lock()
+			q.s.Jobs[id], records["jobs/"+id] = j, data
+			mu.Unlock()
+		}
+		return nil
+	}
+	if q.s.LiveJobs == nil {
+		// Keep every decoded row for the reference rebuild that a root
+		// without the list also needs (openFileReferences), then drop it.
+		q.startupRows = map[string]*Job{}
+		return scanJobRowsByRowid(reader, func(id string, data []byte, j *Job) error {
+			if !residentJob(j, held) {
+				q.startupRows[id] = j
+				return nil
+			}
+			return keep(id, data)
+		})
+	}
+	return parallel(len(q.s.LiveJobs), func(i int) error {
+		id := q.s.LiveJobs[i]
+		rows, err := readQueueRecordsVisit(reader, nil, "jobs/"+id)
+		if data := rows["jobs/"+id]; err == nil && data != nil {
+			err = keep(id, data)
+		}
+		return err
+	})
+}
+
+// scanJobRowsByRowid is scanJobRows for the one startup that has no live list.
+// Ranges of the table in rowid order read close to file order, much faster on
+// a fragmented database than key order; split records wait in memory until
+// all their rows are read. Only that startup can afford the memory.
+func scanJobRowsByRowid(db *sql.DB, visit func(id string, data []byte, j *Job) error) error {
+	var first, last sql.NullInt64
+	if err := db.QueryRow("SELECT min(rowid), max(rowid) FROM queue_state").Scan(&first, &last); err != nil || !first.Valid {
+		return err
+	}
+	var mu sync.Mutex
+	emit := func(key string, data []byte) error {
+		j, err := decodeReadJob(data)
+		if err != nil {
+			return fmt.Errorf("decode queue fragment jobs: %w", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return visit(strings.TrimPrefix(key, "jobs/"), data, j)
+	}
+	type splitRecord struct {
+		root   []byte
+		fields map[string]json.RawMessage
+	}
+	var splitMu sync.Mutex
+	split := map[string]*splitRecord{}
+	width := (last.Int64-first.Int64)/startupReadConnections + 1
+	err := parallel(startupReadConnections, func(i int) error {
+		lo := first.Int64 + int64(i)*width
+		rows, err := db.Query("SELECT key,data FROM queue_state WHERE rowid>=? AND rowid<? AND (key>='jobs/' AND key<'jobs0' OR key>='fields/am9i' AND key<'fields/am9j')", lo, lo+width)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key string
+			var data []byte
+			if err := rows.Scan(&key, &data); err != nil {
+				return err
+			}
+			if !strings.HasPrefix(key, "fields/") {
+				if err := emit(key, data); err != nil {
+					return err
+				}
+				continue
+			}
+			name, field, err := splitFieldKey(key)
+			if err != nil {
+				return err
+			}
+			splitMu.Lock()
+			r := split[name]
+			if r == nil {
+				r = &splitRecord{fields: map[string]json.RawMessage{}}
+				split[name] = r
+			}
+			if field == "" {
+				r.root = data
+			} else {
+				r.fields[field] = data
+			}
+			splitMu.Unlock()
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return err
+	}
+	names := slices.Collect(maps.Keys(split))
+	return parallel(len(names), func(i int) error {
+		r := split[names[i]]
+		data, err := assembleQueueRecord(r.root, r.fields)
+		if err == nil {
+			err = emit(names[i], data)
+		}
+		return err
+	})
+}
+
+// jobRanges split the job rows into key ranges read concurrently: compact rows
+// by the ID's first character, split rows by their base64 prefix. A boundary
+// is shorter than any split record's prefix, so no record straddles one.
+var jobRanges = [][2]string{
+	{"jobs/", "jobs/4"}, {"jobs/4", "jobs/8"}, {"jobs/8", "jobs/c"}, {"jobs/c", "jobs0"},
+	{"fields/am9i", "fields/am9icy8"}, {"fields/am9icy8", "fields/am9icy9"}, {"fields/am9icy9", "fields/am9j"},
+}
+
+// scanJobRows visits every committed job row once, reassembling split rows.
+// Ranges are read and decoded concurrently (decodeReadJob, no ledger); visit
+// calls are serialized. It never takes q.mu.
+func scanJobRows(ctx context.Context, db *sql.DB, visit func(id string, data []byte, j *Job) error) error {
+	var mu sync.Mutex
+	emit := func(key string, data []byte) error {
+		j, err := decodeReadJob(data)
+		if err != nil {
+			return fmt.Errorf("decode queue fragment jobs: %w", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return visit(strings.TrimPrefix(key, "jobs/"), data, j)
+	}
+	return parallel(len(jobRanges), func(i int) error {
+		lo, hi := jobRanges[i][0], jobRanges[i][1]
+		rows, err := db.QueryContext(ctx, "SELECT key,data FROM queue_state WHERE key>=? AND key<? ORDER BY key", lo, hi)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var record string
+		var root []byte
+		fields := map[string]json.RawMessage{}
+		flush := func() error {
+			if record == "" {
+				return nil
+			}
+			data, err := assembleQueueRecord(root, fields)
+			if err == nil {
+				err = emit(record, data)
+			}
+			record, root, fields = "", nil, map[string]json.RawMessage{}
+			return err
+		}
+		for rows.Next() {
+			var key string
+			var data []byte
+			if err := rows.Scan(&key, &data); err != nil {
+				return err
+			}
+			if !strings.HasPrefix(key, "fields/") {
+				if err := emit(key, data); err != nil {
+					return err
+				}
+				continue
+			}
+			name, field, err := splitFieldKey(key)
+			if err != nil {
+				return err
+			}
+			if name != record {
+				if err := flush(); err != nil {
+					return err
+				}
+				record = name
+			}
+			if field == "" {
+				root = data
+			} else {
+				fields[field] = data
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := flush(); err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
 }
 
 func decodeQueueRecord[K comparable, V any](records map[K]V, key K, data []byte) error {
@@ -194,7 +451,6 @@ type queuePersistenceUpdate struct {
 }
 
 func (q *Queue) commitPersistenceRoot(next *queuePersistenceUpdate) {
-	q.replaceEvidenceBytes(q.persistedStateSize, next.stateSize)
 	q.persistedStateSize, q.persistedStateFields = next.stateSize, next.stateFields
 	q.commitFileReferences(next.files)
 }
@@ -212,18 +468,14 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch) (*queuePersistenceUpda
 	}
 	putData := func(key string, data []byte) error {
 		old := q.persisted[key]
-		cold, wasCold := q.coldRecords[key]
-		if wasCold && cold.matches(data) {
-			return nil
-		}
 		next[key] = data
-		if !wasCold && bytes.Equal(data, old) {
+		if bytes.Equal(data, old) {
 			next[key] = q.persisted[key]
 			return nil
 		}
 		// Ordinary records fit one page and retain the original compact row.
 		// No fragment preparation or extra B-tree keys are needed for them.
-		compact := len(data) <= q.persistencePageBytes && max(len(old), cold.size) <= q.persistencePageBytes
+		compact := len(data) <= q.persistencePageBytes && len(old) <= q.persistencePageBytes
 		if splitPersistenceKey(key) && !compact {
 			return q.writeFields(key, old, data, batch, nil)
 		}
@@ -314,6 +566,9 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch) (*queuePersistenceUpda
 	}
 	for key, value := range jobs {
 		if value == nil {
+			if !q.deletedJob(key) {
+				continue // A settled job touched but never loaded keeps its row.
+			}
 			next["jobs/"+key] = nil
 			batch.deleteFields("jobs/" + key)
 			batch.add("DELETE FROM queue_state WHERE key=?", "jobs/"+key)
@@ -396,6 +651,10 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch) (*queuePersistenceUpda
 		batch.add("DELETE FROM queue_state WHERE key=?", key)
 	}
 	update.files = q.prepareFileReferences(batch)
+	if err := q.records.loadErr; err != nil {
+		q.records.loadErr = nil
+		return nil, err
+	}
 	// A fresh database publishes its first full state and marker atomically.
 	if q.persisted == nil {
 		batch.add("INSERT INTO queue(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", normalizedQueueMarker)
@@ -418,15 +677,11 @@ func (q *Queue) loadPersistedState() error {
 		q.fileInputClaimsJSON = q.persistedStateFields[claimField]
 	}
 	q.persistedStateSize = len(q.persisted["state"])
-	q.evidenceBytes = 0
-	for key, data := range q.persisted {
-		q.noteEvidenceRecord(key, nil, data)
-	}
 	if len(q.persistedStateFields) > 1 {
 		q.persisted["state"] = q.persistedStateFields[""]
 	}
 	q.restoreLastSeen()
-	if err := q.loadExpiredLearning(); err != nil {
+	if err := q.settleLegacyReplays(); err != nil {
 		return err
 	}
 	for _, j := range q.s.Jobs {
@@ -610,8 +865,7 @@ func (q *Queue) writeFields(key string, old, data []byte, batch *queueWriteBatch
 	}
 	// A one-piece old encoding lived in the ordinary logical row, so none of
 	// these field rows exists yet. Publish the root along with its large fields.
-	cold := q.coldRecords[key]
-	if len(before) <= 1 && len(cold.fields) == 0 {
+	if len(before) <= 1 {
 		batch.add("DELETE FROM queue_state WHERE key=?", key)
 	}
 	if len(before) == 1 {
@@ -619,17 +873,12 @@ func (q *Queue) writeFields(key string, old, data []byte, batch *queueWriteBatch
 	}
 	prefix := fieldPrefix(key)
 	for field, value := range next {
-		if bytes.Equal(before[field], value) || cold.fieldMatches(field, value) {
+		if bytes.Equal(before[field], value) {
 			continue
 		}
 		batch.add(upsertQueueState, prefix+field, value)
 	}
 	for field := range before {
-		if _, ok := next[field]; !ok {
-			batch.add("DELETE FROM queue_state WHERE key=?", prefix+field)
-		}
-	}
-	for field := range cold.fields {
 		if _, ok := next[field]; !ok {
 			batch.add("DELETE FROM queue_state WHERE key=?", prefix+field)
 		}
@@ -671,25 +920,16 @@ func readQueueRecordRows(rows queueRecordRows, visit func(string, []byte)) (map[
 		if err := rows.Scan(&key, &data); err != nil {
 			return nil, err
 		}
-		encoded, ok := strings.CutPrefix(key, "fields/")
-		if !ok {
+		if !strings.HasPrefix(key, "fields/") {
 			records[key] = data
 			if visit != nil {
 				visit(key, data)
 			}
 			continue
 		}
-		record, field, ok := strings.Cut(encoded, "/")
-		if !ok {
-			return nil, fmt.Errorf("invalid queue field key")
-		}
-		decoded, err := base64.RawURLEncoding.DecodeString(record)
+		key, field, err := splitFieldKey(key)
 		if err != nil {
-			return nil, fmt.Errorf("invalid queue record key")
-		}
-		key = string(decoded)
-		if !splitPersistenceKey(key) {
-			return nil, fmt.Errorf("unknown queue field record")
+			return nil, err
 		}
 		if fields[key] == nil {
 			fields[key] = map[string]json.RawMessage{}
@@ -698,11 +938,7 @@ func readQueueRecordRows(rows queueRecordRows, visit func(string, []byte)) (map[
 			roots[key] = data
 			continue
 		}
-		decoded, err = base64.RawURLEncoding.DecodeString(field)
-		if err != nil {
-			return nil, fmt.Errorf("invalid queue field name")
-		}
-		fields[key][string(decoded)] = data
+		fields[key][field] = data
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -719,27 +955,7 @@ func readQueueRecordRows(rows queueRecordRows, visit func(string, []byte)) (map[
 		if records[key] != nil {
 			return nil, fmt.Errorf("mixed queue record formats")
 		}
-		var object map[string]json.RawMessage
-		if err := json.Unmarshal(root, &object); err != nil {
-			return nil, err
-		}
-		if object == nil {
-			if len(members) > 0 {
-				return nil, fmt.Errorf("null queue record has fields")
-			}
-			records[key] = root
-			if visit != nil {
-				visit(key, root)
-			}
-			continue
-		}
-		for field, value := range members {
-			if _, exists := object[field]; exists {
-				return nil, fmt.Errorf("duplicate queue field")
-			}
-			object[field] = value
-		}
-		data, err := json.Marshal(object)
+		data, err := assembleQueueRecord(root, members)
 		if err != nil {
 			return nil, err
 		}
@@ -749,6 +965,50 @@ func readQueueRecordRows(rows queueRecordRows, visit func(string, []byte)) (map[
 		}
 	}
 	return records, nil
+}
+
+// splitFieldKey names the record and field of one split row.
+func splitFieldKey(key string) (string, string, error) {
+	record, field, ok := strings.Cut(strings.TrimPrefix(key, "fields/"), "/")
+	if !ok {
+		return "", "", fmt.Errorf("invalid queue field key")
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(record)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid queue record key")
+	}
+	if !splitPersistenceKey(string(decoded)) {
+		return "", "", fmt.Errorf("unknown queue field record")
+	}
+	name, err := base64.RawURLEncoding.DecodeString(field)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid queue field name")
+	}
+	return string(decoded), string(name), nil
+}
+
+// assembleQueueRecord rebuilds one split record from its root and fields.
+func assembleQueueRecord(root []byte, members map[string]json.RawMessage) ([]byte, error) {
+	if root == nil {
+		return nil, fmt.Errorf("queue field root missing")
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(root, &object); err != nil {
+		return nil, err
+	}
+	if object == nil {
+		if len(members) > 0 {
+			return nil, fmt.Errorf("null queue record has fields")
+		}
+		return root, nil
+	}
+	for field, value := range members {
+		if _, exists := object[field]; exists {
+			return nil, fmt.Errorf("duplicate queue field")
+		}
+		object[field] = value
+	}
+	return json.Marshal(object)
 }
 
 // Dirty records are encoded exactly once. No whole-state comparison caches.

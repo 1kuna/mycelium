@@ -45,12 +45,17 @@ func (a API) registerAttemptFiles(mux *requestMux) {
 			return
 		}
 		q := a.Queue
+		settled, err := q.settledAttemptJobs(r.Context(), []Execution{request.Execution})
+		if err != nil {
+			respondOperation(w, nil, err, "attempt_files_invalid")
+			return
+		}
 		unlock, err := q.lockUploadRead(r.Context())
 		if err != nil {
 			respondOperation(w, nil, err, "attempt_files_invalid")
 			return
 		}
-		disposition := q.attemptFilesDisposition(request)
+		disposition := q.attemptFilesDispositionWithReleaseCheck(request, settled, q.jobReleasePending)
 		unlock()
 		respondOperation(w, disposition, nil, "attempt_files_invalid")
 	})
@@ -87,6 +92,10 @@ func (q *Queue) attemptFilesBatch(ctx context.Context, request AttemptFilesBatch
 	if len(request.Attempts) == 0 {
 		return reply, nil
 	}
+	settled, err := q.settledAttemptJobs(ctx, request.Attempts)
+	if err != nil {
+		return AttemptFilesBatchReply{}, err
+	}
 	unlock, err := q.lockUploadRead(ctx)
 	if err != nil {
 		return AttemptFilesBatchReply{}, err
@@ -105,20 +114,60 @@ func (q *Queue) attemptFilesBatch(ctx context.Context, request AttemptFilesBatch
 		if err := ctx.Err(); err != nil {
 			return AttemptFilesBatchReply{}, err
 		}
-		reply.Dispositions = append(reply.Dispositions, q.attemptFilesDispositionWithReleaseCheck(AttemptFilesRequest{Execution: e, Machine: request.Machine}, releasePending))
+		reply.Dispositions = append(reply.Dispositions, q.attemptFilesDispositionWithReleaseCheck(AttemptFilesRequest{Execution: e, Machine: request.Machine}, settled, releasePending))
 	}
 	return reply, nil
 }
 
-// q.mu held; metadata only. A positive file policy is the existing operator's
-// expiry authority. Zero and unknown history never grant deletion by age.
-func (q *Queue) attemptFilesDisposition(r AttemptFilesRequest) AttemptFilesDisposition {
-	return q.attemptFilesDispositionWithReleaseCheck(r, q.jobReleasePending)
+// settledAttemptJobs reads, outside q.mu, the committed rows of the named jobs
+// that are not resident. One retention pass names thousands of folders, and
+// reading them under the lock would hold check-ins behind it.
+func (q *Queue) settledAttemptJobs(ctx context.Context, attempts []Execution) (map[string]*Job, error) {
+	unlock, err := q.lockUploadRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	settled := map[string]*Job{}
+	for _, e := range attempts {
+		if q.s.Jobs[e.ID] == nil {
+			settled[e.ID] = nil
+		}
+	}
+	reader := q.committedReader()
+	unlock()
+	if reader == nil {
+		return settled, nil
+	}
+	for id := range settled {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		_, j, err := readCommittedJob(reader, id)
+		if err != nil {
+			return nil, err
+		}
+		settled[id] = j
+	}
+	return settled, nil
 }
 
-func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, releasePending func(*Job) bool) AttemptFilesDisposition {
+// q.mu held; metadata only. A positive file policy is the existing operator's
+// expiry authority. Zero and unknown history never grant deletion by age.
+// settled holds the committed rows read before the lock.
+func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, settled map[string]*Job, releasePending func(*Job) bool) AttemptFilesDisposition {
 	keep := func(reason string) AttemptFilesDisposition { return AttemptFilesDisposition{Reason: reason} }
-	j := q.retainedJob(r.ID)
+	j := q.s.Jobs[r.ID]
+	if j == nil {
+		j = settled[r.ID]
+	}
+	if _, read := settled[r.ID]; j == nil && read && q.records != nil {
+		// No committed row: only a removed job's keyed answer remains.
+		if answer := q.s.Submissions[q.records.bindings[r.ID]]; answer != nil && answer.Kind == submissionBinding && answer.JobID == r.ID {
+			j = answer.Job
+		}
+	} else if j == nil {
+		j = q.retainedJob(r.ID)
+	}
 	if j == nil {
 		return keep("unknown_job")
 	}

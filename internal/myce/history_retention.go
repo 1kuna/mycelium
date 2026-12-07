@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -43,21 +44,10 @@ func (s JobSummary) String() string {
 	return fmt.Sprintf("%s %s/%s %s finished %s on %s, %.0fs, peak %.2f GB", s.ID, s.Project, s.Name, s.State, s.FinishedAt.UTC().Format(time.RFC3339), s.Host, s.DurationSeconds, s.PeakMemoryGB)
 }
 
-// expiredJobLearning keeps every input that learning reads from job records:
-// the retained memory lower bound and recovery evidence, and which work
-// observations its ledger learned (they stay pinned against evidence expiry).
-// Durations and envelopes are already learned outside job records.
-type expiredJobLearning struct {
-	Memory       *learnedMemoryFact `json:"memory,omitempty"`
-	WorkLearning []string           `json:"work_learning,omitempty"`
-}
-
 type expiredJobRow struct {
 	id       string
 	finished time.Time
 	summary  []byte
-	learned  []byte
-	learning expiredJobLearning
 }
 
 func summarizeJob(q *Queue, j *Job) JobSummary {
@@ -93,13 +83,16 @@ func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 		len(q.records.dependents[id]) > 0
 }
 
-// pruneJobHistory expires a bounded batch per maintenance pass. Encoding and
-// the summary writes run outside q.mu; the deletion transaction rechecks each
-// record under the lock and removes only records unchanged since the snapshot.
+// pruneJobHistory expires a bounded batch per maintenance pass. Settled rows
+// are read and the summaries written outside q.mu; the deletion transaction
+// rechecks each record and removes only records unchanged since that read.
 func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 	ctx := requestContext(requestContexts)
 	if q.db == nil {
 		return nil
+	}
+	if err := q.settledIndex(ctx); err != nil {
+		return err
 	}
 	unlock, err := requestObservationLock(ctx, &q.mu)
 	if err != nil {
@@ -109,47 +102,68 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 		q.rebuildRecords()
 	}
 	now := q.clock.Now()
+	due := q.records.history.dueN(now, jobExpiryBatch)
+	// Ownership of each deadline stays here until the deletion commits.
+	for _, id := range due {
+		q.records.history.set(id, now.Add(jobExpiryRecheck))
+	}
 	type candidate struct {
-		job *Job
-		row expiredJobRow
+		job  *Job
+		data []byte // The committed row the decision read.
+		row  expiredJobRow
+	}
+	rows := map[string]candidate{}
+	var settled []string
+	for _, id := range due {
+		if j := q.s.Jobs[id]; j != nil {
+			rows[id] = candidate{job: j, data: q.persisted["jobs/"+id]}
+		} else {
+			settled = append(settled, id)
+		}
+	}
+	unlock()
+	for _, id := range settled {
+		data, j, err := readCommittedJob(q.committedReader(), id)
+		if err != nil {
+			return err
+		}
+		if j != nil {
+			rows[id] = candidate{job: j, data: data}
+		}
+	}
+	if unlock, err = requestObservationLock(ctx, &q.mu); err != nil {
+		return err
 	}
 	var candidates []candidate
 	var unstamped []string
-	due := q.records.history.dueN(now, jobExpiryBatch)
 	for _, id := range due {
-		j := q.s.Jobs[id]
-		if j != nil && terminal(j.State) && j.FinishedAt == nil && !mutableJob(j) {
+		c, ok := rows[id]
+		j := c.job
+		if ok && terminal(j.State) && j.FinishedAt == nil && !mutableJob(j) {
 			// Its window starts now; a restart must not restart it again.
 			unstamped = append(unstamped, id)
 			continue
 		}
 		if q.expiryBlocked(id, j, now) {
-			if j != nil && terminal(j.State) {
-				q.records.history.set(id, now.Add(jobExpiryRecheck))
+			if !ok || !terminal(j.State) {
+				q.records.history.set(id, time.Time{})
 			}
 			continue
 		}
-		// Ownership of the deadline stays here until the deletion commits.
-		q.records.history.set(id, now.Add(jobExpiryRecheck))
-		row := expiredJobRow{id: id, finished: *j.FinishedAt}
-		for _, e := range j.LedgerEntries {
-			if e.WorkLearning != nil {
-				row.learning.WorkLearning = append(row.learning.WorkLearning, identityHash(e.WorkLearning.Key))
-			}
-		}
+		c.row = expiredJobRow{id: id, finished: *j.FinishedAt}
 		summary := summarizeJob(q, j)
 		var err error
-		if row.summary, err = json.Marshal(summary); err != nil {
+		if c.row.summary, err = json.Marshal(summary); err != nil {
 			unlock()
 			return err
 		}
-		candidates = append(candidates, candidate{j, row})
+		candidates = append(candidates, c)
 	}
 	unlock()
 	if len(unstamped) > 0 {
 		if err := q.updateTransaction(ctx, func() error {
 			for _, id := range unstamped {
-				if j := q.s.Jobs[id]; j != nil && terminal(j.State) && j.FinishedAt == nil {
+				if j := q.retainedJob(id); j != nil && q.s.Jobs[id] == j && terminal(j.State) && j.FinishedAt == nil {
 					ended := q.clock.Now()
 					q.touchJob(id).FinishedAt = &ended
 				}
@@ -162,18 +176,12 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 	if len(candidates) == 0 {
 		return nil
 	}
-	// Summaries and learned inputs are durable before any record goes. A row
-	// whose record then survives (a recheck failed) is ignored on load.
+	// Summaries are durable before any record goes. A summary whose record
+	// then survives (a recheck failed) answers nothing while the record exists.
 	var batch queueWriteBatch
 	for i := range candidates {
 		row := &candidates[i].row
-		if row.learning.Memory != nil || len(row.learning.WorkLearning) > 0 {
-			var err error
-			if row.learned, err = json.Marshal(row.learning); err != nil {
-				return err
-			}
-		}
-		batch.add("INSERT INTO job_summaries(id,finished,summary,learned) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET finished=excluded.finished, summary=excluded.summary, learned=excluded.learned", row.id, row.finished.UnixNano(), row.summary, row.learned)
+		batch.add("INSERT INTO job_summaries(id,finished,summary,learned) VALUES(?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET finished=excluded.finished, summary=excluded.summary, learned=NULL", row.id, row.finished.UnixNano(), row.summary)
 	}
 	if err := q.writeDetachedQueue(ctx, &batch); err != nil {
 		return err
@@ -184,9 +192,10 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 		expired = expired[:0]
 		for _, c := range candidates {
 			id := c.row.id
-			if q.s.Jobs[id] != c.job || q.expiryBlocked(id, c.job, now) {
+			if j := q.retainedJob(id); j == nil || q.s.Jobs[id] != j || !bytes.Equal(q.persisted["jobs/"+id], c.data) || q.expiryBlocked(id, j, now) {
 				continue
 			}
+			c.job = q.s.Jobs[id]
 			if c.job.FileReclamation != nil {
 				for _, hash := range c.job.FileReclamation.Pending {
 					if q.s.RetiredJobFiles == nil {
@@ -205,11 +214,7 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 			expired = append(expired, c.row)
 		}
 		return nil
-	}, true, func() {
-		for _, row := range expired {
-			q.learnExpired(row.learning)
-		}
-	})
+	}, true, nil)
 
 	if err != nil {
 		return err
@@ -249,27 +254,10 @@ func settleLegacyReplay(record *submissionRecord) {
 	}
 }
 
-// learnExpired installs a durable expired record's learning. Facts are
-// appended to a fresh slice so snapshots taken outside q.mu stay valid.
-func (q *Queue) learnExpired(l expiredJobLearning) {
-	if len(l.WorkLearning) > 0 {
-		if q.evidenceLearned == nil {
-			q.evidenceLearned = map[string]bool{}
-			q.evidenceLedgerCounts = map[string]int{}
-		}
-		for _, hash := range l.WorkLearning {
-			q.evidenceLearned[hash] = true
-		}
-	}
-}
-
-// loadExpiredLearning restores learning from expired records at open. Rows
-// whose record still exists (an interrupted expiry) are skipped: the record
-// itself is the input.
-func (q *Queue) loadExpiredLearning() error {
-	// Previous releases pruned to the same skeletal replay without marking it.
-	// The separate durable history summary proves that transition. Old full
-	// keyed answers can have RemovedAt without a summary and still own files.
+// settleLegacyReplays marks keyed answers that previous releases pruned to a
+// replay without saying so. The durable history summary proves the prune;
+// old full answers can have RemovedAt without a summary and still own files.
+func (q *Queue) settleLegacyReplays() error {
 	var unmarked map[string]*submissionRecord
 	for _, record := range q.s.Submissions {
 		settleLegacyReplay(record)
@@ -280,36 +268,23 @@ func (q *Queue) loadExpiredLearning() error {
 			unmarked[record.JobID] = record
 		}
 	}
-	query := "SELECT id, learned FROM job_summaries WHERE learned IS NOT NULL"
-	if len(unmarked) != 0 {
-		query = "SELECT id, learned FROM job_summaries"
+	if len(unmarked) == 0 {
+		return nil
 	}
-	rows, err := q.db.Query(query)
+	rows, err := q.db.Query("SELECT id FROM job_summaries")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id string
-		var data []byte
-		if err := rows.Scan(&id, &data); err != nil {
+		if err := rows.Scan(&id); err != nil {
 			return err
-		}
-		if q.s.Jobs[id] != nil {
-			continue
 		}
 		if record := unmarked[id]; record != nil {
 			record.FileCustodyPruned = true
 			settleLegacyReplay(record)
 		}
-		if len(data) == 0 {
-			continue
-		}
-		var l expiredJobLearning
-		if err := json.Unmarshal(data, &l); err != nil {
-			return err
-		}
-		q.learnExpired(l)
 	}
 	return rows.Err()
 }

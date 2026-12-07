@@ -50,7 +50,7 @@ func (q *Queue) pruneBatchLogs(requestContexts ...context.Context) error {
 		if complete {
 			requestUnlock2 := requestLock(requestCtx, &q.mu)
 			q.records.logs.set(id, time.Time{})
-			if q.s.Jobs[id] != nil {
+			if q.s.Jobs[id] != nil || readGet(q.settledRoot, id) != nil {
 				q.records.logsDone[id] = true
 			}
 			requestUnlock2()

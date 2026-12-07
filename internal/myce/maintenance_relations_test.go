@@ -43,11 +43,11 @@ func TestQueueMaintenanceClosureRollbackRestart(t *testing.T) {
 		if want == "failed" {
 			wantSibling = "cancelled"
 		}
-		if got := q.s.Jobs[sibling.ID]; got.State != wantSibling || wantSibling == "cancelled" && !cancelled(got) {
+		if got := testJob(q, sibling.ID); got.State != wantSibling || wantSibling == "cancelled" && !cancelled(got) {
 			t.Fatalf("sibling cancellation lost: %+v", got)
 		}
 		for _, id := range ids {
-			if got := q.s.Jobs[id].State; got != want {
+			if got := testJob(q, id).State; got != want {
 				t.Fatalf("%s state %s, want %s", id, got, want)
 			}
 		}
@@ -83,12 +83,12 @@ func TestQueueMaintenanceClosureRollbackRestart(t *testing.T) {
 	q = reopenQueue(t, q, clock)
 	assertStates("failed")
 	for _, id := range []string{downstream.ID, gather.ID} {
-		j := q.s.Jobs[id]
+		j := testJob(q, id)
 		if j.DiagnosticCode != "upstream_failed" || j.FinishedAt == nil || !j.FinishedAt.Equal(clock.Now()) {
 			t.Fatalf("reopen lost dependent decision: %+v", j)
 		}
 	}
-	if q.s.Jobs[producer.ID].Reason != "declared piece failed" {
+	if testJob(q, producer.ID).Reason != "declared piece failed" {
 		t.Fatal("reopen lost parent failure")
 	}
 }

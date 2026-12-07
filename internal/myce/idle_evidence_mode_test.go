@@ -77,7 +77,7 @@ FROM (SELECT * FROM host_idle_intervals ORDER BY host,start)`
 	bytesBefore := size()
 	read(h.db, `SELECT group_concat(quote(host)||start||end||class||state||reason||bytes||quote(data))
 FROM (SELECT * FROM host_idle_intervals WHERE end>=100 ORDER BY host,start)`, &want)
-	h.setBudget(EvidenceRetention{BudgetBytes: 16})
+	h.setBudget(true, 16)
 	if err := h.flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}

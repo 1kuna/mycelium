@@ -107,12 +107,12 @@ func (r idleStored) size() uint64 {
 	return uint64(len(r.data) + len(r.series.key) + len(r.series.kind) + len(r.evidence.Class) + len(r.evidence.State) + len(r.evidence.Reason) + 3*8)
 }
 
-func (h *idleHistory) setBudget(report EvidenceRetention) {
+func (h *idleHistory) setBudget(measured bool, allow uint64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.measured = !report.Unavailable
-	if h.measured {
-		h.allow = report.BudgetBytes - min(report.RetainedBytes, report.BudgetBytes)
+	h.measured = measured
+	if measured {
+		h.allow = allow
 	}
 }
 
@@ -146,7 +146,7 @@ func (q *Queue) flushIdleEvidence(ctx context.Context) {
 	if h.db == nil {
 		return
 	}
-	if busy, _ := q.evidencePressure(); busy {
+	if q.writerBusy() {
 		return
 	}
 	if err := h.flush(ctx); err != nil && ctx.Err() == nil {

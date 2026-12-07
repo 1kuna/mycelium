@@ -70,7 +70,7 @@ func TestFleetReconnectBeforeTickPreservesRunningAttempt(t *testing.T) {
 	// or status request having detected the outage first.
 	c.Advance(10 * time.Minute)
 	check(t, q, peer, nil)
-	if got := q.s.Jobs[j.ID]; got.State != "running" || got.Losses != 0 {
+	if got := testJob(q, j.ID); got.State != "running" || got.Losses != 0 {
 		t.Fatalf("first reconnect charged healthy attempt: state=%s losses=%d", got.State, got.Losses)
 	}
 	if !q.s.Machines[runner.ID].LastSeen.Equal(last) {
@@ -83,7 +83,7 @@ func TestFleetReconnectBeforeTickPreservesRunningAttempt(t *testing.T) {
 		c.Advance(time.Second)
 		check(t, q, peer, nil)
 	}
-	if got := q.s.Jobs[j.ID]; got.State != "queued" || got.Losses != 1 {
+	if got := testJob(q, j.ID); got.State != "queued" || got.Losses != 1 {
 		t.Fatalf("single isolation: state=%s losses=%d, want queued with one loss", got.State, got.Losses)
 	}
 }

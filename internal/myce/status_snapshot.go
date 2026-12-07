@@ -108,7 +108,7 @@ var sectionTrims = map[string]func(*Snapshot){
 	"work":        func(s *Snapshot) { s.WorkCurves = nil },
 	"health":      func(s *Snapshot) { s.HealthAlerts = nil },
 	"usage":       func(s *Snapshot) { s.Usage = UsageReport{} },
-	"diagnostics": func(s *Snapshot) { s.RequestLatencies, s.EvidenceRetention = nil, nil },
+	"diagnostics": func(s *Snapshot) { s.RequestLatencies = nil },
 	"machines": func(s *Snapshot) {
 		for i, m := range s.Machines {
 			c := compactMachine(m)
@@ -137,13 +137,19 @@ func (s statusSelection) mode() rowMode {
 	return rowDetail
 }
 
-func (o *statusOptions) selectJobs(jobs map[string]*Job) (statusSelection, error) {
+func (o *statusOptions) selectJobs(jobs map[string]*Job, settled []settledEntry) (statusSelection, error) {
 	if o == nil {
 		return statusSelection{}, nil
 	}
 	sel := statusSelection{ids: map[string]bool{}, page: &StatusJobsPage{Mode: o.jobs}, summary: o.shape() == shapeSummary || o.shape() == shapeMachines, machines: o.shape() == shapeMachines}
 	var history []*Job
-	for _, j := range jobs {
+	candidates := slices.Collect(maps.Values(jobs))
+	for _, e := range settled {
+		if jobs[e.ID] == nil {
+			candidates = append(candidates, &Job{ID: e.ID, Spec: Spec{Project: e.Project}, Queued: e.Queued, State: "succeeded"})
+		}
+	}
+	for _, j := range candidates {
 		if o.project != "" && j.Spec.Project != o.project || !o.since.IsZero() && j.Queued.Before(o.since) || o.jobs == "active" && !mutableJob(j) {
 			continue
 		}
@@ -183,6 +189,33 @@ func (o *statusOptions) selectJobs(jobs map[string]*Job) (statusSelection, error
 }
 
 func (s statusSelection) has(id string) bool { return s.ids == nil || s.ids[id] }
+
+// selectStatusJobs selects a page from resident jobs and settled entries, then
+// reads the selected settled rows into the view on the request's goroutine.
+func (q *Queue) selectStatusJobs(ctx context.Context, v *Queue, o *statusOptions, summary bool) (statusSelection, error) {
+	if summary || o != nil && o.jobs == "active" {
+		return o.selectJobs(v.s.Jobs, nil)
+	}
+	if err := q.settledIndex(ctx); err != nil {
+		return statusSelection{}, err
+	}
+	entries := q.currentSettledEntries()
+	sel, err := o.selectJobs(v.s.Jobs, entries)
+	if err != nil {
+		return sel, err
+	}
+	var ids []string
+	if sel.ids == nil {
+		for _, e := range entries {
+			ids = append(ids, e.ID)
+		}
+	} else {
+		for id := range sel.ids {
+			ids = append(ids, id)
+		}
+	}
+	return sel, addSettledJobs(ctx, q.committedReader(), v, entries, ids)
+}
 
 // JSON does not carry a machine's private scalar ledgers. A capture keeps them
 // by value beside the public inputs and restores them into detached machines.
@@ -243,7 +276,7 @@ type statusSummaryInputs struct {
 func (q *Queue) statusSource(ctx context.Context, id string, settled *Job, summary, machines bool) (*Queue, statusSummaryInputs, error) {
 	index := q.readIndex(ctx)
 	if settled == nil && (index == nil || index.capture == nil || index.capture.generation == nil || q.unpublishedRecords()) {
-		return q.liveSource(ctx, id, liveCopy{history: !summary, collections: !summary || machines})
+		return q.liveSource(ctx, id, liveCopy{collections: !summary || machines})
 	}
 	readAt := q.clock.Now()
 	q.capturedRead(id)
@@ -267,11 +300,9 @@ func (q *Queue) statusSource(ctx context.Context, id string, settled *Job, summa
 	return v, inputs, nil
 }
 
-// liveSource copies the live queue under q.mu into rows this read owns.
-// Retained rows are copied as their payload-free status inputs, and resume
-// and cancellation facts that need the originals are taken here. A summary
-// copies current work only.
-type liveCopy struct{ history, collections bool }
+// liveSource copies the resident queue under q.mu into rows this read owns.
+// Settled rows are read from SQLite by the caller (selectStatusJobs).
+type liveCopy struct{ collections bool }
 
 func (q *Queue) liveSource(ctx context.Context, id string, scope liveCopy) (*Queue, statusSummaryInputs, error) {
 	if err := admitObservationProjection(ctx); err != nil {
@@ -281,7 +312,7 @@ func (q *Queue) liveSource(ctx context.Context, id string, scope liveCopy) (*Que
 	if err != nil {
 		return nil, statusSummaryInputs{}, err
 	}
-	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention,
+	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable,
 		lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries, networkQuiet: q.networkQuiet, root: q.root,
 		files: q.files, memoryEvidence: q.memoryEvidence, hostMemoryLedgers: q.hostMemoryLedgers, detachedRead: true, statusResume: map[string]bool{},
 		statusOwned: true}
@@ -290,28 +321,13 @@ func (q *Queue) liveSource(ctx context.Context, id string, scope liveCopy) (*Que
 	for machine, samples := range q.hostMemorySamples {
 		v.hostMemorySamples[machine] = maps.Clone(samples)
 	}
-	inputs := statusSummaryInputs{len(q.s.Jobs), *q.healthAlertDelivery(), q.notifyFailures()}
+	inputs := statusSummaryInputs{q.retainedCount(), *q.healthAlertDelivery(), q.notifyFailures()}
 	s := q.s
 	s.Jobs, s.Submissions = make(map[string]*Job, len(q.s.Jobs)), map[string]*submissionRecord{}
 	if !scope.collections {
 		s.Health.Events, s.WorkObservations, s.StorageObservations, s.ExternalMemory = nil, nil, nil, nil
 	}
-	var custody *Queue
-	if scope.history && slices.ContainsFunc(slices.Collect(maps.Values(q.s.Jobs)), func(j *Job) bool { return j.CancelledAt != nil || j.FanOut != nil }) {
-		custody = &Queue{s: state{Jobs: map[string]*Job{}, Submissions: map[string]*submissionRecord{}, HostReleases: maps.Clone(q.s.HostReleases)}}
-		for key, j := range q.s.Jobs {
-			custody.s.Jobs[key] = cancellationInputs(j).job()
-		}
-		for key, r := range q.s.Submissions {
-			if r.Job != nil && q.s.Jobs[r.JobID] == nil {
-				custody.s.Submissions[key] = &submissionRecord{Kind: r.Kind, JobID: r.JobID, Job: cancellationInputs(r.Job).job()}
-			}
-		}
-	}
 	for key, j := range q.s.Jobs {
-		if (!scope.history || id != "") && key != id && !mutableJob(j) {
-			continue
-		}
 		row := statusJobInputs(j)
 		if mutableJob(j) {
 			row = *j
@@ -346,10 +362,6 @@ func (q *Queue) liveSource(ctx context.Context, id string, scope liveCopy) (*Que
 		ledgers[key].restore(m)
 	}
 	v.s, v.environments, v.unreported = detached.State, detached.Environments, detached.Unreported
-	v.statusCustody = v
-	if custody != nil {
-		v.statusCustody = custody.cancellationObservation()
-	}
 	v.observationLive = map[string]*Job{}
 	for key, j := range v.s.Jobs {
 		if mutableJob(j) {
@@ -405,7 +417,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 	if err != nil {
 		return Snapshot{}, planRead{}, err
 	}
-	sel, err := o.selectJobs(v.s.Jobs)
+	sel, err := q.selectStatusJobs(ctx, v, o, summary)
 	if err != nil {
 		return Snapshot{}, planRead{}, err
 	}
@@ -468,7 +480,7 @@ func (q *Queue) statusRead(o *statusOptions, contexts ...context.Context) (Snaps
 // leaves the rows to the caller, which encodes them one at a time.
 func (v *Queue) statusDocument(ctx context.Context, sel statusSelection, read planRead, stream bool, budgets ...*requestBudgets) (Snapshot, error) {
 	defer v.memoizeExtensionQualifications(nil)()
-	out := Snapshot{Now: v.clock.Now(), EvidenceRetention: v.evidenceRetention, HealthAlerts: slices.Clone(v.s.Health.Events), FleetUpgrade: v.fleetUpgradeStatus(),
+	out := Snapshot{Now: v.clock.Now(), HealthAlerts: slices.Clone(v.s.Health.Events), FleetUpgrade: v.fleetUpgradeStatus(),
 		QueueRelease: CurrentRelease(), QueueCapabilities: servedCapabilities, Jobs: []*Job{}, Machines: []*Machine{}, JobsPage: sel.page,
 		HealthAlertDelivery: v.healthAlertDelivery(), ComponentExclusions: v.componentExclusions(), Reservations: v.reservations(), PriorityPolicy: v.priorityPolicyRecord()}
 	out.RestartGrace = v.restartGraceStatus(out.Now)
@@ -960,7 +972,16 @@ func (q *Queue) findObservationJob(id string) (*Job, error) {
 			}
 		}
 	})
-	return FindJob(prefixed, id)
+	j, err := FindJob(prefixed, id)
+	if err != nil && len(prefixed) == 0 && q.records != nil && q.records.updating {
+		// A writer acting on a settled job reads its committed row.
+		if full, e := q.resolveJobPrefix(context.Background(), id); e == nil {
+			if settled := q.retainedJob(full); settled != nil {
+				return settled, nil
+			}
+		}
+	}
+	return j, err
 }
 
 // jobSnapshotRead is one job's status receipt and the freshness of the
@@ -979,6 +1000,11 @@ func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *
 	v, _, err := q.statusSource(ctx, id, stored, false, false)
 	if err == nil && stored == nil {
 		stored, err = v.findObservationJob(id)
+	}
+	if err == nil && (stored.CancelledAt != nil || stored.FanOut != nil) {
+		if err = q.settledIndex(ctx); err == nil {
+			err = addScopeMembers(ctx, q.committedReader(), v, q.currentSettledEntries(), []*Job{stored})
+		}
 	}
 	if err != nil {
 		return nil, nil, err
@@ -1017,7 +1043,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, o sta
 	v, _, err := q.statusSource(ctx, "", nil, false, false)
 	if err == nil {
 		var sel statusSelection
-		if sel, err = o.selectJobs(v.s.Jobs); err == nil {
+		if sel, err = q.selectStatusJobs(ctx, v, &o, false); err == nil {
 			read := q.planFor(ctx, v, sel)
 			var out Snapshot
 			if out, err = v.statusDocument(ctx, sel, read, true); err == nil {
@@ -1083,7 +1109,7 @@ func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, v *Queu
 		if ctx.Err() != nil {
 			return nil
 		}
-		mark := allocation.markProjection()
+		mark := allocation.held
 		j, err := v.statusRow(ctx, index[key.ID], read, rowDetail)
 		if err != nil {
 			panic(http.ErrAbortHandler)
@@ -1098,7 +1124,7 @@ func (q *Queue) streamStatus(ctx context.Context, w http.ResponseWriter, v *Queu
 		if _, err = w.Write(encoded); err != nil {
 			return nil
 		}
-		allocation.rewindProjection(mark)
+		allocation.rewind(mark)
 	}
 	_, _ = io.WriteString(w, string(data[position:])+"\n")
 	return nil

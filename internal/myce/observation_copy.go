@@ -2,7 +2,6 @@ package myce
 
 import (
 	"reflect"
-	"slices"
 	"sync"
 	"time"
 )
@@ -137,55 +136,4 @@ func copyObservationValue(v reflect.Value) reflect.Value {
 	default:
 		return v
 	}
-}
-
-// Keep only declaration, identity and custody for cancellation projection. Cold
-// execution payloads and ledger history are not inputs to descendant traversal.
-type cancellationObservationInput struct {
-	ID, State, Project, SubmissionKey string
-	Attempt                           int
-	ReleaseConfirmed                  bool
-	CancelledAt                       *time.Time
-	Copies                            []Copy
-	FanOut                            *FanOutProgress
-	Declaration                       *FanOut
-	After                             *PieceDependency
-	Batch                             *BatchWork
-}
-
-func cancellationInputs(j *Job) cancellationObservationInput {
-	in := cancellationObservationInput{ID: j.ID, State: j.State, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Attempt: j.Attempt, ReleaseConfirmed: j.ReleaseConfirmed}
-	if j.CancelledAt != nil {
-		at := *j.CancelledAt
-		in.CancelledAt = &at
-	}
-	for _, copy := range j.Copies {
-		in.Copies = append(in.Copies, Copy{Attempt: copy.Attempt, ReleaseConfirmed: copy.ReleaseConfirmed})
-	}
-	if j.FanOut != nil {
-		in.FanOut = &FanOutProgress{Children: slices.Clone(j.FanOut.Children), Results: map[string]PieceResult{}}
-		for key := range j.FanOut.Results {
-			in.FanOut.Results[key] = PieceResult{}
-		}
-	}
-	pieces := func(in []FanOutPiece) []FanOutPiece {
-		out := make([]FanOutPiece, len(in))
-		for i, piece := range in {
-			out[i].Key = piece.Key
-		}
-		return out
-	}
-	if j.Spec.FanOut != nil {
-		in.Declaration = &FanOut{Pieces: pieces(j.Spec.FanOut.Pieces)}
-	}
-	if j.Spec.After != nil {
-		in.After = &PieceDependency{Job: j.Spec.After.Job, Piece: j.Spec.After.Piece}
-	}
-	if j.Batch != nil {
-		in.Batch = &BatchWork{Parent: j.Batch.Parent, Pieces: pieces(j.Batch.Pieces)}
-	}
-	return in
-}
-func (in cancellationObservationInput) job() *Job {
-	return &Job{ID: in.ID, State: in.State, Spec: Spec{Project: in.Project, SubmissionKey: in.SubmissionKey, FanOut: in.Declaration, After: in.After}, Attempt: in.Attempt, ReleaseConfirmed: in.ReleaseConfirmed, CancelledAt: in.CancelledAt, Copies: in.Copies, FanOut: in.FanOut, Batch: in.Batch}
 }

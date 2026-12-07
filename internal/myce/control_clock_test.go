@@ -62,7 +62,7 @@ func TestControlClockSlowQueuePreservesAttempts(t *testing.T) {
 				if gone {
 					t.Fatal("queue service time became worker silence")
 				}
-				got := q.s.Jobs[job.ID]
+				got := testJob(q, job.ID)
 				if got.State != "running" || got.Losses != 0 || got.InfrastructureRetries != 0 || got.Attempt != job.Attempt {
 					t.Fatalf("false interruption: %+v", got)
 				}
@@ -97,7 +97,7 @@ func TestControlClockDeadWorkerDetection(t *testing.T) {
 			}
 			clock.Advance(time.Nanosecond)
 			check(t, q, peer, nil)
-			got := q.s.Jobs[job.ID]
+			got := testJob(q, job.ID)
 			if !q.s.Machines[worker.ID].Gone || got.State != "queued" || got.Losses != 1 || got.InfrastructureRetries != 1 || got.ReleaseConfirmed {
 				t.Fatalf("dead worker not fenced with exact retry/custody: %+v", got)
 			}
@@ -139,7 +139,7 @@ func TestControlClockLiveEventPollIsNotWorkerLoss(t *testing.T) {
 				q.mu.Lock()
 				defer q.mu.Unlock()
 				m := q.s.Machines[worker.ID]
-				return m.Gone, q.workerSuspect(m, clock.Now()), *q.s.Jobs[job.ID]
+				return m.Gone, q.workerSuspect(m, clock.Now()), *testJob(q, job.ID)
 			}
 			await(t, polling)
 			q.mu.Lock()
@@ -205,7 +205,7 @@ func TestControlClockCancelledQueueWaitDoesNotChargeRetry(t *testing.T) {
 	clock.Advance(time.Second) // The worker's first actual reconnect interval.
 	check(t, q, peer, nil)
 	check(t, q, worker, job)
-	got := q.s.Jobs[job.ID]
+	got := testJob(q, job.ID)
 	if got.State != "running" || got.Losses != 0 || got.InfrastructureRetries != 0 {
 		t.Fatalf("cancelled queue wait charged a retry: %+v", got)
 	}
@@ -227,7 +227,7 @@ func TestRestartGraceExpiryRetainsExactHandover(t *testing.T) {
 	check(t, q, peer, nil)
 	clock.Advance(RestartGrace)
 	check(t, q, peer, nil)
-	if got := q.s.Jobs[attempt.ID]; q.inRestartGrace(clock.Now()) || q.s.Machines[worker.ID].Gone ||
+	if got := testJob(q, attempt.ID); q.inRestartGrace(clock.Now()) || q.s.Machines[worker.ID].Gone ||
 		got.State != "running" || got.Attempt != attempt.Attempt || got.Losses != 0 || got.InfrastructureRetries != 0 {
 		t.Fatalf("an exact handover lost protection at restart grace expiry: %+v", got)
 	}
@@ -251,7 +251,7 @@ func TestControlClockFailedSessionReplacementRestoresLossDetection(t *testing.T)
 		t.Fatal(err)
 	}
 	advanceReportingPeer(t, q, clock, peer, allowance)
-	got := q.s.Jobs[job.ID]
+	got := testJob(q, job.ID)
 	if !q.s.Machines[worker.ID].Gone || got.Losses != 1 || got.InfrastructureRetries != 1 || got.State != "queued" {
 		t.Fatalf("restored dead session stranded its attempt: %+v", got)
 	}
@@ -274,7 +274,7 @@ func TestControlClockNetworkRecoveryExcludesQueueStall(t *testing.T) {
 			clock.Advance(delay)
 			q.maintain()
 			q.mu.Unlock()
-			got := q.s.Jobs[job.ID]
+			got := testJob(q, job.ID)
 			if q.s.Machines[worker.ID].Gone || got.State != "running" || got.Losses != 0 || got.InfrastructureRetries != 0 || !q.s.Machines[worker.ID].LastSeen.Equal(lastSeen) {
 				t.Fatalf("blocked recovery charged false loss or invented a heartbeat: %+v", got)
 			}
@@ -282,7 +282,7 @@ func TestControlClockNetworkRecoveryExcludesQueueStall(t *testing.T) {
 				t.Fatal("recovery fabricated healthy status")
 			}
 			advanceReportingPeer(t, q, clock, peer, q.machineLossTimeout(worker.ID))
-			got = q.s.Jobs[job.ID]
+			got = testJob(q, job.ID)
 			if !q.s.Machines[worker.ID].Gone || got.Losses != 1 || got.InfrastructureRetries != 1 {
 				t.Fatalf("recovery hid real loss after service resumed: %+v", got)
 			}

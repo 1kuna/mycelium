@@ -78,12 +78,12 @@ func TestWriteGroupUndoesOnlyTheFailedRequest(t *testing.T) {
 		},
 		func() error { return q.update(func() error { q.s.Front++; return nil }) },
 	)
-	if errs[0] != nil || !errors.Is(errs[1], refused) || errs[2] != nil || q.s.Front != 2 || q.s.Jobs[j.ID].Reason != "kept" {
-		t.Fatalf("errors=%v front=%d reason=%q", errs, q.s.Front, q.s.Jobs[j.ID].Reason)
+	if errs[0] != nil || !errors.Is(errs[1], refused) || errs[2] != nil || q.s.Front != 2 || testJob(q, j.ID).Reason != "kept" {
+		t.Fatalf("errors=%v front=%d reason=%q", errs, q.s.Front, testJob(q, j.ID).Reason)
 	}
 	q = reopenQueue(t, q, clock)
-	if q.s.Front != 2 || q.s.Jobs[j.ID].Reason != "kept" {
-		t.Fatalf("reopened front=%d reason=%q", q.s.Front, q.s.Jobs[j.ID].Reason)
+	if q.s.Front != 2 || testJob(q, j.ID).Reason != "kept" {
+		t.Fatalf("reopened front=%d reason=%q", q.s.Front, testJob(q, j.ID).Reason)
 	}
 }
 
@@ -103,8 +103,8 @@ func TestWriteGroupFailedCommitPublishesNothing(t *testing.T) {
 	if err == nil {
 		t.Fatal("write succeeded through a failing commit")
 	}
-	if q.s.Front != before || q.s.Jobs[j.ID].Reason == "lost" {
-		t.Fatalf("failed commit left front=%d reason=%q", q.s.Front, q.s.Jobs[j.ID].Reason)
+	if q.s.Front != before || testJob(q, j.ID).Reason == "lost" {
+		t.Fatalf("failed commit left front=%d reason=%q", q.s.Front, testJob(q, j.ID).Reason)
 	}
 	if got, _, err := q.jobSnapshotRead(j.ID); err != nil || got.Reason == "lost" {
 		t.Fatalf("failed commit was published: %+v %v", got, err)
@@ -172,7 +172,7 @@ func TestWriteGroupMemberChecksItsOwnStartDeadline(t *testing.T) {
 		t.Fatal(errs[0])
 	}
 	q.mu.RLock()
-	started := q.s.Jobs[j.ID].StartedAt
+	started := testJob(q, j.ID).StartedAt
 	q.mu.RUnlock()
 	if !errors.Is(errs[1], ErrStale) || started != nil {
 		t.Fatalf("late Started = %v, persisted start=%v, cutoff=%v", errs[1], started, deadline)
@@ -186,7 +186,7 @@ func TestWriteGroupMemberChecksItsOwnStartDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.mu.RLock()
-	state, reason := q.s.Jobs[w.ID].State, q.s.Jobs[w.ID].Reason
+	state, reason := testJob(q, w.ID).State, testJob(q, w.ID).Reason
 	q.mu.RUnlock()
 	if state != "failed" || reason != "give-up time reached" {
 		t.Fatalf("give-up did not apply at the next request: %s %q", state, reason)
@@ -239,7 +239,7 @@ func TestWriteGroupFailedMemberKeepsInputClaims(t *testing.T) {
 func TestWriteGroupFailedCommitRestoresFirstTouch(t *testing.T) {
 	q, _ := fixture(t)
 	j := submit(t, q, spec("experiment"))
-	before := q.s.Jobs[j.ID].Reason
+	before := testJob(q, j.ID).Reason
 	if _, err := q.db.Exec(`CREATE TRIGGER reject_group_first_touch BEFORE UPDATE ON queue_state WHEN NEW.key LIKE 'jobs/%' BEGIN SELECT RAISE(ABORT,'test write failure'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -249,8 +249,8 @@ func TestWriteGroupFailedCommitRestoresFirstTouch(t *testing.T) {
 	}
 	q.mu.waiting.Add(int64(len(requests)))
 	q.applyWriteGroup(requests)
-	if requests[0].err == nil || requests[1].err == nil || q.s.Jobs[j.ID].Reason != before {
-		t.Fatalf("group errors = [%v, %v], restored reason = %q, want %q", requests[0].err, requests[1].err, q.s.Jobs[j.ID].Reason, before)
+	if requests[0].err == nil || requests[1].err == nil || testJob(q, j.ID).Reason != before {
+		t.Fatalf("group errors = [%v, %v], restored reason = %q, want %q", requests[0].err, requests[1].err, testJob(q, j.ID).Reason, before)
 	}
 }
 
@@ -314,81 +314,6 @@ func TestWriteGroupIsOneSharedChange(t *testing.T) {
 	leaderState := durableQueueRecord(t, q.db, "state")
 	if copy := durableQueueRecord(t, follower, "state"); string(copy) != string(leaderState) {
 		t.Fatalf("follower root differs from the leader")
-	}
-}
-
-// Evidence maintenance planned before a group must not overwrite a sample an
-// earlier member of that group committed.
-func TestWriteGroupEvidenceExpiryKeepsEarlierCheckin(t *testing.T) {
-	q, clock := fixture(t)
-	q.evidenceMaintenance.capacity = func(context.Context) (RetentionCapacity, error) {
-		return RetentionCapacity{MemoryAvailableBytes: 1 << 40, DiskAvailableBytes: 1 << 40}, nil
-	}
-	m := machine("worker", "xpu")
-	m.MemoryObservation = &HostMemoryObservation{TotalGB: 16, UsedGB: 4}
-	if _, err := q.CheckinKeyed(keyedFixtureCheckin(Checkin{Machine: m, period: time.Second})); err != nil {
-		t.Fatal(err)
-	}
-	drainEvidence(t, q)
-	clock.Advance(8 * 24 * time.Hour)
-	now := clock.Now()
-	planned, apply := make(chan struct{}), make(chan struct{})
-	applyPlan := sync.OnceFunc(func() { close(apply) })
-	defer applyPlan()
-	pause := sync.OnceFunc(func() { close(planned); <-apply })
-	observeEvidenceApply = func(key string) {
-		if key == "external_memory/"+m.ID {
-			pause()
-		}
-	}
-	defer func() { observeEvidenceApply = nil }()
-	evidence := make(chan error, 1)
-	go func() { evidence <- q.maintainEvidence(t.Context()) }()
-	awaitQueueWrite(t, planned)
-
-	entered, release := make(chan struct{}), make(chan struct{})
-	releaseWriter := sync.OnceFunc(func() { close(release) })
-	defer releaseWriter()
-	held := make(chan error, 1)
-	intentional := errors.New("hold ends without advancing the revision")
-	go func() {
-		held <- q.update(func() error {
-			return q.withoutQueueMutex(func() error {
-				close(entered)
-				<-release
-				return intentional
-			})
-		})
-	}()
-	awaitQueueWrite(t, entered)
-	contacted := make(chan error, 1)
-	go func() {
-		_, err := q.CheckinKeyed(keyedFixtureCheckin(Checkin{Machine: m, period: time.Second}))
-		contacted <- err
-	}()
-	hasPending := func(want int) bool {
-		q.writer.mu.Lock()
-		defer q.writer.mu.Unlock()
-		return len(q.writer.pending) == want
-	}
-	await(t, func() bool { return hasPending(1) })
-	applyPlan()
-	await(t, func() bool { return hasPending(2) })
-	releaseWriter()
-	if err := awaitQueueWrite(t, held); !errors.Is(err, intentional) {
-		t.Fatal(err)
-	}
-	if err := awaitQueueWrite(t, contacted); err != nil {
-		t.Fatal(err)
-	}
-	if err := awaitQueueWrite(t, evidence); err != nil {
-		t.Fatal(err)
-	}
-	q = reopenQueue(t, q, clock)
-	contact := q.s.ContactEvidence[m.ID]
-	ring := q.s.ExternalMemory[m.ID]
-	if !contact.Seen.Equal(now) || ring == nil || !ring.LastAt.Equal(now) || len(ring.Buckets) == 0 {
-		t.Fatalf("reopened contact %v, ring %+v, want sample at %v", contact.Seen, ring, now)
 	}
 }
 
@@ -460,7 +385,7 @@ func TestWriteGroupReadsProgressUnderProjectionPressure(t *testing.T) {
 func TestWriteGroupKeepsRunningAttemptsUnderHistoryContention(t *testing.T) {
 	q, workers := candidateCostFixture(t)
 	for i := 160; i < 1200; i++ {
-		source := q.s.Jobs[fmt.Sprintf("retained-%03d", i%160)]
+		source := testJob(q, fmt.Sprintf("retained-%03d", i%160))
 		j := *source
 		j.ID = fmt.Sprintf("retained-%04d", i)
 		q.s.Jobs[j.ID] = &j
@@ -490,7 +415,7 @@ func TestWriteGroupKeepsRunningAttemptsUnderHistoryContention(t *testing.T) {
 		traffic.Wait()
 	}
 	for i := range workers {
-		j := q.s.Jobs[fmt.Sprintf("running-%d", i)]
+		j := testJob(q, fmt.Sprintf("running-%d", i))
 		if j.State != "running" || j.Attempt != 1 || j.Losses != 0 {
 			t.Fatalf("contention interrupted %s: %s attempt=%d losses=%d", j.ID, j.State, j.Attempt, j.Losses)
 		}
@@ -524,14 +449,14 @@ func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	cancel()
 	err := awaitQueueWrite(t, sweep)
 	q.mu.Unlock()
-	if !errors.Is(err, context.Canceled) || summaries() != 0 || q.s.Jobs[j.ID] == nil {
+	if !errors.Is(err, context.Canceled) || summaries() != 0 || testJob(q, j.ID) == nil {
 		t.Fatalf("cancelled sweep: err=%v summaries=%d", err, summaries())
 	}
 	if err := q.pruneJobHistory(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if summaries() != 1 || q.s.Jobs[j.ID] != nil {
-		t.Fatalf("sweep after cancellation: summaries=%d retained=%t", summaries(), q.s.Jobs[j.ID] != nil)
+	if summaries() != 1 || testJob(q, j.ID) != nil {
+		t.Fatalf("sweep after cancellation: summaries=%d retained=%t", summaries(), testJob(q, j.ID) != nil)
 	}
 }
 
@@ -548,7 +473,7 @@ func TestWriteGroupMemberSeesEarlierDependents(t *testing.T) {
 	}
 	clock.Advance(jobRecordRetention + time.Second)
 	check(t, q, machine("worker", "fake"), nil)
-	if q.expiryBlocked(parent.ID, q.s.Jobs[parent.ID], clock.Now()) {
+	if q.expiryBlocked(parent.ID, testJob(q, parent.ID), clock.Now()) {
 		t.Fatal("fixture parent is not yet expirable")
 	}
 	child := spec("experiment")
@@ -563,7 +488,7 @@ func TestWriteGroupMemberSeesEarlierDependents(t *testing.T) {
 		},
 		func() error {
 			return q.update(func() error {
-				blocked = q.expiryBlocked(parent.ID, q.s.Jobs[parent.ID], q.clock.Now())
+				blocked = q.expiryBlocked(parent.ID, testJob(q, parent.ID), q.clock.Now())
 				return nil
 			})
 		},

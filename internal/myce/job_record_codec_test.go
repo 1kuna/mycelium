@@ -36,7 +36,7 @@ func retainedJobRecordFixture(t *testing.T, jobs int) (path string, files string
 		if err := q.Complete(r); err != nil {
 			t.Fatal(err)
 		}
-		if live := q.s.Jobs[j.ID]; live != nil && !terminal(live.State) {
+		if live := testJob(q, j.ID); live != nil && !terminal(live.State) {
 			again := check(t, q, m, nil)
 			if again.Job == nil || again.Job.ID != j.ID {
 				t.Fatalf("retry not assigned: %s %s", live.State, live.Reason)
@@ -91,6 +91,18 @@ func openRetainedJobRecords(t *testing.T, path, files string, clock *fakeClock, 
 	return q
 }
 
+// retainedJobIDs lists every committed job; settled ones are not in memory.
+func retainedJobIDs(t *testing.T, q *Queue) []string {
+	t.Helper()
+	rows, _ := retainedJobRows(t, q)
+	ids := []string{}
+	for key := range rows {
+		ids = append(ids, strings.TrimPrefix(key, "jobs/"))
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 func retainedJobRows(t *testing.T, q *Queue) (rows map[string][]byte, bytes int) {
 	t.Helper()
 	records, err := readQueueRecords(q.db)
@@ -136,13 +148,7 @@ func jobRecordReaders(t *testing.T, q *Queue) map[string][]byte {
 		"status full":   get("GET", "/api/status?detail=full", ""),
 		"status recent": get("GET", "/api/status?jobs=recent", ""),
 	}
-	ids := []string{}
-	q.mu.Lock()
-	for id := range q.s.Jobs {
-		ids = append(ids, id)
-	}
-	q.mu.Unlock()
-	sort.Strings(ids)
+	ids := retainedJobIDs(t, q)
 	for _, id := range ids {
 		out["job "+id] = get("GET", "/api/jobs/"+id, "")
 		out["ledger "+id] = get("GET", "/api/jobs/"+id+"/ledger", "")
@@ -184,8 +190,8 @@ func TestJobRecordSharedValuesKeepReadersAndRollback(t *testing.T) {
 	// Normal writes still compress legacy rows. Journaling jobs without
 	// changing their public data makes it possible to compare every reader.
 	if err := q.update(func() error {
-		for id := range q.s.Jobs {
-			q.touchJob(id)
+		for _, id := range retainedJobIDs(t, q) {
+			q.retainedJob(id)
 		}
 		return nil
 	}); err != nil {

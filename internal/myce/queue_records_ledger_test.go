@@ -36,9 +36,7 @@ func TestJobLedgerRetentionAndExpiry(t *testing.T) {
 	if err := q.Tick(); err != nil {
 		t.Fatal(err)
 	}
-	if q.s.Jobs[j.ID] == nil {
-		t.Fatal("custody job pruned")
-	}
+	storedTestJob(t, q, j.ID) // Fails if the custody job was pruned.
 	page, err := q.JobLedger(j.ID, 0, -1, 256)
 	if err != nil || len(page.Entries) == 0 {
 		t.Fatal("keyed replay ledger lost", page, err)

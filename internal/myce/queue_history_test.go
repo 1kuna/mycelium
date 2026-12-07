@@ -25,7 +25,7 @@ func TestRetainedAnswerTransactionRollback(t *testing.T) {
 		t.Fatal("failed write acknowledged cancellation")
 	}
 	q.mu.RLock()
-	cancelled := q.s.Jobs[j.ID].CancelledAt != nil || q.s.Submissions[submissionDigest(s.Project, s.SubmissionKey)].Job.CancelledAt != nil
+	cancelled := testJob(q, j.ID).CancelledAt != nil
 	q.mu.RUnlock()
 	if cancelled {
 		t.Fatal("failed cold cancellation escaped rollback")

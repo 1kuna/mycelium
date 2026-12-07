@@ -32,6 +32,10 @@ func retainedStatusFixture(tb testing.TB, retained int) *Queue {
 		id, now := fmt.Sprintf("current-%02d", i), c.Now()
 		q.s.Jobs[id] = &Job{ID: id, State: "running", Machine: fmt.Sprintf("worker-%02d", i), Queued: now, StartedAt: &now, Spec: Spec{Project: "example", Name: id}, Attempt: 1}
 	}
+	// Committed history leaves memory, as it does in a serving queue.
+	if err := q.update(func() error { return nil }); err != nil {
+		tb.Fatal(err)
+	}
 	return q
 }
 
@@ -60,8 +64,8 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 		defer release()
 		return testing.AllocsPerRun(3, func() {
 			allocation := projectionAllocation(ctx)
-			mark := allocation.markProjection()
-			defer allocation.rewindProjection(mark)
+			mark := allocation.held
+			defer allocation.rewind(mark)
 			q.statusCache.key = planKey{}
 			if _, err := q.cachedStatus(false, ctx); err != nil {
 				t.Fatal(err)

@@ -50,7 +50,7 @@ func TestQueueCutoverProcess(t *testing.T) {
 func BenchmarkQueueCutover(b *testing.B) {
 	q, workers := candidateCostFixture(b)
 	for i := 160; i < 12400; i++ {
-		j := *q.s.Jobs[fmt.Sprintf("retained-%03d", i%160)]
+		j := *testJob(q, fmt.Sprintf("retained-%03d", i%160))
 		j.ID = fmt.Sprintf("retained-%05d", i)
 		q.s.Jobs[j.ID] = &j
 	}

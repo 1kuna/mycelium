@@ -176,8 +176,8 @@ func job(t *testing.T, q *Queue, id string) *Job {
 			return j
 		}
 	}
-	t.Fatal("missing job")
-	return nil
+	settled := storedTestJob(t, q, id) // Snapshot lists resident jobs.
+	return &settled
 }
 
 // Inspect raw stored state without Snapshot's maintenance/projections. Async
@@ -186,11 +186,21 @@ func storedTestJob(t testing.TB, q *Queue, id string) Job {
 	t.Helper()
 	q.mu.RLock()
 	defer q.mu.RUnlock()
-	j := q.s.Jobs[id]
+	j := q.retainedJob(id) // A settled job's committed row.
 	if j == nil {
 		t.Fatalf("missing stored job %q", id)
 	}
 	return cloneJob(j)
+}
+
+// testJob is a job as the caller's transaction or the last commit left it:
+// resident from memory, settled from its committed row.
+func testJob(q *Queue, id string) *Job {
+	if j := q.s.Jobs[id]; j != nil {
+		return j
+	}
+	_, j, _ := readCommittedJob(q.committedReader(), id)
+	return j
 }
 
 func requireState(t *testing.T, q *Queue, id, state string) {

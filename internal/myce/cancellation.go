@@ -48,20 +48,22 @@ func (q *Queue) CancelJob(id string, requestContexts ...context.Context) (Cancel
 	var out Cancellation
 	err := q.updateRequest(requestCtx, func() error {
 		if q.retainedJob(id) == nil {
-			jobs := []*Job{}
-			for _, j := range q.s.Jobs {
-				jobs = append(jobs, j)
-			}
-			for _, record := range q.s.Submissions {
-				if record.Job != nil {
-					jobs = append(jobs, record.Job)
-				}
-			}
-			resolved, err := FindJob(jobs, id)
+			resolved, err := q.resolveJobPrefix(requestCtx, id)
 			if err != nil {
-				return err
+				// A removed job's keyed answer keeps its identity.
+				removed := []*Job{}
+				for _, record := range q.s.Submissions {
+					if record.Job != nil {
+						removed = append(removed, record.Job)
+					}
+				}
+				j, e := FindJob(removed, id)
+				if e != nil {
+					return err
+				}
+				resolved = j.ID
 			}
-			id = resolved.ID
+			id = resolved
 		}
 		if j := q.retainedJob(id); j != nil {
 			q.cancelRequestedJob(j)
@@ -109,11 +111,8 @@ func (q *Queue) CancelSubmission(project, key string, requestContexts ...context
 			out.AcknowledgedAt = &at
 			return nil
 		}
-		j := q.touchJob(record.JobID)
-		removed := j == nil
-		if removed {
-			j = record.Job
-		}
+		j := q.retainedJob(record.JobID)
+		removed := q.s.Jobs[record.JobID] == nil
 		if j == nil {
 			return errors.New("submission binding has no retained job")
 		}
@@ -405,12 +404,16 @@ func (q *Queue) confirmPreviousCopies(c Checkin) {
 	}
 }
 
+// retainedJob is any job the queue keeps: resident work from memory, a
+// settled job from its committed row, or a removed job's keyed answer.
 func (q *Queue) retainedJob(id string) *Job {
 	j := q.s.Jobs[id]
 	// Read-only projections also call this under RLock. Only writers may
-	// journal a job and invalidate the retained-memory index.
+	// load a settled row into the transaction and journal it.
 	if q.records != nil && q.records.updating {
 		j = q.touchJob(id)
+	} else if j == nil && q.db != nil && !q.detachedRead {
+		_, j, _ = readCommittedJob(q.committedReader(), id)
 	}
 	if j != nil {
 		return j
@@ -453,9 +456,18 @@ func (q *Queue) cancellationMembers(j *Job) []*Job {
 			}
 		}
 	}
-	for _, child := range q.s.Jobs {
-		if child.Spec.After != nil && child.Spec.After.Job == j.ID {
-			out = append(out, child)
+	if q.records != nil && q.records.updating {
+		// Settled dependents are in SQLite; the index names every retained one.
+		for _, id := range slices.Sorted(maps.Keys(q.records.dependents[j.ID])) {
+			if child := q.retainedJob(id); child != nil && child.Spec.After != nil && child.Spec.After.Job == j.ID {
+				out = append(out, child)
+			}
+		}
+	} else {
+		for _, child := range q.s.Jobs {
+			if child.Spec.After != nil && child.Spec.After.Job == j.ID {
+				out = append(out, child)
+			}
 		}
 	}
 	for _, record := range q.s.Submissions {

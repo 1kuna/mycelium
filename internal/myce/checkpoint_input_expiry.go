@@ -52,12 +52,7 @@ func (q *Queue) checkpointInputSource(nas string) *Job {
 }
 
 func (q *Queue) checkpointInputJob(id, folder string) *Job {
-	j := q.s.Jobs[id]
-	if j == nil && q.records != nil {
-		if r := q.s.Submissions[q.records.bindings[id]]; r != nil {
-			j = r.Job
-		}
-	}
+	j := q.retainedJob(id)
 	if j != nil && j.ID == id {
 		if recorded, ok := checkpointRecordFolder(q.root, j); ok && recorded == folder {
 			return j

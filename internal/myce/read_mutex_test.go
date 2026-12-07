@@ -13,7 +13,7 @@ func readMutexFixture(t testing.TB, retained int) *Queue {
 	q, _ := candidateCostFixture(t)
 	q.mu.Lock()
 	for i := 160; len(q.s.Jobs) < retained; i++ {
-		source := q.s.Jobs[fmt.Sprintf("retained-%03d", i%160)]
+		source := testJob(q, fmt.Sprintf("retained-%03d", i%160))
 		j := cloneJob(source)
 		j.ID = fmt.Sprintf("retained-%04d", i)
 		j.Timing.Execution.ID = j.ID

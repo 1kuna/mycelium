@@ -127,7 +127,7 @@ func TestPrelaunchMemoryRefusalPublishesWithoutCheckpointFolder(t *testing.T) {
 			}
 			q.mu.Lock()
 			defer q.mu.Unlock()
-			got := q.s.Jobs[submitted.ID]
+			got := testJob(q, submitted.ID)
 			if got.State != "queued" || got.Reason != memoryWaitReason || got.AdmissionRequeues != 1 || got.StartedAt != nil ||
 				got.Spec.SubmissionKey != s.SubmissionKey || got.Attempt != assigned.Attempt {
 				t.Fatalf("refusal was not requeued as waiting for memory: state=%s reason=%q requeues=%d attempt=%d key=%q", got.State, got.Reason, got.AdmissionRequeues, got.Attempt, got.Spec.SubmissionKey)
