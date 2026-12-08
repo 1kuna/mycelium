@@ -884,18 +884,25 @@ func TestReviewSizing(t *testing.T) {
 			t.Fatalf("%+v", got)
 		}
 	})
-	// #2467: a 63 GiB peak raised to 126 left a CUDA job "can't run
-	// anywhere" on a 98 GiB pool. R5 caps the raise at the largest pool.
-	t.Run("a memory raise is capped at the largest pool", func(t *testing.T) {
+	// #2467, #2829: a 63 GiB peak raised to 126 left a CUDA job "can't run
+	// anywhere" on a 115 GiB pool, the hold naming a Mac without CUDA.
+	// Capped at the pool's capacity it waited for free room a live pool
+	// never shows, and charged all the room it found, its launch needed all
+	// of it again (five admission requeues). The raise takes the pool alone,
+	// charged its free room, and launches from what it reached.
+	t.Run("a memory raise past the largest pool takes a pool alone", func(t *testing.T) {
+		mac := Machine{ID: "a-mac", Session: "s-a", OS: "darwin", Arch: "arm64", Cores: 8, Slots: 4, RAM: Pool{Free: 20, Capacity: 24},
+			Cards: []Card{{ID: "0", Backend: "metal", Unified: true}}}
 		for _, tc := range []struct {
 			peak  float64
 			start bool
 		}{{63, true}, {120, false}} {
 			j := waiter("raised", "experiment", 20)
 			j.History = append(j.History, Run{Platform: unifiedCUDA, RAMFloor: 2 * tc.peak})
-			got := place([]Machine{unified(115, nil)}, j)
-			if tc.start && (len(got.Starts) != 1 || got.Starts[0].RAM != 115) ||
-				!tc.start && (len(got.Starts) != 0 || got.Waiting["raised"].Code != "memory_capacity") {
+			got := place([]Machine{mac, unified(110, nil)}, j)
+			if tc.start && (len(got.Starts) != 1 || got.Starts[0].RAM != 110 || !got.Starts[0].Solitary ||
+				got.Starts[0].RAMEvidence != "reach" || got.Starts[0].PriorPeak != tc.peak) ||
+				!tc.start && (len(got.Starts) != 0 || got.Waiting["raised"].Code != "memory_capacity" || got.Waiting["raised"].Machine != "u") {
 				t.Fatalf("peak %g: %+v", tc.peak, got)
 			}
 		}

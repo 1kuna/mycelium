@@ -26,10 +26,11 @@ func (p MemoryPools) launchRAMGB() float64 {
 	if p.MeasuredRAM {
 		return p.RAM.TypicalGB
 	}
-	if p.RAM.Learned && p.RAM.Evidence.Level == "unknown" {
-		// R6 reserves the entire sampled reach for the first run. With no
-		// measured or typed demand, the hand-off only needs startup room
-		// above keep and pending growth. The ledger still holds the reach.
+	if p.RAM.Learned && p.RAM.Evidence.Level == "unknown" || p.RAM.Evidence.Level == "reach" {
+		// R6 reserves the entire sampled reach for the first run, and R5 the
+		// whole pool for a raise past the largest one. The hand-off only
+		// needs startup room, from what an earlier attempt reached, above
+		// keep and pending growth. The ledger still holds the whole charge.
 		return max(p.MinimumGB, p.RAM.PriorPeakGB, min(p.RAM.TypicalGB, minimumHostMemoryGB))
 	}
 	return p.RAM.TypicalGB
