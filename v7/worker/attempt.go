@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"os"
@@ -215,15 +216,25 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool}
+		if l.CheckOnly {
+			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
+		}
 		if l.Variant.Environment != nil {
 			req.Recipe = *l.Variant.Environment
 		}
+		began := w.clock.Now()
 		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
+			if l.CheckOnly && a.launchCtx.Err() == nil {
+				return w.checked(a, began, err)
+			}
 			return w.refuse(a, causeOf(err, "environment_failed"), err)
 		}
 		w.mu.Lock()
 		a.rec.EnvKey = act.Key
 		w.mu.Unlock()
+		if l.CheckOnly {
+			return w.checked(a, began, nil)
+		}
 	}
 	command, sidecars := l.Command, l.Sidecars
 	if act.Command != nil {
@@ -285,6 +296,28 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	w.poke()
 	return nil
+}
+
+// checked ends an extension check job (Launch.CheckOnly) with the check's
+// verdict: it ran the variant's check on the granted devices and runs no
+// command. A failed check is the job's result, never a host fault to retry.
+func (w *worker) checked(a *attempt, began time.Time, err error) *contract.AttemptResult {
+	if res, stopped := w.interrupted(a); stopped {
+		return res
+	}
+	w.mu.Lock()
+	a.phase = contract.PhaseExited
+	res := w.baseResult(a)
+	w.mu.Unlock()
+	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
+	if err != nil {
+		fmt.Fprintf(a.spool, "extension check failed: %v\n", err)
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: "qualification_failed"}
+		return &res
+	}
+	fmt.Fprintln(a.spool, "extension check passed")
+	res.Outcome, res.Success = contract.OutcomeAccepted, true
+	return &res
 }
 
 // interrupted reports a stop or let-go that ended the launch path before the command began.

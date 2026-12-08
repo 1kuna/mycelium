@@ -546,6 +546,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 	if vs := q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(vs) {
 		l.Variant = vs[a.Variant]
 		l.Check = a.Prepare && l.Variant.Extension != ""
+		if len(s.ExtensionCheck) > 0 && l.Variant.Extension != "" {
+			l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else
+		}
 	}
 	if s.MemoryLimitGB != nil {
 		l.MemoryLimit = uint64(*s.MemoryLimitGB * (1 << 30))

@@ -114,8 +114,9 @@ type Launch struct {
 	Logs             string                   `json:"logs,omitempty"`
 	WorkerData       string                   `json:"worker_data,omitempty"`
 	Extension        *Extension               `json:"extension,omitempty"`
-	Check            bool                     `json:"check,omitempty"`    // run the variant's qualification check before the command
-	StartBy          *time.Time               `json:"start_by,omitempty"` // production: the command may not begin after this
+	Check            bool                     `json:"check,omitempty"`      // run the variant's qualification check before the command
+	CheckOnly        bool                     `json:"check_only,omitempty"` // an extension check job: run the check again and nothing else
+	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

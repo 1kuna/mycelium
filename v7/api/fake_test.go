@@ -198,6 +198,10 @@ func (f *fakeQueue) Extension(ctx context.Context, digest string) (contract.Exte
 	return contract.Extension{Name: "example", Digest: digest}, f.enter("Extension")
 }
 
+func (f *fakeQueue) Extensions(ctx context.Context) ([]contract.Extension, error) {
+	return []contract.Extension{{Name: "example"}}, f.enter("Extensions")
+}
+
 func (f *fakeQueue) SetReceiver(ctx context.Context, project, name string, r contract.Receiver) error {
 	if err := f.enter("SetReceiver"); err != nil {
 		return err
@@ -322,8 +326,8 @@ func (fakeBlobs) Stat(context.Context, contract.FileRef) (bool, error) { return 
 func (fakeBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
 	return io.NopCloser(strings.NewReader("")), nil
 }
-func (fakeBlobs) Put(context.Context, io.Reader, contract.FileRef) error { return nil }
-func (fakeBlobs) Remove(context.Context, contract.FileRef) error         { return nil }
+func (fakeBlobs) Put(context.Context, io.Reader, contract.FileRef) error  { return nil }
+func (fakeBlobs) Remove(context.Context, contract.FileRef) error          { return nil }
 func (fakeBlobs) Expired(context.Context, contract.FileRef) (bool, error) { return false, nil }
 func (fakeBlobs) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

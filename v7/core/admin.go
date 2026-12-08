@@ -296,6 +296,22 @@ func (q *Queue) Extension(ctx context.Context, digest string) (contract.Extensio
 	return contract.Extension{}, apiErr(404, "extension_unknown", "extension is unknown")
 }
 
+// Extensions lists every registered extension by name and version, without
+// its files.
+func (q *Queue) Extensions(ctx context.Context) ([]contract.Extension, error) {
+	q.mu.Lock()
+	out := make([]contract.Extension, 0, len(q.exts))
+	for _, e := range q.exts {
+		e.Files = nil
+		out = append(out, e)
+	}
+	q.mu.Unlock()
+	slices.SortFunc(out, func(a, b contract.Extension) int {
+		return strings.Compare(a.Name+"@"+a.Version, b.Name+"@"+b.Version)
+	})
+	return out, nil
+}
+
 // CondemnFiles drops from the reference index every file no live job,
 // checkpoint or extension holds and that no holder named since before, and
 // returns them for removal. It first ends the previous call's condemnation:

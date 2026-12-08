@@ -24,6 +24,7 @@ const (
 	RoutePortability  = "POST /api/portability"      // read-only portability advice
 	RouteExtensionAdd = "POST /api/extensions"       // Extension -> ExtensionRegistration
 	RouteExtensionGet = "GET /api/extensions/{digest}"
+	RouteExtensions   = "GET /api/extensions" // -> []Extension, files left out
 	RouteReceiver     = "PUT /api/notify/receivers/{project}/{name}"
 	RouteUploads      = "/api/files/uploads/"          // tus 1.0: POST create, HEAD offset, PATCH append
 	RouteBlob         = "GET /api/files/blobs/{hash}"  // also HEAD; ETag "\"sha256\"", Content-Length exact

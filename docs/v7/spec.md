@@ -428,6 +428,7 @@ less on stderr, never different stdout.
 | `myce pause JOB --reason TEXT [--until RFC3339] [--yield --project P [--confirm-restart]]`, `myce resume JOB` | | |
 | `myce cancel [--wait] [--timeout D] JOB`, `myce cancel [--wait] --project P --key K` | | 75 release still pending at the deadline |
 | `myce notify ...` (receiver registration), `myce file put [--project P] FILE`, `myce file get --size-bytes N SHA256 DEST` | | |
+| `myce extension init [--name N] [--gpu P] FOLDER`, `myce extension add [--local] FOLDER`, `myce extension list [--gpu P --device N]`, `myce extension check --static [--digest SHA256] FOLDER`, `myce extension check --gpu P [--device N] [--digest SHA256] [--host H] [--timeout D] [--reserve] NAME@VERSION` | `check` runs the registered variant's check as a queue job (project `extension-check`, keyed by the printed check ID) pinned to the host and device, and prints the r6.77 report line, `check ID ...` and `PASS check NAME@VERSION` | 0 passed; 1 failed or refused |
 | `myce dev -- CMD` | disposable queue, 2 fake workers by default; sets `MYCE_QUEUE`/`MYCE_TOKEN` in the child env | the child's code |
 | `myce join`, `myce leave [--name H] [--now]`, `myce invite`, `myce install`, `myce uninstall`, `myce version`, `myce skill` | operator; keep the names | |
 | `myce host off\|on\|status [HOST] [DEVICE] [--wait] [--timeout] [--reason] [--expected-return] [--stop] [--history]`, `myce policy get [--yaml]\|set --if-revision N`, `myce parity list\|add\|remove`, `myce release approve ...` | operator; keep the names | |

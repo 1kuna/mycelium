@@ -50,7 +50,7 @@ func init() {
 		"run": run, "submit": submit, "status": status, "wait": wait, "result": result, "logs": logs,
 		"pause": pause, "resume": resume, "cancel": cancel, "notify": notify, "file": file,
 		"host": host, "policy": policy, "parity": parity, "spec": spec, "portability": portability,
-		"init": initCmd, "version": version, "skill": skill,
+		"init": initCmd, "version": version, "skill": skill, "extension": extension,
 	}
 }
 
