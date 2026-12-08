@@ -84,6 +84,23 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	for i := range mv.Sample.Attempts {
 		readings[mv.Sample.Attempts[i].Ref] = &mv.Sample.Attempts[i]
 	}
+	// An attempt the sample lists but the queue no longer holds released
+	// after the sample was taken (exact release, proven by its worker): its
+	// footprint is free now, not other programs' use. The next sample shows
+	// the same room.
+	live := map[contract.AttemptRef]bool{}
+	for _, a := range mv.Running {
+		live[a.Ref] = true
+	}
+	for ref, r := range readings {
+		if !live[ref] {
+			for name, fp := range r.Footprint {
+				if pl := m.pools[name]; pl != nil {
+					pl.slack += int64(fp)
+				}
+			}
+		}
+	}
 	charged, unlisted := 0.0, 0.0
 	commits := map[string]int64{}
 	for i := range mv.Running {
