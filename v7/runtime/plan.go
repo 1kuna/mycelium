@@ -51,6 +51,7 @@ type policy struct {
 	Enforcer string   `json:"enforcer,omitempty"` // seatbelt | bwrap | landlock
 	Tool     string   `json:"tool,omitempty"`     // the confiner's absolute path, never looked up on the job's PATH
 	Nodes    []string `json:"nodes,omitempty"`    // sandbox: the attempt's device nodes
+	Mark     string   `json:"mark,omitempty"`     // seatbelt: the global name only this attempt's profile denies
 }
 
 func (p *plan) main() member { return p.Members[len(p.Members)-1] }

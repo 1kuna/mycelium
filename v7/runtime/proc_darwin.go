@@ -10,30 +10,86 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// procTable lists the user's processes from proc_listpids, which walks the
+// kernel's process list itself. The kern.proc.uid sysctl leaves out a
+// process just forked and not yet ready, and a kill that trusted it ended
+// with that child still running once it was scheduled. Such a process is
+// listed but answers no lookup, not even kern.proc.pid (which still answers
+// for a zombie or an exiting process); it is returned as unready.
 func procTable() ([]procInfo, error) {
-	procs, err := unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid())
+	pids, err := listPids(procUIDOnly, uint32(os.Getuid()))
 	if err != nil {
 		return nil, err
 	}
-	out := make([]procInfo, 0, len(procs))
-	for _, k := range procs {
-		pid := int(k.Proc.P_pid)
+	out := make([]procInfo, 0, len(pids))
+	for _, pid := range pids {
+		b, err := shortInfo(pid)
+		if err != nil {
+			if _, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err != nil {
+				out = append(out, procInfo{pid: pid, unready: true}) // or reaped since the list was read: the next list drops it
+			}
+			continue // a zombie or exiting: never a member
+		}
 		sid, err := unix.Getsid(pid)
-		if err != nil || pid <= 0 {
-			continue // exited since the table was read
+		if err != nil {
+			continue
 		}
 		u, err := uniqueIDs(pid)
 		if err != nil {
 			continue
 		}
-		out = append(out, procInfo{pid: pid, ppid: int(k.Eproc.Ppid), sid: sid, birth: u.birth(), parent: u.parent(), zombie: k.Proc.P_stat == 5})
+		out = append(out, procInfo{pid: pid, ppid: int(b.PPID), sid: sid, birth: u.birth(), zombie: b.Status == 5})
 	}
 	return out, nil
 }
 
+// listPids is proc_listpids(kind, arg).
+func listPids(kind, arg uint32) ([]int, error) {
+	for {
+		n, _, errno := syscall.Syscall6(sysProcInfo, procInfoListPIDs, uintptr(kind), uintptr(arg), 0, 0, 0)
+		if errno != 0 {
+			return nil, errno
+		}
+		buf := make([]int32, n/4+64) // room for processes started since
+		got, _, errno := syscall.Syscall6(sysProcInfo, procInfoListPIDs, uintptr(kind), uintptr(arg), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)*4))
+		if errno != 0 {
+			return nil, errno
+		}
+		if int(got/4) == len(buf) {
+			continue // filled: more started than the room left; list again
+		}
+		pids := make([]int, 0, got/4)
+		for _, p := range buf[:got/4] {
+			if p > 0 {
+				pids = append(pids, int(p))
+			}
+		}
+		return pids, nil
+	}
+}
+
+// shortInfo reads a live process; a zombie, an exiting process and one not
+// yet ready answer ESRCH.
+func shortInfo(pid int) (bsdShortInfo, error) {
+	var b bsdShortInfo
+	_, _, errno := syscall.Syscall6(sysProcInfo, procInfoPIDInfo, uintptr(pid), pidShortBSDInfo, 0, uintptr(unsafe.Pointer(&b)), unsafe.Sizeof(b))
+	if errno != 0 {
+		return b, errno
+	}
+	return b, nil
+}
+
+// bsdShortInfo is struct proc_bsdshortinfo.
+type bsdShortInfo struct {
+	PID, PPID, PGID, Status uint32
+	Comm                    [16]byte
+	Flags                   uint32
+	UID, GID, RUID, RGID    uint32
+	SVUID, SVGID, _         uint32
+}
+
 // uniqueInfo is struct proc_uniqidentifierinfo. The kernel never reuses a
-// unique ID, and a child keeps its parent's unique ID when it is reparented,
-// so ancestry survives setsid and the parent's exit.
+// unique ID.
 type uniqueInfo struct {
 	UUID      [16]byte
 	Unique    uint64
@@ -43,11 +99,13 @@ type uniqueInfo struct {
 	_, _      uint64
 }
 
-func (u uniqueInfo) birth() string  { return strconv.FormatUint(u.Unique, 10) }
-func (u uniqueInfo) parent() string { return strconv.FormatUint(u.PUnique, 10) }
+func (u uniqueInfo) birth() string { return strconv.FormatUint(u.Unique, 10) }
 
 const (
 	sysProcInfo       = 336 // SYS_proc_info
+	procInfoListPIDs  = 1   // PROC_INFO_CALL_LISTPIDS
+	procUIDOnly       = 4   // PROC_UID_ONLY
+	pidShortBSDInfo   = 13  // PROC_PIDT_SHORTBSDINFO
 	procInfoPIDInfo   = 2   // PROC_INFO_CALL_PIDINFO
 	procInfoPIDRusage = 9   // PROC_INFO_CALL_PIDRUSAGE
 	pidUniqueInfo     = 17  // PROC_PIDUNIQIDENTIFIERINFO

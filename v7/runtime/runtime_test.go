@@ -170,7 +170,7 @@ echo $$ >> pids
 wait`)
 	proc := start(t, New(Config{}), s)
 	pidFile := filepath.Join(s.Dirs.Work, "pids")
-	waitFor(t, "five processes", func() bool { return len(readPids(t, pidFile)) >= 5 })
+	waitFor(t, "six processes", func() bool { return len(readPids(t, pidFile)) >= 6 })
 	pids := readPids(t, pidFile)
 	if err := proc.Kill(); err != nil {
 		t.Fatal(err)
@@ -183,6 +183,27 @@ wait`)
 		if alive(pid) {
 			out, _ := exec.Command("ps", "-o", "pid,ppid,command", "-p", strconv.Itoa(pid)).Output()
 			t.Errorf("pid %d survived the kill: %s", pid, out)
+		}
+	}
+}
+
+// A kill that lands while daemons are forking ends them all: a child forked
+// as its parent exits is not yet readable, or not yet listed, and the kill
+// waits for it instead of reporting an empty tree.
+func TestKillDuringForks(t *testing.T) {
+	for i := range 5 {
+		tag := fmt.Sprintf("myce-fork-%d-%d", os.Getpid(), i)
+		t.Cleanup(func() { exec.Command("pkill", "-9", "-f", tag).Run() })
+		s := spec(t, `while true; do perl -e 'use POSIX; if (fork()==0) { POSIX::setsid(); if (fork()==0) { $0="`+tag+`"; sleep 300 } exit }'; done`)
+		proc := start(t, New(Config{}), s)
+		time.Sleep(time.Duration(50+40*i) * time.Millisecond)
+		if err := proc.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		waitExitOf(t, proc, 10*time.Second)
+		time.Sleep(100 * time.Millisecond) // a missed child becomes visible once scheduled
+		if out, _ := exec.Command("pgrep", "-f", tag).Output(); len(bytes.TrimSpace(out)) > 0 {
+			t.Errorf("round %d: daemons survived the kill: %s", i, out)
 		}
 	}
 }

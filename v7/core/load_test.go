@@ -8,6 +8,7 @@ package core
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,9 +162,10 @@ func checkinsDuring(e *env, what string, work func() error) {
 	}
 }
 
-// Status and delivery project every live fan-out. Its finished pieces have
-// left memory; projecting reads no rows for them under the queue lock, so
-// many partly finished fan-outs never hold check-ins up (#2853 blocker 7).
+// Status and delivery project every live fan-out, and every piece's finish
+// settles its parent. Its finished pieces have left memory; neither reads
+// rows for them under the queue lock, so many partly finished fan-outs never
+// hold check-ins up (#2853 blocker 7).
 func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	e := newEnv(t)
 	e.q.Close()
@@ -207,4 +209,18 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 		}
 		return err
 	})
+	checkinsDuring(e, "piece finish", func() error {
+		for i := range parents {
+			for k := finished; k < pieces; k++ {
+				if _, err := e.q.Cancel(e.ctx, fmt.Sprintf("fan%03d-%03d", i, k)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	j, err := e.q.Job(e.ctx, "fan000")
+	if err != nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, fmt.Sprintf("%d/%d pieces failed: p%03d,", pieces-finished, pieces, finished)) {
+		t.Fatalf("settled fan-out %+v: %v", j, err)
+	}
 }

@@ -1,13 +1,27 @@
 package runtime
 
-import (
-	"fmt"
+/*
+#include <unistd.h>
+int sandbox_check(pid_t pid, const char *operation, int type, ...);
 
-	"golang.org/x/sys/unix"
+// myce_denies reports whether pid's sandbox denies looking up the global
+// name: 1 denied, 0 allowed. SANDBOX_FILTER_GLOBAL_NAME is 2;
+// SANDBOX_CHECK_NO_REPORT keeps the check out of the sandbox log.
+static int myce_denies(pid_t pid, const char *name) {
+	return sandbox_check(pid, "mach-lookup", 2 | 0x40000000, name);
+}
+*/
+import "C"
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"mycelium/v7/contract"
 )
@@ -38,6 +52,9 @@ func detectSandboxes() []string {
 
 func (darwinHost) admit(p *plan) error {
 	p.Policy.Enforcer, p.Policy.Tool = "seatbelt", sandboxExec
+	id := make([]byte, 16)
+	rand.Read(id)
+	p.Policy.Mark = "mycelium.attempt." + hex.EncodeToString(id)
 	return nil
 }
 
@@ -47,7 +64,7 @@ func (darwinHost) devices(*plan, []int) (map[string]uint64, error) {
 }
 
 func (darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
-	return newSessionGroup(0, trackPath(p.Dirs.Root)), &syscall.SysProcAttr{Setsid: true}, nil
+	return newSessionGroup(0, markedBy(p.Policy.Mark)), &syscall.SysProcAttr{Setsid: true}, nil
 }
 
 func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
@@ -56,7 +73,34 @@ func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	if !ok || err != nil || n != c.Leader {
 		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
 	}
-	return newSessionGroup(n, trackPath(c.Dirs.Root)), nil
+	return newSessionGroup(n, markedBy(p.Policy.Mark)), nil
+}
+
+// markedBy finds the attempt's processes by its Seatbelt mark. The profile
+// survives fork, exec and setsid and can't be removed, so a process that
+// left the session through a parent that lived too briefly to be seen still
+// carries it. Its profile denies the mark and allows the control name; any
+// other live process allows both or, in a deny-by-default sandbox (App
+// Sandbox, another attempt's tighter profile), denies both. A process
+// exiting or gone also reads as denying both, so that answer stands only
+// when the process is still live after it; otherwise the check is unsure.
+// A plan from before marks has none.
+func markedBy(mark string) func(pid int) (member, sure bool) {
+	if mark == "" {
+		return nil
+	}
+	name, control := []byte(mark+"\x00"), []byte(mark+".control\x00")
+	denies := func(pid int, s []byte) bool {
+		return C.myce_denies(C.pid_t(pid), (*C.char)(unsafe.Pointer(&s[0]))) == 1
+	}
+	return func(pid int) (bool, bool) {
+		n, c := denies(pid, name), denies(pid, control)
+		if n && c {
+			_, err := shortInfo(pid)
+			return false, err == nil
+		}
+		return n, true
+	}
 }
 
 func systemRoots(bool) []string { return nil } // Seatbelt starts from allow-default
@@ -75,6 +119,9 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 func seatbeltProfile(pol policy) string {
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
+	if pol.Mark != "" {
+		fmt.Fprintf(&b, "(deny mach-lookup (global-name %s))\n", strconv.Quote(pol.Mark))
+	}
 	any := func(op string, paths []string) string {
 		var s strings.Builder
 		s.WriteString("(require-any")
@@ -115,57 +162,8 @@ func seatbeltProfile(pol policy) string {
 	return b.String()
 }
 
-// track starts, in the supervisor before the launcher, a tracker for the
-// attempt's life. macOS has no subreaper, so an orphan that left the session
-// would be lost to a later scan. The tracker watches every member for forks
-// and rescans on each, so a child is recorded while it is still a descendant.
-func track(p *plan) { go trackForks(p) }
-
-func trackForks(p *plan) {
-	g := newSessionGroup(os.Getpid(), "")
-	kq, err := unix.Kqueue()
-	if err != nil {
-		return
-	}
-	watched := map[int]bool{}
-	events := make([]unix.Kevent_t, 64)
-	last := ""
-	for {
-		// Rescan until a pass watches nothing new: a member that forked
-		// before it was watched is caught while its child is a descendant.
-		for fresh := true; fresh; {
-			fresh = false
-			g.mu.Lock()
-			pids, err := g.scan()
-			rec := g.record()
-			g.mu.Unlock()
-			if err != nil {
-				break
-			}
-			for _, pid := range pids {
-				if !watched[pid] {
-					ev := unix.Kevent_t{Ident: uint64(pid), Filter: unix.EVFILT_PROC, Flags: unix.EV_ADD | unix.EV_CLEAR, Fflags: unix.NOTE_FORK | unix.NOTE_EXIT}
-					if _, err := unix.Kevent(kq, []unix.Kevent_t{ev}, nil, nil); err == nil {
-						watched[pid], fresh = true, true
-					}
-				}
-			}
-			if rec != last {
-				writeFileAtomic(trackPath(p.Dirs.Root), []byte(rec))
-				last = rec
-			}
-		}
-		n, err := unix.Kevent(kq, nil, events, nil)
-		for _, ev := range events[:max(n, 0)] {
-			if ev.Fflags&unix.NOTE_EXIT != 0 {
-				delete(watched, int(ev.Ident))
-			}
-		}
-		if err != nil && err != syscall.EINTR {
-			return
-		}
-	}
-}
+// track: the Seatbelt mark keeps the tree, with no tracker in the supervisor.
+func track(*plan) {}
 
 // confine is the Linux Landlock path; Seatbelt confines through sandbox-exec.
 func confine(string, []string) error { return fmt.Errorf("runtime: no Landlock confiner on macOS") }

@@ -129,10 +129,16 @@ func TestLocalReadsThisMachine(t *testing.T) {
 		}
 	}
 	p.Sample(context.Background(), nil)
+	base := p.(*local).cpu.base
 	time.Sleep(50 * time.Millisecond)
 	s, err := p.Sample(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The CPU counters measure a sub-second interval: the meter took a new
+	// base instead of standing on the last reading.
+	if got := p.(*local).cpu.base; got.total <= base.total {
+		t.Fatalf("CPU counters did not advance in 50ms: %+v then %+v", base, got)
 	}
 	if len(s.Pools) == 0 || s.Pools[0].Name != "ram" || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].FreeBytes == 0 {
 		t.Fatalf("pools %+v", s.Pools)
@@ -140,7 +146,7 @@ func TestLocalReadsThisMachine(t *testing.T) {
 	if len(s.Disk) != 1 || s.Disk[0].FreeBytes == 0 || len(s.Disk[0].Roots) != 2 {
 		t.Fatalf("disk %+v", s.Disk)
 	}
-	if s.FreeCPUs <= 0 || s.FreeCPUs > float64(inv.LogicalCPUs) {
+	if s.FreeCPUs < 0 || s.FreeCPUs > float64(inv.LogicalCPUs) { // a saturated host reports 0
 		t.Fatalf("free CPUs %v", s.FreeCPUs)
 	}
 }

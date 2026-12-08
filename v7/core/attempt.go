@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -136,10 +137,8 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 			a.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(a.Machine)}
 		}
 	}
-	for _, id := range j.Children {
-		if c := w.job(id); c != nil && !c.State.Terminal() {
-			q.cancel(w, c, "parent "+string(state))
-		}
+	for _, id := range w.liveChildren(j) {
+		q.cancel(w, w.job(id), "parent "+string(state))
 	}
 	if j.Parent != "" {
 		q.settleParent(w, j.Parent)
@@ -156,37 +155,44 @@ func (q *Queue) afterSuccess(w *txn, j *store.Job) {
 	}
 }
 
-// settleParent folds a fan-out's pieces into the parent's state.
+// settleParent folds a fan-out's pieces into the parent's state. Pieces that
+// finished in earlier writes come from the parent's tally, never their rows:
+// this runs under q.mu on every piece's finish.
 func (q *Queue) settleParent(w *txn, id string) {
+	if w.jobs[id] == nil && q.jobs[id] == nil {
+		return // finished: only its row remembers it
+	}
 	p := w.job(id)
-	if p == nil || p.State.Terminal() {
+	if p.State.Terminal() {
 		return
 	}
-	var failed []string
+	out, ok := w.pieces[id]
+	if !ok {
+		out = q.pieces[id].clone()
+	}
 	pending := false
-	out := accepted{files: contract.FileManifest{}}
 	for _, cid := range p.Children {
-		c := w.job(cid)
-		switch {
-		case c == nil:
-			failed = append(failed, "?")
-		case c.State == contract.StateSucceeded:
+		switch c := w.jobs[cid]; {
+		case out.done[cid]:
+		case c != nil && c.State.Terminal():
 			out.count(c)
-		case c.State.Terminal():
-			out.count(c)
-			failed = append(failed, c.Piece)
-		default:
+		case c != nil || q.jobs[cid] != nil:
 			pending = true
+		default:
+			// Neither live nor tallied: a piece row the queue lost.
+			out.done[cid] = true
+			out.failed = append(out.failed, "?")
 		}
 	}
 	// The parent holds its finished pieces' outputs until it finishes, which
 	// holds them for retention as its own: it settles on refs a piece's
 	// result verified and retention never let go of.
 	w.pieces[id] = out
+	failed := slices.Clone(out.failed)
 	switch {
 	case pending:
 	case len(failed) == 0:
-		p.Outputs = out.files
+		p.Outputs = maps.Clone(out.files)
 		q.finish(w, p, contract.StateSucceeded, "", "")
 		q.afterSuccess(w, p)
 	case p.CancelledAt != nil:
@@ -202,21 +208,55 @@ func (q *Queue) settleParent(w *txn, id string) {
 	}
 }
 
-// accepted is a live fan-out's finished pieces as status needs them: the
-// succeeded pieces' outputs, each under its piece key, how many succeeded,
-// and whether any finished piece ever ran. A finished piece leaves memory;
-// status reads this tally instead of its stored row, so it reads no rows
-// under q.mu.
-type accepted struct {
-	files contract.FileManifest
-	n     int
-	ran   bool
+// liveChildren is a fan-out's pieces that haven't finished, as of this
+// write. A finished piece is only in the store, and nothing more happens to
+// it.
+func (w *txn) liveChildren(j *store.Job) []string {
+	var live []string
+	for _, id := range j.Children {
+		if c := w.jobs[id]; c != nil && !c.State.Terminal() || c == nil && w.q.jobs[id] != nil {
+			live = append(live, id)
+		}
+	}
+	return live
 }
 
-// count tallies one finished piece.
+// accepted is a live fan-out's finished pieces: the succeeded pieces'
+// outputs, each under its piece key, how many succeeded, whether any finished
+// piece ever ran, which pieces finished, and the keys of those that failed.
+// A finished piece leaves memory; status and settling read this tally
+// instead of its stored row, so they read no rows under q.mu.
+type accepted struct {
+	files  contract.FileManifest
+	n      int
+	ran    bool
+	done   map[string]bool // finished pieces by job ID
+	failed []string        // piece keys of finished pieces that didn't succeed
+}
+
+func newAccepted() accepted {
+	return accepted{files: contract.FileManifest{}, done: map[string]bool{}}
+}
+
+// clone is a copy a write may change; memory keeps the original until the
+// write commits.
+func (a accepted) clone() accepted {
+	c := newAccepted()
+	maps.Copy(c.files, a.files)
+	maps.Copy(c.done, a.done)
+	c.n, c.ran, c.failed = a.n, a.ran, slices.Clone(a.failed)
+	return c
+}
+
+// count tallies one finished piece once.
 func (a *accepted) count(c *store.Job) {
+	if a.done[c.ID] {
+		return
+	}
+	a.done[c.ID] = true
 	a.ran = a.ran || c.Attempt > 0
 	if c.State != contract.StateSucceeded {
+		a.failed = append(a.failed, c.Piece)
 		return
 	}
 	for name, ref := range c.Outputs {
@@ -401,10 +441,8 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(wa.Machine)}
 		}
 	}
-	for _, id := range j.Children {
-		if c := w.job(id); c != nil {
-			q.cancel(w, c, "parent cancelled")
-		}
+	for _, id := range w.liveChildren(j) {
+		q.cancel(w, w.job(id), "parent cancelled")
 	}
 	for id, c := range q.jobs {
 		if c.Spec.After != nil && c.Spec.After.Job == j.ID {
