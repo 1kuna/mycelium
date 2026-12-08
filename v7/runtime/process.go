@@ -30,6 +30,7 @@ type group interface {
 	thaw(background bool) error
 	kill() error                      // exact: returns once no member remains
 	memory() (uint64, float64, error) // RAM footprint by the counting rule, CPU seconds
+	peak() uint64                     // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool                  // the kernel enforces the attempt's memory cap
 	oomKilled() bool
 	close()
@@ -65,16 +66,19 @@ type process struct {
 	birth  string
 
 	finished chan struct{}
+	gone     chan struct{} // the tree is gone; the log file is complete
+	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
 	exit     contract.Exit
 
 	mu        sync.Mutex
 	high      map[string]uint64
 	clean     bool
 	capKilled bool
+	capRAM    uint64 // the reading that crossed the cap
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
-	pr := &process{host: h, plan: p, g: g, leader: leader, birth: birth, finished: make(chan struct{}), high: map[string]uint64{}, clean: true}
+	pr := &process{host: h, plan: p, g: g, leader: leader, birth: birth, finished: make(chan struct{}), gone: make(chan struct{}), high: map[string]uint64{}, clean: true}
 	if p.MemoryLimit > 0 && !g.contained() {
 		go pr.enforceCap()
 	}
@@ -162,7 +166,7 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 // adopted tree whose output stream ended with the previous worker: the
 // file holds every byte the tree printed, the stream's bytes and those
 // printed while no worker read it. It stops once the tree is gone and the
-// file is drained.
+// file is drained; Done waits for that.
 func (p *process) tail(logs io.Writer, from int64) {
 	f, err := os.Open(logPath(p.plan.Dirs.Root))
 	if err != nil {
@@ -183,7 +187,7 @@ func (p *process) tail(logs io.Writer, from int64) {
 			return
 		}
 		select {
-		case <-p.finished:
+		case <-p.gone:
 			io.Copy(logs, f)
 			return
 		case <-time.After(capPeriod):
@@ -213,12 +217,19 @@ func (p *process) watch(wait func() error) {
 	p.g.kill()
 	p.mu.Lock()
 	exit.OOM = p.capKilled || p.g.oomKilled()
+	// Read before the group goes: an allocation and a kernel kill between
+	// two samples leave no reading of the peak but this one.
+	exit.RAMPeak = max(p.capRAM, p.g.peak())
 	p.mu.Unlock()
 	if exit.At.IsZero() {
 		exit.At = time.Now()
 	}
 	p.g.close()
 	p.exit = exit
+	close(p.gone)
+	if p.drained != nil {
+		<-p.drained
+	}
 	close(p.finished)
 }
 
@@ -238,7 +249,7 @@ func (p *process) enforceCap() {
 		ram, _, err := p.g.memory()
 		if err == nil && ram > p.plan.MemoryLimit {
 			p.mu.Lock()
-			p.capKilled = true
+			p.capKilled, p.capRAM = true, ram
 			p.mu.Unlock()
 			p.g.kill()
 			return

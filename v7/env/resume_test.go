@@ -22,6 +22,7 @@ import (
 type stepRunner struct {
 	mu      sync.Mutex
 	starts  []string // "COMMAND seen=FILES-ALREADY-THERE"
+	blind   []string // steps that ran with no custody of theirs on disk
 	adopted []contract.Custody
 	block   chan struct{} // set: steps run until it closes
 	fail    bool
@@ -50,6 +51,18 @@ func (p *scriptedProc) Reading() (contract.AttemptReading, error) {
 }
 
 func (r *stepRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	// As the runtime does: the command runs only once Record returned nil.
+	if s.Record != nil {
+		if err := s.Record(contract.Custody{Ref: s.Ref, Leader: 42, Birth: "b", Dirs: s.Dirs}); err != nil {
+			return nil, err
+		}
+	}
+	var on contract.Custody
+	if b, err := os.ReadFile(filepath.Join(s.Workdir, stepFile)); err != nil || json.Unmarshal(b, &on) != nil || on.Ref != s.Ref {
+		r.mu.Lock()
+		r.blind = append(r.blind, s.Command[len(s.Command)-1])
+		r.mu.Unlock()
+	}
 	entries, _ := os.ReadDir(s.Workdir)
 	var seen []string
 	for _, e := range entries {
@@ -137,6 +150,21 @@ func TestStoppedBuildCarriesOn(t *testing.T) {
 	}
 	if entries := c.Entries(); len(entries) != 1 || strings.HasPrefix(entries[0].Key, buildPrefix) {
 		t.Fatalf("entries %+v", entries)
+	}
+}
+
+// Each build step's custody is on disk before the step runs, so a worker
+// that dies the moment the step starts leaves a step the next worker waits
+// for, never one it can't see and builds beside.
+func TestBuildStepCustodyPrecedesTheStep(t *testing.T) {
+	req := uvRecipe(t)
+	r := &stepRunner{}
+	c := New(t.TempDir(), nil, r).(*Cache)
+	if _, err := c.Prepare(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.record()) != 2 || len(r.blind) != 0 {
+		t.Fatalf("steps %q ran without custody on disk: %q", r.record(), r.blind)
 	}
 }
 

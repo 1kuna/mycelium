@@ -397,6 +397,8 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	}
 	var cust contract.Custody
 	if json.Unmarshal(b, &cust) == nil {
+		// None of the step's own output reached logs yet; the runtime starts
+		// it where that step began in the folder's log, after the earlier steps.
 		if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
 			fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(strings.TrimPrefix(filepath.Base(dir), buildPrefix)))
 			if kill {
@@ -429,28 +431,33 @@ func treeBytes(dir string) uint64 {
 	return n
 }
 
-// exec runs one command as an owned process tree and waits for it.
-// exec runs one command to its end. With custody set, the step's custody
-// is kept there while it runs, for settle.
+// exec runs one command as an owned process tree to its end. With custody
+// set, the step's custody is on disk there before the command runs (the
+// runtime holds it until then) and while it runs, for settle: a worker that
+// dies at any point leaves either a step settle finds or no step at all.
 func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, network bool, logs io.Writer, custody string) (contract.AttemptReading, error) {
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
 	}
 	defer os.RemoveAll(tmp)
-	p, err := c.run.Start(ctx, contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
+	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: dir, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
-		Env: env, Devices: devices, Network: network, Logs: logs})
+		Env: env, Devices: devices, Network: network, Logs: logs}
+	if custody != "" {
+		spec.Record = func(c contract.Custody) error {
+			b, err := json.Marshal(c)
+			if err == nil {
+				err = writeFile(custody, b)
+			}
+			return err
+		}
+	}
+	p, err := c.run.Start(ctx, spec)
 	if err != nil {
 		return contract.AttemptReading{}, err
 	}
 	if custody != "" {
-		b, _ := json.Marshal(p.Custody())
-		if err := writeFile(custody, b); err != nil {
-			_ = p.Kill()
-			<-p.Done()
-			return contract.AttemptReading{}, err
-		}
 		defer os.Remove(custody) // the tree is gone on every return below
 	}
 	var exit contract.Exit

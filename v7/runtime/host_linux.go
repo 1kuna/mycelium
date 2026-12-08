@@ -244,5 +244,5 @@ func confine(path string, argv []string) error {
 	if err := restrictSelf(p.Policy); err != nil {
 		return fmt.Errorf("runtime: landlock: %w", err)
 	}
-	return unix.Exec(argv[0], argv, os.Environ())
+	return unix.Exec(argv[0], argv, []string{})
 }

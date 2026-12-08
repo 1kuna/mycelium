@@ -53,6 +53,7 @@ func (g *sessionGroup) started(leader int) {
 
 func (g *sessionGroup) contained() bool { return false }
 func (g *sessionGroup) oomKilled() bool { return false }
+func (g *sessionGroup) peak() uint64    { return 0 }
 func (g *sessionGroup) close()          {}
 
 func (g *sessionGroup) members() ([]int, error) {

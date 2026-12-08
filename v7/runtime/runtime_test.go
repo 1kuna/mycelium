@@ -276,6 +276,54 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 	}
 }
 
+// slowLog is a worker's log spool on a slow disk.
+type slowLog struct{ syncBuffer }
+
+func (s *slowLog) Write(p []byte) (int, error) {
+	time.Sleep(5 * time.Millisecond)
+	return s.syncBuffer.Write(p)
+}
+
+// An adopted tree that already exited reports its exit only once its whole
+// log is written: the worker flushes and closes the spool on that exit.
+func TestAdoptedFastExitDeliversTheWholeLog(t *testing.T) {
+	s := spec(t, `i=0; while [ $i -lt 4000 ]; do echo "line $i of the tail"; i=$((i+1)); done; echo last-line`)
+	proc := start(t, New(Config{}), s)
+	waitExitOf(t, proc, 20*time.Second)
+	var logs slowLog
+	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, adopted, 20*time.Second)
+	got := logs.String() // read at the exit, as the worker's final flush does
+	want, _ := os.ReadFile(logPath(s.Dirs.Root))
+	if got != string(want) || !strings.HasSuffix(got, "last-line\n") {
+		t.Fatalf("at exit the adopted log held %d of %d bytes", len(got), len(want))
+	}
+}
+
+// Trees started one after another in one root (an environment build's
+// steps) share its log; adopting one replays its own output, not the
+// earlier trees'.
+func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
+	first := spec(t, `echo first-step`)
+	waitExitOf(t, start(t, New(Config{}), first), 20*time.Second)
+	second := spec(t, `echo second-step`)
+	second.Dirs = first.Dirs
+	proc := start(t, New(Config{}), second)
+	waitExitOf(t, proc, 20*time.Second)
+	var logs syncBuffer
+	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, adopted, 20*time.Second)
+	if got := logs.String(); got != "second-step\n" {
+		t.Fatalf("adopted log %q", got)
+	}
+}
+
 // No job process runs until the caller has recorded the tree's custody, and
 // a failed record ends the tree before anything of the job ran: a worker
 // that dies in between leaves nothing it could neither adopt nor end.
@@ -418,7 +466,7 @@ func TestMemoryCapKillsAsOOM(t *testing.T) {
 	s := spec(t, `perl -e '$x = "a" x (64*1024*1024); sleep 30'`)
 	s.MemoryLimit = 16 << 20
 	e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
-	if !e.OOM {
+	if !e.OOM || e.RAMPeak <= s.MemoryLimit {
 		t.Fatalf("exit %+v", e)
 	}
 }

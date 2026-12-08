@@ -75,10 +75,20 @@ func birthOf(pid int) (string, error) {
 // sameProcess reports whether pid is alive and, when birth is set, is the
 // same process that had that birth identity.
 func sameProcess(pid int, birth string) (bool, error) {
-	k, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	// kern.proc.pid answers an exited PID with no entry, which
+	// SysctlKinfoProc reports as EIO: an adopted tree whose supervisor
+	// already exited was refused instead of read from its exit record.
+	b, err := unix.SysctlRaw("kern.proc.pid", pid)
 	if err != nil {
 		return false, err
 	}
+	if len(b) == 0 {
+		return false, nil
+	}
+	if len(b) != unix.SizeofKinfoProc {
+		return false, syscall.EIO
+	}
+	k := (*unix.KinfoProc)(unsafe.Pointer(&b[0]))
 	if k.Proc.P_pid != int32(pid) || k.Proc.P_stat == 5 {
 		return false, nil
 	}

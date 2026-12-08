@@ -228,6 +228,17 @@ func (g *cgroupGroup) memory() (uint64, float64, error) {
 	return used, seconds, nil
 }
 
+// peak is memory.peak: every byte charged to the cgroup, page cache too, so
+// at most the counting rule's own peak plus cache (Linux 5.19 and later).
+func (g *cgroupGroup) peak() uint64 {
+	data, err := os.ReadFile(filepath.Join(g.path, "memory.peak"))
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	return n
+}
+
 func (g *cgroupGroup) oomKilled() bool {
 	ev, err := g.keyed("memory.events")
 	return err == nil && (ev["oom_kill"] > 0 || ev["oom_group_kill"] > 0)
