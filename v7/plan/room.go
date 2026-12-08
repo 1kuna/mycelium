@@ -33,10 +33,11 @@ type machine struct {
 type pool struct{ ceil, slack int64 }
 
 type device struct {
-	d    *contract.Device
-	pool *pool // nil on a unified machine: its memory is the RAM pool
-	ceil int64
-	off  string
+	d     *contract.Device
+	pool  *pool // nil on a unified machine: its memory is the RAM pool
+	ceil  int64
+	reach int64 // the card with nothing of Mycelium's on it: free plus attempt footprints, at most ceil
+	off   string
 }
 
 // holder is an attempt that withholds room: a live attempt or one of this
@@ -101,6 +102,20 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 			}
 		}
 	}
+	// A whole card takes its reach, as a first run takes the host's: the
+	// driver's own few MiB never come free, so the full capacity never fits.
+	for _, d := range m.devices {
+		if d.pool == nil {
+			continue
+		}
+		d.reach = d.pool.slack
+		for _, a := range mv.Running {
+			if r := readings[a.Ref]; r != nil {
+				d.reach += int64(r.Footprint[d.d.ID])
+			}
+		}
+		d.reach = min(d.reach, d.ceil)
+	}
 	charged, unlisted := 0.0, 0.0
 	commits := map[string]int64{}
 	for i := range mv.Running {
@@ -138,7 +153,11 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	for name, pl := range m.pools {
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
 	}
-	m.cpu = min(float64(mv.Inventory.LogicalCPUs)-charged, mv.Sample.FreeCPUs-unlisted)
+	cores := float64(mv.Inventory.LogicalCPUs)
+	if mv.Role == "interactive" && mv.Inventory.SliceCores > 0 {
+		cores = min(cores, mv.Inventory.SliceCores) // a shared host lends only its slice
+	}
+	m.cpu = min(cores-charged, mv.Sample.FreeCPUs-unlisted)
 	m.sortHolders()
 	m.block = p.blockOf(m)
 	return m
@@ -149,7 +168,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 func (p *pass) describe(m *machine, h *holder) {
 	for name, c := range h.commit {
 		for _, d := range m.devices {
-			if d.d.ID == name && d.pool != nil && c >= d.ceil {
+			if d.d.ID == name && d.pool != nil && c >= d.reach {
 				h.wholeDev = true
 			}
 		}

@@ -53,6 +53,30 @@ func TestSetupOnIdleCardBesideSiblingWork(t *testing.T) {
 	}
 }
 
+// A first run on a discrete card takes the whole card. The driver keeps a
+// few MiB of it, so free never equals capacity: the run still starts on the
+// idle card, and a second whole-card run waits for the other card.
+func TestFirstRunTakesAnIdleDiscreteCard(t *testing.T) {
+	m := node("a", 16, 64, card{"xpu:0", "xpu", 32}, card{"xpu:1", "xpu", 32})
+	for i := range m.Sample.Pools {
+		if m.Sample.Pools[i].Name != "ram" {
+			m.Sample.Pools[i].FreeBytes -= 40 << 20
+		}
+	}
+	jobs := []contract.JobView{cardJob("j1", "xpu", 1, 2, 4, 0), cardJob("j2", "xpu", 1, 2, 4, 0), cardJob("j3", "xpu", 1, 2, 4, 0)}
+	for i := range jobs {
+		known(&jobs[i], "a", 0, time.Minute, time.Second, 1)
+		e := jobs[i].Estimates[contract.RouteKey{Variant: 0, Machine: "a"}]
+		e.PeakCard = contract.WholeCard
+		jobs[i].Estimates[contract.RouteKey{Variant: 0, Machine: "a"}] = e
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	s1, s2 := startOf(p, "j1"), startOf(p, "j2")
+	if s1 == nil || s2 == nil || startOf(p, "j3") != nil || s1.Devices[0] == s2.Devices[0] {
+		t.Fatalf("starts %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+}
+
 // "Can't run anywhere" is never scoped to one machine, and only when every
 // machine rules the job out.
 func TestCantRunAnywhereOnlyWhenEveryMachineRulesItOut(t *testing.T) {
@@ -311,5 +335,18 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 		if errs := Check(c.s, p); (len(errs) == 0) != (c.name == "nothing") {
 			t.Errorf("%s: %v", c.name, errs)
 		}
+	}
+}
+
+// A shared interactive host lends at most its CPU slice, however many cores
+// it has idle (r6.77's measured allowance, carried at cutover).
+func TestInteractiveHostLendsOnlyItsSlice(t *testing.T) {
+	m := node("shared", 16, 64)
+	m.Role, m.Inventory.Role, m.Inventory.SliceCores = "interactive", "interactive", 3
+	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("big", 4, 2))), "big"); s != nil {
+		t.Fatalf("start %+v beyond the 3-core slice", s)
+	}
+	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("small", 2, 2))), "small"); s == nil {
+		t.Fatal("a job within the slice did not start")
 	}
 }

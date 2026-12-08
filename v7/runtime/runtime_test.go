@@ -144,6 +144,7 @@ func TestExitCodeAndLogs(t *testing.T) {
 	var logs logBuf
 	s := spec(t, `echo "token=${MYCE_TOKEN:-none} queue=${MYCE_QUEUE:-none} tmp=$TMPDIR"; exit 3`)
 	s.Logs = &logs
+	s.Dirs.Checkpoint = "" // as an environment build runs: no checkpoint directory
 	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
 	if e.Code != 3 || e.Signaled {
 		t.Fatalf("exit %+v", e)
@@ -339,8 +340,9 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 // After an in-place cutover a worker's role folder holds r6.77's
 // credentials and state beside v7's, and a co-installed queue keeps its
 // token and joining identity next door. No attempt, sandboxed or plain,
-// reads any of them; a plain attempt still reads the worker's own state
-// (its environments live there).
+// reads any of them, even when a native read root covers them all; a plain
+// attempt still reads the worker's own state (its environments live there)
+// and a sandboxed one the rest of its read root.
 func TestFleetCredentialsUnreadable(t *testing.T) {
 	if len(Sandboxes()) == 0 {
 		t.Skip("no sandbox tool on this host (bubblewrap, Landlock or Seatbelt)")
@@ -363,6 +365,8 @@ func TestFleetCredentialsUnreadable(t *testing.T) {
 	tool := filepath.Join(stateRoot, "cache", "environments", "tool.txt")
 	os.MkdirAll(filepath.Dir(tool), 0o700)
 	os.WriteFile(tool, []byte("tool-ok"), 0o600)
+	data := filepath.Join(base, "data.txt")
+	os.WriteFile(data, []byte("data-ok"), 0o600)
 	r := New(Config{StateRoot: stateRoot, Hide: []string{installed, filepath.Join(base, "fleet.env")}})
 	for _, isolation := range []string{"sandboxed", "unsandboxed"} {
 		t.Run(isolation, func(t *testing.T) {
@@ -373,12 +377,13 @@ func TestFleetCredentialsUnreadable(t *testing.T) {
 			for path := range secrets {
 				script += fmt.Sprintf("cat %q; ", path)
 			}
-			s.Command = []string{"/bin/sh", "-c", script + fmt.Sprintf("cat %q; echo; echo done", tool)}
+			s.Command = []string{"/bin/sh", "-c", script + fmt.Sprintf("cat %q; cat %q; echo; echo done", tool, data)}
+			s.ReadRoots = []string{base}
 			var logs logBuf
 			s.Isolation, s.Logs = isolation, &logs
 			e := waitExitOf(t, start(t, r, s), 20*time.Second)
 			out := logs.String()
-			if strings.Contains(out, "secret") || !strings.Contains(out, "done") || isolation == "unsandboxed" && !strings.Contains(out, "tool-ok") {
+			if strings.Contains(out, "secret") || !strings.Contains(out, "done") || !strings.Contains(out, "data-ok") || isolation == "unsandboxed" && !strings.Contains(out, "tool-ok") {
 				t.Fatalf("exit %+v, output %q", e, out)
 			}
 		})
@@ -514,5 +519,18 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 	want := []string{filepath.Join(root, "etc", "ssl"), filepath.Join(root, "usr")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("grants %v, want %v", got, want)
+	}
+	// A grant inside a hidden folder is dropped.
+	if got := excludeHidden([]string{filepath.Join(secret, "attempt"), filepath.Join(root, "usr")}, []string{secret}); !slices.Equal(got, []string{filepath.Join(root, "usr")}) {
+		t.Fatalf("grants %v", got)
+	}
+	// A credential inside a read grant stays hidden: the plan's hide set
+	// keeps it, and only the attempt's own paths are exempt.
+	stateRoot := filepath.Join(root, "state")
+	dirs := contract.AttemptDirs{Root: filepath.Join(stateRoot, "a"), Work: filepath.Join(stateRoot, "a", "work")}
+	p, err := buildPlan(contract.ProcessSpec{Command: []string{"true"}, Dirs: dirs, Isolation: "sandboxed", ReadRoots: []string{root}},
+		Config{StateRoot: stateRoot, Hide: []string{token}}, "/bin/true", func(bool) bool { return false })
+	if err != nil || !slices.Equal(p.Policy.Hide, []string{token}) {
+		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
 	}
 }

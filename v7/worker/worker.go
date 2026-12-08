@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"slices"
 	"sync"
@@ -71,10 +72,11 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 type worker struct {
-	cfg     Config
-	clock   contract.Clock
-	session string
-	environ []string // the worker's own environment, read once; jobs get the filtered part
+	stopLogs context.CancelFunc // ends sendLogs
+	cfg      Config
+	clock    contract.Clock
+	session  string
+	environ  []string // the worker's own environment, read once; jobs get the filtered part
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
@@ -94,6 +96,7 @@ type worker struct {
 	sample      contract.Sample
 	period      time.Duration
 	prevSession string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved       bool   // this session is on disk for the next worker process
 	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
 	upgraded    bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
@@ -136,7 +139,7 @@ func (w *worker) run(ctx context.Context) error {
 			return ErrUpgraded
 		}
 		if w.left {
-			w.wg.Wait()
+			w.exit()
 			log.Printf("worker: %s left the fleet", w.cfg.Node.Host)
 			return nil
 		}
@@ -167,9 +170,24 @@ func (w *worker) start(ctx context.Context) error {
 	if err := w.recover(ctx); err != nil {
 		return err
 	}
+	// The last session the queue accepted wins over the one custody
+	// records: a second restart before custody was rebound names it.
+	if b, err := os.ReadFile(sessionPath(w.cfg.Node.StateRoot)); err == nil && len(b) > 0 {
+		w.prevSession = string(b)
+	}
+	logs, stop := context.WithCancel(ctx)
+	w.stopLogs = stop
 	w.wg.Add(1)
-	go w.sendLogs(ctx)
+	go w.sendLogs(logs)
 	return nil
+}
+
+// exit stops the log sender and waits for the worker's goroutines. The
+// sender runs until its context ends, so waiting without stopping it hung
+// a leaving worker, which then fell silent instead of exiting.
+func (w *worker) exit() {
+	w.stopLogs()
+	w.wg.Wait()
 }
 
 // awaitBound waits until the queue holds this machine's attempts under this
@@ -240,6 +258,12 @@ func (w *worker) cycle(ctx context.Context) {
 	if c.PreviousSession != "" && w.rebindLocked() {
 		w.prevSession = ""
 	}
+	if !w.saved {
+		// The next worker process on this machine (an upgrade's exec, a
+		// restart) names this session and takes over at once, instead of
+		// being refused as a second worker for the whole allowance.
+		w.saved = os.WriteFile(sessionPath(w.cfg.Node.StateRoot), []byte(w.session), 0o600) == nil
+	}
 	if reply.Period > 0 {
 		w.period = reply.Period
 	}
@@ -298,6 +322,13 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 	w.tried = t.Version
 	if err := w.cfg.Upgrade(ctx, *t); err != nil {
 		log.Printf("worker: upgrade to %s: %v", t.Version, err)
+		// A stalled queue or a dropped connection is retried at the next
+		// check-in that names the release; a refused artifact is not.
+		var api *contract.APIError
+		var nerr net.Error
+		if errors.As(err, &api) && api.Code == contract.CodeQueueStalled || errors.As(err, &nerr) {
+			w.tried = ""
+		}
 		return
 	}
 	w.upgraded = true

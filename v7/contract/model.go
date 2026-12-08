@@ -50,9 +50,11 @@ type Inventory struct {
 	Chassis     string      `json:"chassis"`     // desktop | laptop | server; laptop or battery => personal
 	Fingerprint string      `json:"fingerprint"` // hardware + driver; a change resets setup estimates
 	Tools       []string    `json:"tools,omitempty"`
-	Sandbox     []string    `json:"sandbox,omitempty"` // bwrap | landlock | seatbelt
-	Containment string      `json:"containment"`       // cgroup-v2 | none
-	Role        string      `json:"role,omitempty"`    // installed role: node | services | interactive (MY-45, MY-62)
+	Sandbox     []string    `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
+	Containment string      `json:"containment"`           // cgroup-v2 | none
+	Role        string      `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
+	SliceGB     float64     `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
+	SliceCores  float64     `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 }
 
 type Device struct {

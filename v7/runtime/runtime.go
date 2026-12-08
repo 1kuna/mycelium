@@ -85,7 +85,11 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for _, dir := range []string{s.Dirs.Root, s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch} {
+	dirs := []string{s.Dirs.Root, s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch}
+	if s.Dirs.Checkpoint != "" { // environment builds have none
+		dirs = append(dirs, s.Dirs.Checkpoint)
+	}
+	for _, dir := range dirs {
 		if !filepath.IsAbs(dir) {
 			return nil, fmt.Errorf("runtime: attempt directory %q is not absolute", dir)
 		}

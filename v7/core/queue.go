@@ -50,28 +50,29 @@ type Queue struct {
 	db    *store.DB
 	clock contract.Clock
 
-	mu        sync.Mutex
-	jobs      map[string]*store.Job // non-terminal jobs
-	variants  map[string][]contract.Variant
-	pieces    map[string]contract.FileManifest // live fan-out parent -> its succeeded pieces' outputs, held for it
-	attempts  map[string]*store.Attempt        // attempts not yet proven released
-	machines  map[string]*machine
-	exts      map[string]contract.Extension // by digest
-	policy    contract.Policy
-	policyDoc store.PolicyDoc
-	usage     map[string]store.Use
-	obs       []contract.Observation
-	estimator contract.Estimator
-	estAt     int // len(obs) the estimator was built from
-	plan      contract.Plan
-	needed    map[string]string // cache or environment key -> highest class of queued work needing it
-	fleet     contract.FleetRelease
-	openedAt  time.Time
-	condemned map[string]bool   // files condemned by the last CondemnFiles call
-	fence     map[string]uint64 // file -> epoch of its last condemnation change
-	epoch     uint64            // rises with every CondemnFiles call
-	named     map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep     sync.Mutex        // one CondemnFiles pass at a time
+	mu           sync.Mutex
+	jobs         map[string]*store.Job // non-terminal jobs
+	variants     map[string][]contract.Variant
+	pieces       map[string]contract.FileManifest // live fan-out parent -> its succeeded pieces' outputs, held for it
+	specRefusals map[string]string                // job -> why the variant compiler refuses its spec
+	attempts     map[string]*store.Attempt        // attempts not yet proven released
+	machines     map[string]*machine
+	exts         map[string]contract.Extension // by digest
+	policy       contract.Policy
+	policyDoc    store.PolicyDoc
+	usage        map[string]store.Use
+	obs          []contract.Observation
+	estimator    contract.Estimator
+	estAt        int // len(obs) the estimator was built from
+	plan         contract.Plan
+	needed       map[string]string // cache or environment key -> highest class of queued work needing it
+	fleet        contract.FleetRelease
+	openedAt     time.Time
+	condemned    map[string]bool   // files condemned by the last CondemnFiles call
+	fence        map[string]uint64 // file -> epoch of its last condemnation change
+	epoch        uint64            // rises with every CondemnFiles call
+	named        map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep        sync.Mutex        // one CondemnFiles pass at a time
 
 	planMu   sync.Mutex // one plan pass at a time
 	dirty    bool
@@ -119,7 +120,7 @@ func Open(cfg Config) (*Queue, error) {
 	}
 	q := &Queue{
 		cfg: cfg, db: db, clock: cfg.Clock,
-		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]contract.FileManifest{},
+		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]contract.FileManifest{}, specRefusals: map[string]string{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
@@ -233,20 +234,27 @@ func (q *Queue) load() error {
 			return err
 		}
 		for id, j := range q.jobs {
-			q.variants[id] = q.compile(j.Spec)
+			q.compile(id, j.Spec)
 		}
 		return nil
 	})
 }
 
-// compile runs the variant compiler; a spec it refuses after submission (an
-// extension since removed) has no variants and the planner says so.
-func (q *Queue) compile(s contract.Spec) []contract.Variant {
+// compile runs the variant compiler for job id. A spec it refuses after
+// submission (an extension since removed, an imported job missing what v7
+// needs) has no variants, and the compiler's refusal is the job's reason.
+func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.cfg.Variants(s, q.extensionFor(s))
+	q.variants[id] = v
+	delete(q.specRefusals, id)
 	if err != nil {
-		return nil
+		q.variants[id] = nil
+		q.specRefusals[id] = err.Error()
+		var e *contract.APIError
+		if errors.As(err, &e) {
+			q.specRefusals[id] = e.Code + ": " + e.Message
+		}
 	}
-	return v
 }
 
 func (q *Queue) extensionFor(s contract.Spec) *contract.Extension {
@@ -435,9 +443,10 @@ func (w *txn) commit() error {
 			delete(q.jobs, id)
 			delete(q.variants, id)
 			delete(q.pieces, id)
+			delete(q.specRefusals, id)
 		} else {
 			if _, ok := q.variants[id]; !ok || w.before[id] == "" {
-				q.variants[id] = q.compile(j.Spec)
+				q.compile(id, j.Spec)
 			}
 			q.jobs[id] = j
 		}

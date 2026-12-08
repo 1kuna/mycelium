@@ -392,6 +392,28 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	}
 }
 
+// A launch refused deterministically (here a failed environment build)
+// twice running on the only machine that can run the job fails the job,
+// instead of being granted again on every pass (seen live: 862 attempts in
+// about a minute).
+func TestEnvironmentBuildFailingEverywhereFailsTheJob(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	refusals := 0
+	for i := 0; i < 6 && !e.job(j.ID).State.Terminal(); i++ {
+		e.tick()
+		if st := find(e.checkin("m1", "s1"), contract.ActStart); st != nil {
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "environment_failed"}})
+			refusals++
+		}
+	}
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "environment_failed" || refusals != 2 {
+		t.Fatalf("%s %q after %d refusals", got.State, got.DiagnosticCode, refusals)
+	}
+}
+
 func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
 	e := newEnv(t)
 	s := spec("x")
@@ -399,6 +421,9 @@ func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
 	j := e.submit(s)
 	r := e.start("m1", "s1")
 	e.reopen() // the queue process stopped mid-flight
+	if v, _ := e.q.View(e.ctx); len(v.Machines) != 1 || v.Machines[0].Silent {
+		t.Fatalf("machine silent before the restart grace: %+v", v.Machines) // seen live: alerts for every machine
+	}
 	e.clock.Advance(30 * time.Second)
 	e.tick()
 	if got := e.job(j.ID); got.State != contract.StateRunning || got.Losses != 0 {
@@ -1093,5 +1118,23 @@ func TestPruneLogsIsBoundedByWhatItDeletes(t *testing.T) {
 	e.q.db.Read(func(tx *store.Tx) error { _, err := tx.Get(store.Settings, logCursorSetting, &cur); return err })
 	if cur.Job != recent.ID {
 		t.Fatalf("cursor %+v", cur)
+	}
+}
+
+// A stored job the variant compiler now refuses (here: an imported r6.77 job
+// whose locked environment arrived without its files, found by the cutover
+// dry run) waits with the compiler's refusal as its reason, never a bare
+// cant_run_anywhere.
+func TestRefusedSpecWaitsWithTheRefusal(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return nil, &contract.APIError{Status: 400, Code: "job_environment_invalid", Message: "environment.lock_file must travel with the job"}
+	}
+	e.reopen()
+	e.tick()
+	got := e.job(j.ID)
+	if got.Hold == nil || got.Hold.Kind != contract.ReasonCantRunAnywhere || !strings.Contains(got.Hold.Detail, "job_environment_invalid") {
+		t.Fatalf("hold %+v", got.Hold)
 	}
 }

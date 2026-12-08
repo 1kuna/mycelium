@@ -355,3 +355,33 @@ func TestImportCarriesCursorDeliveryAndExitCode(t *testing.T) {
 		t.Fatal("a completion r6.77 already delivered was posted again")
 	}
 }
+
+// An interactive host keeps r6.77's measured CPU and RAM allowances as its
+// slice, which the installer reads back for the host's worker; one without
+// them is refused rather than lent whole.
+func TestImportCarriesSharedHostSlice(t *testing.T) {
+	clock := contract.NewFakeClock(importAt)
+	header := `{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`
+	shared := `{"kind":"machine","id":"shared","inventory":{"logical_cpus":16,"ram_bytes":68719476736},"role":"interactive","slice":{"memory_bytes":6442450944,"cpu_cores":3}}`
+	dump := filepath.Join(t.TempDir(), "dump.jsonl")
+	os.WriteFile(dump, []byte(header+"\n"+shared+"\n"), 0o600)
+	dir := t.TempDir()
+	db := filepath.Join(dir, "queue.db")
+	if _, err := Import(dump, db, clock); err != nil {
+		t.Fatal(err)
+	}
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
+		LegacyFingerprint: author.LegacyFingerprint, FileRetention: core.DefaultFileRetention})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if hs, err := q.HostState(context.Background(), "shared"); err != nil || hs.Role != "interactive" || hs.SliceGB != 6 || hs.SliceCores != 3 {
+		t.Fatalf("host %+v %v", hs, err)
+	}
+	unsliced := strings.Replace(shared, `,"slice":{"memory_bytes":6442450944,"cpu_cores":3}`, "", 1)
+	os.WriteFile(dump, []byte(header+"\n"+unsliced+"\n"), 0o600)
+	if _, err := Import(dump, filepath.Join(t.TempDir(), "queue.db"), clock); err == nil || !strings.Contains(err.Error(), "allowance") {
+		t.Fatalf("imported an interactive host with no allowance: %v", err)
+	}
+}

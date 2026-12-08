@@ -344,7 +344,12 @@ func redeem(ctx context.Context, queue, pin, ticket, host string) (string, strin
 	if err == nil || errors.As(err, &api) {
 		return queue, token, err
 	}
-	found, derr := discover(ctx)
+	// The browse ends: the stream closes only when its context does, so an
+	// unbounded one hangs the join silently. mDNS answers on a LAN arrive
+	// within a second.
+	dctx, cancel := context.WithTimeout(ctx, browseFor)
+	defer cancel()
+	found, derr := discover(dctx)
 	if derr != nil {
 		return "", "", errors.Join(err, derr)
 	}
@@ -353,7 +358,7 @@ func redeem(ctx context.Context, queue, pin, ticket, host string) (string, strin
 			return addr, token, err2
 		}
 	}
-	return "", "", err
+	return "", "", fmt.Errorf("the queue at %s did not answer, and no queue was discovered on the local network: %w", queue, err)
 }
 
 // waitSeen reads status until the queue lists this machine.
@@ -384,6 +389,9 @@ const mdnsService = "_mycelium._tcp"
 
 // discover is Discover; tests replace it so they never browse the network.
 var discover = Discover
+
+// browseFor bounds the discovery a failed join address falls back to.
+var browseFor = 5 * time.Second
 
 // Advertise announces the queue's joining endpoint on the local network.
 func Advertise(port int, fingerprint string) (stop func(), err error) {

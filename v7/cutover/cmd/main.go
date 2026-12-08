@@ -6,8 +6,10 @@
 //
 // It prints counts and IDs, never file contents or credentials, and writes
 // DIR/cutover-report.json and DIR/cutover-expected-jobs.txt (both 0600).
-// After the import and file copy it seals the database (cutover.Seal), the
-// evidence the installer requires before it replaces the r6.77 queue.
+// Only when every check passes (counts match, no production blocker) does it
+// seal the database and its copied files (cutover.Seal), the evidence the
+// installer requires before it replaces the r6.77 queue. A rejected import
+// leaves no seal.
 // Exit 0: imported and checked. Exit 1: an error or a count mismatch.
 // Exit 3: a production blocker (a production job running or due within the
 // hour, or on a retired format): wait for it and run again.
@@ -124,10 +126,6 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 	if err := cutover.CopyBlobs(&rep, files, root); err != nil {
 		return 1, err
 	}
-	// The evidence `myce install queue` requires: import and file copy done.
-	if err := cutover.Seal(rep, filepath.Join(root, "queue.db")); err != nil {
-		return 1, err
-	}
 	copied := time.Since(start) - imported
 	if err := os.WriteFile(filepath.Join(root, ".myce-format"), []byte(contract.StateFormat+"\n"), 0o600); err != nil {
 		return 1, err
@@ -235,6 +233,11 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 	}
 	if len(rep.Missing) > 0 && !checkOnly {
 		fmt.Println("note: missing files were already missing in r6.77; the jobs naming them fail the same way in v7")
+	}
+	// The evidence `myce install queue` requires, written only once every
+	// check above accepted this import.
+	if err := cutover.Seal(rep, filepath.Join(root, "queue.db")); err != nil {
+		return 1, err
 	}
 	return 0, nil
 }

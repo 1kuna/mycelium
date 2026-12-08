@@ -76,7 +76,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "spec usage", args: []string{"spec"}, stderr: "usage: myce spec check", code: 2},
 		{name: "portability", args: []string{"portability", "--adapter", ".mycelium/adapter.yaml", "--entry", "report"}, stdout: "~/api/portability"},
 		{name: "status fleet", args: []string{"status"}, setup: func(f *fakeAPI) {
-			f.status = contract.CompactStatus{Counts: map[string]int{"running": 1, "waiting": 2}, Machines: []contract.CompactMachine{{ID: "m1", State: "available"}}}
+			f.status = contract.CompactStatus{Counts: map[string]int{"running": 1, "waiting": 2, "available": 1}, Machines: []contract.CompactMachine{{ID: "m1", State: "idle"}}}
 		}, stdout: "ok: 1 running, 2 waiting, 0 paused; 1 of 1 hyphae available.\nnext: none\n"},
 		{name: "status attention", args: []string{"status"}, setup: func(f *fakeAPI) {
 			f.status = contract.CompactStatus{Jobs: []contract.CompactJob{{ID: "j1", State: contract.StateQueued, Reason: "needs a lock", Next: "fix uv.lock"}}}

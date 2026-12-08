@@ -345,7 +345,7 @@ func (q *Queue) HostState(ctx context.Context, machine string) (contract.HostSta
 
 func (q *Queue) hostState(id string) contract.HostState {
 	m := q.machines[id]
-	s := contract.HostState{Machine: id, Role: m.rec.Inventory.Role, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
+	s := contract.HostState{Machine: id, Role: m.rec.Inventory.Role, SliceGB: m.rec.Inventory.SliceGB, SliceCores: m.rec.Inventory.SliceCores, Off: m.rec.Off, DevicesOff: m.rec.DevicesOff}
 	for _, a := range q.attempts {
 		if a.Machine == id {
 			s.Running = append(s.Running, a.Ref)
