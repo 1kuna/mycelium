@@ -86,10 +86,17 @@ end_attempts() {
 		sleep 1
 	done
 }
+# svc_start ROLE: start the role's service the way its installer does. A
+# launch agent with RunAtLoad starts on bootstrap; r6.77's personal worker
+# (KeepAlive.Crashed, no RunAtLoad) does not, and r6.77's installer
+# kickstarts it, so this does too.
 svc_start() {
 	case $(kind) in
 	systemd) systemctl --user daemon-reload && systemctl --user enable --now "$(unitname "$1")" ;;
-	launchd) launchctl bootstrap "gui/$(id -u)" "$(unitfile "$1")" ;;
+	launchd)
+		launchctl bootstrap "gui/$(id -u)" "$(unitfile "$1")" || return
+		[ "$(plutil -extract RunAtLoad raw -o - "$(unitfile "$1")" 2>/dev/null)" = true ] || svc_active "$1" ||
+			launchctl kickstart -k "gui/$(id -u)/$(unitname "$1")" ;;
 	# rehearsal only: own session, and no descriptor of the caller's, so a
 	# caller reading this script's output doesn't wait on the service.
 	process) (cd "$M/$1" && exec python3 -c 'import os,sys; os.setsid(); os.execvp("sh", ["sh", "./run.sh"])') </dev/null >>"$M/$1/service.log" 2>&1 & ;;
@@ -118,6 +125,31 @@ svc_up() {
 	done
 }
 qcli() { "$M/queue/myce" "$@" --config "$M/queue/config.json"; }
+# Hosts already off at preflight ($S/off-before.txt, their maintenance in
+# $S/off-context.json) stay off with their own reason and expected return.
+was_off() { grep -qx "$1" "$S/off-before.txt" 2>/dev/null; }
+# planned IDS: the hosts the drain turns off, those not already off.
+planned() { for id in $1; do was_off "$id" || printf '%s ' "$id"; done; }
+# off_flags ID: an already-off host's own reason and expected return, as
+# `myce host off` flags: r6.77 replaces both on every maintenance write.
+off_flags() {
+	python3 - "$S/off-context.json" "$1" <<'PY'
+import json, shlex, sys
+p = json.load(open(sys.argv[1])).get(sys.argv[2]) or {}
+a = ["--reason", p.get("reason") or ""]
+if p.get("expected_return"):
+    a += ["--expected-return", p["expected_return"]]
+print(" ".join(shlex.quote(x) for x in a))
+PY
+}
+# restore_off ID: put an already-off host back as it was. The stop phase
+# disabled it with its own reason and expected return; one drained before
+# is drained again (r6.77's production check applies only to an enabled host).
+restore_off() {
+	if [ "$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get(sys.argv[2]) or {}).get("mode",""))' "$S/off-context.json" "$1")" = drained ]; then
+		eval "qcli host off \"\$1\" $(off_flags "$1")" >/dev/null
+	fi
+}
 # carried ROLE CONFIG: v7 install flags for the r6.77 settings the installer
 # doesn't derive itself: a worker's personal flag from r6.77's daily_use. The
 # installer carries listeners, NAS, owner reserve, native roots, role and an
@@ -194,20 +226,21 @@ stage() { # copy this host's binaries to its stage directory
 	fi
 }
 
-# EXPORT_LIB backs up the queue database, exports it with r6.77's own code and
-# imports it into a fresh v7 root. $1: online|final. $2: the v7 root.
+# EXPORT_LIB backs up the queue database and runs r6.77's own code on the
+# backup: export_and_import exports it and imports it into a fresh v7 root
+# ($1: online|final, $2: the v7 root); drain_check asks r6.77 whether the
+# drain may turn off every host in $PLAN.
 IFS= read -r -d '' EXPORT_LIB <<'LIB' || true
-export_and_import() {
-	mode=$1 root=$2
+# snapshot MODE: a checked online backup of the r6.77 queue, copied into the
+# private directory $e with size-matched stand-ins for its blobs.
+snapshot() {
 	c=$M/queue/config.json
 	db=$(field "$c" db); files=$(field "$c" file_store); [ -n "$files" ] || files=$db.files
-	b=$S/$mode.db e=$S/export-$mode
+	b=$S/$1.db e=$S/export-$1
 	rm -rf "$e" "$b" && mkdir -p "$e/files/blobs"
-	t0=$(date +%s)
 	sqlite3 "$db" ".backup '$b'"
 	ok=$(sqlite3 "$b" 'PRAGMA integrity_check')
 	[ "$ok" = ok ] || { echo "backup integrity check: $ok" >&2; return 1; }
-	t1=$(date +%s)
 	cp "$b" "$e/queue.db"
 	echo v3 >"$e/.myce-format" && echo v3 >"$e/files/.myce-format" # r6.77's state-root marker
 	python3 - "$files/blobs" "$e" <<'PY'
@@ -221,8 +254,28 @@ with open(os.path.join(e, "blobs.txt"), "w") as out:
             f.truncate(size)  # sparse stand-in; the export reads frozen bundles from the store itself
 PY
 	at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-	(cd "$e" && MYCE_EXPORT_DIR=$e MYCE_EXPORT_AT=$at MYCE_EXPORT_BLOBS=$e/blobs.txt MYCE_EXPORT_STORE=$files "$S/export" -test.run '^TestV7Export$' -test.timeout 60m >"$e/export.log" 2>&1) ||
+}
+# r677 TEST: run one of r6.77's export overlay tests on the snapshot. $PLAN
+# is the drain plan: the hosts the cutover drain turns off.
+r677() {
+	(cd "$e" && MYCE_EXPORT_DIR=$e MYCE_EXPORT_AT=$at MYCE_EXPORT_BLOBS=$e/blobs.txt MYCE_EXPORT_STORE=$files MYCE_EXPORT_DRAIN=${PLAN-} "$S/export" -test.run "^$1\$" -test.timeout 60m >"$e/export.log" 2>&1) ||
 		{ tail -20 "$e/export.log" >&2; return 1; }
+}
+# drain_check: r6.77's own answer, on a fresh backup, to turning off each
+# host in $PLAN in turn. Exit 3 names each host it would refuse, before the
+# drain touches any.
+drain_check() {
+	snapshot drain && r677 TestV7DrainPlan || return 1
+	refusals=$(cat "$e/drain-refusals.txt")
+	rm -rf "$e" "$b"
+	[ -z "$refusals" ] || { printf '%s\n' "$refusals" | awk -F '\t' '{print "r6.77 refuses to drain host " $1 ": " $2 "; wait for it"}' >&2; return 3; }
+}
+export_and_import() {
+	mode=$1 root=$2
+	t0=$(date +%s)
+	snapshot "$mode" || return 1
+	t1=$(date +%s)
+	r677 TestV7Export || return 1
 	t2=$(date +%s)
 	set +e
 	"$S/cutover" -dump "$e/dump.jsonl" -summary "$e/export-summary.json" -files "$files" -root "$root" -out "$S" -window "$WINDOW" $3
@@ -252,16 +305,32 @@ echo "$r host_id=$(field "$c" host_id) disk_free_gb=$(df -Pk "$M" | awk "NR==2{p
 [ "$r" = queue ] || eval "\"\$S/myce\" install worker --dry-run $(carried "$r" "$c")" >/dev/null' | sed "s/^/$h: /"
 		done
 	done
-	# Hosts already off stay off after the cutover.
-	on "$QUEUE" 'qcli status --json > "$S/status-before.json"; python3 -c "
-import json,sys
-s=json.load(open(sys.argv[1]))
-for m in s.get(\"hyphas\") or []:
-    if (m.get(\"availability\") or \"\").startswith((\"disabled\", \"drained\")): print(m[\"id\"])
-" "$S/status-before.json" > "$S/off-before.txt"; echo "already off: $(tr "\n" " " < "$S/off-before.txt")"'
+	# Hosts already off stay off after the cutover, with their own reason
+	# and expected return. An unhealthy host answers status with a nonzero
+	# exit after its JSON; a host r6.77 has no record of prints nothing.
+	on "$QUEUE" "ids='$(host_ids | tr '\n' ' ')'"'
+python3 - "$S" $ids <<PY
+import json, os, subprocess, sys
+s, ids = sys.argv[1], sys.argv[2:]
+m = os.environ["HOME"] + "/.local/share/mycelium/queue"
+off, ctx = [], {}
+for i in ids:
+    r = subprocess.run([m + "/myce", "host", "status", i, "--config", m + "/config.json"], capture_output=True, text=True)
+    try:
+        p = json.loads(r.stdout).get("policy") or {}
+    except ValueError:
+        continue
+    if p.get("mode") in ("drained", "disabled"):
+        off.append(i)
+        ctx[i] = {k: p.get(k) or "" for k in ("mode", "reason", "expected_return")}
+open(s + "/off-before.txt", "w").write("".join(i + "\\n" for i in off))
+json.dump(ctx, open(s + "/off-context.json", "w"))
+print("already off: " + " ".join(off))
+PY'
 	say "dry run: online backup, export, import into a scratch root"
-	on "$QUEUE" "WINDOW=$WINDOW
+	on "$QUEUE" "WINDOW=$WINDOW ids='$(host_ids | tr '\n' ' ')'
 $EXPORT_LIB"'
+PLAN=$(planned "$ids")
 rm -rf "$S/dry-root"
 rc=0; export_and_import online "$S/dry-root" -check-only || rc=$?
 # Only an accepted import is sealed, and install checks the seal first.
@@ -273,12 +342,30 @@ exit $rc'
 }
 
 phase_drain() {
-	local id
+	local id ids
+	ids=$(host_ids | tr '\n' ' ')
+	say "drain: checking r6.77 lets the drain turn off every host"
+	on "$QUEUE" "ids='$ids' WINDOW=$WINDOW
+$EXPORT_LIB"'
+PLAN=$(planned "$ids")
+drain_check' || die "drain: r6.77 would refuse part of the drain; no host was touched. Wait for the production work above, then rerun drain"
 	say "drain: no new starts on any host"
-	for id in $(host_ids); do on "$QUEUE" "qcli host off '$id' --reason \"\$REASON\" >/dev/null"; done
+	# A refusal can still come from production work submitted since the
+	# check: the hosts this drain turned off go back on.
+	on "$QUEUE" "ids='$ids'"'
+off=""
+for id in $(planned "$ids"); do
+	if ! out=$(qcli host off "$id" --reason "$REASON" 2>&1 >/dev/null); then
+		echo "r6.77 refused to turn $id off: $out" >&2
+		for d in $off; do qcli host on "$d" >/dev/null || echo "could not turn $d back on: run myce host on $d" >&2; done
+		echo "turned back on:$off; rerun drain once the production work is placed" >&2
+		exit 3
+	fi
+	off="$off $id"
+done' || die "drain: stopped before every host was off; see above"
 	say "drain: checking no production attempt is running"
-	on "$QUEUE" "ids='$(host_ids | tr '\n' ' ')'"'
-undo() { for id in $ids; do grep -qx "$id" "$S/off-before.txt" 2>/dev/null || qcli host on "$id" >/dev/null; done; }
+	on "$QUEUE" "ids='$ids'"'
+undo() { for id in $(planned "$ids"); do qcli host on "$id" >/dev/null; done; }
 qcli status --json > "$S/status-drain.json"
 for jid in $(python3 -c "
 import json,sys
@@ -289,7 +376,10 @@ for j in json.load(open(sys.argv[1])).get(\"jobs\") or []:
 	if [ "$cls" = production ]; then undo; echo "production job $jid is running: hosts are back on; wait for it, then rerun drain" >&2; exit 3; fi
 done'
 	say "drain: stop and requeue lower-tier work through the save-and-move path"
-	for id in $(host_ids); do on "$QUEUE" "qcli host off '$id' --stop --reason \"\$REASON\" >/dev/null"; done
+	on "$QUEUE" "ids='$ids'"'
+for id in $ids; do
+	if was_off "$id"; then eval "qcli host off \"\$id\" --stop $(off_flags "$id")"; else qcli host off "$id" --stop --reason "$REASON"; fi >/dev/null
+done'
 	for id in $(host_ids); do
 		on "$QUEUE" "qcli host status '$id' --wait --timeout '${QUIESCE_TIMEOUT:-60m}' >/dev/null" || die "host $id did not quiesce"
 		say "drain: $id quiescent"
@@ -363,10 +453,7 @@ phase_verify() {
 	ids=$(host_ids | tr '\n' ' ')
 	say "verify: turning the drained hosts back on and waiting for each to check in: $ids"
 	on "$QUEUE" "ids='$ids'"'
-for id in $ids; do
-	grep -qx "$id" "$S/off-before.txt" 2>/dev/null && continue
-	qcli host on "$id" >/dev/null
-done
+for id in $(planned "$ids"); do qcli host on "$id" >/dev/null; done
 # A host checked in when it reports fresh: state is neither unknown nor silent.
 n=0
 until qcli status --json > "$S/status-v7.json" 2>/dev/null && python3 - "$S/status-v7.json" "$S/off-before.txt" $ids <<PY
@@ -448,8 +535,7 @@ echo "$how"') || die "rollback of $r on $h did not finish; fix the cause and run
 n=0
 until qcli status --json >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt 300 ] || { echo "the r6.77 queue did not answer" >&2; exit 1; }; sleep 1; done
 for id in $ids; do
-	grep -qx "$id" "$S/off-before.txt" 2>/dev/null && continue
-	qcli host on "$id" >/dev/null
+	if was_off "$id"; then restore_off "$id"; else qcli host on "$id" >/dev/null; fi
 done
 qcli status'
 	say "rollback complete: r6.77 serves its untouched database; v7 state kept as ROLE/v7.rolledback-$ts"
