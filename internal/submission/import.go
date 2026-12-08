@@ -42,7 +42,7 @@ func failImport(r *Receipt, receiptPath, token string, progress myce.InputImport
 
 	exit, capacity := 69, ""
 	var h *myce.HTTPError
-	if errors.As(cause, &h) && (h.Code == "file_store_capacity" || h.Code == "project_file_store_quota") {
+	if errors.As(cause, &h) && h.Code == "file_store_capacity" {
 		r.RefusalCode, r.RefusalReason = h.Code, redactToken(h.Message, token)
 		exit, capacity = 75, "; "+r.RefusalCode+": "+r.RefusalReason
 	}

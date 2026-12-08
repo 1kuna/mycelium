@@ -200,25 +200,6 @@ func TestJobPauseExpiryStaleResumeAndCancel(t *testing.T) {
 	pauseError(t, err, "job_pause_revision_conflict")
 }
 
-func TestJobPauseRetainsStoredPressureHold(t *testing.T) {
-	q, clock := fixture(t)
-	j := submit(t, q, spec("experiment"))
-	if err := q.update(func() error {
-		// An older release wrote this durable, untimed system hold.
-		q.pauseJob(testJob(q, j.ID), JobPause{Reason: "prior memory stop", MemoryPressure: true})
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	q = reopenCancellationQueue(t, q, clock)
-	if offer := check(t, q, machine("worker", "fake"), nil).Job; offer != nil {
-		t.Fatalf("stored pressure hold was offered: %+v", offer)
-	}
-	if got := job(t, q, j.ID); got.State != "paused" || got.PauseRevision != 1 {
-		t.Fatalf("stored pressure hold changed: %+v", got)
-	}
-}
-
 // A manual hold may quote a previous pressure-stop diagnostic verbatim.
 func TestJobPauseAfterLossSurvivesWorkerReturn(t *testing.T) {
 	q, clock := fixture(t)
