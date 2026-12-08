@@ -41,7 +41,9 @@ func (s JobState) Terminal() bool {
 
 // Job is the reply of GET /api/jobs/{id} and of a submit. It carries the
 // fields consumers read today (Python client, CLI, skill references, the
-// docs/schemas/examples). Everything here is computed from stored facts and
+// docs/schemas/examples), and every field, nested ones included, that the
+// job schemas pinned clients validate against require (package pinned:
+// r6.77's and r6.10's job-v1), with r6.77's meaning. Everything here is computed from stored facts and
 // the latest plan when asked; none of it is stored as derived state.
 //
 // The queue reads it with the stored spec whole (completion delivery reads
@@ -75,7 +77,7 @@ type Job struct {
 	CancelledAt      *time.Time `json:"cancelled_at,omitempty"`
 
 	StartLatencySeconds float64 `json:"start_latency_seconds"`
-	Progress            float64 `json:"progress"`
+	Progress            int64   `json:"progress"` // newest accepted checkpoint generation (r6.77's meaning); 0 before one
 	ReleaseConfirmed    bool    `json:"release_confirmed,omitempty"`
 
 	ExitCode       *int            `json:"exit_code,omitempty"`
@@ -83,7 +85,7 @@ type Job struct {
 	OutputRefs     FileManifest    `json:"output_refs,omitempty"`
 	FilesExpired   bool            `json:"files_expired,omitempty"`
 	ResumeFiles    *FileCheckpoint `json:"resume_files,omitempty"`
-	Checkpoint     string          `json:"checkpoint,omitempty"`
+	Checkpoint     string          `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it
 
 	Pause         *JobPause `json:"pause,omitempty"`
 	PauseRevision uint64    `json:"pause_revision"`
@@ -149,25 +151,43 @@ type JobPause struct {
 
 // AttemptCopy is an attempt that may still hold a machine (a split, a stop
 // in progress). ReleaseConfirmed is exact release, never elapsed time.
+// Progress is the accepted checkpoint generation this attempt saved, 0 if
+// none; Recoverable is always false, since v7 never takes a superseded
+// attempt back as the job's current one.
 type AttemptCopy struct {
 	Attempt          int    `json:"attempt"`
 	Machine          string `json:"machine"`
+	Session          string `json:"session"`
+	Progress         int64  `json:"progress"`
+	Recoverable      bool   `json:"recoverable"`
 	ReleaseConfirmed bool   `json:"release_confirmed"`
 }
 
+// DependencyState is an `after:` job's binding to its producer. The queue
+// stores State, Execution and Files; a reply adds Job and Piece, the
+// producer the spec names (r6.77's PieceBinding), since spec.after itself
+// is never in a reply.
 type DependencyState struct {
+	Job       string       `json:"job"`
+	Piece     string       `json:"piece"`
 	State     string       `json:"state"` // blocked | ready
 	Execution AttemptRef   `json:"execution"`
 	Files     FileManifest `json:"files,omitempty"`
 }
 
+// FanOutState is a fan-out parent's pieces. Next counts the pieces
+// materialized as jobs: v7 makes every piece at submit, so it is all of them.
 type FanOutState struct {
+	Next     int      `json:"next"`
 	Children []string `json:"children"`
 }
 
+// BatchState is a piece's place in its fan-out. Each piece runs alone, so
+// Concurrency is 1 (r6.77's value for every piece).
 type BatchState struct {
-	Parent string        `json:"parent"`
-	Pieces []FanOutPiece `json:"pieces"`
+	Parent      string        `json:"parent"`
+	Pieces      []FanOutPiece `json:"pieces"`
+	Concurrency int           `json:"concurrency"`
 }
 
 type PriorityPolicyRef struct {
@@ -272,25 +292,34 @@ type PolicyUpdate struct {
 	YAML             string  `json:"yaml"`
 }
 
-// LedgerPage is GET /api/jobs/{id}/ledger?after=&high_water=&limit=. Its
-// exact shape is docs/schemas/job-ledger-v1.schema.json; package core fills
-// the subset of entry fields v7 records (sequence, at, attempt, machine,
-// session, kind, reason, state).
+// LedgerPage is GET /api/jobs/{id}/ledger?after=&high_water=&limit=, in
+// r6.77's job-ledger-v1 shape. Complete is false when the ledger can't
+// cover the job's whole history (a job imported at cutover: its r6.77
+// entries stayed behind). Next is the last sequence returned (after, when
+// none), and HasMore is Next < HighWater.
 type LedgerPage struct {
+	JobID     string        `json:"job_id"`
+	Complete  bool          `json:"complete"`
 	Entries   []LedgerEntry `json:"entries"`
 	HighWater int           `json:"high_water"`
-	Next      int           `json:"next,omitempty"`
+	Next      int           `json:"next"`
+	HasMore   bool          `json:"has_more"`
 }
 
+// LedgerEntry is one ledger row. The queue stores sequence through state;
+// a reply adds ExecutionID (JOB/ATTEMPT) and Release: "confirmed" once the
+// entry's attempt proved its exact release, else "pending" (r6.77's values).
 type LedgerEntry struct {
-	Sequence int       `json:"sequence"`
-	At       time.Time `json:"at"`
-	Attempt  int       `json:"attempt"`
-	Machine  string    `json:"machine,omitempty"`
-	Session  string    `json:"session,omitempty"`
-	Kind     string    `json:"kind"`
-	Reason   string    `json:"reason,omitempty"`
-	State    string    `json:"state,omitempty"`
+	Sequence    int       `json:"sequence"`
+	At          time.Time `json:"at"`
+	Attempt     int       `json:"attempt"`
+	ExecutionID string    `json:"execution_id"`
+	Machine     string    `json:"machine"`
+	Session     string    `json:"session"`
+	Kind        string    `json:"kind"`
+	Reason      string    `json:"reason"`
+	State       string    `json:"state,omitempty"`
+	Release     string    `json:"release"`
 }
 
 // CompactStatus is the default GET /api/status body and `myce status --json`.

@@ -313,9 +313,22 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 	return nil
 }
 
+// Ledger appends job's entry e. A row keeps only what the queue records;
+// the sequence is the row number, and a reply derives the rest.
 func (t *Tx) Ledger(job string, e contract.LedgerEntry) error {
-	_, err := t.Append(Ledger, e, job)
+	_, err := t.Append(Ledger, ledgerRow{At: e.At, Attempt: e.Attempt, Machine: e.Machine, Session: e.Session, Kind: e.Kind, Reason: e.Reason, State: e.State}, job)
 	return err
+}
+
+// ledgerRow is a stored ledger entry; it decodes as a contract.LedgerEntry.
+type ledgerRow struct {
+	At      time.Time `json:"at"`
+	Attempt int       `json:"attempt"`
+	Machine string    `json:"machine,omitempty"`
+	Session string    `json:"session,omitempty"`
+	Kind    string    `json:"kind"`
+	Reason  string    `json:"reason,omitempty"`
+	State   string    `json:"state,omitempty"`
 }
 
 func (t *Tx) Observe(o contract.Observation) error {
