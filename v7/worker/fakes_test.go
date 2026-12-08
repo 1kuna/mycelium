@@ -1,0 +1,475 @@
+package worker
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+var errOffline = errors.New("connection refused")
+
+// events is the ordered trace a scenario asserts on.
+type events struct {
+	mu   sync.Mutex
+	list []string
+}
+
+func (e *events) add(s string) {
+	e.mu.Lock()
+	e.list = append(e.list, s)
+	e.mu.Unlock()
+}
+
+func (e *events) all() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.list...)
+}
+
+// fakeAPI is the in-process queue side of the worker protocol.
+type fakeAPI struct {
+	ev *events
+
+	mu       sync.Mutex
+	offline  bool
+	replies  []contract.CheckinReply // consumed in order; empty => an empty reply
+	drop     int                     // the next n replies are lost after the queue saw the check-in
+	checkins []contract.Checkin
+	results  []contract.AttemptResult
+	logs     []string
+	stale    map[contract.AttemptRef]bool // Complete and logs refused as stale
+}
+
+func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.offline {
+		return contract.CheckinReply{}, errOffline
+	}
+	f.checkins = append(f.checkins, c)
+	var r contract.CheckinReply
+	if len(f.replies) > 0 {
+		r, f.replies = f.replies[0], f.replies[1:]
+	}
+	if f.drop > 0 {
+		f.drop--
+		return contract.CheckinReply{}, errOffline
+	}
+	return r, nil
+}
+
+func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.offline {
+		return errOffline
+	}
+	if f.stale[r.Ref] {
+		return contract.ErrStale
+	}
+	f.results = append(f.results, r)
+	f.ev.add("complete")
+	return nil
+}
+
+func (f *fakeAPI) PublishCheckpoint(context.Context, contract.CheckpointPublication) (contract.CheckpointAck, error) {
+	return contract.CheckpointAck{}, nil
+}
+
+func (f *fakeAPI) AppendLogs(_ context.Context, b contract.LogBatch) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.offline {
+		return errOffline
+	}
+	for _, c := range b.Chunks {
+		if f.stale[c.Ref] {
+			return contract.ErrStale
+		}
+		f.logs = append(f.logs, c.Text)
+	}
+	return nil
+}
+
+func (f *fakeAPI) Sleep(context.Context, contract.SleepNotice) error { return nil }
+
+func (f *fakeAPI) push(r ...contract.CheckinReply) {
+	f.mu.Lock()
+	f.replies = append(f.replies, r...)
+	f.mu.Unlock()
+}
+
+func (f *fakeAPI) setOffline(v bool) {
+	f.mu.Lock()
+	f.offline = v
+	f.mu.Unlock()
+}
+
+func (f *fakeAPI) last() contract.Checkin {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.checkins[len(f.checkins)-1]
+}
+
+func (f *fakeAPI) result() (contract.AttemptResult, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.results) == 0 {
+		return contract.AttemptResult{}, false
+	}
+	return f.results[len(f.results)-1], true
+}
+
+// fakeProc is a process tree the test ends by hand.
+type fakeProc struct {
+	ref  contract.AttemptRef
+	dirs contract.AttemptDirs
+	ev   *events
+	done chan contract.Exit
+	once sync.Once
+
+	mu         sync.Mutex
+	terminated int
+	killed     int
+	frozen     bool
+	background bool
+	thaws      int
+}
+
+func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
+	return &fakeProc{ref: ref, dirs: dirs, ev: ev, done: make(chan contract.Exit, 1)}
+}
+
+func (p *fakeProc) exit(e contract.Exit) {
+	p.once.Do(func() { p.ev.add("exit"); p.done <- e })
+}
+
+func (p *fakeProc) Ref() contract.AttemptRef { return p.ref }
+func (p *fakeProc) Custody() contract.Custody {
+	return contract.Custody{Ref: p.ref, Leader: 4242, Birth: "birth", Group: "4242", Dirs: p.dirs}
+}
+func (p *fakeProc) Done() <-chan contract.Exit { return p.done }
+func (p *fakeProc) Terminate() error {
+	p.mu.Lock()
+	p.terminated++
+	p.mu.Unlock()
+	return nil
+}
+func (p *fakeProc) Kill() error {
+	p.mu.Lock()
+	p.killed++
+	p.mu.Unlock()
+	p.exit(contract.Exit{Code: -1, Signaled: true})
+	return nil
+}
+func (p *fakeProc) Freeze() error {
+	p.mu.Lock()
+	p.frozen = true
+	p.mu.Unlock()
+	return nil
+}
+func (p *fakeProc) Thaw(background bool) error {
+	p.mu.Lock()
+	p.frozen, p.background = false, background
+	p.thaws++
+	p.mu.Unlock()
+	return nil
+}
+func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }
+
+func (p *fakeProc) state() (terminated, killed int, frozen, background bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.terminated, p.killed, p.frozen, p.background
+}
+
+type fakeRunner struct {
+	ev *events
+
+	mu     sync.Mutex
+	starts []contract.ProcessSpec
+	procs  []*fakeProc
+	adopt  map[contract.AttemptRef]*fakeProc // nil entry => the tree is gone
+}
+
+func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := newProc(s.Ref, s.Dirs, r.ev)
+	r.starts, r.procs = append(r.starts, s), append(r.procs, p)
+	r.ev.add("start")
+	return p, nil
+}
+
+func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody) (contract.Process, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p := r.adopt[c.Ref]; p != nil {
+		return p, nil
+	}
+	return nil, errors.New("tree gone")
+}
+
+func (r *fakeRunner) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.starts)
+}
+
+func (r *fakeRunner) proc(i int) *fakeProc {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.procs[i]
+}
+
+func (r *fakeRunner) spec(i int) contract.ProcessSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.starts[i]
+}
+
+type fakeProber struct {
+	clock contract.Clock
+	pause time.Duration
+	sig   chan contract.HostSignal
+
+	mu     sync.Mutex
+	sample contract.Sample
+}
+
+func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
+	return contract.Inventory{
+		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}},
+		LogicalCPUs: 8,
+		Devices:     []contract.Device{{ID: "fake:0", Platform: "fake", Selector: "0"}},
+	}, nil
+}
+
+func (p *fakeProber) Sample(context.Context, []contract.Process) (contract.Sample, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.sample
+	s.At = p.clock.Now()
+	return s, nil
+}
+
+func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }
+func (p *fakeProber) OwnerPause() time.Duration           { return p.pause }
+
+func (p *fakeProber) set(f func(*contract.Sample)) {
+	p.mu.Lock()
+	f(&p.sample)
+	p.mu.Unlock()
+}
+
+type fakeEnvs struct{}
+
+func (fakeEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	return contract.Activation{Key: "env", Env: map[string]string{"VIRTUAL_ENV": "/env"}}, nil
+}
+func (fakeEnvs) Ready() []string                               { return []string{"env"} }
+func (fakeEnvs) Entries() []contract.CacheEntry                { return nil }
+func (fakeEnvs) Remove(context.Context, string) error          { return nil }
+func (fakeSweeper) Register(contract.Evictable)                {}
+func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
+
+type fakeSweeper struct{}
+
+type fakeStager struct{ err error }
+
+func (s fakeStager) Stage(context.Context, contract.Launch, string) (uint64, error) { return 10, s.err }
+
+// fakeTransfer stores bytes by digest.
+type fakeTransfer struct {
+	mu    sync.Mutex
+	blobs map[string][]byte
+}
+
+func (t *fakeTransfer) Put(_ context.Context, path string) (contract.FileRef, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return contract.FileRef{}, err
+	}
+	sum := sha256.Sum256(data)
+	ref := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
+	t.mu.Lock()
+	t.blobs[ref.SHA256] = data
+	t.mu.Unlock()
+	return ref, nil
+}
+
+func (t *fakeTransfer) Get(_ context.Context, ref contract.FileRef, dest string) error {
+	t.mu.Lock()
+	data, ok := t.blobs[ref.SHA256]
+	t.mu.Unlock()
+	if !ok {
+		return &contract.APIError{Status: 404, Code: contract.CodeArtifactUnknown}
+	}
+	return os.WriteFile(dest, data, 0o600)
+}
+
+func (t *fakeTransfer) ref(data string) contract.FileRef {
+	sum := sha256.Sum256([]byte(data))
+	ref := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
+	t.mu.Lock()
+	t.blobs[ref.SHA256] = []byte(data)
+	t.mu.Unlock()
+	return ref
+}
+
+type fakePublisher struct{ ev *events }
+
+func (p fakePublisher) Run(ctx context.Context, _ string, _ contract.AttemptRef, _ contract.WorkerAPI) error {
+	<-ctx.Done()
+	return nil
+}
+
+func (p fakePublisher) Final(context.Context) error {
+	p.ev.add("final")
+	return nil
+}
+
+// harness is one worker over fakes, driven a check-in at a time.
+type harness struct {
+	t       *testing.T
+	ctx     context.Context
+	stop    context.CancelFunc
+	root    string
+	clock   *contract.FakeClock
+	ev      *events
+	api     *fakeAPI
+	runner  *fakeRunner
+	prober  *fakeProber
+	xfer    *fakeTransfer
+	w       *worker
+	stager  fakeStager
+	environ []string
+}
+
+func newHarness(t *testing.T) *harness {
+	h := &harness{t: t, root: t.TempDir(), clock: contract.NewFakeClock(time.Unix(1_000_000, 0)), ev: &events{}}
+	h.api = &fakeAPI{ev: h.ev, stale: map[contract.AttemptRef]bool{}}
+	h.runner = &fakeRunner{ev: h.ev, adopt: map[contract.AttemptRef]*fakeProc{}}
+	h.prober = &fakeProber{clock: h.clock}
+	h.xfer = &fakeTransfer{blobs: map[string][]byte{}}
+	h.boot()
+	return h
+}
+
+// boot starts a worker process over the harness's state root.
+func (h *harness) boot() {
+	cfg := Config{
+		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root},
+		API:      h.api,
+		Runner:   h.runner,
+		Prober:   h.prober,
+		Envs:     fakeEnvs{},
+		Stager:   h.stager,
+		Transfer: h.xfer,
+		Sweeper:  fakeSweeper{},
+		Collect: func(dir string, outputs map[string]string) (map[string]string, error) {
+			out := map[string]string{}
+			for name, rel := range outputs {
+				out[name] = dir + "/" + rel
+			}
+			return out, nil
+		},
+		Publish: func(string, string) Publisher { return fakePublisher{ev: h.ev} },
+		Clock:   h.clock,
+		Version: "v7-test",
+	}
+	w, err := newWorker(cfg)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if h.environ != nil {
+		w.environ = h.environ
+	}
+	h.ctx, h.stop = context.WithCancel(context.Background())
+	h.t.Cleanup(func() { h.stop(); w.wg.Wait() })
+	if err := w.start(h.ctx); err != nil {
+		h.t.Fatal(err)
+	}
+	h.w = w
+}
+
+// restart ends this worker process as a service restart would, leaving
+// running trees alone, and boots a new one.
+func (h *harness) restart() {
+	h.stop()
+	h.w.wg.Wait()
+	h.boot()
+}
+
+func (h *harness) cycle() { h.w.cycle(h.ctx) }
+
+func (h *harness) report(ref contract.AttemptRef) (contract.AttemptReport, bool) {
+	for _, r := range h.api.last().Attempts {
+		if r.Ref == ref {
+			return r, true
+		}
+	}
+	return contract.AttemptReport{}, false
+}
+
+// until checks in, and advances the clock one period when advance is set,
+// until cond holds.
+func (h *harness) until(cond func() bool, advance bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			h.t.Fatal("condition not reached")
+		}
+		if advance {
+			h.clock.Advance(firstPeriod)
+		}
+		h.cycle()
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func (h *harness) phase(ref contract.AttemptRef, want contract.AttemptPhase) func() bool {
+	return func() bool {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+		a := h.w.attempts[ref]
+		return a != nil && a.phase == want
+	}
+}
+
+func (h *harness) gone(ref contract.AttemptRef) func() bool {
+	return func() bool {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+		return h.w.attempts[ref] == nil
+	}
+}
+
+func start(ref contract.AttemptRef, mod ...func(*contract.Launch)) contract.Directive {
+	l := contract.Launch{
+		Ref:      ref,
+		Project:  "demo",
+		Class:    "experiment",
+		Command:  []string{"sh", "-c", "true"},
+		Variant:  contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}},
+		Cores:    2,
+		Expected: map[string]uint64{"ram": 1 << 30},
+	}
+	for _, m := range mod {
+		m(&l)
+	}
+	return contract.Directive{Ref: ref, Action: contract.ActStart, Launch: &l}
+}
+
+func resumable(l *contract.Launch) { l.Resumable = true }
+
+var _ io.Writer = (*spool)(nil)

@@ -1,0 +1,158 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	"mycelium/v7/contract"
+)
+
+// maxLogChunk bounds one log request body however long the worker was
+// offline; the spool sends the rest in order on the following requests.
+const maxLogChunk = 1 << 20
+
+// spool keeps an attempt's output on its own disk, in order, until the
+// queue has it. Offline, nothing is lost and memory doesn't grow; after a
+// worker restart the sent offset carries on from the file beside it.
+type spool struct {
+	path, sentPath string
+
+	mu   sync.Mutex // appends
+	f    *os.File
+	size int64
+
+	send sync.Mutex // one sender at a time, so chunks arrive in order
+	sent int64      // guarded by send
+}
+
+func openSpool(root string) (*spool, error) {
+	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, "log.sent")}
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	s.f, s.size = f, info.Size()
+	if data, err := os.ReadFile(s.sentPath); err == nil {
+		n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+		if err != nil || n < 0 || n > s.size {
+			f.Close()
+			return nil, errors.New("log spool: sent offset invalid")
+		}
+		s.sent = n
+	}
+	return s, nil
+}
+
+func (s *spool) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f == nil {
+		return 0, os.ErrClosed
+	}
+	n, err := s.f.Write(p)
+	s.size += int64(n)
+	return n, err
+}
+
+func (s *spool) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f != nil {
+		s.f.Close()
+		s.f = nil
+	}
+}
+
+// next reads the unsent bytes, at most maxLogChunk, ending at a line break
+// when a full chunk holds one. Caller holds s.send.
+func (s *spool) next() ([]byte, error) {
+	s.mu.Lock()
+	size, closed := s.size, s.f == nil
+	s.mu.Unlock()
+	if closed || size <= s.sent {
+		return nil, nil
+	}
+	f, err := os.Open(s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, min(size-s.sent, maxLogChunk))
+	if _, err := f.ReadAt(buf, s.sent); err != nil && err != io.EOF {
+		return nil, err
+	}
+	if len(buf) == maxLogChunk {
+		if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
+			buf = buf[:i+1]
+		}
+	}
+	return buf, nil
+}
+
+// advance records n more bytes as delivered. Caller holds s.send.
+func (s *spool) advance(n int) error {
+	s.sent += int64(n)
+	return writeAtomic(s.sentPath, []byte(strconv.FormatInt(s.sent, 10)))
+}
+
+// flushAttempt sends the attempt's unsent output: one chunk, or everything
+// when all is set (before the result, so logs never trail it).
+func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
+	s := a.spool
+	s.send.Lock()
+	defer s.send.Unlock()
+	for {
+		chunk, err := s.next()
+		if err != nil || len(chunk) == 0 {
+			return err
+		}
+		batch := contract.LogBatch{Machine: w.cfg.Node.Host, Session: w.session,
+			Chunks: []contract.LogChunk{{Ref: a.ref, Text: string(chunk)}}}
+		if err := w.cfg.API.AppendLogs(ctx, batch); err != nil {
+			return err
+		}
+		if err := s.advance(len(chunk)); err != nil {
+			return err
+		}
+		if !all {
+			return nil
+		}
+	}
+}
+
+// flushLogs sends one chunk per held attempt after a check-in got through.
+// A refused chunk means the queue no longer owns the attempt: let it go.
+func (w *worker) flushLogs(ctx context.Context) {
+	w.mu.Lock()
+	var held []*attempt
+	for _, a := range w.attempts {
+		if a.spool != nil && !a.letGo && !a.cleaning {
+			held = append(held, a)
+		}
+	}
+	w.mu.Unlock()
+	for _, a := range held {
+		err := w.flushAttempt(a.ctx, a, false)
+		switch {
+		case err == nil, a.ctx.Err() != nil, ctx.Err() != nil:
+		case !retryable(err):
+			w.giveUp(a, "logs", err)
+		default:
+			log.Printf("worker: %v: logs: %v", a.ref, err)
+			return // offline again: the rest wait for the next check-in
+		}
+	}
+}
