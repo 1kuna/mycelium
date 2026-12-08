@@ -72,3 +72,18 @@ func TestLandlockConfinement(t *testing.T) {
 		})
 	}
 }
+
+// A slice already resolved to a cgroup path stays a path, even when the
+// unit it names ends in .service (seen live: every launch refused).
+func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                                   "",
+		"/sys/fs/cgroup/app.slice/w.service": "/sys/fs/cgroup/app.slice/w.service",
+		"/user.slice/app.slice/w.service":    "/sys/fs/cgroup/user.slice/app.slice/w.service",
+		"user.slice/app.slice/w.service":     "/sys/fs/cgroup/user.slice/app.slice/w.service",
+	} {
+		if got := WorkerSlice(in); got != want {
+			t.Errorf("WorkerSlice(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -26,7 +26,7 @@ type cgroupGroup struct {
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
 // enabled controllers), then enables the controllers attempts use.
 func setupSlice(slice string) (string, error) {
-	if strings.HasSuffix(slice, ".service") {
+	if strings.HasSuffix(slice, ".service") && !strings.Contains(slice, "/") {
 		// The installed worker's own unit: systemd delegates its cgroup and
 		// runs the worker in the "worker" subgroup (DelegateSubgroup).
 		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", slice).Output()

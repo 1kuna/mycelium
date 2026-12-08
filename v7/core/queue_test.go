@@ -392,9 +392,10 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	}
 }
 
-// An environment build that fails twice running on the only machine that
-// can run the job fails the job once, instead of rebuilding on every pass
-// (seen live: 862 attempts in about a minute).
+// A launch refused deterministically (here a failed environment build)
+// twice running on the only machine that can run the job fails the job,
+// instead of being granted again on every pass (seen live: 862 attempts in
+// about a minute).
 func TestEnvironmentBuildFailingEverywhereFailsTheJob(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))

@@ -218,7 +218,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			wa.StartedAt = tptr(w.now)
 			j := w.job(a.Ref.Job)
 			j.Starts++
-			delete(j.BuildFailed, a.Machine)
+			delete(j.Refused, a.Machine)
 			w.note(j.ID, "started")
 		}
 		a = wa
@@ -237,8 +237,8 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 				j.PauseRevision++
 			}
 		}
-		if r.Cause != nil && r.Cause.Code == "environment_failed" {
-			q.buildFailed(w, w.job(a.Ref.Job), a.Machine, r.Cause)
+		if r.Cause != nil && deterministic[r.Cause.Code] {
+			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
 		wa.Released = true
 		q.afterRelease(w, a.Ref.Job)
@@ -558,31 +558,36 @@ func submitterFault(c *contract.Cause) string {
 	return ""
 }
 
-// buildFailed records a failed environment build. A build that failed twice
-// running on a machine fails there deterministically; once that holds on
-// every machine that can run the job, the job fails with one finding
-// instead of rebuilding forever (spec 2.4, item 10).
-func (q *Queue) buildFailed(w *txn, j *store.Job, machine string, cause *contract.Cause) {
+// deterministic are the launch refusals a rerun on the same machine meets
+// again: a failed environment build, a runner that can't start the tree.
+// A busy or missing card, staging and restore can clear by themselves.
+var deterministic = map[string]bool{"environment_failed": true, "launch_failed": true, "attempt_dirs": true, "custody_unwritable": true}
+
+// refused records a deterministic launch refusal. A machine that refused
+// the job twice running can't run it; once that holds on every machine that
+// can, the job fails with that finding instead of being granted again on
+// every pass (spec 2.4, item 10).
+func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Cause) {
 	if j == nil || j.State.Terminal() || j.CancelledAt != nil {
 		return
 	}
-	if j.BuildFailed == nil {
-		j.BuildFailed = map[string]int{}
+	if j.Refused == nil {
+		j.Refused = map[string]int{}
 	}
-	j.BuildFailed[machine]++
+	j.Refused[machine]++
 	compatible := 0
 	for id, m := range q.machines {
 		if !slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool { return v.Target.Matches(m.rec.Inventory.Kind) }) {
 			continue
 		}
-		if j.BuildFailed[id] < 2 {
+		if j.Refused[id] < 2 {
 			return
 		}
 		compatible++
 	}
 	if compatible > 0 {
 		j.Cause = cause
-		q.finish(w, j, contract.StateFailed, "environment_failed",
-			"the environment build failed on every machine that can run this job: fix the environment recipe and resubmit")
+		q.finish(w, j, contract.StateFailed, cause.Code,
+			"every machine that can run this job refused its launch twice ("+cause.Code+"): fix the cause in the job's logs and resubmit")
 	}
 }

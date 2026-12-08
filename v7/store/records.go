@@ -29,9 +29,10 @@ type Job struct {
 	Preemptions     int       `json:"preemption_count"`
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
-	// BuildFailed counts each machine's environment builds for this job
-	// that failed since its last start there.
-	BuildFailed map[string]int `json:"build_failed,omitempty"`
+	// Refused counts each machine's deterministic launch refusals for this
+	// job (a failed build, a runner that can't start it) since its last
+	// start there.
+	Refused map[string]int `json:"refused,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`

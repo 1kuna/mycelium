@@ -50,7 +50,7 @@ func newHost(cfg Config) (host, error) {
 // /sys/fs/cgroup. Left unresolved, the probe read the unit name as a path
 // and reported the worker's memory as uncontained.
 func WorkerSlice(configured string) string {
-	if strings.HasSuffix(configured, ".service") {
+	if strings.HasSuffix(configured, ".service") && !strings.Contains(configured, "/") {
 		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", configured).Output()
 		group := strings.TrimSpace(string(out))
 		if err != nil || group == "" {
