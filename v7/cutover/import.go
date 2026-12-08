@@ -47,8 +47,9 @@ type RetiredJob struct {
 // submission (a key reserved or bound: project, key, job, cancelled_at),
 // job, observation and file. Beyond §6.1's sketch a job line may carry
 // piece, starts, cancelled_at, reason, diagnostic_code, start_by, notify,
-// pause_revision, kept (attempt number -> files) and nas_delivery. Fields
-// not used by a kind stay empty.
+// pause_revision, kept (attempt number -> files), nas_delivery and
+// checkpoint_format ("nas" when the accepted checkpoint is on the NAS, not in
+// the file store). Fields not used by a kind stay empty.
 type line struct {
 	Kind string `json:"kind"`
 
@@ -109,6 +110,7 @@ type line struct {
 	StartBy       *time.Time                       `json:"start_by"`
 	Notify        string                           `json:"notify"`
 	NASDelivery   bool                             `json:"nas_delivery"`
+	CheckpointFmt string                           `json:"checkpoint_format"`
 	Job           string                           `json:"job"` // submission: bound job ID
 
 	// observation
@@ -204,7 +206,11 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, seen map[strin
 		}
 		e := *l.Extension
 		e.Digest = l.Digest
-		see(refs(e.Assets)...)
+		files := extensionFiles(e)
+		see(files...)
+		if err := tx.SeeFiles(now, files...); err != nil {
+			return err
+		}
 		return tx.Put(store.Extensions, e.Digest, e)
 	case "parity":
 		if l.Approval == nil {
@@ -224,13 +230,20 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, seen map[strin
 		}
 		return tx.Observe(*l.Observation)
 	case "file":
-		return tx.SeeFiles(l.UploadedAt, contract.FileRef{SHA256: l.SHA256, SizeBytes: l.SizeBytes})
+		ref := contract.FileRef{SHA256: l.SHA256, SizeBytes: l.SizeBytes}
+		see(ref)
+		return tx.SeeFiles(l.UploadedAt, ref)
 	case "job":
 		j, err := importJob(rep, l, now)
 		if err != nil {
 			return err
 		}
 		held := append(refs(j.Spec.Files), refs(j.Outputs)...)
+		for _, in := range j.Spec.SharedInputs {
+			if in.NAS == "" && in.SHA256 != "" {
+				held = append(held, contract.FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes})
+			}
+		}
 		if j.Dependency != nil {
 			held = append(held, refs(j.Dependency.Files)...)
 		}
@@ -326,7 +339,7 @@ func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
 		j.StartBy = tptr(j.StartBy.Add(now.Sub(rep.Snapshot)))
 	}
 	if !j.State.Terminal() {
-		if why := retired(s, l.NASDelivery); why != "" {
+		if why := retired(s, l.NASDelivery, l.CheckpointFmt); why != "" {
 			rep.Retired = append(rep.Retired, RetiredJob{ID: j.ID, Why: why})
 		}
 	}
@@ -334,10 +347,12 @@ func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
 }
 
 // retired names the r6.77 format a job uses that v7 does not run (MY-73).
-func retired(s contract.Spec, nasDelivery bool) string {
+func retired(s contract.Spec, nasDelivery bool, checkpointFormat string) string {
 	switch {
 	case s.CheckpointPolicy == "nas" || s.CheckpointPolicy == "local_first":
 		return "checkpoint format " + s.CheckpointPolicy
+	case checkpointFormat == "nas":
+		return "checkpoint format nas"
 	case len(s.Inputs) > 0:
 		return "NAS-path inputs"
 	case nasDelivery:
@@ -353,13 +368,13 @@ func retired(s contract.Spec, nasDelivery bool) string {
 
 // CopyBlobs hard-links (same volume) or copies every file the import holds
 // from r6.77's store root into v7's, verifying each digest, and reports the
-// ones the old store lacks. Both roots use blobs/AB/SHA256. Nothing is
-// removed from the old root.
+// ones the old store lacks. r6.77 keeps blobs/SHA256; v7 keeps
+// blobs/AB/SHA256. Nothing is removed from the old root.
 func CopyBlobs(rep *Report, from, to string) error {
 	rep.Missing = nil
 	for _, ref := range rep.Files {
-		rel := filepath.Join("blobs", ref.SHA256[:2], ref.SHA256)
-		src, dst := filepath.Join(from, rel), filepath.Join(to, rel)
+		src := filepath.Join(from, "blobs", ref.SHA256)
+		dst := filepath.Join(to, "blobs", ref.SHA256[:2], ref.SHA256)
 		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
 			rep.Missing = append(rep.Missing, ref)
 			continue
@@ -419,6 +434,23 @@ func verify(path string, ref contract.FileRef) error {
 		return fmt.Errorf("cutover: blob %s does not match its digest", ref.SHA256)
 	}
 	return nil
+}
+
+// extensionFiles is every file an extension holds, as core holds them.
+func extensionFiles(e contract.Extension) []contract.FileRef {
+	out := refs(e.Assets)
+	if e.FilesRef != nil {
+		out = append(out, *e.FilesRef)
+	}
+	for _, v := range e.Variants {
+		for _, r := range v.Environments {
+			out = append(out, refs(r.Assets)...)
+			if r.FilesRef != nil {
+				out = append(out, *r.FilesRef)
+			}
+		}
+	}
+	return out
 }
 
 func refs(m contract.FileManifest) []contract.FileRef {
