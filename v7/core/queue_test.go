@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"go/ast"
@@ -8,7 +9,9 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -608,6 +611,58 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	e.tick()
 	if find(e.checkin("m1", "s1"), contract.ActStart) != nil {
 		t.Fatal("work started on a machine that is off")
+	}
+}
+
+// rankPlanner is fakePlanner in rank order (tier, then ID), with a hook
+// that runs while a pass plans, outside the queue lock.
+type rankPlanner struct {
+	inner  *fakePlanner
+	during func(contract.Snapshot)
+}
+
+func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
+	p.during(s)
+	slices.SortStableFunc(s.Jobs, func(a, b contract.JobView) int {
+		return cmp.Compare(s.Policy.Tier(a.Project, a.Class), s.Policy.Tier(b.Project, b.Class))
+	})
+	return p.inner.Plan(s)
+}
+
+// MY-70: a production job submitted while a pass plans an experiment onto
+// the only free machine is not overtaken by that pass's obsolete plan.
+func TestObsoletePlanNeverStartsLowerRankAheadOfProduction(t *testing.T) {
+	e := newEnv(t)
+	prod := spec("serve")
+	prod.Class = "production"
+	var mu sync.Mutex
+	var prodID string
+	var submitErr error
+	e.cfg.Planner = &rankPlanner{inner: e.planner, during: func(s contract.Snapshot) {
+		mu.Lock()
+		defer mu.Unlock()
+		if prodID == "" && submitErr == nil && len(s.Jobs) == 1 {
+			var j contract.Job
+			j, submitErr = e.q.Submit(e.ctx, contract.SubmitRequest{Spec: prod})
+			prodID = j.ID
+		}
+	}}
+	e.reopen()
+	e.checkin("m1", "s1")
+	exp := e.submit(spec("exp"))
+	e.tick()
+	e.tick()
+	mu.Lock()
+	if submitErr != nil || prodID == "" {
+		t.Fatalf("production submit during the pass: %q %v", prodID, submitErr)
+	}
+	mu.Unlock()
+	d := find(e.checkin("m1", "s1"), contract.ActStart)
+	if d == nil || d.Ref.Job != prodID {
+		t.Fatalf("start %+v; production %s, experiment %s", d, prodID, exp.ID)
+	}
+	if got := e.job(exp.ID); got.State != contract.StateQueued {
+		t.Fatalf("experiment %s", got.State)
 	}
 }
 

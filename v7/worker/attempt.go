@@ -232,6 +232,15 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
 	}
+	// The job runs only once its custody is on disk, so a restart at any
+	// point either finds the tree to adopt or knows no job process ran.
+	spec.Record = func(c contract.Custody) error {
+		now := w.clock.Now()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		return writeRecord(w.cfg.Node.StateRoot, a.rec)
+	}
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
@@ -240,13 +249,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}, err)
 	}
-	now := w.clock.Now()
-	custody := proc.Custody()
 	w.mu.Lock()
-	a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &custody, now, now.Sub(a.rec.Granted), staging, staged
-	if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
-		log.Printf("worker: %v: custody record: %v", a.ref, err)
-	}
 	a.proc, a.started, a.phase = proc, true, contract.PhaseRunning
 	if l.WallTime > 0 {
 		a.wall = w.clock.After(l.WallTime)
@@ -347,6 +350,9 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		a.pubDone = make(chan struct{})
 		go func() {
 			defer close(a.pubDone)
+			if !w.awaitBound(ctx) {
+				return
+			}
 			if err := a.pub.Run(ctx, a.dirs.Checkpoint, a.ref, w.cfg.API); err != nil && ctx.Err() == nil {
 				log.Printf("worker: %v: checkpoint publisher: %v", a.ref, err)
 			}
@@ -393,6 +399,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if a.pubDone != nil {
 		// The final save is published after exit, before the result, so the
 		// next attempt resumes from it.
+		if !w.awaitBound(a.ctx) {
+			return nil
+		}
 		if err := w.retry(a, func() error { return a.pub.Final(a.ctx) }); err != nil {
 			w.giveUp(a, "final checkpoint", err)
 			return nil
@@ -431,8 +440,8 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		default:
 			res.Outputs = outputs
 		}
-	default:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "exit_failed"}
+	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
 	}
 	if res.Outcome == contract.OutcomeJobFault {
 		res.Kept = w.uploadKept(a)
@@ -511,6 +520,9 @@ func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 // deliver sends the attempt's remaining logs, in order, and then its
 // result. Offline it waits for the queue, one check-in period at a time.
 func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
+	if !w.awaitBound(a.ctx) {
+		return
+	}
 	res.Session = w.session
 	if a.spool != nil {
 		if err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) }); err != nil {

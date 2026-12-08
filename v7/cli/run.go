@@ -70,17 +70,23 @@ func run(ctx context.Context, s stdio, args []string) error {
 	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
 	target := notifyFlag(f)
-	inputs := map[string]string{}
+	var inputArgs []string
 	f.Func("input", "per-submission file DEST=PATH (repeatable; requires an adapter entry)", func(v string) error {
-		dest, local, ok := strings.Cut(v, "=")
-		if _, dup := inputs[dest]; !ok || !cleanName(dest) || local == "" || dup {
-			return errors.New("entry_input_invalid: expected a clean, unique DEST=PATH")
-		}
-		inputs[dest] = local
+		inputArgs = append(inputArgs, v)
 		return nil
 	})
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	// Checked after parsing: the flag package would turn a refusal from the
+	// flag's own function into an untyped error and lose the usage code.
+	inputs := map[string]string{}
+	for _, v := range inputArgs {
+		dest, local, ok := strings.Cut(v, "=")
+		if _, dup := inputs[dest]; !ok || !cleanName(dest) || local == "" || dup {
+			return fail(exitUsage, "entry_input_invalid: expected a clean, unique DEST=PATH")
+		}
+		inputs[dest] = local
 	}
 	waiting := *waitFlag || *outDir != ""
 	if waiting && (*detach || *target != "") {

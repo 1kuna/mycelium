@@ -2,6 +2,7 @@ package contract
 
 import (
 	"math"
+	"path"
 	"slices"
 	"time"
 )
@@ -333,6 +334,30 @@ type Policy struct {
 type Tier struct {
 	Name      string
 	Selectors []string
+}
+
+// Tier is a job's rank tier, the first key of the rank order (lower ranks
+// first). The policy's ordered selectors match "project/class" (shell
+// patterns). Without tiers the default order is production, deadline,
+// everything else.
+func (p Policy) Tier(project, class string) int {
+	if len(p.Tiers) == 0 {
+		switch class {
+		case "production":
+			return 0
+		case "deadline":
+			return 1
+		}
+		return 2
+	}
+	for i, tier := range p.Tiers {
+		for _, sel := range tier.Selectors {
+			if ok, _ := path.Match(sel, project+"/"+class); ok {
+				return i
+			}
+		}
+	}
+	return len(p.Tiers)
 }
 
 // Plan is the planner's whole answer for one snapshot.

@@ -2,7 +2,6 @@ package plan
 
 import (
 	"cmp"
-	"path"
 	"time"
 
 	"mycelium/v7/contract"
@@ -45,7 +44,7 @@ func compareDeadlines(a, b *time.Time) int {
 }
 
 func (p *pass) rankOf(jv *contract.JobView) rankKey {
-	return rankKey{tier: tierOf(p.s.Policy, jv.Project, jv.Class), weight: p.weight(jv.Project), usage: p.s.Usage[jv.Project],
+	return rankKey{tier: p.s.Policy.Tier(jv.Project, jv.Class), weight: p.weight(jv.Project), usage: p.s.Usage[jv.Project],
 		project: jv.Project, stage: jv.Stage, front: jv.Front, deadline: jv.Deadline, queued: jv.Queued, id: jv.ID}
 }
 
@@ -54,29 +53,6 @@ func (p *pass) weight(project string) float64 {
 		return w
 	}
 	return 1
-}
-
-// tierOf matches the policy's ordered selectors against the class and
-// against "project/class" (shell patterns). Without tiers the default order
-// is production, deadline, everything else.
-func tierOf(pol contract.Policy, project, class string) int {
-	if len(pol.Tiers) == 0 {
-		switch class {
-		case "production":
-			return 0
-		case "deadline":
-			return 1
-		}
-		return 2
-	}
-	for i, tier := range pol.Tiers {
-		for _, sel := range tier.Selectors {
-			if ok, _ := path.Match(sel, project+"/"+class); ok {
-				return i
-			}
-		}
-	}
-	return len(pol.Tiers)
 }
 
 // below is MY-70's "lower-ranked" for moves: a lower tier, or the same tier

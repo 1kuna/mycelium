@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -268,6 +269,38 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 		t.Fatalf("exit %+v", e)
 	}
 	waitFor(t, "adopted output reaches the new worker's logs", func() bool { return strings.Contains(logs.String(), "adopted-output") })
+}
+
+// No job process runs until the caller has recorded the tree's custody, and
+// a failed record ends the tree before anything of the job ran: a worker
+// that dies in between leaves nothing it could neither adopt nor end.
+func TestJobWaitsForRecordedCustody(t *testing.T) {
+	s := spec(t, `touch ran`)
+	ran := func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); return err == nil }
+	s.Record = func(c contract.Custody) error {
+		if c.Leader == 0 || c.Ref != s.Ref {
+			t.Errorf("custody %+v", c)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if ran() {
+			t.Error("the job ran before its custody was recorded")
+		}
+		return nil
+	}
+	if e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second); e.Code != 0 || !ran() {
+		t.Fatalf("exit %+v, ran %v", e, ran())
+	}
+
+	s = spec(t, `touch ran`)
+	var leader int
+	s.Record = func(c contract.Custody) error { leader = c.Leader; return errors.New("disk full") }
+	if _, err := New(Config{}).Start(context.Background(), s); err == nil {
+		t.Fatal("Start succeeded without a recorded custody")
+	}
+	waitFor(t, "the held supervisor ends", func() bool { return !alive(leader) })
+	if ran() {
+		t.Fatal("the job ran although its custody was never recorded")
+	}
 }
 
 // syncBuffer is a log writer the test reads while the runtime writes it.

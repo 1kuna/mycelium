@@ -120,19 +120,40 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		g.close()
 		return nil, err
 	}
+	// The supervisor runs nothing of the job until it reads the go-ahead,
+	// sent once the caller has made the tree's custody durable. A caller that
+	// dies first closes this pipe, and the supervisor exits without running.
+	hold, err := cmd.StdinPipe()
+	if err != nil {
+		g.close()
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
 		g.close()
 		return nil, fmt.Errorf("runtime: start supervisor: %w", err)
 	}
 	g.started(cmd.Process.Pid)
-	birth, err := birthOf(cmd.Process.Pid)
-	if err != nil {
+	abort := func(err error) (contract.Process, error) {
+		hold.Close()
 		cmd.Process.Kill()
 		cmd.Wait()
 		g.close()
-		return nil, fmt.Errorf("runtime: supervisor identity: %w", err)
+		return nil, err
+	}
+	birth, err := birthOf(cmd.Process.Pid)
+	if err != nil {
+		return abort(fmt.Errorf("runtime: supervisor identity: %w", err))
 	}
 	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
+	if s.Record != nil {
+		if err := s.Record(proc.Custody()); err != nil {
+			return abort(fmt.Errorf("runtime: record custody: %w", err))
+		}
+	}
+	if _, err := io.WriteString(hold, goAhead); err != nil {
+		return abort(fmt.Errorf("runtime: release supervisor: %w", err))
+	}
+	hold.Close()
 	relayed := make(chan struct{})
 	go func() {
 		proc.relay(out, s.Logs)

@@ -20,6 +20,9 @@ import (
 // confiner or launcher.
 const childArg = "__myce_runtime"
 
+// goAhead is what Start writes to the supervisor once custody is recorded.
+const goAhead = "go\n"
+
 // RunChild runs this process as an attempt child when it was started as
 // one, and never returns in that case. Every binary that uses the runner
 // (myce, and test binaries through TestMain) calls it first in main.
@@ -82,6 +85,12 @@ const (
 // log file, relays the save request, and records the exit for the worker,
 // which may have restarted meanwhile.
 func supervise(path string) (int, error) {
+	// Nothing of the job runs before the worker has recorded this tree's
+	// custody: without it a restarted worker could not adopt or end it.
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	if line != goAhead {
+		return 125, errors.New("the worker ended before it recorded the attempt")
+	}
 	p, err := readPlan(path)
 	if err != nil {
 		return 125, err
