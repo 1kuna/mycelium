@@ -1,9 +1,15 @@
 package scenario
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
 	"mycelium/v7/contract"
 )
 
@@ -258,4 +264,75 @@ func TestCancel(t *testing.T) {
 			t.Fatalf("resume %+v %v", r, err)
 		}
 	})
+}
+
+// Completion webhooks (spec §3.2) come from the queue's own retained view:
+// a finished job has left the live set, and its --notify receiver still
+// gets exactly one delivery, also when the queue restarts afterwards.
+func TestCompletionWebhook(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	var mu sync.Mutex
+	var got []map[string]any
+	rcv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		mu.Lock()
+		got = append(got, e)
+		mu.Unlock()
+	}))
+	defer rcv.Close()
+	deliveries := func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]map[string]any(nil), got...)
+	}
+	deliver := func() (stop func()) {
+		ctx, cancel := context.WithCancel(f.ctx)
+		done := make(chan error, 1)
+		go func() { done <- api.Deliver(ctx, f.node.Queue, "", []string{"127.0.0.0/8"}, f.clock) }()
+		return func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("deliver: %v", err)
+			}
+		}
+	}
+	if err := f.node.Queue.SetReceiver(f.ctx, "proj", "agent", contract.Receiver{URL: rcv.URL + "/hook"}); err != nil {
+		t.Fatal(err)
+	}
+	stop := deliver()
+	s := keyed(command("notified"), "hook-1")
+	s.Project = "proj"
+	j, err := f.c.Submit(f.ctx, s, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.until("it runs", m.runsAny(j.ID))
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the webhook", func() bool { return len(deliveries()) == 1 })
+	stop()
+
+	f.restart()
+	stop = deliver()
+	f.wait(5 * time.Second)
+	time.Sleep(50 * time.Millisecond) // a redelivery would be one event away
+	stop()
+	d := deliveries()
+	if len(d) != 1 || d[0]["delivery_id"] != "job-completion/"+j.ID || d[0]["status"] != "succeeded" || d[0]["key"] != "hook-1" {
+		t.Fatalf("deliveries %v", d)
+	}
+}
+
+// waitFor polls cond in real time, for work the queue does on its own
+// goroutines.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
 }

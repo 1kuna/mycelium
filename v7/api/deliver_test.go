@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -92,50 +91,13 @@ func finished(id string, state contract.JobState) contract.Job {
 		OutputRefs: contract.FileManifest{"r.txt": {SHA256: strings.Repeat("c", 64), SizeBytes: 3}}}
 }
 
-// A webhook goes out once per job, and a restarted deliverer resends
-// nothing: what was delivered lives in a queue setting.
-func TestWebhookDeliveredExactlyOnceAcrossRestart(t *testing.T) {
-	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
-	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
-	f.targets["j1"], f.targets["j2"] = "agent", "agent"
-	f.setView(finished("j1", contract.StateSucceeded))
-
-	stop := start(t, f, "", clock)
-	eventually(t, "the first delivery", func() bool { return len(rcv.events()) == 1 })
-	eventually(t, "the first delivery recorded", func() bool {
-		raw, _ := f.Setting(context.Background(), notifySetting)
-		return bytes.Contains(raw, []byte(`"j1"`))
-	})
-	f.publish(contract.Event{Kind: "job", Job: "j1", State: contract.StateSucceeded})
-	if err := stop(); err != nil {
-		t.Fatal(err)
-	}
-
-	f.setView(finished("j1", contract.StateSucceeded), finished("j2", contract.StateFailed))
-	stop = start(t, f, "", clock)
-	f.publish(contract.Event{Kind: "job", Job: "j2", State: contract.StateFailed})
-	eventually(t, "the second job's delivery", func() bool { return len(rcv.events()) == 2 })
-	f.publish(contract.Event{Kind: "job", Job: "j1", State: contract.StateSucceeded})
-	if err := stop(); err != nil {
-		t.Fatal(err)
-	}
-	got := rcv.events()
-	if len(got) != 2 || got[0].ID != "job-completion/j1" || got[0].Key != "key-j1" || got[0].State != "succeeded" || got[1].State != "failed" {
-		t.Fatalf("deliveries = %+v", got)
-	}
-	refs, _ := json.Marshal(got[0].ResultReference)
-	if !strings.Contains(string(refs), `"r.txt"`) {
-		t.Errorf("result_reference = %s", refs)
-	}
-}
-
 // A fan-out parent that failed waits for its last piece; a failed delivery
 // retries with the same delivery_id after the backoff.
 func TestWebhookWaitsForPiecesAndRetries(t *testing.T) {
 	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
 	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
-	f.targets["parent"] = "agent"
 	parent := finished("parent", contract.StateFailed)
+	parent.CompletionTarget = "agent"
 	parent.FanOut = &contract.FanOutState{Children: []string{"a", "b"}}
 	piece := func(id string, s contract.JobState) contract.Job {
 		return contract.Job{ID: id, State: s, Batch: &contract.BatchState{Parent: "parent"}}
