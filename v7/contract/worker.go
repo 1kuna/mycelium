@@ -55,8 +55,9 @@ type AttemptReport struct {
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
 	Directives []Directive       `json:"directives"`
-	Period     time.Duration     `json:"period"`        // next check-in, measured from queue load
-	Off        string            `json:"off,omitempty"` // host maintenance reason
+	Period     time.Duration     `json:"period"`            // next check-in, measured from queue load
+	Off        string            `json:"off,omitempty"`     // host maintenance reason
+	Leaving    bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
 	Release    *ReleaseTarget    `json:"release,omitempty"`
 	Stale      []AttemptRef      `json:"stale,omitempty"`  // reported attempts the queue does not own: kill and clean
 	Needed     map[string]string `json:"needed,omitempty"` // cache or environment key -> highest class of queued work needing it (the sweep frees production's last)

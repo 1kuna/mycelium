@@ -43,12 +43,13 @@ type Config struct {
 	Clock    contract.Clock
 	Version  string
 	// Upgrade replaces this binary with the release a check-in names. When it
-	// returns nil, Run returns ErrUpgraded and the service manager restarts
-	// the worker, which adopts the running attempts (MY-55). nil: no upgrades.
+	// returns nil, Run returns ErrUpgraded and the caller restarts the worker
+	// (myce re-executes itself), which adopts the running attempts (MY-55).
+	// nil: no upgrades.
 	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
 }
 
-// ErrUpgraded: the binary was replaced; exit and let the service restart it.
+// ErrUpgraded: the binary was replaced; restart into it.
 var ErrUpgraded = errors.New("worker: upgraded; restart to adopt running work")
 
 // firstPeriod is the check-in period before the queue names one: the
@@ -56,7 +57,9 @@ var ErrUpgraded = errors.New("worker: upgraded; restart to adopt running work")
 const firstPeriod = time.Second
 
 // Run is the worker role. It returns when ctx ends, leaving running
-// attempts alive for the next worker process to adopt (MY-55).
+// attempts alive for the next worker process to adopt (MY-55), and with nil
+// once the machine has left the fleet (myce leave) and holds nothing: the
+// service stays down until it is started again, which rejoins.
 func Run(ctx context.Context, cfg Config) error {
 	w, err := newWorker(cfg)
 	if err != nil {
@@ -85,6 +88,7 @@ type worker struct {
 	prevSession string // reported until a check-in carrying it succeeds
 	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
 	upgraded    bool
+	left        bool // the queue says this machine is leaving, and it holds no attempt
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 }
 
@@ -120,6 +124,11 @@ func (w *worker) run(ctx context.Context) error {
 		w.cycle(ctx)
 		if w.upgraded {
 			return ErrUpgraded
+		}
+		if w.left {
+			w.wg.Wait()
+			log.Printf("worker: %s left the fleet", w.cfg.Node.Host)
+			return nil
 		}
 		select {
 		case <-ctx.Done():
@@ -201,6 +210,9 @@ func (w *worker) cycle(ctx context.Context) {
 	w.apply(reply)
 	w.flushLogs(ctx)
 	w.upgrade(ctx, reply.Release)
+	w.mu.Lock()
+	w.left = reply.Leaving && len(w.attempts) == 0
+	w.mu.Unlock()
 }
 
 // upgrade applies a release the queue names once per version. Running work

@@ -3,15 +3,19 @@ package contract
 import "time"
 
 // NodeConfig is one machine's installed configuration, written by package
-// install and read by the queue and worker roles. The token is read from
-// TokenFile (mode 0600), never from this struct's JSON, never logged.
+// install and read by the queue and worker roles. The fleet token is read
+// from the joining file when one is installed, else from Credentials (both
+// mode 0600), never from this struct's JSON, never logged. Both files keep
+// r6.77's formats and paths, so consumers that read an installation (the
+// Python client's from_installed) and existing pinned joining files keep
+// working across the cutover.
 type NodeConfig struct {
-	Host          string        `json:"host"`                  // stable host ID; kept from r6.77 at cutover
-	Roles         []string      `json:"roles"`                 // queue, worker
-	Queue         string        `json:"queue"`                 // queue address for workers and clients
-	Fingerprint   string        `json:"fingerprint,omitempty"` // pinned identity of the queue's TLS endpoint
-	TokenFile     string        `json:"token_file"`
-	StateRoot     string        `json:"state_root"` // v7 state; carries .myce-format = "v7"
+	Host          string        `json:"host"`                   // stable host ID; kept from r6.77 at cutover
+	Roles         []string      `json:"roles"`                  // queue, worker
+	Queue         string        `json:"queue"`                  // queue address for workers and clients
+	Credentials   string        `json:"credentials,omitempty"`  // MYCE_TOKEN="..." lines; unpinned installs
+	JoiningFile   string        `json:"joining_file,omitempty"` // pinned authority: version, fingerprint, token, address
+	StateRoot     string        `json:"state_root"`             // v7 state, beside r6.77's; the queue claims its root with .myce-format = "v7"
 	CacheRoot     string        `json:"cache_root"`
 	NASRoot       string        `json:"nas_root,omitempty"` // checkpoint mirror and shared inputs
 	Role          string        `json:"role,omitempty"`     // node | services | interactive

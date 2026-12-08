@@ -11,7 +11,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,12 +35,14 @@ type Config struct {
 	HTTP                      *http.Client
 }
 
-// Joining is the private joining file (mode 0600): where the queue is, the
-// pinned identity of its TLS endpoint, and the fleet token.
+// Joining is the private joining file (mode 0600) in r6.77's format, so the
+// files consumers and the Python client already hold keep working: the
+// queue's HTTPS address, the pin of its TLS certificate and the fleet token.
 type Joining struct {
-	Queue       string `json:"queue"`
-	Fingerprint string `json:"fingerprint"`
-	Token       string `json:"token,omitempty"`
+	Version     int    `json:"version"`
+	Fingerprint string `json:"fingerprint"` // hex SHA-256 of the queue's certificate (DER)
+	Token       string `json:"token"`
+	Address     string `json:"address,omitempty"`
 }
 
 // Client talks to one queue. It is safe for concurrent use.
@@ -66,7 +68,7 @@ func joining(c *Config) (pin string, err error) {
 		return "", nil
 	}
 	j, err := ReadJoining(c.JoiningFile)
-	c.Queue, c.Token = cmpOr(c.Queue, j.Queue), cmpOr(c.Token, j.Token)
+	c.Queue, c.Token = cmpOr(c.Queue, j.Address), cmpOr(c.Token, j.Token)
 	return j.Fingerprint, err
 }
 
@@ -104,15 +106,15 @@ func Resolve(configPath string, c Config) (*Client, error) {
 			return nil, err
 		}
 		if err == nil {
+			token, installedPin, err := Authority(cfg)
 			if c.Token == "" {
-				data, err := os.ReadFile(cfg.TokenFile)
 				if err != nil {
-					return nil, fmt.Errorf("installed token file unreadable: %w", err)
+					return nil, fmt.Errorf("installed authority unreadable: %w", err)
 				}
-				c.Token = strings.TrimSpace(string(data))
+				c.Token = token
 			}
 			if c.Queue == "" {
-				c.Queue, pin = cfg.Queue, cmpOr(pin, cfg.Fingerprint)
+				c.Queue, pin = cfg.Queue, cmpOr(pin, installedPin)
 			}
 		}
 	}
@@ -150,6 +152,25 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 	return contract.NodeConfig{}, last
 }
 
+// Authority reads an installation's fleet token, and its pin when the
+// installation joined through the pinned endpoint: from the joining file
+// when it names one, else from its credentials file.
+func Authority(cfg contract.NodeConfig) (token, pin string, err error) {
+	if cfg.JoiningFile != "" {
+		j, err := ReadJoining(cfg.JoiningFile)
+		return j.Token, j.Fingerprint, err
+	}
+	if cfg.Credentials == "" {
+		return "", "", errors.New("the installation names no credentials or joining file")
+	}
+	env, err := ReadCredentials(cfg.Credentials)
+	if err == nil && env[contract.EnvToken] == "" {
+		err = errors.New("credentials: no " + contract.EnvToken)
+	}
+	return env[contract.EnvToken], "", err
+}
+
+// ReadJoining reads and checks a joining file.
 func ReadJoining(path string) (Joining, error) {
 	var j Joining
 	data, err := os.ReadFile(path)
@@ -159,14 +180,50 @@ func ReadJoining(path string) (Joining, error) {
 	if err != nil {
 		return j, fmt.Errorf("joining file: %w", err)
 	}
+	if pin, err := hex.DecodeString(j.Fingerprint); j.Version != 1 || err != nil || len(pin) != sha256.Size || j.Token == "" {
+		return j, errors.New("joining file: needs version 1, a hex SHA-256 fingerprint and a token")
+	}
 	return j, nil
 }
 
-// Fingerprint is the pin of a TLS identity: base64 SHA-256 of its public key
-// (curl's --pinnedpubkey sha256// form).
-func Fingerprint(spki []byte) string {
-	sum := sha256.Sum256(spki)
-	return base64.StdEncoding.EncodeToString(sum[:])
+// ReadCredentials reads KEY="value" lines: r6.77's credentials file and
+// the operator's fleet environment file. Values never reach an error.
+func ReadCredentials(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("credentials: %w", err)
+	}
+	env := map[string]string{}
+	for n, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
+		if !ok {
+			return nil, fmt.Errorf("credentials: line %d is not KEY=value", n+1)
+		}
+		v = strings.TrimSpace(v)
+		if u, err := strconv.Unquote(v); err == nil {
+			v = u
+		} else if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
+			v = v[1 : len(v)-1]
+		}
+		env[strings.TrimSpace(k)] = v
+	}
+	return env, nil
+}
+
+// CredentialsText is a credentials file's content.
+func CredentialsText(token, queue string) []byte {
+	return []byte(contract.EnvToken + "=" + strconv.Quote(token) + "\n" + contract.EnvQueue + "=" + strconv.Quote(queue) + "\n")
+}
+
+// Fingerprint is the pin of a TLS identity: hex SHA-256 of its certificate
+// (DER), r6.77's form, which existing joining files hold.
+func Fingerprint(certDER []byte) string {
+	sum := sha256.Sum256(certDER)
+	return hex.EncodeToString(sum[:])
 }
 
 // PinnedTransport trusts exactly the TLS identity with this fingerprint.
@@ -180,8 +237,7 @@ func PinnedTransport(pin string) *http.Transport {
 			if len(raw) == 0 {
 				return errors.New("tls identity: no certificate")
 			}
-			cert, err := x509.ParseCertificate(raw[0])
-			if err != nil || Fingerprint(cert.RawSubjectPublicKeyInfo) != pin {
+			if Fingerprint(raw[0]) != pin {
 				return ErrIdentity
 			}
 			return nil

@@ -59,7 +59,7 @@ type Running struct {
 // start builds the queue, API and workers from the shared assemblies
 // (NewQueue, RunWorker) with fake inventory and the dev clock.
 func start(o Options) (Running, error) {
-	n, err := NewQueue(QueueConfig{Root: filepath.Join(o.Root, "queue"), Clock: o.Clock, Retention: core.DefaultFileRetention,
+	n, err := NewQueue(QueueConfig{DB: filepath.Join(o.Root, "queue", "queue.db"), Clock: o.Clock, Retention: core.DefaultFileRetention,
 		NotifyAllow: []string{"127.0.0.0/8", "::1"}, API: api.Options{Token: o.Token, Dev: o.Dev, Release: Version}})
 	if err != nil {
 		return Running{}, err

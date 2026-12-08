@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"flag"
@@ -16,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -65,26 +62,27 @@ func roleExit(stderr io.Writer, err error) int {
 	return 1
 }
 
-// node reads the installed configuration and its token. extra adds a
-// role's own flags.
-func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeConfig, string, error) {
+// node reads the installed configuration, its fleet token and its pin (set
+// when the machine reaches the queue through the pinned endpoint). extra
+// adds a role's own flags.
+func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeConfig, string, string, error) {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	config := f.String("config", "", "installed config (default: the installed "+name+")")
 	if extra != nil {
 		extra(f)
 	}
 	if err := f.Parse(args); err != nil {
-		return contract.NodeConfig{}, "", err
+		return contract.NodeConfig{}, "", "", err
 	}
 	n, err := client.ReadInstalled(*config)
 	if err != nil {
-		return n, "", err
+		return n, "", "", err
 	}
-	data, err := os.ReadFile(n.TokenFile)
+	token, pin, err := client.Authority(n)
 	if err != nil {
-		return n, "", fmt.Errorf("token file unreadable: %w", err)
+		return n, "", "", fmt.Errorf("installed authority unreadable: %w", err)
 	}
-	return n, strings.TrimSpace(string(data)), nil
+	return n, token, pin, nil
 }
 
 // queueRole serves the queue: plain HTTP on Listen for this machine, and
@@ -93,7 +91,7 @@ func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeC
 func queueRole(args []string) error {
 	var hook string
 	var allow []string
-	n, token, err := node(args, "queue", func(f *flag.FlagSet) {
+	n, token, _, err := node(args, "queue", func(f *flag.FlagSet) {
 		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start)")
 		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat)", func(v string) error {
 			allow = append(allow, v)
@@ -106,22 +104,18 @@ func queueRole(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	root := filepath.Dir(n.DB)
-	cfg := dev.QueueConfig{Root: root, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
+	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
 	q, err := dev.NewQueue(cfg)
 	if err != nil {
 		return err
 	}
 	defer q.Close()
-	key, err := joiningKey(filepath.Join(root, "joining.key"))
+	cert, pin, err := install.LoadIdentity(install.IdentityPath(root))
 	if err != nil {
 		return err
 	}
-	cert, pin, err := install.Identity(key)
-	if err != nil {
-		return err
-	}
-	join, fleet := install.Handlers(q.Queue, key, token) // they need the open queue
+	join, fleet := install.Handlers(q.Queue, pin, token) // they need the open queue
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet = pin, join, fleet
 	handler := q.HandlerWith(o)
@@ -160,38 +154,21 @@ func queueRole(args []string) error {
 	}
 }
 
-// joiningKey is the queue's Ed25519 joining identity, made once.
-func joiningKey(path string) ([]byte, error) {
-	if key, err := os.ReadFile(path); err == nil {
-		return key, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	_, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	seed := key.Seed()
-	if err := os.WriteFile(path, seed, 0o600); err != nil {
-		return nil, err
-	}
-	return seed, nil
-}
-
 // workerRole runs this machine's worker against the queue its install
 // names, through the pinned TLS identity when one is installed. A release
-// the queue names is fetched, verified and swapped in; the service manager
-// restarts the worker, which adopts the running attempts (MY-55).
+// the queue names is fetched, verified and swapped in, and the worker
+// re-executes itself in place (same process, same service), adopting the
+// running attempts (MY-55). It returns nil once the machine has left.
 func workerRole(args []string) error {
-	n, token, err := node(args, "worker", nil)
+	n, token, pin, err := node(args, "worker", nil)
 	if err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	hc := &http.Client{Transport: http.DefaultTransport}
-	if n.Fingerprint != "" {
-		hc.Transport = client.PinnedTransport(n.Fingerprint)
+	if pin != "" {
+		hc.Transport = client.PinnedTransport(pin)
 	}
 	c, err := client.New(client.Config{Queue: n.Queue, Token: token, HTTP: hc})
 	if err != nil {
@@ -214,7 +191,8 @@ func workerRole(args []string) error {
 	err = dev.RunWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
 		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Upgrade: upgrade})
 	if errors.Is(err, worker.ErrUpgraded) {
-		return nil // exit cleanly; the service starts the new binary
+		stop()
+		return syscall.Exec(exe, os.Args, os.Environ())
 	}
 	return err
 }

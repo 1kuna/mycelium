@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -25,7 +26,17 @@ type cgroupGroup struct {
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
 // enabled controllers), then enables the controllers attempts use.
 func setupSlice(slice string) (string, error) {
-	if !filepath.IsAbs(slice) {
+	if strings.HasSuffix(slice, ".service") {
+		// The installed worker's own unit: systemd delegates its cgroup and
+		// runs the worker in the "worker" subgroup (DelegateSubgroup).
+		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", slice).Output()
+		group := strings.TrimSpace(string(out))
+		if err != nil || group == "" {
+			return "", fmt.Errorf("runtime: the cgroup of %s is unknown: %v", slice, err)
+		}
+		slice = group
+	}
+	if !filepath.IsAbs(slice) || !strings.HasPrefix(slice, cgroupRoot+"/") {
 		slice = filepath.Join(cgroupRoot, slice)
 	}
 	if _, err := os.Stat(filepath.Join(slice, "cgroup.controllers")); err != nil {

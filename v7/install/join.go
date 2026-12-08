@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,31 +32,70 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Identity is the queue's joining identity: a self-signed TLS certificate
-// from its Ed25519 key, and the fingerprint invites pin. Trust comes only
-// from that pin; discovery merely finds addresses.
-func Identity(signingKey []byte) (tls.Certificate, string, error) {
-	var key ed25519.PrivateKey
-	switch len(signingKey) {
-	case ed25519.SeedSize:
-		key = ed25519.NewKeyFromSeed(signingKey)
-	case ed25519.PrivateKeySize:
-		key = ed25519.PrivateKey(signingKey)
-	default:
-		return tls.Certificate{}, "", errors.New("joining identity key must be an Ed25519 seed or private key")
+// IdentityPath is where a queue keeps its joining identity, in its state
+// root beside the database.
+func IdentityPath(stateRoot string) string {
+	return filepath.Join(stateRoot, "joining", "identity.json")
+}
+
+// identityFile is the queue's joining identity in r6.77's format (PEM
+// certificate and PKCS#8 key), so the cutover carries it over and every
+// existing pin keeps matching.
+type identityFile struct {
+	Certificate []byte `json:"certificate"`
+	Key         []byte `json:"key"`
+}
+
+// LoadIdentity reads the queue's joining identity, making a self-signed
+// Ed25519 one the first time, and returns it with the pin invites carry:
+// the hex SHA-256 of the certificate. Trust comes only from that pin;
+// discovery merely finds addresses.
+func LoadIdentity(path string) (tls.Certificate, string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		data, err = newIdentity(path)
+	}
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	var f identityFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("joining identity: %w", err)
+	}
+	cert, err := tls.X509KeyPair(f.Certificate, f.Key)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("joining identity: %w", err)
+	}
+	return cert, client.Fingerprint(cert.Certificate[0]), nil
+}
+
+func newIdentity(path string) ([]byte, error) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
 	}
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "mycelium queue"},
 		NotBefore: time.Unix(0, 0), NotAfter: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return nil, err
 	}
-	cert, err := x509.ParseCertificate(der)
+	pk, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return nil, err
 	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: cert}, client.Fingerprint(cert.RawSubjectPublicKeyInfo), nil
+	data, err := json.Marshal(identityFile{
+		Certificate: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		Key:         pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk}),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	return data, writeFile(path, data, 0o600)
 }
 
 // invite is the stored form of a one-use ticket: only its digest is kept.
@@ -79,9 +119,9 @@ type Invitation struct {
 // Handlers serves /api/invites and /api/invites/redeem (join) and
 // /api/fleet/* (fleet). Package api authenticates every route but redeem;
 // redeem hands out the fleet token only for an unused, unexpired ticket,
-// over the pinned TLS identity built from signingKey.
-func Handlers(q contract.Queue, signingKey []byte, token string) (join, fleet http.Handler) {
-	_, pin, idErr := Identity(signingKey)
+// over the pinned TLS identity whose pin is pin (or plain HTTP from this
+// machine itself).
+func Handlers(q contract.Queue, pin, token string) (join, fleet http.Handler) {
 	var mu sync.Mutex // one redeem at a time: a ticket is used exactly once
 	jm := http.NewServeMux()
 	jm.HandleFunc("POST /api/invites", func(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +131,7 @@ func Handlers(q contract.Queue, signingKey []byte, token string) (join, fleet ht
 		if !decode(w, r, &req) {
 			return
 		}
-		if idErr != nil {
+		if pin == "" {
 			apiError(w, 500, "request_failed", "the queue has no joining identity")
 			return
 		}
@@ -119,6 +159,11 @@ func Handlers(q contract.Queue, signingKey []byte, token string) (join, fleet ht
 			Host   string `json:"host"`
 		}
 		if !decode(w, r, &req) {
+			return
+		}
+		if host, _, _ := net.SplitHostPort(r.RemoteAddr); r.TLS == nil && !isLoopback(host) {
+			// The reply is the fleet token: never in cleartext on the network.
+			apiError(w, 403, "invite_needs_tls", "redeem invites over the queue's pinned HTTPS endpoint")
 			return
 		}
 		mu.Lock()
@@ -262,12 +307,12 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	s := Plan(l, contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop()}, "")
+	s := Plan(l, contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop()})
 	addr, token, err := redeem(ctx, *queue, *pin, *ticket, s.Node.Host)
 	if err != nil {
 		return err
 	}
-	s.Node.Queue, s.Node.Fingerprint, s.Token = addr, *pin, token
+	s.Authorize(addr, token, *pin)
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}

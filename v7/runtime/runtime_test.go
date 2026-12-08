@@ -299,22 +299,49 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	}
 }
 
-// The token file is unreadable from a sandboxed attempt and from a plain one.
-func TestTokenFileUnreadable(t *testing.T) {
+// After an in-place cutover a worker's role folder holds r6.77's
+// credentials and state beside v7's, and a co-installed queue keeps its
+// token and joining identity next door. No attempt, sandboxed or plain,
+// reads any of them; a plain attempt still reads the worker's own state
+// (its environments live there).
+func TestFleetCredentialsUnreadable(t *testing.T) {
 	if len(Sandboxes()) == 0 {
 		t.Skip("no sandbox tool on this host (bubblewrap, Landlock or Seatbelt)")
 	}
-	secretDir, _ := filepath.EvalSymlinks(t.TempDir())
-	token := filepath.Join(secretDir, "token")
-	os.WriteFile(token, []byte("fleet-secret"), 0o600)
+	base, _ := filepath.EvalSymlinks(t.TempDir())
+	installed := filepath.Join(base, "mycelium")
+	stateRoot := filepath.Join(installed, "worker", "v7")
+	secrets := map[string]string{
+		filepath.Join(installed, "worker", "credentials.json"):              "MYCE_TOKEN=worker-cred-secret",
+		filepath.Join(installed, "worker", "joining.json"):                  `{"token":"joining-secret"}`,
+		filepath.Join(installed, "worker", "state", "myce.db"):              "legacy-db-secret",
+		filepath.Join(installed, "queue", "credentials.json"):               "MYCE_TOKEN=queue-cred-secret",
+		filepath.Join(installed, "queue", "v7", "joining", "identity.json"): "identity-key-secret",
+		filepath.Join(base, "fleet.env"):                                    "MYCE_TOKEN=fleet-env-secret",
+	}
+	for path, body := range secrets {
+		os.MkdirAll(filepath.Dir(path), 0o700)
+		os.WriteFile(path, []byte(body), 0o600)
+	}
+	tool := filepath.Join(stateRoot, "cache", "environments", "tool.txt")
+	os.MkdirAll(filepath.Dir(tool), 0o700)
+	os.WriteFile(tool, []byte("tool-ok"), 0o600)
+	r := New(Config{StateRoot: stateRoot, Hide: []string{installed, filepath.Join(base, "fleet.env")}})
 	for _, isolation := range []string{"sandboxed", "unsandboxed"} {
 		t.Run(isolation, func(t *testing.T) {
+			s := spec(t, "")
+			root := filepath.Join(stateRoot, "attempts", s.Ref.Job)
+			s.Dirs = contract.AttemptDirs{Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"), Checkpoint: filepath.Join(root, "checkpoint"), Scratch: filepath.Join(root, "scratch")}
+			script := ""
+			for path := range secrets {
+				script += fmt.Sprintf("cat %q; ", path)
+			}
+			s.Command = []string{"/bin/sh", "-c", script + fmt.Sprintf("cat %q; echo; echo done", tool)}
 			var logs logBuf
-			s := spec(t, fmt.Sprintf(`cat %q; ls %q; echo done`, token, secretDir))
 			s.Isolation, s.Logs = isolation, &logs
-			e := waitExitOf(t, start(t, New(Config{TokenFile: token}), s), 20*time.Second)
+			e := waitExitOf(t, start(t, r, s), 20*time.Second)
 			out := logs.String()
-			if strings.Contains(out, "fleet-secret") || strings.Contains(out, "\ntoken\n") || !strings.Contains(out, "done") {
+			if strings.Contains(out, "secret") || !strings.Contains(out, "done") || isolation == "unsandboxed" && !strings.Contains(out, "tool-ok") {
 				t.Fatalf("exit %+v, output %q", e, out)
 			}
 		})
@@ -438,11 +465,12 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 	os.MkdirAll(filepath.Join(root, "etc", "ssl"), 0o700)
 	os.MkdirAll(filepath.Join(root, "usr"), 0o700)
 	token := filepath.Join(secret, "token")
-	if got := hideTargets(token, []string{filepath.Join(root, "work")}); !slices.Equal(got, []string{secret}) {
+	if got := hideTargets([]string{secret}, []string{filepath.Join(root, "work")}); !slices.Equal(got, []string{secret}) {
 		t.Fatalf("hide %v", got)
 	}
-	// The attempt's folder under the token's folder hides the file alone.
-	if got := hideTargets(token, []string{filepath.Join(secret, "attempt")}); !slices.Equal(got, []string{token}) {
+	// A kept folder inside a hidden one hides its siblings, not it.
+	os.MkdirAll(filepath.Join(secret, "attempt"), 0o700)
+	if got := hideTargets([]string{secret}, []string{filepath.Join(secret, "attempt")}); !slices.Equal(got, []string{token}) {
 		t.Fatalf("hide %v", got)
 	}
 	got := excludeHidden([]string{root}, []string{secret})

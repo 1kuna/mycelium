@@ -7,10 +7,13 @@ package install
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -88,10 +91,17 @@ func (l Layout) base() string {
 	return filepath.Join(l.Root, l.Home, ".local", "share", "mycelium", l.Role)
 }
 
-func (l Layout) Config() string    { return filepath.Join(l.base(), "config.json") }
-func (l Layout) Binary() string    { return filepath.Join(l.base(), "myce") }
-func (l Layout) TokenFile() string { return filepath.Join(l.base(), "token") }
-func (l Layout) State() string     { return filepath.Join(l.base(), "state") }
+func (l Layout) Config() string { return filepath.Join(l.base(), "config.json") }
+func (l Layout) Binary() string { return filepath.Join(l.base(), "myce") }
+
+// Credentials and JoiningFile keep r6.77's paths and formats: the cutover
+// swaps the install in place and consumers keep reading them unchanged.
+func (l Layout) Credentials() string { return filepath.Join(l.base(), "credentials.json") }
+func (l Layout) JoiningFile() string { return filepath.Join(l.base(), "joining.json") }
+
+// State is v7's own state root. r6.77 keeps its state (the queue's database
+// included) in "state" beside it, untouched until the rollback window closes.
+func (l Layout) State() string { return filepath.Join(l.base(), "v7") }
 
 // Unit keeps r6.77's unit names, so the cutover replaces units in place.
 func (l Layout) Unit() string {
@@ -118,11 +128,14 @@ var Service = func(ctx context.Context, name string, args ...string) error {
 	return nil
 }
 
-// Setup is one role's installation: its node configuration and token.
+// Setup is one role's installation: its node configuration, the fleet
+// token and, for a machine that reaches the queue through its pinned
+// endpoint, the pin.
 type Setup struct {
 	Layout
-	Node  contract.NodeConfig
-	Token string
+	Node       contract.NodeConfig
+	Token, Pin string
+	Identity   string // queue: r6.77's joining identity, carried over so existing pins keep matching
 }
 
 func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -141,6 +154,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if role == "queue" {
 		f.StringVar(&n.Listen, "listen", "127.0.0.1:7331", "address the queue serves on")
 		f.StringVar(&n.JoiningListen, "joining-listen", ":7332", "pinned TLS address other machines join and work through")
+		f.StringVar(&n.DB, "db", "", "the queue database: an imported r6.77 state's queue.db (default: the role's v7 state root)")
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
@@ -160,24 +174,37 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	token := os.Getenv(contract.EnvToken)
-	if token == "" {
-		if old, err := os.ReadFile(l.TokenFile()); err == nil {
-			token = strings.TrimSpace(string(old))
-		}
-	}
+	prev := readPrevious(l.Config())
+	token, pin := prev.authority()
+	token = cmpOr(os.Getenv(contract.EnvToken), token)
 	if token == "" {
 		return errors.New("install needs the fleet token in MYCE_TOKEN (or join with an invite line from myce invite)")
 	}
 	if role == "queue" {
-		*queue = "http://" + n.Listen
+		*queue, pin = "http://"+n.Listen, ""
 	}
+	*queue = cmpOr(*queue, prev.Queue)
 	if *queue == "" {
 		return errors.New("install worker needs --queue or MYCE_QUEUE (or join with an invite line from myce invite)")
 	}
-	n.Queue, n.NASRoot = *queue, *nas
-	n.Personal = n.Personal || !isSet(f, "personal") && laptop()
-	s := Plan(l, n, token)
+	if !strings.HasPrefix(*queue, "https://") {
+		pin = ""
+	}
+	n.NASRoot = *nas
+	if role == "queue" && n.DB == "" && !prev.legacy {
+		n.DB = prev.DB // a reinstall keeps the database it serves
+	}
+	n.Personal = n.Personal || !isSet(f, "personal") && (prev.Personal || laptop())
+	s := Plan(l, n)
+	s.Authorize(*queue, token, pin)
+	if role == "queue" && prev.legacy {
+		// The r6.77 queue's work lives in its database; v7 starts from the
+		// staged import of it, never from an empty authority beside it.
+		if _, err := os.Stat(s.Node.DB); err != nil {
+			return fmt.Errorf("this machine runs an r6.77 queue: import its state into %s first (docs/v7/spec.md §6.1), or pass --db with the staged import: %w", s.Node.DB, err)
+		}
+		s.Identity = filepath.Join(prev.DB+".joining", "identity.json")
+	}
 	if *dry {
 		_, err := fmt.Fprint(stdout, s.Describe())
 		return err
@@ -189,35 +216,87 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	return err
 }
 
-// Plan completes a node configuration for the layout: the host ID it
-// already had (or the hostname), and every path.
-func Plan(l Layout, n contract.NodeConfig, token string) Setup {
-	if old, err := client.ReadInstalled(l.Config()); err == nil && old.Host != "" {
-		n.Host = old.Host
+// previous is what an earlier install left at the config path: a v7
+// NodeConfig or r6.77's service config, which share these keys.
+type previous struct {
+	Host        string `json:"host"`
+	HostID      string `json:"host_id"` // r6.77's host ID
+	Queue       string `json:"queue"`
+	Credentials string `json:"credentials"`
+	Environment string `json:"environment_file"` // r6.77: the operator's fleet environment file
+	JoiningFile string `json:"joining_file"`
+	DB          string `json:"db"`
+	StateDir    string `json:"state_dir"` // r6.77 only
+	Personal    bool   `json:"personal"`
+	legacy      bool
+}
+
+func readPrevious(path string) previous {
+	var p previous
+	if data, err := os.ReadFile(path); err != nil || json.Unmarshal(data, &p) != nil {
+		return previous{}
 	}
+	p.legacy = p.StateDir != "" // every r6.77 config names its state directory
+	p.Host = cmpOr(p.Host, p.HostID)
+	return p
+}
+
+// authority is the previous install's fleet token and pin, read where that
+// install keeps them (r6.77's order: joining file, fleet environment file,
+// credentials), so its credentials alone can drive an in-place swap.
+func (p previous) authority() (token, pin string) {
+	cfg := contract.NodeConfig{JoiningFile: p.JoiningFile, Credentials: p.Credentials}
+	if p.JoiningFile == "" && p.Environment != "" {
+		cfg.Credentials = p.Environment
+	}
+	token, pin, _ = client.Authority(cfg)
+	return token, pin
+}
+
+// Plan completes a node configuration for the layout: the host ID it
+// already had (r6.77's included, or the hostname), and every path.
+func Plan(l Layout, n contract.NodeConfig) Setup {
+	n.Host = cmpOr(readPrevious(l.Config()).Host, n.Host)
 	if n.Host == "" {
 		n.Host, _ = os.Hostname()
 	}
-	n.TokenFile, n.StateRoot = l.TokenFile(), l.State()
+	n.StateRoot = l.State()
 	n.CacheRoot = filepath.Join(l.State(), "cache")
-	if l.Role == "queue" {
+	if l.Role == "queue" && n.DB == "" {
 		n.DB = filepath.Join(l.State(), "queue.db")
 	}
-	return Setup{Layout: l, Node: n, Token: token}
+	if l.Role == "worker" && l.OS == "linux" && n.Slice == "" {
+		// Attempts live in the worker unit's delegated cgroup, beside the
+		// worker's own subgroup; KillMode=process keeps them across restarts.
+		n.Slice = filepath.Base(l.Unit())
+	}
+	return Setup{Layout: l, Node: n}
+}
+
+// Authorize sets where the machine reaches the queue and its credential: a
+// joining file when it reaches the queue through the pinned endpoint, else
+// a credentials file.
+func (s *Setup) Authorize(queue, token, pin string) {
+	s.Node.Queue, s.Token, s.Pin = queue, token, pin
+	s.Node.Credentials, s.Node.JoiningFile = s.Credentials(), ""
+	if pin != "" {
+		s.Node.Credentials, s.Node.JoiningFile = "", s.JoiningFile()
+	}
 }
 
 func (s Setup) Describe() string {
 	return fmt.Sprintf("%s %s: queue %s\n  config %s\n  token  %s (0600)\n  binary %s\n  unit   %s\n",
-		s.Role, s.Node.Host, s.Node.Queue, s.Config(), s.TokenFile(), s.Binary(), s.Unit())
+		s.Role, s.Node.Host, s.Node.Queue, s.Config(), cmpOr(s.Node.JoiningFile, s.Node.Credentials), s.Binary(), s.Unit())
 }
 
-// Apply writes the binary, token, configuration and unit, then (without a
-// root override) loads the unit so the role starts now and at login.
+// Apply writes the binary, credential, configuration and unit, then
+// (without a root override) loads the unit so the role starts now. The
+// queue claims its own state root when it opens it (MY-03).
 func (s Setup) Apply(ctx context.Context) error {
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
 	}
-	if err := writeFile(s.TokenFile(), []byte(s.Token+"\n"), 0o600); err != nil {
+	if err := s.writeAuthority(); err != nil {
 		return err
 	}
 	if err := copyBinary(s.Binary()); err != nil {
@@ -226,13 +305,50 @@ func (s Setup) Apply(ctx context.Context) error {
 	if err := writeJSON(s.Config(), s.Node); err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(s.State(), ".myce-format"), []byte(contract.StateFormat+"\n"), 0o600); err != nil {
+	if err := s.carryIdentity(); err != nil {
 		return err
 	}
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
 		return err
 	}
 	return s.start(ctx)
+}
+
+// writeAuthority writes the joining file or the credentials file. A joining
+// file that already says the same is left as it is (r6.77 keeps fields of
+// its own there).
+func (s Setup) writeAuthority() error {
+	if s.Node.JoiningFile == "" {
+		return writeFile(s.Node.Credentials, client.CredentialsText(s.Token, s.Node.Queue), 0o600)
+	}
+	j := client.Joining{Version: 1, Fingerprint: s.Pin, Token: s.Token, Address: s.Node.Queue}
+	if old, err := client.ReadJoining(s.Node.JoiningFile); err == nil && old == j {
+		return nil
+	}
+	return writeJSON(s.Node.JoiningFile, j)
+}
+
+// carryIdentity copies r6.77's joining identity into the v7 queue's state
+// root, once, so the queue keeps the certificate existing pins name.
+func (s Setup) carryIdentity() error {
+	if s.Identity == "" {
+		return nil
+	}
+	dst := IdentityPath(filepath.Dir(s.Node.DB))
+	if _, err := os.Stat(dst); err == nil {
+		return nil
+	}
+	data, err := os.ReadFile(s.Identity)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // r6.77 never served its joining endpoint: nothing is pinned
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	return writeFile(dst, data, 0o600)
 }
 
 // copyBinary puts this executable at dest, replacing it atomically.
@@ -259,22 +375,37 @@ func (s Setup) command() string {
 }
 
 // UnitText is the systemd user unit or launchd agent for the role.
+//
+// A worker exits cleanly once it has left the fleet and holds nothing (myce
+// leave, the menu-bar Off), and a clean exit keeps the service down until it
+// is started again; anything else restarts it. An upgrade re-executes the
+// worker in place, so it needs no restart from the service manager.
 func (s Setup) UnitText() string {
 	log := filepath.Join(filepath.Dir(s.Config()), "service.log")
 	if s.OS == "linux" {
 		extra := ""
-		if s.Role == "worker" { // the worker owns attempt cgroups and its stop path
-			extra = "Delegate=memory cpu\nKillMode=mixed\nTimeoutStopSec=45s\n"
+		if s.Role == "worker" {
+			// The worker runs in the unit's "worker" subgroup and puts each
+			// attempt in a cgroup beside it. Stopping or restarting the worker
+			// signals only the worker; attempts keep running for the next
+			// worker process to adopt (MY-55).
+			extra = "Delegate=memory cpu\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
 		}
-		return fmt.Sprintf("[Unit]\nDescription=Mycelium %s\nAfter=network-online.target\n\n[Service]\nExecStart=%q %s --config %q\nRestart=always\nRestartSec=1\n%s\n[Install]\nWantedBy=default.target\n",
+		return fmt.Sprintf("[Unit]\nDescription=Mycelium %s\nAfter=network-online.target\n\n[Service]\nExecStart=%q %s --config %q\nRestart=on-failure\nRestartSec=1\n%s\n[Install]\nWantedBy=default.target\n",
 			s.Role, s.Binary(), s.command(), s.Config(), extra)
+	}
+	// SuccessfulExit implies RunAtLoad. A personal machine, which its owner's
+	// switch starts, doesn't start at login and restarts only after a crash.
+	life := `<key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>`
+	if s.Node.Personal {
+		life = `<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>`
 	}
 	esc := func(v string) string { return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(v) }
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>Label</key><string>local.mycelium.` + s.Role + `</string><key>ProgramArguments</key><array><string>` +
 		esc(s.Binary()) + `</string><string>` + s.command() + `</string><string>--config</string><string>` + esc(s.Config()) +
-		`</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>` + esc(log) +
+		`</string></array>` + life + `<key>StandardOutPath</key><string>` + esc(log) +
 		`</string><key>StandardErrorPath</key><string>` + esc(log) + "</string></dict></plist>\n"
 }
 
@@ -282,15 +413,22 @@ func (s Setup) start(ctx context.Context) error {
 	if s.Root != "" {
 		return nil
 	}
+	unit := filepath.Base(s.Unit())
 	if s.OS == "linux" {
-		if err := Service(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
-			return err
+		for _, args := range [][]string{{"daemon-reload"}, {"enable", unit}, {"restart", "--no-block", unit}} {
+			// restart, not start: an in-place install replaces the running process.
+			if err := Service(ctx, "systemctl", append([]string{"--user"}, args...)...); err != nil {
+				return err
+			}
 		}
-		return Service(ctx, "systemctl", "--user", "enable", "--now", "--no-block", filepath.Base(s.Unit()))
+		return nil
 	}
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	_ = Service(ctx, "launchctl", "bootout", domain+"/local.mycelium."+s.Role) // not loaded is fine
-	return Service(ctx, "launchctl", "bootstrap", domain, s.Unit())
+	if err := Service(ctx, "launchctl", "bootstrap", domain, s.Unit()); err != nil {
+		return err
+	}
+	return Service(ctx, "launchctl", "kickstart", domain+"/local.mycelium."+s.Role) // a personal agent has no RunAtLoad
 }
 
 func (l Layout) stop(ctx context.Context) error {
@@ -325,7 +463,7 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if *role == "worker" {
 		c, err := client.FromInstalled(l.Config())
 		if err == nil {
-			_, err = c.Leave(ctx, cfg.Host, *now)
+			err = drain(ctx, c, cfg.Host, *now, stdout)
 		}
 		if err != nil {
 			return fmt.Errorf("leave before uninstall: %w", err)
@@ -334,11 +472,48 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := l.stop(ctx); err != nil {
 		return err
 	}
-	if err := errors.Join(os.Remove(l.Unit()), os.RemoveAll(l.base())); err != nil {
+	// Remove what install wrote, never r6.77's state beside it (its
+	// database stays for rollback, MY-28).
+	var errs []error
+	for _, path := range []string{l.Unit(), l.Binary(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")} {
+		if err := os.Remove(path); path != "" && err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	errs = append(errs, os.RemoveAll(cfg.StateRoot))
+	if err := errors.Join(errs...); err != nil {
 		return err
 	}
+	os.Remove(l.base()) // only when nothing else is left in it
 	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
 	return err
+}
+
+// drain leaves and waits until the queue holds no attempt from this
+// machine: every result and checkpoint it ran is accepted and released, so
+// removing its state loses nothing.
+func drain(ctx context.Context, c *client.Client, host string, now bool, stdout io.Writer) error {
+	waiting, err := c.Leave(ctx, host, now)
+	if err != nil {
+		return err
+	}
+	if waiting {
+		fmt.Fprintln(stdout, "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)")
+	}
+	for {
+		var st contract.HostState
+		if err := c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(host)+"/maintenance", nil, &st); err != nil {
+			return err
+		}
+		if len(st.Running) == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // leaveCmd stops new work on a machine and moves its running work.

@@ -28,7 +28,7 @@ import (
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	Root        string // state root: the database and the file store
+	DB          string // the queue database; the file store sits beside it
 	Clock       contract.Clock
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
 	NASRoot     string        // accepted checkpoints are mirrored here, when set
@@ -45,15 +45,16 @@ type QueueNode struct {
 	cfg     QueueConfig
 }
 
-// NewQueue opens the queue database and file store under cfg.Root.
+// NewQueue opens the queue database at cfg.DB and the file store beside it.
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
-	if err := os.MkdirAll(cfg.Root, 0o700); err != nil {
+	root := filepath.Dir(cfg.DB)
+	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
 	n := &QueueNode{cfg: cfg}
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
-	blobs, err := files.OpenStore(cfg.Root, 0, files.OnStored(func(ref contract.FileRef) {
+	blobs, err := files.OpenStore(root, 0, files.OnStored(func(ref contract.FileRef) {
 		if n.Queue != nil {
 			n.Queue.FileStored(ctx, ref)
 		}
@@ -62,7 +63,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, err
 	}
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(cfg.Root, "queue.db"), Clock: cfg.Clock, Blobs: blobs,
+		DB: cfg.DB, Clock: cfg.Clock, Blobs: blobs,
 		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
@@ -190,9 +191,14 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			return err
 		}
 	}
-	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, TokenFile: n.TokenFile})
-	sweeper := files.NewSweeper()
 	home, _ := os.UserHomeDir()
+	// Attempts never read what any installed role keeps (its config,
+	// credentials, joining file and identity, a co-installed queue's
+	// database) nor the operator's fleet secrets (MY-23); this worker's own
+	// state root stays theirs.
+	hide := []string{filepath.Join(home, ".local", "share", "mycelium"), filepath.Join(home, ".config", "myce"), n.Credentials, n.JoiningFile}
+	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: hide})
+	sweeper := files.NewSweeper()
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
 	return worker.Run(ctx, worker.Config{

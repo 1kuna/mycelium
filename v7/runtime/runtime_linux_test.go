@@ -51,7 +51,7 @@ func TestLandlockConfinement(t *testing.T) {
 	token := secretDir + "/token"
 	os.WriteFile(token, []byte("fleet-secret"), 0o600)
 	exe, _ := os.Executable()
-	r := &Runner{cfg: Config{TokenFile: token}}
+	r := &Runner{cfg: Config{Hide: []string{token}}}
 	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
 	script := `cat ` + token + `; touch /var/tmp/landlock-escape-$$ && echo wrote-outside; perl -e 'use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or die "socket denied\n"; print "socket ok\n"'; echo done`
 	for _, c := range []struct{ isolation, want, refuse string }{

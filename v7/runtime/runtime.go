@@ -35,8 +35,13 @@ import (
 // Config is the runner's installed configuration.
 type Config struct {
 	StateRoot string // the worker's state root (custody records are the worker's own)
-	Slice     string // Linux worker cgroup slice; "" on macOS
-	TokenFile string // made unreachable to jobs
+	// Slice is the Linux worker's delegated cgroup: a cgroup v2 path, or a
+	// systemd user unit (name.service) whose cgroup it is. "" on macOS.
+	Slice string
+	// Hide is what attempts never read: credentials and the roots that hold
+	// them. A hidden root keeps open what attempts use inside it: the state
+	// root, their own folders and grants, and this executable.
+	Hide []string
 }
 
 // Runner is the platform runner. It implements contract.Runner.

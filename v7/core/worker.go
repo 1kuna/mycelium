@@ -121,7 +121,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		reply.Period = busyPeriod
 	}
 	m.period = reply.Period
-	reply.Off, reply.Needed = m.rec.Off, q.needed
+	reply.Off, reply.Leaving, reply.Needed = m.rec.Off, m.rec.Leaving, q.needed
 	if t, ok := q.fleet.Targets[m.rec.Inventory.Kind.OS+"/"+m.rec.Inventory.Kind.Arch]; ok {
 		reply.Release = &t
 	}

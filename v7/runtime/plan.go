@@ -187,7 +187,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		read = append(read, exe, planPath(s.Dirs.Root))
 		pol.Read = canonicalAll(compact(read))
 	}
-	pol.Hide = hideTargets(canonical(cfg.TokenFile), append(slices.Clone(pol.Write), pol.Read...))
+	pol.Hide = hideTargets(canonicalAll(cfg.Hide), canonicalAll(append(append([]string{cfg.StateRoot, exe}, pol.Write...), pol.Read...)))
 	p.Policy = pol
 	return p, nil
 }
@@ -226,19 +226,37 @@ func deviceEnv(devices []contract.Device, renumber bool) map[string]string {
 	return env
 }
 
-// hideTargets is what attempts must never read: the token file's folder
-// (other worker secrets sit beside it), or the file alone when that folder
-// is a broad root or holds something the attempt is granted.
-func hideTargets(token string, granted []string) []string {
-	if token == "" {
-		return nil
+// hideTargets is what attempts must never read: each hidden path, or, for a
+// folder that holds something attempts use, each of its entries that holds
+// nothing they use (recursively). A hidden path never contains a kept one,
+// so every enforcer hides exactly these paths.
+func hideTargets(hidden, keep []string) []string {
+	var out []string
+	var visit func(path string)
+	visit = func(path string) {
+		if slices.ContainsFunc(keep, func(k string) bool { return within(k, path) }) {
+			return // kept, or inside something kept
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return
+		}
+		if !slices.ContainsFunc(keep, func(k string) bool { return within(path, k) }) {
+			out = append(out, path)
+			return
+		}
+		if !info.IsDir() {
+			return
+		}
+		entries, _ := os.ReadDir(path)
+		for _, e := range entries {
+			visit(filepath.Join(path, e.Name()))
+		}
 	}
-	dir := filepath.Dir(token)
-	home, _ := os.UserHomeDir()
-	if dir == "/" || dir == canonical(home) || slices.ContainsFunc(granted, func(g string) bool { return within(dir, g) }) {
-		return []string{token}
+	for _, h := range hidden {
+		visit(h)
 	}
-	return []string{dir}
+	return compact(out)
 }
 
 // excludeHidden rewrites grants so none covers a hidden path: a grant that

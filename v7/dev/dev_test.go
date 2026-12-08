@@ -90,3 +90,21 @@ type recorder struct {
 func (r *recorder) Header() http.Header         { return r.header }
 func (r *recorder) Write(b []byte) (int, error) { return len(b), nil }
 func (r *recorder) WriteHeader(s int)           { r.status = s }
+
+// The queue opens the database its install names, whatever its file name
+// (a staged cutover import), never a fresh queue.db beside it.
+func TestQueueOpensTheConfiguredDatabase(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "imported.db")
+	n, err := NewQueue(QueueConfig{DB: db, Clock: contract.SystemClock{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Close()
+	if _, err := os.Stat(db); err != nil {
+		t.Fatalf("configured database not opened: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "queue.db")); !os.IsNotExist(err) {
+		t.Fatal("opened queue.db instead of the configured database")
+	}
+}

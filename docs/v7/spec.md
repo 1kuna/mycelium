@@ -990,9 +990,11 @@ background priority. Exact kill of the whole tree with PID-reuse guards
 (birth identity); custody records and `Adopt` after a worker restart;
 per-attempt readings by memory v2's counting rule (cgroup
 `anon+shmem+kernel`, NVML or DRM fdinfo device memory, macOS
-`phys_footprint` over the tree). The token file is unreadable from inside a
-sandbox; for unsandboxed plain jobs it sits outside the job's reachable
-paths behind a kernel boundary (MY-23). `probe`: inventory (OS, arch, CPUs,
+`phys_footprint` over the tree). No attempt, sandboxed or plain, reads any
+installed role's credentials, joining file or identity, a co-installed
+queue's state, or r6.77's credentials and state left beside v7's: the
+runner hides each of them behind a kernel boundary and keeps only the
+worker's own state root and the attempt's grants open (MY-23). `probe`: inventory (OS, arch, CPUs,
 RAM, chassis, devices per platform: NVML or `nvidia-smi` for CUDA, Level Zero
 or sysfs for XPU, Metal through the system profiler; fingerprints), live
 samples (pools with keep and owner reserve, free CPUs, disk volumes and
@@ -1008,7 +1010,7 @@ package runtime
 type Config struct {
 	StateRoot string // custody records
 	Slice     string // Linux worker cgroup slice; "" on macOS
-	TokenFile string // made unreachable to jobs
+	Hide      []string // credentials and the roots that hold them; attempts never read them
 }
 
 func New(cfg Config) contract.Runner
@@ -1030,7 +1032,7 @@ func Fake(cpus int, ramGB float64, devices []FakeDevice) contract.Prober // myce
 **Acceptance.** Laptop: start and kill a tree that forks grandchildren and
 verify none survive; freeze and thaw; adopt after a simulated worker restart
 (new process, same custody file); PID reuse refused; env filtering and
-`MYCE_TOKEN` removal as a table test; the token file unreadable from a
+`MYCE_TOKEN` removal as a table test; the fleet credentials unreadable from a
 sandboxed child (bubblewrap on Linux, Seatbelt on macOS; skipped with a named
 reason when the tool is absent). Linux: a cgroup memory cap kills inside the
 attempt only. The live canaries (§7.4) cover device binding and readings per
@@ -1111,11 +1113,23 @@ port, two workers with fake devices (`--workers`, `--fake-memory-gb`,
 `--fake-unified-memory`), the real runner and the fake clock route, and runs
 the child with `MYCE_QUEUE` and `MYCE_TOKEN` set. `install`: `myce install`
 (detect the machine, ask nothing it can measure, write `NodeConfig`, the
-token file at 0600, a launchd or systemd unit), `myce invite` (one line with
+credential at 0600, a launchd or systemd unit), `myce invite` (one line with
 the queue address, the pinned fingerprint and a one-use ticket stored as a
-setting), `myce join` from that line (pinned TLS redeem, write the config,
-start the unit, wait until the fleet sees the machine), mDNS discovery that
-grants no trust, `myce uninstall`, `myce leave`. Release: `myce release
+setting), `myce join` from that line (pinned TLS redeem over HTTPS only,
+write the config, start the unit, wait until the fleet sees the machine),
+mDNS discovery that grants no trust, `myce uninstall` (leave, wait until the
+queue holds nothing from the machine, then remove what install wrote),
+`myce leave` (the worker exits once it holds nothing, and its service stays
+down until started again). The credential keeps r6.77's files and formats,
+so an install swaps in place and consumers read it unchanged: a pinned
+machine's `joining.json` (`version`, `fingerprint` as the hex SHA-256 of the
+queue's certificate, `token`, `address`), else `credentials.json`
+(`MYCE_TOKEN="..."` lines). The queue keeps r6.77's joining identity
+(certificate and key) at cutover, so existing pins still match. v7's state
+root is the role's `v7` folder, beside r6.77's untouched `state`. A Linux
+worker unit delegates its cgroup, runs the worker in its `worker` subgroup
+and attempts beside it, with `KillMode=process`, so a restart or upgrade
+keeps running attempts. Release: `myce release
 approve` (signed manifest, Ed25519 publisher key), the fleet target as a
 setting; workers fetch and verify their artifact on check-in, replace the
 binary in place (same path, same signature identity) and restart into
@@ -1145,7 +1159,7 @@ func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 package install
 
 func Main(args []string, stdout, stderr io.Writer) int // install, uninstall, invite, join, leave, release
-func Handlers(q contract.Queue, signingKey []byte) (join, fleet http.Handler)
+func Handlers(q contract.Queue, pin, token string) (join, fleet http.Handler)
 ```
 
 **Owns.** `v7/client`, `v7/cli`, `v7/dev`, `v7/install`. The skill
@@ -1263,7 +1277,8 @@ Procedure (the integration owner writes the runbook from this):
 4. **Export, import, verify** with §6.1, checking the report against the dry
    run.
 5. **Start v7.** Start the v7 queue on the queue host with the imported
-   database. Replace the binary on each machine through the existing install
+   database (`myce install queue --db IMPORTED.db`; the installer refuses to
+   replace an r6.77 queue before an import exists). Replace the binary on each machine through the existing install
    path (same unit names, token file and host IDs); each v7 worker starts
    with a fresh state root and reports in. v7 refuses r6.77 workers with 426,
    so a machine that missed the swap shows at once. Turn the hosts back on.

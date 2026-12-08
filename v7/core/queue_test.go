@@ -639,3 +639,20 @@ func TestClockLint(t *testing.T) {
 		}
 	}
 }
+
+// A leaving machine is told so on every check-in, so its worker can exit
+// once it holds nothing; a new worker session rejoins (the menu-bar On).
+func TestLeaveIsToldUntilANewSession(t *testing.T) {
+	e := newEnv(t)
+	e.checkin("m1", "s1")
+	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.checkin("m1", "s1"); !r.Leaving {
+		t.Fatal("a leaving machine was not told")
+	}
+	e.clock.Advance(time.Minute) // the exited worker's session lapses
+	if r := e.checkin("m1", "s2"); r.Leaving {
+		t.Fatal("a new worker session is still leaving")
+	}
+}

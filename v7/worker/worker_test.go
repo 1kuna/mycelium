@@ -512,3 +512,36 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 		t.Fatal("a slept attempt sent a result")
 	}
 }
+
+// A leaving machine's worker exits only once it holds nothing: the stopped
+// attempt's result is delivered and released first (myce leave, the
+// menu-bar Off). Starting it again rejoins.
+func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	leaving := func() bool {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+		return h.w.left
+	}
+	h.api.push(contract.CheckinReply{Leaving: true, Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: time.Minute, Cause: contract.StopLeave}}})
+	h.cycle()
+	if leaving() {
+		t.Fatal("left while an attempt was running")
+	}
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	h.api.push(contract.CheckinReply{Leaving: true, Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	if leaving() {
+		t.Fatal("left before the queue acknowledged the release")
+	}
+	h.api.push(contract.CheckinReply{Leaving: true})
+	h.cycle() // reports released; the queue no longer holds the attempt
+	if !leaving() {
+		t.Fatal("an empty leaving worker kept running")
+	}
+}

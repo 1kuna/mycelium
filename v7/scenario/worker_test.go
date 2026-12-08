@@ -85,7 +85,7 @@ func newLive(t *testing.T) *live {
 	var b [6]byte
 	rand.Read(b[:])
 	l := &live{t: t, ctx: t.Context(), root: t.TempDir(), workers: map[string]*liveWorker{}, marker: "myce-scenario-" + hex.EncodeToString(b[:])}
-	n, err := dev.NewQueue(dev.QueueConfig{Root: filepath.Join(l.root, "queue"), Clock: contract.SystemClock{}, Retention: core.DefaultFileRetention})
+	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(l.root, "queue", "queue.db"), Clock: contract.SystemClock{}, Retention: core.DefaultFileRetention})
 	if err != nil {
 		t.Fatal(err)
 	}
