@@ -350,3 +350,118 @@ func TestInteractiveHostLendsOnlyItsSlice(t *testing.T) {
 		t.Fatal("a job within the slice did not start")
 	}
 }
+
+func mac(id string, cpus int, ramGiB uint64) contract.MachineView {
+	m := node(id, cpus, ramGiB)
+	m.Inventory.Kind = contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}, MemoryLayout: "unified"}
+	m.Inventory.Devices = []contract.Device{{ID: "metal:0", Platform: "metal", Unified: true}}
+	return m
+}
+
+func metalJob(id string, cores int, ramGiB uint64) contract.JobView {
+	j := cardJob(id, "metal", 1, cores, ramGiB, 0)
+	j.Variants[0].Target.OS, j.Variants[0].Target.Arch = "darwin", "arm64"
+	return j
+}
+
+// MY-70 on a unified machine: a production head due to take the Metal
+// device whole when its same-tier holder ends keeps that device. Ordinary
+// Metal work of unknown duration with RAM and cores to spare does not start
+// beside the holder on it.
+func TestHeadKeepsTheUnifiedDeviceItIsDueToGet(t *testing.T) {
+	m := mac("mac", 16, 64)
+	holder := metalJob("holder", 2, 8)
+	holder.Class = "production"
+	known(&holder, "mac", 0, time.Hour, time.Minute, 1)
+	run(&m, &holder, t0.Add(-50*time.Minute), "metal:0")
+	head := metalJob("head", 2, 8)
+	head.Class = "production"
+	head.Variants[0].Exclusive = true
+	known(&head, "mac", 0, time.Hour, time.Minute, 1)
+	low := metalJob("low", 2, 8)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, head, low))
+	if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom || !r.By.Equal(t0.Add(10*time.Minute)) {
+		t.Fatalf("head %+v", r)
+	}
+	if s := startOf(p, "low"); s != nil {
+		t.Fatalf("low started on the device the head is due to get: %+v", s)
+	}
+	if r := p.Reasons["low"]; r.Code != contract.ReasonBehindHigher {
+		t.Fatalf("low %+v", r)
+	}
+	// CPU work that leaves the head its device, RAM and cores still starts.
+	cpu := cpuJob("cpu", 2, 8)
+	cpu.Variants[0].Target.OS, cpu.Variants[0].Target.Arch = "darwin", "arm64"
+	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, holder, head, cpu)), "cpu"); s == nil {
+		t.Fatal("CPU work beside the head's device did not start")
+	}
+}
+
+// A head that can use any of three cards reserves only as many as it
+// needs: lower-ranked work takes a card it can spare at once, and waits when
+// the head needs every card.
+func TestHeadReservesOnlyTheCardsItNeeds(t *testing.T) {
+	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24}, card{"cuda:2", "cuda", 24})
+	busy := cardJob("busy", "cuda", 2, 2, 8, 20)
+	busy.Class = "deadline"
+	known(&busy, "a", 0, time.Hour, time.Minute, 1)
+	run(&m, &busy, t0.Add(-50*time.Minute), "cuda:1", "cuda:2")
+	for _, c := range []struct {
+		cards int
+		low   bool
+	}{{2, true}, {3, false}} {
+		head := cardJob("head", "cuda", c.cards, 2, 8, 20)
+		head.Class = "deadline"
+		known(&head, "a", 0, time.Hour, time.Minute, 1)
+		low := cardJob("low", "cuda", 1, 2, 8, 20)
+		p := planChecked(t, snapshot([]contract.MachineView{m}, busy, head, low))
+		if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom {
+			t.Fatalf("head needs %d: %+v", c.cards, r)
+		}
+		if got := startOf(p, "low") != nil; got != c.low {
+			t.Fatalf("head needs %d cards: low started %v, want %v (%+v)", c.cards, got, c.low, p.Reasons["low"])
+		}
+	}
+}
+
+// Lower-ranked work picks the card the waiting head can't use: a head
+// pinned to a shared cuda:0 keeps its room there, and the lower job starts
+// on cuda:1 rather than waiting behind it.
+func TestLowerWorkLeavesAPinnedHeadItsCard(t *testing.T) {
+	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	busy := cardJob("busy", "cuda", 1, 2, 8, 10)
+	busy.Class = "deadline"
+	known(&busy, "a", 0, time.Hour, time.Minute, 1)
+	run(&m, &busy, t0.Add(-50*time.Minute), "cuda:0")
+	head := cardJob("head", "cuda", 1, 2, 8, 20)
+	head.Class, head.PinDevice = "deadline", "cuda:0"
+	known(&head, "a", 0, time.Hour, time.Minute, 1)
+	low := cardJob("low", "cuda", 1, 2, 8, 8)
+	known(&low, "a", 0, contract.Unknown, contract.Unknown, 1) // measured card peak, unknown duration
+	p := planChecked(t, snapshot([]contract.MachineView{m}, busy, head, low))
+	if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom {
+		t.Fatalf("head %+v", r)
+	}
+	if s := startOf(p, "low"); s == nil || s.Devices[0] != "cuda:1" {
+		t.Fatalf("low %+v, want a start on cuda:1 (%+v)", s, p.Reasons["low"])
+	}
+}
+
+// MY-30: making room on one card stops only work on that card. Production
+// that can use only cuda:0 stops the lower-tier job there and leaves the
+// newer one on cuda:1, which stop order would otherwise take first.
+func TestMakingRoomStopsOnlyWorkTheBeneficiaryCanUse(t *testing.T) {
+	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	on0, on1 := cardJob("on0", "cuda", 1, 2, 8, 20), cardJob("on1", "cuda", 1, 2, 8, 20)
+	run(&m, &on0, t0.Add(-2*time.Hour), "cuda:0")
+	run(&m, &on1, t0.Add(-time.Hour), "cuda:1")
+	prod := cardJob("prod", "cuda", 1, 2, 8, 20)
+	prod.Class, prod.PinDevice = "production", "cuda:0"
+	p := planChecked(t, snapshot([]contract.MachineView{m}, on0, on1, prod))
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "on0" || p.Stops[0].Cause != contract.StopPreempt {
+		t.Fatalf("stops %+v, want only on0", p.Stops)
+	}
+	if r := p.Reasons["prod"]; r.Code != contract.ReasonReleasing {
+		t.Fatalf("reason %+v", r)
+	}
+}
