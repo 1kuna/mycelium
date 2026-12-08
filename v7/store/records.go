@@ -85,6 +85,15 @@ type Checkpoint struct {
 	At          time.Time                `json:"at"`
 }
 
+// AppProgress is an attempt's newest application progress report, kept in
+// memory only: when the queue received it, and the slowest interval between
+// the job's file updates seen so far.
+type AppProgress struct {
+	contract.ProgressReport
+	ReceivedAt time.Time
+	Cadence    float64 // seconds; 0 until a second update
+}
+
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
@@ -107,7 +116,7 @@ type Attempt struct {
 	EndedAt   *time.Time                   `json:"ended_at,omitempty"`
 	Phase     contract.AttemptPhase        `json:"phase,omitempty"`
 	Reported  bool                         `json:"reported,omitempty"` // a check-in has listed it
-	Progress  float64                      `json:"progress,omitempty"`
+	App       *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
 	Stop      *StopOrder                   `json:"stop,omitempty"`
 	Outcome   contract.Outcome             `json:"outcome,omitempty"`
 	Cause     *contract.Cause              `json:"cause,omitempty"`

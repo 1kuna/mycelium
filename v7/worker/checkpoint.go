@@ -2,6 +2,10 @@ package worker
 
 import (
 	"encoding/json"
+	"math"
+	"os"
+	"regexp"
+	"time"
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
@@ -59,16 +63,38 @@ func localCheckpoint(dir string) *contract.FileCheckpoint {
 	return &contract.FileCheckpoint{Generation: m.Myce.Generation, Files: m.Myce.Files}
 }
 
-// readProgress reads the job's progress file: {"completed": C, "total": T}.
-func readProgress(d contract.AttemptDirs) (float64, bool) {
+// progressUnit is r6.77's rule for a progress file's unit.
+var progressUnit = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// readProgress reads the job's progress file (MYCE_PROGRESS_FILE), r6.77's
+// shape: {"completed": C, "total": T, "unit": U} with optional stage_index,
+// stage_count and total_work_known. Its time is the file's modification
+// time, never one the job wrote. A missing or invalid file reads as nil.
+func readProgress(d contract.AttemptDirs, now time.Time) *contract.ProgressReport {
 	var p struct {
-		Completed *float64 `json:"completed"`
-		Total     *float64 `json:"total"`
+		Completed      *float64 `json:"completed"`
+		Total          *float64 `json:"total"`
+		Unit           string   `json:"unit"`
+		StageIndex     *int     `json:"stage_index"`
+		StageCount     *int     `json:"stage_count"`
+		TotalWorkKnown bool     `json:"total_work_known"`
 	}
-	if readSmallJSON(d.Root, procenv.ProgressName, &p) != nil || p.Completed == nil || p.Total == nil || *p.Total <= 0 || *p.Completed < 0 {
-		return 0, false
+	if readSmallJSON(d.Root, procenv.ProgressName, &p) != nil {
+		return nil
 	}
-	return min(*p.Completed / *p.Total, 1), true
+	info, err := os.Lstat(procenv.ProgressFile(d))
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	count := func(v *float64) bool { return v != nil && *v >= 0 && !math.IsInf(*v, 0) && !math.IsNaN(*v) }
+	if !count(p.Completed) || !count(p.Total) || *p.Completed > *p.Total || !progressUnit.MatchString(p.Unit) ||
+		(p.StageIndex != nil && *p.StageIndex <= 0) ||
+		(p.StageCount != nil && (*p.StageCount <= 0 || p.StageIndex == nil || *p.StageIndex > *p.StageCount)) {
+		return nil
+	}
+	return &contract.ProgressReport{Completed: *p.Completed, Total: *p.Total, Unit: p.Unit, StageIndex: p.StageIndex,
+		StageCount: p.StageCount, TotalWorkKnown: p.TotalWorkKnown, UpdatedAt: info.ModTime().UTC(),
+		AgeSeconds: max(0, now.Sub(info.ModTime()).Seconds())}
 }
 
 // readSmallJSON reads the regular file rel beneath dir, at most

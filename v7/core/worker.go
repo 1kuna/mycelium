@@ -114,8 +114,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	for _, r := range c.Attempts {
-		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session {
-			a.Progress = r.Progress // volatile
+		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
+			a.App = retainProgress(a.App, *r.ApplicationProgress, now)
 		}
 	}
 	reply.Period = idlePeriod
@@ -648,4 +648,20 @@ func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Ca
 		q.finish(w, j, contract.StateFailed, cause.Code,
 			"every machine that can run this job refused its launch twice ("+cause.Code+"): fix the cause in the job's logs and resubmit")
 	}
+}
+
+// retainProgress keeps an attempt's newest application progress report
+// (r6.77's rule). The file's modification time orders reports from one
+// session, whatever the transport delay: a repeat or an older file never
+// renews freshness, and a stage never goes backwards. The slowest interval
+// between updates so far is the cadence that judges staleness.
+func retainProgress(old *store.AppProgress, p contract.ProgressReport, now time.Time) *store.AppProgress {
+	cadence := 0.0
+	if old != nil {
+		if !p.UpdatedAt.After(old.UpdatedAt) || (old.StageIndex != nil && p.StageIndex != nil && *p.StageIndex < *old.StageIndex) {
+			return old
+		}
+		cadence = max(old.Cadence, p.UpdatedAt.Sub(old.UpdatedAt).Seconds())
+	}
+	return &store.AppProgress{ProgressReport: p, ReceivedAt: now, Cadence: cadence}
 }
