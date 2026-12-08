@@ -492,6 +492,31 @@ func TestMakingRoomStopsTheFewestAcrossCards(t *testing.T) {
 	}
 }
 
+// MY-30, round-9 NB1: the fewest stops within one card too. On one 24 GiB
+// card, experiment holders use 4, 4 and 12 GiB, and a 12 GiB production job
+// needs 8 GiB freed. Stop order takes the newer 4 GiB pair first, but
+// stopping the 12 GiB holder alone is enough.
+func TestMakingRoomStopsTheFewestOnOneCard(t *testing.T) {
+	m := node("a", 32, 128, card{"cuda:0", "cuda", 24})
+	a, b, c := cardJob("a", "cuda", 1, 2, 8, 4), cardJob("b", "cuda", 1, 2, 8, 4), cardJob("c", "cuda", 1, 2, 8, 12)
+	for _, j := range []*contract.JobView{&a, &b, &c} {
+		known(j, "a", 0, time.Hour, time.Minute, 1)
+	}
+	run(&m, &c, t0.Add(-2*time.Hour), "cuda:0")
+	run(&m, &a, t0.Add(-time.Hour), "cuda:0")
+	run(&m, &b, t0.Add(-time.Hour+time.Minute), "cuda:0")
+	prod := cardJob("prod", "cuda", 1, 2, 8, 12)
+	prod.Class = "production"
+	known(&prod, "a", 0, time.Hour, time.Minute, 1)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, a, b, c, prod))
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "c" || p.Stops[0].Cause != contract.StopPreempt {
+		t.Fatalf("stops %+v, want only c", p.Stops)
+	}
+	if r := p.Reasons["prod"]; r.Code != contract.ReasonReleasing {
+		t.Fatalf("reason %+v", r)
+	}
+}
+
 // MY-30: tier order comes before the count. Two experiment holders share
 // cuda:0 and one deadline holder is on cuda:1; stopping either set lets a
 // 20 GiB production job fit. It stops the two experiments, never the

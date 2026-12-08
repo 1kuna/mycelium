@@ -56,9 +56,6 @@ func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
 	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: other}); code(err) != contract.CodeSubmissionConflict {
 		t.Fatalf("different spec: %v", err)
 	}
-	if j := e.job(first.ID); j.Spec.Run.Command != nil {
-		t.Fatal("job reply echoes run.command")
-	}
 }
 
 func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
@@ -1386,46 +1383,79 @@ func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
 	}
 }
 
-// Round-8 B1: the worker starts a production job just inside its window
-// while the queue restarts, and reports it after the cutoff. The deadline
-// waits for the machine's report as machine loss does, so the result is
-// accepted; with no report by the end of the restart grace, the job fails.
-func TestRestartKeepsAnOnTimeProductionStart(t *testing.T) {
-	for _, reports := range []bool{true, false} {
-		e := newEnv(t)
-		p := spec("serve")
-		p.Class = "production"
-		j := e.submit(p)
-		e.checkin("m1", "s1")
-		e.tick()
-		d := find(e.checkin("m1", "s1"), contract.ActStart)
-		if d == nil {
-			t.Fatal("no start")
-		}
-		e.checkin("m1", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseStaging})
-		e.clock.Advance(defaultStartWindow - time.Second) // the command starts here
-		e.reopen()
-		e.clock.Advance(3 * time.Second)
-		e.tick()
-		if got := e.job(j.ID); got.State != contract.StateRunning {
-			t.Fatalf("reports=%v: failed during the restart grace: %s %s", reports, got.State, got.DiagnosticCode)
-		}
-		if !reports {
-			e.clock.Advance(e.cfg.RestartGrace)
-			e.tick()
-			if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-				t.Fatalf("silent past the restart grace: %s %s", got.State, got.DiagnosticCode)
+// Round-8 B1 and round-9 B5: the worker starts a production job while the
+// queue restarts, and reports it after the cutoff. The deadline waits for
+// the machine's report as machine loss does, and judges the start by the
+// worker's stamp of when the command began: a start inside the window is
+// accepted, one after an absolute start_by fails the job and its result is
+// not accepted, whether the start report or only the result says so. With
+// no report by the end of the restart grace, the job fails.
+func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		absolute bool
+		late     bool // the command began after the cutoff
+		silent   bool // no report by the end of the restart grace
+		onlyRes  bool // the result is the first the queue hears of the start
+	}{{name: "on time"}, {name: "silent", silent: true}, {name: "late", absolute: true, late: true}, {name: "late, result only", absolute: true, late: true, onlyRes: true}} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			p := spec("serve")
+			p.Class = "production"
+			cutoff := e.clock.Now().Add(defaultStartWindow)
+			if c.absolute {
+				p.StartBy = &cutoff
 			}
-			continue
-		}
-		e.checkin("m1", "s1", running(d.Ref))
-		e.tick()
-		if err := e.complete("m1", "s1", d.Ref, true, "", nil); err != nil {
-			t.Fatalf("on-time start's result refused: %v", err)
-		}
-		if got := e.job(j.ID); got.State != contract.StateSucceeded {
-			t.Fatalf("%s %s", got.State, got.DiagnosticCode)
-		}
+			j := e.submit(p)
+			e.checkin("m1", "s1")
+			e.tick()
+			d := find(e.checkin("m1", "s1"), contract.ActStart)
+			if d == nil {
+				t.Fatal("no start")
+			}
+			if d.Launch.StartBy == nil || !d.Launch.StartBy.Equal(cutoff) {
+				t.Fatalf("launch start_by %v, want %v", d.Launch.StartBy, cutoff)
+			}
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseStaging})
+			e.clock.Advance(defaultStartWindow - time.Second)
+			e.reopen()
+			e.clock.Advance(3 * time.Second)
+			began := cutoff.Add(-time.Second)
+			if c.late {
+				began = e.clock.Now()
+			}
+			e.tick()
+			if got := e.job(j.ID); got.State != contract.StateRunning {
+				t.Fatalf("failed during the restart grace: %s %s", got.State, got.DiagnosticCode)
+			}
+			if c.silent {
+				e.clock.Advance(e.cfg.RestartGrace)
+				e.tick()
+				if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+					t.Fatalf("silent past the restart grace: %s %s", got.State, got.DiagnosticCode)
+				}
+				return
+			}
+			if !c.onlyRes {
+				r := running(d.Ref)
+				r.StartedAt = &began
+				e.checkin("m1", "s1", r)
+				e.tick()
+			}
+			code := 0
+			err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Success: true, ExitCode: &code,
+				Released: true, Run: time.Minute, StartedAt: &began})
+			got := e.job(j.ID)
+			if c.late {
+				if got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+					t.Fatalf("a start after the cutoff was accepted: %s %s (%v)", got.State, got.DiagnosticCode, err)
+				}
+				return
+			}
+			if err != nil || got.State != contract.StateSucceeded {
+				t.Fatalf("on-time start: %s %s %v", got.State, got.DiagnosticCode, err)
+			}
+		})
 	}
 }
 

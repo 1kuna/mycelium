@@ -115,11 +115,11 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 		s.failJob(w, err, "")
 		return
 	}
-	reply(w, j)
+	reply(w, publicJob(j))
 }
 
-// jobReply empties spec.run to {} so a GET never echoes the command and its
-// environment; the rest of the job is as stored.
+// jobReply is every job reply: the job's public projection, with spec.run
+// written as {} (spec §3.2).
 type jobReply struct {
 	contract.Job
 	Spec replySpec `json:"spec"`
@@ -130,7 +130,10 @@ type replySpec struct {
 	Run struct{} `json:"run"`
 }
 
-func publicJob(j contract.Job) jobReply { return jobReply{Job: j, Spec: replySpec{Spec: j.Spec}} }
+func publicJob(j contract.Job) jobReply {
+	j = j.Public()
+	return jobReply{Job: j, Spec: replySpec{Spec: j.Spec}}
+}
 
 func (s *server) job(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -236,7 +239,7 @@ func (s *server) answerJob(w http.ResponseWriter, j contract.Job, err error, id 
 		s.failJob(w, err, id)
 		return
 	}
-	reply(w, j)
+	reply(w, publicJob(j))
 }
 
 func (s *server) cancel(w http.ResponseWriter, r *http.Request) {

@@ -9,7 +9,8 @@ import (
 
 // The one move path (spec §2.5): owner return, sleep, leave, preemption,
 // rank, scarce-host yield, shared-host pressure, memory stops, upgrade
-// drains and maintenance all stop an attempt here. A saving job gets
+// drains and maintenance all stop an attempt here, and a tree the queue
+// let go (stale, released, slept) ends through the same stopTreeLocked. A saving job gets
 // SIGTERM and its grace, then the tree is killed (XPU attempts are
 // cooperative and are not); non-saving work stops at once. The job keeps
 // its ID and key and spends no retry: the queue reads that from the
@@ -81,6 +82,19 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		a.stopLaunch() // still staging or preparing: nothing runs yet
 		return
 	}
+	w.stopTreeLocked(a, r)
+	if r.save && !r.kill {
+		a.phase = contract.PhaseSaving
+	}
+}
+
+// stopTreeLocked is the one way the worker ends a running tree, for a stop
+// the queue ordered and for a tree it let go: SIGTERM, then a kill after
+// the grace (at once without one). An XPU tree is cooperative: a kernel
+// has no safe point we can prove, and a kill while one runs can wedge the
+// driver, so it gets SIGTERM and is waited for. Only an explicit kill (a
+// memory stop, or a cancellation after its grace) skips the SIGTERM.
+func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	if a.phase == contract.PhaseFrozen {
 		// A frozen tree can't reach a save point. A saving job thaws at
 		// background priority while the owner is still here (MY-65).
@@ -97,11 +111,8 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 	if err := a.proc.Terminate(); err != nil {
 		log.Printf("worker: %v: terminate: %v", a.ref, err)
 	}
-	if r.save {
-		a.phase = contract.PhaseSaving
-	}
 	if a.xpu {
-		return // an XPU kernel has no safe point we can prove: wait for it
+		return
 	}
 	grace := r.grace
 	if r.save && grace <= 0 {
@@ -121,7 +132,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 			}
 			w.mu.Unlock()
 		case <-a.exited:
-		case <-a.ctx.Done():
+		case <-a.ctx.Done(): // let go: abandonLocked ended the tree
 		}
 	}()
 }
@@ -138,16 +149,18 @@ func (w *worker) releaseLocked(a *attempt) {
 }
 
 // abandonLocked lets go of an attempt the queue no longer wants here (a
-// stale report, a sleep notice, a release before the result): kill the
-// tree, and let the life goroutine clean after exact exit.
+// stale report, a sleep notice, a release before the result): end the tree
+// through the stop path, with no save (the queue has moved the job, and its
+// save would be refused), and let the life goroutine clean after exact
+// exit. An XPU tree already asked to stop has had its SIGTERM.
 func (w *worker) abandonLocked(a *attempt, keepReport bool) {
 	if a.letGo {
 		return
 	}
 	a.letGo, a.keepReport = true, keepReport
 	a.cancel()
-	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased {
-		killTree(a)
+	if a.proc != nil && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased && (a.stop == nil || !a.xpu) {
+		w.stopTreeLocked(a, stopReq{})
 	}
 }
 

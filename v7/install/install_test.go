@@ -171,7 +171,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 	browseFor = 50 * time.Millisecond
 	t.Cleanup(func() { discover, browseFor = Discover, 5*time.Second })
 	q := &settings{m: map[string][]byte{}}
-	cert, pin, err := LoadIdentity(IdentityPath(t.TempDir()))
+	cert, pin, err := testIdentity(IdentityPath(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}

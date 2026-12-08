@@ -77,6 +77,7 @@ type process struct {
 	clean     bool
 	capKilled bool
 	capRAM    uint64 // the reading that crossed the cap
+	started   time.Time
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -119,6 +120,25 @@ func (p *process) Terminate() error {
 		return err
 	}
 	return nil
+}
+
+// Started is when the main command began, as the supervisor recorded it
+// from the launcher: after every sidecar was ready, not when the tree was.
+func (p *process) Started() (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.started.IsZero() {
+		data, err := os.ReadFile(startedPath(p.plan.Dirs.Root))
+		if err != nil {
+			return time.Time{}, false
+		}
+		t, err := time.Parse(time.RFC3339Nano, string(data))
+		if err != nil {
+			return time.Time{}, false
+		}
+		p.started = t
+	}
+	return p.started, true
 }
 
 func (p *process) Kill() error { return p.g.kill() }

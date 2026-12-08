@@ -226,12 +226,8 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	if !a.Reported || a.Phase != r.Phase || r.Started && a.StartedAt == nil {
 		wa := w.attempt(id)
 		wa.Reported, wa.Phase = true, r.Phase
-		if r.Started && wa.StartedAt == nil {
-			wa.StartedAt = tptr(w.now)
-			j := w.job(a.Ref.Job)
-			j.Starts++
-			delete(j.Refused, a.Machine)
-			w.note(j.ID, "started")
+		if r.Started {
+			q.started(w, wa, r.StartedAt)
 		}
 		a = wa
 	}
@@ -383,6 +379,9 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	return q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
 		a.Kept, a.Released, a.Phase = r.Kept, r.Released, contract.PhaseExited
+		if r.StartedAt != nil {
+			q.started(w, a, r.StartedAt) // the command began and ended between two check-ins
+		}
 		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
 		outcome := r.Outcome
@@ -507,6 +506,27 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	})
 }
 
+// started records that the attempt's command began, at the worker's stamp
+// (now without one). The queue may hear of a start late (a check-in after
+// a restart grace, or only the result), so the start window is judged by
+// when the command began, not when the report arrived: a production start
+// after its cutoff fails the job start_deadline_exceeded, and finish stops
+// the attempt; its result is not accepted.
+func (q *Queue) started(w *txn, a *store.Attempt, at *time.Time) {
+	if a.StartedAt != nil {
+		return
+	}
+	a.StartedAt = tptr(w.now)
+	j := w.job(a.Ref.Job)
+	late := j.Starts == 0 && j.StartBy != nil && cmp.Or(at, &w.now).After(*startBy(j, w.now))
+	j.Starts++
+	delete(j.Refused, a.Machine)
+	w.note(j.ID, "started")
+	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {
+		q.finish(w, j, contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
+	}
+}
+
 // launch is everything the worker needs to run one attempt.
 func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 	s := j.Spec
@@ -519,6 +539,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 	}
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
+	}
+	if j.StartBy != nil && j.Starts == 0 {
+		l.StartBy = startBy(j, q.clock.Now())
 	}
 	if vs := q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(vs) {
 		l.Variant = vs[a.Variant]

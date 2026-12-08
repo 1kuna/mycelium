@@ -66,12 +66,14 @@ func readPlan(path string) (*plan, error) {
 	return &p, nil
 }
 
-// launchStatus is what the launcher reports to the supervisor on fd 3.
+// launchStatus is what the launcher reports to the supervisor on fd 3, one
+// JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
-	Code     int    `json:"code"`
-	Signaled bool   `json:"signaled,omitempty"`
-	Cause    string `json:"cause,omitempty"` // private text; the log has it too
-	Fault    string `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Started  *time.Time `json:"started,omitempty"`
+	Code     int        `json:"code"`
+	Signaled bool       `json:"signaled,omitempty"`
+	Cause    string     `json:"cause,omitempty"` // private text; the log has it too
+	Fault    string     `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
 }
 
 // Public faults (contract.Exit.Cause).
@@ -159,11 +161,25 @@ func supervise(path string) (int, error) {
 			}
 		}
 	}()
-	status, _ := io.ReadAll(statusR)
+	var st launchStatus
+	ended := false
+	lines := bufio.NewScanner(statusR)
+	for lines.Scan() {
+		var line launchStatus
+		switch {
+		case json.Unmarshal(lines.Bytes(), &line) != nil:
+		case line.Started != nil:
+			// The worker reports this moment as the command's start.
+			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
+				fmt.Fprintln(os.Stdout, "mycelium runtime: record the command's start:", err)
+			}
+		default:
+			st, ended = line, true
+		}
+	}
 	waitErr := cmd.Wait()
 	rec := exitRecord{At: time.Now()}
-	var st launchStatus
-	if json.Unmarshal(status, &st) == nil && len(status) > 0 {
+	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
@@ -202,7 +218,7 @@ func launch(path string) (int, error) {
 	status := os.NewFile(3, "status")
 	report := func(st launchStatus) (int, error) {
 		data, _ := json.Marshal(st)
-		status.Write(data)
+		status.Write(append(data, '\n'))
 		status.Close()
 		return st.Code, nil
 	}
@@ -265,6 +281,10 @@ func launch(path string) (int, error) {
 	main, err := start(p.main())
 	if err != nil {
 		return fail(faultCommand, fmt.Sprintf("command did not start: %v", err))
+	}
+	now := time.Now()
+	if data, err := json.Marshal(launchStatus{Started: &now}); err == nil {
+		status.Write(append(data, '\n'))
 	}
 	cause := ""
 	sidecarExit := make(chan string, 1)

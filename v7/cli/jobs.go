@@ -289,17 +289,19 @@ func resultFiles(ctx context.Context, c *client.Client, j contract.Job, attempt 
 	if j.FanOut == nil {
 		return j.OutputRefs, nil
 	}
-	if j.Spec.FanOut == nil || len(j.Spec.FanOut.Pieces) != len(j.FanOut.Children) {
-		return nil, errors.New("fan-out reply does not pair each piece with its key")
-	}
+	// Each piece's reply names its own key; the parent's spec (and its
+	// pieces' arguments) is never in a reply.
 	files := contract.FileManifest{}
-	for i, id := range j.FanOut.Children {
+	for _, id := range j.FanOut.Children {
 		piece, err := c.Job(ctx, id, "")
 		if err != nil {
 			return nil, err
 		}
+		if piece.Batch == nil || len(piece.Batch.Pieces) != 1 || piece.Batch.Pieces[0].Key == "" {
+			return nil, fmt.Errorf("piece %s reply does not name its key", id)
+		}
 		for name, ref := range piece.OutputRefs {
-			files[j.Spec.FanOut.Pieces[i].Key+"/"+name] = ref
+			files[piece.Batch.Pieces[0].Key+"/"+name] = ref
 		}
 	}
 	return files, nil

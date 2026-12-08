@@ -146,7 +146,7 @@ type Setup struct {
 	Layout
 	Node       contract.NodeConfig
 	Token, Pin string
-	Identity   string // queue: r6.77's joining identity, carried over so existing pins keep matching
+	Identity   string // queue: the previous install's joining identity, carried over so existing pins keep matching
 }
 
 func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -234,7 +234,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if err := imported(s.Node.DB); err != nil {
 			return fmt.Errorf("this machine runs an r6.77 queue: import its state into %s with the cutover import first (docs/v7/cutover.md), or pass --db with the sealed import: %w", s.Node.DB, err)
 		}
-		s.Identity = filepath.Join(prev.DB+".joining", "identity.json")
+	}
+	if role == "queue" {
+		s.Identity = prev.identity()
 	}
 	if *dry {
 		_, err := fmt.Fprint(stdout, s.Describe())
@@ -516,6 +518,19 @@ func readPrevious(path string) previous {
 	return p
 }
 
+// identity is where the previous queue install kept its joining identity:
+// r6.77 beside its database, v7 in its database's state root.
+func (p previous) identity() string {
+	switch {
+	case p.DB == "":
+		return ""
+	case p.legacy:
+		return filepath.Join(p.DB+".joining", "identity.json")
+	default:
+		return IdentityPath(filepath.Dir(p.DB))
+	}
+}
+
 // authority is the previous install's fleet token and pin, read where that
 // install keeps them (r6.77's order: joining file, fleet environment file,
 // credentials), so its credentials alone can drive an in-place swap.
@@ -571,6 +586,12 @@ func (s Setup) Apply(ctx context.Context) error {
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
 	}
+	// The joining identity is in place before anything marks the role as
+	// v7: a v7 config makes a rerun treat the role as installed, and an
+	// identity lost there would change the pin every client holds.
+	if err := s.placeIdentity(); err != nil {
+		return err
+	}
 	if err := s.writeAuthority(); err != nil {
 		return err
 	}
@@ -578,9 +599,6 @@ func (s Setup) Apply(ctx context.Context) error {
 		return err
 	}
 	if err := writeJSON(s.Config(), s.Node); err != nil {
-		return err
-	}
-	if err := s.carryIdentity(); err != nil {
 		return err
 	}
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
@@ -603,19 +621,25 @@ func (s Setup) writeAuthority() error {
 	return writeJSON(s.Node.JoiningFile, j)
 }
 
-// carryIdentity copies r6.77's joining identity into the v7 queue's state
-// root, once, so the queue keeps the certificate existing pins name.
-func (s Setup) carryIdentity() error {
-	if s.Identity == "" {
+// placeIdentity gives the queue its joining identity in its state root:
+// the one already there, else the previous install's (r6.77's or an
+// earlier v7 database's), so the certificate existing pins name carries
+// over, else a new one. Only the installer makes an identity; the queue
+// refuses to start without one (LoadIdentity).
+func (s Setup) placeIdentity() error {
+	if s.Role != "queue" {
 		return nil
 	}
 	dst := IdentityPath(filepath.Dir(s.Node.DB))
-	if _, err := os.Stat(dst); err == nil {
-		return nil
+	if _, err := os.Stat(dst); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	data, err := os.ReadFile(s.Identity)
+	data, err := os.ReadFile(cmpOr(s.Identity, dst))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil // r6.77 never served its joining endpoint: nothing is pinned
+		// The previous install never served its joining endpoint, so no
+		// client holds a pin for it.
+		_, err = newIdentity(dst)
+		return err
 	}
 	if err != nil {
 		return err

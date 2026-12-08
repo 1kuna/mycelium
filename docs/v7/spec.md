@@ -152,7 +152,10 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   still queued), `start_window`/`start_by` for production (default 150 s, at
   most 1 h; paused and `after:` waits don't count, nor, for a relative
   window, waits for room or for the release of work stopped for it; an
-  absolute `start_by` always binds), `memory_limit_gb` hard cap.
+  absolute `start_by` always binds). A window is judged by when the command
+  itself began (after its sidecars were ready), as the worker stamps it,
+  however late the queue hears of it; a worker never launches a command
+  after its cutoff. `memory_limit_gb` hard cap.
 - **Retries.** Planned stops spend nothing. Sudden loss counts: experiments
   and deadline jobs fail after three counted infrastructure losses;
   production requeues at most twice, then fails with
@@ -458,8 +461,13 @@ status codes and error codes. Specifics a writer can miss:
   result_reference}`, at least once, keyed by `delivery_id`: a receiver
   deduplicates on it (§2.8).
 - `GET /api/jobs/{id}` accepts a unique ID prefix; `?view=wait` returns
-  `{id,state,reason}` until terminal, then the full job. The reply's
-  `spec.run` is `{}`.
+  `{id,state,reason}` until terminal, then the full job. Every job reply
+  (GET, submit, pause, resume) carries r6.77's privacy projection of the
+  spec: identity, scheduling and placement fields only, `spec.run` as `{}`,
+  and `spec_projection.omitted` listing every path it never carries
+  (`contract.SpecOmitted`: the command, arguments, environment, execution
+  form, sidecars, files and inputs among them). A fan-out piece names its
+  key in `batch.pieces`.
 - `POST /api/wait`: up to 256 IDs; long-polls up to `seconds` and returns as
   soon as any job's revision passes its `after` value.
 - Cancel replies follow `docs/schemas/cancel-ack-v1.schema.json`; ledger pages
@@ -1146,7 +1154,11 @@ so an install swaps in place and consumers read it unchanged: a pinned
 machine's `joining.json` (`version`, `fingerprint` as the hex SHA-256 of the
 queue's certificate, `token`, `address`), else `credentials.json`
 (`MYCE_TOKEN="..."` lines). The queue keeps r6.77's joining identity
-(certificate and key) at cutover, so existing pins still match. v7's state
+(certificate and key) at cutover, so existing pins still match. Install
+places the identity (the previous install's, else a new one) before it
+writes anything that marks the role as v7, so a rerun after a failed install
+carries it again; the queue only loads it and refuses to start without one,
+never minting a certificate of its own. v7's state
 root is the role's `v7` folder, beside r6.77's untouched `state`. A Linux
 worker unit delegates its cgroup, runs the worker in its `worker` subgroup
 and attempts beside it, with `KillMode=process`, so a restart or upgrade

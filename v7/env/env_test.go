@@ -70,6 +70,7 @@ func (p *execProcess) Terminate() error           { return p.cmd.Process.Signal(
 func (p *execProcess) Kill() error                { return p.cmd.Process.Kill() }
 func (p *execProcess) Freeze() error              { return nil }
 func (p *execProcess) Thaw(bool) error            { return nil }
+func (p *execProcess) Started() (time.Time, bool) { return time.Time{}, false }
 func (p *execProcess) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{}, nil
 }
