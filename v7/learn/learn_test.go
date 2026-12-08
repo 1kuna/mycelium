@@ -1,0 +1,209 @@
+package learn
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+var t0 = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+const gb = uint64(1) << 30
+
+var cpuVariant = contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 4, FirstRunHost: 2 * gb}
+
+func machine(id, fingerprint string) contract.MachineView {
+	return contract.MachineView{ID: id, Inventory: contract.Inventory{
+		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "discrete"},
+		LogicalCPUs: 16, RAMBytes: 64 * gb, Fingerprint: fingerprint,
+		Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 * gb}}},
+		Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gb, KeepBytes: 4 * gb}, {Name: "cuda:0", CapacityBytes: 24 * gb}}}}
+}
+
+// obs is the k-th observation of work w on machine m.
+func obs(k int, m string, outcome contract.Outcome, run time.Duration) contract.Observation {
+	return contract.Observation{Work: "w", Variant: contract.VariantKey(cpuVariant), Machine: m, Fingerprint: "fp1",
+		Platform: contract.MachineKind{OS: "linux", Arch: "amd64", MemoryLayout: "discrete"},
+		At:       t0.Add(time.Duration(k) * time.Minute), Outcome: outcome, Run: run, CPUCores: 3}
+}
+
+// Duration follows the data: after a drift from 60 to 30 minutes the
+// decayed mean converges on 30, and its spread narrows as evidence grows.
+func TestDurationConverges(t *testing.T) {
+	var series []contract.Observation
+	for k := range 120 {
+		run := 60 * time.Minute
+		if k >= 40 {
+			run = 30*time.Minute + time.Duration(k%3)*time.Minute
+		}
+		series = append(series, obs(k, "a", contract.OutcomeAccepted, run))
+	}
+	e := Build(series, t0.Add(time.Hour*24)).Estimate("w", cpuVariant, machine("a", "fp1"))
+	if d := e.Duration; d < 30*time.Minute || d > 32*time.Minute {
+		t.Fatalf("duration %v, want about 31m", d)
+	}
+	if e.Spread > 15*time.Minute || e.Samples < horizon/2 {
+		t.Fatalf("spread %v samples %.1f", e.Spread, e.Samples)
+	}
+	one := Build(series[:1], t0.Add(time.Hour)).Estimate("w", cpuVariant, machine("a", "fp1"))
+	if one.Duration != time.Hour || one.Spread != time.Hour || one.Cores != 3 {
+		t.Fatalf("one sample: %+v, want its spread to be the sample itself", one)
+	}
+	none := Build(nil, t0).Estimate("w", cpuVariant, machine("a", "fp1"))
+	if none.Duration != contract.Unknown || none.Spread != contract.Unknown || none.Success != 1 || none.Setup != 0 || none.Cores != 4 {
+		t.Fatalf("no history: %+v", none)
+	}
+}
+
+// Planned and cancelled ends teach nothing; faults lower success, and a
+// route that only failed stays a route.
+func TestOnlyAttributedEndsTeach(t *testing.T) {
+	base := []contract.Observation{obs(0, "a", contract.OutcomeAccepted, time.Hour)}
+	noisy := append(append([]contract.Observation{}, base...),
+		obs(1, "a", contract.OutcomePlanned, time.Minute), obs(2, "a", contract.OutcomeCancelled, time.Minute))
+	m := machine("a", "fp1")
+	if a, b := Build(base, t0.Add(time.Hour)).Estimate("w", cpuVariant, m), Build(noisy, t0.Add(time.Hour)).Estimate("w", cpuVariant, m); a != b {
+		t.Fatalf("planned or cancelled ends changed the estimate:\n%+v\n%+v", a, b)
+	}
+	failed := Build([]contract.Observation{obs(0, "a", contract.OutcomeHostFault, 0)}, t0.Add(time.Hour))
+	if e := failed.Estimate("w", cpuVariant, m); e.Success != 0.5 || e.Duration != contract.Unknown {
+		t.Fatalf("one host fault: %+v", e)
+	}
+	other := machine("b", "fp1")
+	other.Inventory.Kind.MemoryLayout = "discrete"
+	if e := failed.Estimate("w", cpuVariant, other); e.Success != 0.5 {
+		t.Fatalf("platform fallback: %+v", e)
+	}
+	if e := Build(base, t0.Add(-time.Hour)).Estimate("w", cpuVariant, m); e.Duration != contract.Unknown {
+		t.Fatalf("an observation after now taught: %+v", e)
+	}
+}
+
+// Setup is zero when prepared, the measured build when not, and a
+// fingerprint change resets the machine's own term.
+func TestSetupAndFingerprintReset(t *testing.T) {
+	v := cpuVariant
+	v.Environment = &contract.EnvironmentRecipe{Key: "env"}
+	built := obs(0, "a", contract.OutcomeAccepted, time.Hour)
+	built.Variant = contract.VariantKey(v)
+	built.Setup = 10 * time.Minute
+	est := Build([]contract.Observation{built}, t0.Add(time.Hour))
+	m := machine("a", "fp1")
+	if e := est.Estimate("w", v, m); e.Setup != 10*time.Minute {
+		t.Fatalf("unprepared: %v", e.Setup)
+	}
+	m.Ready = []string{"env"}
+	if e := est.Estimate("w", v, m); e.Setup != 0 {
+		t.Fatalf("prepared: %v", e.Setup)
+	}
+	if e := est.Estimate("w", v, machine("a", "fp2")); e.Setup != contract.Unknown {
+		t.Fatalf("after a fingerprint change: %v, want unknown", e.Setup)
+	}
+	if e := est.Estimate("w", v, machine("b", "fp9")); e.Setup != 10*time.Minute {
+		t.Fatalf("another machine of the platform: %v", e.Setup)
+	}
+	staged := built
+	staged.StagedBytes, staged.Setup = 600*gb/10, time.Minute // 1 GiB/s
+	staged.Variant = contract.VariantKey(cpuVariant)
+	if e := Build([]contract.Observation{staged}, t0.Add(time.Hour)).Estimate("w", cpuVariant, machine("a", "fp1")); e.Setup != time.Minute {
+		t.Fatalf("staging: %v", e.Setup)
+	}
+}
+
+// Memory v2 R5 and R6: E is the window's maximum; a stop over E or a kernel
+// kill doubles it, capped at the machine's reach, until the next clean run;
+// when the cap can't beat what ended it, the raise stands and the machine is
+// too small. First runs take the typed figure, then the family's median,
+// then the reach; a discrete card with no measured peak is the whole card.
+func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
+	peak := func(k int, bytes uint64, flags contract.PoolPeak) contract.Observation {
+		o := obs(k, "a", contract.OutcomeAccepted, time.Hour)
+		if flags.OverE || flags.Killed {
+			o.Outcome = contract.OutcomeJobFault
+		}
+		flags.Bytes = bytes
+		o.Peaks = map[string]contract.PoolPeak{"ram": flags}
+		return o
+	}
+	m := machine("a", "fp1") // RAM reach 60 GiB
+	series := []contract.Observation{peak(0, 10*gb, contract.PoolPeak{Clean: true}), peak(1, 8*gb, contract.PoolPeak{Clean: true})}
+	host := func(s []contract.Observation, m contract.MachineView) uint64 {
+		return Build(s, t0.Add(time.Hour)).Estimate("w", cpuVariant, m).PeakHost
+	}
+	if e := host(series, m); e != 10*gb {
+		t.Fatalf("window max %d", e/gb)
+	}
+	series = append(series, peak(2, 12*gb, contract.PoolPeak{OverE: true}))
+	if e := host(series, m); e != 24*gb {
+		t.Fatalf("raised %d, want 24", e/gb)
+	}
+	small := machine("a", "fp1")
+	small.Sample.Pools[0].CapacityBytes = 20 * gb // reach 16: the capped raise still beats 12
+	if e := host(series, small); e != 16*gb {
+		t.Fatalf("capped %d, want 16", e/gb)
+	}
+	small.Sample.Pools[0].CapacityBytes = 16 * gb // reach 12: no better than what ended it
+	if e := host(series, small); e != 24*gb {
+		t.Fatalf("uncapped %d, want 24 so the machine is too small", e/gb)
+	}
+	killed := append(append([]contract.Observation{}, series...), peak(3, 0, contract.PoolPeak{Killed: true}))
+	if e := host(killed, m); e != 48*gb {
+		t.Fatalf("kill after raise %d, want 48", e/gb)
+	}
+	series = append(series, peak(4, 11*gb, contract.PoolPeak{Clean: true}))
+	if e := host(series, m); e != 11*gb {
+		t.Fatalf("recovered %d, want 11", e/gb)
+	}
+	dirty := []contract.Observation{peak(0, 30*gb, contract.PoolPeak{})}
+	if e := host(dirty, m); e != 2*gb {
+		t.Fatalf("an unclean run set E to %d; want the typed 2", e/gb)
+	}
+	untyped := cpuVariant
+	untyped.FirstRunHost = 0
+	other := peak(0, 6*gb, contract.PoolPeak{Clean: true})
+	other.Work = "other"
+	if e := Build([]contract.Observation{other}, t0.Add(time.Hour)).Estimate("w", untyped, m).PeakHost; e != 6*gb {
+		t.Fatalf("family median %d", e/gb)
+	}
+	if e := Build(nil, t0).Estimate("w", untyped, m).PeakHost; e != 60*gb {
+		t.Fatalf("reach %d", e/gb)
+	}
+	gpu := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: 8 * gb}
+	if e := Build(nil, t0).Estimate("w", gpu, m); e.PeakCard != WholeCard {
+		t.Fatalf("discrete card with no measured peak: %d", e.PeakCard)
+	}
+	unified := machine("a", "fp1")
+	unified.Inventory.Kind.MemoryLayout = "unified"
+	gpu.FirstRunHost = 2 * gb
+	if e := Build(nil, t0).Estimate("w", gpu, unified); e.PeakCard != 0 || e.PeakHost != 10*gb {
+		t.Fatalf("unified first run: host %d card %d", e.PeakHost/gb, e.PeakCard)
+	}
+}
+
+func TestNoWallClock(t *testing.T) {
+	files, _ := filepath.Glob("*.go")
+	for _, path := range files {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if x, ok := sel.X.(*ast.Ident); ok && x.Name == "time" && slices.Contains(strings.Fields("Now Sleep After Tick NewTicker NewTimer Since Until AfterFunc"), sel.Sel.Name) {
+					t.Errorf("%s uses time.%s", path, sel.Sel.Name)
+				}
+			}
+			return true
+		})
+	}
+}

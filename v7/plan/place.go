@@ -1,0 +1,481 @@
+package plan
+
+import (
+	"cmp"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// place decides one job, in rank order: start it on its best route, wait
+// for a clearly faster one, make room, fence the room it waits for, or name
+// what withholds it.
+func (p *pass) place(j *job) {
+	if j.only != nil {
+		j.only.openings--
+		j.only = nil
+	}
+	id := j.v.ID
+	switch {
+	case j.v.Reason != nil:
+		p.out.Reasons[id] = *j.v.Reason
+		return
+	case !j.v.Ready:
+		p.out.Reasons[id] = p.reason(contract.ReasonUpstream, "", &p.soon, "")
+		return
+	}
+	routes := p.routes(j)
+	if detail, all := ruledEverywhere(routes); all {
+		p.out.Reasons[id] = p.reason(contract.ReasonCantRunAnywhere, "", nil, detail)
+		return
+	}
+	p.blockedHere(j, routes)
+	if limit, ok := p.s.Policy.Limits[j.v.Project]; ok && p.running[j.v.Project] >= limit {
+		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, fmt.Sprintf("%d running", limit))
+		return
+	}
+	open := gateShared(routes)
+	var now, wait []*route
+	for _, r := range open {
+		if r.startable() {
+			now = append(now, r)
+		} else {
+			wait = append(wait, r)
+		}
+	}
+	if len(now) > 0 {
+		b, why := p.best(append(now, wait...))
+		if !b.startable() {
+			f, fwhy := p.best(now)
+			if p.worthWaiting(j, b, f) {
+				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, endedBy(b.start), "")
+				return
+			}
+			b, why = f, fwhy
+		}
+		p.start(j, b, why)
+		return
+	}
+	if p.makeRoom(j, open, wait) {
+		return
+	}
+	if len(wait) > 0 {
+		b, _ := p.best(wait)
+		if f := b.fence; f != nil {
+			by := p.soon
+			if f.known && f.dur != contract.Unknown {
+				by = f.until.Add(f.dur)
+			}
+			p.out.Reasons[id] = p.reason(contract.ReasonBehindHigher, b.m.v.ID, &by, "behind "+f.head.v.ID)
+			return
+		}
+		until, g := b.start, endedBy(b.start)
+		if !b.known {
+			until, g = p.soon, func(h *holder) bool { return h.ends }
+		}
+		p.head(j, b, contract.ReasonWaitingForRoom, until, b.known, g, short(b))
+		return
+	}
+	var nearest *contract.Reason
+	for _, r := range routes {
+		if r.block != nil && (nearest == nil || nearer(*r.block, *nearest)) {
+			nearest = r.block
+		}
+	}
+	p.out.Reasons[id] = *nearest
+}
+
+// ruledEverywhere reports a job every machine rules out, with what rules it
+// out ("can't run anywhere" is never scoped to one machine).
+func ruledEverywhere(routes []*route) (string, bool) {
+	var why []string
+	for _, r := range routes {
+		if r.ruled == "" {
+			return "", false
+		}
+		if !slices.Contains(why, r.ruled) {
+			why = append(why, r.ruled)
+		}
+	}
+	slices.Sort(why)
+	return strings.Join(why, "; "), true
+}
+
+// blockedHere records, for each machine where every route is withheld,
+// the nearest of those blocks: the idle-slot ledger names it.
+func (p *pass) blockedHere(j *job, routes []*route) {
+	for _, m := range p.machines {
+		var near *contract.Reason
+		for _, r := range routes {
+			if r.m != m || r.ruled != "" {
+				continue
+			}
+			if r.block == nil {
+				near = nil
+				break
+			}
+			if near == nil || nearer(*r.block, *near) {
+				near = r.block
+			}
+		}
+		if near != nil {
+			j.here[m.v.ID] = *near
+		} else {
+			delete(j.here, m.v.ID)
+		}
+	}
+}
+
+// gateShared keeps a shared interactive host for work no ordinary host can
+// take now (MY-62, MY-45).
+func gateShared(routes []*route) []*route {
+	ordinary := false
+	for _, r := range routes {
+		ordinary = ordinary || r.startable() && r.m.v.Role != "interactive"
+	}
+	var out []*route
+	for _, r := range routes {
+		if r.open() && !(ordinary && r.m.v.Role == "interactive") {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// worthWaiting is the tail rule: a slower route that can start now takes
+// the job unless the faster route is clearly expected to finish it, and the
+// comparable backlog behind it, first.
+func (p *pass) worthWaiting(j *job, fast, slow *route) bool {
+	c := p.cost(fast)
+	if c.dur == contract.Unknown || !c.fixedKnown || c.s <= 0 {
+		return false
+	}
+	n := float64(1 + p.backlog(j))
+	c.t = c.fixed + time.Duration(n*float64(c.dur)/c.s)
+	if c.spread != contract.Unknown {
+		c.spread = time.Duration(n * float64(c.spread))
+	}
+	return clearlyBetter(c, p.cost(slow))
+}
+
+// backlog counts ready jobs of the same work ranked after j and not yet
+// placed.
+func (p *pass) backlog(j *job) int {
+	n, after := 0, false
+	for _, o := range p.order {
+		if o == j {
+			after = true
+			continue
+		}
+		if after && o.v.Work == j.v.Work && o.v.Ready && o.v.Reason == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *pass) start(j *job, r *route, why string) {
+	cards := r.devices
+	p.take(j, r, cards)
+	expected := map[string]uint64{}
+	for name, n := range r.need(cards) {
+		expected[name] = uint64(n)
+	}
+	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards,
+		Cores: r.cores, Expected: expected, Prepare: r.prepare, Why: why})
+	code, by := contract.ReasonStarting, p.soon
+	if r.prepare {
+		code = contract.ReasonPreparing
+		if r.est.Setup != contract.Unknown {
+			by = p.soon.Add(r.est.Setup)
+		}
+	}
+	p.out.Reasons[j.v.ID] = p.reason(code, r.m.v.ID, &by, why)
+}
+
+// head makes j the head of r's room: its fence keeps that room until its
+// earliest start, and its reason is bounded by that start.
+func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, g gone, detail string) {
+	f := r.m.fenceFor(r, until, known, g)
+	r.m.fences = append(r.m.fences, f)
+	p.out.Fences = append(p.out.Fences, outFences(r.m, f)...)
+	p.out.Reasons[j.v.ID] = p.reason(code, r.m.v.ID, &until, detail)
+}
+
+func outFences(m *machine, f *fence) []contract.Fence {
+	var out []contract.Fence
+	for _, name := range sortedKeys(f.need) {
+		out = append(out, contract.Fence{Machine: m.v.ID, Pool: name, Bytes: uint64(f.need[name]), Head: f.head.v.ID, Until: f.until})
+	}
+	return append(out, contract.Fence{Machine: m.v.ID, Pool: "cpu", Cores: f.cores, Head: f.head.v.ID, Until: f.until})
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// short names what a head waits for on its route.
+func short(r *route) string {
+	m := r.m
+	switch {
+	case m.slack("ram", nil) < r.host:
+		return fmt.Sprintf("memory: needs %s, %s free", gib(r.host), gib(max(0, m.slack("ram", nil))))
+	case m.cpu+1e-9 < r.cores:
+		return fmt.Sprintf("cores: needs %.1f, %.1f free", r.cores, max(0, m.cpu))
+	case r.v.Cards > 0:
+		return fmt.Sprintf("%d free %s card(s)", r.v.Cards, r.v.Target.Platform)
+	}
+	return "the whole host"
+}
+
+func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
+
+// makeRoom moves running work through the one move path (spec §2.4 item 7):
+// production releases lower-tier attempts on one chosen host when releasing
+// them would make it fit (memory v2 R2); higher-ranked work moves resumable
+// lower-ranked work; and portable work leaves the one machine that can run
+// a waiting job (MY-18, MY-26). It prefers the host whose release costs
+// least, and counts attempts already stopping as room on its way.
+func (p *pass) makeRoom(j *job, open, wait []*route) bool {
+	onlyOne := p.machinesFor(j) == 1
+	type option struct {
+		r       *route
+		victims []*holder
+		causes  []contract.StopCause
+		cost    time.Duration
+	}
+	var best *option
+	for _, r := range open {
+		if r.fence != nil || r.startable() {
+			continue
+		}
+		pending := func(h *holder) bool { return h.stopping }
+		var cands []*holder
+		var causes []contract.StopCause
+		for _, h := range r.m.holders {
+			if c, ok := p.cause(j, h, onlyOne); ok {
+				cands, causes = append(cands, h), append(causes, c)
+			}
+		}
+		order := stopOrder(cands)
+		chosen := map[*holder]bool{}
+		g := func(h *holder) bool { return pending(h) || chosen[h] }
+		for _, h := range order {
+			chosen[h] = true
+		}
+		if _, ok := r.m.fit(r, g); !ok {
+			continue
+		}
+		clear(chosen)
+		o := &option{r: r}
+		for _, h := range order {
+			if _, ok := r.m.fit(r, g); ok {
+				break
+			}
+			chosen[h] = true
+			o.victims = append(o.victims, h)
+			o.causes = append(o.causes, causes[slices.Index(cands, h)])
+			o.cost += p.moveCost(h)
+		}
+		if j.v.Class != "production" && len(o.victims) > 0 && !p.worthMoving(j, wait, o.cost) {
+			continue
+		}
+		if best == nil || o.cost < best.cost || o.cost == best.cost && p.tie(o.r, best.r) < 0 {
+			best = o
+		}
+	}
+	if best == nil {
+		return false
+	}
+	var grace time.Duration
+	for i, h := range best.victims {
+		grace = max(grace, p.stop(h, best.causes[i], j.v.ID))
+	}
+	for _, h := range best.r.m.holders {
+		if h.stopping && h.job != nil && h.a != nil {
+			grace = max(grace, p.grace(h.job.v, h.a.Machine))
+		}
+	}
+	r := best.r
+	victims := map[*holder]bool{}
+	for _, h := range best.victims {
+		victims[h] = true
+	}
+	r.devices, _ = r.m.fit(r, func(h *holder) bool { return h.stopping || victims[h] })
+	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+checkin), false, func(h *holder) bool { return h.stopping }, "")
+	return true
+}
+
+// worthMoving: a move must cost less than waiting. Production never waits
+// for lower tiers (MY-56); everything else moves running work only after it
+// has waited at least the move's cost and when no route opens sooner.
+func (p *pass) worthMoving(j *job, wait []*route, cost time.Duration) bool {
+	if p.now.Sub(j.v.Queued) < cost {
+		return false
+	}
+	for _, r := range wait {
+		if r.fence == nil && r.known && r.start.Sub(p.now) <= cost {
+			return false
+		}
+	}
+	return true
+}
+
+// machinesFor counts the machines that don't rule a job out.
+func (p *pass) machinesFor(j *job) int {
+	n := 0
+	for _, m := range p.machines {
+		for vi := range j.v.Variants {
+			if ruleOut(j.v, &j.v.Variants[vi], m) == "" {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
+// cause says whether a running attempt may be stopped for j, and why.
+// Production never yields to non-production; work that can't save is never
+// stopped for rank; the one guard protects a job that was stopped twice
+// until it has run its move's cost.
+func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
+	if h.stopping || h.a == nil || h.job == nil {
+		return "", false
+	}
+	if h.a.Class == "production" && j.v.Class != "production" || p.guarded(h) {
+		return "", false
+	}
+	hr, jr := h.job.rank, j.rank
+	switch {
+	case j.v.Class == "production" && hr.tier > jr.tier:
+		return contract.StopPreempt, true
+	case h.a.Resumable && below(hr, jr):
+		return contract.StopRank, true
+	case onlyOne && hr.tier >= jr.tier && (h.a.Resumable && !h.a.LastSave.IsZero() || h.job.v.Preemptible) && p.elsewhere(h):
+		return contract.StopYield, true
+	}
+	return "", false
+}
+
+// guarded is the one guard: after two planned stops a job runs at least its
+// measured move cost before another priority stop.
+func (p *pass) guarded(h *holder) bool {
+	return h.job.v.PlannedStops >= 2 && p.now.Sub(h.a.StartedAt) < p.moveCost(h)
+}
+
+// moveCost is the measured save plus the cheapest known setup elsewhere.
+func (p *pass) moveCost(h *holder) time.Duration {
+	if h.job == nil || h.a == nil {
+		return firstSave
+	}
+	save := p.saveTime(h.job.v, h.a.Machine)
+	if save == contract.Unknown {
+		save = firstSave
+	}
+	setup := time.Duration(math.MaxInt64)
+	for k, e := range h.job.v.Estimates {
+		if k.Machine != h.a.Machine && e.Setup != contract.Unknown {
+			setup = min(setup, e.Setup)
+		}
+	}
+	if setup == math.MaxInt64 {
+		setup = 0
+	}
+	return save + setup
+}
+
+// elsewhere reports that a running job could run on another machine.
+func (p *pass) elsewhere(h *holder) bool {
+	for _, m := range p.machines {
+		if m.v.ID == h.a.Machine || m.block != nil {
+			continue
+		}
+		for vi := range h.job.v.Variants {
+			if ruleOut(h.job.v, &h.job.v.Variants[vi], m) == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stopOrder is memory v2's: the lowest tier first, then attempts over
+// their E (largest overshoot first), resumable before non-resumable, then
+// the newest.
+func stopOrder(hs []*holder) []*holder {
+	out := slices.Clone(hs)
+	slices.SortStableFunc(out, func(a, b *holder) int {
+		return cmp.Or(cmp.Compare(b.tier, a.tier), cmp.Compare(b.over, a.over), compareBool(!a.a.Resumable, !b.a.Resumable),
+			b.a.StartedAt.Compare(a.a.StartedAt), compareStrings(a.a.Ref.Job, b.a.Ref.Job))
+	})
+	return out
+}
+
+// stop sends an attempt down the move path and returns its grace.
+func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Duration {
+	h.stopping = true
+	grace := time.Duration(0)
+	if h.a.Resumable {
+		grace = firstSave
+		if h.job != nil {
+			grace = p.grace(h.job.v, h.a.Machine)
+		}
+	}
+	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
+	return grace
+}
+
+// stopForMemory is R4's queue side on one sample: a pool whose reading is
+// into its keep stops one attempt, in stop order, unless one on it is
+// already stopping. Free is reported less keep and floors at zero, so zero
+// means short only where there is a keep; a full card with no keep is just
+// full. The sample carries no growth rates, so this is R4's forecast at
+// zero lead (see the PR body).
+func (p *pass) stopForMemory() {
+	for _, m := range p.machines {
+		if m.block != nil && m.block.Code == contract.ReasonMachineSilent {
+			continue
+		}
+		for _, pl := range m.v.Sample.Pools {
+			if pl.FreeBytes > 0 || pl.KeepBytes == 0 {
+				continue
+			}
+			var on []*holder
+			busy := false
+			for _, h := range m.holders {
+				if h.commit[pl.Name] > 0 {
+					busy = busy || h.stopping
+					on = append(on, h)
+				}
+			}
+			if !busy && len(on) > 0 {
+				p.stop(stopOrder(on)[0], contract.StopMemory, "")
+			}
+		}
+	}
+}
+
+// stopForOwners moves work off a shared host under measured owner pressure
+// (MY-62); the owner outranks every tier.
+func (p *pass) stopForOwners() {
+	for _, m := range p.machines {
+		if m.v.Role != "interactive" || !m.v.Sample.Owner.Pressure {
+			continue
+		}
+		for _, h := range m.holders {
+			if !h.stopping {
+				p.stop(h, contract.StopOwner, "")
+			}
+		}
+	}
+}
