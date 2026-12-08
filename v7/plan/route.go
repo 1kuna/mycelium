@@ -193,7 +193,7 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 		return "too few cores"
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(inv.Sandbox) == 0:
 		return "no sandbox"
-	case jv.ResumeTargets != nil && !slices.Contains(jv.ResumeTargets, v.Target):
+	case jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(inv.Kind) == v.Target.On(inv.Kind) }):
 		return "its checkpoint can't resume on this target"
 	}
 	for _, t := range v.Tools {
