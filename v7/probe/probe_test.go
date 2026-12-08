@@ -75,9 +75,9 @@ func TestKeep(t *testing.T) {
 	at := time.Unix(1_000_000, 0)
 	ref := contract.AttemptRef{Job: "j", Attempt: 1}
 	sec := time.Second
-	h.observe(at, 100<<30, map[contract.AttemptRef]uint64{ref: 1 << 30}, sec)
+	h.observe(at, 100<<30, map[contract.AttemptRef]uint64{ref: 1 << 30}, true, sec)
 	// Free falls 10 GiB while the attempt grew 4 GiB: 6 GiB is others' burst.
-	h.observe(at.Add(sec), 90<<30, map[contract.AttemptRef]uint64{ref: 5 << 30}, sec)
+	h.observe(at.Add(sec), 90<<30, map[contract.AttemptRef]uint64{ref: 5 << 30}, true, sec)
 	if got := h.keep(0, true, sec); got != 6<<30 {
 		t.Fatalf("contained keep %d", got>>30)
 	}
@@ -89,9 +89,43 @@ func TestKeep(t *testing.T) {
 		t.Fatalf("uncontained keep %d", got>>30)
 	}
 	// A day later the burst has aged out.
-	h.observe(at.Add(25*time.Hour), 90<<30, map[contract.AttemptRef]uint64{}, sec)
+	h.observe(at.Add(25*time.Hour), 90<<30, map[contract.AttemptRef]uint64{}, true, sec)
 	if got := h.keep(0, true, sec); got != 0 {
 		t.Fatalf("aged keep %d", got)
+	}
+}
+
+// An attempt's own memory is never others' burst. On a unified host a model
+// load stalled the worker's sampling; the load then showed up between two
+// samples as a new attempt's first footprint, as the growth of an attempt
+// let go before its tree ended, or behind a device reading that failed.
+// Each was charged to the owners, and the pool's ceiling fell by the load
+// for a day (82 GiB of a 121 GiB pool).
+func TestKeepIsOnlyOthersUse(t *testing.T) {
+	var h poolHistory
+	at := time.Unix(1_000_000, 0)
+	a, b := contract.AttemptRef{Job: "a", Attempt: 1}, contract.AttemptRef{Job: "b", Attempt: 1}
+	sec := time.Second
+	h.observe(at, 100<<30, map[contract.AttemptRef]uint64{a: 1 << 30}, true, sec)
+	// b is first sampled after loading 80 GiB: the fall is b's own.
+	h.observe(at.Add(sec), 20<<30, map[contract.AttemptRef]uint64{a: 1 << 30, b: 80 << 30}, true, sec)
+	if got := h.keep(0, true, sec); got != 0 {
+		t.Fatalf("new attempt counted as others' burst: keep %d GiB", got>>30)
+	}
+	// a is let go and leaves the sample while its tree, still ending, grew.
+	h.observe(at.Add(2*sec), 10<<30, map[contract.AttemptRef]uint64{b: 80 << 30}, true, sec)
+	// b's device memory couldn't be read: its footprint misses 10 GiB.
+	h.observe(at.Add(3*sec), 0, map[contract.AttemptRef]uint64{b: 70 << 30}, false, sec)
+	if got := h.keep(0, true, sec); got != 0 {
+		t.Fatalf("attempt's own change counted as others' burst: keep %d GiB", got>>30)
+	}
+	// With every footprint read at both ends, others' use counts again: free
+	// falls 6 GiB while b grows 2 GiB and a new attempt holds 1 GiB.
+	c := contract.AttemptRef{Job: "c", Attempt: 1}
+	h.observe(at.Add(4*sec), 10<<30, map[contract.AttemptRef]uint64{b: 80 << 30}, true, sec)
+	h.observe(at.Add(5*sec), 4<<30, map[contract.AttemptRef]uint64{b: 82 << 30, c: 1 << 30}, true, sec)
+	if got := h.keep(0, true, sec); got != 3<<30 {
+		t.Fatalf("others' burst keep %d GiB, want 3", got>>30)
 	}
 }
 
