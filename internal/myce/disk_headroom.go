@@ -89,8 +89,8 @@ func (q *Queue) diskWork(j *Job, m *Machine) diskWork {
 }
 
 // stagingRoomRefusal is a worker's refusal to stage this job for want of room:
-// the bytes it still lacked after reclaiming what it could, and its
-// cache-volume reading then. Placement on that host charges those bytes and
+// the bytes that admission still needed (its remaining need, after reclaiming
+// what it could), and its cache-volume reading then. Placement on that host charges those bytes and
 // waits for a newer reading, so a retry rests on measured room rather than a
 // timer, and the disk demand asks the worker to free them.
 type stagingRoomRefusal struct {
@@ -310,7 +310,7 @@ func (d diskDemand) detail(work diskWork) string {
 		diskCheckpoint:     "checkpoints (manifest or disk.checkpoint_bytes)",
 		diskEnvironment:    "measured uncached environment",
 		diskSnapshots:      "measured uncached model snapshots",
-		diskRefusedStaging: "room the worker lacked at its staging refusal",
+		diskRefusedStaging: "room the refused staging still needed",
 	}
 	var parts []string
 	for charge, bytes := range d {

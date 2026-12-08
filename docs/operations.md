@@ -746,8 +746,9 @@ When a snapshot blocks admission, the refusal records its key and referencing
 job IDs.
 
 Model snapshots stage against live disk headroom, like shared inputs and the
-file cache; `--model-cache-bytes` is retired and ignored. A storage refusal
-records the bytes the worker still lacked. The queue charges them on that
+file cache; `--model-cache-bytes` is retired and ignored. Installers no longer
+write it; already installed services may still pass it for one release. A
+storage refusal records the bytes that admission still needed. The queue charges them on that
 host's cache volume and offers the job there again only on a newer disk
 reading with room, so the job holds on `disk_headroom` instead of retrying on
 a timer.

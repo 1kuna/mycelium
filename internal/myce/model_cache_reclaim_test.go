@@ -157,7 +157,7 @@ func TestModelCacheAdmissionWithRoomBackfillsAfterRefusal(t *testing.T) {
 	q.mu.Lock()
 	why := q.diskHeadroomReason(q.s.Jobs[head.ID], &m)
 	q.mu.Unlock()
-	if !strings.Contains(why, "room the worker lacked") {
+	if !strings.Contains(why, "room the refused staging still needed") {
 		t.Fatalf("disk rule does not charge the refused room: %q", why)
 	}
 	release()
