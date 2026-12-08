@@ -317,6 +317,10 @@ type EnvRequest struct {
 	HostFingerprint string        // a CPU variant's check requalifies when it changes
 	Args            []string      // an extension's job arguments
 	Logs            io.Writer
+	// JobEnv is the launching attempt's environment around an activation,
+	// the same one its command gets (procenv.Attempt). The check runs in it
+	// with the MYCE_CHECK_* variables on top, as r6.77 ran it (#2909).
+	JobEnv func(Activation) map[string]string
 }
 
 type Activation struct {

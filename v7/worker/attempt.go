@@ -13,6 +13,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 // attempt is one exact attempt this worker holds. Its goroutine (life) owns
@@ -208,6 +209,11 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if !ok {
 		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "job", Code: "workdir_invalid"}, nil)
 	}
+	// One environment for the attempt's command and for the check that gates
+	// it (#2909): procenv.Attempt around whichever activation each runs in.
+	attemptEnv := func(act contract.Activation) map[string]string {
+		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
+	}
 	var act contract.Activation
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
@@ -215,7 +221,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool}
+			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv}
 		if l.CheckOnly {
 			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
 		}
@@ -245,7 +251,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Dirs:        a.dirs,
 		Command:     command,
 		Workdir:     wd,
-		Env:         jobEnv(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host),
+		Env:         attemptEnv(act),
 		Sidecars:    sidecars,
 		Devices:     devices,
 		Cores:       l.Cores,

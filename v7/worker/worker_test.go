@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1078,7 +1079,7 @@ func TestStopBeforeStart(t *testing.T) {
 
 func writeJSONFile(t *testing.T, path string, v any) {
 	t.Helper()
-	data, err := jsonMarshal(v)
+	data, err := json.Marshal(v)
 	if err != nil {
 		t.Fatal(err)
 	}

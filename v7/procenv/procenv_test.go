@@ -1,14 +1,11 @@
-package worker
+package procenv
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
 )
-
-var jsonMarshal = json.Marshal
 
 // Security invariant (MY-23): the job environment never holds the fleet's
 // variables or a credentialed proxy from the worker, whatever run.env or
@@ -28,11 +25,13 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 		SharedInputs: map[string]contract.SharedInput{"corpus-v2": {}},
 		Sidecars:     []contract.Sidecar{{Name: "db", Port: ptr(5432)}},
 	}
-	dirs := attemptDirs("/state", "j-2")
+	dirs := contract.AttemptDirs{Root: "/state/j-2", Work: "/state/j-2/work", Tmp: "/state/j-2/tmp", Checkpoint: "/state/j-2/checkpoint", Scratch: "/state/j-2/scratch"}
 	act := contract.Activation{Env: map[string]string{"MYCE_JOINING_FILE": "x", "VIRTUAL_ENV": "/env"}, Dir: "/env"}
 	l.CheckpointPolicy = "local_files"
 	inputs := map[string]string{"MYCE_INPUT_CORPUS-V2": "/cache/trees/x"}
-	env := jobEnv(environ, l, dirs, act, inputs, make([]contract.Device, 2), "node-a")
+	l.Extension = &contract.Extension{Name: "stage", Version: "3"}
+	devices := []contract.Device{{Selector: "2"}, {Selector: "5"}}
+	env := Attempt(environ, l, dirs, act, inputs, devices, "node-a")
 	for _, k := range []string{"MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE", "HTTPS_PROXY", "ALL_PROXY", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY"} {
 		if v, ok := env[k]; ok {
 			t.Errorf("%s=%q reached the job", k, v)
@@ -50,7 +49,11 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 		"MYCE_CHECKPOINT_PROTOCOL": contract.CheckpointProtocolFiles, "MYCE_PLATFORM": "cuda", "MYCE_DEVICE": "cuda:0",
 		"MYCE_GPU_COUNT": "2", "MYCE_MACHINE": "node-a", "MYCE_CPUS": "3", "MYCE_MEMORY_LIMIT_BYTES": "1073741824",
 		"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "3", "TMPDIR": dirs.Tmp, "MYCE_SCRATCH_DIR": dirs.Scratch,
-		"MYCE_INPUT_CORPUS-V2": "/cache/trees/x",
+		"MYCE_INPUT_CORPUS-V2": "/cache/trees/x", "TMP": dirs.Tmp, "TEMP": dirs.Tmp, "MYCE_DEVICES": "2,5",
+		"MYCE_PROGRESS_FILE": "/state/j-2/progress.json",
+		// r6.77's extension stage variables (#2909).
+		"MYCE_EXTENSION_NAME": "stage", "MYCE_EXTENSION_VERSION": "3", "MYCE_WORK": "extension:stage",
+		"MYCE_EXTENSION_CACHE": "/env", "PYTHONDONTWRITEBYTECODE": "1",
 	}
 	for k, v := range want {
 		if env[k] != v {
