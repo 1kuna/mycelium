@@ -180,6 +180,36 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	}
 }
 
+// Delivery is at least once, keyed by delivery_id: a queue that dies after
+// the receiver acknowledged a POST but before its record committed sends it
+// again after the restart, with the same delivery_id (#2853 round 4,
+// blocker 10).
+func TestCrashBeforeTheRecordResendsTheSameDelivery(t *testing.T) {
+	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
+	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
+	j := finished("a", contract.StateSucceeded)
+	j.CompletionTarget = "agent"
+	f.setView(j)
+	f.mu.Lock()
+	f.errs["SetSetting"] = errors.New("queue died before the commit")
+	f.mu.Unlock()
+	stop := start(t, f, "", clock)
+	eventually(t, "the first POST", func() bool { return len(rcv.events()) == 1 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	delete(f.errs, "SetSetting")
+	f.mu.Unlock()
+	stop = start(t, f, "", clock)
+	defer func() { _ = stop() }()
+	eventually(t, "the resend", func() bool { return len(rcv.events()) == 2 })
+	got := rcv.events()
+	if got[0].ID != "job-completion/a" || got[1].ID != got[0].ID {
+		t.Fatalf("resend changed the delivery_id: %q then %q", got[0].ID, got[1].ID)
+	}
+}
+
 // Each completion is recorded right after its POST succeeds, before the
 // next POST, so a queue that dies while the next receiver is slow resends
 // only that one; a stop finishes the POST in flight and records it

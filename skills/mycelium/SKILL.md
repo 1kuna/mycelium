@@ -61,7 +61,7 @@ Add `mycelium-client` to the job's environment or ship the helper with its sourc
 
 ## 4. Wait
 
-Agents submit with `--notify TARGET` and hand back the job IDs. The [registered receiver](t3-binding.md) wakes the project once per submitted job after its pieces settle. For an interactive session, use `myce wait JOB_ID`; the [waiting guide](references/waiting.md#wait) covers multiple jobs, Python and stalled calls.
+Agents submit with `--notify TARGET` and hand back the job IDs. The [registered receiver](t3-binding.md) wakes the project for each submitted job after its pieces settle. Delivery is at least once: deduplicate on the event's `delivery_id`, which stays the same across retries and queue restarts. For an interactive session, use `myce wait JOB_ID`; the [waiting guide](references/waiting.md#wait) covers multiple jobs, Python and stalled calls.
 
 ## 5. Status and holds
 
