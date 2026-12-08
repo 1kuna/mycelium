@@ -53,7 +53,8 @@ type Queue struct {
 	mu        sync.Mutex
 	jobs      map[string]*store.Job // non-terminal jobs
 	variants  map[string][]contract.Variant
-	attempts  map[string]*store.Attempt // attempts not yet proven released
+	pieces    map[string]contract.FileManifest // live fan-out parent -> its succeeded pieces' outputs, held for it
+	attempts  map[string]*store.Attempt        // attempts not yet proven released
 	machines  map[string]*machine
 	exts      map[string]contract.Extension // by digest
 	policy    contract.Policy
@@ -118,7 +119,7 @@ func Open(cfg Config) (*Queue, error) {
 	}
 	q := &Queue{
 		cfg: cfg, db: db, clock: cfg.Clock,
-		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{},
+		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]contract.FileManifest{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
@@ -162,6 +163,22 @@ func (q *Queue) load() error {
 	return q.db.Read(func(tx *store.Tx) error {
 		if err := tx.Jobs("live=1", nil, func(j *store.Job) error { q.jobs[j.ID] = j; return nil }); err != nil {
 			return err
+		}
+		for id, j := range q.jobs {
+			if len(j.Children) == 0 {
+				continue
+			}
+			out := contract.FileManifest{}
+			for _, cid := range j.Children {
+				c, err := tx.Job(cid)
+				if err != nil {
+					return err
+				}
+				if c != nil && c.State == contract.StateSucceeded {
+					addPiece(out, c)
+				}
+			}
+			q.pieces[id] = out
 		}
 		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error { q.attempts[store.AttemptID(a.Ref)] = a; return nil }); err != nil {
 			return err
@@ -288,14 +305,15 @@ type txn struct {
 	extra    []func(*store.Tx) error
 	obs      []contract.Observation
 	see      []contract.FileRef
-	notes    map[string]string // job -> ledger reason for this write
+	pieces   map[string]contract.FileManifest // parent -> its succeeded pieces' outputs after this write
+	notes    map[string]string                // job -> ledger reason for this write
 	kick     bool
 }
 
 // tx runs fn and commits its changes. The caller holds q.mu.
 func (q *Queue) tx(fn func(w *txn) error) error {
 	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]contract.JobState{},
-		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}}
+		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]contract.FileManifest{}}
 	if err := fn(w); err != nil {
 		return err
 	}
@@ -409,10 +427,14 @@ func (w *txn) commit() error {
 			q.named[r.SHA256] = true
 		}
 	}
+	for id, out := range w.pieces {
+		q.pieces[id] = out
+	}
 	for id, j := range w.jobs {
 		if j.State.Terminal() {
 			delete(q.jobs, id)
 			delete(q.variants, id)
+			delete(q.pieces, id)
 		} else {
 			if _, ok := q.variants[id]; !ok || w.before[id] == "" {
 				q.variants[id] = q.compile(j.Spec)

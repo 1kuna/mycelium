@@ -5,6 +5,7 @@ import (
 	"context"
 	"maps"
 	"reflect"
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -43,7 +44,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if m == nil && c.Inventory == nil {
 		return contract.CheckinReply{}, fieldErr(contract.CodeRequestInvalid, "inventory", "a machine's first check-in carries its inventory")
 	}
-	if m != nil && m.rec.Session != "" && c.Session != m.rec.Session && c.PreviousSession != m.rec.Session && !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance() {
+	// A worker whose custody names the bound session, or one it took over,
+	// succeeds it: knowing the session proves it read this machine's custody.
+	if m != nil && m.rec.Session != "" && c.Session != m.rec.Session && !m.succeeds(c.PreviousSession) && !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance() {
 		return contract.CheckinReply{}, apiErr(409, "machine_session_conflict", "another worker on this machine is checking in; one machine runs one worker")
 	}
 	reported := map[string]contract.AttemptReport{}
@@ -59,7 +62,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				continue
 			}
 			// A restarted worker: rebind what it adopted, the rest is gone.
-			if _, ok := reported[id]; ok && c.PreviousSession == a.Session && a.EndedAt == nil {
+			if _, ok := reported[id]; ok && m.succeeds(c.PreviousSession) && m.succeeds(a.Session) && a.EndedAt == nil {
 				w.attempt(id).Session = c.Session
 				continue
 			}
@@ -129,6 +132,18 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	return reply, nil
 }
 
+// jobOr is a live job as this write leaves it so far, without touching it;
+// nil once terminal.
+func (w *txn) jobOr(id string) *store.Job {
+	if j := w.jobs[id]; j != nil {
+		if j.State.Terminal() {
+			return nil
+		}
+		return j
+	}
+	return w.q.jobs[id]
+}
+
 func (w *txn) attemptOr(id string) *store.Attempt {
 	if a := w.attempts[id]; a != nil {
 		return a
@@ -136,8 +151,22 @@ func (w *txn) attemptOr(id string) *store.Attempt {
 	return w.q.attempts[id]
 }
 
+// succeeds reports whether a check-in naming session as its previous one
+// comes from the worker that holds this machine's attempts: the session is
+// the bound one, or one the bound session took over before it recorded its
+// own in custody.
+func (m *machine) succeeds(session string) bool {
+	return m != nil && session != "" && (session == m.rec.Session || slices.Contains(m.rec.Previous, session))
+}
+
 // checkinMachine creates or updates the machine's durable record when its
 // identity, inventory or session changed.
+//
+// A rebind and the worker's custody update are two writes on two hosts. The
+// worker can die between them, so its successor's custody names a session
+// the queue already replaced. The record keeps every session a rebind
+// replaced until the bound session checks in without a previous session,
+// which it does only once its custody names it.
 func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Machine {
 	if m == nil {
 		rec := &store.Machine{ID: c.Machine, Session: c.Session, Version: c.Version, Inventory: *c.Inventory, FirstSeen: w.now}
@@ -145,10 +174,17 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		return rec
 	}
 	rec := &m.rec
-	if c.Session != rec.Session || c.Version != rec.Version || c.Inventory != nil && !reflect.DeepEqual(*c.Inventory, rec.Inventory) {
+	settled := c.Session == rec.Session && c.PreviousSession == "" && len(rec.Previous) > 0
+	if settled || c.Session != rec.Session || c.Version != rec.Version || c.Inventory != nil && !reflect.DeepEqual(*c.Inventory, rec.Inventory) {
 		rec = w.machine(c.Machine)
-		if c.Session != rec.Session {
-			rec.Leaving = false
+		switch {
+		case c.Session != rec.Session:
+			rec.Leaving, rec.Previous = false, nil
+			if m.succeeds(c.PreviousSession) {
+				rec.Previous = append(slices.Clone(m.rec.Previous), m.rec.Session)
+			}
+		case settled:
+			rec.Previous = nil
 		}
 		rec.Session, rec.Version = c.Session, c.Version
 		if c.Inventory != nil {

@@ -141,7 +141,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	s := j.Spec
 	v := contract.JobView{
 		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
-		StartBy: j.StartBy, GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), Variants: q.variants[j.ID],
+		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
 		Ready: s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
@@ -228,8 +228,9 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	}
 }
 
-// apply commits a plan's starts and stops that still hold. The caller
-// holds q.mu.
+// apply commits a plan's starts and stops that still hold, and pauses or
+// resumes each production start window by what the job now waits on. The
+// caller holds q.mu.
 func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 	q.plan = p
 	sessions := map[string]string{}
@@ -244,7 +245,7 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 			m := q.machines[st.Machine]
 			vs := q.variants[st.Job]
 			if j == nil || m == nil || j.State != contract.StateQueued || j.CancelledAt != nil || w.jobs[st.Job] != nil ||
-				m.rec.Session == "" || m.rec.Session != sessions[st.Machine] || m.lost || m.rec.Off != "" || m.rec.Leaving ||
+				m.rec.Session == "" || m.rec.Session != sessions[st.Machine] || m.lost || m.rec.Off != "" || m.rec.Leaving || m.deviceOff(st.Devices) ||
 				st.Variant < 0 || st.Variant >= len(vs) || !q.roomFor(m, st, granted[st.Machine]) ||
 				held && q.policy.Tier(j.Spec.Project, j.Spec.Class) >= unranked {
 				continue
@@ -265,8 +266,9 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 		for _, sp := range p.Stops {
 			a := q.attempts[store.AttemptID(sp.Ref)]
 			j := q.jobs[sp.Ref.Job]
-			if a == nil || j == nil || a.EndedAt != nil || a.Stop != nil || j.Attempt != sp.Ref.Attempt || j.CancelledAt != nil {
-				continue
+			if a == nil || j == nil || a.EndedAt != nil || a.Stop != nil || j.Attempt != sp.Ref.Attempt || j.CancelledAt != nil ||
+				sp.For != "" && !q.waiting(w.jobOr(sp.For)) {
+				continue // a stop for another job's room stands only while that job still waits for it
 			}
 			wa := w.attempt(store.AttemptID(sp.Ref))
 			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace, At: w.now, For: sp.For}
@@ -274,8 +276,26 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 			wj.State = contract.StateStopping
 			w.note(j.ID, "stop: "+string(sp.Cause))
 		}
+		for id, j := range q.jobs {
+			if j.Spec.Class != "production" || j.StartBy == nil || j.Spec.StartBy != nil || j.Starts > 0 {
+				continue // only a relative window, until the command starts
+			}
+			cur := w.jobOr(id)
+			wait := cur.State == contract.StateQueued && cur.CancelledAt == nil && capacityWait(p.Reasons[id].Code)
+			switch {
+			case wait && cur.StartWait == nil:
+				w.job(id).StartWait = tptr(w.now)
+			case !wait && cur.StartWait != nil:
+				endStartWait(w.job(id), w.now)
+			}
+		}
 		return nil
 	})
+}
+
+// deviceOff reports whether an operator took any of devices off.
+func (m *machine) deviceOff(devices []string) bool {
+	return slices.ContainsFunc(devices, func(d string) bool { _, off := m.rec.DevicesOff[d]; return off })
 }
 
 // unrankedTier revalidates the plan's rank against the waiting set. The
@@ -315,7 +335,7 @@ func (q *Queue) unrankedTier(snap contract.Snapshot) (int, bool) {
 // waiting reports a job the planner would rank for a start, as the snapshot
 // shows it: queued, ready, and without a live current attempt.
 func (q *Queue) waiting(j *store.Job) bool {
-	if len(j.Children) > 0 || j.State != contract.StateQueued || j.CancelledAt != nil {
+	if j == nil || len(j.Children) > 0 || j.State != contract.StateQueued || j.CancelledAt != nil {
 		return false
 	}
 	if j.Spec.After != nil && (j.Dependency == nil || j.Dependency.State != "ready") {

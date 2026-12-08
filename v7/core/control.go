@@ -156,6 +156,7 @@ func (q *Queue) Pause(ctx context.Context, id string, r contract.PauseJobRequest
 }
 
 func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
+	endStartWait(j, w.now) // the pause takes over; resume moves the deadline on by it
 	j.State, j.Pause, j.PausedAt = contract.StatePaused, &p, tptr(w.now)
 	j.PauseRevision++
 	w.note(j.ID, "paused: "+p.Reason)

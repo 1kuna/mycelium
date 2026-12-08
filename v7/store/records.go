@@ -36,6 +36,10 @@ type Job struct {
 	StartBy       *time.Time         `json:"start_by,omitempty"`  // production start deadline, set when the job becomes ready
 	PausedAt      *time.Time         `json:"paused_at,omitempty"` // when the current pause began
 
+	// StartWait is since when a production job's relative start window waits
+	// for room or for a release it caused; StartBy moves on meanwhile.
+	StartWait *time.Time `json:"start_wait,omitempty"`
+
 	FinishedAt  *time.Time      `json:"finished_at,omitempty"`
 	CancelledAt *time.Time      `json:"cancelled_at,omitempty"`
 	ExitCode    *int            `json:"exit_code,omitempty"`
@@ -136,6 +140,7 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 type Machine struct {
 	ID             string             `json:"id"`
 	Session        string             `json:"session,omitempty"`
+	Previous       []string           `json:"previous_sessions,omitempty"` // sessions Session took over that custody may still name; see core.Checkin
 	Version        string             `json:"version,omitempty"`
 	Inventory      contract.Inventory `json:"inventory"`
 	Role           string             `json:"role,omitempty"`

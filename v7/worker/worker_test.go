@@ -270,10 +270,25 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	if term, killed, _, _ := live.state(); term != 0 || killed != 0 {
 		t.Fatal("shutdown touched a running tree")
 	}
+	// Custody can't be rewritten at first: the queue's rebind lands, the
+	// record still names the old session, and the worker keeps naming it.
+	if err := os.Chmod(custodyDir(h.root), 0o500); err != nil {
+		t.Fatal(err)
+	}
 	h.cycle()
 	c := h.api.last()
 	if c.PreviousSession != old || c.Session == old {
 		t.Fatalf("sessions: previous %q session %q, old %q", c.PreviousSession, c.Session, old)
+	}
+	if err := os.Chmod(custodyDir(h.root), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.cycle()
+	if h.api.last().PreviousSession != old {
+		t.Fatal("previous_session dropped while custody still named it")
+	}
+	if recs, err := readRecords(h.root); err != nil || len(recs) != 1 || recs[0].Session != h.w.session {
+		t.Fatalf("custody after rebind: %+v %v", recs, err)
 	}
 	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseRunning || !r.Started {
 		t.Fatalf("adopted attempt: %+v", r)

@@ -21,7 +21,7 @@ var t0 = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
 // fakePlanner places each ready queued job without a core reason on the
 // first fresh, on, idle machine (one attempt per machine), and gives every
-// other waiting job a Mycelium reason.
+// other waiting job a Mycelium reason: releasing while a stop is in progress.
 type fakePlanner struct {
 	mu    sync.Mutex
 	stops []contract.Stop
@@ -34,10 +34,11 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 	p.mu.Unlock()
 	out := contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{}, Stops: stops}
 	busy := map[string]bool{}
+	releasing := false
 	for _, m := range s.Machines {
 		for _, r := range m.Running {
 			busy[m.ID] = true
-			_ = r
+			releasing = releasing || r.Stopping
 		}
 	}
 	by := s.Now.Add(time.Minute)
@@ -65,7 +66,9 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Expected: map[string]uint64{"ram": 1 << 30}, Cores: 1, Why: "first fit"})
 			break
 		}
-		if !placed {
+		if !placed && releasing {
+			out.Reasons[j.ID] = contract.Reason{Code: contract.ReasonReleasing, Owner: contract.OwnerMycelium, Clears: "the stop releases", By: &by}
+		} else if !placed {
 			out.Reasons[j.ID] = contract.Reason{Code: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium, Clears: "room frees", By: &by}
 		}
 	}

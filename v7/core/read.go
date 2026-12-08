@@ -303,7 +303,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.Wait
 			continue
 		}
 		s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision,
-			Spec: &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: j.StartBy, ExpectedMinutes: j.Spec.ExpectedMinutes}}
+			Spec: &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}}
 		if r := q.reason(j); r != nil && !j.State.Terminal() {
 			s.Reason = r.Code
 		} else {

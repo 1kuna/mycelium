@@ -232,9 +232,11 @@ func (w *worker) cycle(ctx context.Context) {
 	if c.Inventory != nil {
 		w.sentInv = true
 	}
-	if c.PreviousSession != "" {
+	// The queue holds the adopted attempts under this session now. Stop
+	// naming the previous one only once custody names this one: the queue
+	// keeps the sessions custody may name until a check-in without one.
+	if c.PreviousSession != "" && w.rebindLocked() {
 		w.prevSession = ""
-		w.rebindLocked()
 	}
 	if reply.Period > 0 {
 		w.period = reply.Period
@@ -265,17 +267,24 @@ func (w *worker) cycle(ctx context.Context) {
 
 // rebindLocked records that the queue now holds every attempt under this
 // session, so a restart before the next check-in reports this session as
-// the previous one. Caller holds w.mu.
-func (w *worker) rebindLocked() {
+// the previous one. It reports whether every record now names it. Caller
+// holds w.mu.
+func (w *worker) rebindLocked() bool {
+	ok := true
 	for _, a := range w.attempts {
 		if a.cleaning || a.rec.Dirs.Root == "" || a.rec.Session == w.session {
 			continue
 		}
-		a.rec.Session = w.session
-		if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+		rec := a.rec
+		rec.Session = w.session
+		if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
 			log.Printf("worker: %v: custody record: %v", a.ref, err)
+			ok = false
+			continue
 		}
+		a.rec.Session = w.session
 	}
+	return ok
 }
 
 // upgrade applies a release the queue names once per version. Running work
