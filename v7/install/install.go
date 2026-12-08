@@ -140,6 +140,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	n := contract.NodeConfig{Roles: []string{role}, Role: "node", FileRetention: 72 * time.Hour}
 	if role == "queue" {
 		f.StringVar(&n.Listen, "listen", "127.0.0.1:7331", "address the queue serves on")
+		f.StringVar(&n.JoiningListen, "joining-listen", ":7332", "pinned TLS address other machines join and work through")
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")

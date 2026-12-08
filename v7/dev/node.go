@@ -71,10 +71,16 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, err
 	}
 	n.Queue, n.Blobs = q, blobs
-	o := cfg.API
-	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, cfg.NotifyAllow
-	n.Handler = api.Handler(q, blobs, o)
+	n.Handler = n.HandlerWith(cfg.API)
 	return n, nil
+}
+
+// HandlerWith is the queue's HTTP surface with o's options, the advice
+// functions and the notify allow-list filled in. The queue role uses it to
+// add the install handlers, which need the open queue.
+func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
+	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
+	return api.Handler(n.Queue, n.Blobs, o)
 }
 
 // tickEvery is the driver's period for clocked decisions (loss after a

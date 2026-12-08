@@ -21,7 +21,8 @@ type NodeConfig struct {
 	Slice         string        `json:"slice,omitempty"`      // Linux: the worker's delegated cgroup v2 slice
 	ReadRoots     []string      `json:"native_read_roots,omitempty"`
 	ExecRoots     []string      `json:"native_exec_roots,omitempty"`
-	Listen        string        `json:"listen,omitempty"`         // queue role
+	Listen        string        `json:"listen,omitempty"`         // queue role: plain HTTP for this machine
+	JoiningListen string        `json:"joining_listen,omitempty"` // queue role: the pinned TLS endpoint other machines join and work through
 	DB            string        `json:"db,omitempty"`             // queue role: SQLite path, or the shared authority DSN file
 	FileRetention time.Duration `json:"file_retention,omitempty"` // default 72h (MY-47)
 }
