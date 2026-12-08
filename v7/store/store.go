@@ -244,13 +244,18 @@ func (d *DB) Changes(after uint64, limit int) ([]Commit, error) {
 	return out, rows.Err()
 }
 
-// Prune drops change-log entries committed before t. Members further
-// behind than that catch up from a snapshot (P10).
-func (d *DB) Prune(before time.Time) error {
+// Prune drops up to limit change-log entries committed before t and
+// reports how many it dropped; the caller repeats it so a long backlog never
+// holds the writer in one statement. Members further behind than that catch
+// up from a snapshot (P10).
+func (d *DB) Prune(before time.Time, limit int) (int64, error) {
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	_, err := d.w.Exec(`DELETE FROM changes WHERE at < ?`, before.UnixNano())
-	return err
+	res, err := d.w.Exec(`DELETE FROM changes WHERE rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)`, before.UnixNano(), limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // Tx is one transaction. Reads see the transaction's own writes.

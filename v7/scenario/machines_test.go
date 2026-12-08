@@ -1,7 +1,14 @@
 package scenario
 
 import (
+	"bytes"
+	"context"
+	"log"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,6 +164,37 @@ func TestSaveAndMove(t *testing.T) {
 		}
 		if got := f.job(j.ID); got.InfrastructureRetries != 0 || got.Losses != 0 {
 			t.Fatalf("charged %+v", got)
+		}
+	})
+	t.Run("a failing NAS mirror is reported and the queue keeps serving", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		f.nas = filepath.Join(f.root, "nas")
+		if err := os.WriteFile(f.nas, nil, 0o600); err != nil { // no folder can be made under it
+			t.Fatal(err)
+		}
+		f.restart()
+		var logs syncBuffer
+		log.SetOutput(&logs)
+		defer log.SetOutput(os.Stderr)
+		ctx, cancel := context.WithCancel(f.ctx)
+		ran := make(chan error, 1)
+		go func() { ran <- f.node.Run(ctx) }()
+		defer cancel()
+		m := f.machine("cpu-a")
+		j := f.submit(resumable(command("mirrored")))
+		f.until("running", m.runsAny(j.ID))
+		if ack, err := m.save(j.ID, 1, "s1"); err != nil || !ack.Accepted {
+			t.Fatalf("save %+v %v", ack, err)
+		}
+		waitFor(t, "the mirror failure", func() bool { return strings.Contains(logs.String(), "checkpoint mirror") || len(ran) > 0 })
+		if len(ran) > 0 {
+			t.Fatalf("the queue stopped: %v", <-ran)
+		}
+		m.exit(j.ID, 0, nil)
+		f.until("it succeeds", f.is(j.ID, contract.StateSucceeded))
+		cancel()
+		if err := <-ran; err != nil {
+			t.Fatalf("run: %v", err)
 		}
 	})
 	t.Run("a sleep notice resumes the job elsewhere at once without a charge", func(t *testing.T) {
@@ -407,4 +445,22 @@ func TestCustody(t *testing.T) {
 			t.Fatalf("twin: %v", err)
 		}
 	})
+}
+
+// syncBuffer collects log lines written from the queue's goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

@@ -72,11 +72,8 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if j, done, err := q.replay(submitted, fp); done || err != nil {
 		return j, err
 	}
-	for _, ref := range stored(spec) {
-		if q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch {
-			return contract.Job{}, &contract.APIError{Status: 503, Code: "file_store_busy", Field: "files", RetryAfter: time.Second,
-				Message: "a named file is being removed by retention; upload it again and resubmit"}
-		}
+	if err := q.fenced("files", epoch, stored(spec)); err != nil {
+		return contract.Job{}, err
 	}
 	var id string
 	err = q.tx(func(w *txn) error {
@@ -181,6 +178,22 @@ func (q *Queue) statAll(ctx context.Context, field string, files contract.FileMa
 		}
 		if !ok {
 			return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
+		}
+	}
+	return nil
+}
+
+// fenced refuses, as retryable, files that retention condemned or whose
+// condemnation changed since epoch. The caller checked their bytes outside
+// the lock, where the sweep may have removed them since; the sender uploads
+// them again and retries. Caller holds q.mu.
+func (q *Queue) fenced(field string, epoch uint64, files ...contract.FileManifest) error {
+	for _, m := range files {
+		for _, ref := range m {
+			if q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch {
+				return &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy, Field: field, RetryAfter: time.Second,
+					Message: "a named file is being removed by retention; upload it again and retry"}
+			}
 		}
 	}
 	return nil

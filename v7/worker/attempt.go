@@ -530,7 +530,25 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 			return
 		}
 	}
-	if err := w.retry(a, func() error { return w.cfg.API.Complete(a.ctx, res) }); err != nil {
+	err := w.retry(a, func() error {
+		err := w.cfg.API.Complete(a.ctx, res)
+		var api *contract.APIError
+		if errors.As(err, &api) && api.Code == contract.CodeFileStoreBusy {
+			// Retention is removing bytes the result names: send them
+			// again. Content addressing gives the same refs.
+			if res.Success {
+				if _, err := w.uploadOutputs(a); err != nil {
+					return err
+				}
+			}
+			if len(res.Kept) > 0 {
+				w.uploadKept(a)
+			}
+			return api
+		}
+		return err
+	})
+	if err != nil {
 		w.giveUp(a, "complete", err)
 		return
 	}

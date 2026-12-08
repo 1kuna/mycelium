@@ -404,6 +404,30 @@ func TestLogDrainDoesNotDelayCheckins(t *testing.T) {
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 }
 
+// A result refused because retention is removing a file it names sends the
+// outputs again before it is retried, so the queue gets bytes the sweep
+// cannot remove.
+func TestRetentionRefusalResendsOutputs(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if err := os.WriteFile(filepath.Join(h.runner.spec(0).Dirs.Work, "r.txt"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.api.mu.Lock()
+	h.api.busy = 1
+	h.api.mu.Unlock()
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+	h.xfer.mu.Lock()
+	puts := h.xfer.puts
+	h.xfer.mu.Unlock()
+	if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 || puts != 2 {
+		t.Fatalf("result %+v after %d uploads", res, puts)
+	}
+}
+
 // A stale directive kills the tree and cleans the attempt.
 func TestStaleKillsAndCleans(t *testing.T) {
 	h := newHarness(t)

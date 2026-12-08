@@ -72,24 +72,16 @@ func (q *Queue) projectID(id string) contract.Job {
 // project computes the job reply from stored facts, live attempts and the
 // latest plan. The reply never echoes run.command or run.env.
 func (q *Queue) project(j *store.Job, detail bool) contract.Job {
-	out := contract.Job{
-		ID: j.ID, State: j.State, Spec: j.Spec, Revision: j.Revision, DiagnosticCode: j.Diagnostic,
-		Queued: j.Queued, WaitingSince: j.WaitingSince, Front: j.Front,
-		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
-		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
-		Pause: j.Pause, PauseRevision: j.PauseRevision, Dependency: j.Dependency, Reason: j.Reason,
-		CompletionTarget: j.Notify,
-	}
-	out.Spec.Run = contract.RunSpec{}
-	if j.State.Terminal() {
-		out.FilesExpired = q.expired(j)
-	} else if r := q.reason(j); r != nil {
+	out := q.record(j)
+	switch r := q.reason(j); {
+	case j.State.Terminal():
+	case r != nil:
 		text := strings.ReplaceAll(r.Code, "_", " ")
 		if r.Detail != "" {
 			text += ": " + r.Detail
 		}
 		out.Reason, out.Hold = text, r.Hold(text)
-	} else if len(j.Children) > 0 {
+	case len(j.Children) > 0:
 		done := 0
 		for _, id := range j.Children {
 			if c := q.lookup(id); c != nil && c.State == contract.StateSucceeded {
@@ -97,15 +89,6 @@ func (q *Queue) project(j *store.Job, detail bool) contract.Job {
 			}
 		}
 		out.Reason = itoa(done) + "/" + itoa(len(j.Children)) + " pieces accepted"
-	}
-	if c := j.Checkpoint; c != nil {
-		out.ResumeFiles = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
-	}
-	if len(j.Children) > 0 {
-		out.FanOut = &contract.FanOutState{Children: j.Children}
-	}
-	if j.Parent != "" {
-		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}}
 	}
 	if j.CancelledAt != nil || j.State == contract.StateCancelled {
 		c := q.cancellation(j)
@@ -219,7 +202,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	err := q.db.Read(func(tx *store.Tx) error {
 		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-window).UnixNano()}, func(j *store.Job) error {
 			if !live[j.ID] {
-				v.Jobs = append(v.Jobs, q.projectTerminal(j))
+				v.Jobs = append(v.Jobs, q.record(j))
 				v.Retained++
 			}
 			return nil
@@ -228,15 +211,31 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	return v, err
 }
 
-// projectTerminal projects a finished job read outside the lock.
-func (q *Queue) projectTerminal(j *store.Job) contract.Job {
+// record projects what a job's stored record holds by itself. A finished
+// job read outside the lock carries the same facts as a live one: delivery
+// reads its completion target, batch parent and pieces from the retained view.
+func (q *Queue) record(j *store.Job) contract.Job {
 	out := contract.Job{
-		ID: j.ID, State: j.State, Spec: j.Spec, Revision: j.Revision, Reason: j.Reason, DiagnosticCode: j.Diagnostic,
-		Queued: j.Queued, WaitingSince: j.WaitingSince, Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses,
-		InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions, FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt,
-		ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs, FilesExpired: q.expired(j), PauseRevision: j.PauseRevision,
+		ID: j.ID, State: j.State, Spec: j.Spec, Revision: j.Revision, DiagnosticCode: j.Diagnostic,
+		Queued: j.Queued, WaitingSince: j.WaitingSince, Front: j.Front,
+		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
+		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
+		Pause: j.Pause, PauseRevision: j.PauseRevision, Dependency: j.Dependency, Reason: j.Reason,
+		CompletionTarget: j.Notify,
 	}
 	out.Spec.Run = contract.RunSpec{}
+	if j.State.Terminal() {
+		out.FilesExpired = q.expired(j)
+	}
+	if c := j.Checkpoint; c != nil {
+		out.ResumeFiles = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
+	}
+	if len(j.Children) > 0 {
+		out.FanOut = &contract.FanOutState{Children: j.Children}
+	}
+	if j.Parent != "" {
+		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}}
+	}
 	return out
 }
 

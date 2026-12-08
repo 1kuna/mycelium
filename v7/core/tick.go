@@ -92,19 +92,36 @@ func (q *Queue) tickJobs(w *txn) {
 }
 
 // prune drops change-log entries and finished jobs' logs past retention.
+// It touches no queue state, so it runs without q.mu, and deletes in short
+// transactions: after downtime the backlog is large, and every check-in's
+// commit waits for the writer.
 func (q *Queue) prune() error {
 	if q.cfg.FileRetention <= 0 {
 		return nil
 	}
 	cutoff := q.clock.Now().Add(-q.cfg.FileRetention)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := q.db.Prune(cutoff); err != nil {
-		return err
+	for {
+		n, err := q.db.Prune(cutoff, pruneBatch)
+		if err != nil {
+			return err
+		}
+		if n < pruneBatch {
+			break
+		}
 	}
-	_, err := q.db.Write(func(tx *store.Tx) error {
-		_, err := tx.Exec(store.Logs, "at < ? AND job IN (SELECT id FROM jobs WHERE live = 0)", cutoff.UnixNano())
-		return err
-	})
-	return err
+	for {
+		var n int64
+		_, err := q.db.Write(func(tx *store.Tx) (err error) {
+			n, err = tx.Exec(store.Logs, "n IN (SELECT n FROM logs WHERE at < ? AND job IN (SELECT id FROM jobs WHERE live = 0) ORDER BY n LIMIT ?)",
+				cutoff.UnixNano(), pruneBatch)
+			return err
+		})
+		if err != nil || n < pruneBatch {
+			return err
+		}
+	}
 }
+
+// pruneBatch is the rows one prune transaction deletes: a check-in's commit
+// waits behind at most one batch.
+const pruneBatch = 1000

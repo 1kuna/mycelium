@@ -33,7 +33,6 @@ type fakeQueue struct {
 	view      contract.View
 	settings  map[string][]byte
 	receivers map[string]contract.Receiver
-	targets   map[string]string
 	policy    contract.Policy
 	parity    []contract.ParityApproval
 	seq       uint64
@@ -43,7 +42,7 @@ type fakeQueue struct {
 
 func newFake() *fakeQueue {
 	return &fakeQueue{errs: map[string]error{}, jobs: map[string]contract.Job{}, settings: map[string][]byte{},
-		receivers: map[string]contract.Receiver{}, targets: map[string]string{}, view: contract.View{At: t0, Plan: contract.Plan{At: t0}}}
+		receivers: map[string]contract.Receiver{}, view: contract.View{At: t0, Plan: contract.Plan{At: t0}}}
 }
 
 func (f *fakeQueue) enter(name string) error {
@@ -187,9 +186,6 @@ func (f *fakeQueue) View(ctx context.Context) (contract.View, error) {
 	v := f.view
 	v.Seq = f.seq
 	v.Jobs = slices.Clone(v.Jobs)
-	for i := range v.Jobs {
-		v.Jobs[i].CompletionTarget = f.targets[v.Jobs[i].ID]
-	}
 	return v, nil
 }
 

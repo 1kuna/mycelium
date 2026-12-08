@@ -9,6 +9,7 @@
 //	printf '{"Replace":{"%s":"%s"}}' "$PWD/internal/myce/zz_v7_export_test.go" \
 //	  "<v7 checkout>/v7/cutover/export_overlay.go.txt" > /tmp/export-overlay.json
 //	go test -c -overlay /tmp/export-overlay.json -o myce-export ./internal/myce
+//	./myce-export -test.run '^TestV7ExportJob$'   # the job translation, no backup needed
 //	MYCE_EXPORT_DIR=<0700 dir holding queue.db> MYCE_EXPORT_AT=<snapshot UTC> \
 //	  ./myce-export -test.run '^TestV7Export$' -test.timeout 30m
 //
@@ -303,7 +304,7 @@ func TestV7Export(t *testing.T) {
 	}
 	for _, id := range slices.Sorted(maps.Keys(jobs)) {
 		j := jobs[id]
-		line, spec := v7Job(j, &sum)
+		line, spec := v7Job(j, at, &sum)
 		line["submission_fingerprint"] = fingerprint[id] // a consumer's resend is checked against it
 		if fp := fingerprint[id]; fp != "" {
 			if mine, err := submissionFingerprint(spec); err == nil && mine == fp {
@@ -390,8 +391,9 @@ func TestV7Export(t *testing.T) {
 
 // v7Job turns one r6.77 job into a dump line. The spec is the one the
 // consumer submitted, as far as r6.77 keeps it: a production deadline r6.77
-// generated from a relative window moves to the job's start_by.
-func v7Job(j *Job, sum *v7ExportSummary) (map[string]any, Spec) {
+// generated from a relative window moves to the job's start_by. at is the
+// snapshot time.
+func v7Job(j *Job, at time.Time, sum *v7ExportSummary) (map[string]any, Spec) {
 	spec := j.Spec
 	line := map[string]any{"kind": "job", "id": j.ID, "state": j.State, "submission_key": spec.SubmissionKey,
 		"queued": j.Queued, "attempt": j.Attempt, "starts": j.Starts, "losses": j.Losses,
@@ -404,6 +406,18 @@ func v7Job(j *Job, sum *v7ExportSummary) (map[string]any, Spec) {
 		if !absoluteStartBy(j) {
 			spec.StartBy = nil
 			sum.GeneratedStartBy++
+		}
+	}
+	if relativeStartPaused(j) && dependencyReady(j) {
+		// r6.77 dropped the generated window at pause and starts it again
+		// at resume. v7 keeps the window and moves it by the paused time, and
+		// the import counts the pause from the snapshot: the window r6.77's
+		// resume would start at the snapshot is the one to carry.
+		resumed := *j
+		resumed.State, resumed.Spec.StartBy, resumed.StartWindow = "queued", nil, 0
+		initializeStartDeadline(&resumed, at)
+		if resumed.Spec.StartBy != nil {
+			line["start_by"] = *resumed.Spec.StartBy
 		}
 	}
 	line["spec"] = spec
@@ -428,9 +442,13 @@ func v7Job(j *Job, sum *v7ExportSummary) (map[string]any, Spec) {
 			"execution": map[string]any{"id": d.Execution.ID, "attempt": d.Execution.Attempt}, "files": d.Files}
 	}
 	if attempt, cp := v7AcceptedCheckpoint(j); cp != nil {
-		c := map[string]any{"generation": cp.Generation, "files": cp.Files, "attempt": attempt}
-		if m, ok := cp.Files["generation.json"]; ok {
+		// r6.77's manifest names its generation.json among the files; v7
+		// keeps the marker apart and restores only generation-N/ paths.
+		files := maps.Clone(cp.Files)
+		c := map[string]any{"generation": cp.Generation, "files": files, "attempt": attempt}
+		if m, ok := files["generation.json"]; ok {
 			c["marker"] = m
+			delete(files, "generation.json")
 		}
 		if o := j.CheckpointTarget; o != nil && o.Generation == cp.Generation {
 			c["target"] = o.Target
@@ -614,4 +632,47 @@ func v7Or(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// TestV7ExportJob checks the job translation on r6.77's own records: an
+// accepted file save keeps its marker apart from the generation's files (v7
+// restores only generation-N/ paths), and a paused production job's relative
+// start window starts again from the snapshot, as r6.77's resume would.
+func TestV7ExportJob(t *testing.T) {
+	at := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
+	ref := func(c string) FileRef { return FileRef{SHA256: strings.Repeat(c, 64), SizeBytes: 3} }
+	explicit := false
+	j := &Job{ID: "paused01", State: "queued", Attempt: 2, Queued: at.Add(-time.Hour), StartByExplicit: &explicit,
+		Spec: Spec{Name: "serve", Project: "proj", Priority: "production", Resumable: true, CheckpointPolicy: "local_files"},
+		FileCheckpoints: map[int]FileCheckpoint{2: {Generation: 4, Files: FileManifest{"generation-4/w.pt": ref("a"), "generation.json": ref("b")}}}}
+	q := &Queue{clock: v7ExportClock{at}}
+	initializeStartDeadline(j, at.Add(-time.Hour))
+	q.pauseJob(j, JobPause{Reason: "operator hold"})
+	if j.Spec.StartBy != nil {
+		t.Fatalf("r6.77 kept a generated start_by while paused: %v", j.Spec.StartBy)
+	}
+	var sum v7ExportSummary
+	line, _ := v7Job(j, at, &sum)
+	data, _ := json.Marshal(line)
+	var got struct {
+		StartBy    *time.Time `json:"start_by"`
+		Checkpoint struct {
+			Files  map[string]FileRef `json:"files"`
+			Marker FileRef            `json:"marker"`
+		} `json:"accepted_checkpoint"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	for name := range got.Checkpoint.Files {
+		if !strings.HasPrefix(name, "generation-4/") {
+			t.Errorf("accepted checkpoint file %q is outside generation-4/", name)
+		}
+	}
+	if got.Checkpoint.Marker != ref("b") || len(j.FileCheckpoints[2].Files) != 2 {
+		t.Errorf("marker %+v; r6.77 record %v", got.Checkpoint.Marker, j.FileCheckpoints[2].Files)
+	}
+	if want := at.Add(productionStartWindow(j.Spec)); got.StartBy == nil || !got.StartBy.Equal(want) {
+		t.Errorf("paused production start_by %v, want %v", got.StartBy, want)
+	}
 }

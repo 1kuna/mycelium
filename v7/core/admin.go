@@ -296,10 +296,85 @@ func (q *Queue) Extension(ctx context.Context, digest string) (contract.Extensio
 // checkpoint or extension holds and that no holder named since before, and
 // returns them for removal. It first ends the previous call's condemnation:
 // package files calls it again (with a zero cutoff) once it removed the
-// bytes. A submit that saw a condemned file is refused as retryable.
+// bytes. A submit, result or checkpoint that saw a condemned file is refused
+// as retryable.
+//
+// The index scan and the row deletes are disk work over a backlog that
+// grows with downtime, so they run outside q.mu: the scan's candidates are
+// rechecked under the lock against the holders and against every file a
+// commit named while the scan ran.
 func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.FileRef, error) {
+	q.sweep.Lock() // one pass owns the epoch and the named set
+	defer q.sweep.Unlock()
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.epoch++
+	for sha := range q.condemned {
+		q.fence[sha] = q.epoch
+	}
+	q.condemned = map[string]bool{}
+	// A finished job holds its files for the retention after it finished;
+	// finishing names them again, so their seen time is that recent.
+	if q.cfg.FileRetention == 0 {
+		before = time.Time{} // keep everything
+	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
+		before = kept
+	}
+	q.named = map[string]bool{}
+	q.mu.Unlock()
+
+	var found []contract.FileRef
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
+			var f store.File
+			if err := json.Unmarshal(data, &f); err != nil {
+				return err
+			}
+			found = append(found, f.FileRef)
+			return nil
+		})
+	})
+
+	q.mu.Lock()
+	named := q.named
+	q.named = nil
+	if err != nil {
+		q.mu.Unlock()
+		return nil, err
+	}
+	held := q.held()
+	var out []contract.FileRef
+	for _, f := range found {
+		if !held[f.SHA256] && !named[f.SHA256] {
+			out = append(out, f)
+			q.condemned[f.SHA256], q.fence[f.SHA256] = true, q.epoch
+		}
+	}
+	q.mu.Unlock()
+
+	// Condemned files are refused to every writer that names files, so their
+	// rows go in short transactions that never hold the writer for long.
+	for rows := range slices.Chunk(out, condemnBatch) {
+		_, err := q.db.Write(func(tx *store.Tx) error {
+			for _, f := range rows {
+				if err := tx.Delete(store.Files, f.SHA256); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// condemnBatch is the index rows one write transaction deletes: a check-in's
+// commit waits behind at most one batch, not the whole expired backlog.
+const condemnBatch = 1000
+
+// held is every file a live job, attempt or extension holds. Caller holds q.mu.
+func (q *Queue) held() map[string]bool {
 	held := map[string]bool{}
 	hold := func(rs []contract.FileRef) {
 		for _, r := range rs {
@@ -322,55 +397,7 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	for _, e := range q.exts {
 		hold(extensionFiles(e))
 	}
-	// A finished job holds its files for the retention after it finished;
-	// finishing names them again, so their seen time is that recent.
-	if q.cfg.FileRetention == 0 {
-		before = time.Time{} // keep everything
-	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
-		before = kept
-	}
-	var out []contract.FileRef
-	err := q.db.Read(func(tx *store.Tx) error {
-		return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
-			var f store.File
-			if err := json.Unmarshal(data, &f); err != nil {
-				return err
-			}
-			if !held[id] {
-				out = append(out, f.FileRef)
-			}
-			return nil
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	q.epoch++
-	for sha := range q.condemned {
-		q.fence[sha] = q.epoch
-	}
-	q.condemned = map[string]bool{}
-	if len(out) == 0 {
-		return out, nil
-	}
-	err = q.tx(func(w *txn) error {
-		w.extra = append(w.extra, func(tx *store.Tx) error {
-			for _, f := range out {
-				if err := tx.Delete(store.Files, f.SHA256); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	for _, f := range out {
-		q.condemned[f.SHA256], q.fence[f.SHA256] = true, q.epoch
-	}
-	return out, nil
+	return held
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
