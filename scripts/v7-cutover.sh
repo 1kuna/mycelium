@@ -83,7 +83,7 @@ svc_active() {
 	case $(kind) in
 	systemd) systemctl --user is-active --quiet "$(unitname "$1")" ;;
 	launchd) launchctl print "gui/$(id -u)/$(unitname "$1")" >/dev/null 2>&1 ;;
-	process) [ -f "$M/$1/pid" ] && kill -0 "$(cat "$M/$1/pid")" 2>/dev/null ;;
+	process) pgrep -f "$M/$1/myce" >/dev/null 2>&1 ;;
 	esac
 }
 qcli() { "$M/queue/myce" "$@" --config "$M/queue/config.json"; }
@@ -307,7 +307,7 @@ if [ "$(kind)" = process ]; then printf "exec \"%s\" %s --config \"%s\"\n" "$M/$
 # The consumer CLI on this account follows the installed release.
 l=$HOME/.local/bin/myce
 if [ "$r" = worker ] && [ -L "$l" ]; then
-	readlink "$l" > "$S/cli-link.r6.77"
+	[ -f "$S/cli-link.r6.77" ] || readlink "$l" > "$S/cli-link.r6.77"
 	mkdir -p "$M/clients/v7" && cp "$S/myce" "$M/clients/v7/myce"
 	ln -sfn "$M/clients/v7/myce" "$l"
 fi'
