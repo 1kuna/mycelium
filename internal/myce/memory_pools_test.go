@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"encoding/json"
 	"path/filepath"
 	"slices"
@@ -95,7 +94,7 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 	}
 }
 
-func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
+func TestMemoryPoolReloadsEvidenceAndHoldsOldWorkers(t *testing.T) {
 	path, root := filepath.Join(t.TempDir(), "queue.db"), t.TempDir()
 	clock := &fakeClock{now: time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC)}
 	q, err := Open(path, root, clock)
@@ -129,15 +128,6 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 	a := assignedJob(machineCheck(t, q, legacy))
 	if a == nil || a.ID != old.ID {
 		t.Fatal("could not seed running custody")
-	}
-	envelope := &JobMemoryEnvelope{Basis: "declared", HostGB: 4, LimitHostGB: 4}
-	a.Memory, a.MemoryEnvelope = nil, envelope
-	if err := q.update(func() error {
-		running := q.touchJob(a.ID)
-		running.Memory, running.MemoryEnvelope = nil, envelope
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
 	r := result(a, true)
 	if err := q.Started(r); err != nil {
@@ -219,43 +209,6 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 	uncontained.MemoryContainment = nil
 	if hold := workerMemoryHold(&uncontained); hold == nil || hold.Kind != workerMemoryContainmentReason {
 		t.Fatalf("uncontained Linux worker did not receive a typed refusal: %+v", hold)
-	}
-	stored := job(t, q, old.ID)
-	if stored.State != "running" || stored.Attempt != a.Attempt || stored.Session != a.Session || stored.Memory != nil || stored.MemoryEnvelope == nil || stored.MemoryEnvelope.HostGB != 4 {
-		t.Fatalf("restart rewrote a running legacy envelope: %+v", stored)
-	}
-	peak := 8.0
-	r.MemoryPeak = &AttemptMemoryPeak{HostGB: &peak}
-	if err := q.Complete(r); err != nil {
-		t.Fatal(err)
-	}
-	if got := job(t, q, old.ID); got.State != "succeeded" {
-		t.Fatalf("legacy result was not accepted: %s", got.State)
-	}
-	machineCheck(t, q, pooled, b)
-	limited := result(b, true)
-	constrainedPeak := 10.0
-	limited.MemoryPeak = &AttemptMemoryPeak{HostGB: &constrainedPeak, Events: &MemoryEventCounts{Max: 1}}
-	if err := q.Complete(limited); err != nil {
-		t.Fatal(err)
-	}
-	reopen()
-	persisted := q.currentMemoryEvidence()
-	wantPeaks := []float64{6, 8}
-	if exact := persisted.exact[history]; !slices.Equal(exact.Peaks, wantPeaks) || exact.Lower != 10 {
-		t.Errorf("persisted exact evidence = %+v, want peaks %v and lower bound 10", exact, wantPeaks)
-	}
-	if family := persisted.family[history.familyKey()]; !slices.Equal(family.Peaks, wantPeaks) || family.Lower != 0 {
-		t.Errorf("persisted family evidence = %+v, want peaks %v and lower bound 0", family, wantPeaks)
-	}
-	w := Worker{Machine: pooled, Clock: clock, HostMemorySource: func(context.Context) (float64, error) { return 24, nil }}
-	offered := *a
-	w.acceptMemoryOffer(&offered)
-	if offered.Memory.RAM.ChargeGB != 4 || offered.Memory.LimitGB != 0 {
-		t.Fatalf("old envelope was not interpreted as a soft estimate: %+v", offered.Memory)
-	}
-	if err := localAttemptAdmission(w, nil, offered); err != nil {
-		t.Fatal(err)
 	}
 }
 

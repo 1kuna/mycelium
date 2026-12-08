@@ -65,7 +65,7 @@ func TestXPUForecastRequiresMeasuredOverage(t *testing.T) {
 			prior.OwnersGB = 1
 			pool.forecast(&prior, 1, 11, true)
 			clock.Advance(time.Second)
-			m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, ReactionSeconds: 11, stopForecast: true}
+			m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, ReactionSeconds: 11}
 			reply, err := q.Checkin(Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol,
 				Attempts: []AttemptReport{observation}})
 			if err != nil {
@@ -138,7 +138,7 @@ func TestUnifiedCUDAForecastSeparatesUnpairedOwnerGrowth(t *testing.T) {
 				pool.Attempts[0].FootprintGB, pool.Attempts[0].HighWaterGB = shadowGB(22), 22
 				pool.Attempts[0].Growth = 13.0 / 11
 			}
-			m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, ReactionSeconds: 11, stopForecast: true}
+			m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, ReactionSeconds: 11}
 			if _, err := q.Checkin(Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol,
 				Attempts: []AttemptReport{observation}}); err != nil {
 				t.Fatal(err)

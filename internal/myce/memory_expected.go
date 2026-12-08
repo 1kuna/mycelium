@@ -2,7 +2,6 @@ package myce
 
 import (
 	"slices"
-	"strings"
 )
 
 const memoryV2Prefix = "v2/"
@@ -25,10 +24,6 @@ type memoryStopSample struct {
 func (k memoryEvidenceKey) v2() memoryEvidenceKey {
 	k.Platform = memoryV2Prefix + k.Platform
 	return k
-}
-
-func learnsExpectedRAM(k memoryEvidenceKey) bool {
-	return !strings.HasSuffix(k.Platform, "linux/cuda/unified") || unifiedStopAttributionQualified
 }
 
 func (q *Queue) currentMemoryEvidence() *memoryEvidence {
@@ -337,7 +332,6 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 		return false
 	}
 	if !pooledMemory(j) {
-		q.recordLegacyPoolEvidence(j, r)
 		return false
 	}
 	m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
@@ -362,12 +356,12 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 		if unifiedCUDAProduction(j, m) {
 			q.stagedMemoryEvidence().observeCompletedRAM(key, memoryPools(j).RAM.PeakGB)
 		}
-		if peak := p.Learned.RAM.acceptedGB(); pools.RAM.Learned && peak != nil {
+		if peak := p.Learned.RAM.acceptedGB(); peak != nil {
 			q.stagedMemoryEvidence().observeExpected(key, *peak)
 		}
 		// A run that never exercised the XPU can have complete zero coverage.
 		// It cannot establish how much card memory this work needs.
-		if peak := p.Learned.Card.acceptedGB(); pools.Card != nil && pools.Card.Learned && peak != nil &&
+		if peak := p.Learned.Card.acceptedGB(); pools.Card != nil && peak != nil &&
 			(key.Platform != "linux/xpu/discrete" || *peak > 0) {
 			cardKey := key
 			cardKey.Pool = "card"
@@ -389,9 +383,6 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 		if len(exact.Peaks) == 0 && peak > exact.HighWater {
 			q.stagedMemoryEvidence().observeHighWater(key, peak)
 		}
-	}
-	if !pools.RAM.Learned {
-		q.recordLegacyPoolEvidence(j, r)
 	}
 	return false
 }
@@ -415,8 +406,7 @@ func (q *Queue) learnMemoryStop(j *Job, r Result, m *Machine, key memoryEvidence
 	if pool == "card" {
 		estimate = pools.Card
 	}
-	if estimate == nil || !estimate.Learned || sample == nil && !kernelKill {
-		q.recordLegacyPoolEvidence(j, r)
+	if estimate == nil || sample == nil && !kernelKill {
 		return false
 	}
 	// The caller still fails a kill proven to be at the job's own explicit limit.
@@ -466,14 +456,10 @@ func (q *Queue) learnMemoryStop(j *Job, r Result, m *Machine, key memoryEvidence
 // retryMemoryStop requeues a job a memory stop ended. Its next start waits
 // for room for what ended it: the raised size, the owners' hold, or the pool
 // alone once that size outgrows a shared start.
-func (q *Queue) retryMemoryStop(j *Job, learned bool) {
-	if learned {
-		if wallTimeStopped(j) || yieldMatches(j) {
-			q.retry(j, j.Reason)
-		} else {
-			q.requeue(j, memoryPressureCause, false)
-		}
+func (q *Queue) retryMemoryStop(j *Job) {
+	if wallTimeStopped(j) || yieldMatches(j) {
+		q.retry(j, j.Reason)
 	} else {
-		q.requeueLegacyMemoryPressure(j)
+		q.requeue(j, memoryPressureCause, false)
 	}
 }

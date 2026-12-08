@@ -139,12 +139,11 @@ func (q *Queue) placementMachine(m *Machine, now time.Time) placement.Machine {
 	host := hostID(m)
 	policy := q.s.HostMaintenance[host]
 	pm := placement.Machine{ID: m.ID, OS: t.OS, Arch: t.Arch, Session: m.Session,
-		MeasuredGroups:      slices.Contains(m.Capabilities, measuredXPUGroupCapability),
-		GuardedUnifiedProbe: hostHasUnifiedCUDA(m) && q.freshMemoryPools(m, now) && ramStopKeep(m, t.OS) > 0,
-		LastMemoryStop:      q.poolLastStop[host],
-		Slots:               q.machineJobLimit(m),
-		SingleBatch:         m.Devices == nil || len(q.unreported) > 0,
-		Gone:                m.Leaving || m.Replacement != nil,
+		MeasuredGroups: slices.Contains(m.Capabilities, measuredXPUGroupCapability),
+		LastMemoryStop: q.poolLastStop[host],
+		Slots:          q.machineJobLimit(m),
+		SingleBatch:    m.Devices == nil || len(q.unreported) > 0,
+		Gone:           m.Leaving || m.Replacement != nil,
 		Disabled: q.maintenanceBlocked(host) || m.Recovering || availabilityBlocked(m) || workerMemoryHold(m) != nil ||
 			q.fleetTakeoverFence(host) || q.hostHygieneReason(m) != "" || m.CPUCapacityReason != "" || q.startupReleaseHold(host).Kind != "",
 		Silent:     q.unreported[m.ID] || q.workerSuspect(m, now),
@@ -333,7 +332,7 @@ func (q *Queue) placementReleases(machine string) []placement.RetainedAttempt {
 				}
 			}
 			a.UnknownSizing = frozen == nil
-			alone := a.UnknownSizing || darwinFloorRAM(frozen)
+			alone := a.UnknownSizing || aloneRAM(frozen)
 			a.Solitary = &alone
 		}
 		retained = append(retained, placement.RetainedAttempt{Job: job, Attempt: a})
@@ -793,7 +792,7 @@ func (q *Queue) liveAttempt(j *Job) placement.Attempt {
 	if pooledMemory(j) {
 		p := memoryPools(j)
 		a.RAM, a.Measured = p.RAM.ChargeGB, p.MeasuredRAM
-		alone := exclusiveRAM(p) || measuredDarwinMemory(owner) && darwinFloorRAM(&p)
+		alone := exclusiveRAM(p)
 		a.Solitary = &alone
 		if p.Card != nil {
 			a.Card = p.Card.ChargeGB
@@ -880,9 +879,8 @@ func (q *Queue) learnedRuns(j *Job, machines []*Machine, evidence *memoryEvidenc
 			if e, ok := q.estimateCompletion(j, view); ok && e.seconds > 0 && e.seconds < float64(math.MaxInt64)/float64(time.Second) {
 				took = time.Duration(e.seconds * float64(time.Second))
 			}
-			// A sampling worker's runs are learned under the v2 keys; a
-			// worker that doesn't sample attempts records its peaks under
-			// the earlier keys.
+			// Runs are learned under the v2 keys. Rows stored before memory
+			// v2 (2026-11-27) sit under the earlier keys and are only read.
 			series := func(store map[memoryEvidenceKey]memoryEvidenceSeries, k memoryEvidenceKey) memoryEvidenceSeries {
 				if v := store[k.v2()]; len(v.Peaks) > 0 || v.Raise != nil || v.Lower > 0 {
 					return v
@@ -1387,9 +1385,9 @@ func (q *Queue) startCandidate(j *Job, target *Machine) *Job {
 // planner's charges, and for a first run the worker's startup room only.
 func (q *Queue) setStartMemory(j *Job, target *Machine, s placement.Start) {
 	key, _ := pooledEvidenceReference(j, target)
-	// The queue learns a run's peak as a clean run when the worker samples
-	// its attempts; otherwise it keeps the earlier peak record.
-	learned := s.Measured || target.MemoryShadow != nil && target.MemoryShadow.stopForecast && learnsExpectedRAM(key)
+	// Every worker samples its attempts, so every run teaches its pools.
+	// Learned stays on the wire for r6.77 workers; delete it next release.
+	const learned = true
 	pools := &MemoryPools{Platform: key.Platform, KeepGB: q.pooledKeep(target), MinimumGB: s.MinimumRAM, MeasuredRAM: s.Measured,
 		RAM: memoryPoolEstimate{TypicalGB: s.RAM, ChargeGB: s.RAM, PriorPeakGB: s.PriorPeak, Alone: s.Solitary, Learned: learned, Evidence: memoryEstimateEvidence{Level: s.RAMEvidence}}}
 	if j.Spec.MemoryLimitGB != nil {
