@@ -411,7 +411,8 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 }
 
 // Sleep treats a sleeping machine's attempts as moved now: they resume
-// elsewhere from their last accepted save, with no retry charge.
+// elsewhere from their last accepted save, with no retry charge. The machine
+// takes no new work until it checks in again after waking.
 func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -419,6 +420,7 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	if m == nil || m.rec.Session != n.Session {
 		return contract.ErrStale
 	}
+	m.lost = true
 	return q.tx(func(w *txn) error {
 		for id, a := range q.attempts {
 			if a.Machine == n.Machine && a.Session == n.Session && a.EndedAt == nil {

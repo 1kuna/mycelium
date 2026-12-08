@@ -377,9 +377,11 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	if find(reply, contract.ActRelease) == nil {
 		t.Fatal("refused attempt not released")
 	}
+	// Requeued with nothing charged; the coalesced plan pass may already
+	// have granted it again, which is the no-timer rule, not a failure.
 	got := e.job(j.ID)
-	if got.State != contract.StateQueued || got.Losses != 0 {
-		t.Fatalf("%s losses=%d", got.State, got.Losses)
+	if got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
 	}
 	if o := e.lastObs(); o.Outcome != contract.OutcomeHostFault {
 		t.Fatal("refusal not learned as a host fault")

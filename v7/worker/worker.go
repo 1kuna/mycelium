@@ -85,6 +85,7 @@ type worker struct {
 	prevSession string // reported until a check-in carrying it succeeds
 	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
 	upgraded    bool
+	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -164,6 +165,12 @@ func (w *worker) currentPeriod() time.Duration {
 // running, starts nothing (there are no directives), and leaves logs and
 // results buffered for the next check-in that gets through.
 func (w *worker) cycle(ctx context.Context) {
+	w.mu.Lock()
+	asleep := w.asleep
+	w.mu.Unlock()
+	if asleep {
+		return
+	}
 	w.observe(ctx)
 	c := w.checkin()
 	reply, err := w.cfg.API.Checkin(ctx, c)
@@ -336,6 +343,10 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 		w.mu.Unlock()
 	case contract.SignalSleepSoon:
 		w.sleep(ctx)
+	case contract.SignalWoke:
+		w.mu.Lock()
+		w.asleep = false
+		w.mu.Unlock()
 	}
 }
 
@@ -353,6 +364,7 @@ func (w *worker) sleep(ctx context.Context) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.asleep = true // the queue moved this machine's work; it sleeps now
 	for _, a := range w.attempts {
 		w.abandonLocked(a, false)
 	}
