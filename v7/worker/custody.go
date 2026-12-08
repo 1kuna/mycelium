@@ -1,0 +1,193 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// record is the worker's custody file for one attempt, written when the
+// start directive arrives and kept until the attempt is cleaned. It is what
+// a restarted worker adopts from (spec §4.4 step 5).
+type record struct {
+	Ref       contract.AttemptRef     `json:"ref"`
+	Session   string                  `json:"session"` // the worker session holding it
+	Launch    contract.Launch         `json:"launch"`
+	Dirs      contract.AttemptDirs    `json:"dirs"`
+	Granted   time.Time               `json:"granted"`
+	Custody   *contract.Custody       `json:"custody,omitempty"` // set once the command started
+	StartedAt time.Time               `json:"started_at,omitempty"`
+	Setup     time.Duration           `json:"setup"`
+	Staging   time.Duration           `json:"staging"`
+	Staged    uint64                  `json:"staged_bytes"`
+	EnvKey    string                  `json:"env_key,omitempty"` // environment held until the attempt is cleaned
+	Result    *contract.AttemptResult `json:"result,omitempty"`  // set once settled, before delivery
+}
+
+func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
+
+func recordPath(stateRoot string, ref contract.AttemptRef) string {
+	name, _ := attemptName(ref)
+	return filepath.Join(custodyDir(stateRoot), name+".json")
+}
+
+// Job IDs are queue-made; anything that isn't a plain name never becomes a path.
+var plainName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+func attemptName(ref contract.AttemptRef) (string, bool) {
+	if !plainName.MatchString(ref.Job) || strings.Contains(ref.Job, "..") || ref.Attempt < 0 {
+		return "", false
+	}
+	return ref.Job + "-" + strconv.Itoa(ref.Attempt), true
+}
+
+func attemptDirs(stateRoot, name string) contract.AttemptDirs {
+	root := filepath.Join(stateRoot, "attempts", name)
+	return contract.AttemptDirs{
+		Root:       root,
+		Work:       filepath.Join(root, "work"),
+		Tmp:        filepath.Join(root, "tmp"),
+		Checkpoint: filepath.Join(root, "checkpoint"),
+		Scratch:    filepath.Join(root, "scratch"),
+	}
+}
+
+func makeDirs(d contract.AttemptDirs) error {
+	for _, dir := range []string{d.Root, d.Work, d.Tmp, d.Checkpoint, d.Scratch} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeRecord replaces the record atomically. It is a small local file, so
+// it is written while the worker's lock is held.
+func writeRecord(stateRoot string, r record) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(recordPath(stateRoot, r.Ref), data)
+}
+
+func removeRecord(stateRoot string, ref contract.AttemptRef) error {
+	if _, ok := attemptName(ref); !ok {
+		return nil
+	}
+	if err := os.Remove(recordPath(stateRoot, ref)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func writeAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func readRecords(stateRoot string) ([]record, error) {
+	paths, err := filepath.Glob(filepath.Join(custodyDir(stateRoot), "*.json"))
+	if err != nil {
+		return nil, err
+	}
+	var out []record
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		var r record
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, fmt.Errorf("custody record %s: %w", filepath.Base(p), err)
+		}
+		name, ok := attemptName(r.Ref)
+		if !ok || name+".json" != filepath.Base(p) || r.Dirs != attemptDirs(stateRoot, name) {
+			return nil, fmt.Errorf("custody record %s names another attempt", filepath.Base(p))
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// recover adopts what a previous worker process left. A record with a
+// settled result is delivered; a record with a live tree is adopted and
+// reported with previous_session; everything else (a tree that is gone, a
+// launch that never started) is cleaned. Nothing here kills a tree: one
+// Adopt refuses is one this worker does not own.
+func (w *worker) recover(ctx context.Context) error {
+	recs, err := readRecords(w.cfg.Node.StateRoot)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, rec := range recs {
+		var proc contract.Process
+		var sp *spool
+		if rec.Result == nil && rec.Custody != nil {
+			if sp, err = openSpool(rec.Dirs.Root); err == nil {
+				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, sp); err != nil {
+					sp.close()
+				}
+			}
+			if err != nil {
+				log.Printf("worker: %v: not adopted: %v", rec.Ref, err)
+				proc = nil
+			}
+		}
+		if rec.Result == nil && proc == nil {
+			if err := os.RemoveAll(rec.Dirs.Root); err != nil {
+				return err
+			}
+			if err := removeRecord(w.cfg.Node.StateRoot, rec.Ref); err != nil {
+				return err
+			}
+			continue
+		}
+		w.prevSession = rec.Session
+		rec.Session = w.session
+		a := w.newAttempt(rec.Launch, rec)
+		a.started = true
+		if a.spool = sp; sp == nil {
+			if a.spool, err = openSpool(rec.Dirs.Root); err != nil {
+				return err
+			}
+		}
+		if rec.Result != nil {
+			a.phase = contract.PhaseExited
+		} else {
+			custody := proc.Custody()
+			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
+			// A tree frozen for an owner who has since left would stay stopped:
+			// thaw it, and the next sample freezes it again if they are here.
+			if err := proc.Thaw(false); err != nil {
+				log.Printf("worker: %v: thaw after adopt: %v", rec.Ref, err)
+			}
+			if rec.Launch.WallTime > 0 {
+				a.wall = w.clock.After(rec.Launch.WallTime - w.clock.Now().Sub(rec.StartedAt))
+			}
+		}
+		if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+			return err
+		}
+		w.attempts[rec.Ref] = a
+		w.wg.Add(1)
+		go w.life(a)
+	}
+	return nil
+}

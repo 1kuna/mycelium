@@ -1,0 +1,353 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+func example(t *testing.T, name string) any {
+	t.Helper()
+	data, err := os.ReadFile("../../docs/schemas/examples/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v any
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func fixtureQueue() *fakeQueue {
+	f := newFake()
+	f.put(contract.Job{ID: "example-job-id", State: contract.StateQueued, Revision: 3, Spec: contract.Spec{
+		Name: "example-job", Project: "example", SubmissionKey: "example-key",
+		Run: contract.RunSpec{Command: []string{"echo", "secret-arg"}, Env: map[string]string{"K": "V"}}}})
+	f.put(contract.Job{ID: "abc111", State: contract.StateSucceeded, Revision: 9})
+	f.put(contract.Job{ID: "abc222", State: contract.StateRunning, Revision: 2})
+	f.policy.Revision = 7
+	return f
+}
+
+// Every consumer route answers with r6.77's status and error code for its
+// documented cases; bodies with a documented example match it exactly.
+func TestRouteTable(t *testing.T) {
+	f := fixtureQueue()
+	h := Handler(f, fakeBlobs{}, Options{Token: token, Fingerprint: "pin-1"})
+	spec := `{"name":"n","project":"p","priority":"experiment","run":{"command":["true"]},"needs":{"platform":{"any":true},"memory_gb":1},"resumable":false}`
+	sha := strings.Repeat("a", 64)
+	for _, c := range []struct {
+		call
+		status  int
+		code    string // error code, or "" for success
+		example string // documented body to match exactly
+	}{
+		{call: call{method: "GET", path: "/api/ping"}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: spec}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","bogus":1}`}, status: 400, code: "request_invalid"},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","submission_key":"bad key!"}`}, status: 400, code: "submission_key_invalid", example: "error-submission-invalid.json"},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","submission_key":7}`}, status: 400, code: "submission_key_invalid"},
+		{call: call{method: "POST", path: "/api/jobs/notify", body: spec}, status: 400, code: "completion_target_invalid"},
+		{call: call{method: "POST", path: "/api/jobs/notify", body: spec, header: map[string]string{contract.HeaderCompletionTarget: "agent-1"}}, status: 200},
+		{call: call{method: "GET", path: "/api/jobs"}, status: 405, code: "request_method_invalid"},
+		{call: call{method: "GET", path: "/api/jobs/example-unknown-id"}, status: 404, code: "job_unknown", example: "error-job-unknown.json"},
+		{call: call{method: "GET", path: "/api/jobs/abc"}, status: 400, code: "job_id_ambiguous", example: "error-job-ambiguous.json"},
+		{call: call{method: "GET", path: "/api/jobs/example-job-id"}, status: 200},
+		{call: call{method: "GET", path: "/api/jobs/example-job-id/ledger?after=-1"}, status: 400, code: "job_ledger_cursor_invalid"},
+		{call: call{method: "GET", path: "/api/jobs/example-job-id/ledger?after=2&limit=5"}, status: 200},
+		{call: call{method: "GET", path: "/api/jobs/example-job-id/logs?after=x"}, status: 400, code: "job_logs_invalid_cursor"},
+		{call: call{method: "GET", path: "/api/jobs/example-job-id/logs?after=4"}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/pause", body: `{"reason":"later"}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/resume", body: `{"if_revision":3}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs/example-job-id/cancel"}, status: 200, example: "cancel-queued.json"},
+		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":"example-key"}`}, status: 200, example: "cancel-absent.json"},
+		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":""}`}, status: 400, code: "submission_key_invalid"},
+		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"]}`}, status: 200},
+		{call: call{method: "POST", path: "/api/wait", body: `{"ids":[]}`}, status: 413, code: "wait_capacity_exceeded"},
+		{call: call{method: "GET", path: "/api/status"}, status: 200},
+		{call: call{method: "GET", path: "/api/status?sections=nonsense"}, status: 400, code: "status_query_invalid"},
+		{call: call{method: "GET", path: "/"}, status: 200},
+		{call: call{method: "POST", path: "/api/resolve", body: `{}`}, status: 404, code: "route_unknown"},
+		{call: call{method: "POST", path: "/api/extensions", body: `{"name":"e","version":"1","purpose":"p","platforms":["cpu"],"memory_gb":1,"run":["true"],"digest":""}`}, status: 200},
+		{call: call{method: "GET", path: "/api/extensions/" + sha}, status: 200},
+		{call: call{method: "PUT", path: "/api/notify/receivers/example/agent", body: `{"url":"http://example.invalid/x"}`}, status: 400, code: "notify_receiver_invalid"},
+		{call: call{method: "POST", path: "/api/files/uploads/", body: "x"}, status: 200},
+		{call: call{method: "HEAD", path: "/api/files/blobs/" + sha}, status: 200},
+		{call: call{method: "POST", path: "/api/files/preflight", body: `{}`}, status: 200},
+		{call: call{method: "POST", path: "/api/files/input-claims", body: `{"project":"p","file":{"sha256":"` + sha + `","size_bytes":3}}`}, status: 200},
+		{call: call{method: "GET", path: "/api/files/checkpoint/resume/" + sha}, status: 200},
+		{call: call{method: "PUT", path: "/api/policy", body: `{"expected_revision":3,"yaml":"tiers: []"}`}, status: 409, code: "policy_revision_conflict", example: "error-policy-revision.json"},
+		{call: call{method: "PUT", path: "/api/policy", body: `{"yaml":"tiers: []"}`}, status: 400, code: "policy_invalid"},
+		{call: call{method: "GET", path: "/api/policy"}, status: 200},
+		{call: call{method: "POST", path: "/api/workers/checkin", body: `{"machine":"m","session":"s","version":"v7","sample":{"at":"2026-12-08T12:00:00Z","pools":null,"free_cpus":1,"disk":null,"owner":{"personal":false,"lending_on":false,"owner_here":false,"on_external":false,"cool":false,"pressure":false}},"attempts":[]}`}, status: 200},
+		{call: call{method: "POST", path: "/api/workers/checkin", body: `{}`, header: map[string]string{contract.WorkerProtocolHeader: ""}}, status: 426, code: "worker_protocol_mismatch"},
+		{call: call{method: "POST", path: "/api/workers/m1/leave", body: `{"now":true}`}, status: 200},
+		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"machine":"m2","off":true}`}, status: 400, code: "host_control_invalid"},
+		{call: call{method: "POST", path: "/api/hosts/m1/maintenance", body: `{"off":true,"reason":"swap"}`}, status: 200},
+		{call: call{method: "GET", path: "/api/nowhere"}, status: 404, code: "route_unknown"},
+	} {
+		w := serve(h, c.call)
+		if w.Code != c.status {
+			t.Errorf("%s %s: status %d, want %d: %s", c.method, c.path, w.Code, c.status, w.Body)
+			continue
+		}
+		if c.code != "" {
+			if got := decodeBody(t, w)["code"]; got != c.code {
+				t.Errorf("%s %s: code %v, want %s", c.method, c.path, got, c.code)
+			}
+		}
+		if c.example != "" {
+			var got any
+			_ = json.Unmarshal(w.Body.Bytes(), &got)
+			if want := example(t, c.example); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s %s:\n got %s\nwant %v", c.method, c.path, w.Body, want)
+			}
+		}
+	}
+	if got := f.submitted[len(f.submitted)-1].NotifyTarget; got != "agent-1" {
+		t.Errorf("notify target %q", got)
+	}
+}
+
+func TestJobReplyEmptiesRunAndWaitView(t *testing.T) {
+	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token})
+	body := decodeBody(t, serve(h, call{method: "GET", path: "/api/jobs/example-job-id"}))
+	if run := body["spec"].(map[string]any)["run"]; !reflect.DeepEqual(run, map[string]any{}) {
+		t.Errorf("spec.run = %v", run)
+	}
+	wait := decodeBody(t, serve(h, call{method: "GET", path: "/api/jobs/abc2?view=wait"}))
+	if len(wait) != 2 || wait["id"] != "abc222" || wait["state"] != "running" {
+		t.Errorf("wait view of a running job = %v", wait)
+	}
+	done := decodeBody(t, serve(h, call{method: "GET", path: "/api/jobs/abc1?view=wait"}))
+	if done["revision"] != float64(9) {
+		t.Errorf("wait view of a finished job is not the full job: %v", done)
+	}
+}
+
+// Private causes stay private: an untyped error is request_failed, stale is
+// 409, and a typed refusal keeps its Retry-After.
+func TestErrorEnvelope(t *testing.T) {
+	f := fixtureQueue()
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	for _, c := range []struct {
+		err    error
+		status int
+		code   string
+		retry  string
+	}{
+		{errors.New("disk /private/path failed with " + token), 500, "request_failed", ""},
+		{fmt.Errorf("wrapped: %w", contract.ErrStale), 409, "request_stale", ""},
+		{&contract.APIError{Status: 507, Code: "file_store_capacity", Message: "need 5 GiB", RetryAfter: 1500 * time.Millisecond}, 507, "file_store_capacity", "2"},
+		{&contract.APIError{Code: "job_platform_invalid", Message: "bad platform", Field: "needs.platform"}, 400, "job_platform_invalid", ""},
+		{&contract.APIError{Status: 500, Code: "Not Snake", Message: "private " + token}, 500, "request_failed", ""},
+	} {
+		f.errs["Checkin"] = c.err
+		w := serve(h, call{method: "POST", path: "/api/workers/checkin", body: `{"machine":"m"}`})
+		body := decodeBody(t, w)
+		if w.Code != c.status || body["code"] != c.code || w.Header().Get("Retry-After") != c.retry {
+			t.Errorf("%v: %d %v retry %q", c.err, w.Code, body, w.Header().Get("Retry-After"))
+		}
+		if strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), token) {
+			t.Errorf("private cause leaked: %s", w.Body)
+		}
+	}
+}
+
+// Unauthenticated requests get 401 everywhere except the invite redemption;
+// the page offers Basic and the status routes accept it.
+func TestAuthentication(t *testing.T) {
+	join := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token, Join: join, Fleet: join, Dev: join})
+	for _, route := range allRoutes() {
+		method, path, _ := strings.Cut(route, " ")
+		for _, auth := range []string{"", "Bearer wrong", "Basic " + basic("myce", "wrong")} {
+			w := serve(h, call{method: method, path: path, body: "{}", header: map[string]string{"Authorization": auth}})
+			if route == contract.RouteRedeem {
+				if w.Code != http.StatusTeapot {
+					t.Errorf("redeem did not reach the join handler: %d", w.Code)
+				}
+				continue
+			}
+			if w.Code != 401 || decodeBody(t, w)["code"] != "authentication_required" {
+				t.Errorf("%s with %q: %d %s", route, auth, w.Code, w.Body)
+			}
+		}
+	}
+	page := serve(h, call{method: "GET", path: "/", header: map[string]string{"Authorization": ""}})
+	if !strings.HasPrefix(page.Header().Get("WWW-Authenticate"), "Basic") {
+		t.Error("page does not offer Basic")
+	}
+	for _, path := range []string{"/", "/api/status"} {
+		if w := serve(h, call{method: "GET", path: path, header: map[string]string{"Authorization": "Basic " + basic("myce", token)}}); w.Code != 200 {
+			t.Errorf("Basic on %s: %d", path, w.Code)
+		}
+	}
+	if w := serve(h, call{method: "GET", path: "/api/policy", header: map[string]string{"Authorization": "Basic " + basic("myce", token)}}); w.Code != 401 {
+		t.Errorf("Basic accepted outside status: %d", w.Code)
+	}
+	if w := serve(Handler(fixtureQueue(), fakeBlobs{}, Options{}), call{method: "GET", path: "/api/ping", header: map[string]string{"Authorization": "Bearer "}}); w.Code != 401 {
+		t.Errorf("empty token accepted: %d", w.Code)
+	}
+}
+
+func basic(user, password string) string {
+	r, _ := http.NewRequest("GET", "/", nil)
+	r.SetBasicAuth(user, password)
+	return strings.TrimPrefix(r.Header.Get("Authorization"), "Basic ")
+}
+
+// allRoutes lists every contract route with sample path values.
+func allRoutes() []string {
+	sha := strings.Repeat("b", 64)
+	out := []string{}
+	for _, r := range []string{
+		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmitNotify, contract.RouteJob, contract.RouteJobLedger,
+		contract.RouteJobLogs, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteCancelKey,
+		contract.RouteWait, contract.RouteStatus, contract.RouteResolve, contract.RoutePortability,
+		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
+		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteComplete,
+		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,
+		contract.RouteHostState, contract.RoutePolicyGet, contract.RoutePolicySet, contract.RouteParityList, contract.RouteParityAdd,
+		contract.RouteParityDel, contract.RouteInvite, contract.RouteRedeem, contract.RouteRelease, contract.RouteReleaseSet, contract.RouteArtifact,
+	} {
+		r = strings.NewReplacer("{id}", "example-job-id", "{hash}", sha, "{digest}", sha, "{project}", "p", "{name}", "n").Replace(r)
+		out = append(out, r)
+	}
+	return append(out, "GET /", "POST "+contract.RouteUploads, "POST /api/dev/clock/advance")
+}
+
+// No response body, header or log line ever contains the token, whatever
+// the route and whatever the queue's error text says.
+func TestTokenNeverLeaves(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	f := fixtureQueue()
+	f.view = statusFixture()
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	scan := func(label string, w interface {
+		Header() http.Header
+	}, body string) {
+		if strings.Contains(body, token) || strings.Contains(fmt.Sprint(w.Header()), token) {
+			t.Errorf("%s leaked the token", label)
+		}
+	}
+	for _, leak := range []error{nil, errors.New("open " + token), &contract.APIError{Status: 503, Code: "bad Code", Message: token}} {
+		for name := range methodNames(f) {
+			f.errs[name] = leak
+		}
+		for _, route := range allRoutes() {
+			method, path, _ := strings.Cut(route, " ")
+			for _, auth := range []string{"Bearer " + token, "Bearer " + token + "x", ""} {
+				w := serve(h, call{method: method, path: path, body: "{}", header: map[string]string{"Authorization": auth}})
+				scan(route, w, w.Body.String())
+			}
+		}
+	}
+	if strings.Contains(logs.String(), token) {
+		t.Error("a log line holds the token")
+	}
+}
+
+func methodNames(q contract.Queue) map[string]bool {
+	out := map[string]bool{}
+	ty := reflect.TypeOf(q)
+	for i := range ty.NumMethod() {
+		out[ty.Method(i).Name] = true
+	}
+	return out
+}
+
+// GET /api/ping answers while every queue call is blocked, and reports the
+// blocked calls as waiting with no new releases.
+func TestPingAnswersWhileQueueBlocks(t *testing.T) {
+	f := fixtureQueue()
+	h := Handler(f, fakeBlobs{}, Options{Token: token, Fingerprint: "pin-1"})
+	serve(h, call{method: "GET", path: "/api/jobs/example-job-id"})
+	f.block = make(chan struct{})
+	defer close(f.block)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, path := range []string{"/api/status", "/api/jobs/example-job-id"} {
+		go func() {
+			r, _ := http.NewRequestWithContext(ctx, "GET", path, nil)
+			r.Header.Set("Authorization", "Bearer "+token)
+			h.ServeHTTP(discard{}, r)
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		w := serve(h, call{method: "GET", path: "/api/ping"})
+		body := decodeBody(t, w)
+		p := body["queue_progress"].(map[string]any)
+		if body["version"] != float64(1) || body["fingerprint"] != "pin-1" || p["releases"] != float64(1) {
+			t.Fatalf("ping = %v", body)
+		}
+		if p["waiting"] == float64(2) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("blocked calls never showed as waiting: %v", body)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+type discard struct{}
+
+func (discard) Header() http.Header         { return http.Header{} }
+func (discard) Write(b []byte) (int, error) { return len(b), nil }
+func (discard) WriteHeader(int)             {}
+
+func TestBodyLimitsAndStrictDecoding(t *testing.T) {
+	h := Handler(fixtureQueue(), fakeBlobs{}, Options{Token: token})
+	big := `{"name":"` + strings.Repeat("x", maxBody) + `"}`
+	if w := serve(h, call{method: "POST", path: "/api/jobs", body: big}); w.Code != 413 || decodeBody(t, w)["code"] != "request_too_large" {
+		t.Errorf("oversized body: %d %.200s", w.Code, w.Body)
+	}
+	w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r","extra":true}`})
+	if body := decodeBody(t, w); w.Code != 400 || body["field"] != "extra" {
+		t.Errorf("unknown field: %d %v", w.Code, body)
+	}
+	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"} {}`}); w.Code != 400 {
+		t.Errorf("two JSON values accepted: %d", w.Code)
+	}
+}
+
+func TestAdviceAndReceiverRegistration(t *testing.T) {
+	f := fixtureQueue()
+	var saw []byte
+	resolve := func(ctx context.Context, body []byte, v contract.View) (any, error) {
+		saw = body
+		return map[string]any{"targets": []string{"linux/amd64/cuda"}}, nil
+	}
+	receiver := newReceiver(t)
+	h := Handler(f, fakeBlobs{}, Options{Token: token, Resolve: resolve, NotifyAllow: []string{"127.0.0.0/8"}})
+	if w := serve(h, call{method: "POST", path: "/api/resolve", body: `{"spec":{}}`}); w.Code != 200 || string(saw) != `{"spec":{}}` {
+		t.Errorf("resolve: %d %s, body passed %q", w.Code, w.Body, saw)
+	}
+	w := serve(h, call{method: "PUT", path: "/api/notify/receivers/example/agent", body: `{"url":"` + receiver.url + `"}`})
+	if w.Code != 200 || strings.Contains(w.Body.String(), receiver.url) || f.receivers["example/agent"].URL != receiver.url {
+		t.Fatalf("register: %d %s", w.Code, w.Body)
+	}
+	if got := receiver.events(); len(got) != 1 || got[0].State != "canary" {
+		t.Errorf("canary = %+v", got)
+	}
+	receiver.status = 500
+	if w := serve(h, call{method: "PUT", path: "/api/notify/receivers/example/agent", body: `{"url":"` + receiver.url + `"}`}); w.Code != 422 || decodeBody(t, w)["code"] != "notify_canary_failed" {
+		t.Errorf("failed canary: %d %s", w.Code, w.Body)
+	}
+}

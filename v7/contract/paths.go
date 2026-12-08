@@ -100,6 +100,10 @@ const (
 	CheckpointWriterLock    = ".myce-writer.lock"
 )
 
+// SourceBundle is the Spec.Files name of a frozen source bundle
+// (prepare_source): the worker unpacks it into the work folder.
+const SourceBundle = ".myce-source.tar"
+
 // JobBaseEnv is the allow-list of the worker's own environment a job keeps
 // (plus LC_*, GPU runtime variables, and proxy/CA variables without "@").
 var JobBaseEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR"}

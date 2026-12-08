@@ -1,0 +1,15 @@
+name: batch-basic
+project: proj
+class: batch
+submission_key: batch-1
+run: {command: [python, train.py], env: {SEED: "7"}}
+needs: {platform: {required: [cuda]}, gpu: {count: 1}, memory_gb: 12}
+inputs: {data.csv: data.csv}
+outputs: {model.pt: results}
+fan_out:
+  max_concurrency: 2
+  pieces: [{key: a, args: ["1"]}, {key: b}]
+advanced:
+  resumable: true
+  pin: {device: "cuda:1", reason: "architecture: bigger card"}
+  keep_on_failure: [err.log]

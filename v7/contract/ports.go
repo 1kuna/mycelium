@@ -34,6 +34,7 @@ type Queue interface {
 	AddExtension(ctx context.Context, e Extension) (ExtensionRegistration, error)
 	Extension(ctx context.Context, digest string) (Extension, error)
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
+	Receiver(ctx context.Context, project, name string) (Receiver, error)
 
 	// Machines.
 	Leave(ctx context.Context, machine string, now bool) (waitingForNonResumable bool, err error)
@@ -57,6 +58,10 @@ type Queue interface {
 	// removes their bytes outside the lock. A Submit that names a condemned
 	// file is refused as retryable, so the client re-uploads.
 	CondemnFiles(ctx context.Context, before time.Time) ([]FileRef, error)
+
+	// FileStored indexes bytes the store just placed, so an upload no job
+	// ever names is condemned too. Package files calls it outside every lock.
+	FileStored(ctx context.Context, ref FileRef) error
 
 	// Events delivers committed changes after commit, in order, from After.
 	// Wait long-polls, webhooks and health alerts read it.
@@ -128,7 +133,7 @@ type Blobs interface {
 	Open(ctx context.Context, ref FileRef) (io.ReadCloser, error)
 	Put(ctx context.Context, r io.Reader, ref FileRef) error // verifies size and SHA-256
 	Remove(ctx context.Context, ref FileRef) error           // retention sweep only
-	Handler() http.Handler                                   // /api/files/uploads/ (tus) and /api/files/blobs/{sha256}
+	Handler() http.Handler                                   // every /api/files/ route: tus uploads, blobs, preflight, input claims, checkpoint resume
 }
 
 // Transfer is the worker- and client-side transfer of verified bytes,
@@ -141,7 +146,14 @@ type Transfer interface {
 // Stager copies an attempt's inputs to local disk first (MY-36), from the
 // machine's verified cache when present.
 type Stager interface {
-	Stage(ctx context.Context, l Launch, dir string) (stagedBytes uint64, err error)
+	Stage(ctx context.Context, l Launch, dir string) (Staged, error)
+	Cached() []string // input cache keys present (Checkin.Cached)
+}
+
+// Staged is what staging gave one attempt.
+type Staged struct {
+	Bytes uint64            // fetched to this machine for it (cache misses)
+	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
 }
 
 // Sweeper is the one disk sweep per machine (MY-58): it frees rebuildable
@@ -149,7 +161,8 @@ type Stager interface {
 // entries queued work needs, production's last.
 type Sweeper interface {
 	Register(e Evictable)
-	Need(ctx context.Context, volume string, bytes uint64) error
+	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
+	SetNeeded(needed map[string]string)                        // CheckinReply.Needed: key -> highest class of queued work
 }
 
 type Evictable interface {
@@ -159,10 +172,9 @@ type Evictable interface {
 
 type CacheEntry struct {
 	Key      string
-	Volume   string
+	Volume   string // any path on the entry's volume
 	Bytes    uint64
-	InUse    bool   // a live attempt holds it: never removed
-	NeededBy string // highest class of queued work that needs it, "" = none
+	InUse    bool // a live attempt holds it: never removed
 	LastUsed time.Time
 	Failure  bool // retained failure files
 }
@@ -173,7 +185,7 @@ type CacheEntry struct {
 type Runner interface {
 	Start(ctx context.Context, s ProcessSpec) (Process, error)
 	// Adopt reattaches to a tree a previous worker process started (MY-55).
-	Adopt(ctx context.Context, c Custody) (Process, error)
+	Adopt(ctx context.Context, c Custody, logs io.Writer) (Process, error)
 }
 
 type ProcessSpec struct {
@@ -214,18 +226,18 @@ type Process interface {
 }
 
 type Custody struct {
-	Ref     AttemptRef  `json:"ref"`
-	Session string      `json:"session"`
-	Leader  int         `json:"leader"`
-	Birth   string      `json:"birth"` // process start identity; guards PID reuse
-	Group   string      `json:"group"` // cgroup path or process-group id
-	Dirs    AttemptDirs `json:"dirs"`
+	Ref    AttemptRef  `json:"ref"`
+	Leader int         `json:"leader"`
+	Birth  string      `json:"birth"` // process start identity; guards PID reuse
+	Group  string      `json:"group"` // cgroup path or process-group id
+	Dirs   AttemptDirs `json:"dirs"`
 }
 
 type Exit struct {
 	Code     int
 	Signaled bool
-	OOM      bool // kernel memory kill
+	OOM      bool   // kernel memory kill
+	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure)
 	At       time.Time
 }
 
@@ -234,6 +246,9 @@ type Prober interface {
 	Inventory(ctx context.Context) (Inventory, error)
 	Sample(ctx context.Context, attempts []Process) (Sample, error)
 	Signals() <-chan HostSignal
+	// AllowSleep lets an announced sleep proceed once the worker has sent
+	// its notice (macOS holds sleep up to 30 s for it).
+	AllowSleep()
 }
 
 type HostSignal string
@@ -253,18 +268,21 @@ const (
 // runs derived qualification. A build charges the cores, memory and disk
 // it is measured to use; device setup holds only its card.
 type Environments interface {
-	Prepare(ctx context.Context, r EnvRequest) (Activation, error)
-	Ready() []string // keys present with matching fingerprint and passed check
+	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release(Activation.Key)
+	Release(key string)
+	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
 	Evictable
 }
 
 type EnvRequest struct {
-	Recipe    EnvironmentRecipe
-	Target    ExecutionTarget
-	Extension *Extension
-	Check     bool     // run the variant's check (qualification) after building
-	Devices   []Device // only these cards (#2832)
-	Logs      io.Writer
+	Recipe          EnvironmentRecipe
+	Target          ExecutionTarget
+	Extension       *Extension
+	Check           bool     // run the variant's check (qualification) after building
+	Devices         []Device // only these cards (#2832)
+	HostFingerprint string   // a CPU variant's check requalifies when it changes
+	Args            []string // an extension's job arguments
+	Logs            io.Writer
 }
 
 type Activation struct {
@@ -272,6 +290,10 @@ type Activation struct {
 	Env   map[string]string // PATH and variables the environment adds
 	Dir   string
 	Build time.Duration // measured; feeds the setup estimate
+	// Extension work only: the variant's main command and sidecars with
+	// every placeholder resolved and the job's arguments appended.
+	Command  []string
+	Sidecars []Sidecar
 }
 
 // AdviceFunc answers POST /api/resolve and POST /api/portability from the
@@ -289,6 +311,7 @@ type VariantCompiler func(s Spec, e *Extension) ([]Variant, error)
 // Submission is a lowered, ready-to-send job plus the local files it needs.
 type Submission struct {
 	Spec        Spec
+	Extension   *Extension        // a variant entry's frozen extension, registered before submit
 	LocalInputs map[string]string // destination -> local path, uploaded before submit
 	Source      string            // path of a frozen source bundle to upload, or ""
 	Receipt     string            // .mycelium/receipts path to record the job ID and key

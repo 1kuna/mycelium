@@ -27,7 +27,6 @@ type Checkin struct {
 	Ready           []string        `json:"ready,omitempty"`  // prepared environment keys and qualified variant keys
 	Cached          []string        `json:"cached,omitempty"` // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`         // every attempt this worker holds, including released ones not yet acknowledged
-	Leaving         bool            `json:"leaving,omitempty"`
 }
 
 // AttemptPhase is where a held attempt is.
@@ -55,11 +54,12 @@ type AttemptReport struct {
 
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
-	Directives []Directive    `json:"directives"`
-	Period     time.Duration  `json:"period"`        // next check-in, measured from queue load
-	Off        string         `json:"off,omitempty"` // host maintenance reason
-	Release    *ReleaseTarget `json:"release,omitempty"`
-	Stale      []AttemptRef   `json:"stale,omitempty"` // reported attempts the queue does not own: kill and clean
+	Directives []Directive       `json:"directives"`
+	Period     time.Duration     `json:"period"`        // next check-in, measured from queue load
+	Off        string            `json:"off,omitempty"` // host maintenance reason
+	Release    *ReleaseTarget    `json:"release,omitempty"`
+	Stale      []AttemptRef      `json:"stale,omitempty"`  // reported attempts the queue does not own: kill and clean
+	Needed     map[string]string `json:"needed,omitempty"` // cache or environment key -> highest class of queued work needing it (the sweep frees production's last)
 }
 
 type DirectiveAction string
@@ -82,33 +82,35 @@ type Directive struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
-	Ref           AttemptRef               `json:"ref"`
-	Project       string                   `json:"project"`
-	Class         string                   `json:"class"`
-	Command       []string                 `json:"command"`
-	Workdir       string                   `json:"workdir,omitempty"`
-	Env           map[string]string        `json:"env,omitempty"` // run.env only; the worker adds MYCE_* and filters
-	Sidecars      []Sidecar                `json:"sidecars,omitempty"`
-	Variant       Variant                  `json:"variant"`
-	Devices       []string                 `json:"devices,omitempty"`
-	Cores         float64                  `json:"cores"`
-	Expected      map[string]uint64        `json:"expected"`               // pool -> E; the worker's own stop rule uses it
-	MemoryLimit   uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
-	WallTime      time.Duration            `json:"wall_time,omitempty"`
-	Inputs        FileManifest             `json:"inputs,omitempty"` // uploaded and dependency files, by destination
-	SharedInputs  map[string]SharedInput   `json:"shared_inputs,omitempty"`
-	Models        map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
-	Source        *FileRef                 `json:"source,omitempty"` // frozen source bundle (prepare_source)
-	Outputs       map[string]string        `json:"outputs,omitempty"`
-	KeepOnFailure []KeepFile               `json:"keep_on_failure,omitempty"`
-	Resumable     bool                     `json:"resumable"`
-	Resume        *FileCheckpoint          `json:"resume,omitempty"`    // newest accepted generation
-	SaveTime      time.Duration            `json:"save_time,omitempty"` // measured; 0 = none yet
-	Interruption  time.Duration            `json:"interruption"`        // host's measured mean time between interruptions
-	Logs          string                   `json:"logs,omitempty"`
-	WorkerData    string                   `json:"worker_data,omitempty"`
-	Extension     *Extension               `json:"extension,omitempty"`
-	Check         bool                     `json:"check,omitempty"` // run the variant's qualification check before the command
+	Ref              AttemptRef               `json:"ref"`
+	Project          string                   `json:"project"`
+	Class            string                   `json:"class"`
+	Command          []string                 `json:"command"`
+	Args             []string                 `json:"args,omitempty"` // an extension's job arguments, appended to its resolved main command
+	Workdir          string                   `json:"workdir,omitempty"`
+	Env              map[string]string        `json:"env,omitempty"` // run.env only; the worker adds MYCE_* and filters
+	Sidecars         []Sidecar                `json:"sidecars,omitempty"`
+	Variant          Variant                  `json:"variant"`
+	Devices          []string                 `json:"devices,omitempty"`
+	Cores            float64                  `json:"cores"`
+	Expected         map[string]uint64        `json:"expected"`               // pool -> E; the worker's own stop rule uses it
+	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
+	WallTime         time.Duration            `json:"wall_time,omitempty"`
+	Inputs           FileManifest             `json:"inputs,omitempty"` // uploaded and dependency files, by destination
+	SharedInputs     map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models           map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	Source           *FileRef                 `json:"source,omitempty"` // frozen source bundle (prepare_source)
+	Outputs          map[string]string        `json:"outputs,omitempty"`
+	KeepOnFailure    []KeepFile               `json:"keep_on_failure,omitempty"`
+	Resumable        bool                     `json:"resumable"`
+	CheckpointPolicy string                   `json:"checkpoint_policy,omitempty"` // local_files sets MYCE_CHECKPOINT_PROTOCOL
+	Resume           *FileCheckpoint          `json:"resume,omitempty"`            // newest accepted generation
+	SaveTime         time.Duration            `json:"save_time,omitempty"`         // measured; 0 = none yet
+	Interruption     time.Duration            `json:"interruption"`                // host's measured mean time between interruptions
+	Logs             string                   `json:"logs,omitempty"`
+	WorkerData       string                   `json:"worker_data,omitempty"`
+	Extension        *Extension               `json:"extension,omitempty"`
+	Check            bool                     `json:"check,omitempty"` // run the variant's qualification check before the command
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only
@@ -126,7 +128,8 @@ type AttemptResult struct {
 	Kept        FileManifest        `json:"kept,omitempty"` // keep_on_failure files
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`
 	Run         time.Duration       `json:"run"`
-	Setup       time.Duration       `json:"setup"`
+	Setup       time.Duration       `json:"setup"`   // grant to command start: staging + build + check
+	Staging     time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
 	StagedBytes uint64              `json:"staged_bytes"`
 	CPUCores    float64             `json:"cpu_cores"`
 	Released    bool                `json:"released"` // processes, devices and memory released exactly
@@ -172,6 +175,15 @@ type LogChunk struct {
 type SleepNotice struct {
 	Machine string `json:"machine"`
 	Session string `json:"session"`
+}
+
+// SettingRelease is the queue setting holding the approved fleet release.
+// Package install writes it; core reads its Targets ("os/arch" -> target)
+// to send each machine its check-in directive.
+const SettingRelease = "fleet.release"
+
+type FleetRelease struct {
+	Targets map[string]ReleaseTarget `json:"targets"`
 }
 
 type ReleaseTarget struct {

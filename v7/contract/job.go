@@ -87,14 +87,17 @@ type Job struct {
 	Pause         *JobPause `json:"pause,omitempty"`
 	PauseRevision uint64    `json:"pause_revision"`
 
-	Copies            []AttemptCopy      `json:"copies,omitempty"`
-	Dependency        *DependencyState   `json:"dependency,omitempty"`
-	FanOut            *FanOutState       `json:"fan_out,omitempty"`
-	Batch             *BatchState        `json:"batch,omitempty"`
-	Cancellation      *Cancellation      `json:"cancellation,omitempty"`
-	CancellationScope json.RawMessage    `json:"cancellation_scope,omitempty"`
-	PriorityPolicy    *PriorityPolicyRef `json:"priority_policy,omitempty"`
-	MemoryAttempts    []AttemptMemory    `json:"memory_attempts,omitempty"`
+	Copies            []AttemptCopy        `json:"copies,omitempty"`
+	Dependency        *DependencyState     `json:"dependency,omitempty"`
+	FanOut            *FanOutState         `json:"fan_out,omitempty"`
+	Batch             *BatchState          `json:"batch,omitempty"`
+	Cancellation      *Cancellation        `json:"cancellation,omitempty"`
+	CancellationScope json.RawMessage      `json:"cancellation_scope,omitempty"`
+	PriorityPolicy    *PriorityPolicyRef   `json:"priority_policy,omitempty"`
+	MemoryAttempts    []AttemptMemory      `json:"memory_attempts,omitempty"`
+	KeptFiles         map[int]FileManifest `json:"kept_files,omitempty"` // failed attempt -> its keep_on_failure files (myce result --attempt N)
+
+	CompletionTarget string `json:"-"` // --notify receiver name; read by completion delivery, never in a reply
 }
 
 // Hold is the wire form of a waiting job's Reason (see reason.go).
@@ -226,6 +229,27 @@ type Log struct {
 	Text    string `json:"text"`
 }
 
+// QueueProgress is GET /api/ping's queue_progress, the r6.77 shape the
+// Python client's stall rule reads: Releases rises with every finished
+// queue call, Waiting counts calls in flight, P99MS is their recent p99.
+type QueueProgress struct {
+	Releases uint64  `json:"releases"`
+	Waiting  int64   `json:"waiting"`
+	P99MS    float64 `json:"p99_ms"`
+}
+
+// PolicyDocument is GET /api/policy and the reply of PUT /api/policy.
+type PolicyDocument struct {
+	Revision uint64 `json:"revision"`
+	YAML     string `json:"yaml"`
+}
+
+// PolicyUpdate is PUT /api/policy. ExpectedRevision is required.
+type PolicyUpdate struct {
+	ExpectedRevision *uint64 `json:"expected_revision"`
+	YAML             string  `json:"yaml"`
+}
+
 // LedgerPage is GET /api/jobs/{id}/ledger?after=&high_water=&limit=. Its
 // exact shape is docs/schemas/job-ledger-v1.schema.json; package core fills
 // the subset of entry fields v7 records (sequence, at, attempt, machine,
@@ -320,6 +344,23 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string { return e.Code + ": " + e.Message }
+
+// CauseError is a failure with a public, typed cause (what a worker reports
+// in AttemptReport.Cause) and a private error kept for local logs only.
+type CauseError struct {
+	Cause Cause
+	Err   error
+}
+
+func (e *CauseError) Error() string {
+	text := e.Cause.Operation + ": " + e.Cause.Class
+	if e.Cause.Code != "" {
+		text += " (" + e.Cause.Code + ")"
+	}
+	return text
+}
+
+func (e *CauseError) Unwrap() error { return e.Err }
 
 // ErrStale: a request names an attempt, revision or session that is no
 // longer current. HTTP 409, code request_stale.

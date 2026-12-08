@@ -1,0 +1,506 @@
+package core
+
+import (
+	"cmp"
+	"context"
+	"reflect"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// Check-in periods: about a second while anything changes for the machine,
+// longer when nothing does. The loss allowance is never below three periods.
+const (
+	busyPeriod   = time.Second
+	idlePeriod   = 5 * time.Second
+	minAllowance = 3 * idlePeriod
+	gapWindow    = 16
+)
+
+// allowance is the measured check-in allowance: three periods, or twice the
+// longest recent gap between check-ins, whichever is longer.
+func (m *machine) allowance() time.Duration {
+	a := 3 * m.period
+	for _, g := range m.gaps {
+		a = max(a, 2*g)
+	}
+	return max(a, 3*busyPeriod)
+}
+
+// Checkin records a machine's state, reconciles the attempts it reports and
+// returns every directive for it.
+func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	if c.Machine == "" || c.Session == "" {
+		return contract.CheckinReply{}, fieldErr(contract.CodeRequestInvalid, "machine", "check-in names its machine and session")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	now := q.clock.Now()
+	m := q.machines[c.Machine]
+	if m == nil && c.Inventory == nil {
+		return contract.CheckinReply{}, fieldErr(contract.CodeRequestInvalid, "inventory", "a machine's first check-in carries its inventory")
+	}
+	if m != nil && m.rec.Session != "" && c.Session != m.rec.Session && c.PreviousSession != m.rec.Session && !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance() {
+		return contract.CheckinReply{}, apiErr(409, "machine_session_conflict", "another worker on this machine is checking in; one machine runs one worker")
+	}
+	reported := map[string]contract.AttemptReport{}
+	for _, r := range c.Attempts {
+		reported[store.AttemptID(r.Ref)] = r
+	}
+	var reply contract.CheckinReply
+	changed := false
+	err := q.tx(func(w *txn) error {
+		q.checkinMachine(w, m, c)
+		for id, a := range q.attempts {
+			if a.Machine != c.Machine || a.Session == c.Session {
+				continue
+			}
+			// A restarted worker: rebind what it adopted, the rest is gone.
+			if _, ok := reported[id]; ok && c.PreviousSession == a.Session && a.EndedAt == nil {
+				w.attempt(id).Session = c.Session
+				continue
+			}
+			wa := w.attempt(id)
+			q.endAttempt(w, wa, contract.OutcomeHostFault, &contract.Cause{Operation: "worker", Class: "restart"}, nil)
+			wa.Released = true
+		}
+		for id, r := range reported {
+			a := w.attempts[id]
+			if a == nil {
+				a = q.attempts[id]
+			}
+			if a == nil || a.Machine != c.Machine || a.Session != c.Session {
+				reply.Stale = append(reply.Stale, r.Ref)
+				continue
+			}
+			if d, stale := q.reconcile(w, a, r); stale {
+				reply.Stale = append(reply.Stale, r.Ref)
+			} else if d != nil {
+				reply.Directives = append(reply.Directives, *d)
+			}
+		}
+		for id, a := range q.attempts {
+			if a.Machine != c.Machine || a.Session != c.Session {
+				continue
+			}
+			if _, ok := reported[id]; ok {
+				continue
+			}
+			if d := q.unreported(w, w.attemptOr(id)); d != nil {
+				reply.Directives = append(reply.Directives, *d)
+			}
+		}
+		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
+		return nil
+	})
+	if err != nil {
+		return contract.CheckinReply{}, err
+	}
+	if m = q.machines[c.Machine]; m == nil {
+		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
+	}
+	if roomChanged(m.sample, c.Sample) {
+		q.kickLocked()
+	}
+	if !m.lastSeen.IsZero() {
+		m.gaps = append(m.gaps, now.Sub(m.lastSeen))
+		if len(m.gaps) > gapWindow {
+			m.gaps = m.gaps[1:]
+		}
+	}
+	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
+	for _, r := range c.Attempts {
+		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session {
+			a.Progress = r.Progress // volatile
+		}
+	}
+	reply.Period = idlePeriod
+	if changed || len(reply.Directives) > 0 || len(reply.Stale) > 0 {
+		reply.Period = busyPeriod
+	}
+	m.period = reply.Period
+	reply.Off, reply.Needed = m.rec.Off, q.needed
+	if t, ok := q.fleet.Targets[m.rec.Inventory.Kind.OS+"/"+m.rec.Inventory.Kind.Arch]; ok {
+		reply.Release = &t
+	}
+	return reply, nil
+}
+
+func (w *txn) attemptOr(id string) *store.Attempt {
+	if a := w.attempts[id]; a != nil {
+		return a
+	}
+	return w.q.attempts[id]
+}
+
+// checkinMachine creates or updates the machine's durable record when its
+// identity, inventory or session changed.
+func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Machine {
+	if m == nil {
+		rec := &store.Machine{ID: c.Machine, Session: c.Session, Version: c.Version, Inventory: *c.Inventory, FirstSeen: w.now}
+		w.machines[c.Machine] = rec
+		return rec
+	}
+	rec := &m.rec
+	if c.Session != rec.Session || c.Version != rec.Version || c.Inventory != nil && !reflect.DeepEqual(*c.Inventory, rec.Inventory) {
+		rec = w.machine(c.Machine)
+		if c.Session != rec.Session {
+			rec.Leaving = false
+		}
+		rec.Session, rec.Version = c.Session, c.Version
+		if c.Inventory != nil {
+			rec.Inventory = *c.Inventory
+		}
+	}
+	return rec
+}
+
+// reconcile applies one reported attempt that this session holds. It
+// returns the directive for it, or stale when the queue no longer owns a
+// process that may still run.
+func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*contract.Directive, bool) {
+	id := store.AttemptID(a.Ref)
+	alive := r.Phase != contract.PhaseExited && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused
+	if a.EndedAt != nil {
+		switch {
+		case r.Phase == contract.PhaseReleased:
+			w.attempt(id).Released = true
+			q.afterRelease(w, a.Ref.Job)
+			return nil, false
+		case alive:
+			return nil, true
+		}
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
+	}
+	if !a.Reported || a.Phase != r.Phase || r.Started && a.StartedAt == nil {
+		wa := w.attempt(id)
+		wa.Reported, wa.Phase = true, r.Phase
+		if r.Started && wa.StartedAt == nil {
+			wa.StartedAt = tptr(w.now)
+			j := w.job(a.Ref.Job)
+			j.Starts++
+			w.note(j.ID, "started")
+		}
+		a = wa
+	}
+	switch r.Phase {
+	case contract.PhaseRefused:
+		wa := w.attempt(id)
+		q.endAttempt(w, wa, contract.OutcomeHostFault, r.Cause, nil)
+		// A launch refused for something only the submitter can fix (its
+		// save, an input or its working folder is gone or invalid) waits for
+		// them: no machine can do better.
+		if detail := submitterFault(r.Cause); detail != "" {
+			if j := w.job(a.Ref.Job); !j.State.Terminal() && j.CancelledAt == nil {
+				j.State, j.NeedsYou, j.PausedAt = contract.StatePaused, detail, tptr(w.now)
+				j.Pause = &contract.JobPause{Reason: "the launch was refused: " + detail}
+				j.PauseRevision++
+			}
+		}
+		wa.Released = true
+		q.afterRelease(w, a.Ref.Job)
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
+	case contract.PhaseReleased:
+		wa := w.attempt(id)
+		q.endAttempt(w, wa, q.stopOutcome(wa), r.Cause, nil)
+		wa.Released = true
+		q.afterRelease(w, a.Ref.Job)
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
+	case contract.PhaseExited:
+		return nil, false // the result arrives through Complete
+	}
+	if s := a.Stop; s != nil {
+		if s.Kill {
+			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}, false
+		}
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}, false
+	}
+	return nil, false
+}
+
+// stopOutcome attributes an attempt that ended without a result.
+func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
+	switch {
+	case a.Stop != nil && a.Stop.Cause == contract.StopCancel:
+		return contract.OutcomeCancelled
+	case a.Stop != nil:
+		return contract.OutcomePlanned
+	}
+	return contract.OutcomeHostFault
+}
+
+// unreported handles an attempt bound to this session that the check-in
+// did not list.
+func (q *Queue) unreported(w *txn, a *store.Attempt) *contract.Directive {
+	id := store.AttemptID(a.Ref)
+	switch {
+	case !a.Reported && a.EndedAt == nil && a.Stop == nil:
+		// Granted and not yet seen by the worker: (re)send the start.
+		if j := q.jobs[a.Ref.Job]; j != nil {
+			l := q.launch(j, a)
+			return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
+		}
+	case !a.Reported:
+		wa := w.attempt(id)
+		q.endAttempt(w, wa, q.stopOutcome(wa), nil, nil)
+		wa.Released = true
+		q.afterRelease(w, a.Ref.Job)
+	default:
+		// The worker no longer holds it: released, and lost if it never ended.
+		wa := w.attempt(id)
+		q.endAttempt(w, wa, contract.OutcomeHostFault, &contract.Cause{Operation: "worker", Class: "dropped"}, nil)
+		wa.Released = true
+		q.afterRelease(w, a.Ref.Job)
+	}
+	return nil
+}
+
+// afterRelease settles a cancelled job whose last attempt just released.
+func (q *Queue) afterRelease(w *txn, job string) {
+	if j := w.job(job); j != nil && j.CancelledAt != nil && !j.State.Terminal() {
+		q.settleCancel(w, j)
+	}
+}
+
+// roomChanged reports a change in free room at the granularity jobs ask
+// for: one core or one GiB.
+func roomChanged(a, b contract.Sample) bool {
+	if int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) {
+		return true
+	}
+	for i := range a.Pools {
+		if a.Pools[i].FreeBytes>>30 != b.Pools[i].FreeBytes>>30 {
+			return true
+		}
+	}
+	return false
+}
+
+// current returns the live, unended current attempt a worker report names.
+func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store.Attempt {
+	a := q.attempts[store.AttemptID(ref)]
+	j := q.jobs[ref.Job]
+	if a == nil || j == nil || a.Machine != machine || a.Session != session || a.EndedAt != nil || j.Attempt != ref.Attempt {
+		return nil
+	}
+	return a
+}
+
+// Complete accepts an attempt's result. Outputs are verified in the store
+// outside the lock; the attempt is rechecked before the commit.
+func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
+	q.mu.Lock()
+	ok := q.current(r.Ref, r.Machine, r.Session) != nil
+	q.mu.Unlock()
+	if !ok {
+		return contract.ErrStale
+	}
+	if r.Success {
+		if err := q.statAll(ctx, "outputs", r.Outputs); err != nil {
+			return err
+		}
+	}
+	if err := q.statAll(ctx, "kept", r.Kept); err != nil {
+		return err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.current(r.Ref, r.Machine, r.Session) == nil {
+		return contract.ErrStale
+	}
+	return q.tx(func(w *txn) error {
+		a := w.attempt(store.AttemptID(r.Ref))
+		a.Kept, a.Released, a.Phase = r.Kept, r.Released, contract.PhaseExited
+		w.see = append(w.see, refs(r.Kept)...)
+		j := w.job(r.Ref.Job)
+		outcome := r.Outcome
+		switch {
+		case j.CancelledAt != nil:
+			outcome = contract.OutcomeCancelled
+		case r.Success:
+			outcome = contract.OutcomeAccepted
+		case a.Stop != nil && outcome != contract.OutcomeJobFault:
+			outcome = q.stopOutcome(a)
+		case outcome == "" || outcome == contract.OutcomeAccepted:
+			outcome = contract.OutcomeJobFault
+		}
+		q.endAttempt(w, a, outcome, r.Cause, &r)
+		if a.Released {
+			q.afterRelease(w, j.ID)
+		}
+		return nil
+	})
+}
+
+// PublishCheckpoint accepts a generation for the current attempt only,
+// above the accepted generation, after every file is in the store.
+func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
+	check := func() (contract.CheckpointAck, bool, error) {
+		if q.current(p.Ref, p.Machine, p.Session) == nil {
+			return contract.CheckpointAck{}, false, contract.ErrStale
+		}
+		var accepted int64
+		if c := q.jobs[p.Ref.Job].Checkpoint; c != nil {
+			accepted = c.Generation
+		}
+		if p.Checkpoint.Generation <= accepted {
+			return contract.CheckpointAck{Generation: accepted}, false, nil
+		}
+		return contract.CheckpointAck{}, true, nil
+	}
+	q.mu.Lock()
+	ack, ok, err := check()
+	q.mu.Unlock()
+	if !ok {
+		return ack, err
+	}
+	files := contract.FileManifest{contract.CheckpointMarker: p.Marker}
+	for name, ref := range p.Checkpoint.Files {
+		files[name] = ref
+	}
+	if err := q.statAll(ctx, "checkpoint", files); err != nil {
+		return contract.CheckpointAck{}, err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if ack, ok, err := check(); !ok {
+		return ack, err
+	}
+	err = q.tx(func(w *txn) error {
+		a := w.attempt(store.AttemptID(p.Ref))
+		a.LastSave = w.now
+		j := w.job(p.Ref.Job)
+		j.Checkpoint = &store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
+			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
+		w.see = append(w.see, refs(files)...)
+		return nil
+	})
+	if err != nil {
+		return contract.CheckpointAck{}, err
+	}
+	return contract.CheckpointAck{Accepted: true, Generation: p.Checkpoint.Generation}, nil
+}
+
+// AppendLogs stores log chunks of attempts this session holds. A batch
+// naming anything else is refused whole, so a retry never duplicates.
+func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, c := range b.Chunks {
+		a := q.attempts[store.AttemptID(c.Ref)]
+		if a == nil || a.Machine != b.Machine || a.Session != b.Session {
+			return contract.ErrStale
+		}
+	}
+	if len(b.Chunks) == 0 {
+		return nil
+	}
+	return q.tx(func(w *txn) error {
+		w.extra = append(w.extra, func(tx *store.Tx) error {
+			for _, c := range b.Chunks {
+				if _, err := tx.Append(store.Logs, store.LogRow{Job: c.Ref.Job, Attempt: c.Ref.Attempt, At: w.now, Text: c.Text}, c.Ref.Job, w.now.UnixNano()); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		return nil
+	})
+}
+
+// Sleep treats a sleeping machine's attempts as moved now: they resume
+// elsewhere from their last accepted save, with no retry charge. The machine
+// takes no new work until it checks in again after waking.
+func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	m := q.machines[n.Machine]
+	if m == nil || m.rec.Session != n.Session {
+		return contract.ErrStale
+	}
+	m.lost = true
+	return q.tx(func(w *txn) error {
+		for id, a := range q.attempts {
+			if a.Machine == n.Machine && a.Session == n.Session && a.EndedAt == nil {
+				q.endAttempt(w, w.attempt(id), contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil)
+			}
+		}
+		return nil
+	})
+}
+
+// launch is everything the worker needs to run one attempt.
+func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
+	s := j.Spec
+	l := contract.Launch{
+		Ref: a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
+		Sidecars: s.Run.Sidecars, Devices: a.Devices, Cores: a.Cores, Expected: a.Expected,
+		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
+		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
+		Extension: q.extensionFor(s), Args: s.Args,
+	}
+	if e := s.Execution; e != nil {
+		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
+	}
+	if vs := q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(vs) {
+		l.Variant = vs[a.Variant]
+		l.Check = a.Prepare && l.Variant.Extension != ""
+	}
+	if s.MemoryLimitGB != nil {
+		l.MemoryLimit = uint64(*s.MemoryLimitGB * (1 << 30))
+	}
+	if d, err := time.ParseDuration(s.WallTime); err == nil {
+		l.WallTime = d
+	}
+	if len(s.Files) > 0 || j.Dependency != nil {
+		l.Inputs = contract.FileManifest{}
+		for k, v := range s.Files {
+			if k == contract.SourceBundle {
+				src := v
+				l.Source = &src // unpacked into the work folder, never copied as a file
+				continue
+			}
+			l.Inputs[k] = v
+		}
+		if j.Dependency != nil {
+			for k, v := range j.Dependency.Files {
+				l.Inputs[k] = v
+			}
+		}
+	}
+	if c := j.Checkpoint; c != nil {
+		l.Resume = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
+		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
+	}
+	if m := q.machines[a.Machine]; m != nil {
+		l.Interruption = q.interruption(m)
+	}
+	return l
+}
+
+// interruption is the machine's measured mean time between interruptions:
+// its lifetime over the attempts it lost or moved, plus one.
+func (q *Queue) interruption(m *machine) time.Duration {
+	n := 1
+	for _, o := range q.obs {
+		if o.Machine == m.rec.ID && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
+			n++
+		}
+	}
+	return q.clock.Now().Sub(m.rec.FirstSeen) / time.Duration(n)
+}
+
+// submitterFault names a refusal cause only the submitter can fix, or "".
+func submitterFault(c *contract.Cause) string {
+	switch {
+	case c == nil:
+		return ""
+	case c.Code == "checkpoint_floor_missing", c.Class == "job":
+		return cmp.Or(c.Code, c.Operation)
+	case c.Operation == "input_staging" && (c.Class == "not_found" || c.Class == "invalid"):
+		return cmp.Or(c.Code, "input_"+c.Class)
+	}
+	return ""
+}

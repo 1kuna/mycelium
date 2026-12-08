@@ -1,0 +1,61 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Every committed write is one ordered change set with stable IDs and
+// explicit deletes, published after commit (MY-40 stage 1).
+func TestChangeLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	clock := contract.NewFakeClock(time.Unix(1000, 0))
+	d, err := Open(path, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Commit
+	d.Subscribe(func(c Commit) { got = append(got, c) })
+	seq1, err := d.Write(func(tx *Tx) error {
+		if err := tx.PutJob(&Job{ID: "j1", State: contract.StateQueued}); err != nil {
+			return err
+		}
+		return tx.Put(Settings, "k", "v")
+	})
+	if err != nil || seq1 != 1 {
+		t.Fatal(seq1, err)
+	}
+	seq2, _ := d.Write(func(tx *Tx) error { return tx.Delete(Settings, "k") })
+	if same, _ := d.Write(func(tx *Tx) error { return nil }); same != seq2 {
+		t.Fatal("an empty write took a sequence number")
+	}
+	if len(got) != 2 || got[1].Changes[0].Op != "delete" || got[1].Changes[0].ID != "k" {
+		t.Fatalf("published %+v", got)
+	}
+	commits, err := d.Changes(0, 10)
+	if err != nil || len(commits) != 2 || commits[0].Seq != 1 || len(commits[0].Changes) != 2 || commits[0].Changes[0].Table != Jobs {
+		t.Fatalf("%+v %v", commits, err)
+	}
+	if err := d.Read(func(tx *Tx) error { return tx.Put(Settings, "x", 1) }); err == nil {
+		t.Fatal("write in a read transaction")
+	}
+	d.Close()
+	d, err = Open(path, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if d.Seq() != 2 {
+		t.Fatalf("sequence after reopen %d", d.Seq())
+	}
+	clock.Advance(time.Hour)
+	if err := d.Prune(clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if seq, _ := d.Write(func(tx *Tx) error { return tx.Put(Settings, "k", "w") }); seq != 3 {
+		t.Fatalf("sequence after prune %d", seq)
+	}
+}

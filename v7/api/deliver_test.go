@@ -1,0 +1,288 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+type receiver struct {
+	url    string
+	mu     sync.Mutex
+	got    []webhookEvent
+	status int
+}
+
+func newReceiver(t *testing.T) *receiver {
+	r := &receiver{status: 200}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var e webhookEvent
+		_ = json.NewDecoder(req.Body).Decode(&e)
+		r.mu.Lock()
+		r.got = append(r.got, e)
+		status := r.status
+		r.mu.Unlock()
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(srv.Close)
+	r.url = srv.URL + "/hook"
+	return r
+}
+
+func (r *receiver) events() []webhookEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]webhookEvent(nil), r.got...)
+}
+
+func (r *receiver) setStatus(s int) {
+	r.mu.Lock()
+	r.status = s
+	r.mu.Unlock()
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func (f *fakeQueue) subscribers() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.subs)
+}
+
+func (f *fakeQueue) setView(jobs ...contract.Job) {
+	f.mu.Lock()
+	f.view.Jobs = jobs
+	f.mu.Unlock()
+}
+
+// start runs Deliver until the returned stop is called, and waits for it to
+// subscribe.
+func start(t *testing.T, f *fakeQueue, hook string, clock contract.Clock) (stop func() error) {
+	t.Helper()
+	before := f.subscribers()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Deliver(ctx, f, hook, []string{"127.0.0.0/8", "::1"}, clock) }()
+	eventually(t, "Deliver to subscribe", func() bool { return f.subscribers() > before })
+	return func() error { cancel(); return <-done }
+}
+
+func finished(id string, state contract.JobState) contract.Job {
+	return contract.Job{ID: id, State: state, Spec: contract.Spec{Project: "p", SubmissionKey: "key-" + id},
+		OutputRefs: contract.FileManifest{"r.txt": {SHA256: strings.Repeat("c", 64), SizeBytes: 3}}}
+}
+
+// A webhook goes out once per job, and a restarted deliverer resends
+// nothing: what was delivered lives in a queue setting.
+func TestWebhookDeliveredExactlyOnceAcrossRestart(t *testing.T) {
+	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
+	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
+	f.targets["j1"], f.targets["j2"] = "agent", "agent"
+	f.setView(finished("j1", contract.StateSucceeded))
+
+	stop := start(t, f, "", clock)
+	eventually(t, "the first delivery", func() bool { return len(rcv.events()) == 1 })
+	eventually(t, "the first delivery recorded", func() bool {
+		raw, _ := f.Setting(context.Background(), notifySetting)
+		return bytes.Contains(raw, []byte(`"j1"`))
+	})
+	f.publish(contract.Event{Kind: "job", Job: "j1", State: contract.StateSucceeded})
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	f.setView(finished("j1", contract.StateSucceeded), finished("j2", contract.StateFailed))
+	stop = start(t, f, "", clock)
+	f.publish(contract.Event{Kind: "job", Job: "j2", State: contract.StateFailed})
+	eventually(t, "the second job's delivery", func() bool { return len(rcv.events()) == 2 })
+	f.publish(contract.Event{Kind: "job", Job: "j1", State: contract.StateSucceeded})
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	got := rcv.events()
+	if len(got) != 2 || got[0].ID != "job-completion/j1" || got[0].Key != "key-j1" || got[0].State != "succeeded" || got[1].State != "failed" {
+		t.Fatalf("deliveries = %+v", got)
+	}
+	refs, _ := json.Marshal(got[0].ResultReference)
+	if !strings.Contains(string(refs), `"r.txt"`) {
+		t.Errorf("result_reference = %s", refs)
+	}
+}
+
+// A fan-out parent that failed waits for its last piece; a failed delivery
+// retries with the same delivery_id after the backoff.
+func TestWebhookWaitsForPiecesAndRetries(t *testing.T) {
+	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
+	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
+	f.targets["parent"] = "agent"
+	parent := finished("parent", contract.StateFailed)
+	parent.FanOut = &contract.FanOutState{Children: []string{"a", "b"}}
+	piece := func(id string, s contract.JobState) contract.Job {
+		return contract.Job{ID: id, State: s, Batch: &contract.BatchState{Parent: "parent"}}
+	}
+	f.setView(parent, piece("a", contract.StateFailed), piece("b", contract.StateRunning))
+	rcv.setStatus(503)
+	stop := start(t, f, "", clock)
+	defer func() { _ = stop() }()
+	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateFailed})
+	time.Sleep(20 * time.Millisecond)
+	if n := len(rcv.events()); n != 0 {
+		t.Fatalf("delivered before the pieces settled: %d", n)
+	}
+	f.setView(parent, piece("a", contract.StateFailed), piece("b", contract.StateCancelled))
+	f.publish(contract.Event{Kind: "job", Job: "b", State: contract.StateCancelled})
+	eventually(t, "the first attempt", func() bool { return len(rcv.events()) == 1 })
+	rcv.setStatus(200)
+	eventually(t, "the retry", func() bool { clock.Advance(retryBase); return len(rcv.events()) == 2 })
+	got := rcv.events()
+	if got[0].ID != got[1].ID || got[1].ID != "job-completion/parent" {
+		t.Errorf("retry changed the delivery: %+v", got)
+	}
+}
+
+// Health alerts reach the hook once on opening and once on closing, as JSON
+// on stdin, without the fleet token in its environment; a restart sends
+// nothing again, and a failing --check refuses to start.
+func TestHealthHook(t *testing.T) {
+	t.Setenv(contract.EnvToken, token)
+	dir := t.TempDir()
+	hook := filepath.Join(dir, "hook")
+	script := "#!/bin/sh\nif [ \"$1\" = --check ]; then exit 0; fi\nn=$(ls " + dir + " | wc -l | tr -d ' ')\ncat > " + dir + "/$n.json\nenv > " + dir + "/$n.env\n"
+	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, clock := newFake(), contract.NewFakeClock(t0)
+	silent := contract.MachineView{ID: "m2", Silent: true, Sample: contract.Sample{At: t0.Add(-time.Hour)}}
+	f.view.Machines = []contract.MachineView{silent}
+	deliveries := func() []healthEvent {
+		var out []healthEvent
+		files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
+		for _, p := range files {
+			data, _ := os.ReadFile(p)
+			var e healthEvent
+			if json.Unmarshal(data, &e) == nil {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	stop := start(t, f, hook, clock)
+	eventually(t, "the opening", func() bool { return len(deliveries()) == 1 })
+	f.mu.Lock()
+	f.view.Machines = []contract.MachineView{{ID: "m2", Fresh: true, Sample: contract.Sample{At: t0}}}
+	f.mu.Unlock()
+	f.publish(contract.Event{Kind: "machine", Machine: "m2"})
+	eventually(t, "the closing to be recorded", func() bool {
+		data, _ := f.Setting(context.Background(), healthSetting)
+		return len(deliveries()) == 2 && string(data) == "{}"
+	})
+	_ = stop()
+	stop = start(t, f, hook, clock)
+	f.publish(contract.Event{Kind: "machine", Machine: "m2"})
+	time.Sleep(20 * time.Millisecond)
+	_ = stop()
+
+	got := deliveries()
+	if len(got) != 2 || got[0].State != "open" || got[0].Code != "machine_silent" || got[0].Machine != "m2" ||
+		got[1].State != "closed" || got[1].ID != got[0].ID+"/closed" {
+		t.Fatalf("deliveries = %+v", got)
+	}
+	envs, _ := filepath.Glob(filepath.Join(dir, "*.env"))
+	for _, p := range envs {
+		data, _ := os.ReadFile(p)
+		if strings.Contains(string(data), token) {
+			t.Errorf("the hook saw the fleet token")
+		}
+	}
+	broken := filepath.Join(dir, "broken")
+	_ = os.WriteFile(broken, []byte("#!/bin/sh\nexit 3\n"), 0o755)
+	if err := Deliver(context.Background(), f, broken, nil, clock); err == nil || !strings.Contains(err.Error(), "check failed") {
+		t.Errorf("broken hook: %v", err)
+	}
+}
+
+func TestWaitLongPoll(t *testing.T) {
+	f := fixtureQueue()
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	post := func(body string) map[string]any {
+		return decodeBody(t, serve(h, call{method: "POST", path: "/api/wait", body: body}))
+	}
+	if got := post(`{"ids":["example"],"seconds":30}`); got["jobs"].([]any)[0].(map[string]any)["revision"] != float64(3) {
+		t.Fatalf("an unseen revision must answer at once: %v", got)
+	}
+	reply := make(chan map[string]any, 1)
+	go func() { reply <- post(`{"ids":["example-job-id"],"after":{"example-job-id":3},"seconds":30}`) }()
+	eventually(t, "the waiter to subscribe", func() bool { return f.subscribers() == 1 })
+	time.Sleep(10 * time.Millisecond)
+	f.publish(contract.Event{Kind: "machine"}) // not a job change: keeps waiting
+	j, _ := f.find("example-job-id")
+	j.Revision, j.State = 4, contract.StateRunning
+	f.put(j)
+	f.publish(contract.Event{Kind: "job", Job: j.ID, Revision: 4})
+	select {
+	case got := <-reply:
+		if row := got["jobs"].([]any)[0].(map[string]any); row["revision"] != float64(4) || row["state"] != "running" {
+			t.Errorf("woke with %v", row)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job change did not wake the waiter")
+	}
+	started := time.Now()
+	got := post(`{"ids":["example-job-id"],"after":{"example-job-id":4},"seconds":1}`)
+	if took := time.Since(started); took < time.Second || got["jobs"].([]any)[0].(map[string]any)["revision"] != float64(4) {
+		t.Errorf("deadline reply after %v: %v", took, got)
+	}
+}
+
+func TestDestinations(t *testing.T) {
+	d := parseAllow([]string{"192.168.1.0/24, receiver.internal", "10.0.0.7"})
+	for _, c := range []struct {
+		url string
+		ok  bool
+	}{
+		{"https://hooks.example.com/x", true},
+		{"http://hooks.example.com/x", false},
+		{"http://192.168.1.20:8080/x", true},
+		{"http://10.0.0.7/x", true},
+		{"http://10.0.0.8/x", false},
+		{"http://receiver.internal/x", true},
+		{"https://user:pw@hooks.example.com/x", false},
+		{"https://hooks.example.com/x#frag", false},
+		{"ftp://hooks.example.com/x", false},
+	} {
+		if err := d.check(c.url); (err == nil) != c.ok {
+			t.Errorf("%s: %v", c.url, err)
+		}
+	}
+	for ip, want := range map[string]bool{"8.8.8.8": true, "127.0.0.1": false, "10.1.2.3": false, "169.254.169.254": false,
+		"100.64.0.1": false, "192.0.2.4": false, "::1": false, "fe80::1": false, "2606:4700::1111": true} {
+		if public(net.ParseIP(ip)) != want {
+			t.Errorf("public(%s) != %v", ip, want)
+		}
+	}
+	// A public HTTPS URL that resolves to a private address is refused when
+	// it connects, not only when it is written.
+	if failure := parseAllow(nil).post(context.Background(), "https://127.0.0.1:1/x", webhookEvent{}); failure != "receiver_destination_denied" {
+		t.Errorf("loopback over https without an allowance: %q", failure)
+	}
+}

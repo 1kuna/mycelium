@@ -1,0 +1,72 @@
+package runtime
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A cgroup memory cap kills inside its attempt only: a sibling attempt and
+// the worker keep running.
+func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
+	slice := testSlice()
+	if slice == "" {
+		t.Skip("needs a delegated cgroup v2 slice: run under systemd-run --user --scope -p Delegate=yes with RUNTIME_TEST_SLICE=self")
+	}
+	r := New(Config{Slice: slice})
+	sibling := start(t, r, spec(t, "sleep 30"))
+	if c := sibling.Custody(); !strings.HasPrefix(c.Group, "cgroup:") {
+		t.Fatalf("custody group %q", c.Group)
+	}
+	hog := spec(t, `perl -e '$x = "a" x (256*1024*1024); sleep 30'`)
+	hog.MemoryLimit = 64 << 20
+	if e := waitExitOf(t, start(t, r, hog), 20*time.Second); !e.OOM {
+		t.Fatalf("exit %+v", e)
+	}
+	select {
+	case e := <-sibling.Done():
+		t.Fatalf("sibling ended: %+v", e)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if rd, err := sibling.Reading(); err != nil || !rd.Clean {
+		t.Fatalf("sibling reading %+v %v", rd, err)
+	}
+	if err := sibling.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sibling.Thaw(true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The Landlock path, used where namespaces are refused, enforces the same
+// policy: the token is unreadable, sandboxed work writes only its folders and
+// opens no network socket.
+func TestLandlockConfinement(t *testing.T) {
+	if landlockABI() < 1 {
+		t.Skip("kernel has no Landlock")
+	}
+	secretDir := t.TempDir()
+	token := secretDir + "/token"
+	os.WriteFile(token, []byte("fleet-secret"), 0o600)
+	exe, _ := os.Executable()
+	r := &Runner{cfg: Config{TokenFile: token}}
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
+	script := `cat ` + token + `; touch /var/tmp/landlock-escape-$$ && echo wrote-outside; perl -e 'use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or die "socket denied\n"; print "socket ok\n"'; echo done`
+	for _, c := range []struct{ isolation, want, refuse string }{
+		{"sandboxed", "socket denied", "wrote-outside"},
+		{"unsandboxed", "socket ok", ""},
+	} {
+		t.Run(c.isolation, func(t *testing.T) {
+			var logs logBuf
+			s := spec(t, script)
+			s.Isolation, s.Logs = c.isolation, &logs
+			waitExitOf(t, start(t, r, s), 20*time.Second)
+			out := logs.String()
+			if strings.Contains(out, "fleet-secret") || !strings.Contains(out, c.want) || !strings.Contains(out, "done") || c.refuse != "" && strings.Contains(out, c.refuse) {
+				t.Fatalf("output %q", out)
+			}
+		})
+	}
+}

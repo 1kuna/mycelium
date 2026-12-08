@@ -1,0 +1,381 @@
+// Package worker is the one worker loop per machine and the move path
+// (docs/v7/spec.md P5, design-proposal.md "Moving work").
+//
+// The loop probes the machine, checks in every Period and on any change, and
+// carries out each directive exactly once per AttemptRef. Each attempt has
+// one goroutine that owns its life: stage, prepare, run, finish, clean. The
+// loop only asks it to stop, freeze, thaw or let go.
+package worker
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Publisher matches files.Publisher, declared here so worker imports no other piece.
+type Publisher interface {
+	Restore(ctx context.Context, dir string, l contract.Launch) error // before launch: the newest accepted generation
+	Run(ctx context.Context, dir string, ref contract.AttemptRef, api contract.WorkerAPI) error
+	Final(ctx context.Context) error // after exit: publish the newest generation
+}
+
+type Config struct {
+	Node     contract.NodeConfig
+	API      contract.WorkerAPI
+	Runner   contract.Runner
+	Prober   contract.Prober
+	Envs     contract.Environments
+	Stager   contract.Stager
+	Transfer contract.Transfer
+	Sweeper  contract.Sweeper
+	Collect  func(dir string, outputs map[string]string) (map[string]string, error)
+	Publish  func(machine, session string) Publisher
+	Clock    contract.Clock
+	Version  string
+	// Upgrade replaces this binary with the release a check-in names. When it
+	// returns nil, Run returns ErrUpgraded and the service manager restarts
+	// the worker, which adopts the running attempts (MY-55). nil: no upgrades.
+	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
+}
+
+// ErrUpgraded: the binary was replaced; exit and let the service restart it.
+var ErrUpgraded = errors.New("worker: upgraded; restart to adopt running work")
+
+// firstPeriod is the check-in period before the queue names one: the
+// protocol's "about 1 s while anything changes".
+const firstPeriod = time.Second
+
+// Run is the worker role. It returns when ctx ends, leaving running
+// attempts alive for the next worker process to adopt (MY-55).
+func Run(ctx context.Context, cfg Config) error {
+	w, err := newWorker(cfg)
+	if err != nil {
+		return err
+	}
+	return w.run(ctx)
+}
+
+type worker struct {
+	cfg     Config
+	clock   contract.Clock
+	session string
+	environ []string // the worker's own environment, read once; jobs get the filtered part
+
+	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
+	wg  sync.WaitGroup
+
+	wake chan struct{}
+
+	mu          sync.Mutex
+	attempts    map[contract.AttemptRef]*attempt
+	inventory   contract.Inventory
+	sentInv     bool
+	sample      contract.Sample
+	period      time.Duration
+	prevSession string // reported until a check-in carrying it succeeds
+	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
+	upgraded    bool
+	asleep      bool // a sleep notice went out: no check-in until the machine wakes
+}
+
+func newWorker(cfg Config) (*worker, error) {
+	if cfg.Node.Host == "" || cfg.Node.StateRoot == "" {
+		return nil, errors.New("worker: node config needs host and state_root")
+	}
+	if cfg.API == nil || cfg.Runner == nil || cfg.Prober == nil || cfg.Envs == nil || cfg.Stager == nil ||
+		cfg.Transfer == nil || cfg.Sweeper == nil || cfg.Collect == nil || cfg.Publish == nil || cfg.Clock == nil {
+		return nil, errors.New("worker: every config port is required")
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return nil, err
+	}
+	return &worker{
+		cfg:      cfg,
+		clock:    cfg.Clock,
+		session:  hex.EncodeToString(id[:]),
+		environ:  os.Environ(),
+		wake:     make(chan struct{}, 1),
+		attempts: map[contract.AttemptRef]*attempt{},
+		period:   firstPeriod,
+	}, nil
+}
+
+func (w *worker) run(ctx context.Context) error {
+	if err := w.start(ctx); err != nil {
+		return err
+	}
+	signals := w.cfg.Prober.Signals()
+	for {
+		w.cycle(ctx)
+		if w.upgraded {
+			return ErrUpgraded
+		}
+		select {
+		case <-ctx.Done():
+			w.wg.Wait()
+			return nil
+		case <-w.wake:
+		case <-w.clock.After(w.currentPeriod()):
+		case s := <-signals:
+			w.signal(ctx, s)
+		}
+	}
+}
+
+// start reads the inventory and recovers attempts a previous worker process
+// left in custody. It runs before the first check-in.
+func (w *worker) start(ctx context.Context) error {
+	w.ctx = ctx
+	inv, err := w.cfg.Prober.Inventory(ctx)
+	if err != nil {
+		return fmt.Errorf("worker: inventory: %w", err)
+	}
+	w.inventory = inv
+	if err := os.MkdirAll(custodyDir(w.cfg.Node.StateRoot), 0o700); err != nil {
+		return err
+	}
+	return w.recover(ctx)
+}
+
+func (w *worker) poke() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *worker) currentPeriod() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.period
+}
+
+// cycle is one sample and one check-in. Offline, it keeps every attempt
+// running, starts nothing (there are no directives), and leaves logs and
+// results buffered for the next check-in that gets through.
+func (w *worker) cycle(ctx context.Context) {
+	w.mu.Lock()
+	asleep := w.asleep
+	w.mu.Unlock()
+	if asleep {
+		return
+	}
+	w.observe(ctx)
+	c := w.checkin()
+	reply, err := w.cfg.API.Checkin(ctx, c)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("worker: check-in: %v", err)
+		}
+		return
+	}
+	w.mu.Lock()
+	if c.Inventory != nil {
+		w.sentInv = true
+	}
+	if c.PreviousSession != "" {
+		w.prevSession = ""
+	}
+	if reply.Period > 0 {
+		w.period = reply.Period
+	}
+	// Released attempts this check-in reported are acknowledged: forget them.
+	for _, r := range c.Attempts {
+		if a := w.attempts[r.Ref]; a != nil && r.Phase == contract.PhaseReleased {
+			delete(w.attempts, r.Ref)
+		}
+	}
+	w.mu.Unlock()
+	w.cfg.Sweeper.SetNeeded(reply.Needed)
+	w.apply(reply)
+	w.flushLogs(ctx)
+	w.upgrade(ctx, reply.Release)
+}
+
+// upgrade applies a release the queue names once per version. Running work
+// keeps running: the restarted worker adopts it.
+func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
+	if t == nil || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || t.Version == w.tried {
+		return
+	}
+	w.tried = t.Version
+	if err := w.cfg.Upgrade(ctx, *t); err != nil {
+		log.Printf("worker: upgrade to %s: %v", t.Version, err)
+		return
+	}
+	w.upgraded = true
+}
+
+// observe takes one sample and applies the worker's own rules to it: owner
+// freeze and thaw (MY-65, MY-72) and memory v2 R4's immediate stop.
+func (w *worker) observe(ctx context.Context) {
+	type files struct {
+		a          *attempt
+		progress   float64
+		known      bool
+		checkpoint *contract.FileCheckpoint
+	}
+	w.mu.Lock()
+	var procs []contract.Process
+	var read []files
+	for _, a := range w.attempts {
+		if a.live() {
+			procs = append(procs, a.proc)
+			read = append(read, files{a: a})
+		}
+	}
+	w.mu.Unlock()
+	// Small local files the job writes, read outside the lock. A file that
+	// vanished because the attempt just ended reads as unknown.
+	for i := range read {
+		a := read[i].a
+		read[i].progress, read[i].known = readProgress(progressFile(a.dirs))
+		if a.launch.Resumable {
+			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
+		}
+	}
+	s, err := w.cfg.Prober.Sample(ctx, procs)
+	if err != nil {
+		log.Printf("worker: sample: %v", err)
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sample = s
+	for _, f := range read {
+		if f.known {
+			f.a.progress = f.progress
+		}
+		f.a.checkpoint = f.checkpoint
+	}
+	for _, r := range s.Attempts {
+		if a := w.attempts[r.Ref]; a != nil {
+			a.reading = r
+		}
+	}
+	w.ownerRule(s)
+	w.memoryRule(s)
+}
+
+func (w *worker) checkin() contract.Checkin {
+	w.mu.Lock()
+	inv := w.inventory
+	w.mu.Unlock()
+	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	c := contract.Checkin{
+		Machine:         w.cfg.Node.Host,
+		Session:         w.session,
+		PreviousSession: w.prevSession,
+		Version:         w.cfg.Version,
+		Sample:          w.sample,
+		Ready:           ready,
+		Cached:          cached,
+		Attempts:        []contract.AttemptReport{},
+	}
+	if !w.sentInv {
+		inv := w.inventory
+		c.Inventory = &inv
+	}
+	for _, a := range w.attempts {
+		c.Attempts = append(c.Attempts, a.report())
+	}
+	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
+	return c
+}
+
+// apply carries out a reply. Every directive is idempotent by Ref.
+func (w *worker) apply(reply contract.CheckinReply) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, ref := range reply.Stale {
+		if a := w.attempts[ref]; a != nil {
+			w.abandonLocked(a, false)
+		}
+	}
+	for _, d := range reply.Directives {
+		a := w.attempts[d.Ref]
+		switch d.Action {
+		case contract.ActStart:
+			if a == nil && d.Launch != nil && d.Launch.Ref == d.Ref {
+				w.startLocked(*d.Launch)
+			}
+		case contract.ActStop:
+			if a != nil {
+				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
+			}
+		case contract.ActKill:
+			if a != nil {
+				w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+			}
+		case contract.ActRelease:
+			if a != nil {
+				w.releaseLocked(a)
+			}
+		}
+	}
+}
+
+// signal handles one host signal between check-ins. Owner return and wake
+// are seen by the next sample, which the loop takes at once.
+func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
+	switch s {
+	case contract.SignalInventory:
+		inv, err := w.cfg.Prober.Inventory(ctx)
+		if err != nil {
+			log.Printf("worker: inventory: %v", err)
+			return
+		}
+		w.mu.Lock()
+		w.inventory, w.sentInv = inv, false
+		w.mu.Unlock()
+	case contract.SignalSleepSoon:
+		w.sleep(ctx)
+	case contract.SignalWoke:
+		w.mu.Lock()
+		w.asleep = false
+		w.mu.Unlock()
+	}
+}
+
+// sleep announces sleep. Once the queue has the notice it resumes this
+// machine's attempts elsewhere from their last accepted save, so the local
+// copies are let go now rather than racing them after wake. If the notice
+// can't be sent, the attempts stay: the queue decides on wake, and lists any
+// it moved in Stale.
+func (w *worker) sleep(ctx context.Context) {
+	err := w.cfg.API.Sleep(ctx, contract.SleepNotice{Machine: w.cfg.Node.Host, Session: w.session})
+	defer w.cfg.Prober.AllowSleep()
+	if err != nil {
+		log.Printf("worker: sleep notice: %v", err)
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.asleep = true // the queue moved this machine's work; it sleeps now
+	for _, a := range w.attempts {
+		w.abandonLocked(a, false)
+	}
+}
+
+func compareRef(x, y contract.AttemptRef) int {
+	if x.Job != y.Job {
+		if x.Job < y.Job {
+			return -1
+		}
+		return 1
+	}
+	return x.Attempt - y.Attempt
+}

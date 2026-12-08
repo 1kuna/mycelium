@@ -1,0 +1,406 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"mycelium/v7/author"
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+const hostUsage = "usage: myce host off|on|status HOST [DEVICE] [flags]"
+
+// host turns a machine or one device off or on, or reads its state; --wait
+// reads until fresh reports show no known work or cleanup left.
+func host(ctx context.Context, s stdio, args []string) error {
+	if len(args) == 0 {
+		return errors.New(hostUsage)
+	}
+	action := args[0]
+	if action != "off" && action != "on" && action != "status" {
+		return fail(2, "unknown command %q\n%s", "host "+action, hostUsage)
+	}
+	f, a := newFlags(s, "host "+action)
+	r := contract.HostOff{Off: action == "off"}
+	var waitFlag, history bool
+	var expected string
+	timeout := 30 * time.Second
+	if action != "on" {
+		f.BoolVar(&waitFlag, "wait", false, "wait for fresh workers and zero known work/cleanup")
+		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
+	}
+	if action == "status" {
+		f.BoolVar(&history, "history", false, "include retained history")
+	} else {
+		f.StringVar(&r.Reason, "reason", "", "maintenance reason shown to affected jobs")
+	}
+	if action == "off" {
+		f.StringVar(&expected, "expected-return", "", "recorded return time (RFC3339)")
+		f.BoolVar(&r.Stop, "stop", false, "stop current work through the move path")
+	}
+	if err := parseMixed(f, args[1:]); err != nil {
+		return err
+	}
+	device := f.NArg() == 2 && action != "status"
+	if !device && f.NArg() != 1 {
+		return fmt.Errorf("usage: myce host %s HOST [flags]", action)
+	}
+	if device && (isSet(f, "wait") || isSet(f, "timeout") || isSet(f, "stop") || isSet(f, "expected-return")) {
+		return errors.New("--wait, --timeout, --stop and --expected-return apply to whole hosts")
+	}
+	if timeout <= 0 {
+		return errors.New("timeout must be positive")
+	}
+	if expected != "" {
+		t, err := time.Parse(time.RFC3339, expected)
+		if err != nil {
+			return errors.New("--expected-return requires an RFC3339 timestamp")
+		}
+		r.ExpectedReturn = &t
+	}
+	r.Machine, r.Device = f.Arg(0), f.Arg(1)
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	path := "/api/hosts/" + url.PathEscape(r.Machine) + "/maintenance"
+	read := path
+	if history {
+		read += "?detail=full"
+	}
+	var raw []byte
+	if action == "status" {
+		err = c.Call(ctx, http.MethodGet, read, nil, &raw)
+	} else {
+		err = c.Call(ctx, http.MethodPost, path, r, &raw)
+	}
+	if err == nil && waitFlag {
+		raw, err = waitQuiescent(ctx, c, read, timeout, raw)
+	}
+	if raw != nil {
+		err = errors.Join(printRaw(s.out, raw), err)
+	}
+	return err
+}
+
+// waitQuiescent re-reads the host until fresh reports show no known work or
+// cleanup. Waiting only observes: a timeout releases nothing.
+func waitQuiescent(ctx context.Context, c *client.Client, path string, timeout time.Duration, raw []byte) ([]byte, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		var st contract.HostState
+		if err := json.Unmarshal(raw, &st); err != nil || st.Quiescent {
+			return raw, err
+		}
+		if !time.Now().Before(deadline) {
+			return raw, errors.New("host maintenance wait timed out; custody unchanged")
+		}
+		select {
+		case <-ctx.Done():
+			return raw, ctx.Err()
+		case <-time.After(time.Second):
+		}
+		if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
+			return raw, err
+		}
+	}
+}
+
+func policy(ctx context.Context, s stdio, args []string) error {
+	if len(args) == 0 || args[0] != "get" && args[0] != "set" {
+		return errors.New("usage: myce policy get [--yaml] | set policy.yaml --if-revision N")
+	}
+	f, a := newFlags(s, "policy "+args[0])
+	asYAML := f.Bool("yaml", false, "export policy YAML (revision is printed to stderr)")
+	revision := f.String("if-revision", "", "required current policy revision (set)")
+	if err := parseMixed(f, args[1:]); err != nil {
+		return err
+	}
+	var raw []byte
+	if args[0] == "get" {
+		if f.NArg() != 0 || *revision != "" {
+			return errors.New("policy get accepts no file or revision")
+		}
+		c, err := a.client()
+		if err != nil {
+			return err
+		}
+		if err := c.Call(ctx, http.MethodGet, "/api/policy", nil, &raw); err != nil {
+			return err
+		}
+	} else {
+		expected, err := strconv.ParseUint(*revision, 10, 64)
+		if err != nil || f.NArg() != 1 {
+			return errors.New("policy set requires a file and --if-revision N")
+		}
+		doc, err := os.ReadFile(f.Arg(0))
+		if err != nil {
+			return err
+		}
+		c, err := a.client()
+		if err != nil {
+			return err
+		}
+		body := contract.PolicyUpdate{ExpectedRevision: &expected, YAML: string(doc)}
+		if err := c.Call(ctx, http.MethodPut, "/api/policy", body, &raw); err != nil {
+			return err
+		}
+	}
+	if !*asYAML {
+		return printRaw(s.out, raw)
+	}
+	var rec contract.PolicyDocument
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return err
+	}
+	fmt.Fprintf(s.err, "policy revision %d\n", rec.Revision)
+	_, err := fmt.Fprint(s.out, rec.YAML)
+	return err
+}
+
+const parityUsage = "usage: myce parity list --project P | add --project P --work WORK [--kind KIND] --evidence JOB | remove --project P --work WORK --kind KIND\nKIND names a kind of machine, never a host: an OS (linux, mac), an architecture (x86, arm) and/or a platform (cuda, xpu, metal, cpu), for example cuda, mac or linux/amd64/cuda"
+
+// parity edits a project's production approvals, which name kinds of
+// machine (MY-51).
+func parity(ctx context.Context, s stdio, args []string) error {
+	if len(args) == 0 || !slices.Contains([]string{"list", "add", "remove"}, args[0]) {
+		return fail(2, parityUsage)
+	}
+	f, a := newFlags(s, "parity "+args[0])
+	var p contract.ParityApproval
+	f.StringVar(&p.Project, "project", "", "project that owns the production work")
+	f.StringVar(&p.Work, "work", "", "exact work identity: extension:<name>")
+	f.StringVar(&p.Kind, "kind", "", "kind of machine: OS, architecture and/or platform")
+	f.StringVar(&p.Evidence, "evidence", "", "succeeded job that compared outputs on a machine of that kind")
+	if err := f.Parse(args[1:]); err != nil {
+		return err
+	}
+	bad := f.NArg() != 0 || p.Project == ""
+	switch args[0] {
+	case "add":
+		bad = bad || p.Work == ""
+	case "remove":
+		bad = bad || p.Work == "" || p.Kind == "" || p.Evidence != ""
+	default:
+		bad = bad || p.Kind != "" || p.Evidence != ""
+	}
+	if bad {
+		return fail(2, parityUsage)
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	switch args[0] {
+	case "list":
+		err = c.Call(ctx, http.MethodGet, "/api/parity?project="+url.QueryEscape(p.Project), nil, &raw)
+	case "add":
+		err = c.Call(ctx, http.MethodPost, "/api/parity", p, &raw)
+	default:
+		err = c.Call(ctx, http.MethodPost, "/api/parity/remove", p, &raw)
+	}
+	if err != nil {
+		return err
+	}
+	return printRaw(s.out, raw)
+}
+
+const specUsage = `usage: myce spec check [--resolve [--files-from DIR] [--inspect-nas] [--entry NAME] [--platform P] [--json]] FILE|ADAPTER
+       myce spec check --smoke [--entry NAME] [--package-cache DIR] ADAPTER -- COMMAND [ARG ...]`
+
+func spec(ctx context.Context, s stdio, args []string) error {
+	help := func() {
+		fmt.Fprintln(s.err, specUsage)
+		fmt.Fprintln(s.err, "Checks YAML or JSON locally. Add --resolve for read-only queue eligibility checks.")
+		fmt.Fprintln(s.err, "Add --smoke to run an explicit command against a frozen adapter entry locally.")
+		fmt.Fprintln(s.err, "Exit codes: 0 valid (or help; with --resolve, at least one eligible target); 1 failed check, failed smoke or no eligible target; 2 usage error.")
+	}
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		help()
+		return nil
+	}
+	if len(args) == 0 || args[0] != "check" {
+		return fail(2, specUsage)
+	}
+	f, a := newFlags(s, "spec check")
+	f.Usage = help
+	resolve := f.Bool("resolve", false, "ask the queue which targets can run this job (read-only)")
+	smoke := f.Bool("smoke", false, "stage a frozen adapter entry and run a local command")
+	cache := f.String("package-cache", "", "local package cache root (requires --smoke)")
+	inspectNAS := f.Bool("inspect-nas", false, "ask workers to check shared NAS inputs exist")
+	filesFrom := f.String("files-from", "", "local folder the job's inputs are submitted from")
+	entry := f.String("entry", "", "adapter entry (default: adapter default)")
+	platform := f.String("platform", "", "narrow an adapter entry to one allowed platform (requires --resolve)")
+	asJSON := f.Bool("json", false, "structured resolve report")
+	if err := f.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return &exitError{2, err}
+	}
+	if *smoke {
+		queueOpts := []string{"resolve", "files-from", "platform", "json", "inspect-nas", "config", "joining-file", "queue", "token"}
+		if f.NArg() < 3 || f.Arg(1) != "--" || slices.ContainsFunc(queueOpts, func(n string) bool { return isSet(f, n) }) {
+			return fail(2, specUsage)
+		}
+		if err := author.Smoke(ctx, f.Arg(0), *entry, *cache, f.Args()[2:]); err != nil {
+			return fmt.Errorf("smoke: %w", err)
+		}
+		return nil
+	}
+	if f.NArg() != 1 || isSet(f, "package-cache") || !*resolve && (*entry != "" || isSet(f, "platform") || *asJSON || *filesFrom != "" || *inspectNAS) {
+		return fail(2, specUsage)
+	}
+	path := f.Arg(0)
+	if err := author.Check(path, *entry); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if !*resolve {
+		_, err := fmt.Fprintf(s.out, "%s: valid (static checks only)\n", path)
+		return err
+	}
+	sub, err := lower(ctx, path, *entry, explicit(f, "platform", platform))
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	var report struct {
+		Targets []target `json:"targets"`
+	}
+	if err := advise(ctx, s, a, "/api/resolve", map[string]any{"spec": sub.Spec, "inspect_nas": *inspectNAS}, &report); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(report.Targets, func(t target) bool { return t.Eligible }) {
+		return fmt.Errorf("%s: no eligible target; see findings", path)
+	}
+	return nil
+}
+
+type target struct {
+	Eligible bool `json:"eligible"`
+}
+
+// lower reads an adapter entry, or a batch file when path isn't an adapter.
+func lower(ctx context.Context, path, entry string, platform *string) (contract.Submission, error) {
+	if strings.HasSuffix(path, "adapter.yaml") || entry != "" {
+		return author.Entry(ctx, path, entry, contract.Overrides{Platform: platform})
+	}
+	return author.Batch(path)
+}
+
+// advise posts a read-only advice request and prints its report indented.
+func advise(ctx context.Context, s stdio, a *authority, path string, body, report any) error {
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	if err := c.Call(ctx, http.MethodPost, path, body, &raw); err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(raw, "", "  ")
+	if err == nil {
+		_, err = fmt.Fprintf(s.out, "%s\n", out)
+	}
+	if err == nil && report != nil {
+		err = json.Unmarshal(raw, report)
+	}
+	return err
+}
+
+func portability(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "portability")
+	adapter := f.String("adapter", "", "project adapter YAML (omitted: inventory only)")
+	entry := f.String("entry", "", "entry name (default: adapter default)")
+	extension := f.String("extension", "", "registered extension name@version")
+	project := f.String("project", "", "project policy for registered extension admission")
+	f.Bool("json", false, "structured portability report")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || *entry != "" && *adapter == "" || *extension != "" && *adapter != "" {
+		return errors.New("usage: myce portability [--adapter FILE [--entry NAME] | --extension NAME@VERSION] [--json]")
+	}
+	body := map[string]any{"extension": *extension, "project": *project}
+	if *adapter != "" {
+		sub, err := author.Entry(ctx, *adapter, *entry, contract.Overrides{})
+		if err != nil {
+			return err
+		}
+		body["spec"] = sub.Spec
+	}
+	return advise(ctx, s, a, "/api/portability", body, nil)
+}
+
+// initCmd writes the smallest adapter entry; it never submits.
+func initCmd(ctx context.Context, s stdio, args []string) error {
+	f := flag.NewFlagSet("init", flag.ContinueOnError)
+	f.SetOutput(s.err)
+	o := author.InitOptions{}
+	f.StringVar(&o.Entry, "entry", "test", "entry name")
+	f.BoolVar(&o.Resumable, "resumable", false, "use the local checkpoint template for a command that saves and resumes")
+	f.StringVar(&o.Lock, "lock", "", "lock file to use when the project has both pixi.lock and uv.lock")
+	f.StringVar(&o.Python, "python", "", "Python version for a uv lock (default: .python-version, then requires-python)")
+	f.Func("output", "file, folder/ or glob to return (repeatable; quote globs)", func(v string) error {
+		if !cleanName(strings.ReplaceAll(v, "*", "x")) {
+			return errors.New("init: --output must be a clean relative file, folder/ or glob")
+		}
+		o.Outputs = append(o.Outputs, v)
+		return nil
+	})
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	o.Command = f.Args()
+	dir, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if err := author.Init(dir, o); err != nil {
+		return err
+	}
+	next, ignore := " --wait", ".mycelium/receipts/"
+	if len(o.Outputs) > 0 {
+		next, ignore = " --out accepted", ignore+" and accepted/"
+	}
+	fmt.Fprintf(s.out, "Created .mycelium/adapter.yaml: entry %s runs %s.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd %s to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry %s%s\n",
+		o.Entry, strings.Join(o.Command, " "), ignore, o.Entry, next)
+	if o.Resumable {
+		fmt.Fprintln(s.out, "Checkpoint recipes: https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere#checkpoint-recipes")
+	}
+	return nil
+}
+
+// Commit is this binary's source commit, set by the build.
+var Commit = ""
+
+func version(ctx context.Context, s stdio, args []string) error {
+	f := flag.NewFlagSet("version", flag.ContinueOnError)
+	f.SetOutput(s.err)
+	v := f.String("expect-version", "", "require this release version")
+	goos := f.String("expect-os", "", "require this operating system")
+	arch := f.String("expect-arch", "", "require this architecture")
+	f.Bool("json", false, "print version as JSON")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return errors.New("version accepts flags only")
+	}
+	if *v != "" && *v != Version || *goos != "" && *goos != runtime.GOOS || *arch != "" && *arch != runtime.GOARCH {
+		return errors.New("release version or target mismatch")
+	}
+	return printJSON(s.out, map[string]string{"commit": Commit, "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "worker_protocol": contract.WorkerProtocol})
+}

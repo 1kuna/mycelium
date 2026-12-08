@@ -1,0 +1,97 @@
+project: synth
+default: plain-git
+entries:
+  plain-git:
+    run: {command: [python, sub/x.py, --flag], env: {A: "1"}}
+    environment: {lock_file: uv.lock, python: "3.12"}
+    needs: {platform: any, cpu_cores: 2, memory_gb: 1.5}
+    inputs: {data/a.txt: data/a.txt}
+    outputs: {out.json: results, logs/: results, "*.csv": results}
+    advanced:
+      resumable: true
+      checkpoint: local_files
+      wall_time: 2h
+      allow_cpu_fallback: true
+      keep_on_failure: [debug.log, {path: junit.xml, format: pytest-junit}]
+      expected_minutes: 12.5
+  pieces:
+    run: {command: [sh, -c, 'cat "$1"', sh]}
+    memory_class: per_item
+    inputs: {common.txt: data/b.txt}
+    pieces:
+      - {key: one, args: [one.txt], inputs: {one.txt: data/a.txt}}
+      - {key: two, args: [two.txt], inputs: {two.txt: data/b.txt}}
+    checks: {result: [test, -s, one.txt]}
+  shared:
+    run: {command: [cat, shared.bin]}
+    needs: {platform: [cuda, xpu], gpu: {count: 1}}
+    shared_inputs:
+      weights: {local: shared.bin}
+      corpus: {nas: corpus/v1.tar, sha256: 0000000000000000000000000000000000000000000000000000000000000001, size_bytes: 10, archive: tar, unpacked_bytes: 20}
+    model_snapshots:
+      base: {repo: org/model, revision: 0123456789abcdef0123456789abcdef01234567, files: [config.json]}
+  paths:
+    source: {git: HEAD, paths: [sub, tools/]}
+    run: {command: [sh, tools/run.sh]}
+    needs: {platform: {preferred: [metal]}}
+  snapshot:
+    source: {snapshot: snap.tar}
+    run: {command: [cat, snap/one.txt]}
+    needs: {platform: cpu, min_host_memory_gb: 4}
+    advanced: {isolation: sandboxed, logs: none}
+  exec:
+    execution:
+      main: {command: [python, sub/x.py], env: {B: "2"}}
+      sidecars:
+        - {name: svc, command: [python, -m, http.server, "{port}"], port: 0, readiness: {path: /, timeout: 5s}, memory_gb: 0.25}
+    environment: {backend: pixi, lock_file: env/pixi.lock}
+    needs: {platform: cpu, memory_gb: 1}
+  npm:
+    run: {command: [node, -e, "1"]}
+    environment: {backend: npm, lock_file: web/package-lock.json}
+  pinned:
+    class: production
+    run: {command: [nvidia-smi]}
+    needs: {platform: cuda, memory_gb: 30, min_device_memory_gb: 24}
+    deadline: 2026-12-31T08:00:00Z
+    advanced:
+      pin: {target: linux/amd64/cuda, reason: "architecture: needs NVLink"}
+      exclusive: device
+      start_window: 10m
+      requirement_reasons: {memory: "architecture: model size"}
+  hostpin:
+    run: {command: ["true"]}
+    priority: deadline
+    deadline: 2026-12-29T00:00:00Z
+    advanced:
+      pin: {host: builder, reason: "data_residency: stays local"}
+      give_up_at: 2026-12-30T00:00:00Z
+      disk: {scratch_bytes: 1000, min_scratch_bytes: 500}
+      memory_limit_gb: 8
+  native:
+    source: {git: HEAD, paths: [native]}
+    version: "2"
+    purpose: Synthetic native entry
+    outputs: {result.json: results}
+    advanced: {resumable: true}
+    variants:
+      - target: {os: linux, arch: amd64, platform: cuda}
+        environments:
+          app: {backend: uv, lock_file: native/requirements.txt, python: "3.11"}
+        needs: {memory_gb: 2, host_memory_gb: 1, gpu: {count: 1}}
+        execution:
+          main: {command: ['{env.app.python}', '{extension}/native/app.py'], environment: app}
+        checks: {qualification: ['{env.app.python}', '{extension}/native/app.py', check], result: [test, -s, result.json]}
+        baselines:
+          extension:native: {input: native/input.json, output: native/output.json, measure: exact, native: CUDA app, variation: exact bytes}
+      - target: {os: darwin, arch: arm64, platform: metal}
+        needs: {memory_gb: 2}
+        execution:
+          main: {command: [python3, '{extension}/native/app.py']}
+        checks: {qualification: [python3, '{extension}/native/app.py', check]}
+        baselines:
+          extension:native: {input: native/input.json, output: native/output.json, measure: numeric, absolute: 0.01, native: Metal app, variation: three runs}
+        quality:
+          extension:native: {psnr: {reference: cuda, value: 40.5, reference_value: 41, margin_of_error: 0.5}}
+        references:
+          extension:native: {input_shape: 1x512, unit: images, units: 4}

@@ -1,0 +1,23 @@
+[
+  {"name": "run-anywhere", "project": "run-anywhere", "git": true},
+  {"name": "run-anywhere-args", "project": "run-anywhere", "git": true, "args": ["--epochs", "3"]},
+  {"name": "run-anywhere-metal", "project": "run-anywhere", "git": true, "platform": "metal"},
+  {"name": "http-stage", "project": "http-stage", "adapter": "examples/adapters/http-stage.yaml"},
+  {"name": "quickstart", "project": "quickstart", "adapter": "examples/quickstart.yaml"},
+  {"name": "render", "project": "render", "adapter": ".mycelium/receipts/temporary adapter.yaml", "entry": "render-cpu"},
+  {"name": "plain-git", "project": "synth", "git": true},
+  {"name": "plain-git-overrides", "project": "synth", "git": true, "args": ["a b", "$HOME"], "class": "batch", "deadline": "2026-12-20T10:00:00Z", "supersedes": "job-1", "inputs": {"extra/item.txt": "data/item.txt"}},
+  {"name": "plain-git-cpu", "project": "synth", "git": true, "platform": "cpu"},
+  {"name": "plain-git-key", "project": "synth", "git": true, "key": "my-key.1"},
+  {"name": "pieces", "project": "synth", "git": true, "entry": "pieces", "args": ["x"]},
+  {"name": "pieces-items", "project": "synth", "git": true, "entry": "pieces", "inputs": {"item.txt": "data/item.txt"}},
+  {"name": "shared", "project": "synth", "git": true, "entry": "shared"},
+  {"name": "paths", "project": "synth", "git": true, "entry": "paths"},
+  {"name": "snapshot", "project": "synth", "git": true, "entry": "snapshot"},
+  {"name": "exec", "project": "synth", "git": true, "entry": "exec", "args": ["--x"]},
+  {"name": "npm", "project": "synth", "git": true, "entry": "npm"},
+  {"name": "pinned", "project": "synth", "git": true, "entry": "pinned"},
+  {"name": "hostpin", "project": "synth", "git": true, "entry": "hostpin"},
+  {"name": "native", "project": "synth", "git": true, "entry": "native", "args": ["--fast"]},
+  {"name": "native-metal", "project": "synth", "git": true, "entry": "native", "platform": "metal"}
+]

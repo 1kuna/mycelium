@@ -1,0 +1,218 @@
+package plan
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Check's invariants hold over generated snapshots: every non-running job
+// has one valid reason, cant_run_anywhere only when every machine rules it
+// out, no R1 overcommit, no lower-ranked start takes room a higher-ranked
+// job can use, production never stopped for non-production, no-history jobs
+// place by the tie order, idle slots listed and classified. Planning is
+// deterministic.
+func TestPlanInvariantsOverGeneratedSnapshots(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 2026))
+	starts, waits := 0, 0
+	causes, codes := map[contract.StopCause]int{}, map[string]int{}
+	for i := range 2000 {
+		s := randomSnapshot(r, 1+r.IntN(6), r.IntN(40))
+		p := New().Plan(s)
+		for _, err := range Check(s, p) {
+			t.Errorf("snapshot %d: %v", i, err)
+		}
+		if again := New().Plan(s); fmt.Sprint(again) != fmt.Sprint(p) {
+			t.Fatalf("snapshot %d: plan is not deterministic", i)
+		}
+		starts, waits = starts+len(p.Starts), waits+len(p.Reasons)-len(p.Starts)
+		for _, st := range p.Stops {
+			causes[st.Cause]++
+		}
+		for _, r := range p.Reasons {
+			codes[r.Code]++
+		}
+		if t.Failed() {
+			t.Fatalf("snapshot %d: %d machines, %d jobs", i, len(s.Machines), len(s.Jobs))
+		}
+	}
+	t.Logf("%d starts, %d waits, stops %v, reasons %v", starts, waits, causes, codes)
+	if starts == 0 || waits == 0 || len(causes) < 4 || len(codes) < 10 {
+		t.Fatalf("generator too narrow: %d starts, %d waits, stops %v, reasons %v", starts, waits, causes, codes)
+	}
+}
+
+var cardPlatforms = []string{"cuda", "xpu"}
+
+func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
+	s := contract.Snapshot{Now: t0, Usage: map[string]float64{}}
+	for i := range machines {
+		var m contract.MachineView
+		id := fmt.Sprintf("m%d", i)
+		switch r.IntN(3) {
+		case 0:
+			m = node(id, 2+r.IntN(30), uint64(8<<r.IntN(4)))
+		case 1:
+			pl := cardPlatforms[r.IntN(2)]
+			var cards []card
+			for k := range 1 + r.IntN(4) {
+				cards = append(cards, card{fmt.Sprintf("%s:%d", pl, k), pl, uint64(8 << r.IntN(3))})
+			}
+			m = node(id, 4+r.IntN(60), uint64(16<<r.IntN(4)), cards...)
+		default: // unified metal: one pool
+			m = node(id, 4+r.IntN(12), uint64(16<<r.IntN(3)))
+			m.Inventory.Kind = contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}, MemoryLayout: "unified"}
+			m.Inventory.Devices = []contract.Device{{ID: "metal:0", Platform: "metal", Unified: true}}
+		}
+		switch r.IntN(14) {
+		case 0:
+			m.Off = "maintenance"
+		case 1:
+			m.Fresh, m.Silent = false, true
+		case 2:
+			m.Inventory.Chassis, m.Lending = "laptop", false
+		case 3:
+			m.Role, m.Sample.Owner.Pressure = "interactive", r.IntN(2) == 0
+		case 4:
+			m.Sample.Disk[0].FreeBytes = 50 * gb
+		case 5, 6:
+			m.Sample.Pools[0].KeepBytes = 4 * gb
+			m.Sample.Pools[0].FreeBytes -= 4 * gb
+		}
+		if len(m.Inventory.Devices) > 1 && r.IntN(5) == 0 {
+			m.DevicesOff = map[string]string{m.Inventory.Devices[0].ID: "off-limits"}
+		}
+		s.Machines = append(s.Machines, m)
+	}
+	classes := []string{"production", "deadline", "experiment", "ci", "batch"}
+	for k := range jobs {
+		id := fmt.Sprintf("j%02d", k)
+		var j contract.JobView
+		switch r.IntN(4) {
+		case 0, 1:
+			j = cpuJob(id, 1+r.IntN(8), uint64(1+r.IntN(24)))
+		case 2:
+			j = cardJob(id, cardPlatforms[r.IntN(2)], 1+r.IntN(2), 1+r.IntN(8), uint64(1+r.IntN(16)), uint64(1+r.IntN(12)))
+		default:
+			j = cardJob(id, "metal", 1, 1+r.IntN(4), uint64(1+r.IntN(16)), uint64(1+r.IntN(8)))
+			j.Variants[0].Target.OS, j.Variants[0].Target.Arch = "darwin", "arm64"
+			if r.IntN(2) == 0 { // a portable second variant
+				j.Variants = append(j.Variants, contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"},
+					CPUCores: j.Variants[0].CPUCores, FirstRunHost: j.Variants[0].FirstRunHost})
+			}
+		}
+		j.Project = fmt.Sprintf("p%d", r.IntN(3))
+		j.Class = classes[r.IntN(len(classes))]
+		j.Work = contract.WorkKey(fmt.Sprintf("w%d", r.IntN(6)))
+		j.Queued = t0.Add(-time.Duration(r.IntN(48*60)) * time.Minute)
+		j.Ready = r.IntN(10) > 0
+		j.Resumable = r.IntN(3) == 0
+		j.Preemptible = r.IntN(6) == 0
+		j.PlannedStops = r.IntN(3)
+		j.Stage, j.Front = r.IntN(2), r.IntN(2)
+		switch r.IntN(20) {
+		case 0:
+			j.State = contract.StatePaused
+		case 1:
+			j.Reason = &contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Clears: "fixed", Next: "fix the lock"}
+		case 2:
+			j.PinHost = s.Machines[r.IntN(machines)].ID
+		case 3:
+			j.Variants[0].Exclusive = true
+		case 4:
+			j.Variants[0].MinScratch = 100 * gb
+		case 5:
+			j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env"}
+		}
+		for _, m := range s.Machines {
+			if r.IntN(3) == 0 {
+				dur := time.Duration(1+r.IntN(240)) * time.Minute
+				known(&j, m.ID, 0, dur, dur/time.Duration(1+r.IntN(8)), 0.3+0.7*r.Float64())
+			} else if r.IntN(6) == 0 {
+				known(&j, m.ID, 0, contract.Unknown, contract.Unknown, 0.5)
+			}
+		}
+		if j.State == contract.StateQueued && j.Reason == nil && r.IntN(3) == 0 {
+			place := r.IntN(machines)
+			if devices, ok := runnable(&s.Machines[place], &j); ok {
+				if s.Machines[place].Inventory.Kind.MemoryLayout == "unified" {
+					j.Variants[0].FirstRunHost += j.Variants[0].FirstRunDevice
+					j.Variants[0].FirstRunDevice = 0
+				}
+				run(&s.Machines[place], &j, t0.Add(-time.Duration(r.IntN(300))*time.Minute), devices...)
+				if r.IntN(8) == 0 {
+					j.State, j.Running.Stopping = contract.StateStopping, true
+					s.Machines[place].Running[len(s.Machines[place].Running)-1].Stopping = true
+				}
+				if r.IntN(3) == 0 {
+					s.Machines[place].Running[len(s.Machines[place].Running)-1].LastSave = t0.Add(-time.Minute)
+				}
+			}
+		}
+		s.Jobs = append(s.Jobs, j)
+	}
+	for _, p := range []string{"p0", "p1", "p2"} {
+		s.Usage[p] = float64(r.IntN(3) * 3600)
+	}
+	if r.IntN(3) == 0 {
+		s.Policy.Weights = map[string]float64{"p0": 2}
+	}
+	if r.IntN(4) == 0 {
+		s.Policy.Limits = map[string]int{"p1": r.IntN(3)}
+	}
+	return s
+}
+
+// runnable picks unused cards of the job's platform on a machine whose
+// kind matches, for a generated running attempt.
+func runnable(m *contract.MachineView, j *contract.JobView) ([]string, bool) {
+	v := j.Variants[0]
+	if v.Target.OS != m.Inventory.Kind.OS {
+		return nil, false
+	}
+	used := map[string]bool{}
+	for _, a := range m.Running {
+		for _, d := range a.Devices {
+			used[d] = true
+		}
+	}
+	var picked []string
+	for _, d := range m.Inventory.Devices {
+		if len(picked) < v.Cards && d.Platform == v.Target.Platform && !used[d.ID] {
+			picked = append(picked, d.ID)
+		}
+	}
+	return picked, len(picked) == v.Cards
+}
+
+// One pass over 500 queued jobs and 12 machines takes under 20 ms.
+func TestPassSpeed(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 1))
+	s := randomSnapshot(r, 12, 640)
+	queued := 0
+	for _, j := range s.Jobs {
+		if j.State == contract.StateQueued {
+			queued++
+		}
+	}
+	if queued < 500 {
+		t.Fatalf("only %d queued jobs", queued)
+	}
+	res := testing.Benchmark(func(b *testing.B) {
+		for range b.N {
+			New().Plan(s)
+		}
+	})
+	limit := 20 * time.Millisecond
+	if raceEnabled {
+		limit *= 20 // the race detector slows this pure loop by about an order of magnitude
+	}
+	if per := time.Duration(res.NsPerOp()); per > limit {
+		t.Fatalf("%d queued jobs on 12 machines: %v per pass, want under %v", queued, per, limit)
+	} else {
+		t.Logf("%d queued jobs on 12 machines: %v per pass", queued, per)
+	}
+}

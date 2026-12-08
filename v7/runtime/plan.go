@@ -1,0 +1,331 @@
+package runtime
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// plan is everything the supervisor and launcher need, written to the
+// attempt root before the supervisor starts. Adopt reads it back.
+type plan struct {
+	Ref         contract.AttemptRef  `json:"ref"`
+	Dirs        contract.AttemptDirs `json:"dirs"`
+	Members     []member             `json:"members"` // sidecars in start order, then main (last)
+	Devices     []contract.Device    `json:"devices,omitempty"`
+	MemoryLimit uint64               `json:"memory_limit,omitempty"`
+	Cores       float64              `json:"cores"`
+	Background  bool                 `json:"background,omitempty"`
+	Nice        bool                 `json:"nice,omitempty"` // the supervisor lowers its own priority before launching
+	Policy      policy               `json:"policy"`
+	Exe         string               `json:"exe"`
+}
+
+type member struct {
+	Name         string        `json:"name,omitempty"` // "" is main
+	Argv         []string      `json:"argv"`
+	Env          []string      `json:"env"`
+	Dir          string        `json:"dir"`
+	Ready        string        `json:"ready,omitempty"` // readiness URL
+	ReadyTimeout time.Duration `json:"ready_timeout,omitempty"`
+}
+
+// policy is the one confinement description every platform enforces.
+type policy struct {
+	Sandbox bool     `json:"sandbox"`
+	Network bool     `json:"network"`
+	Write   []string `json:"write"`          // the attempt's own directories
+	Read    []string `json:"read,omitempty"` // sandbox only: readable and executable roots
+	Hide    []string `json:"hide,omitempty"` // never readable, whatever else is granted
+	Ports   []int    `json:"ports,omitempty"`
+
+	// Set by the host when it admits the plan.
+	Enforcer string   `json:"enforcer,omitempty"` // seatbelt | bwrap | landlock
+	Tool     string   `json:"tool,omitempty"`     // the confiner's absolute path, never looked up on the job's PATH
+	Nodes    []string `json:"nodes,omitempty"`    // sandbox: the attempt's device nodes
+}
+
+func (p *plan) main() member { return p.Members[len(p.Members)-1] }
+
+// secretEnv never reaches any process of an attempt (MY-23).
+var secretEnv = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin}
+
+// buildPlan turns a ProcessSpec into a plan. renumber is true when the host
+// binds only the attempt's device nodes, so the job's view of its cards
+// starts at ordinal 0.
+func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(sandbox bool) bool) (*plan, error) {
+	if len(s.Command) == 0 || s.Command[0] == "" {
+		return nil, fmt.Errorf("runtime: empty command")
+	}
+	var sandbox bool
+	switch s.Isolation {
+	case "", "unsandboxed":
+	case "sandboxed", "ci":
+		sandbox = true
+	default:
+		return nil, fmt.Errorf("runtime: unknown isolation %q", s.Isolation)
+	}
+	workdir := s.Workdir
+	if workdir == "" {
+		workdir = s.Dirs.Work
+	} else if !filepath.IsAbs(workdir) {
+		workdir = filepath.Join(s.Dirs.Work, workdir)
+	}
+	if !within(s.Dirs.Root, workdir) {
+		return nil, fmt.Errorf("runtime: workdir outside the attempt folder")
+	}
+
+	base := map[string]string{}
+	for k, v := range s.Env {
+		base[k] = v
+	}
+	if base["TMPDIR"] == "" {
+		base["TMPDIR"] = s.Dirs.Tmp
+	}
+	if sandbox {
+		base["HOME"] = s.Dirs.Tmp // the real home is not visible inside the sandbox
+	}
+	for k, v := range deviceEnv(s.Devices, renumber(sandbox)) {
+		base[k] = v
+	}
+
+	// Sidecar ports and the variables every member sees.
+	ports := map[string]int{}
+	urls := map[string]string{}
+	var policyPorts []int
+	for _, sc := range s.Sidecars {
+		if sc.Name == "" || len(sc.Command) == 0 {
+			return nil, fmt.Errorf("runtime: sidecar needs a name and a command")
+		}
+		if sc.Port == nil {
+			if sc.Readiness != nil {
+				return nil, fmt.Errorf("runtime: sidecar %s has readiness but no port", sc.Name)
+			}
+			continue
+		}
+		port := *sc.Port
+		if port == 0 {
+			var err error
+			if port, err = freePort(); err != nil {
+				return nil, fmt.Errorf("runtime: sidecar port: %w", err)
+			}
+		}
+		ports[sc.Name] = port
+		urls[sc.Name] = "http://127.0.0.1:" + strconv.Itoa(port)
+		key := contract.EnvSidecarPrefix + sidecarKey(sc.Name)
+		base[key+"_PORT"] = strconv.Itoa(port)
+		base[key+"_URL"] = urls[sc.Name]
+		policyPorts = append(policyPorts, port)
+	}
+	expand := func(v string, own int) string {
+		if own > 0 {
+			v = strings.ReplaceAll(v, "{port}", strconv.Itoa(own))
+		}
+		for name, url := range urls {
+			v = strings.ReplaceAll(v, "{sidecars."+name+".url}", url)
+		}
+		return v
+	}
+	envList := func(m map[string]string, own int) []string {
+		for _, k := range secretEnv {
+			delete(m, k)
+		}
+		out := make([]string, 0, len(m))
+		for k, v := range m {
+			out = append(out, k+"="+expand(v, own))
+		}
+		sort.Strings(out)
+		return out
+	}
+	argv := func(args []string, own int) []string {
+		out := make([]string, len(args))
+		for i, a := range args {
+			out[i] = expand(a, own)
+		}
+		return out
+	}
+
+	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
+	for _, sc := range s.Sidecars {
+		env := clone(base)
+		for k, v := range sc.Env {
+			env[k] = v
+		}
+		own := ports[sc.Name]
+		if own > 0 {
+			env[contract.EnvSidecarPrefix+"PORT"] = strconv.Itoa(own)
+		}
+		m := member{Name: sc.Name, Argv: argv(sc.Command, own), Env: envList(env, own), Dir: workdir}
+		if sc.Readiness != nil {
+			timeout, err := time.ParseDuration(sc.Readiness.Timeout)
+			if err != nil || timeout <= 0 {
+				return nil, fmt.Errorf("runtime: sidecar %s readiness timeout %q", sc.Name, sc.Readiness.Timeout)
+			}
+			path := sc.Readiness.Path
+			if !strings.HasPrefix(path, "/") {
+				path = "/" + path
+			}
+			m.Ready, m.ReadyTimeout = urls[sc.Name]+path, timeout
+		}
+		p.Members = append(p.Members, m)
+	}
+	p.Members = append(p.Members, member{Argv: argv(s.Command, 0), Env: envList(base, 0), Dir: workdir})
+
+	write := compact([]string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch})
+	pol := policy{Sandbox: sandbox, Network: s.Network, Write: canonicalAll(write), Ports: policyPorts}
+	if sandbox {
+		read := append(systemRoots(s.Network), s.ReadRoots...)
+		read = append(read, s.ExecRoots...)
+		read = append(read, exe, planPath(s.Dirs.Root))
+		pol.Read = canonicalAll(compact(read))
+	}
+	pol.Hide = hideTargets(canonical(cfg.TokenFile), append(slices.Clone(pol.Write), pol.Read...))
+	p.Policy = pol
+	return p, nil
+}
+
+// deviceEnv binds the attempt's cards. CUDA ordinals and Level Zero indices
+// are the job's own view: the host's PCI-ordered selectors, or 0..k-1 when
+// only the attempt's device nodes exist inside its sandbox. A job with no
+// CUDA card sees none.
+func deviceEnv(devices []contract.Device, renumber bool) map[string]string {
+	env := map[string]string{}
+	var cuda, xpu []string
+	for _, d := range devices {
+		switch d.Platform {
+		case "cuda":
+			sel := d.Selector
+			if renumber {
+				sel = strconv.Itoa(len(cuda))
+			}
+			cuda = append(cuda, sel)
+		case "xpu":
+			sel := d.Selector
+			if renumber {
+				sel = strconv.Itoa(len(xpu))
+			}
+			xpu = append(xpu, sel)
+		}
+	}
+	env["CUDA_VISIBLE_DEVICES"] = strings.Join(cuda, ",")
+	if len(cuda) > 0 {
+		env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+	}
+	if len(xpu) > 0 {
+		env["ZE_AFFINITY_MASK"] = strings.Join(xpu, ",")
+		env["ZE_ENABLE_PCI_ID_DEVICE_ORDER"] = "1"
+	}
+	return env
+}
+
+// hideTargets is what attempts must never read: the token file's folder
+// (other worker secrets sit beside it), or the file alone when that folder
+// is a broad root or holds something the attempt is granted.
+func hideTargets(token string, granted []string) []string {
+	if token == "" {
+		return nil
+	}
+	dir := filepath.Dir(token)
+	home, _ := os.UserHomeDir()
+	if dir == "/" || dir == canonical(home) || slices.ContainsFunc(granted, func(g string) bool { return within(dir, g) }) {
+		return []string{token}
+	}
+	return []string{dir}
+}
+
+// excludeHidden rewrites grants so none covers a hidden path: a grant that
+// contains one is replaced by its entries, recursively, minus the hidden
+// path. Allow-list enforcers (Landlock) use it.
+func excludeHidden(grants, hidden []string) []string {
+	var out []string
+	var visit func(g string)
+	visit = func(g string) {
+		for _, h := range hidden {
+			if g == h {
+				return
+			}
+		}
+		inner := slices.ContainsFunc(hidden, func(h string) bool { return within(g, h) })
+		if !inner {
+			out = append(out, g)
+			return
+		}
+		entries, err := os.ReadDir(g)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			visit(filepath.Join(g, e.Name()))
+		}
+	}
+	for _, g := range grants {
+		visit(g)
+	}
+	return compact(out)
+}
+
+func sidecarKey(name string) string {
+	return strings.NewReplacer(".", "_", "-", "_").Replace(strings.ToUpper(name))
+}
+
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// within reports whether path is root or inside it.
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && (rel == "." || filepath.IsLocal(rel))
+}
+
+// canonical resolves symlinks in the longest existing prefix, so policies
+// name the paths the kernel sees (/var is /private/var on macOS).
+func canonical(path string) string {
+	if path == "" {
+		return ""
+	}
+	path = filepath.Clean(path)
+	if r, err := filepath.EvalSymlinks(path); err == nil {
+		return r
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(canonical(parent), filepath.Base(path))
+}
+
+func canonicalAll(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, canonical(p))
+	}
+	return compact(out)
+}
+
+func compact(paths []string) []string {
+	out := slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return p == "" })
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func clone(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}

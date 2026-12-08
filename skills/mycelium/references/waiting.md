@@ -25,37 +25,42 @@ After a completion event, fetch and check accepted outputs.
 
 ## Holds
 
-A queued job's reason comes from the queue's current fleet plan, the same
-plan that makes offers. Status, `myce wait`, the web page and history print
-the same reason and `hold.next`. `freshness.plan_age_seconds` is the plan's
-age. A job newer than the plan reads `not yet planned`. `refresh in progress`
-means the plan was being recomputed when you read; read again. Follow
-`hold.next`.
-Compact status shows an active startup window alongside the placement reason.
-When a failed job carries a `finding`, its `action` gives the next step.
-`hold.detail` can include the measured requirement, a policy fence or a retry
-time. Use `myce spec check --resolve FILE` to check compatibility before changing a submission.
+A waiting job has exactly one reason, from the queue's current plan: status,
+`myce wait`, the web page and history print the same `hold`. `hold.owner`
+says who clears it and `hold.next` is their next action; follow it. When
+Mycelium owns the wait, `hold.by` is the time it expects to clear it. A wait
+past its `by` is Mycelium's defect and shows in status. `hold.detail` can name
+the measured requirement or the job it waits behind. Use
+`myce spec check --resolve FILE` to check compatibility before changing a
+submission. When a failed job carries a `finding`, its `action` gives the
+next step.
 
-| Kind | Meaning and next step |
-| --- | --- |
-| `waiting_for_worker` | Starting soon. Wait for an eligible check-in or an outstanding release. |
-| `waiting_for_room` | Waiting for RAM, card memory, cores, or a slot. Keep the same job and key while room becomes available. |
-| `unprepared` | Preparing. Give the worker time to finish preparing software. |
-| `upstream` | Waiting on upstream. Check the producer's status and published output. |
-| `paused` | Paused by you. Resume the job when ready or wait for the pause to expire. |
-| `needs_you` | Review the input, requirements or policy detail. |
-| `needs_owner` | Send the job ID, attempt and reason to the host owner. |
-| `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce spec check --resolve FILE`. |
-
-During a rolling upgrade, `worker_capability_pending` means an eligible worker
-must report support for a required capability. Keep the same job and key.
+| Kind | Owner | Meaning and next step |
+| --- | --- | --- |
+| `starting` | mycelium | Placed; the launch is in flight. Wait. |
+| `preparing` | mycelium | Staging inputs, building the environment or running its check. Wait. |
+| `waiting_for_room` | mycelium | First in line for RAM, card memory or cores; the room is kept for it. Keep the same job and key. |
+| `behind_higher` | mycelium | A higher-ranked job needs the same room first. Wait. |
+| `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. Wait. |
+| `releasing` | mycelium | A stopped attempt is releasing its machine exactly. Wait. |
+| `machine_silent` | mycelium | The only fitting machines missed check-ins; the job requeues if they're lost. Wait. |
+| `retrying` | mycelium | Requeued after an attempt ended; the next plan places it. Wait. |
+| `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
+| `paused` | you | Resume it when ready, or wait for the pause to expire. |
+| `needs_you` | you | Fix what `hold.detail` names (a missing save, input, working folder, lock or recipe), then `myce resume`. |
+| `cant_run_anywhere` | you | Every machine rules it out. Check with `myce spec check --resolve FILE`; add a variant or relax a requirement. |
+| `machine_off` | operator | Host or device maintenance. Wait, or ask the operator (`myce host on`). |
+| `owner_busy` | machine owner | The owner's machine isn't lent, or the owner's use leaves no room. Send the job ID and reason to the owner. |
+| `project_limit` | policy owner | The project's policy limit or the fan-out's `max_concurrency` is reached. Wait, or raise the limit. |
+| `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
 Keep the same key and let the owner decide shared budget changes.
 
 For upload, cache, disk or stop evidence, see
-[status](https://github.com/1kuna/mycelium/blob/main/docs/status.md). A
-`startup_device_oom` records a startup failure on the selected accelerator.
-Mycelium requeues the same job and tries another eligible host when it can.
+[status](https://github.com/1kuna/mycelium/blob/main/docs/status.md). A launch
+a machine can't make (a device, staging or build failure) ends that attempt
+as the machine's fault and the job runs again, on the same machine too when it
+is the only one, with no waiting period.
 
 ## Classes and preemption
 
@@ -72,12 +77,11 @@ requeued without a loss charge; resumable work saves first and loses little,
 other work starts over, so make long experiments resumable. Deadline stops
 only resumable work. Within a tier, jobs order by readiness, deadline and age,
 and projects share by recent use and their policy weight. A job from a
-higher-weight project that has waited at least one production start window
-(150 s, longer when the move costs more) can move a lower-weight project's
-resumable work in the same tier; it saves, spends no retry and runs again
-elsewhere, and isn't moved this way again for as long as the attempt it lost
-had run (at least 30 minutes, at most 2 hours). Lower-weight work that can't save is
-never stopped. Order your own work with `after:` and the
+higher-weight project that has waited longer than a move costs (the measured
+save plus setup elsewhere) can move a lower-weight project's resumable work in
+the same tier; it saves, spends no retry and runs again elsewhere. After two
+such stops a job runs at least its move's cost before it is moved again.
+Lower-weight work that can't save is never stopped. Order your own work with `after:` and the
 right class, not pauses or held-back submissions.
 
 Production must start within its start window (`start_window`, default 150 s,

@@ -1,0 +1,386 @@
+package core
+
+import (
+	"context"
+	"path"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+const maxWaitIDs = 256
+
+// find resolves a job ID or unique prefix. The caller holds q.mu.
+func (q *Queue) find(id string) (*store.Job, error) {
+	if id == "" {
+		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
+	}
+	if j := q.lookup(id); j != nil {
+		return j, nil
+	}
+	found := map[string]bool{}
+	for jid := range q.jobs {
+		if strings.HasPrefix(jid, id) {
+			found[jid] = true
+		}
+	}
+	q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
+			found[jid] = true
+			return nil
+		})
+	})
+	switch len(found) {
+	case 0:
+		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
+	case 1:
+		for jid := range found {
+			return q.lookup(jid), nil
+		}
+	}
+	return nil, apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
+}
+
+// lookup returns a job from memory or the database; nil when unknown.
+func (q *Queue) lookup(id string) *store.Job {
+	if j := q.jobs[id]; j != nil {
+		return j
+	}
+	return q.storedJob(id)
+}
+
+// Job answers GET /api/jobs/{id}.
+func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	j, err := q.find(id)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	return q.project(j, true), nil
+}
+
+func (q *Queue) projectID(id string) contract.Job {
+	if j := q.lookup(id); j != nil {
+		return q.project(j, true)
+	}
+	return contract.Job{ID: id}
+}
+
+// project computes the job reply from stored facts, live attempts and the
+// latest plan. The reply never echoes run.command or run.env.
+func (q *Queue) project(j *store.Job, detail bool) contract.Job {
+	out := contract.Job{
+		ID: j.ID, State: j.State, Spec: j.Spec, Revision: j.Revision, DiagnosticCode: j.Diagnostic,
+		Queued: j.Queued, WaitingSince: j.WaitingSince, Front: j.Front,
+		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
+		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
+		Pause: j.Pause, PauseRevision: j.PauseRevision, Dependency: j.Dependency, Reason: j.Reason,
+		CompletionTarget: j.Notify,
+	}
+	out.Spec.Run = contract.RunSpec{}
+	if j.State.Terminal() {
+		out.FilesExpired = q.expired(j)
+	} else if r := q.reason(j); r != nil {
+		text := strings.ReplaceAll(r.Code, "_", " ")
+		if r.Detail != "" {
+			text += ": " + r.Detail
+		}
+		out.Reason, out.Hold = text, r.Hold(text)
+	} else if len(j.Children) > 0 {
+		done := 0
+		for _, id := range j.Children {
+			if c := q.lookup(id); c != nil && c.State == contract.StateSucceeded {
+				done++
+			}
+		}
+		out.Reason = itoa(done) + "/" + itoa(len(j.Children)) + " pieces accepted"
+	}
+	if c := j.Checkpoint; c != nil {
+		out.ResumeFiles = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
+	}
+	if len(j.Children) > 0 {
+		out.FanOut = &contract.FanOutState{Children: j.Children}
+	}
+	if j.Parent != "" {
+		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}}
+	}
+	if j.CancelledAt != nil || j.State == contract.StateCancelled {
+		c := q.cancellation(j)
+		out.Cancellation = &c
+	}
+	out.PriorityPolicy = q.tier(j.Spec)
+	var cur *store.Attempt
+	for _, a := range q.attempts {
+		if a.Ref.Job != j.ID {
+			continue
+		}
+		if a.Ref.Attempt == j.Attempt {
+			cur = a
+		} else {
+			out.Copies = append(out.Copies, contract.AttemptCopy{Attempt: a.Ref.Attempt, Machine: a.Machine})
+		}
+	}
+	if detail && j.Attempt > 0 {
+		q.db.Read(func(tx *store.Tx) error {
+			return tx.Attempts("id LIKE ? ESCAPE '\\'", []any{likePrefix(j.ID + "/")}, func(a *store.Attempt) error {
+				if cur == nil && a.Ref.Attempt == j.Attempt {
+					cur = a
+				}
+				if len(a.Kept) > 0 {
+					if out.KeptFiles == nil {
+						out.KeptFiles = map[int]contract.FileManifest{}
+					}
+					out.KeptFiles[a.Ref.Attempt] = a.Kept
+				}
+				return nil
+			})
+		})
+	}
+	if cur != nil {
+		out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
+		out.AssignedAt, out.StartedAt, out.Progress = tptr(cur.GrantedAt), cur.StartedAt, cur.Progress
+		out.ReleaseConfirmed = cur.Released
+		if cur.StartedAt != nil {
+			out.StartLatencySeconds = cur.StartedAt.Sub(j.WaitingSince).Seconds()
+		}
+		if cur.Live() && cur.EndedAt != nil {
+			out.Copies = append(out.Copies, contract.AttemptCopy{Attempt: cur.Ref.Attempt, Machine: cur.Machine})
+		}
+		if len(cur.Peaks) > 0 {
+			mp := contract.MemoryPeak{HostGB: float64(cur.Peaks["ram"].Bytes) / (1 << 30), DeviceGB: float64(cur.Peaks["card"].Bytes) / (1 << 30)}
+			out.MemoryAttempts = []contract.AttemptMemory{{Attempt: cur.Ref.Attempt, Machine: cur.Machine, Session: cur.Session, MemoryPeak: mp}}
+		}
+	}
+	return out
+}
+
+// reason is a non-terminal job's one reason: core's own, else the plan's.
+func (q *Queue) reason(j *store.Job) *contract.Reason {
+	if j.State == contract.StateRunning || j.State == contract.StateStopping {
+		return nil
+	}
+	if r := coreReason(j); r != nil {
+		return r
+	}
+	if r, ok := q.plan.Reasons[j.ID]; ok {
+		return &r
+	}
+	return nil
+}
+
+// tier names the policy tier a spec falls in.
+func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
+	for i, t := range q.policy.Tiers {
+		for _, sel := range t.Selectors {
+			if ok, _ := path.Match(sel, s.Project+"/"+s.Class); ok {
+				return &contract.PriorityPolicyRef{Tier: t.Name, Index: i, Selector: sel, Revision: q.policy.Revision}
+			}
+		}
+	}
+	return &contract.PriorityPolicyRef{Revision: q.policy.Revision}
+}
+
+// View is a consistent read of current facts and the latest plan, plus
+// jobs that finished within retention.
+func (q *Queue) View(ctx context.Context) (contract.View, error) {
+	q.mu.Lock()
+	now := q.clock.Now()
+	v := contract.View{At: now, Plan: q.plan, Policy: q.policy}
+	v.Seq = q.db.Seq()
+	live := map[string]bool{}
+	for _, j := range q.jobs {
+		v.Jobs = append(v.Jobs, q.project(j, false))
+		live[j.ID] = true
+	}
+	running := map[string][]contract.RunningAttempt{}
+	for _, a := range q.attempts {
+		ra := contract.RunningAttempt{Ref: a.Ref, Machine: a.Machine, Devices: a.Devices, Cores: a.Cores, Expected: a.Expected,
+			StartedAt: a.GrantedAt, Stopping: a.Stop != nil || a.EndedAt != nil, Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+		if a.StartedAt != nil {
+			ra.StartedAt = *a.StartedAt
+		}
+		running[a.Machine] = append(running[a.Machine], ra)
+	}
+	for _, m := range q.machines {
+		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))
+	}
+	for _, e := range q.exts {
+		v.Extensions = append(v.Extensions, e)
+	}
+	q.mu.Unlock()
+
+	window := q.cfg.FileRetention
+	if window == 0 {
+		window = DefaultFileRetention
+	}
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-window).UnixNano()}, func(j *store.Job) error {
+			if !live[j.ID] {
+				v.Jobs = append(v.Jobs, q.projectTerminal(j))
+				v.Retained++
+			}
+			return nil
+		})
+	})
+	return v, err
+}
+
+// projectTerminal projects a finished job read outside the lock.
+func (q *Queue) projectTerminal(j *store.Job) contract.Job {
+	out := contract.Job{
+		ID: j.ID, State: j.State, Spec: j.Spec, Revision: j.Revision, Reason: j.Reason, DiagnosticCode: j.Diagnostic,
+		Queued: j.Queued, WaitingSince: j.WaitingSince, Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses,
+		InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions, FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt,
+		ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs, FilesExpired: q.expired(j), PauseRevision: j.PauseRevision,
+	}
+	out.Spec.Run = contract.RunSpec{}
+	return out
+}
+
+// Wait returns as soon as any named job's revision passes the caller's
+// After value, or when Seconds pass.
+func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.WaitReply, error) {
+	if len(r.IDs) == 0 || len(r.IDs) > maxWaitIDs {
+		return contract.WaitReply{}, fieldErr(contract.CodeRequestInvalid, "ids", "wait takes 1 to 256 job IDs")
+	}
+	q.mu.Lock()
+	ids := make([]string, 0, len(r.IDs))
+	for _, id := range r.IDs {
+		j, err := q.find(id)
+		if err != nil {
+			q.mu.Unlock()
+			return contract.WaitReply{}, err
+		}
+		ids = append(ids, j.ID)
+	}
+	reply, moved := q.waitStates(ids, r.After)
+	q.evmu.Lock()
+	seq := q.lastSeq
+	q.evmu.Unlock()
+	q.mu.Unlock()
+	if moved || r.Seconds <= 0 {
+		return reply, nil
+	}
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	events, err := q.Events(ctx, seq)
+	if err != nil {
+		return contract.WaitReply{}, err
+	}
+	timer := q.clock.After(time.Duration(r.Seconds) * time.Second)
+	for done := false; !done; {
+		select {
+		case e, ok := <-events:
+			if !ok {
+				done = true // reader fell behind or queue closed: answer now
+			} else if e.Kind == "job" && want[e.Job] && e.Revision > r.After[e.Job] {
+				done = true
+			}
+		case <-timer:
+			done = true
+		case <-ctx.Done():
+			return contract.WaitReply{}, ctx.Err()
+		}
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	reply, _ = q.waitStates(ids, r.After)
+	return reply, nil
+}
+
+func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool) {
+	reply := contract.WaitReply{Jobs: []contract.WaitState{}}
+	moved := false
+	for _, id := range ids {
+		j := q.lookup(id)
+		if j == nil {
+			continue
+		}
+		s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision,
+			Spec: &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: j.StartBy, ExpectedMinutes: j.Spec.ExpectedMinutes}}
+		if r := q.reason(j); r != nil && !j.State.Terminal() {
+			s.Reason = r.Code
+		} else {
+			s.Reason = j.Reason
+		}
+		if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
+			s.StartedAt = a.StartedAt
+		}
+		if j.Revision > after[j.ID] {
+			moved = true
+		}
+		reply.Jobs = append(reply.Jobs, s)
+	}
+	return reply, moved
+}
+
+// Logs returns a job's log chunks after seq.
+func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
+	q.mu.Lock()
+	j, err := q.find(id)
+	q.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	out := []contract.Log{}
+	err = q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Logs, "job = ? AND n > ? ORDER BY n LIMIT 1000", []any{j.ID, after}, func(n string, data []byte) error {
+			var row store.LogRow
+			if err := unmarshal(data, &row); err != nil {
+				return err
+			}
+			out = append(out, contract.Log{Seq: atoi64(n), Attempt: row.Attempt, Text: row.Text})
+			return nil
+		})
+	})
+	return out, err
+}
+
+// Ledger pages a job's retained evidence.
+func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {
+	q.mu.Lock()
+	j, err := q.find(id)
+	q.mu.Unlock()
+	if err != nil {
+		return contract.LedgerPage{}, err
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	page := contract.LedgerPage{Entries: []contract.LedgerEntry{}, HighWater: highWater}
+	err = q.db.Read(func(tx *store.Tx) error {
+		if page.HighWater == 0 {
+			if err := tx.Scan(store.Ledger, "job = ? ORDER BY n DESC LIMIT 1", []any{j.ID}, func(n string, _ []byte) error {
+				page.HighWater = int(atoi64(n))
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return tx.Scan(store.Ledger, "job = ? AND n > ? AND n <= ? ORDER BY n LIMIT ?", []any{j.ID, after, page.HighWater, limit}, func(n string, data []byte) error {
+			var e contract.LedgerEntry
+			if err := unmarshal(data, &e); err != nil {
+				return err
+			}
+			e.Sequence = int(atoi64(n))
+			page.Entries = append(page.Entries, e)
+			return nil
+		})
+	})
+	if len(page.Entries) == limit {
+		page.Next = page.Entries[limit-1].Sequence
+	}
+	return page, err
+}
+
+// likePrefix is a SQL LIKE pattern matching ids that start with p.
+func likePrefix(p string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p) + "%"
+}

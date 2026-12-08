@@ -2,6 +2,7 @@ package contract
 
 import (
 	"math"
+	"slices"
 	"time"
 )
 
@@ -22,6 +23,23 @@ type MachineKind struct {
 	MemoryLayout string   `json:"memory_layout"` // unified | discrete
 }
 
+// Matches reports whether a machine of kind k runs target t: an empty OS
+// or arch in t matches any, and k must offer t's platform.
+func (t ExecutionTarget) Matches(k MachineKind) bool {
+	return (t.OS == "" || t.OS == k.OS) && (t.Arch == "" || t.Arch == k.Arch) && slices.Contains(k.Platforms, t.Platform)
+}
+
+// On fills an empty OS or arch in t from the machine kind it runs on.
+func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
+	if t.OS == "" {
+		t.OS = k.OS
+	}
+	if t.Arch == "" {
+		t.Arch = k.Arch
+	}
+	return t
+}
+
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
 	Kind        MachineKind `json:"kind"`
@@ -33,6 +51,7 @@ type Inventory struct {
 	Tools       []string    `json:"tools,omitempty"`
 	Sandbox     []string    `json:"sandbox,omitempty"` // bwrap | landlock | seatbelt
 	Containment string      `json:"containment"`       // cgroup-v2 | none
+	Role        string      `json:"role,omitempty"`    // installed role: node | services | interactive (MY-45, MY-62)
 }
 
 type Device struct {
@@ -81,6 +100,9 @@ type OwnerPresence struct {
 	OnExternal bool `json:"on_external"` // power
 	Cool       bool `json:"cool"`
 	Pressure   bool `json:"pressure"` // shared host: measured memory pressure or scheduling latency
+	// Pause is the owner's measured usual pause: a frozen saving job moves
+	// once the owner stays longer (MY-65). 0 = not measured yet.
+	Pause time.Duration `json:"usual_pause,omitempty"`
 }
 
 // AttemptReading is one attempt's footprint by memory v2's counting rule.
@@ -106,7 +128,7 @@ type WorkKey string
 type Variant struct {
 	Target         ExecutionTarget    `json:"target"`
 	Cards          int                `json:"cards"`               // 0 = CPU only
-	Exclusive      bool               `json:"exclusive,omitempty"` // whole card(s), or whole host when Cards==0 and set by advanced.exclusive: host
+	Exclusive      bool               `json:"exclusive,omitempty"` // whole card(s): advanced.exclusive: device
 	Environment    *EnvironmentRecipe `json:"environment,omitempty"`
 	Extension      string             `json:"extension,omitempty"` // digest; needs a derived qualification
 	CPUCores       int                `json:"cpu_cores"`
@@ -124,6 +146,7 @@ type Variant struct {
 
 // Observation is one ended attempt, the only input to learning.
 type Observation struct {
+	Job         string              `json:"job"` // a job's own attempts outrank its kind's
 	Work        WorkKey             `json:"work"`
 	Variant     string              `json:"variant"` // VariantKey
 	Machine     string              `json:"machine"`
@@ -131,8 +154,9 @@ type Observation struct {
 	Fingerprint string              `json:"fingerprint"`
 	At          time.Time           `json:"at"`
 	Outcome     Outcome             `json:"outcome"`
-	Run         time.Duration       `json:"run"`   // command start to exit
-	Setup       time.Duration       `json:"setup"` // staging + build + check, measured
+	Run         time.Duration       `json:"run"`     // command start to exit
+	Setup       time.Duration       `json:"setup"`   // staging + build + check, measured
+	Staging     time.Duration       `json:"staging"` // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
 	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
@@ -155,6 +179,28 @@ type PoolPeak struct {
 	Clean  bool   `json:"clean"`
 	OverE  bool   `json:"over_e,omitempty"` // stopped over its expected peak (R5)
 	Killed bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
+}
+
+// WholeCard is Estimate.PeakCard for a discrete card with no measured
+// device peak: the job holds the whole card (memory v2 R6).
+const WholeCard = uint64(math.MaxUint64)
+
+// ReadyKey is the Ready entry a machine reports once an extension variant
+// is qualified there, and "" for a variant that needs no qualification.
+func ReadyKey(v Variant) string {
+	if v.Extension == "" {
+		return ""
+	}
+	return "qualified:" + v.Extension + "/" + VariantKey(v)
+}
+
+// Prepared reports a variant that needs no environment build or
+// qualification check on a machine whose Ready list is ready.
+func Prepared(v Variant, ready []string) bool {
+	if v.Environment != nil && v.Environment.Key != "" && !slices.Contains(ready, v.Environment.Key) {
+		return false
+	}
+	return v.Extension == "" || slices.Contains(ready, ReadyKey(v))
 }
 
 // VariantKey is the stable variant identity: "os/arch/platform/cards".
@@ -185,8 +231,9 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 }
 
 // Estimator answers estimates. Package learn builds it from Observations.
+// The job's own attempts outrank its work's.
 type Estimator interface {
-	Estimate(work WorkKey, variant Variant, machine MachineView) Estimate
+	Estimate(job string, work WorkKey, variant Variant, machine MachineView) Estimate
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -209,6 +256,7 @@ type MachineView struct {
 	Role       string            // node | services | interactive (MY-45, MY-62)
 	Fresh      bool              // a report arrived within its measured check-in allowance
 	Silent     bool              // past the allowance, not yet declared lost
+	Allowance  time.Duration     // measured check-in allowance: bounds waits on this machine's next report
 	Off        string            // non-empty: operator maintenance reason (whole host)
 	DevicesOff map[string]string // device ID -> reason
 	Lending    bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
@@ -220,12 +268,14 @@ type MachineView struct {
 
 type RunningAttempt struct {
 	Ref       AttemptRef
+	Variant   int // index into the job's variants
 	Machine   string
 	Devices   []string
 	Cores     float64
 	Expected  map[string]uint64 // pool -> E at start
 	StartedAt time.Time
 	Stopping  bool
+	StopAt    time.Time // when the stop began (zero unless Stopping)
 	Resumable bool
 	LastSave  time.Time
 	Class     string
@@ -237,7 +287,8 @@ type JobView struct {
 	Project         string
 	Class           string // production | deadline | experiment | ci | test | batch | rollout | eval
 	State           JobState
-	Ready           bool // dependencies accepted; false => ReasonUpstream
+	Ready           bool   // dependencies accepted; false => ReasonUpstream
+	Upstream        string // the producer job while not Ready
 	Queued          time.Time
 	Deadline        *time.Time
 	StartBy         *time.Time
@@ -246,6 +297,9 @@ type JobView struct {
 	Front           int // explicit ordering inside the project, 0 = none
 	Work            WorkKey
 	Variants        []Variant
+	Inputs          []string // input cache keys (InputKeys): the warm-cache tie
+	Group           string   // fan-out parent: its pieces share GroupLimit
+	GroupLimit      int      // the parent's max_concurrency, 0 = none
 	Allowed         []string // project and job allow-lists, intersected; nil = any
 	Excluded        []string
 	PinHost         string
@@ -269,10 +323,16 @@ type RouteKey struct {
 // weights, allow-lists and limits. Its YAML form is the r6.77 policy document.
 type Policy struct {
 	Revision uint64
-	Tiers    [][]string         // ordered selectors; default [[production], [deadline], [*]]
+	Tiers    []Tier             // ordered; default production, deadline, experiment
 	Weights  map[string]float64 // project -> weight, default 1
 	Allow    map[string][]string
 	Limits   map[string]int // project -> max running attempts
+}
+
+// Tier is one named rank tier: "project/class" shell-pattern selectors.
+type Tier struct {
+	Name      string
+	Selectors []string
 }
 
 // Plan is the planner's whole answer for one snapshot.
@@ -312,6 +372,7 @@ const (
 	StopUpgrade StopCause = "upgrade"
 	StopCancel  StopCause = "cancel"
 	StopSplit   StopCause = "split" // network-split duplicate (keep the newest save)
+	StopPause   StopCause = "pause" // myce pause --yield
 )
 
 type Stop struct {

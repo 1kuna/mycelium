@@ -1,0 +1,617 @@
+// Export overlay (docs/v7/spec.md §6.1). It is a test file in package myce,
+// overlaid onto a checkout of the deployed r6.77 release the same way
+// scripts/gate-release-perf.py overlays release-replay.go.txt. It opens a
+// completed private SQLite online backup with r6.77's own Open, walks the
+// decoded state under the queue lock and writes the JSON-lines dump that
+// cutover.Import reads, so v7 never re-implements r6.77's storage codec.
+//
+//	cd <r6.77 checkout>
+//	printf '{"Replace":{"%s":"%s"}}' "$PWD/internal/myce/zz_v7_export_test.go" \
+//	  "<v7 checkout>/v7/cutover/export_overlay.go.txt" > /tmp/export-overlay.json
+//	go test -c -overlay /tmp/export-overlay.json -o myce-export ./internal/myce
+//	MYCE_EXPORT_DIR=<0700 dir holding queue.db> MYCE_EXPORT_AT=<snapshot UTC> \
+//	  ./myce-export -test.run '^TestV7Export$' -test.timeout 30m
+//
+// MYCE_EXPORT_DIR holds a disposable copy of the backup: Open runs r6.77's
+// startup transactions on it. Open checks that each frozen bundle exists at
+// its size in MYCE_EXPORT_DIR/files/blobs; the export reads no blob bytes,
+// so away from the store, size-matched sparse files from the listing below
+// stand in. Optional MYCE_EXPORT_BLOBS names a listing of the r6.77 store,
+// one "<sha256> <size>" per line, so upload-index entries no record names
+// still get their size.
+//
+// Outputs, both private (0600) and both holding job and machine IDs:
+// dump.jsonl, and export-summary.json with r6.77's own counts of what it
+// exported, for checking against cutover.Report.
+package myce
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// v7ExportRetention is the file retention that keeps a terminal job in the
+// dump (§6.1): results stay fetchable and keyed repeats return the job.
+const v7ExportRetention = 72 * time.Hour
+
+type v7ExportClock struct{ at time.Time }
+
+func (c v7ExportClock) Now() time.Time { return c.at }
+
+type v7ExportRef struct {
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+type v7ExportSummary struct {
+	SnapshotAt       time.Time      `json:"snapshot_at"`
+	Jobs             int            `json:"jobs"`               // every job record r6.77 holds
+	SubmissionAnswer int            `json:"submission_answers"` // jobs kept only as a keyed answer
+	Exported         map[string]int `json:"exported"`           // exported jobs by r6.77 state
+	History          int            `json:"history"`            // terminal jobs exported (inside retention)
+	OlderHistory     int            `json:"older_history"`      // terminal jobs left in the backup
+	Submissions      map[string]int `json:"submissions"`        // exported submission lines by kind
+	OldKeys          int            `json:"old_keys"`           // keyed answers left in the backup
+	Machines         int            `json:"machines"`
+	Extensions       int            `json:"extensions"`
+	Parity           int            `json:"parity"`
+	Receivers        int            `json:"receivers"`
+	Observations     int            `json:"observations"`
+	Unattributed     map[string]int `json:"unattributed_attempts"` // attempt end states with no v7 outcome
+	Kept             int            `json:"kept_digests"`          // digests r6.77 keeps for any record
+	Dumped           int            `json:"dumped_digests"`        // digests the dump names
+	NotDumped        map[string]int `json:"kept_not_dumped"`       // kept digests the dump omits, by holder kind
+	UploadIndex      int            `json:"upload_index"`
+	Fingerprints     map[string]int `json:"fingerprints"` // keyed jobs: exported spec vs r6.77's stored fingerprint
+	MultiPiece       []string       `json:"multi_piece_batches,omitempty"`
+	GeneratedStartBy int            `json:"generated_start_by"` // relative production deadlines moved out of the spec
+	Family           int            `json:"fan_out_family"`     // older pieces or parents exported with their fan-out
+}
+
+func TestV7Export(t *testing.T) {
+	dir := os.Getenv("MYCE_EXPORT_DIR")
+	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_EXPORT_AT"))
+	if dir == "" || err != nil {
+		t.Fatal("MYCE_EXPORT_DIR and MYCE_EXPORT_AT (RFC 3339 UTC) are required")
+	}
+	log.SetOutput(io.Discard) // the queue's own logs can carry deploy details
+	sizes := map[string]int64{}
+	if path := os.Getenv("MYCE_EXPORT_BLOBS"); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal("could not read the blob listing")
+		}
+		for _, row := range strings.Split(string(data), "\n") {
+			sha, size, ok := strings.Cut(strings.TrimSpace(row), " ")
+			if n, err := strconv.ParseInt(size, 10, 64); ok && err == nil {
+				sizes[sha] = n
+			}
+		}
+	}
+	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), v7ExportClock{at},
+		WithFileStore(filepath.Join(dir, "files"), 1<<40, false))
+	if err != nil {
+		t.Fatalf("could not open the private queue copy: %v", err)
+	}
+	defer q.Close()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	out, err := os.OpenFile(filepath.Join(dir, "dump.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := bufio.NewWriterSize(out, 1<<20)
+	emit := func(v map[string]any) {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write(append(data, '\n'))
+	}
+	sum := v7ExportSummary{SnapshotAt: at, Exported: map[string]int{}, Submissions: map[string]int{},
+		Unattributed: map[string]int{}, NotDumped: map[string]int{}, Fingerprints: map[string]int{}}
+	dumped := map[string]bool{}
+	name := func(files ...FileManifest) {
+		for _, m := range files {
+			for _, r := range m {
+				dumped[r.SHA256] = true
+			}
+		}
+	}
+
+	emit(map[string]any{"kind": "header", "release": "r6.77", "snapshot_at": at, "marker": "normalized-state-v3"})
+
+	if p := q.s.PriorityPolicy; p != nil {
+		text, err := yaml.Marshal(p.Policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emit(map[string]any{"kind": "policy", "revision": p.Revision, "yaml": string(text)})
+	}
+
+	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
+		m := q.s.Machines[id]
+		line := map[string]any{"kind": "machine", "id": id, "inventory": v7Inventory(m)}
+		if hm, ok := q.s.HostMaintenance[id]; ok {
+			if hm.Role != "" {
+				line["role"] = hm.Role
+			}
+			if hm.Mode != "" && hm.Mode != "on" {
+				maint := map[string]any{"reason": hm.Reason}
+				if hm.Reason == "" {
+					maint["reason"] = hm.Mode
+				}
+				if !hm.ExpectedReturn.IsZero() {
+					maint["expected_return"] = hm.ExpectedReturn
+				}
+				line["maintenance"] = maint
+			}
+		}
+		off := map[string]string{}
+		for _, d := range q.s.DeviceMaintenance[id] {
+			if d.Disabled {
+				for _, dev := range m.Devices {
+					if dev.Identity == d.Identity && dev.Platform == d.Platform {
+						off[v7DeviceID(dev)] = v7Or(d.Reason, "off")
+					}
+				}
+			}
+		}
+		if len(off) > 0 {
+			line["devices_off"] = off
+		}
+		emit(line)
+		sum.Machines++
+	}
+
+	for _, digest := range slices.Sorted(maps.Keys(q.s.Extensions)) {
+		e := q.s.Extensions[digest]
+		name(e.Assets)
+		if e.FilesRef != nil {
+			dumped[e.FilesRef.SHA256] = true
+		}
+		for _, v := range e.Variants {
+			for _, r := range v.Environments {
+				name(r.Assets)
+				if r.FilesRef != nil {
+					dumped[r.FilesRef.SHA256] = true
+				}
+			}
+		}
+		emit(map[string]any{"kind": "extension", "digest": digest, "extension": e})
+		sum.Extensions++
+	}
+
+	if store := q.s.ParityKinds; store != nil {
+		for _, project := range slices.Sorted(maps.Keys(store.Projects)) {
+			for _, work := range slices.Sorted(maps.Keys(store.Projects[project])) {
+				for _, a := range store.Projects[project][work] {
+					evidence, _ := json.Marshal(a.Evidence)
+					emit(map[string]any{"kind": "parity", "approval": map[string]any{
+						"project": project, "work": work, "kind": a.Kind.String(), "evidence": string(evidence)}})
+					sum.Parity++
+				}
+			}
+		}
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(q.notifyReceivers)) {
+		project, receiver, _ := strings.Cut(key, "/")
+		emit(map[string]any{"kind": "receiver", "project": project, "name": receiver, "url": q.notifyReceivers[key].URL})
+		sum.Receivers++
+	}
+
+	// Jobs: every non-terminal job, and terminal jobs inside file retention.
+	// A job kept only as a keyed answer (its record left the job table) is
+	// exported on the same terms.
+	retained := func(j *Job) bool {
+		return !terminal(j.State) || j.FinishedAt != nil && at.Sub(*j.FinishedAt) < v7ExportRetention
+	}
+	jobs := map[string]*Job{}
+	for id, j := range q.s.Jobs {
+		sum.Jobs++
+		if retained(j) {
+			jobs[id] = j
+		} else {
+			sum.OlderHistory++
+		}
+	}
+	fingerprint := map[string]string{} // job ID -> r6.77 stored submission fingerprint
+	for _, r := range q.s.Submissions {
+		if r.Job != nil && q.s.Jobs[r.JobID] == nil {
+			sum.SubmissionAnswer++
+			if retained(r.Job) {
+				jobs[r.Job.ID] = r.Job
+			} else {
+				sum.OlderHistory++
+			}
+		}
+		if r.JobID != "" {
+			fingerprint[r.JobID] = r.Fingerprint
+		}
+	}
+	// A fan-out travels whole: an exported parent brings every piece, and an
+	// exported piece its parent, so no child ID or piece result dangles.
+	all := func(id string) *Job {
+		if j := q.s.Jobs[id]; j != nil {
+			return j
+		}
+		for _, r := range q.s.Submissions {
+			if r.Job != nil && r.Job.ID == id {
+				return r.Job
+			}
+		}
+		return nil
+	}
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		j := jobs[id]
+		family := []string{}
+		if j.FanOut != nil {
+			family = append(family, j.FanOut.Children...)
+		}
+		if j.Batch != nil {
+			family = append(family, j.Batch.Parent)
+		}
+		for _, member := range family {
+			if jobs[member] == nil {
+				if m := all(member); m != nil {
+					jobs[member] = m
+					sum.Family++
+					if p := m.FanOut; p != nil && m.Batch == nil {
+						for _, c := range p.Children {
+							if jobs[c] == nil && all(c) != nil {
+								jobs[c] = all(c)
+								sum.Family++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, digest := range slices.Sorted(maps.Keys(q.s.Submissions)) {
+		r := q.s.Submissions[digest]
+		switch {
+		case r.JobID == "" && r.CancelledAt != nil:
+			emit(map[string]any{"kind": "submission", "project": r.Project, "key": r.Key, "cancelled_at": r.CancelledAt})
+			sum.Submissions["reserved"]++
+		case r.JobID != "" && jobs[r.JobID] != nil:
+			// Bound by the job line; a cancellation reserved before the
+			// submit keeps its precedence.
+			if r.CancelledAt != nil {
+				emit(map[string]any{"kind": "submission", "project": r.Project, "key": r.Key, "cancelled_at": r.CancelledAt})
+				sum.Submissions["bound_cancelled_first"]++
+			}
+		default:
+			sum.OldKeys++
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		j := jobs[id]
+		line, spec := v7Job(j, &sum)
+		line["submission_fingerprint"] = fingerprint[id] // a consumer's resend is checked against it
+		if fp := fingerprint[id]; fp != "" {
+			if mine, err := submissionFingerprint(spec); err == nil && mine == fp {
+				sum.Fingerprints["match"]++
+			} else {
+				sum.Fingerprints["differ"]++
+			}
+		}
+		name(spec.Files, sharedStoredFiles(spec), j.OutputRefs)
+		if j.Dependency != nil {
+			name(j.Dependency.Files)
+		}
+		if _, cp := v7AcceptedCheckpoint(j); cp != nil {
+			name(cp.Files)
+		}
+		for _, a := range j.AttemptHistory {
+			if a.Diagnostics != nil {
+				name(a.Diagnostics.Files)
+			}
+		}
+		emit(line)
+		sum.Exported[j.State]++
+		if terminal(j.State) {
+			sum.History++
+		}
+	}
+
+	// Observations: one per ended attempt of an exported job whose outcome v7
+	// attributes. Planned and cancelled ends are recorded and teach nothing.
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		j := jobs[id]
+		for _, a := range j.AttemptHistory {
+			o, ok := v7Observation(q, j, a)
+			if !ok {
+				sum.Unattributed[v7Or(a.State, "empty")]++
+				continue
+			}
+			emit(map[string]any{"kind": "observation", "observation": o})
+			sum.Observations++
+		}
+	}
+
+	// The upload index: uploads no record has named yet keep their grace.
+	for _, uploads := range []map[string]time.Time{q.s.JobInputUploads, q.s.BundleUploads} {
+		for _, sha := range slices.Sorted(maps.Keys(uploads)) {
+			size, ok := sizes[sha]
+			if !ok || uploads[sha].IsZero() {
+				continue
+			}
+			emit(map[string]any{"kind": "file", "sha256": sha, "size_bytes": size, "uploaded_at": uploads[sha]})
+			dumped[sha] = true
+			sum.UploadIndex++
+		}
+	}
+
+	// r6.77's own reference walk is the yardstick for file references.
+	kept := map[string]bool{}
+	q.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
+		if flags&fileKept == 0 || kept[ref.SHA256] {
+			return
+		}
+		kept[ref.SHA256] = true
+		if !dumped[ref.SHA256] {
+			holder := owner.Kind
+			if owner.JobID != "" && jobs[owner.JobID] == nil {
+				holder += " (job not exported)"
+			}
+			sum.NotDumped[holder]++
+		}
+	})
+	sum.Kept, sum.Dumped = len(kept), len(dumped)
+
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.MarshalIndent(sum, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "export-summary.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// v7Job turns one r6.77 job into a dump line. The spec is the one the
+// consumer submitted, as far as r6.77 keeps it: a production deadline r6.77
+// generated from a relative window moves to the job's start_by.
+func v7Job(j *Job, sum *v7ExportSummary) (map[string]any, Spec) {
+	spec := j.Spec
+	line := map[string]any{"kind": "job", "id": j.ID, "state": j.State, "submission_key": spec.SubmissionKey,
+		"queued": j.Queued, "attempt": j.Attempt, "starts": j.Starts, "losses": j.Losses,
+		"infrastructure_retries": j.InfrastructureRetries, "preemption_count": j.PreemptionCount,
+		"pause_revision": j.PauseRevision}
+	if spec.StartBy != nil {
+		if !terminal(j.State) && !relativeStartPaused(j) {
+			line["start_by"] = *spec.StartBy
+		}
+		if !absoluteStartBy(j) {
+			spec.StartBy = nil
+			sum.GeneratedStartBy++
+		}
+	}
+	line["spec"] = spec
+	if p := j.Pause; p != nil {
+		line["pause"] = map[string]any{"reason": p.Reason, "until": p.Until, "parent": p.Parent}
+	} else if j.YieldPause != nil && j.State == "paused" {
+		line["pause"] = map[string]any{"reason": "yield"}
+	}
+	if j.FanOut != nil && len(j.FanOut.Children) > 0 {
+		line["fan_out_children"] = j.FanOut.Children
+	}
+	if b := j.Batch; b != nil {
+		line["batch_parent"] = b.Parent
+		if len(b.Pieces) == 1 {
+			line["piece"] = b.Pieces[0].Key
+		} else {
+			sum.MultiPiece = append(sum.MultiPiece, j.ID)
+		}
+	}
+	if d := j.Dependency; d != nil {
+		line["dependency"] = map[string]any{"state": d.State,
+			"execution": map[string]any{"id": d.Execution.ID, "attempt": d.Execution.Attempt}, "files": d.Files}
+	}
+	if attempt, cp := v7AcceptedCheckpoint(j); cp != nil {
+		c := map[string]any{"generation": cp.Generation, "files": cp.Files, "attempt": attempt}
+		if m, ok := cp.Files["generation.json"]; ok {
+			c["marker"] = m
+		}
+		if o := j.CheckpointTarget; o != nil && o.Generation == cp.Generation {
+			c["target"] = o.Target
+		}
+		for _, a := range j.AttemptHistory {
+			if a.Attempt == attempt {
+				c["machine"] = a.Machine
+			}
+		}
+		if attempt == j.Attempt && j.Machine != "" {
+			c["machine"] = j.Machine
+		}
+		line["accepted_checkpoint"] = c
+	}
+	if len(j.OutputRefs) > 0 {
+		line["output_refs"] = j.OutputRefs
+	}
+	kept := map[string]FileManifest{}
+	for _, a := range j.AttemptHistory {
+		if a.Diagnostics != nil && len(a.Diagnostics.Files) > 0 {
+			kept[strconv.Itoa(a.Attempt)] = a.Diagnostics.Files
+		}
+	}
+	if len(kept) > 0 {
+		line["kept"] = kept
+	}
+	if j.FinishedAt != nil {
+		line["finished_at"] = j.FinishedAt
+	}
+	if j.CancelledAt != nil {
+		line["cancelled_at"] = j.CancelledAt
+	}
+	if c := j.ExecutionCause; c != nil {
+		line["cause"] = map[string]any{"operation": c.Operation, "class": c.Class, "code": c.Predicate}
+		if c.ExitCode != nil {
+			line["exit_code"] = *c.ExitCode
+		}
+	}
+	if j.Reason != "" {
+		line["reason"] = j.Reason
+	}
+	if j.DiagnosticCode != "" {
+		line["diagnostic_code"] = j.DiagnosticCode
+	}
+	if j.Notify != nil && j.Notify.Target != "" {
+		line["notify"] = j.Notify.Target
+	}
+	// MY-73 retired formats, by r6.77's own predicates: results published to
+	// the NAS, and checkpoints kept on the NAS rather than in the file store.
+	if !terminal(j.State) && !j.storedFileResults() {
+		line["nas_delivery"] = true
+	}
+	if !terminal(j.State) && needsNASCheckpoint(j) && !j.FileTransport {
+		line["checkpoint_format"] = "nas"
+	}
+	return line, spec
+}
+
+// v7AcceptedCheckpoint is the newest accepted file generation: the best
+// attempt save, or the generation the current attempt resumed from, which is
+// the only record of a NAS checkpoint migrated into files.
+func v7AcceptedCheckpoint(j *Job) (int, *FileCheckpoint) {
+	attempt, cp := bestFileCheckpointAttempt(j)
+	if r := j.ResumeFiles; r != nil && (cp == nil || r.Generation > cp.Generation) {
+		attempt, cp = 0, r
+		if o := j.CheckpointTarget; o != nil && o.Generation == r.Generation {
+			attempt = o.Attempt
+		}
+	}
+	return attempt, cp
+}
+
+// v7Observation attributes one ended attempt the way v7's learn reads it.
+func v7Observation(q *Queue, j *Job, a AttemptOutcome) (map[string]any, bool) {
+	var outcome string
+	switch {
+	case a.OperatorStop || a.PoliteStop || a.PriorityStop != nil || a.AdmissionRequeue:
+		outcome = "planned"
+	case a.State == "succeeded":
+		outcome = "accepted"
+	case a.State == "cancelled":
+		outcome = "cancelled"
+	case a.State == "failed" && (a.OutOfMemory || a.ExecutionCause == nil || a.ExecutionCause.Class == "job" || a.ExecutionCause.Class == "command"):
+		outcome = "job_fault"
+	case a.State == "failed", a.State == "lost", a.Interrupted, a.DeviceFault != nil:
+		outcome = "host_fault"
+	case a.State == "queued" || a.State == "requeued":
+		outcome = "planned"
+	default:
+		return nil, false
+	}
+	o := map[string]any{"work": v7WorkKey(q, j), "machine": a.Machine, "at": a.EndedAt, "outcome": outcome}
+	if m := q.s.Machines[a.Machine]; m != nil {
+		inv := v7Inventory(m)
+		o["platform"], o["fingerprint"] = inv["kind"], inv["fingerprint"]
+	}
+	// The variant key is os/arch/platform/cards: the attempt's machine and
+	// the platform of the cards it was placed on (cpu with none).
+	if m := q.s.Machines[a.Machine]; m != nil && m.CapabilityProfile != nil && a.Placement != nil {
+		platform := "cpu"
+		for _, id := range a.Placement.Devices {
+			for _, d := range m.Devices {
+				if d.ID == id {
+					platform = d.Platform
+				}
+			}
+		}
+		p := m.CapabilityProfile
+		o["variant"] = p.OS + "/" + p.Arch + "/" + platform + "/" + strconv.Itoa(len(a.Placement.Devices))
+	}
+	if lt := a.LaunchTimings; lt != nil && lt.CommandStartAt != nil && a.EndedAt.After(*lt.CommandStartAt) {
+		o["run"] = a.EndedAt.Sub(*lt.CommandStartAt)
+		if !lt.AssignmentReceivedAt.IsZero() && lt.CommandStartAt.After(lt.AssignmentReceivedAt) {
+			o["setup"] = lt.CommandStartAt.Sub(lt.AssignmentReceivedAt)
+		}
+	}
+	for _, f := range j.MemoryAttempts {
+		if f.Attempt == a.Attempt && f.MemoryPeak != nil && f.MemoryPeak.Learned != nil {
+			p := f.MemoryPeak.Learned
+			o["peaks"] = map[string]any{
+				"ram":  map[string]any{"bytes": uint64(p.RAM.PeakGB * (1 << 30)), "clean": p.RAM.Complete},
+				"card": map[string]any{"bytes": uint64(p.Card.PeakGB * (1 << 30)), "clean": p.Card.Complete},
+			}
+		}
+	}
+	for _, f := range j.ResourceAttempts {
+		if f.Attempt == a.Attempt && f.Resources != nil && f.Resources.CPU.UsageSeconds != nil && f.Resources.ElapsedSeconds > 0 {
+			o["cpu_cores"] = *f.Resources.CPU.UsageSeconds / f.Resources.ElapsedSeconds
+		}
+	}
+	return o, true
+}
+
+// v7WorkKey is v7's observation identity (core.work): the extension
+// digest, or the project and main command; pieces share their parent's.
+func v7WorkKey(q *Queue, j *Job) string {
+	s := j.Spec
+	if j.Batch != nil {
+		if p := q.s.Jobs[j.Batch.Parent]; p != nil {
+			s = p.Spec
+		}
+	}
+	if s.ExtensionDigest != "" {
+		return "extension:" + s.ExtensionDigest
+	}
+	cmd := s.Run.Command
+	if s.Execution != nil {
+		cmd = s.Execution.Main.Command
+	}
+	data, _ := json.Marshal([]any{s.Project, cmd})
+	sum := sha256.Sum256(data)
+	return "command:" + hex.EncodeToString(sum[:8])
+}
+
+// v7Inventory is the durable machine inventory r6.77 kept, in v7's form.
+// Live readings are not in SQLite; each v7 worker reports afresh.
+func v7Inventory(m *Machine) map[string]any {
+	kind := map[string]any{"platforms": []string{"cpu"}}
+	inv := map[string]any{"kind": kind, "fingerprint": m.ExtensionFingerprint}
+	if p := m.CapabilityProfile; p != nil {
+		kind["os"], kind["arch"], kind["memory_layout"] = p.OS, p.Arch, p.MemoryLayout
+		inv["logical_cpus"], inv["ram_bytes"] = p.LogicalCPUs, p.SystemMemoryBytes
+	}
+	platforms := []string{"cpu"}
+	var devices []map[string]any
+	for _, d := range m.Devices {
+		if !slices.Contains(platforms, d.Platform) {
+			platforms = append(platforms, d.Platform)
+		}
+		devices = append(devices, map[string]any{"id": v7DeviceID(d), "platform": d.Platform, "selector": d.Selector,
+			"identity": d.Identity, "fingerprint": d.Fingerprint, "memory_bytes": uint64(d.TotalMemoryGB * (1 << 30))})
+	}
+	kind["platforms"], inv["devices"] = platforms, devices
+	return inv
+}
+
+func v7DeviceID(d MachineDevice) string { return d.Platform + ":" + d.ID }
+
+func v7Or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}

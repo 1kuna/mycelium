@@ -1,0 +1,283 @@
+package store
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Job is one job's stored facts. Reasons, status and estimates are never
+// stored; they are computed when asked.
+type Job struct {
+	ID           string            `json:"id"`
+	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
+	State        contract.JobState `json:"state"`
+	Revision     uint64            `json:"revision"`
+	Queued       time.Time         `json:"queued"`
+	WaitingSince time.Time         `json:"waiting_since"`
+	Front        int               `json:"front,omitempty"`
+	Fingerprint  string            `json:"fingerprint,omitempty"`
+	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
+
+	Attempt         int       `json:"attempt"` // current (latest granted) attempt
+	Starts          int       `json:"starts"`
+	Losses          int       `json:"losses"`
+	InfraRetries    int       `json:"infrastructure_retries"`
+	Preemptions     int       `json:"preemption_count"`
+	PlannedStops    int       `json:"planned_stops"`
+	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
+
+	Pause         *contract.JobPause `json:"pause,omitempty"`
+	PauseRevision uint64             `json:"pause_revision"`
+	NeedsYou      string             `json:"needs_you,omitempty"` // detail of a core-set needs_you wait
+	StartBy       *time.Time         `json:"start_by,omitempty"`  // production start deadline, set when the job becomes ready
+	PausedAt      *time.Time         `json:"paused_at,omitempty"` // when the current pause began
+
+	FinishedAt  *time.Time      `json:"finished_at,omitempty"`
+	CancelledAt *time.Time      `json:"cancelled_at,omitempty"`
+	ExitCode    *int            `json:"exit_code,omitempty"`
+	Cause       *contract.Cause `json:"cause,omitempty"`
+	Reason      string          `json:"reason,omitempty"` // terminal or cancellation text
+	Diagnostic  string          `json:"diagnostic_code,omitempty"`
+
+	Outputs    contract.FileManifest     `json:"outputs,omitempty"`
+	Checkpoint *Checkpoint               `json:"checkpoint,omitempty"` // newest accepted generation
+	Parent     string                    `json:"parent,omitempty"`     // fan-out parent
+	Piece      string                    `json:"piece,omitempty"`      // piece key under Parent
+	Children   []string                  `json:"children,omitempty"`   // fan-out pieces, in declared order
+	Dependency *contract.DependencyState `json:"dependency,omitempty"`
+}
+
+// Checkpoint is one accepted checkpoint generation and where it was written.
+type Checkpoint struct {
+	Generation  int64                    `json:"generation"`
+	Files       contract.FileManifest    `json:"files"`
+	Marker      contract.FileRef         `json:"marker"`
+	Target      contract.ExecutionTarget `json:"target"`
+	SaveSeconds float64                  `json:"save_seconds,omitempty"`
+	Attempt     int                      `json:"attempt"`
+	Machine     string                   `json:"machine,omitempty"`
+	At          time.Time                `json:"at"`
+}
+
+// Attempt is one grant of a job to a machine session. It stays live until
+// the worker proves exact release.
+type Attempt struct {
+	Ref        contract.AttemptRef      `json:"ref"`
+	Machine    string                   `json:"machine"`
+	Session    string                   `json:"session"`
+	Variant    int                      `json:"variant"`
+	VariantKey string                   `json:"variant_key"`
+	Target     contract.ExecutionTarget `json:"target"`
+	Devices    []string                 `json:"devices,omitempty"`
+	Cores      float64                  `json:"cores"`
+	Expected   map[string]uint64        `json:"expected,omitempty"`
+	Prepare    bool                     `json:"prepare,omitempty"`
+	Class      string                   `json:"class"`
+	Resumable  bool                     `json:"resumable,omitempty"`
+
+	GrantedAt time.Time                    `json:"granted_at"`
+	StartedAt *time.Time                   `json:"started_at,omitempty"`
+	EndedAt   *time.Time                   `json:"ended_at,omitempty"`
+	Phase     contract.AttemptPhase        `json:"phase,omitempty"`
+	Reported  bool                         `json:"reported,omitempty"` // a check-in has listed it
+	Progress  float64                      `json:"progress,omitempty"`
+	Stop      *StopOrder                   `json:"stop,omitempty"`
+	Outcome   contract.Outcome             `json:"outcome,omitempty"`
+	Cause     *contract.Cause              `json:"cause,omitempty"`
+	Released  bool                         `json:"released,omitempty"`
+	Kept      contract.FileManifest        `json:"kept,omitempty"`
+	LastSave  time.Time                    `json:"last_save,omitzero"`
+	Peaks     map[string]contract.PoolPeak `json:"peaks,omitempty"`
+}
+
+// Live reports whether the attempt may still hold its machine.
+func (a *Attempt) Live() bool { return !a.Released }
+
+// StopOrder is a committed stop through the one move path.
+type StopOrder struct {
+	Cause contract.StopCause `json:"cause"`
+	Save  bool               `json:"save,omitempty"`
+	Grace time.Duration      `json:"grace,omitempty"`
+	At    time.Time          `json:"at"`
+	For   string             `json:"for,omitempty"`
+	Kill  bool               `json:"kill,omitempty"`
+}
+
+// Submission binds (project, submission_key) to one job, or reserves the key
+// as cancelled before any job was submitted under it.
+type Submission struct {
+	Project     string     `json:"project"`
+	Key         string     `json:"key"`
+	Fingerprint string     `json:"fingerprint,omitempty"`
+	Legacy      string     `json:"legacy_fingerprint,omitempty"` // an imported binding: r6.77's as-submitted fingerprint
+	Job         string     `json:"job,omitempty"`
+	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
+}
+
+// Fingerprint identifies a submission's content: the folded, normalized spec
+// without its key and authoring origin. An identical repeat under the same
+// key returns the bound job; a different fingerprint is a conflict.
+func Fingerprint(s contract.Spec) string {
+	s.SubmissionKey, s.AuthoringOrigin = "", ""
+	data, _ := json.Marshal(s)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// SubmissionID is the row ID of a (project, key) pair.
+func SubmissionID(project, key string) string { return project + "\x00" + key }
+
+// Machine is a machine's durable identity and operator state. Live readings
+// stay in memory.
+type Machine struct {
+	ID             string             `json:"id"`
+	Session        string             `json:"session,omitempty"`
+	Version        string             `json:"version,omitempty"`
+	Inventory      contract.Inventory `json:"inventory"`
+	Role           string             `json:"role,omitempty"`
+	Off            string             `json:"off,omitempty"`
+	ExpectedReturn *time.Time         `json:"expected_return,omitempty"`
+	DevicesOff     map[string]string  `json:"devices_off,omitempty"`
+	Leaving        bool               `json:"leaving,omitempty"`
+	FirstSeen      time.Time          `json:"first_seen"`
+}
+
+// File is one entry of the file reference index. Seen is the latest time a
+// holder named the file or a holder finished; retention compares it.
+type File struct {
+	contract.FileRef
+	Seen time.Time `json:"seen"`
+}
+
+// PolicyDoc is the owner policy document and its revision.
+type PolicyDoc struct {
+	Revision uint64 `json:"revision"`
+	YAML     string `json:"yaml"`
+}
+
+// Use is one project's decayed slot-seconds for fair share.
+type Use struct {
+	Seconds float64   `json:"seconds"`
+	At      time.Time `json:"at"`
+}
+
+// LogRow is one chunk of an attempt's output.
+type LogRow struct {
+	Job     string    `json:"job"`
+	Attempt int       `json:"attempt"`
+	At      time.Time `json:"at"`
+	Text    string    `json:"text"`
+}
+
+// ---- typed access ------------------------------------------------------
+
+func nanos(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UnixNano()
+}
+
+func live(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (t *Tx) PutJob(j *Job) error {
+	return t.Put(Jobs, j.ID, j, j.Spec.Project, live(!j.State.Terminal()), nanos(j.FinishedAt))
+}
+
+func (t *Tx) Job(id string) (*Job, error) {
+	var j Job
+	ok, err := t.Get(Jobs, id, &j)
+	if !ok || err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
+
+// Jobs calls fn for each job matching where.
+func (t *Tx) Jobs(where string, args []any, fn func(*Job) error) error {
+	return t.Scan(Jobs, where, args, func(_ string, data []byte) error {
+		var j Job
+		if err := json.Unmarshal(data, &j); err != nil {
+			return err
+		}
+		return fn(&j)
+	})
+}
+
+func (t *Tx) PutAttempt(a *Attempt) error {
+	return t.Put(Attempts, AttemptID(a.Ref), a, a.Ref.Job, live(a.Live()))
+}
+
+// AttemptID is the row ID of an attempt.
+func AttemptID(r contract.AttemptRef) string { return r.Job + "/" + itoa(r.Attempt) }
+
+func (t *Tx) Attempts(where string, args []any, fn func(*Attempt) error) error {
+	return t.Scan(Attempts, where, args, func(_ string, data []byte) error {
+		var a Attempt
+		if err := json.Unmarshal(data, &a); err != nil {
+			return err
+		}
+		return fn(&a)
+	})
+}
+
+func (t *Tx) PutSubmission(s *Submission) error {
+	return t.Put(Submissions, SubmissionID(s.Project, s.Key), s)
+}
+
+func (t *Tx) Submission(project, key string) (*Submission, error) {
+	var s Submission
+	ok, err := t.Get(Submissions, SubmissionID(project, key), &s)
+	if !ok || err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
+
+// SeeFiles records that a holder named refs at time at.
+func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
+	for _, r := range refs {
+		if r.SHA256 == "" {
+			continue
+		}
+		var f File
+		ok, err := t.Get(Files, r.SHA256, &f)
+		if err != nil {
+			return err
+		}
+		if ok && !f.Seen.Before(at) {
+			continue
+		}
+		f = File{FileRef: r, Seen: at}
+		if err := t.Put(Files, r.SHA256, f, at.UnixNano()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *Tx) Ledger(job string, e contract.LedgerEntry) error {
+	_, err := t.Append(Ledger, e, job)
+	return err
+}
+
+func (t *Tx) Observe(o contract.Observation) error {
+	_, err := t.Append(Observations, o, o.At.UnixNano())
+	return err
+}
+
+func itoa(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}

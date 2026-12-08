@@ -1,0 +1,243 @@
+package runtime
+
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"sync"
+	"syscall"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// host is one platform's runner: how attempts are grouped and confined.
+type host interface {
+	admit(p *plan) error // refuse what this host can't enforce; names the enforcer
+	renumbers(sandbox bool) bool
+	newGroup(p *plan) (group, *syscall.SysProcAttr, error)
+	openGroup(c contract.Custody, p *plan) (group, error)
+	devices(p *plan, pids []int) (map[string]uint64, error) // device memory per Device.ID
+}
+
+// group is an attempt's whole tree: a cgroup, or a session plus every
+// descendant seen in it.
+type group interface {
+	id() string
+	started(leader int)
+	members() ([]int, error)
+	freeze() error
+	thaw(background bool) error
+	kill() error                      // exact: returns once no member remains
+	memory() (uint64, float64, error) // RAM footprint by the counting rule, CPU seconds
+	contained() bool                  // the kernel enforces the attempt's memory cap
+	oomKilled() bool
+	close()
+}
+
+// exitRecord is what the supervisor writes when the launcher ends.
+type exitRecord struct {
+	Code     int       `json:"code"`
+	Signaled bool      `json:"signaled,omitempty"`
+	Cause    string    `json:"cause,omitempty"`
+	Fault    string    `json:"fault,omitempty"`
+	At       time.Time `json:"at"`
+}
+
+// cause is the public cause of a fault the supervisor recorded.
+func (r exitRecord) cause() *contract.Cause {
+	switch r.Fault {
+	case faultSidecar:
+		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
+	case faultCommand:
+		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
+	case faultLauncher:
+		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
+	}
+	return nil
+}
+
+type process struct {
+	host   host
+	plan   *plan
+	g      group
+	leader int
+	birth  string
+
+	finished chan struct{}
+	exit     contract.Exit
+
+	mu        sync.Mutex
+	high      map[string]uint64
+	clean     bool
+	capKilled bool
+}
+
+func newProcess(h host, p *plan, g group, leader int, birth string) *process {
+	pr := &process{host: h, plan: p, g: g, leader: leader, birth: birth, finished: make(chan struct{}), high: map[string]uint64{}, clean: true}
+	if p.MemoryLimit > 0 && !g.contained() {
+		go pr.enforceCap()
+	}
+	return pr
+}
+
+func (p *process) Ref() contract.AttemptRef { return p.plan.Ref }
+
+func (p *process) Custody() contract.Custody {
+	return contract.Custody{Ref: p.plan.Ref, Leader: p.leader, Birth: p.birth, Group: p.g.id(), Dirs: p.plan.Dirs}
+}
+
+// Done delivers the exit to every caller once the whole tree is gone.
+func (p *process) Done() <-chan contract.Exit {
+	ch := make(chan contract.Exit, 1)
+	go func() {
+		<-p.finished
+		ch <- p.exit
+	}()
+	return ch
+}
+
+// Terminate asks the attempt to save and exit: the supervisor relays it to
+// the main command, and the sidecars stop after main exits.
+func (p *process) Terminate() error {
+	select {
+	case <-p.finished:
+		return nil
+	default:
+	}
+	alive, err := sameProcess(p.leader, p.birth)
+	if err != nil || !alive {
+		return err
+	}
+	if err := syscall.Kill(p.leader, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
+		return err
+	}
+	return nil
+}
+
+func (p *process) Kill() error { return p.g.kill() }
+
+func (p *process) Freeze() error { return p.g.freeze() }
+
+func (p *process) Thaw(background bool) error { return p.g.thaw(background) }
+
+// Reading is the attempt's footprint by memory v2's counting rule: RAM as
+// the platform counts it, plus device memory per discrete card, or added to
+// RAM on a unified device.
+func (p *process) Reading() (contract.AttemptReading, error) {
+	ram, cpu, err := p.g.memory()
+	foot := map[string]uint64{"ram": ram}
+	pids, perr := p.g.members()
+	var dev map[string]uint64
+	var derr error
+	if perr == nil {
+		dev, derr = p.host.devices(p.plan, pids)
+	}
+	for _, d := range p.plan.Devices {
+		if d.Unified {
+			foot["ram"] += dev[d.ID]
+		} else {
+			foot[d.ID] = dev[d.ID]
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.clean = p.clean && err == nil && perr == nil && derr == nil
+	high := map[string]uint64{}
+	for k, v := range foot {
+		p.high[k] = max(p.high[k], v)
+		high[k] = p.high[k]
+	}
+	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: cpu, Clean: p.clean}
+	if err == nil {
+		err = perr
+	}
+	if err == nil {
+		err = derr
+	}
+	return r, err
+}
+
+// tail follows the attempt's log file from its current end into logs, for an
+// adopted tree whose output stream ended with the previous worker. It stops
+// once the tree is gone and the file is drained.
+func (p *process) tail(logs io.Writer) {
+	f, err := os.Open(logPath(p.plan.Dirs.Root))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.Seek(0, io.SeekEnd)
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			logs.Write(buf[:n])
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return
+		}
+		select {
+		case <-p.finished:
+			io.Copy(logs, f)
+			return
+		case <-time.After(capPeriod):
+		}
+	}
+}
+
+// relay copies the supervisor's output (the attempt's log stream) to logs.
+func (p *process) relay(out io.Reader, logs io.Writer) {
+	if logs == nil {
+		logs = io.Discard
+	}
+	io.Copy(logs, out)
+}
+
+// watch waits for the supervisor, then removes whatever remains of the tree
+// and reports the exit.
+func (p *process) watch(wait func() error) {
+	wait()
+	exit := contract.Exit{Code: -1, Signaled: true}
+	if data, err := os.ReadFile(exitPath(p.plan.Dirs.Root)); err == nil {
+		var rec exitRecord
+		if json.Unmarshal(data, &rec) == nil {
+			exit = contract.Exit{Code: rec.Code, Signaled: rec.Signaled, Cause: rec.cause(), At: rec.At}
+		}
+	}
+	p.g.kill()
+	p.mu.Lock()
+	exit.OOM = p.capKilled || p.g.oomKilled()
+	p.mu.Unlock()
+	if exit.At.IsZero() {
+		exit.At = time.Now()
+	}
+	p.g.close()
+	p.exit = exit
+	close(p.finished)
+}
+
+// capPeriod is memory v2's attempt sampling cadence (the worker's measured
+// 200 ms RAM sampler); it bounds overshoot to the growth rate times it.
+const capPeriod = 200 * time.Millisecond
+
+// enforceCap kills an attempt over its opt-in cap where the kernel does not
+// contain the pool, and reports it as a memory kill.
+func (p *process) enforceCap() {
+	for {
+		select {
+		case <-p.finished:
+			return
+		case <-time.After(capPeriod):
+		}
+		ram, _, err := p.g.memory()
+		if err == nil && ram > p.plan.MemoryLimit {
+			p.mu.Lock()
+			p.capKilled = true
+			p.mu.Unlock()
+			p.g.kill()
+			return
+		}
+	}
+}

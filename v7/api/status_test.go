@@ -1,0 +1,224 @@
+package api
+
+import (
+	"compress/gzip"
+	"encoding/json"
+	"io"
+	"math"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+func at(d time.Duration) *time.Time { t := t0.Add(d); return &t }
+
+// statusFixture: m1 runs production on cuda:0 and leaves cuda:1 idle beside
+// a ready job after a fresh check-in (a defect); m2 is silent with two
+// host-faulted jobs; m3 is off; one job waits on a NAS root; one is paused;
+// one names a host without a reason.
+func statusFixture() contract.View {
+	by := t0.Add(10 * time.Minute)
+	cuda := contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}}
+	hostFault := &contract.Cause{Operation: "launch", Class: string(contract.OutcomeHostFault)}
+	return contract.View{
+		At: t0,
+		Machines: []contract.MachineView{
+			{ID: "m1", Fresh: true, Inventory: contract.Inventory{Kind: cuda, Devices: []contract.Device{{ID: "cuda:0"}, {ID: "cuda:1"}}},
+				Sample: contract.Sample{At: t0.Add(-time.Second)}, Running: []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "run-prod", Attempt: 1}}}},
+			{ID: "m2", Silent: true, Inventory: contract.Inventory{Kind: cuda, Devices: []contract.Device{{ID: "cuda:0", Fault: "xid 79"}}}, Sample: contract.Sample{At: t0.Add(-time.Hour)}},
+			{ID: "m3", Off: "disk swap", Fresh: true, Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}}}},
+		},
+		Jobs: []contract.Job{
+			{ID: "run-prod", State: contract.StateRunning, Machine: "m1", AllocatedDevices: []string{"cuda:0"}, StartedAt: at(-2 * time.Hour),
+				Spec: contract.Spec{Name: "prod", Project: "a", Class: "production"}},
+			{ID: "wait-room", State: contract.StateQueued, Queued: t0.Add(-4 * time.Hour), WaitingSince: t0.Add(-3 * time.Hour),
+				Spec: contract.Spec{Name: "train", Project: "a", Priority: "experiment"}},
+			{ID: "wait-nas", State: contract.StateQueued, WaitingSince: t0.Add(-time.Hour), Spec: contract.Spec{Name: "nas", Project: "b"}},
+			{ID: "pinned", State: contract.StateQueued, WaitingSince: t0.Add(-time.Hour),
+				Spec: contract.Spec{Name: "pin", Project: "b", Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "m1"}}}},
+			{ID: "held", State: contract.StatePaused, Hold: &contract.Hold{Kind: contract.ReasonPaused, Owner: contract.OwnerYou, Reason: "paused: later", Next: "myce resume held"},
+				Spec: contract.Spec{Name: "held", Project: "b"}},
+			{ID: "old-1", State: contract.StateFailed, Machine: "m2", AllocatedDevices: []string{"cuda:0"}, StartedAt: at(-3 * time.Hour), FinishedAt: at(-150 * time.Minute), ExecutionCause: hostFault,
+				Spec: contract.Spec{Name: "old", Project: "a"}},
+			{ID: "old-2", State: contract.StateFailed, Machine: "m2", AllocatedDevices: []string{"cuda:0"}, StartedAt: at(-2 * time.Hour), FinishedAt: at(-90 * time.Minute), ExecutionCause: hostFault,
+				Spec: contract.Spec{Name: "old", Project: "a"}},
+		},
+		Plan: contract.Plan{
+			At: t0,
+			Reasons: map[string]contract.Reason{
+				"wait-room": {Code: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium, Clears: "room frees", By: &by, Machine: "m1"},
+				"wait-nas":  {Code: contract.ReasonStorageDown, Owner: contract.OwnerOperator, Clears: "the NAS root answers", Next: "reconnect the NAS"},
+				"pinned":    {Code: contract.ReasonMachineOff, Owner: contract.OwnerOperator, Clears: "m1 back on", Next: "myce host on m1"},
+			},
+			Idle: []contract.IdleSlot{
+				{Machine: "m1", Slot: "cuda:1", Job: "wait-room", Code: contract.ReasonWaitingForRoom, Legitimate: false},
+				{Machine: "m2", Slot: "cpu", Job: "wait-nas", Code: contract.ReasonStorageDown, Legitimate: true},
+			},
+		},
+	}
+}
+
+func TestStatusDocument(t *testing.T) {
+	s := Status(statusFixture(), &contract.CompactLocal{Queue: "http://127.0.0.1:7331"})
+	if s.Counts["running"] != 1 || s.Counts["waiting"] != 3 || s.Counts["paused"] != 1 || s.Counts["available"] != 1 {
+		t.Errorf("counts = %v", s.Counts)
+	}
+	n := s.Numbers
+	// cuda:1 on m1: idle since wait-room began waiting, 3 h ago. m2's cpu slot
+	// is legitimate; m2's last job ended before wait-nas began waiting 1 h ago.
+	if n.IdleWhileWaitingDefectSlotHours != 3 || n.IdleWhileWaitingLegitimateSlotHours != 1 || n.UnreasonedPins != 1 {
+		t.Errorf("numbers = %+v", n)
+	}
+	// 3 devices over 72 h = 216 device-hours; production used 2; others 1.
+	if want := 1.0 / 214; math.Abs(n.GPUBusyShare-want) > 1e-9 {
+		t.Errorf("gpu busy share %v, want %v", n.GPUBusyShare, want)
+	}
+	codes := map[string]string{}
+	for _, a := range s.Alerts {
+		codes[a.Code] = a.Machine
+	}
+	for code, machine := range map[string]string{"machine_silent": "m2", "device_fault": "m2", "host_faults": "m2", "storage_unavailable": "", "idle_while_waiting": "m1"} {
+		if got, ok := codes[code]; !ok || got != machine {
+			t.Errorf("alert %s on %q missing: %v", code, machine, s.Alerts)
+		}
+	}
+	if s.Alerts[len(s.Alerts)-1].Code != "idle_while_waiting" {
+		t.Errorf("Mycelium's own alert should sort after those needing someone: %v", s.Alerts)
+	}
+	states := map[string]string{}
+	for _, m := range s.Machines {
+		states[m.ID] = m.State
+	}
+	if states["m1"] != "busy" || states["m2"] != "silent" || states["m3"] != "off" || s.Hosts["m3"] != "off: disk swap" {
+		t.Errorf("machines = %+v hosts = %v", s.Machines, s.Hosts)
+	}
+	if len(s.Paused) != 1 || s.Paused[0].Reason != "paused: later" || s.Paused[0].Next != "myce resume held" {
+		t.Errorf("paused = %+v", s.Paused)
+	}
+	var room contract.CompactJob
+	for _, j := range s.Jobs {
+		if j.ID == "wait-room" {
+			room = j
+		}
+	}
+	if !strings.HasPrefix(room.Reason, "waiting_for_room on m1: room frees by ") || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
+		t.Errorf("waiting job = %+v", room)
+	}
+	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: inspect m2 with myce host status m2 --history" {
+		t.Errorf("detail = %q", s.Detail)
+	}
+	data, _ := json.Marshal(s)
+	var menu struct {
+		Jobs  []map[string]any `json:"jobs"`
+		Local map[string]any   `json:"local"`
+	}
+	_ = json.Unmarshal(data, &menu)
+	if menu.Local["queue"] != "http://127.0.0.1:7331" || menu.Jobs[0]["id"] == nil || menu.Jobs[0]["since"] == nil {
+		t.Errorf("menu-bar fields missing: %s", data)
+	}
+}
+
+// A defect idle slot alerts only after it survived a pass that followed the
+// machine's fresh check-in.
+func TestIdleAlertNeedsFreshCheckin(t *testing.T) {
+	v := statusFixture()
+	v.Machines[0].Sample.At = t0.Add(-4 * time.Hour) // last report before the spell began
+	for _, a := range Alerts(v) {
+		if a.Code == "idle_while_waiting" {
+			t.Fatalf("alerted before a fresh check-in: %+v", a)
+		}
+	}
+}
+
+func TestOkHeadline(t *testing.T) {
+	s := Status(contract.View{At: t0}, nil)
+	if s.Detail != "ok 0 running, 0 waiting, 0 paused on 0 available hyphae; next: submit work with myce run" {
+		t.Errorf("detail = %q", s.Detail)
+	}
+}
+
+func TestStatusQueries(t *testing.T) {
+	f := newFake()
+	f.view = statusFixture()
+	h := Handler(f, fakeBlobs{}, Options{Token: token, Release: "v7.0.0"})
+	get := func(q string) map[string]any {
+		return decodeBody(t, serve(h, call{method: "GET", path: "/api/status" + q}))
+	}
+
+	whole := get("")
+	if whole["queue_release"] != "v7.0.0" || whole["hyphas"] == nil || whole["jobs"] == nil || whole["idle"] != nil {
+		t.Errorf("default document = %v", whole)
+	}
+	jobsOnly := get("?sections=jobs")
+	if jobsOnly["jobs"] == nil || jobsOnly["hyphas"] != nil || jobsOnly["alert_groups"] != nil || jobsOnly["counts"] != nil {
+		t.Errorf("sections=jobs = %v", jobsOnly)
+	}
+	idle := get("?sections=idle")
+	slots := idle["idle"].(map[string]any)["slots"].([]any)
+	if len(slots) != 2 || slots[0].(map[string]any)["hours"] != float64(3) {
+		t.Errorf("idle slots = %v", slots)
+	}
+	rows := func(m map[string]any) int {
+		a, _ := m["jobs"].([]any)
+		b, _ := m["paused"].([]any)
+		return len(a) + len(b)
+	}
+	page1 := get("?jobs=all&limit=2")
+	next := page1["jobs_page"].(map[string]any)["next_before"].(string)
+	page2 := get("?jobs=all&limit=10&before=" + next)
+	if n1, n2 := rows(page1), rows(page2); n1 != 2 || n2 != 5 || page2["jobs_page"] != nil {
+		t.Errorf("pages: %d then %d", n1, n2)
+	}
+	if b := get("?project=b&jobs=active"); len(b["jobs"].([]any)) != 2 {
+		t.Errorf("project filter = %v", b["jobs"])
+	}
+	full := get("?detail=full")
+	if full["plan"] == nil || full["machines"] == nil || full["idle"] == nil || len(full["jobs"].([]any)) != 6 {
+		t.Errorf("detail=full = %v", full)
+	}
+
+	w := serve(h, call{method: "GET", path: "/api/status", header: map[string]string{"Accept-Encoding": "br, gzip;q=0.8"}})
+	if w.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("not gzipped: %v", w.Header())
+	}
+	z, err := gzip.NewReader(w.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(z)
+	if !json.Valid(data) {
+		t.Errorf("gzip body is not JSON")
+	}
+}
+
+// The page renders the fixture views from inline styles alone: no scripts,
+// stylesheets, images or any other fetch, and a policy that forbids them.
+func TestStatusPageIsSelfContained(t *testing.T) {
+	for _, v := range []contract.View{statusFixture(), {At: t0}} {
+		f := newFake()
+		f.view = v
+		h := Handler(f, fakeBlobs{}, Options{Token: token})
+		w := serve(h, call{method: "GET", path: "/"})
+		page := w.Body.String()
+		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+			t.Fatalf("page: %d %s", w.Code, page)
+		}
+		if regexp.MustCompile(`(?i)<script|<link|<img|<iframe|src=|href=|url\(|@import|https?://`).MatchString(page) {
+			t.Errorf("page fetches something:\n%s", page)
+		}
+		if !strings.Contains(w.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+			t.Error("no content security policy")
+		}
+	}
+	f := newFake()
+	f.view = statusFixture()
+	page := serve(Handler(f, fakeBlobs{}, Options{Token: token}), call{method: "GET", path: "/"}).Body.String()
+	for _, want := range []string{"m2 missed its check-ins", "waiting_for_room on m1", "disk swap", "paused: later", "3.00"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page lacks %q", want)
+		}
+	}
+}

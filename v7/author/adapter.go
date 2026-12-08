@@ -1,0 +1,447 @@
+package author
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"path"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	maxDocument = 1 << 20
+	piecePrefix = ".myce-pieces/"
+	// ProductionTargets is the refusal for a production plain entry without
+	// explicit targets (MY-19 parity).
+	productionTargets = "production entries declare explicit targets (MY-19 parity); only non-production entries may omit them"
+)
+
+var nameRule = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// strict decodes exactly one YAML document of at most 1 MiB with unknown
+// fields refused.
+func strict(data []byte, v any) error {
+	if len(data) > maxDocument {
+		return errors.New("document exceeds 1 MiB")
+	}
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	d.KnownFields(true)
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	var extra any
+	if d.Decode(&extra) != io.EOF {
+		return errOneDocument
+	}
+	return nil
+}
+
+func decodeAdapter(data []byte) (adapterFile, error) {
+	var a adapterFile
+	if err := strict(data, &a); err != nil {
+		return a, err
+	}
+	if a.Schema == 0 {
+		a.Schema = 1
+	}
+	if a.Schema != 1 || a.Project == "" || len(a.Entries) == 0 {
+		return a, errors.New("declare project and entries (schema defaults to 1)")
+	}
+	if a.Default == "" && len(a.Entries) == 1 {
+		for name := range a.Entries {
+			a.Default = name
+		}
+	}
+	if _, ok := a.Entries[a.Default]; a.Default != "" && !ok {
+		return a, errors.New("default must name an entry")
+	}
+	if err := refuseFlatBesideVariants(data); err != nil {
+		return a, err
+	}
+	for name, e := range a.Entries {
+		if !nameRule.MatchString(name) {
+			return a, fmt.Errorf("invalid entry name %q", name)
+		}
+		if err := e.fold(); err != nil {
+			return a, fmt.Errorf("entry %s: %w", name, err)
+		}
+		a.Entries[name] = e
+		if err := e.validate(); err != nil {
+			return a, fmt.Errorf("entry %s: %w", name, err)
+		}
+		if _, err := a.selectEntry(name, ""); err != nil {
+			return a, fmt.Errorf("entry %s: %w", name, err)
+		}
+	}
+	return a, nil
+}
+
+// refuseFlatBesideVariants reads the raw document: a variant entry is a
+// complete recipe, so even an empty flat recipe key beside it is refused.
+func refuseFlatBesideVariants(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	top := doc.Content[0]
+	for i := 0; i+1 < len(top.Content); i += 2 {
+		if top.Content[i].Value != "entries" {
+			continue
+		}
+		entries := top.Content[i+1]
+		for j := 1; j < len(entries.Content); j += 2 {
+			node := entries.Content[j]
+			if node.Kind == yaml.AliasNode {
+				node = node.Alias
+			}
+			present := map[string]bool{}
+			for k := 0; k < len(node.Content); k += 2 {
+				present[node.Content[k].Value] = true
+			}
+			if !present["variants"] {
+				continue
+			}
+			for _, key := range []string{"run", "execution", "needs", "targets", "environment", "checks"} {
+				if present[key] {
+					return fmt.Errorf("variants cannot accompany flat %s", key)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validIsolation(mode, reason string) error {
+	switch {
+	case mode != "" && mode != "sandboxed" && mode != "ci" && mode != "unsandboxed":
+		return errors.New("isolation must be sandboxed, ci or unsandboxed")
+	case mode == "unsandboxed" && strings.TrimSpace(reason) == "":
+		return errors.New("isolation: unsandboxed requires a nonempty reason")
+	case mode == "" && reason != "":
+		return errors.New("reason requires an explicit isolation mode")
+	}
+	return nil
+}
+
+func (e entry) validate() error {
+	s := e.spec
+	if err := validIsolation(s.Isolation, s.Reason); err != nil {
+		return err
+	}
+	if e.Version != "" && !nameRule.MatchString(e.Version) {
+		return errors.New("version must be a native version label of at most 64 characters")
+	}
+	if s.Project != "" || s.SubmissionKey != "" || s.Extension != "" || s.ExtensionDigest != "" || s.RequireTarget || len(s.Files) > 0 {
+		return errors.New("project belongs to the header; persisted selectors/files/keys are not author fields")
+	}
+	if e.MemoryClass != "" && e.MemoryClass != "per_item" {
+		return errors.New("memory_class must be per_item or omitted")
+	}
+	if s.Run.Workdir != "" {
+		return errors.New("source entries use an isolated attempt directory and native commands")
+	}
+	if len(e.Variants) > 0 {
+		if !s.Run.zero() || s.Execution != nil || !s.Needs.zero() || len(s.Targets) > 0 || !reflect.ValueOf(s.Environment).IsZero() || len(e.Checks.Result) > 0 {
+			return errors.New("variants are complete recipes; flat recipe fields cannot accompany variants")
+		}
+	} else {
+		if len(e.Assets) > 0 {
+			return errors.New("assets belong to an entry with variants")
+		}
+		if (len(s.Run.Command) > 0) == (s.Execution != nil) {
+			return errors.New("declare exactly one of run or execution")
+		}
+		command := s.Run.Command
+		if s.Execution != nil {
+			command = s.Execution.Main.Command
+		}
+		if len(command) == 0 || command[0] == "" {
+			return errors.New("declare application argv before result checks or appended arguments")
+		}
+		if len(s.Targets) == 0 && s.production() {
+			return errors.New(productionTargets)
+		}
+	}
+	if s.Environment.Name != "" && s.Environment.LockFile != "" {
+		return errors.New("environment requires name or lock_file, not both")
+	}
+	if s.After != nil && s.FanOut != nil && s.After.Piece != "" {
+		return errors.New("fan_out consumers require the whole parent (omit after.piece)")
+	}
+	if s.After != nil {
+		hasCheck := len(e.Checks.Result) > 0
+		for _, v := range e.Variants {
+			hasCheck = hasCheck || len(v.Checks.Result) > 0
+		}
+		if hasCheck {
+			return errors.New("unsupported after/check combination (#180)")
+		}
+	}
+	for dest, local := range s.Inputs {
+		if !inputName(dest) || local == "" {
+			return errors.New("inputs require clean destination names and local paths")
+		}
+	}
+	for dest, prefix := range s.Outputs {
+		if !outputDeclaration(dest) || !portable(prefix) {
+			return errors.New("outputs require clean relative names and prefixes")
+		}
+	}
+	return nil
+}
+
+func (r runSpec) zero() bool { return reflect.ValueOf(r).IsZero() }
+
+func (e environment) key() string {
+	if e.Name != "" {
+		return e.Name
+	}
+	return e.LockFile
+}
+
+func (s spec) production() bool { return s.Class == "production" || s.Priority == "production" }
+
+// selected is one entry lowered: header project applied, defaults filled,
+// a native recipe built for a variant entry, and the canonical authoring
+// bytes that become submission identity.
+type selected struct {
+	spec
+	Source      source
+	Check       []string
+	MemoryClass string
+	Native      *extension
+	canonical   []byte
+}
+
+// PlatformError is an --platform the entry doesn't allow.
+type PlatformError struct {
+	Platform string
+	Allowed  []string
+}
+
+func (e *PlatformError) Error() string {
+	return fmt.Sprintf("entry_platform_not_allowed: platform %q is not allowed; allowed: [%s]", e.Platform, strings.Join(e.Allowed, ", "))
+}
+
+func (a adapterFile) selectEntry(name, narrow string) (selected, error) {
+	if name == "" {
+		name = a.Default
+	}
+	if name == "" {
+		return selected{}, errors.New("this adapter has several entries and no default; name one with --entry")
+	}
+	e, ok := a.Entries[name]
+	if !ok {
+		return selected{}, errors.New("entry does not exist")
+	}
+	if len(e.Variants) == 0 && e.Needs.zero() {
+		e.Needs = needs{Platform: platform{Required: []string{"cpu"}}}
+	}
+	p := selected{spec: e.spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass}
+	p.Project = a.Project
+	if p.Name == "" {
+		p.Name = name
+	}
+	if p.Class == "" && p.Priority == "" {
+		p.Class = "experiment"
+	}
+	if p.Source.zero() {
+		p.Source.Git = "HEAD"
+	}
+	if len(e.Variants) > 0 {
+		if err := p.native(name, e); err != nil {
+			return p, err
+		}
+	} else if n := &p.Needs; n.Platform.zero() && n.GPU == nil && n.MinDeviceMemoryGB == 0 {
+		n.Platform = platform{Required: []string{"cpu"}}
+	}
+	if err := p.pieces(e.Pieces); err != nil {
+		return p, err
+	}
+	if narrow != "" {
+		if err := p.narrow(narrow); err != nil {
+			return p, err
+		}
+	}
+	// The canonical selected authoring, apart from its frozen bytes.
+	var err error
+	p.canonical, err = yaml.Marshal(struct {
+		Project string `yaml:"project"`
+		Name    string `yaml:"entry"`
+		Value   entry  `yaml:"value"`
+	}{a.Project, name, e})
+	if err == nil && narrow != "" {
+		p.canonical, err = yaml.Marshal(struct {
+			Entry    string `yaml:"entry"`
+			Platform string `yaml:"platform"`
+		}{string(p.canonical), narrow})
+	}
+	return p, err
+}
+
+// native builds the frozen extension recipe of an entry with variants.
+func (p *selected) native(name string, e entry) error {
+	x := &extension{RequirementReasons: e.RequirementReasons, Name: p.Name, Version: e.Version, Purpose: e.Purpose, DefaultClass: p.Class,
+		Resumable: p.Resumable, Assets: e.Assets, Notes: e.Notes, Isolation: e.Isolation, Reason: e.Reason}
+	x.Outputs = slices.Sorted(maps.Keys(e.Outputs))
+	if x.Version == "" {
+		x.Version = "1"
+	}
+	if x.Purpose == "" {
+		x.Purpose = "Project entry " + name
+	}
+	for _, v := range e.Variants {
+		if len(v.Execution.Main.Command) == 0 || v.Execution.Main.Command[0] == "" {
+			return errors.New("native execution.main requires application argv before result checks")
+		}
+		if _, ok := v.Baselines["extension:"+x.Name]; !ok {
+			return fmt.Errorf("each variant requires its authored extension:%s baseline", x.Name)
+		}
+		run := v.Execution
+		run.Main.Command = checkedCommand(run.Main.Command, v.Checks.Result)
+		x.Variants = append(x.Variants, extensionVariant{Quality: v.Quality, Target: v.Target, Needs: v.Needs, Environments: v.Environments,
+			Execution: run, Setup: v.Setup, Check: v.Checks.Qualification, Baselines: v.Baselines, References: v.References})
+		p.Targets = append(p.Targets, v.Target)
+	}
+	p.Targets = slices.Compact(p.Targets)
+	p.Native = x
+	p.Isolation, p.Reason = "", "" // the frozen registration owns native policy
+	p.Execution, p.Run, p.Needs, p.Environment, p.Check = nil, runSpec{}, needs{}, environment{}, nil
+	return nil
+}
+
+// pieces lowers plain-entry pieces onto fan_out. Per-piece inputs become
+// ordinary inputs under the reserved piece prefix.
+func (p *selected) pieces(pieces []piece) error {
+	if len(pieces) == 0 {
+		return nil
+	}
+	switch {
+	case p.Native != nil:
+		return errors.New("pieces are for plain commands; native entries declare fan_out")
+	case p.FanOut != nil:
+		return errors.New("choose pieces or fan_out")
+	case len(pieces) > 256:
+		return errors.New("pieces allows at most 256 entries")
+	}
+	inputs := maps.Clone(p.Inputs)
+	if inputs == nil {
+		inputs = map[string]string{}
+	}
+	for dest := range inputs {
+		if strings.HasPrefix(dest, piecePrefix) {
+			return fmt.Errorf("input names under %s are reserved for pieces", piecePrefix)
+		}
+	}
+	f := &fanOut{}
+	seen := map[string]bool{}
+	for _, pc := range pieces {
+		if !nameRule.MatchString(pc.Key) || seen[pc.Key] {
+			return fmt.Errorf("piece key %q must be a unique lowercase name", pc.Key)
+		}
+		seen[pc.Key] = true
+		for dest, local := range pc.Inputs {
+			if !inputName(dest) || strings.HasPrefix(dest, piecePrefix) || local == "" {
+				return fmt.Errorf("piece %s inputs require clean destination names and local paths", pc.Key)
+			}
+			inputs[piecePrefix+pc.Key+"/"+dest] = local
+		}
+		f.Pieces = append(f.Pieces, fanOutPiece{Key: pc.Key, Args: pc.Args})
+	}
+	p.Inputs, p.FanOut = inputs, f
+	return nil
+}
+
+// narrow keeps one allowed platform (myce run --platform), so variant and
+// plain entries share one boundary. Explicit targets stay constraints.
+func (p *selected) narrow(want string) error {
+	allows := func(c string) bool {
+		if p.Native != nil {
+			return slices.ContainsFunc(p.Native.Variants, func(v extensionVariant) bool { return v.Target.Platform == c })
+		}
+		n := p.Needs
+		cpu := slices.Equal(n.Platform.Required, []string{"cpu"}) || n.CPUCores > 0 && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0
+		if c == "cpu" {
+			if !cpu && !p.AllowCPUFallback {
+				return false
+			}
+		} else if cpu || len(n.Platform.Required) > 0 && !slices.Contains(n.Platform.Required, c) {
+			return false
+		}
+		return len(p.Targets) == 0 || slices.ContainsFunc(p.Targets, func(t target) bool { return t.Platform == "" || t.Platform == c })
+	}
+	var allowed []string
+	for _, c := range []string{"cpu", "cuda", "fake", "metal", "xpu"} {
+		if allows(c) {
+			allowed = append(allowed, c)
+		}
+	}
+	if !slices.Contains(allowed, want) {
+		return &PlatformError{want, allowed}
+	}
+	p.Targets = slices.DeleteFunc(slices.Clone(p.Targets), func(t target) bool { return t.Platform != "" && t.Platform != want })
+	if p.Native != nil {
+		x := *p.Native
+		x.Variants = slices.DeleteFunc(slices.Clone(x.Variants), func(v extensionVariant) bool { return v.Target.Platform != want })
+		p.Native = &x
+	} else {
+		p.Needs.Platform = platform{Required: []string{want}}
+		p.AllowCPUFallback = false // a GPU-narrowed run stays on that GPU
+	}
+	return nil
+}
+
+// checkedCommand runs the result check after the command: the check argv
+// sits in fixed positional parameters and the command and later arguments
+// stay separate shell parameters.
+func checkedCommand(command, check []string) []string {
+	if len(check) == 0 || len(command) == 0 || command[0] == "" {
+		return slices.Clone(command)
+	}
+	var script strings.Builder
+	for i := range check {
+		fmt.Fprintf(&script, "myce_check_%d=$1; shift\n", i)
+	}
+	// The wrapper outlives the command's stop handler; the worker signals
+	// the payload itself, so forwarding TERM here would send it twice.
+	script.WriteString("trap ':' TERM\n\"$@\"\n")
+	for i := range check {
+		if i > 0 {
+			script.WriteByte(' ')
+		}
+		fmt.Fprintf(&script, "\"$myce_check_%d\"", i)
+	}
+	return append(append([]string{"sh", "-ec", script.String(), "myce-result"}, check...), command...)
+}
+
+// portable is a clean relative path that means the same on every OS.
+func portable(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.HasPrefix(name, "../") &&
+		!filepath.IsAbs(name) && filepath.Clean(name) == name && !strings.ContainsAny(name, "\\\x00\r\n:")
+}
+
+// inputName is a portable destination outside the reserved staging names.
+func inputName(name string) bool {
+	return portable(name) && name != ".myce-source.tar" && name != ".myce-inputs" && !strings.HasPrefix(name, ".myce-inputs/")
+}
+
+// outputDeclaration is a file, a folder ("dir/") or a glob.
+func outputDeclaration(d string) bool {
+	base, folder := strings.CutSuffix(d, "/")
+	if !portable(base) {
+		return false
+	}
+	if !folder && strings.ContainsAny(base, "*?[") {
+		_, err := path.Match(base, "")
+		return err == nil
+	}
+	return true
+}

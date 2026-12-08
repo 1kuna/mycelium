@@ -1,0 +1,5 @@
+project: p
+entries:
+  e:
+    run: {command: [true]}
+    variants: []
