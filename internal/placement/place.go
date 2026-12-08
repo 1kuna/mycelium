@@ -150,6 +150,7 @@ func Place(s Snapshot, clock Clock) Plan {
 			plan.Here[j.ID] = here
 		}
 	}
+	plan.own()
 	return plan
 }
 
@@ -285,14 +286,18 @@ func (p *pass) place(j *Job, plan *Plan) {
 	// Room being freed for it is claimed; it is also a head where it could
 	// start sooner without those stops.
 	if r := p.release(j, routes, reasons, plan); r != nil {
-		why = Reason{Kind: StartingSoon, Code: "release", Machine: r.m.ID, Detail: "lower-tier work is releasing its room"}
+		why = Reason{Kind: StartingSoon, Code: "release", Machine: r.m.ID, By: r.releasedBy(p.now), Detail: "lower-tier work is releasing its room"}
 	} else if r := p.yield(j, routes, reasons, plan); r != nil {
-		why = Reason{Kind: StartingSoon, Code: "move", Machine: r.m.ID, Detail: "portable work is moving off the only machine that can run it"}
+		why = Reason{Kind: StartingSoon, Code: "move", Machine: r.m.ID, By: r.releasedBy(p.now), Detail: "portable work is moving off the only machine that can run it"}
 	} else if r := p.reclaim(j, routes, reasons, plan); r != nil {
-		why = Reason{Kind: StartingSoon, Code: "rank", Machine: r.m.ID, Detail: "lower-ranked work is saving and moving for it"}
+		why = Reason{Kind: StartingSoon, Code: "rank", Machine: r.m.ID, By: r.releasedBy(p.now), Detail: "lower-ranked work is saving and moving for it"}
 	}
 	if fenced := p.fence(j); fenced.Kind != "" && weight(fenced.Kind) >= weight(why.Kind) {
 		why = fenced
+		if h := here[fenced.Machine]; h.Kind != "" {
+			h.By = fenced.By
+			here[fenced.Machine] = h
+		}
 	}
 	plan.Waiting[j.ID] = why
 }
@@ -728,7 +733,7 @@ func (p *pass) shape(j *Job, rt *route, count int, preserves func(*route) Reason
 	case m.Disabled:
 		return rt, Reason{Kind: NeedsOwner, Code: "machine_off", Machine: m.ID, Detail: "the machine is off limits"}
 	case m.Silent:
-		return rt, Reason{Kind: WaitingForRoom, Code: "silent", Machine: m.ID, Detail: "the machine missed its check-in"}
+		return rt, Reason{Kind: WaitingForRoom, Code: "silent", Machine: m.ID, Owner: OwnerOperator, Clears: "it reports again, or is declared lost", Detail: "the machine missed its check-in"}
 	case until.After(p.now):
 		return rt, Reason{Kind: WaitingForRoom, Code: "host_cooldown", Machine: m.ID, Until: until, Detail: "it failed here; retries elsewhere first"}
 	case j.Yield != nil && j.Yield.Machine == m.ID && p.jobs[j.Yield.Demand] != nil:
@@ -846,10 +851,10 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 			if h.execution != nil && h.execution.UnknownSizing {
 				note = "whether it needs the pool alone is unknown"
 			}
-			return nil, Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID,
+			return nil, Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID, Owner: OwnerWork, Clears: custodyHolder(h) + " releases the pool",
 				Detail: "memory pool custody: waiting for " + custodyHolder(h) + " (" + note + ")"}
 		}
-		return nil, Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "a whole-host job holds it"}
+		return nil, Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Owner: OwnerWork, Clears: custodyHolder(h) + " releases the machine", Detail: "a whole-host job holds it"}
 	}
 	if rt.prepare {
 		reason := p.build(j, rt)
@@ -867,19 +872,19 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 		}
 	}
 	if m.SingleBatch && r.batchOffered {
-		return nil, Reason{Kind: WaitingForRoom, Code: "batch_turn", Machine: m.ID, Detail: "its worker has an offer in this check-in"}
+		return nil, Reason{Kind: WaitingForRoom, Code: "batch_turn", Machine: m.ID, By: m.ReportBy, Detail: "its worker has an offer in this check-in"}
 	}
 	if m.Slots > 0 && r.slots < 1 {
-		return nil, waitFor("slots", m.ID, 1, float64(max(0, r.slots)), "slots")
+		return nil, r.waitFor("slots", 1, float64(max(0, r.slots)), "slots")
 	}
 	if m.Cores > 0 && r.cores < rt.cores {
-		return nil, waitFor("cores", m.ID, float64(rt.cores), float64(max(0, r.cores)), "cores")
+		return nil, r.waitFor("cores", float64(rt.cores), float64(max(0, r.cores)), "cores")
 	}
 	if r.hasDisk && r.disk < n.Scratch || r.hasDisk && r.disk < 0 {
-		return nil, waitFor("disk_floor", m.ID, n.Scratch, max(0, r.disk), "GiB of disk above the floor")
+		return nil, r.waitFor("disk_floor", n.Scratch, max(0, r.disk), "GiB of disk above the floor")
 	}
 	if !r.known {
-		return nil, Reason{Kind: WaitingForRoom, Code: "memory_unknown", Machine: m.ID, Detail: "no fresh memory reading"}
+		return nil, Reason{Kind: WaitingForRoom, Code: "memory_unknown", Machine: m.ID, By: m.ReportBy, Detail: "no fresh memory reading"}
 	}
 	if rt.alone {
 		var holders []string
@@ -894,7 +899,7 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 			if j.PressureStopped {
 				detail += " (an earlier attempt was stopped for memory pressure)"
 			}
-			return nil, Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID,
+			return nil, Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID, Owner: OwnerWork, Clears: strings.Join(holders, ", ") + " release the pool",
 				Detail: "memory pool custody: " + detail + "; waiting for " + strings.Join(holders, ", ") + " to release it"}
 		}
 	}
@@ -903,14 +908,14 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 	case rt.size.whole:
 		need := max(rt.size.ram, rt.minRAM)
 		if slack <= need {
-			return nil, waitFor("memory", m.ID, need, slack, "GiB")
+			return nil, r.waitFor("memory", need, slack, "GiB")
 		}
 		rt.ram = slack
 	case rt.size.ramKnown:
 		// A declared floor beats a learned size (applyMinimum).
 		need := max(rt.size.ram, rt.minRAM)
 		if slack < need {
-			return nil, waitFor("memory", m.ID, need, slack, "GiB")
+			return nil, r.waitFor("memory", need, slack, "GiB")
 		}
 		rt.ram = need
 	case rt.measured:
@@ -918,7 +923,7 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 		// samples and stops hold the rest (memory v2 R6, measured offer).
 		need := max(rt.minRAM, rt.size.prior, minimumRAM)
 		if slack < need {
-			return nil, waitFor("memory", m.ID, need, slack, "GiB")
+			return nil, r.waitFor("memory", need, slack, "GiB")
 		}
 		rt.ram = need
 	case m.RAM.Declared:
@@ -926,7 +931,7 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 		// for the whole run; an earlier attempt's peak is its floor.
 		need := declared(rt)
 		if slack < need {
-			return nil, waitFor("memory", m.ID, need, slack, "GiB")
+			return nil, r.waitFor("memory", need, slack, "GiB")
 		}
 		rt.ram = need
 	default:
@@ -947,14 +952,14 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 			rt.size.evidence = "platform"
 		default:
 			if slack <= 0 || slack < need {
-				return nil, waitFor("memory", m.ID, max(need, r.reach()), slack, "GiB")
+				return nil, r.waitFor("memory", max(need, r.reach()), slack, "GiB")
 			}
 			rt.ram = slack
 			break
 		}
 		if rt.ram == 0 {
 			if slack < need {
-				return nil, waitFor("memory", m.ID, need, slack, "GiB")
+				return nil, r.waitFor("memory", need, slack, "GiB")
 			}
 			rt.ram = need
 		}
@@ -973,7 +978,7 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 			eligible = append(eligible, c)
 		}
 		if len(eligible) == 0 {
-			return nil, waitFor("card", m.ID, 1, 0, "free cards")
+			return nil, r.waitFor("card", 1, 0, "free cards")
 		}
 		return eligible, Reason{}
 	}
@@ -1009,7 +1014,7 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 		}
 	}
 	if len(eligible) < rt.cardN {
-		return nil, waitFor("card", m.ID, float64(rt.cardN), float64(len(eligible)), "free cards")
+		return nil, r.waitFor("card", float64(rt.cardN), float64(len(eligible)), "free cards")
 	}
 	return eligible, Reason{}
 }
@@ -1112,15 +1117,15 @@ func (p *pass) build(j *Job, rt *route) Reason {
 	case (m.SharedHost || rt.needs.Exclusive == "host") && len(r.holders) > 0:
 		return Reason{Kind: WaitingForRoom, Code: "whole_host", Machine: m.ID, Detail: "the host must be idle to build"}
 	case m.Cores > 0 && r.cores < rt.cores:
-		return waitFor("cores", m.ID, float64(rt.cores), float64(max(0, r.cores)), "cores")
+		return r.waitFor("cores", float64(rt.cores), float64(max(0, r.cores)), "cores")
 	case r.hasDisk && r.disk < 0:
-		return waitFor("disk_floor", m.ID, 0, 0, "GiB of disk above the floor")
+		return r.waitFor("disk_floor", 0, 0, "GiB of disk above the floor")
 	}
 	if rt.setup == nil {
 		return Reason{}
 	}
 	if rt.setup.holders > 0 || r.devices(rt.setup.ID) {
-		return waitFor("card", m.ID, 1, 0, "free cards")
+		return r.waitFor("card", 1, 0, "free cards")
 	}
 	rt.cards = []*cardRoom{rt.setup}
 	return Reason{}

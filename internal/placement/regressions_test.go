@@ -238,6 +238,17 @@ func TestPropertiesCatchSafetyRegressions(t *testing.T) {
 		bad:  func(Snapshot) Plan { return Plan{} },
 		good: func(s Snapshot) Plan { return Place(s, at) },
 		want: check{"production", "MY-56"},
+	}, {
+		// #2829: "can't run anywhere" named one machine's reason while
+		// another machine could run the job.
+		name: "can't run anywhere while a machine fits",
+		snap: Snapshot{Machines: []Machine{cards("h", "xpu", 8, 1)}, Jobs: []Job{{ID: "j", Project: "p", History: []Run{{Platform: amdCPU, RAM: 1}}}}},
+		bad: func(Snapshot) Plan {
+			return Plan{Waiting: map[string]Reason{"j": {Kind: CannotRun, Code: "backend", Machine: "mac", Owner: OwnerYou, Clears: "a machine joins"}},
+				Here: map[string]map[string]Reason{"j": {"h": {}}}}
+		},
+		good: func(s Snapshot) Plan { return Place(s, at) },
+		want: check{"waits", "#2847"},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := tc.bad(tc.snap)
@@ -946,7 +957,7 @@ func TestReviewMoves(t *testing.T) {
 // cards is a host with discrete cards of the given backend, each sized gb
 // and reporting its free memory as the host's own reading.
 func cards(id, backend string, gb float64, n int) Machine {
-	m := Machine{ID: id, Session: "s-" + id, OS: "linux", Arch: "amd64", Cores: 8, MemoryTotal: 64, RAM: Pool{Free: 60, Capacity: 64}}
+	m := Machine{ID: id, Session: "s-" + id, OS: "linux", Arch: "amd64", Cores: 8, MemoryTotal: 64, RAM: Pool{Free: 60, Capacity: 64}, ReportBy: at.Now().Add(time.Minute)}
 	for i := range n {
 		free := gb
 		m.Cards = append(m.Cards, Card{ID: string(rune('0' + i)), Backend: backend, Pool: Pool{Free: free, Reading: &free, Capacity: gb}})

@@ -40,6 +40,7 @@ func CheckPlan(s Snapshot, p Plan, clock Clock) []Violation {
 	c.placement(p)
 	c.fencing(p)
 	c.determinism(p, clock)
+	c.waits(p)
 	c.out = append(c.out, CheckRank(s, p.Starts, p.Prepares, clock)...)
 	return c.out
 }
@@ -297,6 +298,15 @@ func (c *checker) placement(p Plan) {
 // own: a pool with no reading, or a measured one whose sample is stale,
 // admits nothing; a measured pool admits its sample's free memory, any other
 // the host's own reading when it sends one.
+// waits (#2847): nothing waits without an owner. Every waiting job has an
+// owner and a clearing condition, a Mycelium-owned wait carries By, and "can't
+// run anywhere" means every machine rules the job out.
+func (c *checker) waits(p Plan) {
+	for _, d := range Check(p, c.now) {
+		c.fail("waits", "#2847", "%s waits as %s on %q: %s", d.Job, d.Code, d.Machine, d.Rule)
+	}
+}
+
 func admission(pl *Pool) (float64, bool) {
 	switch {
 	case pl.Unknown:

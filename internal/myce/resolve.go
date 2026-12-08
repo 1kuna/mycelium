@@ -171,7 +171,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if !environmentPlatformsMatch(j.Spec.Needs, recipes) {
 		r.Findings = append(r.Findings, ResolveFinding{Field: "environment.platforms", Side: "queue", Problem: "the environment has no recipe for the platform this job's needs select", Fix: "Add a recipe for that platform (for CPU work, a cpu recipe), or change needs to match an existing recipe."})
 	}
-	plan, _ := view.placementPlan(j)
+	plan, facts := view.placementPlan(j)
 	r.Targets = view.resolveTargets(j, plan.Here[j.ID])
 	if !s.extensionJob() {
 		sets := map[string]map[string]EnvironmentRecipe{}
@@ -183,7 +183,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	r.Hold = dependencyHold
 	if r.Hold == nil {
-		r.Hold = hypotheticalHold(plan, j.ID)
+		r.Hold = hypotheticalHold(plan, facts, j.ID, view.clock.Now())
 	}
 	if r.Hold != nil && r.Hold.code == "native_qualification" {
 		r.Hold.Kind = r.Hold.code

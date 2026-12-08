@@ -82,7 +82,7 @@ func (u *ProjectUsage) Add(experiment bool, memory float64) {
 
 func (p Policy) ProjectHold(j Job, u ProjectUsage) Reason {
 	project := p.Projects[j.Project]
-	hold := Reason{Kind: WaitingForRoom, Code: "project_limit"}
+	hold := Reason{Kind: WaitingForRoom, Code: "project_limit", Owner: OwnerPolicy, Clears: "a running job of its project finishes"}
 	switch {
 	case project.MaxConcurrent > 0 && u.Active >= project.MaxConcurrent:
 		hold.Need = float64(project.MaxConcurrent)
@@ -129,6 +129,8 @@ type Machine struct {
 	RAM                          Pool
 	Cards                        []Card
 	Disks                        []Disk // The first volume guards admission.
+	// ReportBy is when its next report is due, from its measured cadence.
+	ReportBy time.Time
 }
 
 // Pool is one memory pool: the worker's latest sample, which memory stops
@@ -269,6 +271,8 @@ type Job struct {
 	// Routes carries the queue's target-specific facts, keyed by machine and
 	// card. An empty card key denotes the CPU route.
 	Routes map[string]map[string]TargetFacts
+	// Estimates is what it is expected to cost on each machine, by machine.
+	Estimates map[string]Estimate
 }
 
 type TargetFacts struct {

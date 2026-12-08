@@ -128,13 +128,19 @@ func projectIdleCapture(c idleCapture, at time.Time) (map[idleSeries]idleObserva
 
 // idleObservations reads each slot's demand from the plan: a ready or paused
 // job uses a slot when the plan doesn't rule its machine out for the job and
-// the job runs on that slot. The plan's reason there is the slot's
-// refusal.
+// the job runs on that slot. A job the plan starts elsewhere doesn't. Its
+// reason there is the slot's refusal: its plan reason on the machine, its
+// own wait when it fits there, or its offer there awaiting the worker's next
+// check-in.
 func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 	plan, facts := q.placementPlan()
 	needs := make(map[string]placement.Needs, len(facts.snapshot.Jobs))
 	for _, j := range facts.snapshot.Jobs {
 		needs[j.ID] = j.Needs
+	}
+	starts := make(map[string]placement.Start, len(plan.Starts))
+	for _, st := range plan.Starts {
+		starts[st.Job] = st
 	}
 	var demand []*Job
 	for id := range plan.Here {
@@ -157,14 +163,81 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 				why := plan.Here[j.ID][m.ID]
 				// A host without per-card inventory is one slot for all its work.
 				uses := needs[j.ID].Uses(t.GPU, t.Device) || m.Devices == nil && needs[j.ID].Uses("cpu", "")
-				if !why.Rules() && uses {
-					slot = append(slot, slotDemand{j, why})
+				if why.Rules() || !uses {
+					continue
 				}
+				if st, ok := starts[j.ID]; ok {
+					if !startsOn(st, m, t) {
+						continue
+					}
+					why = placement.Reason{Kind: placement.StartingSoon, Code: "starting", Machine: m.ID,
+						Owner: placement.OwnerMycelium, Clears: "the worker takes the offer", By: q.reportBy(m)}
+				} else if why.Kind == "" {
+					why = plan.Waiting[j.ID]
+				}
+				slot = append(slot, slotDemand{j, why})
 			}
 			result[slotIdleSeries(t)] = q.observeSlot(m, t, slot, fresh, until)
 		}
 	}
 	return result
+}
+
+// detectIdleDefects alerts on each slot idle while work waits under a defect
+// that survived a pass after its machine's next fresh check-in: the slot's
+// span began before the machine's latest check-in, and an observation taken
+// after that check-in still shows it (#2847).
+func (q *Queue) detectIdleDefects() {
+	h := &q.idleHistory
+	type slot struct {
+		series idleSeries
+		reason AdmissionPredicate
+		since  time.Time
+	}
+	var defects []slot
+	h.mu.Lock()
+	at := h.at
+	for series, e := range h.previous {
+		if span, open := h.open[series]; open && e.State == cardIdleWorkWaiting && e.slot.Defect != "" {
+			defects = append(defects, slot{series, e.Reason, time.Unix(0, span.start)})
+		}
+	}
+	h.mu.Unlock()
+	slices.SortFunc(defects, func(a, b slot) int { return strings.Compare(string(a.series), string(b.series)) })
+	seen := map[string]bool{}
+	for _, d := range defects {
+		var id IdleSlotIdentity
+		if json.Unmarshal([]byte(d.series), &id) != nil {
+			continue
+		}
+		m := q.s.Machines[id.Machine]
+		if m == nil {
+			continue
+		}
+		key := "idle-defect/" + id.Machine + "/" + id.Device
+		seen[key] = true
+		q.observeCurrentHealth(key, d.since.Before(m.LastSeen) && !at.Before(m.LastSeen),
+			HealthAlert{Kind: "idle_while_waiting", Host: id.Host, Device: id.Device, Reason: string(d.reason)})
+	}
+	for _, key := range slices.Sorted(maps.Keys(q.s.Health.Conditions)) {
+		if strings.HasPrefix(key, "idle-defect/") && !seen[key] {
+			q.observeCurrentHealth(key, false, HealthAlert{})
+		}
+	}
+}
+
+// startsOn reports whether the start takes the slot t of machine m: its one
+// slot, its CPU pool for a start without cards, or one of its cards.
+func startsOn(st placement.Start, m, t *Machine) bool {
+	switch {
+	case st.Machine != m.ID:
+		return false
+	case m.Devices == nil:
+		return true
+	case t.GPU == "cpu":
+		return len(st.Devices) == 0
+	}
+	return slices.Contains(st.Devices, t.Device)
 }
 
 func (e *idleObservation) expire(at time.Time) {

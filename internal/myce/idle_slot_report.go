@@ -71,6 +71,9 @@ func (q *Queue) slotReport(ctx context.Context, since, through time.Time) (*Util
 					switch {
 					case e.validUntil.IsZero() || e.validUntil.After(through):
 						c.Current, c.CurrentReason = e.State, string(e.Reason)
+						if e.State == cardIdleWorkWaiting {
+							c.CurrentDefect = e.slot.Defect
+						}
 					case !e.inventoryUntil.IsZero() && !e.inventoryUntil.After(through):
 						c.CurrentReason = idleStaleInventory
 					}
@@ -142,6 +145,10 @@ WHERE host>=x'73' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 			return nil, err
 		}
 		r.IdleCardHoursWhileWait += c.Hours[cardIdleWorkWaiting]
+		for code, hours := range c.DefectByReason {
+			r.DefectCardHoursWhileWait += hours
+			addSlotHours(&r.DefectHoursByCode, code, hours)
+		}
 		r.BusyCardHoursWhileWait += c.Hours[cardBusyWorkWaiting]
 		r.UnknownCardHours += c.Hours[cardUnknown]
 		r.Cards = append(r.Cards, *c)
@@ -171,6 +178,9 @@ func (r *UtilizationReport) addSlot(ctx context.Context, c *CardUtilization, fro
 	switch state {
 	case cardIdleWorkWaiting:
 		addSlotHours(&c.IdleByReason, reason, hours)
+		if detail.Defect != "" {
+			addSlotHours(&c.DefectByReason, reason, hours)
+		}
 	case cardBusyWorkWaiting:
 		addSlotHours(&c.BusyByReason, reason, hours)
 	case cardHeld:

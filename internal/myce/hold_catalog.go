@@ -4,11 +4,15 @@ import (
 	"cmp"
 	"strings"
 	"time"
+
+	"mycelium/internal/placement"
 )
 
 // Hold is why runnable work waits: a queued job's plan reason, a paused job's
 // lifecycle fact, or a host fence. Owner acts next, Next is that one action,
 // Clears names the condition and Detail the producing mechanism's evidence.
+// By is when a Mycelium-owned wait should clear, and Defect the rule the wait
+// breaks (#2847): Mycelium owns it and nothing bounds it, or By has passed.
 type Hold struct {
 	Kind    string     `json:"kind"`
 	Scope   string     `json:"scope,omitempty"`
@@ -16,6 +20,8 @@ type Hold struct {
 	Reason  string     `json:"reason"`
 	Clears  string     `json:"clears"`
 	Expires *time.Time `json:"expires,omitempty"`
+	By      *time.Time `json:"by,omitempty"`
+	Defect  string     `json:"defect,omitempty"`
 	Next    string     `json:"next"`
 	Detail  string     `json:"detail,omitempty"`
 	code    string
@@ -48,12 +54,12 @@ func holdReason(h *Hold) string {
 const (
 	hostMaintenanceJobHold = "host_maintenance"
 
-	ownerQueue    = "queue"
-	ownerOperator = "operator"
-	ownerConsumer = "consumer"
-	ownerProducer = "producer"
-	ownerStorage  = "storage owner"
-	ownerPolicy   = "queue owner"
+	ownerQueue    = string(placement.OwnerMycelium)
+	ownerOperator = string(placement.OwnerOperator)
+	ownerConsumer = string(placement.OwnerYou)
+	ownerProducer = string(placement.OwnerUpstream)
+	ownerStorage  = string(placement.OwnerStorage)
+	ownerPolicy   = string(placement.OwnerPolicy)
 )
 
 type holdKind struct{ owner, reason, clears, next string }
@@ -66,11 +72,11 @@ var holdKinds = map[string]holdKind{
 	"upstream":                    {ownerProducer, "waiting for an upstream result", "the required upstream job succeeds and publishes its result", "complete and publish the required upstream result"},
 	workerMemoryReleaseReason:     {ownerOperator, "worker upgrade required", "a compatible worker is available", "upgrade the worker"},
 	workerMemoryContainmentReason: {ownerOperator, "worker memory containment unavailable", "a compatible worker confirms containment", "check the worker memory slice"},
-	checkpointTargetHold:          {ownerQueue, "resuming on the target that wrote its checkpoint", "a host of that target can take it, or none remains in the fleet", "wait; if its checkpoints resume correctly on other targets, declare resume_compatibility for them"},
+	checkpointTargetHold:          {ownerConsumer, "resuming on the target that wrote its checkpoint", "a host of that target can take it, or none remains in the fleet", "wait; if its checkpoints resume correctly on other targets, declare resume_compatibility for them"},
 	modelSnapshotResumeHold:       {ownerStorage, "the checkpoint model manifest is unavailable", "the exact model tree and its attempt evidence are available and the job is resumed", "ask the worker owner to restore the exact verified model snapshot on an eligible worker, then run myce resume JOB_ID; to start over, submit with a new submission key"},
 	checkpointFloorMissingHold:    {ownerStorage, "the accepted NAS checkpoint is missing", "a checkpoint at or above the required generation is restored and the job is resumed", "restore a complete checkpoint at or above the required generation, then run myce resume JOB_ID; to start from scratch, submit with a new submission key"},
 	hostAvoidanceHold:             {ownerQueue, "retrying after a host-local interruption", "a compatible host can take the job or the cooldown expires", "wait; Mycelium retries automatically"},
-	"shared_host_pressure":        {ownerQueue, "shared host owner pressure withholds admission", "fresh observations show the owner's pressure has recovered", "wait for recovery or another eligible host"},
+	"shared_host_pressure":        {ownerOperator, "shared host owner pressure withholds admission", "fresh observations show the owner's pressure has recovered", "wait for recovery or another eligible host"},
 	nativeIsolationSetup:          {ownerOperator, "native isolation setup refused", "an eligible host is available after a successful check or operator clear", "ask the host operator to repair the reported check and, if needed, run myce host clear-isolation HOST"},
 	"storage_root":                {ownerStorage, "a worker's storage root is unreachable", "the storage root is reachable again", "restore the worker's storage mount"},
 	productionParityHostHold:      {ownerConsumer, "production work is held to the machine kinds its project approved", "the project approves a machine kind that can run it", "compare outputs with the reference on a machine of a kind that can run it, then myce parity add --evidence JOB_ID"},

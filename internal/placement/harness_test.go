@@ -350,10 +350,7 @@ func (h *harness) status(id string) (any, error) {
 			placement.StartingSoon: "waiting_for_worker", placement.WaitingForRoom: "waiting_for_room", placement.Preparing: "unprepared",
 			placement.WaitingUpstream: "upstream", placement.PausedByYou: "paused", placement.NeedsYou: "needs_you",
 			placement.NeedsOwner: "needs_owner", placement.CannotRun: "no_eligible_host",
-		}[reason.Kind], Owner: reason.Owner(), Next: reason.Next(), Detail: reason.Detail}
-		if out.Hold.Owner == "mycelium" {
-			out.Hold.Owner = "queue"
-		}
+		}[reason.Kind], Owner: string(reason.Owner), Next: reason.Next(), Detail: reason.Detail}
 		out.DiagnosticCode = reason.Code
 	}
 	return out, nil
@@ -898,7 +895,7 @@ func (h *harness) machine(m *machine) placement.Machine {
 	rep := m.Report
 	pm := placement.Machine{ID: rep.ID, Session: rep.Session, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
 		Preparing: m.Preparing, Disabled: h.HostOff[rep.HostID], Cached: rep.CachedSharedInputs, LastMemoryStop: h.LastStop[rep.ID],
-		Silent:         h.silent(m),
+		Silent: h.silent(m), ReportBy: m.Seen.Add(2 * max(m.Period, time.Second)),
 		MeasuredGroups: slices.Contains(rep.Capabilities, "measured_xpu_group_v1")}
 	if p := rep.CapabilityProfile; p != nil {
 		pm.OS, pm.Arch, pm.Cores, pm.MemoryTotal = p.OS, p.Arch, p.LogicalCPUs, float64(p.SystemMemoryBytes)/gib

@@ -641,8 +641,9 @@ func (suite suite) admission(t *testing.T) {
 		f.advance(time.Second)
 		cold := f.submit(memoryJob("cold", 5, true))
 		f.noOffers(f.memory(unifiedCUDA, 91, 0, run(a, 5)), "cold job beside a measured 5 GiB holder")
-		// A first run starts alone: it waits for the room, not for anyone to act.
-		if j := f.expect(cold.ID, "queued", ""); j.DiagnosticCode != "solitary" || j.Hold == nil || j.Hold.Kind != "waiting_for_room" || j.Hold.Owner != "queue" {
+		// A first run starts alone: it waits for the holder to release the
+		// room, not for anyone to act.
+		if j := f.expect(cold.ID, "queued", ""); j.DiagnosticCode != "solitary" || j.Hold == nil || j.Hold.Kind != "waiting_for_room" || j.Hold.Owner != "other work" {
 			t.Fatalf("cold waiter explanation: %s %q %+v", j.DiagnosticCode, j.Reason, j.Hold)
 		}
 		f.succeed(a, unifiedCUDA)

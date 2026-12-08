@@ -514,7 +514,13 @@ func (p *pass) fence(j *Job) Reason {
 		add(pending, true)
 	}
 	if best != nil {
-		return best.reason
+		// A head's expected start bounds its wait, unless a retry timer
+		// set it or no known end makes room.
+		why := best.reason
+		if best.at != never && why.Until.IsZero() {
+			why.By = best.at
+		}
+		return why
 	}
 	return Reason{}
 }
@@ -1048,7 +1054,8 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 }
 
 func keptFor(r *room, f fence) Reason {
-	return Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: r.m.ID, Detail: "kept for higher-ranked " + f.job.ID}
+	return Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: r.m.ID, Owner: OwnerWork, Clears: "higher-ranked " + f.job.ID + " starts",
+		Detail: "kept for higher-ranked " + f.job.ID}
 }
 
 // claims reports whether the job has claimed room on any machine this pass.

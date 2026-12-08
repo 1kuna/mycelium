@@ -37,7 +37,7 @@ func TestScarceHostYieldLeavesNonResumableMemoryHolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if blocked.Hold == nil || blocked.Hold.Kind != "waiting_for_room" || blocked.Hold.Owner != ownerQueue {
+	if blocked.Hold == nil || blocked.Hold.Kind != "waiting_for_room" || blocked.Hold.Owner != "other work" {
 		t.Errorf("current RAM blocker hidden: %+v", blocked.Hold)
 	}
 	if next := assignedJob(machineCheck(t, q, m, running)); next != nil {

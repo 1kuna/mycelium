@@ -134,8 +134,28 @@ const (
 	CannotRun       Wait = "can't run anywhere"
 )
 
+// Owner is who acts next on a wait. The values are the queue's public hold
+// owners.
+type Owner string
+
+const (
+	OwnerMycelium Owner = "queue"         // Mycelium itself: it must bound the wait with By.
+	OwnerYou      Owner = "consumer"      // The job's submitter.
+	OwnerUpstream Owner = "producer"      // The job that produces a required input.
+	OwnerOperator Owner = "operator"      // The machine's owner or operator.
+	OwnerStorage  Owner = "storage owner" // Whoever runs the shared storage.
+	OwnerPolicy   Owner = "queue owner"   // Whoever sets project and fleet policy.
+	// OwnerWork is other work holding what the job waits for: an attempt or
+	// preparation there, or a higher-ranked head the room is kept for.
+	OwnerWork Owner = "other work"
+)
+
 // Reason explains one waiting job. Code names the check; Need and Free are in
-// GiB, or cores and slots for those codes.
+// GiB, or cores and slots for those codes. Owner acts next and Clears is what
+// ends the wait. By is when a Mycelium-owned wait should have cleared, from a
+// measurement: a release grace, the machine's next report, or a head's
+// expected start. Until is when a retry timer lets the job back; a timer is
+// not a measurement, so it never sets By.
 type Reason struct {
 	Kind       Wait
 	Code       string
@@ -143,6 +163,9 @@ type Reason struct {
 	Device     string
 	Detail     string
 	Need, Free float64
+	Owner      Owner
+	Clears     string
+	By         time.Time
 	Until      time.Time
 }
 
@@ -157,34 +180,16 @@ func (r Reason) String() string {
 	return s
 }
 
-// Owner is who acts next, and Next what they do.
-func (r Reason) Owner() string {
-	switch r.Kind {
-	case CannotRun, NeedsYou, PausedByYou:
-		return "you"
-	case NeedsOwner:
-		return "machine owner"
-	}
-	return "mycelium"
-}
-
-func (r Reason) Next() string {
-	switch r.Kind {
-	case CannotRun:
-		return "change what the job needs, or add a machine that can run it"
-	case NeedsYou:
-		return "fix the job and resubmit it"
-	case PausedByYou:
-		return "resume the job"
-	case NeedsOwner:
-		return "turn the machine or card back on"
-	}
-	return "wait"
-}
-
-func waitFor(code, machine string, need, free float64, unit string) Reason {
-	return Reason{Kind: WaitingForRoom, Code: code, Machine: machine, Need: need, Free: free,
+// waitFor is a wait for room on r, a physical limit: work there holds the
+// room it lacks, or with none there, the machine's own use does.
+func (r *room) waitFor(code string, need, free float64, unit string) Reason {
+	why := Reason{Kind: WaitingForRoom, Code: code, Machine: r.m.ID, Need: need, Free: free,
+		Owner: OwnerOperator, Clears: "the machine's own use leaves room",
 		Detail: fmt.Sprintf("needs %s %s, %s free", trim(need), unit, trim(free))}
+	if len(r.holders) > 0 || r.m.OccupiedCores > 0 || r.m.OccupiedSlots > 0 || r.m.RAM.OutsideCommitment > 0 {
+		why.Owner, why.Clears = OwnerWork, "work there releases its room"
+	}
+	return why
 }
 
 func cannot(code, machine, detail string) Reason {

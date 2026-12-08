@@ -47,8 +47,12 @@ type UtilizationReport struct {
 	Since                  time.Time `json:"since"`
 	Through                time.Time `json:"through"`
 	IdleCardHoursWhileWait float64   `json:"idle_card_hours_while_work_waited"`
-	BusyCardHoursWhileWait float64   `json:"busy_card_hours_while_work_waited"`
-	UnknownCardHours       float64   `json:"unknown_card_hours"`
+	// MY-52's first measure: the part of that idle time that is a defect
+	// (#2847), by the blocking reason's code. The rest waited legitimately.
+	DefectCardHoursWhileWait float64            `json:"defect_card_hours_while_work_waited"`
+	DefectHoursByCode        map[string]float64 `json:"defect_hours_by_code,omitempty"`
+	BusyCardHoursWhileWait   float64            `json:"busy_card_hours_while_work_waited"`
+	UnknownCardHours         float64            `json:"unknown_card_hours"`
 	// MY-52's third measure: busy share of accelerator time outside production.
 	NonProductionBusyShare *float64          `json:"non_production_gpu_busy_share,omitempty"`
 	Cards                  []CardUtilization `json:"cards"`
@@ -62,9 +66,12 @@ type CardUtilization struct {
 	Platform      string `json:"platform"`
 	Current       string `json:"current_state"`
 	CurrentReason string `json:"current_reason,omitempty"`
-	// Hours by state, with one primary cause per waiting, held or unknown span.
+	CurrentDefect string `json:"current_defect,omitempty"` // The rule the current idle time breaks.
+	// Hours by state, with one primary cause per waiting, held or unknown
+	// span: the blocking reason's code while work waits.
 	Hours           map[string]float64 `json:"state_hours"`
 	IdleByReason    map[string]float64 `json:"idle_while_waiting_hours_by_reason,omitempty"`
+	DefectByReason  map[string]float64 `json:"defect_hours_by_reason,omitempty"`
 	BusyByReason    map[string]float64 `json:"busy_while_waiting_hours_by_reason,omitempty"`
 	HeldByReason    map[string]float64 `json:"held_hours_by_reason,omitempty"`
 	UnknownByReason map[string]float64 `json:"unknown_hours_by_reason,omitempty"`

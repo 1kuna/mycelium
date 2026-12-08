@@ -3,7 +3,6 @@ package myce
 import (
 	"cmp"
 	"context"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -282,6 +281,7 @@ func (q *Queue) statusDeadline(jobs []placement.Job, waiting map[string]placemen
 	}
 	for _, r := range waiting {
 		at(r.Until)
+		at(r.By)
 	}
 	return until
 }
@@ -290,7 +290,9 @@ func (q *Queue) statusDeadline(jobs []placement.Job, waiting map[string]placemen
 func (q *Queue) placementPlan(extra ...*Job) (placement.Plan, placementFacts) {
 	facts := q.placementSnapshot(planScope{}, extra...)
 	plan := placement.Place(facts.snapshot, q.clock)
-	maps.Copy(plan.Waiting, facts.waits)
+	for id, r := range facts.waits {
+		plan.Waiting[id] = r.Owned()
+	}
 	return plan, facts
 }
 
@@ -307,10 +309,10 @@ func (r planRead) hold(j *Job) *Hold {
 
 func (p *publishedPlan) hold(id string) *Hold {
 	if why, waiting := p.plan.Waiting[id]; waiting {
-		return planHold(why)
+		return planHold(why, p.at)
 	}
 	if n := p.order[id]; n > 0 {
-		return planHold(placement.Reason{Kind: placement.StartingSoon, Code: "starting", Machine: p.plan.Starts[n-1].Machine})
+		return startingHold(p.plan.Starts[n-1].Machine, p.facts, p.at)
 	}
 	return &Hold{Kind: "waiting_for_worker", Owner: ownerQueue, Reason: "not yet planned", Clears: "the next plan includes it", Next: "wait", code: "not_planned"}
 }
@@ -323,29 +325,39 @@ func (r planRead) age(now time.Time) (float64, bool) {
 	return max(0, now.Sub(r.plan.at).Seconds()), r.refreshing
 }
 
-// planKinds is the plan's table: each plan kind's public hold kind, who
-// acts next, what clears it and the one action.
-var planKinds = map[placement.Wait]holdKind{
-	placement.StartingSoon:    {ownerQueue, "waiting_for_worker", "the plan finds it room", "wait"},
-	placement.WaitingForRoom:  {ownerQueue, "waiting_for_room", "the plan finds it room", "wait"},
-	placement.Preparing:       {ownerQueue, "unprepared", "the worker finishes preparing software", "wait"},
-	placement.WaitingUpstream: {ownerProducer, "upstream", "the upstream job publishes verified output", "check the upstream job"},
-	placement.PausedByYou:     {ownerConsumer, "paused", "the pause expires or is lifted", "resume the job"},
-	placement.NeedsYou:        {ownerConsumer, "needs_you", "the plan finds it room", "fix the job and resubmit it"},
-	placement.NeedsOwner:      {ownerOperator, "needs_owner", "the plan finds it room", "turn the machine or card back on"},
-	placement.CannotRun:       {ownerConsumer, "no_eligible_host", "the plan finds it room", "change what the job needs, or add a machine that can run it"},
+// planHoldKinds is each plan kind's public hold kind.
+var planHoldKinds = map[placement.Wait]string{
+	placement.StartingSoon: "waiting_for_worker", placement.WaitingForRoom: "waiting_for_room", placement.Preparing: "unprepared",
+	placement.WaitingUpstream: "upstream", placement.PausedByYou: "paused", placement.NeedsYou: "needs_you",
+	placement.NeedsOwner: "needs_owner", placement.CannotRun: "no_eligible_host",
 }
 
-// planHold renders a plan reason through the plan's table: the plan's words
-// are the reason, its evidence the detail, its machine the scope.
-func planHold(r placement.Reason) *Hold {
-	row := planKinds[r.Kind]
-	h := holdKind{row.owner, string(r.Kind), row.clears, row.next}.hold(row.reason, r.Detail)
-	h.Scope, h.code = r.Machine, r.Code
+// planHold renders a plan reason: the plan's words are the reason, its
+// evidence the detail, its machine the scope, and its owner, clearing
+// condition and bound the hold's, judged at the plan's time.
+func planHold(r placement.Reason, at time.Time) *Hold {
+	h := &Hold{Kind: planHoldKinds[r.Kind], Scope: r.Machine, Owner: string(r.Owner), Reason: string(r.Kind), Clears: r.Clears,
+		Next: r.Next(), Detail: r.Detail, Defect: r.Broken(at), code: r.Code}
 	if !r.Until.IsZero() {
 		h.Expires = &r.Until
 	}
+	if !r.By.IsZero() {
+		h.By = &r.By
+	}
 	return h
+}
+
+// startingHold is a job the plan starts on the machine: the worker takes the
+// offer at its next check-in.
+func startingHold(machine string, facts placementFacts, at time.Time) *Hold {
+	r := placement.Reason{Kind: placement.StartingSoon, Code: "starting", Machine: machine,
+		Owner: placement.OwnerMycelium, Clears: "the worker takes the offer at its next check-in"}
+	for _, m := range facts.snapshot.Machines {
+		if m.ID == machine {
+			r.By = m.ReportBy
+		}
+	}
+	return planHold(r, at)
 }
 
 // pauseHold is a paused job's lifecycle hold, from its own pause record.
@@ -380,14 +392,14 @@ func pauseHold(j *Job) *Hold {
 }
 
 // Resolve's detached view owns both the inventory and the hypothetical plan.
-func hypotheticalHold(plan placement.Plan, id string) *Hold {
+func hypotheticalHold(plan placement.Plan, facts placementFacts, id string, at time.Time) *Hold {
 	if why, waiting := plan.Waiting[id]; waiting {
-		return planHold(why)
+		return planHold(why, at)
 	}
 	for _, start := range plan.Starts {
 		if start.Job == id {
-			return planHold(placement.Reason{Kind: placement.StartingSoon, Code: "starting", Machine: start.Machine})
+			return startingHold(start.Machine, facts, at)
 		}
 	}
-	return planHold(placement.Reason{Kind: placement.CannotRun, Code: "no_machine", Detail: "no machine can run it"})
+	return planHold(placement.Reason{Kind: placement.CannotRun, Code: "no_machine", Detail: "no machine can run it"}.Owned(), at)
 }

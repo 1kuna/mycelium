@@ -2606,7 +2606,14 @@
     },
     "Hold": {
       "properties": {
+        "by": {
+          "format": "date-time",
+          "type": "string"
+        },
         "clears": {
+          "type": "string"
+        },
+        "defect": {
           "type": "string"
         },
         "detail": {

@@ -8,10 +8,9 @@ import (
 )
 
 const (
-	idleMissingReport     = "missing_report"
-	idleStaleInventory    = "stale_inventory"
-	idleDisplacedCapture  = "displaced_capture"
-	idleAwaitingAdmission = "awaiting_admission"
+	idleMissingReport    = "missing_report"
+	idleStaleInventory   = "stale_inventory"
+	idleDisplacedCapture = "displaced_capture"
 )
 
 // idleSeries is a slot's JSON identity. Stored rows prefix it with
@@ -43,15 +42,19 @@ const (
 	slotProduction = "production"
 )
 
+// SlotRefusal is why a slot with demand isn't running it: the blocking
+// reason's code, and the rule that reason breaks when the idle time is a
+// defect (#2847).
 type SlotRefusal struct {
 	Activity  string             `json:"activity,omitempty"`
 	Predicate AdmissionPredicate `json:"predicate,omitempty"`
-	HoldKind  string             `json:"hold_kind,omitempty"`
+	Defect    string             `json:"defect,omitempty"`
 	Source    string             `json:"source,omitempty"`
 }
 
-// slotDemand is a job that uses the slot, and the plan's reason it isn't
-// starting on the slot's machine (empty when it fits there).
+// slotDemand is a job that uses the slot, and the reason it isn't running
+// there: its plan reason on the slot's machine, its own wait when it fits
+// there, or its pending offer there.
 type slotDemand struct {
 	job *Job
 	why placement.Reason
@@ -106,9 +109,11 @@ func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool,
 			continue
 		}
 		waiting = true
-		// The first typed refusal in stable job order names the slot's.
-		if predicate := AdmissionPredicate(d.why.Code); e.slot.Predicate == "" && predicate != "" {
-			e.slot, e.Reason = SlotRefusal{Predicate: predicate, Source: "placement"}, AdmissionPredicate(refusalCause(predicate))
+		// In stable job order, the first defect names the slot's refusal,
+		// else the first reason: the slot is idle legitimately only while
+		// every job that could use it waits legitimately.
+		if rule := d.why.Broken(now); e.slot.Predicate == "" || rule != "" && e.slot.Defect == "" {
+			e.slot, e.Reason = SlotRefusal{Predicate: AdmissionPredicate(d.why.Code), Defect: rule, Source: "placement"}, AdmissionPredicate(d.why.Code)
 			if !d.why.Until.IsZero() {
 				e.expire(d.why.Until)
 			}
@@ -121,9 +126,6 @@ func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool,
 		if busy {
 			e.State = cardBusyWorkWaiting
 		}
-		if e.Reason == "" {
-			e.Reason = idleAwaitingAdmission
-		}
 	case busy:
 		e.State = cardBusy
 	case paused:
@@ -135,7 +137,7 @@ func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool,
 }
 
 // AdmissionPredicate is a slot refusal's code: a policy hold below, or the
-// plan's reason code for the first waiting job.
+// blocking reason's code.
 type AdmissionPredicate string
 
 const (
@@ -146,34 +148,3 @@ const (
 	predicateSharedHostPressure AdmissionPredicate = "shared_host_pressure"
 	predicateStorageRoot        AdmissionPredicate = "storage_root"
 )
-
-// refusalCause is the family of a code the planner or its adapter emits.
-func refusalCause(p AdmissionPredicate) string {
-	switch p {
-	case "":
-		return ""
-	case "memory_capacity", "memory_pool_custody", "device_budget", "aggregate_host_allowance", "configured_host_allowance", "live_host_ram",
-		"live_host_growth", "live_gpu_memory", memoryWaitReason, "exploratory_capacity_unavailable", "custodian_ledger_read_failed",
-		"exploratory_host_memory_unavailable", "exploratory_memory_room":
-		return "memory"
-	case "aggregate_cpu_allowance", "shared_cpu_controller":
-		return "cpu"
-	case "disk_headroom":
-		return "scratch_disk"
-	case "shared_input_cache":
-		return "staging"
-	case predicateStorageRoot, "checkpoint", "checkpoint_root":
-		return "nas_storage"
-	case "environment_preparation", "cleanup", "release_pending", "startup_release", "attempt_release":
-		return "preparation"
-	case predicateMaintenance, predicateDeviceAdmission, "availability", predicateSharedHostPressure, hostMaintenanceJobHold:
-		return "drain_maintenance"
-	case checkpointTargetHold, "environment", "native_network", "tools", predicateSharedHostProfile:
-		return "target_portability"
-	case "production_admission", "reservation", hostAvoidanceHold, "local_device_reservation", "local_max_jobs":
-		return "fairness"
-	default:
-		// Preserve a new code verbatim until it can be assigned a family.
-		return string(p)
-	}
-}

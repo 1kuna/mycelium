@@ -33,10 +33,32 @@
   reason. Compact JSON carries `start_by`, `start_window`,
   `start_capacity_budget` and, when paused for capacity, `start_capacity_waiting`.
 - `myce status JOB_ID --json`: the job's `hold` (`kind`, `owner`, `reason`,
-  `clears`, `next`, `detail`, `expires`), its resource charges and their basis
+  `clears`, `next`, `detail`, `expires`, `by`, `defect`), its resource charges and their basis
   (`resources`, `memory_envelope`, `cpu_cores` with declared, learned and
   charged cores), `runtime`, `application_progress`, findings and attempt
   history. A field the queue doesn't return is unknown, not false.
+
+<a id="who-holds-a-wait"></a>
+
+### Who holds a wait
+
+Nothing waits without an owner. Every waiting job's hold names who acts next
+(`owner`) and what ends the wait (`clears`):
+
+- `consumer`: you, the submitter; `producer`: the job that makes a required
+  input; `operator`: the machine's owner or operator; `storage owner`;
+  `queue owner`: whoever sets project and fleet policy.
+- `other work`: work running or preparing on that machine holds the room the
+  job needs, or a higher-ranked job is promised it. It clears when that work
+  releases the room.
+- `queue`: Mycelium itself. Its hold also carries `by`, the time the wait
+  should clear, taken from a measurement: a release grace, the machine's next
+  check-in, or the expected start of the job ahead.
+
+`defect` is set when the wait breaks that rule: `unbounded` (Mycelium owns it
+and nothing it measured bounds it), `overdue` (its `by` has passed) or
+`unowned`. A job reads "can't run anywhere" only when every machine rules it
+out. A defect is Mycelium's to fix, not yours: report it with the job ID.
 
 On a Mac worker, `myce status` also reports a local route failure (for
 example a blocked Local Network permission) even when the queue is down.
@@ -90,12 +112,25 @@ reports or is confirmed gone.
 
 `myce status --sections idle` covers the last 168 hours. `idle.slots` gives each
 accelerator and CPU pool hours `busy`, `busy_with_work_waiting`,
-`idle_with_work_waiting`, `idle_no_demand`, `held` and `unknown`, with the
-cause of waiting where known (memory, CPU, disk, staging, storage,
-preparation, target, maintenance, fairness). Its totals are MY-52's first
-and third measures: `idle_card_hours_while_work_waited` and
-`non_production_gpu_busy_share`, the busy share of accelerator time outside
-production work.
+`idle_with_work_waiting`, `idle_no_demand`, `held` and `unknown`. A slot is
+idle while work waits when it has room and a job that could use it doesn't
+start there. That time is keyed by the code of the reason blocking the job,
+such as `memory`, `batch_turn` or `host_cooldown`. A job the plan starts
+elsewhere isn't waiting for the slot.
+
+Idle time while work waits is legitimate only while every such job waits
+under a reason another owner holds, or a Mycelium reason still inside its
+`by` ([who holds a wait](#who-holds-a-wait)). Everything else is a defect.
+MY-52's first measure is `defect_card_hours_while_work_waited`, with
+`defect_hours_by_code` naming the blocking reasons;
+`idle_card_hours_while_work_waited` is all idle time while work waited. Each
+slot shows `current_reason` and, for a defect, `current_defect`. MY-52's third
+measure is `non_production_gpu_busy_share`, the busy share of accelerator time
+outside production work.
+
+A defect that is still there after the machine's next fresh check-in opens an
+`idle_while_waiting` health alert for the slot. The alert names the blocking
+code and closes when the slot runs work or waits legitimately.
 
 ## Attempt publication timings
 

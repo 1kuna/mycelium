@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"mycelium/internal/placement"
 )
@@ -103,3 +104,13 @@ func (q *Queue) deadEnd(plan placement.Plan, j *Job) (placement.Reason, bool) {
 }
 
 const deadEndWait = "dead_end_wait"
+
+// reportBy is when the machine's next check-in is due from its measured
+// cadence: the time a wait for a fresh reading or a release should clear.
+func (q *Queue) reportBy(m *Machine) time.Time {
+	arrival, _ := q.workerArrival(m, true)
+	if arrival.IsZero() {
+		return time.Time{}
+	}
+	return arrival.Add(q.workerArrivalAllowance(m))
+}

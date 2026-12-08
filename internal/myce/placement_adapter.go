@@ -147,6 +147,7 @@ func (q *Queue) placementMachine(m *Machine, now time.Time) placement.Machine {
 		Disabled: q.maintenanceBlocked(host) || m.Recovering || availabilityBlocked(m) || workerMemoryHold(m) != nil ||
 			q.fleetTakeoverFence(host) || q.hostHygieneReason(m) != "" || m.CPUCapacityReason != "" || q.startupReleaseHold(host).Kind != "",
 		Silent:     q.unreported[m.ID] || q.workerSuspect(m, now),
+		ReportBy:   q.reportBy(m),
 		Dedicated:  !ownerGated(m),
 		Builder:    m.EnvironmentBuilder && q.sharedFilesReady(),
 		SharedHost: policy.SharedHost != nil,
@@ -493,7 +494,8 @@ func (q *Queue) queueWait(j *Job) (placement.Reason, bool) {
 
 // holdWait carries a queue-core hold in the planner's vocabulary.
 func holdWait(h *Hold) placement.Reason {
-	r := placement.Reason{Kind: placement.NeedsOwner, Code: h.Kind, Detail: strings.TrimSpace(strings.Trim(h.Reason+": "+h.Detail, ": "))}
+	r := placement.Reason{Kind: placement.NeedsOwner, Code: h.Kind, Owner: placement.Owner(h.Owner), Clears: h.Clears,
+		Detail: strings.TrimSpace(strings.Trim(h.Reason+": "+h.Detail, ": "))}
 	if h.Expires != nil {
 		r.Until = *h.Expires
 	}
@@ -621,11 +623,13 @@ func (q *Queue) placementJob(j *Job, machines []*Machine, releasedMove bool, now
 		pj.SetupOnDevice = s.extensionJob() && !s.Needs.cpuOnly()
 		pj.Barred = map[string]placement.Reason{}
 		pj.Routes = map[string]map[string]placement.TargetFacts{}
+		pj.Estimates = map[string]placement.Estimate{}
 		for _, m := range machines {
 			if why, barred := q.placementBar(j, m); barred {
 				pj.Barred[m.ID] = why
 				continue
 			}
+			pj.Estimates[m.ID] = q.estimate(j, m)
 			routes := map[string]placement.TargetFacts{}
 			for _, view := range q.barViews(j, m) {
 				device := ""
@@ -1016,7 +1020,9 @@ func (q *Queue) placementBar(j *Job, m *Machine) (placement.Reason, bool) {
 	}
 	for _, c := range j.Copies {
 		if c.ProcessID != "" && !c.ReleaseConfirmed && q.executionHost(c.Machine) == hostID(m) && c.Attempt != j.Attempt {
-			return bar(placement.StartingSoon, "attempt_release", "waiting for the previous attempt here to release")
+			r, _ := bar(placement.StartingSoon, "attempt_release", "waiting for the previous attempt here to release")
+			r.By = q.reportBy(m)
+			return r, true
 		}
 	}
 	return placement.Reason{}, false
@@ -1075,7 +1081,7 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, string) {
 		return hold(newHold("storage_root", why))
 	}
 	if why := q.diskHeadroomReason(c, m); why != "" {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: "disk_headroom", Machine: m.ID, Detail: why}, ""
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "disk_headroom", Machine: m.ID, Owner: placement.OwnerMycelium, Clears: "the worker frees disk above its floor", Detail: why}, ""
 	}
 	if h := q.checkpointTargetAdmission(c, m); h != nil {
 		return hold(h)
@@ -1087,7 +1093,7 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, string) {
 	// waits for a reading taken after that release (launchCapacityBlocked),
 	// and its own RAM gate must hold the earlier attempt's charge.
 	if q.launchCapacityBlocked(c, m) || q.workerRAMGate(c, m) != nil {
-		return placement.Reason{Kind: placement.WaitingForRoom, Code: "launch_refused", Machine: m.ID, Detail: "the worker refused a launch here for want of free memory; waiting for a new reading"}, ""
+		return placement.Reason{Kind: placement.WaitingForRoom, Code: "launch_refused", Machine: m.ID, By: q.reportBy(m), Detail: "the worker refused a launch here for want of free memory; waiting for a new reading"}, ""
 	}
 	if !q.checkpointReady(c, m) {
 		return placement.Reason{Kind: placement.NeedsOwner, Code: "checkpoint_root", Machine: m.ID, Detail: "waiting for NAS checkpoint storage"}, ""
@@ -1102,7 +1108,7 @@ func (q *Queue) viewBar(c *Job, m *Machine) (placement.Reason, string) {
 		return placement.Reason{Kind: placement.NeedsOwner, Code: cpuIsolationUnavailable, Machine: m.ID, Detail: cpuTargetReason(m)}, ""
 	}
 	if why := sharedInputCacheReason(c.Spec, m, false); why != "" {
-		return placement.Reason{Kind: placement.NeedsOwner, Code: "shared_input_cache", Machine: m.ID, Detail: why}, ""
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "shared_input_cache", Machine: m.ID, Owner: placement.OwnerMycelium, Clears: "the worker frees room for the shared inputs", Detail: why}, ""
 	}
 	if r := q.blockedEnvironmentReport(c, m); r != nil {
 		return failedPreparation(r, m.ID), r.Key

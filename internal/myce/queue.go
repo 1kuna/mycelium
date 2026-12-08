@@ -1322,6 +1322,7 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		q.usageFlush = true
 		return q.withoutQueueMutex(func() error {
 			q.detectRemainingHealth()
+			q.detectIdleDefects()
 			q.detectHealth()
 			return nil
 		})

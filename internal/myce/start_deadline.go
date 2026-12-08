@@ -233,7 +233,7 @@ func (q *Queue) expireStartDeadline(j *Job, now time.Time) {
 		}
 	}
 	q.touchJob(j.ID)
-	reason := holdReason(planHold(plan.Waiting[j.ID]))
+	reason := holdReason(planHold(plan.Waiting[j.ID], now))
 	if j.State != "queued" {
 		reason = "waiting for command start"
 	}
