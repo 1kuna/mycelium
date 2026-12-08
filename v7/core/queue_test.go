@@ -421,6 +421,9 @@ func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
 	j := e.submit(s)
 	r := e.start("m1", "s1")
 	e.reopen() // the queue process stopped mid-flight
+	if v, _ := e.q.View(e.ctx); len(v.Machines) != 1 || v.Machines[0].Silent {
+		t.Fatalf("machine silent before the restart grace: %+v", v.Machines) // seen live: alerts for every machine
+	}
 	e.clock.Advance(30 * time.Second)
 	e.tick()
 	if got := e.job(j.ID); got.State != contract.StateRunning || got.Losses != 0 {

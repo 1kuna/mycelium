@@ -120,12 +120,16 @@ func compare(a, b string) int {
 func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
 	elapsed := now.Sub(m.lastSeen)
 	allowance := m.allowance()
+	silentAfter := m.period + m.period/2
 	if m.lastSeen.IsZero() {
+		// Not heard from since the queue opened: workers get the restart
+		// grace to report before the machine counts as silent.
 		elapsed, allowance = now.Sub(q.openedAt), max(allowance, q.cfg.RestartGrace)
+		silentAfter = allowance
 	}
 	v := contract.MachineView{
 		ID: m.rec.ID, Session: m.rec.Session, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
-		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > m.period+m.period/2, Allowance: allowance,
+		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > silentAfter, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running,
 	}
 	if v.Off == "" && m.rec.Leaving {
