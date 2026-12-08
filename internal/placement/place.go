@@ -261,7 +261,7 @@ func (p *pass) place(j *Job, plan *Plan) {
 			if (!capped || rt.prepare) && (best == nil || p.better(j, rt, best, false)) {
 				best = rt
 			}
-		} else if why.Kind == "" || weight(reason.Kind) > weight(why.Kind) {
+		} else if nearer(reason, why) {
 			why = reason
 		}
 	}
@@ -295,6 +295,23 @@ func (p *pass) place(j *Job, plan *Plan) {
 		why = fenced
 	}
 	plan.Waiting[j.ID] = why
+}
+
+// nearer reports whether a job's reason on one machine, a, is nearer its
+// start than b: a weightier kind, or between equals, a machine whose hardware
+// runs the job over one without it (a "can't run anywhere" names the machine
+// that could, and what it lacks).
+func nearer(a, b Reason) bool {
+	if b.Kind == "" || weight(a.Kind) != weight(b.Kind) {
+		return b.Kind == "" || weight(a.Kind) > weight(b.Kind)
+	}
+	return b.lacksHardware() && !a.lacksHardware()
+}
+
+// lacksHardware is a machine views rules out before any route: another
+// pin, OS or architecture, isolation or accelerator.
+func (r Reason) lacksHardware() bool {
+	return r.Kind == CannotRun && slices.Contains([]string{"pin", "target", "isolation", "backend"}, r.Code)
 }
 
 func weight(k Wait) int {
@@ -650,15 +667,17 @@ func (p *pass) shape(j *Job, rt *route, count int, preserves func(*route) Reason
 	if m.Cores > 0 && rt.cores > m.Cores {
 		return nil, cannot("cores", m.ID, "needs more cores than it has")
 	}
-	// R5: a raised size is capped at the pool's reach, the largest pool on
-	// this platform. A reach no larger than what the raise doubled can't
-	// do better, so the job waits for a larger pool.
+	// R5: a raise past the reach, the largest pool on this platform, asks
+	// for a whole pool. A reach no larger than what the raise doubled can't
+	// do better, so the job waits for a larger pool. Otherwise the job takes
+	// a pool alone, from at least what it reached, and is charged all the
+	// room it finds there: a pool's free room never reaches its capacity.
 	if from := rt.size.raisedFrom; from > 0 {
 		if reach := p.reach(rt); rt.size.ram > reach {
 			if reach <= from {
 				return nil, cannot("memory_capacity", m.ID, "it reached "+trim(from)+" GiB, the largest pool holds "+trim(reach))
 			}
-			rt.size.ram = reach
+			rt.size.ram, rt.size.prior, rt.size.whole, rt.size.evidence = from, max(rt.size.prior, from), true, "reach"
 		}
 	}
 	if need := max(rt.minRAM, known(rt.size.ram, rt.size.ramKnown)); need > m.RAM.Capacity {
@@ -703,7 +722,7 @@ func (p *pass) shape(j *Job, rt *route, count int, preserves func(*route) Reason
 	// Pool custody (poolCustodyConflicts): a first CUDA run on unified memory,
 	// or a measured Mac offer at the 64 KiB floor, holds the pool alone; a
 	// hard floor or a prior peak sizes it beside others.
-	rt.alone = n.Exclusive == "host" || rt.backend == "cuda" && rt.unified && !rt.probe && !rt.size.ramKnown && rt.size.prior == 0 && j.UnifiedProductionFloor == 0 ||
+	rt.alone = n.Exclusive == "host" || rt.size.whole || rt.backend == "cuda" && rt.unified && !rt.probe && !rt.size.ramKnown && rt.size.prior == 0 && j.UnifiedProductionFloor == 0 ||
 		rt.measured && m.OS == "darwin" && !rt.size.ramKnown && max(rt.minRAM, rt.size.prior) <= minimumRAM
 	switch until := n.AvoidUntil[m.ID]; {
 	case m.Gone:
@@ -883,6 +902,12 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 	}
 	slack := r.capped()
 	switch {
+	case rt.size.whole:
+		need := max(rt.size.ram, rt.minRAM)
+		if slack <= need {
+			return nil, waitFor("memory", m.ID, need, slack, "GiB")
+		}
+		rt.ram = slack
 	case rt.size.ramKnown:
 		// A declared floor beats a learned size (applyMinimum).
 		need := max(rt.size.ram, rt.minRAM)

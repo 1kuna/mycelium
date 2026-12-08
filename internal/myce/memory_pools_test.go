@@ -323,3 +323,18 @@ func TestUnifiedBackfillKeepsHighestRankedRAMTurn(t *testing.T) {
 		t.Fatalf("exclusive backfill %s was offered beside the head; candidate %s", got.ID, small.ID)
 	}
 }
+
+// #2829: a raise past the largest pool was charged the pool's free room and
+// its launch needed all of it again; the worker's next read was a little
+// lower, five times. It launches from what it reached, as a first run does.
+func TestReachChargeLaunchesFromWhatItReached(t *testing.T) {
+	pools := MemoryPools{KeepGB: 4.4, RAM: memoryPoolEstimate{TypicalGB: 113.41, ChargeGB: 113.41, PriorPeakGB: 62.93,
+		Learned: true, Evidence: memoryEstimateEvidence{Level: "reach"}}}
+	m := &Machine{}
+	if err := (HostRAMGate{RawGB: 117.74}).check(m, pools, true); err != nil {
+		t.Fatalf("refused a whole-pool launch with room for what it reached: %v", err)
+	}
+	if err := (HostRAMGate{RawGB: 60}).check(m, pools, true); err == nil {
+		t.Fatal("launched below what it reached")
+	}
+}
