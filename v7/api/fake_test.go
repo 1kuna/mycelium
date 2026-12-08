@@ -324,6 +324,7 @@ func (fakeBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) 
 }
 func (fakeBlobs) Put(context.Context, io.Reader, contract.FileRef) error { return nil }
 func (fakeBlobs) Remove(context.Context, contract.FileRef) error         { return nil }
+func (fakeBlobs) Expired(context.Context, contract.FileRef) (bool, error) { return false, nil }
 func (fakeBlobs) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Blobs", r.Method+" "+r.URL.Path)

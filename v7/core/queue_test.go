@@ -307,6 +307,64 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	}
 }
 
+// A finished fan-out's cancellation status says whether its machines were
+// released from the parent's own row: it reads no piece rows under the
+// queue lock, however many pieces it had. The piece rows are deleted here
+// to prove nothing reads them.
+func TestFinishedFanOutCancellationReadsNoPieceRows(t *testing.T) {
+	e := newEnv(t)
+	fan := func() contract.Job {
+		s := spec("split")
+		s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+		return e.submit(s)
+	}
+	forget := func(ids ...string) {
+		if _, err := e.q.db.Write(func(tx *store.Tx) error {
+			for _, id := range ids {
+				if err := tx.Delete(store.Jobs, id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := func(id string) string {
+		t.Helper()
+		j := e.job(id)
+		if j.State != contract.StateCancelled || j.Cancellation == nil || j.Cancellation.Release == nil {
+			t.Fatalf("%s: %+v", id, j)
+		}
+		return *j.Cancellation.Release
+	}
+
+	ran := fan()
+	r := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Cancel(e.ctx, ran.ID); err != nil {
+		t.Fatal(err)
+	}
+	forget(e.job(ran.ID).FanOut.Children...)
+	if got := release(ran.ID); got != "confirmed" {
+		t.Fatalf("a fan-out whose piece ran: release %s", got)
+	}
+
+	never := fan()
+	if _, err := e.q.Cancel(e.ctx, never.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := release(never.ID); got != "not_applicable" {
+		t.Fatalf("a fan-out cancelled before any piece started: release %s", got)
+	}
+	e.reopen()
+	if got := release(ran.ID); got != "confirmed" {
+		t.Fatalf("after reopening: release %s", got)
+	}
+}
+
 func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
 	e := newEnv(t)
 	prod := spec("p")
@@ -637,6 +695,67 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 	stored(ref(7))
 	if err := race(false, result); err != nil || e.job(r.Job).State != contract.StateSucceeded {
 		t.Fatalf("result sent again: %v", err)
+	}
+}
+
+// A sweep can run to its end between a worker's upload and its report:
+// the bytes are gone and the condemnation over before the report captures
+// the fence. The worker still has the files, so the report is refused as
+// retryable (it uploads them again) and never for good. A report naming
+// bytes the store never had stays refused for good. A reuse of stored
+// bytes that races the condemnation is refused the same way, and once the
+// removal ends it finds nothing stored and the sender uploads.
+func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	e.submit(s)
+	r := e.start("m1", "s1")
+	sweep := func(refs ...contract.FileRef) {
+		for _, f := range refs {
+			e.blobs.add(f)
+			e.q.FileStored(e.ctx, f)
+		}
+		e.clock.Advance(73 * time.Hour)
+		if got, _ := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour)); len(got) != len(refs) {
+			t.Fatalf("condemned %v", got)
+		}
+		// A sender reusing the bytes now is told to come back.
+		if ok, err := e.q.FileReused(e.ctx, refs[0]); ok || code(err) != contract.CodeFileStoreBusy {
+			t.Fatalf("reuse during the removal: %v %v", ok, err)
+		}
+		e.blobs.expire(refs...)
+		e.q.CondemnFiles(e.ctx, time.Time{})
+		if ok, err := e.q.FileReused(e.ctx, refs[0]); ok || err != nil {
+			t.Fatalf("reuse after the removal: %v %v", ok, err)
+		}
+	}
+	save := func() error {
+		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
+		return err
+	}
+	sweep(ref(8), ref(9))
+	if err := save(); code(err) != contract.CodeFileStoreBusy {
+		t.Fatalf("checkpoint after its files were swept: %v", err)
+	}
+	e.blobs.add(ref(8), ref(9))
+	if err := save(); err != nil {
+		t.Fatalf("checkpoint uploaded again: %v", err)
+	}
+	result := func() error {
+		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
+	}
+	if err := result(); code(err) != contract.CodeArtifactUnknown {
+		t.Fatalf("result naming bytes never stored: %v", err)
+	}
+	sweep(ref(7))
+	if err := result(); code(err) != contract.CodeFileStoreBusy || e.job(r.Job).State.Terminal() {
+		t.Fatalf("result after its output was swept: %v", err)
+	}
+	e.blobs.add(ref(7))
+	if err := result(); err != nil || e.job(r.Job).State != contract.StateSucceeded {
+		t.Fatalf("result uploaded again: %v", err)
 	}
 }
 

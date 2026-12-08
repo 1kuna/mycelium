@@ -208,11 +208,15 @@ func (q *Queue) SetSetting(ctx context.Context, key string, value []byte) error 
 	return err
 }
 
-// SetReceiver registers a project's completion receiver.
+// SetReceiver registers a project's completion receiver. Each registration
+// is new, at the same URL too: its owner fixed the receiver and proved it
+// with a canary, so completions parked against the earlier one are owed
+// again. The write is a "receiver" event, which wakes delivery.
 func (q *Queue) SetReceiver(ctx context.Context, project, name string, r contract.Receiver) error {
 	if project == "" || name == "" || r.URL == "" {
 		return fieldErr(contract.CodeRequestInvalid, "receiver", "a receiver has a project, a name and a URL")
 	}
+	r.Registration = newID()
 	return q.write(func(tx *store.Tx) error { return tx.Put(store.Receivers, project+"/"+name, r) })
 }
 
@@ -412,6 +416,35 @@ func atoi64(s string) int64 {
 }
 
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
+
+// FileReused is a sender's reuse of stored bytes in place of an upload. It
+// names them like a commit does, so their retention age starts again and a
+// sweep scanning the index keeps them. The bytes are checked outside the
+// lock and the fence inside it: bytes retention condemned, or whose
+// condemnation changed during the check, are refused as retryable, and the
+// sender's retry after the removal finds them gone and uploads them. It
+// reports false when the bytes are not stored.
+func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, error) {
+	if q.cfg.Blobs == nil {
+		return false, nil
+	}
+	q.mu.Lock()
+	epoch := q.epoch
+	q.mu.Unlock()
+	ok, err := q.cfg.Blobs.Stat(ctx, ref)
+	if err != nil || !ok {
+		return false, err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
+		return false, err
+	}
+	return true, q.tx(func(w *txn) error {
+		w.see = append(w.see, ref)
+		return nil
+	})
+}
 
 // FileStored indexes bytes the store just placed, so an upload no job ever
 // names is condemned after retention too. It leaves a condemnation in place:

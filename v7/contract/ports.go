@@ -95,7 +95,7 @@ type View struct {
 type Event struct {
 	Seq      uint64    `json:"seq"`
 	At       time.Time `json:"at"`
-	Kind     string    `json:"kind"` // job | machine | alert | policy
+	Kind     string    `json:"kind"` // job | machine | alert | policy | receiver
 	Job      string    `json:"job,omitempty"`
 	State    JobState  `json:"state,omitempty"`
 	Revision uint64    `json:"revision,omitempty"`
@@ -104,6 +104,10 @@ type Event struct {
 
 type Receiver struct {
 	URL string `json:"url"`
+	// Registration is set by the queue on every successful registration,
+	// the same URL included: completions that ran out of attempts against
+	// an earlier registration are delivered again to this one.
+	Registration string `json:"registration,omitempty"`
 }
 
 type HostOff struct {
@@ -139,6 +143,8 @@ type ParityApproval struct {
 // disk I/O and are never called under the queue lock.
 type Blobs interface {
 	Stat(ctx context.Context, ref FileRef) (bool, error)
+	// Expired: retention removed these bytes and nothing stored them again.
+	Expired(ctx context.Context, ref FileRef) (bool, error)
 	Open(ctx context.Context, ref FileRef) (io.ReadCloser, error)
 	Put(ctx context.Context, r io.Reader, ref FileRef) error // verifies size and SHA-256
 	Remove(ctx context.Context, ref FileRef) error           // retention sweep only
