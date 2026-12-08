@@ -132,24 +132,28 @@ func IsTLSIdentityError(err error) bool {
 	return false
 }
 
-// DownloadFileAtomically verifies one referenced blob before replacing dest.
+// DownloadFileAtomically verifies one referenced blob before publishing it at
+// dest. An interrupted download resumes from its partial file, which is named
+// for the blob so a different file never resumes from it.
 func (c Client) DownloadFileAtomically(ctx context.Context, ref FileRef, dest string) error {
+	if !validPin(ref.SHA256) {
+		return errors.New("file reference needs a SHA-256 digest")
+	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(dest), ".myce-result-*")
+	partial := dest + "." + ref.SHA256[:16] + ".myce-partial"
+	if err := c.DownloadFile(ctx, ref, partial); err != nil {
+		return err
+	}
+	if err := os.Rename(partial, dest); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(dest))
 	if err != nil {
 		return err
 	}
-	temporary := f.Name()
-	defer os.Remove(temporary)
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = c.DownloadFile(ctx, ref, temporary); err != nil {
-		return err
-	}
-	return os.Rename(temporary, dest)
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 // jobPrefixLength is the shortest job ID prefix the queue resolves.
