@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"mycelium/v7/contract"
@@ -35,9 +34,7 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 	if !validRepo(m.Repo) || len(m.Revision) != 40 || strings.Trim(m.Revision, "0123456789abcdef") != "" {
 		return "", 0, fail("input_staging", "not_found", "model_snapshot_revision", errors.New("a snapshot names a repository and a full commit"))
 	}
-	selected := append([]string(nil), m.Files...)
-	sort.Strings(selected)
-	key := "trees/" + identity(append([]string{"model", m.Repo, m.Revision}, selected...)...)
+	key := contract.ModelKey(m)
 	if err := s.use(key, dir); err != nil {
 		return "", 0, err
 	}

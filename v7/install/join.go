@@ -107,7 +107,7 @@ func Handlers(q contract.Queue, signingKey []byte, token string) (join, fleet ht
 			return
 		}
 		inv := Invitation{Ticket: ticket, Fingerprint: pin}
-		if raw, err := q.Setting(r.Context(), SettingRelease); err == nil && len(raw) > 0 {
+		if raw, err := q.Setting(r.Context(), contract.SettingRelease); err == nil && len(raw) > 0 {
 			inv.Release = new(Release)
 			json.Unmarshal(raw, inv.Release)
 		}
@@ -267,7 +267,7 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	s.Node.Queue, s.Fingerprint, s.Token = addr, *pin, token
+	s.Node.Queue, s.Node.Fingerprint, s.Token = addr, *pin, token
 	if err := s.Apply(ctx); err != nil {
 		return err
 	}

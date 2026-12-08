@@ -63,7 +63,7 @@ func baseEnv(environ []string) map[string]string {
 }
 
 // jobEnv is the final environment of one attempt's command.
-func jobEnv(environ []string, l *contract.Launch, d contract.AttemptDirs, act contract.Activation, devices []contract.Device, machine string) map[string]string {
+func jobEnv(environ []string, l *contract.Launch, d contract.AttemptDirs, act contract.Activation, inputs map[string]string, devices []contract.Device, machine string) map[string]string {
 	env := baseEnv(environ)
 	for k, v := range l.Env {
 		env[k] = v
@@ -89,7 +89,7 @@ func jobEnv(environ []string, l *contract.Launch, d contract.AttemptDirs, act co
 		contract.EnvProgressFile:  progressFile(d),
 		"TMPDIR":                  d.Tmp,
 	}
-	if l.Resumable {
+	if l.CheckpointPolicy == "local_files" {
 		job[contract.EnvCheckpointProt] = contract.CheckpointProtocolFiles
 	}
 	if l.Interruption > 0 {
@@ -101,16 +101,8 @@ func jobEnv(environ []string, l *contract.Launch, d contract.AttemptDirs, act co
 	if act.Dir != "" {
 		job[contract.EnvEnvironmentDir] = act.Dir
 	}
-	for name := range l.SharedInputs {
-		job[contract.EnvInputPrefix+envName(name)] = inputBinding(d.Work, "inputs", name)
-	}
-	for name := range l.Models {
-		job[contract.EnvModelPrefix+envName(name)] = inputBinding(d.Work, "models", name)
-	}
-	for _, s := range l.Sidecars {
-		if s.Port != nil {
-			job[contract.EnvSidecarPrefix+envName(s.Name)+"_PORT"] = strconv.Itoa(*s.Port)
-		}
+	for k, v := range inputs { // MYCE_INPUT_* and MYCE_MODEL_*; the runtime adds MYCE_SIDECAR_*
+		job[k] = v
 	}
 	for k, v := range job {
 		env[k] = v
@@ -138,16 +130,4 @@ func deviceName(platform string) string {
 		return "mps"
 	}
 	return "cpu"
-}
-
-func envName(name string) string {
-	return strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z':
-			return r - 'a' + 'A'
-		case r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-			return r
-		}
-		return '_'
-	}, name)
 }

@@ -159,10 +159,7 @@ func TestEntryKeysMatchR677(t *testing.T) {
 			if !slices.Equal(uploads, want.Uploads) {
 				t.Fatalf("uploads %v, r6.77 %v", uploads, want.Uploads)
 			}
-			x, err := FrozenExtension(sub.Receipt)
-			if err != nil {
-				t.Fatal(err)
-			}
+			x := sub.Extension
 			if (x != nil || want.ExtensionDigest != "") && (x == nil || x.Digest != want.ExtensionDigest || x.Version != want.ExtensionVersion) {
 				t.Fatalf("extension %+v, r6.77 %s %s", x, want.ExtensionVersion, want.ExtensionDigest)
 			}

@@ -129,6 +129,14 @@ func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides)
 		}
 	}
 	sub := contract.Submission{Spec: r.Spec, LocalInputs: map[string]string{}, Receipt: filepath.Join(dir, "receipt.json")}
+	// A variant entry's extension is frozen beside its receipt; the CLI
+	// registers it before the submit names its digest.
+	var x contract.Extension
+	if err := readJSON(filepath.Join(dir, "extension.json"), &x); err == nil {
+		sub.Extension = &x
+	} else if !os.IsNotExist(err) {
+		return contract.Submission{}, err
+	}
 	for name, file := range r.Uploads {
 		if name == "files/.myce-source.tar" {
 			sub.Source = filepath.Join(dir, file)
@@ -164,17 +172,6 @@ func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt
 		return receipt{}, err
 	}
 	return r, syncDir(receipts)
-}
-
-// FrozenExtension reads the extension a variant entry's receipt registers
-// before its submit, or nil for a plain entry.
-func FrozenExtension(receiptPath string) (*contract.Extension, error) {
-	var x contract.Extension
-	err := readJSON(filepath.Join(filepath.Dir(receiptPath), "extension.json"), &x)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	return &x, err
 }
 
 // lockWait bounds a wait behind another local preparation, so a hung holder

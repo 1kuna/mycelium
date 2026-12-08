@@ -2,9 +2,7 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"path"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -20,9 +18,6 @@ var (
 	classes      = []string{"production", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
 	platforms    = []string{"cuda", "xpu", "metal", "cpu", "fake"}
 )
-
-// NotifySetting prefixes the setting that holds a job's --notify target.
-const NotifySetting = "completion_target/"
 
 // piecePrefix names a piece's own stored files in a fan-out spec.
 const piecePrefix = ".myce-pieces/"
@@ -80,11 +75,6 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		}
 		j := q.newJob(w, spec, fp, r.NotifyTarget)
 		id = j.ID
-		if r.NotifyTarget != "" {
-			// The completion target, read by package api's delivery.
-			target, _ := json.Marshal(r.NotifyTarget)
-			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Settings, NotifySetting+id, json.RawMessage(target)) })
-		}
 		if spec.SubmissionKey != "" {
 			w.extra = append(w.extra, func(tx *store.Tx) error {
 				return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: id})
@@ -284,7 +274,7 @@ func (q *Queue) checkProducer(s contract.Spec) error {
 // prepare folds, normalizes and validates a submitted spec and returns it
 // with its submission fingerprint. It reads nothing but the spec.
 func prepare(s contract.Spec) (contract.Spec, string, error) {
-	if err := fold(&s); err != nil {
+	if err := s.FoldAdvanced(nil); err != nil {
 		return s, "", err
 	}
 	if err := normalizeClass(&s); err != nil {
@@ -294,80 +284,6 @@ func prepare(s contract.Spec) (contract.Spec, string, error) {
 		return s, "", err
 	}
 	return s, store.Fingerprint(s), nil
-}
-
-// fold moves `advanced:` onto the flat spec fields (MY-54). A field set in
-// both places with different values is refused.
-func fold(s *contract.Spec) error {
-	a := s.Advanced
-	s.Advanced = nil
-	if a == nil {
-		return nil
-	}
-	flat := reflect.ValueOf(s).Elem()
-	nested := reflect.ValueOf(a).Elem()
-	for i := range nested.NumField() {
-		f := nested.Type().Field(i)
-		v := nested.Field(i)
-		if f.Name == "Pin" || f.Name == "Exclusive" || v.IsZero() {
-			continue
-		}
-		target := flat.FieldByName(f.Name)
-		if !target.IsValid() {
-			return errorf("advanced.%s has no spec field", f.Name)
-		}
-		if !target.IsZero() && !reflect.DeepEqual(target.Interface(), v.Interface()) {
-			key, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			return fieldErr("job_spec_invalid", key, key+" is set at top level and under advanced with different values; keep only advanced."+key)
-		}
-		target.Set(v)
-	}
-	switch a.Exclusive {
-	case "":
-	case "device":
-		s.ExclusiveDevice = true
-	default:
-		// The spec has no stored form for a whole-host exclusive yet.
-		return fieldErr("job_spec_invalid", "exclusive", "advanced.exclusive must be device")
-	}
-	if p := a.Pin; p != nil {
-		if strings.TrimSpace(p.Reason) == "" {
-			return fieldErr("job_placement_invalid", "pin", "advanced.pin needs a reason")
-		}
-		key, n := "", 0
-		for k, v := range map[string]string{"host": p.Host, "device": p.Device, "target": p.Target} {
-			if v != "" {
-				key, n = k, n+1
-			}
-		}
-		if n != 1 {
-			return fieldErr("job_placement_invalid", "pin", "advanced.pin names exactly one of host, device or target")
-		}
-		switch key {
-		case "host":
-			s.AllowedMachines = []string{p.Host}
-		case "device":
-			gpu := contract.GPUSelection{}
-			if s.Needs.GPU != nil {
-				gpu = *s.Needs.GPU
-			}
-			gpu.Devices = []string{p.Device}
-			s.Needs.GPU = &gpu
-		case "target":
-			parts := strings.Split(p.Target, "/")
-			if len(parts) != 3 {
-				return fieldErr("job_placement_invalid", "pin", "a target pin is os/arch/platform")
-			}
-			s.Targets = []contract.ExecutionTarget{{OS: parts[0], Arch: parts[1], Platform: parts[2]}}
-		}
-		reasons := map[string]string{}
-		for k, v := range s.RequirementReasons {
-			reasons[k] = v
-		}
-		reasons[key] = p.Reason
-		s.RequirementReasons = reasons
-	}
-	return nil
 }
 
 func normalizeClass(s *contract.Spec) error {

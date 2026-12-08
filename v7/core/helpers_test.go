@@ -2,6 +2,9 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -128,7 +131,7 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{t: t, clock: contract.NewFakeClock(t0), blobs: &fakeBlobs{have: map[string]bool{}}, planner: &fakePlanner{}, ctx: context.Background()}
 	e.cfg = Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
-		Variants: cpuVariants, FileRetention: DefaultFileRetention, RestartGrace: time.Minute}
+		Variants: cpuVariants, Register: register, FileRetention: DefaultFileRetention, RestartGrace: time.Minute}
 	e.open()
 	return e
 }
@@ -244,4 +247,13 @@ func (e *env) stored(id string) store.Job {
 	e.q.mu.Lock()
 	defer e.q.mu.Unlock()
 	return *e.q.lookup(id)
+}
+
+// register stands in for env.Register: a digest over the extension.
+func register(e contract.Extension) (contract.Extension, error) {
+	e.Digest = ""
+	data, _ := json.Marshal(e)
+	sum := sha256.Sum256(data)
+	e.Digest = hex.EncodeToString(sum[:])
+	return e, nil
 }

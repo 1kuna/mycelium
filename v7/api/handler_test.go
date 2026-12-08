@@ -87,7 +87,6 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "HEAD", path: "/api/files/blobs/" + sha}, status: 200},
 		{call: call{method: "POST", path: "/api/files/preflight", body: `{}`}, status: 200},
 		{call: call{method: "POST", path: "/api/files/input-claims", body: `{"project":"p","file":{"sha256":"` + sha + `","size_bytes":3}}`}, status: 200},
-		{call: call{method: "POST", path: "/api/files/input-claims", body: `{"project":"","file":{"sha256":"x","size_bytes":3}}`}, status: 400, code: "job_spec_invalid"},
 		{call: call{method: "GET", path: "/api/files/checkpoint/resume/" + sha}, status: 200},
 		{call: call{method: "PUT", path: "/api/policy", body: `{"expected_revision":3,"yaml":"tiers: []"}`}, status: 409, code: "policy_revision_conflict", example: "error-policy-revision.json"},
 		{call: call{method: "PUT", path: "/api/policy", body: `{"yaml":"tiers: []"}`}, status: 400, code: "policy_invalid"},

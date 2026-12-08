@@ -1,121 +1,46 @@
 package worker
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"mycelium/v7/contract"
 )
 
-// The worker's half of the checkpoint folder (spec §3.5): restore the newest
-// accepted generation before launch, and read the newest local one for the
-// check-in report. Publishing belongs to the Publisher.
+// The worker's half of the checkpoint folder (spec §3.5): read the newest
+// local generation for the check-in report. Restoring and publishing belong
+// to the Publisher.
 
 // markerLimit is the helper's own bound on generation.json.
 const markerLimit = 1 << 20
 
 type marker struct {
-	Protocol string     `json:"protocol"`
-	Myce     markerBody `json:"myce_checkpoint"`
+	Protocol string `json:"protocol"`
+	Myce     struct {
+		Generation int64                 `json:"generation"`
+		Files      contract.FileManifest `json:"files"`
+	} `json:"myce_checkpoint"`
 }
 
-type markerBody struct {
-	Generation  int64                 `json:"generation"`
-	SaveSeconds float64               `json:"save_seconds"`
-	Files       contract.FileManifest `json:"files"`
-}
-
-type acceptedMarker struct {
-	Protocol   string           `json:"protocol"`
-	Generation int64            `json:"generation"`
-	Marker     contract.FileRef `json:"marker"`
-}
-
-// errFloorMissing: the accepted generation isn't in the store any more.
-var errFloorMissing = errors.New("accepted checkpoint generation unavailable")
-
-func restoreCause(err error) *contract.Cause {
-	if errors.Is(err, errFloorMissing) {
-		return &contract.Cause{Operation: "checkpoint", Class: "job", Code: "checkpoint_floor_missing"}
-	}
-	return &contract.Cause{Operation: "staging", Class: "host", Code: "staging_failed"}
-}
-
-// restore puts the newest accepted generation in MYCE_CHECKPOINT_DIR, then
-// writes its marker and the acceptance record last, so the helper sees a
-// complete, already-accepted generation and never waits on it.
+// restore asks the sweep for room for the newest accepted generation, then
+// has the publisher place it in MYCE_CHECKPOINT_DIR before launch. It
+// returns the bytes the generation holds.
 func (w *worker) restore(a *attempt) (uint64, error) {
 	cp := a.launch.Resume
-	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10) + "/"
+	if cp == nil {
+		return 0, a.pub.Restore(a.launchCtx, a.dirs.Checkpoint, a.launch)
+	}
 	var total uint64
-	for name, ref := range cp.Files {
-		if !strings.HasPrefix(name, prefix) || !filepath.IsLocal(name) || ref.SizeBytes < 0 {
-			return 0, fmt.Errorf("%w: entry %q outside generation %d", errFloorMissing, name, cp.Generation)
-		}
-		total += uint64(ref.SizeBytes)
+	for _, ref := range cp.Files {
+		total += uint64(max(ref.SizeBytes, 0))
 	}
-	if v := w.volumeOf(a.dirs.Checkpoint); v != "" {
-		if err := w.cfg.Sweeper.Need(a.launchCtx, v, total); err != nil {
-			return 0, err
-		}
-	}
-	for name, ref := range cp.Files {
-		dest := filepath.Join(a.dirs.Checkpoint, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-			return 0, err
-		}
-		if err := w.cfg.Transfer.Get(a.launchCtx, ref, dest); err != nil {
-			if gone(err) {
-				return 0, fmt.Errorf("%w: %v", errFloorMissing, err)
-			}
-			return 0, err
-		}
-	}
-	m := marker{Protocol: contract.CheckpointProtocolFiles,
-		Myce: markerBody{Generation: cp.Generation, SaveSeconds: a.launch.SaveTime.Seconds(), Files: cp.Files}}
-	data, err := json.Marshal(m)
-	if err != nil {
+	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Checkpoint, total); err != nil {
 		return 0, err
 	}
-	sum := sha256.Sum256(data)
-	ack, err := json.Marshal(acceptedMarker{Protocol: m.Protocol, Generation: cp.Generation,
-		Marker: contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}})
-	if err != nil {
-		return 0, err
-	}
-	if err := writeAtomic(filepath.Join(a.dirs.Checkpoint, contract.CheckpointMarker), data); err != nil {
-		return 0, err
-	}
-	return total, writeAtomic(filepath.Join(a.dirs.Checkpoint, contract.CheckpointAccepted), ack)
-}
-
-// gone reports a store answer that the bytes no longer exist.
-func gone(err error) bool {
-	var api *contract.APIError
-	return errors.As(err, &api) && (api.Status == 404 || api.Status == 410)
-}
-
-// volumeOf names the sampled disk volume holding path, by its longest root.
-func (w *worker) volumeOf(path string) string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	best, bestLen := "", -1
-	for _, v := range w.sample.Disk {
-		for _, root := range v.Roots {
-			if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) && len(root) > bestLen {
-				best, bestLen = v.ID, len(root)
-			}
-		}
-	}
-	return best
+	return total, a.pub.Restore(a.launchCtx, a.dirs.Checkpoint, a.launch)
 }
 
 // localCheckpoint is the newest complete local generation the queue hasn't
@@ -127,7 +52,9 @@ func localCheckpoint(dir string) *contract.FileCheckpoint {
 		m.Protocol != contract.CheckpointProtocolFiles || m.Myce.Generation <= 0 {
 		return nil
 	}
-	var ack acceptedMarker
+	var ack struct {
+		Generation int64 `json:"generation"`
+	}
 	if readSmallJSON(filepath.Join(dir, contract.CheckpointAccepted), &ack) == nil && ack.Generation >= m.Myce.Generation {
 		return nil
 	}

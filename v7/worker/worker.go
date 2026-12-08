@@ -24,8 +24,9 @@ import (
 
 // Publisher matches files.Publisher, declared here so worker imports no other piece.
 type Publisher interface {
+	Restore(ctx context.Context, dir string, l contract.Launch) error // before launch: the newest accepted generation
 	Run(ctx context.Context, dir string, ref contract.AttemptRef, api contract.WorkerAPI) error
-	Final(ctx context.Context) error
+	Final(ctx context.Context) error // after exit: publish the newest generation
 }
 
 type Config struct {
@@ -41,7 +42,14 @@ type Config struct {
 	Publish  func(machine, session string) Publisher
 	Clock    contract.Clock
 	Version  string
+	// Upgrade replaces this binary with the release a check-in names. When it
+	// returns nil, Run returns ErrUpgraded and the service manager restarts
+	// the worker, which adopts the running attempts (MY-55). nil: no upgrades.
+	Upgrade func(ctx context.Context, t contract.ReleaseTarget) error
 }
+
+// ErrUpgraded: the binary was replaced; exit and let the service restart it.
+var ErrUpgraded = errors.New("worker: upgraded; restart to adopt running work")
 
 // firstPeriod is the check-in period before the queue names one: the
 // protocol's "about 1 s while anything changes".
@@ -75,6 +83,8 @@ type worker struct {
 	sample      contract.Sample
 	period      time.Duration
 	prevSession string // reported until a check-in carrying it succeeds
+	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
+	upgraded    bool
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -107,6 +117,9 @@ func (w *worker) run(ctx context.Context) error {
 	signals := w.cfg.Prober.Signals()
 	for {
 		w.cycle(ctx)
+		if w.upgraded {
+			return ErrUpgraded
+		}
 		select {
 		case <-ctx.Done():
 			w.wg.Wait()
@@ -177,8 +190,24 @@ func (w *worker) cycle(ctx context.Context) {
 		}
 	}
 	w.mu.Unlock()
+	w.cfg.Sweeper.SetNeeded(reply.Needed)
 	w.apply(reply)
 	w.flushLogs(ctx)
+	w.upgrade(ctx, reply.Release)
+}
+
+// upgrade applies a release the queue names once per version. Running work
+// keeps running: the restarted worker adopts it.
+func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
+	if t == nil || w.cfg.Upgrade == nil || t.Version == w.cfg.Version || t.Version == w.tried {
+		return
+	}
+	w.tried = t.Version
+	if err := w.cfg.Upgrade(ctx, *t); err != nil {
+		log.Printf("worker: upgrade to %s: %v", t.Version, err)
+		return
+	}
+	w.upgraded = true
 }
 
 // observe takes one sample and applies the worker's own rules to it: owner
@@ -214,7 +243,6 @@ func (w *worker) observe(ctx context.Context) {
 		log.Printf("worker: sample: %v", err)
 		return
 	}
-	pause := ownerPause(w.cfg.Prober)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.sample = s
@@ -229,13 +257,15 @@ func (w *worker) observe(ctx context.Context) {
 			a.reading = r
 		}
 	}
-	w.ownerRule(s, pause)
+	w.ownerRule(s)
 	w.memoryRule(s)
 }
 
 func (w *worker) checkin() contract.Checkin {
-	ready := w.cfg.Envs.Ready()
-	cached := cachedKeys(w.cfg.Stager)
+	w.mu.Lock()
+	inv := w.inventory
+	w.mu.Unlock()
+	ready, cached := w.cfg.Envs.Ready(inv), w.cfg.Stager.Cached()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	c := contract.Checkin{
@@ -316,6 +346,7 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 // it moved in Stale.
 func (w *worker) sleep(ctx context.Context) {
 	err := w.cfg.API.Sleep(ctx, contract.SleepNotice{Machine: w.cfg.Node.Host, Session: w.session})
+	defer w.cfg.Prober.AllowSleep()
 	if err != nil {
 		log.Printf("worker: sleep notice: %v", err)
 		return

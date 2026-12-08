@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,9 +37,8 @@ type Stager struct {
 	sweep contract.Sweeper
 	hub   hub
 
-	mu     sync.Mutex
-	locks  map[string]*sync.Mutex
-	needed map[string]string
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
 }
 
 // StagerOption configures NewStager.
@@ -79,24 +77,12 @@ func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweepe
 	return st
 }
 
-// Staged is what staging gave one attempt.
-type Staged struct {
-	Bytes uint64            // bytes fetched to this machine for it (cache misses)
-	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
-}
-
-// Stage satisfies contract.Stager.
-func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (uint64, error) {
-	st, err := s.Inputs(ctx, l, dir)
-	return st.Bytes, err
-}
-
-// Inputs stages l into the work folder dir: the source bundle unpacked,
+// Stage stages l into the work folder dir: the source bundle unpacked,
 // each uploaded and dependency input copied to its destination (the job may
 // change its copy), and each shared input and model snapshot verified in the
 // cache and named in Env.
-func (s *Stager) Inputs(ctx context.Context, l contract.Launch, dir string) (Staged, error) {
-	out := Staged{Env: map[string]string{}}
+func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (contract.Staged, error) {
+	out := contract.Staged{Env: map[string]string{}}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return out, err
 	}
@@ -179,15 +165,15 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 	if in.NAS != "" && s.nas == "" {
 		return "", 0, fail("input_staging", "storage_unavailable", "", errors.New("this machine has no NAS root"))
 	}
-	var key string
+	key := contract.SharedInputKey(in)
 	var build func(string) (uint64, error)
 	var bytes uint64
 	switch {
 	case len(in.Manifest) > 0:
-		key, bytes = "trees/"+manifestID(in.Manifest), manifestBytes(in.Manifest)
+		bytes = manifestBytes(in.Manifest)
 		build = func(tmp string) (uint64, error) { return s.copyTree(in.NAS, in.Manifest, tmp) }
 	case in.ManifestFile != "":
-		key, bytes = "trees/"+identity("manifest", in.SHA256), uint64(in.UnpackedBytes)
+		bytes = uint64(in.UnpackedBytes)
 		build = func(tmp string) (uint64, error) {
 			m, err := s.readManifest(in.ManifestFile, ref, in.UnpackedBytes)
 			if err != nil {
@@ -200,7 +186,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		if in.Archive != "tar" && in.Archive != "tar.gz" || in.UnpackedBytes <= 0 {
 			return "", 0, fail("input_staging", "invalid", "", errors.New("a shared archive is tar or tar.gz with unpacked_bytes"))
 		}
-		key, bytes = "trees/"+identity("archive", in.Archive, in.SHA256), uint64(in.UnpackedBytes+in.SizeBytes)
+		bytes = uint64(in.UnpackedBytes + in.SizeBytes)
 		build = func(tmp string) (uint64, error) {
 			archive := tmp + ".archive"
 			defer os.Remove(archive)
@@ -216,7 +202,6 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		if !validRef(ref) {
 			return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
 		}
-		key = "files/" + ref.SHA256
 		if err := s.use(key, dir); err != nil {
 			return "", 0, err
 		}
@@ -313,18 +298,6 @@ func manifestBytes(m contract.FileManifest) uint64 {
 	return n
 }
 
-// manifestID is a tree's content identity: its sorted names and refs.
-func manifestID(m contract.FileManifest) string {
-	parts := []string{"tree"}
-	for _, name := range sortedKeys(m) {
-		parts = append(parts, name+" "+m[name].SHA256+" "+strconv.FormatInt(m[name].SizeBytes, 10))
-	}
-	return identity(parts...)
-}
-
-// identity names content from its defining parts.
-func identity(parts ...string) string { return sha256Hex([]byte(strings.Join(parts, "\n"))) }
-
 // ---- Entries ----------------------------------------------------------------
 
 func (s *Stager) lock(key string) func() {
@@ -352,7 +325,7 @@ func (s *Stager) need(ctx context.Context, path string, bytes uint64) error {
 
 // file returns the cached file for ref, fetching it on a miss.
 func (s *Stager) file(ctx context.Context, ref contract.FileRef, fetch func(string) error) (string, uint64, error) {
-	key := "files/" + ref.SHA256
+	key := contract.FileKey(ref)
 	defer s.lock(key)()
 	path := filepath.Join(s.root, key)
 	if info, err := os.Stat(path); err == nil && info.Size() == ref.SizeBytes {
@@ -428,7 +401,7 @@ func (s *Stager) use(key, dir string) error {
 	if err := os.MkdirAll(s.usesDir(key), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.usesDir(key), identity(abs)[:16]), []byte(abs), 0o644)
+	return os.WriteFile(filepath.Join(s.usesDir(key), sha256Hex([]byte(abs))[:16]), []byte(abs), 0o644)
 }
 
 // inUse reports whether an attempt folder that read key still exists,
@@ -452,9 +425,6 @@ func (s *Stager) inUse(key string) bool {
 
 // Entries lists the cache for the sweep.
 func (s *Stager) Entries() []contract.CacheEntry {
-	s.mu.Lock()
-	needed := s.needed
-	s.mu.Unlock()
 	var out []contract.CacheEntry
 	for _, kind := range []string{"files", "trees"} {
 		items, _ := os.ReadDir(filepath.Join(s.root, kind))
@@ -468,8 +438,7 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			if item.IsDir() {
 				bytes = treeBytes(filepath.Join(s.root, key))
 			}
-			out = append(out, contract.CacheEntry{Key: key, Volume: s.root, Bytes: bytes, InUse: s.inUse(key),
-				NeededBy: needed[key], LastUsed: info.ModTime()})
+			out = append(out, contract.CacheEntry{Key: key, Volume: s.root, Bytes: bytes, InUse: s.inUse(key), LastUsed: info.ModTime()})
 		}
 	}
 	return out
@@ -498,12 +467,4 @@ func (s *Stager) Cached() []string {
 		keys = append(keys, e.Key)
 	}
 	return keys
-}
-
-// SetNeeded records, per entry key, the highest class of queued work that
-// needs it, so the sweep frees production's entries last.
-func (s *Stager) SetNeeded(needed map[string]string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.needed = needed
 }

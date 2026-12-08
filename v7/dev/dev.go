@@ -20,6 +20,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,8 +29,12 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/core"
+	"mycelium/v7/files"
+	"mycelium/v7/probe"
 )
 
 // Options is one dev session's queue and workers.
@@ -50,9 +56,50 @@ type Running struct {
 	Close   func() error
 }
 
-// Start builds the queue, API and workers from the other pieces (core, api,
-// files, worker, probe.Fake, runtime, env). v7/cmd sets it.
-var Start func(ctx context.Context, o Options) (Running, error)
+// start builds the queue, API and workers from the shared assemblies
+// (NewQueue, RunWorker) with fake inventory and the dev clock.
+func start(o Options) (Running, error) {
+	n, err := NewQueue(QueueConfig{Root: filepath.Join(o.Root, "queue"), Clock: o.Clock, Retention: core.DefaultFileRetention,
+		NotifyAllow: []string{"127.0.0.0/8", "::1"}, API: api.Options{Token: o.Token, Dev: o.Dev, Release: Version}})
+	if err != nil {
+		return Running{}, err
+	}
+	runCtx, stop := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- n.Run(runCtx) }()
+	workers := func(ctx context.Context, queue string) error {
+		c, err := client.New(client.Config{Queue: queue, Token: o.Token})
+		if err != nil {
+			return err
+		}
+		transfer := files.NewTransfer(queue, o.Token, nil)
+		errs := make(chan error, o.Workers)
+		for i := range o.Workers {
+			name := fmt.Sprintf("fake-%d", i+1)
+			root := filepath.Join(o.Root, "workers", name)
+			node := contract.NodeConfig{Host: name, Roles: []string{"worker"}, Queue: queue, Role: "node",
+				StateRoot: filepath.Join(root, "state"), CacheRoot: filepath.Join(root, "cache")}
+			devices := []probe.FakeDevice{{Platform: "fake", MemoryGB: o.MemoryGB, Unified: o.Unified && i == 0}}
+			prober := probe.Fake(goruntime.NumCPU(), o.MemoryGB, devices)
+			go func() {
+				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: transfer, Prober: prober, Clock: o.Clock, Version: Version})
+			}()
+		}
+		var all []error
+		for range o.Workers {
+			all = append(all, <-errs)
+		}
+		return errors.Join(all...)
+	}
+	closeAll := func() error {
+		stop()
+		return errors.Join(<-ran, n.Close())
+	}
+	return Running{Handler: n.Handler, Workers: workers, Close: closeAll}, nil
+}
+
+// Version is this binary's release, shown as the dev queue's release.
+var Version = "dev"
 
 // Session runs one dev command and returns its exit code: the command's
 // own, 130 when interrupted.
@@ -87,7 +134,7 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	o.Root, o.Token, o.Dev = root, rand.Text(), o.Clock.Handler()
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	running, err := Start(ctx, o)
+	running, err := start(o)
 	if err != nil {
 		return 1, fmt.Errorf("dev queue: %w", err)
 	}

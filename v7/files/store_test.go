@@ -197,7 +197,8 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 // roomFor is a sweeper that frees exactly what is asked.
 type roomFor struct{ extra *uint64 }
 
-func (r roomFor) Register(contract.Evictable) {}
+func (r roomFor) Register(contract.Evictable)  {}
+func (r roomFor) SetNeeded(map[string]string) {}
 func (r roomFor) Need(_ context.Context, _ string, n uint64) error {
 	*r.extra += n
 	return nil
@@ -238,5 +239,9 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 	json.NewDecoder(claim.Body).Decode(&body)
 	if body["id"] != "claim-"+strings.Repeat("a", 64) {
 		t.Fatalf("claim %v", body)
+	}
+	bad := rawRequest(t, q, http.MethodPost, "/api/files/input-claims", []byte(`{"project":"","file":{"sha256":"x","size_bytes":3}}`), nil)
+	if json.NewDecoder(bad.Body).Decode(&body); bad.StatusCode != http.StatusBadRequest || body["code"] != "job_spec_invalid" {
+		t.Fatalf("invalid claim: %s %v", bad.Status, body)
 	}
 }

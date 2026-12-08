@@ -175,18 +175,20 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	a.spool = sp
 	w.mu.Unlock()
 	var staged uint64
-	if l.Resume != nil {
+	if l.Resumable {
+		a.pub = w.cfg.Publish(w.cfg.Node.Host, w.session)
 		n, err := w.restore(a)
 		if err != nil {
-			return w.refuse(a, restoreCause(err), err)
+			return w.refuse(a, causeOf(err, "checkpoint_restore"), err)
 		}
 		staged += n
 	}
-	n, err := w.cfg.Stager.Stage(a.launchCtx, *l, a.dirs.Work)
+	st, err := w.cfg.Stager.Stage(a.launchCtx, *l, a.dirs.Work)
 	if err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "staging_failed"}, err)
+		return w.refuse(a, causeOf(err, "staging_failed"), err)
 	}
-	staged += n
+	staged += st.Bytes
+	staging := w.clock.Now().Sub(a.rec.Granted)
 	wd, ok := workdir(a.dirs.Work, l.Workdir)
 	if !ok {
 		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "job", Code: "workdir_invalid"}, nil)
@@ -194,21 +196,32 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	var act contract.Activation
 	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
 		w.setPhase(a, contract.PhasePreparing)
-		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, Logs: a.spool}
+		w.mu.Lock()
+		host := w.inventory.Fingerprint
+		w.mu.Unlock()
+		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices,
+			HostFingerprint: host, Args: l.Args, Logs: a.spool}
 		if l.Variant.Environment != nil {
 			req.Recipe = *l.Variant.Environment
 		}
 		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
-			return w.refuse(a, &contract.Cause{Operation: "prepare", Class: "host", Code: "environment_failed"}, err)
+			return w.refuse(a, causeOf(err, "environment_failed"), err)
 		}
+		w.mu.Lock()
+		a.rec.EnvKey = act.Key
+		w.mu.Unlock()
+	}
+	command, sidecars := l.Command, l.Sidecars
+	if act.Command != nil {
+		command, sidecars = act.Command, act.Sidecars
 	}
 	spec := contract.ProcessSpec{
 		Ref:         a.ref,
 		Dirs:        a.dirs,
-		Command:     l.Command,
+		Command:     command,
 		Workdir:     wd,
-		Env:         jobEnv(w.environ, l, a.dirs, act, devices, w.cfg.Node.Host),
-		Sidecars:    l.Sidecars,
+		Env:         jobEnv(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host),
+		Sidecars:    sidecars,
 		Devices:     devices,
 		Cores:       l.Cores,
 		MemoryLimit: l.MemoryLimit,
@@ -230,7 +243,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	now := w.clock.Now()
 	custody := proc.Custody()
 	w.mu.Lock()
-	a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staged = &custody, now, now.Sub(a.rec.Granted), staged
+	a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &custody, now, now.Sub(a.rec.Granted), staging, staged
 	if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
 		log.Printf("worker: %v: custody record: %v", a.ref, err)
 	}
@@ -326,9 +339,12 @@ func slicesIndex(devices []contract.Device, id string) int {
 // worker shutdown.
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 	if a.launch.Resumable {
+		if a.pub == nil { // adopted after a restart: publish beside the running tree again
+			a.pub = w.cfg.Publish(w.cfg.Node.Host, w.session)
+		}
 		var ctx context.Context
 		ctx, a.pubStop = context.WithCancel(a.ctx)
-		a.pub, a.pubDone = w.cfg.Publish(w.cfg.Node.Host, w.session), make(chan struct{})
+		a.pubDone = make(chan struct{})
 		go func() {
 			defer close(a.pubDone)
 			if err := a.pub.Run(ctx, a.dirs.Checkpoint, a.ref, w.cfg.API); err != nil && ctx.Err() == nil {
@@ -374,7 +390,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if a.ctx.Err() != nil {
 		return nil
 	}
-	if a.pub != nil {
+	if a.pubDone != nil {
 		// The final save is published after exit, before the result, so the
 		// next attempt resumes from it.
 		if err := w.retry(a, func() error { return a.pub.Final(a.ctx) }); err != nil {
@@ -392,6 +408,11 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	switch {
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
+	case exit.Cause != nil: // Mycelium, not the command, ended the tree
+		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
+		if exit.Cause.Class == "host" {
+			res.Outcome = contract.OutcomeHostFault
+		}
 	case exit.OOM:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]
@@ -436,6 +457,7 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 		Session:     w.session,
 		Released:    true, // the tree is gone: exit was observed, or it never started
 		Setup:       a.rec.Setup,
+		Staging:     a.rec.Staging,
 		StagedBytes: a.rec.Staged,
 		Peaks:       peaks(a.reading, a.overE),
 	}
@@ -568,6 +590,9 @@ func (w *worker) end(a *attempt) {
 	if err := removeRecord(w.cfg.Node.StateRoot, a.ref); err != nil {
 		log.Printf("worker: %v: custody record: %v", a.ref, err)
 	}
+	if a.rec.EnvKey != "" {
+		w.cfg.Envs.Release(a.rec.EnvKey)
+	}
 	w.mu.Lock()
 	if a.keepReport {
 		a.phase, a.cause, a.checkpoint = contract.PhaseReleased, nil, nil
@@ -609,6 +634,16 @@ func peaks(r contract.AttemptReading, overE map[string]bool) map[string]contract
 		}
 	}
 	return out
+}
+
+// causeOf is the public cause an error carries, or a host fault named code.
+func causeOf(err error, code string) *contract.Cause {
+	var ce *contract.CauseError
+	if errors.As(err, &ce) {
+		c := ce.Cause
+		return &c
+	}
+	return &contract.Cause{Operation: "launch", Class: "host", Code: code}
 }
 
 // workdir is the command's folder: the attempt's private work folder, a

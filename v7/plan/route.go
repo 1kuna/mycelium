@@ -91,7 +91,7 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 	}
 	r.scratch = clampBytes(v.MinScratch)
 	r.wholeHost = v.Exclusive && v.Cards == 0
-	r.wholeDev = v.Cards > 0 && (v.Exclusive || r.est.PeakCard == wholeCard)
+	r.wholeDev = v.Cards > 0 && (v.Exclusive || r.est.PeakCard == contract.WholeCard)
 	if !r.wholeDev {
 		r.card = clampBytes(r.est.PeakCard)
 	}
@@ -138,11 +138,12 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 		return r
 	}
 	if m.disk < r.scratch {
-		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &p.soon, "disk above the floor: the sweep frees rebuildable entries")
+		by := p.soon(m)
+		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "disk above the floor: the sweep frees rebuildable entries")
 		r.block = &b
 		return r
 	}
-	r.prepare = !prepared(v, m.v)
+	r.prepare = !contract.Prepared(*v, m.v.Ready)
 	if cards, ok := m.fit(r, nil); ok {
 		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
 	} else if r.start, r.devices, r.known = m.earliest(r, p.now); !r.known {
@@ -155,7 +156,7 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 		r.devices = cards
 	}
 	for _, f := range m.fences {
-		if f.head.rank.compare(j.rank) < 0 && !f.admits(r, r.startOr(p.soon)) {
+		if f.head.rank.compare(j.rank) < 0 && !f.admits(r, r.startOr(p.soon(m))) {
 			r.fence = f
 			break
 		}
@@ -178,7 +179,7 @@ func clampBytes(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 	inv := &m.v.Inventory
 	switch {
-	case v.Target.OS != inv.Kind.OS || v.Target.Arch != inv.Kind.Arch || !slices.Contains(inv.Kind.Platforms, v.Target.Platform):
+	case !v.Target.Matches(inv.Kind):
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
 	case jv.PinHost != "" && jv.PinHost != m.v.ID:
 		return "pinned to another host"
@@ -203,15 +204,6 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 	return ""
 }
 
-// prepared matches learn.Prepared: the route needs no environment build or
-// qualification check on this machine.
-func prepared(v *contract.Variant, m *contract.MachineView) bool {
-	if v.Environment != nil && v.Environment.Key != "" && !slices.Contains(m.Ready, v.Environment.Key) {
-		return false
-	}
-	return v.Extension == "" || slices.Contains(m.Ready, v.Extension+"@"+contract.VariantKey(*v))
-}
-
 // estimate is core's estimate for the route, or the no-history estimate
 // the design's table gives when core has none.
 func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
@@ -225,9 +217,9 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 	case m.unified:
 		e.PeakHost += uint64(v.Cards) * v.FirstRunDevice
 	case v.Cards > 0:
-		e.PeakCard = wholeCard
+		e.PeakCard = contract.WholeCard
 	}
-	if !prepared(v, m.v) {
+	if !contract.Prepared(*v, m.v.Ready) {
 		e.Setup = contract.Unknown
 	}
 	return e
@@ -332,8 +324,8 @@ func (p *pass) tie(a, b *route) int {
 
 // tieKey is today's order (spec §2.4 item 4), after starting now beats
 // waiting: fewer jobs whose only opening is there, least scarce machine
-// (MY-18), CPU work off card machines, an existing environment, the smaller
-// machine, then the machine ID and the variant order.
+// (MY-18), CPU work off card machines, a warm input cache, an existing
+// environment, the smaller machine, then the machine ID and the variant order.
 func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := compareBool(!a.startable(), !b.startable()); c != 0 {
 		return c, "starts now"
@@ -347,6 +339,9 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := compareBool(a.v.Cards == 0 && a.m.cards, b.v.Cards == 0 && b.m.cards); c != 0 {
 		return c, "CPU work off card machines"
 	}
+	if c := cmp.Compare(cold(a), cold(b)); c != 0 {
+		return c, "warm cache"
+	}
 	if c := compareBool(a.prepare, b.prepare); c != 0 {
 		return c, "existing environment"
 	}
@@ -357,4 +352,15 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 		return c, "machine ID"
 	}
 	return cmp.Compare(a.vi, b.vi), "variant order"
+}
+
+// cold counts the job's input cache keys the route's machine lacks.
+func cold(r *route) int {
+	n := 0
+	for _, k := range r.j.v.Inputs {
+		if !slices.Contains(r.m.v.Cached, k) {
+			n++
+		}
+	}
+	return n
 }

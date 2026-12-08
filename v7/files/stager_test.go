@@ -63,7 +63,7 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 	}}
 	s := NewStager(t.TempDir(), nas, nil, nil)
 	work := t.TempDir()
-	got, err := s.Inputs(ctx, launch, work)
+	got, err := s.Stage(ctx, launch, work)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 
 	// A second attempt on this machine reads the verified cache, and the
 	// cache counts as in use while either attempt folder exists.
-	again, err := s.Inputs(ctx, launch, t.TempDir())
+	again, err := s.Stage(ctx, launch, t.TempDir())
 	if err != nil || again.Bytes != 0 || again.Env["MYCE_INPUT_CORPUS"] != got.Env["MYCE_INPUT_CORPUS"] {
 		t.Fatalf("warm stage: %+v %v", again, err)
 	}
@@ -95,11 +95,11 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 	// The archive's identity, not its bytes on the NAS, is what is verified.
 	writeFile(t, nas+"/datasets/corpus.tar.gz", append(archive, 0))
 	s2 := NewStager(t.TempDir(), nas, nil, nil)
-	if cause := causeCode(t, func() error { _, err := s2.Inputs(ctx, launch, t.TempDir()); return err }()); cause.Class != "integrity" {
+	if cause := causeCode(t, func() error { _, err := s2.Stage(ctx, launch, t.TempDir()); return err }()); cause.Class != "integrity" {
 		t.Fatalf("changed archive: %+v", cause)
 	}
 	missing := contract.Launch{SharedInputs: map[string]contract.SharedInput{"gone": {NAS: "datasets/absent.bin", SHA256: ref.SHA256, SizeBytes: 1}}}
-	if cause := causeCode(t, func() error { _, err := s2.Inputs(ctx, missing, t.TempDir()); return err }()); cause.Operation != "input_staging" || cause.Class != "not_found" {
+	if cause := causeCode(t, func() error { _, err := s2.Stage(ctx, missing, t.TempDir()); return err }()); cause.Operation != "input_staging" || cause.Class != "not_found" {
 		t.Fatalf("missing source: %+v", cause)
 	}
 }
@@ -193,7 +193,7 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	ctx := context.Background()
 	launch := contract.Launch{Models: map[string]contract.ModelSnapshot{
 		"tiny": {Repo: "org/tiny", Revision: rev, Files: []string{"config.json", "model.safetensors"}}}}
-	got, err := s.Inputs(ctx, launch, t.TempDir())
+	got, err := s.Stage(ctx, launch, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,15 +209,15 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 		}
 	}
 	calls := len(auth)
-	if again, err := s.Inputs(ctx, launch, t.TempDir()); err != nil || again.Bytes != 0 || len(auth) != calls {
+	if again, err := s.Stage(ctx, launch, t.TempDir()); err != nil || again.Bytes != 0 || len(auth) != calls {
 		t.Fatalf("a cached snapshot asked the hub again: %v", err)
 	}
 	gated := contract.Launch{Models: map[string]contract.ModelSnapshot{"g": {Repo: "org/gated", Revision: rev}}}
-	if cause := causeCode(t, func() error { _, err := s.Inputs(ctx, gated, t.TempDir()); return err }()); cause.Code != "model_snapshot_access" {
+	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, gated, t.TempDir()); return err }()); cause.Code != "model_snapshot_access" {
 		t.Fatalf("gated: %+v", cause)
 	}
 	short := contract.Launch{Models: map[string]contract.ModelSnapshot{"s": {Repo: "org/tiny", Revision: "main"}}}
-	if cause := causeCode(t, func() error { _, err := s.Inputs(ctx, short, t.TempDir()); return err }()); cause.Code != "model_snapshot_revision" {
+	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, short, t.TempDir()); return err }()); cause.Code != "model_snapshot_revision" {
 		t.Fatalf("branch name: %+v", cause)
 	}
 }

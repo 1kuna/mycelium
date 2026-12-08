@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -209,7 +211,7 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	return p, nil
 }
 
-func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody) (contract.Process, error) {
+func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody, _ io.Writer) (contract.Process, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if p := r.adopt[c.Ref]; p != nil {
@@ -258,11 +260,12 @@ func (p *fakeProber) Sample(context.Context, []contract.Process) (contract.Sampl
 	defer p.mu.Unlock()
 	s := p.sample
 	s.At = p.clock.Now()
+	s.Owner.Pause = p.pause
 	return s, nil
 }
 
 func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }
-func (p *fakeProber) OwnerPause() time.Duration           { return p.pause }
+func (p *fakeProber) AllowSleep()                         {}
 
 func (p *fakeProber) set(f func(*contract.Sample)) {
 	p.mu.Lock()
@@ -275,17 +278,22 @@ type fakeEnvs struct{}
 func (fakeEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
 	return contract.Activation{Key: "env", Env: map[string]string{"VIRTUAL_ENV": "/env"}}, nil
 }
-func (fakeEnvs) Ready() []string                               { return []string{"env"} }
+func (fakeEnvs) Ready(contract.Inventory) []string             { return []string{"env"} }
+func (fakeEnvs) Release(string)                                {}
 func (fakeEnvs) Entries() []contract.CacheEntry                { return nil }
 func (fakeEnvs) Remove(context.Context, string) error          { return nil }
 func (fakeSweeper) Register(contract.Evictable)                {}
 func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
+func (fakeSweeper) SetNeeded(map[string]string)                {}
 
 type fakeSweeper struct{}
 
 type fakeStager struct{ err error }
 
-func (s fakeStager) Stage(context.Context, contract.Launch, string) (uint64, error) { return 10, s.err }
+func (s fakeStager) Stage(context.Context, contract.Launch, string) (contract.Staged, error) {
+	return contract.Staged{Bytes: 10}, s.err
+}
+func (fakeStager) Cached() []string { return nil }
 
 // fakeTransfer stores bytes by digest.
 type fakeTransfer struct {
@@ -325,7 +333,28 @@ func (t *fakeTransfer) ref(data string) contract.FileRef {
 	return ref
 }
 
-type fakePublisher struct{ ev *events }
+type fakePublisher struct {
+	ev   *events
+	xfer *fakeTransfer
+}
+
+// Restore places the accepted generation and records it as accepted, or
+// fails as files' publisher does when the store no longer has it.
+func (p fakePublisher) Restore(ctx context.Context, dir string, l contract.Launch) error {
+	if l.Resume == nil {
+		return nil
+	}
+	for name, ref := range l.Resume.Files {
+		dest := filepath.Join(dir, filepath.FromSlash(name))
+		os.MkdirAll(filepath.Dir(dest), 0o700)
+		if err := p.xfer.Get(ctx, ref, dest); err != nil {
+			return &contract.CauseError{Cause: contract.Cause{Operation: "checkpoint_restore", Class: "not_found", Code: "checkpoint_floor_missing"}, Err: err}
+		}
+	}
+	p.ev.add("restore")
+	data, _ := json.Marshal(map[string]any{"protocol": contract.CheckpointProtocolFiles, "generation": l.Resume.Generation})
+	return os.WriteFile(filepath.Join(dir, contract.CheckpointAccepted), data, 0o600)
+}
 
 func (p fakePublisher) Run(ctx context.Context, _ string, _ contract.AttemptRef, _ contract.WorkerAPI) error {
 	<-ctx.Done()
@@ -382,7 +411,7 @@ func (h *harness) boot() {
 			}
 			return out, nil
 		},
-		Publish: func(string, string) Publisher { return fakePublisher{ev: h.ev} },
+		Publish: func(string, string) Publisher { return fakePublisher{ev: h.ev, xfer: h.xfer} },
 		Clock:   h.clock,
 		Version: "v7-test",
 	}

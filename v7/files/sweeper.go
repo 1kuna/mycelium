@@ -15,14 +15,22 @@ import (
 type sweeper struct {
 	mu     sync.Mutex // one pass at a time, so two demands don't count the same free bytes
 	owners []contract.Evictable
+	needed map[string]string // key -> highest class of queued work needing it
 	disk   func(string) (free, total uint64, err error)
 }
 
 // NewSweeper returns the machine's sweep. It decides by need and recency,
-// never by elapsed time, so it reads no clock; the parameter keeps the
-// constructor every piece builds against.
-func NewSweeper(contract.Clock) contract.Sweeper {
+// never by elapsed time, so it reads no clock.
+func NewSweeper() contract.Sweeper {
 	return &sweeper{disk: usage}
+}
+
+// SetNeeded records, per entry key, the highest class of queued work that
+// needs it (CheckinReply.Needed), so the sweep frees production's last.
+func (s *sweeper) SetNeeded(needed map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.needed = needed
 }
 
 func (s *sweeper) Register(e contract.Evictable) {
@@ -79,7 +87,7 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 				devices[e.Volume] = d
 			}
 			if d == dev {
-				all = append(all, candidate{owner, e, tier(e)})
+				all = append(all, candidate{owner, e, tier(e, s.needed[e.Key])})
 			}
 		}
 	}
@@ -110,13 +118,13 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 }
 
 // tier is the eviction order of the one disk rule.
-func tier(e contract.CacheEntry) int {
+func tier(e contract.CacheEntry, neededBy string) int {
 	switch {
 	case e.Failure:
 		return 1
-	case e.NeededBy == "":
+	case neededBy == "":
 		return 0
-	case e.NeededBy == "production":
+	case neededBy == "production":
 		return 3
 	}
 	return 2

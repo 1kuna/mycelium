@@ -67,7 +67,7 @@ func (p *pass) slotFits(j *job, vi int, m *machine, d *device) bool {
 	if j.v.PinDevice != "" && j.v.PinDevice != d.d.ID || d.d.MemoryBytes < v.MinDeviceBytes {
 		return false
 	}
-	r := &route{v: v, wholeDev: v.Exclusive || e.PeakCard == wholeCard}
+	r := &route{v: v, wholeDev: v.Exclusive || e.PeakCard == contract.WholeCard}
 	if !r.wholeDev {
 		r.card = clampBytes(e.PeakCard)
 		if d.pool != nil && r.card > d.ceil {

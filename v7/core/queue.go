@@ -32,8 +32,9 @@ type Config struct {
 	Planner       contract.Planner
 	Learn         func(obs []contract.Observation, now time.Time) contract.Estimator
 	Variants      contract.VariantCompiler
-	FileRetention time.Duration // default 72h; 0 keeps everything
-	RestartGrace  time.Duration // wait for reports before requeueing after a restart
+	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	FileRetention time.Duration                                        // default 72h; 0 keeps everything
+	RestartGrace  time.Duration                                        // wait for reports before requeueing after a restart
 }
 
 // DefaultFileRetention is MY-47's 72 hours.
@@ -53,12 +54,13 @@ type Queue struct {
 	exts      map[string]contract.Extension // by digest
 	policy    contract.Policy
 	policyDoc store.PolicyDoc
-	tierNames []string
 	usage     map[string]store.Use
 	obs       []contract.Observation
 	estimator contract.Estimator
 	estAt     int // len(obs) the estimator was built from
 	plan      contract.Plan
+	needed    map[string]string // cache or environment key -> highest class of queued work needing it
+	fleet     contract.FleetRelease
 	openedAt  time.Time
 	condemned map[string]bool   // files condemned by the last CondemnFiles call
 	fence     map[string]uint64 // file -> epoch of its last condemnation change
@@ -90,11 +92,16 @@ type machine struct {
 
 // Open opens the queue database, creating it in an empty state root.
 func Open(cfg Config) (*Queue, error) {
-	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil {
-		return nil, errors.New("core: Clock, Planner and Variants are required")
+	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil {
+		return nil, errors.New("core: Clock, Planner, Variants and Register are required")
 	}
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
+	}
+	if cfg.RestartGrace <= 0 {
+		// After a restart no machine's period is known: wait three of the
+		// longest periods the queue asks for before declaring anyone lost.
+		cfg.RestartGrace = minAllowance
 	}
 	if err := claimStateRoot(filepath.Dir(cfg.DB), filepath.Base(cfg.DB)); err != nil {
 		return nil, err
@@ -136,7 +143,8 @@ func claimStateRoot(dir, dbName string) error {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" {
+		// The file store (package files) shares the root: blobs, uploads, tmp.
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" {
 			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
 		}
 	}
@@ -191,12 +199,15 @@ func (q *Queue) load() error {
 		if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
 			return err
 		}
-		p, names, err := parsePolicyNames([]byte(doc.YAML))
+		p, err := parsePolicy([]byte(doc.YAML))
 		if err != nil {
 			return err
 		}
 		p.Revision = doc.Revision
-		q.policy, q.policyDoc, q.tierNames = p, doc, names
+		q.policy, q.policyDoc = p, doc
+		if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
+			return err
+		}
 		for id, j := range q.jobs {
 			q.variants[id] = q.compile(j.Spec)
 		}

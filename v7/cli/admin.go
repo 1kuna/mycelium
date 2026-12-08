@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
@@ -117,13 +118,6 @@ func waitQuiescent(ctx context.Context, c *client.Client, path string, timeout t
 	}
 }
 
-// policyRecord is the policy route's reply: the revision and the owner's
-// YAML document.
-type policyRecord struct {
-	Revision uint64 `json:"revision"`
-	YAML     string `json:"yaml"`
-}
-
 func policy(ctx context.Context, s stdio, args []string) error {
 	if len(args) == 0 || args[0] != "get" && args[0] != "set" {
 		return errors.New("usage: myce policy get [--yaml] | set policy.yaml --if-revision N")
@@ -159,7 +153,7 @@ func policy(ctx context.Context, s stdio, args []string) error {
 		if err != nil {
 			return err
 		}
-		body := map[string]any{"yaml": string(doc), "if_revision": expected}
+		body := contract.PolicyUpdate{ExpectedRevision: &expected, YAML: string(doc)}
 		if err := c.Call(ctx, http.MethodPut, "/api/policy", body, &raw); err != nil {
 			return err
 		}
@@ -167,7 +161,7 @@ func policy(ctx context.Context, s stdio, args []string) error {
 	if !*asYAML {
 		return printRaw(s.out, raw)
 	}
-	var rec policyRecord
+	var rec contract.PolicyDocument
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return err
 	}
@@ -262,7 +256,7 @@ func spec(ctx context.Context, s stdio, args []string) error {
 		if f.NArg() < 3 || f.Arg(1) != "--" || slices.ContainsFunc(queueOpts, func(n string) bool { return isSet(f, n) }) {
 			return fail(2, specUsage)
 		}
-		if err := Authoring.Smoke(ctx, f.Arg(0), *entry, *cache, f.Args()[2:]); err != nil {
+		if err := author.Smoke(ctx, f.Arg(0), *entry, *cache, f.Args()[2:]); err != nil {
 			return fmt.Errorf("smoke: %w", err)
 		}
 		return nil
@@ -271,7 +265,7 @@ func spec(ctx context.Context, s stdio, args []string) error {
 		return fail(2, specUsage)
 	}
 	path := f.Arg(0)
-	if err := Authoring.Check(path, *entry); err != nil {
+	if err := author.Check(path, *entry); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	if !*resolve {
@@ -301,9 +295,9 @@ type target struct {
 // lower reads an adapter entry, or a batch file when path isn't an adapter.
 func lower(ctx context.Context, path, entry string, platform *string) (contract.Submission, error) {
 	if strings.HasSuffix(path, "adapter.yaml") || entry != "" {
-		return Authoring.Entry(ctx, path, entry, contract.Overrides{Platform: platform})
+		return author.Entry(ctx, path, entry, contract.Overrides{Platform: platform})
 	}
-	return Authoring.Batch(path)
+	return author.Batch(path)
 }
 
 // advise posts a read-only advice request and prints its report indented.
@@ -341,7 +335,7 @@ func portability(ctx context.Context, s stdio, args []string) error {
 	}
 	body := map[string]any{"extension": *extension, "project": *project}
 	if *adapter != "" {
-		sub, err := Authoring.Entry(ctx, *adapter, *entry, contract.Overrides{})
+		sub, err := author.Entry(ctx, *adapter, *entry, contract.Overrides{})
 		if err != nil {
 			return err
 		}
@@ -354,7 +348,7 @@ func portability(ctx context.Context, s stdio, args []string) error {
 func initCmd(ctx context.Context, s stdio, args []string) error {
 	f := flag.NewFlagSet("init", flag.ContinueOnError)
 	f.SetOutput(s.err)
-	o := InitOptions{}
+	o := author.InitOptions{}
 	f.StringVar(&o.Entry, "entry", "test", "entry name")
 	f.BoolVar(&o.Resumable, "resumable", false, "use the local checkpoint template for a command that saves and resumes")
 	f.StringVar(&o.Lock, "lock", "", "lock file to use when the project has both pixi.lock and uv.lock")
@@ -374,7 +368,7 @@ func initCmd(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := Authoring.Init(dir, o); err != nil {
+	if err := author.Init(dir, o); err != nil {
 		return err
 	}
 	next, ignore := " --wait", ".mycelium/receipts/"

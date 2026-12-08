@@ -70,10 +70,7 @@ func tierOf(pol contract.Policy, project, class string) int {
 		return 2
 	}
 	for i, tier := range pol.Tiers {
-		for _, sel := range tier {
-			if ok, _ := path.Match(sel, class); ok {
-				return i
-			}
+		for _, sel := range tier.Selectors {
 			if ok, _ := path.Match(sel, project+"/"+class); ok {
 				return i
 			}

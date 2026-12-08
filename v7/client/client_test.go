@@ -40,11 +40,11 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 		ping    func(n int64) map[string]float64
 		stalled bool
 	}{
-		{"commits stop with callers waiting", func(int64) map[string]float64 { return map[string]float64{"commits": 7, "waiting": 2, "p99_ms": 1} }, true},
+		{"commits stop with callers waiting", func(int64) map[string]float64 { return map[string]float64{"releases": 7, "waiting": 2, "p99_ms": 1} }, true},
 		{"commits advance", func(n int64) map[string]float64 {
-			return map[string]float64{"commits": float64(n), "waiting": 2, "p99_ms": 1}
+			return map[string]float64{"releases": float64(n), "waiting": 2, "p99_ms": 1}
 		}, false},
-		{"nobody waiting", func(int64) map[string]float64 { return map[string]float64{"commits": 7, "waiting": 0, "p99_ms": 1} }, false},
+		{"nobody waiting", func(int64) map[string]float64 { return map[string]float64{"releases": 7, "waiting": 0, "p99_ms": 1} }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var pings atomic.Int64
@@ -93,7 +93,7 @@ func TestKeyedSubmitReplayedAfterDroppedReply(t *testing.T) {
 	jobs := map[string]string{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{"queue_progress": map[string]float64{"commits": float64(calls.Load())}})
+		json.NewEncoder(w).Encode(map[string]any{"queue_progress": map[string]float64{"releases": float64(calls.Load())}})
 	})
 	mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		var spec contract.Spec

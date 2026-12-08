@@ -69,10 +69,10 @@ type server struct {
 // other than the queue (long-polls and byte streams). Counting them would
 // make a quiet download look like a stalled queue to the client's
 // queue_stalled rule.
-var untracked = []string{
-	contract.RoutePing, contract.RouteWait, contract.RouteUploads, contract.RouteBlob,
-	contract.RouteResumeFile, contract.RoutePreflight,
-}
+var untracked = []string{contract.RoutePing, contract.RouteWait, filesPrefix}
+
+// filesPrefix is every file route; package files serves them all.
+const filesPrefix = "/api/files/"
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != contract.RouteRedeem[len("POST "):] && !s.authorized(r) {
@@ -146,12 +146,6 @@ type progress struct {
 	filled   bool
 }
 
-type progressReply struct {
-	Releases uint64  `json:"releases"`
-	Waiting  int64   `json:"waiting"`
-	P99MS    float64 `json:"p99_ms"`
-}
-
 func (p *progress) begin() func() {
 	start := time.Now()
 	p.waiting.Add(1)
@@ -167,7 +161,7 @@ func (p *progress) begin() func() {
 	}
 }
 
-func (p *progress) read() progressReply {
+func (p *progress) read() contract.QueueProgress {
 	p.mu.Lock()
 	n := p.next
 	if p.filled {
@@ -175,7 +169,7 @@ func (p *progress) read() progressReply {
 	}
 	lat := slices.Clone(p.recent[:n])
 	p.mu.Unlock()
-	out := progressReply{Releases: p.releases.Load(), Waiting: max(0, p.waiting.Load())}
+	out := contract.QueueProgress{Releases: p.releases.Load(), Waiting: max(0, p.waiting.Load())}
 	if len(lat) > 0 {
 		slices.Sort(lat)
 		out.P99MS = float64(lat[(len(lat)*99)/100]) / float64(time.Millisecond)

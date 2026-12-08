@@ -23,27 +23,6 @@ import (
 // Version is this binary's release, set by the build.
 var Version = "dev"
 
-// Author is package author's surface. v7/cmd sets Authoring to the real
-// functions; the cli only calls them.
-type Author struct {
-	Entry   func(ctx context.Context, adapterPath, entry string, o contract.Overrides) (contract.Submission, error)
-	Batch   func(path string) (contract.Submission, error)
-	Command func(o contract.Overrides, cmd []string, gpu string, cpu int, project, class, name string) (contract.Spec, error)
-	Init    func(dir string, o InitOptions) error
-	Smoke   func(ctx context.Context, adapterPath, entry, packageCache string, cmd []string) error
-	Check   func(path, entry string) error
-}
-
-// InitOptions mirrors author.InitOptions.
-type InitOptions struct {
-	Entry, Lock, Python string
-	Resumable           bool
-	Outputs             []string
-	Command             []string
-}
-
-var Authoring Author
-
 const usage = `Usage: myce COMMAND [options]
 
   join     Lend this machine

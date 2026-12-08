@@ -25,12 +25,6 @@ const horizon = 20
 
 const decay = 1 - 1.0/horizon
 
-// WholeCard is the card peak of a discrete card with no measured device
-// peak: the job holds the whole card (memory v2 R6, "a failed allocation can
-// land on a co-tenant"). Package plan keeps the same value; the contract
-// should name it (see the PR body).
-const WholeCard = uint64(math.MaxUint64)
-
 // moments is a decayed weighted mean and variance.
 type moments struct{ w, w2, s1, s2 float64 }
 
@@ -56,6 +50,7 @@ func (m *moments) spread() float64 {
 }
 
 // route is everything learned for one work and variant in one scope: one
+// job on one machine (a job's own attempts outrank its kind's), one
 // machine, or one platform (the variant's OS, arch and backend plus the
 // machine's memory layout).
 type route struct {
@@ -129,6 +124,10 @@ func (r *route) addSetup(key string, d time.Duration) {
 	m.add(d.Seconds())
 }
 
+func jobKey(job, variant, machine string) string {
+	return job + "\x00" + variant + "\x00j:" + machine
+}
+
 func machineKey(w contract.WorkKey, variant, machine string) string {
 	return string(w) + "\x00" + variant + "\x00m:" + machine
 }
@@ -146,7 +145,11 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 	layout := o.Platform.MemoryLayout
 	exact, plat := e.route(machineKey(o.Work, o.Variant, o.Machine)), e.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
-	for _, r := range []*route{exact, plat} {
+	scopes := []*route{exact, plat}
+	if o.Job != "" {
+		scopes = append(scopes, e.route(jobKey(o.Job, o.Variant, o.Machine)))
+	}
+	for _, r := range scopes {
 		r.ok, r.ends = r.ok*decay, r.ends*decay+1
 		if accepted {
 			r.ok++
@@ -159,17 +162,19 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 			r.save.add(o.SaveSeconds)
 		}
 	}
-	if accepted && o.Setup > 0 {
-		exact.addSetup(o.Fingerprint, o.Setup)
-		plat.addSetup(o.Machine, o.Setup)
+	// Setup is staging plus build and check: the build part is learned per
+	// route, staging as the machine's rate (bytes over staging time).
+	if build := o.Setup - o.Staging; accepted && build > 0 {
+		exact.addSetup(o.Fingerprint, build)
+		plat.addSetup(o.Machine, build)
 	}
-	if o.StagedBytes > 0 && o.Setup > 0 {
+	if o.StagedBytes > 0 && o.Staging > 0 {
 		r := e.rate[o.Machine]
 		if r == nil {
 			r = &ratio{}
 			e.rate[o.Machine] = r
 		}
-		r.bytes, r.secs = r.bytes*decay+float64(o.StagedBytes), r.secs*decay+o.Setup.Seconds()
+		r.bytes, r.secs = r.bytes*decay+float64(o.StagedBytes), r.secs*decay+o.Staging.Seconds()
 	}
 	st := e.staged[o.Work]
 	if st == nil {
@@ -215,43 +220,41 @@ func (w *window) current() uint64 {
 // Estimate answers the one estimate for a route. Each term takes the exact
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.
-func (e *estimator) Estimate(work contract.WorkKey, v contract.Variant, m contract.MachineView) contract.Estimate {
+func (e *estimator) Estimate(job string, work contract.WorkKey, v contract.Variant, m contract.MachineView) contract.Estimate {
 	vk := contract.VariantKey(v)
 	layout := m.Inventory.Kind.MemoryLayout
-	exact, plat := e.routes[machineKey(work, vk, m.ID)], e.routes[platformKey(work, vk, layout)]
+	own, exact, plat := e.routes[jobKey(job, vk, m.ID)], e.routes[machineKey(work, vk, m.ID)], e.routes[platformKey(work, vk, layout)]
+	pick := func(has func(*route) bool) *route {
+		for _, r := range []*route{own, exact, plat} {
+			if r != nil && has(r) {
+				return r
+			}
+		}
+		return nil
+	}
 	out := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1,
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
-	if r := pick(exact, plat, func(r *route) bool { return r.run.known() }); r != nil {
+	if r := pick(func(r *route) bool { return r.run.known() }); r != nil {
 		out.Duration, out.Spread, out.Samples = secs(r.run.mean()), secs(r.run.spread()), r.run.samples()
 	}
-	if r := pick(exact, plat, func(r *route) bool { return r.ends > 0 }); r != nil {
+	if r := pick(func(r *route) bool { return r.ends > 0 }); r != nil {
 		// One virtual success is the prior: no history is 1, and a route
 		// that only failed is costlier but never priced out of reach.
 		out.Success = (r.ok + 1) / (r.ends + 1)
 	}
-	if r := pick(exact, plat, func(r *route) bool { return r.cores.known() }); r != nil {
+	if r := pick(func(r *route) bool { return r.cores.known() }); r != nil {
 		out.Cores = r.cores.mean()
 	}
-	if r := pick(exact, plat, func(r *route) bool { return r.save.known() }); r != nil {
+	if r := pick(func(r *route) bool { return r.save.known() }); r != nil {
 		out.SaveTime = secs(r.save.mean())
 	}
 	out.Setup = e.setup(work, v, m, exact, plat)
 	fam := family(vk, layout)
 	out.PeakHost = e.peak(work, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard = e.peak(work, fam, "card", cardCeiling(m, v.Target.Platform), WholeCard)
+		out.PeakCard = e.peak(work, fam, "card", cardCeiling(m, v.Target.Platform), contract.WholeCard)
 	}
 	return out
-}
-
-func pick(exact, plat *route, has func(*route) bool) *route {
-	if exact != nil && has(exact) {
-		return exact
-	}
-	if plat != nil && has(plat) {
-		return plat
-	}
-	return nil
 }
 
 func secs(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
@@ -263,16 +266,16 @@ func secs(s float64) time.Duration { return time.Duration(s * float64(time.Secon
 // A fingerprint change resets the machine's own term: its evidence is keyed
 // by fingerprint and never returns through the platform.
 func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
-	if Prepared(v, m) {
-		st, r := e.staged[work], e.rate[m.ID]
-		if !st.known() || st.mean() <= 0 || r == nil || r.bytes <= 0 {
-			return 0
-		}
-		return secs(st.mean() / (r.bytes / r.secs))
+	var staging time.Duration
+	if st, r := e.staged[work], e.rate[m.ID]; st.known() && st.mean() > 0 && r != nil && r.bytes > 0 {
+		staging = secs(st.mean() / (r.bytes / r.secs))
+	}
+	if contract.Prepared(v, m.Ready) {
+		return staging
 	}
 	if exact != nil {
 		if s := exact.setup[m.Inventory.Fingerprint]; s.known() {
-			return secs(s.mean())
+			return staging + secs(s.mean())
 		}
 	}
 	var w, s1 float64
@@ -284,7 +287,7 @@ func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.
 		}
 	}
 	if w > 0 {
-		return secs(s1 / w)
+		return staging + secs(s1/w)
 	}
 	return contract.Unknown
 }
@@ -346,17 +349,3 @@ func poolCeiling(m contract.MachineView, name string, or uint64) uint64 {
 	}
 	return or
 }
-
-// Prepared reports a route that needs no environment build or
-// qualification check on this machine: its environment key and, for an
-// extension, its qualified variant key are in the machine's Ready list.
-func Prepared(v contract.Variant, m contract.MachineView) bool {
-	if v.Environment != nil && v.Environment.Key != "" && !slices.Contains(m.Ready, v.Environment.Key) {
-		return false
-	}
-	return v.Extension == "" || slices.Contains(m.Ready, ReadyKey(v))
-}
-
-// ReadyKey is the Ready entry of a qualified extension variant. The worker
-// reports it; the contract should define it (see the PR body).
-func ReadyKey(v contract.Variant) string { return v.Extension + "@" + contract.VariantKey(v) }

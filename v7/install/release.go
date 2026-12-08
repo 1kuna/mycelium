@@ -26,10 +26,6 @@ import (
 	"mycelium/v7/contract"
 )
 
-// SettingRelease is the queue setting that holds the approved Release. The
-// queue core reads it to put the fleet target in check-in replies.
-const SettingRelease = "fleet.release"
-
 // Targets are the release builds, with whether each needs cgo (native Mac
 // owner sensing).
 var Targets = []struct {
@@ -97,8 +93,10 @@ func Verify(data []byte, key ed25519.PublicKey) (Manifest, error) {
 	return m, m.Validate()
 }
 
-// Release is the approved fleet target (the SettingRelease value).
+// Release is the approved fleet target (the contract.SettingRelease value).
+// Targets is the part the queue core reads (contract.FleetRelease).
 type Release struct {
+	contract.FleetRelease
 	Signed   []byte   `json:"signed_release"`
 	Key      []byte   `json:"publisher_key"`
 	Manifest Manifest `json:"manifest"`
@@ -131,7 +129,7 @@ func fleetHandler(q contract.Queue) http.Handler {
 	m := http.NewServeMux()
 	current := func(ctx context.Context) (Release, bool, error) {
 		var r Release
-		raw, err := q.Setting(ctx, SettingRelease)
+		raw, err := q.Setting(ctx, contract.SettingRelease)
 		if err != nil || len(raw) == 0 {
 			return r, false, err
 		}
@@ -164,7 +162,7 @@ func fleetHandler(q contract.Queue) http.Handler {
 			return
 		}
 		value, _ := json.Marshal(r)
-		if err := q.SetSetting(req.Context(), SettingRelease, value); err != nil {
+		if err := q.SetSetting(req.Context(), contract.SettingRelease, value); err != nil {
 			apiError(w, 500, "request_failed", "release not stored")
 			return
 		}
@@ -209,7 +207,12 @@ func approve(a Approval, old Release, held bool) (Release, error) {
 	if held && semver.Compare(m.Version, old.Manifest.Version) <= 0 && !a.AllowDowngrade {
 		return Release{}, fmt.Errorf("release %s is not newer than approved %s; pass --allow-downgrade", m.Version, old.Manifest.Version)
 	}
-	return Release{Signed: a.Signed, Key: a.Key, Manifest: m, Origin: strings.TrimRight(a.Origin, "/"), CACert: a.CACert}, nil
+	r := Release{Signed: a.Signed, Key: a.Key, Manifest: m, Origin: strings.TrimRight(a.Origin, "/"), CACert: a.CACert}
+	r.Targets = map[string]contract.ReleaseTarget{}
+	for _, art := range m.Artifacts {
+		r.Targets[art.OS+"/"+art.Arch] = *r.Target(art.OS, art.Arch)
+	}
+	return r, nil
 }
 
 // publisher is an HTTPS client trusting the publisher's CA when one is held.

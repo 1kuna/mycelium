@@ -63,7 +63,7 @@ func TestImportKeepsEverything(t *testing.T) {
 		t.Fatal("imported twice into one database")
 	}
 
-	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, FileRetention: core.DefaultFileRetention})
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil }, FileRetention: core.DefaultFileRetention})
 	if err != nil {
 		t.Fatal(err)
 	}

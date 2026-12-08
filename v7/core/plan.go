@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"slices"
 	"time"
 
@@ -49,11 +50,13 @@ func (q *Queue) planPass() error {
 		fillEstimates(&snap, est)
 	}
 	p := q.cfg.Planner.Plan(snap)
+	needed := neededKeys(snap)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if fresh {
 		q.estimator, q.estAt = est, len(obs)
 	}
+	q.needed = needed
 	return q.apply(snap, p)
 }
 
@@ -71,6 +74,9 @@ func (q *Queue) snapshot() (contract.Snapshot, []contract.Observation, contract.
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Machine: a.Machine, Devices: a.Devices, Cores: a.Cores, Expected: a.Expected,
 			StartedAt: a.GrantedAt, Stopping: a.Stop != nil || a.EndedAt != nil, Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+		if a.Stop != nil {
+			ra.StopAt = a.Stop.At
+		}
 		if a.StartedAt != nil {
 			ra.StartedAt = *a.StartedAt
 			if j != nil && a.EndedAt == nil {
@@ -87,17 +93,11 @@ func (q *Queue) snapshot() (contract.Snapshot, []contract.Observation, contract.
 		s.Machines = append(s.Machines, q.machineView(m, now, running[m.rec.ID]))
 	}
 	slices.SortFunc(s.Machines, func(a, b contract.MachineView) int { return compare(a.ID, b.ID) })
-	active := map[string]int{} // fan-out parent -> unfinished started pieces
-	for _, j := range q.jobs {
-		if j.Parent != "" && current[j.ID] != nil {
-			active[j.Parent]++
-		}
-	}
 	for _, j := range q.jobs {
 		if len(j.Children) > 0 {
 			continue // a fan-out parent runs only through its pieces
 		}
-		s.Jobs = append(s.Jobs, q.jobView(j, current[j.ID], active, now))
+		s.Jobs = append(s.Jobs, q.jobView(j, current[j.ID]))
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
 	if q.estimator != nil && q.estAt == len(q.obs) {
@@ -123,8 +123,8 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		elapsed, allowance = now.Sub(q.openedAt), max(allowance, q.cfg.RestartGrace)
 	}
 	v := contract.MachineView{
-		ID: m.rec.ID, Session: m.rec.Session, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Role,
-		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > m.period+m.period/2,
+		ID: m.rec.ID, Session: m.rec.Session, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
+		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > m.period+m.period/2, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running,
 	}
 	if v.Off == "" && m.rec.Leaving {
@@ -136,14 +136,20 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 }
 
 // jobView is one job as the planner sees it.
-func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt, active map[string]int, now time.Time) contract.JobView {
+func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
 	s := j.Spec
 	v := contract.JobView{
 		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
 		StartBy: j.StartBy, GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), Variants: q.variants[j.ID],
-		Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
+		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
 		Ready: s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
+	}
+	if !v.Ready {
+		v.Upstream = q.producer(j)
+	}
+	if p := q.jobs[j.Parent]; p != nil && p.Spec.FanOut != nil {
+		v.Group, v.GroupLimit = p.ID, p.Spec.FanOut.MaxConcurrency
 	}
 	v.Allowed = s.AllowedMachines
 	if allow, ok := q.policy.Allow[s.Project]; ok {
@@ -173,13 +179,27 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt, active m
 			}
 		}
 	}
-	v.Reason = q.coreReason(j, active, now)
+	v.Reason = coreReason(j)
 	return v
 }
 
-// coreReason is the wait core owns: paused, needs_you, and a fan-out's own
-// concurrency limit. Every other reason comes from the plan.
-func (q *Queue) coreReason(j *store.Job, active map[string]int, now time.Time) *contract.Reason {
+// inputKeys are the input cache keys a job's attempt stages (its uploaded
+// and dependency files, shared inputs and model snapshots).
+func (q *Queue) inputKeys(j *store.Job) []string {
+	files := j.Spec.Files
+	if j.Dependency != nil && len(j.Dependency.Files) > 0 {
+		files = maps.Clone(files)
+		if files == nil {
+			files = contract.FileManifest{}
+		}
+		maps.Copy(files, j.Dependency.Files)
+	}
+	return contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+}
+
+// coreReason is the wait core owns: paused and needs_you. Every other
+// reason comes from the plan.
+func coreReason(j *store.Job) *contract.Reason {
 	switch {
 	case j.State == contract.StatePaused && j.NeedsYou != "":
 		return &contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Clears: "the job's inputs or checkpoint are fixed and it is resumed",
@@ -190,12 +210,6 @@ func (q *Queue) coreReason(j *store.Job, active map[string]int, now time.Time) *
 			next = "myce resume " + j.Pause.Parent
 		}
 		return &contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou, Clears: "the job is resumed", Next: next}
-	case j.State == contract.StateQueued && j.Parent != "":
-		p := q.jobs[j.Parent]
-		if p != nil && p.Spec.FanOut != nil && p.Spec.FanOut.MaxConcurrency > 0 && active[j.Parent] >= p.Spec.FanOut.MaxConcurrency {
-			return &contract.Reason{Code: contract.ReasonProjectLimit, Owner: contract.OwnerPolicy, Clears: "a running piece of the same fan-out settles",
-				Next: "wait, or raise the fan-out's max_concurrency"}
-		}
 	}
 	return nil
 }
@@ -207,7 +221,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 		j.Estimates = map[contract.RouteKey]contract.Estimate{}
 		for vi, v := range j.Variants {
 			for _, m := range s.Machines {
-				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(j.Work, v, m)
+				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(j.ID, j.Work, v, m)
 			}
 		}
 	}
@@ -238,7 +252,7 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 			v := vs[st.Variant]
 			a := &store.Attempt{
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
-				Variant: st.Variant, VariantKey: contract.VariantKey(v), Target: v.Target, Devices: st.Devices, Cores: st.Cores,
+				Variant: st.Variant, VariantKey: contract.VariantKey(v), Target: v.Target.On(m.rec.Inventory.Kind), Devices: st.Devices, Cores: st.Cores,
 				Expected: st.Expected, Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
@@ -289,4 +303,55 @@ func (q *Queue) roomFor(m *machine, st contract.Start, alsoGranted uint64) bool 
 		}
 	}
 	return true
+}
+
+// producer is the job a waiting consumer's `after:` names: one piece of a
+// fan-out, or the job itself.
+func (q *Queue) producer(j *store.Job) string {
+	a := j.Spec.After
+	if a == nil {
+		return ""
+	}
+	if p := q.jobs[a.Job]; p != nil && a.Piece != "" {
+		for _, id := range p.Children {
+			if c := q.jobs[id]; c != nil && c.Piece == a.Piece {
+				return id
+			}
+		}
+	}
+	return a.Job
+}
+
+// neededKeys maps each cache and environment key that queued work needs to
+// its highest class, so each machine's sweep frees production's last.
+func neededKeys(s contract.Snapshot) map[string]string {
+	rank := func(class string) int {
+		switch class {
+		case "production":
+			return 0
+		case "deadline":
+			return 1
+		}
+		return 2
+	}
+	out := map[string]string{}
+	need := func(key, class string) {
+		if old, ok := out[key]; key != "" && (!ok || rank(class) < rank(old)) {
+			out[key] = class
+		}
+	}
+	for _, j := range s.Jobs {
+		if j.Running != nil || j.State != contract.StateQueued {
+			continue
+		}
+		for _, k := range j.Inputs {
+			need(k, j.Class)
+		}
+		for _, v := range j.Variants {
+			if v.Environment != nil {
+				need(v.Environment.Key, j.Class)
+			}
+		}
+	}
+	return out
 }

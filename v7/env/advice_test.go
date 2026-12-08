@@ -10,9 +10,9 @@ import (
 )
 
 func fleet() contract.View {
-	cuda := contract.MachineView{ID: "gpu-box", Fresh: true, Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64"},
+	cuda := contract.MachineView{ID: "gpu-box", Fresh: true, Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}},
 		LogicalCPUs: 32, RAMBytes: 128 << 30, Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}}}
-	mac := contract.MachineView{ID: "owner-laptop-7", Fresh: true, Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "darwin", Arch: "arm64"},
+	mac := contract.MachineView{ID: "owner-laptop-7", Fresh: true, Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}},
 		LogicalCPUs: 12, RAMBytes: 64 << 30, Devices: []contract.Device{{ID: "metal:0", Platform: "metal", MemoryBytes: 64 << 30, Unified: true}}}}
 	return contract.View{At: time.Unix(100, 0), Machines: []contract.MachineView{cuda, mac}}
 }
@@ -50,7 +50,7 @@ func TestResolveNamesWhyEachMachineCan(t *testing.T) {
 func TestPortabilityByMachineKind(t *testing.T) {
 	x := fixtureExtension(t, "true")
 	v := fleet()
-	v.Machines[1].Inventory.Kind = contract.MachineKind{OS: x.Variants[0].Target.OS, Arch: x.Variants[0].Target.Arch}
+	v.Machines[1].Inventory.Kind = contract.MachineKind{OS: x.Variants[0].Target.OS, Arch: x.Variants[0].Target.Arch, Platforms: []string{"cpu", "fake"}}
 	v.Machines[1].Inventory.Devices = []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 8 << 30}}
 	v.Machines[1].Inventory.Sandbox = []string{"seatbelt"}
 	v.Extensions = []contract.Extension{*x}

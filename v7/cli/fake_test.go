@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -172,24 +171,4 @@ func (f *fakeAPI) find(id string) *contract.Job {
 		}
 	}
 	return nil
-}
-
-// fakeAuthor lowers commands and entries without package author.
-func fakeAuthor() Author {
-	return Author{
-		Command: func(o contract.Overrides, cmd []string, gpu string, cpu int, project, class, name string) (contract.Spec, error) {
-			s := contract.Spec{Name: cmpOr(name, cmd[0]), Project: project, Class: class, SubmissionKey: o.Key, Run: contract.RunSpec{Command: cmd}}
-			s.Needs.Platform.Required = []string{cmpOr(gpu, "cpu")}
-			return s, nil
-		},
-		Entry: func(ctx context.Context, adapter, entry string, o contract.Overrides) (contract.Submission, error) {
-			return contract.Submission{Spec: contract.Spec{Name: entry, Project: "example", SubmissionKey: "entry-key", Args: o.Args}}, nil
-		},
-		Batch: func(path string) (contract.Submission, error) {
-			return contract.Submission{Spec: contract.Spec{Name: "batch", Project: "example", SubmissionKey: "batch-key"}}, nil
-		},
-		Check: func(path, entry string) error { return nil },
-		Init:  func(dir string, o InitOptions) error { return nil },
-		Smoke: func(ctx context.Context, adapter, entry, cache string, cmd []string) error { return nil },
-	}
 }

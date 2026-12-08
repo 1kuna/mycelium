@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -185,6 +186,10 @@ func (f *fakeQueue) View(ctx context.Context) (contract.View, error) {
 	defer f.mu.Unlock()
 	v := f.view
 	v.Seq = f.seq
+	v.Jobs = slices.Clone(v.Jobs)
+	for i := range v.Jobs {
+		v.Jobs[i].CompletionTarget = f.targets[v.Jobs[i].ID]
+	}
 	return v, nil
 }
 
@@ -310,11 +315,7 @@ func (f *fakeQueue) Receiver(ctx context.Context, project, name string) (contrac
 	return f.receivers[project+"/"+name], nil
 }
 
-func (f *fakeQueue) NotifyTarget(ctx context.Context, job string) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.targets[job], nil
-}
+func (f *fakeQueue) FileStored(ctx context.Context, ref contract.FileRef) error { return nil }
 
 // fakeBlobs answers the file routes with a marker so tests see them reach it.
 type fakeBlobs struct{}

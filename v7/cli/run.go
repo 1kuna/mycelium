@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
@@ -96,7 +98,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 			}
 		}
 		o.Platform, o.Args, o.Inputs = explicit(f, "platform", platform), f.Args(), inputs
-		sub, err := Authoring.Entry(ctx, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o)
+		sub, err := author.Entry(ctx, cmpOr(*adapter, filepath.Join(".mycelium", "adapter.yaml")), *entry, o)
 		if err != nil {
 			return err
 		}
@@ -120,7 +122,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	o.Key = cmpOr(*key, "run-"+rand.Text())
-	spec, err := Authoring.Command(o, f.Args(), *gpu, *cpu, *project, *class, *name)
+	spec, err := author.Command(o, f.Args(), *gpu, *cpu, *project, *class, *name)
 	if err != nil {
 		return err
 	}
@@ -179,6 +181,9 @@ func runEntry(ctx context.Context, s stdio, a *authority, sub contract.Submissio
 		return err
 	}
 	defer unlock()
+	if err := registerExtension(ctx, c, sub.Extension); err != nil {
+		return err
+	}
 	uploads, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
 	if err != nil {
 		return err
@@ -213,6 +218,15 @@ func runEntry(ctx context.Context, s stdio, a *authority, sub contract.Submissio
 
 // upload sends local inputs and the source bundle, naming each in
 // spec.Files. A name the spec already holds must keep the same bytes.
+// registerExtension registers a variant entry's frozen extension, so the
+// submit that names its digest finds it. Registering again is harmless.
+func registerExtension(ctx context.Context, c *client.Client, x *contract.Extension) error {
+	if x == nil {
+		return nil
+	}
+	return c.Call(ctx, http.MethodPost, "/api/extensions", x, nil)
+}
+
 func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string) (map[string]string, error) {
 	files := maps.Clone(inputs)
 	if source != "" {

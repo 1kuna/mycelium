@@ -163,7 +163,8 @@ func killTree(a *attempt) {
 // if the owner leaves within their usual pause it thaws and continues. If
 // they stay a full pause, a saving job thaws at background priority, saves
 // and moves; a job that can't save stays frozen until they leave.
-func (w *worker) ownerRule(s contract.Sample, pause time.Duration) {
+func (w *worker) ownerRule(s contract.Sample) {
+	pause := s.Owner.Pause
 	here := s.Owner.Personal && !s.Owner.LendingOn && s.Owner.OwnerHere
 	now := w.clock.Now()
 	for _, a := range w.attempts {

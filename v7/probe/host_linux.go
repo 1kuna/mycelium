@@ -101,21 +101,24 @@ func chassis() string {
 	return "desktop"
 }
 
-// containment is cgroup-v2 when the worker's cgroup can hand attempts the
-// memory controller.
-func containment() string {
-	data, _ := os.ReadFile("/proc/self/cgroup")
-	for _, line := range strings.Split(string(data), "\n") {
-		if rest, ok := strings.CutPrefix(line, "0::"); ok {
-			for _, dir := range []string{rest, filepath.Dir(rest)} {
-				if slices.Contains(strings.Fields(readTrim(filepath.Join("/sys/fs/cgroup", dir, "cgroup.controllers"))), "memory") {
-					return "cgroup-v2"
-				}
-			}
-		}
+// containment is cgroup-v2 when the worker has a delegated slice
+// (NodeConfig.Slice) that can hand each attempt the memory controller: the
+// runner then gives every attempt its own cgroup and memory limit.
+func containment(slice string) string {
+	if slice == "" {
+		return "none"
+	}
+	if !filepath.IsAbs(slice) {
+		slice = filepath.Join("/sys/fs/cgroup", slice)
+	}
+	if slices.Contains(strings.Fields(readTrim(filepath.Join(slice, "cgroup.controllers"))), "memory") {
+		return "cgroup-v2"
 	}
 	return "none"
 }
+
+// allowSleep: Linux gives no sleep announcement to hold.
+func allowSleep() {}
 
 // pciGPU is one display or accelerator function in sysfs, the physical
 // truth that runtimes are matched against.

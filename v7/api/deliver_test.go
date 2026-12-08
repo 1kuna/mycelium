@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -101,6 +102,10 @@ func TestWebhookDeliveredExactlyOnceAcrossRestart(t *testing.T) {
 
 	stop := start(t, f, "", clock)
 	eventually(t, "the first delivery", func() bool { return len(rcv.events()) == 1 })
+	eventually(t, "the first delivery recorded", func() bool {
+		raw, _ := f.Setting(context.Background(), notifySetting)
+		return bytes.Contains(raw, []byte(`"j1"`))
+	})
 	f.publish(contract.Event{Kind: "job", Job: "j1", State: contract.StateSucceeded})
 	if err := stop(); err != nil {
 		t.Fatal(err)

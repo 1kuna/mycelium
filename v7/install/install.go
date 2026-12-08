@@ -121,9 +121,8 @@ var Service = func(ctx context.Context, name string, args ...string) error {
 // Setup is one role's installation: its node configuration and token.
 type Setup struct {
 	Layout
-	Node        contract.NodeConfig
-	Fingerprint string
-	Token       string
+	Node  contract.NodeConfig
+	Token string
 }
 
 func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -143,6 +142,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		f.StringVar(&n.Listen, "listen", "127.0.0.1:7331", "address the queue serves on")
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
+		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
+		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
+		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
 		f.BoolVar(&n.Personal, "personal", false, "the owner's own machine (detected from a laptop chassis)")
 		f.Func("native-read-root", "folder native jobs may read (repeat)", func(v string) error { n.ReadRoots = append(n.ReadRoots, v); return nil })
 		f.Func("native-exec-root", "folder native jobs may read and execute (repeat)", func(v string) error { n.ExecRoots = append(n.ExecRoots, v); return nil })
@@ -220,7 +222,7 @@ func (s Setup) Apply(ctx context.Context) error {
 	if err := copyBinary(s.Binary()); err != nil {
 		return err
 	}
-	if err := writeJSON(s.Config(), client.Installed{NodeConfig: s.Node, Fingerprint: s.Fingerprint}); err != nil {
+	if err := writeJSON(s.Config(), s.Node); err != nil {
 		return err
 	}
 	if err := writeFile(filepath.Join(s.State(), ".myce-format"), []byte(contract.StateFormat+"\n"), 0o600); err != nil {

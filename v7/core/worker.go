@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"reflect"
 	"time"
@@ -51,7 +52,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	var reply contract.CheckinReply
 	changed := false
 	err := q.tx(func(w *txn) error {
-		rec := q.checkinMachine(w, m, c)
+		q.checkinMachine(w, m, c)
 		for id, a := range q.attempts {
 			if a.Machine != c.Machine || a.Session == c.Session {
 				continue
@@ -91,9 +92,6 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				reply.Directives = append(reply.Directives, *d)
 			}
 		}
-		if c.Leaving && !rec.Leaving {
-			q.leave(w, c.Machine, false)
-		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
 	})
@@ -123,7 +121,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		reply.Period = busyPeriod
 	}
 	m.period = reply.Period
-	reply.Off = m.rec.Off
+	reply.Off, reply.Needed = m.rec.Off, q.needed
+	if t, ok := q.fleet.Targets[m.rec.Inventory.Kind.OS+"/"+m.rec.Inventory.Kind.Arch]; ok {
+		reply.Release = &t
+	}
 	return reply, nil
 }
 
@@ -143,7 +144,7 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		return rec
 	}
 	rec := &m.rec
-	if c.Session != rec.Session || c.Version != rec.Version || c.Inventory != nil && !reflect.DeepEqual(*c.Inventory, rec.Inventory) || rec.Leaving && !c.Leaving && c.Session != rec.Session {
+	if c.Session != rec.Session || c.Version != rec.Version || c.Inventory != nil && !reflect.DeepEqual(*c.Inventory, rec.Inventory) {
 		rec = w.machine(c.Machine)
 		if c.Session != rec.Session {
 			rec.Leaving = false
@@ -187,15 +188,16 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	switch r.Phase {
 	case contract.PhaseRefused:
 		wa := w.attempt(id)
-		if r.Cause != nil && r.Cause.Code == "checkpoint_floor_missing" {
-			q.endAttempt(w, wa, contract.OutcomeHostFault, r.Cause, nil)
+		q.endAttempt(w, wa, contract.OutcomeHostFault, r.Cause, nil)
+		// A launch refused for something only the submitter can fix (its
+		// save, an input or its working folder is gone or invalid) waits for
+		// them: no machine can do better.
+		if detail := submitterFault(r.Cause); detail != "" {
 			if j := w.job(a.Ref.Job); !j.State.Terminal() && j.CancelledAt == nil {
-				j.State, j.NeedsYou, j.PausedAt = contract.StatePaused, r.Cause.Code, tptr(w.now)
-				j.Pause = &contract.JobPause{Reason: "no usable save at or above the accepted generation"}
+				j.State, j.NeedsYou, j.PausedAt = contract.StatePaused, detail, tptr(w.now)
+				j.Pause = &contract.JobPause{Reason: "the launch was refused: " + detail}
 				j.PauseRevision++
 			}
-		} else {
-			q.endAttempt(w, wa, contract.OutcomeHostFault, r.Cause, nil)
 		}
 		wa.Released = true
 		q.afterRelease(w, a.Ref.Job)
@@ -434,13 +436,11 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 		Ref: a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, Cores: a.Cores, Expected: a.Expected,
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
-		Resumable: s.Resumable, Logs: s.Logs, WorkerData: s.WorkerData, Extension: q.extensionFor(s),
+		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
+		Extension: q.extensionFor(s), Args: s.Args,
 	}
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
-	}
-	if l.Extension != nil && len(l.Command) == 0 {
-		l.Command = s.Args // the extension's run takes the job's arguments
 	}
 	if vs := q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(vs) {
 		l.Variant = vs[a.Variant]
@@ -455,6 +455,11 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 	if len(s.Files) > 0 || j.Dependency != nil {
 		l.Inputs = contract.FileManifest{}
 		for k, v := range s.Files {
+			if k == contract.SourceBundle {
+				src := v
+				l.Source = &src // unpacked into the work folder, never copied as a file
+				continue
+			}
 			l.Inputs[k] = v
 		}
 		if j.Dependency != nil {
@@ -483,4 +488,17 @@ func (q *Queue) interruption(m *machine) time.Duration {
 		}
 	}
 	return q.clock.Now().Sub(m.rec.FirstSeen) / time.Duration(n)
+}
+
+// submitterFault names a refusal cause only the submitter can fix, or "".
+func submitterFault(c *contract.Cause) string {
+	switch {
+	case c == nil:
+		return ""
+	case c.Code == "checkpoint_floor_missing", c.Class == "job":
+		return cmp.Or(c.Code, c.Operation)
+	case c.Operation == "input_staging" && (c.Class == "not_found" || c.Class == "invalid"):
+		return cmp.Or(c.Code, "input_"+c.Class)
+	}
+	return ""
 }

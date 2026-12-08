@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,7 +53,7 @@ func (r *execRunner) Start(ctx context.Context, s contract.ProcessSpec) (contrac
 	return p, nil
 }
 
-func (r *execRunner) Adopt(context.Context, contract.Custody) (contract.Process, error) {
+func (r *execRunner) Adopt(context.Context, contract.Custody, io.Writer) (contract.Process, error) {
 	return nil, nil
 }
 
@@ -79,6 +80,7 @@ type sweeper struct {
 }
 
 func (s *sweeper) Register(e contract.Evictable) { s.registered = append(s.registered, e) }
+func (s *sweeper) SetNeeded(map[string]string)   {}
 func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
 	s.needs = append(s.needs, b)
 	return nil
@@ -143,7 +145,7 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 		t.Fatalf("present environment rebuilt: %v", err)
 	}
 	c.Release(act.Key)
-	if !slices.Contains(c.Ready(), act.Key) {
+	if !slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
 		t.Fatal("built environment not ready")
 	}
 	entries := c.Entries()
@@ -153,7 +155,7 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	if err := c.Remove(t.Context(), act.Key); err != nil {
 		t.Fatal(err)
 	}
-	if slices.Contains(c.Ready(), act.Key) {
+	if slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
 		t.Fatal("evicted environment still ready")
 	}
 	if _, err := c.Prepare(t.Context(), req); err != nil || len(r.started()) == builds {
@@ -248,19 +250,19 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 		}
 		return n
 	}
-	qualified := QualifiedKey(contract.Variant{Target: v.Target, Cards: 1, Extension: x.Digest})
+	qualified := contract.ReadyKey(contract.Variant{Target: v.Target, Cards: 1, Extension: x.Digest})
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
 		t.Fatalf("first prepare: %v, %d checks", err, checks())
 	}
-	if !slices.Contains(c.ReadyOn(inv), qualified) {
-		t.Fatalf("not qualified: %v", c.ReadyOn(inv))
+	if !slices.Contains(c.Ready(inv), qualified) {
+		t.Fatalf("not qualified: %v", c.Ready(inv))
 	}
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
 		t.Fatalf("a qualified variant was checked again: %v", err)
 	}
 	// The driver changes: the old check no longer counts; Prepare rechecks.
 	inv.Devices[1].Fingerprint = "driver-b"
-	if slices.Contains(c.ReadyOn(inv), qualified) {
+	if slices.Contains(c.Ready(inv), qualified) {
 		t.Fatal("qualification survived a fingerprint change")
 	}
 	logs := &bytes.Buffer{}
@@ -268,7 +270,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 2 || !strings.Contains(logs.String(), "fingerprint changed on fake:1") {
 		t.Fatalf("no automatic requalification: %v %d %q", err, checks(), logs)
 	}
-	if !slices.Contains(c.ReadyOn(inv), qualified) {
+	if !slices.Contains(c.Ready(inv), qualified) {
 		t.Fatal("requalified variant not ready")
 	}
 	// Eviction takes the check with the environment.
@@ -279,7 +281,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	if err := c.Remove(t.Context(), key); err != nil {
 		t.Fatal(err)
 	}
-	if ready := c.ReadyOn(inv); slices.Contains(ready, qualified) || slices.Contains(ready, key) {
+	if ready := c.Ready(inv); slices.Contains(ready, qualified) || slices.Contains(ready, key) {
 		t.Fatalf("evicted environment still ready: %v", ready)
 	}
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 3 {
@@ -295,7 +297,7 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "differs from native baseline") {
 		t.Fatalf("failed check: %v", err)
 	}
-	if slices.ContainsFunc(c.Ready(), func(k string) bool { return strings.HasPrefix(k, "qualified:") }) {
+	if slices.ContainsFunc(c.Ready(contract.Inventory{}), func(k string) bool { return strings.HasPrefix(k, "qualified:") }) {
 		t.Fatal("failed check qualified")
 	}
 }

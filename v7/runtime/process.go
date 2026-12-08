@@ -40,7 +40,21 @@ type exitRecord struct {
 	Code     int       `json:"code"`
 	Signaled bool      `json:"signaled,omitempty"`
 	Cause    string    `json:"cause,omitempty"`
+	Fault    string    `json:"fault,omitempty"`
 	At       time.Time `json:"at"`
+}
+
+// cause is the public cause of a fault the supervisor recorded.
+func (r exitRecord) cause() *contract.Cause {
+	switch r.Fault {
+	case faultSidecar:
+		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
+	case faultCommand:
+		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
+	case faultLauncher:
+		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
+	}
+	return nil
 }
 
 type process struct {
@@ -144,6 +158,35 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 	return r, err
 }
 
+// tail follows the attempt's log file from its current end into logs, for an
+// adopted tree whose output stream ended with the previous worker. It stops
+// once the tree is gone and the file is drained.
+func (p *process) tail(logs io.Writer) {
+	f, err := os.Open(logPath(p.plan.Dirs.Root))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.Seek(0, io.SeekEnd)
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			logs.Write(buf[:n])
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return
+		}
+		select {
+		case <-p.finished:
+			io.Copy(logs, f)
+			return
+		case <-time.After(capPeriod):
+		}
+	}
+}
+
 // relay copies the supervisor's output (the attempt's log stream) to logs.
 func (p *process) relay(out io.Reader, logs io.Writer) {
 	if logs == nil {
@@ -160,7 +203,7 @@ func (p *process) watch(wait func() error) {
 	if data, err := os.ReadFile(exitPath(p.plan.Dirs.Root)); err == nil {
 		var rec exitRecord
 		if json.Unmarshal(data, &rec) == nil {
-			exit = contract.Exit{Code: rec.Code, Signaled: rec.Signaled, At: rec.At}
+			exit = contract.Exit{Code: rec.Code, Signaled: rec.Signaled, Cause: rec.cause(), At: rec.At}
 		}
 	}
 	p.g.kill()

@@ -79,14 +79,27 @@ static int myce_thermal(void) {
 }
 
 // System sleep notices, written as one byte to a pipe from a run-loop thread.
+// The sleep is held (up to the system's 30 s) until the worker has sent its
+// notice and calls myce_allow_sleep.
 static io_connect_t myce_root;
 static int myce_sleep_fd = -1;
+static long myce_sleep_id = 0;
+static pthread_mutex_t myce_sleep_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void myce_allow_sleep(void) {
+	pthread_mutex_lock(&myce_sleep_mu);
+	if (myce_sleep_id) IOAllowPowerChange(myce_root, myce_sleep_id);
+	myce_sleep_id = 0;
+	pthread_mutex_unlock(&myce_sleep_mu);
+}
 
 static void myce_power_cb(void *ref, io_service_t svc, natural_t type, void *arg) {
 	switch (type) {
 	case kIOMessageSystemWillSleep:
+		pthread_mutex_lock(&myce_sleep_mu);
+		myce_sleep_id = (long)arg;
+		pthread_mutex_unlock(&myce_sleep_mu);
 		write(myce_sleep_fd, "s", 1);
-		IOAllowPowerChange(myce_root, (long)arg);
 		break;
 	case kIOMessageCanSystemSleep:
 		IOAllowPowerChange(myce_root, (long)arg);
@@ -165,7 +178,10 @@ func chassis() string {
 	return "desktop"
 }
 
-func containment() string { return "none" } // macOS has no kernel memory containment
+func containment(string) string { return "none" } // macOS has no kernel memory containment
+
+// allowSleep lets an announced sleep proceed.
+func allowSleep() { C.myce_allow_sleep() }
 
 // devices are the Apple silicon GPU: one unified Metal device whose memory
 // is the machine's RAM (MY-29: one pool, never counted twice).

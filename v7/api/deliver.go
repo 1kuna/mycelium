@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"slices"
@@ -17,16 +18,6 @@ import (
 
 	"mycelium/v7/contract"
 )
-
-// Notifications is what completion delivery reads beyond contract.Queue:
-// the registered receiver of a project's target (zero Receiver, nil error
-// when none is registered) and the target a job was submitted with ("" for
-// none). It is requested as a contract addition; the queue Deliver gets
-// must implement it.
-type Notifications interface {
-	Receiver(ctx context.Context, project, name string) (contract.Receiver, error)
-	NotifyTarget(ctx context.Context, job string) (string, error)
-}
 
 // Settings that make delivery survive a restart without resending.
 const (
@@ -49,16 +40,12 @@ const (
 // sent once to the hook as JSON on stdin. What was delivered is recorded
 // through queue settings, so a restart resends nothing.
 func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string, clock contract.Clock) error {
-	n, ok := q.(Notifications)
-	if !ok {
-		return errors.New("api: the queue does not expose receivers and notify targets")
-	}
 	if hook != "" {
 		if err := runHook(ctx, hook, nil, "--check"); err != nil {
 			return fmt.Errorf("api: health hook check failed: %w", err)
 		}
 	}
-	d := &deliverer{q: q, n: n, hook: hook, dest: parseAllow(allow), clock: clock, jobDue: map[string]time.Time{}, alertDue: map[string]time.Time{}}
+	d := &deliverer{q: q, hook: hook, dest: parseAllow(allow), clock: clock, jobDue: map[string]time.Time{}, alertDue: map[string]time.Time{}}
 	if err := d.load(ctx); err != nil {
 		return err
 	}
@@ -75,6 +62,9 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 		all = append(all, j.ID)
 	}
 	if err := d.pass(ctx, v, all); err != nil {
+		if ctx.Err() != nil {
+			return nil // stopped mid-pass: what was delivered is recorded
+		}
 		return err
 	}
 	for {
@@ -122,7 +112,6 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 
 type deliverer struct {
 	q        contract.Queue
-	n        Notifications
 	hook     string
 	dest     destinations
 	clock    contract.Clock
@@ -266,11 +255,15 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 	if !d.ready(d.jobDue, id) {
 		return false, nil
 	}
-	target, err := d.n.NotifyTarget(ctx, id)
-	if err != nil || target == "" {
-		return false, err
+	target := j.CompletionTarget
+	if target == "" {
+		return false, nil
 	}
-	recv, err := d.n.Receiver(ctx, j.Spec.Project, target)
+	recv, err := d.q.Receiver(ctx, j.Spec.Project, target)
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Status == http.StatusNotFound {
+		recv, err = contract.Receiver{}, nil // none registered yet: wait for one
+	}
 	if err != nil {
 		return false, err
 	}

@@ -143,7 +143,7 @@ func (q *Queue) Pause(ctx context.Context, id string, r contract.PauseJobRequest
 		wj.PauseRevision++
 		a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
 		if a != nil && a.EndedAt == nil {
-			a.Stop = &store.StopOrder{Cause: stopPause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
+			a.Stop = &store.StopOrder{Cause: contract.StopPause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine), At: w.now}
 			wj.State = contract.StateStopping
 		}
 		w.note(j.ID, "yield requested")

@@ -36,16 +36,17 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	at := func(h int) time.Time { return time.Unix(0, 0).Add(time.Duration(h) * time.Hour) }
 	gb := uint64(gib)
 	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
-		{Key: "prod", Volume: vol, Bytes: gb, NeededBy: "production", LastUsed: at(1)},
-		{Key: "exp", Volume: vol, Bytes: gb, NeededBy: "experiment", LastUsed: at(1)},
+		{Key: "prod", Volume: vol, Bytes: gb, LastUsed: at(1)},
+		{Key: "exp", Volume: vol, Bytes: gb, LastUsed: at(1)},
 		{Key: "old-fail", Volume: vol, Bytes: gb, Failure: true, LastUsed: at(2)},
 		{Key: "new-fail", Volume: vol, Bytes: gb, Failure: true, LastUsed: at(5)},
 		{Key: "idle-new", Volume: vol, Bytes: gb, LastUsed: at(9)},
 		{Key: "idle-old", Volume: vol, Bytes: gb, LastUsed: at(3)},
 		{Key: "live", Volume: vol, Bytes: 100 * gb, InUse: true},
 	}}
-	s := NewSweeper(contract.NewFakeClock(time.Now())).(*sweeper)
+	s := NewSweeper().(*sweeper)
 	s.Register(cache)
+	s.SetNeeded(map[string]string{"prod": "production", "exp": "experiment"})
 	total := uint64(1000) * gb // floor 40 GiB
 	s.disk = func(string) (uint64, uint64, error) { return 40*gb + freed, total, nil }
 

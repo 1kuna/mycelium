@@ -25,7 +25,8 @@ func (p *pass) place(j *job) {
 		p.out.Reasons[id] = *j.v.Reason
 		return
 	case !j.v.Ready:
-		p.out.Reasons[id] = p.reason(contract.ReasonUpstream, "", &p.soon, "")
+		by := p.upstreamBy(j)
+		p.out.Reasons[id] = p.reason(contract.ReasonUpstream, "", &by, j.v.Upstream)
 		return
 	}
 	routes := p.routes(j)
@@ -36,6 +37,10 @@ func (p *pass) place(j *job) {
 	p.blockedHere(j, routes)
 	if limit, ok := p.s.Policy.Limits[j.v.Project]; ok && p.running[j.v.Project] >= limit {
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, fmt.Sprintf("%d running", limit))
+		return
+	}
+	if limit := j.v.GroupLimit; limit > 0 && p.group[j.v.Group] >= limit {
+		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, fmt.Sprintf("fan-out max_concurrency %d", limit))
 		return
 	}
 	open := gateShared(routes)
@@ -66,7 +71,7 @@ func (p *pass) place(j *job) {
 	if len(wait) > 0 {
 		b, _ := p.best(wait)
 		if f := b.fence; f != nil {
-			by := p.soon
+			by := p.soon(b.m)
 			if f.known && f.dur != contract.Unknown {
 				by = f.until.Add(f.dur)
 			}
@@ -75,7 +80,7 @@ func (p *pass) place(j *job) {
 		}
 		until, g := b.start, endedBy(b.start)
 		if !b.known {
-			until, g = p.soon, func(h *holder) bool { return h.ends }
+			until, g = p.soon(b.m), func(h *holder) bool { return h.ends }
 		}
 		p.head(j, b, contract.ReasonWaitingForRoom, until, b.known, g, short(b))
 		return
@@ -187,11 +192,11 @@ func (p *pass) start(j *job, r *route, why string) {
 	}
 	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards,
 		Cores: r.cores, Expected: expected, Prepare: r.prepare, Why: why})
-	code, by := contract.ReasonStarting, p.soon
+	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
 		code = contract.ReasonPreparing
 		if r.est.Setup != contract.Unknown {
-			by = p.soon.Add(r.est.Setup)
+			by = by.Add(r.est.Setup)
 		}
 	}
 	p.out.Reasons[j.v.ID] = p.reason(code, r.m.v.ID, &by, why)
@@ -311,7 +316,7 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		victims[h] = true
 	}
 	r.devices, _ = r.m.fit(r, func(h *holder) bool { return h.stopping || victims[h] })
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+checkin), false, func(h *holder) bool { return h.stopping }, "")
+	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, func(h *holder) bool { return h.stopping }, "")
 	return true
 }
 

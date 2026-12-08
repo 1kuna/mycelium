@@ -1,0 +1,200 @@
+//go:build darwin || linux
+
+package dev
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"mycelium/v7/api"
+	"mycelium/v7/contract"
+	"mycelium/v7/core"
+	"mycelium/v7/env"
+	"mycelium/v7/files"
+	"mycelium/v7/learn"
+	"mycelium/v7/plan"
+	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
+)
+
+// The queue and worker assemblies. `myce queue`, `myce join` and `myce dev`
+// all build from these, so a dev session runs exactly the pieces the fleet
+// runs; only the clock, the inventory and the listener differ.
+
+// QueueConfig is one queue node.
+type QueueConfig struct {
+	Root        string // state root: the database and the file store
+	Clock       contract.Clock
+	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
+	NASRoot     string        // accepted checkpoints are mirrored here, when set
+	Hook        string        // health hook executable
+	NotifyAllow []string      // receivers besides public HTTPS
+	API         api.Options
+}
+
+// QueueNode is a running queue authority and its HTTP surface.
+type QueueNode struct {
+	Queue   *core.Queue
+	Blobs   contract.Blobs
+	Handler http.Handler
+	cfg     QueueConfig
+}
+
+// NewQueue opens the queue database and file store under cfg.Root.
+func NewQueue(cfg QueueConfig) (*QueueNode, error) {
+	if err := os.MkdirAll(cfg.Root, 0o700); err != nil {
+		return nil, err
+	}
+	n := &QueueNode{cfg: cfg}
+	ctx := context.Background()
+	// Placed bytes are indexed so an upload no job names is condemned too.
+	blobs, err := files.OpenStore(cfg.Root, 0, files.OnStored(func(ref contract.FileRef) {
+		if n.Queue != nil {
+			n.Queue.FileStored(ctx, ref)
+		}
+	}))
+	if err != nil {
+		return nil, err
+	}
+	q, err := core.Open(core.Config{
+		DB: filepath.Join(cfg.Root, "queue.db"), Clock: cfg.Clock, Blobs: blobs,
+		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
+		FileRetention: cfg.Retention,
+	})
+	if err != nil {
+		return nil, err
+	}
+	n.Queue, n.Blobs = q, blobs
+	o := cfg.API
+	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, cfg.NotifyAllow
+	n.Handler = api.Handler(q, blobs, o)
+	return n, nil
+}
+
+// tickEvery is the driver's period for clocked decisions (loss after a
+// machine's allowance, give_up_at, start windows): the queue's own busy
+// check-in period, so none is decided more than a period late.
+const tickEvery = time.Second
+
+// sweepEvery spaces retention passes. Files are kept 72 hours; freeing
+// their bytes up to an hour late costs nothing.
+const sweepEvery = time.Hour
+
+// Run drives the queue until ctx ends: the tick loop, the retention sweep
+// and checkpoint mirror beside it, and completion and health delivery.
+func (n *QueueNode) Run(ctx context.Context) error {
+	errs := make(chan error, 2)
+	go func() { errs <- api.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) }()
+	go func() { errs <- n.beside(ctx) }()
+	clock := n.cfg.Clock
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.Join(<-errs, <-errs)
+		case err := <-errs:
+			if ctx.Err() == nil && err != nil {
+				return err
+			}
+		case <-clock.After(tickEvery):
+			if err := n.Queue.Tick(ctx); err != nil && ctx.Err() == nil {
+				return err
+			}
+		}
+	}
+}
+
+// beside runs the store's own work outside the queue lock: the NAS mirror
+// of accepted checkpoints after each committed job change, and the
+// retention sweep.
+func (n *QueueNode) beside(ctx context.Context) error {
+	var mirror *files.Mirror
+	if n.cfg.NASRoot != "" {
+		mirror = files.NewMirror(n.Blobs, n.cfg.NASRoot)
+	}
+	v, err := n.Queue.View(ctx)
+	if err != nil {
+		return err
+	}
+	events, err := n.Queue.Events(ctx, v.Seq)
+	if err != nil {
+		return err
+	}
+	sweep := n.cfg.Clock.After(0)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sweep:
+			if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
+				return err
+			}
+			sweep = n.cfg.Clock.After(sweepEvery)
+		case e, ok := <-events:
+			if !ok {
+				return nil
+			}
+			if mirror == nil || e.Kind != "job" {
+				continue
+			}
+			for drained := false; !drained; { // one pass for a burst of changes
+				select {
+				case _, ok = <-events:
+					drained = !ok
+				default:
+					drained = true
+				}
+			}
+			v, err := n.Queue.View(ctx)
+			if err == nil {
+				err = mirror.Pass(ctx, v)
+			}
+			if err != nil && ctx.Err() == nil {
+				return err
+			}
+		}
+	}
+}
+
+// Close closes the queue database.
+func (n *QueueNode) Close() error { return n.Queue.Close() }
+
+// WorkerConfig is one machine's worker.
+type WorkerConfig struct {
+	Node     contract.NodeConfig
+	API      contract.WorkerAPI
+	Transfer contract.Transfer
+	Prober   contract.Prober // probe.Local, or probe.Fake in myce dev
+	Clock    contract.Clock
+	Version  string
+	Upgrade  func(ctx context.Context, t contract.ReleaseTarget) error
+}
+
+// RunWorker builds the runner, environments, file cache and sweep for one
+// machine and runs its worker loop until ctx ends.
+func RunWorker(ctx context.Context, cfg WorkerConfig) error {
+	n := cfg.Node
+	for _, dir := range []string{n.StateRoot, n.CacheRoot} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, TokenFile: n.TokenFile})
+	sweeper := files.NewSweeper()
+	home, _ := os.UserHomeDir()
+	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
+		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
+	return worker.Run(ctx, worker.Config{
+		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober,
+		Envs:     env.New(filepath.Join(n.CacheRoot, "environments"), sweeper, runner),
+		Stager:   stager,
+		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
+		Publish: func(machine, session string) worker.Publisher {
+			return files.NewPublisher(cfg.Transfer, machine, session)
+		},
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade,
+	})
+}

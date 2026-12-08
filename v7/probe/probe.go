@@ -45,6 +45,8 @@ type local struct {
 
 func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
 
+func (p *local) AllowSleep() { allowSleep() }
+
 func (p *local) emit(s contract.HostSignal) {
 	select {
 	case p.signals <- s:
@@ -69,7 +71,8 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		Chassis:     chassis(),
 		Tools:       pathTools(os.Getenv("PATH")),
 		Sandbox:     runtime.Sandboxes(),
-		Containment: containment(),
+		Containment: containment(p.cfg.Slice),
+		Role:        p.cfg.Role,
 	}
 	inv.Kind = kind(devices)
 	inv.Fingerprint = fingerprint(inv, osVersion())
@@ -201,6 +204,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 	s.Owner.OnExternal, s.Owner.Cool = o.ac, o.cool
 	if pres.Personal {
 		s.Owner.OwnerHere = p.ownerHere(o.idle, interval)
+		s.Owner.Pause = p.owner.usual()
 	}
 	if p.cfg.Role == "interactive" {
 		s.Owner.Pressure = o.pressure

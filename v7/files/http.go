@@ -135,7 +135,7 @@ func serveClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Project == "" || !validRef(req.File) {
-		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "an input claim names a project and a file")
+		writeError(w, http.StatusBadRequest, "job_spec_invalid", "an input claim names a project and a file")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

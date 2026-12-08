@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -68,7 +67,7 @@ func Resolve(_ context.Context, body []byte, v contract.View) (any, error) {
 	}
 	report := ResolveReport{ObservedAt: v.At, Resolved: []string{}, Targets: []ResolveTarget{}, Findings: []ResolveFinding{}, Notes: []string{}}
 	s := req.Spec
-	if err := foldSpec(&s, req.RequirementReasons); err != nil {
+	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
 		report.Findings = append(report.Findings, ResolveFinding{Field: "advanced", Side: "submitter", Problem: err.Error(), Fix: "correct the advanced section"})
 		return report, nil
 	}
@@ -151,22 +150,12 @@ func freshness(m contract.MachineView) string {
 // offers: the machine is of the target's OS and architecture and has its
 // platform (every machine has cpu).
 func offers(m contract.MachineView, t contract.ExecutionTarget) bool {
-	k := m.Inventory.Kind
-	if t.OS != "" && t.OS != k.OS || t.Arch != "" && t.Arch != k.Arch {
-		return false
-	}
-	return t.Platform == "cpu" || slices.ContainsFunc(m.Inventory.Devices, func(d contract.Device) bool { return d.Platform == t.Platform })
+	return t.Matches(m.Inventory.Kind)
 }
 
 // concrete fills a wildcard target from the machine.
 func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.ExecutionTarget {
-	if t.OS == "" {
-		t.OS = m.Inventory.Kind.OS
-	}
-	if t.Arch == "" {
-		t.Arch = m.Inventory.Kind.Arch
-	}
-	return t
+	return t.On(m.Inventory.Kind)
 }
 
 // fits applies the hard facts a machine can veto statically.
@@ -293,7 +282,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 	} else {
 		s.Extension = req.Extension
 	}
-	if err := foldSpec(&s, req.RequirementReasons); err != nil {
+	if err := s.FoldAdvanced(req.RequirementReasons); err != nil {
 		return nil, &contract.APIError{Status: 400, Code: "job_placement_invalid", Message: err.Error()}
 	}
 	reasons := maps.Clone(s.RequirementReasons)
@@ -349,7 +338,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			}
 			if vt.Extension != "" {
 				h.Qualification = "checks on first use"
-				if slices.Contains(m.Ready, QualifiedKey(vt)) {
+				if slices.Contains(m.Ready, contract.ReadyKey(vt)) {
 					h.Qualification = "qualified"
 				}
 			}
@@ -373,84 +362,6 @@ func backend(b string) string {
 		return "uv"
 	}
 	return b
-}
-
-// QualifiedKey is how a machine reports a qualified extension variant in
-// its Ready list.
-func QualifiedKey(v contract.Variant) string {
-	return "qualified:" + v.Extension + "/" + contract.VariantKey(v)
-}
-
-// foldSpec moves a request spec's advanced section onto its flat fields,
-// with a pin lowered as at submission. Reasons sent beside the spec count
-// as its own.
-func foldSpec(s *contract.Spec, beside map[string]string) error {
-	a := s.Advanced
-	s.Advanced = nil
-	if a == nil {
-		return nil
-	}
-	flat, nested := reflect.ValueOf(s).Elem(), reflect.ValueOf(a).Elem()
-	for i := range nested.NumField() {
-		f := nested.Type().Field(i)
-		dest := flat.FieldByName(f.Name)
-		if value := nested.Field(i); dest.IsValid() && !value.IsZero() {
-			if !dest.IsZero() && !reflect.DeepEqual(dest.Interface(), value.Interface()) {
-				return fmt.Errorf("%s is set at top level and under advanced with different values", f.Name)
-			}
-			dest.Set(value)
-		}
-	}
-	switch a.Exclusive {
-	case "":
-	case "device":
-		s.ExclusiveDevice = true
-	default:
-		return errors.New("advanced.exclusive must be device")
-	}
-	if a.Pin == nil {
-		return nil
-	}
-	p := *a.Pin
-	kinds := map[string]string{"host": p.Host, "device": p.Device, "target": p.Target}
-	var key string
-	for k, val := range kinds {
-		if val != "" {
-			if key != "" {
-				return errors.New("advanced.pin names exactly one of host, device or target")
-			}
-			key = k
-		}
-	}
-	category, detail, _ := strings.Cut(strings.TrimSpace(p.Reason), ":")
-	switch {
-	case key == "":
-		return errors.New("advanced.pin names exactly one of host, device or target")
-	case strings.TrimSpace(detail) == "" || category != "architecture" && category != "data_residency":
-		return errors.New(`advanced.pin.reason starts with "architecture:" or "data_residency:" and says why`)
-	case s.RequirementReasons[key] != "" || beside[key] != "":
-		return errors.New("advanced.pin." + key + " cannot be combined with requirement_reasons." + key)
-	}
-	switch key {
-	case "host":
-		s.AllowedMachines = []string{p.Host}
-	case "device":
-		g := contract.GPUSelection{}
-		if s.Needs.GPU != nil {
-			g = *s.Needs.GPU
-		}
-		g.Devices = []string{p.Device}
-		s.Needs.GPU = &g
-	case "target":
-		parts := append(strings.Split(p.Target, "/"), "", "")
-		s.Targets = []contract.ExecutionTarget{{OS: parts[0], Arch: parts[1], Platform: parts[2]}}
-	}
-	s.RequirementReasons = maps.Clone(s.RequirementReasons)
-	if s.RequirementReasons == nil {
-		s.RequirementReasons = map[string]string{}
-	}
-	s.RequirementReasons[key] = p.Reason
-	return nil
 }
 
 var (

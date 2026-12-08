@@ -67,8 +67,16 @@ func readPlan(path string) (*plan, error) {
 type launchStatus struct {
 	Code     int    `json:"code"`
 	Signaled bool   `json:"signaled,omitempty"`
-	Cause    string `json:"cause,omitempty"`
+	Cause    string `json:"cause,omitempty"` // private text; the log has it too
+	Fault    string `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
 }
+
+// Public faults (contract.Exit.Cause).
+const (
+	faultSidecar  = "sidecar_failed"      // a sidecar didn't start, wasn't ready, or exited first: the job's
+	faultCommand  = "command_not_started" // the main command couldn't be executed: the job's
+	faultLauncher = "launcher_failed"     // the confined launcher ended without a status: the host's
+)
 
 // supervise runs outside the confinement as the session leader. It keeps the
 // log file, relays the save request, and records the exit for the worker,
@@ -147,9 +155,9 @@ func supervise(path string) (int, error) {
 	rec := exitRecord{At: time.Now()}
 	var st launchStatus
 	if json.Unmarshal(status, &st) == nil && len(status) > 0 {
-		rec.Code, rec.Signaled, rec.Cause = st.Code, st.Signaled, st.Cause
+		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
 	} else {
-		rec.Code, rec.Cause = exitCode(waitErr), "the confined launcher ended without a status"
+		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
 		if rec.Code == 0 {
 			rec.Code = 125
 		}
@@ -228,26 +236,26 @@ func launch(path string) (int, error) {
 		}
 		close(eof)
 	}()
-	fail := func(cause string) (int, error) {
+	fail := func(fault, cause string) (int, error) {
 		fmt.Fprintln(os.Stdout, "mycelium:", cause)
 		stopAll(syscall.SIGKILL)
-		return report(launchStatus{Code: 125, Cause: cause})
+		return report(launchStatus{Code: 125, Cause: cause, Fault: fault})
 	}
 
 	for _, m := range p.Members[:len(p.Members)-1] {
 		r, err := start(m)
 		if err != nil {
-			return fail(fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
+			return fail(faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
 		}
 		if m.Ready != "" {
 			if cause := awaitReady(m, r.done, eof); cause != "" {
-				return fail(cause)
+				return fail(faultSidecar, cause)
 			}
 		}
 	}
 	main, err := start(p.main())
 	if err != nil {
-		return fail(fmt.Sprintf("command did not start: %v", err))
+		return fail(faultCommand, fmt.Sprintf("command did not start: %v", err))
 	}
 	cause := ""
 	sidecarExit := make(chan string, 1)
@@ -290,6 +298,9 @@ func launch(path string) (int, error) {
 	}
 	stopAll(syscall.SIGKILL)
 	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
+	if cause != "" {
+		st.Fault = faultSidecar
+	}
 	if ws, ok := main.cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 		st.Code, st.Signaled = 128+int(ws.Signal()), true
 	}

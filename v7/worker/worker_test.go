@@ -1,8 +1,6 @@
 package worker
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -415,8 +413,8 @@ func TestMemoryStopOverExpected(t *testing.T) {
 	}
 }
 
-// The newest accepted generation is restored with a marker and acceptance
-// record the helper accepts; a newer local save is reported.
+// The publisher restores the newest accepted generation before launch; a
+// newer local save is reported.
 func TestCheckpointRestore(t *testing.T) {
 	h := newHarness(t)
 	data := h.xfer.ref("state")
@@ -431,20 +429,12 @@ func TestCheckpointRestore(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(dir, "generation-4", "model.pt")); string(got) != "state" {
 		t.Fatalf("restored %q", got)
 	}
-	m, _ := os.ReadFile(filepath.Join(dir, contract.CheckpointMarker))
-	var ack acceptedMarker
-	if err := readSmallJSON(filepath.Join(dir, contract.CheckpointAccepted), &ack); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(m)
-	if ack.Generation != 4 || ack.Protocol != contract.CheckpointProtocolFiles || ack.Marker.SHA256 != hex.EncodeToString(sum[:]) || ack.Marker.SizeBytes != int64(len(m)) {
-		t.Fatalf("acceptance %+v does not match marker", ack)
-	}
 	h.cycle()
 	if r, _ := h.report(ref1); r.Checkpoint != nil {
 		t.Fatal("the accepted generation reported as unaccepted")
 	}
-	newer := marker{Protocol: contract.CheckpointProtocolFiles, Myce: markerBody{Generation: 5, Files: contract.FileManifest{"generation-5/model.pt": data}}}
+	var newer marker
+	newer.Protocol, newer.Myce.Generation, newer.Myce.Files = contract.CheckpointProtocolFiles, 5, contract.FileManifest{"generation-5/model.pt": data}
 	writeJSONFile(t, filepath.Join(dir, contract.CheckpointMarker), newer)
 	h.cycle()
 	h.cycle()

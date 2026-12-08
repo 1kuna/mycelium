@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
@@ -275,13 +276,7 @@ func fetchResult(ctx context.Context, c *client.Client, id, out string, attempt 
 // under its key, or one failed attempt's kept files under kept/.
 func resultFiles(ctx context.Context, c *client.Client, j contract.Job, attempt int) (contract.FileManifest, error) {
 	if attempt != 0 {
-		var kept struct {
-			Kept map[string]contract.FileManifest `json:"kept_files"`
-		}
-		if err := c.Call(ctx, http.MethodGet, client.JobPath(j.ID), nil, &kept); err != nil {
-			return nil, err
-		}
-		files, ok := kept.Kept[fmt.Sprint(attempt)]
+		files, ok := j.KeptFiles[attempt]
 		if !ok {
 			return nil, fmt.Errorf("attempt %d kept no files", attempt)
 		}
@@ -526,7 +521,7 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err := checkNotify(*target); err != nil {
 		return err
 	}
-	sub, err := Authoring.Batch(f.Arg(0))
+	sub, err := author.Batch(f.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -541,6 +536,9 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	}
 	c, err := a.client()
 	if err != nil {
+		return err
+	}
+	if err := registerExtension(ctx, c, sub.Extension); err != nil {
 		return err
 	}
 	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source); err != nil {

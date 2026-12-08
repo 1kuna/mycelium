@@ -30,7 +30,9 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 	}
 	dirs := attemptDirs("/state", "j-2")
 	act := contract.Activation{Env: map[string]string{"MYCE_JOINING_FILE": "x", "VIRTUAL_ENV": "/env"}, Dir: "/env"}
-	env := jobEnv(environ, l, dirs, act, make([]contract.Device, 2), "node-a")
+	l.CheckpointPolicy = "local_files"
+	inputs := map[string]string{"MYCE_INPUT_CORPUS-V2": "/cache/trees/x"}
+	env := jobEnv(environ, l, dirs, act, inputs, make([]contract.Device, 2), "node-a")
 	for _, k := range []string{"MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE", "HTTPS_PROXY", "ALL_PROXY", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY"} {
 		if v, ok := env[k]; ok {
 			t.Errorf("%s=%q reached the job", k, v)
@@ -48,7 +50,7 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 		"MYCE_CHECKPOINT_PROTOCOL": contract.CheckpointProtocolFiles, "MYCE_PLATFORM": "cuda", "MYCE_DEVICE": "cuda:0",
 		"MYCE_GPU_COUNT": "2", "MYCE_MACHINE": "node-a", "MYCE_CPUS": "3", "MYCE_MEMORY_LIMIT_BYTES": "1073741824",
 		"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "3", "TMPDIR": dirs.Tmp, "MYCE_SCRATCH_DIR": dirs.Scratch,
-		"MYCE_INPUT_CORPUS_V2": inputBinding(dirs.Work, "inputs", "corpus-v2"), "MYCE_SIDECAR_DB_PORT": "5432",
+		"MYCE_INPUT_CORPUS-V2": "/cache/trees/x",
 	}
 	for k, v := range want {
 		if env[k] != v {

@@ -59,6 +59,8 @@ func (f *FakeProber) Inventory(context.Context) (contract.Inventory, error) { re
 
 func (f *FakeProber) Signals() <-chan contract.HostSignal { return f.signals }
 
+func (f *FakeProber) AllowSleep() {}
+
 // Sample reports the fake pools less the attempts' real footprints.
 func (f *FakeProber) Sample(_ context.Context, attempts []contract.Process) (contract.Sample, error) {
 	s := contract.Sample{At: time.Now(), FreeCPUs: float64(f.inv.LogicalCPUs)}

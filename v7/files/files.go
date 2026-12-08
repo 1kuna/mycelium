@@ -26,31 +26,13 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Error is a failure with a public, typed cause. The worker reports Cause
-// (contract.AttemptReport.Cause); Err keeps the private detail for local logs
-// and never reaches a queue body.
-type Error struct {
-	Cause contract.Cause
-	Err   error
-}
-
-func (e *Error) Error() string {
-	text := e.Cause.Operation + ": " + e.Cause.Class
-	if e.Cause.Code != "" {
-		text += " (" + e.Cause.Code + ")"
-	}
-	return text
-}
-
-func (e *Error) Unwrap() error { return e.Err }
-
 func fail(operation, class, code string, err error) error {
-	return &Error{Cause: contract.Cause{Operation: operation, Class: class, Code: code}, Err: err}
+	return &contract.CauseError{Cause: contract.Cause{Operation: operation, Class: class, Code: code}, Err: err}
 }
 
 // CauseOf returns the typed cause of err, if it has one.
 func CauseOf(err error) (contract.Cause, bool) {
-	var e *Error
+	var e *contract.CauseError
 	if errors.As(err, &e) {
 		return e.Cause, true
 	}

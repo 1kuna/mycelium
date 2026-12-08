@@ -33,12 +33,9 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteExtensionGet, s.extension)
 	m.HandleFunc(contract.RouteReceiver, s.receiver)
 
-	// The file store owns its bytes, its floor and its preflight.
-	m.Handle(contract.RouteUploads, s.blobs)
-	m.Handle(contract.RouteBlob, s.blobs)
-	m.Handle(contract.RoutePreflight, s.blobs)
-	m.HandleFunc(contract.RouteResumeFile, s.resumeFile)
-	m.HandleFunc(contract.RouteInputClaim, s.inputClaim)
+	// The file store owns every /api/files/ route: its bytes, its floor,
+	// input claims and checkpoint resume reads.
+	m.Handle(filesPrefix, s.blobs)
 
 	m.HandleFunc(contract.RouteCheckin, s.checkin)
 	m.HandleFunc(contract.RouteComplete, s.complete)
@@ -362,33 +359,6 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 
 // ---- files --------------------------------------------------------------
 
-// resumeFile serves a checkpoint file to a resuming worker: the same
-// verified bytes as the blob route.
-func (s *server) resumeFile(w http.ResponseWriter, r *http.Request) {
-	r2 := r.Clone(r.Context())
-	r2.URL.Path = "/api/files/blobs/" + r.PathValue("hash")
-	r2.URL.RawPath = ""
-	s.blobs.ServeHTTP(w, r2)
-}
-
-// inputClaim answers r6.77 clients that still ask before each upload. Bytes
-// are kept by reference, so any claim is good.
-func (s *server) inputClaim(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Project string           `json:"project"`
-		Class   string           `json:"class,omitempty"`
-		File    contract.FileRef `json:"file"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if body.Project == "" || !validSHA(body.File.SHA256) || body.File.SizeBytes < 0 {
-		fail(w, refusal(http.StatusBadRequest, "job_spec_invalid"))
-		return
-	}
-	reply(w, map[string]any{"id": "claim-" + body.File.SHA256, "project": body.Project, "class": body.Class, "file": body.File})
-}
-
 func validSHA(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -503,26 +473,17 @@ func (s *server) hostState(w http.ResponseWriter, r *http.Request) {
 	reply(w, st)
 }
 
-// policyDoc is the operator policy on the wire: its revision and its YAML.
-type policyDoc struct {
-	Revision uint64 `json:"revision"`
-	YAML     string `json:"yaml"`
-}
-
 func (s *server) policy(w http.ResponseWriter, r *http.Request) {
 	p, doc, err := s.q.Policy(r.Context())
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	reply(w, policyDoc{Revision: p.Revision, YAML: string(doc)})
+	reply(w, contract.PolicyDocument{Revision: p.Revision, YAML: string(doc)})
 }
 
 func (s *server) setPolicy(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ExpectedRevision *uint64 `json:"expected_revision"`
-		YAML             string  `json:"yaml"`
-	}
+	var body contract.PolicyUpdate
 	if !decode(w, r, &body) {
 		return
 	}
@@ -547,7 +508,7 @@ func (s *server) setPolicy(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	reply(w, policyDoc{Revision: p.Revision, YAML: string(doc)})
+	reply(w, contract.PolicyDocument{Revision: p.Revision, YAML: string(doc)})
 }
 
 func (s *server) parity(w http.ResponseWriter, r *http.Request) {

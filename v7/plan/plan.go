@@ -10,26 +10,15 @@
 package plan
 
 import (
-	"math"
 	"slices"
 	"time"
 
 	"mycelium/v7/contract"
 )
 
-const (
-	// checkin bounds a Mycelium-owned wait that no measurement bounds: the
-	// next fresh check-in re-decides with new evidence. It stands in for the
-	// machine's measured check-in allowance, which MachineView does not
-	// carry yet (see the PR body).
-	checkin = 30 * time.Second
-	// firstSave is a saving job's stop grace before its first measured save
-	// (spec §2.5).
-	firstSave = 15 * time.Minute
-	// wholeCard is learn.WholeCard: a discrete card with no measured peak
-	// holds the whole card (memory v2 R6).
-	wholeCard = uint64(math.MaxUint64)
-)
+// firstSave is a saving job's stop grace before its first measured save
+// (spec §2.5).
+const firstSave = 15 * time.Minute
 
 type planner struct{}
 
@@ -51,12 +40,13 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 
 type pass struct {
 	s         *contract.Snapshot
-	now, soon time.Time
+	now, next time.Time // next: the soonest fresh check-in re-decides a wait no estimate bounds
 	machines  []*machine
 	byID      map[string]*machine
 	jobs      map[string]*job
 	order     []*job         // queued jobs without an attempt, in rank order
 	running   map[string]int // project -> live attempts, plus this pass's starts
+	group     map[string]int // fan-out parent -> live pieces, plus this pass's starts
 	out       contract.Plan
 }
 
@@ -69,8 +59,13 @@ type job struct {
 }
 
 func newPass(s *contract.Snapshot) *pass {
-	p := &pass{s: s, now: s.Now, soon: s.Now.Add(checkin), byID: map[string]*machine{}, jobs: map[string]*job{},
-		running: map[string]int{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{}}}
+	p := &pass{s: s, now: s.Now, next: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{},
+		running: map[string]int{}, group: map[string]int{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{}}}
+	for i, m := range s.Machines {
+		if a := s.Now.Add(m.Allowance); i == 0 || a.Before(p.next) {
+			p.next = a
+		}
+	}
 	for i := range s.Jobs {
 		jv := &s.Jobs[i]
 		j := &job{v: jv, rank: p.rankOf(jv), here: map[string]contract.Reason{}}
@@ -79,6 +74,9 @@ func newPass(s *contract.Snapshot) *pass {
 		case jv.State.Terminal():
 		case jv.Running != nil:
 			p.running[jv.Project]++
+			if jv.Group != "" {
+				p.group[jv.Group]++
+			}
 		case jv.State == contract.StateQueued:
 			p.order = append(p.order, j)
 		}
@@ -138,25 +136,68 @@ func (p *pass) settle() {
 			p.out.Reasons[jv.ID] = contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou,
 				Clears: "you resume it", Next: "myce resume " + jv.ID}
 		case jv.State == contract.StateStopping && jv.Running != nil:
-			by := p.now.Add(p.grace(&jv, jv.Running.Machine) + checkin)
+			from := jv.Running.StopAt
+			if from.IsZero() {
+				from = p.now
+			}
+			by := from.Add(p.grace(&jv, jv.Running.Machine) + p.allowance(jv.Running.Machine))
 			p.out.Reasons[jv.ID] = p.reason(contract.ReasonReleasing, jv.Running.Machine, &by, "")
 		case jv.State == contract.StateQueued && jv.Running != nil:
-			p.out.Reasons[jv.ID] = p.reason(contract.ReasonStarting, jv.Running.Machine, &p.soon, "")
+			by := p.now.Add(p.allowance(jv.Running.Machine))
+			p.out.Reasons[jv.ID] = p.reason(contract.ReasonStarting, jv.Running.Machine, &by, "")
 		}
 	}
 }
 
 // grace is the stop grace of a job's attempt: its measured save time plus
-// one check-in, firstSave before its first measured save, and nothing for
-// work that can't save.
+// one check-in allowance, firstSave before its first measured save, and
+// nothing for work that can't save.
 func (p *pass) grace(jv *contract.JobView, machine string) time.Duration {
 	if !jv.Resumable {
 		return 0
 	}
 	if save := p.saveTime(jv, machine); save != contract.Unknown {
-		return save + checkin
+		return save + p.allowance(machine)
 	}
 	return firstSave
+}
+
+// allowance is a machine's measured check-in allowance: the bound on a wait
+// its next report decides.
+func (p *pass) allowance(machine string) time.Duration {
+	if m := p.byID[machine]; m != nil {
+		return m.v.Allowance
+	}
+	return p.next.Sub(p.now)
+}
+
+// soon is the next fresh check-in from m.
+func (p *pass) soon(m *machine) time.Time { return p.now.Add(m.v.Allowance) }
+
+// upstreamBy is a consumer's bound: its producer's expected end when the
+// producer runs with a known duration, else the next re-decision.
+func (p *pass) upstreamBy(j *job) time.Time {
+	pj := p.jobs[j.v.Upstream]
+	if pj == nil || pj.v.Running == nil {
+		return p.next
+	}
+	best := contract.Unknown
+	for k, e := range pj.v.Estimates {
+		if k.Machine == pj.v.Running.Machine && e.Duration != contract.Unknown {
+			best = min(best, e.Duration)
+		}
+	}
+	if best == contract.Unknown {
+		return p.next
+	}
+	return maxTime(p.next, pj.v.Running.StartedAt.Add(best))
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 func (p *pass) saveTime(jv *contract.JobView, machine string) time.Duration {

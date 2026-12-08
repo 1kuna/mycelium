@@ -14,10 +14,6 @@ import (
 	"mycelium/v7/store"
 )
 
-// stopPause is `myce pause --yield`: a stop through the move path that
-// leaves the job paused. contract.StopCause has no value for it yet.
-const stopPause contract.StopCause = "pause"
-
 // Retry budgets (§2.2): production requeues at most twice after counted
 // infrastructure losses; everything else fails at the third.
 const (
@@ -43,12 +39,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j == nil {
 		return
 	}
-	o := contract.Observation{Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: w.now, Outcome: outcome}
+	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: w.now, Outcome: outcome}
 	if m := q.machines[a.Machine]; m != nil {
 		o.Platform, o.Fingerprint = m.rec.Inventory.Kind, m.rec.Inventory.Fingerprint
 	}
 	if res != nil {
-		o.Run, o.Setup, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.StagedBytes, res.Peaks, res.CPUCores
+		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 		a.Peaks = res.Peaks
 	} else if a.StartedAt != nil {
 		o.Run = w.now.Sub(*a.StartedAt)
@@ -89,7 +85,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			j.InfraRetries++
 		}
 		q.requeue(w, j, "lost: "+causeText(cause))
-	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == stopPause && j.Pause != nil:
+	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
 		j.PausedAt = tptr(w.now)
 		w.note(j.ID, "yielded")

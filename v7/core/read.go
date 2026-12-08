@@ -78,6 +78,7 @@ func (q *Queue) project(j *store.Job, detail bool) contract.Job {
 		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
 		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Dependency: j.Dependency, Reason: j.Reason,
+		CompletionTarget: j.Notify,
 	}
 	out.Spec.Run = contract.RunSpec{}
 	if j.State.Terminal() {
@@ -122,13 +123,20 @@ func (q *Queue) project(j *store.Job, detail bool) contract.Job {
 			out.Copies = append(out.Copies, contract.AttemptCopy{Attempt: a.Ref.Attempt, Machine: a.Machine})
 		}
 	}
-	if cur == nil && detail && j.Attempt > 0 {
+	if detail && j.Attempt > 0 {
 		q.db.Read(func(tx *store.Tx) error {
-			var a store.Attempt
-			if ok, _ := tx.Get(store.Attempts, store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}), &a); ok {
-				cur = &a
-			}
-			return nil
+			return tx.Attempts("id LIKE ? ESCAPE '\\'", []any{likePrefix(j.ID + "/")}, func(a *store.Attempt) error {
+				if cur == nil && a.Ref.Attempt == j.Attempt {
+					cur = a
+				}
+				if len(a.Kept) > 0 {
+					if out.KeptFiles == nil {
+						out.KeptFiles = map[int]contract.FileManifest{}
+					}
+					out.KeptFiles[a.Ref.Attempt] = a.Kept
+				}
+				return nil
+			})
 		})
 	}
 	if cur != nil {
@@ -154,15 +162,7 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	if j.State == contract.StateRunning || j.State == contract.StateStopping {
 		return nil
 	}
-	active := map[string]int{}
-	if j.Parent != "" {
-		for _, a := range q.attempts {
-			if c := q.jobs[a.Ref.Job]; c != nil && c.Parent == j.Parent && a.EndedAt == nil && c.Attempt == a.Ref.Attempt {
-				active[j.Parent]++
-			}
-		}
-	}
-	if r := q.coreReason(j, active, q.clock.Now()); r != nil {
+	if r := coreReason(j); r != nil {
 		return r
 	}
 	if r, ok := q.plan.Reasons[j.ID]; ok {
@@ -173,17 +173,10 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 
 // tier names the policy tier a spec falls in.
 func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
-	for i, selectors := range q.policy.Tiers {
-		for _, sel := range selectors {
-			project, class, _ := strings.Cut(sel, "/")
-			if ok1, _ := path.Match(project, s.Project); ok1 {
-				if ok2, _ := path.Match(class, s.Class); ok2 {
-					name := ""
-					if i < len(q.tierNames) {
-						name = q.tierNames[i]
-					}
-					return &contract.PriorityPolicyRef{Tier: name, Index: i, Selector: sel, Revision: q.policy.Revision}
-				}
+	for i, t := range q.policy.Tiers {
+		for _, sel := range t.Selectors {
+			if ok, _ := path.Match(sel, s.Project+"/"+s.Class); ok {
+				return &contract.PriorityPolicyRef{Tier: t.Name, Index: i, Selector: sel, Revision: q.policy.Revision}
 			}
 		}
 	}
@@ -385,4 +378,9 @@ func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit i
 		page.Next = page.Entries[limit-1].Sequence
 	}
 	return page, err
+}
+
+// likePrefix is a SQL LIKE pattern matching ids that start with p.
+func likePrefix(p string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p) + "%"
 }

@@ -45,6 +45,7 @@ type Cache struct {
 
 	mu      sync.Mutex
 	inUse   map[string]int
+	held    map[string][]string // a Prepare's key -> the sidecar environments it also holds
 	keyLock map[string]*sync.Mutex
 }
 
@@ -61,9 +62,10 @@ type marker struct {
 
 // check records one passed qualification and what it ran against.
 type check struct {
-	Extension string            `json:"extension"` // digest
-	Variant   string            `json:"variant"`   // contract.VariantKey
-	Devices   map[string]string `json:"devices"`   // device ID -> fingerprint at check time
+	Extension string            `json:"extension"`      // digest
+	Variant   string            `json:"variant"`        // contract.VariantKey
+	Devices   map[string]string `json:"devices"`        // device ID -> fingerprint at check time
+	Host      string            `json:"host,omitempty"` // host fingerprint at check time
 	At        time.Time         `json:"at"`
 }
 
@@ -71,7 +73,7 @@ var _ contract.Environments = (*Cache)(nil)
 
 // New opens the cache at root and registers it with the machine's sweep.
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
-	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, keyLock: map[string]*sync.Mutex{}}
+	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, held: map[string][]string{}, keyLock: map[string]*sync.Mutex{}}
 	if sweep != nil {
 		sweep.Register(c)
 	}
@@ -129,16 +131,84 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 			return contract.Activation{}, err
 		}
 	}
+	if r.Extension != nil {
+		if err = c.command(ctx, r, &act, logs); err != nil {
+			c.Release(recipe.Key)
+			return contract.Activation{}, err
+		}
+	}
 	return act, nil
 }
 
-// Release ends one Prepare's hold on an environment.
+// command resolves an extension variant's main command and sidecars for
+// one launch: placeholders filled from the environments they name (each
+// built and held with the main one), the job's arguments appended (MY-12:
+// only the exact target's variant, never a fallback).
+func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
+	x := r.Extension
+	v, ok := variantFor(x, r.Target)
+	if !ok {
+		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
+	}
+	extDir, err := c.extensionDir(x)
+	if err != nil {
+		return err
+	}
+	main := v.Execution.Main
+	if len(main.Command) == 0 {
+		main.Command = x.Run // a single-recipe extension
+	}
+	envs := map[string]contract.Activation{main.Environment: *act}
+	for _, sc := range v.Execution.Sidecars {
+		if _, done := envs[sc.Environment]; done || sc.Environment == "" {
+			continue
+		}
+		recipe, ok := v.Environments[sc.Environment]
+		if !ok {
+			return fmt.Errorf("sidecar %s names environment %s, which its variant does not define", sc.Name, sc.Environment)
+		}
+		recipe = withExtensionFiles(recipe, x)
+		recipe.Platform = r.Target.Platform
+		if recipe.Key == "" {
+			recipe.Key = RecipeKey(recipe)
+		}
+		sa, err := c.present(ctx, recipe, x, logs)
+		if err != nil {
+			return err
+		}
+		c.mu.Lock()
+		c.inUse[recipe.Key]++
+		c.held[act.Key] = append(c.held[act.Key], recipe.Key)
+		c.mu.Unlock()
+		envs[sc.Environment] = sa
+	}
+	act.Command = append(expand(main.Command, extDir, envs), r.Args...)
+	act.Env = maps.Clone(act.Env)
+	maps.Copy(act.Env, main.Env)
+	act.Env[contract.EnvExtensionDir] = extDir
+	for _, sc := range v.Execution.Sidecars {
+		sc.Command = expand(sc.Command, extDir, envs)
+		env := maps.Clone(envs[sc.Environment].Env)
+		if env == nil {
+			env = map[string]string{}
+		}
+		maps.Copy(env, sc.Env)
+		sc.Env = env
+		act.Sidecars = append(act.Sidecars, sc)
+	}
+	return nil
+}
+
+// Release ends one Prepare's hold on its environments.
 func (c *Cache) Release(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.inUse[key]--; c.inUse[key] <= 0 {
-		delete(c.inUse, key)
+	for _, k := range append(c.held[key], key) {
+		if c.inUse[k]--; c.inUse[k] <= 0 {
+			delete(c.inUse, k)
+		}
 	}
+	delete(c.held, key)
 }
 
 func activation(dir string, m marker) contract.Activation {
@@ -320,7 +390,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	for _, d := range r.Devices {
 		devices[d.ID] = d.Fingerprint
 	}
-	id := checkID(x.Digest, key, devices)
+	id := checkID(x.Digest, key, devices, r.HostFingerprint)
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
 	if _, err := os.Stat(recorded); err == nil {
 		return nil
@@ -362,18 +432,18 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if err = compareOutput(actual, x.Files[b.Output], b); err != nil {
 		return fmt.Errorf("qualification check: %w", err)
 	}
-	rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, At: time.Now().UTC()})
+	rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
 		return err
 	}
 	return writeFile(recorded, rec)
 }
 
-func checkID(digest, variant string, devices map[string]string) string {
+func checkID(digest, variant string, devices map[string]string, host string) string {
 	return hash(struct {
-		Extension, Variant string
-		Devices            map[string]string
-	}{digest, variant, devices})[:32]
+		Extension, Variant, Host string
+		Devices                  map[string]string
+	}{digest, variant, host, devices})[:32]
 }
 
 // changedDevices names the devices whose fingerprint differs from an earlier
@@ -448,16 +518,10 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 	return dir, nil
 }
 
-// Ready lists present environment keys and qualified variants as
-// "qualified:DIGEST/VARIANTKEY". It reads the device fingerprints the
-// checks recorded; ReadyOn also requires them to match an inventory.
-func (c *Cache) Ready() []string { return c.ready(nil) }
-
-// ReadyOn is Ready against a live inventory: a check recorded on a device
-// whose fingerprint has since changed no longer counts.
-func (c *Cache) ReadyOn(inv contract.Inventory) []string { return c.ready(&inv) }
-
-func (c *Cache) ready(inv *contract.Inventory) []string {
+// Ready lists present environment keys and qualified variants
+// (contract.ReadyKey). A check recorded on a device or host whose
+// fingerprint has since changed no longer counts.
+func (c *Cache) Ready(inv contract.Inventory) []string {
 	var out []string
 	dirs, _ := os.ReadDir(filepath.Join(c.root, "envs"))
 	for _, d := range dirs {
@@ -469,7 +533,7 @@ func (c *Cache) ready(inv *contract.Inventory) []string {
 		files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
 		for _, f := range files {
 			var ch check
-			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || (inv != nil && !fingerprintsMatch(ch.Devices, *inv)) {
+			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || !fingerprintsMatch(ch, inv) {
 				continue
 			}
 			out = append(out, "qualified:"+ch.Extension+"/"+ch.Variant)
@@ -479,8 +543,11 @@ func (c *Cache) ready(inv *contract.Inventory) []string {
 	return slices.Compact(out)
 }
 
-func fingerprintsMatch(recorded map[string]string, inv contract.Inventory) bool {
-	for id, fp := range recorded {
+func fingerprintsMatch(ch check, inv contract.Inventory) bool {
+	if ch.Host != "" && ch.Host != inv.Fingerprint {
+		return false
+	}
+	for id, fp := range ch.Devices {
 		if !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == id && d.Fingerprint == fp }) {
 			return false
 		}

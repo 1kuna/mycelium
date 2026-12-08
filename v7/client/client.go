@@ -43,13 +43,6 @@ type Joining struct {
 	Token       string `json:"token,omitempty"`
 }
 
-// Installed is the installed configuration file: the contract's NodeConfig
-// plus the pinned fingerprint of the queue's TLS identity.
-type Installed struct {
-	contract.NodeConfig
-	Fingerprint string `json:"fingerprint,omitempty"`
-}
-
 // Client talks to one queue. It is safe for concurrent use.
 type Client struct {
 	base   *url.URL
@@ -134,14 +127,14 @@ func DefaultConfigs() []string {
 }
 
 // ReadInstalled reads an installed configuration; "" tries DefaultConfigs.
-func ReadInstalled(path string) (Installed, error) {
+func ReadInstalled(path string) (contract.NodeConfig, error) {
 	paths := []string{path}
 	if path == "" {
 		paths = DefaultConfigs()
 	}
 	var last error
 	for _, p := range paths {
-		var cfg Installed
+		var cfg contract.NodeConfig
 		data, err := os.ReadFile(p)
 		if err == nil {
 			err = json.Unmarshal(data, &cfg)
@@ -152,9 +145,9 @@ func ReadInstalled(path string) (Installed, error) {
 		last = err
 	}
 	if path == "" && errors.Is(last, os.ErrNotExist) {
-		return Installed{}, errors.New("no queue configured: set --queue or MYCE_QUEUE, or install this machine")
+		return contract.NodeConfig{}, errors.New("no queue configured: set --queue or MYCE_QUEUE, or install this machine")
 	}
-	return Installed{}, last
+	return contract.NodeConfig{}, last
 }
 
 func ReadJoining(path string) (Joining, error) {
@@ -370,7 +363,7 @@ func (e *StalledError) api(r request) error {
 func (c *Client) watch(ctx context.Context, r request) error {
 	started := time.Now()
 	progressAt, window, wait := started, 4*c.period, c.period+r.hold
-	var last map[string]float64
+	var last *contract.QueueProgress
 	unanswered := false
 	for {
 		select {
@@ -381,7 +374,7 @@ func (c *Client) watch(ctx context.Context, r request) error {
 		probe, cancel := context.WithTimeout(ctx, window)
 		sent := time.Now()
 		var ping struct {
-			Progress map[string]float64 `json:"queue_progress"`
+			Progress contract.QueueProgress `json:"queue_progress"`
 		}
 		err := c.do(probe, request{method: http.MethodGet, path: "/api/ping"}, &ping)
 		cancel()
@@ -391,11 +384,12 @@ func (c *Client) watch(ctx context.Context, r request) error {
 		now := time.Now()
 		if unanswered = err != nil; err == nil {
 			rtt := now.Sub(sent)
-			window = max(4*c.period, 4*(time.Duration(ping.Progress["p99_ms"]*float64(time.Millisecond))+rtt))
-			if last == nil || advanced(last, ping.Progress) || ping.Progress["waiting"] == 0 {
+			p := ping.Progress
+			window = max(4*c.period, 4*(time.Duration(p.P99MS*float64(time.Millisecond))+rtt))
+			if last == nil || p.Releases != last.Releases || p.Waiting == 0 {
 				progressAt = now
 			}
-			last = ping.Progress
+			last = &p
 		}
 		quiet := now.Sub(progressAt)
 		if quiet >= window {
@@ -403,17 +397,6 @@ func (c *Client) watch(ctx context.Context, r request) error {
 		}
 		wait = max(c.period, min(window/4, window-quiet))
 	}
-}
-
-// advanced reports whether any committed counter moved. Waiting callers and
-// the latency percentile describe load, not progress.
-func advanced(before, after map[string]float64) bool {
-	for k, v := range after {
-		if k != "waiting" && k != "p99_ms" && before[k] != v {
-			return true
-		}
-	}
-	return false
 }
 
 func cmpOr(a, b string) string {

@@ -29,7 +29,9 @@ type record struct {
 	Custody   *contract.Custody       `json:"custody,omitempty"` // set once the command started
 	StartedAt time.Time               `json:"started_at,omitempty"`
 	Setup     time.Duration           `json:"setup"`
+	Staging   time.Duration           `json:"staging"`
 	Staged    uint64                  `json:"staged_bytes"`
+	EnvKey    string                  `json:"env_key,omitempty"` // environment held until the attempt is cleaned
 	Result    *contract.AttemptResult `json:"result,omitempty"` // set once settled, before delivery
 }
 
@@ -136,8 +138,14 @@ func (w *worker) recover(ctx context.Context) error {
 	defer w.mu.Unlock()
 	for _, rec := range recs {
 		var proc contract.Process
+		var sp *spool
 		if rec.Result == nil && rec.Custody != nil {
-			if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody); err != nil {
+			if sp, err = openSpool(rec.Dirs.Root); err == nil {
+				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, sp); err != nil {
+					sp.close()
+				}
+			}
+			if err != nil {
 				log.Printf("worker: %v: not adopted: %v", rec.Ref, err)
 				proc = nil
 			}
@@ -155,8 +163,10 @@ func (w *worker) recover(ctx context.Context) error {
 		rec.Session = w.session
 		a := w.newAttempt(rec.Launch, rec)
 		a.started = true
-		if a.spool, err = openSpool(rec.Dirs.Root); err != nil {
-			return err
+		if a.spool = sp; sp == nil {
+			if a.spool, err = openSpool(rec.Dirs.Root); err != nil {
+				return err
+			}
 		}
 		if rec.Result != nil {
 			a.phase = contract.PhaseExited

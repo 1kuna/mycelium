@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,7 +149,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 // must be the same process (PID and birth identity); a reused PID is
 // refused. A tree whose supervisor already exited is adopted when its exit
 // record exists, so the result is not lost.
-func (r *Runner) Adopt(ctx context.Context, c contract.Custody) (contract.Process, error) {
+func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer) (contract.Process, error) {
 	if err := r.init(); err != nil {
 		return nil, err
 	}
@@ -176,6 +177,9 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody) (contract.Proces
 		}
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
+	if logs != nil {
+		go proc.tail(logs)
+	}
 	go proc.watch(func() error {
 		if alive {
 			return waitExit(c.Leader, c.Birth)

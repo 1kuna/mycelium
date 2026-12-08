@@ -212,9 +212,11 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	case mv.Off != "":
 		r = p.reason(contract.ReasonMachineOff, mv.ID, nil, mv.Off)
 	case mv.Silent || !mv.Fresh:
-		r = p.reason(contract.ReasonMachineSilent, mv.ID, &p.soon, "")
+		by := p.soon(m)
+		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "")
 	case m.pools["ram"] == nil:
-		r = p.reason(contract.ReasonMachineSilent, mv.ID, &p.soon, "no memory reading")
+		by := p.soon(m)
+		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "no memory reading")
 	case (mv.Sample.Owner.Personal || mv.Inventory.Chassis == "laptop") && !mv.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, mv.ID, nil, "lending is off")
 	case mv.Role == "interactive" && mv.Sample.Owner.Pressure:
@@ -362,6 +364,9 @@ func (p *pass) take(j *job, r *route, cards []string) *holder {
 		}
 	}
 	p.running[j.v.Project]++
+	if j.v.Group != "" {
+		p.group[j.v.Group]++
+	}
 	j.started = r
 	return h
 }

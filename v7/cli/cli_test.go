@@ -2,9 +2,9 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,8 +32,8 @@ func ptr[T any](v T) *T { return &v }
 // Golden stdout, stderr and exit codes for every consumer and operator row
 // of the CLI table, against a fake API. No output ever holds the token.
 func TestCLIGolden(t *testing.T) {
-	Authoring = fakeAuthor()
 	dir := t.TempDir()
+	t.Chdir(project(t))
 	os.WriteFile(filepath.Join(dir, "in.txt"), []byte("input bytes"), 0o600)
 	running := contract.Job{ID: "job2aaaa", State: contract.StateRunning, Attempt: 2, Machine: "m1", Revision: 4}
 	queued := contract.Job{ID: "job3bbbb", State: contract.StateQueued, Revision: 2,
@@ -69,13 +69,11 @@ func TestCLIGolden(t *testing.T) {
 		{name: "run entry bad input", args: []string{"run", "--entry", "e", "--input", "../x=y"}, stderr: "entry_input_invalid", code: 1},
 		{name: "submit", args: []string{"submit", "job.yaml"}, stdout: jobID + "\n"},
 		{name: "submit usage", args: []string{"submit"}, stderr: "usage: myce submit", code: 1},
-		{name: "init", args: []string{"init", "--entry", "hello", "--output", "result.txt", "--", "sh", "x"},
-			stdout: "Created .mycelium/adapter.yaml: entry hello runs sh x.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd .mycelium/receipts/ and accepted/ to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry hello --out accepted\n"},
 		{name: "spec check", args: []string{"spec", "check", "job.yaml"}, stdout: "job.yaml: valid (static checks only)\n"},
 		{name: "spec resolve no target", args: []string{"spec", "check", "--resolve", "job.yaml"}, stdout: `~"eligible": false`, stderr: "no eligible target", code: 1},
 		{name: "spec smoke", args: []string{"spec", "check", "--smoke", ".mycelium/adapter.yaml", "--", "true"}},
 		{name: "spec usage", args: []string{"spec"}, stderr: "usage: myce spec check", code: 2},
-		{name: "portability", args: []string{"portability", "--adapter", "a.yaml"}, stdout: "~/api/portability"},
+		{name: "portability", args: []string{"portability", "--adapter", ".mycelium/adapter.yaml", "--entry", "report"}, stdout: "~/api/portability"},
 		{name: "status fleet", args: []string{"status"}, setup: func(f *fakeAPI) {
 			f.status = contract.CompactStatus{Counts: map[string]int{"running": 1, "waiting": 2}, Machines: []contract.CompactMachine{{ID: "m1", State: "available"}}}
 		}, stdout: "ok: 1 running, 2 waiting, 0 paused; 1 of 1 hyphae available.\nnext: none\n"},
@@ -176,19 +174,49 @@ func TestUnauthenticated(t *testing.T) {
 	}
 }
 
+// project is a fixture checkout: an adapter with two plain entries
+// (report is the default) and a batch file.
+func project(t *testing.T) string {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, ".mycelium"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".mycelium", "adapter.yaml"), []byte("project: example\ndefault: report\nentries:\n  report:\n    run: {command: [sh, -c, echo report]}\n  e:\n    run: {command: [\"true\"]}\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "job.yaml"), []byte("name: batch\nproject: example\nrun: {command: [\"true\"]}\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".mycelium/receipts/\n"), 0o644)
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	return dir
+}
+
+// init writes the smallest adapter into an empty checkout.
+func TestInit(t *testing.T) {
+	_, url := newFake(t)
+	t.Chdir(t.TempDir())
+	stdout, stderr, code := runCLI(t, url, "", "init", "--entry", "hello", "--output", "result.txt", "--", "sh", "x")
+	want := "Created .mycelium/adapter.yaml: entry hello runs sh x.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd .mycelium/receipts/ and accepted/ to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry hello --out accepted\n"
+	if code != 0 || stdout != want {
+		t.Fatalf("exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+}
+
 // A keyed entry run records its receipt beside the adapter.
 func TestEntryRunWritesReceipt(t *testing.T) {
 	f, url := newFake(t)
-	receipt := filepath.Join(t.TempDir(), "receipts", "report.json")
-	Authoring = fakeAuthor()
-	Authoring.Entry = func(_ context.Context, _, _ string, _ contract.Overrides) (contract.Submission, error) {
-		return contract.Submission{Spec: contract.Spec{Project: "p", SubmissionKey: "k"}, Receipt: receipt}, nil
-	}
+	root := project(t)
+	t.Chdir(root)
 	f.finish = succeed(f, nil)
 	if _, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--wait"); code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	b, err := os.ReadFile(receipt)
+	receipts, _ := filepath.Glob(filepath.Join(root, ".mycelium", "receipts", "*", "receipt.json"))
+	if len(receipts) != 1 {
+		t.Fatalf("receipts %v", receipts)
+	}
+	b, err := os.ReadFile(receipts[0])
 	if err != nil || !strings.Contains(string(b), fmt.Sprintf("%q", jobID)) {
 		t.Fatalf("receipt %s %v", b, err)
 	}
