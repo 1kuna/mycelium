@@ -252,7 +252,10 @@ snapshot() {
 	[ -n "$db" ] && [ -f "$db" ] && [ -s "$db" ] || { echo "the r6.77 queue database ${db:-(no db in $c)} is missing or empty" >&2; return 1; }
 	b=$S/$1.db e=$S/export-$1
 	rm -rf "$e" "$b" && mkdir -p "$e/files/blobs" || return 1
-	sqlite3 -bail "$db" ".backup '$b'" || { echo "SQLite could not back up $db" >&2; return 1; }
+	# VACUUM INTO copies from one read transaction. The shell's .backup
+	# restarts whenever the live queue writes, and on the busy production
+	# queue it never finished (it read about 150 copies of the database).
+	sqlite3 -bail "$db" "VACUUM INTO '$b'" || { echo "SQLite could not back up $db" >&2; return 1; }
 	ok=$(sqlite3 -bail "$b" 'PRAGMA integrity_check') || { echo "SQLite could not check the backup" >&2; return 1; }
 	[ "$ok" = ok ] || { echo "backup integrity check: $ok" >&2; return 1; }
 	cp "$b" "$e/queue.db" || return 1
