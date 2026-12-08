@@ -497,19 +497,21 @@ func (q *Queue) environmentPreparationAvailable(m *Machine) bool {
 	return q.preparationAvailable(m, true)
 }
 
-// Accelerator setup is exclusive across the worker, including custody awaiting
-// exact release after a stop or loss.
-func (q *Queue) acceleratorPreparationHolder(m *Machine) (string, int) {
-	if m.GPU != "cpu" {
-		for _, j := range q.liveJobs() {
-			if j.Machine == m.ID && batchReservesCapacity(j) && !j.Spec.Needs.cpuOnly() {
-				return j.ID, j.Attempt
-			}
+// Accelerator setup holds only its own card, including custody there that
+// awaits exact release after a stop or loss. Work on a sibling card never
+// delays it (#2832). A record with no card evidence keeps the whole host.
+func (q *Queue) acceleratorPreparationHolder(card *Machine) (string, int) {
+	if card.GPU == "cpu" {
+		return "", 0
+	}
+	for _, j := range q.liveJobs() {
+		if batchReservesCapacity(j) && batchOnTarget(j, card) {
+			return j.ID, j.Attempt
 		}
-		for _, r := range q.s.HostReleases {
-			if r.Machine == m.ID && !r.CPUOnly {
-				return r.Job, r.Attempt
-			}
+	}
+	for _, r := range q.s.HostReleases {
+		if r.Machine == card.ID && !r.CPUOnly && (card.Devices == nil || r.Device == "" && len(r.Devices) == 0 || r.onDevice(card.Device)) {
+			return r.Job, r.Attempt
 		}
 	}
 	return "", 0

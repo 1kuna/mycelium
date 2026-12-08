@@ -535,6 +535,8 @@ the [adapter guide](adapter.md).
 - **Qualification.** A variant runs useful work on a machine only after that
   machine's own preparation and native check match the bundled baseline. The
   first demand triggers this automatically; no SSH or manual setup is involved.
+  A hardware, driver or OS change starts it again on the next demand, and the
+  machine's report names the part that changed. Setup holds only its card.
   Hardware facts or benchmark timing alone never qualify.
 - **Sidecars.** A job can run helper processes beside its main command, sharing
   its resources and loopback ports. See [services](services.md).

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,9 +38,16 @@ func extensionReportDiagnostic(reason string) string {
 	case extensionUncheckedReason, extensionDriverChangedReason, extensionContentChangedReason, extensionFingerprintMissingReason,
 		extensionLibraryUnreadableReason, extensionLibraryPartialReason:
 		return reason
-	default:
-		return diagnostic(reason, "setup and check required")
 	}
+	// Show a changed-parts reason only when it is exactly one this code composes.
+	if names, ok := strings.CutPrefix(reason, "hardware/driver fingerprint changed ("); ok {
+		listed := strings.Split(strings.TrimSuffix(names, "); setup and check required"), ", ")
+		known := slices.DeleteFunc(slices.Clone(fingerprintPartNames), func(name string) bool { return !slices.Contains(listed, name) })
+		if changedPartsReason(known) == reason {
+			return reason
+		}
+	}
+	return diagnostic(reason, "setup and check required")
 }
 
 type ExtensionReport struct {
@@ -56,9 +64,12 @@ type ExtensionReport struct {
 	Platform            string           `json:"platform"`
 	Work                string           `json:"work"`
 	Fingerprint         string           `json:"fingerprint"`
-	Setup               bool             `json:"setup"`
-	Qualified           bool             `json:"qualified"`
-	Reason              string           `json:"reason,omitempty"`
+	// The digests of the fingerprint's parts, kept in the worker's own record
+	// so a later change can name them. Never sent to the queue.
+	FingerprintParts string `json:"fingerprint_parts,omitempty"`
+	Setup            bool   `json:"setup"`
+	Qualified        bool   `json:"qualified"`
+	Reason           string `json:"reason,omitempty"`
 }
 
 func DefaultExtensionRoot() string {
@@ -288,24 +299,66 @@ func extensionFingerprintWithInventory(ctx context.Context, platform, device str
 		device = "0"
 	}
 	probe := identity()
-	data := []byte(runtime.GOOS + "/" + runtime.GOARCH + "/" + platform + "/" + device)
 	operation := backendFor(platform).fingerprint
 	if operation == nil {
 		return "", errors.New("hardware/driver identity unavailable")
 	}
-	data, commands, err := operation(ctx, probe, device, data, inventory)
+	parts, err := operation(ctx, probe, device, []byte(runtime.GOOS+"/"+runtime.GOARCH+"/"+platform+"/"+device), inventory)
 	if err != nil {
 		return "", err
 	}
-	for _, args := range commands {
-		b, err := probe.Command(ctx, args[0], args[1:]...)
-		if err != nil {
-			return "", errors.New("hardware/driver identity unavailable")
+	whole := sha256.New()
+	var digests []string
+	for _, p := range parts {
+		if p.command != nil {
+			if p.data, err = probe.Command(ctx, p.command[0], p.command[1:]...); err != nil {
+				return "", errors.New("hardware/driver identity unavailable")
+			}
 		}
-		data = append(data, b...)
+		whole.Write(p.data)
+		h := sha256.Sum256(p.data)
+		digests = append(digests, p.name+"="+hex.EncodeToString(h[:8]))
 	}
-	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:]), nil
+	fingerprint := hex.EncodeToString(whole.Sum(nil))
+	fingerprintParts.Store(fingerprint, strings.Join(digests, ";"))
+	return fingerprint, nil
+}
+
+// Each fingerprint this process computed, with its parts' digests as
+// "name=digest;…". A report records the parts it was made under, so a later
+// change can name them.
+var fingerprintParts sync.Map
+
+func knownFingerprintParts(fingerprint string) string {
+	parts, _ := fingerprintParts.Load(fingerprint)
+	s, _ := parts.(string)
+	return s
+}
+
+func fingerprintChangedReason(old, current string) string {
+	digests := func(parts string) map[string]string {
+		out := map[string]string{}
+		for _, part := range strings.Split(parts, ";") {
+			name, digest, _ := strings.Cut(part, "=")
+			out[name] = digest
+		}
+		return out
+	}
+	was, now := digests(old), digests(current)
+	var changed []string
+	for _, name := range fingerprintPartNames {
+		if was[name] != "" && now[name] != "" && was[name] != now[name] {
+			changed = append(changed, name)
+		}
+	}
+	return changedPartsReason(changed)
+}
+
+func changedPartsReason(changed []string) string {
+	if len(changed) == 0 {
+		return extensionDriverChangedReason
+	}
+	return "hardware/driver fingerprint changed (" + strings.Join(changed, ", ") + "); setup and check required"
 }
 func cleanExtensionEnv(extra map[string]string) []string {
 	env := jobBaseEnvironment()
@@ -355,8 +408,12 @@ func writeExtensionReports(root string, e Extension, platform string, reports []
 		return err
 	}
 	devices := map[string]bool{}
-	for _, r := range reports {
+	for i, r := range reports {
 		devices[r.Device] = true
+		// This process computed the fingerprint each new record was made under.
+		if parts := knownFingerprintParts(r.Fingerprint); parts != "" {
+			reports[i].FingerprintParts = parts
+		}
 	}
 	for _, r := range readExtensionReports(root, e, platform) {
 		if !devices[r.Device] {
@@ -551,7 +608,7 @@ func localExtensionReports(root, platform, fingerprint string, extensions []Exte
 			} else if fingerprint == "" || r.Fingerprint == "" || r.Fingerprint != fingerprint {
 				r.Setup = false
 				r.Qualified = false
-				r.Reason = extensionDriverChangedReason
+				r.Reason = fingerprintChangedReason(r.FingerprintParts, knownFingerprintParts(fingerprint))
 				if fingerprint == "" || r.Fingerprint == "" {
 					r.Reason = extensionFingerprintMissingReason
 				}
@@ -567,6 +624,8 @@ func localExtensionReports(root, platform, fingerprint string, extensions []Exte
 					r.Reason = reason
 				}
 			}
+			// The parts stay in the worker's record; its reason names a change.
+			r.FingerprintParts = ""
 			out = append(out, r)
 		}
 	}

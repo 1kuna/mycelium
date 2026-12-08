@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -290,4 +294,133 @@ func TestProductionRevokesUnstartedPreparation(t *testing.T) {
 			t.Fatalf("authorize shared build: %v", err)
 		}
 	})
+}
+
+// #2832: after a hardware/driver change, work that needs the extension sets
+// it up and checks it again with no manual command, its setup holds only its
+// card, and the report names the part that changed. An evicted environment is
+// preparation again.
+func TestFingerprintChangeRequalifiesOnDemand(t *testing.T) {
+	// The worker's own fingerprint names the changed part.
+	release, changed := "1.0", map[string]string{"darwin": "os", "linux": "kernel"}[runtime.GOOS]
+	probe := func() MachineProbe {
+		return MachineProbe{Files: fstest.MapFS{"proc/cpuinfo": {Data: []byte("model name: fixture\n")}},
+			Command: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+				if strings.HasSuffix(name, "sw_vers") || name == "uname" {
+					return []byte(release), nil
+				}
+				return []byte("fixture"), nil
+			}}
+	}
+	variant := func(platform, setup string) Extension {
+		files := fakeExtension(t).Files
+		files["requirements.txt"] = []byte("\n")
+		files["extension.yaml"] = []byte(fmt.Sprintf(`name: sample
+version: '1'
+purpose: Test real commands with fake resources.
+variants:
+  - target: {os: %s, arch: %s, platform: %s}
+    needs: {memory_gb: 1, host_memory_gb: 0.1}
+    %s
+    check: [sh, check.sh]
+    baselines:
+      extension:sample: {input: baseline/input, output: baseline/output, measure: exact, native: fixture, variation: exact}
+`, runtime.GOOS, runtime.GOARCH, platform, setup))
+		e, err := extensionFromFiles(files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e := variant("cpu", "execution: {main: {command: [sh, '{extension}/run.sh']}}")
+	before, err := extensionFingerprintFrom(t.Context(), "cpu", "", probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = "2.0"
+	after, err := extensionFingerprintFrom(t.Context(), "cpu", "", probe)
+	if err != nil || after == before {
+		t.Fatal("an OS or kernel release did not change the fingerprint", err)
+	}
+	root := t.TempDir()
+	cpu := Machine{HostID: "host", GPU: "cpu", ExtensionFingerprint: before, CapabilityProfile: &CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH}}
+	old := newExtensionReport(e, &cpu, "extension:sample")
+	old.Setup, old.Qualified, old.CheckID = true, true, "manual"
+	if err := writeExtensionReports(root, e, "cpu", []ExtensionReport{old}); err != nil {
+		t.Fatal(err)
+	}
+	cpu.ExtensionFingerprint = after
+	reports := localExtensionReports(root, "cpu", after, []Extension{e}, nil, &cpu)
+	want := "hardware/driver fingerprint changed (" + changed + "); setup and check required"
+	if len(reports) != 1 || reports[0].Setup || reports[0].Qualified || reports[0].Reason != want || extensionReportDiagnostic(want) != want {
+		t.Fatalf("reports after the change = %+v, want %q", reports, want)
+	}
+
+	// The queue sets the changed card up on demand, then checks it.
+	q, _ := fixture(t)
+	e = variant("fake", `environments: {app: {backend: uv, python: '3.11', lock_file: requirements.txt}}
+    execution: {main: {environment: app, command: [sh, '{extension}/run.sh']}}
+    setup: ['true']`)
+	if err := q.AddExtension(e); err != nil {
+		t.Fatal(err)
+	}
+	m := m3Machine()
+	m.EnvironmentBuilder = true
+	m.CapabilityProfile.OS, m.CapabilityProfile.Arch = runtime.GOOS, runtime.GOARCH
+	for i := range m.Devices {
+		m.Devices[i].ExtensionFingerprint = "fingerprint-after"
+	}
+	// Card 0's record predates the change; card 1 has none.
+	view := m.Devices[0].machine(m)
+	view.ExtensionFingerprint = "fingerprint-before"
+	stale := newExtensionReport(e, &view, "extension:sample")
+	stale.Setup, stale.Qualified, stale.CheckID = true, true, "manual"
+	if err := writeExtensionReports(root, e, "fake", []ExtensionReport{stale}); err != nil {
+		t.Fatal(err)
+	}
+	view.ExtensionFingerprint = "fingerprint-after"
+	m.Devices[0].ExtensionReports = localExtensionReports(root, "fake", "fingerprint-after", []Extension{e}, nil, &view)
+	demand := submit(t, q, Spec{Name: "needs the extension", Project: "test", Priority: "experiment", Extension: "sample"})
+	reply := machineCheck(t, q, m)
+	if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch == nil || reply.EnvironmentPlan[0].Launch.acceleratorSetup() != "0" {
+		t.Fatalf("no setup offered on the changed card: plans=%+v reason=%s", reply.EnvironmentPlan, job(t, q, demand.ID).Reason)
+	}
+	// A sibling attempt on card 1 still awaits exact release there. Before
+	// #2832 the launch gate refused the setup for any accelerator custody on
+	// the host; the planner's matching check belongs to placement.
+	sibling := HostRelease{Host: hostID(&m), Machine: m.ID, Session: m.Session, Job: "sibling", Attempt: 1, Device: "1", MemoryGB: 4}
+	if err := q.update(func() error {
+		q.s.HostReleases = map[string]HostRelease{releaseKey(sibling): sibling}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.AuthorizeLaunch(*reply.EnvironmentPlan[0].Launch); err != nil {
+		t.Fatal("setup refused while only a sibling card was held:", err)
+	}
+	if err := q.update(func() error {
+		delete(q.s.HostReleases, releaseKey(sibling))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setup := newExtensionReport(e, &view, "extension:sample")
+	setup.Setup = true
+	m.Devices[0].ExtensionReports = []ExtensionReport{setup}
+	m.Environments = append(m.Environments, reply.EnvironmentPlan[0].Key, e.Variants[0].Environments["app"].Key)
+	m.EnvironmentReports = []EnvironmentReport{{Key: reply.EnvironmentPlan[0].Key, Attempt: reply.EnvironmentPlan[0].Launch.Attempt, State: "ready"}}
+	reply = machineCheck(t, q, m)
+	if len(reply.ExtensionQualificationPlan) != 1 || !strings.HasPrefix(reply.ExtensionQualificationPlan[0].Report.CheckID, "auto-") || reply.ExtensionQualificationPlan[0].Report.Device != "0" {
+		t.Fatalf("no automatic check after setup: %+v reason=%s", reply.ExtensionQualificationPlan, job(t, q, demand.ID).Reason)
+	}
+
+	// Once qualified, an evicted environment is preparation again, not a hold.
+	setup.Qualified, setup.CheckID, setup.CheckState, setup.Reason = true, "fixture-check", "succeeded", ""
+	m.Devices[0].ExtensionReports = []ExtensionReport{setup}
+	m.Environments, m.EnvironmentReports = m.Environments[:1], nil
+	reply = machineCheck(t, q, m)
+	if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != demand.ID {
+		got := job(t, q, demand.ID)
+		t.Fatalf("an evicted environment was not prepared again: plans=%d reason=%s hold=%+v", len(reply.EnvironmentPlan), got.Reason, got.Hold)
+	}
 }

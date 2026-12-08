@@ -404,7 +404,7 @@ func (q *Queue) startPlacementPolicyRejection(j *Job) string {
 	if m == nil {
 		return "machine_unavailable"
 	}
-	if q.preparationBlocksPayload(m, !j.Spec.Needs.cpuOnly()) {
+	if q.preparationBlocksPayload(m, j) {
 		return "preparation_custody"
 	}
 	switch {

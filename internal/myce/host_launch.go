@@ -291,8 +291,8 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				reject("preparation_demand")
 				return nil
 			}
-			if p.acceleratorSetup() != "" {
-				if id, _ := q.acceleratorPreparationHolder(target); id != "" {
+			if card := p.acceleratorSetup(); card != "" {
+				if id, _ := q.acceleratorPreparationHolder(allocationMachine(m, []string{card})); id != "" {
 					reject("preparation_device")
 					return nil
 				}
