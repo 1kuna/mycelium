@@ -173,13 +173,9 @@ func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	w.sharedInputs.budget = w.diskBudget
 	w.sharedInputs.diskProbe = w.DiskProbe
 	w.sharedInputs.refreshCapacity()
-	// Model snapshots are tens of gigabytes, so they share the model cache's
-	// size setting rather than the small file cache's.
-	models := w.CacheLimit
-	if models == 0 {
-		models = defaultModelCacheBytes
-	}
-	w.modelSnapshots = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "model-snapshots"), Limit: models, Clock: w.Clock}, Client: w.Client, modelSnapshots: true}
+	// Model snapshots stage against live disk headroom too. A fixed ceiling
+	// the queue can't see refused 65-72 GB snapshots on a host with room (#2829).
+	w.modelSnapshots = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "model-snapshots"), Limit: 1, Clock: w.Clock}, automatic: true, Client: w.Client, modelSnapshots: true}
 	w.modelSnapshots.budget = w.diskBudget
 	w.modelSnapshots.diskProbe = w.DiskProbe
 	if err := w.modelSnapshots.cache.init(); err != nil {

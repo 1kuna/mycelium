@@ -1004,8 +1004,7 @@ func (q *Queue) barViews(j *Job, m *Machine) []*Machine {
 }
 
 // placementBar is why the queue rules a machine out for a waiting job, from
-// facts the planner doesn't model: the worker's capabilities, its storage and
-// disk, an extension's qualified variants, a previous attempt's unreleased
+// facts the planner doesn't model: the worker's capabilities, an extension's qualified variants, a previous attempt's unreleased
 // process there, and the job's own host requirements.
 func (q *Queue) placementBar(j *Job, m *Machine) (placement.Reason, bool) {
 	bar := func(kind placement.Wait, code, detail string) (placement.Reason, bool) {
@@ -1021,12 +1020,6 @@ func (q *Queue) placementBar(j *Job, m *Machine) (placement.Reason, bool) {
 		if c.ProcessID != "" && !c.ReleaseConfirmed && q.executionHost(c.Machine) == hostID(m) && c.Attempt != j.Attempt {
 			return bar(placement.StartingSoon, "attempt_release", "waiting for the previous attempt here to release")
 		}
-	}
-	// A staging refusal has no known time when storage will fit. The
-	// cooldown controls retries, so this route cannot reserve capacity.
-	if until := storageRetryUntil(j, m); until.After(q.clock.Now()) {
-		return placement.Reason{Kind: placement.WaitingForRoom, Code: hostAvoidanceHold, Machine: m.ID, Until: until,
-			Detail: "worker storage refused input staging; waiting to retry"}, true
 	}
 	return placement.Reason{}, false
 }
