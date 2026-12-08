@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
 	"runtime"
@@ -13,14 +12,15 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"mycelium/internal/probeguard"
 )
 
 // journalctl owns journal enumeration/cursors; no sudo or privileged helper.
-// A readable kmsg ring is the ordinary-account fallback. Without a cursor the
-// read starts at since, or at the last record already read, never at the start
-// of the boot: a 313k-line boot journal took 9.4 s against the 2 s budget (#595).
+// It is the kernel log an ordinary worker account can read: the Linux service
+// runs under systemd, and distributions restrict /dev/kmsg to CAP_SYSLOG.
+// Without a cursor the read starts at since, or at the last record already
+// read, never at the start of the boot: a 313k-line boot journal took 9.4 s
+// against the 2 s budget (#595).
 func localDeviceFaultSource() DeviceFaultSource {
 	if runtime.GOOS != "linux" {
 		return nil
@@ -34,10 +34,10 @@ func localDeviceFaultSource() DeviceFaultSource {
 		probeguard.Check() // Runs first on every scan, before journal or kmsg access.
 		return os.ReadFile("/proc/sys/kernel/random/boot_id")
 	}
-	return kernelLogSource(bootID, journal, readKmsg)
+	return kernelLogSource(bootID, journal)
 }
 
-func kernelLogSource(bootID func() ([]byte, error), journal func(context.Context, []string) ([]byte, error), kmsg func(context.Context, time.Time) ([]KernelLogLine, error)) DeviceFaultSource {
+func kernelLogSource(bootID func() ([]byte, error), journal func(context.Context, []string) ([]byte, error)) DeviceFaultSource {
 	var cursor, previousBoot string
 	var last time.Time
 	return func(ctx context.Context, since time.Time) (KernelLogSnapshot, error) {
@@ -54,61 +54,25 @@ func kernelLogSource(bootID func() ([]byte, error), journal func(context.Context
 			since = last
 		}
 		output, err := journal(ctx, kernelJournalArgs(cursor, since))
+		var lines []KernelLogLine
+		next := ""
 		if err == nil {
-			lines, next, parseErr := parseKernelJournal(output)
-			if parseErr != nil {
-				cursor = ""
-				return snapshot, parseErr
-			}
-			snapshot.Lines = lines
-			if next != "" {
-				cursor = next
-			}
-			if len(lines) > 0 && lines[len(lines)-1].At.After(last) {
-				last = lines[len(lines)-1].At
-			}
-			return snapshot, nil
+			lines, next, err = parseKernelJournal(output)
 		}
-		// A rotated cursor can fail; the next scan resumes from the last record time.
-		cursor = ""
-		snapshot.Lines, err = kmsg(ctx, since)
-		return snapshot, err
-	}
-}
-
-func readKmsg(ctx context.Context, since time.Time) ([]KernelLogLine, error) {
-	fd, err := unix.Open("/dev/kmsg", unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, errors.New("kernel log not readable")
-	}
-	defer unix.Close(fd)
-	// kmsg stamps records in monotonic microseconds; anchor them to wall time.
-	var mono unix.Timespec
-	_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono)
-	boot := time.Now().Add(-time.Duration(mono.Nano()))
-	var lines []KernelLogLine
-	buf := make([]byte, 64*1024)
-	for ctx.Err() == nil {
-		n, err := unix.Read(fd, buf)
-		if errors.Is(err, unix.EAGAIN) || err == nil && n == 0 {
-			return lines, nil
-		}
-		if errors.Is(err, unix.EPIPE) {
-			continue
-		} // Ring overwrite; continue from oldest retained record.
 		if err != nil {
-			return lines, err
+			// A rotated cursor can fail; the next scan resumes from the last record time.
+			cursor = ""
+			return snapshot, err
 		}
-		header, message, ok := strings.Cut(string(buf[:n]), ";")
-		fields := strings.Split(header, ",")
-		if ok && len(fields) >= 3 {
-			micros, _ := strconv.ParseInt(fields[2], 10, 64)
-			if at := boot.Add(time.Duration(micros) * time.Microsecond); !at.Before(since) {
-				lines = append(lines, KernelLogLine{ID: fields[2], At: at, Message: strings.TrimSpace(strings.SplitN(message, "\n", 2)[0])})
-			}
+		snapshot.Lines = lines
+		if next != "" {
+			cursor = next
 		}
+		if len(lines) > 0 && lines[len(lines)-1].At.After(last) {
+			last = lines[len(lines)-1].At
+		}
+		return snapshot, nil
 	}
-	return lines, ctx.Err()
 }
 
 func kernelJournalArgs(cursor string, since time.Time) []string {

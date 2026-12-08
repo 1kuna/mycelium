@@ -615,7 +615,7 @@ The single SQLite queue stays authoritative until stage 3 of the
 
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
 - **Accelerator quarantined after driver faults:** a Linux worker reads the
-  kernel journal (`journalctl -k`, or `/dev/kmsg`) as its own account and
+  kernel journal (`journalctl -k`) as its own account and
   quarantines a card on an xe, i915 or NVIDIA Xid fault matched to its PCI
   address. Faults within a second of a job stopping count as teardown; three
   teardown incidents on one card within an hour also quarantine it. Status shows

@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 )
 
@@ -91,47 +90,12 @@ func detectCUDAAccelerator(p MachineProbe, ctx context.Context, device MachineDe
 	return d, nil
 }
 
-func detectXPUAccelerator(p MachineProbe, ctx context.Context, device MachineDevice, d Detection) (Detection, error) {
-	budget := device.TotalMemoryGB
-	if budget <= 0 {
-		// Compatibility memory telemetry only. Level Zero established identity.
-		run := p.Command
-		if p.CommandEnv != nil {
-			bound, err := deviceSelectionEnv("xpu", device.Selector)
-			if err != nil {
-				return d, err
-			}
-			run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				return p.CommandEnv(ctx, bound, name, args...)
-			}
-		}
-		if run != nil {
-			if b, err := run(ctx, "sycl-ls", "--verbose"); err == nil {
-				for _, line := range strings.Split(string(b), "\n") {
-					if !strings.Contains(line, "global_mem_size") && !strings.Contains(strings.ToLower(line), "global memory size") {
-						continue
-					}
-					_, value, ok := strings.Cut(line, ":")
-					if !ok {
-						continue
-					}
-					fields := strings.Fields(value)
-					if len(fields) == 0 {
-						continue
-					}
-					bytes, err := strconv.ParseUint(fields[0], 10, 64)
-					n := float64(bytes) / (1024 * 1024 * 1024)
-					if err == nil && n > 0 && (budget == 0 || n < budget) {
-						budget = n
-					}
-				}
-			}
-		}
-	}
-	if budget <= 0 {
+// Level Zero established identity and reports each card's memory with it.
+func detectXPUAccelerator(_ MachineProbe, _ context.Context, device MachineDevice, d Detection) (Detection, error) {
+	if device.TotalMemoryGB <= 0 {
 		return d, preflightError("gpu_memory_unavailable", "xpu", "discrete Intel GPU memory unavailable: state the card's memory with myce install worker --memory-gb N")
 	}
-	d.MemoryMode, d.MemoryGB, d.ReserveGB = "fixed", budget, 0
+	d.MemoryMode, d.MemoryGB, d.ReserveGB = "fixed", device.TotalMemoryGB, 0
 	return d, nil
 }
 
