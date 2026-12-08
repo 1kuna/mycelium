@@ -2,6 +2,7 @@
 
 - [Install the queue](#install-and-upgrade)
 - [Add each other machine](#4-add-each-other-machine)
+- [Deploy a v7 hotfix](#deploy-a-v7-hotfix)
 - [Release and upgrade the fleet](#release-in-one-command)
 - [Day-to-day controls](#day-to-day-controls)
 - [Recover](#recover)
@@ -241,6 +242,65 @@ List each machine, its hardware and its state from `myce status`, plus the
 output of the test jobs. Say where the credential file lives, but not its
 contents. Mention anything you skipped or had to change. Point them to
 [day-to-day controls](#day-to-day-controls) for upkeep.
+
+## Deploy a v7 hotfix
+
+On the signing Mac, check out the v7 commit to deploy and run:
+
+```sh
+python3 scripts/v7-deploy.py DEPLOY_CONFIG
+```
+
+It takes the commit to every machine, and running attempts keep running
+(6.4 s end to end on a one-worker shadow fleet). Nothing is tested before the
+deploy. The command:
+
+1. Builds Linux amd64, Linux arm64 and macOS arm64 in parallel, stamped
+   `v7.0.YYYYMMDDHHMMSS-gCOMMIT`.
+2. Signs the Mac binary with the Developer ID identity and the identifier
+   `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
+   Developer ID Application identity in the keychain, and never prints either.
+3. Publishes over one SSH round trip. The artifacts go into a private folder on
+   the publisher, the publisher signs the manifest with its own key (the key
+   never leaves it), and the folder moves into place under the version.
+4. Approves the release. The queue fetches its own artifact from the publisher,
+   checks it against the signed manifest, replaces its binary and re-executes in
+   place. If it can't fetch the artifact, or the bytes don't match, the approval
+   is refused and nothing changes. Only once the queue runs the release does it
+   name it in check-in replies. Each worker then upgrades at its next check-in,
+   1 to 5 s later, and re-executes in place, adopting its running attempts.
+5. Reads `myce status` every 0.5 s until the queue and every machine that was
+   checking in run the release. It then prints a receipt: each machine's
+   version and how many seconds after the start it converged. The receipt is
+   kept with the test log in `~/.local/state/mycelium/deploys/VERSION/`.
+   It exits 1 when part of the fleet hasn't converged after `--timeout`
+   seconds (default 300). The receipt names those machines and their state.
+6. Then runs `go vet ./v7/...` and the tests of the v7 packages changed since
+   the running release's commit. The tests only report; they never hold or
+   undo the rollout. `--skip-tests` leaves them out.
+
+`DEPLOY_CONFIG` is a private JSON file. Never commit it:
+
+```json
+{
+  "publisher_sh": "ssh -o BatchMode=yes PUBLISHER_HOST",
+  "publisher_dir": "~/PATH/TO/PUBLISHER/releases",
+  "publisher_url": "https://PUBLISHER_ADDRESS:PORT",
+  "signing_key": "~/PATH/ON/PUBLISHER/signing-key.pem",
+  "public_key": "~/PATH/ON/PUBLISHER/signing-public.pem",
+  "ca": "~/PATH/ON/PUBLISHER/tls-cert.pem"
+}
+```
+
+`publisher_sh` is the command that runs a shell script on the publisher
+(`sh -c` for this machine). The publisher paths are read there. `ca` is the
+publisher's TLS certificate when it uses a private CA. The approving `myce`
+reads this Mac's installed config. Set `myce_config` to point it at another
+queue, for example a shadow queue for a rehearsal.
+
+A queue still running a build from before #2916 has no self-upgrade.
+Install the deployed build on it once with `myce install queue`. Every later
+deploy converges on its own.
 
 ## Release in one command
 
