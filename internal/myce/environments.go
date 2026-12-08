@@ -490,13 +490,6 @@ type EnvironmentReport struct {
 	Bytes          uint64          `json:"bytes,omitempty"`
 }
 
-// Environment preparation is single-flight per worker, with its own core.
-// CPU-scoped builds may also run beside device commands. Device-scoped builds
-// and active model work retain their existing preparation exclusion.
-func (q *Queue) environmentPreparationAvailable(m *Machine) bool {
-	return q.preparationAvailable(m, true)
-}
-
 // Accelerator setup holds only its own card, including custody there that
 // awaits exact release after a stop or loss. Work on a sibling card never
 // delays it (#2832). A record with no card evidence keeps the whole host.
@@ -517,26 +510,6 @@ func (q *Queue) acceleratorPreparationHolder(card *Machine) (string, int) {
 	return "", 0
 }
 
-// A plain environment build installs packages with one core and disk; it never
-// touches the device, so deviceExclusive=false lets it run beside device work.
-// Extension setup may use the device and keeps the exclusion.
-func (q *Queue) preparationAvailable(m *Machine, deviceExclusive bool) bool {
-	if !q.hostLaunchAllowed(m, m.Session) || !m.EnvironmentBuilder || q.preparationStopping(m) || q.s.HostMaintenance[hostID(m)].SharedHost != nil {
-		return false
-	}
-	if deviceExclusive {
-		if job, _ := q.acceleratorPreparationHolder(m); job != "" {
-			return false
-		}
-	}
-	for _, p := range q.s.PreparationPlans {
-		if p.Machine == m.ID && p.Session == m.Session && p.Kind == "environment" && p.Started {
-			return m.CPUCapacityReason == "" && cpuKeepsReservation(m)
-		}
-	}
-	return cpuAllocationFits(m, 1)
-}
-
 type environmentOffer struct {
 	target       *Machine
 	demand       *Job
@@ -552,7 +525,7 @@ func (q *Queue) issueEnvironmentOffer(offer environmentOffer) []EnvironmentRecip
 	}
 	if r.Launch == nil {
 		m := offer.target
-		l := q.issuePreparationFor(m, "environment", r.Key, offer.demand)
+		l := q.issuePreparationFor(m, r.Key, offer.demand)
 		l.Backend, l.SetupDevice = m.GPU, offer.setupDevice
 		if offer.exclusiveCPU {
 			l.CPUCores, l.PreparationMemoryGB = m.EffectiveCPUCores, m.FreeHostMemoryGB
@@ -584,9 +557,6 @@ func (q *Queue) startedEnvironmentRoute(m *Machine, l HostLaunch) environmentOff
 	for _, e := range j.Extensions {
 		if extensionPreparationKey(e, m) != l.Key {
 			continue
-		}
-		if !q.environmentPreparationAvailable(m) {
-			return environmentOffer{}
 		}
 		r = q.extensionPreparationRecipe(e, m)
 		break

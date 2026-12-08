@@ -39,13 +39,10 @@ func extensionReportDiagnostic(reason string) string {
 		extensionLibraryUnreadableReason, extensionLibraryPartialReason:
 		return reason
 	}
-	// Show a changed-parts reason only when it is exactly one this code composes.
-	if names, ok := strings.CutPrefix(reason, "hardware/driver fingerprint changed ("); ok {
-		listed := strings.Split(strings.TrimSuffix(names, "); setup and check required"), ", ")
-		known := slices.DeleteFunc(slices.Clone(fingerprintPartNames), func(name string) bool { return !slices.Contains(listed, name) })
-		if changedPartsReason(known) == reason {
-			return reason
-		}
+	// A changed-parts reason passes only when it names known parts.
+	if names, ok := strings.CutPrefix(reason, "hardware/driver fingerprint changed ("); ok && changedPartsReason(slices.DeleteFunc(strings.Split(
+		strings.TrimSuffix(names, "); setup and check required"), ", "), func(n string) bool { return !slices.Contains(fingerprintPartNames, n) })) == reason {
+		return reason
 	}
 	return diagnostic(reason, "setup and check required")
 }
@@ -324,9 +321,8 @@ func extensionFingerprintWithInventory(ctx context.Context, platform, device str
 	return fingerprint, nil
 }
 
-// Each fingerprint this process computed, with its parts' digests as
-// "name=digest;…". A report records the parts it was made under, so a later
-// change can name them.
+// The parts' digests ("name=digest;…") of each fingerprint this process
+// computed. A record keeps the parts it was made under, to name a change.
 var fingerprintParts sync.Map
 
 func knownFingerprintParts(fingerprint string) string {
@@ -336,18 +332,10 @@ func knownFingerprintParts(fingerprint string) string {
 }
 
 func fingerprintChangedReason(old, current string) string {
-	digests := func(parts string) map[string]string {
-		out := map[string]string{}
-		for _, part := range strings.Split(parts, ";") {
-			name, digest, _ := strings.Cut(part, "=")
-			out[name] = digest
-		}
-		return out
-	}
-	was, now := digests(old), digests(current)
 	var changed []string
-	for _, name := range fingerprintPartNames {
-		if was[name] != "" && now[name] != "" && was[name] != now[name] {
+	for _, part := range strings.Split(current, ";") {
+		name, _, _ := strings.Cut(part, "=")
+		if strings.Contains(";"+old, ";"+name+"=") && !strings.Contains(";"+old+";", ";"+part+";") {
 			changed = append(changed, name)
 		}
 	}
@@ -533,35 +521,6 @@ func collectWorkerExtensionReports(root string, now time.Time, retention time.Du
 			m.ExtensionFingerprint = d.ExtensionFingerprint
 		}
 	}
-	removeVanishedExtensionReports(root, m, extensions, os.Lstat)
-}
-
-func removeVanishedExtensionReports(root string, m *Machine, extensions []Extension, lstat func(string) (os.FileInfo, error)) {
-	// Qualification receipts can outlive a registration removed after the
-	// shared scan. Recheck each manifest once before advertising any target.
-	// An inconclusive stat keeps the scanned report. A removal after the stat
-	// can appear in this heartbeat; launch revalidates content and qualification.
-	var missing map[string]bool
-	for _, e := range extensions {
-		info, err := lstat(filepath.Join(extensionFolder(root, e), "extension.yaml"))
-		if err == nil && !info.Mode().IsRegular() || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-			if missing == nil {
-				missing = map[string]bool{}
-			}
-			missing[extensionKey(e)] = true
-		}
-	}
-	if len(missing) == 0 {
-		return
-	}
-	vanished := func(r ExtensionReport) bool {
-		return missing[extensionKey(Extension{Name: r.Name, Version: r.Version})]
-	}
-	m.ExtensionReports = slices.DeleteFunc(m.ExtensionReports, vanished)
-	for i := range m.Devices {
-		d := &m.Devices[i]
-		d.ExtensionReports = slices.DeleteFunc(d.ExtensionReports, vanished)
-	}
 }
 
 func localExtensionReports(root, platform, fingerprint string, extensions []Extension, err error, machines ...*Machine) []ExtensionReport {
@@ -611,17 +570,6 @@ func localExtensionReports(root, platform, fingerprint string, extensions []Exte
 				r.Reason = fingerprintChangedReason(r.FingerprintParts, knownFingerprintParts(fingerprint))
 				if fingerprint == "" || r.Fingerprint == "" {
 					r.Reason = extensionFingerprintMissingReason
-				}
-			}
-			if len(e.Variants) > 0 && r.Qualified {
-				local := Machine{HostID: r.Host, GPU: platform, ExtensionFingerprint: fingerprint, CapabilityProfile: &CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH}}
-				if len(machines) > 0 {
-					local = *machines[0]
-				}
-				if reason := extensionQualificationReason(e, r, &local); reason != "" {
-					r.Qualified = false
-					r.Setup = false
-					r.Reason = reason
 				}
 			}
 			// The parts stay in the worker's record; its reason names a change.

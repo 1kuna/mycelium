@@ -104,12 +104,3 @@ func (q *Queue) preparationBlocksPayload(m *Machine, j *Job) bool {
 	}
 	return false
 }
-
-func (q *Queue) preparationActive(m *Machine) bool {
-	for _, l := range q.s.PreparationPlans {
-		if l.Kind == "environment" && l.Machine == m.ID && l.Session == m.Session && l.Started {
-			return true
-		}
-	}
-	return false
-}
