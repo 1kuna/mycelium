@@ -485,7 +485,7 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 		FanOut:            &contract.FanOutState{Next: 1, Children: []string{"c1"}},
 		Batch:             &contract.BatchState{Parent: "p", Pieces: []contract.FanOutPiece{{Key: "a"}}, Concurrency: 1},
 		Cancellation:      &contract.Cancellation{JobID: &id, Project: "p", SubmissionKey: &key, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at},
-		CancellationScope: json.RawMessage(`{"pieces":[],"members":[]}`),
+		CancellationScope: &contract.CancellationScope{Pieces: []contract.CancellationPiece{}, Members: []contract.CancellationMember{}},
 		PriorityPolicy:    &contract.PriorityPolicyRef{Tier: "rest", Index: 1, Selector: "*/*", Revision: 2},
 		MemoryAttempts:    []contract.AttemptMemory{{Attempt: 2, Machine: "m1", Session: "s1", MemoryPeak: contract.MemoryPeak{HostGB: 1, DeviceGB: 2}}},
 		KeptFiles:         map[int]contract.FileManifest{1: {"kept/log": ref}},
