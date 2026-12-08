@@ -47,6 +47,10 @@ deadline blocks the cutover; `QUIESCE_TIMEOUT` (default `60m`) for
 role as a plain background process instead of launchd or systemd. It exists
 for rehearsals only.
 
+`build` signs the Mac binary with `MYCE_DEVELOPER_ID` from the environment,
+as a release does, so each Mac's Local Network approval carries over to v7
+([operations](../operations.md#network-and-discovery)).
+
 Each machine needs `python3` and a POSIX shell, and the queue host also
 needs `sqlite3`. Linux workers need systemd 254 or newer
 (`DelegateSubgroup`).

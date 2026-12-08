@@ -627,6 +627,9 @@ func copyBinary(dest string) error {
 	if same, _ := filepath.EvalSymlinks(self); same == dest {
 		return nil
 	}
+	if err := keepSigningIdentifier(dest, self); err != nil {
+		return err
+	}
 	data, err := os.ReadFile(self)
 	if err != nil {
 		return err
