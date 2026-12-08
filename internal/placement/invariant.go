@@ -7,12 +7,9 @@ import (
 	"time"
 )
 
-// Nothing waits without an owner: every waiting job has one reason with a
-// code, an owner and a clearing condition, and a Mycelium-owned reason also
-// carries By, the time it should have cleared. A job "can't run anywhere"
-// only when every machine rules it out.
-
-// The rules a wait can break.
+// The rules a wait can break (#2847): every waiting job has an owner and a
+// clearing condition, a Mycelium-owned wait clears by its By, and a job
+// "can't run anywhere" only when every machine rules it out.
 const (
 	RuleUnowned   = "unowned"            // No owner or no clearing condition.
 	RuleUnbounded = "unbounded"          // Mycelium owns it and nothing it measured bounds it.
@@ -108,15 +105,8 @@ func (r *room) releasedBy(now time.Time) time.Time {
 	var by time.Time
 	for _, h := range r.holders {
 		if h.stopping {
-			by = maxTime(by, cmp.Or(h.stopAt, now.Add(stopGrace)))
+			by = later(by, cmp.Or(h.stopAt, now.Add(stopGrace)))
 		}
 	}
 	return by
-}
-
-func maxTime(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
-	}
-	return a
 }
