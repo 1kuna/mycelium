@@ -187,7 +187,7 @@ PY
 		{ tail -20 "$e/export.log" >&2; return 1; }
 	t2=$(date +%s)
 	set +e
-	"$S/cutover" -dump "$e/dump.jsonl" -summary "$e/export-summary.json" -files "$files" -root "$root" -window "$WINDOW" $3
+	"$S/cutover" -dump "$e/dump.jsonl" -summary "$e/export-summary.json" -files "$files" -root "$root" -out "$S" -window "$WINDOW" $3
 	rc=$?
 	set -e
 	t3=$(date +%s)

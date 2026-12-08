@@ -2,10 +2,10 @@
 // and checks it (docs/v7/cutover.md). scripts/v7-cutover.sh builds and runs
 // it on the queue host; it is not part of the myce binary.
 //
-//	cutover -dump DUMP -summary SUMMARY -files R677_FILE_STORE -root V7_QUEUE_STATE [-check-only]
+//	cutover -dump DUMP -summary SUMMARY -files R677_FILE_STORE -root V7_QUEUE_STATE -out DIR [-check-only]
 //
 // It prints counts and IDs, never file contents or credentials, and writes
-// ROOT/../cutover-report.json (0600) and the expected job list beside it.
+// DIR/cutover-report.json and DIR/cutover-expected-jobs.txt (both 0600).
 // Exit 0: imported and checked. Exit 1: an error or a count mismatch.
 // Exit 3: a production blocker (a production job running or due within the
 // hour, or on a retired format): wait for it and run again.
@@ -84,14 +84,15 @@ func main() {
 	sumPath := flag.String("summary", "", "export-summary.json from the export overlay")
 	files := flag.String("files", "", "the r6.77 queue file store (holds blobs/)")
 	root := flag.String("root", "", "the fresh v7 queue state root (queue.db and blobs go here)")
+	out := flag.String("out", "", "private directory for the report and the expected job list")
 	checkOnly := flag.Bool("check-only", false, "dry run: import, check and report, then the caller discards root")
 	window := flag.Duration("window", time.Hour, "a production job due within this long blocks the cutover")
 	flag.Parse()
-	if *dump == "" || *sumPath == "" || *files == "" || *root == "" {
+	if *dump == "" || *sumPath == "" || *files == "" || *root == "" || *out == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
-	code, err := run(*dump, *sumPath, *files, *root, *window, *checkOnly)
+	code, err := run(*dump, *sumPath, *files, *root, *out, *window, *checkOnly)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cutover:", err)
 		if code == 0 {
@@ -101,7 +102,7 @@ func main() {
 	os.Exit(code)
 }
 
-func run(dump, sumPath, files, root string, window time.Duration, checkOnly bool) (int, error) {
+func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly bool) (int, error) {
 	if entries, err := os.ReadDir(root); err == nil && len(entries) > 0 {
 		return 1, fmt.Errorf("%s is not empty", root)
 	}
@@ -204,7 +205,7 @@ func run(dump, sumPath, files, root string, window time.Duration, checkOnly bool
 	}
 
 	// The jobs v7 must hold after start: every non-terminal job, same ID.
-	expected := filepath.Join(filepath.Dir(root), "cutover-expected-jobs.txt")
+	expected := filepath.Join(out, "cutover-expected-jobs.txt")
 	var lines []string
 	for _, j := range jobs {
 		if !j.terminal() {
@@ -214,7 +215,7 @@ func run(dump, sumPath, files, root string, window time.Duration, checkOnly bool
 	slices.Sort(lines)
 	reportJSON, _ := json.MarshalIndent(rep, "", "  ")
 	if err := errors.Join(os.WriteFile(expected, []byte(strings.Join(lines, "\n")+"\n"), 0o600),
-		os.WriteFile(filepath.Join(filepath.Dir(root), "cutover-report.json"), reportJSON, 0o600)); err != nil {
+		os.WriteFile(filepath.Join(out, "cutover-report.json"), reportJSON, 0o600)); err != nil {
 		return 1, err
 	}
 	fmt.Printf("non-terminal jobs to verify after start: %d (%s)\n", len(lines), expected)
