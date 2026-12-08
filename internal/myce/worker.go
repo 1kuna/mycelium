@@ -466,7 +466,7 @@ func (p *process) waitStopGrace(clock Clock, group, anchor int) {
 
 func (p *process) signalLocked(signal syscall.Signal) bool {
 	return p.signalLockedUsing(signal, func(delivered func()) error {
-		return signalWorkerSession(p.cmd.Process.Pid, signal, delivered)
+		return signalWorkerGroup(p.cmd.Process.Pid, signal, delivered)
 	})
 }
 

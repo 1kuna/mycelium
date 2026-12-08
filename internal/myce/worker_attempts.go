@@ -352,7 +352,8 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			if p == nil && s.state.Result == nil && s.state.Custodian == "" {
 				s.state.InputWriterPending = s.extensionFiles.inFlight() || s.nasPrepare.inFlight()
 				cause := s.startFailureAt(a.job, launchRefused, context.Canceled, now)
-				result := startFailureOutcome(Result{Machine: w.Machine.ID, Session: a.job.Session, Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}, ReleasePending: s.state.InputWriterPending, Error: "worker service stopping before command started"}, cause)
+				result := startFailureOutcome(a.job, w.Machine.ID, cause)
+				result.ReleasePending, result.Error = s.state.InputWriterPending, "worker service stopping before command started"
 				s.state.Result = &result
 				if err := s.save(); err != nil {
 					finish(err)
@@ -364,7 +365,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			if p == nil && s.state.Result == nil {
 				if d.Stop && s.state.Custodian == "" {
 					cause := s.startFailureAt(a.job, launchRefused, errAssignmentWithdrawn, now)
-					r := startFailureOutcome(Result{Machine: w.Machine.ID, Session: a.job.Session, Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}, Error: cause.Error()}, cause)
+					r := startFailureOutcome(a.job, w.Machine.ID, cause)
 					r = withStopProvenance(r, d.PriorityStop)
 					s.state.Result = &r
 				} else if s.state.Custodian != "" || !d.Hold && !admissionBlocked && !now.Before(preparationRetryAt) {
@@ -380,18 +381,10 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						a.mu.Unlock()
 					}
 					if err != nil && !s.nasPrepare.inFlight() && !s.extensionFiles.inFlight() {
-						// Finished staging/restore failures must not re-walk NAS at
-						// actor speed. Pending copies still get consumed promptly;
-						// Failed NAS discovery uses the idle probe interval; this
-						// costs delayed recovery instead of repeated share walks.
-						delay := w.Interval
-						// A local input copy can finish just after returning
-						// pending. Its late completion is not a failed NAS
-						// preparation and must remain promptly consumable.
-						if s.checkpointUnavailable && !a.job.FileTransport && !a.job.Spec.localFirst() {
-							delay = max(delay, checkpointMetadataInterval)
-						}
-						preparationRetryAt = w.Clock.Now().Add(delay)
+						// A retried start waits one idle interval, so it never
+						// re-walks shared storage at actor speed. Pending copies
+						// are still consumed promptly.
+						preparationRetryAt = w.Clock.Now().Add(w.Interval)
 					}
 					s.recordCheckpointConversion(err)
 					a.mu.Lock()
@@ -400,7 +393,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					if p == nil && d.Stop && s.state.Custodian == "" && !errors.Is(err, errWorkerReleasePending) {
 						err = s.startFailureAt(a.job, launchRefused, errAssignmentWithdrawn, now)
 					}
-					if err != nil && !retryableAttemptStart(err) {
+					if s.startFailureFinal(err) {
 						if initial.serviceStop != nil && initial.serviceStop.Err() != nil && errors.Is(err, context.Canceled) {
 							// Cancellation of staging/launch belongs to installed
 							// shutdown, not a payload failure. Preserve exact helper
@@ -411,7 +404,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 								err = errors.Join(err, errWorkerReleasePending)
 							}
 						}
-						r := startFailureOutcome(Result{Machine: w.Machine.ID, Session: a.job.Session, Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}, Error: err.Error(), ExtensionUnavailable: errors.Is(err, errExtensionUnavailable), ReleasePending: errors.Is(err, errWorkerReleasePending)}, err)
+						r := startFailureOutcome(a.job, w.Machine.ID, err)
 						if s.nasPrepare.inFlight() {
 							s.state.InputWriterPending, r.ReleasePending = true, true
 						}
@@ -1627,7 +1620,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 						}
 						if e != nil {
 							e = s.startFailure(j, launchRefused, e)
-							r := startFailureOutcome(Result{Machine: m.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Error: e.Error()}, e)
+							r := startFailureOutcome(j, m.ID, e)
 							s.state.Result = &r
 						}
 						if e = s.save(); e != nil {
