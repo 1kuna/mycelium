@@ -32,7 +32,7 @@ type record struct {
 	Staging   time.Duration           `json:"staging"`
 	Staged    uint64                  `json:"staged_bytes"`
 	EnvKey    string                  `json:"env_key,omitempty"` // environment held until the attempt is cleaned
-	Result    *contract.AttemptResult `json:"result,omitempty"` // set once settled, before delivery
+	Result    *contract.AttemptResult `json:"result,omitempty"`  // set once settled, before delivery
 }
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }

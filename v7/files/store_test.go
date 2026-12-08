@@ -197,7 +197,7 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 // roomFor is a sweeper that frees exactly what is asked.
 type roomFor struct{ extra *uint64 }
 
-func (r roomFor) Register(contract.Evictable)  {}
+func (r roomFor) Register(contract.Evictable) {}
 func (r roomFor) SetNeeded(map[string]string) {}
 func (r roomFor) Need(_ context.Context, _ string, n uint64) error {
 	*r.extra += n
