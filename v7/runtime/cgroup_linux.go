@@ -1,0 +1,228 @@
+package runtime
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const cgroupRoot = "/sys/fs/cgroup"
+
+// cgroupGroup is one attempt's cgroup under the worker slice: memory cap,
+// CPU weight, freeze and exact kill by the kernel.
+type cgroupGroup struct {
+	path   string
+	fd     *os.File // held until the supervisor is placed (CLONE_INTO_CGROUP)
+	weight int
+}
+
+// setupSlice prepares the delegated slice: the worker moves itself into a
+// leaf when it lives in the slice (cgroup v2 forbids processes beside
+// enabled controllers), then enables the controllers attempts use.
+func setupSlice(slice string) (string, error) {
+	if !filepath.IsAbs(slice) {
+		slice = filepath.Join(cgroupRoot, slice)
+	}
+	if _, err := os.Stat(filepath.Join(slice, "cgroup.controllers")); err != nil {
+		return "", fmt.Errorf("runtime: worker slice %s is not a cgroup v2 directory: %w", slice, err)
+	}
+	self, err := ownCgroup()
+	if err != nil {
+		return "", err
+	}
+	if self == slice {
+		leaf := filepath.Join(slice, "worker")
+		if err := os.MkdirAll(leaf, 0o755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+			return "", fmt.Errorf("runtime: move worker into its leaf: %w", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte("+cpu +memory"), 0); err != nil {
+		return "", fmt.Errorf("runtime: enable cpu and memory controllers in %s: %w", slice, err)
+	}
+	return slice, nil
+}
+
+func ownCgroup() (string, error) {
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "0::"); ok {
+			return filepath.Join(cgroupRoot, rest), nil
+		}
+	}
+	return "", fmt.Errorf("runtime: not on the cgroup v2 hierarchy")
+}
+
+var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
+
+func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
+	name := fmt.Sprintf("attempt-%s-%d", unsafeName.ReplaceAllString(p.Ref.Job, "_"), p.Ref.Attempt)
+	g := &cgroupGroup{path: filepath.Join(slice, name), weight: cpuWeight(p.Cores)}
+	if err := os.Mkdir(g.path, 0o755); err != nil {
+		return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
+	}
+	weight := g.weight
+	if p.Background {
+		weight = 1
+	}
+	settings := [][2]string{{"cpu.weight", strconv.Itoa(weight)}, {"memory.oom.group", "1"}}
+	if p.MemoryLimit > 0 {
+		settings = append(settings, [2]string{"memory.max", strconv.FormatUint(p.MemoryLimit, 10)}, [2]string{"memory.swap.max", "0"})
+	}
+	for _, s := range settings {
+		if err := g.write(s[0], s[1]); err != nil {
+			os.Remove(g.path)
+			return nil, err
+		}
+	}
+	fd, err := os.Open(g.path)
+	if err != nil {
+		os.Remove(g.path)
+		return nil, err
+	}
+	g.fd = fd
+	return g, nil
+}
+
+// cpuWeight is proportional to the attempt's measured cores; the cgroup
+// default of 100 is one core.
+func cpuWeight(cores float64) int {
+	return max(1, min(10000, int(cores*100+0.5)))
+}
+
+func (g *cgroupGroup) write(file, value string) error {
+	if err := os.WriteFile(filepath.Join(g.path, file), []byte(value), 0); err != nil {
+		return fmt.Errorf("runtime: %s: %w", file, err)
+	}
+	return nil
+}
+
+func (g *cgroupGroup) keyed(file string) (map[string]uint64, error) {
+	f, err := os.Open(filepath.Join(g.path, file))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	out := map[string]uint64{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if k, v, ok := strings.Cut(sc.Text(), " "); ok {
+			out[k], _ = strconv.ParseUint(v, 10, 64)
+		}
+	}
+	return out, sc.Err()
+}
+
+func (g *cgroupGroup) id() string { return "cgroup:" + g.path }
+
+func (g *cgroupGroup) started(int) {
+	if g.fd != nil {
+		g.fd.Close()
+		g.fd = nil
+	}
+}
+
+func (g *cgroupGroup) contained() bool { return true }
+
+func (g *cgroupGroup) members() ([]int, error) {
+	data, err := os.ReadFile(filepath.Join(g.path, "cgroup.procs"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, f := range strings.Fields(string(data)) {
+		if pid, err := strconv.Atoi(f); err == nil {
+			out = append(out, pid)
+		}
+	}
+	return out, nil
+}
+
+// waitEvent waits until cgroup.events shows key at want. The kernel updates
+// it asynchronously after freeze and kill requests.
+func (g *cgroupGroup) waitEvent(key string, want uint64) error {
+	pause := time.Millisecond
+	for {
+		ev, err := g.keyed("cgroup.events")
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if ev[key] == want {
+			return nil
+		}
+		time.Sleep(pause)
+		pause = min(2*pause, 50*time.Millisecond)
+	}
+}
+
+func (g *cgroupGroup) freeze() error {
+	if err := g.write("cgroup.freeze", "1"); err != nil {
+		return err
+	}
+	return g.waitEvent("frozen", 1)
+}
+
+func (g *cgroupGroup) thaw(background bool) error {
+	weight := g.weight
+	if background {
+		weight = 1
+	}
+	if err := g.write("cpu.weight", strconv.Itoa(weight)); err != nil {
+		return err
+	}
+	return g.write("cgroup.freeze", "0")
+}
+
+func (g *cgroupGroup) kill() error {
+	if _, err := os.Stat(g.path); os.IsNotExist(err) {
+		return nil
+	}
+	if err := g.write("cgroup.kill", "1"); err != nil {
+		return err
+	}
+	return g.waitEvent("populated", 0)
+}
+
+// memory is the counting rule's anon + shmem + kernel, excluding page cache.
+func (g *cgroupGroup) memory() (uint64, float64, error) {
+	st, err := g.keyed("memory.stat")
+	if err != nil {
+		return 0, 0, err
+	}
+	cpu, err := g.keyed("cpu.stat")
+	if err != nil {
+		return 0, 0, err
+	}
+	used := st["anon"] + st["shmem"] + st["kernel"]
+	seconds := float64(cpu["usage_usec"]) / 1e6
+	if _, ok := st["kernel"]; !ok {
+		return used, seconds, fmt.Errorf("runtime: memory.stat has no kernel counter")
+	}
+	return used, seconds, nil
+}
+
+func (g *cgroupGroup) oomKilled() bool {
+	ev, err := g.keyed("memory.events")
+	return err == nil && (ev["oom_kill"] > 0 || ev["oom_group_kill"] > 0)
+}
+
+func (g *cgroupGroup) close() {
+	g.started(0)
+	os.Remove(g.path)
+}

@@ -1,0 +1,202 @@
+// Package runtime launches and controls the exact process tree of one
+// attempt: its command and sidecars, its directories, filtered environment,
+// device binding, CPU weight, memory cap, confinement and custody.
+//
+// One mechanism serves every platform. The worker starts a small supervisor
+// (this binary, re-executed through RunChild) as the leader of a new session,
+// inside the attempt's cgroup when the host has one. The supervisor stays
+// outside the confinement, owns the attempt's log file and exit record, and
+// survives a worker restart so the next worker can adopt the tree. It starts
+// a launcher through the platform's confiner (Seatbelt on macOS; bubblewrap,
+// or Landlock and seccomp where namespaces are refused, on Linux). The
+// launcher starts the sidecars in order, waits for their readiness, starts
+// the main command, relays the save request to it, and stops the sidecars
+// after it exits. Freeze, kill and readings act on the whole tree: the
+// cgroup, or the session plus every descendant ever seen in it.
+//
+// The token file is unreadable from every attempt: hidden by the sandbox for
+// sandboxed work, and behind the same kernel boundary for plain commands.
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+
+	"mycelium/v7/contract"
+)
+
+// Config is the runner's installed configuration.
+type Config struct {
+	StateRoot string // the worker's state root (custody records are the worker's own)
+	Slice     string // Linux worker cgroup slice; "" on macOS
+	TokenFile string // made unreachable to jobs
+}
+
+// Runner is the platform runner. It implements contract.Runner.
+type Runner struct {
+	cfg   Config
+	exe   string
+	once  sync.Once
+	host  host
+	setup error
+}
+
+// New returns the runner. Host setup (cgroup delegation, sandbox detection)
+// happens on first use; its failure is returned by every Start.
+func New(cfg Config) contract.Runner { return &Runner{cfg: cfg} }
+
+func (r *Runner) init() error {
+	r.once.Do(func() {
+		exe, err := os.Executable()
+		if err == nil {
+			exe, err = filepath.EvalSymlinks(exe)
+		}
+		if err != nil {
+			r.setup = fmt.Errorf("runtime: own executable: %w", err)
+			return
+		}
+		r.exe = exe
+		r.host, r.setup = newHost(r.cfg)
+	})
+	return r.setup
+}
+
+// Sandboxes names the confiners this host's runner uses, for the inventory.
+func Sandboxes() []string { return detectSandboxes() }
+
+// Start launches one attempt's tree. The returned process is running; its
+// Done reports the main command's exit after the whole tree is gone.
+func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if err := r.init(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{s.Dirs.Root, s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch} {
+		if !filepath.IsAbs(dir) {
+			return nil, fmt.Errorf("runtime: attempt directory %q is not absolute", dir)
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("runtime: attempt directory: %w", err)
+		}
+	}
+	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.host.admit(p); err != nil {
+		return nil, err
+	}
+	g, attr, err := r.host.newGroup(p)
+	if err != nil {
+		return nil, err
+	}
+	// Without a cgroup's CPU weight, background work runs at the platform's
+	// background priority from its first instruction, inherited by the tree.
+	p.Nice = s.Background && !g.contained()
+	data, err := json.Marshal(p)
+	if err == nil {
+		err = writeFileAtomic(planPath(s.Dirs.Root), data)
+	}
+	if err != nil {
+		g.close()
+		return nil, err
+	}
+	os.Remove(exitPath(s.Dirs.Root))
+	cmd := exec.Command(r.exe, childArg, "supervise", planPath(s.Dirs.Root))
+	cmd.Env = p.Members[len(p.Members)-1].Env // the job env: no secrets, nothing of the worker's
+	cmd.Dir = s.Dirs.Root
+	cmd.SysProcAttr = attr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		g.close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		g.close()
+		return nil, fmt.Errorf("runtime: start supervisor: %w", err)
+	}
+	g.started(cmd.Process.Pid)
+	birth, err := birthOf(cmd.Process.Pid)
+	if err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		g.close()
+		return nil, fmt.Errorf("runtime: supervisor identity: %w", err)
+	}
+	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
+	relayed := make(chan struct{})
+	go func() {
+		proc.relay(out, s.Logs)
+		close(relayed)
+	}()
+	go proc.watch(func() error {
+		<-relayed // Wait closes the pipe: read it to the end first
+		return cmd.Wait()
+	})
+	return proc, nil
+}
+
+// Adopt reattaches to a tree a previous worker process started. The leader
+// must be the same process (PID and birth identity); a reused PID is
+// refused. A tree whose supervisor already exited is adopted when its exit
+// record exists, so the result is not lost.
+func (r *Runner) Adopt(ctx context.Context, c contract.Custody) (contract.Process, error) {
+	if err := r.init(); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(planPath(c.Dirs.Root))
+	if err != nil {
+		return nil, fmt.Errorf("runtime: adopt %s/%d: plan: %w", c.Ref.Job, c.Ref.Attempt, err)
+	}
+	var p plan
+	if err := json.Unmarshal(data, &p); err != nil || p.Ref != c.Ref {
+		return nil, fmt.Errorf("runtime: adopt %s/%d: plan does not match custody", c.Ref.Job, c.Ref.Attempt)
+	}
+	g, err := r.host.openGroup(c, &p)
+	if err != nil {
+		return nil, err
+	}
+	alive, err := sameProcess(c.Leader, c.Birth)
+	if err != nil {
+		return nil, err
+	}
+	if !alive {
+		if _, err := os.Stat(exitPath(c.Dirs.Root)); err != nil {
+			g.kill()
+			g.close()
+			return nil, fmt.Errorf("runtime: adopt %s/%d: %w", c.Ref.Job, c.Ref.Attempt, ErrGone)
+		}
+	}
+	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
+	go proc.watch(func() error {
+		if alive {
+			return waitExit(c.Leader, c.Birth)
+		}
+		return nil
+	})
+	return proc, nil
+}
+
+// ErrGone means the attempt's supervisor is gone (or its PID now belongs to
+// another process) and it left no exit record.
+var ErrGone = errors.New("attempt tree is gone with no recorded exit")
+
+func planPath(root string) string { return filepath.Join(root, ".myce-plan.json") }
+func exitPath(root string) string { return filepath.Join(root, ".myce-exit.json") }
+func logPath(root string) string  { return filepath.Join(root, "output.log") }
+
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
