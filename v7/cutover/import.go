@@ -283,6 +283,9 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 				return fmt.Errorf("cutover: grouped child %s: %w", id, err)
 			}
 		}
+		if err := holdPieces(tx, &rep, now); err != nil {
+			return err
+		}
 		if err := markPiecesRan(tx); err != nil {
 			return err
 		}
@@ -479,6 +482,34 @@ func needs(tx *store.Tx, rep *Report, st *state) error {
 	}
 	for _, id := range slices.Sorted(maps.Keys(st.missingJobs)) {
 		rep.MissingJobs = append(rep.MissingJobs, MissingJob{ID: id, Holders: st.missingJobs[id]})
+	}
+	return nil
+}
+
+// holdPieces pauses each queued piece of a paused fan-out under its parent's
+// pause (store.PieceHold), the rule core applies whenever a piece returns to
+// the queue. r6.77 keeps running a dispatched piece after its parent pauses,
+// and the import requeues every running piece, so without this v7 would
+// grant pieces of a paused fan-out. The pause counts from now: a requeued
+// piece's relative start window already moved to the import.
+func holdPieces(tx *store.Tx, rep *Report, now time.Time) error {
+	jobs := map[string]*store.Job{}
+	if err := tx.Jobs("", nil, func(j *store.Job) error { jobs[j.ID] = j; return nil }); err != nil {
+		return err
+	}
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		j := jobs[id]
+		h := store.PieceHold(jobs[j.Parent])
+		if j.State != contract.StateQueued || h == nil {
+			continue
+		}
+		j.State, j.Pause, j.PausedAt = contract.StatePaused, h, tptr(now)
+		j.PauseRevision++
+		rep.States[string(contract.StateQueued)]--
+		rep.States[string(contract.StatePaused)]++
+		if err := tx.PutJob(j); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -764,11 +795,7 @@ func newPiece(p *store.Job, piece contract.FanOutPiece, id string, now time.Time
 		dep := *d
 		child.Dependency = &dep
 	}
-	if p.Pause != nil {
-		pause := *p.Pause
-		pause.Parent = p.ID
-		child.Pause = &pause
-	}
+	child.Pause = store.PieceHold(p)
 	return child
 }
 

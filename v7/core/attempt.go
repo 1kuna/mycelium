@@ -114,8 +114,8 @@ func causeText(c *contract.Cause) string {
 func (q *Queue) requeue(w *txn, j *store.Job, why string) {
 	j.State, j.WaitingSince = contract.StateQueued, w.now
 	w.note(j.ID, why)
-	if p := w.jobOr(j.Parent); p != nil && p.State == contract.StatePaused && p.Pause != nil {
-		q.pause(w, j, pieceOf(p))
+	if h := store.PieceHold(w.jobOr(j.Parent)); h != nil {
+		q.pause(w, j, *h)
 	}
 }
 

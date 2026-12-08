@@ -60,6 +60,19 @@ type Job struct {
 	Dependency *contract.DependencyState `json:"dependency,omitempty"`
 }
 
+// PieceHold is the pause a piece of fan-out p holds while p is paused: p's
+// own pause, naming p as the parent whose resume (or timer) resumes the
+// piece. It is nil unless p is paused. Every way a piece reaches the queue
+// applies it, so no piece of a paused fan-out is ever granted.
+func PieceHold(p *Job) *contract.JobPause {
+	if p == nil || p.State != contract.StatePaused || p.Pause == nil {
+		return nil
+	}
+	h := *p.Pause
+	h.Parent = p.ID
+	return &h
+}
+
 // Checkpoint is one accepted checkpoint generation and where it was written.
 type Checkpoint struct {
 	Generation  int64                    `json:"generation"`

@@ -175,16 +175,9 @@ func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
 	w.note(j.ID, "paused: "+p.Reason)
 	for _, id := range w.liveChildren(j) {
 		if c := w.jobOr(id); c != nil && c.State == contract.StateQueued {
-			q.pause(w, w.job(id), pieceOf(j))
+			q.pause(w, w.job(id), *store.PieceHold(j))
 		}
 	}
-}
-
-// pieceOf is the pause a fan-out's pieces hold while paused parent p is.
-func pieceOf(p *store.Job) contract.JobPause {
-	cp := *p.Pause
-	cp.Parent = p.ID
-	return cp
 }
 
 // Resume resumes a directly paused job at its current pause revision, or

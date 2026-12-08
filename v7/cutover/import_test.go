@@ -553,3 +553,81 @@ func TestImportMovesOnlyRelativeStartWindows(t *testing.T) {
 		}
 	}
 }
+
+// r6.77 keeps running a dispatched piece after its fan-out pauses. The
+// import requeues it, and its queued, stopping and undispatched siblings
+// all hold the parent's pause: none is granted until the parent's timed
+// pause ends, and then every piece resumes with it.
+func TestImportedPiecesOfAPausedFanOutStayPaused(t *testing.T) {
+	spec := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"fan_out":{"pieces":[{"key":"a","args":["1"]},{"key":"b","args":["2"]},{"key":"c","args":["3"]},{"key":"d","args":["4"]}]}}`
+	piece := func(id, key, arg, state string) string {
+		return `{"kind":"job","id":"` + id + `","spec":{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep","` + arg + `"]},"needs":{"platform":{},"memory_gb":0},"resumable":false},"state":"` + state + `","queued":"2026-12-08T09:00:00Z","attempt":1,"batch_parent":"pausefan","piece":"` + key + `"}`
+	}
+	dump := strings.Join([]string{
+		`{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`,
+		`{"kind":"job","id":"pausefan","spec":` + spec + `,"state":"paused","queued":"2026-12-08T09:00:00Z","pause":{"reason":"operator","until":"2026-12-08T13:00:00Z"},"pause_revision":1,"fan_out_children":["piecerun","piecequ1","piecestp"],"fan_out_next":3}`,
+		piece("piecerun", "a", "1", "running"),
+		piece("piecequ1", "b", "2", "queued"),
+		piece("piecestp", "c", "3", "stopping"),
+	}, "\n") + "\n"
+	out := filepath.Join(t.TempDir(), "dump.jsonl")
+	os.WriteFile(out, []byte(dump), 0o600)
+	clock := contract.NewFakeClock(importAt)
+	db := filepath.Join(t.TempDir(), "queue.db")
+	rep, err := Import(out, db, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.States["queued"] != 0 || rep.States["paused"] != 5 {
+		t.Fatalf("report states %v, want all five paused", rep.States)
+	}
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
+		Blobs: storedBlobs{}, LegacyFingerprint: author.LegacyFingerprint, FileRetention: core.DefaultFileRetention})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	ctx := context.Background()
+	parent, _ := q.Job(ctx, "pausefan")
+	if parent.FanOut == nil || len(parent.FanOut.Children) != 4 {
+		t.Fatalf("parent %+v", parent.FanOut)
+	}
+	for _, id := range parent.FanOut.Children {
+		if c, _ := q.Job(ctx, id); c.State != contract.StatePaused {
+			t.Fatalf("piece %s is %s, want paused", id, c.State)
+		}
+	}
+	inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, Fingerprint: "hw1"}
+	granted := map[string]bool{}
+	round := func() {
+		q.Checkin(ctx, contract.Checkin{Machine: "box", Session: "s", Inventory: &inv})
+		q.Tick(ctx)
+		reply, err := q.Checkin(ctx, contract.Checkin{Machine: "box", Session: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range reply.Directives {
+			granted[d.Ref.Job] = true
+		}
+	}
+	for range 3 {
+		round()
+		clock.Advance(10 * time.Minute)
+	}
+	if len(granted) > 0 {
+		t.Fatalf("pieces of a paused fan-out were granted: %v", granted)
+	}
+	clock.Advance(time.Date(2026, 12, 8, 13, 0, 1, 0, time.UTC).Sub(clock.Now()))
+	round()
+	if parent, _ = q.Job(ctx, "pausefan"); parent.State == contract.StatePaused {
+		t.Fatalf("the parent stayed paused past its until")
+	}
+	for _, id := range parent.FanOut.Children {
+		if c, _ := q.Job(ctx, id); c.State == contract.StatePaused {
+			t.Fatalf("piece %s stayed paused after its parent resumed", id)
+		}
+	}
+	if len(granted) == 0 {
+		t.Fatalf("no piece started after the parent resumed")
+	}
+}
