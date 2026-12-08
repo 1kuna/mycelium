@@ -1,5 +1,7 @@
 package contract
 
+import "strconv"
+
 // HTTP routes. "Consumer" routes are the compatibility surface: same paths,
 // methods, bodies and error codes as r6.77, because the Python client and
 // consumer projects call them. Operator and worker routes are v7's own.
@@ -94,6 +96,7 @@ const (
 	CheckpointProtocolFiles = "checkpoint-local-files-v1"
 	CheckpointMarker        = "generation.json"     // written last, atomically
 	CheckpointGenerationDir = "generation-"         // + N, strictly rising
+	CheckpointPortableFile  = "myce-torch.pt"       // the Python helper's PyTorch save
 	CheckpointAccepted      = ".myce-accepted.json" // worker writes after the queue accepts
 	CheckpointSending       = ".myce-sending.json"  // worker writes the marker it is sending
 	CheckpointAwaiting      = ".myce-awaiting.json" // helper's request for acknowledgement
@@ -107,3 +110,12 @@ const SourceBundle = ".myce-source.tar"
 // JobBaseEnv is the allow-list of the worker's own environment a job keeps
 // (plus LC_*, GPU runtime variables, and proxy/CA variables without "@").
 var JobBaseEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR"}
+
+// PortableCheckpoint reports a generation in the Python helper's PyTorch
+// format: generation-N/myce-torch.pt as its one file beside the verified
+// marker. It holds a state dictionary, not replay a target's code needs, so
+// it resumes on any target (spec §3.5).
+func PortableCheckpoint(generation int64, files FileManifest) bool {
+	_, ok := files[CheckpointGenerationDir+strconv.FormatInt(generation, 10)+"/"+CheckpointPortableFile]
+	return ok && len(files) == 1
+}

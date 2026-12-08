@@ -164,15 +164,16 @@ func (q *Queue) settleParent(w *txn, id string) {
 	}
 	var failed []string
 	pending := false
-	out := contract.FileManifest{}
+	out := accepted{files: contract.FileManifest{}}
 	for _, cid := range p.Children {
 		c := w.job(cid)
 		switch {
 		case c == nil:
 			failed = append(failed, "?")
 		case c.State == contract.StateSucceeded:
-			addPiece(out, c)
+			out.count(c)
 		case c.State.Terminal():
+			out.count(c)
 			failed = append(failed, c.Piece)
 		default:
 			pending = true
@@ -185,7 +186,7 @@ func (q *Queue) settleParent(w *txn, id string) {
 	switch {
 	case pending:
 	case len(failed) == 0:
-		p.Outputs = out
+		p.Outputs = out.files
 		q.finish(w, p, contract.StateSucceeded, "", "")
 		q.afterSuccess(w, p)
 	case p.CancelledAt != nil:
@@ -201,11 +202,27 @@ func (q *Queue) settleParent(w *txn, id string) {
 	}
 }
 
-// addPiece adds a succeeded piece's outputs under its key.
-func addPiece(out contract.FileManifest, c *store.Job) {
-	for name, ref := range c.Outputs {
-		out[c.Piece+"/"+name] = ref
+// accepted is a live fan-out's finished pieces as status needs them: the
+// succeeded pieces' outputs, each under its piece key, how many succeeded,
+// and whether any finished piece ever ran. A finished piece leaves memory;
+// status reads this tally instead of its stored row, so it reads no rows
+// under q.mu.
+type accepted struct {
+	files contract.FileManifest
+	n     int
+	ran   bool
+}
+
+// count tallies one finished piece.
+func (a *accepted) count(c *store.Job) {
+	a.ran = a.ran || c.Attempt > 0
+	if c.State != contract.StateSucceeded {
+		return
 	}
+	for name, ref := range c.Outputs {
+		a.files[c.Piece+"/"+name] = ref
+	}
+	a.n++
 }
 
 // settleDependents fails or cancels consumers of a producer that will
