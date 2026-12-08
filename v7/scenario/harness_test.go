@@ -39,7 +39,8 @@ type fleet struct {
 	t     *testing.T
 	ctx   context.Context
 	root  string
-	nas   string // checkpoint mirror root, when set
+	nas   string        // checkpoint mirror root, when set
+	keep  time.Duration // file retention; 0 is the default 72 hours
 	clock *contract.FakeClock
 	node  *dev.QueueNode
 	srv   *httptest.Server
@@ -62,7 +63,7 @@ func newFleet(t *testing.T, kinds ...kind) *fleet {
 
 func (f *fleet) open() {
 	f.t.Helper()
-	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: core.DefaultFileRetention, NASRoot: f.nas})
+	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: cmp.Or(f.keep, core.DefaultFileRetention), NASRoot: f.nas})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -298,6 +299,8 @@ type machine struct {
 	c        *client.Client
 	online   bool
 	sentInv  bool
+	path     []string // executables on its PATH
+	tools    []string // the asked tools it reported having
 	owner    *contract.OwnerPresence
 	ready    []string
 	cached   []string
@@ -380,6 +383,7 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 		Sample: m.sample(), Ready: m.ready, Cached: m.cached, Attempts: []contract.AttemptReport{}}
 	if !m.sentInv {
 		inv := m.k.inventory(m.id)
+		inv.Tools = slices.Clone(m.tools)
 		c.Inventory = &inv
 	}
 	for _, a := range m.attempts {
@@ -393,6 +397,11 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sentInv, m.prev, m.reply = true, "", reply
+	for _, t := range reply.Tools { // answered on the next check-in, as the worker does
+		if slices.Contains(m.path, t) && !slices.Contains(m.tools, t) {
+			m.tools, m.sentInv = append(m.tools, t), false
+		}
+	}
 	for _, r := range c.Attempts {
 		if a := m.attempts[r.Ref]; a != nil && a.phase == contract.PhaseReleased {
 			delete(m.attempts, r.Ref)

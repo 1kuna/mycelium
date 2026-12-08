@@ -11,19 +11,28 @@
 //	go test -c -overlay /tmp/export-overlay.json -o myce-export ./internal/myce
 //	./myce-export -test.run '^TestV7ExportJob$'   # the job translation, no backup needed
 //	MYCE_EXPORT_DIR=<0700 dir holding queue.db> MYCE_EXPORT_AT=<snapshot UTC> \
+//	  MYCE_EXPORT_STORE=<the r6.77 queue file store> \
+//	  [MYCE_EXPORT_DRAIN="<host IDs the cutover drain turns off>"] \
 //	  ./myce-export -test.run '^TestV7Export$' -test.timeout 30m
 //
+// TestV7DrainPlan takes the same variables and writes only drain-refusals.txt:
+// the drain's advance check (scripts/v7-cutover.sh), which needs no dump.
+//
 // MYCE_EXPORT_DIR holds a disposable copy of the backup: Open runs r6.77's
-// startup transactions on it. Open checks that each frozen bundle exists at
-// its size in MYCE_EXPORT_DIR/files/blobs; the export reads no blob bytes,
-// so away from the store, size-matched sparse files from the listing below
-// stand in. Optional MYCE_EXPORT_BLOBS names a listing of the r6.77 store,
-// one "<sha256> <size>" per line, so upload-index entries no record names
-// still get their size.
+// startup transactions on it, and they touch and move blob files, so it
+// never opens the live store. Open checks that each frozen bundle exists at
+// its size in MYCE_EXPORT_DIR/files/blobs, where size-matched sparse files
+// stand in. The one read of blob bytes is the frozen environment bundle of
+// a job whose lock v7 needs back in its spec: the export copies that
+// bundle's bytes from MYCE_EXPORT_STORE (read only) over its stand-in, and
+// r6.77's own hydrate verifies them by digest. Optional MYCE_EXPORT_BLOBS
+// names a listing of the r6.77 store, one "<sha256> <size>" per line, so
+// upload-index entries no record names still get their size.
 //
 // Outputs, both private (0600) and both holding job and machine IDs:
 // dump.jsonl, and export-summary.json with r6.77's own counts of what it
-// exported, for checking against cutover.Report.
+// exported, for checking against cutover.Report, and the refusals r6.77
+// would give the cutover's planned drain of MYCE_EXPORT_DRAIN.
 package myce
 
 import (
@@ -78,22 +87,89 @@ type v7ExportSummary struct {
 	NotDumped        map[string]int `json:"kept_not_dumped"`       // kept digests the dump omits, by holder kind
 	UploadIndex      int            `json:"upload_index"`
 	Fingerprints     map[string]int `json:"fingerprints"` // keyed jobs: exported spec vs r6.77's stored fingerprint
-	MultiPiece       []string       `json:"multi_piece_batches,omitempty"`
 	GeneratedStartBy int            `json:"generated_start_by"` // relative production deadlines moved out of the spec
 	EnvironmentFiles map[string]int `json:"environment_files"`  // lock files put back into spec.environment.files, or unreadable
 	// Unfinished jobs whose frozen lock files could not be read: v7 cannot
 	// compile their environment, so a non-empty list blocks the cutover.
 	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable,omitempty"`
 	Family                int      `json:"fan_out_family"` // older pieces or parents exported with their fan-out
+	// What r6.77 answers the cutover's planned drain of MYCE_EXPORT_DRAIN:
+	// a refusal leaves the fleet partly drained, so any blocks the cutover.
+	DrainRefusals []v7DrainRefusal `json:"drain_refusals,omitempty"`
+}
+
+// v7DrainRefusal is one host r6.77 refuses to drain, and why.
+type v7DrainRefusal struct {
+	Host   string `json:"host"`
+	Reason string `json:"reason"`
+}
+
+// v7DrainRefusals is what r6.77's own predicate answers the cutover drain's
+// planned drain (`myce host off` without --stop) of each host in order: the
+// open production work it refuses to strand. A host already drained or
+// disabled is skipped, as the drain skips it. Each host counts as drained
+// for the hosts after it, refused or not, so every piece of work the drain
+// would strand is named once, at the last host able to start it. The
+// queue's maintenance state is left as it was.
+func v7DrainRefusals(q *Queue, hosts []string) []v7DrainRefusal {
+	saved := q.s.HostMaintenance
+	q.s.HostMaintenance = maps.Clone(saved)
+	if q.s.HostMaintenance == nil {
+		q.s.HostMaintenance = map[string]HostMaintenance{}
+	}
+	defer func() { q.s.HostMaintenance = saved }()
+	var out []v7DrainRefusal
+	for _, h := range hosts {
+		if q.maintenanceBlocked(h) {
+			continue
+		}
+		if reason := q.productionDrainBlocker(h); reason != "" {
+			out = append(out, v7DrainRefusal{Host: h, Reason: reason})
+		}
+		p := q.s.HostMaintenance[h]
+		p.Mode = "drained"
+		q.s.HostMaintenance[h] = p
+	}
+	return out
+}
+
+// v7OpenCopy opens the private queue copy in MYCE_EXPORT_DIR at
+// MYCE_EXPORT_AT, with the queue's logs discarded (they can carry deploy
+// details), and the drain plan in MYCE_EXPORT_DRAIN.
+func v7OpenCopy(t *testing.T) (q *Queue, dir, store string, at time.Time, drain []string) {
+	dir, store = os.Getenv("MYCE_EXPORT_DIR"), os.Getenv("MYCE_EXPORT_STORE")
+	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_EXPORT_AT"))
+	if dir == "" || store == "" || err != nil {
+		t.Fatal("MYCE_EXPORT_DIR, MYCE_EXPORT_STORE and MYCE_EXPORT_AT (RFC 3339 UTC) are required")
+	}
+	log.SetOutput(io.Discard)
+	q, err = Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), v7ExportClock{at},
+		WithFileStore(filepath.Join(dir, "files"), 1<<40, false))
+	if err != nil {
+		t.Fatalf("could not open the private queue copy: %v", err)
+	}
+	t.Cleanup(func() { q.Close() })
+	return q, dir, store, at, strings.Fields(os.Getenv("MYCE_EXPORT_DRAIN"))
+}
+
+// TestV7DrainPlan writes drain-refusals.txt, one "HOST<tab>REASON" line per
+// host r6.77 would refuse to drain; empty means every host can be drained.
+func TestV7DrainPlan(t *testing.T) {
+	q, dir, _, _, drain := v7OpenCopy(t)
+	q.mu.Lock()
+	refusals := v7DrainRefusals(q, drain)
+	q.mu.Unlock()
+	var b strings.Builder
+	for _, r := range refusals {
+		b.WriteString(r.Host + "\t" + r.Reason + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "drain-refusals.txt"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestV7Export(t *testing.T) {
-	dir := os.Getenv("MYCE_EXPORT_DIR")
-	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_EXPORT_AT"))
-	if dir == "" || err != nil {
-		t.Fatal("MYCE_EXPORT_DIR and MYCE_EXPORT_AT (RFC 3339 UTC) are required")
-	}
-	log.SetOutput(io.Discard) // the queue's own logs can carry deploy details
+	q, dir, store, at, drain := v7OpenCopy(t)
 	sizes := map[string]int64{}
 	if path := os.Getenv("MYCE_EXPORT_BLOBS"); path != "" {
 		data, err := os.ReadFile(path)
@@ -107,12 +183,6 @@ func TestV7Export(t *testing.T) {
 			}
 		}
 	}
-	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), v7ExportClock{at},
-		WithFileStore(filepath.Join(dir, "files"), 1<<40, false))
-	if err != nil {
-		t.Fatalf("could not open the private queue copy: %v", err)
-	}
-	defer q.Close()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -284,7 +354,7 @@ func TestV7Export(t *testing.T) {
 		// store. v7 compiles the environment from spec.environment.files, so
 		// put them back, read and verified by r6.77's own hydrate.
 		if e := spec.Environment; e.LockFile != "" && len(e.Files) == 0 && len(j.EnvironmentRecipes) > 0 {
-			if files, ok := v7RecipeFiles(q, j); ok {
+			if files, ok := v7RecipeFiles(q, store, j); ok {
 				spec.Environment.Files = files
 				line["spec"] = spec
 				sum.EnvironmentFiles["restored"]++
@@ -366,6 +436,7 @@ func TestV7Export(t *testing.T) {
 		}
 	})
 	sum.Kept, sum.Dumped = len(kept), len(dumped)
+	sum.DrainRefusals = v7DrainRefusals(q, drain)
 
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
@@ -381,8 +452,10 @@ func TestV7Export(t *testing.T) {
 
 // v7RecipeFiles reads a job's frozen environment files (the lock and its
 // companions) back from the file store. Every platform's recipe freezes the
-// same submitted files.
-func v7RecipeFiles(q *Queue, j *Job) (map[string][]byte, bool) {
+// same submitted files. The bundle's bytes come from store, the live r6.77
+// file store, in place of the export copy's stand-in; r6.77's hydrate then
+// checks them against the recipe's digest.
+func v7RecipeFiles(q *Queue, store string, j *Job) (map[string][]byte, bool) {
 	for _, platform := range slices.Sorted(maps.Keys(j.EnvironmentRecipes)) {
 		r := j.EnvironmentRecipes[platform]
 		if r.FilesRef == nil {
@@ -391,12 +464,34 @@ func v7RecipeFiles(q *Queue, j *Job) (map[string][]byte, bool) {
 			}
 			continue
 		}
-		if q.files == nil || q.files.hydrateRecipe(&r) != nil || len(r.Files) == 0 {
+		if q.files == nil || v7RealBytes(q.files, store, *r.FilesRef) != nil || q.files.hydrateRecipe(&r) != nil || len(r.Files) == 0 {
 			return nil, false
 		}
 		return r.Files, true
 	}
 	return nil, false
+}
+
+// v7RealBytes copies ref's bytes from the live r6.77 store over the export
+// copy's sparse stand-in. It only reads the live store.
+func v7RealBytes(files *FileStore, store string, ref FileRef) error {
+	if err := ref.Validate(); err != nil {
+		return err
+	}
+	in, err := os.Open(filepath.Join(store, "blobs", ref.SHA256))
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(files.BlobPath(ref.SHA256), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // v7Job turns one r6.77 job into a dump line. The spec is the one the
@@ -453,8 +548,11 @@ func v7Job(j *Job, at time.Time, sum *v7ExportSummary) (map[string]any, Spec) {
 		line["batch_parent"] = b.Parent
 		if len(b.Pieces) == 1 {
 			line["piece"] = b.Pieces[0].Key
-		} else {
-			sum.MultiPiece = append(sum.MultiPiece, j.ID)
+		} else if len(b.Pieces) > 1 {
+			// An earlier release ran several pieces in one child (a grouped
+			// batch), and r6.77 settles each of their keys on that child's
+			// result. v7 has one child per piece: the import makes one per key.
+			line["pieces"] = b.Pieces
 		}
 	}
 	if d := j.Dependency; d != nil {
@@ -825,5 +923,91 @@ func TestV7ExportJob(t *testing.T) {
 		if got, _ := line["nas_delivery"].(bool); got != c.want {
 			t.Errorf("%s: nas_delivery %v, want %v", c.j.ID, got, c.want)
 		}
+	}
+
+	// A grouped child from an earlier release carries every piece it ran,
+	// keys and arguments, so the import can settle each key on its result.
+	grouped := &Job{ID: "grouped1", State: "succeeded", Queued: at.Add(-time.Hour), FinishedAt: &done,
+		Spec:  Spec{Name: "sweep", Project: "proj", Priority: "experiment"},
+		Batch: &BatchWork{Parent: "fanout01", Pieces: []FanOutPiece{{Key: "a", Args: []string{"--a"}}, {Key: "b"}}, Concurrency: 2}}
+	line, _ = v7Job(grouped, at, &sum)
+	data, _ = json.Marshal(line)
+	var batch struct {
+		Parent string        `json:"batch_parent"`
+		Piece  string        `json:"piece"`
+		Pieces []FanOutPiece `json:"pieces"`
+	}
+	if err := json.Unmarshal(data, &batch); err != nil || batch.Parent != "fanout01" || batch.Piece != "" ||
+		len(batch.Pieces) != 2 || batch.Pieces[0].Key != "a" || batch.Pieces[0].Args[0] != "--a" || batch.Pieces[1].Key != "b" {
+		t.Errorf("grouped child line %s: %v", data, err)
+	}
+
+	// A frozen lock comes back from the live store's bytes, not the export
+	// copy's sparse stand-in, and r6.77's hydrate verifies their digest. A
+	// bundle the live store lacks, or whose bytes do not match, is unreadable.
+	bundle, _ := json.Marshal(map[string][]byte{"uv.lock": []byte("lock bytes")})
+	sha := sha256.Sum256(bundle)
+	bref := FileRef{SHA256: hex.EncodeToString(sha[:]), SizeBytes: int64(len(bundle))}
+	files, err := q.prepareFileStore(t.TempDir(), 1<<30, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.files = files
+	if err := os.WriteFile(files.BlobPath(bref.SHA256), make([]byte, len(bundle)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := t.TempDir()
+	os.MkdirAll(filepath.Join(live, "blobs"), 0o700)
+	locked := &Job{ID: "locked01", State: "queued", Queued: at.Add(-time.Hour),
+		Spec:               Spec{Name: "env", Project: "proj", Priority: "production", Environment: Environment{LockFile: "uv.lock"}},
+		EnvironmentRecipes: map[string]EnvironmentRecipe{"linux/amd64": {FilesRef: &bref}}}
+	if _, ok := v7RecipeFiles(q, live, locked); ok {
+		t.Error("a bundle missing from the live store was read")
+	}
+	os.WriteFile(filepath.Join(live, "blobs", bref.SHA256), append(bundle[:len(bundle)-1:len(bundle)-1], ' '), 0o600)
+	if _, ok := v7RecipeFiles(q, live, locked); ok {
+		t.Error("a bundle whose bytes do not match its digest was read")
+	}
+	os.WriteFile(filepath.Join(live, "blobs", bref.SHA256), bundle, 0o600)
+	if got, ok := v7RecipeFiles(q, live, locked); !ok || string(got["uv.lock"]) != "lock bytes" {
+		t.Errorf("frozen lock from the live store: %q %v", got, ok)
+	}
+}
+
+// The cutover drain turns off every host. r6.77 refuses a planned drain of
+// the last enabled host able to start a queued production job, so the
+// advance check names that host, skips a host already off, and leaves the
+// queue's maintenance state untouched; r6.77's own drains then refuse the
+// same host.
+func TestV7DrainRefusals(t *testing.T) {
+	q, c, _ := fleetFixture(t, "queue-host", "a", "b", "c")
+	s := spec("production")
+	start := c.Now().Add(3 * time.Hour)
+	s.StartBy = &start
+	j := submit(t, q, s)
+	if _, err := q.ChangeHostMaintenance("b", HostMaintenanceRequest{Action: "drain", Reason: "repair"}); err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	got := v7DrainRefusals(q, []string{"a", "b", "c"})
+	unchanged := !q.maintenanceBlocked("a") && !q.maintenanceBlocked("c") && q.s.HostMaintenance["b"].Reason == "repair"
+	q.mu.Unlock()
+	if len(got) != 1 || got[0].Host != "c" || !strings.Contains(got[0].Reason, j.ID) {
+		t.Fatalf("refusals %+v, want one for c naming %s", got, j.ID)
+	}
+	if !unchanged {
+		t.Fatal("the advance check changed the queue's maintenance state")
+	}
+	if _, err := q.ChangeHostMaintenance("a", HostMaintenanceRequest{Action: "drain"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.ChangeHostMaintenance("c", HostMaintenanceRequest{Action: "drain"}); err == nil || !strings.Contains(err.Error(), "production_work_open") && !strings.Contains(err.Error(), j.ID) {
+		t.Fatalf("r6.77 drained the host the check refused: %v", err)
+	}
+	q.mu.Lock()
+	none := v7DrainRefusals(q, nil)
+	q.mu.Unlock()
+	if len(none) != 0 {
+		t.Fatalf("an empty plan was refused: %+v", none)
 	}
 }

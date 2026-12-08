@@ -16,7 +16,10 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,8 +28,8 @@ import (
 
 // Publisher matches files.Publisher, declared here so worker imports no other piece.
 type Publisher interface {
-	Restore(ctx context.Context, dir string, l contract.Launch) error // before launch: the newest accepted generation
-	Run(ctx context.Context, dir string, ref contract.AttemptRef, api contract.WorkerAPI) error
+	Restore(ctx context.Context, l contract.Launch) error // before launch: the newest accepted generation
+	Run(ctx context.Context) error
 	Final(ctx context.Context) error // after exit: publish the newest generation
 }
 
@@ -40,9 +43,11 @@ type Config struct {
 	Transfer contract.Transfer
 	Sweeper  contract.Sweeper
 	Collect  func(dir string, outputs map[string]string) (map[string]string, error)
-	Publish  func(machine, session string) Publisher
-	Clock    contract.Clock
-	Version  string
+	// Publish makes the checkpoint publisher for attempt ref's folder dir,
+	// publishing to API as this machine and session.
+	Publish func(ref contract.AttemptRef, dir, session string) Publisher
+	Clock   contract.Clock
+	Version string
 	// Upgrade replaces this binary with the release a check-in names. When it
 	// returns nil, Run returns ErrUpgraded and the caller restarts the worker
 	// (myce re-executes itself), which adopts the running attempts (MY-55).
@@ -91,6 +96,7 @@ type worker struct {
 	attempts    map[contract.AttemptRef]*attempt
 	inventory   contract.Inventory
 	sentInv     bool
+	toolsAsked  []string // every tool name the queue asked about this session
 	sample      contract.Sample
 	period      time.Duration
 	prevSession string // the session the queue last bound; reported until a check-in carrying it succeeds
@@ -273,6 +279,7 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	w.mu.Unlock()
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
+	w.answerTools(reply.Tools)
 	w.apply(reply)
 	select {
 	case <-w.bound:
@@ -411,6 +418,61 @@ func (w *worker) checkin() contract.Checkin {
 	return c
 }
 
+// answerTools reports which tools the queue's jobs need (the reply's
+// Tools) are on this worker's PATH. Placement reads nothing else of PATH,
+// so the inventory carries only these, sent again only when one turns up.
+// Every reply looks again for the names it asks that this worker lacks, so
+// a tool installed after the first answer turns up on the next check-in (a
+// missing name costs about 16 µs over 16 PATH entries). Found names stay
+// reported for the session rather than resending the inventory to drop one
+// no live job names any more.
+func (w *worker) answerTools(names []string) {
+	w.mu.Lock()
+	var missing []string
+	for _, n := range names {
+		if !slices.Contains(w.inventory.Tools, n) {
+			missing = append(missing, n)
+		}
+	}
+	w.mu.Unlock()
+	if len(missing) == 0 {
+		return
+	}
+	found := onPath(missing) // file lookups, outside the lock
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, n := range missing {
+		if !slices.Contains(w.toolsAsked, n) {
+			w.toolsAsked = append(w.toolsAsked, n)
+		}
+	}
+	if len(found) == 0 {
+		return
+	}
+	tools := append(slices.Clone(w.inventory.Tools), found...)
+	slices.Sort(tools)
+	w.inventory.Tools, w.sentInv = slices.Compact(tools), false
+	select {
+	case w.wake <- struct{}{}: // answer now: a job may be waiting on it
+	default:
+	}
+}
+
+// onPath is the names found as executables on this worker's PATH.
+func onPath(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if strings.ContainsRune(n, filepath.Separator) {
+			continue // a tool is a name on PATH, never a path
+		}
+		if _, err := exec.LookPath(n); err == nil {
+			out = append(out, n)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // apply carries out a reply. Every directive is idempotent by Ref.
 func (w *worker) apply(reply contract.CheckinReply) {
 	w.mu.Lock()
@@ -453,6 +515,10 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 			log.Printf("worker: inventory: %v", err)
 			return
 		}
+		w.mu.Lock()
+		asked := slices.Clone(w.toolsAsked)
+		w.mu.Unlock()
+		inv.Tools = onPath(asked)
 		w.mu.Lock()
 		w.inventory, w.sentInv = inv, false
 		w.mu.Unlock()

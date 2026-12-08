@@ -61,6 +61,7 @@ type CheckinReply struct {
 	Release    *ReleaseTarget    `json:"release,omitempty"`
 	Stale      []AttemptRef      `json:"stale,omitempty"`  // reported attempts the queue does not own: kill and clean
 	Needed     map[string]string `json:"needed,omitempty"` // cache or environment key -> highest class of queued work needing it (the sweep frees production's last)
+	Tools      []string          `json:"tools,omitempty"`  // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
 }
 
 type DirectiveAction string

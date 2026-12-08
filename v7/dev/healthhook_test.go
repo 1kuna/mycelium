@@ -5,6 +5,8 @@ package dev
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +42,15 @@ func TestDropInHealthHookReachesTheQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cutover.CopyBlobs(&rep, t.TempDir(), filepath.Dir(staged)); err != nil {
+	// r6.77's store holds the paused production job's checkpoint (fixture
+	// digests), which the seal requires.
+	from := t.TempDir()
+	os.MkdirAll(filepath.Join(from, "blobs"), 0o700)
+	for _, data := range []string{"ckpt!", "gen"} {
+		s := sha256.Sum256([]byte(data))
+		os.WriteFile(filepath.Join(from, "blobs", hex.EncodeToString(s[:])), []byte(data), 0o600)
+	}
+	if err := cutover.CopyBlobs(&rep, from, filepath.Dir(staged)); err != nil {
 		t.Fatal(err)
 	}
 	if err := cutover.Seal(rep, staged); err != nil {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ import (
 var t0 = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
 // fakePlanner places each ready queued job without a core reason on the
-// first fresh, on, idle machine (one attempt per machine), and gives every
+// first fresh, on, idle machine that has its tools (one attempt per machine), and gives every
 // other waiting job a Mycelium reason: releasing while a stop is in progress.
 type fakePlanner struct {
 	mu    sync.Mutex
@@ -62,6 +63,9 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 			if len(j.Allowed) > 0 && j.Allowed[0] != m.ID {
 				continue
 			}
+			if slices.ContainsFunc(j.Variants[0].Tools, func(t string) bool { return !slices.Contains(m.Inventory.Tools, t) }) {
+				continue
+			}
 			busy[m.ID], placed = true, true
 			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Expected: map[string]uint64{"ram": 1 << 30}, Cores: 1, Why: "first fit"})
 			break
@@ -82,13 +86,15 @@ func (p *fakePlanner) stop(s contract.Stop) {
 }
 
 func cpuVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
-	return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1}}, nil
+	return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1, Tools: s.Needs.Tools}}, nil
 }
 
-// fakeBlobs knows a set of digests; Stat blocks while block is set.
+// fakeBlobs knows a set of digests and the ones retention removed; Stat
+// blocks while block is set.
 type fakeBlobs struct {
 	mu    sync.Mutex
 	have  map[string]bool
+	gone  map[string]bool
 	block chan struct{}
 	stats int
 }
@@ -98,7 +104,24 @@ func (b *fakeBlobs) add(refs ...contract.FileRef) {
 	defer b.mu.Unlock()
 	for _, r := range refs {
 		b.have[r.SHA256] = true
+		delete(b.gone, r.SHA256)
 	}
+}
+
+// expire is retention removing the bytes.
+func (b *fakeBlobs) expire(refs ...contract.FileRef) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, r := range refs {
+		delete(b.have, r.SHA256)
+		b.gone[r.SHA256] = true
+	}
+}
+
+func (b *fakeBlobs) Expired(_ context.Context, ref contract.FileRef) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gone[ref.SHA256], nil
 }
 
 func (b *fakeBlobs) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
@@ -132,7 +155,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, clock: contract.NewFakeClock(t0), blobs: &fakeBlobs{have: map[string]bool{}}, planner: &fakePlanner{}, ctx: context.Background()}
+	e := &env{t: t, clock: contract.NewFakeClock(t0), blobs: &fakeBlobs{have: map[string]bool{}, gone: map[string]bool{}}, planner: &fakePlanner{}, ctx: context.Background()}
 	e.cfg = Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
 		Variants: cpuVariants, Register: register, LegacyFingerprint: legacy, FileRetention: DefaultFileRetention, RestartGrace: time.Minute}
 	e.open()

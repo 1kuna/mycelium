@@ -259,9 +259,10 @@ func TestTerminateReachesMain(t *testing.T) {
 }
 
 // A worker process starts an attempt and exits; a new worker adopts the
-// tree from the custody record and gets its exact exit.
+// tree from the custody record and gets its exact exit, and its log carries
+// on from the bytes it already held with what the tree printed meanwhile.
 func TestAdoptAfterWorkerRestart(t *testing.T) {
-	s := spec(t, `trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
+	s := spec(t, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
 	data, _ := json.Marshal(s)
 	self, _ := os.Executable()
 	cmd := exec.Command(self)
@@ -276,7 +277,7 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 	}
 	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
 	var logs syncBuffer
-	proc, err := New(Config{Slice: testSlice()}).Adopt(context.Background(), c, &logs)
+	proc, err := New(Config{Slice: testSlice()}).Adopt(context.Background(), c, &logs, int64(len("held\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +292,81 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 		t.Fatalf("exit %+v", e)
 	}
 	waitFor(t, "adopted output reaches the new worker's logs", func() bool { return strings.Contains(logs.String(), "adopted-output") })
+	if got := logs.String(); !strings.HasPrefix(got, "while-down\n") || strings.Contains(got, "held") {
+		t.Fatalf("adopted log %q", got)
+	}
+}
+
+// slowLog is a worker's log spool on a slow disk.
+type slowLog struct{ syncBuffer }
+
+func (s *slowLog) Write(p []byte) (int, error) {
+	time.Sleep(5 * time.Millisecond)
+	return s.syncBuffer.Write(p)
+}
+
+// An adopted tree that already exited reports its exit only once its whole
+// log is written: the worker flushes and closes the spool on that exit.
+func TestAdoptedFastExitDeliversTheWholeLog(t *testing.T) {
+	s := spec(t, `i=0; while [ $i -lt 4000 ]; do echo "line $i of the tail"; i=$((i+1)); done; echo last-line`)
+	proc := start(t, New(Config{}), s)
+	waitExitOf(t, proc, 20*time.Second)
+	var logs slowLog
+	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, adopted, 20*time.Second)
+	got := logs.String() // read at the exit, as the worker's final flush does
+	want, _ := os.ReadFile(logPath(s.Dirs.Root))
+	if got != string(want) || !strings.HasSuffix(got, "last-line\n") {
+		t.Fatalf("at exit the adopted log held %d of %d bytes", len(got), len(want))
+	}
+}
+
+// Trees started one after another in one root (an environment build's
+// steps) share its log; adopting one replays its own output, not the
+// earlier trees'.
+// A replacement worker can adopt a tree after the go-ahead and before the
+// supervisor opens its log. The adoption's tail waits for the log, so the
+// tree's output still reaches the replacement.
+func TestAdoptBeforeTheLogExistsForwardsItsOutput(t *testing.T) {
+	dir := t.TempDir()
+	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: dir}}, gone: make(chan struct{})}
+	var logs bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.tail(&logs, 0)
+	}()
+	time.Sleep(2 * capPeriod) // the tail found no log yet
+	if err := os.WriteFile(logPath(dir), []byte("printed after adoption\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * capPeriod)
+	close(p.gone)
+	<-done
+	if logs.String() != "printed after adoption\n" {
+		t.Fatalf("forwarded %q", logs.String())
+	}
+}
+
+func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
+	first := spec(t, `echo first-step`)
+	waitExitOf(t, start(t, New(Config{}), first), 20*time.Second)
+	second := spec(t, `echo second-step`)
+	second.Dirs = first.Dirs
+	proc := start(t, New(Config{}), second)
+	waitExitOf(t, proc, 20*time.Second)
+	var logs syncBuffer
+	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, adopted, 20*time.Second)
+	if got := logs.String(); got != "second-step\n" {
+		t.Fatalf("adopted log %q", got)
+	}
 }
 
 // No job process runs until the caller has recorded the tree's custody, and
@@ -349,7 +425,7 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	os.WriteFile(planPath(s.Dirs.Root), data, 0o600)
 	// A live PID (this test) whose birth does not match the custody record.
 	c := contract.Custody{Ref: s.Ref, Leader: os.Getpid(), Birth: "1.000000", Group: "session:" + strconv.Itoa(os.Getpid()), Dirs: s.Dirs}
-	if _, err := New(Config{}).Adopt(context.Background(), c, nil); err == nil {
+	if _, err := New(Config{}).Adopt(context.Background(), c, nil, 0); err == nil {
 		t.Fatal("adopted a reused PID")
 	}
 }
@@ -435,7 +511,7 @@ func TestMemoryCapKillsAsOOM(t *testing.T) {
 	s := spec(t, `perl -e '$x = "a" x (64*1024*1024); sleep 30'`)
 	s.MemoryLimit = 16 << 20
 	e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
-	if !e.OOM {
+	if !e.OOM || e.RAMPeak <= s.MemoryLimit {
 		t.Fatalf("exit %+v", e)
 	}
 }

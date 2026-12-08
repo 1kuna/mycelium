@@ -113,7 +113,7 @@ func supervise(path string) (int, error) {
 		return 125, err
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = os.Environ()
+	cmd.Env = []string{} // members get theirs from the plan, inside the confinement
 	cmd.Dir = p.main().Dir
 	cmd.Stdout, cmd.Stderr = outW, outW
 	cmd.ExtraFiles = []*os.File{statusW}

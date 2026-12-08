@@ -111,6 +111,9 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	// Without a cgroup's CPU weight, background work runs at the platform's
 	// background priority from its first instruction, inherited by the tree.
 	p.Nice = s.Background && !g.contained()
+	if info, err := os.Stat(logPath(s.Dirs.Root)); err == nil {
+		p.LogStart = info.Size() // nothing appends to it until this supervisor runs
+	}
 	data, err := json.Marshal(p)
 	if err == nil {
 		err = writeFileAtomic(planPath(s.Dirs.Root), data)
@@ -121,7 +124,12 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	os.Remove(exitPath(s.Dirs.Root))
 	cmd := exec.Command(r.exe, childArg, "supervise", planPath(s.Dirs.Root))
-	cmd.Env = p.Members[len(p.Members)-1].Env // the job env: no secrets, nothing of the worker's
+	// No environment at all, the job's or the worker's: the supervisor and
+	// the confiner it starts run before any isolation, so a loader or
+	// runtime setting there (LD_PRELOAD, DYLD_INSERT_LIBRARIES, GODEBUG)
+	// would act outside the sandbox. The launcher gives each member its own
+	// environment from the plan, inside the confinement.
+	cmd.Env = []string{}
 	cmd.Dir = s.Dirs.Root
 	cmd.SysProcAttr = attr
 	out, err := cmd.StdoutPipe()
@@ -175,11 +183,12 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	return proc, nil
 }
 
-// Adopt reattaches to a tree a previous worker process started. The leader
+// Adopt reattaches to a tree a previous worker process started; from counts
+// the bytes of this tree's own output that logs already holds. The leader
 // must be the same process (PID and birth identity); a reused PID is
 // refused. A tree whose supervisor already exited is adopted when its exit
 // record exists, so the result is not lost.
-func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer) (contract.Process, error) {
+func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
 	if err := r.init(); err != nil {
 		return nil, err
 	}
@@ -208,7 +217,13 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer) 
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
 	if logs != nil {
-		go proc.tail(logs)
+		// Done waits for the tail: whoever reads the exit next flushes and
+		// closes logs, so every byte the tree printed must be in it by then.
+		proc.drained = make(chan struct{})
+		go func() {
+			defer close(proc.drained)
+			proc.tail(logs, p.LogStart+from)
+		}()
 	}
 	go proc.watch(func() error {
 		if alive {

@@ -6,11 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"mycelium/v7/api"
@@ -46,7 +46,31 @@ type QueueNode struct {
 	Blobs   contract.Blobs
 	Handler http.Handler
 	cfg     QueueConfig
+	mirror  mirror // nil without a NAS root
 }
+
+// mirror is the checkpoint mirror as the node drives it (*files.Mirror).
+type mirror interface {
+	Run(ctx context.Context, q contract.Queue) error
+	Alerts(now time.Time) []contract.Alert
+}
+
+// withHealth is the queue as status and health delivery read it: core's
+// view plus the node's own alerts (the checkpoint mirror's).
+type withHealth struct {
+	*core.Queue
+	mirror mirror
+}
+
+func (h withHealth) View(ctx context.Context) (contract.View, error) {
+	v, err := h.Queue.View(ctx)
+	if err == nil && h.mirror != nil {
+		v.Alerts = append(v.Alerts, h.mirror.Alerts(v.At)...)
+	}
+	return v, err
+}
+
+func (n *QueueNode) health() contract.Queue { return withHealth{n.Queue, n.mirror} }
 
 // NewQueue opens the queue database at cfg.DB and the file store beside it.
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
@@ -57,10 +81,13 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	n := &QueueNode{cfg: cfg}
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
+	// Reused bytes are named again, so retention keeps them for their sender.
 	blobs, err := files.OpenStore(root, 0, files.OnStored(func(ref contract.FileRef) {
 		if n.Queue != nil {
 			n.Queue.FileStored(ctx, ref)
 		}
+	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
+		return n.Queue.FileReused(ctx, ref)
 	}))
 	if err != nil {
 		return nil, err
@@ -75,6 +102,9 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, err
 	}
 	n.Queue, n.Blobs = q, blobs
+	if cfg.NASRoot != "" {
+		n.mirror = files.NewMirror(blobs, cfg.NASRoot, cfg.Clock)
+	}
 	n.Handler = n.HandlerWith(cfg.API)
 	return n, nil
 }
@@ -84,7 +114,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // add the install handlers, which need the open queue.
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
-	return api.Handler(n.Queue, n.Blobs, o)
+	return api.Handler(n.health(), n.Blobs, o)
 }
 
 // tickEvery is the driver's period for clocked decisions (loss after a
@@ -99,20 +129,39 @@ const sweepEvery = time.Hour
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
 // and checkpoint mirror beside it, and completion and health delivery.
 func (n *QueueNode) Run(ctx context.Context) error {
-	// The mirror has its own loop: a NAS write can block in the kernel for
-	// as long as the mount hangs, and that must not stop retention. Its
-	// error is buffered, and shutdown waits only for the other two.
-	errs := make(chan error, 3)
-	go func() { errs <- api.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) }()
-	go func() { errs <- n.sweep(ctx) }()
-	go func() { errs <- n.mirror(ctx) }()
+	// Shutdown joins delivery and the sweep, never the mirror: a NAS write
+	// can block in the kernel for as long as the mount hangs. Each loop's
+	// result has its own place, so no completion that races cancellation
+	// can be taken for another's.
+	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
+	var joined sync.WaitGroup
+	var deliverErr, sweepErr error
+	loop := func(dst *error, run func() error) {
+		joined.Add(1)
+		go func() {
+			defer joined.Done()
+			if *dst = run(); *dst != nil {
+				failed <- *dst
+			}
+		}()
+	}
+	loop(&deliverErr, func() error { return api.Deliver(ctx, n.health(), n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) })
+	loop(&sweepErr, func() error { return n.sweep(ctx) })
+	if n.mirror != nil {
+		go func() {
+			if err := n.mirror.Run(ctx, n.Queue); err != nil {
+				failed <- err
+			}
+		}()
+	}
 	clock := n.cfg.Clock
 	for {
 		select {
 		case <-ctx.Done():
-			return errors.Join(<-errs, <-errs)
-		case err := <-errs:
-			if ctx.Err() == nil && err != nil {
+			joined.Wait()
+			return errors.Join(deliverErr, sweepErr)
+		case err := <-failed:
+			if ctx.Err() == nil {
 				return err
 			}
 		case <-clock.After(tickEvery):
@@ -134,53 +183,6 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 				return err
 			}
 			next = n.cfg.Clock.After(sweepEvery)
-		}
-	}
-}
-
-// mirror copies accepted checkpoints to the NAS after each committed job
-// change, outside the queue lock. A mirror failure never stops the queue.
-func (n *QueueNode) mirror(ctx context.Context) error {
-	if n.cfg.NASRoot == "" {
-		return nil
-	}
-	mirror := files.NewMirror(n.Blobs, n.cfg.NASRoot)
-	v, err := n.Queue.View(ctx)
-	if err != nil {
-		return err
-	}
-	events, err := n.Queue.Events(ctx, v.Seq)
-	if err != nil {
-		return err
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case e, ok := <-events:
-			if !ok {
-				return nil
-			}
-			if e.Kind != "job" {
-				continue
-			}
-			for drained := false; !drained; { // one pass for a burst of changes
-				select {
-				case _, ok = <-events:
-					drained = !ok
-				default:
-					drained = true
-				}
-			}
-			v, err := n.Queue.View(ctx)
-			if err != nil && ctx.Err() == nil {
-				return err
-			}
-			// The store is the authority and the NAS a second copy: a full
-			// or read-only mount is reported, and the next job change retries.
-			if err := mirror.Pass(ctx, v); err != nil && ctx.Err() == nil {
-				log.Printf("queue: checkpoint mirror: %v", err)
-			}
 		}
 	}
 }
@@ -245,8 +247,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Envs:     env.New(filepath.Join(n.CacheRoot, "environments"), sweeper, runner),
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
-		Publish: func(machine, session string) worker.Publisher {
-			return files.NewPublisher(cfg.Transfer, machine, session)
+		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
+			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
 		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade,
 	})

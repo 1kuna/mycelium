@@ -161,12 +161,16 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	if err := cutover.Seal(rep, staged); err == nil {
 		t.Fatal("sealed an import whose files were never copied")
 	}
-	// One file the import holds is in r6.77's store; the seal names it.
+	// One file the import holds is in r6.77's store; the seal names it. So
+	// is the paused production job's checkpoint, which the seal requires.
 	from := t.TempDir()
 	os.MkdirAll(filepath.Join(from, "blobs"), 0o700)
 	blobSum := sha256.Sum256([]byte("blob"))
 	blob := contract.FileRef{SHA256: hex.EncodeToString(blobSum[:]), SizeBytes: 4}
-	os.WriteFile(filepath.Join(from, "blobs", blob.SHA256), []byte("blob"), 0o600)
+	for _, data := range []string{"blob", "ckpt!", "gen"} {
+		s := sha256.Sum256([]byte(data))
+		os.WriteFile(filepath.Join(from, "blobs", hex.EncodeToString(s[:])), []byte(data), 0o600)
+	}
 	rep.Files = append(rep.Files, blob)
 	if err := cutover.CopyBlobs(&rep, from, filepath.Dir(staged)); err != nil {
 		t.Fatal(err)
@@ -182,6 +186,16 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 		t.Fatalf("installed onto an import missing a sealed file: exit %d %s", code, errOut.String())
 	}
 	os.Rename(copied+".gone", copied)
+	// So does a copied file damaged in place at the same size. The copy is a
+	// hard link to r6.77's store, so the damage is written to a fresh inode.
+	os.Remove(copied)
+	os.WriteFile(copied, []byte("blub"), 0o600)
+	errOut.Reset()
+	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), blob.SHA256) {
+		t.Fatalf("installed onto an import whose sealed file changed at the same size: exit %d %s", code, errOut.String())
+	}
+	os.Remove(copied)
+	os.WriteFile(copied, []byte("blob"), 0o600)
 	sealed, _ := os.ReadFile(staged)
 	os.WriteFile(staged, append(append([]byte{}, sealed...), 0), 0o600)
 	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 {

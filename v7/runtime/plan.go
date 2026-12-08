@@ -25,8 +25,12 @@ type plan struct {
 	Cores       float64              `json:"cores"`
 	Background  bool                 `json:"background,omitempty"`
 	Nice        bool                 `json:"nice,omitempty"` // the supervisor lowers its own priority before launching
-	Policy      policy               `json:"policy"`
-	Exe         string               `json:"exe"`
+	// LogStart is where this tree's output begins in the root's log, which
+	// earlier trees started in the same root (an environment build's steps)
+	// appended to first.
+	LogStart int64  `json:"log_start,omitempty"`
+	Policy   policy `json:"policy"`
+	Exe      string `json:"exe"`
 }
 
 type member struct {
@@ -52,6 +56,7 @@ type policy struct {
 	Tool     string   `json:"tool,omitempty"`     // the confiner's absolute path, never looked up on the job's PATH
 	Nodes    []string `json:"nodes,omitempty"`    // sandbox: the attempt's device nodes
 	Mark     string   `json:"mark,omitempty"`     // seatbelt: the global name only this attempt's profile denies
+	Home     string   `json:"home,omitempty"`     // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
 }
 
 func (p *plan) main() member { return p.Members[len(p.Members)-1] }

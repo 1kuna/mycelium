@@ -125,11 +125,25 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		reply.Period = busyPeriod
 	}
 	m.period = reply.Period
-	reply.Off, reply.Leaving, reply.Needed = m.rec.Off, m.rec.Leaving, q.needed
+	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.needed, q.tools()
 	if t, ok := q.fleet.Targets[m.rec.Inventory.Kind.OS+"/"+m.rec.Inventory.Kind.Arch]; ok {
 		reply.Release = &t
 	}
 	return reply, nil
+}
+
+// tools names every tool a live job needs (needs.tools), the only PATH
+// facts placement reads; each worker reports which of them it has. The
+// caller holds q.mu.
+func (q *Queue) tools() []string {
+	var out []string
+	for id := range q.jobs {
+		for _, v := range q.variants[id] {
+			out = append(out, v.Tools...)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // jobOr is a live job as this write leaves it so far, without touching it;
@@ -345,7 +359,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	for name, ref := range r.Kept {
 		files["kept/"+name] = ref
 	}
-	statErr := q.statAll(ctx, "outputs", files)
+	statErr := q.statAll(ctx, "outputs", true, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.current(r.Ref, r.Machine, r.Session) == nil {
@@ -409,7 +423,7 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	for name, ref := range p.Checkpoint.Files {
 		files[name] = ref
 	}
-	statErr := q.statAll(ctx, "checkpoint", files)
+	statErr := q.statAll(ctx, "checkpoint", true, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {

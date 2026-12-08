@@ -17,12 +17,14 @@ import (
 
 // Publisher runs beside one resumable attempt: it restores the newest
 // accepted generation before launch, publishes each newer generation the
-// job writes, and publishes the final one after the process exits.
+// job writes, and publishes the final one after the process exits. Each
+// step works on its own: an attempt adopted after it exited publishes its
+// final save without Run.
 type Publisher interface {
-	// Restore makes dir the attempt's checkpoint folder holding l.Resume,
+	// Restore makes the attempt's checkpoint folder hold l.Resume,
 	// verified, with its marker and acknowledgement, before launch.
-	Restore(ctx context.Context, dir string, l contract.Launch) error
-	Run(ctx context.Context, dir string, ref contract.AttemptRef, api contract.WorkerAPI) error
+	Restore(ctx context.Context, l contract.Launch) error
+	Run(ctx context.Context) error
 	Final(ctx context.Context) error // after exit: publish the newest generation
 }
 
@@ -37,21 +39,22 @@ const markerLimit = 1 << 20
 
 type publisher struct {
 	t                contract.Transfer
+	api              contract.WorkerAPI
 	machine, session string
+	dir              string
+	ref              contract.AttemptRef
 	poll             time.Duration
 
 	mu       sync.Mutex // one publication at a time: Run's and Final's
-	dir      string
-	ref      contract.AttemptRef
-	api      contract.WorkerAPI
-	accepted int64 // newest generation the queue accepted
-	refused  int64 // newest generation found invalid; never retried
+	accepted int64      // newest generation the queue accepted
+	refused  int64      // newest generation found invalid; never retried
 	seen     os.FileInfo
 }
 
-// NewPublisher returns the publisher for one attempt on this machine session.
-func NewPublisher(t contract.Transfer, machine, session string) Publisher {
-	return &publisher{t: t, machine: machine, session: session, poll: markerPoll}
+// NewPublisher returns the publisher for attempt ref's checkpoint folder
+// dir, publishing to api as this machine session.
+func NewPublisher(t contract.Transfer, api contract.WorkerAPI, machine, session, dir string, ref contract.AttemptRef) Publisher {
+	return &publisher{t: t, api: api, machine: machine, session: session, dir: dir, ref: ref, poll: markerPoll}
 }
 
 // marker is generation.json.
@@ -106,10 +109,7 @@ var errInvalidGeneration = errors.New("checkpoint generation is invalid")
 
 // Run publishes each newer generation until ctx ends or the queue says the
 // attempt is no longer current (contract.ErrStale), which it returns.
-func (p *publisher) Run(ctx context.Context, dir string, ref contract.AttemptRef, api contract.WorkerAPI) error {
-	p.mu.Lock()
-	p.dir, p.ref, p.api = dir, ref, api
-	p.mu.Unlock()
+func (p *publisher) Run(ctx context.Context) error {
 	for {
 		if err := p.publish(ctx); errors.Is(err, contract.ErrStale) {
 			return err
@@ -126,12 +126,8 @@ func (p *publisher) Run(ctx context.Context, dir string, ref contract.AttemptRef
 // a save made on SIGTERM is published here.
 func (p *publisher) Final(ctx context.Context) error {
 	p.mu.Lock()
-	ran := p.api != nil
 	p.seen = nil
 	p.mu.Unlock()
-	if !ran {
-		return errors.New("checkpoint publisher never ran")
-	}
 	return p.publish(ctx)
 }
 
@@ -231,13 +227,13 @@ func generationNumber(name string) (int64, bool) {
 // the accepted record (the queue keeps the files, not the marker's bytes),
 // with the measured save time, and acknowledged. A save the queue no longer
 // has fails with checkpoint_floor_missing, and the job pauses for its owner.
-func (p *publisher) Restore(ctx context.Context, dir string, l contract.Launch) error {
+func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
+	dir := p.dir
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.dir = dir
 	if !l.Resumable || l.Resume == nil {
 		return nil
 	}

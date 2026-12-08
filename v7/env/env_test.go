@@ -53,7 +53,7 @@ func (r *execRunner) Start(ctx context.Context, s contract.ProcessSpec) (contrac
 	return p, nil
 }
 
-func (r *execRunner) Adopt(context.Context, contract.Custody, io.Writer) (contract.Process, error) {
+func (r *execRunner) Adopt(context.Context, contract.Custody, io.Writer, int64) (contract.Process, error) {
 	return nil, nil
 }
 

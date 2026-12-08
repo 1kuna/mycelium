@@ -55,6 +55,13 @@ func (darwinHost) admit(p *plan) error {
 	id := make([]byte, 16)
 	rand.Read(id)
 	p.Policy.Mark = "mycelium.attempt." + hex.EncodeToString(id)
+	if p.Policy.Sandbox {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("runtime: the home folder Seatbelt protects: %w", err)
+		}
+		p.Policy.Home = canonical(home)
+	}
 	return nil
 }
 
@@ -132,10 +139,7 @@ func seatbeltProfile(pol policy) string {
 		return s.String()
 	}
 	if pol.Sandbox {
-		home := canonical(os.Getenv("HOME"))
-		if h, err := os.UserHomeDir(); err == nil {
-			home = canonical(h)
-		}
+		home := pol.Home
 		granted := append(append([]string{}, pol.Write...), pol.Read...)
 		protected := []string{home, "/Users", "/Volumes", "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/opt", "/private/etc"}
 		fmt.Fprintf(&b, "(deny file-write* (require-all %s (require-not %s)))\n", any("subpath", protected), any("subpath", pol.Write))

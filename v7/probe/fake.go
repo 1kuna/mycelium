@@ -3,7 +3,6 @@ package probe
 import (
 	"context"
 	"fmt"
-	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -36,7 +35,6 @@ func Fake(cpus int, ramGB float64, devices []FakeDevice) contract.Prober {
 		LogicalCPUs: cpus,
 		RAMBytes:    uint64(ramGB * (1 << 30)),
 		Chassis:     "server",
-		Tools:       pathTools(os.Getenv("PATH")),
 		Sandbox:     runtime.Sandboxes(),
 		Containment: "none",
 	}

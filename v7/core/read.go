@@ -360,7 +360,8 @@ func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Lo
 	return out, err
 }
 
-// Ledger pages a job's retained evidence.
+// Ledger pages a job's retained evidence up to highWater; a negative
+// highWater (the route's default, as in r6.77) pages up to the newest entry.
 func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {
 	q.mu.Lock()
 	j, err := q.find(id)
@@ -371,9 +372,9 @@ func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit i
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	page := contract.LedgerPage{Entries: []contract.LedgerEntry{}, HighWater: highWater}
+	page := contract.LedgerPage{Entries: []contract.LedgerEntry{}, HighWater: max(highWater, 0)}
 	err = q.db.Read(func(tx *store.Tx) error {
-		if page.HighWater == 0 {
+		if highWater < 0 {
 			if err := tx.Scan(store.Ledger, "job = ? ORDER BY n DESC LIMIT 1", []any{j.ID}, func(n string, _ []byte) error {
 				page.HighWater = int(atoi64(n))
 				return nil

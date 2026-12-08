@@ -56,6 +56,7 @@ type Job struct {
 	Parent     string                    `json:"parent,omitempty"`     // fan-out parent
 	Piece      string                    `json:"piece,omitempty"`      // piece key under Parent
 	Children   []string                  `json:"children,omitempty"`   // fan-out pieces, in declared order
+	PiecesRan  bool                      `json:"pieces_ran,omitempty"` // a finished fan-out: some piece ever started
 	Dependency *contract.DependencyState `json:"dependency,omitempty"`
 }
 

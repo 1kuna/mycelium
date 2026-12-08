@@ -6,13 +6,18 @@
 //
 // It prints counts and IDs, never file contents or credentials, and writes
 // DIR/cutover-report.json and DIR/cutover-expected-jobs.txt (both 0600).
-// Only when every check passes (counts match, no production blocker) does it
-// seal the database and its copied files (cutover.Seal), the evidence the
-// installer requires before it replaces the r6.77 queue. A rejected import
-// leaves no seal.
-// Exit 0: imported and checked. Exit 1: an error or a count mismatch.
+// Only when every check passes (counts match, every unfinished job's frozen
+// environment was read, no unfinished production job needs a file r6.77's
+// store lacks, no production blocker) does it seal the database and its
+// copied files (cutover.Seal), the evidence the installer requires before it
+// replaces the r6.77 queue. A rejected import leaves no seal. Each missing
+// file is reported with every record that names it.
+// Exit 0: imported and checked. Exit 1: an error, a count mismatch, an
+// unfinished job whose frozen environment r6.77 could not read, or an
+// unfinished production job missing an input, extension or checkpoint file.
 // Exit 3: a production blocker (a production job running or due within the
-// hour, or on a retired format): wait for it and run again.
+// hour, on a retired format, or open production work r6.77 refuses to let the
+// cutover drain strand): wait for it and run again.
 package main
 
 import (
@@ -81,6 +86,15 @@ type summary struct {
 	Receivers    int            `json:"receivers"`
 	Observations int            `json:"observations"`
 	Submissions  map[string]int `json:"submissions"`
+	// Unfinished jobs whose frozen lock files r6.77's hydrate could not read
+	// or verify: v7 cannot compile their environment.
+	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable"`
+	// Hosts r6.77 refuses to drain for the cutover (the export's
+	// MYCE_EXPORT_DRAIN plan): the drain would stop partway.
+	DrainRefusals []struct {
+		Host   string `json:"host"`
+		Reason string `json:"reason"`
+	} `json:"drain_refusals"`
 }
 
 func main() {
@@ -167,14 +181,27 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 		}
 		fmt.Printf("  %-13s r6.77 exported %6d  v7 imported %6d  %s\n", c.what, c.r677, c.got, mark)
 	}
+	for _, id := range sum.EnvironmentUnreadable {
+		fmt.Printf("unfinished %s: r6.77 could not read its frozen environment files; restore them in r6.77's store or end the job, then run again\n", id)
+	}
+	if len(sum.EnvironmentUnreadable) > 0 {
+		bad = append(bad, "frozen environments unreadable")
+	}
 	if len(rep.Requeued) > 0 {
 		fmt.Printf("requeued from running (with their accepted checkpoint): %s\n", strings.Join(rep.Requeued, " "))
 	}
 	if len(rep.Missing) > 0 {
 		fmt.Printf("file references missing from the r6.77 store: %d\n", len(rep.Missing))
 		for _, m := range rep.Missing {
-			fmt.Printf("  missing %s %d\n", m.SHA256, m.SizeBytes)
+			fmt.Printf("  missing %s %d: %s\n", m.SHA256, m.SizeBytes, holders(m.Holders))
 		}
+	}
+	stranded := rep.Stranded()
+	for _, id := range stranded {
+		fmt.Printf("unfinished production %s needs files r6.77's store lacks (above): restore them in r6.77's store or end the job, then run again\n", id)
+	}
+	if len(stranded) > 0 {
+		bad = append(bad, "production jobs need missing files")
 	}
 
 	// Production blockers (spec §6.2 step 1; retired formats, §6.1 step 4).
@@ -191,6 +218,10 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 			blockers = append(blockers, r.ID)
 		}
 		fmt.Printf("retired format %s (%s): %s\n", r.ID, r.Why, cls)
+	}
+	for _, r := range sum.DrainRefusals {
+		fmt.Printf("r6.77 refuses to drain host %s: %s: wait for it\n", r.Host, r.Reason)
+		blockers = append(blockers, "host:"+r.Host)
 	}
 	for _, j := range jobs {
 		if !j.production() || j.terminal() {
@@ -229,10 +260,10 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 		return 3, fmt.Errorf("production blockers: %s", strings.Join(blockers, " "))
 	}
 	if len(bad) > 0 {
-		return 1, fmt.Errorf("counts differ from r6.77's export: %s", strings.Join(bad, ", "))
+		return 1, fmt.Errorf("the import does not match r6.77's export: %s", strings.Join(bad, ", "))
 	}
 	if len(rep.Missing) > 0 && !checkOnly {
-		fmt.Println("note: missing files were already missing in r6.77; the jobs naming them fail the same way in v7")
+		fmt.Println("note: missing files were already missing in r6.77; an unfinished job above that needs one fails the same way in v7")
 	}
 	// The evidence `myce install queue` requires, written only once every
 	// check above accepted this import.
@@ -266,6 +297,36 @@ func readJobs(path string) ([]job, error) {
 		}
 	}
 	return jobs, nil
+}
+
+// holders says who names a missing file: first the unfinished jobs that
+// need it, then every other record.
+func holders(hs []cutover.Holder) string {
+	var need, rest []string
+	for _, h := range hs {
+		who := h.Use
+		if h.Job != "" {
+			who = h.Job + " " + h.Use
+		}
+		switch {
+		case h.Needs() && h.Production:
+			need = append(need, "PRODUCTION "+who)
+		case h.Needs():
+			need = append(need, who)
+		default:
+			rest = append(rest, who)
+		}
+	}
+	var out []string
+	if len(need) > 0 {
+		out = append(out, "needed by unfinished "+strings.Join(need, ", "))
+	} else {
+		out = append(out, "no unfinished job needs it")
+	}
+	if len(rest) > 0 {
+		out = append(out, "also named by "+strings.Join(rest, ", "))
+	}
+	return strings.Join(out, "; ")
 }
 
 func counts(m map[string]int) string {

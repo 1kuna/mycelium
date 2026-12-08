@@ -137,8 +137,20 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 			a.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(a.Machine)}
 		}
 	}
+	// A finished fan-out leaves memory with its tally; whether any piece
+	// ran stays on its row, so its status reads no piece rows.
+	if len(j.Children) > 0 {
+		t, ok := w.pieces[j.ID]
+		if !ok {
+			t = q.pieces[j.ID]
+		}
+		j.PiecesRan = t.ran
+	}
 	for _, id := range w.liveChildren(j) {
-		q.cancel(w, w.job(id), "parent "+string(state))
+		if c := w.job(id); c != nil {
+			j.PiecesRan = j.PiecesRan || c.Attempt > 0
+			q.cancel(w, c, "parent "+string(state))
+		}
 	}
 	if j.Parent != "" {
 		q.settleParent(w, j.Parent)

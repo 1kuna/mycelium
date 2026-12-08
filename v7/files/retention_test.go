@@ -55,6 +55,20 @@ func TestRetentionRemovesOldUnreferencedAndKeepsLiveInputs(t *testing.T) {
 	if err := side.t.Get(ctx, orphan, dir+"/fetched"); !errors.As(err, &api) || api.Status != http.StatusGone || api.Code != contract.CodeResultExpired {
 		t.Fatalf("expired fetch: %v", err)
 	}
+	// Removed bytes stay known as expired, apart from bytes never stored,
+	// until an upload places them again.
+	if gone, err := side.store.Expired(ctx, orphan); !gone || err != nil {
+		t.Fatalf("removed bytes expired %v %v", gone, err)
+	}
+	if gone, _ := side.store.Expired(ctx, refOf([]byte("never stored"))); gone {
+		t.Fatal("bytes never stored reported expired")
+	}
+	if _, err := side.t.Put(ctx, dir+"/orphan"); err != nil {
+		t.Fatal(err)
+	}
+	if gone, _ := side.store.Expired(ctx, orphan); gone {
+		t.Fatal("bytes uploaded again still reported expired")
+	}
 	if err := Sweep(ctx, q, side.store, 0, clock); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +98,7 @@ func TestSubmitRacingCondemnationIsRefusedAsRetryable(t *testing.T) {
 		t.Fatalf("racing submit: %v", err)
 	}
 	// Re-uploading while the condemned bytes still exist confirms them but
-	// does not revive them: only fresh bytes re-enter the index.
+	// does not revive them: the removal is still owed.
 	if _, err := side.t.Put(ctx, path); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +110,7 @@ func TestSubmitRacingCondemnationIsRefusedAsRetryable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	q.CondemnFiles(ctx, time.Time{}) // what Sweep does once its removals are done
 	// The client's retry uploads the bytes again, and the submit fits.
 	if _, err := side.t.Put(ctx, path); err != nil {
 		t.Fatal(err)
@@ -119,7 +134,7 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 		}
 		return ref
 	}
-	m := NewMirror(side.store, nas)
+	m := NewMirror(side.store, nas, contract.SystemClock{})
 	job := contract.Job{ID: "job-1", State: contract.StateRunning,
 		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": put("one")}}}
 	if err := m.Pass(ctx, contract.View{Jobs: []contract.Job{job}}); err != nil {
@@ -147,5 +162,64 @@ func TestMirrorCopiesAcceptedCheckpointsToTheNAS(t *testing.T) {
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatal("an expired job's mirror stayed")
+	}
+}
+
+// viewQueue serves one fixed view and an event stream that stays silent, so
+// any pass after the first is the mirror's own retry.
+type viewQueue struct {
+	contract.Queue
+	v contract.View
+}
+
+func (q viewQueue) View(context.Context) (contract.View, error) { return q.v, nil }
+func (q viewQueue) Events(context.Context, uint64) (<-chan contract.Event, error) {
+	return make(chan contract.Event), nil
+}
+
+// A failing NAS shows in status and is retried on the mirror's own timer,
+// with no job change to prompt it; a clean pass clears the alert.
+func TestMirrorFailureIsShownAndRetriedWithoutAJobChange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	side := newQueueSide(t)
+	ref := refOf([]byte("state"))
+	if err := side.store.Put(ctx, bytesReader("state"), ref); err != nil {
+		t.Fatal(err)
+	}
+	nas := filepath.Join(t.TempDir(), "nas")
+	writeFile(t, nas, nil) // a file where the mount should be: every write fails
+	clock := contract.NewFakeClock(time.Now())
+	m := NewMirror(side.store, nas, clock)
+	job := contract.Job{ID: "job-1", State: contract.StateRunning,
+		ResumeFiles: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state.bin": ref}}}
+	ran := make(chan error, 1)
+	go func() { ran <- m.Run(ctx, viewQueue{v: contract.View{Jobs: []contract.Job{job}}}) }()
+
+	eventually(t, "the failure in status", func() bool {
+		a := m.Alerts(clock.Now())
+		return len(a) == 1 && a[0].Code == "checkpoint_mirror_failing"
+	})
+	if err := os.Remove(nas); err != nil {
+		t.Fatal(err)
+	}
+	mirrored := filepath.Join(nas, "checkpoints", "job-1", "checkpoint.json")
+	eventually(t, "the retry", func() bool {
+		clock.Advance(mirrorRetry)
+		_, err := os.Stat(mirrored)
+		return err == nil && len(m.Alerts(clock.Now())) == 0
+	})
+	cancel()
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
 	}
 }

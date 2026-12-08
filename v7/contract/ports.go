@@ -55,12 +55,16 @@ type Queue interface {
 	// CondemnFiles atomically drops from the reference index every stored
 	// file no live or retained job, checkpoint or extension holds and that
 	// was uploaded before the cutoff, and returns them. Package files then
-	// removes their bytes outside the lock. A Submit that names a condemned
-	// file is refused as retryable, so the client re-uploads.
+	// removes their bytes outside the lock, then calls it again with a zero
+	// cutoff, which condemns nothing and ends the condemnation. A Submit
+	// that names a condemned file is refused as retryable, so the client
+	// re-uploads.
 	CondemnFiles(ctx context.Context, before time.Time) ([]FileRef, error)
 
 	// FileStored indexes bytes the store just placed, so an upload no job
-	// ever names is condemned too. Package files calls it outside every lock.
+	// ever names is condemned too. It does not end a condemnation: the
+	// pending removal would unlink the fresh bytes. Package files calls it
+	// outside every lock.
 	FileStored(ctx context.Context, ref FileRef) error
 
 	// Events delivers committed changes after commit, in order and without
@@ -91,7 +95,7 @@ type View struct {
 type Event struct {
 	Seq      uint64    `json:"seq"`
 	At       time.Time `json:"at"`
-	Kind     string    `json:"kind"` // job | machine | alert | policy
+	Kind     string    `json:"kind"` // job | machine | alert | policy | receiver
 	Job      string    `json:"job,omitempty"`
 	State    JobState  `json:"state,omitempty"`
 	Revision uint64    `json:"revision,omitempty"`
@@ -100,6 +104,10 @@ type Event struct {
 
 type Receiver struct {
 	URL string `json:"url"`
+	// Registration is set by the queue on every successful registration,
+	// the same URL included: completions that ran out of attempts against
+	// an earlier registration are delivered again to this one.
+	Registration string `json:"registration,omitempty"`
 }
 
 type HostOff struct {
@@ -135,6 +143,8 @@ type ParityApproval struct {
 // disk I/O and are never called under the queue lock.
 type Blobs interface {
 	Stat(ctx context.Context, ref FileRef) (bool, error)
+	// Expired: retention removed these bytes and nothing stored them again.
+	Expired(ctx context.Context, ref FileRef) (bool, error)
 	Open(ctx context.Context, ref FileRef) (io.ReadCloser, error)
 	Put(ctx context.Context, r io.Reader, ref FileRef) error // verifies size and SHA-256
 	Remove(ctx context.Context, ref FileRef) error           // retention sweep only
@@ -190,7 +200,9 @@ type CacheEntry struct {
 type Runner interface {
 	Start(ctx context.Context, s ProcessSpec) (Process, error)
 	// Adopt reattaches to a tree a previous worker process started (MY-55).
-	Adopt(ctx context.Context, c Custody, logs io.Writer) (Process, error)
+	// logs already holds the first from bytes of the tree's output; Adopt
+	// writes the rest, including what the tree printed while no worker ran.
+	Adopt(ctx context.Context, c Custody, logs io.Writer, from int64) (Process, error)
 }
 
 type ProcessSpec struct {
@@ -246,6 +258,7 @@ type Exit struct {
 	Code     int
 	Signaled bool
 	OOM      bool   // kernel memory kill
+	RAMPeak  uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
 	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure)
 	At       time.Time
 }
