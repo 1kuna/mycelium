@@ -163,7 +163,8 @@ func cleanName(name string) bool {
 	return name != "" && name != "." && fs.ValidPath(strings.TrimSuffix(name, "/")) && !strings.ContainsAny(name, `\:`)
 }
 
-// receipt is what an entry run prints and records under .mycelium/receipts.
+// receipt is what an entry run prints; author.RecordJob records the job
+// in the checkout's receipt.
 type receipt struct {
 	Key             string                `json:"key"`
 	Project         string                `json:"project"`
@@ -204,7 +205,7 @@ func runEntry(ctx context.Context, s stdio, a *authority, sub contract.Submissio
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
-		if err := writeJSON(sub.Receipt, r); err != nil {
+		if err := author.RecordJob(sub.Receipt, job); err != nil {
 			return err
 		}
 	}
