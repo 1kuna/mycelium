@@ -262,6 +262,9 @@ func TestV7Export(t *testing.T) {
 	}
 
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
+		if !v7Carried(id, q.s.Machines[id]) {
+			continue
+		}
 		emit(v7Machine(q, id, q.s.Machines[id]))
 		sum.Machines++
 	}
@@ -850,6 +853,14 @@ func v7Inventory(m *Machine) map[string]any {
 	return inv
 }
 
+// v7Carried reports whether a machine record carries over. v7 runs one
+// worker per host, named by the host: a per-GPU worker record (its own ID,
+// another host's HostID) and a record r6.77 marked replaced are views v7
+// never uses. Imported, they showed as machines that never check in.
+func v7Carried(id string, m *Machine) bool {
+	return m.Replacement == nil && hostID(m) == id
+}
+
 // v7Machine is one machine's line: its inventory, the role, maintenance and
 // shared-host allowances r6.77's queue held for it, and its devices off.
 func v7Machine(q *Queue, id string, m *Machine) map[string]any {
@@ -1004,6 +1015,13 @@ func TestV7ExportJob(t *testing.T) {
 	}
 	if err := json.Unmarshal(mline, &machine); err != nil || machine.Role != "interactive" || machine.Slice.MemoryBytes != 6<<30 || machine.Slice.CPUCores != 3 {
 		t.Errorf("shared host line %s: %v", mline, err)
+	}
+
+	// Per-GPU worker records and replaced records stay behind; a host's own
+	// record carries over.
+	if v7Carried("b70-gpu0", &Machine{ID: "b70-gpu0", HostID: "b70"}) || v7Carried("old", &Machine{ID: "old", Replacement: &MachineReplacement{}}) ||
+		!v7Carried("b70", &Machine{ID: "b70", HostID: "b70"}) || !v7Carried("mac", &Machine{ID: "mac"}) {
+		t.Error("machine carry-over: per-GPU or replaced records carried, or a host's own record dropped")
 	}
 
 	// Only a job whose results r6.77 publishes to the NAS is retired for it:

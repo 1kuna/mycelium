@@ -56,6 +56,7 @@ type fakeAPI struct {
 	logGate chan struct{} // when set, AppendLogs waits on it: a slow link
 	busy    int           // the next n results are refused: retention is removing a named file
 	saves   []contract.CheckpointPublication
+	forgot  bool // the queue forgot this machine: it refuses check-ins until one carries the inventory
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -65,6 +66,10 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, errOffline
 	}
 	f.checkins = append(f.checkins, c)
+	if f.forgot && c.Inventory == nil {
+		return contract.CheckinReply{}, &contract.APIError{Status: 404, Code: contract.CodeMachineUnknown}
+	}
+	f.forgot = false
 	if f.session == "" || c.PreviousSession == f.session {
 		f.session = c.Session
 	}

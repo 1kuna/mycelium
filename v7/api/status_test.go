@@ -226,3 +226,70 @@ func TestStatusPageIsSelfContained(t *testing.T) {
 		}
 	}
 }
+
+// sections=machines answers in r6.77's machines shape, which operator gates
+// read per host: release, devices, and extension_reports with each
+// registered extension's qualification on the host (cpu) and each device.
+// A machine never heard from says so instead of a year-1 time.
+func TestMachinesSectionKeepsR677Shape(t *testing.T) {
+	f := newFake()
+	xpu := contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "xpu"}}
+	variant := func(p string) contract.ExtensionVariant {
+		return contract.ExtensionVariant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: p}}
+	}
+	f.view = contract.View{At: t0,
+		Machines: []contract.MachineView{
+			{ID: "gpu-host", Fresh: true, Version: "v7.0.20261208-gabc123", Inventory: contract.Inventory{Kind: xpu, RAMBytes: 64 << 30,
+				Devices: []contract.Device{{ID: "xpu:0", Platform: "xpu", MemoryBytes: 24 << 30}, {ID: "xpu:1", Platform: "xpu", MemoryBytes: 24 << 30}}},
+				Sample: contract.Sample{At: t0.Add(-time.Second)},
+				Ready:  []string{"qualified:d1/linux/amd64/xpu/1", "check_failed:d2/linux/amd64/xpu/1"}},
+			{ID: "phantom", Silent: true, Inventory: contract.Inventory{Kind: contract.MachineKind{Platforms: []string{"cpu"}}}},
+		},
+		Extensions: []contract.Extension{
+			{Name: "asr", Version: "1", Digest: "d1", Variants: []contract.ExtensionVariant{variant("xpu"), variant("cpu")}},
+			{Name: "tts", Version: "2", Digest: "d2", Variants: []contract.ExtensionVariant{variant("xpu")}},
+		},
+	}
+	h := Handler(f, fakeBlobs{}, Options{Token: token, Release: "v7.0.0"})
+	var doc struct {
+		Machines []machineRow `json:"machines"`
+	}
+	if err := json.Unmarshal(serve(h, call{method: "GET", path: "/api/status?sections=machines"}).Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Machines) != 2 || doc.Machines[0].ID != "gpu-host" {
+		t.Fatalf("machines %+v", doc.Machines)
+	}
+	m := doc.Machines[0]
+	if m.Release == nil || m.Release.Commit != "abc123" || len(m.Devices) != 2 || m.GPU != "xpu" {
+		t.Errorf("host row %+v", m)
+	}
+	got := map[string]string{}
+	for _, r := range m.ExtensionReports {
+		state := r.Reason
+		if r.Qualified {
+			state = "qualified"
+		} else if r.CheckState == "failed" {
+			state = "failed"
+		}
+		got[r.Device+" "+r.Digest] = state
+	}
+	want := map[string]string{" d1": reasonUnchecked, "xpu:0 d1": "qualified", "xpu:1 d1": "qualified", "xpu:0 d2": "failed", "xpu:1 d2": "failed"}
+	if len(got) != len(want) {
+		t.Errorf("host extension_reports %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("report %q = %q, want %q", k, got[k], v)
+		}
+	}
+	if d := m.Devices[1]; len(d.ExtensionReports) != 2 || !d.ExtensionReports[0].Qualified || d.ExtensionReports[0].Name != "asr" {
+		t.Errorf("device xpu:1 reports %+v", d.ExtensionReports)
+	}
+	if p := doc.Machines[1]; p.LastSeen != nil || !p.Suspect {
+		t.Errorf("phantom row %+v", p)
+	}
+	if c := compactMachine(f.view, f.view.Machines[1]); c.Detail != "never checked in" {
+		t.Errorf("phantom detail %q", c.Detail)
+	}
+}

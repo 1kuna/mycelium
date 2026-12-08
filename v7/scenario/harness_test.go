@@ -395,6 +395,13 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 	}
 	m.mu.Unlock()
 	reply, err := m.c.Checkin(m.f.ctx, c)
+	if api := (*contract.APIError)(nil); errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
+		// As the worker does: introduce the machine again, next check-in.
+		m.mu.Lock()
+		m.sentInv = false
+		m.mu.Unlock()
+		reply, err = m.tryCheckin()
+	}
 	if err != nil {
 		return reply, err
 	}

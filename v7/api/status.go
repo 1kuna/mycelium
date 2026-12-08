@@ -145,7 +145,11 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 		detail = append(detail, "off: "+m.Off)
 	case m.Silent:
 		c.State = "silent"
-		detail = append(detail, "missed check-ins since "+m.Sample.At.UTC().Format(time.RFC3339))
+		if m.Sample.At.IsZero() {
+			detail = append(detail, "never checked in")
+		} else {
+			detail = append(detail, "missed check-ins since "+m.Sample.At.UTC().Format(time.RFC3339))
+		}
 	case !m.Fresh:
 		c.State = "unknown"
 		detail = append(detail, "no report yet")
@@ -471,10 +475,10 @@ func (o statusQuery) wants(names ...string) bool {
 // machine detail for detail=full.
 type statusDoc struct {
 	contract.CompactStatus
-	Idle     *idleSection   `json:"idle,omitempty"`
-	JobsPage *jobsPage      `json:"jobs_page"`
-	Plan     *planDetail    `json:"plan,omitempty"`
-	Detailed []machineFully `json:"machines,omitempty"`
+	Idle     *idleSection `json:"idle,omitempty"`
+	JobsPage *jobsPage    `json:"jobs_page"`
+	Plan     *planDetail  `json:"plan,omitempty"`
+	Rows     []machineRow `json:"machines,omitempty"` // sections=machines and detail=full: r6.77's machines shape
 }
 
 type idleSection struct {
@@ -510,19 +514,6 @@ type planDetail struct {
 	Fences  []contract.Fence           `json:"fences"`
 }
 
-type machineFully struct {
-	ID         string                    `json:"id"`
-	Session    string                    `json:"session"`
-	Role       string                    `json:"role,omitempty"`
-	Fresh      bool                      `json:"fresh"`
-	Silent     bool                      `json:"silent"`
-	Lending    bool                      `json:"lending"`
-	Inventory  contract.Inventory        `json:"inventory"`
-	Sample     contract.Sample           `json:"sample"`
-	Running    []contract.RunningAttempt `json:"running,omitempty"`
-	DevicesOff map[string]string         `json:"devices_off,omitempty"`
-}
-
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	doc := statusDoc{CompactStatus: Status(v, s.o.Local)}
 	doc.Release = s.o.Release
@@ -549,10 +540,9 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	}
 	if o.full {
 		doc.Plan = &planDetail{At: v.Plan.At, Ranked: v.Plan.Ranked, Reasons: v.Plan.Reasons, Starts: v.Plan.Starts, Stops: v.Plan.Stops, Fences: v.Plan.Fences}
-		for _, m := range v.Machines {
-			doc.Detailed = append(doc.Detailed, machineFully{ID: m.ID, Session: m.Session, Role: m.Role, Fresh: m.Fresh, Silent: m.Silent,
-				Lending: m.Lending, Inventory: m.Inventory, Sample: m.Sample, Running: m.Running, DevicesOff: m.DevicesOff})
-		}
+	}
+	if o.full || slices.Contains(o.sections, "machines") {
+		doc.Rows = machineRows(v)
 	}
 	return doc
 }

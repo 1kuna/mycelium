@@ -257,7 +257,21 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.machines[machine] == nil {
-		return false, apiErr(404, "machine_unknown", "machine is unknown")
+		return false, apiErr(404, contract.CodeMachineUnknown, "machine is unknown")
+	}
+	if q.departed(machine) {
+		// Not checking in and holding nothing: the machine has gone, so
+		// leaving forgets it. Its worker, if it ever returns, checks in
+		// with its inventory as a new machine.
+		err := q.tx(func(w *txn) error {
+			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
+			w.kick = true
+			return nil
+		})
+		if err == nil {
+			delete(q.machines, machine)
+		}
+		return false, err
 	}
 	var waiting bool
 	err := q.tx(func(w *txn) error {
@@ -265,6 +279,21 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 		return nil
 	})
 	return waiting, err
+}
+
+// departed reports a machine that is silent (status says so) and holds no
+// attempt. The caller holds q.mu.
+func (q *Queue) departed(machine string) bool {
+	m := q.machines[machine]
+	if m == nil || !q.machineView(m, q.clock.Now(), nil).Silent {
+		return false
+	}
+	for _, a := range q.attempts {
+		if a.Machine == machine {
+			return false
+		}
+	}
+	return true
 }
 
 func (q *Queue) leave(w *txn, machine string, now bool) bool {

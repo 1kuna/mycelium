@@ -66,6 +66,27 @@ func TestLostReplyRedeliversStartAndRunsOnce(t *testing.T) {
 	}
 }
 
+// A queue that forgot this machine (it left while gone) gets its
+// inventory again, and the worker carries on checking in.
+func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	h.cycle()
+	h.api.mu.Lock()
+	if last := h.api.checkins[len(h.api.checkins)-1]; last.Inventory != nil {
+		t.Fatal("inventory sent on every check-in")
+	}
+	h.api.forgot = true
+	h.api.mu.Unlock()
+	h.cycle() // refused: machine_unknown
+	h.cycle()
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	if last := h.api.checkins[len(h.api.checkins)-1]; last.Inventory == nil || h.api.forgot {
+		t.Fatalf("after machine_unknown the worker did not introduce itself again: %+v", last)
+	}
+}
+
 // A launch the worker can't make is reported refused with a cause and
 // cleaned after the queue releases it.
 func TestRefusedLaunchReportsCause(t *testing.T) {
