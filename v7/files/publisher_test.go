@@ -116,8 +116,10 @@ func TestPublisherWithThePythonHelper(t *testing.T) {
 	if _, err := os.Stat(dir + "/generation-6"); !os.IsNotExist(err) {
 		t.Fatal("an accepted-over generation stayed")
 	}
-	if sending, _ := os.ReadFile(dir + "/" + contract.CheckpointSending); string(sending) != string(data) {
-		t.Fatal(".myce-sending.json is not the marker being sent")
+	// After exit no helper retires anything: the final save writes no
+	// sending record on a disk the save may have filled.
+	if sending, _ := os.ReadFile(dir + "/" + contract.CheckpointSending); string(sending) == string(data) {
+		t.Fatal("the final save wrote a sending record")
 	}
 
 	// The next attempt, anywhere, resumes from the accepted generation.

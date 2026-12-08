@@ -143,7 +143,7 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	}
 	writeFile(t, work+"/data/out.csv", []byte("result"))
 	out, err := Collect(work, map[string]string{"data/": ""})
-	if err != nil || len(out) != 1 || out["data/out.csv"] == "" {
+	if err != nil || len(out) != 1 || out[0] != "data/out.csv" {
 		t.Fatalf("collected %v %v", out, err)
 	}
 

@@ -116,12 +116,17 @@ func TestReusedBytesSurviveASweepBeforeTheyAreNamed(t *testing.T) {
 	if err := os.WriteFile(path, []byte("an output another attempt also wrote"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ref, err := tr.Put(ctx, path)
+	out, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	ref, err := tr.Put(ctx, out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(73 * time.Hour)
-	if again, err := tr.Put(ctx, path); err != nil || again != ref {
+	if again, err := tr.Put(ctx, out); err != nil || again != ref {
 		t.Fatalf("reuse: %v %v", again, err)
 	}
 	if err := files.Sweep(ctx, n.Queue, n.Blobs, 72*time.Hour, clock); err != nil {

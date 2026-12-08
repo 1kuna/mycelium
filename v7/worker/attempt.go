@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 )
 
@@ -419,26 +420,6 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if a.ctx.Err() != nil {
 		return nil
 	}
-	if a.pubDone != nil {
-		// The final save is published after exit, before the result, so the
-		// next attempt resumes from it.
-		if !w.awaitBound(a.ctx) {
-			return nil
-		}
-		// Only the queue's refusal ends the attempt here. A local failure (a
-		// disk too full to stage the marker, a generation the job left
-		// invalid) costs the save, not the result: the next attempt resumes
-		// from the last accepted generation.
-		err := w.retry(a, func() error { return a.pub.Final(a.ctx) })
-		switch {
-		case err == nil:
-		case refused(err) || a.ctx.Err() != nil:
-			w.giveUp(a, "final checkpoint", err)
-			return nil
-		default:
-			log.Printf("worker: %v: final checkpoint: %v; sending the result", a.ref, err)
-		}
-	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
 	}
@@ -479,6 +460,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
 	}
+	if a.pubDone != nil && !w.publishFinal(a, res.Outcome) {
+		return nil
+	}
 	if res.Outcome == contract.OutcomeJobFault {
 		res.Kept = w.uploadKept(a)
 	}
@@ -493,6 +477,59 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.mu.Unlock()
 	return &res
 }
+
+// publishFinal publishes the save the job made on its way out, after exit
+// and before the result, so the next attempt resumes from it. It returns
+// false when the attempt was let go.
+//
+// A result that requeues the job (a planned stop, a host fault) waits for
+// the save: the queue would resume from the previous one, and the end of
+// the attempt removes this folder. So a local failure (a file the worker
+// can't open or read now) keeps the generation on disk and is tried again
+// each check-in period, reported as checkpoint_publish_pending, and again
+// by the next worker process if this one stops first: no result is recorded
+// until the save is accepted or proven invalid. A result that ends the job
+// (success, the job's own failure) needs no save, so a local failure costs
+// only the save.
+func (w *worker) publishFinal(a *attempt, outcome contract.Outcome) bool {
+	if !w.awaitBound(a.ctx) {
+		return false
+	}
+	requeues := outcome == contract.OutcomePlanned || outcome == contract.OutcomeHostFault
+	for {
+		err := w.retry(a, func() error { return a.pub.Final(a.ctx) })
+		switch {
+		case err == nil:
+		case a.ctx.Err() != nil || refused(err):
+			w.giveUp(a, "final checkpoint", err)
+			return false
+		case errors.Is(err, contract.ErrCheckpointInvalid):
+			log.Printf("worker: %v: final checkpoint: %v; resuming from the last accepted save", a.ref, err)
+		case !requeues:
+			log.Printf("worker: %v: final checkpoint: %v; sending the result", a.ref, err)
+		default:
+			log.Printf("worker: %v: final checkpoint: %v; keeping it and trying again", a.ref, err)
+			w.mu.Lock()
+			a.cause = &contract.Cause{Operation: "checkpoint", Class: "host", Code: causePublishPending}
+			w.mu.Unlock()
+			w.poke()
+			select {
+			case <-a.ctx.Done():
+				return false
+			case <-w.clock.After(w.currentPeriod()):
+			}
+			continue
+		}
+		w.mu.Lock()
+		a.cause = nil
+		w.mu.Unlock()
+		return true
+	}
+}
+
+// causePublishPending: the attempt exited with a save the worker hasn't
+// published yet for a local reason; it holds the result until it has.
+const causePublishPending = "checkpoint_publish_pending"
 
 // baseResult fills what every result carries. Caller holds w.mu.
 func (w *worker) baseResult(a *attempt) contract.AttemptResult {
@@ -510,22 +547,26 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 }
 
 // uploadOutputs collects the command's declared outputs and sends them to
-// the queue's file store. Failing to collect is the command's fault: the
-// outputs it left break their contract. Failing to send is Mycelium's: the
-// file store or the way to it refused for good, so the cause is the host's.
+// the queue's file store, each from a handle opened beneath the work folder
+// (confine), never by a path the job could redirect. Failing to collect is
+// the command's fault: the outputs it left break their contract. Failing to
+// send is Mycelium's: the file store or the way to it refused for good, so
+// the cause is the host's.
 func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cause, error) {
 	if len(a.launch.Outputs) == 0 {
 		return nil, nil, nil
 	}
-	local, err := w.cfg.Collect(a.dirs.Work, a.launch.Outputs)
+	names, err := w.cfg.Collect(a.dirs.Work, a.launch.Outputs)
 	if err != nil {
 		return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 	}
 	out := contract.FileManifest{}
-	for name, path := range local {
-		var ref contract.FileRef
-		err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, path); return err })
-		if err != nil {
+	for _, name := range names {
+		ref, err := w.putIn(a, a.dirs.Work, name)
+		switch {
+		case jobsFile(err):
+			return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+		case err != nil:
 			return nil, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
 		}
 		out[name] = ref
@@ -533,21 +574,18 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cau
 	return out, nil, nil
 }
 
-// uploadKept publishes the keep_on_failure files that exist. A file the
-// failed command never wrote is simply absent.
+// uploadKept publishes the keep_on_failure files that exist, opened beneath
+// the work folder (confine). A file the failed command never wrote, or left
+// as anything but a regular file reached without symlinks, is simply
+// absent.
 func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 	kept := contract.FileManifest{}
 	for _, k := range a.launch.KeepOnFailure {
-		path, ok := within(a.dirs.Work, k.Path)
-		if !ok {
-			continue
-		}
-		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		var ref contract.FileRef
-		if err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, path); return err }); err != nil {
-			log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
+		ref, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path))
+		if err != nil {
+			if !jobsFile(err) {
+				log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
+			}
 			continue
 		}
 		kept[k.Path] = ref
@@ -556,6 +594,25 @@ func (w *worker) uploadKept(a *attempt) contract.FileManifest {
 		return nil
 	}
 	return kept
+}
+
+// putIn uploads the job's file rel beneath dir from one confined handle,
+// retrying the upload as the queue allows.
+func (w *worker) putIn(a *attempt, dir, rel string) (contract.FileRef, error) {
+	f, err := confine.Open(dir, rel)
+	if err != nil {
+		return contract.FileRef{}, err
+	}
+	defer f.Close()
+	var ref contract.FileRef
+	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
+	return ref, err
+}
+
+// jobsFile: the job left no regular file there (missing, a symlink on the
+// path, a folder or a special file, or a name that leaves the folder).
+func jobsFile(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, confine.ErrNotRegular) || errors.Is(err, fs.ErrInvalid)
 }
 
 // deliver sends the attempt's remaining logs, in order, and then its
@@ -634,10 +691,10 @@ func refused(err error) bool {
 }
 
 // retryable: a refusal (stale, or any other 4xx the queue answers) won't
-// change by asking again, nor will a local file error; a lost connection
-// or a 5xx will.
+// change by asking again, nor will a local file error or an invalid
+// checkpoint; a lost connection or a 5xx will.
 func retryable(err error) bool {
-	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) {
 		return false
 	}
 	var api *contract.APIError

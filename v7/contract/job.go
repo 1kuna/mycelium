@@ -388,6 +388,11 @@ func (e *CauseError) Unwrap() error { return e.Err }
 // longer current. HTTP 409, code request_stale.
 var ErrStale = errors.New("request_stale")
 
+// ErrCheckpointInvalid: the newest local checkpoint generation breaks the
+// checkpoint contract (its marker, a file it names missing, changed or not
+// a regular file), so it can never be published.
+var ErrCheckpointInvalid = errors.New("checkpoint generation is invalid")
+
 // Error codes the consumer contract fixes (skill, Python client, and
 // docs/schemas/examples/error-*.json, which hold the exact bodies).
 const (

@@ -647,7 +647,7 @@ func file(ctx context.Context, s stdio, args []string) error {
 		}
 		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
 	}
-	ref, err := c.Put(ctx, f.Arg(0))
+	ref, err := c.PutPath(ctx, f.Arg(0))
 	if err != nil {
 		return err
 	}

@@ -6,23 +6,30 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
+
+	"mycelium/v7/confine"
 )
 
 // inputsRecord lists the input names the stager placed in a work folder, so
 // folder and glob outputs never return the job's own inputs.
 const inputsRecord = ".myce-inputs.json"
 
-// Collect lists the files dir's outputs declare, as result name -> local
-// path, checking the output contract: an output key is one file ("a.json"),
+// inputsLimit bounds the record's read: it holds names only, and the job
+// can rewrite it.
+const inputsLimit = 64 << 20
+
+// Collect lists the files dir's outputs declare, as sorted result names
+// (clean slash paths under dir), checking the output contract: an output key is one file ("a.json"),
 // every file under a folder ("plots/"), or a glob ("logs/*.txt", a matched
 // folder giving every file beneath it). A missing file, a symlink, an empty
-// folder or an unmatched glob fails. Result names are clean relative paths.
-func Collect(dir string, outputs map[string]string) (map[string]string, error) {
+// folder or an unmatched glob fails. The caller opens each name beneath dir
+// through package confine; the job can still change the folder after this
+// listing.
+func Collect(dir string, outputs map[string]string) ([]string, error) {
 	if len(outputs) == 0 {
-		return map[string]string{}, nil
+		return nil, nil
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -30,7 +37,7 @@ func Collect(dir string, outputs map[string]string) (map[string]string, error) {
 	}
 	defer root.Close()
 	inputs := map[string]bool{}
-	if data, err := os.ReadFile(filepath.Join(dir, inputsRecord)); err == nil {
+	if data, err := confine.ReadFile(dir, inputsRecord, inputsLimit); err == nil {
 		var names []string
 		if json.Unmarshal(data, &names) == nil {
 			for _, n := range names {
@@ -49,10 +56,11 @@ func Collect(dir string, outputs map[string]string) (map[string]string, error) {
 			return nil, err
 		}
 	}
-	out := make(map[string]string, len(found))
+	out := make([]string, 0, len(found))
 	for name := range found {
-		out[name] = filepath.Join(dir, filepath.FromSlash(name))
+		out = append(out, name)
 	}
+	sort.Strings(out)
 	return out, nil
 }
 

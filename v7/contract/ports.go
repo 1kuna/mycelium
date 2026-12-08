@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -152,9 +153,11 @@ type Blobs interface {
 }
 
 // Transfer is the worker- and client-side transfer of verified bytes,
-// resumable from the accepted offset, with no fixed time limit.
+// resumable from the accepted offset, with no fixed time limit. Put reads
+// only the open file it is given, from offset 0, never a path: the worker
+// opens what a job wrote through package confine first.
 type Transfer interface {
-	Put(ctx context.Context, path string) (FileRef, error)
+	Put(ctx context.Context, f *os.File) (FileRef, error)
 	Get(ctx context.Context, ref FileRef, dest string) error
 }
 

@@ -183,3 +183,13 @@ func causeCode(t *testing.T, err error) contract.Cause {
 }
 
 func bytesReader(s string) io.Reader { return strings.NewReader(s) }
+
+// putPath uploads the file at path through t.
+func putPath(ctx context.Context, t contract.Transfer, path string) (contract.FileRef, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return contract.FileRef{}, err
+	}
+	defer f.Close()
+	return t.Put(ctx, f)
+}

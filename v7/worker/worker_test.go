@@ -802,17 +802,82 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 	}
 }
 
-// A final save the worker can't stage on its own disk costs the save, not
-// the result: the successful command's outputs are still delivered, at once.
+// writeGeneration writes generation gen as the helper does: its folder,
+// then the marker.
+func writeGeneration(t *testing.T, h *harness, dir string, gen int, state []byte) {
+	t.Helper()
+	g := fmt.Sprintf("generation-%d", gen)
+	if err := os.MkdirAll(filepath.Join(dir, g), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, g, "state.json"), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := fmt.Sprintf(`{"protocol":%q,"myce_checkpoint":{"generation":%d,"files":{"%s/state.json":{"sha256":%q,"size_bytes":%d}}}}`,
+		contract.CheckpointProtocolFiles, gen, g, h.xfer.ref(string(state)).SHA256, len(state))
+	if err := os.WriteFile(filepath.Join(dir, contract.CheckpointMarker), []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *harness) saves() []contract.CheckpointPublication {
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	return slices.Clone(h.api.saves)
+}
+
+// A final save the worker can't publish for a local reason costs a result
+// that ends the job nothing: the successful command's outputs are still
+// delivered, at once.
 func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
+	h := newHarness(t)
+	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
+		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+	}
+	h.restart()
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	spec := h.runner.spec(0)
+	dir := spec.Dirs.Checkpoint
+	writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`))
+	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
+	// The generation's folder can't be read now.
+	if err := os.Chmod(filepath.Join(dir, "generation-3"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Join(dir, "generation-3"), 0o700) })
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
+		t.Fatalf("result %+v", res)
+	}
+}
+
+// A planned stop that requeues the job never settles before the save the
+// job made on SIGTERM is published, and the attempt's folder, which holds
+// it, stays until then. The final publication writes nothing new on the
+// disk the save may have filled; a local failure it does meet is reported,
+// kept and tried again each period, or by the next worker process.
+func TestPlannedStopKeepsTheFinalSaveUntilPublished(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		spoil func(dir string) error
+		name    string
+		spoil   func(dir string) error // a local failure in place before exit
+		fix     func(dir string) error // nil: the failure must not hold the result
+		restart bool                   // the worker stops while the save is held
 	}{
-		{"the folder refuses new files", func(dir string) error { return os.Chmod(dir, 0o500) }},
-		{"the staging name is taken", func(dir string) error {
+		{name: "no room for a sending record", spoil: func(dir string) error {
 			return os.MkdirAll(filepath.Join(dir, contract.CheckpointSending, "x"), 0o700)
 		}},
+		{name: "no room for the acknowledgement", spoil: func(dir string) error {
+			return os.MkdirAll(filepath.Join(dir, contract.CheckpointAccepted, "x"), 0o700)
+		}},
+		{name: "a generation file can't be read yet", spoil: func(dir string) error {
+			return os.Chmod(filepath.Join(dir, "generation-3"), 0)
+		}, fix: func(dir string) error { return os.Chmod(filepath.Join(dir, "generation-3"), 0o700) }},
+		{name: "the next worker process publishes it", spoil: func(dir string) error {
+			return os.Chmod(filepath.Join(dir, "generation-3"), 0)
+		}, fix: func(dir string) error { return os.Chmod(filepath.Join(dir, "generation-3"), 0o700) }, restart: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -820,26 +885,51 @@ func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
 			}
 			h.restart()
-			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
 			h.cycle()
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
 			spec := h.runner.spec(0)
 			dir := spec.Dirs.Checkpoint
-			state := []byte(`{"step": 3}`)
-			os.MkdirAll(filepath.Join(dir, "generation-3"), 0o700)
-			os.WriteFile(filepath.Join(dir, "generation-3", "state.json"), state, 0o600)
-			marker := fmt.Sprintf(`{"protocol":%q,"myce_checkpoint":{"generation":3,"files":{"generation-3/state.json":{"sha256":%q,"size_bytes":%d}}}}`,
-				contract.CheckpointProtocolFiles, h.xfer.ref(string(state)).SHA256, len(state))
-			os.WriteFile(filepath.Join(dir, contract.CheckpointMarker), []byte(marker), 0o600)
-			os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: time.Minute, Cause: contract.StopPreempt}}})
+			h.cycle()
+			writeGeneration(t, h, dir, 3, []byte(`{"step": 3}`))
 			if err := c.spoil(dir); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { os.Chmod(dir, 0o700) })
-			h.runner.proc(0).exit(contract.Exit{Code: 0})
-			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-			if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
-				t.Fatalf("result %+v", res)
+			t.Cleanup(func() { os.Chmod(filepath.Join(dir, "generation-3"), 0o700) })
+			h.runner.proc(0).exit(contract.Exit{Code: 0, Signaled: false})
+			if c.fix != nil {
+				h.until(func() bool {
+					r, ok := h.report(ref1)
+					return ok && r.Cause != nil && r.Cause.Code == causePublishPending
+				}, false)
+				if _, ok := h.api.result(); ok || len(h.saves()) != 0 {
+					t.Fatalf("the stop settled before its final save was published: saves %+v", h.saves())
+				}
+				if _, err := os.Stat(filepath.Join(dir, contract.CheckpointMarker)); err != nil {
+					t.Fatalf("the unpublished final save was removed: %v", err)
+				}
+				if err := c.fix(dir); err != nil {
+					t.Fatal(err)
+				}
+				if c.restart {
+					h.runner.adopt[ref1] = newProc(ref1, spec.Dirs, h.ev)
+					h.runner.adopt[ref1].exit(contract.Exit{Code: 0})
+					h.restart()
+				}
+			}
+			h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+			saves := h.saves()
+			if len(saves) != 1 || saves[0].Checkpoint.Generation != 3 {
+				t.Fatalf("saves %+v", saves)
+			}
+			got := h.ev.all()
+			if i, j := slices.Index(got, "save"), slices.Index(got, "complete"); i < 0 || j < i {
+				t.Fatalf("order %v: the result went before the save", got)
+			}
+			h.cycle()
+			if r, ok := h.report(ref1); ok && r.Cause != nil && r.Cause.Code == causePublishPending {
+				t.Fatalf("still reported pending: %+v", r)
 			}
 		})
 	}
@@ -1156,5 +1246,83 @@ func TestMemoryKillRecordsTheKernelPeak(t *testing.T) {
 	res, _ := h.api.result()
 	if peak := res.Peaks["ram"]; res.Cause == nil || res.Cause.Code != "memory_killed" || !peak.Killed || peak.Bytes != 64<<20 {
 		t.Fatalf("result %+v, ram peak %+v", res, peak)
+	}
+}
+
+// A job can plant symlinks anywhere in its folders, including a parent
+// folder that points outside them, at a protected file such as the fleet
+// token. No collector the worker runs for it (keep_on_failure files,
+// outputs, checkpoint files) may read through one: nothing of the file
+// reaches the file store.
+func TestJobSymlinksNeverLeadAWorkerReadOutside(t *testing.T) {
+	secret := []byte("fleet-token-must-stay-home")
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "state.json"), secret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name   string
+		launch func(*contract.Launch)
+		plant  func(t *testing.T, h *harness, dirs contract.AttemptDirs)
+		exit   int
+	}{
+		{"keep_on_failure through a symlinked folder", func(l *contract.Launch) {
+			l.KeepOnFailure = []contract.KeepFile{{Path: "logs/state.json"}}
+		}, func(t *testing.T, h *harness, d contract.AttemptDirs) {
+			if err := os.Symlink(outside, filepath.Join(d.Work, "logs")); err != nil {
+				t.Fatal(err)
+			}
+		}, 1},
+		{"an output whose folder is swapped after collection", func(l *contract.Launch) {
+			l.Outputs = map[string]string{"logs/": ""}
+		}, func(t *testing.T, h *harness, d contract.AttemptDirs) {
+			if err := os.MkdirAll(filepath.Join(d.Work, "logs"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(filepath.Join(d.Work, "logs", "state.json"), []byte("{}"), 0o600)
+		}, 0},
+		{"a checkpoint generation folder that is a symlink", resumable, func(t *testing.T, h *harness, d contract.AttemptDirs) {
+			writeGeneration(t, h, d.Checkpoint, 3, secret)
+			os.RemoveAll(filepath.Join(d.Checkpoint, "generation-3"))
+			if err := os.Symlink(outside, filepath.Join(d.Checkpoint, "generation-3")); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
+				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+			}
+			h.collect = func(dir string, outputs map[string]string) ([]string, error) {
+				names, err := files.Collect(dir, outputs)
+				// The job's race: the listed folder becomes a symlink.
+				os.RemoveAll(filepath.Join(dir, "logs"))
+				os.Symlink(outside, filepath.Join(dir, "logs"))
+				return names, err
+			}
+			h.restart()
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, c.launch)}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			c.plant(t, h, h.runner.spec(0).Dirs)
+			// The planted secret's identity is known to the store only if a read reached it.
+			h.xfer.mu.Lock()
+			delete(h.xfer.blobs, h.xfer.refLocked(string(secret)).SHA256)
+			h.xfer.mu.Unlock()
+			h.runner.proc(0).exit(contract.Exit{Code: c.exit})
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			res, _ := h.api.result()
+			h.xfer.mu.Lock()
+			defer h.xfer.mu.Unlock()
+			for _, data := range h.xfer.blobs {
+				if strings.Contains(string(data), string(secret)) {
+					t.Fatalf("a worker read followed the job's symlink: result %+v", res)
+				}
+			}
+			if len(res.Kept) != 0 || len(res.Outputs) != 0 || len(h.api.saves) != 0 {
+				t.Fatalf("result %+v saves %+v", res, h.api.saves)
+			}
+		})
 	}
 }
