@@ -9,8 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"os"
-	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"sync"
@@ -68,7 +66,6 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		RAMBytes:    ram,
 		Devices:     devices,
 		Chassis:     chassis(),
-		Tools:       pathTools(os.Getenv("PATH")),
 		Sandbox:     runtime.Sandboxes(),
 		Containment: containment(p.cfg.Slice),
 		Role:        p.cfg.Role,
@@ -110,24 +107,6 @@ func fingerprint(inv contract.Inventory, osVer string) string {
 		fmt.Fprintln(h, d.ID, d.Platform, d.Identity, d.Fingerprint, d.MemoryBytes, d.Unified)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
-}
-
-// pathTools lists the executables on PATH, for needs.tools.
-func pathTools(path string) []string {
-	var tools []string
-	for _, dir := range filepath.SplitList(path) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if info, err := e.Info(); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 || e.Type()&os.ModeSymlink != 0 {
-				tools = append(tools, e.Name())
-			}
-		}
-	}
-	slices.Sort(tools)
-	return slices.Compact(tools)
 }
 
 // Sample takes one live reading of the machine and its attempts.

@@ -811,3 +811,26 @@ func TestRestartNamesTheSessionTheQueueHolds(t *testing.T) {
 		t.Fatalf("after two restarts: previous session %q, want %q", got, held)
 	}
 }
+
+// A check-in carries only the PATH facts placement reads: which of the
+// tools the queue's jobs name are on PATH, sent once when they turn up.
+func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	if inv := h.api.last().Inventory; inv == nil || len(inv.Tools) != 0 {
+		t.Fatalf("first inventory %+v", inv)
+	}
+	asked := contract.CheckinReply{Tools: []string{"myce-no-such-tool", "sh"}}
+	h.api.push(asked)
+	h.cycle() // the queue asks
+	h.cycle() // the worker answers
+	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"sh"}) {
+		t.Fatalf("answer %+v", inv)
+	}
+	h.api.push(asked, asked)
+	h.cycle()
+	h.cycle()
+	if inv := h.api.last().Inventory; inv != nil {
+		t.Fatalf("an unchanged answer was sent again: %+v", inv)
+	}
+}

@@ -16,7 +16,10 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -93,6 +96,7 @@ type worker struct {
 	attempts    map[contract.AttemptRef]*attempt
 	inventory   contract.Inventory
 	sentInv     bool
+	toolsAsked  []string // every tool name the queue asked about this session
 	sample      contract.Sample
 	period      time.Duration
 	prevSession string // the session the queue last bound; reported until a check-in carrying it succeeds
@@ -275,6 +279,7 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	w.mu.Unlock()
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
+	w.answerTools(reply.Tools)
 	w.apply(reply)
 	select {
 	case <-w.bound:
@@ -413,6 +418,54 @@ func (w *worker) checkin() contract.Checkin {
 	return c
 }
 
+// answerTools reports which tools the queue's jobs need (the reply's
+// Tools) are on this worker's PATH. Placement reads nothing else of PATH,
+// so the inventory carries only these, sent again only when one turns up.
+// Asked names accumulate for the session: a tool no live job names any
+// more stays reported rather than resending the inventory to drop it.
+func (w *worker) answerTools(names []string) {
+	w.mu.Lock()
+	var fresh []string
+	for _, n := range names {
+		if !slices.Contains(w.toolsAsked, n) {
+			fresh = append(fresh, n)
+		}
+	}
+	w.mu.Unlock()
+	if len(fresh) == 0 {
+		return
+	}
+	found := onPath(fresh) // file lookups, outside the lock
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.toolsAsked = append(w.toolsAsked, fresh...)
+	if len(found) == 0 {
+		return
+	}
+	tools := append(slices.Clone(w.inventory.Tools), found...)
+	slices.Sort(tools)
+	w.inventory.Tools, w.sentInv = slices.Compact(tools), false
+	select {
+	case w.wake <- struct{}{}: // answer now: a job may be waiting on it
+	default:
+	}
+}
+
+// onPath is the names found as executables on this worker's PATH.
+func onPath(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if strings.ContainsRune(n, filepath.Separator) {
+			continue // a tool is a name on PATH, never a path
+		}
+		if _, err := exec.LookPath(n); err == nil {
+			out = append(out, n)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // apply carries out a reply. Every directive is idempotent by Ref.
 func (w *worker) apply(reply contract.CheckinReply) {
 	w.mu.Lock()
@@ -455,6 +508,10 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 			log.Printf("worker: inventory: %v", err)
 			return
 		}
+		w.mu.Lock()
+		asked := slices.Clone(w.toolsAsked)
+		w.mu.Unlock()
+		inv.Tools = onPath(asked)
 		w.mu.Lock()
 		w.inventory, w.sentInv = inv, false
 		w.mu.Unlock()

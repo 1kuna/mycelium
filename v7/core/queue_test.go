@@ -722,7 +722,7 @@ func TestPolicyRevisionAndLedger(t *testing.T) {
 	}
 	j := e.submit(spec("x"))
 	e.q.Cancel(e.ctx, j.ID)
-	page, err := e.q.Ledger(e.ctx, j.ID, 0, 0, 10)
+	page, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 10)
 	if err != nil || len(page.Entries) < 2 || page.Entries[len(page.Entries)-1].State != string(contract.StateCancelled) {
 		t.Fatalf("%+v %v", page, err)
 	}

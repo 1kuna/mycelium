@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,24 +48,136 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 // as checkpoints/JOB/generation-N/... with checkpoint.json (the accepted
 // FileCheckpoint) written last. The NAS is never required: the store stays
 // the authority, and the mirror is a second copy for recovery.
+//
+// A NAS operation can block in the kernel for as long as the mount hangs,
+// and nothing can interrupt it. So the mirror runs alone in its own loop,
+// holds no lock any other work takes while it waits on the NAS, and says
+// in status when it stops making progress or keeps failing.
 type Mirror struct {
-	b    contract.Blobs
-	root string
-	mu   sync.Mutex
-	done map[string]int64 // job -> generation known mirrored
+	b     contract.Blobs
+	root  string
+	clock contract.Clock
+	pass  sync.Mutex       // one pass at a time; held across NAS I/O
+	done  map[string]int64 // job -> generation known mirrored; under pass
+
+	mu       sync.Mutex // the health below; never held across NAS I/O
+	running  bool       // a pass is under way
+	progress time.Time  // the running pass started, or last read a byte
+	failing  time.Time  // the first pass of the current failing run; zero once a pass succeeds
 }
 
+// mirrorStuckAfter is how long a pass may move no byte before status calls
+// the mirror stuck. A LAN NAS that moves nothing for a minute is hung, not
+// slow, and a false alarm costs only a status line.
+const mirrorStuckAfter = time.Minute
+
+// mirrorRetry spaces passes after a failed one. The mirror is a recovery
+// copy beside the authoritative store, so a minute's delay loses nothing,
+// and each retry costs one walk of the accepted checkpoints.
+const mirrorRetry = time.Minute
+
 // NewMirror mirrors into nasRoot.
-func NewMirror(b contract.Blobs, nasRoot string) *Mirror {
-	return &Mirror{b: b, root: nasRoot, done: map[string]int64{}}
+func NewMirror(b contract.Blobs, nasRoot string, clock contract.Clock) *Mirror {
+	return &Mirror{b: b, root: nasRoot, clock: clock, done: map[string]int64{}}
+}
+
+// Run mirrors at start, after each committed job change, and mirrorRetry
+// after a failed pass, until ctx ends. A failure is logged and shown in
+// status (Alerts); it never ends the loop. While a pass is blocked on the
+// NAS, job changes wait in the queue's event log and are mirrored by the
+// next pass: no second NAS write is started while one hangs.
+func (m *Mirror) Run(ctx context.Context, q contract.Queue) error {
+	v, err := q.View(ctx)
+	if err != nil {
+		return err
+	}
+	events, err := q.Events(ctx, v.Seq)
+	if err != nil {
+		return err
+	}
+	for {
+		var retry <-chan time.Time
+		if err := m.Pass(ctx, v); err != nil && ctx.Err() == nil {
+			log.Printf("queue: checkpoint mirror: %v", err)
+			retry = m.clock.After(mirrorRetry)
+		}
+		for changed := false; !changed; {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-retry:
+				changed = true
+			case e, ok := <-events:
+				if !ok {
+					return nil
+				}
+				changed = e.Kind == "job"
+			}
+		}
+		for drained := false; !drained; { // one pass for a burst of changes
+			select {
+			case _, ok := <-events:
+				drained = !ok
+			default:
+				drained = true
+			}
+		}
+		if v, err = q.View(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+// Alerts is the mirror's health at now, for the queue's status: stuck when
+// a pass has moved nothing for mirrorStuckAfter, failing while passes fail.
+func (m *Mirror) Alerts(now time.Time) []contract.Alert {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []contract.Alert
+	if m.running && now.Sub(m.progress) >= mirrorStuckAfter {
+		out = append(out, contract.Alert{Code: "checkpoint_mirror_stuck", Owner: contract.OwnerOperator, Since: m.progress,
+			Text: "the NAS checkpoint mirror has moved nothing since " + m.progress.UTC().Format(time.RFC3339) +
+				"; the queue's own copy serves every resume, and the mirror retries once the NAS answers"})
+	}
+	if !m.failing.IsZero() {
+		out = append(out, contract.Alert{Code: "checkpoint_mirror_failing", Owner: contract.OwnerOperator, Since: m.failing,
+			Text: "NAS checkpoint mirror writes fail; the queue's own copy serves every resume, and the mirror retries every minute"})
+	}
+	return out
+}
+
+func (m *Mirror) moved() {
+	m.mu.Lock()
+	m.progress = m.clock.Now()
+	m.mu.Unlock()
 }
 
 // Pass mirrors every newer accepted checkpoint in v, and removes the
 // folder of a job whose retained files expired. It reads the store and
 // writes the NAS, so it runs beside the queue, never under its lock.
 func (m *Mirror) Pass(ctx context.Context, v contract.View) error {
+	m.pass.Lock()
+	defer m.pass.Unlock()
+	m.mu.Lock()
+	m.running, m.progress = true, m.clock.Now()
+	m.mu.Unlock()
+	err := m.passLocked(ctx, v)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.running = false
+	switch {
+	case err == nil:
+		m.failing = time.Time{}
+	case m.failing.IsZero() && ctx.Err() == nil:
+		m.failing = m.clock.Now()
+	}
+	return err
+}
+
+func (m *Mirror) passLocked(ctx context.Context, v contract.View) error {
 	var errs []error
 	for _, j := range v.Jobs {
 		if ctx.Err() != nil {
@@ -86,6 +200,7 @@ func (m *Mirror) Pass(ctx context.Context, v contract.View) error {
 		if err := m.mirror(ctx, dir, j.ID, *j.ResumeFiles); err != nil {
 			errs = append(errs, err)
 		}
+		m.moved()
 	}
 	return errors.Join(errs...)
 }
@@ -114,7 +229,7 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		if err != nil {
 			return err
 		}
-		err = copyVerified(r, dest, ref)
+		err = copyVerified(progressReader{r, m.moved}, dest, ref)
 		r.Close()
 		if err != nil {
 			return err
@@ -133,4 +248,17 @@ func (m *Mirror) mirror(ctx context.Context, dir, job string, cp contract.FileCh
 		}
 	}
 	return nil
+}
+
+// progressReader marks progress on every read: io.Copy reads only after
+// its last write returned, so a hung NAS write stops the marks.
+type progressReader struct {
+	r     io.Reader
+	moved func()
+}
+
+func (p progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.moved()
+	return n, err
 }
