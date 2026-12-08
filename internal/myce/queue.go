@@ -2129,6 +2129,7 @@ func (q *Queue) markStarted(j *Job) {
 		// monotonic reading. Use that same clock domain for start latency.
 		now := q.clock.Now().Round(0)
 		j.StartedAt = &now
+		j.StagingRoomRefusal = nil // Its inputs are staged.
 		// The resume has its place back. An assignment refused before it
 		// started keeps it.
 		j.MaintenanceResume = nil

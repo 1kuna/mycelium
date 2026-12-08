@@ -25,6 +25,7 @@ type DiskNeeds struct {
 // cached yet.
 type diskWork struct {
 	scratch, output, spool, checkpoint, environment, modelSnapshots uint64
+	refusedStaging                                                  uint64
 	scratchSource                                                   string
 	useHints                                                        bool
 	measured                                                        bool
@@ -81,7 +82,47 @@ func (q *Queue) diskWork(j *Job, m *Machine) diskWork {
 		}
 	}
 	w.modelSnapshots = q.uncachedSnapshotBytes(j, m)
+	if r := j.StagingRoomRefusal; r != nil && r.Host == hostID(m) {
+		w.refusedStaging = r.RequiredBytes
+	}
 	return w
+}
+
+// stagingRoomRefusal is a worker's refusal to stage this job for want of room:
+// the bytes that admission still needed (its remaining need, after reclaiming
+// what it could), and its cache-volume reading then. Placement on that host charges those bytes and
+// waits for a newer reading, so a retry rests on measured room rather than a
+// timer, and the disk demand asks the worker to free them.
+type stagingRoomRefusal struct {
+	Host          string    `json:"host"`
+	Session       string    `json:"session"`
+	SampledAt     time.Time `json:"sampled_at"`
+	RequiredBytes uint64    `json:"required_bytes,omitempty"`
+}
+
+func (q *Queue) recordStagingRoomRefusal(j *Job, m *Machine, staging *StagingCause) {
+	q.touchJob(j.ID)
+	r := &stagingRoomRefusal{Host: hostID(m), Session: m.Session}
+	if staging != nil && staging.RequiredBytes > 0 {
+		r.RequiredBytes = uint64(staging.RequiredBytes)
+	}
+	for _, v := range m.DiskVolumes {
+		if slices.Contains(v.Roots, "file-cache") {
+			r.SampledAt = v.SampledAt
+		}
+	}
+	j.StagingRoomRefusal = r
+}
+
+func stagingRoomWaitReason(j *Job, m *Machine, v DiskVolume) string {
+	r := j.StagingRoomRefusal
+	if r == nil || r.Host != hostID(m) || !slices.Contains(v.Roots, "file-cache") {
+		return ""
+	}
+	if v.Error != "" || m.Session == r.Session && !v.SampledAt.After(r.SampledAt) {
+		return fmt.Sprintf("disk_headroom: waiting for a disk reading newer than the worker's staging refusal (required=%d bytes)", r.RequiredBytes)
+	}
+	return ""
 }
 
 // Compare only live disk room. A hint never participates in a hold or
@@ -223,6 +264,7 @@ const (
 	diskCheckpoint
 	diskEnvironment
 	diskSnapshots
+	diskRefusedStaging
 	diskChargeCount
 )
 
@@ -259,15 +301,16 @@ func (d diskDemand) detail(work diskWork) string {
 		scratch = "scratch from accepted family peaks and measured margin"
 	}
 	labels := [diskChargeCount]string{
-		diskStagedFiles:  "staged inputs (manifest or disk.input_bytes)",
-		diskCachedFiles:  "file-cache input copies",
-		diskSharedInputs: "uncached shared inputs",
-		diskOutput:       "outputs (manifest or disk.output_bytes)",
-		diskScratch:      scratch,
-		diskSpool:        "output spool copy",
-		diskCheckpoint:   "checkpoints (manifest or disk.checkpoint_bytes)",
-		diskEnvironment:  "measured uncached environment",
-		diskSnapshots:    "measured uncached model snapshots",
+		diskStagedFiles:    "staged inputs (manifest or disk.input_bytes)",
+		diskCachedFiles:    "file-cache input copies",
+		diskSharedInputs:   "uncached shared inputs",
+		diskOutput:         "outputs (manifest or disk.output_bytes)",
+		diskScratch:        scratch,
+		diskSpool:          "output spool copy",
+		diskCheckpoint:     "checkpoints (manifest or disk.checkpoint_bytes)",
+		diskEnvironment:    "measured uncached environment",
+		diskSnapshots:      "measured uncached model snapshots",
+		diskRefusedStaging: "room the refused staging still needed",
 	}
 	var parts []string
 	for charge, bytes := range d {
@@ -337,6 +380,12 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 				if input.Archive != "" && input.SizeBytes > 0 {
 					demand.add(diskSharedInputs, uint64(input.SizeBytes))
 				}
+			}
+			// The worker's refusal is a floor under what this volume must hold.
+			known := addDiskBytes(addDiskBytes(demand[diskCachedFiles], demand[diskSharedInputs]), demand[diskSnapshots])
+			if work.refusedStaging > known {
+				relevant = true
+				demand.add(diskRefusedStaging, work.refusedStaging-known)
 			}
 		case "checkpoint":
 			if j.Spec.ephemeral() || localCheckpoint {
@@ -435,6 +484,9 @@ func (q *Queue) diskHeadroomReason(j *Job, m *Machine) string {
 		}
 		v = q.currentDiskVolume(v, m.DiskReceivedAt)
 		if reason := payloadDiskWaitReason(j, m, v); reason != "" {
+			return reason + demand.detail(work)
+		}
+		if reason := stagingRoomWaitReason(j, m, v); reason != "" {
 			return reason + demand.detail(work)
 		}
 		if reason := diskVolumeReason(m, v, demand.total()); reason != "" {

@@ -199,7 +199,7 @@ type ServiceConfig struct {
 	EnvironmentCache       string    `json:"environment_cache"`
 	FileCacheBytes         int64     `json:"file_cache_bytes,omitempty"`
 	FileCacheBytesExplicit bool      `json:"file_cache_bytes_explicit,omitempty"`
-	ModelCacheBytes        int64     `json:"model_cache_bytes"`
+	ModelCacheBytes        int64     `json:"model_cache_bytes,omitempty"` // Retired; read for one release so saved configs still decode.
 	EnvironmentCacheBytes  int64     `json:"environment_cache_bytes"`
 	Binary                 string    `json:"binary"`
 	Credentials            string    `json:"credentials"`
@@ -255,7 +255,6 @@ func PlanInstall(role, home, root, nas, queue, name string, d Detection, account
 	c.ModelCache = filepath.Join(c.State, "model-cache")
 	c.EnvironmentCache = filepath.Join(c.State, "environment-cache")
 	c.FileCacheBytes = 0
-	c.ModelCacheBytes = 100 * 1024 * 1024 * 1024
 	c.EnvironmentCacheBytes = 20 * 1024 * 1024 * 1024
 	c.Checkpoints = filepath.Join(nas, "mycelium", "checkpoints")
 	c.ModelRoot = filepath.Join(nas, "mycelium", "models")
@@ -781,7 +780,7 @@ func (c ServiceConfig) Args() []string {
 		// automatic port in systemd's argv that can become stale after fallback.
 		args = append(args, "--service-config", c.Config)
 	} else {
-		args = []string{"join", "--memory-swap-max-bytes", strconv.FormatInt(c.MemorySwapMaxBytes, 10), "--name", c.Name, "--gpu", c.Detection.Platform, "--state-dir", c.State, "--checkpoint-root", c.Checkpoints, "--job-file-root", c.NAS, "--model-root", c.ModelRoot, "--model-cache", c.ModelCache, "--model-cache-bytes", strconv.FormatInt(c.ModelCacheBytes, 10), "--environment-root", c.EnvironmentRoot, "--environment-cache", c.EnvironmentCache, "--environment-cache-bytes", strconv.FormatInt(c.EnvironmentCacheBytes, 10)}
+		args = []string{"join", "--memory-swap-max-bytes", strconv.FormatInt(c.MemorySwapMaxBytes, 10), "--name", c.Name, "--gpu", c.Detection.Platform, "--state-dir", c.State, "--checkpoint-root", c.Checkpoints, "--job-file-root", c.NAS, "--model-root", c.ModelRoot, "--model-cache", c.ModelCache, "--environment-root", c.EnvironmentRoot, "--environment-cache", c.EnvironmentCache, "--environment-cache-bytes", strconv.FormatInt(c.EnvironmentCacheBytes, 10)}
 	}
 	if c.Role == "worker" {
 		if c.SecretRoot != "" {
