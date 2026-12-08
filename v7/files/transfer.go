@@ -1,0 +1,431 @@
+package files
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Timing evidence for one transfer, after RFC 6298 and Karn's algorithm, as
+// the Python client does: a request that makes no progress for its window is
+// abandoned; the window is four times the slowest answered request, at least
+// TCP's one-second minimum retransmission period, and doubles with each
+// abandonment until a request is answered, up to TCP's 60-second maximum.
+// There is no deadline on a transfer that keeps moving.
+const (
+	recoveryPeriod = time.Second
+	maxRetransmit  = 60 * time.Second
+)
+
+type transfer struct {
+	base  string
+	token string
+	hc    *http.Client
+}
+
+// NewTransfer returns the client- and worker-side transfer over a queue's
+// file routes, authenticating with token. hc nil uses http.DefaultClient.
+func NewTransfer(base, token string, hc *http.Client) contract.Transfer {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	return &transfer{base: strings.TrimRight(base, "/"), token: token, hc: hc}
+}
+
+// pace is one Put or Get's evidence: answered service time, abandonments,
+// and consecutive failures with no progress between them.
+type pace struct {
+	service   time.Duration
+	abandoned int
+	failures  int
+}
+
+func (p *pace) window() time.Duration {
+	w := max(recoveryPeriod, 4*p.service)
+	b := w
+	for i := 0; i < p.abandoned && b < maxRetransmit; i++ {
+		b *= 2
+	}
+	return max(w, min(b, maxRetransmit))
+}
+
+// wait pauses before retrying a failure that made no progress: Retry-After
+// when the queue sent one, else one recovery period doubling per failure.
+func (p *pace) wait(ctx context.Context, err error) error {
+	p.failures++
+	d := recoveryPeriod << min(p.failures-1, 6)
+	var api *contract.APIError
+	if errors.As(err, &api) && api.RetryAfter > 0 {
+		d = api.RetryAfter
+	}
+	select {
+	case <-time.After(min(d, maxRetransmit)):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// errStalled: no bytes moved for the request's window.
+var errStalled = errors.New("file transfer made no progress")
+
+// errPending: neither the session nor the blob exists; start the upload again.
+var errPending = errors.New("upload session is missing and the file is not stored")
+
+func retryable(err error) bool {
+	var api *contract.APIError
+	if errors.As(err, &api) {
+		switch api.Status {
+		case 408, 409, 423, 429, 500, 502, 503, 504, http.StatusInsufficientStorage:
+			return true
+		}
+		return false
+	}
+	return !errors.Is(err, ErrIntegrity) && !errors.Is(err, os.ErrNotExist)
+}
+
+// do runs one request under a progress watchdog. The watchdog cancels the
+// request when neither body moves for the window; tick, called on every
+// body read, restarts it.
+func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	window := p.window()
+	timer := time.AfterFunc(window, func() { cancel(errStalled) })
+	tick := func() { timer.Reset(window) }
+	if body != nil {
+		body = &ticker{r: body, tick: tick}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, t.base+path, body)
+	if err != nil {
+		timer.Stop()
+		cancel(nil)
+		return nil, nil, err
+	}
+	if body != nil {
+		req.ContentLength = size
+	}
+	req.Header.Set("Authorization", "Bearer "+t.token)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	started := time.Now()
+	res, err := t.hc.Do(req)
+	if err != nil {
+		timer.Stop()
+		if context.Cause(ctx) == errStalled {
+			p.abandoned++
+			err = errStalled
+		}
+		cancel(nil)
+		return nil, nil, err
+	}
+	if body == nil {
+		p.service = max(p.service, time.Since(started))
+	}
+	p.abandoned = 0
+	tick()
+	res.Body = &tickReadCloser{ReadCloser: res.Body, tick: tick}
+	done := func() {
+		timer.Stop()
+		res.Body.Close()
+		cancel(nil)
+	}
+	return res, done, nil
+}
+
+type ticker struct {
+	r    io.Reader
+	tick func()
+}
+
+func (t *ticker) Read(b []byte) (int, error) {
+	n, err := t.r.Read(b)
+	if n > 0 {
+		t.tick()
+	}
+	return n, err
+}
+
+type tickReadCloser struct {
+	io.ReadCloser
+	tick func()
+}
+
+func (t *tickReadCloser) Read(b []byte) (int, error) {
+	n, err := t.ReadCloser.Read(b)
+	if n > 0 {
+		t.tick()
+	}
+	return n, err
+}
+
+// apiError reads an error reply into its typed form.
+func apiError(res *http.Response) error {
+	e := &contract.APIError{Status: res.StatusCode}
+	var body struct {
+		Code    string `json:"code"`
+		Message string `json:"error"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&body) == nil {
+		e.Code, e.Message = body.Code, body.Message
+	}
+	if e.Code == "" {
+		e.Code = "request_failed"
+	}
+	if s, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && s > 0 {
+		e.RetryAfter = time.Duration(s) * time.Second
+	}
+	return e
+}
+
+// ---- Put ------------------------------------------------------------------
+
+// Put uploads the file at path unless the queue already stores its bytes,
+// resuming from the queue's accepted offset after any cut, and returns the
+// identity the queue verified.
+func (t *transfer) Put(ctx context.Context, path string) (contract.FileRef, error) {
+	ref, err := hashFile(path)
+	if err != nil {
+		return ref, err
+	}
+	p := &pace{}
+	accepted := int64(-1)
+	for {
+		offset, err := t.send(ctx, p, path, ref)
+		if err == nil {
+			return ref, nil
+		}
+		if ctx.Err() != nil {
+			return ref, ctx.Err()
+		}
+		if !retryable(err) {
+			return ref, err
+		}
+		if offset > accepted {
+			accepted, p.failures = offset, 0 // progress: retry at once
+			continue
+		}
+		if err := p.wait(ctx, err); err != nil {
+			return ref, err
+		}
+	}
+}
+
+// send runs one upload attempt and returns the offset the queue had
+// accepted when it began sending.
+func (t *transfer) send(ctx context.Context, p *pace, path string, ref contract.FileRef) (int64, error) {
+	if ok, err := t.stored(ctx, p, ref); err != nil || ok {
+		return ref.SizeBytes, err
+	}
+	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
+	tus := map[string]string{"Tus-Resumable": tusVersion}
+	res, done, err := t.do(ctx, p, http.MethodPost, uploadsPath, nil, 0, map[string]string{
+		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": meta,
+	})
+	if err != nil {
+		return -1, err
+	}
+	if res.StatusCode != http.StatusCreated {
+		err := apiError(res)
+		done()
+		return -1, err
+	}
+	placed := res.Header.Get(verifiedHead) == ref.SHA256
+	done()
+	if placed {
+		return ref.SizeBytes, nil
+	}
+	res, done, err = t.do(ctx, p, http.MethodHead, uploadsPath+ref.SHA256, nil, 0, tus)
+	if err != nil {
+		return -1, err
+	}
+	if res.StatusCode == http.StatusNotFound {
+		done()
+		// The bytes were already stored when we created, or a concurrent
+		// sender just placed them.
+		if ok, err := t.stored(ctx, p, ref); err != nil || ok {
+			return ref.SizeBytes, err
+		}
+		return -1, errPending
+	}
+	if res.StatusCode != http.StatusOK {
+		err := apiError(res)
+		done()
+		return -1, err
+	}
+	offset, err1 := strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
+	length, err2 := strconv.ParseInt(res.Header.Get("Upload-Length"), 10, 64)
+	done()
+	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
+		return -1, fmt.Errorf("invalid upload offset")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return offset, err
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return offset, err
+	}
+	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.LimitReader(f, ref.SizeBytes-offset), ref.SizeBytes-offset, map[string]string{
+		"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent,
+	})
+	if err != nil {
+		return offset, err
+	}
+	defer done()
+	if res.StatusCode != http.StatusNoContent {
+		return offset, apiError(res)
+	}
+	if res.Header.Get(verifiedHead) == ref.SHA256 {
+		return ref.SizeBytes, nil
+	}
+	if ok, err := t.stored(ctx, p, ref); err != nil || ok {
+		return ref.SizeBytes, err
+	}
+	return offset, errPending
+}
+
+// stored asks whether the queue holds the exact bytes.
+func (t *transfer) stored(ctx context.Context, p *pace, ref contract.FileRef) (bool, error) {
+	res, done, err := t.do(ctx, p, http.MethodHead, blobsPath+ref.SHA256, nil, 0, nil)
+	if err != nil {
+		return false, err
+	}
+	defer done()
+	switch res.StatusCode {
+	case http.StatusOK:
+		if res.ContentLength != ref.SizeBytes || res.Header.Get("ETag") != `"`+ref.SHA256+`"` {
+			return false, ErrIntegrity
+		}
+		return true, nil
+	case http.StatusNotFound, http.StatusGone:
+		return false, nil
+	}
+	return false, apiError(res)
+}
+
+// ---- Get ------------------------------------------------------------------
+
+// Get downloads ref to dest, resuming a partial download with Range and
+// verifying size and SHA-256 before dest appears.
+func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) error {
+	if !validRef(ref) {
+		return ErrIntegrity
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	part := dest + ".myce-part"
+	p := &pace{}
+	fresh := false
+	for {
+		got, err := t.fetch(ctx, p, ref, part)
+		if err == nil {
+			err = verifyPart(part, ref)
+			if err == nil {
+				return os.Rename(part, dest)
+			}
+			os.Remove(part)
+			if fresh {
+				return err
+			}
+			fresh = true // a resumed prefix may be the bad part: once more from zero
+			continue
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !retryable(err) {
+			return err
+		}
+		if got {
+			p.failures = 0
+			continue
+		}
+		if err := p.wait(ctx, err); err != nil {
+			return err
+		}
+	}
+}
+
+// fetch appends the rest of the blob to part and reports whether any byte
+// arrived.
+func (t *transfer) fetch(ctx context.Context, p *pace, ref contract.FileRef, part string) (bool, error) {
+	f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	offset := info.Size()
+	if offset > ref.SizeBytes {
+		offset = 0
+	}
+	if offset == ref.SizeBytes {
+		return false, nil
+	}
+	headers := map[string]string{}
+	if offset > 0 {
+		headers["Range"] = "bytes=" + strconv.FormatInt(offset, 10) + "-"
+	}
+	res, done, err := t.do(ctx, p, http.MethodGet, blobsPath+ref.SHA256, nil, 0, headers)
+	if err != nil {
+		return false, err
+	}
+	defer done()
+	switch {
+	case res.StatusCode == http.StatusPartialContent && offset > 0:
+	case res.StatusCode == http.StatusOK:
+		offset = 0
+	default:
+		return false, apiError(res)
+	}
+	if etag := res.Header.Get("ETag"); etag != "" && etag != `"`+ref.SHA256+`"` {
+		return false, ErrIntegrity
+	}
+	if err := f.Truncate(offset); err != nil {
+		return false, err
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return false, err
+	}
+	n, err := io.Copy(f, io.LimitReader(res.Body, ref.SizeBytes-offset))
+	if err == nil {
+		err = f.Sync()
+	}
+	return n > 0, err
+}
+
+func verifyPart(path string, ref contract.FileRef) error {
+	got, err := hashFile(path)
+	if err != nil {
+		return err
+	}
+	if got != ref {
+		return ErrIntegrity
+	}
+	return nil
+}
+
+// sha256Hex is the digest of data.
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
