@@ -42,10 +42,11 @@ func (p *scriptedProc) Custody() contract.Custody { return contract.Custody{Lead
 func (p *scriptedProc) Done() <-chan contract.Exit {
 	return p.done
 }
-func (p *scriptedProc) Terminate() error { return nil }
-func (p *scriptedProc) Kill() error      { p.end(137); return nil }
-func (p *scriptedProc) Freeze() error    { return nil }
-func (p *scriptedProc) Thaw(bool) error  { return nil }
+func (p *scriptedProc) Terminate() error           { return nil }
+func (p *scriptedProc) Kill() error                { p.end(137); return nil }
+func (p *scriptedProc) Freeze() error              { return nil }
+func (p *scriptedProc) Thaw(bool) error            { return nil }
+func (p *scriptedProc) Started() (time.Time, bool) { return time.Time{}, false }
 func (p *scriptedProc) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{}, nil
 }

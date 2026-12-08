@@ -109,10 +109,16 @@ func (s *spool) next() ([]byte, error) {
 	return buf, nil
 }
 
-// advance records n more bytes as delivered. Caller holds s.send.
-func (s *spool) advance(n int) error {
+// advance records n more bytes as delivered. The queue has them, so the
+// offset moves whatever happens on disk. The file beside the spool only
+// lets a restarted worker carry on from there; a failed write (scratch
+// full) is retried by the next advance, which writes the whole offset, and
+// at worst a restart sends some lines twice. Caller holds s.send.
+func (s *spool) advance(n int) {
 	s.sent += int64(n)
-	return writeAtomic(s.sentPath, []byte(strconv.FormatInt(s.sent, 10)))
+	if err := writeAtomic(s.sentPath, []byte(strconv.FormatInt(s.sent, 10))); err != nil {
+		log.Printf("worker: log spool: sent offset: %v", err)
+	}
 }
 
 // flushAttempt sends the attempt's unsent output: one chunk, or everything
@@ -131,9 +137,7 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 		if err := w.cfg.API.AppendLogs(ctx, batch); err != nil {
 			return err
 		}
-		if err := s.advance(len(chunk)); err != nil {
-			return err
-		}
+		s.advance(len(chunk))
 		if !all {
 			return nil
 		}
@@ -141,7 +145,9 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 }
 
 // flushLogs sends one chunk per held attempt after a check-in got through.
-// A refused chunk means the queue no longer owns the attempt: let it go.
+// A refused chunk means the queue no longer owns the attempt: let it go. A
+// local spool error is the worker's own bookkeeping: the logs wait for the
+// next flush and the attempt carries on.
 func (w *worker) flushLogs(ctx context.Context) {
 	w.mu.Lock()
 	var held []*attempt
@@ -155,11 +161,13 @@ func (w *worker) flushLogs(ctx context.Context) {
 		err := w.flushAttempt(a.ctx, a, false)
 		switch {
 		case err == nil, a.ctx.Err() != nil, ctx.Err() != nil:
-		case !retryable(err):
+		case refused(err):
 			w.giveUp(a, "logs", err)
-		default:
+		case retryable(err):
 			log.Printf("worker: %v: logs: %v", a.ref, err)
 			return // offline again: the rest wait for the next check-in
+		default:
+			log.Printf("worker: %v: log spool: %v", a.ref, err)
 		}
 	}
 }

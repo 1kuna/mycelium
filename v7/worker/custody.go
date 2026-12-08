@@ -173,7 +173,9 @@ func (w *worker) recover(ctx context.Context) error {
 		}
 		w.prevSession = rec.Session
 		a := w.newAttempt(rec.Launch, rec)
-		a.started = true
+		if rec.Result != nil {
+			a.mainAt = rec.Result.StartedAt
+		}
 		if a.spool = sp; sp == nil {
 			if a.spool, err = openSpool(rec.Dirs.Root); err != nil {
 				return err

@@ -82,6 +82,36 @@ type Spec struct {
 	Advanced *Advanced `json:"advanced,omitempty" yaml:"advanced,omitempty"`
 }
 
+// public keeps the spec fields r6.77's status projection kept: identity,
+// scheduling and placement, and an extension check's work and timeout.
+// Everything else is in SpecOmitted.
+func (s Spec) public() Spec {
+	p := Spec{Name: s.Name, Project: s.Project, Priority: s.Priority, Class: s.Class, SubmissionKey: s.SubmissionKey,
+		Needs: s.Needs, Logs: s.Logs, Deadline: s.Deadline, Resumable: s.Resumable, Preemptible: s.Preemptible,
+		StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines,
+		Workload: s.Workload, AuthoringOrigin: s.AuthoringOrigin}
+	var check map[string]json.RawMessage
+	if json.Unmarshal(s.ExtensionCheck, &check) == nil && check != nil {
+		kept := map[string]json.RawMessage{}
+		for _, k := range []string{"work", "timeout"} {
+			if v, ok := check[k]; ok {
+				kept[k] = v
+			}
+		}
+		p.ExtensionCheck, _ = json.Marshal(kept)
+	}
+	return p
+}
+
+// SpecOmitted is every spec path a reply never carries (public), sorted.
+var SpecOmitted = []string{
+	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_policy", "diagnostics", "disk", "environment",
+	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
+	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
+	"prepare_source", "profile_memory", "reason", "require_target", "requirement_reasons", "resume_compatibility",
+	"run", "shared_inputs", "size_hint", "supersedes", "targets", "wall_time", "worker_data",
+}
+
 type RunSpec struct {
 	Command  []string          `json:"command" yaml:"command"`
 	Workdir  string            `json:"workdir,omitempty" yaml:"workdir,omitempty"`
