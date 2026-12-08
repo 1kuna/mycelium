@@ -254,12 +254,7 @@ func (t *transfer) send(ctx context.Context, p *pace, path string, ref contract.
 	}
 	if res.StatusCode == http.StatusNotFound {
 		done()
-		// The bytes were already stored when we created, or a concurrent
-		// sender just placed them.
-		if ok, err := t.stored(ctx, p, ref); err != nil || ok {
-			return ref.SizeBytes, err
-		}
-		return -1, errPending
+		return t.sessionGone(ctx, p, ref, -1)
 	}
 	if res.StatusCode != http.StatusOK {
 		err := apiError(res)
@@ -287,12 +282,23 @@ func (t *transfer) send(ctx context.Context, p *pace, path string, ref contract.
 		return offset, err
 	}
 	defer done()
+	if res.StatusCode == http.StatusNotFound {
+		return t.sessionGone(ctx, p, ref, offset)
+	}
 	if res.StatusCode != http.StatusNoContent {
 		return offset, apiError(res)
 	}
 	if res.Header.Get(verifiedHead) == ref.SHA256 {
 		return ref.SizeBytes, nil
 	}
+	return t.sessionGone(ctx, p, ref, offset)
+}
+
+// sessionGone settles an upload whose session ended under this sender:
+// sessions are keyed by digest, so a concurrent sender of the same bytes
+// finishes and removes the session this one was appending to. The bytes are
+// then stored; otherwise the upload starts again.
+func (t *transfer) sessionGone(ctx context.Context, p *pace, ref contract.FileRef, offset int64) (int64, error) {
 	if ok, err := t.stored(ctx, p, ref); err != nil || ok {
 		return ref.SizeBytes, err
 	}
