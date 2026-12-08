@@ -1,0 +1,273 @@
+// Command cutover imports an r6.77 export into a fresh v7 queue state root
+// and checks it (docs/v7/cutover.md). scripts/v7-cutover.sh builds and runs
+// it on the queue host; it is not part of the myce binary.
+//
+//	cutover -dump DUMP -summary SUMMARY -files R677_FILE_STORE -root V7_QUEUE_STATE [-check-only]
+//
+// It prints counts and IDs, never file contents or credentials, and writes
+// ROOT/../cutover-report.json (0600) and the expected job list beside it.
+// Exit 0: imported and checked. Exit 1: an error or a count mismatch.
+// Exit 3: a production blocker (a production job running or due within the
+// hour, or on a retired format): wait for it and run again.
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/cutover"
+)
+
+type job struct {
+	Kind  string            `json:"kind"`
+	ID    string            `json:"id"`
+	State contract.JobState `json:"state"`
+	Spec  struct {
+		Class       string     `json:"class"`
+		Priority    string     `json:"priority"`
+		StartBy     *time.Time `json:"start_by"`
+		StartWindow string     `json:"start_window"`
+	} `json:"spec"`
+	Queued  time.Time  `json:"queued"`
+	StartBy *time.Time `json:"start_by"`
+	Pause   *struct{}  `json:"pause"`
+}
+
+func (j job) production() bool {
+	return j.Spec.Class == "production" || j.Spec.Priority == "production"
+}
+
+func (j job) terminal() bool {
+	switch j.State {
+	case "succeeded", "failed", "cancelled":
+		return true
+	}
+	return false
+}
+
+// due is when a queued production job must start, if it says.
+func (j job) due() *time.Time {
+	if j.StartBy != nil {
+		return j.StartBy
+	}
+	if j.Spec.StartBy != nil {
+		return j.Spec.StartBy
+	}
+	if d, err := time.ParseDuration(j.Spec.StartWindow); err == nil && d > 0 {
+		t := j.Queued.Add(d)
+		return &t
+	}
+	return nil
+}
+
+type summary struct {
+	Exported     map[string]int `json:"exported"`
+	Machines     int            `json:"machines"`
+	Extensions   int            `json:"extensions"`
+	Parity       int            `json:"parity"`
+	Receivers    int            `json:"receivers"`
+	Observations int            `json:"observations"`
+	Submissions  map[string]int `json:"submissions"`
+}
+
+func main() {
+	dump := flag.String("dump", "", "dump.jsonl from the export overlay")
+	sumPath := flag.String("summary", "", "export-summary.json from the export overlay")
+	files := flag.String("files", "", "the r6.77 queue file store (holds blobs/)")
+	root := flag.String("root", "", "the fresh v7 queue state root (queue.db and blobs go here)")
+	checkOnly := flag.Bool("check-only", false, "dry run: import, check and report, then the caller discards root")
+	window := flag.Duration("window", time.Hour, "a production job due within this long blocks the cutover")
+	flag.Parse()
+	if *dump == "" || *sumPath == "" || *files == "" || *root == "" {
+		flag.Usage()
+		os.Exit(2)
+	}
+	code, err := run(*dump, *sumPath, *files, *root, *window, *checkOnly)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cutover:", err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func run(dump, sumPath, files, root string, window time.Duration, checkOnly bool) (int, error) {
+	if entries, err := os.ReadDir(root); err == nil && len(entries) > 0 {
+		return 1, fmt.Errorf("%s is not empty", root)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return 1, err
+	}
+	jobs, err := readJobs(dump)
+	if err != nil {
+		return 1, err
+	}
+	start := time.Now()
+	rep, err := cutover.Import(dump, filepath.Join(root, "queue.db"), contract.SystemClock{})
+	if err != nil {
+		return 1, err
+	}
+	imported := time.Since(start)
+	if err := cutover.CopyBlobs(&rep, files, root); err != nil {
+		return 1, err
+	}
+	copied := time.Since(start) - imported
+	if err := os.WriteFile(filepath.Join(root, ".myce-format"), []byte(contract.StateFormat+"\n"), 0o600); err != nil {
+		return 1, err
+	}
+
+	var sum summary
+	raw, err := os.ReadFile(sumPath)
+	if err == nil {
+		err = json.Unmarshal(raw, &sum)
+	}
+	if err != nil {
+		return 1, fmt.Errorf("export summary: %w", err)
+	}
+	fmt.Printf("snapshot %s from %s; import %s, files %s\n", rep.Snapshot.Format(time.RFC3339), rep.Release, imported.Round(time.Millisecond), copied.Round(time.Millisecond))
+	fmt.Printf("dump lines by kind: %s\n", counts(rep.Kinds))
+	fmt.Printf("v7 jobs by state:   %s\n", counts(rep.States))
+	exported := 0
+	for _, n := range sum.Exported {
+		exported += n
+	}
+	submissions := 0
+	for _, n := range sum.Submissions {
+		submissions += n
+	}
+	var bad []string
+	for _, c := range []struct {
+		what      string
+		r677, got int
+	}{
+		{"jobs", exported, rep.Kinds["job"]}, {"machines", sum.Machines, rep.Kinds["machine"]},
+		{"extensions", sum.Extensions, rep.Kinds["extension"]}, {"parity", sum.Parity, rep.Kinds["parity"]},
+		{"receivers", sum.Receivers, rep.Kinds["receiver"]}, {"observations", sum.Observations, rep.Kinds["observation"]},
+		{"submissions", submissions, rep.Kinds["submission"]},
+	} {
+		mark := "ok"
+		if c.r677 != c.got {
+			mark = "MISMATCH"
+			bad = append(bad, c.what)
+		}
+		fmt.Printf("  %-13s r6.77 exported %6d  v7 imported %6d  %s\n", c.what, c.r677, c.got, mark)
+	}
+	if len(rep.Requeued) > 0 {
+		fmt.Printf("requeued from running (with their accepted checkpoint): %s\n", strings.Join(rep.Requeued, " "))
+	}
+	if len(rep.Missing) > 0 {
+		fmt.Printf("file references missing from the r6.77 store: %d\n", len(rep.Missing))
+		for _, m := range rep.Missing {
+			fmt.Printf("  missing %s %d\n", m.SHA256, m.SizeBytes)
+		}
+	}
+
+	// Production blockers (spec §6.2 step 1; retired formats, §6.1 step 4).
+	byID := map[string]job{}
+	for _, j := range jobs {
+		byID[j.ID] = j
+	}
+	now := time.Now()
+	var blockers []string
+	for _, r := range rep.Retired {
+		cls := "restarts from scratch in the current format (accepted)"
+		if byID[r.ID].production() {
+			cls = "PRODUCTION: wait for it"
+			blockers = append(blockers, r.ID)
+		}
+		fmt.Printf("retired format %s (%s): %s\n", r.ID, r.Why, cls)
+	}
+	for _, j := range jobs {
+		if !j.production() || j.terminal() {
+			continue
+		}
+		switch {
+		case j.State == "running" || j.State == "stopping" || j.State == "preparing" || j.State == "starting":
+			fmt.Printf("production %s is %s: wait for it\n", j.ID, j.State)
+			blockers = append(blockers, j.ID)
+		case j.Pause == nil && j.due() != nil && j.due().Before(now.Add(window)):
+			fmt.Printf("production %s is due by %s: wait for it\n", j.ID, j.due().Format(time.RFC3339))
+			blockers = append(blockers, j.ID)
+		default:
+			fmt.Printf("production %s is %s and carries over\n", j.ID, j.State)
+		}
+	}
+
+	// The jobs v7 must hold after start: every non-terminal job, same ID.
+	expected := filepath.Join(filepath.Dir(root), "cutover-expected-jobs.txt")
+	var lines []string
+	for _, j := range jobs {
+		if !j.terminal() {
+			lines = append(lines, j.ID+" "+string(j.State))
+		}
+	}
+	slices.Sort(lines)
+	reportJSON, _ := json.MarshalIndent(rep, "", "  ")
+	if err := errors.Join(os.WriteFile(expected, []byte(strings.Join(lines, "\n")+"\n"), 0o600),
+		os.WriteFile(filepath.Join(filepath.Dir(root), "cutover-report.json"), reportJSON, 0o600)); err != nil {
+		return 1, err
+	}
+	fmt.Printf("non-terminal jobs to verify after start: %d (%s)\n", len(lines), expected)
+	if len(blockers) > 0 {
+		slices.Sort(blockers)
+		blockers = slices.Compact(blockers)
+		return 3, fmt.Errorf("production blockers: %s", strings.Join(blockers, " "))
+	}
+	if len(bad) > 0 {
+		return 1, fmt.Errorf("counts differ from r6.77's export: %s", strings.Join(bad, ", "))
+	}
+	if len(rep.Missing) > 0 && !checkOnly {
+		fmt.Println("note: missing files were already missing in r6.77; the jobs naming them fail the same way in v7")
+	}
+	return 0, nil
+}
+
+func readJobs(path string) ([]job, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var jobs []job
+	r := bufio.NewReaderSize(f, 1<<20)
+	for {
+		raw, err := r.ReadBytes('\n')
+		if len(raw) > 0 {
+			var j job
+			if err := json.Unmarshal(raw, &j); err != nil {
+				return nil, err
+			}
+			if j.Kind == "job" {
+				jobs = append(jobs, j)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return jobs, nil
+}
+
+func counts(m map[string]int) string {
+	var out []string
+	for _, k := range slices.Sorted(func(yield func(string) bool) {
+		for k := range m {
+			if !yield(k) {
+				return
+			}
+		}
+	}) {
+		out = append(out, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(out, " ")
+}

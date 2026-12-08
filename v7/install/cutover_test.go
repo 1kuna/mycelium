@@ -44,14 +44,14 @@ func TestInPlaceSwapOfPinnedWorker(t *testing.T) {
 	joining := []byte(`{"nas_identity":{"x":1},"version":1,"fingerprint":"` + pin + `","token":"` + fleetToken + `","address":"https://queue.example:7332"}`)
 	os.MkdirAll(filepath.Dir(l.Config()), 0o700)
 	os.WriteFile(l.JoiningFile(), joining, 0o600)
-	r677(t, l, map[string]any{"queue": "https://queue.example:7332", "joining_file": l.JoiningFile()})
+	r677(t, l, map[string]any{"queue": "https://queue.example:7332", "joining_file": l.JoiningFile(), "path": "/opt/tools/bin:/usr/bin:/bin"})
 
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"install", "worker", "--root", root}, &out, &errOut); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut.String())
 	}
 	cfg, err := client.ReadInstalled(l.Config())
-	if err != nil || cfg.Host != "custom-id" || cfg.Queue != "https://queue.example:7332" || cfg.JoiningFile != l.JoiningFile() || cfg.Credentials != "" {
+	if err != nil || cfg.Host != "custom-id" || cfg.Queue != "https://queue.example:7332" || cfg.JoiningFile != l.JoiningFile() || cfg.Credentials != "" || cfg.Path != "/opt/tools/bin:/usr/bin:/bin" {
 		t.Fatalf("config %+v %v", cfg, err)
 	}
 	if token, got, err := client.Authority(cfg); err != nil || token != fleetToken || got != pin {
@@ -193,9 +193,13 @@ func TestRedeemRefusesPlaintextFromTheNetwork(t *testing.T) {
 // A worker restart keeps its attempts on Linux, and a clean exit (after
 // leave) keeps the service down until it is started again.
 func TestUnitsKeepAttemptsAndHonourLeave(t *testing.T) {
-	linux := Setup{Layout: Layout{Home: "/home/u", OS: "linux", Role: "worker"}}
+	// The service runs with the PATH it was installed with (uv lives there)
+	// and r6.77's GPU library environment.
+	linux := Setup{Layout: Layout{Home: "/home/u", OS: "linux", Role: "worker"},
+		Node: contract.NodeConfig{Path: "/home/u/.local/bin:/usr/bin", UnitEnv: "/home/u/gpu.env"}}
 	unit := linux.UnitText()
-	for _, want := range []string{"KillMode=process", "DelegateSubgroup=worker", "Delegate=memory cpu", "Restart=on-failure"} {
+	for _, want := range []string{"KillMode=process", "DelegateSubgroup=worker", "Delegate=memory cpu", "Restart=on-failure",
+		`Environment="PATH=/home/u/.local/bin:/usr/bin"`, "EnvironmentFile=/home/u/gpu.env"} {
 		if !strings.Contains(unit, want) {
 			t.Errorf("linux unit lacks %s:\n%s", want, unit)
 		}
@@ -203,8 +207,9 @@ func TestUnitsKeepAttemptsAndHonourLeave(t *testing.T) {
 	if s := Plan(linux.Layout, contract.NodeConfig{}); s.Node.Slice != "myce-worker.service" {
 		t.Errorf("slice %q", s.Node.Slice)
 	}
-	mac := Setup{Layout: Layout{Home: "/Users/u", OS: "darwin", Role: "worker"}}
-	if p := mac.UnitText(); !strings.Contains(p, "<key>SuccessfulExit</key><false/>") || !strings.Contains(p, "RunAtLoad") {
+	mac := Setup{Layout: Layout{Home: "/Users/u", OS: "darwin", Role: "worker"}, Node: contract.NodeConfig{Path: "/opt/homebrew/bin:/usr/bin"}}
+	if p := mac.UnitText(); !strings.Contains(p, "<key>SuccessfulExit</key><false/>") || !strings.Contains(p, "RunAtLoad") ||
+		!strings.Contains(p, "<key>PATH</key><string>/opt/homebrew/bin:/usr/bin</string>") {
 		t.Errorf("dedicated plist:\n%s", p)
 	}
 	mac.Node.Personal = true
