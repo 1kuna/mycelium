@@ -144,7 +144,7 @@ func (x *modelSnapshotIndex) record(root string, m ModelSnapshot, s SharedInput)
 	id := snapshotIdentity(m)
 	stored := SharedInput{NAS: s.NAS, Manifest: s.Manifest}
 	if b, err := json.Marshal(modelSnapshotRecord{Snapshot: m, Input: stored}); err == nil {
-		_ = writeFileAtomic(filepath.Join(root, stored.key(), modelSnapshotRecordName(id)), b)
+		_ = writeFileAtomic(filepath.Join(root, stored.key(), modelSnapshotRecordName(id)), b, 0600, nil)
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -181,19 +181,6 @@ func (x *modelSnapshotIndex) report(ready []string) ([]string, map[string]uint64
 		}
 	}
 	return held, sizes
-}
-
-func writeFileAtomic(path string, b []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(b)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
 }
 
 // modelHub is the worker's configured hub endpoint and optional credential.

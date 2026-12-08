@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -290,7 +289,12 @@ func file(ctx context.Context, std stdio, args []string) error {
 	}
 	defer closeClient(c)
 	if args[0] == "get" {
-		return downloadNew(ctx, c, myce.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
+		if _, err := os.Lstat(f.Arg(1)); err == nil {
+			return errors.New("destination exists")
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		return c.DownloadFileAtomically(ctx, myce.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
 	}
 	if *project != "" {
 		ctx = myce.WithFileStoreSubmission(ctx, myce.Spec{Project: *project})
@@ -303,30 +307,6 @@ func file(ctx context.Context, std stdio, args []string) error {
 		return err
 	}
 	return printJSON(std.Out, ref)
-}
-
-// downloadNew resumes a verified download and publishes it under an unused name.
-func downloadNew(ctx context.Context, c myce.Client, ref myce.FileRef, dest string) error {
-	if _, err := os.Lstat(dest); err == nil {
-		return errors.New("destination exists")
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	partial := dest + ".myce-partial"
-	if err := c.DownloadFile(ctx, ref, partial); err != nil {
-		return err
-	}
-	if err := os.Link(partial, dest); err != nil {
-		return err
-	}
-	if err := os.Remove(partial); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(dest))
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func leave(ctx context.Context, std stdio, args []string) error {

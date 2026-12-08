@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -155,9 +154,9 @@ func (c Client) apiContext(ctx context.Context) (context.Context, context.Cancel
 // reads GET /api/ping; it keeps waiting while the queue releases its mutex or
 // nobody is blocked on it, and fails with QueueStalledError once the release
 // count has not moved, with callers waiting, for four of the queue's own p99
-// request periods (never less than four transport recovery periods). A queue
-// whose ping lacks progress evidence (an older release) leaves the call to the
-// owner's deadline. Opt-in: workers pace their own check-ins.
+// request periods (never less than four transport recovery periods). An
+// unanswered or unreadable ping is no progress. Opt-in: workers pace their own
+// check-ins.
 func (c Client) WithProgressWatch() Client { c.watch = true; return c }
 
 // IDs are opaque 128-bit queue identities. Never echo arbitrary header/body text.
@@ -258,8 +257,8 @@ func (c Client) callWatched(ctx context.Context, method, path string, in, out an
 	return err
 }
 
-// watchProgress returns nil when ctx ends or the queue gives no progress
-// evidence, and a QueueStalledError when the queue stopped progressing.
+// watchProgress returns nil when ctx ends, and a QueueStalledError when the
+// queue stopped progressing.
 func (c Client) watchProgress(ctx context.Context, method, path string) error {
 	clock := c.clock()
 	started := clock.Now()
@@ -276,7 +275,7 @@ func (c Client) watchProgress(ctx context.Context, method, path string) error {
 		probeStarted := clock.Now()
 		probeCtx, cancel := context.WithTimeout(ctx, window)
 		var ping struct {
-			Progress *QueueProgress `json:"queue_progress"`
+			Progress QueueProgress `json:"queue_progress"`
 		}
 		err := c.callOnce(probeCtx, "GET", "/api/ping", nil, &ping)
 		cancel()
@@ -284,16 +283,7 @@ func (c Client) watchProgress(ctx context.Context, method, path string) error {
 			return nil
 		}
 		now := clock.Now()
-		var api *HTTPError
-		var syntax *json.SyntaxError
-		var shape *json.UnmarshalTypeError
-		switch {
-		case err == nil && ping.Progress == nil, errors.As(err, &api) && api.Status == http.StatusNotFound, errors.As(err, &syntax), errors.As(err, &shape):
-			return nil // No evidence from this server: the owner's deadline applies.
-		case err != nil:
-			cause = err
-		default:
-			cause = nil
+		if cause = err; err == nil {
 			p := ping.Progress
 			rtt := now.Sub(probeStarted)
 			window = max(4*clientRecoveryPeriod, time.Duration(min(float64(math.MaxInt64), 4*(p.P99MS*float64(time.Millisecond)+float64(rtt)))))

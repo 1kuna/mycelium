@@ -412,7 +412,7 @@ func Install(ctx context.Context, c ServiceConfig, executable, token string, com
 	if err != nil {
 		return err
 	}
-	put := func(path string, data []byte, mode os.FileMode) error { return writeInstallFile(path, data, mode, nil) }
+	put := func(path string, data []byte, mode os.FileMode) error { return writeFileAtomic(path, data, mode, nil) }
 	if err := put(filepath.Join(c.State, installStorageReceiptFile), receipt, 0600); err != nil {
 		return err
 	}
