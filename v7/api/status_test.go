@@ -169,8 +169,9 @@ func TestStatusQueries(t *testing.T) {
 	page1 := get("?jobs=all&limit=2")
 	next := page1["jobs_page"].(map[string]any)["next_before"].(string)
 	page2 := get("?jobs=all&limit=10&before=" + next)
-	if n1, n2 := rows(page1), rows(page2); n1 != 2 || n2 != 5 || page2["jobs_page"] != nil {
-		t.Errorf("pages: %d then %d", n1, n2)
+	last := page2["jobs_page"].(map[string]any)
+	if n1, n2 := rows(page1), rows(page2); n1 != 2 || n2 != 5 || last["next_before"] != nil || last["total"] != float64(7) || last["returned"] != float64(5) || last["mode"] != "all" {
+		t.Errorf("pages: %d then %d, last page %v", n1, n2, last)
 	}
 	if b := get("?project=b&jobs=active"); len(b["jobs"].([]any)) != 2 {
 		t.Errorf("project filter = %v", b["jobs"])

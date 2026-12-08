@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -107,13 +108,23 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if a.Ref.Attempt == j.Attempt {
 			cur = a
 		} else {
-			out.Copies = append(out.Copies, contract.AttemptCopy{Attempt: a.Ref.Attempt, Machine: a.Machine})
+			out.Copies = append(out.Copies, attemptCopy(j.Checkpoint, a))
 		}
 	}
 	if cur != nil {
-		current(&out, cur)
+		current(&out, j.Checkpoint, cur)
 	}
 	return out
+}
+
+// attemptCopy is a reply's copy for attempt a, given its job's newest
+// accepted checkpoint ck.
+func attemptCopy(ck *store.Checkpoint, a *store.Attempt) contract.AttemptCopy {
+	c := contract.AttemptCopy{Attempt: a.Ref.Attempt, Machine: a.Machine, Session: a.Session}
+	if ck != nil && ck.Attempt == a.Ref.Attempt {
+		c.Progress = ck.Generation
+	}
+	return c
 }
 
 // history adds a job's stored attempts to its reply: the files failed
@@ -125,9 +136,15 @@ func (q *Queue) history(out contract.Job) contract.Job {
 	}
 	live := out.Machine != ""
 	q.db.Read(func(tx *store.Tx) error {
+		var ck *store.Checkpoint
+		if !live {
+			if j, err := tx.Job(out.ID); err == nil && j != nil {
+				ck = j.Checkpoint
+			}
+		}
 		return tx.Attempts("job = ?", []any{out.ID}, func(a *store.Attempt) error {
 			if !live && a.Ref.Attempt == out.Attempt {
-				current(&out, a)
+				current(&out, ck, a)
 			}
 			if len(a.Kept) > 0 {
 				if out.KeptFiles == nil {
@@ -141,16 +158,17 @@ func (q *Queue) history(out contract.Job) contract.Job {
 	return out
 }
 
-// current fills the reply's fields from the job's current attempt.
-func current(out *contract.Job, cur *store.Attempt) {
+// current fills the reply's fields from the job's current attempt; ck is
+// the job's newest accepted checkpoint.
+func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
-	out.AssignedAt, out.StartedAt, out.Progress = tptr(cur.GrantedAt), cur.StartedAt, cur.Progress
+	out.AssignedAt, out.StartedAt = tptr(cur.GrantedAt), cur.StartedAt
 	out.ReleaseConfirmed = cur.Released
 	if cur.StartedAt != nil {
 		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
 	}
 	if cur.Live() && cur.EndedAt != nil {
-		out.Copies = append(out.Copies, contract.AttemptCopy{Attempt: cur.Ref.Attempt, Machine: cur.Machine})
+		out.Copies = append(out.Copies, attemptCopy(ck, cur))
 	}
 	if len(cur.Peaks) > 0 {
 		mp := contract.MemoryPeak{HostGB: float64(cur.Peaks["ram"].Bytes) / (1 << 30), DeviceGB: float64(cur.Peaks["card"].Bytes) / (1 << 30)}
@@ -238,7 +256,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Queued: j.Queued, WaitingSince: j.WaitingSince, Front: j.Front,
 		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
 		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
-		Pause: j.Pause, PauseRevision: j.PauseRevision, Dependency: j.Dependency, Reason: j.Reason,
+		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify,
 	}
 	if j.State.Terminal() {
@@ -246,12 +264,20 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	}
 	if c := j.Checkpoint; c != nil {
 		out.ResumeFiles = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
+		out.Progress = c.Generation
+	}
+	if d := j.Dependency; d != nil {
+		bound := *d
+		if a := j.Spec.After; a != nil {
+			bound.Job, bound.Piece = a.Job, a.Piece
+		}
+		out.Dependency = &bound
 	}
 	if len(j.Children) > 0 {
-		out.FanOut = &contract.FanOutState{Children: j.Children}
+		out.FanOut = &contract.FanOutState{Next: len(j.Children), Children: j.Children}
 	}
 	if j.Parent != "" {
-		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}}
+		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}
 	}
 	return out
 }
@@ -361,9 +387,15 @@ func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Lo
 
 // Ledger pages a job's retained evidence up to highWater; a negative
 // highWater (the route's default, as in r6.77) pages up to the newest entry.
+// The ledger is complete when its first entry is the job's creation: a job
+// imported at cutover starts its v7 ledger later, without r6.77's entries.
 func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {
 	q.mu.Lock()
 	j, err := q.find(id)
+	var queued time.Time
+	if err == nil {
+		id, queued = j.ID, j.Queued
+	}
 	q.mu.Unlock()
 	if err != nil {
 		return contract.LedgerPage{}, err
@@ -371,28 +403,50 @@ func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit i
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	page := contract.LedgerPage{Entries: []contract.LedgerEntry{}, HighWater: max(highWater, 0)}
+	page := contract.LedgerPage{JobID: id, Entries: []contract.LedgerEntry{}, HighWater: max(highWater, 0), Next: after}
 	err = q.db.Read(func(tx *store.Tx) error {
 		if highWater < 0 {
-			if err := tx.Scan(store.Ledger, "job = ? ORDER BY n DESC LIMIT 1", []any{j.ID}, func(n string, _ []byte) error {
+			if err := tx.Scan(store.Ledger, "job = ? ORDER BY n DESC LIMIT 1", []any{id}, func(n string, _ []byte) error {
 				page.HighWater = int(atoi64(n))
 				return nil
 			}); err != nil {
 				return err
 			}
 		}
-		return tx.Scan(store.Ledger, "job = ? AND n > ? AND n <= ? ORDER BY n LIMIT ?", []any{j.ID, after, page.HighWater, limit}, func(n string, data []byte) error {
+		if err := tx.Scan(store.Ledger, "job = ? ORDER BY n LIMIT 1", []any{id}, func(_ string, data []byte) error {
+			var first contract.LedgerEntry
+			if err := unmarshal(data, &first); err != nil {
+				return err
+			}
+			page.Complete = first.At.Equal(queued)
+			return nil
+		}); err != nil {
+			return err
+		}
+		released := map[int]bool{}
+		if err := tx.Attempts("job = ?", []any{id}, func(a *store.Attempt) error {
+			released[a.Ref.Attempt] = a.Released
+			return nil
+		}); err != nil {
+			return err
+		}
+		return tx.Scan(store.Ledger, "job = ? AND n > ? AND n <= ? ORDER BY n LIMIT ?", []any{id, after, page.HighWater, limit}, func(n string, data []byte) error {
 			var e contract.LedgerEntry
 			if err := unmarshal(data, &e); err != nil {
 				return err
 			}
 			e.Sequence = int(atoi64(n))
+			e.ExecutionID = id + "/" + strconv.Itoa(e.Attempt)
+			e.Release = "pending"
+			if released[e.Attempt] {
+				e.Release = "confirmed"
+			}
 			page.Entries = append(page.Entries, e)
+			page.Next = e.Sequence
 			return nil
 		})
 	})
-	if len(page.Entries) == limit {
-		page.Next = page.Entries[limit-1].Sequence
-	}
+	// Sequences are queue-wide row numbers, so a short page reached highWater.
+	page.HasMore = len(page.Entries) == limit && page.Next < page.HighWater
 	return page, err
 }

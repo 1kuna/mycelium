@@ -472,7 +472,7 @@ func (o statusQuery) wants(names ...string) bool {
 type statusDoc struct {
 	contract.CompactStatus
 	Idle     *idleSection   `json:"idle,omitempty"`
-	JobsPage *jobsPage      `json:"jobs_page,omitempty"`
+	JobsPage *jobsPage      `json:"jobs_page"`
 	Plan     *planDetail    `json:"plan,omitempty"`
 	Detailed []machineFully `json:"machines,omitempty"`
 }
@@ -491,7 +491,13 @@ type idleSlot struct {
 	Hours      float64   `json:"hours"`
 }
 
+// jobsPage describes the rows a status read returned (r6.77's
+// status-jobs-page-v1): the jobs= mode, how many jobs matched the
+// selection before paging, how many rows came back, and the cursor.
 type jobsPage struct {
+	Mode       string `json:"mode"`
+	Total      int    `json:"total"`
+	Returned   int    `json:"returned"`
 	NextBefore string `json:"next_before,omitempty"`
 }
 
@@ -520,12 +526,15 @@ type machineFully struct {
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	doc := statusDoc{CompactStatus: Status(v, s.o.Local)}
 	doc.Release = s.o.Release
+	jobs, paused, page := selectJobs(v, o)
 	if o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != "" {
-		doc.Jobs, doc.Paused, doc.JobsPage = selectJobs(v, o)
+		doc.Jobs, doc.Paused = jobs, paused
 	}
 	if !o.wants("jobs") {
 		doc.Jobs, doc.Paused = nil, nil
 	}
+	page.Returned = len(doc.Jobs) + len(doc.Paused)
+	doc.JobsPage = page
 	if !o.wants("machines", "storage") {
 		doc.Machines, doc.Hosts = nil, nil
 	}
@@ -561,6 +570,7 @@ func idleOf(v contract.View) *idleSection {
 // selectJobs pages the view's jobs for jobs=, project=, since=, limit= and
 // before= (newest first; before is the last ID of the previous page).
 func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.CompactJob, page *jobsPage) {
+	page = &jobsPage{Mode: o.jobs}
 	var picked []contract.Job
 	for _, j := range v.Jobs {
 		terminal := j.State.Terminal()
@@ -569,6 +579,7 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 		}
 		picked = append(picked, j)
 	}
+	page.Total = len(picked)
 	slices.SortStableFunc(picked, func(a, b contract.Job) int {
 		return cmp.Or(b.Queued.Compare(a.Queued), strings.Compare(a.ID, b.ID))
 	})
@@ -579,7 +590,7 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 	}
 	if o.limit > 0 && len(picked) > o.limit {
 		picked = picked[:o.limit]
-		page = &jobsPage{NextBefore: picked[len(picked)-1].ID}
+		page.NextBefore = picked[len(picked)-1].ID
 	}
 	for _, j := range picked {
 		if j.State == contract.StatePaused {

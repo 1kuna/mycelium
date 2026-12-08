@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/contract/pinned"
 )
 
 func example(t *testing.T, name string) any {
@@ -456,5 +457,55 @@ func TestAdviceAndReceiverRegistration(t *testing.T) {
 	receiver.status = 500
 	if w := serve(h, call{method: "PUT", path: "/api/notify/receivers/example/agent", body: `{"url":"` + receiver.url + `"}`}); w.Code != 422 || decodeBody(t, w)["code"] != "notify_canary_failed" {
 		t.Errorf("failed canary: %d %s", w.Code, w.Body)
+	}
+}
+
+// A job reply with every field set, nested ones included, satisfies the
+// job schemas pinned clients validate against (package pinned). A field
+// added to contract.Job must be set here, so its shape is checked too.
+func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
+	at := t0
+	code, gen := 3, int64(2)
+	ref := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
+	release, key, id := "pending", "k", "full-job-id"
+	j := contract.Job{
+		ID: id, State: contract.StateFailed, Revision: 4, Reason: "exit 3", DiagnosticCode: "command_exit",
+		Hold:   &contract.Hold{Kind: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Reason: "upstream", Clears: "the producer finishes", By: &at, Next: "wait", Detail: "d", Scope: "m1"},
+		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
+		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, FinishedAt: &at, CancelledAt: &at,
+		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code,
+		ExecutionCause: &contract.Cause{Operation: "run", Class: "command_exit", Code: "c", ExitCode: &code},
+		OutputRefs:     contract.FileManifest{"out": ref}, FilesExpired: true,
+		ResumeFiles: &contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"generation-2/w": ref}},
+		Checkpoint:  "", Pause: &contract.JobPause{Reason: "hold", Until: &at, Parent: "p"}, PauseRevision: 1,
+		Copies:       []contract.AttemptCopy{{Attempt: 1, Machine: "m0", Session: "s0", Progress: 1, ReleaseConfirmed: true}},
+		Dependency:   &contract.DependencyState{Job: "producer", Piece: "a", State: "ready", Execution: contract.AttemptRef{Job: "producer", Attempt: 1}, Files: contract.FileManifest{"in": ref}},
+		FanOut:       &contract.FanOutState{Next: 1, Children: []string{"c1"}},
+		Batch:        &contract.BatchState{Parent: "p", Pieces: []contract.FanOutPiece{{Key: "a"}}, Concurrency: 1},
+		Cancellation: &contract.Cancellation{JobID: &id, Project: "p", SubmissionKey: &key, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at},
+		CancellationScope: json.RawMessage(`{"pieces":[],"members":[]}`),
+		PriorityPolicy:    &contract.PriorityPolicyRef{Tier: "rest", Index: 1, Selector: "*/*", Revision: 2},
+		MemoryAttempts:    []contract.AttemptMemory{{Attempt: 2, Machine: "m1", Session: "s1", MemoryPeak: contract.MemoryPeak{HostGB: 1, DeviceGB: 2}}},
+		KeptFiles:         map[int]contract.FileManifest{1: {"kept/log": ref}},
+		SpecProjection:    &contract.SpecProjection{Projected: true, Omitted: []string{"run"}},
+		CompletionTarget:  "receiver",
+		Spec: contract.Spec{Name: "n", Project: "p", Priority: "experiment", Class: "experiment", SubmissionKey: key, Resumable: true,
+			Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 1}},
+	}
+	v := reflect.ValueOf(j)
+	for i := range v.NumField() {
+		if f := v.Type().Field(i); f.Name != "Checkpoint" && v.Field(i).IsZero() {
+			t.Errorf("set Job.%s in this test so its reply shape is checked", f.Name)
+		}
+	}
+	f := newFake()
+	f.put(j)
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	w := serve(h, call{method: "GET", path: "/api/jobs/" + id})
+	if w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if err := pinned.Check(pinned.Job, w.Body.Bytes()); err != nil {
+		t.Fatalf("%v\n%s", err, w.Body)
 	}
 }
