@@ -152,10 +152,14 @@ func (q *Queue) recordGPUSharingRun(j *Job, result Result) {
 	if !ok || key != run.Key || m.Session != j.Session || m.Gone || q.unreported[m.ID] || q.gpuSharingCompetingCustody(m) {
 		return
 	}
-	points := appendProjectedMemoryPeaks(nil, memoryEvidenceKey{Platform: memoryPlatform(key.Target, true)}, memoryEvidencePoint{}, result.MemoryPeak)
+	p := result.MemoryPeak
+	peak := memoryValue(p.HostGB)
+	if p.DeviceSource != ownedFootprintSource {
+		peak += memoryValue(p.DeviceGB)
+	}
 	now := q.clock.Now()
 	seconds := now.Sub(*j.StartedAt).Seconds()
-	if len(points) == 0 || !validRate(seconds) {
+	if !validRate(max(peak, memoryValue(p.CombinedHostGB))) || !validRate(seconds) {
 		return
 	}
 	if run.Peer.ID == "" {

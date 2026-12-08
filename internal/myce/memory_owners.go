@@ -138,7 +138,7 @@ func (s ramOwnersSample) below(peak float64) bool {
 func (q *Queue) observeMemoryOwners(m, old *Machine, received time.Time, maxAge time.Duration) {
 	var pool *MemoryShadowPool
 	at := received
-	if report := m.MemoryShadow; report != nil && report.stopForecast {
+	if report := m.MemoryShadow; report != nil {
 		pool = memoryPoolReading(m, "ram")
 		at = time.Time{}
 		if report.sampleAge >= 0 {

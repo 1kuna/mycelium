@@ -68,7 +68,7 @@ func (p *pass) payloadDemand(j *Job, rt *route) demand {
 	switch {
 	case rt.size.ramKnown:
 		d.ram = max(rt.size.ram, rt.minRAM)
-	case rt.measured || rt.probe:
+	case rt.measured:
 		d.ram = max(rt.minRAM, rt.size.prior, minimumRAM)
 	case rt.r.m.RAM.Declared:
 		d.ram = declared(rt)

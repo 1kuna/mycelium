@@ -45,7 +45,7 @@ C43	memory_pools.go	resolvePooledSize: R6 family	family peaks on the platform	po
 C44	memory_pools.go	resolvePooledSize: R6 hint	hint when it fits and no platform first run exists	ported	room: default branch	TestDifferential	MY-60 R6
 C45	memory_pools.go	resolvePooledSize: R6 platform median	median first-run peak on the platform	ported	room: Snapshot.FirstRuns	TestDifferential	MY-60 R6
 C46	memory_pools.go	resolvePooledSize: R6 reach	pool reach for an unknown first run	ported	room: whole room	TestUnifiedCUDAAdmitsFromTheHostReading
-C47	memory_pools.go	resolvePooledSize: guarded unified probe	qualified local stop lets unified CUDA learn beside others at 64 KiB	ported	placement adapter: GuardedUnifiedProbe	TestUnifiedCUDAAdmitsFromTheHostReading	fresh memory readings and qualified ramStopKeep allow a shared floor probe
+C47	memory_pools.go	resolvePooledSize: guarded unified probe	qualified local stop lets unified CUDA learn beside others at 64 KiB	dropped	-	-	no unified CUDA stop probe has qualified (probe 0b-2), so the guard never held; a cold unified CUDA run holds RAM alone
 C48	memory_pools.go	resolvePooledSize: unified alone	unified CUDA accelerator work alone without exact/family evidence or prior peak	ported	view: alone	TestScenario/Admission	metal excluded, as main
 C49	memory_pools.go	resolvePooledSize: card sizing	card: learned, measured floor, declared share (unsampled or unmeasured group), whole card	ported	cardCharge	TestMeasuredCardRoutes	estimate confidence and lower bound dropped with MY-69 (measured-memory rule only)
 C50	memory_pools.go	pooledEvidenceKey	evidence keyed by OS/backend/layout and concurrency	ported	sizing(); Run.Cards	TestIncomingGroupNeedsIdleCards

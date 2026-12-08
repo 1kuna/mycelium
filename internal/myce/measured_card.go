@@ -20,8 +20,7 @@ func measuredXPUGroup(m *Machine) bool {
 }
 
 func hasMeasuredXPU(m *Machine) bool {
-	return measuredLinuxRAM(m) &&
-		cardStopKeep("xpu") > 0 && slices.Contains(m.Capabilities, measuredXPUCardCapability)
+	return measuredLinuxRAM(m) && slices.Contains(m.Capabilities, measuredXPUCardCapability)
 }
 
 func measuredCardOffer(p MemoryPools, platform string) bool {
@@ -77,7 +76,7 @@ func (w Worker) checkMeasuredCard(ctx context.Context, d MachineDevice, need, co
 		return checkMemoryPool(need, 0, 0, hold, false)
 	}
 	raw, err := source(ctx, d.pciAddress)
-	keep := d.ReserveMemoryGB + cardStopKeep(d.Platform)
+	keep := d.ReserveMemoryGB + xpuCardStopKeep()
 	available := min(raw, d.BudgetGB-committed+keep+hold)
 	return checkMemoryPool(need, available, keep, hold, err == nil && validMemoryValue(raw))
 }
