@@ -632,7 +632,7 @@ The single SQLite queue stays authoritative until stage 3 of the
   `systemctl --user set-property --runtime`.
 - **Shared host under owner pressure:** expected; see
   [shared interactive hosts](#shared-interactive-hosts).
-- **File store full:** see [file store](#file-store).
+- **File store full:** a worker on its volume frees the room; see [disk](#disk).
 - If `myce host status HOST` reports a stale `kvm`, `render` or `video` group,
   wait until the host is idle, then restart the user service manager itself or
   reboot the host. The worker inherits its groups from the user service manager.
