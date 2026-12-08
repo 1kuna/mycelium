@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -221,16 +222,30 @@ func TestPutThenGetResumesAndVerifies(t *testing.T) {
 	}
 }
 
-func TestPinnedTransportRefusesOtherIdentity(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{}`)) }))
+// An r6.77 joining file (its address and the hex SHA-256 of the queue's
+// certificate) reaches the queue unchanged; any other identity is refused.
+func TestJoiningFilePinsTheQueue(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fleet-token" {
+			w.WriteHeader(401)
+		}
+		w.Write([]byte(`{}`))
+	}))
 	defer srv.Close()
-	good := Fingerprint(srv.Certificate().RawSubjectPublicKeyInfo)
-	for pin, ok := range map[string]bool{good: true, "AAAA": false} {
-		c, _ := build(Config{Queue: srv.URL}, pin)
+	sum := sha256.Sum256(srv.Certificate().Raw)
+	good := hex.EncodeToString(sum[:])
+	other := strings.Repeat("ab", 32)
+	for pin, ok := range map[string]bool{good: true, other: false} {
+		path := filepath.Join(t.TempDir(), "joining.json")
+		os.WriteFile(path, []byte(`{"version":1,"fingerprint":"`+pin+`","token":"fleet-token","address":"`+srv.URL+`"}`), 0o600)
+		c, err := New(Config{JoiningFile: path})
+		if err != nil {
+			t.Fatal(err)
+		}
 		c.period = 10 * time.Millisecond
-		err := c.Call(context.Background(), http.MethodGet, "/api/ping", nil, nil)
-		if (err == nil) != ok {
-			t.Errorf("pin %q: err %v", pin, err)
+		err = c.Call(context.Background(), http.MethodGet, "/api/status", nil, nil)
+		if (err == nil) != ok || !ok && !errors.Is(err, ErrIdentity) {
+			t.Errorf("pin %s: err %v", pin, err)
 		}
 	}
 }

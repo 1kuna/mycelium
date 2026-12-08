@@ -62,7 +62,7 @@ func newFleet(t *testing.T, kinds ...kind) *fleet {
 
 func (f *fleet) open() {
 	f.t.Helper()
-	n, err := dev.NewQueue(dev.QueueConfig{Root: filepath.Join(f.root, "queue"), Clock: f.clock, Retention: core.DefaultFileRetention, NASRoot: f.nas})
+	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: core.DefaultFileRetention, NASRoot: f.nas})
 	if err != nil {
 		f.t.Fatal(err)
 	}

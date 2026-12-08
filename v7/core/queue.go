@@ -149,8 +149,9 @@ func claimStateRoot(dir, dbName string) error {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		// The file store (package files) shares the root: blobs, uploads, tmp.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" {
+		// The file store (package files) shares the root: blobs, uploads, tmp;
+		// so does the joining identity the installer carries over from r6.77.
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" {
 			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
 		}
 	}

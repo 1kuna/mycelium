@@ -140,7 +140,7 @@ func TestLocalReadsThisMachine(t *testing.T) {
 	if len(s.Disk) != 1 || s.Disk[0].FreeBytes == 0 || len(s.Disk[0].Roots) != 2 {
 		t.Fatalf("disk %+v", s.Disk)
 	}
-	if s.FreeCPUs <= 0 || s.FreeCPUs > float64(inv.LogicalCPUs) {
+	if s.FreeCPUs < 0 || s.FreeCPUs > float64(inv.LogicalCPUs) { // a fully loaded host legitimately reports 0
 		t.Fatalf("free CPUs %v", s.FreeCPUs)
 	}
 }

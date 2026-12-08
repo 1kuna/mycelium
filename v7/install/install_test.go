@@ -55,8 +55,8 @@ func noService(t *testing.T) {
 	t.Cleanup(func() { Service = old })
 }
 
-// Install writes binary, 0600 token, config and unit under the root and
-// touches nothing outside it.
+// Install writes binary, 0600 credentials, config and unit under the root
+// and touches nothing outside it.
 func TestInstallIntoRoot(t *testing.T) {
 	noService(t)
 	root := t.TempDir()
@@ -68,11 +68,14 @@ func TestInstallIntoRoot(t *testing.T) {
 	}
 	l, _ := localLayout(root, "worker")
 	cfg, err := client.ReadInstalled(l.Config())
-	if err != nil || cfg.Queue != "http://queue.example:7331" || !cfg.Personal || cfg.TokenFile != l.TokenFile() || !strings.HasPrefix(cfg.StateRoot, root) {
+	if err != nil || cfg.Queue != "http://queue.example:7331" || !cfg.Personal || cfg.Credentials != l.Credentials() || !strings.HasPrefix(cfg.StateRoot, root) {
 		t.Fatalf("config %+v %v", cfg, err)
 	}
-	if st, err := os.Stat(l.TokenFile()); err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("token file %v %v", st, err)
+	if st, err := os.Stat(l.Credentials()); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("credentials %v %v", st, err)
+	}
+	if token, _, err := client.Authority(cfg); err != nil || token != fleetToken {
+		t.Fatalf("installed token unreadable: %v", err)
 	}
 	unit, err := os.ReadFile(l.Unit())
 	if err != nil || !strings.Contains(string(unit), l.Binary()) || !strings.Contains(string(unit), "join") {
@@ -85,7 +88,7 @@ func TestInstallIntoRoot(t *testing.T) {
 		t.Fatal("install printed the token")
 	}
 	// A reinstall keeps the host ID it already had.
-	os.WriteFile(l.Config(), []byte(`{"host":"kept-id","token_file":"`+l.TokenFile()+`"}`), 0o600)
+	os.WriteFile(l.Config(), []byte(`{"host":"kept-id","credentials":"`+l.Credentials()+`"}`), 0o600)
 	if Main([]string{"install", "worker", "--root", root, "--queue", "http://q:1"}, &out, &errOut) != 0 {
 		t.Fatal(errOut.String())
 	}
@@ -154,14 +157,12 @@ func TestInviteRedeemJoin(t *testing.T) {
 	noService(t)
 	discover = func(context.Context) (<-chan string, error) { c := make(chan string); close(c); return c, nil }
 	t.Cleanup(func() { discover = Discover })
-	seed := make([]byte, ed25519.SeedSize)
-	rand.Read(seed)
 	q := &settings{m: map[string][]byte{}}
-	join, fleet := Handlers(q, seed, fleetToken)
-	cert, pin, err := Identity(seed)
+	cert, pin, err := LoadIdentity(IdentityPath(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
+	join, fleet := Handlers(q, pin, fleetToken)
 	host, _ := os.Hostname()
 	mux := http.NewServeMux()
 	mux.Handle("/api/invites", join)
@@ -197,7 +198,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 	}
 	l, _ := localLayout(root, "worker")
 	cfg, err := client.ReadInstalled(l.Config())
-	if err != nil || cfg.Fingerprint != pin || cfg.Queue != srv.URL {
+	if token, got, err := client.Authority(cfg); err != nil || got != pin || token != fleetToken || cfg.Queue != srv.URL || cfg.JoiningFile != l.JoiningFile() {
 		t.Fatalf("%+v %v", cfg, err)
 	}
 	if _, _, err := redeem(context.Background(), srv.URL, pin, inv.Ticket, host); err == nil {
