@@ -81,15 +81,6 @@ func (q *Queue) batchCreditUntil(j *Job) time.Time {
 func (q *Queue) preemption(demand *Job, victim string) *PriorityPreemption {
 	return &PriorityPreemption{Cause: priorityPreemptionCause, Demand: demand.ID, Victim: victim, Policy: q.priorityMatch(demand.Spec)}
 }
-func (q *Queue) preparationStopping(m *Machine) bool {
-	for _, l := range q.s.PreparationPlans {
-		if l.Machine == m.ID && l.Session == m.Session && l.PriorityStop != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // A live build holds its lane until exact release, including while it stops:
 // a host-wide build the host, a device setup only its card.
 func (q *Queue) preparationBlocksPayload(m *Machine, j *Job) bool {
