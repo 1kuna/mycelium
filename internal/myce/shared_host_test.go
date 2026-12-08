@@ -10,7 +10,7 @@ func sharedHostFixture(t *testing.T, q *Queue) Machine {
 	m := cpuMachine("interactive", "interactive", "cpu", 8, 12)
 	m.CapabilityProfile.SystemMemoryBytes = 24 << 30
 	m.HostMemoryBudgetGB, m.CPUBudgetCores = 8, 2
-	m.SharedHostPressure = &SharedHostPressure{MemoryKnown: true, WakeKnown: true, MemoryLevel: 1}
+	m.SharedHostPressure = &SharedHostPressure{MemoryKnown: true, WakeKnown: true, MemoryLevel: 1, Probe: &ProbeObservation{PeriodSeconds: 5, CostSeconds: 0.1, ValidSeconds: 15}}
 	m.SharedCPUEnforcement = "cgroup v2 cpu.weight=10 cpu.max=200000/100000"
 	m.MemoryObservation = &HostMemoryObservation{TotalGB: 24, UsedGB: 14, MyceliumGB: 0}
 	check(t, q, m, nil)

@@ -18,5 +18,5 @@ func (c Client) uploadOutputFile(ctx context.Context, path string, ref FileRef) 
 		return err
 	}
 	defer f.Close()
-	return c.uploadOutputFileReader(ctx, f, ref, "")
+	return c.uploadFileReader(ctx, f, ref, "")
 }

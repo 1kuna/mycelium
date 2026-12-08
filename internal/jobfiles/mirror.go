@@ -345,14 +345,7 @@ func (m Mirror) sync(root *os.Root, path string) error {
 }
 
 func (m Mirror) syncParents(root *os.Root) error {
-	for p := filepath.Dir(m.Path); ; p = filepath.Dir(p) {
-		if err := m.sync(root, p); err != nil {
-			return err
-		}
-		if p == "." {
-			return nil
-		}
-	}
+	return syncAncestors(root, filepath.Dir(m.Path), m.sync)
 }
 
 func makeDirectories(root *os.Root, path string) error {

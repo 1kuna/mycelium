@@ -16,6 +16,8 @@ import (
 	"time"
 
 	tus "github.com/tus/tusd/v2/pkg/handler"
+
+	"mycelium/internal/jobfiles"
 )
 
 func fileGenerationAssignment(t *testing.T, q *Queue) (Job, string) {
@@ -64,8 +66,8 @@ assert checkpoint.load_files() == folder
 	}
 	save, err := readFileGeneration(attemptCheckpoint(j))
 	if err != nil || save.Generation != generation || len(save.Files) != 3 ||
-		save.Files[generationDirectory(generation)+"/model.bin"].SizeBytes != 2<<20 ||
-		save.Files[generationDirectory(generation)+"/nested/optimizer.json"].SizeBytes <= 1<<20 {
+		save.Files[jobfiles.GenerationDir(generation)+"/model.bin"].SizeBytes != 2<<20 ||
+		save.Files[jobfiles.GenerationDir(generation)+"/nested/optimizer.json"].SizeBytes <= 1<<20 {
 		t.Fatal("binary multi-file publication missing", save, err)
 	}
 	return save
@@ -327,5 +329,5 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 }
 
 func (w Worker) publishFileCheckpoint(j Job, parent string) (int64, error) {
-	return w.publishFileCheckpointContext(context.Background(), j, parent)
+	return w.publishAttemptCheckpoint(context.Background(), j, parent, "")
 }

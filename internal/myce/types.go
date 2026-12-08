@@ -936,33 +936,32 @@ type Result struct {
 	CheckpointFloorMissing *CheckpointFloorMissing `json:"checkpoint_floor_missing,omitempty"`
 	StopTimeline           *AttemptStopTimeline    `json:"stop_timeline,omitempty"`
 
-	WorkerDataCleanup         *WorkerDataCleanup   `json:"worker_data_cleanup,omitempty"`
-	ExecutionEvidence         *ExecutionEvidence   `json:"execution_evidence,omitempty"`
-	Resources                 *AttemptResources    `json:"resources,omitempty"`
-	SignalEvidence            *SignalEvidence      `json:"signal_evidence,omitempty"`
-	FinalCheckpointGeneration *int64               `json:"final_checkpoint_generation,omitempty"` // For previous-release queues; unread here.
-	PayloadDiskPressure       *PayloadDiskPressure `json:"payload_disk_pressure,omitempty"`
-	StoragePeak               *AttemptStoragePeak  `json:"storage_peak,omitempty"`
-	StagingTimings            *StagingTimings      `json:"staging_timings,omitempty"`
-	LaunchTimings             *LaunchTimings       `json:"launch_timings,omitempty"`
-	InputsStagedAt            *time.Time           `json:"inputs_staged_at,omitempty"`
-	Diagnostics               *AttemptDiagnostics  `json:"diagnostics,omitempty"`
-	PriorityStop              *PriorityPreemption  `json:"priority_stop,omitempty"`
-	ExecutionCause            *RuntimeCause        `json:"execution_cause,omitempty"`
-	CleanupCause              *RuntimeCause        `json:"cleanup_cause,omitempty"`
-	PoliteStop                bool                 `json:"polite_stop,omitempty"`
-	OutputRefs                FileManifest         `json:"output_refs,omitempty"`
-	MemoryPeak                *AttemptMemoryPeak   `json:"memory_peak,omitempty"`
-	Usage                     *SizeHint            `json:"usage,omitempty"`
-	OutOfMemory               bool                 `json:"out_of_memory,omitempty"`
-	ExtensionUnavailable      bool                 `json:"extension_unavailable,omitempty"`
-	OperatorStop              bool                 `json:"operator_stop,omitempty"`
-	ReleaseOnly               bool                 `json:"release_only,omitempty"`
-	PublicationPending        bool                 `json:"publication_pending,omitempty"` // Release receipt with final files still owed.
-	Forced                    bool                 `json:"forced,omitempty"`
-	ReleasePending            bool                 `json:"release_pending,omitempty"`
-	Machine                   string               `json:"machine"`
-	Session                   string               `json:"session"`
+	WorkerDataCleanup    *WorkerDataCleanup   `json:"worker_data_cleanup,omitempty"`
+	ExecutionEvidence    *ExecutionEvidence   `json:"execution_evidence,omitempty"`
+	Resources            *AttemptResources    `json:"resources,omitempty"`
+	SignalEvidence       *SignalEvidence      `json:"signal_evidence,omitempty"`
+	PayloadDiskPressure  *PayloadDiskPressure `json:"payload_disk_pressure,omitempty"`
+	StoragePeak          *AttemptStoragePeak  `json:"storage_peak,omitempty"`
+	StagingTimings       *StagingTimings      `json:"staging_timings,omitempty"`
+	LaunchTimings        *LaunchTimings       `json:"launch_timings,omitempty"`
+	InputsStagedAt       *time.Time           `json:"inputs_staged_at,omitempty"`
+	Diagnostics          *AttemptDiagnostics  `json:"diagnostics,omitempty"`
+	PriorityStop         *PriorityPreemption  `json:"priority_stop,omitempty"`
+	ExecutionCause       *RuntimeCause        `json:"execution_cause,omitempty"`
+	CleanupCause         *RuntimeCause        `json:"cleanup_cause,omitempty"`
+	PoliteStop           bool                 `json:"polite_stop,omitempty"`
+	OutputRefs           FileManifest         `json:"output_refs,omitempty"`
+	MemoryPeak           *AttemptMemoryPeak   `json:"memory_peak,omitempty"`
+	Usage                *SizeHint            `json:"usage,omitempty"`
+	OutOfMemory          bool                 `json:"out_of_memory,omitempty"`
+	ExtensionUnavailable bool                 `json:"extension_unavailable,omitempty"`
+	OperatorStop         bool                 `json:"operator_stop,omitempty"`
+	ReleaseOnly          bool                 `json:"release_only,omitempty"`
+	PublicationPending   bool                 `json:"publication_pending,omitempty"` // Release receipt with final files still owed.
+	Forced               bool                 `json:"forced,omitempty"`
+	ReleasePending       bool                 `json:"release_pending,omitempty"`
+	Machine              string               `json:"machine"`
+	Session              string               `json:"session"`
 	Execution
 	Interrupted bool   `json:"interrupted,omitempty"`
 	Success     bool   `json:"success"`

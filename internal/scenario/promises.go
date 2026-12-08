@@ -67,7 +67,6 @@ func (suite suite) placement(t *testing.T) {
 		f.noOffer(cpuNode)
 		release.ReleaseOnly = false
 		release.PoliteStop, release.Interrupted = true, true
-		release.FinalCheckpointGeneration = &final
 		f.call("/api/workers/complete", release, nil)
 		f.succeed(f.start(smallGPU, demand.ID), smallGPU)
 		resumed := f.resume(cpuNode, holder.ID, final, ref, progress)
