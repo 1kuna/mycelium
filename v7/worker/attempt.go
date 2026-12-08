@@ -49,7 +49,7 @@ type attempt struct {
 	frozenAt    time.Time
 	reading     contract.AttemptReading
 	overE       map[string]bool
-	progress    float64
+	progress    *contract.ProgressReport
 	checkpoint  *contract.FileCheckpoint
 	settled     bool // the queue has the result
 	cleaning    bool // end has begun: nothing reads the attempt's files any more
@@ -77,7 +77,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: at != nil, StartedAt: at, Cause: a.cause, Progress: a.progress}
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
 	if a.phase != contract.PhaseReleased {
 		r.Checkpoint = a.checkpoint
 	}

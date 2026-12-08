@@ -113,8 +113,22 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	}
 	if cur != nil {
 		current(&out, j.Checkpoint, cur)
+		if cur.App != nil && j.State != contract.StateQueued {
+			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
+		}
 	}
 	return out
+}
+
+// applicationProgress is r6.77's application_progress for the current
+// attempt's newest report, aged by the queue's clock since it arrived.
+func applicationProgress(a *store.Attempt, now time.Time) *contract.ApplicationProgress {
+	p := a.App
+	age := p.AgeSeconds + max(0, now.Sub(p.ReceivedAt).Seconds())
+	return &contract.ApplicationProgress{CadenceSeconds: p.Cadence, Completed: p.Completed, Total: p.Total, Unit: p.Unit,
+		Attempt: a.Ref.Attempt, Machine: a.Machine, Session: a.Session, ReceivedAt: p.ReceivedAt, UpdatedAt: p.UpdatedAt,
+		AgeSeconds: age, Stale: p.Cadence > 0 && age > p.Cadence, StageIndex: p.StageIndex, StageCount: p.StageCount,
+		TotalWorkKnown: p.TotalWorkKnown}
 }
 
 // attemptCopy is a reply's copy for attempt a, given its job's newest

@@ -50,7 +50,23 @@ type AttemptReport struct {
 	StartedAt  *time.Time      `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
 	Cause      *Cause          `json:"cause,omitempty"`
 	Checkpoint *FileCheckpoint `json:"checkpoint,omitempty"` // newest local generation not yet accepted
-	Progress   float64         `json:"progress,omitempty"`
+	// ApplicationProgress is the job's own progress file, as last read.
+	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
+}
+
+// ProgressReport is a valid MYCE_PROGRESS_FILE as the worker read it
+// (r6.77's shape). UpdatedAt is the file's modification time and AgeSeconds
+// its age by the worker's clock when the report was sent: the application's
+// own timestamps are never trusted, and worker and queue clocks need not agree.
+type ProgressReport struct {
+	Completed      float64   `json:"completed"`
+	Total          float64   `json:"total"`
+	Unit           string    `json:"unit"`
+	StageIndex     *int      `json:"stage_index,omitempty"`
+	StageCount     *int      `json:"stage_count,omitempty"`
+	TotalWorkKnown bool      `json:"total_work_known"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	AgeSeconds     float64   `json:"age_seconds"`
 }
 
 // CheckinReply carries directives. Directives are idempotent by Ref.

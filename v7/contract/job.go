@@ -76,9 +76,10 @@ type Job struct {
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 	CancelledAt      *time.Time `json:"cancelled_at,omitempty"`
 
-	StartLatencySeconds float64 `json:"start_latency_seconds"`
-	Progress            int64   `json:"progress"` // newest accepted checkpoint generation (r6.77's meaning); 0 before one
-	ReleaseConfirmed    bool    `json:"release_confirmed,omitempty"`
+	StartLatencySeconds float64              `json:"start_latency_seconds"`
+	Progress            int64                `json:"progress"` // newest accepted checkpoint generation (r6.77's meaning); 0 before one
+	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
+	ReleaseConfirmed    bool                 `json:"release_confirmed,omitempty"`
 
 	ExitCode       *int            `json:"exit_code,omitempty"`
 	ExecutionCause *Cause          `json:"execution_cause,omitempty"`
@@ -103,6 +104,28 @@ type Job struct {
 	SpecProjection *SpecProjection `json:"spec_projection,omitempty"` // set by Public
 
 	CompletionTarget string `json:"-"` // --notify receiver name; read by completion delivery, never in a reply
+}
+
+// ApplicationProgress is the current attempt's own progress file
+// (MYCE_PROGRESS_FILE), r6.77's application_progress: completed of total
+// units, never a forecast. AgeSeconds is how long ago the job last changed
+// the file; Stale is true when that is longer than the slowest interval the
+// job has kept between updates so far (CadenceSeconds, 0 until a second one).
+type ApplicationProgress struct {
+	CadenceSeconds float64   `json:"cadence_seconds,omitempty"`
+	Completed      float64   `json:"completed"`
+	Total          float64   `json:"total"`
+	Unit           string    `json:"unit"`
+	Attempt        int       `json:"attempt"`
+	Machine        string    `json:"machine"`
+	Session        string    `json:"session"`
+	ReceivedAt     time.Time `json:"received_at"`
+	UpdatedAt      time.Time `json:"updated_at,omitzero"`
+	AgeSeconds     float64   `json:"age_seconds"`
+	Stale          bool      `json:"stale"`
+	StageIndex     *int      `json:"stage_index,omitempty"`
+	StageCount     *int      `json:"stage_count,omitempty"`
+	TotalWorkKnown bool      `json:"total_work_known"`
 }
 
 // SpecProjection marks a reply's spec as r6.77's privacy projection:

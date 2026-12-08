@@ -359,8 +359,7 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 func (w *worker) observe(ctx context.Context) {
 	type files struct {
 		a          *attempt
-		progress   float64
-		known      bool
+		progress   *contract.ProgressReport
 		checkpoint *contract.FileCheckpoint
 	}
 	w.mu.Lock()
@@ -377,7 +376,7 @@ func (w *worker) observe(ctx context.Context) {
 	// vanished because the attempt just ended reads as unknown.
 	for i := range read {
 		a := read[i].a
-		read[i].progress, read[i].known = readProgress(a.dirs)
+		read[i].progress = readProgress(a.dirs, w.clock.Now())
 		if a.launch.Resumable {
 			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
 		}
@@ -391,7 +390,7 @@ func (w *worker) observe(ctx context.Context) {
 	defer w.mu.Unlock()
 	w.sample = s
 	for _, f := range read {
-		if f.known {
+		if f.progress != nil { // a missing or invalid file keeps the last good report
 			f.a.progress = f.progress
 		}
 		f.a.checkpoint = f.checkpoint
