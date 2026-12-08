@@ -457,6 +457,9 @@ else
 	root=""; [ "$(kind)" = process ] && root="--root /"
 	eval "\"\$S/myce\" install \"\$r\" $root $(carried "$r" "$B/config.json")"
 	if [ "$(kind)" = process ]; then printf "exec \"%s\" %s --config \"%s\"\n" "$M/$r/myce" "$( [ $r = queue ] && echo queue || echo join )" "$M/$r/config.json" > "$M/$r/run.sh"; svc_start "$r"; fi
+	# A process-mode start returns before its process exists, and a rerun
+	# skips only a role whose service is live: report installed once it is.
+	svc_up "$r"
 fi
 # The consumer CLI on this account follows the installed release.
 l=$HOME/.local/bin/myce
