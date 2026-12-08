@@ -2,115 +2,47 @@ package myce
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
-	"net/url"
 	"os"
-	"path/filepath"
 	"time"
 )
 
-// Slot rows are keyed by a tagged BLOB, slotSeries then the slot's identity.
-const idleSchema = `
-CREATE TABLE IF NOT EXISTS host_idle_intervals (
-  host TEXT NOT NULL,
-  start INTEGER NOT NULL,
-  end INTEGER NOT NULL,
-  class TEXT NOT NULL,
-  state TEXT NOT NULL,
-  reason TEXT NOT NULL,
-  bytes INTEGER NOT NULL,
-  data BLOB NOT NULL,
-  PRIMARY KEY(host,start)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS host_idle_end ON host_idle_intervals(end);
-`
+// idleSpan is what a slot did: its state, the blocking reason's code, its
+// activity and the rule a defect breaks.
+type idleSpan struct {
+	State, Reason, Activity, Defect string
+}
 
-// The independent writer keeps interval batches and pruning out of the control
-// database. WAL NORMAL avoids an additional storage sync on every tick. A
-// machine crash can lose recent evidence, which the report exposes as unknown.
+// idleRow is one slot's seconds in one span within one hour, as stored.
+type idleRow struct {
+	Series  idleSeries
+	Hour    int64 // Unix seconds of the hour's start.
+	Span    idleSpan
+	Seconds float64
+}
+
+// The report's window is the history's: hours older than it are dropped. The
+// file is rewritten when an hour closes and at shutdown, so a crash loses at
+// most the current hour, which the report shows as unknown.
 func (q *Queue) openIdleHistory(path string) {
-	if err := q.idleHistory.openStorage(path); err != nil {
-		log.Printf("host idle evidence storage unavailable: %v", err)
+	h := &q.idleHistory
+	h.path, h.hours = path, map[idleSeries]map[int64]map[idleSpan]float64{}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return
 	}
-}
-
-func (h *idleHistory) openStorage(path string) (err error) {
-	path, err = filepath.Abs(path)
+	var rows []idleRow
+	if err == nil {
+		err = json.Unmarshal(data, &rows)
+	}
 	if err != nil {
-		return err
+		log.Printf("host idle evidence unreadable; starting empty: %v", err)
+		return
 	}
-	path, err = resolveQueueDatabase(path)
-	if err != nil {
-		return err
-	}
-	db, err := connectIdleDatabase(path)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			_ = db.Close()
-		}
-	}()
-	var pages, free uint64
-	var mode int
-	err = db.QueryRow(`SELECT page_count, freelist_count, auto_vacuum
-FROM pragma_page_count(), pragma_freelist_count(), pragma_auto_vacuum()`).Scan(&pages, &free, &mode)
-	if err != nil {
-		return err
-	}
-	incremental := mode == 2 || pages == 0
-	if pages == 0 {
-		if _, err = db.Exec("PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
-			return err
-		}
-	}
-	if _, err = db.Exec(idleSchema + "PRAGMA journal_mode=WAL;"); err != nil {
-		return err
-	}
-	db.SetMaxOpenConns(2) // One retention writer and one concurrent WAL reader.
-	h.db, h.path, h.incremental, h.reclaim = db, path, incremental, incremental && free > 0
-	return nil
-}
-
-func connectIdleDatabase(path string) (*sql.DB, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err = f.Close(); err != nil {
-		return nil, err
-	}
-	location := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=synchronous(NORMAL)"}
-	db, err := sql.Open("sqlite", location.String())
-	if db != nil {
-		db.SetMaxOpenConns(1) // Keep the startup PRAGMAs on the same connection.
-	}
-	return db, err
-}
-
-type idleStored struct {
-	series     idleSeries
-	start, end int64
-	evidence   slotEvidence
-	slot       SlotRefusal
-	data       []byte
-}
-
-func (r idleStored) size() uint64 {
-	return uint64(len(r.data) + len(slotSeries) + len(r.series) + len(r.evidence.Class) + len(r.evidence.State) + len(r.evidence.Reason) + 3*8)
-}
-
-func (h *idleHistory) setBudget(measured bool, allow uint64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.measured = measured
-	if measured {
-		h.allow = allow
+	for _, r := range rows {
+		h.add(r.Series, r.Hour, r.Span, r.Seconds)
 	}
 }
 
@@ -123,183 +55,66 @@ func (q *Queue) closeIdleHistory() error {
 	if done != nil {
 		<-done
 	}
-	h.readMu.Lock()
-	defer h.readMu.Unlock()
-	h.flushMu.Lock()
-	defer h.flushMu.Unlock()
-	if h.db == nil {
-		return nil
-	}
-	err := errors.Join(h.flush(context.Background()), h.db.Close())
-	h.db = nil
-	return err
+	h.mu.Lock()
+	h.dirty = h.path != ""
+	h.mu.Unlock()
+	return h.flush()
 }
 
-func (q *Queue) flushIdleEvidence(ctx context.Context) {
-	h := &q.idleHistory
-	if !h.flushMu.TryLock() {
-		return
-	}
-	defer h.flushMu.Unlock()
-	if h.db == nil {
-		return
-	}
-	if q.writerBusy() {
-		return
-	}
-	if err := h.flush(ctx); err != nil && ctx.Err() == nil {
+// flushIdleEvidence runs on the tick's goroutine, outside q.mu.
+func (q *Queue) flushIdleEvidence() {
+	if err := q.idleHistory.flush(); err != nil {
 		log.Printf("host idle evidence write deferred: %v", err)
 	}
 }
 
-func (h *idleHistory) flush(ctx context.Context) error {
+func (h *idleHistory) flush() error {
+	h.flushMu.Lock()
+	defer h.flushMu.Unlock()
 	h.mu.Lock()
-	allow, measured := h.allow, h.measured
-	rows := h.closed
-	h.closed, h.bytes = nil, 0
-	for series := range h.dirty {
-		rows = append(rows, h.open[series])
+	if !h.dirty {
+		h.mu.Unlock()
+		return nil
 	}
-	clear(h.dirty)
+	var rows []idleRow
+	for series, hours := range h.hours {
+		for hour, spans := range hours {
+			for span, seconds := range spans {
+				rows = append(rows, idleRow{series, hour, span, seconds})
+			}
+		}
+	}
+	h.dirty = false
 	h.mu.Unlock()
-	if measured && (!h.loaded || len(rows) > 0 || h.retained > allow) {
-		if err := h.persist(ctx, rows, allow); err != nil {
-			// A failed optional write leaves a detectable gap. An open row can
-			// still be retried in full the next time it grows.
-			return err
-		}
-	}
-	return h.reclaimPages(ctx)
-}
-
-const idleUpsert = `INSERT INTO host_idle_intervals(host,start,end,class,state,reason,bytes,data)
-SELECT CAST(value->>'Key' AS BLOB),
-  value->>'Start',value->>'End',value->>'Class',value->>'State',value->>'Reason',value->>'Bytes',value->'Data'
-FROM json_each(?) WHERE true
-ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`
-
-const idlePrune = "DELETE FROM host_idle_intervals WHERE end<=?"
-
-func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint64) error {
-	if !h.loaded {
-		if err := h.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(bytes),0) FROM host_idle_intervals").Scan(&h.retained); err != nil {
-			return err
-		}
-		h.loaded = true
-	}
-	if allow == 0 && h.retained == 0 {
-		return nil
-	}
-	// Build and encode before acquiring SQLite's writer. Neither this write
-	// nor any projection reads or takes the queue mutex.
-	type write struct {
-		Key, Class, State string
-		Reason            AdmissionPredicate
-		Start, End        int64
-		Bytes             uint64
-		Data              json.RawMessage
-	}
-	writes := make([]write, 0, len(rows))
-	var incoming uint64
-	for _, r := range rows {
-		if r.size() > allow {
-			continue
-		}
-		writes = append(writes, write{slotSeries + string(r.series), r.evidence.Class, r.evidence.State, r.evidence.Reason, r.start, r.end, r.size(), r.data})
-		incoming += r.size()
-	}
-	if len(writes) == 0 && h.retained <= allow {
-		return nil
-	}
-	data, err := json.Marshal(writes)
-	if err != nil {
-		return err
-	}
-	tx, err := h.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	retained := h.retained
-	if len(writes) > 0 {
-		// Continuing intervals already own a row; charge only new bytes.
-		var existing uint64
-		err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(i.bytes),0)
-FROM json_each(?) j JOIN host_idle_intervals i
-  ON i.host=CAST(j.value->>'Key' AS BLOB) AND i.start=j.value->>'Start'`, data).Scan(&existing)
-		if err != nil {
-			return err
-		}
-		retained += incoming - min(incoming, existing)
-		_, err = tx.ExecContext(ctx, idleUpsert, data)
-		if err != nil {
-			return err
-		}
-	}
-
-	prune := retained > allow
-	var end int64
-	if prune {
-		rows, err := tx.QueryContext(ctx, "SELECT end,bytes FROM host_idle_intervals ORDER BY end")
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var stop int64
-			var size uint64
-			if err := rows.Scan(&stop, &size); err != nil {
-				rows.Close()
-				return err
-			}
-			if retained <= allow && stop != end {
-				break
-			}
-			retained -= min(retained, size)
-			end = stop
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-		if _, err := tx.ExecContext(ctx, idlePrune, end); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	h.retained = retained
-	h.reclaim = h.reclaim || prune && h.incremental
-	return nil
-}
-
-func (h *idleHistory) reclaimPages(ctx context.Context) error {
-	if !h.reclaim {
-		return nil
-	}
-	// Release at most 256 pages (1 MiB at the default page size) in one
-	// transaction. SQLite does one unit of work per returned row, so drain
-	// the result before trying to truncate the WAL.
-	const batch = 256
-	rows, err := h.db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", batch))
-	if err != nil {
-		return err
-	}
-	count := 0
-	for rows.Next() {
-		count++
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	var busy, frames, checkpointed int
-	err = h.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed)
+	data, err := json.Marshal(rows)
 	if err == nil {
-		h.reclaim = count == batch || busy != 0
+		err = writeFileAtomic(h.path, data, 0o600, nil)
+	}
+	if err != nil {
+		h.mu.Lock()
+		h.dirty = true
+		h.mu.Unlock()
 	}
 	return err
+}
+
+// add counts seconds of a span in an hour and drops hours past the window.
+func (h *idleHistory) add(series idleSeries, hour int64, span idleSpan, seconds float64) {
+	hours := h.hours[series]
+	if hours == nil {
+		hours = map[int64]map[idleSpan]float64{}
+		h.hours[series] = hours
+	}
+	if hours[hour] == nil {
+		hours[hour] = map[idleSpan]float64{}
+		h.dirty = true // The previous hour closed.
+		for old := range hours {
+			if old <= hour-int64(idleReportWindow/time.Second) {
+				delete(hours, old)
+			}
+		}
+	}
+	hours[hour][span] += seconds
 }
 
 func (q *Queue) readIdleStatus(ctx context.Context, now time.Time) (*IdleReport, error) {

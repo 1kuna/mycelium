@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -26,8 +25,8 @@ type idleCapture struct {
 }
 
 type slotEvidence struct {
-	Class, State string
-	Reason       AdmissionPredicate
+	State  string
+	Reason AdmissionPredicate
 }
 
 type idleObservation struct {
@@ -50,21 +49,12 @@ type idleHistory struct {
 	previous map[idleSeries]idleObservation
 	at       time.Time
 	revision uint64
-	open     map[idleSeries]idleStored
-	closed   []idleStored
-	dirty    map[idleSeries]bool
-	bytes    uint64
-	allow    uint64
-	measured bool
+	since    map[idleSeries]time.Time // When each slot's current evidence began.
+	hours    map[idleSeries]map[int64]map[idleSpan]float64
+	dirty    bool
 
-	db          *sql.DB // Replacement takes both readMu and flushMu.
-	readMu      sync.RWMutex
-	path        string
-	incremental bool
-	flushMu     sync.Mutex
-	retained    uint64
-	loaded      bool
-	reclaim     bool // More free pages or a truncation blocked by a reader.
+	path    string
+	flushMu sync.Mutex
 }
 
 // A replaceable mailbox bounds speculative projection under pressure. A
@@ -198,8 +188,8 @@ func (q *Queue) detectIdleDefects() {
 	h.mu.Lock()
 	at := h.at
 	for series, e := range h.previous {
-		if span, open := h.open[series]; open && e.State == cardIdleWorkWaiting && e.slot.Defect != "" {
-			defects = append(defects, slot{series, e.Reason, time.Unix(0, span.start)})
+		if e.State == cardIdleWorkWaiting && e.slot.Defect != "" {
+			defects = append(defects, slot{series, e.Reason, h.since[series]})
 		}
 	}
 	h.mu.Unlock()
@@ -247,9 +237,6 @@ func (e *idleObservation) expire(at time.Time) {
 }
 
 func (h *idleHistory) observe(revision uint64, at time.Time, next map[idleSeries]idleObservation, valid bool) {
-	if h.open == nil {
-		h.open, h.dirty = map[idleSeries]idleStored{}, map[idleSeries]bool{}
-	}
 	displaced := !valid || revision != h.revision+1
 	for series, old := range h.previous {
 		if at.After(h.at) {
@@ -263,55 +250,40 @@ func (h *idleHistory) observe(revision uint64, at time.Time, next map[idleSeries
 			from := maxTime(h.at, stop)
 			if !displaced && !old.inventoryUntil.IsZero() && from.Before(old.inventoryUntil) {
 				cut := minTime(at, old.inventoryUntil)
-				h.extend(series, from, cut, unknownIdleObservation(old.Class, idleMissingReport))
+				h.extend(series, from, cut, unknownIdleObservation(idleMissingReport))
 				from = cut
 			}
-			h.extend(series, from, at, unknownIdleObservation(old.Class, gap))
-		}
-		if _, present := next[series]; valid && !present {
-			h.closeSpan(series)
-			delete(h.open, series)
-			delete(h.dirty, series)
+			h.extend(series, from, at, unknownIdleObservation(gap))
 		}
 	}
 	if !valid {
 		next = maps.Clone(h.previous)
-		for series, old := range next {
-			next[series] = unknownIdleObservation(old.Class, idleDisplacedCapture)
+		for series := range next {
+			next[series] = unknownIdleObservation(idleDisplacedCapture)
 		}
 	}
-	h.previous, h.at, h.revision = next, maxTime(h.at, at), revision
+	since := make(map[idleSeries]time.Time, len(next))
+	for series, e := range next {
+		if old, ok := h.previous[series]; ok && old.slotEvidence == e.slotEvidence && old.slot == e.slot {
+			since[series] = h.since[series]
+		} else {
+			since[series] = at
+		}
+	}
+	h.previous, h.at, h.revision, h.since = next, maxTime(h.at, at), revision, since
 }
 
-func unknownIdleObservation(class, reason string) idleObservation {
-	return idleObservation{slotEvidence: slotEvidence{Class: class, State: cardUnknown, Reason: AdmissionPredicate(reason)}}
+func unknownIdleObservation(reason string) idleObservation {
+	return idleObservation{slotEvidence: slotEvidence{State: cardUnknown, Reason: AdmissionPredicate(reason)}}
 }
 
+// extend counts the span from start to end in each hour it covers.
 func (h *idleHistory) extend(series idleSeries, start, end time.Time, e idleObservation) {
-	if !end.After(start) {
-		return
-	}
-	old, ok := h.open[series]
-	if ok && old.end == start.UnixNano() && old.slot == e.slot && old.evidence == e.slotEvidence {
-		old.end = end.UnixNano()
-		h.open[series], h.dirty[series] = old, true
-		return
-	}
-	data, err := json.Marshal(e.slot)
-	if err != nil {
-		return
-	}
-	if ok {
-		h.closeSpan(series)
-	}
-	h.open[series], h.dirty[series] = idleStored{series: series, start: start.UnixNano(), end: end.UnixNano(),
-		evidence: e.slotEvidence, slot: e.slot, data: data}, true
-}
-
-func (h *idleHistory) closeSpan(series idleSeries) {
-	old := h.open[series]
-	if h.dirty[series] && old.size() <= h.allow-min(h.allow, h.bytes) {
-		h.closed = append(h.closed, old)
-		h.bytes += old.size()
+	span := idleSpan{e.State, string(e.Reason), e.slot.Activity, e.slot.Defect}
+	for start.Before(end) {
+		hour := start.Truncate(time.Hour)
+		stop := minTime(end, hour.Add(time.Hour))
+		h.add(series, hour.Unix(), span, stop.Sub(start).Seconds())
+		start = stop
 	}
 }

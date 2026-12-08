@@ -512,7 +512,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	}
 	q.traceStartup("load_usage_reader")
 	q.initShutdown()
-	q.openIdleHistory(path + ".idle")
+	q.openIdleHistory(path + ".idle-hours")
 	if checkpointPath != "" {
 		q.initShutdown()
 		q.walCheckpoint.start(q.shutdownContext, checkpointPath, q.persistencePageBytes)
@@ -1330,8 +1330,7 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	}); err != nil {
 		return err
 	}
-	q.measureIdleBudget(requestCtx)
-	q.flushIdleEvidence(requestCtx)
+	q.flushIdleEvidence()
 	if q.sharedWriter != nil && !fileAvailable {
 		return q.sweepQueueFiles(requestCtx, false)
 	}

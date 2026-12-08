@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -11,9 +10,11 @@ import (
 
 const idleReportWindow = 168 * time.Hour
 
+// slotReport is each slot's hours over the window: every stored hour that
+// overlaps it, the time since the latest observation, and the rest unknown.
 func (q *Queue) slotReport(ctx context.Context, since, through time.Time) (*UtilizationReport, error) {
 	r := &UtilizationReport{Since: since, Through: through, Cards: []CardUtilization{},
-		Coverage: "elapsed hours per accelerator or CPU pool; unknown spans show the reason."}
+		Coverage: "elapsed hours per accelerator or CPU pool, by the hour; unknown spans show the reason."}
 	if !through.After(since) {
 		return r, nil
 	}
@@ -23,27 +24,37 @@ func (q *Queue) slotReport(ctx context.Context, since, through time.Time) (*Util
 	h.captureMu.Unlock()
 	h.mu.Lock()
 	current, observed, revision := h.previous, h.at, h.revision
+	stored := map[idleSeries]map[idleSpan]float64{}
+	for series, hours := range h.hours {
+		for hour, spans := range hours {
+			if start := time.Unix(hour, 0); start.Add(time.Hour).After(since) && start.Before(through) {
+				for span, seconds := range spans {
+					if stored[series] == nil {
+						stored[series] = map[idleSpan]float64{}
+					}
+					stored[series][span] += seconds
+				}
+			}
+		}
+	}
 	h.mu.Unlock()
+	live := revision >= latest && !observed.After(through)
 
-	cards := map[string]*CardUtilization{}
-	cursors := map[string]time.Time{}
-	card := func(key string) (*CardUtilization, error) {
-		if c := cards[key]; c != nil {
-			return c, nil
+	cards := map[idleSeries]*CardUtilization{}
+	card := func(series idleSeries) error {
+		if cards[series] != nil {
+			return nil
 		}
 		var id IdleSlotIdentity
-		if err := json.Unmarshal([]byte(key), &id); err != nil {
-			return nil, err
+		if err := json.Unmarshal([]byte(series), &id); err != nil {
+			return err
 		}
-		c := &CardUtilization{Host: id.Host, Machine: id.Machine, Device: id.Device, Platform: id.Platform,
+		cards[series] = &CardUtilization{Host: id.Host, Machine: id.Machine, Device: id.Device, Platform: id.Platform,
 			Current: cardUnknown, CurrentReason: idleMissingReport, Hours: map[string]float64{}}
-		cards[key] = c
-		return c, nil
+		return nil
 	}
-
-	// A slot present in inventory gets a full-window denominator, including
-	// time before the first retained observation. Retired slots can still be
-	// reported from overlapping history.
+	// A slot present in inventory gets the full window; retired slots are
+	// reported from the hours they have.
 	if index := q.readIndex(ctx); index != nil {
 		state, err := index.capture.generation.live(ctx)
 		if err != nil {
@@ -62,87 +73,39 @@ func (q *Queue) slotReport(ctx context.Context, since, through time.Time) (*Util
 				}
 			}
 			for _, t := range targets {
-				series := slotIdleSeries(t)
-				c, err := card(string(series))
-				if err != nil {
+				if err := card(slotIdleSeries(t)); err != nil {
 					return nil, err
 				}
-				if e, ok := current[series]; ok && revision >= latest && !observed.After(through) {
-					switch {
-					case e.validUntil.IsZero() || e.validUntil.After(through):
-						c.Current, c.CurrentReason = e.State, string(e.Reason)
-						if e.State == cardIdleWorkWaiting {
-							c.CurrentDefect = e.slot.Defect
-						}
-					case !e.inventoryUntil.IsZero() && !e.inventoryUntil.After(through):
-						c.CurrentReason = idleStaleInventory
-					}
-				}
 			}
 		}
 	}
-
-	h.readMu.RLock()
-	defer h.readMu.RUnlock()
-	if h.db != nil {
-		rows, err := h.db.QueryContext(ctx, `SELECT host,start,end,state,reason,data FROM host_idle_intervals
-WHERE host>=x'73' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, since.UnixNano(), through.UnixNano())
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var series, state, reason string
-			var start, end int64
-			var data []byte
-			if err := rows.Scan(&series, &start, &end, &state, &reason, &data); err != nil {
-				return nil, err
-			}
-			key := series[1:]
-			from, until := time.Unix(0, start).UTC(), time.Unix(0, end).UTC()
-			c, err := card(key)
-			if err != nil {
-				return nil, err
-			}
-			cursor := maxTime(since, cursors[key])
-			from, until = maxTime(cursor, from), minTime(through, until)
-			if !until.After(from) {
-				continue
-			}
-			if err := r.addSlot(ctx, c, cursor, from, cardUnknown, idleMissingReport, SlotRefusal{}); err != nil {
-				return nil, err
-			}
-			var detail SlotRefusal
-			if err := json.Unmarshal(data, &detail); err != nil {
-				return nil, err
-			}
-			if err := r.addSlot(ctx, c, from, until, state, reason, detail); err != nil {
-				return nil, err
-			}
-			cursors[key] = until
-		}
-		if err := rows.Err(); err != nil {
+	for series := range stored {
+		if err := card(series); err != nil {
 			return nil, err
 		}
 	}
-	for _, key := range slices.Sorted(maps.Keys(cards)) {
-		c := cards[key]
-		from, reason := maxTime(since, cursors[key]), idleMissingReport
-		if e, ok := current[idleSeries(key)]; ok && revision >= latest && !observed.After(through) {
-			cut := time.Time{}
-			switch {
-			case e.State == cardUnknown:
-				cut, reason = observed, string(e.Reason)
-			case !e.inventoryUntil.IsZero() && e.inventoryUntil.Before(through):
-				cut, reason = e.inventoryUntil, idleStaleInventory
-			}
-			if err := r.addSlot(ctx, c, from, cut, cardUnknown, idleMissingReport, SlotRefusal{}); err != nil {
-				return nil, err
-			}
-			from = maxTime(from, cut)
+	for series, c := range cards {
+		covered := 0.0
+		for span, seconds := range stored[series] {
+			r.addSlot(c, seconds/3600, span)
+			covered += seconds
 		}
-		if err := r.addSlot(ctx, c, from, through, cardUnknown, reason, SlotRefusal{}); err != nil {
-			return nil, err
+		if e, ok := current[series]; ok && live {
+			stop := through
+			if !e.validUntil.IsZero() {
+				stop = minTime(stop, e.validUntil)
+			}
+			if stop.Equal(through) {
+				c.Current, c.CurrentReason, c.CurrentDefect = e.State, string(e.Reason), e.slot.Defect
+			}
+			from := maxTime(since, observed)
+			if stop.After(from) {
+				r.addSlot(c, stop.Sub(from).Hours(), idleSpan{e.State, string(e.Reason), e.slot.Activity, e.slot.Defect})
+				covered += stop.Sub(from).Seconds()
+			}
+		}
+		if rest := through.Sub(since).Seconds() - covered; rest > 0 {
+			r.addSlot(c, rest/3600, idleSpan{State: cardUnknown, Reason: idleMissingReport})
 		}
 		r.IdleCardHoursWhileWait += c.Hours[cardIdleWorkWaiting]
 		for code, hours := range c.DefectByReason {
@@ -163,32 +126,27 @@ WHERE host>=x'73' AND host<x'74' AND end>? AND start<? ORDER BY host,start`, sin
 	return r, nil
 }
 
-func (r *UtilizationReport) addSlot(ctx context.Context, c *CardUtilization, from, until time.Time, state, reason string, detail SlotRefusal) error {
-	if !until.After(from) {
-		return nil
-	}
-	hours := until.Sub(from).Hours()
-	c.Hours[state] += hours
-	if c.Platform != "cpu" && (detail.Activity == slotIdle || detail.Activity == slotRunning) {
+func (r *UtilizationReport) addSlot(c *CardUtilization, hours float64, s idleSpan) {
+	c.Hours[s.State] += hours
+	if c.Platform != "cpu" && (s.Activity == slotIdle || s.Activity == slotRunning) {
 		r.nonProductionHours += hours
-		if detail.Activity == slotRunning {
+		if s.Activity == slotRunning {
 			r.nonProductionBusyHours += hours
 		}
 	}
-	switch state {
+	switch s.State {
 	case cardIdleWorkWaiting:
-		addSlotHours(&c.IdleByReason, reason, hours)
-		if detail.Defect != "" {
-			addSlotHours(&c.DefectByReason, reason, hours)
+		addSlotHours(&c.IdleByReason, s.Reason, hours)
+		if s.Defect != "" {
+			addSlotHours(&c.DefectByReason, s.Reason, hours)
 		}
 	case cardBusyWorkWaiting:
-		addSlotHours(&c.BusyByReason, reason, hours)
+		addSlotHours(&c.BusyByReason, s.Reason, hours)
 	case cardHeld:
-		addSlotHours(&c.HeldByReason, reason, hours)
+		addSlotHours(&c.HeldByReason, s.Reason, hours)
 	case cardUnknown:
-		addSlotHours(&c.UnknownByReason, reason, hours)
+		addSlotHours(&c.UnknownByReason, s.Reason, hours)
 	}
-	return nil
 }
 
 func addSlotHours(dst *map[string]float64, reason string, hours float64) {

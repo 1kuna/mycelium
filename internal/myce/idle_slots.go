@@ -13,11 +13,8 @@ const (
 	idleDisplacedCapture = "displaced_capture"
 )
 
-// idleSeries is a slot's JSON identity. Stored rows prefix it with
-// slotSeries, which keeps them apart from other rows in the shared table.
+// idleSeries is a slot's JSON identity.
 type idleSeries string
-
-const slotSeries = "s"
 
 type IdleSlotIdentity struct {
 	Host     string `json:"host"`
@@ -49,7 +46,6 @@ type SlotRefusal struct {
 	Activity  string             `json:"activity,omitempty"`
 	Predicate AdmissionPredicate `json:"predicate,omitempty"`
 	Defect    string             `json:"defect,omitempty"`
-	Source    string             `json:"source,omitempty"`
 }
 
 // slotDemand is a job that uses the slot, and the reason it isn't running
@@ -62,7 +58,7 @@ type slotDemand struct {
 
 func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool, until time.Time) (e idleObservation) {
 	now := q.clock.Now()
-	e = idleObservation{slotEvidence: slotEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
+	e = idleObservation{validUntil: until, inventoryUntil: until}
 	switch {
 	case q.unreported[m.ID] || m.LastSeen.IsZero():
 		e.State, e.Reason = cardUnknown, idleMissingReport
@@ -95,7 +91,7 @@ func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool,
 		e.slot.Predicate = predicateMaintenance
 	}
 	if e.slot.Predicate != "" {
-		e.State, e.Reason, e.slot.Source = cardHeld, "drain_maintenance", "policy"
+		e.State, e.Reason = cardHeld, "drain_maintenance"
 		if busy {
 			e.State = cardBusy
 		}
@@ -113,7 +109,7 @@ func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool,
 		// else the first reason: the slot is idle legitimately only while
 		// every job that could use it waits legitimately.
 		if rule := d.why.Broken(now); e.slot.Predicate == "" || rule != "" && e.slot.Defect == "" {
-			e.slot, e.Reason = SlotRefusal{Predicate: AdmissionPredicate(d.why.Code), Defect: rule, Source: "placement"}, AdmissionPredicate(d.why.Code)
+			e.slot, e.Reason = SlotRefusal{Predicate: AdmissionPredicate(d.why.Code), Defect: rule}, AdmissionPredicate(d.why.Code)
 			if !d.why.Until.IsZero() {
 				e.expire(d.why.Until)
 			}
@@ -124,7 +120,8 @@ func (q *Queue) observeSlot(m, target *Machine, demand []slotDemand, fresh bool,
 	case waiting:
 		e.State = cardIdleWorkWaiting
 		if busy {
-			e.State = cardBusyWorkWaiting
+			// A busy slot isn't idle: no defect.
+			e.State, e.slot.Defect = cardBusyWorkWaiting, ""
 		}
 	case busy:
 		e.State = cardBusy

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"path/filepath"
 	"runtime"
 )
 
@@ -61,25 +60,4 @@ func diagnosticCapacityBytes(dir string) int64 {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	return int64(min(uint64(math.MaxInt64-1), spareCapacity(capacity, 0, mem.HeapAlloc)/2))
-}
-
-// measureIdleBudget sizes the optional idle history from this host's spare
-// memory and disk. It runs on the tick's goroutine, outside q.mu.
-func (q *Queue) measureIdleBudget(ctx context.Context) {
-	read := q.retentionCapacity
-	if read == nil {
-		read = func(ctx context.Context) (RetentionCapacity, error) {
-			return queueRetentionCapacity(ctx, filepath.Dir(q.lock.Name()))
-		}
-	}
-	capacity, err := read(ctx)
-	var mem runtime.MemStats
-	runtime.ReadMemStats(&mem)
-	q.idleHistory.setBudget(err == nil, spareCapacity(capacity, 0, mem.HeapAlloc))
-}
-
-// writerBusy reports measured writer pressure; optional writes yield to it.
-func (q *Queue) writerBusy() bool {
-	p := q.mu.pressure.Load()
-	return p != nil && p.measurement().busy
 }
