@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -383,5 +384,103 @@ func TestImportCarriesSharedHostSlice(t *testing.T) {
 	os.WriteFile(dump, []byte(header+"\n"+unsliced+"\n"), 0o600)
 	if _, err := Import(dump, filepath.Join(t.TempDir(), "queue.db"), clock); err == nil || !strings.Contains(err.Error(), "allowance") {
 		t.Fatalf("imported an interactive host with no allowance: %v", err)
+	}
+}
+
+// storedBlobs stands for a file store that holds every file.
+type storedBlobs struct{ contract.Blobs }
+
+func (storedBlobs) Stat(context.Context, contract.FileRef) (bool, error) { return true, nil }
+
+// A grouped child from a release before r6.77 ran pieces a and b in one
+// child, and r6.77 gave each key that child's result. Piece c finishes after
+// the cutover: the parent settles with every piece's output under its own
+// key, never under an empty piece. An unfinished grouped child's pieces
+// start afresh, one child each, derived from the parent.
+func TestImportCarriesGroupedChildPieces(t *testing.T) {
+	ref := func(c string) string { return `{"sha256":"` + strings.Repeat(c, 64) + `","size_bytes":2}` }
+	spec := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"fan_out":{"pieces":[{"key":"a","args":["1"]},{"key":"b","args":["2"]},{"key":"c","args":["3"]}],"max_concurrency":2},"outputs":{"o":"o"}}`
+	child := func(cmd string) string {
+		return `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep"` + cmd + `]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"outputs":{"o":"o"}}`
+	}
+	dump := strings.Join([]string{
+		`{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`,
+		`{"kind":"job","id":"grpfan01","spec":` + spec + `,"state":"queued","queued":"2026-12-08T09:00:00Z","fan_out_children":["grouped1","piecec01"],"fan_out_next":3}`,
+		`{"kind":"job","id":"grouped1","spec":` + child("") + `,"state":"succeeded","queued":"2026-12-08T09:00:00Z","attempt":1,"batch_parent":"grpfan01","pieces":[{"key":"a","args":["1"]},{"key":"b","args":["2"]}],"output_refs":{"o":` + ref("d") + `},"finished_at":"2026-12-08T09:30:00Z"}`,
+		`{"kind":"job","id":"piecec01","spec":` + child(`,"3"`) + `,"state":"queued","queued":"2026-12-08T09:00:00Z","batch_parent":"grpfan01","piece":"c"}`,
+		`{"kind":"job","id":"grpfan02","spec":` + spec + `,"state":"queued","queued":"2026-12-08T09:00:00Z","fan_out_children":["grouped2"],"fan_out_next":2}`,
+		`{"kind":"job","id":"grouped2","spec":` + child("") + `,"state":"running","queued":"2026-12-08T09:00:00Z","attempt":1,"batch_parent":"grpfan02","pieces":[{"key":"a","args":["1"]},{"key":"b","args":["2"]}]}`,
+	}, "\n") + "\n"
+	out := filepath.Join(t.TempDir(), "dump.jsonl")
+	os.WriteFile(out, []byte(dump), 0o600)
+	clock := contract.NewFakeClock(importAt)
+	db := filepath.Join(t.TempDir(), "queue.db")
+	rep, err := Import(out, db, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Retired) != 1 || rep.Retired[0].ID != "grouped2" {
+		t.Fatalf("the unfinished grouped child is not reported: %+v", rep.Retired)
+	}
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
+		Blobs: storedBlobs{}, LegacyFingerprint: author.LegacyFingerprint, FileRetention: core.DefaultFileRetention})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	ctx := context.Background()
+
+	// The unfinished group: one queued child per piece, each running its
+	// own piece, the first under the grouped child's ID.
+	two, _ := q.Job(ctx, "grpfan02")
+	if two.FanOut == nil || len(two.FanOut.Children) != 3 || two.FanOut.Children[0] != "grouped2" {
+		t.Fatalf("unfinished group's parent %+v", two.FanOut)
+	}
+	for i, id := range two.FanOut.Children {
+		c, _ := q.Job(ctx, id)
+		if key := []string{"a", "b", "c"}[i]; c.State != contract.StateQueued || c.Batch == nil || c.Batch.Pieces[0].Key != key || c.ResumeFiles != nil {
+			t.Fatalf("piece %s: %s %+v", key, c.State, c.Batch)
+		}
+	}
+
+	// The finished group: a and b succeeded; c runs and succeeds after cutover.
+	one, _ := q.Job(ctx, "grpfan01")
+	if one.FanOut == nil || len(one.FanOut.Children) != 3 || one.FanOut.Children[0] != "grouped1" || one.FanOut.Children[2] != "piecec01" {
+		t.Fatalf("finished group's parent %+v", one.FanOut)
+	}
+	if b, _ := q.Job(ctx, one.FanOut.Children[1]); b.State != contract.StateSucceeded || b.Batch == nil || b.Batch.Pieces[0].Key != "b" || b.OutputRefs["o"].SHA256 != strings.Repeat("d", 64) {
+		t.Fatalf("piece b %s %+v %v", b.State, b.Batch, b.OutputRefs)
+	}
+	inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, Fingerprint: "hw1"}
+	q.Checkin(ctx, contract.Checkin{Machine: "box", Session: "s", Inventory: &inv})
+	q.Tick(ctx)
+	reply, err := q.Checkin(ctx, contract.Checkin{Machine: "box", Session: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started *contract.AttemptRef
+	for _, d := range reply.Directives {
+		if d.Ref.Job == "piecec01" {
+			started = &d.Ref
+		}
+	}
+	if started == nil {
+		t.Fatalf("piece c never started: %+v", reply.Directives)
+	}
+	zero := 0
+	var cOut contract.FileRef
+	json.Unmarshal([]byte(ref("e")), &cOut)
+	if err := q.Complete(ctx, contract.AttemptResult{Ref: *started, Machine: "box", Session: "s", Success: true, ExitCode: &zero,
+		Outcome: contract.OutcomeAccepted, Outputs: contract.FileManifest{"o": cOut}, Released: true, Run: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	done, _ := q.Job(ctx, "grpfan01")
+	want := map[string]string{"a/o": strings.Repeat("d", 64), "b/o": strings.Repeat("d", 64), "c/o": strings.Repeat("e", 64)}
+	got := map[string]string{}
+	for name, r := range done.OutputRefs {
+		got[name] = r.SHA256
+	}
+	if done.State != contract.StateSucceeded || !maps.Equal(got, want) {
+		t.Fatalf("parent %s with outputs %v, want %v", done.State, got, want)
 	}
 }

@@ -74,7 +74,7 @@ func pattern(n int) []byte {
 // fakeQueue is the queue's file reference index, enough to drive retention:
 // it learns uploads through OnStored, holds live jobs' inputs, condemns the
 // rest after the cutoff, and refuses a submit naming a condemned file as
-// retryable.
+// retryable until the next CondemnFiles call ends the condemnation.
 type fakeQueue struct {
 	contract.Queue
 	clock     contract.Clock
@@ -92,12 +92,12 @@ func (q *fakeQueue) stored(ref contract.FileRef) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.uploaded[ref.SHA256] = q.clock.Now()
-	delete(q.condemned, ref.SHA256)
 }
 
 func (q *fakeQueue) CondemnFiles(_ context.Context, before time.Time) ([]contract.FileRef, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.condemned = map[string]bool{}
 	var out []contract.FileRef
 	for sha, at := range q.uploaded {
 		if !q.held[sha] && at.Before(before) {
