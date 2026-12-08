@@ -70,10 +70,11 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 type worker struct {
-	cfg     Config
-	clock   contract.Clock
-	session string
-	environ []string // the worker's own environment, read once; jobs get the filtered part
+	stopLogs context.CancelFunc // ends sendLogs
+	cfg      Config
+	clock    contract.Clock
+	session  string
+	environ  []string // the worker's own environment, read once; jobs get the filtered part
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
@@ -135,7 +136,7 @@ func (w *worker) run(ctx context.Context) error {
 			return ErrUpgraded
 		}
 		if w.left {
-			w.wg.Wait()
+			w.exit()
 			log.Printf("worker: %s left the fleet", w.cfg.Node.Host)
 			return nil
 		}
@@ -166,9 +167,19 @@ func (w *worker) start(ctx context.Context) error {
 	if err := w.recover(ctx); err != nil {
 		return err
 	}
+	logs, stop := context.WithCancel(ctx)
+	w.stopLogs = stop
 	w.wg.Add(1)
-	go w.sendLogs(ctx)
+	go w.sendLogs(logs)
 	return nil
+}
+
+// exit stops the log sender and waits for the worker's goroutines. The
+// sender runs until its context ends, so waiting without stopping it hung
+// a leaving worker, which then fell silent instead of exiting.
+func (w *worker) exit() {
+	w.stopLogs()
+	w.wg.Wait()
 }
 
 // awaitBound waits until the queue holds this machine's attempts under this

@@ -672,6 +672,13 @@ func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
 	if !leaving() {
 		t.Fatal("an empty leaving worker kept running")
 	}
+	exited := make(chan struct{})
+	go func() { h.w.exit(); close(exited) }()
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a leaving worker hung waiting for its log sender") // seen live
+	}
 }
 
 // An upgrade that met a stalled queue is fetched again at the next check-in
