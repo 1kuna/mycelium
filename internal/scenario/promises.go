@@ -284,7 +284,8 @@ func (suite suite) memory(t *testing.T) {
 		result := scenarioResult(a)
 		result.Success = true
 		result.OutputRefs = FileManifest{"result.txt": f.upload(output)}
-		result.MemoryPeak = &MemoryPeak{HostGB: worker.FreeHostMemoryGB / 2}
+		peak := worker.FreeHostMemoryGB / 2
+		result.MemoryPeak = &MemoryPeak{HostGB: peak, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: peak, Complete: true}}}
 		f.call("/api/workers/complete", result, nil)
 		f.expectResult(a.ID, "succeeded", cpuNode, map[string]string{"result.txt": output})
 

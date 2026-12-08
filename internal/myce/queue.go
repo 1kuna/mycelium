@@ -1582,7 +1582,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 						now := q.clock.Now()
 						j.FinishedAt = &now
 					} else if learned || j.Reason == memoryPressureCause {
-						q.retryMemoryStop(j, learned)
+						q.retryMemoryStop(j)
 					} else if !awaitFinal {
 						q.retry(j, j.Reason)
 					}
@@ -1766,7 +1766,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			admissionRequeueOutcome(&outcome)
 		}
 	} else if poolPressure && !r.Success && !oomFailure {
-		q.retryMemoryStop(j, learnedMemoryStop)
+		q.retryMemoryStop(j)
 	} else if !r.Success && !oomFailure && cancelledPreparation(r) {
 		// Started is an authorization fence, not proof main executed. A worker
 		// lifecycle cancellation with exact no-main evidence spends no budget.
@@ -1809,7 +1809,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		if pooledMemory(j) && memoryPools(j).LimitGB > 0 {
 			j.State, j.Reason = "failed", "command exceeded explicit memory limit"
 		} else if j.StartedAt != nil && (learnedMemoryStop || r.MemoryPeak != nil || poolPressure) {
-			q.retryMemoryStop(j, learnedMemoryStop)
+			q.retryMemoryStop(j)
 		} else {
 			j.State, j.Reason = "failed", "command failed: "+r.Error
 		}
@@ -2112,7 +2112,6 @@ func cloneMachine(m *Machine) Machine {
 		out.HostHealth.delivery = m.HostHealth.delivery
 	}
 	if out.MemoryShadow != nil {
-		out.MemoryShadow.stopForecast = m.MemoryShadow.stopForecast
 		out.MemoryShadow.sampleAge = m.MemoryShadow.sampleAge
 		out.MemoryShadow.sampledAt = m.MemoryShadow.sampledAt
 		out.MemoryShadow.freshFor = m.MemoryShadow.freshFor

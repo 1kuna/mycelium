@@ -393,7 +393,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		c.ephemeralRefusal = safeEphemeralRefusal(ephemeralRefusal(r.Header.Get(ephemeralRefusalHeader)))
 		if c.Machine.MemoryShadow != nil {
 			report := c.Machine.MemoryShadow
-			report.stopForecast = r.Header.Get(memoryStopHeader) == memoryStopProtocol
 			report.sampleAge = -1
 			if age, err := time.ParseDuration(r.Header.Get(memoryStopSampleAgeHeader)); err == nil && age >= 0 {
 				report.sampleAge = age

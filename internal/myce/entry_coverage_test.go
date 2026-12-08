@@ -98,7 +98,8 @@ func TestEntryCoverageResourceFailuresKeepTypeEligible(t *testing.T) {
 				r.ExecutionCause = tc.cause
 			}
 			peak, resident := 2.13, 2.08
-			r.MemoryPeak = &AttemptMemoryPeak{HostGB: &resident, NonreclaimableGB: &resident, CgroupGB: &peak, Events: tc.events}
+			r.MemoryPeak = &AttemptMemoryPeak{HostGB: &resident, NonreclaimableGB: &resident, CgroupGB: &peak, Events: tc.events,
+				Learned: &memoryRunPeaks{RAM: memoryRunPool{PeakGB: resident}}}
 			if err := q.Complete(r); err != nil {
 				t.Fatal(err)
 			}

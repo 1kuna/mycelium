@@ -90,7 +90,7 @@ func startAfterFixtureInputs(t *testing.T, w Worker, store *workerStore, job Job
 func startAfterFixtureInputsContext(t *testing.T, ctx context.Context, w Worker, store *workerStore, job Job) (*process, error) {
 	t.Helper()
 	for {
-		p, err := w.startContext(ctx, store, job)
+		p, err := w.startContext(ctx, store, fixtureOffer(w, job))
 		if !errors.Is(err, errWorkerCheckpoint) || !strings.Contains(err.Error(), "input copy pending") {
 			return p, err
 		}
@@ -112,7 +112,28 @@ func startAfterFixtureInputsContext(t *testing.T, ctx context.Context, w Worker,
 }
 
 func (w Worker) start(s *workerStore, j Job) (*process, error) {
-	return w.startContext(context.Background(), s, j)
+	return w.startContext(context.Background(), s, fixtureOffer(w, j))
+}
+
+// fixtureOffer gives a hand-built job the memory pools a queue offer carries,
+// sized from its declared needs.
+func fixtureOffer(w Worker, j Job) Job {
+	if j.Memory != nil {
+		return j
+	}
+	m := localJobMachine(w, j)
+	n := j.Spec.Needs
+	host := hostNeed(&m, n.MemoryGB, n.HostMemoryGB)
+	pools := MemoryPools{RAM: memoryPoolEstimate{TypicalGB: host, ChargeGB: host}, KeepGB: w.HostMemoryReserveGB}
+	if j.Spec.MemoryLimitGB != nil {
+		pools.LimitGB = *j.Spec.MemoryLimitGB
+	}
+	if !n.cpuOnly() && !m.UnifiedMemory {
+		perCard := n.MemoryGB / float64(max(1, len(j.AllocatedDevices)))
+		pools.Card = &memoryPoolEstimate{TypicalGB: perCard, ChargeGB: perCard}
+	}
+	j.Memory = &pools
+	return j
 }
 
 // Storage journeys explicitly pass prepareCheckpoint; lifecycle fixtures use

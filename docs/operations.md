@@ -2,7 +2,7 @@
 
 - [Install the queue](#install-and-upgrade)
 - [Add each other machine](#4-add-each-other-machine)
-- [Upgrade the fleet](#rolling-fleet-upgrades)
+- [Release and upgrade the fleet](#release-in-one-command)
 - [Day-to-day controls](#day-to-day-controls)
 - [Recover](#recover)
 
@@ -188,7 +188,7 @@ without a NAS can take regular jobs and use the queue's file store. The line has
 (`--expires` allows up to 1h), and it never contains the fleet token.
 
 `myce invite` needs an approved signed release
-([publish and approve a release](#publish-and-approve-an-onboarding-release));
+([release in one command](#release-in-one-command));
 without one it refuses with `release_unavailable` rather than hand a ticket to
 an unverified binary. It prints the queue address this machine uses. If that is
 loopback (a local shared-queue member) or the new machine can't reach it, pass
@@ -242,53 +242,59 @@ output of the test jobs. Say where the credential file lives, but not its
 contents. Mention anything you skipped or had to change. Point them to
 [day-to-day controls](#day-to-day-controls) for upkeep.
 
-## Publish and approve an onboarding release
+## Release in one command
 
-Run the full Darwin and Linux gates once for the release batch. Build from the
-exact committed candidate on the native signing Mac with Go, Python 3 and
-Xcode command-line tools. Supply `MYCE_DEVELOPER_ID` through its private
-environment.
+On the native signing Mac, with Go, Python 3, rsync and Xcode command-line
+tools, check out the exact committed candidate and run:
 
 ```sh
-python3 scripts/release-build.py fleet VERSION COMMIT OUTPUT
+python3 scripts/release-build.py release VERSION COMMIT OUTPUT
 ```
 
-Use a fresh output directory. This builds Linux through the release profile,
-downloads and verifies the accepted artifacts, builds and signs the Darwin
-binary, and assembles the release. Keep the existing Linux job receipt if
-assembly fails. Recover that job with `myce wait JOB_ID` and
-`myce result JOB_ID --out OUTPUT`; the build script's `darwin` and `assemble`
-subcommands let you resume without another Linux submission.
+`OUTPUT` is a fresh private directory outside the checkout. The release
+environment supplies `MYCE_DEVELOPER_ID`, `MYCE_RELEASE_SIGNING_KEY` (the
+approved Ed25519 private key file) and `MYCE_RELEASE_PUBLISH` (the rsync
+destination of the publisher directory that holds one directory per release).
+The command:
 
-Pass `--signing-key PRIVATE_SIGNING_KEY` if the approved Ed25519 key is on the
-signing Mac. If it lives on a separate trusted publisher, transfer the
-assembled artifacts and independently retain the assembly receipt's SHA-256.
-On that publisher, sign with:
+1. Qualifies the commit through the queue. It submits the full gate for each
+   release target as a test-class job (`mycelium-gate-full-OS-ARCH`), with the
+   queue's deployed release as the adjacent predecessor. The queue places each
+   job natively; jobs never receive `MYCE_TOKEN`.
+2. Stops at the first failed job and prints its job ID, attempt and
+   `myce result JOB --attempt N --out DIR`, which returns
+   `kept/gate-failures.txt`. The other gates keep running so every failure
+   can be fixed forward.
+3. Builds Linux as the `mycelium-release-build` job, builds and signs the
+   Darwin binary, assembles and signs the manifest.
+4. Publishes the release to `MYCE_RELEASE_PUBLISH/VERSION/`, beside the
+   approved release, and verifies the served manifest with the queue's
+   publisher key.
+5. Tags the commit, approves the release with `myce release approve VERSION`
+   and prints one receipt, also saved as `OUTPUT/receipt.json`.
 
-```sh
-myce release manifest --dir ASSEMBLED_DIR --version VERSION --commit COMMIT \
-  --assembly-receipt ASSEMBLED_DIR/build-provenance.json \
-  --assembly-sha256 TRUSTED_ASSEMBLY_RECEIPT_SHA256 --signing-key PRIVATE_SIGNING_KEY
-```
+Gate and build jobs are content-keyed, so rerunning the command for the same
+commit with a fresh `OUTPUT` reuses finished jobs. `--dry-run` qualifies and
+prints the receipt without building, signing, publishing, tagging or approving.
 
-The manifest command reads the assembly and signing key on the authorized
-publisher. Keep signing keys there. Verify the signed manifest
-with the independently provisioned public key before publishing:
+About an hour after approval, read `myce status` once for acceptance: fleet
+convergence, `request_latencies` and `rejected_requests`.
 
-```sh
-myce release approve --verify-only --release-manifest ASSEMBLED_DIR/release.json \
-  --release-key PUBLIC_PEM --release-url HTTPS_PUBLISHER_DIRECTORY
-```
+The production-state replay is not a queue job yet; run it as
+[release replay](development.md#queue-scenarios-and-release-replay) describes.
 
-Serve the signed manifest and artifacts unchanged from an HTTPS directory
-that serves downloads directly. For a private CA, pass its public certificate
-with `--release-ca PUBLIC_CA_PEM` when verifying and approving.
+### Publisher trust
 
-On first setup, provision publisher trust locally on the queue host with
-`--release-manifest RELEASE_JSON --release-key PUBLIC_PEM --release-url
-HTTPS_PUBLISHER_DIRECTORY` on the normal queue command. Keep the existing
-queue config and state. The same local route rotates the publisher key.
-For subsequent releases, [approve the fleet target](#rolling-fleet-upgrades).
+`myce release approve VERSION` reads the queue's approved release, fetches
+`VERSION/release.json` from the directory beside it and verifies it with the
+queue's publisher key and CA. On first setup, provision publisher trust
+locally on the queue host with `--release-manifest RELEASE_JSON --release-key
+PUBLIC_PEM --release-url HTTPS_PUBLISHER_DIRECTORY` (plus `--release-ca
+PUBLIC_CA_PEM` for a private CA) on the normal queue command. Keep the
+existing queue config and state. The same local route rotates the publisher
+key or moves the publisher. After a rotation that kept an older approval,
+approve once with the same flags on `myce release approve`. If the queue
+reports `release_publisher_key_unavailable`, provision trust first.
 
 ## Check queue activation
 
@@ -303,20 +309,9 @@ activation unverified. See [queue runtime status](status.md#queue-runtime).
 
 ## Rolling fleet upgrades
 
-Collect complete status history with `myce status --history --json`, then
-approve the published release with the queue's existing publisher public key.
-On the queue host, use the installed configuration:
-
-```sh
-myce release approve --config QUEUE_CONFIG \
-  --release-manifest RELEASE_JSON --release-key PUBLIC_PEM \
-  --release-url HTTPS_PUBLISHER_DIRECTORY
-```
-
-Include `--release-ca PUBLIC_CA_PEM` for private publisher trust. If the queue
-reports `release_publisher_key_unavailable`, provision trust through the local
-queue startup route above. Previously printed invites stay bound to their
-original release. Generate new invites after approval.
+[The release command](#release-in-one-command) approves the release.
+Previously printed invites stay bound to their original release. Generate new
+invites after approval.
 
 Approval sets the fleet target and the onboarding default. The queue replaces
 its own service first. Once it reports stable health on the target, workers
@@ -328,9 +323,7 @@ If an urgent repair requires stopping work, use the existing authorized host
 maintenance controls.
 
 `myce status` shows the fleet target, running versions and any reason a service
-has yet to converge. Compare worker sessions, release and service health,
-preserved job IDs and attempts, accepted outputs, and retained history with the
-before snapshot. Verify the installed consumer skill if the release changed it.
+has yet to converge. Verify the installed consumer skill if the release changed it.
 See [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs)
 when a service reports an update failure.
 
@@ -348,15 +341,7 @@ state decoder. Values for fields removed from the request schema are ignored
 there. HTTP request decoding remains strict, so removed fields receive the
 generic unknown-field error. No field-specific migration step is required.
 
-Run the adjacent-release compatibility check before the release, then follow
-the ordinary rolling-upgrade order.
-
-### Preserve accepted work evidence across a release
-
-Compare complete `myce status --history --json` snapshots, or follow all
-`jobs=all` pages. Compare accepted observation records, job and submission
-identities, exact attempt custody, and output manifests. Default status omits
-old terminal jobs.
+The release gates run the adjacent-release compatibility check.
 
 ### Verify the installed consumer skill
 

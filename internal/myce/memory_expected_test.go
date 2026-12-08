@@ -107,7 +107,7 @@ func TestPlacementXPUCardEvidenceRequiresCoveredInput(t *testing.T) {
 func r5Check(t *testing.T, q *Queue, m Machine, pool MemoryShadowPool, runs ...*Job) Reply {
 	t.Helper()
 	pool.sum()
-	m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, ReactionSeconds: 11, stopForecast: true}
+	m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, ReactionSeconds: 11}
 	return machineCheck(t, q, m, runs...)
 }
 

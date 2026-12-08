@@ -518,7 +518,6 @@ type stagedInputs struct {
 }
 
 func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (startedProcess *process, startErr error) {
-	w.acceptMemoryOffer(&j)
 	timing := s.launchRecorder(w.Clock)
 	w.launchTiming = timing
 	timing.enter(launchStaging)
@@ -1828,7 +1827,6 @@ func (w Worker) String() string {
 }
 
 func (w Worker) checkJobRAM(ctx context.Context, j Job) error {
-	w.acceptMemoryOffer(&j)
 	return w.checkJobRAMWithReservations(ctx, j, 0, 0)
 }
 

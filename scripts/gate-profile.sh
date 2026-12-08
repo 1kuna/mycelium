@@ -5,7 +5,7 @@ set -euo pipefail
 profile_mode=${1:-full}
 mode=$profile_mode
 [[ $profile_mode != full-linux-cgroup ]] || mode=full
-case "$mode" in full) gate=(full);; quick) gate=(quick --selection gate-selection.tsv);; *) echo "gate profile: unknown mode: $mode" >&2; exit 2;; esac
+case "$mode" in full) gate=(full "${@:2}");; quick) gate=(quick --selection gate-selection.tsv);; *) echo "gate profile: unknown mode: $mode" >&2; exit 2;; esac
 export GATE_FAILURE_REPORT="$PWD/gate-failures.txt"
 : > "$GATE_FAILURE_REPORT"
 phase=setup

@@ -690,10 +690,8 @@ memory_estimator.go	appendMemoryValue
 memory_estimator.go	familyKey
 memory_estimator.go	memoryMedian
 memory_estimator.go	newMemoryEvidence
-memory_estimator.go	observe
 memory_estimator.go	platformKey
 memory_estimator.go	stage
-memory_evidence.go	appendProjectedMemoryPeaks
 memory_evidence.go	loadMemoryEvidence
 memory_evidence.go	memoryEvidenceExact
 memory_evidence.go	memoryPlatform
@@ -706,7 +704,6 @@ memory_evidence.go	write
 memory_expected.go	acceptedGB
 memory_expected.go	completedRAMFloor
 memory_expected.go	currentMemoryEvidence
-memory_expected.go	learnsExpectedRAM
 memory_expected.go	memoryPoolReading
 memory_expected.go	needsXPUCardInputEvidence
 memory_expected.go	observeCompletedRAM
@@ -729,7 +726,6 @@ memory_owners.go	ramOwnersStatus
 memory_planning.go	memoryObservationMachine
 memory_planning.go	newMemoryPlanningCache
 memory_pools.go	admissionMemoryHints
-memory_pools.go	darwinFloorRAM
 memory_pools.go	defaultMemory
 memory_pools.go	exclusiveRAM
 memory_pools.go	hostRAMGateAfter
@@ -750,7 +746,6 @@ memory_pools.go	pooledHostCharge
 memory_pools.go	pooledKeep
 memory_pools.go	pooledMemory
 memory_pools.go	pooledSampleLimited
-memory_pools.go	recordLegacyPoolEvidence
 memory_pools.go	retainPoolPeaks
 memory_pools.go	stagedMemoryEvidence
 memory_pools.go	unifiedCUDAProduction
@@ -767,14 +762,10 @@ memory_room.go	hostMemoryTerms
 memory_room.go	hostReading
 memory_room.go	resolveHostAllowance
 memory_room.go	workerLiveReading
-memory_stop.go	usesAttemptStopForecast
-memory_stop_worker.go	cardStopKeep
 memory_stop_worker.go	darwinStopKeep
 memory_stop_worker.go	keepGB
 memory_stop_worker.go	linuxCPUStopKeep
-memory_stop_worker.go	qualifiedStopKeep
 memory_stop_worker.go	ramStopKeep
-memory_stop_worker.go	unifiedCUDAStopProbe
 model_hub.go	snapshotIdentity
 model_snapshot_resume.go	missingModelSnapshotCapability
 model_snapshot_resume.go	missingModelSnapshotResume

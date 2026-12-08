@@ -4,79 +4,41 @@ import (
 	"context"
 	"math"
 	"runtime"
+	"slices"
 	"time"
 )
 
-// A record is added only after probe 0b-2 passes on this platform and pool.
-// Detection includes the slowest footprint/free counter and its read time.
+// A measured stop: the fastest growth on a kind of pool times the worker's
+// time from detection to memory freed. A pool the kernel doesn't contain
+// keeps that much free so growth during a stop can't reach its owners.
+// Only measured kinds have one (probe 0b-2); the rest keep nothing extra.
 type memoryStopProbe struct {
 	fastestGBPerSecond    float64
 	detection, killToFree time.Duration
 }
 
 func (p memoryStopProbe) keepGB() float64 {
-	if !validRate(p.fastestGBPerSecond) || p.detection <= 0 || p.killToFree <= 0 {
-		return 0
-	}
 	return p.fastestGBPerSecond * (p.detection + p.killToFree).Seconds()
 }
 
 // #2468 measured an exact owned Xe stop at a synchronized boundary. Card
 // memory recovered in 55.320 ms. The entire fixture took 0.20 s and recovered
 // host RAM as well. Growth rates are from real attempts on the same kind.
-var memoryStopProbes = map[string]memoryStopProbe{
-	shadowLinuxDiscrete + "/xpu/ram": {
-		fastestGBPerSecond: 1.062778,
-		detection:          deviceMemorySamplePeriod + attemptMemorySamplePeriod,
-		killToFree:         210 * time.Millisecond,
-	},
+var xpuRAMStopProbe = memoryStopProbe{
+	fastestGBPerSecond: 1.062778,
+	detection:          deviceMemorySamplePeriod + attemptMemorySamplePeriod,
+	killToFree:         210 * time.Millisecond,
 }
 
-func qualifiedStopKeep(pool string, cadence time.Duration) float64 {
-	p := memoryStopProbes[pool]
-	// Probe with the shipping sampler. A faster probe sampler cannot qualify a
-	// slower production sampler.
-	if p.detection < cadence {
-		return 0
-	}
-	return p.keepGB()
-}
-
+// ramStopKeep is the host RAM stop term on a Linux host with a measured
+// discrete XPU, the only accelerator host with a measured stop. The macOS
+// offer carries its per-host reserve (darwinStopKeep).
 func ramStopKeep(m *Machine, goos string) float64 {
-	if goos == "darwin" {
-		return 0 // The macOS offer carries the qualified per-host reserve.
+	if goos == "linux" && !hostHasUnifiedCUDA(m) && hasMeasuredXPU(m) &&
+		slices.ContainsFunc(m.Devices, func(d MachineDevice) bool { return d.Platform == "xpu" && !d.UnifiedMemory }) {
+		return xpuRAMStopProbe.keepGB()
 	}
-	if goos != "linux" {
-		return 0
-	}
-	if hostHasUnifiedCUDA(m) {
-		probe := unifiedCUDAStopProbe()
-		if m.MemoryShadow != nil {
-			rate := m.MemoryShadow.FastestGrowth[shadowLinuxUnified+"/ram"]
-			if validRate(rate) {
-				probe.fastestGBPerSecond = max(probe.fastestGBPerSecond, rate)
-			}
-		}
-		return probe.keepGB()
-	}
-	keep := 0.0
-	for _, d := range m.Devices {
-		if !d.UnifiedMemory && (d.Platform != "xpu" || hasMeasuredXPU(m)) {
-			keep = max(keep, qualifiedStopKeep(shadowLinuxDiscrete+"/"+d.Platform+"/ram", deviceMemorySamplePeriod+attemptMemorySamplePeriod))
-		}
-	}
-	if m.Devices == nil && m.GPU != "cpu" && m.GPU != "xpu" && !m.UnifiedMemory {
-		keep = qualifiedStopKeep(shadowLinuxDiscrete+"/"+m.GPU+"/ram", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
-	}
-	return keep
-}
-
-func unifiedCUDAStopProbe() memoryStopProbe {
-	probe := memoryStopProbes[shadowLinuxUnified+"/ram"]
-	if !unifiedStopAttributionQualified || probe.detection < deviceMemorySamplePeriod+attemptMemorySamplePeriod {
-		return memoryStopProbe{}
-	}
-	return probe
+	return 0
 }
 
 // The p95 of completed attempts' peak footprint increments divided by the
@@ -90,8 +52,7 @@ func darwinStopKeep(m *Machine) float64 {
 	if m.CapabilityProfile.SystemMemoryBytes%(1<<30) != 0 {
 		return 0
 	}
-	probe := memoryStopProbe{fastestGBPerSecond: rate, detection: attemptMemorySamplePeriod, killToFree: 918 * time.Millisecond}
-	return probe.keepGB()
+	return memoryStopProbe{fastestGBPerSecond: rate, detection: attemptMemorySamplePeriod, killToFree: 918 * time.Millisecond}.keepGB()
 }
 
 func linuxCPUStopKeep(m *Machine) float64 {
@@ -105,26 +66,24 @@ func linuxCPUStopKeep(m *Machine) float64 {
 	return (memoryStopProbe{fastestGBPerSecond: rate, detection: attemptMemorySamplePeriod, killToFree: 918 * time.Millisecond}).keepGB()
 }
 
-func cardStopKeep(platform string) float64 {
-	if platform == "xpu" {
-		// #2468: p95 of each real attempt's largest increase between
-		// five-second card readings (377 attempts). Keep the whole step.
-		// The session's largest average slope covers sampler handoff and
-		// the 55.320 ms recovery, rounded up to 60 ms, after that reading.
-		const stepGB, slope = 6.138561, 1.779656
-		return stepGB + slope*(attemptMemorySamplePeriod+60*time.Millisecond).Seconds()
-	}
-	return qualifiedStopKeep(shadowLinuxDiscrete+"/"+platform+"/card", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
+// xpuCardStopKeep is the XPU card's stop term, the only measured card stop.
+func xpuCardStopKeep() float64 {
+	// #2468: p95 of each real attempt's largest increase between
+	// five-second card readings (377 attempts). Keep the whole step.
+	// The session's largest average slope covers sampler handoff and
+	// the 55.320 ms recovery, rounded up to 60 ms, after that reading.
+	const stepGB, slope = 6.138561, 1.779656
+	return stepGB + slope*(attemptMemorySamplePeriod+60*time.Millisecond).Seconds()
 }
 
 // An attempt's own sampler checks only its fresh footprint and fresh physical
 // free memory. The result uses the same durable receipt and exact process
 // identity checks as the explicit kill limit.
 type immediateMemoryStop struct {
-	pool                     string
-	keep, expected, reaction float64
-	free                     MemorySource
-	protectCold              bool
+	pool           string
+	keep, expected float64
+	free           MemorySource
+	protectCold    bool
 }
 
 func (s immediateMemoryStop) sample(ctx context.Context, clock Clock, attempt *process, reading shadowMemoryReading) bool {
@@ -137,7 +96,7 @@ func (s immediateMemoryStop) sample(ctx context.Context, clock Clock, attempt *p
 		return false
 	}
 	free, err := s.free(ctx)
-	if err != nil || !validMemoryValue(free) || free >= max(s.keep, reading.Fastest*s.reaction) || ctx.Err() != nil ||
+	if err != nil || !validMemoryValue(free) || free >= s.keep || ctx.Err() != nil ||
 		!reading.fresh(clock.Now(), s.samplePeriod()) {
 		return false
 	}
@@ -161,7 +120,6 @@ func (s immediateMemoryStop) samplePeriod() time.Duration {
 
 func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
 	term := ramStopKeep(&w.Machine, runtime.GOOS)
-	var reaction float64
 	measured := pooledMemory(&j) && memoryPools(&j).MeasuredRAM
 	switch {
 	case runtime.GOOS == "linux" && j.Spec.Needs.cpuOnly():
@@ -170,12 +128,9 @@ func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
 		}
 		term = linuxCPUStopKeep(&w.Machine)
 	case runtime.GOOS == "linux" && w.Machine.GPU == "xpu" && measured:
-		term = qualifiedStopKeep(shadowLinuxDiscrete+"/xpu/ram", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
+		term = xpuRAMStopProbe.keepGB()
 	case runtime.GOOS == "darwin" && measured:
 		term = darwinStopKeep(&w.Machine)
-	case runtime.GOOS == "linux" && unifiedCUDA(&w.Machine):
-		probe := unifiedCUDAStopProbe()
-		reaction = (probe.detection + probe.killToFree).Seconds()
 	}
 	if term == 0 || !w.supportsMemoryStops() {
 		return immediateMemoryStop{}
@@ -185,29 +140,18 @@ func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
 		keep = max(keep, w.Machine.SharedHost.InteractiveReserveGB)
 	}
 	keep = max(keep, term, memoryPools(&j).KeepGB)
-	return immediateMemoryStop{pool: "ram", keep: keep, expected: stopExpectedRAM(j, &w.Machine), reaction: reaction, free: w.hostRawMemorySource}
-}
-
-func (w Worker) cardStopReserve(d MachineDevice) float64 {
-	if !d.UnifiedMemory && d.Platform != "xpu" && w.supportsMemoryStops() {
-		return cardStopKeep(d.Platform)
-	}
-	return 0
+	return immediateMemoryStop{pool: "ram", keep: keep, expected: stopExpectedRAM(j, &w.Machine), free: w.hostRawMemorySource}
 }
 
 func (w Worker) immediateCardStop(j Job, d MachineDevice) immediateMemoryStop {
-	if d.UnifiedMemory || !validRate(d.TotalMemoryGB) {
+	// Only the XPU card has a measured stop.
+	if d.Platform != "xpu" || d.UnifiedMemory || !validRate(d.TotalMemoryGB) || !w.supportsMemoryStops() ||
+		!pooledMemory(&j) || !measuredCardOffer(memoryPools(&j), d.Platform) {
 		return immediateMemoryStop{}
 	}
-	if d.Platform == "xpu" && (!pooledMemory(&j) || !measuredCardOffer(memoryPools(&j), d.Platform)) {
-		return immediateMemoryStop{}
-	}
-	term := cardStopKeep(d.Platform)
-	if term == 0 || !w.supportsMemoryStops() {
-		return immediateMemoryStop{}
-	}
+	term := xpuCardStopKeep()
 	free, err := NewDeviceMemorySource(d.Platform, d.Selector, 0, 0, "dedicated")
-	if d.Platform == "xpu" && d.pciAddress != "" {
+	if d.pciAddress != "" {
 		xe := workerMachineProbe().XeFreeMemory
 		if xe == nil {
 			return immediateMemoryStop{}
@@ -221,7 +165,7 @@ func (w Worker) immediateCardStop(j Job, d MachineDevice) immediateMemoryStop {
 	}
 	// A measured physical reserve crossing still protects a cold XPU.
 	return immediateMemoryStop{pool: "card", keep: d.ReserveMemoryGB + term, expected: stopExpectedCard(j, d.Platform, d.TotalMemoryGB),
-		free: free, protectCold: d.Platform == "xpu"}
+		free: free, protectCold: true}
 }
 
 // A detached custodian stops only the pools its launching worker armed.

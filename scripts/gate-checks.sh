@@ -2,12 +2,13 @@
 # Native quick/full checks. Fleet quick supplies an already computed selection.
 set -euo pipefail
 usage() {
-  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full [--memory-cgroup PATH]|release REPLAY_ARGS...]' >&2
+  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full [--memory-cgroup PATH] [--previous SHA --old-version VERSION]|release REPLAY_ARGS...]' >&2
   exit 2
 }
 mode=${1:-quick}
 selection=
 memory_cgroup=()
+compat=()
 case "$mode" in
   quick)
     if [[ ${2:-} == --selection ]]; then
@@ -18,11 +19,16 @@ case "$mode" in
     fi
     ;;
   full)
-    if [[ ${2:-} == --memory-cgroup && $# == 3 && -n $3 ]]; then
-      memory_cgroup=("$3")
-    else
-      [[ $# == 1 ]] || usage
-    fi
+    shift
+    while (($#)); do
+      [[ -n ${2:-} ]] || usage
+      case $1 in
+        --memory-cgroup) memory_cgroup=("$2") ;;
+        --previous|--old-version) compat+=("$1" "$2") ;;
+        *) usage ;;
+      esac
+      shift 2
+    done
     ;;
   *) usage ;;
 esac
@@ -125,7 +131,7 @@ if [[ $mode == full ]]; then
   step go-tests go_other_tests
   step python-client python_tests discover -s clients/python/tests
   step upgrade-compat-regressions python3 scripts/test-upgrade-compat.py
-  step upgrade-compat python3 scripts/upgrade-compat.py run
+  step upgrade-compat python3 scripts/upgrade-compat.py run ${compat[@]+"${compat[@]}"}
 else
   while IFS=$'\t' read -r package pattern || [[ -n $package ]]; do
     [[ -n $package ]] || continue

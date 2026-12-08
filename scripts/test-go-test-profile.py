@@ -51,12 +51,13 @@ class GoTestProfileTests(unittest.TestCase):
             (root / 'scripts/gate.sh').write_text(
                 '#!/bin/sh\nprintf "%s\\n" "$@" > gate-args\nexit 0\n')
             (root / 'scripts/gate.sh').chmod(0o755)
-            run = subprocess.run(['bash', str(script)], cwd=root,
+            # The release command names the deployed predecessor.
+            run = subprocess.run(['bash', str(script), 'full', '--previous', 'abc', '--old-version', 'v1.0.0'], cwd=root,
                                  env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual((root / 'go-args').read_text(), 'mod download\n')
-            self.assertEqual((root / 'gate-args').read_text(), 'full\n')
+            self.assertEqual((root / 'gate-args').read_text(), 'full\n--previous\nabc\n--old-version\nv1.0.0\n')
             self.assertEqual((root / 'gate-result.txt').read_text(), 'gate full: exit=0\n')
             run = subprocess.run(['bash', str(script), 'quick'], cwd=root,
                                  env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
