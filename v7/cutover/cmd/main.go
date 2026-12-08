@@ -6,15 +6,19 @@
 //
 // It prints counts and IDs, never file contents or credentials, and writes
 // DIR/cutover-report.json and DIR/cutover-expected-jobs.txt (both 0600).
-// Only when every check passes (counts match, every unfinished job's frozen
-// environment was read, no unfinished production job needs a file r6.77's
-// store lacks, no production blocker) does it seal the database and its
+// Only when every check passes (the export read r6.77's queue state, counts
+// match, every unfinished job's frozen environment was read, no unfinished
+// production job needs a missing file or job, no production blocker) does it
+// seal the database and its
 // copied files (cutover.Seal), the evidence the installer requires before it
 // replaces the r6.77 queue. A rejected import leaves no seal. Each missing
 // file is reported with every record that names it.
-// Exit 0: imported and checked. Exit 1: an error, a count mismatch, an
-// unfinished job whose frozen environment r6.77 could not read, or an
-// unfinished production job missing an input, extension or checkpoint file.
+// Exit 0: imported and checked. Exit 1: an error, an export that read no
+// r6.77 queue state, an import of no job from an r6.77 that held some, a
+// count mismatch, an unfinished job whose frozen environment r6.77 could not
+// read, or an unfinished production job that needs a file r6.77's store
+// lacks or a job the export lacks, directly or through a job it depends on
+// (an after: producer, a fan-out piece) (cutover.Report.Stranded).
 // Exit 3: a production blocker (a production job running or due within the
 // hour, on a retired format, or open production work r6.77 refuses to let the
 // cutover drain strand): wait for it and run again.
@@ -78,14 +82,26 @@ func (j job) due() *time.Time {
 	return nil
 }
 
+// r677StateMarker is the committed state marker of an r6.77 queue
+// database (its queue row): the export reports the one it read.
+const r677StateMarker = "myce-normalized-state-v3"
+
 type summary struct {
-	Exported     map[string]int `json:"exported"`
-	Machines     int            `json:"machines"`
-	Extensions   int            `json:"extensions"`
-	Parity       int            `json:"parity"`
-	Receivers    int            `json:"receivers"`
-	Observations int            `json:"observations"`
-	Submissions  map[string]int `json:"submissions"`
+	// StateMarker is the committed queue state marker the export read from
+	// the backup before r6.77 opened it; empty for a backup holding no r6.77
+	// state, which r6.77 would open as a new, empty queue.
+	StateMarker string `json:"state_marker"`
+	// Jobs is every job record r6.77 holds, and SubmissionAnswer every job
+	// kept only as a keyed answer, exported or not.
+	Jobs             int            `json:"jobs"`
+	SubmissionAnswer int            `json:"submission_answers"`
+	Exported         map[string]int `json:"exported"`
+	Machines         int            `json:"machines"`
+	Extensions       int            `json:"extensions"`
+	Parity           int            `json:"parity"`
+	Receivers        int            `json:"receivers"`
+	Observations     int            `json:"observations"`
+	Submissions      map[string]int `json:"submissions"`
 	// Unfinished jobs whose frozen lock files r6.77's hydrate could not read
 	// or verify: v7 cannot compile their environment.
 	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable"`
@@ -165,6 +181,16 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 		submissions += n
 	}
 	var bad []string
+	// An export that read no r6.77 state exported a new, empty queue: the
+	// backup failed or holds something else.
+	if sum.StateMarker != r677StateMarker {
+		fmt.Printf("the export read no r6.77 queue state (state marker %q): the backup failed or is not r6.77's queue database\n", sum.StateMarker)
+		bad = append(bad, "no r6.77 queue state")
+	}
+	if rep.Kinds["job"] == 0 && sum.Jobs+sum.SubmissionAnswer > 0 {
+		fmt.Printf("the import holds no job, and r6.77 holds %d\n", sum.Jobs+sum.SubmissionAnswer)
+		bad = append(bad, "imported no job")
+	}
 	for _, c := range []struct {
 		what      string
 		r677, got int
@@ -196,12 +222,18 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 			fmt.Printf("  missing %s %d: %s\n", m.SHA256, m.SizeBytes, holders(m.Holders))
 		}
 	}
+	if len(rep.MissingJobs) > 0 {
+		fmt.Printf("jobs an unfinished job depends on that the export lacks: %d\n", len(rep.MissingJobs))
+		for _, m := range rep.MissingJobs {
+			fmt.Printf("  missing job %s: %s\n", m.ID, holders(m.Holders))
+		}
+	}
 	stranded := rep.Stranded()
 	for _, id := range stranded {
-		fmt.Printf("unfinished production %s needs files r6.77's store lacks (above): restore them in r6.77's store or end the job, then run again\n", id)
+		fmt.Printf("unfinished production %s needs files or jobs the export lacks (above), directly or through a job it depends on: restore them in r6.77 or end the job, then run again\n", id)
 	}
 	if len(stranded) > 0 {
-		bad = append(bad, "production jobs need missing files")
+		bad = append(bad, "production jobs need missing files or jobs")
 	}
 
 	// Production blockers (spec §6.2 step 1; retired formats, §6.1 step 4).
@@ -262,8 +294,8 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 	if len(bad) > 0 {
 		return 1, fmt.Errorf("the import does not match r6.77's export: %s", strings.Join(bad, ", "))
 	}
-	if len(rep.Missing) > 0 && !checkOnly {
-		fmt.Println("note: missing files were already missing in r6.77; an unfinished job above that needs one fails the same way in v7")
+	if (len(rep.Missing) > 0 || len(rep.MissingJobs) > 0) && !checkOnly {
+		fmt.Println("note: missing files and jobs were already missing in r6.77; an unfinished job above that needs one fails the same way in v7")
 	}
 	// The evidence `myce install queue` requires, written only once every
 	// check above accepted this import.
@@ -307,6 +339,9 @@ func holders(hs []cutover.Holder) string {
 		who := h.Use
 		if h.Job != "" {
 			who = h.Job + " " + h.Use
+		}
+		if h.Via != "" {
+			who += " via " + h.Via
 		}
 		switch {
 		case h.Needs() && h.Production:

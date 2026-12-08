@@ -125,6 +125,13 @@ svc_up() {
 	done
 }
 qcli() { "$M/queue/myce" "$@" --config "$M/queue/config.json"; }
+# inflight STATUS: the IDs of the jobs with an attempt in flight in a saved
+# `status --json`. It fails on a status it cannot read, never answering "none".
+inflight() {
+	python3 -c '
+import json, sys
+print(" ".join(j["id"] for j in json.load(open(sys.argv[1]))["jobs"] or [] if j.get("state") in ("running", "stopping", "preparing", "starting")))' "$1"
+}
 # Hosts already off at preflight ($S/off-before.txt, their maintenance in
 # $S/off-context.json) stay off with their own reason and expected return.
 was_off() { grep -qx "$1" "$S/off-before.txt" 2>/dev/null; }
@@ -231,19 +238,26 @@ stage() { # copy this host's binaries to its stage directory
 # ($1: online|final, $2: the v7 root); drain_check asks r6.77 whether the
 # drain may turn off every host in $PLAN.
 IFS= read -r -d '' EXPORT_LIB <<'LIB' || true
+# These functions run inside `||` lists, where sh ignores errexit, so each
+# step checks its own status and a failed step stops the caller.
+#
 # snapshot MODE: a checked online backup of the r6.77 queue, copied into the
-# private directory $e with size-matched stand-ins for its blobs.
+# private directory $e with size-matched stand-ins for its blobs. The
+# database must exist: sqlite3 backs up a missing or empty path as a new,
+# empty database.
 snapshot() {
 	c=$M/queue/config.json
-	db=$(field "$c" db); files=$(field "$c" file_store); [ -n "$files" ] || files=$db.files
+	db=$(field "$c" db) && files=$(field "$c" file_store) || { echo "cannot read $c" >&2; return 1; }
+	[ -n "$files" ] || files=$db.files
+	[ -n "$db" ] && [ -f "$db" ] && [ -s "$db" ] || { echo "the r6.77 queue database ${db:-(no db in $c)} is missing or empty" >&2; return 1; }
 	b=$S/$1.db e=$S/export-$1
-	rm -rf "$e" "$b" && mkdir -p "$e/files/blobs"
-	sqlite3 "$db" ".backup '$b'"
-	ok=$(sqlite3 "$b" 'PRAGMA integrity_check')
+	rm -rf "$e" "$b" && mkdir -p "$e/files/blobs" || return 1
+	sqlite3 -bail "$db" ".backup '$b'" || { echo "SQLite could not back up $db" >&2; return 1; }
+	ok=$(sqlite3 -bail "$b" 'PRAGMA integrity_check') || { echo "SQLite could not check the backup" >&2; return 1; }
 	[ "$ok" = ok ] || { echo "backup integrity check: $ok" >&2; return 1; }
-	cp "$b" "$e/queue.db"
-	echo v3 >"$e/.myce-format" && echo v3 >"$e/files/.myce-format" # r6.77's state-root marker
-	python3 - "$files/blobs" "$e" <<'PY'
+	cp "$b" "$e/queue.db" || return 1
+	echo v3 >"$e/.myce-format" && echo v3 >"$e/files/.myce-format" || return 1 # r6.77's state-root marker
+	python3 - "$files/blobs" "$e" <<'PY' || { echo "could not list r6.77's store $files" >&2; return 1; }
 import os, sys
 src, e = sys.argv[1], sys.argv[2]
 with open(os.path.join(e, "blobs.txt"), "w") as out:
@@ -253,7 +267,7 @@ with open(os.path.join(e, "blobs.txt"), "w") as out:
         with open(os.path.join(e, "files", "blobs", name), "wb") as f:
             f.truncate(size)  # sparse stand-in; the export reads frozen bundles from the store itself
 PY
-	at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || return 1
 }
 # r677 TEST: run one of r6.77's export overlay tests on the snapshot. $PLAN
 # is the drain plan: the hosts the cutover drain turns off.
@@ -266,8 +280,8 @@ r677() {
 # drain touches any.
 drain_check() {
 	snapshot drain && r677 TestV7DrainPlan || return 1
-	refusals=$(cat "$e/drain-refusals.txt")
-	rm -rf "$e" "$b"
+	refusals=$(cat "$e/drain-refusals.txt") || return 1
+	rm -rf "$e" "$b" || return 1
 	[ -z "$refusals" ] || { printf '%s\n' "$refusals" | awk -F '\t' '{print "r6.77 refuses to drain host " $1 ": " $2 "; wait for it"}' >&2; return 3; }
 }
 export_and_import() {
@@ -277,12 +291,10 @@ export_and_import() {
 	t1=$(date +%s)
 	r677 TestV7Export || return 1
 	t2=$(date +%s)
-	set +e
-	"$S/cutover" -dump "$e/dump.jsonl" -summary "$e/export-summary.json" -files "$files" -root "$root" -out "$S" -window "$WINDOW" $3
-	rc=$?
-	set -e
+	rc=0
+	"$S/cutover" -dump "$e/dump.jsonl" -summary "$e/export-summary.json" -files "$files" -root "$root" -out "$S" -window "$WINDOW" $3 || rc=$?
 	t3=$(date +%s)
-	rm -f "$e/queue.db" && rm -rf "$e/files"
+	rm -f "$e/queue.db" && rm -rf "$e/files" || return 1
 	echo "timing: backup+check $((t1 - t0))s, export $((t2 - t1))s, import+files $((t3 - t2))s"
 	return $rc
 }
@@ -367,12 +379,10 @@ done' || die "drain: stopped before every host was off; see above"
 	on "$QUEUE" "ids='$ids'"'
 undo() { for id in $(planned "$ids"); do qcli host on "$id" >/dev/null; done; }
 qcli status --json > "$S/status-drain.json"
-for jid in $(python3 -c "
-import json,sys
-for j in json.load(open(sys.argv[1])).get(\"jobs\") or []:
-    if j.get(\"state\") in (\"running\",\"stopping\",\"preparing\",\"starting\"): print(j[\"id\"])
-" "$S/status-drain.json"); do
-	cls=$(qcli status "$jid" --json | python3 -c "import json,sys; j=json.load(sys.stdin); j=j.get(\"job\",j); s=j.get(\"spec\") or {}; print(s.get(\"class\") or j.get(\"class\") or s.get(\"priority\") or j.get(\"priority\") or \"\")")
+running=$(inflight "$S/status-drain.json")
+for jid in $running; do
+	qcli status "$jid" --json > "$S/status-job.json"
+	cls=$(python3 -c "import json,sys; j=json.load(open(sys.argv[1])); j=j.get(\"job\",j); s=j.get(\"spec\") or {}; print(s.get(\"class\") or j.get(\"class\") or s.get(\"priority\") or j.get(\"priority\") or \"\")" "$S/status-job.json")
 	if [ "$cls" = production ]; then undo; echo "production job $jid is running: hosts are back on; wait for it, then rerun drain" >&2; exit 3; fi
 done'
 	say "drain: stop and requeue lower-tier work through the save-and-move path"
@@ -388,9 +398,10 @@ done'
 	# uploading its last checkpoint (seen in rehearsal), so also wait until
 	# the queue lists no attempt in flight.
 	on "$QUEUE" 'n=0
-while busy=$(qcli status --json | python3 -c "
-import json,sys
-print(\" \".join(j[\"id\"] for j in json.load(sys.stdin).get(\"jobs\") or [] if j.get(\"state\") in (\"running\",\"stopping\",\"preparing\",\"starting\")))"); [ -n "$busy" ]; do
+while :; do
+	qcli status --json > "$S/status-busy.json"
+	busy=$(inflight "$S/status-busy.json")
+	[ -n "$busy" ] || break
 	n=$((n + 1)); [ $n -lt 3600 ] || { echo "still running after an hour: $busy" >&2; exit 1; }
 	[ $((n % 30)) -ne 1 ] || echo "waiting for: $busy" >&2
 	sleep 1

@@ -37,8 +37,11 @@ type Report struct {
 	Retired  []RetiredJob       `json:"retired,omitempty"`
 	Files    []contract.FileRef `json:"-"` // every file reference the import holds
 	Missing  []MissingFile      `json:"missing,omitempty"`
+	// MissingJobs are jobs an unfinished job depends on that the dump
+	// lacks, each with the unfinished jobs that need it.
+	MissingJobs []MissingJob `json:"missing_jobs,omitempty"`
 
-	holders          map[string][]Holder // by digest: every record that names the file
+	holders          map[string][]Holder // by digest: every record that names or needs the file
 	imported, copied bool                // Import committed; CopyBlobs copied and verified every file
 }
 
@@ -50,21 +53,34 @@ const (
 	UseOutput     = "output"     // a job's result
 	UseKept       = "kept"       // files kept from an ended attempt
 	UseUpload     = "upload"     // the upload index: uploaded, not yet named by a record
+	UseUpstream   = "upstream"   // a MissingJob: the after: producer an unfinished job waits on
+	UsePiece      = "piece"      // a MissingJob: a piece an unfinished fan-out parent settles on
 )
 
-// Holder is one record that names a file: a job (with its class and
-// whether it is unfinished), an extension or the upload index.
+// Holder is one record that names a file or a job: a job (with its class
+// and whether it is unfinished), an extension or the upload index. Via is
+// set when an unfinished job needs the file through a job it depends on
+// (needs): Via is that job, and Use what the file is to it.
 type Holder struct {
 	Job        string `json:"job,omitempty"`
 	Use        string `json:"use"`
+	Via        string `json:"via,omitempty"`
 	Production bool   `json:"production,omitempty"`
 	Unfinished bool   `json:"unfinished,omitempty"`
 }
 
-// Needs reports whether the holder cannot run without the file: an
-// unfinished job's inputs, accepted checkpoint and extension.
+// Needs reports whether the holder cannot run without the file or job: an
+// unfinished job's inputs, accepted checkpoint and extension, the jobs it
+// depends on, and whatever it needs through them.
 func (h Holder) Needs() bool {
-	return h.Unfinished && (h.Use == UseInput || h.Use == UseCheckpoint || h.Use == UseExtension)
+	if !h.Unfinished {
+		return false
+	}
+	switch h.Use {
+	case UseInput, UseCheckpoint, UseExtension, UseUpstream, UsePiece:
+		return true
+	}
+	return h.Via != ""
 }
 
 // MissingFile is a file the import holds that r6.77's store lacks, with
@@ -74,16 +90,31 @@ type MissingFile struct {
 	Holders []Holder `json:"holders"`
 }
 
+// MissingJob is a job an unfinished job depends on that the dump lacks: an
+// after: producer ("JOB", or "JOB piece KEY" for a piece the producer does
+// not list) or a fan-out piece, with every unfinished job that needs it.
+type MissingJob struct {
+	ID      string   `json:"id"`
+	Holders []Holder `json:"holders"`
+}
+
 // Stranded lists the unfinished production jobs that need a file r6.77's
-// store lacks. v7 must not carry them: each would first fail on resume.
+// store lacks or a job the dump lacks, directly or through a job they
+// depend on. v7 must not carry them: each would fail, or wait forever, in v7.
 func (r Report) Stranded() []string {
 	var out []string
-	for _, m := range r.Missing {
-		for _, h := range m.Holders {
+	add := func(hs []Holder) {
+		for _, h := range hs {
 			if h.Production && h.Needs() {
 				out = append(out, h.Job)
 			}
 		}
+	}
+	for _, m := range r.Missing {
+		add(m.Holders)
+	}
+	for _, m := range r.MissingJobs {
+		add(m.Holders)
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
@@ -213,7 +244,7 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		return rep, errors.New("cutover: the v7 database is not fresh")
 	}
 	now := clock.Now().UTC()
-	st := &state{seen: map[string]bool{}, delivered: map[string]notifyRecord{}, grouped: map[string][]contract.FanOutPiece{}, extFiles: map[string][]contract.FileRef{}}
+	st := &state{seen: map[string]bool{}, delivered: map[string]notifyRecord{}, grouped: map[string][]contract.FanOutPiece{}, extFiles: map[string][]contract.FileRef{}, missingJobs: map[string][]Holder{}}
 	_, err = d.Write(func(tx *store.Tx) error {
 		r := bufio.NewReaderSize(f, 1<<20)
 		for n := 1; ; n++ {
@@ -238,14 +269,13 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		if rep.Kinds["header"] != 1 {
 			return errors.New("cutover: the dump has no header")
 		}
-		// An unfinished job runs its extension's files.
-		for _, u := range st.extUsers {
-			hold(&rep, u.holder, st.extFiles[u.digest]...)
-		}
 		for _, id := range slices.Sorted(maps.Keys(st.grouped)) {
 			if err := ungroup(tx, &rep, id, st.grouped[id], now); err != nil {
 				return fmt.Errorf("cutover: grouped child %s: %w", id, err)
 			}
+		}
+		if err := needs(tx, &rep, st); err != nil {
+			return err
 		}
 		if len(st.delivered) > 0 {
 			return tx.Put(store.Settings, contract.SettingNotifyDeliveries, st.delivered)
@@ -259,16 +289,22 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 
 // state is what the import carries from line to line.
 type state struct {
-	seen      map[string]bool                   // file digests already in Report.Files
-	delivered map[string]notifyRecord           // completions r6.77 delivered, by job ID
-	grouped   map[string][]contract.FanOutPiece // grouped children's pieces, by child ID
-	extFiles  map[string][]contract.FileRef     // extension files, by extension digest
-	extUsers  []extUser                         // unfinished jobs that run an extension
+	seen        map[string]bool                   // file digests already in Report.Files
+	delivered   map[string]notifyRecord           // completions r6.77 delivered, by job ID
+	grouped     map[string][]contract.FanOutPiece // grouped children's pieces, by child ID
+	extFiles    map[string][]contract.FileRef     // extension files, by extension digest
+	missingJobs map[string][]Holder               // by job: unfinished jobs that need a job the dump lacks
 }
 
-type extUser struct {
-	digest string
-	holder Holder
+// see adds each file to the ones the import holds, which CopyBlobs copies
+// and verifies or reports missing.
+func (st *state) see(rep *Report, refs ...contract.FileRef) {
+	for _, r := range refs {
+		if r.SHA256 != "" && !st.seen[r.SHA256] {
+			st.seen[r.SHA256] = true
+			rep.Files = append(rep.Files, r)
+		}
+	}
 }
 
 // hold records h as a holder of each named file.
@@ -280,20 +316,141 @@ func hold(rep *Report, h Holder, refs ...contract.FileRef) {
 	}
 }
 
+// jobFiles is what a job runs on: its inputs (stored, shared and upstream
+// files) and its accepted checkpoint's files and marker.
+func jobFiles(j *store.Job) (inputs, checkpoint []contract.FileRef) {
+	inputs = refs(j.Spec.Files)
+	for _, in := range j.Spec.SharedInputs {
+		if in.NAS == "" && in.SHA256 != "" {
+			inputs = append(inputs, contract.FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes})
+		}
+	}
+	if j.Dependency != nil {
+		inputs = append(inputs, refs(j.Dependency.Files)...)
+	}
+	if c := j.Checkpoint; c != nil {
+		checkpoint = append(refs(c.Files), c.Marker)
+	}
+	return inputs, checkpoint
+}
+
+// needs walks from each unfinished job through every job it depends on and
+// records, against the unfinished job, every file and job the walk reaches:
+//
+//   - an unfinished job needs its inputs, checkpoint and extension's files,
+//     the after: producer it still waits on, and its fan-out pieces;
+//   - a succeeded producer or piece gives the outputs the job will take
+//     from it (an after: producer's mapped outputs, a piece's outputs its
+//     parent settles on);
+//   - a failed or cancelled one gives nothing: the job settles in v7 as it
+//     would have in r6.77.
+//
+// A job the walk reaches that the dump lacks is a MissingJob. Every file it
+// reaches is held by the import, so CopyBlobs copies and verifies it or
+// reports it missing with the jobs that need it.
+func needs(tx *store.Tx, rep *Report, st *state) error {
+	jobs := map[string]*store.Job{}
+	if err := tx.Jobs("", nil, func(j *store.Job) error { jobs[j.ID] = j; return nil }); err != nil {
+		return err
+	}
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		if jobs[id].State.Terminal() {
+			continue
+		}
+		root := Holder{Job: id, Production: jobs[id].Spec.Class == "production", Unfinished: true}
+		reached := map[string]bool{}
+		need := func(via *store.Job, use string, files ...contract.FileRef) {
+			h := root
+			h.Use = use
+			if via.ID != id {
+				h.Via = via.ID
+			}
+			st.see(rep, files...)
+			hold(rep, h, files...)
+		}
+		lack := func(via *store.Job, use, missing string) {
+			h := root
+			h.Use = use
+			if via.ID != id {
+				h.Via = via.ID
+			}
+			if !slices.Contains(st.missingJobs[missing], h) {
+				st.missingJobs[missing] = append(st.missingJobs[missing], h)
+			}
+		}
+		// visit reaches d; outputs names the outputs taken from it when it
+		// has succeeded (nil: all of them).
+		var visit func(d *store.Job, outputs map[string]string)
+		visit = func(d *store.Job, outputs map[string]string) {
+			switch {
+			case d.State == contract.StateSucceeded:
+				if d.ID == id {
+					return
+				}
+				out := refs(d.Outputs)
+				if outputs != nil {
+					out = nil
+					for _, name := range outputs {
+						if ref, ok := d.Outputs[name]; ok {
+							out = append(out, ref)
+						}
+					}
+				}
+				need(d, UseOutput, out...)
+				return
+			case d.State.Terminal() || reached[d.ID]:
+				return
+			}
+			reached[d.ID] = true
+			inputs, checkpoint := jobFiles(d)
+			need(d, UseInput, inputs...)
+			need(d, UseCheckpoint, checkpoint...)
+			if d.Spec.ExtensionDigest != "" {
+				need(d, UseExtension, st.extFiles[d.Spec.ExtensionDigest]...)
+			}
+			if a := d.Spec.After; a != nil && (d.Dependency == nil || d.Dependency.State != "ready") {
+				switch p := jobs[a.Job]; {
+				case p == nil:
+					lack(d, UseUpstream, a.Job)
+				case a.Piece == "":
+					visit(p, a.Outputs)
+				default:
+					var src *store.Job
+					for _, cid := range p.Children {
+						if c := jobs[cid]; c != nil && c.Piece == a.Piece {
+							src = c
+						}
+					}
+					if src == nil {
+						lack(d, UseUpstream, a.Job+" piece "+a.Piece)
+					} else {
+						visit(src, a.Outputs)
+					}
+				}
+			}
+			for _, cid := range d.Children {
+				if c := jobs[cid]; c == nil {
+					lack(d, UsePiece, cid)
+				} else {
+					visit(c, nil)
+				}
+			}
+		}
+		visit(jobs[id], nil)
+	}
+	for _, id := range slices.Sorted(maps.Keys(st.missingJobs)) {
+		rep.MissingJobs = append(rep.MissingJobs, MissingJob{ID: id, Holders: st.missingJobs[id]})
+	}
+	return nil
+}
+
 // notifyRecord is one entry of the completion delivery setting.
 type notifyRecord struct {
 	Delivered bool `json:"delivered"`
 }
 
 func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) error {
-	see := func(refs ...contract.FileRef) {
-		for _, r := range refs {
-			if r.SHA256 != "" && !st.seen[r.SHA256] {
-				st.seen[r.SHA256] = true
-				rep.Files = append(rep.Files, r)
-			}
-		}
-	}
+	see := func(refs ...contract.FileRef) { st.see(rep, refs...) }
 	switch l.Kind {
 	case "header":
 		rep.Release, rep.Snapshot = l.Release, l.SnapshotAt
@@ -376,19 +533,10 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) err
 			}
 			st.grouped[j.ID] = l.Pieces
 		}
-		inputs := refs(j.Spec.Files)
-		for _, in := range j.Spec.SharedInputs {
-			if in.NAS == "" && in.SHA256 != "" {
-				inputs = append(inputs, contract.FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes})
-			}
-		}
-		if j.Dependency != nil {
-			inputs = append(inputs, refs(j.Dependency.Files)...)
-		}
-		var checkpoint, kept []contract.FileRef
-		if c := j.Checkpoint; c != nil {
-			checkpoint = append(refs(c.Files), c.Marker)
-		}
+		// Every file a record names; what each unfinished job needs is
+		// walked once every job is in (needs).
+		inputs, checkpoint := jobFiles(j)
+		var kept []contract.FileRef
 		for _, files := range l.Kept {
 			kept = append(kept, refs(files)...)
 		}
@@ -399,10 +547,6 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) err
 		}{{UseInput, inputs}, {UseCheckpoint, checkpoint}, {UseOutput, refs(j.Outputs)}, {UseKept, kept}} {
 			h.Use = u.use
 			hold(rep, h, u.files...)
-		}
-		if h.Unfinished && j.Spec.ExtensionDigest != "" {
-			h.Use = UseExtension
-			st.extUsers = append(st.extUsers, extUser{j.Spec.ExtensionDigest, h})
 		}
 		held := slices.Concat(inputs, refs(j.Outputs), checkpoint, kept)
 		see(held...)
@@ -668,7 +812,7 @@ func retired(s contract.Spec, nasDelivery bool, checkpointFormat string) string 
 // and every copied file, so a database changed or replaced afterwards, or a
 // copied file removed, no longer passes. Without both steps there is nothing
 // to seal; the caller seals only an import it accepted. It never seals an
-// unfinished production job that needs a missing file (Stranded).
+// unfinished production job that needs a missing file or job (Stranded).
 func Seal(rep Report, db string) error {
 	if !rep.imported || !rep.copied {
 		return errors.New("cutover: seal needs a finished import and file copy")
@@ -678,7 +822,7 @@ func Seal(rep Report, db string) error {
 		return err
 	}
 	if s := rep.Stranded(); len(s) > 0 {
-		return fmt.Errorf("cutover: unfinished production jobs need files r6.77's store lacks: %s", strings.Join(s, " "))
+		return fmt.Errorf("cutover: unfinished production jobs need files or jobs the export lacks: %s", strings.Join(s, " "))
 	}
 	missing := map[contract.FileRef]bool{}
 	for _, f := range rep.Missing {

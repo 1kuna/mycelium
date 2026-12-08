@@ -169,16 +169,19 @@ SVC_b=process
 
 // remoteLib is the script's REMOTE_LIB text: the shell functions every phase
 // runs on a host.
-func remoteLib(t *testing.T) string {
+func remoteLib(t *testing.T) string { return scriptLib(t, "REMOTE_LIB") }
+
+// scriptLib is one of the script's shell libraries (REMOTE_LIB, EXPORT_LIB).
+func scriptLib(t *testing.T, name string) string {
 	t.Helper()
 	data, err := os.ReadFile("../../scripts/v7-cutover.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rest, ok := strings.Cut(string(data), "read -r -d '' REMOTE_LIB <<'LIB' || true\n")
+	_, rest, ok := strings.Cut(string(data), "read -r -d '' "+name+" <<'LIB' || true\n")
 	lib, _, ok2 := strings.Cut(rest, "\nLIB\n")
 	if !ok || !ok2 {
-		t.Fatal("the script has no REMOTE_LIB")
+		t.Fatal("the script has no " + name)
 	}
 	return lib
 }
