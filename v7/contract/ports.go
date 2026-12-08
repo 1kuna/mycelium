@@ -63,8 +63,10 @@ type Queue interface {
 	// ever names is condemned too. Package files calls it outside every lock.
 	FileStored(ctx context.Context, ref FileRef) error
 
-	// Events delivers committed changes after commit, in order, from After.
-	// Wait long-polls, webhooks and health alerts read it.
+	// Events delivers committed changes after commit, in order and without
+	// gaps, from After: a reader that falls behind continues from the change
+	// log. The channel closes only when ctx ends or the queue closes. Wait
+	// long-polls, webhooks and health alerts read it.
 	Events(ctx context.Context, after uint64) (<-chan Event, error)
 
 	// Tick runs the clocked decisions (loss, give_up_at, start windows,

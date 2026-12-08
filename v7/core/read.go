@@ -54,24 +54,34 @@ func (q *Queue) lookup(id string) *store.Job {
 // Job answers GET /api/jobs/{id}.
 func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	j, err := q.find(id)
 	if err != nil {
+		q.mu.Unlock()
 		return contract.Job{}, err
 	}
-	return q.project(j, true), nil
+	out := q.project(j)
+	q.mu.Unlock()
+	return q.history(out), nil
 }
 
-func (q *Queue) projectID(id string) contract.Job {
-	if j := q.lookup(id); j != nil {
-		return q.project(j, true)
+// reply is the detailed reply for a job a write just committed. The caller
+// doesn't hold q.mu.
+func (q *Queue) reply(id string) contract.Job {
+	q.mu.Lock()
+	j := q.lookup(id)
+	if j == nil {
+		q.mu.Unlock()
+		return contract.Job{ID: id}
 	}
-	return contract.Job{ID: id}
+	out := q.project(j)
+	q.mu.Unlock()
+	return q.history(out)
 }
 
 // project computes the job reply from stored facts, live attempts and the
-// latest plan. The reply never echoes run.command or run.env.
-func (q *Queue) project(j *store.Job, detail bool) contract.Job {
+// latest plan. The reply never echoes run.command or run.env. The caller
+// holds q.mu; history adds the stored attempts outside it.
+func (q *Queue) project(j *store.Job) contract.Job {
 	out := q.record(j)
 	switch r := q.reason(j); {
 	case j.State.Terminal():
@@ -106,38 +116,52 @@ func (q *Queue) project(j *store.Job, detail bool) contract.Job {
 			out.Copies = append(out.Copies, contract.AttemptCopy{Attempt: a.Ref.Attempt, Machine: a.Machine})
 		}
 	}
-	if detail && j.Attempt > 0 {
-		q.db.Read(func(tx *store.Tx) error {
-			return tx.Attempts("id LIKE ? ESCAPE '\\'", []any{likePrefix(j.ID + "/")}, func(a *store.Attempt) error {
-				if cur == nil && a.Ref.Attempt == j.Attempt {
-					cur = a
-				}
-				if len(a.Kept) > 0 {
-					if out.KeptFiles == nil {
-						out.KeptFiles = map[int]contract.FileManifest{}
-					}
-					out.KeptFiles[a.Ref.Attempt] = a.Kept
-				}
-				return nil
-			})
-		})
-	}
 	if cur != nil {
-		out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
-		out.AssignedAt, out.StartedAt, out.Progress = tptr(cur.GrantedAt), cur.StartedAt, cur.Progress
-		out.ReleaseConfirmed = cur.Released
-		if cur.StartedAt != nil {
-			out.StartLatencySeconds = cur.StartedAt.Sub(j.WaitingSince).Seconds()
-		}
-		if cur.Live() && cur.EndedAt != nil {
-			out.Copies = append(out.Copies, contract.AttemptCopy{Attempt: cur.Ref.Attempt, Machine: cur.Machine})
-		}
-		if len(cur.Peaks) > 0 {
-			mp := contract.MemoryPeak{HostGB: float64(cur.Peaks["ram"].Bytes) / (1 << 30), DeviceGB: float64(cur.Peaks["card"].Bytes) / (1 << 30)}
-			out.MemoryAttempts = []contract.AttemptMemory{{Attempt: cur.Ref.Attempt, Machine: cur.Machine, Session: cur.Session, MemoryPeak: mp}}
-		}
+		current(&out, cur)
 	}
 	return out
+}
+
+// history adds a job's stored attempts to its reply: the files failed
+// attempts kept, and the current attempt once it is no longer live. It
+// reads the job's own attempt rows through the job index, outside q.mu.
+func (q *Queue) history(out contract.Job) contract.Job {
+	if out.Attempt == 0 {
+		return out
+	}
+	live := out.Machine != ""
+	q.db.Read(func(tx *store.Tx) error {
+		return tx.Attempts("job = ?", []any{out.ID}, func(a *store.Attempt) error {
+			if !live && a.Ref.Attempt == out.Attempt {
+				current(&out, a)
+			}
+			if len(a.Kept) > 0 {
+				if out.KeptFiles == nil {
+					out.KeptFiles = map[int]contract.FileManifest{}
+				}
+				out.KeptFiles[a.Ref.Attempt] = a.Kept
+			}
+			return nil
+		})
+	})
+	return out
+}
+
+// current fills the reply's fields from the job's current attempt.
+func current(out *contract.Job, cur *store.Attempt) {
+	out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
+	out.AssignedAt, out.StartedAt, out.Progress = tptr(cur.GrantedAt), cur.StartedAt, cur.Progress
+	out.ReleaseConfirmed = cur.Released
+	if cur.StartedAt != nil {
+		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
+	}
+	if cur.Live() && cur.EndedAt != nil {
+		out.Copies = append(out.Copies, contract.AttemptCopy{Attempt: cur.Ref.Attempt, Machine: cur.Machine})
+	}
+	if len(cur.Peaks) > 0 {
+		mp := contract.MemoryPeak{HostGB: float64(cur.Peaks["ram"].Bytes) / (1 << 30), DeviceGB: float64(cur.Peaks["card"].Bytes) / (1 << 30)}
+		out.MemoryAttempts = []contract.AttemptMemory{{Attempt: cur.Ref.Attempt, Machine: cur.Machine, Session: cur.Session, MemoryPeak: mp}}
+	}
 }
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.
@@ -175,7 +199,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	v.Seq = q.db.Seq()
 	live := map[string]bool{}
 	for _, j := range q.jobs {
-		v.Jobs = append(v.Jobs, q.project(j, false))
+		v.Jobs = append(v.Jobs, q.project(j))
 		live[j.ID] = true
 	}
 	running := map[string][]contract.RunningAttempt{}
@@ -278,7 +302,7 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 		select {
 		case e, ok := <-events:
 			if !ok {
-				done = true // reader fell behind or queue closed: answer now
+				done = true // the queue closed: answer now
 			} else if e.Kind == "job" && want[e.Job] && e.Revision > r.After[e.Job] {
 				done = true
 			}
@@ -377,9 +401,4 @@ func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit i
 		page.Next = page.Entries[limit-1].Sequence
 	}
 	return page, err
-}
-
-// likePrefix is a SQL LIKE pattern matching ids that start with p.
-func likePrefix(p string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p) + "%"
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -119,6 +120,63 @@ func TestWebhookWaitsForPiecesAndRetries(t *testing.T) {
 	got := rcv.events()
 	if got[0].ID != got[1].ID || got[1].ID != "job-completion/parent" {
 		t.Errorf("retry changed the delivery: %+v", got)
+	}
+}
+
+// Delivery never stops the queue: an ended event stream resumes from the
+// last sequence delivered, and a pass whose record can't be saved is logged
+// and run again until the record is saved.
+func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
+	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
+	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
+	j := finished("a", contract.StateRunning)
+	j.CompletionTarget = "agent"
+	f.setView(j)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Deliver(ctx, f, "", []string{"127.0.0.0/8", "::1"}, clock) }()
+	eventually(t, "Deliver to subscribe", func() bool { return f.subscribers() == 1 })
+	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateRunning})
+	time.Sleep(20 * time.Millisecond)
+
+	f.mu.Lock()
+	close(f.subs[0]) // the stream ends without ctx ending
+	f.subs = nil
+	f.errs["SetSetting"] = errors.New("database is locked")
+	f.mu.Unlock()
+	eventually(t, "Deliver to resubscribe", func() bool { return f.subscribers() == 1 })
+	f.mu.Lock()
+	resumed := f.after[len(f.after)-1]
+	f.mu.Unlock()
+	if resumed != 1 {
+		t.Fatalf("resubscribed after seq %d, want 1", resumed)
+	}
+
+	j.State = contract.StateSucceeded
+	f.setView(j)
+	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateSucceeded})
+	eventually(t, "the completion", func() bool { return len(rcv.events()) == 1 })
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Deliver returned: %v", err)
+	default:
+	}
+	f.mu.Lock()
+	delete(f.errs, "SetSetting")
+	f.mu.Unlock()
+	eventually(t, "the record to be saved", func() bool {
+		clock.Advance(retryBase)
+		data, _ := f.Setting(context.Background(), notifySetting)
+		return strings.Contains(string(data), `"delivered":true`)
+	})
+	if n := len(rcv.events()); n != 1 {
+		t.Fatalf("receiver got %d posts, want 1", n)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

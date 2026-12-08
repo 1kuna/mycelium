@@ -140,7 +140,25 @@ func TestLocalReadsThisMachine(t *testing.T) {
 	if len(s.Disk) != 1 || s.Disk[0].FreeBytes == 0 || len(s.Disk[0].Roots) != 2 {
 		t.Fatalf("disk %+v", s.Disk)
 	}
-	if s.FreeCPUs < 0 || s.FreeCPUs > float64(inv.LogicalCPUs) { // a fully loaded host legitimately reports 0
+	if s.FreeCPUs <= 0 || s.FreeCPUs > float64(inv.LogicalCPUs) {
 		t.Fatalf("free CPUs %v", s.FreeCPUs)
+	}
+}
+
+// Counters that haven't advanced measure nothing: the last reading stands
+// and the next interval spans the gap, instead of reporting no free CPUs.
+func TestCPUMeterKeepsLastReadingAcrossUnchangedCounters(t *testing.T) {
+	m := cpuMeter{base: cpuTicks{busy: 100, total: 1000}}
+	if got := m.idle(cpuTicks{busy: 150, total: 1100}); got != 0.5 {
+		t.Fatalf("first interval %v", got)
+	}
+	if got := m.idle(cpuTicks{busy: 150, total: 1100}); got != 0.5 {
+		t.Fatalf("unchanged counters gave %v, want the last reading", got)
+	}
+	if got := m.idle(cpuTicks{busy: 175, total: 1200}); got != 0.75 {
+		t.Fatalf("next interval %v", got)
+	}
+	if got := m.idle(cpuTicks{busy: 5, total: 10}); got != 0.75 || m.base.total != 10 {
+		t.Fatalf("reset: %v base %+v", got, m.base)
 	}
 }

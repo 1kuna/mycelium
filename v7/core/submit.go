@@ -41,9 +41,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	}
 	fp := store.Fingerprint(submitted)
 	q.mu.Lock()
-	if j, done, err := q.replay(submitted, fp); done || err != nil {
+	if id, done, err := q.replay(submitted, fp); done || err != nil {
 		q.mu.Unlock()
-		return j, err
+		return q.replied(id, err)
 	}
 	q.mu.Unlock()
 	spec, err := prepare(submitted)
@@ -68,11 +68,12 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	}
 
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	if j, done, err := q.replay(submitted, fp); done || err != nil {
-		return j, err
+	if id, done, err := q.replay(submitted, fp); done || err != nil {
+		q.mu.Unlock()
+		return q.replied(id, err)
 	}
 	if err := q.fenced("files", epoch, stored(spec)); err != nil {
+		q.mu.Unlock()
 		return contract.Job{}, err
 	}
 	var id string
@@ -91,23 +92,30 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		}
 		return nil
 	})
+	q.mu.Unlock()
+	return q.replied(id, err)
+}
+
+// replied is the detailed reply for the job a call bound, read after the
+// caller released q.mu.
+func (q *Queue) replied(id string, err error) (contract.Job, error) {
 	if err != nil {
 		return contract.Job{}, err
 	}
-	return q.projectID(id), nil
+	return q.reply(id), nil
 }
 
-// replay answers a keyed submit whose key is already bound or reserved.
-// spec is the folded spec as submitted. A binding imported from r6.77 is
-// matched by r6.77's own as-submitted fingerprint.
-func (q *Queue) replay(spec contract.Spec, fp string) (contract.Job, bool, error) {
+// replay finds the job a keyed submit whose key is already bound or
+// reserved answers with. spec is the folded spec as submitted. A binding
+// imported from r6.77 is matched by r6.77's own as-submitted fingerprint.
+func (q *Queue) replay(spec contract.Spec, fp string) (string, bool, error) {
 	if spec.SubmissionKey == "" {
-		return contract.Job{}, false, nil
+		return "", false, nil
 	}
 	sub := q.submission(spec.Project, spec.SubmissionKey)
 	switch {
 	case sub == nil:
-		return contract.Job{}, false, nil
+		return "", false, nil
 	case sub.Job == "":
 		// Cancelled before submission: the key binds to a cancelled job.
 		var id string
@@ -123,14 +131,14 @@ func (q *Queue) replay(spec contract.Spec, fp string) (contract.Job, bool, error
 			return nil
 		})
 		if err != nil {
-			return contract.Job{}, true, err
+			return "", true, err
 		}
-		return q.projectID(id), true, nil
+		return id, true, nil
 	case sub.CancelledAt == nil && sub.Legacy != "" && q.cfg.LegacyFingerprint(spec) != sub.Legacy,
 		sub.CancelledAt == nil && sub.Legacy == "" && sub.Fingerprint != fp:
-		return contract.Job{}, true, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
+		return "", true, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
 	}
-	return q.projectID(sub.Job), true, nil
+	return sub.Job, true, nil
 }
 
 func (q *Queue) submission(project, key string) *store.Submission {

@@ -81,7 +81,7 @@ type Queue struct {
 
 	evmu    sync.Mutex
 	lastSeq uint64
-	subs    map[chan store.Commit]bool
+	subs    map[*subscriber]bool // nil once the queue closes
 }
 
 // machine is one machine's durable record plus its live, volatile state.
@@ -123,7 +123,7 @@ func Open(cfg Config) (*Queue, error) {
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
-		subs: map[chan store.Commit]bool{}, openedAt: cfg.Clock.Now(),
+		subs: map[*subscriber]bool{}, openedAt: cfg.Clock.Now(),
 	}
 	if err := q.load(); err != nil {
 		db.Close()
@@ -265,10 +265,10 @@ func (q *Queue) Close() error {
 	q.mu.Unlock()
 	q.wg.Wait()
 	q.evmu.Lock()
-	for ch := range q.subs {
-		close(ch)
-		delete(q.subs, ch)
+	for s := range q.subs {
+		close(s.live)
 	}
+	q.subs = nil
 	q.evmu.Unlock()
 	return q.db.Close()
 }
@@ -476,38 +476,54 @@ func (q *Queue) storedJob(id string) *store.Job {
 
 // ---- events ----------------------------------------------------------------
 
-// publish runs on the writer after each commit.
+// subscriber is one Events reader. Commits reach it through live while it
+// keeps up; when live fills, the publisher stops sending and signals
+// behind, and the reader reads what it missed from the change log.
+type subscriber struct {
+	live    chan store.Commit
+	behind  chan struct{} // capacity 1
+	lagging bool          // guarded by evmu: the publisher skips this reader
+}
+
+// publish runs on the writer after each commit. It never blocks: a reader
+// that fell behind catches up from the change log.
 func (q *Queue) publish(c store.Commit) {
 	q.evmu.Lock()
 	defer q.evmu.Unlock()
 	q.lastSeq = c.Seq
-	for ch := range q.subs {
+	for s := range q.subs {
+		if s.lagging {
+			continue
+		}
 		select {
-		case ch <- c:
-		default: // a subscriber that fell behind reconnects from its last seq
-			close(ch)
-			delete(q.subs, ch)
+		case s.live <- c:
+		default:
+			s.lagging = true
+			s.behind <- struct{}{} // empty: the reader drains it before lagging clears
 		}
 	}
 }
 
-// Events delivers committed changes after seq, in order. The channel closes
-// when ctx ends, the queue closes, or the reader falls more than 1024
-// commits behind; the reader then calls Events again from its last Seq.
+// Events delivers committed changes after seq, in order and without gaps.
+// A reader that falls behind continues from the change log, so a slow
+// reader never loses its stream. The channel closes when ctx ends or the
+// queue closes.
 func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
-	live := make(chan store.Commit, 1024)
+	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1)}
 	q.evmu.Lock()
+	if q.subs == nil {
+		q.evmu.Unlock()
+		return nil, errorf("queue closed")
+	}
 	upTo := q.lastSeq
-	q.subs[live] = true
+	q.subs[s] = true
 	q.evmu.Unlock()
 	out := make(chan contract.Event, 64)
 	go func() {
 		defer close(out)
 		defer func() {
 			q.evmu.Lock()
-			if q.subs[live] {
-				delete(q.subs, live)
-			}
+			delete(q.subs, s)
 			q.evmu.Unlock()
 		}()
 		send := func(c store.Commit) bool {
@@ -518,32 +534,55 @@ func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event
 					return false
 				}
 			}
+			after = c.Seq
 			return true
 		}
-		for after < upTo {
-			commits, err := q.db.Changes(after, 256)
-			if err != nil || len(commits) == 0 {
-				break
-			}
-			for _, c := range commits {
-				if c.Seq > upTo || !send(c) {
-					return
-				}
-				after = c.Seq
-			}
-		}
 		for {
-			select {
-			case c, ok := <-live:
-				if !ok {
+			// What live didn't carry, up to upTo, is in the change log.
+			for after < upTo {
+				commits, err := q.db.Changes(after, 256)
+				if err != nil {
 					return
 				}
-				if c.Seq > after {
+				sent := 0
+				for _, c := range commits {
+					if c.Seq > upTo {
+						break
+					}
 					if !send(c) {
 						return
 					}
-					after = c.Seq
+					sent++
 				}
+				if sent == 0 {
+					break // pruned past retention: nothing older to read
+				}
+			}
+			select {
+			case c, ok := <-s.live:
+				if !ok {
+					return
+				}
+				if c.Seq > after && !send(c) {
+					return
+				}
+			case <-s.behind:
+				// Everything still in live is at most lastSeq: drop it and
+				// read through lastSeq from the change log instead.
+				q.evmu.Lock()
+				if !q.subs[s] {
+					q.evmu.Unlock()
+					return
+				}
+				for drained := false; !drained; {
+					select {
+					case <-s.live:
+					default:
+						drained = true
+					}
+				}
+				upTo, s.lagging = q.lastSeq, false
+				q.evmu.Unlock()
 			case <-ctx.Done():
 				return
 			}

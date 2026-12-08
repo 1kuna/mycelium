@@ -37,6 +37,7 @@ type fakeQueue struct {
 	parity    []contract.ParityApproval
 	seq       uint64
 	subs      []chan contract.Event
+	after     []uint64 // the sequence each Events call resumed from
 	submitted []contract.SubmitRequest
 }
 
@@ -281,6 +282,7 @@ func (f *fakeQueue) Events(ctx context.Context, after uint64) (<-chan contract.E
 	ch := make(chan contract.Event, 64)
 	f.mu.Lock()
 	f.subs = append(f.subs, ch)
+	f.after = append(f.after, after)
 	f.mu.Unlock()
 	return ch, nil
 }
