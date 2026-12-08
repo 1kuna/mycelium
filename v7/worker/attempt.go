@@ -346,12 +346,29 @@ func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
 // refuse ends a launch the worker can't make. The queue ends the attempt as
 // a host fault from the reported cause; no retry is charged. A stop or let-go
 // that cancelled the launch is reported as what it is instead.
+//
+// The queue takes no logs for an attempt it has ended, so the refusal's
+// error and every line before it (a failed build's own output) are sent
+// first: the owner reads why in the job's logs.
 func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
 	if err != nil {
 		log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
+	}
+	if a.spool != nil {
+		if err != nil {
+			fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %v\n", cause.Code, err)
+		}
+		if w.awaitBound(a.ctx) {
+			if err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) }); err != nil && a.ctx.Err() == nil {
+				log.Printf("worker: %v: logs before the refusal: %v", a.ref, err)
+			}
+		}
+		if res, stopped := w.interrupted(a); stopped {
+			return res
+		}
 	}
 	w.mu.Lock()
 	a.phase, a.cause = contract.PhaseRefused, cause
