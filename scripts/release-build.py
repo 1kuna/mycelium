@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Repo-owned release builds. No publishing or deployment operations."""
+"""One-command release: qualify through the queue, build, sign, publish, tag, approve."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -182,49 +183,110 @@ def assemble(version, commit, linux, darwin, output, signing_key=None):
             '--assembly-sha256', receipt_hash, '--signing-key', signing_key)
 
 
-def fleet(version, commit, output, signing_key=None):
+def first_failure(jobs):
+    """Wait on every job; return the first that fails, or None once all succeed."""
+    waits = {job: subprocess.Popen(['myce', 'wait', job], stdout=subprocess.DEVNULL) for job in jobs}
+    with ThreadPoolExecutor(len(waits)) as pool:
+        futures = {pool.submit(proc.wait): job for job, proc in waits.items()}
+        try:
+            for done in as_completed(futures):
+                job, code = futures[done], done.result()
+                if code == 1:
+                    return job
+                if code:
+                    raise ValueError(f'myce wait {job} exited {code}')
+        finally:
+            for proc in waits.values():
+                if proc.poll() is None:
+                    proc.terminate()  # The waiter detaches; its job continues.
+    return None
+
+
+def submit(entry, *args):
+    job = json.loads(run('myce', 'run', '--entry', entry, '--', *args, capture=True))['job_id']
+    print(f'{entry}: job {job}', file=sys.stderr, flush=True)
+    return job
+
+
+def settle(jobs):
+    """Stop at the first failed job with its attempt and the fetch for its kept files."""
+    failed = first_failure(list(jobs))
+    if failed:
+        attempt = json.loads(run('myce', 'status', failed, '--json', capture=True))['attempt']
+        others = ' '.join(job for job in jobs if job != failed)
+        raise ValueError(f'{jobs[failed]} failed: job {failed} attempt {attempt}\n'
+                         f'fetch: myce result {failed} --attempt {attempt} --out DIR'
+                         + (f'\nstill running: myce wait {others}' if others else ''))
+
+
+def qualify(output):
+    # Each release target runs the full gate natively, against the deployed
+    # release as the adjacent predecessor (MY-42).
+    deployed = json.loads(run('myce', 'status', '--json', capture=True))['queue_release']
+    jobs = {}
+    for osname, arch, _ in targets():
+        entry = f'mycelium-gate-full-{osname}-{arch}'
+        jobs[submit(entry, '--previous', deployed['commit'], '--old-version', deployed['version'])] = entry
+    write_json(output / 'gate-jobs.json', jobs)
+    settle(jobs)
+    return jobs
+
+
+def release(version, commit, output, dry_run=False):
     validate(version, commit)
     native_mac()
-    if not os.environ.get('MYCE_DEVELOPER_ID'):
-        raise ValueError('MYCE_DEVELOPER_ID is required for a native Darwin release')
+    private = {name: os.environ.get(name) for name in ('MYCE_DEVELOPER_ID', 'MYCE_RELEASE_SIGNING_KEY', 'MYCE_RELEASE_PUBLISH')}
+    if not dry_run and not all(private.values()):
+        raise ValueError('the release environment needs ' + ', '.join(name for name, value in private.items() if not value))
     if run('git', 'rev-parse', 'HEAD', capture=True).strip() != commit:
         raise ValueError('source commit mismatch')
     if run('git', 'status', '--porcelain', '--untracked-files=normal', capture=True).strip():
         raise ValueError('release source must be committed and clean')
-    # Resolve before submission, using the committed entry without rewriting it.
-    run('myce', 'spec', 'check', '--resolve', '--entry', 'mycelium-release-build', '.mycelium/adapter.yaml')
     output.mkdir(parents=True, exist_ok=False)
-    receipt = json.loads(run('myce', 'run', '--entry', 'mycelium-release-build', '--', version, commit, capture=True))
-    write_json(output / 'linux-job.json', receipt)
-    run('myce', 'wait', receipt['job_id'])
-    run('myce', 'result', receipt['job_id'], '--out', str(output / 'linux'))
-    build('darwin', version, commit, output / 'darwin')
-    assemble(version, commit, output / 'linux' / 'release-linux', output / 'darwin', output / 'release', signing_key)
+    receipt = {'version': version, 'commit': commit, 'gates': qualify(output)}
+    if dry_run:
+        receipt['dry_run'] = 'qualified; skipped build, sign, publish, tag and approve'
+    else:
+        linux = receipt['linux_build'] = submit('mycelium-release-build', version, commit)
+        settle({linux: 'mycelium-release-build'})
+        run('myce', 'result', linux, '--out', str(output / 'linux'))
+        build('darwin', version, commit, output / 'darwin')
+        assembled = output / 'release'
+        assemble(version, commit, output / 'linux' / 'release-linux', output / 'darwin', assembled,
+                 private['MYCE_RELEASE_SIGNING_KEY'])
+        # Publish beside the approved release; the candidate verifies what the
+        # fleet will fetch, with the queue's publisher key, before tag and approval.
+        run('rsync', '-rt', f'{assembled}/', private['MYCE_RELEASE_PUBLISH'].rstrip('/') + f'/{version}/')
+        candidate = str((assembled / 'myce-darwin-arm64').resolve())
+        run(candidate, 'release', 'approve', version, '--verify-only', capture=True)
+        run('git', 'tag', '-a', version, commit, '-m', 'Mycelium ' + version)
+        run('git', 'push', 'origin', 'refs/tags/' + version)
+        receipt.update(json.loads(run(candidate, 'release', 'approve', version, capture=True)), tag=version)
+    receipt['acceptance'] = 'myce status: fleet convergence, request_latencies, rejected_requests'
+    write_json(output / 'receipt.json', receipt)
+    print(json.dumps(receipt, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
-    check = sub.add_parser('check-linux')
-    check.add_argument('output', type=Path)
-    for action in ('linux', 'darwin', 'assemble', 'fleet'):
-        p = sub.add_parser(action)
+    sub.add_parser('check-linux').add_argument('output', type=Path)
+    linux = sub.add_parser('linux', help='the mycelium-release-build job command')
+    release_args = sub.add_parser('release', help='qualify, build, sign, publish, tag and approve')
+    for p in (linux, release_args):
         p.add_argument('version')
         p.add_argument('commit')
-        if action == 'assemble':
-            p.add_argument('linux', type=Path)
-            p.add_argument('darwin', type=Path)
-        p.add_argument('output', type=Path, **({'nargs': '?', 'default': Path('release-linux')} if action == 'linux' else {}))
-        if action in ('assemble', 'fleet'):
-            p.add_argument('--signing-key', help='optional local Ed25519 key; never sent to Mycelium')
+    linux.add_argument('output', type=Path, nargs='?', default=Path('release-linux'))
+    release_args.add_argument('output', type=Path, help='fresh private directory outside the checkout')
+    release_args.add_argument('--dry-run', action='store_true', help='qualify only; skip build, sign, publish, tag and approve')
     args = vars(parser.parse_args())
     action = args.pop('action')
     if action == 'check-linux':
         check_linux(**args)
-    elif action in ('linux', 'darwin'):
-        build(action, **args)
+    elif action == 'linux':
+        build('linux', **args)
     else:
-        globals()[action](**args)
+        release(**args)
 
 
 if __name__ == '__main__':
@@ -232,5 +294,5 @@ if __name__ == '__main__':
         main()
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
         # Do not repeat argv: codesign arguments contain the private identity.
-        print('release build failed: ' + (f'tool exited {exc.returncode}' if isinstance(exc, subprocess.CalledProcessError) else str(exc)), file=sys.stderr)
+        print('release failed: ' + (f'tool exited {exc.returncode}' if isinstance(exc, subprocess.CalledProcessError) else str(exc)), file=sys.stderr)
         sys.exit(1)

@@ -46,7 +46,7 @@ func releaseCommand(ctx context.Context, std stdio, args []string) error {
 		return nil
 	}
 	if len(args) == 0 || args[0] != "manifest" {
-		return errors.New("usage: myce release manifest --dir DIR --version VERSION --commit COMMIT --assembly-receipt FILE --assembly-sha256 SHA256 --signing-key PRIVATE_PEM\n       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--config CONFIG] [--release-ca PUBLIC_PEM] [--allow-downgrade] [--verify-only]")
+		return errors.New("usage: myce release manifest --dir DIR --version VERSION --commit COMMIT --assembly-receipt FILE --assembly-sha256 SHA256 --signing-key PRIVATE_PEM\n       myce release approve VERSION [--config CONFIG] [--allow-downgrade] [--verify-only]\n       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--release-ca PUBLIC_PEM] [--config CONFIG] [--allow-downgrade] [--verify-only]")
 	}
 	f := flag.NewFlagSet("release manifest", flag.ContinueOnError)
 	f.SetOutput(std.Err)
@@ -67,34 +67,53 @@ func releaseCommand(ctx context.Context, std stdio, args []string) error {
 
 func releaseApprove(ctx context.Context, std stdio, args []string) error {
 	f, authority := newFlags(std, "release approve")
-	manifest := f.String("release-manifest", "", "signed enrollment release JSON")
-	key := f.String("release-key", "", "independently provisioned publisher Ed25519 public key PEM")
-	origin := f.String("release-url", "", "trusted publisher HTTPS directory")
-	ca := f.String("release-ca", "", "provisioned publisher CA PEM (default ordinary HTTPS trust)")
-	verifyOnly := f.Bool("verify-only", false, "verify signature, manifest and public trust without contacting the queue")
+	manifest := f.String("release-manifest", "", "signed release JSON, for publisher provisioning or key rotation")
+	key := f.String("release-key", "", "publisher Ed25519 public key PEM, for provisioning or rotation")
+	origin := f.String("release-url", "", "publisher HTTPS directory, for provisioning or rotation")
+	ca := f.String("release-ca", "", "publisher CA PEM with --release-url (default ordinary HTTPS trust)")
+	verifyOnly := f.Bool("verify-only", false, "verify the signed release without approving it")
 	force := f.Bool("allow-downgrade", false, "explicitly replace an equal or older default approval")
-	if err := f.Parse(args); err != nil {
+	if err := parseMixed(f, args); err != nil {
 		return err
 	}
-	if f.NArg() != 0 || *manifest == "" || *key == "" || *origin == "" {
-		return errors.New("release approve requires --release-manifest, --release-key and --release-url")
+	// Bound each admin HTTP transaction, including an unavailable queue. Retrying
+	// after a lost response is safe because identical approvals are idempotent.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	// Without trust flags, the queue's approved release names the publisher
+	// directory and key; the flags provision or rotate them.
+	provisioned := *manifest == "" && *key == "" && *origin == "" && *ca == ""
+	if !(provisioned && f.NArg() == 1 || f.NArg() == 0 && *manifest != "" && *key != "" && *origin != "") {
+		return errors.New("usage: myce release approve VERSION, or with --release-manifest, --release-key and --release-url")
 	}
-	approval, version, err := release.ReadApproval(*manifest, *key, *origin, *ca, *force)
-	if err != nil {
-		return err
-	}
-	if *verifyOnly {
-		return json.NewEncoder(std.Out).Encode(map[string]string{"verified_version": version, "origin": approval.Origin})
+	var approval myce.EnrollmentReleaseApproval
+	var err error
+	version := f.Arg(0)
+	if !provisioned {
+		if approval, version, err = release.ReadApproval(*manifest, *key, *origin, *ca, *force); err != nil {
+			return err
+		}
+		if *verifyOnly {
+			return json.NewEncoder(std.Out).Encode(map[string]string{"verified_version": version, "origin": approval.Origin})
+		}
 	}
 	client, err := authority.owner()
 	if err != nil {
 		return err
 	}
 	defer closeClient(client)
-	// Bound one admin HTTP transaction, including an unavailable queue. Retrying
-	// after a lost response is safe because identical approvals are idempotent.
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	if provisioned {
+		var current myce.EnrollmentRelease
+		if err = client.Call(ctx, "GET", "/api/invites/release", nil, &current); err != nil {
+			return err
+		}
+		if approval, err = release.FetchApproval(ctx, current, version, *force); err != nil {
+			return err
+		}
+		if *verifyOnly {
+			return json.NewEncoder(std.Out).Encode(map[string]string{"verified_version": version, "origin": approval.Origin})
+		}
+	}
 	if err = client.Call(ctx, "POST", "/api/invites/release", approval, nil); err != nil {
 		return err
 	}

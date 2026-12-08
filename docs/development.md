@@ -51,14 +51,16 @@ skips it.
 
 ### Release upgrade compatibility
 
-Full runs `scripts/upgrade-compat.py` against the current sources and one
-pinned predecessor ([MY-42](DECISIONS.md#my-42)): real loopback queue and
+Full runs `scripts/upgrade-compat.py` against the current sources and the
+adjacent predecessor ([MY-42](DECISIONS.md#my-42)): real loopback queue and
 worker processes in both directions, retained history, keyed attempt identity,
-config readability and a worker kept running across queue restarts. Advance
-`PREVIOUS`, `OLD_VERSION` and `VERSION` together each release. To check another
-predecessor, specify `--previous SHA --old-version VERSION`. The source and
-fixture binaries live in the run's scratch directory. Go compilation uses the
-shared build cache.
+config readability and a worker kept running across queue restarts. The
+[release command](operations.md#release-in-one-command) passes the queue's
+deployed release; in a checkout, the newest release tag before `HEAD` is the
+default. Job sources have no Git history, so a gate job without the release
+command needs `-- --previous SHA --old-version VERSION`, which `scripts/gate.sh
+full` also accepts. The source and fixture binaries live in the run's scratch
+directory. Go compilation uses the shared build cache.
 
 ### Queue scenarios and release replay
 
@@ -187,17 +189,18 @@ it. An installation's fleet environment file can hold the list, so installed
 ### Fleet gates
 
 Commit first. `scripts/gate-fleet-quick.sh [BASE]` runs quick on Linux and
-Darwin workers. Full runs as `myce run --entry mycelium-gate-full --out DIR`
-(or `mycelium-gate-full-darwin`). On failure, `myce result JOB --attempt N
---out DIR` returns `kept/gate-failures.txt`. Ad-hoc tests:
+Darwin workers. Full runs on one release target as `myce run --entry
+mycelium-gate-full-OS-ARCH --out DIR -- --previous SHA --old-version VERSION`;
+the release command submits one per target. On failure, `myce result JOB
+--attempt N --out DIR` returns `kept/gate-failures.txt`. Ad-hoc tests:
 `myce run --entry mycelium-go-test -- -race ./internal/myce -run '^TestName$'`.
 
 ## Main CI and release gates
 
 [`main-quick`](../.github/workflows/main-quick.yml) builds each push to `main`
 on a self-hosted runner, runs vet and race-enabled scenarios, and checks links; PR pushes don't run it and nobody
-waits on it. The release worker runs the full Darwin and Linux gates once per
-release batch ([operations](operations.md#publish-and-approve-an-onboarding-release)).
+waits on it. The [release command](operations.md#release-in-one-command) runs
+the full gate on every release target once per release batch.
 
 ### Local merge proof
 
