@@ -47,12 +47,14 @@ type Inventory struct {
 	LogicalCPUs int         `json:"logical_cpus"`
 	RAMBytes    uint64      `json:"ram_bytes"`
 	Devices     []Device    `json:"devices"`
-	Chassis     string      `json:"chassis"`           // desktop | laptop | server; laptop or battery => personal
-	Fingerprint string      `json:"fingerprint"`       // hardware + driver; a change resets setup estimates
-	Tools       []string    `json:"tools,omitempty"`   // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
-	Sandbox     []string    `json:"sandbox,omitempty"` // bwrap | landlock | seatbelt
-	Containment string      `json:"containment"`       // cgroup-v2 | none
-	Role        string      `json:"role,omitempty"`    // installed role: node | services | interactive (MY-45, MY-62)
+	Chassis     string      `json:"chassis"`               // desktop | laptop | server; laptop or battery => personal
+	Fingerprint string      `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
+	Tools       []string    `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
+	Sandbox     []string    `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
+	Containment string      `json:"containment"`           // cgroup-v2 | none
+	Role        string      `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
+	SliceGB     float64     `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
+	SliceCores  float64     `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
 }
 
 type Device struct {
@@ -307,7 +309,7 @@ type JobView struct {
 	PinDevice       string
 	Resumable       bool
 	Preemptible     bool
-	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility)
+	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
 	PlannedStops    int
 	LastPlannedStop time.Time
 	Running         *RunningAttempt

@@ -765,10 +765,19 @@ tools; macOS uses `dns-sd`. Where multicast is blocked (other subnets, guest
 networks, WSL2 NAT), pass a reachable HTTPS origin with
 `myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`. Start
 the queue with a fixed `--discovery-listen ADDRESS:PORT` so the saved address
-survives restarts. Workers save the last working address. On macOS, a
-launch agent may need Mycelium allowed under System Settings > Privacy &
-Security > Local Network; the worker log says so, and rerunning the install
-waits again. Don't disable firewalls to fix discovery.
+survives restarts. Workers save the last working address. Don't disable
+firewalls to fix discovery.
+
+On macOS, a launch agent needs Mycelium allowed once under System Settings >
+Privacy & Security > Local Network; until then every LAN address gives "no
+route to host", and the worker log says so. The approval belongs to the
+signing identifier `io.github.1kuna.mycelium` at the installed path
+(`~/.local/share/mycelium/ROLE/myce`), so in-place upgrades and the v7
+cutover keep it, and the installer refuses a binary signed otherwise. Another
+build run from another path, such as a shadow canary root, needs its own
+approval.
+Processes started over SSH aren't subject to it, so test reachability under
+launchd.
 
 ### NAS mounts
 

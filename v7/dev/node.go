@@ -224,8 +224,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Envs:     env.New(filepath.Join(n.CacheRoot, "environments"), sweeper, runner),
 		Stager:   stager,
 		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
-		Publish: func(machine, session string) worker.Publisher {
-			return files.NewPublisher(cfg.Transfer, machine, session)
+		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
+			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
 		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade,
 	})

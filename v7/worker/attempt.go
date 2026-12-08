@@ -176,7 +176,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	var staged uint64
 	if l.Resumable {
-		a.pub = w.cfg.Publish(w.cfg.Node.Host, w.session)
+		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		n, err := w.restore(a)
 		if err != nil {
 			return w.refuse(a, causeOf(err, "checkpoint_restore"), err)
@@ -239,6 +239,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
 		return writeRecord(w.cfg.Node.StateRoot, a.rec)
 	}
 	if res, stopped := w.interrupted(a); stopped {
@@ -343,7 +344,7 @@ func slicesIndex(devices []contract.Device, id string) int {
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 	if a.launch.Resumable {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
-			a.pub = w.cfg.Publish(w.cfg.Node.Host, w.session)
+			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		}
 		var ctx context.Context
 		ctx, a.pubStop = context.WithCancel(a.ctx)
@@ -353,7 +354,7 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			if !w.awaitBound(ctx) {
 				return
 			}
-			if err := a.pub.Run(ctx, a.dirs.Checkpoint, a.ref, w.cfg.API); err != nil && ctx.Err() == nil {
+			if err := a.pub.Run(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("worker: %v: checkpoint publisher: %v", a.ref, err)
 			}
 		}()

@@ -2,7 +2,6 @@ package core
 
 import (
 	"maps"
-	"math"
 	"slices"
 	"time"
 
@@ -176,7 +175,9 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 			break
 		}
 	}
-	if c := j.Checkpoint; c != nil {
+	// A save resumes on the target that wrote it and those its
+	// resume_compatibility lists; a portable helper save, anywhere.
+	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {
 		v.ResumeTargets = []contract.ExecutionTarget{c.Target}
 		if rc := s.ResumeCompatibility; rc != nil {
 			for _, t := range rc.Targets {
@@ -185,6 +186,10 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		}
 	}
 	v.Reason = coreReason(j)
+	if why := q.specRefusals[j.ID]; why != "" && v.Reason == nil {
+		v.Reason = &contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou,
+			Clears: "the job is submitted again in a form the queue accepts", Next: "fix the spec and submit it again", Detail: why}
+	}
 	return v
 }
 
@@ -241,7 +246,7 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 	for _, m := range snap.Machines {
 		sessions[m.ID] = m.Session
 	}
-	unranked, held := q.unrankedTier(snap)
+	fence := q.rankFence(snap)
 	return q.tx(func(w *txn) error {
 		granted := map[string]uint64{} // machine -> RAM granted in this apply
 		for _, st := range p.Starts {
@@ -251,7 +256,7 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 			if j == nil || m == nil || j.State != contract.StateQueued || j.CancelledAt != nil || w.jobs[st.Job] != nil ||
 				m.rec.Session == "" || m.rec.Session != sessions[st.Machine] || m.lost || m.rec.Off != "" || m.rec.Leaving || m.deviceOff(st.Devices) ||
 				st.Variant < 0 || st.Variant >= len(vs) || !q.roomFor(m, st, granted[st.Machine]) ||
-				held && q.policy.Tier(j.Spec.Project, j.Spec.Class) >= unranked {
+				!fence.startStands(j.ID, q.policy.Tier(j.Spec.Project, j.Spec.Class)) {
 				continue
 			}
 			granted[st.Machine] += st.Expected["ram"]
@@ -271,8 +276,8 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 			a := q.attempts[store.AttemptID(sp.Ref)]
 			j := q.jobs[sp.Ref.Job]
 			if a == nil || j == nil || a.EndedAt != nil || a.Stop != nil || j.Attempt != sp.Ref.Attempt || j.CancelledAt != nil ||
-				sp.For != "" && !q.waiting(w.jobOr(sp.For)) {
-				continue // a stop for another job's room stands only while that job still waits for it
+				sp.For != "" && !fence.same[sp.For] {
+				continue // a stop for another job's room stands only while that job waits, ranked as the plan ranked it
 			}
 			wa := w.attempt(store.AttemptID(sp.Ref))
 			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace, At: w.now, For: sp.For}
@@ -302,51 +307,79 @@ func (m *machine) deviceOff(devices []string) bool {
 	return slices.ContainsFunc(devices, func(d string) bool { _, off := m.rec.DevicesOff[d]; return off })
 }
 
-// unrankedTier revalidates the plan's rank against the waiting set. The
-// plan ranked the jobs waiting at its snapshot; a job that began waiting
-// since (a submit, resume, requeue or ready dependency) or moved to the
-// front was ranked against none of its starts, so it may outrank them
-// (MY-70). A start that job could outrank is held: its own change already
-// asked for the next pass, which ranks both. Rank orders tiers first, so a
-// start in a tier above every such job still stands. It returns the best
-// tier among them, and false when there is none. A policy revision since
-// the snapshot re-ranks everything: every start is held.
-func (q *Queue) unrankedTier(snap contract.Snapshot) (int, bool) {
-	if q.policy.Revision != snap.Policy.Revision {
-		return math.MinInt, true
-	}
-	ranked := map[string]int{} // waiting at the snapshot -> its front
-	for _, v := range snap.Jobs {
-		if v.State == contract.StateQueued && v.Running == nil && v.Ready {
-			ranked[v.ID] = v.Front
-		}
-	}
-	best, held := 0, false
-	for _, j := range q.jobs {
-		if !q.waiting(j) {
-			continue
-		}
-		if front, ok := ranked[j.ID]; ok && front == j.Front {
-			continue
-		}
-		if t := q.policy.Tier(j.Spec.Project, j.Spec.Class); !held || t < best {
-			best, held = t, true
-		}
-	}
-	return best, held
+// rankFence revalidates a plan against what its rank read (MY-30, MY-70).
+// The plan ranked and admitted the jobs waiting at its snapshot. A job
+// whose rank inputs changed since (it began waiting, moved to the front,
+// its project or fan-out limit opened, or the policy was revised) was
+// ranked against none of the plan's starts and stops; its own change asked
+// for the next pass, which ranks it with them.
+type rankFence struct {
+	same    map[string]bool // waiting and admitted now, with the inputs the plan read
+	changed bool            // some admitted waiting job's inputs changed
+	best    int             // the best tier among those jobs
 }
 
-// waiting reports a job the planner would rank for a start, as the snapshot
-// shows it: queued, ready, and without a live current attempt.
-func (q *Queue) waiting(j *store.Job) bool {
-	if j == nil || len(j.Children) > 0 || j.State != contract.StateQueued || j.CancelledAt != nil {
-		return false
+// rankFence compares the rank inputs of snap with those of the current
+// state. The caller holds q.mu.
+func (q *Queue) rankFence(snap contract.Snapshot) rankFence {
+	cur, _, _ := q.snapshot()
+	then, now := rankInputs(snap), rankInputs(cur)
+	f := rankFence{same: map[string]bool{}}
+	for id, in := range now {
+		if !in.open {
+			continue
+		}
+		if then[id] == in {
+			f.same[id] = true
+			continue
+		}
+		if t := q.policy.Tier(q.jobs[id].Spec.Project, q.jobs[id].Spec.Class); !f.changed || t < f.best {
+			f.best, f.changed = t, true
+		}
 	}
-	if j.Spec.After != nil && (j.Dependency == nil || j.Dependency.State != "ready") {
-		return false
+	return f
+}
+
+// startStands: the start's job is still waiting with the inputs the plan
+// read, and no job whose inputs changed could outrank it. Rank orders tiers
+// first, so a start in a tier above every changed job stands.
+func (f rankFence) startStands(id string, tier int) bool {
+	return f.same[id] && !(f.changed && tier >= f.best)
+}
+
+// rankInput is what a pass reads about a waiting job's rank and admission:
+// the policy revision (tiers, weights, limits, allow lists), its front, and
+// whether its project and fan-out limits admit a start. Fair share is not
+// part of it: it orders projects within a tier, moves no running work, and
+// drifts with every second of use.
+type rankInput struct {
+	policy uint64
+	front  int
+	open   bool
+}
+
+// rankInputs reads each waiting job's rank inputs from a snapshot, counting
+// limits as the planner does.
+func rankInputs(s contract.Snapshot) map[string]rankInput {
+	running, group := map[string]int{}, map[string]int{}
+	for _, v := range s.Jobs {
+		if !v.State.Terminal() && v.Running != nil {
+			running[v.Project]++
+			if v.Group != "" {
+				group[v.Group]++
+			}
+		}
 	}
-	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
-	return a == nil || a.EndedAt != nil
+	out := map[string]rankInput{}
+	for _, v := range s.Jobs {
+		if v.State != contract.StateQueued || v.Running != nil || !v.Ready || v.Reason != nil {
+			continue
+		}
+		limit, limited := s.Policy.Limits[v.Project]
+		open := !(limited && running[v.Project] >= limit) && !(v.GroupLimit > 0 && group[v.Group] >= v.GroupLimit)
+		out[v.ID] = rankInput{policy: s.Policy.Revision, front: v.Front, open: open}
+	}
+	return out
 }
 
 // roomFor rechecks a start against the latest sample: its devices are free

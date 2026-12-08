@@ -244,14 +244,15 @@ func (d *deliverer) webhooks(ctx context.Context, v contract.View, touched []str
 			candidates = append(candidates, id)
 		}
 	}
-	changed := false
 	for _, id := range candidates {
-		c, err := d.webhook(ctx, jobs, superseded, id)
-		if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := d.webhook(ctx, jobs, superseded, id); err != nil {
 			return err
 		}
-		changed = changed || c
 	}
+	changed := false
 	for id := range d.notify {
 		if _, ok := jobs[id]; !ok {
 			delete(d.notify, id)
@@ -265,21 +266,25 @@ func (d *deliverer) webhooks(ctx context.Context, v contract.View, touched []str
 	return nil
 }
 
-// webhook delivers one job's completion if it is owed now, and reports
-// whether its record changed.
-func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, superseded map[string]bool, id string) (bool, error) {
+// webhook delivers one job's completion if it is owed now. Each POST's
+// outcome is recorded before the next POST, so a restart resends at most
+// the one in flight. A POST once sent finishes, within webhookTimeout, and
+// is recorded even when delivery stops: abandoning it would leave a
+// completion the receiver may have accepted unrecorded, sent again after
+// the restart.
+func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, superseded map[string]bool, id string) error {
 	j, ok := jobs[id]
 	rec := d.notify[id]
 	if !ok || !j.State.Terminal() || j.Batch != nil || superseded[id] || rec.Delivered || !settled(j, jobs) {
 		delete(d.jobDue, id)
-		return false, nil
+		return nil
 	}
 	if !d.ready(d.jobDue, id) {
-		return false, nil
+		return nil
 	}
 	target := j.CompletionTarget
 	if target == "" {
-		return false, nil
+		return nil
 	}
 	recv, err := d.q.Receiver(ctx, j.Spec.Project, target)
 	var api *contract.APIError
@@ -287,7 +292,7 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 		recv, err = contract.Receiver{}, nil // none registered yet: wait for one
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	digest := ""
 	if recv.URL != "" {
@@ -296,22 +301,20 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 	}
 	if rec.Failures >= webhookAttempts {
 		if rec.Receiver == digest {
-			return false, nil // still the receiver that failed it: wait for the owner to fix it
+			return nil // still the receiver that failed it: wait for the owner to fix it
 		}
 		rec.Failures = 0
 		d.parked = slices.DeleteFunc(d.parked, func(p string) bool { return p == id })
 	}
+	sent := context.WithoutCancel(ctx)
 	failure := "receiver_not_registered"
 	if recv.URL != "" {
-		failure = d.dest.post(ctx, recv.URL, webhookEvent{ID: "job-completion/" + id, JobID: id, Key: j.Spec.SubmissionKey, State: string(j.State), ResultReference: j.OutputRefs})
-	}
-	if ctx.Err() != nil {
-		return false, ctx.Err()
+		failure = d.dest.post(sent, recv.URL, webhookEvent{ID: "job-completion/" + id, JobID: id, Key: j.Spec.SubmissionKey, State: string(j.State), ResultReference: j.OutputRefs})
 	}
 	delete(d.jobDue, id)
 	if failure == "" {
 		d.notify[id] = notifyRecord{Delivered: true}
-		return true, nil
+		return d.save(sent, notifySetting, d.notify)
 	}
 	rec.Failures++
 	rec.Error, rec.Receiver = failure, digest
@@ -321,7 +324,7 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 	} else {
 		d.failed(d.jobDue, id, rec.Failures)
 	}
-	return true, nil
+	return d.save(sent, notifySetting, d.notify)
 }
 
 // settled: a fan-out parent that didn't succeed is delivered only when every

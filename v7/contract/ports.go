@@ -113,7 +113,9 @@ type HostOff struct {
 
 type HostState struct {
 	Machine    string            `json:"machine"`
-	Role       string            `json:"role,omitempty"` // node | services | interactive, as last reported (or imported from r6.77)
+	Role       string            `json:"role,omitempty"`        // node | services | interactive, as last reported (or imported from r6.77)
+	SliceGB    float64           `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most, likewise
+	SliceCores float64           `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most, likewise
 	Off        string            `json:"off,omitempty"`
 	DevicesOff map[string]string `json:"devices_off,omitempty"`
 	Quiescent  bool              `json:"quiescent"` // fresh report shows no known work or cleanup
@@ -188,7 +190,9 @@ type CacheEntry struct {
 type Runner interface {
 	Start(ctx context.Context, s ProcessSpec) (Process, error)
 	// Adopt reattaches to a tree a previous worker process started (MY-55).
-	Adopt(ctx context.Context, c Custody, logs io.Writer) (Process, error)
+	// logs already holds the first from bytes of the tree's output; Adopt
+	// writes the rest, including what the tree printed while no worker ran.
+	Adopt(ctx context.Context, c Custody, logs io.Writer, from int64) (Process, error)
 }
 
 type ProcessSpec struct {

@@ -397,7 +397,7 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 	}
 	var cust contract.Custody
 	if json.Unmarshal(b, &cust) == nil {
-		if p, err := c.run.Adopt(ctx, cust, logs); err == nil && p != nil {
+		if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
 			fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(strings.TrimPrefix(filepath.Base(dir), buildPrefix)))
 			if kill {
 				_ = p.Kill()

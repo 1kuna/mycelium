@@ -167,10 +167,15 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		f.StringVar(&n.JoiningListen, "joining-listen", ":7332", "pinned TLS address other machines join and work through")
 		f.StringVar(&n.DB, "db", "", "the queue database: an imported r6.77 state's queue.db (default: the role's v7 state root)")
 		f.StringVar(&n.HealthHook, "health-hook", "", "executable that receives health alerts (default: the previous install's, r6.77's MYCE_HEALTH_NOTIFY included)")
+		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the previous install's, r6.77's MYCE_NOTIFY_ALLOW included)", func(v string) error {
+			n.NotifyAllow = append(n.NotifyAllow, splitList(v)...)
+			return nil
+		})
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
 		f.Float64Var(&n.SliceGB, "slice-gb", 0, "interactive host: the RAM slice it lends")
+		f.Float64Var(&n.SliceCores, "slice-cores", 0, "interactive host: the CPU cores it lends")
 		f.StringVar(&n.Slice, "cgroup-slice", "", "Linux: the worker's delegated cgroup v2 slice")
 		f.BoolVar(&n.Personal, "personal", false, "the owner's own machine (detected from a laptop chassis)")
 		f.Func("native-read-root", "folder native jobs may read (repeat)", func(v string) error { n.ReadRoots = append(n.ReadRoots, v); return nil })
@@ -188,7 +193,10 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	prev := readPrevious(l.Config())
 	if role == "queue" {
-		prev.HealthHook = cmpOr(prev.HealthHook, healthNotify(l.DropIns()))
+		prev.HealthHook = cmpOr(prev.HealthHook, dropInEnv(l.DropIns(), "MYCE_HEALTH_NOTIFY"))
+		if len(prev.NotifyAllow) == 0 {
+			prev.NotifyAllow = splitList(dropInEnv(l.DropIns(), "MYCE_NOTIFY_ALLOW"))
+		}
 	}
 	prev.carry(&n, func(name string) bool { return isSet(f, name) })
 	token, pin := prev.authority()
@@ -232,11 +240,15 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		_, err := fmt.Fprint(stdout, s.Describe())
 		return err
 	}
-	if role == "worker" && prev.legacy && !isSet(f, "role") {
-		// r6.77 kept a machine's role on the queue; the import carries it.
-		if s.Node.Role, err = queueRole(ctx, s.Node.Queue, token, pin, s.Node.Host); err != nil {
-			return fmt.Errorf("read this machine's role from the queue (or pass --role): %w", err)
+	slice := isSet(f, "slice-gb") && isSet(f, "slice-cores")
+	if role == "worker" && prev.legacy && (!isSet(f, "role") || s.Node.Role == "interactive" && !slice) {
+		// r6.77 kept a machine's role and a shared host's lending allowances
+		// on the queue; the import carries them.
+		st, err := queueHost(ctx, s.Node.Queue, token, pin, s.Node.Host)
+		if err != nil {
+			return fmt.Errorf("read this machine's role from the queue: %w", err)
 		}
+		st.carry(&s.Node, func(name string) bool { return isSet(f, name) })
 	}
 	if err := s.Apply(ctx); err != nil {
 		return err
@@ -261,8 +273,9 @@ type previous struct {
 	DB          string   `json:"db"`
 	StateDir    string   `json:"state_dir"` // r6.77 only
 	Personal    bool     `json:"personal"`
-	Path        string   `json:"path"`        // the service PATH, r6.77's included
-	HealthHook  string   `json:"health_hook"` // v7; r6.77's comes from its unit's drop-ins (healthNotify)
+	Path        string   `json:"path"`         // the service PATH, r6.77's included
+	HealthHook  string   `json:"health_hook"`  // v7; r6.77's comes from its unit's drop-ins (dropInEnv)
+	NotifyAllow []string `json:"notify_allow"` // v7; r6.77's comes from its unit's drop-ins (dropInEnv)
 
 	// Settings carried into the new install unless a flag sets them.
 	Listen        string   `json:"listen"`
@@ -274,6 +287,7 @@ type previous struct {
 	ReserveHostGB float64  `json:"reserve_host_memory_gb"`
 	Role          string   `json:"role"` // v7: node|services|interactive; r6.77: the install role
 	SliceGB       float64  `json:"slice_gb"`
+	SliceCores    float64  `json:"slice_cores"`
 	Slice         string   `json:"slice"` // v7: the delegated cgroup; r6.77: a systemd Slice=, not carried
 	ReadRoots     []string `json:"native_read_roots"`
 	ExecRoots     []string `json:"native_exec_roots"`    // v7
@@ -308,6 +322,7 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 		keep("listen", &n.Listen, p.Listen)
 		keep("joining-listen", &n.JoiningListen, cmpOr(p.JoiningListen, p.Discovery))
 		keep("health-hook", &n.HealthHook, p.HealthHook)
+		keepList("notify-allow", &n.NotifyAllow, p.NotifyAllow)
 	} else {
 		keepGB("reserve-host-memory-gb", &n.ReserveGB, max(p.ReserveGB, p.ReserveHostGB))
 		keepList("native-read-root", &n.ReadRoots, p.ReadRoots)
@@ -315,6 +330,7 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 		if !p.legacy {
 			keep("role", &n.Role, p.Role)
 			keepGB("slice-gb", &n.SliceGB, p.SliceGB)
+			keepGB("slice-cores", &n.SliceCores, p.SliceCores)
 			keep("cgroup-slice", &n.Slice, p.Slice)
 		}
 	}
@@ -325,32 +341,53 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 	}
 }
 
-// queueRole is the role the queue holds for host: r6.77's queue-assigned
-// role, which the cutover import carries. A machine the queue doesn't know
-// has the default role.
-func queueRole(ctx context.Context, queue, token, pin, host string) (string, error) {
+// queueHost is what the queue holds for host: r6.77's queue-assigned role
+// and a shared host's lending allowances, which the cutover import carries.
+// A machine the queue doesn't know has the default role.
+func queueHost(ctx context.Context, queue, token, pin, host string) (queuedHost, error) {
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
 		hc.Transport = client.PinnedTransport(pin)
 	}
 	c, err := client.New(client.Config{Queue: queue, Token: token, HTTP: hc})
 	if err != nil {
-		return "", err
+		return queuedHost{}, err
 	}
 	var st contract.HostState
 	err = c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(host)+"/maintenance", nil, &st)
 	var api *contract.APIError
 	if errors.As(err, &api) && api.Status == http.StatusNotFound {
-		return "node", nil
+		return queuedHost{Role: "node"}, nil
 	}
 	if err != nil {
-		return "", err
+		return queuedHost{}, err
 	}
-	return cmpOr(st.Role, "node"), nil
+	st.Role = cmpOr(st.Role, "node")
+	return queuedHost(st), nil
+}
+
+type queuedHost contract.HostState
+
+// carry sets the role and, on an interactive host, the slice, unless a
+// flag set them. An interactive host never lends more than its allowances.
+func (h queuedHost) carry(n *contract.NodeConfig, set func(string) bool) {
+	if !set("role") {
+		n.Role = h.Role
+	}
+	if n.Role != "interactive" {
+		return
+	}
+	if !set("slice-gb") {
+		n.SliceGB = h.SliceGB
+	}
+	if !set("slice-cores") {
+		n.SliceCores = h.SliceCores
+	}
 }
 
 // imported checks the cutover import's evidence for db (cutover.Seal): it
-// exists and names db's exact bytes.
+// exists, names db's exact bytes, and every file it names is still in the
+// store beside db at its size.
 func imported(db string) error {
 	data, err := os.ReadFile(contract.ImportMarker(db))
 	if err != nil {
@@ -373,18 +410,29 @@ func imported(db string) error {
 	if size != e.DBSize || hex.EncodeToString(h.Sum(nil)) != e.DBSHA256 {
 		return errors.New("the database is not the one the import sealed")
 	}
+	blobs := filepath.Join(filepath.Dir(db), "blobs")
+	for _, f := range e.Files {
+		if len(f.SHA256) < 2 || filepath.Base(f.SHA256) != f.SHA256 {
+			return errors.New("import evidence unreadable: bad file name")
+		}
+		info, err := os.Stat(filepath.Join(blobs, f.SHA256[:2], f.SHA256))
+		if err != nil || info.Size() != f.SizeBytes {
+			return fmt.Errorf("file %s the import sealed is missing or changed in %s", f.SHA256, blobs)
+		}
+	}
 	return nil
 }
 
-// healthNotify is the health hook r6.77's queue took from MYCE_HEALTH_NOTIFY
-// in its unit's drop-ins (dir/*.conf, read in systemd's order, the last
-// assignment winning). It keeps that one assignment's path and drops every
-// other variable unread, the fleet token's included.
-func healthNotify(dir string) string {
-	const name = "MYCE_HEALTH_NOTIFY="
+// dropInEnv is the value r6.77's queue took from the environment variable
+// name in its unit's drop-ins (dir/*.conf, read in systemd's order, the last
+// assignment winning): its health hook (MYCE_HEALTH_NOTIFY) and completion
+// receiver allow-list (MYCE_NOTIFY_ALLOW). It keeps that one assignment's
+// value and drops every other variable unread, the fleet token's included.
+func dropInEnv(dir, name string) string {
+	name += "="
 	confs, _ := filepath.Glob(filepath.Join(dir, "*.conf"))
 	slices.Sort(confs)
-	hook := ""
+	value := ""
 	for _, conf := range confs {
 		data, err := os.ReadFile(conf)
 		if err != nil {
@@ -396,14 +444,25 @@ func healthNotify(dir string) string {
 				continue
 			}
 			if strings.TrimSpace(v) == "" {
-				hook = "" // an empty Environment= resets the list
+				value = "" // an empty Environment= resets the list
 			}
-			if path, ok := assigned(v, name); ok {
-				hook = path
+			if w, ok := assigned(v, name); ok {
+				value = w
 			}
 		}
 	}
-	return hook
+	return value
+}
+
+// splitList is a comma-separated list's items.
+func splitList(v string) []string {
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // assigned is the value an Environment= line v gives the variable named by
@@ -567,6 +626,9 @@ func copyBinary(dest string) error {
 	}
 	if same, _ := filepath.EvalSymlinks(self); same == dest {
 		return nil
+	}
+	if err := keepSigningIdentifier(dest, self); err != nil {
+		return err
 	}
 	data, err := os.ReadFile(self)
 	if err != nil {

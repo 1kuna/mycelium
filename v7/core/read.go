@@ -92,13 +92,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		}
 		out.Reason, out.Hold = text, r.Hold(text)
 	case len(j.Children) > 0:
-		done := 0
-		for _, id := range j.Children {
-			if c := q.lookup(id); c != nil && c.State == contract.StateSucceeded {
-				done++
-			}
-		}
-		out.Reason = itoa(done) + "/" + itoa(len(j.Children)) + " pieces accepted"
+		out.Reason = itoa(q.pieces[j.ID].n) + "/" + itoa(len(j.Children)) + " pieces accepted"
 	}
 	if j.CancelledAt != nil || j.State == contract.StateCancelled {
 		c := q.cancellation(j)

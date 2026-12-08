@@ -28,8 +28,8 @@ import (
 
 // Publisher matches files.Publisher, declared here so worker imports no other piece.
 type Publisher interface {
-	Restore(ctx context.Context, dir string, l contract.Launch) error // before launch: the newest accepted generation
-	Run(ctx context.Context, dir string, ref contract.AttemptRef, api contract.WorkerAPI) error
+	Restore(ctx context.Context, l contract.Launch) error // before launch: the newest accepted generation
+	Run(ctx context.Context) error
 	Final(ctx context.Context) error // after exit: publish the newest generation
 }
 
@@ -43,9 +43,11 @@ type Config struct {
 	Transfer contract.Transfer
 	Sweeper  contract.Sweeper
 	Collect  func(dir string, outputs map[string]string) (map[string]string, error)
-	Publish  func(machine, session string) Publisher
-	Clock    contract.Clock
-	Version  string
+	// Publish makes the checkpoint publisher for attempt ref's folder dir,
+	// publishing to API as this machine and session.
+	Publish func(ref contract.AttemptRef, dir, session string) Publisher
+	Clock   contract.Clock
+	Version string
 	// Upgrade replaces this binary with the release a check-in names. When it
 	// returns nil, Run returns ErrUpgraded and the caller restarts the worker
 	// (myce re-executes itself), which adopts the running attempts (MY-55).

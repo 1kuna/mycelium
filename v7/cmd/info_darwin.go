@@ -2,9 +2,10 @@
 
 package main
 
-// The embedded Info.plist gives the Mac binary the bundle identifier its
-// signature and macOS Local Network approval are keyed on. Without it a
-// launchd worker on a headless Mac gets EHOSTUNREACH for every LAN address.
+// The embedded Info.plist names the Mac binary and gives macOS the text for
+// its Local Network prompt. The approval itself follows the signing
+// identifier (io.github.1kuna.mycelium, set by codesign) and the installed
+// path; see v7/install/macos_identity.go.
 
 /*
 #cgo LDFLAGS: -Wl,-sectcreate,__TEXT,__info_plist,${SRCDIR}/Info.plist

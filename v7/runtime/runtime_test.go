@@ -238,9 +238,10 @@ func TestTerminateReachesMain(t *testing.T) {
 }
 
 // A worker process starts an attempt and exits; a new worker adopts the
-// tree from the custody record and gets its exact exit.
+// tree from the custody record and gets its exact exit, and its log carries
+// on from the bytes it already held with what the tree printed meanwhile.
 func TestAdoptAfterWorkerRestart(t *testing.T) {
-	s := spec(t, `trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
+	s := spec(t, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
 	data, _ := json.Marshal(s)
 	self, _ := os.Executable()
 	cmd := exec.Command(self)
@@ -255,7 +256,7 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 	}
 	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
 	var logs syncBuffer
-	proc, err := New(Config{Slice: testSlice()}).Adopt(context.Background(), c, &logs)
+	proc, err := New(Config{Slice: testSlice()}).Adopt(context.Background(), c, &logs, int64(len("held\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,6 +271,9 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 		t.Fatalf("exit %+v", e)
 	}
 	waitFor(t, "adopted output reaches the new worker's logs", func() bool { return strings.Contains(logs.String(), "adopted-output") })
+	if got := logs.String(); !strings.HasPrefix(got, "while-down\n") || strings.Contains(got, "held") {
+		t.Fatalf("adopted log %q", got)
+	}
 }
 
 // No job process runs until the caller has recorded the tree's custody, and
@@ -328,7 +332,7 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	os.WriteFile(planPath(s.Dirs.Root), data, 0o600)
 	// A live PID (this test) whose birth does not match the custody record.
 	c := contract.Custody{Ref: s.Ref, Leader: os.Getpid(), Birth: "1.000000", Group: "session:" + strconv.Itoa(os.Getpid()), Dirs: s.Dirs}
-	if _, err := New(Config{}).Adopt(context.Background(), c, nil); err == nil {
+	if _, err := New(Config{}).Adopt(context.Background(), c, nil, 0); err == nil {
 		t.Fatal("adopted a reused PID")
 	}
 }
@@ -336,8 +340,9 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 // After an in-place cutover a worker's role folder holds r6.77's
 // credentials and state beside v7's, and a co-installed queue keeps its
 // token and joining identity next door. No attempt, sandboxed or plain,
-// reads any of them; a plain attempt still reads the worker's own state
-// (its environments live there).
+// reads any of them, even when a native read root covers them all; a plain
+// attempt still reads the worker's own state (its environments live there)
+// and a sandboxed one the rest of its read root.
 func TestFleetCredentialsUnreadable(t *testing.T) {
 	if len(Sandboxes()) == 0 {
 		t.Skip("no sandbox tool on this host (bubblewrap, Landlock or Seatbelt)")
@@ -360,6 +365,8 @@ func TestFleetCredentialsUnreadable(t *testing.T) {
 	tool := filepath.Join(stateRoot, "cache", "environments", "tool.txt")
 	os.MkdirAll(filepath.Dir(tool), 0o700)
 	os.WriteFile(tool, []byte("tool-ok"), 0o600)
+	data := filepath.Join(base, "data.txt")
+	os.WriteFile(data, []byte("data-ok"), 0o600)
 	r := New(Config{StateRoot: stateRoot, Hide: []string{installed, filepath.Join(base, "fleet.env")}})
 	for _, isolation := range []string{"sandboxed", "unsandboxed"} {
 		t.Run(isolation, func(t *testing.T) {
@@ -370,12 +377,13 @@ func TestFleetCredentialsUnreadable(t *testing.T) {
 			for path := range secrets {
 				script += fmt.Sprintf("cat %q; ", path)
 			}
-			s.Command = []string{"/bin/sh", "-c", script + fmt.Sprintf("cat %q; echo; echo done", tool)}
+			s.Command = []string{"/bin/sh", "-c", script + fmt.Sprintf("cat %q; cat %q; echo; echo done", tool, data)}
+			s.ReadRoots = []string{base}
 			var logs logBuf
 			s.Isolation, s.Logs = isolation, &logs
 			e := waitExitOf(t, start(t, r, s), 20*time.Second)
 			out := logs.String()
-			if strings.Contains(out, "secret") || !strings.Contains(out, "done") || isolation == "unsandboxed" && !strings.Contains(out, "tool-ok") {
+			if strings.Contains(out, "secret") || !strings.Contains(out, "done") || !strings.Contains(out, "data-ok") || isolation == "unsandboxed" && !strings.Contains(out, "tool-ok") {
 				t.Fatalf("exit %+v, output %q", e, out)
 			}
 		})
@@ -511,5 +519,18 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 	want := []string{filepath.Join(root, "etc", "ssl"), filepath.Join(root, "usr")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("grants %v, want %v", got, want)
+	}
+	// A grant inside a hidden folder is dropped.
+	if got := excludeHidden([]string{filepath.Join(secret, "attempt"), filepath.Join(root, "usr")}, []string{secret}); !slices.Equal(got, []string{filepath.Join(root, "usr")}) {
+		t.Fatalf("grants %v", got)
+	}
+	// A credential inside a read grant stays hidden: the plan's hide set
+	// keeps it, and only the attempt's own paths are exempt.
+	stateRoot := filepath.Join(root, "state")
+	dirs := contract.AttemptDirs{Root: filepath.Join(stateRoot, "a"), Work: filepath.Join(stateRoot, "a", "work")}
+	p, err := buildPlan(contract.ProcessSpec{Command: []string{"true"}, Dirs: dirs, Isolation: "sandboxed", ReadRoots: []string{root}},
+		Config{StateRoot: stateRoot, Hide: []string{token}}, "/bin/true", func(bool) bool { return false })
+	if err != nil || !slices.Equal(p.Policy.Hide, []string{token}) {
+		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
 	}
 }

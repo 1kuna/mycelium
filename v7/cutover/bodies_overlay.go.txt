@@ -1,0 +1,234 @@
+// Resend-body overlay (docs/v7/spec.md §6.1, the keyed-resend check of the
+// import dry run). Overlaid onto r6.77 beside export_overlay.go.txt, it
+// rebuilds the body each consumer sent for every exported keyed job: r6.77
+// stores the resolved spec but keeps the fingerprint of the folded spec as
+// submitted, so a candidate that drops resolved fields and hashes to that
+// stored fingerprint is the submitted body (key and origin aside). The
+// import dry run (dryrun_test.go) resends each rebuilt body to v7.
+//
+//	cd <r6.77 checkout>
+//	printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+//	  "$PWD/internal/myce/zz_v7_export_test.go" "<v7 checkout>/v7/cutover/export_overlay.go.txt" \
+//	  "$PWD/internal/myce/zz_v7_bodies_test.go" "<v7 checkout>/v7/cutover/bodies_overlay.go.txt" > /tmp/bodies.json
+//	go test -c -overlay /tmp/bodies.json -o myce-bodies ./internal/myce
+//	MYCE_EXPORT_DIR=<the export dir> MYCE_EXPORT_AT=<snapshot UTC> \
+//	  ./myce-bodies -test.run '^TestV7Bodies$' -test.timeout 60m
+//
+// Writes bodies.jsonl and bodies-summary.json (private, 0600). Extension
+// jobs are searched exhaustively; plain CLI jobs only over small drop sets,
+// because r6.77 lowers their values (execution into run, memory units),
+// which no field drop undoes. Those stay unmatched and are counted.
+package myce
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"log"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestV7Bodies(t *testing.T) {
+	dir := os.Getenv("MYCE_EXPORT_DIR")
+	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_EXPORT_AT"))
+	if dir == "" || err != nil {
+		t.Fatal("MYCE_EXPORT_DIR and MYCE_EXPORT_AT are required")
+	}
+	log.SetOutput(io.Discard)
+	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), v7ExportClock{at},
+		WithFileStore(filepath.Join(dir, "files"), 1<<40, false))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer q.Close()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	retained := func(j *Job) bool {
+		if !terminal(j.State) {
+			return true
+		}
+		return j.FinishedAt != nil && at.Sub(*j.FinishedAt) < v7ExportRetention
+	}
+	type item struct {
+		job *Job
+		fp  string
+	}
+	var items []item
+	for _, r := range q.s.Submissions {
+		if r.JobID == "" || r.Fingerprint == "" {
+			continue
+		}
+		j := q.s.Jobs[r.JobID]
+		if j == nil {
+			j = r.Job
+		}
+		if j == nil || !retained(j) {
+			continue
+		}
+		items = append(items, item{j, r.Fingerprint})
+	}
+	sort.Slice(items, func(a, b int) bool { return items[a].job.ID < items[b].job.ID })
+
+	out, err := os.OpenFile(filepath.Join(dir, "bodies.jsonl"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	w := bufio.NewWriter(out)
+	defer w.Flush()
+
+	fixed := map[string]bool{"name": true, "project": true, "submission_key": true, "authoring_origin": true}
+	patterns := map[string]int{} // dropped-key set -> hits
+	stats := map[string]int{}
+	const maxTries = 1 << 21
+
+	flatten := func(s Spec) (map[string]json.RawMessage, []string) {
+		data, _ := json.Marshal(s)
+		var top map[string]json.RawMessage
+		json.Unmarshal(data, &top)
+		flat := map[string]json.RawMessage{}
+		for k, v := range top {
+			if k == "needs" || k == "run" {
+				var sub map[string]json.RawMessage
+				if json.Unmarshal(v, &sub) == nil {
+					for sk, sv := range sub {
+						flat[k+"."+sk] = sv
+					}
+					flat[k+"."] = json.RawMessage("{}") // the object itself
+					continue
+				}
+			}
+			flat[k] = v
+		}
+		var cand []string
+		for k := range flat {
+			if !fixed[k] && !strings.HasSuffix(k, ".") {
+				cand = append(cand, k)
+			}
+		}
+		slices.Sort(cand)
+		return flat, cand
+	}
+	build := func(flat map[string]json.RawMessage, drop map[string]bool) (Spec, map[string]any, bool) {
+		top := map[string]any{}
+		subs := map[string]map[string]json.RawMessage{}
+		for k, v := range flat {
+			if drop[k] {
+				continue
+			}
+			if i := strings.Index(k, "."); i > 0 {
+				p, sk := k[:i], k[i+1:]
+				if subs[p] == nil {
+					subs[p] = map[string]json.RawMessage{}
+				}
+				if sk != "" {
+					subs[p][sk] = v
+				}
+				continue
+			}
+			top[k] = v
+		}
+		for p, m := range subs {
+			if len(m) > 0 {
+				top[p] = m
+			}
+		}
+		data, _ := json.Marshal(top)
+		var s Spec
+		if json.Unmarshal(data, &s) != nil {
+			return s, nil, false
+		}
+		return s, top, true
+	}
+	tryDrop := func(flat map[string]json.RawMessage, drop map[string]bool, fp string) (map[string]any, bool) {
+		s, top, ok := build(flat, drop)
+		if !ok {
+			return nil, false
+		}
+		mine, err := submissionFingerprint(s)
+		return top, err == nil && mine == fp
+	}
+	key := func(drop map[string]bool) string { return strings.Join(slices.Sorted(maps.Keys(drop)), ",") }
+
+	for _, it := range items {
+		j := it.job
+		flat, cand := flatten(j.Spec)
+		var body map[string]any
+		var found string
+		// Known patterns first, most used first.
+		known := slices.Collect(maps.Keys(patterns))
+		sort.Slice(known, func(a, b int) bool { return patterns[known[a]] > patterns[known[b]] })
+		for _, p := range known {
+			drop := map[string]bool{}
+			for _, k := range strings.Split(p, ",") {
+				if k != "" {
+					drop[k] = true
+				}
+			}
+			if b, ok := tryDrop(flat, drop, it.fp); ok {
+				body, found = b, p
+				break
+			}
+		}
+		if body == nil {
+			n := len(cand)
+			tries := 0
+			// Subsets in order of size.
+			limitSize, limitTries := n, maxTries
+			if j.Spec.Extension == "" {
+				limitSize, limitTries = 3, 5000 // plain CLI jobs: lowering changes values, a drop search rarely helps
+			}
+			for size := 0; size <= limitSize && body == nil && tries < limitTries; size++ {
+				// Gosper's hack: every mask with exactly size bits set.
+				mask := uint64(1)<<size - 1
+				for ; mask < 1<<n && tries < limitTries; mask = nextMask(mask, size) {
+					tries++
+					drop := map[string]bool{}
+					for i := 0; i < n; i++ {
+						if mask&(1<<i) != 0 {
+							drop[cand[i]] = true
+						}
+					}
+					if b, ok := tryDrop(flat, drop, it.fp); ok {
+						body, found = b, key(drop)
+						break
+					}
+				}
+			}
+			if n > 21 {
+				stats["searched_partially"]++
+			}
+		}
+		line := map[string]any{"id": j.ID, "project": j.Spec.Project, "key": j.Spec.SubmissionKey, "state": j.State,
+			"extension": j.Spec.Extension != ""}
+		if body != nil {
+			patterns[found]++
+			line["body"], line["dropped"] = body, found
+			stats["matched"]++
+		} else {
+			line["unmatched"], line["candidates"] = true, cand
+			stats["unmatched"]++
+		}
+		data, _ := json.Marshal(line)
+		w.Write(append(data, '\n'))
+	}
+	summary, _ := json.MarshalIndent(map[string]any{"stats": stats, "patterns": patterns, "keyed": len(items)}, "", " ")
+	os.WriteFile(filepath.Join(dir, "bodies-summary.json"), summary, 0o600)
+}
+
+func nextMask(v uint64, size int) uint64 {
+	if size == 0 {
+		return 1 << 63 // only the empty set
+	}
+	c := v & -v
+	r := v + c
+	return (((r ^ v) >> 2) / c) | r
+}

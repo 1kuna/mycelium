@@ -153,7 +153,11 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	for name, pl := range m.pools {
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
 	}
-	m.cpu = min(float64(mv.Inventory.LogicalCPUs)-charged, mv.Sample.FreeCPUs-unlisted)
+	cores := float64(mv.Inventory.LogicalCPUs)
+	if mv.Role == "interactive" && mv.Inventory.SliceCores > 0 {
+		cores = min(cores, mv.Inventory.SliceCores) // a shared host lends only its slice
+	}
+	m.cpu = min(cores-charged, mv.Sample.FreeCPUs-unlisted)
 	m.sortHolders()
 	m.block = p.blockOf(m)
 	return m

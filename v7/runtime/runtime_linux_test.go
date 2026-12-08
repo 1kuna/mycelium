@@ -41,8 +41,8 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 }
 
 // The Landlock path, used where namespaces are refused, enforces the same
-// policy: the token is unreadable, sandboxed work writes only its folders and
-// opens no network socket.
+// policy: the token is unreadable even inside a read root that is granted,
+// sandboxed work writes only its folders and opens no network socket.
 func TestLandlockConfinement(t *testing.T) {
 	if landlockABI() < 1 {
 		t.Skip("kernel has no Landlock")
@@ -50,12 +50,13 @@ func TestLandlockConfinement(t *testing.T) {
 	secretDir := t.TempDir()
 	token := secretDir + "/token"
 	os.WriteFile(token, []byte("fleet-secret"), 0o600)
+	os.WriteFile(secretDir+"/data", []byte("data-ok"), 0o600)
 	exe, _ := os.Executable()
 	r := &Runner{cfg: Config{Hide: []string{token}}}
 	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
 	// Package managers move files between folders (uv, pip): Landlock
 	// refuses that unless the policy grants it (EXDEV).
-	script := `cat ` + token + `; touch /var/tmp/landlock-escape-$$ && echo wrote-outside; perl -e 'use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or die "socket denied\n"; print "socket ok\n"'; mkdir -p a b && echo x > a/f && perl -e 'rename("a/f", "b/f") or die "rename: $!\n"; print "moved-between-folders\n"'; echo done`
+	script := `cat ` + token + ` ` + secretDir + `/data; touch /var/tmp/landlock-escape-$$ && echo wrote-outside; perl -e 'use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or die "socket denied\n"; print "socket ok\n"'; mkdir -p a b && echo x > a/f && perl -e 'rename("a/f", "b/f") or die "rename: $!\n"; print "moved-between-folders\n"'; echo done`
 	for _, c := range []struct{ isolation, want, refuse string }{
 		{"sandboxed", "socket denied", "wrote-outside"},
 		{"unsandboxed", "socket ok", ""},
@@ -63,13 +64,36 @@ func TestLandlockConfinement(t *testing.T) {
 		t.Run(c.isolation, func(t *testing.T) {
 			var logs logBuf
 			s := spec(t, script)
-			s.Isolation, s.Logs = c.isolation, &logs
+			s.Isolation, s.Logs, s.ReadRoots = c.isolation, &logs, []string{secretDir}
 			waitExitOf(t, start(t, r, s), 20*time.Second)
 			out := logs.String()
-			if strings.Contains(out, "fleet-secret") || !strings.Contains(out, c.want) || !strings.Contains(out, "moved-between-folders") || !strings.Contains(out, "done") || c.refuse != "" && strings.Contains(out, c.refuse) {
+			if strings.Contains(out, "fleet-secret") || !strings.Contains(out, "data-ok") || !strings.Contains(out, c.want) || !strings.Contains(out, "moved-between-folders") || !strings.Contains(out, "done") || c.refuse != "" && strings.Contains(out, c.refuse) {
 				t.Fatalf("output %q", out)
 			}
 		})
+	}
+}
+
+// Under bubblewrap, dynamically linked programs start on merged-/usr hosts,
+// where /bin and /lib64 are symlinks into /usr (seen: no sandboxed job could
+// start, the loader was missing), and the hidden token stays unreadable
+// inside a read grant.
+func TestBwrapConfinement(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap cannot create namespaces here")
+	}
+	secretDir := t.TempDir()
+	token := secretDir + "/token"
+	os.WriteFile(token, []byte("fleet-secret"), 0o600)
+	exe, _ := os.Executable()
+	r := &Runner{cfg: Config{Hide: []string{token}}}
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: sandboxMode().tool} })
+	var logs logBuf
+	s := spec(t, `cat `+token+`; python3 -c 'print("python-ok")'; echo done`)
+	s.Isolation, s.Logs, s.ReadRoots = "sandboxed", &logs, []string{secretDir}
+	waitExitOf(t, start(t, r, s), 20*time.Second)
+	if out := logs.String(); strings.Contains(out, "fleet-secret") || !strings.Contains(out, "python-ok") || !strings.Contains(out, "done") {
+		t.Fatalf("output %q", out)
 	}
 }
 

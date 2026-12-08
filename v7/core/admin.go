@@ -393,7 +393,7 @@ func (q *Queue) held() map[string]bool {
 		}
 	}
 	for _, out := range q.pieces {
-		hold(refs(out))
+		hold(refs(out.files))
 	}
 	for _, a := range q.attempts {
 		hold(refs(a.Kept))

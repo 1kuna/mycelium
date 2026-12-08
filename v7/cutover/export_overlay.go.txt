@@ -80,7 +80,11 @@ type v7ExportSummary struct {
 	Fingerprints     map[string]int `json:"fingerprints"` // keyed jobs: exported spec vs r6.77's stored fingerprint
 	MultiPiece       []string       `json:"multi_piece_batches,omitempty"`
 	GeneratedStartBy int            `json:"generated_start_by"` // relative production deadlines moved out of the spec
-	Family           int            `json:"fan_out_family"`     // older pieces or parents exported with their fan-out
+	EnvironmentFiles map[string]int `json:"environment_files"`  // lock files put back into spec.environment.files, or unreadable
+	// Unfinished jobs whose frozen lock files could not be read: v7 cannot
+	// compile their environment, so a non-empty list blocks the cutover.
+	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable,omitempty"`
+	Family                int      `json:"fan_out_family"` // older pieces or parents exported with their fan-out
 }
 
 func TestV7Export(t *testing.T) {
@@ -125,7 +129,7 @@ func TestV7Export(t *testing.T) {
 		w.Write(append(data, '\n'))
 	}
 	sum := v7ExportSummary{SnapshotAt: at, Exported: map[string]int{}, Submissions: map[string]int{},
-		Unattributed: map[string]int{}, NotDumped: map[string]int{}, Fingerprints: map[string]int{}}
+		Unattributed: map[string]int{}, NotDumped: map[string]int{}, Fingerprints: map[string]int{}, EnvironmentFiles: map[string]int{}}
 	dumped := map[string]bool{}
 	name := func(files ...FileManifest) {
 		for _, m := range files {
@@ -146,37 +150,7 @@ func TestV7Export(t *testing.T) {
 	}
 
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
-		m := q.s.Machines[id]
-		line := map[string]any{"kind": "machine", "id": id, "inventory": v7Inventory(m)}
-		if hm, ok := q.s.HostMaintenance[id]; ok {
-			if hm.Role != "" {
-				line["role"] = hm.Role
-			}
-			if hm.Mode != "" && hm.Mode != "on" {
-				maint := map[string]any{"reason": hm.Reason}
-				if hm.Reason == "" {
-					maint["reason"] = hm.Mode
-				}
-				if !hm.ExpectedReturn.IsZero() {
-					maint["expected_return"] = hm.ExpectedReturn
-				}
-				line["maintenance"] = maint
-			}
-		}
-		off := map[string]string{}
-		for _, d := range q.s.DeviceMaintenance[id] {
-			if d.Disabled {
-				for _, dev := range m.Devices {
-					if dev.Identity == d.Identity && dev.Platform == d.Platform {
-						off[v7DeviceID(dev)] = v7Or(d.Reason, "off")
-					}
-				}
-			}
-		}
-		if len(off) > 0 {
-			line["devices_off"] = off
-		}
-		emit(line)
+		emit(v7Machine(q, id, q.s.Machines[id]))
 		sum.Machines++
 	}
 
@@ -305,6 +279,22 @@ func TestV7Export(t *testing.T) {
 	for _, id := range slices.Sorted(maps.Keys(jobs)) {
 		j := jobs[id]
 		line, spec := v7Job(j, at, &sum)
+		// r6.77 moves an uploaded lock and its companions out of the stored
+		// spec into the job's frozen recipe, whose bytes live in the file
+		// store. v7 compiles the environment from spec.environment.files, so
+		// put them back, read and verified by r6.77's own hydrate.
+		if e := spec.Environment; e.LockFile != "" && len(e.Files) == 0 && len(j.EnvironmentRecipes) > 0 {
+			if files, ok := v7RecipeFiles(q, j); ok {
+				spec.Environment.Files = files
+				line["spec"] = spec
+				sum.EnvironmentFiles["restored"]++
+			} else {
+				sum.EnvironmentFiles["unreadable"]++
+				if !terminal(j.State) {
+					sum.EnvironmentUnreadable = append(sum.EnvironmentUnreadable, j.ID)
+				}
+			}
+		}
 		line["submission_fingerprint"] = fingerprint[id] // a consumer's resend is checked against it
 		if fp := fingerprint[id]; fp != "" {
 			if mine, err := submissionFingerprint(spec); err == nil && mine == fp {
@@ -387,6 +377,26 @@ func TestV7Export(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "export-summary.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// v7RecipeFiles reads a job's frozen environment files (the lock and its
+// companions) back from the file store. Every platform's recipe freezes the
+// same submitted files.
+func v7RecipeFiles(q *Queue, j *Job) (map[string][]byte, bool) {
+	for _, platform := range slices.Sorted(maps.Keys(j.EnvironmentRecipes)) {
+		r := j.EnvironmentRecipes[platform]
+		if r.FilesRef == nil {
+			if len(r.Files) > 0 {
+				return r.Files, true
+			}
+			continue
+		}
+		if q.files == nil || q.files.hydrateRecipe(&r) != nil || len(r.Files) == 0 {
+			return nil, false
+		}
+		return r.Files, true
+	}
+	return nil, false
 }
 
 // v7Job turns one r6.77 job into a dump line. The spec is the one the
@@ -559,7 +569,8 @@ func v7Observation(q *Queue, j *Job, a AttemptOutcome) (map[string]any, bool) {
 	default:
 		return nil, false
 	}
-	o := map[string]any{"work": v7WorkKey(q, j), "machine": a.Machine, "at": a.EndedAt, "outcome": outcome}
+	// The job's own attempts outrank its kind's in v7's estimates.
+	o := map[string]any{"job": j.ID, "work": v7WorkKey(q, j), "machine": a.Machine, "at": a.EndedAt, "outcome": outcome}
 	if m := q.s.Machines[a.Machine]; m != nil {
 		inv := v7Inventory(m)
 		o["platform"], o["fingerprint"] = inv["kind"], inv["fingerprint"]
@@ -644,6 +655,53 @@ func v7Inventory(m *Machine) map[string]any {
 	return inv
 }
 
+// v7Machine is one machine's line: its inventory, the role, maintenance and
+// shared-host allowances r6.77's queue held for it, and its devices off.
+func v7Machine(q *Queue, id string, m *Machine) map[string]any {
+	line := map[string]any{"kind": "machine", "id": id, "inventory": v7Inventory(m)}
+	if hm, ok := q.s.HostMaintenance[id]; ok {
+		if hm.Role != "" {
+			line["role"] = hm.Role
+		}
+		// r6.77 takes a host out of service only when drained or disabled
+		// (maintenanceBlocked); "enabled" is in service.
+		if q.maintenanceBlocked(id) {
+			maint := map[string]any{"reason": hm.Reason}
+			if hm.Reason == "" {
+				maint["reason"] = hm.Mode
+			}
+			if !hm.ExpectedReturn.IsZero() {
+				maint["expected_return"] = hm.ExpectedReturn
+			}
+			line["maintenance"] = maint
+		}
+		// r6.77 lends a shared (interactive) host only within its measured
+		// CPU and RAM allowances, which it requires to be positive; v7's
+		// interactive slice carries them.
+		if hm.SharedHost != nil && hm.MemoryBudget != nil && hm.CPUBudgetCores != nil {
+			mem := hm.MemoryBudget.Bytes // the validated effective limit
+			if mem <= 0 {
+				mem = int64(hm.MemoryBudget.GiB * (1 << 30))
+			}
+			line["slice"] = map[string]any{"memory_bytes": mem, "cpu_cores": *hm.CPUBudgetCores}
+		}
+	}
+	off := map[string]string{}
+	for _, d := range q.s.DeviceMaintenance[id] {
+		if d.Disabled {
+			for _, dev := range m.Devices {
+				if dev.Identity == d.Identity && dev.Platform == d.Platform {
+					off[v7DeviceID(dev)] = v7Or(d.Reason, "off")
+				}
+			}
+		}
+	}
+	if len(off) > 0 {
+		line["devices_off"] = off
+	}
+	return line
+}
+
 func v7DeviceID(d MachineDevice) string { return d.Platform + ":" + d.ID }
 
 func v7Or(a, b string) string {
@@ -657,13 +715,14 @@ func v7Or(a, b string) string {
 // accepted file save keeps its marker apart from the generation's files (v7
 // restores only generation-N/ paths), a paused production job's relative
 // start window starts again from the snapshot, as r6.77's resume would, and
-// the fan-out cursor, delivered completion and command exit code carry over.
+// the fan-out cursor, delivered completion and command exit code carry over,
+// and a shared host keeps its lending allowances.
 func TestV7ExportJob(t *testing.T) {
 	at := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
 	ref := func(c string) FileRef { return FileRef{SHA256: strings.Repeat(c, 64), SizeBytes: 3} }
 	explicit := false
 	j := &Job{ID: "paused01", State: "queued", Attempt: 2, Queued: at.Add(-time.Hour), StartByExplicit: &explicit,
-		Spec: Spec{Name: "serve", Project: "proj", Priority: "production", Resumable: true, CheckpointPolicy: "local_files"},
+		Spec:            Spec{Name: "serve", Project: "proj", Priority: "production", Resumable: true, CheckpointPolicy: "local_files"},
 		FileCheckpoints: map[int]FileCheckpoint{2: {Generation: 4, Files: FileManifest{"generation-4/w.pt": ref("a"), "generation.json": ref("b")}}}}
 	q := &Queue{clock: v7ExportClock{at}}
 	initializeStartDeadline(j, at.Add(-time.Hour))
@@ -733,6 +792,23 @@ func TestV7ExportJob(t *testing.T) {
 	}
 	if more.Next != nil || more.Cause.Class != "command_exit" || more.Cause.ExitCode == nil || *more.Cause.ExitCode != 42 {
 		t.Errorf("failed job: next %v, cause %+v", more.Next, more.Cause)
+	}
+
+	// A shared host carries its measured CPU and RAM allowances, which v7's
+	// interactive slice must not exceed.
+	cores := 3
+	q.s.HostMaintenance = map[string]HostMaintenance{"shared01": {SharedHost: &SharedHostProfile{InteractiveReserveGB: 8}, Role: "interactive", Mode: "drained",
+		CPUBudgetCores: &cores, MemoryBudget: &HostMemoryBudget{GiB: 6, Bytes: 6 << 30}}}
+	mline, _ := json.Marshal(v7Machine(q, "shared01", &Machine{}))
+	var machine struct {
+		Role  string `json:"role"`
+		Slice struct {
+			MemoryBytes int64 `json:"memory_bytes"`
+			CPUCores    int   `json:"cpu_cores"`
+		} `json:"slice"`
+	}
+	if err := json.Unmarshal(mline, &machine); err != nil || machine.Role != "interactive" || machine.Slice.MemoryBytes != 6<<30 || machine.Slice.CPUCores != 3 {
+		t.Errorf("shared host line %s: %v", mline, err)
 	}
 
 	// Only a job whose results r6.77 publishes to the NAS is retired for it:

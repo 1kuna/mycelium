@@ -67,6 +67,13 @@ func (s *spool) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// length is the bytes the spool holds.
+func (s *spool) length() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.size
+}
+
 func (s *spool) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

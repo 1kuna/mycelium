@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 var ref1 = contract.AttemptRef{Job: "job-1", Attempt: 1}
@@ -308,6 +310,82 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Session != h.w.session || !res.Success {
 		t.Fatalf("result after adoption: %+v", res)
+	}
+}
+
+// A resumable attempt that exits while its worker is down, or after the
+// restart but before the first check-in rebinds it, still publishes its
+// final save, then its result, once the queue holds it under the new session.
+func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
+	h := newHarness(t)
+	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
+		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+	}
+	h.restart()
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	live := h.runner.proc(0)
+	h.runner.adopt[ref1] = live
+	h.restart()
+	// The job's save on its way out, then its exit, before any check-in.
+	dir := attemptDirs(h.root, "job-1-1").Checkpoint
+	state := []byte(`{"step": 9}`)
+	if err := os.MkdirAll(dir+"/generation-9", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(dir+"/generation-9/state.json", state, 0o600)
+	marker := fmt.Sprintf(`{"protocol":%q,"myce_checkpoint":{"generation":9,"files":{"generation-9/state.json":{"sha256":%q,"size_bytes":%d}}}}`,
+		contract.CheckpointProtocolFiles, h.xfer.ref(string(state)).SHA256, len(state))
+	os.WriteFile(dir+"/"+contract.CheckpointMarker, []byte(marker), 0o600)
+	live.exit(contract.Exit{Code: 0})
+	for deadline := time.Now().Add(5 * time.Second); !h.phase(ref1, contract.PhaseExited)(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the adopted exit was not seen")
+		}
+	}
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	res, _ := h.api.result()
+	h.api.mu.Lock()
+	saves := h.api.saves
+	h.api.mu.Unlock()
+	if !res.Success || len(saves) != 1 || saves[0].Checkpoint.Generation != 9 || saves[0].Session != h.w.session {
+		t.Fatalf("result %+v, saves %+v", res, saves)
+	}
+}
+
+// A restarted worker resumes the adopted tree's log from the supervisor's
+// file at the bytes its spool already holds from the tree, whatever came
+// before the tree (environment preparation), so the queue's log has no gap
+// and no repeat.
+func TestRestartResumesAdoptedLog(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Environment = &contract.EnvironmentRecipe{}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if _, err := h.runner.spec(0).Logs.Write([]byte("one\n")); err != nil {
+		t.Fatal(err)
+	}
+	live := h.runner.proc(0)
+	h.runner.adopt[ref1] = live
+	h.restart()
+	h.runner.mu.Lock()
+	from, logs := h.runner.adoptFrom, h.runner.adoptLogs
+	h.runner.mu.Unlock()
+	if from != int64(len("one\n")) {
+		t.Fatalf("adopted from byte %d of the tree's output, want %d", from, len("one\n"))
+	}
+	logs.Write([]byte("two\n")) // the supervisor's log from there
+	h.cycle()
+	live.exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	h.api.mu.Lock()
+	got := strings.Join(h.api.logs, "")
+	h.api.mu.Unlock()
+	if got != "environment ready\none\ntwo\n" {
+		t.Fatalf("logs %q", got)
 	}
 }
 

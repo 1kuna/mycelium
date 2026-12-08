@@ -764,10 +764,26 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 type rankPlanner struct {
 	inner  *fakePlanner
 	during func(contract.Snapshot)
+	limit  bool // hold jobs whose project is at its policy limit
 }
 
 func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 	p.during(s)
+	if p.limit {
+		running := map[string]int{}
+		for _, j := range s.Jobs {
+			if j.Running != nil {
+				running[j.Project]++
+			}
+		}
+		s.Jobs = slices.DeleteFunc(slices.Clone(s.Jobs), func(j contract.JobView) bool {
+			limit, ok := s.Policy.Limits[j.Project]
+			if ok && j.Running == nil && j.State == contract.StateQueued && running[j.Project] >= limit {
+				return true
+			}
+			return false
+		})
+	}
 	slices.SortStableFunc(s.Jobs, func(a, b contract.JobView) int {
 		return cmp.Compare(s.Policy.Tier(a.Project, a.Class), s.Policy.Tier(b.Project, b.Class))
 	})
@@ -1018,19 +1034,24 @@ func TestPlanCommitDropsPreemptionForCancelledJob(t *testing.T) {
 	var mu sync.Mutex
 	var victim contract.AttemptRef
 	var prodID string
+	cancelled := false // this pass cancelled the production job while it planned
 	e.cfg.Planner = &hookPlanner{inner: e.planner,
 		during: func(contract.Snapshot) {
 			mu.Lock()
 			id := prodID
 			mu.Unlock()
 			if id != "" {
-				e.q.Cancel(e.ctx, id)
+				_, err := e.q.Cancel(e.ctx, id)
+				mu.Lock()
+				cancelled = err == nil
+				mu.Unlock()
 			}
 		},
 		edit: func(p *contract.Plan) {
 			mu.Lock()
 			defer mu.Unlock()
-			if prodID != "" {
+			if cancelled {
+				cancelled = false
 				p.Stops = append(p.Stops, contract.Stop{Ref: victim, Cause: contract.StopPreempt, Save: true, Grace: time.Minute, For: prodID})
 			}
 		}}
@@ -1118,5 +1139,155 @@ func TestPruneLogsIsBoundedByWhatItDeletes(t *testing.T) {
 	e.q.db.Read(func(tx *store.Tx) error { _, err := tx.Get(store.Settings, logCursorSetting, &cur); return err })
 	if cur.Job != recent.ID {
 		t.Fatalf("cursor %+v", cur)
+	}
+}
+
+// A stored job the variant compiler now refuses (here: an imported r6.77 job
+// whose locked environment arrived without its files, found by the cutover
+// dry run) waits with the compiler's refusal as its reason, never a bare
+// cant_run_anywhere.
+func TestRefusedSpecWaitsWithTheRefusal(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return nil, &contract.APIError{Status: 400, Code: "job_environment_invalid", Message: "environment.lock_file must travel with the job"}
+	}
+	e.reopen()
+	e.tick()
+	got := e.job(j.ID)
+	if got.Hold == nil || got.Hold.Kind != contract.ReasonCantRunAnywhere || !strings.Contains(got.Hold.Detail, "job_environment_invalid") {
+		t.Fatalf("hold %+v", got.Hold)
+	}
+}
+
+// limitPlanner is rankPlanner that also holds a job whose project is at its
+// policy limit, as the planner does (MY-70's admission input).
+func limitPlanner(inner *fakePlanner, during func(contract.Snapshot)) contract.Planner {
+	return &rankPlanner{inner: inner, during: during, limit: true}
+}
+
+// MY-30/MY-70: a production job held by its project limit becomes eligible
+// while a pass plans; that pass's start of lower-tier work on the
+// production job's only machine does not stand.
+func TestObsoletePlanNeverStartsLowerTierWhenALimitOpens(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var held, done bool
+	var holder contract.AttemptRef
+	var exp string
+	e.cfg.Planner = limitPlanner(e.planner, func(s contract.Snapshot) {
+		mu.Lock()
+		defer mu.Unlock()
+		if done || exp == "" {
+			return
+		}
+		for _, j := range s.Jobs {
+			if j.ID == exp && j.State == contract.StateQueued && j.Running == nil {
+				done = true
+				held = e.complete("m1", "s1", holder, true, "", nil) == nil
+			}
+		}
+	})
+	e.reopen()
+	doc := []byte("version: 1\ntiers:\n  - name: prod\n    selectors: [\"prod/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\nprojects:\n  prod: {max_concurrent: 1}\n")
+	if _, err := e.q.SetPolicy(e.ctx, doc, 0); err != nil {
+		t.Fatal(err)
+	}
+	e.checkin("m2", "s2")
+	a := spec("a")
+	a.Project, a.AllowedMachines = "prod", []string{"m1"}
+	e.submit(a)
+	r := e.start("m1", "s1")
+	p := spec("p")
+	p.Project, p.Class, p.AllowedMachines = "prod", "production", []string{"m2"}
+	prod := e.submit(p)
+	x := spec("x")
+	x.Project = "exp"
+	mu.Lock()
+	holder = r
+	exp = e.submit(x).ID
+	mu.Unlock()
+	e.tick()
+	e.tick()
+	mu.Lock()
+	if !held {
+		t.Fatal("the production project's running job did not finish during the pass")
+	}
+	mu.Unlock()
+	d := find(e.checkin("m2", "s2"), contract.ActStart)
+	if d == nil || d.Ref.Job != prod.ID {
+		t.Fatalf("start %+v; production %s, experiment %s", d, prod.ID, exp)
+	}
+}
+
+// MY-30/MY-70: a policy edit that reverses tier order while a pass plans
+// voids that pass's stop for a beneficiary now ranked below its victim.
+func TestObsoletePlanNeverStopsForANowLowerTier(t *testing.T) {
+	e := newEnv(t)
+	first := []byte("version: 1\ntiers:\n  - name: a\n    selectors: [\"a/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
+	second := []byte("version: 1\ntiers:\n  - name: v\n    selectors: [\"v/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
+	var mu sync.Mutex
+	var armed bool
+	var edit error
+	e.cfg.Planner = &rankPlanner{inner: e.planner, during: func(s contract.Snapshot) {
+		mu.Lock()
+		defer mu.Unlock()
+		if armed {
+			armed = false
+			_, edit = e.q.SetPolicy(e.ctx, second, s.Policy.Revision)
+		}
+	}}
+	e.reopen()
+	if _, err := e.q.SetPolicy(e.ctx, first, 0); err != nil {
+		t.Fatal(err)
+	}
+	v := spec("v")
+	v.Project = "v"
+	e.submit(v)
+	r := e.start("m1", "s1")
+	b := spec("b")
+	b.Project, b.AllowedMachines = "a", []string{"m1"}
+	ben := e.submit(b)
+	e.tick()
+	mu.Lock()
+	armed = true
+	mu.Unlock()
+	e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopRank, Save: true, For: ben.ID})
+	e.tick()
+	mu.Lock()
+	if edit != nil || armed {
+		t.Fatalf("policy edit during the pass: armed %v, %v", armed, edit)
+	}
+	mu.Unlock()
+	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d != nil {
+		t.Fatalf("stale stop applied: %+v", d)
+	}
+}
+
+// §3.5: a save in the Python helper's PyTorch format (generation-N/
+// myce-torch.pt alone beside its verified marker) resumes on any eligible
+// target; any other save stays on the target that wrote it unless
+// resume_compatibility lists more (#2853 blocker 9).
+func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
+	e := newEnv(t)
+	writer := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}
+	save := func(files contract.FileManifest) []contract.ExecutionTarget {
+		j := &store.Job{ID: "j", Spec: spec("train"), State: contract.StateQueued,
+			Checkpoint: &store.Checkpoint{Generation: 3, Files: files, Target: writer}}
+		e.q.mu.Lock()
+		defer e.q.mu.Unlock()
+		return e.q.jobView(j, nil).ResumeTargets
+	}
+	if got := save(contract.FileManifest{"generation-3/myce-torch.pt": ref(1)}); got != nil {
+		t.Fatalf("portable helper save held to %v", got)
+	}
+	for _, files := range []contract.FileManifest{
+		{"generation-3/model.bin": ref(1)},
+		{"generation-3/myce-torch.pt": ref(1), "generation-3/rng.bin": ref(2)},
+		{"generation-2/myce-torch.pt": ref(1)},
+	} {
+		if got := save(files); len(got) != 1 || got[0] != writer {
+			t.Fatalf("%v resumes on %v, want only its writer", files, got)
+		}
 	}
 }

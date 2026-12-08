@@ -2,7 +2,9 @@ package install
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -50,7 +52,11 @@ func pinnedQueue(t *testing.T, role string, known ...string) (address, pin strin
 			json.NewEncoder(w).Encode(contract.APIError{Code: "machine_unknown"})
 			return
 		}
-		json.NewEncoder(w).Encode(contract.HostState{Machine: r.PathValue("id"), Role: role})
+		st := contract.HostState{Machine: r.PathValue("id"), Role: role}
+		if role == "interactive" {
+			st.SliceGB, st.SliceCores = 6, 3
+		}
+		json.NewEncoder(w).Encode(st)
 	})
 	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
@@ -63,7 +69,8 @@ func pinnedQueue(t *testing.T, role string, known ...string) (address, pin strin
 // with no flags and no MYCE_TOKEN: it keeps its host ID, its queue address
 // and its joining file byte for byte, and v7's state never lands in r6.77's.
 // It keeps the settings its carried jobs and placement depend on: the NAS
-// root, the owner's reserve, native roots and the role r6.77's queue held.
+// root, the owner's reserve, native roots, and the role and shared-host
+// allowances r6.77's queue held.
 func TestInPlaceSwapOfPinnedWorker(t *testing.T) {
 	noService(t)
 	t.Setenv(contract.EnvToken, "")
@@ -87,11 +94,14 @@ func TestInPlaceSwapOfPinnedWorker(t *testing.T) {
 	if cfg.NASRoot != "/mnt/fleet" || cfg.ReserveGB != 4 || cfg.Role != "interactive" || !slices.Equal(cfg.ReadRoots, []string{"/data"}) || !slices.Equal(cfg.ExecRoots, []string{"/opt/tools"}) {
 		t.Fatalf("settings not carried: nas %q reserve %v role %q read %v exec %v", cfg.NASRoot, cfg.ReserveGB, cfg.Role, cfg.ReadRoots, cfg.ExecRoots)
 	}
+	if cfg.SliceGB != 6 || cfg.SliceCores != 3 {
+		t.Fatalf("shared host allowances not carried: %v GB, %v cores", cfg.SliceGB, cfg.SliceCores)
+	}
 	// A reinstall keeps what the first install wrote; flags still win.
 	if code := Main([]string{"install", "worker", "--root", root, "--reserve-host-memory-gb", "6"}, &out, &errOut); code != 0 {
 		t.Fatalf("reinstall exit %d: %s", code, errOut.String())
 	}
-	if again, _ := client.ReadInstalled(l.Config()); again.NASRoot != "/mnt/fleet" || again.Role != "interactive" || again.ReserveGB != 6 || again.Slice != cfg.Slice {
+	if again, _ := client.ReadInstalled(l.Config()); again.NASRoot != "/mnt/fleet" || again.Role != "interactive" || again.ReserveGB != 6 || again.Slice != cfg.Slice || again.SliceGB != 6 || again.SliceCores != 3 {
 		t.Fatalf("reinstall: nas %q role %q reserve %v slice %q", again.NASRoot, again.Role, again.ReserveGB, again.Slice)
 	}
 	if token, got, err := client.Authority(cfg); err != nil || token != fleetToken || got != pin {
@@ -110,7 +120,8 @@ func TestInPlaceSwapOfPinnedWorker(t *testing.T) {
 
 // An r6.77 queue swaps only onto the staged import of its state, under the
 // configured database name, and keeps its joining identity so existing pins
-// still match, and the health hook its unit's drop-ins named.
+// still match, and the health hook and completion receiver allow-list its
+// unit's drop-ins named.
 func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	noService(t)
 	t.Setenv(contract.EnvToken, "")
@@ -127,7 +138,7 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	}
 	os.MkdirAll(l.DropIns(), 0o700)
 	os.WriteFile(filepath.Join(l.DropIns(), "10-old.conf"), []byte("[Service]\nEnvironment=MYCE_HEALTH_NOTIFY=/opt/old-hook\n"), 0o600)
-	os.WriteFile(filepath.Join(l.DropIns(), "20-env.conf"), []byte("[Service]\nEnvironment=\"MYCE_TOKEN=drop-in-secret\" 'MYCE_HEALTH_NOTIFY=/opt/fleet hooks/notify' OTHER=x\n"), 0o600)
+	os.WriteFile(filepath.Join(l.DropIns(), "20-env.conf"), []byte("[Service]\nEnvironment=\"MYCE_TOKEN=drop-in-secret\" 'MYCE_HEALTH_NOTIFY=/opt/fleet hooks/notify' OTHER=x\nEnvironment=MYCE_NOTIFY_ALLOW=10.0.0.0/8,receiver.lan\n"), 0o600)
 
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"install", "queue", "--root", root}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "import") {
@@ -150,12 +161,27 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	if err := cutover.Seal(rep, staged); err == nil {
 		t.Fatal("sealed an import whose files were never copied")
 	}
-	if err := cutover.CopyBlobs(&rep, t.TempDir(), filepath.Dir(staged)); err != nil {
+	// One file the import holds is in r6.77's store; the seal names it.
+	from := t.TempDir()
+	os.MkdirAll(filepath.Join(from, "blobs"), 0o700)
+	blobSum := sha256.Sum256([]byte("blob"))
+	blob := contract.FileRef{SHA256: hex.EncodeToString(blobSum[:]), SizeBytes: 4}
+	os.WriteFile(filepath.Join(from, "blobs", blob.SHA256), []byte("blob"), 0o600)
+	rep.Files = append(rep.Files, blob)
+	if err := cutover.CopyBlobs(&rep, from, filepath.Dir(staged)); err != nil {
 		t.Fatal(err)
 	}
 	if err := cutover.Seal(rep, staged); err != nil {
 		t.Fatal(err)
 	}
+	// A copied file removed after sealing invalidates the seal.
+	copied := filepath.Join(filepath.Dir(staged), "blobs", blob.SHA256[:2], blob.SHA256)
+	os.Rename(copied, copied+".gone")
+	errOut.Reset()
+	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), blob.SHA256) {
+		t.Fatalf("installed onto an import missing a sealed file: exit %d %s", code, errOut.String())
+	}
+	os.Rename(copied+".gone", copied)
 	sealed, _ := os.ReadFile(staged)
 	os.WriteFile(staged, append(append([]byte{}, sealed...), 0), 0o600)
 	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 {
@@ -178,6 +204,9 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	if raw, _ := os.ReadFile(l.Config()); cfg.HealthHook != "/opt/fleet hooks/notify" || strings.Contains(string(raw), "drop-in-secret") {
 		t.Fatalf("health hook not carried from the drop-ins (or more than its path was): %q %s", cfg.HealthHook, raw)
 	}
+	if !slices.Equal(cfg.NotifyAllow, []string{"10.0.0.0/8", "receiver.lan"}) {
+		t.Fatalf("receiver allow-list not carried from the drop-ins: %q", cfg.NotifyAllow)
+	}
 	if _, pin, err := LoadIdentity(IdentityPath(filepath.Dir(staged))); err != nil || pin != legacyPin {
 		t.Fatalf("identity not carried over: %v", err)
 	}
@@ -188,8 +217,8 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	if code := Main([]string{"install", "queue", "--root", root}, &out, &errOut); code != 0 {
 		t.Fatalf("reinstall exit %d: %s", code, errOut.String())
 	}
-	if cfg, _ := client.ReadInstalled(l.Config()); cfg.DB != staged || cfg.HealthHook != "/opt/fleet hooks/notify" {
-		t.Fatalf("a reinstall moved the queue to %s or dropped its hook %q", cfg.DB, cfg.HealthHook)
+	if cfg, _ := client.ReadInstalled(l.Config()); cfg.DB != staged || cfg.HealthHook != "/opt/fleet hooks/notify" || len(cfg.NotifyAllow) != 2 {
+		t.Fatalf("a reinstall moved the queue to %s or dropped its hook %q or allow-list %q", cfg.DB, cfg.HealthHook, cfg.NotifyAllow)
 	}
 }
 

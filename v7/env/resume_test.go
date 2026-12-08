@@ -78,7 +78,7 @@ func (r *stepRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	return p, nil
 }
 
-func (r *stepRunner) Adopt(_ context.Context, c contract.Custody, _ io.Writer) (contract.Process, error) {
+func (r *stepRunner) Adopt(_ context.Context, c contract.Custody, _ io.Writer, _ int64) (contract.Process, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.adopted = append(r.adopted, c)
