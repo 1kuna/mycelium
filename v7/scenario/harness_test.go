@@ -39,6 +39,7 @@ type fleet struct {
 	t     *testing.T
 	ctx   context.Context
 	root  string
+	nas   string // checkpoint mirror root, when set
 	clock *contract.FakeClock
 	node  *dev.QueueNode
 	srv   *httptest.Server
@@ -61,7 +62,7 @@ func newFleet(t *testing.T, kinds ...kind) *fleet {
 
 func (f *fleet) open() {
 	f.t.Helper()
-	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: core.DefaultFileRetention})
+	n, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: core.DefaultFileRetention, NASRoot: f.nas})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -502,7 +503,7 @@ func (m *machine) exit(job string, code int, outputs map[string]string) error {
 			res.Outputs[name] = m.f.put(data)
 		}
 	default:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "exit_failed"}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &code}
 	}
 	err := m.c.Complete(m.f.ctx, res)
 	if err == nil {

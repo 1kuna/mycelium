@@ -96,13 +96,17 @@ func fail(code int, format string, a ...any) error {
 	return &exitError{code, fmt.Errorf(format, a...)}
 }
 
+// exitCode is the error's typed exit status (this package's, or an
+// authoring refusal's), else 1.
 func exitCode(err error) int {
-	var e *exitError
-	if errors.As(err, &e) {
-		return e.code
+	var coded interface{ ExitCode() int }
+	if errors.As(err, &coded) {
+		return coded.ExitCode()
 	}
 	return 1
 }
+
+func (e *exitError) ExitCode() int { return e.code }
 
 // redact hides every credential this process could know.
 func redact(s string) string {

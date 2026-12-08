@@ -2,6 +2,7 @@ package core
 
 import (
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -235,6 +236,7 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 	for _, m := range snap.Machines {
 		sessions[m.ID] = m.Session
 	}
+	unranked, held := q.unrankedTier(snap)
 	return q.tx(func(w *txn) error {
 		granted := map[string]uint64{} // machine -> RAM granted in this apply
 		for _, st := range p.Starts {
@@ -243,7 +245,8 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 			vs := q.variants[st.Job]
 			if j == nil || m == nil || j.State != contract.StateQueued || j.CancelledAt != nil || w.jobs[st.Job] != nil ||
 				m.rec.Session == "" || m.rec.Session != sessions[st.Machine] || m.lost || m.rec.Off != "" || m.rec.Leaving ||
-				st.Variant < 0 || st.Variant >= len(vs) || !q.roomFor(m, st, granted[st.Machine]) {
+				st.Variant < 0 || st.Variant >= len(vs) || !q.roomFor(m, st, granted[st.Machine]) ||
+				held && q.policy.Tier(j.Spec.Project, j.Spec.Class) >= unranked {
 				continue
 			}
 			granted[st.Machine] += st.Expected["ram"]
@@ -273,6 +276,53 @@ func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
 		}
 		return nil
 	})
+}
+
+// unrankedTier revalidates the plan's rank against the waiting set. The
+// plan ranked the jobs waiting at its snapshot; a job that began waiting
+// since (a submit, resume, requeue or ready dependency) or moved to the
+// front was ranked against none of its starts, so it may outrank them
+// (MY-70). A start that job could outrank is held: its own change already
+// asked for the next pass, which ranks both. Rank orders tiers first, so a
+// start in a tier above every such job still stands. It returns the best
+// tier among them, and false when there is none. A policy revision since
+// the snapshot re-ranks everything: every start is held.
+func (q *Queue) unrankedTier(snap contract.Snapshot) (int, bool) {
+	if q.policy.Revision != snap.Policy.Revision {
+		return math.MinInt, true
+	}
+	ranked := map[string]int{} // waiting at the snapshot -> its front
+	for _, v := range snap.Jobs {
+		if v.State == contract.StateQueued && v.Running == nil && v.Ready {
+			ranked[v.ID] = v.Front
+		}
+	}
+	best, held := 0, false
+	for _, j := range q.jobs {
+		if !q.waiting(j) {
+			continue
+		}
+		if front, ok := ranked[j.ID]; ok && front == j.Front {
+			continue
+		}
+		if t := q.policy.Tier(j.Spec.Project, j.Spec.Class); !held || t < best {
+			best, held = t, true
+		}
+	}
+	return best, held
+}
+
+// waiting reports a job the planner would rank for a start, as the snapshot
+// shows it: queued, ready, and without a live current attempt.
+func (q *Queue) waiting(j *store.Job) bool {
+	if len(j.Children) > 0 || j.State != contract.StateQueued || j.CancelledAt != nil {
+		return false
+	}
+	if j.Spec.After != nil && (j.Dependency == nil || j.Dependency.State != "ready") {
+		return false
+	}
+	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
+	return a == nil || a.EndedAt != nil
 }
 
 // roomFor rechecks a start against the latest sample: its devices are free

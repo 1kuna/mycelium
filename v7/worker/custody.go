@@ -22,7 +22,7 @@ import (
 // a restarted worker adopts from (spec §4.4 step 5).
 type record struct {
 	Ref       contract.AttemptRef     `json:"ref"`
-	Session   string                  `json:"session"` // the worker session holding it
+	Session   string                  `json:"session"` // the worker session the queue holds it under
 	Launch    contract.Launch         `json:"launch"`
 	Dirs      contract.AttemptDirs    `json:"dirs"`
 	Granted   time.Time               `json:"granted"`
@@ -127,8 +127,12 @@ func readRecords(stateRoot string) ([]record, error) {
 // recover adopts what a previous worker process left. A record with a
 // settled result is delivered; a record with a live tree is adopted and
 // reported with previous_session; everything else (a tree that is gone, a
-// launch that never started) is cleaned. Nothing here kills a tree: one
-// Adopt refuses is one this worker does not own.
+// launch whose job never ran) is cleaned. A record without custody is a
+// launch whose job never ran: the runtime holds every job process until its
+// custody is written. Nothing here kills a tree: one Adopt refuses is one
+// this worker does not own. Records keep the session the queue holds them
+// under until a check-in rebinds them, so a second restart before that
+// still names it.
 func (w *worker) recover(ctx context.Context) error {
 	recs, err := readRecords(w.cfg.Node.StateRoot)
 	if err != nil {
@@ -160,7 +164,6 @@ func (w *worker) recover(ctx context.Context) error {
 			continue
 		}
 		w.prevSession = rec.Session
-		rec.Session = w.session
 		a := w.newAttempt(rec.Launch, rec)
 		a.started = true
 		if a.spool = sp; sp == nil {

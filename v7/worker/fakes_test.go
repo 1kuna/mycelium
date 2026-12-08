@@ -48,6 +48,12 @@ type fakeAPI struct {
 	results  []contract.AttemptResult
 	logs     []string
 	stale    map[contract.AttemptRef]bool // Complete and logs refused as stale
+	// session is the one the queue holds this machine's attempts under, as
+	// core does: a new session takes over only when it names this one as
+	// its previous session. Reports under any other session are stale.
+	session string
+	logGate chan struct{} // when set, AppendLogs waits on it: a slow link
+	busy    int           // the next n results are refused: retention is removing a named file
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -57,6 +63,9 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, errOffline
 	}
 	f.checkins = append(f.checkins, c)
+	if f.session == "" || c.PreviousSession == f.session {
+		f.session = c.Session
+	}
 	var r contract.CheckinReply
 	if len(f.replies) > 0 {
 		r, f.replies = f.replies[0], f.replies[1:]
@@ -74,8 +83,13 @@ func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
 	if f.offline {
 		return errOffline
 	}
-	if f.stale[r.Ref] {
+	if f.stale[r.Ref] || r.Session != f.session {
 		return contract.ErrStale
+	}
+	if f.busy > 0 {
+		f.busy--
+		f.ev.add("busy")
+		return &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy}
 	}
 	f.results = append(f.results, r)
 	f.ev.add("complete")
@@ -86,14 +100,24 @@ func (f *fakeAPI) PublishCheckpoint(context.Context, contract.CheckpointPublicat
 	return contract.CheckpointAck{}, nil
 }
 
-func (f *fakeAPI) AppendLogs(_ context.Context, b contract.LogBatch) error {
+func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
+	f.mu.Lock()
+	gate := f.logGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.offline {
 		return errOffline
 	}
 	for _, c := range b.Chunks {
-		if f.stale[c.Ref] {
+		if f.stale[c.Ref] || b.Session != f.session {
 			return contract.ErrStale
 		}
 		f.logs = append(f.logs, c.Text)
@@ -206,9 +230,27 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := newProc(s.Ref, s.Dirs, r.ev)
+	if s.Record != nil {
+		if err := s.Record(p.Custody()); err != nil {
+			return nil, err
+		}
+	}
+	// As the runtime does, the job runs only with its custody on disk.
+	if recs, _ := readRecords(filepath.Dir(filepath.Dir(s.Dirs.Root))); !slicesContainsCustody(recs, s.Ref) {
+		return nil, errors.New("job would run before its custody was recorded")
+	}
 	r.starts, r.procs = append(r.starts, s), append(r.procs, p)
 	r.ev.add("start")
 	return p, nil
+}
+
+func slicesContainsCustody(recs []record, ref contract.AttemptRef) bool {
+	for _, r := range recs {
+		if r.Ref == ref && r.Custody != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody, _ io.Writer) (contract.Process, error) {
@@ -299,6 +341,7 @@ func (fakeStager) Cached() []string { return nil }
 type fakeTransfer struct {
 	mu    sync.Mutex
 	blobs map[string][]byte
+	puts  int
 }
 
 func (t *fakeTransfer) Put(_ context.Context, path string) (contract.FileRef, error) {
@@ -310,6 +353,7 @@ func (t *fakeTransfer) Put(_ context.Context, path string) (contract.FileRef, er
 	ref := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
 	t.mu.Lock()
 	t.blobs[ref.SHA256] = data
+	t.puts++
 	t.mu.Unlock()
 	return ref, nil
 }

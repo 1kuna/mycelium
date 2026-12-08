@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"go/ast"
@@ -8,7 +9,9 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -523,6 +526,76 @@ func TestCondemnedFileRefusesRacingSubmit(t *testing.T) {
 	}
 }
 
+// A result or checkpoint naming bytes stored long ago (an upload the store
+// deduplicated) races the sweep: condemnation lands while the queue checks
+// the bytes outside its lock. The commit refuses it as retryable instead of
+// accepting files the sweep then removes; sent again, it is accepted.
+func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	e.submit(s)
+	r := e.start("m1", "s1")
+	stored := func(refs ...contract.FileRef) {
+		for _, f := range refs {
+			e.blobs.add(f)
+			e.q.FileStored(e.ctx, f)
+		}
+	}
+	// race runs write with condemnation landing during its byte check.
+	race := func(condemn bool, write func() error) error {
+		e.blobs.mu.Lock()
+		e.blobs.block, e.blobs.stats = make(chan struct{}), 0
+		e.blobs.mu.Unlock()
+		done := make(chan error, 1)
+		go func() { done <- write() }()
+		for e.blobs.mu.Lock(); e.blobs.stats == 0; e.blobs.mu.Lock() {
+			e.blobs.mu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+		block := e.blobs.block
+		e.blobs.block = nil
+		e.blobs.mu.Unlock()
+		if condemn {
+			if got, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour)); err != nil || len(got) == 0 {
+				t.Fatalf("condemned %v %v", got, err)
+			}
+		}
+		close(block)
+		return <-done
+	}
+	save := func() error {
+		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
+		return err
+	}
+	result := func() error {
+		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
+	}
+
+	stored(ref(8), ref(9))
+	e.clock.Advance(73 * time.Hour)
+	if err := race(true, save); code(err) != contract.CodeFileStoreBusy || e.stored(r.Job).Checkpoint != nil {
+		t.Fatalf("racing checkpoint: %v", err)
+	}
+	e.q.CondemnFiles(e.ctx, time.Time{}) // bytes removed; the worker uploads them again
+	stored(ref(8), ref(9))
+	if err := race(false, save); err != nil {
+		t.Fatalf("checkpoint sent again: %v", err)
+	}
+
+	stored(ref(7))
+	e.clock.Advance(73 * time.Hour)
+	if err := race(true, result); code(err) != contract.CodeFileStoreBusy || e.job(r.Job).State.Terminal() {
+		t.Fatalf("racing result: %v", err)
+	}
+	e.q.CondemnFiles(e.ctx, time.Time{})
+	stored(ref(7))
+	if err := race(false, result); err != nil || e.job(r.Job).State != contract.StateSucceeded {
+		t.Fatalf("result sent again: %v", err)
+	}
+}
+
 func TestWaitWakesOnRevision(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))
@@ -608,6 +681,58 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	e.tick()
 	if find(e.checkin("m1", "s1"), contract.ActStart) != nil {
 		t.Fatal("work started on a machine that is off")
+	}
+}
+
+// rankPlanner is fakePlanner in rank order (tier, then ID), with a hook
+// that runs while a pass plans, outside the queue lock.
+type rankPlanner struct {
+	inner  *fakePlanner
+	during func(contract.Snapshot)
+}
+
+func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
+	p.during(s)
+	slices.SortStableFunc(s.Jobs, func(a, b contract.JobView) int {
+		return cmp.Compare(s.Policy.Tier(a.Project, a.Class), s.Policy.Tier(b.Project, b.Class))
+	})
+	return p.inner.Plan(s)
+}
+
+// MY-70: a production job submitted while a pass plans an experiment onto
+// the only free machine is not overtaken by that pass's obsolete plan.
+func TestObsoletePlanNeverStartsLowerRankAheadOfProduction(t *testing.T) {
+	e := newEnv(t)
+	prod := spec("serve")
+	prod.Class = "production"
+	var mu sync.Mutex
+	var prodID string
+	var submitErr error
+	e.cfg.Planner = &rankPlanner{inner: e.planner, during: func(s contract.Snapshot) {
+		mu.Lock()
+		defer mu.Unlock()
+		if prodID == "" && submitErr == nil && len(s.Jobs) == 1 {
+			var j contract.Job
+			j, submitErr = e.q.Submit(e.ctx, contract.SubmitRequest{Spec: prod})
+			prodID = j.ID
+		}
+	}}
+	e.reopen()
+	e.checkin("m1", "s1")
+	exp := e.submit(spec("exp"))
+	e.tick()
+	e.tick()
+	mu.Lock()
+	if submitErr != nil || prodID == "" {
+		t.Fatalf("production submit during the pass: %q %v", prodID, submitErr)
+	}
+	mu.Unlock()
+	d := find(e.checkin("m1", "s1"), contract.ActStart)
+	if d == nil || d.Ref.Job != prodID {
+		t.Fatalf("start %+v; production %s, experiment %s", d, prodID, exp.ID)
+	}
+	if got := e.job(exp.ID); got.State != contract.StateQueued {
+		t.Fatalf("experiment %s", got.State)
 	}
 }
 

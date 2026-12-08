@@ -204,6 +204,10 @@ type ProcessSpec struct {
 	ExecRoots   []string
 	Background  bool // shared host: background priority (MY-62)
 	Logs        io.Writer
+	// Record, when set, makes the tree's custody durable. Start calls it once
+	// the tree's supervisor exists and before any job process runs; the job
+	// runs only after it returns nil, and an error ends the tree and Start.
+	Record func(Custody) error `json:"-"`
 }
 
 type AttemptDirs struct {

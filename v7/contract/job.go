@@ -117,6 +117,7 @@ type Cause struct {
 	Operation string `json:"operation"`
 	Class     string `json:"class"`
 	Code      string `json:"code,omitempty"`
+	ExitCode  *int   `json:"exit_code,omitempty"` // the command's own code, with class command_exit (r6.77's shape)
 }
 
 type JobPause struct {
@@ -381,6 +382,7 @@ const (
 	CodeResultExpired      = "result_expired" // HTTP 410
 	CodeArtifactUnknown    = "artifact_unknown"
 	CodeFileStoreCapacity  = "file_store_capacity" // HTTP 507
+	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: retention is removing a named file; upload it again
 	CodeAuthRequired       = "authentication_required"
 	CodeQueueStalled       = "queue_stalled" // client-side: /api/ping progress stopped
 	CodeCheckpointPolicy   = "checkpoint_policy_unsupported"

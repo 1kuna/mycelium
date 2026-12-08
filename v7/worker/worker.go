@@ -77,7 +77,13 @@ type worker struct {
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
 
-	wake chan struct{}
+	wake    chan struct{}
+	logWake chan struct{} // a check-in got through: send the next log chunks
+	// bound closes when a check-in from this session has got through, so the
+	// queue holds this machine's attempts under it: the first one rebinds
+	// what a previous worker process left. Nothing reports an attempt under
+	// this session before then; the queue would refuse it as stale.
+	bound chan struct{}
 
 	mu          sync.Mutex
 	attempts    map[contract.AttemptRef]*attempt
@@ -85,7 +91,7 @@ type worker struct {
 	sentInv     bool
 	sample      contract.Sample
 	period      time.Duration
-	prevSession string // reported until a check-in carrying it succeeds
+	prevSession string // the session the queue last bound; reported until a check-in carrying it succeeds
 	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
 	upgraded    bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
@@ -110,6 +116,8 @@ func newWorker(cfg Config) (*worker, error) {
 		session:  hex.EncodeToString(id[:]),
 		environ:  os.Environ(),
 		wake:     make(chan struct{}, 1),
+		logWake:  make(chan struct{}, 1),
+		bound:    make(chan struct{}),
 		attempts: map[contract.AttemptRef]*attempt{},
 		period:   firstPeriod,
 	}, nil
@@ -154,7 +162,38 @@ func (w *worker) start(ctx context.Context) error {
 	if err := os.MkdirAll(custodyDir(w.cfg.Node.StateRoot), 0o700); err != nil {
 		return err
 	}
-	return w.recover(ctx)
+	if err := w.recover(ctx); err != nil {
+		return err
+	}
+	w.wg.Add(1)
+	go w.sendLogs(ctx)
+	return nil
+}
+
+// awaitBound waits until the queue holds this machine's attempts under this
+// session. It returns false when ctx ends first.
+func (w *worker) awaitBound(ctx context.Context) bool {
+	select {
+	case <-w.bound:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// sendLogs delivers log chunks after each check-in that got through. It runs
+// beside the check-in loop, never in it: a slow link or an attempt draining
+// its backlog before its result must not delay the machine's check-ins.
+func (w *worker) sendLogs(ctx context.Context) {
+	defer w.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.logWake:
+			w.flushLogs(ctx)
+		}
+	}
 }
 
 func (w *worker) poke() {
@@ -195,6 +234,7 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	if c.PreviousSession != "" {
 		w.prevSession = ""
+		w.rebindLocked()
 	}
 	if reply.Period > 0 {
 		w.period = reply.Period
@@ -208,11 +248,34 @@ func (w *worker) cycle(ctx context.Context) {
 	w.mu.Unlock()
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
 	w.apply(reply)
-	w.flushLogs(ctx)
+	select {
+	case <-w.bound:
+	default:
+		close(w.bound) // only this loop closes it
+	}
+	select {
+	case w.logWake <- struct{}{}:
+	default:
+	}
 	w.upgrade(ctx, reply.Release)
 	w.mu.Lock()
 	w.left = reply.Leaving && len(w.attempts) == 0
 	w.mu.Unlock()
+}
+
+// rebindLocked records that the queue now holds every attempt under this
+// session, so a restart before the next check-in reports this session as
+// the previous one. Caller holds w.mu.
+func (w *worker) rebindLocked() {
+	for _, a := range w.attempts {
+		if a.cleaning || a.rec.Dirs.Root == "" || a.rec.Session == w.session {
+			continue
+		}
+		a.rec.Session = w.session
+		if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+			log.Printf("worker: %v: custody record: %v", a.ref, err)
+		}
+	}
 }
 
 // upgrade applies a release the queue names once per version. Running work

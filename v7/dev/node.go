@@ -5,6 +5,7 @@ package dev
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -118,7 +119,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 
 // beside runs the store's own work outside the queue lock: the NAS mirror
 // of accepted checkpoints after each committed job change, and the
-// retention sweep.
+// retention sweep. A mirror failure never stops the queue.
 func (n *QueueNode) beside(ctx context.Context) error {
 	var mirror *files.Mirror
 	if n.cfg.NASRoot != "" {
@@ -158,11 +159,13 @@ func (n *QueueNode) beside(ctx context.Context) error {
 				}
 			}
 			v, err := n.Queue.View(ctx)
-			if err == nil {
-				err = mirror.Pass(ctx, v)
-			}
 			if err != nil && ctx.Err() == nil {
 				return err
+			}
+			// The store is the authority and the NAS a second copy: a full
+			// or read-only mount is reported, and the next job change retries.
+			if err := mirror.Pass(ctx, v); err != nil && ctx.Err() == nil {
+				log.Printf("queue: checkpoint mirror: %v", err)
 			}
 		}
 	}

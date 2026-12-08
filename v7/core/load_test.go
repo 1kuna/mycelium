@@ -90,3 +90,66 @@ func TestLoadCheckinLatency(t *testing.T) {
 		t.Fatalf("check-in p99 %s with 10 machines and 500 queued jobs", p99)
 	}
 }
+
+// After downtime the retention backlog is large: expired file-index rows,
+// finished jobs' logs and change-log entries. Condemning and pruning it is
+// disk work done beside the queue lock, in short transactions, so machines'
+// check-ins never wait for the whole backlog.
+func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
+	e := newEnv(t)
+	e.q.Close()
+	seed(t, e.cfg.DB, 2000, 0)
+	db, err := store.Open(e.cfg.DB, e.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Write(func(tx *store.Tx) error {
+		for i := range 50000 {
+			f := store.File{FileRef: ref(10000 + i), Seen: t0}
+			if err := tx.Put(store.Files, f.SHA256, f, t0.UnixNano()); err != nil {
+				return err
+			}
+			id := fmt.Sprintf("job%06d", i%2000)
+			if _, err := tx.Append(store.Logs, store.LogRow{Job: id, Attempt: 1, At: t0, Text: "line\n"}, id, t0.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.open()
+	e.clock.Advance(100 * time.Hour)
+	worst := func(what string, work func() error) {
+		done := make(chan error, 1)
+		go func() { done <- work() }()
+		var slowest time.Duration
+		for n := 0; ; n++ {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s: %v", what, err)
+				}
+				if slowest > 100*time.Millisecond {
+					t.Fatalf("%s: a check-in waited %s", what, slowest)
+				}
+				return
+			default:
+			}
+			start := time.Now()
+			e.checkin(fmt.Sprintf("m%d", n%4), "s")
+			slowest = max(slowest, time.Since(start))
+			e.clock.Advance(time.Millisecond)
+		}
+	}
+	worst("condemn", func() error {
+		got, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour))
+		if err == nil && len(got) < 50000 {
+			err = fmt.Errorf("condemned %d", len(got))
+		}
+		return err
+	})
+	worst("prune", e.q.prune)
+}

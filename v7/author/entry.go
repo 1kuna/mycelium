@@ -114,16 +114,20 @@ func Entry(ctx context.Context, adapterPath, entry string, o contract.Overrides)
 			return contract.Submission{}, err
 		}
 	}
-	if r.Key == "" {
+	// A receipt holds the frozen bytes only until the queue accepts them;
+	// then it is a record of the job, not a submission. An accepted key is
+	// frozen again from the checkout: a queue that knows the key answers it
+	// before checking files, and one that does not gets the bytes it needs.
+	if r.Key == "" || r.JobID != "" {
 		if key, err = pl.identify(ctx, key); err != nil {
 			return contract.Submission{}, err
 		}
-		dir = filepath.Join(receipts, digest([]string{pl.Project, key}))
+		dir, r = filepath.Join(receipts, digest([]string{pl.Project, key})), receipt{}
 		if err = readJSON(filepath.Join(dir, "receipt.json"), &r); err != nil && !os.IsNotExist(err) {
 			return contract.Submission{}, err
 		}
 	}
-	if r.Key == "" {
+	if r.Key == "" || r.JobID != "" {
 		if r, err = pl.prepare(ctx, receipts, dir, key); err != nil {
 			return contract.Submission{}, err
 		}
@@ -166,6 +170,9 @@ func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt
 	}
 	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Spec: f.spec.contract(), Uploads: f.uploads}
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
+		return receipt{}, err
+	}
+	if err = os.RemoveAll(dir); err != nil { // an accepted receipt this run replaces
 		return receipt{}, err
 	}
 	if err = os.Rename(stage, dir); err != nil {

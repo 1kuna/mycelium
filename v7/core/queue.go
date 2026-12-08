@@ -69,6 +69,8 @@ type Queue struct {
 	condemned map[string]bool   // files condemned by the last CondemnFiles call
 	fence     map[string]uint64 // file -> epoch of its last condemnation change
 	epoch     uint64            // rises with every CondemnFiles call
+	named     map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep     sync.Mutex        // one CondemnFiles pass at a time
 
 	planMu   sync.Mutex // one plan pass at a time
 	dirty    bool
@@ -401,6 +403,11 @@ func (w *txn) commit() error {
 	})
 	if err != nil {
 		return err
+	}
+	if q.named != nil {
+		for _, r := range w.see {
+			q.named[r.SHA256] = true
+		}
 	}
 	for id, j := range w.jobs {
 		if j.State.Terminal() {
