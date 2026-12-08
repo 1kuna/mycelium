@@ -158,16 +158,20 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 	return r, err
 }
 
-// tail follows the attempt's log file from its current end into logs, for an
-// adopted tree whose output stream ended with the previous worker. It stops
-// once the tree is gone and the file is drained.
-func (p *process) tail(logs io.Writer) {
+// tail follows the supervisor's log file into logs from offset from, for an
+// adopted tree whose output stream ended with the previous worker: the
+// file holds every byte the tree printed, the stream's bytes and those
+// printed while no worker read it. It stops once the tree is gone and the
+// file is drained.
+func (p *process) tail(logs io.Writer, from int64) {
 	f, err := os.Open(logPath(p.plan.Dirs.Root))
 	if err != nil {
 		return
 	}
 	defer f.Close()
-	f.Seek(0, io.SeekEnd)
+	if _, err := f.Seek(from, io.SeekStart); err != nil {
+		return
+	}
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := f.Read(buf)

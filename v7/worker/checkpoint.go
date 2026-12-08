@@ -31,7 +31,7 @@ type marker struct {
 func (w *worker) restore(a *attempt) (uint64, error) {
 	cp := a.launch.Resume
 	if cp == nil {
-		return 0, a.pub.Restore(a.launchCtx, a.dirs.Checkpoint, a.launch)
+		return 0, a.pub.Restore(a.launchCtx, a.launch)
 	}
 	var total uint64
 	for _, ref := range cp.Files {
@@ -40,7 +40,7 @@ func (w *worker) restore(a *attempt) (uint64, error) {
 	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Checkpoint, total); err != nil {
 		return 0, err
 	}
-	return total, a.pub.Restore(a.launchCtx, a.dirs.Checkpoint, a.launch)
+	return total, a.pub.Restore(a.launchCtx, a.launch)
 }
 
 // localCheckpoint is the newest complete local generation the queue hasn't

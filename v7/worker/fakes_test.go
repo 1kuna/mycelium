@@ -54,6 +54,7 @@ type fakeAPI struct {
 	session string
 	logGate chan struct{} // when set, AppendLogs waits on it: a slow link
 	busy    int           // the next n results are refused: retention is removing a named file
+	saves   []contract.CheckpointPublication
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -96,8 +97,18 @@ func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
 	return nil
 }
 
-func (f *fakeAPI) PublishCheckpoint(context.Context, contract.CheckpointPublication) (contract.CheckpointAck, error) {
-	return contract.CheckpointAck{}, nil
+func (f *fakeAPI) PublishCheckpoint(_ context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.offline {
+		return contract.CheckpointAck{}, errOffline
+	}
+	if f.stale[p.Ref] || p.Session != f.session {
+		return contract.CheckpointAck{}, contract.ErrStale
+	}
+	f.saves = append(f.saves, p)
+	f.ev.add("save")
+	return contract.CheckpointAck{Accepted: true, Generation: p.Checkpoint.Generation}, nil
 }
 
 func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
@@ -224,6 +235,9 @@ type fakeRunner struct {
 	starts []contract.ProcessSpec
 	procs  []*fakeProc
 	adopt  map[contract.AttemptRef]*fakeProc // nil entry => the tree is gone
+	// What the last Adopt was given: the log writer and the bytes it held.
+	adoptLogs io.Writer
+	adoptFrom int64
 }
 
 func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
@@ -253,10 +267,11 @@ func slicesContainsCustody(recs []record, ref contract.AttemptRef) bool {
 	return false
 }
 
-func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody, _ io.Writer) (contract.Process, error) {
+func (r *fakeRunner) Adopt(_ context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if p := r.adopt[c.Ref]; p != nil {
+		r.adoptLogs, r.adoptFrom = logs, from
 		return p, nil
 	}
 	return nil, errors.New("tree gone")
@@ -317,7 +332,10 @@ func (p *fakeProber) set(f func(*contract.Sample)) {
 
 type fakeEnvs struct{}
 
-func (fakeEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+func (fakeEnvs) Prepare(_ context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	if req.Logs != nil {
+		io.WriteString(req.Logs, "environment ready\n")
+	}
 	return contract.Activation{Key: "env", Env: map[string]string{"VIRTUAL_ENV": "/env"}}, nil
 }
 func (fakeEnvs) Ready(contract.Inventory) []string             { return []string{"env"} }
@@ -380,11 +398,13 @@ func (t *fakeTransfer) ref(data string) contract.FileRef {
 type fakePublisher struct {
 	ev   *events
 	xfer *fakeTransfer
+	dir  string
 }
 
 // Restore places the accepted generation and records it as accepted, or
 // fails as files' publisher does when the store no longer has it.
-func (p fakePublisher) Restore(ctx context.Context, dir string, l contract.Launch) error {
+func (p fakePublisher) Restore(ctx context.Context, l contract.Launch) error {
+	dir := p.dir
 	if l.Resume == nil {
 		return nil
 	}
@@ -400,7 +420,7 @@ func (p fakePublisher) Restore(ctx context.Context, dir string, l contract.Launc
 	return os.WriteFile(filepath.Join(dir, contract.CheckpointAccepted), data, 0o600)
 }
 
-func (p fakePublisher) Run(ctx context.Context, _ string, _ contract.AttemptRef, _ contract.WorkerAPI) error {
+func (p fakePublisher) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return nil
 }
@@ -425,6 +445,7 @@ type harness struct {
 	w       *worker
 	stager  fakeStager
 	environ []string
+	publish func(ref contract.AttemptRef, dir, session string) Publisher // nil: fakePublisher
 }
 
 func newHarness(t *testing.T) *harness {
@@ -455,9 +476,14 @@ func (h *harness) boot() {
 			}
 			return out, nil
 		},
-		Publish: func(string, string) Publisher { return fakePublisher{ev: h.ev, xfer: h.xfer} },
+		Publish: func(_ contract.AttemptRef, dir, _ string) Publisher {
+			return fakePublisher{ev: h.ev, xfer: h.xfer, dir: dir}
+		},
 		Clock:   h.clock,
 		Version: "v7-test",
+	}
+	if h.publish != nil {
+		cfg.Publish = h.publish
 	}
 	w, err := newWorker(cfg)
 	if err != nil {

@@ -78,14 +78,14 @@ func TestPublisherWithThePythonHelper(t *testing.T) {
 	ref := contract.AttemptRef{Job: "job-1", Attempt: 3}
 	api := &fakeWorkerAPI{b: q.store, current: ref}
 	dir := t.TempDir()
-	pub := NewPublisher(q.t, "machine-a", "session-1").(*publisher)
+	pub := NewPublisher(q.t, api, "machine-a", "session-1", dir, ref).(*publisher)
 	pub.poll = 10 * time.Millisecond
-	if err := pub.Restore(context.Background(), dir, contract.Launch{Resumable: true}); err != nil {
+	if err := pub.Restore(context.Background(), contract.Launch{Resumable: true}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ran := make(chan error, 1)
-	go func() { ran <- pub.Run(ctx, dir, ref, api) }()
+	go func() { ran <- pub.Run(ctx) }()
 
 	kept := python(t, helperSaves, dir)
 	var gens []string
@@ -123,8 +123,8 @@ func TestPublisherWithThePythonHelper(t *testing.T) {
 	// The next attempt, anywhere, resumes from the accepted generation.
 	next := t.TempDir()
 	resume := api.accepted
-	restorer := NewPublisher(q.t, "machine-b", "session-2")
-	if err := restorer.Restore(context.Background(), next, contract.Launch{Resumable: true, Resume: &resume, SaveTime: 2 * time.Second}); err != nil {
+	restorer := NewPublisher(q.t, api, "machine-b", "session-2", next, contract.AttemptRef{Job: "job-1", Attempt: 4})
+	if err := restorer.Restore(context.Background(), contract.Launch{Resumable: true, Resume: &resume, SaveTime: 2 * time.Second}); err != nil {
 		t.Fatal(err)
 	}
 	if got := python(t, helperLoads, next); got != `{"folder": "generation-7", "state": {"step": 7}}` {
@@ -133,7 +133,7 @@ func TestPublisherWithThePythonHelper(t *testing.T) {
 
 	// A save the queue no longer has pauses the job for its owner.
 	gone := contract.FileCheckpoint{Generation: 9, Files: contract.FileManifest{"generation-9/x": refOf([]byte("lost"))}}
-	err := NewPublisher(q.t, "m", "s").Restore(context.Background(), t.TempDir(), contract.Launch{Resumable: true, Resume: &gone})
+	err := NewPublisher(q.t, api, "m", "s", t.TempDir(), ref).Restore(context.Background(), contract.Launch{Resumable: true, Resume: &gone})
 	if causeCode(t, err).Code != "checkpoint_floor_missing" {
 		t.Fatalf("missing save: %v", err)
 	}
@@ -147,9 +147,9 @@ func TestPublisherStopsOnAStaleAttempt(t *testing.T) {
 		"generation": 1, "files": map[string]contract.FileRef{"generation-1/a": refOf([]byte("a")), "generation-1/b.tmp": refOf(nil)}}})
 	writeFile(t, dir+"/generation.json", data)
 	api := &fakeWorkerAPI{b: q.store, current: contract.AttemptRef{Job: "j", Attempt: 2}}
-	pub := NewPublisher(q.t, "m", "s").(*publisher)
+	pub := NewPublisher(q.t, api, "m", "s", dir, contract.AttemptRef{Job: "j", Attempt: 1}).(*publisher)
 	pub.poll = time.Millisecond
-	err := pub.Run(context.Background(), dir, contract.AttemptRef{Job: "j", Attempt: 1}, api)
+	err := pub.Run(context.Background())
 	if !errors.Is(err, contract.ErrStale) {
 		t.Fatalf("stale attempt: %v", err)
 	}

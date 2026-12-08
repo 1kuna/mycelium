@@ -175,7 +175,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 // must be the same process (PID and birth identity); a reused PID is
 // refused. A tree whose supervisor already exited is adopted when its exit
 // record exists, so the result is not lost.
-func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer) (contract.Process, error) {
+func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
 	if err := r.init(); err != nil {
 		return nil, err
 	}
@@ -204,7 +204,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer) 
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
 	if logs != nil {
-		go proc.tail(logs)
+		go proc.tail(logs, from)
 	}
 	go proc.watch(func() error {
 		if alive {

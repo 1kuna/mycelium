@@ -90,7 +90,9 @@ svc_start() {
 	case $(kind) in
 	systemd) systemctl --user daemon-reload && systemctl --user enable --now "$(unitname "$1")" ;;
 	launchd) launchctl bootstrap "gui/$(id -u)" "$(unitfile "$1")" ;;
-	process) (cd "$M/$1" && python3 -c 'import os,sys; os.setsid(); os.execvp("sh", ["sh", "./run.sh"])' </dev/null >>"$M/$1/service.log" 2>&1 &) ;; # rehearsal only: own session
+	# rehearsal only: own session, and no descriptor of the caller's, so a
+	# caller reading this script's output doesn't wait on the service.
+	process) (cd "$M/$1" && exec python3 -c 'import os,sys; os.setsid(); os.execvp("sh", ["sh", "./run.sh"])') </dev/null >>"$M/$1/service.log" 2>&1 & ;;
 	esac
 }
 svc_active() {
@@ -99,6 +101,16 @@ svc_active() {
 	launchd) launchctl print "gui/$(id -u)/$(unitname "$1")" >/dev/null 2>&1 ;;
 	process) pgrep -f "$M/$1/myce" >/dev/null 2>&1 ;;
 	esac
+}
+# svc_up ROLE: wait until a service just started is running. A process-mode
+# start returns before its process exists (milliseconds); a unit manager
+# answers at once. Ten seconds covers a loaded host.
+svc_up() {
+	n=0
+	until svc_active "$1"; do
+		n=$((n + 1)); [ $n -lt 10 ] || { echo "the $1 service did not start" >&2; return 1; }
+		sleep 1
+	done
 }
 qcli() { "$M/queue/myce" "$@" --config "$M/queue/config.json"; }
 # carried ROLE CONFIG: v7 install flags for the r6.77 settings the installer
@@ -117,6 +129,10 @@ PY
 }
 # r6.77's files the in-place v7 install replaces, kept here for rollback.
 KEEP="config.json myce credentials.json joining.json run.sh"
+# $S/r6.77/ROLE is a role's rollback record. The stop phase creates it
+# before halting the role, so rollback restarts every role the cutover
+# stopped, installed or not. "kept" in it means the copy of r6.77's files
+# is complete; until then install hasn't touched the role's live files.
 LIB
 
 host_ids() { # worker host IDs from the r6.77 (or moved-aside) configs
@@ -280,9 +296,9 @@ done'
 phase_stop() {
 	local h
 	for h in $HOSTS; do
-		case " $(roles "$h") " in *" worker "*) on "$h" 'svc_stop worker'; say "stopped the worker on $h" ;; esac
+		case " $(roles "$h") " in *" worker "*) on "$h" 'mkdir -p "$S/r6.77/worker" && svc_stop worker'; say "stopped the worker on $h" ;; esac
 	done
-	on "$QUEUE" 'svc_stop queue'
+	on "$QUEUE" 'mkdir -p "$S/r6.77/queue" && svc_stop queue'
 	say "stopped the r6.77 queue"
 }
 
@@ -304,11 +320,13 @@ phase_install() {
 			on "$h" "r=$r"'
 svc_active "$r" && { echo "the r6.77 $r is still running" >&2; exit 1; }
 B=$S/r6.77/$r
-if [ ! -f "$B/config.json" ]; then # first attempt: keep the r6.77 files, never those of a half-installed v7
+[ -d "$B" ] || { echo "$r: the stop phase has not stopped it" >&2; exit 1; }
+if [ ! -f "$B/kept" ]; then # first attempt: keep the r6.77 files, never those of a half-installed v7
 	[ -n "$(field "$M/$r/config.json" state_dir)" ] || { echo "$r: config is not an r6.77 config and no copy is kept" >&2; exit 1; }
-	mkdir -p "$B"
+	rm -f "$B/absent"
 	for f in $KEEP; do if [ -e "$M/$r/$f" ]; then cp -p "$M/$r/$f" "$B/$f"; else echo "$f" >> "$B/absent"; fi; done
 	u=$(unitfile "$r"); [ ! -f "$u" ] || cp -p "$u" "$B/unit"
+	: > "$B/kept"
 fi
 root=""; [ "$(kind)" = process ] && root="--root /"
 eval "\"\$S/myce\" install \"\$r\" $root $(carried "$r" "$B/config.json")"
@@ -369,31 +387,40 @@ PY'
 }
 
 phase_rollback() {
-	local h r ts
+	local h r ts out
 	ts=$(date -u +%Y%m%dT%H%M%SZ)
 	say "rollback: stopping v7 everywhere"
 	for h in $HOSTS; do
-		case " $(roles "$h") " in *" worker "*) on "$h" 'if [ -f "$S/r6.77/worker/config.json" ]; then svc_stop worker; end_attempts worker; fi' ;; esac
+		case " $(roles "$h") " in *" worker "*) on "$h" 'if [ -f "$S/r6.77/worker/kept" ]; then svc_stop worker; end_attempts worker; fi' ;; esac
 	done
-	on "$QUEUE" '[ -f "$S/r6.77/queue/config.json" ] && svc_stop queue || true'
+	on "$QUEUE" 'if [ -f "$S/r6.77/queue/kept" ]; then svc_stop queue; fi'
 	for h in $QUEUE $(for x in $HOSTS; do [ "$x" = "$QUEUE" ] || echo "$x"; done); do
 		for r in queue worker; do
 			case " $(roles "$h") " in *" $r "*) ;; *) continue ;; esac
-			on "$h" "r=$r ts=$ts"'
+			# The record is retired only once r6.77 runs again, so a rollback
+			# that stops here restarts this role when it is run again.
+			out=$(on "$h" "r=$r ts=$ts"'
 B=$S/r6.77/$r
-[ -f "$B/config.json" ] || { echo "$r: no kept r6.77 files: nothing to roll back"; exit 0; }
+[ -d "$B" ] || { echo "nothing owed: no rollback record (never stopped, or already restarted)"; exit 0; }
 svc_stop "$r"
-for f in $KEEP; do
-	if [ -e "$B/$f" ]; then cp -p "$B/$f" "$M/$r/$f"
-	elif grep -qx "$f" "$B/absent" 2>/dev/null && [ -e "$M/$r/$f" ]; then mv "$M/$r/$f" "$M/$r/$f.v7-rolledback-$ts"; fi
-done
-[ ! -f "$B/unit" ] || cp -p "$B/unit" "$(unitfile "$r")"
+if [ -f "$B/kept" ]; then
+	for f in $KEEP; do
+		if [ -e "$B/$f" ]; then cp -p "$B/$f" "$M/$r/$f"
+		elif grep -qx "$f" "$B/absent" 2>/dev/null && [ -e "$M/$r/$f" ]; then mv "$M/$r/$f" "$M/$r/$f.v7-rolledback-$ts"; fi
+	done
+	[ ! -f "$B/unit" ] || cp -p "$B/unit" "$(unitfile "$r")"
+	how="restored r6.77 files and restarted"
+else
+	how="restarted (v7 was never installed)"
+fi
 [ ! -e "$M/$r/v7" ] || mv "$M/$r/v7" "$M/$r/v7.rolledback-$ts"
-mv "$B" "$B.restored-$ts"
 svc_start "$r"
+svc_up "$r"
 l=$HOME/.local/bin/myce
-if [ "$r" = worker ] && [ -f "$S/cli-link.r6.77" ]; then ln -sfn "$(cat "$S/cli-link.r6.77")" "$l"; fi'
-			say "rolled $r back to r6.77 on $h"
+if [ "$r" = worker ] && [ -f "$S/cli-link.r6.77" ]; then ln -sfn "$(cat "$S/cli-link.r6.77")" "$l"; fi
+mv "$B" "$B.restored-$ts"
+echo "$how"') || die "rollback of $r on $h did not finish; fix the cause and run rollback again"
+			say "rollback $r on $h: $(printf '%s\n' "$out" | tail -1)"
 		done
 	done
 	local ids id
