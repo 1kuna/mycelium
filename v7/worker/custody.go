@@ -21,18 +21,21 @@ import (
 // start directive arrives and kept until the attempt is cleaned. It is what
 // a restarted worker adopts from (spec §4.4 step 5).
 type record struct {
-	Ref       contract.AttemptRef     `json:"ref"`
-	Session   string                  `json:"session"` // the worker session the queue holds it under
-	Launch    contract.Launch         `json:"launch"`
-	Dirs      contract.AttemptDirs    `json:"dirs"`
-	Granted   time.Time               `json:"granted"`
-	Custody   *contract.Custody       `json:"custody,omitempty"` // set once the command started
-	StartedAt time.Time               `json:"started_at,omitempty"`
-	Setup     time.Duration           `json:"setup"`
-	Staging   time.Duration           `json:"staging"`
-	Staged    uint64                  `json:"staged_bytes"`
-	EnvKey    string                  `json:"env_key,omitempty"` // environment held until the attempt is cleaned
-	Result    *contract.AttemptResult `json:"result,omitempty"`  // set once settled, before delivery
+	Ref       contract.AttemptRef  `json:"ref"`
+	Session   string               `json:"session"` // the worker session the queue holds it under
+	Launch    contract.Launch      `json:"launch"`
+	Dirs      contract.AttemptDirs `json:"dirs"`
+	Granted   time.Time            `json:"granted"`
+	Custody   *contract.Custody    `json:"custody,omitempty"` // set once the command started
+	StartedAt time.Time            `json:"started_at,omitempty"`
+	Setup     time.Duration        `json:"setup"`
+	Staging   time.Duration        `json:"staging"`
+	Staged    uint64               `json:"staged_bytes"`
+	EnvKey    string               `json:"env_key,omitempty"` // environment held until the attempt is cleaned
+	// LogBase is the log spool's length when the tree started: what came
+	// before (environment preparation) is not in the supervisor's log.
+	LogBase int64                   `json:"log_base,omitempty"`
+	Result  *contract.AttemptResult `json:"result,omitempty"` // set once settled, before delivery
 }
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
@@ -148,7 +151,9 @@ func (w *worker) recover(ctx context.Context) error {
 		var sp *spool
 		if rec.Result == nil && rec.Custody != nil {
 			if sp, err = openSpool(rec.Dirs.Root); err == nil {
-				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, sp); err != nil {
+				// The spool holds the tree's output up to where the last
+				// worker stopped reading; the rest is in the supervisor's log.
+				if proc, err = w.cfg.Runner.Adopt(ctx, *rec.Custody, sp, sp.length()-rec.LogBase); err != nil {
 					sp.close()
 				}
 			}

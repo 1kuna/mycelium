@@ -190,7 +190,9 @@ type CacheEntry struct {
 type Runner interface {
 	Start(ctx context.Context, s ProcessSpec) (Process, error)
 	// Adopt reattaches to a tree a previous worker process started (MY-55).
-	Adopt(ctx context.Context, c Custody, logs io.Writer) (Process, error)
+	// logs already holds the first from bytes of the tree's output; Adopt
+	// writes the rest, including what the tree printed while no worker ran.
+	Adopt(ctx context.Context, c Custody, logs io.Writer, from int64) (Process, error)
 }
 
 type ProcessSpec struct {

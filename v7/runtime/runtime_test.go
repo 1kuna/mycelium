@@ -238,9 +238,10 @@ func TestTerminateReachesMain(t *testing.T) {
 }
 
 // A worker process starts an attempt and exits; a new worker adopts the
-// tree from the custody record and gets its exact exit.
+// tree from the custody record and gets its exact exit, and its log carries
+// on from the bytes it already held with what the tree printed meanwhile.
 func TestAdoptAfterWorkerRestart(t *testing.T) {
-	s := spec(t, `trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
+	s := spec(t, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
 	data, _ := json.Marshal(s)
 	self, _ := os.Executable()
 	cmd := exec.Command(self)
@@ -255,7 +256,7 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 	}
 	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
 	var logs syncBuffer
-	proc, err := New(Config{Slice: testSlice()}).Adopt(context.Background(), c, &logs)
+	proc, err := New(Config{Slice: testSlice()}).Adopt(context.Background(), c, &logs, int64(len("held\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,6 +271,9 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 		t.Fatalf("exit %+v", e)
 	}
 	waitFor(t, "adopted output reaches the new worker's logs", func() bool { return strings.Contains(logs.String(), "adopted-output") })
+	if got := logs.String(); !strings.HasPrefix(got, "while-down\n") || strings.Contains(got, "held") {
+		t.Fatalf("adopted log %q", got)
+	}
 }
 
 // No job process runs until the caller has recorded the tree's custody, and
@@ -328,7 +332,7 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	os.WriteFile(planPath(s.Dirs.Root), data, 0o600)
 	// A live PID (this test) whose birth does not match the custody record.
 	c := contract.Custody{Ref: s.Ref, Leader: os.Getpid(), Birth: "1.000000", Group: "session:" + strconv.Itoa(os.Getpid()), Dirs: s.Dirs}
-	if _, err := New(Config{}).Adopt(context.Background(), c, nil); err == nil {
+	if _, err := New(Config{}).Adopt(context.Background(), c, nil, 0); err == nil {
 		t.Fatal("adopted a reused PID")
 	}
 }
