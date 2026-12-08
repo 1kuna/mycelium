@@ -1452,5 +1452,44 @@
    "size_hint": {},
    "authoring_origin": "command"
   }
+ },
+ {
+  "name": "r677/diagnostics",
+  "body": {
+   "name": "tests",
+   "project": "proj",
+   "priority": "experiment",
+   "submission_key": "tests-1",
+   "run": {
+    "command": [
+     "pytest",
+     "--junitxml",
+     "junit.xml"
+    ]
+   },
+   "needs": {
+    "platform": {
+     "required": [
+      "cpu"
+     ]
+    },
+    "memory_gb": 1
+   },
+   "files": {
+    "tests.tar": {
+     "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+     "size_bytes": 10
+    }
+   },
+   "diagnostics": {
+    "reports": [
+     {
+      "path": "junit.xml",
+      "format": "pytest-junit"
+     }
+    ]
+   },
+   "resumable": false
+  }
  }
 ]

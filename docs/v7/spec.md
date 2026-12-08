@@ -476,6 +476,12 @@ status codes and error codes. Specifics a writer can miss:
 
 - The wire form is `contract.Spec` exactly (the r6.77 JSON field set). The
   test `TestSpecDecodesDocumentedExamples` pins it to the documented examples.
+- `diagnostics.reports` (`[{path, format}]`) is accepted as r6.77 accepted
+  it. r6.77 kept each report file when the command failed (and parsed its
+  JUnit failures into a summary that §3.7 retires); v7 folds each report into
+  `keep_on_failure` with its format. The fold runs after the submission key
+  is answered, so a keyed resend matches r6.77's fingerprint of the body as
+  sent, including for imported keys.
 - The authoring forms (batch YAML and adapter entries) are r6.77's: the top
   fields of `docs/jobs.md` (`name`, `project`, `priority`/`class`,
   `deadline`, `submission_key`, `run.command`, `run.env`, `needs.*`,

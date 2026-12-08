@@ -354,6 +354,7 @@ func (q *Queue) checkProducer(s contract.Spec) error {
 // prepare normalizes and validates a folded spec. It reads nothing but the
 // spec.
 func prepare(s contract.Spec) (contract.Spec, error) {
+	s.FoldDiagnostics()
 	if err := normalizeClass(&s); err != nil {
 		return s, err
 	}

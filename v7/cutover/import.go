@@ -349,6 +349,7 @@ func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
 	if err := json.Unmarshal(l.Spec, &s); err != nil {
 		return nil, err
 	}
+	s.FoldDiagnostics()
 	if s.SubmissionKey == "" {
 		s.SubmissionKey = l.SubmissionKey
 	}

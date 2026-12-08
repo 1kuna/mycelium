@@ -520,6 +520,25 @@ func TestSubmitValidationCodes(t *testing.T) {
 	}
 }
 
+// r6.77's diagnostics.reports is accepted and kept as keep_on_failure with
+// its format. A keyed repeat is answered by the spec as submitted, the form
+// r6.77 fingerprinted, before the fold.
+func TestDiagnosticsReportsFoldIntoKeepOnFailure(t *testing.T) {
+	e := newEnv(t)
+	s := spec("pytest")
+	s.SubmissionKey = "tests-1"
+	s.KeepOnFailure = []contract.KeepFile{{Path: "log.txt"}}
+	s.Diagnostics = &contract.Diagnostics{Reports: []contract.KeepFile{{Path: "junit.xml", Format: "pytest-junit"}, {Path: "log.txt", Format: "pytest-junit"}}}
+	j := e.submit(s)
+	want := []contract.KeepFile{{Path: "log.txt"}, {Path: "junit.xml", Format: "pytest-junit"}}
+	if got := e.stored(j.ID).Spec; got.Diagnostics != nil || !slices.Equal(got.KeepOnFailure, want) {
+		t.Fatalf("stored keep_on_failure %+v, diagnostics %+v", got.KeepOnFailure, got.Diagnostics)
+	}
+	if again := e.submit(s); again.ID != j.ID {
+		t.Fatalf("keyed repeat made %s, want %s", again.ID, j.ID)
+	}
+}
+
 func TestCondemnedFileRefusesRacingSubmit(t *testing.T) {
 	e := newEnv(t)
 	e.blobs.add(ref(5))

@@ -2,6 +2,7 @@ package contract
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 )
 
@@ -62,6 +63,7 @@ type Spec struct {
 	AllowedMachines     []string             `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
 	ExcludedMachines    []string             `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
 	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
+	Diagnostics         *Diagnostics         `json:"diagnostics,omitempty" yaml:"diagnostics,omitempty"` // r6.77; folded into KeepOnFailure at submit
 	Disk                *DiskNeeds           `json:"disk,omitempty" yaml:"disk,omitempty"`
 	SizeHint            SizeHint             `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
 	MemoryLimitGB       *float64             `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
@@ -198,6 +200,31 @@ type ModelSnapshot struct {
 type KeepFile struct {
 	Path   string `json:"path" yaml:"path"`
 	Format string `json:"format,omitempty" yaml:"format,omitempty"`
+}
+
+// Diagnostics is r6.77's request to keep report files when the command
+// fails (r6.77 also parsed their JUnit failures into a summary, which v7
+// retired with the other reply diagnostics). Each report is a
+// keep_on_failure entry with its format.
+type Diagnostics struct {
+	Reports []KeepFile `json:"reports,omitempty" yaml:"reports,omitempty"`
+}
+
+// FoldDiagnostics moves r6.77's diagnostics reports onto KeepOnFailure.
+// Submit folds after it answers the submission key, whose r6.77
+// fingerprint covers diagnostics as submitted; a stored spec never carries
+// them.
+func (s *Spec) FoldDiagnostics() {
+	d := s.Diagnostics
+	s.Diagnostics = nil
+	if d == nil {
+		return
+	}
+	for _, r := range d.Reports {
+		if !slices.ContainsFunc(s.KeepOnFailure, func(k KeepFile) bool { return k.Path == r.Path }) {
+			s.KeepOnFailure = append(slices.Clip(s.KeepOnFailure), r)
+		}
+	}
 }
 
 type DiskNeeds struct {
