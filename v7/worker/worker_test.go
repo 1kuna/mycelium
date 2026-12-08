@@ -813,7 +813,9 @@ func TestRestartNamesTheSessionTheQueueHolds(t *testing.T) {
 }
 
 // A check-in carries only the PATH facts placement reads: which of the
-// tools the queue's jobs name are on PATH, sent once when they turn up.
+// tools the queue's jobs name are on PATH, sent once when they turn up. A
+// tool installed after the first answer turns up on the next reply that
+// asks for it.
 func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	h := newHarness(t)
 	h.cycle()
@@ -832,5 +834,16 @@ func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	h.cycle()
 	if inv := h.api.last().Inventory; inv != nil {
 		t.Fatalf("an unchanged answer was sent again: %+v", inv)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "myce-no-such-tool"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	h.api.push(asked)
+	h.cycle() // the queue asks again
+	h.cycle() // the worker answers
+	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"myce-no-such-tool", "sh"}) {
+		t.Fatalf("a tool installed later: %+v", inv)
 	}
 }
