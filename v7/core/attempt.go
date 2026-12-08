@@ -108,9 +108,15 @@ func causeText(c *contract.Cause) string {
 	return strings.Trim(c.Operation+" "+c.Class+" "+c.Code, " ")
 }
 
+// requeue returns a job to the queue. A piece of a paused fan-out returns
+// paused under its parent's pause, so no piece runs until the parent
+// resumes.
 func (q *Queue) requeue(w *txn, j *store.Job, why string) {
 	j.State, j.WaitingSince = contract.StateQueued, w.now
 	w.note(j.ID, why)
+	if p := w.jobOr(j.Parent); p != nil && p.State == contract.StatePaused && p.Pause != nil {
+		q.pause(w, j, pieceOf(p))
+	}
 }
 
 // finish moves a job to a terminal state and keeps its files for retention.

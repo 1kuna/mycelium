@@ -1385,3 +1385,180 @@ func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
 		}
 	}
 }
+
+// Round-8 B1: the worker starts a production job just inside its window
+// while the queue restarts, and reports it after the cutoff. The deadline
+// waits for the machine's report as machine loss does, so the result is
+// accepted; with no report by the end of the restart grace, the job fails.
+func TestRestartKeepsAnOnTimeProductionStart(t *testing.T) {
+	for _, reports := range []bool{true, false} {
+		e := newEnv(t)
+		p := spec("serve")
+		p.Class = "production"
+		j := e.submit(p)
+		e.checkin("m1", "s1")
+		e.tick()
+		d := find(e.checkin("m1", "s1"), contract.ActStart)
+		if d == nil {
+			t.Fatal("no start")
+		}
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseStaging})
+		e.clock.Advance(defaultStartWindow - time.Second) // the command starts here
+		e.reopen()
+		e.clock.Advance(3 * time.Second)
+		e.tick()
+		if got := e.job(j.ID); got.State != contract.StateRunning {
+			t.Fatalf("reports=%v: failed during the restart grace: %s %s", reports, got.State, got.DiagnosticCode)
+		}
+		if !reports {
+			e.clock.Advance(e.cfg.RestartGrace)
+			e.tick()
+			if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+				t.Fatalf("silent past the restart grace: %s %s", got.State, got.DiagnosticCode)
+			}
+			continue
+		}
+		e.checkin("m1", "s1", running(d.Ref))
+		e.tick()
+		if err := e.complete("m1", "s1", d.Ref, true, "", nil); err != nil {
+			t.Fatalf("on-time start's result refused: %v", err)
+		}
+		if got := e.job(j.ID); got.State != contract.StateSucceeded {
+			t.Fatalf("%s %s", got.State, got.DiagnosticCode)
+		}
+	}
+}
+
+// Round-8 B2: an attempt lost with a stop pending settles as that stop. A
+// replaced worker or a lost machine leaves a yielded job paused, with no
+// loss charged and no relaunch, and lets a cancellation finish.
+func TestLostAttemptSettlesItsPendingStop(t *testing.T) {
+	replace := func(e *env) {
+		inv := inventory
+		if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	silence := func(e *env) {
+		e.clock.Advance(time.Minute)
+		e.tick()
+	}
+	for name, lose := range map[string]func(*env){"replaced": replace, "lost": silence} {
+		e := newEnv(t)
+		s := spec("serve")
+		s.Class, s.Resumable, s.CheckpointPolicy = "production", true, "local_files"
+		j := e.submit(s)
+		e.start("m1", "s1")
+		one := 1
+		if _, err := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "owner", Yield: true, Project: "p", IfAttempt: &one}); err != nil {
+			t.Fatal(err)
+		}
+		lose(e)
+		e.tick()
+		if got := e.job(j.ID); got.State != contract.StatePaused || got.Losses != 0 || got.InfrastructureRetries != 0 {
+			t.Fatalf("%s: yield undone: %s losses=%d retries=%d", name, got.State, got.Losses, got.InfrastructureRetries)
+		}
+		if d := find(e.checkin("m1", "s2"), contract.ActStart); d != nil {
+			t.Fatalf("%s: relaunched before resume", name)
+		}
+
+		e = newEnv(t)
+		j = e.submit(spec("x"))
+		e.start("m1", "s1")
+		if c, _ := e.q.Cancel(e.ctx, j.ID); c.State != string(contract.StateStopping) {
+			t.Fatalf("%s: %+v", name, c)
+		}
+		lose(e)
+		if name == "lost" {
+			replace(e) // the machine's worker comes back without it: released
+		}
+		c, _ := e.q.Cancel(e.ctx, j.ID)
+		if c.State != string(contract.StateCancelled) || *c.Release != "confirmed" {
+			t.Fatalf("%s: cancellation %s release=%s", name, c.State, *c.Release)
+		}
+		e.reopen()
+		if got := e.job(j.ID); got.State != contract.StateCancelled {
+			t.Fatalf("%s: after reopen %s", name, got.State)
+		}
+	}
+}
+
+func fanOutSpec() contract.Spec {
+	s := spec("split")
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	return s
+}
+
+// Round-8 B3: a timed fan-out pause ends at its time, parent and pieces
+// together, also after the queue reopens.
+func TestTimedFanOutPauseEnds(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		e := newEnv(t)
+		pj := e.submit(fanOutSpec())
+		until := t0.Add(time.Hour)
+		if _, err := e.q.Pause(e.ctx, pj.ID, contract.PauseJobRequest{Reason: "hold", Until: &until}); err != nil {
+			t.Fatal(err)
+		}
+		if reopen {
+			e.reopen()
+		}
+		e.clock.Advance(time.Hour)
+		e.tick()
+		for _, id := range append([]string{pj.ID}, pj.FanOut.Children...) {
+			if got := e.job(id); got.State != contract.StateQueued {
+				t.Fatalf("reopen=%v: %s still %s after its pause ended", reopen, id, got.State)
+			}
+		}
+	}
+}
+
+// Round-8 B3: a piece that returns to the queue while its fan-out is paused
+// returns paused, and runs only after the parent resumes.
+func TestPausedFanOutGrantsNoPiece(t *testing.T) {
+	e := newEnv(t)
+	pj := e.submit(fanOutSpec())
+	first := e.start("m1", "s1")
+	p, err := e.q.Pause(e.ctx, pj.ID, contract.PauseJobRequest{Reason: "hold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.checkin("m2", "t1")
+	e.clock.Advance(30 * time.Second) // m1 goes silent and loses its piece
+	e.checkin("m2", "t1")
+	e.tick()
+	if got := e.job(first.Job); got.State != contract.StatePaused {
+		t.Fatalf("lost piece of a paused fan-out is %s", got.State)
+	}
+	if d := find(e.checkin("m2", "t1"), contract.ActStart); d != nil {
+		t.Fatalf("piece %s granted while its fan-out is paused", d.Ref.Job)
+	}
+	if _, err := e.q.Resume(e.ctx, pj.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	if d := find(e.checkin("m2", "t1"), contract.ActStart); d == nil {
+		t.Fatal("no piece runs after the resume")
+	}
+}
+
+// Round-8 NB2: fan-out pause and resume leave finished pieces unread and
+// unwritten.
+func TestFanOutPauseLeavesFinishedPiecesAlone(t *testing.T) {
+	e := newEnv(t)
+	pj := e.submit(fanOutSpec())
+	first := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", first, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	before := e.stored(first.Job).Revision
+	p, err := e.q.Pause(e.ctx, pj.ID, contract.PauseJobRequest{Reason: "hold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Resume(e.ctx, pj.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision}); err != nil {
+		t.Fatal(err)
+	}
+	if after := e.stored(first.Job).Revision; after != before {
+		t.Fatalf("finished piece rewritten: revision %d -> %d", before, after)
+	}
+}
