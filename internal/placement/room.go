@@ -303,6 +303,7 @@ type size struct {
 	cardKnown    bool
 	prior        float64 // Largest high-water of earlier attempts here.
 	raisedFrom   float64 // R5: what a raise that sets ram doubled, its peak or the old E.
+	whole        bool    // R5: the raise passed the largest pool; ram is what it reached.
 	duration     time.Duration
 	durationKnow bool
 }
