@@ -3,7 +3,6 @@ package myce
 import (
 	"slices"
 	"strings"
-	"time"
 )
 
 const memoryV2Prefix = "v2/"
@@ -464,13 +463,10 @@ func (q *Queue) learnMemoryStop(j *Job, r Result, m *Machine, key memoryEvidence
 	return true
 }
 
+// retryMemoryStop requeues a job a memory stop ended. Its next start waits
+// for room for what ended it: the raised size, the owners' hold, or the pool
+// alone once that size outgrows a shared start.
 func (q *Queue) retryMemoryStop(j *Job, learned bool) {
-	m := q.s.Machines[j.Machine]
-	var measured time.Duration
-	if stop := priorityStop(j); stop != nil && stop.MemoryPool != nil {
-		measured = time.Duration(max(stop.MemoryPool.SampleSeconds, stop.MemoryPool.GraceSeconds) * float64(time.Second))
-	}
-
 	if learned {
 		if wallTimeStopped(j) || yieldMatches(j) {
 			q.retry(j, j.Reason)
@@ -479,8 +475,5 @@ func (q *Queue) retryMemoryStop(j *Job, learned bool) {
 		}
 	} else {
 		q.requeueLegacyMemoryPressure(j)
-	}
-	if j.State == "queued" && m != nil {
-		q.avoidHost(j, m, memoryPressureCause, measured)
 	}
 }

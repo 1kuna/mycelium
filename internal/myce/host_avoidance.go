@@ -19,10 +19,14 @@ type HostAvoidance struct {
 }
 
 func (a HostAvoidance) activeAt(now time.Time) bool {
-	// Fresh host pressure owns re-admission after a latency yield, and a
-	// storage refusal waits on measured room. Old job records can still
-	// carry their redundant, exponentially grown timers.
-	return a.Cause != sharedOwnerLatencyReason && a.Cause != storageFullStagingCause && a.Until.After(now)
+	// Measured room owns re-admission after a latency yield, a storage
+	// refusal and a memory stop. Old job records can still carry their
+	// redundant, exponentially grown timers.
+	switch a.Cause {
+	case sharedOwnerLatencyReason, storageFullStagingCause, memoryPressureCause:
+		return false
+	}
+	return a.Until.After(now)
 }
 
 func (q *Queue) avoidHost(j *Job, m *Machine, cause string, measured time.Duration) {
@@ -46,13 +50,7 @@ func (q *Queue) avoidHost(j *Job, m *Machine, cause string, measured time.Durati
 			return
 		}
 	}
-	until := now.Add(span)
-	// The first memory retry already changes the size used by admission.
-	// Record the stop so a repeat starts the cooldown.
-	if cause == memoryPressureCause {
-		until = now
-	}
-	j.HostAvoidance[host] = append(j.HostAvoidance[host], HostAvoidance{Cause: cause, Until: until, Duration: span})
+	j.HostAvoidance[host] = append(j.HostAvoidance[host], HostAvoidance{Cause: cause, Until: now.Add(span), Duration: span})
 }
 
 func (q *Queue) hostCooldown(j *Job, m *Machine) *Hold {

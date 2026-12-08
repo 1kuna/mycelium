@@ -143,7 +143,7 @@ func (s *workerStore) noteFilePublicationPending(pending string) {
 
 func (w Worker) observeRunningFileCheckpoint(ctx context.Context, s *workerStore, j Job) error {
 	published, err := s.fileProgress.run(attemptCheckpoint(j), func() (int64, error) {
-		return w.publishRunningFileCheckpoint(ctx, j, s.dir)
+		return w.publishAttemptCheckpoint(ctx, j, s.dir, filepath.Join(s.dir, checkpointStopName(j)))
 	})
 	s.fileGeneration = max(s.fileGeneration, published)
 	// A zero generation can mean that no save was ready to transfer.

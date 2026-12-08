@@ -941,7 +941,7 @@ type Result struct {
 	ExecutionEvidence         *ExecutionEvidence   `json:"execution_evidence,omitempty"`
 	Resources                 *AttemptResources    `json:"resources,omitempty"`
 	SignalEvidence            *SignalEvidence      `json:"signal_evidence,omitempty"`
-	FinalCheckpointGeneration *int64               `json:"final_checkpoint_generation,omitempty"` // For previous-release queues; unread here.
+	FinalCheckpointGeneration *int64               `json:"final_checkpoint_generation,omitempty"` // Unread; r6.77 workers still send it. Delete next release.
 	PayloadDiskPressure       *PayloadDiskPressure `json:"payload_disk_pressure,omitempty"`
 	StoragePeak               *AttemptStoragePeak  `json:"storage_peak,omitempty"`
 	StagingTimings            *StagingTimings      `json:"staging_timings,omitempty"`

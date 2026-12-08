@@ -66,7 +66,7 @@ func TestLocalFirstTornAndUnsupportedGenerations(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(attemptCheckpoint(j), "generation-1.json"), []byte("torn"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.publishFileCheckpoint(j, t.TempDir()); err == nil {
+	if _, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); err == nil {
 		t.Fatal("torn bytes committed")
 	}
 	if bestFileCheckpoint(job(t, q, j.ID)) != nil {
@@ -75,14 +75,14 @@ func TestLocalFirstTornAndUnsupportedGenerations(t *testing.T) {
 	localGeneration(t, j, 1)
 	// Arbitrary in-progress files are outside the manifest and cannot enter it.
 	os.WriteFile(filepath.Join(attemptCheckpoint(j), "mutable.bin"), []byte("half"), 0600)
-	if _, err := w.publishFileCheckpoint(j, t.TempDir()); err != nil {
+	if _, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := bestFileCheckpoint(job(t, q, j.ID)); len(got.Files) != 2 || got.Generation != save.Generation {
 		t.Fatal(got)
 	}
 	os.Remove(filepath.Join(attemptCheckpoint(j), generationMarker))
-	if _, err := w.publishFileCheckpoint(j, t.TempDir()); err == nil {
+	if _, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); err == nil {
 		t.Fatal("legacy/missing marker silently substituted")
 	}
 }
@@ -109,7 +109,7 @@ func TestLocalFirstLostCommitAckAndStaleAttempt(t *testing.T) {
 	w := Worker{Client: Client{URL: server.URL, Token: "test", Pause: func(ctx context.Context, _ time.Duration) error {
 		return ctx.Err()
 	}}, Machine: machine(j.Machine, "fake")}
-	if generation, err := w.publishFileCheckpoint(j, t.TempDir()); err != nil || generation != save.Generation || !lost.Load() {
+	if generation, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); err != nil || generation != save.Generation || !lost.Load() {
 		t.Fatal("publication did not recover a lost acknowledgement", generation, err)
 	}
 	if bestFileCheckpoint(job(t, q, j.ID)) == nil {
@@ -117,7 +117,7 @@ func TestLocalFirstLostCommitAckAndStaleAttempt(t *testing.T) {
 	}
 	// A recreated worker reuses the immutable source after interrupted/lost ack.
 	w2 := w
-	if _, err := w2.publishFileCheckpoint(j, t.TempDir()); err != nil {
+	if _, err := w2.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(job(t, q, j.ID).CheckpointMirrors) != 1 {
@@ -144,7 +144,7 @@ func TestLocalFirstPlannedStopAndLossResumeAccepted(t *testing.T) {
 			j := localCheckpointAssignment(t, q)
 			w := localWorker(t, q, j)
 			localGeneration(t, j, 1)
-			if _, err := w.publishFileCheckpoint(j, t.TempDir()); err != nil {
+			if _, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); err != nil {
 				t.Fatal(err)
 			}
 			localGeneration(t, j, 2) // Local only: never rank this ahead of accepted bytes.
@@ -158,7 +158,7 @@ func TestLocalFirstPlannedStopAndLossResumeAccepted(t *testing.T) {
 			if next == nil || next.ResumeFiles == nil || next.ResumeFiles.Generation != 1 {
 				t.Fatal("resume guessed unpublished progress", next)
 			}
-			if _, err := w.publishFileCheckpoint(j, t.TempDir()); !stale(err) {
+			if _, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); !stale(err) {
 				t.Fatal("old attempt committed after replacement", err)
 			}
 		})

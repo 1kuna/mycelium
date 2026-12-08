@@ -126,7 +126,7 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 			return nil
 		},
 		Upload: func(ctx context.Context, ref jobfiles.Ref, file *os.File) error {
-			return w.Client.uploadOutputFileReader(withTrafficKind(ctx, "result"), file, FileRef(ref), purpose)
+			return w.Client.uploadFileReader(withTrafficKind(ctx, "result"), file, FileRef(ref), purpose)
 		},
 	}
 	files, err := transfer.Publish(ctx)

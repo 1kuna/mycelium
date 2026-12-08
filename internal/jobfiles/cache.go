@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"mycelium/internal/filestore"
 )
 
 // Cache owns disposable worker copies. Destination files are private to the
@@ -124,10 +126,7 @@ func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
 		finish(err)
 		return err
 	}
-	dir, err := os.Open(c.Dir)
-	if err == nil {
-		err = errors.Join(dir.Sync(), dir.Close())
-	}
+	err = filestore.SyncDir(c.Dir)
 	finish(err)
 	if err != nil {
 		return err

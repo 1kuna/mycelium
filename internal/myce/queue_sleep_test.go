@@ -27,7 +27,7 @@ func TestWorkerSleepFencesAttemptsAndResumesAcceptedFiles(t *testing.T) {
 	}
 	save := writeFileGeneration(t, first, 1)
 	writer := localWorker(t, q, first)
-	if generation, err := writer.publishFileCheckpoint(first, t.TempDir()); err != nil || generation != save.Generation {
+	if generation, err := writer.publishAttemptCheckpoint(t.Context(), first, t.TempDir(), ""); err != nil || generation != save.Generation {
 		t.Fatalf("checkpoint acceptance: generation=%d err=%v", generation, err)
 	}
 	m := machine(first.Machine, "fake")
@@ -71,7 +71,7 @@ func TestWorkerSleepFencesAttemptsAndResumesAcceptedFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := writer.publishFileCheckpoint(first, t.TempDir()); !stale(err) {
+	if _, err := writer.publishAttemptCheckpoint(t.Context(), first, t.TempDir(), ""); !stale(err) {
 		t.Fatalf("old checkpoint replay escaped the attempt fence: %v", err)
 	}
 	wake := powerCheckin(t, q, m, workerPowerEpoch{1, 2}, report)
