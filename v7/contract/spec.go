@@ -84,7 +84,9 @@ type Spec struct {
 
 // public keeps the spec fields r6.77's status projection kept: identity,
 // scheduling and placement, and an extension check's work and timeout.
-// Everything else is in SpecOmitted.
+// Everything else is in SpecOmitted. An extension check keeps r6.77's
+// required keys, work and directory, with directory always "" (its value
+// is private, as r6.77's projection left it).
 func (s Spec) public() Spec {
 	p := Spec{Name: s.Name, Project: s.Project, Priority: s.Priority, Class: s.Class, SubmissionKey: s.SubmissionKey,
 		Needs: s.Needs, Logs: s.Logs, Deadline: s.Deadline, Resumable: s.Resumable, Preemptible: s.Preemptible,
@@ -92,7 +94,7 @@ func (s Spec) public() Spec {
 		Workload: s.Workload, AuthoringOrigin: s.AuthoringOrigin}
 	var check map[string]json.RawMessage
 	if json.Unmarshal(s.ExtensionCheck, &check) == nil && check != nil {
-		kept := map[string]json.RawMessage{}
+		kept := map[string]json.RawMessage{"work": json.RawMessage(`""`), "directory": json.RawMessage(`""`)}
 		for _, k := range []string{"work", "timeout"} {
 			if v, ok := check[k]; ok {
 				kept[k] = v

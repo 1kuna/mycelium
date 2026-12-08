@@ -478,11 +478,11 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 		OutputRefs:     contract.FileManifest{"out": ref}, FilesExpired: true,
 		ResumeFiles: &contract.FileCheckpoint{Generation: gen, Files: contract.FileManifest{"generation-2/w": ref}},
 		Checkpoint:  "", Pause: &contract.JobPause{Reason: "hold", Until: &at, Parent: "p"}, PauseRevision: 1,
-		Copies:       []contract.AttemptCopy{{Attempt: 1, Machine: "m0", Session: "s0", Progress: 1, ReleaseConfirmed: true}},
-		Dependency:   &contract.DependencyState{Job: "producer", Piece: "a", State: "ready", Execution: contract.AttemptRef{Job: "producer", Attempt: 1}, Files: contract.FileManifest{"in": ref}},
-		FanOut:       &contract.FanOutState{Next: 1, Children: []string{"c1"}},
-		Batch:        &contract.BatchState{Parent: "p", Pieces: []contract.FanOutPiece{{Key: "a"}}, Concurrency: 1},
-		Cancellation: &contract.Cancellation{JobID: &id, Project: "p", SubmissionKey: &key, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at},
+		Copies:            []contract.AttemptCopy{{Attempt: 1, Machine: "m0", Session: "s0", Progress: 1, ReleaseConfirmed: true}},
+		Dependency:        &contract.DependencyState{Job: "producer", Piece: "a", State: "ready", Execution: contract.AttemptRef{Job: "producer", Attempt: 1}, Files: contract.FileManifest{"in": ref}},
+		FanOut:            &contract.FanOutState{Next: 1, Children: []string{"c1"}},
+		Batch:             &contract.BatchState{Parent: "p", Pieces: []contract.FanOutPiece{{Key: "a"}}, Concurrency: 1},
+		Cancellation:      &contract.Cancellation{JobID: &id, Project: "p", SubmissionKey: &key, State: "cancelled", WillNotRun: true, Release: &release, AcknowledgedAt: &at},
 		CancellationScope: json.RawMessage(`{"pieces":[],"members":[]}`),
 		PriorityPolicy:    &contract.PriorityPolicyRef{Tier: "rest", Index: 1, Selector: "*/*", Revision: 2},
 		MemoryAttempts:    []contract.AttemptMemory{{Attempt: 2, Machine: "m1", Session: "s1", MemoryPeak: contract.MemoryPeak{HostGB: 1, DeviceGB: 2}}},
@@ -490,7 +490,8 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 		SpecProjection:    &contract.SpecProjection{Projected: true, Omitted: []string{"run"}},
 		CompletionTarget:  "receiver",
 		Spec: contract.Spec{Name: "n", Project: "p", Priority: "experiment", Class: "experiment", SubmissionKey: key, Resumable: true,
-			Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 1}},
+			Needs:          contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 1},
+			ExtensionCheck: json.RawMessage(`{"work":"extension:x","directory":"private/dir","timeout":"1h"}`)},
 	}
 	v := reflect.ValueOf(j)
 	for i := range v.NumField() {
@@ -507,5 +508,8 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 	}
 	if err := pinned.Check(pinned.Job, w.Body.Bytes()); err != nil {
 		t.Fatalf("%v\n%s", err, w.Body)
+	}
+	if strings.Contains(w.Body.String(), "private/dir") {
+		t.Fatalf("reply carries the extension check's directory: %s", w.Body)
 	}
 }
