@@ -55,8 +55,9 @@ func TestDevProbeQueueRestart(t *testing.T) {
 	marker := filepath.Join(filepath.Dir(c.Database), "once")
 	s.Run.Command = []string{"sh", "-c", `printf x >> "$1"`, "fixture", marker}
 	var accepted Job
-	// Lose the HTTP response after the real server commits the submission.
-	lost := d.client
+	// Lose one HTTP response after the real server commits the submission;
+	// the caller then replays it.
+	lost := d.client.WithoutRetries()
 	lost.HTTP = &http.Client{Transport: lostDevSubmitResponse{http.DefaultTransport}}
 	if err := lost.Call(ctx, "POST", "/api/jobs", s, nil); err == nil {
 		t.Fatal("lost POST returned a response")
