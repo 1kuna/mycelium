@@ -341,11 +341,13 @@ stays where it is, and the estimate carries only duration, success and setup.
     when it's the only one. The tail case and the backfill bound are covered.
     Replay: defect hours about zero and no higher than deployed, completion time
     no worse, and MY-71's checks pass.
-- **D. Preparation and qualification as ordinary work.** This slice starts once
-  #2844 and #2845, which hold the extension and environment files now, merge.
+- **D. Preparation and qualification as ordinary work (#2832).** These are
+  Mycelium-owned waits that must clear themselves. D starts now. It stays out
+  of storage and cache eviction, which #2845 owns.
   - *Owns:* in `internal/myce`, `extension_qualification.go`,
-    `extension_local.go`, `environment_failure.go`, `host_launch.go` and
-    `worker_preparation.go`.
+    `extension_local.go`, `host_launch.go` and `worker_preparation.go`.
+    `environment_failure.go` joins once #2845 merges, because #2845 changes one
+    line there.
   - *Replaces:* the stored qualification, now derived. After a fingerprint
     change, setup and check run on demand, with the fingerprint's components
     recorded (#2832). The transient build retry timer goes, so the planner
