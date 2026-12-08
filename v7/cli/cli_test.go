@@ -1,0 +1,195 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+)
+
+const jobID = "new00000000000000000000000000001" // the fake's first submitted job
+
+func succeed(f *fakeAPI, out map[string]string) func(*contract.Job) {
+	return func(j *contract.Job) {
+		j.State = contract.StateSucceeded
+		f.logs[j.ID] = []contract.Log{{Seq: 1, Attempt: 1, Text: "hi\n"}}
+		for name, data := range out {
+			if j.OutputRefs == nil {
+				j.OutputRefs = contract.FileManifest{}
+			}
+			j.OutputRefs[name] = f.put(data)
+		}
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// Golden stdout, stderr and exit codes for every consumer and operator row
+// of the CLI table, against a fake API. No output ever holds the token.
+func TestCLIGolden(t *testing.T) {
+	Authoring = fakeAuthor()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "in.txt"), []byte("input bytes"), 0o600)
+	running := contract.Job{ID: "job2aaaa", State: contract.StateRunning, Attempt: 2, Machine: "m1", Revision: 4}
+	queued := contract.Job{ID: "job3bbbb", State: contract.StateQueued, Revision: 2,
+		Hold: &contract.Hold{Kind: contract.ReasonWaitingForRoom, Reason: "waiting for 24 GB on a card"}}
+	done := contract.Job{ID: "job4cccc", State: contract.StateSucceeded, Revision: 9}
+	failed := contract.Job{ID: "job5dddd", State: contract.StateFailed, Revision: 9}
+	expired := contract.Job{ID: "job6eeee", State: contract.StateSucceeded, FilesExpired: true}
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		setup     func(f *fakeAPI)
+		stdin     string
+		stdout    string // exact, or a substring when prefixed with "~"
+		stderr    string // substring
+		code      int
+		checkFile [2]string
+	}{
+		{name: "run attached", args: []string{"run", "--", "sh", "-c", "echo hi"}, setup: func(f *fakeAPI) { f.finish = succeed(f, nil) }, stdout: "hi\n", stderr: "succeeded"},
+		{name: "run command failure exits with its code", args: []string{"run", "--wait", "--", "false"}, setup: func(f *fakeAPI) {
+			f.finish = func(j *contract.Job) { j.State, j.ExitCode = contract.StateFailed, ptr(3) }
+		}, stdout: "", stderr: "failed", code: 3},
+		{name: "run detach", args: []string{"run", "--detach", "--", "true"}, stdout: jobID + "\n"},
+		{name: "run notify", args: []string{"run", "--notify", "orch-1", "--", "true"}, stdout: jobID + "\n"},
+		{name: "run out output", args: []string{"run", "--out", filepath.Join(dir, "o"), "--output", "r.txt", "--", "sh", "-c", "echo hi > r.txt"},
+			setup: func(f *fakeAPI) { f.finish = succeed(f, map[string]string{"r.txt": "hi\n"}) }, stdout: "hi\n", stderr: "outputs verified: 1 file(s)",
+			checkFile: [2]string{filepath.Join(dir, "o", "r.txt"), "hi\n"}},
+		{name: "run out without output", args: []string{"run", "--out", "o", "--", "true"}, stderr: "--out and --output go together", code: 64},
+		{name: "run wait detach", args: []string{"run", "--wait", "--detach", "--", "true"}, stderr: "require an attached run", code: 64},
+		{name: "run bad notify", args: []string{"run", "--notify", "no spaces", "--", "true"}, stderr: "registered target name", code: 64},
+		{name: "run bad gpu", args: []string{"run", "--gpu", "tpu", "--", "true"}, stderr: "gpu must be cuda, xpu or metal", code: 1},
+		{name: "run entry refuses gpu", args: []string{"run", "--entry", "e", "--gpu", "cuda"}, stderr: "--gpu is not supported with an adapter entry", code: 1},
+		{name: "run entry prints receipt", args: []string{"run", "--entry", "report"}, stdout: `~"job_id":"` + jobID + `"`, stderr: "wake: myce wait " + jobID},
+		{name: "run entry bad input", args: []string{"run", "--entry", "e", "--input", "../x=y"}, stderr: "entry_input_invalid", code: 1},
+		{name: "submit", args: []string{"submit", "job.yaml"}, stdout: jobID + "\n"},
+		{name: "submit usage", args: []string{"submit"}, stderr: "usage: myce submit", code: 1},
+		{name: "init", args: []string{"init", "--entry", "hello", "--output", "result.txt", "--", "sh", "x"},
+			stdout: "Created .mycelium/adapter.yaml: entry hello runs sh x.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd .mycelium/receipts/ and accepted/ to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry hello --out accepted\n"},
+		{name: "spec check", args: []string{"spec", "check", "job.yaml"}, stdout: "job.yaml: valid (static checks only)\n"},
+		{name: "spec resolve no target", args: []string{"spec", "check", "--resolve", "job.yaml"}, stdout: `~"eligible": false`, stderr: "no eligible target", code: 1},
+		{name: "spec smoke", args: []string{"spec", "check", "--smoke", ".mycelium/adapter.yaml", "--", "true"}},
+		{name: "spec usage", args: []string{"spec"}, stderr: "usage: myce spec check", code: 2},
+		{name: "portability", args: []string{"portability", "--adapter", "a.yaml"}, stdout: "~/api/portability"},
+		{name: "status fleet", args: []string{"status"}, setup: func(f *fakeAPI) {
+			f.status = contract.CompactStatus{Counts: map[string]int{"running": 1, "waiting": 2}, Machines: []contract.CompactMachine{{ID: "m1", State: "available"}}}
+		}, stdout: "ok: 1 running, 2 waiting, 0 paused; 1 of 1 hyphae available.\nnext: none\n"},
+		{name: "status attention", args: []string{"status"}, setup: func(f *fakeAPI) {
+			f.status = contract.CompactStatus{Jobs: []contract.CompactJob{{ID: "j1", State: contract.StateQueued, Reason: "needs a lock", Next: "fix uv.lock"}}}
+		}, stdout: "attention: 0 running, 0 waiting, 0 paused; 0 of 0 hyphae available; job j1 queued: needs a lock.\nnext: fix uv.lock\n"},
+		{name: "status json adds local", args: []string{"status", "--json"}, stdout: `~"local":{"queue":"http://`},
+		{name: "status job running", args: []string{"status", "job2"}, stdout: "job2aaaa running · attempt 2 on m1. running now\n"},
+		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
+		{name: "status job json", args: []string{"status", "job2", "--json"}, stdout: `~"machine":"m1"`},
+		{name: "status job history", args: []string{"status", "job2", "--history"}, stdout: `~"kind":"submitted"`},
+		{name: "status usage", args: []string{"status", "a", "b"}, stderr: "usage: myce status", code: 1},
+		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
+		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stdout: "job4cccc succeeded\njob5dddd failed\n", stderr: "one or more jobs failed", code: 1},
+		{name: "wait usage", args: []string{"wait"}, stderr: "wait takes 1 to 256 job IDs", code: 2},
+		{name: "result", args: []string{"result", "job4", "--out", filepath.Join(dir, "res")}, setup: func(f *fakeAPI) {
+			f.jobs["job4cccc"].OutputRefs = contract.FileManifest{"sub/a.txt": f.put("A")}
+		}, checkFile: [2]string{filepath.Join(dir, "res", "sub", "a.txt"), "A"}},
+		{name: "result expired", args: []string{"result", "job6", "--out", dir}, stderr: "result_expired: retained result files expired", code: 1},
+		{name: "result not accepted", args: []string{"result", "job5", "--out", dir}, stderr: "result_not_accepted", code: 1},
+		{name: "result usage", args: []string{"result", "job4"}, stderr: "usage: myce result", code: 1},
+		{name: "logs", args: []string{"logs", "job2"}, setup: func(f *fakeAPI) {
+			f.logs["job2aaaa"] = []contract.Log{{Seq: 1, Attempt: 1, Text: "hello " + token}}
+		}, stdout: "[attempt 1]\nhello [redacted]\n"},
+		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, stdout: `~"route":"pause"`},
+		{name: "pause yield needs confirm only with yield", args: []string{"pause", "job3", "--reason", "x", "--confirm-restart"}, stderr: "requires --yield", code: 1},
+		{name: "resume", args: []string{"resume", "job3"}, stdout: `~"if_revision":0`},
+		{name: "cancel", args: []string{"cancel", "job2"}, setup: func(f *fakeAPI) {
+			f.cancel = contract.Cancellation{JobID: ptr("job2aaaa"), State: "cancelled", WillNotRun: true, Release: ptr("confirmed")}
+		}, stdout: `~"will_not_run":true`},
+		{name: "cancel wait pending", args: []string{"cancel", "--wait", "--timeout", "100ms", "--project", "p", "--key", "k"}, setup: func(f *fakeAPI) {
+			f.cancel = contract.Cancellation{JobID: ptr("job2aaaa"), State: "cancelled", WillNotRun: true, Release: ptr("pending")}
+		}, stdout: `~"release":"pending"`, stderr: "release=pending", code: 75},
+		{name: "cancel usage", args: []string{"cancel"}, stderr: "usage: myce cancel", code: 2},
+		{name: "notify set", args: []string{"notify", "set", "orch", "--project", "p"}, stdin: "https://hooks.example/secret-path\n", stdout: "~/api/notify/receivers/p/orch"},
+		{name: "notify usage", args: []string{"notify", "set", "orch"}, stderr: "usage: myce notify set", code: 1},
+		{name: "file put", args: []string{"file", "put", filepath.Join(dir, "in.txt")}, stdout: `~"size_bytes":11`},
+		{name: "host off", args: []string{"host", "off", "m1", "--reason", "service"}, stdout: `~"off":true`},
+		{name: "host status wait", args: []string{"host", "status", "m1", "--wait"}, stdout: `~"quiescent":true`},
+		{name: "host device stop", args: []string{"host", "off", "m1", "gpu0", "--stop"}, stderr: "apply to whole hosts", code: 1},
+		{name: "host unknown", args: []string{"host", "placement", "m1"}, stderr: "unknown command", code: 2},
+		{name: "policy yaml", args: []string{"policy", "get", "--yaml"}, stdout: "tiers: [[production], ['*']]\n", stderr: "policy revision 3"},
+		{name: "parity list", args: []string{"parity", "list", "--project", "p"}, stdout: "~GET /api/parity"},
+		{name: "parity usage", args: []string{"parity", "add"}, stderr: "usage: myce parity", code: 2},
+		{name: "version", args: []string{"version"}, stdout: `~"version":"dev"`},
+		{name: "skill show", args: []string{"skill", "show"}, stdout: "~# Mycelium"},
+		{name: "unknown", args: []string{"frobnicate"}, stderr: "unknown command", code: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, url := newFake(t)
+			for _, j := range []contract.Job{running, queued, done, failed, expired} {
+				f.add(j)
+			}
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			stdout, stderr, code := runCLI(t, url, tc.stdin, tc.args...)
+			if code != tc.code {
+				t.Errorf("exit %d, want %d (stderr %q)", code, tc.code, stderr)
+			}
+			if want, ok := strings.CutPrefix(tc.stdout, "~"); ok && !strings.Contains(stdout, want) || !ok && stdout != tc.stdout {
+				t.Errorf("stdout %q, want %q", stdout, tc.stdout)
+			}
+			if !strings.Contains(stderr, tc.stderr) {
+				t.Errorf("stderr %q, want it to contain %q", stderr, tc.stderr)
+			}
+			if tc.checkFile[0] != "" {
+				if b, err := os.ReadFile(tc.checkFile[0]); err != nil || string(b) != tc.checkFile[1] {
+					t.Errorf("%s: %q %v", tc.checkFile[0], b, err)
+				}
+			}
+			if strings.Contains(stdout+stderr, token) || strings.Contains(stdout+stderr, "secret-path") {
+				t.Errorf("a secret reached the output:\n%s\n%s", stdout, stderr)
+			}
+		})
+	}
+}
+
+func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, int) {
+	t.Helper()
+	t.Setenv(contract.EnvQueue, url)
+	t.Setenv(contract.EnvToken, token)
+	t.Setenv("MYCE_NOTIFY", "")
+	var out, errOut bytes.Buffer
+	code := Main(args, strings.NewReader(stdin), &out, &errOut)
+	return out.String(), errOut.String(), code
+}
+
+// A wrong token is refused, and the refusal never echoes the token used.
+func TestUnauthenticated(t *testing.T) {
+	_, url := newFake(t)
+	t.Setenv(contract.EnvQueue, url)
+	t.Setenv(contract.EnvToken, "")
+	var out, errOut bytes.Buffer
+	code := Main([]string{"status", "--token", "wrong-token-value"}, strings.NewReader(""), &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), contract.CodeAuthRequired) || strings.Contains(errOut.String(), "wrong-token-value") {
+		t.Fatalf("exit %d stderr %q", code, errOut.String())
+	}
+}
+
+// A keyed entry run records its receipt beside the adapter.
+func TestEntryRunWritesReceipt(t *testing.T) {
+	f, url := newFake(t)
+	receipt := filepath.Join(t.TempDir(), "receipts", "report.json")
+	Authoring = fakeAuthor()
+	Authoring.Entry = func(_ context.Context, _, _ string, _ contract.Overrides) (contract.Submission, error) {
+		return contract.Submission{Spec: contract.Spec{Project: "p", SubmissionKey: "k"}, Receipt: receipt}, nil
+	}
+	f.finish = succeed(f, nil)
+	if _, stderr, code := runCLI(t, url, "", "run", "--entry", "report", "--wait"); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	b, err := os.ReadFile(receipt)
+	if err != nil || !strings.Contains(string(b), fmt.Sprintf("%q", jobID)) {
+		t.Fatalf("receipt %s %v", b, err)
+	}
+}

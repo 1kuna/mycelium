@@ -1,0 +1,273 @@
+//go:build darwin || linux
+
+// Package dev is `myce dev -- CMD`: a disposable queue on a loopback port
+// with fake-device workers, the real API, worker and command runner, and a
+// clock that tests can advance. The command runs with MYCE_QUEUE and
+// MYCE_TOKEN pointing at it; everything is removed when it exits.
+package dev
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+// Options is one dev session's queue and workers.
+type Options struct {
+	Root     string // disposable state directory
+	Token    string
+	Clock    *Clock
+	Workers  int
+	MemoryGB float64 // per fake worker
+	Unified  bool    // fake unified memory on one worker
+	Dev      http.Handler
+}
+
+// Running is a started dev queue: the handler to serve, the workers to run
+// against its address until ctx ends, and the queue's close.
+type Running struct {
+	Handler http.Handler
+	Workers func(ctx context.Context, queue string) error
+	Close   func() error
+}
+
+// Start builds the queue, API and workers from the other pieces (core, api,
+// files, worker, probe.Fake, runtime, env). v7/cmd sets it.
+var Start func(ctx context.Context, o Options) (Running, error)
+
+// Session runs one dev command and returns its exit code: the command's
+// own, 130 when interrupted.
+func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	code, err := session(ctx, args, stdin, stdout, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+	}
+	return code
+}
+
+func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	const usage = "usage: myce dev [--workers N] [--fake-memory-gb GB] [--fake-unified-memory] -- COMMAND [ARG...]"
+	f := flag.NewFlagSet("dev", flag.ContinueOnError)
+	f.SetOutput(stderr)
+	o := Options{Clock: &Clock{}}
+	f.IntVar(&o.Workers, "workers", 2, "fake workers")
+	f.Float64Var(&o.MemoryGB, "fake-memory-gb", 8, "memory per fake worker in GiB")
+	f.BoolVar(&o.Unified, "fake-unified-memory", false, "simulate unified GPU memory on one fake worker")
+	if err := f.Parse(args); err != nil {
+		return 2, err
+	}
+	cmdArgs := f.Args()
+	if dash := len(args) - len(cmdArgs); dash == 0 || args[dash-1] != "--" || len(cmdArgs) == 0 || o.Workers < 1 || o.MemoryGB <= 0 {
+		return 2, errors.New(usage)
+	}
+	root, err := os.MkdirTemp("", "myce-dev-")
+	if err != nil {
+		return 1, err
+	}
+	defer os.RemoveAll(root)
+	o.Root, o.Token, o.Dev = root, rand.Text(), o.Clock.Handler()
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	running, err := Start(ctx, o)
+	if err != nil {
+		return 1, fmt.Errorf("dev queue: %w", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 1, errors.Join(err, running.Close())
+	}
+	queue := "http://" + ln.Addr().String()
+	server := &http.Server{Handler: running.Handler}
+	go server.Serve(ln)
+	workCtx, stopWork := context.WithCancel(context.Background())
+	workDone := make(chan error, 1)
+	go func() { workDone <- running.Workers(workCtx, queue) }()
+	defer func() {
+		stopWork()
+		<-workDone
+		server.Close()
+		running.Close()
+	}()
+	if err := ready(ctx, queue, o.Token, o.Workers, workDone); err != nil {
+		if ctx.Err() != nil {
+			return 130, nil
+		}
+		return 1, fmt.Errorf("dev workers did not become ready: %w", err)
+	}
+	fmt.Fprintf(stdout, "Mycelium dev: temporary local queue · %d fake workers · stops when the command exits\n", o.Workers)
+	return runChild(ctx, cmdArgs, queue, o.Token, stdin, stdout, stderr)
+}
+
+// ready waits until every fake worker has checked in.
+func ready(ctx context.Context, queue, token string, workers int, done <-chan error) error {
+	c, err := client.New(client.Config{Queue: queue, Token: token})
+	if err != nil {
+		return err
+	}
+	for {
+		var st contract.CompactStatus
+		if err := c.Call(ctx, http.MethodGet, "/api/status?sections=machines", nil, &st); err != nil {
+			return err
+		}
+		if len(st.Machines) >= workers {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-done:
+			return fmt.Errorf("workers stopped: %w", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// runChild runs the command in its own process group, in the terminal's
+// foreground when it has one, with no ambient MYCE_* variables except the
+// dev queue's address and token.
+func runChild(ctx context.Context, args []string, queue, token string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "MYCE_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, contract.EnvQueue+"="+queue, contract.EnvToken+"="+token)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if tty, ok := stdin.(*os.File); ok {
+		fd := int(tty.Fd())
+		if group, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP); err == nil && group == syscall.Getpgrp() {
+			cmd.SysProcAttr.Foreground, cmd.SysProcAttr.Ctty = true, fd
+			defer func() { // take the terminal back
+				signal.Ignore(syscall.SIGTTOU)
+				unix.IoctlSetPointerInt(fd, unix.TIOCSPGRP, group)
+				signal.Reset(syscall.SIGTTOU)
+			}()
+		}
+	}
+	cmd.WaitDelay = time.Second // bound inherited pipes after a killed helper
+	if err := cmd.Start(); err != nil {
+		return 127, err
+	}
+	defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // descendants die with the session
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		return 130, nil
+	}
+	var exited *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, nil
+	case errors.As(err, &exited) && exited.ExitCode() > 0:
+		return exited.ExitCode(), nil
+	case errors.As(err, &exited):
+		if ws, ok := exited.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal()), nil
+		}
+	}
+	return 1, err
+}
+
+// Clock is the dev clock: real elapsed time plus an advance-only offset, so
+// a dev session runs at normal speed and a test can jump past a deadline.
+type Clock struct {
+	mu     sync.Mutex
+	offset time.Duration
+	timers []*timer
+}
+
+type timer struct {
+	at   time.Time
+	ch   chan time.Time
+	once sync.Once
+}
+
+func (t *timer) fire(now time.Time) { t.once.Do(func() { t.ch <- now }) }
+
+var _ contract.Clock = (*Clock)(nil)
+
+func (c *Clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Now().Add(c.offset)
+}
+
+// After fires after d of real time, or sooner when an advance passes it.
+func (c *Clock) After(d time.Duration) <-chan time.Time {
+	t := &timer{ch: make(chan time.Time, 1)}
+	c.mu.Lock()
+	t.at = time.Now().Add(c.offset + d)
+	c.timers = append(c.timers, t)
+	c.mu.Unlock()
+	time.AfterFunc(max(d, 0), func() { t.fire(c.Now()) })
+	return t.ch
+}
+
+// Advance moves the clock forward and fires every timer it passes.
+func (c *Clock) Advance(d time.Duration) time.Time {
+	c.mu.Lock()
+	c.offset += d
+	now := time.Now().Add(c.offset)
+	kept := c.timers[:0]
+	var due []*timer
+	for _, t := range c.timers {
+		if t.at.After(now) {
+			kept = append(kept, t)
+		} else {
+			due = append(due, t)
+		}
+	}
+	c.timers = kept
+	c.mu.Unlock()
+	for _, t := range due {
+		t.fire(now)
+	}
+	return now
+}
+
+// maxAdvance bounds one request so repeated advances cannot overflow.
+const maxAdvance = 90 * 24 * time.Hour
+
+// Handler serves POST /api/dev/clock/advance {"seconds": S} -> {"now": T}.
+func (c *Clock) Handler() http.Handler {
+	m := http.NewServeMux()
+	m.HandleFunc("POST /api/dev/clock/advance", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Seconds float64 `json:"seconds"`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if json.NewDecoder(r.Body).Decode(&req) != nil || math.IsNaN(req.Seconds) || req.Seconds <= 0 || req.Seconds > maxAdvance.Seconds() {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(contract.APIError{Code: contract.CodeRequestInvalid, Message: "seconds must be positive and at most 90 days"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]time.Time{"now": c.Advance(time.Duration(req.Seconds * float64(time.Second)))})
+	})
+	return m
+}
