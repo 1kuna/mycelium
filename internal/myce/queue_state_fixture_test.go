@@ -35,9 +35,6 @@ func readQueueState(db queueRecordReader, data []byte) ([]byte, error) {
 	if base == nil {
 		return nil, fmt.Errorf("queue state fragment missing")
 	}
-	if len(groups["file_input_claims"]) > 0 && base["file_input_claims"] != nil {
-		return nil, fmt.Errorf("mixed queue input claim formats")
-	}
 	if events := groups["health_events"]; len(events) > 0 {
 		var health map[string]json.RawMessage
 		if err := json.Unmarshal(base["health_alerts"], &health); err != nil {

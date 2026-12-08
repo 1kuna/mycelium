@@ -12,11 +12,9 @@ type JobPause struct {
 	NativeIsolation            bool                        `json:"native_isolation,omitempty"`
 	ModelSnapshotResumeMissing *ModelSnapshotResumeMissing `json:"model_snapshot_resume_missing,omitempty"`
 	CheckpointFloor            *CheckpointFloorMissing     `json:"checkpoint_floor_missing,omitempty"`
-	// MemoryPressure is retained for saved holds from older releases.
-	MemoryPressure bool       `json:"memory_pressure,omitempty"`
-	Reason         string     `json:"reason"`
-	Until          *time.Time `json:"until,omitempty"`
-	Parent         string     `json:"parent,omitempty"`
+	Reason                     string                      `json:"reason"`
+	Until                      *time.Time                  `json:"until,omitempty"`
+	Parent                     string                      `json:"parent,omitempty"`
 }
 type PauseJobRequest struct {
 	Reason         string     `json:"reason"`

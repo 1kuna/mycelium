@@ -491,8 +491,7 @@ func (q *Queue) beginRecords() (recordUndo, error) {
 		q.touchSubmission(q.records.bindings[id])
 	}
 	catalogs := state{Extensions: q.s.Extensions, WorkObservations: q.s.WorkObservations, StorageObservations: q.s.StorageObservations, ExternalMemory: q.s.ExternalMemory}
-	return recordUndo{base: old, catalogs: catalogs, machines: q.s.Machines, health: q.s.Health.Events,
-		inputClaimsJSON: q.fileInputClaimsJSON}, nil
+	return recordUndo{base: old, catalogs: catalogs, machines: q.s.Machines, health: q.s.Health.Events}, nil
 }
 func (q *Queue) rollbackRecords(old recordUndo) {
 	jobs, submissions := q.s.Jobs, q.s.Submissions
@@ -502,7 +501,6 @@ func (q *Queue) rollbackRecords(old recordUndo) {
 	base.Health.Events = old.health
 	base.Jobs, base.Submissions = jobs, submissions
 	q.s = base
-	q.fileInputClaimsJSON = old.inputClaimsJSON
 	q.s.Machines = old.machines
 	for id, m := range q.records.machines {
 		if m == nil {

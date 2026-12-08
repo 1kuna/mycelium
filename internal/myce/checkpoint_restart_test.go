@@ -27,7 +27,7 @@ func TestLocalFilesRestoreSurvivesQueueRestart(t *testing.T) {
 	t.Cleanup(func() { _ = q.Close() })
 	first, _ := fileGenerationAssignment(t, q)
 	save := writeFileGeneration(t, first, 1)
-	if _, err := localWorker(t, q, first).publishFileCheckpointContext(t.Context(), first, t.TempDir()); err != nil {
+	if _, err := localWorker(t, q, first).publishAttemptCheckpoint(t.Context(), first, t.TempDir(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.update(func() error {
@@ -170,7 +170,7 @@ func TestLocalFilesPublicationSurvivesQueueRestart(t *testing.T) {
 		}
 		return http.DefaultTransport.RoundTrip(r)
 	})}
-	if n, err := w.publishFileCheckpointContext(t.Context(), j, t.TempDir()); err != nil || n != save.Generation {
+	if n, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); err != nil || n != save.Generation {
 		t.Fatalf("publication did not reconcile the accepted generation: %d, %v", n, err)
 	}
 	got := job(t, q, j.ID)
@@ -226,7 +226,7 @@ func TestCheckpointPreparationInfrastructureRetryBudget(t *testing.T) {
 				t.Fatalf("wrong reconnect window or failure: %s, %v", clock.Now().Sub(started), err)
 			}
 			beforeStart := func(j *Job, err error) Result {
-				return startFailureOutcome(result(j, false), &executionEvidenceError{
+				return startFailureOutcome(*j, j.Machine, &executionEvidenceError{
 					cause: runtimeErrorFor("checkpoint", err), evidence: unstartedExecution(j.Attempt),
 				})
 			}
@@ -281,7 +281,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				save = writeFileGeneration(t, j, 1)
-				if _, err := localWorker(t, q, j).publishFileCheckpoint(j, t.TempDir()); err != nil {
+				if _, err := localWorker(t, q, j).publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -42,9 +42,8 @@ func (q *Queue) replaceInputClaims(claims map[string]FileInputClaim, changed ...
 	if q.records != nil && q.records.updating {
 		q.records.editingInputClaims = true
 	}
-	q.fileInputClaimsJSON = nil
 	q.fileInputClaimsRevision++
-	if !q.inputClaimRows || q.records == nil || !q.records.updating || len(changed) == 0 {
+	if q.records == nil || !q.records.updating || len(changed) == 0 {
 		return
 	}
 	if q.records.inputClaims == nil {

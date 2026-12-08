@@ -13,6 +13,14 @@ func retryableAttemptStart(err error) bool {
 		(errors.Is(err, errWorkerCheckpoint) || errors.Is(err, errWorkerUnavailable))
 }
 
+// startFailureFinal says whether a failed start ends the attempt, the same for
+// a detached custodian and the in-process actor. Pending checkpoint I/O and
+// unconfirmed launches retry; a completed checkpoint failure is the attempt's
+// outcome, so the queue can charge it and place the work elsewhere.
+func (s *workerStore) startFailureFinal(err error) bool {
+	return err != nil && (!retryableAttemptStart(err) || s.checkpointUnavailable)
+}
+
 func (s *workerStore) checkpointPreparationError(err error, fileTransfer bool) error {
 	s.checkpointUnavailable = false
 	if errors.Is(err, context.Canceled) {

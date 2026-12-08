@@ -48,6 +48,19 @@ func syncDir(root *os.Root, path string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
+// syncAncestors makes path and each of its parents up to root durable,
+// deepest first.
+func syncAncestors(root *os.Root, path string, sync func(*os.Root, string) error) error {
+	for ; ; path = filepath.Dir(path) {
+		if err := sync(root, path); err != nil {
+			return err
+		}
+		if path == "." {
+			return nil
+		}
+	}
+}
+
 func writeRecord(root *os.Root, path string, data []byte) error {
 	return replaceRecord(root, path, data, true)
 }

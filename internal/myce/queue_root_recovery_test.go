@@ -21,13 +21,13 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const rootFixtureClaim = "synthetic-claim-00000"
+const rootFixtureDevice = "synthetic-device-00000"
 const rootFixtureFront = -17
 
 func openQueueRootFixture(t *testing.T, dir string) *Queue {
 	t.Helper()
 	clock := &fakeClock{now: time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)}
-	q, err := Open(filepath.Join(dir, "queue.db"), dir, clock, func(q *Queue) { q.inputClaimRows = false })
+	q, err := Open(filepath.Join(dir, "queue.db"), dir, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,12 +42,16 @@ func openQueueRootFixture(t *testing.T, dir string) *Queue {
 func seedQueueRootFixture(t *testing.T, q *Queue) {
 	t.Helper()
 	if err := q.update(func() error {
-		seedRetainedInputClaims(q, 64)
+		q.s.DeviceUse = map[string]DeviceUse{}
+		for i := range 64 {
+			id := fmt.Sprintf("synthetic-device-%05d", i)
+			q.s.DeviceUse[id] = DeviceUse{Host: "synthetic-host", Platform: "fake", Identity: id, LastAssignedAt: q.clock.Now(), Assignments: 1}
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"file_input_claims"} {
+	for _, field := range []string{"device_use"} {
 		key := fieldPrefix("state") + base64.RawURLEncoding.EncodeToString([]byte(field))
 		var size int
 		if err := q.db.QueryRow("SELECT length(data) FROM queue_state WHERE key=?", key).Scan(&size); err != nil || size <= q.persistencePageBytes {
@@ -59,7 +63,7 @@ func seedQueueRootFixture(t *testing.T, q *Queue) {
 func replaceQueueRootFixture(q *Queue) error {
 	return q.update(func() error {
 		q.s.Front = rootFixtureFront
-		delete(q.editInputClaims(rootFixtureClaim), rootFixtureClaim)
+		delete(q.s.DeviceUse, rootFixtureDevice)
 		return nil
 	})
 }
@@ -79,13 +83,13 @@ func assertQueueRootFixture(t *testing.T, q *Queue, updated bool) {
 		t.Fatal(err)
 	}
 	for _, s := range []state{q.s, disk, *view.(*state)} {
-		_, originalClaim := s.FileInputClaims[rootFixtureClaim]
-		wantClaims, wantFront := 64, int64(0)
+		_, originalDevice := s.DeviceUse[rootFixtureDevice]
+		wantDevices, wantFront := 64, int64(0)
 		if updated {
-			wantClaims, wantFront = 63, rootFixtureFront
+			wantDevices, wantFront = 63, rootFixtureFront
 		}
-		if s.Front != wantFront || originalClaim == updated || len(s.FileInputClaims) != wantClaims {
-			t.Fatalf("mixed or missing root fragments: updated=%t front=%d original=%t claims=%d", updated, s.Front, originalClaim, len(s.FileInputClaims))
+		if s.Front != wantFront || originalDevice == updated || len(s.DeviceUse) != wantDevices {
+			t.Fatalf("mixed or missing root fragments: updated=%t front=%d original=%t devices=%d", updated, s.Front, originalDevice, len(s.DeviceUse))
 		}
 	}
 }
@@ -103,13 +107,11 @@ func TestQueueRootKeepsPinnedAttachments(t *testing.T) {
 	}
 	assertQueueRootFixture(t, q, true)
 	pinned := before.(*state)
-	if _, ok := pinned.FileInputClaims[rootFixtureClaim]; !ok {
+	if _, ok := pinned.DeviceUse[rootFixtureDevice]; !ok {
 		t.Fatal("committing new fragments changed an older read generation")
 	}
 	if err := q.update(func() error {
-		for id := range q.s.FileInputClaims {
-			delete(q.editInputClaims(id), id)
-		}
+		q.s.DeviceUse = nil
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -119,7 +121,7 @@ func TestQueueRootKeepsPinnedAttachments(t *testing.T) {
 		t.Fatalf("shrunken root still has %d split rows: %v", splitRows, err)
 	}
 	var compact state
-	if err := json.Unmarshal(durableQueueRecord(t, q.db, "state"), &compact); err != nil || compact.Front != rootFixtureFront || len(compact.FileInputClaims) != 0 {
+	if err := json.Unmarshal(durableQueueRecord(t, q.db, "state"), &compact); err != nil || compact.Front != rootFixtureFront || len(compact.DeviceUse) != 0 {
 		t.Fatalf("wrong compact root after clearing the last fragment: %v", err)
 	}
 }

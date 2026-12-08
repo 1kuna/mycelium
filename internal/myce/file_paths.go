@@ -33,10 +33,7 @@ func noModelSymlinks(p string, missing bool) error {
 	return nil
 }
 
-func syncModelDirectory(root string) error {
-	return syncModelDirectoryContext(context.Background(), root)
-}
-func syncModelDirectoryContext(ctx context.Context, root string) error {
+func syncModelDirectory(ctx context.Context, root string) error {
 	return filepath.WalkDir(root, func(p string, d os.DirEntry, e error) error {
 		if err := sharedInputProgress(ctx); err != nil {
 			return err

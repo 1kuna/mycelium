@@ -210,21 +210,10 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 		j, e := c.Submit(ctx, r.Spec)
 		if e != nil {
 			var h *myce.HTTPError
-			if errors.As(e, &h) && h.Code == "project_file_store_quota" {
+			if errors.As(e, &h) && h.Status != 429 && h.Status < 500 {
+				r.PathDiagnostic = h.PathDiagnostic
 				r.RefusalCode, r.RefusalReason = h.Code, redactToken(h.Message, c.Token)
 				if err = save(receiptPath, r); err != nil {
-					return nil, err
-				}
-				return retained(&r, 75, r.RefusalCode+": "+r.RefusalReason)
-			}
-			overloaded := errors.As(e, &h) && (h.Status == 429 || h.Status >= 500)
-			if errors.As(e, &h) && !overloaded {
-				r.PathDiagnostic = h.PathDiagnostic
-				r.RefusalCode, r.RefusalReason = h.Code, h.Message
-				if c.Token != "" {
-					r.RefusalReason = strings.ReplaceAll(r.RefusalReason, c.Token, "[redacted]")
-				}
-				if err = save(filepath.Join(dir, "receipt.json"), r); err != nil {
 					return nil, err
 				}
 				if h.Code == "no_qualified_target" || h.Code == "job_environment_invalid" && h.PathDiagnostic != nil {
