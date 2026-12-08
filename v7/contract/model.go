@@ -309,7 +309,7 @@ type JobView struct {
 	PinDevice       string
 	Resumable       bool
 	Preemptible     bool
-	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility)
+	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
 	PlannedStops    int
 	LastPlannedStop time.Time
 	Running         *RunningAttempt

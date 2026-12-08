@@ -180,6 +180,59 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	}
 }
 
+// Each completion is recorded right after its POST succeeds, before the
+// next POST, so a queue that dies while the next receiver is slow resends
+// only that one; a stop finishes the POST in flight and records it
+// (#2853 blocker 8).
+func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {
+	f, clock := newFake(), contract.NewFakeClock(t0)
+	var mu sync.Mutex
+	var order []string // job ID of each POST
+	slow, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var e webhookEvent
+		_ = json.NewDecoder(req.Body).Decode(&e)
+		mu.Lock()
+		order = append(order, e.JobID)
+		n := len(order)
+		mu.Unlock()
+		if n == 2 { // the second receiver is slow
+			close(slow)
+			<-release
+		}
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock() // before srv.Close, which waits for the handler
+	f.receivers["p/agent"] = contract.Receiver{URL: srv.URL + "/hook"}
+	a, b := finished("a", contract.StateSucceeded), finished("b", contract.StateSucceeded)
+	a.CompletionTarget, b.CompletionTarget = "agent", "agent"
+	f.setView(a, b)
+	stop := start(t, f, "", clock)
+	<-slow
+	mu.Lock()
+	first, second := order[0], order[1]
+	mu.Unlock()
+	var rec map[string]notifyRecord
+	data, _ := f.Setting(context.Background(), notifySetting)
+	if err := json.Unmarshal(data, &rec); err != nil || !rec[first].Delivered || rec[second].Delivered {
+		t.Fatalf("recorded %s while %s was in flight after %s was accepted", data, second, first)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	time.Sleep(20 * time.Millisecond)
+	unblock()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	data, _ = f.Setting(context.Background(), notifySetting)
+	if err := json.Unmarshal(data, &rec); err != nil || !rec[second].Delivered {
+		t.Fatalf("the POST in flight at the stop was not recorded: %s", data)
+	}
+}
+
 // Health alerts reach the hook once on opening and once on closing, as JSON
 // on stdin, without the fleet token in its environment; a restart sends
 // nothing again, and a failing --check refuses to start.

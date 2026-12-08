@@ -122,34 +122,89 @@ func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
 	}
 	e.open()
 	e.clock.Advance(100 * time.Hour)
-	worst := func(what string, work func() error) {
-		done := make(chan error, 1)
-		go func() { done <- work() }()
-		var slowest time.Duration
-		for n := 0; ; n++ {
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("%s: %v", what, err)
-				}
-				if slowest > 100*time.Millisecond {
-					t.Fatalf("%s: a check-in waited %s", what, slowest)
-				}
-				return
-			default:
-			}
-			start := time.Now()
-			e.checkin(fmt.Sprintf("m%d", n%4), "s")
-			slowest = max(slowest, time.Since(start))
-			e.clock.Advance(time.Millisecond)
-		}
-	}
-	worst("condemn", func() error {
+	checkinsDuring(e, "condemn", func() error {
 		got, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour))
 		if err == nil && len(got) < 50000 {
 			err = fmt.Errorf("condemned %d", len(got))
 		}
 		return err
 	})
-	worst("prune", e.q.prune)
+	checkinsDuring(e, "prune", e.q.prune)
+}
+
+// checkinsDuring checks machines in while work runs and fails when any
+// check-in waited more than 100 ms for the queue lock.
+func checkinsDuring(e *env, what string, work func() error) {
+	e.t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- work() }()
+	var slowest time.Duration
+	for n := 0; ; n++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				e.t.Fatalf("%s: %v", what, err)
+			}
+			if testing.Verbose() {
+				e.t.Logf("%s: slowest check-in %s", what, slowest)
+			}
+			if slowest > 100*time.Millisecond {
+				e.t.Fatalf("%s: a check-in waited %s", what, slowest)
+			}
+			return
+		default:
+		}
+		start := time.Now()
+		e.checkin(fmt.Sprintf("m%d", n%4), "s")
+		slowest = max(slowest, time.Since(start))
+		e.clock.Advance(time.Millisecond)
+	}
+}
+
+// Status and delivery project every live fan-out. Its finished pieces have
+// left memory; projecting reads no rows for them under the queue lock, so
+// many partly finished fan-outs never hold check-ins up (#2853 blocker 7).
+func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
+	e := newEnv(t)
+	e.q.Close()
+	db, err := store.Open(e.cfg.DB, e.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const parents, pieces, finished = 80, 256, 240
+	s := spec("python", "piece.py")
+	_, err = db.Write(func(tx *store.Tx) error {
+		for i := range parents {
+			p := &store.Job{ID: fmt.Sprintf("fan%03d", i), Spec: s, State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
+			for k := range pieces {
+				c := &store.Job{ID: fmt.Sprintf("fan%03d-%03d", i, k), Spec: s, State: contract.StateQueued, Queued: t0, WaitingSince: t0,
+					Revision: 1, Parent: p.ID, Piece: fmt.Sprintf("p%03d", k)}
+				if k < finished {
+					c.State, c.Attempt, c.FinishedAt = contract.StateSucceeded, 1, tptr(t0.Add(-100*time.Hour))
+				}
+				p.Children = append(p.Children, c.ID)
+				if err := tx.PutJob(c); err != nil {
+					return err
+				}
+			}
+			if err := tx.PutJob(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.open()
+	checkinsDuring(e, "view", func() error {
+		v, err := e.q.View(e.ctx)
+		for _, j := range v.Jobs {
+			if j.ID == "fan000" && j.Reason != fmt.Sprintf("%d/%d pieces accepted", finished, pieces) {
+				return fmt.Errorf("fan-out reason %q", j.Reason)
+			}
+		}
+		return err
+	})
 }

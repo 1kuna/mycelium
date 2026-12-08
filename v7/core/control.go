@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -81,26 +82,35 @@ func (q *Queue) cancellation(j *store.Job) contract.Cancellation {
 // hold a machine, "confirmed" once all are proven released, and
 // "not_applicable" when it never ran.
 func (q *Queue) release(j *store.Job) string {
-	ran := j.Attempt > 0
 	for _, a := range q.attempts {
-		if a.Ref.Job == j.ID {
+		if a.Ref.Job == j.ID || slices.Contains(j.Children, a.Ref.Job) {
 			return "pending"
 		}
 	}
-	for _, id := range j.Children {
-		if c := q.lookup(id); c != nil {
-			switch q.release(c) {
-			case "pending":
-				return "pending"
-			case "confirmed":
-				ran = true
-			}
-		}
-	}
-	if ran {
+	if q.ran(j) {
 		return "confirmed"
 	}
 	return "not_applicable"
+}
+
+// ran reports whether a job or any of its pieces ever started. A live
+// fan-out's finished pieces are tallied in memory; a finished fan-out's
+// pieces are all finished, and only their rows remember them.
+func (q *Queue) ran(j *store.Job) bool {
+	t, tallied := q.pieces[j.ID]
+	if j.Attempt > 0 || t.ran {
+		return true
+	}
+	for _, id := range j.Children {
+		c := q.jobs[id]
+		if c == nil && !tallied {
+			c = q.storedJob(id)
+		}
+		if c != nil && c.Attempt > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Pause pauses a queued job, or with Yield stops a running one through the
