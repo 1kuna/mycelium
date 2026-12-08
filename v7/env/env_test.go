@@ -261,6 +261,12 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
 		t.Fatalf("a qualified variant was checked again: %v", err)
 	}
+	// An extension check job (Recheck) runs the check again all the same.
+	recheck := req
+	recheck.Recheck = true
+	if _, err := c.Prepare(t.Context(), recheck); err != nil || checks() != 2 {
+		t.Fatalf("an explicit check did not run again: %v %d", err, checks())
+	}
 	// The driver changes: the old check no longer counts; Prepare rechecks.
 	inv.Devices[1].Fingerprint = "driver-b"
 	if slices.Contains(c.Ready(inv), qualified) {
@@ -268,7 +274,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	}
 	logs := &bytes.Buffer{}
 	req.Devices, req.Logs = []contract.Device{inv.Devices[1]}, logs
-	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 2 || !strings.Contains(logs.String(), "fingerprint changed on fake:1") {
+	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 3 || !strings.Contains(logs.String(), "fingerprint changed on fake:1") {
 		t.Fatalf("no automatic requalification: %v %d %q", err, checks(), logs)
 	}
 	if !slices.Contains(c.Ready(inv), qualified) {
@@ -276,7 +282,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	}
 	// Eviction takes the check with the environment.
 	key := RecipeKey(withExtensionFiles(v.Environments["tools"], x))
-	for range 3 {
+	for range 4 {
 		c.Release(key)
 	}
 	if err := c.Remove(t.Context(), key); err != nil {
@@ -285,7 +291,7 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	if ready := c.Ready(inv); slices.Contains(ready, qualified) || slices.Contains(ready, key) {
 		t.Fatalf("evicted environment still ready: %v", ready)
 	}
-	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 3 {
+	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 4 {
 		t.Fatalf("eviction did not lead to rebuild and recheck: %v", err)
 	}
 }

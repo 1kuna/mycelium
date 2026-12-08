@@ -100,6 +100,9 @@ type v7ExportSummary struct {
 	// Unfinished jobs whose frozen lock files could not be read: v7 cannot
 	// compile their environment, so a non-empty list blocks the cutover.
 	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable,omitempty"`
+	// Extensions (name@version) whose frozen files could not be read: v7
+	// cannot run them, so a non-empty list blocks the cutover.
+	ExtensionsUnreadable []string `json:"extensions_unreadable,omitempty"`
 	Family                int      `json:"fan_out_family"` // older pieces or parents exported with their fan-out
 	// What r6.77 answers the cutover's planned drain of MYCE_EXPORT_DRAIN:
 	// a refusal leaves the fleet partly drained, so any blocks the cutover.
@@ -263,8 +266,10 @@ func TestV7Export(t *testing.T) {
 		sum.Machines++
 	}
 
-	for _, digest := range slices.Sorted(maps.Keys(q.s.Extensions)) {
-		e := q.s.Extensions[digest]
+	// r6.77 keys its registry by name@version; the line carries the
+	// extension's own digest, which jobs name in extension_digest.
+	for _, key := range slices.Sorted(maps.Keys(q.s.Extensions)) {
+		e := q.s.Extensions[key]
 		name(e.Assets)
 		if e.FilesRef != nil {
 			dumped[e.FilesRef.SHA256] = true
@@ -277,7 +282,14 @@ func TestV7Export(t *testing.T) {
 				}
 			}
 		}
-		emit(map[string]any{"kind": "extension", "digest": digest, "extension": e})
+		// v7 runs an extension from its inline files: put the frozen
+		// bundles back, read and verified by r6.77's own hydrate.
+		if inline, ok := v7ExtensionFiles(q, store, e); ok {
+			e = inline
+		} else {
+			sum.ExtensionsUnreadable = append(sum.ExtensionsUnreadable, key)
+		}
+		emit(map[string]any{"kind": "extension", "digest": e.Digest, "extension": e})
 		sum.Extensions++
 	}
 
@@ -509,6 +521,36 @@ func v7RecipeFiles(q *Queue, store string, j *Job) (map[string][]byte, bool) {
 		return r.Files, true
 	}
 	return nil, false
+}
+
+// v7ExtensionFiles returns e with its frozen files and its recipes' files
+// inline, the form v7 stores and runs. Each bundle's bytes come from store,
+// the live r6.77 file store, over the export copy's stand-in; r6.77's
+// hydrate checks the extension bundle against e.Digest and each recipe's
+// against its ref. The registry entry itself is left as it is.
+func v7ExtensionFiles(q *Queue, store string, e Extension) (Extension, bool) {
+	if q.files == nil {
+		return e, false
+	}
+	e.Variants = slices.Clone(e.Variants)
+	for i := range e.Variants {
+		e.Variants[i].Environments = maps.Clone(e.Variants[i].Environments)
+	}
+	refs := []*FileRef{e.FilesRef}
+	for _, v := range e.Variants {
+		for _, r := range v.Environments {
+			refs = append(refs, r.FilesRef)
+		}
+	}
+	for _, ref := range refs {
+		if ref != nil && v7RealBytes(q.files, store, *ref) != nil {
+			return e, false
+		}
+	}
+	if q.files.hydrateExtension(&e) != nil {
+		return e, false
+	}
+	return e, true
 }
 
 // v7RealBytes copies ref's bytes from the live r6.77 store over the export

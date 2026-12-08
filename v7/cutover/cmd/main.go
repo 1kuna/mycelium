@@ -105,6 +105,9 @@ type summary struct {
 	// Unfinished jobs whose frozen lock files r6.77's hydrate could not read
 	// or verify: v7 cannot compile their environment.
 	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable"`
+	// Extensions (name@version) whose frozen files r6.77's hydrate could
+	// not read or verify: v7 runs an extension from its inline files.
+	ExtensionsUnreadable []string `json:"extensions_unreadable"`
 	// Hosts r6.77 refuses to drain for the cutover (the export's
 	// MYCE_EXPORT_DRAIN plan): the drain would stop partway.
 	DrainRefusals []struct {
@@ -212,6 +215,12 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 	}
 	if len(sum.EnvironmentUnreadable) > 0 {
 		bad = append(bad, "frozen environments unreadable")
+	}
+	for _, x := range sum.ExtensionsUnreadable {
+		fmt.Printf("extension %s: r6.77 could not read its frozen files; restore them in r6.77's store, then run again\n", x)
+	}
+	if len(sum.ExtensionsUnreadable) > 0 {
+		bad = append(bad, "frozen extensions unreadable")
 	}
 	if len(rep.Requeued) > 0 {
 		fmt.Printf("requeued from running (with their accepted checkpoint): %s\n", strings.Join(rep.Requeued, " "))

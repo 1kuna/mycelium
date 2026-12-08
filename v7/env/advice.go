@@ -163,13 +163,19 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 	k := m.Inventory.Kind
 	var device uint64
 	cards := 0
+	pin := "" // a pinned device, as the planner reads it (core: Variant.PinDevice)
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		pin = s.Needs.GPU.Devices[0]
+	}
 	for _, d := range m.Inventory.Devices {
-		if d.Platform == v.Target.Platform && d.Fault == "" && m.DevicesOff[d.ID] == "" {
+		if d.Platform == v.Target.Platform && d.Fault == "" && m.DevicesOff[d.ID] == "" && (pin == "" || d.ID == pin) {
 			cards++
 			device = max(device, d.MemoryBytes)
 		}
 	}
 	switch {
+	case pin != "" && v.Target.Platform != "cpu" && cards == 0:
+		return false, "no usable device " + pin
 	case v.Target.OS != "" && v.Target.OS != k.OS || v.Target.Arch != "" && v.Target.Arch != k.Arch:
 		return false, "variant targets " + v.Target.OS + "/" + v.Target.Arch + "; machine is " + k.OS + "/" + k.Arch
 	case v.Target.Platform != "cpu" && cards < max(1, v.Cards):

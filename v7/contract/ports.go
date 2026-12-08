@@ -34,6 +34,7 @@ type Queue interface {
 	// Extensions and receivers.
 	AddExtension(ctx context.Context, e Extension) (ExtensionRegistration, error)
 	Extension(ctx context.Context, digest string) (Extension, error)
+	Extensions(ctx context.Context) ([]Extension, error)
 	SetReceiver(ctx context.Context, project, name string, r Receiver) error
 	Receiver(ctx context.Context, project, name string) (Receiver, error)
 
@@ -309,10 +310,12 @@ type EnvRequest struct {
 	Recipe          EnvironmentRecipe
 	Target          ExecutionTarget
 	Extension       *Extension
-	Check           bool     // run the variant's check (qualification) after building
-	Devices         []Device // only these cards (#2832)
-	HostFingerprint string   // a CPU variant's check requalifies when it changes
-	Args            []string // an extension's job arguments
+	Check           bool          // run the variant's check (qualification) after building
+	Recheck         bool          // run the check even when a passed one is recorded (an extension check job)
+	CheckTimeout    time.Duration // bounds the check command itself; 0 = none
+	Devices         []Device      // only these cards (#2832)
+	HostFingerprint string        // a CPU variant's check requalifies when it changes
+	Args            []string      // an extension's job arguments
 	Logs            io.Writer
 }
 

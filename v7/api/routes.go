@@ -31,6 +31,7 @@ func (s *server) routes() {
 	s.advice(contract.RoutePortability, s.o.Portability)
 	m.HandleFunc(contract.RouteExtensionAdd, s.addExtension)
 	m.HandleFunc(contract.RouteExtensionGet, s.extension)
+	m.HandleFunc(contract.RouteExtensions, s.extensions)
 	m.HandleFunc(contract.RouteReceiver, s.receiver)
 
 	// The file store owns every /api/files/ route: its bytes, its floor,
@@ -333,6 +334,15 @@ func (s *server) extension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, e)
+}
+
+func (s *server) extensions(w http.ResponseWriter, r *http.Request) {
+	list, err := s.q.Extensions(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	reply(w, list)
 }
 
 // receiver registers a project's completion receiver after a canary POST

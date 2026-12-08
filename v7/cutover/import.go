@@ -565,11 +565,12 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) err
 		}
 		return tx.PutMachine(m)
 	case "extension":
-		if l.Extension == nil {
-			return errors.New("no extension")
+		// The extension carries its own digest. The line's "digest" is
+		// r6.77's registry key (name@version), never the identity.
+		if l.Extension == nil || l.Extension.Digest == "" {
+			return errors.New("no extension or extension digest")
 		}
 		e := *l.Extension
-		e.Digest = l.Digest
 		files := extensionFiles(e)
 		see(files...)
 		hold(rep, Holder{Use: UseExtension}, files...)

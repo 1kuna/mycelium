@@ -494,6 +494,10 @@ func (q *Queue) work(j *store.Job) contract.WorkKey {
 			s = p.Spec
 		}
 	}
+	if s.ExtensionDigest != "" && len(s.ExtensionCheck) > 0 {
+		// A check measures the check, not the extension's work.
+		return contract.WorkKey("extension-check:" + s.ExtensionDigest)
+	}
 	if s.ExtensionDigest != "" {
 		return contract.WorkKey("extension:" + s.ExtensionDigest)
 	}

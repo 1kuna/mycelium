@@ -496,7 +496,7 @@ func neededFiles(lines []dryLine) map[string][]string {
 			byID[l.ID] = l
 		case "extension":
 			if l.Extension != nil {
-				exts[l.Digest] = *l.Extension
+				exts[l.Extension.Digest] = *l.Extension
 			}
 		}
 	}

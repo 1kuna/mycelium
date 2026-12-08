@@ -493,7 +493,12 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	}
 	id := checkID(x.Digest, key, devices, r.HostFingerprint)
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
-	if _, err := os.Stat(recorded); err == nil {
+	if r.Recheck {
+		// An explicit check revokes the recorded pass before it runs.
+		if err := os.Remove(recorded); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	} else if _, err := os.Stat(recorded); err == nil {
 		return nil
 	}
 	if changed := c.changedDevices(act.Dir, x.Digest, key, devices); len(changed) > 0 {
@@ -523,6 +528,11 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	env["MYCE_CHECK_INPUT"], env["MYCE_CHECK_OUTPUT"], env["MYCE_CHECK_WORK"] = filepath.Join(extDir, b.Input), filepath.Join(work, "actual"), work
 	argv := expand(v.Check, extDir, map[string]contract.Activation{v.Execution.Main.Environment: act})
 	fmt.Fprintf(logs, "qualifying %s: %s\n", x.Name, strings.Join(argv, " "))
+	if r.CheckTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
+		defer cancel()
+	}
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, false, logs, ""); err != nil {
 		return fmt.Errorf("qualification check failed: %w", err)
 	}
