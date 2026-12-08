@@ -148,7 +148,8 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
-		Ready: s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
+		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
+		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
 	}
 	if !v.Ready {
 		v.Upstream = q.producer(j)

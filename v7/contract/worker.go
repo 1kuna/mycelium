@@ -24,7 +24,7 @@ type Checkin struct {
 	Version         string          `json:"version"`
 	Inventory       *Inventory      `json:"inventory,omitempty"` // sent when changed and on the first check-in
 	Sample          Sample          `json:"sample"`              // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
-	Ready           []string        `json:"ready,omitempty"`     // prepared environment keys and qualified variant keys
+	Ready           []string        `json:"ready,omitempty"`     // prepared environment keys, qualified and failed variant keys
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 }

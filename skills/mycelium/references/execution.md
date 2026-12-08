@@ -49,7 +49,11 @@ itself.
 `myce extension check --gpu PLATFORM --device N --digest SHA256 NAME@VERSION`
 runs an exact-digest check on the worker. From elsewhere, submit the useful
 job with `extension: NAME@VERSION` and `extension_digest`; the queue checks the
-target first. Put generated files in `MYCE_EXTENSION_CACHE`.
+target first. A failed check runs once per machine: the job then moves to
+another machine or waits as `cant_run_anywhere` naming the failed check. Fix
+the extension or the machine, then run `myce extension check` to decide it
+again (a new digest or a driver change also does). Put generated files in
+`MYCE_EXTENSION_CACHE`.
 
 ## Ephemeral worker data
 

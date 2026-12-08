@@ -197,6 +197,18 @@ func ReadyKey(v Variant) string {
 	return "qualified:" + v.Extension + "/" + VariantKey(v)
 }
 
+// FailedKey is the Ready entry a machine reports while an extension
+// variant's qualification check has failed there under the current device
+// and host fingerprints, and "" for a variant that needs no qualification.
+// The route is unqualified: a fingerprint change, a new digest or an
+// explicit `myce extension check` decides it again (#2913).
+func FailedKey(v Variant) string {
+	if v.Extension == "" {
+		return ""
+	}
+	return "check_failed:" + v.Extension + "/" + VariantKey(v)
+}
+
 // Prepared reports a variant that needs no environment build or
 // qualification check on a machine whose Ready list is ready.
 func Prepared(v Variant, ready []string) bool {
@@ -273,7 +285,7 @@ type MachineView struct {
 	Off        string            // non-empty: operator maintenance reason (whole host)
 	DevicesOff map[string]string // device ID -> reason
 	Lending    bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
-	Ready      []string          // prepared environment keys and qualified extension variant keys
+	Ready      []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
 	Cached     []string          // input cache keys present
 	Running    []RunningAttempt
 	Reserve    uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.KeepBytes
@@ -326,6 +338,8 @@ type JobView struct {
 	Running         *RunningAttempt
 	Estimates       map[RouteKey]Estimate // filled by core from the Estimator
 	Reason          *Reason               // set by core for paused / needs_you; planner keeps it
+	Extension       string                // the extension as submitted (name@version), named when its check fails
+	Recheck         bool                  // `myce extension check`: runs the check even where it failed
 }
 
 type RouteKey struct {
