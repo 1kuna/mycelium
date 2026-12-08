@@ -110,7 +110,9 @@ reports or is confirmed gone.
 
 ## Idle slot-hours while compatible work waited
 
-`myce status --sections idle` covers the last 168 hours. `idle.slots` gives each
+`myce status --sections idle` covers the last 168 hours, kept by the hour in a
+small file beside the queue database. A crash loses at most the current hour,
+which then reads as unknown. `idle.slots` gives each
 accelerator and CPU pool hours `busy`, `busy_with_work_waiting`,
 `idle_with_work_waiting`, `idle_no_demand`, `held` and `unknown`. A slot is
 idle while work waits when it has room and a job that could use it doesn't
