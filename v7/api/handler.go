@@ -42,10 +42,11 @@ type Options struct {
 	NotifyAllow []string // --notify-allow: host names, addresses and CIDRs a receiver may use besides public HTTPS
 }
 
-// maxBody bounds one request body, which is decoded whole in memory. It
+// maxBody bounds one request body the handler decodes whole in memory. It
 // keeps one request from exhausting the queue's memory; inline extension
 // and environment files above it travel through the file store
-// (files_ref) instead.
+// (files_ref) instead. Streamed bodies (tus PATCH) never pass through it:
+// package files writes them to disk as they arrive.
 const maxBody = 64 << 20
 
 // Handler serves every route. q is the queue authority, b the file store.
@@ -90,9 +91,6 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/workers/") && r.Header.Get(contract.WorkerProtocolHeader) != contract.WorkerProtocol {
 		fail(w, refusal(http.StatusUpgradeRequired, "worker_protocol_mismatch"))
 		return
-	}
-	if r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 	}
 	if !slices.Contains(untracked, pattern) && r.URL.Path != contract.RouteArtifact[len("GET "):] {
 		done := s.prog.begin()
@@ -181,7 +179,7 @@ func (p *progress) read() contract.QueueProgress {
 
 // readBody reads the whole body, answering the size refusal itself.
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	data, err := io.ReadAll(r.Body)
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):

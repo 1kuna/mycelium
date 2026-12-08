@@ -517,3 +517,39 @@ func TestImportedFinishedFanOutConfirmsRelease(t *testing.T) {
 		t.Fatalf("release %+v, want confirmed", c)
 	}
 }
+
+// Only a production window r6.77 generated moves by the time since the
+// snapshot. A caller's absolute start_by, which the export keeps in the
+// spec, binds at its original time.
+func TestImportMovesOnlyRelativeStartWindows(t *testing.T) {
+	job := func(id, spec string) string {
+		return `{"kind":"job","id":"` + id + `","spec":{"name":"serve","project":"proj","priority":"production","class":"production","run":{"command":["serve"]},"needs":{"platform":{},"memory_gb":0},"resumable":false` + spec + `},"state":"queued","queued":"2026-12-08T10:59:00Z","start_by":"2026-12-08T13:00:00Z"}`
+	}
+	dump := strings.Join([]string{
+		`{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`,
+		job("absolut1", `,"start_by":"2026-12-08T13:00:00Z"`),
+		job("relativ1", ""),
+	}, "\n") + "\n"
+	out := filepath.Join(t.TempDir(), "dump.jsonl")
+	os.WriteFile(out, []byte(dump), 0o600)
+	db := filepath.Join(t.TempDir(), "queue.db")
+	// Two minutes after the snapshot.
+	if _, err := Import(out, db, contract.NewFakeClock(time.Date(2026, 12, 8, 11, 2, 0, 0, time.UTC))); err != nil {
+		t.Fatal(err)
+	}
+	d, err := store.Open(db, contract.NewFakeClock(importAt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	deadline := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+	for id, want := range map[string]time.Time{"absolut1": deadline, "relativ1": deadline.Add(2 * time.Minute)} {
+		var j *store.Job
+		if err := d.Read(func(tx *store.Tx) (err error) { j, err = tx.Job(id); return err }); err != nil {
+			t.Fatal(err)
+		}
+		if j.StartBy == nil || !j.StartBy.Equal(want) {
+			t.Errorf("%s start_by %v, want %v", id, j.StartBy, want)
+		}
+	}
+}

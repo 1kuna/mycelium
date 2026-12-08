@@ -309,7 +309,7 @@ func (c *Clock) Handler() http.Handler {
 			Seconds float64 `json:"seconds"`
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if json.NewDecoder(r.Body).Decode(&req) != nil || math.IsNaN(req.Seconds) || req.Seconds <= 0 || req.Seconds > maxAdvance.Seconds() {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req) != nil || math.IsNaN(req.Seconds) || req.Seconds <= 0 || req.Seconds > maxAdvance.Seconds() {
 			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(contract.APIError{Code: contract.CodeRequestInvalid, Message: "seconds must be positive and at most 90 days"})
 			return

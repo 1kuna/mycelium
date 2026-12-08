@@ -595,8 +595,16 @@ func v7Job(j *Job, at time.Time, sum *v7ExportSummary) (map[string]any, Spec) {
 		}
 	}
 	if d := j.Dependency; d != nil {
-		line["dependency"] = map[string]any{"state": d.State,
+		dep := map[string]any{"state": d.State,
 			"execution": map[string]any{"id": d.Execution.ID, "attempt": d.Execution.Attempt}, "files": d.Files}
+		if len(d.Inputs) > 0 {
+			// A ready edge binds a producer's NAS-published output by path
+			// (r6.77's output_files), and r6.77's worker stages it from the
+			// NAS. v7 stages only digest-backed files: the import reports a
+			// job that needs one as a retired format.
+			dep["inputs"] = d.Inputs
+		}
+		line["dependency"] = dep
 	}
 	if attempt, cp := v7AcceptedCheckpoint(j); cp != nil {
 		// r6.77's manifest names its generation.json among the files; v7
@@ -962,6 +970,27 @@ func TestV7ExportJob(t *testing.T) {
 		if got, _ := line["nas_delivery"].(bool); got != c.want {
 			t.Errorf("%s: nas_delivery %v, want %v", c.j.ID, got, c.want)
 		}
+	}
+
+	// A ready after: edge carries every input it bound: digest-backed files
+	// and the producer's NAS-published outputs, which r6.77 bound by path.
+	readyAt := at.Add(-time.Minute)
+	bound := &Job{ID: "stage001", State: "paused", Queued: at.Add(-time.Hour),
+		Spec: Spec{Name: "stage", Project: "proj", Priority: "production", After: &PieceDependency{Job: "up", Outputs: map[string]string{"in.bin": "clean.bin", "w.pt": "w.pt"}}},
+		Dependency: &PieceBinding{Job: "up", State: "ready", Execution: Execution{ID: "up", Attempt: 1}, ReadyAt: &readyAt,
+			Files: FileManifest{"w.pt": ref("c")}, Inputs: map[string]string{"in.bin": "results/up/clean.bin"}}}
+	line, _ = v7Job(bound, at, &sum)
+	data, _ = json.Marshal(line)
+	var dep struct {
+		Dependency struct {
+			State  string            `json:"state"`
+			Files  FileManifest      `json:"files"`
+			Inputs map[string]string `json:"inputs"`
+		} `json:"dependency"`
+	}
+	if err := json.Unmarshal(data, &dep); err != nil || dep.Dependency.State != "ready" || dep.Dependency.Files["w.pt"] != ref("c") ||
+		dep.Dependency.Inputs["in.bin"] != "results/up/clean.bin" {
+		t.Errorf("ready binding line %s: %v", data, err)
 	}
 
 	// A grouped child from an earlier release carries every piece it ran,
