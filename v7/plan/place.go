@@ -80,7 +80,7 @@ func (p *pass) place(j *job) {
 		}
 		until, g := b.start, endedBy(b.start)
 		if !b.known {
-			until, g = p.soon(b.m), func(h *holder) bool { return h.ends }
+			until, g = p.soon(b.m), b.m.awaited(b)
 		}
 		p.head(j, b, contract.ReasonWaitingForRoom, until, b.known, g, short(b))
 		return
@@ -271,23 +271,12 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 				cands, causes = append(cands, h), append(causes, c)
 			}
 		}
-		order := stopOrder(cands)
-		chosen := map[*holder]bool{}
-		g := func(h *holder) bool { return pending(h) || chosen[h] }
-		for _, h := range order {
-			chosen[h] = true
-		}
-		if _, ok := r.m.fit(r, g); !ok {
+		victims, ok := r.m.release(r, pending, stopOrder(cands))
+		if !ok {
 			continue
 		}
-		clear(chosen)
-		o := &option{r: r}
-		for _, h := range order {
-			if _, ok := r.m.fit(r, g); ok {
-				break
-			}
-			chosen[h] = true
-			o.victims = append(o.victims, h)
+		o := &option{r: r, victims: victims}
+		for _, h := range victims {
 			o.causes = append(o.causes, causes[slices.Index(cands, h)])
 			o.cost += p.moveCost(h)
 		}

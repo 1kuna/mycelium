@@ -161,7 +161,7 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 			r.devices, _ = m.fit(r, g)
 			until, known = want[0].Until, false
 		case !r.known:
-			until, g = p.soon(m), func(h *holder) bool { return h.ends }
+			until, g = p.soon(m), m.awaited(r)
 		}
 		f := m.fenceFor(r, until, known, g)
 		if slices.Equal(outFences(m, f), want) {

@@ -59,11 +59,17 @@ func (r *route) need(cards []string) map[string]int64 {
 // endsBy reports that the route, started at start, ends before until even
 // at its duration's upper bound.
 func (r *route) endsBy(start, until time.Time) bool {
+	end, ok := r.upper(start)
+	return ok && !end.After(until)
+}
+
+// upper is the route's end, started at start, at its duration's upper bound.
+func (r *route) upper(start time.Time) (time.Time, bool) {
 	e := r.est
 	if e.Duration == contract.Unknown || e.Spread == contract.Unknown || e.Setup == contract.Unknown {
-		return false
+		return time.Time{}, false
 	}
-	return !start.Add(e.Setup + e.Duration + e.Spread).After(until)
+	return start.Add(e.Setup + e.Duration + e.Spread), true
 }
 
 // routes evaluates every variant of a job on every machine.
@@ -130,6 +136,7 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 			r.block = &b
 		}
 		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" })
+		r.cands = m.uncontestedFirst(j, r.cands)
 	}
 	if m.block != nil {
 		r.block = m.block
@@ -162,6 +169,26 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 		}
 	}
 	return r
+}
+
+// uncontestedFirst orders cards so the ones fewer higher-ranked heads here
+// can use come first: lower-ranked work leaves heads the cards they need
+// when another card serves it as well.
+func (m *machine) uncontestedFirst(j *job, cands []*device) []*device {
+	if len(m.fences) == 0 || len(cands) < 2 {
+		return cands
+	}
+	heads := func(d *device) int {
+		n := 0
+		for _, f := range m.fences {
+			if f.head.rank.compare(j.rank) < 0 && slices.Contains(f.r.cands, d) {
+				n++
+			}
+		}
+		return n
+	}
+	slices.SortStableFunc(cands, func(a, b *device) int { return cmp.Compare(heads(a), heads(b)) })
+	return cands
 }
 
 func (r *route) startOr(t time.Time) time.Time {
