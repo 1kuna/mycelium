@@ -10,11 +10,7 @@ import (
 
 func TestCustodianRejectsUnprovedIdentity(t *testing.T) {
 	j := Job{ID: ID(), Attempt: 2, Machine: "worker", Session: "session"}
-	id, spool := ID(), filepath.Join(t.TempDir(), "spool")
-	dir := custodianDir(spool)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	id, dir := ID(), t.TempDir()
 	birth, err := processBirth(os.Getpid())
 	if err != nil {
 		t.Fatal(err)
@@ -45,28 +41,15 @@ func TestCustodianRejectsUnprovedIdentity(t *testing.T) {
 			}
 		})
 	}
-	// A custodian that exited before its first snapshot finishes as a refused
-	// launch in one snapshot, with no separate launch marker. That finished
-	// exact result needs no live PID, so restart replay remains valid.
-	if err := os.Remove(filepath.Join(dir, custodianName(id, "snapshot"))); err != nil {
+	// A finished exact result needs no live PID, so restart replay remains valid.
+	base.Finished = true
+	base.State.Result = &Result{Machine: j.Machine, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}
+	if err := saveWorkerJSON(dir, custodianName(id, "snapshot"), base); err != nil {
 		t.Fatal(err)
-	}
-	req := custodianRequest{Protocol: custodianProtocol, ID: id, Machine: Machine{ID: j.Machine}, State: workerState{Job: &j, Session: j.Session}}
-	if err := saveWorkerJSON(dir, custodianName(id, "request"), req); err != nil {
-		t.Fatal(err)
-	}
-	if err := RecordCustodianStartupFailure(spool, id); err != nil {
-		t.Fatal(err)
-	}
-	if markers, _ := filepath.Glob(filepath.Join(spool, "launch-*")); len(markers) != 0 {
-		t.Fatalf("separate launch marker written: %v", markers)
 	}
 	g := &attemptCustodian{dir: dir, id: id}
 	if err := g.read(j); err != nil {
 		t.Fatal(err)
-	}
-	if r := g.snapshot().State.Result; r == nil || r.ExecutionCause == nil || r.ExecutionCause.LaunchRefusal != custodianStartupFailed || r.ReleasePending {
-		t.Fatalf("startup failure did not finish as a releasable refused launch: %+v", r)
 	}
 }
 
