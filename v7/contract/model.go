@@ -211,6 +211,16 @@ func VariantKey(v Variant) string {
 	return v.Target.OS + "/" + v.Target.Arch + "/" + v.Target.Platform + "/" + itoa(v.Cards)
 }
 
+// VariantKeyOn is the variant key of v as it runs on a machine of kind k,
+// its target's empty OS and arch filled from k. Learning records every
+// attempt's history and looks every route up under this key, so the same
+// work on the same machine finds its history whether its entry named the
+// OS and arch or left them to the machine.
+func VariantKeyOn(v Variant, k MachineKind) string {
+	v.Target = v.Target.On(k)
+	return VariantKey(v)
+}
+
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
 	Duration time.Duration `json:"duration"`  // decayed mean of accepted run time; Unknown with no history

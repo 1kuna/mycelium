@@ -21,6 +21,7 @@ import (
 	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
+	"mycelium/v7/learn"
 	"mycelium/v7/store"
 )
 
@@ -629,5 +630,45 @@ func TestImportedPiecesOfAPausedFanOutStayPaused(t *testing.T) {
 	}
 	if len(granted) == 0 {
 		t.Fatalf("no piece started after the parent resumed")
+	}
+}
+
+// Imported r6.77 observations are found the way live history is: the export
+// keys an XPU attempt as its machine's OS and arch, and a v7 job of the same
+// work whose entry names no OS or arch, planned on that machine, reads the
+// imported peaks instead of taking the whole host as a first run.
+func TestImportedObservationsAreFound(t *testing.T) {
+	clock := contract.NewFakeClock(importAt)
+	header := `{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`
+	kind := `{"os":"linux","arch":"amd64","platforms":["cpu","xpu"],"memory_layout":"discrete"}`
+	machine := `{"kind":"machine","id":"xpu-box","inventory":{"kind":` + kind + `,"logical_cpus":24,"ram_bytes":68719476736,"devices":[{"id":"xpu:0","platform":"xpu","memory_bytes":25769803776}],"fingerprint":"hw"},"role":"node"}`
+	obs := `{"kind":"observation","observation":{"job":"old01","work":"command:serve","variant":"linux/amd64/xpu/1","machine":"xpu-box","platform":` + kind +
+		`,"fingerprint":"hw","at":"2026-12-08T10:00:00Z","outcome":"accepted","run":60000000000,"peaks":{"ram":{"bytes":2147483648,"clean":true},"card":{"bytes":6442450944,"clean":true}}}}`
+	dump := filepath.Join(t.TempDir(), "dump.jsonl")
+	os.WriteFile(dump, []byte(header+"\n"+machine+"\n"+obs+"\n"), 0o600)
+	db := filepath.Join(t.TempDir(), "queue.db")
+	if _, err := Import(dump, db, clock); err != nil {
+		t.Fatal(err)
+	}
+	var est contract.Estimator
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
+		LegacyFingerprint: author.LegacyFingerprint, FileRetention: core.DefaultFileRetention,
+		Learn: func(o []contract.Observation, now time.Time) contract.Estimator {
+			est = learn.Build(o, now)
+			return est
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if err := q.Tick(context.Background()); err != nil || est == nil {
+		t.Fatalf("no estimator after a plan pass: %v", err)
+	}
+	var live contract.Inventory
+	json.Unmarshal([]byte(`{"kind":`+kind+`}`), &live)
+	m := contract.MachineView{ID: "xpu-box", Inventory: live}
+	anyOS := contract.Variant{Target: contract.ExecutionTarget{Platform: "xpu"}, Cards: 1}
+	if e := est.Estimate("new01", "command:serve", anyOS, m); e.PeakHost != 2*(1<<30) || e.PeakCard != 6*(1<<30) || e.Duration != time.Minute {
+		t.Fatalf("estimate from the imported attempt: host %d, card %d, run %v", e.PeakHost, e.PeakCard, e.Duration)
 	}
 }

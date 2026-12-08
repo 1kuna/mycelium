@@ -721,7 +721,8 @@ func v7Observation(q *Queue, j *Job, a AttemptOutcome) (map[string]any, bool) {
 		o["platform"], o["fingerprint"] = inv["kind"], inv["fingerprint"]
 	}
 	// The variant key is os/arch/platform/cards: the attempt's machine and
-	// the platform of the cards it was placed on (cpu with none).
+	// the platform of the cards it was placed on (cpu with none), which is
+	// contract.VariantKeyOn, the key v7 records and looks history up under.
 	if m := q.s.Machines[a.Machine]; m != nil && m.CapabilityProfile != nil && a.Placement != nil {
 		platform := "cpu"
 		for _, id := range a.Placement.Devices {
@@ -784,7 +785,14 @@ func v7Inventory(m *Machine) map[string]any {
 	kind := map[string]any{"platforms": []string{"cpu"}}
 	inv := map[string]any{"kind": kind, "fingerprint": m.ExtensionFingerprint}
 	if p := m.CapabilityProfile; p != nil {
-		kind["os"], kind["arch"], kind["memory_layout"] = p.OS, p.Arch, p.MemoryLayout
+		// r6.77 names a card's own memory "separate"; v7 names it "discrete".
+		// Learning keys peaks by layout, so an imported peak must carry the
+		// name the machine's v7 worker reports.
+		layout := p.MemoryLayout
+		if layout == "separate" {
+			layout = "discrete"
+		}
+		kind["os"], kind["arch"], kind["memory_layout"] = p.OS, p.Arch, layout
 		inv["logical_cpus"], inv["ram_bytes"] = p.LogicalCPUs, p.SystemMemoryBytes
 	}
 	platforms := []string{"cpu"}
@@ -1008,6 +1016,27 @@ func TestV7ExportJob(t *testing.T) {
 	if err := json.Unmarshal(data, &batch); err != nil || batch.Parent != "fanout01" || batch.Piece != "" ||
 		len(batch.Pieces) != 2 || batch.Pieces[0].Key != "a" || batch.Pieces[0].Args[0] != "--a" || batch.Pieces[1].Key != "b" {
 		t.Errorf("grouped child line %s: %v", data, err)
+	}
+
+	// An attempt's observation is keyed as v7 keys history for the same work
+	// on the same machine: the machine's OS and arch, the platform of its
+	// cards, and v7's name for a card's own memory.
+	xm := &Machine{CapabilityProfile: &CapabilityProfile{OS: "linux", Arch: "amd64", MemoryLayout: "separate"},
+		Devices: []MachineDevice{{ID: "0", Platform: "xpu"}}}
+	xq := &Queue{}
+	xq.s.Machines = map[string]*Machine{"xpu01": xm}
+	ended := done
+	obs, ok := v7Observation(xq, failed, AttemptOutcome{Attempt: 1, Machine: "xpu01", State: "succeeded", EndedAt: ended,
+		Placement: &PlacementDecision{Devices: []string{"0"}}})
+	odata, _ := json.Marshal(obs)
+	var o struct {
+		Variant  string `json:"variant"`
+		Platform struct {
+			Layout string `json:"memory_layout"`
+		} `json:"platform"`
+	}
+	if err := json.Unmarshal(odata, &o); err != nil || !ok || o.Variant != "linux/amd64/xpu/1" || o.Platform.Layout != "discrete" {
+		t.Errorf("observation %s (%v): want variant linux/amd64/xpu/1 on a discrete layout", odata, err)
 	}
 
 	// A frozen lock comes back from the live store's bytes, not the export
