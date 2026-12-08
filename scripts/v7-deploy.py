@@ -155,7 +155,7 @@ def deploy(cfg, skip_tests, timeout):
         before = status(cli, auth)
         if before is None:
             raise ValueError('queue status unreadable before approval')
-        expected = {m['id'] for m in before.get('hyphas') or [] if m.get('version') and m.get('state') not in WAITING}
+        expected = {m['id'] for m in before.get('hyphas') or [] if m.get('state') not in WAITING}
         approve = [cli, 'release', 'approve', '--release-manifest', str(out / 'release.json'),
                    '--release-key', str(out / 'public.pem'), '--release-url',
                    cfg['publisher_url'].rstrip('/') + '/' + version, *auth]
