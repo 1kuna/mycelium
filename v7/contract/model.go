@@ -268,6 +268,7 @@ type MachineView struct {
 
 type RunningAttempt struct {
 	Ref       AttemptRef
+	Variant   int // index into the job's variants
 	Machine   string
 	Devices   []string
 	Cores     float64

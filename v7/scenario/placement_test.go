@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
@@ -333,4 +334,83 @@ func TestIdle(t *testing.T) {
 	if st.Counts["waiting"] != 1 {
 		t.Fatalf("counts %v", st.Counts)
 	}
+}
+
+// learn runs one job of a work to its end so the queue measures it.
+func (f *fleet) learn(m *machine, s contract.Spec, run time.Duration) {
+	f.t.Helper()
+	j := f.submit(s)
+	f.until("the measured run starts", m.runsAny(j.ID))
+	m.attempt(j.ID).run = run
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func setPolicy(f *fleet, doc string) {
+	f.t.Helper()
+	var cur contract.PolicyDocument
+	if err := f.c.Call(f.ctx, http.MethodGet, "/api/policy", nil, &cur); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.c.Call(f.ctx, http.MethodPut, "/api/policy", contract.PolicyUpdate{ExpectedRevision: &cur.Revision, YAML: doc}, nil); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+const weighted = "version: 1\ntiers:\n  - {name: production, selectors: [\"*/production\"]}\n  - {name: rest, selectors: [\"*/*\"]}\nprojects:\n  heavy: {weight: 3}\n  light: {weight: 1}\n"
+
+// Rank paths (memory v2 R3, MY-70): lower-ranked work passes a fenced head
+// only when it is measured to end before the head can start, and same-tier
+// higher-ranked work moves resumable lower-ranked work once waiting has
+// cost more than the move.
+func TestRankPaths(t *testing.T) {
+	t.Run("a measured short job backfills past a head; an unmeasured one does not", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		f.learn(m, sized(command("long-work"), 40), time.Hour)
+		f.learn(m, sized(command("short-work"), 10), time.Minute)
+		holder := f.submit(keyed(sized(command("long-work"), 40), "holder"))
+		f.until("holder runs", m.runsAny(holder.ID))
+		head := f.submit(sized(class(command("head"), "deadline"), 60))
+		short := f.submit(keyed(sized(command("short-work"), 10), "short"))
+		unmeasured := f.submit(sized(command("unmeasured"), 10))
+		f.until("the short job backfills", m.runsAny(short.ID))
+		if m.runs(unmeasured.ID) || m.runs(head.ID) {
+			t.Fatalf("running %v", m.running())
+		}
+		if r := f.reason(head.ID); r != contract.ReasonWaitingForRoom {
+			t.Fatalf("head waits as %q", r)
+		}
+	})
+	t.Run("same-tier higher-ranked work moves a resumable lower-ranked job after the move's cost", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		setPolicy(f, weighted)
+		m := f.machine("cpu-a")
+		light := sized(resumable(command("light")), 60)
+		light.Project = "light"
+		lj := f.submit(light)
+		f.until("light runs", m.runsAny(lj.ID))
+		m.checkin()
+		if _, err := m.save(lj.ID, 1, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		heavy := sized(command("heavy"), 60)
+		heavy.Project = "heavy"
+		hj := f.submit(heavy)
+		f.wait(5 * time.Minute)
+		if m.stopped(lj.ID) != nil {
+			t.Fatal("moved before waiting cost more than the move")
+		}
+		f.wait(11 * time.Minute)
+		d := m.stopped(lj.ID)
+		if d == nil || d.Cause != contract.StopRank || !d.Save {
+			t.Fatalf("stop %+v", d)
+		}
+		m.exit(lj.ID, 143, nil)
+		f.until("heavy starts", m.runsAny(hj.ID))
+		if got := f.job(lj.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 0 {
+			t.Fatalf("moved job %s retries %d", got.State, got.InfrastructureRetries)
+		}
+	})
 }

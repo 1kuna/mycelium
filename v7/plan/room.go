@@ -157,8 +157,8 @@ func (p *pass) describe(m *machine, h *holder) {
 	if h.job == nil {
 		return
 	}
-	vi := p.runningVariant(h.job.v, h.a, m)
-	if vi < 0 {
+	vi := h.a.Variant
+	if vi < 0 || vi >= len(h.job.v.Variants) {
 		return
 	}
 	v := &h.job.v.Variants[vi]
@@ -176,22 +176,6 @@ func (p *pass) describe(m *machine, h *holder) {
 		// An attempt past its expected end is expected any moment.
 		h.end, h.ends = later(start.Add(e.Duration), p.now), true
 	}
-}
-
-func (p *pass) runningVariant(jv *contract.JobView, a *contract.RunningAttempt, m *machine) int {
-	platform := "cpu"
-	for _, d := range m.devices {
-		if len(a.Devices) > 0 && d.d.ID == a.Devices[0] {
-			platform = d.d.Platform
-		}
-	}
-	for i, v := range jv.Variants {
-		if v.Cards == len(a.Devices) && (v.Cards == 0 || v.Target.Platform == platform) &&
-			v.Target.OS == m.v.Inventory.Kind.OS && v.Target.Arch == m.v.Inventory.Kind.Arch {
-			return i
-		}
-	}
-	return -1
 }
 
 func later(a, b time.Time) time.Time {

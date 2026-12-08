@@ -8,6 +8,7 @@
 package scenario
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -124,6 +125,15 @@ func (f *fleet) step() {
 		if m := f.m[id]; m.online {
 			m.checkin()
 		}
+	}
+}
+
+// wait lets d pass with every machine checking in every two seconds.
+func (f *fleet) wait(d time.Duration) {
+	f.t.Helper()
+	for end := f.clock.Now().Add(d); f.clock.Now().Before(end); {
+		f.clock.Advance(time.Second)
+		f.step()
 	}
 }
 
@@ -305,7 +315,8 @@ type held struct {
 	phase  contract.AttemptPhase
 	cause  *contract.Cause
 	stop   *contract.Directive
-	foot   uint64 // RAM footprint the double reports
+	foot   uint64        // RAM footprint the double reports
+	run    time.Duration // run time its result reports; 0 = a minute
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -476,7 +487,7 @@ func (m *machine) exit(job string, code int, outputs map[string]string) error {
 	if a == nil {
 		m.f.t.Fatalf("%s holds no attempt of %s", m.id, job)
 	}
-	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true, Run: time.Minute,
+	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true, Run: cmp.Or(a.run, time.Minute),
 		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Clean: true}}}
 	switch {
 	case a.stop != nil && code != 0:
