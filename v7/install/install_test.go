@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -291,32 +292,49 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 
 	exe := filepath.Join(t.TempDir(), "myce")
 	os.WriteFile(exe, []byte("old"), 0o755)
-	restarts := 0
-	self := &Self{Running: "v7.0.0", Exe: exe, Restart: func() { restarts++ }}
+	restarted := make(chan struct{}, 2)
+	self := &Self{Running: "v7.0.0", Exe: exe}
 	q := &settings{m: map[string][]byte{}}
-	h := fleetHandler(q, self)
-	post := func() *httptest.ResponseRecorder {
-		body, _ := json.Marshal(Approval{Signed: signed, Key: pub, Origin: srv.URL + "/v7.1.0", CACert: ca, Provision: true})
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/fleet/release", bytes.NewReader(body)))
-		return rec
+	queue := httptest.NewServer(fleetHandler(q, self))
+	defer queue.Close()
+	// The restart closes every connection, the approval's included: its
+	// reply must already be whole.
+	self.Restart = func() { queue.CloseClientConnections(); restarted <- struct{}{} }
+	type result struct {
+		Code int
+		Body string
 	}
+	post := func() result {
+		body, _ := json.Marshal(Approval{Signed: signed, Key: pub, Origin: srv.URL + "/v7.1.0", CACert: ca, Provision: true})
+		resp, err := http.Post(queue.URL+"/api/fleet/release", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("approval reply cut short: %v", err)
+		}
+		return result{resp.StatusCode, string(b)}
+	}
+	stored := func() []byte { b, _ := q.Setting(context.Background(), contract.SettingRelease); return b }
 	targets := func() map[string]contract.ReleaseTarget {
 		var f contract.FleetRelease
-		json.Unmarshal(q.m[contract.SettingRelease], &f)
+		json.Unmarshal(stored(), &f)
 		return f.Targets
 	}
 
-	if rec := post(); rec.Code != 502 || q.m[contract.SettingRelease] != nil || restarts != 0 {
-		t.Fatalf("tampered artifact: %d %s, restarts %d", rec.Code, rec.Body, restarts)
+	if rec := post(); rec.Code != 502 || stored() != nil || len(restarted) != 0 {
+		t.Fatalf("tampered artifact: %d %s, restarted %d", rec.Code, rec.Body, len(restarted))
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("a refused approval touched the queue binary")
 	}
 	serve = binary
-	if rec := post(); rec.Code != 200 || restarts != 1 {
-		t.Fatalf("approval: %d %s, restarts %d", rec.Code, rec.Body, restarts)
+	if rec := post(); rec.Code != 200 || !strings.Contains(rec.Body, `"approved_version":"v7.1.0"`) {
+		t.Fatalf("approval: %d %s", rec.Code, rec.Body)
 	}
+	<-restarted
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
 		t.Fatalf("queue binary %q", b)
 	}
