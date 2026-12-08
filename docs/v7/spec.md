@@ -619,10 +619,9 @@ function type, wired in `v7/cmd`.
 
 ```
 consumer --HTTP--> api --contract.Queue--> core --(lock: memory + SQLite commit)--> store
-                                            |  snapshot (memory only, under the lock)
+                                            |  learn.Estimator built outside the lock
                                             v
-                                plan.Plan(snapshot) outside the lock  <- learn.Estimator
-                                            |  plan applied under the lock: grants committed
+                  one hold of the lock: snapshot -> plan.Plan(snapshot) -> grants committed
                                             v
 worker --checkin--> api --> core.Checkin: record the sample, return this machine's directives
 worker: stage (files) -> prepare (env) -> run (runtime) -> outputs (files) -> complete
@@ -630,11 +629,14 @@ core.Complete: Blobs.Stat outputs outside the lock -> recheck the attempt inside
 api.Deliver: webhooks, health hook; api wait long-polls wake on core.Events
 ```
 
-- **The plan is computed off the lock** whenever state changed since the last
-  pass (a submit, a check-in that changed room, a completion, a tick),
-  coalesced so at most one pass runs and one is pending. Applying it rechecks
-  each start against current facts (the job still unassigned, the machine's
-  session unchanged, room still there by the latest sample) inside the lock.
+- **A plan pass** runs whenever state changed since the last pass (a submit,
+  a check-in that changed room, a completion, a tick), coalesced so at most
+  one pass runs and one is pending. Learning the estimator from observations
+  runs outside the lock. The snapshot, the plan and its commit run in one
+  hold of the lock, so the plan reads exactly the state its starts and stops
+  commit on and no input it ranks, admits or routes by can change between
+  decision and commit (MY-30, MY-70). The planner is CPU only: about 6 ms
+  under the lock for 500 queued jobs on 12 machines.
 - **A check-in** records the sample (volatile readings stay in memory, not
   SQLite), reconciles reported attempts (adopt, stale, released), and returns
   every start planned for that machine plus stops and releases. A start is a

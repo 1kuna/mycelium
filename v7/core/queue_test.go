@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -760,15 +759,18 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 }
 
 // rankPlanner is fakePlanner in rank order (tier, then ID), with a hook
-// that runs while a pass plans, outside the queue lock.
+// that runs while a pass plans and one that edits the plan.
 type rankPlanner struct {
 	inner  *fakePlanner
 	during func(contract.Snapshot)
-	limit  bool // hold jobs whose project is at its policy limit
+	edit   func(*contract.Plan)
+	limit  bool // hold jobs whose project is at its policy limit, as the planner does
 }
 
 func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
-	p.during(s)
+	if p.during != nil {
+		p.during(s)
+	}
 	if p.limit {
 		running := map[string]int{}
 		for _, j := range s.Jobs {
@@ -787,44 +789,11 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 	slices.SortStableFunc(s.Jobs, func(a, b contract.JobView) int {
 		return cmp.Compare(s.Policy.Tier(a.Project, a.Class), s.Policy.Tier(b.Project, b.Class))
 	})
-	return p.inner.Plan(s)
-}
-
-// MY-70: a production job submitted while a pass plans an experiment onto
-// the only free machine is not overtaken by that pass's obsolete plan.
-func TestObsoletePlanNeverStartsLowerRankAheadOfProduction(t *testing.T) {
-	e := newEnv(t)
-	prod := spec("serve")
-	prod.Class = "production"
-	var mu sync.Mutex
-	var prodID string
-	var submitErr error
-	e.cfg.Planner = &rankPlanner{inner: e.planner, during: func(s contract.Snapshot) {
-		mu.Lock()
-		defer mu.Unlock()
-		if prodID == "" && submitErr == nil && len(s.Jobs) == 1 {
-			var j contract.Job
-			j, submitErr = e.q.Submit(e.ctx, contract.SubmitRequest{Spec: prod})
-			prodID = j.ID
-		}
-	}}
-	e.reopen()
-	e.checkin("m1", "s1")
-	exp := e.submit(spec("exp"))
-	e.tick()
-	e.tick()
-	mu.Lock()
-	if submitErr != nil || prodID == "" {
-		t.Fatalf("production submit during the pass: %q %v", prodID, submitErr)
+	out := p.inner.Plan(s)
+	if p.edit != nil {
+		p.edit(&out)
 	}
-	mu.Unlock()
-	d := find(e.checkin("m1", "s1"), contract.ActStart)
-	if d == nil || d.Ref.Job != prodID {
-		t.Fatalf("start %+v; production %s, experiment %s", d, prodID, exp.ID)
-	}
-	if got := e.job(exp.ID); got.State != contract.StateQueued {
-		t.Fatalf("experiment %s", got.State)
-	}
+	return out
 }
 
 // Packages core and store read time only through contract.Clock.
@@ -947,7 +916,7 @@ func TestActiveParentHoldsFinishedPieceOutputs(t *testing.T) {
 // window binds again from the grant.
 func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
 	e := newEnv(t)
-	e.cfg.Planner = &rankPlanner{inner: e.planner, during: func(contract.Snapshot) {}}
+	e.cfg.Planner = &rankPlanner{inner: e.planner}
 	e.reopen()
 	exp := spec("train")
 	exp.Resumable, exp.CheckpointPolicy = true, "local_files"
@@ -981,100 +950,6 @@ func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
 	}
 	if got := e.job(prod.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
 		t.Fatalf("a granted production job that never started: %s %s", got.State, got.DiagnosticCode)
-	}
-}
-
-// hookPlanner is fakePlanner with a hook that runs while a pass plans,
-// outside the queue lock, and one that edits the plan.
-type hookPlanner struct {
-	inner  *fakePlanner
-	during func(contract.Snapshot)
-	edit   func(*contract.Plan)
-}
-
-func (p *hookPlanner) Plan(s contract.Snapshot) contract.Plan {
-	p.during(s)
-	out := p.inner.Plan(s)
-	p.edit(&out)
-	return out
-}
-
-// The plan commit refuses a start on a device an operator took off after
-// the snapshot.
-func TestPlanCommitRefusesStartOnDeviceTakenOff(t *testing.T) {
-	e := newEnv(t)
-	var once sync.Once
-	e.cfg.Planner = &hookPlanner{inner: e.planner,
-		during: func(s contract.Snapshot) {
-			if len(s.Jobs) > 0 {
-				once.Do(func() { e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Device: "gpu0", Off: true}) })
-			}
-		},
-		edit: func(p *contract.Plan) {
-			for i := range p.Starts {
-				p.Starts[i].Devices = []string{"gpu0"}
-			}
-		}}
-	e.reopen()
-	e.checkin("m1", "s1")
-	j := e.submit(spec("x"))
-	e.tick()
-	if d := find(e.checkin("m1", "s1"), contract.ActStart); d != nil {
-		t.Fatalf("started on a device taken off: %+v", d)
-	}
-	if got := e.job(j.ID); got.State != contract.StateQueued {
-		t.Fatalf("%s", got.State)
-	}
-}
-
-// The plan commit drops a preemption whose production job was cancelled
-// after the snapshot: nothing waits for the room it would free.
-func TestPlanCommitDropsPreemptionForCancelledJob(t *testing.T) {
-	e := newEnv(t)
-	var mu sync.Mutex
-	var victim contract.AttemptRef
-	var prodID string
-	cancelled := false // this pass cancelled the production job while it planned
-	e.cfg.Planner = &hookPlanner{inner: e.planner,
-		during: func(contract.Snapshot) {
-			mu.Lock()
-			id := prodID
-			mu.Unlock()
-			if id != "" {
-				_, err := e.q.Cancel(e.ctx, id)
-				mu.Lock()
-				cancelled = err == nil
-				mu.Unlock()
-			}
-		},
-		edit: func(p *contract.Plan) {
-			mu.Lock()
-			defer mu.Unlock()
-			if cancelled {
-				cancelled = false
-				p.Stops = append(p.Stops, contract.Stop{Ref: victim, Cause: contract.StopPreempt, Save: true, Grace: time.Minute, For: prodID})
-			}
-		}}
-	e.reopen()
-	exp := spec("train")
-	exp.Resumable, exp.CheckpointPolicy = true, "local_files"
-	ej := e.submit(exp)
-	r := e.start("m1", "s1")
-	p := spec("serve")
-	p.Class = "production"
-	mu.Lock()
-	victim = r
-	mu.Unlock()
-	pj := e.submit(p)
-	mu.Lock()
-	prodID = pj.ID
-	mu.Unlock()
-	e.tick()
-	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d != nil {
-		t.Fatalf("stopped for a cancelled job: %+v", d)
-	}
-	if got := e.job(ej.ID); got.State != contract.StateRunning {
-		t.Fatalf("experiment %s", got.State)
 	}
 }
 
@@ -1157,110 +1032,6 @@ func TestRefusedSpecWaitsWithTheRefusal(t *testing.T) {
 	got := e.job(j.ID)
 	if got.Hold == nil || got.Hold.Kind != contract.ReasonCantRunAnywhere || !strings.Contains(got.Hold.Detail, "job_environment_invalid") {
 		t.Fatalf("hold %+v", got.Hold)
-	}
-}
-
-// limitPlanner is rankPlanner that also holds a job whose project is at its
-// policy limit, as the planner does (MY-70's admission input).
-func limitPlanner(inner *fakePlanner, during func(contract.Snapshot)) contract.Planner {
-	return &rankPlanner{inner: inner, during: during, limit: true}
-}
-
-// MY-30/MY-70: a production job held by its project limit becomes eligible
-// while a pass plans; that pass's start of lower-tier work on the
-// production job's only machine does not stand.
-func TestObsoletePlanNeverStartsLowerTierWhenALimitOpens(t *testing.T) {
-	e := newEnv(t)
-	var mu sync.Mutex
-	var held, done bool
-	var holder contract.AttemptRef
-	var exp string
-	e.cfg.Planner = limitPlanner(e.planner, func(s contract.Snapshot) {
-		mu.Lock()
-		defer mu.Unlock()
-		if done || exp == "" {
-			return
-		}
-		for _, j := range s.Jobs {
-			if j.ID == exp && j.State == contract.StateQueued && j.Running == nil {
-				done = true
-				held = e.complete("m1", "s1", holder, true, "", nil) == nil
-			}
-		}
-	})
-	e.reopen()
-	doc := []byte("version: 1\ntiers:\n  - name: prod\n    selectors: [\"prod/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\nprojects:\n  prod: {max_concurrent: 1}\n")
-	if _, err := e.q.SetPolicy(e.ctx, doc, 0); err != nil {
-		t.Fatal(err)
-	}
-	e.checkin("m2", "s2")
-	a := spec("a")
-	a.Project, a.AllowedMachines = "prod", []string{"m1"}
-	e.submit(a)
-	r := e.start("m1", "s1")
-	p := spec("p")
-	p.Project, p.Class, p.AllowedMachines = "prod", "production", []string{"m2"}
-	prod := e.submit(p)
-	x := spec("x")
-	x.Project = "exp"
-	mu.Lock()
-	holder = r
-	exp = e.submit(x).ID
-	mu.Unlock()
-	e.tick()
-	e.tick()
-	mu.Lock()
-	if !held {
-		t.Fatal("the production project's running job did not finish during the pass")
-	}
-	mu.Unlock()
-	d := find(e.checkin("m2", "s2"), contract.ActStart)
-	if d == nil || d.Ref.Job != prod.ID {
-		t.Fatalf("start %+v; production %s, experiment %s", d, prod.ID, exp)
-	}
-}
-
-// MY-30/MY-70: a policy edit that reverses tier order while a pass plans
-// voids that pass's stop for a beneficiary now ranked below its victim.
-func TestObsoletePlanNeverStopsForANowLowerTier(t *testing.T) {
-	e := newEnv(t)
-	first := []byte("version: 1\ntiers:\n  - name: a\n    selectors: [\"a/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
-	second := []byte("version: 1\ntiers:\n  - name: v\n    selectors: [\"v/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
-	var mu sync.Mutex
-	var armed bool
-	var edit error
-	e.cfg.Planner = &rankPlanner{inner: e.planner, during: func(s contract.Snapshot) {
-		mu.Lock()
-		defer mu.Unlock()
-		if armed {
-			armed = false
-			_, edit = e.q.SetPolicy(e.ctx, second, s.Policy.Revision)
-		}
-	}}
-	e.reopen()
-	if _, err := e.q.SetPolicy(e.ctx, first, 0); err != nil {
-		t.Fatal(err)
-	}
-	v := spec("v")
-	v.Project = "v"
-	e.submit(v)
-	r := e.start("m1", "s1")
-	b := spec("b")
-	b.Project, b.AllowedMachines = "a", []string{"m1"}
-	ben := e.submit(b)
-	e.tick()
-	mu.Lock()
-	armed = true
-	mu.Unlock()
-	e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopRank, Save: true, For: ben.ID})
-	e.tick()
-	mu.Lock()
-	if edit != nil || armed {
-		t.Fatalf("policy edit during the pass: armed %v, %v", armed, edit)
-	}
-	mu.Unlock()
-	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d != nil {
-		t.Fatalf("stale stop applied: %+v", d)
 	}
 }
 
