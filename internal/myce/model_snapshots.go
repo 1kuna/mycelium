@@ -70,7 +70,6 @@ type ModelLimits struct {
 const (
 	modelSnapshotsCapability = "model_snapshots_v1"
 	modelHubDirectory        = "hub"
-	defaultModelCacheBytes   = 100 << 30
 )
 
 var (

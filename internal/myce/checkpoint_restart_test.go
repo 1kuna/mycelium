@@ -226,7 +226,7 @@ func TestCheckpointPreparationInfrastructureRetryBudget(t *testing.T) {
 				t.Fatalf("wrong reconnect window or failure: %s, %v", clock.Now().Sub(started), err)
 			}
 			beforeStart := func(j *Job, err error) Result {
-				return startFailureOutcome(result(j, false), &executionEvidenceError{
+				return startFailureOutcome(*j, j.Machine, &executionEvidenceError{
 					cause: runtimeErrorFor("checkpoint", err), evidence: unstartedExecution(j.Attempt),
 				})
 			}

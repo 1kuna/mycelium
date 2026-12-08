@@ -520,6 +520,7 @@ type Job struct {
 	PauseRevision      uint64                     `json:"pause_revision,omitempty"`
 	ExecutionRelease   string                     `json:"execution_release,omitempty"`
 	PayloadDiskWait    *payloadDiskWait           `json:"payload_disk_wait,omitempty"`
+	StagingRoomRefusal *stagingRoomRefusal        `json:"staging_room_refusal,omitempty"`
 	StorageEnvelope    *JobStorageEnvelope        `json:"storage_envelope,omitempty"`
 	StorageAttempts    []AttemptStorageFacts      `json:"storage_attempts,omitempty"`
 	RequirementReasons []RequirementReasonStatus  `json:"requirement_reasons,omitempty"`

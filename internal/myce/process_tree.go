@@ -35,10 +35,10 @@ func processSessionEnvironment(env []string) []string {
 // release inspector verifies the same set, so release waits for escapers too.
 // Failed inspection still signals the owned group, while retaining the error
 // so missing descendant custody can never be mistaken for confirmed release.
-func signalWorkerSession(group int, signal syscall.Signal, delivered ...func()) error {
+func signalWorkerGroup(group int, signal syscall.Signal, delivered ...func()) error {
 	members, err := workerGroupMembers(group)
 	if err != nil {
-		return errors.Join(err, signalWorkerGroupUsing(group, signal, syscall.Kill, workerGroupMembers, delivered...))
+		return errors.Join(err, signalProcessGroup(group, signal, delivered...))
 	}
 	births := map[int]string{}
 	for _, pid := range members {
@@ -47,11 +47,11 @@ func signalWorkerSession(group int, signal syscall.Signal, delivered ...func()) 
 			continue
 		}
 		if err != nil {
-			return errors.Join(err, signalWorkerGroupUsing(group, signal, syscall.Kill, workerGroupMembers, delivered...))
+			return errors.Join(err, signalProcessGroup(group, signal, delivered...))
 		}
 		births[pid] = birth
 	}
-	result := signalWorkerGroupUsing(group, signal, syscall.Kill, workerGroupMembers, delivered...)
+	result := signalProcessGroup(group, signal, delivered...)
 	for pid, saved := range births {
 		birth, err := processBirth(pid)
 		if errors.Is(err, os.ErrNotExist) || err == nil && birth != saved {

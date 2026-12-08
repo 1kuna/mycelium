@@ -26,7 +26,7 @@ func ReplayBlobDigests(path string) ([]string, error) {
 	if err := db.QueryRow("SELECT data FROM queue WHERE id=1").Scan(&marker); err != nil {
 		return nil, err
 	}
-	q := &Queue{db: db, root: filepath.Dir(abs), inputClaimRows: inputClaimRowsDefault}
+	q := &Queue{db: db, root: filepath.Dir(abs)}
 	if err := q.readStartupState(marker); err != nil {
 		return nil, err
 	}

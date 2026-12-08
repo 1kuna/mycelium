@@ -34,7 +34,7 @@ type readRecord struct {
 }
 
 type publishedStateRoot struct {
-	queueStateEncoding
+	base           []byte
 	claimsRevision uint64
 	// These generations are replaced by diagnostics and copied on the first
 	// input-claim edit, so readers may borrow them across commits.
@@ -227,23 +227,19 @@ func (q *Queue) publishReadRecords(next map[string][]byte) {
 // The writer turn keeps the captured state stable while encoding. Installation
 // happens only after the SQLite write succeeds.
 func (q *Queue) preparePublishedStateRoot() *readRecord {
-	base := queueBase(q.s, true)
-	if q.inputClaimRows {
-		base.FileInputClaims = nil
-	}
-	encoded, err := q.encodeStateRoot(base)
+	encoded, err := encodeStateRoot(queueBase(q.s, true))
 	if err != nil {
 		return nil
 	}
 	old := readGet(q.readRoot, "state")
-	if old != nil && old.stateRoot != nil && old.stateRoot.claimsRevision == q.fileInputClaimsRevision && encoded.equal(old.stateRoot.queueStateEncoding) {
+	if old != nil && old.stateRoot != nil && old.stateRoot.claimsRevision == q.fileInputClaimsRevision && bytes.Equal(encoded, old.stateRoot.base) {
 		return old
 	}
-	root := &publishedStateRoot{queueStateEncoding: encoded, claimsRevision: q.fileInputClaimsRevision}
+	root := &publishedStateRoot{base: encoded, claimsRevision: q.fileInputClaimsRevision}
 	if len(q.s.FileInputClaims) > 0 {
 		root.claims = q.s.FileInputClaims
 	}
-	return &readRecord{data: encoded.base, stateRoot: root}
+	return &readRecord{data: encoded, stateRoot: root}
 }
 
 func (q *Queue) publishReadRecordChanges(next map[string][]byte, stateRecord *readRecord) {

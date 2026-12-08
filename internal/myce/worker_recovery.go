@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -577,11 +576,8 @@ func processInventory() ([]processRow, error) {
 // macOS can return EPERM for a group whose last process is exiting. Treat
 // that as disappearance only after a successful inventory proves no live
 // members remain; permission errors for surviving processes stay fail-closed.
-func signalWorkerGroup(group int, signal syscall.Signal) error {
-	return signalWorkerSession(group, signal)
-}
-func signalWorkerGroupUsing(group int, signal syscall.Signal, kill func(int, syscall.Signal) error, inventory func(int) ([]int, error), delivered ...func()) error {
-	err := kill(-group, signal)
+func signalProcessGroup(group int, signal syscall.Signal, delivered ...func()) error {
+	err := syscall.Kill(-group, signal)
 	if err == nil && len(delivered) > 0 {
 		delivered[0]()
 	}
@@ -589,7 +585,7 @@ func signalWorkerGroupUsing(group int, signal syscall.Signal, kill func(int, sys
 		return nil
 	}
 	if errors.Is(err, syscall.EPERM) {
-		members, inspectErr := inventory(group)
+		members, inspectErr := workerGroupMembers(group)
 		if inspectErr != nil {
 			return errors.Join(err, inspectErr)
 		}
@@ -604,11 +600,8 @@ func signalWorkerGroupUsing(group int, signal syscall.Signal, kill func(int, sys
 // delaying result publication. Backoff costs at most 300ms of clock time, plus
 // three bounded OS probes; exhaustion retains custody for the actor to retry.
 func inspectWorkerGroup(group int, clock Clock) ([]int, error) {
-	return inspectWorkerGroupUsing(group, clock, workerGroupMembers)
-}
-func inspectWorkerGroupUsing(group int, clock Clock, inspect func(int) ([]int, error)) ([]int, error) {
 	for attempt := 0; ; attempt++ {
-		members, err := inspect(group)
+		members, err := workerGroupMembers(group)
 		if err == nil || attempt == 2 {
 			return members, err
 		}
@@ -876,23 +869,13 @@ func attemptCheckpoint(j Job) string {
 var errInvalidCheckpointGeneration = errors.New("invalid checkpoint generation")
 
 func checkpointProgress(dir string) (int64, error) {
-	return scanCheckpointProgress(dir, false)
-}
-func scanCheckpointProgress(dir string, jobRoot bool) (int64, error) {
-	return scanCheckpointProgressWalk(dir, jobRoot, filepath.WalkDir)
+	return scanCheckpointProgress(dir, false, false)
 }
 
-func scanCheckpointProgressWalk(dir string, jobRoot bool, walk func(string, fs.WalkDirFunc) error) (int64, error) {
-	return scanCheckpointProgressContext(context.Background(), dir, jobRoot, walk, false)
-}
-
-func scanCheckpointProgressContext(ctx context.Context, dir string, jobRoot bool, walk func(string, fs.WalkDirFunc) error, boundedJSON bool) (int64, error) {
+func scanCheckpointProgress(dir string, jobRoot, boundedJSON bool) (int64, error) {
 	latest := int64(-1)
-	err := walk(dir, func(path string, e os.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(path string, e os.DirEntry, err error) error {
 		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// Outputs are not checkpoints. Prune before Info or enumeration so
@@ -969,7 +952,7 @@ func selectCheckpointCopySource(j Job) (checkpointCopySource, error) {
 		return checkpointCopySource{}, err
 	}
 	source := j.Checkpoint
-	newest, err := scanCheckpointProgress(j.Checkpoint, true)
+	newest, err := scanCheckpointProgress(j.Checkpoint, true, false)
 	if err != nil {
 		return checkpointCopySource{}, err
 	}
@@ -1002,13 +985,6 @@ func selectCheckpointCopySource(j Job) (checkpointCopySource, error) {
 }
 
 func prepareCheckpoint(j Job) (string, error) {
-	return prepareCheckpointCopy(j, io.Copy)
-}
-func prepareCheckpointCopy(j Job, copyFile func(io.Writer, io.Reader) (int64, error)) (string, error) {
-	return prepareCheckpointCopySync(j, copyFile, syncWorkerDir)
-}
-
-func prepareCheckpointCopySync(j Job, copyFile func(io.Writer, io.Reader) (int64, error), syncDir func(string) error) (string, error) {
 	// A relative path would resolve against the process working directory.
 	if !filepath.IsAbs(j.Checkpoint) {
 		return "", fmt.Errorf("checkpoint path %q is not absolute", j.Checkpoint)
@@ -1115,7 +1091,7 @@ func prepareCheckpointCopySync(j Job, copyFile func(io.Writer, io.Reader) (int64
 			// source faults can be returned as destination "write" errors.
 			// Stream through Reader/Writer only so errno and custody retain
 			// the actual failing read or write syscall and source path.
-			copied, copyErr := copyFile(struct{ io.Writer }{out}, struct{ io.Reader }{in})
+			copied, copyErr := io.Copy(struct{ io.Writer }{out}, struct{ io.Reader }{in})
 			err = copyErr
 			if err == nil && copied < info.Size() {
 				err = &os.PathError{Op: "read", Path: path, Err: io.ErrUnexpectedEOF}
@@ -1137,7 +1113,7 @@ func prepareCheckpointCopySync(j Job, copyFile func(io.Writer, io.Reader) (int64
 		})
 	}
 	if err == nil {
-		progress, readErr := scanCheckpointProgress(source, source == j.Checkpoint)
+		progress, readErr := scanCheckpointProgress(source, source == j.Checkpoint, false)
 		if readErr != nil {
 			err = readErr
 		} else if progress != newest {
@@ -1148,12 +1124,12 @@ func prepareCheckpointCopySync(j Job, copyFile func(io.Writer, io.Reader) (int64
 		// Children before parents; every directory entry is durable before publication.
 		sort.Slice(directories, func(i, k int) bool { return len(directories[i]) > len(directories[k]) })
 		for _, dir := range directories {
-			if err = syncDir(dir); err != nil {
+			if err = syncWorkerDir(dir); err != nil {
 				break
 			}
 		}
 		if len(directories) == 0 {
-			err = syncDir(staging)
+			err = syncWorkerDir(staging)
 		}
 	}
 	if err == nil {
@@ -1166,7 +1142,7 @@ func prepareCheckpointCopySync(j Job, copyFile func(io.Writer, io.Reader) (int64
 				err = renameStoragePath(context.Background(), dest, filepath.Join(retired, "checkpoint"))
 			}
 			if err == nil {
-				err = syncDir(retired)
+				err = syncWorkerDir(retired)
 			}
 		}
 	}
@@ -1174,7 +1150,7 @@ func prepareCheckpointCopySync(j Job, copyFile func(io.Writer, io.Reader) (int64
 		err = renameStoragePath(context.Background(), staging, dest)
 	}
 	if err == nil {
-		err = syncDir(j.Checkpoint)
+		err = syncWorkerDir(j.Checkpoint)
 	}
 	return dest, err
 }

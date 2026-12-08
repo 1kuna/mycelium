@@ -19,9 +19,10 @@ type HostAvoidance struct {
 }
 
 func (a HostAvoidance) activeAt(now time.Time) bool {
-	// Fresh host pressure owns re-admission after a latency yield. Old job
-	// records can still carry the redundant, exponentially grown timer.
-	return a.Cause != sharedOwnerLatencyReason && a.Until.After(now)
+	// Fresh host pressure owns re-admission after a latency yield, and a
+	// storage refusal waits on measured room. Old job records can still
+	// carry their redundant, exponentially grown timers.
+	return a.Cause != sharedOwnerLatencyReason && a.Cause != storageFullStagingCause && a.Until.After(now)
 }
 
 func (q *Queue) avoidHost(j *Job, m *Machine, cause string, measured time.Duration) {
@@ -73,15 +74,6 @@ func (q *Queue) hostCooldown(j *Job, m *Machine) *Hold {
 	return h
 }
 
-func storageRetryUntil(j *Job, m *Machine) time.Time {
-	for _, a := range j.HostAvoidance[hostID(m)] {
-		if a.Cause == storageFullStagingCause {
-			return a.Until
-		}
-	}
-	return time.Time{}
-}
-
 func (q *Queue) recordSharedHostStop(j *Job, r Result) {
 	m := q.s.Machines[j.Machine]
 	if !r.Interrupted || r.Success || r.OutOfMemory || m == nil {
@@ -127,6 +119,9 @@ func (q *Queue) recordAttemptAvoidance(j *Job, o AttemptOutcome) {
 		return
 	case checkpointStorageInterruption(cause):
 		seconds = cause.CheckpointStorage.OperationAgeSeconds
+	case cause.Operation == "input_staging" && cause.Class == "storage_full":
+		q.recordStagingRoomRefusal(j, m, cause.Staging)
+		return
 	case cause.Operation == "input_staging":
 		if o.StagingTimings != nil {
 			seconds = o.StagingTimings.ElapsedSeconds

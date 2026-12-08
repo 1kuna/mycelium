@@ -252,11 +252,20 @@ func (c *SharedInputCache) admitJobBundle(ctx context.Context, bundle jobfiles.B
 	required := max(0, need-written)
 	floor, _ := ctx.Value(diskBudgetFloorKey{}).(uint64)
 	traceSharedInput(ctx, "admission", "cache")
+	reservation := strings.TrimSuffix(stage, ".partial") + ".reservation"
 	reserved, err := c.budget.reserve(ctx, c.cache.Root, uint64(required), floor)
+	var capacity *stagingCapacityError
+	if errors.As(err, &capacity) {
+		// The shared ledger reclaimed what it could. This cache's own pass
+		// names the entries and jobs still holding the room.
+		if named := c.commitBundleReservation(ctx, reservation, required, need); named != nil {
+			return nil, named
+		}
+		_ = os.Remove(reservation)
+	}
 	if err != nil {
 		return nil, err
 	}
-	reservation := strings.TrimSuffix(stage, ".partial") + ".reservation"
 	if err := c.commitBundleReservation(ctx, reservation, required, need); err != nil {
 		reserved()
 		return nil, err
