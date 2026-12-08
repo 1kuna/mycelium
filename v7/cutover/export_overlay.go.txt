@@ -12,7 +12,11 @@
 //	./myce-export -test.run '^TestV7ExportJob$'   # the job translation, no backup needed
 //	MYCE_EXPORT_DIR=<0700 dir holding queue.db> MYCE_EXPORT_AT=<snapshot UTC> \
 //	  MYCE_EXPORT_STORE=<the r6.77 queue file store> \
+//	  [MYCE_EXPORT_DRAIN="<host IDs the cutover drain turns off>"] \
 //	  ./myce-export -test.run '^TestV7Export$' -test.timeout 30m
+//
+// TestV7DrainPlan takes the same variables and writes only drain-refusals.txt:
+// the drain's advance check (scripts/v7-cutover.sh), which needs no dump.
 //
 // MYCE_EXPORT_DIR holds a disposable copy of the backup: Open runs r6.77's
 // startup transactions on it, and they touch and move blob files, so it
@@ -27,7 +31,8 @@
 //
 // Outputs, both private (0600) and both holding job and machine IDs:
 // dump.jsonl, and export-summary.json with r6.77's own counts of what it
-// exported, for checking against cutover.Report.
+// exported, for checking against cutover.Report, and the refusals r6.77
+// would give the cutover's planned drain of MYCE_EXPORT_DRAIN.
 package myce
 
 import (
@@ -88,15 +93,83 @@ type v7ExportSummary struct {
 	// compile their environment, so a non-empty list blocks the cutover.
 	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable,omitempty"`
 	Family                int      `json:"fan_out_family"` // older pieces or parents exported with their fan-out
+	// What r6.77 answers the cutover's planned drain of MYCE_EXPORT_DRAIN:
+	// a refusal leaves the fleet partly drained, so any blocks the cutover.
+	DrainRefusals []v7DrainRefusal `json:"drain_refusals,omitempty"`
 }
 
-func TestV7Export(t *testing.T) {
-	dir, store := os.Getenv("MYCE_EXPORT_DIR"), os.Getenv("MYCE_EXPORT_STORE")
+// v7DrainRefusal is one host r6.77 refuses to drain, and why.
+type v7DrainRefusal struct {
+	Host   string `json:"host"`
+	Reason string `json:"reason"`
+}
+
+// v7DrainRefusals is what r6.77's own predicate answers the cutover drain's
+// planned drain (`myce host off` without --stop) of each host in order: the
+// open production work it refuses to strand. A host already drained or
+// disabled is skipped, as the drain skips it. Each host counts as drained
+// for the hosts after it, refused or not, so every piece of work the drain
+// would strand is named once, at the last host able to start it. The
+// queue's maintenance state is left as it was.
+func v7DrainRefusals(q *Queue, hosts []string) []v7DrainRefusal {
+	saved := q.s.HostMaintenance
+	q.s.HostMaintenance = maps.Clone(saved)
+	if q.s.HostMaintenance == nil {
+		q.s.HostMaintenance = map[string]HostMaintenance{}
+	}
+	defer func() { q.s.HostMaintenance = saved }()
+	var out []v7DrainRefusal
+	for _, h := range hosts {
+		if q.maintenanceBlocked(h) {
+			continue
+		}
+		if reason := q.productionDrainBlocker(h); reason != "" {
+			out = append(out, v7DrainRefusal{Host: h, Reason: reason})
+		}
+		p := q.s.HostMaintenance[h]
+		p.Mode = "drained"
+		q.s.HostMaintenance[h] = p
+	}
+	return out
+}
+
+// v7OpenCopy opens the private queue copy in MYCE_EXPORT_DIR at
+// MYCE_EXPORT_AT, with the queue's logs discarded (they can carry deploy
+// details), and the drain plan in MYCE_EXPORT_DRAIN.
+func v7OpenCopy(t *testing.T) (q *Queue, dir, store string, at time.Time, drain []string) {
+	dir, store = os.Getenv("MYCE_EXPORT_DIR"), os.Getenv("MYCE_EXPORT_STORE")
 	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_EXPORT_AT"))
 	if dir == "" || store == "" || err != nil {
 		t.Fatal("MYCE_EXPORT_DIR, MYCE_EXPORT_STORE and MYCE_EXPORT_AT (RFC 3339 UTC) are required")
 	}
-	log.SetOutput(io.Discard) // the queue's own logs can carry deploy details
+	log.SetOutput(io.Discard)
+	q, err = Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), v7ExportClock{at},
+		WithFileStore(filepath.Join(dir, "files"), 1<<40, false))
+	if err != nil {
+		t.Fatalf("could not open the private queue copy: %v", err)
+	}
+	t.Cleanup(func() { q.Close() })
+	return q, dir, store, at, strings.Fields(os.Getenv("MYCE_EXPORT_DRAIN"))
+}
+
+// TestV7DrainPlan writes drain-refusals.txt, one "HOST<tab>REASON" line per
+// host r6.77 would refuse to drain; empty means every host can be drained.
+func TestV7DrainPlan(t *testing.T) {
+	q, dir, _, _, drain := v7OpenCopy(t)
+	q.mu.Lock()
+	refusals := v7DrainRefusals(q, drain)
+	q.mu.Unlock()
+	var b strings.Builder
+	for _, r := range refusals {
+		b.WriteString(r.Host + "\t" + r.Reason + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "drain-refusals.txt"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestV7Export(t *testing.T) {
+	q, dir, store, at, drain := v7OpenCopy(t)
 	sizes := map[string]int64{}
 	if path := os.Getenv("MYCE_EXPORT_BLOBS"); path != "" {
 		data, err := os.ReadFile(path)
@@ -110,12 +183,6 @@ func TestV7Export(t *testing.T) {
 			}
 		}
 	}
-	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), v7ExportClock{at},
-		WithFileStore(filepath.Join(dir, "files"), 1<<40, false))
-	if err != nil {
-		t.Fatalf("could not open the private queue copy: %v", err)
-	}
-	defer q.Close()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -369,6 +436,7 @@ func TestV7Export(t *testing.T) {
 		}
 	})
 	sum.Kept, sum.Dumped = len(kept), len(dumped)
+	sum.DrainRefusals = v7DrainRefusals(q, drain)
 
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
@@ -903,5 +971,43 @@ func TestV7ExportJob(t *testing.T) {
 	os.WriteFile(filepath.Join(live, "blobs", bref.SHA256), bundle, 0o600)
 	if got, ok := v7RecipeFiles(q, live, locked); !ok || string(got["uv.lock"]) != "lock bytes" {
 		t.Errorf("frozen lock from the live store: %q %v", got, ok)
+	}
+}
+
+// The cutover drain turns off every host. r6.77 refuses a planned drain of
+// the last enabled host able to start a queued production job, so the
+// advance check names that host, skips a host already off, and leaves the
+// queue's maintenance state untouched; r6.77's own drains then refuse the
+// same host.
+func TestV7DrainRefusals(t *testing.T) {
+	q, c, _ := fleetFixture(t, "queue-host", "a", "b", "c")
+	s := spec("production")
+	start := c.Now().Add(3 * time.Hour)
+	s.StartBy = &start
+	j := submit(t, q, s)
+	if _, err := q.ChangeHostMaintenance("b", HostMaintenanceRequest{Action: "drain", Reason: "repair"}); err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	got := v7DrainRefusals(q, []string{"a", "b", "c"})
+	unchanged := !q.maintenanceBlocked("a") && !q.maintenanceBlocked("c") && q.s.HostMaintenance["b"].Reason == "repair"
+	q.mu.Unlock()
+	if len(got) != 1 || got[0].Host != "c" || !strings.Contains(got[0].Reason, j.ID) {
+		t.Fatalf("refusals %+v, want one for c naming %s", got, j.ID)
+	}
+	if !unchanged {
+		t.Fatal("the advance check changed the queue's maintenance state")
+	}
+	if _, err := q.ChangeHostMaintenance("a", HostMaintenanceRequest{Action: "drain"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.ChangeHostMaintenance("c", HostMaintenanceRequest{Action: "drain"}); err == nil || !strings.Contains(err.Error(), "production_work_open") && !strings.Contains(err.Error(), j.ID) {
+		t.Fatalf("r6.77 drained the host the check refused: %v", err)
+	}
+	q.mu.Lock()
+	none := v7DrainRefusals(q, nil)
+	q.mu.Unlock()
+	if len(none) != 0 {
+		t.Fatalf("an empty plan was refused: %+v", none)
 	}
 }
