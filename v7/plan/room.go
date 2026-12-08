@@ -448,10 +448,12 @@ func (m *machine) unhold(h *holder) {
 	m.holders = m.holders[:len(m.holders)-1]
 }
 
-// release is the fewest of hs whose release beside what g already marks
-// makes r fit, over every set of cards r can use: holders on the other
-// cards stay unless r is short of the host room they free. Between sets
-// that release as few, it takes the one earliest in hs's order.
+// release is the set of hs whose release beside what g already marks makes
+// r fit, over every set of cards r can use: holders on the other cards stay
+// unless r is short of the host room they free. Between card sets it takes
+// the one whose most important holder is in the least important tier (MY-30:
+// never a higher tier when lower ones free the room), then the fewest, then
+// the one earliest in hs's order.
 func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	if r.v.Cards == 0 {
 		return m.releaseOn(r, g, hs)
@@ -475,12 +477,23 @@ func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 			}
 		}
 		got, ok := m.releaseOn(&on, g, hs)
-		if ok && (!found || len(got) < len(best) || len(got) == len(best) && slices.CompareFunc(got, best, func(a, b *holder) int { return pos[a] - pos[b] }) < 0) {
+		if ok && (!found || cmp.Or(cmp.Compare(top(best), top(got)), cmp.Compare(len(got), len(best)),
+			slices.CompareFunc(got, best, func(a, b *holder) int { return pos[a] - pos[b] })) < 0) {
 			best, found = got, true
 		}
 		return len(best) > 0 || !found
 	})
 	return best, found
+}
+
+// top is the most important tier in hs (the lowest number); none is below
+// every tier.
+func top(hs []*holder) int {
+	t := math.MaxInt
+	for _, h := range hs {
+		t = min(t, h.tier)
+	}
+	return t
 }
 
 // releaseOn is the fewest of hs, taken in their order, whose release beside

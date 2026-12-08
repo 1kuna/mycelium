@@ -492,6 +492,36 @@ func TestMakingRoomStopsTheFewestAcrossCards(t *testing.T) {
 	}
 }
 
+// MY-30: tier order comes before the count. Two experiment holders share
+// cuda:0 and one deadline holder is on cuda:1; stopping either set lets a
+// 20 GiB production job fit. It stops the two experiments, never the
+// higher-tier deadline job.
+func TestMakingRoomKeepsTierOrderAcrossCards(t *testing.T) {
+	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	a0, b0, d1 := cardJob("a0", "cuda", 1, 2, 8, 8), cardJob("b0", "cuda", 1, 2, 8, 8), cardJob("d1", "cuda", 1, 2, 8, 16)
+	d1.Class = "deadline"
+	for _, j := range []*contract.JobView{&a0, &b0, &d1} {
+		known(j, "a", 0, time.Hour, time.Minute, 1)
+	}
+	run(&m, &a0, t0.Add(-2*time.Hour), "cuda:0")
+	run(&m, &b0, t0.Add(-2*time.Hour+time.Minute), "cuda:0")
+	run(&m, &d1, t0.Add(-time.Hour), "cuda:1")
+	prod := cardJob("prod", "cuda", 1, 2, 8, 20)
+	prod.Class = "production"
+	known(&prod, "a", 0, time.Hour, time.Minute, 1)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, a0, b0, d1, prod))
+	stopped := map[string]bool{}
+	for _, s := range p.Stops {
+		stopped[s.Ref.Job] = true
+	}
+	if len(p.Stops) != 2 || !stopped["a0"] || !stopped["b0"] {
+		t.Fatalf("stops %+v, want a0 and b0", p.Stops)
+	}
+	if r := p.Reasons["prod"]; r.Code != contract.ReasonReleasing {
+		t.Fatalf("reason %+v", r)
+	}
+}
+
 // MY-30, MY-70: production shares a card a lower-tier attempt uses with
 // room to spare, and the grant is one the worker launches. Both attempts
 // carry measured card peaks, so neither holds the card whole; the start says
