@@ -566,6 +566,9 @@ func (q *Queue) holding(w *txn, job string) bool {
 // cancel commits a cancellation: the job will not run again, running work
 // stops through the move path, pieces and registered dependents follow.
 func (q *Queue) cancel(w *txn, j *store.Job, why string) {
+	if j.State.Terminal() && j.CancelledAt == nil && j.CancelAcked == nil {
+		j.CancelAcked = tptr(w.now)
+	}
 	if j.State.Terminal() || j.CancelledAt != nil {
 		return
 	}

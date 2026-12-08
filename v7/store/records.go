@@ -44,8 +44,12 @@ type Job struct {
 	// for room or for a release it caused; StartBy moves on meanwhile.
 	StartWait *time.Time `json:"start_wait,omitempty"`
 
-	FinishedAt  *time.Time      `json:"finished_at,omitempty"`
-	CancelledAt *time.Time      `json:"cancelled_at,omitempty"`
+	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
+	// CancelAcked is when a cancel first reached this job after it had
+	// already finished: the job stays as it finished, and every cancel-ack
+	// echoes this time (r6.77's acknowledged_at). Nothing else reads it.
+	CancelAcked *time.Time      `json:"cancel_acked_at,omitempty"`
 	ExitCode    *int            `json:"exit_code,omitempty"`
 	Cause       *contract.Cause `json:"cause,omitempty"`
 	Reason      string          `json:"reason,omitempty"` // terminal or cancellation text
