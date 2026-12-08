@@ -620,6 +620,8 @@ func events(c store.Commit) []contract.Event {
 			e.Kind, e.Machine = "machine", ch.ID
 		case store.Policies:
 			e.Kind = "policy"
+		case store.Receivers:
+			e.Kind = "receiver" // no name: the URL is a secret and the row says nothing else
 		default:
 			continue
 		}

@@ -28,7 +28,7 @@ const (
 )
 
 const (
-	webhookAttempts = 5               // then the delivery waits for its receiver to change
+	webhookAttempts = 5               // then the delivery waits for its receiver to be registered again
 	retryBase       = 5 * time.Second // first retry after a failed delivery, doubling
 	// hookTimeout bounds one run of the operator's health hook, so a wedged
 	// hook can't hold delivery (or the queue's startup check) forever.
@@ -143,7 +143,7 @@ type deliverer struct {
 	health   map[string]healthRecord // alert key -> delivery
 	jobDue   map[string]time.Time    // job ID -> earliest retry; absent = now
 	alertDue map[string]time.Time    // alert key -> earliest retry; absent = now
-	parked   []string                // jobs out of attempts, waiting for their receiver to change
+	parked   []string                // jobs out of attempts, waiting for their receiver to be registered again
 	unsaved  map[string]bool         // setting key -> its last save failed
 }
 
@@ -151,7 +151,7 @@ type notifyRecord struct {
 	Delivered bool   `json:"delivered,omitempty"`
 	Failures  int    `json:"failures,omitempty"`
 	Error     string `json:"error,omitempty"`
-	Receiver  string `json:"receiver,omitempty"` // digest of the URL the failures were against
+	Receiver  string `json:"receiver,omitempty"` // digest of the registration the failures were against
 }
 
 type healthRecord struct {
@@ -298,14 +298,16 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 	if err != nil {
 		return err
 	}
+	// A completion out of attempts waits for its receiver's next successful
+	// registration, which may keep the URL (r6.77 parity).
 	digest := ""
 	if recv.URL != "" {
-		sum := sha256.Sum256([]byte(recv.URL))
+		sum := sha256.Sum256([]byte(recv.URL + "\x00" + recv.Registration))
 		digest = hex.EncodeToString(sum[:8])
 	}
 	if rec.Failures >= webhookAttempts {
 		if rec.Receiver == digest {
-			return nil // still the receiver that failed it: wait for the owner to fix it
+			return nil // still the registration that failed it: wait for the owner to fix it
 		}
 		rec.Failures = 0
 		d.parked = slices.DeleteFunc(d.parked, func(p string) bool { return p == id })
