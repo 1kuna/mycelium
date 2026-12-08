@@ -414,12 +414,14 @@ func atoi64(s string) int64 {
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
 // FileStored indexes bytes the store just placed, so an upload no job ever
-// names is condemned after retention too. Placing bytes again ends their
-// condemnation: a submit naming them is no longer refused as retryable.
+// names is condemned after retention too. It leaves a condemnation in place:
+// the sweep that condemned the digest may not have removed it yet, and its
+// removal would take these fresh bytes with it. A submit naming them stays
+// refused as retryable until that sweep ends the condemnation, after which
+// the client's retry finds them or uploads again.
 func (q *Queue) FileStored(ctx context.Context, ref contract.FileRef) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	delete(q.condemned, ref.SHA256)
 	return q.tx(func(w *txn) error {
 		w.see = append(w.see, ref)
 		return nil

@@ -164,3 +164,105 @@ SVC_b=process
 		t.Fatal("v7's queue state was not kept aside")
 	}
 }
+
+// remoteLib is the script's REMOTE_LIB text: the shell functions every phase
+// runs on a host.
+func remoteLib(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile("../../scripts/v7-cutover.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := strings.Cut(string(data), "read -r -d '' REMOTE_LIB <<'LIB' || true\n")
+	lib, _, ok2 := strings.Cut(rest, "\nLIB\n")
+	if !ok || !ok2 {
+		t.Fatal("the script has no REMOTE_LIB")
+	}
+	return lib
+}
+
+// A unit manager keeps a job loaded after its process exits. Rollback marks
+// a role restored when svc_active passes, so svc_active must see a live
+// process: launchd's running state with a PID, systemd's running main PID.
+func TestServiceActiveNeedsALiveProcess(t *testing.T) {
+	for _, tool := range []string{"sh", "awk"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	lib := remoteLib(t)
+	for _, c := range []struct {
+		kind, tool, out string
+		live            bool
+	}{
+		{"launchd", "launchctl", "gui/501/local.mycelium.worker = {\n\tactive count = 0\n\ttype = LaunchAgent\n\tstate = not running\n\n\tprogram = /x/myce\n\tlast exit code = 1\n}\n", false},
+		{"launchd", "launchctl", "gui/501/local.mycelium.worker = {\n\tactive count = 1\n\tstate = running\n\n\tpid = 4242\n\tendpoints = {\n\t\tstate = idle\n\t}\n}\n", true},
+		{"launchd", "launchctl", "gui/501/local.mycelium.worker = {\n\tstate = spawn scheduled\n\tpid = 0\n}\n", false},
+		{"systemd", "systemctl", "ActiveState=active\nSubState=exited\nMainPID=0\n", false},
+		{"systemd", "systemctl", "ActiveState=activating\nSubState=auto-restart\nMainPID=0\n", false},
+		{"systemd", "systemctl", "MainPID=4242\nActiveState=active\nSubState=running\n", true},
+	} {
+		home, bin := t.TempDir(), t.TempDir()
+		fake := fmt.Sprintf("#!/bin/sh\ncat <<'OUT'\n%sOUT\n", c.out)
+		if err := os.WriteFile(filepath.Join(bin, c.tool), []byte(fake), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", "SVC="+c.kind+"\n"+lib+"\nsvc_active worker")
+		cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if live := err == nil; live != c.live {
+			t.Errorf("%s with\n%s\nlive %v, want %v (%v %s)", c.kind, c.out, live, c.live, err, out)
+		}
+	}
+}
+
+// Verify's job check runs after placement reopens. A carried queued job may
+// run and fail, or be cancelled, before verify reads it: it is present under
+// its ID, so verify accepts it. Only a job v7 lacks fails the check.
+func TestVerifyAcceptsEveryStateACarriedJobCanReach(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not installed")
+	}
+	data, err := os.ReadFile("../../scripts/v7-cutover.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := strings.Cut(string(data), "python3 - \"$S/cutover-expected-jobs.txt\" <<PY\n")
+	check, _, ok2 := strings.Cut(rest, "\nPY'")
+	if !ok || !ok2 {
+		t.Fatal("the script has no verify job check")
+	}
+	home := t.TempDir()
+	q := filepath.Join(home, ".local/share/mycelium/queue")
+	if err := os.MkdirAll(q, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The v7 CLI's status answer for each carried job; "gone" is unknown.
+	cli := `#!/bin/sh
+case $2 in
+gone) echo '{"error":"job_unknown"}'; exit 1 ;;
+*) printf '{"job":{"id":"%s","state":"%s"}}\n' "$2" "${2%%-*}" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(q, "myce"), []byte(cli), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expected := filepath.Join(home, "expected.txt")
+	run := func(rows string) (string, error) {
+		if err := os.WriteFile(expected, []byte(rows), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("python3", "-", expected)
+		cmd.Stdin = strings.NewReader(check)
+		cmd.Env = append(os.Environ(), "HOME="+home)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	reached := "failed-1 queued\ncancelled-2 queued\nsucceeded-3 running\nrunning-4 queued\nqueued-5 paused\npaused-6 queued\nstopping-7 stopping\n"
+	if out, err := run(reached); err != nil {
+		t.Fatalf("verify refused states carried jobs reach: %v\n%s", err, out)
+	}
+	if out, err := run(reached + "gone queued\n"); err == nil || !strings.Contains(out, "gone r6.77=queued v7=None MISSING") {
+		t.Fatalf("verify passed a missing job: %v\n%s", err, out)
+	}
+}

@@ -6,11 +6,12 @@
 //
 // It prints counts and IDs, never file contents or credentials, and writes
 // DIR/cutover-report.json and DIR/cutover-expected-jobs.txt (both 0600).
-// Only when every check passes (counts match, no production blocker) does it
-// seal the database and its copied files (cutover.Seal), the evidence the
-// installer requires before it replaces the r6.77 queue. A rejected import
-// leaves no seal.
-// Exit 0: imported and checked. Exit 1: an error or a count mismatch.
+// Only when every check passes (counts match, every unfinished job's frozen
+// environment was read, no production blocker) does it seal the database and
+// its copied files (cutover.Seal), the evidence the installer requires before
+// it replaces the r6.77 queue. A rejected import leaves no seal.
+// Exit 0: imported and checked. Exit 1: an error, a count mismatch, or an
+// unfinished job whose frozen environment r6.77 could not read.
 // Exit 3: a production blocker (a production job running or due within the
 // hour, or on a retired format): wait for it and run again.
 package main
@@ -81,6 +82,9 @@ type summary struct {
 	Receivers    int            `json:"receivers"`
 	Observations int            `json:"observations"`
 	Submissions  map[string]int `json:"submissions"`
+	// Unfinished jobs whose frozen lock files r6.77's hydrate could not read
+	// or verify: v7 cannot compile their environment.
+	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable"`
 }
 
 func main() {
@@ -167,6 +171,12 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 		}
 		fmt.Printf("  %-13s r6.77 exported %6d  v7 imported %6d  %s\n", c.what, c.r677, c.got, mark)
 	}
+	for _, id := range sum.EnvironmentUnreadable {
+		fmt.Printf("unfinished %s: r6.77 could not read its frozen environment files; restore them in r6.77's store or end the job, then run again\n", id)
+	}
+	if len(sum.EnvironmentUnreadable) > 0 {
+		bad = append(bad, "frozen environments unreadable")
+	}
 	if len(rep.Requeued) > 0 {
 		fmt.Printf("requeued from running (with their accepted checkpoint): %s\n", strings.Join(rep.Requeued, " "))
 	}
@@ -229,7 +239,7 @@ func run(dump, sumPath, files, root, out string, window time.Duration, checkOnly
 		return 3, fmt.Errorf("production blockers: %s", strings.Join(blockers, " "))
 	}
 	if len(bad) > 0 {
-		return 1, fmt.Errorf("counts differ from r6.77's export: %s", strings.Join(bad, ", "))
+		return 1, fmt.Errorf("the import does not match r6.77's export: %s", strings.Join(bad, ", "))
 	}
 	if len(rep.Missing) > 0 && !checkOnly {
 		fmt.Println("note: missing files were already missing in r6.77; the jobs naming them fail the same way in v7")

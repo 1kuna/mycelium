@@ -84,7 +84,7 @@ func TestSubmitRacingCondemnationIsRefusedAsRetryable(t *testing.T) {
 		t.Fatalf("racing submit: %v", err)
 	}
 	// Re-uploading while the condemned bytes still exist confirms them but
-	// does not revive them: only fresh bytes re-enter the index.
+	// does not revive them: the removal is still owed.
 	if _, err := side.t.Put(ctx, path); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +96,7 @@ func TestSubmitRacingCondemnationIsRefusedAsRetryable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	q.CondemnFiles(ctx, time.Time{}) // what Sweep does once its removals are done
 	// The client's retry uploads the bytes again, and the submit fits.
 	if _, err := side.t.Put(ctx, path); err != nil {
 		t.Fatal(err)
