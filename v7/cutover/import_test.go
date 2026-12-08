@@ -239,7 +239,7 @@ func TestCopyBlobsVerifiesAndReportsMissing(t *testing.T) {
 	if err := CopyBlobs(&rep, from, to); err != nil {
 		t.Fatal(err)
 	}
-	if len(rep.Missing) != 1 || rep.Missing[0] != missing {
+	if len(rep.Missing) != 1 || rep.Missing[0].FileRef != missing {
 		t.Fatalf("missing %v", rep.Missing)
 	}
 	if got, _ := os.ReadFile(filepath.Join(to, "blobs", good.SHA256[:2], good.SHA256)); string(got) != "weights" {

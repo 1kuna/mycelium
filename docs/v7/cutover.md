@@ -11,13 +11,13 @@ v7's installer reads r6.77's credential and joining files by path, in place.
 | Phase | Where | What happens |
 |---|---|---|
 | `build` | operator | Builds v7 `myce` for each machine's OS and architecture (macOS with cgo, so build on a Mac), the import driver (`v7/cutover/cmd`) and r6.77's export (the deployed tag plus `v7/cutover/export_overlay.go.txt`). |
-| `preflight` | every machine | Copies the binaries to `~/.local/share/mycelium/.v7-cutover/`; checks that each role is an r6.77 install that's running; records hosts already off; takes an online backup, exports it, imports it into a scratch root and prints the report; then, when that import passed, runs v7's install dry run onto it with the carried settings. Exit 3 means a production blocker, and the queue's install dry run waits until a later preflight finds none. |
-| `drain` | queue | `host off` with no new starts on every worker, then refuses (and turns the hosts back on) if a production attempt is running. Then `host off --stop` on every worker, `host status --wait`, and waits until no attempt is in flight. |
+| `preflight` | every machine | Copies the binaries to `~/.local/share/mycelium/.v7-cutover/`; checks that each role is an r6.77 install that's running; records hosts already off, with their mode, reason and expected return; takes an online backup, exports it (with r6.77's own answer to the planned drain of every other host), imports it into a scratch root and prints the report; then, when that import passed, runs v7's install dry run onto it with the carried settings. Exit 3 means a production blocker, and the queue's install dry run waits until a later preflight finds none. |
+| `drain` | queue | First asks r6.77's own drain predicate, on a fresh backup, whether it lets every host be turned off in turn: r6.77 refuses a planned drain of the last enabled host able to start open production work (a queued production job with a start deadline, or a production stage waiting on `after:`). A refusal stops the phase before any host is touched. Then `host off` with no new starts on every worker not already off; if r6.77 still refuses one (work submitted since the check), the hosts this drain turned off go back on and the phase stops. It refuses (and turns the hosts back on) if a production attempt is running. Then `host off --stop` on every worker, `host status --wait`, and waits until no attempt is in flight. A host already off gets `--stop` with its own reason and expected return, which r6.77 would otherwise replace. |
 | `stop` | every machine | Stops each worker service, then the r6.77 queue. Before stopping a role it creates the role's rollback record, `.v7-cutover/r6.77/ROLE/`, so rollback restarts every role the cutover stopped. |
-| `export` | queue | Final SQLite backup of the stopped database, `PRAGMA integrity_check`, r6.77's own export, then an import into the queue role's `v7/` root. Every count is checked against r6.77's export summary, blobs are hard-linked, and the list of non-terminal job IDs is saved. The export reads each unfinished job's frozen environment bundle from the live store and r6.77 verifies it by digest; a bundle it cannot read stops the import (exit 1) until the bundle is restored or the job ends. Only when every count matches, every frozen environment was read and no production blocker remains is the import sealed: the seal names the database's bytes and every copied blob, so a rejected import, a changed database or a removed or altered blob never passes the install, which hashes each sealed blob again (about the import's file time again). |
+| `export` | queue | Final SQLite backup of the stopped database, `PRAGMA integrity_check`, r6.77's own export, then an import into the queue role's `v7/` root. Every count is checked against r6.77's export summary, blobs are hard-linked, and the list of non-terminal job IDs is saved. The export reads each unfinished job's frozen environment bundle from the live store and r6.77 verifies it by digest; a bundle it cannot read stops the import (exit 1) until the bundle is restored or the job ends. Each file r6.77's store lacks is listed with every record that names it. An unfinished production job that needs one (an input, its extension's files, or a checkpoint file or marker) stops the import (exit 1) until the file is restored or the job ends; for any other unfinished job it is reported, and the job fails in v7 as it would have in r6.77. Only when every count matches, every frozen environment was read, no unfinished production job needs a missing file and no production blocker remains is the import sealed, and the seal itself refuses an import with such a job: the seal names the database's bytes and every copied blob, so a rejected import, a changed database or a removed or altered blob never passes the install, which hashes each sealed blob again (about the import's file time again). |
 | `install` | queue first, then the rest | Keeps a private copy of r6.77's `config.json`, `myce`, credential or joining file and service unit in the role's rollback record, marked complete with `kept`. Then `myce install ROLE` runs in place, with the personal flag from r6.77's `daily_use`. The installer keeps the host ID, the credential and joining files, the queue's TLS identity, the listeners, NAS root, owner reserve, native roots, the queue's health hook and completion receiver allow-list (`MYCE_HEALTH_NOTIFY` and `MYCE_NOTIFY_ALLOW` from its unit's drop-ins), and the role r6.77's queue held, with an interactive host's measured CPU and RAM allowances as its slice, and keeps every credential file the r6.77 install used hidden from jobs. It replaces the r6.77 queue only onto the import the `export` phase sealed. It writes v7 state to `ROLE/v7` beside r6.77's untouched `state/`, and starts the service. The account's consumer CLI link moves to v7. |
-| `verify` | queue | Turns the drained hosts back on (hosts that were off before stay off), waits until each machine reports fresh, then checks every carried job ID is present. Placement is back on, so a carried job may be in any state: running, saving, paused, or finished in any way. |
-| `rollback` | every machine | For every role with a rollback record: stops v7 and ends its attempts with SIGTERM (never SIGKILL: killing XPU work can wedge the driver), puts back r6.77's files and unit where install replaced them, renames `ROLE/v7` to `ROLE/v7.rolledback-TIME`, starts r6.77 on its own database and waits until its process runs (a loaded unit alone is not enough: launchd needs the running state with a PID, systemd a running main PID). A role the install never reached is simply started again. The record is retired only after the start, so a rollback that stops partway restarts the remaining roles when run again. Then it turns the hosts back on. |
+| `verify` | queue | Turns the drained hosts back on (hosts that were off before stay off, with their own reason and expected return), waits until each machine reports fresh, then checks every carried job ID is present. Placement is back on, so a carried job may be in any state: running, saving, paused, or finished in any way. |
+| `rollback` | every machine | For every role with a rollback record: stops v7 and ends its attempts with SIGTERM (never SIGKILL: killing XPU work can wedge the driver), puts back r6.77's files and unit where install replaced them, renames `ROLE/v7` to `ROLE/v7.rolledback-TIME`, starts r6.77 on its own database the way r6.77's installer does and waits until its process runs (a loaded unit alone is not enough: launchd needs the running state with a PID, systemd a running main PID). A personal Mac worker's launch agent (`KeepAlive.Crashed`, no `RunAtLoad`) does not start on bootstrap, so rollback kickstarts it, as r6.77's installer did. A role the install never reached is simply started again. The record is retired only after the start, so a rollback that stops partway restarts the remaining roles when run again. Then it turns the hosts back on, and puts a host that was already drained back to drained with its own reason and expected return. |
 
 `all` runs `drain stop export install verify` and prints each phase's time.
 Nothing is ever deleted: r6.77's role directory and database stay where they
@@ -57,8 +57,9 @@ needs `sqlite3`. Linux workers need systemd 254 or newer
 
 ## Run it
 
-1. Pick a quiet time: no production attempt running and none due within the
-   hour. Avoid a production morning by choosing the time, not by holding work.
+1. Pick a quiet time: no production attempt running, none due within the
+   hour, and no queued production job r6.77 refuses to let the drain strand.
+   Avoid a production morning by choosing the time, not by holding work.
 2. From a clean checkout of the candidate on the operator's Mac:
 
    ```sh
@@ -69,9 +70,12 @@ needs `sqlite3`. Linux workers need systemd 254 or newer
    Read the report. **Retired format** lines are jobs v7 runs in the current
    format: a non-production one restarts from scratch (accepted), while a
    production one blocks until it finishes. **Missing** lines are file
-   references r6.77's store already lacked. The timing line measures the
-   backup, export and import on the live database, so it predicts the pause.
-   Exit 3 means wait for the named production jobs and run it again.
+   references r6.77's store already lacked, each with the records that name
+   it; an unfinished production job that needs one must have it restored or
+   be ended. The timing line measures the backup, export and import on the
+   live database, so it predicts the pause. Exit 3 means wait for the named
+   production jobs (including any **r6.77 refuses to drain host** line) and
+   run it again.
 3. Run the cutover:
 
    ```sh
@@ -121,4 +125,6 @@ its check stops the queue from starting.
   cutover.
 - launchd units were exercised only by linting the generated plist. The
   rehearsal ran the Mac worker as a plain process, because a second
-  `local.mycelium.worker` agent would replace the real one.
+  `local.mycelium.worker` agent would replace the real one. Rollback's
+  start and liveness check are tested against disposable agents under their
+  own labels with both r6.77 lifetimes.

@@ -3,10 +3,12 @@
 package cutover
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -264,5 +266,46 @@ esac
 	}
 	if out, err := run(reached + "gone queued\n"); err == nil || !strings.Contains(out, "gone r6.77=queued v7=None MISSING") {
 		t.Fatalf("verify passed a missing job: %v\n%s", err, out)
+	}
+}
+
+// Rollback restarts each role the way r6.77's installer started it. A
+// personal worker's launch agent keeps only KeepAlive.Crashed and never
+// starts on bootstrap, so r6.77's installer kickstarts it; the dedicated
+// lifetime (RunAtLoad) starts on bootstrap. Both must reach a live process.
+// It runs disposable agents under their own labels in this user's launchd
+// domain, never the real ones, and only on a Mac with a GUI session.
+func TestRollbackStartsLegacyLaunchAgents(t *testing.T) {
+	if runtime.GOOS != "darwin" || exec.Command("launchctl", "print", fmt.Sprintf("gui/%d", os.Getuid())).Run() != nil {
+		t.Skip("needs a macOS GUI launchd domain")
+	}
+	lib := remoteLib(t)
+	home := t.TempDir()
+	for _, c := range []struct{ name, life string }{
+		{"personal", "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>"},
+		{"dedicated", "<key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var b [4]byte
+			rand.Read(b[:])
+			role := fmt.Sprintf("v7-cutover-test-%s-%x", c.name, b)
+			label := "local.mycelium." + role
+			target := fmt.Sprintf("gui/%d/%s", os.Getuid(), label)
+			t.Cleanup(func() { exec.Command("launchctl", "bootout", target).Run() })
+			plist := filepath.Join(home, "Library/LaunchAgents", label+".plist")
+			os.MkdirAll(filepath.Dir(plist), 0o700)
+			body := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>` + label + `</string><key>ProgramArguments</key><array><string>/bin/sleep</string><string>600</string></array>` + c.life + `</dict></plist>
+`
+			if err := os.WriteFile(plist, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("sh", "-c", "SVC=launchd\n"+lib+"\nsvc_start "+role+" && svc_up "+role)
+			cmd.Env = append(os.Environ(), "HOME="+home)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("the %s agent did not start: %v %s", c.name, err, out)
+			}
+		})
 	}
 }
