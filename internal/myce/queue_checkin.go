@@ -201,14 +201,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				reply.MemoryShadowSettings = &memoryShadowSettings{KeepGB: keep, GraceSeconds: q.preemptionGrace().Seconds()}
 			}()
 		}
-		if m.MemoryShadow != nil && m.MemoryShadow.stopForecast {
-			for i := range m.Devices {
-				d := &m.Devices[i]
-				if !d.UnifiedMemory && d.Platform != "xpu" {
-					d.FreeMemoryGB = max(0, d.FreeMemoryGB-cardStopKeep(d.Platform))
-				}
-			}
-		}
 		if m.HostRAMGate != nil && !m.HostRAMGate.valid() {
 			m.HostRAMGate = nil
 		}

@@ -215,13 +215,10 @@ func (rt *modelRuntime) checkBatchLaunchMemory(ctx context.Context, launch HostL
 		return fmt.Errorf("%w: batch admission custody changed", errWorkerMemory)
 	}
 	job := actor.job
-	if !pooledMemory(&job) {
-		Worker{Machine: rt.memoryMachine}.acceptMemoryOffer(&job)
-	}
 	pools := memoryPools(&job)
 	if pools.MeasuredRAM && machineTarget(&rt.memoryMachine).OS == "darwin" {
 		for peerKey, peer := range rt.batchSupervisors {
-			if peerKey != key && !peer.admissionReleased.Load() && (darwinFloorRAM(&pools) || darwinFloorRAM(peer.job.Memory)) {
+			if peerKey != key && !peer.admissionReleased.Load() && (aloneRAM(&pools) || aloneRAM(peer.job.Memory)) {
 				return checkMemoryPool(pools.launchRAMGB(), 0, pools.KeepGB, 0, false)
 			}
 		}
