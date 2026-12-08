@@ -94,7 +94,7 @@ func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
 	if c, _ := e.q.Cancel(e.ctx, j.ID); *c.Release != "pending" {
 		t.Fatal("release confirmed by elapsed time")
 	}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true})
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
 	c, _ = e.q.Cancel(e.ctx, j.ID)
 	if *c.Release != "confirmed" || c.State != string(contract.StateCancelled) {
 		t.Fatalf("%+v", c)
@@ -225,7 +225,7 @@ func TestPlannedStopsChargeNothing(t *testing.T) {
 		if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || !d.Save || d.Cause != contract.StopRank {
 			t.Fatal("no rank stop")
 		}
-		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true})
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
 	}
 	got := e.job(j.ID)
 	if got.Losses != 0 || got.InfrastructureRetries != 0 || got.State == contract.StateFailed {
@@ -1064,7 +1064,7 @@ func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
 	if find(e.checkin("m1", "s1", running(r)), contract.ActStop) == nil {
 		t.Fatal("no maintenance stop")
 	}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true})
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
 	e.checkin("m1", "s1")
 	if hs, _ := e.q.HostState(e.ctx, "m1"); !hs.Quiescent {
 		t.Fatalf("%+v", hs)
@@ -1173,7 +1173,7 @@ func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
 	checkin := func(session, prev string, reports ...contract.AttemptReport) (contract.CheckinReply, error) {
 		return e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: session, PreviousSession: prev, Inventory: &inv, Attempts: reports})
 	}
-	exited := contract.AttemptReport{Ref: r, Phase: contract.PhaseExited, Started: true}
+	exited := contract.AttemptReport{Ref: r, Phase: contract.PhaseExited, Started: true, StartedAt: &t0}
 	for _, s := range [][2]string{{"s2", "s1"}, {"s3", "s1"}, {"s4", "s2"}} { // each dies before its custody update
 		reply, err := checkin(s[0], s[1], exited)
 		if err != nil || len(reply.Stale) != 0 {
@@ -1258,7 +1258,7 @@ func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
 	if got := e.job(prod.ID); got.State != contract.StateQueued {
 		t.Fatalf("production %s %s while its preemption saved", got.State, got.DiagnosticCode)
 	}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true})
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
 	e.tick()
 	if d := find(e.checkin("m1", "s1"), contract.ActStart); d == nil || d.Ref.Job != prod.ID {
 		t.Fatalf("start %+v, want production", d)
@@ -1383,13 +1383,16 @@ func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
 	}
 }
 
-// Round-8 B1 and round-9 B5: the worker starts a production job while the
-// queue restarts, and reports it after the cutoff. The deadline waits for
-// the machine's report as machine loss does, and judges the start by the
-// worker's stamp of when the command began: a start inside the window is
-// accepted, one after an absolute start_by fails the job and its result is
-// not accepted, whether the start report or only the result says so. With
-// no report by the end of the restart grace, the job fails.
+// Round-8 B1, round-9 B5 and round-10: the worker starts a production job
+// while the queue restarts, and reports it after the cutoff. The deadline
+// waits for the machine's report as machine loss does, and judges the start
+// by the worker's stamp of when the command began: a start inside the
+// window is accepted, one after an absolute start_by fails the job and its
+// result is not accepted, whether the start report or only the result says
+// so. A check-in the worker built before the cutoff, still reporting no
+// start, that reaches the reopened queue after it decides nothing; one
+// built after the cutoff that reports no start fails the job. With no
+// report by the end of the restart grace, the job fails.
 func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
 	for _, c := range []struct {
 		name     string
@@ -1397,7 +1400,11 @@ func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
 		late     bool // the command began after the cutoff
 		silent   bool // no report by the end of the restart grace
 		onlyRes  bool // the result is the first the queue hears of the start
-	}{{name: "on time"}, {name: "silent", silent: true}, {name: "late", absolute: true, late: true}, {name: "late, result only", absolute: true, late: true, onlyRes: true}} {
+		inFlight bool // a pre-start check-in built before the cutoff arrives after it
+		idle     bool // a check-in built after the cutoff still reports no start
+	}{{name: "on time"}, {name: "silent", silent: true}, {name: "late", absolute: true, late: true}, {name: "late, result only", absolute: true, late: true, onlyRes: true},
+		{name: "on time, pre-start check-in lands after the cutoff", inFlight: true}, {name: "late, pre-start check-in lands after the cutoff", absolute: true, late: true, inFlight: true},
+		{name: "not started after the cutoff", idle: true}} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t)
 			p := spec("serve")
@@ -1416,17 +1423,31 @@ func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
 			if d.Launch.StartBy == nil || !d.Launch.StartBy.Equal(cutoff) {
 				t.Fatalf("launch start_by %v, want %v", d.Launch.StartBy, cutoff)
 			}
-			e.checkin("m1", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseStaging})
-			e.clock.Advance(defaultStartWindow - time.Second)
+			staging := contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseStaging}
+			e.checkin("m1", "s1", staging)
+			e.clock.Advance(defaultStartWindow - 2*time.Second)
+			built := e.clock.Now() // the in-flight check-in: no start yet
+			e.clock.Advance(time.Second)
 			e.reopen()
 			e.clock.Advance(3 * time.Second)
 			began := cutoff.Add(-time.Second)
 			if c.late {
 				began = e.clock.Now()
 			}
+			if c.inFlight {
+				e.checkinAt(built, "m1", "s1", staging)
+			}
 			e.tick()
 			if got := e.job(j.ID); got.State != contract.StateRunning {
 				t.Fatalf("failed during the restart grace: %s %s", got.State, got.DiagnosticCode)
+			}
+			if c.idle {
+				e.checkin("m1", "s1", staging)
+				e.tick()
+				if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+					t.Fatalf("no start reported after the cutoff: %s %s", got.State, got.DiagnosticCode)
+				}
+				return
 			}
 			if c.silent {
 				e.clock.Advance(e.cfg.RestartGrace)
