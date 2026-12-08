@@ -1,0 +1,117 @@
+# v7 fleet cutover and rollback
+
+This runbook turns the r6.77 fleet into v7 in one planned pause, and back
+again if needed ([spec §6](spec.md#6-cutover)). It is driven by
+`scripts/v7-cutover.sh` from the operator's Mac. The script reaches each
+machine through a shell prefix you give it and never prints the fleet token:
+v7's installer reads r6.77's credential and joining files by path, in place.
+
+## What it does
+
+| Phase | Where | What happens |
+|---|---|---|
+| `build` | operator | Builds v7 `myce` for each machine's OS and architecture (macOS with cgo, so build on a Mac), the import driver (`v7/cutover/cmd`) and r6.77's export (the deployed tag plus `v7/cutover/export_overlay.go.txt`). |
+| `preflight` | every machine | Copies the binaries to `~/.local/share/mycelium/.v7-cutover/`; checks that each role is an r6.77 install that's running; runs v7's install dry run with the carried settings; records hosts already off; takes an online backup, exports it, imports it into a scratch root and prints the report. Exit 3 means a production blocker. |
+| `drain` | queue | `host off` with no new starts on every worker, then refuses (and turns the hosts back on) if a production attempt is running. Then `host off --stop` on every worker, `host status --wait`, and waits until no attempt is in flight. |
+| `stop` | every machine | Stops each worker service, then the r6.77 queue. |
+| `export` | queue | Final SQLite backup of the stopped database, `PRAGMA integrity_check`, r6.77's own export, then an import into the queue role's `v7/` root. Every count is checked against r6.77's export summary, blobs are hard-linked, and the list of non-terminal job IDs is saved. |
+| `install` | queue first, then the rest | Keeps a private copy of r6.77's `config.json`, `myce`, credential or joining file and service unit under `.v7-cutover/r6.77/ROLE/`. Then `myce install ROLE` runs in place with the settings v7's installer doesn't read itself (listeners, NAS, owner reserve, native roots, personal). The installer keeps the host ID, the credential and joining files, and the queue's TLS identity. It writes v7 state to `ROLE/v7` beside r6.77's untouched `state/`, and starts the service. The account's consumer CLI link moves to v7. |
+| `verify` | queue | Turns the drained hosts back on (hosts that were off before stay off), waits until each machine reports fresh, then checks every carried job ID is present in the expected state. |
+| `rollback` | every machine | Stops v7, ends v7 attempts with SIGTERM (never SIGKILL: killing XPU work can wedge the driver), puts back r6.77's files and units, renames `ROLE/v7` to `ROLE/v7.rolledback-TIME`, starts r6.77 on its own database, and turns the hosts back on. |
+
+`all` runs `drain stop export install verify` and prints each phase's time.
+Nothing is ever deleted: r6.77's role directory and database stay where they
+are, and v7's state is renamed, not removed, on rollback.
+
+## Configuration
+
+A private shell file. Never commit it. Host keys are shell names (letters,
+digits, underscores).
+
+```sh
+WORK=/private/dir/v7-cutover           # binaries and the ledger, 0700
+R677_REF=v3.1.0-rc.20261207.s100r6.77  # the deployed release tag
+QUEUE=hub                              # the queue host's key
+HOSTS="hub gpu mini1"                  # every machine
+SH_hub="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes hub"
+ROLES_hub="queue worker"
+SH_gpu="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes gpu"
+ROLES_gpu="worker"
+SH_mini1="env"                         # this machine
+ROLES_mini1="worker"
+```
+
+Optional: `WINDOW` (default `1h`), how soon a queued production job's start
+deadline blocks the cutover; `QUIESCE_TIMEOUT` (default `60m`) for
+`host status --wait`; `REASON` (default `v7 cutover`). `SVC_KEY=process` runs a
+role as a plain background process instead of launchd or systemd. It exists
+for rehearsals only.
+
+Each machine needs `python3` and a POSIX shell, and the queue host also
+needs `sqlite3`. Linux workers need systemd 254 or newer
+(`DelegateSubgroup`).
+
+## Run it
+
+1. Pick a quiet time: no production attempt running and none due within the
+   hour. Avoid a production morning by choosing the time, not by holding work.
+2. From a clean checkout of the candidate on the operator's Mac:
+
+   ```sh
+   scripts/v7-cutover.sh CONFIG build
+   scripts/v7-cutover.sh CONFIG preflight
+   ```
+
+   Read the report. **Retired format** lines are jobs v7 runs in the current
+   format: a non-production one restarts from scratch (accepted), while a
+   production one blocks until it finishes. **Missing** lines are file
+   references r6.77's store already lacked. The timing line measures the
+   backup, export and import on the live database, so it predicts the pause.
+   Exit 3 means wait for the named production jobs and run it again.
+3. Run the cutover:
+
+   ```sh
+   scripts/v7-cutover.sh CONFIG all
+   ```
+
+   It stops at the first failure with `STOP:` or a message from the machine.
+   Every phase can be rerun on its own once the cause is fixed. `install`
+   keeps the first copy of r6.77's files, so a rerun never saves a
+   half-installed v7 as "r6.77".
+4. Prove it with the live canaries ([spec §7.4](spec.md#74-live-canary-per-machine-kind)),
+   and check `myce skill status` on each account that supplies the skill.
+
+## Roll back
+
+```sh
+scripts/v7-cutover.sh CONFIG rollback
+```
+
+Roll back within the first day, before anyone relies on v7 results. What is
+lost:
+
+- Every job submitted to v7 after the cutover, and every result, log and
+  checkpoint v7 accepted. Keyed submissions can be repeated safely.
+- Progress v7 attempts made since the cutover. Their jobs resume in r6.77
+  from r6.77's last accepted checkpoint, or from scratch if not resumable.
+- Changes made through v7 (policy, host maintenance, cancellations).
+
+r6.77 resumes exactly the queued, paused and running state it had at the
+final backup. The hosts the cutover turned off are turned back on.
+
+## After the rollback window
+
+Remove `ROLE/state` (r6.77's state, including its database), the
+`.v7-cutover/` stage and `ROLE/v7.rolledback-*` once nothing uses them, with
+the sweep's evidence. Environment caches rebuild once on first demand.
+
+## Known gaps
+
+- r6.77's queue health notification (an environment drop-in on the queue
+  unit) has no v7 equivalent until the queue unit passes `--health-hook`.
+- A worker drop-in directory beside a unit keeps applying to the v7 unit.
+  Check `systemctl --user cat myce-ROLE` on each Linux machine before the
+  cutover.
+- launchd units were exercised only by linting the generated plist. The
+  rehearsal ran the Mac worker as a plain process, because a second
+  `local.mycelium.worker` agent would replace the real one.
