@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 // Cache is one machine's environment cache under root:
@@ -523,9 +524,21 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		return err
 	}
 	defer os.RemoveAll(work)
-	env := maps.Clone(act.Env)
-	env["HOME"], env["MYCE_EXTENSION_DIR"] = work, extDir
-	env["MYCE_CHECK_INPUT"], env["MYCE_CHECK_OUTPUT"], env["MYCE_CHECK_WORK"] = filepath.Join(extDir, b.Input), filepath.Join(work, "actual"), work
+	if r.JobEnv == nil {
+		return errors.New("extension check needs the launching attempt's job environment")
+	}
+	// The check runs with the attempt's own job environment, as r6.77 ran it
+	// as the job's command: extensions refuse to start without their job
+	// identity (#2909).
+	checkAct := act
+	checkAct.Env = maps.Clone(act.Env)
+	if checkAct.Env == nil {
+		checkAct.Env = map[string]string{}
+	}
+	checkAct.Env[contract.EnvExtensionDir] = extDir
+	env := r.JobEnv(checkAct)
+	env[contract.EnvCheckInput], env[contract.EnvCheckOutput] = filepath.Join(extDir, b.Input), filepath.Join(work, "actual")
+	env[contract.EnvCheckWork] = procenv.ExtensionWork(x)
 	argv := expand(v.Check, extDir, map[string]contract.Activation{v.Execution.Main.Environment: act})
 	fmt.Fprintf(logs, "qualifying %s: %s\n", x.Name, strings.Join(argv, " "))
 	if r.CheckTimeout > 0 {
@@ -536,7 +549,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, false, logs, ""); err != nil {
 		return fmt.Errorf("qualification check failed: %w", err)
 	}
-	actual, err := os.ReadFile(env["MYCE_CHECK_OUTPUT"])
+	actual, err := os.ReadFile(env[contract.EnvCheckOutput])
 	if err != nil {
 		return fmt.Errorf("qualification check wrote no output: %w", err)
 	}

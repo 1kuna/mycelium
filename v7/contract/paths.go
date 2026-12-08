@@ -64,26 +64,33 @@ const (
 // Environment variables a job sees (docs/jobs.md "What a job sees",
 // docs/files.md, the Python helper). The worker sets them; nothing else.
 const (
-	EnvJobID          = "MYCE_JOB_ID"
-	EnvAttempt        = "MYCE_ATTEMPT"
-	EnvCheckpointDir  = "MYCE_CHECKPOINT_DIR"
-	EnvCheckpointProt = "MYCE_CHECKPOINT_PROTOCOL"             // "checkpoint-local-files-v1" for local_files
-	EnvInterruption   = "MYCE_CHECKPOINT_INTERRUPTION_SECONDS" // host's measured mean time between interruptions
-	EnvCheckpointNote = "MYCE_CHECKPOINT_NOTIFY"
-	EnvDevice         = "MYCE_DEVICE"   // cpu | cuda | xpu | mps-style selector the helper maps for torch
-	EnvPlatform       = "MYCE_PLATFORM" // cuda | xpu | metal | cpu | fake
-	EnvGPUCount       = "MYCE_GPU_COUNT"
-	EnvMachine        = "MYCE_MACHINE"
-	EnvCPUs           = "MYCE_CPUS"
-	EnvScratch        = "MYCE_SCRATCH_DIR"
-	EnvProgressFile   = "MYCE_PROGRESS_FILE"
-	EnvMemoryLimit    = "MYCE_MEMORY_LIMIT_BYTES"
-	EnvInputPrefix    = "MYCE_INPUT_"   // + upper-cased shared input name
-	EnvModelPrefix    = "MYCE_MODEL_"   // + upper-cased model snapshot name
-	EnvSidecarPrefix  = "MYCE_SIDECAR_" // + NAME_PORT
-	EnvEnvironmentDir = "MYCE_ENVIRONMENT_DIR"
-	EnvExtensionDir   = "MYCE_EXTENSION_DIR"
-	EnvCheckOutput    = "MYCE_CHECK_OUTPUT"
+	EnvJobID            = "MYCE_JOB_ID"
+	EnvAttempt          = "MYCE_ATTEMPT"
+	EnvCheckpointDir    = "MYCE_CHECKPOINT_DIR"
+	EnvCheckpointProt   = "MYCE_CHECKPOINT_PROTOCOL"             // "checkpoint-local-files-v1" for local_files
+	EnvInterruption     = "MYCE_CHECKPOINT_INTERRUPTION_SECONDS" // host's measured mean time between interruptions
+	EnvCheckpointNote   = "MYCE_CHECKPOINT_NOTIFY"
+	EnvDevice           = "MYCE_DEVICE"   // cpu | cuda | xpu | mps-style selector the helper maps for torch
+	EnvDevices          = "MYCE_DEVICES"  // the attempt's cards' selectors, comma-separated; empty on CPU
+	EnvPlatform         = "MYCE_PLATFORM" // cuda | xpu | metal | cpu | fake
+	EnvGPUCount         = "MYCE_GPU_COUNT"
+	EnvMachine          = "MYCE_MACHINE"
+	EnvCPUs             = "MYCE_CPUS"
+	EnvScratch          = "MYCE_SCRATCH_DIR"
+	EnvProgressFile     = "MYCE_PROGRESS_FILE"
+	EnvMemoryLimit      = "MYCE_MEMORY_LIMIT_BYTES"
+	EnvInputPrefix      = "MYCE_INPUT_"   // + upper-cased shared input name
+	EnvModelPrefix      = "MYCE_MODEL_"   // + upper-cased model snapshot name
+	EnvSidecarPrefix    = "MYCE_SIDECAR_" // + NAME_PORT
+	EnvEnvironmentDir   = "MYCE_ENVIRONMENT_DIR"
+	EnvExtensionDir     = "MYCE_EXTENSION_DIR"
+	EnvExtensionCache   = "MYCE_EXTENSION_CACHE" // the extension's main environment
+	EnvExtensionName    = "MYCE_EXTENSION_NAME"
+	EnvExtensionVersion = "MYCE_EXTENSION_VERSION"
+	EnvWork             = "MYCE_WORK" // "extension:NAME": the work the baseline is keyed by
+	EnvCheckInput       = "MYCE_CHECK_INPUT"
+	EnvCheckOutput      = "MYCE_CHECK_OUTPUT"
+	EnvCheckWork        = "MYCE_CHECK_WORK" // the check's work, as MYCE_WORK
 
 	// Never passed to a job.
 	EnvToken = "MYCE_TOKEN"

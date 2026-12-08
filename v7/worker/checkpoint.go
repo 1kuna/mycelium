@@ -5,6 +5,7 @@ import (
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 // The worker's half of the checkpoint folder (spec §3.5): read the newest
@@ -64,7 +65,7 @@ func readProgress(d contract.AttemptDirs) (float64, bool) {
 		Completed *float64 `json:"completed"`
 		Total     *float64 `json:"total"`
 	}
-	if readSmallJSON(d.Root, progressName, &p) != nil || p.Completed == nil || p.Total == nil || *p.Total <= 0 || *p.Completed < 0 {
+	if readSmallJSON(d.Root, procenv.ProgressName, &p) != nil || p.Completed == nil || p.Total == nil || *p.Total <= 0 || *p.Completed < 0 {
 		return 0, false
 	}
 	return min(*p.Completed / *p.Total, 1), true

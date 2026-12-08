@@ -1,6 +1,19 @@
-package worker
+// Package procenv builds the environment of every process Mycelium starts
+// for work (spec §1 rule 1 and §3.6): a job's command, an extension's
+// qualification check, and an environment's setup steps. Base is the one
+// starting point for all of them; Attempt is the whole environment of one
+// attempt, used both for its command and for the check that gates it, so
+// the two cannot drift apart again (#2909).
+//
+// Everything starts from the allow-listed part of the worker's own
+// environment, never the whole of it: a service may run inside a login
+// session whose agent sockets and bus addresses are credentials. The fleet's
+// own variables are removed last. The runner removes MYCE_TOKEN once more as
+// a last guard.
+package procenv
 
 import (
+	"maps"
 	"math"
 	"path/filepath"
 	"slices"
@@ -9,13 +22,6 @@ import (
 
 	"mycelium/v7/contract"
 )
-
-// The job environment (spec §1 rule 1 and §3.6). It starts from the
-// allow-listed part of the worker's own environment, never the whole of it:
-// a service may run inside a login session whose agent sockets and bus
-// addresses are credentials. Then run.env, the environment's activation and
-// the MYCE_* job variables layer on top, and the fleet's own variables are
-// removed again. The runner removes MYCE_TOKEN once more as a last guard.
 
 // gpuRuntimeVariables are driver and runtime settings an operator sets on
 // the worker for accelerator libraries to load. Selectors among them are
@@ -38,16 +44,19 @@ var networkVariables = strings.Fields(`HTTPS_PROXY https_proxy HTTP_PROXY http_p
 var threadVariables = strings.Fields(`OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS
 	VECLIB_MAXIMUM_THREADS NUMEXPR_NUM_THREADS RAYON_NUM_THREADS GOMAXPROCS`)
 
-// fleetVariables never reach a job (MY-23).
+// fleetVariables never reach a work process (MY-23).
 var fleetVariables = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin}
 
-// progressFile is where a job reports its progress (MYCE_PROGRESS_FILE).
-func progressFile(d contract.AttemptDirs) string { return filepath.Join(d.Root, progressName) }
+// ProgressName is the file, in an attempt's root, where its job reports
+// progress (MYCE_PROGRESS_FILE).
+const ProgressName = "progress.json"
 
-const progressName = "progress.json"
+// ProgressFile is MYCE_PROGRESS_FILE for an attempt.
+func ProgressFile(d contract.AttemptDirs) string { return filepath.Join(d.Root, ProgressName) }
 
-// baseEnv keeps the allow-listed part of the worker's environment.
-func baseEnv(environ []string) map[string]string {
+// Base is the allow-listed part of the worker's environment, with every
+// layer laid over it in order and the fleet's variables removed.
+func Base(environ []string, layers ...map[string]string) map[string]string {
 	env := map[string]string{}
 	for _, entry := range environ {
 		k, v, ok := strings.Cut(entry, "=")
@@ -61,35 +70,45 @@ func baseEnv(environ []string) map[string]string {
 			env[k] = v
 		}
 	}
+	for _, l := range layers {
+		maps.Copy(env, l)
+	}
+	for _, k := range fleetVariables {
+		delete(env, k)
+	}
 	return env
 }
 
-// jobEnv is the final environment of one attempt's command.
-func jobEnv(environ []string, l *contract.Launch, d contract.AttemptDirs, act contract.Activation, inputs map[string]string, devices []contract.Device, machine string) map[string]string {
-	env := baseEnv(environ)
-	for k, v := range l.Env {
-		env[k] = v
-	}
-	for k, v := range act.Env {
-		env[k] = v
-	}
+// Attempt is the environment of one attempt's processes: its command and
+// the extension check that runs before it, which r6.77 ran as the job's own
+// command with the same variables. run.env and the environment's activation
+// layer over the worker's allow-list, then the MYCE_* job variables, which
+// neither may override.
+func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act contract.Activation, inputs map[string]string, devices []contract.Device, machine string) map[string]string {
 	platform := l.Variant.Target.Platform
 	if l.Variant.Cards == 0 {
 		platform = "cpu"
 	}
 	cpus := strconv.Itoa(max(1, int(math.Ceil(l.Cores))))
+	selectors := make([]string, 0, len(devices))
+	for _, dev := range devices {
+		selectors = append(selectors, dev.Selector)
+	}
 	job := map[string]string{
 		contract.EnvJobID:         l.Ref.Job,
 		contract.EnvAttempt:       strconv.Itoa(l.Ref.Attempt),
 		contract.EnvCheckpointDir: d.Checkpoint,
 		contract.EnvPlatform:      platform,
 		contract.EnvDevice:        deviceName(platform),
+		contract.EnvDevices:       strings.Join(selectors, ","),
 		contract.EnvGPUCount:      strconv.Itoa(len(devices)),
 		contract.EnvMachine:       machine,
 		contract.EnvCPUs:          cpus,
 		contract.EnvScratch:       d.Scratch,
-		contract.EnvProgressFile:  progressFile(d),
+		contract.EnvProgressFile:  ProgressFile(d),
 		"TMPDIR":                  d.Tmp,
+		"TMP":                     d.Tmp,
+		"TEMP":                    d.Tmp,
 	}
 	if l.CheckpointPolicy == "local_files" {
 		job[contract.EnvCheckpointProt] = contract.CheckpointProtocolFiles
@@ -103,22 +122,30 @@ func jobEnv(environ []string, l *contract.Launch, d contract.AttemptDirs, act co
 	if act.Dir != "" {
 		job[contract.EnvEnvironmentDir] = act.Dir
 	}
+	if x := l.Extension; x != nil {
+		// r6.77's extension stage variables. MYCE_EXTENSION_DIR comes with
+		// the activation; the main environment is what r6.77 called the
+		// extension's cache.
+		job[contract.EnvExtensionName], job[contract.EnvExtensionVersion] = x.Name, x.Version
+		job[contract.EnvWork] = ExtensionWork(x)
+		job[contract.EnvExtensionCache] = act.Dir
+		job["PYTHONDONTWRITEBYTECODE"] = "1"
+	}
 	for k, v := range inputs { // MYCE_INPUT_* and MYCE_MODEL_*; the runtime adds MYCE_SIDECAR_*
 		job[k] = v
 	}
-	for k, v := range job {
-		env[k] = v
-	}
+	env := Base(environ, l.Env, act.Env, job)
 	for _, k := range threadVariables {
 		if _, set := env[k]; !set {
 			env[k] = cpus
 		}
 	}
-	for _, k := range fleetVariables {
-		delete(env, k)
-	}
 	return env
 }
+
+// ExtensionWork is MYCE_WORK, and MYCE_CHECK_WORK in a check: the work an
+// extension's baseline is keyed by.
+func ExtensionWork(x *contract.Extension) string { return "extension:" + x.Name }
 
 // deviceName is MYCE_DEVICE: the device string the job hands its framework.
 // Cards are renumbered from zero in the job's own view.

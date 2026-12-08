@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 func hash(v any) string {
@@ -154,16 +155,17 @@ func installBinary(r contract.EnvironmentRecipe, dir string) error {
 	return os.WriteFile(filepath.Join(dir, "bin", path.Base(r.Binary)), b, 0700)
 }
 
-// buildEnv is the whole environment of a build: tools from PATH, caches
-// under the cache root, nothing else from the worker (never its token).
+// buildEnv is the whole environment of a build (an environment's and an
+// extension's setup): the worker's allow-list every work process starts
+// from (procenv.Base, never its token), with caches under the cache root.
 func buildEnv(root, dir string) map[string]string {
 	downloads := filepath.Join(root, "downloads")
-	return map[string]string{
-		"PATH": os.Getenv("PATH"), "HOME": dir, "TMPDIR": filepath.Join(dir, ".tmp"), "LANG": "C.UTF-8",
+	return procenv.Base(os.Environ(), map[string]string{
+		"HOME": dir, "TMPDIR": filepath.Join(dir, ".tmp"), "LANG": "C.UTF-8",
 		"UV_CACHE_DIR": filepath.Join(downloads, "uv"), "UV_PYTHON_INSTALL_DIR": filepath.Join(root, "python"),
 		"UV_PROJECT_ENVIRONMENT": filepath.Join(dir, "venv"), "UV_LINK_MODE": "copy",
 		"PIXI_CACHE_DIR": filepath.Join(downloads, "pixi"), "PIXI_NO_PROGRESS": "true", "npm_config_update_notifier": "false",
-	}
+	})
 }
 
 // expand replaces the literal argv placeholders: {extension},

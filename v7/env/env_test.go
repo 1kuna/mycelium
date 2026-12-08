@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
 )
 
 // execRunner is a contract.Runner that runs real commands with os/exec and
@@ -207,6 +208,16 @@ func TestPixiBuild(t *testing.T) {
 
 // The fixture extension: a build-only environment and a check that copies
 // its input to its output, compared exactly with the bundled baseline.
+// attemptEnv is the launching attempt's environment the worker hands a check.
+func attemptEnv(t *testing.T, x *contract.Extension) func(contract.Activation) map[string]string {
+	root := t.TempDir()
+	d := contract.AttemptDirs{Root: root, Work: root, Tmp: root, Checkpoint: root, Scratch: root}
+	l := &contract.Launch{Ref: contract.AttemptRef{Job: "job-1", Attempt: 1}, Extension: x, Variant: contract.Variant{Target: x.Variants[0].Target}}
+	return func(a contract.Activation) map[string]string {
+		return procenv.Attempt(os.Environ(), l, d, a, nil, nil, "m")
+	}
+}
+
 func fixtureExtension(t *testing.T, check string) *contract.Extension {
 	target := contract.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}
 	x := contract.Extension{Name: "fixture", Version: "1", Purpose: "test", Variants: []contract.ExtensionVariant{{
@@ -233,12 +244,13 @@ func fixtureExtension(t *testing.T, check string) *contract.Extension {
 // into preparation, which the next Prepare does by itself. The check holds
 // only its own card.
 func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
-	x := fixtureExtension(t, `test -z "${MYCE_TOKEN:-}" && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	t.Setenv("MYCE_TOKEN", "fleet-secret")
+	x := fixtureExtension(t, `test -z "${MYCE_TOKEN:-}" && test "$MYCE_JOB_ID" = job-1 && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]
 	c, r, _ := newCache(t)
 	card := contract.Device{ID: "fake:1", Platform: "fake", Fingerprint: "driver-a"}
 	inv := contract.Inventory{Devices: []contract.Device{{ID: "fake:0", Platform: "fake", Fingerprint: "driver-a"}, card}}
-	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, Devices: []contract.Device{card}}
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, Devices: []contract.Device{card}, JobEnv: attemptEnv(t, x)}
 	checks := func() int {
 		n := 0
 		for _, s := range r.started() {
@@ -300,7 +312,7 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	x := fixtureExtension(t, `echo different > "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]
 	c, _, _ := newCache(t)
-	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true})
+	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)})
 	if err == nil || !strings.Contains(err.Error(), "differs from native baseline") {
 		t.Fatalf("failed check: %v", err)
 	}
