@@ -458,6 +458,11 @@ definition and role directory to recoverable Trash. The final worker on a host
 also clears its host maintenance status. Shared credential files, external
 data directories and NAS data stay in place.
 
+A machine that is already gone (status shows it silent) and holds no work can't
+uninstall itself. Run `myce leave --name MACHINE --now` from any authorized
+machine, and the queue forgets it. If its worker ever checks in again, it
+introduces itself with its inventory and joins as before.
+
 Keep the queue reachable during removal. If the command stops partway through,
 rerun it with the same installation config to finish. `myce uninstall --config
 CONFIG` for a queue installation still stops its local service and archives its

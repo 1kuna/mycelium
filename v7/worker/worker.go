@@ -257,6 +257,11 @@ func (w *worker) cycle(ctx context.Context) {
 	c := w.checkin()
 	reply, err := w.cfg.API.Checkin(ctx, c)
 	if err != nil {
+		if api := (*contract.APIError)(nil); errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
+			w.mu.Lock()
+			w.sentInv = false // the queue forgot this machine: introduce it again
+			w.mu.Unlock()
+		}
 		if ctx.Err() == nil {
 			log.Printf("worker: check-in: %v", err)
 			if !w.blockedSaid && runtime.GOOS == "darwin" && errors.Is(err, syscall.EHOSTUNREACH) {

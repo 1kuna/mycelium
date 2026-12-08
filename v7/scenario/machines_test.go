@@ -66,6 +66,42 @@ func TestLeave(t *testing.T) {
 	})
 }
 
+// A machine that is gone (silent, holding nothing) is forgotten when an
+// operator makes it leave; a machine still checking in only leaves. Records
+// carried over from r6.77's per-GPU workers were such machines.
+func TestLeaveForgetsAGoneMachine(t *testing.T) {
+	f := newFleet(t, cpuBox, cpuBox)
+	f.machine("cpu-b").online = false
+	f.wait(10 * time.Minute)
+	names := func() []string {
+		v, err := f.node.Queue.View(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, m := range v.Machines {
+			out = append(out, m.ID)
+		}
+		slices.Sort(out)
+		return out
+	}
+	if _, err := f.c.Leave(f.ctx, "cpu-b", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.c.Leave(f.ctx, "cpu-a", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(); !slices.Equal(got, []string{"cpu-a"}) {
+		t.Fatalf("machines after leave: %v, want the live one kept and the gone one forgotten", got)
+	}
+	f.restart()
+	if got := names(); !slices.Equal(got, []string{"cpu-a"}) {
+		t.Fatalf("machines after a queue restart: %v", got)
+	}
+	f.machine("cpu-b").online = true
+	f.until("the returning worker joins again", func() bool { return slices.Contains(names(), "cpu-b") })
+}
+
 // Production (spec §2.4 rank, §2.5 moves, MY-56): first in rank, uses idle
 // capacity before interrupting anything, and preempts only through exact
 // release.

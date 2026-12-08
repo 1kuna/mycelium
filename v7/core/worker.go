@@ -42,7 +42,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	now := q.clock.Now()
 	m := q.machines[c.Machine]
 	if m == nil && c.Inventory == nil {
-		return contract.CheckinReply{}, fieldErr(contract.CodeRequestInvalid, "inventory", "a machine's first check-in carries its inventory")
+		// A machine the queue doesn't know (new, or forgotten after it left
+		// while gone): its worker sends its inventory again.
+		return contract.CheckinReply{}, apiErr(404, contract.CodeMachineUnknown, "machine is unknown; check in with its inventory")
 	}
 	// A worker whose custody names the bound session, or one it took over,
 	// succeeds it: knowing the session proves it read this machine's custody.
