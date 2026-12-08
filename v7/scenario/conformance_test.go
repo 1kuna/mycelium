@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/api"
 	"mycelium/v7/contract"
@@ -101,6 +102,21 @@ func TestJobRepliesSatisfyPinnedSchemas(t *testing.T) {
 		f.until("succeeds", f.is(id, contract.StateSucceeded))
 		f.conformJob("succeeded", id)
 		f.conform(pinned.Ledger, "ledger", f.raw("GET", "/api/jobs/"+id+"/ledger", nil))
+		// A finished graph is released by cancelling it: the ack names the
+		// stored first cancel time, unchanged on a retry by key.
+		first := f.conform(pinned.Cancel, "cancel succeeded", f.raw("POST", "/api/jobs/"+id+"/cancel", nil))
+		f.clock.Advance(time.Minute)
+		again := f.conform(pinned.Cancel, "cancel succeeded by key", f.raw("POST", "/api/jobs/cancel", map[string]string{"project": s.Project, "submission_key": "plain-1"}))
+		at, _ := first["acknowledged_at"].(string)
+		if _, err := time.Parse(time.RFC3339Nano, at); err != nil || !strings.HasSuffix(at, "Z") || again["acknowledged_at"] != at {
+			t.Errorf("acknowledged_at %v then %v, want one stored UTC time", first["acknowledged_at"], again["acknowledged_at"])
+		}
+		if first["state"] != "succeeded" || first["release"] != "confirmed" || again["job_id"] != id {
+			t.Errorf("cancel of a succeeded job: %v then %v", first, again)
+		}
+		if got := f.conformJob("succeeded after cancel", id); got["state"] != "succeeded" || got["output_refs"] == nil {
+			t.Errorf("a finished job stays as it finished: %v", got)
+		}
 	})
 
 	t.Run("cancelled job", func(t *testing.T) {

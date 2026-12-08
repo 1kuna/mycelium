@@ -69,9 +69,15 @@ func (q *Queue) cancellation(j *store.Job) contract.Cancellation {
 		k := j.Spec.SubmissionKey
 		c.SubmissionKey = &k
 	}
-	if j.CancelledAt != nil {
-		at := j.CancelledAt.UTC()
-		c.AcknowledgedAt = &at
+	// r6.77's acknowledged_at: the stored first cancellation time, echoed
+	// on retries; for a job that had finished before its first cancel, when
+	// that cancel arrived (cancel records it).
+	for _, at := range []*time.Time{j.CancelledAt, j.CancelAcked} {
+		if at != nil {
+			t := at.UTC()
+			c.AcknowledgedAt = &t
+			break
+		}
 	}
 	r := q.release(j)
 	c.Release = &r
