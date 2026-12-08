@@ -8,13 +8,14 @@ import (
 )
 
 // poolHistory measures one pool's keep (memory v2): the largest burst of
-// others' use (a fall in free memory that the attempts' own growth doesn't
-// explain) and, on a pool the kernel doesn't contain, the stop term: the
+// others' use (a rise in the pool's used memory less the attempts'
+// footprints) and, on a pool the kernel doesn't contain, the stop term: the
 // fastest attempt growth times the detection interval. Both are maxima over
 // hourly buckets of the last day, the owners' window memory v2 keeps.
 type poolHistory struct {
 	lastFree  uint64
 	lastFoot  map[contract.AttemptRef]uint64
+	lastRead  bool // every attempt's footprint was read at the last sample
 	bursts    [24]uint64
 	growth    [24]float64 // bytes per second
 	hour      int64
@@ -23,7 +24,18 @@ type poolHistory struct {
 
 const keepBuckets = 24
 
-func (h *poolHistory) observe(now time.Time, free uint64, foot map[contract.AttemptRef]uint64, interval time.Duration) {
+// observe folds in one sample: free memory and each attempt's footprint,
+// with read false when some attempt's footprint couldn't be read whole.
+//
+// Others' use is the pool's used memory less every attempt's footprint, so a
+// burst is the fall in free memory less the change in the footprints' sum.
+// An attempt first sampled held nothing at the last sample: its whole
+// footprint is its own growth. The interval measures others' use only when
+// every attempt's footprint is known at both ends: a reading that failed
+// misses the attempt's memory, and an attempt gone from the sample (exited,
+// or let go while its tree still ends) has no reading at this end, so the
+// interval would charge the attempt's own change to the owners.
+func (h *poolHistory) observe(now time.Time, free uint64, foot map[contract.AttemptRef]uint64, read bool, interval time.Duration) {
 	hour := now.Unix() / 3600
 	if hour != h.hour {
 		for i := h.hour + 1; i <= hour && i-h.hour <= keepBuckets; i++ {
@@ -32,19 +44,24 @@ func (h *poolHistory) observe(now time.Time, free uint64, foot map[contract.Atte
 		h.hour = hour
 	}
 	b := hour % keepBuckets
-	if !h.sampledAt.IsZero() && interval > 0 {
-		var grew uint64
-		for ref, f := range foot {
-			if prev, ok := h.lastFoot[ref]; ok && f > prev {
-				grew += f - prev
-				h.growth[b] = max(h.growth[b], float64(f-prev)/interval.Seconds())
-			}
-		}
-		if h.lastFree > free && h.lastFree-free > grew {
-			h.bursts[b] = max(h.bursts[b], h.lastFree-free-grew)
+	known := read && h.lastRead && !h.sampledAt.IsZero() && interval > 0
+	for ref := range h.lastFoot {
+		if _, ok := foot[ref]; !ok {
+			known = false
 		}
 	}
-	h.lastFree, h.lastFoot, h.sampledAt = free, foot, now
+	if known {
+		own := 0.0 // change in the footprints' sum, bytes
+		for ref, f := range foot {
+			d := float64(f) - float64(h.lastFoot[ref])
+			own += d
+			h.growth[b] = max(h.growth[b], d/interval.Seconds())
+		}
+		if burst := float64(h.lastFree) - float64(free) - own; burst > 0 {
+			h.bursts[b] = max(h.bursts[b], uint64(burst))
+		}
+	}
+	h.lastFree, h.lastFoot, h.lastRead, h.sampledAt = free, foot, read, now
 }
 
 // keep is max(owner reserve, idle burst), plus the stop term when the pool
@@ -61,7 +78,7 @@ func (h *poolHistory) keep(reserve uint64, contained bool, interval time.Duratio
 	return k
 }
 
-func (p *local) pool(name string, capacity, free, reserve uint64, contained bool, readings []contract.AttemptReading, interval time.Duration) contract.Pool {
+func (p *local) pool(name string, capacity, free, reserve uint64, contained bool, readings []contract.AttemptReading, read bool, interval time.Duration) contract.Pool {
 	h := p.pools[name]
 	if h == nil {
 		h = &poolHistory{}
@@ -71,7 +88,7 @@ func (p *local) pool(name string, capacity, free, reserve uint64, contained bool
 	for _, r := range readings {
 		foot[r.Ref] = r.Footprint[name]
 	}
-	h.observe(time.Now(), free, foot, interval)
+	h.observe(time.Now(), free, foot, read, interval)
 	keep := h.keep(reserve, contained, interval)
 	return contract.Pool{Name: name, CapacityBytes: capacity, FreeBytes: free - min(free, keep), KeepBytes: keep, Contained: contained}
 }

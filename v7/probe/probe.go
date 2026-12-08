@@ -123,10 +123,11 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 	}
 	now := time.Now()
 	s := contract.Sample{At: now}
+	read := true // every attempt's footprint read whole this sample
 	for _, a := range attempts {
 		r, err := a.Reading()
 		if err != nil {
-			r.Clean = false
+			r.Clean, read = false, false
 		}
 		s.Attempts = append(s.Attempts, r)
 	}
@@ -161,7 +162,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 	if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
 		ramCap = uint64(p.cfg.SliceGB * (1 << 30))
 	}
-	s.Pools = append(s.Pools, p.pool("ram", ramCap, avail, reserve, contained, s.Attempts, interval))
+	s.Pools = append(s.Pools, p.pool("ram", ramCap, avail, reserve, contained, s.Attempts, read, interval))
 	if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
 		var used uint64
 		for _, r := range s.Attempts {
@@ -173,7 +174,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 		if d.Unified {
 			continue
 		}
-		s.Pools = append(s.Pools, p.pool(d.ID, d.MemoryBytes, free[d.ID], 0, false, s.Attempts, interval))
+		s.Pools = append(s.Pools, p.pool(d.ID, d.MemoryBytes, free[d.ID], 0, false, s.Attempts, read, interval))
 	}
 	s.Disk = volumes([]string{p.cfg.StateRoot, p.cfg.CacheRoot})
 
