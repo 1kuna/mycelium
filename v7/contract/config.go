@@ -32,6 +32,7 @@ type NodeConfig struct {
 	FileRetention time.Duration `json:"file_retention,omitempty"`        // default 72h (MY-47)
 	Path          string        `json:"path,omitempty"`                  // the service PATH: environment builds find uv, pixi and npm on it
 	UnitEnv       string        `json:"unit_environment_file,omitempty"` // Linux: non-secret variables the unit loads (GPU library paths, r6.77's gpu.env)
+	HealthHook    string        `json:"health_hook,omitempty"`           // queue role: executable that receives health alerts (r6.77's MYCE_HEALTH_NOTIFY)
 }
 
 // StateFormat is the content of .myce-format in a v7 state root. A non-empty
