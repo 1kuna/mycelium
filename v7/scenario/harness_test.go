@@ -268,6 +268,9 @@ var (
 	twoGPU = kind{name: "two-gpu", os: "linux", arch: "amd64", cpus: 32, ramGB: 128,
 		devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", Selector: "0", Fingerprint: "c2", MemoryBytes: 24 * gib},
 			{ID: "cuda:1", Platform: "cuda", Selector: "1", Fingerprint: "c3", MemoryBytes: 24 * gib}}}
+	xpuHost = kind{name: "xpu", os: "linux", arch: "amd64", cpus: 24, ramGB: 64,
+		devices: []contract.Device{{ID: "xpu:0", Platform: "xpu", Selector: "0", Fingerprint: "x0", MemoryBytes: 24 * gib},
+			{ID: "xpu:1", Platform: "xpu", Selector: "1", Fingerprint: "x1", MemoryBytes: 24 * gib}}}
 	macGPU = kind{name: "mac", os: "darwin", arch: "arm64", cpus: 12, ramGB: 64, unified: true,
 		devices: []contract.Device{{ID: "metal:0", Platform: "metal", Selector: "0", Fingerprint: "m0", MemoryBytes: 64 * gib, Unified: true}}}
 )

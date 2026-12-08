@@ -124,6 +124,47 @@ func TestProduction(t *testing.T) {
 			t.Fatalf("preempted job %s retries %d", got.State, got.InfrastructureRetries)
 		}
 	})
+	t.Run("a repeat production job on an XPU host takes one card and stops nothing else", func(t *testing.T) {
+		// The canary's shape: the command's history was recorded from an
+		// entry that names no OS or arch; the production entry names them.
+		f := newFleet(t, xpuHost)
+		m := f.machine("xpu-a")
+		xpu := func(s contract.Spec) contract.Spec {
+			s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"xpu"}}, MemoryGB: 4}
+			return s
+		}
+		first := f.submit(xpu(command("serve")))
+		f.until("the history run starts", m.runsAny(first.ID))
+		m.attempt(first.ID).foot = 2 * gib
+		if err := m.exit(first.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		holders := []string{f.submit(sized(xpu(resumable(command("exp-a"))), 8)).ID, f.submit(sized(xpu(resumable(command("exp-b"))), 8)).ID}
+		f.until("both cards are held", func() bool { return m.runs(holders[0]) && m.runs(holders[1]) })
+		prod := xpu(class(keyed(command("serve"), "prod"), "production"))
+		prod.Targets = []contract.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "xpu"}}
+		j := f.submit(prod)
+		f.until("a holder is asked to stop", func() bool { return m.stopped(holders[0]) != nil || m.stopped(holders[1]) != nil })
+		for range 3 {
+			f.step()
+		}
+		if m.stopped(holders[0]) != nil && m.stopped(holders[1]) != nil {
+			t.Fatal("production stopped both card holders for one card")
+		}
+		stopped, kept := holders[0], holders[1]
+		if m.stopped(kept) != nil {
+			stopped, kept = kept, stopped
+		}
+		m.exit(stopped, 143, nil)
+		f.until("production starts", m.runsAny(j.ID))
+		a := m.attempt(j.ID)
+		if len(a.launch.Devices) != 1 || a.launch.Expected["ram"] != 2*gib {
+			t.Fatalf("production took cards %v and %d GiB of RAM, want one card and its measured 2 GiB", a.launch.Devices, a.launch.Expected["ram"]/gib)
+		}
+		if m.stopped(kept) != nil || !m.runs(kept) {
+			t.Fatalf("%s stopped beside the one card production needed", kept)
+		}
+	})
 	t.Run("production is never stopped for lower work", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
