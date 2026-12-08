@@ -67,33 +67,93 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		return contract.Job{}, err
 	}
 
-	q.mu.Lock()
-	if id, done, err := q.replay(submitted, fp); done || err != nil {
+	for {
+		rows, err := q.producerRows(spec.After)
+		if err != nil {
+			return contract.Job{}, err
+		}
+		q.mu.Lock()
+		if id, done, err := q.replay(submitted, fp); done || err != nil {
+			q.mu.Unlock()
+			return q.replied(id, err)
+		}
+		if err := q.fenced("files", epoch, stored(spec)); err != nil {
+			q.mu.Unlock()
+			return contract.Job{}, err
+		}
+		if !q.rowsCurrent(rows) {
+			q.mu.Unlock()
+			continue // the producer finished since its rows were read
+		}
+		var id string
+		err = q.tx(func(w *txn) error {
+			w.rows = rows
+			if spec.After != nil {
+				if err := q.checkProducer(w, spec); err != nil {
+					return err
+				}
+			}
+			j := q.newJob(w, spec, fp, r.NotifyTarget)
+			id = j.ID
+			if spec.SubmissionKey != "" {
+				w.extra = append(w.extra, func(tx *store.Tx) error {
+					return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: id})
+				})
+			}
+			return nil
+		})
 		q.mu.Unlock()
 		return q.replied(id, err)
 	}
-	if err := q.fenced("files", epoch, stored(spec)); err != nil {
-		q.mu.Unlock()
-		return contract.Job{}, err
+}
+
+// producerRows reads, without q.mu, the rows an `after:` edge resolves
+// against once its producer has left memory: the producer and, when that
+// fan-out has finished, the piece the edge selects. A live producer is
+// read from memory instead.
+func (q *Queue) producerRows(a *contract.PieceDependency) (map[string]*store.Job, error) {
+	rows := map[string]*store.Job{}
+	if a == nil {
+		return rows, nil
 	}
-	var id string
-	err = q.tx(func(w *txn) error {
-		if spec.After != nil {
-			if err := q.checkProducer(spec); err != nil {
-				return err
-			}
-		}
-		j := q.newJob(w, spec, fp, r.NotifyTarget)
-		id = j.ID
-		if spec.SubmissionKey != "" {
-			w.extra = append(w.extra, func(tx *store.Tx) error {
-				return tx.PutSubmission(&store.Submission{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: fp, Job: id})
-			})
-		}
-		return nil
+	return rows, q.db.Read(func(tx *store.Tx) error {
+		return readProducer(tx, a, rows)
 	})
-	q.mu.Unlock()
-	return q.replied(id, err)
+}
+
+// readProducer adds an edge's stored producer rows to rows.
+func readProducer(tx *store.Tx, a *contract.PieceDependency, rows map[string]*store.Job) error {
+	p, err := tx.Job(a.Job)
+	if err != nil || p == nil {
+		return err
+	}
+	rows[p.ID] = p
+	if a.Piece == "" || !p.State.Terminal() {
+		return nil
+	}
+	for _, id := range p.Children {
+		c, err := tx.Job(id)
+		if err != nil {
+			return err
+		}
+		if c != nil && c.Piece == a.Piece {
+			rows[id] = c
+			return nil
+		}
+	}
+	return nil
+}
+
+// rowsCurrent reports rows read before the lock that still say what memory
+// would: each is finished (a finished row never changes) or live in memory,
+// which a write reads first. Caller holds q.mu.
+func (q *Queue) rowsCurrent(rows map[string]*store.Job) bool {
+	for id, r := range rows {
+		if !r.State.Terminal() && q.jobs[id] == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // replied is the detailed reply for the job a call bound, read after the
@@ -252,14 +312,14 @@ func (q *Queue) newJob(w *txn, spec contract.Spec, fp, notify string) *store.Job
 	return j
 }
 
-// ready binds a new job's producer edge, or starts its start window.
+// ready resolves a new job's producer edge, or starts its start window.
 func (q *Queue) ready(w *txn, j *store.Job) {
 	if j.Spec.After == nil {
 		q.markReady(w, j)
 		return
 	}
 	j.Dependency = &contract.DependencyState{State: "blocked"}
-	q.bindDependency(w, j)
+	q.resolve(w, j.ID)
 }
 
 // markReady starts a production job's start window: paused and `after:`
@@ -344,12 +404,9 @@ func refs(m contract.FileManifest) []contract.FileRef {
 }
 
 // checkProducer validates an `after:` edge against its producer.
-func (q *Queue) checkProducer(s contract.Spec) error {
+func (q *Queue) checkProducer(w *txn, s contract.Spec) error {
 	a := s.After
-	p := q.jobs[a.Job]
-	if p == nil {
-		p = q.storedJob(a.Job)
-	}
+	p := w.view(a.Job)
 	if p == nil || p.Spec.Project != s.Project || p.Parent != "" {
 		return fieldErr(contract.CodeRequestInvalid, "after", "after.job must be the full ID of a job in the same project, not a piece")
 	}

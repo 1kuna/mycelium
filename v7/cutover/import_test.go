@@ -484,3 +484,36 @@ func TestImportCarriesGroupedChildPieces(t *testing.T) {
 		t.Fatalf("parent %s with outputs %v, want %v", done.State, got, want)
 	}
 }
+
+// A finished fan-out carried over says its machines were released once a
+// piece ran: its release status reads the parent's own row, which r6.77
+// never wrote that answer on.
+func TestImportedFinishedFanOutConfirmsRelease(t *testing.T) {
+	spec := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"fan_out":{"pieces":[{"key":"a","args":["1"]}]}}`
+	child := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep","1"]},"needs":{"platform":{},"memory_gb":0},"resumable":false}`
+	dump := strings.Join([]string{
+		`{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`,
+		`{"kind":"job","id":"donefan1","spec":` + spec + `,"state":"succeeded","queued":"2026-12-08T09:00:00Z","finished_at":"2026-12-08T09:30:00Z","fan_out_children":["donepc01"]}`,
+		`{"kind":"job","id":"donepc01","spec":` + child + `,"state":"succeeded","queued":"2026-12-08T09:00:00Z","attempt":1,"batch_parent":"donefan1","piece":"a","finished_at":"2026-12-08T09:30:00Z"}`,
+	}, "\n") + "\n"
+	out := filepath.Join(t.TempDir(), "dump.jsonl")
+	os.WriteFile(out, []byte(dump), 0o600)
+	clock := contract.NewFakeClock(importAt)
+	db := filepath.Join(t.TempDir(), "queue.db")
+	if _, err := Import(out, db, clock); err != nil {
+		t.Fatal(err)
+	}
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
+		Blobs: storedBlobs{}, LegacyFingerprint: author.LegacyFingerprint, FileRetention: core.DefaultFileRetention})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	c, err := q.Cancel(context.Background(), "donefan1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Release == nil || *c.Release != "confirmed" {
+		t.Fatalf("release %+v, want confirmed", c)
+	}
+}

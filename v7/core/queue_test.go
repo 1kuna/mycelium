@@ -341,6 +341,13 @@ func TestFinishedFanOutCancellationReadsNoPieceRows(t *testing.T) {
 
 	ran := fan()
 	r := e.start("m1", "s1")
+	// No further piece starts: a plan pass after this release would
+	// otherwise grant the other piece (or the next fan-out's) to the idle
+	// machine, and a cancelled fan-out with a granted attempt rightly waits
+	// for its release.
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -385,6 +392,141 @@ func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
 	e.q.Cancel(e.ctx, p2.ID)
 	if got := e.job(cj2.ID); got.State != contract.StateCancelled {
 		t.Fatalf("consumer of cancelled producer: %s", got.State)
+	}
+
+	// A production stage submitted after its producer failed or was
+	// cancelled settles in the same write, as r6.77's did, and stays settled
+	// across a restart: its start window never begins while it waits.
+	late := spec("c")
+	late.Class = "production"
+	late.After = &contract.PieceDependency{Job: pj.ID, Outputs: map[string]string{"i": "o"}}
+	lj := e.submit(late)
+	late.After = &contract.PieceDependency{Job: p2.ID, Outputs: map[string]string{"i": "o"}}
+	lj2 := e.submit(late)
+	for range 2 {
+		if got := e.job(lj.ID); got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" {
+			t.Fatalf("stage submitted after its producer failed: %s %s", got.State, got.DiagnosticCode)
+		}
+		if got := e.job(lj2.ID); got.State != contract.StateCancelled || got.DiagnosticCode != "upstream_cancelled" {
+			t.Fatalf("stage submitted after its producer was cancelled: %s %s", got.State, got.DiagnosticCode)
+		}
+		e.reopen()
+	}
+}
+
+// A stage that an earlier build or the import left waiting on a producer
+// that had already failed settles when the queue opens.
+func TestOpenSettlesStageWhoseProducerFinished(t *testing.T) {
+	e := newEnv(t)
+	prod := spec("p")
+	prod.Outputs = map[string]string{"o": "o"}
+	pj := e.submit(prod)
+	c := spec("c")
+	c.Class = "production"
+	c.After = &contract.PieceDependency{Job: pj.ID, Outputs: map[string]string{"i": "o"}}
+	cj := e.submit(c)
+	e.q.Close()
+	db, err := store.Open(e.cfg.DB, e.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Write(func(tx *store.Tx) error {
+		p, err := tx.Job(pj.ID)
+		if err != nil {
+			return err
+		}
+		p.State, p.FinishedAt = contract.StateFailed, tptr(t0)
+		return tx.PutJob(p)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	e.open()
+	if got := e.job(cj.ID); got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" {
+		t.Fatalf("stranded stage after reopening: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+// pieceStage submits a two-piece fan-out, starts one piece and submits a
+// stage on the other piece. It returns the fan-out, the running piece's
+// attempt and the stage.
+func pieceStage(e *env) (contract.Job, contract.AttemptRef, contract.Job) {
+	e.t.Helper()
+	parent := spec("split")
+	parent.Outputs = map[string]string{"out.txt": "out.txt"}
+	parent.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	pj := e.submit(parent)
+	first := e.start("m1", "s1")
+	other := "a"
+	if e.job(first.Job).Batch.Pieces[0].Key == "a" {
+		other = "b"
+	}
+	stage := spec("use")
+	stage.Class = "production"
+	stage.After = &contract.PieceDependency{Job: pj.ID, Piece: other, Outputs: map[string]string{"in.txt": "out.txt"}}
+	return pj, first, e.submit(stage)
+}
+
+// A stage on one piece follows that piece alone: when another piece fails
+// first and the selected piece then succeeds, the parent fails and the
+// stage still becomes ready on the selected piece's outputs.
+func TestPieceStageReadyWhenParentFailsOnAnotherPiece(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(7))
+	pj, first, sj := pieceStage(e)
+	if err := e.complete("m1", "s1", first, false, contract.OutcomeJobFault, nil); err != nil {
+		t.Fatal(err)
+	}
+	second := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", second, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(pj.ID); got.State != contract.StateFailed {
+		t.Fatalf("parent %s", got.State)
+	}
+	got := e.job(sj.ID)
+	if got.State.Terminal() || got.Dependency == nil || got.Dependency.State != "ready" || got.Dependency.Files["in.txt"] != ref(7) ||
+		got.Dependency.Execution != second {
+		t.Fatalf("stage on the succeeded piece: %s %s %+v", got.State, got.DiagnosticCode, got.Dependency)
+	}
+
+	// Submitted after the parent finished, a stage on each piece resolves
+	// from that piece's stored result.
+	firstKey := e.job(first.Job).Batch.Pieces[0].Key
+	for key, want := range map[string]string{firstKey: "upstream_failed", e.job(second.Job).Batch.Pieces[0].Key: ""} {
+		s := spec("use")
+		s.Class = "production"
+		s.After = &contract.PieceDependency{Job: pj.ID, Piece: key, Outputs: map[string]string{"in.txt": "out.txt"}}
+		got := e.job(e.submit(s).ID)
+		switch {
+		case want != "" && (got.State != contract.StateFailed || got.DiagnosticCode != want):
+			t.Fatalf("late stage on failed piece %s: %s %s", key, got.State, got.DiagnosticCode)
+		case want == "" && (got.Dependency == nil || got.Dependency.State != "ready" || got.Dependency.Files["in.txt"] != ref(7)):
+			t.Fatalf("late stage on succeeded piece %s: %s %+v", key, got.State, got.Dependency)
+		}
+	}
+}
+
+// Binding a stage to its piece reads the fan-out's tally, never the
+// finished siblings' rows: a sibling that finished earlier is neither
+// loaded nor rewritten.
+func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(7))
+	_, first, sj := pieceStage(e)
+	if err := e.complete("m1", "s1", first, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	before := e.stored(first.Job).Revision
+	second := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", second, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(sj.ID); got.Dependency == nil || got.Dependency.State != "ready" {
+		t.Fatalf("stage %s %+v", got.State, got.Dependency)
+	}
+	if after := e.stored(first.Job).Revision; after != before {
+		t.Fatalf("finished sibling rewritten: revision %d -> %d", before, after)
 	}
 }
 
