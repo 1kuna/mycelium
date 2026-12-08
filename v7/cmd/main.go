@@ -43,7 +43,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
 		case args[0] == "queue":
-			return roleExit(stderr, queueRole(args[1:]))
+			err := queueRole(args[1:])
+			if errors.Is(err, errUpgraded) {
+				err = reexec()
+			}
+			return roleExit(stderr, err)
 		case args[0] == "join" && !install.Handles(args):
 			return roleExit(stderr, workerRole(args[1:]))
 		case args[0] == "dev":
@@ -86,9 +90,33 @@ func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeC
 	return n, token, pin, nil
 }
 
+// errUpgraded: the queue's binary was replaced by the approved release;
+// re-execute it once everything is closed.
+var errUpgraded = errors.New("queue upgraded")
+
+// reexec replaces this process with the binary now at its path, keeping
+// the PID, so the service manager sees no restart.
+func reexec() error {
+	exe, err := executable()
+	if err != nil {
+		return err
+	}
+	return syscall.Exec(exe, os.Args, os.Environ())
+}
+
+func executable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
+}
+
 // queueRole serves the queue: plain HTTP on Listen for this machine, and
 // the pinned TLS endpoint on JoiningListen that other machines join and
-// work through, announced over mDNS (discovery grants no trust).
+// work through, announced over mDNS (discovery grants no trust). It runs
+// the approved release first: it returns errUpgraded, before serving or
+// after an approval, once that release's binary is in place.
 func queueRole(args []string) error {
 	var hook string
 	var allow []string
@@ -120,7 +148,18 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	join, fleet := install.Handlers(q.Queue, pin, token) // they need the open queue
+	exe, err := executable()
+	if err != nil {
+		return err
+	}
+	upgraded := false
+	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded = true; stop() }}
+	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
+		return errUpgraded
+	} else if err != nil {
+		fmt.Fprintln(os.Stderr, "myce queue: approved release not installed:", err)
+	}
+	join, fleet := install.Handlers(q.Queue, pin, token, self) // they need the open queue
 	o := cfg.API
 	o.Fingerprint, o.Join, o.Fleet = pin, join, fleet
 	handler := q.HandlerWith(o)
@@ -153,6 +192,9 @@ func queueRole(args []string) error {
 	go func() { errs <- q.Run(ctx) }()
 	select {
 	case <-ctx.Done():
+		if upgraded {
+			return errUpgraded
+		}
 		return nil
 	case err := <-errs:
 		return err
@@ -180,10 +222,7 @@ func workerRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	exe, err := os.Executable()
-	if err == nil {
-		exe, err = filepath.EvalSymlinks(exe)
-	}
+	exe, err := executable()
 	if err != nil {
 		return err
 	}
@@ -198,7 +237,7 @@ func workerRole(args []string) error {
 		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Upgrade: upgrade})
 	if errors.Is(err, worker.ErrUpgraded) {
 		stop()
-		return syscall.Exec(exe, os.Args, os.Environ())
+		return reexec()
 	}
 	return err
 }

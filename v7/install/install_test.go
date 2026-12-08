@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -175,7 +176,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	join, fleet := Handlers(q, pin, fleetToken)
+	join, fleet := Handlers(q, pin, fleetToken, nil)
 	host, _ := os.Hostname()
 	mux := http.NewServeMux()
 	mux.Handle("/api/invites", join)
@@ -270,3 +271,78 @@ func TestInviteLineAndBuildTargets(t *testing.T) {
 		t.Fatalf("%q", out.String())
 	}
 }
+
+// Approval installs the release on the queue first: the queue fetches its
+// own artifact from the publisher, refuses the approval when the bytes don't
+// match the signed manifest, and otherwise replaces its binary and restarts.
+// Workers are sent the release only once the queue runs it (Converge).
+func TestApprovalUpgradesQueueFirst(t *testing.T) {
+	pub, keyFile := publisherKeys(t)
+	binary := []byte("#!/bin/sh\necho v7.1.0\n")
+	m := manifest("v7.1.0")
+	for i := range m.Artifacts {
+		m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
+	}
+	signed, _ := Sign(m, keyFile)
+	serve := []byte("#!/bin/sh\necho tampered\n")
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(serve) }))
+	defer srv.Close()
+	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+
+	exe := filepath.Join(t.TempDir(), "myce")
+	os.WriteFile(exe, []byte("old"), 0o755)
+	restarts := 0
+	self := &Self{Running: "v7.0.0", Exe: exe, Restart: func() { restarts++ }}
+	q := &settings{m: map[string][]byte{}}
+	h := fleetHandler(q, self)
+	post := func() *httptest.ResponseRecorder {
+		body, _ := json.Marshal(Approval{Signed: signed, Key: pub, Origin: srv.URL + "/v7.1.0", CACert: ca, Provision: true})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/fleet/release", bytes.NewReader(body)))
+		return rec
+	}
+	targets := func() map[string]contract.ReleaseTarget {
+		var f contract.FleetRelease
+		json.Unmarshal(q.m[contract.SettingRelease], &f)
+		return f.Targets
+	}
+
+	if rec := post(); rec.Code != 502 || q.m[contract.SettingRelease] != nil || restarts != 0 {
+		t.Fatalf("tampered artifact: %d %s, restarts %d", rec.Code, rec.Body, restarts)
+	}
+	if b, _ := os.ReadFile(exe); string(b) != "old" {
+		t.Fatal("a refused approval touched the queue binary")
+	}
+	serve = binary
+	if rec := post(); rec.Code != 200 || restarts != 1 {
+		t.Fatalf("approval: %d %s, restarts %d", rec.Code, rec.Body, restarts)
+	}
+	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
+		t.Fatalf("queue binary %q", b)
+	}
+	if len(targets()) != 0 {
+		t.Fatal("workers were sent the release before the queue ran it")
+	}
+
+	// The restarted queue runs v7.1.0: workers are sent it.
+	self.Running = "v7.1.0"
+	if restart, err := self.Converge(context.Background(), q); restart || err != nil {
+		t.Fatalf("converge on the approved release: %v %v", restart, err)
+	}
+	if got := targets()[runtimeTarget()]; got.Version != "v7.1.0" || got.SHA256 != digest(binary) {
+		t.Fatalf("targets %+v", targets())
+	}
+	// An older queue binary put back by hand converges to the approval.
+	self.Running = "v7.0.0"
+	os.WriteFile(exe, []byte("old"), 0o755)
+	if restart, err := self.Converge(context.Background(), q); !restart || err != nil {
+		t.Fatalf("converge from an older binary: %v %v", restart, err)
+	}
+	// A binary that is the artifact but reports another version would only
+	// restart into itself again.
+	if restart, err := self.Converge(context.Background(), q); restart || err == nil {
+		t.Fatalf("converge into a misreported binary: %v %v", restart, err)
+	}
+}
+
+func runtimeTarget() string { return goruntime.GOOS + "/" + goruntime.GOARCH }

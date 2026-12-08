@@ -303,7 +303,7 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 // Redeem hands out the fleet token, so it never answers over plaintext from
 // another machine; this machine's loopback and the pinned TLS endpoint may.
 func TestRedeemRefusesPlaintextFromTheNetwork(t *testing.T) {
-	join, _ := Handlers(&settings{m: map[string][]byte{}}, "pin", fleetToken)
+	join, _ := Handlers(&settings{m: map[string][]byte{}}, "pin", fleetToken, nil)
 	for _, c := range []struct {
 		remote string
 		tls    bool
