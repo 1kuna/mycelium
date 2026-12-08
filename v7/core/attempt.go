@@ -64,7 +64,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeAccepted:
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		q.finish(w, j, contract.StateSucceeded, "", "")
-		q.afterSuccess(w, j)
 	case outcome == contract.OutcomeJobFault:
 		if res != nil {
 			j.ExitCode = res.ExitCode
@@ -155,15 +154,8 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	if j.Parent != "" {
 		q.settleParent(w, j.Parent)
 	}
-	q.settleDependents(w, j)
-}
-
-// afterSuccess binds consumers waiting on this job or piece.
-func (q *Queue) afterSuccess(w *txn, j *store.Job) {
-	for id, c := range q.jobs {
-		if c.Spec.After != nil && (c.Spec.After.Job == j.ID || j.Parent != "" && c.Spec.After.Job == j.Parent) {
-			q.bindDependency(w, w.job(id))
-		}
+	for _, id := range w.consumers(j) {
+		q.resolve(w, id)
 	}
 }
 
@@ -206,7 +198,6 @@ func (q *Queue) settleParent(w *txn, id string) {
 	case len(failed) == 0:
 		p.Outputs = maps.Clone(out.files)
 		q.finish(w, p, contract.StateSucceeded, "", "")
-		q.afterSuccess(w, p)
 	case p.CancelledAt != nil:
 		q.finish(w, p, contract.StateCancelled, "", "cancel requested")
 	default:
@@ -235,19 +226,29 @@ func (w *txn) liveChildren(j *store.Job) []string {
 
 // accepted is a live fan-out's finished pieces: the succeeded pieces'
 // outputs, each under its piece key, how many succeeded, whether any finished
-// piece ever ran, which pieces finished, and the keys of those that failed.
-// A finished piece leaves memory; status and settling read this tally
-// instead of its stored row, so they read no rows under q.mu.
+// piece ever ran, which pieces finished, how each ended, and the keys of
+// those that failed. A finished piece leaves memory; status, settling and
+// `after:` edges on a piece read this tally instead of its stored row, so
+// they read no rows under q.mu.
 type accepted struct {
 	files  contract.FileManifest
 	n      int
 	ran    bool
-	done   map[string]bool // finished pieces by job ID
-	failed []string        // piece keys of finished pieces that didn't succeed
+	done   map[string]bool     // finished pieces by job ID
+	ends   map[string]pieceEnd // finished pieces by piece key
+	failed []string            // piece keys of finished pieces that didn't succeed
+}
+
+// pieceEnd is how one finished piece ended.
+type pieceEnd struct {
+	exec      contract.AttemptRef
+	state     contract.JobState
+	cancelled bool
+	at        time.Time
 }
 
 func newAccepted() accepted {
-	return accepted{files: contract.FileManifest{}, done: map[string]bool{}}
+	return accepted{files: contract.FileManifest{}, done: map[string]bool{}, ends: map[string]pieceEnd{}}
 }
 
 // clone is a copy a write may change; memory keeps the original until the
@@ -256,6 +257,7 @@ func (a accepted) clone() accepted {
 	c := newAccepted()
 	maps.Copy(c.files, a.files)
 	maps.Copy(c.done, a.done)
+	maps.Copy(c.ends, a.ends)
 	c.n, c.ran, c.failed = a.n, a.ran, slices.Clone(a.failed)
 	return c
 }
@@ -267,6 +269,11 @@ func (a *accepted) count(c *store.Job) {
 	}
 	a.done[c.ID] = true
 	a.ran = a.ran || c.Attempt > 0
+	end := pieceEnd{exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, state: c.State, cancelled: c.CancelledAt != nil}
+	if c.FinishedAt != nil {
+		end.at = *c.FinishedAt
+	}
+	a.ends[c.Piece] = end
 	if c.State != contract.StateSucceeded {
 		a.failed = append(a.failed, c.Piece)
 		return
@@ -277,85 +284,157 @@ func (a *accepted) count(c *store.Job) {
 	a.n++
 }
 
-// settleDependents fails or cancels consumers of a producer that will
-// never deliver.
-func (q *Queue) settleDependents(w *txn, p *store.Job) {
-	if p.State == contract.StateSucceeded {
-		return
-	}
-	for id, c := range q.jobs {
+// consumers is every waiting consumer whose `after:` edge j can decide: an
+// edge on j, or on j as one piece of its parent. A consumer created in this
+// write counts as much as a committed one. Sorted, so a write resolves them
+// in the same order every time.
+func (w *txn) consumers(j *store.Job) []string {
+	names := func(c *store.Job) bool {
 		a := c.Spec.After
-		if a == nil || c.State.Terminal() || c.Dependency != nil && c.Dependency.State == "ready" {
-			continue
-		}
-		whole := a.Job == p.ID
-		piece := p.Parent != "" && a.Job == p.Parent && a.Piece == p.Piece
-		if !whole && !piece {
-			continue
-		}
-		cj := w.job(id)
-		if p.CancelledAt != nil {
-			q.cancel(w, cj, "upstream cancelled")
-			cj.Diagnostic = "upstream_cancelled"
-			continue
-		}
-		q.finish(w, cj, contract.StateFailed, "upstream_failed", "upstream "+a.Job+" did not succeed")
+		return a != nil && !c.State.Terminal() && (a.Job == j.ID || j.Parent != "" && a.Job == j.Parent && a.Piece == j.Piece)
 	}
+	var out []string
+	for id, c := range w.q.jobs {
+		if w.jobs[id] == nil && names(c) {
+			out = append(out, id)
+		}
+	}
+	for id, c := range w.jobs {
+		if names(c) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
-// bindDependency makes a consumer ready once its producer's outputs are
-// accepted, mapping them onto its inputs.
-func (q *Queue) bindDependency(w *txn, c *store.Job) {
-	if c == nil || c.Spec.After == nil || c.Dependency != nil && c.Dependency.State == "ready" {
+// resolve settles a waiting consumer from its producer's state as this write
+// sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
+// inputs, failed upstream_failed when the producer will never deliver,
+// cancelled when the producer was. It is the one place an edge is decided,
+// called when a consumer is created or opened and whenever the job or piece
+// its edge names finishes, so no order of submit, finish and settle leaves
+// a consumer waiting on a producer that already ended.
+func (q *Queue) resolve(w *txn, id string) {
+	c := w.view(id)
+	if c == nil || c.Spec.After == nil || c.State.Terminal() || c.CancelledAt != nil || c.Dependency != nil && c.Dependency.State == "ready" {
 		return
 	}
 	a := c.Spec.After
-	p := w.job(a.Job)
-	if p == nil {
+	u := q.upstream(w, a)
+	switch {
+	case u.waiting:
+		return
+	case u.state == contract.StateSucceeded:
+	case u.cancelled:
+		cj := w.job(id)
+		q.cancel(w, cj, "upstream cancelled")
+		cj.Diagnostic = "upstream_cancelled"
+		return
+	default:
+		q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "upstream "+a.Job+" did not succeed")
 		return
 	}
-	if p.State.Terminal() && p.State != contract.StateSucceeded && a.Piece == "" {
-		q.settleDependents(w, p)
-		return
-	}
-	src, exec := p, contract.AttemptRef{Job: p.ID, Attempt: p.Attempt}
-	if a.Piece != "" {
-		src = nil
-		for _, id := range p.Children {
-			if cj := w.job(id); cj != nil && cj.Piece == a.Piece {
-				src = cj
-			}
-		}
-		if src == nil {
-			return
-		}
-		if src.State.Terminal() && src.State != contract.StateSucceeded {
-			q.settleDependents(w, src)
-			return
-		}
-		exec = contract.AttemptRef{Job: src.ID, Attempt: src.Attempt}
-	}
-	if src.State != contract.StateSucceeded {
-		return
-	}
-	if q.expired(src) {
-		q.finish(w, c, contract.StateFailed, contract.CodeResultExpired, "producer outputs expired")
+	if u.kept != nil && q.cfg.FileRetention > 0 && q.clock.Now().After(u.kept.Add(q.cfg.FileRetention)) {
+		q.finish(w, w.job(id), contract.StateFailed, contract.CodeResultExpired, "producer outputs expired")
 		return
 	}
 	files := contract.FileManifest{}
 	for local, source := range a.Outputs {
-		ref, ok := src.Outputs[source]
+		ref, ok := u.outputs[source]
 		if !ok {
-			q.finish(w, c, contract.StateFailed, "upstream_failed", "producer has no accepted output "+source)
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "producer has no accepted output "+source)
 			return
 		}
 		files[local] = ref
 	}
-	c.Dependency = &contract.DependencyState{State: "ready", Execution: exec, Files: files}
-	c.WaitingSince = w.now
+	cj := w.job(id)
+	cj.Dependency = &contract.DependencyState{State: "ready", Execution: u.exec, Files: files}
+	cj.WaitingSince = w.now
 	w.see = append(w.see, refs(files)...)
-	w.note(c.ID, "upstream ready")
-	q.markReady(w, c)
+	w.note(cj.ID, "upstream ready")
+	q.markReady(w, cj)
+}
+
+// edge is what an `after:` edge sees of its producer (the job, or the one
+// piece it selects) as of a write.
+type edge struct {
+	waiting   bool // the producer may still deliver
+	state     contract.JobState
+	cancelled bool
+	exec      contract.AttemptRef
+	outputs   contract.FileManifest // accepted outputs by the names the edge maps
+	kept      *time.Time            // when retention last renewed them; nil while a live parent holds them
+}
+
+// upstream reads an edge's producer from memory: this write, the live jobs
+// and the live fan-outs' tallies, then the rows read for this write before
+// the lock (w.rows). It loads nothing.
+func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
+	p := w.view(a.Job)
+	if p == nil {
+		// No such producer, or a finished one this write holds no row of:
+		// the parent of a piece that finished after it, which a finished
+		// parent's cancellation left unable to succeed. Neither delivers.
+		return edge{}
+	}
+	// Cancelling the job an edge names cancels its consumers once committed,
+	// as cancel does for those already waiting, unless it already succeeded.
+	if p.CancelledAt != nil && p.State != contract.StateSucceeded {
+		return edge{cancelled: true}
+	}
+	if a.Piece == "" {
+		if !p.State.Terminal() {
+			return edge{waiting: true}
+		}
+		return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled,
+			exec: contract.AttemptRef{Job: p.ID, Attempt: p.Attempt}, outputs: p.Outputs, kept: p.FinishedAt}
+	}
+	// A piece's outputs stay held while its parent is live; once the parent
+	// finishes, from the piece's finish, or the parent's if it succeeded on
+	// them.
+	kept := func(at time.Time) *time.Time {
+		switch {
+		case !p.State.Terminal():
+			return nil
+		case p.State == contract.StateSucceeded && p.FinishedAt != nil && p.FinishedAt.After(at):
+			return p.FinishedAt
+		}
+		return &at
+	}
+	for _, cid := range p.Children {
+		c := w.view(cid)
+		if c == nil || c.Piece != a.Piece {
+			continue
+		}
+		if !c.State.Terminal() {
+			return edge{waiting: true}
+		}
+		var at time.Time
+		if c.FinishedAt != nil {
+			at = *c.FinishedAt
+		}
+		return edge{state: c.State, cancelled: c.CancelledAt != nil || c.State == contract.StateCancelled,
+			exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, outputs: c.Outputs, kept: kept(at)}
+	}
+	t, ok := w.pieces[p.ID]
+	if !ok {
+		t, ok = q.pieces[p.ID]
+	}
+	if end, done := t.ends[a.Piece]; ok && done {
+		out := contract.FileManifest{}
+		for _, source := range a.Outputs {
+			if ref, ok := t.files[a.Piece+"/"+source]; ok {
+				out[source] = ref
+			}
+		}
+		return edge{state: end.state, cancelled: end.cancelled, exec: end.exec, outputs: out, kept: kept(end.at)}
+	}
+	if !p.State.Terminal() {
+		return edge{waiting: true}
+	}
+	// A finished parent without the piece: it will never deliver.
+	return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled}
 }
 
 // expired reports a terminal job whose files passed retention (MY-47).

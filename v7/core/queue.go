@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -132,7 +133,47 @@ func Open(cfg Config) (*Queue, error) {
 	}
 	q.lastSeq = db.Seq()
 	db.Subscribe(q.publish)
+	if err := q.resolveOpened(); err != nil {
+		q.Close()
+		return nil, err
+	}
 	return q, nil
+}
+
+// resolveOpened decides every waiting consumer as the queue opens. A stage
+// imported, or written by an earlier build, whose producer has already
+// finished settles now instead of waiting on it for good.
+func (q *Queue) resolveOpened() error {
+	var waiting []string
+	rows := map[string]*store.Job{}
+	err := q.db.Read(func(tx *store.Tx) error {
+		for id, j := range q.jobs {
+			a := j.Spec.After
+			if a == nil || j.CancelledAt != nil || j.Dependency != nil && j.Dependency.State == "ready" {
+				continue
+			}
+			waiting = append(waiting, id)
+			if q.jobs[a.Job] == nil {
+				if err := readProducer(tx, a, rows); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil || len(waiting) == 0 {
+		return err
+	}
+	slices.Sort(waiting)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tx(func(w *txn) error {
+		w.rows = rows
+		for _, id := range waiting {
+			q.resolve(w, id)
+		}
+		return nil
+	})
 }
 
 // claimStateRoot writes the .myce-format marker into a new state root and
@@ -313,8 +354,9 @@ type txn struct {
 	extra    []func(*store.Tx) error
 	obs      []contract.Observation
 	see      []contract.FileRef
-	pieces   map[string]accepted // parent -> its succeeded pieces after this write
-	notes    map[string]string   // job -> ledger reason for this write
+	pieces   map[string]accepted   // parent -> its succeeded pieces after this write
+	notes    map[string]string     // job -> ledger reason for this write
+	rows     map[string]*store.Job // finished rows read for this write before q.mu (read-only)
 	kick     bool
 }
 
@@ -345,6 +387,19 @@ func (w *txn) job(id string) *store.Job {
 	w.jobs[id], w.before[id] = &c, j.State
 	w.order = append(w.order, id)
 	return &c
+}
+
+// view is a job as this write sees it, loading nothing: touched in this
+// write, live in memory, or a row read for the write before the lock. Read
+// only; change a job through job.
+func (w *txn) view(id string) *store.Job {
+	if j := w.jobs[id]; j != nil {
+		return j
+	}
+	if j := w.q.jobs[id]; j != nil {
+		return j
+	}
+	return w.rows[id]
 }
 
 func (w *txn) create(j *store.Job) {

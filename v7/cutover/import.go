@@ -274,6 +274,9 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 				return fmt.Errorf("cutover: grouped child %s: %w", id, err)
 			}
 		}
+		if err := markPiecesRan(tx); err != nil {
+			return err
+		}
 		if err := needs(tx, &rep, st); err != nil {
 			return err
 		}
@@ -440,6 +443,27 @@ func needs(tx *store.Tx, rep *Report, st *state) error {
 	}
 	for _, id := range slices.Sorted(maps.Keys(st.missingJobs)) {
 		rep.MissingJobs = append(rep.MissingJobs, MissingJob{ID: id, Holders: st.missingJobs[id]})
+	}
+	return nil
+}
+
+// markPiecesRan records on each finished fan-out whether any of its pieces
+// ever started. v7 keeps that answer on a finished parent's row, so its
+// release status reads no piece rows (core's Queue.ran).
+func markPiecesRan(tx *store.Tx) error {
+	jobs := map[string]*store.Job{}
+	if err := tx.Jobs("", nil, func(j *store.Job) error { jobs[j.ID] = j; return nil }); err != nil {
+		return err
+	}
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		p := jobs[id]
+		if !p.State.Terminal() || !slices.ContainsFunc(p.Children, func(c string) bool { return jobs[c] != nil && jobs[c].Attempt > 0 }) {
+			continue
+		}
+		p.PiecesRan = true
+		if err := tx.PutJob(p); err != nil {
+			return err
+		}
 	}
 	return nil
 }
