@@ -24,7 +24,7 @@ func automaticExtensionCheck(j *Job) *ExtensionReport {
 }
 
 func extensionReportIdentity(r ExtensionReport) string {
-	r.Setup, r.Qualified, r.CheckID, r.CheckState, r.Reason, r.FingerprintParts = false, false, "", "", "", ""
+	r.Setup, r.Qualified, r.CheckID, r.CheckState, r.Reason = false, false, "", "", ""
 	return identityHash(r)
 }
 

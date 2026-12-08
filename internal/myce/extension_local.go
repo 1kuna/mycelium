@@ -61,12 +61,9 @@ type ExtensionReport struct {
 	Platform            string           `json:"platform"`
 	Work                string           `json:"work"`
 	Fingerprint         string           `json:"fingerprint"`
-	// The digests of the fingerprint's parts, kept in the worker's own record
-	// so a later change can name them. Never sent to the queue.
-	FingerprintParts string `json:"fingerprint_parts,omitempty"`
-	Setup            bool   `json:"setup"`
-	Qualified        bool   `json:"qualified"`
-	Reason           string `json:"reason,omitempty"`
+	Setup               bool             `json:"setup"`
+	Qualified           bool             `json:"qualified"`
+	Reason              string           `json:"reason,omitempty"`
 }
 
 func DefaultExtensionRoot() string {
@@ -395,12 +392,12 @@ func writeExtensionReports(root string, e Extension, platform string, reports []
 	if err := os.MkdirAll(extensionCache(root, e, platform), 0700); err != nil {
 		return err
 	}
-	devices := map[string]bool{}
-	for i, r := range reports {
+	devices, recorded := map[string]bool{}, recordedFingerprintParts(root)
+	for _, r := range reports {
 		devices[r.Device] = true
 		// This process computed the fingerprint each new record was made under.
 		if parts := knownFingerprintParts(r.Fingerprint); parts != "" {
-			reports[i].FingerprintParts = parts
+			recorded[r.Fingerprint] = parts
 		}
 	}
 	for _, r := range readExtensionReports(root, e, platform) {
@@ -408,7 +405,18 @@ func writeExtensionReports(root string, e Extension, platform string, reports []
 			reports = append(reports, r)
 		}
 	}
-	return saveWorkerJSON(extensionCache(root, e, platform), "qualification.json", reports)
+	return errors.Join(saveWorkerJSON(filepath.Join(root, "cache"), "fingerprint-parts.json", recorded),
+		saveWorkerJSON(extensionCache(root, e, platform), "qualification.json", reports))
+}
+
+// The parts of each fingerprint a record was made under, kept on the worker
+// so a later change can name them. Reports carry only the hash.
+func recordedFingerprintParts(root string) map[string]string {
+	parts := map[string]string{}
+	if b, err := os.ReadFile(filepath.Join(root, "cache", "fingerprint-parts.json")); err == nil {
+		_ = json.Unmarshal(b, &parts)
+	}
+	return parts
 }
 func readExtensionReports(root string, e Extension, platform string) []ExtensionReport {
 	var r []ExtensionReport
@@ -567,13 +575,11 @@ func localExtensionReports(root, platform, fingerprint string, extensions []Exte
 			} else if fingerprint == "" || r.Fingerprint == "" || r.Fingerprint != fingerprint {
 				r.Setup = false
 				r.Qualified = false
-				r.Reason = fingerprintChangedReason(r.FingerprintParts, knownFingerprintParts(fingerprint))
+				r.Reason = fingerprintChangedReason(recordedFingerprintParts(root)[r.Fingerprint], knownFingerprintParts(fingerprint))
 				if fingerprint == "" || r.Fingerprint == "" {
 					r.Reason = extensionFingerprintMissingReason
 				}
 			}
-			// The parts stay in the worker's record; its reason names a change.
-			r.FingerprintParts = ""
 			out = append(out, r)
 		}
 	}
