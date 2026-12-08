@@ -45,34 +45,18 @@ func (c Client) Wait(ctx context.Context, id string) (*Job, error) {
 	}
 }
 
-// Submit retries only identical keyed intent after an ambiguous transport
-// failure or explicit overload, paced by observations until owner cancellation.
+// Submit sends one job. A keyed submission is retried after an ambiguous
+// failure or overload like any replay-safe call; the queue reconciles it.
 func (c Client) Submit(ctx context.Context, spec Spec) (*Job, error) {
-	ctx, cancel := c.apiContext(ctx)
-	defer cancel()
-	var j Job
 	path := "/api/jobs"
 	if CompletionTarget(ctx) != "" {
 		path = completionSubmitPath
 	}
-	pace := ClientPace{}
-	for {
-		started := c.clock().Now()
-		err := c.callOnce(ctx, "POST", path, spec, &j)
-		if err == nil {
-			return &j, nil
-		}
-		var transport *url.Error
-		var api *HTTPError
-		retry := !IsTLSIdentityError(err) && (errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) || errors.As(err, &api) && (api.Status == 429 || api.Status == 503)
-		if spec.SubmissionKey == "" || !retry || ctx.Err() != nil {
-			return nil, err
-		}
-		pace.Observe(c.clock().Now().Sub(started))
-		if err := c.pause(ctx, pace.Delay(err, c.Jitter)); err != nil {
-			return nil, err
-		}
+	var j Job
+	if err := c.Call(ctx, "POST", path, spec, &j); err != nil {
+		return nil, err
 	}
+	return &j, nil
 }
 
 // GetJob reads one Job, including MemoryAttempts with each ended attempt's
