@@ -1,0 +1,5 @@
+project: p
+entries:
+  e:
+    run: {command: [true]}
+    environment: {lock_file: uv.lock, extra: 1}

@@ -1,0 +1,74 @@
+package env
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+func fleet() contract.View {
+	cuda := contract.MachineView{ID: "gpu-box", Fresh: true, Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64"},
+		LogicalCPUs: 32, RAMBytes: 128 << 30, Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 << 30}}}}
+	mac := contract.MachineView{ID: "owner-laptop-7", Fresh: true, Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "darwin", Arch: "arm64"},
+		LogicalCPUs: 12, RAMBytes: 64 << 30, Devices: []contract.Device{{ID: "metal:0", Platform: "metal", MemoryBytes: 64 << 30, Unified: true}}}}
+	return contract.View{At: time.Unix(100, 0), Machines: []contract.MachineView{cuda, mac}}
+}
+
+func TestResolveNamesWhyEachMachineCan(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"spec": contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Any: true}, MinDeviceMemoryGB: 32}}})
+	out, err := Resolve(t.Context(), body, fleet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := out.(ResolveReport)
+	if len(r.Resolved) != 1 || !strings.HasPrefix(r.Resolved[0], "owner-laptop-7 darwin/arm64/metal") || r.Hold != nil {
+		t.Fatalf("resolved %v", r.Resolved)
+	}
+	for _, target := range r.Targets {
+		if target.Machine == "gpu-box" && (target.Eligible || !strings.Contains(target.Reason, "device memory")) {
+			t.Fatalf("gpu-box: %+v", target)
+		}
+	}
+	// A pin folds as at submission; nothing fits a missing host.
+	body, _ = json.Marshal(map[string]any{"spec": map[string]any{"needs": map[string]any{"platform": map[string]any{"required": []string{"cpu"}}},
+		"advanced": map[string]any{"pin": map[string]any{"host": "elsewhere", "reason": "data_residency: stays"}}}})
+	out, err = Resolve(t.Context(), body, fleet())
+	if r := out.(ResolveReport); err != nil || len(r.Resolved) != 0 || r.Hold == nil || r.Hold.Kind != contract.ReasonCantRunAnywhere {
+		t.Fatalf("pinned: %+v %v", r, err)
+	}
+	b, _ := json.Marshal(out)
+	for _, field := range []string{`"observed_at"`, `"resolved"`, `"targets"`, `"findings"`, `"notes"`, `"hold"`} {
+		if !strings.Contains(string(b), field) {
+			t.Errorf("resolve reply lacks %s", field)
+		}
+	}
+}
+
+func TestPortabilityByMachineKind(t *testing.T) {
+	x := fixtureExtension(t, "true")
+	v := fleet()
+	v.Machines[1].Inventory.Kind = contract.MachineKind{OS: x.Variants[0].Target.OS, Arch: x.Variants[0].Target.Arch}
+	v.Machines[1].Inventory.Devices = []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 8 << 30}}
+	v.Machines[1].Inventory.Sandbox = []string{"seatbelt"}
+	v.Extensions = []contract.Extension{*x}
+	body, _ := json.Marshal(map[string]any{"extension": "fixture@1"})
+	out, err := Portability(t.Context(), body, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := out.(PortabilityReport)
+	if len(r.Targets) != 1 || !r.Targets[0].Observed || len(r.Targets[0].Hosts) != 1 {
+		t.Fatalf("%+v", r)
+	}
+	h := r.Targets[0].Hosts[0]
+	if h.Host != "host-2" || h.Admission != "eligible" || h.Prepared != "builds on first use" || h.Qualification != "checks on first use" {
+		t.Fatalf("host %+v", h)
+	}
+	b, _ := json.Marshal(out)
+	if strings.Contains(string(b), v.Machines[1].ID) {
+		t.Fatal("portability names a host")
+	}
+}

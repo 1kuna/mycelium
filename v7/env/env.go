@@ -1,0 +1,529 @@
+// Package env builds locked environments per machine, derives extension
+// qualification from what is on disk, compiles specs into variants, and
+// answers the read-only resolve and portability advice.
+//
+// Qualification is never a stored verdict that can go stale: a variant is
+// qualified on this machine while its environments are present and its
+// check passed against the bundled baseline on devices whose fingerprints
+// still match. Anything missing is preparation, which Prepare does on
+// demand: evict an environment or change a driver, and the next Prepare
+// rebuilds or rechecks by itself (#2832).
+package env
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Cache is one machine's environment cache under root:
+//
+//	envs/KEY/            a built environment and its .myce-env.json marker
+//	envs/KEY/.myce-checks/ID.json   a passed qualification check
+//	ext/DIGEST/          an extension's files, for checks and builds
+//	downloads/           the package managers' download caches
+type Cache struct {
+	root  string
+	run   contract.Runner
+	sweep contract.Sweeper
+
+	mu      sync.Mutex
+	inUse   map[string]int
+	keyLock map[string]*sync.Mutex
+}
+
+// marker is written last into a built environment: the build is complete.
+type marker struct {
+	Key        string            `json:"key"`
+	Backend    string            `json:"backend"`
+	Activation map[string]string `json:"activation"` // values relative to the environment dir
+	Bytes      uint64            `json:"bytes"`
+	Build      time.Duration     `json:"build"`
+	PeakBytes  uint64            `json:"peak_bytes"`
+	CPUSeconds float64           `json:"cpu_seconds"`
+}
+
+// check records one passed qualification and what it ran against.
+type check struct {
+	Extension string            `json:"extension"` // digest
+	Variant   string            `json:"variant"`   // contract.VariantKey
+	Devices   map[string]string `json:"devices"`   // device ID -> fingerprint at check time
+	At        time.Time         `json:"at"`
+}
+
+var _ contract.Environments = (*Cache)(nil)
+
+// New opens the cache at root and registers it with the machine's sweep.
+func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
+	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, keyLock: map[string]*sync.Mutex{}}
+	if sweep != nil {
+		sweep.Register(c)
+	}
+	return c
+}
+
+func (c *Cache) envDir(key string) string { return filepath.Join(c.root, "envs", key) }
+
+func (c *Cache) lockKey(key string) func() {
+	c.mu.Lock()
+	l := c.keyLock[key]
+	if l == nil {
+		l = &sync.Mutex{}
+		c.keyLock[key] = l
+	}
+	c.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+func readMarker(dir string) (marker, error) {
+	var m marker
+	b, err := os.ReadFile(filepath.Join(dir, ".myce-env.json"))
+	if err == nil {
+		err = json.Unmarshal(b, &m)
+	}
+	return m, err
+}
+
+// Prepare makes the recipe's environment present (building it from the
+// exact lock when missing) and, when asked, qualifies the extension variant
+// for req.Target on req.Devices. The environment is held until Release.
+func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	logs := r.Logs
+	if logs == nil {
+		logs = io.Discard
+	}
+	recipe := r.Recipe
+	if r.Extension != nil {
+		recipe = withExtensionFiles(recipe, r.Extension)
+	}
+	if recipe.Key == "" {
+		recipe.Key = RecipeKey(recipe)
+	}
+	act, err := c.present(ctx, recipe, r.Extension, logs)
+	if err != nil {
+		return contract.Activation{}, err
+	}
+	c.mu.Lock()
+	c.inUse[recipe.Key]++
+	c.mu.Unlock()
+	if r.Check && r.Extension != nil {
+		if err = c.qualify(ctx, r, act, logs); err != nil {
+			c.Release(recipe.Key)
+			return contract.Activation{}, err
+		}
+	}
+	return act, nil
+}
+
+// Release ends one Prepare's hold on an environment.
+func (c *Cache) Release(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.inUse[key]--; c.inUse[key] <= 0 {
+		delete(c.inUse, key)
+	}
+}
+
+func activation(dir string, m marker) contract.Activation {
+	a := contract.Activation{Key: m.Key, Dir: dir, Env: map[string]string{}, Build: m.Build}
+	for k, v := range m.Activation {
+		a.Env[k] = filepath.Join(dir, v)
+	}
+	if bin := a.Env["PATH"]; bin != "" {
+		a.Env["PATH"] = bin + string(os.PathListSeparator) + os.Getenv("PATH")
+	}
+	return a
+}
+
+// present returns the built environment, building it first when absent.
+func (c *Cache) present(ctx context.Context, r contract.EnvironmentRecipe, x *contract.Extension, logs io.Writer) (contract.Activation, error) {
+	unlock := c.lockKey(r.Key)
+	defer unlock()
+	dir := c.envDir(r.Key)
+	if m, err := readMarker(dir); err == nil && m.Key == r.Key {
+		now := time.Now()
+		_ = os.Chtimes(filepath.Join(dir, ".myce-env.json"), now, now) // LastUsed for the sweep
+		return activation(dir, m), nil
+	}
+	if c.sweep != nil {
+		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
+			return contract.Activation{}, err
+		}
+	}
+	m, err := c.build(ctx, r, x, logs)
+	if err != nil {
+		return contract.Activation{}, err
+	}
+	return activation(dir, m), nil
+}
+
+// measuredBytes is the size this key last built to, kept after eviction so
+// the sweep frees enough before a rebuild.
+func (c *Cache) measuredBytes(key string) uint64 {
+	var sizes map[string]uint64
+	if b, err := os.ReadFile(filepath.Join(c.root, "sizes.json")); err == nil {
+		_ = json.Unmarshal(b, &sizes)
+	}
+	return sizes[key]
+}
+
+func (c *Cache) recordBytes(key string, n uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sizes := map[string]uint64{}
+	p := filepath.Join(c.root, "sizes.json")
+	if b, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(b, &sizes)
+	}
+	sizes[key] = n
+	if b, err := json.Marshal(sizes); err == nil {
+		_ = writeFile(p, b)
+	}
+}
+
+func writeFile(p string, b []byte) error {
+	tmp := p + ".tmp-" + rand.Text()
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// build installs the recipe into a private folder and publishes it with
+// one rename after its marker is written.
+func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *contract.Extension, logs io.Writer) (marker, error) {
+	envs := filepath.Join(c.root, "envs")
+	if err := os.MkdirAll(envs, 0700); err != nil {
+		return marker{}, err
+	}
+	partial, err := os.MkdirTemp(envs, ".build-")
+	if err != nil {
+		return marker{}, err
+	}
+	defer os.RemoveAll(partial)
+	steps, act, err := plan(r, partial, c.root)
+	if err != nil {
+		return marker{}, err
+	}
+	for name, b := range r.Files {
+		p := filepath.Join(partial, filepath.FromSlash(name))
+		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
+			err = os.WriteFile(p, b, 0700)
+		}
+		if err != nil {
+			return marker{}, err
+		}
+	}
+	if r.Binary != "" {
+		if err = installBinary(r, partial); err != nil {
+			return marker{}, err
+		}
+	}
+	start := time.Now()
+	m := marker{Key: r.Key, Backend: r.Backend, Activation: act}
+	env := buildEnv(c.root, partial)
+	for _, argv := range steps {
+		fmt.Fprintf(logs, "environment %s: %s\n", short(r.Key), strings.Join(argv, " "))
+		reading, err := c.exec(ctx, argv, partial, env, nil, true, logs)
+		if err != nil {
+			return marker{}, fmt.Errorf("environment build %s: %w", strings.Join(argv, " "), err)
+		}
+		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+		m.CPUSeconds += reading.CPUSeconds
+	}
+	m.Build = time.Since(start)
+	m.Bytes = treeBytes(partial)
+	b, _ := json.Marshal(m)
+	if err = os.WriteFile(filepath.Join(partial, ".myce-env.json"), b, 0600); err != nil {
+		return marker{}, err
+	}
+	if err = os.Rename(partial, c.envDir(r.Key)); err != nil {
+		return marker{}, err
+	}
+	c.recordBytes(r.Key, m.Bytes)
+	return m, nil
+}
+
+func short(key string) string { return key[:min(12, len(key))] }
+
+func treeBytes(dir string) uint64 {
+	var n uint64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if info, err := d.Info(); err == nil {
+				n += uint64(info.Size())
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+// exec runs one command as an owned process tree and waits for it.
+func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, network bool, logs io.Writer) (contract.AttemptReading, error) {
+	tmp := filepath.Join(dir, ".tmp")
+	if err := os.MkdirAll(tmp, 0700); err != nil {
+		return contract.AttemptReading{}, err
+	}
+	defer os.RemoveAll(tmp)
+	p, err := c.run.Start(ctx, contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
+		Dirs: contract.AttemptDirs{Root: dir, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
+		Env: env, Devices: devices, Network: network, Logs: logs})
+	if err != nil {
+		return contract.AttemptReading{}, err
+	}
+	var exit contract.Exit
+	select {
+	case exit = <-p.Done():
+	case <-ctx.Done():
+		_ = p.Kill()
+		<-p.Done()
+		return contract.AttemptReading{}, ctx.Err()
+	}
+	reading, _ := p.Reading()
+	if exit.Code != 0 || exit.Signaled {
+		return reading, fmt.Errorf("exit %d", exit.Code)
+	}
+	return reading, nil
+}
+
+// qualify runs the variant's check against its bundled baseline on exactly
+// req.Devices, unless a passed check already matches their fingerprints.
+func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
+	x := r.Extension
+	v, ok := variantFor(x, r.Target)
+	if !ok {
+		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
+	}
+	if len(v.Check) == 0 {
+		return nil // nothing to check: present is qualified
+	}
+	key := contract.VariantKey(contract.Variant{Target: v.Target, Cards: len(r.Devices)})
+	devices := map[string]string{}
+	for _, d := range r.Devices {
+		devices[d.ID] = d.Fingerprint
+	}
+	id := checkID(x.Digest, key, devices)
+	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
+	if _, err := os.Stat(recorded); err == nil {
+		return nil
+	}
+	if changed := c.changedDevices(act.Dir, x.Digest, key, devices); len(changed) > 0 {
+		fmt.Fprintf(logs, "requalifying %s on this machine: fingerprint changed on %s\n", x.Name, strings.Join(changed, ", "))
+	}
+	b, ok := x.PlatformBaselines[v.Target.Platform]["extension:"+x.Name]
+	if !ok {
+		b, ok = v.Baselines["extension:"+x.Name]
+	}
+	if !ok {
+		b, ok = x.Baselines["extension:"+x.Name]
+	}
+	if !ok {
+		return fmt.Errorf("extension %s has no baseline for its check", x.Name)
+	}
+	extDir, err := c.extensionDir(x)
+	if err != nil {
+		return err
+	}
+	work, err := os.MkdirTemp(c.root, ".check-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	env := maps.Clone(act.Env)
+	env["HOME"], env["MYCE_EXTENSION_DIR"] = work, extDir
+	env["MYCE_CHECK_INPUT"], env["MYCE_CHECK_OUTPUT"], env["MYCE_CHECK_WORK"] = filepath.Join(extDir, b.Input), filepath.Join(work, "actual"), work
+	argv := expand(v.Check, extDir, map[string]contract.Activation{v.Execution.Main.Environment: act})
+	fmt.Fprintf(logs, "qualifying %s: %s\n", x.Name, strings.Join(argv, " "))
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, false, logs); err != nil {
+		return fmt.Errorf("qualification check failed: %w", err)
+	}
+	actual, err := os.ReadFile(env["MYCE_CHECK_OUTPUT"])
+	if err != nil {
+		return fmt.Errorf("qualification check wrote no output: %w", err)
+	}
+	if err = compareOutput(actual, x.Files[b.Output], b); err != nil {
+		return fmt.Errorf("qualification check: %w", err)
+	}
+	rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, At: time.Now().UTC()})
+	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
+		return err
+	}
+	return writeFile(recorded, rec)
+}
+
+func checkID(digest, variant string, devices map[string]string) string {
+	return hash(struct {
+		Extension, Variant string
+		Devices            map[string]string
+	}{digest, variant, devices})[:32]
+}
+
+// changedDevices names the devices whose fingerprint differs from an earlier
+// passed check of the same extension variant: status says what changed.
+func (c *Cache) changedDevices(dir, digest, variant string, now map[string]string) []string {
+	files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
+	var changed []string
+	for _, f := range files {
+		var old check
+		if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &old) != nil || old.Extension != digest || old.Variant != variant {
+			continue
+		}
+		for id, fp := range now {
+			if was, ok := old.Devices[id]; ok && was != fp && !slices.Contains(changed, id) {
+				changed = append(changed, id)
+			}
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+// compareOutput is the baseline rule: exact bytes, or matching JSON arrays
+// within absolute + relative × |expected|.
+func compareOutput(actual, expected []byte, b contract.ExtensionBaseline) error {
+	if b.Measure == "exact" {
+		if !bytes.Equal(actual, expected) {
+			return errors.New("output differs from native baseline")
+		}
+		return nil
+	}
+	var a, w []float64
+	if json.Unmarshal(actual, &a) != nil || json.Unmarshal(expected, &w) != nil || len(w) == 0 || len(a) != len(w) {
+		return errors.New("numeric outputs must be matching nonempty JSON arrays")
+	}
+	for i, v := range a {
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.IsNaN(w[i]) || math.IsInf(w[i], 0) || math.Abs(v-w[i]) > b.Absolute+b.Relative*math.Abs(w[i]) {
+			return errors.New("output exceeds declared native variation")
+		}
+	}
+	return nil
+}
+
+// extensionDir materializes an extension's files once per digest.
+func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
+	dir := filepath.Join(c.root, "ext", x.Digest)
+	if _, err := os.Stat(dir); err == nil {
+		return dir, nil
+	}
+	tmp, err := os.MkdirTemp(filepath.Join(c.root), ".ext-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	for name, b := range x.Files {
+		p := filepath.Join(tmp, filepath.FromSlash(name))
+		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
+			err = os.WriteFile(p, b, 0700)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if err = os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+		return "", err
+	}
+	if err = os.Rename(tmp, dir); err != nil && !errors.Is(err, fs.ErrExist) {
+		if _, statErr := os.Stat(dir); statErr != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+// Ready lists present environment keys and qualified variants as
+// "qualified:DIGEST/VARIANTKEY". It reads the device fingerprints the
+// checks recorded; ReadyOn also requires them to match an inventory.
+func (c *Cache) Ready() []string { return c.ready(nil) }
+
+// ReadyOn is Ready against a live inventory: a check recorded on a device
+// whose fingerprint has since changed no longer counts.
+func (c *Cache) ReadyOn(inv contract.Inventory) []string { return c.ready(&inv) }
+
+func (c *Cache) ready(inv *contract.Inventory) []string {
+	var out []string
+	dirs, _ := os.ReadDir(filepath.Join(c.root, "envs"))
+	for _, d := range dirs {
+		dir := c.envDir(d.Name())
+		if m, err := readMarker(dir); err != nil || m.Key != d.Name() {
+			continue
+		}
+		out = append(out, d.Name())
+		files, _ := filepath.Glob(filepath.Join(dir, ".myce-checks", "*.json"))
+		for _, f := range files {
+			var ch check
+			if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &ch) != nil || (inv != nil && !fingerprintsMatch(ch.Devices, *inv)) {
+				continue
+			}
+			out = append(out, "qualified:"+ch.Extension+"/"+ch.Variant)
+		}
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+func fingerprintsMatch(recorded map[string]string, inv contract.Inventory) bool {
+	for id, fp := range recorded {
+		if !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == id && d.Fingerprint == fp }) {
+			return false
+		}
+	}
+	return true
+}
+
+// Entries lists built environments for the machine's one sweep.
+func (c *Cache) Entries() []contract.CacheEntry {
+	var out []contract.CacheEntry
+	dirs, _ := os.ReadDir(filepath.Join(c.root, "envs"))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, d := range dirs {
+		dir := c.envDir(d.Name())
+		m, err := readMarker(dir)
+		if err != nil || m.Key != d.Name() {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(dir, ".myce-env.json"))
+		if err != nil {
+			continue
+		}
+		out = append(out, contract.CacheEntry{Key: m.Key, Volume: c.root, Bytes: m.Bytes, InUse: c.inUse[m.Key] > 0, LastUsed: info.ModTime()})
+	}
+	return out
+}
+
+// Remove evicts one environment that nothing holds. Its checks go with it,
+// so the next use rebuilds and requalifies.
+func (c *Cache) Remove(_ context.Context, key string) error {
+	unlock := c.lockKey(key)
+	defer unlock()
+	c.mu.Lock()
+	held := c.inUse[key] > 0
+	c.mu.Unlock()
+	if held {
+		return fmt.Errorf("environment %s is in use", short(key))
+	}
+	dir := c.envDir(key)
+	trash := filepath.Join(c.root, "envs", ".evict-"+rand.Text())
+	if err := os.Rename(dir, trash); err != nil {
+		return err
+	}
+	return os.RemoveAll(trash)
+}

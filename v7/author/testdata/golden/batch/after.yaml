@@ -1,0 +1,12 @@
+name: consumer
+project: proj
+priority: production
+targets: [{os: linux, arch: amd64, platform: cpu}]
+run: {command: [cat, in.txt]}
+needs: {platform: cpu}
+after: {job: producer, piece: a, outputs: {in.txt: out.txt}}
+environment: my-catalog-env
+shared_inputs:
+  ds: {nas: data/ds.tar, sha256: "1111111111111111111111111111111111111111111111111111111111111111", size_bytes: 99}
+resumable: true
+wall_time: 1h
