@@ -308,6 +308,56 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	}
 }
 
+// Found live at the v7 re-cutover: r6.77 ran a variant's setup once per
+// extension cache and ran its check as the variant's execution, with the
+// main env ({cache} and {extension} filled) and the sidecars. A renderer's
+// check needs the font root its setup fills; a naming check needs its sidecar.
+func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
+	target := contract.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}
+	yamlDoc := "name: fixture\nversion: \"1\"\npurpose: test\nvariants:\n  - target: {os: " + runtime.GOOS + ", arch: " + runtime.GOARCH + ", platform: fake}\n" +
+		"    environments: {tools: {build: [sh, -c, 'mkdir -p {root}/bin']}}\n    needs: {memory_gb: 0}\n" +
+		"    setup: [sh, '{extension}/setup.sh', '{cache}']\n" +
+		"    execution:\n      main: {command: [\"true\"], environment: tools, env: {FONT_ROOT: '{cache}/fonts', HELPER: '{sidecars.helper.url}'}}\n" +
+		"      sidecars: [{name: helper, environment: tools, command: [sleep, '1'], port: 0}]\n" +
+		"    check: [sh, '{extension}/check.sh']\n" +
+		"    baselines: {'extension:fixture': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}\n"
+	x, err := Register(contract.Extension{Files: map[string][]byte{"extension.yaml": []byte(yamlDoc),
+		"setup.sh": []byte(`mkdir -p "$1/fonts" && echo run >> "$1/setup-runs"`),
+		"check.sh": []byte(`test -d "$FONT_ROOT" && test "$FONT_ROOT" = "$MYCE_EXTENSION_CACHE/fonts" && test "$HELPER" = "{sidecars.helper.url}" && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`),
+		"in.txt":   []byte("same\n"), "out.txt": []byte("same\n")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := x.Variants[0]
+	c, r, _ := newCache(t)
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: target, Extension: &x, Check: true, Recheck: true, JobEnv: attemptEnv(t, &x)}
+	logs := &bytes.Buffer{}
+	req.Logs = logs
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err, logs)
+	}
+	if _, err = c.Prepare(t.Context(), req); err != nil {
+		t.Fatal(err, logs)
+	}
+	cache := act.Env[contract.EnvExtensionCache]
+	if b, _ := os.ReadFile(filepath.Join(cache, "setup-runs")); string(b) != "run\n" || !strings.HasPrefix(cache, act.Dir) {
+		t.Fatalf("setup runs %q in cache %s", b, cache)
+	}
+	checks := 0
+	for _, s := range r.started() {
+		if strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh") {
+			checks++
+			if len(s.Sidecars) != 1 || s.Sidecars[0].Name != "helper" {
+				t.Fatalf("check started without the variant's sidecars: %v", s.Sidecars)
+			}
+		}
+	}
+	if checks != 2 {
+		t.Fatalf("%d checks, want 2", checks)
+	}
+}
+
 func TestFailedCheckDoesNotQualify(t *testing.T) {
 	x := fixtureExtension(t, `echo different > "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]
