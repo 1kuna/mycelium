@@ -187,7 +187,9 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		read = append(read, exe, planPath(s.Dirs.Root))
 		pol.Read = canonicalAll(compact(read))
 	}
-	pol.Hide = hideTargets(canonicalAll(cfg.Hide), canonicalAll(append(append([]string{cfg.StateRoot, exe}, pol.Write...), pol.Read...)))
+	// Read grants are not in own: a hidden path inside one stays hidden.
+	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root)}, pol.Write...)
+	pol.Hide = hideTargets(canonicalAll(cfg.Hide), canonicalAll(own))
 	p.Policy = pol
 	return p, nil
 }
@@ -226,22 +228,25 @@ func deviceEnv(devices []contract.Device, renumber bool) map[string]string {
 	return env
 }
 
-// hideTargets is what attempts must never read: each hidden path, or, for a
-// folder that holds something attempts use, each of its entries that holds
-// nothing they use (recursively). A hidden path never contains a kept one,
-// so every enforcer hides exactly these paths.
-func hideTargets(hidden, keep []string) []string {
+// hideTargets is what attempts must never read. A hidden path inside
+// something the attempt owns (its worker's state root, the launcher binary,
+// its plan and folders) is the attempt's own and stays. A hidden folder that
+// holds something it owns is replaced by its entries that hold nothing it
+// owns (recursively). Every other hidden path is hidden whole, whatever read
+// grant covers it: a deny always beats a grant. A hidden path never contains
+// an owned one, so every enforcer hides exactly these paths.
+func hideTargets(hidden, own []string) []string {
 	var out []string
 	var visit func(path string)
 	visit = func(path string) {
-		if slices.ContainsFunc(keep, func(k string) bool { return within(k, path) }) {
-			return // kept, or inside something kept
+		if slices.ContainsFunc(own, func(o string) bool { return within(o, path) }) {
+			return // owned, or inside something owned
 		}
 		info, err := os.Lstat(path)
 		if err != nil {
 			return
 		}
-		if !slices.ContainsFunc(keep, func(k string) bool { return within(path, k) }) {
+		if !slices.ContainsFunc(own, func(o string) bool { return within(path, o) }) {
 			out = append(out, path)
 			return
 		}
@@ -261,15 +266,14 @@ func hideTargets(hidden, keep []string) []string {
 
 // excludeHidden rewrites grants so none covers a hidden path: a grant that
 // contains one is replaced by its entries, recursively, minus the hidden
-// path. Allow-list enforcers (Landlock) use it.
+// path, and a grant inside a hidden path is dropped. Allow-list enforcers
+// (Landlock) use it.
 func excludeHidden(grants, hidden []string) []string {
 	var out []string
 	var visit func(g string)
 	visit = func(g string) {
-		for _, h := range hidden {
-			if g == h {
-				return
-			}
+		if slices.ContainsFunc(hidden, func(h string) bool { return within(h, g) }) {
+			return
 		}
 		inner := slices.ContainsFunc(hidden, func(h string) bool { return within(g, h) })
 		if !inner {

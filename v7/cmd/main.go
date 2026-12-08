@@ -94,7 +94,7 @@ func queueRole(args []string) error {
 	var allow []string
 	n, token, _, err := node(args, "queue", func(f *flag.FlagSet) {
 		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start; default: the installed health_hook)")
-		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat)", func(v string) error {
+		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the installed notify_allow)", func(v string) error {
 			allow = append(allow, v)
 			return nil
 		})
@@ -103,6 +103,9 @@ func queueRole(args []string) error {
 		return err
 	}
 	hook = cmp.Or(hook, n.HealthHook)
+	if len(allow) == 0 {
+		allow = n.NotifyAllow
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	root := filepath.Dir(n.DB)

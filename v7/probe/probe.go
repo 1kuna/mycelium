@@ -73,6 +73,9 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		Containment: containment(p.cfg.Slice),
 		Role:        p.cfg.Role,
 	}
+	if p.cfg.Role == "interactive" {
+		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
+	}
 	inv.Kind = kind(devices)
 	inv.Fingerprint = fingerprint(inv, osVersion())
 	p.mu.Lock()
