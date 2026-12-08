@@ -12,6 +12,7 @@ package env
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -78,6 +79,7 @@ type check struct {
 	Devices   map[string]string `json:"devices"`        // device ID -> fingerprint at check time
 	Host      string            `json:"host,omitempty"` // host fingerprint at check time
 	At        time.Time         `json:"at"`
+	Failed    string            `json:"failed,omitempty"` // a failed check's finding (failedDir)
 }
 
 var _ contract.Environments = (*Cache)(nil)
@@ -494,13 +496,31 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	}
 	id := checkID(x.Digest, key, devices, r.HostFingerprint)
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
+	failed := filepath.Join(c.root, failedDir, id+".json")
 	if r.Recheck {
-		// An explicit check revokes the recorded pass before it runs.
-		if err := os.Remove(recorded); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+		// An explicit check revokes the recorded pass or failure before it runs.
+		for _, f := range []string{recorded, failed} {
+			if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
 		}
 	} else if _, err := os.Stat(recorded); err == nil {
 		return nil
+	} else if b, err := os.ReadFile(failed); err == nil {
+		// Decided once: the route stays unqualified until a fingerprint, the
+		// digest or an explicit check changes (#2913).
+		var ch check
+		_ = json.Unmarshal(b, &ch)
+		return fmt.Errorf("qualification check failed on this machine: %s", cmp.Or(ch.Failed, "see the earlier check's log"))
+	}
+	fail := func(err error) error {
+		if ctx.Err() == nil {
+			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: err.Error()})
+			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
+				_ = writeFile(failed, rec)
+			}
+		}
+		return err
 	}
 	if changed := c.changedDevices(act.Dir, x.Digest, key, devices); len(changed) > 0 {
 		fmt.Fprintf(logs, "requalifying %s on this machine: fingerprint changed on %s\n", x.Name, strings.Join(changed, ", "))
@@ -513,7 +533,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		b, ok = x.Baselines["extension:"+x.Name]
 	}
 	if !ok {
-		return fmt.Errorf("extension %s has no baseline for its check", x.Name)
+		return fail(fmt.Errorf("extension %s has no baseline for its check", x.Name))
 	}
 	extDir, err := c.extensionDir(x)
 	if err != nil {
@@ -547,14 +567,14 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		defer cancel()
 	}
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, false, logs, ""); err != nil {
-		return fmt.Errorf("qualification check failed: %w", err)
+		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])
 	if err != nil {
-		return fmt.Errorf("qualification check wrote no output: %w", err)
+		return fail(fmt.Errorf("qualification check wrote no output: %w", err))
 	}
 	if err = compareOutput(actual, x.Files[b.Output], b); err != nil {
-		return fmt.Errorf("qualification check: %w", err)
+		return fail(fmt.Errorf("qualification check: %w", err))
 	}
 	rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
@@ -562,6 +582,10 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	}
 	return writeFile(recorded, rec)
 }
+
+// failedDir holds failed checks, outside any environment so an evicted
+// environment doesn't reopen a route whose check failed.
+const failedDir = "checks-failed"
 
 func checkID(digest, variant string, devices map[string]string, host string) string {
 	return hash(struct {
@@ -642,11 +666,19 @@ func (c *Cache) extensionDir(x *contract.Extension) (string, error) {
 	return dir, nil
 }
 
-// Ready lists present environment keys and qualified variants
-// (contract.ReadyKey). A check recorded on a device or host whose
-// fingerprint has since changed no longer counts.
+// Ready lists present environment keys, qualified variants
+// (contract.ReadyKey) and variants whose check failed (contract.FailedKey).
+// A check recorded on a device or host whose fingerprint has since changed
+// no longer counts, passed or failed.
 func (c *Cache) Ready(inv contract.Inventory) []string {
 	var out []string
+	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
+	for _, f := range failures {
+		var ch check
+		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && fingerprintsMatch(ch, inv) {
+			out = append(out, "check_failed:"+ch.Extension+"/"+ch.Variant)
+		}
+	}
 	dirs, _ := os.ReadDir(filepath.Join(c.root, "envs"))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())

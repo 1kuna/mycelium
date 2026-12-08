@@ -22,27 +22,9 @@ import (
 // extensions do (#2909): the first job's own pre-job check and the explicit
 // check each run it with MYCE_JOB_ID and MYCE_ATTEMPT and without MYCE_TOKEN.
 func TestDevExtensionAddCheckAndSubmitByDigest(t *testing.T) {
-	exe, _ := os.Executable()
-	bin := t.TempDir()
-	os.Symlink(exe, filepath.Join(bin, "myce"))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("V7DEV_AS_MYCE", "1")
-	dir := t.TempDir()
-	t.Chdir(dir)
-	os.Mkdir("fixture", 0o700)
-	files := map[string]string{
-		"extension.yaml": "name: fixture\nversion: \"1\"\npurpose: test\nvariants:\n  - target: {os: " + runtime.GOOS + ", arch: " + runtime.GOARCH + ", platform: fake}\n" +
-			"    environments: {tools: {build: [sh, -c, 'mkdir -p {root}/bin']}}\n    needs: {memory_gb: 0}\n" +
-			"    execution: {main: {command: [sh, '{extension}/run.sh'], environment: tools}}\n    check: [sh, '{extension}/check.sh']\n" +
-			"    baselines: {'extension:fixture': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}\n",
-		"check.sh": `[ -n "${MYCE_JOB_ID:-}" ] && [ -n "${MYCE_ATTEMPT:-}" ] && [ -z "${MYCE_TOKEN:-}" ] || { echo native_stage_identity_invalid >&2; exit 1; }
+	dir := extensionFixture(t, `[ -n "${MYCE_JOB_ID:-}" ] && [ -n "${MYCE_ATTEMPT:-}" ] && [ -z "${MYCE_TOKEN:-}" ] || { echo native_stage_identity_invalid >&2; exit 1; }
 [ "$MYCE_CHECK_WORK" = extension:fixture ] && [ "$MYCE_WORK" = extension:fixture ] && [ "$MYCE_EXTENSION_NAME" = fixture ] || { echo check_environment_invalid >&2; exit 1; }
-echo "$MYCE_JOB_ID" >> "` + filepath.Join(dir, "checks.log") + `"
-cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"` + "\n", "run.sh": "true\n", "in.txt": "same\n", "out.txt": "same\n",
-	}
-	for n, b := range files {
-		os.WriteFile(filepath.Join("fixture", n), []byte(b), 0o600)
-	}
+cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 	script := `set -e
 d=$(myce extension add fixture | cut -d' ' -f3)
 printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
@@ -66,4 +48,62 @@ myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1
 	if len(ran) != 2 || ran[0] != strings.TrimSpace(string(job)) || ran[1] == ran[0] {
 		t.Fatalf("checks ran for jobs %q, want the first job's pre-job check (%s) and then the check job's", ran, job)
 	}
+}
+
+// A check that genuinely fails (a wrong baseline, a broken driver) is
+// decided once per route (#2913): each machine runs it once, the route is
+// unqualified, and the job waits naming the failed check instead of being
+// regranted at once without end (1,543 attempts in 60 s before the fix). An
+// explicit `myce extension check` still runs it again.
+func TestDevExtensionFailedCheckDecidedOncePerRoute(t *testing.T) {
+	dir := extensionFixture(t, "exit 1")
+	script := `set -e
+d=$(myce extension add fixture | cut -d' ' -f3)
+printf 'name: by-digest\nproject: p\nextension: fixture@1\nextension_digest: %s\nneeds: {platform: fake}\n' "$d" > job.yaml
+id=$(myce submit job.yaml)
+i=0
+until myce status "$id" | grep -q 'cant run anywhere'; do i=$((i+1)); [ $i -lt 200 ] || exit 3; sleep 0.1; done
+myce status "$id"
+wc -l < checks.log > held.count
+myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1 || true`
+	var out, errOut bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	code := Session(ctx, []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut)
+	want := "the qualification check of extension fixture@1 failed on " + runtime.GOOS + "/" + runtime.GOARCH + "/fake/1"
+	if code != 0 || !strings.Contains(out.String(), want) {
+		t.Fatalf("exit %d, missing %q\nstdout %s\nstderr %s", code, want, out.String(), errOut.String())
+	}
+	held, _ := os.ReadFile(filepath.Join(dir, "held.count"))
+	all, _ := os.ReadFile(filepath.Join(dir, "checks.log"))
+	if strings.TrimSpace(string(held)) != "2" || len(strings.Fields(string(all))) != 3 {
+		t.Fatalf("checks ran %s times before the hold and %d in all, want once per fake worker and once more for the explicit check",
+			strings.TrimSpace(string(held)), len(strings.Fields(string(all))))
+	}
+}
+
+// extensionFixture puts myce on PATH as this dev binary and writes the
+// fixture extension, whose check runs check after logging $MYCE_JOB_ID to
+// checks.log. It returns the test's working folder.
+func extensionFixture(t *testing.T, check string) string {
+	exe, _ := os.Executable()
+	bin := t.TempDir()
+	os.Symlink(exe, filepath.Join(bin, "myce"))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	dir := t.TempDir()
+	t.Chdir(dir)
+	os.Mkdir("fixture", 0o700)
+	files := map[string]string{
+		"extension.yaml": "name: fixture\nversion: \"1\"\npurpose: test\nvariants:\n  - target: {os: " + runtime.GOOS + ", arch: " + runtime.GOARCH + ", platform: fake}\n" +
+			"    environments: {tools: {build: [sh, -c, 'mkdir -p {root}/bin']}}\n    needs: {memory_gb: 0}\n" +
+			"    execution: {main: {command: [sh, '{extension}/run.sh'], environment: tools}}\n    check: [sh, '{extension}/check.sh']\n" +
+			"    baselines: {'extension:fixture': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}\n",
+		"check.sh": `echo "${MYCE_JOB_ID:-none}" >> "` + filepath.Join(dir, "checks.log") + `"
+` + check + "\n", "run.sh": "true\n", "in.txt": "same\n", "out.txt": "same\n",
+	}
+	for n, b := range files {
+		os.WriteFile(filepath.Join("fixture", n), []byte(b), 0o600)
+	}
+	return dir
 }

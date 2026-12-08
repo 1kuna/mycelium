@@ -237,7 +237,8 @@ func (r *route) startOr(t time.Time) time.Time {
 func clampBytes(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
 // ruleOut is the hard-fact veto list that rules a machine out for a variant
-// for good (spec §2.4 item 2). Withheld machines (off, silent, lending off,
+// for good (spec §2.4 item 2), or, for a failed qualification check, until a
+// fingerprint, the digest or an explicit check decides it again. Withheld machines (off, silent, lending off,
 // owner pressure, a short disk) are blocks, not rule-outs.
 func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 	inv := &m.v.Inventory
@@ -263,6 +264,10 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 		if !slices.Contains(inv.Tools, t) {
 			return "missing tool " + t
 		}
+	}
+	if !jv.Recheck && v.Extension != "" && slices.Contains(m.v.Ready, contract.FailedKey(*v)) {
+		return "the qualification check of extension " + cmp.Or(jv.Extension, v.Extension) + " failed on " + contract.VariantKey(*v) +
+			": fix the extension or the machine, then run myce extension check"
 	}
 	return ""
 }
