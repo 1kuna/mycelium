@@ -37,9 +37,13 @@ package myce
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -68,7 +72,11 @@ type v7ExportRef struct {
 }
 
 type v7ExportSummary struct {
-	SnapshotAt       time.Time      `json:"snapshot_at"`
+	SnapshotAt time.Time `json:"snapshot_at"`
+	// StateMarker is the committed queue state marker read from the backup
+	// copy before Open (v7StateMarker): the import seals only an export of
+	// r6.77's own queue state.
+	StateMarker      string         `json:"state_marker"`
 	Jobs             int            `json:"jobs"`               // every job record r6.77 holds
 	SubmissionAnswer int            `json:"submission_answers"` // jobs kept only as a keyed answer
 	Exported         map[string]int `json:"exported"`           // exported jobs by r6.77 state
@@ -135,27 +143,58 @@ func v7DrainRefusals(q *Queue, hosts []string) []v7DrainRefusal {
 
 // v7OpenCopy opens the private queue copy in MYCE_EXPORT_DIR at
 // MYCE_EXPORT_AT, with the queue's logs discarded (they can carry deploy
-// details), and the drain plan in MYCE_EXPORT_DRAIN.
-func v7OpenCopy(t *testing.T) (q *Queue, dir, store string, at time.Time, drain []string) {
+// details), and the drain plan in MYCE_EXPORT_DRAIN. The copy must hold
+// r6.77's committed queue state (v7StateMarker), returned as marker.
+func v7OpenCopy(t *testing.T) (q *Queue, dir, store string, at time.Time, drain []string, marker string) {
 	dir, store = os.Getenv("MYCE_EXPORT_DIR"), os.Getenv("MYCE_EXPORT_STORE")
 	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_EXPORT_AT"))
 	if dir == "" || store == "" || err != nil {
 		t.Fatal("MYCE_EXPORT_DIR, MYCE_EXPORT_STORE and MYCE_EXPORT_AT (RFC 3339 UTC) are required")
 	}
+	path := filepath.Join(dir, "queue.db")
+	if marker, err = v7StateMarker(path); err != nil {
+		t.Fatalf("the private queue copy holds no r6.77 queue state: %v", err)
+	}
 	log.SetOutput(io.Discard)
-	q, err = Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), v7ExportClock{at},
+	q, err = Open(path, filepath.Join(dir, "checkpoints"), v7ExportClock{at},
 		WithFileStore(filepath.Join(dir, "files"), 1<<40, false))
 	if err != nil {
 		t.Fatalf("could not open the private queue copy: %v", err)
 	}
 	t.Cleanup(func() { q.Close() })
-	return q, dir, store, at, strings.Fields(os.Getenv("MYCE_EXPORT_DRAIN"))
+	return q, dir, store, at, strings.Fields(os.Getenv("MYCE_EXPORT_DRAIN")), marker
+}
+
+// v7StateMarker reads the committed queue state marker (the queue row) of
+// the backup copy at path, before Open: Open starts a new, empty queue on a
+// file holding no r6.77 state, such as a failed backup, and the export would
+// carry that empty queue as the fleet's.
+func v7StateMarker(path string) (string, error) {
+	if info, err := os.Stat(path); err != nil {
+		return "", err
+	} else if info.Size() == 0 {
+		return "", errors.New("the copy is empty")
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var data []byte
+	if err := db.QueryRow("SELECT data FROM queue WHERE id=1").Scan(&data); err != nil {
+		return "", err
+	}
+	var marker string
+	if !bytes.Equal(data, normalizedQueueMarker) || json.Unmarshal(data, &marker) != nil {
+		return "", fmt.Errorf("unknown state marker %.40q", data)
+	}
+	return marker, nil
 }
 
 // TestV7DrainPlan writes drain-refusals.txt, one "HOST<tab>REASON" line per
 // host r6.77 would refuse to drain; empty means every host can be drained.
 func TestV7DrainPlan(t *testing.T) {
-	q, dir, _, _, drain := v7OpenCopy(t)
+	q, dir, _, _, drain, _ := v7OpenCopy(t)
 	q.mu.Lock()
 	refusals := v7DrainRefusals(q, drain)
 	q.mu.Unlock()
@@ -169,7 +208,7 @@ func TestV7DrainPlan(t *testing.T) {
 }
 
 func TestV7Export(t *testing.T) {
-	q, dir, store, at, drain := v7OpenCopy(t)
+	q, dir, store, at, drain, marker := v7OpenCopy(t)
 	sizes := map[string]int64{}
 	if path := os.Getenv("MYCE_EXPORT_BLOBS"); path != "" {
 		data, err := os.ReadFile(path)
@@ -198,7 +237,7 @@ func TestV7Export(t *testing.T) {
 		}
 		w.Write(append(data, '\n'))
 	}
-	sum := v7ExportSummary{SnapshotAt: at, Exported: map[string]int{}, Submissions: map[string]int{},
+	sum := v7ExportSummary{SnapshotAt: at, StateMarker: marker, Exported: map[string]int{}, Submissions: map[string]int{},
 		Unattributed: map[string]int{}, NotDumped: map[string]int{}, Fingerprints: map[string]int{}, EnvironmentFiles: map[string]int{}}
 	dumped := map[string]bool{}
 	name := func(files ...FileManifest) {
