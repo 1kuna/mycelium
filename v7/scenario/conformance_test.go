@@ -143,8 +143,26 @@ func TestJobRepliesSatisfyPinnedSchemas(t *testing.T) {
 		f.conformJob("running piece", first)
 		m.exit(first, 0, map[string]string{"r": "done"})
 		f.until("piece succeeds", f.is(first, contract.StateSucceeded))
-		f.conformJob("fan-out parent, one piece done", pid)
+		key := f.job(first).Batch.Pieces[0].Key
+		wantResults(t, f.conformJob("fan-out parent, one piece done", pid), map[string]string{key: first})
 		f.conformJob("succeeded piece", first)
+		second := children[0]
+		if second == first {
+			second = children[1]
+		}
+		f.until("second piece runs", m.runsAny(second))
+		m.exit(second, 0, map[string]string{"r": "done"})
+		f.until("parent succeeds", f.is(pid, contract.StateSucceeded))
+		done := f.conformJob("succeeded fan-out parent", pid)
+		wantResults(t, done, map[string]string{"a": children[0], "b": children[1]})
+		if done["batch"] != nil {
+			t.Errorf("parent batch %v, want none (r6.77 set batch on pieces only)", done["batch"])
+		}
+		for _, cid := range children {
+			if b, _ := f.conformJob("succeeded piece", cid)["batch"].(map[string]any); b["parent"] != pid {
+				t.Errorf("piece %s batch %v, want parent %s", cid, b, pid)
+			}
+		}
 	})
 
 	t.Run("after: dependency on a job and on a piece", func(t *testing.T) {
@@ -236,6 +254,78 @@ func TestImportedJobRepliesSatisfyPinnedSchemas(t *testing.T) {
 	}
 	for _, j := range v.Jobs {
 		f.conformJob("imported "+j.ID, j.ID)
+	}
+	// A carried-over fan-out names its accepted pieces as r6.77 did.
+	wantResults(t, f.conformJob("imported fan-out parent", "fan00001"), map[string]string{"a": "piece0a1"})
+	if b, _ := f.conformJob("imported piece", "piece0a1")["batch"].(map[string]any); b["parent"] != "fan00001" {
+		t.Errorf("imported piece batch %v", b)
+	}
+}
+
+// A succeeded fan-out imported from r6.77 answers with every piece in
+// fan_out.results, as the r6.77 queue did.
+func TestImportedSucceededFanOutNamesItsPieces(t *testing.T) {
+	ref := `{"sha256":"` + strings.Repeat("d", 64) + `","size_bytes":2}`
+	spec := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"outputs":{"o":"o"},"fan_out":{"pieces":[{"key":"a","args":["1"]}]}}`
+	child := `{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep","1"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"outputs":{"o":"o"}}`
+	dump := strings.Join([]string{
+		`{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`,
+		`{"kind":"job","id":"donefan1","spec":` + spec + `,"state":"succeeded","queued":"2026-12-08T09:00:00Z","finished_at":"2026-12-08T09:30:00Z","fan_out_children":["donepc01"],"output_refs":{"a/o":` + ref + `}}`,
+		`{"kind":"job","id":"donepc01","spec":` + child + `,"state":"succeeded","queued":"2026-12-08T09:00:00Z","attempt":2,"batch_parent":"donefan1","piece":"a","finished_at":"2026-12-08T09:30:00Z","output_refs":{"o":` + ref + `}}`,
+	}, "\n") + "\n"
+	root := t.TempDir()
+	in := filepath.Join(root, "dump.jsonl")
+	if err := os.WriteFile(in, []byte(dump), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(root, "queue", "queue.db")
+	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &fleet{t: t, ctx: t.Context(), root: root, clock: contract.NewFakeClock(t0), token: "scenario-token", m: map[string]*machine{}}
+	if _, err := cutover.Import(in, db, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	n, err := dev.NewQueue(dev.QueueConfig{DB: db, Clock: f.clock, Retention: core.DefaultFileRetention})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.node = n
+	f.srv = httptest.NewServer(n.HandlerWith(api.Options{Token: f.token}))
+	t.Cleanup(func() { f.srv.Close(); n.Close() })
+	got := f.conformJob("imported succeeded fan-out", "donefan1")
+	wantResults(t, got, map[string]string{"a": "donepc01"})
+	r := got["fan_out"].(map[string]any)["results"].(map[string]any)["a"].(map[string]any)
+	if e := r["execution"].(map[string]any); e["attempt"] != 2.0 {
+		t.Errorf("execution %v, want the piece's attempt 2", e)
+	}
+	if o, _ := r["output_refs"].(map[string]any)["o"].(map[string]any); o["sha256"] != strings.Repeat("d", 64) {
+		t.Errorf("piece output_refs %v", r["output_refs"])
+	}
+	if b, _ := f.conformJob("imported succeeded piece", "donepc01")["batch"].(map[string]any); b["parent"] != "donefan1" {
+		t.Errorf("piece batch %v", b)
+	}
+}
+
+// wantResults checks a fan-out parent reply's fan_out.results names exactly
+// the pieces in want (piece key -> child job ID), each with the child's
+// attempt and its output_refs, as r6.77 did.
+func wantResults(t *testing.T, parent map[string]any, want map[string]string) {
+	t.Helper()
+	fan, _ := parent["fan_out"].(map[string]any)
+	results, _ := fan["results"].(map[string]any)
+	if len(results) != len(want) {
+		t.Fatalf("fan_out.results %v, want pieces %v", fan["results"], want)
+	}
+	for key, child := range want {
+		r, _ := results[key].(map[string]any)
+		e, _ := r["execution"].(map[string]any)
+		if e["id"] != child || e["attempt"] == nil || e["attempt"].(float64) < 1 {
+			t.Errorf("fan_out.results[%s] = %v, want execution of %s", key, r, child)
+		}
+		if _, ok := r["output_refs"].(map[string]any); !ok {
+			t.Errorf("fan_out.results[%s] has no output_refs: %v", key, r)
+		}
 	}
 }
 

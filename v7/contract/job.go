@@ -200,9 +200,23 @@ type DependencyState struct {
 
 // FanOutState is a fan-out parent's pieces. Next counts the pieces
 // materialized as jobs: v7 makes every piece at submit, so it is all of them.
+// Results is r6.77's accepted pieces: one entry per succeeded piece, keyed
+// by piece name, naming the child job and attempt whose result the parent
+// took. Consumers gather each piece's outputs through it.
 type FanOutState struct {
-	Next     int      `json:"next"`
-	Children []string `json:"children"`
+	Next     int                    `json:"next"`
+	Children []string               `json:"children"`
+	Results  map[string]PieceResult `json:"results,omitempty"`
+}
+
+// PieceResult is one accepted piece (r6.77's PieceResult). Execution.Job is
+// the child job's ID. OutputRefs are the child's outputs under their own
+// names; the parent's output_refs carry them again under "<piece>/<name>".
+// r6.77's output_files named NAS-published paths, which v7 never makes, so
+// it is always empty and omitted, as r6.77 omitted it for digest outputs.
+type PieceResult struct {
+	Execution  AttemptRef   `json:"execution"`
+	OutputRefs FileManifest `json:"output_refs,omitempty"`
 }
 
 // BatchState is a piece's place in its fan-out. Each piece runs alone, so
