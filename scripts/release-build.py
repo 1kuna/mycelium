@@ -216,7 +216,7 @@ def settle(jobs):
         others = ' '.join(job for job in jobs if job != failed)
         raise ValueError(f'{jobs[failed]} failed: job {failed} attempt {attempt}\n'
                          f'fetch: myce result {failed} --attempt {attempt} --out DIR'
-                         + (f'\nstill running: myce wait {others}' if others else ''))
+                         + (f'\nother jobs: myce wait {others}' if others else ''))
 
 
 def qualify(output):
