@@ -3,13 +3,16 @@ package scenario
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
 
@@ -63,6 +66,45 @@ func TestSubmit(t *testing.T) {
 	})
 }
 
+// History (spec §2.8, §3.7): `myce status JOB --history` prints the job's
+// ledger, read exactly as the CLI reads it.
+func TestHistory(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	j := f.submit(command("traced"))
+	f.until("it starts", m.runsAny(j.ID))
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("it succeeds", f.is(j.ID, contract.StateSucceeded))
+	page := func(query string) contract.LedgerPage {
+		t.Helper()
+		var p contract.LedgerPage
+		if err := f.c.Call(f.ctx, http.MethodGet, client.JobPath(j.ID, "/ledger"+query), nil, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	all := page("")
+	var states []string
+	for _, e := range all.Entries {
+		states = append(states, e.State)
+		if e.State == string(contract.StateRunning) && (e.Machine != "cpu-a" || e.Attempt != 1) {
+			t.Fatalf("running entry %+v", e)
+		}
+	}
+	if !slices.Contains(states, string(contract.StateQueued)) || !slices.Contains(states, string(contract.StateRunning)) ||
+		states[len(states)-1] != string(contract.StateSucceeded) || all.HighWater != all.Entries[len(all.Entries)-1].Sequence {
+		t.Fatalf("ledger %+v", all)
+	}
+	// Paging to a fixed high water walks the same entries.
+	first := page("?limit=1")
+	rest := page(fmt.Sprintf("?after=%d&high_water=%d", first.Next, first.HighWater))
+	if len(first.Entries) != 1 || first.HighWater != all.HighWater || len(rest.Entries) != len(all.Entries)-1 {
+		t.Fatalf("pages %+v then %+v", first, rest)
+	}
+}
+
 // Run anywhere (spec §2.2, §2.4): a job states needs, not hosts.
 func TestRunAnywhere(t *testing.T) {
 	t.Run("an accelerator job with platform any runs on whatever card there is", func(t *testing.T) {
@@ -96,6 +138,18 @@ func TestRunAnywhere(t *testing.T) {
 		s.Needs.MinDeviceMemoryGB = 40
 		j := f.submit(s)
 		f.until("it starts on the large card", f.machine("large-gpu-b").runsAny(j.ID))
+	})
+	t.Run("a job naming a tool runs where a worker reports it, and check-ins carry only named tools", func(t *testing.T) {
+		f := newFleet(t, cpuBox, cpuBox)
+		a, b := f.machine("cpu-a"), f.machine("cpu-b")
+		a.path, b.path = []string{"git", "sh"}, []string{"ffmpeg", "git", "sh"}
+		s := command("encode")
+		s.Needs.Tools = []string{"ffmpeg"}
+		j := f.submit(s)
+		f.until("it starts where ffmpeg is", b.runsAny(j.ID))
+		if a.starts != 0 || !slices.Equal(b.tools, []string{"ffmpeg"}) || len(a.tools) != 0 {
+			t.Fatalf("starts a=%d, reported a=%v b=%v", a.starts, a.tools, b.tools)
+		}
 	})
 	t.Run("a job no machine can run waits as cant_run_anywhere, then starts when one joins", func(t *testing.T) {
 		f := newFleet(t, cpuBox)

@@ -47,9 +47,9 @@ type Inventory struct {
 	LogicalCPUs int         `json:"logical_cpus"`
 	RAMBytes    uint64      `json:"ram_bytes"`
 	Devices     []Device    `json:"devices"`
-	Chassis     string      `json:"chassis"`     // desktop | laptop | server; laptop or battery => personal
-	Fingerprint string      `json:"fingerprint"` // hardware + driver; a change resets setup estimates
-	Tools       []string    `json:"tools,omitempty"`
+	Chassis     string      `json:"chassis"`           // desktop | laptop | server; laptop or battery => personal
+	Fingerprint string      `json:"fingerprint"`       // hardware + driver; a change resets setup estimates
+	Tools       []string    `json:"tools,omitempty"`   // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
 	Sandbox     []string    `json:"sandbox,omitempty"` // bwrap | landlock | seatbelt
 	Containment string      `json:"containment"`       // cgroup-v2 | none
 	Role        string      `json:"role,omitempty"`    // installed role: node | services | interactive (MY-45, MY-62)

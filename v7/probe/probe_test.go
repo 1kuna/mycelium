@@ -120,7 +120,7 @@ func TestLocalReadsThisMachine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inv.RAMBytes == 0 || inv.LogicalCPUs == 0 || inv.Kind.OS != goruntime.GOOS || inv.Kind.Platforms[0] != "cpu" || inv.Fingerprint == "" || len(inv.Tools) == 0 {
+	if inv.RAMBytes == 0 || inv.LogicalCPUs == 0 || inv.Kind.OS != goruntime.GOOS || inv.Kind.Platforms[0] != "cpu" || inv.Fingerprint == "" {
 		t.Fatalf("inventory %+v", inv)
 	}
 	if goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" {

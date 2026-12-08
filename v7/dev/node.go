@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -46,7 +45,25 @@ type QueueNode struct {
 	Blobs   contract.Blobs
 	Handler http.Handler
 	cfg     QueueConfig
+	mirror  *files.Mirror // nil without a NAS root
 }
+
+// withHealth is the queue as status and health delivery read it: core's
+// view plus the node's own alerts (the checkpoint mirror's).
+type withHealth struct {
+	*core.Queue
+	mirror *files.Mirror
+}
+
+func (h withHealth) View(ctx context.Context) (contract.View, error) {
+	v, err := h.Queue.View(ctx)
+	if err == nil && h.mirror != nil {
+		v.Alerts = append(v.Alerts, h.mirror.Alerts(v.At)...)
+	}
+	return v, err
+}
+
+func (n *QueueNode) health() contract.Queue { return withHealth{n.Queue, n.mirror} }
 
 // NewQueue opens the queue database at cfg.DB and the file store beside it.
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
@@ -75,6 +92,9 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, err
 	}
 	n.Queue, n.Blobs = q, blobs
+	if cfg.NASRoot != "" {
+		n.mirror = files.NewMirror(blobs, cfg.NASRoot, cfg.Clock)
+	}
 	n.Handler = n.HandlerWith(cfg.API)
 	return n, nil
 }
@@ -84,7 +104,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // add the install handlers, which need the open queue.
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
-	return api.Handler(n.Queue, n.Blobs, o)
+	return api.Handler(n.health(), n.Blobs, o)
 }
 
 // tickEvery is the driver's period for clocked decisions (loss after a
@@ -103,9 +123,15 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	// as long as the mount hangs, and that must not stop retention. Its
 	// error is buffered, and shutdown waits only for the other two.
 	errs := make(chan error, 3)
-	go func() { errs <- api.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) }()
+	go func() { errs <- api.Deliver(ctx, n.health(), n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) }()
 	go func() { errs <- n.sweep(ctx) }()
-	go func() { errs <- n.mirror(ctx) }()
+	go func() {
+		if n.mirror == nil {
+			errs <- nil
+			return
+		}
+		errs <- n.mirror.Run(ctx, n.Queue)
+	}()
 	clock := n.cfg.Clock
 	for {
 		select {
@@ -134,53 +160,6 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 				return err
 			}
 			next = n.cfg.Clock.After(sweepEvery)
-		}
-	}
-}
-
-// mirror copies accepted checkpoints to the NAS after each committed job
-// change, outside the queue lock. A mirror failure never stops the queue.
-func (n *QueueNode) mirror(ctx context.Context) error {
-	if n.cfg.NASRoot == "" {
-		return nil
-	}
-	mirror := files.NewMirror(n.Blobs, n.cfg.NASRoot)
-	v, err := n.Queue.View(ctx)
-	if err != nil {
-		return err
-	}
-	events, err := n.Queue.Events(ctx, v.Seq)
-	if err != nil {
-		return err
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case e, ok := <-events:
-			if !ok {
-				return nil
-			}
-			if e.Kind != "job" {
-				continue
-			}
-			for drained := false; !drained; { // one pass for a burst of changes
-				select {
-				case _, ok = <-events:
-					drained = !ok
-				default:
-					drained = true
-				}
-			}
-			v, err := n.Queue.View(ctx)
-			if err != nil && ctx.Err() == nil {
-				return err
-			}
-			// The store is the authority and the NAS a second copy: a full
-			// or read-only mount is reported, and the next job change retries.
-			if err := mirror.Pass(ctx, v); err != nil && ctx.Err() == nil {
-				log.Printf("queue: checkpoint mirror: %v", err)
-			}
 		}
 	}
 }
