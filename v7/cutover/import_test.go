@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,7 +49,7 @@ func TestImportKeepsEverything(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Release != "r6.77" || rep.Kinds["job"] != 9 || rep.States["queued"] != 4 || rep.States["succeeded"] != 3 || rep.States["paused"] != 2 {
+	if rep.Release != "r6.77" || rep.Kinds["job"] != 10 || rep.States["queued"] != 4 || rep.States["succeeded"] != 3 || rep.States["paused"] != 3 {
 		t.Fatalf("report %+v", rep)
 	}
 	if len(rep.Requeued) != 1 || rep.Requeued[0] != "queued01" {
@@ -60,7 +61,7 @@ func TestImportKeepsEverything(t *testing.T) {
 		t.Fatalf("retired-format jobs not reported: %+v", rep.Retired)
 	}
 	// Extension bundles and stored shared inputs are held and copied too.
-	if len(rep.Files) != 8 {
+	if len(rep.Files) != 10 {
 		t.Fatalf("file references %d", len(rep.Files))
 	}
 	if _, err := Import("testdata/r677.jsonl", db, clock); err == nil {
@@ -139,6 +140,28 @@ func TestImportKeepsEverything(t *testing.T) {
 	}
 	if prod, _ := q.Job(ctx, "prod0001"); prod.State == contract.StateFailed {
 		t.Fatal("the quiesce interval counted against a production start window")
+	}
+	// A paused production job keeps the start window r6.77's resume would
+	// start, and the restorable save: resumed after the quiesce, the window
+	// starts again and binds.
+	paused, _ := q.Job(ctx, "prodpaus")
+	for name := range paused.ResumeFiles.Files {
+		if !strings.HasPrefix(name, "generation-4/") {
+			t.Fatalf("imported save names %q outside its generation", name)
+		}
+	}
+	if _, err := q.Resume(ctx, "prodpaus", contract.ResumeJobRequest{IfRevision: paused.PauseRevision}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(149 * time.Second)
+	q.Tick(ctx)
+	if got, _ := q.Job(ctx, "prodpaus"); got.State != contract.StateQueued {
+		t.Fatalf("resumed production job %s %s before its window ended", got.State, got.DiagnosticCode)
+	}
+	clock.Advance(2 * time.Second)
+	q.Tick(ctx)
+	if got, _ := q.Job(ctx, "prodpaus"); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("resumed production job without a start window: %s %s", got.State, got.DiagnosticCode)
 	}
 
 	if e, err := q.Extension(ctx, "resize@1"); err != nil || e.Digest != "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" {

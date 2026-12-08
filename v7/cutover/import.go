@@ -329,6 +329,9 @@ func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
 		j.State, j.WaitingSince = contract.StateQueued, now
 		rep.Requeued = append(rep.Requeued, j.ID)
 	case contract.StatePaused:
+		// The pause counts from the snapshot: a production job's start_by
+		// is the window r6.77's resume would start then, and v7's resume
+		// moves it by the time paused.
 		j.PausedAt = &rep.Snapshot
 	case contract.StateQueued, contract.StateSucceeded, contract.StateFailed, contract.StateCancelled:
 	default:
