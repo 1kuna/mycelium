@@ -392,6 +392,27 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	}
 }
 
+// An environment build that fails twice running on the only machine that
+// can run the job fails the job once, instead of rebuilding on every pass
+// (seen live: 862 attempts in about a minute).
+func TestEnvironmentBuildFailingEverywhereFailsTheJob(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	refusals := 0
+	for i := 0; i < 6 && !e.job(j.ID).State.Terminal(); i++ {
+		e.tick()
+		if st := find(e.checkin("m1", "s1"), contract.ActStart); st != nil {
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "environment_failed"}})
+			refusals++
+		}
+	}
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "environment_failed" || refusals != 2 {
+		t.Fatalf("%s %q after %d refusals", got.State, got.DiagnosticCode, refusals)
+	}
+}
+
 func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
 	e := newEnv(t)
 	s := spec("x")

@@ -218,6 +218,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			wa.StartedAt = tptr(w.now)
 			j := w.job(a.Ref.Job)
 			j.Starts++
+			delete(j.BuildFailed, a.Machine)
 			w.note(j.ID, "started")
 		}
 		a = wa
@@ -235,6 +236,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 				j.Pause = &contract.JobPause{Reason: "the launch was refused: " + detail}
 				j.PauseRevision++
 			}
+		}
+		if r.Cause != nil && r.Cause.Code == "environment_failed" {
+			q.buildFailed(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
 		wa.Released = true
 		q.afterRelease(w, a.Ref.Job)
@@ -552,4 +556,33 @@ func submitterFault(c *contract.Cause) string {
 		return cmp.Or(c.Code, "input_"+c.Class)
 	}
 	return ""
+}
+
+// buildFailed records a failed environment build. A build that failed twice
+// running on a machine fails there deterministically; once that holds on
+// every machine that can run the job, the job fails with one finding
+// instead of rebuilding forever (spec 2.4, item 10).
+func (q *Queue) buildFailed(w *txn, j *store.Job, machine string, cause *contract.Cause) {
+	if j == nil || j.State.Terminal() || j.CancelledAt != nil {
+		return
+	}
+	if j.BuildFailed == nil {
+		j.BuildFailed = map[string]int{}
+	}
+	j.BuildFailed[machine]++
+	compatible := 0
+	for id, m := range q.machines {
+		if !slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool { return v.Target.Matches(m.rec.Inventory.Kind) }) {
+			continue
+		}
+		if j.BuildFailed[id] < 2 {
+			return
+		}
+		compatible++
+	}
+	if compatible > 0 {
+		j.Cause = cause
+		q.finish(w, j, contract.StateFailed, "environment_failed",
+			"the environment build failed on every machine that can run this job: fix the environment recipe and resubmit")
+	}
 }

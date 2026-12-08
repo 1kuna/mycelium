@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,26 @@ func newHost(cfg Config) (host, error) {
 		h.slice = slice
 	}
 	return h, nil
+}
+
+// WorkerSlice resolves the configured slice once, so the runner and the
+// probe see the same cgroup: the installed unit's name becomes the cgroup
+// systemd delegated to it, and a path systemd prints becomes one under
+// /sys/fs/cgroup. Left unresolved, the probe read the unit name as a path
+// and reported the worker's memory as uncontained.
+func WorkerSlice(configured string) string {
+	if strings.HasSuffix(configured, ".service") {
+		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", configured).Output()
+		group := strings.TrimSpace(string(out))
+		if err != nil || group == "" {
+			return configured // the runner reports why it can't use it
+		}
+		configured = group
+	}
+	if configured != "" && !strings.HasPrefix(configured, cgroupRoot+"/") {
+		configured = filepath.Join(cgroupRoot, configured)
+	}
+	return configured
 }
 
 type mode struct{ enforcer, tool string }
