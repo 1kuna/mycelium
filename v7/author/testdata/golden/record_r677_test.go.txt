@@ -1,0 +1,177 @@
+// Recorder for testdata/golden/r677.json. Not compiled: it is a test in
+// package authoring of the r6.77 tree (internal/authoring), overlaid the way
+// the cutover export overlay is. To re-record against the r6.77 tree:
+//
+//	cp v7/author/testdata/golden/record_r677_test.go.txt internal/authoring/zz_record_v7_test.go
+//	V7_GOLDEN=$PWD/v7/author/testdata/golden go test ./internal/authoring -run TestZZRecordV7 -count=1
+//	rm internal/authoring/zz_record_v7_test.go
+
+package authoring
+
+import (
+	"encoding/json"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"mycelium/internal/myce"
+)
+
+type v7Case struct {
+	Name, Project, Adapter, Entry, Key string
+	Git                                bool
+	Args                               []string
+	Inputs                             map[string]string
+	Class, Deadline, Supersedes        *string
+	Platform                           *string
+}
+
+func v7Copy(t *testing.T, src, dst string) {
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0755)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(0644)
+		if strings.HasSuffix(p, ".sh") {
+			mode = 0755
+		}
+		if err := os.WriteFile(target, b, mode); err != nil {
+			return err
+		}
+		return os.Chmod(target, mode)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestZZRecordV7(t *testing.T) {
+	golden := os.Getenv("V7_GOLDEN")
+	if golden == "" {
+		t.Skip("set V7_GOLDEN")
+	}
+	var cases []v7Case
+	b, err := os.ReadFile(filepath.Join(golden, "cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &cases); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]any{}
+	for _, c := range cases {
+		root := t.TempDir()
+		v7Copy(t, filepath.Join(golden, "projects", c.Project), root)
+		t.Chdir(root)
+		if c.Git {
+			for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.name=f", "-c", "user.email=f@example.invalid", "commit", "-q", "-m", "f"}} {
+				cmd := exec.Command("git", args...)
+				cmd.Env = append(os.Environ(), "GIT_AUTHOR_DATE=2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE=2026-01-01T00:00:00Z")
+				if o, err := cmd.CombinedOutput(); err != nil {
+					t.Fatal(string(o), err)
+				}
+			}
+		}
+		rec := map[string]any{}
+		func() {
+			p, projectRoot, recipe, err := ReadAdapterEntry(c.Adapter, c.Entry, c.Platform)
+			if err != nil {
+				rec["error"] = err.Error()
+				return
+			}
+			args := c.Args
+			if args == nil {
+				args = []string{}
+			}
+			plan, err := PlanSubmission(t.Context(), projectRoot, p, recipe, args, c.Inputs, SubmissionOverrides{Class: c.Class, Deadline: c.Deadline, Supersedes: c.Supersedes, Platform: c.Platform})
+			if err != nil {
+				rec["error"] = err.Error()
+				return
+			}
+			key, err := plan.Identify(t.Context(), c.Key)
+			if err != nil {
+				rec["error"] = err.Error()
+				return
+			}
+			stage := t.TempDir()
+			f, err := plan.Freeze(t.Context(), stage, key)
+			if err != nil {
+				rec["error"] = err.Error()
+				return
+			}
+			rec["key"], rec["intent"], rec["spec"] = key, plan.Intent, f.Spec
+			names := []string{}
+			for k := range f.Uploads {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			rec["uploads"] = names
+			if f.Extension != nil {
+				rec["extension_digest"] = f.Extension.Digest
+				rec["extension_version"] = f.Extension.Version
+			}
+		}()
+		out[c.Name] = rec
+	}
+	batches, _ := filepath.Glob(filepath.Join(golden, "batch", "*.yaml"))
+	for _, p := range batches {
+		s, err := ReadJobSpec(p)
+		rec := map[string]any{"spec": s}
+		if err != nil {
+			rec = map[string]any{"error": err.Error()}
+		}
+		out["batch/"+filepath.Base(p)] = rec
+	}
+	refusals, _ := filepath.Glob(filepath.Join(golden, "refuse", "*.yaml"))
+	for _, p := range refusals {
+		b, _ := os.ReadFile(p)
+		_, err := DecodeAdapter(b)
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		out["refuse/"+filepath.Base(p)] = map[string]any{"error": msg}
+	}
+	ext, err := myce.ReadExtension(filepath.Join(golden, "projects", "http-stage", "examples", "extensions", "http-stage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out["extension/http-stage"] = map[string]any{"extension_digest": ext.Digest, "extension_version": ext.Version}
+	for _, ic := range []struct {
+		name string
+		opts ScaffoldOptions
+		files map[string]string
+	}{
+		{"init/uv", ScaffoldOptions{Entry: "test"}, map[string]string{"uv.lock": "", "pyproject.toml": "requires-python = \">=3.12\"\n"}},
+		{"init/pixi-resumable", ScaffoldOptions{Entry: "train", Resumable: true, Command: []string{"python", "train.py"}, Outputs: map[string]string{"model.pt": "results", "logs/": "results"}}, map[string]string{"pixi.lock": "", "pixi.toml": ""}},
+		{"init/plain", ScaffoldOptions{Entry: "build", Command: []string{"make", "all"}}, nil},
+	} {
+		dir := filepath.Join(t.TempDir(), "My Project")
+		os.MkdirAll(dir, 0755)
+		for n, c := range ic.files {
+			os.WriteFile(filepath.Join(dir, n), []byte(c), 0644)
+		}
+		if _, err := ScaffoldAdapter(dir, ic.opts); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(filepath.Join(dir, ".mycelium", "adapter.yaml"))
+		out[ic.name] = map[string]any{"yaml": string(b)}
+	}
+	data, _ := json.MarshalIndent(out, "", "  ")
+	if err := os.WriteFile(filepath.Join(golden, "r677.json"), append(data, '\n'), 0644); err != nil {
+		t.Fatal(err)
+	}
+}

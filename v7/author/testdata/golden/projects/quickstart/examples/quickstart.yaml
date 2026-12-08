@@ -1,0 +1,22 @@
+entries:
+    quickstart:
+        checks:
+            result:
+                - grep
+                - -qx
+                - hello from Mycelium
+                - result.txt
+        needs:
+            cpu_cores: 1
+            memory_gb: 0.125
+            platform: fake
+        outputs:
+            result.txt: results
+        run:
+            command:
+                - sh
+                - -c
+                - test -z "${MYCE_TOKEN:-}" && cat hello.txt > result.txt
+        source:
+            directory: examples/quickstart-input
+project: quickstart

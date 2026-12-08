@@ -1,0 +1,512 @@
+package author
+
+import (
+	"archive/tar"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/contract"
+)
+
+// Refusal is a local refusal with the CLI exit code r6.77 gave it:
+// 64 usage or invalid entry, 65 conflicting or changed intent, 75 busy.
+type Refusal struct {
+	Code    int
+	Message string
+}
+
+func (r *Refusal) Error() string { return r.Message }
+func (r *Refusal) ExitCode() int { return r.Code }
+
+func refusal(code int, msg string) error { return &Refusal{code, msg} }
+
+// digest is the identity hash of every authored part: SHA-256 of its JSON.
+func digest(v any) string {
+	b, _ := json.Marshal(v)
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// plan is one entry's submission intent and the identities that freeze it.
+type plan struct {
+	selected
+	intent     string
+	root       string
+	args       []string
+	items      map[string]string // per-submission inputs: destination -> local path
+	itemRefs   manifest
+	inputRefs  manifest
+	commonRefs manifest
+	sharedRefs manifest
+	sourceID   string
+}
+
+func newPlan(ctx context.Context, root string, p selected, o contract.Overrides) (*plan, error) {
+	if o.Supersedes != nil {
+		p.Supersedes = *o.Supersedes
+	}
+	if o.Class != nil {
+		if *o.Class == "" {
+			return nil, refusal(64, "class must not be empty")
+		}
+		p.Class = *o.Class
+		if p.Priority != "" {
+			switch p.Class {
+			case "production", "deadline", "experiment":
+				p.Priority = p.Class
+			default:
+				p.Priority = ""
+			}
+		}
+	}
+	if o.Deadline != nil {
+		d, err := time.Parse(time.RFC3339, *o.Deadline)
+		if err != nil {
+			return nil, refusal(64, "deadline must be RFC3339")
+		}
+		p.Deadline = &d
+	}
+	if p.Native == nil && len(p.Targets) == 0 && p.production() {
+		return nil, refusal(64, "entry_invalid: "+productionTargets)
+	}
+	args := o.Args
+	if args == nil {
+		args = []string{} // the CLI's parsed arguments: never null
+	}
+	pl := &plan{root: root, args: args, items: o.Inputs, itemRefs: manifest{}}
+	for dest, local := range o.Inputs {
+		if !inputName(dest) || local == "" {
+			return nil, refusal(64, "entry_input_invalid: invalid per-submission input")
+		}
+		if _, ok := p.Inputs[dest]; ok {
+			return nil, refusal(64, "entry_input_invalid: destination overlaps an entry input")
+		}
+		ref, err := identifyFile(ctx, under(root, local))
+		if err != nil {
+			return nil, refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+		}
+		pl.itemRefs[dest] = ref
+	}
+	// "Profile" is a field name every existing default key depends on.
+	pl.intent = digest(struct {
+		Profile string
+		Args    []string
+	}{string(p.canonical), args})
+	if o.Class != nil || o.Deadline != nil {
+		pl.intent = digest(struct {
+			Intent, Class string
+			Deadline      *time.Time
+		}{pl.intent, p.Class, p.Deadline})
+	}
+	if p.Supersedes != "" {
+		pl.intent = digest([]string{pl.intent, p.Supersedes})
+	}
+	// Uploaded lock bytes are intent: an edited lock is a new submission.
+	if err := attachLock(&p.Environment, root); err != nil {
+		return nil, refusal(64, "entry_input_invalid: "+err.Error())
+	}
+	if len(p.Environment.Files) > 0 {
+		pl.intent = digest(struct {
+			Intent      string
+			Environment map[string][]byte
+		}{pl.intent, p.Environment.Files})
+	}
+	if len(pl.itemRefs) > 0 {
+		// Local filenames aren't identity: equal bytes elsewhere adopt.
+		pl.intent = digest(struct {
+			Intent string
+			Inputs manifest
+		}{pl.intent, pl.itemRefs})
+	}
+	p.Inputs, p.SharedInputs = maps.Clone(p.Inputs), maps.Clone(p.SharedInputs)
+	pl.selected = p
+	return pl, nil
+}
+
+// LockFiles names the files an inline lock freezes, beside the lock.
+func LockFiles(backend, lockFile string) ([]string, error) {
+	name := filepath.Base(lockFile)
+	switch {
+	case backend == "pixi" && name != "pixi.lock":
+		return nil, errors.New("pixi requires pixi.lock")
+	case backend == "pixi":
+		return []string{"pixi.lock", "pixi.toml"}, nil
+	case backend == "npm" && name != "package-lock.json":
+		return nil, errors.New("npm requires package-lock.json")
+	case backend == "npm":
+		return []string{"package-lock.json", "package.json"}, nil
+	case name == "requirements.txt":
+		return []string{"requirements.txt"}, nil
+	case name == "uv.lock" || name == "pyproject.toml":
+		return []string{"uv.lock", "pyproject.toml"}, nil
+	}
+	return nil, errors.New("lock_file must be uv.lock, pyproject.toml, or requirements.txt")
+}
+
+// attachLock reads a relative inline lock and its companions from the
+// project root; an npm lock may bring its Pixi Node layer (both files).
+func attachLock(e *environment, root string) error {
+	if e.LockFile == "" || filepath.IsAbs(e.LockFile) || e.Files != nil {
+		return nil
+	}
+	names, err := LockFiles(e.Backend, e.LockFile)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(filepath.Join(root, e.LockFile))
+	files := map[string][]byte{}
+	read := func(n string, optional bool) (bool, error) {
+		b, err := os.ReadFile(filepath.Join(dir, n))
+		switch {
+		case optional && errors.Is(err, os.ErrNotExist):
+			return false, nil
+		case err == nil && len(b) > maxDocument:
+			err = errors.New("exceeds 1 MiB")
+		}
+		if err != nil {
+			return false, fmt.Errorf("environment.lock_file %s: %s: %w", e.LockFile, n, err)
+		}
+		files[n] = b
+		return true, nil
+	}
+	for _, n := range names {
+		if _, err := read(n, false); err != nil {
+			return err
+		}
+	}
+	if e.Backend == "npm" {
+		lockOK, err1 := read("pixi.lock", true)
+		tomlOK, err2 := read("pixi.toml", true)
+		if err := errors.Join(err1, err2); err != nil {
+			return err
+		}
+		if lockOK != tomlOK {
+			return errors.New("npm Node layer needs both pixi.toml and pixi.lock")
+		}
+	}
+	e.Files = files
+	return nil
+}
+
+// identify resolves the source and inputs and derives the default key.
+func (pl *plan) identify(ctx context.Context, key string) (string, error) {
+	p, root := &pl.selected, pl.root
+	var err error
+	if p.Source, pl.sourceID, err = identifySource(ctx, root, p.Source); err != nil {
+		return "", refusal(64, "entry_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
+	}
+	pl.inputRefs, pl.commonRefs, pl.sharedRefs = manifest{}, manifest{}, manifest{}
+	for dest, local := range p.Inputs {
+		if !inputName(dest) {
+			return "", refusal(64, "entry_invalid: invalid input name")
+		}
+		if pl.inputRefs[dest], err = identifyFile(ctx, under(root, local)); err != nil {
+			return "", refusal(64, "entry_input_invalid: inputs."+dest+": cannot read "+local)
+		}
+		if !strings.HasPrefix(dest, piecePrefix) { // per-piece bytes differ by piece
+			pl.commonRefs[dest] = pl.inputRefs[dest]
+		}
+	}
+	if p.Inputs == nil {
+		p.Inputs = map[string]string{}
+	}
+	for dest, local := range pl.items {
+		p.Inputs[dest], pl.inputRefs[dest] = local, pl.itemRefs[dest]
+	}
+	for name := range pl.inputRefs {
+		for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
+			if _, ok := pl.inputRefs[parent]; ok {
+				return "", refusal(64, "entry_input_invalid: input destinations overlap")
+			}
+		}
+	}
+	for name, in := range p.SharedInputs {
+		if in.Local == "" {
+			continue
+		}
+		if in.NAS != "" || len(in.Manifest) > 0 {
+			return "", refusal(64, "entry_input_invalid: local shared input cannot also use NAS")
+		}
+		ref, err := identifyFile(ctx, under(root, in.Local))
+		switch {
+		case err != nil:
+			return "", refusal(64, "entry_input_invalid: cannot identify shared input")
+		case in.SHA256 != "" && in.SHA256 != ref.SHA256:
+			return "", refusal(64, "entry_input_invalid: shared input "+name+": sha256 differs")
+		case in.SizeBytes != 0 && in.SizeBytes != ref.SizeBytes:
+			return "", refusal(64, "entry_input_invalid: shared input "+name+": size differs")
+		}
+		in.SHA256, in.SizeBytes = ref.SHA256, ref.SizeBytes
+		p.SharedInputs[name], pl.sharedRefs[name] = in, ref
+	}
+	if key != "" {
+		return key, nil
+	}
+	// "profile-" is historical; existing default keys depend on it.
+	key = "profile-" + digest(struct {
+		Intent, Source string
+		Inputs         manifest
+	}{pl.intent, pl.sourceID, pl.inputRefs})
+	if len(p.SharedInputs) > 0 {
+		key = "profile-" + digest(struct {
+			Base   string
+			Shared map[string]sharedInput
+		}{key, p.SharedInputs})
+	}
+	return key, nil
+}
+
+// frozen is the wire spec and the files in the stage it names.
+type frozen struct {
+	spec      spec
+	uploads   map[string]string // upload name -> file in the stage
+	extension *contract.Extension
+}
+
+// freeze writes the verified upload bytes into stage and lowers the wire spec.
+func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
+	p, root := pl.selected, pl.root
+	tarPath := filepath.Join(stage, "source.tar")
+	ref, err := freezeSource(ctx, root, p.Source, tarPath)
+	if err != nil {
+		return frozen{}, refusal(64, "entry_source_invalid: cannot snapshot declared source")
+	}
+	if _, after, err := identifySource(ctx, root, p.Source); err != nil || after != pl.sourceID {
+		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")
+	}
+	s := p.spec
+	s.SharedInputs = maps.Clone(s.SharedInputs)
+	s.AuthoringOrigin = "adapter"
+	s.RequireTarget = p.Native == nil
+	s.Files = manifest{".myce-source.tar": ref}
+	out := frozen{uploads: map[string]string{"files/.myce-source.tar": "source.tar"}}
+	for dest, local := range p.Inputs {
+		if !portable(dest) || dest == ".myce-source.tar" {
+			return frozen{}, refusal(64, "entry_invalid: invalid input name")
+		}
+		name := "input-" + digest(dest)
+		if err := pl.copyIn(ctx, under(root, local), filepath.Join(stage, name), pl.inputRefs[dest], "input"); err != nil {
+			return frozen{}, err
+		}
+		out.uploads["files/"+dest], s.Files[dest] = name, pl.inputRefs[dest]
+	}
+	for name, in := range p.SharedInputs {
+		if in.Local == "" {
+			continue
+		}
+		file := "shared-" + digest(name)
+		if err := pl.copyIn(ctx, under(root, in.Local), filepath.Join(stage, file), pl.sharedRefs[name], "shared input"); err != nil {
+			return frozen{}, err
+		}
+		in.Local = ""
+		s.SharedInputs[name], out.uploads["shared/"+name] = in, file
+	}
+	if p.Native != nil {
+		x, err := freezeExtension(*p.Native, tarPath)
+		if err != nil {
+			return frozen{}, refusal(64, "adapter_invalid: "+err.Error())
+		}
+		s.Extension, s.ExtensionDigest, out.extension = x.Name+"@"+x.Version, x.Digest, x
+	}
+	// ProfileMemory binds the base command, check and common input bytes:
+	// what makes measured memory comparable across submissions.
+	s.ProfileMemory = digest(struct {
+		Run    runSpec
+		Check  []string
+		Inputs manifest
+		Class  string
+	}{p.Run, p.Check, pl.commonRefs, p.MemoryClass})
+	if len(s.SharedInputs) > 0 {
+		s.ProfileMemory = digest(struct {
+			Base   string
+			Shared map[string]sharedInput
+		}{s.ProfileMemory, s.SharedInputs})
+	}
+	if p.Execution != nil {
+		s.ProfileMemory = digest(struct {
+			Base      string
+			Execution *execution
+		}{s.ProfileMemory, p.Execution})
+	}
+	if p.MemoryClass == "per_item" {
+		s.ProfileMemory = digest(struct {
+			Base   string
+			Args   []string
+			Inputs manifest
+		}{s.ProfileMemory, pl.args, pl.itemRefs})
+	}
+	s.Inputs = nil
+	s.PrepareSource = true
+	switch {
+	case p.Native != nil:
+		s.ProfileMemory = ""
+		s.Args = append(slices.Clone(s.Args), pl.args...)
+		s.Run = runSpec{}
+	case s.Execution != nil:
+		e := *s.Execution
+		e.Main.Command = checkedCommand(append(slices.Clone(e.Main.Command), pl.args...), p.Check)
+		s.Execution = &e
+	default:
+		s.Run.Command = checkedCommand(append(slices.Clone(p.Run.Command), pl.args...), p.Check)
+	}
+	s.SubmissionKey = key
+	out.spec = s
+	return out, nil
+}
+
+func (pl *plan) copyIn(ctx context.Context, src, dest string, ref fileRef, label string) error {
+	err := copyVerified(ctx, src, dest, ref)
+	if errors.Is(err, errChanged) {
+		return refusal(65, "entry_input_changed: "+label+" changed while freezing")
+	}
+	return err
+}
+
+// freezeExtension turns a variant entry and its frozen source into an
+// immutable extension: the source files (at most 1 MiB) plus extension.yaml,
+// with a version suffix from the recipe and files so an edited entry
+// registers a new version. Its digest is the SHA-256 of the files' JSON.
+func freezeExtension(x extension, archive string) (*contract.Extension, error) {
+	f, err := os.Open(archive)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	files := map[string][]byte{}
+	tr := tar.NewReader(f)
+	total := 0
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if h.Name == "extension.yaml" || h.Name == ".mycelium/adapter.yaml" {
+			continue
+		}
+		if h.Typeflag != tar.TypeReg {
+			return nil, errors.New("native description sources require regular files")
+		}
+		if total += int(h.Size); total > maxDocument {
+			return nil, errors.New("native source exceeds the 1 MiB bundle limit; select its small description closure and use assets for large inputs")
+		}
+		if files[h.Name], err = io.ReadAll(tr); err != nil {
+			return nil, err
+		}
+	}
+	recipe, err := yaml.Marshal(x)
+	if err != nil {
+		return nil, err
+	}
+	label := x.Version
+	if len(label) > 47 {
+		label = label[:47]
+	}
+	x.Version = label + "-" + digest(struct {
+		Recipe string
+		Files  map[string][]byte
+	}{string(recipe), files})[:16]
+	if files["extension.yaml"], err = yaml.Marshal(x); err != nil {
+		return nil, err
+	}
+	out := x.contract()
+	out.Files, out.Digest = files, digest(files)
+	return &out, nil
+}
+
+// ---- Receipts ------------------------------------------------------------
+
+// receipt is .mycelium/receipts/DIGEST/receipt.json, the r6.77 form: a
+// repeat finds it by (project, key) and resumes without refreezing.
+type receipt struct {
+	PathDiagnostic    json.RawMessage   `json:"path_diagnostic,omitempty"`
+	ImportFailure     json.RawMessage   `json:"input_import_failure,omitempty"`
+	SubmitUnconfirmed string            `json:"submission_unconfirmed,omitempty"`
+	SubmissionReused  bool              `json:"submission_reused"`
+	Nonce             string            `json:"nonce"`
+	Key               string            `json:"key"`
+	Project           string            `json:"project"`
+	Intent            string            `json:"intent"`
+	JobID             string            `json:"job_id,omitempty"`
+	Status            string            `json:"status"`
+	FilesExpired      bool              `json:"files_expired,omitempty"`
+	RefusalCode       string            `json:"refusal_code,omitempty"`
+	RefusalReason     string            `json:"refusal_reason,omitempty"`
+	ResultReference   json.RawMessage   `json:"result_reference,omitempty"`
+	Spec              contract.Spec     `json:"spec"`
+	Uploads           map[string]string `json:"uploads"`
+}
+
+func readJSON(p string, v any) error {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+// writeJSON replaces p atomically and durably.
+func writeJSON(p string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(p), ".receipt-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(append(b, '\n'))
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), p); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(p))
+}
+
+func syncDir(p string) error {
+	d, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// RecordJob writes the accepted job into an entry's receipt and drops its
+// staged uploads: the queue's verified store owns those bytes now.
+func RecordJob(receiptPath string, job contract.Job) error {
+	var r receipt
+	if err := readJSON(receiptPath, &r); err != nil {
+		return err
+	}
+	dir := filepath.Dir(receiptPath)
+	for _, file := range r.Uploads {
+		if filepath.Base(file) != file {
+			return errors.New("invalid saved upload path")
+		}
+		if err := os.Remove(filepath.Join(dir, file)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	r.JobID, r.Status, r.FilesExpired, r.Uploads = job.ID, string(job.State), job.FilesExpired, nil
+	r.SubmitUnconfirmed, r.RefusalCode, r.RefusalReason = "", "", ""
+	return writeJSON(receiptPath, r)
+}

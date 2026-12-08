@@ -1,0 +1,4 @@
+project: p
+entries:
+  e:
+    variants: [{target: {os: linux, arch: amd64, platform: cpu}, execution: {main: {command: [x]}}}]
