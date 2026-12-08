@@ -95,6 +95,19 @@ func (s *Store) Stat(_ context.Context, ref contract.FileRef) (bool, error) {
 	return s.present(ref.SHA256, ref.SizeBytes)
 }
 
+// Expired reports whether retention removed the bytes (their tombstone is
+// in place) and no upload has placed them again.
+func (s *Store) Expired(_ context.Context, ref contract.FileRef) (bool, error) {
+	if !validSHA(ref.SHA256) {
+		return false, ErrIntegrity
+	}
+	_, err := os.Lstat(s.gonePath(ref.SHA256))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // present: the blob exists with that size (size < 0: any) and retention has
 // not removed it.
 func (s *Store) present(sha string, size int64) (bool, error) {

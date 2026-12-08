@@ -701,7 +701,8 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 // A sweep can run to its end between a worker's upload and its report:
 // the bytes are gone and the condemnation over before the report captures
 // the fence. The worker still has the files, so the report is refused as
-// retryable (it uploads them again) and never for good. A reuse of stored
+// retryable (it uploads them again) and never for good. A report naming
+// bytes the store never had stays refused for good. A reuse of stored
 // bytes that races the condemnation is refused the same way, and once the
 // removal ends it finds nothing stored and the sender uploads.
 func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
@@ -723,11 +724,7 @@ func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
 		if ok, err := e.q.FileReused(e.ctx, refs[0]); ok || code(err) != contract.CodeFileStoreBusy {
 			t.Fatalf("reuse during the removal: %v %v", ok, err)
 		}
-		e.blobs.mu.Lock()
-		for _, f := range refs {
-			delete(e.blobs.have, f.SHA256)
-		}
-		e.blobs.mu.Unlock()
+		e.blobs.expire(refs...)
 		e.q.CondemnFiles(e.ctx, time.Time{})
 		if ok, err := e.q.FileReused(e.ctx, refs[0]); ok || err != nil {
 			t.Fatalf("reuse after the removal: %v %v", ok, err)
@@ -748,6 +745,9 @@ func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
 	}
 	result := func() error {
 		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
+	}
+	if err := result(); code(err) != contract.CodeArtifactUnknown {
+		t.Fatalf("result naming bytes never stored: %v", err)
 	}
 	sweep(ref(7))
 	if err := result(); code(err) != contract.CodeFileStoreBusy || e.job(r.Job).State.Terminal() {

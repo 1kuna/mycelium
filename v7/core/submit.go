@@ -171,12 +171,10 @@ func (q *Queue) resolveExtension(s *contract.Spec) (*contract.Extension, error) 
 	return &e, nil
 }
 
-// statAll checks that every file is in the store. Who is told what about a
-// missing file depends on who holds its bytes. A client submit may name a
-// file it never uploaded, and is refused for good. A worker report (held)
-// names files the worker uploaded before reporting and still has, so only
-// retention can have removed them since: the worker uploads them again and
-// retries. Call without q.mu.
+// statAll checks that every file is in the store. A file the store never
+// had is refused for good. A worker report (held) names files the worker
+// uploaded and still has: when retention removed them since, the worker is
+// told to upload them again and retry. Call without q.mu.
 func (q *Queue) statAll(ctx context.Context, field string, held bool, files contract.FileManifest) error {
 	if q.cfg.Blobs == nil {
 		if len(files) > 0 {
@@ -189,12 +187,19 @@ func (q *Queue) statAll(ctx context.Context, field string, held bool, files cont
 		if err != nil {
 			return err
 		}
-		switch {
-		case !ok && held:
-			return reupload(field)
-		case !ok:
-			return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
+		if ok {
+			continue
 		}
+		if held {
+			expired, err := q.cfg.Blobs.Expired(ctx, ref)
+			if err != nil {
+				return err
+			}
+			if expired {
+				return reupload(field)
+			}
+		}
+		return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
 	}
 	return nil
 }

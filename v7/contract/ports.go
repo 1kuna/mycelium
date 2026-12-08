@@ -143,6 +143,8 @@ type ParityApproval struct {
 // disk I/O and are never called under the queue lock.
 type Blobs interface {
 	Stat(ctx context.Context, ref FileRef) (bool, error)
+	// Expired: retention removed these bytes and nothing stored them again.
+	Expired(ctx context.Context, ref FileRef) (bool, error)
 	Open(ctx context.Context, ref FileRef) (io.ReadCloser, error)
 	Put(ctx context.Context, r io.Reader, ref FileRef) error // verifies size and SHA-256
 	Remove(ctx context.Context, ref FileRef) error           // retention sweep only

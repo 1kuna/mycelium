@@ -55,6 +55,20 @@ func TestRetentionRemovesOldUnreferencedAndKeepsLiveInputs(t *testing.T) {
 	if err := side.t.Get(ctx, orphan, dir+"/fetched"); !errors.As(err, &api) || api.Status != http.StatusGone || api.Code != contract.CodeResultExpired {
 		t.Fatalf("expired fetch: %v", err)
 	}
+	// Removed bytes stay known as expired, apart from bytes never stored,
+	// until an upload places them again.
+	if gone, err := side.store.Expired(ctx, orphan); !gone || err != nil {
+		t.Fatalf("removed bytes expired %v %v", gone, err)
+	}
+	if gone, _ := side.store.Expired(ctx, refOf([]byte("never stored"))); gone {
+		t.Fatal("bytes never stored reported expired")
+	}
+	if _, err := side.t.Put(ctx, dir+"/orphan"); err != nil {
+		t.Fatal(err)
+	}
+	if gone, _ := side.store.Expired(ctx, orphan); gone {
+		t.Fatal("bytes uploaded again still reported expired")
+	}
 	if err := Sweep(ctx, q, side.store, 0, clock); err != nil {
 		t.Fatal(err)
 	}
