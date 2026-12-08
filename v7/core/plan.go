@@ -181,6 +181,10 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		}
 	}
 	v.Reason = coreReason(j)
+	if why := q.refused[j.ID]; why != "" && v.Reason == nil {
+		v.Reason = &contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou,
+			Clears: "the job is submitted again in a form the queue accepts", Next: "fix the spec and submit it again", Detail: why}
+	}
 	return v
 }
 

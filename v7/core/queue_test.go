@@ -1095,3 +1095,21 @@ func TestPruneLogsIsBoundedByWhatItDeletes(t *testing.T) {
 		t.Fatalf("cursor %+v", cur)
 	}
 }
+
+// A stored job the variant compiler now refuses (here: an imported r6.77 job
+// whose locked environment arrived without its files, found by the cutover
+// dry run) waits with the compiler's refusal as its reason, never a bare
+// cant_run_anywhere.
+func TestRefusedSpecWaitsWithTheRefusal(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return nil, &contract.APIError{Status: 400, Code: "job_environment_invalid", Message: "environment.lock_file must travel with the job"}
+	}
+	e.reopen()
+	e.tick()
+	got := e.job(j.ID)
+	if got.Hold == nil || got.Hold.Kind != contract.ReasonCantRunAnywhere || !strings.Contains(got.Hold.Detail, "job_environment_invalid") {
+		t.Fatalf("hold %+v", got.Hold)
+	}
+}
