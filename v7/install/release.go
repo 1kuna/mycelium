@@ -3,8 +3,10 @@ package install
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -125,7 +127,19 @@ type Approval struct {
 	Provision      bool   `json:"provision,omitempty"`
 }
 
-func fleetHandler(q contract.Queue) http.Handler {
+// Self is the queue's own upgrade. The queue runs an approved release
+// before any worker is sent it: approval replaces the queue's binary and
+// restarts it, and the restarted queue (Converge) then names the release in
+// check-in replies. So no worker downloads through a queue that is about to
+// restart, and a publisher the queue can't fetch from refuses the approval
+// before anything is stored.
+type Self struct {
+	Running string // this binary's release
+	Exe     string // its installed path, replaced in place
+	Restart func() // the approved binary is at Exe: restart into it
+}
+
+func fleetHandler(q contract.Queue, self *Self) http.Handler {
 	m := http.NewServeMux()
 	current := func(ctx context.Context) (Release, bool, error) {
 		var r Release
@@ -161,12 +175,31 @@ func fleetHandler(q contract.Queue) http.Handler {
 			apiError(w, 409, "release_refused", err.Error())
 			return
 		}
+		next := ""
+		if self != nil && r.Manifest.Version != self.Running {
+			if next, err = self.stage(req.Context(), r); err != nil {
+				apiError(w, 502, "release_refused", "the queue cannot install this release: "+err.Error())
+				return
+			}
+			defer os.Remove(next) // already renamed unless something failed
+			r.Targets = nil       // workers are sent it once the queue runs it
+		}
 		value, _ := json.Marshal(r)
 		if err := q.SetSetting(req.Context(), contract.SettingRelease, value); err != nil {
 			apiError(w, 500, "request_failed", "release not stored")
 			return
 		}
+		if next != "" {
+			if err := os.Rename(next, self.Exe); err != nil {
+				apiError(w, 500, "request_failed", "release stored, but the queue binary was not replaced: "+err.Error())
+				return
+			}
+		}
 		reply(w, map[string]string{"approved_version": r.Manifest.Version, "origin": r.Origin})
+		if next != "" {
+			http.NewResponseController(w).Flush() // the reply is out before the restart closes connections
+			self.Restart()
+		}
 	})
 	m.HandleFunc("GET /api/fleet/artifact", func(w http.ResponseWriter, req *http.Request) {
 		r, ok, err := current(req.Context())
@@ -208,11 +241,99 @@ func approve(a Approval, old Release, held bool) (Release, error) {
 		return Release{}, fmt.Errorf("release %s is not newer than approved %s; pass --allow-downgrade", m.Version, old.Manifest.Version)
 	}
 	r := Release{Signed: a.Signed, Key: a.Key, Manifest: m, Origin: strings.TrimRight(a.Origin, "/"), CACert: a.CACert}
-	r.Targets = map[string]contract.ReleaseTarget{}
-	for _, art := range m.Artifacts {
-		r.Targets[art.OS+"/"+art.Arch] = *r.Target(art.OS, art.Arch)
-	}
+	r.Targets = r.targets()
 	return r, nil
+}
+
+// targets is the check-in directive for every artifact in the release.
+func (r Release) targets() map[string]contract.ReleaseTarget {
+	t := map[string]contract.ReleaseTarget{}
+	for _, art := range r.Manifest.Artifacts {
+		t[art.OS+"/"+art.Arch] = *r.Target(art.OS, art.Arch)
+	}
+	return t
+}
+
+// Converge runs before the queue serves. When the approved release is not
+// the one running, it puts the approved binary at Exe and returns true:
+// restart into it. When it is the one running, workers are sent it.
+func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, err error) {
+	raw, err := q.Setting(ctx, contract.SettingRelease)
+	if err != nil || len(raw) == 0 {
+		return false, err
+	}
+	var r Release
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return false, err
+	}
+	if r.Manifest.Version != s.Running {
+		next, err := s.stage(ctx, r)
+		if err != nil {
+			return false, err
+		}
+		defer os.Remove(next)
+		return true, os.Rename(next, s.Exe)
+	}
+	if len(r.Targets) > 0 {
+		return false, nil
+	}
+	r.Targets = r.targets()
+	value, _ := json.Marshal(r)
+	return false, q.SetSetting(ctx, contract.SettingRelease, value)
+}
+
+// stage fetches this machine's artifact of r from the publisher to Exe.next
+// and verifies its size and SHA-256 against the signed manifest.
+func (s *Self) stage(ctx context.Context, r Release) (string, error) {
+	a, ok := r.Manifest.Artifact(runtime.GOOS, runtime.GOARCH)
+	if !ok {
+		return "", fmt.Errorf("release %s has no %s/%s artifact", r.Manifest.Version, runtime.GOOS, runtime.GOARCH)
+	}
+	// The installed binary already being this artifact means it reports a
+	// version other than the one it was released as; restarting into it
+	// would only repeat this.
+	if sum, _, err := fileSum(s.Exe); err == nil && sum == a.SHA256 {
+		return "", fmt.Errorf("the installed binary is release %s but reports %s", r.Manifest.Version, s.Running)
+	}
+	next := s.Exe + ".next"
+	if err := download(ctx, publisher(r.CACert), r.Origin+"/"+a.File, a, next); err != nil {
+		os.Remove(next)
+		return "", err
+	}
+	if err := keepSigningIdentifier(s.Exe, next); err != nil {
+		os.Remove(next)
+		return "", err
+	}
+	return next, nil
+}
+
+// download writes the artifact at u to path, checking its size and SHA-256.
+func download(ctx context.Context, hc *http.Client, u string, a Artifact, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: HTTP %d", u, resp.StatusCode)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, a.Size+1))
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if n != a.Size || hex.EncodeToString(h.Sum(nil)) != a.SHA256 {
+		return fmt.Errorf("%s does not match the signed manifest", a.File)
+	}
+	return nil
 }
 
 // publisher is an HTTPS client trusting the publisher's CA when one is held.

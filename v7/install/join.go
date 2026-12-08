@@ -122,8 +122,9 @@ type Invitation struct {
 // /api/fleet/* (fleet). Package api authenticates every route but redeem;
 // redeem hands out the fleet token only for an unused, unexpired ticket,
 // over the pinned TLS identity whose pin is pin (or plain HTTP from this
-// machine itself).
-func Handlers(q contract.Queue, pin, token string) (join, fleet http.Handler) {
+// machine itself). self, when set, makes approval install the release on
+// the queue first (see Self).
+func Handlers(q contract.Queue, pin, token string, self *Self) (join, fleet http.Handler) {
 	var mu sync.Mutex // one redeem at a time: a ticket is used exactly once
 	jm := http.NewServeMux()
 	jm.HandleFunc("POST /api/invites", func(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +189,7 @@ func Handlers(q contract.Queue, pin, token string) (join, fleet http.Handler) {
 		}
 		reply(w, map[string]string{"token": token})
 	})
-	return jm, fleetHandler(q)
+	return jm, fleetHandler(q, self)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
