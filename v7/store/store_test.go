@@ -52,8 +52,11 @@ func TestChangeLog(t *testing.T) {
 		t.Fatalf("sequence after reopen %d", d.Seq())
 	}
 	clock.Advance(time.Hour)
-	if err := d.Prune(clock.Now()); err != nil {
-		t.Fatal(err)
+	if n, err := d.Prune(clock.Now(), 2); err != nil || n != 2 { // three changes in two commits
+		t.Fatalf("pruned %d: %v", n, err)
+	}
+	if n, err := d.Prune(clock.Now(), 10); err != nil || n != 1 {
+		t.Fatalf("pruned the rest %d: %v", n, err)
 	}
 	if seq, _ := d.Write(func(tx *Tx) error { return tx.Put(Settings, "k", "w") }); seq != 3 {
 		t.Fatalf("sequence after prune %d", seq)

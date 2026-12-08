@@ -553,7 +553,7 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 			e.blobs.mu.Unlock()
 			time.Sleep(time.Millisecond)
 		}
-		close(e.blobs.block)
+		block := e.blobs.block
 		e.blobs.block = nil
 		e.blobs.mu.Unlock()
 		if condemn {
@@ -561,6 +561,7 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 				t.Fatalf("condemned %v %v", got, err)
 			}
 		}
+		close(block)
 		return <-done
 	}
 	save := func() error {
@@ -568,7 +569,9 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
 		return err
 	}
-	result := func() error { return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)}) }
+	result := func() error {
+		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
+	}
 
 	stored(ref(8), ref(9))
 	e.clock.Advance(73 * time.Hour)
