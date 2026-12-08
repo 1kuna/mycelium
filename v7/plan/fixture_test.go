@@ -64,14 +64,18 @@ func known(j *contract.JobView, machine string, vi int, dur, spread time.Duratio
 }
 
 // run puts job j's attempt on machine m, holding its E and cores, read by
-// the machine's sample at its E.
+// the machine's sample at its E. It holds its cards whole as its grant
+// would have: an exclusive variant, or a discrete card with no measured peak.
 func run(m *contract.MachineView, j *contract.JobView, started time.Time, devices ...string) {
 	v := j.Variants[0]
 	exp := map[string]uint64{"ram": v.FirstRunHost}
 	for _, d := range devices {
 		exp[d] = v.FirstRunDevice
 	}
+	e, measured := j.Estimates[contract.RouteKey{Variant: 0, Machine: m.ID}]
+	unmeasured := m.Inventory.Kind.MemoryLayout != "unified" && (!measured || e.PeakCard == contract.WholeCard)
 	a := contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.ID, Attempt: 1}, Machine: m.ID, Devices: devices,
+		Whole: len(devices) > 0 && (v.Exclusive || unmeasured),
 		Cores: float64(v.CPUCores), Expected: exp, StartedAt: started, Resumable: j.Resumable, Class: j.Class}
 	j.State, j.Running = contract.StateRunning, &a
 	m.Running = append(m.Running, a)

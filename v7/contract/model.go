@@ -274,6 +274,7 @@ type RunningAttempt struct {
 	Variant   int // index into the job's variants
 	Machine   string
 	Devices   []string
+	Whole     bool // holds its devices whole (SharesDevice)
 	Cores     float64
 	Expected  map[string]uint64 // pool -> E at start
 	StartedAt time.Time
@@ -362,6 +363,16 @@ func (p Policy) Tier(project, class string) int {
 	return len(p.Tiers)
 }
 
+// SharesDevice is the one rule for two live attempts on one device. The
+// planner applies it when it grants and the worker when it launches, on the
+// same recorded facts: they may share the device unless either holds its
+// devices whole. Whether both fit is per-device room (memory v2 R1), which
+// only the planner judges. An attempt holds its devices whole when its
+// variant asks for them (advanced.exclusive: device) or its card E is the
+// whole card because no device peak is measured (memory v2 R6); the planner
+// decides that once, at the grant, and the attempt carries it as Whole.
+func SharesDevice(heldWhole, wantedWhole bool) bool { return !heldWhole && !wantedWhole }
+
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
 	At      time.Time
@@ -378,6 +389,7 @@ type Start struct {
 	Machine  string
 	Variant  int
 	Devices  []string
+	Whole    bool // holds its devices whole (SharesDevice)
 	Cores    float64
 	Expected map[string]uint64 // pool -> E reserved
 	Prepare  bool              // the route needs setup first (staging, build, check)

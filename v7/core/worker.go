@@ -240,7 +240,11 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	switch r.Phase {
 	case contract.PhaseRefused:
 		wa := w.attempt(id)
-		q.endAttempt(w, wa, contract.OutcomeHostFault, r.Cause, nil)
+		outcome := contract.OutcomeHostFault
+		if r.Cause != nil && deviceState[r.Cause.Code] {
+			outcome = contract.OutcomePlanned
+		}
+		q.endAttempt(w, wa, outcome, r.Cause, nil)
 		// A launch refused for something only the submitter can fix (its
 		// save, an input or its working folder is gone or invalid) waits for
 		// them: no machine can do better.
@@ -503,7 +507,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 	s := j.Spec
 	l := contract.Launch{
 		Ref: a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
-		Sidecars: s.Run.Sidecars, Devices: a.Devices, Cores: a.Cores, Expected: a.Expected,
+		Sidecars: s.Run.Sidecars, Devices: a.Devices, WholeDevices: a.Whole, Cores: a.Cores, Expected: a.Expected,
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args,
@@ -571,6 +575,15 @@ func submitterFault(c *contract.Cause) string {
 	}
 	return ""
 }
+
+// deviceState are the launch refusals that name the machine's device state
+// rather than a fault of the host or the route: a device gone or faulted, or
+// held by an attempt it can't share (contract.SharesDevice). The planner
+// grants by the same rule on the inventory and attempt list this same
+// check-in reports, so a refusal means the queue's view was behind the
+// worker's; the check-in brings it level before the next pass. It is no host
+// fault, and the route's success is not charged for it.
+var deviceState = map[string]bool{"device_busy": true, "device_unavailable": true}
 
 // deterministic are the launch refusals a rerun on the same machine meets
 // again: a failed environment build, a runner that can't start the tree.

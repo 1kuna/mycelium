@@ -94,6 +94,7 @@ type Launch struct {
 	Sidecars         []Sidecar                `json:"sidecars,omitempty"`
 	Variant          Variant                  `json:"variant"`
 	Devices          []string                 `json:"devices,omitempty"`
+	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
 	Cores            float64                  `json:"cores"`
 	Expected         map[string]uint64        `json:"expected"`               // pool -> E; the worker's own stop rule uses it
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap

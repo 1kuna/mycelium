@@ -13,6 +13,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/plan"
 )
 
 var ref1 = contract.AttemptRef{Job: "job-1", Attempt: 1}
@@ -88,26 +89,92 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 	}
 }
 
-// A device another attempt holds is refused, not shared.
-func TestBusyDeviceRefused(t *testing.T) {
-	h := newHarness(t)
-	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
-	card := func(l *contract.Launch) {
-		l.Devices = []string{"fake:0"}
-		l.Variant.Cards, l.Variant.Target.Platform = 1, "fake"
+// A device another live attempt holds is shared by the planner's rule
+// (contract.SharesDevice): two grants that hold it in part both run, and a
+// grant beside an attempt holding it whole, or one wanting it whole, is
+// refused.
+func TestDeviceSharingFollowsTheGrant(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		first, again bool // whole devices
+		refused      bool
+	}{{"both in part", false, false, false}, {"beside a whole holder", true, false, true}, {"wanting it whole", false, true, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
+			card := func(whole bool) func(*contract.Launch) {
+				return func(l *contract.Launch) {
+					l.Devices, l.WholeDevices = []string{"fake:0"}, whole
+					l.Variant.Cards, l.Variant.Target.Platform = 1, "fake"
+				}
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, card(c.first))}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref2, card(c.again))}})
+			h.cycle()
+			if !c.refused {
+				h.until(h.phase(ref2, contract.PhaseRunning), false)
+				return
+			}
+			h.until(h.phase(ref2, contract.PhaseRefused), false)
+			h.cycle()
+			if r, _ := h.report(ref2); r.Cause == nil || r.Cause.Code != "device_busy" {
+				t.Fatalf("report: %+v", r)
+			}
+			if env := h.runner.spec(0).Env; env[contract.EnvGPUCount] != "1" || env[contract.EnvPlatform] != "fake" {
+				t.Fatalf("device env: %v", env)
+			}
+		})
 	}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, card)}})
+}
+
+// Round-7 blocking 2 (MY-30, MY-70): the planner admits production onto a
+// card a lower-tier attempt uses with room to spare, and the worker
+// launches that exact grant. One 24 GiB card; the holder and production each
+// have a measured 8 GiB card peak.
+func TestPlannerSharedGrantLaunches(t *testing.T) {
+	const gib = uint64(1) << 30
+	target := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "fake"}
+	job := func(id, class string) contract.JobView {
+		return contract.JobView{ID: id, Project: "p", Class: class, State: contract.StateQueued, Ready: true, Work: contract.WorkKey("w-" + id),
+			Variants: []contract.Variant{{Target: target, Cards: 1, CPUCores: 2, FirstRunHost: 4 * gib, FirstRunDevice: 8 * gib}},
+			Estimates: map[contract.RouteKey]contract.Estimate{{Variant: 0, Machine: "m"}: {Duration: time.Hour, Spread: time.Minute, Success: 1,
+				Samples: 5, PeakHost: 4 * gib, PeakCard: 8 * gib, Cores: 2, SaveTime: contract.Unknown}}}
+	}
+	now := time.Unix(1_000_000, 0)
+	low, prod := job("low", "experiment"), job("prod", "production")
+	held := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "m", Devices: []string{"fake:0"}, Cores: 2,
+		Expected: map[string]uint64{"ram": 4 * gib, "fake:0": 8 * gib}, StartedAt: now.Add(-10 * time.Minute), Class: "experiment"}
+	low.State, low.Running = contract.StateRunning, &held
+	m := contract.MachineView{ID: "m", Session: "s", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
+		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}, MemoryLayout: "discrete"},
+			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
+		Sample: contract.Sample{At: now, FreeCPUs: 6,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib, Contained: true}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
+			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, FloorBytes: 40 * gib}},
+			Attempts: []contract.AttemptReading{{Ref: held.Ref, Footprint: held.Expected, HighWater: held.Expected, Clean: true}}}}
+	p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
+	if len(p.Starts) != 1 || p.Starts[0].Job != "prod" || len(p.Stops) != 0 {
+		t.Fatalf("starts %+v, stops %+v, reasons %+v", p.Starts, p.Stops, p.Reasons)
+	}
+	st := p.Starts[0]
+	grant := func(devices []string, whole bool) func(*contract.Launch) {
+		return func(l *contract.Launch) {
+			l.Devices, l.WholeDevices, l.Class = devices, whole, "production"
+			l.Variant.Cards, l.Variant.Target.Platform = 1, "fake"
+		}
+	}
+	h := newHarness(t)
+	ref2 := contract.AttemptRef{Job: "prod", Attempt: 1}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, grant(held.Devices, held.Whole))}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref2, card)}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref2, grant(st.Devices, st.Whole))}})
 	h.cycle()
-	h.until(h.phase(ref2, contract.PhaseRefused), false)
-	h.cycle()
-	if r, _ := h.report(ref2); r.Cause == nil || r.Cause.Code != "device_busy" {
-		t.Fatalf("report: %+v", r)
-	}
-	if env := h.runner.spec(0).Env; env[contract.EnvGPUCount] != "1" || env[contract.EnvPlatform] != "fake" {
-		t.Fatalf("device env: %v", env)
+	h.until(func() bool { return h.phase(ref2, contract.PhaseRunning)() || h.phase(ref2, contract.PhaseRefused)() }, false)
+	if h.phase(ref2, contract.PhaseRefused)() {
+		t.Fatal("the worker refused the planner's grant")
 	}
 }
 

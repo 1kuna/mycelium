@@ -124,7 +124,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	commits := map[string]int64{}
 	for i := range mv.Running {
 		a := &mv.Running[i]
-		h := &holder{job: p.jobs[a.Ref.Job], a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, stopping: a.Stopping}
+		h := &holder{job: p.jobs[a.Ref.Job], a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping}
 		h.tier = p.s.Policy.Tier("", a.Class)
 		if h.job != nil {
 			h.tier = h.job.rank.tier
@@ -168,15 +168,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 }
 
 // describe finds a live attempt's variant to know whether it holds its
-// cards or host whole and when it is expected to end.
+// host whole and when it is expected to end. Whether it holds its cards
+// whole is the fact its grant recorded (contract.SharesDevice).
 func (p *pass) describe(m *machine, h *holder) {
-	for name, c := range h.commit {
-		for _, d := range m.devices {
-			if d.d.ID == name && d.pool != nil && c >= d.reach {
-				h.wholeDev = true
-			}
-		}
-	}
 	if h.job == nil {
 		return
 	}
@@ -185,7 +179,6 @@ func (p *pass) describe(m *machine, h *holder) {
 		return
 	}
 	v := &h.job.v.Variants[vi]
-	h.wholeDev = h.wholeDev || v.Exclusive && v.Cards > 0
 	h.wholeHost = v.Exclusive && v.Cards == 0
 	e := p.estimate(h.job, vi, m)
 	start := h.a.StartedAt
@@ -338,9 +331,49 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	return nil, false
 }
 
+// cardSets calls yield with every set of cards r can hold with the holders
+// g marks released, in candidate order, the first being fit's, until yield
+// returns false. Whether a card is free doesn't depend on the others taken.
+func (m *machine) cardSets(r *route, g gone, yield func([]string) bool) {
+	var free []string
+	for _, d := range r.cands {
+		if m.cardFree(d, r, g) {
+			free = append(free, d.d.ID)
+		}
+	}
+	k := r.v.Cards
+	if k == 0 || len(free) < k {
+		return
+	}
+	at := make([]int, k)
+	for i := range at {
+		at[i] = i
+	}
+	for {
+		set := make([]string, k)
+		for i, x := range at {
+			set[i] = free[x]
+		}
+		if !yield(set) {
+			return
+		}
+		i := k - 1
+		for i >= 0 && at[i] == len(free)-k+i {
+			i--
+		}
+		if i < 0 {
+			return
+		}
+		at[i]++
+		for n := i + 1; n < k; n++ {
+			at[n] = at[n-1] + 1
+		}
+	}
+}
+
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
 	for _, h := range m.holders {
-		if (g == nil || !g(h)) && (h.wholeDev || r.wholeDev) && slices.Contains(h.devices, d.d.ID) {
+		if (g == nil || !g(h)) && !contract.SharesDevice(h.wholeDev, r.wholeDev) && slices.Contains(h.devices, d.d.ID) {
 			return false
 		}
 	}
@@ -349,19 +382,20 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 
 // earliest is R3's t*: the first time S, plus the commitments of attempts
 // expected to end by then, covers the route. An unknown duration never ends.
-func (m *machine) earliest(r *route, now time.Time) (time.Time, []string, bool) {
+// It also gives the cards the route gets then and what has released by then.
+func (m *machine) earliest(r *route, now time.Time) (time.Time, []string, gone, bool) {
 	for k := 0; k <= len(m.holders); k++ {
 		if k > 0 && !m.holders[k-1].ends {
 			break
 		}
 		if cards, ok := m.fit(r, firstK(k)); ok {
 			if k == 0 {
-				return now, cards, true
+				return now, cards, firstK(0), true
 			}
-			return later(m.holders[k-1].end, now), cards, true
+			return later(m.holders[k-1].end, now), cards, firstK(k), true
 		}
 	}
-	return time.Time{}, nil, false
+	return time.Time{}, nil, nil, false
 }
 
 // take debits a route's room as a holder of this pass.

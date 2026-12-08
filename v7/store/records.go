@@ -82,6 +82,7 @@ type Attempt struct {
 	VariantKey string                   `json:"variant_key"`
 	Target     contract.ExecutionTarget `json:"target"`
 	Devices    []string                 `json:"devices,omitempty"`
+	Whole      bool                     `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Cores      float64                  `json:"cores"`
 	Expected   map[string]uint64        `json:"expected,omitempty"`
 	Prepare    bool                     `json:"prepare,omitempty"`

@@ -12,7 +12,9 @@ import (
 //
 //   - every non-running, non-terminal job has one valid reason, and
 //     cant_run_anywhere only when every machine rules the job out;
-//   - no start overcommits a pool by R1, its cores, or its cards;
+//   - no start overcommits a pool by R1, its cores, or its cards, and a
+//     start shares a card with a live attempt or an earlier start only where
+//     contract.SharesDevice lets the worker launch it;
 //   - replayed in rank order, every start is admissible when its turn comes
 //     (room, fences, blocks), and no waiting job could have started then
 //     unless it waits for a clearly faster route or its project's limit, so
@@ -185,6 +187,7 @@ func noHistory(rs []*route) bool {
 // every pool, cores, and real live cards on an open machine.
 func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any)) {
 	p := newPass(&s)
+	started := map[string][]contract.Start{}
 	for _, st := range pl.Starts {
 		m := p.byID[st.Machine]
 		if m == nil {
@@ -215,6 +218,17 @@ func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any))
 			if !slices.ContainsFunc(m.devices, func(d *device) bool { return d.d.ID == id && d.off == "" }) {
 				fail("start of %s uses card %s, not a live card of %s", st.Job, id, st.Machine)
 			}
+			for _, h := range m.holders {
+				if slices.Contains(h.devices, id) && !contract.SharesDevice(h.wholeDev, st.Whole) {
+					fail("start of %s shares card %s on %s with %v, which the worker refuses", st.Job, id, st.Machine, h.a.Ref)
+				}
+			}
+			for _, o := range started[st.Machine] {
+				if slices.Contains(o.Devices, id) && !contract.SharesDevice(o.Whole, st.Whole) {
+					fail("start of %s shares card %s on %s with the start of %s, which the worker refuses", st.Job, id, st.Machine, o.Job)
+				}
+			}
 		}
+		started[st.Machine] = append(started[st.Machine], st)
 	}
 }

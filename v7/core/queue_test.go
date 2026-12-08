@@ -396,19 +396,31 @@ func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
 
 	// A production stage submitted after its producer failed or was
 	// cancelled settles in the same write, as r6.77's did, and stays settled
-	// across a restart: its start window never begins while it waits.
+	// across a restart: its start window never begins while it waits. So does
+	// a fan-out with a whole-job edge: its edge, not its pieces, decides it
+	// (round-7 non-blocking 3).
 	late := spec("c")
 	late.Class = "production"
 	late.After = &contract.PieceDependency{Job: pj.ID, Outputs: map[string]string{"i": "o"}}
 	lj := e.submit(late)
 	late.After = &contract.PieceDependency{Job: p2.ID, Outputs: map[string]string{"i": "o"}}
 	lj2 := e.submit(late)
+	late.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	fanCancelled := e.submit(late)
+	late.After = &contract.PieceDependency{Job: pj.ID, Outputs: map[string]string{"i": "o"}}
+	fanFailed := e.submit(late)
 	for range 2 {
 		if got := e.job(lj.ID); got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" {
 			t.Fatalf("stage submitted after its producer failed: %s %s", got.State, got.DiagnosticCode)
 		}
 		if got := e.job(lj2.ID); got.State != contract.StateCancelled || got.DiagnosticCode != "upstream_cancelled" {
 			t.Fatalf("stage submitted after its producer was cancelled: %s %s", got.State, got.DiagnosticCode)
+		}
+		if got := e.job(fanCancelled.ID); got.State != contract.StateCancelled || got.DiagnosticCode != "upstream_cancelled" {
+			t.Fatalf("fan-out submitted after its producer was cancelled: %s %s %q", got.State, got.DiagnosticCode, got.Reason)
+		}
+		if got := e.job(fanFailed.ID); got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" {
+			t.Fatalf("fan-out submitted after its producer failed: %s %s %q", got.State, got.DiagnosticCode, got.Reason)
 		}
 		e.reopen()
 	}
@@ -588,6 +600,37 @@ func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
 	}
 	if o := e.lastObs(); o.Outcome != contract.OutcomeHostFault {
 		t.Fatal("refusal not learned as a host fault")
+	}
+}
+
+// The planner's whole-device decision travels with the attempt: the
+// worker's launch and the next pass's running attempt carry it, across a
+// reopen, so both apply contract.SharesDevice to the same fact. A launch the
+// worker refuses for device state (MY-30) is no host fault: nothing is
+// charged and the route's success is not lowered.
+func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+	e := newEnv(t)
+	e.planner.devices, e.planner.whole = []string{"fake:0"}, true
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	e.tick()
+	st := find(e.checkin("m1", "s1"), contract.ActStart)
+	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
+		t.Fatalf("start %+v", st)
+	}
+	e.reopen()
+	e.q.mu.Lock()
+	snap := e.q.snapshot()
+	e.q.mu.Unlock()
+	if len(snap.Machines) != 1 || len(snap.Machines[0].Running) != 1 || !snap.Machines[0].Running[0].Whole {
+		t.Fatalf("running %+v", snap.Machines)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "device_busy"}})
+	if o := e.lastObs(); o.Outcome != contract.OutcomePlanned {
+		t.Fatalf("device refusal learned as %s", o.Outcome)
+	}
+	if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
 	}
 }
 
