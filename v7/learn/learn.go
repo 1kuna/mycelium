@@ -339,12 +339,19 @@ func cardCeiling(m contract.MachineView, platform string) uint64 {
 	return c
 }
 
-// poolCeiling is a pool's capacity less keep: the most it can ever hold for
-// Mycelium. or is the inventory figure when the sample has no such pool.
+// poolCeiling is memory v2's reach: the pool's slack with nothing of
+// Mycelium's running, its free reading (already less keep) plus every listed
+// attempt's footprint, never above capacity less keep. The owners' live use
+// is not Mycelium's to take, so a first run's E never waits on it. or is the
+// inventory figure when the sample has no such pool.
 func poolCeiling(m contract.MachineView, name string, or uint64) uint64 {
 	for _, p := range m.Sample.Pools {
 		if p.Name == name {
-			return p.CapacityBytes - min(p.KeepBytes, p.CapacityBytes)
+			reach := p.FreeBytes
+			for _, a := range m.Sample.Attempts {
+				reach += a.Footprint[name]
+			}
+			return min(reach, p.CapacityBytes-min(p.KeepBytes, p.CapacityBytes))
 		}
 	}
 	return or

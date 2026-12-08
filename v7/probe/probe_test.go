@@ -2,8 +2,6 @@ package probe
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"testing"
@@ -111,21 +109,6 @@ func TestUsualPause(t *testing.T) {
 	}
 	if (&pauses{}).usual() != 0 {
 		t.Fatal("no history must give no pause")
-	}
-}
-
-func TestLendingSwitch(t *testing.T) {
-	root := t.TempDir()
-	cfg := contract.NodeConfig{StateRoot: root}
-	if pr := presence(cfg, "desktop"); pr.Personal || !pr.LendingOn {
-		t.Fatalf("dedicated %+v", pr)
-	}
-	if pr := presence(cfg, "laptop"); !pr.Personal || pr.LendingOn {
-		t.Fatalf("personal default %+v", pr)
-	}
-	os.WriteFile(filepath.Join(root, LendingFile), []byte("on\n"), 0o600)
-	if pr := presence(cfg, "laptop"); !pr.LendingOn {
-		t.Fatalf("personal on %+v", pr)
 	}
 }
 

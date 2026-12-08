@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -216,20 +215,12 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 	return s, nil
 }
 
-// presence is the owner's switch and the machine's kind (MY-65, MY-72).
+// presence is the machine's kind and the owner's switch (MY-65, MY-72). A
+// personal machine's switch is its worker itself: the menu-bar app's On
+// starts the worker's launch agent and Off runs myce leave --now, so a
+// running worker is a machine switched On, which lends fully.
 func presence(cfg contract.NodeConfig, chassis string) contract.OwnerPresence {
-	personal := cfg.Personal || chassis == "laptop"
-	return contract.OwnerPresence{Personal: personal, LendingOn: !personal || lendingOn(cfg.StateRoot)}
-}
-
-// LendingFile is the owner's switch for a personal machine, in the state
-// root: "on" lends, anything else (or no file) does not. The menu-bar app
-// sets it through myce.
-const LendingFile = "lending"
-
-func lendingOn(stateRoot string) bool {
-	data, err := os.ReadFile(filepath.Join(stateRoot, LendingFile))
-	return err == nil && strings.TrimSpace(string(data)) == "on"
+	return contract.OwnerPresence{Personal: cfg.Personal || chassis == "laptop", LendingOn: true}
 }
 
 type cpuTicks struct{ busy, total uint64 }

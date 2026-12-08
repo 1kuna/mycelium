@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -135,8 +136,8 @@ func Open(cfg Config) (*Queue, error) {
 func claimStateRoot(dir, dbName string) error {
 	marker := filepath.Join(dir, ".myce-format")
 	if data, err := os.ReadFile(marker); err == nil {
-		if string(data) != contract.StateFormat {
-			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root holds another format: " + string(data)}
+		if got := strings.TrimSpace(string(data)); got != contract.StateFormat {
+			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root holds another format: " + got}
 		}
 		return nil
 	}

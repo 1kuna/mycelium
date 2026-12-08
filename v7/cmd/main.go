@@ -65,10 +65,14 @@ func roleExit(stderr io.Writer, err error) int {
 	return 1
 }
 
-// node reads the installed configuration and its token.
-func node(args []string, name string) (contract.NodeConfig, string, error) {
+// node reads the installed configuration and its token. extra adds a
+// role's own flags.
+func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeConfig, string, error) {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	config := f.String("config", "", "installed config (default: the installed "+name+")")
+	if extra != nil {
+		extra(f)
+	}
 	if err := f.Parse(args); err != nil {
 		return contract.NodeConfig{}, "", err
 	}
@@ -87,14 +91,22 @@ func node(args []string, name string) (contract.NodeConfig, string, error) {
 // the pinned TLS endpoint on JoiningListen that other machines join and
 // work through, announced over mDNS (discovery grants no trust).
 func queueRole(args []string) error {
-	n, token, err := node(args, "queue")
+	var hook string
+	var allow []string
+	n, token, err := node(args, "queue", func(f *flag.FlagSet) {
+		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start)")
+		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat)", func(v string) error {
+			allow = append(allow, v)
+			return nil
+		})
+	})
 	if err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	root := filepath.Dir(n.DB)
-	cfg := dev.QueueConfig{Root: root, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot,
+	cfg := dev.QueueConfig{Root: root, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
 	q, err := dev.NewQueue(cfg)
 	if err != nil {
@@ -171,7 +183,7 @@ func joiningKey(path string) ([]byte, error) {
 // the queue names is fetched, verified and swapped in; the service manager
 // restarts the worker, which adopts the running attempts (MY-55).
 func workerRole(args []string) error {
-	n, token, err := node(args, "worker")
+	n, token, err := node(args, "worker", nil)
 	if err != nil {
 		return err
 	}
