@@ -171,7 +171,10 @@ type launchMemoryCeilingError struct {
 	peak *AttemptMemoryPeak
 }
 
-func startFailureOutcome(owner Result, err error) Result {
+// startFailureOutcome is the result of an attempt whose command never ran.
+func startFailureOutcome(j Job, machine string, err error) Result {
+	owner := Result{Machine: machine, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Error: err.Error(),
+		ExtensionUnavailable: errors.Is(err, errExtensionUnavailable), ReleasePending: errors.Is(err, errWorkerReleasePending)}
 	errors.As(err, &owner.CheckpointFloorMissing)
 	errors.As(err, &owner.ModelSnapshotResumeMissing)
 	var observed *executionEvidenceError

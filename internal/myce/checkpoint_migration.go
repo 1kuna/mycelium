@@ -74,7 +74,7 @@ func (w Worker) prepareCheckpointApp(ctx context.Context, j Job) (string, error)
 	}
 	save := marker.Checkpoint
 	if save.Number > 0 {
-		prefix := generationDirectory(save.Number) + "/" + legacyCheckpointFiles + "/"
+		prefix := jobfiles.GenerationDir(save.Number) + "/" + legacyCheckpointFiles + "/"
 		files := FileManifest{}
 		for name, ref := range save.Files {
 			if legacy, ok := strings.CutPrefix(name, prefix); ok {
@@ -98,7 +98,7 @@ func (w Worker) prepareCheckpointApp(ctx context.Context, j Job) (string, error)
 			}
 		}
 	}
-	if err := syncModelDirectory(stage); err != nil {
+	if err := syncModelDirectory(ctx, stage); err != nil {
 		return "", err
 	}
 	if err := renameStoragePath(ctx, stage, dest); err != nil {
@@ -128,7 +128,7 @@ func (w Worker) migrateLegacyCheckpoint(ctx context.Context, old Job, stateDir s
 	if save.Generation < 0 {
 		save = FileCheckpoint{}
 	}
-	err = w.sendFileGeneration(ctx, local, save, true)
+	err = sendJobFileCheckpoint(ctx, w, local, save, true)
 	if err != nil && !errors.Is(err, errCheckpointMigrationDeferred) {
 		err = conversionError(legacyCheckpointNumber(marker), "publish", err)
 	}
@@ -215,7 +215,7 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	// Preparation creates the writer's view before launch. Without it the
 	// command never ran and wrote nothing to convert (#2685).
 	if _, err := os.Lstat(view); errors.Is(err, os.ErrNotExist) {
-		return w.publishFileGeneration(ctx, j)
+		return w.publishFileGeneration(ctx, j, "")
 	} else if err != nil {
 		return 0, conversionError(-1, "open_source", err)
 	}
@@ -270,7 +270,7 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 			w.storageObserver.sample()
 		}
 	}
-	published, err := w.publishFileGeneration(ctx, j)
+	published, err := w.publishFileGeneration(ctx, j, "")
 	if err != nil {
 		return 0, conversionError(attempted, "publish", err)
 	}
@@ -281,7 +281,7 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	if err != nil {
 		return 0, conversionError(attempted, "publish", err)
 	}
-	markerPath := filepath.Join(generationDirectory(published), legacyCheckpointFiles, generationMarker)
+	markerPath := filepath.Join(jobfiles.GenerationDir(published), legacyCheckpointFiles, generationMarker)
 	legacy := FileCheckpoint{Generation: legacyCheckpointNumber(marker), Files: FileManifest{generationMarker: marker.Checkpoint.Files[markerPath]}}
 	if err := writeCheckpointAck(view, localFirstProtocol, legacy); err != nil {
 		return published, conversionError(legacy.Generation, "publish", err)

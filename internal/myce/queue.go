@@ -45,26 +45,20 @@ type state struct {
 	DeviceUse map[string]DeviceUse `json:"device_use,omitempty"`
 	// Frozen accepted-contact validity is only for stopped-queue conversion.
 	// A running/restarted queue always requires live session contact evidence.
-	ContactEvidence      map[string]contactEvidence     `json:"contact_evidence,omitempty"`
-	ToolInventories      map[string]toolInventoryFence  `json:"tool_inventories,omitempty"`
-	FileInputClaims      map[string]FileInputClaim      `json:"file_input_claims,omitempty"`
-	StorageObservations  map[string]StorageObservation  `json:"storage_observations,omitempty"`
-	ExternalMemory       map[string]*externalMemoryRing `json:"external_memory,omitempty"`
-	AttemptOutputUploads map[string]time.Time           `json:"attempt_output_uploads,omitempty"`
-	Health               healthAlerts                   `json:"health_alerts,omitempty"`
-	RetiredFleetUpgrade  *retiredFleetUpgrade           `json:"fleet_upgrade,omitempty"`
-	FleetUpdates         map[string]fleetUpdate         `json:"fleet_updates,omitempty"`
-	WorkerHandovers      map[string]workerHandover      `json:"worker_handovers,omitempty"`
-	WorkerRestarts       map[string]workerRestart       `json:"worker_restarts,omitempty"`
-	WorkerRemovals       map[string]workerRemoval       `json:"worker_removals,omitempty"`
-	WorkerPowerEpochs    map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
-	HostInterruptions    map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
+	ContactEvidence     map[string]contactEvidence     `json:"contact_evidence,omitempty"`
+	ToolInventories     map[string]toolInventoryFence  `json:"tool_inventories,omitempty"`
+	FileInputClaims     map[string]FileInputClaim      `json:"file_input_claims,omitempty"`
+	StorageObservations map[string]StorageObservation  `json:"storage_observations,omitempty"`
+	ExternalMemory      map[string]*externalMemoryRing `json:"external_memory,omitempty"`
+	Health              healthAlerts                   `json:"health_alerts,omitempty"`
+	RetiredFleetUpgrade *retiredFleetUpgrade           `json:"fleet_upgrade,omitempty"`
+	FleetUpdates        map[string]fleetUpdate         `json:"fleet_updates,omitempty"`
+	WorkerHandovers     map[string]workerHandover      `json:"worker_handovers,omitempty"`
+	WorkerRestarts      map[string]workerRestart       `json:"worker_restarts,omitempty"`
+	WorkerRemovals      map[string]workerRemoval       `json:"worker_removals,omitempty"`
+	WorkerPowerEpochs   map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
+	HostInterruptions   map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
 
-	// Positive orphan eligibility, persisted with the existing queue state.
-	// Zero time means an input upload has not finished publication yet.
-	JobInputUploads map[string]time.Time `json:"job_input_uploads,omitempty"`
-	// Internally created bundles remain eligible after their last reference goes.
-	BundleUploads map[string]time.Time `json:"bundle_uploads,omitempty"`
 	// The token of this database's file reference table (file_references.go).
 	FileReferences string `json:"file_references,omitempty"`
 	// The jobs startup loads: live work and settled jobs still owing work
@@ -95,14 +89,12 @@ type state struct {
 	// `myce policy set`.
 	HostConfig map[string]HostPolicy `json:"host_config,omitempty"`
 
-	Submissions      map[string]*submissionRecord `json:"submissions,omitempty"`
-	ProgramNeeds     map[string]SizeHint          `json:"program_needs,omitempty"`
-	Extensions       map[string]Extension         `json:"extensions,omitempty"`
-	Hosts            map[string]*HostState        `json:"hosts,omitempty"`
-	HostReleases     map[string]HostRelease       `json:"host_releases,omitempty"`
-	BatchReleases    map[string]batchRelease      `json:"batch_releases,omitempty"`
-	UsageMaintenance time.Time                    `json:"usage_maintenance,omitempty"`
-	Policies         map[string]ProjectPolicy     `json:"project_policies,omitempty"`
+	Submissions   map[string]*submissionRecord `json:"submissions,omitempty"`
+	Extensions    map[string]Extension         `json:"extensions,omitempty"`
+	Hosts         map[string]*HostState        `json:"hosts,omitempty"`
+	HostReleases  map[string]HostRelease       `json:"host_releases,omitempty"`
+	BatchReleases map[string]batchRelease      `json:"batch_releases,omitempty"`
+	Policies      map[string]ProjectPolicy     `json:"project_policies,omitempty"`
 	// Project-owned production approvals by machine kind (MY-51, #1503).
 	ParityKinds      *parityKindStore     `json:"parity_kinds,omitempty"`
 	FairUsageVersion int                  `json:"fair_usage_version,omitempty"`
@@ -244,9 +236,7 @@ type Queue struct {
 	contactTransaction   *contactTransaction // Lazy, per-worker undo while q.mu owns a transaction.
 
 	persistencePageBytes    int
-	fileInputClaimsJSON     json.RawMessage            // Same immutable generation as s.FileInputClaims; q.mu.
 	fileInputClaimsRevision uint64                     // Advances on edit, including a rolled-back edit; q.mu.
-	inputClaimRows          bool                       // Selected at startup, for the life of the queue.
 	persistedStateFields    map[string]json.RawMessage // Committed fragments only; q.mu.
 	persistedStateSize      int                        // Logical JSON size for evidence accounting; q.mu.
 	observeQueueRow         func(string, []any)
@@ -407,7 +397,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 			return nil, err
 		}
 	}
-	q := &Queue{sharedWriter: shared, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
+	q := &Queue{sharedWriter: shared, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.path = path
 	q.diskHost, _ = os.Hostname()
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
@@ -2139,6 +2129,7 @@ func (q *Queue) markStarted(j *Job) {
 		// monotonic reading. Use that same clock domain for start latency.
 		now := q.clock.Now().Round(0)
 		j.StartedAt = &now
+		j.StagingRoomRefusal = nil // Its inputs are staged.
 		// The resume has its place back. An assignment refused before it
 		// started keeps it.
 		j.MaintenanceResume = nil

@@ -125,7 +125,7 @@ func (p *process) applyOwnerActionLocked(now time.Time, action ownerAction) bool
 			return false
 		}
 		p.ownerFreezePending = true // Resume even after partial signal delivery.
-		p.ownerFrozen = signalWorkerSession(group, syscall.SIGSTOP) == nil
+		p.ownerFrozen = signalWorkerGroup(group, syscall.SIGSTOP) == nil
 		return p.ownerFrozen
 	case ownerSave:
 		if !p.ownerFrozen || !p.job.Spec.Resumable || !p.backgroundOwnerSaveLocked() {
@@ -179,7 +179,7 @@ func (p *process) resumeOwnerLocked() bool {
 		return true
 	}
 	group, ok := p.ownerGroupLocked()
-	if !ok || signalWorkerSession(group, syscall.SIGCONT) != nil {
+	if !ok || signalWorkerGroup(group, syscall.SIGCONT) != nil {
 		return false
 	}
 	p.ownerFreezePending, p.ownerFrozen = false, false

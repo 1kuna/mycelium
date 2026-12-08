@@ -123,7 +123,7 @@ func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateD
 	publishDone := stagingMeasure(ctx, stageWorkPublish)
 	defer func() { publishDone(stageErr) }()
 	operation = "sync"
-	if err := syncModelDirectoryContext(ctx, staged); err != nil {
+	if err := syncModelDirectory(ctx, staged); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

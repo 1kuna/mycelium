@@ -90,7 +90,7 @@ type Worker struct {
 	FileCacheLimit int64
 	fileCache      *FileCache
 	sharedInputs   *SharedInputCache
-	modelSnapshots *SharedInputCache // Budgeted by CacheLimit, not FileCacheLimit.
+	modelSnapshots *SharedInputCache
 	modelIndex     *modelSnapshotIndex
 	// Model hub for declared snapshots this host lacks; empty uses HF_ENDPOINT,
 	// else the public hub.
@@ -150,7 +150,6 @@ type Worker struct {
 	nativeModelInputs      []string // Verified model data: reads only, including custom-code sources.
 	nativeEphemeral        bool
 	nativeCI               bool // Current attempt declared isolation: ci (#1298).
-	CacheLimit             int64
 	SecretRoot             string
 	Client                 Client
 	Machine                Machine
@@ -466,7 +465,7 @@ func (p *process) waitStopGrace(clock Clock, group, anchor int) {
 
 func (p *process) signalLocked(signal syscall.Signal) bool {
 	return p.signalLockedUsing(signal, func(delivered func()) error {
-		return signalWorkerSession(p.cmd.Process.Pid, signal, delivered)
+		return signalWorkerGroup(p.cmd.Process.Pid, signal, delivered)
 	})
 }
 

@@ -19,9 +19,14 @@ type HostAvoidance struct {
 }
 
 func (a HostAvoidance) activeAt(now time.Time) bool {
-	// Fresh host pressure owns re-admission after a latency yield. Old job
-	// records can still carry the redundant, exponentially grown timer.
-	return a.Cause != sharedOwnerLatencyReason && a.Until.After(now)
+	// Measured room owns re-admission after a latency yield, a storage
+	// refusal and a memory stop. Old job records can still carry their
+	// redundant, exponentially grown timers.
+	switch a.Cause {
+	case sharedOwnerLatencyReason, storageFullStagingCause, memoryPressureCause:
+		return false
+	}
+	return a.Until.After(now)
 }
 
 func (q *Queue) avoidHost(j *Job, m *Machine, cause string, measured time.Duration) {
@@ -45,13 +50,7 @@ func (q *Queue) avoidHost(j *Job, m *Machine, cause string, measured time.Durati
 			return
 		}
 	}
-	until := now.Add(span)
-	// The first memory retry already changes the size used by admission.
-	// Record the stop so a repeat starts the cooldown.
-	if cause == memoryPressureCause {
-		until = now
-	}
-	j.HostAvoidance[host] = append(j.HostAvoidance[host], HostAvoidance{Cause: cause, Until: until, Duration: span})
+	j.HostAvoidance[host] = append(j.HostAvoidance[host], HostAvoidance{Cause: cause, Until: now.Add(span), Duration: span})
 }
 
 func (q *Queue) hostCooldown(j *Job, m *Machine) *Hold {
@@ -71,15 +70,6 @@ func (q *Queue) hostCooldown(j *Job, m *Machine) *Hold {
 	h := newHold(hostAvoidanceHold, fmt.Sprintf("%s: %s", hostID(m), active.Cause))
 	h.Expires = &active.Until
 	return h
-}
-
-func storageRetryUntil(j *Job, m *Machine) time.Time {
-	for _, a := range j.HostAvoidance[hostID(m)] {
-		if a.Cause == storageFullStagingCause {
-			return a.Until
-		}
-	}
-	return time.Time{}
 }
 
 func (q *Queue) recordSharedHostStop(j *Job, r Result) {
@@ -127,6 +117,9 @@ func (q *Queue) recordAttemptAvoidance(j *Job, o AttemptOutcome) {
 		return
 	case checkpointStorageInterruption(cause):
 		seconds = cause.CheckpointStorage.OperationAgeSeconds
+	case cause.Operation == "input_staging" && cause.Class == "storage_full":
+		q.recordStagingRoomRefusal(j, m, cause.Staging)
+		return
 	case cause.Operation == "input_staging":
 		if o.StagingTimings != nil {
 			seconds = o.StagingTimings.ElapsedSeconds

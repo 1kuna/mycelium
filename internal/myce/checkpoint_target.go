@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"mycelium/internal/jobfiles"
 )
 
 // CheckpointOrigin is the target that wrote a resumable job's newest accepted
@@ -102,7 +104,7 @@ func (q *Queue) checkpointPortableTo(j *Job, origin ExecutionTarget, m *Machine)
 		save := bestFileCheckpoint(j)
 		if save != nil && save.Generation == j.CheckpointTarget.Generation && len(save.Files) == 2 {
 			_, marker := save.Files[generationMarker]
-			_, torch := save.Files[generationDirectory(save.Generation)+"/myce-torch.pt"]
+			_, torch := save.Files[jobfiles.GenerationDir(save.Generation)+"/myce-torch.pt"]
 			if marker && torch {
 				return true
 			}

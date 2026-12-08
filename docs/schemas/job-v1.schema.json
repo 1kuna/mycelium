@@ -3421,6 +3421,10 @@
           "description": "Observation privacy policy: projected is true; omitted lists stripped paths relative to spec, regardless of submitted presence. Empty placeholders do not retain submitted values. Absence of spec.files is not evidence that no files were submitted.",
           "x-contract": "stable"
         },
+        "staging_room_refusal": {
+          "$ref": "#/$defs/stagingRoomRefusal",
+          "x-contract": "diagnostic"
+        },
         "staging_timings": {
           "$ref": "#/$defs/StagingTimings",
           "x-contract": "diagnostic"
@@ -3673,9 +3677,6 @@
       "properties": {
         "checkpoint_floor_missing": {
           "$ref": "#/$defs/CheckpointFloorMissing"
-        },
-        "memory_pressure": {
-          "type": "boolean"
         },
         "model_snapshot_resume_missing": {
           "$ref": "#/$defs/ModelSnapshotResumeMissing"
@@ -6563,6 +6564,29 @@
         "free_bytes",
         "total_bytes",
         "allocation_unit",
+        "session",
+        "sampled_at"
+      ],
+      "type": "object"
+    },
+    "stagingRoomRefusal": {
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "required_bytes": {
+          "type": "integer"
+        },
+        "sampled_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
         "session",
         "sampled_at"
       ],

@@ -342,14 +342,26 @@ func (suite suite) admission(t *testing.T) {
 
 	t.Run("a lone attempt within its expectation is not killed", func(t *testing.T) {
 		f := unified(t)
-		a := f.launchOffer(unifiedCUDA, f.submit(memoryJob("lone-70g", 70, true)).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
-		f.advance(time.Second)
-		reply := f.memory(unifiedCUDA, 35, -1, running{job: a, footprint: gib(65), expected: 70})
-		// Today's outcome: a saving stop with the 10 s grace, never a kill.
-		d, stop := f.memoryStop(reply, a)
-		if d.Kill || !d.SaveAndExit || d.GraceSeconds != 10 || stop.MemoryPool == nil || stop.MemoryPool.Trigger != "attempt_forecast" ||
-			stop.MemorySample == nil || stop.MemorySample.ExpectedGB != 70 || stop.MemorySample.PeakGB != 65 {
-			t.Fatalf("lone attempt inside its expectation: %+v %s", d, *d.PriorityStop)
+		id := f.submit(memoryJob("lone-70g", 70, true)).ID
+		a := f.launchOffer(unifiedCUDA, id, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		// A repeated stop retries as soon as the host has room for it: on
+		// the only host that can run it, a cooldown left that host idle for
+		// up to 85 minutes while the job waited (#2829).
+		for stops := range 2 {
+			f.advance(time.Second)
+			reply := f.memory(unifiedCUDA, 35, -1, running{job: a, footprint: gib(65), expected: 70})
+			// Today's outcome: a saving stop with the 10 s grace, never a kill.
+			d, stop := f.memoryStop(reply, a)
+			if d.Kill || !d.SaveAndExit || d.GraceSeconds != 10 || stop.MemoryPool == nil || stop.MemoryPool.Trigger != "attempt_forecast" ||
+				stop.MemorySample == nil || stop.MemorySample.ExpectedGB != 70 || stop.MemorySample.PeakGB != 65 {
+				t.Fatalf("lone attempt inside its expectation (stop %d): %+v %s", stops+1, d, *d.PriorityStop)
+			}
+			stopped := scenarioResult(a)
+			stopped.PoliteStop, stopped.Interrupted = true, true
+			f.call("/api/workers/complete", stopped, nil)
+			f.expect(id, "queued", "")
+			f.advance(time.Second)
+			a = f.launchOffer(unifiedCUDA, id, f.memory(unifiedCUDA, unifiedIdleFree, 0))
 		}
 	})
 

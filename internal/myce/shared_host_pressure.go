@@ -46,10 +46,6 @@ const (
 	darwinWakeRecoverMS = 5
 )
 
-// Compatibility only for legacy pressure reports with no frozen probe validity.
-// This does not control worker freshness or loss; host-probe-v1 uses its sample.
-const legacyPressureDeliveryAllowance = 30 * time.Second
-
 type sharedPressureLearning struct {
 	CPUKnown bool          `json:"cpu_known,omitempty"`
 	CPU      probeEstimate `json:"cpu"`
@@ -61,7 +57,7 @@ type sharedPressureLearning struct {
 func validSharedPressure(p *SharedHostPressure) bool {
 	return p != nil && (!p.CPUKnown || validMemoryValue(p.CPUPSI) && p.CPUPSI <= 100) && p.MemoryKnown && p.WakeKnown && (p.MemoryLevel == 0 || p.MemoryLevel == 1 || p.MemoryLevel == 2 || p.MemoryLevel == 4) &&
 		validMemoryValue(p.MemoryPSI) && p.MemoryPSI <= 100 && validMemoryValue(p.WakeDelayMS) &&
-		validMemoryValue(p.AgeSeconds) && (p.Probe == nil || p.Probe.valid())
+		validMemoryValue(p.AgeSeconds) && p.Probe.valid()
 }
 
 func (q *Queue) acceptSharedPressure(m, old *Machine, received, processed time.Time) {
@@ -85,12 +81,9 @@ func (q *Queue) acceptSharedPressure(m, old *Machine, received, processed time.T
 		m.SharedHostPressure = &SharedHostPressure{Learning: &learned}
 		return
 	}
-	p.CadenceSeconds = 0
-	if p.Probe != nil {
-		// Capture preceding delivery history before contact records this arrival,
-		// so a delayed report cannot extend its own allowance.
-		p.CadenceSeconds = q.workerArrivalAllowanceFrom(m, 0).Seconds()
-	}
+	// Capture preceding delivery history before contact records this arrival,
+	// so a delayed report cannot extend its own allowance.
+	p.CadenceSeconds = q.workerArrivalAllowanceFrom(m, 0).Seconds()
 	p.AgeSeconds += processed.Sub(received).Seconds()
 	if p.AgeSeconds >= p.sampleWindowSeconds() {
 		m.SharedHostPressure = &SharedHostPressure{Learning: &learned}
@@ -156,19 +149,11 @@ func (q *Queue) sharedPressureFresh(m *Machine) bool {
 	if !validSharedPressure(p) || p.AgeSeconds >= p.sampleWindowSeconds() || p.ReceivedAt.After(now) {
 		return false
 	}
-	if p.Probe != nil {
-		// Give the next report enough time for the measured arrival cadence
-		// and the probe's own report plus delivery prediction. A stopped sensor
-		// still fails on its next stale report; a silent worker expires here.
-		reportAt := p.ReceivedAt.Add(time.Duration(p.AgeSeconds * float64(time.Second)))
-		return now.Sub(reportAt).Seconds() < max(p.CadenceSeconds, p.Probe.freshness().Seconds()+p.DeliverySeconds)
-	}
-	// Legacy protocol: reuse bounded matching-session contact during queue delay. Successive
-	// pending requests must never extend one observation beyond that budget.
+	// Give the next report enough time for the measured arrival cadence and
+	// the probe's own report plus delivery prediction. A stopped sensor still
+	// fails on its next stale report; a silent worker expires here.
 	reportAt := p.ReceivedAt.Add(time.Duration(p.AgeSeconds * float64(time.Second)))
-	contact := maxTime(reportAt, q.lastContact(m, now))
-	return now.Sub(contact)+time.Duration(p.AgeSeconds*float64(time.Second)) < p.Probe.freshness() &&
-		now.Sub(p.ReceivedAt) < p.Probe.freshness()+legacyPressureDeliveryAllowance
+	return now.Sub(reportAt).Seconds() < max(p.CadenceSeconds, p.Probe.freshness().Seconds()+p.DeliverySeconds)
 }
 
 // hostPressureReason is the first owner-pressure reason among m's host

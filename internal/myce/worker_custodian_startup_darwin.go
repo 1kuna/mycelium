@@ -25,7 +25,6 @@ type custodianStartupDiagnostic struct {
 	Snapshot        string                 `json:"snapshot,omitempty"`
 	SnapshotPID     int                    `json:"snapshot_pid,omitempty"`
 	Stderr          string                 `json:"stderr_tail,omitempty"`
-	StderrSource    string                 `json:"stderr_source,omitempty"`
 }
 
 type custodianManagerProbe struct {
@@ -149,14 +148,9 @@ func observeCustodianStartupFailure(dir string, evidence custodianStartupDiagnos
 	default:
 		evidence.Snapshot = "present"
 	}
-	base := filepath.Join(dir, "custodian-"+evidence.ID)
-	data, err := readDiagnostic(base+".stderr", custodianStartupOutputBytes, true)
+	data, err := readDiagnostic(filepath.Join(dir, "custodian-"+evidence.ID+".stderr"), custodianStartupOutputBytes, true)
 	if err == nil {
-		evidence.Stderr, evidence.StderrSource = string(data), "stderr"
-	} else if errors.Is(err, os.ErrNotExist) && evidence.Bootstrap.Outcome == "unknown" {
-		if data, err = readDiagnostic(base+".log", custodianStartupOutputBytes, true); err == nil {
-			evidence.Stderr, evidence.StderrSource = string(data), "legacy_combined"
-		}
+		evidence.Stderr = string(data)
 	}
 	return saveCustodianStartupDiagnostic(dir, evidence) && (err == nil || errors.Is(err, os.ErrNotExist))
 }
