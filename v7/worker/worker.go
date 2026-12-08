@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"slices"
 	"sync"
@@ -296,6 +297,13 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 	w.tried = t.Version
 	if err := w.cfg.Upgrade(ctx, *t); err != nil {
 		log.Printf("worker: upgrade to %s: %v", t.Version, err)
+		// A stalled queue or a dropped connection is retried at the next
+		// check-in that names the release; a refused artifact is not.
+		var api *contract.APIError
+		var nerr net.Error
+		if errors.As(err, &api) && api.Code == contract.CodeQueueStalled || errors.As(err, &nerr) {
+			w.tried = ""
+		}
 		return
 	}
 	w.upgraded = true

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -670,5 +671,32 @@ func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
 	h.cycle() // reports released; the queue no longer holds the attempt
 	if !leaving() {
 		t.Fatal("an empty leaving worker kept running")
+	}
+}
+
+// An upgrade that met a stalled queue is fetched again at the next check-in
+// (seen live: a machine stayed on the old release); a refused artifact is
+// not fetched again.
+func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
+	target := &contract.ReleaseTarget{Version: "v2"}
+	for _, c := range []struct {
+		first     error
+		wantCalls int
+	}{
+		{&contract.APIError{Code: contract.CodeQueueStalled}, 2},
+		{errors.New("artifact digest differs"), 1},
+	} {
+		calls := 0
+		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget) error {
+			if calls++; calls == 1 {
+				return c.first
+			}
+			return nil
+		}}}
+		w.upgrade(context.Background(), target)
+		w.upgrade(context.Background(), target)
+		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
+			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
+		}
 	}
 }
