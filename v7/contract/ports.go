@@ -55,12 +55,16 @@ type Queue interface {
 	// CondemnFiles atomically drops from the reference index every stored
 	// file no live or retained job, checkpoint or extension holds and that
 	// was uploaded before the cutoff, and returns them. Package files then
-	// removes their bytes outside the lock. A Submit that names a condemned
-	// file is refused as retryable, so the client re-uploads.
+	// removes their bytes outside the lock, then calls it again with a zero
+	// cutoff, which condemns nothing and ends the condemnation. A Submit
+	// that names a condemned file is refused as retryable, so the client
+	// re-uploads.
 	CondemnFiles(ctx context.Context, before time.Time) ([]FileRef, error)
 
 	// FileStored indexes bytes the store just placed, so an upload no job
-	// ever names is condemned too. Package files calls it outside every lock.
+	// ever names is condemned too. It does not end a condemnation: the
+	// pending removal would unlink the fresh bytes. Package files calls it
+	// outside every lock.
 	FileStored(ctx context.Context, ref FileRef) error
 
 	// Events delivers committed changes after commit, in order and without

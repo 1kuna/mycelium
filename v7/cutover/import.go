@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -50,9 +51,11 @@ type RetiredJob struct {
 // (exactly one), policy, machine, extension, parity, receiver, setting,
 // submission (a key reserved or bound: project, key, job, cancelled_at),
 // job, observation and file. Beyond §6.1's sketch a job line may carry
-// piece, starts, cancelled_at, reason, diagnostic_code, start_by, notify,
-// notify_delivered, fan_out_next, pause_revision, kept (attempt number ->
-// files), nas_delivery and checkpoint_format ("nas" when the accepted
+// piece, pieces (a grouped child's piece keys and arguments, from a release
+// before r6.77 that ran several pieces in one child), starts, cancelled_at,
+// reason, diagnostic_code, start_by, notify, notify_delivered, fan_out_next,
+// pause_revision, kept (attempt number -> files), nas_delivery and
+// checkpoint_format ("nas" when the accepted
 // checkpoint is on the NAS, not in the file store). Fields not used by a kind
 // stay empty.
 type line struct {
@@ -107,6 +110,7 @@ type line struct {
 	Children      []string                         `json:"fan_out_children"`
 	Parent        string                           `json:"batch_parent"`
 	Piece         string                           `json:"piece"`
+	Pieces        []contract.FanOutPiece           `json:"pieces"` // a grouped child's pieces
 	Dependency    *contract.DependencyState        `json:"dependency"`
 	Checkpoint    *dumpCheckpoint                  `json:"accepted_checkpoint"`
 	Outputs       contract.FileManifest            `json:"output_refs"`
@@ -161,7 +165,7 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		return rep, errors.New("cutover: the v7 database is not fresh")
 	}
 	now := clock.Now().UTC()
-	st := &state{seen: map[string]bool{}, delivered: map[string]notifyRecord{}}
+	st := &state{seen: map[string]bool{}, delivered: map[string]notifyRecord{}, grouped: map[string][]contract.FanOutPiece{}}
 	_, err = d.Write(func(tx *store.Tx) error {
 		r := bufio.NewReaderSize(f, 1<<20)
 		for n := 1; ; n++ {
@@ -186,6 +190,11 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		if rep.Kinds["header"] != 1 {
 			return errors.New("cutover: the dump has no header")
 		}
+		for _, id := range slices.Sorted(maps.Keys(st.grouped)) {
+			if err := ungroup(tx, &rep, id, st.grouped[id], now); err != nil {
+				return fmt.Errorf("cutover: grouped child %s: %w", id, err)
+			}
+		}
 		if len(st.delivered) > 0 {
 			return tx.Put(store.Settings, contract.SettingNotifyDeliveries, st.delivered)
 		}
@@ -198,8 +207,9 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 
 // state is what the import carries from line to line.
 type state struct {
-	seen      map[string]bool         // file digests already in Report.Files
-	delivered map[string]notifyRecord // completions r6.77 delivered, by job ID
+	seen      map[string]bool                   // file digests already in Report.Files
+	delivered map[string]notifyRecord           // completions r6.77 delivered, by job ID
+	grouped   map[string][]contract.FanOutPiece // grouped children's pieces, by child ID
 }
 
 // notifyRecord is one entry of the completion delivery setting.
@@ -288,6 +298,12 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) err
 		}
 		if l.Delivered {
 			st.delivered[j.ID] = notifyRecord{Delivered: true}
+		}
+		if len(l.Pieces) > 1 {
+			if j.Parent == "" {
+				return fmt.Errorf("grouped child %s has no batch_parent", j.ID)
+			}
+			st.grouped[j.ID] = l.Pieces
 		}
 		held := append(refs(j.Spec.Files), refs(j.Outputs)...)
 		for _, in := range j.Spec.SharedInputs {
@@ -422,29 +438,100 @@ func undispatched(p *store.Job, next *int, now time.Time) ([]*store.Job, error) 
 	}
 	var out []*store.Job
 	for _, piece := range f.Pieces[*next:] {
-		c := p.Spec
-		c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
-		if c.ExtensionDigest != "" {
-			c.Args = append(slices.Clone(p.Spec.Args), piece.Args...)
-		} else {
-			c.Run.Command = append(slices.Clone(p.Spec.Run.Command), piece.Args...)
-		}
-		c.Files = pieceFiles(p.Spec.Files, piece.Key)
-		child := &store.Job{ID: newID(), Spec: c, State: p.State, Revision: 1, Queued: now, WaitingSince: now,
-			Parent: p.ID, Piece: piece.Key, StartBy: p.StartBy, PausedAt: p.PausedAt, CancelledAt: p.CancelledAt}
-		if d := p.Dependency; d != nil {
-			dep := *d
-			child.Dependency = &dep
-		}
-		if p.Pause != nil {
-			pause := *p.Pause
-			pause.Parent = p.ID
-			child.Pause = &pause
-		}
+		child := newPiece(p, piece, newID(), now)
 		p.Children = append(p.Children, child.ID)
 		out = append(out, child)
 	}
 	return out, nil
+}
+
+// newPiece is a fresh unstarted piece of parent p, derived the way v7's
+// submit derives one, following its parent's pause, cancellation and start
+// window.
+func newPiece(p *store.Job, piece contract.FanOutPiece, id string, now time.Time) *store.Job {
+	c := p.Spec
+	c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
+	if c.ExtensionDigest != "" {
+		c.Args = append(slices.Clone(p.Spec.Args), piece.Args...)
+	} else {
+		c.Run.Command = append(slices.Clone(p.Spec.Run.Command), piece.Args...)
+	}
+	c.Files = pieceFiles(p.Spec.Files, piece.Key)
+	child := &store.Job{ID: id, Spec: c, State: p.State, Revision: 1, Queued: now, WaitingSince: now,
+		Parent: p.ID, Piece: piece.Key, StartBy: p.StartBy, PausedAt: p.PausedAt, CancelledAt: p.CancelledAt}
+	if d := p.Dependency; d != nil {
+		dep := *d
+		child.Dependency = &dep
+	}
+	if p.Pause != nil {
+		pause := *p.Pause
+		pause.Parent = p.ID
+		child.Pause = &pause
+	}
+	return child
+}
+
+// ungroup gives each piece of a grouped child its own v7 child. A release
+// before r6.77 ran several pieces in one child, and r6.77 settles every one
+// of their keys on that child's result. v7 has one child per piece and
+// settles the parent on each child's piece key, so the child keeps its ID
+// for its first piece and each further piece becomes a child beside it, in
+// the parent's child order:
+//
+//   - a finished grouped child's pieces all finish as it did, with its
+//     outputs, which is the result r6.77 gave each key;
+//   - an unfinished one cannot run as a group in v7, so its pieces start
+//     afresh, derived from the parent like any undispatched piece; its saved
+//     progress belonged to the group and is dropped, as for a retired format.
+func ungroup(tx *store.Tx, rep *Report, id string, pieces []contract.FanOutPiece, now time.Time) error {
+	j, err := tx.Job(id)
+	if err != nil {
+		return err
+	}
+	p, err := tx.Job(j.Parent)
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		return fmt.Errorf("its parent %s is not in the dump", j.Parent)
+	}
+	at := slices.Index(p.Children, id)
+	if at < 0 {
+		return fmt.Errorf("its parent %s does not list it", p.ID)
+	}
+	var made []*store.Job
+	for i, piece := range pieces {
+		cid := id
+		if i > 0 {
+			cid = newID()
+		}
+		var c *store.Job
+		if j.State.Terminal() {
+			cp := *j
+			cp.ID, cp.Piece = cid, piece.Key
+			c = &cp
+		} else {
+			c = newPiece(p, piece, cid, now)
+			c.State, c.Pause, c.PausedAt, c.PauseRevision = j.State, j.Pause, j.PausedAt, j.PauseRevision
+			c.Queued, c.WaitingSince = j.Queued, j.WaitingSince
+			if i == 0 {
+				rep.Retired = append(rep.Retired, RetiredJob{ID: id, Why: fmt.Sprintf("grouped batch of %d pieces: each restarts as its own piece", len(pieces))})
+			}
+		}
+		if i > 0 {
+			rep.States[string(c.State)]++
+		}
+		made = append(made, c)
+	}
+	ids := make([]string, len(made))
+	for i, c := range made {
+		ids[i] = c.ID
+		if err := tx.PutJob(c); err != nil {
+			return err
+		}
+	}
+	p.Children = slices.Insert(slices.Delete(p.Children, at, at+1), at, ids...)
+	return tx.PutJob(p)
 }
 
 // pieceFiles is a piece's inputs: the common ones and its own stored files,

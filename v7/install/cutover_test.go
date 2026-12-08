@@ -182,6 +182,16 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 		t.Fatalf("installed onto an import missing a sealed file: exit %d %s", code, errOut.String())
 	}
 	os.Rename(copied+".gone", copied)
+	// So does a copied file damaged in place at the same size. The copy is a
+	// hard link to r6.77's store, so the damage is written to a fresh inode.
+	os.Remove(copied)
+	os.WriteFile(copied, []byte("blub"), 0o600)
+	errOut.Reset()
+	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), blob.SHA256) {
+		t.Fatalf("installed onto an import whose sealed file changed at the same size: exit %d %s", code, errOut.String())
+	}
+	os.Remove(copied)
+	os.WriteFile(copied, []byte("blob"), 0o600)
 	sealed, _ := os.ReadFile(staged)
 	os.WriteFile(staged, append(append([]byte{}, sealed...), 0), 0o600)
 	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 {

@@ -95,10 +95,15 @@ svc_start() {
 	process) (cd "$M/$1" && exec python3 -c 'import os,sys; os.setsid(); os.execvp("sh", ["sh", "./run.sh"])') </dev/null >>"$M/$1/service.log" 2>&1 & ;;
 	esac
 }
+# svc_active ROLE: the role's service has a live process. A unit manager
+# keeps a job loaded after its process exits (launchd answers print for a
+# loaded job whatever its state), so it takes the running state and a PID.
 svc_active() {
 	case $(kind) in
-	systemd) systemctl --user is-active --quiet "$(unitname "$1")" ;;
-	launchd) launchctl print "gui/$(id -u)/$(unitname "$1")" >/dev/null 2>&1 ;;
+	systemd) systemctl --user show -p ActiveState -p SubState -p MainPID "$(unitname "$1")" 2>/dev/null |
+		awk -F= '$1=="ActiveState"{a=$2} $1=="SubState"{s=$2} $1=="MainPID"{p=$2} END{exit !(a=="active" && s=="running" && p+0>0)}' ;;
+	launchd) launchctl print "gui/$(id -u)/$(unitname "$1")" 2>/dev/null |
+		awk -F' = ' '/^\tstate = /{s=$2} /^\tpid = /{p=$2} END{exit !(s=="running" && p+0>0)}' ;;
 	process) pgrep -f "$M/$1/myce" >/dev/null 2>&1 ;;
 	esac
 }
@@ -213,10 +218,10 @@ with open(os.path.join(e, "blobs.txt"), "w") as out:
         size = os.lstat(os.path.join(src, name)).st_size
         out.write(f"{name} {size}\n")
         with open(os.path.join(e, "files", "blobs", name), "wb") as f:
-            f.truncate(size)  # sparse stand-in: the export reads no blob bytes
+            f.truncate(size)  # sparse stand-in; the export reads frozen bundles from the store itself
 PY
 	at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-	(cd "$e" && MYCE_EXPORT_DIR=$e MYCE_EXPORT_AT=$at MYCE_EXPORT_BLOBS=$e/blobs.txt "$S/export" -test.run '^TestV7Export$' -test.timeout 60m >"$e/export.log" 2>&1) ||
+	(cd "$e" && MYCE_EXPORT_DIR=$e MYCE_EXPORT_AT=$at MYCE_EXPORT_BLOBS=$e/blobs.txt MYCE_EXPORT_STORE=$files "$S/export" -test.run '^TestV7Export$' -test.timeout 60m >"$e/export.log" 2>&1) ||
 		{ tail -20 "$e/export.log" >&2; return 1; }
 	t2=$(date +%s)
 	set +e
@@ -385,12 +390,14 @@ for jid, old in rows:
         j = json.loads(r.stdout); j = j.get("job", j); got = j.get("state")
     except Exception:
         got = None
-    want = {"running": "queued", "stopping": "queued"}.get(old, old)
-    # Placement is back on, so a carried queued job may already have
-    # started, be saving, or have finished.
-    ok = got is not None and (got == want or (want == "queued" and got in ("queued", "running", "stopping", "succeeded")))
+    # Placement is back on and every carried job is unfinished, so each may
+    # already have started, be saving, have finished in any terminal state,
+    # or have been paused, resumed or cancelled (by an operator, its parent or
+    # its upstream). Every v7 state is one it can reach; what verify proves is
+    # that the job is there under its r6.77 ID.
+    ok = got in ("queued", "running", "stopping", "paused", "succeeded", "failed", "cancelled")
     bad += not ok
-    mark = "ok" if ok else ("MISSING" if got is None else "CHANGED")
+    mark = "ok" if ok else ("MISSING" if got is None else "UNKNOWN STATE")
     print(f"  {jid} r6.77={old} v7={got} {mark}")
 print(f"jobs verified: {len(rows) - bad}/{len(rows)}")
 sys.exit(1 if bad else 0)

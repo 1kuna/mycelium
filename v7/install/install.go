@@ -387,7 +387,9 @@ func (h queuedHost) carry(n *contract.NodeConfig, set func(string) bool) {
 
 // imported checks the cutover import's evidence for db (cutover.Seal): it
 // exists, names db's exact bytes, and every file it names is still in the
-// store beside db at its size.
+// store beside db with the content it was sealed with. A file damaged in
+// place keeps its size, so each is hashed again: install re-reads the copied
+// store once, about as long as the import's own file verification took.
 func imported(db string) error {
 	data, err := os.ReadFile(contract.ImportMarker(db))
 	if err != nil {
@@ -397,17 +399,11 @@ func imported(db string) error {
 	if err := json.Unmarshal(data, &e); err != nil {
 		return fmt.Errorf("import evidence unreadable: %w", err)
 	}
-	f, err := os.Open(db)
+	sum, size, err := fileSum(db)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	h := sha256.New()
-	size, err := io.Copy(h, f)
-	if err != nil {
-		return err
-	}
-	if size != e.DBSize || hex.EncodeToString(h.Sum(nil)) != e.DBSHA256 {
+	if size != e.DBSize || sum != e.DBSHA256 {
 		return errors.New("the database is not the one the import sealed")
 	}
 	blobs := filepath.Join(filepath.Dir(db), "blobs")
@@ -415,12 +411,24 @@ func imported(db string) error {
 		if len(f.SHA256) < 2 || filepath.Base(f.SHA256) != f.SHA256 {
 			return errors.New("import evidence unreadable: bad file name")
 		}
-		info, err := os.Stat(filepath.Join(blobs, f.SHA256[:2], f.SHA256))
-		if err != nil || info.Size() != f.SizeBytes {
+		sum, size, err := fileSum(filepath.Join(blobs, f.SHA256[:2], f.SHA256))
+		if err != nil || size != f.SizeBytes || sum != f.SHA256 {
 			return fmt.Errorf("file %s the import sealed is missing or changed in %s", f.SHA256, blobs)
 		}
 	}
 	return nil
+}
+
+// fileSum is a file's SHA-256 and size.
+func fileSum(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return hex.EncodeToString(h.Sum(nil)), n, err
 }
 
 // dropInEnv is the value r6.77's queue took from the environment variable
