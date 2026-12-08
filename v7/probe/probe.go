@@ -23,7 +23,7 @@ import (
 // Local is the prober for this machine.
 func Local(cfg contract.NodeConfig) contract.Prober {
 	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pools: map[string]*poolHistory{}}
-	p.cpu.busy, p.cpu.total, _ = readCPU() // the first sample's base
+	p.cpu.base.busy, p.cpu.base.total, _ = readCPU() // the first sample's base
 	go p.watch()
 	return p
 }
@@ -35,7 +35,7 @@ type local struct {
 	mu       sync.Mutex
 	inv      *contract.Inventory
 	pools    map[string]*poolHistory
-	cpu      cpuTicks
+	cpu      cpuMeter
 	lastAt   time.Time
 	owner    pauses
 	here     bool
@@ -171,10 +171,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 		interval = 0
 	}
 	p.lastAt = now
-	if d := (cpuTicks{busy, all}).since(p.cpu); d >= 0 {
-		s.FreeCPUs = float64(inv.LogicalCPUs) * d
-	}
-	p.cpu = cpuTicks{busy, all}
+	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
 
 	contained := inv.Containment == "cgroup-v2" && !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.Unified && d.Platform == "cuda" })
 	ramCap := total
@@ -225,12 +222,26 @@ func presence(cfg contract.NodeConfig, chassis string) contract.OwnerPresence {
 
 type cpuTicks struct{ busy, total uint64 }
 
-// since is the idle fraction between two readings, or -1 without a base.
-func (c cpuTicks) since(prev cpuTicks) float64 {
-	if prev.total == 0 || c.total <= prev.total {
-		return -1
+// cpuMeter turns cumulative tick counters into the idle fraction of the
+// latest measured interval.
+type cpuMeter struct {
+	base cpuTicks // the reading the next interval is measured from
+	last float64  // idle fraction of the last measured interval
+}
+
+// idle folds in a reading. Counters that haven't advanced since the base
+// measured no interval: the base stays, so the next reading spans the whole
+// gap, and the last measured fraction stands. Counters that went backwards
+// (a reset) start a new base.
+func (m *cpuMeter) idle(now cpuTicks) float64 {
+	switch {
+	case m.base.total == 0 || now.total < m.base.total || now.busy < m.base.busy:
+		m.base = now
+	case now.total > m.base.total:
+		m.last = 1 - float64(now.busy-m.base.busy)/float64(now.total-m.base.total)
+		m.base = now
 	}
-	return 1 - float64(c.busy-prev.busy)/float64(c.total-prev.total)
+	return m.last
 }
 
 // watch is the probe's own loop for what must not wait for the worker's

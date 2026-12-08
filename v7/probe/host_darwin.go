@@ -27,16 +27,27 @@ static int myce_memory(unsigned long long *avail) {
 	return 0;
 }
 
+// CPU ticks summed over the per-core counters. The host-wide
+// HOST_CPU_LOAD_INFO total is a cached aggregate that stays flat for most
+// sub-second intervals; the per-core counters advance with every tick.
 static int myce_cpu(unsigned long long *busy, unsigned long long *total) {
+	natural_t cpus = 0;
+	processor_info_array_t info;
+	mach_msg_type_number_t n = 0;
 	mach_port_t host = mach_host_self();
-	host_cpu_load_info_data_t load;
-	mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
-	kern_return_t r = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&load, &n);
+	kern_return_t r = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpus, &info, &n);
 	mach_port_deallocate(mach_task_self(), host);
 	if (r != KERN_SUCCESS) return -1;
-	unsigned int *t = load.cpu_ticks;
-	*busy = (unsigned long long)t[CPU_STATE_USER] + t[CPU_STATE_SYSTEM] + t[CPU_STATE_NICE];
-	*total = *busy + t[CPU_STATE_IDLE];
+	processor_cpu_load_info_t load = (processor_cpu_load_info_t)info;
+	unsigned long long b = 0, idle = 0;
+	for (natural_t i = 0; i < cpus; i++) {
+		unsigned int *t = load[i].cpu_ticks;
+		b += (unsigned long long)t[CPU_STATE_USER] + t[CPU_STATE_SYSTEM] + t[CPU_STATE_NICE];
+		idle += t[CPU_STATE_IDLE];
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)info, n * sizeof(integer_t));
+	*busy = b;
+	*total = b + idle;
 	return 0;
 }
 

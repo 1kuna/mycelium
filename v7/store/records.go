@@ -218,6 +218,28 @@ func (t *Tx) Jobs(where string, args []any, fn func(*Job) error) error {
 	})
 }
 
+// FinishedJobs calls fn with the ID and finish time (Unix nanoseconds) of up
+// to limit jobs that finished after (after, afterID) and before before, in
+// that order. It walks the finished-time index, so it reads only those rows.
+func (t *Tx) FinishedJobs(after int64, afterID string, before int64, limit int, fn func(id string, finished int64) error) error {
+	rows, err := t.tx.Query(`SELECT id, finished FROM jobs WHERE (finished, id) > (?, ?) AND finished < ? ORDER BY finished, id LIMIT ?`, after, afterID, before, limit)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var at int64
+		if err := rows.Scan(&id, &at); err != nil {
+			return err
+		}
+		if err := fn(id, at); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 func (t *Tx) PutAttempt(a *Attempt) error {
 	return t.Put(Attempts, AttemptID(a.Ref), a, a.Ref.Job, live(a.Live()))
 }

@@ -106,31 +106,35 @@ func (q *Queue) release(j *store.Job) string {
 // Pause pauses a queued job, or with Yield stops a running one through the
 // save path and pauses it once its attempt ends.
 func (q *Queue) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
+	return q.replied(q.pauseJob(id, r))
+}
+
+func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (string, error) {
 	if strings.TrimSpace(r.Reason) == "" {
-		return contract.Job{}, fieldErr("job_pause_invalid", "reason", "pause requires a reason")
+		return "", fieldErr("job_pause_invalid", "reason", "pause requires a reason")
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	j, err := q.find(id)
 	if err != nil {
-		return contract.Job{}, err
+		return "", err
 	}
 	now := q.clock.Now()
 	switch {
 	case j.State.Terminal() || j.CancelledAt != nil:
-		return contract.Job{}, apiErr(409, "job_pause_conflict", "only queued jobs can pause")
+		return "", apiErr(409, "job_pause_conflict", "only queued jobs can pause")
 	case r.Project != "" && r.Project != j.Spec.Project:
-		return contract.Job{}, apiErr(403, "job_project_mismatch", "job belongs to another project")
+		return "", apiErr(403, "job_project_mismatch", "job belongs to another project")
 	case r.Yield && (r.Project == "" || r.IfAttempt == nil):
-		return contract.Job{}, fieldErr("job_pause_invalid", "yield", "yield requires project and if_attempt")
+		return "", fieldErr("job_pause_invalid", "yield", "yield requires project and if_attempt")
 	case r.IfAttempt != nil && *r.IfAttempt != j.Attempt:
-		return contract.Job{}, contract.ErrStale
+		return "", contract.ErrStale
 	case r.Until != nil && !r.Until.After(now):
-		return contract.Job{}, fieldErr("job_pause_invalid", "until", "until must be a future absolute time")
+		return "", fieldErr("job_pause_invalid", "until", "until must be a future absolute time")
 	case j.State != contract.StateQueued && !(r.Yield && (j.State == contract.StateRunning || j.State == contract.StateStopping)):
-		return contract.Job{}, apiErr(409, "job_pause_conflict", "only queued jobs can pause; use --yield to stop a running job")
+		return "", apiErr(409, "job_pause_conflict", "only queued jobs can pause; use --yield to stop a running job")
 	case j.State != contract.StateQueued && !j.Spec.Resumable && !r.ConfirmRestart:
-		return contract.Job{}, apiErr(409, "job_yield_confirmation_required", "non-resumable work loses progress; confirm_restart is required")
+		return "", apiErr(409, "job_yield_confirmation_required", "non-resumable work loses progress; confirm_restart is required")
 	}
 	pause := contract.JobPause{Reason: r.Reason, Until: r.Until}
 	err = q.tx(func(w *txn) error {
@@ -150,9 +154,9 @@ func (q *Queue) Pause(ctx context.Context, id string, r contract.PauseJobRequest
 		return nil
 	})
 	if err != nil {
-		return contract.Job{}, err
+		return "", err
 	}
-	return q.projectID(j.ID), nil
+	return j.ID, nil
 }
 
 func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
@@ -172,20 +176,24 @@ func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
 // Resume resumes a directly paused job at its current pause revision, or
 // reopens a job that failed on infrastructure with a retained checkpoint.
 func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
+	return q.replied(q.resumeJob(id, r))
+}
+
+func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (string, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	j, err := q.find(id)
 	if err != nil {
-		return contract.Job{}, err
+		return "", err
 	}
 	reopen := j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.Checkpoint != nil && j.CancelledAt == nil
 	switch {
 	case j.PauseRevision != r.IfRevision:
-		return contract.Job{}, apiErr(409, "job_pause_revision_conflict", "resume requires the current revision")
+		return "", apiErr(409, "job_pause_revision_conflict", "resume requires the current revision")
 	case reopen && q.release(j) == "pending":
-		return contract.Job{}, apiErr(409, "job_pause_conflict", "resume requires the failed attempt to release first")
+		return "", apiErr(409, "job_pause_conflict", "resume requires the failed attempt to release first")
 	case !reopen && (j.State != contract.StatePaused || j.Pause == nil || j.Pause.Parent != ""):
-		return contract.Job{}, apiErr(409, "job_pause_revision_conflict", "resume requires a direct pause or a recoverable failed checkpoint; pieces resume with their parent")
+		return "", apiErr(409, "job_pause_revision_conflict", "resume requires a direct pause or a recoverable failed checkpoint; pieces resume with their parent")
 	}
 	err = q.tx(func(w *txn) error {
 		wj := w.job(j.ID)
@@ -200,9 +208,9 @@ func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobReque
 		return nil
 	})
 	if err != nil {
-		return contract.Job{}, err
+		return "", err
 	}
-	return q.projectID(j.ID), nil
+	return j.ID, nil
 }
 
 func (q *Queue) resume(w *txn, j *store.Job) {

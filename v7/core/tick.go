@@ -91,8 +91,9 @@ func (q *Queue) tickJobs(w *txn) {
 	}
 }
 
-// prune drops change-log entries and finished jobs' logs past retention.
-// It touches no queue state, so it runs without q.mu, and deletes in short
+// prune drops change-log entries and the logs of jobs that finished before
+// retention. It touches no queue state, so it runs without q.mu, and every
+// statement reads only the rows it deletes through an index, in short
 // transactions: after downtime the backlog is large, and every check-in's
 // commit waits for the writer.
 func (q *Queue) prune() error {
@@ -109,19 +110,77 @@ func (q *Queue) prune() error {
 			break
 		}
 	}
+	return q.pruneLogs(cutoff.UnixNano())
+}
+
+// logCursor is the last finished job, in finish order, whose logs are gone.
+type logCursor struct {
+	Finished int64  `json:"finished"`
+	Job      string `json:"job"`
+}
+
+// logCursorSetting holds the log-pruning cursor, so a pass reads only jobs
+// that finished since the last one and a restart doesn't walk them again.
+const logCursorSetting = "core.logs.pruned"
+
+// pruneLogs removes the logs of jobs that finished before cutoff (Unix
+// nanoseconds). A job's logs are written while it runs, so they go with it
+// once its finish passes retention. Jobs are walked in finish order from
+// the durable cursor; each write deletes at most pruneBatch rows found
+// through the job index, and moves the cursor past the jobs it emptied.
+func (q *Queue) pruneLogs(cutoff int64) error {
+	var cur logCursor
+	if err := q.db.Read(func(tx *store.Tx) error {
+		_, err := tx.Get(store.Settings, logCursorSetting, &cur)
+		return err
+	}); err != nil {
+		return err
+	}
 	for {
-		var n int64
-		_, err := q.db.Write(func(tx *store.Tx) (err error) {
-			n, err = tx.Exec(store.Logs, "n IN (SELECT n FROM logs WHERE at < ? AND job IN (SELECT id FROM jobs WHERE live = 0) ORDER BY n LIMIT ?)",
-				cutoff.UnixNano(), pruneBatch)
+		var next []logCursor
+		if err := q.db.Read(func(tx *store.Tx) error {
+			return tx.FinishedJobs(cur.Finished, cur.Job, cutoff, pruneJobs, func(id string, at int64) error {
+				next = append(next, logCursor{Finished: at, Job: id})
+				return nil
+			})
+		}); err != nil {
 			return err
-		})
-		if err != nil || n < pruneBatch {
-			return err
+		}
+		if len(next) == 0 {
+			return nil
+		}
+		for len(next) > 0 {
+			var emptied int
+			_, err := q.db.Write(func(tx *store.Tx) error {
+				emptied = 0
+				for left := int64(pruneBatch); emptied < len(next) && left > 0; {
+					n, err := tx.Exec(store.Logs, "n IN (SELECT n FROM logs WHERE job = ? LIMIT ?)", next[emptied].Job, left)
+					if err != nil {
+						return err
+					}
+					if left -= n; left > 0 {
+						emptied++ // fewer than asked: the job has none left
+					}
+				}
+				if emptied == 0 {
+					return nil
+				}
+				return tx.Put(store.Settings, logCursorSetting, next[emptied-1])
+			})
+			if err != nil {
+				return err
+			}
+			if emptied > 0 {
+				cur, next = next[emptied-1], next[emptied:]
+			}
 		}
 	}
 }
 
-// pruneBatch is the rows one prune transaction deletes: a check-in's commit
-// waits behind at most one batch.
-const pruneBatch = 1000
+// pruneBatch is the rows one prune transaction deletes, and pruneJobs the
+// finished jobs it looks up: a check-in's commit waits behind at most one
+// such transaction.
+const (
+	pruneBatch = 1000
+	pruneJobs  = 100
+)

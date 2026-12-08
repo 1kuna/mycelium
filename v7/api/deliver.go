@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -39,13 +40,17 @@ const (
 // once per job after its pieces settle; each alert opening and closing is
 // sent once to the hook as JSON on stdin. What was delivered is recorded
 // through queue settings, so a restart resends nothing.
+//
+// Once started, delivery never stops the queue: the event stream resumes
+// from the last sequence it delivered, and a pass that fails is logged and
+// run again with every job it covered.
 func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string, clock contract.Clock) error {
 	if hook != "" {
 		if err := runHook(ctx, hook, nil, "--check"); err != nil {
 			return fmt.Errorf("api: health hook check failed: %w", err)
 		}
 	}
-	d := &deliverer{q: q, hook: hook, dest: parseAllow(allow), clock: clock, jobDue: map[string]time.Time{}, alertDue: map[string]time.Time{}}
+	d := &deliverer{q: q, hook: hook, dest: parseAllow(allow), clock: clock, jobDue: map[string]time.Time{}, alertDue: map[string]time.Time{}, unsaved: map[string]bool{}}
 	if err := d.load(ctx); err != nil {
 		return err
 	}
@@ -53,61 +58,76 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 	if err != nil {
 		return err
 	}
-	events, err := q.Events(ctx, v.Seq)
+	seq := v.Seq
+	events, err := q.Events(ctx, seq)
 	if err != nil {
 		return err
 	}
-	var all []string
+	var touched []string // jobs changed since the last pass that succeeded
 	for _, j := range v.Jobs {
-		all = append(all, j.ID)
+		touched = append(touched, j.ID)
 	}
-	if err := d.pass(ctx, v, all); err != nil {
-		if ctx.Err() != nil {
-			return nil // stopped mid-pass: what was delivered is recorded
-		}
-		return err
-	}
+	owed := true
+	var redo time.Time // a failed pass runs again then
 	for {
-		var retry <-chan time.Time
-		if at, ok := d.next(); ok {
-			retry = clock.After(at.Sub(clock.Now()))
+		if owed {
+			err := d.reconcile(ctx, touched)
+			if ctx.Err() != nil {
+				return nil // stopped mid-pass: what was delivered is recorded
+			}
+			if err != nil {
+				log.Printf("api: delivery pass failed, retrying: %v", err)
+				redo = clock.Now().Add(retryBase)
+			} else {
+				touched, owed, redo = nil, false, time.Time{}
+			}
 		}
-		var touched []string
+		at, ok := d.next()
+		if !redo.IsZero() && (!ok || redo.Before(at)) {
+			at, ok = redo, true
+		}
+		var wake <-chan time.Time
+		if ok {
+			wake = clock.After(at.Sub(clock.Now()))
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-retry:
-		case e, ok := <-events:
-			for open := true; ok && open; {
+		case <-wake:
+			owed = true
+		case e, open := <-events:
+			for open {
+				seq = max(seq, e.Seq)
 				if e.Kind == "job" && e.Job != "" {
 					touched = append(touched, e.Job)
 				}
 				select {
-				case e, ok = <-events:
+				case e, open = <-events:
+					continue
 				default:
-					open = false
 				}
+				break
 			}
-			if !ok {
+			if !open {
 				if ctx.Err() != nil {
 					return nil
 				}
-				return errors.New("api: queue event stream ended")
+				if events, err = q.Events(ctx, seq); err != nil {
+					return err // the queue closed
+				}
 			}
-		}
-		if v, err = q.View(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		if err := d.pass(ctx, v, touched); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
+			owed = true
 		}
 	}
+}
+
+// reconcile reads the queue and runs one pass over the touched jobs.
+func (d *deliverer) reconcile(ctx context.Context, touched []string) error {
+	v, err := d.q.View(ctx)
+	if err != nil {
+		return err
+	}
+	return d.pass(ctx, v, touched)
 }
 
 type deliverer struct {
@@ -120,6 +140,7 @@ type deliverer struct {
 	jobDue   map[string]time.Time    // job ID -> earliest retry; absent = now
 	alertDue map[string]time.Time    // alert key -> earliest retry; absent = now
 	parked   []string                // jobs out of attempts, waiting for their receiver to change
+	unsaved  map[string]bool         // setting key -> its last save failed
 }
 
 type notifyRecord struct {
@@ -165,10 +186,11 @@ func (d *deliverer) load(ctx context.Context) error {
 
 func (d *deliverer) save(ctx context.Context, key string, v any) error {
 	data, err := json.Marshal(v)
-	if err != nil {
-		return err
+	if err == nil {
+		err = d.q.SetSetting(ctx, key, data)
 	}
-	return d.q.SetSetting(ctx, key, data)
+	d.unsaved[key] = err != nil
+	return err
 }
 
 // next is the earliest owed retry.
@@ -237,7 +259,7 @@ func (d *deliverer) webhooks(ctx context.Context, v contract.View, touched []str
 		}
 	}
 	d.parked = slices.DeleteFunc(d.parked, func(id string) bool { _, ok := jobs[id]; return !ok })
-	if changed {
+	if changed || d.unsaved[notifySetting] {
 		return d.save(ctx, notifySetting, d.notify)
 	}
 	return nil
@@ -392,7 +414,7 @@ func (d *deliverer) alerts(ctx context.Context, v contract.View) error {
 		}
 		changed = true
 	}
-	if changed {
+	if changed || d.unsaved[healthSetting] {
 		return d.save(ctx, healthSetting, d.health)
 	}
 	return nil
