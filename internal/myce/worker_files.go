@@ -161,21 +161,14 @@ func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	if root == "" {
 		root = filepath.Join(s.dir, "file-cache")
 	}
-	if w.FileCacheLimit < 0 {
-		return errors.New("file cache retention limit must be nonnegative")
-	}
-	// The configured retention ceiling is separate from admission. Stage
-	// against live disk headroom even on workers with an older fixed setting.
-	w.fileCache = &FileCache{Root: root, automatic: true, Clock: w.Clock, Client: w.Client}
+	w.fileCache = &FileCache{Root: root, Clock: w.Clock, Client: w.Client}
 	w.fileCache.budget = w.diskBudget
 	w.fileCache.diskProbe = w.DiskProbe
-	w.sharedInputs = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "shared-inputs"), Limit: 1, Clock: w.Clock}, automatic: true, Client: w.Client}
+	w.sharedInputs = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "shared-inputs"), Clock: w.Clock}, Client: w.Client}
 	w.sharedInputs.budget = w.diskBudget
 	w.sharedInputs.diskProbe = w.DiskProbe
 	w.sharedInputs.refreshCapacity()
-	// Model snapshots stage against live disk headroom too. A fixed ceiling
-	// the queue can't see refused 65-72 GB snapshots on a host with room (#2829).
-	w.modelSnapshots = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "model-snapshots"), Limit: 1, Clock: w.Clock}, automatic: true, Client: w.Client, modelSnapshots: true}
+	w.modelSnapshots = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "model-snapshots"), Clock: w.Clock}, Client: w.Client, modelSnapshots: true}
 	w.modelSnapshots.budget = w.diskBudget
 	w.modelSnapshots.diskProbe = w.DiskProbe
 	if err := w.modelSnapshots.cache.init(); err != nil {

@@ -306,7 +306,7 @@ func runtimeErrorFor(operation string, err error) error {
 		switch c.Staging.Error {
 		case "timeout":
 			c.Class = "timeout"
-		case "cache_space", "cache_limit":
+		case "cache_space":
 			c.Class = "resource_limit"
 		case "blob_missing", "blob_expired":
 			c.Class = "input_unavailable"

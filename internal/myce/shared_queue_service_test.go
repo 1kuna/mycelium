@@ -222,7 +222,7 @@ func TestSharedQueueMemberServiceRemoteAuthority(t *testing.T) {
 	authority := pg.authority(t)
 	dir := t.TempDir()
 	single := filepath.Join(dir, "single", "queue.db")
-	q, err := Open(single, filepath.Join(dir, "checkpoints"), RealClock{}, WithFileStore(filepath.Join(dir, "files"), 1<<30, true))
+	q, err := Open(single, filepath.Join(dir, "checkpoints"), RealClock{}, WithFileStore(filepath.Join(dir, "files"), true))
 	if err != nil {
 		t.Fatal(err)
 	}

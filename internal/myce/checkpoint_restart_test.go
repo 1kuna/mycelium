@@ -20,7 +20,7 @@ import (
 func TestLocalFilesRestoreSurvivesQueueRestart(t *testing.T) {
 	clock := &fakeClock{now: time.Now()}
 	q, err := Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), clock,
-		WithCheckpointAvailability(func() bool { return true }), WithFileStore(t.TempDir(), 128<<20, true))
+		WithCheckpointAvailability(func() bool { return true }), WithFileStore(t.TempDir(), true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestLocalFilesRestoreSurvivesQueueRestart(t *testing.T) {
 func TestLocalFilesPublicationSurvivesQueueRestart(t *testing.T) {
 	clock := &fakeClock{now: time.Now()}
 	q, err := Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), clock,
-		WithCheckpointAvailability(func() bool { return true }), WithFileStore(t.TempDir(), 128<<20, true))
+		WithCheckpointAvailability(func() bool { return true }), WithFileStore(t.TempDir(), true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +277,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 			localFiles := kind != "legacy-migration"
 			var save FileCheckpoint
 			if localFiles {
-				if err := q.ConfigureFileStore(t.TempDir(), 128<<20, true); err != nil {
+				if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 					t.Fatal(err)
 				}
 				save = writeFileGeneration(t, j, 1)

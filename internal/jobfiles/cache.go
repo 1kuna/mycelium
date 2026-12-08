@@ -20,7 +20,6 @@ type Cache struct {
 	Verify   func(context.Context, Ref) error
 	Download func(context.Context, Ref, string) error
 	Reserve  func(context.Context, string, int64) (func(), error)
-	Budget   func(used int64) (limit, free int64, err error)
 	Measure  func(context.Context, string) func(error)
 	Count    func(context.Context, string)
 }
@@ -103,7 +102,7 @@ func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
 	}
 	defer releaseDownload()
 	finish = c.measure(ctx, "cache_eviction")
-	err = c.withAdmission(ctx, func() error { return c.admit(ctx, ref) })
+	err = c.withAdmission(ctx, func() error { return c.admit(ref) })
 	finish(err)
 	if err != nil {
 		return err
@@ -119,12 +118,7 @@ func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
 				err = os.Rename(partial, filepath.Join(c.Dir, ref.SHA256))
 			}
 		}
-		reservation := c.reservation(ref.SHA256)
-		removed := os.Remove(reservation)
-		if errors.Is(removed, os.ErrNotExist) {
-			removed = nil
-		}
-		return errors.Join(err, removed)
+		return err
 	})
 	if err := errors.Join(downloadErr, publishErr); err != nil {
 		finish(err)

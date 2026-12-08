@@ -6,7 +6,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"sync"
 	"syscall"
@@ -108,7 +107,10 @@ type diskBudgetCandidate struct {
 	path  string
 	used  time.Time
 	class diskCacheClass
-	evict func(context.Context, diskCacheEviction) (bool, error)
+	// need reads who needs the entry next. Nil means nobody does. It only
+	// orders eviction: evict alone decides whether the entry is in use now.
+	need  func(context.Context) (diskNeed, error)
+	evict func(context.Context) (bool, error)
 	// Files have a cheap allocation estimate, trees are measured on demand.
 	bytes uint64
 	tree  bool
@@ -124,21 +126,42 @@ const (
 	preparedDiskCache                  // An installed environment requires a complete rebuild.
 )
 
-// pressureEviction frees disk for the sweep or a write. budgetEviction is a
-// cache's own size limit at admission: it also honours durable attempt pins
-// and asks the queue before removing a recently used entry.
-type diskCacheEviction uint8
+// diskNeed is who needs a cache entry next, lowest evicted first: nobody,
+// queued work, then production work or a production-qualified extension.
+// Paused, superseded and finished jobs need nothing. Work using an entry
+// right now is not a need: the entry's own locks and the queue's custody
+// check refuse its eviction.
+type diskNeed uint8
 
 const (
-	pressureEviction diskCacheEviction = iota
-	budgetEviction
+	diskNeedNone diskNeed = iota
+	diskNeedQueued
+	diskNeedProduction
+	diskNeedUnknown // A failed read: the entry stays.
 )
 
-func (mode diskCacheEviction) lock(cache *EnvironmentCache, key string) (func(), error) {
-	return mode.lockKind(cache, key, syscall.LOCK_EX)
+func parseDiskNeed(s string) diskNeed {
+	switch s {
+	case "queued":
+		return diskNeedQueued
+	case "production":
+		return diskNeedProduction
+	}
+	return diskNeedNone
 }
 
-func (mode diskCacheEviction) lockKind(cache *EnvironmentCache, key string, kind int) (func(), error) {
+func (n diskNeed) String() string {
+	switch n {
+	case diskNeedQueued:
+		return "queued"
+	case diskNeedProduction:
+		return "production"
+	}
+	return ""
+}
+
+// cacheLock takes a cache lock without waiting; nil means someone holds it.
+func cacheLock(cache *EnvironmentCache, key string, kind int) (func(), error) {
 	lock, err := cache.tryLockFile(key, os.O_CREATE|os.O_RDWR, kind)
 	if err != nil || lock == nil {
 		return nil, err
@@ -336,20 +359,21 @@ type evictionRequest struct {
 	// While free space is below hard, a second pass removes caches without
 	// the cap, package caches included. Zero, or more than the volume, skips it.
 	hard uint64
-	// Retained failures, oldest first, follow every rebuildable cache in the
-	// first pass, so one is taken only when the caches can't cover the
-	// shortfall. Only the floor sweep passes them.
+	// Retained failures, oldest first, follow every cache nobody needs, so
+	// one is taken only when those can't cover the shortfall. Only the sweep
+	// has them; a writer's admission frees caches alone.
 	last []diskBudgetCandidate
 	// A whole entry may supply the final increment past the cap.
 	whole bool
 }
 
 // free is the one eviction pass. It removes disposable bytes on one volume:
-// every cache on that volume, cheapest to rebuild first and least recently
-// used within a class, then req.last. Each candidate rechecks its own locks,
-// references before removal; anything unknown stays. A
-// first pass that cannot reach its target waits a minute before inventorying
-// the same volume's caches again for the same or a smaller target.
+// every cache on that volume, ordered by who needs it next (diskNeed), then
+// cheapest to rebuild, then least recently used; req.last follows the
+// caches nobody needs. Each candidate rechecks its own locks and references
+// before removal; anything unknown stays. A first pass that cannot reach its
+// target waits a minute before inventorying the same volume's caches again
+// for the same or a smaller target.
 func (b *workerDiskBudget) free(ctx context.Context, volume, path string, req evictionRequest) error {
 	r, err := b.probe(path)
 	if err != nil {
@@ -400,8 +424,9 @@ func (b *workerDiskBudget) free(ctx context.Context, volume, path string, req ev
 	candidates, close := b.evictionCandidates(ctx, volume)
 	defer close()
 	sortDiskCandidates(candidates)
+	candidates = append(candidates, req.last...)
 	if targetShort {
-		err = evictDiskCandidates(ctx, append(slices.Clip(candidates), req.last...), reached(req.target), roundDiskShortfall(req.target-r.FreeBytes, r.BlockBytes), req.whole)
+		err = evictDiskCandidates(ctx, candidates, reached(req.target), roundDiskShortfall(req.target-r.FreeBytes, r.BlockBytes), req.whole)
 		ok, probeErr := reached(req.target)()
 		b.mu.Lock()
 		if ok || probeErr != nil {
@@ -462,40 +487,59 @@ func sortDiskCandidates(candidates []diskBudgetCandidate) {
 	})
 }
 
-// Free space is rechecked between removals. With a measured shortfall
-// (limit > 0) the pass removes at most that many allocated bytes, skips
-// package-manager pruning, which has no size, and takes an entry larger
-// than what remains only when wholeEntries allows the final increment.
+// Free space is rechecked between removals. Candidates go in need order:
+// every entry nobody needs, then those queued work needs, then production's,
+// each tier in the given order. With a measured shortfall (limit > 0) the pass
+// removes at most that many allocated bytes, skips package-manager pruning,
+// which has no size, and takes an entry larger than what remains only when
+// wholeEntries allows the final increment.
 func evictDiskCandidates(ctx context.Context, candidates []diskBudgetCandidate, enough func() (bool, error), limit uint64, wholeEntries bool) error {
 	bounded := limit > 0
-	for _, candidate := range candidates {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if ok, err := enough(); ok || err != nil {
-			return err
-		}
-		bytes := candidate.bytes
-		if bounded {
-			if candidate.bulk {
+	needs := make([]diskNeed, len(candidates))
+	known := make([]bool, len(candidates))
+	for tier := diskNeedNone; tier < diskNeedUnknown; tier++ {
+		for i, candidate := range candidates {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if ok, err := enough(); ok || err != nil {
+				return err
+			}
+			if !known[i] {
+				known[i] = true
+				if candidate.need != nil {
+					if n, err := candidate.need(ctx); err != nil {
+						needs[i] = diskNeedUnknown
+					} else {
+						needs[i] = n
+					}
+				}
+			}
+			if needs[i] != tier {
 				continue
 			}
-			if candidate.tree {
-				n, err := cacheEntryAllocation(ctx, candidate.path)
-				if err != nil {
+			bytes := candidate.bytes
+			if bounded {
+				if candidate.bulk {
 					continue
 				}
-				bytes = uint64(n)
+				if candidate.tree {
+					n, err := cacheEntryAllocation(ctx, candidate.path)
+					if err != nil {
+						continue
+					}
+					bytes = uint64(n)
+				}
+				if bytes == 0 || !wholeEntries && bytes > limit {
+					continue
+				}
 			}
-			if bytes == 0 || !wholeEntries && bytes > limit {
-				continue
-			}
-		}
-		removed, _ := candidate.evict(ctx, pressureEviction)
-		if bounded && removed {
-			limit -= min(bytes, limit)
-			if limit == 0 {
-				return nil
+			removed, _ := candidate.evict(ctx)
+			if bounded && removed {
+				limit -= min(bytes, limit)
+				if limit == 0 {
+					return nil
+				}
 			}
 		}
 	}

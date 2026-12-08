@@ -21,7 +21,6 @@ func extensionCommand(args []string) error {
 	f := flag.NewFlagSet("extension "+args[0], flag.ContinueOnError)
 	root := f.String("root", myce.DefaultExtensionRoot(), "local extension library and download cache (default: installed worker root, then user cache)")
 	environmentRoot := f.String("environment-cache", "", "existing local environment cache for variant checks (default: installed worker cache)")
-	environmentLimit := f.Int64("environment-cache-bytes", 0, "environment cache bytes (omitted: auto-size from cache disk)")
 	auth := authorityFlags(f)
 	reserve := f.Bool("reserve", false, "reserve the target device (CPU check: host) until each check is terminal and physically released")
 	reserveOwner := f.String("owner", "", "reservation owner attribution (default: OS username)")
@@ -107,7 +106,7 @@ func extensionCommand(args []string) error {
 		}
 		reports, err := myce.CheckInstalledExtension(ctx, client, myce.InstalledExtensionCheck{
 			Root: session.Root, Selector: f.Arg(0), Digest: *digest, Target: target,
-			EnvironmentLimit: *environmentLimit, Timeout: *timeout, Reservation: reservation,
+			Timeout: *timeout, Reservation: reservation,
 		}, os.Stderr)
 		for _, r := range reports {
 			fmt.Println(myce.FormatExtensionReport(r))

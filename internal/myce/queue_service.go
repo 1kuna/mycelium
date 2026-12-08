@@ -17,7 +17,6 @@ import (
 type QueueServiceConfig struct {
 	Address, Database, Checkpoints, Endpoint, Token                                 string
 	FileStore                                                                       string
-	FileStoreBytes, FileStoreProductionReserve                                      int64
 	IdentityDir, DiscoveryListen, DebugListen, HealthNotify                         string
 	ServiceConfigPath, HostConfigPath, ProjectConfigPath                            string
 	ReleaseManifest, ReleaseKey, ReleaseURL, ReleaseCA                              string
@@ -70,7 +69,7 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 	if err != nil {
 		return err
 	}
-	queueOptions := []QueueOption{WithNotifyDestinations(destinations), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, c.FileStoreBytes, !c.NASConfigured), WithHealthStorageDelay(c.HealthStorageDelay), WithCheckpointExpiryGrace(c.CheckpointExpiryGrace)}
+	queueOptions := []QueueOption{WithNotifyDestinations(destinations), WithCheckpointShards(), WithFileStore(c.FileStore, !c.NASConfigured), WithHealthStorageDelay(c.HealthStorageDelay), WithCheckpointExpiryGrace(c.CheckpointExpiryGrace)}
 	// The single queue applies these settings once. A shared member
 	// applies them to the queue that each of its coordinator turns opens.
 	configureQueue := func(ctx context.Context, q *Queue, shared bool) (err error) {
@@ -171,7 +170,7 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 		return serveSharedQueueMember(ctx, SharedQueueMemberConfig{
 			Postgres: c.SharedAuthority, PostgresPasswordFile: c.SharedAuthorityPasswordFile,
 			Database: c.Database, Checkpoints: c.Checkpoints, FileStore: c.FileStore, Token: c.Token, Clock: RealClock{},
-			Endpoint: c.Endpoint, FileStoreBytes: c.FileStoreBytes,
+			Endpoint:  c.Endpoint,
 			Options:   queueOptions,
 			Configure: func(ctx context.Context, q *Queue) error { return configureQueue(ctx, q, true) },
 			// Members never seed an empty authority: cutover imports first.

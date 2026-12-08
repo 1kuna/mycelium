@@ -10,7 +10,7 @@ import (
 
 func retentionClient(t *testing.T, q *Queue) Client {
 	t.Helper()
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 		t.Fatal(err)
 	}
 	api := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())

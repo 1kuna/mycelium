@@ -25,7 +25,7 @@ import (
 func uploadTestServer(t *testing.T) (*Queue, *httptest.Server) {
 	t.Helper()
 	q, _ := fixture(t)
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<30, true); err != nil {
+	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
@@ -75,7 +75,7 @@ func (b uploadBodyGate) Read(p []byte) (int, error) {
 
 func TestReleasedCheckpointPatchCompletesAfterStopGrace(t *testing.T) {
 	q, clock := fixture(t)
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<30, true); err != nil {
+	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 		t.Fatal(err)
 	}
 	m := machine("writer", "fake")
@@ -206,28 +206,33 @@ func TestResumedPatchTakesUploadFromSilentSender(t *testing.T) {
 	}
 }
 
-// Bundle bytes are new store bytes: they pass the same admission as uploads,
-// without the production share.
+// Bundle bytes are new store bytes: they pass the same admission as uploads.
 func TestBundleWriteNeedsStoreRoom(t *testing.T) {
 	q, _ := fixture(t)
-	q.fileStoreProductionReserve = 1 << 10
-	if err := q.ConfigureFileStore(t.TempDir(), 2<<10, true); err != nil {
+	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 		t.Fatal(err)
+	}
+	const total = 1 << 40
+	q.files.diskProbe = func(string) (DiskReading, error) {
+		return DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: jobfiles.DiskFloor(total) + 512}, nil
 	}
 	fits := EnvironmentRecipe{Files: map[string][]byte{"a": bytes.Repeat([]byte{1}, 256)}}
 	if err := q.files.freezeRecipe(&fits, nil); err != nil || fits.FilesRef == nil {
-		t.Fatal("a bundle that fits outside the production share was refused:", err)
+		t.Fatal("a bundle that fits above the disk floor was refused:", err)
 	}
-	reserved := EnvironmentRecipe{Files: map[string][]byte{"b": bytes.Repeat([]byte{2}, 900)}}
+	below := EnvironmentRecipe{Files: map[string][]byte{"b": bytes.Repeat([]byte{2}, 900)}}
 	var refusal *HTTPError
-	if err := q.files.freezeRecipe(&reserved, nil); !errors.As(err, &refusal) || refusal.Code != "file_store_capacity" {
-		t.Fatalf("a bundle reaching into the production share = %v, want file_store_capacity", err)
+	if err := q.files.freezeRecipe(&below, nil); !errors.As(err, &refusal) || refusal.Code != "file_store_capacity" {
+		t.Fatalf("a bundle reaching below the disk floor = %v, want file_store_capacity", err)
 	}
-	if reserved.FilesRef != nil {
+	if below.FilesRef != nil {
 		t.Fatal("a refused bundle got a reference")
 	}
 }
 
+// The disk floor is the store's only number (#2843): any write fits while
+// the volume has room above it, and a refused write, production or not,
+// becomes the co-located worker's disk demand until it fits.
 func TestFileStoreRefusalRequestsDiskReclaim(t *testing.T) {
 	const gib = 1 << 30
 	const total = 1 << 40
@@ -238,15 +243,13 @@ func TestFileStoreRefusalRequestsDiskReclaim(t *testing.T) {
 		target      uint64 // Free bytes above the disk floor, including open uploads.
 		refused     bool
 	}{
-		{name: "reserve blocks ordinary write", class: "experiment", need: gib, target: 18 * gib, refused: true},
-		{name: "production can use reserve", class: "production", need: gib},
+		{name: "ordinary write uses all room above the floor", class: "experiment", need: 7 * gib},
+		{name: "disk blocks ordinary write", class: "experiment", need: 9 * gib, target: 10 * gib, refused: true},
 		{name: "disk blocks production write", class: "production", need: 9 * gib, target: 10 * gib, refused: true},
-		{name: "quota blocks ordinary write", class: "experiment", need: 16 * gib, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q, _ := fixture(t)
-			q.fileStoreProductionReserve = 16 * gib
-			if err := q.ConfigureFileStore(t.TempDir(), 32*gib, true); err != nil {
+			if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 				t.Fatal(err)
 			}
 			var free atomic.Uint64
@@ -283,7 +286,7 @@ func TestFileStoreRefusalRequestsDiskReclaim(t *testing.T) {
 			}
 			if tc.target == 0 {
 				if got := demand(); len(got) != 0 {
-					t.Fatalf("worker got disk demand for a write that disk cleanup cannot help: %+v", got)
+					t.Fatalf("worker got disk demand for a write that fit: %+v", got)
 				}
 				return
 			}
@@ -307,12 +310,12 @@ func TestFileStoreRefusalRequestsDiskReclaim(t *testing.T) {
 	}
 }
 
-// A reopened store counts the bytes it already holds before it admits a
-// write, and a sweep's walk keeps what was placed while it walked.
+// A reopened store counts the bytes it already holds, and a sweep's walk
+// keeps what was placed while it walked.
 func TestStoredBytesCountedFromOpen(t *testing.T) {
 	root := t.TempDir()
 	first, _ := fixture(t)
-	if err := first.ConfigureFileStore(root, 2000, true); err != nil {
+	if err := first.ConfigureFileStore(root, true); err != nil {
 		t.Fatal(err)
 	}
 	held := bytes.Repeat([]byte{3}, 1500)
@@ -320,18 +323,14 @@ func TestStoredBytesCountedFromOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	q, _ := fixture(t)
-	if err := q.ConfigureFileStore(root, 2000, true); err != nil {
+	if err := q.ConfigureFileStore(root, true); err != nil {
 		t.Fatal(err)
 	}
-	var err error
-	var refusal *HTTPError
-	if err := q.files.admit(t.Context(), 600, true); !errors.As(err, &refusal) || refusal.Code != "file_store_capacity" {
-		t.Fatalf("admitting past the limit with 1500 bytes held = %v, want file_store_capacity", err)
-	}
+	<-q.files.counted
 	if got := q.files.capacity().UsedBytes; got != 1500 {
 		t.Fatalf("used bytes after open = %d, want 1500", got)
 	}
-	err = q.files.recount(func() (uint64, error) {
+	err := q.files.recount(func() (uint64, error) {
 		q.files.stored.Add(100) // Placed while the sweep walked.
 		return 1000, nil
 	})

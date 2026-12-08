@@ -100,7 +100,7 @@ func TestSweepReclaimsWhatPlacementRequires(t *testing.T) {
 				var set diskBudgetCandidateSet
 				for i := evicted; i < tc.entries; i++ {
 					set.entries = append(set.entries, diskBudgetCandidate{path: "blob-" + strconv.Itoa(i), used: clock.Now().Add(-time.Hour), bytes: tc.evictable,
-						evict: func(context.Context, diskCacheEviction) (bool, error) {
+						evict: func(context.Context) (bool, error) {
 							evicted++
 							free.Add(tc.evictable)
 							return true, nil
@@ -212,7 +212,7 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	b.add(diskBudgetRoot{name: "data", path: dir})
 	b.add(diskBudgetRoot{name: "files", path: dir, candidates: func(context.Context) (diskBudgetCandidateSet, error) {
 		return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{path: "blob", bytes: 1 << 30,
-			evict: func(context.Context, diskCacheEviction) (bool, error) {
+			evict: func(context.Context) (bool, error) {
 				free += 1 << 30
 				return true, nil
 			}}}}, nil

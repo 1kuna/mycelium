@@ -85,7 +85,7 @@ func TestProductionPreparationYieldsLowerTier(t *testing.T) {
 			release := sync.OnceFunc(func() { close(build) })
 			defer release()
 			rt := environmentRuntime{
-				dir: t.TempDir(), cache: &EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20},
+				dir: t.TempDir(), cache: &EnvironmentCache{Root: t.TempDir()},
 				reports: map[string]EnvironmentReport{},
 				authorize: func(_ context.Context, launch HostLaunch) error {
 					err := q.AuthorizeLaunch(launch)

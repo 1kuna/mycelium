@@ -257,7 +257,7 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 				if err != nil || len(set.entries) != 1 {
 					t.Fatalf("trim candidates: %d, %v", len(set.entries), err)
 				}
-				removed, err := set.entries[0].evict(t.Context(), pressureEviction)
+				removed, err := set.entries[0].evict(t.Context())
 				var want error
 				if tc.reason != "" {
 					want = cacheReclaimBlock(tc.reason)

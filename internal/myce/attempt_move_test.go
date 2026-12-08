@@ -322,7 +322,7 @@ func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
 			}
 			var refs FileManifest
 			if mode != "plain" {
-				if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+				if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 					t.Fatal(err)
 				}
 				client := deliveryClient(t, q)

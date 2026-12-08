@@ -115,8 +115,8 @@ and publication evidence. Use the idle status view for observed slot blockers.
 
 ## File-store capacity refusals
 
-HTTP 507 `file_store_capacity` names the bytes needed and free at refusal
-time, against `--file-store-bytes` and the disk floor. Finished results free
+HTTP 507 `file_store_capacity` names the bytes needed and free above the disk
+floor at refusal time; a worker on the queue's volume frees that room. Finished results free
 their space when their retention ends ([files](files.md#how-long-files-stay));
 a new submission key frees nothing.
 

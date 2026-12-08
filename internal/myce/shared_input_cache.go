@@ -14,7 +14,6 @@ import (
 type SharedInputCache struct {
 	budget                 *workerDiskBudget
 	cache                  EnvironmentCache
-	automatic              bool
 	readNAS                func(*os.File, []byte) (int, error)
 	diskProbe              func(string) (DiskReading, error)
 	modelSnapshots         bool

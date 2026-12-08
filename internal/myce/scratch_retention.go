@@ -299,13 +299,13 @@ func (c *attemptFilesCollector) record(dir cleanupDir, name, reason string) (int
 	return bytes, err
 }
 
-// retainedCandidate lets the sweep shrink file retention when the disk is
-// below its floor: the folder is a finished, released attempt that only a
-// positive retention window keeps. Its age is when the job finished, so the
+// retainedCandidate lets any disk demand shrink file retention once no
+// rebuildable cache nobody needs is left: the folder is a finished, released
+// attempt that only a positive retention window keeps. Its age is when the job finished, so the
 // oldest failure goes first whatever its window.
 func (c *attemptFilesCollector) retainedCandidate(folder, id, name string, finished time.Time, bytes int64) diskBudgetCandidate {
 	return diskBudgetCandidate{path: filepath.Join(c.dir, folder, id, name), used: finished, bytes: uint64(max(0, bytes)),
-		evict: func(context.Context, diskCacheEviction) (bool, error) {
+		evict: func(context.Context) (bool, error) {
 			removed, err := removeRetainedAttemptFiles(c.dir, folder, id, name, c.mountPoints, func() (bool, error) {
 				d, err := c.fresh(id, name)
 				return err == nil && (d.Reclaim || d.Reason == "file_retention" && d.RetainedSince != nil), err

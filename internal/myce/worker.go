@@ -87,7 +87,6 @@ type Worker struct {
 	awake          *workerAwake
 	availability   *availabilityMonitor
 	FileCacheRoot  string
-	FileCacheLimit int64
 	fileCache      *FileCache
 	sharedInputs   *SharedInputCache
 	modelSnapshots *SharedInputCache
@@ -138,9 +137,7 @@ type Worker struct {
 	DeviceBinding         string
 	EnvironmentSourceRoot string
 	EnvironmentRoot       string
-	EnvironmentLimit      int64
 	environmentCache      *EnvironmentCache
-	environmentSizeLimit  func(string) (int64, error) // Test seam for cache filesystem headroom.
 	CacheRoot, ModelRoot  string
 	// Operator-owned local runtime/model grants; never derived from run.env.
 	NativeReadRoots        []string
