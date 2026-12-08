@@ -159,6 +159,13 @@ phase_build() {
 		os=${p%/*} arch=${p#*/}
 		cgo=0; [ "$os" = darwin ] && cgo=1 # the macOS probes use IOKit; build on a Mac
 		(cd "$SRC" && GOOS=$os GOARCH=$arch CGO_ENABLED=$cgo go build -trimpath -ldflags "-X main.version=v7-$rev" -o "$WORK/bin/myce-$os-$arch" ./v7/cmd)
+		if [ "$os" = darwin ]; then
+			# macOS Local Network approval follows the signing identifier of the
+			# binary at r6.77's path; the linker's ad-hoc "a.out" loses it.
+			[ -n "${MYCE_DEVELOPER_ID:-}" ] || die "MYCE_DEVELOPER_ID is required to sign the Mac binary"
+			codesign --force --options runtime --timestamp --identifier io.github.1kuna.mycelium --sign "$MYCE_DEVELOPER_ID" "$WORK/bin/myce-$os-$arch"
+			codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier "io.github.1kuna.mycelium"' "$WORK/bin/myce-$os-$arch"
+		fi
 		say "built myce v7-$rev for $os/$arch"
 	done
 	. "$WORK/hosts.env"

@@ -447,6 +447,9 @@ func Upgrade(ctx context.Context, c *client.Client, running, exe string) (versio
 	if err := os.Chmod(next, 0o755); err != nil {
 		return "", err
 	}
+	if err := keepSigningIdentifier(exe, next); err != nil {
+		return "", err
+	}
 	return m.Version, os.Rename(next, exe)
 }
 
