@@ -17,9 +17,17 @@ LOCK_ENV = "GATE_GOCACHE_LOCK_FD"
 
 
 def children(path):
-    with os.scandir(path) as listing:
-        for entry in listing:
-            yield Path(entry.path), entry.stat(follow_symlinks=False)
+    # Go trims its own cache, and builds outside the gate lock may too, so an
+    # entry listed here can be gone by the time it is read: it has no size.
+    try:
+        with os.scandir(path) as listing:
+            for entry in listing:
+                try:
+                    yield Path(entry.path), entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+    except FileNotFoundError:
+        return
 
 
 def inventory(root):
