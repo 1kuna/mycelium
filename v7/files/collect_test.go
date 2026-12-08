@@ -2,9 +2,7 @@ package files
 
 import (
 	"os"
-	"path/filepath"
 	"reflect"
-	"sort"
 	"testing"
 )
 
@@ -58,16 +56,8 @@ func TestCollectOutputContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var names []string
-			for name, path := range got {
-				if path != filepath.Join(dir, filepath.FromSlash(name)) {
-					t.Fatalf("%s -> %s", name, path)
-				}
-				names = append(names, name)
-			}
-			sort.Strings(names)
-			if !reflect.DeepEqual(names, c.want) {
-				t.Fatalf("got %v want %v", names, c.want)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("got %v want %v", got, c.want)
 			}
 		})
 	}

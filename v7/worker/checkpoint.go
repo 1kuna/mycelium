@@ -2,11 +2,8 @@ package worker
 
 import (
 	"encoding/json"
-	"errors"
-	"io"
-	"os"
-	"path/filepath"
 
+	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 )
 
@@ -48,47 +45,35 @@ func (w *worker) restore(a *attempt) (uint64, error) {
 // save after a network split.
 func localCheckpoint(dir string) *contract.FileCheckpoint {
 	var m marker
-	if readSmallJSON(filepath.Join(dir, contract.CheckpointMarker), &m) != nil ||
+	if readSmallJSON(dir, contract.CheckpointMarker, &m) != nil ||
 		m.Protocol != contract.CheckpointProtocolFiles || m.Myce.Generation <= 0 {
 		return nil
 	}
 	var ack struct {
 		Generation int64 `json:"generation"`
 	}
-	if readSmallJSON(filepath.Join(dir, contract.CheckpointAccepted), &ack) == nil && ack.Generation >= m.Myce.Generation {
+	if readSmallJSON(dir, contract.CheckpointAccepted, &ack) == nil && ack.Generation >= m.Myce.Generation {
 		return nil
 	}
 	return &contract.FileCheckpoint{Generation: m.Myce.Generation, Files: m.Myce.Files}
 }
 
 // readProgress reads the job's progress file: {"completed": C, "total": T}.
-func readProgress(path string) (float64, bool) {
+func readProgress(d contract.AttemptDirs) (float64, bool) {
 	var p struct {
 		Completed *float64 `json:"completed"`
 		Total     *float64 `json:"total"`
 	}
-	if readSmallJSON(path, &p) != nil || p.Completed == nil || p.Total == nil || *p.Total <= 0 || *p.Completed < 0 {
+	if readSmallJSON(d.Root, progressName, &p) != nil || p.Completed == nil || p.Total == nil || *p.Total <= 0 || *p.Completed < 0 {
 		return 0, false
 	}
 	return min(*p.Completed / *p.Total, 1), true
 }
 
-// readSmallJSON reads a regular file of at most markerLimit bytes, never
-// following a symlink the job may have planted.
-func readSmallJSON(path string, v any) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() > markerLimit {
-		return errors.New("not a small regular file")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, markerLimit+1))
+// readSmallJSON reads the regular file rel beneath dir, at most
+// markerLimit bytes, through confine: never a symlink the job planted.
+func readSmallJSON(dir, rel string, v any) error {
+	data, err := confine.ReadFile(dir, rel, markerLimit)
 	if err != nil {
 		return err
 	}

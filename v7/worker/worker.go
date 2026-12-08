@@ -42,7 +42,7 @@ type Config struct {
 	Stager   contract.Stager
 	Transfer contract.Transfer
 	Sweeper  contract.Sweeper
-	Collect  func(dir string, outputs map[string]string) (map[string]string, error)
+	Collect  func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher
@@ -362,7 +362,7 @@ func (w *worker) observe(ctx context.Context) {
 	// vanished because the attempt just ended reads as unknown.
 	for i := range read {
 		a := read[i].a
-		read[i].progress, read[i].known = readProgress(progressFile(a.dirs))
+		read[i].progress, read[i].known = readProgress(a.dirs)
 		if a.launch.Resumable {
 			read[i].checkpoint = localCheckpoint(a.dirs.Checkpoint)
 		}

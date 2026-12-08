@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 )
 
@@ -74,23 +75,14 @@ type acceptedRecord struct {
 	Marker     contract.FileRef `json:"marker"`
 }
 
-// readMarker reads and checks the newest generation's marker: at most 1 MiB,
+// parseMarker checks the newest generation's marker bytes: at most 1 MiB,
 // the files protocol, a positive generation, and every file a clean path
 // under generation-N/. Names ending .tmp never count.
-func readMarker(dir string) ([]byte, marker, error) {
+func parseMarker(data []byte) (marker, error) {
 	var m marker
-	f, err := os.Open(filepath.Join(dir, contract.CheckpointMarker))
-	if err != nil {
-		return nil, m, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, markerLimit+1))
-	if err != nil {
-		return nil, m, err
-	}
 	if len(data) > markerLimit || json.Unmarshal(data, &m) != nil || m.Protocol != contract.CheckpointProtocolFiles ||
 		m.Body.Generation <= 0 || len(m.Body.Files) == 0 {
-		return data, m, errInvalidGeneration
+		return m, errInvalidGeneration
 	}
 	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(m.Body.Generation, 10) + "/"
 	for name, ref := range m.Body.Files {
@@ -99,19 +91,25 @@ func readMarker(dir string) ([]byte, marker, error) {
 			continue
 		}
 		if !strings.HasPrefix(name, prefix) || !cleanName(name) || !validRef(ref) {
-			return data, m, errInvalidGeneration
+			return m, errInvalidGeneration
 		}
 	}
-	return data, m, nil
+	return m, nil
 }
 
-var errInvalidGeneration = errors.New("checkpoint generation is invalid")
+var errInvalidGeneration = contract.ErrCheckpointInvalid
+
+// broken: an error that proves the generation can never be published, as
+// opposed to a local read the next try may pass.
+func broken(err error) bool {
+	return errors.Is(err, errInvalidGeneration) || errors.Is(err, os.ErrNotExist) || errors.Is(err, confine.ErrNotRegular)
+}
 
 // Run publishes each newer generation until ctx ends or the queue says the
 // attempt is no longer current (contract.ErrStale), which it returns.
 func (p *publisher) Run(ctx context.Context) error {
 	for {
-		if err := p.publish(ctx); errors.Is(err, contract.ErrStale) {
+		if err := p.publish(ctx, false); errors.Is(err, contract.ErrStale) {
 			return err
 		}
 		select {
@@ -123,50 +121,79 @@ func (p *publisher) Run(ctx context.Context) error {
 }
 
 // Final publishes the newest generation once more after the process exited:
-// a save made on SIGTERM is published here.
+// a save made on SIGTERM is published here. It returns nil once the newest
+// generation is accepted (or there is none), contract.ErrCheckpointInvalid
+// when it can never be, and any other error when a later try may succeed;
+// the generation then stays on disk.
 func (p *publisher) Final(ctx context.Context) error {
 	p.mu.Lock()
 	p.seen = nil
 	p.mu.Unlock()
-	return p.publish(ctx)
+	return p.publish(ctx, true)
 }
 
 // publish sends the newest generation if it is newer than the accepted one.
-// It names the generation in .myce-sending.json before uploading (the
-// helper keeps that generation), uploads every file and the marker, asks the
-// queue to accept it for this attempt, and then writes .myce-accepted.json and
-// retires older generations. A generation newer than the accepted one is
-// never deleted.
-func (p *publisher) publish(ctx context.Context) error {
+// Every file is opened beneath the checkpoint folder through package
+// confine and uploaded from that handle, so a symlink the job plants never
+// sends a file from outside it. While the job runs, publish first names the
+// generation in .myce-sending.json (the helper keeps that generation); it
+// uploads every file and the marker, asks the queue to accept the
+// generation for this attempt, and then writes .myce-accepted.json and
+// retires older generations. After exit (final) no helper is left to
+// retire anything, so the final save is sent without writing a file on a
+// disk the save itself may have filled. A generation newer than the
+// accepted one is never deleted.
+func (p *publisher) publish(ctx context.Context, final bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	info, err := os.Stat(filepath.Join(p.dir, contract.CheckpointMarker))
-	if err != nil {
+	mf, err := confine.Open(p.dir, contract.CheckpointMarker)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
 		return nil // no save yet
+	case errors.Is(err, confine.ErrNotRegular):
+		return errInvalidGeneration
+	case err != nil:
+		return err
+	}
+	defer mf.Close()
+	info, err := mf.Stat()
+	if err != nil {
+		return err
 	}
 	if p.seen != nil && os.SameFile(info, p.seen) && info.ModTime().Equal(p.seen.ModTime()) && info.Size() == p.seen.Size() {
 		return nil
 	}
-	data, m, err := readMarker(p.dir)
-	gen := m.Body.Generation
-	if err != nil || gen <= p.accepted || gen <= p.refused {
-		p.seen = info
-		return err
-	}
-	sending := filepath.Join(p.dir, contract.CheckpointSending)
-	if err := writeAtomic(sending, data); err != nil {
-		return err
-	}
-	markerRef, err := p.t.Put(ctx, sending)
+	data, err := io.ReadAll(io.LimitReader(mf, markerLimit+1))
 	if err != nil {
 		return err
 	}
+	m, err := parseMarker(data)
+	gen := m.Body.Generation
+	if err != nil || gen <= p.accepted || gen <= p.refused {
+		p.seen = info
+		if err == nil && gen > p.accepted {
+			err = errInvalidGeneration // found invalid before
+		}
+		return err
+	}
+	if !final {
+		if err := writeAtomic(filepath.Join(p.dir, contract.CheckpointSending), data); err != nil {
+			return err
+		}
+	}
+	markerRef, err := p.t.Put(ctx, mf)
+	if err != nil {
+		return err
+	}
+	if markerRef != (contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}) {
+		return errors.New("the checkpoint marker changed while it was read") // rewritten in place: read it again
+	}
 	for name, want := range m.Body.Files {
-		got, err := p.t.Put(ctx, filepath.Join(p.dir, filepath.FromSlash(name)))
+		got, err := p.put(ctx, name)
 		if err == nil && got != want {
 			err = errInvalidGeneration
 		}
-		if errors.Is(err, errInvalidGeneration) || errors.Is(err, os.ErrNotExist) {
+		if broken(err) {
 			p.refused, p.seen = gen, info
 			return errInvalidGeneration
 		}
@@ -185,10 +212,25 @@ func (p *publisher) publish(ctx context.Context) error {
 		return errors.New("the queue did not accept the checkpoint")
 	}
 	if err := p.acknowledge(gen, markerRef); err != nil {
-		return err
+		if !final {
+			return err // the running helper waits for the record: write it next poll
+		}
+		// The queue holds the save. The record is for a running helper, and
+		// none runs after exit: a disk too full for it costs nothing.
+		p.accepted = gen
 	}
 	p.seen = info
 	return nil
+}
+
+// put uploads the checkpoint file name, opened beneath the folder.
+func (p *publisher) put(ctx context.Context, name string) (contract.FileRef, error) {
+	f, err := confine.Open(p.dir, name)
+	if err != nil {
+		return contract.FileRef{}, err
+	}
+	defer f.Close()
+	return p.t.Put(ctx, f)
 }
 
 // acknowledge records generation gen as accepted and retires the
@@ -244,8 +286,12 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 			return fail("checkpoint_restore", "invalid", "checkpoint_floor_missing", errInvalidGeneration)
 		}
 		dest := filepath.Join(dir, filepath.FromSlash(name))
-		if got, err := hashFile(dest); err == nil && got == ref {
-			continue
+		if f, err := confine.Open(dir, name); err == nil {
+			got, err := hashReader(f)
+			f.Close()
+			if err == nil && got == ref {
+				continue
+			}
 		}
 		if err := p.t.Get(ctx, ref, dest); err != nil {
 			var api *contract.APIError

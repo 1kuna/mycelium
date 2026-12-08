@@ -200,7 +200,7 @@ func (f *fleet) put(data string) contract.FileRef {
 	if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
 		f.t.Fatal(err)
 	}
-	ref, err := f.c.Put(f.ctx, p)
+	ref, err := f.c.PutPath(f.ctx, p)
 	if err != nil {
 		f.t.Fatal(err)
 	}

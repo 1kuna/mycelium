@@ -202,7 +202,7 @@ func TestPutThenGetResumesAndVerifies(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "in.txt")
 	os.WriteFile(src, []byte("verified bytes"), 0o600)
-	ref, err := c.Put(context.Background(), src)
+	ref, err := c.PutPath(context.Background(), src)
 	if err != nil || len(blobs) != 1 {
 		t.Fatalf("put: %v (%d blobs)", err, len(blobs))
 	}

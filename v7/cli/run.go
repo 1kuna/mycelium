@@ -244,7 +244,7 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 	}
 	uploads := map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
-		ref, err := c.Put(ctx, files[name])
+		ref, err := c.PutPath(ctx, files[name])
 		if err != nil {
 			return nil, fmt.Errorf("upload %s: %w", name, err)
 		}

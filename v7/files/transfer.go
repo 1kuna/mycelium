@@ -193,18 +193,19 @@ func apiError(res *http.Response) error {
 
 // ---- Put ------------------------------------------------------------------
 
-// Put uploads the file at path unless the queue already stores its bytes,
-// resuming from the queue's accepted offset after any cut, and returns the
-// identity the queue verified.
-func (t *transfer) Put(ctx context.Context, path string) (contract.FileRef, error) {
-	ref, err := hashFile(path)
+// Put uploads the open file f, from offset 0, unless the queue already
+// stores its bytes, resuming from the queue's accepted offset after any
+// cut, and returns the identity the queue verified. It reads f only through
+// ReadAt, never by its name.
+func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
+	ref, err := hashReader(f)
 	if err != nil {
 		return ref, err
 	}
 	p := &pace{}
 	accepted := int64(-1)
 	for {
-		offset, err := t.send(ctx, p, path, ref)
+		offset, err := t.send(ctx, p, f, ref)
 		if err == nil {
 			return ref, nil
 		}
@@ -226,7 +227,7 @@ func (t *transfer) Put(ctx context.Context, path string) (contract.FileRef, erro
 
 // send runs one upload attempt and returns the offset the queue had
 // accepted when it began sending.
-func (t *transfer) send(ctx context.Context, p *pace, path string, ref contract.FileRef) (int64, error) {
+func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.FileRef) (int64, error) {
 	if ok, err := t.stored(ctx, p, ref); err != nil || ok {
 		return ref.SizeBytes, err
 	}
@@ -267,15 +268,7 @@ func (t *transfer) send(ctx context.Context, p *pace, path string, ref contract.
 	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
 		return -1, fmt.Errorf("invalid upload offset")
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return offset, err
-	}
-	defer f.Close()
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return offset, err
-	}
-	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.LimitReader(f, ref.SizeBytes-offset), ref.SizeBytes-offset, map[string]string{
+	res, done, err = t.do(ctx, p, http.MethodPatch, uploadsPath+ref.SHA256, io.NewSectionReader(f, offset, ref.SizeBytes-offset), ref.SizeBytes-offset, map[string]string{
 		"Tus-Resumable": tusVersion, "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": tusContent,
 	})
 	if err != nil {

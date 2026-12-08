@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -185,8 +186,13 @@ func hashFile(path string) (contract.FileRef, error) {
 		return contract.FileRef{}, err
 	}
 	defer f.Close()
+	return hashReader(f)
+}
+
+// hashReader returns the identity of f's bytes from offset 0.
+func hashReader(f io.ReaderAt) (contract.FileRef, error) {
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, io.NewSectionReader(f, 0, math.MaxInt64))
 	if err != nil {
 		return contract.FileRef{}, err
 	}

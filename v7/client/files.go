@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,27 +30,38 @@ func Identify(path string) (contract.FileRef, error) {
 		return contract.FileRef{}, err
 	}
 	defer f.Close()
+	return identify(f)
+}
+
+// identify hashes f from offset 0.
+func identify(f io.ReaderAt) (contract.FileRef, error) {
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, io.NewSectionReader(f, 0, math.MaxInt64))
 	return contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, err
 }
 
-// Put uploads a file unless the queue already holds it, resuming from the
-// queue's accepted offset (tus 1.0). The queue verifies size and SHA-256
-// when the last byte arrives; Put then confirms the stored identity.
-func (c *Client) Put(ctx context.Context, path string) (contract.FileRef, error) {
-	ref, err := Identify(path)
+// PutPath uploads the local file at path (Put).
+func (c *Client) PutPath(ctx context.Context, path string) (contract.FileRef, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return contract.FileRef{}, err
+	}
+	defer f.Close()
+	return c.Put(ctx, f)
+}
+
+// Put uploads the open file f, from offset 0, unless the queue already
+// holds it, resuming from the queue's accepted offset (tus 1.0). The queue
+// verifies size and SHA-256 when the last byte arrives; Put then confirms
+// the stored identity.
+func (c *Client) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
+	ref, err := identify(f)
 	if err != nil {
 		return ref, err
 	}
 	if ok, err := c.Has(ctx, ref); ok || err != nil {
 		return ref, err
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ref, err
-	}
-	defer f.Close()
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
 	tus := func(h http.Header) http.Header { h.Set("Tus-Resumable", "1.0.0"); return h }
 	create := request{method: http.MethodPost, path: "/api/files/uploads/", replay: true, header: tus(http.Header{

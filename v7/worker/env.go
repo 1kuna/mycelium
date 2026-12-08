@@ -42,7 +42,9 @@ var threadVariables = strings.Fields(`OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_N
 var fleetVariables = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin}
 
 // progressFile is where a job reports its progress (MYCE_PROGRESS_FILE).
-func progressFile(d contract.AttemptDirs) string { return filepath.Join(d.Root, "progress.json") }
+func progressFile(d contract.AttemptDirs) string { return filepath.Join(d.Root, progressName) }
+
+const progressName = "progress.json"
 
 // baseEnv keeps the allow-listed part of the worker's environment.
 func baseEnv(environ []string) map[string]string {

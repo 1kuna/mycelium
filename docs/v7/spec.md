@@ -532,6 +532,13 @@ status codes and error codes. Specifics a writer can miss:
   `result_expired`.
 - Result names are clean relative paths; a symlink in an output folder, an
   empty folder or an unmatched glob fails the output contract.
+- The worker can read what the job can't (the fleet token among them), so
+  every file it reads on a job's behalf (outputs, `keep_on_failure` files,
+  checkpoint markers and generation files, progress) is opened beneath the
+  job's folder one component at a time with `O_NOFOLLOW` (package
+  `confine`), checked as a regular file on the open handle, and uploaded
+  from that handle. A symlink anywhere on the path, even one swapped in
+  after the listing, is refused.
 
 ### 3.5 Checkpoint contract
 
@@ -549,15 +556,22 @@ The job side is the Python helper
   `{"protocol":"checkpoint-local-files-v1","myce_checkpoint":{"generation":N,"save_seconds":S,"files":{"generation-N/PATH":{"sha256":..,"size_bytes":..}}}}`,
   at most 1 MiB, every path under `generation-N/`. Names ending `.tmp` never
   count.
-- The worker writes `.myce-sending.json` (the marker it is sending) before it
-  uploads, and `.myce-accepted.json`
+- While the job runs, the worker writes `.myce-sending.json` (the marker it
+  is sending) before it uploads, and `.myce-accepted.json`
   (`{"protocol":..,"generation":N,"marker":{"sha256":..,"size_bytes":..}}`)
   after the queue accepts. The helper keeps only the newest, the newest
   accepted and the one being sent; the worker never deletes a generation newer
   than the accepted one.
 - On SIGTERM the job saves at its next safe point and exits; the worker then
   publishes the final generation after exit. A save never waits for the
-  previous upload.
+  previous upload. The final publication writes no new file on the disk
+  the save may have filled: no helper is left to retire generations, so no
+  sending record, and a failed acknowledgement after the queue accepted
+  costs nothing. A result that requeues the job (a planned stop, a host
+  fault) waits for that publication: a local failure keeps the generation,
+  is reported as `checkpoint_publish_pending` and tried again each check-in
+  period, or by the next worker process, and the attempt settles only once
+  the generation is accepted or proven invalid.
 - Acceptance is attempt-specific: the queue accepts a generation only from the
   current attempt, only above the accepted generation, only after every file
   is in the store.
@@ -700,9 +714,10 @@ carries directives. There is no launch-authorization round trip:
    in `Stale`.
 6. Local bookkeeping never decides a result. A file the worker or the
    runtime can't write on its own disk (custody, the exit record, the log
-   cursor, a checkpoint's staging copy) costs at most that record: a
+   cursor, a checkpoint's acknowledgement) costs at most that record: a
    successful command's outputs are still collected and delivered, and only
-   the queue's refusal ends delivery. The runtime takes the command's exit
+   the queue's refusal ends delivery. It never discards work either: a final
+   save a requeued job resumes from is published before the result (§3.5). The runtime takes the command's exit
    from the supervisor's own pipe, or for an adopted tree from the record
    file the supervisor reserved before the job ran. An exit neither holds is
    lost by Mycelium, not the job: the worker reports a host fault

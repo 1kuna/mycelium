@@ -377,14 +377,14 @@ type fakeTransfer struct {
 	refuse error // set: every Put is refused with it
 }
 
-func (t *fakeTransfer) Put(_ context.Context, path string) (contract.FileRef, error) {
+func (t *fakeTransfer) Put(_ context.Context, f *os.File) (contract.FileRef, error) {
 	t.mu.Lock()
 	refuse := t.refuse
 	t.mu.Unlock()
 	if refuse != nil {
 		return contract.FileRef{}, refuse
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<40))
 	if err != nil {
 		return contract.FileRef{}, err
 	}
@@ -408,11 +408,15 @@ func (t *fakeTransfer) Get(_ context.Context, ref contract.FileRef, dest string)
 }
 
 func (t *fakeTransfer) ref(data string) contract.FileRef {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.refLocked(data)
+}
+
+func (t *fakeTransfer) refLocked(data string) contract.FileRef {
 	sum := sha256.Sum256([]byte(data))
 	ref := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
-	t.mu.Lock()
 	t.blobs[ref.SHA256] = []byte(data)
-	t.mu.Unlock()
 	return ref
 }
 
@@ -466,7 +470,8 @@ type harness struct {
 	w       *worker
 	stager  fakeStager
 	environ []string
-	publish func(ref contract.AttemptRef, dir, session string) Publisher // nil: fakePublisher
+	publish func(ref contract.AttemptRef, dir, session string) Publisher  // nil: fakePublisher
+	collect func(dir string, outputs map[string]string) ([]string, error) // nil: files.Collect
 }
 
 func newHarness(t *testing.T) *harness {
@@ -499,6 +504,9 @@ func (h *harness) boot() {
 	}
 	if h.publish != nil {
 		cfg.Publish = h.publish
+	}
+	if h.collect != nil {
+		cfg.Collect = h.collect
 	}
 	w, err := newWorker(cfg)
 	if err != nil {

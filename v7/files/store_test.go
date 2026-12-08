@@ -67,7 +67,7 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	path := t.TempDir() + "/input.bin"
 	writeFile(t, path, data)
 
-	ref, err := tr.Put(context.Background(), path)
+	ref, err := putPath(context.Background(), tr, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
 	}}
 	path := t.TempDir() + "/result.txt"
 	writeFile(t, path, data)
-	got, err := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rival}).Put(context.Background(), path)
+	got, err := putPath(context.Background(), NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rival}), path)
 	if err != nil || got != ref {
 		t.Fatalf("Put = %+v, %v", got, err)
 	}

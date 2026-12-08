@@ -21,11 +21,11 @@ func TestRetentionRemovesOldUnreferencedAndKeepsLiveInputs(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir+"/orphan", []byte("never submitted"))
 	writeFile(t, dir+"/input", []byte("a live job's input"))
-	orphan, err := side.t.Put(ctx, dir+"/orphan")
+	orphan, err := putPath(ctx, side.t, dir+"/orphan")
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := side.t.Put(ctx, dir+"/input")
+	input, err := putPath(ctx, side.t, dir+"/input")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestRetentionRemovesOldUnreferencedAndKeepsLiveInputs(t *testing.T) {
 	if gone, _ := side.store.Expired(ctx, refOf([]byte("never stored"))); gone {
 		t.Fatal("bytes never stored reported expired")
 	}
-	if _, err := side.t.Put(ctx, dir+"/orphan"); err != nil {
+	if _, err := putPath(ctx, side.t, dir+"/orphan"); err != nil {
 		t.Fatal(err)
 	}
 	if gone, _ := side.store.Expired(ctx, orphan); gone {
@@ -81,7 +81,7 @@ func TestSubmitRacingCondemnationIsRefusedAsRetryable(t *testing.T) {
 	side := newQueueSide(t, OnStored(q.stored))
 	path := t.TempDir() + "/input"
 	writeFile(t, path, []byte("uploaded long before its submit"))
-	ref, err := side.t.Put(ctx, path)
+	ref, err := putPath(ctx, side.t, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestSubmitRacingCondemnationIsRefusedAsRetryable(t *testing.T) {
 	}
 	// Re-uploading while the condemned bytes still exist confirms them but
 	// does not revive them: the removal is still owed.
-	if _, err := side.t.Put(ctx, path); err != nil {
+	if _, err := putPath(ctx, side.t, path); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.submit(ctx, side.store, ref); err == nil {
@@ -112,7 +112,7 @@ func TestSubmitRacingCondemnationIsRefusedAsRetryable(t *testing.T) {
 	}
 	q.CondemnFiles(ctx, time.Time{}) // what Sweep does once its removals are done
 	// The client's retry uploads the bytes again, and the submit fits.
-	if _, err := side.t.Put(ctx, path); err != nil {
+	if _, err := putPath(ctx, side.t, path); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.submit(ctx, side.store, ref); err != nil {
