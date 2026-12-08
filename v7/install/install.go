@@ -115,6 +115,13 @@ func (l Layout) Unit() string {
 	return filepath.Join(l.Root, l.Home, "Library", "LaunchAgents", "local.mycelium."+l.Role+".plist")
 }
 
+// DropIns is the systemd drop-in folder of r6.77's unit of the same name,
+// where the operator set the queue's environment. Only Linux has one; the
+// path is the same on every OS so a missing folder simply carries nothing.
+func (l Layout) DropIns() string {
+	return filepath.Join(l.Root, l.Home, ".config", "systemd", "user", "myce-"+l.Role+".service.d")
+}
+
 func localLayout(root, role string) (Layout, error) {
 	home, err := os.UserHomeDir()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
@@ -159,6 +166,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		f.StringVar(&n.Listen, "listen", "127.0.0.1:7331", "address the queue serves on")
 		f.StringVar(&n.JoiningListen, "joining-listen", ":7332", "pinned TLS address other machines join and work through")
 		f.StringVar(&n.DB, "db", "", "the queue database: an imported r6.77 state's queue.db (default: the role's v7 state root)")
+		f.StringVar(&n.HealthHook, "health-hook", "", "executable that receives health alerts (default: the previous install's, r6.77's MYCE_HEALTH_NOTIFY included)")
 	} else {
 		f.Float64Var(&n.ReserveGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
 		f.StringVar(&n.Role, "role", "node", "node, services, or interactive (a shared host that lends a slice, MY-45, MY-62)")
@@ -179,6 +187,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 	prev := readPrevious(l.Config())
+	if role == "queue" {
+		prev.HealthHook = cmpOr(prev.HealthHook, healthNotify(l.DropIns()))
+	}
 	prev.carry(&n, func(name string) bool { return isSet(f, name) })
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)
@@ -250,7 +261,8 @@ type previous struct {
 	DB          string   `json:"db"`
 	StateDir    string   `json:"state_dir"` // r6.77 only
 	Personal    bool     `json:"personal"`
-	Path        string   `json:"path"` // the service PATH, r6.77's included
+	Path        string   `json:"path"`        // the service PATH, r6.77's included
+	HealthHook  string   `json:"health_hook"` // v7; r6.77's comes from its unit's drop-ins (healthNotify)
 
 	// Settings carried into the new install unless a flag sets them.
 	Listen        string   `json:"listen"`
@@ -295,6 +307,7 @@ func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
 	if n.Roles[0] == "queue" {
 		keep("listen", &n.Listen, p.Listen)
 		keep("joining-listen", &n.JoiningListen, cmpOr(p.JoiningListen, p.Discovery))
+		keep("health-hook", &n.HealthHook, p.HealthHook)
 	} else {
 		keepGB("reserve-host-memory-gb", &n.ReserveGB, max(p.ReserveGB, p.ReserveHostGB))
 		keepList("native-read-root", &n.ReadRoots, p.ReadRoots)
@@ -361,6 +374,69 @@ func imported(db string) error {
 		return errors.New("the database is not the one the import sealed")
 	}
 	return nil
+}
+
+// healthNotify is the health hook r6.77's queue took from MYCE_HEALTH_NOTIFY
+// in its unit's drop-ins (dir/*.conf, read in systemd's order, the last
+// assignment winning). It keeps that one assignment's path and drops every
+// other variable unread, the fleet token's included.
+func healthNotify(dir string) string {
+	const name = "MYCE_HEALTH_NOTIFY="
+	confs, _ := filepath.Glob(filepath.Join(dir, "*.conf"))
+	slices.Sort(confs)
+	hook := ""
+	for _, conf := range confs {
+		data, err := os.ReadFile(conf)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			v, ok := strings.CutPrefix(strings.TrimSpace(line), "Environment=")
+			if !ok {
+				continue
+			}
+			if strings.TrimSpace(v) == "" {
+				hook = "" // an empty Environment= resets the list
+			}
+			if path, ok := assigned(v, name); ok {
+				hook = path
+			}
+		}
+	}
+	return hook
+}
+
+// assigned is the value an Environment= line v gives the variable named by
+// prefix ("NAME="), the last such assignment winning. The line's words are
+// separated by spaces, each optionally in double or single quotes; words
+// assigning any other variable are skipped as they are read.
+func assigned(v, prefix string) (value string, ok bool) {
+	var word strings.Builder
+	quote, in := rune(0), false
+	end := func() {
+		if in {
+			if w, found := strings.CutPrefix(word.String(), prefix); found {
+				value, ok = w, true
+			}
+		}
+		word.Reset()
+		in = false
+	}
+	for _, r := range v {
+		switch {
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote == 0 && (r == '"' || r == '\''):
+			quote, in = r, true
+		case quote == 0 && (r == ' ' || r == '\t'):
+			end()
+		default:
+			word.WriteRune(r)
+			in = true
+		}
+	}
+	end()
+	return value, ok
 }
 
 func readPrevious(path string) previous {

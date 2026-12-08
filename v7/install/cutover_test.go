@@ -110,7 +110,7 @@ func TestInPlaceSwapOfPinnedWorker(t *testing.T) {
 
 // An r6.77 queue swaps only onto the staged import of its state, under the
 // configured database name, and keeps its joining identity so existing pins
-// still match.
+// still match, and the health hook its unit's drop-ins named.
 func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	noService(t)
 	t.Setenv(contract.EnvToken, "")
@@ -125,6 +125,9 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	os.MkdirAll(l.DropIns(), 0o700)
+	os.WriteFile(filepath.Join(l.DropIns(), "10-old.conf"), []byte("[Service]\nEnvironment=MYCE_HEALTH_NOTIFY=/opt/old-hook\n"), 0o600)
+	os.WriteFile(filepath.Join(l.DropIns(), "20-env.conf"), []byte("[Service]\nEnvironment=\"MYCE_TOKEN=drop-in-secret\" 'MYCE_HEALTH_NOTIFY=/opt/fleet hooks/notify' OTHER=x\n"), 0o600)
 
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"install", "queue", "--root", root}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "import") {
@@ -172,17 +175,21 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	if cfg.Listen != "127.0.0.1:7341" || cfg.JoiningListen != "0.0.0.0:47213" || cfg.Queue != "http://127.0.0.1:7341" {
 		t.Fatalf("binds not carried: listen %q joining %q queue %q", cfg.Listen, cfg.JoiningListen, cfg.Queue)
 	}
+	if raw, _ := os.ReadFile(l.Config()); cfg.HealthHook != "/opt/fleet hooks/notify" || strings.Contains(string(raw), "drop-in-secret") {
+		t.Fatalf("health hook not carried from the drop-ins (or more than its path was): %q %s", cfg.HealthHook, raw)
+	}
 	if _, pin, err := LoadIdentity(IdentityPath(filepath.Dir(staged))); err != nil || pin != legacyPin {
 		t.Fatalf("identity not carried over: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(staged), ".myce-format")); err == nil {
 		t.Fatal("the installer claimed the queue's state root; the queue's own guard must")
 	}
+	os.RemoveAll(l.DropIns()) // a v7 reinstall keeps its own config's hook
 	if code := Main([]string{"install", "queue", "--root", root}, &out, &errOut); code != 0 {
 		t.Fatalf("reinstall exit %d: %s", code, errOut.String())
 	}
-	if cfg, _ := client.ReadInstalled(l.Config()); cfg.DB != staged {
-		t.Fatalf("a reinstall moved the queue to %s", cfg.DB)
+	if cfg, _ := client.ReadInstalled(l.Config()); cfg.DB != staged || cfg.HealthHook != "/opt/fleet hooks/notify" {
+		t.Fatalf("a reinstall moved the queue to %s or dropped its hook %q", cfg.DB, cfg.HealthHook)
 	}
 }
 

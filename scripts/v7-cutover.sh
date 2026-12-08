@@ -103,7 +103,8 @@ svc_active() {
 qcli() { "$M/queue/myce" "$@" --config "$M/queue/config.json"; }
 # carried ROLE CONFIG: v7 install flags for the r6.77 settings the installer
 # doesn't derive itself: a worker's personal flag from r6.77's daily_use. The
-# installer carries listeners, NAS, owner reserve, native roots and role.
+# installer carries listeners, NAS, owner reserve, native roots, role and the
+# queue's health hook.
 carried() {
 	python3 - "$1" "$2" <<'PY'
 import json, shlex, sys

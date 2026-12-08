@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -92,7 +93,7 @@ func queueRole(args []string) error {
 	var hook string
 	var allow []string
 	n, token, _, err := node(args, "queue", func(f *flag.FlagSet) {
-		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start)")
+		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start; default: the installed health_hook)")
 		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat)", func(v string) error {
 			allow = append(allow, v)
 			return nil
@@ -101,6 +102,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
+	hook = cmp.Or(hook, n.HealthHook)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	root := filepath.Dir(n.DB)

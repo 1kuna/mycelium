@@ -105,10 +105,13 @@ Remove `ROLE/state` (r6.77's state, including its database), the
 `.v7-cutover/` stage and `ROLE/v7.rolledback-*` once nothing uses them, with
 the sweep's evidence. Environment caches rebuild once on first demand.
 
+The queue install carries r6.77's health notification: the path the queue
+unit's drop-ins give `MYCE_HEALTH_NOTIFY` becomes the v7 config's
+`health_hook`, which the queue runs with `--check` at start. A hook that fails
+its check stops the queue from starting.
+
 ## Known gaps
 
-- r6.77's queue health notification (an environment drop-in on the queue
-  unit) has no v7 equivalent until the queue unit passes `--health-hook`.
 - A worker drop-in directory beside a unit keeps applying to the v7 unit.
   Check `systemctl --user cat myce-ROLE` on each Linux machine before the
   cutover.
