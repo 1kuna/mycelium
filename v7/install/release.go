@@ -195,9 +195,14 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 				return
 			}
 		}
-		reply(w, map[string]string{"approved_version": r.Manifest.Version, "origin": r.Origin})
+		// A sized reply is whole once flushed, so the restart that closes
+		// every connection can't cut it short.
+		body, _ := json.Marshal(map[string]string{"approved_version": r.Manifest.Version, "origin": r.Origin})
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		w.Write(body)
 		if next != "" {
-			http.NewResponseController(w).Flush() // the reply is out before the restart closes connections
+			http.NewResponseController(w).Flush()
 			self.Restart()
 		}
 	})

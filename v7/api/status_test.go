@@ -26,7 +26,7 @@ func statusFixture() contract.View {
 	return contract.View{
 		At: t0,
 		Machines: []contract.MachineView{
-			{ID: "m1", Fresh: true, Inventory: contract.Inventory{Kind: cuda, Devices: []contract.Device{{ID: "cuda:0"}, {ID: "cuda:1"}}},
+			{ID: "m1", Fresh: true, Version: "v7.0.1", Inventory: contract.Inventory{Kind: cuda, Devices: []contract.Device{{ID: "cuda:0"}, {ID: "cuda:1"}}},
 				Sample: contract.Sample{At: t0.Add(-time.Second)}, Running: []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "run-prod", Attempt: 1}}}},
 			{ID: "m2", Silent: true, Inventory: contract.Inventory{Kind: cuda, Devices: []contract.Device{{ID: "cuda:0", Fault: "xid 79"}}}, Sample: contract.Sample{At: t0.Add(-time.Hour)}},
 			{ID: "m3", Off: "disk swap", Fresh: true, Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu", "metal"}}}},
@@ -88,9 +88,12 @@ func TestStatusDocument(t *testing.T) {
 	if s.Alerts[len(s.Alerts)-1].Code != "idle_while_waiting" {
 		t.Errorf("Mycelium's own alert should sort after those needing someone: %v", s.Alerts)
 	}
-	states := map[string]string{}
+	states, versions := map[string]string{}, map[string]string{}
 	for _, m := range s.Machines {
-		states[m.ID] = m.State
+		states[m.ID], versions[m.ID] = m.State, m.Version
+	}
+	if versions["m1"] != "v7.0.1" { // the deploy receipt reads each machine's release here
+		t.Errorf("machine versions = %v", versions)
 	}
 	if states["m1"] != "busy" || states["m2"] != "silent" || states["m3"] != "off" || s.Hosts["m3"] != "off: disk swap" {
 		t.Errorf("machines = %+v hosts = %v", s.Machines, s.Hosts)
