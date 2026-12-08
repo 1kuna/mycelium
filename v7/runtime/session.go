@@ -3,11 +3,7 @@
 package runtime
 
 import (
-	"os"
-	"path/filepath"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -17,31 +13,31 @@ import (
 type procInfo struct {
 	pid, ppid, sid int
 	birth          string // start identity; guards PID reuse
-	parent         string // the parent's birth at fork, kept across reparenting ("" where the OS has none)
 	zombie         bool
+	unready        bool // listed but not yet readable: just forked (macOS); anyone's, perhaps the attempt's
 }
 
 // sessionGroup is an attempt tree without a cgroup: the supervisor's
-// session, every descendant of a member, every child of a member seen
-// before (by its parent's birth, where the OS keeps it across reparenting),
-// and every member seen before, by this scan or by the supervisor's tracker
-// (trackPath). A process that calls setsid and is orphaned stays in the
-// tree while it lives.
+// session, every descendant of a member, every member seen before, and,
+// where the platform marks the tree, every process carrying the mark. A
+// process that calls setsid and is orphaned stays in the tree while it lives:
+// on Linux it is reparented to the supervisor (a subreaper) and then seen
+// before; on macOS it keeps the attempt's Seatbelt mark however briefly its
+// parents lived.
 type sessionGroup struct {
-	mu        sync.Mutex
-	sid       int
-	trackPath string         // the supervisor's record of members it saw; "" in the supervisor
-	known     map[int]string // pid -> birth of members seen
-	cpu       map[int]float64
-	cpuGone   float64 // CPU seconds of members that exited
-	done      bool    // observed empty after the leader exited: never scan again
+	mu      sync.Mutex
+	sid     int
+	marked  func(pid int) (member, sure bool) // the kernel's per-attempt mark; nil where the platform has none
+	known   map[int]string                    // pid -> birth of members seen
+	cpu     map[int]float64
+	cpuGone float64 // CPU seconds of members that exited
+	unsure  int     // processes the last scan couldn't place: unready, or their mark unreadable
+	done    bool    // observed empty after the leader exited: never scan again
 }
 
-func newSessionGroup(sid int, trackPath string) *sessionGroup {
-	return &sessionGroup{sid: sid, trackPath: trackPath, known: map[int]string{}, cpu: map[int]float64{}}
+func newSessionGroup(sid int, marked func(pid int) (member, sure bool)) *sessionGroup {
+	return &sessionGroup{sid: sid, marked: marked, known: map[int]string{}, cpu: map[int]float64{}}
 }
-
-func trackPath(root string) string { return filepath.Join(root, ".myce-tree") }
 
 func (g *sessionGroup) id() string { return "session:" + strconv.Itoa(g.sid) }
 
@@ -71,23 +67,23 @@ func (g *sessionGroup) scan() ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	if g.trackPath != "" {
-		data, _ := os.ReadFile(g.trackPath)
-		for _, line := range strings.Split(string(data), "\n") {
-			pid, birth, _ := strings.Cut(line, " ")
-			if n, err := strconv.Atoi(pid); err == nil && g.known[n] == "" {
-				g.known[n] = birth
-			}
-		}
-	}
-	births := map[string]bool{}
-	for _, b := range g.known {
-		births[b] = true
-	}
 	in := map[int]bool{}
+	g.unsure = 0
 	for _, p := range table {
-		if !p.zombie && (p.sid == g.sid || g.known[p.pid] == p.birth || p.parent != "" && births[p.parent]) {
+		switch {
+		case p.unready:
+			g.unsure++
+		case p.zombie:
+		case p.sid == g.sid || g.known[p.pid] == p.birth:
 			in[p.pid] = true
+		case g.marked != nil:
+			member, sure := g.marked(p.pid)
+			if member {
+				in[p.pid] = true
+			}
+			if !sure {
+				g.unsure++
+			}
 		}
 	}
 	for grew := true; grew; {
@@ -157,7 +153,10 @@ func (g *sessionGroup) thaw(background bool) error {
 	return first
 }
 
-// kill stops and kills every member until none remains.
+// kill stops and kills every member until none remains. A process too new
+// to read, or one whose mark became unreadable as it exited, may be a member
+// or a member's child: the tree is empty only once a scan finds no member
+// and places every process.
 func (g *sessionGroup) kill() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -167,7 +166,7 @@ func (g *sessionGroup) kill() error {
 		if err != nil {
 			return err
 		}
-		if len(pids) == 0 {
+		if len(pids) == 0 && g.unsure == 0 {
 			if alive, _ := sameProcess(g.sid, ""); !alive {
 				g.done = true
 			}
@@ -175,7 +174,7 @@ func (g *sessionGroup) kill() error {
 		}
 		g.signal(syscall.SIGSTOP, pids)
 		g.signal(syscall.SIGKILL, pids)
-		time.Sleep(pause) // the kernel reaps asynchronously; wait for the table to show it
+		time.Sleep(pause) // the kernel reaps and readies asynchronously; wait for the table to show it
 		pause = min(2*pause, 50*time.Millisecond)
 	}
 }
@@ -212,14 +211,4 @@ func (g *sessionGroup) memory() (uint64, float64, error) {
 		}
 	}
 	return total, cpu + g.cpuGone, failed
-}
-
-// record lists the members seen, for the worker's scans.
-func (g *sessionGroup) record() string {
-	lines := make([]string, 0, len(g.known))
-	for pid, birth := range g.known {
-		lines = append(lines, strconv.Itoa(pid)+" "+birth)
-	}
-	slices.Sort(lines)
-	return strings.Join(lines, "\n")
 }

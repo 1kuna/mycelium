@@ -169,7 +169,7 @@ func (q *Queue) load() error {
 			if len(j.Children) == 0 {
 				continue
 			}
-			out := accepted{files: contract.FileManifest{}}
+			out := newAccepted()
 			for _, cid := range j.Children {
 				c, err := tx.Job(cid)
 				if err != nil {
