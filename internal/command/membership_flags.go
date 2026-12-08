@@ -36,10 +36,10 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 	case "join":
 		visible = "checkpoint-root device environments environment-cache environment-cache-bytes environment-config " +
 			"environment-root extension-root fake-memory-gb file-cache file-cache-bytes gpu gpu-telemetry-helper heartbeat " +
-			"host-id job-file-root joining-file log-retention max-jobs model-cache model-cache-bytes " +
+			"host-id job-file-root joining-file log-retention max-jobs model-cache " +
 			"model-root name " +
 			"native-read-root native-exec-root queue secret-root state-dir token"
-		hidden = "attempt-custodian device-settings enrollment memory-swap-max-bytes service-config shared-queue-proof " + strings.Join(legacyJoinFlags, " ")
+		hidden = "attempt-custodian device-settings enrollment memory-swap-max-bytes model-cache-bytes service-config shared-queue-proof " + strings.Join(legacyJoinFlags, " ")
 	case "queue":
 		visible = "allow-downgrade checkpoints db debug-listen deadline-loss-timeout discovery discovery-listen " +
 			"environment-config experiment-loss-timeout file-retention file-store file-store-bytes file-store-production-reserve " +

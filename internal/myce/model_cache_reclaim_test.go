@@ -23,7 +23,7 @@ func modelReclaimFixture(t *testing.T) (Worker, *Queue, func(string, int) Shared
 		return DiskReading{Volume: "fixture", TotalBytes: 1 << 40, FreeBytes: 256 << 30, BlockBytes: 4096}, nil
 	}
 	w := Worker{Clock: clock, Client: Client{URL: server.URL, Token: "fixture"}, DiskProbe: probe,
-		diskBudget: newWorkerDiskBudget(clock, probe), CacheLimit: 1 << 20, StateDir: t.TempDir()}
+		diskBudget: newWorkerDiskBudget(clock, probe), StateDir: t.TempDir()}
 	if err := w.initFileTransfers(t.Context(), &workerStore{dir: w.StateDir}); err != nil {
 		t.Fatal(err)
 	}
@@ -55,13 +55,25 @@ func stageModelForReclaim(t *testing.T, w Worker, input SharedInput) func() {
 	return release
 }
 
+// setModelCacheHeadroom leaves headroom bytes above the disk floor. Free space
+// follows the snapshot cache's own usage, so eviction makes room.
 func setModelCacheHeadroom(t *testing.T, w Worker, headroom int64) {
 	t.Helper()
-	used, err := w.modelSnapshots.cache.DiskUsage()
+	const total = 1 << 40
+	cache := w.modelSnapshots
+	base, err := cache.cache.DiskUsage()
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.modelSnapshots.cache.Limit = used + headroom
+	probe := func(string) (DiskReading, error) {
+		used, err := cache.cache.DiskUsage()
+		if err != nil {
+			return DiskReading{}, err
+		}
+		free := int64(diskFreeFloor(total)) + headroom + base - used
+		return DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: uint64(max(0, free)), BlockBytes: 4096}, nil
+	}
+	cache.diskProbe, w.diskBudget.probe = probe, probe
 }
 
 func TestModelCacheAdmissionWithRoom(t *testing.T) {
@@ -87,6 +99,8 @@ func TestModelCacheAdmissionWithRoom(t *testing.T) {
 	}
 }
 
+// Three GPU jobs pinned to one worker retried a storage refusal 12-16 times
+// on a doubling timer while the queue never knew the snapshot sizes (#2829).
 func TestModelCacheAdmissionWithRoomBackfillsAfterRefusal(t *testing.T) {
 	w, q, input := modelReclaimFixture(t)
 	resident, incoming := input("resident", 64<<10), input("incoming", 64<<10)
@@ -99,7 +113,6 @@ func TestModelCacheAdmissionWithRoomBackfillsAfterRefusal(t *testing.T) {
 	head := submit(t, q, s)
 	m := unifiedCUDAAdmissionMachine()
 	m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
-	m.ModelSnapshotBytes = map[string]uint64{snapshotIdentity(*incoming.model): uint64(incoming.bytes())}
 	m.DiskVolumes = []DiskVolume{{ID: "fixture", Roots: []string{"data", "file-cache"}, TotalBytes: 1 << 40, FreeBytes: 256 << 30, SampledAt: w.Clock.Now()}}
 	offer := check(t, q, m, nil).Job
 	if offer == nil || offer.ID != head.ID {
@@ -107,8 +120,9 @@ func TestModelCacheAdmissionWithRoomBackfillsAfterRefusal(t *testing.T) {
 	}
 	_, _, err := w.acquireResolvedSnapshot(t.Context(), *offer, incoming, "")
 	var fault *runtimeError
-	if !errors.As(err, &fault) || fault.diagnostic.Staging == nil || fault.diagnostic.Staging.Capacity != "model_snapshot_cache" {
-		t.Fatalf("expected model cache refusal, got %v", err)
+	if !errors.As(err, &fault) || fault.diagnostic.Staging == nil || fault.diagnostic.Staging.Capacity != "model_snapshot_cache" ||
+		!strings.Contains(fault.diagnostic.Staging.String(), resident.key()+"="+reclaimLocalUse) {
+		t.Fatalf("expected a model cache refusal naming the held entry, got %v", err)
 	}
 	r := result(offer, false)
 	r.Interrupted, r.ExecutionCause = true, &fault.diagnostic
@@ -116,36 +130,51 @@ func TestModelCacheAdmissionWithRoomBackfillsAfterRefusal(t *testing.T) {
 	if err := q.Complete(r); err != nil {
 		t.Fatal(err)
 	}
-	clock := w.Clock.(*fakeClock)
-	if hold := q.hostCooldown(job(t, q, head.ID), &m); hold == nil {
-		t.Fatal("the refusing host is not cooling down")
+	refusal := job(t, q, head.ID).StagingRoomRefusal
+	if refusal == nil || refusal.RequiredBytes == 0 || refusal.RequiredBytes != uint64(fault.diagnostic.Staging.RequiredBytes) {
+		t.Fatalf("the queue did not keep the refused room: %+v", refusal)
 	}
-	clock.Advance(time.Second)
+	clock := w.Clock.(*fakeClock)
 	lower := spec("experiment")
 	lower.Needs.Platform = s.Needs.Platform
 	backfill := submit(t, q, lower)
+	// No timer re-offers the refused job on the reading it was refused on.
+	clock.Advance(time.Hour)
 	got := check(t, q, m, nil).Job
 	if got == nil || got.ID != backfill.ID {
 		t.Fatalf("cache-blocked job kept the device idle, backfill hold: %+v", job(t, q, backfill.ID).Hold)
 	}
 	finish(t, q, got, true)
+	// A newer reading without room for the refused bytes is still no room.
+	m.DiskVolumes[0].FreeBytes = m.DiskVolumes[0].placementFloor() + refusal.RequiredBytes - 1
+	m.DiskVolumes[0].SampledAt = clock.Now()
+	for range 3 {
+		clock.Advance(time.Hour)
+		if got := check(t, q, m, nil).Job; got != nil {
+			t.Fatalf("retried staging without room: %+v", got)
+		}
+	}
+	q.mu.Lock()
+	why := q.diskHeadroomReason(q.s.Jobs[head.ID], &m)
+	q.mu.Unlock()
+	if !strings.Contains(why, "room the refused staging still needed") {
+		t.Fatalf("disk rule does not charge the refused room: %q", why)
+	}
 	release()
 	setModelCacheHeadroom(t, w, 128<<10)
-	clock.Advance(time.Minute)
-	m.DiskVolumes[0].SampledAt = clock.Now()
+	m.DiskVolumes[0].FreeBytes, m.DiskVolumes[0].SampledAt = 256<<30, clock.Now()
 	got = check(t, q, m, nil).Job
 	if got == nil || got.ID != head.ID || got.Attempt != 2 {
-		t.Fatalf("expected the model job to retry after its cooldown, got %+v", got)
+		t.Fatalf("expected the model job to retry once room was measured, got %+v", got)
 	}
 	stageModelForReclaim(t, w, incoming)()
 }
 
 func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 	for _, tc := range []struct {
-		name, state, reason                                      string
-		exact, pinned, reader, partial, trimOnly, quotaShortfall bool
+		name, state, reason                      string
+		exact, pinned, reader, partial, trimOnly bool
 	}{
-		{name: "65 GiB snapshot with quota shortfall", quotaShortfall: true},
 		{name: "trim unreferenced", trimOnly: true},
 		{name: "finished", state: "succeeded"},
 		// Waiting work stages again when placed. Paused and queued references
@@ -158,12 +187,7 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, q, input := modelReclaimFixture(t)
-			residentSize, incomingSize := 64<<10, 64<<10
-			const scale = 1 << 20 // Keep the quota and payload on a laptop-sized fixture.
-			if tc.quotaShortfall {
-				residentSize, incomingSize = 168<<10, (65<<30)/scale
-			}
-			resident, incoming := input("resident", residentSize), input("incoming", incomingSize)
+			resident, incoming := input("resident", 64<<10), input("incoming", 64<<10)
 			const weights = "weights"
 			ref := resident.Manifest[weights]
 			var missing atomic.Bool
@@ -248,17 +272,7 @@ func TestModelCacheEvictsOnlyUnreferencedEntries(t *testing.T) {
 					return
 				}
 			}
-			if tc.quotaShortfall {
-				const reportedAvailable = 10_500_000_000 / scale
-				// The cache accounts for allocated blocks, which vary by filesystem.
-				setModelCacheHeadroom(t, w, reportedAvailable)
-				_, available, free, err := w.modelSnapshots.sharedSpace(t.Context())
-				if err != nil || available != reportedAvailable || free < incoming.bytes() {
-					t.Fatalf("expected quota pressure with physical room, available=%d free=%d: %v", available, free, err)
-				}
-			} else {
-				setModelCacheHeadroom(t, w, incoming.bytes()/2)
-			}
+			setModelCacheHeadroom(t, w, incoming.bytes()/2)
 			_, release, err := w.acquireResolvedSnapshot(t.Context(), Job{ModelLimits: &ModelLimits{}}, incoming, "")
 			if release != nil {
 				release()

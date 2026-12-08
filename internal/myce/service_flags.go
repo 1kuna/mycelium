@@ -32,7 +32,7 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 		{"checkpoints", "queue checkpoint root", &c.Checkpoints},
 		{"model-root", "model source root", &c.ModelRoot},
 		{"model-cache", "local model cache", &c.ModelCache},
-		{"model-cache-bytes", "local model cache bytes", &c.ModelCacheBytes},
+		{"model-cache-bytes", "retired and ignored; accepted for one release from already installed services", &c.ModelCacheBytes},
 		{"environment-config", "environment catalog", &c.EnvironmentCatalog},
 		{"environment-root", "shared environment root", &c.EnvironmentRoot},
 		{"environment-cache", "local environment cache", &c.EnvironmentCache},
