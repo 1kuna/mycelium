@@ -26,6 +26,7 @@ type machine struct {
 	block    *contract.Reason // the whole machine is withheld from new work
 	scarcity int
 	openings int
+	started  int // this pass's starts here, numbering their holders
 	cards    bool
 	unified  bool
 }
@@ -56,6 +57,9 @@ type holder struct {
 	stopping  bool
 	over      int64 // largest high-water past E on any pool (R4 order)
 	pos       int
+	seq       int       // this pass's start number on the machine; 0 for a live attempt
+	bound     time.Time // a start's end at its duration's upper bound
+	bounded   bool
 }
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
@@ -363,26 +367,16 @@ func (m *machine) earliest(r *route, now time.Time) (time.Time, []string, bool) 
 // take debits a route's room as a holder of this pass.
 func (p *pass) take(j *job, r *route, cards []string) *holder {
 	m := r.m
-	h := &holder{job: j, tier: j.rank.tier, commit: r.need(cards), cores: r.cores, devices: cards,
-		wholeDev: r.wholeDev, wholeHost: r.wholeHost}
-	for name, n := range h.commit {
-		if pl := m.pools[name]; pl != nil {
-			pl.slack -= n
-		}
-	}
-	m.cpu -= r.cores
+	m.started++
+	h := r.holder(cards, p.now, m.started)
+	h.job, h.tier = j, j.rank.tier
+	m.hold(h)
 	m.disk -= r.scratch
 	if e := r.est; e.Duration != contract.Unknown && e.Setup != contract.Unknown {
 		h.end, h.ends = p.now.Add(e.Setup+e.Duration), true
 	}
-	m.holders = append(m.holders, h)
 	m.sortHolders()
 	r.devices = cards
-	for _, f := range m.fences {
-		if f.head.rank.compare(j.rank) < 0 {
-			f.consume(r, p.now)
-		}
-	}
 	p.running[j.v.Project]++
 	if j.v.Group != "" {
 		p.group[j.v.Group]++
@@ -391,58 +385,134 @@ func (p *pass) take(j *job, r *route, cards []string) *holder {
 	return h
 }
 
+// holder is the room the route would hold on cards, started at start, as
+// start number seq on its machine.
+func (r *route) holder(cards []string, start time.Time, seq int) *holder {
+	h := &holder{commit: r.need(cards), cores: r.cores, devices: cards, wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: seq}
+	h.bound, h.bounded = r.upper(start)
+	return h
+}
+
+// hold debits a holder's room; unhold gives back the last one held.
+func (m *machine) hold(h *holder) {
+	for name, n := range h.commit {
+		if pl := m.pools[name]; pl != nil {
+			pl.slack -= n
+		}
+	}
+	m.cpu -= h.cores
+	m.holders = append(m.holders, h)
+}
+
+func (m *machine) unhold(h *holder) {
+	for name, n := range h.commit {
+		if pl := m.pools[name]; pl != nil {
+			pl.slack += n
+		}
+	}
+	m.cpu += h.cores
+	m.holders = m.holders[:len(m.holders)-1]
+}
+
+// release is the fewest of hs, taken in their order, whose release beside
+// what g already marks makes r fit: the prefix that first fits, then, from
+// the latest taken back, less each member r fits without. Room is per
+// device, so a holder on a card r can't use is in it only when r is short of
+// the host room that holder frees.
+func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
+	out := map[*holder]bool{}
+	freed := func(h *holder) bool { return out[h] || g != nil && g(h) }
+	var set []*holder
+	for _, h := range hs {
+		if _, ok := m.fit(r, freed); ok {
+			break
+		}
+		out[h] = true
+		set = append(set, h)
+	}
+	if _, ok := m.fit(r, freed); !ok {
+		return nil, false
+	}
+	for i := len(set) - 2; i >= 0; i-- {
+		out[set[i]] = false
+		if _, ok := m.fit(r, freed); ok {
+			set = slices.Delete(set, i, i+1)
+		} else {
+			out[set[i]] = true
+		}
+	}
+	return set, true
+}
+
+// awaited is what a head of unknown start waits for, and it gives r the
+// cards it gets then: every holder expected to end, and the fewest holders
+// of unknown end, in holder order, whose release makes it fit.
+func (m *machine) awaited(r *route) gone {
+	ends := func(h *holder) bool { return h.ends }
+	var unbounded []*holder
+	for _, h := range m.holders {
+		if !h.ends {
+			unbounded = append(unbounded, h)
+		}
+	}
+	set, _ := m.release(r, ends, unbounded)
+	g := func(h *holder) bool { return h.ends || slices.Contains(set, h) }
+	r.devices, _ = m.fit(r, g)
+	return g
+}
+
 // fence keeps a machine's room for a head until its earliest start (R3).
+// The room is the head's route under the one room model, fit: whatever
+// lower-ranked work starts must leave the head able to fit at its start,
+// on the devices it can use and the host room it needs.
 type fence struct {
-	head    *job
-	until   time.Time
-	known   bool
-	dur     time.Duration // the head's expected duration, for behind_higher's bound
-	need    map[string]int64
-	cores   float64
-	at      map[string]int64 // S per fenced pool at until
-	coresAt float64
-	whole   bool
+	head  *job
+	r     *route
+	until time.Time
+	known bool
+	dur   time.Duration // the head's expected duration, for behind_higher's bound
+	gone  map[*holder]bool
+	seq   int // starts numbered after this are the fence's backfill
+	need  map[string]int64
+	cores float64
 }
 
 // fenceFor builds the fence for a head on route r: g marks what will have
 // released by its start.
 func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence {
-	f := &fence{head: r.j, until: until, known: known, dur: r.est.Duration, need: r.need(r.devices),
-		cores: r.cores, at: map[string]int64{}, coresAt: m.cores(g), whole: r.wholeHost}
-	for name := range f.need {
-		f.at[name] = m.slack(name, g)
+	f := &fence{head: r.j, r: r, until: until, known: known, dur: r.est.Duration, gone: map[*holder]bool{},
+		seq: m.started, need: r.need(r.devices), cores: r.cores}
+	for _, h := range m.holders {
+		if g(h) {
+			f.gone[h] = true
+		}
 	}
 	return f
 }
 
+// released says whether h has released by the head's start: a holder from
+// before the fence as the fence found it, a backfill only when its
+// duration's upper bound ends before a known start.
+func (f *fence) released(h *holder) bool {
+	if h.seq > f.seq {
+		return f.known && h.bounded && !h.bound.After(f.until)
+	}
+	return f.gone[h]
+}
+
 // admits is EASY backfill past a fence: a lower-ranked route may take room
 // when its duration's upper bound ends before the head's start, or when the
-// room at the head's start, less its own needs, still covers the head.
-// Unknown durations backfill by room only.
+// head still fits at its start beside it. Unknown durations backfill by
+// room only.
 func (f *fence) admits(r *route, start time.Time) bool {
 	if f.known && r.endsBy(start, f.until) {
 		return true
 	}
-	if f.whole || r.wholeHost {
-		return false
-	}
-	for name, n := range r.need(r.devices) {
-		if fn, ok := f.need[name]; ok && f.at[name]-n < fn {
-			return false
-		}
-	}
-	return f.cores <= 0 || f.coresAt-r.cores+1e-9 >= f.cores
-}
-
-// consume charges a started backfill that will still run at the head's start.
-func (f *fence) consume(r *route, now time.Time) {
-	if f.known && r.endsBy(now, f.until) {
-		return
-	}
-	for name, n := range r.need(r.devices) {
-		if _, ok := f.need[name]; ok {
-			f.at[name] -= n
-		}
-	}
-	f.coresAt -= r.cores
+	m := r.m
+	h := r.holder(r.devices, start, m.started+1)
+	h.bounded = false // it doesn't end by the head's start
+	m.hold(h)
+	_, ok := m.fit(f.r, f.released)
+	m.unhold(h)
+	return ok
 }
