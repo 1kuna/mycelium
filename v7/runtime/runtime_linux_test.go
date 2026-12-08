@@ -74,6 +74,29 @@ func TestLandlockConfinement(t *testing.T) {
 	}
 }
 
+// Under bubblewrap, dynamically linked programs start on merged-/usr hosts,
+// where /bin and /lib64 are symlinks into /usr (seen: no sandboxed job could
+// start, the loader was missing), and the hidden token stays unreadable
+// inside a read grant.
+func TestBwrapConfinement(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap cannot create namespaces here")
+	}
+	secretDir := t.TempDir()
+	token := secretDir + "/token"
+	os.WriteFile(token, []byte("fleet-secret"), 0o600)
+	exe, _ := os.Executable()
+	r := &Runner{cfg: Config{Hide: []string{token}}}
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: sandboxMode().tool} })
+	var logs logBuf
+	s := spec(t, `cat `+token+`; python3 -c 'print("python-ok")'; echo done`)
+	s.Isolation, s.Logs, s.ReadRoots = "sandboxed", &logs, []string{secretDir}
+	waitExitOf(t, start(t, r, s), 20*time.Second)
+	if out := logs.String(); strings.Contains(out, "fleet-secret") || !strings.Contains(out, "python-ok") || !strings.Contains(out, "done") {
+		t.Fatalf("output %q", out)
+	}
+}
+
 // A slice already resolved to a cgroup path stays a path, even when the
 // unit it names ends in .service (seen live: every launch refused).
 func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {

@@ -180,6 +180,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			a = append(a, "--dev-bind-try", n, n)
 		}
 		bound = append(append([]string{}, pol.Read...), pol.Write...)
+		a = append(a, rootLinks("/", bound)...)
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
 	}
@@ -195,6 +196,30 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		}
 	}
 	return append(append(a, "--"), launcher...), nil
+}
+
+// rootLinks recreates root's top-level symlinks inside the sandbox when
+// their targets are bound. Policies name canonical paths, so on a merged-/usr
+// host /bin and /lib64 resolve into /usr and would otherwise be missing,
+// taking the program loader with them.
+func rootLinks(root string, bound []string) []string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var a []string
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		link := filepath.Join(root, e.Name())
+		target, err := os.Readlink(link)
+		if err != nil || !containedIn(bound, canonical(link)) {
+			continue
+		}
+		a = append(a, "--symlink", target, filepath.Join("/", e.Name()))
+	}
+	return a
 }
 
 func containedIn(roots []string, path string) bool {
