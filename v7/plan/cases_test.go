@@ -313,3 +313,16 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 		}
 	}
 }
+
+// A shared interactive host lends at most its CPU slice, however many cores
+// it has idle (r6.77's measured allowance, carried at cutover).
+func TestInteractiveHostLendsOnlyItsSlice(t *testing.T) {
+	m := node("shared", 16, 64)
+	m.Role, m.Inventory.Role, m.Inventory.SliceCores = "interactive", "interactive", 3
+	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("big", 4, 2))), "big"); s != nil {
+		t.Fatalf("start %+v beyond the 3-core slice", s)
+	}
+	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, cpuJob("small", 2, 2))), "small"); s == nil {
+		t.Fatal("a job within the slice did not start")
+	}
+}

@@ -76,6 +76,10 @@ type line struct {
 		ExpectedReturn *time.Time `json:"expected_return"`
 	} `json:"maintenance"`
 	DevicesOff map[string]string `json:"devices_off"`
+	Slice      *struct {
+		MemoryBytes int64 `json:"memory_bytes"`
+		CPUCores    int   `json:"cpu_cores"`
+	} `json:"slice"` // a shared host's lending allowances
 
 	// extension, parity, receiver, setting
 	Digest    string                   `json:"digest"`
@@ -222,6 +226,14 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) err
 		// (the installed role) until the machine's v7 worker reports.
 		m := &store.Machine{ID: l.ID, Inventory: l.Inventory, Role: l.Role, DevicesOff: l.DevicesOff, FirstSeen: now}
 		m.Inventory.Role = l.Role
+		// An interactive host lends only its measured slice, which r6.77
+		// requires and the installer carries into the machine's worker.
+		if l.Role == "interactive" {
+			if l.Slice == nil || l.Slice.MemoryBytes <= 0 || l.Slice.CPUCores <= 0 {
+				return fmt.Errorf("interactive machine %s carries no CPU and RAM allowance", l.ID)
+			}
+			m.Inventory.SliceGB, m.Inventory.SliceCores = float64(l.Slice.MemoryBytes)/(1<<30), float64(l.Slice.CPUCores)
+		}
 		if l.Maintenance != nil {
 			m.Off, m.ExpectedReturn = l.Maintenance.Reason, l.Maintenance.ExpectedReturn
 		}
@@ -477,10 +489,12 @@ func retired(s contract.Spec, nasDelivery bool, checkpointFormat string) string 
 }
 
 // Seal writes the evidence install requires before it replaces an r6.77
-// queue (contract.ImportMarker): that Import committed into db and CopyBlobs
+// queue (contract.ImportMarker): that Import committed into db, CopyBlobs
 // then copied and verified every file the import holds into the store beside
-// it. It names db's exact bytes, so a database changed or replaced afterwards
-// no longer passes. Without both steps there is nothing to seal.
+// it, and the caller's checks accepted the import. It names db's exact bytes
+// and every copied file, so a database changed or replaced afterwards, or a
+// copied file removed, no longer passes. Without both steps there is nothing
+// to seal; the caller seals only an import it accepted.
 func Seal(rep Report, db string) error {
 	if !rep.imported || !rep.copied {
 		return errors.New("cutover: seal needs a finished import and file copy")
@@ -489,7 +503,14 @@ func Seal(rep Report, db string) error {
 	if err != nil {
 		return err
 	}
-	e := contract.ImportEvidence{Release: rep.Release, Snapshot: rep.Snapshot, DBSHA256: sum, DBSize: size, Files: len(rep.Files), Missing: len(rep.Missing)}
+	missing := map[contract.FileRef]bool{}
+	for _, f := range rep.Missing {
+		missing[f] = true
+	}
+	files := slices.DeleteFunc(slices.Clone(rep.Files), func(f contract.FileRef) bool { return missing[f] })
+	slices.SortFunc(files, func(a, b contract.FileRef) int { return compare(a.SHA256, b.SHA256) })
+	files = slices.Compact(files)
+	e := contract.ImportEvidence{Release: rep.Release, Snapshot: rep.Snapshot, DBSHA256: sum, DBSize: size, Files: files, Missing: len(rep.Missing)}
 	data, err := json.MarshalIndent(e, "", "  ")
 	if err != nil {
 		return err

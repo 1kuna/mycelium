@@ -103,8 +103,9 @@ svc_active() {
 qcli() { "$M/queue/myce" "$@" --config "$M/queue/config.json"; }
 # carried ROLE CONFIG: v7 install flags for the r6.77 settings the installer
 # doesn't derive itself: a worker's personal flag from r6.77's daily_use. The
-# installer carries listeners, NAS, owner reserve, native roots, role and the
-# queue's health hook.
+# installer carries listeners, NAS, owner reserve, native roots, role and an
+# interactive host's allowances, and the queue's health hook and receiver
+# allow-list.
 carried() {
 	python3 - "$1" "$2" <<'PY'
 import json, shlex, sys
@@ -235,7 +236,9 @@ for m in s.get(\"hyphas\") or []:
 $EXPORT_LIB"'
 rm -rf "$S/dry-root"
 rc=0; export_and_import online "$S/dry-root" -check-only || rc=$?
-if [ $rc -ne 1 ]; then eval "\"\$S/myce\" install queue --dry-run --db \"\$S/dry-root/queue.db\" $(carried queue "$M/queue/config.json")" >/dev/null || rc=1; fi
+# Only an accepted import is sealed, and install checks the seal first.
+if [ $rc -eq 0 ]; then eval "\"\$S/myce\" install queue --dry-run --db \"\$S/dry-root/queue.db\" $(carried queue "$M/queue/config.json")" >/dev/null || rc=1
+elif [ $rc -eq 3 ]; then echo "install dry run waits until the production blockers clear; rerun preflight then" >&2; fi
 rm -rf "$S/dry-root" "$S/online.db"
 exit $rc'
 	say "preflight passed"
@@ -358,7 +361,9 @@ for jid, old in rows:
     except Exception:
         got = None
     want = {"running": "queued", "stopping": "queued"}.get(old, old)
-    ok = got is not None and (got == want or (want == "queued" and got in ("queued", "preparing", "running", "waiting")))
+    # Placement is back on, so a carried queued job may already have
+    # started, be saving, or have finished.
+    ok = got is not None and (got == want or (want == "queued" and got in ("queued", "running", "stopping", "succeeded")))
     bad += not ok
     mark = "ok" if ok else ("MISSING" if got is None else "CHANGED")
     print(f"  {jid} r6.77={old} v7={got} {mark}")

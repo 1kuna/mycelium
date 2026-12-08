@@ -146,37 +146,7 @@ func TestV7Export(t *testing.T) {
 	}
 
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
-		m := q.s.Machines[id]
-		line := map[string]any{"kind": "machine", "id": id, "inventory": v7Inventory(m)}
-		if hm, ok := q.s.HostMaintenance[id]; ok {
-			if hm.Role != "" {
-				line["role"] = hm.Role
-			}
-			if hm.Mode != "" && hm.Mode != "on" {
-				maint := map[string]any{"reason": hm.Reason}
-				if hm.Reason == "" {
-					maint["reason"] = hm.Mode
-				}
-				if !hm.ExpectedReturn.IsZero() {
-					maint["expected_return"] = hm.ExpectedReturn
-				}
-				line["maintenance"] = maint
-			}
-		}
-		off := map[string]string{}
-		for _, d := range q.s.DeviceMaintenance[id] {
-			if d.Disabled {
-				for _, dev := range m.Devices {
-					if dev.Identity == d.Identity && dev.Platform == d.Platform {
-						off[v7DeviceID(dev)] = v7Or(d.Reason, "off")
-					}
-				}
-			}
-		}
-		if len(off) > 0 {
-			line["devices_off"] = off
-		}
-		emit(line)
+		emit(v7Machine(q, id, q.s.Machines[id]))
 		sum.Machines++
 	}
 
@@ -644,6 +614,51 @@ func v7Inventory(m *Machine) map[string]any {
 	return inv
 }
 
+// v7Machine is one machine's line: its inventory, the role, maintenance and
+// shared-host allowances r6.77's queue held for it, and its devices off.
+func v7Machine(q *Queue, id string, m *Machine) map[string]any {
+	line := map[string]any{"kind": "machine", "id": id, "inventory": v7Inventory(m)}
+	if hm, ok := q.s.HostMaintenance[id]; ok {
+		if hm.Role != "" {
+			line["role"] = hm.Role
+		}
+		if hm.Mode != "" && hm.Mode != "on" {
+			maint := map[string]any{"reason": hm.Reason}
+			if hm.Reason == "" {
+				maint["reason"] = hm.Mode
+			}
+			if !hm.ExpectedReturn.IsZero() {
+				maint["expected_return"] = hm.ExpectedReturn
+			}
+			line["maintenance"] = maint
+		}
+		// r6.77 lends a shared (interactive) host only within its measured
+		// CPU and RAM allowances, which it requires to be positive; v7's
+		// interactive slice carries them.
+		if hm.SharedHost != nil && hm.MemoryBudget != nil && hm.CPUBudgetCores != nil {
+			mem := hm.MemoryBudget.Bytes // the validated effective limit
+			if mem <= 0 {
+				mem = int64(hm.MemoryBudget.GiB * (1 << 30))
+			}
+			line["slice"] = map[string]any{"memory_bytes": mem, "cpu_cores": *hm.CPUBudgetCores}
+		}
+	}
+	off := map[string]string{}
+	for _, d := range q.s.DeviceMaintenance[id] {
+		if d.Disabled {
+			for _, dev := range m.Devices {
+				if dev.Identity == d.Identity && dev.Platform == d.Platform {
+					off[v7DeviceID(dev)] = v7Or(d.Reason, "off")
+				}
+			}
+		}
+	}
+	if len(off) > 0 {
+		line["devices_off"] = off
+	}
+	return line
+}
+
 func v7DeviceID(d MachineDevice) string { return d.Platform + ":" + d.ID }
 
 func v7Or(a, b string) string {
@@ -657,7 +672,8 @@ func v7Or(a, b string) string {
 // accepted file save keeps its marker apart from the generation's files (v7
 // restores only generation-N/ paths), a paused production job's relative
 // start window starts again from the snapshot, as r6.77's resume would, and
-// the fan-out cursor, delivered completion and command exit code carry over.
+// the fan-out cursor, delivered completion and command exit code carry over,
+// and a shared host keeps its lending allowances.
 func TestV7ExportJob(t *testing.T) {
 	at := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
 	ref := func(c string) FileRef { return FileRef{SHA256: strings.Repeat(c, 64), SizeBytes: 3} }
@@ -733,6 +749,23 @@ func TestV7ExportJob(t *testing.T) {
 	}
 	if more.Next != nil || more.Cause.Class != "command_exit" || more.Cause.ExitCode == nil || *more.Cause.ExitCode != 42 {
 		t.Errorf("failed job: next %v, cause %+v", more.Next, more.Cause)
+	}
+
+	// A shared host carries its measured CPU and RAM allowances, which v7's
+	// interactive slice must not exceed.
+	cores := 3
+	q.s.HostMaintenance = map[string]HostMaintenance{"shared01": {SharedHost: &SharedHostProfile{InteractiveReserveGB: 8}, Role: "interactive", Mode: "drained",
+		CPUBudgetCores: &cores, MemoryBudget: &HostMemoryBudget{GiB: 6, Bytes: 6 << 30}}}
+	mline, _ := json.Marshal(v7Machine(q, "shared01", &Machine{}))
+	var machine struct {
+		Role  string `json:"role"`
+		Slice struct {
+			MemoryBytes int64 `json:"memory_bytes"`
+			CPUCores    int   `json:"cpu_cores"`
+		} `json:"slice"`
+	}
+	if err := json.Unmarshal(mline, &machine); err != nil || machine.Role != "interactive" || machine.Slice.MemoryBytes != 6<<30 || machine.Slice.CPUCores != 3 {
+		t.Errorf("shared host line %s: %v", mline, err)
 	}
 
 	// Only a job whose results r6.77 publishes to the NAS is retired for it:
