@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -195,6 +196,14 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		n.DB = prev.DB // a reinstall keeps the database it serves
 	}
 	n.Personal = n.Personal || !isSet(f, "personal") && (prev.Personal || laptop())
+	// The service keeps the PATH it ran with (uv, pixi and npm live there),
+	// and a Linux worker keeps r6.77's GPU library environment beside it.
+	n.Path = cmpOr(prev.Path, os.Getenv("PATH"))
+	if gpu := filepath.Join(filepath.Dir(l.Config()), "gpu.env"); role == "worker" && l.OS == "linux" {
+		if _, err := os.Stat(gpu); err == nil {
+			n.UnitEnv = gpu
+		}
+	}
 	s := Plan(l, n)
 	s.Authorize(*queue, token, pin)
 	if role == "queue" && prev.legacy {
@@ -228,6 +237,7 @@ type previous struct {
 	DB          string `json:"db"`
 	StateDir    string `json:"state_dir"` // r6.77 only
 	Personal    bool   `json:"personal"`
+	Path        string `json:"path"` // the service PATH, r6.77's included
 	legacy      bool
 }
 
@@ -391,6 +401,12 @@ func (s Setup) UnitText() string {
 			// worker process to adopt (MY-55).
 			extra = "Delegate=memory cpu\nDelegateSubgroup=worker\nKillMode=process\nTimeoutStopSec=45s\n"
 		}
+		if s.Node.Path != "" {
+			extra += "Environment=" + strings.ReplaceAll(strconv.Quote("PATH="+s.Node.Path), "%", "%%") + "\n"
+		}
+		if s.Node.UnitEnv != "" {
+			extra += "EnvironmentFile=" + strings.ReplaceAll(s.Node.UnitEnv, "%", "%%") + "\n"
+		}
 		return fmt.Sprintf("[Unit]\nDescription=Mycelium %s\nAfter=network-online.target\n\n[Service]\nExecStart=%q %s --config %q\nRestart=on-failure\nRestartSec=1\n%s\n[Install]\nWantedBy=default.target\n",
 			s.Role, s.Binary(), s.command(), s.Config(), extra)
 	}
@@ -401,11 +417,15 @@ func (s Setup) UnitText() string {
 		life = `<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>`
 	}
 	esc := func(v string) string { return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(v) }
+	env := ""
+	if s.Node.Path != "" {
+		env = `<key>EnvironmentVariables</key><dict><key>PATH</key><string>` + esc(s.Node.Path) + `</string></dict>`
+	}
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>Label</key><string>local.mycelium.` + s.Role + `</string><key>ProgramArguments</key><array><string>` +
 		esc(s.Binary()) + `</string><string>` + s.command() + `</string><string>--config</string><string>` + esc(s.Config()) +
-		`</string></array>` + life + `<key>StandardOutPath</key><string>` + esc(log) +
+		`</string></array>` + env + life + `<key>StandardOutPath</key><string>` + esc(log) +
 		`</string><key>StandardErrorPath</key><string>` + esc(log) + "</string></dict></plist>\n"
 }
 

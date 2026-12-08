@@ -1258,7 +1258,7 @@ database r6.77 can reopen. That is the code v7 exists to delete, kept for one
 release, at an estimated 6,000 to 8,000 extra lines. All at once costs one
 planned pause of the fleet.
 
-Procedure (the integration owner writes the runbook from this):
+Procedure (the runbook is [cutover.md](cutover.md), driven by `scripts/v7-cutover.sh`):
 
 1. **Preconditions.** v7 passed §7 on the candidate. The import dry run on a
    fresh backup reports no retired-format jobs (or the maintainer accepted

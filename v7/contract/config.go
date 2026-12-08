@@ -25,10 +25,12 @@ type NodeConfig struct {
 	Slice         string        `json:"slice,omitempty"`      // Linux: the worker's delegated cgroup v2 slice
 	ReadRoots     []string      `json:"native_read_roots,omitempty"`
 	ExecRoots     []string      `json:"native_exec_roots,omitempty"`
-	Listen        string        `json:"listen,omitempty"`         // queue role: plain HTTP for this machine
-	JoiningListen string        `json:"joining_listen,omitempty"` // queue role: the pinned TLS endpoint other machines join and work through
-	DB            string        `json:"db,omitempty"`             // queue role: SQLite path, or the shared authority DSN file
-	FileRetention time.Duration `json:"file_retention,omitempty"` // default 72h (MY-47)
+	Listen        string        `json:"listen,omitempty"`                // queue role: plain HTTP for this machine
+	JoiningListen string        `json:"joining_listen,omitempty"`        // queue role: the pinned TLS endpoint other machines join and work through
+	DB            string        `json:"db,omitempty"`                    // queue role: SQLite path, or the shared authority DSN file
+	FileRetention time.Duration `json:"file_retention,omitempty"`        // default 72h (MY-47)
+	Path          string        `json:"path,omitempty"`                  // the service PATH: environment builds find uv, pixi and npm on it
+	UnitEnv       string        `json:"unit_environment_file,omitempty"` // Linux: non-secret variables the unit loads (GPU library paths, r6.77's gpu.env)
 }
 
 // StateFormat is the content of .myce-format in a v7 state root. A non-empty
