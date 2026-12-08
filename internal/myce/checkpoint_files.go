@@ -16,10 +16,6 @@ import (
 	"mycelium/internal/jobfiles"
 )
 
-func generationDirectory(generation int64) string {
-	return jobfiles.GenerationDir(generation)
-}
-
 func readFileGeneration(root string) (FileCheckpoint, error) {
 	return fileGeneration(readTimedFileGeneration(root))
 }
@@ -126,11 +122,9 @@ func (a API) checkpointGenerationStatus(w http.ResponseWriter, r *http.Request) 
 
 var errCheckpointMirrorPending = &HTTPError{Status: http.StatusServiceUnavailable, Code: "checkpoint_mirror_pending", Message: "file generation is waiting for durable NAS delivery"}
 
-func (w Worker) publishFileGeneration(ctx context.Context, j Job) (int64, error) {
-	return w.publishFileGenerationWithStopReceipt(ctx, j, "")
-}
-
-func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job, receipt string) (int64, error) {
+// publishFileGeneration sends the newest local generation. A non-empty stop
+// receipt limits a running attempt to saves it may still acknowledge.
+func (w Worker) publishFileGeneration(ctx context.Context, j Job, receipt string) (int64, error) {
 	path := attemptCheckpoint(j)
 	save, err := sendingFileGeneration(path)
 	if err != nil || save.Generation <= 0 {
@@ -139,7 +133,7 @@ func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job,
 	if allowed, err := mayPublishRunningGeneration(path, receipt, save); err != nil || !allowed {
 		return 0, err
 	}
-	if err := w.sendFileGeneration(ctx, j, save, false); err != nil {
+	if err := sendJobFileCheckpoint(ctx, w, j, save, false); err != nil {
 		return 0, err
 	}
 	// Retire older generations only after the new generation is durable.
@@ -150,7 +144,7 @@ func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job,
 	for _, entry := range entries {
 		if name, ok := strings.CutPrefix(entry.Name(), "generation-"); ok && entry.IsDir() {
 			older, err := strconv.ParseInt(name, 10, 64)
-			if err == nil && older > 0 && older < save.Generation && entry.Name() == generationDirectory(older) {
+			if err == nil && older > 0 && older < save.Generation && entry.Name() == jobfiles.GenerationDir(older) {
 				if err = RemoveOwnedTree(filepath.Join(path, entry.Name())); err != nil {
 					return 0, err
 				}
@@ -158,10 +152,6 @@ func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job,
 		}
 	}
 	return save.Generation, nil
-}
-
-func (w Worker) sendFileGeneration(ctx context.Context, j Job, save FileCheckpoint, migration bool) error {
-	return sendJobFileCheckpoint(ctx, w, j, save, migration)
 }
 
 func openGenerationFile(root *os.Root, name string, ref FileRef) (*os.File, error) {
@@ -196,7 +186,7 @@ func disposableFileGeneration(ctx context.Context, path string, save FileCheckpo
 	}
 	defer root.Close()
 	files := 0
-	dir := generationDirectory(save.Generation)
+	dir := jobfiles.GenerationDir(save.Generation)
 	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -347,16 +337,6 @@ func (p *process) recordCheckpointStop() (time.Duration, error) {
 		return 0, err
 	}
 	return saveDuration(marker.Checkpoint.SaveSeconds), nil
-}
-
-func (w Worker) publishRunningFileCheckpoint(ctx context.Context, j Job, spool string) (int64, error) {
-	if j.LegacyCheckpointLayout != "" {
-		return w.publishCompatibleCheckpoint(ctx, j)
-	}
-	if !j.Spec.localFiles() {
-		return w.publishFileCheckpointContext(ctx, j, spool)
-	}
-	return w.publishFileGenerationWithStopReceipt(ctx, j, filepath.Join(spool, checkpointStopName(j)))
 }
 
 func mayPublishRunningGeneration(root, receipt string, save FileCheckpoint) (bool, error) {

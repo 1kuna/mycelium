@@ -22,9 +22,7 @@ import (
 // r6.10 and later write this per-machine layout; MY-42 retired every older one.
 var normalizedQueueMarker = []byte(`"myce-normalized-state-v3"`)
 
-// Ship the reader before enabling this writer. The preceding queue binary
-// must open the same committed database on rollback (MY-42).
-const inputClaimRowsDefault = true
+// Input claims live only in their own rows, never in the state root.
 const inputClaimRowPrefix = "file_input_claims/"
 
 type queueRecordReader interface {
@@ -119,8 +117,7 @@ func (q *Queue) readStartupState(marker []byte) error {
 	if err := json.Unmarshal(base, &q.s); err != nil {
 		return err
 	}
-	legacyClaims := len(q.s.FileInputClaims) > 0
-	if legacyClaims && q.inputClaimRows {
+	if len(q.s.FileInputClaims) > 0 {
 		return fmt.Errorf("unsupported aggregate input claims; current and previous releases use claim rows")
 	}
 	q.s.Jobs, q.s.Machines = map[string]*Job{}, map[string]*Machine{}
@@ -138,10 +135,6 @@ func (q *Queue) readStartupState(marker []byte) error {
 		}
 		groups[group][id] = data
 	}
-	if legacyClaims && len(groups["file_input_claims"]) > 0 {
-		return fmt.Errorf("mixed queue input claim formats")
-	}
-	q.inputClaimRows = q.inputClaimRows || len(groups["file_input_claims"]) > 0
 	events := map[int]HealthAlert{}
 	present := func(group string) bool { return len(groups[group]) > 0 }
 	if present("submissions") && q.s.Submissions == nil {
@@ -494,24 +487,20 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch) (*queuePersistenceUpda
 		batch.add("CREATE TABLE IF NOT EXISTS queue_state (key TEXT PRIMARY KEY, data BLOB NOT NULL)")
 		batch.add("DELETE FROM queue_state")
 	}
-	stateRoot := queueBase(q.s, false)
-	if q.inputClaimRows {
-		stateRoot.FileInputClaims = nil
-	}
-	base, err := q.encodeStateRoot(stateRoot)
+	base, err := encodeStateRoot(queueBase(q.s, false))
 	if err != nil {
 		return nil, err
 	}
-	update.stateSize = base.size()
+	update.stateSize = len(base)
 	if update.stateSize > q.persistencePageBytes {
-		update.stateFields, err = base.split(q.persistencePageBytes)
+		update.stateFields, err = splitStateRoot(base, q.persistencePageBytes)
 		if err != nil {
 			return nil, err
 		}
 	}
 	stateData := update.stateFields[""]
 	if len(update.stateFields) <= 1 {
-		stateData = base.assemble()
+		stateData = base
 	}
 	// Only the small SQLite root belongs in the record journal. Keep its
 	// detached fields and logical size in the same pending commit instead.
@@ -670,11 +659,6 @@ func (q *Queue) loadPersistedState() error {
 	q.persistedStateFields, err = persistenceFields(q.persisted["state"], q.persistencePageBytes)
 	if err != nil {
 		return err
-	}
-	// The large claim field was already detached during startup decoding.
-	if !q.inputClaimRows {
-		claimField := base64.RawURLEncoding.EncodeToString([]byte("file_input_claims"))
-		q.fileInputClaimsJSON = q.persistedStateFields[claimField]
 	}
 	q.persistedStateSize = len(q.persisted["state"])
 	if len(q.persistedStateFields) > 1 {
@@ -992,64 +976,17 @@ func assembleQueueRecord(root []byte, members map[string]json.RawMessage) ([]byt
 	return json.Marshal(object)
 }
 
-// Large attachments already have their own SQLite rows in normalized-state-v3.
-type queueStateEncoding struct {
-	base            []byte
-	fileInputClaims json.RawMessage
-}
-
-func (s queueStateEncoding) equal(other queueStateEncoding) bool {
-	return bytes.Equal(s.base, other.base) &&
-		bytes.Equal(s.fileInputClaims, other.fileInputClaims)
-}
-
-func (q *Queue) encodeStateRoot(s state) (queueStateEncoding, error) {
-	var encoded queueStateEncoding
-	if len(s.FileInputClaims) > 0 {
-		if q.fileInputClaimsJSON == nil {
-			var err error
-			q.fileInputClaimsJSON, err = json.Marshal(s.FileInputClaims)
-			if err != nil {
-				return queueStateEncoding{}, err
-			}
-		}
-		encoded.fileInputClaims = q.fileInputClaimsJSON
-	}
+// encodeStateRoot encodes the root without input claims, which have their own
+// rows, so a claim edit never rewrites the root.
+func encodeStateRoot(s state) ([]byte, error) {
 	s.FileInputClaims = nil
-	var err error
-	encoded.base, err = json.Marshal(s)
-	return encoded, err
+	return json.Marshal(s)
 }
 
-const fileInputClaimsPrefix = `,"file_input_claims":`
-
-func (s queueStateEncoding) size() int {
-	size := len(s.base)
-	if len(s.fileInputClaims) > 0 {
-		size += len(fileInputClaimsPrefix) + len(s.fileInputClaims)
-	}
-	return size
-}
-
-func (s queueStateEncoding) assemble() []byte {
-	if len(s.fileInputClaims) == 0 {
-		return s.base
-	}
-	data := append(make([]byte, 0, s.size()), s.base[:len(s.base)-1]...)
-	if len(s.fileInputClaims) > 0 {
-		data = append(data, fileInputClaimsPrefix...)
-		data = append(data, s.fileInputClaims...)
-	}
-	return append(data, '}')
-}
-
-func (s queueStateEncoding) split(pageBytes int) (map[string]json.RawMessage, error) {
+func splitStateRoot(base []byte, pageBytes int) (map[string]json.RawMessage, error) {
 	var object map[string]json.RawMessage
-	if err := json.Unmarshal(s.base, &object); err != nil {
+	if err := json.Unmarshal(base, &object); err != nil {
 		return nil, err
-	}
-	if len(s.fileInputClaims) > 0 {
-		object["file_input_claims"] = s.fileInputClaims
 	}
 	return splitPersistenceFields(object, pageBytes)
 }

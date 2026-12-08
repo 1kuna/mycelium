@@ -64,8 +64,8 @@ assert checkpoint.load_files() == folder
 	}
 	save, err := readFileGeneration(attemptCheckpoint(j))
 	if err != nil || save.Generation != generation || len(save.Files) != 3 ||
-		save.Files[generationDirectory(generation)+"/model.bin"].SizeBytes != 2<<20 ||
-		save.Files[generationDirectory(generation)+"/nested/optimizer.json"].SizeBytes <= 1<<20 {
+		save.Files["generation-"+strconv.FormatInt(generation, 10)+"/model.bin"].SizeBytes != 2<<20 ||
+		save.Files["generation-"+strconv.FormatInt(generation, 10)+"/nested/optimizer.json"].SizeBytes <= 1<<20 {
 		t.Fatal("binary multi-file publication missing", save, err)
 	}
 	return save
@@ -88,7 +88,7 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 			j, _ := fileGenerationAssignment(t, q)
 			w := localWorker(t, q, j)
 			save := writeFileGeneration(t, j, 1)
-			accepted, err := w.publishFileCheckpoint(j, t.TempDir())
+			accepted, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), "")
 			if nas && !errors.Is(err, errCheckpointMirrorPending) || !nas && (err != nil || accepted != 1) {
 				t.Fatal(accepted, err)
 			}
@@ -258,7 +258,7 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 	offer := func(generation int64) FileCheckpoint {
 		t.Helper()
 		save := writeFileGeneration(t, j, generation)
-		if _, err := w.publishFileCheckpoint(j, t.TempDir()); !errors.Is(err, errCheckpointMirrorPending) {
+		if _, err := w.publishAttemptCheckpoint(t.Context(), j, t.TempDir(), ""); !errors.Is(err, errCheckpointMirrorPending) {
 			t.Fatalf("offer generation %d: want pending NAS verification, got %v", generation, err)
 		}
 		return save
@@ -324,8 +324,4 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 		t.Fatalf("late offer of generation 1: %v", err)
 	}
 	assertNewest()
-}
-
-func (w Worker) publishFileCheckpoint(j Job, parent string) (int64, error) {
-	return w.publishFileCheckpointContext(context.Background(), j, parent)
 }

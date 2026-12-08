@@ -97,15 +97,16 @@ func (a API) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 	respondOperation(w, map[string]bool{"ok": true}, err, "checkpoint_invalid")
 }
 
-func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent string) (int64, error) {
-	if !j.FileTransport || !j.Spec.Resumable {
+// publishAttemptCheckpoint sends the attempt's newest save. A running attempt
+// passes its stop receipt; exit and cleanup pass "".
+func (w Worker) publishAttemptCheckpoint(ctx context.Context, j Job, parent, receipt string) (int64, error) {
+	switch {
+	case !j.FileTransport || !j.Spec.Resumable:
 		return 0, nil
-	}
-	if j.Spec.localFiles() {
-		if j.LegacyCheckpointLayout != "" {
-			return w.publishCompatibleCheckpoint(ctx, j)
-		}
-		return w.publishFileGeneration(ctx, j)
+	case j.LegacyCheckpointLayout != "":
+		return w.publishCompatibleCheckpoint(ctx, j)
+	case j.Spec.localFiles():
+		return w.publishFileGeneration(ctx, j, receipt)
 	}
 	return w.publishLegacyFileCheckpoint(ctx, j, parent)
 }
@@ -150,7 +151,7 @@ func (w Worker) prepareFileCheckpoint(ctx context.Context, j Job, stateDir strin
 			return "", errors.New("resume checkpoint generation mismatch")
 		}
 	}
-	if err = syncModelDirectory(stage); err != nil {
+	if err = syncModelDirectory(ctx, stage); err != nil {
 		return "", err
 	}
 	if err = renameStoragePath(ctx, stage, dest); err != nil {
@@ -197,7 +198,7 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 			finished.StoragePeak = w.storageObserver.snapshot()
 		}()
 	}
-	generation, err := w.publishFileCheckpointContext(ctx, j, parent)
+	_, err = w.publishAttemptCheckpoint(ctx, j, parent, "")
 	*outcome = filePublicationOutcome(err)
 	done()
 	if errors.Is(err, os.ErrNotExist) {
@@ -208,17 +209,6 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 	}
 	if err != nil && !stale(err) {
 		return result, err
-	}
-	// A previous-release queue resumes a scarce-host yield only from this
-	// reported final generation; the current queue does not read it.
-	if scarceYieldStop(result.PriorityStop) && j.Spec.Resumable && !result.ReleasePending {
-		if !j.FileTransport {
-			generation, err = checkpointProgress(attemptCheckpoint(j))
-			if err != nil {
-				generation = -1
-			}
-		}
-		result.FinalCheckpointGeneration = &generation
 	}
 	if !result.Success || result.Interrupted || len(j.Spec.Outputs) == 0 || !j.storedFileResults() {
 		return result, nil

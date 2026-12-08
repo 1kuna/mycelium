@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -155,7 +154,7 @@ func (s *workerStore) checkpointReport(w Worker, j Job, recovery, final bool) (i
 		view := checkpointAppDirectory(j)
 		return s.nasProgress.read(w.Clock, w.Interval, view, func() (int64, error) {
 			return compatibleCheckpointProgress(path, func(view string) (int64, error) {
-				return scanCheckpointProgressContext(context.Background(), view, false, filepath.WalkDir, true)
+				return scanCheckpointProgress(view, false, true)
 			}, view)
 		})
 	}

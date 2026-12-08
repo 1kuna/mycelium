@@ -388,14 +388,7 @@ func syncResultAncestors(parent, directory string) error {
 		return err
 	}
 	defer root.Close()
-	for name := path; ; name = filepath.Dir(name) {
-		if err := syncDir(root, name); err != nil {
-			return err
-		}
-		if name == "." {
-			return nil
-		}
-	}
+	return syncAncestors(root, path, syncDir)
 }
 func (r ResultTransfer) loadResult(ctx context.Context, root *os.Root) (ResultRecord, error) {
 	record := r.Record
