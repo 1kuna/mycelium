@@ -306,6 +306,30 @@ func TestAdoptedFastExitDeliversTheWholeLog(t *testing.T) {
 // Trees started one after another in one root (an environment build's
 // steps) share its log; adopting one replays its own output, not the
 // earlier trees'.
+// A replacement worker can adopt a tree after the go-ahead and before the
+// supervisor opens its log. The adoption's tail waits for the log, so the
+// tree's output still reaches the replacement.
+func TestAdoptBeforeTheLogExistsForwardsItsOutput(t *testing.T) {
+	dir := t.TempDir()
+	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: dir}}, gone: make(chan struct{})}
+	var logs bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.tail(&logs, 0)
+	}()
+	time.Sleep(2 * capPeriod) // the tail found no log yet
+	if err := os.WriteFile(logPath(dir), []byte("printed after adoption\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * capPeriod)
+	close(p.gone)
+	<-done
+	if logs.String() != "printed after adoption\n" {
+		t.Fatalf("forwarded %q", logs.String())
+	}
+}
+
 func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
 	first := spec(t, `echo first-step`)
 	waitExitOf(t, start(t, New(Config{}), first), 20*time.Second)

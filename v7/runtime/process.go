@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"sync"
 	"syscall"
@@ -168,7 +170,7 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 // printed while no worker read it. It stops once the tree is gone and the
 // file is drained; Done waits for that.
 func (p *process) tail(logs io.Writer, from int64) {
-	f, err := os.Open(logPath(p.plan.Dirs.Root))
+	f, err := p.openLog()
 	if err != nil {
 		return
 	}
@@ -190,6 +192,24 @@ func (p *process) tail(logs io.Writer, from int64) {
 		case <-p.gone:
 			io.Copy(logs, f)
 			return
+		case <-time.After(capPeriod):
+		}
+	}
+}
+
+// openLog opens the supervisor's log file, waiting while it does not exist
+// yet: a replacement worker can adopt the tree after the go-ahead and before
+// the supervisor creates the file. A tree that ends without one printed
+// nothing.
+func (p *process) openLog() (*os.File, error) {
+	for {
+		f, err := os.Open(logPath(p.plan.Dirs.Root))
+		if !errors.Is(err, fs.ErrNotExist) {
+			return f, err
+		}
+		select {
+		case <-p.gone:
+			return os.Open(logPath(p.plan.Dirs.Root)) // it may have created it last
 		case <-time.After(capPeriod):
 		}
 	}
