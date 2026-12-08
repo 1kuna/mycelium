@@ -13,7 +13,7 @@ var coverageSource FileRef
 // Profile-shaped submissions carry a frozen source archive in the file store.
 func coverageStore(t *testing.T, q *Queue, dir string) {
 	t.Helper()
-	if err := q.ConfigureFileStore(dir, 1<<20, true); err != nil {
+	if err := q.ConfigureFileStore(dir, true); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "source")
@@ -98,7 +98,8 @@ func TestEntryCoverageResourceFailuresKeepTypeEligible(t *testing.T) {
 				r.ExecutionCause = tc.cause
 			}
 			peak, resident := 2.13, 2.08
-			r.MemoryPeak = &AttemptMemoryPeak{HostGB: &resident, NonreclaimableGB: &resident, CgroupGB: &peak, Events: tc.events}
+			r.MemoryPeak = &AttemptMemoryPeak{HostGB: &resident, NonreclaimableGB: &resident, CgroupGB: &peak, Events: tc.events,
+				Learned: &memoryRunPeaks{RAM: memoryRunPool{PeakGB: resident}}}
 			if err := q.Complete(r); err != nil {
 				t.Fatal(err)
 			}

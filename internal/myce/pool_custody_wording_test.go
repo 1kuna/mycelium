@@ -103,7 +103,7 @@ func TestPoolCustodyWaitUnknownHolderSizing(t *testing.T) {
 		{Result: Result{Execution: Execution{ID: "gone", Attempt: 1}, Machine: m.ID, Session: m.Session}},
 		{Result: Result{Execution: Execution{ID: "moved-on", Attempt: 2}, Machine: m.ID, Session: m.Session}},
 	} {
-		if !q.poolCustodyConflicts(waiter, &m, o) {
+		if !q.poolCustodyConflicts(waiter, o) {
 			t.Fatalf("%s: unknown sizing no longer conflicts; admission changed", o.Result.ID)
 		}
 		q.s.Machines[m.ID] = &m

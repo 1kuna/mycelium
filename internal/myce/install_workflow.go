@@ -107,8 +107,6 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		"file-store":                     func() { c.FileStore = values.FileStore },
 		"checkpoints":                    func() { c.Checkpoints = values.Checkpoints },
 		"db":                             func() { c.DB = values.DB },
-		"file-store-bytes":               func() { c.FileStoreBytes = values.FileStoreBytes },
-		"file-store-production-reserve":  func() { c.FileStoreProductionReserve = values.FileStoreProductionReserve },
 		"environment-config": func() {
 			c.EnvironmentCatalog = values.EnvironmentCatalog
 			if installed == nil && c.EnvironmentCatalog != "" {
@@ -132,9 +130,6 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		c = ApplyHardwarePreflight(c, found)
 	}
 	c = c.MigrateUnifiedMemoryReserve()
-	if err := ResolveEnvironmentCacheSizing(&c, false); err != nil {
-		return err
-	}
 	if err := c.ValidateInstallPolicies(); err != nil {
 		return err
 	}

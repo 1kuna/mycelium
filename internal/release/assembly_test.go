@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -203,6 +205,32 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 	}
 	if _, gotVersion, err := ReadApproval(signedPath, publicPath, "https://publisher.invalid/release", "", false); err != nil || gotVersion != version {
 		t.Fatalf("read signed approval: version=%s, err=%v", gotVersion, err)
+	}
+	// A version alone resolves beside the queue's approved release directory,
+	// trusting the queue's publisher key and CA.
+	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/releases/"+version+"/release.json" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(signed)
+	}))
+	defer publisher.Close()
+	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw}))
+	current := myce.EnrollmentRelease{Origin: publisher.URL + "/releases/v3.0.0-test/", PublisherKey: pub, CACert: ca}
+	if approval, err := FetchApproval(t.Context(), current, version, false); err != nil || approval.Origin != publisher.URL+"/releases/"+version || !bytes.Equal(approval.SignedRelease, signed) {
+		t.Fatalf("fetch approval: %+v, %v", approval.Origin, err)
+	}
+	for name, change := range map[string]func(*myce.EnrollmentRelease, *string){
+		"other version": func(_ *myce.EnrollmentRelease, v *string) { *v = "v3.2.0-test" },
+		"other key":     func(c *myce.EnrollmentRelease, _ *string) { c.PublisherKey = make([]byte, ed25519.PublicKeySize) },
+		"other trust":   func(c *myce.EnrollmentRelease, _ *string) { c.CACert = "" },
+	} {
+		release, want := current, version
+		change(&release, &want)
+		if _, err := FetchApproval(t.Context(), release, want, false); err == nil {
+			t.Fatal(name, "accepted")
+		}
 	}
 	after, err := os.ReadDir(dir)
 	if err != nil || len(after) != len(before) {

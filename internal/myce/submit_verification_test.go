@@ -23,7 +23,7 @@ func TestSubmitDuringFileStoreChange(t *testing.T) {
 			// inputs and before entering the writer transaction.
 			nextStore := t.TempDir()
 			q.checkpointProbe = func() bool {
-				if err := q.ConfigureFileStore(nextStore, 1<<20, true); err != nil {
+				if err := q.ConfigureFileStore(nextStore, true); err != nil {
 					t.Error(err)
 				}
 				return true
@@ -44,7 +44,7 @@ func TestSubmitDuringFileStoreChange(t *testing.T) {
 
 func submitVerificationInput(t *testing.T, q *Queue) Spec {
 	t.Helper()
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 		t.Fatal(err)
 	}
 	source := filepath.Join(t.TempDir(), "input")

@@ -55,14 +55,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respond(w, map[string]any{"version": 1, "fingerprint": joiningPin, "queue_progress": progress}, nil)
 	})
 	a.registerCacheReferences(mux)
-	mux.HandleFunc("GET /api/environments/{key}/reference", func(w http.ResponseWriter, r *http.Request) {
-		key := r.PathValue("key")
-		if (FileRef{SHA256: key}).Validate() != nil {
-			respond(w, nil, errors.New("invalid environment key"))
-			return
-		}
-		respond(w, map[string]bool{"referenced": a.Queue.environmentReferenced(r.Context(), key)}, nil)
-	})
 	mux.HandleFunc("POST /api/portability", func(w http.ResponseWriter, r *http.Request) {
 		var request PortabilityRequest
 		if !decode(w, r, &request) {
@@ -401,7 +393,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		c.ephemeralRefusal = safeEphemeralRefusal(ephemeralRefusal(r.Header.Get(ephemeralRefusalHeader)))
 		if c.Machine.MemoryShadow != nil {
 			report := c.Machine.MemoryShadow
-			report.stopForecast = r.Header.Get(memoryStopHeader) == memoryStopProtocol
 			report.sampleAge = -1
 			if age, err := time.ParseDuration(r.Header.Get(memoryStopSampleAgeHeader)); err == nil && age >= 0 {
 				report.sampleAge = age
@@ -853,7 +844,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 		if err == nil {
 			c.publication.failed(nil) // A complete, acknowledged request clears history.
 		}
-		if c.singleAttempt || !retryCall(method, path, out, err) {
+		if c.singleAttempt || !retryCall(method, path, in, out, err) {
 			if last != nil && ctx.Err() != nil {
 				return &clientRetryStopped{last, ctx.Err()}
 			}
@@ -867,7 +858,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 	}
 }
 
-func retryCall(method, path string, out any, err error) bool {
+func retryCall(method, path string, in, out any, err error) bool {
 	// A clean EOF from JSON decoding is an empty reply. A broken connection
 	// arrives as a transport error or an unexpected EOF from a truncated body.
 	if err == nil || err == io.EOF {
@@ -881,7 +872,7 @@ func retryCall(method, path string, out any, err error) bool {
 	if idempotentRead(method, path) {
 		return RetryStatusRead(err)
 	}
-	if method != http.MethodPost || !replaySafePost[path] {
+	if !replaySafe(method, path, in) {
 		return false
 	}
 	var api *HTTPError
@@ -905,8 +896,16 @@ func idempotentRead(method, path string) bool {
 	return false
 }
 
-// Extension registration replays identically because it is keyed by digest.
-var replaySafePost = map[string]bool{"/api/extensions": true}
+// replaySafe reports whether sending the request again cannot repeat its
+// effect: a read, a digest-keyed extension registration, or a submission that
+// carries its key, which the queue reconciles to the original job.
+func replaySafe(method, path string, in any) bool {
+	if idempotentRead(method, path) || method == http.MethodPost && path == "/api/extensions" {
+		return true
+	}
+	spec, submit := in.(Spec)
+	return method == http.MethodPost && (path == "/api/jobs" || path == completionSubmitPath) && submit && spec.SubmissionKey != ""
+}
 
 func (c Client) callOnce(ctx context.Context, method, path string, in, out any) error {
 	return c.queueRequestClient().callOnceShared(ctx, method, path, in, out, "")
@@ -1059,11 +1058,8 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	if hc == nil {
 		hc = &http.Client{Transport: clientTransport}
 	}
-	spec, submit := in.(Spec)
-	replaySafe := idempotentRead(method, path) ||
-		method == http.MethodPost && (replaySafePost[path] || (path == "/api/jobs" || path == completionSubmitPath) && submit && spec.SubmissionKey != "")
 	defer c.transferLedger.workerLog(req)()
-	res, err := c.doQueueRequest(hc, req, replaySafe)
+	res, err := c.doQueueRequest(hc, req, replaySafe(method, path, in))
 	if c.devWorkerTrace != nil {
 		if err != nil {
 			devWorkerStage(ctx, "transport failed")
@@ -1110,14 +1106,6 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_version_conflict" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificMessage {
 				e.Message = message
 			}
-		}
-		if res.StatusCode == http.StatusNotFound && body.Code == "" && path == completionSubmitPath {
-			e.Code = "queue_upgrade_required"
-			e.Message = "queue does not support completion webhooks; upgrade the queue first"
-		}
-		if res.StatusCode == http.StatusNotFound && body.Code == "" && method == http.MethodGet && strings.HasPrefix(path, "/api/jobs/") && !strings.Contains(strings.TrimPrefix(path, "/api/jobs/"), "/") {
-			e.Code = "queue_upgrade_required"
-			e.Message = "queue too old for this client; upgrade the queue first"
 		}
 		return e
 	}

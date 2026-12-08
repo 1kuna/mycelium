@@ -927,7 +927,6 @@ func localEnvironmentPreparationFits(w Worker, jobs []Job, cpuOnly bool) bool {
 }
 
 func localAttemptAdmission(w Worker, jobs []Job, next Job, preparationCores ...int) error {
-	w.acceptMemoryOffer(&next)
 	if reason := w.storageRootReason(&next); reason != "" {
 		return errors.New(reason)
 	}
@@ -1417,7 +1416,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			}
 			if runtime.GOOS == "linux" && w.memoryCeilings != nil {
 				m.Capabilities = append(m.Capabilities, measuredLinuxRAMCapability)
-				if w.supportsMemoryStops() && cardStopKeep("xpu") > 0 {
+				if w.supportsMemoryStops() {
 					m.Capabilities = append(m.Capabilities, measuredXPUCardCapability, measuredXPUGroupCapability)
 				}
 			}
@@ -1583,7 +1582,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					key := attemptKey{d.ID, d.Attempt, d.Session}
 					if d.Job != nil {
 						j := *d.Job
-						admissionWorker.acceptMemoryOffer(&j)
 						j.LaunchTimings = &LaunchTimings{AssignmentReceivedAt: received, ObservedAt: received, CurrentPhase: launchDispatch}
 						if !j.Spec.Needs.cpuOnly() && len(j.AllocatedDevices) == 0 {
 							j.AllocatedDevices = []string{firstDevice(j, w.Machine)}

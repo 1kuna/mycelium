@@ -83,7 +83,7 @@ func sampledPoolAttempt(m *Machine, name string, e Execution, session string) *M
 
 func (q *Queue) freshMemoryPools(m *Machine, now time.Time) bool {
 	r := m.MemoryShadow
-	return r != nil && r.stopForecast && r.sampleAge >= 0 && !r.sampledAt.IsZero() &&
+	return r != nil && r.sampleAge >= 0 && !r.sampledAt.IsZero() &&
 		!now.Before(r.sampledAt) && now.Sub(r.sampledAt) < r.freshFor && q.workerFresh(m, now)
 }
 

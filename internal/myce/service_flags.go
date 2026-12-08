@@ -36,8 +36,8 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 		{"environment-config", "environment catalog", &c.EnvironmentCatalog},
 		{"environment-root", "shared environment root", &c.EnvironmentRoot},
 		{"environment-cache", "local environment cache", &c.EnvironmentCache},
-		{"environment-cache-bytes", "local environment cache bytes", &c.EnvironmentCacheBytes},
-		{"file-cache-bytes", "file cache ceiling in bytes (0: automatic)", &c.FileCacheBytes},
+		{"environment-cache-bytes", "retired and ignored; accepted for one release from already installed services", &c.EnvironmentCacheBytes},
+		{"file-cache-bytes", "retired and ignored; accepted for one release from already installed services", &c.FileCacheBytes},
 		{"secret-root", "worker-local named secrets directory", &c.SecretRoot},
 		{"gpu-telemetry-helper", "read-only GPU telemetry executable", &c.GPUTelemetryHelper},
 		{"heartbeat", "worker check-in interval", &c.Heartbeat},
@@ -60,8 +60,8 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 		{"log-retention", "completed log retention", &c.LogRetention},
 		{"file-retention", "terminal job file retention", &c.FileRetention},
 		{"file-store", "authoritative file store folder", &c.FileStore},
-		{"file-store-bytes", "file store byte limit", &c.FileStoreBytes},
-		{"file-store-production-reserve", "file store bytes reserved for production", &c.FileStoreProductionReserve},
+		{"file-store-bytes", "retired and ignored; accepted for one release from already installed services", &c.FileStoreBytes},
+		{"file-store-production-reserve", "retired and ignored; accepted for one release from already installed services", &c.FileStoreProductionReserve},
 		{"upload-spool-dir", "local upload spool", &c.UploadSpoolDir},
 		{"upload-spool-bytes", "upload spool bytes (-1: measured free disk)", &c.UploadSpoolBytes},
 		{"project-config", "project policy YAML", &c.ProjectConfig},
@@ -180,9 +180,6 @@ func (c ServiceConfig) ValidateInstall() error {
 	}
 	if !validMemoryValue(c.ReserveHostMemoryGB) || !validMemoryValue(c.Detection.MemoryGB) || !validMemoryValue(c.Detection.ReserveGB) {
 		return errors.New("memory sizes must be finite and nonnegative")
-	}
-	if c.Role == "queue" && (c.FileStoreBytes <= 0 || c.FileStoreProductionReserve < 0 || c.FileStoreProductionReserve > c.FileStoreBytes) {
-		return errors.New("file store needs a positive size and a production share no larger than it")
 	}
 	if strings.ContainsAny(c.SharedAuthority, "\x00\n\r") || sharedQueueDSNHasPassword(c.SharedAuthority) {
 		return errors.New("shared authority must be one line without a password")

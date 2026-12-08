@@ -22,11 +22,9 @@ import urllib.request
 import urllib.parse
 
 REPO = Path(__file__).resolve().parent.parent
-# MY-42: exercise the exact adjacent release used during rolling upgrades.
-# Advance this pair together at each release.
-PREVIOUS = "de85af7bb9c2e9cab370f034a1ab79de6b8cae00"
-OLD_VERSION = "v3.1.0-rc.20261203.s100r6.73"
-VERSION = "v3.1.0-rc.20261204.s100r6.74"
+# MY-42: exercise the exact adjacent release used during rolling upgrades. The
+# release command passes the deployed release; a checkout uses its newest tag.
+PREVIOUS = OLD_VERSION = VERSION = None
 FIXTURE = REPO / "scripts/testdata/upgrade_compat_test.go.txt"
 FIXTURE_SUPPORT = "queue_state_fixture_test.go"
 # Top-level source the build needs; `skills` is the consumer skill embedded in
@@ -771,6 +769,15 @@ if __name__ == "__main__":
         parser.error("--previous and --old-version must be supplied together")
     if args.previous:
         PREVIOUS, OLD_VERSION = args.previous, args.old_version
+    elif (REPO / ".git").exists():
+        OLD_VERSION = command(["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"])
+        PREVIOUS = command(["git", "rev-parse", OLD_VERSION + "^{commit}"])
+    else:
+        parser.error("job sources have no Git history: pass --previous and --old-version")
+    # The candidate compiles as a version just after its predecessor.
+    core, prerelease, _ = OLD_VERSION.partition("-")
+    major_minor, _, patch = core.rpartition(".")
+    VERSION = OLD_VERSION + ".candidate" if prerelease else f"{major_minor}.{int(patch) + 1}-candidate"
     install_signal_handlers()
     signal.alarm(600)
     try:

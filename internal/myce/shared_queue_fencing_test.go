@@ -786,7 +786,7 @@ func proofOpenSharedQueueRoots(t *testing.T, a *sharedQueueAuthority, dir, name,
 		t.Fatal(err)
 	}
 	writer := &sharedQueueWriter{authority: a, turn: turn, timeout: m.timeout, sequence: turn.head}
-	q, err := openQueue(path, checkpoints, clock, writer, lock, append([]QueueOption{WithFileStore(root, 1<<30, !nas)}, options...)...)
+	q, err := openQueue(path, checkpoints, clock, writer, lock, append([]QueueOption{WithFileStore(root, !nas)}, options...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -794,7 +794,7 @@ func proofOpenSharedQueueRoots(t *testing.T, a *sharedQueueAuthority, dir, name,
 		writer.disabled.Store(true)
 		_ = q.Close()
 	})
-	if err := q.ConfigureFileStore(root, 1<<30, !nas); err != nil {
+	if err := q.ConfigureFileStore(root, !nas); err != nil {
 		t.Fatal(err)
 	}
 	return q, turn

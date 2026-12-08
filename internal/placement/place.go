@@ -461,10 +461,9 @@ type route struct {
 	reservation  Reason
 	needs        Needs
 	setup        *cardRoom // The card a device setup runs on.
-	probe        bool
-	alone        bool // It needs the machine to itself.
-	hintsFit     bool // Its declared sizes fit what is free there now.
-	fallback     bool // GPU work's opted-in CPU route: taken only when no card route starts.
+	alone        bool      // It needs the machine to itself.
+	hintsFit     bool      // Its declared sizes fit what is free there now.
+	fallback     bool      // GPU work's opted-in CPU route: taken only when no card route starts.
 }
 
 // fit is the best route the job has on the machine. Each card backend is its
@@ -661,7 +660,6 @@ func (p *pass) shape(j *Job, rt *route, count int, preserves func(*route) Reason
 		rt.minRAM += n.MinCard // One pool holds both (the queue's MinimumGB).
 		if rt.backend == "cuda" {
 			rt.minRAM = max(rt.minRAM, j.UnifiedProductionFloor)
-			rt.probe = m.GuardedUnifiedProbe && !rt.size.ramKnown && rt.size.prior == 0 && j.UnifiedProductionFloor == 0
 		}
 	}
 	if m.Cores > 0 && rt.cores > m.Cores {
@@ -722,7 +720,7 @@ func (p *pass) shape(j *Job, rt *route, count int, preserves func(*route) Reason
 	// Pool custody (poolCustodyConflicts): a first CUDA run on unified memory,
 	// or a measured Mac offer at the 64 KiB floor, holds the pool alone; a
 	// hard floor or a prior peak sizes it beside others.
-	rt.alone = n.Exclusive == "host" || rt.size.whole || rt.backend == "cuda" && rt.unified && !rt.probe && !rt.size.ramKnown && rt.size.prior == 0 && j.UnifiedProductionFloor == 0 ||
+	rt.alone = n.Exclusive == "host" || rt.size.whole || rt.backend == "cuda" && rt.unified && !rt.size.ramKnown && rt.size.prior == 0 && j.UnifiedProductionFloor == 0 ||
 		rt.measured && m.OS == "darwin" && !rt.size.ramKnown && max(rt.minRAM, rt.size.prior) <= minimumRAM
 	switch until := n.AvoidUntil[m.ID]; {
 	case m.Gone:
@@ -915,7 +913,7 @@ func (p *pass) room(j *Job, rt *route) ([]*cardRoom, Reason) {
 			return nil, waitFor("memory", m.ID, need, slack, "GiB")
 		}
 		rt.ram = need
-	case rt.measured || rt.probe:
+	case rt.measured:
 		// A first run on a measured route starts at its floor; the worker's
 		// samples and stops hold the rest (memory v2 R6, measured offer).
 		need := max(rt.minRAM, rt.size.prior, minimumRAM)

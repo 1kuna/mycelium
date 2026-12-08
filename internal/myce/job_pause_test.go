@@ -71,7 +71,7 @@ func TestJobPauseResumeReopen(t *testing.T) {
 	q, clock := fixture(t)
 	s := spec("experiment")
 	s.SubmissionKey = "keep-identity"
-	if err := q.ConfigureFileStore(filepath.Join(t.TempDir(), "store"), 1<<20, true); err != nil {
+	if err := q.ConfigureFileStore(filepath.Join(t.TempDir(), "store"), true); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())

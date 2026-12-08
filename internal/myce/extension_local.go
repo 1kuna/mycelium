@@ -105,7 +105,7 @@ func rememberAuthoredBytecode(root string, e Extension) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data)
+	return writeFileAtomic(path, data, 0600, nil)
 }
 
 func readInstalledExtension(root string, expected Extension) (Extension, error) {

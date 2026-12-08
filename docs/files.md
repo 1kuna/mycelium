@@ -95,20 +95,20 @@ Finished jobs' files are kept for 72 hours by default (queue
 `--file-retention`; `0` keeps every file), then return `result_expired`. An upload nothing references,
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
-waits. The queue store refuses a new upload with HTTP 507
-`file_store_capacity` when it would pass `--file-store-bytes` or leave the
-queue's disk below its floor (about 40 GiB free).
+waits. The queue store has no size of its own; it refuses a new upload with HTTP 507
+`file_store_capacity` only when it would leave the queue's disk below its
+floor (about 40 GiB free). A worker on the same volume then frees that room
+for every class of work alike, and the writer's retry fits.
 
 Each machine runs one disk sweep. It collects worker scratch for a released,
 superseded or succeeded attempt promptly once it has no local custody or
 recovery obligations. A failed job's final attempt keeps its scratch for the
-file-retention window, unless the disk drops below its floor (about 40 GiB
-free) and removing caches can't restore it: then the sweep reclaims the
-oldest failures, by when they failed, asking the queue again just before
-each removal, and stops once the floor holds. Space for a waiting job or the
-queue's own store comes from caches only. A waiting job asks for space once its
-need doesn't fit above the floor placement uses, so the sweep frees what
-placement requires. Live and resumable attempts, local checkpoint jobs' scratch,
+file-retention window, unless the disk needs the room: the floor, a waiting
+job whose need doesn't fit above the floor placement uses, or a refused write
+to the queue's own store on that volume. Each is one demand on the disk, met
+by one pass: caches nobody needs, then the oldest failures by when they
+failed (asking the queue again just before each removal), then caches queued
+work needs, production's last. The pass stops once the demand fits. Live and resumable attempts, local checkpoint jobs' scratch,
 `--file-retention 0` holds and unreleased files are never candidates. An old folder
 with no verifiable attempt identity stays protected. The queue's copies keep
 their full retention.

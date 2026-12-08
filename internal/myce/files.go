@@ -50,19 +50,17 @@ func verifyFile(ctx context.Context, path string, ref FileRef) (verifyErr error)
 	return jobfiles.VerifyPath(ctx, path, ref)
 }
 
-// FileStore is the queue's content-addressed store with its configured size
-// and the share kept for production writes.
+// FileStore is the queue's content-addressed store. It has no size of its
+// own: it may fill its volume down to the disk floor (MY-58).
 type FileStore struct {
 	*filestore.Store
-	root              string
-	limit             int64
-	productionReserve uint64
-	locks             tus.Locker
-	diskProbe         func(string) (DiskReading, error)
-	// The bytes in blobs/. A walk counts them when the store opens and each
-	// sweep's walk corrects the count; placements add to it in between.
-	// counted closes after the first walk that succeeds; recounting keeps
-	// walks from overlapping.
+	root      string
+	locks     tus.Locker
+	diskProbe func(string) (DiskReading, error)
+	// The bytes in blobs/, for status. A walk counts them when the store opens
+	// and each sweep's walk corrects the count; placements add to it in
+	// between. counted closes after the first walk that succeeds; recounting
+	// keeps walks from overlapping.
 	stored      atomic.Uint64
 	counted     chan struct{}
 	countedOnce sync.Once
@@ -76,12 +74,11 @@ type FileStore struct {
 
 type blockedFileStoreWrite struct {
 	at       time.Time
-	headroom uint64 // Payload plus any production reserve it must leave free.
+	headroom uint64 // The refused payload.
 }
 
 type fileStoreConfiguration struct {
 	root        string
-	limit       int64
 	checkpoints bool
 }
 
@@ -99,10 +96,7 @@ func (j Job) storedFileResults() bool {
 	return false
 }
 
-func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64) (*FileStore, error) {
-	if limit <= 0 || reserve > uint64(limit) {
-		return nil, errors.New("file store needs a positive size and a production share no larger than it")
-	}
+func (q *Queue) prepareFileStore(root string) (*FileStore, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -120,7 +114,7 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64) (*Fil
 	if err != nil {
 		return nil, err
 	}
-	s := &FileStore{Store: store, root: root, limit: limit, productionReserve: reserve, locks: q.uploadLocks, diskProbe: workerDiskProbe, counted: make(chan struct{})}
+	s := &FileStore{Store: store, root: root, locks: q.uploadLocks, diskProbe: workerDiskProbe, counted: make(chan struct{})}
 	if s.locks == nil {
 		s.locks = filelocker.New(filepath.Join(root, "uploads"))
 	}
@@ -156,11 +150,8 @@ func withUploadLocks(locks tus.Locker) QueueOption {
 	return func(q *Queue) { q.uploadLocks = locks }
 }
 
-func (q *Queue) ConfigureFileStore(root string, limit int64, checkpoints bool) error {
-	if q.fileStoreProductionReserve < 0 {
-		return errors.New("file store needs a positive size and a production share no larger than it")
-	}
-	s, err := q.prepareFileStore(root, limit, uint64(q.fileStoreProductionReserve))
+func (q *Queue) ConfigureFileStore(root string, checkpoints bool) error {
+	s, err := q.prepareFileStore(root)
 	if err != nil {
 		return err
 	}
@@ -184,10 +175,6 @@ func (q *Queue) ConfigureFileStore(root string, limit int64, checkpoints bool) e
 	return nil
 }
 
-func WithFileStoreProductionReserve(bytes int64) QueueOption {
-	return func(q *Queue) { q.fileStoreProductionReserve = bytes }
-}
-
 // verify confirms the exact bytes are stored. Their name is their digest,
 // checked when they arrived.
 func (s *FileStore) verify(_ context.Context, ref FileRef) (verifyErr error) {
@@ -202,31 +189,21 @@ func (s *FileStore) syncDir(dir string) error {
 	return filestore.SyncDir(dir)
 }
 
-// FileStoreStatus is the store's size against its limit and the disk floor.
+// FileStoreStatus is the store's size and its room above the disk floor.
 // Store is a public role name, never a private filesystem path.
 type FileStoreStatus struct {
-	Store                  string `json:"store"`
-	UsedBytes              uint64 `json:"used_bytes"`
-	OpenUploadBytes        uint64 `json:"open_upload_bytes"`
-	FreeBytes              uint64 `json:"free_bytes"`
-	LimitBytes             uint64 `json:"limit_bytes"`
-	ProductionReserveBytes uint64 `json:"production_reserve_bytes"`
-	DiskFreeBytes          uint64 `json:"disk_free_bytes"`
-	FloorBytes             uint64 `json:"floor_bytes"`
-	Error                  string `json:"error,omitempty"`
-	volumeFree             uint64 // Headroom after the disk floor and open uploads.
-	quotaFree              uint64 // Headroom under the store limit after open uploads.
+	Store           string `json:"store"`
+	UsedBytes       uint64 `json:"used_bytes"`
+	OpenUploadBytes uint64 `json:"open_upload_bytes"`
+	FreeBytes       uint64 `json:"free_bytes"` // Above the floor, after open uploads.
+	DiskFreeBytes   uint64 `json:"disk_free_bytes"`
+	FloorBytes      uint64 `json:"floor_bytes"`
+	Error           string `json:"error,omitempty"`
 }
 
 // capacity reads the volume now; stored bytes come from the running count.
 func (s *FileStore) capacity() FileStoreStatus {
-	status := FileStoreStatus{Store: "queue-file-store", LimitBytes: uint64(s.limit), ProductionReserveBytes: s.productionReserve, UsedBytes: s.stored.Load()}
-	select {
-	case <-s.counted:
-	default:
-		status.Error = "file store capacity unavailable: stored bytes not yet counted"
-		return status
-	}
+	status := FileStoreStatus{Store: "queue-file-store", UsedBytes: s.stored.Load()}
 	pending, err := s.Pending()
 	disk, diskErr := s.diskProbe(s.root)
 	if err = errors.Join(err, diskErr); err != nil || disk.TotalBytes == 0 {
@@ -235,10 +212,7 @@ func (s *FileStore) capacity() FileStoreStatus {
 	}
 	status.OpenUploadBytes = pending
 	status.DiskFreeBytes, status.FloorBytes = disk.FreeBytes, jobfiles.DiskFloor(disk.TotalBytes)
-	committed := addDiskBytes(status.UsedBytes, pending)
-	status.volumeFree = disk.FreeBytes - min(disk.FreeBytes, addDiskBytes(status.FloorBytes, pending))
-	status.quotaFree = status.LimitBytes - min(status.LimitBytes, committed)
-	status.FreeBytes = min(status.quotaFree, status.volumeFree)
+	status.FreeBytes = disk.FreeBytes - min(disk.FreeBytes, addDiskBytes(status.FloorBytes, pending))
 	return status
 }
 
@@ -262,61 +236,31 @@ func (q *Queue) admitFileWrite(r *http.Request, need uint64) error {
 	}
 	q.mu.RLock()
 	store := q.files
-	production := q.productionFileWrite(r)
 	q.mu.RUnlock()
 	if store == nil {
 		return sharedFileStoreUnready()
 	}
-	return store.admit(r.Context(), need, production)
+	return store.admit(need)
 }
 
-// admit refuses need new bytes past the store's limit or below the disk floor
-// (MY-58). Production writes may use the production share; others may not.
-// It first waits for the count of stored bytes, one walk after startup.
-func (s *FileStore) admit(ctx context.Context, need uint64, production bool) error {
+// admit refuses need new bytes below the disk floor (MY-58), the store's only
+// limit. A refusal asks a worker on the same volume to free that much (see
+// localFileStorePressure); the writer's retry then fits.
+func (s *FileStore) admit(need uint64) error {
 	if need == 0 {
 		return nil
-	}
-	select {
-	case <-s.counted:
-	case <-ctx.Done():
-		return ctx.Err()
 	}
 	status := s.capacity()
 	if status.Error != "" {
 		return &HTTPError{Status: http.StatusServiceUnavailable, Code: "file_store_unavailable", Message: "queue-file-store capacity unavailable; retry when storage is healthy"}
 	}
-	var reserve uint64
-	if !production {
-		reserve = status.ProductionReserveBytes
-	}
-	free := status.FreeBytes - min(status.FreeBytes, reserve)
-	if need > free {
-		headroom := addDiskBytes(need, reserve)
-		if headroom > status.volumeFree && headroom <= status.quotaFree {
-			s.blocked.Store(&blockedFileStoreWrite{at: s.Now(), headroom: headroom})
-		}
+	if need > status.FreeBytes {
+		s.blocked.Store(&blockedFileStoreWrite{at: s.Now(), headroom: need})
 		return &HTTPError{Status: http.StatusInsufficientStorage, Code: "file_store_capacity", Message: fmt.Sprintf(
-			"queue-file-store: need=%d bytes free=%d bytes used=%d bytes disk_free=%d bytes floor=%d bytes production_reserve=%d bytes; files nothing references go when retention ends, or raise --file-store-bytes or free space on the queue volume",
-			need, free, status.UsedBytes, status.DiskFreeBytes, status.FloorBytes, status.ProductionReserveBytes)}
+			"queue-file-store: need=%d bytes free=%d bytes used=%d bytes disk_free=%d bytes floor=%d bytes; a worker on this volume frees caches and retained attempt files for it, files nothing references go when retention ends",
+			need, status.FreeBytes, status.UsedBytes, status.DiskFreeBytes, status.FloorBytes)}
 	}
 	return nil
-}
-
-// Caller holds q.mu. A write that names no job may use the production share,
-// as writes from clients that send no identity always could.
-func (q *Queue) productionFileWrite(r *http.Request) bool {
-	if a, ok := r.Context().Value(fileStoreAttemptKey{}).(fileStoreAttempt); ok {
-		j := q.s.Jobs[a.ID]
-		return j != nil && q.priorityMatch(j.Spec).Tier == "production"
-	}
-	if s, ok := r.Context().Value(fileStoreSubmissionKey{}).(Spec); ok {
-		if s.Class == "" {
-			s.Class = q.s.Policies[s.Project].DefaultCallPriority
-		}
-		return s.Class != "" && s.Class != "experiment" && q.priorityMatch(s).Tier == "production"
-	}
-	return true
 }
 
 // PreflightFileStore checks that a whole manifest fits before its first

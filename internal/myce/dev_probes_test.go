@@ -18,8 +18,7 @@ import (
 func devProbe(t *testing.T) (*Dev, DevConfig, context.Context) {
 	t.Helper()
 	root := newTestStateRoot(t)
-	c := DevConfig{EnvironmentCacheLimit: 1 << 30, Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"), Address: "127.0.0.1:0", Token: "probe-token", Workers: 1, MemoryGB: 8, Interval: 10 * time.Millisecond}
-	c.environmentSizeLimit = func(string) (int64, error) { return environmentCacheSize(23 << 30) }
+	c := DevConfig{Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"), Address: "127.0.0.1:0", Token: "probe-token", Workers: 1, MemoryGB: 8, Interval: 10 * time.Millisecond}
 	t.Setenv("MYCE_TOKEN", c.Token)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
@@ -55,8 +54,9 @@ func TestDevProbeQueueRestart(t *testing.T) {
 	marker := filepath.Join(filepath.Dir(c.Database), "once")
 	s.Run.Command = []string{"sh", "-c", `printf x >> "$1"`, "fixture", marker}
 	var accepted Job
-	// Lose the HTTP response after the real server commits the submission.
-	lost := d.client
+	// Lose one HTTP response after the real server commits the submission;
+	// the caller then replays it.
+	lost := d.client.WithoutRetries()
 	lost.HTTP = &http.Client{Transport: lostDevSubmitResponse{http.DefaultTransport}}
 	if err := lost.Call(ctx, "POST", "/api/jobs", s, nil); err == nil {
 		t.Fatal("lost POST returned a response")

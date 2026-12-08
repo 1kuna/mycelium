@@ -52,15 +52,10 @@ func TestUnifiedCUDAAdmitsFromTheHostReading(t *testing.T) {
 	if got := place([]Machine{m}, holder, Job{ID: "cold", Project: "p"}); len(got.Starts) != 1 || got.Starts[0].RAM != 26 {
 		t.Fatalf("cold CPU charge: %+v", got)
 	}
-	// A qualified local pressure stop may probe alongside measured work at
-	// the floor. Without that guard, even ample measured room is exclusive.
-	probe := Job{ID: "probe", Project: "p", Class: "production", Needs: Needs{Backends: []string{"cuda"}}}
-	if got := place([]Machine{m}, holder, probe); len(got.Starts) != 0 {
-		t.Fatalf("unguarded cold accelerator shared RAM: %+v", got)
-	}
-	m.GuardedUnifiedProbe = true
-	if got := place([]Machine{m}, holder, probe); len(got.Starts) != 1 || got.Starts[0].RAM != minimumRAM || got.Starts[0].Solitary {
-		t.Fatalf("guarded probe did not start at the floor: %+v", got)
+	// A cold CUDA run is unsized, so even ample measured room is exclusive.
+	cold := Job{ID: "probe", Project: "p", Class: "production", Needs: Needs{Backends: []string{"cuda"}}}
+	if got := place([]Machine{m}, holder, cold); len(got.Starts) != 0 {
+		t.Fatalf("cold accelerator shared RAM: %+v", got)
 	}
 }
 

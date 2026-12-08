@@ -18,7 +18,7 @@ func powerCheckin(t *testing.T, q *Queue, m Machine, epoch workerPowerEpoch, rep
 
 func TestWorkerSleepFencesAttemptsAndResumesAcceptedFiles(t *testing.T) {
 	q, clock := fixture(t)
-	if err := q.ConfigureFileStore(q.files.root, 100<<30, true); err != nil {
+	if err := q.ConfigureFileStore(q.files.root, true); err != nil {
 		t.Fatal(err)
 	}
 	first, _ := fileGenerationAssignment(t, q)

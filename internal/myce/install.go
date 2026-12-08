@@ -132,6 +132,8 @@ type ServiceConfig struct {
 
 	ProductionInfrastructureRetries int `json:"production_infrastructure_retries"`
 
+	// Retired: the disk floor is the store's only limit. Saved for one
+	// release because the previous installer requires a positive size.
 	FileStoreBytes             int64 `json:"file_store_bytes"`
 	FileStoreProductionReserve int64 `json:"file_store_production_reserve"`
 
@@ -181,30 +183,32 @@ type ServiceConfig struct {
 	NativeReadRoots    []string `json:"native_read_roots"`
 	NativeExecuteRoots []string `json:"native_execute_roots"`
 
-	Path                   string    `json:"path"`
-	EnvironmentRoot        string    `json:"environment_root"`
-	Role                   string    `json:"role"`
-	Detection              Detection `json:"detection"`
-	Name                   string    `json:"name"`
-	Queue                  string    `json:"queue"`
-	Listen                 string    `json:"listen"`
-	DiscoveryListen        string    `json:"discovery_listen,omitempty"`
-	NAS                    string    `json:"nas"`
-	Checkpoints            string    `json:"checkpoint_root"`
-	ModelRoot              string    `json:"model_root"`
-	SecretRoot             string    `json:"secret_root,omitempty"`
-	EnvironmentCatalog     string    `json:"environment_catalog"`
-	State                  string    `json:"state_dir"`
-	ModelCache             string    `json:"model_cache"`
-	EnvironmentCache       string    `json:"environment_cache"`
-	FileCacheBytes         int64     `json:"file_cache_bytes,omitempty"`
-	FileCacheBytesExplicit bool      `json:"file_cache_bytes_explicit,omitempty"`
-	ModelCacheBytes        int64     `json:"model_cache_bytes,omitempty"` // Retired; read for one release so saved configs still decode.
-	EnvironmentCacheBytes  int64     `json:"environment_cache_bytes"`
-	Binary                 string    `json:"binary"`
-	Credentials            string    `json:"credentials"`
-	Service                string    `json:"service"`
-	Config                 string    `json:"config"`
+	Path               string    `json:"path"`
+	EnvironmentRoot    string    `json:"environment_root"`
+	Role               string    `json:"role"`
+	Detection          Detection `json:"detection"`
+	Name               string    `json:"name"`
+	Queue              string    `json:"queue"`
+	Listen             string    `json:"listen"`
+	DiscoveryListen    string    `json:"discovery_listen,omitempty"`
+	NAS                string    `json:"nas"`
+	Checkpoints        string    `json:"checkpoint_root"`
+	ModelRoot          string    `json:"model_root"`
+	SecretRoot         string    `json:"secret_root,omitempty"`
+	EnvironmentCatalog string    `json:"environment_catalog"`
+	State              string    `json:"state_dir"`
+	ModelCache         string    `json:"model_cache"`
+	EnvironmentCache   string    `json:"environment_cache"`
+	// Retired cache sizes: caches use the disk down to its floor. Read and
+	// kept for one release so saved configs still decode and roll back.
+	FileCacheBytes         int64  `json:"file_cache_bytes,omitempty"`
+	FileCacheBytesExplicit bool   `json:"file_cache_bytes_explicit,omitempty"`
+	ModelCacheBytes        int64  `json:"model_cache_bytes,omitempty"`
+	EnvironmentCacheBytes  int64  `json:"environment_cache_bytes"`
+	Binary                 string `json:"binary"`
+	Credentials            string `json:"credentials"`
+	Service                string `json:"service"`
+	Config                 string `json:"config"`
 
 	// A queue with a shared authority runs as a shared-queue member. The
 	// password stays in its own private file, never in this config or argv.
@@ -254,8 +258,6 @@ func PlanInstall(role, home, root, nas, queue, name string, d Detection, account
 	c.State = filepath.Join(root, role, "state")
 	c.ModelCache = filepath.Join(c.State, "model-cache")
 	c.EnvironmentCache = filepath.Join(c.State, "environment-cache")
-	c.FileCacheBytes = 0
-	c.EnvironmentCacheBytes = 20 * 1024 * 1024 * 1024
 	c.Checkpoints = filepath.Join(nas, "mycelium", "checkpoints")
 	c.ModelRoot = filepath.Join(nas, "mycelium", "models")
 	c.DB = filepath.Join(c.State, "myce.db")
@@ -269,7 +271,7 @@ func PlanInstall(role, home, root, nas, queue, name string, d Detection, account
 	c.Heartbeat = time.Second
 	c.LogRetention = DefaultLogRetention
 	c.FileRetention = DefaultFileRetention
-	c.FileStoreBytes = 100 << 30
+	c.FileStoreBytes = 100 << 30 // For the previous installer only.
 	c.RestartGrace = RestartGrace
 	c.ProductionInfrastructureRetries = DefaultProductionInfrastructureRetries
 	// Worker configs retain these unused schema values so older installers can
@@ -410,7 +412,7 @@ func Install(ctx context.Context, c ServiceConfig, executable, token string, com
 	if err != nil {
 		return err
 	}
-	put := func(path string, data []byte, mode os.FileMode) error { return writeInstallFile(path, data, mode, nil) }
+	put := func(path string, data []byte, mode os.FileMode) error { return writeFileAtomic(path, data, mode, nil) }
 	if err := put(filepath.Join(c.State, installStorageReceiptFile), receipt, 0600); err != nil {
 		return err
 	}
@@ -645,7 +647,7 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 const DefaultUploadSpoolBytes int64 = 1<<53 - 1
 
 func ReadServiceConfig(path string) (ServiceConfig, error) {
-	c := ServiceConfig{ProductionInfrastructureRetries: DefaultProductionInfrastructureRetries, FileRetention: DefaultFileRetention, FileStoreBytes: 100 << 30, FileCacheBytes: 0}
+	c := ServiceConfig{ProductionInfrastructureRetries: DefaultProductionInfrastructureRetries, FileRetention: DefaultFileRetention, FileStoreBytes: 100 << 30}
 	b, e := os.ReadFile(path)
 	if e != nil {
 		return c, e
@@ -780,14 +782,11 @@ func (c ServiceConfig) Args() []string {
 		// automatic port in systemd's argv that can become stale after fallback.
 		args = append(args, "--service-config", c.Config)
 	} else {
-		args = []string{"join", "--memory-swap-max-bytes", strconv.FormatInt(c.MemorySwapMaxBytes, 10), "--name", c.Name, "--gpu", c.Detection.Platform, "--state-dir", c.State, "--checkpoint-root", c.Checkpoints, "--job-file-root", c.NAS, "--model-root", c.ModelRoot, "--model-cache", c.ModelCache, "--environment-root", c.EnvironmentRoot, "--environment-cache", c.EnvironmentCache, "--environment-cache-bytes", strconv.FormatInt(c.EnvironmentCacheBytes, 10)}
+		args = []string{"join", "--memory-swap-max-bytes", strconv.FormatInt(c.MemorySwapMaxBytes, 10), "--name", c.Name, "--gpu", c.Detection.Platform, "--state-dir", c.State, "--checkpoint-root", c.Checkpoints, "--job-file-root", c.NAS, "--model-root", c.ModelRoot, "--model-cache", c.ModelCache, "--environment-root", c.EnvironmentRoot, "--environment-cache", c.EnvironmentCache}
 	}
 	if c.Role == "worker" {
 		if c.SecretRoot != "" {
 			args = append(args, "--secret-root", c.SecretRoot)
-		}
-		if c.FileCacheBytes > 0 {
-			args = append(args, "--file-cache-bytes", strconv.FormatInt(c.FileCacheBytes, 10))
 		}
 		if c.GPUTelemetryHelper != "" {
 			args = append(args, "--gpu-telemetry-helper", c.GPUTelemetryHelper)
@@ -809,7 +808,6 @@ func (c ServiceConfig) Args() []string {
 	if c.Role == "queue" {
 		// Always rendered: a saved zero means retain until release, not the default.
 		args = append(args, "--file-retention", c.FileRetention.String())
-		args = append(args, "--file-store-bytes", strconv.FormatInt(c.FileStoreBytes, 10), "--file-store-production-reserve", strconv.FormatInt(c.FileStoreProductionReserve, 10))
 		for _, v := range [][2]string{{"--project-config", c.ProjectConfig}, {"--host-config", c.HostConfig}, {"--upload-spool-dir", c.UploadSpoolDir}, {"--file-store", c.FileStore}} {
 			if v[1] != "" {
 				args = append(args, v[0], v[1])

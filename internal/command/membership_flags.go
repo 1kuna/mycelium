@@ -34,23 +34,23 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 	var visible, hidden string
 	switch source.Name() {
 	case "join":
-		visible = "checkpoint-root device environments environment-cache environment-cache-bytes environment-config " +
-			"environment-root extension-root fake-memory-gb file-cache file-cache-bytes gpu gpu-telemetry-helper heartbeat " +
+		visible = "checkpoint-root device environments environment-cache environment-config " +
+			"environment-root extension-root fake-memory-gb file-cache gpu gpu-telemetry-helper heartbeat " +
 			"host-id job-file-root joining-file log-retention max-jobs model-cache " +
 			"model-root name " +
 			"native-read-root native-exec-root queue secret-root state-dir token"
-		hidden = "attempt-custodian device-settings enrollment memory-swap-max-bytes model-cache-bytes service-config shared-queue-proof " + strings.Join(legacyJoinFlags, " ")
+		hidden = "attempt-custodian device-settings enrollment environment-cache-bytes file-cache-bytes memory-swap-max-bytes model-cache-bytes service-config shared-queue-proof " + strings.Join(legacyJoinFlags, " ")
 	case "queue":
 		visible = "allow-downgrade checkpoints db debug-listen deadline-loss-timeout discovery discovery-listen " +
-			"environment-config experiment-loss-timeout file-retention file-store file-store-bytes file-store-production-reserve " +
+			"environment-config experiment-loss-timeout file-retention file-store " +
 			"health-notify notify-allow health-storage-delay checkpoint-expiry-grace host-config identity-dir listen log-retention " +
 			"production-infrastructure-retries " +
 			"production-loss-timeout project-config queue release-ca release-key release-manifest release-url restart-grace " +
 			"shared-authority shared-authority-password-file token"
-		hidden = "service-config shared-queue-proof upload-spool-bytes upload-spool-dir"
+		hidden = "file-store-bytes file-store-production-reserve service-config shared-queue-proof upload-spool-bytes upload-spool-dir"
 	case "dev":
-		visible = "checkpoints db environment-cache-bytes environment-config environments extension-root fake-memory-gb " +
-			"fake-unified-memory file-retention file-store file-store-bytes file-store-production-reserve gpu heartbeat host-config " +
+		visible = "checkpoints db environment-config environments extension-root fake-memory-gb " +
+			"fake-unified-memory file-retention file-store gpu heartbeat host-config " +
 			"host-id job-file-root listen " +
 			"production-infrastructure-retries project-config token workers"
 

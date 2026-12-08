@@ -30,8 +30,6 @@ type SharedQueueMemberConfig struct {
 	// Endpoint is the address other members forward to while this member
 	// coordinates. It must be reachable from every member.
 	Endpoint string
-	// FileStoreBytes limits the shared file store (default 100 GiB).
-	FileStoreBytes int64
 	// Options and Configure apply the installed queue settings to the queue
 	// each coordinator turn opens. Configure runs before the turn is routable.
 	Options   []QueueOption
@@ -159,9 +157,6 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 	}
 	if cfg.lease < 3*cfg.interval || cfg.interval <= 0 {
 		return nil, errors.New("the shared queue turn must span at least three renewal intervals")
-	}
-	if cfg.FileStoreBytes == 0 {
-		cfg.FileStoreBytes = 100 << 30
 	}
 	if cfg.verifyBundles == nil {
 		cfg.verifyBundles = verifyFrozenBundleFiles
@@ -377,7 +372,7 @@ func (m *sharedQueueMember) promote(ctx context.Context, turn sharedQueueTurn) s
 	held := make(chan error, 1)
 	go func() { held <- m.holdTurn(hold, turn) }()
 	writer := &sharedQueueWriter{authority: m.authority, turn: turn, sequence: turn.head, timeout: m.timeout}
-	options := append([]QueueOption{WithFileStore(m.cfg.FileStore, m.cfg.FileStoreBytes, true), withUploadLocks(m.uploads)}, m.cfg.Options...)
+	options := append([]QueueOption{WithFileStore(m.cfg.FileStore, true), withUploadLocks(m.uploads)}, m.cfg.Options...)
 	q, err := openQueue(m.cfg.Database, m.cfg.Checkpoints, m.cfg.Clock, writer, m.lock, options...)
 	if err != nil {
 		stopHold()
@@ -519,8 +514,7 @@ func (m *sharedQueueMember) prepareStorage(ctx context.Context, q *Queue) {
 }
 
 func (m *sharedQueueMember) prepareStorageOnce(ctx context.Context, q *Queue) *FileStore {
-	reserve := max(q.fileStoreProductionReserve, 0) // Fixed by startup options.
-	store, err := q.prepareFileStore(m.cfg.FileStore, m.cfg.FileStoreBytes, uint64(reserve))
+	store, err := q.prepareFileStore(m.cfg.FileStore)
 	if err != nil || ctx.Err() != nil {
 		return nil
 	}

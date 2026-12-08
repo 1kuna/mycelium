@@ -72,8 +72,6 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 			f.StringVar(&v.FileStore, "file-store", "", "file store every shared-queue member serves, as chosen at cutover (empty: beside the database)")
 			f.StringVar(&v.Checkpoints, "checkpoints", "", "checkpoint root the cutover used, when it isn't NAS/mycelium/checkpoints")
 			f.StringVar(&v.DB, "db", "", "database a rollback restored into")
-			f.Int64Var(&v.FileStoreBytes, "file-store-bytes", 0, "disk bytes given to job files (default 100 GiB)")
-			f.Int64Var(&v.FileStoreProductionReserve, "file-store-production-reserve", 0, "file store bytes kept for production work")
 		} else {
 			f.StringVar(&v.Device, "device", "", "card this instance owns")
 			f.Float64Var(&v.ReserveHostMemoryGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")

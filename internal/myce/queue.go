@@ -163,24 +163,23 @@ type Queue struct {
 	onboardingNAS                   NASIdentity
 	productionInfrastructureRetries int
 
-	fileReferenceRevision      uint64
-	fileReferenceSums          map[string]uint64 // Holder -> fileReferenceSum of its committed rows.
-	fileReferencePending       map[string]bool   // releasePendingJobs at the last commit.
-	environmentRevision        uint64
-	fileCollection             sync.Mutex // One job-file collection pass at a time; never held by requests.
-	fileRetention              time.Duration
-	files                      *FileStore
-	startupFiles               *fileStoreConfiguration
-	fileStoreProductionReserve int64
-	fileCheckpoints            bool
-	submitVerificationSlot     chan struct{}
-	nasProbe                   checkpointAvailability
-	nasRecent                  recentAvailability
-	nasProbeIO                 func(root string, progress func()) bool // Test seam; checkpointAvailable by default.
-	nasProgress                checkpointProgressReader
-	shards                     checkpointShards
-	checkpointGrace            time.Duration
-	nasAvailable               bool
+	fileReferenceRevision  uint64
+	fileReferenceSums      map[string]uint64 // Holder -> fileReferenceSum of its committed rows.
+	fileReferencePending   map[string]bool   // releasePendingJobs at the last commit.
+	environmentRevision    uint64
+	fileCollection         sync.Mutex // One job-file collection pass at a time; never held by requests.
+	fileRetention          time.Duration
+	files                  *FileStore
+	startupFiles           *fileStoreConfiguration
+	fileCheckpoints        bool
+	submitVerificationSlot chan struct{}
+	nasProbe               checkpointAvailability
+	nasRecent              recentAvailability
+	nasProbeIO             func(root string, progress func()) bool // Test seam; checkpointAvailable by default.
+	nasProgress            checkpointProgressReader
+	shards                 checkpointShards
+	checkpointGrace        time.Duration
+	nasAvailable           bool
 
 	observationLive map[string]*Job
 
@@ -287,9 +286,9 @@ func (q *Queue) traceStartup(phase string) {
 
 // WithFileStore selects storage before startup verifies frozen bundle references.
 // An empty root uses the queue database's .files directory.
-func WithFileStore(root string, limit int64, checkpoints bool) QueueOption {
+func WithFileStore(root string, checkpoints bool) QueueOption {
 	return func(q *Queue) {
-		q.startupFiles = &fileStoreConfiguration{root, limit, checkpoints}
+		q.startupFiles = &fileStoreConfiguration{root, checkpoints}
 	}
 }
 
@@ -454,9 +453,9 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		return nil, fmt.Errorf("load memory evidence: %w", err)
 	}
 	q.traceStartup("load_indexes")
-	fileRoot, fileLimit, fileCheckpoints := "", int64(100<<30), false
+	fileRoot, fileCheckpoints := "", false
 	if q.startupFiles != nil {
-		fileRoot, fileLimit, fileCheckpoints = q.startupFiles.root, q.startupFiles.limit, q.startupFiles.checkpoints
+		fileRoot, fileCheckpoints = q.startupFiles.root, q.startupFiles.checkpoints
 	}
 	if fileRoot == "" {
 		fileRoot = path + ".files"
@@ -466,7 +465,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		// verification pass. Checkpoint mode stays fixed from startup.
 		q.fileCheckpoints = fileCheckpoints
 	} else {
-		if err = q.ConfigureFileStore(fileRoot, fileLimit, fileCheckpoints); err == nil {
+		if err = q.ConfigureFileStore(fileRoot, fileCheckpoints); err == nil {
 			err = q.verifyBundleFiles()
 		}
 		if err != nil {
@@ -1593,7 +1592,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 						now := q.clock.Now()
 						j.FinishedAt = &now
 					} else if learned || j.Reason == memoryPressureCause {
-						q.retryMemoryStop(j, learned)
+						q.retryMemoryStop(j)
 					} else if !awaitFinal {
 						q.retry(j, j.Reason)
 					}
@@ -1777,7 +1776,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			admissionRequeueOutcome(&outcome)
 		}
 	} else if poolPressure && !r.Success && !oomFailure {
-		q.retryMemoryStop(j, learnedMemoryStop)
+		q.retryMemoryStop(j)
 	} else if !r.Success && !oomFailure && cancelledPreparation(r) {
 		// Started is an authorization fence, not proof main executed. A worker
 		// lifecycle cancellation with exact no-main evidence spends no budget.
@@ -1820,7 +1819,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		if pooledMemory(j) && memoryPools(j).LimitGB > 0 {
 			j.State, j.Reason = "failed", "command exceeded explicit memory limit"
 		} else if j.StartedAt != nil && (learnedMemoryStop || r.MemoryPeak != nil || poolPressure) {
-			q.retryMemoryStop(j, learnedMemoryStop)
+			q.retryMemoryStop(j)
 		} else {
 			j.State, j.Reason = "failed", "command failed: "+r.Error
 		}
@@ -2123,7 +2122,6 @@ func cloneMachine(m *Machine) Machine {
 		out.HostHealth.delivery = m.HostHealth.delivery
 	}
 	if out.MemoryShadow != nil {
-		out.MemoryShadow.stopForecast = m.MemoryShadow.stopForecast
 		out.MemoryShadow.sampleAge = m.MemoryShadow.sampleAge
 		out.MemoryShadow.sampledAt = m.MemoryShadow.sampledAt
 		out.MemoryShadow.freshFor = m.MemoryShadow.freshFor

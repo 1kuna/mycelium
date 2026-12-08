@@ -68,7 +68,7 @@ func fileTransferQueue(t *testing.T, cut func(*http.Request) (int64, bool)) (myc
 	root := t.TempDir()
 	queue, err := myce.Open(filepath.Join(root, "state", "queue.db"), filepath.Join(root, "checkpoints"), myce.RealClock{},
 		myce.WithCheckpointAvailability(func() bool { return true }),
-		myce.WithFileStore(filepath.Join(root, "files"), 1<<30, true))
+		myce.WithFileStore(filepath.Join(root, "files"), true))
 	if err != nil {
 		t.Fatal(err)
 	}

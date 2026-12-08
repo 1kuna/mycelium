@@ -602,63 +602,25 @@ type EnvironmentCache struct {
 	buildBase   map[string]string // Explicit environment for local, credential-free preparation.
 	ledger      *transferLedger
 	budget      *workerDiskBudget
-	references  func(context.Context, string) (bool, error)
+	references  func(context.Context, string) (cacheReferenceResponse, error)
 	Tools       *EnvironmentToolSource
-	once        sync.Once
-	initErr     error
 	storageOnce sync.Once
 	storageErr  error
-	sizeLimit   func(string) (int64, error) // Test seam for preparation capacity sizing.
 	Root        string
-	Limit       int64
 	Clock       Clock
 	Fetch       func(context.Context, FileRef, string) error
 	Run         func(context.Context, []string, string, []string, io.Writer, io.Writer) error
-	// growToNeed sizes a dev session's cache from what its environments
-	// measure, bounded by the host's room above the disk floor (#1540).
-	growToNeed bool
 
 	packageCache string // Optional submitter package caches, outside worker retention.
 }
 
-const environmentRecentWindow = 24 * time.Hour
-
-func (c *EnvironmentCache) recent(path string) bool {
-	st, err := os.Stat(filepath.Join(path, "ready.json"))
-	return err == nil && c.Clock.Now().Sub(st.ModTime()) < environmentRecentWindow
-}
-
 func (c *EnvironmentCache) init() error {
-	if err := c.initStorage(); err != nil {
-		return err
-	}
-	c.once.Do(func() {
-		if c.Limit == 0 && c.Root != "" && c.growToNeed {
-			c.Limit, _, c.initErr = c.needLimit(0, 0)
-			if c.initErr != nil {
-				return
-			}
-		}
-		if c.Limit == 0 && c.Root != "" {
-			size := c.sizeLimit
-			if size == nil {
-				size = AutoEnvironmentCacheLimit
-			}
-			c.Limit, c.initErr = size(c.Root)
-			if c.initErr != nil {
-				return
-			}
-		}
-		if c.Limit <= 0 {
-			c.initErr = errors.New("environment-cache-bytes must be positive")
-			return
-		}
-	})
-	return c.initErr
+	return c.initStorage()
 }
 
-// Existing-cache maintenance needs the same roots and locks as preparation,
-// but no capacity admission or free-space floor.
+// The cache has no size of its own: preparation admits through the disk
+// ledger (budget), which keeps the volume above its floor and evicts what
+// nobody uses right now.
 func (c *EnvironmentCache) initStorage() error {
 	c.storageOnce.Do(func() {
 		if c.Clock == nil {
@@ -758,8 +720,8 @@ func (c *EnvironmentCache) tryLockFile(key string, flags, kind int) (*os.File, e
 	return f, nil
 }
 
-// purgeRetired runs under admission. The remaining bytes still count toward
-// the limit, including entries protected by an attempt or preparation.
+// purgeRetired runs under the admission lock. Entries an attempt or
+// preparation still uses stay until their locks allow.
 func (c *EnvironmentCache) purgeRetired() (int64, error) {
 	return c.purgeRetiredKey("")
 }
@@ -803,7 +765,7 @@ func (c *EnvironmentCache) purgeRetiredPath(path, key string) (bool, error) {
 		return false, err
 	}
 	defer unlockEnvironment(build)
-	if _, err := os.Lstat(path); err != nil || c.recent(path) {
+	if _, err := os.Lstat(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
@@ -945,67 +907,6 @@ func (c *EnvironmentCache) Cleanup(ctx context.Context) error {
 	}
 	return ctx.Err()
 }
-func (c *EnvironmentCache) admit(key string, size int64, contexts ...context.Context) error {
-	ctx := context.Background()
-	if len(contexts) > 0 {
-		ctx = contexts[0]
-	}
-	_, e := c.purgeRetired()
-	if e != nil {
-		return e
-	}
-	candidates, e := c.evictionCandidates(key)
-	if e != nil {
-		return e
-	}
-	total, e := c.DiskUsage()
-	if e != nil {
-		return e
-	}
-	total += size
-	limit, host := c.Limit, ""
-	if c.growToNeed {
-		if limit, host, e = c.needLimit(limit, total); e != nil {
-			return e
-		}
-	}
-	for _, v := range candidates {
-		if total <= limit || size > limit {
-			break
-		}
-		mode := pressureEviction
-		var check func() (bool, error)
-		if c.references != nil {
-			// A measured cache shortfall can reclaim a recently used prefix
-			// once both local locks and the queue confirm it has no owner.
-			mode = budgetEviction
-			check = func() (bool, error) {
-				referenced, err := c.references(ctx, v.Key)
-				return !referenced, err
-			}
-		}
-		removed, e := c.evictWithMode(v.Key, "cache_limit", mode, check)
-		if e != nil {
-			return e
-		}
-		if removed {
-			if _, e = c.purgeRetired(); e != nil {
-				return e
-			}
-			// Removing one link may free no blocks: measure the remaining inode union.
-			total, e = c.DiskUsage()
-			if e != nil {
-				return e
-			}
-			total += size
-		}
-	}
-	if total > limit {
-		// Restart recovery parses the first clause; keep it stable.
-		return fmt.Errorf("environment cache needs %d bytes; limit %d (in-use entries protected); environment %s is %d bytes short%s", total, limit, key, total-limit, host)
-	}
-	return nil
-}
 func (c *EnvironmentCache) Acquire(ctx context.Context, r EnvironmentRecipe) (string, func(), error) {
 	if !knownEnvironmentBackend(r.Backend) {
 		return "", nil, errors.New("unsupported environment backend")
@@ -1093,15 +994,6 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 	var initialBytes uint64
 	if shared.worker != nil {
 		initialBytes = 1 // Free space must be above the floor before any installer writes.
-		gate, err := c.lock(ctx, "admission", syscall.LOCK_EX)
-		if err != nil {
-			return err
-		}
-		err = c.admit(r.Key, 1, ctx)
-		unlockEnvironment(gate)
-		if err != nil {
-			return err
-		}
 	}
 	releaseBudget, err := c.budget.reserve(ctx, c.Root, initialBytes, 0)
 	if err != nil {
@@ -1244,21 +1136,11 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 				if errors.Is(e, os.ErrNotExist) {
 					continue
 				}
-				if e == nil {
-					var gate *os.File
-					gate, e = c.lock(buildCtx, "admission", syscall.LOCK_EX)
+				if e == nil && c.budget != nil {
+					var release func()
+					release, e = c.budget.reserve(buildCtx, c.Root, 0, 0)
 					if e == nil {
-						e = c.admit(r.Key, 0, buildCtx)
-						unlockEnvironment(gate)
-					}
-				}
-				if e == nil {
-					if c.budget != nil {
-						var release func()
-						release, e = c.budget.reserve(buildCtx, c.Root, 0, 0)
-						if e == nil {
-							release()
-						}
+						release()
 					}
 				}
 				if e == nil {
@@ -1402,21 +1284,11 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 		return e
 	}
 	size := int64(fs.Bsize)
-	gate, e := c.lock(ctx, "admission", syscall.LOCK_EX)
+	release, e := c.budget.reserve(ctx, c.Root, uint64(size), 0)
 	if e != nil {
 		return e
 	}
-	defer unlockEnvironment(gate)
-	if e = c.admit(r.Key, size, ctx); e != nil {
-		return e
-	}
-	if shared.worker != nil {
-		release, err := c.budget.reserve(ctx, c.Root, uint64(size), 0)
-		if err != nil {
-			return err
-		}
-		defer release()
-	}
+	defer release()
 	if e = syncEnvironmentFiles(partial); e != nil {
 		return e
 	}
@@ -1830,19 +1702,6 @@ func (rt *environmentRuntime) restore() error {
 		}
 	}
 	for key, r := range rt.reports {
-		// s007 and older stored only the diagnostic. Migrate that exact capacity
-		// refusal too; other failures remain negatively cached across restarts.
-		var needed, limit int64
-		// Acquire wraps admission failures with the build error and log path.
-		if at := strings.Index(r.Error, "environment cache needs "); at >= 0 {
-			if n, err := fmt.Sscanf(r.Error[at:], "environment cache needs %d bytes; limit %d (in-use entries protected)", &needed, &limit); n != 2 || err != nil {
-				limit = 0
-			}
-		}
-		if r.State == "failed" && limit > 0 && limit != rt.cache.Limit {
-			r.State, r.Error = "paused", ""
-			rt.reports[key] = r
-		}
 		if r.State == "building" {
 			r.State = "paused"
 			r.Error = ""

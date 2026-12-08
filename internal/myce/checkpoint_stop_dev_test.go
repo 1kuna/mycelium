@@ -162,7 +162,6 @@ func TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer(t *testing.T) {
 		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: nas, FileStore: filepath.Join(root, "file-store"), NASCheckpoints: true,
 		Token: "dev-fixture", GPU: "fake", MemoryGB: 8, Workers: 2, Interval: 50 * time.Millisecond,
-		EnvironmentCacheLimit: 1 << 30,
 		configureWorker: func(w *Worker) {
 			w.Clock = clock
 			w.AcceleratorStopGrace = time.Second

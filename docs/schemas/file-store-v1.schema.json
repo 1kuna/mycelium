@@ -16,12 +16,6 @@
         "free_bytes": {
           "type": "integer"
         },
-        "limit_bytes": {
-          "type": "integer"
-        },
-        "production_reserve_bytes": {
-          "type": "integer"
-        },
         "disk_free_bytes": {
           "type": "integer"
         },
@@ -38,8 +32,6 @@
         "used_bytes",
         "open_upload_bytes",
         "free_bytes",
-        "limit_bytes",
-        "production_reserve_bytes",
         "disk_free_bytes",
         "floor_bytes"
       ]

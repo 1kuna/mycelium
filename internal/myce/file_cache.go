@@ -12,10 +12,8 @@ import (
 type FileCache struct {
 	budget    *workerDiskBudget
 	Root      string
-	Limit     int64
 	Clock     Clock
 	Client    Client
-	automatic bool
 	diskProbe func(string) (DiskReading, error)
 	mu        sync.Mutex
 }

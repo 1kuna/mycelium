@@ -22,7 +22,6 @@ type NodeRuntime struct {
 	EnvironmentFile                         string
 	GPU, HostID, ExtensionRoot, JobFileRoot string
 	Heartbeat                               time.Duration
-	EnvironmentLimit                        int64
 	Environments                            []string
 }
 
@@ -143,9 +142,9 @@ func (opts NodeRuntime) Start(ctx context.Context, command string, positionals i
 		dev.HostPolicies, dev.EnvironmentConfig = hosts, ec
 		dev.Address, dev.Database, dev.Checkpoints, dev.Token = queue.Address, queue.Database, queue.Checkpoints, queue.Token
 		dev.GPU, dev.HostID, dev.Environments = opts.GPU, opts.HostID, opts.Environments
-		dev.FileStore, dev.FileStoreLimit, dev.FileStoreProductionReserve = queue.FileStore, queue.FileStoreBytes, queue.FileStoreProductionReserve
+		dev.FileStore = queue.FileStore
 		dev.FileRetention, dev.NASCheckpoints = queue.FileRetention, explicit["checkpoints"]
-		dev.ExtensionRoot, dev.JobFileRoot, dev.EnvironmentCacheLimit = opts.ExtensionRoot, opts.JobFileRoot, opts.EnvironmentLimit
+		dev.ExtensionRoot, dev.JobFileRoot = opts.ExtensionRoot, opts.JobFileRoot
 		dev.ProductionInfrastructureRetries, dev.Interval = &queue.ProductionRetries, opts.Heartbeat
 		return dev.Serve(ctx, out)
 	case "queue":
@@ -157,7 +156,7 @@ func (opts NodeRuntime) Start(ctx context.Context, command string, positionals i
 		return queue.Serve(ctx, out, notice)
 	case "join":
 		worker.Invitation, worker.QueueAddressExplicit, worker.ExplicitGPUOptions = invitation, explicit["queue"], explicit
-		w.ExtensionRoot, w.JobFileRoot, w.EnvironmentLimit = opts.ExtensionRoot, opts.JobFileRoot, opts.EnvironmentLimit
+		w.ExtensionRoot, w.JobFileRoot = opts.ExtensionRoot, opts.JobFileRoot
 		w.LogRetention, w.SuperviseProcess, w.Interval, w.Client = queue.LogRetention, true, opts.Heartbeat, client
 		m.HostID, m.GPU, m.Environments = opts.HostID, opts.GPU, opts.Environments
 		return worker.Run(ctx, out, notice)
@@ -198,9 +197,6 @@ func (opts *NodeRuntime) applyServiceSettings() {
 	queue.SharedAuthorityPasswordFile = c.SharedAuthorityPasswordFile
 	queue.LogRetention = c.LogRetention
 	queue.FileStore = c.FileStore
-	queue.FileStoreProductionReserve = c.FileStoreProductionReserve
-	queue.FileStoreBytes = c.FileStoreBytes
-	w.FileCacheLimit = c.FileCacheBytes
 	w.CacheRoot = c.ModelCache
 	w.SecretRoot = c.SecretRoot
 	w.ModelRoot = c.ModelRoot
@@ -229,7 +225,6 @@ func (opts *NodeRuntime) applyServiceSettings() {
 	opts.EnvironmentFile = c.EnvironmentCatalog
 	w.EnvironmentSourceRoot = c.EnvironmentRoot
 	w.EnvironmentRoot = c.EnvironmentCache
-	opts.EnvironmentLimit = c.EnvironmentCacheBytes
 	w.DailyUse = c.DailyUse
 	w.Personal = c.Personal
 	w.Laptop = c.Laptop

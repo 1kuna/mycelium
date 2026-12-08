@@ -279,8 +279,7 @@ func (w Worker) startCustodian(ctx context.Context, s *workerStore, j Job) (*pro
 	state := s.state
 	state.Job, state.Custodian = &j, ""
 	r := custodianRequest{Protocol: custodianProtocol, ID: id, Machine: w.Machine, State: state, CompactNativeLaunch: w.compactNativeLaunch}
-	r.MemoryStop = w.supportsMemoryStops() &&
-		(len(memoryStopProbes) > 0 || j.Spec.Needs.cpuOnly() && pooledMemory(&j) && memoryPools(&j).MeasuredRAM)
+	r.MemoryStop = w.supportsMemoryStops()
 	if w.memoryCeilings != nil {
 		r.AccountingRoots = []string{w.memoryCeilings.root}
 	}
@@ -648,9 +647,9 @@ func (w *Worker) initAttemptRuntime(stop context.Context, s *workerStore) error 
 	if w.EnvironmentRoot == "" {
 		w.EnvironmentRoot = filepath.Join(s.dir, "environment-cache")
 	}
-	w.environmentCache = &EnvironmentCache{Root: w.EnvironmentRoot, Limit: w.EnvironmentLimit, Clock: w.Clock, Fetch: w.fileCache.copyTo, ledger: w.Client.transferLedger, sizeLimit: w.environmentSizeLimit, growToNeed: w.devEnvironmentSizing}
+	w.environmentCache = &EnvironmentCache{Root: w.EnvironmentRoot, Clock: w.Clock, Fetch: w.fileCache.copyTo, ledger: w.Client.transferLedger}
 	w.environmentCache.budget = w.diskBudget
-	w.environmentCache.references = w.environmentReferenced
+	w.environmentCache.references = w.environmentUse
 	if err := w.environmentCache.initStorage(); err != nil {
 		return err
 	}

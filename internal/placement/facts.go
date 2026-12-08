@@ -106,8 +106,7 @@ type Machine struct {
 	// MeasuredGroups is a worker that sizes a multi-card group from its
 	// per-card measurements (measured_xpu_group_v1); elsewhere a group's
 	// sizing is frozen at its declaration and the group never shares a card.
-	MeasuredGroups      bool
-	GuardedUnifiedProbe bool // Fresh qualified local pressure stop for a first CUDA run.
+	MeasuredGroups bool
 	// LastMemoryStop is when the queue last stopped an attempt here for
 	// memory. A sample taken at or before it stops nothing more: one stop
 	// per sample.

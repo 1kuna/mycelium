@@ -122,16 +122,12 @@ func (c *SharedInputCache) refreshCapacityLocked() {
 	if err != nil {
 		return
 	}
-	explicit := c.cache.Limit
-	if c.automatic {
-		explicit = 0
-	}
-	limit, free, err := inputCacheBudget(c.cache.Root, used, explicit, c.diskProbe, c.budget.foreignHeadroom(c.cache.Root))
+	limit, free, err := inputCacheBudget(c.cache.Root, used, c.diskProbe, c.budget.foreignHeadroom(c.cache.Root))
 	if err != nil {
 		return
 	}
 	report.CapacityBytes = uint64(max(0, limit))
-	if c.automatic && c.budget != nil {
+	if c.budget != nil {
 		// Permanent feasibility uses physical capacity. Other caches are
 		// reclaimable by the shared ledger, rather than permanent occupancy.
 		probe := c.diskProbe

@@ -14,7 +14,7 @@ import (
 func TestStoredCheckpointDurabilityStalenessAndOutputAcceptance(t *testing.T) {
 	t.Parallel()
 	q, _ := fixture(t)
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())

@@ -33,7 +33,6 @@ func TestDevSlowCheckpointUploadKeepsSavesBoundedAndPublishes(t *testing.T) {
 		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "file-store"),
 		Token: "dev-fixture", GPU: "fake", MemoryGB: 8, Workers: 1, Interval: 50 * time.Millisecond,
-		EnvironmentCacheLimit: 1 << 30,
 		configureWorker: func(w *Worker) {
 			w.Client.HTTP = &http.Client{Transport: clientTestTransport(func(r *http.Request) (*http.Response, error) {
 				if r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/files/uploads/") && stalled.CompareAndSwap(false, true) {
