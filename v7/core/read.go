@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"maps"
 	"path"
 	"strconv"
 	"strings"
@@ -61,8 +62,9 @@ func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 		return contract.Job{}, err
 	}
 	out := q.project(j)
+	facts, stored := q.livePieces(j)
 	q.mu.Unlock()
-	return q.history(out), nil
+	return q.results(q.history(out), facts, stored), nil
 }
 
 // reply is the detailed reply for a job a write just committed. The caller
@@ -75,8 +77,63 @@ func (q *Queue) reply(id string) contract.Job {
 		return contract.Job{ID: id}
 	}
 	out := q.project(j)
+	facts, stored := q.livePieces(j)
 	q.mu.Unlock()
-	return q.history(out)
+	return q.results(q.history(out), facts, stored)
+}
+
+// pieceFact is what a parent's fan_out.results reads from one piece.
+type pieceFact struct {
+	piece   string
+	state   contract.JobState
+	exec    contract.AttemptRef
+	outputs contract.FileManifest
+}
+
+// livePieces copies the facts of fan-out parent j's pieces still in memory
+// and names the rest, whose rows results reads outside q.mu. The caller
+// holds q.mu.
+func (q *Queue) livePieces(j *store.Job) ([]pieceFact, []string) {
+	var facts []pieceFact
+	var stored []string
+	for _, cid := range j.Children {
+		if c := q.jobs[cid]; c != nil {
+			facts = append(facts, pieceFact{c.Piece, c.State, contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, maps.Clone(c.Outputs)})
+		} else {
+			stored = append(stored, cid)
+		}
+	}
+	return facts, stored
+}
+
+// results adds r6.77's fan_out.results to a parent's reply: one entry per
+// succeeded piece, keyed by piece name, with the child job and attempt the
+// parent accepted and that child's outputs. It reads finished pieces' rows
+// outside q.mu.
+func (q *Queue) results(out contract.Job, facts []pieceFact, stored []string) contract.Job {
+	if out.FanOut == nil {
+		return out
+	}
+	if len(stored) > 0 {
+		q.db.Read(func(tx *store.Tx) error {
+			for _, cid := range stored {
+				if c, err := tx.Job(cid); err == nil && c != nil {
+					facts = append(facts, pieceFact{c.Piece, c.State, contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, c.Outputs})
+				}
+			}
+			return nil
+		})
+	}
+	for _, f := range facts {
+		if f.state != contract.StateSucceeded {
+			continue
+		}
+		if out.FanOut.Results == nil {
+			out.FanOut.Results = map[string]contract.PieceResult{}
+		}
+		out.FanOut.Results[f.piece] = contract.PieceResult{Execution: f.exec, OutputRefs: f.outputs}
+	}
+	return out
 }
 
 // project computes the job reply from stored facts, live attempts and the
