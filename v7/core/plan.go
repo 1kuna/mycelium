@@ -1,0 +1,292 @@
+package core
+
+import (
+	"slices"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// kickLocked asks for a plan pass. Passes are coalesced: at most one runs
+// and one is pending. The caller holds q.mu.
+func (q *Queue) kickLocked() {
+	q.dirty = true
+	if q.planning || q.closed {
+		return
+	}
+	q.planning = true
+	q.wg.Add(1)
+	go func() {
+		defer q.wg.Done()
+		for {
+			q.mu.Lock()
+			if !q.dirty || q.closed {
+				q.planning = false
+				q.mu.Unlock()
+				return
+			}
+			q.dirty = false
+			q.mu.Unlock()
+			q.planPass()
+		}
+	}()
+}
+
+// planPass snapshots under the lock, plans outside it, and applies the plan
+// under the lock, rechecking every start and stop against current facts.
+func (q *Queue) planPass() error {
+	q.planMu.Lock()
+	defer q.planMu.Unlock()
+	q.mu.Lock()
+	snap, obs, est := q.snapshot()
+	q.mu.Unlock()
+	fresh := false
+	if est == nil && q.cfg.Learn != nil {
+		est, fresh = q.cfg.Learn(obs, snap.Now), true
+	}
+	if est != nil {
+		fillEstimates(&snap, est)
+	}
+	p := q.cfg.Planner.Plan(snap)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if fresh {
+		q.estimator, q.estAt = est, len(obs)
+	}
+	return q.apply(snap, p)
+}
+
+// snapshot builds the planner's input from memory. The caller holds q.mu.
+// It returns the observations and the cached estimator when still current.
+func (q *Queue) snapshot() (contract.Snapshot, []contract.Observation, contract.Estimator) {
+	now := q.clock.Now()
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}}
+	for p, u := range q.usage {
+		s.Usage[p] = decay(u, now).Seconds
+	}
+	running := map[string][]contract.RunningAttempt{}
+	current := map[string]*contract.RunningAttempt{}
+	for _, a := range q.attempts {
+		j := q.jobs[a.Ref.Job]
+		ra := contract.RunningAttempt{Ref: a.Ref, Machine: a.Machine, Devices: a.Devices, Cores: a.Cores, Expected: a.Expected,
+			StartedAt: a.GrantedAt, Stopping: a.Stop != nil || a.EndedAt != nil, Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+		if a.StartedAt != nil {
+			ra.StartedAt = *a.StartedAt
+			if j != nil && a.EndedAt == nil {
+				s.Usage[j.Spec.Project] += now.Sub(*a.StartedAt).Seconds() * float64(max(1, len(a.Devices)))
+			}
+		}
+		running[a.Machine] = append(running[a.Machine], ra)
+		if j != nil && a.EndedAt == nil && j.Attempt == a.Ref.Attempt {
+			c := ra
+			current[j.ID] = &c
+		}
+	}
+	for _, m := range q.machines {
+		s.Machines = append(s.Machines, q.machineView(m, now, running[m.rec.ID]))
+	}
+	slices.SortFunc(s.Machines, func(a, b contract.MachineView) int { return compare(a.ID, b.ID) })
+	active := map[string]int{} // fan-out parent -> unfinished started pieces
+	for _, j := range q.jobs {
+		if j.Parent != "" && current[j.ID] != nil {
+			active[j.Parent]++
+		}
+	}
+	for _, j := range q.jobs {
+		if len(j.Children) > 0 {
+			continue // a fan-out parent runs only through its pieces
+		}
+		s.Jobs = append(s.Jobs, q.jobView(j, current[j.ID], active, now))
+	}
+	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
+	if q.estimator != nil && q.estAt == len(q.obs) {
+		return s, nil, q.estimator
+	}
+	return s, q.obs[:len(q.obs):len(q.obs)], nil
+}
+
+func compare(a, b string) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
+	elapsed := now.Sub(m.lastSeen)
+	allowance := m.allowance()
+	if m.lastSeen.IsZero() {
+		elapsed, allowance = now.Sub(q.openedAt), max(allowance, q.cfg.RestartGrace)
+	}
+	v := contract.MachineView{
+		ID: m.rec.ID, Session: m.rec.Session, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Role,
+		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > m.period+m.period/2,
+		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running,
+	}
+	if v.Off == "" && m.rec.Leaving {
+		v.Off = "leaving"
+	}
+	o := m.sample.Owner
+	v.Lending = !o.Personal || o.LendingOn
+	return v
+}
+
+// jobView is one job as the planner sees it.
+func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt, active map[string]int, now time.Time) contract.JobView {
+	s := j.Spec
+	v := contract.JobView{
+		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
+		StartBy: j.StartBy, GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), Variants: q.variants[j.ID],
+		Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
+		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
+		Ready: s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
+	}
+	v.Allowed = s.AllowedMachines
+	if allow, ok := q.policy.Allow[s.Project]; ok {
+		if v.Allowed == nil {
+			v.Allowed = allow
+		} else {
+			v.Allowed = slices.DeleteFunc(slices.Clone(v.Allowed), func(m string) bool { return !slices.Contains(allow, m) })
+		}
+	}
+	if s.RequirementReasons["host"] != "" && len(s.AllowedMachines) == 1 {
+		v.PinHost = s.AllowedMachines[0]
+	}
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		v.PinDevice = s.Needs.GPU.Devices[0]
+	}
+	for p := j; p.Spec.After != nil; {
+		v.Stage++
+		if p = q.jobs[p.Spec.After.Job]; p == nil {
+			break
+		}
+	}
+	if c := j.Checkpoint; c != nil {
+		v.ResumeTargets = []contract.ExecutionTarget{c.Target}
+		if rc := s.ResumeCompatibility; rc != nil {
+			for _, t := range rc.Targets {
+				v.ResumeTargets = append(v.ResumeTargets, t.Target)
+			}
+		}
+	}
+	v.Reason = q.coreReason(j, active, now)
+	return v
+}
+
+// coreReason is the wait core owns: paused, needs_you, and a fan-out's own
+// concurrency limit. Every other reason comes from the plan.
+func (q *Queue) coreReason(j *store.Job, active map[string]int, now time.Time) *contract.Reason {
+	switch {
+	case j.State == contract.StatePaused && j.NeedsYou != "":
+		return &contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Clears: "the job's inputs or checkpoint are fixed and it is resumed",
+			Next: "fix the job, then myce resume " + j.ID, Detail: j.NeedsYou}
+	case j.State == contract.StatePaused:
+		next := "myce resume " + j.ID
+		if j.Pause != nil && j.Pause.Parent != "" {
+			next = "myce resume " + j.Pause.Parent
+		}
+		return &contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou, Clears: "the job is resumed", Next: next}
+	case j.State == contract.StateQueued && j.Parent != "":
+		p := q.jobs[j.Parent]
+		if p != nil && p.Spec.FanOut != nil && p.Spec.FanOut.MaxConcurrency > 0 && active[j.Parent] >= p.Spec.FanOut.MaxConcurrency {
+			return &contract.Reason{Code: contract.ReasonProjectLimit, Owner: contract.OwnerPolicy, Clears: "a running piece of the same fan-out settles",
+				Next: "wait, or raise the fan-out's max_concurrency"}
+		}
+	}
+	return nil
+}
+
+// fillEstimates asks the estimator about every route. Outside the lock.
+func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
+	for i := range s.Jobs {
+		j := &s.Jobs[i]
+		j.Estimates = map[contract.RouteKey]contract.Estimate{}
+		for vi, v := range j.Variants {
+			for _, m := range s.Machines {
+				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(j.Work, v, m)
+			}
+		}
+	}
+}
+
+// apply commits a plan's starts and stops that still hold. The caller
+// holds q.mu.
+func (q *Queue) apply(snap contract.Snapshot, p contract.Plan) error {
+	q.plan = p
+	sessions := map[string]string{}
+	for _, m := range snap.Machines {
+		sessions[m.ID] = m.Session
+	}
+	return q.tx(func(w *txn) error {
+		granted := map[string]uint64{} // machine -> RAM granted in this apply
+		for _, st := range p.Starts {
+			j := q.jobs[st.Job]
+			m := q.machines[st.Machine]
+			vs := q.variants[st.Job]
+			if j == nil || m == nil || j.State != contract.StateQueued || j.CancelledAt != nil || w.jobs[st.Job] != nil ||
+				m.rec.Session == "" || m.rec.Session != sessions[st.Machine] || m.lost || m.rec.Off != "" || m.rec.Leaving ||
+				st.Variant < 0 || st.Variant >= len(vs) || !q.roomFor(m, st, granted[st.Machine]) {
+				continue
+			}
+			granted[st.Machine] += st.Expected["ram"]
+			wj := w.job(j.ID)
+			wj.Attempt++
+			v := vs[st.Variant]
+			a := &store.Attempt{
+				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
+				Variant: st.Variant, VariantKey: contract.VariantKey(v), Target: v.Target, Devices: st.Devices, Cores: st.Cores,
+				Expected: st.Expected, Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
+			}
+			w.attempts[store.AttemptID(a.Ref)] = a
+			wj.State = contract.StateRunning
+			w.note(j.ID, "granted: "+st.Why)
+		}
+		for _, sp := range p.Stops {
+			a := q.attempts[store.AttemptID(sp.Ref)]
+			j := q.jobs[sp.Ref.Job]
+			if a == nil || j == nil || a.EndedAt != nil || a.Stop != nil || j.Attempt != sp.Ref.Attempt || j.CancelledAt != nil {
+				continue
+			}
+			wa := w.attempt(store.AttemptID(sp.Ref))
+			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace, At: w.now, For: sp.For}
+			wj := w.job(j.ID)
+			wj.State = contract.StateStopping
+			w.note(j.ID, "stop: "+string(sp.Cause))
+		}
+		return nil
+	})
+}
+
+// roomFor rechecks a start against the latest sample: its devices are free
+// of live attempts and its RAM fits what the sample shows free, less what
+// was granted after that sample.
+func (q *Queue) roomFor(m *machine, st contract.Start, alsoGranted uint64) bool {
+	var since uint64
+	for _, a := range q.attempts {
+		if a.Machine != m.rec.ID || !a.Live() {
+			continue
+		}
+		for _, d := range st.Devices {
+			if slices.Contains(a.Devices, d) && a.EndedAt == nil {
+				return false
+			}
+		}
+		if a.GrantedAt.After(m.sample.At) && !a.Reported {
+			since += a.Expected["ram"]
+		}
+	}
+	need := st.Expected["ram"]
+	if need == 0 {
+		return true
+	}
+	for _, p := range m.sample.Pools {
+		if p.Name == "ram" {
+			return p.FreeBytes >= since+alsoGranted+need
+		}
+	}
+	return true
+}

@@ -1,0 +1,199 @@
+package cutover
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/core"
+)
+
+var importAt = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+type startFirst struct{}
+
+// Plan starts every ready queued job without a core reason on the first
+// fresh machine that is on.
+func (startFirst) Plan(s contract.Snapshot) contract.Plan {
+	p := contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{}}
+	for _, j := range s.Jobs {
+		if j.State != contract.StateQueued || j.Reason != nil || !j.Ready {
+			continue
+		}
+		for _, m := range s.Machines {
+			if m.Fresh && m.Off == "" {
+				p.Starts = append(p.Starts, contract.Start{Job: j.ID, Machine: m.ID})
+				break
+			}
+		}
+	}
+	return p
+}
+
+func oneVariant(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+	return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}}}, nil
+}
+
+func TestImportKeepsEverything(t *testing.T) {
+	clock := contract.NewFakeClock(importAt)
+	db := filepath.Join(t.TempDir(), "queue.db")
+	rep, err := Import("testdata/r677.jsonl", db, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Release != "r6.77" || rep.Kinds["job"] != 7 || rep.States["queued"] != 4 || rep.States["succeeded"] != 2 || rep.States["paused"] != 1 {
+		t.Fatalf("report %+v", rep)
+	}
+	if len(rep.Requeued) != 1 || rep.Requeued[0] != "queued01" {
+		t.Fatalf("requeued %v", rep.Requeued)
+	}
+	if len(rep.Retired) != 1 || rep.Retired[0].ID != "legacy01" {
+		t.Fatalf("retired-format jobs not reported: %+v", rep.Retired)
+	}
+	if len(rep.Files) != 5 {
+		t.Fatalf("file references %d", len(rep.Files))
+	}
+	if _, err := Import("testdata/r677.jsonl", db, clock); err == nil {
+		t.Fatal("imported twice into one database")
+	}
+
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, FileRetention: core.DefaultFileRetention})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	ctx := context.Background()
+
+	j, err := q.Job(ctx, "queued01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.State != contract.StateQueued || j.Attempt != 3 || j.Losses != 1 || j.PreemptionCount != 1 || j.ResumeFiles == nil || j.ResumeFiles.Generation != 7 {
+		t.Fatalf("imported job %+v", j)
+	}
+	// A keyed repeat after cutover returns the imported job, never a rerun.
+	var dump struct {
+		Spec contract.Spec `json:"spec"`
+	}
+	data, _ := os.ReadFile("testdata/r677.jsonl")
+	for _, l := range splitLines(data) {
+		var probe struct {
+			ID string `json:"id"`
+		}
+		json.Unmarshal(l, &probe)
+		if probe.ID == "queued01" {
+			json.Unmarshal(l, &dump)
+		}
+	}
+	again, err := q.Submit(ctx, contract.SubmitRequest{Spec: dump.Spec})
+	if err != nil || again.ID != "queued01" {
+		t.Fatalf("keyed repeat: %s %v", again.ID, err)
+	}
+	if done, _ := q.Job(ctx, "done0001"); done.State != contract.StateSucceeded || done.OutputRefs["score.json"].SizeBytes != 2 || done.FilesExpired {
+		t.Fatalf("finished job %+v", done)
+	}
+	reserved := contract.Spec{Name: "x", Project: "proj", SubmissionKey: "reserved-key", Run: contract.RunSpec{Command: []string{"x"}}}
+	if r, err := q.Submit(ctx, contract.SubmitRequest{Spec: reserved}); err != nil || r.State != contract.StateCancelled {
+		t.Fatalf("reserved key: %+v %v", r, err)
+	}
+	if fan, _ := q.Job(ctx, "fan00001"); fan.FanOut == nil || len(fan.FanOut.Children) != 2 {
+		t.Fatalf("fan-out %+v", fan.FanOut)
+	}
+	if prod, _ := q.Job(ctx, "prod0001"); prod.State != contract.StateQueued {
+		t.Fatalf("production %s", prod.State)
+	}
+	if err := q.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if prod, _ := q.Job(ctx, "prod0001"); prod.State == contract.StateFailed {
+		t.Fatal("the quiesce interval counted against a production start window")
+	}
+
+	if e, err := q.Extension(ctx, "resize@1"); err != nil || e.Digest != "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" {
+		t.Fatalf("extension %+v %v", e, err)
+	}
+	if hs, err := q.HostState(ctx, "gpu-box"); err != nil || hs.Off != "v7 cutover" || hs.DevicesOff["cuda:0"] != "fan" {
+		t.Fatalf("machine %+v %v", hs, err)
+	}
+	if p, doc, _ := q.Policy(ctx); p.Revision != 4 || p.Weights["proj"] != 2 || len(doc) == 0 {
+		t.Fatalf("policy %+v", p)
+	}
+	if par, _ := q.Parity(ctx); len(par) != 1 || par[0].Evidence != "run 42" {
+		t.Fatalf("parity %+v", par)
+	}
+	if v, _ := q.Setting(ctx, "release_target"); string(v) != `{"version":"r6.77"}` {
+		t.Fatalf("setting %s", v)
+	}
+	// Every referenced file is held: nothing live or retained is condemned.
+	if gone, _ := q.CondemnFiles(ctx, importAt.Add(-time.Hour)); len(gone) != 0 {
+		t.Fatalf("condemned %v", gone)
+	}
+
+	// The requeued job resumes from its accepted checkpoint, attempt 4.
+	if _, err := q.SetHostOff(ctx, contract.HostOff{Machine: "gpu-box", Off: false}); err != nil {
+		t.Fatal(err)
+	}
+	inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, Fingerprint: "hw1"}
+	q.Checkin(ctx, contract.Checkin{Machine: "gpu-box", Session: "s", Inventory: &inv})
+	q.Tick(ctx)
+	reply, err := q.Checkin(ctx, contract.Checkin{Machine: "gpu-box", Session: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range reply.Directives {
+		if d.Ref.Job == "queued01" && (d.Ref.Attempt != 4 || d.Launch.Resume == nil || d.Launch.Resume.Generation != 7) {
+			t.Fatalf("resume directive %+v", d)
+		}
+	}
+}
+
+func splitLines(b []byte) [][]byte {
+	var out [][]byte
+	for len(b) > 0 {
+		i := 0
+		for i < len(b) && b[i] != '\n' {
+			i++
+		}
+		out = append(out, b[:i])
+		if i < len(b) {
+			i++
+		}
+		b = b[i:]
+	}
+	return out
+}
+
+func TestCopyBlobsVerifiesAndReportsMissing(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	body := []byte("weights")
+	sum := sha256.Sum256(body)
+	good := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(body))}
+	path := filepath.Join(from, "blobs", good.SHA256[:2], good.SHA256)
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	os.WriteFile(path, body, 0o644)
+	missing := contract.FileRef{SHA256: "ab" + good.SHA256[2:], SizeBytes: 1}
+	rep := Report{Files: []contract.FileRef{good, missing}}
+	if err := CopyBlobs(&rep, from, to); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Missing) != 1 || rep.Missing[0] != missing {
+		t.Fatalf("missing %v", rep.Missing)
+	}
+	if got, _ := os.ReadFile(filepath.Join(to, "blobs", good.SHA256[:2], good.SHA256)); string(got) != "weights" {
+		t.Fatal("blob not linked")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("old store lost a blob")
+	}
+	os.WriteFile(path+"x", nil, 0o644)
+	bad := Report{Files: []contract.FileRef{{SHA256: good.SHA256, SizeBytes: 99}}}
+	if err := CopyBlobs(&bad, from, t.TempDir()); err == nil {
+		t.Fatal("a blob that fails its digest was accepted")
+	}
+}

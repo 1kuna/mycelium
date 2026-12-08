@@ -1,0 +1,369 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// policyDoc is the r6.77 owner policy document (MY-01, MY-29, MY-68).
+type policyDoc struct {
+	Version int `yaml:"version"`
+	Tiers   []struct {
+		Name      string   `yaml:"name"`
+		Selectors []string `yaml:"selectors"`
+	} `yaml:"tiers"`
+	Projects map[string]struct {
+		DefaultCallPriority      string   `yaml:"default_call_priority,omitempty"`
+		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
+		MaxConcurrent            int      `yaml:"max_concurrent,omitempty"`
+		Weight                   float64  `yaml:"weight"`
+		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
+		MaxMemoryShare           float64  `yaml:"max_memory_share"`
+	} `yaml:"projects"`
+	Models yaml.Node `yaml:"models,omitempty"`
+	Hosts  yaml.Node `yaml:"hosts,omitempty"`
+}
+
+// DefaultPolicy is the policy before an owner sets one.
+const DefaultPolicy = `version: 1
+tiers:
+  - name: production
+    selectors: ["*/production"]
+  - name: deadline
+    selectors: ["*/deadline"]
+  - name: experiment
+    selectors: ["*/*"]
+projects: {}
+`
+
+// parsePolicy reads one strict YAML policy document.
+func parsePolicy(doc []byte) (contract.Policy, error) {
+	p, _, err := parsePolicyNames(doc)
+	return p, err
+}
+
+func parsePolicyNames(doc []byte) (contract.Policy, []string, error) {
+	if len(bytes.TrimSpace(doc)) == 0 {
+		doc = []byte(DefaultPolicy)
+	}
+	var d policyDoc
+	dec := yaml.NewDecoder(bytes.NewReader(doc))
+	dec.KnownFields(true)
+	if err := dec.Decode(&d); err != nil {
+		return contract.Policy{}, nil, fieldErr(contract.CodeRequestInvalid, "policy", "policy: "+err.Error())
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		return contract.Policy{}, nil, fieldErr(contract.CodeRequestInvalid, "policy", "policy is one YAML document")
+	}
+	if d.Version != 1 || len(d.Tiers) == 0 {
+		return contract.Policy{}, nil, fieldErr(contract.CodeRequestInvalid, "policy", "policy requires version 1 and ordered tiers")
+	}
+	p := contract.Policy{Weights: map[string]float64{}, Allow: map[string][]string{}, Limits: map[string]int{}}
+	var names []string
+	for _, t := range d.Tiers {
+		if strings.TrimSpace(t.Name) == "" || slices.Contains(names, t.Name) || len(t.Selectors) == 0 {
+			return contract.Policy{}, nil, fieldErr(contract.CodeRequestInvalid, "policy", "tiers require unique names and selectors")
+		}
+		for _, s := range t.Selectors {
+			project, class, ok := strings.Cut(s, "/")
+			_, e1 := path.Match(project, "")
+			_, e2 := path.Match(class, "")
+			if !ok || project == "" || class == "" || strings.Contains(class, "/") || e1 != nil || e2 != nil {
+				return contract.Policy{}, nil, fieldErr(contract.CodeRequestInvalid, "policy", fmt.Sprintf("selector %q requires project/class", s))
+			}
+		}
+		names = append(names, t.Name)
+		p.Tiers = append(p.Tiers, t.Selectors)
+	}
+	if !slices.Contains(p.Tiers[len(p.Tiers)-1], "*/*") {
+		return contract.Policy{}, nil, fieldErr(contract.CodeRequestInvalid, "policy", "the final tier requires the catch-all */*")
+	}
+	for name, pp := range d.Projects {
+		if pp.Weight > 0 {
+			p.Weights[name] = pp.Weight
+		}
+		if len(pp.AllowedMachines) > 0 {
+			p.Allow[name] = pp.AllowedMachines
+		}
+		if pp.MaxConcurrent > 0 {
+			p.Limits[name] = pp.MaxConcurrent
+		}
+	}
+	return p, names, nil
+}
+
+// Policy returns the owner policy and its YAML document.
+func (q *Queue) Policy(ctx context.Context) (contract.Policy, []byte, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	doc := q.policyDoc.YAML
+	if doc == "" {
+		doc = DefaultPolicy
+	}
+	return q.policy, []byte(doc), nil
+}
+
+// SetPolicy replaces the policy when ifRevision is the current revision.
+func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (contract.Policy, error) {
+	p, names, err := parsePolicyNames(doc)
+	if err != nil {
+		return contract.Policy{}, err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if ifRevision != q.policyDoc.Revision {
+		return contract.Policy{}, apiErr(409, contract.CodePolicyRevision, fmt.Sprintf("policy revision changed; current revision %d", q.policyDoc.Revision))
+	}
+	next := store.PolicyDoc{Revision: q.policyDoc.Revision + 1, YAML: string(doc)}
+	err = q.tx(func(w *txn) error {
+		w.kick = true
+		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Policies, "policy", next) })
+		return nil
+	})
+	if err != nil {
+		return contract.Policy{}, err
+	}
+	p.Revision = next.Revision
+	q.policy, q.policyDoc, q.tierNames = p, next, names
+	return p, nil
+}
+
+// Parity lists production parity approvals (MY-19, MY-51).
+func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
+	out := []contract.ParityApproval{}
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Parity, "", nil, func(_ string, data []byte) error {
+			var p contract.ParityApproval
+			err := json.Unmarshal(data, &p)
+			out = append(out, p)
+			return err
+		})
+	})
+	return out, err
+}
+
+// SetParity adds or removes one approval. Approvals name a machine kind.
+func (q *Queue) SetParity(ctx context.Context, p contract.ParityApproval, remove bool) error {
+	if p.Project == "" || p.Work == "" || p.Kind == "" || !remove && strings.TrimSpace(p.Evidence) == "" {
+		return fieldErr(contract.CodeRequestInvalid, "parity", "parity names project, work, kind and evidence")
+	}
+	id := p.Project + "\x00" + p.Work + "\x00" + p.Kind
+	return q.write(func(tx *store.Tx) error {
+		if remove {
+			return tx.Delete(store.Parity, id)
+		}
+		return tx.Put(store.Parity, id, p)
+	})
+}
+
+// write commits a change that touches no job, attempt or machine.
+func (q *Queue) write(fn func(*store.Tx) error) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tx(func(w *txn) error { w.extra = append(w.extra, fn); return nil })
+}
+
+// Setting returns an opaque setting, or nil when unset.
+func (q *Queue) Setting(ctx context.Context, key string) ([]byte, error) {
+	var v json.RawMessage
+	err := q.db.Read(func(tx *store.Tx) error {
+		_, err := tx.Get(store.Settings, key, &v)
+		return err
+	})
+	return v, err
+}
+
+// SetSetting stores an opaque JSON setting; an empty value deletes it.
+func (q *Queue) SetSetting(ctx context.Context, key string, value []byte) error {
+	if key == "" || len(value) > 0 && !json.Valid(value) {
+		return fieldErr(contract.CodeRequestInvalid, "setting", "a setting has a key and a JSON value")
+	}
+	return q.write(func(tx *store.Tx) error {
+		if len(value) == 0 {
+			return tx.Delete(store.Settings, key)
+		}
+		return tx.Put(store.Settings, key, json.RawMessage(value))
+	})
+}
+
+// SetReceiver registers a project's completion receiver.
+func (q *Queue) SetReceiver(ctx context.Context, project, name string, r contract.Receiver) error {
+	if project == "" || name == "" || r.URL == "" {
+		return fieldErr(contract.CodeRequestInvalid, "receiver", "a receiver has a project, a name and a URL")
+	}
+	return q.write(func(tx *store.Tx) error { return tx.Put(store.Receivers, project+"/"+name, r) })
+}
+
+// AddExtension registers an extension. A name and version are frozen to
+// one digest.
+func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contract.ExtensionRegistration, error) {
+	if e.Name == "" || e.Version == "" || len(e.Run) == 0 && len(e.Variants) == 0 {
+		return contract.ExtensionRegistration{}, fieldErr(contract.CodeRequestInvalid, "extension", "an extension has a name, a version and a run command or variants")
+	}
+	e.Digest = ""
+	data, err := json.Marshal(e)
+	if err != nil {
+		return contract.ExtensionRegistration{}, err
+	}
+	sum := sha256.Sum256(data)
+	e.Digest = hex.EncodeToString(sum[:])
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, old := range q.exts {
+		if old.Name == e.Name && old.Version == e.Version && old.Digest != e.Digest {
+			return contract.ExtensionRegistration{}, apiErr(409, "extension_version_conflict",
+				fmt.Sprintf("%s@%s is frozen with digest %s; incoming digest %s conflicts; bump the version", e.Name, e.Version, old.Digest, e.Digest))
+		}
+	}
+	if _, ok := q.exts[e.Digest]; ok {
+		return contract.ExtensionRegistration{OK: true}, nil
+	}
+	err = q.tx(func(w *txn) error {
+		w.see = append(w.see, extensionFiles(e)...)
+		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Extensions, e.Digest, e) })
+		return nil
+	})
+	if err != nil {
+		return contract.ExtensionRegistration{}, err
+	}
+	q.exts[e.Digest] = e
+	return contract.ExtensionRegistration{OK: true}, nil
+}
+
+func extensionFiles(e contract.Extension) []contract.FileRef {
+	out := refs(e.Assets)
+	if e.FilesRef != nil {
+		out = append(out, *e.FilesRef)
+	}
+	for _, v := range e.Variants {
+		for _, r := range v.Environments {
+			out = append(out, refs(r.Assets)...)
+			if r.FilesRef != nil {
+				out = append(out, *r.FilesRef)
+			}
+		}
+	}
+	return out
+}
+
+// Extension returns a registered extension by digest or name@version.
+func (q *Queue) Extension(ctx context.Context, digest string) (contract.Extension, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if e, ok := q.exts[digest]; ok {
+		return e, nil
+	}
+	name, version, _ := strings.Cut(digest, "@")
+	for _, e := range q.exts {
+		if e.Name == name && e.Version == version {
+			return e, nil
+		}
+	}
+	return contract.Extension{}, apiErr(404, "extension_unknown", "extension is unknown")
+}
+
+// CondemnFiles drops from the reference index every file no live job,
+// checkpoint or extension holds and that no holder named since before, and
+// returns them for removal. It first ends the previous call's condemnation:
+// package files calls it again (with a zero cutoff) once it removed the
+// bytes. A submit that saw a condemned file is refused as retryable.
+func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.FileRef, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	held := map[string]bool{}
+	hold := func(rs []contract.FileRef) {
+		for _, r := range rs {
+			held[r.SHA256] = true
+		}
+	}
+	for _, j := range q.jobs {
+		hold(refs(j.Spec.Files))
+		hold(refs(j.Outputs))
+		if j.Dependency != nil {
+			hold(refs(j.Dependency.Files))
+		}
+		if c := j.Checkpoint; c != nil {
+			hold(append(refs(c.Files), c.Marker))
+		}
+	}
+	for _, a := range q.attempts {
+		hold(refs(a.Kept))
+	}
+	for _, e := range q.exts {
+		hold(extensionFiles(e))
+	}
+	// A finished job holds its files for the retention after it finished;
+	// finishing names them again, so their seen time is that recent.
+	if q.cfg.FileRetention == 0 {
+		before = time.Time{} // keep everything
+	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
+		before = kept
+	}
+	var out []contract.FileRef
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
+			var f store.File
+			if err := json.Unmarshal(data, &f); err != nil {
+				return err
+			}
+			if !held[id] {
+				out = append(out, f.FileRef)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	q.epoch++
+	for sha := range q.condemned {
+		q.fence[sha] = q.epoch
+	}
+	q.condemned = map[string]bool{}
+	if len(out) == 0 {
+		return out, nil
+	}
+	err = q.tx(func(w *txn) error {
+		w.extra = append(w.extra, func(tx *store.Tx) error {
+			for _, f := range out {
+				if err := tx.Delete(store.Files, f.SHA256); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range out {
+		q.condemned[f.SHA256], q.fence[f.SHA256] = true, q.epoch
+	}
+	return out, nil
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func atoi64(s string) int64 {
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
+}
+
+func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }

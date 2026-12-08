@@ -1,0 +1,442 @@
+// Package cutover imports r6.77's live state into a fresh v7 queue database
+// (docs/v7/spec.md §6.1). r6.77's own code exports it (export_overlay.go.txt,
+// overlaid onto the deployed release) as JSON lines; this package reads only
+// that dump and never r6.77's storage codec.
+package cutover
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"syscall"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// Report is what the import found. A non-empty Retired list blocks the
+// fleet cutover until those jobs finish, are re-submitted in the current
+// format, or the maintainer accepts their restart from scratch.
+type Report struct {
+	Release  string             `json:"release"`
+	Snapshot time.Time          `json:"snapshot_at"`
+	Kinds    map[string]int     `json:"kinds"`  // dump lines by kind
+	States   map[string]int     `json:"states"` // imported jobs by v7 state
+	Requeued []string           `json:"requeued,omitempty"`
+	Retired  []RetiredJob       `json:"retired,omitempty"`
+	Files    []contract.FileRef `json:"-"` // every file reference the import holds
+	Missing  []contract.FileRef `json:"missing,omitempty"`
+}
+
+// RetiredJob is a non-terminal job that uses a format v7 does not run.
+type RetiredJob struct {
+	ID  string `json:"id"`
+	Why string `json:"why"`
+}
+
+// line is one dump record (§6.1), one JSON object per line. Kinds: header
+// (exactly one), policy, machine, extension, parity, receiver, setting,
+// submission (a key reserved or bound: project, key, job, cancelled_at),
+// job, observation and file. Beyond §6.1's sketch a job line may carry
+// piece, starts, cancelled_at, reason, diagnostic_code, start_by, notify,
+// pause_revision, kept (attempt number -> files) and nas_delivery. Fields
+// not used by a kind stay empty.
+type line struct {
+	Kind string `json:"kind"`
+
+	// header
+	Release    string    `json:"release"`
+	SnapshotAt time.Time `json:"snapshot_at"`
+	Marker     string    `json:"marker"`
+
+	// policy
+	Revision uint64 `json:"revision"`
+	YAML     string `json:"yaml"`
+
+	// machine
+	ID          string             `json:"id"`
+	Inventory   contract.Inventory `json:"inventory"`
+	Role        string             `json:"role"`
+	Maintenance *struct {
+		Reason         string     `json:"reason"`
+		ExpectedReturn *time.Time `json:"expected_return"`
+	} `json:"maintenance"`
+	DevicesOff map[string]string `json:"devices_off"`
+
+	// extension, parity, receiver, setting
+	Digest    string                   `json:"digest"`
+	Extension *contract.Extension      `json:"extension"`
+	Approval  *contract.ParityApproval `json:"approval"`
+	Project   string                   `json:"project"`
+	Name      string                   `json:"name"`
+	URL       string                   `json:"url"`
+	Key       string                   `json:"key"`
+	Value     json.RawMessage          `json:"value"`
+
+	// job
+	Spec          json.RawMessage                  `json:"spec"`
+	State         contract.JobState                `json:"state"`
+	SubmissionKey string                           `json:"submission_key"`
+	Queued        time.Time                        `json:"queued"`
+	Attempt       int                              `json:"attempt"`
+	Starts        int                              `json:"starts"`
+	Losses        int                              `json:"losses"`
+	InfraRetries  int                              `json:"infrastructure_retries"`
+	Preemptions   int                              `json:"preemption_count"`
+	Pause         *contract.JobPause               `json:"pause"`
+	PauseRevision uint64                           `json:"pause_revision"`
+	Children      []string                         `json:"fan_out_children"`
+	Parent        string                           `json:"batch_parent"`
+	Piece         string                           `json:"piece"`
+	Dependency    *contract.DependencyState        `json:"dependency"`
+	Checkpoint    *dumpCheckpoint                  `json:"accepted_checkpoint"`
+	Outputs       contract.FileManifest            `json:"output_refs"`
+	Kept          map[string]contract.FileManifest `json:"kept"` // attempt number -> files
+	FinishedAt    *time.Time                       `json:"finished_at"`
+	CancelledAt   *time.Time                       `json:"cancelled_at"`
+	ExitCode      *int                             `json:"exit_code"`
+	Cause         *contract.Cause                  `json:"cause"`
+	Reason        string                           `json:"reason"`
+	Diagnostic    string                           `json:"diagnostic_code"`
+	StartBy       *time.Time                       `json:"start_by"`
+	Notify        string                           `json:"notify"`
+	NASDelivery   bool                             `json:"nas_delivery"`
+	Job           string                           `json:"job"` // submission: bound job ID
+
+	// observation
+	Observation *contract.Observation `json:"observation"`
+
+	// file
+	SHA256     string    `json:"sha256"`
+	SizeBytes  int64     `json:"size_bytes"`
+	UploadedAt time.Time `json:"uploaded_at"`
+}
+
+type dumpCheckpoint struct {
+	Generation  int64                    `json:"generation"`
+	Files       contract.FileManifest    `json:"files"`
+	Marker      contract.FileRef         `json:"marker"`
+	Target      contract.ExecutionTarget `json:"target"`
+	SaveSeconds float64                  `json:"save_seconds"`
+	Attempt     int                      `json:"attempt"`
+	Machine     string                   `json:"machine"`
+}
+
+// Import reads the dump at path into a fresh v7 database at db.
+func Import(dump, db string, clock contract.Clock) (Report, error) {
+	rep := Report{Kinds: map[string]int{}, States: map[string]int{}}
+	f, err := os.Open(dump)
+	if err != nil {
+		return rep, err
+	}
+	defer f.Close()
+	d, err := store.Open(db, clock)
+	if err != nil {
+		return rep, err
+	}
+	defer d.Close()
+	if d.Seq() != 0 {
+		return rep, errors.New("cutover: the v7 database is not fresh")
+	}
+	now := clock.Now().UTC()
+	seen := map[string]bool{}
+	_, err = d.Write(func(tx *store.Tx) error {
+		r := bufio.NewReaderSize(f, 1<<20)
+		for n := 1; ; n++ {
+			raw, err := r.ReadBytes('\n')
+			if len(raw) > 0 {
+				var l line
+				if err := json.Unmarshal(raw, &l); err != nil {
+					return fmt.Errorf("cutover: dump line %d: %w", n, err)
+				}
+				rep.Kinds[l.Kind]++
+				if err := importLine(tx, &rep, l, now, seen); err != nil {
+					return fmt.Errorf("cutover: dump line %d (%s): %w", n, l.Kind, err)
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if rep.Kinds["header"] != 1 {
+			return errors.New("cutover: the dump has no header")
+		}
+		return nil
+	})
+	slices.SortFunc(rep.Retired, func(a, b RetiredJob) int { return compare(a.ID, b.ID) })
+	return rep, err
+}
+
+func importLine(tx *store.Tx, rep *Report, l line, now time.Time, seen map[string]bool) error {
+	see := func(refs ...contract.FileRef) {
+		for _, r := range refs {
+			if r.SHA256 != "" && !seen[r.SHA256] {
+				seen[r.SHA256] = true
+				rep.Files = append(rep.Files, r)
+			}
+		}
+	}
+	switch l.Kind {
+	case "header":
+		rep.Release, rep.Snapshot = l.Release, l.SnapshotAt
+	case "policy":
+		return tx.Put(store.Policies, "policy", store.PolicyDoc{Revision: l.Revision, YAML: l.YAML})
+	case "machine":
+		m := &store.Machine{ID: l.ID, Inventory: l.Inventory, Role: l.Role, DevicesOff: l.DevicesOff, FirstSeen: now}
+		if l.Maintenance != nil {
+			m.Off, m.ExpectedReturn = l.Maintenance.Reason, l.Maintenance.ExpectedReturn
+		}
+		return tx.PutMachine(m)
+	case "extension":
+		if l.Extension == nil {
+			return errors.New("no extension")
+		}
+		e := *l.Extension
+		e.Digest = l.Digest
+		see(refs(e.Assets)...)
+		return tx.Put(store.Extensions, e.Digest, e)
+	case "parity":
+		if l.Approval == nil {
+			return errors.New("no approval")
+		}
+		p := *l.Approval
+		return tx.Put(store.Parity, p.Project+"\x00"+p.Work+"\x00"+p.Kind, p)
+	case "receiver":
+		return tx.Put(store.Receivers, l.Project+"/"+l.Name, contract.Receiver{URL: l.URL})
+	case "setting":
+		return tx.Put(store.Settings, l.Key, l.Value)
+	case "submission":
+		return tx.PutSubmission(&store.Submission{Project: l.Project, Key: l.Key, Job: l.Job, CancelledAt: l.CancelledAt})
+	case "observation":
+		if l.Observation == nil {
+			return errors.New("no observation")
+		}
+		return tx.Observe(*l.Observation)
+	case "file":
+		return tx.SeeFiles(l.UploadedAt, contract.FileRef{SHA256: l.SHA256, SizeBytes: l.SizeBytes})
+	case "job":
+		j, err := importJob(rep, l, now)
+		if err != nil {
+			return err
+		}
+		held := append(refs(j.Spec.Files), refs(j.Outputs)...)
+		if j.Dependency != nil {
+			held = append(held, refs(j.Dependency.Files)...)
+		}
+		if c := j.Checkpoint; c != nil {
+			held = append(append(held, refs(c.Files)...), c.Marker)
+		}
+		for _, files := range l.Kept {
+			held = append(held, refs(files)...)
+		}
+		see(held...)
+		at := j.Queued
+		if j.FinishedAt != nil {
+			at = *j.FinishedAt
+		}
+		if err := tx.SeeFiles(at, held...); err != nil {
+			return err
+		}
+		for n, files := range l.Kept {
+			var attempt int
+			fmt.Sscan(n, &attempt)
+			a := &store.Attempt{Ref: contract.AttemptRef{Job: j.ID, Attempt: attempt}, Kept: files, Released: true, EndedAt: j.FinishedAt}
+			if err := tx.PutAttempt(a); err != nil {
+				return err
+			}
+		}
+		if j.Spec.SubmissionKey != "" {
+			if old, err := tx.Submission(j.Spec.Project, j.Spec.SubmissionKey); err != nil {
+				return err
+			} else if old == nil || old.Job == "" || old.Job == j.ID {
+				s := &store.Submission{Project: j.Spec.Project, Key: j.Spec.SubmissionKey, Job: j.ID, Fingerprint: j.Fingerprint}
+				if old != nil {
+					s.CancelledAt = old.CancelledAt
+				}
+				if err := tx.PutSubmission(s); err != nil {
+					return err
+				}
+			}
+		}
+		rep.States[string(j.State)]++
+		return tx.PutJob(j)
+	default:
+		return fmt.Errorf("unknown kind %q", l.Kind)
+	}
+	return nil
+}
+
+// importJob turns a dump job into a v7 job. Running and stopping jobs
+// become queued with their accepted checkpoint; the quiesce interval counts
+// as a pause, so it never counts against a production start window.
+func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
+	var s contract.Spec
+	if err := json.Unmarshal(l.Spec, &s); err != nil {
+		return nil, err
+	}
+	if s.SubmissionKey == "" {
+		s.SubmissionKey = l.SubmissionKey
+	}
+	if s.Class == "" {
+		s.Class = s.Priority
+	}
+	if s.Class == "" {
+		s.Class = "experiment"
+	}
+	if s.Priority == "" && (s.Class == "production" || s.Class == "deadline" || s.Class == "experiment") {
+		s.Priority = s.Class
+	}
+	j := &store.Job{
+		ID: l.ID, Spec: s, State: l.State, Revision: 1, Queued: l.Queued, WaitingSince: l.Queued, Notify: l.Notify,
+		Attempt: l.Attempt, Starts: l.Starts, Losses: l.Losses, InfraRetries: l.InfraRetries, Preemptions: l.Preemptions,
+		Pause: l.Pause, PauseRevision: l.PauseRevision, FinishedAt: l.FinishedAt, CancelledAt: l.CancelledAt,
+		ExitCode: l.ExitCode, Cause: l.Cause, Reason: l.Reason, Diagnostic: l.Diagnostic, Outputs: l.Outputs,
+		Parent: l.Parent, Piece: l.Piece, Children: l.Children, Dependency: l.Dependency, StartBy: l.StartBy,
+	}
+	j.Fingerprint = store.Fingerprint(s)
+	if c := l.Checkpoint; c != nil {
+		j.Checkpoint = &store.Checkpoint{Generation: c.Generation, Files: c.Files, Marker: c.Marker, Target: c.Target,
+			SaveSeconds: c.SaveSeconds, Attempt: c.Attempt, Machine: c.Machine, At: rep.Snapshot}
+	}
+	switch j.State {
+	case contract.StateRunning, contract.StateStopping:
+		j.State, j.WaitingSince = contract.StateQueued, now
+		rep.Requeued = append(rep.Requeued, j.ID)
+	case contract.StatePaused:
+		j.PausedAt = &rep.Snapshot
+	case contract.StateQueued, contract.StateSucceeded, contract.StateFailed, contract.StateCancelled:
+	default:
+		return nil, fmt.Errorf("job %s has state %q", j.ID, j.State)
+	}
+	if j.State == contract.StateCancelled && j.CancelledAt == nil {
+		j.CancelledAt = j.FinishedAt
+	}
+	if j.StartBy != nil && j.State == contract.StateQueued && j.Starts == 0 && !rep.Snapshot.IsZero() && now.After(rep.Snapshot) {
+		j.StartBy = tptr(j.StartBy.Add(now.Sub(rep.Snapshot)))
+	}
+	if !j.State.Terminal() {
+		if why := retired(s, l.NASDelivery); why != "" {
+			rep.Retired = append(rep.Retired, RetiredJob{ID: j.ID, Why: why})
+		}
+	}
+	return j, nil
+}
+
+// retired names the r6.77 format a job uses that v7 does not run (MY-73).
+func retired(s contract.Spec, nasDelivery bool) string {
+	switch {
+	case s.CheckpointPolicy == "nas" || s.CheckpointPolicy == "local_first":
+		return "checkpoint format " + s.CheckpointPolicy
+	case len(s.Inputs) > 0:
+		return "NAS-path inputs"
+	case nasDelivery:
+		return "NAS result delivery"
+	}
+	for name, in := range s.SharedInputs {
+		if in.NAS != "" && in.SHA256 == "" && len(in.Manifest) == 0 {
+			return "shared input " + name + " has no digest"
+		}
+	}
+	return ""
+}
+
+// CopyBlobs hard-links (same volume) or copies every file the import holds
+// from r6.77's store root into v7's, verifying each digest, and reports the
+// ones the old store lacks. Both roots use blobs/AB/SHA256. Nothing is
+// removed from the old root.
+func CopyBlobs(rep *Report, from, to string) error {
+	rep.Missing = nil
+	for _, ref := range rep.Files {
+		rel := filepath.Join("blobs", ref.SHA256[:2], ref.SHA256)
+		src, dst := filepath.Join(from, rel), filepath.Join(to, rel)
+		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+			rep.Missing = append(rep.Missing, ref)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if _, err := os.Stat(dst); errors.Is(err, os.ErrNotExist) {
+			err := os.Link(src, dst)
+			if errors.Is(err, syscall.EXDEV) {
+				err = copyFile(src, dst) // another volume: copy
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if err := verify(dst, ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func verify(path string, ref contract.FileRef) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return err
+	}
+	if n != ref.SizeBytes || hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
+		return fmt.Errorf("cutover: blob %s does not match its digest", ref.SHA256)
+	}
+	return nil
+}
+
+func refs(m contract.FileManifest) []contract.FileRef {
+	out := make([]contract.FileRef, 0, len(m))
+	for _, r := range m {
+		out = append(out, r)
+	}
+	return out
+}
+
+func tptr(t time.Time) *time.Time { return &t }
+
+func compare(a, b string) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
