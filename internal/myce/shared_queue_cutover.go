@@ -458,7 +458,7 @@ func (a *sharedQueueAuthority) restore(ctx context.Context, path string, head in
 // Worker-local custody is not store bytes.
 func verifySharedFileReferences(ctx context.Context, cfg SharedQueueMigration, lock *os.File) (SharedFileReport, error) {
 	var report SharedFileReport
-	q, err := openQueue(cfg.Database, cfg.Checkpoints, cfg.Clock, nil, lock, WithFileStore(cfg.FileStore, 100<<30, true))
+	q, err := openQueue(cfg.Database, cfg.Checkpoints, cfg.Clock, nil, lock, WithFileStore(cfg.FileStore, true))
 	if err != nil {
 		return report, err
 	}

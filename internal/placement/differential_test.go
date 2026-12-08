@@ -66,7 +66,7 @@ var longSeeds = []int64{69, 305, 349, 758, 1076, 1329, 1464, 8508, 9011, 9107, 1
 func openReference(root string, clock *scenario.Clock, hosts []string) (scenario.Backend, func() map[string]bool, error) {
 	queue, err := myce.Open(filepath.Join(root, "state", "queue.db"), filepath.Join(root, "checkpoints"), clock,
 		myce.WithCheckpointAvailability(func() bool { return true }),
-		myce.WithFileStore(filepath.Join(root, "files"), 1<<30, true))
+		myce.WithFileStore(filepath.Join(root, "files"), true))
 	if err != nil {
 		return scenario.Backend{}, nil, err
 	}

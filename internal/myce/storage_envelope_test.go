@@ -7,7 +7,7 @@ import (
 func storageFixture(t *testing.T) (*Queue, *fakeClock, Machine, Spec, FileRef) {
 	t.Helper()
 	q, clock := fixture(t)
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 		t.Fatal(err)
 	}
 	c := deliveryClient(t, q)
@@ -42,9 +42,9 @@ func onlyStorage(t *testing.T, q *Queue) StorageObservation {
 
 func storageRestart(t *testing.T, q *Queue, clock Clock) *Queue {
 	t.Helper()
-	root, limit, checkpoints := q.files.root, q.files.limit, true
+	root, checkpoints := q.files.root, true
 	reopened := memoryFactsRestart(t, q, clock)
-	if err := reopened.ConfigureFileStore(root, limit, checkpoints); err != nil {
+	if err := reopened.ConfigureFileStore(root, checkpoints); err != nil {
 		t.Fatal(err)
 	}
 	return reopened

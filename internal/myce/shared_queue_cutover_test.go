@@ -22,7 +22,7 @@ import (
 func serveProofSingle(t *testing.T) {
 	dir := os.Getenv("MYCE_SHARED_PROOF_FILES")
 	q, err := Open(os.Getenv("MYCE_SHARED_PROOF_DATABASE"), filepath.Join(dir, "checkpoints"), proofClock(),
-		WithFileStore(filepath.Join(dir, "files"), 100<<30, true))
+		WithFileStore(filepath.Join(dir, "files"), true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestSharedQueueCutoverVerifiesFileBytes(t *testing.T) {
 	a := pg.authority(t)
 	dir := t.TempDir()
 	migration := proofMigration(pg, dir, filepath.Join(dir, "old", "queue.db"))
-	q, err := Open(migration.Database, migration.Checkpoints, proofClock(), WithFileStore(migration.FileStore, 100<<30, true))
+	q, err := Open(migration.Database, migration.Checkpoints, proofClock(), WithFileStore(migration.FileStore, true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestSharedQueueCutoverVerifiesFileBytes(t *testing.T) {
 	if turn, err := a.current(t.Context()); err != nil || turn.head != 0 {
 		t.Fatalf("refused cutover changed the authority: %+v, %v", turn, err)
 	}
-	reopened, err := Open(migration.Database, migration.Checkpoints, proofClock(), WithFileStore(migration.FileStore, 100<<30, true))
+	reopened, err := Open(migration.Database, migration.Checkpoints, proofClock(), WithFileStore(migration.FileStore, true))
 	if err != nil {
 		t.Fatalf("refused cutover fenced the single queue: %v", err)
 	}

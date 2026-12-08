@@ -80,7 +80,7 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			clock := &fakeClock{now: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
 			q, err := Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), clock,
-				WithCheckpointAvailability(func() bool { return true }), WithFileStore(t.TempDir(), 128<<20, !nas))
+				WithCheckpointAvailability(func() bool { return true }), WithFileStore(t.TempDir(), !nas))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -164,12 +164,13 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			q, _ := fixture(t)
 			refused := tc.status == http.StatusInsufficientStorage
-			limit := int64(128 << 20)
-			if refused {
-				limit = 1
-			}
-			if err := q.ConfigureFileStore(t.TempDir(), limit, false); err != nil {
+			if err := q.ConfigureFileStore(t.TempDir(), false); err != nil {
 				t.Fatal(err)
+			}
+			if refused { // The volume sits at its disk floor.
+				q.files.diskProbe = func(string) (DiskReading, error) {
+					return DiskReading{Volume: "fixture", TotalBytes: 1 << 40, FreeBytes: cacheFreeFloor(1 << 40)}, nil
+				}
 			}
 			j, spool := fileGenerationAssignment(t, q)
 			writeFileGeneration(t, j, 1)
@@ -239,7 +240,7 @@ func TestLocalFirstCheckpointTransferAlerts(t *testing.T) {
 func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
 	q, err := Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), clock,
-		WithCheckpointAvailability(func() bool { return true }), WithFileStore(t.TempDir(), 128<<20, false))
+		WithCheckpointAvailability(func() bool { return true }), WithFileStore(t.TempDir(), false))
 	if err != nil {
 		t.Fatal(err)
 	}

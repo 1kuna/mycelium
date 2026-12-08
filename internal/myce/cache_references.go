@@ -10,16 +10,18 @@ import (
 )
 
 type cacheReferenceRequest struct {
-	FileSHA      string          `json:"file_sha256,omitempty"`
 	Key          string          `json:"key,omitempty"`
 	Model        *ModelSnapshot  `json:"model,omitempty"`
 	Aliases      []ModelSnapshot `json:"aliases,omitempty"`
 	UnknownModel bool            `json:"unknown_model,omitempty"`
 }
 
+// Referenced names work holding the entry now; Need is who needs it next
+// ("production", "queued" or empty), which only orders eviction.
 type cacheReferenceResponse struct {
 	Referenced bool     `json:"referenced"`
 	JobIDs     []string `json:"job_ids"`
+	Need       string   `json:"need,omitempty"`
 }
 
 type workerDiskDemandRequest struct {
@@ -52,21 +54,23 @@ func (a API) registerCacheReferences(mux *requestMux) {
 		if !decode(w, r, &request) {
 			return
 		}
-		if request.FileSHA != "" {
-			if request.Key != "" || request.Model != nil || len(request.Aliases) != 0 || request.UnknownModel || (FileRef{SHA256: request.FileSHA}).Validate() != nil {
-				respond(w, nil, errors.New("invalid file cache reference"))
-				return
-			}
-			referenced, err := a.Queue.workerFileCacheReferenced(r.Context(), request.FileSHA)
-			respond(w, map[string]bool{"referenced": referenced}, err)
-			return
-		}
 		if (FileRef{SHA256: request.Key}).Validate() != nil {
 			respond(w, nil, errors.New("invalid cache key"))
 			return
 		}
-		jobs := a.Queue.cacheReferencingJobs(r.Context(), request)
-		respond(w, cacheReferenceResponse{Referenced: len(jobs) > 0, JobIDs: jobs}, r.Context().Err())
+		models := request.Aliases
+		if request.Model != nil {
+			models = append(models, *request.Model)
+		}
+		respond(w, a.Queue.cacheEntryUse(r.Context(), "", func(j *Job) bool { return jobReferencesCacheEntry(j, request, models) }, nil), r.Context().Err())
+	})
+	mux.HandleFunc("GET /api/environments/{key}/reference", func(w http.ResponseWriter, r *http.Request) {
+		key := r.PathValue("key")
+		if (FileRef{SHA256: key}).Validate() != nil {
+			respond(w, nil, errors.New("invalid environment key"))
+			return
+		}
+		respond(w, a.Queue.environmentUse(r.Context(), key), r.Context().Err())
 	})
 }
 
@@ -99,7 +103,7 @@ func (q *Queue) localFileStorePressure(machine, session, volume string) workerFi
 	}
 	status := store.capacity()
 	disk, err := store.diskProbe(store.root)
-	if status.Error != "" || blocked.headroom > status.quotaFree || err != nil || volume != diskVolumeID(host, disk.Volume) {
+	if status.Error != "" || err != nil || volume != diskVolumeID(host, disk.Volume) {
 		return workerFileStorePressure{}
 	}
 	target := addDiskBytes(addDiskBytes(status.FloorBytes, status.OpenUploadBytes), blocked.headroom)
@@ -224,33 +228,77 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 	return out
 }
 
-// cacheReferencingJobs names the jobs whose work holds a cache entry: an
-// attempt in custody (running, stopping or not yet released) or a host
-// release or preparation plan for the job. Queued and paused work stages its
-// inputs again when it is placed, so it keeps no room from work starting now.
-func (q *Queue) cacheReferencingJobs(ctx context.Context, r cacheReferenceRequest) []string {
+// cacheEntryUse is the one answer to "may this rebuildable entry go?" for
+// every worker cache. Work holding the entry now refuses its eviction: an
+// attempt in custody (running, stopping or not yet released), a host release
+// or a preparation plan for the job, or a plan preparing this exact
+// environment. Everything else only ranks it: queued work needs it next,
+// production work or a production-qualified extension most. Paused,
+// superseded and finished jobs need nothing; they stage again when placed.
+func (q *Queue) cacheEntryUse(ctx context.Context, environment string, names func(*Job) bool, extension func(Extension) bool) cacheReferenceResponse {
 	unlock := requestReadLock(ctx, &q.mu)
 	defer unlock()
-	held := map[string]bool{}
+	held, superseded := map[string]bool{}, map[string]bool{}
 	for _, release := range q.s.HostReleases {
 		held[release.Job] = true
 	}
+	use := cacheReferenceResponse{JobIDs: []string{}}
 	for _, plan := range q.s.PreparationPlans {
 		held[plan.Demand] = true
-	}
-	models := r.Aliases
-	if r.Model != nil {
-		models = append(models, *r.Model)
-	}
-	jobs := []string{}
-	for _, job := range q.s.Jobs {
-		inCustody := job.State == "running" || job.State == "stopping" || attemptReleasePending(job)
-		if (inCustody || held[job.ID]) && jobReferencesCacheEntry(job, r, models) {
-			jobs = append(jobs, job.ID)
+		if environment != "" && plan.Kind == "environment" && plan.Key == environment {
+			use.JobIDs = append(use.JobIDs, plan.Demand)
 		}
 	}
-	slices.Sort(jobs)
-	return jobs
+	for _, job := range q.s.Jobs {
+		if job.Spec.Supersedes != "" {
+			superseded[job.Spec.Supersedes] = true
+		}
+	}
+	need := diskNeedNone
+	for _, job := range q.s.Jobs {
+		if !names(job) {
+			continue
+		}
+		if job.State == "running" || job.State == "stopping" || attemptReleasePending(job) || held[job.ID] {
+			use.JobIDs = append(use.JobIDs, job.ID)
+		} else if job.State == "queued" && !superseded[job.ID] {
+			need = max(need, q.jobDiskNeed(job))
+		}
+	}
+	if extension != nil {
+		for _, e := range q.s.Extensions {
+			if q.productionQualified(e) && extension(e) {
+				need = diskNeedProduction
+			}
+		}
+	}
+	slices.Sort(use.JobIDs)
+	use.JobIDs = slices.Compact(use.JobIDs)
+	use.Referenced, use.Need = len(use.JobIDs) > 0, need.String()
+	return use
+}
+
+func (q *Queue) jobDiskNeed(j *Job) diskNeed {
+	if q.priorityMatch(j.Spec).Tier == "production" {
+		return diskNeedProduction
+	}
+	return diskNeedQueued
+}
+
+// A production-qualified extension is a registered version whose work a
+// project has approved machine kinds to run as production.
+func (q *Queue) productionQualified(e Extension) bool {
+	if q.s.ParityKinds == nil {
+		return false
+	}
+	for _, work := range extensionWorks(e) {
+		for _, works := range q.s.ParityKinds.Projects {
+			if len(works[work]) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func jobReferencesCacheEntry(job *Job, r cacheReferenceRequest, models []ModelSnapshot) bool {
@@ -276,38 +324,4 @@ func jobReferencesCacheEntry(job *Job, r cacheReferenceRequest, models []ModelSn
 		}
 	}
 	return false
-}
-
-func (q *Queue) workerFileCacheReferenced(ctx context.Context, hash string) (bool, error) {
-	index := q.publishedReads.Load()
-	if index == nil {
-		return false, errors.New("file cache references unavailable")
-	}
-	generation := index.capture.generation
-	var referenced bool
-	err := q.usageReader.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM file_references WHERE sha256=? AND kept=1)", hash).Scan(&referenced)
-	if err != nil || referenced {
-		return referenced, err
-	}
-	// The table read is outside q.mu. Fence an unreferenced verdict against
-	// commits and wait for any in-progress mutation to settle.
-	unlock := requestReadLock(ctx, &q.mu)
-	defer unlock()
-	if q.publishedReads.Load().capture.generation != generation {
-		return false, &HTTPError{Status: http.StatusConflict, Code: "file_cache_references_changed", Message: "file cache references changed during the check"}
-	}
-	return q.catalogKeeps(hash), ctx.Err()
-}
-
-func (c Client) fileCacheReferenced(ctx context.Context, hash string) (bool, error) {
-	var state struct {
-		Referenced *bool `json:"referenced"`
-	}
-	if err := c.Call(ctx, "POST", "/api/workers/cache-reference", cacheReferenceRequest{FileSHA: hash}, &state); err != nil {
-		return false, err
-	}
-	if state.Referenced == nil {
-		return false, errors.New("file cache references unavailable")
-	}
-	return *state.Referenced, nil
 }

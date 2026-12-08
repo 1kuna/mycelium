@@ -437,7 +437,7 @@ func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	if err := q.Cancel(j.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.ConfigureFileStore(t.TempDir(), 128<<20, true); err != nil {
+	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
 		t.Fatal(err)
 	}
 	submit(t, q, spec("experiment"))

@@ -160,7 +160,7 @@ func TestCheckpointMigrationAndNewSavesExceedStoreHeadroom(t *testing.T) {
 	var intercepted atomic.Bool
 	dev, err := startTestDev(t, DevConfig{
 		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
-		Checkpoints: nas, FileStore: filepath.Join(root, "files"), FileStoreLimit: 1 << 20,
+		Checkpoints: nas, FileStore: filepath.Join(root, "files"),
 		NASCheckpoints: true, Workers: 2, GPU: "cpu", Token: "direct-checkpoint-fixture", Interval: 30 * time.Millisecond,
 		configureWorker: func(w *Worker) {
 			w.Client.HTTP = &http.Client{Transport: clientTestTransport(func(r *http.Request) (*http.Response, error) {
@@ -186,6 +186,10 @@ func TestCheckpointMigrationAndNewSavesExceedStoreHeadroom(t *testing.T) {
 				return http.DefaultTransport.RoundTrip(r)
 			})}
 		},
+	}, func(q *Queue) { // The store's volume has 1 MiB above its disk floor.
+		q.files.diskProbe = func(string) (DiskReading, error) {
+			return DiskReading{Volume: "store-fixture", TotalBytes: 1 << 40, FreeBytes: cacheFreeFloor(1<<40) + 1<<20}, nil
+		}
 	})
 	if err != nil {
 		t.Fatal(err)

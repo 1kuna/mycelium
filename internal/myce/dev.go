@@ -17,17 +17,13 @@ import (
 )
 
 type DevConfig struct {
-	configureWorker                 func(*Worker)               // Test fixture for local worker inputs.
-	WorkerTrace                     *DevWorkerTrace             // Optional in-memory fixture diagnostics.
-	EnvironmentCacheLimit           int64                       // Optional explicit limit for isolated dev workers.
-	environmentSizeLimit            func(string) (int64, error) // Test seam for worker cache headroom.
+	configureWorker                 func(*Worker)   // Test fixture for local worker inputs.
+	WorkerTrace                     *DevWorkerTrace // Optional in-memory fixture diagnostics.
 	SharedPressureSource            func(context.Context) (SharedHostPressure, error)
 	Devices                         int
 	FakeUnifiedMemory               bool
 	ProductionInfrastructureRetries *int
 	FileStore                       string
-	FileStoreLimit                  int64
-	FileStoreProductionReserve      int64
 	FileRetention                   time.Duration // Zero retains until release; the CLI passes its flag.
 	NASCheckpoints                  bool
 	ExtensionRoot, JobFileRoot      string
@@ -121,11 +117,7 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 	if err := os.MkdirAll(c.Checkpoints, 0700); err != nil {
 		return nil, err
 	}
-	limit := c.FileStoreLimit
-	if limit == 0 {
-		limit = 100 << 30
-	}
-	q, err := Open(c.Database, c.Checkpoints, clock, WithLoopbackReceivers(), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, limit, c.FileStore != "" && !c.NASCheckpoints))
+	q, err := Open(c.Database, c.Checkpoints, clock, WithLoopbackReceivers(), WithCheckpointShards(), WithFileStore(c.FileStore, c.FileStore != "" && !c.NASCheckpoints))
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +207,7 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 		}
 	}()
 	for i := 0; i < c.Workers; i++ {
-		w := Worker{EnvironmentLimit: c.EnvironmentCacheLimit, environmentSizeLimit: c.environmentSizeLimit, sharedCPUDev: true, devEnvironmentSizing: true, SharedPressureSource: c.SharedPressureSource, CPUIsolationProbe: func(context.Context) error { return nil }, ExtensionRoot: c.ExtensionRoot, JobFileRoot: c.JobFileRoot, ModelRoot: c.ModelRoot, ModelHubURL: c.ModelHub, StateDir: filepath.Join(filepath.Dir(c.Database), "workers", fmt.Sprintf("fake-%d", i+1)), Client: d.client, Machine: Machine{CPUReserveCores: c.CPUReserveCores, CPUBudgetCores: c.CPUBudgetCores, HostMemoryMeasured: true, HostID: c.HostID, Device: "0", ID: fmt.Sprintf("fake-%d", i+1), GPU: c.GPU, FreeMemoryGB: c.MemoryGB, Environments: c.Environments}, Interval: c.Interval}
+		w := Worker{sharedCPUDev: true, devEnvironmentSizing: true, SharedPressureSource: c.SharedPressureSource, CPUIsolationProbe: func(context.Context) error { return nil }, ExtensionRoot: c.ExtensionRoot, JobFileRoot: c.JobFileRoot, ModelRoot: c.ModelRoot, ModelHubURL: c.ModelHub, StateDir: filepath.Join(filepath.Dir(c.Database), "workers", fmt.Sprintf("fake-%d", i+1)), Client: d.client, Machine: Machine{CPUReserveCores: c.CPUReserveCores, CPUBudgetCores: c.CPUBudgetCores, HostMemoryMeasured: true, HostID: c.HostID, Device: "0", ID: fmt.Sprintf("fake-%d", i+1), GPU: c.GPU, FreeMemoryGB: c.MemoryGB, Environments: c.Environments}, Interval: c.Interval}
 		w.Client.devWorkerTrace = c.WorkerTrace
 		// Foreground Linux dev has no delegated cgroup. Reuse the sampled
 		// owned-session guard rather than admitting unknown work unguarded.

@@ -87,15 +87,19 @@ command that writes executables under `{root}/bin`. Submitted jobs keep the reci
 ## Cache, placement and failures
 
 Workers keep environments in `--environment-cache` (default
-`STATE_DIR/environment-cache`, 20 GiB, least recently used evicted; anything
-in use is protected). Placement prefers machines where the environment (and
+`STATE_DIR/environment-cache`). The cache has no size of its own: it uses the
+disk down to the floor, and a build that needs room evicts environments no
+attempt is using right now, those nobody needs first and those production
+needs last. A production-qualified extension (a registered version whose work
+a project approved for production) counts as needed by production. The
+retired `--environment-cache-bytes` is accepted and ignored for one release. Placement prefers machines where the environment (and
 model) is already ready, and estimates build time from measured builds. Idle
 workers build environments for waiting jobs ahead of time.
 
 A build failure that isn't transient excludes only that worker, target and
 recipe; the job stays queued and runs elsewhere. Status names the failed build
 and its log. Changing the recipe clears the exclusion. Each worker's disk
-sweep removes the oldest unreferenced environments when its disk is tight.
+sweep frees environments in the same order when its disk is tight.
 
 ## Command environment and native library precedence
 

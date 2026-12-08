@@ -328,7 +328,7 @@ func (c *SharedInputCache) commitBundleReservation(ctx context.Context, path str
 			continue // Its prefix and remaining bytes belong to this admission.
 		}
 		bytes, sizeErr := cacheEntryAllocation(ctx, candidate.path)
-		removed, err := candidate.evict(ctx, budgetEviction)
+		removed, err := candidate.evict(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -406,11 +406,7 @@ func (c *SharedInputCache) sharedSpace(ctx context.Context) (limit, available, f
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	explicit := c.cache.Limit
-	if c.automatic {
-		explicit = 0
-	}
-	limit, free, err = inputCacheBudget(c.cache.Root, used, explicit, c.diskProbe, c.budget.foreignHeadroom(c.cache.Root))
+	limit, free, err = inputCacheBudget(c.cache.Root, used, c.diskProbe, c.budget.foreignHeadroom(c.cache.Root))
 	reserved := int64(min(held, math.MaxInt64))
 	// Keep a negative value for an already overfull cache.
 	return limit, max(-math.MaxInt64+reserved, limit-used) - reserved, free - reserved, err

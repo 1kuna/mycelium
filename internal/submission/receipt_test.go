@@ -42,7 +42,7 @@ func TestRetrySupersedingSubmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer q.Close()
-	if err := q.ConfigureFileStore(filepath.Join(state, "files"), 1<<20, true); err != nil {
+	if err := q.ConfigureFileStore(filepath.Join(state, "files"), true); err != nil {
 		t.Fatal(err)
 	}
 	checkin := myce.Checkin{AttemptProtocol: "keyed-attempt-v1", Machine: myce.Machine{
@@ -222,7 +222,7 @@ func TestEntrySubmissionRejectionCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer q.Close()
-	if err := q.ConfigureFileStore(db+".files", 1<<20, true); err != nil {
+	if err := q.ConfigureFileStore(db+".files", true); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(myce.API{Queue: q, Token: "rejection-token"}.Handler())

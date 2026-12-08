@@ -22,7 +22,7 @@ func TestStaleStagingReplayRetainsSenderUntilReleaseAcknowledged(t *testing.T) {
 	w.Machine.SharedInputCache = &SharedInputCapacity{CapacityBytes: 1 << 20, FreeBytes: 1 << 20}
 	nas := t.TempDir()
 	ref := sharedFixtureFile(t, nas, "input", "staged fixture")
-	cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20, Clock: clock}}
+	cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Clock: clock}}
 	w.CheckpointRoot, w.sharedInputs = nas, cache
 	root, err := w.openStore()
 	if err != nil {

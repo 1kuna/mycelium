@@ -47,10 +47,11 @@ type WorkerHygieneCollection struct {
 //  1. applies the queue's release and retention authority to every attempt
 //     folder, reclaiming released, superseded and expired ones at once;
 //  2. removes installer staging that a finished or newer update left;
-//  3. frees each volume to its target (sweepTarget plus any disk the queue asks for)
-//     from the caches, cheapest to rebuild first; only to hold the floor,
-//     and only once the caches can't, retained failure folders go too,
-//     oldest first, each rechecked with the queue just before removal;
+//  3. frees each volume to one target: its floor (sweepTarget), raised by
+//     what a waiting job or the queue's own store on that volume needs. The
+//     one eviction pass takes caches nobody needs first, then retained
+//     failure folders, oldest first, each rechecked with the queue just
+//     before removal, then caches queued work needs, then production's;
 //  4. at a measured cadence, inventories what Mycelium owns per volume.
 //
 // Writers that need space call the same eviction pass (workerDiskBudget.free)
@@ -96,27 +97,28 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 			if err != nil {
 				continue
 			}
-			// Only the floor may shrink retention. A waiting job or the queue's
-			// own store frees rebuildable caches alone.
+			// Every demand on a volume is one demand on its disk: the floor,
+			// a waiting job and the queue's store free through one pass.
 			var retained []diskBudgetCandidate
 			if volume == attempts.Volume {
 				retained = scratch.retained
 			}
-			floor := func(target uint64) {
-				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: target, hard: b.hardTarget(disk, 0, 0), last: retained, whole: true})
+			floor := func(target, hard uint64) {
+				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: target, hard: hard, last: retained, whole: true})
 			}
-			floor(b.sweepTarget(disk))
+			target, hard := b.sweepTarget(disk), b.hardTarget(disk, 0, 0)
 			if n := need[volume]; n > 0 {
 				placementFloor := diskFreeFloor(disk.TotalBytes)
 				if volume == attempts.Volume {
 					placementFloor = cacheFreeFloor(disk.TotalBytes)
 				}
 				required := addDiskBytes(placementFloor, n)
-				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: b.reclaimTarget(disk, n, required), hard: required, whole: true})
+				target, hard = max(target, b.reclaimTarget(disk, n, required)), max(hard, required)
 			}
-			if target := store[volume]; target > 0 {
-				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: target})
+			if store := store[volume]; store > 0 {
+				target, hard = max(target, store), max(hard, store)
 			}
+			floor(target, hard)
 			if !inventory {
 				continue
 			}
@@ -125,7 +127,7 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 				continue
 			}
 			if current, err := b.probe(roots[0].path); err == nil && current.FreeBytes < v.FloorBytes {
-				floor(v.FloorBytes) // New foreign evidence raised the target: free for it now.
+				floor(v.FloorBytes, hard) // New foreign evidence raised the target: free for it now.
 			}
 			volumes = append(volumes, v)
 		}
@@ -267,12 +269,10 @@ func (b *workerDiskBudget) measureFileStoreWrites(disk DiskReading) uint64 {
 	return slack
 }
 
-func (w Worker) environmentReferenced(ctx context.Context, key string) (bool, error) {
-	var state struct {
-		Referenced bool `json:"referenced"`
-	}
+func (w Worker) environmentUse(ctx context.Context, key string) (cacheReferenceResponse, error) {
+	var state cacheReferenceResponse
 	err := w.Client.Call(ctx, "GET", "/api/environments/"+key+"/reference", nil, &state)
-	return state.Referenced, err
+	return state, err
 }
 
 func (c *FileCache) collectionLockPath() (*EnvironmentCache, string, error) {

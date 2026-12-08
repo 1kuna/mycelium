@@ -68,21 +68,10 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
 			return c.budget.reserve(ctx, path, uint64(size), 0)
 		},
-		Budget: func(used int64) (int64, int64, error) {
-			limit := c.Limit
-			if c.automatic {
-				limit = 0
-			}
-			return inputCacheBudget(dir, used, limit, c.diskProbe, c.budget.foreignHeadroom(dir))
-		},
 	}
 	err = cache.Stage(ctx, jobfiles.Ref(ref), dest)
 	if err == nil && miss {
 		l.cacheReady(t, "queue_store", 0, false)
-	}
-	var capacity *jobfiles.CacheCapacityError
-	if errors.As(err, &capacity) {
-		err = &stagingCapacityError{required: capacity.Required, available: capacity.Available, limit: capacity.Limit, capacity: "file_cache"}
 	}
 	return withStagingCause("", ref, "cache_staging", err)
 }

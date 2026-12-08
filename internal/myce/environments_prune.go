@@ -6,7 +6,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"syscall"
 	"time"
 )
 
@@ -41,76 +43,61 @@ func (c *EnvironmentCache) evictionCandidates(exclude string) ([]environmentEntr
 	return out, nil
 }
 
-// evictWithMode runs under admission or the sweep. The optional check is
-// called with exclusive use and build locks held, immediately before
-// retirement. It must fail closed if reference state cannot be read.
-// Filesystem work never holds the queue mutex.
-func (c *EnvironmentCache) evictWithMode(key, reason string, mode diskCacheEviction, check func() (bool, error)) (bool, error) {
-	use, err := mode.lock(c, key+".use")
+// evict runs under the sweep or a writer's admission. The check is called
+// with exclusive use and build locks held, immediately before retirement. It
+// must fail closed if reference state cannot be read. A durable attempt pin
+// keeps the prefix too. Filesystem work never holds the queue mutex.
+func (c *EnvironmentCache) evict(key string, check func() (bool, error)) (bool, error) {
+	use, err := cacheLock(c, key+".use", syscall.LOCK_EX)
 	if err != nil || use == nil {
 		return false, err
 	}
 	defer use()
-	build, err := mode.lock(c, key+".build")
+	build, err := cacheLock(c, key+".build", syscall.LOCK_EX)
 	if err != nil || build == nil {
 		return false, err
 	}
 	defer build()
-	path := filepath.Join(c.Root, key)
-	if mode == pressureEviction && c.recent(path) {
-		return false, nil
-	}
-	if check != nil {
-		allowed, err := check()
-		if err != nil || !allowed {
-			return false, err
-		}
-	}
-	if mode == budgetEviction {
-		if pinned, err := sharedInputPinned(c.Root, key); err != nil || pinned {
-			return false, err
-		}
-		// Retire the ready marker atomically while both locks are held. A
-		// failed purge leaves the prefix out of the ready cache.
-		if err := checkOwnedTreeMounts(path); err != nil {
-			return false, err
-		}
-		retired, err := c.retire(path)
-		if err != nil {
-			return false, err
-		}
-		if retired == "" {
-			return false, nil
-		}
-		log.Printf("environment eviction key=%s reason=%s", key, reason)
-		return true, removeOwnedTreeBelow(c.Root, retired)
-	}
-	if err = c.trash(path); err != nil {
+	allowed, err := check()
+	if err != nil || !allowed {
 		return false, err
 	}
-	log.Printf("environment eviction key=%s reason=%s", key, reason)
+	if pinned, err := sharedInputPinned(c.Root, key); err != nil || pinned {
+		return false, err
+	}
+	if err = c.trash(filepath.Join(c.Root, key)); err != nil {
+		return false, err
+	}
+	log.Printf("environment eviction key=%s reason=disk_demand", key)
 	return true, nil
 }
 
-// environmentReferenced reads only queue metadata. Conservatively protect all
-// platform variants, sidecars, retained attempt custody and preparation offers.
-func (q *Queue) environmentReferenced(ctx context.Context, key string) bool {
-	unlock := requestReadLock(ctx, &q.mu)
-	defer unlock()
-	held := map[string]bool{}
-	for _, r := range q.s.HostReleases {
-		held[r.Job] = true
-	}
-	for _, p := range q.s.PreparationPlans {
-		if p.Kind == "environment" && p.Key == key {
-			return true
+// environmentUse is cacheEntryUse for one prepared prefix. Every platform
+// variant, sidecar and extension setup prefix a job could use counts, derived
+// from inventory only, without running the planner.
+func (q *Queue) environmentUse(ctx context.Context, key string) cacheReferenceResponse {
+	extension := func(e Extension) bool {
+		for _, m := range q.s.Machines {
+			if extensionPreparationKey(e, m) == key || extensionPreparationKey(e, cpuMachineView(m)) == key {
+				return true
+			}
+			for _, d := range m.Devices {
+				target := d.machine(*m)
+				if extensionPreparationKey(e, &target) == key {
+					return true
+				}
+			}
 		}
-		held[p.Demand] = true
-	}
-	for _, j := range q.s.Jobs {
-		if !mutableJob(j) && !held[j.ID] {
-			continue
+		for _, v := range e.Variants {
+			for _, r := range v.Environments {
+				if r.Key == key {
+					return true
+				}
+			}
 		}
+		return false
+	}
+	return q.cacheEntryUse(ctx, key, func(j *Job) bool {
 		if j.Spec.Environment.Key() == key {
 			return true
 		}
@@ -119,28 +106,6 @@ func (q *Queue) environmentReferenced(ctx context.Context, key string) bool {
 				return true
 			}
 		}
-		for _, e := range j.Extensions {
-			// Setup/assets have their own prepared prefix in this same cache.
-			// Derive its key from inventory only, without running the planner.
-			for _, m := range q.s.Machines {
-				if extensionPreparationKey(e, m) == key || extensionPreparationKey(e, cpuMachineView(m)) == key {
-					return true
-				}
-				for _, d := range m.Devices {
-					target := d.machine(*m)
-					if extensionPreparationKey(e, &target) == key {
-						return true
-					}
-				}
-			}
-			for _, v := range e.Variants {
-				for _, r := range v.Environments {
-					if r.Key == key {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
+		return slices.ContainsFunc(j.Extensions, extension)
+	}, extension)
 }

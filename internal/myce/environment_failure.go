@@ -62,7 +62,7 @@ func environmentInfrastructureFailure(r EnvironmentReport) bool {
 	if environmentHTTPFailure.MatchString(text) {
 		return true
 	}
-	for _, clue := range []string{"no space left", "disk space", "disk quota", "environment cache needs", "connection refused", "connection reset", "connection closed", "network is unreachable", "network unreachable", "temporary failure", "timed out", "timeout", "failed to download", "error sending request", "dns error", "name resolution", "signal: killed", "signal: terminated", "build stalled", "service unavailable", "too many requests", "502 bad gateway"} {
+	for _, clue := range []string{"no space left", "disk space", "disk quota", "connection refused", "connection reset", "connection closed", "network is unreachable", "network unreachable", "temporary failure", "timed out", "timeout", "failed to download", "error sending request", "dns error", "name resolution", "signal: killed", "signal: terminated", "build stalled", "service unavailable", "too many requests", "502 bad gateway"} {
 		if strings.Contains(text, clue) {
 			return true
 		}

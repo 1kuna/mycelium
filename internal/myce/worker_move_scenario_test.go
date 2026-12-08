@@ -89,7 +89,6 @@ func newMoveFleet(t *testing.T, configure ...func(*Worker)) *moveFleet {
 		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "files"),
 		Token: "move-fixture", GPU: "fake", MemoryGB: 8, Workers: 2, Interval: 50 * time.Millisecond,
-		EnvironmentCacheLimit: 1 << 30,
 		configureWorker: func(w *Worker) {
 			id := w.Machine.ID
 			w.Machine.HostID = "host-" + id // two machines, not two workers on one host
@@ -484,7 +483,7 @@ func TestScenarioWorkerRestartAdoptsAttempt(t *testing.T) {
 	}
 	clock := &skewClock{}
 	laptop := func(restart context.Context) (context.CancelFunc, chan error) {
-		w := Worker{sharedCPUDev: true, devEnvironmentSizing: true, EnvironmentLimit: 1 << 30, Clock: clock,
+		w := Worker{sharedCPUDev: true, devEnvironmentSizing: true, Clock: clock,
 			CPUIsolationProbe: func(context.Context) error { return nil }, StateDir: state, Client: f.d.client,
 			Machine:  Machine{HostMemoryMeasured: true, HostID: "host-laptop", Device: "0", ID: "laptop", GPU: "fake", FreeMemoryGB: 8},
 			Interval: 50 * time.Millisecond, Restart: restart}

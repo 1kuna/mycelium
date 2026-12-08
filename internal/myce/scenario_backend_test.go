@@ -15,7 +15,7 @@ func TestScenario(t *testing.T) {
 func openScenarioQueue(root string, clock *scenario.Clock) (scenario.Backend, error) {
 	queue, err := myce.Open(filepath.Join(root, "state", "queue.db"), filepath.Join(root, "checkpoints"), clock,
 		myce.WithCheckpointAvailability(func() bool { return true }),
-		myce.WithFileStore(filepath.Join(root, "files"), 1<<30, true))
+		myce.WithFileStore(filepath.Join(root, "files"), true))
 	if err != nil {
 		return scenario.Backend{}, err
 	}

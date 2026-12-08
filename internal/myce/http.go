@@ -55,14 +55,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respond(w, map[string]any{"version": 1, "fingerprint": joiningPin, "queue_progress": progress}, nil)
 	})
 	a.registerCacheReferences(mux)
-	mux.HandleFunc("GET /api/environments/{key}/reference", func(w http.ResponseWriter, r *http.Request) {
-		key := r.PathValue("key")
-		if (FileRef{SHA256: key}).Validate() != nil {
-			respond(w, nil, errors.New("invalid environment key"))
-			return
-		}
-		respond(w, map[string]bool{"referenced": a.Queue.environmentReferenced(r.Context(), key)}, nil)
-	})
 	mux.HandleFunc("POST /api/portability", func(w http.ResponseWriter, r *http.Request) {
 		var request PortabilityRequest
 		if !decode(w, r, &request) {

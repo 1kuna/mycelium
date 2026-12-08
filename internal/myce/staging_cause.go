@@ -82,7 +82,7 @@ func (e *stagingCapacityError) Error() string {
 }
 
 var stagingOperations = strings.Fields("store_resolve store_open store_stat store_verify store_refresh store_sync store_seek shared_input_admission prepare cache_init cache_scan cache_admission cache_verify cache_evict cache_download cache_publish copy source_extract source_replace nas_read extension_write batch_write sync publish shared_input model_snapshot submit_verify")
-var stagingErrors = strings.Fields("io_error permission_denied timeout cancelled storage_unreachable EOF unexpected_EOF ENOENT EACCES EPERM ENOSPC EDQUOT EIO EROFS ENOTDIR EISDIR EEXIST EMFILE ENFILE ECONNREFUSED ECONNRESET EPIPE blob_missing blob_expired blob_unavailable identity_mismatch invalid_source invalid_cache_entry cache_limit cache_space invalid_input")
+var stagingErrors = strings.Fields("io_error permission_denied timeout cancelled storage_unreachable EOF unexpected_EOF ENOENT EACCES EPERM ENOSPC EDQUOT EIO EROFS ENOTDIR EISDIR EEXIST EMFILE ENFILE ECONNREFUSED ECONNRESET EPIPE blob_missing blob_expired blob_unavailable identity_mismatch invalid_source invalid_cache_entry cache_space invalid_input")
 
 func stagingErrorName(err error) string {
 	var se *stagingError
@@ -122,10 +122,6 @@ func stagingErrorName(err error) string {
 		return "timeout"
 	}
 	switch err.Error() {
-	case "file exceeds local cache limit":
-		return "cache_limit"
-	case "insufficient local file cache space":
-		return "cache_space"
 	case "invalid cache entry", "unknown file in cache; refusing eviction", "file partial exceeds declared size":
 		return "invalid_cache_entry"
 	case "frozen native extension source missing", "invalid frozen extension path", "missing frozen source archive", "job files require a root and clean relative names", "attempt input folder is not a directory", "invalid source input name", "input ancestry is not a directory", "input overlaps a source directory":

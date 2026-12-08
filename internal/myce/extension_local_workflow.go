@@ -44,7 +44,6 @@ func CheckExtensionFolder(folder, digest string) (Extension, error) {
 type InstalledExtensionCheck struct {
 	Root, Selector, Digest string
 	Target                 ExtensionCheckTarget
-	EnvironmentLimit       int64
 	Timeout                time.Duration
 	Reservation            *ReservationOptions
 }
@@ -62,7 +61,11 @@ func CheckInstalledExtension(ctx context.Context, c Client, options InstalledExt
 			return nil, errors.New("FAIL: digest mismatch")
 		}
 		target := options.Target
-		cache := &EnvironmentCache{Root: target.EnvironmentCache, Limit: options.EnvironmentLimit, Fetch: c.DownloadFile}
+		// The installed worker evicts its own cache; a local check only
+		// admits above the disk floor.
+		budget := newWorkerDiskBudget(RealClock{}, nil)
+		budget.add(diskBudgetRoot{name: "environments", path: target.EnvironmentCache})
+		cache := &EnvironmentCache{Root: target.EnvironmentCache, Fetch: c.DownloadFile, budget: budget}
 		reports, err := checkExtension(ctx, options.Root, e, target.Platform, target.Device, target.Host, log, cache, c, options.Timeout, options.Reservation)
 		if err != nil {
 			if strings.HasPrefix(err.Error(), "never started: ") {

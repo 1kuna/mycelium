@@ -88,7 +88,6 @@ Install takes only what it can't measure:
 | `--queue URL` | The queue's address, when it moved or can't be discovered. |
 | `--nas PATH` | The fleet NAS, when more than one share is mounted or none matches. |
 | `--listen ADDR` (queue) | Which network sees the queue is your choice. Default `127.0.0.1:7331`. |
-| `--file-store-bytes`, `--file-store-production-reserve` (queue) | How much disk job files get, and how much of it production keeps. |
 | `--shared-authority`, `--shared-authority-password-file` (queue) | A shared-queue member's PostgreSQL authority and its password file. |
 | `--file-store`, `--checkpoints` (queue) | The file store and checkpoint root a shared-queue cutover chose, which every member must use. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
@@ -618,7 +617,7 @@ The single SQLite queue stays authoritative until stage 3 of the
   `systemctl --user set-property --runtime`.
 - **Shared host under owner pressure:** expected; see
   [shared interactive hosts](#shared-interactive-hosts).
-- **File store full:** see [file store](#file-store).
+- **File store full:** a worker on its volume frees the room; see [disk](#disk).
 - If `myce host status HOST` reports a stale `kvm`, `render` or `video` group,
   wait until the host is idle, then restart the user service manager itself or
   reboot the host. The worker inherits its groups from the user service manager.
@@ -695,15 +694,14 @@ projects:
     weight: 1
 ```
 
-### File store
+### Disk
 
-The queue's file store defaults to 100 GiB. Change its size, and protect part
-of it for production work, with byte counts:
-
-```sh
-myce install queue --config QUEUE_CONFIG --file-store-bytes 214748364800 \
-  --file-store-production-reserve 17179869184 --dry-run   # then without --dry-run
-```
+The disk floor (about 40 GiB free, MY-58) is each machine's only disk number.
+The queue file store, environment, file and model caches, and retained attempt
+files share the room above it; nothing needs sizing at install. Installed
+services may still pass the retired `--file-store-bytes`,
+`--file-store-production-reserve`, `--environment-cache-bytes` and
+`--file-cache-bytes` for one release; they are ignored.
 
 Inspect checkpoint evidence with `myce status JOB_ID --history`.
 
@@ -730,8 +728,8 @@ attempt pins. Queued and paused jobs fetch their snapshots again when placed.
 When a snapshot blocks admission, the refusal records its key and referencing
 job IDs.
 
-Model snapshots stage against live disk headroom, like shared inputs and the
-file cache; `--model-cache-bytes` is retired and ignored. Installers no longer
+Model snapshots stage against live disk headroom, like every other cache;
+`--model-cache-bytes` is retired and ignored. Installers no longer
 write it; already installed services may still pass it for one release. A
 storage refusal records the bytes that admission still needed. The queue charges them on that
 host's cache volume and offers the job there again only on a newer disk

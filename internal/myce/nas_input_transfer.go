@@ -71,7 +71,7 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 		opts := jobfiles.InputOptions{
 			Hooks: hooks, Original: original, ResumeUnidentified: resume, TryClone: read == nil,
 			Admit: func(need int64) error {
-				_, free, err := inputCacheBudget(filepath.Dir(target), 0, 0, nil, 0)
+				_, free, err := inputCacheBudget(filepath.Dir(target), 0, nil, 0)
 				if err == nil && need > free {
 					err = &stagingCapacityError{required: need, available: free, capacity: "disk_free_floor"}
 				}

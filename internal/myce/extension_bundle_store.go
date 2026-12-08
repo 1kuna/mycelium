@@ -48,9 +48,7 @@ func (s *FileStore) freezeFiles(files *map[string][]byte, ref **FileRef, digest 
 	defer lock.Unlock()
 	if s.Has(next) == nil {
 		err = s.Touch(next.SHA256)
-	} else if err = s.admit(requestContext(contexts), uint64(next.SizeBytes), false); err == nil {
-		// Bundles come with submissions and extension registrations, which
-		// may not use the production share.
+	} else if err = s.admit(uint64(next.SizeBytes)); err == nil {
 		if err = s.Put(requestContext(contexts), next, bytes.NewReader(data)); err == nil {
 			s.stored.Add(uint64(next.SizeBytes))
 		}

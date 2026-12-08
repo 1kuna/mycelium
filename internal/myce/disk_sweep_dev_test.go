@@ -2,6 +2,7 @@ package myce
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -280,6 +281,8 @@ func TestDiskSweep(t *testing.T) {
 					switch r.URL.Path {
 					case "/api/workers/attempt-files/batch":
 						_ = json.NewEncoder(w).Encode(AttemptFilesBatchReply{Dispositions: []AttemptFilesDisposition{{Reason: "file_retention", Until: &until, RetainedSince: &finished}}})
+					case "/api/workers/cache-reference":
+						_ = json.NewEncoder(w).Encode(cacheReferenceResponse{JobIDs: []string{}})
 					case "/api/workers/disk-demand":
 						if r.URL.Query().Get("compiler_volume") == "" {
 							t.Error("file-store volume not identified")
@@ -296,20 +299,22 @@ func TestDiskSweep(t *testing.T) {
 					Machine:       Machine{ID: "fixture", Session: "session"},
 					compilerCache: &workerCompilerCache{cache: EnvironmentCache{Root: dir}}}, report: WorkerHygieneCollection{NextAt: clock.Now().Add(time.Hour)}}
 				if name == "failed-scratch-above-floor" {
+					// The queue store's refused write is a disk demand like any
+					// other: with no cache left, a retained failure goes for it
+					// (#2829: 110 GB of them sat beside a refused upload).
 					path := writeSweepFixtureFile(t, dir, "job-files", "job", "1")
 					if err := s.run(t.Context(), dir, clock.Now()); err != nil {
 						t.Fatal(err)
 					}
-					checkSweepFile(t, path, true)
+					checkSweepFile(t, path, false)
 					return
 				}
 				// A co-located queue asks for bytes while other users hold real staging leases.
 				key := strings.Repeat("a", 64)
 				private := &FileCache{Root: filepath.Join(dir, "private")}
 				shared := &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(dir, "shared"), Clock: clock}, Client: Client{URL: server.URL}, budget: b}
-				env := &EnvironmentCache{Root: filepath.Join(dir, "env"), Clock: clock, references: func(context.Context, string) (bool, error) {
-					t.Error("active environment bypassed its use lock")
-					return false, nil
+				env := &EnvironmentCache{Root: filepath.Join(dir, "env"), Clock: clock, references: func(context.Context, string) (cacheReferenceResponse, error) {
+					return cacheReferenceResponse{}, nil
 				}}
 				b.add(diskBudgetRoot{name: "files", path: private.Root, candidates: private.budgetCandidates})
 				b.add(diskBudgetRoot{name: "shared", path: shared.cache.Root, candidates: shared.budgetCandidates})
@@ -372,8 +377,8 @@ func TestDiskSweep(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				clock := &fakeClock{now: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}
-				cache := &EnvironmentCache{Root: t.TempDir(), Clock: clock, references: func(context.Context, string) (bool, error) {
-					return false, nil
+				cache := &EnvironmentCache{Root: t.TempDir(), Clock: clock, references: func(context.Context, string) (cacheReferenceResponse, error) {
+					return cacheReferenceResponse{}, nil
 				}}
 				if err := cache.initStorage(); err != nil {
 					t.Fatal(err)
@@ -414,9 +419,6 @@ func TestDiskSweep(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				sweep()
-				checkSweepFile(t, path, true)
-				clock.Advance(environmentRecentWindow)
 				if retired {
 					lease, err := cache.lock(t.Context(), key+".use", syscall.LOCK_SH)
 					if err != nil {
@@ -427,20 +429,33 @@ func TestDiskSweep(t *testing.T) {
 					checkSweepFile(t, path, true)
 					clock.Advance(diskSweepInterval)
 				}
-				before, err := probe(cache.Root)
-				if err != nil {
-					t.Fatal(err)
-				}
 				sweep()
-				after, err := probe(cache.Root)
-				if err != nil || after.FreeBytes <= before.FreeBytes {
-					t.Fatalf("pressure sweep did not reclaim environment blocks: free before=%d after=%d err=%v", before.FreeBytes, after.FreeBytes, err)
-				}
 				checkSweepFile(t, path, false)
 				if entries, err := os.ReadDir(filepath.Join(cache.Root, ".Trash")); err != nil || len(entries) != 0 {
 					t.Fatalf("retired environment remains after reclaim: %d entries, err=%v", len(entries), err)
 				}
 			})
+		}
+	})
+	// #2829/#2843: only work using an environment now holds it. Queued work
+	// and a production-qualified extension only rank it; paused and
+	// superseded jobs need nothing.
+	t.Run("who-needs-it-next", func(t *testing.T) {
+		q, _ := fixture(t)
+		key := func(i int) string { return strings.Repeat(strconv.Itoa(i), 64) }
+		for i, id := range []string{"paused", "superseded", "queued", "running"} {
+			state := map[string]string{"paused": "paused", "running": "running"}[id]
+			q.s.Jobs[id] = &Job{ID: id, State: cmp.Or(state, "queued"), Attempt: 1, ReleaseConfirmed: id != "running", Spec: spec("experiment"),
+				EnvironmentRecipes: map[string]EnvironmentRecipe{"env": {Key: key(i + 1)}}}
+		}
+		q.s.Jobs["replacement"] = &Job{ID: "replacement", State: "queued", Spec: Spec{Supersedes: "superseded"}}
+		q.s.Extensions = map[string]Extension{"naming@1": {Name: "naming", Variants: []ExtensionVariant{{Environments: map[string]EnvironmentRecipe{"env": {Key: key(5)}}}}}}
+		q.s.ParityKinds = &parityKindStore{Projects: map[string]map[string][]ParityApproval{"customer": {"extension:naming": {{}}}}}
+		for i, want := range []string{"/", "/", "/queued", "running/", "/production"} {
+			got := q.environmentUse(t.Context(), key(i+1))
+			if strings.Join(got.JobIDs, ",")+"/"+got.Need != want {
+				t.Errorf("environment %d use = %+v, want holders/need %s", i+1, got, want)
+			}
 		}
 	})
 	t.Run("dev-zero-retention-local-files", func(t *testing.T) {
@@ -513,7 +528,7 @@ func TestDiskSweep(t *testing.T) {
 		for _, whole := range []bool{false, true} {
 			removed := map[string]bool{}
 			candidate := func(name string, bytes uint64, bulk bool) diskBudgetCandidate {
-				return diskBudgetCandidate{path: name, bytes: bytes, bulk: bulk, evict: func(context.Context, diskCacheEviction) (bool, error) {
+				return diskBudgetCandidate{path: name, bytes: bytes, bulk: bulk, evict: func(context.Context) (bool, error) {
 					removed[name] = true
 					return true, nil
 				}}
@@ -525,6 +540,18 @@ func TestDiskSweep(t *testing.T) {
 			if removed["packages"] || removed["large"] != whole || !removed["small"] && !whole {
 				t.Errorf("whole=%v removed %v", whole, removed)
 			}
+		}
+		// Need orders eviction before age: production's oldest entry goes last.
+		var order []string
+		ranked := func(name string, n diskNeed) diskBudgetCandidate {
+			return diskBudgetCandidate{path: name, need: func(context.Context) (diskNeed, error) { return n, nil }, evict: func(context.Context) (bool, error) {
+				order = append(order, name)
+				return true, nil
+			}}
+		}
+		ranked3 := []diskBudgetCandidate{ranked("production", diskNeedProduction), ranked("queued", diskNeedQueued), ranked("idle", diskNeedNone)}
+		if err := evictDiskCandidates(t.Context(), ranked3, func() (bool, error) { return false, nil }, 0, true); err != nil || strings.Join(order, ",") != "idle,queued,production" {
+			t.Errorf("eviction order %v (%v), want idle, queued, production", order, err)
 		}
 	})
 	t.Run("oldest-failed-attempt", func(t *testing.T) {
@@ -578,7 +605,7 @@ func TestDiskSweep(t *testing.T) {
 			t.Fatal(err)
 		}
 		next := writeSweepFixtureFile(t, dir, "job-files", "job", "2")
-		if removed, err := c.retained[0].evict(t.Context(), pressureEviction); err != nil || !removed {
+		if removed, err := c.retained[0].evict(t.Context()); err != nil || !removed {
 			t.Fatalf("retired attempt should be distinct from new custody: %v %v", removed, err)
 		}
 		checkSweepFile(t, path, false)
@@ -603,7 +630,7 @@ func TestDiskSweep(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.diskBudget.add(diskBudgetRoot{name: "data", path: dir, candidates: func(context.Context) (diskBudgetCandidateSet, error) {
-			return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{path: cached, bytes: shortfall, evict: func(context.Context, diskCacheEviction) (bool, error) {
+			return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{path: cached, bytes: shortfall, evict: func(context.Context) (bool, error) {
 				if err := os.Remove(cached); err != nil {
 					return false, err
 				}
@@ -779,7 +806,6 @@ func diskSweepDev(t *testing.T, block, headroom uint64, retention time.Duration,
 		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"),
 		FileStore: filepath.Join(root, "file-store"), FileRetention: retention,
 		Token: "dev-fixture", GPU: "fake", MemoryGB: 8, Workers: 1, Interval: 50 * time.Millisecond,
-		EnvironmentCacheLimit: 1 << 30,
 		configureWorker: func(w *Worker) {
 			w.Clock, w.DiskProbe = clock, probe
 		},

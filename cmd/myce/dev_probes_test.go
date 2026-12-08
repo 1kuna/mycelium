@@ -43,7 +43,7 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	// Isolate authority and use the PATH of a fresh service.
 	env := []string{"PATH=/usr/bin:/bin", "HOME=" + root, "TMPDIR=" + root, "MYCE_TOKEN=" + token}
 	t.Setenv("MYCE_TOKEN", token)
-	cmd := exec.CommandContext(ctx, binary, "dev", "--heartbeat", "50ms", "--environment-cache-bytes", "1073741824", "--listen", "127.0.0.1:0", "--db", filepath.Join(root, "state", "queue.db"), "--checkpoints", filepath.Join(root, "checkpoints"), "--host-id", "smoke-host", "--file-store", filepath.Join(root, "files"), "--workers", "1", "--gpu", backend, "--fake-memory-gb", "8")
+	cmd := exec.CommandContext(ctx, binary, "dev", "--heartbeat", "50ms", "--listen", "127.0.0.1:0", "--db", filepath.Join(root, "state", "queue.db"), "--checkpoints", filepath.Join(root, "checkpoints"), "--host-id", "smoke-host", "--file-store", filepath.Join(root, "files"), "--workers", "1", "--gpu", backend, "--fake-memory-gb", "8")
 	cmd.Dir, cmd.Env = root, env
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = time.Second
@@ -278,8 +278,7 @@ func proveDevJoiningWorkerReconnect(t *testing.T, ctx context.Context, root stri
 		func() {
 			args := []string{"-test.run=^TestDevJoiningWorkerFixture$", "--", "join", "--name", name, "--joining-file", path,
 				"--state-dir", filepath.Join(root, "w"), "--gpu", "fake",
-				"--fake-memory-gb", "8", "--heartbeat", "50ms",
-				"--environment-cache-bytes", "1073741824"}
+				"--fake-memory-gb", "8", "--heartbeat", "50ms"}
 			cmd := exec.CommandContext(ctx, os.Args[0], append(args, extra...)...)
 			cmd.Dir, cmd.Env = root, append(env, "MYCE_TEST_DEV_JOINING_WORKER=1", "MYCE_TEST_ROOT="+os.Getenv("MYCE_TEST_ROOT"))
 			var output strings.Builder

@@ -148,7 +148,7 @@ func TestJobEnvironmentAllowlistEnvironmentBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20, Clock: RealClock{}}
+	c := &EnvironmentCache{Root: t.TempDir(), Clock: RealClock{}}
 	path, release, err := c.Acquire(context.Background(), r)
 	if err != nil {
 		t.Fatal(err)

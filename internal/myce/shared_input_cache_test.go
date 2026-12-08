@@ -30,7 +30,7 @@ func sharedFixtureFile(t *testing.T, root, name, data string) FileRef {
 func TestSharedInputsNASTreeAndArchiveConfinement(t *testing.T) {
 	nas := t.TempDir()
 	ref := sharedFixtureFile(t, nas, "tree/bin/tool", "tool")
-	cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20}}
+	cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir()}}
 	t.Cleanup(func() { _ = RemoveOwnedTree(cache.cache.Root) })
 	s := SharedInput{NAS: "tree", Manifest: FileManifest{"bin/tool": ref}}
 	path, done, err := cache.Acquire(context.Background(), s, nas)
