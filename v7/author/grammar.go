@@ -11,6 +11,7 @@
 package author
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -61,6 +62,7 @@ type spec struct {
 	Execution           *execution               `json:"execution,omitempty" yaml:"execution,omitempty"`
 	Extension           string                   `json:"extension,omitempty" yaml:"extension,omitempty"`
 	ExtensionDigest     string                   `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
+	ExtensionCheck      json.RawMessage          `json:"extension_check,omitempty" yaml:"-"`
 	Environment         environment              `json:"environment,omitempty" yaml:"environment,omitempty"`
 	ExcludedMachines    []string                 `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
 	AllowedMachines     []string                 `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
@@ -242,9 +244,11 @@ func (p *platform) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// gpuSelection marshals count before devices: r6.77 writes it as a map,
+// whose keys encoding/json sorts.
 type gpuSelection struct {
-	Devices []string `json:"devices,omitempty" yaml:"devices,omitempty"`
 	Count   *int     `json:"count,omitempty" yaml:"count,omitempty"`
+	Devices []string `json:"devices,omitempty" yaml:"devices,omitempty"`
 }
 
 // UnmarshalYAML takes an integer count and a list of device IDs, nothing else.

@@ -113,6 +113,7 @@ type Submission struct {
 	Project     string     `json:"project"`
 	Key         string     `json:"key"`
 	Fingerprint string     `json:"fingerprint,omitempty"`
+	Legacy      string     `json:"legacy_fingerprint,omitempty"` // an imported binding: r6.77's as-submitted fingerprint
 	Job         string     `json:"job,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
 }

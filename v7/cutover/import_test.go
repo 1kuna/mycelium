@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 )
@@ -47,7 +48,7 @@ func TestImportKeepsEverything(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Release != "r6.77" || rep.Kinds["job"] != 8 || rep.States["queued"] != 4 || rep.States["succeeded"] != 2 || rep.States["paused"] != 2 {
+	if rep.Release != "r6.77" || rep.Kinds["job"] != 9 || rep.States["queued"] != 4 || rep.States["succeeded"] != 3 || rep.States["paused"] != 2 {
 		t.Fatalf("report %+v", rep)
 	}
 	if len(rep.Requeued) != 1 || rep.Requeued[0] != "queued01" {
@@ -59,14 +60,15 @@ func TestImportKeepsEverything(t *testing.T) {
 		t.Fatalf("retired-format jobs not reported: %+v", rep.Retired)
 	}
 	// Extension bundles and stored shared inputs are held and copied too.
-	if len(rep.Files) != 7 {
+	if len(rep.Files) != 8 {
 		t.Fatalf("file references %d", len(rep.Files))
 	}
 	if _, err := Import("testdata/r677.jsonl", db, clock); err == nil {
 		t.Fatal("imported twice into one database")
 	}
 
-	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil }, FileRetention: core.DefaultFileRetention})
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
+		LegacyFingerprint: author.LegacyFingerprint, FileRetention: core.DefaultFileRetention})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +100,21 @@ func TestImportKeepsEverything(t *testing.T) {
 	if err != nil || again.ID != "queued01" {
 		t.Fatalf("keyed repeat: %s %v", again.ID, err)
 	}
+	// A consumer's resend of an imported job by extension name (r6.77
+	// stored the resolved spec) matches r6.77's as-submitted fingerprint.
+	var bodies []struct {
+		Name string        `json:"name"`
+		Body contract.Spec `json:"body"`
+	}
+	raw, _ := os.ReadFile("../author/testdata/fingerprint/bodies.json")
+	json.Unmarshal(raw, &bodies)
+	for _, b := range bodies {
+		if b.Name == "python-extension-0" {
+			if ext, err := q.Submit(ctx, contract.SubmitRequest{Spec: b.Body}); err != nil || ext.ID != "extjob01" {
+				t.Fatalf("resend by extension name: %s %v", ext.ID, err)
+			}
+		}
+	}
 	if done, _ := q.Job(ctx, "done0001"); done.State != contract.StateSucceeded || done.OutputRefs["score.json"].SizeBytes != 2 || done.FilesExpired {
 		t.Fatalf("finished job %+v", done)
 	}
@@ -107,6 +124,12 @@ func TestImportKeepsEverything(t *testing.T) {
 	}
 	if fan, _ := q.Job(ctx, "fan00001"); fan.FanOut == nil || len(fan.FanOut.Children) != 2 {
 		t.Fatalf("fan-out %+v", fan.FanOut)
+	}
+	// Retired checkpoint formats restart from scratch in the current one.
+	for _, id := range []string{"legacy01", "nasckpt1"} {
+		if r, err := q.Job(ctx, id); err != nil || r.Spec.CheckpointPolicy != "" || r.ResumeFiles != nil {
+			t.Fatalf("retired %s: policy %q resume %+v %v", id, r.Spec.CheckpointPolicy, r.ResumeFiles, err)
+		}
 	}
 	if prod, _ := q.Job(ctx, "prod0001"); prod.State != contract.StateQueued {
 		t.Fatalf("production %s", prod.State)

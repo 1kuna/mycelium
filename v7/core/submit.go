@@ -30,15 +30,27 @@ const (
 // Submit creates a job, or returns the one already bound to its
 // (project, submission_key). The binding is committed before the reply.
 func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.Job, error) {
-	spec, fp, err := prepare(r.Spec)
+	// A keyed repeat wins over every preparation error, as in r6.77: fold
+	// and check the key, answer a bound key, and only then validate.
+	submitted := r.Spec
+	if err := submitted.FoldAdvanced(nil); err != nil {
+		return contract.Job{}, err
+	}
+	if submitted.SubmissionKey != "" && !keyPattern.MatchString(submitted.SubmissionKey) {
+		return contract.Job{}, &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
+	}
+	fp := store.Fingerprint(submitted)
+	q.mu.Lock()
+	if j, done, err := q.replay(submitted, fp); done || err != nil {
+		q.mu.Unlock()
+		return j, err
+	}
+	q.mu.Unlock()
+	spec, err := prepare(submitted)
 	if err != nil {
 		return contract.Job{}, err
 	}
 	q.mu.Lock()
-	if j, done, err := q.replay(spec, fp); done || err != nil {
-		q.mu.Unlock()
-		return j, err
-	}
 	ext, err := q.resolveExtension(&spec)
 	if err != nil {
 		q.mu.Unlock()
@@ -51,16 +63,16 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if _, err := q.cfg.Variants(spec, ext); err != nil {
 		return contract.Job{}, err
 	}
-	if err := q.statAll(ctx, "files", spec.Files); err != nil {
+	if err := q.statAll(ctx, "files", stored(spec)); err != nil {
 		return contract.Job{}, err
 	}
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if j, done, err := q.replay(spec, fp); done || err != nil {
+	if j, done, err := q.replay(submitted, fp); done || err != nil {
 		return j, err
 	}
-	for _, ref := range spec.Files {
+	for _, ref := range stored(spec) {
 		if q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch {
 			return contract.Job{}, &contract.APIError{Status: 503, Code: "file_store_busy", Field: "files", RetryAfter: time.Second,
 				Message: "a named file is being removed by retention; upload it again and resubmit"}
@@ -89,6 +101,8 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 }
 
 // replay answers a keyed submit whose key is already bound or reserved.
+// spec is the folded spec as submitted. A binding imported from r6.77 is
+// matched by r6.77's own as-submitted fingerprint.
 func (q *Queue) replay(spec contract.Spec, fp string) (contract.Job, bool, error) {
 	if spec.SubmissionKey == "" {
 		return contract.Job{}, false, nil
@@ -115,7 +129,8 @@ func (q *Queue) replay(spec contract.Spec, fp string) (contract.Job, bool, error
 			return contract.Job{}, true, err
 		}
 		return q.projectID(id), true, nil
-	case sub.CancelledAt == nil && sub.Fingerprint != fp:
+	case sub.CancelledAt == nil && sub.Legacy != "" && q.cfg.LegacyFingerprint(spec) != sub.Legacy,
+		sub.CancelledAt == nil && sub.Legacy == "" && sub.Fingerprint != fp:
 		return contract.Job{}, true, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
 	}
 	return q.projectID(sub.Job), true, nil
@@ -175,7 +190,7 @@ func (q *Queue) statAll(ctx context.Context, field string, files contract.FileMa
 func (q *Queue) newJob(w *txn, spec contract.Spec, fp, notify string) *store.Job {
 	j := &store.Job{ID: newID(), Spec: spec, State: contract.StateQueued, Queued: w.now, WaitingSince: w.now, Fingerprint: fp, Notify: notify}
 	w.create(j)
-	w.see = append(w.see, refs(spec.Files)...)
+	w.see = append(w.see, refs(stored(spec))...)
 	if spec.FanOut != nil {
 		for _, p := range spec.FanOut.Pieces {
 			c := spec
@@ -236,6 +251,22 @@ func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
 	return out
 }
 
+// stored is every file a spec names in the queue's store: its uploaded
+// files and each shared input kept there (no NAS path, a digest). All are
+// held, verified and indexed alike.
+func stored(s contract.Spec) contract.FileManifest {
+	out := contract.FileManifest{}
+	for name, ref := range s.Files {
+		out[name] = ref
+	}
+	for name, in := range s.SharedInputs {
+		if in.NAS == "" && in.SHA256 != "" {
+			out["shared_inputs/"+name] = contract.FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes}
+		}
+	}
+	return out
+}
+
 func refs(m contract.FileManifest) []contract.FileRef {
 	out := make([]contract.FileRef, 0, len(m))
 	for _, r := range m {
@@ -271,19 +302,13 @@ func (q *Queue) checkProducer(s contract.Spec) error {
 
 // ---- validation ------------------------------------------------------------
 
-// prepare folds, normalizes and validates a submitted spec and returns it
-// with its submission fingerprint. It reads nothing but the spec.
-func prepare(s contract.Spec) (contract.Spec, string, error) {
-	if err := s.FoldAdvanced(nil); err != nil {
-		return s, "", err
-	}
+// prepare normalizes and validates a folded spec. It reads nothing but the
+// spec.
+func prepare(s contract.Spec) (contract.Spec, error) {
 	if err := normalizeClass(&s); err != nil {
-		return s, "", err
+		return s, err
 	}
-	if err := validate(s); err != nil {
-		return s, "", err
-	}
-	return s, store.Fingerprint(s), nil
+	return s, validate(s)
 }
 
 func normalizeClass(s *contract.Spec) error {
@@ -312,9 +337,6 @@ func normalizeClass(s *contract.Spec) error {
 }
 
 func validate(s contract.Spec) error {
-	if s.SubmissionKey != "" && !keyPattern.MatchString(s.SubmissionKey) {
-		return &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
-	}
 	extension := s.Extension != "" || s.ExtensionDigest != ""
 	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
 	if hasRun && hasExec || !hasRun && !hasExec && !extension {

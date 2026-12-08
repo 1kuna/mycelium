@@ -26,15 +26,18 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	DB            string // SQLite path
-	Clock         contract.Clock
-	Blobs         contract.Blobs // Stat outside the lock only
-	Planner       contract.Planner
-	Learn         func(obs []contract.Observation, now time.Time) contract.Estimator
-	Variants      contract.VariantCompiler
-	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
-	FileRetention time.Duration                                        // default 72h; 0 keeps everything
-	RestartGrace  time.Duration                                        // wait for reports before requeueing after a restart
+	DB       string // SQLite path
+	Clock    contract.Clock
+	Blobs    contract.Blobs // Stat outside the lock only
+	Planner  contract.Planner
+	Learn    func(obs []contract.Observation, now time.Time) contract.Estimator
+	Variants contract.VariantCompiler
+	Register func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
+	// submitted; keyed bindings imported from r6.77 are matched by it.
+	LegacyFingerprint func(contract.Spec) string
+	FileRetention     time.Duration // default 72h; 0 keeps everything
+	RestartGrace      time.Duration // wait for reports before requeueing after a restart
 }
 
 // DefaultFileRetention is MY-47's 72 hours.
@@ -92,8 +95,8 @@ type machine struct {
 
 // Open opens the queue database, creating it in an empty state root.
 func Open(cfg Config) (*Queue, error) {
-	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil {
-		return nil, errors.New("core: Clock, Planner, Variants and Register are required")
+	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil || cfg.LegacyFingerprint == nil {
+		return nil, errors.New("core: Clock, Planner, Variants, Register and LegacyFingerprint are required")
 	}
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention

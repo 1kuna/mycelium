@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,9 +23,9 @@ import (
 	"mycelium/v7/store"
 )
 
-// Report is what the import found. A non-empty Retired list blocks the
-// fleet cutover until those jobs finish, are re-submitted in the current
-// format, or the maintainer accepts their restart from scratch.
+// Report is what the import found. Retired lists unfinished jobs on a
+// format v7 does not run (MY-73); a retired checkpoint format restarts from
+// scratch in the current format, as the maintainer accepted (2026-12-08).
 type Report struct {
 	Release  string             `json:"release"`
 	Snapshot time.Time          `json:"snapshot_at"`
@@ -86,6 +87,7 @@ type line struct {
 	Spec          json.RawMessage                  `json:"spec"`
 	State         contract.JobState                `json:"state"`
 	SubmissionKey string                           `json:"submission_key"`
+	SubmissionFP  string                           `json:"submission_fingerprint"` // r6.77's stored as-submitted fingerprint
 	Queued        time.Time                        `json:"queued"`
 	Attempt       int                              `json:"attempt"`
 	Starts        int                              `json:"starts"`
@@ -273,7 +275,7 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, seen map[strin
 			if old, err := tx.Submission(j.Spec.Project, j.Spec.SubmissionKey); err != nil {
 				return err
 			} else if old == nil || old.Job == "" || old.Job == j.ID {
-				s := &store.Submission{Project: j.Spec.Project, Key: j.Spec.SubmissionKey, Job: j.ID, Fingerprint: j.Fingerprint}
+				s := &store.Submission{Project: j.Spec.Project, Key: j.Spec.SubmissionKey, Job: j.ID, Fingerprint: j.Fingerprint, Legacy: l.SubmissionFP}
 				if old != nil {
 					s.CancelledAt = old.CancelledAt
 				}
@@ -341,6 +343,11 @@ func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
 	if !j.State.Terminal() {
 		if why := retired(s, l.NASDelivery, l.CheckpointFmt); why != "" {
 			rep.Retired = append(rep.Retired, RetiredJob{ID: j.ID, Why: why})
+			if strings.HasPrefix(why, "checkpoint format") {
+				// Its save is on the NAS in r6.77's format: it restarts from
+				// scratch, resumable in the current layout with no policy.
+				j.Spec.CheckpointPolicy, j.Checkpoint = "", nil
+			}
 		}
 	}
 	return j, nil

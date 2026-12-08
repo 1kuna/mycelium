@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
@@ -63,7 +64,8 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	q, err := core.Open(core.Config{
 		DB: filepath.Join(cfg.Root, "queue.db"), Clock: cfg.Clock, Blobs: blobs,
 		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
-		FileRetention: cfg.Retention,
+		LegacyFingerprint: author.LegacyFingerprint,
+		FileRetention:     cfg.Retention,
 	})
 	if err != nil {
 		return nil, err

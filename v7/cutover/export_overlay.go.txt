@@ -304,6 +304,7 @@ func TestV7Export(t *testing.T) {
 	for _, id := range slices.Sorted(maps.Keys(jobs)) {
 		j := jobs[id]
 		line, spec := v7Job(j, &sum)
+		line["submission_fingerprint"] = fingerprint[id] // a consumer's resend is checked against it
 		if fp := fingerprint[id]; fp != "" {
 			if mine, err := submissionFingerprint(spec); err == nil && mine == fp {
 				sum.Fingerprints["match"]++

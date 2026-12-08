@@ -1,6 +1,11 @@
 package author
 
-import "mycelium/v7/contract"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"mycelium/v7/contract"
+)
 
 // The grammar types carry r6.77's field order; these copy them onto the
 // wire types field by field.
@@ -95,7 +100,7 @@ func (n needs) contract() contract.ResourceNeeds {
 		HostMemoryGB: n.HostMemoryGB, MinHostMemoryGB: n.MinHostMemoryGB, MinDeviceMemoryGB: n.MinDeviceMemoryGB, Memory: n.Memory,
 		Tools: n.Tools, Network: n.Network}
 	if n.GPU != nil {
-		g := contract.GPUSelection(*n.GPU)
+		g := contract.GPUSelection{Devices: n.GPU.Devices, Count: n.GPU.Count}
 		out.GPU = &g
 	}
 	return out
@@ -170,4 +175,25 @@ func baselines(in map[string]baseline) map[string]contract.ExtensionBaseline {
 		out[k] = contract.ExtensionBaseline(b)
 	}
 	return out
+}
+
+// LegacyFingerprint is r6.77's submission fingerprint of a folded spec: the
+// SHA-256 of its JSON in r6.77's own field order, without key and authoring
+// origin. r6.77 stored it for every keyed submission before resolving the
+// spec, so a consumer's resend of an imported keyed job matches it.
+func LegacyFingerprint(s contract.Spec) string {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return ""
+	}
+	var r spec // r6.77's layout, field for field
+	if err := json.Unmarshal(data, &r); err != nil {
+		return ""
+	}
+	r.SubmissionKey, r.AuthoringOrigin = "", ""
+	if data, err = json.Marshal(r); err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }

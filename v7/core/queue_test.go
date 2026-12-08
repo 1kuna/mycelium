@@ -493,6 +493,12 @@ func TestSubmitValidationCodes(t *testing.T) {
 func TestCondemnedFileRefusesRacingSubmit(t *testing.T) {
 	e := newEnv(t)
 	e.blobs.add(ref(5))
+	e.blobs.add(ref(6))
+	// A live job's stored shared input is held however old (the import dry
+	// run found retention deleting these for unfinished jobs).
+	shared := spec("y")
+	shared.SharedInputs = map[string]contract.SharedInput{"corpus": {SHA256: ref(6).SHA256, SizeBytes: 6}}
+	e.submit(shared)
 	s := spec("x")
 	s.Files = contract.FileManifest{"in": ref(5)}
 	j := e.submit(s)

@@ -117,7 +117,7 @@ func (q *Queue) requeue(w *txn, j *store.Job, why string) {
 func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reason string) {
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
-	w.see = append(w.see, refs(j.Spec.Files)...)
+	w.see = append(w.see, refs(stored(j.Spec))...)
 	w.see = append(w.see, refs(j.Outputs)...)
 	if j.Dependency != nil {
 		w.see = append(w.see, refs(j.Dependency.Files)...)

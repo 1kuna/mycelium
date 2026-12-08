@@ -307,7 +307,7 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 		}
 	}
 	for _, j := range q.jobs {
-		hold(refs(j.Spec.Files))
+		hold(refs(stored(j.Spec)))
 		hold(refs(j.Outputs))
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))
