@@ -49,7 +49,9 @@ for rehearsals only.
 
 `build` signs the Mac binary with `MYCE_DEVELOPER_ID` from the environment,
 as a release does, so each Mac's Local Network approval carries over to v7
-([operations](../operations.md#network-and-discovery)).
+([operations](../operations.md#network-and-discovery)). Never run the signed
+binary from another path under launchd on a Mac before the cutover: the
+Local Network alert it raises, left unanswered, blocks the carry-over (#2904).
 
 Each machine needs `python3` and a POSIX shell, and the queue host also
 needs `sqlite3`. Linux workers need systemd 254 or newer

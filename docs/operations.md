@@ -772,12 +772,25 @@ On macOS, a launch agent needs Mycelium allowed once under System Settings >
 Privacy & Security > Local Network; until then every LAN address gives "no
 route to host", and the worker log says so. The approval belongs to the
 signing identifier `io.github.1kuna.mycelium` at the installed path
-(`~/.local/share/mycelium/ROLE/myce`), so in-place upgrades and the v7
-cutover keep it, and the installer refuses a binary signed otherwise. Another
-build run from another path, such as a shadow canary root, needs its own
-approval.
+(`~/.local/share/mycelium/ROLE/myce`). After an in-place upgrade, macOS sees
+the new binary, finds that approval and re-reads the binary from the path,
+with nobody at the Mac, so the installer refuses a binary signed otherwise.
 Processes started over SSH aren't subject to it, so test reachability under
 launchd.
+
+That refresh happens only while no Local Network alert for the identifier
+is waiting on the Mac's screen. Never start a copy signed
+`io.github.1kuna.mycelium` from another path under launchd (a shadow canary,
+a probe): on a headless Mac its alert stays open, and the installed worker
+then stays blocked across every upgrade (#2904). Sign test builds with
+another identifier. A launch daemon doesn't avoid this: on macOS 27 a daemon
+running as the user is blocked the same way, and only root is exempt.
+
+To recover a Mac whose worker gets "no route to host" under launchd while
+SSH reaches the queue, look at its screen for a waiting Local Network alert
+and answer it, or restart the Mac so the alert is dropped unanswered. The
+worker gets through when it next starts. The Mac's unified log shows the
+refresh as `nehelper` "Local network allowed by preference for myce".
 
 ### NAS mounts
 
