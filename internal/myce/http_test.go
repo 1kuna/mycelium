@@ -64,14 +64,18 @@ func TestClientRetryReadPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, path string
 		status, calls      int
+		in                 any
 	}{
-		{"get", http.MethodGet, "/api/status", 500, 2},
-		{"connection lost", http.MethodGet, "/api/status", 0, 2},
-		{"head", http.MethodHead, "/api/ping", 502, 2},
-		{"query post", http.MethodPost, "/api/resolve", 504, 2},
-		{"write", http.MethodPost, "/api/jobs", 500, 1},
-		{"keyed write", http.MethodPost, "/api/extensions", 500, 1},
-		{"refused read", http.MethodGet, "/api/status", 403, 1},
+		{"get", http.MethodGet, "/api/status", 500, 2, nil},
+		{"connection lost", http.MethodGet, "/api/status", 0, 2, nil},
+		{"head", http.MethodHead, "/api/ping", 502, 2, nil},
+		{"query post", http.MethodPost, "/api/resolve", 504, 2, nil},
+		{"write", http.MethodPost, "/api/jobs", 500, 1, nil},
+		{"keyed write", http.MethodPost, "/api/extensions", 500, 1, nil},
+		{"keyed submit overload", http.MethodPost, "/api/jobs", 503, 2, Spec{SubmissionKey: "k"}},
+		{"keyed submit connection lost", http.MethodPost, "/api/jobs", 0, 2, Spec{SubmissionKey: "k"}},
+		{"unkeyed submit overload", http.MethodPost, "/api/jobs", 503, 1, Spec{}},
+		{"refused read", http.MethodGet, "/api/status", 403, 1, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -94,7 +98,7 @@ func TestClientRetryReadPolicy(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			c := Client{URL: server.URL, Pause: func(context.Context, time.Duration) error { return nil }}
-			err := c.Call(t.Context(), tc.method, tc.path, nil, nil)
+			err := c.Call(t.Context(), tc.method, tc.path, tc.in, nil)
 			var api *HTTPError
 			if tc.calls == 2 && err != nil || tc.calls == 1 && (!errors.As(err, &api) || api.Status != tc.status) {
 				t.Fatalf("unexpected result: %v", err)

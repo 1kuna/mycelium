@@ -107,11 +107,11 @@ func bootstrapEnvironmentTools(ctx context.Context, c ServiceConfig, p ToolBoots
 			if e = os.MkdirAll(dir, 0700); e != nil {
 				return c, preflightError("tool_install_failed", r.Name, "cannot create user-local tool directory")
 			}
-			if e = writeInstallFile(path, executable, 0700, nil); e != nil {
+			if e = writeFileAtomic(path, executable, 0700, nil); e != nil {
 				return c, preflightError("tool_install_failed", r.Name, "cannot publish user-local executable")
 			}
 			digest := sha256.Sum256(executable)
-			if e = writeInstallFile(path+".sha256", []byte(hex.EncodeToString(digest[:])), 0600, nil); e != nil {
+			if e = writeFileAtomic(path+".sha256", []byte(hex.EncodeToString(digest[:])), 0600, nil); e != nil {
 				return c, e
 			}
 			if r.Name == "uv" {
@@ -120,7 +120,7 @@ func bootstrapEnvironmentTools(ctx context.Context, c ServiceConfig, p ToolBoots
 					return c, preflightError("tool_archive_invalid", "uvx", "invalid uvx executable in the pinned archive")
 				}
 				if e == nil {
-					if e = writeInstallFile(filepath.Join(dir, "uvx"), uvx, 0700, nil); e != nil {
+					if e = writeFileAtomic(filepath.Join(dir, "uvx"), uvx, 0700, nil); e != nil {
 						return c, preflightError("tool_install_failed", "uvx", "cannot publish user-local uvx")
 					}
 				}
