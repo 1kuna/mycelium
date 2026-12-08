@@ -707,3 +707,17 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 		}
 	}
 }
+
+// A restarted worker with no attempts names the session the queue holds, so
+// it takes over at once (seen live: an upgraded idle worker was refused as
+// a second worker and went silent).
+func TestRestartWithoutAttemptsNamesPreviousSession(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	old := h.w.session
+	h.restart()
+	h.cycle()
+	if got := h.api.last().PreviousSession; got != old {
+		t.Fatalf("previous session %q, want %q", got, old)
+	}
+}

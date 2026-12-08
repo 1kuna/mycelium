@@ -94,6 +94,7 @@ type worker struct {
 	sample      contract.Sample
 	period      time.Duration
 	prevSession string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved       bool   // this session is on disk for the next worker process
 	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
 	upgraded    bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
@@ -166,6 +167,11 @@ func (w *worker) start(ctx context.Context) error {
 	}
 	if err := w.recover(ctx); err != nil {
 		return err
+	}
+	if w.prevSession == "" {
+		if b, err := os.ReadFile(sessionPath(w.cfg.Node.StateRoot)); err == nil {
+			w.prevSession = string(b)
+		}
 	}
 	logs, stop := context.WithCancel(ctx)
 	w.stopLogs = stop
@@ -249,6 +255,12 @@ func (w *worker) cycle(ctx context.Context) {
 	// keeps the sessions custody may name until a check-in without one.
 	if c.PreviousSession != "" && w.rebindLocked() {
 		w.prevSession = ""
+	}
+	if !w.saved {
+		// The next worker process on this machine (an upgrade's exec, a
+		// restart) names this session and takes over at once, instead of
+		// being refused as a second worker for the whole allowance.
+		w.saved = os.WriteFile(sessionPath(w.cfg.Node.StateRoot), []byte(w.session), 0o600) == nil
 	}
 	if reply.Period > 0 {
 		w.period = reply.Period
