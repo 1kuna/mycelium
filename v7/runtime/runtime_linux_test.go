@@ -53,7 +53,9 @@ func TestLandlockConfinement(t *testing.T) {
 	exe, _ := os.Executable()
 	r := &Runner{cfg: Config{Hide: []string{token}}}
 	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "landlock"} })
-	script := `cat ` + token + `; touch /var/tmp/landlock-escape-$$ && echo wrote-outside; perl -e 'use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or die "socket denied\n"; print "socket ok\n"'; echo done`
+	// Package managers move files between folders (uv, pip): Landlock
+	// refuses that unless the policy grants it (EXDEV).
+	script := `cat ` + token + `; touch /var/tmp/landlock-escape-$$ && echo wrote-outside; perl -e 'use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or die "socket denied\n"; print "socket ok\n"'; mkdir -p a b && echo x > a/f && perl -e 'rename("a/f", "b/f") or die "rename: $!\n"; print "moved-between-folders\n"'; echo done`
 	for _, c := range []struct{ isolation, want, refuse string }{
 		{"sandboxed", "socket denied", "wrote-outside"},
 		{"unsandboxed", "socket ok", ""},
@@ -64,9 +66,24 @@ func TestLandlockConfinement(t *testing.T) {
 			s.Isolation, s.Logs = c.isolation, &logs
 			waitExitOf(t, start(t, r, s), 20*time.Second)
 			out := logs.String()
-			if strings.Contains(out, "fleet-secret") || !strings.Contains(out, c.want) || !strings.Contains(out, "done") || c.refuse != "" && strings.Contains(out, c.refuse) {
+			if strings.Contains(out, "fleet-secret") || !strings.Contains(out, c.want) || !strings.Contains(out, "moved-between-folders") || !strings.Contains(out, "done") || c.refuse != "" && strings.Contains(out, c.refuse) {
 				t.Fatalf("output %q", out)
 			}
 		})
+	}
+}
+
+// A slice already resolved to a cgroup path stays a path, even when the
+// unit it names ends in .service (seen live: every launch refused).
+func TestWorkerSliceKeepsResolvedPaths(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                                   "",
+		"/sys/fs/cgroup/app.slice/w.service": "/sys/fs/cgroup/app.slice/w.service",
+		"/user.slice/app.slice/w.service":    "/sys/fs/cgroup/user.slice/app.slice/w.service",
+		"user.slice/app.slice/w.service":     "/sys/fs/cgroup/user.slice/app.slice/w.service",
+	} {
+		if got := WorkerSlice(in); got != want {
+			t.Errorf("WorkerSlice(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -166,6 +166,7 @@ func workerRole(args []string) error {
 	if err != nil {
 		return err
 	}
+	n.Slice = runtime.WorkerSlice(n.Slice)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	hc := &http.Client{Transport: http.DefaultTransport}

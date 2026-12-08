@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -83,6 +84,12 @@ func TestInstallIntoRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(l.Binary()); err != nil {
 		t.Fatal(err)
+	}
+	// A worker restart (an upgrade) must not kill its attempts: systemd
+	// stops only the worker, which lives in the unit's worker subgroup.
+	linux := Setup{Layout: Layout{OS: "linux", Role: "worker"}}.UnitText()
+	if !strings.Contains(linux, "KillMode=process\n") || !strings.Contains(linux, "DelegateSubgroup=worker\n") {
+		t.Fatalf("linux worker unit %s", linux)
 	}
 	if strings.Contains(out.String()+errOut.String(), fleetToken) {
 		t.Fatal("install printed the token")
@@ -155,8 +162,14 @@ func TestReleaseApproval(t *testing.T) {
 // is installed with the pin and reaches the queue through it.
 func TestInviteRedeemJoin(t *testing.T) {
 	noService(t)
-	discover = func(context.Context) (<-chan string, error) { c := make(chan string); close(c); return c, nil }
-	t.Cleanup(func() { discover = Discover })
+	// Like the real browse, the stream ends only when its context does.
+	discover = func(ctx context.Context) (<-chan string, error) {
+		c := make(chan string)
+		go func() { <-ctx.Done(); close(c) }()
+		return c, nil
+	}
+	browseFor = 50 * time.Millisecond
+	t.Cleanup(func() { discover, browseFor = Discover, 5*time.Second })
 	q := &settings{m: map[string][]byte{}}
 	cert, pin, err := LoadIdentity(IdentityPath(t.TempDir()))
 	if err != nil {

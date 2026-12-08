@@ -58,15 +58,9 @@ func waitLine(s contract.WaitState) string {
 // fleetSummary is the fleet's state, its counts and the first thing that
 // needs someone, with that thing's next action.
 func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
-	available := 0
-	for _, m := range s.Machines {
-		if strings.HasPrefix(m.State, "available") {
-			available++
-		}
-	}
 	state, next = "ok", "none"
 	sentence = fmt.Sprintf("%d running, %d waiting, %d paused; %d of %d hyphae available",
-		s.Counts["running"], s.Counts["waiting"], s.Counts["paused"], available, len(s.Machines))
+		s.Counts["running"], s.Counts["waiting"], s.Counts["paused"], s.Counts["available"], len(s.Machines))
 	attention := func(reason, action string) {
 		if state == "ok" {
 			state, sentence, next = "attention", sentence+"; "+oneLine(reason), action

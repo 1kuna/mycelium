@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -670,5 +671,65 @@ func TestLeavingWorkerExitsOnceEmpty(t *testing.T) {
 	h.cycle() // reports released; the queue no longer holds the attempt
 	if !leaving() {
 		t.Fatal("an empty leaving worker kept running")
+	}
+	exited := make(chan struct{})
+	go func() { h.w.exit(); close(exited) }()
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a leaving worker hung waiting for its log sender") // seen live
+	}
+}
+
+// An upgrade that met a stalled queue is fetched again at the next check-in
+// (seen live: a machine stayed on the old release); a refused artifact is
+// not fetched again.
+func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
+	target := &contract.ReleaseTarget{Version: "v2"}
+	for _, c := range []struct {
+		first     error
+		wantCalls int
+	}{
+		{&contract.APIError{Code: contract.CodeQueueStalled}, 2},
+		{errors.New("artifact digest differs"), 1},
+	} {
+		calls := 0
+		w := &worker{cfg: Config{Version: "v1", Upgrade: func(context.Context, contract.ReleaseTarget) error {
+			if calls++; calls == 1 {
+				return c.first
+			}
+			return nil
+		}}}
+		w.upgrade(context.Background(), target)
+		w.upgrade(context.Background(), target)
+		if calls != c.wantCalls || w.upgraded != (c.wantCalls == 2) {
+			t.Errorf("after %v: %d calls, upgraded %v", c.first, calls, w.upgraded)
+		}
+	}
+}
+
+// A restarted worker names the session the queue holds, with or without
+// attempts and however often it restarts, so it takes over at once (seen
+// live: an upgraded idle worker, and a twice-restarted one, were refused as
+// a second worker and reported silent).
+func TestRestartNamesTheSessionTheQueueHolds(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	held := h.w.session
+	h.restart()
+	h.cycle()
+	if got := h.api.last().PreviousSession; got != held {
+		t.Fatalf("previous session %q, want %q", got, held)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	held = h.w.session
+	h.runner.adopt[ref1] = h.runner.proc(0)
+	h.restart() // custody still names an older session
+	h.restart()
+	h.cycle()
+	if got := h.api.last().PreviousSession; got != held {
+		t.Fatalf("after two restarts: previous session %q, want %q", got, held)
 	}
 }
