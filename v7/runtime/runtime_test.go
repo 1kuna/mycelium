@@ -144,6 +144,7 @@ func TestExitCodeAndLogs(t *testing.T) {
 	var logs logBuf
 	s := spec(t, `echo "token=${MYCE_TOKEN:-none} queue=${MYCE_QUEUE:-none} tmp=$TMPDIR"; exit 3`)
 	s.Logs = &logs
+	s.Dirs.Checkpoint = "" // as an environment build runs: no checkpoint directory
 	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
 	if e.Code != 3 || e.Signaled {
 		t.Fatalf("exit %+v", e)

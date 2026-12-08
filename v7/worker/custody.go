@@ -37,6 +37,9 @@ type record struct {
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
 
+// sessionPath holds the last session the queue accepted from this machine.
+func sessionPath(stateRoot string) string { return filepath.Join(stateRoot, "session") }
+
 func recordPath(stateRoot string, ref contract.AttemptRef) string {
 	name, _ := attemptName(ref)
 	return filepath.Join(custodyDir(stateRoot), name+".json")

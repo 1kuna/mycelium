@@ -47,6 +47,7 @@ type Cache struct {
 	inUse   map[string]int
 	held    map[string][]string // a Prepare's key -> the sidecar environments it also holds
 	keyLock map[string]*sync.Mutex
+	toolMu  sync.Mutex // one pinned tool download at a time
 }
 
 // marker is written last into a built environment: the build is complete.
@@ -311,6 +312,11 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *cont
 	env := buildEnv(c.root, partial)
 	for _, argv := range steps {
 		fmt.Fprintf(logs, "environment %s: %s\n", short(r.Key), strings.Join(argv, " "))
+		if !strings.Contains(argv[0], "/") {
+			if argv[0], err = c.tool(ctx, argv[0]); err != nil {
+				return marker{}, fmt.Errorf("environment build: %w", err)
+			}
+		}
 		reading, err := c.exec(ctx, argv, partial, env, nil, true, logs)
 		if err != nil {
 			return marker{}, fmt.Errorf("environment build %s: %w", strings.Join(argv, " "), err)

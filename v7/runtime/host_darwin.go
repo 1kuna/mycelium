@@ -26,6 +26,9 @@ func newHost(Config) (host, error) {
 	return darwinHost{}, nil
 }
 
+// WorkerSlice: macOS has no cgroups.
+func WorkerSlice(string) string { return "" }
+
 func detectSandboxes() []string {
 	if _, err := os.Stat(sandboxExec); err != nil {
 		return nil

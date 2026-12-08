@@ -38,7 +38,7 @@ func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil }
 
 func (r *route) cardNeed(d *device) int64 {
 	if r.wholeDev && d.pool != nil {
-		return d.ceil
+		return d.reach
 	}
 	return r.card
 }

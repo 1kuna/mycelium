@@ -99,9 +99,13 @@ const sweepEvery = time.Hour
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
 // and checkpoint mirror beside it, and completion and health delivery.
 func (n *QueueNode) Run(ctx context.Context) error {
-	errs := make(chan error, 2)
+	// The mirror has its own loop: a NAS write can block in the kernel for
+	// as long as the mount hangs, and that must not stop retention. Its
+	// error is buffered, and shutdown waits only for the other two.
+	errs := make(chan error, 3)
 	go func() { errs <- api.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) }()
-	go func() { errs <- n.beside(ctx) }()
+	go func() { errs <- n.sweep(ctx) }()
+	go func() { errs <- n.mirror(ctx) }()
 	clock := n.cfg.Clock
 	for {
 		select {
@@ -119,14 +123,28 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	}
 }
 
-// beside runs the store's own work outside the queue lock: the NAS mirror
-// of accepted checkpoints after each committed job change, and the
-// retention sweep. A mirror failure never stops the queue.
-func (n *QueueNode) beside(ctx context.Context) error {
-	var mirror *files.Mirror
-	if n.cfg.NASRoot != "" {
-		mirror = files.NewMirror(n.Blobs, n.cfg.NASRoot)
+// sweep runs the retention sweep outside the queue lock.
+func (n *QueueNode) sweep(ctx context.Context) error {
+	for next := n.cfg.Clock.After(0); ; {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-next:
+			if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
+				return err
+			}
+			next = n.cfg.Clock.After(sweepEvery)
+		}
 	}
+}
+
+// mirror copies accepted checkpoints to the NAS after each committed job
+// change, outside the queue lock. A mirror failure never stops the queue.
+func (n *QueueNode) mirror(ctx context.Context) error {
+	if n.cfg.NASRoot == "" {
+		return nil
+	}
+	mirror := files.NewMirror(n.Blobs, n.cfg.NASRoot)
 	v, err := n.Queue.View(ctx)
 	if err != nil {
 		return err
@@ -135,21 +153,15 @@ func (n *QueueNode) beside(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	sweep := n.cfg.Clock.After(0)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-sweep:
-			if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
-				return err
-			}
-			sweep = n.cfg.Clock.After(sweepEvery)
 		case e, ok := <-events:
 			if !ok {
 				return nil
 			}
-			if mirror == nil || e.Kind != "job" {
+			if e.Kind != "job" {
 				continue
 			}
 			for drained := false; !drained; { // one pass for a burst of changes
