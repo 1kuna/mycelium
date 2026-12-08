@@ -149,11 +149,7 @@ func (c Client) DownloadFileAtomically(ctx context.Context, ref FileRef, dest st
 	if err := os.Rename(partial, dest); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(dest))
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
+	return syncWorkerDir(filepath.Dir(dest))
 }
 
 // jobPrefixLength is the shortest job ID prefix the queue resolves.

@@ -85,23 +85,7 @@ func WriteInvitation(path string, i Invitation) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".myce-invitation-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, err = file.Write(data)
-	if err == nil {
-		err = file.Sync()
-	}
-	err = errors.Join(err, file.Close())
-	if err != nil {
-		return err
-	}
-	if err = os.Rename(file.Name(), path); err != nil {
-		return err
-	}
-	return syncWorkerDir(filepath.Dir(path))
+	return writeFileAtomic(path, data, 0600, nil)
 }
 
 func (i Invitation) Client(address string) (Client, error) {
@@ -533,7 +517,7 @@ func ListenJoining(queueAddress net.Addr, explicit, configPath, identityDir stri
 		}
 	}
 	if err == nil {
-		err = writeInstallFile(path, data, 0600, nil)
+		err = writeFileAtomic(path, data, 0600, nil)
 	}
 	if err != nil {
 		listener.Close()

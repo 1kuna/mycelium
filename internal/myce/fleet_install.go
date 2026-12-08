@@ -222,7 +222,7 @@ func writeFleetReceipt(c ServiceConfig, r fleetInstallReceipt) error {
 	if err != nil {
 		return err
 	}
-	return writeInstallFile(filepath.Join(c.State, fleetUpdateReceiptFile), data, 0600, nil)
+	return writeFileAtomic(filepath.Join(c.State, fleetUpdateReceiptFile), data, 0600, nil)
 }
 
 func readFleetReceipt(path string) (fleetInstallReceipt, error) {
@@ -407,7 +407,7 @@ func applyFleetUpdate(ctx context.Context, configPath, receiptPath string, d fle
 		}
 		outcome := fmt.Appendf(nil, "event=fleet_helper_outcome operation=%q code=%q cause=%q\n",
 			safeLogID(r.Instruction.Operation), code, safeFleetAuthorizationCause(r.AuthorizationCause))
-		if writeInstallFile(filepath.Join(c.State, fleetHelperLogFile), append(outcome, output.Bytes()...), 0600, nil) != nil {
+		if writeFileAtomic(filepath.Join(c.State, fleetHelperLogFile), append(outcome, output.Bytes()...), 0600, nil) != nil {
 			log.Print("event=fleet_helper_log_write_failed")
 		}
 	}()
@@ -539,7 +539,7 @@ func swapFleetBinary(ctx context.Context, c ServiceConfig, client Client, r *fle
 		return errors.New("fleet_publish_failed")
 	}
 	published := false
-	if err := writeInstallFile(c.Binary, data, st.Mode().Perm(), func() { published = true }); err != nil {
+	if err := writeFileAtomic(c.Binary, data, st.Mode().Perm(), func() { published = true }); err != nil {
 		if !published {
 			return fleetDiskPreflightError(err, "fleet_publish_failed")
 		}

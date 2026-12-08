@@ -38,7 +38,7 @@ func (c Client) saveJoiningAddress() {
 	route := joiningRoute{Fingerprint: e.invitation.Fingerprint, Anchor: e.invitation.Address, Address: address}
 	data, err := json.Marshal(route)
 	if err == nil {
-		err = writeInstallFile(e.path+".route", data, 0600, nil)
+		err = writeFileAtomic(e.path+".route", data, 0600, nil)
 	}
 	if err != nil {
 		if !e.saveFailed {
@@ -83,7 +83,7 @@ func (s *JoiningNetworkStatus) Observe(err error) {
 		birth, err := processBirth(pid)
 		if err == nil {
 			data, _ := json.Marshal(joiningNetworkObservation{PID: pid, Birth: birth})
-			s.published = writeFileAtomic(s.path, data) == nil
+			s.published = writeFileAtomic(s.path, data, 0600, nil) == nil
 		}
 	} else if !blocked && s.published {
 		err := os.Remove(s.path)
