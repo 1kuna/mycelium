@@ -180,10 +180,11 @@ type fakeProc struct {
 	frozen     bool
 	background bool
 	thaws      int
+	started    time.Time
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
-	return &fakeProc{ref: ref, dirs: dirs, ev: ev, done: make(chan contract.Exit, 1)}
+	return &fakeProc{ref: ref, dirs: dirs, ev: ev, done: make(chan contract.Exit, 1), started: time.Now()}
 }
 
 func (p *fakeProc) exit(e contract.Exit) {
@@ -223,6 +224,13 @@ func (p *fakeProc) Thaw(background bool) error {
 }
 func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }
 
+// Started: the fake's main begins with the tree unless a test set it.
+func (p *fakeProc) Started() (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.started, !p.started.IsZero()
+}
+
 func (p *fakeProc) state() (terminated, killed int, frozen, background bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -239,12 +247,17 @@ type fakeRunner struct {
 	// What the last Adopt was given: the log writer and the bytes it held.
 	adoptLogs io.Writer
 	adoptFrom int64
+	// waiting: main hasn't begun when the tree starts (sidecars not ready)
+	waiting bool
 }
 
 func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := newProc(s.Ref, s.Dirs, r.ev)
+	if r.waiting {
+		p.started = time.Time{}
+	}
 	if s.Record != nil {
 		if err := s.Record(p.Custody()); err != nil {
 			return nil, err

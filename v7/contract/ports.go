@@ -244,6 +244,7 @@ type Process interface {
 	Freeze() error    // owner return (MY-65)
 	Thaw(background bool) error
 	Reading() (AttemptReading, error) // memory v2 counting rule, this platform
+	Started() (time.Time, bool)       // when the main command itself began (after any sidecars were ready); false until it has
 }
 
 type Custody struct {

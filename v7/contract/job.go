@@ -3,6 +3,7 @@ package contract
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -43,8 +44,8 @@ func (s JobState) Terminal() bool {
 // docs/schemas/examples). Everything here is computed from stored facts and
 // the latest plan when asked; none of it is stored as derived state.
 //
-// In a GET reply spec.run is emptied to {} as in r6.77, so the reply never
-// echoes the command and its environment.
+// The queue reads it with the stored spec whole (completion delivery reads
+// supersedes); every reply carries Public's projection instead.
 type Job struct {
 	ID       string   `json:"id"`
 	State    JobState `json:"state"`
@@ -97,7 +98,27 @@ type Job struct {
 	MemoryAttempts    []AttemptMemory      `json:"memory_attempts,omitempty"`
 	KeptFiles         map[int]FileManifest `json:"kept_files,omitempty"` // failed attempt -> its keep_on_failure files (myce result --attempt N)
 
+	SpecProjection *SpecProjection `json:"spec_projection,omitempty"` // set by Public
+
 	CompletionTarget string `json:"-"` // --notify receiver name; read by completion delivery, never in a reply
+}
+
+// SpecProjection marks a reply's spec as r6.77's privacy projection:
+// Omitted lists the spec paths a reply never carries, whatever was
+// submitted (an absent spec.files doesn't mean no files were submitted).
+type SpecProjection struct {
+	Projected bool     `json:"projected"`
+	Omitted   []string `json:"omitted"`
+}
+
+// Public is the job as every reply carries it (GET, submit, pause, resume):
+// the spec projected as r6.77's status projection did, so a reply never
+// carries the command, arguments, environment values, sidecars, files or
+// inputs that were submitted.
+func (j Job) Public() Job {
+	j.Spec = j.Spec.public()
+	j.SpecProjection = &SpecProjection{Projected: true, Omitted: slices.Clone(SpecOmitted)}
+	return j
 }
 
 // Hold is the wire form of a waiting job's Reason (see reason.go).

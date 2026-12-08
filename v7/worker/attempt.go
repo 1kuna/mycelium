@@ -39,7 +39,7 @@ type attempt struct {
 	// Guarded by worker.mu.
 	rec         record
 	phase       contract.AttemptPhase
-	started     bool
+	mainAt      *time.Time // when the command itself began (Process.Started); nil until it has
 	cause       *contract.Cause
 	proc        contract.Process
 	stop        *stopReq
@@ -73,11 +73,24 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 }
 
 func (a *attempt) report() contract.AttemptReport {
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.started, Cause: a.cause, Progress: a.progress}
+	at := a.mainStarted()
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: at != nil, StartedAt: at, Cause: a.cause, Progress: a.progress}
 	if a.phase != contract.PhaseReleased {
 		r.Checkpoint = a.checkpoint
 	}
 	return r
+}
+
+// mainStarted is when the command itself began: the runtime's record,
+// which follows any sidecars' readiness, or the delivered result's. Caller
+// holds w.mu.
+func (a *attempt) mainStarted() *time.Time {
+	if a.mainAt == nil && a.proc != nil {
+		if t, ok := a.proc.Started(); ok {
+			a.mainAt = &t
+		}
+	}
+	return a.mainAt
 }
 
 // live reports whether the attempt still holds a process tree the worker controls.
@@ -245,19 +258,24 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if res, stopped := w.interrupted(a); stopped {
 		return res
 	}
+	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
+		// A production command never begins after its start window closed;
+		// the queue fails the job on the refusal.
+		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil)
+	}
 	// The tree must outlive this worker process (MY-55): it never ends with a context.
 	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
 	if err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}, err)
 	}
 	w.mu.Lock()
-	a.proc, a.started, a.phase = proc, true, contract.PhaseRunning
+	a.proc, a.phase = proc, contract.PhaseRunning
 	if l.WallTime > 0 {
 		a.wall = w.clock.After(l.WallTime)
 	}
 	switch {
 	case a.letGo:
-		killTree(a)
+		w.stopTreeLocked(a, stopReq{})
 	case a.stop != nil: // arrived while the command was being started
 		pending := *a.stop
 		a.stop = nil
@@ -310,7 +328,9 @@ func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 	defer w.mu.Unlock()
 	held := map[string]bool{}
 	for _, other := range w.attempts {
-		if other != a && !other.letGo && other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused &&
+		// A tree let go holds its cards until it exits (an XPU tree drains cooperatively).
+		holds := other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused && (!other.letGo || other.proc != nil)
+		if other != a && holds &&
 			!contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) {
 			for _, id := range other.launch.Devices {
 				held[id] = true
@@ -476,6 +496,7 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 		Staging:     a.rec.Staging,
 		StagedBytes: a.rec.Staged,
 		Peaks:       peaks(a.reading, a.overE),
+		StartedAt:   a.mainStarted(),
 	}
 }
 
@@ -536,9 +557,17 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 	}
 	res.Session = w.session
 	if a.spool != nil {
-		if err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) }); err != nil {
+		// Logs go first so they never trail the result, but only the
+		// queue's refusal stops delivery: a local spool error never costs
+		// the result its outputs.
+		err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) })
+		switch {
+		case err == nil:
+		case refused(err) || a.ctx.Err() != nil:
 			w.giveUp(a, "logs", err)
 			return
+		default:
+			log.Printf("worker: %v: log spool: %v; sending the result", a.ref, err)
 		}
 	}
 	err := w.retry(a, func() error {
@@ -585,8 +614,19 @@ func (w *worker) retry(a *attempt, op func() error) error {
 	}
 }
 
+// refused: the queue answered and won't take the request (stale, or any
+// other 4xx); asking again won't change it.
+func refused(err error) bool {
+	if errors.Is(err, contract.ErrStale) {
+		return true
+	}
+	var api *contract.APIError
+	return errors.As(err, &api) && api.Status != 0 && !retryable(err)
+}
+
 // retryable: a refusal (stale, or any other 4xx the queue answers) won't
-// change by asking again; a lost connection or a 5xx will.
+// change by asking again, nor will a local file error; a lost connection
+// or a 5xx will.
 func retryable(err error) bool {
 	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) {
 		return false

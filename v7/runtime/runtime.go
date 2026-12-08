@@ -123,6 +123,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 	os.Remove(exitPath(s.Dirs.Root))
+	os.Remove(startedPath(s.Dirs.Root)) // an earlier tree in this root (an environment build step) left its own
 	cmd := exec.Command(r.exe, childArg, "supervise", planPath(s.Dirs.Root))
 	// No environment at all, the job's or the worker's: the supervisor and
 	// the confiner it starts run before any isolation, so a loader or
@@ -238,9 +239,10 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 // another process) and it left no exit record.
 var ErrGone = errors.New("attempt tree is gone with no recorded exit")
 
-func planPath(root string) string { return filepath.Join(root, ".myce-plan.json") }
-func exitPath(root string) string { return filepath.Join(root, ".myce-exit.json") }
-func logPath(root string) string  { return filepath.Join(root, "output.log") }
+func planPath(root string) string    { return filepath.Join(root, ".myce-plan.json") }
+func exitPath(root string) string    { return filepath.Join(root, ".myce-exit.json") }
+func startedPath(root string) string { return filepath.Join(root, ".myce-started") }
+func logPath(root string) string     { return filepath.Join(root, "output.log") }
 
 func writeFileAtomic(path string, data []byte) error {
 	tmp := path + ".tmp"

@@ -29,6 +29,9 @@ func TestMain(m *testing.M) {
 	RunChild()
 	switch os.Getenv("RUNTIME_TEST_ROLE") {
 	case "serve":
+		if d, err := time.ParseDuration(os.Getenv("RUNTIME_TEST_DELAY")); err == nil {
+			time.Sleep(d) // not ready until then
+		}
 		l, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("MYCE_SIDECAR_PORT"))
 		if err != nil {
 			os.Exit(3)
@@ -484,17 +487,28 @@ func TestFleetCredentialsUnreadable(t *testing.T) {
 }
 
 // Sidecars start first, are ready before main, share their ports through the
-// environment, and stop after main.
+// environment, and stop after main. The command's start is when main began,
+// after the sidecar was ready, not when the tree did (round-9 B5).
 func TestSidecarReadiness(t *testing.T) {
 	var logs logBuf
 	s := spec(t, `test -n "$MYCE_SIDECAR_WEB_PORT" && curl -sf "$MYCE_SIDECAR_WEB_URL/x" && echo " main-ok"`)
 	zero := 0
 	self, _ := os.Executable()
-	s.Sidecars = []contract.Sidecar{{Name: "web", Command: []string{self}, Env: map[string]string{"RUNTIME_TEST_ROLE": "serve"}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
+	const delay = 700 * time.Millisecond
+	s.Sidecars = []contract.Sidecar{{Name: "web", Command: []string{self}, Env: map[string]string{"RUNTIME_TEST_ROLE": "serve", "RUNTIME_TEST_DELAY": delay.String()},
+		Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
 	s.Logs = &logs
-	e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+	before := time.Now()
+	p := start(t, New(Config{}), s)
+	if _, ok := p.Started(); ok {
+		t.Fatal("the command counted as started before its sidecar was ready")
+	}
+	e := waitExitOf(t, p, 20*time.Second)
 	if e.Code != 0 || !strings.Contains(logs.String(), "ok main-ok") {
 		t.Fatalf("exit %+v, output %q", e, logs.String())
+	}
+	if at, ok := p.Started(); !ok || at.Before(before.Add(delay)) {
+		t.Fatalf("command start %v (recorded %v), sidecar ready after %v", at, ok, before.Add(delay))
 	}
 }
 

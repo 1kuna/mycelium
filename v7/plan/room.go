@@ -496,30 +496,84 @@ func top(hs []*holder) int {
 	return t
 }
 
-// releaseOn is the fewest of hs, taken in their order, whose release beside
-// what g already marks makes r fit on its candidate cards: the prefix that
-// first fits, then, from the latest taken back, less each member r fits
-// without.
+// releaseOn is the set of hs whose release beside what g already marks
+// makes r fit on its candidate cards, in release's order: its most
+// important holder in the least important tier (hs is in stop order, least
+// important tier first, so those tiers are a prefix of it), then the
+// fewest. The prefix of those that first fits, less each member r fits
+// without, is minimal; when r lacks only card room, the fewest of the
+// holders on its cards (the only ones whose release frees card room, and
+// few, since each holds some of it) is searched for, first in hs's order.
 func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	out := map[*holder]bool{}
 	freed := func(h *holder) bool { return out[h] || g != nil && g(h) }
+	fits := func() bool { _, ok := m.fit(r, freed); return ok }
+	if fits() {
+		return nil, true
+	}
+	n := 0
+	for n < len(hs) && !fits() {
+		for t := hs[n].tier; n < len(hs) && hs[n].tier == t; n++ {
+			out[hs[n]] = true
+		}
+	}
+	if !fits() {
+		return nil, false
+	}
+	clear(out)
 	var set []*holder
-	for _, h := range hs {
-		if _, ok := m.fit(r, freed); ok {
+	for _, h := range hs[:n] {
+		if fits() {
 			break
 		}
 		out[h] = true
 		set = append(set, h)
 	}
-	if _, ok := m.fit(r, freed); !ok {
-		return nil, false
-	}
 	for i := len(set) - 2; i >= 0; i-- {
 		out[set[i]] = false
-		if _, ok := m.fit(r, freed); ok {
+		if fits() {
 			set = slices.Delete(set, i, i+1)
 		} else {
 			out[set[i]] = true
+		}
+	}
+	if r.v.Cards == 0 || m.slack("ram", g) < r.host || m.cores(g)+1e-9 < r.cores {
+		return set, true
+	}
+	var on []*holder
+	for _, h := range hs[:n] {
+		if slices.ContainsFunc(r.cands, func(d *device) bool { return slices.Contains(h.devices, d.d.ID) }) {
+			on = append(on, h)
+		}
+	}
+	for k := 1; k < len(set); k++ {
+		at := make([]int, k)
+		for i := range at {
+			at[i] = i
+		}
+		for k <= len(on) {
+			clear(out)
+			for _, x := range at {
+				out[on[x]] = true
+			}
+			if fits() {
+				got := make([]*holder, k)
+				for i, x := range at {
+					got[i] = on[x]
+				}
+				return got, true
+			}
+			i := k - 1
+			for i >= 0 && at[i] == len(on)-k+i {
+				i--
+			}
+			if i < 0 {
+				break
+			}
+			at[i]++
+			for j := i + 1; j < k; j++ {
+				at[j] = at[j-1] + 1
+			}
 		}
 	}
 	return set, true

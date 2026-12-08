@@ -41,7 +41,7 @@ func r677(t *testing.T, l Layout, extra map[string]any) {
 // identity, answering with role for every machine it knows (known).
 func pinnedQueue(t *testing.T, role string, known ...string) (address, pin string) {
 	t.Helper()
-	cert, pin, err := LoadIdentity(filepath.Join(t.TempDir(), "identity.json"))
+	cert, pin, err := testIdentity(filepath.Join(t.TempDir(), "identity.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	os.WriteFile(filepath.Join(base, "credentials.json"), client.CredentialsText(fleetToken, "http://127.0.0.1:7331"), 0o600)
 	legacyIdentity := filepath.Join(base, "state", "myce.db.joining", "identity.json")
 	os.MkdirAll(filepath.Dir(legacyIdentity), 0o700)
-	_, legacyPin, err := LoadIdentity(legacyIdentity) // writes r6.77's format
+	_, legacyPin, err := testIdentity(legacyIdentity) // r6.77's format
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +202,17 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 		t.Fatal("installed onto a database changed after its import was sealed")
 	}
 	os.WriteFile(staged, sealed, 0o600)
+	// An install that fails carrying the identity leaves the role r6.77's,
+	// so the rerun the runbook prescribes carries it again; the pin holds.
+	joining := filepath.Dir(IdentityPath(filepath.Dir(staged)))
+	os.MkdirAll(joining, 0o500)
+	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code == 0 && os.Geteuid() != 0 {
+		t.Fatal("installed with the identity copy failing")
+	}
+	if !readPrevious(l.Config()).legacy {
+		t.Fatal("a failed identity carry left a v7 config behind")
+	}
+	os.Chmod(joining, 0o700)
 	errOut.Reset()
 	if code := Main([]string{"install", "queue", "--root", root, "--db", staged}, &out, &errOut); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut.String())
@@ -223,6 +234,10 @@ func TestInPlaceQueueStartsFromTheStagedImport(t *testing.T) {
 	}
 	if _, pin, err := LoadIdentity(IdentityPath(filepath.Dir(staged))); err != nil || pin != legacyPin {
 		t.Fatalf("identity not carried over: %v", err)
+	}
+	// The queue never makes an identity of its own.
+	if _, _, err := LoadIdentity(IdentityPath(t.TempDir())); err == nil {
+		t.Fatal("the queue made a joining identity of its own")
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(staged), ".myce-format")); err == nil {
 		t.Fatal("the installer claimed the queue's state root; the queue's own guard must")
@@ -337,4 +352,12 @@ func TestUnitsKeepAttemptsAndHonourLeave(t *testing.T) {
 	if p := mac.UnitText(); strings.Contains(p, "RunAtLoad") || !strings.Contains(p, "<key>Crashed</key><true/>") {
 		t.Errorf("personal plist:\n%s", p)
 	}
+}
+
+// testIdentity writes a new joining identity at path and loads it.
+func testIdentity(path string) (tls.Certificate, string, error) {
+	if _, err := newIdentity(path); err != nil {
+		return tls.Certificate{}, "", err
+	}
+	return LoadIdentity(path)
 }

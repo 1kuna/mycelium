@@ -241,7 +241,6 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Dependency: j.Dependency, Reason: j.Reason,
 		CompletionTarget: j.Notify,
 	}
-	out.Spec.Run = contract.RunSpec{}
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
 	}

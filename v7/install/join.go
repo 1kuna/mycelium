@@ -46,14 +46,15 @@ type identityFile struct {
 	Key         []byte `json:"key"`
 }
 
-// LoadIdentity reads the queue's joining identity, making a self-signed
-// Ed25519 one the first time, and returns it with the pin invites carry:
+// LoadIdentity reads the queue's joining identity, which the installer
+// placed (Setup.placeIdentity), and returns it with the pin invites carry:
 // the hex SHA-256 of the certificate. Trust comes only from that pin;
-// discovery merely finds addresses.
+// discovery merely finds addresses. A missing identity is an error, never
+// a new certificate: a new one would strand every pinned client.
 func LoadIdentity(path string) (tls.Certificate, string, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		data, err = newIdentity(path)
+		return tls.Certificate{}, "", fmt.Errorf("no joining identity at %s: install the queue with myce install queue", path)
 	}
 	if err != nil {
 		return tls.Certificate{}, "", err
@@ -69,6 +70,7 @@ func LoadIdentity(path string) (tls.Certificate, string, error) {
 	return cert, client.Fingerprint(cert.Certificate[0]), nil
 }
 
+// newIdentity writes a self-signed Ed25519 joining identity at path.
 func newIdentity(path string) ([]byte, error) {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

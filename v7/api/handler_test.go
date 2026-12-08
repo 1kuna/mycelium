@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -260,6 +261,111 @@ func TestTokenNeverLeaves(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), token) {
 		t.Error("a log line holds the token")
+	}
+}
+
+// Round-9 blocking 4: no reply carries a submitted job's execution payload,
+// as r6.77's status projection never did. A secret-looking argument and
+// environment value in every private place stays out of every route's
+// reply, the submit reply included.
+func TestSubmittedSecretsNeverInAReply(t *testing.T) {
+	const arg, env = "--token=arg-secret-7f3a", "env-secret-9c1d"
+	port := 8080
+	secret := contract.Spec{Name: "example-job", Project: "example", SubmissionKey: "example-key",
+		Run: contract.RunSpec{Command: []string{"train", arg}, Env: map[string]string{"API_KEY": env},
+			Sidecars: []contract.Sidecar{{Name: "s", Command: []string{"serve", arg}, Env: map[string]string{"K": env}, Port: &port}}},
+		Execution: &contract.ExecutionSpec{Main: contract.ExecutionMember{Command: []string{"main", arg}, Env: map[string]string{"K": env}},
+			Sidecars: []contract.Sidecar{{Name: "x", Command: []string{"side", arg}, Env: map[string]string{"K": env}}}},
+		Args:           []string{arg},
+		FanOut:         &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{arg}}}},
+		Inputs:         map[string]string{"in": arg},
+		Environment:    contract.Environment{Files: map[string][]byte{"pixi.toml": []byte(env)}},
+		ExtensionCheck: json.RawMessage(`{"work": "w", "directory": "` + env + `"}`),
+	}
+	f := fixtureQueue()
+	j, _ := f.find("example-job-id")
+	j.Spec = secret
+	f.put(j)
+	f.view = statusFixture()
+	f.view.Jobs = append(f.view.Jobs, j)
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	check := func(label, body string) {
+		if strings.Contains(body, arg) || strings.Contains(body, env) {
+			t.Errorf("%s reply carries a submitted secret: %s", label, body)
+		}
+	}
+	for _, route := range append(allRoutes(), "GET /api/jobs/example-job-id?view=wait", "GET /api/status?jobs=all&full=1", "GET /?jobs=all") {
+		method, path, _ := strings.Cut(route, " ")
+		body := "{}"
+		if route == contract.RouteWait {
+			body = `{"ids":["example-job-id"]}`
+		}
+		w := serve(h, call{method: method, path: path, body: body})
+		if (strings.HasSuffix(path, "/pause") || strings.HasSuffix(path, "/resume") || route == contract.RouteWait) && w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", route, w.Code, w.Body)
+		}
+		check(route, w.Body.String())
+	}
+	sub, _ := json.Marshal(secret)
+	w := serve(h, call{method: "POST", path: "/api/jobs", body: string(sub)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("submit: %d %s", w.Code, w.Body)
+	}
+	check("submit", w.Body.String())
+	body := decodeBody(t, serve(h, call{method: "GET", path: "/api/jobs/example-job-id"}))
+	spec := body["spec"].(map[string]any)
+	if spec["submission_key"] != "example-key" || spec["extension_check"].(map[string]any)["work"] != "w" || body["spec_projection"] == nil {
+		t.Errorf("projection lost a kept field or its marker: %v", body)
+	}
+}
+
+// Every spec field a reply drops is listed in SpecOmitted, so a new spec
+// field is classified before it can reach a reply.
+func TestSpecOmittedNamesEveryDroppedField(t *testing.T) {
+	var full contract.Spec
+	v := reflect.ValueOf(&full).Elem()
+	for i := range v.NumField() {
+		fill(v.Field(i))
+	}
+	full.ExtensionCheck = json.RawMessage(`{"work": "w", "directory": "d"}`)
+	pub := reflect.ValueOf(contract.Job{Spec: full}.Public().Spec)
+	var want []string
+	for i := range v.NumField() {
+		name, _, _ := strings.Cut(v.Type().Field(i).Tag.Get("json"), ",")
+		switch {
+		case name == "extension_check":
+			want = append(want, "extension_check.*")
+		case pub.Field(i).IsZero():
+			want = append(want, name)
+		}
+	}
+	slices.Sort(want)
+	if !slices.Equal(want, contract.SpecOmitted) {
+		t.Fatalf("SpecOmitted = %q, want %q", contract.SpecOmitted, want)
+	}
+}
+
+// fill makes v non-zero.
+func fill(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString("x")
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int64:
+		v.SetInt(1)
+	case reflect.Float64:
+		v.SetFloat(1)
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+	case reflect.Map:
+		m := reflect.MakeMap(v.Type())
+		m.SetMapIndex(reflect.ValueOf("x").Convert(v.Type().Key()), reflect.Zero(v.Type().Elem()))
+		v.Set(m)
+	case reflect.Pointer:
+		v.Set(reflect.New(v.Type().Elem()))
+	case reflect.Struct:
+		fill(v.Field(0))
 	}
 }
 

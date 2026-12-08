@@ -46,7 +46,8 @@ const (
 type AttemptReport struct {
 	Ref        AttemptRef      `json:"ref"`
 	Phase      AttemptPhase    `json:"phase"`
-	Started    bool            `json:"started"` // the command itself began
+	Started    bool            `json:"started"`              // the command itself began
+	StartedAt  *time.Time      `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue judges a start window by it
 	Cause      *Cause          `json:"cause,omitempty"`
 	Checkpoint *FileCheckpoint `json:"checkpoint,omitempty"` // newest local generation not yet accepted
 	Progress   float64         `json:"progress,omitempty"`
@@ -113,7 +114,8 @@ type Launch struct {
 	Logs             string                   `json:"logs,omitempty"`
 	WorkerData       string                   `json:"worker_data,omitempty"`
 	Extension        *Extension               `json:"extension,omitempty"`
-	Check            bool                     `json:"check,omitempty"` // run the variant's qualification check before the command
+	Check            bool                     `json:"check,omitempty"`    // run the variant's qualification check before the command
+	StartBy          *time.Time               `json:"start_by,omitempty"` // production: the command may not begin after this
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only
@@ -124,6 +126,7 @@ type AttemptResult struct {
 	Machine     string              `json:"machine"`
 	Session     string              `json:"session"`
 	Success     bool                `json:"success"`
+	StartedAt   *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
 	ExitCode    *int                `json:"exit_code,omitempty"`
 	Cause       *Cause              `json:"cause,omitempty"`
 	Outcome     Outcome             `json:"outcome"`

@@ -626,27 +626,60 @@ func TestOutputFaultsNameWhoseFault(t *testing.T) {
 	}
 }
 
-// A stale directive kills the tree and cleans the attempt.
-func TestStaleKillsAndCleans(t *testing.T) {
-	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	root := h.runner.spec(0).Dirs.Root
-	h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
-	h.cycle()
-	if _, killed, _, _ := h.runner.proc(0).state(); killed != 1 {
-		t.Fatal("stale tree not killed")
-	}
-	h.until(h.gone(ref1), false)
-	if _, err := os.Stat(root); !os.IsNotExist(err) {
-		t.Fatal("stale attempt not cleaned")
-	}
-	if _, err := os.Stat(recordPath(h.root, ref1)); !os.IsNotExist(err) {
-		t.Fatal("custody record left")
-	}
-	if _, ok := h.api.result(); ok {
-		t.Fatal("a stale attempt sent a result")
+// A stale directive ends the tree through the stop path and cleans the
+// attempt once it exits, sending no result. A plain tree is killed at once;
+// an XPU tree, returning after a partition, is asked to stop and drains
+// cooperatively, never killed, and holds its card until it exits.
+func TestStaleStopsAndCleans(t *testing.T) {
+	for _, xpu := range []bool{false, true} {
+		t.Run(fmt.Sprint("xpu=", xpu), func(t *testing.T) {
+			h := newHarness(t)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				if xpu {
+					l.Variant.Target.Platform, l.Variant.Cards, l.Devices = "xpu", 1, []string{"fake:0"}
+				}
+			})}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			root := h.runner.spec(0).Dirs.Root
+			h.api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
+			h.cycle()
+			p := h.runner.proc(0)
+			term, killed, _, _ := p.state()
+			if !xpu && killed != 1 {
+				t.Fatal("stale tree not killed")
+			}
+			if xpu {
+				if term != 1 || killed != 0 {
+					t.Fatalf("stale XPU tree: terminate %d kill %d", term, killed)
+				}
+				ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref2, func(l *contract.Launch) {
+					l.Variant.Target.Platform, l.Variant.Cards, l.Devices, l.WholeDevices = "xpu", 1, []string{"fake:0"}, true
+				})}})
+				h.cycle()
+				h.until(h.phase(ref2, contract.PhaseRefused), false)
+				h.clock.Advance(time.Hour) // no grace ends a cooperative stop
+				time.Sleep(20 * time.Millisecond)
+				if _, killed, _, _ := p.state(); killed != 0 {
+					t.Fatal("stale XPU tree killed")
+				}
+				if _, err := os.Stat(root); err != nil {
+					t.Fatal("cleaned before the XPU tree exited")
+				}
+				p.exit(contract.Exit{Code: 0})
+			}
+			h.until(h.gone(ref1), false)
+			if _, err := os.Stat(root); !os.IsNotExist(err) {
+				t.Fatal("stale attempt not cleaned")
+			}
+			if _, err := os.Stat(recordPath(h.root, ref1)); !os.IsNotExist(err) {
+				t.Fatal("custody record left")
+			}
+			if _, ok := h.api.result(); ok {
+				t.Fatal("a stale attempt sent a result")
+			}
+		})
 	}
 }
 
@@ -687,6 +720,85 @@ func TestOfflineBuffersLogsInOrder(t *testing.T) {
 	h.api.mu.Unlock()
 	if got != want.String() {
 		t.Fatalf("logs %q, want %q", got, want.String())
+	}
+}
+
+// Round-9 B5: a production command never begins after its start cutoff:
+// the worker refuses the launch, and nothing runs. A command that begins
+// is reported started only once main itself has (after its sidecars were
+// ready), stamped with when it began.
+func TestStartWindowAtLaunch(t *testing.T) {
+	h := newHarness(t)
+	past := h.clock.Now().Add(-time.Second)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &past })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.cycle()
+	if r, _ := h.report(ref1); r.Cause == nil || r.Cause.Code != "start_deadline_exceeded" || r.Started || h.runner.count() != 0 {
+		t.Fatalf("late launch: %+v, %d started", r, h.runner.count())
+	}
+
+	h = newHarness(t)
+	h.runner.waiting = true
+	soon := h.clock.Now().Add(time.Minute)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &soon })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.cycle()
+	if r, _ := h.report(ref1); r.Started || r.StartedAt != nil {
+		t.Fatalf("reported started before main began: %+v", r)
+	}
+	began := time.Unix(1_000_000, 0)
+	p := h.runner.proc(0)
+	p.mu.Lock()
+	p.started = began
+	p.mu.Unlock()
+	h.cycle()
+	if r, _ := h.report(ref1); !r.Started || r.StartedAt == nil || !r.StartedAt.Equal(began) {
+		t.Fatalf("start report: %+v", r)
+	}
+	p.exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	if res, _ := h.api.result(); res.StartedAt == nil || !res.StartedAt.Equal(began) {
+		t.Fatalf("result start %v", res.StartedAt)
+	}
+}
+
+// A local log bookkeeping failure (the sent offset can't be written:
+// scratch is full) never costs a finished attempt its result: the logs the
+// queue accepted count as sent, and the result with its uploaded outputs
+// is delivered, logs first.
+func TestLogCursorFailureKeepsTheResult(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	spec := h.runner.spec(0)
+	// The offset's temporary file can't be written.
+	if err := os.MkdirAll(filepath.Join(spec.Dirs.Root, "log.sent.tmp", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spec.Logs.Write([]byte("one\n")); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(firstPeriod)
+	h.cycle() // a background flush: the chunk is accepted, the offset write fails
+	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseRunning {
+		t.Fatalf("a log offset failure let the attempt go: %+v", r)
+	}
+	spec.Logs.Write([]byte("two\n"))
+	os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	res, _ := h.api.result()
+	if !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
+		t.Fatalf("result %+v", res)
+	}
+	h.api.mu.Lock()
+	got := strings.Join(h.api.logs, "")
+	h.api.mu.Unlock()
+	if got != "one\ntwo\n" {
+		t.Fatalf("logs %q", got)
 	}
 }
 
