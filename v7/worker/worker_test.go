@@ -87,6 +87,25 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 	}
 }
 
+// A failed environment build's output and error reach the queue before the
+// refusal does: the queue ends the attempt on the refusal and takes no logs
+// after it, and the owner reads why in the job's logs.
+func TestRefusedBuildSendsItsLogsFirst(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Envs = fakeEnvs{fail: errors.New("environment build uv sync: exit 1")}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Environment = &contract.EnvironmentRecipe{}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRefused), false)
+	h.api.mu.Lock()
+	logs := strings.Join(h.api.logs, "")
+	h.api.mu.Unlock()
+	if !strings.Contains(logs, "error: build output\nmycelium: launch refused (environment_failed): environment build uv sync: exit 1\n") {
+		t.Fatalf("logs at the refusal: %q", logs)
+	}
+}
+
 // A launch the worker can't make is reported refused with a cause and
 // cleaned after the queue releases it.
 func TestRefusedLaunchReportsCause(t *testing.T) {
@@ -102,6 +121,9 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 	}
 	if strings.Contains(r.Cause.Code, "disk full") {
 		t.Fatal("private error text in the public cause")
+	}
+	if logs := strings.Join(h.api.logs, ""); !strings.Contains(logs, "launch refused (staging_failed): disk full") {
+		t.Fatalf("the owner's logs do not say why the launch was refused: %q", logs)
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
