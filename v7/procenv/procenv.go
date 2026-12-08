@@ -13,6 +13,7 @@
 package procenv
 
 import (
+	"cmp"
 	"maps"
 	"math"
 	"path/filepath"
@@ -123,12 +124,12 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		job[contract.EnvEnvironmentDir] = act.Dir
 	}
 	if x := l.Extension; x != nil {
-		// r6.77's extension stage variables. MYCE_EXTENSION_DIR comes with
-		// the activation; the main environment is what r6.77 called the
-		// extension's cache.
+		// r6.77's extension stage variables. MYCE_EXTENSION_DIR and the
+		// extension's cache come with the activation (env.extensionCache);
+		// without one, the main environment is the cache.
 		job[contract.EnvExtensionName], job[contract.EnvExtensionVersion] = x.Name, x.Version
 		job[contract.EnvWork] = ExtensionWork(x)
-		job[contract.EnvExtensionCache] = act.Dir
+		job[contract.EnvExtensionCache] = cmp.Or(act.Env[contract.EnvExtensionCache], act.Dir)
 		job["PYTHONDONTWRITEBYTECODE"] = "1"
 	}
 	for k, v := range inputs { // MYCE_INPUT_* and MYCE_MODEL_*; the runtime adds MYCE_SIDECAR_*

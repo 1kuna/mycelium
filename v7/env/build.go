@@ -168,10 +168,10 @@ func buildEnv(root, dir string) map[string]string {
 	})
 }
 
-// expand replaces the literal argv placeholders: {extension},
+// expand replaces the literal argv placeholders: {extension}, {cache},
 // {env.NAME.root} and {env.NAME.python}. Never shell text.
-func expand(argv []string, extension string, envs map[string]contract.Activation) []string {
-	pairs := []string{"{extension}", extension}
+func expand(argv []string, extension, cache string, envs map[string]contract.Activation) []string {
+	pairs := []string{"{extension}", extension, "{cache}", cache}
 	for name, a := range envs {
 		if name == "" {
 			continue

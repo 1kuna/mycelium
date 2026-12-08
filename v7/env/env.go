@@ -15,6 +15,8 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -149,14 +151,18 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	c.mu.Lock()
 	c.inUse[recipe.Key]++
 	c.mu.Unlock()
-	if r.Check && r.Extension != nil {
-		if err = c.qualify(ctx, r, act, logs); err != nil {
-			c.Release(recipe.Key)
-			return contract.Activation{}, err
-		}
-	}
 	if r.Extension != nil {
-		if err = c.command(ctx, r, &act, logs); err != nil {
+		// r6.77's order: the variant's setup once per cache, then its check
+		// run as the variant's execution (main env and sidecars, the check
+		// command in place of the main one), then the job's command.
+		err = c.setup(ctx, r, act, logs)
+		if err == nil {
+			err = c.command(ctx, r, &act, logs)
+		}
+		if err == nil && r.Check {
+			err = c.qualify(ctx, r, act, logs)
+		}
+		if err != nil {
 			c.Release(recipe.Key)
 			return contract.Activation{}, err
 		}
@@ -182,6 +188,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 	if len(main.Command) == 0 {
 		main.Command = x.Run // a single-recipe extension
 	}
+	cache := extensionCache(x, *act)
 	envs := map[string]contract.Activation{main.Environment: *act}
 	for _, sc := range v.Execution.Sidecars {
 		if _, done := envs[sc.Environment]; done || sc.Environment == "" {
@@ -206,21 +213,95 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		c.mu.Unlock()
 		envs[sc.Environment] = sa
 	}
-	act.Command = append(expand(main.Command, extDir, envs), r.Args...)
+	act.Command = append(expand(main.Command, extDir, cache, envs), r.Args...)
 	act.Env = maps.Clone(act.Env)
-	maps.Copy(act.Env, main.Env)
+	if act.Env == nil {
+		act.Env = map[string]string{}
+	}
+	maps.Copy(act.Env, expandEnv(main.Env, extDir, cache, envs))
 	act.Env[contract.EnvExtensionDir] = extDir
+	act.Env[contract.EnvExtensionCache] = cache
 	for _, sc := range v.Execution.Sidecars {
-		sc.Command = expand(sc.Command, extDir, envs)
+		sc.Command = expand(sc.Command, extDir, cache, envs)
 		env := maps.Clone(envs[sc.Environment].Env)
 		if env == nil {
 			env = map[string]string{}
 		}
-		maps.Copy(env, sc.Env)
+		maps.Copy(env, expandEnv(sc.Env, extDir, cache, envs))
 		sc.Env = env
 		act.Sidecars = append(act.Sidecars, sc)
 	}
 	return nil
+}
+
+// expandEnv fills the argv placeholders in authored env values, as r6.77
+// filled {extension} and {cache} in a variant's execution env.
+func expandEnv(m map[string]string, extension, cache string, envs map[string]contract.Activation) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = expand([]string{v}, extension, cache, envs)[0]
+	}
+	return out
+}
+
+// extensionCache is {cache} and MYCE_EXTENSION_CACHE: r6.77's per-version
+// extension cache. A single-recipe extension's environment is that cache
+// (r6.77 built its venv there); a variant's environment is shared by every
+// extension version with the same lock, so each version gets its own
+// folder inside it, which the sweep removes with the environment.
+func extensionCache(x *contract.Extension, act contract.Activation) string {
+	if len(x.Variants) == 0 {
+		return act.Dir
+	}
+	return filepath.Join(act.Dir, ".myce-extension", x.Name+"@"+x.Version)
+}
+
+// setup runs the variant's setup command once per extension cache, before
+// its check or command, as r6.77 prepared an extension: with network, the
+// build environment, the main environment's activation and the extension's
+// folder and cache. A completed setup is recorded in the cache; a failed one
+// leaves no record and runs again on the next launch.
+func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
+	x := r.Extension
+	v, ok := variantFor(x, r.Target)
+	if !ok {
+		return nil // command reports the missing variant
+	}
+	argv := v.Setup
+	if len(x.Variants) == 0 {
+		argv = x.Setup
+	}
+	if len(argv) == 0 {
+		return nil
+	}
+	extDir, err := c.extensionDir(x)
+	if err != nil {
+		return err
+	}
+	cache := extensionCache(x, act)
+	argv = expand(argv, extDir, cache, map[string]contract.Activation{v.Execution.Main.Environment: act})
+	sum := sha256.Sum256([]byte(x.Digest + "\x00" + strings.Join(argv, "\x00")))
+	done := filepath.Join(cache, ".myce-setup-"+hex.EncodeToString(sum[:8])+".json")
+	unlock := c.lockKey(act.Key)
+	defer unlock()
+	if _, err := os.Stat(done); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(cache, 0700); err != nil {
+		return err
+	}
+	env := buildEnv(c.root, cache)
+	maps.Copy(env, act.Env)
+	env[contract.EnvExtensionDir], env[contract.EnvExtensionCache] = extDir, cache
+	env[contract.EnvExtensionName], env[contract.EnvExtensionVersion] = x.Name, x.Version
+	env[contract.EnvPlatform] = r.Target.Platform
+	env["PYTHONDONTWRITEBYTECODE"] = "1"
+	fmt.Fprintf(logs, "extension setup %s@%s: %s\n", x.Name, x.Version, strings.Join(argv, " "))
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, logs, ""); err != nil {
+		return fmt.Errorf("extension setup %s: %w", strings.Join(argv, " "), err)
+	}
+	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
+	return writeFile(done, rec)
 }
 
 // Release ends one Prepare's hold on its environments.
@@ -364,7 +445,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *cont
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
-		reading, err := c.exec(ctx, argv, partial, env, nil, true, logs, filepath.Join(partial, stepFile))
+		reading, err := c.exec(ctx, argv, partial, env, nil, nil, true, logs, filepath.Join(partial, stepFile))
 		if err != nil {
 			if ctx.Err() == nil { // failed, not stopped: start the next build clean
 				os.RemoveAll(partial)
@@ -438,7 +519,7 @@ func treeBytes(dir string) uint64 {
 // set, the step's custody is on disk there before the command runs (the
 // runtime holds it until then) and while it runs, for settle: a worker that
 // dies at any point leaves either a step settle finds or no step at all.
-func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, network bool, logs io.Writer, custody string) (contract.AttemptReading, error) {
+func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, logs io.Writer, custody string) (contract.AttemptReading, error) {
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
@@ -446,7 +527,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	defer os.RemoveAll(tmp)
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: dir, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
-		Env: env, Devices: devices, Network: network, Logs: logs}
+		Env: env, Devices: devices, Sidecars: sidecars, Network: network, Logs: logs}
 	if custody != "" {
 		spec.Record = func(c contract.Custody) error {
 			b, err := json.Marshal(c)
@@ -547,26 +628,21 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 	if r.JobEnv == nil {
 		return errors.New("extension check needs the launching attempt's job environment")
 	}
-	// The check runs with the attempt's own job environment, as r6.77 ran it
-	// as the job's command: extensions refuse to start without their job
-	// identity (#2909).
-	checkAct := act
-	checkAct.Env = maps.Clone(act.Env)
-	if checkAct.Env == nil {
-		checkAct.Env = map[string]string{}
-	}
-	checkAct.Env[contract.EnvExtensionDir] = extDir
-	env := r.JobEnv(checkAct)
+	// The check runs as r6.77 ran it: as the variant's execution with the
+	// check command in place of the main one, so with the attempt's own job
+	// environment (#2909), the variant's main env and its sidecars. act is
+	// command's activation, which carries all three.
+	env := r.JobEnv(act)
 	env[contract.EnvCheckInput], env[contract.EnvCheckOutput] = filepath.Join(extDir, b.Input), filepath.Join(work, "actual")
 	env[contract.EnvCheckWork] = procenv.ExtensionWork(x)
-	argv := expand(v.Check, extDir, map[string]contract.Activation{v.Execution.Main.Environment: act})
+	argv := expand(v.Check, extDir, extensionCache(x, act), map[string]contract.Activation{v.Execution.Main.Environment: act})
 	fmt.Fprintf(logs, "qualifying %s: %s\n", x.Name, strings.Join(argv, " "))
 	if r.CheckTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
 		defer cancel()
 	}
-	if _, err = c.exec(ctx, argv, work, env, r.Devices, false, logs, ""); err != nil {
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, logs, ""); err != nil {
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])
