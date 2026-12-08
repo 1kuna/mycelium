@@ -448,12 +448,46 @@ func (m *machine) unhold(h *holder) {
 	m.holders = m.holders[:len(m.holders)-1]
 }
 
-// release is the fewest of hs, taken in their order, whose release beside
-// what g already marks makes r fit: the prefix that first fits, then, from
-// the latest taken back, less each member r fits without. Room is per
-// device, so a holder on a card r can't use is in it only when r is short of
-// the host room that holder frees.
+// release is the fewest of hs whose release beside what g already marks
+// makes r fit, over every set of cards r can use: holders on the other
+// cards stay unless r is short of the host room they free. Between sets
+// that release as few, it takes the one earliest in hs's order.
 func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
+	if r.v.Cards == 0 {
+		return m.releaseOn(r, g, hs)
+	}
+	pos := make(map[*holder]int, len(hs))
+	for i, h := range hs {
+		pos[h] = i
+	}
+	all := func(h *holder) bool {
+		_, in := pos[h]
+		return in || g != nil && g(h)
+	}
+	var best []*holder
+	found := false
+	on := *r
+	m.cardSets(r, all, func(set []string) bool {
+		on.cands = on.cands[:0:0]
+		for _, d := range r.cands {
+			if slices.Contains(set, d.d.ID) {
+				on.cands = append(on.cands, d)
+			}
+		}
+		got, ok := m.releaseOn(&on, g, hs)
+		if ok && (!found || len(got) < len(best) || len(got) == len(best) && slices.CompareFunc(got, best, func(a, b *holder) int { return pos[a] - pos[b] }) < 0) {
+			best, found = got, true
+		}
+		return len(best) > 0 || !found
+	})
+	return best, found
+}
+
+// releaseOn is the fewest of hs, taken in their order, whose release beside
+// what g already marks makes r fit on its candidate cards: the prefix that
+// first fits, then, from the latest taken back, less each member r fits
+// without.
+func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	out := map[*holder]bool{}
 	freed := func(h *holder) bool { return out[h] || g != nil && g(h) }
 	var set []*holder
