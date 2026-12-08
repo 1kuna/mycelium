@@ -1,0 +1,622 @@
+package api
+
+import (
+	"cmp"
+	"compress/gzip"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Status projects one View into the compact status document: counts,
+// MY-52's numbers, alerts, one row per machine, current and paused jobs, and
+// one sentence with its next action in Detail ("SENTENCE; next: ACTION").
+func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
+	out := contract.CompactStatus{Now: v.At, Counts: map[string]int{}, Numbers: numbers(v), Alerts: Alerts(v), Local: local}
+	for _, j := range v.Jobs {
+		switch {
+		case j.State == contract.StatePaused:
+			out.Paused = append(out.Paused, compactJob(v, j))
+		case !j.State.Terminal():
+			out.Jobs = append(out.Jobs, compactJob(v, j))
+		}
+		if !j.State.Terminal() {
+			out.Counts[countKey(j.State)]++
+		}
+	}
+	for _, m := range v.Machines {
+		row := compactMachine(v, m)
+		out.Machines = append(out.Machines, row)
+		if row.State == "idle" || row.State == "busy" {
+			out.Counts["available"]++
+		}
+		if m.Off != "" || len(m.DevicesOff) > 0 {
+			if out.Hosts == nil {
+				out.Hosts = map[string]string{}
+			}
+			if m.Off != "" {
+				out.Hosts[m.ID] = "off: " + m.Off
+			}
+			for d, why := range m.DevicesOff {
+				out.Hosts[m.ID+"/"+d] = "off: " + why
+			}
+		}
+	}
+	sortJobs(out.Jobs)
+	sortJobs(out.Paused)
+	out.Detail = headline(v, out)
+	return out
+}
+
+func countKey(s contract.JobState) string {
+	switch s {
+	case contract.StateQueued:
+		return "waiting"
+	case contract.StateStopping:
+		return "running"
+	}
+	return string(s)
+}
+
+func sortJobs(js []contract.CompactJob) {
+	slices.SortStableFunc(js, func(a, b contract.CompactJob) int {
+		if c := cmp.Compare(rankState(a.State), rankState(b.State)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+}
+
+func rankState(s contract.JobState) int {
+	return slices.Index([]contract.JobState{contract.StateRunning, contract.StateStopping, contract.StateQueued, contract.StatePaused}, s)
+}
+
+// reasonOf is the job's one reason: the plan's for waiting jobs, the job's
+// own hold for paused and needs_you (set by core).
+func reasonOf(v contract.View, j contract.Job) (text, next string, owner contract.Owner) {
+	if r, ok := v.Plan.Reasons[j.ID]; ok && j.Hold == nil {
+		return reasonText(r), r.Next, r.Owner
+	}
+	if h := j.Hold; h != nil {
+		text = cmp.Or(h.Reason, h.Kind)
+		if h.Scope != "" {
+			text += " on " + h.Scope
+		}
+		return text, h.Next, h.Owner
+	}
+	return j.Reason, "", ""
+}
+
+func reasonText(r contract.Reason) string {
+	text := r.Code
+	if r.Machine != "" {
+		text += " on " + r.Machine
+	}
+	if r.Detail != "" {
+		text += " (" + r.Detail + ")"
+	}
+	text += ": " + r.Clears
+	if r.By != nil {
+		text += " by " + r.By.UTC().Format(time.RFC3339)
+	}
+	return text
+}
+
+func compactJob(v contract.View, j contract.Job) contract.CompactJob {
+	c := contract.CompactJob{
+		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
+		Class: class(j.Spec), State: j.State, Attempt: j.Attempt, Machine: j.Machine,
+	}
+	switch {
+	case j.State.Terminal():
+		c.Since = j.FinishedAt
+	case j.StartedAt != nil:
+		c.Since = j.StartedAt
+	case j.AssignedAt != nil:
+		c.Since = j.AssignedAt
+	case !j.WaitingSince.IsZero():
+		c.Since = &j.WaitingSince
+	default:
+		c.Since = &j.Queued
+	}
+	if j.State != contract.StateRunning && !j.State.Terminal() {
+		c.Reason, c.Next, _ = reasonOf(v, j)
+	}
+	return c
+}
+
+func class(s contract.Spec) string { return cmp.Or(s.Class, s.Priority) }
+
+func compactMachine(v contract.View, m contract.MachineView) contract.CompactMachine {
+	k := m.Inventory.Kind
+	c := contract.CompactMachine{ID: m.ID, Kind: k.OS + "/" + k.Arch + "/" + strings.Join(k.Platforms, "+"), Running: len(m.Running)}
+	var detail []string
+	switch {
+	case m.Off != "":
+		c.State = "off"
+		detail = append(detail, "off: "+m.Off)
+	case m.Silent:
+		c.State = "silent"
+		detail = append(detail, "missed check-ins since "+m.Sample.At.UTC().Format(time.RFC3339))
+	case !m.Fresh:
+		c.State = "unknown"
+		detail = append(detail, "no report yet")
+	case m.Sample.Owner.Personal && !m.Lending:
+		c.State = "not lending"
+	case len(m.Running) > 0:
+		c.State = "busy"
+	default:
+		c.State = "idle"
+	}
+	for _, d := range m.Inventory.Devices {
+		if d.Fault != "" {
+			detail = append(detail, d.ID+" fault: "+d.Fault)
+		}
+	}
+	for _, d := range slices.Sorted(maps.Keys(m.DevicesOff)) {
+		detail = append(detail, d+" off: "+m.DevicesOff[d])
+	}
+	for _, s := range v.Plan.Idle {
+		if s.Machine == m.ID && !s.Legitimate {
+			detail = append(detail, s.Slot+" idle while "+s.Job+" waits ("+s.Code+")")
+		}
+	}
+	c.Detail = strings.Join(detail, "; ")
+	return c
+}
+
+// headline is the one sentence and next action: the first thing that needs
+// someone other than Mycelium, else a summary of the fleet.
+func headline(v contract.View, s contract.CompactStatus) string {
+	for _, a := range s.Alerts {
+		if a.Owner != contract.OwnerMycelium {
+			return "attention: " + a.Text + "; next: " + alertNext(a)
+		}
+	}
+	for _, j := range v.Jobs {
+		if j.State == contract.StateQueued {
+			if text, next, owner := reasonOf(v, j); owner != "" && owner != contract.OwnerMycelium {
+				return "attention: job " + j.ID + " " + text + "; next: " + next
+			}
+		}
+	}
+	state := "ok"
+	if len(s.Alerts) > 0 {
+		state = "attention: " + s.Alerts[0].Text + ";"
+	}
+	return fmt.Sprintf("%s %d running, %d waiting, %d paused on %d available hyphae; next: %s",
+		state, s.Counts["running"], s.Counts["waiting"], s.Counts["paused"], s.Counts["available"], idleNext(s))
+}
+
+func idleNext(s contract.CompactStatus) string {
+	if s.Counts["running"]+s.Counts["waiting"] == 0 {
+		return "submit work with myce run"
+	}
+	return "myce status JOB_ID for one job, --sections jobs,machines for detail, --history for everything"
+}
+
+func alertNext(a contract.Alert) string {
+	switch a.Code {
+	case "machine_silent":
+		return "check that " + a.Machine + " is up and its worker running"
+	case "storage_unavailable":
+		return "reconnect the declared NAS root"
+	case "host_faults", "device_fault":
+		return "inspect " + a.Machine + " with myce host status " + a.Machine + " --history"
+	}
+	return "myce status --sections health"
+}
+
+// ---- MY-52's numbers --------------------------------------------------------
+
+// busyWindow is the span of device time the GPU share covers: the queue
+// keeps finished jobs' records for its file retention (72 h by default,
+// MY-47), so this is the longest span whose attempts the view still holds.
+const busyWindow = 72 * time.Hour
+
+func numbers(v contract.View) contract.FleetNumbers {
+	var n contract.FleetNumbers
+	for _, s := range idleSpells(v) {
+		if s.defect {
+			n.IdleWhileWaitingDefectSlotHours += s.hours
+		} else {
+			n.IdleWhileWaitingLegitimateSlotHours += s.hours
+		}
+	}
+	for _, j := range v.Jobs {
+		if !j.State.Terminal() && unreasonedPin(j.Spec) {
+			n.UnreasonedPins++
+		}
+	}
+	n.GPUBusyShare = busyShare(v)
+	return n
+}
+
+func unreasonedPin(s contract.Spec) bool {
+	if a := s.Advanced; a != nil && a.Pin != nil && (a.Pin.Host != "" || a.Pin.Device != "") && strings.TrimSpace(a.Pin.Reason) == "" {
+		return true
+	}
+	return len(s.AllowedMachines) > 0 && strings.TrimSpace(s.RequirementReasons["allowed_machines"]) == ""
+}
+
+type spell struct {
+	machine, slot string
+	start         time.Time
+	hours         float64
+	defect        bool
+}
+
+// idleSpells measures each slot the latest plan lists idle beside a ready
+// job: the spell began when both were true, the later of the job starting
+// to wait and the slot's last attempt ending. A slot listed for several
+// jobs counts once, as a defect if any listing is one.
+func idleSpells(v contract.View) []spell {
+	byID := map[string]contract.Job{}
+	for _, j := range v.Jobs {
+		byID[j.ID] = j
+	}
+	var out []spell
+	for _, s := range v.Plan.Idle {
+		start := cmp.Or(byID[s.Job].WaitingSince, byID[s.Job].Queued, v.Plan.At)
+		for _, j := range v.Jobs {
+			if j.Machine == s.Machine && j.FinishedAt != nil && j.FinishedAt.After(start) && (s.Slot == "cpu" || slices.Contains(j.AllocatedDevices, s.Slot)) {
+				start = *j.FinishedAt
+			}
+		}
+		hours := max(0, v.At.Sub(start).Hours())
+		i := slices.IndexFunc(out, func(o spell) bool { return o.machine == s.Machine && o.slot == s.Slot })
+		if i < 0 {
+			out = append(out, spell{machine: s.Machine, slot: s.Slot, start: start, hours: hours, defect: !s.Legitimate})
+			continue
+		}
+		if hours > out[i].hours {
+			out[i].hours, out[i].start = hours, start
+		}
+		out[i].defect = out[i].defect || !s.Legitimate
+	}
+	return out
+}
+
+// busyShare is MY-52's third number over busyWindow: device time busy with
+// non-production attempts over device time production didn't use.
+func busyShare(v contract.View) float64 {
+	from := v.At.Add(-busyWindow)
+	devices := 0
+	for _, m := range v.Machines {
+		devices += len(m.Inventory.Devices)
+	}
+	var prod, other float64
+	for _, j := range v.Jobs {
+		if j.StartedAt == nil || len(j.AllocatedDevices) == 0 {
+			continue
+		}
+		end := v.At
+		if j.FinishedAt != nil {
+			end = *j.FinishedAt
+		}
+		start := *j.StartedAt
+		if start.Before(from) {
+			start = from
+		}
+		busy := max(0, end.Sub(start).Hours()) * float64(len(j.AllocatedDevices))
+		if class(j.Spec) == "production" {
+			prod += busy
+		} else {
+			other += busy
+		}
+	}
+	free := float64(devices)*busyWindow.Hours() - prod
+	if free <= 0 {
+		return 0
+	}
+	return min(1, other/free)
+}
+
+// ---- alerts ---------------------------------------------------------------
+
+// Alerts is the view's health: the queue's own alerts plus those derived
+// here, one per code and machine: a silent machine, a defect idle slot that
+// survived a pass after the machine's fresh check-in, an unreachable NAS
+// root, device faults and repeated host faults.
+func Alerts(v contract.View) []contract.Alert {
+	out := slices.Clone(v.Alerts)
+	add := func(a contract.Alert) {
+		if !slices.ContainsFunc(out, func(o contract.Alert) bool { return o.Code == a.Code && o.Machine == a.Machine }) {
+			out = append(out, a)
+		}
+	}
+	machines := map[string]contract.MachineView{}
+	for _, m := range v.Machines {
+		machines[m.ID] = m
+		if m.Silent && m.Off == "" {
+			add(contract.Alert{Code: "machine_silent", Owner: contract.OwnerOperator, Machine: m.ID, Since: m.Sample.At,
+				Text: m.ID + " missed its check-ins since " + m.Sample.At.UTC().Format(time.RFC3339)})
+		}
+		for _, d := range m.Inventory.Devices {
+			if d.Fault != "" {
+				add(contract.Alert{Code: "device_fault", Owner: contract.OwnerOperator, Machine: m.ID, Since: m.Sample.At,
+					Text: m.ID + " quarantined " + d.ID + ": " + d.Fault})
+			}
+		}
+	}
+	for _, s := range idleSpells(v) {
+		m, ok := machines[s.machine]
+		if s.defect && ok && m.Fresh && m.Sample.At.After(s.start) && !v.Plan.At.Before(m.Sample.At) {
+			add(contract.Alert{Code: "idle_while_waiting", Owner: contract.OwnerMycelium, Machine: s.machine, Since: s.start,
+				Text: s.machine + " left " + s.slot + " idle while ready work waited, after a fresh check-in"})
+		}
+	}
+	var storage *contract.Alert
+	byID := map[string]contract.Job{}
+	for _, j := range v.Jobs {
+		byID[j.ID] = j
+	}
+	for _, id := range slices.Sorted(maps.Keys(v.Plan.Reasons)) {
+		if v.Plan.Reasons[id].Code != contract.ReasonStorageDown {
+			continue
+		}
+		since := byID[id].WaitingSince
+		if storage == nil {
+			storage = &contract.Alert{Code: "storage_unavailable", Owner: contract.OwnerOperator, Since: since}
+		}
+		if since.Before(storage.Since) {
+			storage.Since = since
+		}
+		storage.Text = "a declared NAS root is unreachable; work that needs it waits"
+	}
+	if storage != nil {
+		add(*storage)
+	}
+	faults := map[string][]time.Time{}
+	for _, j := range v.Jobs {
+		if j.ExecutionCause != nil && j.ExecutionCause.Class == string(contract.OutcomeHostFault) && j.Machine != "" && j.FinishedAt != nil {
+			faults[j.Machine] = append(faults[j.Machine], *j.FinishedAt)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(faults)) {
+		if at := faults[id]; len(at) >= 2 {
+			add(contract.Alert{Code: "host_faults", Owner: contract.OwnerOperator, Machine: id, Since: slices.MinFunc(at, time.Time.Compare),
+				Text: id + " ended " + strconv.Itoa(len(at)) + " retained jobs with host faults"})
+		}
+	}
+	slices.SortStableFunc(out, func(a, b contract.Alert) int {
+		return cmp.Or(cmp.Compare(ownerRank(a.Owner), ownerRank(b.Owner)), a.Since.Compare(b.Since), strings.Compare(a.Machine, b.Machine))
+	})
+	return out
+}
+
+func ownerRank(o contract.Owner) int {
+	if o == contract.OwnerMycelium {
+		return 1
+	}
+	return 0
+}
+
+// ---- GET /api/status ------------------------------------------------------
+
+// statusQuery is a parsed status query.
+type statusQuery struct {
+	sections []string // nil = the whole compact document
+	jobs     string   // active | recent | all
+	project  string
+	since    time.Time
+	limit    int
+	before   string
+	full     bool
+}
+
+var sectionNames = []string{"jobs", "machines", "health", "alerts", "work", "idle", "storage", "usage", "diagnostics"}
+
+func parseStatusQuery(q url.Values) (statusQuery, error) {
+	bad := refusal(http.StatusBadRequest, "status_query_invalid")
+	o := statusQuery{jobs: cmp.Or(q.Get("jobs"), "active"), project: q.Get("project"), before: q.Get("before")}
+	if !slices.Contains([]string{"active", "recent", "all"}, o.jobs) {
+		return o, bad
+	}
+	if v := q.Get("view"); v != "" && v != "snapshot" {
+		return o, bad
+	}
+	for _, s := range strings.Split(q.Get("sections"), ",") {
+		if s == "" {
+			continue
+		}
+		if !slices.Contains(sectionNames, s) {
+			return o, bad
+		}
+		o.sections = append(o.sections, s)
+	}
+	if s := q.Get("limit"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 {
+			return o, bad
+		}
+		o.limit = n
+	}
+	if s := q.Get("since"); s != "" {
+		t, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return o, bad
+		}
+		o.since = t
+	}
+	if s := q.Get("detail"); s != "" {
+		if s != "full" {
+			return o, bad
+		}
+		o.full = true
+		if q.Get("jobs") == "" {
+			o.jobs = "all"
+		}
+	}
+	return o, nil
+}
+
+func (o statusQuery) wants(names ...string) bool {
+	if o.sections == nil || o.full {
+		return true
+	}
+	return slices.ContainsFunc(o.sections, func(s string) bool { return slices.Contains(names, s) })
+}
+
+// statusDoc is the status reply: the compact document, plus the idle slots
+// for sections=idle, the job page for paged selections, and the plan and
+// machine detail for detail=full.
+type statusDoc struct {
+	contract.CompactStatus
+	Idle     *idleSection   `json:"idle,omitempty"`
+	JobsPage *jobsPage      `json:"jobs_page,omitempty"`
+	Plan     *planDetail    `json:"plan,omitempty"`
+	Detailed []machineFully `json:"machines,omitempty"`
+}
+
+type idleSection struct {
+	Slots []idleSlot `json:"slots"`
+}
+
+type idleSlot struct {
+	Machine    string    `json:"machine"`
+	Slot       string    `json:"slot"`
+	Job        string    `json:"job"`
+	Code       string    `json:"code"`
+	Legitimate bool      `json:"legitimate"`
+	Since      time.Time `json:"since"`
+	Hours      float64   `json:"hours"`
+}
+
+type jobsPage struct {
+	NextBefore string `json:"next_before,omitempty"`
+}
+
+type planDetail struct {
+	At      time.Time                  `json:"at"`
+	Ranked  []string                   `json:"ranked"`
+	Reasons map[string]contract.Reason `json:"reasons"`
+	Starts  []contract.Start           `json:"starts"`
+	Stops   []contract.Stop            `json:"stops"`
+	Fences  []contract.Fence           `json:"fences"`
+}
+
+type machineFully struct {
+	ID         string                    `json:"id"`
+	Session    string                    `json:"session"`
+	Role       string                    `json:"role,omitempty"`
+	Fresh      bool                      `json:"fresh"`
+	Silent     bool                      `json:"silent"`
+	Lending    bool                      `json:"lending"`
+	Inventory  contract.Inventory        `json:"inventory"`
+	Sample     contract.Sample           `json:"sample"`
+	Running    []contract.RunningAttempt `json:"running,omitempty"`
+	DevicesOff map[string]string         `json:"devices_off,omitempty"`
+}
+
+func (s *server) document(v contract.View, o statusQuery) statusDoc {
+	doc := statusDoc{CompactStatus: Status(v, s.o.Local)}
+	doc.Release = s.o.Release
+	if o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != "" {
+		doc.Jobs, doc.Paused, doc.JobsPage = selectJobs(v, o)
+	}
+	if !o.wants("jobs") {
+		doc.Jobs, doc.Paused = nil, nil
+	}
+	if !o.wants("machines", "storage") {
+		doc.Machines, doc.Hosts = nil, nil
+	}
+	if !o.wants("health", "alerts", "diagnostics") {
+		doc.Alerts = nil
+	}
+	if !o.wants("work", "usage", "idle") {
+		doc.Counts, doc.Numbers = nil, contract.FleetNumbers{}
+	}
+	if o.wants("idle") && (o.full || o.sections != nil) {
+		doc.Idle = idleOf(v)
+	}
+	if o.full {
+		doc.Plan = &planDetail{At: v.Plan.At, Ranked: v.Plan.Ranked, Reasons: v.Plan.Reasons, Starts: v.Plan.Starts, Stops: v.Plan.Stops, Fences: v.Plan.Fences}
+		for _, m := range v.Machines {
+			doc.Detailed = append(doc.Detailed, machineFully{ID: m.ID, Session: m.Session, Role: m.Role, Fresh: m.Fresh, Silent: m.Silent,
+				Lending: m.Lending, Inventory: m.Inventory, Sample: m.Sample, Running: m.Running, DevicesOff: m.DevicesOff})
+		}
+	}
+	return doc
+}
+
+func idleOf(v contract.View) *idleSection {
+	spells := idleSpells(v)
+	out := &idleSection{Slots: []idleSlot{}}
+	for _, s := range v.Plan.Idle {
+		i := slices.IndexFunc(spells, func(p spell) bool { return p.machine == s.Machine && p.slot == s.Slot })
+		out.Slots = append(out.Slots, idleSlot{Machine: s.Machine, Slot: s.Slot, Job: s.Job, Code: s.Code, Legitimate: s.Legitimate, Since: spells[i].start, Hours: spells[i].hours})
+	}
+	return out
+}
+
+// selectJobs pages the view's jobs for jobs=, project=, since=, limit= and
+// before= (newest first; before is the last ID of the previous page).
+func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.CompactJob, page *jobsPage) {
+	var picked []contract.Job
+	for _, j := range v.Jobs {
+		terminal := j.State.Terminal()
+		if (o.jobs == "active" && terminal) || (o.project != "" && j.Spec.Project != o.project) || (!o.since.IsZero() && j.Queued.Before(o.since)) {
+			continue
+		}
+		picked = append(picked, j)
+	}
+	slices.SortStableFunc(picked, func(a, b contract.Job) int {
+		return cmp.Or(b.Queued.Compare(a.Queued), strings.Compare(a.ID, b.ID))
+	})
+	if o.before != "" {
+		if i := slices.IndexFunc(picked, func(j contract.Job) bool { return j.ID == o.before }); i >= 0 {
+			picked = picked[i+1:]
+		}
+	}
+	if o.limit > 0 && len(picked) > o.limit {
+		picked = picked[:o.limit]
+		page = &jobsPage{NextBefore: picked[len(picked)-1].ID}
+	}
+	for _, j := range picked {
+		if j.State == contract.StatePaused {
+			paused = append(paused, compactJob(v, j))
+		} else {
+			jobs = append(jobs, compactJob(v, j))
+		}
+	}
+	return jobs, paused, page
+}
+
+func (s *server) status(w http.ResponseWriter, r *http.Request) {
+	o, err := parseStatusQuery(r.URL.Query())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	v, err := s.q.View(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	data, err := json.Marshal(s.document(v, o))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Add("Vary", "Accept-Encoding")
+	w.Header().Set("Content-Type", "application/json")
+	for _, enc := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		if strings.EqualFold(strings.TrimSpace(strings.SplitN(enc, ";", 2)[0]), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			z := gzip.NewWriter(w)
+			_, _ = z.Write(data)
+			_ = z.Close()
+			return
+		}
+	}
+	_, _ = w.Write(data)
+}
