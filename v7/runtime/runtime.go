@@ -21,7 +21,6 @@ package runtime
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -146,7 +145,18 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		g.close()
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	// The supervisor sends this process the exit on its own pipe, so a disk
+	// too full for its record file never hides the command's exit from us.
+	exitR, exitW, err := os.Pipe()
+	if err != nil {
+		g.close()
+		return nil, err
+	}
+	cmd.ExtraFiles = []*os.File{exitW}
+	err = cmd.Start()
+	exitW.Close()
+	if err != nil {
+		exitR.Close()
 		g.close()
 		return nil, fmt.Errorf("runtime: start supervisor: %w", err)
 	}
@@ -155,6 +165,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		hold.Close()
 		cmd.Process.Kill()
 		cmd.Wait()
+		exitR.Close()
 		g.close()
 		return nil, err
 	}
@@ -163,6 +174,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return abort(fmt.Errorf("runtime: supervisor identity: %w", err))
 	}
 	proc := newProcess(r.host, p, g, cmd.Process.Pid, birth)
+	proc.exits = exitR
 	if s.Record != nil {
 		if err := s.Record(proc.Custody()); err != nil {
 			return abort(fmt.Errorf("runtime: record custody: %w", err))
@@ -186,9 +198,11 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 
 // Adopt reattaches to a tree a previous worker process started; from counts
 // the bytes of this tree's own output that logs already holds. The leader
-// must be the same process (PID and birth identity); a reused PID is
-// refused. A tree whose supervisor already exited is adopted when its exit
-// record exists, so the result is not lost.
+// must be the same process (PID and birth identity) to be waited for or
+// signalled; a reused PID never is. A tree whose supervisor is gone ends
+// at once with the exit its record holds, or as the host's fault
+// (contract.CauseExitUnknown) when there is none, so its files and its
+// result are never discarded as if the job had not run.
 func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, from int64) (contract.Process, error) {
 	if err := r.init(); err != nil {
 		return nil, err
@@ -209,13 +223,6 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err != nil {
 		return nil, err
 	}
-	if !alive {
-		if _, err := os.Stat(exitPath(c.Dirs.Root)); err != nil {
-			g.kill()
-			g.close()
-			return nil, fmt.Errorf("runtime: adopt %s/%d: %w", c.Ref.Job, c.Ref.Attempt, ErrGone)
-		}
-	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
 	if logs != nil {
 		// Done waits for the tail: whoever reads the exit next flushes and
@@ -234,10 +241,6 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	})
 	return proc, nil
 }
-
-// ErrGone means the attempt's supervisor is gone (or its PID now belongs to
-// another process) and it left no exit record.
-var ErrGone = errors.New("attempt tree is gone with no recorded exit")
 
 func planPath(root string) string    { return filepath.Join(root, ".myce-plan.json") }
 func exitPath(root string) string    { return filepath.Join(root, ".myce-exit.json") }

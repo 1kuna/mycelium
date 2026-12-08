@@ -151,8 +151,8 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,
-			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib, Contained: true}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
-			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, FloorBytes: 40 * gib}},
+			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib, Contained: true}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
+			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, FloorBytes: 40 * gib}},
 			Attempts: []contract.AttemptReading{{Ref: held.Ref, Footprint: held.Expected, HighWater: held.Expected, Clean: true}}}}
 	p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
 	if len(p.Starts) != 1 || p.Starts[0].Job != "prod" || len(p.Stops) != 0 {
@@ -799,6 +799,85 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 	h.api.mu.Unlock()
 	if got != "one\ntwo\n" {
 		t.Fatalf("logs %q", got)
+	}
+}
+
+// A final save the worker can't stage on its own disk costs the save, not
+// the result: the successful command's outputs are still delivered, at once.
+func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		spoil func(dir string) error
+	}{
+		{"the folder refuses new files", func(dir string) error { return os.Chmod(dir, 0o500) }},
+		{"the staging name is taken", func(dir string) error {
+			return os.MkdirAll(filepath.Join(dir, contract.CheckpointSending, "x"), 0o700)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
+				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+			}
+			h.restart()
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			spec := h.runner.spec(0)
+			dir := spec.Dirs.Checkpoint
+			state := []byte(`{"step": 3}`)
+			os.MkdirAll(filepath.Join(dir, "generation-3"), 0o700)
+			os.WriteFile(filepath.Join(dir, "generation-3", "state.json"), state, 0o600)
+			marker := fmt.Sprintf(`{"protocol":%q,"myce_checkpoint":{"generation":3,"files":{"generation-3/state.json":{"sha256":%q,"size_bytes":%d}}}}`,
+				contract.CheckpointProtocolFiles, h.xfer.ref(string(state)).SHA256, len(state))
+			os.WriteFile(filepath.Join(dir, contract.CheckpointMarker), []byte(marker), 0o600)
+			os.WriteFile(filepath.Join(spec.Dirs.Work, "r.txt"), []byte("hi\n"), 0o600)
+			if err := c.spoil(dir); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(dir, 0o700) })
+			h.runner.proc(0).exit(contract.Exit{Code: 0})
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			if res, _ := h.api.result(); !res.Success || res.Outputs["r.txt"].SizeBytes != 3 {
+				t.Fatalf("result %+v", res)
+			}
+		})
+	}
+}
+
+// A tree whose exit Mycelium lost (contract.CauseExitUnknown) settles as the
+// host's fault, never the command's: the queue requeues it without blame,
+// and its folder, with what the command wrote, stays until the worker
+// restarts.
+func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Outputs = map[string]string{"r.txt": "r.txt"}
+		l.KeepOnFailure = []contract.KeepFile{{Path: "r.txt"}}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	spec := h.runner.spec(0)
+	out := filepath.Join(spec.Dirs.Work, "r.txt")
+	os.WriteFile(out, []byte("hi\n"), 0o600)
+	h.runner.proc(0).exit(contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	res, _ := h.api.result()
+	if res.Success || res.Outcome != contract.OutcomeHostFault || res.Cause == nil || res.Cause.Code != contract.CauseExitUnknown || res.ExitCode != nil || res.Kept != nil {
+		t.Fatalf("result %+v cause %+v", res, res.Cause)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseReleased), false)
+	if _, err := os.Stat(out); err != nil {
+		t.Fatalf("the attempt's files were removed: %v", err)
+	}
+	if _, err := os.Stat(recordPath(h.root, ref1)); !os.IsNotExist(err) {
+		t.Fatal("custody record left")
+	}
+	h.restart()
+	if _, err := os.Stat(spec.Dirs.Root); !os.IsNotExist(err) {
+		t.Fatal("the kept folder outlived a worker restart")
 	}
 }
 

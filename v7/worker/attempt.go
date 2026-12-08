@@ -425,9 +425,18 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		if !w.awaitBound(a.ctx) {
 			return nil
 		}
-		if err := w.retry(a, func() error { return a.pub.Final(a.ctx) }); err != nil {
+		// Only the queue's refusal ends the attempt here. A local failure (a
+		// disk too full to stage the marker, a generation the job left
+		// invalid) costs the save, not the result: the next attempt resumes
+		// from the last accepted generation.
+		err := w.retry(a, func() error { return a.pub.Final(a.ctx) })
+		switch {
+		case err == nil:
+		case refused(err) || a.ctx.Err() != nil:
 			w.giveUp(a, "final checkpoint", err)
 			return nil
+		default:
+			log.Printf("worker: %v: final checkpoint: %v; sending the result", a.ref, err)
 		}
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
@@ -635,8 +644,11 @@ func retryable(err error) bool {
 	if errors.As(err, &api) {
 		return api.Status == 0 || api.Status >= 500 || api.Status == 408 || api.Status == 429
 	}
+	// A local file error is an open, write or sync (PathError) or a rename
+	// (LinkError).
 	var pe *fs.PathError
-	return !errors.As(err, &pe)
+	var le *os.LinkError
+	return !errors.As(err, &pe) && !errors.As(err, &le)
 }
 
 // giveUp lets go of an attempt the queue no longer owns (stale) or refused
@@ -651,6 +663,13 @@ func (w *worker) giveUp(a *attempt, step string, err error) {
 	w.mu.Unlock()
 }
 
+// keepFiles: the attempt's exit was lost (contract.CauseExitUnknown), so
+// the command may have finished its work. Its folder stays for recovery
+// until the next worker start sweeps it (recover).
+func keepFiles(res *contract.AttemptResult) bool {
+	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
+}
+
 // end cleans the attempt after its tree is gone and its result settled or
 // refused: directories, logs and custody record. A released attempt is
 // reported once more as released; anything else is forgotten at once.
@@ -663,7 +682,14 @@ func (w *worker) end(a *attempt) {
 		a.spool.close()
 		a.spool.send.Unlock()
 	}
-	if a.dirs.Root != "" {
+	w.mu.Lock()
+	keep := keepFiles(a.rec.Result)
+	w.mu.Unlock()
+	switch {
+	case a.dirs.Root == "":
+	case keep:
+		log.Printf("worker: %v: exit unknown; keeping %s until the worker restarts", a.ref, a.dirs.Root)
+	default:
 		if err := os.RemoveAll(a.dirs.Root); err != nil {
 			log.Printf("worker: %v: clean: %v", a.ref, err)
 		}

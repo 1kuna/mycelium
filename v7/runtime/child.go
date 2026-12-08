@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +35,7 @@ func RunChild() {
 	code := 0
 	switch os.Args[2] {
 	case "supervise":
-		code, err = supervise(os.Args[3])
+		code = supervise(os.Args[3])
 	case "launch":
 		code, err = launch(os.Args[3])
 	case "confine":
@@ -81,38 +82,68 @@ const (
 	faultSidecar  = "sidecar_failed"      // a sidecar didn't start, wasn't ready, or exited first: the job's
 	faultCommand  = "command_not_started" // the main command couldn't be executed: the job's
 	faultLauncher = "launcher_failed"     // the confined launcher ended without a status: the host's
+	faultSuper    = "supervisor_failed"   // the supervisor could not set the attempt up: the host's
 )
 
 // supervise runs outside the confinement as the session leader. It keeps the
 // log file, relays the save request, and records the exit for the worker,
-// which may have restarted meanwhile.
-func supervise(path string) (int, error) {
+// which may have restarted meanwhile. Every way it ends records an exit:
+// the launcher's report of the command, or the host's fault.
+func supervise(path string) int {
+	// fd 3 carries the exit to the worker that started this tree, so a full
+	// or unwritable disk never hides it from that worker. After a worker
+	// restart nobody reads it, and the record file is what the next one reads.
+	syscall.CloseOnExec(3)
+	exits := os.NewFile(3, "exit")
+	var record *os.File
+	finish := func(rec exitRecord) int {
+		rec.At = time.Now()
+		data, _ := json.Marshal(rec)
+		exits.Write(append(data, '\n'))
+		exits.Close()
+		if record != nil {
+			if err := writeReserved(record, data); err != nil {
+				fmt.Fprintln(os.Stdout, "mycelium runtime: record the exit:", err)
+			}
+			record.Close()
+		}
+		return rec.Code
+	}
+	fault := func(err error) int {
+		fmt.Fprintln(os.Stdout, "mycelium runtime:", err) // the attempt's log stream
+		return finish(exitRecord{Code: 125, Cause: err.Error(), Fault: faultSuper})
+	}
 	// Nothing of the job runs before the worker has recorded this tree's
 	// custody: without it a restarted worker could not adopt or end it.
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	if line != goAhead {
-		return 125, errors.New("the worker ended before it recorded the attempt")
+		return fault(errors.New("the worker ended before it recorded the attempt"))
 	}
 	p, err := readPlan(path)
 	if err != nil {
-		return 125, err
+		return fault(err)
+	}
+	// The record's room is taken before the job runs, so a job that fills
+	// the disk can't take it: the exit is later written over it in place.
+	if record, err = reserveRecord(exitPath(p.Dirs.Root)); err != nil {
+		return fault(fmt.Errorf("reserve the exit record: %w", err))
 	}
 	log, err := os.OpenFile(logPath(p.Dirs.Root), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return 125, err
+		return fault(err)
 	}
 	defer log.Close()
 	outR, outW, err := os.Pipe()
 	if err != nil {
-		return 125, err
+		return fault(err)
 	}
 	statusR, statusW, err := os.Pipe()
 	if err != nil {
-		return 125, err
+		return fault(err)
 	}
 	argv, err := confineArgv(p, []string{p.Exe, childArg, "launch", path})
 	if err != nil {
-		return 125, err
+		return fault(err)
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{} // members get theirs from the plan, inside the confinement
@@ -121,7 +152,7 @@ func supervise(path string) (int, error) {
 	cmd.ExtraFiles = []*os.File{statusW}
 	ctl, err := cmd.StdinPipe()
 	if err != nil {
-		return 125, err
+		return fault(err)
 	}
 	terms := make(chan os.Signal, 1)
 	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -130,12 +161,12 @@ func supervise(path string) (int, error) {
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	if p.Nice {
 		if err := setBackground(os.Getpid(), true); err != nil {
-			return 125, err
+			return fault(err)
 		}
 	}
 	track(p)
 	if err := cmd.Start(); err != nil {
-		return 125, err
+		return fault(err)
 	}
 	outW.Close()
 	statusW.Close()
@@ -162,6 +193,7 @@ func supervise(path string) (int, error) {
 		}
 	}()
 	var st launchStatus
+	var started *time.Time
 	ended := false
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
@@ -169,7 +201,9 @@ func supervise(path string) (int, error) {
 		switch {
 		case json.Unmarshal(lines.Bytes(), &line) != nil:
 		case line.Started != nil:
-			// The worker reports this moment as the command's start.
+			// The worker reports this moment as the command's start. The exit
+			// record carries it too, for a worker that couldn't read this file.
+			started = line.Started
 			if err := writeFileAtomic(startedPath(p.Dirs.Root), []byte(line.Started.Format(time.RFC3339Nano))); err != nil {
 				fmt.Fprintln(os.Stdout, "mycelium runtime: record the command's start:", err)
 			}
@@ -178,7 +212,7 @@ func supervise(path string) (int, error) {
 		}
 	}
 	waitErr := cmd.Wait()
-	rec := exitRecord{At: time.Now()}
+	rec := exitRecord{Started: started}
 	if ended {
 		rec.Code, rec.Signaled, rec.Cause, rec.Fault = st.Code, st.Signaled, st.Cause, st.Fault
 	} else {
@@ -191,11 +225,43 @@ func supervise(path string) (int, error) {
 	// the launcher cannot keep the record from being written.
 	outR.SetReadDeadline(time.Now().Add(time.Second))
 	<-copied
-	data, _ := json.Marshal(rec)
-	if err := writeFileAtomic(exitPath(p.Dirs.Root), data); err != nil {
-		return 125, err
+	return finish(rec)
+}
+
+// recordRoom is the room reserved for the exit record: far more than any
+// record takes.
+const recordRoom = 4096
+
+// reserveRecord creates the exit record file holding a pending record
+// padded to recordRoom, and keeps it open for writeReserved.
+func reserveRecord(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
 	}
-	return rec.Code, nil
+	data, _ := json.Marshal(exitRecord{Pending: true})
+	if err := writeReserved(f, data); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// writeReserved writes a record over the reserved room in place, padded
+// with spaces (JSON allows them). An overwrite of blocks already held needs
+// no free space where the filesystem writes in place (ext4, xfs, APFS for an
+// unshared file); a full copy-on-write filesystem can still refuse it, and
+// then only the worker that started the tree learns the exit.
+func writeReserved(f *os.File, data []byte) error {
+	if len(data) < recordRoom {
+		data = append(data, bytes.Repeat([]byte(" "), recordRoom-len(data))...)
+	}
+	_, err := f.WriteAt(data, 0)
+	return err
 }
 
 // sidecarGrace bounds how long a sidecar may flush after TERM once main has
