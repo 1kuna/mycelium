@@ -434,19 +434,30 @@ phase_install() {
 		for r in queue worker; do
 			case " $(roles "$h") " in *" $r "*) ;; *) continue ;; esac
 			on "$h" "r=$r"'
-svc_active "$r" && { echo "the r6.77 $r is still running" >&2; exit 1; }
 B=$S/r6.77/$r
 [ -d "$B" ] || { echo "$r: the stop phase has not stopped it" >&2; exit 1; }
-if [ ! -f "$B/kept" ]; then # first attempt: keep the r6.77 files, never those of a half-installed v7
-	[ -n "$(field "$M/$r/config.json" state_dir)" ] || { echo "$r: config is not an r6.77 config and no copy is kept" >&2; exit 1; }
-	rm -f "$B/absent"
-	for f in $KEEP; do if [ -e "$M/$r/$f" ]; then cp -p "$M/$r/$f" "$B/$f"; else echo "$f" >> "$B/absent"; fi; done
-	u=$(unitfile "$r"); [ ! -f "$u" ] || cp -p "$u" "$B/unit"
-	: > "$B/kept"
+# A rerun after a partial install finds the roles it already installed
+# running v7: the installer writes the staged binary byte for byte and then
+# a v7 config (no state_dir), and starts the service.
+if [ -f "$B/kept" ] && [ -z "$(field "$M/$r/config.json" state_dir)" ] && cmp -s "$S/myce" "$M/$r/myce" && svc_active "$r"; then
+	echo "$r: already runs the staged v7 install"
+else
+	if svc_active "$r"; then
+		if [ -n "$(field "$M/$r/config.json" state_dir)" ]; then echo "the r6.77 $r is still running" >&2
+		else echo "$r: a v7 build other than the staged one is running" >&2; fi
+		exit 1
+	fi
+	if [ ! -f "$B/kept" ]; then # first attempt: keep the r6.77 files, never those of a half-installed v7
+		[ -n "$(field "$M/$r/config.json" state_dir)" ] || { echo "$r: config is not an r6.77 config and no copy is kept" >&2; exit 1; }
+		rm -f "$B/absent"
+		for f in $KEEP; do if [ -e "$M/$r/$f" ]; then cp -p "$M/$r/$f" "$B/$f"; else echo "$f" >> "$B/absent"; fi; done
+		u=$(unitfile "$r"); [ ! -f "$u" ] || cp -p "$u" "$B/unit"
+		: > "$B/kept"
+	fi
+	root=""; [ "$(kind)" = process ] && root="--root /"
+	eval "\"\$S/myce\" install \"\$r\" $root $(carried "$r" "$B/config.json")"
+	if [ "$(kind)" = process ]; then printf "exec \"%s\" %s --config \"%s\"\n" "$M/$r/myce" "$( [ $r = queue ] && echo queue || echo join )" "$M/$r/config.json" > "$M/$r/run.sh"; svc_start "$r"; fi
 fi
-root=""; [ "$(kind)" = process ] && root="--root /"
-eval "\"\$S/myce\" install \"\$r\" $root $(carried "$r" "$B/config.json")"
-if [ "$(kind)" = process ]; then printf "exec \"%s\" %s --config \"%s\"\n" "$M/$r/myce" "$( [ $r = queue ] && echo queue || echo join )" "$M/$r/config.json" > "$M/$r/run.sh"; svc_start "$r"; fi
 # The consumer CLI on this account follows the installed release.
 l=$HOME/.local/bin/myce
 if [ "$r" = worker ] && [ -L "$l" ]; then

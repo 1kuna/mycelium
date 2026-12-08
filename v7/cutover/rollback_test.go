@@ -167,6 +167,120 @@ SVC_b=process
 	}
 }
 
+// The cutover script's install rerun on a process-mode fixture: the queue
+// and a worker on one host, a worker on the other. The first install
+// installs the queue and the first worker, and the second host's worker
+// install fails once. The runbook says to fix the cause and rerun install:
+// the rerun must skip the roles already running the staged v7 build, leave
+// them running, and install the worker that failed.
+func TestInstallRerunFinishesAPartialInstall(t *testing.T) {
+	for _, tool := range []string{"bash", "python3", "pgrep", "pkill", "cmp"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	t.Parallel()
+	root := t.TempDir()
+	t.Cleanup(func() { exec.Command("pkill", "-KILL", "-f", root).Run() })
+	script, _ := filepath.Abs("../../scripts/v7-cutover.sh")
+	home := func(h string) string { return filepath.Join(root, h) }
+	dir := func(h, r string) string { return filepath.Join(home(h), ".local/share/mycelium", r) }
+	write := func(path, data string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := "queue|join) trap 'exit 0' TERM; while :; do sleep 0.1; done ;;\n"
+	// The staged v7 installer, as the real one behaves in process mode: it
+	// writes itself at the role's binary path, then a v7 config. A host
+	// with fail-once in its home fails its first install.
+	installer := "#!/bin/sh\nM=$HOME/.local/share/mycelium\ncase $1 in\n" + service +
+		"install) if [ -e \"$HOME/fail-once\" ]; then rm \"$HOME/fail-once\"; echo \"$2 install failed\" >&2; exit 1; fi\n" +
+		"\tcp \"$0\" \"$M/$2/myce.new\" && mv \"$M/$2/myce.new\" \"$M/$2/myce\"\n" +
+		"\tprintf '{\"role\":\"%s\"}' \"$2\" > \"$M/$2/config.json\" ;;\nesac\n"
+	roles := map[string][]string{"a": {"queue", "worker"}, "b": {"worker"}}
+	for h, rs := range roles {
+		write(filepath.Join(home(h), ".local/share/mycelium/.v7-cutover/myce"), installer, 0o700)
+		for _, r := range rs {
+			d := dir(h, r)
+			write(d+"/config.json", fmt.Sprintf(`{"state_dir":"state","role":%q,"host_id":"host-%s"}`, r, h), 0o600)
+			write(d+"/myce", "#!/bin/sh\n# r6.77\ncase $1 in\n"+service+"esac\n", 0o700)
+			cmd := map[string]string{"queue": "queue", "worker": "join"}[r]
+			write(d+"/run.sh", fmt.Sprintf("exec %q %s --config %q\n", d+"/myce", cmd, d+"/config.json"), 0o600)
+			sh := `(cd "$1" && exec sh ./run.sh) </dev/null >>"$1/service.log" 2>&1 &`
+			if out, err := exec.Command("sh", "-c", sh, "sh", d).CombinedOutput(); err != nil {
+				t.Fatalf("start %s %s: %v %s", h, r, err, out)
+			}
+		}
+	}
+	write(home("b")+"/fail-once", "", 0o600)
+	pid := func(h, r string) string {
+		out, _ := exec.Command("pgrep", "-f", dir(h, r)+"/myce (queue|join)").Output()
+		return strings.TrimSpace(string(out))
+	}
+	isV7 := func(h, r string) bool {
+		data, _ := os.ReadFile(dir(h, r) + "/config.json")
+		return !strings.Contains(string(data), "state_dir")
+	}
+	for h, rs := range roles {
+		for _, r := range rs {
+			for i := 0; pid(h, r) == ""; i++ {
+				if i > 100 {
+					t.Fatalf("fixture %s %s did not start", h, r)
+				}
+				exec.Command("sleep", "0.05").Run()
+			}
+		}
+	}
+	config := filepath.Join(root, "config.sh")
+	write(config, fmt.Sprintf("WORK=%q\nR677_REF=r6.77\nQUEUE=a\nHOSTS=\"a b\"\nSH_a=\"env HOME='%s'\"\nROLES_a=\"queue worker\"\nSVC_a=process\nSH_b=\"env HOME='%s'\"\nROLES_b=\"worker\"\nSVC_b=process\n",
+		filepath.Join(root, "work"), home("a"), home("b")), 0o600)
+	run := func(phase string) (string, error) {
+		out, err := exec.Command("bash", script, config, phase).CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run("stop"); err != nil {
+		t.Fatalf("stop: %v\n%s", err, out)
+	}
+
+	out, err := run("install")
+	if err == nil || !strings.Contains(out, "worker install failed") {
+		t.Fatalf("the first install passed or failed elsewhere: %v\n%s", err, out)
+	}
+	if !isV7("a", "queue") || !isV7("a", "worker") || isV7("b", "worker") || pid("a", "queue") == "" || pid("b", "worker") != "" {
+		t.Fatalf("after the partial install: queue v7 %v, worker a v7 %v, worker b v7 %v\n%s", isV7("a", "queue"), isV7("a", "worker"), isV7("b", "worker"), out)
+	}
+	queuePID := pid("a", "queue")
+
+	out, err = run("install")
+	if err != nil {
+		t.Fatalf("the install rerun stopped: %v\n%s", err, out)
+	}
+	for _, want := range []string{"queue: already runs the staged v7 install", "worker: already runs the staged v7 install", "installed v7 worker on b"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("install rerun output lacks %q:\n%s", want, out)
+		}
+	}
+	for h, rs := range roles {
+		for _, r := range rs {
+			if !isV7(h, r) || pid(h, r) == "" {
+				t.Fatalf("%s %s after the rerun: v7 %v, running %v\n%s", h, r, isV7(h, r), pid(h, r) != "", out)
+			}
+		}
+	}
+	if pid("a", "queue") != queuePID {
+		t.Fatal("the rerun restarted the queue it had already installed")
+	}
+	// A third run is a no-op.
+	if out, err := run("install"); err != nil || strings.Count(out, "already runs the staged v7 install") != 3 {
+		t.Fatalf("a repeated install: %v\n%s", err, out)
+	}
+}
+
 // remoteLib is the script's REMOTE_LIB text: the shell functions every phase
 // runs on a host.
 func remoteLib(t *testing.T) string { return scriptLib(t, "REMOTE_LIB") }

@@ -466,6 +466,32 @@ func TestMakingRoomStopsOnlyWorkTheBeneficiaryCanUse(t *testing.T) {
 	}
 }
 
+// MY-30: making room picks the fewest stops across every card the
+// beneficiary can use. Two measured 8 GiB holders share cuda:0 and one
+// measured 16 GiB holder is on cuda:1; a 20 GiB production job can use
+// either card. Stop order takes the newer cuda:0 pair first, but stopping
+// the one cuda:1 holder is enough.
+func TestMakingRoomStopsTheFewestAcrossCards(t *testing.T) {
+	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	a0, b0, c1 := cardJob("a0", "cuda", 1, 2, 8, 8), cardJob("b0", "cuda", 1, 2, 8, 8), cardJob("c1", "cuda", 1, 2, 8, 16)
+	for _, j := range []*contract.JobView{&a0, &b0, &c1} {
+		known(j, "a", 0, time.Hour, time.Minute, 1)
+	}
+	run(&m, &c1, t0.Add(-2*time.Hour), "cuda:1")
+	run(&m, &a0, t0.Add(-time.Hour), "cuda:0")
+	run(&m, &b0, t0.Add(-time.Hour+time.Minute), "cuda:0")
+	prod := cardJob("prod", "cuda", 1, 2, 8, 20)
+	prod.Class = "production"
+	known(&prod, "a", 0, time.Hour, time.Minute, 1)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, a0, b0, c1, prod))
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "c1" || p.Stops[0].Cause != contract.StopPreempt {
+		t.Fatalf("stops %+v, want only c1", p.Stops)
+	}
+	if r := p.Reasons["prod"]; r.Code != contract.ReasonReleasing {
+		t.Fatalf("reason %+v", r)
+	}
+}
+
 // MY-30, MY-70: production shares a card a lower-tier attempt uses with
 // room to spare, and the grant is one the worker launches. Both attempts
 // carry measured card peaks, so neither holds the card whole; the start says
