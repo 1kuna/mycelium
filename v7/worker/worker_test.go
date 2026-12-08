@@ -708,16 +708,28 @@ func TestUpgradeRetriesOnlyTransientFailures(t *testing.T) {
 	}
 }
 
-// A restarted worker with no attempts names the session the queue holds, so
-// it takes over at once (seen live: an upgraded idle worker was refused as
-// a second worker and went silent).
-func TestRestartWithoutAttemptsNamesPreviousSession(t *testing.T) {
+// A restarted worker names the session the queue holds, with or without
+// attempts and however often it restarts, so it takes over at once (seen
+// live: an upgraded idle worker, and a twice-restarted one, were refused as
+// a second worker and reported silent).
+func TestRestartNamesTheSessionTheQueueHolds(t *testing.T) {
 	h := newHarness(t)
 	h.cycle()
-	old := h.w.session
+	held := h.w.session
 	h.restart()
 	h.cycle()
-	if got := h.api.last().PreviousSession; got != old {
-		t.Fatalf("previous session %q, want %q", got, old)
+	if got := h.api.last().PreviousSession; got != held {
+		t.Fatalf("previous session %q, want %q", got, held)
+	}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	held = h.w.session
+	h.runner.adopt[ref1] = h.runner.proc(0)
+	h.restart() // custody still names an older session
+	h.restart()
+	h.cycle()
+	if got := h.api.last().PreviousSession; got != held {
+		t.Fatalf("after two restarts: previous session %q, want %q", got, held)
 	}
 }

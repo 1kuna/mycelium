@@ -168,10 +168,10 @@ func (w *worker) start(ctx context.Context) error {
 	if err := w.recover(ctx); err != nil {
 		return err
 	}
-	if w.prevSession == "" {
-		if b, err := os.ReadFile(sessionPath(w.cfg.Node.StateRoot)); err == nil {
-			w.prevSession = string(b)
-		}
+	// The last session the queue accepted wins over the one custody
+	// records: a second restart before custody was rebound names it.
+	if b, err := os.ReadFile(sessionPath(w.cfg.Node.StateRoot)); err == nil && len(b) > 0 {
+		w.prevSession = string(b)
 	}
 	logs, stop := context.WithCancel(ctx)
 	w.stopLogs = stop
