@@ -93,20 +93,16 @@ func (q *Queue) release(j *store.Job) string {
 	return "not_applicable"
 }
 
-// ran reports whether a job or any of its pieces ever started. A live
-// fan-out's finished pieces are tallied in memory; a finished fan-out's
-// pieces are all finished, and only their rows remember them.
+// ran reports whether a job or any of its pieces ever started, from memory
+// and the job's own row: a live fan-out's finished pieces are tallied, its
+// live pieces are in memory, and a finished fan-out recorded the answer.
+// Caller holds q.mu.
 func (q *Queue) ran(j *store.Job) bool {
-	t, tallied := q.pieces[j.ID]
-	if j.Attempt > 0 || t.ran {
+	if j.Attempt > 0 || j.PiecesRan || q.pieces[j.ID].ran {
 		return true
 	}
 	for _, id := range j.Children {
-		c := q.jobs[id]
-		if c == nil && !tallied {
-			c = q.storedJob(id)
-		}
-		if c != nil && c.Attempt > 0 {
+		if c := q.jobs[id]; c != nil && c.Attempt > 0 {
 			return true
 		}
 	}

@@ -307,6 +307,64 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	}
 }
 
+// A finished fan-out's cancellation status says whether its machines were
+// released from the parent's own row: it reads no piece rows under the
+// queue lock, however many pieces it had. The piece rows are deleted here
+// to prove nothing reads them.
+func TestFinishedFanOutCancellationReadsNoPieceRows(t *testing.T) {
+	e := newEnv(t)
+	fan := func() contract.Job {
+		s := spec("split")
+		s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+		return e.submit(s)
+	}
+	forget := func(ids ...string) {
+		if _, err := e.q.db.Write(func(tx *store.Tx) error {
+			for _, id := range ids {
+				if err := tx.Delete(store.Jobs, id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := func(id string) string {
+		t.Helper()
+		j := e.job(id)
+		if j.State != contract.StateCancelled || j.Cancellation == nil || j.Cancellation.Release == nil {
+			t.Fatalf("%s: %+v", id, j)
+		}
+		return *j.Cancellation.Release
+	}
+
+	ran := fan()
+	r := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Cancel(e.ctx, ran.ID); err != nil {
+		t.Fatal(err)
+	}
+	forget(e.job(ran.ID).FanOut.Children...)
+	if got := release(ran.ID); got != "confirmed" {
+		t.Fatalf("a fan-out whose piece ran: release %s", got)
+	}
+
+	never := fan()
+	if _, err := e.q.Cancel(e.ctx, never.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := release(never.ID); got != "not_applicable" {
+		t.Fatalf("a fan-out cancelled before any piece started: release %s", got)
+	}
+	e.reopen()
+	if got := release(ran.ID); got != "confirmed" {
+		t.Fatalf("after reopening: release %s", got)
+	}
+}
+
 func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
 	e := newEnv(t)
 	prod := spec("p")
