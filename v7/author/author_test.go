@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -101,7 +102,7 @@ func TestCheck(t *testing.T) {
 }
 
 // An explicit key reused with different intent is refused locally (65);
-// RecordJob keeps the job and drops the staged uploads.
+// RecordJob keeps the job and drops the staged uploads; a repeat stages them again.
 func TestReceipts(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
@@ -125,9 +126,14 @@ func TestReceipts(t *testing.T) {
 	if _, err := os.Stat(sub.Source); !os.IsNotExist(err) {
 		t.Fatal("staged source kept after acceptance")
 	}
+	// A repeat after acceptance freezes the same spec and bytes again, so a
+	// queue that no longer knows the key can take the submission.
 	again, err := Entry(t.Context(), "", "", contract.Overrides{Key: "fixed"})
-	if err != nil || again.Source != "" || len(again.LocalInputs) != 0 || again.Spec.SubmissionKey != "fixed" {
+	if err != nil || len(again.LocalInputs) != 1 || !reflect.DeepEqual(again.Spec, sub.Spec) {
 		t.Fatalf("replay after acceptance: %+v %v", again, err)
+	}
+	if _, err := os.Stat(again.Source); err != nil {
+		t.Fatalf("replay after acceptance: source not staged: %v", err)
 	}
 	// A dirty checkout refuses a HEAD source.
 	os.WriteFile("untracked.txt", []byte("x"), 0644)
