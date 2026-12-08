@@ -102,21 +102,54 @@ class ReleaseBuildTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'version/commit mismatch'):
             r.metadata(path, 'v3.1.1', COMMIT, ('linux', 'arm64', '0'))
 
-    def test_fleet_cli_submits_literal_arguments_and_collects_entry_paths(self):
+    def release(self, failing=()):
+        """Run the one command with fake tools; gate jobs in failing end failed."""
         linux, _ = self.fixtures()
         def fleet_tools(*args, **kwargs):
+            result = self.run_tool(*args, **kwargs)
+            if args == ('myce', 'status', '--json'):
+                return json.dumps({'queue_release': {'version': 'v3.0.0-test', 'commit': 'f' * 40}})
             if args[:2] == ('myce', 'run'):
-                self.assertEqual(args, ('myce', 'run', '--entry', 'mycelium-release-build', '--', VERSION, COMMIT))
-                return json.dumps({'job_id': 'fake-job'})
+                return json.dumps({'job_id': 'job-' + args[3]})
+            if args[:2] == ('myce', 'status'):
+                return json.dumps({'attempt': 2})
             if args[:2] == ('myce', 'result'):
                 shutil.copytree(linux, Path(args[-1]) / 'release-linux')
-                return ''
-            return self.run_tool(*args, **kwargs)
-        with patch.object(r, 'run', side_effect=fleet_tools), patch.dict(os.environ, {'MYCE_DEVELOPER_ID': 'fake-identity'}), patch.object(sys, 'argv', ['release-build.py', 'fleet', VERSION, COMMIT, str(self.root / 'fleet')]):
+            if 'approve' in args and '--verify-only' not in args:
+                return json.dumps({'approved_version': VERSION, 'origin': 'https://publisher.invalid/' + VERSION})
+            return result
+
+        class Wait:
+            def __init__(self, args, **_):
+                self.returncode = 1 if args[2] in failing else 0
+            wait = poll = lambda self: self.returncode
+            terminate = lambda self: None
+        env = {'MYCE_DEVELOPER_ID': 'fake-identity', 'MYCE_RELEASE_SIGNING_KEY': 'fake-key', 'MYCE_RELEASE_PUBLISH': 'publisher:/releases/'}
+        with patch.object(r, 'run', side_effect=fleet_tools), patch.object(r.subprocess, 'Popen', Wait), patch.dict(os.environ, env), \
+                patch.object(sys, 'argv', ['release-build.py', 'release', VERSION, COMMIT, str(self.root / 'out')]):
             r.main()
-        self.assertTrue((self.root / 'fleet/release/manifest.unsigned.json').is_file())
-        self.assertTrue(any(args[:2] == ('myce', 'wait') for args, _ in self.calls))
-        self.assertFalse(any('manifest' in args for args, _ in self.calls))
+        return [args for args, _ in self.calls]
+
+    def test_release_qualifies_each_target_then_builds_publishes_tags_and_approves(self):
+        calls = self.release()
+        gates = [args for args in calls if args[:2] == ('myce', 'run') and args[3].startswith('mycelium-gate-full-')]
+        self.assertEqual([args[3] for args in gates], ['mycelium-gate-full-linux-amd64', 'mycelium-gate-full-linux-arm64', 'mycelium-gate-full-darwin-arm64'])
+        self.assertEqual(gates[0][4:], ('--', '--previous', 'f' * 40, '--old-version', 'v3.0.0-test'))
+        self.assertIn(('myce', 'run', '--entry', 'mycelium-release-build', '--', VERSION, COMMIT), calls)
+        order = [next(i for i, args in enumerate(calls) if match(args)) for match in (
+            lambda a: a[:2] == ('myce', 'run'), lambda a: 'manifest' in a, lambda a: a[0] == 'rsync',
+            lambda a: '--verify-only' in a, lambda a: a[:2] == ('git', 'tag'), lambda a: a[-3:] == ('release', 'approve', VERSION))]
+        self.assertEqual(order, sorted(order))
+        self.assertIn(('rsync', '-rt', f'{self.root}/out/release/', f'publisher:/releases/{VERSION}/'), calls)
+        receipt = json.loads((self.root / 'out/receipt.json').read_text())
+        self.assertEqual((receipt['approved_version'], receipt['tag'], receipt['linux_build']), (VERSION, VERSION, 'job-mycelium-release-build'))
+
+    def test_gate_failure_stops_before_build_with_job_and_fetch(self):
+        with self.assertRaisesRegex(ValueError, 'linux-arm64 failed: job job-mycelium-gate-full-linux-arm64 attempt 2\n'
+                                    'fetch: myce result job-mycelium-gate-full-linux-arm64 --attempt 2 --out DIR'):
+            self.release(failing={'job-mycelium-gate-full-linux-arm64'})
+        self.assertFalse(any(args[:2] in (('go', 'build'), ('git', 'tag')) or args[0] == 'rsync' or 'mycelium-release-build' in args
+                             for args, _ in self.calls))
 
     def test_darwin_missing_identity_stops_before_tools(self):
         with patch.dict(os.environ, {'MYCE_DEVELOPER_ID': ''}), self.assertRaisesRegex(ValueError, 'MYCE_DEVELOPER_ID'):
