@@ -745,6 +745,13 @@ attempt pins. Queued and paused jobs fetch their snapshots again when placed.
 When a snapshot blocks admission, the refusal records its key and referencing
 job IDs.
 
+Model snapshots stage against live disk headroom, like shared inputs and the
+file cache; `--model-cache-bytes` is retired and ignored. A storage refusal
+records the bytes the worker still lacked. The queue charges them on that
+host's cache volume and offers the job there again only on a newer disk
+reading with room, so the job holds on `disk_headroom` instead of retrying on
+a timer.
+
 ### Shared interactive hosts
 
 A machine people also use can lend spare capacity. Read its external-memory

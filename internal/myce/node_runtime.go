@@ -177,7 +177,7 @@ func RuntimeServiceDefaults() ServiceConfig {
 		Name: host, HostID: host, Queue: queue, JoiningFile: os.Getenv("MYCE_JOINING_FILE"),
 		Listen: "127.0.0.1:7331", DB: "myce-state/myce.db",
 		LogRetention:   DefaultLogRetention,
-		FileStoreBytes: 100 << 30, ModelCacheBytes: 100 << 30, Heartbeat: time.Second,
+		FileStoreBytes: 100 << 30, Heartbeat: time.Second,
 		Detection: Detection{MemoryMode: "auto"}, ProductionInfrastructureRetries: DefaultProductionInfrastructureRetries,
 		RestartGrace: RestartGrace,
 	}
@@ -204,7 +204,6 @@ func (opts *NodeRuntime) applyServiceSettings() {
 	w.CacheRoot = c.ModelCache
 	w.SecretRoot = c.SecretRoot
 	w.ModelRoot = c.ModelRoot
-	w.CacheLimit = c.ModelCacheBytes
 	opts.Heartbeat = c.Heartbeat
 	worker.MemoryMode = c.Detection.MemoryMode
 	m.CPUReserveCores = c.CPUReserveCores
