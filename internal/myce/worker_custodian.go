@@ -206,23 +206,27 @@ func RecordCustodianStartupFailure(spool, id string) error {
 	if !req.unstartedFor(id, attemptRecordFor(req.State.Job, req.Machine.ID)) {
 		return errors.New("custodian request identity or prelaunch custody unconfirmed")
 	}
-	j := *req.State.Job
-	s := &workerStore{dir: spool, state: req.State}
-	clock := RealClock{}
-	at := clock.Now()
-	cause := s.startFailureAt(j, launchRefused, errCustodianStartup, at)
-	// A refusal without its durable launch cause must not become a finished
-	// result: ordinary replay could otherwise charge/lose a resumable experiment.
-	var recorded *recordedStartError
-	if !errors.As(cause, &recorded) {
-		return cause
+	return finishUnstartedCustodian(dir, custodianSnapshot{Protocol: custodianProtocol, ID: id}, req.State, RealClock{})
+}
+
+// finishUnstartedCustodian commits a detached attempt that never reached
+// preparation as a refused launch. The refusal facts and result go in one
+// atomic snapshot: a separate launch marker could survive a failed snapshot
+// write and leave custody uncertain.
+func finishUnstartedCustodian(dir string, v custodianSnapshot, state workerState, clock Clock) error {
+	j := *state.Job
+	timings := j.LaunchTimings
+	if v.State.Job != nil {
+		timings = v.State.Job.LaunchTimings
 	}
-	r := startFailureOutcome(Result{Machine: j.Machine, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Error: errCustodianStartup.Error()}, &executionEvidenceError{cause, unstartedExecution(j.Attempt)})
-	timing := s.launchRecorder(clock)
+	facts := memberOutcome{Infrastructure: []infrastructureFact{{Kind: launchRefused, At: clock.Now(), Predicate: "launch_authorization", LaunchRefusal: custodianStartupFailed, PrelaunchRefused: true}}}
+	r := startFailureOutcome(j, j.Machine, &executionEvidenceError{&recordedStartError{cause: errCustodianStartup, facts: facts}, unstartedExecution(j.Attempt)})
+	timing := newLaunchRecorder(clock, timings)
 	timing.finish("")
 	r.LaunchTimings = timing.snapshot()
-	s.state.Result = &r
-	return saveWorkerJSON(dir, custodianName(id, "snapshot"), custodianSnapshot{Protocol: custodianProtocol, ID: id, Finished: true, State: s.state})
+	v.Finished, v.At, v.State = true, clock.Now(), state
+	v.State.Result = &r
+	return saveWorkerJSON(dir, custodianName(v.ID, "snapshot"), v)
 }
 
 func waitCustodian(ctx context.Context, dir, id string) error {
@@ -938,14 +942,14 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 
 func custodianStartFailure(s *workerStore, j Job, err error, cancelPreparation context.CancelFunc) *Result {
 	s.recordCheckpointConversion(err)
-	if err == nil || retryableAttemptStart(err) && !s.checkpointUnavailable {
+	if !s.startFailureFinal(err) {
 		return nil
 	}
 	// Keep the preparation heartbeat active until its writers relinquish custody.
 	cancelPreparation()
 	s.extensionFiles.waitPending()
 	s.nasPrepare.waitPending()
-	r := startFailureOutcome(Result{Machine: j.Machine, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Error: err.Error(), ExtensionUnavailable: errors.Is(err, errExtensionUnavailable), ReleasePending: errors.Is(err, errWorkerReleasePending)}, err)
+	r := startFailureOutcome(j, j.Machine, err)
 	return &r
 }
 

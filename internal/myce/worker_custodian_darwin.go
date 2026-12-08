@@ -15,10 +15,6 @@ func custodianLabel(id string) string { return "local.mycelium.attempt." + id }
 func custodianDomain() string         { return "gui/" + strconv.Itoa(os.Getuid()) }
 
 func launchAttemptCustodian(ctx context.Context, c ServiceConfig, dir, id string, execution Execution) error {
-	return launchDarwinCustodian(ctx, c, dir, id, &execution)
-}
-
-func launchDarwinCustodian(ctx context.Context, c ServiceConfig, dir, id string, execution *Execution) error {
 	quote := func(s string) string {
 		var out strings.Builder
 		_ = xml.EscapeText(&out, []byte(s))
@@ -29,10 +25,7 @@ func launchDarwinCustodian(ctx context.Context, c ServiceConfig, dir, id string,
 		args += quote(arg)
 	}
 	log := filepath.Join(dir, "custodian-"+id+".log")
-	stderr := log
-	if execution != nil {
-		stderr = filepath.Join(dir, "custodian-"+id+".stderr")
-	}
+	stderr := filepath.Join(dir, "custodian-"+id+".stderr")
 	env := ""
 	if session := os.Getenv(processSessionVariable); session != "" {
 		env = "<key>EnvironmentVariables</key><dict><key>" + processSessionVariable + "</key>" + quote(session) + "</dict>"
@@ -48,13 +41,7 @@ func launchDarwinCustodian(ctx context.Context, c ServiceConfig, dir, id string,
 	cmd.Stdout, cmd.Stderr = out, out
 	err := cmd.Run()
 	output := strings.TrimSpace(string(out.Bytes()))
-	if execution == nil {
-		if err != nil {
-			return errors.New("custodian launchd bootstrap failed: " + output)
-		}
-		return waitCustodian(ctx, dir, id)
-	}
-	evidence := custodianStartupDiagnostic{ID: id, Execution: execution, Bootstrap: custodianLaunchctlResult(ctx, err), BootstrapOutput: output}
+	evidence := custodianStartupDiagnostic{ID: id, Execution: &execution, Bootstrap: custodianLaunchctlResult(ctx, err), BootstrapOutput: output}
 	if err != nil {
 		observeCustodianStartupFailure(dir, evidence, false)
 		return errors.New("custodian launchd bootstrap failed: " + evidence.BootstrapOutput)

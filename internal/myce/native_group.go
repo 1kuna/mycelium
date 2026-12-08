@@ -198,7 +198,7 @@ func (g *nativeGroup) signalLocked(member *nativeMember, signal syscall.Signal) 
 		if member != nil {
 			return signalNativeMemberTree(member, signal, delivered)
 		}
-		return signalWorkerSession(g.supervisor.Process.Pid, signal, delivered)
+		return signalWorkerGroup(g.supervisor.Process.Pid, signal, delivered)
 	})
 }
 
