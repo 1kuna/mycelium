@@ -223,11 +223,11 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		}
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	}
-	if !a.Reported || a.Phase != r.Phase || r.Started && a.StartedAt == nil {
+	if !a.Reported || a.Phase != r.Phase || r.StartedAt != nil && a.StartedAt == nil {
 		wa := w.attempt(id)
 		wa.Reported, wa.Phase = true, r.Phase
-		if r.Started {
-			q.started(w, wa, r.StartedAt)
+		if r.StartedAt != nil {
+			q.started(w, wa, *r.StartedAt)
 		}
 		a = wa
 	}
@@ -380,7 +380,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 		a := w.attempt(store.AttemptID(r.Ref))
 		a.Kept, a.Released, a.Phase = r.Kept, r.Released, contract.PhaseExited
 		if r.StartedAt != nil {
-			q.started(w, a, r.StartedAt) // the command began and ended between two check-ins
+			q.started(w, a, *r.StartedAt) // the command began and ended between two check-ins
 		}
 		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
@@ -506,19 +506,19 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 	})
 }
 
-// started records that the attempt's command began, at the worker's stamp
-// (now without one). The queue may hear of a start late (a check-in after
-// a restart grace, or only the result), so the start window is judged by
-// when the command began, not when the report arrived: a production start
-// after its cutoff fails the job start_deadline_exceeded, and finish stops
-// the attempt; its result is not accepted.
-func (q *Queue) started(w *txn, a *store.Attempt, at *time.Time) {
+// started records that the attempt's command began at the worker's stamp
+// at. The queue may hear of a start late (a check-in after a restart grace,
+// or only the result), so the start window is judged by when the command
+// began, never by when the report arrived: a production start after its
+// cutoff fails the job start_deadline_exceeded, and finish stops the
+// attempt; its result is not accepted.
+func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 	if a.StartedAt != nil {
 		return
 	}
 	a.StartedAt = tptr(w.now)
 	j := w.job(a.Ref.Job)
-	late := j.Starts == 0 && j.StartBy != nil && cmp.Or(at, &w.now).After(*startBy(j, w.now))
+	late := j.Starts == 0 && j.StartBy != nil && at.After(*startBy(j, w.now))
 	j.Starts++
 	delete(j.Refused, a.Machine)
 	w.note(j.ID, "started")

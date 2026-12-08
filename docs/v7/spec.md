@@ -155,7 +155,10 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   absolute `start_by` always binds). A window is judged by when the command
   itself began (after its sidecars were ready), as the worker stamps it,
   however late the queue hears of it; a worker never launches a command
-  after its cutoff. `memory_limit_gb` hard cap.
+  after its cutoff. Before a start is reported, a granted job misses its
+  window only when its attempt ends without one or its machine reports no
+  start in a check-in sampled after the cutoff, never by when a report
+  arrives. `memory_limit_gb` hard cap.
 - **Retries.** Planned stops spend nothing. Sudden loss counts: experiments
   and deadline jobs fail after three counted infrastructure losses;
   production requeues at most twice, then fails with

@@ -235,7 +235,7 @@ func TestReplay(t *testing.T) {
 			in.Inventory = &inv
 		}
 		for _, a := range m.held {
-			in.Attempts = append(in.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: true})
+			in.Attempts = append(in.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: true, StartedAt: &a.started})
 		}
 		t0 := time.Now()
 		reply, err := c.Checkin(ctx, in)

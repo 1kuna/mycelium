@@ -322,6 +322,7 @@ type held struct {
 	phase  contract.AttemptPhase
 	cause  *contract.Cause
 	stop   *contract.Directive
+	began  *time.Time    // when its command began, as a worker stamps it; nil if refused
 	foot   uint64        // RAM footprint the double reports
 	run    time.Duration // run time its result reports; 0 = a minute
 }
@@ -390,7 +391,7 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 		c.Inventory = &inv
 	}
 	for _, a := range m.attempts {
-		c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.phase != contract.PhaseRefused, Cause: a.cause})
+		c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: a.began != nil, StartedAt: a.began, Cause: a.cause})
 	}
 	m.mu.Unlock()
 	reply, err := m.c.Checkin(m.f.ctx, c)
@@ -421,6 +422,9 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 				a = &held{ref: d.Ref, launch: *d.Launch, phase: contract.PhaseRunning, foot: d.Launch.Expected["ram"]}
 				if m.refuse != nil {
 					a.phase, a.cause = contract.PhaseRefused, m.refuse
+				} else {
+					now := m.f.clock.Now()
+					a.began = &now
 				}
 				m.attempts[d.Ref] = a
 				m.starts++
@@ -500,7 +504,7 @@ func (m *machine) exit(job string, code int, outputs map[string]string) error {
 	if a == nil {
 		m.f.t.Fatalf("%s holds no attempt of %s", m.id, job)
 	}
-	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true, Run: cmp.Or(a.run, time.Minute),
+	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true, Run: cmp.Or(a.run, time.Minute), StartedAt: a.began,
 		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Clean: true}}}
 	switch {
 	case a.stop != nil && code != 0:

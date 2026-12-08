@@ -215,9 +215,16 @@ var inventory = contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch:
 
 func (e *env) checkin(machine, session string, reports ...contract.AttemptReport) contract.CheckinReply {
 	e.t.Helper()
+	return e.checkinAt(e.clock.Now(), machine, session, reports...)
+}
+
+// checkinAt delivers a check-in the worker built at its clock's time at,
+// which may be earlier than its arrival.
+func (e *env) checkinAt(at time.Time, machine, session string, reports ...contract.AttemptReport) contract.CheckinReply {
+	e.t.Helper()
 	inv := inventory
 	r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: session, Inventory: &inv, Attempts: reports,
-		Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", FreeBytes: 30 << 30}}, FreeCPUs: 8}})
+		Sample: contract.Sample{At: at, Pools: []contract.Pool{{Name: "ram", FreeBytes: 30 << 30}}, FreeCPUs: 8}})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -234,7 +241,7 @@ func find(r contract.CheckinReply, act contract.DirectiveAction) *contract.Direc
 }
 
 func running(ref contract.AttemptRef) contract.AttemptReport {
-	return contract.AttemptReport{Ref: ref, Phase: contract.PhaseRunning, Started: true}
+	return contract.AttemptReport{Ref: ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &t0}
 }
 
 // start runs a submitted job on machine m: plan, deliver the start, report it running.

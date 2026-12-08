@@ -95,11 +95,17 @@ func (q *Queue) tickJobs(w *txn) {
 	}
 }
 
-// startMissed reports a production job whose command did not start before
-// its start window closed. The queue learns of a start only from the
-// machine's check-in, so a live grant holds the decision until its machine
-// checks in after the cutoff and still reports no start, or the
-// machine-loss decision (with its restart grace) ends the attempt.
+// startMissed reports a production job whose command cannot have started
+// before its start window closed. A start is judged only by the worker's
+// stamp of when the command began (started). While a grant is live and no
+// start is reported, the job misses its window only once the queue knows
+// the command had not begun by the cutoff: the attempt ended (its machine
+// was lost, with the restart grace, or its worker refused or dropped it),
+// or the machine reports no start in a check-in it built after the cutoff.
+// A check-in's reports hold as of its sample time, which the worker takes
+// before it reads its attempts; when the check-in arrives decides nothing,
+// so one built before the cutoff and delayed past it, by a queue restart
+// or the network, never fails an on-time start.
 func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 	if j.StartBy == nil || j.Starts > 0 || j.State != contract.StateQueued && j.State != contract.StateRunning {
 		return false
@@ -113,7 +119,7 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 		return true
 	}
 	m := q.machines[a.Machine]
-	return m == nil || !m.lastSeen.Before(cutoff)
+	return m == nil || m.sample.At.After(cutoff)
 }
 
 // prune drops change-log entries and the logs of jobs that finished before

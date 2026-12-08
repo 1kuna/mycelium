@@ -23,10 +23,10 @@ type Checkin struct {
 	PreviousSession string          `json:"previous_session,omitempty"` // set after a restart that adopted attempts
 	Version         string          `json:"version"`
 	Inventory       *Inventory      `json:"inventory,omitempty"` // sent when changed and on the first check-in
-	Sample          Sample          `json:"sample"`
-	Ready           []string        `json:"ready,omitempty"`  // prepared environment keys and qualified variant keys
-	Cached          []string        `json:"cached,omitempty"` // input cache keys
-	Attempts        []AttemptReport `json:"attempts"`         // every attempt this worker holds, including released ones not yet acknowledged
+	Sample          Sample          `json:"sample"`              // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
+	Ready           []string        `json:"ready,omitempty"`     // prepared environment keys and qualified variant keys
+	Cached          []string        `json:"cached,omitempty"`    // input cache keys
+	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 }
 
 // AttemptPhase is where a held attempt is.
@@ -46,8 +46,8 @@ const (
 type AttemptReport struct {
 	Ref        AttemptRef      `json:"ref"`
 	Phase      AttemptPhase    `json:"phase"`
-	Started    bool            `json:"started"`              // the command itself began
-	StartedAt  *time.Time      `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue judges a start window by it
+	Started    bool            `json:"started"`              // the command itself began; the queue reads StartedAt
+	StartedAt  *time.Time      `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
 	Cause      *Cause          `json:"cause,omitempty"`
 	Checkpoint *FileCheckpoint `json:"checkpoint,omitempty"` // newest local generation not yet accepted
 	Progress   float64         `json:"progress,omitempty"`
