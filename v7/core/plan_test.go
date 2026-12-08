@@ -62,30 +62,32 @@ func (m *midPass) during(s contract.Snapshot) {
 // edit reversing tiers, a device taken off and a beneficiary cancelled. No
 // start or stop the pass would make commits after that change landed.
 func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
-	queuedIdle := func(id *string) func(contract.Snapshot) bool {
-		return func(s contract.Snapshot) bool {
-			for _, j := range s.Jobs {
-				if j.ID == *id && j.State == contract.StateQueued && j.Running == nil {
-					return true
-				}
+	// The start cases arm before submitting their lower-ranked job, the one
+	// job of project "x", so no pass places it unarmed.
+	queuedIdle := func(s contract.Snapshot) bool {
+		for _, j := range s.Jobs {
+			if j.Project == "x" && j.State == contract.StateQueued && j.Running == nil {
+				return true
 			}
-			return false
 		}
+		return false
 	}
-	// startedOn: the pass's start of id on machine is committed. A later
-	// pass may start id elsewhere on the changed state.
-	startedOn := func(e *env, id *string, machine string) func() bool {
+	// startedOn: the pass's start of project x's job on machine is
+	// committed. A later pass may start it elsewhere on the changed state.
+	startedOn := func(e *env, machine string) func() bool {
 		return func() bool {
 			e.q.mu.Lock()
 			defer e.q.mu.Unlock()
 			for _, a := range e.q.attempts {
-				if a.Ref.Job == *id && a.Machine == machine {
+				if j := e.q.jobs[a.Ref.Job]; j != nil && j.Spec.Project == "x" && a.Machine == machine {
 					return true
 				}
 			}
 			return false
 		}
 	}
+	x := spec("exp")
+	x.Project = "x"
 	stopping := func(e *env, id *string) func() bool {
 		return func() bool { return e.job(*id).State == contract.StateStopping }
 	}
@@ -103,10 +105,10 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 	}{
 		{"production submitted", func(e *env, _ *rankPlanner, m *midPass) {
 			e.checkin("m1", "s1")
-			x := e.submit(spec("exp")).ID
 			p := spec("serve")
 			p.Class = "production"
-			m.arm(queuedIdle(&x), startedOn(e, &x, "m1"), func() error { _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: p}); return err })
+			m.arm(queuedIdle, startedOn(e, "m1"), func() error { _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: p}); return err })
+			e.submit(x)
 		}},
 		{"tool published", func(e *env, _ *rankPlanner, m *midPass) {
 			if _, err := e.q.Checkin(e.ctx, inv()); err != nil {
@@ -115,8 +117,8 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 			p := spec("serve")
 			p.Class, p.Needs.Tools = "production", []string{"sox"}
 			e.submit(p)
-			x := e.submit(spec("exp")).ID
-			m.arm(queuedIdle(&x), startedOn(e, &x, "m2"), func() error { _, err := e.q.Checkin(e.ctx, inv("sox")); return err })
+			m.arm(queuedIdle, startedOn(e, "m2"), func() error { _, err := e.q.Checkin(e.ctx, inv("sox")); return err })
+			e.submit(x)
 		}},
 		{"project limit opens", func(e *env, rp *rankPlanner, m *midPass) {
 			rp.limit = true
@@ -132,10 +134,8 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 			p := spec("p")
 			p.Project, p.Class, p.AllowedMachines = "prod", "production", []string{"m2"}
 			e.submit(p)
-			x := spec("x")
-			x.Project = "exp"
-			id := e.submit(x).ID
-			m.arm(queuedIdle(&id), startedOn(e, &id, "m2"), func() error { return e.complete("m1", "s1", r, true, "", nil) })
+			m.arm(queuedIdle, startedOn(e, "m2"), func() error { return e.complete("m1", "s1", r, true, "", nil) })
+			e.submit(x)
 		}},
 		{"policy reverses tiers", func(e *env, _ *rankPlanner, m *midPass) {
 			first := []byte("version: 1\ntiers:\n  - name: a\n    selectors: [\"a/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
@@ -162,11 +162,11 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 				}
 			}
 			e.checkin("m1", "s1")
-			id := e.submit(spec("x")).ID
-			m.arm(queuedIdle(&id), startedOn(e, &id, "m1"), func() error {
+			m.arm(queuedIdle, startedOn(e, "m1"), func() error {
 				_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Device: "gpu0", Off: true})
 				return err
 			})
+			e.submit(x)
 		}},
 		{"beneficiary cancelled", func(e *env, _ *rankPlanner, m *midPass) {
 			exp := spec("train")
