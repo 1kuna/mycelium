@@ -305,11 +305,13 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 	store, root, publish := q.files, q.deliveryPath(&next.job), q.deliveryPublish
 	q.mu.Unlock()
 	if publish == nil {
-		publish = func(j Job, store *FileStore, root string, progress func()) error {
-			return publishOutputDelivery(j, store, root, progress, q.transferLedger)
+		publish = func(ctx context.Context, j Job, store *FileStore, root string, progress func()) error {
+			return publishOutputDelivery(ctx, j, store, root, progress, q.transferLedger)
 		}
 	}
-	go func() { next.done <- publish(next.job, store, root, func() { next.progress.Add(1) }) }()
+	q.initShutdown()
+	shutdown := q.shutdownContext
+	go func() { next.done <- publish(shutdown, next.job, store, root, func() { next.progress.Add(1) }) }()
 	return nil
 }
 

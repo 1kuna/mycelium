@@ -17,7 +17,7 @@ type pciFixture struct {
 func pciFixtureProbe(devices ...pciFixture) MachineProbe {
 	files := map[string]string{}
 	var classes, nodes []string
-	var intel []map[string]string
+	var intel []map[string]any
 	var cuda []string
 	intelName := ""
 	for _, d := range devices {
@@ -41,7 +41,7 @@ func pciFixtureProbe(devices ...pciFixture) MachineProbe {
 			for _, attr := range []string{"vendor", "current_link_width", "device"} {
 				files["/sys/class/drm/"+node+"/device/"+attr] = files[base+"/"+attr]
 			}
-			intel = append(intel, map[string]string{"identity": "uuid-" + d.address, "fingerprint": "driver", "pci_address": d.address})
+			intel = append(intel, map[string]any{"identity": "uuid-" + d.address, "fingerprint": "driver", "pci_address": d.address, "memory_bytes": 16 << 30})
 			intelName = d.name
 		}
 	}
@@ -69,9 +69,6 @@ func pciFixtureProbe(devices ...pciFixture) MachineProbe {
 		case "sycl-ls":
 			if len(intel) == 0 {
 				return nil, exec.ErrNotFound
-			}
-			if len(args) > 0 && args[0] == "--verbose" {
-				return []byte("global_mem_size: 17179869184"), nil
 			}
 			return []byte("[level_zero:gpu:0] " + intelName), nil
 		}

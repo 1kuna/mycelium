@@ -53,27 +53,25 @@ type Worker struct {
 	Custodian string
 	fleet     *workerFleetRuntime
 
-	DeviceFaultSource       DeviceFaultSource
-	DeviceHealthProbe       DeviceHealthProbe
-	DeviceHealthReportProbe DeviceHealthReportProbe
-	DeviceFaultMatchers     map[string]DeviceFaultMatcher
-	faults                  *deviceQuarantine
-	faultSince              time.Time       // Worker start, the ordinary kernel scan cutoff (#595).
-	faultTakeover           []teardownMark  // Recent durable receipts of recovered custodians.
-	faultPending            []KernelLogLine // Matched faults too recent to rule out teardown.
-	faultTeardowns          map[string][]time.Time
-	faultRecovery           map[string]deviceRecoveryObservation
-	faultHealth             map[string]deviceHealthObservation
-	faultRejected           map[string]deviceHealthObservation
-	faultHealthAfter        time.Time // A monitoring gap invalidates older in-flight health readings.
-	faultHealthDue          map[string]deviceHealthDue
-	InventoryProbe          func(context.Context) ([]MachineDevice, error)
-	CPUIsolationProbe       func(context.Context) error
-	selectedDevice          *MachineDevice
-	selectedDevices         []MachineDevice // Every card of a multi-card attempt.
-	cpuIsolation            bool
-	inventoryAllowance      []string
-	inventoryReason         string
+	DeviceFaultSource   DeviceFaultSource
+	DeviceFaultMatchers map[string]DeviceFaultMatcher
+	faults              *deviceQuarantine
+	faultSince          time.Time       // Worker start, the ordinary kernel scan cutoff (#595).
+	faultTakeover       []teardownMark  // Recent durable receipts of recovered custodians.
+	faultPending        []KernelLogLine // Matched faults too recent to rule out teardown.
+	faultTeardowns      map[string][]time.Time
+	faultRecovery       map[string]deviceRecoveryObservation
+	faultHealth         map[string]deviceHealthObservation
+	faultRejected       map[string]deviceHealthObservation
+	faultHealthAfter    time.Time // A monitoring gap invalidates older in-flight health readings.
+	faultHealthDue      map[string]deviceHealthDue
+	InventoryProbe      func(context.Context) ([]MachineDevice, error)
+	CPUIsolationProbe   func(context.Context) error
+	selectedDevice      *MachineDevice
+	selectedDevices     []MachineDevice // Every card of a multi-card attempt.
+	cpuIsolation        bool
+	inventoryAllowance  []string
+	inventoryReason     string
 	// Synthetic harness seam; nil keeps physical native GPU resolution.
 	nativeGPUDeviceProbe func(Worker, map[string]string) ([]string, error)
 

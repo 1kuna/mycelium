@@ -16,24 +16,11 @@ import (
 // worker retains process custody, signaling and memory probes.
 // sandbox-exec is deprecated: failure to install its profile fails the attempt.
 func (w Worker) isolateNativeCommand(cmd *exec.Cmd, spool, work string, env map[string]string, ports []string, network bool) error {
+	// Missing leaf paths still need their existing symlinked ancestors
+	// resolved (/var is /private/var on macOS).
 	canonical := func(path string) string {
-		if path == "" {
-			return ""
-		}
-		path, _ = filepath.Abs(path)
-		// Missing leaf paths still need their existing symlinked ancestors
-		// resolved (/var is /private/var on macOS).
-		ancestor, suffix := path, ""
-		for {
-			if resolved, err := filepath.EvalSymlinks(ancestor); err == nil {
-				return filepath.Join(resolved, suffix)
-			}
-			parent := filepath.Dir(ancestor)
-			if parent == ancestor {
-				break
-			}
-			suffix = filepath.Join(filepath.Base(ancestor), suffix)
-			ancestor = parent
+		if resolved, err := nativeResolvedPath(path); path != "" && err == nil {
+			return resolved
 		}
 		return path
 	}

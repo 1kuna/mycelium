@@ -6,14 +6,12 @@ import "context"
 // consume operations and capabilities, never infer them from a platform name.
 // Hardware probes remain injected through MachineProbe and run only in workers.
 type acceleratorBackend struct {
-	platform, pciVendor                          string
-	extensionDevice, resourceName, placementName string
-	applicationDevice, variantDevice             string
-	cpu, simulated                               bool
+	platform, pciVendor                               string
+	extensionDevice, placementName, applicationDevice string
+	cpu, simulated                                    bool
 
 	// Memory accounting policy is separate from the device's observed topology.
-	unifiedMemory, autoUnifiedMemory, fixedMemoryDefault bool
-	deviceHostMemory, unifiedProcessAdmission            bool
+	unifiedMemory, autoUnifiedMemory, fixedMemoryDefault, unifiedProcessAdmission bool
 	// Device allocations are charged to the owning task's phys_footprint
 	// (Metal), so a per-process footprint sample measures device and host use.
 	processFootprint                  bool
@@ -42,8 +40,7 @@ type acceleratorBackend struct {
 	allocationFault           func(MachineDevice, string) (string, string)
 	repeatedTeardownAttention bool
 	healthName                string
-	health                    func(MachineProbe, context.Context, MachineDevice) (bool, error)
-	healthReport              func(MachineProbe, context.Context, MachineDevice) (DeviceHealthReport, error)
+	health                    func(MachineProbe, context.Context, MachineDevice) (DeviceHealthReport, error)
 }
 
 // Order preserves CUDA-before-XPU inventory, environment recipe resolution and
@@ -55,7 +52,7 @@ func init() {
 	acceleratorBackends = []acceleratorBackend{
 		{
 			memoryCommand: "nvidia-smi", memorySelectorFlag: "--id=",
-			platform: "cuda", pciVendor: "0x10de", extensionDevice: "cuda:0", resourceName: "NVIDIA (CUDA)",
+			platform: "cuda", pciVendor: "0x10de", extensionDevice: "cuda:0",
 			autoUnifiedMemory: true, isolateTiers: true, multipleDevices: true, unifiedProcessAdmission: true,
 			attemptMemory:  cudaAttemptDeviceMemory,
 			nativeReadRoot: "/proc/driver/nvidia/gpus", isolationPresence: "dev/nvidiactl",
@@ -64,26 +61,25 @@ func init() {
 			faultMatcher: cudaKernelFault, allocationFault: cudaAllocationKernelFault, healthName: "nvidia-smi recovery action", health: cudaDeviceHealth,
 		},
 		{
-			platform: "xpu", pciVendor: "0x8086", extensionDevice: "xpu:0", resourceName: "Intel (XPU)",
+			platform: "xpu", pciVendor: "0x8086", extensionDevice: "xpu:0",
 			telemetryPendingSource: "XPU telemetry not yet sampled",
-			fixedMemoryDefault:     true, optionalIntegratedRuntime: true, isolateTiers: true, multipleDevices: true, deviceHostMemory: true, repeatedTeardownAttention: true,
+			fixedMemoryDefault:     true, optionalIntegratedRuntime: true, isolateTiers: true, multipleDevices: true, repeatedTeardownAttention: true,
 			attemptMemory: xpuAttemptDeviceMemory, isolationPresence: "dev/dri/renderD*",
 			visibleDevicesVariable: "ZE_AFFINITY_MASK", runtimeSelectorPrefix: "level_zero:", detect: detectXPUAccelerator, inventory: xpuAccelerators,
 			nativeNodes: xpuDeviceNodes, verifyCPUIsolation: verifyXPUSelectNone, fingerprint: xpuFingerprint, faultReasons: []string{"device_fault_xe", "device_fault_i915"},
-			faultMatcher: intelKernelFault, healthName: "xpu-smi health", health: xpuDeviceHealth,
-			healthReport: MachineProbe.XPUHealthReport, telemetry: Worker.sampleXPUTelemetry,
+			faultMatcher: intelKernelFault, healthName: "xpu-smi health", health: xpuDeviceHealth, telemetry: Worker.sampleXPUTelemetry,
 		},
 		{
-			platform: "metal", extensionDevice: "mps", resourceName: "Apple Metal",
-			unifiedMemory: true, processFootprint: true, onlyDevice: "0", onlyDeviceError: "Metal supports only device 0", cooperativeCPUIsolation: true, applicationDevice: "mps (queue backend metal)", variantDevice: "mps or MLX (queue backend metal)", inventory: metalAccelerators, hostOS: "darwin", hostArch: "arm64",
+			platform: "metal", extensionDevice: "mps",
+			unifiedMemory: true, processFootprint: true, onlyDevice: "0", onlyDeviceError: "Metal supports only device 0", cooperativeCPUIsolation: true, applicationDevice: "mps (queue backend metal)", inventory: metalAccelerators, hostOS: "darwin", hostArch: "arm64",
 			verifyCPUIsolation: verifyMetalSelectNone, fingerprint: metalFingerprint,
 		},
 		{
-			platform: "fake", extensionDevice: "cpu", resourceName: "test resource (fake)", placementName: "cpu-fake",
+			platform: "fake", extensionDevice: "cpu", placementName: "cpu-fake",
 			simulated: true, selectWithoutDevice: true, multipleDevices: true, verifyCPUIsolation: verifySimulatedSelectNone, fingerprint: fakeFingerprint,
 		},
 		{
-			platform: "cpu", extensionDevice: "cpu", resourceName: "CPU", cpu: true, selectWithoutDevice: true, fingerprint: cpuFingerprint,
+			platform: "cpu", extensionDevice: "cpu", cpu: true, selectWithoutDevice: true, fingerprint: cpuFingerprint,
 		},
 	}
 }

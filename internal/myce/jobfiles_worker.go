@@ -244,9 +244,9 @@ func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir str
 			}
 			return ctx.Err()
 		},
-		Prepare: func(_ context.Context, files, pending jobfiles.Manifest) error {
+		Prepare: func(ctx context.Context, files, pending jobfiles.Manifest) error {
 			j.OutputRefs = files
-			return publishJobFileMirror(j, w.JobFileRoot, store.Open, nil, w.Client.transferLedger)
+			return publishJobFileMirror(ctx, j, w.JobFileRoot, store.Open, nil, w.Client.transferLedger)
 		},
 		Upload: func(context.Context, jobfiles.Ref, *os.File) error { return nil },
 	}

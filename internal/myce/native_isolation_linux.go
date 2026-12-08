@@ -291,56 +291,40 @@ func (w Worker) nativeLinuxPolicy(cmd *exec.Cmd, spool, work string, env map[str
 	return p, nil
 }
 
-// Resolve exact nodes using the already selected physical device. An ordinal
-// must never be guessed to be a DRM minor or NVIDIA kernel minor.
+// Resolve exact nodes of every card bound to the attempt. An ordinal must
+// never be guessed to be a DRM minor or NVIDIA kernel minor.
 func (w Worker) nativeGPUDevices(env map[string]string) ([]string, error) {
 	if w.nativeGPUDeviceProbe != nil {
 		return w.nativeGPUDeviceProbe(w, env)
 	}
-	if len(w.selectedDevices) > 1 {
-		// Grant exactly the nodes of every assigned card, resolved one by one.
-		nodes := []string{}
-		for _, d := range w.selectedDevices {
-			card := w
-			card.selectedDevices, card.selectedDevice, card.DeviceBinding, card.Machine.Device = nil, &d, d.Selector, d.ID
-			found, err := card.nativeGPUDevices(env)
-			if err != nil {
-				return nil, err
-			}
-			for _, node := range found {
-				if !slices.Contains(nodes, node) {
-					nodes = append(nodes, node)
-				}
-			}
-		}
-		return nodes, nil
-	}
-	if env["CUDA_VISIBLE_DEVICES"] == "" && env["ONEAPI_DEVICE_SELECTOR"] == "!*:*" || w.Machine.GPU == "cpu" || w.Machine.GPU == "fake" || w.Machine.GPU == "" {
+	if env["CUDA_VISIBLE_DEVICES"] == "" && env["ONEAPI_DEVICE_SELECTOR"] == "!*:*" || !PhysicalAcceleratorPlatform(w.Machine.GPU) {
 		return nil, nil
 	}
-	selector := w.DeviceBinding
-	if selector == "" {
-		selector = w.Machine.Device
+	cards := w.boundCards()
+	if len(cards) == 0 {
+		return nil, nativeIsolationRefusal("native_isolation_gpu_pci_mapping", nil)
 	}
-	var pci string
-	if w.selectedDevice != nil {
-		pci = w.selectedDevice.pciBusAddress()
-	}
-	if pci == "" {
-		for _, d := range w.Machine.Devices {
-			if d.Platform == w.Machine.GPU && (d.Selector == selector || d.ID == w.Machine.Device) {
-				pci = d.pciBusAddress()
-				break
+	nodes := []string{}
+	for _, d := range cards {
+		pci := d.pciBusAddress()
+		if pci == "" {
+			return nil, nativeIsolationRefusal("native_isolation_gpu_pci_mapping", nil)
+		}
+		probe := backendFor(d.Platform).nativeNodes
+		if probe == nil {
+			return nil, nativeIsolationRefusal("native_isolation_gpu_node_missing", nil)
+		}
+		found, err := probe(pci, acceleratorNodeProbe{readFile: os.ReadFile, glob: filepath.Glob, evalSymlinks: filepath.EvalSymlinks})
+		if err != nil {
+			return nil, err
+		}
+		for _, node := range found {
+			if !slices.Contains(nodes, node) {
+				nodes = append(nodes, node)
 			}
 		}
 	}
-	if pci == "" {
-		return nil, nativeIsolationRefusal("native_isolation_gpu_pci_mapping", nil)
-	}
-	if nodes := backendFor(w.Machine.GPU).nativeNodes; nodes != nil {
-		return nodes(pci, acceleratorNodeProbe{readFile: os.ReadFile, glob: filepath.Glob, evalSymlinks: filepath.EvalSymlinks})
-	}
-	return nil, nativeIsolationRefusal("native_isolation_gpu_node_missing", nil)
+	return nodes, nil
 }
 
 func nativePolicyArgs(p nativeLinuxPolicy, payload []string) ([]string, error) {

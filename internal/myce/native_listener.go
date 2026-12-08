@@ -35,9 +35,6 @@ func verifyNativeListenerContext(ctx context.Context, port string, group int) er
 	if runtime.GOOS == "linux" {
 		return verifyLinuxNativeListener(port, owned)
 	}
-	if runtime.GOOS != "darwin" {
-		return errors.New("native listener ownership unsupported on this OS")
-	}
 	return verifyNativeListenerBounded(ctx, func() error { return verifyDarwinNativeListener(port, owned) })
 }
 

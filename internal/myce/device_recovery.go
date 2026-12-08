@@ -15,23 +15,21 @@ import (
 	"time"
 )
 
-// A normal result is positive vendor evidence, never command success alone.
-type DeviceHealthProbe func(context.Context, MachineDevice) (bool, error)
-
-// DeviceHealthReportProbe preserves component evidence for same-batch model
-// capability comparison. Legacy/custom boolean probes retain their contract.
-type DeviceHealthReportProbe func(context.Context, MachineDevice) (DeviceHealthReport, error)
+// DeviceHealthReport is positive vendor evidence, never command success alone.
+// A backend whose probe has no component readings reports its verdict as an
+// error; component readings keep Unknown separate from malformed or missing
+// evidence, so a same-model sibling comparison can qualify them.
 type DeviceHealthReport struct {
 	Components map[string]string
 }
 
-var requiredXPUHealth = []string{"core_temperature", "power", "memory"}
+var healthComponents = []string{"core_temperature", "power", "memory"}
 
 func (r DeviceHealthReport) proof(sibling *DeviceHealthReport) ([]string, error) {
 	var unsupported []string
-	for _, component := range requiredXPUHealth {
-		status := r.Components[component]
-		if status == "OK" {
+	for _, component := range healthComponents {
+		status, reported := r.Components[component]
+		if !reported || status == "OK" {
 			continue
 		}
 		code := "health_component_failed"
@@ -220,10 +218,10 @@ func (w *Worker) quarantineHealth(ctx context.Context, root *workerStore) map[st
 	if len(w.faultHealth) > 0 {
 		return w.faultHealth // Await a kernel scan after these observations.
 	}
-	if w.DeviceHealthProbe == nil && w.DeviceHealthReportProbe == nil || len(w.faults.Devices) == 0 {
+	if len(w.faults.Devices) == 0 {
 		return nil
 	}
-	devices, faults, probe, clock := slices.Clone(w.Machine.Devices), maps.Clone(w.faults.Devices), w.DeviceHealthProbe, w.Clock
+	devices, faults, clock := slices.Clone(w.Machine.Devices), maps.Clone(w.faults.Devices), w.Clock
 	comparisonDevices := slices.Clone(devices) // Keep healthy siblings outside the due-target filter.
 	devices = slices.DeleteFunc(devices, func(d MachineDevice) bool {
 		key := deviceFaultKey(d)
@@ -240,7 +238,6 @@ func (w *Worker) quarantineHealth(ctx context.Context, root *workerStore) map[st
 		return nil
 	}
 
-	reportProbe := w.DeviceHealthReportProbe
 	teardowns := maps.Clone(w.faults.Teardowns)
 	// Compare within one control interval plus the prior kernel-cost prediction.
 	// Freeze the allowance before starting: a stalled query cannot enlarge its own validity window.
@@ -259,7 +256,7 @@ func (w *Worker) quarantineHealth(ctx context.Context, root *workerStore) map[st
 				return r
 			}
 			r := reading{started: clock.Now()}
-			r.report, r.err = reportProbe(ctx, d)
+			r.report, r.err = deviceHealth(ctx, d)
 			r.at = clock.Now()
 			reports[key] = r
 			return r
@@ -270,54 +267,42 @@ func (w *Worker) quarantineHealth(ctx context.Context, root *workerStore) map[st
 			if f.Reason == "" || f.RepeatedTeardown {
 				continue
 			}
-			h := deviceHealthObservation{event: f.Event, started: clock.Now()}
-			var normal bool
-			var err error
-			if reportProbe != nil && backendFor(d.Platform).healthReport != nil {
-				target := readReport(d)
-				r, errRead := target.report, target.err
-				h.started, h.at = target.started, target.at
-				err = errRead
-				if err == nil {
-					_, err = r.proof(nil)
-					if _, comparisonErr := r.proof(&r); err != nil && comparisonErr == nil && d.Fingerprint != "" {
-						for _, sibling := range comparisonDevices {
-							if sibling.Platform != d.Platform || sibling.Identity == d.Identity || sibling.Fingerprint != d.Fingerprint || sibling.Reason != "" || faults[deviceFaultKey(sibling)].Reason != "" {
-								continue
-							}
-							comparison := readReport(sibling)
-							s, siblingErr := comparison.report, comparison.err
-							if siblingErr != nil {
-								continue
-							}
-							// A healthy comparator may lack a capability, but must
-							// positively pass every component it can determine.
-							if _, siblingErr = s.proof(&s); siblingErr != nil {
-								continue
-							}
-							span := latestHealthTime(target.at, comparison.at).Sub(earliestHealthTime(target.started, comparison.started))
-							if span < 0 || span > comparisonWindow {
-								err = &DeviceHealthFailure{Code: "health_probe_comparison_stale"}
-								continue
-							}
-							h.siblingStarted, h.siblingAt = comparison.started, comparison.at
-							h.unsupported, err = r.proof(&s)
-							h.sibling, h.model = deviceFaultKey(sibling), d.Fingerprint
-							h.siblingTeardown = teardowns[h.sibling].Event
-							if err == nil {
-								break
-							}
+			target := readReport(d)
+			h := deviceHealthObservation{event: f.Event, started: target.started, at: target.at}
+			r, err := target.report, target.err
+			if err == nil {
+				_, err = r.proof(nil)
+				if _, comparisonErr := r.proof(&r); err != nil && comparisonErr == nil && d.Fingerprint != "" {
+					for _, sibling := range comparisonDevices {
+						if sibling.Platform != d.Platform || sibling.Identity == d.Identity || sibling.Fingerprint != d.Fingerprint || sibling.Reason != "" || faults[deviceFaultKey(sibling)].Reason != "" {
+							continue
+						}
+						comparison := readReport(sibling)
+						s, siblingErr := comparison.report, comparison.err
+						if siblingErr != nil {
+							continue
+						}
+						// A healthy comparator may lack a capability, but must
+						// positively pass every component it can determine.
+						if _, siblingErr = s.proof(&s); siblingErr != nil {
+							continue
+						}
+						span := latestHealthTime(target.at, comparison.at).Sub(earliestHealthTime(target.started, comparison.started))
+						if span < 0 || span > comparisonWindow {
+							err = &DeviceHealthFailure{Code: "health_probe_comparison_stale"}
+							continue
+						}
+						h.siblingStarted, h.siblingAt = comparison.started, comparison.at
+						h.unsupported, err = r.proof(&s)
+						h.sibling, h.model = deviceFaultKey(sibling), d.Fingerprint
+						h.siblingTeardown = teardowns[h.sibling].Event
+						if err == nil {
+							break
 						}
 					}
 				}
-				normal = err == nil
-			} else if probe != nil {
-				normal, err = probe(ctx, d)
-				h.at = clock.Now()
-			} else {
-				err = exec.ErrNotFound
 			}
-			h.normal, h.failure = normal && err == nil, deviceHealthFailure(normal, err)
+			h.normal, h.failure = err == nil, deviceHealthFailure(err == nil, err)
 			out[key] = h
 		}
 		return out, nil
@@ -463,24 +448,22 @@ func deviceHealthProbeName(platform string) string {
 	return "vendor health"
 }
 
-// DeviceHealth is read-only and targets the physical vendor identity. Unsupported
+// deviceHealth is read-only and targets the physical vendor identity. Unsupported
 // tools/fields, malformed output and unknown health retain quarantine.
-func (p MachineProbe) DeviceHealth(ctx context.Context, d MachineDevice) (bool, error) {
-	if p.Command == nil {
-		return false, exec.ErrNotFound
+func deviceHealth(ctx context.Context, d MachineDevice) (DeviceHealthReport, error) {
+	probe := backendFor(d.Platform).health
+	if probe == nil {
+		return DeviceHealthReport{}, &DeviceHealthFailure{Code: "health_probe_unsupported"}
 	}
-	if probe := backendFor(d.Platform).health; probe != nil {
-		return probe(p, ctx, d)
-	}
-	return false, &DeviceHealthFailure{Code: "health_probe_unsupported"}
-}
-
-// XPUHealthReport keeps Unknown separate from malformed/missing evidence.
-// Only explicit undeterminable readings can qualify a sibling comparison.
-func (p MachineProbe) XPUHealthReport(ctx context.Context, d MachineDevice) (DeviceHealthReport, error) {
+	p := workerMachineProbe()
 	if p.Command == nil {
 		return DeviceHealthReport{}, exec.ErrNotFound
 	}
+	return probe(p, ctx, d)
+}
+
+// Only explicit undeterminable readings can qualify a sibling comparison.
+func xpuDeviceHealth(p MachineProbe, ctx context.Context, d MachineDevice) (DeviceHealthReport, error) {
 	if d.pciAddress == "" {
 		return DeviceHealthReport{}, &DeviceHealthFailure{Code: "health_probe_identity_unavailable"}
 	}
@@ -495,7 +478,8 @@ func (p MachineProbe) XPUHealthReport(ctx context.Context, d MachineDevice) (Dev
 	if _, failed := health["error"]; failed {
 		return DeviceHealthReport{}, &DeviceHealthFailure{Code: "health_probe_error"}
 	}
-	report := DeviceHealthReport{Components: map[string]string{}}
+	// A required component the tool omits stays reported as missing.
+	report := DeviceHealthReport{Components: map[string]string{"core_temperature": "", "power": "", "memory": ""}}
 	for _, component := range []struct{ field, name string }{
 		{"core_temperature", "core_temperature"}, {"power_health", "power"}, {"memory_health", "memory"},
 	} {
@@ -543,10 +527,10 @@ func (p MachineProbe) XPUHealthReport(ctx context.Context, d MachineDevice) (Dev
 	return report, nil
 }
 
-func cudaDeviceHealth(p MachineProbe, ctx context.Context, d MachineDevice) (bool, error) {
+func cudaDeviceHealth(p MachineProbe, ctx context.Context, d MachineDevice) (DeviceHealthReport, error) {
 	data, err := p.Command(ctx, "nvidia-smi", "-q", "-x", "-i", d.Identity)
 	if err != nil {
-		return false, deviceHealthFailure(false, err)
+		return DeviceHealthReport{}, deviceHealthFailure(false, err)
 	}
 	var report struct {
 		GPUs []struct {
@@ -555,19 +539,13 @@ func cudaDeviceHealth(p MachineProbe, ctx context.Context, d MachineDevice) (boo
 		} `xml:"gpu"`
 	}
 	if err := xml.Unmarshal(data, &report); err != nil {
-		return false, &DeviceHealthFailure{Code: "health_probe_invalid_output"}
+		return DeviceHealthReport{}, &DeviceHealthFailure{Code: "health_probe_invalid_output"}
 	}
 	if len(report.GPUs) != 1 || report.GPUs[0].UUID != d.Identity {
-		return false, &DeviceHealthFailure{Code: "health_probe_identity_mismatch"}
+		return DeviceHealthReport{}, &DeviceHealthFailure{Code: "health_probe_identity_mismatch"}
 	}
-	return strings.TrimSpace(report.GPUs[0].Recovery) == "None", nil
-}
-
-func xpuDeviceHealth(p MachineProbe, ctx context.Context, d MachineDevice) (bool, error) {
-	r, err := p.XPUHealthReport(ctx, d)
-	if err != nil {
-		return false, err
+	if strings.TrimSpace(report.GPUs[0].Recovery) != "None" {
+		return DeviceHealthReport{}, &DeviceHealthFailure{Code: "health_probe_unhealthy"}
 	}
-	_, err = r.proof(nil)
-	return err == nil, err
+	return DeviceHealthReport{}, nil
 }
