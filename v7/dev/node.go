@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"mycelium/v7/api"
@@ -45,14 +46,20 @@ type QueueNode struct {
 	Blobs   contract.Blobs
 	Handler http.Handler
 	cfg     QueueConfig
-	mirror  *files.Mirror // nil without a NAS root
+	mirror  mirror // nil without a NAS root
+}
+
+// mirror is the checkpoint mirror as the node drives it (*files.Mirror).
+type mirror interface {
+	Run(ctx context.Context, q contract.Queue) error
+	Alerts(now time.Time) []contract.Alert
 }
 
 // withHealth is the queue as status and health delivery read it: core's
 // view plus the node's own alerts (the checkpoint mirror's).
 type withHealth struct {
 	*core.Queue
-	mirror *files.Mirror
+	mirror mirror
 }
 
 func (h withHealth) View(ctx context.Context) (contract.View, error) {
@@ -119,26 +126,39 @@ const sweepEvery = time.Hour
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
 // and checkpoint mirror beside it, and completion and health delivery.
 func (n *QueueNode) Run(ctx context.Context) error {
-	// The mirror has its own loop: a NAS write can block in the kernel for
-	// as long as the mount hangs, and that must not stop retention. Its
-	// error is buffered, and shutdown waits only for the other two.
-	errs := make(chan error, 3)
-	go func() { errs <- api.Deliver(ctx, n.health(), n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) }()
-	go func() { errs <- n.sweep(ctx) }()
-	go func() {
-		if n.mirror == nil {
-			errs <- nil
-			return
-		}
-		errs <- n.mirror.Run(ctx, n.Queue)
-	}()
+	// Shutdown joins delivery and the sweep, never the mirror: a NAS write
+	// can block in the kernel for as long as the mount hangs. Each loop's
+	// result has its own place, so no completion that races cancellation
+	// can be taken for another's.
+	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
+	var joined sync.WaitGroup
+	var deliverErr, sweepErr error
+	loop := func(dst *error, run func() error) {
+		joined.Add(1)
+		go func() {
+			defer joined.Done()
+			if *dst = run(); *dst != nil {
+				failed <- *dst
+			}
+		}()
+	}
+	loop(&deliverErr, func() error { return api.Deliver(ctx, n.health(), n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) })
+	loop(&sweepErr, func() error { return n.sweep(ctx) })
+	if n.mirror != nil {
+		go func() {
+			if err := n.mirror.Run(ctx, n.Queue); err != nil {
+				failed <- err
+			}
+		}()
+	}
 	clock := n.cfg.Clock
 	for {
 		select {
 		case <-ctx.Done():
-			return errors.Join(<-errs, <-errs)
-		case err := <-errs:
-			if ctx.Err() == nil && err != nil {
+			joined.Wait()
+			return errors.Join(deliverErr, sweepErr)
+		case err := <-failed:
+			if ctx.Err() == nil {
 				return err
 			}
 		case <-clock.After(tickEvery):

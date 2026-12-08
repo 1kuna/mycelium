@@ -834,3 +834,19 @@ func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 		t.Fatalf("an unchanged answer was sent again: %+v", inv)
 	}
 }
+
+// A memory kill that lands between two samples still records what the
+// attempt was charged: the kernel's peak at exit, not a zero reading (seen
+// on the shadow canary).
+func TestMemoryKillRecordsTheKernelPeak(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(*contract.Launch) {})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.proc(0).exit(contract.Exit{Code: 137, Signaled: true, OOM: true, RAMPeak: 64 << 20})
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	res, _ := h.api.result()
+	if peak := res.Peaks["ram"]; res.Cause == nil || res.Cause.Code != "memory_killed" || !peak.Killed || peak.Bytes != 64<<20 {
+		t.Fatalf("result %+v, ram peak %+v", res, peak)
+	}
+}

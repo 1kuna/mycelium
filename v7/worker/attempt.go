@@ -426,7 +426,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	case exit.OOM:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]
-		peak.Killed = true
+		// A kill between two samples leaves the sampled peak short of what
+		// was charged, even zero; the kernel's own high-water is the rest.
+		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		res.Peaks["ram"] = peak
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true

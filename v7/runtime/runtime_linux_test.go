@@ -21,7 +21,8 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	}
 	hog := spec(t, `perl -e '$x = "a" x (256*1024*1024); sleep 30'`)
 	hog.MemoryLimit = 64 << 20
-	if e := waitExitOf(t, start(t, r, hog), 20*time.Second); !e.OOM {
+	// The kill lands between samples; memory.peak still shows the charge.
+	if e := waitExitOf(t, start(t, r, hog), 20*time.Second); !e.OOM || e.RAMPeak < hog.MemoryLimit/2 {
 		t.Fatalf("exit %+v", e)
 	}
 	select {
