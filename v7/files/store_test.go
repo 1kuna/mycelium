@@ -88,6 +88,47 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	}
 }
 
+// rivalTransport lets another sender of the same bytes finish the upload
+// just before this sender's first PATCH, which then finds no session.
+type rivalTransport struct {
+	base  http.RoundTripper
+	rival func()
+	once  sync.Once
+}
+
+func (r *rivalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPatch {
+		r.once.Do(r.rival)
+	}
+	return r.base.RoundTrip(req)
+}
+
+// Two attempts that write byte-identical outputs upload them at once; the
+// one whose session the other finished must find the stored blob, not fail
+// the attempt with file_upload_not_found.
+func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	rival := &rivalTransport{base: q.srv.Client().Transport, rival: func() {
+		if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+			t.Errorf("rival create: %s", res.Status)
+		}
+		res := rawRequest(t, q, http.MethodPatch, uploadsPath+ref.SHA256, data, map[string]string{
+			"Tus-Resumable": tusVersion, "Upload-Offset": "0", "Content-Type": tusContent,
+		})
+		if res.StatusCode != http.StatusNoContent {
+			t.Errorf("rival patch: %s", res.Status)
+		}
+	}}
+	path := t.TempDir() + "/result.txt"
+	writeFile(t, path, data)
+	got, err := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rival}).Put(context.Background(), path)
+	if err != nil || got != ref {
+		t.Fatalf("Put = %+v, %v", got, err)
+	}
+}
+
 func rawRequest(t *testing.T, q *queueSide, method, path string, body []byte, headers map[string]string) *http.Response {
 	t.Helper()
 	req, _ := http.NewRequest(method, q.srv.URL+path, bytes.NewReader(body))
