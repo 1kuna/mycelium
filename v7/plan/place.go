@@ -190,7 +190,7 @@ func (p *pass) start(j *job, r *route, why string) {
 	for name, n := range r.need(cards) {
 		expected[name] = uint64(n)
 	}
-	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards,
+	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
 		Cores: r.cores, Expected: expected, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {

@@ -304,21 +304,29 @@ func (q *Queue) newJob(w *txn, spec contract.Spec, fp, notify string) *store.Job
 			child := &store.Job{ID: newID(), Spec: c, State: contract.StateQueued, Queued: w.now, WaitingSince: w.now, Parent: j.ID, Piece: p.Key}
 			w.create(child)
 			j.Children = append(j.Children, child.ID)
-			q.ready(w, child)
 		}
-		return j
 	}
 	q.ready(w, j)
 	return j
 }
 
-// ready resolves a new job's producer edge, or starts its start window.
+// ready resolves a new job's producer edge, or starts its start window. A
+// fan-out's pieces share its edge, which is decided once, for the whole
+// fan-out, after every piece exists.
 func (q *Queue) ready(w *txn, j *store.Job) {
 	if j.Spec.After == nil {
-		q.markReady(w, j)
+		for _, id := range j.Children {
+			q.markReady(w, w.job(id))
+		}
+		if len(j.Children) == 0 {
+			q.markReady(w, j)
+		}
 		return
 	}
 	j.Dependency = &contract.DependencyState{State: "blocked"}
+	for _, id := range j.Children {
+		w.job(id).Dependency = &contract.DependencyState{State: "blocked"}
+	}
 	q.resolve(w, j.ID)
 }
 

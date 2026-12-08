@@ -303,13 +303,15 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 }
 
 // devicesFor resolves the launch's devices against this machine's inventory
-// and refuses a device that is gone, faulted or held by another live attempt.
+// and refuses a device that is gone, faulted, or held by another live
+// attempt it can't share by the planner's own rule (contract.SharesDevice).
 func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	held := map[string]bool{}
 	for _, other := range w.attempts {
-		if other != a && !other.letGo && other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused {
+		if other != a && !other.letGo && other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused &&
+			!contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) {
 			for _, id := range other.launch.Devices {
 				held[id] = true
 			}

@@ -24,13 +24,15 @@ var t0 = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 // first fresh, on, idle machine that has its tools (one attempt per machine), and gives every
 // other waiting job a Mycelium reason: releasing while a stop is in progress.
 type fakePlanner struct {
-	mu    sync.Mutex
-	stops []contract.Stop
+	mu      sync.Mutex
+	stops   []contract.Stop
+	devices []string // every start's devices
+	whole   bool     // every start holds them whole
 }
 
 func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 	p.mu.Lock()
-	stops := p.stops
+	stops, devices, whole := p.stops, p.devices, p.whole
 	p.stops = nil
 	p.mu.Unlock()
 	out := contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{}, Stops: stops}
@@ -67,7 +69,7 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 				continue
 			}
 			busy[m.ID], placed = true, true
-			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Expected: map[string]uint64{"ram": 1 << 30}, Cores: 1, Why: "first fit"})
+			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Devices: devices, Whole: whole, Expected: map[string]uint64{"ram": 1 << 30}, Cores: 1, Why: "first fit"})
 			break
 		}
 		if !placed && releasing {

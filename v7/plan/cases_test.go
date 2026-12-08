@@ -465,3 +465,74 @@ func TestMakingRoomStopsOnlyWorkTheBeneficiaryCanUse(t *testing.T) {
 		t.Fatalf("reason %+v", r)
 	}
 }
+
+// MY-30, MY-70: production shares a card a lower-tier attempt uses with
+// room to spare, and the grant is one the worker launches. Both attempts
+// carry measured card peaks, so neither holds the card whole; the start says
+// so, and SharesDevice, the rule the worker applies, admits it beside the
+// holder. A holder granted the whole card (no measured peak) is stopped
+// instead of shared.
+func TestSharedCardGrantIsOneTheWorkerLaunches(t *testing.T) {
+	for _, holderWhole := range []bool{false, true} {
+		m := node("a", 32, 128, card{"cuda:0", "cuda", 24})
+		low := cardJob("low", "cuda", 1, 2, 8, 8)
+		if !holderWhole {
+			known(&low, "a", 0, time.Hour, time.Minute, 1)
+		}
+		run(&m, &low, t0.Add(-10*time.Minute), "cuda:0")
+		if m.Running[0].Whole != holderWhole {
+			t.Fatalf("holder whole %v, want %v", m.Running[0].Whole, holderWhole)
+		}
+		prod := cardJob("prod", "cuda", 1, 2, 8, 8)
+		prod.Class = "production"
+		known(&prod, "a", 0, time.Hour, time.Minute, 1)
+		p := planChecked(t, snapshot([]contract.MachineView{m}, low, prod))
+		s := startOf(p, "prod")
+		if holderWhole {
+			if s != nil || len(p.Stops) != 1 || p.Stops[0].Ref.Job != "low" {
+				t.Fatalf("beside a whole-card holder: start %+v, stops %+v", s, p.Stops)
+			}
+			continue
+		}
+		if s == nil || len(s.Devices) != 1 || s.Devices[0] != "cuda:0" || s.Whole || len(p.Stops) != 0 {
+			t.Fatalf("start %+v, stops %+v, reason %+v", s, p.Stops, p.Reasons["prod"])
+		}
+		if !contract.SharesDevice(m.Running[0].Whole, s.Whole) {
+			t.Fatal("the worker's rule refuses the planner's grant")
+		}
+	}
+}
+
+// Round-7 non-blocking 1 (MY-70): backfill tries every card before it waits.
+// Both cards have 5 GiB free and both are candidates for the production
+// head. On cuda:0 a production holder due to end frees the 8 GiB the head
+// needs; the rest of cuda:1 is used outside Mycelium, so the head can never
+// use it. A 4 GiB lower-ranked job of unknown duration starts on cuda:1 at
+// once, and the head keeps cuda:0.
+func TestBackfillTriesEveryCardBeforeWaiting(t *testing.T) {
+	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	for i, pl := range m.Sample.Pools {
+		switch pl.Name {
+		case "cuda:0":
+			m.Sample.Pools[i].FreeBytes -= 14 * gb
+		case "cuda:1":
+			m.Sample.Pools[i].FreeBytes -= 19 * gb
+		}
+	}
+	holder := cardJob("holder", "cuda", 1, 2, 4, 5)
+	holder.Class = "production"
+	known(&holder, "a", 0, time.Hour, time.Minute, 1)
+	run(&m, &holder, t0.Add(-50*time.Minute), "cuda:0")
+	head := cardJob("head", "cuda", 1, 2, 4, 8)
+	head.Class = "production"
+	known(&head, "a", 0, time.Hour, time.Minute, 1)
+	low := cardJob("low", "cuda", 1, 2, 4, 4)
+	known(&low, "a", 0, contract.Unknown, contract.Unknown, 1)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, head, low))
+	if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom {
+		t.Fatalf("head %+v", r)
+	}
+	if s := startOf(p, "low"); s == nil || len(s.Devices) != 1 || s.Devices[0] != "cuda:1" || len(p.Stops) != 0 {
+		t.Fatalf("low %+v (%+v), stops %+v", s, p.Reasons["low"], p.Stops)
+	}
+}

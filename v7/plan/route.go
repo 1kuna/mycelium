@@ -151,24 +151,60 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 		return r
 	}
 	r.prepare = !contract.Prepared(*v, m.v.Ready)
+	var g gone // what has released by the route's start
 	if cards, ok := m.fit(r, nil); ok {
 		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
-	} else if r.start, r.devices, r.known = m.earliest(r, p.now); !r.known {
+	} else if r.start, r.devices, g, r.known = m.earliest(r, p.now); !r.known {
 		cards, reach := m.fit(r, every)
 		if !reach {
 			b := p.reason(contract.ReasonOwnerBusy, m.v.ID, nil, "other programs on the machine use the room it needs")
 			r.block = &b
 			return r
 		}
-		r.devices = cards
+		r.devices, g = cards, every
 	}
-	for _, f := range m.fences {
-		if f.head.rank.compare(j.rank) < 0 && !f.admits(r, r.startOr(p.soon(m))) {
-			r.fence = f
-			break
-		}
-	}
+	r.fence = p.fenceOf(r, g)
 	return r
+}
+
+// fenceOf is the first higher-ranked head's fence that refuses r. Before it
+// is refused, r tries every other set of cards it can hold at its start, and
+// takes the first every fence admits (MY-70): a card no head needs serves it
+// as well as one a head is due to get.
+func (p *pass) fenceOf(r *route, g gone) *fence {
+	m := r.m
+	start := r.startOr(p.soon(m))
+	refusing := func() *fence {
+		for _, f := range m.fences {
+			if f.head.rank.compare(r.j.rank) < 0 && !f.admits(r, start) {
+				return f
+			}
+		}
+		return nil
+	}
+	first := refusing()
+	if first == nil || r.v.Cards == 0 {
+		return first
+	}
+	tried := r.devices
+	var admitted []string
+	m.cardSets(r, g, func(set []string) bool {
+		if slices.Equal(set, tried) {
+			return true
+		}
+		r.devices = set
+		if refusing() == nil {
+			admitted = set
+			return false
+		}
+		return true
+	})
+	if admitted == nil {
+		r.devices = tried
+		return first
+	}
+	r.devices = admitted
+	return nil
 }
 
 // uncontestedFirst orders cards so the ones fewer higher-ranked heads here

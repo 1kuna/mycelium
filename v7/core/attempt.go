@@ -315,9 +315,20 @@ func (w *txn) consumers(j *store.Job) []string {
 // called when a consumer is created or opened and whenever the job or piece
 // its edge names finishes, so no order of submit, finish and settle leaves
 // a consumer waiting on a producer that already ended.
+//
+// A fan-out's pieces share its edge, and the fan-out decides it: ready
+// passes to every piece, and a producer that will never deliver fails or
+// cancels the fan-out, which takes its pieces with it. Deciding it per piece
+// would settle the fan-out from whichever pieces existed or finished first.
 func (q *Queue) resolve(w *txn, id string) {
 	c := w.view(id)
 	if c == nil || c.Spec.After == nil || c.State.Terminal() || c.CancelledAt != nil || c.Dependency != nil && c.Dependency.State == "ready" {
+		return
+	}
+	if p := q.fanOut(w, c); p != nil {
+		if p.Dependency != nil && p.Dependency.State == "ready" {
+			q.follow(w, w.job(id), p.Dependency)
+		}
 		return
 	}
 	a := c.Spec.After
@@ -349,11 +360,37 @@ func (q *Queue) resolve(w *txn, id string) {
 		files[local] = ref
 	}
 	cj := w.job(id)
-	cj.Dependency = &contract.DependencyState{State: "ready", Execution: u.exec, Files: files}
-	cj.WaitingSince = w.now
+	dep := &contract.DependencyState{State: "ready", Execution: u.exec, Files: files}
 	w.see = append(w.see, refs(files)...)
+	if len(cj.Children) == 0 {
+		q.follow(w, cj, dep)
+		return
+	}
+	cj.Dependency = dep
 	w.note(cj.ID, "upstream ready")
-	q.markReady(w, cj)
+	for _, cid := range w.liveChildren(cj) {
+		q.resolve(w, cid)
+	}
+}
+
+// fanOut is the live fan-out whose edge piece c shares, or nil.
+func (q *Queue) fanOut(w *txn, c *store.Job) *store.Job {
+	if c.Parent == "" {
+		return nil
+	}
+	if p := w.view(c.Parent); p != nil && p.Spec.FanOut != nil && !p.State.Terminal() {
+		return p
+	}
+	return nil
+}
+
+// follow makes a waiting job ready on its decided edge.
+func (q *Queue) follow(w *txn, j *store.Job, dep *contract.DependencyState) {
+	d := *dep
+	d.Files = maps.Clone(dep.Files)
+	j.Dependency, j.WaitingSince = &d, w.now
+	w.note(j.ID, "upstream ready")
+	q.markReady(w, j)
 }
 
 // edge is what an `after:` edge sees of its producer (the job, or the one
@@ -536,7 +573,7 @@ func (q *Queue) cancel(w *txn, j *store.Job, why string) {
 		q.cancel(w, w.job(id), "parent cancelled")
 	}
 	for id, c := range q.jobs {
-		if c.Spec.After != nil && c.Spec.After.Job == j.ID {
+		if c.Spec.After != nil && c.Spec.After.Job == j.ID && q.fanOut(w, c) == nil {
 			cj := w.job(id)
 			q.cancel(w, cj, "upstream cancelled")
 			cj.Diagnostic = "upstream_cancelled"

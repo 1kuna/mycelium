@@ -76,7 +76,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 	current := map[string]*contract.RunningAttempt{}
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
-		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Cores: a.Cores, Expected: a.Expected,
+		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
 			StartedAt: a.GrantedAt, Stopping: a.Stop != nil || a.EndedAt != nil, Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
 		if a.Stop != nil {
 			ra.StopAt = a.Stop.At
@@ -251,7 +251,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			v := q.variants[st.Job][st.Variant]
 			a := &store.Attempt{
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
-				Variant: st.Variant, VariantKey: contract.VariantKey(v), Target: v.Target.On(m.rec.Inventory.Kind), Devices: st.Devices, Cores: st.Cores,
+				Variant: st.Variant, VariantKey: contract.VariantKey(v), Target: v.Target.On(m.rec.Inventory.Kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 				Expected: st.Expected, Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
