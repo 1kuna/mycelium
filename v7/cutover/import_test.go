@@ -5,15 +5,22 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
 	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
+	"mycelium/v7/store"
 )
 
 var importAt = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
@@ -244,5 +251,107 @@ func TestCopyBlobsVerifiesAndReportsMissing(t *testing.T) {
 	bad := Report{Files: []contract.FileRef{{SHA256: good.SHA256, SizeBytes: 99}}}
 	if err := CopyBlobs(&bad, from, t.TempDir()); err == nil {
 		t.Fatal("a blob that fails its digest was accepted")
+	}
+}
+
+// r6.77 state the job translation must carry beyond the fixture: an
+// extension-style fan-out dispatched up to its cursor (one piece done, two
+// never assigned), a completion r6.77 already delivered beside one it still
+// owes, and a command failure's exit code.
+func TestImportCarriesCursorDeliveryAndExitCode(t *testing.T) {
+	var posts sync.Map
+	recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e struct {
+			JobID string `json:"job_id"`
+		}
+		json.NewDecoder(r.Body).Decode(&e)
+		n, _ := posts.LoadOrStore(e.JobID, new(atomic.Int32))
+		n.(*atomic.Int32).Add(1)
+	}))
+	defer recv.Close()
+	out := filepath.Join(t.TempDir(), "dump.jsonl")
+	ok := `{"sha256":"` + strings.Repeat("d", 64) + `","size_bytes":2}`
+	dump := strings.Join([]string{
+		`{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`,
+		`{"kind":"receiver","project":"proj","name":"hook","url":"` + recv.URL + `"}`,
+		`{"kind":"job","id":"fanpart1","spec":{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"fan_out":{"pieces":[{"key":"a","args":["1"]},{"key":"b","args":["2"]},{"key":"c","args":["3"]}],"max_concurrency":1},"outputs":{"o":"o"}},"state":"queued","queued":"2026-12-08T09:00:00Z","fan_out_children":["pieceaa1"],"fan_out_next":1}`,
+		`{"kind":"job","id":"pieceaa1","spec":{"name":"sweep","project":"proj","priority":"experiment","run":{"command":["sweep","1"]},"needs":{"platform":{},"memory_gb":0},"resumable":false,"outputs":{"o":"o"}},"state":"succeeded","queued":"2026-12-08T09:00:00Z","attempt":1,"batch_parent":"fanpart1","piece":"a","output_refs":{"o":` + ok + `},"finished_at":"2026-12-08T09:30:00Z"}`,
+		`{"kind":"job","id":"delivrd1","spec":{"name":"x","project":"proj","priority":"experiment","run":{"command":["x"]},"needs":{"platform":{},"memory_gb":0},"resumable":false},"state":"succeeded","queued":"2026-12-08T09:00:00Z","attempt":1,"finished_at":"2026-12-08T10:00:00Z","notify":"hook","notify_delivered":true}`,
+		`{"kind":"job","id":"owed0001","spec":{"name":"y","project":"proj","priority":"experiment","run":{"command":["y"]},"needs":{"platform":{},"memory_gb":0},"resumable":false},"state":"succeeded","queued":"2026-12-08T09:00:00Z","attempt":1,"finished_at":"2026-12-08T10:00:00Z","notify":"hook"}`,
+		`{"kind":"job","id":"exit0042","spec":{"name":"z","project":"proj","priority":"experiment","run":{"command":["z"]},"needs":{"platform":{},"memory_gb":0},"resumable":false},"state":"failed","queued":"2026-12-08T09:00:00Z","attempt":1,"finished_at":"2026-12-08T10:00:00Z","exit_code":42,"cause":{"operation":"command","class":"command_exit","exit_code":42}}`,
+	}, "\n") + "\n"
+	os.WriteFile(out, []byte(dump), 0o600)
+	clock := contract.NewFakeClock(importAt)
+	db := filepath.Join(t.TempDir(), "queue.db")
+	rep, err := Import(out, db, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.States["queued"] != 3 {
+		t.Fatalf("undispatched pieces not created: %+v", rep.States)
+	}
+	// Each new piece is derived as v7's submit derives one (replies hide run).
+	commands := map[string][]string{}
+	sd, err := store.Open(db, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd.Read(func(tx *store.Tx) error {
+		return tx.Jobs("", nil, func(j *store.Job) error {
+			if j.Parent == "fanpart1" {
+				commands[j.Piece] = j.Spec.Run.Command
+			}
+			return nil
+		})
+	})
+	sd.Close()
+	if !slices.Equal(commands["b"], []string{"sweep", "2"}) || !slices.Equal(commands["c"], []string{"sweep", "3"}) {
+		t.Fatalf("piece commands %v", commands)
+	}
+	q, err := core.Open(core.Config{DB: db, Clock: clock, Planner: startFirst{}, Variants: oneVariant, Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
+		LegacyFingerprint: author.LegacyFingerprint, FileRetention: core.DefaultFileRetention})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	ctx := context.Background()
+
+	// The parent waits for every declared piece, never only the dispatched one.
+	q.Tick(ctx)
+	parent, _ := q.Job(ctx, "fanpart1")
+	if parent.State != contract.StateQueued || parent.FanOut == nil || len(parent.FanOut.Children) != 3 || parent.FanOut.Children[0] != "pieceaa1" {
+		t.Fatalf("parent %s, fan-out %+v", parent.State, parent.FanOut)
+	}
+	for i, id := range parent.FanOut.Children[1:] {
+		c, _ := q.Job(ctx, id)
+		key := []string{"b", "c"}[i]
+		if c.State != contract.StateQueued || c.Batch == nil || c.Batch.Parent != "fanpart1" || c.Batch.Pieces[0].Key != key {
+			t.Fatalf("piece %s: %s %+v", key, c.State, c.Batch)
+		}
+	}
+
+	// Imported command failures keep their code where clients read it.
+	if j, _ := q.Job(ctx, "exit0042"); j.ExecutionCause == nil || j.ExecutionCause.ExitCode == nil || *j.ExecutionCause.ExitCode != 42 {
+		t.Fatalf("execution cause %+v", j.ExecutionCause)
+	}
+
+	// Delivery posts the completion r6.77 still owed, never the delivered one.
+	dctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- api.Deliver(dctx, q, "", []string{"127.0.0.1"}, clock) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if n, ok := posts.Load("owed0001"); ok && n.(*atomic.Int32).Load() > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the owed completion was never posted")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if _, ok := posts.Load("delivrd1"); ok {
+		t.Fatal("a completion r6.77 already delivered was posted again")
 	}
 }

@@ -4,11 +4,13 @@ package dev
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"mycelium/v7/api"
@@ -171,6 +173,33 @@ func (n *QueueNode) beside(ctx context.Context) error {
 	}
 }
 
+// Hidden is what attempts never read: what every installed role keeps (its
+// config, credentials, joining file and identity, a co-installed queue's
+// database), the operator's fleet secrets (MY-23), and every credential file
+// an installed role names, wherever it lives: this worker's, a co-installed
+// role's, and those an earlier install of either used (r6.77's fleet
+// environment file, credentials, joining file, secret root and shared
+// authority password). This worker's own state root stays theirs.
+func Hidden(home string, n contract.NodeConfig) []string {
+	root := filepath.Join(home, ".local", "share", "mycelium")
+	hide := append([]string{root, filepath.Join(home, ".config", "myce"), n.Credentials, n.JoiningFile}, n.Hidden...)
+	configs, _ := filepath.Glob(filepath.Join(root, "*", "config.json"))
+	for _, path := range configs {
+		var c struct { // v7's keys and r6.77's
+			Credentials string   `json:"credentials"`
+			JoiningFile string   `json:"joining_file"`
+			Environment string   `json:"environment_file"`
+			SecretRoot  string   `json:"secret_root"`
+			SharedPass  string   `json:"shared_authority_password_file"`
+			Hidden      []string `json:"hidden_credentials"`
+		}
+		if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &c) == nil {
+			hide = append(append(hide, c.Credentials, c.JoiningFile, c.Environment, c.SecretRoot, c.SharedPass), c.Hidden...)
+		}
+	}
+	return slices.Compact(slices.Sorted(slices.Values(slices.DeleteFunc(hide, func(p string) bool { return p == "" }))))
+}
+
 // Close closes the queue database.
 func (n *QueueNode) Close() error { return n.Queue.Close() }
 
@@ -195,12 +224,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 	}
 	home, _ := os.UserHomeDir()
-	// Attempts never read what any installed role keeps (its config,
-	// credentials, joining file and identity, a co-installed queue's
-	// database) nor the operator's fleet secrets (MY-23); this worker's own
-	// state root stays theirs.
-	hide := []string{filepath.Join(home, ".local", "share", "mycelium"), filepath.Join(home, ".config", "myce"), n.Credentials, n.JoiningFile}
-	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: hide})
+	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: Hidden(home, n)})
 	sweeper := files.NewSweeper()
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret

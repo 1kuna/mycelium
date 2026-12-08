@@ -22,7 +22,7 @@ import (
 
 // Settings that make delivery survive a restart without resending.
 const (
-	notifySetting = "api.notify.deliveries"
+	notifySetting = contract.SettingNotifyDeliveries
 	healthSetting = "api.health.deliveries"
 )
 

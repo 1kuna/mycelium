@@ -7,6 +7,8 @@ package install
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,6 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -150,8 +153,8 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	dry := f.Bool("dry-run", false, "check and print the plan without changing anything")
 	root := f.String("root", "", "install under this directory instead of / (tests and previews)")
 	queue := f.String("queue", os.Getenv(contract.EnvQueue), "queue address")
-	nas := f.String("nas", "", "the fleet NAS root, when this machine mounts one")
 	n := contract.NodeConfig{Roles: []string{role}, Role: "node", FileRetention: 72 * time.Hour}
+	f.StringVar(&n.NASRoot, "nas", "", "the fleet NAS root, when this machine mounts one")
 	if role == "queue" {
 		f.StringVar(&n.Listen, "listen", "127.0.0.1:7331", "address the queue serves on")
 		f.StringVar(&n.JoiningListen, "joining-listen", ":7332", "pinned TLS address other machines join and work through")
@@ -176,6 +179,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 	prev := readPrevious(l.Config())
+	prev.carry(&n, func(name string) bool { return isSet(f, name) })
 	token, pin := prev.authority()
 	token = cmpOr(os.Getenv(contract.EnvToken), token)
 	if token == "" {
@@ -191,7 +195,6 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if !strings.HasPrefix(*queue, "https://") {
 		pin = ""
 	}
-	n.NASRoot = *nas
 	if role == "queue" && n.DB == "" && !prev.legacy {
 		n.DB = prev.DB // a reinstall keeps the database it serves
 	}
@@ -207,16 +210,22 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	s := Plan(l, n)
 	s.Authorize(*queue, token, pin)
 	if role == "queue" && prev.legacy {
-		// The r6.77 queue's work lives in its database; v7 starts from the
-		// staged import of it, never from an empty authority beside it.
-		if _, err := os.Stat(s.Node.DB); err != nil {
-			return fmt.Errorf("this machine runs an r6.77 queue: import its state into %s first (docs/v7/spec.md §6.1), or pass --db with the staged import: %w", s.Node.DB, err)
+		// The r6.77 queue's work lives in its database; v7 starts only from a
+		// finished, sealed import of it, never from an empty or partial one.
+		if err := imported(s.Node.DB); err != nil {
+			return fmt.Errorf("this machine runs an r6.77 queue: import its state into %s with the cutover import first (docs/v7/cutover.md), or pass --db with the sealed import: %w", s.Node.DB, err)
 		}
 		s.Identity = filepath.Join(prev.DB+".joining", "identity.json")
 	}
 	if *dry {
 		_, err := fmt.Fprint(stdout, s.Describe())
 		return err
+	}
+	if role == "worker" && prev.legacy && !isSet(f, "role") {
+		// r6.77 kept a machine's role on the queue; the import carries it.
+		if s.Node.Role, err = queueRole(ctx, s.Node.Queue, token, pin, s.Node.Host); err != nil {
+			return fmt.Errorf("read this machine's role from the queue (or pass --role): %w", err)
+		}
 	}
 	if err := s.Apply(ctx); err != nil {
 		return err
@@ -226,19 +235,132 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 }
 
 // previous is what an earlier install left at the config path: a v7
-// NodeConfig or r6.77's service config, which share these keys.
+// NodeConfig or r6.77's service config. Shared keys mean the same in both;
+// the r6.77-only keys are marked.
 type previous struct {
-	Host        string `json:"host"`
-	HostID      string `json:"host_id"` // r6.77's host ID
-	Queue       string `json:"queue"`
-	Credentials string `json:"credentials"`
-	Environment string `json:"environment_file"` // r6.77: the operator's fleet environment file
-	JoiningFile string `json:"joining_file"`
-	DB          string `json:"db"`
-	StateDir    string `json:"state_dir"` // r6.77 only
-	Personal    bool   `json:"personal"`
-	Path        string `json:"path"` // the service PATH, r6.77's included
-	legacy      bool
+	Host        string   `json:"host"`
+	HostID      string   `json:"host_id"` // r6.77's host ID
+	Queue       string   `json:"queue"`
+	Credentials string   `json:"credentials"`
+	Environment string   `json:"environment_file"` // r6.77: the operator's fleet environment file
+	JoiningFile string   `json:"joining_file"`
+	SecretRoot  string   `json:"secret_root"`                    // r6.77: worker-local secrets
+	SharedPass  string   `json:"shared_authority_password_file"` // r6.77: shared queue authority password
+	Hidden      []string `json:"hidden_credentials"`
+	DB          string   `json:"db"`
+	StateDir    string   `json:"state_dir"` // r6.77 only
+	Personal    bool     `json:"personal"`
+	Path        string   `json:"path"` // the service PATH, r6.77's included
+
+	// Settings carried into the new install unless a flag sets them.
+	Listen        string   `json:"listen"`
+	JoiningListen string   `json:"joining_listen"`   // v7
+	Discovery     string   `json:"discovery_listen"` // r6.77: the saved TLS joining bind
+	NASRoot       string   `json:"nas_root"`         // v7
+	NAS           string   `json:"nas"`              // r6.77
+	ReserveGB     float64  `json:"reserve_gb"`       // v7
+	ReserveHostGB float64  `json:"reserve_host_memory_gb"`
+	Role          string   `json:"role"` // v7: node|services|interactive; r6.77: the install role
+	SliceGB       float64  `json:"slice_gb"`
+	Slice         string   `json:"slice"` // v7: the delegated cgroup; r6.77: a systemd Slice=, not carried
+	ReadRoots     []string `json:"native_read_roots"`
+	ExecRoots     []string `json:"native_exec_roots"`    // v7
+	ExecuteRoots  []string `json:"native_execute_roots"` // r6.77
+
+	legacy bool
+}
+
+// carry fills every setting the previous install had and no flag set, so an
+// in-place install (an r6.77 swap or a v7 reinstall) keeps the listeners
+// pinned clients reach, the NAS root carried jobs stage from, the owner's
+// memory reserve, native roots and the machine's role. It also keeps every
+// credential file the previous install used hidden from jobs.
+func (p previous) carry(n *contract.NodeConfig, set func(string) bool) {
+	keep := func(flag string, dst *string, v string) {
+		if !set(flag) && v != "" {
+			*dst = v
+		}
+	}
+	keepGB := func(flag string, dst *float64, v float64) {
+		if !set(flag) && v != 0 {
+			*dst = v
+		}
+	}
+	keepList := func(flag string, dst *[]string, v []string) {
+		if !set(flag) && len(v) > 0 {
+			*dst = v
+		}
+	}
+	keep("nas", &n.NASRoot, cmpOr(p.NASRoot, p.NAS))
+	if n.Roles[0] == "queue" {
+		keep("listen", &n.Listen, p.Listen)
+		keep("joining-listen", &n.JoiningListen, cmpOr(p.JoiningListen, p.Discovery))
+	} else {
+		keepGB("reserve-host-memory-gb", &n.ReserveGB, max(p.ReserveGB, p.ReserveHostGB))
+		keepList("native-read-root", &n.ReadRoots, p.ReadRoots)
+		keepList("native-exec-root", &n.ExecRoots, append(p.ExecRoots, p.ExecuteRoots...))
+		if !p.legacy {
+			keep("role", &n.Role, p.Role)
+			keepGB("slice-gb", &n.SliceGB, p.SliceGB)
+			keep("cgroup-slice", &n.Slice, p.Slice)
+		}
+	}
+	for _, path := range append([]string{p.Credentials, p.Environment, p.JoiningFile, p.SecretRoot, p.SharedPass}, p.Hidden...) {
+		if path != "" && !slices.Contains(n.Hidden, path) {
+			n.Hidden = append(n.Hidden, path)
+		}
+	}
+}
+
+// queueRole is the role the queue holds for host: r6.77's queue-assigned
+// role, which the cutover import carries. A machine the queue doesn't know
+// has the default role.
+func queueRole(ctx context.Context, queue, token, pin, host string) (string, error) {
+	hc := &http.Client{Transport: http.DefaultTransport}
+	if pin != "" {
+		hc.Transport = client.PinnedTransport(pin)
+	}
+	c, err := client.New(client.Config{Queue: queue, Token: token, HTTP: hc})
+	if err != nil {
+		return "", err
+	}
+	var st contract.HostState
+	err = c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(host)+"/maintenance", nil, &st)
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Status == http.StatusNotFound {
+		return "node", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return cmpOr(st.Role, "node"), nil
+}
+
+// imported checks the cutover import's evidence for db (cutover.Seal): it
+// exists and names db's exact bytes.
+func imported(db string) error {
+	data, err := os.ReadFile(contract.ImportMarker(db))
+	if err != nil {
+		return fmt.Errorf("no sealed import: %w", err)
+	}
+	var e contract.ImportEvidence
+	if err := json.Unmarshal(data, &e); err != nil {
+		return fmt.Errorf("import evidence unreadable: %w", err)
+	}
+	f, err := os.Open(db)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	if err != nil {
+		return err
+	}
+	if size != e.DBSize || hex.EncodeToString(h.Sum(nil)) != e.DBSHA256 {
+		return errors.New("the database is not the one the import sealed")
+	}
+	return nil
 }
 
 func readPrevious(path string) previous {

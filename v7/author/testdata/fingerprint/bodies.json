@@ -1394,5 +1394,63 @@
    "submission_key": "plain-1",
    "resumable": false
   }
+ },
+ {
+  "name": "cli-run-key",
+  "body": {
+   "name": "echo",
+   "project": "proj",
+   "priority": "",
+   "submission_key": "rk-1",
+   "run": {
+    "command": [
+     "echo",
+     "hi"
+    ]
+   },
+   "needs": {
+    "platform": {
+     "required": [
+      "cpu"
+     ]
+    },
+    "memory_gb": 0
+   },
+   "environment": {},
+   "resumable": false,
+   "size_hint": {},
+   "authoring_origin": "command"
+  }
+ },
+ {
+  "name": "cli-run-output",
+  "body": {
+   "name": "done-with-output",
+   "project": "rehearsal",
+   "priority": "",
+   "submission_key": "rehearsal-output",
+   "run": {
+    "command": [
+     "sh",
+     "-c",
+     "echo hi > r.txt"
+    ]
+   },
+   "needs": {
+    "platform": {
+     "required": [
+      "cpu"
+     ]
+    },
+    "memory_gb": 0
+   },
+   "environment": {},
+   "outputs": {
+    "r.txt": "results"
+   },
+   "resumable": false,
+   "size_hint": {},
+   "authoring_origin": "command"
+  }
  }
 ]

@@ -113,6 +113,7 @@ type HostOff struct {
 
 type HostState struct {
 	Machine    string            `json:"machine"`
+	Role       string            `json:"role,omitempty"` // node | services | interactive, as last reported (or imported from r6.77)
 	Off        string            `json:"off,omitempty"`
 	DevicesOff map[string]string `json:"devices_off,omitempty"`
 	Quiescent  bool              `json:"quiescent"` // fresh report shows no known work or cleanup

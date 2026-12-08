@@ -429,6 +429,16 @@ func v7Job(j *Job, at time.Time, sum *v7ExportSummary) (map[string]any, Spec) {
 	if j.FanOut != nil && len(j.FanOut.Children) > 0 {
 		line["fan_out_children"] = j.FanOut.Children
 	}
+	if j.Spec.FanOut != nil {
+		// r6.77 materializes an extension piece only when it is assigned; the
+		// pieces from the cursor on exist only in the spec. v7 makes every
+		// piece a child, so the import creates the undispatched ones.
+		next := 0
+		if j.FanOut != nil {
+			next = j.FanOut.Next
+		}
+		line["fan_out_next"] = next
+	}
 	if b := j.Batch; b != nil {
 		line["batch_parent"] = b.Parent
 		if len(b.Pieces) == 1 {
@@ -482,10 +492,13 @@ func v7Job(j *Job, at time.Time, sum *v7ExportSummary) (map[string]any, Spec) {
 		line["cancelled_at"] = j.CancelledAt
 	}
 	if c := j.ExecutionCause; c != nil {
-		line["cause"] = map[string]any{"operation": c.Operation, "class": c.Class, "code": c.Predicate}
+		cause := map[string]any{"operation": c.Operation, "class": c.Class, "code": c.Predicate}
 		if c.ExitCode != nil {
+			// Clients read the command's code from the cause (class command_exit).
+			cause["exit_code"] = *c.ExitCode
 			line["exit_code"] = *c.ExitCode
 		}
+		line["cause"] = cause
 	}
 	if j.Reason != "" {
 		line["reason"] = j.Reason
@@ -493,12 +506,18 @@ func v7Job(j *Job, at time.Time, sum *v7ExportSummary) (map[string]any, Spec) {
 	if j.DiagnosticCode != "" {
 		line["diagnostic_code"] = j.DiagnosticCode
 	}
-	if j.Notify != nil && j.Notify.Target != "" {
-		line["notify"] = j.Notify.Target
+	if target := j.NotifyTarget(); target != "" {
+		line["notify"] = target // stored jobs keep it in Completion; Notify is only a reply's view
 	}
-	// MY-73 retired formats, by r6.77's own predicates: results published to
-	// the NAS, and checkpoints kept on the NAS rather than in the file store.
-	if !terminal(j.State) && !j.storedFileResults() {
+	if c := j.Completion; c != nil && c.DeliveredAt != nil {
+		line["notify_delivered"] = true // r6.77 already posted it: v7 never posts it again
+	}
+	// MY-73 retired formats, by r6.77's own predicates: results the worker
+	// publishes to the NAS (publishesNASOutputs: no stored file results, an
+	// extension or after: stage, and declared outputs; a job with no outputs
+	// delivers nothing), and checkpoints kept on the NAS rather than in the
+	// file store.
+	if !terminal(j.State) && j.publishesNASOutputs() {
 		line["nas_delivery"] = true
 	}
 	if !terminal(j.State) && needsNASCheckpoint(j) && !j.FileTransport {
@@ -636,8 +655,9 @@ func v7Or(a, b string) string {
 
 // TestV7ExportJob checks the job translation on r6.77's own records: an
 // accepted file save keeps its marker apart from the generation's files (v7
-// restores only generation-N/ paths), and a paused production job's relative
-// start window starts again from the snapshot, as r6.77's resume would.
+// restores only generation-N/ paths), a paused production job's relative
+// start window starts again from the snapshot, as r6.77's resume would, and
+// the fan-out cursor, delivered completion and command exit code carry over.
 func TestV7ExportJob(t *testing.T) {
 	at := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
 	ref := func(c string) FileRef { return FileRef{SHA256: strings.Repeat(c, 64), SizeBytes: 3} }
@@ -674,5 +694,60 @@ func TestV7ExportJob(t *testing.T) {
 	}
 	if want := at.Add(productionStartWindow(j.Spec)); got.StartBy == nil || !got.StartBy.Equal(want) {
 		t.Errorf("paused production start_by %v, want %v", got.StartBy, want)
+	}
+
+	// A partly dispatched extension fan-out carries its cursor; a delivered
+	// completion carries its target and marker; a command failure carries
+	// its exit code inside the cause, where clients read it.
+	done := at.Add(-time.Minute)
+	code := 42
+	parent := &Job{ID: "fanout01", State: "queued", Queued: at.Add(-time.Hour),
+		Spec:       Spec{Name: "sweep", Project: "proj", Priority: "experiment", FanOut: &FanOut{Pieces: []FanOutPiece{{Key: "a"}, {Key: "b"}, {Key: "c"}}, MaxConcurrency: 1}},
+		FanOut:     &FanOutProgress{Next: 1, Children: []string{"piece01"}},
+		Completion: &CompletionState{WebhookTarget: "ci", DeliveredAt: &done, DeliveryID: "job-completion/fanout01"}}
+	failed := &Job{ID: "failed01", State: "failed", Queued: at.Add(-time.Hour), FinishedAt: &done,
+		Spec:           Spec{Name: "exit", Project: "proj", Priority: "experiment"},
+		ExecutionCause: &RuntimeCause{Operation: "command", Class: "command_exit", ExitCode: &code}}
+	var more struct {
+		Next      *int   `json:"fan_out_next"`
+		Notify    string `json:"notify"`
+		Delivered bool   `json:"notify_delivered"`
+		Cause     struct {
+			Class    string `json:"class"`
+			ExitCode *int   `json:"exit_code"`
+		} `json:"cause"`
+	}
+	line, _ = v7Job(parent, at, &sum)
+	data, _ = json.Marshal(line)
+	if err := json.Unmarshal(data, &more); err != nil {
+		t.Fatal(err)
+	}
+	if more.Next == nil || *more.Next != 1 || more.Notify != "ci" || !more.Delivered {
+		t.Errorf("fan-out parent: next %v, notify %q, delivered %v", more.Next, more.Notify, more.Delivered)
+	}
+	more.Next = nil
+	line, _ = v7Job(failed, at, &sum)
+	data, _ = json.Marshal(line)
+	if err := json.Unmarshal(data, &more); err != nil {
+		t.Fatal(err)
+	}
+	if more.Next != nil || more.Cause.Class != "command_exit" || more.Cause.ExitCode == nil || *more.Cause.ExitCode != 42 {
+		t.Errorf("failed job: next %v, cause %+v", more.Next, more.Cause)
+	}
+
+	// Only a job whose results r6.77 publishes to the NAS is retired for it:
+	// a queued plain command with no stored files is not.
+	plain := &Job{ID: "plain001", State: "queued", Queued: at.Add(-time.Hour),
+		Spec: Spec{Name: "echo", Project: "proj", Priority: "experiment", Run: RunSpec{Command: []string{"echo", "hi"}}}}
+	nasOut := &Job{ID: "nasout01", State: "queued", Queued: at.Add(-time.Hour),
+		Spec: Spec{Name: "stage", Project: "proj", Priority: "experiment", Outputs: map[string]string{"o": "out"}, After: &PieceDependency{Job: "up"}}}
+	for _, c := range []struct {
+		j    *Job
+		want bool
+	}{{plain, false}, {nasOut, true}} {
+		line, _ = v7Job(c.j, at, &sum)
+		if got, _ := line["nas_delivery"].(bool); got != c.want {
+			t.Errorf("%s: nas_delivery %v, want %v", c.j.ID, got, c.want)
+		}
 	}
 }
