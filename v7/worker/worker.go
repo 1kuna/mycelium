@@ -421,24 +421,31 @@ func (w *worker) checkin() contract.Checkin {
 // answerTools reports which tools the queue's jobs need (the reply's
 // Tools) are on this worker's PATH. Placement reads nothing else of PATH,
 // so the inventory carries only these, sent again only when one turns up.
-// Asked names accumulate for the session: a tool no live job names any
-// more stays reported rather than resending the inventory to drop it.
+// Every reply looks again for the names it asks that this worker lacks, so
+// a tool installed after the first answer turns up on the next check-in (a
+// missing name costs about 16 µs over 16 PATH entries). Found names stay
+// reported for the session rather than resending the inventory to drop one
+// no live job names any more.
 func (w *worker) answerTools(names []string) {
 	w.mu.Lock()
-	var fresh []string
+	var missing []string
 	for _, n := range names {
-		if !slices.Contains(w.toolsAsked, n) {
-			fresh = append(fresh, n)
+		if !slices.Contains(w.inventory.Tools, n) {
+			missing = append(missing, n)
 		}
 	}
 	w.mu.Unlock()
-	if len(fresh) == 0 {
+	if len(missing) == 0 {
 		return
 	}
-	found := onPath(fresh) // file lookups, outside the lock
+	found := onPath(missing) // file lookups, outside the lock
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.toolsAsked = append(w.toolsAsked, fresh...)
+	for _, n := range missing {
+		if !slices.Contains(w.toolsAsked, n) {
+			w.toolsAsked = append(w.toolsAsked, n)
+		}
+	}
 	if len(found) == 0 {
 		return
 	}

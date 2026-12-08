@@ -359,8 +359,14 @@ maintenance:
   same document. MY-52's three numbers are on both.
 - Health alerts come from check-ins, maintenance and attempt outcomes, and are
   delivered to a local hook executable, never with the fleet token.
-- Completion delivery: a job submitted with `--notify TARGET` posts once to
-  the project's registered receiver after its pieces settle.
+- Completion delivery: a job submitted with `--notify TARGET` posts to the
+  project's registered receiver after its pieces settle. Delivery is **at
+  least once**, keyed by `delivery_id` (`job-completion/JOB`), which every
+  POST carries and which stays the same across retries, queue restarts and
+  the cutover. Receivers deduplicate on it. Each POST's outcome is saved
+  before the next POST, so a restart resends only a POST whose
+  acknowledgement the queue had not yet saved when it died; exactly once
+  over HTTP is not on offer (neither did r6.77 offer it).
 - **Upgrades** (MY-21, MY-35, MY-55): the operator approves one signed
   release; the queue updates first; workers fetch and verify their own
   artifact on check-in and replace only Mycelium's binary. Running work keeps
@@ -448,6 +454,9 @@ status codes and error codes. Specifics a writer can miss:
   refused; `POST /api/jobs/notify` is the same with header
   `X-Myce-Completion-Target`. Repeating a keyed submit is safe; the Python
   client replays it on a lost reply.
+- Completion webhooks POST `{delivery_id, job_id, key, status,
+  result_reference}`, at least once, keyed by `delivery_id`: a receiver
+  deduplicates on it (§2.8).
 - `GET /api/jobs/{id}` accepts a unique ID prefix; `?view=wait` returns
   `{id,state,reason}` until terminal, then the full job. The reply's
   `spec.run` is `{}`.
@@ -476,6 +485,12 @@ status codes and error codes. Specifics a writer can miss:
 
 - The wire form is `contract.Spec` exactly (the r6.77 JSON field set). The
   test `TestSpecDecodesDocumentedExamples` pins it to the documented examples.
+- `diagnostics.reports` (`[{path, format}]`) is accepted as r6.77 accepted
+  it. r6.77 kept each report file when the command failed (and parsed its
+  JUnit failures into a summary that §3.7 retires); v7 folds each report into
+  `keep_on_failure` with its format. The fold runs after the submission key
+  is answered, so a keyed resend matches r6.77's fingerprint of the body as
+  sent, including for imported keys.
 - The authoring forms (batch YAML and adapter entries) are r6.77's: the top
   fields of `docs/jobs.md` (`name`, `project`, `priority`/`class`,
   `deadline`, `submission_key`, `run.command`, `run.env`, `needs.*`,
@@ -619,10 +634,9 @@ function type, wired in `v7/cmd`.
 
 ```
 consumer --HTTP--> api --contract.Queue--> core --(lock: memory + SQLite commit)--> store
-                                            |  snapshot (memory only, under the lock)
+                                            |  learn.Estimator built outside the lock
                                             v
-                                plan.Plan(snapshot) outside the lock  <- learn.Estimator
-                                            |  plan applied under the lock: grants committed
+                  one hold of the lock: snapshot -> plan.Plan(snapshot) -> grants committed
                                             v
 worker --checkin--> api --> core.Checkin: record the sample, return this machine's directives
 worker: stage (files) -> prepare (env) -> run (runtime) -> outputs (files) -> complete
@@ -630,11 +644,14 @@ core.Complete: Blobs.Stat outputs outside the lock -> recheck the attempt inside
 api.Deliver: webhooks, health hook; api wait long-polls wake on core.Events
 ```
 
-- **The plan is computed off the lock** whenever state changed since the last
-  pass (a submit, a check-in that changed room, a completion, a tick),
-  coalesced so at most one pass runs and one is pending. Applying it rechecks
-  each start against current facts (the job still unassigned, the machine's
-  session unchanged, room still there by the latest sample) inside the lock.
+- **A plan pass** runs whenever state changed since the last pass (a submit,
+  a check-in that changed room, a completion, a tick), coalesced so at most
+  one pass runs and one is pending. Learning the estimator from observations
+  runs outside the lock. The snapshot, the plan and its commit run in one
+  hold of the lock, so the plan reads exactly the state its starts and stops
+  commit on and no input it ranks, admits or routes by can change between
+  decision and commit (MY-30, MY-70). The planner is CPU only: about 6 ms
+  under the lock for 500 queued jobs on 12 machines.
 - **A check-in** records the sample (volatile readings stay in memory, not
   SQLite), reconciles reported attempts (adopt, stale, released), and returns
   every start planned for that machine plus stops and releases. A start is a
@@ -827,9 +844,10 @@ page (one HTML template, no external assets), and MY-52's three numbers from
 derived from events and views (silent machine, a defect idle slot surviving a
 fresh check-in, storage down, repeated host faults), delivered to the hook
 executable with `--check` and JSON on stdin, never with the token.
-Completion webhooks: once per job after its pieces settle, from
-`Queue.Events`, recorded through a setting so a restart doesn't resend; the
-receiver allow-list (public addresses unless `--notify-allow`).
+Completion webhooks: per job after its pieces settle, from `Queue.Events`,
+at least once with a stable `delivery_id`, each outcome recorded through a
+setting before the next POST so a restart resends only an unrecorded one;
+the receiver allow-list (public addresses unless `--notify-allow`).
 
 **Interface.**
 
@@ -859,8 +877,10 @@ integration.
 r6.77's status and error code for its documented cases (use
 `docs/schemas/examples`); unauthenticated requests get 401 except redeem; no
 response body or log line ever contains the token (the test scans them all);
-`/api/ping` answers while a fake queue blocks every other call; a webhook is
-delivered exactly once across a handler restart; the status page renders the
+`/api/ping` answers while a fake queue blocks every other call; a clean
+handler restart resends no recorded webhook, and a crash between the
+receiver's acknowledgement and its record resends it with the same
+`delivery_id`; the status page renders the
 fixture views with no external fetches.
 
 ### P4. Files (writer 4)

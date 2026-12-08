@@ -37,6 +37,7 @@ type spec struct {
 	ModelSnapshots      map[string]modelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 	PrepareSource       bool                     `json:"prepare_source,omitempty" yaml:"-"`
 	ProfileMemory       string                   `json:"profile_memory,omitempty" yaml:"-"`
+	Diagnostics         *diagnostics             `json:"diagnostics,omitempty" yaml:"diagnostics,omitempty"`
 	KeepOnFailure       []keepFile               `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
 	Disk                *diskNeeds               `json:"disk,omitempty" yaml:"disk,omitempty"`
 	After               *pieceDependency         `json:"after,omitempty" yaml:"after,omitempty"`
@@ -313,6 +314,16 @@ func (e *environment) UnmarshalYAML(n *yaml.Node) error {
 	}
 	type plain environment
 	return n.Decode((*plain)(e))
+}
+
+// diagnostics is r6.77's diagnostics request, field for field.
+type diagnostics struct {
+	Reports []diagnosticReport `json:"reports,omitempty" yaml:"reports,omitempty"`
+}
+
+type diagnosticReport struct {
+	Path   string `json:"path" yaml:"path"`
+	Format string `json:"format" yaml:"format"`
 }
 
 type keepFile struct {

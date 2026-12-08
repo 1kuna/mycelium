@@ -36,6 +36,12 @@ func (s spec) contract() contract.Spec {
 	for _, k := range s.KeepOnFailure {
 		out.KeepOnFailure = append(out.KeepOnFailure, contract.KeepFile(k))
 	}
+	if s.Diagnostics != nil {
+		out.Diagnostics = &contract.Diagnostics{}
+		for _, r := range s.Diagnostics.Reports {
+			out.Diagnostics.Reports = append(out.Diagnostics.Reports, contract.KeepFile(r))
+		}
+	}
 	if s.Disk != nil {
 		d := contract.DiskNeeds(*s.Disk)
 		out.Disk = &d

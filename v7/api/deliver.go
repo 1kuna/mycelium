@@ -20,7 +20,8 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Settings that make delivery survive a restart without resending.
+// Settings that record what was delivered, so a restart resends at most
+// the POSTs whose acknowledgement wasn't yet recorded.
 const (
 	notifySetting = contract.SettingNotifyDeliveries
 	healthSetting = "api.health.deliveries"
@@ -37,9 +38,12 @@ const (
 // Deliver runs completion webhooks and health alerts until ctx ends. It
 // checks the health hook with --check first and returns that failure, so
 // the queue refuses to start with a broken hook. Each webhook is posted
-// once per job after its pieces settle; each alert opening and closing is
-// sent once to the hook as JSON on stdin. What was delivered is recorded
-// through queue settings, so a restart resends nothing.
+// per job after its pieces settle; each alert opening and closing is sent to
+// the hook as JSON on stdin. Delivery is at least once: every POST and hook
+// run carries a delivery_id that is stable across retries and restarts, and
+// receivers deduplicate on it. Each outcome is recorded through queue
+// settings before the next, so a restart resends only a delivery the queue
+// died before recording.
 //
 // Once started, delivery never stops the queue: the event stream resumes
 // from the last sequence it delivered, and a pass that fails is logged and
