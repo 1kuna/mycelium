@@ -19,7 +19,9 @@ import (
 // leaves none, and so does open production work r6.77 refuses to let the
 // cutover drain strand. An unfinished job whose frozen environment the
 // export could not read exits 1, and so does a paused production job whose
-// input, checkpoint file and marker r6.77's store lacks. An accepted import
+// input, checkpoint file and marker r6.77's store lacks. A production job
+// that needs an after: input r6.77 bound to a NAS path exits 3 as a retired
+// format. An accepted import
 // seals the database and the files it copied.
 func TestSealOnlyAcceptedImport(t *testing.T) {
 	raw, err := os.ReadFile("../testdata/r677.jsonl")
@@ -93,6 +95,15 @@ func TestSealOnlyAcceptedImport(t *testing.T) {
 			stage("prodpc1b", class, `,"outputs":{"o":"o"}},"state":"queued","queued":"2026-12-08T10:00:00Z","batch_parent":"prodfan1","piece":"b"}`),
 		}
 	}
+	// The round-7 review's dump shape: a ready after: edge whose producer
+	// published its output to the NAS, so r6.77 bound it by path, not digest.
+	// v7 cannot stage that input: a job that needs it, directly or through an
+	// unfinished stage it waits on, is on a retired format.
+	nasProducer := stage("nasprod1", "experiment", `,"outputs":{"clean.bin":"clean.bin"}},"state":"succeeded","queued":"2026-12-08T09:00:00Z","attempt":1,"finished_at":"2026-12-08T09:30:00Z"}`)
+	nasBound := func(id, class, state, extra string) string {
+		return stage(id, class, `,"after":{"job":"nasprod1","outputs":{"in.bin":"clean.bin"}}},"state":"`+state+`","queued":"2026-12-08T10:00:00Z"`+extra+`,"dependency":{"state":"ready","execution":{"id":"nasprod1","attempt":1},"inputs":{"in.bin":"results/nasprod1/clean.bin"}}}`)
+	}
+	pausedNAS := nasBound("prodnas1", "production", "paused", `,"pause":{"reason":"operator hold"},"pause_revision":1`)
 	for _, c := range []struct {
 		name, dump, files string
 		sum               summary
@@ -109,6 +120,9 @@ func TestSealOnlyAcceptedImport(t *testing.T) {
 		{"production fan-out piece output missing", plus(fan("production")...), files, jobs(3), 1, "unfinished production prodfan1 needs"},
 		{"experiment upstream missing an input is reported", plus(upstream, after("expaft01", "experiment", "upstrm01")), files, jobs(2), 0, "expaft01 input via upstrm01"},
 		{"experiment fan-out piece output missing is reported", plus(fan("experiment")...), files, jobs(3), 0, "needed by unfinished prodfan1 output via prodpc1a"},
+		{"paused production stage bound to a NAS input", plus(nasProducer, pausedNAS), files, jobs(2), 3, "retired format prodnas1 (after: inputs in.bin bound to NAS paths): PRODUCTION"},
+		{"production through a stage bound to a NAS input", plus(nasProducer, nasBound("expnas01", "experiment", "queued", ""), after("prodaft1", "production", "expnas01")), files, jobs(3), 3, "retired format prodaft1 (after: inputs in.bin bound to NAS paths through expnas01): PRODUCTION"},
+		{"experiment stage bound to a NAS input is reported", plus(nasProducer, nasBound("expnas01", "experiment", "queued", "")), files, jobs(2), 0, "retired format expnas01 (after: inputs in.bin bound to NAS paths): restarts"},
 		{"accepted", base, files, ok, 0, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {

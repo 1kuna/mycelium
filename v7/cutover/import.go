@@ -190,7 +190,7 @@ type line struct {
 	Parent        string                           `json:"batch_parent"`
 	Piece         string                           `json:"piece"`
 	Pieces        []contract.FanOutPiece           `json:"pieces"` // a grouped child's pieces
-	Dependency    *contract.DependencyState        `json:"dependency"`
+	Dependency    *dumpDependency                  `json:"dependency"`
 	Checkpoint    *dumpCheckpoint                  `json:"accepted_checkpoint"`
 	Outputs       contract.FileManifest            `json:"output_refs"`
 	Kept          map[string]contract.FileManifest `json:"kept"` // attempt number -> files
@@ -215,6 +215,15 @@ type line struct {
 	SHA256     string    `json:"sha256"`
 	SizeBytes  int64     `json:"size_bytes"`
 	UploadedAt time.Time `json:"uploaded_at"`
+}
+
+// dumpDependency is r6.77's after: binding. Inputs are the producer's
+// outputs a ready edge bound by NAS path rather than by digest (r6.77's
+// output_files): v7 stages only digest-backed files, so a job that needs one
+// runs on a retired format (needs).
+type dumpDependency struct {
+	contract.DependencyState
+	Inputs map[string]string `json:"inputs"`
 }
 
 type dumpCheckpoint struct {
@@ -244,7 +253,7 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		return rep, errors.New("cutover: the v7 database is not fresh")
 	}
 	now := clock.Now().UTC()
-	st := &state{seen: map[string]bool{}, delivered: map[string]notifyRecord{}, grouped: map[string][]contract.FanOutPiece{}, extFiles: map[string][]contract.FileRef{}, missingJobs: map[string][]Holder{}}
+	st := &state{seen: map[string]bool{}, delivered: map[string]notifyRecord{}, grouped: map[string][]contract.FanOutPiece{}, extFiles: map[string][]contract.FileRef{}, missingJobs: map[string][]Holder{}, nasBound: map[string][]string{}}
 	_, err = d.Write(func(tx *store.Tx) error {
 		r := bufio.NewReaderSize(f, 1<<20)
 		for n := 1; ; n++ {
@@ -270,7 +279,7 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 			return errors.New("cutover: the dump has no header")
 		}
 		for _, id := range slices.Sorted(maps.Keys(st.grouped)) {
-			if err := ungroup(tx, &rep, id, st.grouped[id], now); err != nil {
+			if err := ungroup(tx, &rep, st, id, st.grouped[id], now); err != nil {
 				return fmt.Errorf("cutover: grouped child %s: %w", id, err)
 			}
 		}
@@ -297,6 +306,7 @@ type state struct {
 	grouped     map[string][]contract.FanOutPiece // grouped children's pieces, by child ID
 	extFiles    map[string][]contract.FileRef     // extension files, by extension digest
 	missingJobs map[string][]Holder               // by job: unfinished jobs that need a job the dump lacks
+	nasBound    map[string][]string               // by job: inputs its ready after: edge bound to NAS paths
 }
 
 // see adds each file to the ones the import holds, which CopyBlobs copies
@@ -307,6 +317,14 @@ func (st *state) see(rep *Report, refs ...contract.FileRef) {
 			st.seen[r.SHA256] = true
 			rep.Files = append(rep.Files, r)
 		}
+	}
+}
+
+// bound gives piece c, which copies parent p's binding (newPiece), p's
+// NAS-bound inputs.
+func (st *state) bound(c, p *store.Job) {
+	if names := st.nasBound[p.ID]; len(names) > 0 {
+		st.nasBound[c.ID] = names
 	}
 }
 
@@ -348,9 +366,11 @@ func jobFiles(j *store.Job) (inputs, checkpoint []contract.FileRef) {
 //   - a failed or cancelled one gives nothing: the job settles in v7 as it
 //     would have in r6.77.
 //
-// A job the walk reaches that the dump lacks is a MissingJob. Every file it
-// reaches is held by the import, so CopyBlobs copies and verifies it or
-// reports it missing with the jobs that need it.
+// An unfinished job the walk reaches whose ready after: edge bound inputs to
+// NAS paths makes the job it was reached from a retired format: v7 cannot
+// stage those inputs. A job the walk reaches that the dump lacks is a
+// MissingJob. Every file it reaches is held by the import, so CopyBlobs
+// copies and verifies it or reports it missing with the jobs that need it.
 func needs(tx *store.Tx, rep *Report, st *state) error {
 	jobs := map[string]*store.Job{}
 	if err := tx.Jobs("", nil, func(j *store.Job) error { jobs[j.ID] = j; return nil }); err != nil {
@@ -379,6 +399,15 @@ func needs(tx *store.Tx, rep *Report, st *state) error {
 			}
 			if !slices.Contains(st.missingJobs[missing], h) {
 				st.missingJobs[missing] = append(st.missingJobs[missing], h)
+			}
+		}
+		// retire reports the job on a retired format once: it, or an
+		// unfinished job it depends on, needs a file v7 cannot stage.
+		retired := false
+		retire := func(why string) {
+			if !retired {
+				retired = true
+				rep.Retired = append(rep.Retired, RetiredJob{ID: id, Why: why})
 			}
 		}
 		// visit reaches d; outputs names the outputs taken from it when it
@@ -410,6 +439,13 @@ func needs(tx *store.Tx, rep *Report, st *state) error {
 			need(d, UseCheckpoint, checkpoint...)
 			if d.Spec.ExtensionDigest != "" {
 				need(d, UseExtension, st.extFiles[d.Spec.ExtensionDigest]...)
+			}
+			if names := st.nasBound[d.ID]; len(names) > 0 {
+				why := "after: inputs " + strings.Join(names, ", ") + " bound to NAS paths"
+				if d.ID != id {
+					why += " through " + d.ID
+				}
+				retire(why)
 			}
 			if a := d.Spec.After; a != nil && (d.Dependency == nil || d.Dependency.State != "ready") {
 				switch p := jobs[a.Job]; {
@@ -542,10 +578,14 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) err
 		if err != nil {
 			return err
 		}
+		if d := l.Dependency; d != nil && len(d.Inputs) > 0 && !j.State.Terminal() {
+			st.nasBound[j.ID] = slices.Sorted(maps.Keys(d.Inputs))
+		}
 		for _, c := range pieces {
 			if err := tx.PutJob(c); err != nil {
 				return err
 			}
+			st.bound(c, j)
 			rep.States[string(c.State)]++
 		}
 		if l.Delivered {
@@ -636,7 +676,11 @@ func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
 		Attempt: l.Attempt, Starts: l.Starts, Losses: l.Losses, InfraRetries: l.InfraRetries, Preemptions: l.Preemptions,
 		Pause: l.Pause, PauseRevision: l.PauseRevision, FinishedAt: l.FinishedAt, CancelledAt: l.CancelledAt,
 		ExitCode: l.ExitCode, Cause: l.Cause, Reason: l.Reason, Diagnostic: l.Diagnostic, Outputs: l.Outputs,
-		Parent: l.Parent, Piece: l.Piece, Children: l.Children, Dependency: l.Dependency, StartBy: l.StartBy,
+		Parent: l.Parent, Piece: l.Piece, Children: l.Children, StartBy: l.StartBy,
+	}
+	if d := l.Dependency; d != nil {
+		dep := d.DependencyState
+		j.Dependency = &dep
 	}
 	j.Fingerprint = store.Fingerprint(s)
 	if c := l.Checkpoint; c != nil {
@@ -659,7 +703,10 @@ func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
 	if j.State == contract.StateCancelled && j.CancelledAt == nil {
 		j.CancelledAt = j.FinishedAt
 	}
-	if j.StartBy != nil && j.State == contract.StateQueued && j.Starts == 0 && !rep.Snapshot.IsZero() && now.After(rep.Snapshot) {
+	// Only a window r6.77 generated (a relative one) moves by the cutover:
+	// the export keeps a caller's absolute start_by in the spec, and it
+	// always binds.
+	if j.StartBy != nil && s.StartBy == nil && j.State == contract.StateQueued && j.Starts == 0 && !rep.Snapshot.IsZero() && now.After(rep.Snapshot) {
 		j.StartBy = tptr(j.StartBy.Add(now.Sub(rep.Snapshot)))
 	}
 	if !j.State.Terminal() {
@@ -737,7 +784,7 @@ func newPiece(p *store.Job, piece contract.FanOutPiece, id string, now time.Time
 //   - an unfinished one cannot run as a group in v7, so its pieces start
 //     afresh, derived from the parent like any undispatched piece; its saved
 //     progress belonged to the group and is dropped, as for a retired format.
-func ungroup(tx *store.Tx, rep *Report, id string, pieces []contract.FanOutPiece, now time.Time) error {
+func ungroup(tx *store.Tx, rep *Report, st *state, id string, pieces []contract.FanOutPiece, now time.Time) error {
 	j, err := tx.Job(id)
 	if err != nil {
 		return err
@@ -766,6 +813,7 @@ func ungroup(tx *store.Tx, rep *Report, id string, pieces []contract.FanOutPiece
 			c = &cp
 		} else {
 			c = newPiece(p, piece, cid, now)
+			st.bound(c, p)
 			c.State, c.Pause, c.PausedAt, c.PauseRevision = j.State, j.Pause, j.PausedAt, j.PauseRevision
 			c.Queued, c.WaitingSince = j.Queued, j.WaitingSince
 			if i == 0 {

@@ -69,7 +69,9 @@ needs `sqlite3`. Linux workers need systemd 254 or newer
 
    Read the report. **Retired format** lines are jobs v7 runs in the current
    format: a non-production one restarts from scratch (accepted), while a
-   production one blocks until it finishes. **Missing** lines are file
+   production one blocks until it finishes. A job whose `after:` input r6.77
+   bound to a producer's NAS path, directly or through a stage it waits on,
+   is one: v7 stages only digest-backed inputs. **Missing** lines are file
    references r6.77's store already lacked, each with the records that name
    it; an unfinished production job that needs one must have it restored or
    be ended; so must a **missing job** an unfinished production job depends
