@@ -1,7 +1,6 @@
 package contract
 
 import (
-	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -96,7 +95,7 @@ type Job struct {
 	FanOut            *FanOutState         `json:"fan_out,omitempty"`
 	Batch             *BatchState          `json:"batch,omitempty"`
 	Cancellation      *Cancellation        `json:"cancellation,omitempty"`
-	CancellationScope json.RawMessage      `json:"cancellation_scope,omitempty"`
+	CancellationScope *CancellationScope   `json:"cancellation_scope,omitempty"`
 	PriorityPolicy    *PriorityPolicyRef   `json:"priority_policy,omitempty"`
 	MemoryAttempts    []AttemptMemory      `json:"memory_attempts,omitempty"`
 	KeptFiles         map[int]FileManifest `json:"kept_files,omitempty"` // failed attempt -> its keep_on_failure files (myce result --attempt N)
@@ -225,6 +224,35 @@ type BatchState struct {
 	Parent      string        `json:"parent"`
 	Pieces      []FanOutPiece `json:"pieces"`
 	Concurrency int           `json:"concurrency"`
+}
+
+// CancellationScope is r6.77's read-only fan-out declaration on a parent's
+// reply: every declared piece, and every piece and registered dependent job
+// with its release, so a consumer can tell what a cancel covers.
+type CancellationScope struct {
+	Pieces  []CancellationPiece  `json:"pieces"`
+	Members []CancellationMember `json:"members"`
+}
+
+// CancellationPiece is one declared piece. WaveID is the job that ran it;
+// Release folds in its registered dependents' releases.
+type CancellationPiece struct {
+	Key          string   `json:"key"`
+	Materialized bool     `json:"materialized"`
+	Accepted     bool     `json:"accepted"`
+	WaveID       string   `json:"wave_id,omitempty"`
+	WillNotRun   bool     `json:"will_not_run"`
+	Release      string   `json:"release"`
+	Dependents   []string `json:"dependents"`
+}
+
+// CancellationMember is one piece or dependent job: not_applicable if it
+// never ran, pending while an attempt may hold a machine, else confirmed.
+type CancellationMember struct {
+	JobID      string `json:"job_id"`
+	State      string `json:"state"`
+	WillNotRun bool   `json:"will_not_run"`
+	Release    string `json:"release"`
 }
 
 type PriorityPolicyRef struct {

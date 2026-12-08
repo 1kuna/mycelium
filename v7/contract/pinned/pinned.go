@@ -31,6 +31,8 @@ const (
 	Job       Kind = "job-v1"
 	Cancel    Kind = "cancel-ack-v1"
 	Error     Kind = "error-v1"
+	FileStore Kind = "file-store-v1"
+	Disk      Kind = "disk-volume-v1"
 	Ledger    Kind = "job-ledger-v1"
 	JobsPage  Kind = "status-jobs-page-v1"
 	schemaDir      = "schemas"
@@ -105,4 +107,28 @@ func CheckValue(kind Kind, v any) error {
 		return err
 	}
 	return Check(kind, data)
+}
+
+//go:embed examples/*.json
+var examples embed.FS
+
+// Example is r6.77's published example reply docs/schemas/examples/NAME.json,
+// decoded: what r6.77 answered in that situation.
+func Example(name string) (map[string]any, error) {
+	data, err := examples.ReadFile(path.Join("examples", "r6.77_"+name+".json"))
+	if err != nil {
+		return nil, err
+	}
+	var v map[string]any
+	return v, json.Unmarshal(data, &v)
+}
+
+// Examples names every r6.77 example reply.
+func Examples() []string {
+	entries, _ := examples.ReadDir("examples")
+	var out []string
+	for _, e := range entries {
+		out = append(out, strings.TrimSuffix(strings.TrimPrefix(e.Name(), "r6.77_"), ".json"))
+	}
+	return out
 }

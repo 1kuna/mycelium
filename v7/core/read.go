@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,9 +63,9 @@ func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 		return contract.Job{}, err
 	}
 	out := q.project(j)
-	facts, stored := q.livePieces(j)
+	fam := q.livePieces(j)
 	q.mu.Unlock()
-	return q.results(q.history(out), facts, stored), nil
+	return q.results(q.history(out), fam), nil
 }
 
 // reply is the detailed reply for a job a write just committed. The caller
@@ -77,62 +78,133 @@ func (q *Queue) reply(id string) contract.Job {
 		return contract.Job{ID: id}
 	}
 	out := q.project(j)
-	facts, stored := q.livePieces(j)
+	fam := q.livePieces(j)
 	q.mu.Unlock()
-	return q.results(q.history(out), facts, stored)
+	return q.results(q.history(out), fam)
 }
 
-// pieceFact is what a parent's fan_out.results reads from one piece.
+// pieceFact is what a fan-out parent's reply reads from one piece or one
+// registered dependent.
 type pieceFact struct {
-	piece   string
-	state   contract.JobState
-	exec    contract.AttemptRef
-	outputs contract.FileManifest
+	id        string
+	piece     string // the piece key (a dependent: the piece it names; "" for the whole fan-out)
+	state     contract.JobState
+	attempt   int
+	cancelled bool
+	outputs   contract.FileManifest
 }
 
-// livePieces copies the facts of fan-out parent j's pieces still in memory
-// and names the rest, whose rows results reads outside q.mu. The caller
-// holds q.mu.
-func (q *Queue) livePieces(j *store.Job) ([]pieceFact, []string) {
-	var facts []pieceFact
-	var stored []string
+func factOf(c *store.Job, piece string) pieceFact {
+	return pieceFact{c.ID, piece, c.State, c.Attempt, c.CancelledAt != nil || c.State == contract.StateCancelled, c.Outputs}
+}
+
+// family is a fan-out parent's pieces and registered dependents as one
+// reply reads them: those in memory copied under q.mu, the finished pieces
+// named for reading from their rows outside it.
+type family struct {
+	pieces, deps []pieceFact
+	stored       []string
+	live         map[string]bool // jobs with an attempt that may still hold a machine
+}
+
+// livePieces copies fan-out parent j's family. The caller holds q.mu.
+func (q *Queue) livePieces(j *store.Job) family {
+	var f family
+	if len(j.Children) == 0 {
+		return f
+	}
 	for _, cid := range j.Children {
 		if c := q.jobs[cid]; c != nil {
-			facts = append(facts, pieceFact{c.Piece, c.State, contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, maps.Clone(c.Outputs)})
+			pf := factOf(c, c.Piece)
+			pf.outputs = maps.Clone(c.Outputs)
+			f.pieces = append(f.pieces, pf)
 		} else {
-			stored = append(stored, cid)
+			f.stored = append(f.stored, cid)
 		}
 	}
-	return facts, stored
+	for _, c := range q.jobs {
+		if a := c.Spec.After; a != nil && a.Job == j.ID {
+			f.deps = append(f.deps, factOf(c, a.Piece))
+		}
+	}
+	f.live = map[string]bool{}
+	for _, a := range q.attempts {
+		f.live[a.Ref.Job] = true
+	}
+	return f
 }
 
-// results adds r6.77's fan_out.results to a parent's reply: one entry per
-// succeeded piece, keyed by piece name, with the child job and attempt the
-// parent accepted and that child's outputs. It reads finished pieces' rows
-// outside q.mu.
-func (q *Queue) results(out contract.Job, facts []pieceFact, stored []string) contract.Job {
+// release is r6.77's observed release of one job: pending while an attempt
+// may hold a machine, confirmed once one ran and all are released,
+// not_applicable if it never ran.
+func (f family) release(p pieceFact) string {
+	switch {
+	case f.live[p.id]:
+		return "pending"
+	case p.attempt > 0:
+		return "confirmed"
+	}
+	return "not_applicable"
+}
+
+// results adds r6.77's fan_out.results and cancellation_scope to a fan-out
+// parent's reply. results has one entry per succeeded piece, keyed by piece
+// name, with the child job and attempt the parent accepted and that child's
+// outputs. cancellation_scope lists every declared piece (v7 makes each a
+// job at submit, so each is materialized, its job the wave) with its
+// registered dependents, and every piece and dependent job as a member with
+// its release. It reads finished pieces' rows outside q.mu.
+func (q *Queue) results(out contract.Job, f family) contract.Job {
 	if out.FanOut == nil {
 		return out
 	}
-	if len(stored) > 0 {
+	if len(f.stored) > 0 {
 		q.db.Read(func(tx *store.Tx) error {
-			for _, cid := range stored {
+			for _, cid := range f.stored {
 				if c, err := tx.Job(cid); err == nil && c != nil {
-					facts = append(facts, pieceFact{c.Piece, c.State, contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, c.Outputs})
+					f.pieces = append(f.pieces, factOf(c, c.Piece))
 				}
 			}
 			return nil
 		})
 	}
-	for _, f := range facts {
-		if f.state != contract.StateSucceeded {
-			continue
+	scope := contract.CancellationScope{Pieces: []contract.CancellationPiece{}, Members: []contract.CancellationMember{}}
+	for _, p := range f.pieces {
+		if p.state == contract.StateSucceeded {
+			if out.FanOut.Results == nil {
+				out.FanOut.Results = map[string]contract.PieceResult{}
+			}
+			out.FanOut.Results[p.piece] = contract.PieceResult{Execution: contract.AttemptRef{Job: p.id, Attempt: p.attempt}, OutputRefs: p.outputs}
 		}
-		if out.FanOut.Results == nil {
-			out.FanOut.Results = map[string]contract.PieceResult{}
-		}
-		out.FanOut.Results[f.piece] = contract.PieceResult{Execution: f.exec, OutputRefs: f.outputs}
 	}
+	parentCancelled := out.CancelledAt != nil || out.State == contract.StateCancelled
+	for _, p := range f.pieces {
+		piece := contract.CancellationPiece{Key: p.piece, Materialized: true, Accepted: p.state == contract.StateSucceeded, WaveID: p.id,
+			WillNotRun: parentCancelled, Release: f.release(p), Dependents: []string{}}
+		for _, d := range f.deps {
+			if d.piece != p.piece {
+				continue
+			}
+			piece.Dependents = append(piece.Dependents, d.id)
+			if r := f.release(d); r == "pending" {
+				piece.Release = "pending"
+			} else if piece.Release == "not_applicable" && r == "confirmed" {
+				piece.Release = "confirmed"
+			}
+		}
+		slices.Sort(piece.Dependents)
+		scope.Pieces = append(scope.Pieces, piece)
+	}
+	order := map[string]int{}
+	for i, id := range out.FanOut.Children {
+		order[id] = i
+	}
+	slices.SortFunc(scope.Pieces, func(a, b contract.CancellationPiece) int { return order[a.WaveID] - order[b.WaveID] })
+	for _, m := range append(slices.Clone(f.pieces), f.deps...) {
+		scope.Members = append(scope.Members, contract.CancellationMember{JobID: m.id, State: string(m.state), WillNotRun: m.cancelled, Release: f.release(m)})
+	}
+	slices.SortFunc(scope.Members, func(a, b contract.CancellationMember) int { return strings.Compare(a.JobID, b.JobID) })
+	out.CancellationScope = &scope
 	return out
 }
 
