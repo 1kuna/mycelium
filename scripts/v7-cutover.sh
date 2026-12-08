@@ -67,8 +67,22 @@ svc_stop() {
 	process) pkill -TERM -f "$M/$1/myce" 2>/dev/null || true ;;
 	esac
 	n=0
-	while pgrep -f "$M/$1/myce" >/dev/null 2>&1; do
+	while pgrep -f "$M/$1/myce (service|join|queue)" >/dev/null 2>&1; do
 		n=$((n + 1)); [ $n -lt 120 ] || { echo "the $1 service did not stop" >&2; return 1; }
+		sleep 1
+	done
+}
+# end_attempts ROLE: v7 attempts outlive their worker by design (the unit
+# keeps them for the next worker to adopt). A rollback ends them: SIGTERM
+# lets a cooperative job save and exit; no SIGKILL, because killing XPU work
+# can wedge the driver. Their work resumes in r6.77 from r6.77's last
+# accepted checkpoint.
+end_attempts() {
+	pkill -TERM -f "$M/$1/myce __myce_runtime" 2>/dev/null || true
+	n=0
+	while pgrep -f "$M/$1/myce __myce_runtime" >/dev/null 2>&1; do
+		n=$((n + 1))
+		[ $n -lt 900 ] || { echo "v7 attempts still running after 15 minutes: $(pgrep -f "$M/$1/myce __myce_runtime" | tr "\n" " ")" >&2; return 1; }
 		sleep 1
 	done
 }
@@ -364,7 +378,7 @@ phase_rollback() {
 	ts=$(date -u +%Y%m%dT%H%M%SZ)
 	say "rollback: stopping v7 everywhere"
 	for h in $HOSTS; do
-		case " $(roles "$h") " in *" worker "*) on "$h" '[ -f "$S/r6.77/worker/config.json" ] && svc_stop worker || true' ;; esac
+		case " $(roles "$h") " in *" worker "*) on "$h" 'if [ -f "$S/r6.77/worker/config.json" ]; then svc_stop worker; end_attempts worker; fi' ;; esac
 	done
 	on "$QUEUE" '[ -f "$S/r6.77/queue/config.json" ] && svc_stop queue || true'
 	for h in $QUEUE $(for x in $HOSTS; do [ "$x" = "$QUEUE" ] || echo "$x"; done); do
