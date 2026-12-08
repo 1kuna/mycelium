@@ -47,16 +47,19 @@ func TestImportKeepsEverything(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Release != "r6.77" || rep.Kinds["job"] != 7 || rep.States["queued"] != 4 || rep.States["succeeded"] != 2 || rep.States["paused"] != 1 {
+	if rep.Release != "r6.77" || rep.Kinds["job"] != 8 || rep.States["queued"] != 4 || rep.States["succeeded"] != 2 || rep.States["paused"] != 2 {
 		t.Fatalf("report %+v", rep)
 	}
 	if len(rep.Requeued) != 1 || rep.Requeued[0] != "queued01" {
 		t.Fatalf("requeued %v", rep.Requeued)
 	}
-	if len(rep.Retired) != 1 || rep.Retired[0].ID != "legacy01" {
+	// A job with an empty checkpoint policy whose checkpoint r6.77 kept on
+	// the NAS is retired too.
+	if len(rep.Retired) != 2 || rep.Retired[0].ID != "legacy01" || rep.Retired[1] != (RetiredJob{ID: "nasckpt1", Why: "checkpoint format nas"}) {
 		t.Fatalf("retired-format jobs not reported: %+v", rep.Retired)
 	}
-	if len(rep.Files) != 5 {
+	// Extension bundles and stored shared inputs are held and copied too.
+	if len(rep.Files) != 7 {
 		t.Fatalf("file references %d", len(rep.Files))
 	}
 	if _, err := Import("testdata/r677.jsonl", db, clock); err == nil {
@@ -174,7 +177,7 @@ func TestCopyBlobsVerifiesAndReportsMissing(t *testing.T) {
 	body := []byte("weights")
 	sum := sha256.Sum256(body)
 	good := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(body))}
-	path := filepath.Join(from, "blobs", good.SHA256[:2], good.SHA256)
+	path := filepath.Join(from, "blobs", good.SHA256) // r6.77's flat layout
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	os.WriteFile(path, body, 0o644)
 	missing := contract.FileRef{SHA256: "ab" + good.SHA256[2:], SizeBytes: 1}
