@@ -246,12 +246,12 @@ func TestLocalFilesNewGenerationWhileOlderMirrorUploads(t *testing.T) {
 	defer q.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	q.deliveryPublish = func(j Job, store *FileStore, root string, progress func()) error {
+	q.deliveryPublish = func(shutdown context.Context, j Job, store *FileStore, root string, progress func()) error {
 		if j.mirror.Generation == 1 && j.mirror.Attempts == 1 {
 			<-ctx.Done()
 			return errDeliveryDestination
 		}
-		return publishOutputDelivery(j, store, root, progress, nil)
+		return publishOutputDelivery(shutdown, j, store, root, progress, nil)
 	}
 	j, _ := fileGenerationAssignment(t, q)
 	w := localWorker(t, q, j)

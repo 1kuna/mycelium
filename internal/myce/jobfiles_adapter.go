@@ -95,7 +95,7 @@ func jobFileGeneration(save FileCheckpoint) jobfiles.Generation {
 	return jobfiles.Generation{Number: save.Generation, Files: save.Files}
 }
 
-func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfiles.Ref) (*os.File, error), progress func(), ledger *transferLedger) error {
+func publishJobFileMirror(ctx context.Context, j Job, dest string, open func(context.Context, jobfiles.Ref) (*os.File, error), progress func(), ledger *transferLedger) error {
 	if j.mirror != nil && deliveryDigest(j) != j.mirror.ManifestSHA256 {
 		return ErrStale
 	}
@@ -155,7 +155,7 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 			ReceiptName: receiptName, Receipt: receipt, Files: files, Resume: resume,
 			Open: open, SyncDir: syncDeliveryDirectory, Progress: progress, ObserveWrite: ledger.nasMirror(kind, target),
 		}
-		if err := mirror.Publish(context.Background(), root); err != nil {
+		if err := mirror.Publish(ctx, root); err != nil {
 			var failed *jobfiles.ResultTransferError
 			if j.mirror == nil && errors.As(err, &failed) {
 				name, _ := outputDeclarationFor(j.Spec.Outputs, failed.Name)
@@ -167,9 +167,9 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 	return nil
 }
 
-func publishOutputDelivery(j Job, previous *FileStore, root string, progress func(), ledger *transferLedger) error {
+func publishOutputDelivery(ctx context.Context, j Job, previous *FileStore, root string, progress func(), ledger *transferLedger) error {
 	if previous == nil {
 		return ErrStale
 	}
-	return publishJobFileMirror(j, root, func(_ context.Context, ref jobfiles.Ref) (*os.File, error) { return previous.Open(ref) }, progress, ledger)
+	return publishJobFileMirror(ctx, j, root, func(_ context.Context, ref jobfiles.Ref) (*os.File, error) { return previous.Open(ref) }, progress, ledger)
 }

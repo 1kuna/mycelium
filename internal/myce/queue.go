@@ -135,8 +135,8 @@ type Queue struct {
 	statusCustody      *Queue                                           // A status source's cancellation view.
 	plans              planSolver                                       // The published fleet plan.
 	deliveryMu         sync.Mutex
-	deliveryActive     *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
-	deliveryPublish    func(Job, *FileStore, string, func()) error // Test seam; set before use.
+	deliveryActive     *deliveryOperation                                           // q.mu; one outstanding NAS publication per root.
+	deliveryPublish    func(context.Context, Job, *FileStore, string, func()) error // Test seam; set before use.
 	// Ephemeral exact-attempt samples: restart cannot renew a cached credit.
 	idleHistory       idleHistory
 	idleRevision      uint64 // Protected by q.mu, advances on scheduling commits only.
@@ -677,6 +677,16 @@ func (q *Queue) BeginShutdown() {
 func (q *Queue) Close() error {
 	// Fence even no-op control requests, which can skip the SQLite writer.
 	q.BeginShutdown()
+	// Shutdown cancelled the NAS publication; join it before storage closes.
+	// Its staged offsets let the next queue resume the copy.
+	q.deliveryMu.Lock()
+	q.mu.RLock()
+	active := q.deliveryActive
+	q.mu.RUnlock()
+	if active != nil {
+		active.done <- <-active.done
+	}
+	q.deliveryMu.Unlock()
 	if q.settledScan.done != nil {
 		<-q.settledScan.done
 	}
