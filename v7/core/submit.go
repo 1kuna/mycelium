@@ -252,6 +252,34 @@ func (q *Queue) markReady(w *txn, j *store.Job) {
 	j.StartBy = tptr(w.now.Add(window))
 }
 
+// startBy is a production job's start deadline as of now. A wait for room
+// or for a release the job caused is capacity, not a failed start: the
+// deadline moves on while it lasts (r6.77 paused its relative window too).
+func startBy(j *store.Job, now time.Time) *time.Time {
+	if j.StartBy == nil || j.StartWait == nil {
+		return j.StartBy
+	}
+	return tptr(j.StartBy.Add(now.Sub(*j.StartWait)))
+}
+
+// endStartWait ends a capacity wait, keeping the deadline it moved to.
+func endStartWait(j *store.Job, now time.Time) {
+	j.StartBy, j.StartWait = startBy(j, now), nil
+}
+
+// capacityWait names the plan's waits that pause a relative start window:
+// room held by other work (including a project limit or a machine an
+// operator took off), or a release in progress. A route that can't start
+// at all, a silent machine and a slow launch still count against it.
+func capacityWait(code string) bool {
+	switch code {
+	case contract.ReasonWaitingForRoom, contract.ReasonBehindHigher, contract.ReasonFasterElsewhere,
+		contract.ReasonReleasing, contract.ReasonProjectLimit, contract.ReasonMachineOff:
+		return true
+	}
+	return false
+}
+
 func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
 	out := contract.FileManifest{}
 	for name, ref := range files {

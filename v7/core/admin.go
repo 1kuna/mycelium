@@ -373,7 +373,8 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 // commit waits behind at most one batch, not the whole expired backlog.
 const condemnBatch = 1000
 
-// held is every file a live job, attempt or extension holds. Caller holds q.mu.
+// held is every file a live job, attempt or extension holds, and the outputs
+// of every live fan-out parent's finished pieces. Caller holds q.mu.
 func (q *Queue) held() map[string]bool {
 	held := map[string]bool{}
 	hold := func(rs []contract.FileRef) {
@@ -390,6 +391,9 @@ func (q *Queue) held() map[string]bool {
 		if c := j.Checkpoint; c != nil {
 			hold(append(refs(c.Files), c.Marker))
 		}
+	}
+	for _, out := range q.pieces {
+		hold(refs(out))
 	}
 	for _, a := range q.attempts {
 		hold(refs(a.Kept))

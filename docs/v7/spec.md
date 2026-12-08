@@ -150,8 +150,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   producer fails, and is cancelled when it is cancelled.
 - **Limits a job can set:** `wall_time` per attempt, `give_up_at` (expire if
   still queued), `start_window`/`start_by` for production (default 150 s, at
-  most 1 h; paused and `after:` waits don't count), `memory_limit_gb` hard
-  cap.
+  most 1 h; paused and `after:` waits don't count, nor, for a relative
+  window, waits for room or for the release of work stopped for it; an
+  absolute `start_by` always binds), `memory_limit_gb` hard cap.
 - **Retries.** Planned stops spend nothing. Sudden loss counts: experiments
   and deadline jobs fail after three counted infrastructure losses;
   production requeues at most twice, then fails with

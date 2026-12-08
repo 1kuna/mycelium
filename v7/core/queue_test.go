@@ -781,3 +781,203 @@ func TestLeaveIsToldUntilANewSession(t *testing.T) {
 		t.Fatal("a new worker session is still leaving")
 	}
 }
+
+// B4: a restarted worker's rebind committed, and it died before custody
+// named its session. Its successors name a session the queue replaced; the
+// queue still hands them the attempt and accepts its held result.
+func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	r := e.start("m1", "s1")
+	inv := inventory
+	checkin := func(session, prev string, reports ...contract.AttemptReport) (contract.CheckinReply, error) {
+		return e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: session, PreviousSession: prev, Inventory: &inv, Attempts: reports})
+	}
+	exited := contract.AttemptReport{Ref: r, Phase: contract.PhaseExited, Started: true}
+	for _, s := range [][2]string{{"s2", "s1"}, {"s3", "s1"}, {"s4", "s2"}} { // each dies before its custody update
+		reply, err := checkin(s[0], s[1], exited)
+		if err != nil || len(reply.Stale) != 0 {
+			t.Fatalf("%s after %s: %+v %v", s[0], s[1], reply, err)
+		}
+		if s[0] == "s3" {
+			e.reopen()
+		}
+	}
+	if err := e.complete("m1", "s4", r, true, "", nil); err != nil {
+		t.Fatalf("held result refused: %v", err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("%s", got.State)
+	}
+	// Custody names s4 once it checks in without a previous session: the
+	// replaced sessions no longer pass for this machine's worker.
+	if _, err := checkin("s4", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkin("s5", "s1"); code(err) != "machine_session_conflict" {
+		t.Fatalf("a settled lineage still admitted: %v", err)
+	}
+}
+
+// An active fan-out parent holds its finished pieces' outputs: a piece that
+// finished longer than retention ago still reaches the parent's result.
+func TestActiveParentHoldsFinishedPieceOutputs(t *testing.T) {
+	e := newEnv(t)
+	parent := spec("split")
+	parent.Outputs = map[string]string{"out.txt": "out.txt"}
+	parent.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	pj := e.submit(parent)
+	e.blobs.add(ref(7), ref(8))
+	first := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", first, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen() // the hold survives a queue restart
+	e.clock.Advance(73 * time.Hour)
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour))
+	if err != nil || slices.Contains(condemned, ref(7)) {
+		t.Fatalf("a finished piece's output condemned under its active parent: %v %v", condemned, err)
+	}
+	second := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", second, true, "", contract.FileManifest{"out.txt": ref(8)}); err != nil {
+		t.Fatal(err)
+	}
+	got := e.job(pj.ID)
+	if got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 {
+		t.Fatalf("parent %s outputs %v", got.State, got.OutputRefs)
+	}
+	if live, _ := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour)); slices.Contains(live, ref(7)) {
+		t.Fatal("the finished parent's result lost its retention")
+	}
+}
+
+// A production job's relative start window pauses while it waits for the
+// release of work stopped for it: a three-minute save does not fail it. The
+// window binds again from the grant.
+func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = &rankPlanner{inner: e.planner, during: func(contract.Snapshot) {}}
+	e.reopen()
+	exp := spec("train")
+	exp.Resumable, exp.CheckpointPolicy = true, "local_files"
+	e.submit(exp)
+	r := e.start("m1", "s1")
+	p := spec("serve")
+	p.Class = "production"
+	prod := e.submit(p)
+	e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopPreempt, Save: true, Grace: 15 * time.Minute, For: prod.ID})
+	e.tick()
+	if find(e.checkin("m1", "s1", running(r)), contract.ActStop) == nil {
+		t.Fatal("no preemption stop")
+	}
+	for range 6 { // the save takes three minutes
+		e.clock.Advance(30 * time.Second)
+		e.checkin("m1", "s1", running(r))
+		e.tick()
+	}
+	if got := e.job(prod.ID); got.State != contract.StateQueued {
+		t.Fatalf("production %s %s while its preemption saved", got.State, got.DiagnosticCode)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true})
+	e.tick()
+	if d := find(e.checkin("m1", "s1"), contract.ActStart); d == nil || d.Ref.Job != prod.ID {
+		t.Fatalf("start %+v, want production", d)
+	}
+	for range 6 { // granted, never started: the window binds again
+		e.clock.Advance(30 * time.Second)
+		e.checkin("m1", "s1")
+		e.tick()
+	}
+	if got := e.job(prod.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("a granted production job that never started: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+// hookPlanner is fakePlanner with a hook that runs while a pass plans,
+// outside the queue lock, and one that edits the plan.
+type hookPlanner struct {
+	inner  *fakePlanner
+	during func(contract.Snapshot)
+	edit   func(*contract.Plan)
+}
+
+func (p *hookPlanner) Plan(s contract.Snapshot) contract.Plan {
+	p.during(s)
+	out := p.inner.Plan(s)
+	p.edit(&out)
+	return out
+}
+
+// The plan commit refuses a start on a device an operator took off after
+// the snapshot.
+func TestPlanCommitRefusesStartOnDeviceTakenOff(t *testing.T) {
+	e := newEnv(t)
+	var once sync.Once
+	e.cfg.Planner = &hookPlanner{inner: e.planner,
+		during: func(s contract.Snapshot) {
+			if len(s.Jobs) > 0 {
+				once.Do(func() { e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Device: "gpu0", Off: true}) })
+			}
+		},
+		edit: func(p *contract.Plan) {
+			for i := range p.Starts {
+				p.Starts[i].Devices = []string{"gpu0"}
+			}
+		}}
+	e.reopen()
+	e.checkin("m1", "s1")
+	j := e.submit(spec("x"))
+	e.tick()
+	if d := find(e.checkin("m1", "s1"), contract.ActStart); d != nil {
+		t.Fatalf("started on a device taken off: %+v", d)
+	}
+	if got := e.job(j.ID); got.State != contract.StateQueued {
+		t.Fatalf("%s", got.State)
+	}
+}
+
+// The plan commit drops a preemption whose production job was cancelled
+// after the snapshot: nothing waits for the room it would free.
+func TestPlanCommitDropsPreemptionForCancelledJob(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var victim contract.AttemptRef
+	var prodID string
+	e.cfg.Planner = &hookPlanner{inner: e.planner,
+		during: func(contract.Snapshot) {
+			mu.Lock()
+			id := prodID
+			mu.Unlock()
+			if id != "" {
+				e.q.Cancel(e.ctx, id)
+			}
+		},
+		edit: func(p *contract.Plan) {
+			mu.Lock()
+			defer mu.Unlock()
+			if prodID != "" {
+				p.Stops = append(p.Stops, contract.Stop{Ref: victim, Cause: contract.StopPreempt, Save: true, Grace: time.Minute, For: prodID})
+			}
+		}}
+	e.reopen()
+	exp := spec("train")
+	exp.Resumable, exp.CheckpointPolicy = true, "local_files"
+	ej := e.submit(exp)
+	r := e.start("m1", "s1")
+	p := spec("serve")
+	p.Class = "production"
+	mu.Lock()
+	victim = r
+	mu.Unlock()
+	pj := e.submit(p)
+	mu.Lock()
+	prodID = pj.ID
+	mu.Unlock()
+	e.tick()
+	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d != nil {
+		t.Fatalf("stopped for a cancelled job: %+v", d)
+	}
+	if got := e.job(ej.ID); got.State != contract.StateRunning {
+		t.Fatalf("experiment %s", got.State)
+	}
+}

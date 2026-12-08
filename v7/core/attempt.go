@@ -171,15 +171,17 @@ func (q *Queue) settleParent(w *txn, id string) {
 		case c == nil:
 			failed = append(failed, "?")
 		case c.State == contract.StateSucceeded:
-			for name, ref := range c.Outputs {
-				out[c.Piece+"/"+name] = ref
-			}
+			addPiece(out, c)
 		case c.State.Terminal():
 			failed = append(failed, c.Piece)
 		default:
 			pending = true
 		}
 	}
+	// The parent holds its finished pieces' outputs until it finishes, which
+	// holds them for retention as its own: it settles on refs a piece's
+	// result verified and retention never let go of.
+	w.pieces[id] = out
 	switch {
 	case pending:
 	case len(failed) == 0:
@@ -196,6 +198,13 @@ func (q *Queue) settleParent(w *txn, id string) {
 			reason += fmt.Sprintf(" and %d more", len(failed)-len(shown))
 		}
 		q.finish(w, p, contract.StateFailed, "pieces_failed", reason)
+	}
+}
+
+// addPiece adds a succeeded piece's outputs under its key.
+func addPiece(out contract.FileManifest, c *store.Job) {
+	for name, ref := range c.Outputs {
+		out[c.Piece+"/"+name] = ref
 	}
 }
 
