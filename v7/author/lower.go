@@ -4,6 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
+	"slices"
+	"strings"
+
 	"mycelium/v7/contract"
 )
 
@@ -190,10 +194,25 @@ func LegacyFingerprint(s contract.Spec) string {
 	if err := json.Unmarshal(data, &r); err != nil {
 		return ""
 	}
+	if r.AuthoringOrigin == "command" && len(r.Outputs) > 0 && len(r.Files) == 0 {
+		// r6.77's `myce run --output` sent its output names as the job's one
+		// stored file, which v7's run doesn't send; r6.77 fingerprinted that.
+		r.Files = manifest{runOutputManifest: runOutputs(r.Outputs)}
+	}
 	r.SubmissionKey, r.AuthoringOrigin = "", ""
 	if data, err = json.Marshal(r); err != nil {
 		return ""
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// runOutputManifest is the file r6.77's `myce run --output` attached: the
+// sorted output names, one per line.
+const runOutputManifest = ".myce-outputs"
+
+func runOutputs(outputs map[string]string) fileRef {
+	body := strings.Join(slices.Sorted(maps.Keys(outputs)), "\n") + "\n"
+	sum := sha256.Sum256([]byte(body))
+	return fileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(body))}
 }

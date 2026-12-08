@@ -183,6 +183,11 @@ type SleepNotice struct {
 // to send each machine its check-in directive.
 const SettingRelease = "fleet.release"
 
+// SettingNotifyDeliveries is the queue setting where completion delivery
+// records each job's webhook ({job ID: {"delivered": true, ...}}). Package
+// api keeps it; the cutover import seeds the deliveries r6.77 already made.
+const SettingNotifyDeliveries = "api.notify.deliveries"
+
 type FleetRelease struct {
 	Targets map[string]ReleaseTarget `json:"targets"`
 }

@@ -102,20 +102,14 @@ svc_active() {
 }
 qcli() { "$M/queue/myce" "$@" --config "$M/queue/config.json"; }
 # carried ROLE CONFIG: v7 install flags for the r6.77 settings the installer
-# doesn't read itself (listeners, NAS, owner reserve, native roots, personal).
+# doesn't derive itself: a worker's personal flag from r6.77's daily_use. The
+# installer carries listeners, NAS, owner reserve, native roots and role.
 carried() {
 	python3 - "$1" "$2" <<'PY'
 import json, shlex, sys
 role, c = sys.argv[1], json.load(open(sys.argv[2]))
 a = []
-if c.get("nas"): a += ["--nas", c["nas"]]
-if role == "queue":
-    if c.get("listen"): a += ["--listen", c["listen"]]
-    if c.get("discovery_listen"): a += ["--joining-listen", c["discovery_listen"]]
-else:
-    if c.get("reserve_host_memory_gb"): a += ["--reserve-host-memory-gb", str(c["reserve_host_memory_gb"])]
-    for r in c.get("native_read_roots") or []: a += ["--native-read-root", r]
-    for r in c.get("native_execute_roots") or []: a += ["--native-exec-root", r]
+if role != "queue":
     a += ["--personal=" + ("true" if c.get("daily_use") else "false")]
 print(" ".join(shlex.quote(x) for x in a))
 PY

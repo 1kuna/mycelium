@@ -13,7 +13,10 @@ import (
 // r6.77's own as-submitted fingerprint. testdata/fingerprint/r677.json was
 // recorded by running r6.77's submissionFingerprint over bodies.json (the
 // golden wire specs, the Python client's extension-by-name bodies and an
-// advanced-form body) through a go test -overlay of internal/myce.
+// advanced-form body) through a go test -overlay of internal/myce. The cli-run
+// entries are v7 `myce run --key` bodies; their values are the fingerprints a
+// real r6.77 queue stored for the same command line (with --output, r6.77's
+// run attached its output names as a stored file).
 func TestLegacyFingerprintMatchesR677(t *testing.T) {
 	var bodies []struct {
 		Name string          `json:"name"`

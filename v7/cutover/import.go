@@ -6,6 +6,7 @@ package cutover
 
 import (
 	"bufio"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -35,6 +36,8 @@ type Report struct {
 	Retired  []RetiredJob       `json:"retired,omitempty"`
 	Files    []contract.FileRef `json:"-"` // every file reference the import holds
 	Missing  []contract.FileRef `json:"missing,omitempty"`
+
+	imported, copied bool // Import committed; CopyBlobs copied and verified every file
 }
 
 // RetiredJob is a non-terminal job that uses a format v7 does not run.
@@ -48,9 +51,10 @@ type RetiredJob struct {
 // submission (a key reserved or bound: project, key, job, cancelled_at),
 // job, observation and file. Beyond §6.1's sketch a job line may carry
 // piece, starts, cancelled_at, reason, diagnostic_code, start_by, notify,
-// pause_revision, kept (attempt number -> files), nas_delivery and
-// checkpoint_format ("nas" when the accepted checkpoint is on the NAS, not in
-// the file store). Fields not used by a kind stay empty.
+// notify_delivered, fan_out_next, pause_revision, kept (attempt number ->
+// files), nas_delivery and checkpoint_format ("nas" when the accepted
+// checkpoint is on the NAS, not in the file store). Fields not used by a kind
+// stay empty.
 type line struct {
 	Kind string `json:"kind"`
 
@@ -111,6 +115,8 @@ type line struct {
 	Diagnostic    string                           `json:"diagnostic_code"`
 	StartBy       *time.Time                       `json:"start_by"`
 	Notify        string                           `json:"notify"`
+	Delivered     bool                             `json:"notify_delivered"` // r6.77 already posted the completion
+	FanOutNext    *int                             `json:"fan_out_next"`     // r6.77's fan-out cursor: pieces from here are undispatched
 	NASDelivery   bool                             `json:"nas_delivery"`
 	CheckpointFmt string                           `json:"checkpoint_format"`
 	Job           string                           `json:"job"` // submission: bound job ID
@@ -151,7 +157,7 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		return rep, errors.New("cutover: the v7 database is not fresh")
 	}
 	now := clock.Now().UTC()
-	seen := map[string]bool{}
+	st := &state{seen: map[string]bool{}, delivered: map[string]notifyRecord{}}
 	_, err = d.Write(func(tx *store.Tx) error {
 		r := bufio.NewReaderSize(f, 1<<20)
 		for n := 1; ; n++ {
@@ -162,7 +168,7 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 					return fmt.Errorf("cutover: dump line %d: %w", n, err)
 				}
 				rep.Kinds[l.Kind]++
-				if err := importLine(tx, &rep, l, now, seen); err != nil {
+				if err := importLine(tx, &rep, l, now, st); err != nil {
 					return fmt.Errorf("cutover: dump line %d (%s): %w", n, l.Kind, err)
 				}
 			}
@@ -176,17 +182,32 @@ func Import(dump, db string, clock contract.Clock) (Report, error) {
 		if rep.Kinds["header"] != 1 {
 			return errors.New("cutover: the dump has no header")
 		}
+		if len(st.delivered) > 0 {
+			return tx.Put(store.Settings, contract.SettingNotifyDeliveries, st.delivered)
+		}
 		return nil
 	})
 	slices.SortFunc(rep.Retired, func(a, b RetiredJob) int { return compare(a.ID, b.ID) })
+	rep.imported = err == nil
 	return rep, err
 }
 
-func importLine(tx *store.Tx, rep *Report, l line, now time.Time, seen map[string]bool) error {
+// state is what the import carries from line to line.
+type state struct {
+	seen      map[string]bool         // file digests already in Report.Files
+	delivered map[string]notifyRecord // completions r6.77 delivered, by job ID
+}
+
+// notifyRecord is one entry of the completion delivery setting.
+type notifyRecord struct {
+	Delivered bool `json:"delivered"`
+}
+
+func importLine(tx *store.Tx, rep *Report, l line, now time.Time, st *state) error {
 	see := func(refs ...contract.FileRef) {
 		for _, r := range refs {
-			if r.SHA256 != "" && !seen[r.SHA256] {
-				seen[r.SHA256] = true
+			if r.SHA256 != "" && !st.seen[r.SHA256] {
+				st.seen[r.SHA256] = true
 				rep.Files = append(rep.Files, r)
 			}
 		}
@@ -197,7 +218,10 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, seen map[strin
 	case "policy":
 		return tx.Put(store.Policies, "policy", store.PolicyDoc{Revision: l.Revision, YAML: l.YAML})
 	case "machine":
+		// r6.77 kept the role on the queue; v7 reads it from the inventory
+		// (the installed role) until the machine's v7 worker reports.
 		m := &store.Machine{ID: l.ID, Inventory: l.Inventory, Role: l.Role, DevicesOff: l.DevicesOff, FirstSeen: now}
+		m.Inventory.Role = l.Role
 		if l.Maintenance != nil {
 			m.Off, m.ExpectedReturn = l.Maintenance.Reason, l.Maintenance.ExpectedReturn
 		}
@@ -239,6 +263,19 @@ func importLine(tx *store.Tx, rep *Report, l line, now time.Time, seen map[strin
 		j, err := importJob(rep, l, now)
 		if err != nil {
 			return err
+		}
+		pieces, err := undispatched(j, l.FanOutNext, now)
+		if err != nil {
+			return err
+		}
+		for _, c := range pieces {
+			if err := tx.PutJob(c); err != nil {
+				return err
+			}
+			rep.States[string(c.State)]++
+		}
+		if l.Delivered {
+			st.delivered[j.ID] = notifyRecord{Delivered: true}
 		}
 		held := append(refs(j.Spec.Files), refs(j.Outputs)...)
 		for _, in := range j.Spec.SharedInputs {
@@ -356,6 +393,69 @@ func importJob(rep *Report, l line, now time.Time) (*store.Job, error) {
 	return j, nil
 }
 
+// undispatched creates the pieces r6.77 had not dispatched yet. r6.77
+// materializes an extension piece only when it is assigned, advancing its
+// cursor; v7 creates every piece as a child when the job is submitted and
+// settles the parent once its children settle. Without them the parent
+// would settle on the dispatched pieces alone. Each new piece is derived the
+// way v7's submit derives one and follows its parent's pause, cancellation
+// and start window.
+func undispatched(p *store.Job, next *int, now time.Time) ([]*store.Job, error) {
+	f := p.Spec.FanOut
+	if f == nil || p.State.Terminal() {
+		return nil, nil
+	}
+	if next == nil || *next < 0 || *next > len(f.Pieces) {
+		return nil, fmt.Errorf("fan-out job %s has no valid fan_out_next", p.ID)
+	}
+	var out []*store.Job
+	for _, piece := range f.Pieces[*next:] {
+		c := p.Spec
+		c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
+		if c.ExtensionDigest != "" {
+			c.Args = append(slices.Clone(p.Spec.Args), piece.Args...)
+		} else {
+			c.Run.Command = append(slices.Clone(p.Spec.Run.Command), piece.Args...)
+		}
+		c.Files = pieceFiles(p.Spec.Files, piece.Key)
+		child := &store.Job{ID: newID(), Spec: c, State: p.State, Revision: 1, Queued: now, WaitingSince: now,
+			Parent: p.ID, Piece: piece.Key, StartBy: p.StartBy, PausedAt: p.PausedAt, CancelledAt: p.CancelledAt}
+		if d := p.Dependency; d != nil {
+			dep := *d
+			child.Dependency = &dep
+		}
+		if p.Pause != nil {
+			pause := *p.Pause
+			pause.Parent = p.ID
+			child.Pause = &pause
+		}
+		p.Children = append(p.Children, child.ID)
+		out = append(out, child)
+	}
+	return out, nil
+}
+
+// pieceFiles is a piece's inputs: the common ones and its own stored files,
+// renamed to their destinations (core's piece layout).
+func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
+	const prefix = ".myce-pieces/"
+	out := contract.FileManifest{}
+	for name, ref := range files {
+		if rest, ok := strings.CutPrefix(name, prefix+key+"/"); ok {
+			out[rest] = ref
+		} else if !strings.HasPrefix(name, prefix) {
+			out[name] = ref
+		}
+	}
+	return out
+}
+
+func newID() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 // retired names the r6.77 format a job uses that v7 does not run (MY-73).
 func retired(s contract.Spec, nasDelivery bool, checkpointFormat string) string {
 	switch {
@@ -376,12 +476,63 @@ func retired(s contract.Spec, nasDelivery bool, checkpointFormat string) string 
 	return ""
 }
 
+// Seal writes the evidence install requires before it replaces an r6.77
+// queue (contract.ImportMarker): that Import committed into db and CopyBlobs
+// then copied and verified every file the import holds into the store beside
+// it. It names db's exact bytes, so a database changed or replaced afterwards
+// no longer passes. Without both steps there is nothing to seal.
+func Seal(rep Report, db string) error {
+	if !rep.imported || !rep.copied {
+		return errors.New("cutover: seal needs a finished import and file copy")
+	}
+	sum, size, err := Digest(db)
+	if err != nil {
+		return err
+	}
+	e := contract.ImportEvidence{Release: rep.Release, Snapshot: rep.Snapshot, DBSHA256: sum, DBSize: size, Files: len(rep.Files), Missing: len(rep.Missing)}
+	data, err := json.MarshalIndent(e, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeSynced(contract.ImportMarker(db), data)
+}
+
+// Digest is a file's SHA-256 and size.
+func Digest(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return hex.EncodeToString(h.Sum(nil)), n, err
+}
+
+// writeSynced writes data to path atomically and durably.
+func writeSynced(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 // CopyBlobs hard-links (same volume) or copies every file the import holds
 // from r6.77's store root into v7's, verifying each digest, and reports the
 // ones the old store lacks. r6.77 keeps blobs/SHA256; v7 keeps
 // blobs/AB/SHA256. Nothing is removed from the old root.
 func CopyBlobs(rep *Report, from, to string) error {
-	rep.Missing = nil
+	rep.Missing, rep.copied = nil, false
 	for _, ref := range rep.Files {
 		src := filepath.Join(from, "blobs", ref.SHA256)
 		dst := filepath.Join(to, "blobs", ref.SHA256[:2], ref.SHA256)
@@ -405,6 +556,7 @@ func CopyBlobs(rep *Report, from, to string) error {
 			return err
 		}
 	}
+	rep.copied = true
 	return nil
 }
 
@@ -430,17 +582,11 @@ func copyFile(src, dst string) error {
 }
 
 func verify(path string, ref contract.FileRef) error {
-	f, err := os.Open(path)
+	sum, n, err := Digest(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return err
-	}
-	if n != ref.SizeBytes || hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
+	if n != ref.SizeBytes || sum != ref.SHA256 {
 		return fmt.Errorf("cutover: blob %s does not match its digest", ref.SHA256)
 	}
 	return nil
