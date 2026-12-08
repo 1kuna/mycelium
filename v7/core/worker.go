@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"maps"
 	"reflect"
 	"time"
 
@@ -292,23 +293,29 @@ func (q *Queue) current(ref contract.AttemptRef, machine, session string) *store
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
-	ok := q.current(r.Ref, r.Machine, r.Session) != nil
+	ok, epoch := q.current(r.Ref, r.Machine, r.Session) != nil, q.epoch
 	q.mu.Unlock()
 	if !ok {
 		return contract.ErrStale
 	}
+	files := contract.FileManifest{}
 	if r.Success {
-		if err := q.statAll(ctx, "outputs", r.Outputs); err != nil {
-			return err
-		}
+		maps.Copy(files, r.Outputs)
 	}
-	if err := q.statAll(ctx, "kept", r.Kept); err != nil {
-		return err
+	for name, ref := range r.Kept {
+		files["kept/"+name] = ref
 	}
+	statErr := q.statAll(ctx, "outputs", files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.current(r.Ref, r.Machine, r.Session) == nil {
 		return contract.ErrStale
+	}
+	if err := q.fenced("outputs", epoch, files); err != nil {
+		return err
+	}
+	if statErr != nil {
+		return statErr
 	}
 	return q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
@@ -337,6 +344,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 // PublishCheckpoint accepts a generation for the current attempt only,
 // above the accepted generation, after every file is in the store.
 func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
+	var epoch uint64
 	check := func() (contract.CheckpointAck, bool, error) {
 		if q.current(p.Ref, p.Machine, p.Session) == nil {
 			return contract.CheckpointAck{}, false, contract.ErrStale
@@ -352,6 +360,7 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	}
 	q.mu.Lock()
 	ack, ok, err := check()
+	epoch = q.epoch
 	q.mu.Unlock()
 	if !ok {
 		return ack, err
@@ -360,13 +369,17 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	for name, ref := range p.Checkpoint.Files {
 		files[name] = ref
 	}
-	if err := q.statAll(ctx, "checkpoint", files); err != nil {
-		return contract.CheckpointAck{}, err
-	}
+	statErr := q.statAll(ctx, "checkpoint", files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {
 		return ack, err
+	}
+	if err := q.fenced("checkpoint", epoch, files); err != nil {
+		return contract.CheckpointAck{}, err
+	}
+	if statErr != nil {
+		return contract.CheckpointAck{}, statErr
 	}
 	err = q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))

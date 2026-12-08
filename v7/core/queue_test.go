@@ -526,6 +526,73 @@ func TestCondemnedFileRefusesRacingSubmit(t *testing.T) {
 	}
 }
 
+// A result or checkpoint naming bytes stored long ago (an upload the store
+// deduplicated) races the sweep: condemnation lands while the queue checks
+// the bytes outside its lock. The commit refuses it as retryable instead of
+// accepting files the sweep then removes; sent again, it is accepted.
+func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	e.submit(s)
+	r := e.start("m1", "s1")
+	stored := func(refs ...contract.FileRef) {
+		for _, f := range refs {
+			e.blobs.add(f)
+			e.q.FileStored(e.ctx, f)
+		}
+	}
+	// race runs write with condemnation landing during its byte check.
+	race := func(condemn bool, write func() error) error {
+		e.blobs.mu.Lock()
+		e.blobs.block, e.blobs.stats = make(chan struct{}), 0
+		e.blobs.mu.Unlock()
+		done := make(chan error, 1)
+		go func() { done <- write() }()
+		for e.blobs.mu.Lock(); e.blobs.stats == 0; e.blobs.mu.Lock() {
+			e.blobs.mu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+		close(e.blobs.block)
+		e.blobs.block = nil
+		e.blobs.mu.Unlock()
+		if condemn {
+			if got, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour)); err != nil || len(got) == 0 {
+				t.Fatalf("condemned %v %v", got, err)
+			}
+		}
+		return <-done
+	}
+	save := func() error {
+		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
+		return err
+	}
+	result := func() error { return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)}) }
+
+	stored(ref(8), ref(9))
+	e.clock.Advance(73 * time.Hour)
+	if err := race(true, save); code(err) != contract.CodeFileStoreBusy || e.stored(r.Job).Checkpoint != nil {
+		t.Fatalf("racing checkpoint: %v", err)
+	}
+	e.q.CondemnFiles(e.ctx, time.Time{}) // bytes removed; the worker uploads them again
+	stored(ref(8), ref(9))
+	if err := race(false, save); err != nil {
+		t.Fatalf("checkpoint sent again: %v", err)
+	}
+
+	stored(ref(7))
+	e.clock.Advance(73 * time.Hour)
+	if err := race(true, result); code(err) != contract.CodeFileStoreBusy || e.job(r.Job).State.Terminal() {
+		t.Fatalf("racing result: %v", err)
+	}
+	e.q.CondemnFiles(e.ctx, time.Time{})
+	stored(ref(7))
+	if err := race(false, result); err != nil || e.job(r.Job).State != contract.StateSucceeded {
+		t.Fatalf("result sent again: %v", err)
+	}
+}
+
 func TestWaitWakesOnRevision(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))

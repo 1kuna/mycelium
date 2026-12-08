@@ -53,6 +53,7 @@ type fakeAPI struct {
 	// its previous session. Reports under any other session are stale.
 	session string
 	logGate chan struct{} // when set, AppendLogs waits on it: a slow link
+	busy    int           // the next n results are refused: retention is removing a named file
 }
 
 func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -84,6 +85,11 @@ func (f *fakeAPI) Complete(_ context.Context, r contract.AttemptResult) error {
 	}
 	if f.stale[r.Ref] || r.Session != f.session {
 		return contract.ErrStale
+	}
+	if f.busy > 0 {
+		f.busy--
+		f.ev.add("busy")
+		return &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy}
 	}
 	f.results = append(f.results, r)
 	f.ev.add("complete")
@@ -335,6 +341,7 @@ func (fakeStager) Cached() []string { return nil }
 type fakeTransfer struct {
 	mu    sync.Mutex
 	blobs map[string][]byte
+	puts  int
 }
 
 func (t *fakeTransfer) Put(_ context.Context, path string) (contract.FileRef, error) {
@@ -346,6 +353,7 @@ func (t *fakeTransfer) Put(_ context.Context, path string) (contract.FileRef, er
 	ref := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
 	t.mu.Lock()
 	t.blobs[ref.SHA256] = data
+	t.puts++
 	t.mu.Unlock()
 	return ref, nil
 }
