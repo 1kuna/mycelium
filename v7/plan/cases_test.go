@@ -1,0 +1,315 @@
+package plan
+
+import (
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// #2829: a job that failed on one machine runs on another, and with no
+// timer reruns on the same machine when it is the only one.
+func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {
+	j := cpuJob("j", 2, 4)
+	known(&j, "a", 0, contract.Unknown, contract.Unknown, 0.5) // one host fault on a, no accepted run
+	p := planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32), node("b", 8, 32)}, j))
+	if s := startOf(p, "j"); s == nil || s.Machine != "b" {
+		t.Fatalf("start %+v, want b", s)
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32)}, j))
+	if s := startOf(p, "j"); s == nil || s.Machine != "a" {
+		t.Fatalf("start %+v, want a again with no timer", s)
+	}
+}
+
+// #2843: a 71 GB build with 150 GB free above the floor is not refused.
+func TestLargeBuildIsNotRefused(t *testing.T) {
+	m := node("a", 8, 64)
+	m.Sample.Disk[0].FreeBytes = 190 * gb // 150 above the 40 GiB floor
+	j := cpuJob("j", 2, 4)
+	j.Variants[0].MinScratch = 71 * gb
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env-1"}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if s := startOf(p, "j"); s == nil || !s.Prepare {
+		t.Fatalf("start %+v, want a preparing start", s)
+	}
+	if r := p.Reasons["j"]; r.Code != contract.ReasonPreparing {
+		t.Fatalf("reason %+v", r)
+	}
+}
+
+// #2832: device setup on an idle card beside sibling work starts, holding
+// only its card.
+func TestSetupOnIdleCardBesideSiblingWork(t *testing.T) {
+	m := node("a", 16, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	sib := cardJob("sib", "cuda", 1, 4, 16, 20)
+	run(&m, &sib, t0.Add(-time.Minute), "cuda:0")
+	j := cardJob("j", "cuda", 1, 4, 16, 20)
+	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env-cuda"}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
+	s := startOf(p, "j")
+	if s == nil || !s.Prepare || len(s.Devices) != 1 || s.Devices[0] != "cuda:1" {
+		t.Fatalf("start %+v, want a preparing start on cuda:1", s)
+	}
+}
+
+// "Can't run anywhere" is never scoped to one machine, and only when every
+// machine rules the job out.
+func TestCantRunAnywhereOnlyWhenEveryMachineRulesItOut(t *testing.T) {
+	j := cardJob("j", "metal", 1, 2, 4, 8)
+	p := planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32), node("b", 8, 32, card{"cuda:0", "cuda", 24})}, j))
+	if r := p.Reasons["j"]; r.Code != contract.ReasonCantRunAnywhere || r.Machine != "" {
+		t.Fatalf("reason %+v", r)
+	}
+	off := node("b", 8, 32, card{"cuda:0", "cuda", 24})
+	off.Off = "driver upgrade"
+	j = cardJob("j", "cuda", 1, 2, 4, 8)
+	p = planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32), off}, j))
+	if r := p.Reasons["j"]; r.Code != contract.ReasonMachineOff || r.Machine != "b" {
+		t.Fatalf("reason %+v, want machine_off on b", r)
+	}
+	silent := node("b", 8, 32, card{"cuda:0", "cuda", 24})
+	silent.Fresh, silent.Silent = false, true
+	p = planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32), silent}, j))
+	if r := p.Reasons["j"]; r.Code != contract.ReasonMachineSilent || r.Machine != "b" {
+		t.Fatalf("reason %+v, want machine_silent on b", r)
+	}
+}
+
+// The tail rule: a slower free machine takes the job unless the faster one
+// is clearly expected to finish it, and the comparable backlog behind it,
+// first; then the job waits as faster_elsewhere bounded by that start.
+func TestTailRule(t *testing.T) {
+	fast, slow := node("fast", 4, 32), node("slow", 4, 32)
+	busy := cpuJob("busy", 4, 4)
+	known(&busy, "fast", 0, 20*time.Minute, time.Minute, 1)
+	run(&fast, &busy, t0.Add(-15*time.Minute))
+	work := func(id string) contract.JobView {
+		j := cpuJob(id, 4, 4)
+		j.Work = "same"
+		known(&j, "fast", 0, 10*time.Minute, time.Minute, 1)
+		known(&j, "slow", 0, 60*time.Minute, 5*time.Minute, 1)
+		return j
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{fast, slow}, busy, work("j")))
+	r := p.Reasons["j"]
+	if r.Code != contract.ReasonFasterElsewhere || r.Machine != "fast" || !r.By.Equal(t0.Add(5*time.Minute)) {
+		t.Fatalf("reason %+v, want faster_elsewhere on fast by +5m", r)
+	}
+	if startOf(p, "j") != nil || len(p.Fences) == 0 {
+		t.Fatalf("starts %+v fences %+v", p.Starts, p.Fences)
+	}
+	jobs := []contract.JobView{busy, work("j")}
+	for i := range 10 {
+		b := work("k" + string(rune('a'+i)))
+		b.Queued = t0.Add(time.Duration(i) * time.Second)
+		jobs = append(jobs, b)
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{fast, slow}, jobs...))
+	if s := startOf(p, "j"); s == nil || s.Machine != "slow" {
+		t.Fatalf("with a backlog, start %+v, want slow", s)
+	}
+}
+
+// Backfill past a head's fence: work whose duration's upper bound ends
+// before the head's start goes; longer or unknown work waits behind it.
+func TestBackfillUpperBound(t *testing.T) {
+	m := node("a", 10, 64)
+	holder := cpuJob("holder", 6, 4)
+	known(&holder, "a", 0, time.Hour, time.Minute, 1)
+	run(&m, &holder, t0.Add(-30*time.Minute))
+	head := cpuJob("head", 10, 4)
+	head.Queued = t0.Add(-4 * time.Hour)
+	short := cpuJob("short", 2, 4)
+	short.Queued = t0.Add(-3 * time.Hour)
+	known(&short, "a", 0, 10*time.Minute, 2*time.Minute, 1)
+	long := cpuJob("long", 2, 4)
+	long.Queued = t0.Add(-2 * time.Hour)
+	known(&long, "a", 0, time.Hour, time.Minute, 1)
+	unknown := cpuJob("unknown", 2, 4)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, holder, head, short, long, unknown))
+	if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom || !r.By.Equal(t0.Add(30*time.Minute)) {
+		t.Fatalf("head %+v", r)
+	}
+	if startOf(p, "short") == nil {
+		t.Fatal("short work did not backfill")
+	}
+	for _, id := range []string{"long", "unknown"} {
+		if r := p.Reasons[id]; r.Code != contract.ReasonBehindHigher || startOf(p, id) != nil {
+			t.Fatalf("%s: %+v", id, r)
+		}
+	}
+}
+
+// The one guard: after two planned stops a job runs at least its move cost
+// before another priority stop.
+func TestTwoStopGuard(t *testing.T) {
+	for _, c := range []struct {
+		ran  time.Duration
+		stop bool
+	}{{time.Minute, false}, {time.Hour, true}} {
+		m := node("a", 8, 64)
+		victim := cpuJob("victim", 8, 8)
+		victim.Resumable, victim.PlannedStops = true, 2
+		run(&m, &victim, t0.Add(-c.ran))
+		prod := cpuJob("prod", 8, 8)
+		prod.Class = "production"
+		p := planChecked(t, snapshot([]contract.MachineView{m}, victim, prod))
+		if got := len(p.Stops) == 1 && p.Stops[0].For == "prod" && p.Stops[0].Cause == contract.StopPreempt; got != c.stop {
+			t.Fatalf("ran %v: stops %+v, want stop %v", c.ran, p.Stops, c.stop)
+		}
+	}
+}
+
+// Scarce-host yield: portable saving work leaves the one machine that can
+// run a waiting job.
+func TestScarceHostYield(t *testing.T) {
+	gpu, cpu := node("gpu", 8, 64, card{"cuda:0", "cuda", 24}), node("cpu", 8, 64)
+	portable := cpuJob("portable", 8, 8)
+	portable.Resumable = true
+	run(&gpu, &portable, t0.Add(-time.Hour))
+	gpu.Running[0].LastSave = t0.Add(-time.Minute)
+	other := cpuJob("other", 8, 8) // keeps the cpu machine busy so portable can't simply be preferred there
+	run(&cpu, &other, t0.Add(-time.Hour))
+	j := cardJob("j", "cuda", 1, 4, 8, 8)
+	p := planChecked(t, snapshot([]contract.MachineView{gpu, cpu}, portable, other, j))
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "portable" || p.Stops[0].Cause != contract.StopYield || !p.Stops[0].Save {
+		t.Fatalf("stops %+v", p.Stops)
+	}
+	if r := p.Reasons["j"]; r.Code != contract.ReasonReleasing || r.Machine != "gpu" {
+		t.Fatalf("reason %+v", r)
+	}
+}
+
+// Production room-making (memory v2 R2): release lower tiers on one host
+// only when releasing them makes production fit; otherwise wait for
+// production and stop nothing.
+func TestProductionMakesRoom(t *testing.T) {
+	m := node("a", 32, 64)
+	a, b := cpuJob("a", 4, 30), cpuJob("b", 4, 30)
+	run(&m, &a, t0.Add(-2*time.Hour))
+	run(&m, &b, t0.Add(-time.Hour))
+	prod := cpuJob("prod", 4, 50)
+	prod.Class = "production"
+	p := planChecked(t, snapshot([]contract.MachineView{m}, a, b, prod))
+	if len(p.Stops) != 2 || p.Stops[0].Ref.Job != "b" || p.Stops[0].Cause != contract.StopPreempt {
+		t.Fatalf("stops %+v, want b then a", p.Stops)
+	}
+	if r := p.Reasons["prod"]; r.Code != contract.ReasonReleasing {
+		t.Fatalf("reason %+v", r)
+	}
+	m = node("a", 32, 64)
+	other, low := cpuJob("other", 4, 40), cpuJob("low", 4, 20)
+	other.Class = "production"
+	run(&m, &other, t0.Add(-time.Hour))
+	run(&m, &low, t0.Add(-time.Hour))
+	p = planChecked(t, snapshot([]contract.MachineView{m}, other, low, prod))
+	if len(p.Stops) != 0 || p.Reasons["prod"].Code != contract.ReasonWaitingForRoom {
+		t.Fatalf("stops %+v reason %+v", p.Stops, p.Reasons["prod"])
+	}
+}
+
+// Rank is a hard order: a lower-ranked job never takes room a higher-ranked
+// one can use (MY-70), and the idle ledger names the code that leaves a slot
+// idle.
+func TestRankOrderAndIdleLedger(t *testing.T) {
+	m := node("a", 4, 32)
+	low, high := cpuJob("low", 4, 4), cpuJob("high", 4, 4)
+	high.Class = "deadline"
+	low.Queued = t0.Add(-48 * time.Hour)
+	p := planChecked(t, snapshot([]contract.MachineView{m}, low, high))
+	if p.Ranked[0] != "high" || startOf(p, "high") == nil || startOf(p, "low") != nil {
+		t.Fatalf("ranked %v starts %+v", p.Ranked, p.Starts)
+	}
+	limited := cpuJob("limited", 2, 4)
+	limited.Project = "q"
+	s := snapshot([]contract.MachineView{node("a", 4, 32)}, limited)
+	s.Policy.Limits = map[string]int{"q": 0}
+	p = planChecked(t, s)
+	if r := p.Reasons["limited"]; r.Code != contract.ReasonProjectLimit || r.Owner != contract.OwnerPolicy {
+		t.Fatalf("reason %+v", r)
+	}
+	if len(p.Idle) != 1 || p.Idle[0].Code != contract.ReasonProjectLimit || !p.Idle[0].Legitimate {
+		t.Fatalf("idle %+v", p.Idle)
+	}
+}
+
+// CPU work keeps off card machines when nothing else decides (MY-18), and
+// a personal machine lends only while its owner's switch is on.
+func TestTieOrderAndLending(t *testing.T) {
+	j := cpuJob("j", 2, 4)
+	p := planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32, card{"cuda:0", "cuda", 24}), node("b", 8, 32)}, j))
+	if s := startOf(p, "j"); s == nil || s.Machine != "b" || s.Why != "tie: least scarce machine" {
+		t.Fatalf("start %+v", s)
+	}
+	laptop := node("a", 8, 32)
+	laptop.Inventory.Chassis, laptop.Lending = "laptop", false
+	p = planChecked(t, snapshot([]contract.MachineView{laptop}, j))
+	if r := p.Reasons["j"]; r.Code != contract.ReasonOwnerBusy || r.Owner != contract.OwnerMachineOwner {
+		t.Fatalf("reason %+v", r)
+	}
+}
+
+// R4 on one sample: a pool with nothing above keep stops one attempt, the
+// lowest tier first.
+func TestMemoryStopTakesLowestTier(t *testing.T) {
+	m := node("a", 16, 64)
+	prod, exp := cpuJob("prod", 4, 32), cpuJob("exp", 4, 32)
+	prod.Class = "production"
+	run(&m, &prod, t0.Add(-time.Hour))
+	run(&m, &exp, t0.Add(-2*time.Hour))
+	m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].KeepBytes = 0, 4*gb
+	p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp))
+	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "exp" || p.Stops[0].Cause != contract.StopMemory {
+		t.Fatalf("stops %+v", p.Stops)
+	}
+	full := node("b", 16, 64, card{"cuda:0", "cuda", 24})
+	whole := cardJob("whole", "cuda", 1, 4, 8, 24)
+	run(&full, &whole, t0.Add(-time.Hour), "cuda:0") // the card reads 0 free, with no keep
+	if p := planChecked(t, snapshot([]contract.MachineView{full}, whole)); len(p.Stops) != 0 {
+		t.Fatalf("a full card was stopped: %+v", p.Stops)
+	}
+}
+
+// Check is not vacuous: each broken invariant in a hand-made plan is caught.
+func TestCheckCatchesBrokenPlans(t *testing.T) {
+	m := node("a", 8, 32)
+	exp := cpuJob("exp", 4, 8)
+	run(&m, &exp, t0.Add(-time.Hour))
+	prodRun := cpuJob("prodrun", 2, 4)
+	prodRun.Class = "production"
+	run(&m, &prodRun, t0.Add(-time.Hour))
+	high, low := cpuJob("high", 2, 4), cpuJob("low", 2, 4)
+	high.Queued = t0.Add(-2 * time.Hour)
+	open := snapshot([]contract.MachineView{m}, exp, prodRun, high, low)
+	limited := snapshot([]contract.MachineView{m}, exp, prodRun, high, low)
+	limited.Policy.Limits = map[string]int{"p": 0} // jobs wait while a slot has room
+	for _, c := range []struct {
+		name   string
+		s      contract.Snapshot
+		mutate func(*contract.Plan)
+	}{
+		{"nothing", open, func(*contract.Plan) {}},
+		{"missing reason", open, func(p *contract.Plan) { delete(p.Reasons, "low") }},
+		{"scoped cant_run", open, func(p *contract.Plan) {
+			p.Reasons["low"] = contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou, Clears: "x", Next: "y", Machine: "a"}
+		}},
+		{"overcommit", open, func(p *contract.Plan) {
+			p.Starts = append(p.Starts, contract.Start{Job: "low", Machine: "a", Expected: map[string]uint64{"ram": 31 * gb}, Cores: 1})
+		}},
+		{"lower rank first", open, func(p *contract.Plan) {
+			p.Starts = []contract.Start{{Job: "low", Machine: "a", Expected: map[string]uint64{"ram": 4 * gb}, Cores: 2}}
+			p.Reasons["high"] = p.Reasons["low"]
+		}},
+		{"production stopped for experiment", open, func(p *contract.Plan) {
+			p.Stops = append(p.Stops, contract.Stop{Ref: contract.AttemptRef{Job: "prodrun", Attempt: 1}, Cause: contract.StopRank, For: "low"})
+		}},
+		{"idle slot dropped", limited, func(p *contract.Plan) { p.Idle = nil }},
+	} {
+		p := New().Plan(c.s)
+		c.mutate(&p)
+		if errs := Check(c.s, p); (len(errs) == 0) != (c.name == "nothing") {
+			t.Errorf("%s: %v", c.name, errs)
+		}
+	}
+}
