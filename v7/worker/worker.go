@@ -18,9 +18,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mycelium/v7/contract"
@@ -57,6 +59,13 @@ type Config struct {
 
 // ErrUpgraded: the binary was replaced; restart into it.
 var ErrUpgraded = errors.New("worker: upgraded; restart to adopt running work")
+
+// localNetworkHint explains "no route to host" from a Mac worker that SSH
+// can reach: macOS Local Network privacy blocks the launch agent. An
+// in-place upgrade keeps the approval only while no Local Network alert for
+// the binary's signing identifier is waiting unanswered on the Mac's screen
+// (docs/operations.md#network-and-discovery, #2904).
+const localNetworkHint = "worker: macOS is blocking this worker's local network access. If a Local Network alert is waiting on this Mac's screen, answer it or restart the Mac; otherwise allow Mycelium in System Settings > Privacy & Security > Local Network. The worker keeps retrying."
 
 // firstPeriod is the check-in period before the queue names one: the
 // protocol's "about 1 s while anything changes".
@@ -105,6 +114,7 @@ type worker struct {
 	upgraded    bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
+	blockedSaid bool // the macOS Local Network hint was logged for this outage
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -249,9 +259,14 @@ func (w *worker) cycle(ctx context.Context) {
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("worker: check-in: %v", err)
+			if !w.blockedSaid && runtime.GOOS == "darwin" && errors.Is(err, syscall.EHOSTUNREACH) {
+				w.blockedSaid = true
+				log.Print(localNetworkHint)
+			}
 		}
 		return
 	}
+	w.blockedSaid = false
 	w.mu.Lock()
 	if c.Inventory != nil {
 		w.sentInv = true

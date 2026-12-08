@@ -15,11 +15,16 @@ import (
 // dest when their code-signing identifiers differ.
 //
 // macOS Local Network privacy approves a launch agent once per Mac, as a
-// signing identifier at a path. It lets a process reach the LAN when its
-// executable has the Mach-O UUID of the file now at that path and the same
-// identifier. Replacing the file in place keeps the approval, as every r6.77
-// upgrade did; a different identifier gets "no route to host" for every LAN
-// address, and a headless Mac has nobody to approve it.
+// signing identifier at a path. When the file at that path changes (an
+// upgrade, the v7 cutover), its new Mach-O UUID is unknown and macOS asks
+// itself whether to prompt. It finds the approved rule, logs "allowed by
+// preference ... but received prompt", re-reads the UUID from the path and
+// lets the process through, with nobody at the Mac. That is how every r6.77
+// upgrade kept working. It works only with the same identifier, and only
+// while no Local Network alert for that identifier is waiting unanswered on
+// the screen. Running a copy signed with this identifier from another path
+// under launchd raises such an alert, and on a headless Mac it then blocks
+// every later refresh until the Mac restarts (#2904).
 func keepSigningIdentifier(dest, next string) error {
 	if runtime.GOOS != "darwin" || !machO(dest) {
 		return nil // nothing installed yet, or not a Mac executable
