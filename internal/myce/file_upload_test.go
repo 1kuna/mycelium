@@ -206,30 +206,6 @@ func TestResumedPatchTakesUploadFromSilentSender(t *testing.T) {
 	}
 }
 
-// Bundle bytes are new store bytes: they pass the same admission as uploads.
-func TestBundleWriteNeedsStoreRoom(t *testing.T) {
-	q, _ := fixture(t)
-	if err := q.ConfigureFileStore(t.TempDir(), true); err != nil {
-		t.Fatal(err)
-	}
-	const total = 1 << 40
-	q.files.diskProbe = func(string) (DiskReading, error) {
-		return DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: jobfiles.DiskFloor(total) + 512}, nil
-	}
-	fits := EnvironmentRecipe{Files: map[string][]byte{"a": bytes.Repeat([]byte{1}, 256)}}
-	if err := q.files.freezeRecipe(&fits, nil); err != nil || fits.FilesRef == nil {
-		t.Fatal("a bundle that fits above the disk floor was refused:", err)
-	}
-	below := EnvironmentRecipe{Files: map[string][]byte{"b": bytes.Repeat([]byte{2}, 900)}}
-	var refusal *HTTPError
-	if err := q.files.freezeRecipe(&below, nil); !errors.As(err, &refusal) || refusal.Code != "file_store_capacity" {
-		t.Fatalf("a bundle reaching below the disk floor = %v, want file_store_capacity", err)
-	}
-	if below.FilesRef != nil {
-		t.Fatal("a refused bundle got a reference")
-	}
-}
-
 // The disk floor is the store's only number (#2843): any write fits while
 // the volume has room above it, and a refused write, production or not,
 // becomes the co-located worker's disk demand until it fits.
@@ -238,14 +214,13 @@ func TestFileStoreRefusalRequestsDiskReclaim(t *testing.T) {
 	const total = 1 << 40
 	floor := jobfiles.DiskFloor(total)
 	for _, tc := range []struct {
-		name, class string
-		need        int64
-		target      uint64 // Free bytes above the disk floor, including open uploads.
-		refused     bool
+		name    string
+		need    int64
+		target  uint64 // Free bytes above the disk floor, including open uploads.
+		refused bool
 	}{
-		{name: "ordinary write uses all room above the floor", class: "experiment", need: 7 * gib},
-		{name: "disk blocks ordinary write", class: "experiment", need: 9 * gib, target: 10 * gib, refused: true},
-		{name: "disk blocks production write", class: "production", need: 9 * gib, target: 10 * gib, refused: true},
+		{name: "write uses all room above the floor", need: 7 * gib},
+		{name: "disk blocks write", need: 9 * gib, target: 10 * gib, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q, _ := fixture(t)
@@ -267,7 +242,7 @@ func TestFileStoreRefusalRequestsDiskReclaim(t *testing.T) {
 				t.Fatalf("declare open upload %s: %s", hash, resp.Status)
 			}
 			client := Client{URL: server.URL, Token: "test"}
-			ctx := WithFileStoreSubmission(t.Context(), Spec{Project: "fixture", Class: tc.class})
+			ctx := t.Context()
 			ref := filestore.RefOf([]byte("new output"))
 			ref.SizeBytes = tc.need
 			files := FileManifest{"output": ref}

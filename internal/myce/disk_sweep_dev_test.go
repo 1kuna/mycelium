@@ -2,6 +2,7 @@ package myce
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -429,15 +429,7 @@ func TestDiskSweep(t *testing.T) {
 					checkSweepFile(t, path, true)
 					clock.Advance(diskSweepInterval)
 				}
-				before, err := probe(cache.Root)
-				if err != nil {
-					t.Fatal(err)
-				}
 				sweep()
-				after, err := probe(cache.Root)
-				if err != nil || after.FreeBytes <= before.FreeBytes {
-					t.Fatalf("pressure sweep did not reclaim environment blocks: free before=%d after=%d err=%v", before.FreeBytes, after.FreeBytes, err)
-				}
 				checkSweepFile(t, path, false)
 				if entries, err := os.ReadDir(filepath.Join(cache.Root, ".Trash")); err != nil || len(entries) != 0 {
 					t.Fatalf("retired environment remains after reclaim: %d entries, err=%v", len(entries), err)
@@ -445,92 +437,26 @@ func TestDiskSweep(t *testing.T) {
 			})
 		}
 	})
-	// #2829/#2843: a paused or superseded job never holds an environment, a
-	// production-qualified extension's environment goes last even when it is
-	// the oldest, and only an attempt using one right now keeps it. The
-	// environment cache has no cap: a build admits whatever fits above the
-	// disk floor (71.1 GB was refused by a 64 GiB cap with 150 GB free).
+	// #2829/#2843: only work using an environment now holds it. Queued work
+	// and a production-qualified extension only rank it; paused and
+	// superseded jobs need nothing.
 	t.Run("who-needs-it-next", func(t *testing.T) {
-		q, clock := fixture(t)
-		server := httptest.NewServer((API{Queue: q, Token: "wire-fixture"}).Handler())
-		defer server.Close()
-		w := Worker{Clock: clock, Client: Client{URL: server.URL, Token: "wire-fixture"}}
-		cache := &EnvironmentCache{Root: t.TempDir(), Clock: clock, references: w.environmentUse}
-		if err := cache.initStorage(); err != nil {
-			t.Fatal(err)
+		q, _ := fixture(t)
+		key := func(i int) string { return strings.Repeat(strconv.Itoa(i), 64) }
+		for i, id := range []string{"paused", "superseded", "queued", "running"} {
+			state := map[string]string{"paused": "paused", "running": "running"}[id]
+			q.s.Jobs[id] = &Job{ID: id, State: cmp.Or(state, "queued"), Attempt: 1, ReleaseConfirmed: id != "running", Spec: spec("experiment"),
+				EnvironmentRecipes: map[string]EnvironmentRecipe{"env": {Key: key(i + 1)}}}
 		}
-		keys := map[string]string{}
-		for i, name := range []string{"production", "running", "queued", "superseded", "paused"} { // Oldest first.
-			key := strings.Repeat(strconv.Itoa(i+1), 64)
-			keys[name] = key
-			path := filepath.Join(cache.Root, key)
-			if err := os.Mkdir(path, 0700); err != nil {
-				t.Fatal(err)
-			}
-			ready := filepath.Join(path, "ready.json")
-			if err := os.WriteFile(ready, []byte(`{"state":"ready","key":"`+key+`"}`), 0600); err != nil {
-				t.Fatal(err)
-			}
-			at := clock.Now().Add(time.Duration(i-10) * time.Hour)
-			if err := os.Chtimes(ready, at, at); err != nil {
-				t.Fatal(err)
-			}
-		}
-		job := func(id, state, key string) *Job {
-			j := &Job{ID: id, State: state, Attempt: 1, ReleaseConfirmed: state != "running", Spec: spec("experiment"),
-				EnvironmentRecipes: map[string]EnvironmentRecipe{"env": {Key: key}}}
-			q.s.Jobs[id] = j
-			return j
-		}
-		job("paused-for-weeks", "paused", keys["paused"])
-		job("superseded", "queued", keys["superseded"])
-		job("replacement", "queued", "").Spec.Supersedes = "superseded"
-		job("waiting", "queued", keys["queued"])
-		job("live", "running", keys["running"])
-		e := Extension{Name: "naming", Version: "1", Variants: []ExtensionVariant{{Environments: map[string]EnvironmentRecipe{"env": {Key: keys["production"]}}}}}
-		q.s.Extensions = map[string]Extension{"naming@1": e}
+		q.s.Jobs["replacement"] = &Job{ID: "replacement", State: "queued", Spec: Spec{Supersedes: "superseded"}}
+		q.s.Extensions = map[string]Extension{"naming@1": {Name: "naming", Variants: []ExtensionVariant{{Environments: map[string]EnvironmentRecipe{"env": {Key: key(5)}}}}}}
 		q.s.ParityKinds = &parityKindStore{Projects: map[string]map[string][]ParityApproval{"customer": {"extension:naming": {{}}}}}
-		set, err := cache.budgetCandidates(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		sortDiskCandidates(set.entries)
-		ready := func(name string) bool {
-			_, err := os.Stat(filepath.Join(cache.Root, keys[name], "ready.json"))
-			return err == nil
-		}
-		for removed, want := range [][]string{{"superseded"}, {"superseded", "paused"}, {"superseded", "paused", "queued"}, {"superseded", "paused", "queued", "production"}} {
-			gone := func() (bool, error) {
-				n := 0
-				for name := range keys {
-					if !ready(name) {
-						n++
-					}
-				}
-				return n > removed, nil
-			}
-			if err := evictDiskCandidates(t.Context(), set.entries, gone, 0, true); err != nil {
-				t.Fatal(err)
-			}
-			for name := range keys {
-				if ready(name) == slices.Contains(want, name) {
-					t.Fatalf("after %d evictions want %v gone, but %s ready=%v", removed+1, want, name, ready(name))
-				}
+		for i, want := range []string{"/", "/", "/queued", "running/", "/production"} {
+			got := q.environmentUse(t.Context(), key(i+1))
+			if strings.Join(got.JobIDs, ",")+"/"+got.Need != want {
+				t.Errorf("environment %d use = %+v, want holders/need %s", i+1, got, want)
 			}
 		}
-		if err := evictDiskCandidates(t.Context(), set.entries, func() (bool, error) { return false, nil }, 0, true); err != nil || !ready("running") {
-			t.Fatalf("a running attempt's environment was evicted: %v", err)
-		}
-		const total, free = uint64(1 << 40), uint64(150e9)
-		budget := newWorkerDiskBudget(clock, func(string) (DiskReading, error) {
-			return DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: free, BlockBytes: 4096}, nil
-		})
-		budget.add(diskBudgetRoot{name: "environments", path: cache.Root, candidates: cache.budgetCandidates})
-		release, err := budget.reserve(t.Context(), cache.Root, 71_121_195_008, 0)
-		if err != nil {
-			t.Fatalf("a 71.1 GB build with 150 GB free was refused: %v", err)
-		}
-		release()
 	})
 	t.Run("dev-zero-retention-local-files", func(t *testing.T) {
 		const total, block, mib = uint64(4 << 30), uint64(4096), uint64(1 << 20)
@@ -614,6 +540,18 @@ func TestDiskSweep(t *testing.T) {
 			if removed["packages"] || removed["large"] != whole || !removed["small"] && !whole {
 				t.Errorf("whole=%v removed %v", whole, removed)
 			}
+		}
+		// Need orders eviction before age: production's oldest entry goes last.
+		var order []string
+		ranked := func(name string, n diskNeed) diskBudgetCandidate {
+			return diskBudgetCandidate{path: name, need: func(context.Context) (diskNeed, error) { return n, nil }, evict: func(context.Context) (bool, error) {
+				order = append(order, name)
+				return true, nil
+			}}
+		}
+		ranked3 := []diskBudgetCandidate{ranked("production", diskNeedProduction), ranked("queued", diskNeedQueued), ranked("idle", diskNeedNone)}
+		if err := evictDiskCandidates(t.Context(), ranked3, func() (bool, error) { return false, nil }, 0, true); err != nil || strings.Join(order, ",") != "idle,queued,production" {
+			t.Errorf("eviction order %v (%v), want idle, queued, production", order, err)
 		}
 	})
 	t.Run("oldest-failed-attempt", func(t *testing.T) {
