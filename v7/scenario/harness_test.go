@@ -502,7 +502,7 @@ func (m *machine) exit(job string, code int, outputs map[string]string) error {
 			res.Outputs[name] = m.f.put(data)
 		}
 	default:
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "exit_failed"}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &code}
 	}
 	err := m.c.Complete(m.f.ctx, res)
 	if err == nil {

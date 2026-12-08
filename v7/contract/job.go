@@ -117,6 +117,7 @@ type Cause struct {
 	Operation string `json:"operation"`
 	Class     string `json:"class"`
 	Code      string `json:"code,omitempty"`
+	ExitCode  *int   `json:"exit_code,omitempty"` // the command's own code, with class command_exit (r6.77's shape)
 }
 
 type JobPause struct {

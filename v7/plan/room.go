@@ -106,7 +106,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	for i := range mv.Running {
 		a := &mv.Running[i]
 		h := &holder{job: p.jobs[a.Ref.Job], a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, stopping: a.Stopping}
-		h.tier = tierOf(p.s.Policy, "", a.Class)
+		h.tier = p.s.Policy.Tier("", a.Class)
 		if h.job != nil {
 			h.tier = h.job.rank.tier
 		}

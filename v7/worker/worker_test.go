@@ -316,6 +316,94 @@ func TestRestartDeliversSettledResult(t *testing.T) {
 	}
 }
 
+// A restarted worker sends nothing under its new session until a check-in
+// has rebound the attempts, even across a second restart before that
+// check-in: the queue would refuse it as stale, and a refused result is
+// dropped with the attempt.
+func TestRestartDeliversOnlyAfterRebind(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	bound := h.w.session
+	if _, err := h.runner.spec(0).Logs.Write([]byte("last words\n")); err != nil {
+		t.Fatal(err)
+	}
+	h.api.setOffline(true)
+	h.runner.proc(0).exit(contract.Exit{Code: 0})
+	h.until(func() bool {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+		return h.w.attempts[ref1].rec.Result != nil
+	}, false)
+	h.restart()
+	h.restart() // again before any check-in got through
+	h.api.setOffline(false)
+	for range 3 { // retries come due, but no check-in has been made
+		h.clock.Advance(firstPeriod)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, ok := h.api.result(); ok {
+		t.Fatal("result sent before the attempt was rebound")
+	}
+	if _, err := os.Stat(recordPath(h.root, ref1)); err != nil {
+		t.Fatalf("custody record lost before delivery: %v", err)
+	}
+	h.cycle()
+	if c := h.api.last(); c.PreviousSession != bound {
+		t.Fatalf("previous_session %q, want the bound session %q", c.PreviousSession, bound)
+	}
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	if res, _ := h.api.result(); !res.Success || res.Session != h.w.session {
+		t.Fatalf("result: %+v", res)
+	}
+	h.api.mu.Lock()
+	logs := strings.Join(h.api.logs, "")
+	h.api.mu.Unlock()
+	if logs != "last words\n" {
+		t.Fatalf("logs %q", logs)
+	}
+}
+
+// An attempt draining its log backlog over a slow link before its result
+// never holds up the machine's check-ins.
+func TestLogDrainDoesNotDelayCheckins(t *testing.T) {
+	h := newHarness(t)
+	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1), start(ref2)}})
+	h.cycle()
+	h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(ref2, contract.PhaseRunning)() }, false)
+	finishing := h.runner.proc(0)
+	if _, err := h.runner.spec(0).Logs.Write([]byte("backlog\n")); err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	h.api.mu.Lock()
+	h.api.logGate = gate
+	h.api.mu.Unlock()
+	finishing.exit(contract.Exit{Code: 0})
+	h.w.mu.Lock()
+	sp := h.w.attempts[finishing.ref].spool
+	h.w.mu.Unlock()
+	for deadline := time.Now().Add(5 * time.Second); sp.send.TryLock(); { // until the drain holds the sender, waiting on the link
+		sp.send.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("the result's log drain never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	done := make(chan struct{})
+	go func() { h.cycle(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("a check-in waited on another attempt's log delivery")
+	}
+	close(gate)
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+}
+
 // A stale directive kills the tree and cleans the attempt.
 func TestStaleKillsAndCleans(t *testing.T) {
 	h := newHarness(t)
