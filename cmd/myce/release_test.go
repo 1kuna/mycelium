@@ -73,8 +73,19 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 	signed, _ := json.Marshal(myce.SignedRelease{Manifest: payload, Signature: ed25519.Sign(private, payload)})
 	var requests atomic.Int32
 	var ca []byte
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var server *httptest.Server
+	origin := "https://publisher.invalid/new"
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		// A version alone resolves beside the queue's approved release.
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/invites/release":
+			json.NewEncoder(w).Encode(myce.EnrollmentRelease{Origin: server.URL + "/releases/v1.0.1", PublisherKey: pub, CACert: string(ca)})
+			return
+		case "GET /releases/v1.0.2/release.json":
+			w.Write(signed)
+			return
+		}
 		if r.Method != "POST" || r.URL.Path != "/api/invites/release" || r.Header.Get("Authorization") != "Bearer fixture-authority" {
 			t.Error("approval did not use authenticated admin endpoint")
 		}
@@ -83,7 +94,7 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 			t.Error(err)
 		}
 		verified, err := myce.VerifyRelease(request.SignedRelease, pub)
-		if err != nil || verified.Version != m.Version || !bytes.Equal(request.PublicKey, pub) || !request.AllowDowngrade || request.CACert != string(ca) || request.Origin != "https://publisher.invalid/new" {
+		if err != nil || verified.Version != m.Version || !bytes.Equal(request.PublicKey, pub) || !request.AllowDowngrade || request.CACert != string(ca) || request.Origin != origin {
 			t.Error("signed release, provisioned trust or explicit force not forwarded", err)
 		}
 		w.Write([]byte(`{"ok":true}`))
@@ -119,6 +130,13 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 	requireNoError(t, os.WriteFile(manifestPath, payload, 0600))
 	if err = releaseCommand(args); err == nil || requests.Load() != 1 {
 		t.Fatal("unsigned manifest reached queue despite local verification", err)
+	}
+	origin = server.URL + "/releases/v1.0.2"
+	output = captureJoiningOutput(t, func() error {
+		return releaseCommand([]string{"approve", "v1.0.2", "--config", config, "--allow-downgrade"})
+	})
+	if requests.Load() != 4 || !strings.Contains(output, `"approved_version":"v1.0.2"`) {
+		t.Fatalf("version approval: %q (%d requests)", output, requests.Load())
 	}
 }
 

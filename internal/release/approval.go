@@ -46,13 +46,13 @@ func FetchApproval(ctx context.Context, current myce.EnrollmentRelease, version 
 	}
 	u.Path = path.Join(path.Dir(u.Path), version)
 	origin := u.String()
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	defer transport.CloseIdleConnections()
+	trust := &tls.Config{MinVersion: tls.VersionTLS12} // Ordinary HTTPS trust unless the queue holds a CA.
 	if current.CACert != "" {
-		roots := x509.NewCertPool()
-		roots.AppendCertsFromPEM([]byte(current.CACert))
-		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		trust.RootCAs = x509.NewCertPool()
+		trust.RootCAs.AppendCertsFromPEM([]byte(current.CACert))
 	}
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: trust}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, "GET", origin+"/release.json", nil)
 	if err != nil {
