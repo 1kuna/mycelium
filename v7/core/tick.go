@@ -54,7 +54,7 @@ func (q *Queue) tickMachines(w *txn) {
 		w.kick = true
 		for id, a := range q.attempts {
 			if a.Machine == m.rec.ID && a.EndedAt == nil {
-				q.endAttempt(w, w.attempt(id), contract.OutcomeHostFault, &contract.Cause{Operation: "machine", Class: "lost"}, nil)
+				q.gone(w, w.attempt(id), &contract.Cause{Operation: "machine", Class: "lost"}, false)
 			}
 		}
 	}
@@ -78,17 +78,42 @@ func (q *Queue) tickStops(w *txn) {
 }
 
 func (q *Queue) tickJobs(w *txn) {
-	for id, j := range q.jobs {
+	for id := range q.jobs {
+		j := w.jobOr(id)
 		switch {
-		case j.CancelledAt != nil || len(j.Children) > 0:
+		case j == nil || j.CancelledAt != nil:
 		case j.State == contract.StatePaused && j.Pause != nil && j.Pause.Until != nil && !w.now.Before(*j.Pause.Until) && j.Pause.Parent == "" && j.NeedsYou == "":
+			// A fan-out's pause is its parent's: the parent's timer resumes
+			// its pieces with it.
 			q.resume(w, w.job(id))
+		case len(j.Children) > 0:
 		case j.State == contract.StateQueued && j.Spec.GiveUpAt != nil && !w.now.Before(*j.Spec.GiveUpAt):
 			q.finish(w, w.job(id), contract.StateFailed, "give_up_at_reached", "give-up time reached while still queued")
-		case j.StartBy != nil && j.Starts == 0 && (j.State == contract.StateQueued || j.State == contract.StateRunning) && w.now.After(*startBy(j, w.now)):
+		case q.startMissed(w, j):
 			q.finish(w, w.job(id), contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
 		}
 	}
+}
+
+// startMissed reports a production job whose command did not start before
+// its start window closed. The queue learns of a start only from the
+// machine's check-in, so a live grant holds the decision until its machine
+// checks in after the cutoff and still reports no start, or the
+// machine-loss decision (with its restart grace) ends the attempt.
+func (q *Queue) startMissed(w *txn, j *store.Job) bool {
+	if j.StartBy == nil || j.Starts > 0 || j.State != contract.StateQueued && j.State != contract.StateRunning {
+		return false
+	}
+	cutoff := *startBy(j, w.now)
+	if !w.now.After(cutoff) {
+		return false
+	}
+	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+	if a == nil || a.EndedAt != nil {
+		return true
+	}
+	m := q.machines[a.Machine]
+	return m == nil || !m.lastSeen.Before(cutoff)
 }
 
 // prune drops change-log entries and the logs of jobs that finished before

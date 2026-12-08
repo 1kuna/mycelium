@@ -165,18 +165,26 @@ func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (string, error) 
 	return j.ID, nil
 }
 
+// pause pauses a queued job. A fan-out's pause holds all of its pieces: the
+// queued ones pause with it now, and requeue pauses any that return later.
+// Its live pieces are in memory; finished ones are never read.
 func (q *Queue) pause(w *txn, j *store.Job, p contract.JobPause) {
 	endStartWait(j, w.now) // the pause takes over; resume moves the deadline on by it
 	j.State, j.Pause, j.PausedAt = contract.StatePaused, &p, tptr(w.now)
 	j.PauseRevision++
 	w.note(j.ID, "paused: "+p.Reason)
-	for _, id := range j.Children {
-		if c := w.job(id); c != nil && c.State == contract.StateQueued {
-			cp := p
-			cp.Parent = j.ID
-			q.pause(w, c, cp)
+	for _, id := range w.liveChildren(j) {
+		if c := w.jobOr(id); c != nil && c.State == contract.StateQueued {
+			q.pause(w, w.job(id), pieceOf(j))
 		}
 	}
+}
+
+// pieceOf is the pause a fan-out's pieces hold while paused parent p is.
+func pieceOf(p *store.Job) contract.JobPause {
+	cp := *p.Pause
+	cp.Parent = p.ID
+	return cp
 }
 
 // Resume resumes a directly paused job at its current pause revision, or
@@ -204,10 +212,9 @@ func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (string, error
 	err = q.tx(func(w *txn) error {
 		wj := w.job(j.ID)
 		if reopen {
-			wj.State, wj.FinishedAt, wj.Diagnostic, wj.Reason, wj.Losses, wj.InfraRetries = contract.StateQueued, nil, "", "", 0, 0
-			wj.WaitingSince = w.now
+			wj.FinishedAt, wj.Diagnostic, wj.Reason, wj.Losses, wj.InfraRetries = nil, "", "", 0, 0
 			wj.PauseRevision++
-			w.note(j.ID, "reopened")
+			q.requeue(w, wj, "reopened")
 			return nil
 		}
 		q.resume(w, wj)
@@ -226,9 +233,9 @@ func (q *Queue) resume(w *txn, j *store.Job) {
 	j.State, j.Pause, j.PausedAt, j.NeedsYou, j.WaitingSince = contract.StateQueued, nil, nil, "", w.now
 	j.PauseRevision++
 	w.note(j.ID, "resumed")
-	for _, id := range j.Children {
-		if c := w.job(id); c != nil && c.State == contract.StatePaused && c.Pause != nil && c.Pause.Parent == j.ID {
-			q.resume(w, c)
+	for _, id := range w.liveChildren(j) {
+		if c := w.jobOr(id); c != nil && c.State == contract.StatePaused && c.Pause != nil && c.Pause.Parent == j.ID {
+			q.resume(w, w.job(id))
 		}
 	}
 }

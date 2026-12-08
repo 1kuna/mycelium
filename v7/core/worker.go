@@ -66,9 +66,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				w.attempt(id).Session = c.Session
 				continue
 			}
-			wa := w.attempt(id)
-			q.endAttempt(w, wa, contract.OutcomeHostFault, &contract.Cause{Operation: "worker", Class: "restart"}, nil)
-			wa.Released = true
+			q.gone(w, w.attempt(id), &contract.Cause{Operation: "worker", Class: "restart"}, true)
 		}
 		for id, r := range reported {
 			a := w.attempts[id]
@@ -240,8 +238,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	switch r.Phase {
 	case contract.PhaseRefused:
 		wa := w.attempt(id)
-		outcome := contract.OutcomeHostFault
-		if r.Cause != nil && deviceState[r.Cause.Code] {
+		wa.Released = true
+		outcome := q.stopOutcome(wa)
+		if outcome == contract.OutcomeHostFault && r.Cause != nil && deviceState[r.Cause.Code] {
 			outcome = contract.OutcomePlanned
 		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
@@ -258,14 +257,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		if r.Cause != nil && deterministic[r.Cause.Code] {
 			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
-		wa.Released = true
 		q.afterRelease(w, a.Ref.Job)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseReleased:
-		wa := w.attempt(id)
-		q.endAttempt(w, wa, q.stopOutcome(wa), r.Cause, nil)
-		wa.Released = true
-		q.afterRelease(w, a.Ref.Job)
+		q.gone(w, w.attempt(id), r.Cause, true)
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
 	case contract.PhaseExited:
 		return nil, false // the result arrives through Complete
@@ -279,7 +274,22 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	return nil, false
 }
 
-// stopOutcome attributes an attempt that ended without a result.
+// gone ends an attempt that stopped without a result: its machine was lost,
+// its worker was replaced or no longer holds it, or it released. released
+// records that the machine let it go. It is recorded before the attempt
+// settles, so settlement and every post-release check (a cancellation
+// waiting on this release) see it in the same write.
+func (q *Queue) gone(w *txn, a *store.Attempt, cause *contract.Cause, released bool) {
+	a.Released = a.Released || released
+	q.endAttempt(w, a, q.stopOutcome(a), cause, nil)
+	if a.Released {
+		q.afterRelease(w, a.Ref.Job)
+	}
+}
+
+// stopOutcome attributes an attempt that ended without a result. A stop the
+// queue ordered (pause, cancel, a planned move) settles as that stop however
+// the attempt went; only an end nobody asked for is a host fault.
 func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
 	switch {
 	case a.Stop != nil && a.Stop.Cause == contract.StopCancel:
@@ -302,16 +312,11 @@ func (q *Queue) unreported(w *txn, a *store.Attempt) *contract.Directive {
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 		}
 	case !a.Reported:
-		wa := w.attempt(id)
-		q.endAttempt(w, wa, q.stopOutcome(wa), nil, nil)
-		wa.Released = true
-		q.afterRelease(w, a.Ref.Job)
+		// Stopped before the worker saw its start.
+		q.gone(w, w.attempt(id), nil, true)
 	default:
 		// The worker no longer holds it: released, and lost if it never ended.
-		wa := w.attempt(id)
-		q.endAttempt(w, wa, contract.OutcomeHostFault, &contract.Cause{Operation: "worker", Class: "dropped"}, nil)
-		wa.Released = true
-		q.afterRelease(w, a.Ref.Job)
+		q.gone(w, w.attempt(id), &contract.Cause{Operation: "worker", Class: "dropped"}, true)
 	}
 	return nil
 }
