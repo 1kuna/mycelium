@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 )
 
 var errOffline = errors.New("connection refused")
@@ -357,12 +358,19 @@ func (fakeStager) Cached() []string { return nil }
 
 // fakeTransfer stores bytes by digest.
 type fakeTransfer struct {
-	mu    sync.Mutex
-	blobs map[string][]byte
-	puts  int
+	mu     sync.Mutex
+	blobs  map[string][]byte
+	puts   int
+	refuse error // set: every Put is refused with it
 }
 
 func (t *fakeTransfer) Put(_ context.Context, path string) (contract.FileRef, error) {
+	t.mu.Lock()
+	refuse := t.refuse
+	t.mu.Unlock()
+	if refuse != nil {
+		return contract.FileRef{}, refuse
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return contract.FileRef{}, err
@@ -469,13 +477,7 @@ func (h *harness) boot() {
 		Stager:   h.stager,
 		Transfer: h.xfer,
 		Sweeper:  fakeSweeper{},
-		Collect: func(dir string, outputs map[string]string) (map[string]string, error) {
-			out := map[string]string{}
-			for name, rel := range outputs {
-				out[name] = dir + "/" + rel
-			}
-			return out, nil
-		},
+		Collect:  files.Collect,
 		Publish: func(_ contract.AttemptRef, dir, _ string) Publisher {
 			return fakePublisher{ev: h.ev, xfer: h.xfer, dir: dir}
 		},

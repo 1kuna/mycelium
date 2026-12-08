@@ -589,6 +589,43 @@ func TestRetentionRefusalResendsOutputs(t *testing.T) {
 	}
 }
 
+// Outputs the command left broken are the job's fault; a file store that
+// refuses them for good is Mycelium's, a host fault the queue requeues.
+func TestOutputFaultsNameWhoseFault(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		write   bool
+		refuse  error
+		outcome contract.Outcome
+		class   string
+		code    string
+	}{
+		{"a missing output", false, nil, contract.OutcomeJobFault, "job", "output_contract"},
+		{"an upload the file store refuses", true, &contract.APIError{Status: 409, Code: "file_upload_conflict"}, contract.OutcomeHostFault, "host", "output_upload"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.xfer.mu.Lock()
+			h.xfer.refuse = c.refuse
+			h.xfer.mu.Unlock()
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			if c.write {
+				if err := os.WriteFile(filepath.Join(h.runner.spec(0).Dirs.Work, "r.txt"), []byte("hi\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.runner.proc(0).exit(contract.Exit{Code: 0})
+			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+			res, _ := h.api.result()
+			if res.Success || res.Outcome != c.outcome || res.Cause == nil || res.Cause.Class != c.class || res.Cause.Code != c.code {
+				t.Fatalf("result %+v cause %+v, want %s (%s %s)", res, res.Cause, c.outcome, c.class, c.code)
+			}
+		})
+	}
+}
+
 // A stale directive kills the tree and cleans the attempt.
 func TestStaleKillsAndCleans(t *testing.T) {
 	h := newHarness(t)

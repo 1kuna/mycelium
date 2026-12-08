@@ -434,14 +434,16 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		res.Peaks["ram"] = peak
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
-		outputs, err := w.uploadOutputs(a)
+		outputs, cause, err := w.uploadOutputs(a)
 		switch {
 		case a.ctx.Err() != nil:
 			return nil
 		case err != nil:
 			log.Printf("worker: %v: outputs: %v", a.ref, err)
-			res.Outcome, res.Success = contract.OutcomeJobFault, false
-			res.Cause = &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}
+			res.Outcome, res.Success, res.Cause = contract.OutcomeJobFault, false, cause
+			if cause.Class == "host" {
+				res.Outcome = contract.OutcomeHostFault
+			}
 		default:
 			res.Outputs = outputs
 		}
@@ -477,24 +479,28 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 	}
 }
 
-func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, error) {
+// uploadOutputs collects the command's declared outputs and sends them to
+// the queue's file store. Failing to collect is the command's fault: the
+// outputs it left break their contract. Failing to send is Mycelium's: the
+// file store or the way to it refused for good, so the cause is the host's.
+func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cause, error) {
 	if len(a.launch.Outputs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	local, err := w.cfg.Collect(a.dirs.Work, a.launch.Outputs)
 	if err != nil {
-		return nil, err
+		return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
 	}
 	out := contract.FileManifest{}
 	for name, path := range local {
 		var ref contract.FileRef
 		err := w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, path); return err })
 		if err != nil {
-			return nil, err
+			return nil, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
 		}
 		out[name] = ref
 	}
-	return out, nil
+	return out, nil, nil
 }
 
 // uploadKept publishes the keep_on_failure files that exist. A file the
@@ -542,7 +548,7 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 			// Retention is removing bytes the result names: send them
 			// again. Content addressing gives the same refs.
 			if res.Success {
-				if _, err := w.uploadOutputs(a); err != nil {
+				if _, _, err := w.uploadOutputs(a); err != nil {
 					return err
 				}
 			}
