@@ -695,6 +695,16 @@ carries directives. There is no launch-authorization round trip:
    `previous_session` and the attempts it adopted (`runtime.Adopt` of each
    custody record); the queue rebinds those still current and lists the rest
    in `Stale`.
+6. Local bookkeeping never decides a result. A file the worker or the
+   runtime can't write on its own disk (custody, the exit record, the log
+   cursor, a checkpoint's staging copy) costs at most that record: a
+   successful command's outputs are still collected and delivered, and only
+   the queue's refusal ends delivery. The runtime takes the command's exit
+   from the supervisor's own pipe, or for an adopted tree from the record
+   file the supervisor reserved before the job ran. An exit neither holds is
+   lost by Mycelium, not the job: the worker reports a host fault
+   (`exit_unknown`), the queue requeues the job without blame, and the
+   attempt's folder is kept until the worker next starts.
 
 Check-in period: the reply's `Period`, about 1 s while anything changes and
 longer when nothing does, measured from queue load. Loss allowance: measured
@@ -958,8 +968,9 @@ cooperative), final checkpoint publication after exit, owner freeze and thaw
 (MY-65, MY-72), the sleep notice, leave. Memory v2 R4 on uncontained pools:
 stop an attempt over its E while the pool is below keep, at once, from the
 worker's own sample. Wall time. Recovery: on start, read custody records,
-`Runner.Adopt` live trees, report them with `previous_session`, kill and
-clean the rest. Offline operation: keep running, buffer logs and results,
+`Runner.Adopt` their trees (a gone tree ends with its recorded exit, or
+`exit_unknown`), report them with `previous_session`, clean the rest, and
+remove attempt folders no record names (§4.4 step 6). Offline operation: keep running, buffer logs and results,
 start nothing new. The machine's measured staging rate, interruption rate
 and check-in timing go into its reports.
 

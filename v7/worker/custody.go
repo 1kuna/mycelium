@@ -58,8 +58,10 @@ func attemptName(ref contract.AttemptRef) (string, bool) {
 	return ref.Job + "-" + strconv.Itoa(ref.Attempt), true
 }
 
+func attemptsDir(stateRoot string) string { return filepath.Join(stateRoot, "attempts") }
+
 func attemptDirs(stateRoot, name string) contract.AttemptDirs {
-	root := filepath.Join(stateRoot, "attempts", name)
+	root := filepath.Join(attemptsDir(stateRoot), name)
 	return contract.AttemptDirs{
 		Root:       root,
 		Work:       filepath.Join(root, "work"),
@@ -106,6 +108,24 @@ func writeAtomic(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
+// sweepAttempts removes the attempt folders no custody record names: those
+// kept after a lost exit (keepFiles). What it can't remove waits for the
+// next start.
+func sweepAttempts(stateRoot string, recs []record) {
+	named := map[string]bool{}
+	for _, r := range recs {
+		named[r.Dirs.Root] = true
+	}
+	entries, _ := os.ReadDir(attemptsDir(stateRoot))
+	for _, e := range entries {
+		if root := filepath.Join(attemptsDir(stateRoot), e.Name()); !named[root] {
+			if err := os.RemoveAll(root); err != nil {
+				log.Printf("worker: sweep %s: %v", e.Name(), err)
+			}
+		}
+	}
+}
+
 func readRecords(stateRoot string) ([]record, error) {
 	paths, err := filepath.Glob(filepath.Join(custodyDir(stateRoot), "*.json"))
 	if err != nil {
@@ -144,6 +164,7 @@ func (w *worker) recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	sweepAttempts(w.cfg.Node.StateRoot, recs)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, rec := range recs {
@@ -195,8 +216,10 @@ func (w *worker) recover(ctx context.Context) error {
 				a.wall = w.clock.After(rec.Launch.WallTime - w.clock.Now().Sub(rec.StartedAt))
 			}
 		}
+		// The record on disk already names this attempt; rewriting it only
+		// refreshes it, so a full disk never keeps the worker from starting.
 		if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
-			return err
+			log.Printf("worker: %v: custody record: %v", rec.Ref, err)
 		}
 		w.attempts[rec.Ref] = a
 		w.wg.Add(1)

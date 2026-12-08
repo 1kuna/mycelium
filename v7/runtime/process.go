@@ -38,13 +38,17 @@ type group interface {
 	close()
 }
 
-// exitRecord is what the supervisor writes when the launcher ends.
+// exitRecord is what the supervisor records when the attempt ends: sent to
+// the worker that started the tree, and written over the record file it
+// reserved (pending until then) for one that adopts it.
 type exitRecord struct {
-	Code     int       `json:"code"`
-	Signaled bool      `json:"signaled,omitempty"`
-	Cause    string    `json:"cause,omitempty"`
-	Fault    string    `json:"fault,omitempty"`
-	At       time.Time `json:"at"`
+	Pending  bool       `json:"pending,omitempty"`
+	Code     int        `json:"code"`
+	Signaled bool       `json:"signaled,omitempty"`
+	Cause    string     `json:"cause,omitempty"`
+	Fault    string     `json:"fault,omitempty"`
+	Started  *time.Time `json:"started,omitempty"` // when main began, if it did
+	At       time.Time  `json:"at"`
 }
 
 // cause is the public cause of a fault the supervisor recorded.
@@ -54,7 +58,7 @@ func (r exitRecord) cause() *contract.Cause {
 		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault}
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
-	case faultLauncher:
+	case faultLauncher, faultSuper:
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}
 	return nil
@@ -67,6 +71,7 @@ type process struct {
 	leader int
 	birth  string
 
+	exits    io.ReadCloser // the supervisor's exit channel; nil for an adopted tree
 	finished chan struct{}
 	gone     chan struct{} // the tree is gone; the log file is complete
 	drained  chan struct{} // an adopted tree's log tail has written all of it; nil without one
@@ -236,24 +241,27 @@ func (p *process) openLog() (*os.File, error) {
 }
 
 // relay copies the supervisor's output (the attempt's log stream) to logs.
+// It reads to the end whatever logs does with it: a log writer that fails
+// (a full disk under the spool) must not stall the supervisor's stream, and
+// with it the job's own output, until the job is killed for it.
 func (p *process) relay(out io.Reader, logs io.Writer) {
-	if logs == nil {
-		logs = io.Discard
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := out.Read(buf)
+		if n > 0 && logs != nil {
+			logs.Write(buf[:n])
+		}
+		if err != nil {
+			return
+		}
 	}
-	io.Copy(logs, out)
 }
 
 // watch waits for the supervisor, then removes whatever remains of the tree
 // and reports the exit.
 func (p *process) watch(wait func() error) {
 	wait()
-	exit := contract.Exit{Code: -1, Signaled: true}
-	if data, err := os.ReadFile(exitPath(p.plan.Dirs.Root)); err == nil {
-		var rec exitRecord
-		if json.Unmarshal(data, &rec) == nil {
-			exit = contract.Exit{Code: rec.Code, Signaled: rec.Signaled, Cause: rec.cause(), At: rec.At}
-		}
-	}
+	exit := p.recordedExit()
 	p.g.kill()
 	p.mu.Lock()
 	exit.OOM = p.capKilled || p.g.oomKilled()
@@ -271,6 +279,37 @@ func (p *process) watch(wait func() error) {
 		<-p.drained
 	}
 	close(p.finished)
+}
+
+// recordedExit is the exit the supervisor recorded: sent on its exit channel
+// to the worker that started the tree, or written in its record file for
+// one that adopted it. An exit neither holds was lost by Mycelium, not the
+// command: it is the host's fault, never a guessed failure of the job.
+func (p *process) recordedExit() contract.Exit {
+	var sources [][]byte
+	if p.exits != nil {
+		data, _ := io.ReadAll(io.LimitReader(p.exits, 1<<20))
+		p.exits.Close()
+		sources = append(sources, data)
+	}
+	if data, err := os.ReadFile(exitPath(p.plan.Dirs.Root)); err == nil {
+		sources = append(sources, data)
+	}
+	for _, data := range sources {
+		var rec exitRecord
+		if json.Unmarshal(data, &rec) != nil || rec.Pending {
+			continue
+		}
+		if rec.Started != nil {
+			p.mu.Lock()
+			if p.started.IsZero() {
+				p.started = *rec.Started
+			}
+			p.mu.Unlock()
+		}
+		return contract.Exit{Code: rec.Code, Signaled: rec.Signaled, Cause: rec.cause(), At: rec.At}
+	}
+	return contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}
 }
 
 // capPeriod is memory v2's attempt sampling cadence (the worker's measured

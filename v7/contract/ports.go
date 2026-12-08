@@ -260,9 +260,14 @@ type Exit struct {
 	Signaled bool
 	OOM      bool   // kernel memory kill
 	RAMPeak  uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
-	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure)
+	Cause    *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
 	At       time.Time
 }
+
+// CauseExitUnknown is the host-class cause of an exit no record holds: the
+// tree is gone and Mycelium lost how it ended. The job is requeued without
+// blame and its attempt files are kept (spec §4.4 step 6).
+const CauseExitUnknown = "exit_unknown"
 
 // Prober reads the machine (package probe). Fake inventory for myce dev.
 type Prober interface {

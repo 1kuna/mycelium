@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -426,10 +427,88 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	}
 	data, _ := json.Marshal(p)
 	os.WriteFile(planPath(s.Dirs.Root), data, 0o600)
-	// A live PID (this test) whose birth does not match the custody record.
+	// A live PID (this test) whose birth does not match the custody record:
+	// the attempt's supervisor is gone, and its exit with it.
 	c := contract.Custody{Ref: s.Ref, Leader: os.Getpid(), Birth: "1.000000", Group: "session:" + strconv.Itoa(os.Getpid()), Dirs: s.Dirs}
-	if _, err := New(Config{}).Adopt(context.Background(), c, nil, 0); err == nil {
-		t.Fatal("adopted a reused PID")
+	proc, err := New(Config{}).Adopt(context.Background(), c, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+		t.Fatalf("exit %+v", e)
+	}
+}
+
+func lostExit(e contract.Exit) bool {
+	return e.Cause != nil && e.Cause.Class == "host" && e.Cause.Code == contract.CauseExitUnknown
+}
+
+// A command that succeeds after its disk filled still reports success to
+// the worker that started it: the supervisor sends the exit on its own
+// pipe, so a record file it can't write never becomes a guessed failure.
+func TestExitSurvivesAnUnwritableRecord(t *testing.T) {
+	s := spec(t, `touch ready; while [ ! -e go ]; do sleep 0.05; done`)
+	proc := start(t, New(Config{}), s)
+	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	// The record's name now holds a folder: no record can be written there.
+	rec := exitPath(s.Dirs.Root)
+	os.Remove(rec)
+	if err := os.MkdirAll(filepath.Join(rec, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(s.Dirs.Work, "go"), nil, 0o600)
+	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 0 || e.Signaled || e.Cause != nil {
+		t.Fatalf("exit %+v", e)
+	}
+}
+
+// A supervisor that can't reserve its exit record runs nothing of the job
+// and reports the host's fault.
+func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
+	s := spec(t, `touch ran`)
+	if err := os.MkdirAll(filepath.Join(exitPath(s.Dirs.Root), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
+	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
+		t.Fatalf("exit %+v cause %+v", e, e.Cause)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); err == nil {
+		t.Fatal("the job ran without a reserved exit record")
+	}
+}
+
+// A supervisor killed before it recorded the exit leaves it unknown: the
+// host's fault, for the worker that started the tree and for one that
+// adopts it, never a failure of the command.
+func TestKilledSupervisorLeavesTheExitUnknown(t *testing.T) {
+	s := spec(t, `touch ready; while true; do sleep 0.05; done`)
+	proc := start(t, New(Config{}), s)
+	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	syscall.Kill(proc.Custody().Leader, syscall.SIGKILL)
+	if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+		t.Fatalf("exit %+v", e)
+	}
+	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, adopted, 10*time.Second); !lostExit(e) {
+		t.Fatalf("adopted exit %+v", e)
+	}
+}
+
+type fullLog struct{}
+
+func (fullLog) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+// A worker log that can't be written (its disk full) never stalls the job:
+// its output is still drained and its exit reported.
+func TestFullLogNeverStallsTheJob(t *testing.T) {
+	s := spec(t, `i=0; while [ $i -lt 5000 ]; do echo "line $i of output, more than a pipe holds"; i=$((i+1)); done`)
+	s.Logs = fullLog{}
+	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 0 || e.Cause != nil {
+		t.Fatalf("exit %+v", e)
 	}
 }
 
