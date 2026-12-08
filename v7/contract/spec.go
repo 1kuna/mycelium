@@ -1,0 +1,360 @@
+package contract
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// Spec is the job submission body of POST /api/jobs, field for field the
+// r6.77 wire form. The queue decodes it with unknown fields refused
+// (generic code request_invalid, field named). Authoring YAML (adapter
+// entries, `myce submit job.yaml`) lowers to this form in package author.
+//
+// Fields marked "folded" are written by FoldAdvanced from Advanced; a stored
+// spec never carries Advanced. Fields marked "client" are set by the CLI or
+// Python client, never by a person.
+type Spec struct {
+	Name          string `json:"name" yaml:"name"`
+	Project       string `json:"project" yaml:"project"`
+	Priority      string `json:"priority" yaml:"priority"`
+	Class         string `json:"class,omitempty" yaml:"class,omitempty"`
+	SubmissionKey string `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
+	Supersedes    string `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
+
+	Run       RunSpec        `json:"run" yaml:"run"`
+	Needs     ResourceNeeds  `json:"needs" yaml:"needs"`
+	Execution *ExecutionSpec `json:"execution,omitempty" yaml:"execution,omitempty"`
+	Args      []string       `json:"args,omitempty" yaml:"args,omitempty"`
+
+	Environment Environment       `json:"environment,omitempty" yaml:"environment,omitempty"`
+	Targets     []ExecutionTarget `json:"targets,omitempty" yaml:"targets,omitempty"`
+
+	Extension       string          `json:"extension,omitempty" yaml:"extension,omitempty"`
+	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
+	ExtensionCheck  json.RawMessage `json:"extension_check,omitempty" yaml:"extension_check,omitempty"` // owned by package env
+
+	Files          FileManifest             `json:"files,omitempty" yaml:"files,omitempty"`
+	Inputs         map[string]string        `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	Outputs        map[string]string        `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	SharedInputs   map[string]SharedInput   `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
+	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
+
+	FanOut *FanOut          `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
+	After  *PieceDependency `json:"after,omitempty" yaml:"after,omitempty"`
+
+	Deadline *time.Time `json:"deadline,omitempty" yaml:"deadline,omitempty"`
+	Logs     string     `json:"logs,omitempty" yaml:"logs,omitempty"`
+
+	// Folded from Advanced.
+	Resumable           bool                 `json:"resumable" yaml:"resumable"`
+	CheckpointPolicy    string               `json:"checkpoint_policy,omitempty" yaml:"-"`
+	ResumeCompatibility *ResumeCompatibility `json:"resume_compatibility,omitempty" yaml:"resume_compatibility,omitempty"`
+	Preemptible         bool                 `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
+	WallTime            string               `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	GiveUpAt            *time.Time           `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
+	StartBy             *time.Time           `json:"start_by,omitempty" yaml:"start_by,omitempty"`
+	StartWindow         string               `json:"start_window,omitempty" yaml:"start_window,omitempty"`
+	ExpectedMinutes     float64              `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
+	Isolation           string               `json:"isolation,omitempty" yaml:"isolation,omitempty"`
+	Reason              string               `json:"reason,omitempty" yaml:"reason,omitempty"`
+	RequirementReasons  map[string]string    `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
+	RequireTarget       bool                 `json:"require_target,omitempty" yaml:"require_target,omitempty"`
+	AllowedMachines     []string             `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
+	ExcludedMachines    []string             `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
+	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
+	Disk                *DiskNeeds           `json:"disk,omitempty" yaml:"disk,omitempty"`
+	SizeHint            SizeHint             `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
+	MemoryLimitGB       *float64             `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
+	WorkerData          string               `json:"worker_data,omitempty" yaml:"-"`
+	AllowCPUFallback    bool                 `json:"allow_cpu_fallback,omitempty" yaml:"-"`
+	ExclusiveDevice     bool                 `json:"exclusive_device,omitempty" yaml:"-"`
+	Workload            *Workload            `json:"workload,omitempty" yaml:"workload,omitempty"`
+
+	// Client-set.
+	AuthoringOrigin string `json:"authoring_origin,omitempty" yaml:"-"`
+	PrepareSource   bool   `json:"prepare_source,omitempty" yaml:"-"`
+	ProfileMemory   string `json:"profile_memory,omitempty" yaml:"-"`
+
+	// Advanced is the authoring section. FoldAdvanced moves it onto the
+	// flat fields above before validation; stored specs never carry it.
+	Advanced *Advanced `json:"advanced,omitempty" yaml:"advanced,omitempty"`
+}
+
+type RunSpec struct {
+	Command  []string          `json:"command" yaml:"command"`
+	Workdir  string            `json:"workdir,omitempty" yaml:"workdir,omitempty"`
+	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Sidecars []Sidecar         `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
+	MemoryGB float64           `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
+}
+
+type Sidecar struct {
+	Name        string            `json:"name" yaml:"name"`
+	Command     []string          `json:"command" yaml:"command"`
+	Environment string            `json:"environment,omitempty" yaml:"environment,omitempty"`
+	Env         map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	MemoryGB    float64           `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
+	Port        *int              `json:"port,omitempty" yaml:"port,omitempty"`
+	Readiness   *Readiness        `json:"readiness,omitempty" yaml:"readiness,omitempty"`
+}
+
+type Readiness struct {
+	Path    string `json:"path" yaml:"path"`
+	Timeout string `json:"timeout" yaml:"timeout"`
+}
+
+type ExecutionSpec struct {
+	Main     ExecutionMember `json:"main" yaml:"main"`
+	Sidecars []Sidecar       `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
+}
+
+type ExecutionMember struct {
+	Command     []string          `json:"command" yaml:"command"`
+	Environment string            `json:"environment,omitempty" yaml:"environment,omitempty"`
+	Workdir     string            `json:"workdir,omitempty" yaml:"workdir,omitempty"`
+	Env         map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	MemoryGB    float64           `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
+}
+
+// ResourceNeeds: declared sizes are estimates for a first run, never a
+// charge once the work has a measured peak (memory v2, MY-60, MY-61).
+type ResourceNeeds struct {
+	Platform          Platform      `json:"platform" yaml:"platform"`
+	CPUCores          int           `json:"cpu_cores,omitempty" yaml:"cpu_cores,omitempty"`
+	MinCPUCores       int           `json:"min_cpu_cores,omitempty" yaml:"min_cpu_cores,omitempty"`
+	MemoryGB          float64       `json:"memory_gb" yaml:"memory_gb"`
+	HostMemoryGB      float64       `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
+	MinHostMemoryGB   float64       `json:"min_host_memory_gb,omitempty" yaml:"min_host_memory_gb,omitempty"`
+	MinDeviceMemoryGB float64       `json:"min_device_memory_gb,omitempty" yaml:"min_device_memory_gb,omitempty"`
+	Memory            string        `json:"memory,omitempty" yaml:"memory,omitempty"`
+	GPU               *GPUSelection `json:"gpu,omitempty" yaml:"gpu,omitempty"`
+	Tools             []string      `json:"tools,omitempty" yaml:"tools,omitempty"`
+	Network           bool          `json:"network,omitempty" yaml:"network,omitempty"`
+}
+
+// Platform accepts the YAML shorthands cuda|xpu|metal|cpu|fake|any in
+// package author; on the wire it is always this object.
+type Platform struct {
+	Required  []string `json:"required,omitempty" yaml:"required,omitempty"`
+	Preferred []string `json:"preferred,omitempty" yaml:"preferred,omitempty"`
+	Any       bool     `json:"any,omitempty" yaml:"any,omitempty"`
+}
+
+type GPUSelection struct {
+	Devices []string `json:"devices,omitempty" yaml:"devices,omitempty"`
+	Count   *int     `json:"count,omitempty" yaml:"count,omitempty"`
+}
+
+type Environment struct {
+	Backend   string            `json:"backend,omitempty" yaml:"backend,omitempty"`
+	Name      string            `json:"name,omitempty" yaml:"name,omitempty"`
+	LockFile  string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
+	Python    string            `json:"python,omitempty" yaml:"python,omitempty"`
+	Platforms []string          `json:"platforms,omitempty" yaml:"platforms,omitempty"`
+	Files     map[string][]byte `json:"files,omitempty" yaml:"-"`
+}
+
+// ExecutionTarget is one exact software target: os, arch and backend.
+type ExecutionTarget struct {
+	OS       string `json:"os" yaml:"os"`
+	Arch     string `json:"arch" yaml:"arch"`
+	Platform string `json:"platform" yaml:"platform"`
+}
+
+type FanOut struct {
+	Pieces         []FanOutPiece `json:"pieces" yaml:"pieces"`
+	MaxConcurrency int           `json:"max_concurrency" yaml:"max_concurrency"`
+	ShareXPU       bool          `json:"share_xpu,omitempty" yaml:"share_xpu,omitempty"`
+}
+
+type FanOutPiece struct {
+	Key  string   `json:"key" yaml:"key"`
+	Args []string `json:"args,omitempty" yaml:"args,omitempty"`
+}
+
+type PieceDependency struct {
+	Job     string            `json:"job" yaml:"job"`
+	Piece   string            `json:"piece,omitempty" yaml:"piece,omitempty"`
+	Outputs map[string]string `json:"outputs" yaml:"outputs"`
+}
+
+type SharedInput struct {
+	NAS           string       `json:"nas,omitempty" yaml:"nas,omitempty"`
+	Local         string       `json:"-" yaml:"local,omitempty"`
+	SHA256        string       `json:"sha256,omitempty" yaml:"sha256,omitempty"`
+	SizeBytes     int64        `json:"size_bytes,omitempty" yaml:"size_bytes,omitempty"`
+	Archive       string       `json:"archive,omitempty" yaml:"archive,omitempty"`
+	UnpackedBytes int64        `json:"unpacked_bytes,omitempty" yaml:"unpacked_bytes,omitempty"`
+	ManifestFile  string       `json:"manifest_file,omitempty" yaml:"manifest_file,omitempty"`
+	Manifest      FileManifest `json:"manifest,omitempty" yaml:"manifest,omitempty"`
+}
+
+type ModelSnapshot struct {
+	Repo     string   `json:"repo" yaml:"repo"`
+	Revision string   `json:"revision" yaml:"revision"`
+	Files    []string `json:"files,omitempty" yaml:"files,omitempty"`
+}
+
+type KeepFile struct {
+	Path   string `json:"path" yaml:"path"`
+	Format string `json:"format,omitempty" yaml:"format,omitempty"`
+}
+
+type DiskNeeds struct {
+	InputBytes      uint64 `json:"input_bytes,omitempty" yaml:"input_bytes,omitempty"`
+	OutputBytes     uint64 `json:"output_bytes,omitempty" yaml:"output_bytes,omitempty"`
+	CheckpointBytes uint64 `json:"checkpoint_bytes,omitempty" yaml:"checkpoint_bytes,omitempty"`
+	ScratchBytes    uint64 `json:"scratch_bytes,omitempty" yaml:"scratch_bytes,omitempty"`
+	MinScratchBytes uint64 `json:"min_scratch_bytes,omitempty" yaml:"min_scratch_bytes,omitempty"`
+}
+
+type SizeHint struct {
+	MemoryGB     float64 `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
+	HostMemoryGB float64 `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
+}
+
+type Workload struct {
+	InputShape string  `json:"input_shape" yaml:"input_shape"`
+	Units      float64 `json:"units" yaml:"units"`
+}
+
+type ResumeCompatibility struct {
+	CheckpointFormat string         `json:"checkpoint_format" yaml:"checkpoint_format"`
+	ResultContract   string         `json:"result_contract" yaml:"result_contract"`
+	Targets          []ResumeTarget `json:"targets" yaml:"targets"`
+}
+
+type ResumeTarget struct {
+	Target      ExecutionTarget `json:"target" yaml:"target"`
+	Environment string          `json:"environment" yaml:"environment"`
+	ResultCheck string          `json:"result_check" yaml:"result_check"`
+}
+
+// Advanced is the authoring section (MY-54). Every field folds onto Spec.
+type Advanced struct {
+	Resumable           bool                 `json:"resumable,omitempty" yaml:"resumable,omitempty"`
+	CheckpointPolicy    string               `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
+	ResumeCompatibility *ResumeCompatibility `json:"resume_compatibility,omitempty" yaml:"resume_compatibility,omitempty"`
+	Preemptible         bool                 `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
+	WorkerData          string               `json:"worker_data,omitempty" yaml:"worker_data,omitempty"`
+	AllowCPUFallback    bool                 `json:"allow_cpu_fallback,omitempty" yaml:"allow_cpu_fallback,omitempty"`
+	Exclusive           string               `json:"exclusive,omitempty" yaml:"exclusive,omitempty"`
+	ExclusiveDevice     bool                 `json:"exclusive_device,omitempty" yaml:"exclusive_device,omitempty"`
+	Isolation           string               `json:"isolation,omitempty" yaml:"isolation,omitempty"`
+	Reason              string               `json:"reason,omitempty" yaml:"reason,omitempty"`
+	WallTime            string               `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
+	GiveUpAt            *time.Time           `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
+	ExpectedMinutes     float64              `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
+	StartBy             *time.Time           `json:"start_by,omitempty" yaml:"start_by,omitempty"`
+	StartWindow         string               `json:"start_window,omitempty" yaml:"start_window,omitempty"`
+	Disk                *DiskNeeds           `json:"disk,omitempty" yaml:"disk,omitempty"`
+	SizeHint            SizeHint             `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
+	MemoryLimitGB       *float64             `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
+	Pin                 *Pin                 `json:"pin,omitempty" yaml:"pin,omitempty"`
+	AllowedMachines     []string             `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
+	ExcludedMachines    []string             `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
+	RequirementReasons  map[string]string    `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
+	RequireTarget       bool                 `json:"require_target,omitempty" yaml:"require_target,omitempty"`
+	Logs                string               `json:"logs,omitempty" yaml:"logs,omitempty"`
+	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
+}
+
+// Pin is the one reasoned hard placement (MY-27, MY-31, MY-69).
+type Pin struct {
+	Host   string `json:"host,omitempty" yaml:"host,omitempty"`
+	Device string `json:"device,omitempty" yaml:"device,omitempty"`
+	Target string `json:"target,omitempty" yaml:"target,omitempty"`
+	Reason string `json:"reason" yaml:"reason"`
+}
+
+// Extension is a registered extension (POST /api/extensions), the r6.77 form.
+type Extension struct {
+	Name                     string                                  `json:"name" yaml:"name"`
+	Version                  string                                  `json:"version" yaml:"version"`
+	Purpose                  string                                  `json:"purpose" yaml:"purpose"`
+	Platforms                []string                                `json:"platforms" yaml:"platforms"`
+	MemoryGB                 float64                                 `json:"memory_gb" yaml:"memory_gb"`
+	HostMemoryGB             float64                                 `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
+	Resumable                bool                                    `json:"resumable,omitempty" yaml:"resumable,omitempty"`
+	Setup                    []string                                `json:"setup,omitempty" yaml:"setup,omitempty"`
+	Run                      []string                                `json:"run" yaml:"run"`
+	Check                    []string                                `json:"check,omitempty" yaml:"check,omitempty"`
+	Outputs                  []string                                `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	Assets                   FileManifest                            `json:"assets,omitempty" yaml:"assets,omitempty"`
+	DefaultClass             string                                  `json:"default_class,omitempty" yaml:"default_class,omitempty"`
+	Variants                 []ExtensionVariant                      `json:"variants,omitempty" yaml:"variants,omitempty"`
+	Baselines                map[string]ExtensionBaseline            `json:"baselines,omitempty" yaml:"baselines,omitempty"`
+	PlatformBaselines        map[string]map[string]ExtensionBaseline `json:"platform_baselines,omitempty" yaml:"platform_baselines,omitempty"`
+	Notes                    string                                  `json:"notes,omitempty" yaml:"notes,omitempty"`
+	RequirementReasons       map[string]string                       `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
+	Isolation                string                                  `json:"isolation,omitempty" yaml:"isolation,omitempty"`
+	Reason                   string                                  `json:"reason,omitempty" yaml:"reason,omitempty"`
+	SandboxDefault           bool                                    `json:"sandbox_default,omitempty" yaml:"-"`
+	Files                    map[string][]byte                       `json:"files,omitempty" yaml:"-"`
+	FilesRef                 *FileRef                                `json:"files_ref,omitempty" yaml:"-"`
+	Digest                   string                                  `json:"digest" yaml:"-"`
+	ProductionParityRequired bool                                    `json:"production_parity_required,omitempty" yaml:"-"`
+}
+
+type ExtensionVariant struct {
+	Target       ExecutionTarget                          `json:"target" yaml:"target"`
+	Environments map[string]EnvironmentRecipe             `json:"environments,omitempty" yaml:"environments,omitempty"`
+	Needs        ResourceNeeds                            `json:"needs" yaml:"needs"`
+	Execution    ExecutionSpec                            `json:"execution" yaml:"execution"`
+	Setup        []string                                 `json:"setup,omitempty" yaml:"setup,omitempty"`
+	Check        []string                                 `json:"check,omitempty" yaml:"check,omitempty"`
+	Baselines    map[string]ExtensionBaseline             `json:"baselines,omitempty" yaml:"baselines,omitempty"`
+	Quality      map[string]map[string]QualityMeasurement `json:"quality,omitempty" yaml:"quality,omitempty"`
+	References   map[string]WorkReference                 `json:"references,omitempty" yaml:"references,omitempty"`
+}
+
+// EnvironmentRecipe is one locked environment. Key is its content identity:
+// equal keys build equal environments on equal targets.
+type EnvironmentRecipe struct {
+	Key              string            `json:"key" yaml:"-"`
+	Platform         string            `json:"platform" yaml:"-"`
+	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
+	Environment      string            `json:"environment,omitempty" yaml:"environment,omitempty"`
+	Manifest         string            `json:"manifest,omitempty" yaml:"manifest,omitempty"`
+	LockFile         string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
+	Python           string            `json:"python,omitempty" yaml:"python,omitempty"`
+	Binary           string            `json:"binary,omitempty" yaml:"binary,omitempty"`
+	BinaryRelative   string            `json:"binary_relative,omitempty" yaml:"-"`
+	Build            []string          `json:"build,omitempty" yaml:"build,omitempty"`
+	Files            map[string][]byte `json:"files,omitempty" yaml:"-"`
+	FilesRef         *FileRef          `json:"files_ref,omitempty" yaml:"-"`
+	Assets           FileManifest      `json:"assets,omitempty" yaml:"-"`
+	InputDigest      string            `json:"input_digest,omitempty" yaml:"-"`
+	Target           *ExecutionTarget  `json:"target,omitempty" yaml:"-"`
+	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
+	Launch           json.RawMessage   `json:"launch,omitempty" yaml:"-"`      // r6.77 internal; ignored by v7
+	Preparation      json.RawMessage   `json:"preparation,omitempty" yaml:"-"` // r6.77 internal; ignored by v7
+}
+
+type ExtensionBaseline struct {
+	Input     string  `json:"input" yaml:"input"`
+	Output    string  `json:"output" yaml:"output"`
+	Measure   string  `json:"measure" yaml:"measure"`
+	Absolute  float64 `json:"absolute,omitempty" yaml:"absolute,omitempty"`
+	Relative  float64 `json:"relative,omitempty" yaml:"relative,omitempty"`
+	Native    string  `json:"native" yaml:"native"`
+	Variation string  `json:"variation" yaml:"variation"`
+}
+
+type QualityMeasurement struct {
+	Reference      string   `json:"reference" yaml:"reference"`
+	Value          *float64 `json:"value" yaml:"value"`
+	ReferenceValue *float64 `json:"reference_value" yaml:"reference_value"`
+	MarginOfError  *float64 `json:"margin_of_error" yaml:"margin_of_error"`
+}
+
+type WorkReference struct {
+	InputShape string  `json:"input_shape" yaml:"input_shape"`
+	Unit       string  `json:"unit" yaml:"unit"`
+	Units      float64 `json:"units" yaml:"units"`
+}
+
+type ExtensionRegistration struct {
+	OK       bool     `json:"ok"`
+	Warnings []string `json:"warnings,omitempty"`
+}

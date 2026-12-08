@@ -1,0 +1,346 @@
+package contract
+
+import (
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+// FileRef identifies immutable bytes. Names live in a FileManifest.
+type FileRef struct {
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// FileManifest maps a clean relative name to its bytes.
+type FileManifest map[string]FileRef
+
+// FileCheckpoint is one accepted checkpoint generation.
+type FileCheckpoint struct {
+	Generation int64        `json:"generation"`
+	Files      FileManifest `json:"files"`
+}
+
+// JobState values are the r6.77 states. Terminal: succeeded, failed, cancelled.
+type JobState string
+
+const (
+	StateQueued    JobState = "queued"
+	StateRunning   JobState = "running"
+	StateStopping  JobState = "stopping"
+	StatePaused    JobState = "paused"
+	StateSucceeded JobState = "succeeded"
+	StateFailed    JobState = "failed"
+	StateCancelled JobState = "cancelled"
+)
+
+func (s JobState) Terminal() bool {
+	return s == StateSucceeded || s == StateFailed || s == StateCancelled
+}
+
+// Job is the reply of GET /api/jobs/{id} and of a submit. It carries the
+// fields consumers read today (Python client, CLI, skill references, the
+// docs/schemas/examples). Everything here is computed from stored facts and
+// the latest plan when asked; none of it is stored as derived state.
+//
+// In a GET reply spec.run is emptied to {} as in r6.77, so the reply never
+// echoes the command and its environment.
+type Job struct {
+	ID       string   `json:"id"`
+	State    JobState `json:"state"`
+	Spec     Spec     `json:"spec"`
+	Revision uint64   `json:"revision"`
+
+	Reason         string `json:"reason,omitempty"`
+	DiagnosticCode string `json:"diagnostic_code,omitempty"`
+	Hold           *Hold  `json:"hold,omitempty"`
+
+	Queued       time.Time `json:"queued"`
+	WaitingSince time.Time `json:"waiting_since"`
+	Front        int       `json:"front"`
+
+	Attempt               int `json:"attempt"`
+	Starts                int `json:"starts"`
+	Losses                int `json:"losses"`
+	InfrastructureRetries int `json:"infrastructure_retries"`
+	PreemptionCount       int `json:"preemption_count"`
+
+	Machine          string     `json:"machine,omitempty"`
+	Session          string     `json:"session,omitempty"`
+	AllocatedDevices []string   `json:"allocated_devices,omitempty"`
+	AssignedAt       *time.Time `json:"assigned_at,omitempty"`
+	StartedAt        *time.Time `json:"started_at,omitempty"`
+	FinishedAt       *time.Time `json:"finished_at,omitempty"`
+	CancelledAt      *time.Time `json:"cancelled_at,omitempty"`
+
+	StartLatencySeconds float64 `json:"start_latency_seconds"`
+	Progress            float64 `json:"progress"`
+	ReleaseConfirmed    bool    `json:"release_confirmed,omitempty"`
+
+	ExitCode       *int            `json:"exit_code,omitempty"`
+	ExecutionCause *Cause          `json:"execution_cause,omitempty"`
+	OutputRefs     FileManifest    `json:"output_refs,omitempty"`
+	FilesExpired   bool            `json:"files_expired,omitempty"`
+	ResumeFiles    *FileCheckpoint `json:"resume_files,omitempty"`
+	Checkpoint     string          `json:"checkpoint,omitempty"`
+
+	Pause         *JobPause `json:"pause,omitempty"`
+	PauseRevision uint64    `json:"pause_revision"`
+
+	Copies            []AttemptCopy      `json:"copies,omitempty"`
+	Dependency        *DependencyState   `json:"dependency,omitempty"`
+	FanOut            *FanOutState       `json:"fan_out,omitempty"`
+	Batch             *BatchState        `json:"batch,omitempty"`
+	Cancellation      *Cancellation      `json:"cancellation,omitempty"`
+	CancellationScope json.RawMessage    `json:"cancellation_scope,omitempty"`
+	PriorityPolicy    *PriorityPolicyRef `json:"priority_policy,omitempty"`
+	MemoryAttempts    []AttemptMemory    `json:"memory_attempts,omitempty"`
+}
+
+// Hold is the wire form of a waiting job's Reason (see reason.go).
+type Hold struct {
+	Kind   string     `json:"kind"`
+	Owner  Owner      `json:"owner"`
+	Reason string     `json:"reason"`
+	Clears string     `json:"clears"`
+	By     *time.Time `json:"by,omitempty"`
+	Next   string     `json:"next"`
+	Detail string     `json:"detail,omitempty"`
+	Scope  string     `json:"scope,omitempty"` // machine the reason is scoped to; "" = every machine
+}
+
+// Cause is a typed, public cause for an attempt end. Never a private error text.
+type Cause struct {
+	Operation string `json:"operation"`
+	Class     string `json:"class"`
+	Code      string `json:"code,omitempty"`
+}
+
+type JobPause struct {
+	Reason string     `json:"reason"`
+	Until  *time.Time `json:"until,omitempty"`
+	Parent string     `json:"parent,omitempty"`
+}
+
+// AttemptCopy is an attempt that may still hold a machine (a split, a stop
+// in progress). ReleaseConfirmed is exact release, never elapsed time.
+type AttemptCopy struct {
+	Attempt          int    `json:"attempt"`
+	Machine          string `json:"machine"`
+	ReleaseConfirmed bool   `json:"release_confirmed"`
+}
+
+type DependencyState struct {
+	State     string       `json:"state"` // blocked | ready
+	Execution AttemptRef   `json:"execution"`
+	Files     FileManifest `json:"files,omitempty"`
+}
+
+type FanOutState struct {
+	Children []string `json:"children"`
+}
+
+type BatchState struct {
+	Parent string        `json:"parent"`
+	Pieces []FanOutPiece `json:"pieces"`
+}
+
+type PriorityPolicyRef struct {
+	Tier     string `json:"tier"`
+	Index    int    `json:"index"`
+	Selector string `json:"selector"`
+	Revision uint64 `json:"revision"`
+}
+
+type AttemptMemory struct {
+	Attempt    int        `json:"attempt"`
+	Machine    string     `json:"machine"`
+	Session    string     `json:"session"`
+	MemoryPeak MemoryPeak `json:"memory_peak"`
+}
+
+// Cancellation is the reply of both cancel routes (cancel-ack-v1 schema).
+// Release is "pending" until every known attempt is proven released, then
+// "confirmed"; "not_applicable" means it never ran.
+type Cancellation struct {
+	JobID          *string    `json:"job_id"`
+	Project        string     `json:"project"`
+	SubmissionKey  *string    `json:"submission_key"`
+	State          string     `json:"state"`
+	WillNotRun     bool       `json:"will_not_run"`
+	Release        *string    `json:"release"`
+	AcknowledgedAt *time.Time `json:"acknowledged_at"`
+}
+
+type PauseJobRequest struct {
+	Reason         string     `json:"reason"`
+	Until          *time.Time `json:"until,omitempty"`
+	Project        string     `json:"project,omitempty"`
+	Yield          bool       `json:"yield,omitempty"`
+	ConfirmRestart bool       `json:"confirm_restart,omitempty"`
+	IfAttempt      *int       `json:"if_attempt,omitempty"`
+}
+
+type ResumeJobRequest struct {
+	IfRevision uint64 `json:"if_revision"`
+}
+
+// SubmitRequest is a decoded POST /api/jobs (or /api/jobs/notify, whose
+// X-Myce-Completion-Target header becomes NotifyTarget).
+type SubmitRequest struct {
+	Spec         Spec
+	NotifyTarget string
+}
+
+// WaitRequest is POST /api/wait: up to 256 IDs, long-polled up to Seconds.
+// After maps an ID to the revision the caller already saw.
+type WaitRequest struct {
+	IDs     []string          `json:"ids"`
+	After   map[string]uint64 `json:"after,omitempty"`
+	Seconds int               `json:"seconds,omitempty"`
+}
+
+type WaitReply struct {
+	Jobs []WaitState `json:"jobs"`
+}
+
+type WaitState struct {
+	ID        string     `json:"id"`
+	State     JobState   `json:"state"`
+	Reason    string     `json:"reason,omitempty"`
+	Revision  uint64     `json:"revision"`
+	Spec      *WaitSpec  `json:"spec,omitempty"`
+	StartedAt *time.Time `json:"started_at,omitempty"`
+}
+
+type WaitSpec struct {
+	Deadline        *time.Time `json:"deadline,omitempty"`
+	StartBy         *time.Time `json:"start_by,omitempty"`
+	ExpectedMinutes float64    `json:"expected_minutes,omitempty"`
+}
+
+// Log is one chunk of GET /api/jobs/{id}/logs?after=SEQ.
+type Log struct {
+	Seq     int64  `json:"seq"`
+	Attempt int    `json:"attempt"`
+	Text    string `json:"text"`
+}
+
+// LedgerPage is GET /api/jobs/{id}/ledger?after=&high_water=&limit=. Its
+// exact shape is docs/schemas/job-ledger-v1.schema.json; package core fills
+// the subset of entry fields v7 records (sequence, at, attempt, machine,
+// session, kind, reason, state).
+type LedgerPage struct {
+	Entries   []LedgerEntry `json:"entries"`
+	HighWater int           `json:"high_water"`
+	Next      int           `json:"next,omitempty"`
+}
+
+type LedgerEntry struct {
+	Sequence int       `json:"sequence"`
+	At       time.Time `json:"at"`
+	Attempt  int       `json:"attempt"`
+	Machine  string    `json:"machine,omitempty"`
+	Session  string    `json:"session,omitempty"`
+	Kind     string    `json:"kind"`
+	Reason   string    `json:"reason,omitempty"`
+	State    string    `json:"state,omitempty"`
+}
+
+// CompactStatus is the default GET /api/status body and `myce status --json`.
+// The menu-bar app reads jobs[].{id,name,project,state,machine,since} and
+// local.{queue,host}; keep those names.
+type CompactStatus struct {
+	Now      time.Time         `json:"now"`
+	Release  string            `json:"queue_release"`
+	Counts   map[string]int    `json:"counts"`
+	Numbers  FleetNumbers      `json:"numbers"`
+	Alerts   []Alert           `json:"alert_groups,omitempty"`
+	Machines []CompactMachine  `json:"hyphas"`
+	Jobs     []CompactJob      `json:"jobs,omitempty"`
+	Paused   []CompactJob      `json:"paused,omitempty"`
+	Detail   string            `json:"detail"`
+	Local    *CompactLocal     `json:"local,omitempty"`
+	Hosts    map[string]string `json:"host_states,omitempty"`
+}
+
+// FleetNumbers are MY-52's three numbers, live.
+type FleetNumbers struct {
+	IdleWhileWaitingDefectSlotHours     float64 `json:"idle_while_waiting_defect_slot_hours"`
+	IdleWhileWaitingLegitimateSlotHours float64 `json:"idle_while_waiting_legitimate_slot_hours"`
+	UnreasonedPins                      int     `json:"unreasoned_pins"`
+	GPUBusyShare                        float64 `json:"gpu_busy_share"`
+}
+
+type CompactJob struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	Project       string     `json:"project"`
+	SubmissionKey string     `json:"submission_key,omitempty"`
+	Class         string     `json:"class,omitempty"`
+	State         JobState   `json:"state"`
+	Attempt       int        `json:"attempt,omitempty"`
+	Machine       string     `json:"machine,omitempty"`
+	Since         *time.Time `json:"since,omitempty"`
+	Reason        string     `json:"reason,omitempty"`
+	Next          string     `json:"next,omitempty"`
+}
+
+type CompactMachine struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	State   string `json:"state"`
+	Version string `json:"version,omitempty"`
+	Running int    `json:"running"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+type CompactLocal struct {
+	Queue string `json:"queue,omitempty"`
+	Host  string `json:"host,omitempty"`
+}
+
+type Alert struct {
+	Code    string    `json:"code"`
+	Owner   Owner     `json:"owner"`
+	Machine string    `json:"machine,omitempty"`
+	Since   time.Time `json:"since"`
+	Text    string    `json:"text"`
+}
+
+// APIError is every error body: {"error": text, "code": code, "field"?}.
+// Codes are lowercase snake_case, at most 64 characters. Text is public;
+// private causes never reach it.
+type APIError struct {
+	Status     int           `json:"-"`
+	Code       string        `json:"code"`
+	Message    string        `json:"error"`
+	Field      string        `json:"field,omitempty"`
+	RetryAfter time.Duration `json:"-"`
+}
+
+func (e *APIError) Error() string { return e.Code + ": " + e.Message }
+
+// ErrStale: a request names an attempt, revision or session that is no
+// longer current. HTTP 409, code request_stale.
+var ErrStale = errors.New("request_stale")
+
+// Error codes the consumer contract fixes (skill, Python client, and
+// docs/schemas/examples/error-*.json, which hold the exact bodies).
+const (
+	CodeRequestInvalid     = "request_invalid"
+	CodeRequestStale       = "request_stale"
+	CodeSubmissionConflict = "submission_key_conflict" // same key, different spec: HTTP 409
+	CodeSubmissionExpired  = "submission_key_expired"
+	CodeSubmissionInvalid  = "submission_key_invalid"
+	CodeJobUnknown         = "job_unknown"
+	CodeJobAmbiguous       = "job_id_ambiguous"
+	CodeNoQualifiedTarget  = "no_qualified_target"
+	CodePolicyRevision     = "policy_revision_conflict"
+	CodeResultExpired      = "result_expired" // HTTP 410
+	CodeArtifactUnknown    = "artifact_unknown"
+	CodeFileStoreCapacity  = "file_store_capacity" // HTTP 507
+	CodeAuthRequired       = "authentication_required"
+	CodeQueueStalled       = "queue_stalled" // client-side: /api/ping progress stopped
+	CodeCheckpointPolicy   = "checkpoint_policy_unsupported"
+)

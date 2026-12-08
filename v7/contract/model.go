@@ -1,0 +1,371 @@
+package contract
+
+import (
+	"math"
+	"time"
+)
+
+// AttemptRef is the exact identity every worker report carries.
+type AttemptRef struct {
+	Job     string `json:"id"`
+	Attempt int    `json:"attempt"`
+}
+
+// ---- Machines ----------------------------------------------------------
+
+// MachineKind is what production approval and portability name (MY-51):
+// never a host.
+type MachineKind struct {
+	OS           string   `json:"os"`            // darwin | linux
+	Arch         string   `json:"arch"`          // arm64 | amd64
+	Platforms    []string `json:"platforms"`     // cpu plus any of cuda, xpu, metal, fake
+	MemoryLayout string   `json:"memory_layout"` // unified | discrete
+}
+
+// Inventory changes rarely: on boot, driver change or device fault.
+type Inventory struct {
+	Kind        MachineKind `json:"kind"`
+	LogicalCPUs int         `json:"logical_cpus"`
+	RAMBytes    uint64      `json:"ram_bytes"`
+	Devices     []Device    `json:"devices"`
+	Chassis     string      `json:"chassis"`     // desktop | laptop | server; laptop or battery => personal
+	Fingerprint string      `json:"fingerprint"` // hardware + driver; a change resets setup estimates
+	Tools       []string    `json:"tools,omitempty"`
+	Sandbox     []string    `json:"sandbox,omitempty"` // bwrap | landlock | seatbelt
+	Containment string      `json:"containment"`       // cgroup-v2 | none
+}
+
+type Device struct {
+	ID          string `json:"id"`       // stable per host, e.g. "cuda:0"
+	Platform    string `json:"platform"` // cuda | xpu | metal | fake
+	Selector    string `json:"selector"` // what the job's env var gets
+	Identity    string `json:"identity"` // PCI or UUID
+	Fingerprint string `json:"fingerprint"`
+	MemoryBytes uint64 `json:"memory_bytes"`
+	Unified     bool   `json:"unified,omitempty"`
+	Fault       string `json:"fault,omitempty"` // worker-quarantined device names its fault
+}
+
+// Pool is one memory pool (memory v2): host RAM, or one discrete card.
+type Pool struct {
+	Name          string `json:"pool"` // "ram" or a Device.ID
+	CapacityBytes uint64 `json:"capacity_bytes"`
+	FreeBytes     uint64 `json:"free_bytes"` // live reading, already less keep
+	KeepBytes     uint64 `json:"keep_bytes"`
+	Contained     bool   `json:"contained"` // the kernel enforces attempt limits on this pool
+}
+
+// Sample is one live reading, taken together.
+type Sample struct {
+	At       time.Time        `json:"at"`
+	Pools    []Pool           `json:"pools"`
+	FreeCPUs float64          `json:"free_cpus"`
+	Disk     []DiskVolume     `json:"disk"`
+	Owner    OwnerPresence    `json:"owner"`
+	Attempts []AttemptReading `json:"attempts,omitempty"`
+}
+
+type DiskVolume struct {
+	ID         string   `json:"id"`
+	Roots      []string `json:"roots,omitempty"`
+	TotalBytes uint64   `json:"total_bytes"`
+	FreeBytes  uint64   `json:"free_bytes"`
+	FloorBytes uint64   `json:"floor_bytes"` // about 40 GiB (MY-58), smaller on small volumes
+}
+
+// OwnerPresence drives lending and freeze (MY-65, MY-72).
+type OwnerPresence struct {
+	Personal   bool `json:"personal"`
+	LendingOn  bool `json:"lending_on"`  // the owner's switch (menu-bar app), default off for personal
+	OwnerHere  bool `json:"owner_here"`  // input activity within the owner's usual pause
+	OnExternal bool `json:"on_external"` // power
+	Cool       bool `json:"cool"`
+	Pressure   bool `json:"pressure"` // shared host: measured memory pressure or scheduling latency
+}
+
+// AttemptReading is one attempt's footprint by memory v2's counting rule.
+type AttemptReading struct {
+	Ref        AttemptRef        `json:"ref"`
+	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
+	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
+	CPUSeconds float64           `json:"cpu_seconds"`
+	Clean      bool              `json:"clean"` // every counter read for the whole run so far
+}
+
+// ---- Learning ----------------------------------------------------------
+
+// Unknown marks a duration or spread with no evidence.
+const Unknown = time.Duration(math.MaxInt64)
+
+// WorkKey is the work-observation identity: command, entry or extension digest.
+type WorkKey string
+
+// Variant is one way a job can run: a target and a card count, with the
+// environment and needs that go with it. Package env compiles a Spec (and
+// its Extension) into variants; nothing else does.
+type Variant struct {
+	Target         ExecutionTarget    `json:"target"`
+	Cards          int                `json:"cards"`               // 0 = CPU only
+	Exclusive      bool               `json:"exclusive,omitempty"` // whole card(s), or whole host when Cards==0 and set by advanced.exclusive: host
+	Environment    *EnvironmentRecipe `json:"environment,omitempty"`
+	Extension      string             `json:"extension,omitempty"` // digest; needs a derived qualification
+	CPUCores       int                `json:"cpu_cores"`
+	MinCPUCores    int                `json:"min_cpu_cores,omitempty"`
+	MinHostBytes   uint64             `json:"min_host_bytes,omitempty"`
+	MinDeviceBytes uint64             `json:"min_device_bytes,omitempty"`
+	FirstRunHost   uint64             `json:"first_run_host_bytes"`   // memory v2 first-run floor or declared estimate
+	FirstRunDevice uint64             `json:"first_run_device_bytes"` // per card
+	MinScratch     uint64             `json:"min_scratch_bytes,omitempty"`
+	Network        bool               `json:"network,omitempty"`
+	Isolation      string             `json:"isolation,omitempty"` // "" | sandboxed | ci | unsandboxed
+	Tools          []string           `json:"tools,omitempty"`
+	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
+}
+
+// Observation is one ended attempt, the only input to learning.
+type Observation struct {
+	Work        WorkKey             `json:"work"`
+	Variant     string              `json:"variant"` // VariantKey
+	Machine     string              `json:"machine"`
+	Platform    MachineKind         `json:"platform"`
+	Fingerprint string              `json:"fingerprint"`
+	At          time.Time           `json:"at"`
+	Outcome     Outcome             `json:"outcome"`
+	Run         time.Duration       `json:"run"`   // command start to exit
+	Setup       time.Duration       `json:"setup"` // staging + build + check, measured
+	StagedBytes uint64              `json:"staged_bytes"`
+	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
+	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
+	SaveSeconds float64             `json:"save_seconds,omitempty"`
+}
+
+// Outcome attributes an attempt end. Planned and cancelled teach nothing.
+type Outcome string
+
+const (
+	OutcomeAccepted  Outcome = "accepted"   // succeeded, outputs verified
+	OutcomeJobFault  Outcome = "job_fault"  // command failed, OOM over E, bad output
+	OutcomeHostFault Outcome = "host_fault" // build failure, device fault, staging failure, launch refused, loss
+	OutcomePlanned   Outcome = "planned"    // preemption, yield, owner return, leave, upgrade
+	OutcomeCancelled Outcome = "cancelled"
+)
+
+type PoolPeak struct {
+	Bytes  uint64 `json:"bytes"`
+	Clean  bool   `json:"clean"`
+	OverE  bool   `json:"over_e,omitempty"` // stopped over its expected peak (R5)
+	Killed bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
+}
+
+// VariantKey is the stable variant identity: "os/arch/platform/cards".
+func VariantKey(v Variant) string {
+	return v.Target.OS + "/" + v.Target.Arch + "/" + v.Target.Platform + "/" + itoa(v.Cards)
+}
+
+// Estimate is the one estimate per (work, variant, machine).
+type Estimate struct {
+	Duration time.Duration `json:"duration"`  // decayed mean of accepted run time; Unknown with no history
+	Spread   time.Duration `json:"spread"`    // decayed spread; Unknown with no history
+	Setup    time.Duration `json:"setup"`     // 0 when prepared; Unknown when unprepared with no history
+	Success  float64       `json:"success"`   // accepted / attributed ends; 1 with no history
+	Samples  float64       `json:"samples"`   // effective sample count
+	PeakHost uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
+	PeakCard uint64        `json:"peak_card"` // memory v2 E per card
+	Cores    float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
+	SaveTime time.Duration `json:"save_time"` // measured save; Unknown with none
+}
+
+// T is the expected time to an accepted result for a route that starts
+// after wait: wait + setup + duration / success. Unknown terms give Unknown.
+func (e Estimate) T(wait time.Duration) time.Duration {
+	if e.Duration == Unknown || e.Setup == Unknown || wait == Unknown || e.Success <= 0 {
+		return Unknown
+	}
+	return wait + e.Setup + time.Duration(float64(e.Duration)/e.Success)
+}
+
+// Estimator answers estimates. Package learn builds it from Observations.
+type Estimator interface {
+	Estimate(work WorkKey, variant Variant, machine MachineView) Estimate
+}
+
+// ---- Planner input and output -------------------------------------------
+
+// Snapshot is everything the planner reads. Core builds it under the lock
+// from memory only (no I/O), then plans outside the lock.
+type Snapshot struct {
+	Now      time.Time
+	Machines []MachineView
+	Jobs     []JobView // queued, running, stopping and paused jobs
+	Policy   Policy
+	Usage    map[string]float64 // project -> decayed slot-seconds (24 h half-life)
+}
+
+type MachineView struct {
+	ID         string
+	Session    string
+	Inventory  Inventory
+	Sample     Sample
+	Role       string            // node | services | interactive (MY-45, MY-62)
+	Fresh      bool              // a report arrived within its measured check-in allowance
+	Silent     bool              // past the allowance, not yet declared lost
+	Off        string            // non-empty: operator maintenance reason (whole host)
+	DevicesOff map[string]string // device ID -> reason
+	Lending    bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
+	Ready      []string          // prepared environment keys and qualified extension variant keys
+	Cached     []string          // input cache keys present
+	Running    []RunningAttempt
+	Reserve    uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.KeepBytes
+}
+
+type RunningAttempt struct {
+	Ref       AttemptRef
+	Machine   string
+	Devices   []string
+	Cores     float64
+	Expected  map[string]uint64 // pool -> E at start
+	StartedAt time.Time
+	Stopping  bool
+	Resumable bool
+	LastSave  time.Time
+	Class     string
+}
+
+// JobView is one schedulable job as the planner sees it.
+type JobView struct {
+	ID              string
+	Project         string
+	Class           string // production | deadline | experiment | ci | test | batch | rollout | eval
+	State           JobState
+	Ready           bool // dependencies accepted; false => ReasonUpstream
+	Queued          time.Time
+	Deadline        *time.Time
+	StartBy         *time.Time
+	GiveUpAt        *time.Time
+	Stage           int // pipeline depth: later stages of a started pipeline go first (within project)
+	Front           int // explicit ordering inside the project, 0 = none
+	Work            WorkKey
+	Variants        []Variant
+	Allowed         []string // project and job allow-lists, intersected; nil = any
+	Excluded        []string
+	PinHost         string
+	PinDevice       string
+	Resumable       bool
+	Preemptible     bool
+	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility)
+	PlannedStops    int
+	LastPlannedStop time.Time
+	Running         *RunningAttempt
+	Estimates       map[RouteKey]Estimate // filled by core from the Estimator
+	Reason          *Reason               // set by core for paused / needs_you; planner keeps it
+}
+
+type RouteKey struct {
+	Variant int
+	Machine string
+}
+
+// Policy is the queue's owner policy (MY-01, MY-29, MY-68): tiers, project
+// weights, allow-lists and limits. Its YAML form is the r6.77 policy document.
+type Policy struct {
+	Revision uint64
+	Tiers    [][]string         // ordered selectors; default [[production], [deadline], [*]]
+	Weights  map[string]float64 // project -> weight, default 1
+	Allow    map[string][]string
+	Limits   map[string]int // project -> max running attempts
+}
+
+// Plan is the planner's whole answer for one snapshot.
+type Plan struct {
+	At      time.Time
+	Starts  []Start
+	Stops   []Stop
+	Reasons map[string]Reason // every non-running, non-terminal job
+	Fences  []Fence
+	Idle    []IdleSlot
+	Ranked  []string // job IDs in rank order (status and tests read it)
+}
+
+type Start struct {
+	Job      string
+	Machine  string
+	Variant  int
+	Devices  []string
+	Cores    float64
+	Expected map[string]uint64 // pool -> E reserved
+	Prepare  bool              // the route needs setup first (staging, build, check)
+	Why      string            // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
+}
+
+// StopCause names why a running attempt is stopped. All go through the
+// one move path (design-proposal.md, "Moving work").
+type StopCause string
+
+const (
+	StopPreempt StopCause = "preempt"      // higher tier needs the room (MY-56)
+	StopRank    StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
+	StopYield   StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
+	StopMemory  StopCause = "memory"       // memory v2 R4
+	StopOwner   StopCause = "owner"        // owner return / pressure (worker freezes first)
+	StopLeave   StopCause = "leave"
+	StopOff     StopCause = "maintenance"
+	StopUpgrade StopCause = "upgrade"
+	StopCancel  StopCause = "cancel"
+	StopSplit   StopCause = "split" // network-split duplicate (keep the newest save)
+)
+
+type Stop struct {
+	Ref   AttemptRef
+	Cause StopCause
+	Save  bool          // ask a saving job to save and exit
+	Grace time.Duration // measured save time plus one control window
+	For   string        // job ID the room is for, if any
+}
+
+// Fence keeps room on one machine for a named head until its start.
+type Fence struct {
+	Machine string
+	Pool    string // "ram", a device ID, or "cpu"
+	Bytes   uint64
+	Cores   float64
+	Head    string
+	Until   time.Time
+}
+
+// IdleSlot is a slot (card or CPU pool) with room while a ready job that
+// could use it doesn't start there. Legitimate only under another owner's
+// reason, or a Mycelium reason still inside its By.
+type IdleSlot struct {
+	Machine    string
+	Slot       string // device ID or "cpu"
+	Job        string // the waiting job that could use it
+	Code       string // the blocking reason code
+	Legitimate bool
+}
+
+// Planner is the pure placement function (package plan).
+type Planner interface {
+	Plan(s Snapshot) Plan
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}

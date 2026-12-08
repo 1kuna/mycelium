@@ -1,0 +1,305 @@
+package contract
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"time"
+)
+
+// ---- Queue: implemented by package core, called by package api ---------
+
+// Queue is the queue authority. Every method is one short transaction or
+// one read; none does network or bulk I/O under the queue lock. Methods
+// that verify bytes (Complete, PublishCheckpoint, Submit with files) call
+// Blobs.Stat before taking the lock and recheck the attempt inside it.
+type Queue interface {
+	WorkerAPI
+
+	// Consumer.
+	Submit(ctx context.Context, r SubmitRequest) (Job, error) // idempotent by (project, submission_key)
+	Job(ctx context.Context, id string) (Job, error)          // id or unique prefix
+	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
+	Cancel(ctx context.Context, id string) (Cancellation, error)
+	CancelKey(ctx context.Context, project, key string) (Cancellation, error)
+	Pause(ctx context.Context, id string, r PauseJobRequest) (Job, error)
+	Resume(ctx context.Context, id string, r ResumeJobRequest) (Job, error)
+	Logs(ctx context.Context, id string, after int64) ([]Log, error)
+	Ledger(ctx context.Context, id string, after, highWater, limit int) (LedgerPage, error)
+
+	// Reads for status, resolve and portability (package api projects them).
+	View(ctx context.Context) (View, error)
+
+	// Extensions and receivers.
+	AddExtension(ctx context.Context, e Extension) (ExtensionRegistration, error)
+	Extension(ctx context.Context, digest string) (Extension, error)
+	SetReceiver(ctx context.Context, project, name string, r Receiver) error
+
+	// Machines.
+	Leave(ctx context.Context, machine string, now bool) (waitingForNonResumable bool, err error)
+	SetHostOff(ctx context.Context, r HostOff) (HostState, error)
+	HostState(ctx context.Context, machine string) (HostState, error)
+
+	// Owner policy (MY-29) and production parity (MY-19, MY-51).
+	Policy(ctx context.Context) (Policy, []byte, error) // parsed and its YAML document
+	SetPolicy(ctx context.Context, yaml []byte, ifRevision uint64) (Policy, error)
+	Parity(ctx context.Context) ([]ParityApproval, error)
+	SetParity(ctx context.Context, p ParityApproval, remove bool) error
+
+	// Settings is small durable operator state other pieces own (release
+	// target, invite tickets, notify allow-list). Values are opaque JSON.
+	Setting(ctx context.Context, key string) ([]byte, error)
+	SetSetting(ctx context.Context, key string, value []byte) error
+
+	// CondemnFiles atomically drops from the reference index every stored
+	// file no live or retained job, checkpoint or extension holds and that
+	// was uploaded before the cutoff, and returns them. Package files then
+	// removes their bytes outside the lock. A Submit that names a condemned
+	// file is refused as retryable, so the client re-uploads.
+	CondemnFiles(ctx context.Context, before time.Time) ([]FileRef, error)
+
+	// Events delivers committed changes after commit, in order, from After.
+	// Wait long-polls, webhooks and health alerts read it.
+	Events(ctx context.Context, after uint64) (<-chan Event, error)
+
+	// Tick runs the clocked decisions (loss, give_up_at, start windows,
+	// retention marking) and a plan pass. The driver calls it; tests call it
+	// with a FakeClock.
+	Tick(ctx context.Context) error
+}
+
+// View is a consistent read of current facts and the latest plan.
+type View struct {
+	At         time.Time
+	Seq        uint64
+	Jobs       []Job // non-terminal jobs, plus terminal jobs finished within retention
+	Machines   []MachineView
+	Plan       Plan
+	Policy     Policy
+	Extensions []Extension
+	Alerts     []Alert
+	Retained   int
+}
+
+type Event struct {
+	Seq      uint64    `json:"seq"`
+	At       time.Time `json:"at"`
+	Kind     string    `json:"kind"` // job | machine | alert | policy
+	Job      string    `json:"job,omitempty"`
+	State    JobState  `json:"state,omitempty"`
+	Revision uint64    `json:"revision,omitempty"`
+	Machine  string    `json:"machine,omitempty"`
+}
+
+type Receiver struct {
+	URL string `json:"url"`
+}
+
+type HostOff struct {
+	Machine        string     `json:"machine"`
+	Device         string     `json:"device,omitempty"` // one device; "" = whole host
+	Off            bool       `json:"off"`
+	Reason         string     `json:"reason,omitempty"`
+	ExpectedReturn *time.Time `json:"expected_return,omitempty"`
+	Stop           bool       `json:"stop,omitempty"` // stop current work through the move path
+}
+
+type HostState struct {
+	Machine    string            `json:"machine"`
+	Off        string            `json:"off,omitempty"`
+	DevicesOff map[string]string `json:"devices_off,omitempty"`
+	Quiescent  bool              `json:"quiescent"` // fresh report shows no known work or cleanup
+	Running    []AttemptRef      `json:"running,omitempty"`
+}
+
+type ParityApproval struct {
+	Project  string `json:"project"`
+	Work     string `json:"work"` // extension:<name>
+	Kind     string `json:"kind"` // e.g. cuda, mac, linux/amd64/cuda
+	Evidence string `json:"evidence"`
+}
+
+// ---- Files: package files ----------------------------------------------
+
+// Blobs is the queue-side content-addressed store. Stat and Open may do
+// disk I/O and are never called under the queue lock.
+type Blobs interface {
+	Stat(ctx context.Context, ref FileRef) (bool, error)
+	Open(ctx context.Context, ref FileRef) (io.ReadCloser, error)
+	Put(ctx context.Context, r io.Reader, ref FileRef) error // verifies size and SHA-256
+	Remove(ctx context.Context, ref FileRef) error           // retention sweep only
+	Handler() http.Handler                                   // /api/files/uploads/ (tus) and /api/files/blobs/{sha256}
+}
+
+// Transfer is the worker- and client-side transfer of verified bytes,
+// resumable from the accepted offset, with no fixed time limit.
+type Transfer interface {
+	Put(ctx context.Context, path string) (FileRef, error)
+	Get(ctx context.Context, ref FileRef, dest string) error
+}
+
+// Stager copies an attempt's inputs to local disk first (MY-36), from the
+// machine's verified cache when present.
+type Stager interface {
+	Stage(ctx context.Context, l Launch, dir string) (stagedBytes uint64, err error)
+}
+
+// Sweeper is the one disk sweep per machine (MY-58): it frees rebuildable
+// entries above the floor, in order: unneeded, retained failure files,
+// entries queued work needs, production's last.
+type Sweeper interface {
+	Register(e Evictable)
+	Need(ctx context.Context, volume string, bytes uint64) error
+}
+
+type Evictable interface {
+	Entries() []CacheEntry
+	Remove(ctx context.Context, key string) error
+}
+
+type CacheEntry struct {
+	Key      string
+	Volume   string
+	Bytes    uint64
+	InUse    bool   // a live attempt holds it: never removed
+	NeededBy string // highest class of queued work that needs it, "" = none
+	LastUsed time.Time
+	Failure  bool // retained failure files
+}
+
+// ---- Runtime: package runtime ------------------------------------------
+
+// Runner launches and controls exact process trees.
+type Runner interface {
+	Start(ctx context.Context, s ProcessSpec) (Process, error)
+	// Adopt reattaches to a tree a previous worker process started (MY-55).
+	Adopt(ctx context.Context, c Custody) (Process, error)
+}
+
+type ProcessSpec struct {
+	Ref         AttemptRef
+	Dirs        AttemptDirs
+	Command     []string
+	Workdir     string
+	Env         map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
+	Sidecars    []Sidecar
+	Devices     []Device
+	Cores       float64
+	MemoryLimit uint64
+	Isolation   string // "" | sandboxed | ci | unsandboxed
+	Network     bool
+	ReadRoots   []string
+	ExecRoots   []string
+	Background  bool // shared host: background priority (MY-62)
+	Logs        io.Writer
+}
+
+type AttemptDirs struct {
+	Root       string
+	Work       string
+	Tmp        string
+	Checkpoint string
+	Scratch    string
+}
+
+type Process interface {
+	Ref() AttemptRef
+	Custody() Custody // durable record for Adopt
+	Done() <-chan Exit
+	Terminate() error // SIGTERM the group (save point)
+	Kill() error      // SIGKILL the whole tree, exact
+	Freeze() error    // owner return (MY-65)
+	Thaw(background bool) error
+	Reading() (AttemptReading, error) // memory v2 counting rule, this platform
+}
+
+type Custody struct {
+	Ref     AttemptRef  `json:"ref"`
+	Session string      `json:"session"`
+	Leader  int         `json:"leader"`
+	Birth   string      `json:"birth"` // process start identity; guards PID reuse
+	Group   string      `json:"group"` // cgroup path or process-group id
+	Dirs    AttemptDirs `json:"dirs"`
+}
+
+type Exit struct {
+	Code     int
+	Signaled bool
+	OOM      bool // kernel memory kill
+	At       time.Time
+}
+
+// Prober reads the machine (package probe). Fake inventory for myce dev.
+type Prober interface {
+	Inventory(ctx context.Context) (Inventory, error)
+	Sample(ctx context.Context, attempts []Process) (Sample, error)
+	Signals() <-chan HostSignal
+}
+
+type HostSignal string
+
+const (
+	SignalOwnerReturned HostSignal = "owner_returned"
+	SignalOwnerAway     HostSignal = "owner_away"
+	SignalSleepSoon     HostSignal = "sleep_soon"
+	SignalWoke          HostSignal = "woke"
+	SignalPressure      HostSignal = "pressure"
+	SignalInventory     HostSignal = "inventory_changed"
+)
+
+// ---- Environments and extensions: package env --------------------------
+
+// Environments builds and verifies locked environments per machine and
+// runs derived qualification. A build charges the cores, memory and disk
+// it is measured to use; device setup holds only its card.
+type Environments interface {
+	Prepare(ctx context.Context, r EnvRequest) (Activation, error)
+	Ready() []string // keys present with matching fingerprint and passed check
+	Evictable
+}
+
+type EnvRequest struct {
+	Recipe    EnvironmentRecipe
+	Target    ExecutionTarget
+	Extension *Extension
+	Check     bool     // run the variant's check (qualification) after building
+	Devices   []Device // only these cards (#2832)
+	Logs      io.Writer
+}
+
+type Activation struct {
+	Key   string
+	Env   map[string]string // PATH and variables the environment adds
+	Dir   string
+	Build time.Duration // measured; feeds the setup estimate
+}
+
+// AdviceFunc answers POST /api/resolve and POST /api/portability from the
+// request body and a View. Package env implements both with the r6.77 JSON
+// shapes; package api only decodes nothing and passes the body through.
+type AdviceFunc func(ctx context.Context, body []byte, v View) (any, error)
+
+// VariantCompiler turns a submitted spec (and its extension) into variants.
+// Package env implements it; core calls it when it builds a snapshot and
+// when it validates a submission.
+type VariantCompiler func(s Spec, e *Extension) ([]Variant, error)
+
+// ---- Authoring: package author, called by package cli ------------------
+
+// Submission is a lowered, ready-to-send job plus the local files it needs.
+type Submission struct {
+	Spec        Spec
+	LocalInputs map[string]string // destination -> local path, uploaded before submit
+	Source      string            // path of a frozen source bundle to upload, or ""
+	Receipt     string            // .mycelium/receipts path to record the job ID and key
+}
+
+type Overrides struct {
+	Platform   *string
+	Class      *string
+	Deadline   *string
+	Supersedes *string
+	Key        string
+	Args       []string
+	Inputs     map[string]string
+}

@@ -1,0 +1,104 @@
+package contract
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Owner is who clears a wait (design-proposal.md, "Never stuck", item 1).
+type Owner string
+
+const (
+	OwnerYou          Owner = "you"           // the submitter
+	OwnerMachineOwner Owner = "machine_owner" // a personal or shared host's owner
+	OwnerOperator     Owner = "operator"      // host maintenance, off-limits switches
+	OwnerPolicy       Owner = "policy_owner"  // project limits, allow-lists, tiers
+	OwnerMycelium     Owner = "mycelium"      // must clear itself by By
+)
+
+// Reason codes. Each has one fixed owner (ReasonOwner). This is the whole
+// list; a planner that wants another code changes this file through the
+// integration owner. It replaces r6.77's 63 hold kinds.
+const (
+	// Mycelium-owned: every one carries By.
+	ReasonStarting        = "starting"            // placed; launch in flight. By: next check-in + launch.
+	ReasonWaitingForRoom  = "waiting_for_room"    // a head; its fence holds room. By: earliest start t*.
+	ReasonBehindHigher    = "behind_higher"       // ranked behind a head that needs the same room. By: head's start + its duration.
+	ReasonFasterElsewhere = "faster_elsewhere"    // a faster route is expected to finish it first. By: that route's start.
+	ReasonPreparing       = "preparing"           // staging, environment build or check. By: measured setup.
+	ReasonReleasing       = "releasing"           // a stop is in progress; waiting for exact release. By: save grace + check-in.
+	ReasonMachineSilent   = "machine_silent"      // the only fitting machines missed check-ins. By: loss allowance.
+	ReasonRetrying        = "retrying"            // requeued after an attempt ended; next pass places it. By: next pass.
+	ReasonUpstream        = "waiting_on_upstream" // `after:` producer not accepted yet. By: producer's expected end.
+
+	// Owned by someone else: Next names their action.
+	ReasonPaused          = "paused"              // you: myce resume
+	ReasonNeedsYou        = "needs_you"           // you: fix spec, inputs, lock or recipe (Detail says which)
+	ReasonCantRunAnywhere = "cant_run_anywhere"   // you: every machine rules it out; add a variant or relax a requirement
+	ReasonMachineOff      = "machine_off"         // operator: host or device maintenance / off-limits
+	ReasonOwnerBusy       = "owner_busy"          // machine_owner: lending off or owner pressure
+	ReasonProjectLimit    = "project_limit"       // policy_owner: project limit or fan-out concurrency
+	ReasonStorageDown     = "storage_unavailable" // operator: a declared NAS root is unreachable
+)
+
+var reasonOwners = map[string]Owner{
+	ReasonStarting: OwnerMycelium, ReasonWaitingForRoom: OwnerMycelium, ReasonBehindHigher: OwnerMycelium,
+	ReasonFasterElsewhere: OwnerMycelium, ReasonPreparing: OwnerMycelium, ReasonReleasing: OwnerMycelium,
+	ReasonMachineSilent: OwnerMycelium, ReasonRetrying: OwnerMycelium, ReasonUpstream: OwnerMycelium,
+	ReasonPaused: OwnerYou, ReasonNeedsYou: OwnerYou, ReasonCantRunAnywhere: OwnerYou,
+	ReasonMachineOff: OwnerOperator, ReasonOwnerBusy: OwnerMachineOwner,
+	ReasonProjectLimit: OwnerPolicy, ReasonStorageDown: OwnerOperator,
+}
+
+// ReasonOwner returns the fixed owner of a code, and false for an unknown code.
+func ReasonOwner(code string) (Owner, bool) {
+	o, ok := reasonOwners[code]
+	return o, ok
+}
+
+// Reason is why one job is not running. Exactly one per non-running,
+// non-terminal job, produced by the planner (or by core for paused and
+// needs_you), rendered as Hold.
+type Reason struct {
+	Code    string     `json:"code"`
+	Owner   Owner      `json:"owner"`
+	Clears  string     `json:"clears"`            // the clearing condition, one plain sentence
+	By      *time.Time `json:"by,omitempty"`      // required when Owner is mycelium
+	Machine string     `json:"machine,omitempty"` // where the job is nearest to starting; "" = everywhere
+	Next    string     `json:"next"`              // the owner's next action
+	Detail  string     `json:"detail,omitempty"`
+}
+
+// Validate is the never-stuck invariant for one reason.
+func (r Reason) Validate() error {
+	owner, ok := reasonOwners[r.Code]
+	switch {
+	case !ok:
+		return fmt.Errorf("reason code %q is not in the contract", r.Code)
+	case owner != r.Owner:
+		return fmt.Errorf("reason %q is owned by %s, not %s", r.Code, owner, r.Owner)
+	case r.Clears == "":
+		return fmt.Errorf("reason %q has no clearing condition", r.Code)
+	case r.Owner == OwnerMycelium && r.By == nil:
+		return fmt.Errorf("mycelium reason %q has no by time", r.Code)
+	case r.Owner != OwnerMycelium && r.Next == "":
+		return fmt.Errorf("reason %q owned by %s names no next action", r.Code, r.Owner)
+	case r.Code == ReasonCantRunAnywhere && r.Machine != "":
+		return errors.New("cant_run_anywhere is never scoped to one machine")
+	}
+	return nil
+}
+
+// Hold renders a Reason for the job reply.
+func (r Reason) Hold(text string) *Hold {
+	return &Hold{Kind: r.Code, Owner: r.Owner, Reason: text, Clears: r.Clears, By: r.By, Next: r.Next, Detail: r.Detail, Scope: r.Machine}
+}
+
+// Holder names what withholds a resource from waiting work: a live attempt,
+// a fence for a named head, or a paused job and its owner.
+type Holder struct {
+	Kind  string `json:"kind"` // attempt | fence | paused
+	Job   string `json:"job"`
+	Owner Owner  `json:"owner,omitempty"`
+}

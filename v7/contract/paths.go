@@ -1,0 +1,105 @@
+package contract
+
+// HTTP routes. "Consumer" routes are the compatibility surface: same paths,
+// methods, bodies and error codes as r6.77, because the Python client and
+// consumer projects call them. Operator and worker routes are v7's own.
+const (
+	// Consumer.
+	RoutePing         = "GET /api/ping"              // {"version":1,"fingerprint":..,"queue_progress":{..}}; liveness, no lock
+	RouteSubmit       = "POST /api/jobs"             // Spec + submission_key -> Job
+	RouteSubmitNotify = "POST /api/jobs/notify"      // same, with X-Myce-Completion-Target
+	RouteJob          = "GET /api/jobs/{id}"         // ?view=wait|status -> Job (spec.run emptied)
+	RouteJobLedger    = "GET /api/jobs/{id}/ledger"  // ?after=&high_water=&limit=
+	RouteJobLogs      = "GET /api/jobs/{id}/logs"    // ?after=SEQ -> []Log
+	RoutePause        = "POST /api/jobs/{id}/pause"  // PauseJobRequest -> Job
+	RouteResume       = "POST /api/jobs/{id}/resume" // ResumeJobRequest -> Job
+	RouteCancel       = "POST /api/jobs/{id}/cancel" // -> Cancellation
+	RouteCancelKey    = "POST /api/jobs/cancel"      // {project, submission_key} -> Cancellation
+	RouteWait         = "POST /api/wait"             // WaitRequest -> WaitReply
+	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
+	RouteStatusPage   = "GET /{$}"                   // web status page (MY-01 keep)
+	RouteResolve      = "POST /api/resolve"          // read-only: which targets could run this
+	RoutePortability  = "POST /api/portability"      // read-only portability advice
+	RouteExtensionAdd = "POST /api/extensions"       // Extension -> ExtensionRegistration
+	RouteExtensionGet = "GET /api/extensions/{digest}"
+	RouteReceiver     = "PUT /api/notify/receivers/{project}/{name}"
+	RouteUploads      = "/api/files/uploads/"          // tus 1.0: POST create, HEAD offset, PATCH append
+	RouteBlob         = "GET /api/files/blobs/{hash}"  // also HEAD; ETag "\"sha256\"", Content-Length exact
+	RouteInputClaim   = "POST /api/files/input-claims" // {project,class,file} -> {id,...}; any claim is good
+	RoutePreflight    = "POST /api/files/preflight"    // FileManifest -> {ok}; 507 file_store_capacity
+	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
+
+	// Worker (v7 protocol; WorkerProtocolHeader required).
+	RouteCheckin    = "POST /api/workers/checkin"
+	RouteComplete   = "POST /api/workers/complete"
+	RouteCheckpoint = "POST /api/workers/checkpoint"
+	RouteLogBatch   = "POST /api/workers/log-batch"
+	RouteSleep      = "POST /api/workers/sleep"
+	RouteLeave      = "POST /api/workers/{id}/leave" // {now} -> {ok, waiting_for_non_resumable}
+
+	// Operator.
+	RouteHostOff    = "POST /api/hosts/{id}/maintenance"
+	RouteHostState  = "GET /api/hosts/{id}/maintenance"
+	RoutePolicyGet  = "GET /api/policy"
+	RoutePolicySet  = "PUT /api/policy"
+	RouteParityList = "GET /api/parity"
+	RouteParityAdd  = "POST /api/parity"
+	RouteParityDel  = "POST /api/parity/remove"
+	RouteInvite     = "POST /api/invites"
+	RouteRedeem     = "POST /api/invites/redeem" // unauthenticated; pinned TLS joining
+	RouteRelease    = "GET /api/fleet/release"
+	RouteReleaseSet = "POST /api/fleet/release"
+	RouteArtifact   = "GET /api/fleet/artifact"
+)
+
+// Headers.
+const (
+	HeaderCompletionTarget = "X-Myce-Completion-Target"
+	HeaderInputClaim       = "X-Myce-Input-Claim"
+)
+
+// Environment variables a job sees (docs/jobs.md "What a job sees",
+// docs/files.md, the Python helper). The worker sets them; nothing else.
+const (
+	EnvJobID          = "MYCE_JOB_ID"
+	EnvAttempt        = "MYCE_ATTEMPT"
+	EnvCheckpointDir  = "MYCE_CHECKPOINT_DIR"
+	EnvCheckpointProt = "MYCE_CHECKPOINT_PROTOCOL"             // "checkpoint-local-files-v1" for local_files
+	EnvInterruption   = "MYCE_CHECKPOINT_INTERRUPTION_SECONDS" // host's measured mean time between interruptions
+	EnvCheckpointNote = "MYCE_CHECKPOINT_NOTIFY"
+	EnvDevice         = "MYCE_DEVICE"   // cpu | cuda | xpu | mps-style selector the helper maps for torch
+	EnvPlatform       = "MYCE_PLATFORM" // cuda | xpu | metal | cpu | fake
+	EnvGPUCount       = "MYCE_GPU_COUNT"
+	EnvMachine        = "MYCE_MACHINE"
+	EnvCPUs           = "MYCE_CPUS"
+	EnvScratch        = "MYCE_SCRATCH_DIR"
+	EnvProgressFile   = "MYCE_PROGRESS_FILE"
+	EnvMemoryLimit    = "MYCE_MEMORY_LIMIT_BYTES"
+	EnvInputPrefix    = "MYCE_INPUT_"   // + upper-cased shared input name
+	EnvModelPrefix    = "MYCE_MODEL_"   // + upper-cased model snapshot name
+	EnvSidecarPrefix  = "MYCE_SIDECAR_" // + NAME_PORT
+	EnvEnvironmentDir = "MYCE_ENVIRONMENT_DIR"
+	EnvExtensionDir   = "MYCE_EXTENSION_DIR"
+	EnvCheckOutput    = "MYCE_CHECK_OUTPUT"
+
+	// Never passed to a job.
+	EnvToken = "MYCE_TOKEN"
+	EnvQueue = "MYCE_QUEUE"
+	EnvJoin  = "MYCE_JOINING_FILE"
+)
+
+// Checkpoint layout (docs/files.md "Resumable jobs"); the worker reads and
+// writes these names in MYCE_CHECKPOINT_DIR.
+const (
+	CheckpointProtocolFiles = "checkpoint-local-files-v1"
+	CheckpointMarker        = "generation.json"     // written last, atomically
+	CheckpointGenerationDir = "generation-"         // + N, strictly rising
+	CheckpointAccepted      = ".myce-accepted.json" // worker writes after the queue accepts
+	CheckpointSending       = ".myce-sending.json"  // worker writes the marker it is sending
+	CheckpointAwaiting      = ".myce-awaiting.json" // helper's request for acknowledgement
+	CheckpointWriterLock    = ".myce-writer.lock"
+)
+
+// JobBaseEnv is the allow-list of the worker's own environment a job keeps
+// (plus LC_*, GPU runtime variables, and proxy/CA variables without "@").
+var JobBaseEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR"}

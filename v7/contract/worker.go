@@ -1,0 +1,192 @@
+package contract
+
+import (
+	"context"
+	"time"
+)
+
+// The v7 worker protocol. Every request carries the header
+// WorkerProtocolHeader: WorkerProtocol; anything else gets HTTP 426. There
+// is no launch-authorization round trip: a start directive is committed
+// before the reply, re-sent until a check-in reports the attempt, and the
+// worker de-duplicates by AttemptRef.
+
+const (
+	WorkerProtocolHeader = "X-Myce-Worker-Protocol"
+	WorkerProtocol       = "v7"
+)
+
+// Checkin is POST /api/workers/checkin, sent every Period and on any change.
+type Checkin struct {
+	Machine         string          `json:"machine"`                    // stable host ID
+	Session         string          `json:"session"`                    // new on every worker process start
+	PreviousSession string          `json:"previous_session,omitempty"` // set after a restart that adopted attempts
+	Version         string          `json:"version"`
+	Inventory       *Inventory      `json:"inventory,omitempty"` // sent when changed and on the first check-in
+	Sample          Sample          `json:"sample"`
+	Ready           []string        `json:"ready,omitempty"`  // prepared environment keys and qualified variant keys
+	Cached          []string        `json:"cached,omitempty"` // input cache keys
+	Attempts        []AttemptReport `json:"attempts"`         // every attempt this worker holds, including released ones not yet acknowledged
+	Leaving         bool            `json:"leaving,omitempty"`
+}
+
+// AttemptPhase is where a held attempt is.
+type AttemptPhase string
+
+const (
+	PhaseStaging   AttemptPhase = "staging"
+	PhasePreparing AttemptPhase = "preparing" // environment build or qualification check
+	PhaseRunning   AttemptPhase = "running"
+	PhaseFrozen    AttemptPhase = "frozen"   // owner returned (MY-65)
+	PhaseSaving    AttemptPhase = "saving"   // asked to save and exit
+	PhaseExited    AttemptPhase = "exited"   // process tree gone; result not yet acknowledged
+	PhaseReleased  AttemptPhase = "released" // devices, memory and processes released exactly
+	PhaseRefused   AttemptPhase = "refused"  // never launched; Cause says why
+)
+
+type AttemptReport struct {
+	Ref        AttemptRef      `json:"ref"`
+	Phase      AttemptPhase    `json:"phase"`
+	Started    bool            `json:"started"` // the command itself began
+	Cause      *Cause          `json:"cause,omitempty"`
+	Checkpoint *FileCheckpoint `json:"checkpoint,omitempty"` // newest local generation not yet accepted
+	Progress   float64         `json:"progress,omitempty"`
+}
+
+// CheckinReply carries directives. Directives are idempotent by Ref.
+type CheckinReply struct {
+	Directives []Directive    `json:"directives"`
+	Period     time.Duration  `json:"period"`        // next check-in, measured from queue load
+	Off        string         `json:"off,omitempty"` // host maintenance reason
+	Release    *ReleaseTarget `json:"release,omitempty"`
+	Stale      []AttemptRef   `json:"stale,omitempty"` // reported attempts the queue does not own: kill and clean
+}
+
+type DirectiveAction string
+
+const (
+	ActStart   DirectiveAction = "start"
+	ActStop    DirectiveAction = "stop"    // save and exit when Save, else terminate; Grace bounds it
+	ActKill    DirectiveAction = "kill"    // now, any tier (memory R4 or cancel after grace)
+	ActRelease DirectiveAction = "release" // queue accepted the result; clean up and forget
+)
+
+type Directive struct {
+	Ref    AttemptRef      `json:"ref"`
+	Action DirectiveAction `json:"action"`
+	Launch *Launch         `json:"launch,omitempty"`
+	Save   bool            `json:"save,omitempty"`
+	Grace  time.Duration   `json:"grace,omitempty"`
+	Cause  StopCause       `json:"cause,omitempty"`
+}
+
+// Launch is everything a worker needs to run one exact attempt.
+type Launch struct {
+	Ref           AttemptRef               `json:"ref"`
+	Project       string                   `json:"project"`
+	Class         string                   `json:"class"`
+	Command       []string                 `json:"command"`
+	Workdir       string                   `json:"workdir,omitempty"`
+	Env           map[string]string        `json:"env,omitempty"` // run.env only; the worker adds MYCE_* and filters
+	Sidecars      []Sidecar                `json:"sidecars,omitempty"`
+	Variant       Variant                  `json:"variant"`
+	Devices       []string                 `json:"devices,omitempty"`
+	Cores         float64                  `json:"cores"`
+	Expected      map[string]uint64        `json:"expected"`               // pool -> E; the worker's own stop rule uses it
+	MemoryLimit   uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
+	WallTime      time.Duration            `json:"wall_time,omitempty"`
+	Inputs        FileManifest             `json:"inputs,omitempty"` // uploaded and dependency files, by destination
+	SharedInputs  map[string]SharedInput   `json:"shared_inputs,omitempty"`
+	Models        map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	Source        *FileRef                 `json:"source,omitempty"` // frozen source bundle (prepare_source)
+	Outputs       map[string]string        `json:"outputs,omitempty"`
+	KeepOnFailure []KeepFile               `json:"keep_on_failure,omitempty"`
+	Resumable     bool                     `json:"resumable"`
+	Resume        *FileCheckpoint          `json:"resume,omitempty"`    // newest accepted generation
+	SaveTime      time.Duration            `json:"save_time,omitempty"` // measured; 0 = none yet
+	Interruption  time.Duration            `json:"interruption"`        // host's measured mean time between interruptions
+	Logs          string                   `json:"logs,omitempty"`
+	WorkerData    string                   `json:"worker_data,omitempty"`
+	Extension     *Extension               `json:"extension,omitempty"`
+	Check         bool                     `json:"check,omitempty"` // run the variant's qualification check before the command
+}
+
+// AttemptResult is POST /api/workers/complete. The queue accepts it only
+// for the current attempt on its bound session (else ErrStale), verifies
+// every output ref exists in the store outside its lock, then commits.
+type AttemptResult struct {
+	Ref         AttemptRef          `json:"ref"`
+	Machine     string              `json:"machine"`
+	Session     string              `json:"session"`
+	Success     bool                `json:"success"`
+	ExitCode    *int                `json:"exit_code,omitempty"`
+	Cause       *Cause              `json:"cause,omitempty"`
+	Outcome     Outcome             `json:"outcome"`
+	Outputs     FileManifest        `json:"outputs,omitempty"`
+	Kept        FileManifest        `json:"kept,omitempty"` // keep_on_failure files
+	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`
+	Run         time.Duration       `json:"run"`
+	Setup       time.Duration       `json:"setup"`
+	StagedBytes uint64              `json:"staged_bytes"`
+	CPUCores    float64             `json:"cpu_cores"`
+	Released    bool                `json:"released"` // processes, devices and memory released exactly
+}
+
+// MemoryPeak is the public per-attempt peak in the job reply.
+type MemoryPeak struct {
+	HostGB   float64 `json:"host_gb"`
+	DeviceGB float64 `json:"device_gb,omitempty"`
+}
+
+// CheckpointPublication is POST /api/workers/checkpoint, after every file of
+// the generation is in the store. Accepted only for the current attempt,
+// only for a generation above the accepted one.
+type CheckpointPublication struct {
+	Ref         AttemptRef     `json:"ref"`
+	Machine     string         `json:"machine"`
+	Session     string         `json:"session"`
+	Checkpoint  FileCheckpoint `json:"checkpoint"`
+	SaveSeconds float64        `json:"save_seconds"`
+	Marker      FileRef        `json:"marker"` // the generation.json bytes
+}
+
+type CheckpointAck struct {
+	Accepted   bool  `json:"accepted"`
+	Generation int64 `json:"generation"` // newest accepted
+}
+
+type LogBatch struct {
+	Machine string     `json:"machine"`
+	Session string     `json:"session"`
+	Chunks  []LogChunk `json:"chunks"`
+}
+
+type LogChunk struct {
+	Ref  AttemptRef `json:"ref"`
+	Text string     `json:"text"`
+}
+
+// SleepNotice is POST /api/workers/sleep: macOS announced sleep. The queue
+// treats the machine's attempts as lost now and resumes them elsewhere from
+// their last accepted save, without a retry charge.
+type SleepNotice struct {
+	Machine string `json:"machine"`
+	Session string `json:"session"`
+}
+
+type ReleaseTarget struct {
+	Version  string `json:"version"`
+	URL      string `json:"url"`
+	SHA256   string `json:"sha256"`
+	Critical bool   `json:"critical,omitempty"` // may stop work to apply (MY-35, MY-39)
+}
+
+// WorkerAPI is what a worker calls. The HTTP client (package client) and an
+// in-process adapter over Queue (tests, myce dev) both implement it.
+type WorkerAPI interface {
+	Checkin(ctx context.Context, c Checkin) (CheckinReply, error)
+	Complete(ctx context.Context, r AttemptResult) error
+	PublishCheckpoint(ctx context.Context, p CheckpointPublication) (CheckpointAck, error)
+	AppendLogs(ctx context.Context, b LogBatch) error
+	Sleep(ctx context.Context, n SleepNotice) error
+}
