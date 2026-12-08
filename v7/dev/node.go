@@ -81,10 +81,13 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	n := &QueueNode{cfg: cfg}
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
+	// Reused bytes are named again, so retention keeps them for their sender.
 	blobs, err := files.OpenStore(root, 0, files.OnStored(func(ref contract.FileRef) {
 		if n.Queue != nil {
 			n.Queue.FileStored(ctx, ref)
 		}
+	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
+		return n.Queue.FileReused(ctx, ref)
 	}))
 	if err != nil {
 		return nil, err

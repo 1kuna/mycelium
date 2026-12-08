@@ -359,7 +359,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	for name, ref := range r.Kept {
 		files["kept/"+name] = ref
 	}
-	statErr := q.statAll(ctx, "outputs", files)
+	statErr := q.statAll(ctx, "outputs", true, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.current(r.Ref, r.Machine, r.Session) == nil {
@@ -423,7 +423,7 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	for name, ref := range p.Checkpoint.Files {
 		files[name] = ref
 	}
-	statErr := q.statAll(ctx, "checkpoint", files)
+	statErr := q.statAll(ctx, "checkpoint", true, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {

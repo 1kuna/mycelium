@@ -413,6 +413,35 @@ func atoi64(s string) int64 {
 
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
+// FileReused is a sender's reuse of stored bytes in place of an upload. It
+// names them like a commit does, so their retention age starts again and a
+// sweep scanning the index keeps them. The bytes are checked outside the
+// lock and the fence inside it: bytes retention condemned, or whose
+// condemnation changed during the check, are refused as retryable, and the
+// sender's retry after the removal finds them gone and uploads them. It
+// reports false when the bytes are not stored.
+func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, error) {
+	if q.cfg.Blobs == nil {
+		return false, nil
+	}
+	q.mu.Lock()
+	epoch := q.epoch
+	q.mu.Unlock()
+	ok, err := q.cfg.Blobs.Stat(ctx, ref)
+	if err != nil || !ok {
+		return false, err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
+		return false, err
+	}
+	return true, q.tx(func(w *txn) error {
+		w.see = append(w.see, ref)
+		return nil
+	})
+}
+
 // FileStored indexes bytes the store just placed, so an upload no job ever
 // names is condemned after retention too. It leaves a condemnation in place:
 // the sweep that condemned the digest may not have removed it yet, and its

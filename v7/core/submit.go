@@ -63,7 +63,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if _, err := q.cfg.Variants(spec, ext); err != nil {
 		return contract.Job{}, err
 	}
-	if err := q.statAll(ctx, "files", stored(spec)); err != nil {
+	if err := q.statAll(ctx, "files", false, stored(spec)); err != nil {
 		return contract.Job{}, err
 	}
 
@@ -171,8 +171,13 @@ func (q *Queue) resolveExtension(s *contract.Spec) (*contract.Extension, error) 
 	return &e, nil
 }
 
-// statAll checks that every file is in the store. Call without q.mu.
-func (q *Queue) statAll(ctx context.Context, field string, files contract.FileManifest) error {
+// statAll checks that every file is in the store. Who is told what about a
+// missing file depends on who holds its bytes. A client submit may name a
+// file it never uploaded, and is refused for good. A worker report (held)
+// names files the worker uploaded before reporting and still has, so only
+// retention can have removed them since: the worker uploads them again and
+// retries. Call without q.mu.
+func (q *Queue) statAll(ctx context.Context, field string, held bool, files contract.FileManifest) error {
 	if q.cfg.Blobs == nil {
 		if len(files) > 0 {
 			return fieldErr(contract.CodeArtifactUnknown, field, "the queue has no file store")
@@ -184,7 +189,10 @@ func (q *Queue) statAll(ctx context.Context, field string, files contract.FileMa
 		if err != nil {
 			return err
 		}
-		if !ok {
+		switch {
+		case !ok && held:
+			return reupload(field)
+		case !ok:
 			return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
 		}
 	}
@@ -199,12 +207,18 @@ func (q *Queue) fenced(field string, epoch uint64, files ...contract.FileManifes
 	for _, m := range files {
 		for _, ref := range m {
 			if q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch {
-				return &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy, Field: field, RetryAfter: time.Second,
-					Message: "a named file is being removed by retention; upload it again and retry"}
+				return reupload(field)
 			}
 		}
 	}
 	return nil
+}
+
+// reupload is the retryable refusal of named bytes retention removed or is
+// removing: the sender uploads them again and retries.
+func reupload(field string) error {
+	return &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy, Field: field, RetryAfter: time.Second,
+		Message: "a named file was removed by retention or is being removed; upload it again and retry"}
 }
 
 // newJob creates a job (and its pieces) in w.

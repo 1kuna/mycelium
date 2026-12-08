@@ -32,6 +32,7 @@ type Store struct {
 	floor   uint64 // 0 = the volume's measured Floor
 	sweeper contract.Sweeper
 	stored  func(contract.FileRef)
+	reused  func(context.Context, contract.FileRef) (bool, error)
 	disk    func(string) (free, total uint64, err error)
 
 	mu      sync.Mutex // placement and removal of blobs; the writer table
@@ -51,6 +52,14 @@ func WithSweeper(s contract.Sweeper) StoreOption { return func(st *Store) { st.s
 // present), outside every lock, so the queue's file index can record the
 // upload time and later condemn an upload no job ever named.
 func OnStored(fn func(contract.FileRef)) StoreOption { return func(st *Store) { st.stored = fn } }
+
+// OnReused is asked when a sender confirms bytes are stored instead of
+// uploading them (HEAD on the blob): the queue starts their retention age
+// again under its condemnation fence, reports false when they are not
+// stored, and refuses as retryable bytes retention is removing.
+func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOption {
+	return func(st *Store) { st.reused = fn }
+}
 
 // OpenStore opens (creating) the store at root. floor is the free space the
 // volume keeps; 0 uses the volume's measured Floor.

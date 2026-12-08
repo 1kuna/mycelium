@@ -640,6 +640,67 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 	}
 }
 
+// A sweep can run to its end between a worker's upload and its report:
+// the bytes are gone and the condemnation over before the report captures
+// the fence. The worker still has the files, so the report is refused as
+// retryable (it uploads them again) and never for good. A reuse of stored
+// bytes that races the condemnation is refused the same way, and once the
+// removal ends it finds nothing stored and the sender uploads.
+func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	e.submit(s)
+	r := e.start("m1", "s1")
+	sweep := func(refs ...contract.FileRef) {
+		for _, f := range refs {
+			e.blobs.add(f)
+			e.q.FileStored(e.ctx, f)
+		}
+		e.clock.Advance(73 * time.Hour)
+		if got, _ := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour)); len(got) != len(refs) {
+			t.Fatalf("condemned %v", got)
+		}
+		// A sender reusing the bytes now is told to come back.
+		if ok, err := e.q.FileReused(e.ctx, refs[0]); ok || code(err) != contract.CodeFileStoreBusy {
+			t.Fatalf("reuse during the removal: %v %v", ok, err)
+		}
+		e.blobs.mu.Lock()
+		for _, f := range refs {
+			delete(e.blobs.have, f.SHA256)
+		}
+		e.blobs.mu.Unlock()
+		e.q.CondemnFiles(e.ctx, time.Time{})
+		if ok, err := e.q.FileReused(e.ctx, refs[0]); ok || err != nil {
+			t.Fatalf("reuse after the removal: %v %v", ok, err)
+		}
+	}
+	save := func() error {
+		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
+		return err
+	}
+	sweep(ref(8), ref(9))
+	if err := save(); code(err) != contract.CodeFileStoreBusy {
+		t.Fatalf("checkpoint after its files were swept: %v", err)
+	}
+	e.blobs.add(ref(8), ref(9))
+	if err := save(); err != nil {
+		t.Fatalf("checkpoint uploaded again: %v", err)
+	}
+	result := func() error {
+		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
+	}
+	sweep(ref(7))
+	if err := result(); code(err) != contract.CodeFileStoreBusy || e.job(r.Job).State.Terminal() {
+		t.Fatalf("result after its output was swept: %v", err)
+	}
+	e.blobs.add(ref(7))
+	if err := result(); err != nil || e.job(r.Job).State != contract.StateSucceeded {
+		t.Fatalf("result uploaded again: %v", err)
+	}
+}
+
 func TestWaitWakesOnRevision(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("x"))

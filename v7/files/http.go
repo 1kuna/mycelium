@@ -67,7 +67,9 @@ func writeFailure(w http.ResponseWriter, err error) {
 // ---- Blobs ----------------------------------------------------------------
 
 // serveBlob answers GET and HEAD with the exact length, the digest as ETag,
-// and Range for resumed downloads.
+// and Range for resumed downloads. HEAD is how a sender asks whether to
+// upload: bytes it then reuses must survive until it names them, so HEAD
+// on the queue's store starts their retention age again (OnReused).
 func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 	sha := r.PathValue("hash")
 	if !validSHA(sha) {
@@ -75,6 +77,17 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok, err := s.present(sha, -1)
+	if ok && err == nil && r.Method == http.MethodHead && s.reused != nil {
+		var info os.FileInfo
+		if info, err = os.Lstat(s.blobPath(sha)); err == nil {
+			ok, err = s.reused(r.Context(), contract.FileRef{SHA256: sha, SizeBytes: info.Size()})
+		}
+		var api *contract.APIError
+		if errors.As(err, &api) {
+			writeFailure(w, err)
+			return
+		}
+	}
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
 		return

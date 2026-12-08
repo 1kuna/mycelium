@@ -7,11 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 )
@@ -89,5 +92,47 @@ func TestFreshUploadDuringSweepIsNeverUnlinkedUnderAnAcceptedJob(t *testing.T) {
 	}
 	if ok, _ := n.Blobs.Stat(ctx, ref); !ok || len(accepted) != 1 {
 		t.Fatalf("accepted %v with the input present %v", accepted, ok)
+	}
+}
+
+// A sender that finds its bytes already stored reuses them instead of
+// uploading. Bytes stored long ago and held by nothing are what retention
+// removes, so the reuse must start their age again: a sweep that runs
+// between the upload and the commit naming them keeps them, and the commit
+// is accepted.
+func TestReusedBytesSurviveASweepBeforeTheyAreNamed(t *testing.T) {
+	ctx := context.Background()
+	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	dir := t.TempDir()
+	n, err := NewQueue(QueueConfig{DB: filepath.Join(dir, "queue", "queue.db"), Clock: clock, Retention: 72 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	srv := httptest.NewServer(n.HandlerWith(api.Options{Token: "t"}))
+	defer srv.Close()
+	tr := files.NewTransfer(srv.URL, "t", srv.Client())
+	path := filepath.Join(dir, "out")
+	if err := os.WriteFile(path, []byte("an output another attempt also wrote"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := tr.Put(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(73 * time.Hour)
+	if again, err := tr.Put(ctx, path); err != nil || again != ref {
+		t.Fatalf("reuse: %v %v", again, err)
+	}
+	if err := files.Sweep(ctx, n.Queue, n.Blobs, 72*time.Hour, clock); err != nil {
+		t.Fatal(err)
+	}
+	s := contract.Spec{Name: "t", Project: "p", Run: contract.RunSpec{Command: []string{"cat", "in"}},
+		Files: contract.FileManifest{"in": ref}}
+	if _, err := n.Queue.Submit(ctx, contract.SubmitRequest{Spec: s}); err != nil {
+		t.Fatalf("submit naming reused bytes after a sweep: %v", err)
+	}
+	if ok, _ := n.Blobs.Stat(ctx, ref); !ok {
+		t.Fatal("the sweep removed reused bytes")
 	}
 }
