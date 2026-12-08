@@ -145,13 +145,13 @@ func (q *Queue) recordAttemptMemory(j *Job, r Result) {
 	if p := facts.MemoryPeak; p != nil {
 		measured := p.Learned
 		p.Learned = nil // Keep only comparisons that use the assigned counting rule.
-		if j.Memory != nil && (j.Memory.RAM.Learned || j.Memory.Card != nil && j.Memory.Card.Learned) {
+		if j.Memory != nil {
 			accepted := &memoryRunPeaks{}
-			if measured != nil && j.Memory.RAM.Learned {
+			if measured != nil {
 				accepted.RAM = measured.RAM
-			}
-			if measured != nil && j.Memory.Card != nil && j.Memory.Card.Learned {
-				accepted.Card = measured.Card
+				if j.Memory.Card != nil {
+					accepted.Card = measured.Card
+				}
 			}
 			p.Learned = accepted
 		}

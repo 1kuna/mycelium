@@ -3,7 +3,6 @@ package myce
 import (
 	"maps"
 	"slices"
-	"time"
 )
 
 const (
@@ -18,13 +17,6 @@ type memoryEvidenceKey struct {
 	Pool     string
 	Family   string
 	Exact    string
-}
-
-type memoryEvidencePoint struct {
-	Key     memoryEvidenceKey
-	At      time.Time
-	Peak    float64
-	Limited bool
 }
 
 type memoryPoolEstimate struct {
@@ -111,31 +103,6 @@ func appendMemoryValue[T any](values []T, value T, limit int) []T {
 		values = values[1:]
 	}
 	return append(slices.Clone(values), value)
-}
-
-func (e *memoryEvidence) observe(p memoryEvidencePoint) {
-	if !validRate(p.Peak) || p.Key.Platform == "" || p.Key.Family == "" || p.Key.Exact == "" {
-		return
-	}
-	k := p.Key
-	exact := e.exact[k]
-	if p.Limited {
-		exact.Lower = max(exact.Lower, p.Peak)
-		e.exact[k] = exact
-		e.write(memoryEvidenceRowKey{kind: "exact", key: k}, exact)
-		return
-	}
-	familyKey, platformKey := k.familyKey(), k.platformKey()
-	family := e.family[familyKey]
-	if len(family.Peaks) == 0 {
-		e.first[platformKey] = appendMemoryValue(e.first[platformKey], p.Peak, memoryRatioWindow)
-		e.write(memoryEvidenceRowKey{kind: "first", key: platformKey}, e.first[platformKey])
-	}
-	exact.Peaks = appendMemoryValue(exact.Peaks, p.Peak, memoryPeakWindow)
-	family.Peaks = appendMemoryValue(family.Peaks, p.Peak, memoryPeakWindow)
-	e.exact[k], e.family[familyKey] = exact, family
-	e.write(memoryEvidenceRowKey{kind: "exact", key: k}, exact)
-	e.write(memoryEvidenceRowKey{kind: "family", key: familyKey}, family)
 }
 
 // A staged copy that also carries the pending rows, so one writer group can

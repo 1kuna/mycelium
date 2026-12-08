@@ -159,8 +159,8 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			pool.FreeGB = &free
 		}
 		pool.KeepGB = card.ReserveMemoryGB
-		if w.supportsMemoryStops() && (card.Platform != "xpu" || measured) {
-			pool.KeepGB += cardStopKeep(card.Platform)
+		if w.supportsMemoryStops() && card.Platform == "xpu" && measured {
+			pool.KeepGB += xpuCardStopKeep()
 		}
 		if pool.FreeGB != nil {
 			free := *pool.FreeGB - pool.KeepGB
@@ -297,7 +297,7 @@ func shadowRAMLendable(m *Machine, pools *MemoryPools, platform string, a Memory
 	}
 	ram := pools.RAM
 	peak := max(a.HighWaterGB, *a.FootprintGB)
-	return ram.Learned && !ram.Alone && ram.Evidence.Level == "exact" && ram.Evidence.Runs > 0 &&
+	return !ram.Alone && ram.Evidence.Level == "exact" && ram.Evidence.Runs > 0 &&
 		pools.MinimumGB <= peak && peak < ram.TypicalGB
 }
 
@@ -322,7 +322,7 @@ func stopExpectedCard(j Job, platform string, capacity float64) float64 {
 		if j.Memory != nil && j.Memory.Card != nil {
 			card := j.Memory.Card
 			floor = max(floor, card.PriorPeakGB)
-			if card.Learned && (card.Evidence.Runs > 0 || card.Evidence.Level == "raised") {
+			if card.Evidence.Runs > 0 || card.Evidence.Level == "raised" {
 				floor = max(floor, card.TypicalGB)
 			}
 		}
@@ -333,7 +333,7 @@ func stopExpectedCard(j Job, platform string, capacity float64) float64 {
 		return floor
 	}
 	if pooledMemory(&j) {
-		if card := memoryPools(&j).Card; card != nil && card.Learned {
+		if card := memoryPools(&j).Card; card != nil {
 			return card.ChargeGB
 		}
 	}

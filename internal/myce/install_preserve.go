@@ -13,8 +13,8 @@ func ValidateInstallIdentity(old, next ServiceConfig) error {
 	return nil
 }
 
-// writeInstallFile publishes data atomically: write, sync, rename, sync the directory.
-func writeInstallFile(path string, data []byte, mode os.FileMode, published func()) error {
+// writeFileAtomic publishes data atomically: write, sync, rename, sync the directory.
+func writeFileAtomic(path string, data []byte, mode os.FileMode, published func()) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".myce-install-")
 	if err != nil {
 		return err

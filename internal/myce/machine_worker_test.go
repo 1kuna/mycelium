@@ -48,6 +48,7 @@ func (h *machineHarness) serve(w http.ResponseWriter, r *http.Request) {
 			h.issued = true
 			for _, j := range h.jobs {
 				j.Machine, j.Session = c.Machine.ID, c.Machine.Session
+				j = fixtureOffer(Worker{Machine: c.Machine}, j)
 				reply.Attempts = append(reply.Attempts, AttemptDirective{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Job: &j})
 			}
 		} else {
