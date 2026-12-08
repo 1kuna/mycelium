@@ -144,17 +144,236 @@ progress, or experiments explicitly marked disposable, can yield; production
 never yields to non-production. A save is only resumed on platforms its author
 declared and tested in `resume_compatibility`.
 
-### Measured work and completion-aware placement
+### Never stuck: one estimate, one objective
+<a id="measured-work-and-completion-aware-placement"></a>
 
-Mycelium learns from its own accepted attempts (MY-07, MY-31). It keeps the last
-comparable duration and memory peak for each kind of work and target. When
-several ready machines can serve the same fair winner, a shorter measured
-duration can win over least-valuable fit. For a backlog of comparable CPU
-commands, a slower worker may stay idle when a faster one is expected to finish
-the whole tail first. Missing measurements keep the ordinary order. Throughput
-sweeps, the onboarding benchmark, calibrated forecasts and batch planning were
-retired (MY-49). See
-[accepted work measurements](status.md#execution-elapsed-time-last-accepted-duration-and-application-progress).
+Design for [#2847](https://github.com/1kuna/mycelium/issues/2847); an agent
+design, not a ruling. The maintainer's goal (2026-12-08): no work gets stuck,
+and the fleet's machines are used as intelligently as possible, starting simple
+and learning what works on this fleet.
+
+Mycelium is a cluster batch scheduler in the Borg and Slurm mould, not a request
+load balancer: long, stateful, checkpointed jobs on a handful of unlike machines.
+The planner already has that shape. One pass weighs every ready job against
+every machine, waiting heads fence their room, shorter work backfills, and
+preemption moves saving work. What it lacks is one model of what each choice
+costs, so it grew a rule per incident instead: timers, back-offs, exclusions
+and tie-breaks. Three things replace them.
+
+**1. Nothing waits without an owner.** Every job that isn't running has one
+reason with a code, an owner (you, the machine's owner, the operator, the policy
+owner or Mycelium) and a clearing condition. Every resource withheld from
+waiting work names its holder the same way: a live attempt, a fence for a named
+head, or a paused job and its owner.
+
+- A Mycelium-owned reason also carries `by`, the time it should have cleared,
+  derived from measurements: a release grace, the next check-in, a build's
+  expected time, a head's expected start. A reason Mycelium can't bound isn't
+  allowed. It is either a constraint someone else owns, with their next action,
+  or a defect.
+- A job says "can't run anywhere" only when every machine rules it out.
+  Otherwise its reason is the one on the machine where it is nearest to starting.
+- **Idle while waiting is a defect.** A slot (a card or a CPU pool) that has room
+  while a ready job that could use it doesn't start there counts as
+  idle-while-waiting under the blocking rule's code. That time is legitimate only
+  under a reason another owner holds, or a Mycelium reason still inside its `by`.
+  Everything else is a defect. Status shows it live as MY-52's first number, with
+  the rule named. A defect that survives a pass after the machine's next fresh
+  check-in raises a health alert.
+
+**2. One estimate per (work, variant, machine).** This generalizes the last
+comparable duration and memory peak. *Work* is the existing work-observation
+identity (command, entry or extension digest), *variant* is the target and its
+card count, and *machine* is the host.
+
+| Term | Learned from | With no history |
+|---|---|---|
+| Duration: decayed mean and spread | accepted attempts' run time | unknown |
+| Peak RAM and card memory | memory v2's rule, unchanged and computed where it is today (MY-60) | the first-run floor |
+| Success: accepted ÷ finished | attempts that ended for a job or machine cause | 1 |
+| Setup: build, qualification, staging | measured build seconds per recipe and machine; uncached input bytes over the machine's measured staging rate | zero when prepared, else unknown |
+| Confidence | effective sample count per term | zero |
+
+- With one sample, a term's spread is taken as the sample itself.
+- A missing key falls back to the same work and variant on the same platform
+  (OS, architecture, backend, memory layout), then for memory only to the family
+  (R6), then to nothing. A job's own attempts outrank its kind's.
+- Decay lets estimates follow new drivers and data. A hardware or driver
+  fingerprint change resets that machine's setup term.
+- No benchmark, sweep, probe or forecast feeds it (MY-49). Duration and peaks
+  come only from accepted attempts. Success also has to count failures, so it
+  counts every attempt with an attributed job or machine cause. Planned stops
+  and cancellations teach it nothing.
+
+**3. One placement objective.** Rank stays a hard order, not a weight: heads are
+taken by tier, project weight, fair share and age, as now (MY-70). Within that
+order, each head takes the route with the least expected time to an accepted
+result:
+
+`T(job, route) = wait + setup + duration ÷ success`
+
+Here `wait` is zero for a route that fits now; otherwise it is the earliest
+start the fence already computes.
+
+- **Ties keep today's order.** Two routes whose `T` differ by less than their
+  combined spread tie. Today's order then decides: fewer jobs whose only
+  opening is there, the least scarce machine (MY-18), CPU work off card
+  machines, a warm cache, an existing environment, the smaller machine, then
+  the ID. With no history every spread is unbounded, so the objective is exactly
+  today's order. It departs from that order only where the evidence is clear.
+- **A slower machine takes the job** unless faster routes are expected to finish
+  it, and the comparable backlog behind it, first. In that case the job waits as
+  `faster_elsewhere`, bounded by that start. This is today's tail rule, applied
+  to every kind of work.
+- **Backfill.** Lower-ranked work may start past a head's fence when the upper
+  bound of its duration ends before the head's start, or when it leaves the
+  head's room free. Work with an unknown duration backfills by room only, as now.
+- **A failed route stays a route.** Its lower success makes it costlier, so the
+  job tries elsewhere first, and returns when that route is the best or the
+  only one. A job stops trying only through its retry budget or `give_up_at`,
+  which is a clearing condition, not a wait.
+- **Preemption and moves keep their rules** (MY-26, MY-30, MY-56, MY-70) and are
+  costed with the same estimates: a move costs the measured save plus setup at
+  the destination.
+
+**What it replaces.** This inventory covers `internal/placement` and the
+queue's hold and admission code on main.
+
+| Rule today | Where | Verdict |
+|---|---|---|
+| Tier, project weight, fair share, age; within a project, finished stages first, then deadline, front, age | `next`, `compareQueueOrder` | Stays: rank order (MY-68, MY-70) |
+| Route preferences: measured faster, warm inputs, no preparation, fewer cards, prepared variant | `better`, `variantBefore` | Subsumed by `T`; kept as the tie order |
+| Openings and static scarcity | `better`, `scarcities` | Stays as the tie order (MY-18) |
+| Completion-aware tail idle | `completion_placement.go` | Subsumed: `faster_elsewhere` |
+| Host cooldowns after a command exit, startup device OOM, checkpoint or staging interruption or shared-host stop, doubling on each repeat | `host_avoidance.go`, `AvoidUntil` | Deleted: success and measured room decide |
+| A job that faulted a card is barred from that host for good | `deviceFaultHostExcluded` | Deleted: success decides. The card itself stays out through the off-limits switch and its probe |
+| Production preemption back-off | `production_admission.go` | Deleted: folds into the one guard below |
+| Stay off a host while a production stage there is pending; "waiting for production to finish starting" | `productionGapReason`, `production_admission` hold | Subsumed: the pending stage is a head and its claim fences the room |
+| A mover stays off the machine it left | `Yield` in `fit` | Subsumed: the demand's claim keeps that room |
+| Rank-reclaim guard (fixed 30 minutes to 2 hours), two-stop run window, production repeated-stop protection | `fences.go`, [Moving work](#moving-work) | Merged into one guard: after two planned stops, a job runs for at least its measured move cost before another priority stop |
+| Transient build retry timer | `waiting_for_builder` | Deleted: the build route's success. A deterministic failure stays "needs you" |
+| One build per worker | `build_turn` | Deleted: a build charges the cores, memory and disk it's measured to use |
+| Device setup waits for all accelerator work on the worker | `build` | Deleted: setup holds only its card, unless its recipe asks for the host (#2832) |
+| Qualification kept as a stored record | extension reports | Derived from the environment being present, the fingerprint matching and the check passing. A missing part is preparation Mycelium owns, costed in setup, never a hold |
+| Per-cache size caps; paused jobs pinning cache entries | caches | Deleted by #2845: the disk floor is the only number, and only live work holds an entry |
+| Reservations | `reservation.go` | Deleted: `advanced.exclusive` ([single path](single-path.md) item 13) |
+| Memory, card, core, slot and disk-floor room; pool custody while a size is unknown; memory stops | `room`, `stops.go` | Hard: measured physical limits (MY-34, MY-59, MY-60). Custody clears with the first accepted run |
+| Pin, target, isolation, backend, variant, environment, host requirement, parity, capability | `views`, `viewBar` | Hard: the job's own needs (MY-19, MY-23, MY-27, MY-51, MY-54) |
+| Project limits and fan-out caps | `ProjectHold`, `fanOutCapHold` | Hard: owner or consumer policy, cleared when a run finishes |
+| Machine or card off, maintenance, silent machine, shared-host owner pressure | `fit`, `viewBar` | Hard: another owner's, or bounded by the loss allowance and fresh readings (MY-62, MY-65) |
+| Attempt release, startup release, launch refused, no fresh memory reading, one offer per check-in | `placementBar`, `viewBar`, `room` | Hard: safety under uncertainty, each bounded by a release or a fresh reading |
+| Checkpoint target, checkpoint and storage roots, file-store room | adapter | Hard: correctness and the storage owner. "Can't run anywhere" once no such target remains |
+
+Checked against the stuck cases of 2026-12-07 (#2829, #2832, #2843):
+
+- **"Can't run anywhere" scoped to the wrong machine** while the job's earlier
+  attempts ran on a capable one: the invariant forbids it, because one machine's
+  reason isn't "can't run".
+- **Memory and storage cooldowns that doubled** to 85 minutes and 30 hours on
+  the only capable host: no timers remain. Success and measured room decide, and
+  an idle slot behind a cooldown would have shown as a defect at once.
+- **A fixed cache cap refusing a 71 GB build** with 150 GB free, and **weeks-old
+  paused jobs pinning cache**: the disk floor is the only limit (#2845). A
+  withheld resource must name its holder, so a paused pin shows up as one.
+- **A qualification still marked current after its environment was evicted**:
+  qualification is derived, so eviction turns it into costed preparation.
+- **Device setup waiting for the whole host** while its card was idle: setup
+  holds only its card.
+
+**Implementation split.** All of this is built at once, in four slices. A
+lands first and is small. B, C and D then run in parallel, and no two slices
+share a file. Before C starts, #2846 merges as the base and the
+t3/2829-general-placement loop stops; C owns its planner and adapter area from
+then on. Memory sizing (MY-60) is out of scope: the planner's expected peak
+stays where it is, and the estimate carries only duration, success and setup.
+
+- **A. The shared types, the invariant and the live metric.**
+  - *Owns:* `internal/placement/plan.go`, `properties_test.go`, a new
+    `invariant.go`; in `internal/myce`, `hold_catalog.go`, `placement_wait.go`
+    and the idle files (`idle_slots.go`, `idle_slot_report.go`,
+    `idle_history.go`, `efficiency_utilization.go`); `docs/status.md`;
+    `skills/mycelium/SKILL.md`.
+  - *Shared interface, created here and then handed over:* `Reason` gains
+    `Owner`, `Clears` and `By`. A new `internal/placement/estimate.go` holds
+    `Estimate{Duration, Spread, Setup time.Duration; Success, Samples float64}`.
+    `Job` gains one field, `Estimates` keyed by machine; after that, C owns
+    `facts.go`. A new `internal/myce/estimate.go` holds
+    `func (q *Queue) estimate(j *Job, m *Machine) placement.Estimate`, which
+    returns today's values (last accepted duration, measured build seconds,
+    success 1); after that, B owns it.
+  - *Replaces:* the hold catalog's separate owner table, now folded into
+    `Reason`, and the idle ledger's cause list, now the blocking code plus
+    legitimate or defect. It also adds the invariant check on each pass and the
+    defect alert.
+  - *Check:* a placement property test that every waiting job has an owner, a
+    clearing condition and, for Mycelium, `by`, and says "can't run anywhere"
+    only when every machine rules it out. Release replay: offers identical to
+    deployed, with the 2026-12-07 cooldown and cache cases listed as defects.
+- **B. Learned estimates and the timed replay.**
+  - *Owns:* `internal/myce/estimate.go`, `work_history.go`,
+    `attempt_history.go`; `scripts/release-replay.go.txt`,
+    `gate-release-perf.py`, `test-gate-release-perf.py`; the replay section of
+    `docs/development.md`.
+  - *Replaces:* the last accepted duration with a decayed mean and spread, plus
+    success counts and setup (build seconds and staging rate), all from
+    attempts as specified above. It also replaces the gate's exact-offer failure
+    with MY-71's checks and the timed numbers.
+  - *Check:* fake-clock unit tests that the estimate converges, that planned
+    stops and cancellations don't count, and that a fingerprint change resets
+    setup. Replay: the timed leg reports idle-while-waiting, completion time and
+    estimate error for deployed and candidate.
+- **C. The objective.**
+  - *Owns:* `internal/placement` apart from A's files, so `place.go`,
+    `fences.go`, `room.go`, `stops.go`, `facts.go`, `testdata` and their tests;
+    in `internal/myce`, `placement_adapter.go`, `host_avoidance.go`,
+    `production_admission.go`, `production_hold.go` and
+    `completion_placement.go`.
+  - *Replaces:* every table row marked deleted or subsumed outside caches,
+    reservations and qualification. That means the cooldowns and `AvoidUntil`,
+    the production back-off, gap and admission hold, `Yield`,
+    `completion_placement.go`, the three guards (now one), `build_turn`, and the
+    host-wide device-setup check in `build`. The device-fault bar's call site
+    goes too; its function in `device_fault.go` follows once #2835 merges. C
+    adds `T` with the spread tie, `faster_elsewhere`, the backfill upper bound,
+    and the adapter filling `Estimates` from `q.estimate`.
+  - *Check:* extended `TestScenario` placement and rank paths. A job that failed
+    on one machine runs on another, and with no timer reruns on the same machine
+    when it's the only one. The tail case and the backfill bound are covered.
+    Replay: defect hours about zero and no higher than deployed, completion time
+    no worse, and MY-71's checks pass.
+- **D. Preparation and qualification as ordinary work.** This slice starts once
+  #2844 and #2845, which hold the extension and environment files now, merge.
+  - *Owns:* in `internal/myce`, `extension_qualification.go`,
+    `extension_local.go`, `environment_failure.go`, `host_launch.go` and
+    `worker_preparation.go`.
+  - *Replaces:* the stored qualification, now derived. After a fingerprint
+    change, setup and check run on demand, with the fingerprint's components
+    recorded (#2832). The transient build retry timer goes, so the planner
+    retries by success. The worker launch gate's worker-wide accelerator check
+    becomes the card only, unless the recipe asks for the host.
+  - *Check:* fake-runtime scenarios. A fingerprint change requalifies with no
+    command, and status names the changed component. An evicted environment
+    becomes preparation, not a hold. With C, a setup runs on an idle card beside
+    sibling-card work. Replay: no preparation reason outlives its `by`.
+
+**How improvement is measured.** Today the release replay replays one snapshot
+for seconds and fails when a deployed offer disappears, arrives later or moves,
+which would block every learned improvement. Under MY-71, slice B changes it:
+
+- **Timed leg.** Take two private backups a day apart. Starting from the first,
+  simulate the day on a fake clock. Submissions arrive at their recorded times.
+  An attempt lasts its recorded duration where it really ran on that machine;
+  elsewhere it lasts the estimate, so counterfactual routes are modelled, not
+  observed. Deployed and candidate face the same durations.
+- **Numbers.** Idle-while-waiting slot-hours, split into legitimate and defect,
+  with the top codes. Queue completion time: when every job queued or submitted
+  in the window has an accepted result. The estimates' mean error against the
+  attempts accepted in the window.
+- **Pass.** Defect hours are about zero and no higher than deployed, completion
+  time is no worse, and MY-71's rank, memory and production checks hold. A
+  changed offer is reported, not failed.
+- Live, the same split is MY-52's first number in status. See
+  [accepted work measurements](status.md#execution-elapsed-time-last-accepted-duration-and-application-progress).
 
 ## Moving work
 
