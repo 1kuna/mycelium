@@ -1,0 +1,655 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+// status prints a state, one sentence and one action; --json, --history
+// and --sections print the queue's documents.
+func status(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "status")
+	asJSON := f.Bool("json", false, "print the queue's status document")
+	history := f.Bool("history", false, "print retained evidence as JSON")
+	sections := f.String("sections", "", "print these status sections as JSON (jobs, machines, alerts, idle, usage, storage)")
+	if err := parseMixed(f, args); err != nil {
+		return err
+	}
+	if f.NArg() > 1 || f.NArg() == 1 && *sections != "" {
+		return errors.New("usage: myce status [JOB_ID] [--json | --history] | myce status --sections LIST")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	if f.NArg() == 1 {
+		path := client.JobPath(f.Arg(0))
+		if *history {
+			path += "/ledger"
+		} else {
+			path += "?view=status"
+		}
+		var raw []byte
+		if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
+			return err
+		}
+		if *asJSON || *history {
+			return printRaw(s.out, raw)
+		}
+		var j contract.Job
+		if err := json.Unmarshal(raw, &j); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(s.out, j.ID, statusLine(j))
+		return err
+	}
+	q := url.Values{}
+	if *sections != "" {
+		q.Set("sections", *sections)
+	}
+	if *history {
+		q.Set("detail", "full")
+	}
+	raw, err := c.Status(ctx, q.Encode())
+	if err != nil {
+		return err
+	}
+	if *history || *sections != "" {
+		return printRaw(s.out, raw)
+	}
+	if *asJSON {
+		return printLocal(s.out, raw, c.Queue(), a.config)
+	}
+	var view contract.CompactStatus
+	if err := json.Unmarshal(raw, &view); err != nil {
+		return err
+	}
+	state, sentence, next := fleetSummary(view)
+	_, err = fmt.Fprintf(s.out, "%s: %s.\nnext: %s\n", state, sentence, next)
+	return err
+}
+
+// printLocal adds this machine's view (local.{queue,host}) to the status
+// document; the menu-bar app reads it. The queue never fills it.
+func printLocal(w io.Writer, raw []byte, queue, config string) error {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	local := contract.CompactLocal{Queue: queue}
+	if cfg, err := client.ReadInstalled(config); err == nil {
+		local.Host = cfg.Host
+	}
+	doc["local"], _ = json.Marshal(local)
+	return printJSON(w, doc)
+}
+
+var errWaitTimeout = errors.New("wait timed out; jobs continue")
+
+// wait is the one way to wait. Exit codes: 0 succeeded, 1 failed or
+// cancelled, 2 usage or API error, 3 timeout, 4 interrupted. Jobs keep
+// running whenever wait stops.
+func wait(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "wait")
+	timeout := f.Duration("timeout", 0, "maximum wait (jobs continue)")
+	f.Usage = func() {
+		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--timeout DURATION]")
+		fmt.Fprintln(s.err, "Exit codes: 0 succeeded, 1 failed or cancelled, 2 usage or API error, 3 timeout, 4 interrupted.")
+		f.PrintDefaults()
+	}
+	if err := parseMixed(f, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return &exitError{2, err}
+	}
+	if f.NArg() == 0 || f.NArg() > 256 || isSet(f, "timeout") && *timeout <= 0 {
+		return fail(2, "wait takes 1 to 256 job IDs and any explicit timeout must be positive")
+	}
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, *timeout, errWaitTimeout)
+		defer cancel()
+	}
+	c, err := a.client()
+	if err != nil {
+		return &exitError{2, err}
+	}
+	failed, err := waitJobs(ctx, c, f.Args(), func(w contract.WaitState, changed bool) error {
+		if !changed {
+			return nil
+		}
+		out := s.err
+		if w.State.Terminal() {
+			out = s.out
+		}
+		_, err := fmt.Fprintln(out, waitLine(w))
+		return err
+	})
+	switch {
+	case errors.Is(context.Cause(ctx), errWaitTimeout):
+		return &exitError{3, errWaitTimeout}
+	case ctx.Err() != nil:
+		return fail(4, "wait interrupted; jobs continue")
+	case err != nil:
+		return &exitError{2, fmt.Errorf("wait: %w", err)}
+	case failed:
+		return fail(1, "one or more jobs failed or were cancelled")
+	}
+	return nil
+}
+
+// waitJobs follows revisions until every job has ended. observe sees each
+// reply, with changed set when its status line changed.
+func waitJobs(ctx context.Context, c *client.Client, ids []string, observe func(contract.WaitState, bool) error) (failed bool, err error) {
+	pending := map[string]uint64{}
+	for _, id := range ids {
+		pending[id] = 0
+	}
+	shown, ended := map[string]string{}, map[string]bool{}
+	for len(pending) > 0 {
+		ids := slices.Sorted(maps.Keys(pending))
+		after := map[string]uint64{}
+		for _, id := range ids {
+			if pending[id] != 0 {
+				after[id] = pending[id]
+			}
+		}
+		reply, err := c.Wait(ctx, contract.WaitRequest{IDs: ids, After: after, Seconds: client.WaitSeconds})
+		if err != nil {
+			return failed, err
+		}
+		if len(reply.Jobs) != len(ids) {
+			return failed, fmt.Errorf("wait reply names %d jobs for %d IDs", len(reply.Jobs), len(ids))
+		}
+		for i, w := range reply.Jobs {
+			if !ended[w.ID] { // a prefix and the full ID can name one job
+				line := waitLine(w)
+				if err := observe(w, shown[w.ID] != line); err != nil {
+					return failed, err
+				}
+				shown[w.ID], ended[w.ID] = line, w.State.Terminal()
+			}
+			if !w.State.Terminal() {
+				pending[ids[i]] = w.Revision
+				continue
+			}
+			delete(pending, ids[i])
+			failed = failed || w.State != contract.StateSucceeded
+		}
+	}
+	return failed, nil
+}
+
+func result(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "result")
+	out := f.String("out", "", "directory for verified outputs")
+	attempt := f.Int("attempt", 0, "fetch the files a failed attempt kept")
+	if err := parseMixed(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 1 || *out == "" {
+		return errors.New("usage: myce result JOB_ID [--attempt N] --out DIR")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	_, err = fetchResult(ctx, c, f.Arg(0), *out, *attempt, false)
+	return err
+}
+
+// resultError gives shell callers a stable code with its cause.
+type resultError struct {
+	code string
+	err  error
+}
+
+func (e *resultError) Error() string { return e.code + ": " + e.err.Error() }
+func (e *resultError) Unwrap() error { return e.err }
+
+// fetchResult downloads a job's accepted outputs (a fan-out parent's as
+// KEY/NAME), or a failed attempt's kept files, verifying each file's size
+// and SHA-256 before it appears in out.
+func fetchResult(ctx context.Context, c *client.Client, id, out string, attempt int, allowEmpty bool) (int, error) {
+	failed := func(code string, err error) error {
+		var api *contract.APIError
+		if errors.As(err, &api) {
+			code = api.Code
+		}
+		return &resultError{cmpOr(code, "result_download_failed"), err}
+	}
+	j, err := c.Job(ctx, id, "")
+	if err != nil {
+		return 0, failed("", err)
+	}
+	if j.FilesExpired {
+		return 0, failed(contract.CodeResultExpired, errors.New("retained result files expired"))
+	}
+	files, err := resultFiles(ctx, c, j, attempt)
+	if err != nil {
+		return 0, failed("", err)
+	}
+	if attempt == 0 && (j.State != contract.StateSucceeded || len(files) == 0 && !allowEmpty) {
+		reason, _ := jobReason(j)
+		return 0, failed("result_not_accepted", fmt.Errorf("job has no accepted result (state %s); %s", j.State, reason))
+	}
+	root, err := filepath.Abs(out)
+	if err != nil {
+		return 0, failed("", err)
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if !cleanName(name) {
+			return 0, failed("result_invalid", errors.New("result names must be clean relative paths"))
+		}
+		dest := filepath.Join(root, filepath.FromSlash(name))
+		for p := filepath.Dir(dest); p != root; p = filepath.Dir(p) {
+			if info, err := os.Lstat(p); err == nil && !info.IsDir() {
+				return 0, failed("result_invalid", errors.New("result parent must be a directory"))
+			}
+		}
+		if err := c.Get(ctx, files[name], dest); err != nil {
+			return 0, failed("", err)
+		}
+	}
+	return len(files), nil
+}
+
+// resultFiles names every file to fetch: the accepted outputs, each piece's
+// under its key, or one failed attempt's kept files under kept/.
+func resultFiles(ctx context.Context, c *client.Client, j contract.Job, attempt int) (contract.FileManifest, error) {
+	if attempt != 0 {
+		var kept struct {
+			Kept map[string]contract.FileManifest `json:"kept_files"`
+		}
+		if err := c.Call(ctx, http.MethodGet, client.JobPath(j.ID), nil, &kept); err != nil {
+			return nil, err
+		}
+		files, ok := kept.Kept[fmt.Sprint(attempt)]
+		if !ok {
+			return nil, fmt.Errorf("attempt %d kept no files", attempt)
+		}
+		named := contract.FileManifest{}
+		for name, ref := range files {
+			named["kept/"+name] = ref
+		}
+		return named, nil
+	}
+	if j.FanOut == nil {
+		return j.OutputRefs, nil
+	}
+	if j.Spec.FanOut == nil || len(j.Spec.FanOut.Pieces) != len(j.FanOut.Children) {
+		return nil, errors.New("fan-out reply does not pair each piece with its key")
+	}
+	files := contract.FileManifest{}
+	for i, id := range j.FanOut.Children {
+		piece, err := c.Job(ctx, id, "")
+		if err != nil {
+			return nil, err
+		}
+		for name, ref := range piece.OutputRefs {
+			files[j.Spec.FanOut.Pieces[i].Key+"/"+name] = ref
+		}
+	}
+	return files, nil
+}
+
+func logs(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "logs")
+	followFlag := f.Bool("follow", false, "follow until the job ends")
+	after := f.Int64("after", 0, "resume after this sequence number")
+	if err := positionals(f, args, 1, "usage: myce logs JOB_ID [--follow] [--after SEQ]"); err != nil {
+		return err
+	}
+	if *after < 0 {
+		return errors.New("logs --after must be nonnegative")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	j, err := c.Job(ctx, f.Arg(0), "")
+	if err != nil {
+		return err
+	}
+	if j.Spec.Logs == "none" {
+		_, err := fmt.Fprintln(s.out, "logs are disabled for this job (logs: none)")
+		return err
+	}
+	cursor := *after
+	print := func(l contract.Log) error {
+		label := fmt.Sprintf("attempt %d", l.Attempt)
+		if l.Attempt == 0 {
+			label = "attempt 0: environment failure"
+		}
+		text := "[" + label + "]\n" + l.Text
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		_, err := fmt.Fprint(s.out, text)
+		return err
+	}
+	err = drainLogs(ctx, c, j.ID, &cursor, print)
+	if err == nil && *followFlag {
+		_, err = waitJobs(ctx, c, []string{j.ID}, func(contract.WaitState, bool) error {
+			return drainLogs(ctx, c, j.ID, &cursor, print)
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("%w; resume with: myce logs %s --after %d", err, j.ID, cursor)
+	}
+	return nil
+}
+
+// drainLogs visits every log chunk after the cursor, with the fleet token
+// redacted from job output.
+func drainLogs(ctx context.Context, c *client.Client, id string, cursor *int64, visit func(contract.Log) error) error {
+	for {
+		chunks, err := c.Logs(ctx, id, *cursor)
+		if err != nil {
+			return err
+		}
+		for _, l := range chunks {
+			l.Text = c.Redact(l.Text)
+			if err := visit(l); err != nil {
+				return err
+			}
+			*cursor = l.Seq
+		}
+		if len(chunks) < 256 {
+			return nil
+		}
+	}
+}
+
+func pause(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "pause")
+	var r contract.PauseJobRequest
+	f.StringVar(&r.Reason, "reason", "", "required pause reason")
+	until := f.String("until", "", "absolute RFC3339 resume time")
+	f.BoolVar(&r.Yield, "yield", false, "pause a running attempt after releasing it")
+	f.BoolVar(&r.ConfirmRestart, "confirm-restart", false, "allow --yield to discard non-resumable progress")
+	f.StringVar(&r.Project, "project", "", "owning project (required for --yield)")
+	if err := positionals(f, args, 1, "usage: myce pause JOB_ID --reason TEXT [--until RFC3339] [--yield [--confirm-restart] --project PROJECT]"); err != nil {
+		return err
+	}
+	if r.ConfirmRestart && !r.Yield {
+		return errors.New("--confirm-restart requires --yield")
+	}
+	if *until != "" {
+		t, err := time.Parse(time.RFC3339, *until)
+		if err != nil {
+			return fmt.Errorf("--until must be an absolute RFC3339 time: %w", err)
+		}
+		r.Until = &t
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	id := f.Arg(0)
+	if r.Yield { // a yield applies only to the attempt observed here
+		j, err := c.Job(ctx, id, "")
+		if err != nil {
+			return err
+		}
+		id, r.IfAttempt = j.ID, &j.Attempt
+	}
+	var raw []byte
+	if err := c.Call(ctx, http.MethodPost, client.JobPath(id, "/pause"), r, &raw); err != nil {
+		return err
+	}
+	return printRaw(s.out, raw)
+}
+
+func resume(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "resume")
+	if err := positionals(f, args, 1, "usage: myce resume JOB_ID"); err != nil {
+		return err
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	j, err := c.Job(ctx, f.Arg(0), "") // resume only the pause observed here
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	if err := c.Call(ctx, http.MethodPost, client.JobPath(j.ID, "/resume"), contract.ResumeJobRequest{IfRevision: j.PauseRevision}, &raw); err != nil {
+		return err
+	}
+	return printRaw(s.out, raw)
+}
+
+func cancel(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "cancel")
+	project := f.String("project", "", "project owning the submission key")
+	key := f.String("key", "", "submission key to cancel")
+	confirm := f.Bool("wait", false, "wait for release confirmation (exit 75 while unconfirmed)")
+	timeout := f.Duration("timeout", 0, "maximum wait for release")
+	if err := parseMixed(f, args); err != nil {
+		return err
+	}
+	keyed := *project != "" || *key != ""
+	if keyed && (*project == "" || *key == "" || f.NArg() != 0) || !keyed && f.NArg() != 1 {
+		return fail(2, "usage: myce cancel (JOB_ID | --project PROJECT --key KEY) [--wait [--timeout DURATION]]")
+	}
+	if isSet(f, "timeout") && (!*confirm || *timeout <= 0) {
+		return fail(2, "--timeout requires --wait and a positive duration")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	if *timeout > 0 {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, *timeout)
+		defer stop()
+	}
+	send := func() (contract.Cancellation, error) {
+		if keyed {
+			return c.CancelKey(ctx, *project, *key)
+		}
+		return c.Cancel(ctx, f.Arg(0))
+	}
+	ack, err := send()
+	if err != nil {
+		return err
+	}
+	released := func() bool {
+		return ack.WillNotRun && ack.Release != nil && (*ack.Release == "confirmed" || *ack.Release == "not_applicable")
+	}
+	// Release is exact: the queue confirms it once the worker reports it. A
+	// waiting cancel follows the job's revisions instead of polling.
+	settle := func(id string) (contract.Cancellation, error) {
+		j, err := c.Job(ctx, id, "")
+		if err == nil {
+			_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: j.Revision}, Seconds: client.WaitSeconds})
+		}
+		if err != nil {
+			return contract.Cancellation{}, err
+		}
+		return send()
+	}
+	for *confirm && ack.Release != nil && !released() && ack.JobID != nil {
+		next, err := settle(*ack.JobID)
+		if err != nil && ctx.Err() != nil {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		ack = next
+	}
+	if ack.WillNotRun {
+		if err := printJSON(s.out, ack); err != nil {
+			return err
+		}
+	}
+	if released() {
+		return nil
+	}
+	release, message := "unknown", "release not confirmed"
+	if ack.Release != nil {
+		release = *ack.Release
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		message = "timed out waiting for release"
+	}
+	return fail(exitBusy, "cancel acknowledged but %s (release=%s). Run myce cancel --wait.", message, release)
+}
+
+func submit(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "submit")
+	filesFrom := f.String("files-from", "", "upload declared inputs from this directory")
+	target := notifyFlag(f)
+	if err := positionals(f, args, 1, "usage: myce submit [--files-from DIR] [--notify TARGET] job.yaml"); err != nil {
+		return err
+	}
+	if err := checkNotify(*target); err != nil {
+		return err
+	}
+	sub, err := Authoring.Batch(f.Arg(0))
+	if err != nil {
+		return err
+	}
+	if *filesFrom != "" {
+		if len(sub.Spec.Files) > 0 {
+			return errors.New("files-from cannot be combined with files")
+		}
+		if sub.LocalInputs, err = inputsFrom(*filesFrom, sub.Spec.Inputs); err != nil {
+			return err
+		}
+		sub.Spec.Inputs = nil
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source); err != nil {
+		return err
+	}
+	job, err := c.Submit(ctx, sub.Spec, *target)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(s.out, job.ID)
+	return err
+}
+
+// inputsFrom resolves a batch file's inputs inside folder, refusing any
+// path that escapes it.
+func inputsFrom(folder string, inputs map[string]string) (map[string]string, error) {
+	root, err := filepath.EvalSymlinks(folder)
+	if err == nil {
+		root, err = filepath.Abs(root)
+	}
+	if err != nil {
+		return nil, err
+	}
+	local := map[string]string{}
+	for dest, source := range inputs {
+		if filepath.IsAbs(source) {
+			return nil, errors.New("input source must be relative")
+		}
+		real, err := filepath.EvalSymlinks(filepath.Join(root, source))
+		if err != nil {
+			return nil, err
+		}
+		if rel, err := filepath.Rel(root, real); err != nil || !filepath.IsLocal(rel) {
+			return nil, errors.New("input escapes files-from folder")
+		}
+		local[dest] = real
+	}
+	return local, nil
+}
+
+const notifyUsage = "usage: myce notify set NAME --project PROJECT < URL_FILE  (the receiver URL is read from stdin, never from arguments)"
+
+// notify registers or rotates a project's completion receiver. The URL is a
+// secret: it comes from stdin and is never printed.
+func notify(ctx context.Context, s stdio, args []string) error {
+	if len(args) == 0 || args[0] != "set" {
+		return errors.New(notifyUsage)
+	}
+	f, a := newFlags(s, "notify set")
+	project := f.String("project", "", "project that owns the receiver")
+	if err := parseMixed(f, args[1:]); err != nil {
+		return err
+	}
+	if f.NArg() != 1 || *project == "" || !targetPattern.MatchString(f.Arg(0)) {
+		return errors.New(notifyUsage)
+	}
+	line, err := bufio.NewReader(io.LimitReader(s.in, 4096)).ReadString('\n')
+	if err != nil && err != io.EOF {
+		return err
+	}
+	receiver := strings.TrimSpace(line)
+	if receiver == "" {
+		return errors.New(notifyUsage)
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	path := "/api/notify/receivers/" + url.PathEscape(*project) + "/" + url.PathEscape(f.Arg(0))
+	if err := c.Call(ctx, http.MethodPut, path, contract.Receiver{URL: receiver}, &raw); err != nil {
+		return errors.New(strings.ReplaceAll(err.Error(), receiver, "[receiver]"))
+	}
+	return printRaw(s.out, raw)
+}
+
+func file(ctx context.Context, s stdio, args []string) error {
+	const usage = "usage: myce file put [--project NAME] FILE | get --size-bytes N SHA256 DEST"
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	if args[0] != "put" && args[0] != "get" {
+		return fail(2, "unknown command %q", "file "+args[0])
+	}
+	f, a := newFlags(s, "file "+args[0])
+	size := f.Int64("size-bytes", -1, "expected file byte count for get")
+	f.String("project", "", "project the put belongs to")
+	if err := f.Parse(args[1:]); err != nil {
+		return err
+	}
+	if f.NArg() != map[string]int{"put": 1, "get": 2}[args[0]] {
+		return errors.New(usage)
+	}
+	if args[0] == "get" && *size < 0 {
+		return errors.New("get requires --size-bytes, SHA256 and a new destination")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	if args[0] == "get" {
+		if _, err := os.Lstat(f.Arg(1)); err == nil {
+			return errors.New("destination exists")
+		}
+		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
+	}
+	ref, err := c.Put(ctx, f.Arg(0))
+	if err != nil {
+		return err
+	}
+	return printJSON(s.out, ref)
+}

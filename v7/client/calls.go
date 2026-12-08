@@ -1,0 +1,135 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// JobPath is /api/jobs/ID plus any suffix, with the ID escaped.
+func JobPath(id string, rest ...string) string {
+	p := "/api/jobs/" + url.PathEscape(id)
+	for _, r := range rest {
+		p += r
+	}
+	return p
+}
+
+// Submit sends one spec. A keyed submission is replayed after a lost reply:
+// the queue returns the same job for an identical repeat. A notify target
+// goes to /api/jobs/notify in X-Myce-Completion-Target.
+func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) (contract.Job, error) {
+	var job contract.Job
+	body, err := json.Marshal(spec)
+	if err != nil {
+		return job, err
+	}
+	r := request{method: http.MethodPost, path: "/api/jobs", body: body, replay: spec.SubmissionKey != ""}
+	if notify != "" {
+		r.path, r.header = "/api/jobs/notify", http.Header{contract.HeaderCompletionTarget: {notify}}
+	}
+	return job, c.do(ctx, r, &job)
+}
+
+// Job reads a job by ID or unique prefix; view is "", "status" or "wait".
+func (c *Client) Job(ctx context.Context, id, view string) (contract.Job, error) {
+	var job contract.Job
+	path := JobPath(id)
+	if view != "" {
+		path += "?view=" + view
+	}
+	return job, c.Call(ctx, http.MethodGet, path, nil, &job)
+}
+
+// WaitSeconds is how long one POST /api/wait is held by the queue.
+const WaitSeconds = 25
+
+// Wait long-polls for any listed job's revision to pass its After value.
+func (c *Client) Wait(ctx context.Context, w contract.WaitRequest) (contract.WaitReply, error) {
+	var reply contract.WaitReply
+	body, err := json.Marshal(w)
+	if err != nil {
+		return reply, err
+	}
+	r := request{method: http.MethodPost, path: "/api/wait", body: body, replay: true, hold: time.Duration(w.Seconds) * time.Second}
+	return reply, c.do(ctx, r, &reply)
+}
+
+// Cancel and CancelKey are idempotent, so both replay after a lost reply.
+func (c *Client) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
+	var ack contract.Cancellation
+	return ack, c.do(ctx, request{method: http.MethodPost, path: JobPath(id, "/cancel"), replay: true}, &ack)
+}
+
+func (c *Client) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
+	var ack contract.Cancellation
+	body, _ := json.Marshal(map[string]string{"project": project, "submission_key": key})
+	return ack, c.do(ctx, request{method: http.MethodPost, path: "/api/jobs/cancel", body: body, replay: true}, &ack)
+}
+
+// Logs returns the log chunks after seq.
+func (c *Client) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
+	var logs []contract.Log
+	return logs, c.Call(ctx, http.MethodGet, JobPath(id, "/logs?after="+strconv.FormatInt(after, 10)), nil, &logs)
+}
+
+// Status reads the status document; query is already encoded ("" for none).
+func (c *Client) Status(ctx context.Context, query string) ([]byte, error) {
+	var raw []byte
+	path := "/api/status"
+	if query != "" {
+		path += "?" + query
+	}
+	return raw, c.Call(ctx, http.MethodGet, path, nil, &raw)
+}
+
+// Leave stops new work on a machine and moves its running work; now stops
+// everything. The reply says whether a non-resumable job holds it.
+func (c *Client) Leave(ctx context.Context, machine string, now bool) (waitingForNonResumable bool, err error) {
+	var reply struct {
+		Waiting bool `json:"waiting_for_non_resumable"`
+	}
+	err = c.Call(ctx, http.MethodPost, "/api/workers/"+url.PathEscape(machine)+"/leave", map[string]bool{"now": now}, &reply)
+	return reply.Waiting, err
+}
+
+// ---- contract.WorkerAPI -------------------------------------------------
+
+var _ contract.WorkerAPI = (*Client)(nil)
+
+// Worker calls are single attempts: the worker paces its own check-ins and
+// resends its whole state on the next one.
+func (c *Client) worker(ctx context.Context, path string, in, out any) error {
+	body, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, request{method: http.MethodPost, path: path, body: body}, out)
+}
+
+func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.CheckinReply, error) {
+	var reply contract.CheckinReply
+	return reply, c.worker(ctx, "/api/workers/checkin", in, &reply)
+}
+
+func (c *Client) Complete(ctx context.Context, r contract.AttemptResult) error {
+	return c.worker(ctx, "/api/workers/complete", r, nil)
+}
+
+func (c *Client) PublishCheckpoint(ctx context.Context, p contract.CheckpointPublication) (contract.CheckpointAck, error) {
+	var ack contract.CheckpointAck
+	return ack, c.worker(ctx, "/api/workers/checkpoint", p, &ack)
+}
+
+func (c *Client) AppendLogs(ctx context.Context, b contract.LogBatch) error {
+	return c.worker(ctx, "/api/workers/log-batch", b, nil)
+}
+
+func (c *Client) Sleep(ctx context.Context, n contract.SleepNotice) error {
+	return c.worker(ctx, "/api/workers/sleep", n, nil)
+}
