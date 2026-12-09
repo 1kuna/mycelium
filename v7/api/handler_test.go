@@ -468,12 +468,14 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 	code, gen := 3, int64(2)
 	ref := contract.FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
 	release, key, id := "pending", "k", "full-job-id"
+	whole := true
 	j := contract.Job{
 		ID: id, State: contract.StateFailed, Revision: 4, Reason: "exit 3", DiagnosticCode: "command_exit",
 		Hold:   &contract.Hold{Kind: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Reason: "upstream", Clears: "the producer finishes", By: &at, Next: "wait", Detail: "d", Scope: "m1"},
 		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
 		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, FinishedAt: &at, CancelledAt: &at,
-		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code,
+		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code, DeviceExclusive: &whole,
+		Extension: &contract.ExtensionSelection{Name: "x", Version: "1", Digest: strings.Repeat("b", 64)},
 		ApplicationProgress: &contract.ApplicationProgress{CadenceSeconds: 30, Completed: 3, Total: 4, Unit: "records", Attempt: 2, Machine: "m1", Session: "s1",
 			ReceivedAt: at, UpdatedAt: at, AgeSeconds: 5, Stale: true, StageIndex: &code, StageCount: &code, TotalWorkKnown: true},
 		ExecutionCause: &contract.Cause{Operation: "run", Class: "command_exit", Code: "c", ExitCode: &code},

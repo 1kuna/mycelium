@@ -67,18 +67,24 @@ type Job struct {
 	InfrastructureRetries int `json:"infrastructure_retries"`
 	PreemptionCount       int `json:"preemption_count"`
 
-	Machine          string     `json:"machine,omitempty"`
-	Session          string     `json:"session,omitempty"`
-	AllocatedDevices []string   `json:"allocated_devices,omitempty"`
-	AssignedAt       *time.Time `json:"assigned_at,omitempty"`
-	StartedAt        *time.Time `json:"started_at,omitempty"`
-	FinishedAt       *time.Time `json:"finished_at,omitempty"`
-	CancelledAt      *time.Time `json:"cancelled_at,omitempty"`
+	Machine          string   `json:"machine,omitempty"`
+	Session          string   `json:"session,omitempty"`
+	AllocatedDevices []string `json:"allocated_devices,omitempty"`
+	// DeviceExclusive is v7's own field (r6.77's job reply had none): true
+	// when the current attempt was granted allocated_devices whole, so no
+	// other attempt shared them while it held them (contract.SharesDevice);
+	// false when it could share them. Absent when no attempt record is known.
+	DeviceExclusive *bool      `json:"device_exclusive,omitempty"`
+	AssignedAt      *time.Time `json:"assigned_at,omitempty"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	CancelledAt     *time.Time `json:"cancelled_at,omitempty"`
 
 	StartLatencySeconds float64              `json:"start_latency_seconds"`
 	Progress            int64                `json:"progress"` // newest accepted checkpoint generation (r6.77's meaning); 0 before one
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
 	ReleaseConfirmed    bool                 `json:"release_confirmed,omitempty"`
+	Extension           *ExtensionSelection  `json:"extension,omitempty"` // the registered extension the job's attempts run, once one was granted
 
 	ExitCode       *int            `json:"exit_code,omitempty"`
 	ExecutionCause *Cause          `json:"execution_cause,omitempty"`
@@ -125,6 +131,14 @@ type ApplicationProgress struct {
 	StageIndex     *int      `json:"stage_index,omitempty"`
 	StageCount     *int      `json:"stage_count,omitempty"`
 	TotalWorkKnown bool      `json:"total_work_known"`
+}
+
+// ExtensionSelection is r6.10's and r6.77's extension: the exact
+// registered extension (name, version and digest) a job runs.
+type ExtensionSelection struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Digest  string `json:"digest"`
 }
 
 // SpecProjection marks a reply's spec as r6.77's privacy projection:

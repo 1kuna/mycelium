@@ -257,6 +257,7 @@ type kind struct {
 	ramGB   float64
 	devices []contract.Device
 	unified bool
+	sandbox []string
 }
 
 var (
@@ -288,7 +289,7 @@ func (k kind) inventory(id string) contract.Inventory {
 	}
 	return contract.Inventory{Kind: contract.MachineKind{OS: k.os, Arch: k.arch, Platforms: platforms, MemoryLayout: layout},
 		LogicalCPUs: k.cpus, RAMBytes: uint64(k.ramGB * float64(gib)), Devices: k.devices, Chassis: "server",
-		Fingerprint: "fp-" + id, Containment: "none", Role: "node"}
+		Fingerprint: "fp-" + id, Containment: "none", Role: "node", Sandbox: k.sandbox}
 }
 
 // machine is a worker double: it checks in, holds the attempts the queue
