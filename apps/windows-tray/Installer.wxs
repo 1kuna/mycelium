@@ -9,24 +9,19 @@
     <Condition Message="Mycelium needs 64-bit Windows with WSL2 support.">Installed OR VersionNT64</Condition>
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
-          <Directory Id="INSTALLDIR" Name="Mycelium">
-            <Component Id="Binaries" Guid="0D5A5717-2128-4DA9-B214-0A63F066E553" Win64="yes">
-              <File Id="Tray" Source="$(var.Stage)\Mycelium.exe" />
-              <File Id="Worker" Source="$(var.Stage)\myce.exe" />
-              <File Id="LinuxWorker" Source="$(var.Stage)\myce-linux-amd64" />
-              <RemoveFolder Id="RemoveInstallDirectory" On="uninstall" />
-              <RegistryValue Root="HKLM" Key="Software\Mycelium\App" Name="Installed"
-                             Type="integer" Value="1" KeyPath="yes" />
-            </Component>
-          </Directory>
+        <Directory Id="INSTALLDIR" Name="Mycelium">
+          <Component Id="Binaries" Guid="0D5A5717-2128-4DA9-B214-0A63F066E553" Win64="yes">
+            <File Id="Tray" Source="$(var.Stage)\Mycelium.exe" KeyPath="yes">
+              <Shortcut Id="OpenMycelium" Name="Mycelium" Directory="ProgramMenuFolder"
+                        Advertise="yes" WorkingDirectory="INSTALLDIR" />
+            </File>
+            <File Id="Worker" Source="$(var.Stage)\myce.exe" />
+            <File Id="LinuxWorker" Source="$(var.Stage)\myce-linux-amd64" />
+            <RemoveFolder Id="RemoveInstallDirectory" On="uninstall" />
+          </Component>
+        </Directory>
       </Directory>
-      <Directory Id="ProgramMenuFolder">
-        <Component Id="StartMenu" Guid="C750341F-822C-4EDC-8B97-09B2EF026B85" Win64="yes">
-          <Shortcut Id="OpenMycelium" Name="Mycelium" Target="[INSTALLDIR]Mycelium.exe" WorkingDirectory="INSTALLDIR" />
-          <RegistryValue Root="HKLM" Key="Software\Mycelium\App" Name="StartMenu"
-                         Type="integer" Value="1" KeyPath="yes" />
-        </Component>
-      </Directory>
+      <Directory Id="ProgramMenuFolder" />
     </Directory>
     <Binary Id="AccountAction" SourceFile="$(var.Stage)\myce.exe" />
     <CustomAction Id="CreateRunnerAccount" BinaryKey="AccountAction"
@@ -45,7 +40,6 @@
     </InstallExecuteSequence>
     <Feature Id="App" Title="Mycelium" Level="1">
       <ComponentRef Id="Binaries" />
-      <ComponentRef Id="StartMenu" />
     </Feature>
   </Product>
 </Wix>

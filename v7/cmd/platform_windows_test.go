@@ -95,9 +95,31 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	j, err = waitWindowsJob(ctx, c, j.ID, func(j contract.Job) bool { return j.StartedAt != nil || j.State.Terminal() })
-	if err != nil || j.StartedAt == nil || j.State.Terminal() {
-		t.Fatalf("job did not start: %s (%s) %v", j.State, j.Reason, err)
+	// The script's readiness file proves PowerShell reached the checkpoint
+	// loop, independently of when the queue receives the start report.
+	attempt := filepath.Join(trial.root, "attempts", j.ID+"-1")
+	ready := filepath.Join(attempt, "work", "checkpoint-ready")
+	ticks := time.NewTicker(50 * time.Millisecond)
+	defer ticks.Stop()
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		select {
+		case <-ticks.C:
+		case <-ctx.Done():
+			diagnose, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			state, stateErr := c.Job(diagnose, j.ID, "")
+			logs, logErr := c.Logs(diagnose, j.ID, 0)
+			stop()
+			for _, line := range logs {
+				t.Log(line.Text)
+			}
+			t.Fatalf("the checkpoint loop did not start: %s (%s), queue error %v, log error %v",
+				state.State, state.Reason, stateErr, logErr)
+		}
 	}
 	if err := tray.Close(); err != nil {
 		t.Fatal(err)
@@ -115,7 +137,6 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 		for _, line := range logs {
 			t.Log(line.Text)
 		}
-		attempt := filepath.Join(trial.root, "attempts", j.ID+"-1")
 		for _, name := range []string{filepath.Join("tmp", ".myce-stop"), filepath.Join("checkpoint", "generation.json")} {
 			_, statErr := os.Stat(filepath.Join(attempt, name))
 			t.Logf("%s exists: %v (%v)", name, statErr == nil, statErr)
@@ -134,6 +155,7 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 
 const windowsOffCheckpoint = `
 $ErrorActionPreference = 'Stop'
+[IO.File]::WriteAllText((Join-Path $PWD 'checkpoint-ready'), 'ready')
 while (!(Test-Path -LiteralPath $env:MYCE_CHECKPOINT_REQUEST_FILE)) {
     Start-Sleep -Milliseconds 50
 }
