@@ -34,8 +34,10 @@ A name that isn't registered for the project is refused at submission.
 
 T3 wakes the bound thread on the parent job's final status after all pieces
 settle. The event carries `delivery_id`, `job_id`, `key`, `status` and
-`result_reference`. Deduplicate on `delivery_id` and fetch verified output
-with `myce result JOB_ID --out DIR`. Replay with the same target and key.
+`result_reference`; a failed job adds `diagnostic_code`, `reason` and `next`.
+Deduplicate on `delivery_id`. On success, fetch verified output with
+`myce result JOB_ID --out DIR`; on failure, fix everything `reason` lists and
+resubmit with a new key and `--supersedes JOB_ID`. Replay with the same target and key.
 
 ## When delivery fails
 

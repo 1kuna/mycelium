@@ -6,7 +6,7 @@ Detail for "Declare GPU and memory needs" in [the guide](../SKILL.md#3-declare-g
 
 - **First run:** `needs.memory_gb` decides how many cards the job needs. A job that fits one card gets one card, even a busy one. Each assigned discrete card is held whole until the job has a measured peak.
 - **Later runs:** the measured peak is the charge. Measured jobs pack onto occupied cards first when their peaks fit, then onto the tightest free card.
-- **Learning:** runs of the same entry share one learned peak. When items differ in size, set `memory_class: per_item` on the entry so each item's arguments and inputs learn their own.
+- **Learning:** each frozen recipe (command, arguments, environment and inputs) learns its own peak, so each piece and each distinct input set learns separately.
 - **Cards are never stopped.** An allocation past a card fails inside your program. A failed run that went over its reservation retries with double the reservation.
 - **The unified-memory CUDA host** has no separate card pool: `memory_gb` and `host_memory_gb` land together on its RAM, and CPU jobs share what is left.
 
