@@ -41,6 +41,22 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j == nil {
 		return
 	}
+	if cause != nil {
+		var blocker, refusal string
+		switch cause.Code {
+		case "disk_headroom":
+			blocker, refusal = contract.CapacityDisk, "staging"
+		case string(contract.StopOwner):
+			blocker = contract.CapacityOwner
+		case contract.CauseMemoryOverExpected:
+			if cause.RAMAtReserve {
+				blocker = contract.CapacityMemory
+			}
+		}
+		if blocker != "" {
+			w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: blocker, Refusal: refusal})
+		}
+	}
 	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: w.now, Outcome: outcome}
 	if m := q.machines[a.Machine]; m != nil {
 		o.Platform, o.Fingerprint = m.rec.Inventory.KindFor(a.Target), m.rec.Inventory.Fingerprint

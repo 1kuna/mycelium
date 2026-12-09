@@ -7,7 +7,7 @@ from unittest.mock import patch
 from mycelium import Client
 
 REASON = "data_residency: the recordings stay on this machine"
-CASES = Path(__file__).resolve().parents[3] / "internal/myce/testdata/pin_cases.json"
+CASES = Path(__file__).with_name("fixtures") / "pin_cases.json"
 BASE = {"name": "job", "project": "test", "priority": "experiment", "resumable": True,
         "run": {"command": ["echo", "done"]}, "needs": {"memory_gb": 8, "platform": {"any": True}}}
 
@@ -39,8 +39,8 @@ class PinTests(unittest.TestCase):
         self.assertEqual(self.sent({"needs": {"gpu": {"count": 1}}, "advanced": {"pin": {"device": "7", "reason": REASON}}}),
                          {"needs": {"gpu": {"count": 1, "devices": ["7"]}}, "advanced": {"requirement_reasons": {"device": REASON}}})
 
-    def test_shared_pin_cases(self):
-        """The table the queue's TestPinCasesAgreeAcrossPaths runs; outcomes must match."""
+    def test_pin_cases(self):
+        """The pinned client validation cases retain their published outcomes."""
         raw = CASES.read_text(encoding="utf-8")
         table = json.loads(raw.replace("$R", json.loads(raw)["reason"]))
         client = Client(token="fixture")

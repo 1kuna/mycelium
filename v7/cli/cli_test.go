@@ -27,6 +27,15 @@ func succeed(f *fakeAPI, out map[string]string) func(*contract.Job) {
 	}
 }
 
+func capacityFixture(f *fakeAPI) {
+	f.health.Machines = []contract.MachineHealth{{
+		ID: "worker", Actions: []contract.HealthAction{
+			{Cause: contract.CapacityVariant, Action: "Add and test a variant targeting xpu", Jobs: 2},
+			{Cause: contract.CapacityDisk, Action: "Reduce the input size", Requests: 1},
+		},
+	}}
+}
+
 func ptr[T any](v T) *T { return &v }
 
 // Golden stdout, stderr and exit codes for every consumer and operator row
@@ -86,6 +95,9 @@ func TestCLIGolden(t *testing.T) {
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
 		{name: "status job json", args: []string{"status", "job2", "--json"}, stdout: `~"machine":"m1"`},
 		{name: "status job history", args: []string{"status", "job2", "--history"}, stdout: `~"reason":"newest entry"`},
+		{name: "health", args: []string{"health"}, setup: capacityFixture, stdout: "~Add and test a variant targeting xpu. Could admit 2 waiting jobs."},
+		{name: "health refusals", args: []string{"health"}, setup: capacityFixture, stdout: "~Could have cleared the disk check for 1 refused request."},
+		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
 		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stdout: "job4cccc succeeded\njob5dddd failed\n", stderr: "one or more jobs failed", code: 1},

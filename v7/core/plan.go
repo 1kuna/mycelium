@@ -241,8 +241,8 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 // resumes each production start window by what the job now waits on. The
 // caller holds q.mu.
 func (q *Queue) apply(p contract.Plan) error {
-	q.plan = p
-	return q.tx(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
+		recordCapacityChanges(w, q.plan, p)
 		for _, st := range p.Starts {
 			j, m := q.jobs[st.Job], q.machines[st.Machine]
 			wj := w.job(j.ID)
@@ -283,6 +283,10 @@ func (q *Queue) apply(p contract.Plan) error {
 		}
 		return nil
 	})
+	if err == nil {
+		q.plan = p
+	}
+	return err
 }
 
 // producer is the job a waiting consumer's `after:` names: one piece of a

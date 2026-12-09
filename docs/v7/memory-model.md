@@ -12,7 +12,7 @@ Rulings it follows:
 - [MY-60](../DECISIONS.md#my-60): memory v2.
 - [MY-63](../DECISIONS.md#my-63): use the memory a machine actually has free,
   as any app would; the CUDA node's 4 GB reserve stays.
-- MY-69, item 2 of [single-path](../single-path.md): "measured free memory
+- MY-69, item 2 of [the approved cut list](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/single-path.md): "measured free memory
   less the host's one reserve, against the job's learned peak".
 - MY-74 and the December 9 ruling: pack models that fit one card and shard oversized models when the command supports it.
 

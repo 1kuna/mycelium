@@ -118,17 +118,17 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &manifest) {
 		return
 	}
-	var need int64
+	var need uint64
 	for _, ref := range manifest {
 		if !validRef(ref) {
 			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file identity")
 			return
 		}
 		if ok, _ := s.present(ref.SHA256, ref.SizeBytes); !ok {
-			need += ref.SizeBytes
+			need += min(uint64(ref.SizeBytes), ^uint64(0)-need)
 		}
 	}
-	if err := s.admit(need); err != nil {
+	if err := s.admitRequest(need, "preflight"); err != nil {
 		writeFailure(w, err)
 		return
 	}

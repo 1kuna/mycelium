@@ -17,13 +17,7 @@ again.
 - **Host RAM:** physical free memory and each attempt's cgroup (Linux) or
   process-tree RSS (macOS).
 - **NVIDIA:** live dedicated memory from `nvidia-smi`.
-- **Intel XPU:** per-card VRAM counters from the optional read-only
-  [GPU telemetry broker](../deploy/gpu-telemetry/README.md) or a read-only Xe
-  kernel query. Workers with measured XPU admission sample eligible cards
-  while idle so the queue can place the first job. Missing or stale counters
-  withhold measured admission. Older kernels can censor the worker's usage
-  query, so a zero from that query leaves headroom unknown. These samples avoid
-  initializing the vendor runtime.
+- **Intel XPU:** live per-card VRAM regions queried through the Xe render node.
 - **Apple and other unified memory:** device memory counts in the host RAM
   pool.
 

@@ -163,6 +163,9 @@ func (q *Queue) prune() error {
 			break
 		}
 	}
+	if err := q.pruneCapacity(); err != nil {
+		return err
+	}
 	return q.pruneLogs(cutoff.UnixNano())
 }
 

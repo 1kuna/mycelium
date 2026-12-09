@@ -219,7 +219,7 @@ func allRoutes() []string {
 	for _, r := range []string{
 		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmitNotify, contract.RouteJob, contract.RouteJobLedger,
 		contract.RouteJobLogs, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteCancelKey,
-		contract.RouteWait, contract.RouteStatus, contract.RouteResolve, contract.RoutePortability,
+		contract.RouteWait, contract.RouteStatus, contract.RouteHealth, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
 		contract.RouteInputClaim, contract.RoutePreflight, contract.RouteResumeFile, contract.RouteCheckin, contract.RouteComplete,
 		contract.RouteCheckpoint, contract.RouteLogBatch, contract.RouteSleep, contract.RouteLeave, contract.RouteHostOff,

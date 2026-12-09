@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	missingVariant = "missing_variant"
-	restrictivePin = "restrictive_pin"
+	missingVariant = contract.CapacityVariant
+	restrictivePin = contract.CapacityPin
 	declaredMemory = "declared_memory"
 )
 
@@ -47,7 +47,11 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 			continue
 		}
 		var fits []adviceFit
+		diagnose := j.started == nil && j.v.Reason == nil && j.v.Ready
 		for _, m := range p.machines {
+			if diagnose {
+				p.capacityRoutes(j, m)
+			}
 			for _, a := range p.opportunities(j, m) {
 				key := adviceKey{a.action, a.platform, a.diskWait}
 				i := slices.IndexFunc(fits, func(f adviceFit) bool { return f.adviceKey == key })
@@ -66,6 +70,9 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 				fit.slack = min(fit.slack, a.slack)
 				if a.diskWait {
 					continue
+				}
+				if diagnose && (a.code == missingVariant || a.code == restrictivePin) {
+					p.capacity(j, m, a.code, a.action, 0)
 				}
 				if slots[m] == nil {
 					slots[m] = map[string]contract.IdleSlot{}

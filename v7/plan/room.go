@@ -58,6 +58,7 @@ type holder struct {
 	end       time.Time
 	ends      bool
 	stopping  bool
+	ramHold   int64
 	over      int64 // RAM high-water past E (R4 order)
 	pos       int
 	seq       int       // this pass's start number on the machine; 0 for a live attempt
@@ -115,6 +116,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 				if name == "ram" {
 					h.over = max(0, clampBytes(reading.HighWater[name])-int64(e))
 				}
+			}
+			if name == "ram" {
+				h.ramHold = hold
 			}
 			if pl := m.pools[name]; pl != nil {
 				pl.slack -= hold
@@ -421,6 +425,7 @@ func (p *pass) take(j *job, r *route, cards []string) *holder {
 // start number seq on its machine.
 func (r *route) holder(cards []string, start time.Time, seq int) *holder {
 	h := &holder{commit: r.need(cards), cores: r.cores, devices: cards, wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: seq}
+	h.ramHold = h.commit["ram"]
 	h.bound, h.bounded = r.upper(start)
 	return h
 }

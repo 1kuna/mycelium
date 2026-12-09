@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -598,6 +599,16 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		log.Printf("worker: sample: %v", err)
 		return
 	}
+	if s.Owner.Personal {
+		path := filepath.Join(w.cfg.Node.StateRoot, contract.LocalProcessSampleFile)
+		data, err := json.Marshal(contract.LocalProcessSample{At: s.At, Processes: s.LocalProcesses})
+		if err == nil {
+			if err := writeAtomic(path, data); err != nil {
+				_ = os.Remove(path) // never present a superseded sample as current
+			}
+		}
+	}
+	s.LocalProcesses = nil
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, f := range read {

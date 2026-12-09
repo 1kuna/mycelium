@@ -67,10 +67,6 @@ bounds; stalled transfers raise `TransferStalledError`. `APIError` keeps the
 HTTP status and body; error statuses are never retried, and unkeyed writes are
 never replayed.
 
-For several members of a shared queue, pass comma-separated origins as
-`MYCE_QUEUE` or the first argument
-([failover](../../docs/development.md#external-client-failover)).
-
 ## Installed queue authority
 
 `Client.from_installed()` uses the installation's credential and certificate
@@ -108,5 +104,5 @@ SIGINT; use it on the main thread. See the
 PYTHONPATH=clients/python/src python3 -m unittest discover -s clients/python/tests -v
 ```
 
-Tests build the Go CLI and run against a temporary `myce dev`. Without the
-`yaml` extra, only `test_yaml` skips.
+Tests build the v7 CLI and run against a temporary `myce dev`. Set
+`MYCE_TEST_CLI` to reuse a v7 binary you already built.
