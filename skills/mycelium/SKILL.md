@@ -16,6 +16,8 @@ myce run --entry report --notify TARGET
 
 An entry runs your committed `HEAD`: commit its source and lock, and ignore `.mycelium/receipts/` and your result folder. Put Mycelium flags before `--`. Write results inside the job's folder and declare them as outputs.
 
+Leave the class at its default unless the work fits another. Use `--class interactive` only for a server something uses live: a live-hardware service, or a local model server for agents. It ranks right after production and makes room by moving lower work, so batch work keeps a batch class ([classes](references/waiting.md#classes-and-preemption)).
+
 Submission checks everything it can up front and refuses with every problem it found: fix them all, then submit again. Keep the job ID and submission key. After an unconfirmed submit, rerun the same command with the same key. To rerun failed work, fix it, then pass a new `--key` and `--supersedes FAILED_JOB_ID`.
 
 [Runnable examples](references/quickstart.md). [Submit reference](references/submit.md): keys, environments, inputs, models, isolation, pieces.
@@ -23,10 +25,10 @@ Submission checks everything it can up front and refuses with every problem it f
 ## 2. Use every machine
 
 - **Accept every backend your code runs on.** `needs: {platform: [cuda, xpu, metal, cpu]}` lists them; `platform: any` means every accelerator. Read the device from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`) instead of hard-coding one. When a backend needs its own command or environment, give the entry one `variants` item per backend.
-- **Lock for every OS and architecture** (Linux x86_64 and aarch64, macOS arm64), so CPU work fits every machine.
+- **Lock for every OS and architecture** (Linux x86_64 and aarch64, macOS arm64), so CPU work fits every machine. Run Windows builds and tests through a `target: {os: windows, arch: amd64, platform: cpu}` variant; Windows PCs also take `linux/amd64` CPU and CUDA work through WSL2.
 - **Fan out.** Split independent items into `pieces:` and chain stages with `after:`. Submit all known work at once so the queue places it in parallel.
 - **Pin only for architecture or data residency.** Write it as `advanced.pin` with the reason. Delete `targets`, `allowed_machines` and `excluded_machines` that carry no such reason.
-- **Act on `variant_advice`.** While a job waits, `myce status JOB_ID` and `myce wait JOB_ID` print it when idle machines could take the job after an authoring change, such as `2 machines have unused capacity. Add and test a variant targeting xpu.` Other advice relaxes a pin or lowers an oversized memory declaration. Make the change, test it, check it with `myce spec check --resolve`, and resubmit. `myce status --sections idle` lists idle slots and marks with `opportunity: true` those a waiting job could use after such a change.
+- **Act on the advice when work waits.** `myce health` (`--json` for fields) lists each machine's idle slot-hours and the actions that would admit waiting jobs, with the count each unlocks. `myce status JOB_ID` and `myce wait JOB_ID` print a job's `variant_advice`, such as `2 machines have unused capacity. Add and test a variant targeting xpu.` For your own jobs, add the variant, relax the pin or declare the real peak; test the change, check it with `myce spec check --resolve`, and resubmit. Actions for a machine's owner or operator (switch lending on, free memory or disk) go to them.
 
 Before submitting, see where an entry can run and smoke-test its frozen source locally:
 
@@ -40,11 +42,12 @@ myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import
 
 ## 3. Declare GPU and memory needs
 
-Mycelium measures every run's peak and sizes later runs of the same frozen recipe (command, environment and inputs) from it. Declarations size only a recipe's first run, so declare the real peak and never pad it: an inflated figure keeps the job off machines it fits. Take it from a finished job's `memory_attempts[].memory_peak` (`pools_gb` per pool; `combined_host_gb` on unified memory).
+Mycelium measures every run's peak and sizes later runs of the same frozen recipe (command, environment and inputs) from it. Pieces of one job share their base recipe, so the first piece to finish sizes its siblings. Declarations size only the first run, so declare the real peak and never pad it: an inflated figure keeps the job off machines it fits. Take it from a finished job's `memory_attempts[].memory_peak` (`pools_gb` per pool; `combined_host_gb` on unified memory).
 
 - `needs.memory_gb` is the job's total GPU memory peak, or its RAM peak for CPU work. `needs.host_memory_gb` is host RAM beside a GPU.
 - `min_device_memory_gb`, `min_host_memory_gb` and `min_cpu_cores` are hard floors. Leave them out unless the job cannot run below them.
-- **Fit one card, then batch.** A job that fits one card gets one card, and measured jobs pack onto cards already in use when their peaks fit. Each job loads its own copy of a model, so push many requests through one loaded model inside one job.
+- **Fit one card, then batch.** A job that fits one card gets one card, and shareable jobs pack onto cards already in use when their peaks fit. Each job loads its own copy of a model, so push many requests through one loaded model inside one job.
+- **Share cards.** `advanced.exclusive: device` holds whole cards that nothing joins; request it only when the work truly needs a card alone.
 - **Shard only a model too big for any single card.** Set `needs.gpu.shardable: true`, declare the whole footprint as `memory_gb`, and split the work across the `MYCE_GPU_COUNT` devices you are given. Mycelium picks the fewest cards on one host that hold it.
 - **On the unified-memory CUDA host**, GPU and host memory are one RAM pool, so `memory_gb` plus `host_memory_gb` must fit in it.
 
@@ -52,7 +55,7 @@ Mycelium measures every run's peak and sizes later runs of the same frozen recip
 
 ## 4. Save progress
 
-Machines leave and memory stops move jobs; a job without a checkpoint then starts over. Higher tiers also move checkpointed work to make room, so a resumable job reaches more capacity.
+Machines leave and memory stops move jobs; a job without a checkpoint then starts over. Personal Macs and Windows PCs lend only while their owner switches them On, and switching Off moves their jobs. Higher tiers move checkpointed work to make room, and only movable or time-bounded work backfills room a higher-ranked job is waiting for, so a resumable job with an `advanced.wall_time` reaches more capacity.
 
 ```sh
 myce init --resumable --entry train --output metrics.json -- python train.py
@@ -70,7 +73,7 @@ Submit with `--notify TARGET` and hand back the job IDs; the completion is your 
 
 A waiting job is alive and needs no resubmit; anything you must fix ends the job `failed` instead.
 
-- **Owner `mycelium`:** wait, and act on any `variant_advice` meanwhile.
+- **Owner `mycelium`:** wait, and act on any `variant_advice` or `myce health` action for your job meanwhile.
 - **Owner `you`:** do `hold.next`. `cant_run_anywhere` means every machine rules the job out: add a variant or drop a requirement.
 - **A memory stop** (`execution_cause.code: memory_over_expected`) is a move, not a failure. The job keeps its ID, spends no retry and requeues with a larger reservation, which Mycelium raises itself. `execution_cause.reason` names the pool and the bytes.
 - **A refused launch** ends its log with `mycelium: launch refused (CODE): ERROR` (`myce logs JOB_ID`). A machine-side cause retries elsewhere; a cause in your job (a missing save, input, lock or working folder) fails the job.
@@ -85,4 +88,4 @@ A waiting job is alive and needs no resubmit; anything you must fix ends the job
 
 `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and `myce cancel --wait JOB_ID` all keep the job ID ([job control](references/control.md)). [Execution features](references/execution.md) covers ephemeral worker data and deletion receipts, progress files and extension checks. Keep the fleet credential private. Report bugs with expected and observed behaviour, release, job ID and attempt.
 
-To enroll a personal Mac, use `myce invite --app` with the signed [menu-bar app](https://github.com/1kuna/mycelium/tree/main/apps/macos-menubar). It joins Off. Its switch uses the normal leave path when you switch it back Off.
+To enroll a personal Mac, use `myce invite --app` with the signed [menu-bar app](https://github.com/1kuna/mycelium/tree/main/apps/macos-menubar); Windows uses the [tray app](https://github.com/1kuna/mycelium/tree/main/apps/windows-tray). Both join Off.
