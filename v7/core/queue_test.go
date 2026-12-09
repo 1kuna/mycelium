@@ -659,6 +659,11 @@ func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
 	s.SubmissionKey = "k"
 	j := e.submit(s)
 	r := e.start("m1", "s1")
+	// Loading live state can take longer than the entire restart grace.
+	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
+		e.clock.Advance(e.cfg.RestartGrace)
+		return cpuVariants(s, ext)
+	}
 	e.reopen() // the queue process stopped mid-flight
 	if v, _ := e.q.View(e.ctx); len(v.Machines) != 1 || v.Machines[0].Silent {
 		t.Fatalf("machine silent before the restart grace: %+v", v.Machines) // seen live: alerts for every machine
@@ -695,6 +700,60 @@ func TestSecondWorkerOnOneMachineIsRefused(t *testing.T) {
 	inv := inventory
 	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", Inventory: &inv}); code(err) != "machine_session_conflict" {
 		t.Fatalf("second worker: %v", err)
+	}
+}
+
+// cancelledAtLock models a request that reaches the queue, then expires
+// before the writer can reconcile it.
+type cancelledAtLock struct {
+	context.Context
+	checked bool
+}
+
+func (c *cancelledAtLock) Err() error {
+	if c.checked {
+		return context.Canceled
+	}
+	c.checked = true
+	return nil
+}
+
+func TestCancelledCheckinProtectsOnlyItsArrivalWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name, session, previous string
+		protects                bool
+	}{
+		{name: "bound", session: "s1", protects: true},
+		{name: "successor", session: "s2", previous: "s1", protects: true},
+		{name: "unrelated", session: "s2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			j := e.submit(spec("x"))
+			ref := e.start("m1", "s1")
+			e.checkin("m1", "s1", running(ref))
+			m := e.q.machines["m1"]
+			lastSeen, allowance := m.lastSeen, m.allowance()
+			e.clock.Advance(allowance - time.Second)
+			arrival := e.clock.Now()
+			c := contract.Checkin{Machine: "m1", Session: tc.session, PreviousSession: tc.previous, Attempts: []contract.AttemptReport{running(ref)}}
+			if _, err := e.q.Checkin(&cancelledAtLock{Context: e.ctx}, c); !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled check-in returned %v", err)
+			}
+			if !m.lastSeen.Equal(lastSeen) || m.rec.Session != "s1" {
+				t.Fatal("cancelled check-in changed the accepted report or custody")
+			}
+			e.clock.Advance(2 * time.Second)
+			e.tick()
+			if got := e.job(j.ID); (got.State == contract.StateRunning) != tc.protects {
+				t.Fatalf("state %s at the accepted report's deadline", got.State)
+			}
+			e.clock.Advance(arrival.Add(allowance).Sub(e.clock.Now()) + time.Second)
+			e.tick()
+			if got := e.job(j.ID); got.Losses != 1 {
+				t.Fatalf("losses after contact expired: %d", got.Losses)
+			}
+		})
 	}
 }
 

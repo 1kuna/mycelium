@@ -79,6 +79,11 @@ type Queue struct {
 	sweep        sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore  time.Time         // index cutoff of the active sweep
 
+	// Check-in arrivals must be recorded even when the queue writer stalls.
+	// contactMu protects only this in-memory registry and never acquires mu.
+	contactMu sync.Mutex
+	contacts  map[string]machineContact
+
 	planMu   sync.Mutex // one plan pass at a time
 	dirty    bool
 	planning bool
@@ -130,7 +135,7 @@ func Open(cfg Config) (*Queue, error) {
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
-		subs: map[*subscriber]bool{}, openedAt: cfg.Clock.Now(),
+		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
 	if err := q.load(); err != nil {
 		db.Close()
@@ -142,7 +147,16 @@ func Open(cfg Config) (*Queue, error) {
 		q.Close()
 		return nil, err
 	}
+	q.openedAt = q.clock.Now()
 	return q, nil
+}
+
+// StartServing starts the restart grace after preparing the listeners and
+// release, so startup I/O cannot spend a worker's opportunity to report.
+func (q *Queue) StartServing() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.openedAt = q.clock.Now()
 }
 
 // resolveOpened decides every waiting consumer as the queue opens. A stage
@@ -240,6 +254,7 @@ func (q *Queue) load() error {
 				return err
 			}
 			q.machines[m.rec.ID] = m
+			q.bindContact(&m.rec)
 			return nil
 		}); err != nil {
 			return err
@@ -524,6 +539,7 @@ func (w *txn) commit() error {
 		} else {
 			q.machines[id] = &machine{rec: *m}
 		}
+		q.bindContact(m)
 	}
 	q.obs = append(q.obs, w.obs...)
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {
