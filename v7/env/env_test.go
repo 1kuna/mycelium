@@ -128,13 +128,31 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 		files[n], _ = os.ReadFile(filepath.Join(src, n))
 	}
 	c, r, _ := newCache(t)
-	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{LockFile: "uv.lock", Python: version, Files: files}, Logs: &bytes.Buffer{}}
+	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{
+		LockFile: "uv.lock", Python: version, Files: files,
+		Build: []string{"/bin/sh", "-c", `printf '#!/bin/sh\nexec "%s" -c "print(42)"\n' "$PWD/venv/bin/python" > venv/bin/fixture && chmod +x venv/bin/fixture`},
+	}, Logs: &bytes.Buffer{}}
+	key := RecipeKey(req.Recipe)
+	legacy := filepath.Join(c.root, "envs", key)
+	if err := os.MkdirAll(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := json.Marshal(marker{Key: key})
+	if err := os.WriteFile(filepath.Join(legacy, markerFile), old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(c.Ready(contract.Inventory{}), key) {
+		t.Fatal("relocated cache was advertised ready")
+	}
 	act, err := c.Prepare(t.Context(), req)
 	if err != nil {
 		t.Fatal(err, req.Logs)
 	}
 	if _, err := os.Stat(filepath.Join(act.Dir, "venv", "bin", "python")); err != nil || !strings.HasPrefix(act.Env["PATH"], filepath.Join(act.Dir, "venv", "bin")) {
 		t.Fatalf("activation %+v: %v", act, err)
+	}
+	if got := run(t, src, filepath.Join(act.Dir, "venv", "bin", "fixture")); got != "42" {
+		t.Fatalf("wrapper output %q, want 42", got)
 	}
 	for _, s := range r.started() {
 		if _, ok := s.Env["MYCE_TOKEN"]; ok || len(s.Devices) > 0 {
@@ -156,6 +174,9 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	}
 	if err := c.Remove(t.Context(), act.Key); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(legacy, markerFile)); err != nil {
+		t.Fatalf("legacy environment was touched: %v", err)
 	}
 	if slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
 		t.Fatal("evicted environment still ready")

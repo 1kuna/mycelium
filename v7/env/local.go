@@ -39,8 +39,12 @@ func ReadFolder(folder string) (contract.Extension, error) {
 // environment cache at root (a worker's CacheRoot/environments) for
 // platform, on device for an accelerator (its ID, such as xpu:0).
 func Qualified(root, digest, platform, device string) bool {
-	records, _ := filepath.Glob(filepath.Join(root, "envs", "*", ".myce-checks", "*.json"))
+	records, _ := filepath.Glob(filepath.Join(root, envsDir, "*", ".myce-checks", "*.json"))
 	for _, f := range records {
+		dir := filepath.Dir(filepath.Dir(f))
+		if m, err := readMarker(dir); err != nil || m.Key != filepath.Base(dir) {
+			continue
+		}
 		var c check
 		if b, err := os.ReadFile(f); err != nil || json.Unmarshal(b, &c) != nil || c.Extension != digest {
 			continue

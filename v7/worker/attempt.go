@@ -38,6 +38,7 @@ type attempt struct {
 	pubStop context.CancelFunc
 	pubDone chan struct{}
 	spool   *spool
+	envKey  string // hold acquired by this worker process
 
 	// Guarded by worker.mu.
 	rec         record
@@ -250,11 +251,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			}
 			return w.refuse(a, causeOf(err, "environment_failed"), err)
 		}
-		w.mu.Lock()
 		if req.PrivateRoot == "" {
-			a.rec.EnvKey = act.Key
+			a.envKey = act.Key
 		}
-		w.mu.Unlock()
 		if l.CheckOnly {
 			return w.checked(a, began, nil)
 		}
@@ -886,8 +885,8 @@ func (w *worker) end(a *attempt) {
 	if err := removeRecord(w.cfg.Node.StateRoot, a.ref); err != nil {
 		log.Printf("worker: %v: custody record: %v", a.ref, err)
 	}
-	if a.rec.EnvKey != "" {
-		w.cfg.Envs.Release(a.rec.EnvKey)
+	if a.envKey != "" {
+		w.cfg.Envs.Release(a.envKey)
 	}
 	w.mu.Lock()
 	if a.keepReport {
