@@ -229,6 +229,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		out.Cancellation = &c
 	}
 	out.PriorityPolicy = q.tier(j.Spec)
+	if e := q.extensionFor(j.Spec); e != nil && j.Attempt > 0 {
+		out.Extension = &contract.ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}
+	}
 	var cur *store.Attempt
 	for _, a := range q.attempts {
 		if a.Ref.Job != j.ID {
@@ -307,6 +310,10 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
 	out.AssignedAt, out.StartedAt = tptr(cur.GrantedAt), cur.StartedAt
 	out.ReleaseConfirmed = cur.Released
+	if cur.Machine != "" { // a grant; an imported row records only kept files
+		whole := cur.Whole
+		out.DeviceExclusive = &whole
+	}
 	if cur.StartedAt != nil {
 		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
 	}

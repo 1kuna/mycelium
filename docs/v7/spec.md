@@ -471,7 +471,13 @@ status codes and error codes. Specifics a writer can miss:
   and `spec_projection.omitted` listing every path it never carries
   (`contract.SpecOmitted`: the command, arguments, environment, execution
   form, sidecars, files and inputs among them). A fan-out piece names its
-  key in `batch.pieces`.
+  key in `batch.pieces`. Execution facts for the exact current attempt:
+  `attempt`, `release_confirmed` (r6.10/r6.77: true only when that attempt's
+  release is proven), `extension` `{name, version, digest}` (r6.10/r6.77:
+  the registered extension it runs) and `allocated_devices`, plus v7's own
+  `device_exclusive` (r6.77's job reply had no such read): true when the
+  attempt was granted its devices whole, so no other attempt shared them,
+  false when it could share them, absent when no attempt was granted.
 - `POST /api/wait`: up to 256 IDs; long-polls up to `seconds` and returns as
   soon as any job's revision passes its `after` value.
 - Cancel replies follow `docs/schemas/cancel-ack-v1.schema.json`; ledger pages

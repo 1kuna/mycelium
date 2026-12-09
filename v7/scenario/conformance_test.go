@@ -222,7 +222,42 @@ func TestJobRepliesSatisfyPinnedSchemas(t *testing.T) {
 		}
 		s := contract.Spec{Name: "fixture@1", Project: "proj", Extension: "fixture@1", SubmissionKey: "ext-1"}
 		j := f.conform(pinned.Job, "extension submit", f.raw("POST", "/api/jobs", s))
-		f.conformJob("extension job", j["id"].(string))
+		id := j["id"].(string)
+		f.conformJob("extension job", id)
+		// A release canary reads, for the exact current attempt, the
+		// extension it ran, its release and whether it held its device alone.
+		m := f.join(kind{name: "here", os: runtime.GOOS, arch: runtime.GOARCH, cpus: 8, ramGB: 32, sandbox: []string{"landlock"}}, "here-a")
+		f.until("extension job runs", m.runsAny(id))
+		running := f.conformJob("running extension job", id)
+		if running["release_confirmed"] != nil || running["device_exclusive"] != false {
+			t.Errorf("running: release_confirmed %v device_exclusive %v, want unreleased and shared", running["release_confirmed"], running["device_exclusive"])
+		}
+		m.exit(id, 0, nil)
+		f.until("extension job succeeds", f.is(id, contract.StateSucceeded))
+		done := f.conformJob("succeeded extension job", id)
+		ext, _ := done["extension"].(map[string]any)
+		if want := reg(f).Digest; ext["name"] != "fixture" || ext["version"] != "1" || ext["digest"] != want {
+			t.Errorf("extension %v, want fixture@1 digest %s", done["extension"], want)
+		}
+		if done["release_confirmed"] != true || done["attempt"] != 1.0 || done["device_exclusive"] != false {
+			t.Errorf("succeeded: release_confirmed %v attempt %v device_exclusive %v", done["release_confirmed"], done["attempt"], done["device_exclusive"])
+		}
+	})
+
+	t.Run("exclusive device job", func(t *testing.T) {
+		f := newFleet(t, smallGPU)
+		m := f.machine("small-gpu-a")
+		s := gpu("alone", 4)
+		s.Advanced = &contract.Advanced{Exclusive: "device"}
+		id := f.submit(sized(s, 4)).ID
+		f.until("it runs", m.runsAny(id))
+		m.exit(id, 0, nil)
+		f.until("it succeeds", f.is(id, contract.StateSucceeded))
+		done := f.conformJob("succeeded exclusive job", id)
+		if done["device_exclusive"] != true || done["release_confirmed"] != true || len(done["allocated_devices"].([]any)) != 1 {
+			t.Errorf("device_exclusive %v release_confirmed %v allocated_devices %v, want the card held alone and released",
+				done["device_exclusive"], done["release_confirmed"], done["allocated_devices"])
+		}
 	})
 
 	t.Run("status jobs page", func(t *testing.T) {
@@ -343,6 +378,16 @@ func wantResults(t *testing.T, parent map[string]any, want map[string]string) {
 			t.Errorf("fan_out.results[%s] has no output_refs: %v", key, r)
 		}
 	}
+}
+
+// reg is the fixture extension as the queue registered it.
+func reg(f *fleet) contract.Extension {
+	f.t.Helper()
+	e, err := f.node.Queue.Extension(f.ctx, "fixture@1")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return e
 }
 
 // fixtureExtension is a registrable extension with one CPU variant on this

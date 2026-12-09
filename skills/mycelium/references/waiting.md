@@ -104,6 +104,13 @@ For isolated validation of one card, submit the job with
 class: it starts on a card nobody else holds, and nothing joins it. For a
 check that needs a whole host, use `myce extension check --reserve`.
 
+To prove what an accepted attempt ran, read the job reply
+(`myce status --json JOB`, or the client's job GET): `attempt` is the
+attempt it describes, `release_confirmed: true` proves that attempt released
+its machine (absent is not proof), `extension.digest` (with `name` and
+`version`) is the registered extension it ran, and `device_exclusive: true`
+with `allocated_devices` shows it held those devices alone.
+
 Read `idle.slots` from `myce status --sections idle --json` for the last
 seven days' hours and recorded wait reasons for each accelerator and CPU pool,
 and `non_production_gpu_busy_share` for how busy the accelerators were outside
