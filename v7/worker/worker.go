@@ -116,6 +116,10 @@ type worker struct {
 	saved       bool   // this session is on disk for the next worker process
 	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
 	upgraded    bool
+	// startMu is held across Runner.Start; reexec, set under it once the
+	// binary is replaced, keeps any further start from beginning.
+	startMu     sync.Mutex
+	reexec      bool
 	left        bool // the queue says this machine is leaving, and it holds no attempt
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
@@ -440,6 +444,9 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 		}
 		return
 	}
+	w.startMu.Lock()
+	w.reexec = true
+	w.startMu.Unlock()
 	w.upgraded = true
 }
 

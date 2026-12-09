@@ -717,8 +717,11 @@ carries directives. There is no launch-authorization round trip:
    cleans N and stops reporting it.
 5. A worker restart creates a new session. Its first check-in sends
    `previous_session` and the attempts it adopted (`runtime.Adopt` of each
-   custody record); the queue rebinds those still current and lists the rest
-   in `Stale`.
+   custody record) or launches again (a record whose command never started:
+   granted, staging or preparing); the queue rebinds those still current and
+   lists the rest in `Stale`. A grant no report ever named is rebound and its
+   start sent again: it may have been committed while the old process
+   re-executed. An upgrade re-executes only between `Runner.Start` calls.
 6. Local bookkeeping never decides a result. A file the worker or the
    runtime can't write on its own disk (custody, the exit record, the log
    cursor, a checkpoint's acknowledgement) costs at most that record: a
@@ -1002,7 +1005,8 @@ cooperative), final checkpoint publication after exit, owner freeze and thaw
 stop an attempt over its E while the pool is below keep, at once, from the
 worker's own sample. Wall time. Recovery: on start, read custody records,
 `Runner.Adopt` their trees (a gone tree ends with its recorded exit, or
-`exit_unknown`), report them with `previous_session`, clean the rest, and
+`exit_unknown`), launch again each one whose command never started, report
+them with `previous_session`, clean the rest, and
 remove attempt folders no record names (§4.4 step 6). Offline operation: keep running, buffer logs and results,
 start nothing new. The machine's measured staging rate, interruption rate
 and check-in timing go into its reports.
