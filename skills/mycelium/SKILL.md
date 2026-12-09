@@ -27,6 +27,13 @@ Choose the [job class](references/waiting.md#classes-and-preemption) for the wor
 
 Declare genuine requirements so Mycelium can place the job. Use native commands, relative paths, compatible locks and all backends the code supports. Leave memory and CPU sizes to measurement. Declare a minimum only for a hard requirement. Pin only for a concrete architecture or data-residency constraint, with a reason.
 
+A GPU job gets one card. A request for more returns `gpu_count_unsupported`.
+The first run holds its discrete card whole and later runs can share based
+on measured peaks. Unified machines charge device and host needs to one RAM
+pool. Memory stops require RAM at or below its reserve or OS memory pressure.
+An immediate stop requires the attempt to exceed its expected RAM peak.
+XPU work receives SIGTERM.
+
 CUDA jobs receive integer ordinals in `CUDA_VISIBLE_DEVICES` with `CUDA_DEVICE_ORDER=PCI_BUS_ID`. The ordinals refer to the job’s device view, so a single assigned GPU under native device-node isolation has mask `0`. Let Mycelium set both variables.
 
 `needs.min_device_memory_gb` is a hard minimum for the card a job gets. Leave it out unless the model can't run on a smaller card. Until a run is measured, a GPU job holds its discrete card whole, and `memory_gb` sizes only a unified-memory host's first run, where it adds to `host_memory_gb` in the one shared pool. Measured peaks size every later run. A job that outgrows its expected peak while the machine is short of memory is stopped and retried at double. `execution_cause.reason` names the pool and the bytes. A llama.cpp server as a sidecar of a job on one XPU card:

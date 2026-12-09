@@ -77,7 +77,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-			StartedAt: a.GrantedAt, Stopping: a.Stop != nil || a.EndedAt != nil, Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+			StartedAt: a.GrantedAt, Stopping: q.stopping(a), Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
 		if a.Stop != nil {
 			ra.StopAt = a.Stop.At
 		}

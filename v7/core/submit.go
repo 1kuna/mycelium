@@ -507,8 +507,13 @@ func validate(s contract.Spec) error {
 	if p.Any && len(p.Required) > 0 || len(p.Required) > 0 && len(p.Preferred) > 0 {
 		return fieldErr("job_platform_invalid", "needs.platform", "needs.platform takes one of a platform, required, preferred or any")
 	}
-	if g := s.Needs.GPU; g != nil && g.Count != nil && *g.Count > 1 {
-		return fieldErr("gpu_count_unsupported", "needs.gpu.count", "omit needs.gpu.count: state memory_gb, and work no single card holds gets several cards of one host")
+	if g := s.Needs.GPU; g != nil {
+		switch {
+		case len(g.Devices) > 1:
+			return fieldErr("gpu_count_unsupported", "needs.gpu.devices", "each job can request one GPU")
+		case g.Count != nil && *g.Count > 1:
+			return fieldErr("gpu_count_unsupported", "needs.gpu.count", "each job can request one GPU")
+		}
 	}
 	if s.AllowCPUFallback && (extension || s.Needs.MinDeviceMemoryGB > 0 || s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0) {
 		return fieldErr("job_placement_invalid", "allow_cpu_fallback", "allow_cpu_fallback applies to plain commands without a device minimum or device pin")

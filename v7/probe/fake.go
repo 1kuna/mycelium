@@ -65,15 +65,11 @@ func (f *FakeProber) Memory(ctx context.Context, attempts []contract.Process) (c
 }
 
 // Sample reports the fake pools less the attempts' real footprints.
-func (f *FakeProber) Sample(_ context.Context, attempts []contract.Process) (contract.Sample, error) {
+func (f *FakeProber) Sample(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	s := contract.Sample{At: time.Now(), FreeCPUs: float64(f.inv.LogicalCPUs)}
 	used := map[string]uint64{}
-	for _, a := range attempts {
-		r, err := a.Reading()
-		if err != nil {
-			r.Clean = false
-		}
-		s.Attempts = append(s.Attempts, r)
+	s.Attempts = runtime.Readings(ctx, attempts)
+	for _, r := range s.Attempts {
 		for pool, b := range r.Footprint {
 			used[pool] += b
 		}

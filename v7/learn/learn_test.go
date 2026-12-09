@@ -24,7 +24,7 @@ func machine(id, fingerprint string) contract.MachineView {
 		Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "cuda"}, MemoryLayout: "discrete"},
 		LogicalCPUs: 16, RAMBytes: 64 * gb, Fingerprint: fingerprint,
 		Devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 24 * gb}}},
-		Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gb, KeepBytes: 4 * gb, FreeBytes: 60 * gb}, {Name: "cuda:0", CapacityBytes: 24 * gb, FreeBytes: 24 * gb}}}}
+		Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 * gb, ReserveBytes: 4 * gb, FreeBytes: 64 * gb}, {Name: "cuda:0", CapacityBytes: 24 * gb, FreeBytes: 24 * gb}}}}
 }
 
 // obs is the k-th observation of work w on machine m.
@@ -154,11 +154,11 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 		t.Fatalf("raised %d, want 24", e/gb)
 	}
 	small := machine("a", "fp1")
-	small.Sample.Pools[0].CapacityBytes, small.Sample.Pools[0].FreeBytes = 20*gb, 16*gb // reach 16: the capped raise still beats 12
+	small.Sample.Pools[0].CapacityBytes, small.Sample.Pools[0].FreeBytes = 20*gb, 20*gb // reach 16: the capped raise still beats 12
 	if e := host(series, small); e != 16*gb {
 		t.Fatalf("capped %d, want 16", e/gb)
 	}
-	small.Sample.Pools[0].CapacityBytes, small.Sample.Pools[0].FreeBytes = 16*gb, 12*gb // reach 12: no better than what ended it
+	small.Sample.Pools[0].CapacityBytes, small.Sample.Pools[0].FreeBytes = 16*gb, 16*gb // reach 12: no better than what ended it
 	if e := host(series, small); e != 24*gb {
 		t.Fatalf("uncapped %d, want 24 so the machine is too small", e/gb)
 	}
@@ -169,6 +169,19 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	series = append(series, peak(4, 11*gb, contract.PoolPeak{Clean: true}))
 	if e := host(series, m); e != 11*gb {
 		t.Fatalf("recovered %d, want 11", e/gb)
+	}
+	acceptedOver := peak(5, 13*gb, contract.PoolPeak{Clean: true, OverE: true})
+	acceptedOver.Outcome = contract.OutcomeAccepted
+	if e := host(append(series, acceptedOver), m); e != 13*gb {
+		t.Fatalf("accepted overshoot taught %d GiB; want measured 13", e/gb)
+	}
+	cardFailure := peak(6, 0, contract.PoolPeak{OverE: true})
+	cardFailure.Peaks = map[string]contract.PoolPeak{"card": {Bytes: 17*gb + gb/2, Expected: 16 * gb, OverE: true}}
+	card := contract.Variant{Target: contract.ExecutionTarget{Platform: "cuda"}, Cards: 1}
+	cardFailure.Variant = contract.VariantKeyOn(card, m.Inventory.Kind)
+	m.Inventory.Devices[0].MemoryBytes = 32 * gb
+	if e := Build([]contract.Observation{cardFailure}, t0.Add(time.Hour)).Estimate("", "w", card, m).PeakCard; e != 32*gb {
+		t.Fatalf("failed card overshoot taught %d GiB; want doubled and capped at 32", e/gb)
 	}
 	dirty := []contract.Observation{peak(0, 30*gb, contract.PoolPeak{})}
 	if e := host(dirty, m); e != 2*gb {
@@ -188,7 +201,7 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	// programs hold 40 GiB, a first run takes the 20 GiB still free, so it
 	// can start (a capacity-sized E would wait on them forever).
 	busy := machine("a", "fp1")
-	busy.Sample.Pools[0].FreeBytes = 20 * gb
+	busy.Sample.Pools[0].FreeBytes = 24 * gb
 	if e := Build(nil, t0).Estimate("", "w", untyped, busy).PeakHost; e != 20*gb {
 		t.Fatalf("first run on a busy machine %d GiB, want 20", e/gb)
 	}

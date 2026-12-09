@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -172,23 +173,62 @@ func TestMemory(t *testing.T) {
 	// A memory stop is a move (spec §2.5): the job retries, at the doubled
 	// E (R5), and keeps the stop's reason. The unified host's job failed
 	// at 84.39 GiB against its 84 GiB instead of retrying.
-	t.Run("a stop over the expected peak retries the job at double", func(t *testing.T) {
-		f := newFleet(t, largeGPU)
-		m := f.machine("large-gpu-a")
-		first := f.submit(sized(command("grow", "y"), 10))
+	t.Run("a unified device and host share one reservation through a memory move", func(t *testing.T) {
+		f := newFleet(t, macGPU)
+		m := f.machine("mac-a")
+		m.reserve = 4 * gib
+		s := sized(command("grow", "y"), 2)
+		s.Needs.Platform = contract.Platform{Required: []string{"metal"}}
+		s.Needs.MemoryGB = 8
+		first := f.submit(s)
 		f.until("first runs", m.runsAny(first.ID))
 		a := m.attempt(first.ID)
+		if a.launch.Expected["ram"] != 10*gib || len(a.launch.Expected) != 1 {
+			t.Fatalf("unified expected footprint %+v", a.launch.Expected)
+		}
+		a.foot = 12 * gib
+		m.ownerRAM = 31 * gib
+		f.step()
+		f.step()
+		if a.stop != nil {
+			t.Fatalf("unified RAM with 21 GiB free stopped: %+v", a.stop)
+		}
+		m.ownerRAM = 48 * gib
+		f.until("unified RAM reached its reserve", func() bool { return a.stop != nil })
+		if a.stop.Cause != contract.StopMemory {
+			t.Fatalf("stop at the RAM reserve: %+v", a.stop)
+		}
+		m.ownerRAM = 0
 		code := 137
-		why := "unified memory: footprint 12.00 GiB over its expected 10.00 GiB while the pool was below its keep of 4.00 GiB (capacity 96.00 GiB)"
+		why := "unified memory: footprint 12.00 GiB over its expected 10.00 GiB (free 4.00 GiB, reserve 4.00 GiB, OS pressure false)"
 		f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true,
 			Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: why},
-			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 * gib, Clean: true, OverE: true}}})
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 * gib, Expected: 10 * gib, Clean: true, OverE: true}}})
 		f.until("the job retries", func() bool { b := m.attempt(first.ID); return b != nil && b.ref.Attempt == 2 && m.runs(first.ID) })
 		if e := m.attempt(first.ID).launch.Expected["ram"]; e < 24*gib {
 			t.Fatalf("expected %d GiB after a stop over E at 12", e/gib)
 		}
 		if j := f.job(first.ID); j.State.Terminal() || j.ExecutionCause == nil || j.ExecutionCause.Reason != why {
 			t.Fatalf("job %s cause %+v", j.State, j.ExecutionCause)
+		}
+	})
+	t.Run("a device minimum that exceeds one card fits on unified RAM", func(t *testing.T) {
+		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
+			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
+		discrete := twoGPU
+		discrete.devices = slices.Clone(discrete.devices)
+		for i := range discrete.devices {
+			discrete.devices[i].MemoryBytes = 32 * gib
+		}
+		f := newFleet(t, discrete, unified)
+		m := f.machine("unified-b")
+		s := gpu("large", 40)
+		s.Needs.MinDeviceMemoryGB, s.Needs.HostMemoryGB = 40, 8
+		j := f.submit(s)
+		f.until("starts on unified", m.runsAny(j.ID))
+		l := m.attempt(j.ID).launch
+		if len(l.Devices) != 1 || len(l.Expected) != 1 || l.Expected["ram"] != 48*gib {
+			t.Fatalf("unified launch: devices %v, expected %v", l.Devices, l.Expected)
 		}
 	})
 }
@@ -296,6 +336,7 @@ func TestAdmission(t *testing.T) {
 		{`{` + base + `,"advanced":{"pin":{"host":"h","reason":"because"}}}`, "job_placement_invalid"},
 		{`{"name":"x","project":"proj","run":{"command":[]},"needs":{"platform":{"required":["cpu"]},"memory_gb":0}}`, "job_execution_invalid"},
 		{`{"name":"x","project":"proj","run":{"command":["x"]},"needs":{"platform":{"required":["cuda"]},"memory_gb":4,"gpu":{"count":2}}}`, "gpu_count_unsupported"},
+		{`{"name":"x","project":"proj","run":{"command":["x"]},"needs":{"platform":{"required":["cuda"]},"memory_gb":4,"gpu":{"devices":["cuda:0","cuda:1"]}}}`, "gpu_count_unsupported"},
 		{`{` + base + `,"submission_key":"has space"}`, contract.CodeSubmissionInvalid},
 		{`{` + base + `,"advanced":{"exclusive":"host"}}`, "job_spec_invalid"},
 	} {

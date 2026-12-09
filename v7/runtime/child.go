@@ -123,6 +123,9 @@ func supervise(path string) int {
 	if err != nil {
 		return fault(err)
 	}
+	if err := setOOMScore(p.OOMScoreAdj); err != nil {
+		return fault(fmt.Errorf("set oom_score_adj: %w", err))
+	}
 	// The record's room is taken before the job runs, so a job that fills
 	// the disk can't take it: the exit is later written over it in place.
 	if record, err = reserveRecord(exitPath(p.Dirs.Root)); err != nil {
@@ -313,6 +316,20 @@ func launch(path string) (int, error) {
 			syscall.Kill(-r.cmd.Process.Pid, sig)
 		}
 	}
+	cooperative := p.hasDevice("xpu")
+	waitAll := func() {
+		for _, r := range started {
+			<-r.done
+		}
+	}
+	endAll := func() {
+		if cooperative {
+			stopAll(syscall.SIGTERM)
+			waitAll()
+		} else {
+			stopAll(syscall.SIGKILL)
+		}
+	}
 	eof := make(chan struct{})
 	terms := make(chan struct{}, 1)
 	go func() {
@@ -329,7 +346,7 @@ func launch(path string) (int, error) {
 	}()
 	fail := func(fault, cause string) (int, error) {
 		fmt.Fprintln(os.Stdout, "mycelium:", cause)
-		stopAll(syscall.SIGKILL)
+		endAll()
 		return report(launchStatus{Code: 125, Cause: cause, Fault: fault})
 	}
 
@@ -339,7 +356,7 @@ func launch(path string) (int, error) {
 			return fail(faultSidecar, fmt.Sprintf("sidecar %s did not start: %v", m.Name, err))
 		}
 		if m.Ready != "" {
-			if cause := awaitReady(m, r.done, eof); cause != "" {
+			if cause := awaitReady(m, r.done, eof, terms); cause != "" {
 				return fail(faultSidecar, cause)
 			}
 		}
@@ -371,27 +388,41 @@ func launch(path string) (int, error) {
 		case <-main.done:
 			waiting = false
 		case <-terms:
-			syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+			if cooperative {
+				stopAll(syscall.SIGTERM)
+			} else {
+				syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
+			}
 		case c := <-sidecarExit:
 			cause = c
 			fmt.Fprintln(os.Stdout, "mycelium:", c)
 			syscall.Kill(-main.cmd.Process.Pid, syscall.SIGTERM)
 		case <-eof:
-			stopAll(syscall.SIGKILL)
+			endAll()
+			if cooperative {
+				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher})
+			}
 			return report(launchStatus{Code: 137, Signaled: true, Cause: "supervisor gone"})
 		}
 	}
 	for _, r := range started[:len(started)-1] {
 		syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
 	}
-	deadline := time.After(sidecarGrace)
-	for _, r := range started[:len(started)-1] {
-		select {
-		case <-r.done:
-		case <-deadline:
+	if cooperative {
+		waitAll()
+	} else {
+		deadline := time.NewTimer(sidecarGrace)
+		defer deadline.Stop()
+	drain:
+		for _, r := range started[:len(started)-1] {
+			select {
+			case <-r.done:
+			case <-deadline.C:
+				break drain
+			}
 		}
+		stopAll(syscall.SIGKILL)
 	}
-	stopAll(syscall.SIGKILL)
 	st := launchStatus{Code: exitCode(main.cmd.ProcessState), Cause: cause}
 	if cause != "" {
 		st.Fault = faultSidecar
@@ -407,7 +438,7 @@ func launch(path string) (int, error) {
 
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes.
-func awaitReady(m member, exited, eof <-chan struct{}) string {
+func awaitReady(m member, exited, eof <-chan struct{}, terms <-chan struct{}) string {
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.After(m.ReadyTimeout)
 	for {
@@ -423,6 +454,8 @@ func awaitReady(m member, exited, eof <-chan struct{}) string {
 			return "sidecar " + m.Name + " exited before it was ready"
 		case <-eof:
 			return "supervisor gone"
+		case <-terms:
+			return "attempt stopped before its sidecars were ready"
 		case <-deadline:
 			return fmt.Sprintf("sidecar %s not ready within %s", m.Name, m.ReadyTimeout)
 		case <-time.After(100 * time.Millisecond):

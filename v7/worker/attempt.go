@@ -48,7 +48,6 @@ type attempt struct {
 	stop        *stopReq
 	frozenAt    time.Time
 	reading     contract.AttemptReading
-	overE       map[string]bool
 	progress    *contract.ProgressReport
 	checkpoint  *contract.FileCheckpoint
 	settled     bool // the queue has the result
@@ -68,7 +67,6 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		released: make(chan struct{}),
 		rec:      rec,
 		phase:    contract.PhaseStaging,
-		overE:    map[string]bool{},
 	}
 	a.ctx, a.cancel = context.WithCancel(w.ctx)
 	a.launchCtx, a.stopLaunch = context.WithCancel(a.ctx)
@@ -77,7 +75,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
-	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
 	if a.phase != contract.PhaseReleased {
 		r.Checkpoint = a.checkpoint
 	}
@@ -110,6 +108,8 @@ func (w *worker) startLocked(l contract.Launch) {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
 	}
 	a := w.newAttempt(l, rec)
+	w.owners.generation++
+	w.owners.paired = false
 	w.attempts[l.Ref] = a
 	if !ok {
 		a.phase, a.cause = contract.PhaseRefused, &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
@@ -221,7 +221,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		host := w.inventory.Fingerprint
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices,
-			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv}
+			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
 		if l.CheckOnly {
 			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
 		}
@@ -255,6 +255,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		Sidecars:    sidecars,
 		Devices:     devices,
 		Cores:       l.Cores,
+		OOMScoreAdj: l.OOMScoreAdj,
 		MemoryLimit: l.MemoryLimit,
 		Isolation:   l.Variant.Isolation,
 		Network:     l.Variant.Network,
@@ -500,18 +501,20 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	switch {
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
-	case exit.Cause != nil: // Mycelium, not the command, ended the tree
-		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
-		if exit.Cause.Class == "host" {
-			res.Outcome = contract.OutcomeHostFault
-		}
 	case exit.OOM:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]
 		// A kill between two samples leaves the sampled peak short of what
 		// was charged, even zero; the kernel's own high-water is the rest.
+		peak.Expected = a.launch.Expected["ram"]
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
+		peak.OverE = peak.Bytes > peak.Expected
 		res.Peaks["ram"] = peak
+	case exit.Cause != nil:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
+		if exit.Cause.Class == "host" {
+			res.Outcome = contract.OutcomeHostFault
+		}
 	case exit.Code == 0 && !exit.Signaled:
 		res.Outcome, res.Success = contract.OutcomeAccepted, true
 		outputs, cause, err := w.uploadOutputs(a)
@@ -611,7 +614,7 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 		Setup:       a.rec.Setup,
 		Staging:     a.rec.Staging,
 		StagedBytes: a.rec.Staged,
-		Peaks:       peaks(a.reading, a.overE),
+		Peaks:       peaks(a.reading, a.launch.Expected),
 		StartedAt:   a.mainStarted(),
 	}
 }
@@ -844,28 +847,19 @@ func (w *worker) setPhase(a *attempt, p contract.AttemptPhase) {
 	w.poke()
 }
 
-// peaks converts the latest reading into result peaks: RAM by name, every
-// card pool folded into "card" (the observation's per-card peak).
-func peaks(r contract.AttemptReading, overE map[string]bool) map[string]contract.PoolPeak {
+// peaks reports the high-water on the RAM pool and the assigned card.
+func peaks(r contract.AttemptReading, expected map[string]uint64) map[string]contract.PoolPeak {
 	out := map[string]contract.PoolPeak{}
-	add := func(pool string, bytes uint64, over bool) {
+	for pool, e := range expected {
+		bytes, seen := r.HighWater[pool]
+		if !seen {
+			continue
+		}
 		name := "card"
 		if pool == "ram" {
 			name = "ram"
 		}
-		p := out[name]
-		p.Bytes = max(p.Bytes, bytes)
-		p.Clean = r.Clean
-		p.OverE = p.OverE || over
-		out[name] = p
-	}
-	for pool, bytes := range r.HighWater {
-		add(pool, bytes, overE[pool])
-	}
-	for pool := range overE {
-		if _, seen := r.HighWater[pool]; !seen {
-			add(pool, r.Footprint[pool], true)
-		}
+		out[name] = contract.PoolPeak{Bytes: bytes, Expected: e, Clean: r.Clean, OverE: bytes > e}
 	}
 	return out
 }

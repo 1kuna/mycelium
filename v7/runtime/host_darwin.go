@@ -14,6 +14,7 @@ static int myce_denies(pid_t pid, const char *name) {
 import "C"
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -66,7 +67,14 @@ func (darwinHost) admit(p *plan) error {
 }
 
 func (darwinHost) renumbers(bool) bool { return false }
-func (darwinHost) devices(*plan, []int) (map[string]uint64, error) {
+
+type computeMemory struct{}
+
+func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
+
+func setOOMScore(int) error { return nil }
+
+func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error) {
 	return nil, nil // unified: phys_footprint already counts Metal memory
 }
 

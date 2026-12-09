@@ -37,8 +37,8 @@ func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
 func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil }
 
 func (r *route) cardNeed(d *device) int64 {
-	if r.wholeDev && d.pool != nil {
-		return d.reach
+	if r.wholeDev {
+		return d.ceil
 	}
 	return r.card
 }
@@ -117,7 +117,7 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 		live := 0
 		for _, d := range m.devices {
 			if d.d.Platform != v.Target.Platform || d.d.MemoryBytes < v.MinDeviceBytes || (j.v.PinDevice != "" && d.d.ID != j.v.PinDevice) ||
-				!r.wholeDev && d.pool != nil && d.ceil < r.card {
+				!r.wholeDev && !d.d.Unified && d.ceil < r.card {
 				continue
 			}
 			r.cands = append(r.cands, d)
@@ -127,15 +127,20 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 				off = d.off
 			}
 		}
-		if len(r.cands) < v.Cards {
-			r.ruled = "too few cards"
+		if len(r.cands) == 0 {
+			r.ruled = "no card can meet its device requirements"
 			return r
 		}
-		if live < v.Cards {
+		if live == 0 {
 			b := p.reason(contract.ReasonMachineOff, m.v.ID, nil, off)
 			r.block = &b
 		}
 		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" })
+		if live > 0 && !slices.ContainsFunc(r.cands, func(d *device) bool { return d.d.Unified || d.pool != nil }) {
+			by := p.soon(m)
+			b := p.reason(contract.ReasonMachineSilent, m.v.ID, &by, "no memory reading")
+			r.block = &b
+		}
 		r.cands = m.uncontestedFirst(j, r.cands)
 	}
 	if m.block != nil {
@@ -168,7 +173,7 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 }
 
 // fenceOf is the first higher-ranked head's fence that refuses r. Before it
-// is refused, r tries every other set of cards it can hold at its start, and
+// is refused, r tries every other card it can hold at its start, and
 // takes the first every fence admits (MY-70): a card no head needs serves it
 // as well as one a head is due to get.
 func (p *pass) fenceOf(r *route, g gone) *fence {
@@ -187,24 +192,17 @@ func (p *pass) fenceOf(r *route, g gone) *fence {
 		return first
 	}
 	tried := r.devices
-	var admitted []string
-	m.cardSets(r, g, func(set []string) bool {
-		if slices.Equal(set, tried) {
-			return true
+	for _, d := range r.cands {
+		if slices.Contains(tried, d.d.ID) || !m.cardFree(d, r, g) {
+			continue
 		}
-		r.devices = set
+		r.devices = []string{d.d.ID}
 		if refusing() == nil {
-			admitted = set
-			return false
+			return nil
 		}
-		return true
-	})
-	if admitted == nil {
-		r.devices = tried
-		return first
 	}
-	r.devices = admitted
-	return nil
+	r.devices = tried
+	return first
 }
 
 // uncontestedFirst orders cards so the ones fewer higher-ranked heads here
@@ -282,8 +280,8 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 	e := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1, Cores: float64(v.CPUCores),
 		SaveTime: contract.Unknown, PeakHost: v.FirstRunHost}
 	switch {
-	case m.unified:
-		e.PeakHost += uint64(v.Cards) * v.FirstRunDevice
+	case m.unified && v.Cards > 0:
+		e.PeakHost += v.FirstRunDevice
 	case v.Cards > 0:
 		e.PeakCard = contract.WholeCard
 	}

@@ -367,7 +367,7 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	running := map[string][]contract.RunningAttempt{}
 	for _, a := range q.attempts {
 		ra := contract.RunningAttempt{Ref: a.Ref, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-			StartedAt: a.GrantedAt, Stopping: a.Stop != nil || a.EndedAt != nil, Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+			StartedAt: a.GrantedAt, Stopping: q.stopping(a), Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
 		if a.StartedAt != nil {
 			ra.StartedAt = *a.StartedAt
 		}

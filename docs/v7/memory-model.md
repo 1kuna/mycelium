@@ -39,7 +39,7 @@ Rulings it follows:
 8. A run that goes over E and fails doubles E. A successful run teaches its
    peak. A memory stop is a move, not a failure.
 9. The kernel catches what one reading can't see. MY-59's kill order makes
-   Mycelium jobs its first victims, but v7 doesn't set it yet.
+   Mycelium jobs its first victims.
 10. The change deletes keep's burst and stop-term statistics, the `Contained`
    flag, the snapshot E for whole cards, and multi-card leases.
 
@@ -316,11 +316,11 @@ If RAM truly runs out, the kernel decides.
   - A pool whose free can't be read admits nothing (`no memory reading`).
   - A card whose driver fails offers nothing until the inventory names the
     fault.
-- **Slow:** a blocked device read delays detection for that attempt and
-  nothing else. On the unified host, one blocked for 12.7 s during an 84 GiB
-  load. Check-ins carry the last finished sample (#2929). Nothing divides by
-  time, and nothing outlives the reading, so a slow reading leaves nothing
-  behind.
+- **Slow:** a blocked device read delays the next complete sample and its
+  stop decisions. CUDA attempts share one device query. On the unified host,
+  the query blocked for 12.7 s during an 84 GiB load. Check-ins carry the last
+  finished sample (#2929). Nothing divides by time, and a slow reading
+  changes neither the reserve nor the owners' peak.
 - **Blind spot:** growth past E while a read blocks. No counter sees it on
   unified CUDA, because the per-process device counter is the one that
   blocks. The kernel is the backstop.
@@ -329,13 +329,8 @@ If RAM truly runs out, the kernel decides.
 
 Linux kills by `oom_score_adj` when RAM runs out. MY-59 sets lower tiers at
 +1000 and production at +500, so Mycelium attempts die before host programs.
-v7 sets neither: no `oom_score_adj` appears under `v7/`.
-
-Until it does, a kernel OOM picks its victim by size. That applies on any
-host whose RAM goes unguarded, which today is every Linux host that reports
-`Contained`, the queue's own host included. So the queue or a service could
-be the victim. This is an inference from code; no such kill has been seen
-in v7.
+The supervisor sets its score before starting the launcher. Every process in
+the attempt inherits the score.
 
 ## 3. Tests that encode the model
 
@@ -344,11 +339,11 @@ planner, replace the per-bug tests. Each test reads as the rule it encodes.
 
 | Test | Asserts | Replaces |
 |---|---|---|
-| **Loads within E are never stopped** | A unified 121 GiB RAM pool with R 4 GiB. An attempt with E 84 GiB loads at 14 GiB/s, read every 200 ms. One reading blocks for 12.7 s, one comes only after the load, one misses the device part, and an exit frees its memory one reading late. No kill and no queue stop. The ceiling stays capacity − R − P, and S doesn't move through the load. | `TestKeep`, `TestKeepIsOnlyOthersUse`, `TestKeepThroughStartLoadAndExit`, `TestKeepDatesReadingWhenFootprintsRead` |
+| **Loads within E are never stopped** | A unified 121 GiB RAM pool with R 4 GiB. An attempt with E 84 GiB loads at 14 GiB/s, read every 200 ms. One reading blocks for 12.7 s, one comes only after the load, one misses the device part, and an exit frees its memory one reading late. No kill and no queue stop. The reserve and ceiling stay fixed. S stays constant on complete paired readings and may temporarily over-reserve on the incomplete reading. | `TestKeep`, `TestKeepIsOnlyOthersUse`, `TestKeepThroughStartLoadAndExit`, `TestKeepDatesReadingWhenFootprintsRead` |
 | **Over E stops only when short** | The same host. An attempt at 84.39 GiB, over its E of 84, runs on with 17 GiB free above R. A second attempt and an owners' rise take free to R. The worker then stops the over-E attempt at once, with a reason naming the pool, footprint, E, free memory and reserve. The attempt within its E is untouched. The job requeues at double, capped at reach. OS pressure alone also makes the pool short. An XPU attempt gets SIGTERM and is never killed. | `TestMemoryStopOverExpected`, `TestMemoryReadEveryDetectionPeriod`, scenario "a stop over the expected peak retries the job at double" |
-| **Cards: whole until measured, then packed, never stopped** | Two 32 GiB cards. A first run holds a card whole (E 32 GiB) and peaks at 17.35 GiB. The next two runs share one card at E 17.35 GiB while other work takes the other card. A footprint at the card's capacity stops nothing. A failed run over its card E doubles it. | `TestCardPoolKeepsNothing`; extends `TestFirstRunTakesAnIdleDiscreteCard` |
+| **Cards: whole until measured, then packed, never stopped** | Two 32 GiB cards. A first run holds a card whole (E 32 GiB) and peaks at 17.35 GiB. A learned run with E 17.35 GiB shares a card with a second learned run whose E is at most 14.65 GiB, while other work takes the other card. A footprint at the card's capacity stops nothing. A failed run over its card E doubles it. | `TestCardPoolKeepsNothing`; extends `TestFirstRunTakesAnIdleDiscreteCard` |
 | **Owners' peak comes from idle readings only** | An idle machine's owners rise 6 GiB, then fall. An attempt starts, loads and exits, and frees its memory one reading late. P is 6 GiB and never includes the attempt. S = capacity − R − max(owners now, P) − Σc. | the burst halves of the keep tests |
-| **One card per job** | `gpu.devices` with two entries is refused with `gpu_count_unsupported`. Work needing 40 GiB on a card is too small for 32 GiB cards and runs on a unified machine that holds it. | new |
+| **One card per job** | `gpu.devices` with two entries is refused with `gpu_count_unsupported`. Work declaring a 40 GiB device minimum is too large for 32 GiB cards and runs on a unified machine that holds it. | new |
 
 These stay:
 - learn's window-and-doubling test, extended for §2.7;

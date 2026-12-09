@@ -223,6 +223,7 @@ func (w *worker) recover(ctx context.Context) error {
 		} else {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
+			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			// A tree frozen for an owner who has since left would stay stopped:
 			// thaw it, and the next sample freezes it again if they are here.
 			if err := proc.Thaw(false); err != nil {

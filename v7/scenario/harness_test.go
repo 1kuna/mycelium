@@ -306,6 +306,8 @@ type machine struct {
 	path     []string // executables on its PATH
 	tools    []string // the asked tools it reported having
 	owner    *contract.OwnerPresence
+	ownerRAM uint64
+	reserve  uint64
 	ready    []string
 	cached   []string
 	refuse   *contract.Cause // set: refuse every new start with this cause
@@ -340,7 +342,7 @@ func (f *fleet) join(k kind, id string) *machine {
 func (f *fleet) machine(id string) *machine { return f.m[id] }
 
 func (m *machine) sample() contract.Sample {
-	var used uint64
+	used := m.ownerRAM
 	var cores float64
 	cards := map[string]uint64{}
 	var readings []contract.AttemptReading
@@ -363,7 +365,7 @@ func (m *machine) sample() contract.Sample {
 	if m.owner != nil {
 		s.Owner = *m.owner
 	}
-	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used)})
+	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used), ReserveBytes: m.reserve})
 	for _, d := range m.k.devices {
 		if !d.Unified {
 			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: d.MemoryBytes - min(d.MemoryBytes, cards[d.ID])})
@@ -427,7 +429,9 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 		switch d.Action {
 		case contract.ActStart:
 			if a == nil && d.Launch != nil {
-				a = &held{ref: d.Ref, launch: *d.Launch, phase: contract.PhaseRunning, foot: d.Launch.Expected["ram"]}
+				// A reach-sized reservation is not a command instantly filling RAM.
+				ram := uint64(m.k.ramGB * float64(gib))
+				a = &held{ref: d.Ref, launch: *d.Launch, phase: contract.PhaseRunning, foot: min(d.Launch.Expected["ram"], ram-gib)}
 				if m.refuse != nil {
 					a.phase, a.cause = contract.PhaseRefused, m.refuse
 				} else {

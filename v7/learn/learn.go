@@ -191,9 +191,6 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 			e.windows[k] = w
 		}
 		switch {
-		case pk.OverE || pk.Killed:
-			w.from = max(pk.Bytes, w.current())
-			w.raised = 2 * w.from
 		case accepted && pk.Clean:
 			w.peaks = append(w.peaks, pk.Bytes)
 			if len(w.peaks) > horizon {
@@ -204,6 +201,12 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 				seen[k] = true
 				e.firsts[fam+"\x00"+pool] = append(e.firsts[fam+"\x00"+pool], pk.Bytes)
 			}
+		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE):
+			w.from = max(pk.Bytes, pk.Expected)
+			if pk.Expected == 0 { // historical observations did not carry the grant
+				w.from = max(w.from, w.current())
+			}
+			w.raised = w.from + min(w.from, ^uint64(0)-w.from)
 		}
 	}
 }
@@ -323,8 +326,8 @@ func (e *estimator) peak(work contract.WorkKey, fam, pool string, reach, typed u
 }
 
 func firstRunHost(v contract.Variant, layout string) uint64 {
-	if layout == "unified" {
-		return v.FirstRunHost + uint64(v.Cards)*v.FirstRunDevice
+	if layout == "unified" && v.Cards > 0 {
+		return v.FirstRunHost + v.FirstRunDevice
 	}
 	return v.FirstRunHost
 }
@@ -333,15 +336,14 @@ func cardCeiling(m contract.MachineView, platform string) uint64 {
 	var c uint64
 	for _, d := range m.Inventory.Devices {
 		if d.Platform == platform {
-			c = max(c, poolCeiling(m, d.ID, d.MemoryBytes))
+			c = max(c, d.MemoryBytes)
 		}
 	}
 	return c
 }
 
-// poolCeiling is memory v2's reach: the pool's slack with nothing of
-// Mycelium's running, its free reading (already less keep) plus every listed
-// attempt's footprint, never above capacity less keep. The owners' live use
+// poolCeiling is memory v2's reach: the pool's slack with no attempts running: available
+// memory plus every listed footprint, less reserve and bounded by the ceiling. The owners' live use
 // is not Mycelium's to take, so a first run's E never waits on it. or is the
 // inventory figure when the sample has no such pool.
 func poolCeiling(m contract.MachineView, name string, or uint64) uint64 {
@@ -351,7 +353,7 @@ func poolCeiling(m contract.MachineView, name string, or uint64) uint64 {
 			for _, a := range m.Sample.Attempts {
 				reach += a.Footprint[name]
 			}
-			return min(reach, p.CapacityBytes-min(p.KeepBytes, p.CapacityBytes))
+			return min(reach-min(reach, p.ReserveBytes), p.Ceiling())
 		}
 	}
 	return or

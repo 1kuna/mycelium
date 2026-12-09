@@ -27,7 +27,7 @@ func node(id string, cpus int, ramGiB uint64, cards ...card) contract.MachineVie
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: cpus, RAMBytes: ramGiB * gb, Chassis: "server", Fingerprint: "fp"},
 		Sample: contract.Sample{At: t0, FreeCPUs: float64(cpus),
-			Pools: []contract.Pool{{Name: "ram", CapacityBytes: ramGiB * gb, FreeBytes: ramGiB * gb, Contained: true}},
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: ramGiB * gb, FreeBytes: ramGiB * gb}},
 			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gb, FreeBytes: 500 * gb, FloorBytes: 40 * gb}}}}
 	for _, c := range cards {
 		m.Inventory.Devices = append(m.Inventory.Devices, contract.Device{ID: c.id, Platform: c.platform, MemoryBytes: c.gib * gb})

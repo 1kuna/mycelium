@@ -75,12 +75,12 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 		case 2:
 			m.Inventory.Chassis, m.Lending = "laptop", false
 		case 3:
-			m.Role, m.Sample.Owner.Pressure = "interactive", r.IntN(2) == 0
+			m.Role, m.Sample.Pools[0].Pressure = "interactive", r.IntN(2) == 0
 		case 4:
 			m.Sample.Disk[0].FreeBytes = 50 * gb
 		case 5, 6:
-			m.Sample.Pools[0].KeepBytes = 4 * gb
-			m.Sample.Pools[0].FreeBytes -= 4 * gb
+			m.Sample.Pools[0].ReserveBytes = 4 * gb
+			m.Sample.Pools[0].OwnersPeakBytes = 6 * gb
 		}
 		if len(m.Inventory.Devices) > 1 && r.IntN(5) == 0 {
 			m.DevicesOff = map[string]string{m.Inventory.Devices[0].ID: "off-limits"}
@@ -96,7 +96,7 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 		case 0, 1:
 			j = cpuJob(id, 1+r.IntN(8), uint64(1+r.IntN(24)))
 		case 2:
-			j = cardJob(id, cardPlatforms[r.IntN(2)], 1+r.IntN(2), 1+r.IntN(8), uint64(1+r.IntN(16)), uint64(1+r.IntN(12)))
+			j = cardJob(id, cardPlatforms[r.IntN(2)], 1, 1+r.IntN(8), uint64(1+r.IntN(16)), uint64(1+r.IntN(12)))
 		default:
 			j = cardJob(id, "metal", 1, 1+r.IntN(4), uint64(1+r.IntN(16)), uint64(1+r.IntN(8)))
 			j.Variants[0].Target.OS, j.Variants[0].Target.Arch = "darwin", "arm64"

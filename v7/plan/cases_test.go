@@ -75,6 +75,27 @@ func TestFirstRunTakesAnIdleDiscreteCard(t *testing.T) {
 	if s1 == nil || s2 == nil || startOf(p, "j3") != nil || s1.Devices[0] == s2.Devices[0] {
 		t.Fatalf("starts %+v, reasons %+v", p.Starts, p.Reasons)
 	}
+	for _, s := range []*contract.Start{s1, s2} {
+		if got := s.Expected[s.Devices[0]]; got != 32*gb {
+			t.Fatalf("whole-card expectation %d; want a full 32 GiB", got)
+		}
+	}
+	// The two measured peaks fit beside the driver's 40 MiB use. A
+	// first run still holds the other card whole.
+	for i, bytes := range []uint64{1735 * gb / 100, 145 * gb / 10} {
+		e := jobs[i].Estimates[contract.RouteKey{Variant: 0, Machine: "a"}]
+		e.PeakCard = bytes
+		jobs[i].Estimates[contract.RouteKey{Variant: 0, Machine: "a"}] = e
+	}
+	p = planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
+	s1, s2, s3 := startOf(p, "j1"), startOf(p, "j2"), startOf(p, "j3")
+	if s1 == nil || s2 == nil || s3 == nil || s1.Devices[0] != s2.Devices[0] || s1.Devices[0] == s3.Devices[0] {
+		t.Fatalf("learned jobs did not pack one card: starts %+v, reasons %+v", p.Starts, p.Reasons)
+	}
+	m.Sample.Pools = m.Sample.Pools[:1] // driver readings failed, so neither card offers room
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...)); len(p.Starts) > 0 {
+		t.Fatalf("starts without a card reading: %+v", p.Starts)
+	}
 }
 
 // "Can't run anywhere" is never scoped to one machine, and only when every
@@ -274,22 +295,30 @@ func TestTieOrderAndLending(t *testing.T) {
 	}
 }
 
-// R4 on one sample: a pool with nothing above keep stops one attempt, the
-// lowest tier first.
+// R4 moves one attempt on short RAM, lowest tier first.
 func TestMemoryStopTakesLowestTier(t *testing.T) {
 	m := node("a", 16, 64)
 	prod, exp := cpuJob("prod", 4, 32), cpuJob("exp", 4, 32)
 	prod.Class = "production"
 	run(&m, &prod, t0.Add(-time.Hour))
 	run(&m, &exp, t0.Add(-2*time.Hour))
-	m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].KeepBytes = 0, 4*gb
+	m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].ReserveBytes = 4*gb, 4*gb
 	p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp))
 	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != "exp" || p.Stops[0].Cause != contract.StopMemory {
 		t.Fatalf("stops %+v", p.Stops)
 	}
+	m.Running[0].Stopping = true
+	m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].Pressure = 20*gb, true
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp)); len(p.Stops) != 0 {
+		t.Fatalf("queue moved another attempt while an existing stop was draining: %+v", p.Stops)
+	}
+	m.Running[0].Stopping = false
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp)); len(p.Stops) != 1 || p.Stops[0].Ref.Job != "exp" {
+		t.Fatalf("OS pressure should move only the lowest tier: %+v", p.Stops)
+	}
 	full := node("b", 16, 64, card{"cuda:0", "cuda", 24})
 	whole := cardJob("whole", "cuda", 1, 4, 8, 24)
-	run(&full, &whole, t0.Add(-time.Hour), "cuda:0") // the card reads 0 free, with no keep
+	run(&full, &whole, t0.Add(-time.Hour), "cuda:0") // the card reads 0 free
 	if p := planChecked(t, snapshot([]contract.MachineView{full}, whole)); len(p.Stops) != 0 {
 		t.Fatalf("a full card was stopped: %+v", p.Stops)
 	}
@@ -394,33 +423,6 @@ func TestHeadKeepsTheUnifiedDeviceItIsDueToGet(t *testing.T) {
 	cpu.Variants[0].Target.OS, cpu.Variants[0].Target.Arch = "darwin", "arm64"
 	if s := startOf(planChecked(t, snapshot([]contract.MachineView{m}, holder, head, cpu)), "cpu"); s == nil {
 		t.Fatal("CPU work beside the head's device did not start")
-	}
-}
-
-// A head that can use any of three cards reserves only as many as it
-// needs: lower-ranked work takes a card it can spare at once, and waits when
-// the head needs every card.
-func TestHeadReservesOnlyTheCardsItNeeds(t *testing.T) {
-	m := node("a", 32, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24}, card{"cuda:2", "cuda", 24})
-	busy := cardJob("busy", "cuda", 2, 2, 8, 20)
-	busy.Class = "deadline"
-	known(&busy, "a", 0, time.Hour, time.Minute, 1)
-	run(&m, &busy, t0.Add(-50*time.Minute), "cuda:1", "cuda:2")
-	for _, c := range []struct {
-		cards int
-		low   bool
-	}{{2, true}, {3, false}} {
-		head := cardJob("head", "cuda", c.cards, 2, 8, 20)
-		head.Class = "deadline"
-		known(&head, "a", 0, time.Hour, time.Minute, 1)
-		low := cardJob("low", "cuda", 1, 2, 8, 20)
-		p := planChecked(t, snapshot([]contract.MachineView{m}, busy, head, low))
-		if r := p.Reasons["head"]; r.Code != contract.ReasonWaitingForRoom {
-			t.Fatalf("head needs %d: %+v", c.cards, r)
-		}
-		if got := startOf(p, "low") != nil; got != c.low {
-			t.Fatalf("head needs %d cards: low started %v, want %v (%+v)", c.cards, got, c.low, p.Reasons["low"])
-		}
 	}
 }
 

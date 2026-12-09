@@ -46,6 +46,7 @@ const (
 type AttemptReport struct {
 	Ref        AttemptRef      `json:"ref"`
 	Phase      AttemptPhase    `json:"phase"`
+	Stopping   bool            `json:"stopping,omitempty"`   // the worker already initiated a stop
 	Started    bool            `json:"started"`              // the command itself began; the queue reads StartedAt
 	StartedAt  *time.Time      `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
 	Cause      *Cause          `json:"cause,omitempty"`
@@ -113,7 +114,8 @@ type Launch struct {
 	Devices          []string                 `json:"devices,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
 	Cores            float64                  `json:"cores"`
-	Expected         map[string]uint64        `json:"expected"`               // pool -> E; the worker's own stop rule uses it
+	Expected         map[string]uint64        `json:"expected"` // pool -> E; the worker's own stop rule uses it
+	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`
 	Inputs           FileManifest             `json:"inputs,omitempty"` // uploaded and dependency files, by destination

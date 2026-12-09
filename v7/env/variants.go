@@ -21,20 +21,15 @@ func gb(v float64) uint64 { return uint64(v * (1 << 30)) }
 // needs and checks that go with it. Hard facts only; which variant runs
 // where is the planner's cost. A contract.VariantCompiler.
 func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
+	if err := validateGPU(s.Needs.GPU); err != nil {
+		return nil, err
+	}
 	if s.Extension != "" || s.ExtensionDigest != "" || e != nil {
 		return extensionVariants(s, e)
 	}
 	n := s.Needs
 	if n.Memory != "" && n.Memory != "auto" {
 		return nil, invalid("job_memory_invalid", "needs.memory must be auto or omitted")
-	}
-	if n.GPU != nil && n.GPU.Count != nil {
-		if *n.GPU.Count > 1 {
-			return nil, invalid("gpu_count_unsupported", "omit needs.gpu.count: state memory_gb, and work no single card holds gets several cards of one host")
-		}
-		if *n.GPU.Count <= 0 {
-			return nil, invalid("gpu_selector_invalid", "GPU count must be positive")
-		}
 	}
 	if n.CPUCores < 0 || n.MinCPUCores < 0 || !finite(n.MemoryGB) || !finite(n.HostMemoryGB) || !finite(n.MinHostMemoryGB) || !finite(n.MinDeviceMemoryGB) {
 		return nil, invalid("job_capacity_invalid", "needs figures must be finite and nonnegative")
@@ -65,10 +60,6 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r.Key = RecipeKey(r)
 		recipe = &r
 	}
-	cards := 1
-	if n.GPU != nil && len(n.GPU.Devices) > 1 {
-		cards = len(n.GPU.Devices)
-	}
 	var out []contract.Variant
 	for _, t := range targetsFor(s.Targets, platforms) {
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
@@ -82,7 +73,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			v.FirstRunHost = max(v.FirstRunHost, gb(max(n.MemoryGB, s.SizeHint.MemoryGB)))
 			v.CPUFallback = !cpuOnly
 		} else {
-			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = cards, gb(n.MinDeviceMemoryGB), gb(max(n.MemoryGB, s.SizeHint.MemoryGB))
+			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(max(n.MemoryGB, s.SizeHint.MemoryGB))
 		}
 		if recipe != nil {
 			r := *recipe
@@ -95,6 +86,19 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		return nil, invalid("job_platform_invalid", "needs.platform, targets and environment platforms leave no way to run this job")
 	}
 	return out, nil
+}
+
+func validateGPU(gpu *contract.GPUSelection) error {
+	if gpu == nil {
+		return nil
+	}
+	if len(gpu.Devices) > 1 || gpu.Count != nil && *gpu.Count > 1 {
+		return invalid("gpu_count_unsupported", "each job can request one GPU")
+	}
+	if gpu.Count != nil && *gpu.Count <= 0 {
+		return invalid("gpu_selector_invalid", "GPU count must be positive")
+	}
+	return nil
 }
 
 // platformsOf reads needs.platform: required in order; any or preferred as
@@ -167,6 +171,9 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			continue
 		}
 		n := ev.Needs
+		if err := validateGPU(n.GPU); err != nil {
+			return nil, err
+		}
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
 		if t.Platform == "cpu" {

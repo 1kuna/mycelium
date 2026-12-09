@@ -28,7 +28,6 @@ func New() contract.Planner { return planner{} }
 func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p := newPass(&s)
 	p.stopForMemory()
-	p.stopForOwners()
 	p.countOpenings()
 	for _, j := range p.order {
 		p.place(j)

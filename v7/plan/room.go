@@ -34,11 +34,10 @@ type machine struct {
 type pool struct{ ceil, slack int64 }
 
 type device struct {
-	d     *contract.Device
-	pool  *pool // nil on a unified machine: its memory is the RAM pool
-	ceil  int64
-	reach int64 // the card with nothing of Mycelium's on it: free plus attempt footprints, at most ceil
-	off   string
+	d    *contract.Device
+	pool *pool // nil on a unified machine: its memory is the RAM pool
+	ceil int64
+	off  string
 }
 
 // holder is an attempt that withholds room: a live attempt or one of this
@@ -55,7 +54,7 @@ type holder struct {
 	end       time.Time
 	ends      bool
 	stopping  bool
-	over      int64 // largest high-water past E on any pool (R4 order)
+	over      int64 // RAM high-water past E (R4 order)
 	pos       int
 	seq       int       // this pass's start number on the machine; 0 for a live attempt
 	bound     time.Time // a start's end at its duration's upper bound
@@ -66,14 +65,11 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}, unified: mv.Inventory.Kind.MemoryLayout == "unified",
 		disk: math.MaxInt64, diskCeil: math.MaxInt64}
 	for _, pl := range mv.Sample.Pools {
-		m.pools[pl.Name] = &pool{ceil: int64(pl.CapacityBytes - min(pl.KeepBytes, pl.CapacityBytes)), slack: int64(pl.FreeBytes)}
+		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
 	}
 	for i := range mv.Inventory.Devices {
 		d := &mv.Inventory.Devices[i]
 		dev := &device{d: d, pool: m.pools[d.ID], ceil: int64(d.MemoryBytes), off: mv.DevicesOff[d.ID]}
-		if dev.pool != nil {
-			dev.ceil = dev.pool.ceil
-		}
 		if dev.off == "" && d.Fault != "" {
 			dev.off = "device fault: " + d.Fault
 		}
@@ -106,20 +102,6 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 			}
 		}
 	}
-	// A whole card takes its reach, as a first run takes the host's: the
-	// driver's own few MiB never come free, so the full capacity never fits.
-	for _, d := range m.devices {
-		if d.pool == nil {
-			continue
-		}
-		d.reach = d.pool.slack
-		for _, a := range mv.Running {
-			if r := readings[a.Ref]; r != nil {
-				d.reach += int64(r.Footprint[d.d.ID])
-			}
-		}
-		d.reach = min(d.reach, d.ceil)
-	}
 	charged, unlisted := 0.0, 0.0
 	commits := map[string]int64{}
 	for i := range mv.Running {
@@ -139,7 +121,9 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 				fp, hw := int64(reading.Footprint[name]), int64(reading.HighWater[name])
 				commit = max(int64(e), hw)
 				hold = max(0, commit-fp)
-				h.over = max(h.over, hw-int64(e))
+				if name == "ram" {
+					h.over = max(0, hw-int64(e))
+				}
 			}
 			if pl := m.pools[name]; pl != nil {
 				pl.slack -= hold
@@ -236,8 +220,6 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "no memory reading")
 	case (mv.Sample.Owner.Personal || mv.Inventory.Chassis == "laptop") && !mv.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, mv.ID, nil, "lending is off")
-	case mv.Role == "interactive" && mv.Sample.Owner.Pressure:
-		r = p.reason(contract.ReasonOwnerBusy, mv.ID, nil, "owner pressure")
 	default:
 		return nil
 	}
@@ -319,56 +301,12 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	if r.v.Cards == 0 {
 		return nil, true
 	}
-	var picked []string
 	for _, d := range r.cands {
 		if m.cardFree(d, r, g) {
-			picked = append(picked, d.d.ID)
-			if len(picked) == r.v.Cards {
-				return picked, true
-			}
+			return []string{d.d.ID}, true
 		}
 	}
 	return nil, false
-}
-
-// cardSets calls yield with every set of cards r can hold with the holders
-// g marks released, in candidate order, the first being fit's, until yield
-// returns false. Whether a card is free doesn't depend on the others taken.
-func (m *machine) cardSets(r *route, g gone, yield func([]string) bool) {
-	var free []string
-	for _, d := range r.cands {
-		if m.cardFree(d, r, g) {
-			free = append(free, d.d.ID)
-		}
-	}
-	k := r.v.Cards
-	if k == 0 || len(free) < k {
-		return
-	}
-	at := make([]int, k)
-	for i := range at {
-		at[i] = i
-	}
-	for {
-		set := make([]string, k)
-		for i, x := range at {
-			set[i] = free[x]
-		}
-		if !yield(set) {
-			return
-		}
-		i := k - 1
-		for i >= 0 && at[i] == len(free)-k+i {
-			i--
-		}
-		if i < 0 {
-			return
-		}
-		at[i]++
-		for n := i + 1; n < k; n++ {
-			at[n] = at[n-1] + 1
-		}
-	}
 }
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
@@ -377,7 +315,7 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 			return false
 		}
 	}
-	return d.pool == nil || m.slack(d.d.ID, g) >= r.cardNeed(d)
+	return d.d.Unified || d.pool != nil && (r.wholeDev || m.slack(d.d.ID, g) >= r.cardNeed(d))
 }
 
 // earliest is R3's t*: the first time S, plus the commitments of attempts
@@ -449,8 +387,8 @@ func (m *machine) unhold(h *holder) {
 }
 
 // release is the set of hs whose release beside what g already marks makes
-// r fit, over every set of cards r can use: holders on the other cards stay
-// unless r is short of the host room they free. Between card sets it takes
+// r fit, over each card r can use: holders on the other cards stay
+// unless r is short of the host room they free. Between cards it takes
 // the one whose most important holder is in the least important tier (MY-30:
 // never a higher tier when lower ones free the room), then the fewest, then
 // the one earliest in hs's order.
@@ -469,20 +407,20 @@ func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	var best []*holder
 	found := false
 	on := *r
-	m.cardSets(r, all, func(set []string) bool {
-		on.cands = on.cands[:0:0]
-		for _, d := range r.cands {
-			if slices.Contains(set, d.d.ID) {
-				on.cands = append(on.cands, d)
-			}
+	for _, d := range r.cands {
+		if !m.cardFree(d, r, all) {
+			continue
 		}
+		on.cands = []*device{d}
 		got, ok := m.releaseOn(&on, g, hs)
 		if ok && (!found || cmp.Or(cmp.Compare(top(best), top(got)), cmp.Compare(len(got), len(best)),
 			slices.CompareFunc(got, best, func(a, b *holder) int { return pos[a] - pos[b] })) < 0) {
 			best, found = got, true
 		}
-		return len(best) > 0 || !found
-	})
+		if found && len(best) == 0 {
+			break
+		}
+	}
 	return best, found
 }
 

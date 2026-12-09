@@ -144,7 +144,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if recipe.Key == "" {
 		recipe.Key = RecipeKey(recipe)
 	}
-	act, err := c.present(ctx, recipe, r.Extension, logs)
+	act, err := c.present(ctx, recipe, r.Extension, r.OOMScoreAdj, logs)
 	if err != nil {
 		return contract.Activation{}, err
 	}
@@ -203,7 +203,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		if recipe.Key == "" {
 			recipe.Key = RecipeKey(recipe)
 		}
-		sa, err := c.present(ctx, recipe, x, logs)
+		sa, err := c.present(ctx, recipe, x, r.OOMScoreAdj, logs)
 		if err != nil {
 			return err
 		}
@@ -297,7 +297,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	env[contract.EnvPlatform] = r.Target.Platform
 	env["PYTHONDONTWRITEBYTECODE"] = "1"
 	fmt.Fprintf(logs, "extension setup %s@%s: %s\n", x.Name, x.Version, strings.Join(argv, " "))
-	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, logs, ""); err != nil {
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, logs, ""); err != nil {
 		return fmt.Errorf("extension setup %s: %w", strings.Join(argv, " "), err)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
@@ -328,7 +328,7 @@ func activation(dir string, m marker) contract.Activation {
 }
 
 // present returns the built environment, building it first when absent.
-func (c *Cache) present(ctx context.Context, r contract.EnvironmentRecipe, x *contract.Extension, logs io.Writer) (contract.Activation, error) {
+func (c *Cache) present(ctx context.Context, r contract.EnvironmentRecipe, x *contract.Extension, oomScore int, logs io.Writer) (contract.Activation, error) {
 	unlock := c.lockKey(r.Key)
 	defer unlock()
 	dir := c.envDir(r.Key)
@@ -351,7 +351,7 @@ func (c *Cache) present(ctx context.Context, r contract.EnvironmentRecipe, x *co
 			return contract.Activation{}, err
 		}
 	}
-	m, err := c.build(ctx, r, x, logs)
+	m, err := c.build(ctx, r, x, oomScore, logs)
 	if err != nil {
 		return contract.Activation{}, err
 	}
@@ -399,7 +399,7 @@ func writeFile(p string, b []byte) error {
 // downloads/. A recipe's own build commands may not rerun over their own
 // partial output, so their folder starts empty. A step that fails removes
 // the folder, so the next build starts clean.
-func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *contract.Extension, logs io.Writer) (marker, error) {
+func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *contract.Extension, oomScore int, logs io.Writer) (marker, error) {
 	envs := filepath.Join(c.root, "envs")
 	if err := os.MkdirAll(envs, 0700); err != nil {
 		return marker{}, err
@@ -445,7 +445,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *cont
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
-		reading, err := c.exec(ctx, argv, partial, env, nil, nil, true, logs, filepath.Join(partial, stepFile))
+		reading, err := c.exec(ctx, argv, partial, env, nil, nil, true, oomScore, logs, filepath.Join(partial, stepFile))
 		if err != nil {
 			if ctx.Err() == nil { // failed, not stopped: start the next build clean
 				os.RemoveAll(partial)
@@ -519,7 +519,7 @@ func treeBytes(dir string) uint64 {
 // set, the step's custody is on disk there before the command runs (the
 // runtime holds it until then) and while it runs, for settle: a worker that
 // dies at any point leaves either a step settle finds or no step at all.
-func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, logs io.Writer, custody string) (contract.AttemptReading, error) {
+func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, logs io.Writer, custody string) (contract.AttemptReading, error) {
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
@@ -527,7 +527,7 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	defer os.RemoveAll(tmp)
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: dir, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
-		Env: env, Devices: devices, Sidecars: sidecars, Network: network, Logs: logs}
+		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: oomScore, Logs: logs}
 	if custody != "" {
 		spec.Record = func(c contract.Custody) error {
 			b, err := json.Marshal(c)
@@ -642,7 +642,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
 		defer cancel()
 	}
-	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, logs, ""); err != nil {
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, logs, ""); err != nil {
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])
