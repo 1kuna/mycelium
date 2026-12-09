@@ -11,10 +11,9 @@ import (
 
 var createRestrictedToken = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateRestrictedToken")
 
-// The second Windows access check must match one of these restricting SIDs.
-// Windows and shared tool installations grant access to Everyone or Users.
-// The unique attempt SID grants access to its own work. ACLs with only the
-// worker user and SYSTEM, including the credential store, match neither.
+// Win32's default ACL for a child stdio pipe grants write access to its
+// owner. Match that owner while keeping the token at low integrity and
+// explicitly denying restricted code access to private Mycelium objects.
 func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 	sid, err := windows.StringToSid(fmt.Sprintf("S-1-5-21-%d-%d-%d-%d",
 		binary.LittleEndian.Uint32(id[:4]), binary.LittleEndian.Uint32(id[4:8]),
@@ -23,7 +22,7 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		return 0, nil, err
 	}
 	restrict := []windows.SIDAndAttributes{{Sid: sid}}
-	for _, kind := range []windows.WELL_KNOWN_SID_TYPE{windows.WinWorldSid, windows.WinBuiltinUsersSid, windows.WinRestrictedCodeSid, windows.WinCreatorOwnerSid} {
+	for _, kind := range []windows.WELL_KNOWN_SID_TYPE{windows.WinWorldSid, windows.WinBuiltinUsersSid, windows.WinRestrictedCodeSid} {
 		shared, err := windows.CreateWellKnownSid(kind)
 		if err != nil {
 			return 0, nil, err
@@ -40,6 +39,7 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	restrict = append(restrict, windows.SIDAndAttributes{Sid: user.User.Sid})
 	groups, err := original.GetTokenGroups()
 	if err != nil {
 		return 0, nil, err
@@ -53,12 +53,19 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		}
 	}
 
-	const disableMaxPrivilege = 1
+	const disableMaxPrivilege, luaToken = 1, 4
 	var token windows.Token
-	ok, _, err := createRestrictedToken.Call(uintptr(original), disableMaxPrivilege, 0, 0, 0, 0,
+	ok, _, err := createRestrictedToken.Call(uintptr(original), disableMaxPrivilege|luaToken, 0, 0, 0, 0,
 		uintptr(len(restrict)), uintptr(unsafe.Pointer(&restrict[0])), uintptr(unsafe.Pointer(&token)))
 	goruntime.KeepAlive(restrict)
 	if ok == 0 {
+		return 0, nil, err
+	}
+	owner := user.User.Sid
+	err = windows.SetTokenInformation(token, windows.TokenOwner, (*byte)(unsafe.Pointer(&owner)), uint32(unsafe.Sizeof(owner)))
+	goruntime.KeepAlive(user)
+	if err != nil {
+		token.Close()
 		return 0, nil, err
 	}
 	// Children must be able to open kernel objects they create. A default
@@ -70,16 +77,13 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 	if err == nil {
 		err = windows.SetTokenInformation(token, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&dacl)), uint32(unsafe.Sizeof(dacl)))
 	}
-	// Ordinary Win32 tools open shared kernel objects to set up child I/O.
-	// Use medium integrity so those operations can pass the mandatory check.
-	// The restricting SID check still gates private files and worker objects.
 	if err == nil {
-		var medium *windows.SID
-		medium, err = windows.CreateWellKnownSid(windows.WinMediumLabelSid)
+		var low *windows.SID
+		low, err = windows.CreateWellKnownSid(windows.WinLowLabelSid)
 		if err == nil {
-			label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: medium, Attributes: windows.SE_GROUP_INTEGRITY}}
+			label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: low, Attributes: windows.SE_GROUP_INTEGRITY}}
 			err = windows.SetTokenInformation(token, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&label)), label.Size())
-			goruntime.KeepAlive(medium)
+			goruntime.KeepAlive(low)
 		}
 	}
 	if err != nil {
@@ -90,27 +94,35 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 }
 
 func grantAttempt(path string, sid *windows.SID) error {
-	const inherit = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return err
-	}
-	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return err
 	}
 	const deleteChild = 0x0040 // FILE_DELETE_CHILD
 	const access = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE | windows.DELETE | deleteChild
-	dacl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
-		accessEntry(user.User.Sid, windows.GENERIC_ALL, inherit),
-		accessEntry(system, windows.GENERIC_ALL, inherit),
-		accessEntry(sid, access, inherit),
-	}, nil)
+	// The normal check grants this account access through Authenticated
+	// Users. That SID is absent from the restricted check, where only this
+	// attempt's SID grants access. An account ACE would let sibling jobs in.
+	acl, err := windows.SecurityDescriptorFromString(fmt.Sprintf(
+		"D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(XA;OICI;FA;;;AU;(Member_of {SID(%s)}))(A;OICI;0x%x;;;%s)",
+		user.User.Sid, access, sid))
 	if err != nil {
 		return err
 	}
-	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+	dacl, _, err := acl.DACL()
+	if err != nil {
+		return err
+	}
+	label, err := windows.SecurityDescriptorFromString("S:(ML;OICI;NW;;;LW)")
+	if err != nil {
+		return err
+	}
+	sacl, _, err := label.SACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|
+		windows.PROTECTED_DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION, nil, nil, dacl, sacl)
 }
 
 func accessEntry(sid *windows.SID, access, inherit uint32) windows.EXPLICIT_ACCESS {

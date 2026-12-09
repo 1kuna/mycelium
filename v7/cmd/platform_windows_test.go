@@ -115,6 +115,11 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 		for _, line := range logs {
 			t.Log(line.Text)
 		}
+		attempt := filepath.Join(trial.root, "attempts", j.ID+"-1")
+		for _, name := range []string{filepath.Join("tmp", ".myce-stop"), filepath.Join("checkpoint", "generation.json")} {
+			_, statErr := os.Stat(filepath.Join(attempt, name))
+			t.Logf("%s exists: %v (%v)", name, statErr == nil, statErr)
+		}
 		t.Fatalf("worker did not finish Off: job %s (%s), state error %v, log error %v", state.State, state.Reason, stateErr, logErr)
 	}
 	if err := worker.CheckStorageIdle(trial.root); err != nil {

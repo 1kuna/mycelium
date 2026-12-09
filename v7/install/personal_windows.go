@@ -53,7 +53,7 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := protectDirectory(dir); err != nil {
+	if err := localfs.ProtectWindowsData(dir); err != nil {
 		return err
 	}
 	lock, err := os.OpenFile(filepath.Join(dir, "app.lock"), os.O_CREATE|os.O_RDWR, 0o600)
@@ -135,7 +135,7 @@ func joinWindows(ctx context.Context, config string, n contract.NodeConfig, data
 		if err := os.Mkdir(dst, 0o700); err != nil {
 			return fmt.Errorf("choose a new directory: %w", err)
 		}
-		if err := protectDirectory(dst); err != nil {
+		if err := localfs.ProtectWindowsData(dst); err != nil {
 			return err
 		}
 		id := strings.ToLower(rand.Text()[:16])
@@ -177,25 +177,6 @@ func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfi
 		return err
 	}
 	return worker.RegisterOff(ctx, c, probe.Local(n), n, Version)
-}
-
-func protectDirectory(dir string) error {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return err
-	}
-	// An Owner Rights ACE replaces the owner's implicit WRITE_DAC grant.
-	// The explicit account ACE still grants full control to the worker.
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;" + user.User.Sid.String() + ")")
-	if err != nil {
-		return err
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return err
-	}
-	return windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|
-		windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 }
 
 func windowsDataPath(app, want string) (string, error) {
@@ -334,7 +315,7 @@ func moveWindows(ctx context.Context, config string, n contract.NodeConfig, want
 	if err := os.Mkdir(dst, 0o700); err != nil {
 		return fmt.Errorf("choose a new destination directory: %w", err)
 	}
-	if err := protectDirectory(dst); err != nil {
+	if err := localfs.ProtectWindowsData(dst); err != nil {
 		return err
 	}
 	m = windowsMove{From: src, To: dst, Distro: n.WSLDistro}

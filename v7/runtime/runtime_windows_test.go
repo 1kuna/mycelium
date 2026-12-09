@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 func TestWindowsAttempt(t *testing.T) {
@@ -29,24 +30,33 @@ func TestWindowsAttempt(t *testing.T) {
 func testWindowsAttempt(t *testing.T, streams string) {
 	t.Helper()
 	root := t.TempDir()
-	private := filepath.Join(root, "worker-only")
+	credentials := filepath.Join(root, "credentials")
+	if err := os.Mkdir(credentials, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := localfs.ProtectWindowsData(credentials); err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(credentials, "worker-only")
 	if err := os.WriteFile(private, []byte("worker data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	sibling := filepath.Join(root, "other-attempt")
+	if err := os.Mkdir(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := make([]byte, 16)
+	rand.Read(id)
+	other, otherSID, err := restrictedAttemptToken(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;" + user.User.Sid.String() + ")")
-	if err != nil {
+	other.Close()
+	if err := grantAttempt(sibling, otherSID); err != nil {
 		t.Fatal(err)
 	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := windows.SetNamedSecurityInfo(private, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+	siblingFile := filepath.Join(sibling, "other-work")
+	if err := os.WriteFile(siblingFile, []byte("another attempt's data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	attempt := filepath.Join(root, "attempt")
@@ -81,7 +91,7 @@ func testWindowsAttempt(t *testing.T, streams string) {
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "windows", Attempt: 1}, Dirs: d,
 		Env: map[string]string{"MYCE_TEST_HELPER": "parent", "MYCE_TEST_STDIN": streams,
 			"MyCe_Token": "fixture", contract.EnvCheckpointProt: contract.CheckpointProtocolFiles},
-		Command: []string{helper, "-test.run=^TestWindowsChild$", "--", private, strconv.Itoa(os.Getpid())},
+		Command: []string{helper, "-test.run=^TestWindowsChild$", "--", private, siblingFile, strconv.Itoa(os.Getpid())},
 		Logs:    &logs, MemoryLimit: 512 << 20, Record: func(c contract.Custody) error {
 			custody = c
 			if _, err := os.Stat(filepath.Join(d.Work, "ready")); !errors.Is(err, os.ErrNotExist) {
@@ -163,10 +173,12 @@ func TestWindowsChild(t *testing.T) {
 	default:
 		return
 	}
-	private := os.Args[len(os.Args)-2]
-	if _, err := os.ReadFile(private); !os.IsPermission(err) {
-		t.Fatalf("the job could read the worker's file: %v", err)
+	for _, private := range os.Args[len(os.Args)-3 : len(os.Args)-1] {
+		if _, err := os.ReadFile(private); !os.IsPermission(err) {
+			t.Fatalf("read a private file %s: %v", filepath.Base(private), err)
+		}
 	}
+	private := os.Args[len(os.Args)-3]
 	acl, err := windows.CreateFile(windows.StringToUTF16Ptr(private), windows.WRITE_DAC,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
 	if err == nil {
@@ -246,7 +258,7 @@ func testWindowsChildPipe(t *testing.T) {
 	client, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.WRITE_DAC,
 		0, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
-		dacl, aclErr := windows.GetSecurityInfo(server, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		dacl, aclErr := windows.GetSecurityInfo(server, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION)
 		t.Fatalf("open child stdio pipe: %v, descriptor %v (%v)", err, dacl, aclErr)
 	}
 	windows.CloseHandle(client)

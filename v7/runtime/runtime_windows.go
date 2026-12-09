@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Config retains the Unix assembly's runtime configuration. Windows confines
@@ -39,6 +40,8 @@ func ReapInheritedChildren() error { return nil }
 
 const saveRequest = ".myce-stop"
 
+var protectWindowsWorker = sync.OnceValue(localfs.ProtectWindowsProcess)
+
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -51,6 +54,9 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	if s.Isolation != "" {
 		return nil, errors.New("Windows runtime: native jobs support default isolation only")
+	}
+	if err := protectWindowsWorker(); err != nil {
+		return nil, fmt.Errorf("protect Windows worker process: %w", err)
 	}
 	root, err := filepath.EvalSymlinks(s.Dirs.Root)
 	if err != nil || !filepath.IsAbs(root) {
@@ -101,6 +107,11 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		}
 		if err := grantAttempt(dir, sid); err != nil {
 			return nil, fmt.Errorf("grant isolated Windows identity access to the attempt: %w", err)
+		}
+	}
+	for _, dir := range []string{env["APPDATA"], env["LOCALAPPDATA"]} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
 		}
 	}
 	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores, s.Background)
@@ -176,13 +187,8 @@ func windowsEnv(s contract.ProcessSpec) (map[string]string, error) {
 		env[key] = path
 	}
 	env["PATH"] = filepath.Join(windowsDir, "System32") + string(os.PathListSeparator) + env["PATH"]
-	for _, dir := range []string{s.Dirs.Tmp, env["APPDATA"], env["LOCALAPPDATA"]} {
-		if !filepath.IsAbs(dir) {
-			return nil, errors.New("Windows runtime: temporary path must be absolute")
-		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
+	if !filepath.IsAbs(s.Dirs.Tmp) {
+		return nil, errors.New("Windows runtime: temporary path must be absolute")
 	}
 	if env[contract.EnvCheckpointProt] == contract.CheckpointProtocolFiles {
 		env["MYCE_CHECKPOINT_REQUEST_FILE"] = filepath.Join(s.Dirs.Tmp, saveRequest)

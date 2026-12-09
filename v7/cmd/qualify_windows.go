@@ -23,6 +23,7 @@ import (
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
 	"mycelium/v7/install"
+	"mycelium/v7/localfs"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -272,6 +273,9 @@ func windowsTrialNode(root string) contract.NodeConfig {
 }
 
 func windowsTrial(root string, n contract.NodeConfig, r contract.Runner, p contract.Prober) (*client.Client, dev.WorkerConfig, func(), error) {
+	if err := localfs.ProtectWindowsData(root); err != nil {
+		return nil, dev.WorkerConfig{}, nil, err
+	}
 	token := rand.Text()
 	clock := contract.SystemClock{}
 	q, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(root, "queue", "queue.db"), Clock: clock,
