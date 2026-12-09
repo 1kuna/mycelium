@@ -232,15 +232,19 @@ func TestRunAnywhere(t *testing.T) {
 			t.Fatalf("starts a=%d, reported a=%v b=%v", a.starts, a.tools, b.tools)
 		}
 	})
-	t.Run("a job no machine can run waits as cant_run_anywhere, then starts when one joins", func(t *testing.T) {
+	t.Run("a job no machine can run fails at submit (MY-75), and an empty fleet runs once one joins", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
-		j := f.submit(gpu("needs-cuda", 4))
-		f.step()
-		if r := f.reason(j.ID); r != contract.ReasonCantRunAnywhere {
+		if _, err := f.c.Submit(f.ctx, gpu("needs-cuda", 4), ""); err == nil || !strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) {
+			t.Fatalf("expected %s error, got %v", contract.CodeNoQualifiedTarget, err)
+		}
+		empty := newFleet(t)
+		j := empty.submit(gpu("needs-cuda", 4))
+		empty.step()
+		if r := empty.reason(j.ID); r != contract.ReasonCantRunAnywhere {
 			t.Fatalf("reason %q", r)
 		}
-		g := f.join(smallGPU, "late-gpu")
-		f.until("it starts on the new machine", g.runsAny(j.ID))
+		g := empty.join(smallGPU, "late-gpu")
+		empty.until("it starts on the new machine", g.runsAny(j.ID))
 	})
 }
 

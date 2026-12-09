@@ -76,7 +76,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class}
 		if a.Stop != nil {
 			ra.StopAt = a.Stop.At
 		}
@@ -148,6 +148,11 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
 		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
+	}
+	if s.WallTime != "" {
+		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
+			v.WallTime = d
+		}
 	}
 	if !v.Ready {
 		v.Upstream = q.producer(j)
@@ -257,6 +262,9 @@ func (q *Queue) apply(p contract.Plan) error {
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning
 			w.note(j.ID, "granted: "+st.Why)
+			if st.Backfill {
+				a.Backfill = true
+			}
 		}
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
@@ -314,10 +322,12 @@ func (q *Queue) neededKeys() map[string]string {
 		switch class {
 		case "production":
 			return 0
-		case "deadline":
+		case "interactive":
 			return 1
+		case "deadline":
+			return 2
 		}
-		return 2
+		return 3
 	}
 	out := map[string]string{}
 	need := func(key, class string) {

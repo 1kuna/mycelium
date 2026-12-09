@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -35,6 +36,7 @@ type route struct {
 	start       time.Time
 	known       bool // start is known
 	prepare     bool
+	backfill    bool // admitted as movable backfill behind a fence
 }
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
@@ -70,13 +72,35 @@ func (r *route) endsBy(start, until time.Time) bool {
 	return ok && !end.After(until)
 }
 
-// upper is the route's end, started at start, at its duration's upper bound.
+// upper is the route's end, started at start, at its tightest known upper
+// bound: min(measured duration + spread, wall_time [+ save grace when
+// resumable]), provided setup time is known.
 func (r *route) upper(start time.Time) (time.Time, bool) {
 	e := r.est
-	if e.Duration == contract.Unknown || e.Spread == contract.Unknown || e.Setup == contract.Unknown {
+	if e.Setup == contract.Unknown {
 		return time.Time{}, false
 	}
-	return start.Add(e.Setup + e.Duration + e.Spread), true
+	var dur time.Duration
+	have := false
+	if e.Duration != contract.Unknown && e.Spread != contract.Unknown {
+		dur, have = e.Duration+e.Spread, true
+	}
+	if wt := r.j.v.WallTime; wt > 0 {
+		if r.j.v.Resumable {
+			if save := e.SaveTime; save != contract.Unknown && save > 0 {
+				wt += save
+			} else {
+				wt += firstSave
+			}
+		}
+		if !have || wt < dur {
+			dur, have = wt, true
+		}
+	}
+	if !have {
+		return time.Time{}, false
+	}
+	return start.Add(e.Setup + dur), true
 }
 
 // routes evaluates every variant of a job on every machine.
@@ -177,12 +201,15 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	var g gone // what has released by the route's start
 	if cards, ok := m.fit(r, nil); ok {
 		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
-	} else if r.start, r.devices, g, r.known = m.earliest(r, p.now); !r.known {
-		cards, reach := m.fit(r, every)
+	} else if r.start, r.devices, g, r.known = p.earliest(r); !r.known {
+		nonInteractive := func(h *holder) bool { return !p.immovableInteractive(r, h) }
+		cards, reach := m.fit(r, nonInteractive)
 		if !reach {
 			by := p.soon(m)
 			detail := short(r)
-			if free := m.slack("ram", every); free < r.host {
+			if ids := p.interactiveResidents(r); len(ids) > 0 {
+				detail = fmt.Sprintf("held by interactive %s; %s", strings.Join(ids, ", "), detail)
+			} else if free := m.slack("ram", every); free < r.host {
 				detail += fmt.Sprintf("; current readings account for %s after running attempts release",
 					gib(max(0, free)))
 			}
@@ -194,9 +221,9 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 			r.block = &b
 			return r
 		}
-		r.devices, g = cards, every
+		r.devices, g = cards, nonInteractive
 	}
-	r.fence = p.fenceOf(r, g)
+	r.fence, r.backfill = p.fenceOf(r, g)
 	return r
 }
 
@@ -205,9 +232,7 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 func (r *route) sizeDevices() string {
 	v, m := r.v, r.m
 	lane, _ := m.v.Inventory.Lane(v.Target)
-	// Only a separate, unmeasured device pool needs the first-run whole-card
-	// reservation. A unified card's memory commitment is entirely in RAM.
-	r.wholeDev = lane.ExclusiveGPU || v.Exclusive || !m.unified && r.est.PeakCard == contract.WholeCard
+	r.wholeDev = lane.ExclusiveGPU || v.Exclusive
 	var capacities []uint64
 	var largest uint64
 	for _, d := range m.devices {
@@ -222,9 +247,6 @@ func (r *route) sizeDevices() string {
 		return "no compatible " + v.Target.Platform + " card"
 	}
 	total := max(v.MinDeviceBytes, r.est.PeakCard)
-	if r.est.PeakCard == contract.WholeCard {
-		total = max(v.MinDeviceBytes, v.FirstRunDevice)
-	}
 	if m.unified {
 		// The learned and declared footprint is in RAM, not a device pool.
 		total = v.MinDeviceBytes
@@ -250,34 +272,55 @@ func (r *route) sizeDevices() string {
 	return ""
 }
 
-// fenceOf is the first higher-ranked head's fence that refuses r. Before it
-// is refused, r tries every other card set it can hold at its start and
-// takes the first every fence admits (MY-70).
-func (p *pass) fenceOf(r *route, g gone) *fence {
+// fenceOf is the first higher-ranked head's fence that refuses r, plus
+// whether admission relied on movable backfill. Before accepting movable
+// backfill or refusing r, card jobs try every other fitting card set and
+// prefer one admitted cleanly without backfill (MY-70).
+func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	first := r.refusingFence(start)
-	if first == nil || r.width == 0 {
-		return first
+	first, bf := p.refusingFence(r, start)
+	if first == nil && !bf || r.width == 0 {
+		return first, bf
 	}
 	tried := r.devices
+	var bfSet []string
+	if first == nil && bf {
+		bfSet = slices.Clone(tried)
+	}
 	for set := range cardSets(m.freeCards(r, g), r.width) {
 		r.devices = cardIDs(set)
-		if !slices.Equal(r.devices, tried) && r.refusingFence(start) == nil {
-			return nil
+		if slices.Equal(r.devices, tried) {
+			continue
 		}
+		f, needBF := p.refusingFence(r, start)
+		if f == nil && !needBF {
+			return nil, false
+		}
+		if f == nil && needBF && bfSet == nil {
+			bfSet = slices.Clone(r.devices)
+		}
+	}
+	if bfSet != nil {
+		r.devices = bfSet
+		return nil, true
 	}
 	r.devices = tried
-	return first
+	return first, false
 }
 
-func (r *route) refusingFence(start time.Time) *fence {
+func (p *pass) refusingFence(r *route, start time.Time) (*fence, bool) {
+	usedBF := false
 	for _, f := range r.m.fences {
-		if f.head.rank.compare(r.j.rank) < 0 && !f.admits(r, start) {
-			return f
+		if f.head.rank.compare(r.j.rank) < 0 {
+			ok, bf := f.admits(p, r, start)
+			if !ok {
+				return f, false
+			}
+			usedBF = usedBF || bf
 		}
 	}
-	return nil
+	return nil, usedBF
 }
 
 // uncontestedFirst orders cards so the ones fewer higher-ranked heads here
@@ -362,7 +405,11 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 		device := max(v.FirstRunDevice, v.MinDeviceBytes)
 		e.PeakHost += min(device, ^uint64(0)-e.PeakHost)
 	case v.Cards > 0:
-		e.PeakCard = contract.WholeCard
+		if d := max(v.FirstRunDevice, v.MinDeviceBytes); d > 0 {
+			e.PeakCard, e.CardSource = d, contract.MemoryDeclared
+		} else if r := m.singleCardReach(v.Target.Platform); r > 0 {
+			e.PeakCard, e.CardSource = r, contract.MemoryCapacity
+		}
 	}
 	e.DeclaredHost = e.PeakHost > 0
 	if e.DeclaredHost {
@@ -472,12 +519,17 @@ func (p *pass) tie(a, b *route) int {
 }
 
 // tieKey is today's order (spec §2.4 item 4), after starting now beats
-// waiting: fewer jobs whose only opening is there, least scarce machine
-// (MY-18), CPU work off card machines, a warm input cache, an existing
-// environment, the smaller machine, then the machine ID and the variant order.
+// waiting: avoid fenced room, fewer jobs whose only opening is there, least
+// scarce machine (MY-18), CPU work off card machines, fewer cards (pack
+// onto one card before sharding), a warm input cache, an existing
+// environment, the smaller machine, pack occupied/tighter-fit machines
+// before empty ones, then the machine ID and the variant order.
 func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := compareBool(!a.startable(), !b.startable()); c != 0 {
 		return c, "starts now"
+	}
+	if c := compareBool(a.backfill, b.backfill); c != 0 {
+		return c, "avoids fenced room"
 	}
 	if c := cmp.Compare(a.m.openings, b.m.openings); c != 0 {
 		return c, "fewer jobs whose only opening is there"
@@ -488,6 +540,9 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := compareBool(a.v.Cards == 0 && a.m.cards, b.v.Cards == 0 && b.m.cards); c != 0 {
 		return c, "CPU work off card machines"
 	}
+	if c := cmp.Compare(max(1, a.width), max(1, b.width)); c != 0 {
+		return c, "fewer cards"
+	}
 	if c := cmp.Compare(cold(a), cold(b)); c != 0 {
 		return c, "warm cache"
 	}
@@ -497,10 +552,28 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := cmp.Compare(a.m.v.Inventory.RAMBytes, b.m.v.Inventory.RAMBytes); c != 0 {
 		return c, "smaller machine"
 	}
+	if c := compareBool(len(a.m.holders) == 0, len(b.m.holders) == 0); c != 0 {
+		return c, "pack occupied machine"
+	}
+	if c := cmp.Compare(a.fitSlack(), b.fitSlack()); c != 0 {
+		return c, "tighter fit"
+	}
 	if c := compareStrings(a.m.v.ID, b.m.v.ID); c != 0 {
 		return c, "machine ID"
 	}
 	return cmp.Compare(a.vi, b.vi), "variant order"
+}
+
+// fitSlack is the tightest remaining pool slack after placing r now,
+// so ties pack tighter fits before fragmenting wider contiguous room.
+func (r *route) fitSlack() int64 {
+	s := r.m.slack("ram", nil) - r.host
+	for _, id := range r.devices {
+		if r.m.pools[id] != nil {
+			s = min(s, r.m.slack(id, nil)-r.card)
+		}
+	}
+	return s
 }
 
 // cold counts the job's input cache keys the route's machine lacks.

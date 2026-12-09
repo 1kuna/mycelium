@@ -14,6 +14,7 @@ import (
 type Job struct {
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
+	WorkRecipe   contract.WorkKey  `json:"-"`    // cached sibling execution identity (command + env)
 	MemoryRecipe contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
 	State        contract.JobState `json:"state"`
 	Revision     uint64            `json:"revision"`
@@ -110,6 +111,7 @@ type Attempt struct {
 	Target        contract.ExecutionTarget         `json:"target"`
 	Devices       []string                         `json:"devices,omitempty"`
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
+	Backfill      bool                             `json:"backfill,omitempty"`      // admitted as movable backfill behind a fence
 	Cores         float64                          `json:"cores"`
 	Expected      map[string]uint64                `json:"expected,omitempty"`
 	MemorySources map[string]contract.MemorySource `json:"memory_sources,omitempty"`

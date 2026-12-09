@@ -19,7 +19,8 @@ import (
 var (
 	keyPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	piecePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	classes      = []string{"production", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
+	classes      = []string{"production", "interactive", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
+	priorities   = []string{"production", "deadline", "experiment"}
 	platforms    = []string{"cuda", "xpu", "metal", "cpu", "fake"}
 )
 
@@ -58,9 +59,16 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	q.mu.Unlock()
 
 	// The independent checks all run, and filesystem work stays outside q.mu.
+	var variants []contract.Variant
 	var variantsErr error
 	if extErr == nil {
-		_, variantsErr = q.cfg.Variants(spec, ext)
+		variants, variantsErr = q.cfg.Variants(spec, ext)
+	}
+	var feasibleErr error
+	if foldErr == nil && specErr == nil && extErr == nil && variantsErr == nil && len(variants) > 0 {
+		q.mu.Lock()
+		feasibleErr = q.checkFeasible(spec, variants)
+		q.mu.Unlock()
 	}
 	files := stored(spec)
 	filesErr := q.statAll(ctx, "files", false, files)
@@ -68,7 +76,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if q.cfg.CheckInputs != nil {
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
-	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, filesErr}, inputErrs...)...)
+	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
 	if spec.After == nil && preflight != nil {
 		return contract.Job{}, preflight
 	}
@@ -306,7 +314,8 @@ func reupload(field string) error {
 
 // prepareJobs freezes each piece's execution identity before taking q.mu.
 func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
-	j := &store.Job{ID: newID(), Spec: spec, MemoryRecipe: memoryRecipe(spec), Fingerprint: fp, Notify: notify}
+	sib := siblingRecipe(spec)
+	j := &store.Job{ID: newID(), Spec: spec, WorkRecipe: sib, MemoryRecipe: memoryRecipe(spec), Fingerprint: fp, Notify: notify}
 	jobs := []*store.Job{j}
 	if spec.FanOut != nil {
 		for _, p := range spec.FanOut.Pieces {
@@ -318,7 +327,7 @@ func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
 				c.Run.Command = append(slices.Clone(spec.Run.Command), p.Args...)
 			}
 			c.Files = pieceFiles(spec.Files, p.Key)
-			child := &store.Job{ID: newID(), Spec: c, MemoryRecipe: memoryRecipe(c), Parent: j.ID, Piece: p.Key}
+			child := &store.Job{ID: newID(), Spec: c, WorkRecipe: sib, MemoryRecipe: memoryRecipe(c), Parent: j.ID, Piece: p.Key}
 			jobs = append(jobs, child)
 			j.Children = append(j.Children, child.ID)
 		}
@@ -477,7 +486,7 @@ func normalizeClass(s *contract.Spec) error {
 	if strings.TrimSpace(s.Project) == "" || strings.Contains(s.Project, "/") {
 		return fieldErr("job_project_invalid", "project", "project is required and cannot contain a slash")
 	}
-	if s.Priority != "" && !slices.Contains(classes[:3], s.Priority) {
+	if s.Priority != "" && !slices.Contains(priorities, s.Priority) {
 		return fieldErr("job_priority_invalid", "priority", "priority must be production, deadline or experiment")
 	}
 	if s.Class != "" && s.Priority != "" && s.Class != s.Priority {
@@ -492,7 +501,7 @@ func normalizeClass(s *contract.Spec) error {
 	if !slices.Contains(classes, s.Class) {
 		return fieldErr("job_class_invalid", "class", "class must be one of "+strings.Join(classes, ", "))
 	}
-	if s.Priority == "" && slices.Contains(classes[:3], s.Class) {
+	if s.Priority == "" && slices.Contains(priorities, s.Class) {
 		s.Priority = s.Class
 	}
 	return nil
@@ -613,3 +622,235 @@ func validate(s contract.Spec) error {
 func cleanName(name string) bool {
 	return name != "" && !path.IsAbs(name) && path.Clean(name) == name && name != "." && !strings.HasPrefix(name, "../") && name != ".."
 }
+
+func (q *Queue) allowedMachines(s contract.Spec) []string {
+	allowed := s.AllowedMachines
+	if allow, ok := q.policy.Allow[s.Project]; ok {
+		if allowed == nil {
+			return allow
+		}
+		return slices.DeleteFunc(slices.Clone(allowed), func(m string) bool { return !slices.Contains(allow, m) })
+	}
+	return allowed
+}
+
+func pinsOf(s contract.Spec) (host, device string) {
+	if s.RequirementReasons["host"] != "" && len(s.AllowedMachines) == 1 {
+		host = s.AllowedMachines[0]
+	}
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		device = s.Needs.GPU.Devices[0]
+	}
+	return host, device
+}
+
+func staticRAMCeiling(m *machine) uint64 {
+	for _, p := range m.sample.Pools {
+		if p.Name == "ram" && p.CapacityBytes > 0 {
+			return p.CapacityBytes - min(p.CapacityBytes, p.ReserveBytes)
+		}
+	}
+	return m.rec.Inventory.RAMBytes
+}
+
+func staticTargetMatch(s contract.Spec, v contract.Variant, m *machine, allowed []string, pinHost, pinDevice string) bool {
+	inv := m.rec.Inventory
+	if !v.Target.Matches(inv.Kind) {
+		return false
+	}
+	if pinHost != "" && pinHost != m.rec.ID {
+		return false
+	}
+	if allowed != nil && !slices.Contains(allowed, m.rec.ID) {
+		return false
+	}
+	if slices.Contains(s.ExcludedMachines, m.rec.ID) {
+		return false
+	}
+	if (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(inv.Sandbox) == 0 {
+		return false
+	}
+	if v.Cards == 0 {
+		return true
+	}
+	var caps []uint64
+	for _, d := range inv.Devices {
+		if d.Platform == v.Target.Platform && (pinDevice == "" || d.ID == pinDevice) {
+			caps = append(caps, d.MemoryBytes)
+		}
+	}
+	if len(caps) == 0 {
+		return false
+	}
+	unified := inv.Kind.MemoryLayout == "unified"
+	total := max(v.MinDeviceBytes, v.FirstRunDevice)
+	if unified {
+		total = v.MinDeviceBytes
+	}
+	width, _ := contract.DeviceWidth(caps, total, v.Shardable && !unified)
+	return width > 0
+}
+
+// checkFeasible rejects at submit any job no registered machine can ever run
+// based on static fleet facts (MY-75). Transient states (off, silent, lending,
+// busy, unprobed tools, temporary disk or owners' peak) never cause rejection.
+// Caller holds q.mu.
+func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) error {
+	if len(q.machines) == 0 || len(variants) == 0 {
+		return nil
+	}
+	allowed := q.allowedMachines(s)
+	pinHost, pinDevice := pinsOf(s)
+	reasons := map[string]bool{}
+	var suggestShard, suggestPin, suggestTarget, suggestMemory bool
+	for _, m := range q.machines {
+		inv := m.rec.Inventory
+		kind := inv.Kind
+		ramCeil := staticRAMCeiling(m)
+		maxCores := float64(inv.LogicalCPUs)
+		if inv.Role == "interactive" && inv.SliceCores > 0 {
+			maxCores = min(maxCores, inv.SliceCores)
+		}
+		var diskCeil uint64
+		hasDisk := len(m.sample.Disk) > 0
+		if hasDisk {
+			diskCeil = ^uint64(0)
+			for _, vol := range m.sample.Disk {
+				if vol.TotalBytes > vol.FloorBytes {
+					diskCeil = min(diskCeil, vol.TotalBytes-vol.FloorBytes)
+				} else {
+					diskCeil = 0
+				}
+			}
+		}
+		for _, v := range variants {
+			if !v.Target.Matches(kind) {
+				reasons["no variant for "+kind.OS+"/"+kind.Arch] = true
+				suggestTarget = true
+				continue
+			}
+			if pinHost != "" && pinHost != m.rec.ID {
+				reasons["pinned to another host"] = true
+				suggestPin = true
+				continue
+			}
+			if allowed != nil && !slices.Contains(allowed, m.rec.ID) {
+				reasons["not on the allow-list"] = true
+				suggestPin = true
+				continue
+			}
+			if slices.Contains(s.ExcludedMachines, m.rec.ID) {
+				reasons["excluded"] = true
+				suggestPin = true
+				continue
+			}
+			if (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(inv.Sandbox) == 0 {
+				reasons["no sandbox"] = true
+				continue
+			}
+			if float64(max(v.MinCPUCores, v.CPUCores)) > maxCores {
+				reasons["too few cores"] = true
+				continue
+			}
+			unified := kind.MemoryLayout == "unified"
+			hostNeed := max(v.MinHostBytes, v.FirstRunHost)
+			if unified && v.Cards > 0 {
+				dev := max(v.FirstRunDevice, v.MinDeviceBytes)
+				hostNeed = v.FirstRunHost + min(dev, ^uint64(0)-v.FirstRunHost)
+				hostNeed = max(hostNeed, v.MinHostBytes)
+			}
+			if v.MinHostBytes > inv.RAMBytes || hostNeed > ramCeil {
+				if unified && v.Cards > 0 {
+					reasons[fmt.Sprintf("one %s card uses unified RAM: needs %s, %s ceiling after reserve",
+						v.Target.Platform, gibBytes(hostNeed), gibBytes(ramCeil))] = true
+				} else {
+					reasons[fmt.Sprintf("needs %s RAM, exceeds %s ceiling", gibBytes(hostNeed), gibBytes(ramCeil))] = true
+				}
+				suggestMemory = true
+				continue
+			}
+			if hasDisk && v.MinScratch > diskCeil {
+				reasons["too little disk above the floor"] = true
+				continue
+			}
+			if v.Cards > 0 {
+				var caps []uint64
+				var largest uint64
+				for _, d := range inv.Devices {
+					if d.Platform == v.Target.Platform && (pinDevice == "" || d.ID == pinDevice) {
+						caps = append(caps, d.MemoryBytes)
+						largest = max(largest, d.MemoryBytes)
+					}
+				}
+				if len(caps) == 0 {
+					reasons["no compatible "+v.Target.Platform+" card"] = true
+					if pinDevice != "" {
+						suggestPin = true
+					} else {
+						suggestTarget = true
+					}
+					continue
+				}
+				total := max(v.MinDeviceBytes, v.FirstRunDevice)
+				if unified {
+					total = v.MinDeviceBytes
+				}
+				width, _ := contract.DeviceWidth(caps, total, v.Shardable && !unified)
+				if width == 0 {
+					why := fmt.Sprintf("%s device memory exceeds the largest compatible %s card (%s)",
+						gibBytes(total), v.Target.Platform, gibBytes(largest))
+					switch {
+					case unified:
+						reasons[why+"; this host has one unified GPU"] = true
+						suggestMemory = true
+					case !v.Shardable:
+						reasons[why+"; the command does not support sharding"] = true
+						if w, _ := contract.DeviceWidth(caps, total, true); w > 0 {
+							suggestShard = true
+						} else {
+							suggestMemory = true
+						}
+					case pinDevice != "":
+						reasons[why+"; the job pins one card"] = true
+						suggestPin = true
+					default:
+						reasons[why+"; too few compatible cards can hold an even split on one host"] = true
+						suggestMemory = true
+					}
+					continue
+				}
+			}
+			return nil // found at least one statically feasible (variant, machine) pair
+		}
+	}
+	why := slices.Sorted(maps.Keys(reasons))
+	var fixes []string
+	if suggestShard {
+		fixes = append(fixes, "set needs.gpu.shardable: true or lower device memory")
+	}
+	if suggestMemory {
+		fixes = append(fixes, "lower needs.memory_gb / needs.host_memory_gb")
+	}
+	if suggestPin {
+		fixes = append(fixes, "relax allowed_machines or host/device pin")
+	}
+	if suggestTarget {
+		plats := map[string]bool{}
+		for _, m := range q.machines {
+			k := m.rec.Inventory.Kind
+			if k.OS != "" {
+				plats[k.OS+"/"+k.Arch+" ("+strings.Join(k.Platforms, ",")+")"] = true
+			}
+		}
+		if len(plats) > 0 {
+			fixes = append(fixes, "target an available fleet platform: "+strings.Join(slices.Sorted(maps.Keys(plats)), "; "))
+		}
+	}
+	msg := "no machine in the fleet can run this job: " + strings.Join(why, "; ")
+	if len(fixes) > 0 {
+		msg += ". Fix: " + strings.Join(fixes, "; ")
+	}
+	return &contract.APIError{Status: 400, Code: contract.CodeNoQualifiedTarget, Message: msg}
+}
+
+func gibBytes(b uint64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }

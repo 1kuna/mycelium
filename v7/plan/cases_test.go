@@ -55,9 +55,9 @@ func TestSetupOnIdleCardBesideSiblingWork(t *testing.T) {
 	}
 }
 
-// A first run on a discrete card takes the whole card. The driver keeps a
-// few MiB of it, so free never equals capacity: the run still starts on the
-// idle card, and a second whole-card run waits for the other card.
+// An unmeasured discrete-card first run with no declared size takes one
+// card's live reach (leaving room for the driver's 40 MiB overhead) without
+// setting device_exclusive. Once peaks are measured, jobs pack one card.
 func TestFirstRunTakesAnIdleDiscreteCard(t *testing.T) {
 	m := node("a", 16, 64, card{"xpu:0", "xpu", 32}, card{"xpu:1", "xpu", 32})
 	for i := range m.Sample.Pools {
@@ -66,25 +66,24 @@ func TestFirstRunTakesAnIdleDiscreteCard(t *testing.T) {
 		}
 	}
 	jobs := []contract.JobView{cardJob("j1", "xpu", 1, 2, 4, 0), cardJob("j2", "xpu", 1, 2, 4, 0), cardJob("j3", "xpu", 1, 2, 4, 0)}
-	for i := range jobs {
-		known(&jobs[i], "a", 0, time.Minute, time.Second, 1)
-		e := jobs[i].Estimates[contract.RouteKey{Variant: 0, Machine: "a"}]
-		e.PeakCard = contract.WholeCard
-		jobs[i].Estimates[contract.RouteKey{Variant: 0, Machine: "a"}] = e
-	}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, jobs...))
 	s1, s2 := startOf(p, "j1"), startOf(p, "j2")
 	if s1 == nil || s2 == nil || startOf(p, "j3") != nil || s1.Devices[0] == s2.Devices[0] {
 		t.Fatalf("starts %+v, reasons %+v", p.Starts, p.Reasons)
 	}
+	wantReach := 32*gb - (40 << 20)
 	for _, s := range []*contract.Start{s1, s2} {
-		if got := s.Expected[s.Devices[0]]; got != 32*gb {
-			t.Fatalf("whole-card expectation %d; want a full 32 GiB", got)
+		if s.Whole {
+			t.Fatalf("cold first run set Whole=true: %+v", s)
+		}
+		if got := s.Expected[s.Devices[0]]; got != wantReach {
+			t.Fatalf("cold first-run card expectation %d; want live reach %d", got, wantReach)
 		}
 	}
-	// The two measured peaks fit beside the driver's 40 MiB use. A
-	// first run still holds the other card whole.
+	// The two measured peaks fit beside the driver's 40 MiB use and pack one
+	// card, leaving the second card for the unmeasured third job.
 	for i, bytes := range []uint64{1735 * gb / 100, 145 * gb / 10} {
+		known(&jobs[i], "a", 0, time.Minute, time.Second, 1)
 		e := jobs[i].Estimates[contract.RouteKey{Variant: 0, Machine: "a"}]
 		e.PeakCard = bytes
 		jobs[i].Estimates[contract.RouteKey{Variant: 0, Machine: "a"}] = e
@@ -586,16 +585,17 @@ func TestMakingRoomKeepsTierOrderAcrossCards(t *testing.T) {
 }
 
 // MY-30, MY-70: production shares a card a lower-tier attempt uses with
-// room to spare, and the grant is one the worker launches. Both attempts
-// carry measured card peaks, so neither holds the card whole; the start says
-// so, and SharesDevice, the rule the worker applies, admits it beside the
-// holder. A holder granted the whole card (no measured peak) is stopped
-// instead of shared.
+// room to spare, and the grant is one the worker launches. Neither attempt
+// asks for exclusive device access, so SharesDevice admits it beside the
+// holder. A holder that explicitly holds the card whole (exclusive: device)
+// is stopped instead of shared.
 func TestSharedCardGrantIsOneTheWorkerLaunches(t *testing.T) {
 	for _, holderWhole := range []bool{false, true} {
 		m := node("a", 32, 128, card{"cuda:0", "cuda", 24})
 		low := cardJob("low", "cuda", 1, 2, 8, 8)
-		if !holderWhole {
+		if holderWhole {
+			low.Variants[0].Exclusive = true
+		} else {
 			known(&low, "a", 0, time.Hour, time.Minute, 1)
 		}
 		run(&m, &low, t0.Add(-10*time.Minute), "cuda:0")
@@ -690,7 +690,7 @@ func TestIdleVariantAdviceUsesOnlyAvailableCompatibleRoom(t *testing.T) {
 	b := node("xpu", 8, 32, card{"xpu:0", "xpu", 16}, card{"xpu:1", "xpu", 16})
 	offline := node("offline", 8, 32, card{"xpu:0", "xpu", 16})
 	offline.Fresh = false
-	busy := cardJob("busy", "cuda", 1, 1, 4, 8)
+	busy := cardJob("busy", "cuda", 1, 1, 4, 28)
 	run(&a, &busy, t0.Add(-time.Minute), "cuda:0")
 	j := cardJob("j", "cuda", 1, 1, 4, 8)
 	p := planChecked(t, snapshot([]contract.MachineView{a, b, offline}, busy, j))

@@ -87,7 +87,7 @@ func randomSnapshot(r *rand.Rand, machines, jobs int) contract.Snapshot {
 		}
 		s.Machines = append(s.Machines, m)
 	}
-	classes := []string{"production", "deadline", "experiment", "ci", "batch"}
+	classes := []string{"production", "interactive", "deadline", "experiment", "ci", "batch"}
 	exclusive := map[string]bool{} // running jobs that hold their cards whole
 	for k := range jobs {
 		id := fmt.Sprintf("j%02d", k)

@@ -175,7 +175,12 @@ func TestProduction(t *testing.T) {
 		if err := m.exit(first.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
-		holders := []string{f.submit(sized(xpu(resumable(command("exp-a"))), 8)).ID, f.submit(sized(xpu(resumable(command("exp-b"))), 8)).ID}
+		holderSpec := func(name string) contract.Spec {
+			s := sized(xpu(resumable(command(name))), 8)
+			s.Needs.MemoryGB = 22
+			return s
+		}
+		holders := []string{f.submit(holderSpec("exp-a")).ID, f.submit(holderSpec("exp-b")).ID}
 		f.until("both cards are held", func() bool { return m.runs(holders[0]) && m.runs(holders[1]) })
 		prod := xpu(class(keyed(command("serve"), "prod"), "production"))
 		prod.Targets = []contract.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "xpu"}}

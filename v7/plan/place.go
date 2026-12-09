@@ -60,7 +60,7 @@ func (p *pass) place(j *job) {
 		if !b.startable() {
 			f, fwhy := p.best(now)
 			if p.worthWaiting(j, b, f) {
-				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, endedBy(b.start), "waiting is expected to finish sooner")
+				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, p.releasedBy(b, b.start), "waiting is expected to finish sooner")
 				p.adviseEarlierGPU(b, open)
 				return
 			}
@@ -74,9 +74,9 @@ func (p *pass) place(j *job) {
 	}
 	if len(wait) > 0 {
 		b, _ := p.best(wait)
-		until, g := b.start, endedBy(b.start)
+		until, g := b.start, p.releasedBy(b, b.start)
 		if !b.known {
-			until, g = p.soon(b.m), b.m.awaited(b)
+			until, g = p.soon(b.m), p.awaited(b)
 		}
 		p.head(j, b, contract.ReasonWaitingForRoom, until, b.known, g, short(b))
 		p.adviseEarlierGPU(b, open)
@@ -231,7 +231,7 @@ func (p *pass) start(j *job, r *route, why string) {
 		}
 	}
 	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
-		Cores: r.cores, Expected: expected, MemorySources: sources, Prepare: r.prepare, Why: why})
+		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
 		code = contract.ReasonPreparing
@@ -366,7 +366,14 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 			o.causes = append(o.causes, causes[slices.Index(cands, h)])
 			o.cost += p.moveCost(h)
 		}
-		if j.v.Class != "production" && len(o.victims) > 0 && !p.worthMoving(j, wait, o.cost) {
+		allBackfill := len(o.victims) > 0
+		for _, h := range o.victims {
+			if !h.backfill {
+				allBackfill = false
+				break
+			}
+		}
+		if !preemptsLower(j.v.Class) && len(o.victims) > 0 && !allBackfill && !p.worthMoving(j, wait, o.cost) {
 			continue
 		}
 		if best == nil || o.cost < best.cost || o.cost == best.cost && p.tie(o.r, best.r) < 0 {
@@ -424,8 +431,16 @@ func (p *pass) machinesFor(j *job) int {
 	return n
 }
 
+// preemptsLower reports classes whose tier immediately makes room over lower
+// tiers without waiting for worthMoving (MY-56 production, MY-76 interactive).
+func preemptsLower(class string) bool {
+	return class == "production" || class == "interactive"
+}
+
 // cause says whether a running attempt may be stopped for j, and why.
-// Production never yields to non-production; work that can't save is never
+// Production never yields to non-production; preemptive tiers (production and
+// interactive) preempt lower tiers immediately; movable backfill yields
+// immediately to any higher-ranked head; work that can't save is never
 // stopped for rank; the one guard protects a job that was stopped twice
 // until it has run its move's cost.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
@@ -437,8 +452,10 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 	}
 	hr, jr := h.job.rank, j.rank
 	switch {
-	case j.v.Class == "production" && hr.tier > jr.tier:
+	case preemptsLower(j.v.Class) && hr.tier > jr.tier:
 		return contract.StopPreempt, true
+	case h.backfill && jr.compare(hr) < 0:
+		return contract.StopRank, true
 	case h.a.Resumable && below(hr, jr):
 		return contract.StopRank, true
 	case onlyOne && hr.tier >= jr.tier && (h.a.Resumable && !h.a.LastSave.IsZero() || h.job.v.Preemptible) && p.elsewhere(h):
@@ -451,6 +468,25 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 // measured move cost before another priority stop.
 func (p *pass) guarded(h *holder) bool {
 	return h.job.v.PlannedStops >= 2 && p.now.Sub(h.a.StartedAt) < p.moveCost(h)
+}
+
+// routeMoveCost is the save plus cheapest known setup elsewhere for a route
+// considering movable backfill.
+func (p *pass) routeMoveCost(r *route) time.Duration {
+	save := p.saveTime(r.j.v, r.m.v.ID)
+	if save == contract.Unknown {
+		save = firstSave
+	}
+	setup := time.Duration(math.MaxInt64)
+	for k, e := range r.j.v.Estimates {
+		if k.Machine != r.m.v.ID && e.Setup != contract.Unknown {
+			setup = min(setup, e.Setup)
+		}
+	}
+	if setup == math.MaxInt64 {
+		setup = 0
+	}
+	return save + setup
 }
 
 // moveCost is the measured save plus the cheapest known setup elsewhere.
@@ -490,12 +526,13 @@ func (p *pass) elsewhere(h *holder) bool {
 }
 
 // stopOrder is memory v2's: the lowest tier first, then attempts over
-// their E (largest overshoot first), resumable before non-resumable, then
-// the newest.
+// their E (largest overshoot first), movable backfill before regular work,
+// resumable before non-resumable, then the newest.
 func stopOrder(hs []*holder) []*holder {
 	out := slices.Clone(hs)
 	slices.SortStableFunc(out, func(a, b *holder) int {
-		return cmp.Or(cmp.Compare(b.tier, a.tier), cmp.Compare(b.over, a.over), compareBool(!a.a.Resumable, !b.a.Resumable),
+		return cmp.Or(cmp.Compare(b.tier, a.tier), cmp.Compare(b.over, a.over), compareBool(!a.backfill, !b.backfill),
+			compareBool(!a.a.Resumable, !b.a.Resumable),
 			b.a.StartedAt.Compare(a.a.StartedAt), compareStrings(a.a.Ref.Job, b.a.Ref.Job))
 	})
 	return out

@@ -21,8 +21,8 @@ func TestGPUPlacement(t *testing.T) {
 		j := f.submit(big)
 		f.until("sharded model starts", m.runsAny(j.ID))
 		l := m.attempt(j.ID).launch
-		if !slices.Equal(l.Devices, []string{"cuda:0", "cuda:1"}) || l.Expected["cuda:0"] != 24*gib || l.Expected["cuda:1"] != 24*gib {
-			t.Fatalf("sharded grant: devices %v, charges %v", l.Devices, l.Expected)
+		if !slices.Equal(l.Devices, []string{"cuda:0", "cuda:1"}) || l.Expected["cuda:0"] != 15*gib || l.Expected["cuda:1"] != 15*gib || l.WholeDevices {
+			t.Fatalf("sharded grant: devices %v, charges %v, whole %v", l.Devices, l.Expected, l.WholeDevices)
 		}
 		if status := f.job(j.ID).Reason; status != "sharded across 2 cuda cards" {
 			t.Fatalf("sharded status: %q", status)
@@ -49,7 +49,7 @@ func TestGPUPlacement(t *testing.T) {
 			t.Fatal(err)
 		}
 		a.phase = contract.PhaseExited
-		blocker := f.submit(job("temporary", 8))
+		blocker := f.submit(job("temporary", 20))
 		f.until("first card is occupied", m.runsAny(blocker.ID))
 		b := f.submit(keyed(work, "again"))
 		f.until("learned job starts on the second card", m.runsAny(b.ID))
@@ -72,7 +72,7 @@ func TestGPUPlacement(t *testing.T) {
 	t.Run("big head holds both cards against small backfill", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
 		m := f.machine("two-gpu-a")
-		a := f.submit(job("in-flight", 8))
+		a := f.submit(job("in-flight", 12))
 		f.until("one card is busy", m.runsAny(a.ID))
 		head := f.submit(big)
 		f.until("big job waits for both cards", func() bool {
@@ -81,7 +81,7 @@ func TestGPUPlacement(t *testing.T) {
 		})
 		for _, name := range []string{"backfill-1", "backfill-2", "backfill-3"} {
 			f.clock.Advance(time.Second)
-			tail := f.submit(job(name, 8))
+			tail := f.submit(job(name, 10))
 			f.step()
 			f.step()
 			if got := f.job(tail.ID); got.Hold == nil || got.Hold.Kind != contract.ReasonBehindHigher {
@@ -109,20 +109,18 @@ func TestGPUPlacement(t *testing.T) {
 		}
 		oversized := big
 		oversized.Needs.MemoryGB = 34
-		peer := f.submit(keyed(oversized, "oversized-unified"))
-		f.step()
-		if h := f.job(peer.ID).Hold; h == nil || h.Kind != contract.ReasonCantRunAnywhere ||
-			!strings.Contains(h.Detail, "one cuda card uses unified RAM") || !strings.Contains(h.Detail, "36.0 GiB") {
-			t.Fatalf("oversized unified hold: %+v", h)
+		if _, err := f.c.Submit(f.ctx, keyed(oversized, "oversized-unified"), ""); err == nil ||
+			!strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) ||
+			!strings.Contains(err.Error(), "one cuda card uses unified RAM") || !strings.Contains(err.Error(), "36.0 GiB") {
+			t.Fatalf("oversized unified submit: %v", err)
 		}
 	})
-	t.Run("non-shardable model explains why it waits", func(t *testing.T) {
+	t.Run("non-shardable model fails at submit with actionable fix", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
-		j := f.submit(job("not-shardable", 30))
-		f.step()
-		if h := f.job(j.ID).Hold; h == nil || h.Kind != contract.ReasonCantRunAnywhere ||
-			!strings.Contains(h.Detail, "30.0 GiB") || !strings.Contains(h.Detail, "does not support sharding") {
-			t.Fatalf("non-shardable hold: %+v", h)
+		if _, err := f.c.Submit(f.ctx, job("not-shardable", 30), ""); err == nil ||
+			!strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) ||
+			!strings.Contains(err.Error(), "30.0 GiB") || !strings.Contains(err.Error(), "shardable: true") {
+			t.Fatalf("non-shardable submit: %v", err)
 		}
 	})
 }

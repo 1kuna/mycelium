@@ -2,7 +2,8 @@
 
 **Design note, 2026-12-08, updated 2026-12-09.** v7 changes keep (§2)
 and the stop (R4, §5.1) in [memory v2](../design-memory-v2.md).
-Device placement follows [MY-74 and the December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09).
+Device placement and scheduling follow [v7 scheduling model](scheduling-model.md)
+and [MY-74 and the December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09).
 Memory v2 still governs pools, counting, holds, slack, R1–R3 and R5's window.
 
 Rulings it follows:
@@ -120,21 +121,19 @@ rule measures the same split:
 | discrete GPU | host (cgroup `anon+shmem+kernel`; macOS `phys_footprint`) | device (NVML, or DRM fdinfo, for this attempt's processes) |
 | unified GPU | host + device, as one footprint | — |
 
-**Device placement (2026-12-09).** Use the measured device need when
-available, or the declared total `needs.memory_gb` for a first run.
-`min_device_memory_gb` is a hard total device-memory floor.
-Compare that need with compatible cards' capacities on each host.
-Use one card whenever one can hold it, even if that card is busy.
-Otherwise, an opted-in command can use the smallest same-host card set that
-fits an even split, rounded up per card. On a unified host, first runs
-and measured runs can share the GPU when their combined RAM commitments
-fit. Only an explicit device-exclusive request holds the unified GPU
-whole. A first run holds each assigned discrete card whole because its
-declared usage has no measured peak and the card has its own capacity
-limit. Measured jobs share when their reservations fit. Among fits, fill
-occupied cards first, then pick the tightest free fit. Reservations,
-fences and release cover every selected card on one attempt. Rank and R3
-decide which backfill can start.
+**Device placement (2026-12-09).** Use the measured device need (exact recipe,
+then sibling work of the same command and environment) when available, or the
+declared total `needs.memory_gb` for a first run, or a single card's live reach
+when nothing is declared or measured. `min_device_memory_gb` is a hard total
+device-memory floor. Compare that need with compatible cards' capacities on each
+host. Use one card whenever one can hold it, even if that card is busy.
+Otherwise, an opted-in command can use the smallest same-host card set that fits
+an even split, rounded up per card. Unified RAM backs a single GPU. Jobs share a
+card whenever their pool reservations fit and neither requested
+`advanced.exclusive: device`; first runs never take implicit whole-card
+exclusivity. Among fits, fill occupied cards and machines first, then pick the
+tightest free fit. Reservations, fences and release cover every selected card on
+one attempt. Rank, R3 and movable backfill decide what starts beside a fence.
 
 **Shared resident models.** Memory is charged to the process tree that holds
 it. That one rule already gives "the model once, plus each job's increment":
@@ -160,19 +159,18 @@ not a limit: an attempt may use more while the pool has room.
 
 | Source, in order | RAM | Card |
 |---|---|---|
-| learned | the largest clean peak among the last 20 accepted runs of this recipe on this platform family | the largest balanced device need, measured as the largest assigned card's peak times the number of assigned cards |
-| after a failed run that went over E, or a kernel kill | 2 × max(peak, E), capped at this machine's reach; past reach, the machine is too small | the same, capped at the largest balanced footprint the compatible cards can hold |
-| first run | the typed size (on a unified machine, host + device), then the family's median first-run peak, then the pool's reach | **each assigned discrete card whole** |
+| exact-recipe raise (after a proven memory failure: kernel kill, RAM shortage stop, or failed card overshoot) | 2 × max(peak, E), capped at this machine's ceiling when ceiling > peak; past ceiling, the machine is too small | the same, capped at the largest balanced footprint the compatible cards can hold |
+| exact-recipe learned | the largest clean peak among the last 20 accepted runs of this frozen recipe on this platform family | the largest balanced device need, measured as the largest assigned card's peak times the number of assigned cards |
+| sibling learned | the largest clean peak among the last 20 accepted sibling runs (same command, environment, `run.env`, models, sidecars) on this platform family | the same |
+| declared | the typed size (on a unified machine, host + device) | the declared device size (`max(memory_gb, min_device_memory_gb)`) |
+| family median | the family's median first-run peak, capped at this machine's live reach | — |
+| cold unknown | the pool's live reach | the largest single compatible card's live reach (never sharded, never exclusive) |
 
-An exclusive lease on a unified GPU excludes other GPU work on that device.
-The job still reserves its own RAM E and can share remaining RAM with CPU work.
-
-**A whole card has E equal to its capacity.** Admission checks the declared
-device footprint against free memory and requires a card that no other
-Mycelium attempt holds. A job with unknown device need takes an unheld card
-and meets the available memory as any program would. A first run takes this
-exclusive path and teaches measured peaks for later packing. An explicit
-device-exclusivity request uses the same path.
+An explicit exclusive lease (`advanced.exclusive: device`) excludes other GPU
+work on its assigned device(s). On a discrete card its E equals the card's
+capacity; on a unified GPU the job still reserves its own RAM E and shares
+remaining RAM with CPU work. First runs without `advanced.exclusive: device`
+never set `device_exclusive: true`.
 
 ### 2.4 Reserve and owners' peak
 
@@ -225,9 +223,10 @@ S is then:
 - Card: `S = min(free − Σh, capacity − Σc)`.
 
 A job starts where RAM is not short and E ≤ S on every pool it needs. Before
-sending a pending grant's start, the queue checks that the new RAM reading
-covers every commitment, including that grant. A release removes its
-commitment, and the pool reading determines how much memory is free.
+sending a pending grant's start, the queue checks that the new sample covers
+every commitment across every pool (RAM and discrete cards), including that
+grant. A release removes its commitment, and the pool reading determines how
+much memory is free.
 If the current reading still lists the released attempt, placement waits
 for the next reading.
 After a memory stop, placement waits for a RAM reading newer than the stop's
@@ -302,38 +301,36 @@ If RAM truly runs out, the kernel decides.
 
 ### 2.7 Learning (R5)
 
-- The window key is the frozen execution recipe, effective variant
-  (OS, architecture, backend and card count), memory layout and pool.
-  The recipe digest covers the project, command, arguments, working
-  directory, command environment, sidecars, locked environment or
-  registered extension, and staged input identities, including source,
-  shared inputs, model snapshots and resolved dependency files. Fan-out
-  pieces use their own command and inputs. A different recipe starts with
-  the first-run rule. Size hints, submission keys and job IDs leave the
-  recipe unchanged.
+- Exact-recipe learning keys on the frozen execution recipe (project, command,
+  arguments, working directory, command environment, sidecars, locked
+  environment or registered extension, model snapshots, memory limit,
+  isolation, and staged input identities), effective variant, memory layout,
+  and pool. Sibling learning keys on the same execution recipe without
+  per-piece arguments or input files, so fan-out pieces and repeated runs over
+  distinct inputs pack as soon as one sibling is measured, while changing the
+  command, environment, `run.env`, or models starts fresh. Size hints,
+  submission keys and job IDs leave both keys unchanged.
 - **Over E is a fact of the run**: high-water > E. The worker sets it at
   exit for each pool the attempt has an E on, whether or not the attempt
   was stopped.
-- An accepted run with every counter read adds its peak to the window,
-  whether or not it went over E. It clears an older raise for that
-  window, and E returns to the maximum of its clean peaks.
-- A run that didn't succeed and went over E on a pool, or that the kernel
-  killed, raises that pool's E to 2 × max(peak, E), capped at reach.
-  - This now covers cards: if a job overshoots its card E and the run
-    fails, its card E rises, with no stop on the card.
-  - It holds for the 0.39 GiB case too. The retry asks for twice the peak,
-    capped at the reach. That is memory v2's ×2 step, kept unchanged.
+- An accepted run with every counter read adds its peak to both the exact and
+  sibling windows, whether or not it went over E. It clears an older raise for
+  that exact recipe, and E returns to the maximum of its clean peaks.
+- A proven memory failure (kernel kill, a proven RAM shortage stop at the
+  reserve, or a failed run that went over E on a discrete card) raises that
+  exact recipe's pool E to 2 × max(peak, E), capped at the machine's pool
+  ceiling when that gives the retry strictly more room than what failed. Ordinary
+  non-memory command failures on RAM leave RAM E untouched.
 - A memory stop is a move (spec §2.5). The job keeps its ID, spends no
-  retry, and retries at the raised E if the stop had evidence of a RAM
-  shortage under §2.6. Other moves leave the memory estimate alone.
-  A raise is capped at each machine's reach only if that gives the retry
-  more room than the failed run. Otherwise the doubled E stands and the
-  machine is "too small" (#2934).
+  retry, and retries at the raised E if a compatible machine can offer more
+  room than the peak that ended it; if its proven peak already exceeds every
+  compatible machine's hardware RAM ceiling, the job fails with what to fix
+  (MY-75). Other moves leave the memory estimate alone.
 
-RAM reach is free RAM plus reported attempt footprints, less the reserve,
-bounded by capacity less the reserve and owners' peak. The cap is
-recomputed as reach changes. A clean run of another recipe leaves this
-recipe's raise in place.
+RAM ceiling is `capacity − reserve − owners' peak`; live reach is `min(free +
+reported attempt footprints − reserve, ceiling)`. The cap is recomputed as
+ceilings change. A clean run of another recipe leaves this recipe's raise in
+place.
 
 ### 2.8 Readings: who, when, missing, slow
 

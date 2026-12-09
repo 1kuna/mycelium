@@ -185,15 +185,40 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
 	}
 	if slices.ContainsFunc(reply.Directives, func(d contract.Directive) bool { return d.Action == contract.ActStart }) {
-		expected := map[contract.AttemptRef]uint64{}
-		for _, a := range q.attempts {
-			if a.Machine == c.Machine {
-				expected[a.Ref] = a.Expected["ram"]
-			}
-		}
-		if m.awaitingRAM(c.Sample) || !c.Sample.RAMRoom(expected) {
+		if m.awaitingRAM(c.Sample) {
 			reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
 				return d.Action == contract.ActStart
+			})
+		} else {
+			pending := map[contract.AttemptRef]bool{}
+			for _, d := range reply.Directives {
+				if d.Action == contract.ActStart {
+					pending[d.Ref] = true
+				}
+			}
+			expected := map[contract.AttemptRef]map[string]uint64{}
+			whole := map[contract.AttemptRef]bool{}
+			for _, a := range q.attempts {
+				if a.Machine == c.Machine && !pending[a.Ref] {
+					expected[a.Ref] = a.Expected
+					whole[a.Ref] = a.Whole
+				}
+			}
+			reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
+				if d.Action != contract.ActStart {
+					return false
+				}
+				a := q.attempts[store.AttemptID(d.Ref)]
+				if a == nil {
+					return true
+				}
+				expected[a.Ref], whole[a.Ref] = a.Expected, a.Whole
+				if !c.Sample.PoolsRoom(expected, whole) {
+					delete(expected, a.Ref)
+					delete(whole, a.Ref)
+					return true
+				}
+				return false
 			})
 		}
 	}

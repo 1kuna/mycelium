@@ -229,6 +229,26 @@ func (q *Queue) load() error {
 		}); err != nil {
 			return err
 		}
+		parents := map[string]*store.Job{}
+		for _, j := range q.jobs {
+			var parent *store.Job
+			if j.Parent != "" {
+				parent = q.jobs[j.Parent]
+				if parent == nil {
+					if p, ok := parents[j.Parent]; ok {
+						parent = p
+					} else {
+						var err error
+						parent, err = tx.Job(j.Parent)
+						if err != nil {
+							return err
+						}
+						parents[j.Parent] = parent
+					}
+				}
+			}
+			j.WorkRecipe = workRecipe(j, parent)
+		}
 		for id, j := range q.jobs {
 			if len(j.Children) == 0 {
 				continue

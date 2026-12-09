@@ -47,7 +47,7 @@ func TestMemoryLearningFollowsTheSubmittedRecipe(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.until("unchanged recipe waits for greater reach", func() bool { return f.reason(first.ID) == contract.ReasonCantRunAnywhere })
+	f.until("unchanged recipe waits for greater room", func() bool { return f.reason(first.ID) == contract.ReasonWaitingForRoom })
 	f.restart()
 
 	warm := old
@@ -61,7 +61,7 @@ func TestMemoryLearningFollowsTheSubmittedRecipe(t *testing.T) {
 	if err := m.exit(fresh.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	f.until("original recipe still needs greater reach", func() bool { return f.reason(first.ID) == contract.ReasonCantRunAnywhere })
+	f.until("original recipe still waits for 60 GiB", func() bool { return f.reason(first.ID) == contract.ReasonWaitingForRoom })
 
 	m.ownerRAM = 0 // 60 GiB live reach; the recorded owners' peak was zero
 	f.until("original recipe retries with more room", m.runsAny(first.ID))
@@ -246,7 +246,7 @@ func TestNeverStuck(t *testing.T) {
 	t.Run("setup on an idle card runs beside work on its sibling", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
 		m := f.machine("two-gpu-a")
-		busy := f.submit(sized(gpu("busy", 8), 8))
+		busy := f.submit(sized(gpu("busy", 20), 8))
 		f.until("busy runs", m.runsAny(busy.ID))
 		s, _ := locked("setup")
 		s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 8, HostMemoryGB: 8}
@@ -257,13 +257,18 @@ func TestNeverStuck(t *testing.T) {
 		}
 	})
 	t.Run("cant_run_anywhere is never scoped to one machine", func(t *testing.T) {
-		f := newFleet(t, cpuBox, smallGPU)
+		f := newFleet(t)
 		s := gpu("huge", 4)
 		s.Needs.MinDeviceMemoryGB = 500
 		j := f.submit(s)
+		f.join(cpuBox, "cpu-a")
+		f.join(smallGPU, "small-gpu-b")
 		f.step()
 		if h := f.job(j.ID).Hold; h == nil || h.Kind != contract.ReasonCantRunAnywhere || h.Scope != "" {
 			t.Fatalf("hold %+v", h)
+		}
+		if _, err := f.c.Submit(f.ctx, s, ""); err == nil || !strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) {
+			t.Fatalf("submit on non-empty fleet: %v, want %s", err, contract.CodeNoQualifiedTarget)
 		}
 	})
 }

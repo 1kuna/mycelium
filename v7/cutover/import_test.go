@@ -679,7 +679,7 @@ func TestImportedObservationWithoutRecipe(t *testing.T) {
 	json.Unmarshal([]byte(`{"kind":`+kind+`}`), &live)
 	m := contract.MachineView{ID: "xpu-box", Inventory: live}
 	anyOS := contract.Variant{Target: contract.ExecutionTarget{Platform: "xpu"}, Cards: 1}
-	if e := est.Estimate("new01", "command:serve", "recipe:serve", anyOS, m); e.PeakHost != live.RAMBytes || e.PeakCard != contract.WholeCard || e.Duration != time.Minute {
+	if e := est.Estimate("new01", "command:serve", "recipe:serve", anyOS, m); e.PeakHost != live.RAMBytes || e.PeakCard != 0 || e.CardSource != contract.MemoryCapacity || e.Duration != time.Minute {
 		t.Fatalf("estimate from the imported attempt: host %d, card %d, run %v", e.PeakHost, e.PeakCard, e.Duration)
 	}
 }

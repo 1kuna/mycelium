@@ -8,6 +8,7 @@
 package learn
 
 import (
+	"cmp"
 	"maps"
 	"math"
 	"slices"
@@ -74,12 +75,20 @@ func (w *window) e() uint64 {
 	return e
 }
 
+func (w *window) addPeak(bytes uint64) {
+	w.peaks = append(w.peaks, bytes)
+	if len(w.peaks) > horizon {
+		w.peaks = w.peaks[1:]
+	}
+}
+
 type estimator struct {
-	routes  map[string]*route
-	windows map[string]*window
-	firsts  map[string][]uint64 // family|pool -> each work's first clean peak (R6 step 3)
-	rate    map[string]*ratio   // machine -> staging bytes over setup seconds
-	staged  map[contract.WorkKey]*moments
+	routes   map[string]*route
+	windows  map[string]*window
+	siblings map[string]*window // work|family|pool -> clean peaks across siblings of same command + env
+	firsts   map[string][]uint64 // family|pool -> each work's first clean peak (R6 step 5)
+	rate     map[string]*ratio   // machine -> staging bytes over setup seconds
+	staged   map[contract.WorkKey]*moments
 }
 
 type ratio struct{ bytes, secs float64 }
@@ -87,8 +96,8 @@ type ratio struct{ bytes, secs float64 }
 // Build folds observations into an Estimator. Observations dated after now
 // are not facts yet and are left out.
 func Build(obs []contract.Observation, now time.Time) contract.Estimator {
-	e := &estimator{routes: map[string]*route{}, windows: map[string]*window{}, firsts: map[string][]uint64{},
-		rate: map[string]*ratio{}, staged: map[contract.WorkKey]*moments{}}
+	e := &estimator{routes: map[string]*route{}, windows: map[string]*window{}, siblings: map[string]*window{},
+		firsts: map[string][]uint64{}, rate: map[string]*ratio{}, staged: map[contract.WorkKey]*moments{}}
 	sorted := make([]*contract.Observation, 0, len(obs))
 	for i := range obs {
 		if !obs[i].At.After(now) {
@@ -194,13 +203,20 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 		}
 		switch {
 		case accepted && pk.Clean:
-			w.peaks = append(w.peaks, pk.Bytes)
-			if len(w.peaks) > horizon {
-				w.peaks = w.peaks[1:]
-			}
+			w.addPeak(pk.Bytes)
 			w.raised, w.from = 0, 0
-			if !seen[k] {
-				seen[k] = true
+			if o.Work != "" {
+				sk := string(o.Work) + "\x00" + fam + "\x00" + pool
+				sw := e.siblings[sk]
+				if sw == nil {
+					sw = &window{}
+					e.siblings[sk] = sw
+				}
+				sw.addPeak(pk.Bytes)
+			}
+			fk := string(cmp.Or(o.Work, o.MemoryWork)) + "\x00" + fam + "\x00" + pool
+			if !seen[fk] {
+				seen[fk] = true
 				e.firsts[fam+"\x00"+pool] = append(e.firsts[fam+"\x00"+pool], pk.Bytes)
 			}
 		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE):
@@ -256,10 +272,10 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	}
 	out.Setup = e.setup(work, v, m, exact, plat)
 	fam := family(vk, layout)
-	out.PeakHost, out.HostSource = e.peak(memoryWork, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
+	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout), true)
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard, out.CardSource = e.peak(memoryWork, fam, "card", deviceReach(m, v), contract.WholeCard)
+		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), singleCardReach(m, v), max(v.FirstRunDevice, v.MinDeviceBytes), false)
 	}
 	return out
 }
@@ -299,17 +315,19 @@ func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.
 	return contract.Unknown
 }
 
-// peak is memory v2's E for one pool: the window's maximum; after a stop
-// over E or a kernel kill, the raise capped at this machine's reach for the
-// pool (R5). When the cap leaves it no higher than what ended the attempt, a
-// retry here can't do better, so the uncapped raise stands and the planner
-// finds the machine too small. With no window: the typed first-run figure,
-// then the median first-run peak on the platform family, then the reach
-// (R6). A discrete card with no measured peak is the whole card.
-func (e *estimator) peak(work contract.WorkKey, fam, pool string, reach, typed uint64) (uint64, contract.MemorySource) {
-	if w := e.windows[string(work)+"\x00"+fam+"\x00"+pool]; w != nil {
+// peak is the unified evidence ladder for one pool:
+//  1. exact-recipe raise after a proven memory stop or kernel kill, capped at
+//     maxCap when the cap still exceeds what ended the attempt (R5);
+//  2. exact-recipe clean window maximum (learned);
+//  3. sibling clean window maximum across the same command and environment (sibling);
+//  4. declared first-run size (declared);
+//  5. platform family median (RAM only, capped at live reach);
+//  6. cold unknown live reach (capacity: live RAM reach, or one compatible
+//     discrete card's live reach — never sharding before a measurement exists).
+func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, maxCap, reach, typed uint64, useMedian bool) (uint64, contract.MemorySource) {
+	if w := e.windows[string(memoryWork)+"\x00"+fam+"\x00"+pool]; w != nil {
 		if w.raised > 0 {
-			if capped := min(w.raised, reach); capped > w.from {
+			if capped := min(w.raised, maxCap); capped > w.from {
 				return capped, contract.MemoryDoubled
 			}
 			return w.raised, contract.MemoryDoubled
@@ -318,13 +336,24 @@ func (e *estimator) peak(work contract.WorkKey, fam, pool string, reach, typed u
 			return w.e(), contract.MemoryLearned
 		}
 	}
+	if work != "" {
+		if sw := e.siblings[string(work)+"\x00"+fam+"\x00"+pool]; sw != nil && len(sw.peaks) > 0 {
+			return sw.e(), contract.MemorySibling
+		}
+	}
 	if typed > 0 {
 		return typed, contract.MemoryDeclared
 	}
-	if f := e.firsts[fam+"\x00"+pool]; len(f) > 0 {
-		s := slices.Clone(f)
-		slices.Sort(s)
-		return s[len(s)/2], contract.MemoryMedian
+	if useMedian {
+		if f := e.firsts[fam+"\x00"+pool]; len(f) > 0 {
+			s := slices.Clone(f)
+			slices.Sort(s)
+			med := s[len(s)/2]
+			if reach > 0 {
+				med = min(med, reach)
+			}
+			return med, contract.MemoryMedian
+		}
 	}
 	return reach, contract.MemoryCapacity
 }
@@ -358,10 +387,53 @@ func deviceReach(m contract.MachineView, v contract.Variant) uint64 {
 	return reach
 }
 
-// poolCeiling is memory v2's reach: available memory plus attempt footprints,
-// less reserve and bounded by the ceiling after the owners' peak. Without a
-// pool sample, use the inventory figure.
-func poolCeiling(m contract.MachineView, name string, or uint64) uint64 {
+// singleCardReach is the largest single compatible discrete card's live
+// reach (available card memory plus listed footprints, capped at ceiling).
+// Cold unknown discrete GPU work defaults to one card's reach so it fits an
+// idle card with driver overhead and never shards before a measurement exists.
+func singleCardReach(m contract.MachineView, v contract.Variant) uint64 {
+	pools := make(map[string]contract.Pool, len(m.Sample.Pools))
+	for _, p := range m.Sample.Pools {
+		pools[p.Name] = p
+	}
+	var reach uint64
+	for _, d := range m.Inventory.Devices {
+		if d.Platform != v.Target.Platform || d.Unified {
+			continue
+		}
+		card := d.MemoryBytes
+		if p, ok := pools[d.ID]; ok {
+			avail := p.FreeBytes
+			for _, a := range m.Sample.Attempts {
+				avail += a.Footprint[d.ID]
+			}
+			avail -= min(avail, p.ReserveBytes)
+			if avail > 0 {
+				card = min(avail, p.Ceiling())
+			} else {
+				card = p.Ceiling()
+			}
+		}
+		reach = max(reach, card)
+	}
+	return reach
+}
+
+// poolMax is the pool's admission ceiling (capacity less reserve and owners'
+// peak), used to cap R5 raises without letting transient free-memory dips
+// make a machine appear permanently too small.
+func poolMax(m contract.MachineView, name string, or uint64) uint64 {
+	for _, p := range m.Sample.Pools {
+		if p.Name == name {
+			return p.Ceiling()
+		}
+	}
+	return or
+}
+
+// poolReach is the pool's live reach: available memory plus listed attempt
+// footprints, less reserve and bounded by the ceiling after the owners' peak.
+func poolReach(m contract.MachineView, name string, or uint64) uint64 {
 	for _, p := range m.Sample.Pools {
 		if p.Name == name {
 			reach := p.FreeBytes

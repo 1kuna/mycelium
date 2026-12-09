@@ -2,9 +2,6 @@ package core
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -83,6 +80,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = j.Checkpoint.SaveSeconds
 	}
+	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
 	w.obs = append(w.obs, o)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
@@ -98,9 +96,14 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
 		// spends no retry, and its next attempt waits for the raised E
-		// (memory v2 R5), or under the capacity hold when no machine can
-		// hold it. Failing it lost work a retry at the larger E would run.
+		// (memory v2 R5). When what ended it already meets or exceeds every
+		// compatible machine's static RAM ceiling, fail cleanly instead of
+		// stranding the job in the queue (MY-75).
 		j.Cause = cause
+		if msg := q.memoryExceedsFleet(j, a); msg != "" {
+			q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
+			return
+		}
 		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak"))
 	case outcome == contract.OutcomeJobFault:
 		if res != nil {
@@ -571,29 +574,58 @@ func (q *Queue) expired(j *store.Job) bool {
 	return q.cfg.FileRetention > 0 && j.FinishedAt != nil && q.clock.Now().After(j.FinishedAt.Add(q.cfg.FileRetention))
 }
 
-// work is the observation identity of a job: its extension, or its project
-// and command (a fan-out's pieces share their parent's).
-func (q *Queue) work(j *store.Job) contract.WorkKey {
-	s := j.Spec
-	if j.Parent != "" {
-		if p := q.jobs[j.Parent]; p != nil {
-			s = p.Spec
+// memoryExceedsFleet reports an actionable error when a proven RAM stop's
+// observed peak already reached or exceeded every compatible registered
+// machine's static RAM ceiling (capacity less reserve), so no retry can run.
+func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
+	if !provenMemoryStop(a) || len(q.machines) == 0 {
+		return ""
+	}
+	pk, ok := a.Peaks["ram"]
+	if !ok {
+		return ""
+	}
+	from := max(pk.Bytes, pk.Expected)
+	if from == 0 {
+		return ""
+	}
+	variants := q.variants[j.ID]
+	if len(variants) == 0 {
+		return ""
+	}
+	allowed := q.allowedMachines(j.Spec)
+	pinHost, pinDevice := pinsOf(j.Spec)
+	var bestCeil uint64
+	matched := false
+	for _, m := range q.machines {
+		ceil := staticRAMCeiling(m)
+		for _, v := range variants {
+			if staticTargetMatch(j.Spec, v, m, allowed, pinHost, pinDevice) {
+				matched = true
+				bestCeil = max(bestCeil, ceil)
+				if ceil > from {
+					return ""
+				}
+				break
+			}
 		}
 	}
-	if s.ExtensionDigest != "" && len(s.ExtensionCheck) > 0 {
-		// A check measures the check, not the extension's work.
-		return contract.WorkKey("extension-check:" + s.ExtensionDigest)
+	if !matched {
+		return ""
 	}
-	if s.ExtensionDigest != "" {
-		return contract.WorkKey("extension:" + s.ExtensionDigest)
+	return fmt.Sprintf("observed RAM peak %s reached the largest compatible machine's %s ceiling; reduce memory use or batch size and resubmit",
+		gibBytes(from), gibBytes(bestCeil))
+}
+
+// work is the sibling execution identity of a job (command + environment +
+// extension + models + memory limit + isolation, omitting inputs and piece
+// args); a fan-out's pieces share their parent's.
+func (q *Queue) work(j *store.Job) contract.WorkKey {
+	var parent *store.Job
+	if j.Parent != "" {
+		parent = q.jobs[j.Parent]
 	}
-	cmd := s.Run.Command
-	if s.Execution != nil {
-		cmd = s.Execution.Main.Command
-	}
-	data, _ := json.Marshal([]any{s.Project, cmd})
-	sum := sha256.Sum256(data)
-	return contract.WorkKey("command:" + hex.EncodeToString(sum[:8]))
+	return workRecipe(j, parent)
 }
 
 // chargeUsage adds an attempt's slot-seconds to its project's decayed use.

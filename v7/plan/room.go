@@ -58,6 +58,7 @@ type holder struct {
 	end       time.Time
 	ends      bool
 	stopping  bool
+	backfill  bool // admitted as movable backfill behind a fence
 	ramHold   int64
 	over      int64 // RAM high-water past E (R4 order)
 	pos       int
@@ -98,7 +99,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	commits := map[string]int64{}
 	for i := range mv.Running {
 		a := &mv.Running[i]
-		h := &holder{job: p.jobs[a.Ref.Job], a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping}
+		h := &holder{job: p.jobs[a.Ref.Job], a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
 		h.tier = p.s.Policy.Tier("", a.Class)
 		if h.job != nil {
 			h.tier = h.job.rank.tier
@@ -168,10 +169,71 @@ func (p *pass) describe(m *machine, h *holder) {
 		}
 		start = p.now.Add(e.Setup)
 	}
-	if e.Duration != contract.Unknown {
+	if h.a.Class != "interactive" && e.Duration != contract.Unknown {
 		// An attempt past its expected end is expected any moment.
+		// Interactive jobs are long-lived servers whose end is open-ended.
 		h.end, h.ends = later(start.Add(e.Duration), p.now), true
 	}
+}
+
+func (h *holder) class() string {
+	if h.a != nil {
+		return h.a.Class
+	}
+	if h.job != nil {
+		return h.job.v.Class
+	}
+	return ""
+}
+
+func (h *holder) jobID() string {
+	if h.a != nil {
+		return h.a.Ref.Job
+	}
+	if h.job != nil {
+		return h.job.v.ID
+	}
+	return ""
+}
+
+func (h *holder) resumable() bool {
+	if h.a != nil {
+		return h.a.Resumable
+	}
+	if h.job != nil {
+		return h.job.v.Resumable
+	}
+	return false
+}
+
+// singleCardReach is the largest single compatible discrete card's live reach,
+// mirroring learn.singleCardReach when Estimate fell back to no-history defaults.
+func (m *machine) singleCardReach(platform string) uint64 {
+	pools := make(map[string]contract.Pool, len(m.v.Sample.Pools))
+	for _, pl := range m.v.Sample.Pools {
+		pools[pl.Name] = pl
+	}
+	var reach uint64
+	for _, d := range m.devices {
+		if d.d.Platform != platform || d.d.Unified {
+			continue
+		}
+		card := d.d.MemoryBytes
+		if pl, ok := pools[d.d.ID]; ok {
+			avail := pl.FreeBytes
+			for _, a := range m.v.Sample.Attempts {
+				avail += a.Footprint[d.d.ID]
+			}
+			avail -= min(avail, pl.ReserveBytes)
+			if avail > 0 {
+				card = min(avail, pl.Ceiling())
+			} else {
+				card = pl.Ceiling()
+			}
+		}
+		reach = max(reach, card)
+	}
+	return reach
 }
 
 func later(a, b time.Time) time.Time {
@@ -382,19 +444,75 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 	return d.d.Unified || d.pool != nil && m.slack(d.d.ID, g) >= r.card
 }
 
-// earliest is R3's t*: the first time S, plus the commitments of attempts
-// expected to end by then, covers the route. An unknown duration never ends.
-// It also gives the cards the route gets then and what has released by then.
-func (m *machine) earliest(r *route, now time.Time) (time.Time, []string, gone, bool) {
-	for k := 0; k <= len(m.holders); k++ {
-		if k > 0 && !m.holders[k-1].ends {
+// reclaimable reports a live lower-ranked movable backfill holder that r's
+// head can stop immediately once real blockers finish.
+func (p *pass) reclaimable(r *route, h *holder) bool {
+	if !h.backfill || h.stopping || h.a == nil || h.job == nil {
+		return false
+	}
+	if h.a.Class == "production" && r.j.v.Class != "production" || p.guarded(h) {
+		return false
+	}
+	return r.j.rank.compare(h.job.rank) < 0
+}
+
+// immovableInteractive reports a running open-ended interactive resident that
+// r's job cannot preempt or rank-move. Lower-tier work that cannot fit beside
+// it does not fence the machine's remaining room.
+func (p *pass) immovableInteractive(r *route, h *holder) bool {
+	if h.class() != "interactive" || h.stopping || h.ends {
+		return false
+	}
+	if h.tier > r.j.rank.tier {
+		return false
+	}
+	if h.resumable() && h.job != nil && below(h.job.rank, r.j.rank) {
+		return false
+	}
+	return true
+}
+
+func (p *pass) interactiveResidents(r *route) []string {
+	var ids []string
+	for _, h := range r.m.holders {
+		if p.immovableInteractive(r, h) {
+			if id := h.jobID(); id != "" && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// releasedBy marks every holder expected to end by until plus any lower-ranked
+// movable backfill holder r's head will reclaim at its start.
+func (p *pass) releasedBy(r *route, until time.Time) gone {
+	return func(h *holder) bool {
+		return h.ends && !h.end.After(until) || p.reclaimable(r, h)
+	}
+}
+
+// earliest is R3's t*: the first time S, plus the commitments of real blockers
+// expected to end by then (and any reclaimable movable backfill), covers the
+// route. If releasing only reclaimable backfill already makes r fit, earliest
+// returns unknown so makeRoom reclaims them immediately instead of fencing.
+func (p *pass) earliest(r *route) (time.Time, []string, gone, bool) {
+	m := r.m
+	reclaim := func(h *holder) bool { return p.reclaimable(r, h) }
+	if _, ok := m.fit(r, reclaim); ok {
+		return time.Time{}, nil, nil, false
+	}
+	for k := 1; k <= len(m.holders); k++ {
+		if !m.holders[k-1].ends {
 			break
 		}
-		if cards, ok := m.fit(r, firstK(k)); ok {
-			if k == 0 {
-				return now, cards, firstK(0), true
-			}
-			return later(m.holders[k-1].end, now), cards, firstK(k), true
+		if p.reclaimable(r, m.holders[k-1]) {
+			continue
+		}
+		g := func(h *holder) bool { return h.pos < k || p.reclaimable(r, h) }
+		if cards, ok := m.fit(r, g); ok {
+			return later(m.holders[k-1].end, p.now), cards, g, true
 		}
 	}
 	return time.Time{}, nil, nil, false
@@ -408,8 +526,8 @@ func (p *pass) take(j *job, r *route, cards []string) *holder {
 	h.job, h.tier = j, j.rank.tier
 	m.hold(h)
 	m.disk -= r.scratch
-	if e := r.est; e.Duration != contract.Unknown && e.Setup != contract.Unknown {
-		h.end, h.ends = p.now.Add(e.Setup+e.Duration), true
+	if j.v.Class != "interactive" && r.est.Duration != contract.Unknown && r.est.Setup != contract.Unknown {
+		h.end, h.ends = p.now.Add(r.est.Setup+r.est.Duration), true
 	}
 	m.sortHolders()
 	r.devices = cards
@@ -424,7 +542,7 @@ func (p *pass) take(j *job, r *route, cards []string) *holder {
 // holder is the room the route would hold on cards, started at start, as
 // start number seq on its machine.
 func (r *route) holder(cards []string, start time.Time, seq int) *holder {
-	h := &holder{commit: r.need(cards), cores: r.cores, devices: cards, wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: seq}
+	h := &holder{commit: r.need(cards), cores: r.cores, devices: cards, wholeDev: r.wholeDev, wholeHost: r.wholeHost, backfill: r.backfill, seq: seq}
 	h.ramHold = h.commit["ram"]
 	h.bound, h.bounded = r.upper(start)
 	return h
@@ -580,18 +698,20 @@ func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 }
 
 // awaited is what a head of unknown start waits for, and it gives r the
-// cards it gets then: every holder expected to end, and the fewest holders
-// of unknown end, in holder order, whose release makes it fit.
-func (m *machine) awaited(r *route) gone {
-	ends := func(h *holder) bool { return h.ends }
+// cards it gets then: every holder expected to end (or reclaimable backfill),
+// and the fewest non-interactive holders of unknown end, in holder order,
+// whose release makes it fit.
+func (p *pass) awaited(r *route) gone {
+	m := r.m
+	ends := func(h *holder) bool { return h.ends || p.reclaimable(r, h) }
 	var unbounded []*holder
 	for _, h := range m.holders {
-		if !h.ends {
+		if !ends(h) && !p.immovableInteractive(r, h) {
 			unbounded = append(unbounded, h)
 		}
 	}
 	set, _ := m.release(r, ends, unbounded)
-	g := func(h *holder) bool { return h.ends || slices.Contains(set, h) }
+	g := func(h *holder) bool { return ends(h) || slices.Contains(set, h) }
 	r.devices, _ = m.fit(r, g)
 	return g
 }
@@ -599,17 +719,19 @@ func (m *machine) awaited(r *route) gone {
 // fence keeps a machine's room for a head until its earliest start (R3).
 // The room is the head's route under the one room model, fit: whatever
 // lower-ranked work starts must leave the head able to fit at its start,
-// on the devices it can use and the host room it needs.
+// on the devices it can use and the host room it needs, or be movable
+// backfill reclaimed as soon as real blockers finish.
 type fence struct {
-	head  *job
-	r     *route
-	until time.Time
-	known bool
-	dur   time.Duration // the head's expected duration, for behind_higher's bound
-	gone  map[*holder]bool
-	seq   int // starts numbered after this are the fence's backfill
-	need  map[string]int64
-	cores float64
+	head        *job
+	r           *route
+	until       time.Time
+	known       bool
+	dur         time.Duration // the head's expected duration, for behind_higher's bound
+	gone        map[*holder]bool
+	realBlocker bool // at least one awaited holder is a live non-stopping, non-backfill blocker
+	seq         int  // starts numbered after this are the fence's backfill
+	need        map[string]int64
+	cores       float64
 }
 
 // fenceFor builds the fence for a head on route r: g marks what will have
@@ -620,34 +742,75 @@ func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence
 	for _, h := range m.holders {
 		if g(h) {
 			f.gone[h] = true
+			if !h.stopping && !h.backfill {
+				f.realBlocker = true
+			}
 		}
 	}
 	return f
 }
 
 // released says whether h has released by the head's start: a holder from
-// before the fence as the fence found it, a backfill only when its
-// duration's upper bound ends before a known start.
+// before the fence as the fence found it, a backfill when it is movable
+// backfill or its upper bound ends before a known start.
 func (f *fence) released(h *holder) bool {
 	if h.seq > f.seq {
-		return f.known && h.bounded && !h.bound.After(f.until)
+		return h.backfill || f.known && h.bounded && !h.bound.After(f.until)
 	}
 	return f.gone[h]
 }
 
-// admits is EASY backfill past a fence: a lower-ranked route may take room
-// when its duration's upper bound ends before the head's start, or when the
-// head still fits at its start beside it. Unknown durations backfill by
-// room only.
-func (f *fence) admits(r *route, start time.Time) bool {
+// admits decides whether lower-ranked route r may start beside fence f:
+//   1. time-disjoint: r's upper bound ends before f's known start;
+//   2. room-disjoint: f's head still fits at its start beside r;
+//   3. movable backfill: while a real non-stopping blocker holds f, a movable
+//      (resumable or preemptible) route that fits now borrows the idle room
+//      and is reclaimed immediately once real blockers finish.
+func (f *fence) admits(p *pass, r *route, start time.Time) (ok, asBackfill bool) {
 	if f.known && r.endsBy(start, f.until) {
-		return true
+		return true, false
 	}
 	m := r.m
 	h := r.holder(r.devices, start, m.started+1)
 	h.bounded = false // it doesn't end by the head's start
+	h.backfill = false
 	m.hold(h)
-	_, ok := m.fit(f.r, f.released)
+	_, roomOK := m.fit(f.r, f.released)
 	m.unhold(h)
-	return ok
+	if roomOK {
+		return true, false
+	}
+	if p.movableBackfill(r, f, start) {
+		return true, true
+	}
+	return false, false
+}
+
+func (p *pass) movableBackfill(r *route, f *fence, start time.Time) bool {
+	if !r.fits || !f.realBlocker {
+		return false
+	}
+	jv := r.j.v
+	if preemptsLower(jv.Class) || jv.PlannedStops >= 2 {
+		return false
+	}
+	if !jv.Resumable && !jv.Preemptible {
+		return false
+	}
+	if f.known {
+		if jv.Resumable {
+			if !f.until.After(start.Add(p.routeMoveCost(r))) {
+				return false
+			}
+		} else {
+			if r.est.Duration != contract.Unknown && r.est.Setup != contract.Unknown {
+				if start.Add(r.est.Setup + r.est.Duration).After(f.until) {
+					return false
+				}
+			} else if !f.until.After(start.Add(r.m.v.Allowance)) {
+				return false
+			}
+		}
+	}
+	return true
 }
