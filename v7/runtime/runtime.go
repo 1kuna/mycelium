@@ -29,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 
 	"mycelium/v7/contract"
 )
@@ -165,7 +166,11 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	g.started(cmd.Process.Pid)
 	abort := func(err error) (contract.Process, error) {
 		hold.Close()
-		cmd.Process.Kill()
+		if p.hasDevice("xpu") {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+		} else {
+			_ = cmd.Process.Kill()
+		}
 		cmd.Wait()
 		exitR.Close()
 		g.close()

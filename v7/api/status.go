@@ -162,6 +162,19 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	default:
 		c.State = "idle"
 	}
+	c.XPU = m.Sample.XPU
+	if m.Sample.XPUMonitorUnavailable {
+		detail = append(detail, "Xe journal unavailable")
+	}
+	for _, h := range c.XPU {
+		if n := len(h.Events); n > 0 || h.BlocksStart() {
+			text := h.Device + " " + h.State
+			if n > 0 {
+				text += " after " + h.Events[n-1].Kind
+			}
+			detail = append(detail, text)
+		}
+	}
 	for _, d := range m.Inventory.Devices {
 		if d.Fault != "" {
 			detail = append(detail, d.ID+" fault: "+d.Fault)
@@ -218,7 +231,9 @@ func alertNext(a contract.Alert) string {
 		return "check that " + a.Machine + " is up and its worker running"
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
-	case "host_faults", "device_fault":
+	case "xe_device_wedged":
+		return "when " + a.Machine + " is idle, follow the device recovery procedure and verify the compute check"
+	case "host_faults", "device_fault", "xe_fault", "xe_requalification_failed", "xe_monitor_unavailable":
 		return "inspect " + a.Machine + " with myce host status " + a.Machine + " --history"
 	}
 	return "myce status --sections health"
@@ -345,7 +360,7 @@ func busyShare(v contract.View) float64 {
 func Alerts(v contract.View) []contract.Alert {
 	out := slices.Clone(v.Alerts)
 	add := func(a contract.Alert) {
-		if !slices.ContainsFunc(out, func(o contract.Alert) bool { return o.Code == a.Code && o.Machine == a.Machine }) {
+		if !slices.ContainsFunc(out, func(o contract.Alert) bool { return o.Code == a.Code && o.Machine == a.Machine && o.Device == a.Device }) {
 			out = append(out, a)
 		}
 	}
@@ -356,8 +371,17 @@ func Alerts(v contract.View) []contract.Alert {
 			add(contract.Alert{Code: "machine_silent", Owner: contract.OwnerOperator, Machine: m.ID, Since: m.Sample.At,
 				Text: m.ID + " missed its check-ins since " + m.Sample.At.UTC().Format(time.RFC3339)})
 		}
+		if m.Sample.XPUMonitorUnavailable {
+			add(contract.Alert{Code: "xe_monitor_unavailable", Owner: contract.OwnerOperator, Machine: m.ID,
+				Since: m.Sample.At, Text: m.ID + " cannot observe the Xe kernel journal"})
+		}
+		for _, h := range m.Sample.XPU {
+			if a, ok := xeAlert(v.At, m.ID, h); ok {
+				add(a)
+			}
+		}
 		for _, d := range m.Inventory.Devices {
-			if d.Fault != "" {
+			if d.Fault != "" && !m.Sample.XPUBlocked(d.ID) {
 				add(contract.Alert{Code: "device_fault", Owner: contract.OwnerOperator, Machine: m.ID, Since: m.Sample.At,
 					Text: m.ID + " quarantined " + d.ID + ": " + d.Fault})
 			}
@@ -634,4 +658,27 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_, _ = w.Write(data)
+}
+
+func xeAlert(now time.Time, machine string, h contract.XPUHealth) (contract.Alert, bool) {
+	a := contract.Alert{Code: "xe_fault", Owner: contract.OwnerOperator, Machine: machine, Device: h.Device}
+	switch h.State {
+	case contract.XPUWedged:
+		a.Code = "xe_device_wedged"
+	case contract.XPUCheckFailed:
+		a.Code = "xe_requalification_failed"
+	}
+	if len(h.Events) == 0 {
+		return a, false
+	}
+	latest := h.Events[len(h.Events)-1]
+	if !h.BlocksStart() && now.Sub(latest.At) > contract.CapacityWindow {
+		return a, false
+	}
+	a.Since = latest.At
+	a.Text = fmt.Sprintf("%s %s (%s) %s after %s (%s)", machine, h.Device, h.PCI, h.State, latest.Kind, latest.Scope)
+	for _, ref := range latest.Attempts {
+		a.Text += fmt.Sprintf(" %s/%d", ref.Job, ref.Attempt)
+	}
+	return a, true
 }

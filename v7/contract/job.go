@@ -498,13 +498,14 @@ type CompactJob struct {
 }
 
 type CompactMachine struct {
-	ID       string `json:"id"`
-	Personal bool   `json:"personal,omitempty"`
-	Kind     string `json:"kind"`
-	State    string `json:"state"`
-	Version  string `json:"version,omitempty"`
-	Running  int    `json:"running"`
-	Detail   string `json:"detail,omitempty"`
+	ID       string      `json:"id"`
+	Personal bool        `json:"personal,omitempty"`
+	Kind     string      `json:"kind"`
+	State    string      `json:"state"`
+	Version  string      `json:"version,omitempty"`
+	Running  int         `json:"running"`
+	Detail   string      `json:"detail,omitempty"`
+	XPU      []XPUHealth `json:"xpu,omitempty"`
 }
 
 type CompactLocal struct {
@@ -516,6 +517,7 @@ type Alert struct {
 	Code    string    `json:"code"`
 	Owner   Owner     `json:"owner"`
 	Machine string    `json:"machine,omitempty"`
+	Device  string    `json:"device,omitempty"`
 	Since   time.Time `json:"since"`
 	Text    string    `json:"text"`
 }

@@ -25,6 +25,7 @@ type record struct {
 	Session     string                    `json:"session"` // the worker session the queue holds it under
 	Launch      contract.Launch           `json:"launch"`
 	Dirs        contract.AttemptDirs      `json:"dirs"`
+	XeStop      string                    `json:"xe_stop,omitempty"`
 	Granted     time.Time                 `json:"granted"`
 	Custody     *contract.Custody         `json:"custody,omitempty"` // set once the command started
 	StartedAt   time.Time                 `json:"started_at,omitempty"`
@@ -218,6 +219,7 @@ func (w *worker) recover(ctx context.Context) error {
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
 			w.attempts[rec.Ref] = a
+			w.restoreXEStop(a)
 			w.wg.Add(1)
 			go w.life(a)
 			continue
@@ -285,6 +287,7 @@ func (w *worker) recover(ctx context.Context) error {
 			log.Printf("worker: %v: custody record: %v", rec.Ref, err)
 		}
 		w.attempts[rec.Ref] = a
+		w.restoreXEStop(a)
 		w.wg.Add(1)
 		go func() {
 			if release := holds[rec.Ref]; release != nil {

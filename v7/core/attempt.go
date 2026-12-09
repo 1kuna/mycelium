@@ -107,6 +107,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak"))
+	case outcome == contract.OutcomeHostFault && contract.XPUResetFault(cause):
+		j.Cause = cause
+		q.requeue(w, j, causeText(cause))
+	case outcome == contract.OutcomeJobFault && contract.XPULocalFault(cause):
+		q.retryFault(w, j, cause)
 	case outcome == contract.OutcomeJobFault:
 		if res != nil {
 			j.ExitCode = res.ExitCode
@@ -132,20 +137,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
-		j.Losses++
-		j.Cause = cause
-		budget := j.Losses >= otherLosses
-		if j.Spec.Class == "production" {
-			budget = j.InfraRetries >= productionRetries
-		}
-		if budget {
-			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
-			return
-		}
-		if j.Spec.Class == "production" {
-			j.InfraRetries++
-		}
-		q.requeue(w, j, "lost: "+causeText(cause))
+		q.retryFault(w, j, cause)
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
 		j.PausedAt = tptr(w.now)
@@ -160,6 +152,28 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
+}
+
+// retryFault applies the existing attempt budget to transient faults.
+func (q *Queue) retryFault(w *txn, j *store.Job, cause *contract.Cause) {
+	j.Losses++
+	j.Cause = cause
+	budget := j.Losses >= otherLosses
+	if j.Spec.Class == "production" {
+		budget = j.InfraRetries >= productionRetries
+	}
+	if budget {
+		if contract.XPULocalFault(cause) {
+			q.finish(w, j, contract.StateFailed, cause.Code, cause.Reason+" Fix the cause and resubmit.")
+		} else {
+			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
+		}
+		return
+	}
+	if j.Spec.Class == "production" {
+		j.InfraRetries++
+	}
+	q.requeue(w, j, "lost: "+causeText(cause))
 }
 
 // fenceMemoryStop requires RAM observed after the stopped tree exited.

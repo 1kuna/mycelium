@@ -1875,3 +1875,40 @@ func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
 		t.Fatalf("pause reason = %q", got)
 	}
 }
+
+func TestXeResetRequeuesWithoutChargingAndQueueFaultUsesBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		outcome    contract.Outcome
+		losses     int
+		retries    int
+	}{
+		{"GT reset", contract.XPUGTStart, contract.OutcomeHostFault, 0, 0},
+		{"device wedge", contract.XPUWedge, contract.OutcomeHostFault, 0, 0},
+		{"engine reset", contract.XPUEngineReset, contract.OutcomeJobFault, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("train")
+			s.Class = "production"
+			job := e.submit(s)
+			ref := e.start("m1", "s1")
+			if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+				t.Fatal(err)
+			}
+			result := contract.AttemptResult{Machine: "m1", Session: "s1", Ref: ref, Released: true, Outcome: tc.outcome,
+				Cause: &contract.Cause{Operation: "xe", Code: tc.code}}
+			if err := e.q.Complete(e.ctx, result); err != nil {
+				t.Fatal(err)
+			}
+			got := e.job(job.ID)
+			if got.State != contract.StateQueued || got.Losses != tc.losses || got.InfrastructureRetries != tc.retries ||
+				got.ExecutionCause == nil || got.ExecutionCause.Code != tc.code {
+				t.Fatalf("job %s, losses %d, retries %d, cause %+v", got.State, got.Losses, got.InfrastructureRetries, got.ExecutionCause)
+			}
+			if o := e.lastObs(); o.Outcome != tc.outcome {
+				t.Fatalf("recorded outcome: %s", o.Outcome)
+			}
+		})
+	}
+}

@@ -813,3 +813,24 @@ func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
 		t.Fatalf("after reclamation: starts %v, disk demand %v", p.Starts, p.DiskNeed)
 	}
 }
+
+func TestXeRecoveryFencesOnlyTheAffectedCard(t *testing.T) {
+	m := node("node", 16, 64, card{"xpu:0", "xpu", 32}, card{"xpu:1", "xpu", 32})
+	job := cardJob("job", "xpu", 1, 2, 4, 8)
+	job.PinDevice = "xpu:0"
+	m.Sample.XPU = []contract.XPUHealth{{Device: "xpu:0", State: contract.XPUQualifying}}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, job))
+	if len(p.Starts) != 0 {
+		t.Fatalf("qualifying card attracted a grant: %+v", p.Starts)
+	}
+	job.PinDevice = "xpu:1"
+	p = planChecked(t, snapshot([]contract.MachineView{m}, job))
+	if s := startOf(p, job.ID); s == nil || !slices.Equal(s.Devices, []string{"xpu:1"}) {
+		t.Fatalf("healthy sibling grant: %+v", s)
+	}
+	m.Sample.XPU[0].State, job.PinDevice = contract.XPUReady, "xpu:0"
+	p = planChecked(t, snapshot([]contract.MachineView{m}, job))
+	if s := startOf(p, job.ID); s == nil || !slices.Equal(s.Devices, []string{"xpu:0"}) {
+		t.Fatalf("requalified card grant: %+v", s)
+	}
+}

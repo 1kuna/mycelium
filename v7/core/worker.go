@@ -229,6 +229,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		reply.Period = busyPeriod
 	}
 	m.period = reply.Period
+	reply.DevicesOff = maps.Clone(m.rec.DevicesOff)
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
 		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) && (!recipe.PublicPackages || c.PublicEnvironments) {
@@ -544,6 +545,16 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	if a.MemoryStale != b.MemoryStale || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
+	for _, h := range a.XPU {
+		if h.BlocksStart() != b.XPUBlocked(h.Device) {
+			return true
+		}
+	}
+	for _, h := range b.XPU {
+		if h.BlocksStart() != a.XPUBlocked(h.Device) {
+			return true
+		}
+	}
 	for i := range a.Pools {
 		x, y := a.Pools[i], b.Pools[i]
 		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.AtReserve() != y.AtReserve() {
@@ -608,6 +619,14 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
 		if a.EndedAt != nil || fenced[a.Ref.Job] {
+			continue
+		}
+		if slices.ContainsFunc(a.Devices, sample.XPUBlocked) {
+			if a.Unsent {
+				wa := w.attempt(id)
+				wa.Released = true
+				q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: "device_unavailable"}, nil)
+			}
 			continue
 		}
 		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(ready) != nil {
@@ -715,7 +734,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 			outcome = contract.OutcomeCancelled
 		case r.Success:
 			outcome = contract.OutcomeAccepted
-		case a.Stop != nil && outcome != contract.OutcomeJobFault:
+		case a.Stop != nil && outcome != contract.OutcomeJobFault && !contract.XPUResetFault(r.Cause):
 			outcome = q.stopOutcome(a)
 		case outcome == "" || outcome == contract.OutcomeAccepted:
 			outcome = contract.OutcomeJobFault

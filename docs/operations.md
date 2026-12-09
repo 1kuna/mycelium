@@ -666,15 +666,20 @@ No manual spool or database edits are needed.
 ## Other recovery procedures
 
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
-- **Accelerator quarantined after driver faults:** a Linux worker reads the
-  kernel journal (`journalctl -k`) as its own account and
-  quarantines a card on an xe, i915 or NVIDIA Xid fault matched to its PCI
-  address. Faults within a second of a job stopping count as teardown; three
-  teardown incidents on one card within an hour also quarantine it. Status shows
-  `device_fault_*` health, or `fault_monitor_error` when the journal is
-  unreadable (add the account to `systemd-journal`). After the driver or card is
-  repaired, confirm that work and cleanup have settled on the host before
-  rebooting to clear the quarantine.
+- **Xe card reset or wedged:** `myce health` and `myce status --sections
+  machines,alerts` show the PCI address, recent kernel events and attempts
+  that held the card at each event. A queue-local engine reset or failed
+  page-fault response acts on a sole attributed attempt. Shared-card events
+  without a single candidate and TLB timeouts are diagnostic. A GT reset
+  holds the card and moves affected attempts without charging retries.
+  After the reset completes and the attempts exit, a PCI-targeted OpenCL
+  compute check must pass before the card returns to placement. A declared
+  wedge holds the card across worker restarts. Follow the host recovery
+  procedure when work and cleanup have settled. After a host reboot, the
+  same compute check must pass. The worker account needs access to the
+  kernel journal, Python 3 and an OpenCL GPU runtime that exposes the PCI
+  bus address. An unreadable journal or a failed compute check raises an
+  alert.
 - **Wait interrupted:** use the job ID from the saved receipt to run
   `myce wait JOB_ID` again. Its stdout contains terminal job states, and
   `myce status JOB_ID --history` shows retained detail.

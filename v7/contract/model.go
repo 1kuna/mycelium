@@ -216,15 +216,17 @@ func (s Sample) PoolsRoom(candidate AttemptRef, expected map[AttemptRef]map[stri
 
 // Sample is one live reading, taken together.
 type Sample struct {
-	LocalProcesses []ProcessMemory  `json:"-"`
-	At             time.Time        `json:"at"`
-	MemoryStale    bool             `json:"memory_stale,omitempty"` // the sampler missed its check-in period
-	Pools          []Pool           `json:"pools"`
-	FreeCPUs       float64          `json:"free_cpus"`
-	Disk           []DiskVolume     `json:"disk"`
-	RetiredCaches  []RetiredCache   `json:"retired_caches,omitempty"`
-	Owner          OwnerPresence    `json:"owner"`
-	Attempts       []AttemptReading `json:"attempts,omitempty"`
+	XPU                   []XPUHealth      `json:"xpu,omitempty"`
+	XPUMonitorUnavailable bool             `json:"xpu_monitor_unavailable,omitempty"`
+	LocalProcesses        []ProcessMemory  `json:"-"`
+	At                    time.Time        `json:"at"`
+	MemoryStale           bool             `json:"memory_stale,omitempty"` // the sampler missed its check-in period
+	Pools                 []Pool           `json:"pools"`
+	FreeCPUs              float64          `json:"free_cpus"`
+	Disk                  []DiskVolume     `json:"disk"`
+	RetiredCaches         []RetiredCache   `json:"retired_caches,omitempty"`
+	Owner                 OwnerPresence    `json:"owner"`
+	Attempts              []AttemptReading `json:"attempts,omitempty"`
 }
 
 // RetiredCache accounts for a removed worker cache tree. Shared blocks can
@@ -654,8 +656,9 @@ const (
 	StopRank            StopCause = "rank"             // higher-ranked same-tier waiting work (MY-70)
 	StopInteractiveTurn StopCause = "interactive_turn" // an interactive resident yields after sustained batch contention
 	StopYield           StopCause = "scarce_yield"     // portable work leaves a scarce host (MY-18, MY-26)
-	StopMemory          StopCause = "memory"           // memory v2 R4
-	StopOwner           StopCause = "owner"            // owner return / pressure (worker freezes first)
+	StopDeviceFault     StopCause = "device_fault"
+	StopMemory          StopCause = "memory" // memory v2 R4
+	StopOwner           StopCause = "owner"  // owner return / pressure (worker freezes first)
 	StopLeave           StopCause = "leave"
 	StopOff             StopCause = "maintenance"
 	StopUpgrade         StopCause = "upgrade"

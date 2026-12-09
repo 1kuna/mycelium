@@ -93,7 +93,8 @@ type DeletionReceipt struct {
 type CheckinReply struct {
 	DeletionAcks []AttemptRef      `json:"deletion_acks,omitempty"`
 	Directives   []Directive       `json:"directives"`
-	Period       time.Duration     `json:"period"`            // next check-in, measured from queue load
+	Period       time.Duration     `json:"period"` // next check-in, measured from queue load
+	DevicesOff   map[string]string `json:"devices_off,omitempty"`
 	Off          string            `json:"off,omitempty"`     // host maintenance reason
 	Leaving      bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
 	Release      *ReleaseTarget    `json:"release,omitempty"`
