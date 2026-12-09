@@ -321,6 +321,12 @@ them between jobs. The retired environment layout from #2948 is cleared once
 recovered attempts release custody. A build with unresolved process custody
 stays in place.
 
+An interrupted uv install starts with an empty environment and reuses
+the package downloads. The ready marker is written after the installed
+wheel records are checked. On upgrade, older uv environments become ready
+after the same check. Incomplete ones are evicted when their custody is
+clear and rebuilt when next needed.
+
 On Linux or macOS, an operator can send `SIGUSR1` to the running v7 worker
 to reclaim every eligible idle cache entry on its cache volume. With Linux
 systemd, use `systemctl --user kill --kill-whom=main --signal=SIGUSR1 myce-worker.service`

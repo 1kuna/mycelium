@@ -28,6 +28,7 @@ type stepRunner struct {
 	block   chan struct{} // set: steps run until it closes
 	fail    bool
 	orphan  *scriptedProc // what Adopt finds still running
+	install func(contract.ProcessSpec) error
 }
 
 type scriptedProc struct {
@@ -76,6 +77,23 @@ func (r *stepRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 	if err := os.WriteFile(filepath.Join(s.Workdir, name), nil, 0o600); err != nil {
 		return nil, err
 	}
+	if filepath.Base(s.Command[0]) == "uv" {
+		if err := os.MkdirAll(filepath.Join(s.Workdir, "venv", "lib", "python3.12", "site-packages"), 0700); err != nil {
+			return nil, err
+		}
+		bin := filepath.Join(s.Workdir, "venv", "bin")
+		if err := os.MkdirAll(bin, 0700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(bin, "python"), nil, 0700); err != nil {
+			return nil, err
+		}
+	}
+	if r.install != nil {
+		if err := r.install(s); err != nil {
+			return nil, err
+		}
+	}
 	r.mu.Lock()
 	r.starts = append(r.starts, name+" seen="+strings.Join(seen, ","))
 	block, fail := r.block, r.fail
@@ -121,40 +139,119 @@ func uvRecipe(t *testing.T) contract.EnvRequest {
 		Files: map[string][]byte{"requirements.txt": []byte("numpy==2.0.0\n")}}}
 }
 
-// A build stopped part way by a worker restart carries on in the same
-// folder: the next build sees the first build's progress.
-func TestStoppedBuildCarriesOn(t *testing.T) {
+// uv can copy a wheel's metadata before its payload. The next sync sees
+// the installed version and skips it unless Mycelium starts with a clean tree.
+func TestInterruptedUVInstallRebuildsFromCleanDirectory(t *testing.T) {
 	req := uvRecipe(t)
-	r := &stepRunner{block: make(chan struct{})}
+	site := filepath.Join("venv", "lib", "python3.12", "site-packages")
+	dist := filepath.Join(site, "example-1.0.dist-info")
+	payload := filepath.Join(site, "example.py")
+	record := []byte("example.py,sha256=test,9\nexample-1.0.dist-info/RECORD,,\n")
+	r := &stepRunner{orphan: &scriptedProc{done: make(chan contract.Exit, 1)}}
+	r.install = func(s contract.ProcessSpec) error {
+		if s.Command[len(s.Command)-1] != "requirements.txt" {
+			return nil
+		}
+		metadata := filepath.Join(s.Workdir, dist, "RECORD")
+		if _, err := os.Stat(metadata); err == nil {
+			return nil // uv sync trusts installed metadata
+		}
+		if err := os.MkdirAll(filepath.Dir(metadata), 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(metadata, record, 0600); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(s.Workdir, payload), []byte("complete\n"), 0600)
+	}
 	c := New(t.TempDir(), nil, r).(*Cache)
-	ctx, cancel := context.WithCancel(t.Context())
-	stopped := make(chan error, 1)
-	go func() { _, err := c.Prepare(ctx, req); stopped <- err }()
-	eventually(t, "the first step", func() bool { return len(r.record()) == 1 })
-	cancel() // the worker stops
-	if err := <-stopped; !errors.Is(err, context.Canceled) {
-		t.Fatalf("stopped build: %v", err)
+	key := RecipeKey(req.Recipe)
+	dir := c.envDir(key)
+	if err := os.MkdirAll(filepath.Join(dir, dist), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, dist, "RECORD"), record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	custody, _ := json.Marshal(contract.Custody{Leader: 7, Birth: "interrupted", Dirs: contract.AttemptDirs{Root: dir}})
+	if err := os.WriteFile(filepath.Join(dir, stepFile), custody, 0600); err != nil {
+		t.Fatal(err)
 	}
 	if ready := c.Ready(contract.Inventory{}); len(ready) != 0 {
 		t.Fatalf("unfinished build advertised ready: %v", ready)
 	}
-	r.mu.Lock()
-	r.block = nil
-	r.mu.Unlock()
+	r.orphan.end(137)
 	act, err := c.Prepare(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := r.record()
-	// The rerun venv step finds the first one's work, and so does the sync.
-	if len(got) != 3 || got[1] != "step-venv seen=step-venv" || got[2] != "step-requirements.txt seen=step-venv" {
-		t.Fatalf("steps %q", got)
-	}
-	if _, err := os.Stat(filepath.Join(act.Dir, "step-requirements.txt")); err != nil {
-		t.Fatal("the resumed build was not published")
+	if got, err := os.ReadFile(filepath.Join(act.Dir, payload)); err != nil || string(got) != "complete\n" {
+		t.Fatalf("published environment with incomplete wheel: %q, %v", got, err)
 	}
 	if entries := c.Entries(); len(entries) != 1 || entries[0].Key != act.Key {
 		t.Fatalf("entries %+v", entries)
+	}
+}
+
+func TestPublishedUVCacheMigration(t *testing.T) {
+	req := uvRecipe(t)
+	r := &stepRunner{}
+	c := New(t.TempDir(), nil, r).(*Cache)
+	key := RecipeKey(req.Recipe)
+	valid := strings.Repeat("a", 64)
+	for _, id := range []string{key, valid} {
+		dir := c.envDir(id)
+		dist := filepath.Join(dir, "venv/lib/python3.12/site-packages/example-1.0.dist-info")
+		bin := filepath.Join(dir, "venv/bin")
+		for _, subdir := range []string{dist, bin} {
+			if err := os.MkdirAll(subdir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(bin, "python"), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+		record := []byte("../../../bin/tool,sha256=test,1\nexample-1.0.dist-info/RECORD,,\nexample/__pycache__/mod.pyc,,\n")
+		if err := os.WriteFile(filepath.Join(dist, "RECORD"), record, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if id == valid {
+			if err := os.WriteFile(filepath.Join(bin, "tool"), []byte("x"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		data, _ := json.Marshal(marker{Key: id, Activation: map[string]string{"VIRTUAL_ENV": "venv", "PATH": "venv/bin"}})
+		if err := writeFile(filepath.Join(dir, markerFile), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req.CacheOnly = true
+	release := c.HoldRecovered()
+	if err := c.PruneRetired(t.Context()); err == nil {
+		t.Fatal("migration should defer eviction of a potentially held environment")
+	}
+	if got := c.Ready(contract.Inventory{}); !slices.Equal(got, []string{valid}) {
+		t.Fatalf("ready environments = %v, want only verified key", got)
+	}
+	if _, err := c.Prepare(t.Context(), req); err == nil {
+		t.Fatal("cache-only launch acquired an incomplete environment")
+	}
+	if _, err := os.Stat(c.envDir(key)); err != nil {
+		t.Fatal("migration removed the held tree", err)
+	}
+	release()
+	if err := c.PruneRetired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(c.envDir(key)); !os.IsNotExist(err) {
+		t.Fatalf("the incomplete environment survived migration: %v", err)
+	}
+	req.CacheOnly = false
+	if _, err := c.Prepare(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Ready(contract.Inventory{}); !slices.Contains(got, key) {
+		t.Fatalf("rebuilt environment not ready: %v", got)
 	}
 }
 
@@ -185,7 +282,7 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 	if err := os.MkdirAll(partial, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(contract.Custody{Leader: 7, Birth: "earlier"})
+	b, _ := json.Marshal(contract.Custody{Leader: 7, Birth: "earlier", Dirs: contract.AttemptDirs{Root: partial}})
 	if err := os.WriteFile(filepath.Join(partial, stepFile), b, 0o600); err != nil {
 		t.Fatal(err)
 	}

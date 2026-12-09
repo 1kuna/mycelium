@@ -67,13 +67,14 @@ const stepFile = ".myce-build-step.json"
 
 // marker is written last into a built environment: the build is complete.
 type marker struct {
-	Key        string            `json:"key"`
-	Backend    string            `json:"backend"`
-	Activation map[string]string `json:"activation"` // values relative to the environment dir
-	Bytes      uint64            `json:"bytes"`
-	Build      time.Duration     `json:"build"`
-	PeakBytes  uint64            `json:"peak_bytes"`
-	CPUSeconds float64           `json:"cpu_seconds"`
+	Key                 string            `json:"key"`
+	Backend             string            `json:"backend"`
+	Activation          map[string]string `json:"activation"` // values relative to the environment dir
+	Bytes               uint64            `json:"bytes"`
+	Build               time.Duration     `json:"build"`
+	PeakBytes           uint64            `json:"peak_bytes"`
+	CPUSeconds          float64           `json:"cpu_seconds"`
+	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 }
 
 // check records one passed qualification and what it ran against.
@@ -343,7 +344,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 	if req.CacheOnly {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if m, err := readMarker(dir); err == nil && m.Key == r.Key {
+		if m, err := readMarker(dir); err == nil && m.Key == r.Key && !m.needsWheelCheck() {
 			c.inUse[r.Key]++
 			now := time.Now()
 			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
@@ -361,6 +362,9 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		unlock = c.lockKey(r.Key)
 	}
 	defer unlock()
+	if err := c.checkCachedWheels(ctx, r.Key, logs); err != nil {
+		return contract.Activation{}, err
+	}
 	c.mu.Lock()
 	c.inUse[r.Key]++
 	c.mu.Unlock()
@@ -423,12 +427,14 @@ func writeFile(p string, b []byte) error {
 
 // build installs into the path jobs will run from and publishes only the
 // marker. Launchers and package metadata can embed absolute install paths.
-// After an interruption, package managers can continue in that directory.
-// Custom builds and failed steps start clean; downloads survive either way.
+// uv can write a wheel's installed metadata before it finishes copying
+// the payload. A later sync trusts the metadata, so an unpublished uv
+// install must start clean. Shared package downloads survive the reset.
 func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
 	dir := c.envDir(r.Key)
-	resumable := len(r.Build) == 0
-	if err := c.settle(ctx, dir, !resumable, logs); err != nil {
+	custom := len(r.Build) > 0
+	uv := r.LockFile != "" && (r.Backend == "" || r.Backend == "uv")
+	if err := c.settle(ctx, dir, custom, logs); err != nil {
 		return marker{}, err
 	}
 	if req.BackgroundRAM > 0 {
@@ -440,7 +446,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			}
 		}()
 	}
-	if !resumable {
+	if custom || uv {
 		if err := os.RemoveAll(dir); err != nil {
 			return marker{}, err
 		}
@@ -489,6 +495,13 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 	}
+	if uv {
+		if err := checkWheelRecords(ctx, dir, m); err != nil {
+			_ = os.RemoveAll(dir)
+			return marker{}, fmt.Errorf("environment build integrity: %w", err)
+		}
+		m.WheelRecordsChecked = true
+	}
 	if req.BackgroundRAM > 0 {
 		if err := ctx.Err(); err != nil {
 			return marker{}, err
@@ -517,26 +530,28 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Writer) error {
 	path := filepath.Join(dir, stepFile)
 	b, err := os.ReadFile(path)
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
 	var cust contract.Custody
-	if json.Unmarshal(b, &cust) == nil {
-		// None of the step's own output reached logs yet; the runtime starts
-		// it where that step began in the folder's log, after the earlier steps.
-		if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
-			fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
-			if kill {
-				_ = p.Kill()
-			}
-			select {
-			case <-p.Done():
-			case <-ctx.Done():
-				_ = p.Kill()
-				<-p.Done()
-				return ctx.Err()
-			}
+	if err := json.Unmarshal(b, &cust); err != nil || cust.Dirs.Root != dir {
+		return errors.New("environment build custody is unreadable or names another directory")
+	}
+	if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
+		fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
+		if kill {
+			_ = p.Kill()
 		}
+		select {
+		case <-p.Done():
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	} else if !c.buildInactive(dir) {
+		return errors.New("environment build may still be running")
 	}
 	return os.Remove(path)
 }
@@ -804,7 +819,7 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
-		if m, err := readMarker(dir); err != nil || m.Key != d.Name() {
+		if m, err := readMarker(dir); err != nil || m.Key != d.Name() || m.needsWheelCheck() {
 			continue
 		}
 		out = append(out, d.Name())
@@ -882,6 +897,12 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	defer unlock()
+	return c.removeEnvironment(key)
+}
+
+// removeEnvironment requires the key lock. The ready path disappears
+// atomically, so neither an acquire nor Ready can see a half-removed tree.
+func (c *Cache) removeEnvironment(key string) error {
 	dir := c.envDir(key)
 	if !c.buildInactive(dir) {
 		return fmt.Errorf("environment build %s may still be running", short(key))

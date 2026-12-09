@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,24 +28,25 @@ func (c *Cache) HoldRecovered() func() {
 	}
 }
 
-// PruneRetired removes builds the current cache can never reuse. New
-// commands only use envs-v2 and cannot acquire the retired paths.
+// PruneRetired removes builds the current cache can never reuse. It also
+// checks Python caches published by workers that resumed partial installs.
 func (c *Cache) PruneRetired(ctx context.Context) error {
+	checked := c.checkCachedEnvironments(ctx, log.Writer())
 	c.mu.Lock()
 	held := c.recovered > 0
 	c.mu.Unlock()
 	if held {
-		return nil
+		return checked
 	}
 	root := filepath.Join(c.root, retiredEnvsDir)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return checked
 	}
 	if err != nil {
-		return err
+		return errors.Join(checked, err)
 	}
-	var failed error
+	failed := checked
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
