@@ -268,6 +268,38 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("pending grant used attempt %d", got)
 		}
 	})
+	t.Run("pending unified grant waits for its full RAM reservation", func(t *testing.T) {
+		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
+			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
+		f := newFleet(t, unified)
+		m := f.machine("unified-a")
+		m.reserve = 4 * gib
+		running := f.submit(gpu("resident", 96))
+		f.until("resident command starts", m.runsAny(running.ID))
+		a := m.attempt(running.ID)
+		a.foot, m.ownerRAM = 96*gib, 4*gib
+		f.step()
+		s := sized(gpu("canary", 2.5), 1)
+		pending := f.submit(s)
+		f.tick()
+		if j := f.job(pending.ID); j.Attempt != 1 || j.StartedAt != nil {
+			t.Fatalf("expected one pending grant, got attempt %d started %v", j.Attempt, j.StartedAt)
+		}
+		a.foot = 111 * gib // 6 GiB free, 2 GiB above the reserve
+		f.clock.Advance(time.Second)
+		m.checkin()
+		if m.attempt(pending.ID) != nil {
+			t.Fatal("launch used a grant after the resident exceeded its reservation")
+		}
+		if a.stop != nil {
+			t.Fatalf("resident stopped above the RAM reserve: %+v", a.stop)
+		}
+		m.ownerRAM = 2 * gib
+		f.until("room returns for the same grant", m.runsAny(pending.ID))
+		if got := m.attempt(pending.ID).ref.Attempt; got != 1 {
+			t.Fatalf("pending grant used attempt %d", got)
+		}
+	})
 	t.Run("unified RAM pressure cannot cycle a fitting load", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}

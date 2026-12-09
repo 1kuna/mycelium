@@ -55,7 +55,6 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	for _, r := range c.Attempts {
 		reported[store.AttemptID(r.Ref)] = r
 	}
-	ram := slices.IndexFunc(c.Sample.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
 	var reply contract.CheckinReply
 	changed := false
 	err := q.tx(func(w *txn) error {
@@ -128,10 +127,18 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if m = q.machines[c.Machine]; m == nil {
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
 	}
-	if ram < 0 || c.Sample.Pools[ram].BlocksStart() || m.awaitingRAM(c.Sample) {
-		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
-			return d.Action == contract.ActStart
-		})
+	if slices.ContainsFunc(reply.Directives, func(d contract.Directive) bool { return d.Action == contract.ActStart }) {
+		expected := map[contract.AttemptRef]uint64{}
+		for _, a := range q.attempts {
+			if a.Machine == c.Machine {
+				expected[a.Ref] = a.Expected["ram"]
+			}
+		}
+		if m.awaitingRAM(c.Sample) || !c.Sample.RAMRoom(expected) {
+			reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
+				return d.Action == contract.ActStart
+			})
+		}
 	}
 	workerStops := map[contract.AttemptRef]bool{}
 	for _, r := range c.Attempts {
@@ -369,7 +376,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample) bool {
-	if int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) {
+	if a.MemoryStale != b.MemoryStale || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {

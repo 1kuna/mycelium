@@ -113,14 +113,53 @@ func (p Pool) Ceiling() uint64 {
 	return afterReserve - min(afterReserve, p.OwnersPeakBytes)
 }
 
+// MemoryCharge is R1's commitment and its portion not already reflected in
+// the pool's free reading. A missing footprint earns no credit.
+func (r AttemptReading) MemoryCharge(pool string, expected uint64) (commit, hold uint64) {
+	foot := r.Footprint[pool]
+	commit = max(expected, foot, r.HighWater[pool])
+	return commit, commit - foot
+}
+
+// RAMRoom reports whether measured RAM can cover all existing reservations,
+// including a grant about to start.
+func (s Sample) RAMRoom(expected map[AttemptRef]uint64) bool {
+	for _, p := range s.Pools {
+		if p.Name != "ram" {
+			continue
+		}
+		if s.MemoryStale || p.BlocksStart() {
+			return false
+		}
+		free, ceiling := p.FreeBytes-min(p.FreeBytes, p.ReserveBytes), p.Ceiling()
+		readings := make(map[AttemptRef]AttemptReading, len(s.Attempts))
+		for _, r := range s.Attempts {
+			if _, live := expected[r.Ref]; !live {
+				return false // wait for the pool reading after release
+			}
+			readings[r.Ref] = r
+		}
+		for ref, e := range expected {
+			commit, hold := readings[ref].MemoryCharge("ram", e)
+			if commit > ceiling || hold > free {
+				return false
+			}
+			ceiling, free = ceiling-commit, free-hold
+		}
+		return true
+	}
+	return false
+}
+
 // Sample is one live reading, taken together.
 type Sample struct {
-	At       time.Time        `json:"at"`
-	Pools    []Pool           `json:"pools"`
-	FreeCPUs float64          `json:"free_cpus"`
-	Disk     []DiskVolume     `json:"disk"`
-	Owner    OwnerPresence    `json:"owner"`
-	Attempts []AttemptReading `json:"attempts,omitempty"`
+	At          time.Time        `json:"at"`
+	MemoryStale bool             `json:"memory_stale,omitempty"` // the sampler missed its check-in period
+	Pools       []Pool           `json:"pools"`
+	FreeCPUs    float64          `json:"free_cpus"`
+	Disk        []DiskVolume     `json:"disk"`
+	Owner       OwnerPresence    `json:"owner"`
+	Attempts    []AttemptReading `json:"attempts,omitempty"`
 }
 
 type DiskVolume struct {

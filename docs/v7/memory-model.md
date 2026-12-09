@@ -214,7 +214,7 @@ launches before available memory runs out.
 ### 2.5 Admission (R1, same form)
 
 Each running attempt has:
-- a commitment `c = max(E, high-water)`;
+- a commitment `c = max(E, high-water, footprint)`;
 - a hold `h = c − footprint`, never below 0.
 
 An attempt the sample doesn't list yet holds and commits its whole E. Slack
@@ -225,18 +225,23 @@ S is then:
   computed.
 - Card: `S = min(free − Σh, capacity − Σc)`.
 
-A job starts where RAM is not short and E ≤ S on every pool it needs. A
-pending grant waits for a RAM reading with room before the start is sent.
+A job starts where RAM is not short and E ≤ S on every pool it needs. Before
+sending a pending grant's start, the queue checks that the new RAM reading
+covers every commitment, including that grant. A release removes its
+commitment, and the pool reading determines how much memory is free.
+If the current reading still lists the released attempt, placement waits
+for the next reading.
 After a memory stop, placement waits for a RAM reading newer than the stop's
 release evidence. A reading carried beside the release report cannot clear
 the hold, which survives a queue restart.
 A machine is too small when E > capacity − R − P on RAM, or E > capacity
 on a card.
 
-S doesn't change while an attempt grows within its E: its footprint rises as
-its hold falls. So a sample a few seconds old admits the same jobs as a
-fresh one. Staleness matters only for growth past E and for the owners, and
-§2.6 covers both.
+With owners' use steady, S doesn't change while an attempt grows within its
+E: its footprint rises as its hold falls. Growth past E and changes in
+owners' use can consume room between readings. The queue withholds new
+placement and pending starts when the worker's last reading is older than
+its check-in period.
 
 The planner already computes `slack = min(free − holds, ceil − commits)`
 (`v7/plan/room.go:157`). Only its inputs change: `ceil = capacity − R − P`,
@@ -323,15 +328,16 @@ If RAM truly runs out, the kernel decides.
   resolution, which packing now relies on.
 - **Missing:**
   - An attempt whose reading fails is not clean, so it teaches no peak. It
-    keeps its last high-water and hold, which can only over-reserve. It
-    isn't judged over E on that reading.
+    keeps its last high-water and holds the full commitment until a paired
+    footprint can be read. It isn't judged over E on that reading.
   - A pool whose free can't be read admits nothing (`no memory reading`).
   - A card whose driver fails offers nothing until the inventory names the
     fault.
 - **Slow:** a blocked device read delays the next complete sample and its
   stop decisions. CUDA attempts share one device query. On the unified host,
   the query blocked for 12.7 s during an 84 GiB load. Check-ins carry the last
-  finished sample (#2929). Nothing divides by time, and a slow reading
+  finished sample (#2929), flagged when it is too old for admission.
+  Nothing divides by time, and a slow reading
   changes neither the reserve nor the owners' peak.
 - **Blind spot:** growth past E while a read blocks. No counter sees it on
   unified CUDA, because the per-process device counter is the one that

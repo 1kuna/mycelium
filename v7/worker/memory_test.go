@@ -66,9 +66,9 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 	h.clock.Advance(contract.MemoryPeriod)
 	set(4*step, true)
 	h.cycle()
-	check(h.api.last().Sample, slack-step)
-	if r := h.api.last().Sample.Attempts[0]; r.Clean || r.Footprint["ram"] != 3*step || r.HighWater["ram"] != 3*step {
-		t.Fatalf("incomplete read replaced the prior hold or peak: %+v", r)
+	check(h.api.last().Sample, slack-4*step)
+	if r := h.api.last().Sample.Attempts[0]; r.Clean || len(r.Footprint) != 0 || r.HighWater["ram"] != 3*step {
+		t.Fatalf("incomplete read claimed a current footprint or lost the previous peak: %+v", r)
 	}
 	gate, entered, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	h.prober.mu.Lock()
@@ -86,7 +86,9 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 	h.clock.Advance(12700 * time.Millisecond)
 	set(expected, false)
 	h.w.cycle(h.ctx)
-	check(h.api.last().Sample, slack-step)
+	if s := h.api.last().Sample; !s.MemoryStale {
+		t.Fatal("blocked read advertised cached RAM for new starts")
+	}
 	close(gate)
 	<-finished
 	h.w.cycle(h.ctx)
