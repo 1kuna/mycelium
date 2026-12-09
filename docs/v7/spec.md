@@ -632,8 +632,8 @@ it reads. The guard test in `v7/contract` keeps every v7 package off
 `mycelium/internal/...`. After cutover a mechanical `git mv v7/* .` with an
 import rewrite is optional.
 
-Writers merge to branch `v7` only. Main is untouched until the cutover
-release.
+Writers merged to branch `v7` until the cutover. Since 2026-12-09 `main`
+carries v7; merge there.
 
 ### 4.2 Packages and one-way imports
 
@@ -1325,9 +1325,10 @@ compressed job records, normalized-state markers). Instead:
 
 ### 6.2 Fleet cutover: all at once, at a quiet time
 
-**Recommendation: all at once, not MY-42 rolling interop. This needs the
-maintainer's decision**, because MY-42 says the previous release
-interoperates for rolling upgrades.
+**Settled: all at once, not MY-42 rolling interop.** The fleet switched in
+one planned pause. The rollback period ended on 2026-12-09 and finalization
+retired r6.77's state ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
+The rest of this section is the cutover design, kept as history.
 
 Why: rolling interop means v7 speaking r6.77's worker protocol
 (`host-launch-v3` with about a dozen protocol headers and a 109-field machine
@@ -1448,16 +1449,18 @@ Repeat the same jobs on the live fleet right after step 5 of §6.2:
 Each canary records pass or fail on the cutover issue, with what it couldn't
 show.
 
-## 8. Decisions for the maintainer
+## 8. Cutover decisions (settled)
 
-1. **All-at-once fleet cutover instead of MY-42 rolling interop** (§6.2), at
-   a chosen quiet time.
+The cutover is done; these are its record, not open questions.
+
+1. **All-at-once fleet cutover instead of MY-42 rolling interop** (§6.2).
 2. **Retired-format jobs at cutover.** MY-73 retires legacy checkpoint
-   formats, NAS-path input maps and NAS result delivery "after migration". If
-   the import dry run finds non-terminal jobs still using them, either wait
-   for them or accept that they restart in the current format.
+   formats, NAS-path input maps and NAS result delivery "after migration".
+   A non-production job still using them restarted in the current format; a
+   production one blocked the cutover until it finished
+   ([cutover.md](cutover.md)).
 3. **r6.77 caches are not reused.** Environments rebuild on first demand
-   after cutover: a one-time setup cost, priced by the planner.
+   after cutover, and finalization retired the old caches.
 
 ## 9. Not verified by this blueprint
 

@@ -523,28 +523,14 @@ Rehearse on an isolated queue fixture before an authorized cutover. Measure disk
 headroom, transfer and verification time, and restore/rejoin time for the actual
 roots; derive downtime and recovery expectations from that rehearsal.
 
-### Queue-only rollback to the previous release
+### No release rollback
 
-[MY-42](DECISIONS.md#my-42) supports the current release and its immediate
-predecessor. Before rolling back, verify the exact installed pair with the
-[release compatibility checks](development.md#release-upgrade-compatibility).
-The procedure uses the complete current state generation.
-
-1. Stop the queue service and prevent its supervisor from restarting it. Verify
-   the queue process is gone. Preserve the complete stopped generation described
-   below. Keep worker spools, joining identity, file store and configured roots
-   in place; workers can reconnect with their existing sessions and custody.
-2. Start the exact previous queue binary with the preserved config and roots,
-   using the existing installation's release-replacement procedure. Verify the
-   expected job IDs, pending custody and worker reconnection before resuming
-   submissions. This is an operator-directed queue rollback; it does not
-   downgrade or restart workers. Normal restart grace and attempt fencing apply.
-
-The adjacent-release check exercises both reopen directions. If a rollback
-needs a backup, restore its database and referenced files as one generation.
-
-After changing the running queue release in either direction,
-[verify the installed consumer skill](#verify-the-installed-consumer-skill).
+v7 has no rollback to an earlier release. Recover with a
+[v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
+state. r6.77 can't read v7 state, and the cutover's
+[finalization](v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
+state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). Restore a backup
+only as one complete generation, below.
 
 ### Preserve one complete generation
 

@@ -162,13 +162,14 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ### r6.77 cutover finalization
 
-- 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Implementation and fleet verification are tracked in [#2962](https://github.com/1kuna/mycelium/issues/2962).
+- 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Finalization retired r6.77's state and cutover archives on every machine ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
 
 ### 7. One runtime; fix forward
 <a id="my-03"></a><a id="my-42"></a>
 
-- Maintain one v3 runtime. Earlier versions live only in tagged history: no compatibility layers, old-version fallback or automatic rollback machinery. Fix forward. (MY-03)
+- Maintain one runtime. Earlier versions live only in tagged history: no compatibility layers, old-version fallback or automatic rollback machinery. Fix forward. (MY-03)
 - Only the previous release interoperates, for rolling upgrades; drop older migration code. (MY-42)
+- The r6.77-to-v7 cutover ran all at once, not as rolling interoperation. Its rollback period ended on 2026-12-09 and finalization retired r6.77's state (#2962). MY-42 doesn't call for keeping or restoring r6.77 state.
 
 <details><summary>Sources</summary>
 
