@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -64,6 +65,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeAccepted:
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		q.finish(w, j, contract.StateSucceeded, "", "")
+	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
+		// A memory stop is a move (spec §2.5): the job keeps its ID and
+		// spends no retry, and its next attempt waits for the raised E
+		// (memory v2 R5), or under the capacity hold when no machine can
+		// hold it. Failing it lost work a retry at the larger E would run.
+		j.Cause = cause
+		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak")+"; retrying at a larger expected peak")
 	case outcome == contract.OutcomeJobFault:
 		if res != nil {
 			j.ExitCode = res.ExitCode

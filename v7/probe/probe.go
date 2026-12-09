@@ -20,7 +20,7 @@ import (
 
 // Local is the prober for this machine.
 func Local(cfg contract.NodeConfig) contract.Prober {
-	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pools: map[string]*poolHistory{}}
+	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pools: map[string]*poolHistory{}, clock: time.Now}
 	p.cpu.base.busy, p.cpu.base.total, _ = readCPU() // the first sample's base
 	go p.watch()
 	return p
@@ -29,6 +29,7 @@ func Local(cfg contract.NodeConfig) contract.Prober {
 type local struct {
 	cfg     contract.NodeConfig
 	signals chan contract.HostSignal
+	clock   func() time.Time // time.Now; tests step it through a reading
 
 	mu       sync.Mutex
 	inv      *contract.Inventory
@@ -152,6 +153,13 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 // readings follow the footprints in the same pass, so a load can't make
 // them disagree. Keep's stop time is the detection period plus how long
 // this reading took: growth after one reading is seen at the next.
+//
+// Keep's history takes the reading as of when the footprints were read, not
+// when the reading began. A footprint read can block for seconds while a
+// driver serves a large allocation (12.7 s on the unified host during an
+// 84 GiB load): dated at its start, the whole load landed in one detection
+// period, keep's growth read about 380 GiB/s, and keep held 90 GiB of a
+// 121 GiB pool for a day.
 func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	p.mu.Lock()
 	inv := p.inv
@@ -163,8 +171,8 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		inv = &i
 	}
-	now := time.Now()
-	s := contract.Sample{At: now}
+	began := p.clock()
+	s := contract.Sample{At: began}
 	read := true // every attempt's footprint read whole this sample
 	for _, a := range attempts {
 		r, err := a.Reading()
@@ -173,6 +181,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		s.Attempts = append(s.Attempts, r)
 	}
+	now := p.clock() // when the footprints were read
 	total, avail, err := hostMemory()
 	if err != nil {
 		return s, err
@@ -183,7 +192,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 	if err != nil {
 		p.emit(contract.SignalInventory)
 	}
-	stop := contract.MemoryPeriod + time.Since(now)
+	stop := contract.MemoryPeriod + p.clock().Sub(began)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -202,12 +211,24 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		s.Pools[0].FreeBytes = min(s.Pools[0].FreeBytes, ramCap-min(ramCap, used))
 	}
 	for _, d := range inv.Devices {
-		if d.Unified {
-			continue
+		if !d.Unified {
+			s.Pools = append(s.Pools, cardPool(d, free[d.ID]))
 		}
-		s.Pools = append(s.Pools, p.pool(d.ID, now, d.MemoryBytes, free[d.ID], 0, false, s.Attempts, read, stop))
 	}
 	return s, nil
+}
+
+// cardPool is a discrete card's pool: the driver's free memory, with no
+// keep. A card has no owners' part for a keep to protect: an allocation past
+// the card fails inside the program that made it, and the host is unaffected
+// (memory v2 5.1; a card's E is the whole card until measured). Nor can a
+// burst be measured on it: the driver's free counter and the attempts'
+// per-client counters disagree during a load (memory v2 R5). On the XPU host
+// a model load's own 17-24 GiB step read as growth and burst and left a keep
+// of 26-29 GiB on each 32 GiB card, so a whole-card job's E fell to the rest
+// (0 to 14 GiB) and the job was stopped over it while loading.
+func cardPool(d contract.Device, free uint64) contract.Pool {
+	return contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: min(free, d.MemoryBytes)}
 }
 
 // presence is the machine's kind and the owner's switch (MY-65, MY-72). A

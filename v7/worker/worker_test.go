@@ -1097,15 +1097,33 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 }
 
 // Memory v2 R4: on an uncontained pool below keep, an attempt over its E is
-// killed at once from the worker's own sample, as the job's fault.
+// killed at once from the worker's own sample, and the stop names the pool,
+// the footprint, E and keep. A full pool with no keep (a discrete card) is
+// just full: on the XPU host the immediate stop killed card jobs at 4 KiB
+// over an E of 0.
 func TestMemoryStopOverExpected(t *testing.T) {
 	h := newHarness(t)
 	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1), start(ref2)}})
+	wholeCard := func(l *contract.Launch) { l.Expected["card:0"] = 0 } // a whole card whose reach read 0
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1), start(ref2, wholeCard)}})
 	h.cycle()
 	h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(ref2, contract.PhaseRunning)() }, false)
+	card := map[string]uint64{"ram": 1 << 29, "card:0": 4 << 30}
 	h.prober.set(func(s *contract.Sample) {
-		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 0}}
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 1 << 30}, {Name: "card:0", CapacityBytes: 4 << 30, FreeBytes: 0}}
+		s.Attempts = []contract.AttemptReading{
+			{Ref: ref1, Footprint: map[string]uint64{"ram": 2 << 30}, HighWater: map[string]uint64{"ram": 2 << 30}, Clean: true},
+			{Ref: ref2, Footprint: card, HighWater: card, Clean: true},
+		}
+	})
+	h.cycle()
+	for i := range 2 {
+		if _, killed, _, _ := h.runner.proc(i).state(); killed != 0 {
+			t.Fatal("an attempt was killed on a pool with no keep")
+		}
+	}
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 0, KeepBytes: 1 << 30}}
 		s.Attempts = []contract.AttemptReading{
 			{Ref: ref1, Footprint: map[string]uint64{"ram": 2 << 30}, HighWater: map[string]uint64{"ram": 2 << 30}, Clean: true},
 			{Ref: ref2, Footprint: map[string]uint64{"ram": 1 << 29}, HighWater: map[string]uint64{"ram": 1 << 29}, Clean: true},
@@ -1127,6 +1145,9 @@ func TestMemoryStopOverExpected(t *testing.T) {
 	if res.Outcome != contract.OutcomeJobFault || !res.Peaks["ram"].OverE || res.Peaks["ram"].Bytes != 2<<30 {
 		t.Fatalf("result: %+v", res)
 	}
+	if want := "host RAM: footprint 2.00 GiB over its expected 1.00 GiB while the pool was below its keep of 1.00 GiB (capacity 8.00 GiB)"; res.Cause == nil || res.Cause.Reason != want {
+		t.Fatalf("cause %+v, want reason %q", res.Cause, want)
+	}
 }
 
 // While an attempt runs beside a pool the kernel doesn't contain, the
@@ -1137,7 +1158,7 @@ func TestMemoryStopOverExpected(t *testing.T) {
 func TestMemoryReadEveryDetectionPeriod(t *testing.T) {
 	h := newHarness(t)
 	h.prober.set(func(s *contract.Sample) {
-		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 4 << 30}}
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 4 << 30, KeepBytes: 1 << 30}}
 		s.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 1 << 29}, Clean: true}}
 	})
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})

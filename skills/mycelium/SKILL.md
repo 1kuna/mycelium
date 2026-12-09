@@ -29,6 +29,15 @@ Declare genuine requirements so Mycelium can place the job. Use native commands,
 
 CUDA jobs receive integer ordinals in `CUDA_VISIBLE_DEVICES` with `CUDA_DEVICE_ORDER=PCI_BUS_ID`. The ordinals refer to the job’s device view, so a single assigned GPU under native device-node isolation has mask `0`. Let Mycelium set both variables.
 
+Device memory figures are per card. `needs.min_device_memory_gb` is a hard minimum each assigned card must have; a card smaller than it can't run the job. Until a run is measured, a job holds each discrete card whole, so `memory_gb` sizes only a unified-memory host's first run, where it adds to `host_memory_gb` in the one shared pool. After a run, its measured peaks size it. A job that outgrows its expected peak while the machine is short of memory is stopped and retried at double, with the pool and bytes in `execution_cause.reason`. For work no single card holds, list one device per card: two entries lease two cards of one host. The count matters, not the names. Divide the minimum by the card count. A llama.cpp server as a sidecar, on one card and then on two:
+
+```yaml
+needs: {platform: {required: [xpu]}, cpu_cores: 8, min_device_memory_gb: 18}
+needs: {platform: {required: [xpu]}, cpu_cores: 8, min_device_memory_gb: 12, gpu: {devices: [xpu:0, xpu:1]}}
+```
+
+The job sees its cards as devices 0 and 1 (`ZE_AFFINITY_MASK`, or `CUDA_VISIBLE_DEVICES`). Pass llama.cpp `--split-mode layer` for the two-card form.
+
 Run `myce portability --adapter .mycelium/adapter.yaml --entry NAME` and `myce spec check --resolve --entry NAME .mycelium/adapter.yaml`. Fix gaps the resolver identifies. [Portability recipes](references/portability.md) cover backends, tools and locks.
 
 Check for imports or data files missing from the frozen source scope by running

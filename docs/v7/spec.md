@@ -264,7 +264,11 @@ built whole. What package `plan` must do:
     holds, slack, R1–R5. The planner applies R1–R3 and the queue-side R4; the
     worker applies R4's immediate stop on uncontained pools; `learn` applies
     R5. CPU is charged measured cores (MY-61). A unified-memory machine has
-    one pool, never counted twice (MY-29).
+    one pool, never counted twice (MY-29). A discrete card keeps nothing: an
+    allocation past it fails inside the job, and its driver counter can't
+    measure another owner's burst, so its free is the driver's and the
+    immediate stop never acts on it. Keep's history dates a reading when its
+    footprints were read. Device figures in `needs` are per card.
 
 The planner is a pure function over a `contract.Snapshot`. One pass fills
 every free slot it can; a check-in hands a machine all of its planned starts.

@@ -203,6 +203,74 @@ func TestKeepThroughStartLoadAndExit(t *testing.T) {
 	}
 }
 
+// A footprint read can block while a driver serves a large allocation.
+// Live on the unified host (#2928, round 4): one reading took 12.7 s during
+// an 84 GiB load. Dated at its start, the load landed in one detection
+// period: growth read about 380 GiB/s and keep held 90 GiB of the 121 GiB
+// pool afterwards. Dated when its footprints were read, the growth is the
+// load over the time it took.
+func TestKeepDatesReadingWhenFootprintsRead(t *testing.T) {
+	const gib = 1 << 30
+	at := time.Unix(1_000_000, 0)
+	p := &local{pools: map[string]*poolHistory{}, inv: &contract.Inventory{Containment: "none"}, clock: func() time.Time { return at }}
+	ref := contract.AttemptRef{Job: "j", Attempt: 1}
+	foot, took := uint64(10*gib), time.Duration(0)
+	attempt := steppedProcess{read: func() contract.AttemptReading {
+		at = at.Add(took)
+		return contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": foot}, Clean: true}
+	}}
+	keep := func() uint64 {
+		t.Helper()
+		s, err := p.Memory(context.Background(), []contract.Process{attempt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(contract.MemoryPeriod)
+		return s.Pools[0].KeepBytes
+	}
+	keep()
+	foot, took = 84*gib, 12700*time.Millisecond // the blocked reading
+	keep()
+	took = 0
+	// Steady at 84 GiB. The rate is 74 GiB over about 12.9 s, so the stop
+	// term is about 1.1 GiB; the host's own memory moves a little between
+	// readings, which the burst may hold.
+	if got := keep(); got > 2*gib {
+		t.Fatalf("keep %.1f GiB after a 74 GiB load read over 12.7 s", float64(got)/gib)
+	}
+}
+
+// A discrete card keeps nothing: an allocation past it fails inside the job
+// and the host is unaffected, and the driver's free counter can't separate
+// another owner from a load. Live on the XPU host, a model load's own step
+// left a keep of 26-29 GiB on each 32 GiB card, and a whole-card job's E
+// fell to what was left.
+func TestCardPoolKeepsNothing(t *testing.T) {
+	const gib = 1 << 30
+	at := time.Unix(1_000_000, 0)
+	card := contract.Device{ID: "card:0", Platform: "fake", MemoryBytes: 32 * gib}
+	p := &local{pools: map[string]*poolHistory{}, inv: &contract.Inventory{Containment: "cgroup-v2", Devices: []contract.Device{card}}, clock: func() time.Time { return at }}
+	ref := contract.AttemptRef{Job: "j", Attempt: 1}
+	for _, f := range []uint64{0, 24 * gib, 24 * gib} { // a 24 GiB step within one detection period
+		attempt := fakeProcess{reading: contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": gib, "card:0": f}, Clean: true}}
+		s, err := p.Memory(context.Background(), []contract.Process{attempt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pool := s.Pools[1]; pool.Name != "card:0" || pool.KeepBytes != 0 {
+			t.Fatalf("card pool %+v after a %d GiB footprint", pool, f/gib)
+		}
+		at = at.Add(contract.MemoryPeriod)
+	}
+}
+
+type steppedProcess struct {
+	contract.Process
+	read func() contract.AttemptReading
+}
+
+func (s steppedProcess) Reading() (contract.AttemptReading, error) { return s.read(), nil }
+
 func TestUsualPause(t *testing.T) {
 	var p pauses
 	res := 250 * time.Millisecond
