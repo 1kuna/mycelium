@@ -20,7 +20,7 @@ import (
 
 // Local is the prober for this machine.
 func Local(cfg contract.NodeConfig) contract.Prober {
-	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16)}
+	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pressure: openPressure()}
 	p.cpu.base.busy, p.cpu.base.total, _ = readCPU() // the first sample's base
 	go p.watch()
 	return p
