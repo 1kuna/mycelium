@@ -30,7 +30,7 @@ type stopReq struct {
 	kill   bool          // kill the tree now
 	grace  time.Duration // bound on save-and-exit; 0 = the measured rule
 	wall   bool          // the job's own wall time ran out
-	reason string        // a memory stop's pool, footprint, E and keep
+	reason string        // a memory stop's pool, footprint, E, free and reserve
 }
 
 // saveGrace is the measured save time plus one control window, the time to
@@ -54,7 +54,7 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	switch {
 	case r.cause == contract.StopCancel:
 		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
-	case over:
+	case r.cause == contract.StopMemory && (over || r.reason != ""):
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: r.reason}
 	case r.wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
@@ -74,7 +74,10 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		}
 		if r.kill && !a.stop.kill {
 			a.stop.kill = true
-			if a.proc != nil {
+			if r.reason != "" && a.stop.cause != contract.StopCancel {
+				a.stop.cause, a.stop.reason, a.stop.wall = r.cause, r.reason, false
+			}
+			if a.proc != nil && !a.xpu {
 				killTree(a)
 			}
 		}
@@ -95,8 +98,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 // the queue ordered and for a tree it let go: SIGTERM, then a kill after
 // the grace (at once without one). An XPU tree is cooperative: a kernel
 // has no safe point we can prove, and a kill while one runs can wedge the
-// driver, so it gets SIGTERM and is waited for. Only an explicit kill (a
-// memory stop, or a cancellation after its grace) skips the SIGTERM.
+// driver, so it gets SIGTERM and is waited for, even on a kill request.
 func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 	if a.phase == contract.PhaseFrozen {
 		// A frozen tree can't reach a save point. A saving job thaws at
@@ -107,7 +109,7 @@ func (w *worker) stopTreeLocked(a *attempt, r stopReq) {
 		a.frozenAt = time.Time{}
 		a.phase = contract.PhaseRunning
 	}
-	if r.kill {
+	if r.kill && !a.xpu {
 		killTree(a)
 		return
 	}
@@ -206,37 +208,34 @@ func (w *worker) ownerRule(s contract.Sample) {
 	}
 }
 
-// memoryRule is memory v2 R4's worker half: on a pool the kernel doesn't
-// contain, an attempt over its expected peak while the pool is below keep
-// is killed at once from this sample, with no checkpoint grace. A queue
-// round trip can take seconds. Free is already less keep, so "below keep"
-// reads as no free bytes left; a pool with no keep (a discrete card) is
-// never below it, as the queue reads it too: a full card is just full.
-func (w *worker) memoryRule(s contract.Sample) {
+// memoryRule applies R4 to complete paired readings of a short RAM pool.
+func (w *worker) memoryRule(s contract.Sample) bool {
+	stopped := false
 	for _, p := range s.Pools {
-		if p.Contained || p.KeepBytes == 0 || p.FreeBytes > 0 {
+		if !p.Short() {
 			continue
 		}
-		for _, a := range w.attempts {
-			e, ok := a.launch.Expected[p.Name]
-			fp := a.reading.Footprint[p.Name]
-			if !ok || !a.live() || fp <= e {
+		for _, r := range s.Attempts {
+			a := w.attempts[r.Ref]
+			if r.Incomplete || a == nil || !a.live() || a.stop != nil && a.stop.kill {
 				continue
 			}
-			a.overE[p.Name] = true
-			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, reason: fmt.Sprintf("%s: footprint %s over its expected %s while the pool was below its keep of %s (capacity %s)",
-				w.poolName(p.Name), gib(fp), gib(e), gib(p.KeepBytes), gib(p.CapacityBytes))})
+			e, ok := a.launch.Expected[p.Name]
+			fp := r.Footprint[p.Name]
+			if !ok || fp <= e {
+				continue
+			}
+			stopped = true
+			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true,
+				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
+					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure)})
 		}
 	}
+	return stopped
 }
 
-// poolName names a pool for people: host RAM, unified memory (RAM on a
-// machine whose GPU shares it), or the card.
-func (w *worker) poolName(pool string) string {
-	switch {
-	case pool != "ram":
-		return "device " + pool
-	case slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified }):
+func (w *worker) ramPoolName() string {
+	if slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified }) {
 		return "unified memory"
 	}
 	return "host RAM"

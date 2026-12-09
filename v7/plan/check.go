@@ -200,13 +200,20 @@ func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any))
 		if _, ok := st.Expected["ram"]; !ok {
 			fail("start of %s reserves no RAM", st.Job)
 		}
+		if len(st.Devices) > 1 {
+			fail("start of %s uses more than one GPU", st.Job)
+		}
 		for name, e := range st.Expected {
 			pool := m.pools[name]
 			if pool == nil {
 				fail("start of %s reserves unknown pool %s on %s", st.Job, name, st.Machine)
 				continue
 			}
-			if pool.slack < int64(e) {
+			if name != "ram" && st.Whole {
+				if int64(e) != pool.ceil {
+					fail("start of %s reserves %d on whole card %s of capacity %d", st.Job, e, name, pool.ceil)
+				}
+			} else if pool.slack < int64(e) {
 				fail("start of %s overcommits %s on %s: E %d over S %d", st.Job, name, st.Machine, e, pool.slack)
 			}
 			pool.slack -= int64(e)

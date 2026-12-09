@@ -1,5 +1,5 @@
 // Package probe reads the machine: its inventory, live samples (memory
-// pools with keep, free CPUs, disk volumes and floors, owner presence and
+// pools, free CPUs, disk volumes and floors, owner presence and
 // each attempt's reading) and host signals (owner return, sleep and wake,
 // shared-host pressure). Fake is the inventory myce dev uses on a laptop.
 package probe
@@ -20,7 +20,7 @@ import (
 
 // Local is the prober for this machine.
 func Local(cfg contract.NodeConfig) contract.Prober {
-	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pools: map[string]*poolHistory{}, clock: time.Now}
+	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16)}
 	p.cpu.base.busy, p.cpu.base.total, _ = readCPU() // the first sample's base
 	go p.watch()
 	return p
@@ -29,16 +29,13 @@ func Local(cfg contract.NodeConfig) contract.Prober {
 type local struct {
 	cfg     contract.NodeConfig
 	signals chan contract.HostSignal
-	clock   func() time.Time // time.Now; tests step it through a reading
 
-	mu       sync.Mutex
-	inv      *contract.Inventory
-	pools    map[string]*poolHistory
-	cpu      cpuMeter
-	lastAt   time.Time
-	owner    pauses
-	here     bool
-	pressure bool
+	mu     sync.Mutex
+	inv    *contract.Inventory
+	cpu    cpuMeter
+	lastAt time.Time
+	owner  pauses
+	here   bool
 }
 
 func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
@@ -139,27 +136,10 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 		s.Owner.OwnerHere = p.ownerHere(o.idle, interval)
 		s.Owner.Pause = p.owner.usual()
 	}
-	if p.cfg.Role == "interactive" {
-		s.Owner.Pressure = o.pressure
-		if o.pressure && !p.pressure {
-			p.emit(contract.SignalPressure)
-		}
-		p.pressure = o.pressure
-	}
 	return s, nil
 }
 
-// Memory reads each attempt's footprint and the pools with keep. The free
-// readings follow the footprints in the same pass, so a load can't make
-// them disagree. Keep's stop time is the detection period plus how long
-// this reading took: growth after one reading is seen at the next.
-//
-// Keep's history takes the reading as of when the footprints were read, not
-// when the reading began. A footprint read can block for seconds while a
-// driver serves a large allocation (12.7 s on the unified host during an
-// 84 GiB load): dated at its start, the whole load landed in one detection
-// period, keep's growth read about 380 GiB/s, and keep held 90 GiB of a
-// 121 GiB pool for a day.
+// Memory reads the attempts' paired footprints and the raw pool readings.
 func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	p.mu.Lock()
 	inv := p.inv
@@ -171,64 +151,28 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		inv = &i
 	}
-	began := p.clock()
-	s := contract.Sample{At: began}
-	read := true // every attempt's footprint read whole this sample
-	for _, a := range attempts {
-		r, err := a.Reading()
-		if err != nil {
-			r.Clean, read = false, false
+	s := contract.Sample{Attempts: runtime.Readings(ctx, attempts)}
+	if total, avail, err := hostMemory(); err == nil {
+		capacity := total
+		if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
+			capacity = uint64(p.cfg.SliceGB * (1 << 30))
 		}
-		s.Attempts = append(s.Attempts, r)
+		s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: capacity, FreeBytes: avail,
+			ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30)), Pressure: memoryPressure()})
 	}
-	now := p.clock() // when the footprints were read
-	total, avail, err := hostMemory()
-	if err != nil {
-		return s, err
-	}
-	// A card the driver can't read offers no room until the inventory,
-	// re-read on this signal, names its fault.
+	// A missing reading is different from a measured zero. Omit the pool
+	// until the driver answers or a refreshed inventory marks its fault.
 	free, err := deviceFree(ctx, inv.Devices)
 	if err != nil {
 		p.emit(contract.SignalInventory)
 	}
-	stop := contract.MemoryPeriod + p.clock().Sub(began)
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	contained := inv.Containment == "cgroup-v2" && !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.Unified && d.Platform == "cuda" })
-	ramCap := total
-	reserve := uint64(p.cfg.ReserveGB * (1 << 30))
-	if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
-		ramCap = uint64(p.cfg.SliceGB * (1 << 30))
-	}
-	s.Pools = append(s.Pools, p.pool("ram", now, ramCap, avail, reserve, contained, s.Attempts, read, stop))
-	if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
-		var used uint64
-		for _, r := range s.Attempts {
-			used += r.Footprint["ram"]
-		}
-		s.Pools[0].FreeBytes = min(s.Pools[0].FreeBytes, ramCap-min(ramCap, used))
-	}
 	for _, d := range inv.Devices {
-		if !d.Unified {
-			s.Pools = append(s.Pools, cardPool(d, free[d.ID]))
+		if bytes, ok := free[d.ID]; ok && !d.Unified && d.Fault == "" {
+			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: bytes})
 		}
 	}
+	s.At = time.Now()
 	return s, nil
-}
-
-// cardPool is a discrete card's pool: the driver's free memory, with no
-// keep. A card has no owners' part for a keep to protect: an allocation past
-// the card fails inside the program that made it, and the host is unaffected
-// (memory v2 5.1; a card's E is the whole card until measured). Nor can a
-// burst be measured on it: the driver's free counter and the attempts'
-// per-client counters disagree during a load (memory v2 R5). On the XPU host
-// a model load's own 17-24 GiB step read as growth and burst and left a keep
-// of 26-29 GiB on each 32 GiB card, so a whole-card job's E fell to the rest
-// (0 to 14 GiB) and the job was stopped over it while loading.
-func cardPool(d contract.Device, free uint64) contract.Pool {
-	return contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: min(free, d.MemoryBytes)}
 }
 
 // presence is the machine's kind and the owner's switch (MY-65, MY-72). A
@@ -314,4 +258,33 @@ func (p *local) ownerHere(idle time.Duration, resolution time.Duration) bool {
 	p.owner.observe(idle, resolution)
 	p.here = idle < max(resolution, p.owner.usual())
 	return p.here
+}
+
+// pauses learns the owner's usual pause between bursts of input: each time
+// input resumes, the idle time it ended is one pause. The usual pause is the
+// 90th percentile of the last 64.
+type pauses struct {
+	lastIdle time.Duration
+	seen     []time.Duration
+}
+
+const pauseWindow = 64
+
+func (p *pauses) observe(idle, resolution time.Duration) {
+	if idle < p.lastIdle && p.lastIdle > resolution {
+		p.seen = append(p.seen, p.lastIdle)
+		if len(p.seen) > pauseWindow {
+			p.seen = p.seen[1:]
+		}
+	}
+	p.lastIdle = idle
+}
+
+func (p *pauses) usual() time.Duration {
+	if len(p.seen) == 0 {
+		return 0
+	}
+	s := slices.Clone(p.seen)
+	slices.Sort(s)
+	return s[len(s)*9/10]
 }

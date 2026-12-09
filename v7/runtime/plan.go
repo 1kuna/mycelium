@@ -21,6 +21,7 @@ type plan struct {
 	Dirs        contract.AttemptDirs `json:"dirs"`
 	Members     []member             `json:"members"` // sidecars in start order, then main (last)
 	Devices     []contract.Device    `json:"devices,omitempty"`
+	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
 	MemoryLimit uint64               `json:"memory_limit,omitempty"`
 	Cores       float64              `json:"cores"`
 	Background  bool                 `json:"background,omitempty"`
@@ -57,6 +58,10 @@ type policy struct {
 	Nodes    []string `json:"nodes,omitempty"`    // sandbox: the attempt's device nodes
 	Mark     string   `json:"mark,omitempty"`     // seatbelt: the global name only this attempt's profile denies
 	Home     string   `json:"home,omitempty"`     // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
+}
+
+func (p *plan) hasDevice(platform string) bool {
+	return slices.ContainsFunc(p.Devices, func(d contract.Device) bool { return d.Platform == platform })
 }
 
 func (p *plan) main() member { return p.Members[len(p.Members)-1] }
@@ -159,7 +164,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		return out
 	}
 
-	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
+	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, Cores: s.Cores, Background: s.Background, Exe: exe}
 	for _, sc := range s.Sidecars {
 		env := clone(base)
 		for k, v := range sc.Env {

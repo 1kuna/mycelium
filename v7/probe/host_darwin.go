@@ -237,7 +237,6 @@ func deviceFree(context.Context, []contract.Device) (map[string]uint64, error) {
 type owner struct {
 	idle     time.Duration // -1 unknown
 	ac, cool bool
-	pressure bool
 }
 
 func ownerSignals() owner {
@@ -249,9 +248,12 @@ func ownerSignals() owner {
 	}
 	t := int(C.myce_thermal())
 	o.cool = t >= 0 && t < 2 // nominal or moderate
-	level, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level")
-	o.pressure = err == nil && level >= 2 // warn or critical
 	return o
+}
+
+func memoryPressure() bool {
+	level, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level")
+	return err == nil && level >= 2 // warn or critical
 }
 
 // clocks returns time awake and time including sleep since boot.

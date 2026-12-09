@@ -218,6 +218,7 @@ type ProcessSpec struct {
 	Sidecars    []Sidecar
 	Devices     []Device
 	Cores       float64
+	OOMScoreAdj int
 	MemoryLimit uint64
 	Isolation   string // "" | sandboxed | ci | unsandboxed
 	Network     bool
@@ -302,7 +303,6 @@ const (
 	SignalOwnerAway     HostSignal = "owner_away"
 	SignalSleepSoon     HostSignal = "sleep_soon"
 	SignalWoke          HostSignal = "woke"
-	SignalPressure      HostSignal = "pressure"
 	SignalInventory     HostSignal = "inventory_changed"
 )
 
@@ -325,9 +325,10 @@ type EnvRequest struct {
 	Check           bool          // run the variant's check (qualification) after building
 	Recheck         bool          // run the check even when a passed one is recorded (an extension check job)
 	CheckTimeout    time.Duration // bounds the check command itself; 0 = none
-	Devices         []Device      // only these cards (#2832)
-	HostFingerprint string        // a CPU variant's check requalifies when it changes
-	Args            []string      // an extension's job arguments
+	OOMScoreAdj     int
+	Devices         []Device // only these cards (#2832)
+	HostFingerprint string   // a CPU variant's check requalifies when it changes
+	Args            []string // an extension's job arguments
 	Logs            io.Writer
 	// JobEnv is the launching attempt's environment around an activation,
 	// the same one its command gets (procenv.Attempt). The check runs in it

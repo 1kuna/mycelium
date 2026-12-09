@@ -2,10 +2,28 @@ package runtime
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAttemptInheritsOOMScore(t *testing.T) {
+	for _, score := range []int{500, 1000} {
+		t.Run(strconv.Itoa(score), func(t *testing.T) {
+			var logs logBuf
+			s := spec(t, "cat /proc/self/oom_score_adj")
+			s.OOMScoreAdj, s.Logs = score, &logs
+			p := start(t, New(Config{}), s)
+			if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 0 || exit.Signaled {
+				t.Fatalf("attempt exited %+v", exit)
+			}
+			if got := strings.TrimSpace(logs.String()); got != strconv.Itoa(score) {
+				t.Fatalf("command inherited oom_score_adj %q, want %d", got, score)
+			}
+		})
+	}
+}
 
 // A cgroup memory cap kills inside its attempt only: a sibling attempt and
 // the worker keep running.

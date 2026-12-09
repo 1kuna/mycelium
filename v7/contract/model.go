@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"encoding/json"
 	"math"
 	"path"
 	"slices"
@@ -70,11 +71,41 @@ type Device struct {
 
 // Pool is one memory pool (memory v2): host RAM, or one discrete card.
 type Pool struct {
-	Name          string `json:"pool"` // "ram" or a Device.ID
-	CapacityBytes uint64 `json:"capacity_bytes"`
-	FreeBytes     uint64 `json:"free_bytes"` // live reading, already less keep
-	KeepBytes     uint64 `json:"keep_bytes"`
-	Contained     bool   `json:"contained"` // the kernel enforces attempt limits on this pool
+	Name            string `json:"pool"` // "ram" or a Device.ID
+	CapacityBytes   uint64 `json:"capacity_bytes"`
+	FreeBytes       uint64 `json:"free_bytes"`    // raw available memory
+	ReserveBytes    uint64 `json:"reserve_bytes"` // ruled RAM reserve
+	OwnersPeakBytes uint64 `json:"owners_peak_bytes,omitempty"`
+	Pressure        bool   `json:"pressure,omitempty"`
+	legacy          bool   // pre-upgrade free was already discounted
+}
+
+// UnmarshalJSON recognises the discounted free reading sent by workers
+// still on the previous release. It can reserve room conservatively until
+// upgrade, but a discounted zero does not establish a real shortage.
+func (p *Pool) UnmarshalJSON(data []byte) error {
+	type pool Pool
+	decoded := struct {
+		pool
+		Discount json.RawMessage `json:"keep_bytes"`
+	}{}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*p = Pool(decoded.pool)
+	p.legacy = decoded.Discount != nil
+	return nil
+}
+
+// Short reports whether the host is inside its RAM reserve or under OS pressure.
+func (p Pool) Short() bool {
+	return !p.legacy && p.Name == "ram" && (p.FreeBytes <= p.ReserveBytes || p.Pressure)
+}
+
+// Ceiling is the absolute admission ceiling before this fleet's commitments.
+func (p Pool) Ceiling() uint64 {
+	afterReserve := p.CapacityBytes - min(p.CapacityBytes, p.ReserveBytes)
+	return afterReserve - min(afterReserve, p.OwnersPeakBytes)
 }
 
 // Sample is one live reading, taken together.
@@ -102,7 +133,7 @@ type OwnerPresence struct {
 	OwnerHere  bool `json:"owner_here"`  // input activity within the owner's usual pause
 	OnExternal bool `json:"on_external"` // power
 	Cool       bool `json:"cool"`
-	Pressure   bool `json:"pressure"` // shared host: measured memory pressure or scheduling latency
+	Pressure   bool `json:"pressure,omitempty"` // accepted from pre-upgrade workers; use Pool.Short for decisions
 	// Pause is the owner's measured usual pause: a frozen saving job moves
 	// once the owner stays longer (MY-65). 0 = not measured yet.
 	Pause time.Duration `json:"usual_pause,omitempty"`
@@ -114,6 +145,7 @@ type AttemptReading struct {
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
 	CPUSeconds float64           `json:"cpu_seconds"`
+	Incomplete bool              `json:"-"`     // the current reading failed; local to the sampler
 	Clean      bool              `json:"clean"` // every counter read for the whole run so far
 }
 
@@ -178,10 +210,11 @@ const (
 )
 
 type PoolPeak struct {
-	Bytes  uint64 `json:"bytes"`
-	Clean  bool   `json:"clean"`
-	OverE  bool   `json:"over_e,omitempty"` // stopped over its expected peak (R5)
-	Killed bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
+	Bytes    uint64 `json:"bytes"`
+	Expected uint64 `json:"expected,omitempty"` // E on the grant
+	Clean    bool   `json:"clean"`
+	OverE    bool   `json:"over_e,omitempty"` // high-water exceeded the grant (R5)
+	Killed   bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
 }
 
 // WholeCard is Estimate.PeakCard for a discrete card with no measured
@@ -289,7 +322,7 @@ type MachineView struct {
 	Ready      []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
 	Cached     []string          // input cache keys present
 	Running    []RunningAttempt
-	Reserve    uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.KeepBytes
+	Reserve    uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 }
 
 type RunningAttempt struct {

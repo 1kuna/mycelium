@@ -51,8 +51,8 @@ On routes with measured admission, a first run starts at its memory floor.
 Later runs use the measured peak of comparable work. Jobs wait when the
 worker's live memory cannot cover that peak above the reserve. A first run on
 a measured discrete card keeps the card to itself until the work has a
-measured device peak. On a worker that measures a multi-card attempt, each
-selected card must have enough live memory to admit another job beside it.
+measured device peak. Later runs can share a card when their reservations
+fit. A request for more than one card returns `gpu_count_unsupported`.
 
 ## Source and keys
 

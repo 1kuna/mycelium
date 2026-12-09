@@ -429,47 +429,26 @@ func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Dur
 	return grace
 }
 
-// stopForMemory is R4's queue side on one sample: a pool whose reading is
-// into its keep stops one attempt, in stop order, unless one on it is
-// already stopping. Free is reported less keep and floors at zero, so zero
-// means short only where there is a keep; a full card with no keep is just
-// full. The sample carries no growth rates, so this is R4's forecast at
-// zero lead (see the PR body).
+// stopForMemory moves one attempt when RAM is short, unless the host
+// already has a stop in progress.
 func (p *pass) stopForMemory() {
 	for _, m := range p.machines {
-		if m.block != nil && m.block.Code == contract.ReasonMachineSilent {
+		if m.block != nil && m.block.Code == contract.ReasonMachineSilent ||
+			!slices.ContainsFunc(m.v.Sample.Pools, contract.Pool.Short) {
 			continue
 		}
-		for _, pl := range m.v.Sample.Pools {
-			if pl.FreeBytes > 0 || pl.KeepBytes == 0 {
-				continue
-			}
-			var on []*holder
-			busy := false
-			for _, h := range m.holders {
-				if h.commit[pl.Name] > 0 {
-					busy = busy || h.stopping
-					on = append(on, h)
-				}
-			}
-			if !busy && len(on) > 0 {
-				p.stop(stopOrder(on)[0], contract.StopMemory, "")
-			}
-		}
-	}
-}
-
-// stopForOwners moves work off a shared host under measured owner pressure
-// (MY-62); the owner outranks every tier.
-func (p *pass) stopForOwners() {
-	for _, m := range p.machines {
-		if m.v.Role != "interactive" || !m.v.Sample.Owner.Pressure {
-			continue
-		}
+		var on []*holder
 		for _, h := range m.holders {
-			if !h.stopping {
-				p.stop(h, contract.StopOwner, "")
+			if h.stopping {
+				on = nil
+				break
 			}
+			if h.a != nil {
+				on = append(on, h)
+			}
+		}
+		if len(on) > 0 {
+			p.stop(stopOrder(on)[0], contract.StopMemory, "")
 		}
 	}
 }

@@ -195,7 +195,7 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,
-			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib, Contained: true}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
+			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
 			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, FloorBytes: 40 * gib}},
 			Attempts: []contract.AttemptReading{{Ref: held.Ref, Footprint: held.Expected, HighWater: held.Expected, Clean: true}}}}
 	p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
@@ -1093,105 +1093,6 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 	h.restart()
 	if _, err := os.Stat(spec.Dirs.Root); !os.IsNotExist(err) {
 		t.Fatal("the kept folder outlived a worker restart")
-	}
-}
-
-// Memory v2 R4: on an uncontained pool below keep, an attempt over its E is
-// killed at once from the worker's own sample, and the stop names the pool,
-// the footprint, E and keep. A full pool with no keep (a discrete card) is
-// just full: on the XPU host the immediate stop killed card jobs at 4 KiB
-// over an E of 0.
-func TestMemoryStopOverExpected(t *testing.T) {
-	h := newHarness(t)
-	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
-	wholeCard := func(l *contract.Launch) { l.Expected["card:0"] = 0 } // a whole card whose reach read 0
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1), start(ref2, wholeCard)}})
-	h.cycle()
-	h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() && h.phase(ref2, contract.PhaseRunning)() }, false)
-	card := map[string]uint64{"ram": 1 << 29, "card:0": 4 << 30}
-	h.prober.set(func(s *contract.Sample) {
-		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 1 << 30}, {Name: "card:0", CapacityBytes: 4 << 30, FreeBytes: 0}}
-		s.Attempts = []contract.AttemptReading{
-			{Ref: ref1, Footprint: map[string]uint64{"ram": 2 << 30}, HighWater: map[string]uint64{"ram": 2 << 30}, Clean: true},
-			{Ref: ref2, Footprint: card, HighWater: card, Clean: true},
-		}
-	})
-	h.cycle()
-	for i := range 2 {
-		if _, killed, _, _ := h.runner.proc(i).state(); killed != 0 {
-			t.Fatal("an attempt was killed on a pool with no keep")
-		}
-	}
-	h.prober.set(func(s *contract.Sample) {
-		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 0, KeepBytes: 1 << 30}}
-		s.Attempts = []contract.AttemptReading{
-			{Ref: ref1, Footprint: map[string]uint64{"ram": 2 << 30}, HighWater: map[string]uint64{"ram": 2 << 30}, Clean: true},
-			{Ref: ref2, Footprint: map[string]uint64{"ram": 1 << 29}, HighWater: map[string]uint64{"ram": 1 << 29}, Clean: true},
-		}
-	})
-	h.cycle()
-	over, within := h.runner.proc(0), h.runner.proc(1)
-	if h.runner.spec(0).Ref != ref1 {
-		over, within = within, over
-	}
-	if _, killed, _, _ := over.state(); killed != 1 {
-		t.Fatal("attempt over its E not killed")
-	}
-	if _, killed, _, _ := within.state(); killed != 0 {
-		t.Fatal("attempt within its E stopped")
-	}
-	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-	res, _ := h.api.result()
-	if res.Outcome != contract.OutcomeJobFault || !res.Peaks["ram"].OverE || res.Peaks["ram"].Bytes != 2<<30 {
-		t.Fatalf("result: %+v", res)
-	}
-	if want := "host RAM: footprint 2.00 GiB over its expected 1.00 GiB while the pool was below its keep of 1.00 GiB (capacity 8.00 GiB)"; res.Cause == nil || res.Cause.Reason != want {
-		t.Fatalf("cause %+v, want reason %q", res.Cause, want)
-	}
-}
-
-// While an attempt runs beside a pool the kernel doesn't contain, the
-// worker reads memory every detection period, so R4 stops an attempt over
-// its E within one detection period rather than one check-in period. At
-// the check-in period alone, 5 s of model-load growth went unseen and keep
-// held it free (#2928).
-func TestMemoryReadEveryDetectionPeriod(t *testing.T) {
-	h := newHarness(t)
-	h.prober.set(func(s *contract.Sample) {
-		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 4 << 30, KeepBytes: 1 << 30}}
-		s.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 1 << 29}, Clean: true}}
-	})
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	select {
-	case <-h.w.sampleWake: // the start's own wake; the loop samples first anyway
-	default:
-	}
-	first := make(chan struct{})
-	go h.w.sampleLoop(h.ctx, first)
-	<-first
-	// The model load takes the attempt over its E and the pool below keep.
-	h.prober.set(func(s *contract.Sample) {
-		s.Pools[0].FreeBytes = 0
-		s.Attempts[0].Footprint["ram"] = 2 << 30
-	})
-	proc := h.runner.proc(0)
-	for i := 0; ; i++ {
-		if _, killed, _, _ := proc.state(); killed == 1 {
-			break
-		}
-		if i == 4 { // 0.8 s, short of the 1 s check-in period
-			t.Fatal("attempt over its E still running after four detection periods")
-		}
-		time.Sleep(5 * time.Millisecond)
-		h.clock.Advance(contract.MemoryPeriod)
-		time.Sleep(5 * time.Millisecond)
-	}
-	h.prober.mu.Lock()
-	defer h.prober.mu.Unlock()
-	if h.prober.memoryReads == 0 {
-		t.Fatal("stopped by a full sample, not a memory reading")
 	}
 }
 

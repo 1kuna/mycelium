@@ -136,8 +136,15 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	return newSessionGroup(n, nil), nil
 }
 
-func (linuxHost) devices(p *plan, pids []int) (map[string]uint64, error) {
-	return deviceMemory(p.Devices, pids)
+func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {
+	return deviceMemory(p.Devices, pids, cuda)
+}
+
+func setOOMScore(score int) error {
+	if score == 0 {
+		return nil
+	}
+	return os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(score)), 0)
 }
 
 // systemRoots is what sandboxed work reads and executes besides its grants.

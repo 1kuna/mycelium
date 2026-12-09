@@ -120,9 +120,16 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if m = q.machines[c.Machine]; m == nil {
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
 	}
-	if roomChanged(m.sample, c.Sample) {
+	workerStops := map[contract.AttemptRef]bool{}
+	for _, r := range c.Attempts {
+		if r.Stopping {
+			workerStops[r.Ref] = true
+		}
+	}
+	if roomChanged(m.sample, c.Sample) || !maps.Equal(m.workerStops, workerStops) {
 		q.kickLocked()
 	}
+	m.workerStops = workerStops
 	if !m.lastSeen.IsZero() {
 		m.gaps = append(m.gaps, now.Sub(m.lastSeen))
 		if len(m.gaps) > gapWindow {
@@ -348,11 +355,17 @@ func roomChanged(a, b contract.Sample) bool {
 		return true
 	}
 	for i := range a.Pools {
-		if a.Pools[i].FreeBytes>>30 != b.Pools[i].FreeBytes>>30 {
+		x, y := a.Pools[i], b.Pools[i]
+		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.Short() != y.Short() {
 			return true
 		}
 	}
 	return false
+}
+
+func (q *Queue) stopping(a *store.Attempt) bool {
+	m := q.machines[a.Machine]
+	return a.Stop != nil || a.EndedAt != nil || m != nil && m.workerStops[a.Ref]
 }
 
 // current returns the live, unended current attempt a worker report names.
@@ -553,6 +566,10 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 		SharedInputs: s.SharedInputs, Models: s.ModelSnapshots, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args,
+		OOMScoreAdj: 1000,
+	}
+	if s.Class == "production" {
+		l.OOMScoreAdj = 500
 	}
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars

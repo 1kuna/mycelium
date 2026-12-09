@@ -228,12 +228,14 @@ func normalizePCI(s string) string {
 func deviceFree(ctx context.Context, devs []contract.Device) (map[string]uint64, error) {
 	out := map[string]uint64{}
 	var cuda bool
+	var readErr error
 	for _, d := range devs {
 		cuda = cuda || d.Platform == "cuda" && !d.Unified
 		if d.Platform == "xpu" && d.Fault == "" {
 			total, used, err := xeMemory(d.Identity)
 			if err != nil {
-				return nil, err
+				readErr = err
+				continue
 			}
 			out[d.ID] = total - min(total, used)
 		}
@@ -241,16 +243,26 @@ func deviceFree(ctx context.Context, devs []contract.Device) (map[string]uint64,
 	if cuda {
 		info, err := nvidiaQuery(ctx, "pci.bus_id,memory.free")
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		for _, d := range devs {
-			if row, ok := info[strings.ToLower(d.Identity)]; ok && d.Platform == "cuda" {
-				mib, _ := strconv.ParseUint(row[1], 10, 64)
-				out[d.ID] = mib << 20
+			if d.Platform != "cuda" || d.Unified || d.Fault != "" {
+				continue
 			}
+			row := info[strings.ToLower(d.Identity)]
+			if len(row) < 2 {
+				readErr = errors.New("probe: missing CUDA free memory")
+				continue
+			}
+			mib, err := strconv.ParseUint(row[1], 10, 64)
+			if err != nil {
+				readErr = err
+				continue
+			}
+			out[d.ID] = mib << 20
 		}
 	}
-	return out, nil
+	return out, readErr
 }
 
 // xeMemory asks the xe driver for its VRAM regions (DRM_XE_DEVICE_QUERY,
@@ -307,22 +319,23 @@ func xeMemory(pci string) (total, used uint64, err error) {
 type owner struct {
 	idle     time.Duration // -1 unknown
 	ac, cool bool
-	pressure bool
 }
 
 func ownerSignals() owner {
-	o := owner{idle: loginIdle(), ac: onMains(), cool: cool()}
-	// Shared-host pressure: some time in the last 10 s when every
-	// non-idle task stalled on memory.
+	return owner{idle: loginIdle(), ac: onMains(), cool: cool()}
+}
+
+func memoryPressure() bool {
+	// In the last 10 s, every non-idle task stalled on memory.
 	data, _ := os.ReadFile("/proc/pressure/memory")
 	for _, line := range strings.Split(string(data), "\n") {
 		if rest, ok := strings.CutPrefix(line, "full avg10="); ok {
 			v, _, _ := strings.Cut(rest, " ")
 			f, _ := strconv.ParseFloat(v, 64)
-			o.pressure = f > 0
+			return f > 0
 		}
 	}
-	return o
+	return false
 }
 
 // loginIdle is the shortest idle time of an active graphical or terminal

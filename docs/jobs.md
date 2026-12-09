@@ -52,7 +52,7 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
 | `needs.cpu_cores` | 1 | Threads the job gets; admission uses measured use when known |
-| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums; `min_device_memory_gb` is per card |
+| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums; `min_device_memory_gb` must fit on one card or in unified memory |
 | `needs.platform` | `cpu` | `cuda`, `xpu`, `metal`, `any`, `{required: [...]}` or `{preferred: [...]}` |
 | `needs.tools` | None | PATH executables the command needs |
 | `needs.network` | `false` | Allow outbound network ([isolation](native-isolation.md)) |
@@ -64,8 +64,13 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 
 Platforms are `cuda`, `xpu`, `metal`, `cpu` and `fake` (laptop tests). A
 preference allows other platforms, so the command must support them.
-On measured-memory routes, a first run starts at its minimum. Mycelium
-learns the memory it needs from measured attempts.
+A GPU job gets one card. Mycelium refuses requests for more with
+`gpu_count_unsupported`. A first run holds a discrete card whole. Later
+runs can share it using their measured peaks. On unified machines, device
+and host needs share the RAM pool. Memory stops require short RAM: free
+memory at or below the host reserve, or pressure reported by the OS.
+A worker stops an attempt immediately only when its RAM footprint exceeds
+its expected peak. XPU attempts receive SIGTERM.
 
 ### Advanced settings
 

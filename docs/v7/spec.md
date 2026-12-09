@@ -259,16 +259,12 @@ built whole. What package `plan` must do:
     unless its recipe asks for the host (#2832). A build that fails on one
     machine lowers that route's success; when every compatible builder fails
     deterministically, the job fails with one finding and one action.
-11. **Memory** is [memory v2](../design-memory-v2.md) exactly (MY-60): pools,
-    keep, footprint by one counting rule per platform, expected peak E,
-    holds, slack, R1–R5. The planner applies R1–R3 and the queue-side R4; the
-    worker applies R4's immediate stop on uncontained pools; `learn` applies
-    R5. CPU is charged measured cores (MY-61). A unified-memory machine has
-    one pool, never counted twice (MY-29). A discrete card keeps nothing: an
-    allocation past it fails inside the job, and its driver counter can't
-    measure another owner's burst, so its free is the driver's and the
-    immediate stop never acts on it. Keep's history dates a reading when its
-    footprints were read.
+11. **Memory** follows the [v7 memory model](memory-model.md), applying
+    memory v2 (MY-60) with one ruled RAM reserve, measured owners' peak,
+    and one card per job (MY-74). Each attempt has an expected peak E in
+    each pool it uses. The planner applies R1–R3 and the queue's RAM move.
+    The worker applies the immediate short-RAM stop. Learning applies R5.
+    CPU is charged measured cores (MY-61).
 
 The planner is a pure function over a `contract.Snapshot`. One pass fills
 every free slot it can; a check-in hands a machine all of its planned starts.
@@ -320,8 +316,8 @@ maintenance:
   current attempt) keeps running and the other stops.
 - **One machine, one worker**: one host ID, one session, one CPU and RAM
   ledger; a second inventory-bearing worker on the same machine is refused. A
-  multi-GPU host runs one job per card, fills idle cards, or gives one job
-  several cards of that host.
+  multi-GPU host assigns one card to each GPU job and packs measured jobs
+  together when their reservations fit.
 - **Maintenance**: `myce host off|on HOST [DEVICE]`, `--stop`, and
   `myce host status --wait` (succeeds only when fresh reports show no known
   work or cleanup left). Survives restart.
@@ -330,8 +326,8 @@ maintenance:
   using: first unneeded, then retained failure files, then entries queued
   work needs, production's last.
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
-  background priority only when ordinary hosts can't take the work; measured
-  owner pressure moves its jobs off through the move path.
+  background priority only when ordinary hosts can't take the work. Its
+  RAM follows the same memory stop rule as other hosts.
 
 ### 2.7 Software
 
@@ -994,20 +990,17 @@ contract refusals.
 A sampler beside the loop reads the machine every `Period` and on each host
 signal; each check-in carries the newest finished sample, so a probe that
 blocks (a driver busy with a large allocation) never silences the machine.
-While an attempt runs beside a pool the kernel doesn't contain, it also
-reads memory alone (footprints and pools) every 200 ms, memory v2's
-detection period, for R4 and keep's stop term. The stop term's stop time is
-that period plus the reading's duration, never the gap since the last
-reading, which is 5 s when the queue is idle (#2928).
+While any attempt runs, it also reads memory alone every 200 ms for the
+RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
 Launch path: stage inputs → prepare the environment (and check, when asked)
 → build the job environment (§3.6 and the secret rules) → `Runner.Start` the
 command and sidecars (readiness, ports) → stream logs in batches → on exit
 collect outputs, upload, `Complete` → on `release`, clean. The move path
 (§2.5): stop with save and the measured grace, kill after grace (XPU
 cooperative), final checkpoint publication after exit, owner freeze and thaw
-(MY-65, MY-72), the sleep notice, leave. Memory v2 R4 on uncontained pools:
-stop an attempt over its E while the pool is below keep, at once, from the
-worker's own sample. Wall time. Recovery: on start, read custody records,
+(MY-65, MY-72), the sleep notice, leave. The worker stops attempts whose
+complete reading is over their RAM E when RAM is at or below its reserve
+or the OS reports memory pressure. Wall time. Recovery: on start, read custody records,
 `Runner.Adopt` their trees (a gone tree ends with its recorded exit, or
 `exit_unknown`), launch again each one whose command never started, report
 them with `previous_session`, clean the rest, and
@@ -1455,7 +1448,7 @@ Repeat the same jobs on the live fleet right after step 5 of §6.2:
 | Kind | Canary |
 |---|---|
 | macOS Metal | the resumable PyTorch `run-anywhere` example on `metal`; owner return freezes within a second and a saving job moves; `phys_footprint` readings; a sleep notice resumes the job elsewhere |
-| Linux CUDA | single-card and two-card jobs; `CUDA_VISIBLE_DEVICES` ordinals in the job's view; NVML device memory readings; cgroup memory cap; a unified-memory host reads one pool |
+| Linux CUDA | single-card admission and sharing; `CUDA_VISIBLE_DEVICES` ordinals in the job's view; NVML device memory readings; cgroup memory cap; a unified-memory host reads one pool |
 | Linux XPU | a job on one card while setup runs on the other (#2832); a cooperative XPU stop is not killed; DRM fdinfo readings |
 | Queue host | the v7 queue serving the fleet: submit, wait, cancel, checkpoint resume and verified result fetch; restart the queue mid-run and confirm workers reconnect without requeueing; `myce host status --wait` |
 

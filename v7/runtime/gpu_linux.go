@@ -51,59 +51,76 @@ func deviceNodes(devices []contract.Device) []string {
 	return out
 }
 
-// deviceMemory is the counting rule's per-process device memory, summed per
-// card: NVML through nvidia-smi for CUDA, DRM fdinfo resident VRAM for XPU.
-func deviceMemory(devices []contract.Device, pids []int) (map[string]uint64, error) {
-	byPCI := map[string]string{}
-	var cuda, xpu bool
-	for _, d := range devices {
-		byPCI[strings.ToLower(d.Identity)] = d.ID
-		cuda = cuda || d.Platform == "cuda"
-		xpu = xpu || d.Platform == "xpu"
-	}
+// deviceMemory sums device memory belonging to the members of one attempt.
+func deviceMemory(devices []contract.Device, pids []int, cuda computeMemory) (map[string]uint64, error) {
 	out := map[string]uint64{}
-	member := map[int]bool{}
-	for _, pid := range pids {
-		member[pid] = true
-	}
-	if cuda {
-		if err := nvidiaMemory(member, byPCI, out); err != nil {
-			return out, err
-		}
-	}
-	if xpu {
-		for _, pid := range pids {
-			drmMemory(pid, byPCI, out)
+	for _, d := range devices {
+		pci := strings.ToLower(d.Identity)
+		switch d.Platform {
+		case "cuda":
+			if cuda.err != nil {
+				return nil, cuda.err
+			}
+			for _, pid := range pids {
+				v := cuda.byPID[pid][pci]
+				if v.err != nil {
+					return nil, v.err
+				}
+				out[d.ID] += v.bytes
+			}
+		case "xpu":
+			byPCI := map[string]string{pci: d.ID}
+			for _, pid := range pids {
+				if err := drmMemory(pid, byPCI, out); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	return out, nil
 }
 
-func nvidiaMemory(member map[int]bool, byPCI map[string]string, out map[string]uint64) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // a wedged driver must not hang the sampler
+type gpuReading struct {
+	bytes uint64
+	err   error
+}
+
+type computeMemory struct {
+	byPID map[int]map[string]gpuReading
+	err   error
+}
+
+// readComputeMemory runs once per sample, including on unified CUDA hosts.
+func readComputeMemory(ctx context.Context) computeMemory {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // a wedged driver must not hang the sampler
 	defer cancel()
 	raw, err := exec.CommandContext(ctx, "nvidia-smi", "--query-compute-apps=pid,gpu_bus_id,used_memory", "--format=csv,noheader,nounits").Output()
 	if err != nil {
-		return fmt.Errorf("nvidia-smi: %w", err)
+		return computeMemory{err: fmt.Errorf("nvidia-smi: %w", err)}
 	}
+	out := computeMemory{byPID: map[int]map[string]gpuReading{}}
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		f := strings.Split(line, ",")
 		if len(f) != 3 {
 			continue
 		}
-		pid, _ := strconv.Atoi(strings.TrimSpace(f[0]))
-		if !member[pid] {
+		pid, err := strconv.Atoi(strings.TrimSpace(f[0]))
+		if err != nil {
 			continue
 		}
 		mib, err := strconv.ParseUint(strings.TrimSpace(f[2]), 10, 64)
+		if out.byPID[pid] == nil {
+			out.byPID[pid] = map[string]gpuReading{}
+		}
+		pci := normalizePCI(f[1])
+		r := out.byPID[pid][pci]
+		r.bytes += mib << 20
 		if err != nil {
-			return fmt.Errorf("nvidia-smi reports no memory for pid %d", pid)
+			r.err = fmt.Errorf("nvidia-smi reports no memory for pid %d", pid)
 		}
-		if id, ok := byPCI[normalizePCI(f[1])]; ok {
-			out[id] += mib << 20
-		}
+		out.byPID[pid][pci] = r
 	}
-	return nil
+	return out
 }
 
 // normalizePCI turns nvidia-smi's 00000000:01:00.0 into sysfs 0000:01:00.0.
@@ -117,17 +134,23 @@ func normalizePCI(s string) string {
 
 // drmMemory adds one process's resident VRAM per DRM client, counting each
 // client once however many descriptors share it.
-func drmMemory(pid int, byPCI map[string]string, out map[string]uint64) {
+func drmMemory(pid int, byPCI map[string]string, out map[string]uint64) error {
 	dir := fmt.Sprintf("/proc/%d/fdinfo", pid)
 	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil // the process exited between the membership and fdinfo reads
+	}
 	if err != nil {
-		return
+		return err
 	}
 	seen := map[string]bool{}
 	for _, e := range entries {
 		f, err := os.Open(filepath.Join(dir, e.Name()))
+		if os.IsNotExist(err) {
+			continue // the descriptor was closed
+		}
 		if err != nil {
-			continue
+			return err
 		}
 		var pdev, client string
 		var vram uint64
@@ -148,12 +171,16 @@ func drmMemory(pid int, byPCI map[string]string, out map[string]uint64) {
 			}
 		}
 		f.Close()
+		if err := sc.Err(); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		key := pdev + "/" + client
 		if id, ok := byPCI[pdev]; ok && client != "" && !seen[key] {
 			seen[key] = true
 			out[id] += vram
 		}
 	}
+	return nil
 }
 
 func drmBytes(v string) uint64 {

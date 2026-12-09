@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,7 +20,7 @@ type host interface {
 	renumbers(sandbox bool) bool
 	newGroup(p *plan) (group, *syscall.SysProcAttr, error)
 	openGroup(c contract.Custody, p *plan) (group, error)
-	devices(p *plan, pids []int) (map[string]uint64, error) // device memory per Device.ID
+	devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
 }
 
 // group is an attempt's whole tree: a cgroup, or a session plus every
@@ -146,7 +147,12 @@ func (p *process) Started() (time.Time, bool) {
 	return p.started, true
 }
 
-func (p *process) Kill() error { return p.g.kill() }
+func (p *process) Kill() error {
+	if p.plan.hasDevice("xpu") {
+		return p.Terminate()
+	}
+	return p.g.kill()
+}
 
 func (p *process) Freeze() error { return p.g.freeze() }
 
@@ -156,13 +162,49 @@ func (p *process) Thaw(background bool) error { return p.g.thaw(background) }
 // the platform counts it, plus device memory per discrete card, or added to
 // RAM on a unified device.
 func (p *process) Reading() (contract.AttemptReading, error) {
+	var cuda computeMemory
+	if p.plan.hasDevice("cuda") {
+		cuda = readComputeMemory(context.Background())
+	}
+	return p.reading(cuda)
+}
+
+// Readings shares one device query across the real processes in a sample.
+func Readings(ctx context.Context, attempts []contract.Process) []contract.AttemptReading {
+	var cuda computeMemory
+	for _, attempt := range attempts {
+		if p, ok := attempt.(*process); ok && p.plan.hasDevice("cuda") {
+			cuda = readComputeMemory(ctx)
+			break
+		}
+	}
+	var readings []contract.AttemptReading
+	for _, attempt := range attempts {
+		var r contract.AttemptReading
+		var err error
+		if p, ok := attempt.(*process); ok {
+			r, err = p.reading(cuda)
+		} else {
+			r, err = attempt.Reading()
+		}
+		if r.Ref == (contract.AttemptRef{}) {
+			r.Ref = attempt.Ref()
+		}
+		r.Incomplete = err != nil
+		r.Clean = r.Clean && !r.Incomplete
+		readings = append(readings, r)
+	}
+	return readings
+}
+
+func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	ram, cpu, err := p.g.memory()
 	foot := map[string]uint64{"ram": ram}
 	pids, perr := p.g.members()
 	var dev map[string]uint64
 	var derr error
 	if perr == nil {
-		dev, derr = p.host.devices(p.plan, pids)
+		dev, derr = p.host.devices(p.plan, pids, cuda)
 	}
 	for _, d := range p.plan.Devices {
 		if d.Unified {
@@ -173,11 +215,14 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.clean = p.clean && err == nil && perr == nil && derr == nil
+	complete := err == nil && perr == nil && derr == nil
+	p.clean = p.clean && complete
 	high := map[string]uint64{}
-	for k, v := range foot {
-		p.high[k] = max(p.high[k], v)
-		high[k] = p.high[k]
+	if complete {
+		for k, v := range foot {
+			p.high[k] = max(p.high[k], v)
+			high[k] = p.high[k]
+		}
 	}
 	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: cpu, Clean: p.clean}
 	if err == nil {
@@ -262,7 +307,11 @@ func (p *process) relay(out io.Reader, logs io.Writer) {
 func (p *process) watch(wait func() error) {
 	wait()
 	exit := p.recordedExit()
-	p.g.kill()
+	if p.plan.hasDevice("xpu") {
+		p.waitForDeviceExit()
+	} else {
+		p.g.kill()
+	}
 	p.mu.Lock()
 	exit.OOM = p.capKilled || p.g.oomKilled()
 	// Read before the group goes: an allocation and a kernel kill between
@@ -279,6 +328,27 @@ func (p *process) watch(wait func() error) {
 		<-p.drained
 	}
 	close(p.finished)
+}
+
+// A supervisor exit can leave descendants behind. Give XPU descendants
+// SIGTERM and retain custody until the group is empty.
+func (p *process) waitForDeviceExit() {
+	var sent = map[int]string{}
+	for {
+		pids, err := p.g.members()
+		if err == nil && len(pids) == 0 {
+			return
+		}
+		for _, pid := range pids {
+			birth, err := birthOf(pid)
+			if err == nil && sent[pid] != birth {
+				if err := syscall.Kill(pid, syscall.SIGTERM); err == nil {
+					sent[pid] = birth
+				}
+			}
+		}
+		<-time.After(capPeriod)
+	}
 }
 
 // recordedExit is the exit the supervisor recorded: sent on its exit channel
@@ -330,7 +400,7 @@ func (p *process) enforceCap() {
 			p.mu.Lock()
 			p.capKilled, p.capRAM = true, ram
 			p.mu.Unlock()
-			p.g.kill()
+			p.Kill()
 			return
 		}
 	}

@@ -109,8 +109,10 @@ type worker struct {
 	attempts    map[contract.AttemptRef]*attempt
 	inventory   contract.Inventory
 	sentInv     bool
+	readInv     bool     // inventory refresh requested by the probe
 	toolsAsked  []string // every tool name the queue asked about this session
 	sample      contract.Sample
+	owners      ownersPeak
 	period      time.Duration
 	prevSession string // the session the queue last bound; reported until a check-in carrying it succeeds
 	saved       bool   // this session is on disk for the next worker process
@@ -200,20 +202,21 @@ func (w *worker) run(ctx context.Context) error {
 // sample, and the machine stays alive to the queue. first closes after the
 // first sample.
 //
-// Between samples, while an attempt runs beside a pool the kernel doesn't
-// contain, it reads memory alone every contract.MemoryPeriod: memory v2's
-// detection period, which the immediate stop (R4) and keep's stop term rest
-// on. Sampling only at the check-in period left 5 s of growth undetected,
-// and keep held it free (#2928: 62 GiB on a 121 GiB pool).
+// While a tree runs, a memory-only sample every MemoryPeriod supplies
+// the high-water marks and the readings for the immediate RAM stop.
 func (w *worker) sampleLoop(ctx context.Context, first chan<- struct{}) {
 	full := true
 	var sampled time.Time // when the last full sample finished
 	for {
 		w.mu.Lock()
-		asleep := w.asleep
+		asleep, readInv := w.asleep, w.readInv
+		w.readInv = false
 		w.mu.Unlock()
 		if !asleep {
 			began := w.clock.Now()
+			if readInv {
+				w.refreshInventory(ctx)
+			}
 			full = full || began.Sub(sampled) >= w.currentPeriod()
 			w.observe(ctx, full)
 			if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
@@ -242,15 +245,10 @@ func (w *worker) sampleLoop(ctx context.Context, first chan<- struct{}) {
 	}
 }
 
-// watchingMemory: an attempt runs and the last sample has a pool the kernel
-// doesn't contain that keeps memory free, the pools R4's immediate stop
-// and keep's stop term act on.
+// watchingMemory reports whether any attempt still has a live tree.
 func (w *worker) watchingMemory() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !slices.ContainsFunc(w.sample.Pools, func(p contract.Pool) bool { return !p.Contained && p.KeepBytes > 0 }) {
-		return false
-	}
 	for _, a := range w.attempts {
 		if a.live() {
 			return true
@@ -461,6 +459,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		checkpoint *contract.FileCheckpoint
 	}
 	w.mu.Lock()
+	idle, generation := len(w.attempts) == 0, w.owners.generation
 	var procs []contract.Process
 	var read []files
 	for _, a := range w.attempts {
@@ -478,8 +477,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.sample.Pools, w.sample.Attempts = s.Pools, s.Attempts
-		w.applyLocked(s, false)
+		w.applyLocked(s, false, idle && generation == w.owners.generation)
 		return
 	}
 	// Small local files the job writes, read outside the lock. A file that
@@ -498,29 +496,60 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.sample = s
 	for _, f := range read {
 		if f.progress != nil { // a missing or invalid file keeps the last good report
 			f.a.progress = f.progress
 		}
 		f.a.checkpoint = f.checkpoint
 	}
-	w.applyLocked(s, true)
+	w.applyLocked(s, true, idle && generation == w.owners.generation)
 }
 
 // applyLocked takes the sample's attempt readings and applies the owner
 // rule (on a full sample) and the memory rule.
-func (w *worker) applyLocked(s contract.Sample, full bool) {
-	for _, r := range s.Attempts {
-		if a := w.attempts[r.Ref]; a != nil {
-			a.reading = r
+func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
+	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
+	hasRAM := false
+	for i := range s.Pools {
+		p := &s.Pools[i]
+		if p.Name == "ram" {
+			hasRAM = true
+			p.OwnersPeakBytes = w.owners.observe(w.clock.Now(), *p, idle && len(w.attempts) == 0)
 		}
+	}
+	if !hasRAM {
+		w.owners.paired = false
+	}
+	if w.memoryRule(s) {
+		w.poke()
+	}
+	for i, r := range s.Attempts {
+		if a := w.attempts[r.Ref]; a != nil {
+			if r.Incomplete {
+				r = a.reading
+				r.Ref, r.Clean = a.ref, false
+			} else if a.reading.Ref == a.ref {
+				r.Clean = r.Clean && a.reading.Clean
+				for pool, peak := range a.reading.HighWater {
+					if r.HighWater == nil {
+						r.HighWater = map[string]uint64{}
+					}
+					r.HighWater[pool] = max(r.HighWater[pool], peak)
+				}
+			}
+			a.reading = r
+			s.Attempts[i] = r
+		}
+	}
+	if full {
+		w.sample = s
+	} else {
+		w.sample.Pools, w.sample.Attempts = s.Pools, s.Attempts
 	}
 	before := w.phasesLocked()
 	if full {
 		w.ownerRule(s)
 	}
-	w.memoryRule(s)
 	if !maps.Equal(before, w.phasesLocked()) {
 		w.poke() // report a freeze, thaw or stop now, not at the next period
 	}
@@ -654,17 +683,8 @@ func (w *worker) apply(reply contract.CheckinReply) {
 func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 	switch s {
 	case contract.SignalInventory:
-		inv, err := w.cfg.Prober.Inventory(ctx)
-		if err != nil {
-			log.Printf("worker: inventory: %v", err)
-			return
-		}
 		w.mu.Lock()
-		asked := slices.Clone(w.toolsAsked)
-		w.mu.Unlock()
-		inv.Tools = onPath(asked)
-		w.mu.Lock()
-		w.inventory, w.sentInv = inv, false
+		w.readInv = true
 		w.mu.Unlock()
 	case contract.SignalSleepSoon:
 		w.sleep(ctx)
@@ -673,6 +693,20 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 		w.asleep = false
 		w.mu.Unlock()
 	}
+}
+
+func (w *worker) refreshInventory(ctx context.Context) {
+	inv, err := w.cfg.Prober.Inventory(ctx)
+	if err != nil {
+		log.Printf("worker: inventory: %v", err)
+		return
+	}
+	w.mu.Lock()
+	// This is a probe refresh; discovered tool names remain valid.
+	inv.Tools = w.inventory.Tools
+	w.inventory, w.sentInv = inv, false
+	w.mu.Unlock()
+	w.poke()
 }
 
 // sleep announces sleep. Once the queue has the notice it resumes this

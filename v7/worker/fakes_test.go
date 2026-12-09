@@ -329,6 +329,7 @@ type fakeProber struct {
 	mu          sync.Mutex
 	sample      contract.Sample
 	gate        chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
+	entered     chan struct{} // receipt of a blocked read
 	memoryReads int
 }
 
@@ -342,9 +343,12 @@ func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
 
 func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
 	p.mu.Lock()
-	gate := p.gate
+	gate, entered := p.gate, p.entered
 	p.mu.Unlock()
 	if gate != nil {
+		if entered != nil {
+			entered <- struct{}{}
+		}
 		select {
 		case <-gate:
 		case <-ctx.Done():
