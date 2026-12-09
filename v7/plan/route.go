@@ -108,7 +108,6 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	r.wholeHost = v.Exclusive && v.Cards == 0
 	lane, _ := m.v.Inventory.Lane(v.Target)
 	r.guestRAM = lane.RAMPool
-	r.wholeDev = v.Cards > 0 && (lane.ExclusiveGPU || v.Exclusive || r.est.PeakCard == contract.WholeCard)
 	switch ram := m.pools["ram"]; {
 	case ram != nil && r.host > ram.ceil:
 		r.ruled = "too small for its expected peak"
@@ -179,10 +178,17 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	} else if r.start, r.devices, g, r.known = m.earliest(r, p.now); !r.known {
 		cards, reach := m.fit(r, every)
 		if !reach {
-			b := p.reason(contract.ReasonOwnerBusy, m.v.ID, nil, "other programs on the machine use the room it needs")
-			if placement := r.placement(nil); placement != "" {
-				b.Detail = placement + ". " + b.Detail
+			by := p.soon(m)
+			detail := short(r)
+			if free := m.slack("ram", every); free < r.host {
+				detail += fmt.Sprintf("; current readings account for %s after running attempts release",
+					gib(max(0, free)))
 			}
+			if placement := r.placement(nil); placement != "" {
+				detail = placement + "; " + detail
+			}
+			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, detail)
+			b.Clears, b.Next = "a fresh reading shows enough room", "wait for a capacity change"
 			r.block = &b
 			return r
 		}
@@ -196,6 +202,10 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 // looking at free room, off switches, or sample freshness.
 func (r *route) sizeDevices() string {
 	v, m := r.v, r.m
+	lane, _ := m.v.Inventory.Lane(v.Target)
+	// Only a separate, unmeasured device pool needs the first-run whole-card
+	// reservation. A unified card's memory commitment is entirely in RAM.
+	r.wholeDev = lane.ExclusiveGPU || v.Exclusive || !m.unified && r.est.PeakCard == contract.WholeCard
 	var capacities []uint64
 	var largest uint64
 	for _, d := range m.devices {

@@ -695,7 +695,7 @@ func TestIdleVariantAdviceUsesOnlyAvailableCompatibleRoom(t *testing.T) {
 	j := cardJob("j", "cuda", 1, 1, 4, 8)
 	p := planChecked(t, snapshot([]contract.MachineView{a, b, offline}, busy, j))
 	r := p.Reasons[j.ID]
-	if r.Code != contract.ReasonWaitingForRoom || !slices.Contains(r.VariantAdvice, "1 machine has unused capacity. Add and test a variant targeting xpu.") {
+	if r.Code != contract.ReasonWaitingForRoom || !slices.Contains(r.VariantAdvice, "1 machine has 2 idle xpu cards. Add and test a variant targeting xpu.") {
 		t.Fatalf("wait with alternate backend: %+v", r)
 	}
 	var cards []string
@@ -709,6 +709,14 @@ func TestIdleVariantAdviceUsesOnlyAvailableCompatibleRoom(t *testing.T) {
 	}
 	if !slices.Equal(cards, []string{"xpu:0", "xpu:1"}) {
 		t.Fatalf("idle XPU cards = %v", cards)
+	}
+	b.Sample.Disk[0].FreeBytes = b.Sample.Disk[0].FloorBytes - gb
+	p = planChecked(t, snapshot([]contract.MachineView{a, b, offline}, busy, j))
+	if got := p.Reasons[j.ID].VariantAdvice; !slices.Contains(got, "1 machine has 2 idle xpu cards. Add and test a variant targeting xpu once enough disk space is free above the machine's floor.") {
+		t.Fatalf("disk-floor advice: %v", got)
+	}
+	if slices.ContainsFunc(p.Idle, func(slot contract.IdleSlot) bool { return slot.Machine == b.ID && slot.Opportunity }) {
+		t.Fatalf("unavailable disk-floor opportunity in idle ledger: %+v", p.Idle)
 	}
 	j.ResumeTargets = []contract.ExecutionTarget{j.Variants[0].Target}
 	p = planChecked(t, snapshot([]contract.MachineView{a, b, offline}, busy, j))

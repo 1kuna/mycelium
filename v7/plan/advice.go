@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 
@@ -15,6 +16,21 @@ const (
 
 type opportunity struct {
 	code, action, slot string
+	platform           string // missing accelerator variant
+	slack              int64  // remaining memory on the fullest pool
+	idle, diskWait     bool
+}
+
+type adviceKey struct {
+	action, platform string
+	diskWait         bool
+}
+
+type adviceFit struct {
+	adviceKey
+	lastMachine         *machine
+	machines, idleCards int
+	slack               int64
 }
 
 // advise uses the remaining room after placement. A hypothetical route
@@ -30,11 +46,27 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 		default:
 			continue
 		}
-		counts := map[string]int{}
+		var fits []adviceFit
 		for _, m := range p.machines {
-			actions := map[string]bool{}
 			for _, a := range p.opportunities(j, m) {
-				actions[a.action] = true
+				key := adviceKey{a.action, a.platform, a.diskWait}
+				i := slices.IndexFunc(fits, func(f adviceFit) bool { return f.adviceKey == key })
+				if i < 0 {
+					i = len(fits)
+					fits = append(fits, adviceFit{adviceKey: key, slack: a.slack})
+				}
+				fit := &fits[i]
+				if fit.lastMachine != m {
+					fit.machines++
+					fit.lastMachine = m
+				}
+				if a.idle {
+					fit.idleCards++
+				}
+				fit.slack = min(fit.slack, a.slack)
+				if a.diskWait {
+					continue
+				}
 				if slots[m] == nil {
 					slots[m] = map[string]contract.IdleSlot{}
 				}
@@ -42,18 +74,30 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 					slots[m][a.slot] = contract.IdleSlot{Machine: m.v.ID, Slot: a.slot, Job: j.v.ID, Code: a.code, Opportunity: true}
 				}
 			}
-			for action := range actions {
-				counts[action]++
-			}
 		}
+		slices.SortFunc(fits, func(a, b adviceFit) int {
+			return cmp.Or(compareBool(a.platform == "", b.platform == ""), compareBool(a.diskWait, b.diskWait),
+				cmp.Compare(a.slack, b.slack), cmp.Compare(a.action, b.action))
+		})
 		var advice []string
-		for _, action := range sortedKeys(counts) {
-			n := counts[action]
+		for _, fit := range fits {
 			unit := "machines have"
-			if n == 1 {
+			if fit.machines == 1 {
 				unit = "machine has"
 			}
-			advice = append(advice, fmt.Sprintf("%d %s unused capacity. %s", n, unit, action))
+			room := "unused capacity"
+			if fit.idleCards > 0 {
+				card := "cards"
+				if fit.idleCards == 1 {
+					card = "card"
+				}
+				room = fmt.Sprintf("%d idle %s %s", fit.idleCards, fit.platform, card)
+			}
+			action := fit.action
+			if fit.diskWait {
+				action += " once enough disk space is free above the machine's floor"
+			}
+			advice = append(advice, fmt.Sprintf("%d %s %s. %s.", fit.machines, unit, room, action))
 		}
 		reason.VariantAdvice = append(advice, reason.VariantAdvice...)
 		p.out.Reasons[j.v.ID] = reason
@@ -119,7 +163,7 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 		r := p.evaluateVariant(&candidate, vi, m, &v, e)
 		if hostPin || j.v.PinDevice != "" {
 			if r.startable() && !p.evaluate(j, vi, m).startable() {
-				out = p.addOpportunities(out, r, restrictivePin, "Relax the job's host or device pin if the "+platform+" route is portable.")
+				out = p.addOpportunities(out, r, restrictivePin, "Relax the job's host or device pin if the "+platform+" route is portable", false)
 				continue
 			}
 		}
@@ -135,7 +179,7 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 			e.PeakHost = free
 		}
 		if r := p.evaluateVariant(j, vi, m, &v, e); r.startable() {
-			out = p.addOpportunities(out, r, declaredMemory, fmt.Sprintf("Measure the %s workload and lower its declaration only if it fits in %s of allocatable RAM.", platform, gib(int64(free))))
+			out = p.addOpportunities(out, r, declaredMemory, fmt.Sprintf("Measure the %s workload and lower its declaration only if it fits in %s of allocatable RAM", platform, gib(int64(free))), false)
 		}
 	}
 	for _, platform := range kind.Platforms {
@@ -145,8 +189,8 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 		for vi, source := range j.v.Variants {
 			v := source
 			v.Target = contract.ExecutionTarget{OS: kind.OS, Arch: kind.Arch, Platform: platform}
-			// Carry the declared size across the port. A new backend has no
-			// measured card peak, so check the compatible card set whole.
+			// Carry the declared size across the port. Discrete backends
+			// without a measured peak need an unheld card or card set.
 			v.Cards = 1
 			v.MinDeviceBytes = max(v.MinDeviceBytes, v.FirstRunDevice)
 			e := contract.Estimate{Cores: float64(v.CPUCores), PeakHost: v.FirstRunHost, PeakCard: contract.WholeCard,
@@ -155,13 +199,25 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 			case platform == "cpu":
 				v.Cards, v.MinDeviceBytes = 0, 0
 				v.Exclusive = source.Exclusive && source.Cards == 0
-				e.PeakHost += max(v.FirstRunDevice, source.MinDeviceBytes)
+				e.PeakCard = 0
+				device := max(v.FirstRunDevice, source.MinDeviceBytes)
+				e.PeakHost += min(device, ^uint64(0)-e.PeakHost)
 			case m.unified:
-				e.PeakHost += v.MinDeviceBytes
+				e.PeakCard = 0
+				e.PeakHost += min(v.MinDeviceBytes, ^uint64(0)-e.PeakHost)
 				v.MinDeviceBytes = 0
 			}
 			e.PeakHost = max(e.PeakHost, v.MinHostBytes)
-			r := p.evaluateVariant(&candidate, vi, m, &v, e)
+			on := m
+			diskWait := platform != "cpu" && m.disk < clampBytes(v.MinScratch)
+			if diskWait && m.diskCeil >= clampBytes(v.MinScratch) {
+				// Check the port once disk room returns. Conditional advice
+				// never becomes an idle-while-waiting slot.
+				withDisk := *m
+				withDisk.disk = withDisk.diskCeil
+				on = &withDisk
+			}
+			r := p.evaluateVariant(&candidate, vi, on, &v, e)
 			if !r.startable() {
 				continue
 			}
@@ -170,7 +226,7 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 				action += " and relax its pin"
 			}
 			n := len(out)
-			out = p.addOpportunities(out, r, missingVariant, action+".")
+			out = p.addOpportunities(out, r, missingVariant, action, diskWait)
 			if len(out) > n {
 				break
 			}
@@ -179,9 +235,9 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 	return out
 }
 
-func (p *pass) addOpportunities(out []opportunity, r *route, code, action string) []opportunity {
+func (p *pass) addOpportunities(out []opportunity, r *route, code, action string, diskWait bool) []opportunity {
 	if len(r.devices) == 0 {
-		return append(out, opportunity{code, action, "cpu"})
+		return append(out, opportunity{code: code, action: action, slot: "cpu"})
 	}
 	alternative := *r
 	seen := map[string]bool{}
@@ -190,11 +246,22 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 		if alternative.refusingFence(p.now) != nil {
 			continue
 		}
-		for _, id := range alternative.devices {
-			if !seen[id] {
-				out = append(out, opportunity{code, action, id})
-				seen[id] = true
+		for _, d := range set {
+			id := d.d.ID
+			if seen[id] {
+				continue
 			}
+			seen[id] = true
+			a := opportunity{code: code, action: action, slot: id, diskWait: diskWait}
+			if code == missingVariant {
+				a.platform = r.v.Target.Platform
+				a.idle = !slices.ContainsFunc(r.m.holders, func(h *holder) bool { return slices.Contains(h.devices, id) })
+				a.slack = r.m.slack("ram", nil) - r.host
+				if d.pool != nil {
+					a.slack = min(a.slack, r.m.slack(id, nil)-r.card)
+				}
+			}
+			out = append(out, a)
 		}
 	}
 	return out

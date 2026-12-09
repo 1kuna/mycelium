@@ -270,10 +270,19 @@ func short(r *route) string {
 	m := r.m
 	switch {
 	case m.slack("ram", nil) < r.host:
-		return fmt.Sprintf("memory: needs %s, %s free", gib(r.host), gib(max(0, m.slack("ram", nil))))
+		detail := fmt.Sprintf("memory: needs %s, %s allocatable RAM", gib(r.host), gib(max(0, m.slack("ram", nil))))
+		if m.slack("ram", every) > m.slack("ram", nil) {
+			detail += " after commitments from running attempts"
+		}
+		return detail
 	case m.cpu+1e-9 < r.cores:
 		return fmt.Sprintf("cores: needs %.1f, %.1f free", r.cores, max(0, m.cpu))
+	case slices.ContainsFunc(m.holders, func(h *holder) bool { return h.wholeHost || r.wholeHost }):
+		return "exclusive use of the host"
 	case r.width > 0:
+		if r.m.unified {
+			return "exclusive use of the " + r.v.Target.Platform + " device"
+		}
 		cards := "cards"
 		if r.width == 1 {
 			cards = "card"
