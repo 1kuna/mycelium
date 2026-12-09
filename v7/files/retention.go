@@ -28,14 +28,14 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 		return nil
 	}
 	cutoff := clock.Now().Add(-retention)
+	var errs []error
 	if s, ok := b.(*Store); ok {
-		s.expireUploads(cutoff)
+		errs = append(errs, s.expireUploads(cutoff))
 	}
 	refs, err := q.CondemnFiles(ctx, cutoff)
 	if err != nil {
-		return err
+		return errors.Join(append(errs, err)...)
 	}
-	var errs []error
 	removed := refs[:0]
 	var bytes int64
 	for _, ref := range refs {

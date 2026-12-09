@@ -245,7 +245,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	_, release, err := s.acquire(r.Context(), ref.SHA256)
+	ctx, release, err := s.acquire(r.Context(), ref.SHA256)
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -260,14 +260,20 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	if err := s.createUpload(ref); err != nil {
+	root, err := s.pin(true)
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
+	defer root.Close()
+	if err := s.createUpload(ctx, root, ref); err != nil {
 		writeFailure(w, err)
 		return
 	}
 	if ref.SizeBytes == 0 {
-		st, _ := s.readUpload(ref.SHA256)
-		if st, err = s.appendUpload(st, http.NoBody); err == nil {
-			err = s.finishUpload(st)
+		st, err := readUpload(root, ref.SHA256)
+		if err == nil {
+			err = s.finishUpload(ctx, root, st)
 		}
 		if err != nil {
 			writeFailure(w, err)
@@ -303,11 +309,21 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 			<-cut
 		}
 	}()
-	if err := s.moveUpload(sha); err != nil {
+	root, err := s.pin(true)
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
-	st, err := s.readUpload(sha)
+	defer root.Close()
+	if s.mount != "" && s.durableSync == nil {
+		writeFailure(w, unavailable())
+		return
+	}
+	if err := s.moveUpload(ctx, root, sha); err != nil {
+		writeFailure(w, err)
+		return
+	}
+	st, err := readUpload(root, sha)
 	if err != nil {
 		uploadReadFailure(w, err)
 		return
@@ -320,16 +336,28 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
 		return
 	}
-	if st, err = s.appendUpload(st, r.Body); err != nil {
+	// A completed upload may already have been renamed, with its state
+	// and expiry marker still present after an interruption.
+	present, err := rootedExists(root, uploadName(sha))
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
+	if st.Offset < st.Size || present {
+		if st, err = s.appendUpload(ctx, root, st, r.Body); err != nil {
+			writeFailure(w, err)
+			return
+		}
+	}
 	if st.Offset == st.Size {
-		if err := s.finishUpload(st); err != nil {
+		if err := s.finishUpload(ctx, root, st); err != nil {
 			writeFailure(w, err)
 			return
 		}
 		w.Header().Set(verifiedHead, sha)
+	} else if err := s.flush(ctx, root); err != nil {
+		writeFailure(w, err)
+		return
 	}
 	w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
 	w.WriteHeader(http.StatusNoContent)

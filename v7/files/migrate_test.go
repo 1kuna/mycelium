@@ -53,13 +53,15 @@ func TestMigrationResumesAfterShareOutage(t *testing.T) {
 
 	open := func() *Store {
 		t.Helper()
-		s, err := OpenStore(shared, 0, WithStoreLocation(local, mount))
+		s, err := OpenStore(shared, 0, WithStoreLocation(local, mount), WithDurableSync(func(context.Context) error { return nil }))
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.deviceAt = func(path string) (uint64, error) {
-			_, err := os.Stat(path)
-			return s.parentDevice + 1, err
+		s.checkMount = func(_ *os.Root, _ bool) error {
+			if _, err := os.Stat(mount); err != nil {
+				return unavailable()
+			}
+			return nil
 		}
 		return s
 	}
@@ -135,15 +137,20 @@ func TestMigrationKeepsAcknowledgedUploadPrefix(t *testing.T) {
 	}
 	data := []byte("this upload spans two storage volumes")
 	ref := refOf(data)
-	if err := old.createUpload(ref); err != nil {
+	oldRoot, err := old.pin(true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := old.readUpload(ref.SHA256)
+	defer oldRoot.Close()
+	if err := old.createUpload(ctx, oldRoot, ref); err != nil {
+		t.Fatal(err)
+	}
+	st, err := readUpload(oldRoot, ref.SHA256)
 	if err != nil {
 		t.Fatal(err)
 	}
 	prefix := data[:14]
-	st, err = old.appendUpload(st, bytes.NewReader(prefix))
+	st, err = old.appendUpload(ctx, oldRoot, st, bytes.NewReader(prefix))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,10 +178,15 @@ func TestMigrationKeepsAcknowledgedUploadPrefix(t *testing.T) {
 	if err != nil || next.Offset != st.Offset {
 		t.Fatalf("resumed offset %d, want %d (%v)", next.Offset, st.Offset, err)
 	}
-	if next, err = s.appendUpload(next, bytes.NewReader(data[next.Offset:])); err != nil {
+	newRoot, err := s.pin(true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.finishUpload(next); err != nil {
+	defer newRoot.Close()
+	if next, err = s.appendUpload(ctx, newRoot, next, bytes.NewReader(data[next.Offset:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.finishUpload(ctx, newRoot, next); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := s.Stat(ctx, ref); !ok || err != nil {

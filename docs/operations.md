@@ -319,7 +319,8 @@ on that share, containing `blobs/`, `uploads/` and `tmp/`. Write
   "root": "/absolute/mount/queue-store",
   "mount": "/absolute/mount",
   "min_free_bytes": 0,
-  "migrate": true
+  "migrate": true,
+  "server_sync": ["/absolute/path/to/store-sync"]
 }
 ```
 
@@ -329,16 +330,28 @@ the queue host's local disk. A zero `min_free_bytes` uses the destination
 volume's normal floor. Set a larger floor when other services on that
 volume need more free space.
 
+Provide `server_sync` before enabling a mounted store. The queue executes
+this argument array as its service account with a 15-second timeout. The
+command must return success only after a filesystem sync on the storage
+server has persisted the volume containing the store. For example, use a
+noninteractive SSH command with a pinned host key and a dedicated key
+restricted to running `sync -f` on that volume. Test the command from the
+queue host as the service account before deploying. A client-side directory
+sync on CIFS does not provide that guarantee. If the command is absent or
+fails, operations that require a durability guarantee return a retryable
+error and migration retains the source.
+
 The queue reads the settings at startup, including when a release
 re-executes. With `migrate` enabled, it serves both locations and moves
 existing blobs and settled upload prefixes in the background. It checks
-destination bytes against their SHA-256 before publishing and removing the
-local source. A paused or interrupted move can resume from the remaining
-files. Retention still expires eligible files after 72 hours.
+the final destination name and its SHA-256 after the storage-server sync
+before removing the local source. A paused or interrupted move can resume
+from the remaining files. Retention still expires eligible files after 72 hours.
 
-To pause the background move, create `file-store.pause` beside the database.
-Remove it to resume on the next maintenance pass. After an outage, the queue
-continues its local control loop, legacy reads remain available during the
+To pause the move, create `file-store.pause` beside the database. This also
+fences legacy upload moves triggered by a request and legacy reclamation
+by retention. Remove it to resume on the next maintenance pass. After an
+outage, the queue continues its local control loop, legacy reads remain available during the
 move, and requests requiring the share retry when it returns. Check the
 migration log and verify the local `blobs/` and `uploads/` have drained
 before setting `migrate` to false or removing the old directories.

@@ -100,17 +100,25 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
-	blobs, err := files.OpenStore(root, cfg.FileStore.MinFreeBytes, files.WithStoreLocation(legacy, cfg.FileStore.Mount), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
-		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
-			log.Printf("queue: could not record storage refusal: %v", err)
-		}
-	}), files.OnStored(func(ref contract.FileRef) {
-		if n.Queue != nil {
-			n.Queue.FileStored(ctx, ref)
-		}
-	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
-		return n.Queue.FileReused(ctx, ref)
-	}))
+	var serverSync func(context.Context) error
+	if len(cfg.FileStore.ServerSync) > 0 {
+		serverSync = cfg.FileStore.syncStore
+	}
+	blobs, err := files.OpenStore(root, cfg.FileStore.MinFreeBytes,
+		files.WithStoreLocation(legacy, cfg.FileStore.Mount),
+		files.WithDurableSync(serverSync),
+		files.WithMigrationPause(func() bool { return fileMovePaused(cfg.DB) }),
+		files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+			if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
+				log.Printf("queue: could not record storage refusal: %v", err)
+			}
+		}), files.OnStored(func(ref contract.FileRef) {
+			if n.Queue != nil {
+				n.Queue.FileStored(ctx, ref)
+			}
+		}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
+			return n.Queue.FileReused(ctx, ref)
+		}))
 	if err != nil {
 		return nil, err
 	}
@@ -229,19 +237,20 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 	}
 }
 
+// Check the pause on local storage, even if the share is offline.
+func fileMovePaused(db string) bool {
+	_, err := os.Stat(filepath.Join(filepath.Dir(db), "file-store.pause"))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 // The migration has its own loop so a share interruption cannot hold queue
-// work or the ordinary expiry pass. The pause file lives on local storage.
+// work or the ordinary expiry pass.
 func (n *QueueNode) moveFiles(ctx context.Context) {
-	pause := filepath.Join(filepath.Dir(n.cfg.DB), "file-store.pause")
-	paused := func() bool {
-		_, err := os.Stat(pause)
-		return !errors.Is(err, os.ErrNotExist)
-	}
 	var total int64
 	for ctx.Err() == nil {
 		var reported int64
 		var last files.Migration
-		err := n.migrate.Migrate(ctx, paused, func(p files.Migration) {
+		err := n.migrate.Migrate(ctx, nil, func(p files.Migration) {
 			last = p
 			if p.Bytes-reported >= 1<<30 {
 				reported = p.Bytes

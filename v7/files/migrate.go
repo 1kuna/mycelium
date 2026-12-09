@@ -1,10 +1,9 @@
 package files
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +26,14 @@ func WithStoreLocation(legacy, mount string) StoreOption {
 	}
 }
 
+// WithMigrationPause fences legacy source removal, including a request
+// that would otherwise move a legacy upload while the pass is paused.
+func WithMigrationPause(paused func() bool) StoreOption {
+	return func(s *Store) { s.paused = paused }
+}
+
+func (s *Store) isPaused() bool { return s.paused != nil && s.paused() }
+
 // Migration counts bytes independently verified at their destination before
 // their local copies were unlinked. Size is logical content, including links.
 type Migration struct {
@@ -35,19 +42,30 @@ type Migration struct {
 }
 
 // Migrate moves immutable blobs and settled upload sessions from the old
-// store. A verified rename precedes every source unlink. Repeating a pass
-// after that rename verifies the installed bytes before retrying the unlink.
-// Ordinary reads, uploads and retention continue throughout the pass.
+// store. Ordinary reads, uploads and retention continue throughout the pass.
 func (s *Store) Migrate(ctx context.Context, paused func() bool, progress func(Migration)) error {
-	if s.legacy == "" {
-		return nil
+	held := func() bool { return s.isPaused() || paused != nil && paused() }
+	next := func() bool { return ctx.Err() == nil && !held() }
+	if s.legacy == "" || !next() {
+		return ctx.Err()
 	}
-	if err := s.ready(); err != nil {
+	root, err := s.pin(true)
+	if err != nil {
 		return err
 	}
-	next := func() bool { return ctx.Err() == nil && (paused == nil || !paused()) }
-	root := filepath.Join(s.legacy, "blobs")
-	shards, err := os.ReadDir(root)
+	defer root.Close()
+	if s.mount != "" && s.durableSync == nil {
+		return unavailable()
+	}
+	old, err := os.OpenRoot(s.legacy)
+	if missing(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer old.Close()
+	shards, err := rootedDir(old, "blobs")
 	if err != nil && !missing(err) {
 		return err
 	}
@@ -67,7 +85,7 @@ func (s *Store) Migrate(ctx context.Context, paused func() bool, progress func(M
 		if !next() {
 			return ctx.Err()
 		}
-		entries, err := os.ReadDir(filepath.Join(root, shard.Name()))
+		entries, err := rootedDir(old, filepath.Join("blobs", shard.Name()))
 		if err != nil {
 			return err
 		}
@@ -80,12 +98,12 @@ func (s *Store) Migrate(ctx context.Context, paused func() bool, progress func(M
 				continue
 			}
 			if expired {
-				if err := s.moveExpired(sha); err != nil {
+				if err := s.moveExpired(ctx, root, old, sha, held); err != nil {
 					return err
 				}
 				continue
 			}
-			n, moved, err := s.moveBlob(ctx, sha)
+			n, moved, err := s.moveBlob(ctx, root, old, sha, held)
 			if err != nil {
 				if atFloor(err) {
 					capacity = err
@@ -98,25 +116,35 @@ func (s *Store) Migrate(ctx context.Context, paused func() bool, progress func(M
 			}
 		}
 	}
-	for _, st := range uploads(s.legacy) {
+	sessions, err := uploads(old)
+	if missing(err) {
+		return capacity
+	}
+	if err != nil {
+		return err
+	}
+	for _, st := range sessions {
 		if !next() {
 			return ctx.Err()
 		}
-		_, release, ok := s.tryWriter(ctx, st.SHA256)
+		wctx, release, ok := s.tryWriter(ctx, st.SHA256)
 		if !ok {
 			continue
 		}
-		err := s.moveUpload(st.SHA256)
+		n, moved, err := s.moveUploadFrom(wctx, root, old, st.SHA256, held)
 		release()
 		if err != nil {
 			if atFloor(err) {
 				capacity = err
 				continue
 			}
+			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				continue // the current uploader took ownership
+			}
 			return fmt.Errorf("migrate upload %s: %w", st.SHA256, err)
 		}
-		if remains, err := exists(uploadPath(s.legacy, st.SHA256) + ".state"); !remains && err == nil {
-			report(st.Offset)
+		if moved {
+			report(n)
 		}
 	}
 	return errors.Join(ctx.Err(), capacity)
@@ -127,108 +155,129 @@ func atFloor(err error) bool {
 	return errors.As(err, &e) && e.Code == contract.CodeFileStoreCapacity
 }
 
-func (s *Store) moveExpired(sha string) error {
+func (s *Store) moveExpired(ctx context.Context, root, old *os.Root, sha string, paused func() bool) error {
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.ready(); err != nil {
+	// Recheck under the publication fence. The sweep may have already
+	// finished or left a fresh replacement in the primary store.
+	if exists, err := rootedExists(old, goneName(sha)); !exists || err != nil {
 		return err
 	}
-	f, _, gone, err := openBlob(s.root, sha, -1)
+	f, info, gone, err := openBlob(root, sha, -1)
 	if err != nil {
 		return err
 	}
 	if f != nil {
 		f.Close()
-	}
-	if f == nil && !gone {
-		if err := s.makeShard(sha); err != nil {
+		ref := contract.FileRef{SHA256: sha, SizeBytes: info.Size()}
+		if err := s.confirmPublished(ctx, root, ref); err != nil {
 			return err
 		}
-		if err := writeAtomic(s.gonePath(sha), nil); err != nil {
+	} else {
+		if !gone {
+			if err := makeShard(root, sha); err != nil {
+				return err
+			}
+			if err := rootedWrite(root, goneName(sha), nil); err != nil {
+				return err
+			}
+		}
+		if err := s.flushTombstone(ctx, root, sha); err != nil {
 			return err
 		}
 	}
-	old := blobPath(s.legacy, sha)
-	if err := unlink(old); err != nil {
+	if err := ctx.Err(); err != nil || paused() {
 		return err
 	}
-	return unlink(old + ".expired")
+	if err := rootedUnlink(old, blobName(sha)); err != nil {
+		return err
+	}
+	return rootedUnlink(old, goneName(sha))
 }
 
-func (s *Store) moveBlob(ctx context.Context, sha string) (int64, bool, error) {
-	old := blobPath(s.legacy, sha)
-	src, info, gone, err := openBlob(s.legacy, sha, -1)
+func (s *Store) moveBlob(ctx context.Context, root, old *os.Root, sha string, paused func() bool) (int64, bool, error) {
+	src, info, gone, err := openBlob(old, sha, -1)
 	if gone || src == nil || err != nil {
 		return 0, false, err
 	}
 	defer src.Close()
 	ref := contract.FileRef{SHA256: sha, SizeBytes: info.Size()}
-	if err := s.ready(); err != nil {
-		return 0, false, err
-	}
-	target := s.blobPath(sha)
-	staged := filepath.Join(s.root, "seed", sha[:2], sha)
+	target := blobName(sha)
+	seed := filepath.Join("seed", sha[:2], sha)
 	var path string
 	// A previous pass or a preload can supply the bytes. A size match alone
 	// never earns an unlink, including after an unclean stop.
-	for _, p := range []string{target, staged} {
-		matches, err := matchesBlob(ctx, p, ref)
+	for _, p := range []string{target, seed} {
+		fits, err := matchesBlob(ctx, root, p, ref)
 		if err != nil {
 			return 0, false, err
 		}
-		if matches {
+		if fits {
 			path = p
 			break
 		}
 	}
 	if path == "" {
-		release, err := s.reserve(uint64(info.Size()), "migration")
+		release, err := s.reserve(root, uint64(info.Size()), "migration")
 		if err != nil {
 			return 0, false, err
 		}
 		defer release()
-		path = filepath.Join(s.root, "tmp", randomName())
-		defer os.Remove(path)
-		if err := copyVerifiedFile(contextReader{ctx, src}, path, ref); err != nil {
+		path, err = s.copyBlob(root, contextReader{ctx, src}, ref)
+		if err != nil {
 			return 0, false, err
 		}
-		if ok, err := matchesBlob(ctx, path, ref); !ok {
-			return 0, false, errors.Join(ErrIntegrity, err)
-		}
+		defer root.Remove(path)
 	}
 
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.ready(); err != nil {
-		return 0, false, err
-	}
-	current, err := os.Lstat(old)
+	current, err := old.Lstat(blobName(sha))
 	if missing(err) {
-		return 0, false, nil // retention removed it during the copy
+		return 0, false, nil // retention finished during the copy
 	}
 	if err != nil || !os.SameFile(info, current) {
 		return 0, false, err
 	}
-	if gone, err := exists(s.gonePath(sha)); gone || err != nil {
-		return 0, false, err // retention's tombstone must win
+	for _, dir := range []*os.Root{root, old} {
+		if gone, err := rootedExists(dir, goneName(sha)); gone || err != nil {
+			return 0, false, err // retention's tombstone must win
+		}
 	}
 	if path != target {
-		if err := s.publish(sha, path); err != nil {
+		if err := rootedSyncFile(root, path); err != nil {
 			return 0, false, err
 		}
-	} else if err := localfs.SyncParent(target); err != nil {
+		if err := s.publish(root, sha, path); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := s.confirmPublished(ctx, root, ref); err != nil {
 		return 0, false, err
 	}
-	if err := unlink(old); err != nil {
+	if pending, err := rootedExists(root, pendingName(sha)); err != nil {
+		return 0, false, err
+	} else if pending {
+		if err := rootedUnlink(root, pendingName(sha)); err != nil {
+			return 0, false, err
+		}
+		if err := s.flush(ctx, root); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := ctx.Err(); err != nil || paused() {
+		return 0, false, err
+	}
+	if err := rootedUnlink(old, target); err != nil {
 		return 0, false, err
 	}
 	return ref.SizeBytes, true, nil
 }
 
-func matchesBlob(ctx context.Context, path string, ref contract.FileRef) (bool, error) {
-	f, err := os.Open(path)
+func matchesBlob(ctx context.Context, root *os.Root, name string, ref contract.FileRef) (bool, error) {
+	f, err := root.Open(name)
 	if missing(err) {
 		return false, nil
 	}
@@ -242,7 +291,7 @@ func matchesBlob(ctx context.Context, path string, ref contract.FileRef) (bool, 
 	}
 	h := sha256.New()
 	n, err := io.Copy(h, contextReader{ctx, f})
-	return err == nil && n == ref.SizeBytes && fmt.Sprintf("%x", h.Sum(nil)) == ref.SHA256, err
+	return err == nil && n == ref.SizeBytes && hex.EncodeToString(h.Sum(nil)) == ref.SHA256, err
 }
 
 type contextReader struct {
@@ -258,130 +307,165 @@ func (r contextReader) Read(p []byte) (int, error) {
 }
 
 // lookupUpload supplies HEAD with the last acknowledged offset even when
-// the share is temporarily unavailable.
+// the share is temporarily unavailable. A miss at both locations may straddle
+// publication of the primary state and unlink of the old one.
 func (s *Store) lookupUpload(sha string) (uploadState, error) {
-	err := s.ready()
+	primary := func() (uploadState, error) {
+		root, err := s.pin(false)
+		if err != nil {
+			return uploadState{}, err
+		}
+		defer root.Close()
+		return readUpload(root, sha)
+	}
+	st, err := primary()
+	if s.legacy == "" || err == nil {
+		return st, err
+	}
+	old, err := os.OpenRoot(s.legacy)
 	if err == nil {
-		var st uploadState
-		st, err = s.readUpload(sha)
-		if err == nil {
-			return st, nil
+		defer old.Close()
+		if st, err := readUpload(old, sha); !missing(err) {
+			return st, err
 		}
+	} else if !missing(err) {
+		return uploadState{}, err
 	}
-	if s.legacy != "" {
-		if st, e := readUpload(s.legacy, sha); !missing(e) {
-			return st, e
-		}
-	}
-	return uploadState{}, err
+	return primary()
 }
 
-// moveUpload runs under upload-writer ownership. Its state becomes visible
-// after the acknowledged prefix is rewritten, synced and checked against
-// the source's saved SHA-256 state. Any unacknowledged tail is discarded.
-func (s *Store) moveUpload(sha string) error {
-	if err := s.ready(); err != nil {
-		return err
-	}
+// moveUpload runs under upload-writer ownership, including on PATCH.
+func (s *Store) moveUpload(ctx context.Context, root *os.Root, sha string) error {
 	if s.legacy == "" {
 		return nil
 	}
-	st, err := readUpload(s.legacy, sha)
+	old, err := os.OpenRoot(s.legacy)
 	if missing(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	old := uploadPath(s.legacy, sha)
-	var dest string
-	if have, err := s.readUpload(sha); err == nil {
-		if have.Size != st.Size || have.Offset < st.Offset {
-			return ErrIntegrity
-		}
-		dest = s.uploadPath(sha)
-	} else if !missing(err) {
-		return err
-	} else if f, _, _, err := openBlob(s.root, sha, st.Size); err != nil {
-		return err
-	} else if f != nil {
-		dest = f.Name()
-		f.Close()
-	}
-
-	if dest != "" {
-		if err := verifyPrefix(dest, st); err != nil {
-			return err
-		}
-	} else {
-		if err := s.copyUpload(old, st); err != nil {
-			return err
-		}
-	}
-	// The legacy state is removed first. The primary now has every byte
-	// previously acknowledged, even if the old data unlink is interrupted.
-	if err := unlink(old + ".state"); err != nil {
-		return err
-	}
-	return unlink(old)
+	defer old.Close()
+	_, _, err = s.moveUploadFrom(ctx, root, old, sha, s.isPaused)
+	return err
 }
 
-func (s *Store) copyUpload(old string, st uploadState) error {
-	release, err := s.reserve(uint64(st.Size), "migration")
+func (s *Store) moveUploadFrom(ctx context.Context, root, old *os.Root, sha string, paused func() bool) (int64, bool, error) {
+	st, err := readUpload(old, sha)
+	if missing(err) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if paused() {
+		return 0, false, unavailable()
+	}
+	// Retention and publication serialize on the placement fence. Look
+	// for the finished file first: the primary state could outlive its data
+	// if publication was interrupted.
+	lock := s.placement(sha)
+	lock.Lock()
+	defer lock.Unlock()
+	dest := blobName(sha)
+	f, _, _, err := openBlob(root, sha, st.Size)
+	if err != nil {
+		return 0, false, err
+	}
+	if f != nil {
+		f.Close()
+		if err := s.confirmPublished(ctx, root, contract.FileRef{SHA256: sha, SizeBytes: st.Size}); err != nil {
+			return 0, false, err
+		}
+	} else {
+		dest = uploadName(sha)
+		if have, err := readUpload(root, sha); err == nil {
+			if have.Size != st.Size || have.Offset < st.Offset {
+				return 0, false, ErrIntegrity
+			}
+		} else if !missing(err) {
+			return 0, false, err
+		} else if err := s.copyUpload(ctx, root, old, st); err != nil {
+			return 0, false, err
+		}
+		if err := rootedSyncFile(root, stateName(sha)); err != nil {
+			return 0, false, err
+		}
+		if err := rootedSyncFile(root, dest); err != nil {
+			return 0, false, err
+		}
+		if err := s.flush(ctx, root); err != nil {
+			return 0, false, err
+		}
+		have, err := readUpload(root, sha)
+		if err != nil {
+			return 0, false, err
+		}
+		if have.Size != st.Size || have.Offset < st.Offset {
+			return 0, false, ErrIntegrity
+		}
+	}
+	prefix, err := root.Open(dest)
+	if err != nil {
+		return 0, false, err
+	}
+	_, err = verifiedPrefix(ctx, prefix, st)
+	if err := errors.Join(err, prefix.Close()); err != nil {
+		return 0, false, err
+	}
+	if err := ctx.Err(); err != nil || paused() {
+		return 0, false, err
+	}
+	// Keep the old state until the data unlink succeeds so an interrupted
+	// cleanup can find the session and verify the durable primary again.
+	if err := rootedUnlink(old, uploadName(sha)); err != nil {
+		return 0, false, err
+	}
+	if err := rootedUnlink(old, stateName(sha)); err != nil {
+		return 0, false, err
+	}
+	return st.Offset, true, nil
+}
+
+func (s *Store) copyUpload(ctx context.Context, root, old *os.Root, st uploadState) error {
+	release, err := s.reserve(root, uint64(st.Size), "migration")
 	if err != nil {
 		return err
 	}
 	defer release()
-	src, err := os.Open(old)
+	src, err := old.Open(uploadName(st.SHA256))
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	tmp, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "upload-")
+	info, err := old.Stat(stateName(st.SHA256))
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	_, err = io.CopyN(tmp, src, st.Offset)
+	tmp, name, err := rootedTemp(root, "tmp")
+	if err != nil {
+		return err
+	}
+	defer root.Remove(name)
+	_, err = io.CopyN(tmp, contextReader{ctx, src}, st.Offset)
+	if err == nil {
+		_, err = tmp.Seek(0, io.SeekStart)
+	}
+	if err == nil {
+		_, err = verifiedPrefix(ctx, tmp, st)
+	}
 	if err == nil {
 		err = tmp.Sync()
 	}
-	err = errors.Join(err, tmp.Close())
-	if err != nil {
+	if err := errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	if err := verifyPrefix(tmp.Name(), st); err != nil {
+	if err := localfs.RenameInRoot(root, name, uploadName(st.SHA256)); err != nil {
 		return err
 	}
-	if err := localfs.RenameDurable(tmp.Name(), s.uploadPath(st.SHA256)); err != nil {
+	if err := writeUpload(root, st); err != nil {
 		return err
 	}
-	info, err := os.Stat(old + ".state")
-	if err != nil {
-		return err
-	}
-	if err := s.writeUpload(st); err != nil {
-		return err
-	}
-	return os.Chtimes(s.statePath(st.SHA256), info.ModTime(), info.ModTime())
-}
-
-func verifyPrefix(path string, st uploadState) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.CopyN(h, f, st.Offset); err != nil {
-		return err
-	}
-	sum, err := h.(encoding.BinaryMarshaler).MarshalBinary()
-	if err != nil {
-		return err
-	}
-	if st.Offset > 0 && !bytes.Equal(sum, st.Sum) {
-		return ErrIntegrity
-	}
-	return nil
+	return root.Chtimes(stateName(st.SHA256), info.ModTime(), info.ModTime())
 }

@@ -1,12 +1,14 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"net/http"
 	"os"
@@ -34,7 +36,11 @@ type Store struct {
 	legacy       string
 	mount        string
 	parentDevice uint64
-	deviceAt     func(string) (uint64, error)
+	checkMount   func(*os.Root, bool) error
+	durableSync  func(context.Context) error
+	paused       func() bool
+	cleanupMu    sync.Mutex
+	cleaned      bool
 	volume       atomic.Pointer[string]
 	placements   [256]sync.Mutex
 	floor        uint64 // 0 = the volume's measured Floor
@@ -72,13 +78,20 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 	return func(st *Store) { st.reused = fn }
 }
 
+// WithDurableSync supplies a server-side filesystem sync. A directory
+// fsync on an SMB client is not a server metadata durability barrier.
+func WithDurableSync(fn func(context.Context) error) StoreOption {
+	return func(s *Store) { s.durableSync = fn }
+}
+
 // OpenStore opens (creating) the store at root. floor is the free space the
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
-	s := &Store{root: root, floor: floor, disk: usage, deviceAt: localfs.Device, writers: map[string]*writer{}, pressure: make(chan struct{}, 1)}
+	s := &Store{root: root, floor: floor, writers: map[string]*writer{}, pressure: make(chan struct{}, 1)}
 	for _, o := range opts {
 		o(s)
 	}
+	s.checkMount = s.mounted
 	if s.mount != "" {
 		// A share may be offline at startup. Never create its store layout
 		// through an unmounted path or make the local queue wait for it.
@@ -94,19 +107,11 @@ func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 			return nil, err
 		}
 	}
-	// In-process writes that never verified are garbage after a restart.
-	if entries, err := os.ReadDir(filepath.Join(root, "tmp")); err == nil {
-		for _, e := range entries {
-			os.Remove(filepath.Join(root, "tmp", e.Name()))
-		}
-	}
 	return s, nil
 }
 
 func blobPath(root, sha string) string        { return filepath.Join(root, "blobs", sha[:2], sha) }
 func uploadPath(root, sha string) string      { return filepath.Join(root, "uploads", sha) }
-func (s *Store) blobPath(sha string) string   { return blobPath(s.root, sha) }
-func (s *Store) gonePath(sha string) string   { return s.blobPath(sha) + ".expired" }
 func (s *Store) uploadPath(sha string) string { return uploadPath(s.root, sha) }
 func (s *Store) statePath(sha string) string  { return s.uploadPath(sha) + ".state" }
 
@@ -121,21 +126,6 @@ func unavailable() error {
 		Message: "the file store is temporarily unavailable"}
 }
 
-func (s *Store) ready() error {
-	if s.mount == "" {
-		return nil
-	}
-	mount, err := s.deviceAt(s.mount)
-	if err != nil || mount == s.parentDevice {
-		return unavailable()
-	}
-	root, err := s.deviceAt(s.root)
-	if err != nil || root != mount {
-		return unavailable()
-	}
-	return nil
-}
-
 func missing(err error) bool { return errors.Is(err, os.ErrNotExist) }
 
 func exists(path string) (bool, error) {
@@ -148,13 +138,16 @@ func exists(path string) (bool, error) {
 
 // openBlob checks expiry and opens the same file that will serve the
 // bytes. An opened local descriptor stays valid through migration.
-func openBlob(root, sha string, size int64) (*os.File, os.FileInfo, bool, error) {
-	path := blobPath(root, sha)
-	gone, err := exists(path + ".expired")
+func openBlob(root *os.Root, sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+	path := blobName(sha)
+	gone, err := rootedExists(root, goneName(sha))
 	if gone || err != nil {
 		return nil, nil, gone, err
 	}
-	f, err := os.Open(path)
+	if pending, err := rootedExists(root, pendingName(sha)); pending || err != nil {
+		return nil, nil, false, err
+	}
+	f, err := root.Open(path)
 	if missing(err) {
 		return nil, nil, false, nil
 	}
@@ -166,36 +159,39 @@ func openBlob(root, sha string, size int64) (*os.File, os.FileInfo, bool, error)
 		f.Close()
 		return nil, nil, false, err
 	}
+	if pending, err := rootedExists(root, pendingName(sha)); pending || err != nil {
+		f.Close()
+		return nil, nil, false, err
+	}
 	return f, info, false, nil
 }
 
 func (s *Store) find(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
 	var legacyExpired bool
 	if s.legacy != "" {
-		// Prefer an existing local copy so reads of unmoved files don't
-		// wait on an unresponsive share. Expiry fences both copies.
-		f, info, gone, err := openBlob(s.legacy, sha, size)
-		if f != nil || err != nil {
-			return f, info, false, err
+		root, err := os.OpenRoot(s.legacy)
+		if err != nil && !missing(err) {
+			return nil, nil, false, err
 		}
-		legacyExpired = gone
+		if root != nil {
+			f, info, gone, err := openBlob(root, sha, size)
+			root.Close()
+			if f != nil || err != nil {
+				return f, info, false, err
+			}
+			legacyExpired = gone
+		}
 	}
-	if err := s.ready(); err != nil {
-		if legacyExpired {
-			return nil, nil, true, nil
-		}
+	root, err := s.pin(false)
+	if err != nil {
 		return nil, nil, false, err
 	}
-	f, info, gone, err := openBlob(s.root, sha, size)
-	if s.mount != "" {
-		switch {
-		case err != nil:
-			err = unavailable()
-		case f == nil && !gone:
-			err = s.ready()
-		}
+	defer root.Close()
+	f, info, gone, err := openBlob(root, sha, size)
+	if s.mount != "" && err != nil {
+		err = unavailable()
 	}
-	if f == nil && legacyExpired {
+	if f == nil && legacyExpired && err == nil {
 		return nil, nil, true, nil
 	}
 	return f, info, gone, err
@@ -246,15 +242,16 @@ func (s *Store) Open(_ context.Context, ref contract.FileRef) (io.ReadCloser, er
 	return f, nil
 }
 
-func (s *Store) makeShard(sha string) error {
-	err := os.Mkdir(filepath.Dir(s.blobPath(sha)), 0o700)
+func makeShard(root *os.Root, sha string) error {
+	dir := filepath.Dir(blobName(sha))
+	err := root.Mkdir(dir, 0o700)
 	if errors.Is(err, os.ErrExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return localfs.SyncParent(filepath.Dir(s.blobPath(sha)))
+	return localfs.SyncInRoot(root, filepath.Dir(dir))
 }
 
 func unlink(path string) error {
@@ -267,104 +264,170 @@ func unlink(path string) error {
 
 // Put stores bytes from r, verifying size and SHA-256 before they become
 // visible. Bytes already stored are not written again.
-func (s *Store) Put(_ context.Context, r io.Reader, ref contract.FileRef) error {
+func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) error {
 	if !validRef(ref) {
 		return ErrIntegrity
 	}
 	if ok, err := s.present(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		return err
 	}
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	if s.mount != "" && s.durableSync == nil {
+		return unavailable()
+	}
+	root, err := s.pin(true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	release, err := s.reserve(root, uint64(ref.SizeBytes), "upload")
 	if err != nil {
 		return err
 	}
 	defer release()
-	tmp := filepath.Join(s.root, "tmp", randomName())
-	defer os.Remove(tmp)
-	if err := copyVerifiedFile(r, tmp, ref); err != nil {
+	tmp, err := s.copyBlob(root, r, ref)
+	if err != nil {
 		return err
 	}
-	return s.place(ref, tmp)
+	defer root.Remove(tmp)
+	return s.place(ctx, root, ref, tmp)
 }
 
-// Remove removes bytes for the retention sweep. The tombstone is written
-// first, so the bytes are gone to every reader even if the unlink fails, and a
-// later upload of the same digest places fresh bytes.
-func (s *Store) Remove(_ context.Context, ref contract.FileRef) error {
+// Remove writes the tombstone before unlinking expired bytes. Legacy data
+// remains fenced while the primary operation completes.
+func (s *Store) Remove(ctx context.Context, ref contract.FileRef) error {
 	if !validSHA(ref.SHA256) {
 		return ErrIntegrity
 	}
+	if s.mount != "" && s.durableSync == nil {
+		return unavailable()
+	}
+	root, err := s.pin(true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	lock := s.placement(ref.SHA256)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.ready(); err != nil {
+	if err := makeShard(root, ref.SHA256); err != nil {
 		return err
 	}
-	if err := s.makeShard(ref.SHA256); err != nil {
-		return err
-	}
+	var old string
 	if s.legacy != "" {
-		old := blobPath(s.legacy, ref.SHA256)
-		if present, err := exists(old); err != nil {
+		path := blobPath(s.legacy, ref.SHA256)
+		if present, err := exists(path); err != nil {
 			return err
 		} else if present {
-			if err := writeAtomic(old+".expired", nil); err != nil {
+			if s.isPaused() {
+				return unavailable()
+			}
+			if err := writeAtomic(path+".expired", nil); err != nil {
 				return err
 			}
+			old = path
 		}
 	}
-	if err := writeAtomic(s.gonePath(ref.SHA256), nil); err != nil {
+	if err := rootedWrite(root, goneName(ref.SHA256), nil); err != nil {
 		return err
 	}
-	if err := unlink(s.blobPath(ref.SHA256)); err != nil {
+	if err := s.flushTombstone(ctx, root, ref.SHA256); err != nil {
 		return err
 	}
-	if s.legacy != "" {
-		old := blobPath(s.legacy, ref.SHA256)
+	if old != "" {
+		if s.isPaused() {
+			return unavailable()
+		}
 		if err := unlink(old); err != nil {
 			return err
 		}
-		return unlink(old + ".expired")
+		if err := unlink(old + ".expired"); err != nil {
+			return err
+		}
 	}
-	return nil
+	if err := rootedUnlink(root, blobName(ref.SHA256)); err != nil {
+		return err
+	}
+	return rootedUnlink(root, pendingName(ref.SHA256))
 }
 
-// place moves verified bytes at path into the store. It reports the bytes
-// to the file index only when they are new.
-func (s *Store) place(ref contract.FileRef, path string) error {
-	fresh, err := s.placeLocked(ref, path)
+func (s *Store) place(ctx context.Context, root *os.Root, ref contract.FileRef, name string) error {
+	fresh, err := s.placeLocked(ctx, root, ref, name)
 	if err == nil && fresh && s.stored != nil {
 		s.stored(ref)
 	}
 	return err
 }
 
-func (s *Store) placeLocked(ref contract.FileRef, path string) (bool, error) {
+func (s *Store) placeLocked(ctx context.Context, root *os.Root, ref contract.FileRef, name string) (bool, error) {
 	lock := s.placement(ref.SHA256)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.ready(); err != nil {
-		return false, err
-	}
-	f, _, _, err := openBlob(s.root, ref.SHA256, ref.SizeBytes)
-	if f != nil {
-		f.Close()
-		return false, unlink(path)
-	}
+	pending, err := rootedExists(root, pendingName(ref.SHA256))
 	if err != nil {
 		return false, err
 	}
-	if err := s.publish(ref.SHA256, path); err != nil {
+	if !pending {
+		f, _, _, err := openBlob(root, ref.SHA256, ref.SizeBytes)
+		if err != nil {
+			return false, err
+		}
+		if f != nil {
+			f.Close()
+			return false, rootedUnlink(root, name)
+		}
+	}
+	present, err := rootedExists(root, name)
+	if err != nil {
 		return false, err
 	}
-	return true, unlink(s.gonePath(ref.SHA256))
+	if s.mount != "" {
+		if s.durableSync == nil {
+			return false, unavailable()
+		}
+		if err := makeShard(root, ref.SHA256); err != nil {
+			return false, err
+		}
+		if !pending {
+			if err := rootedWrite(root, pendingName(ref.SHA256), nil); err != nil {
+				return false, err
+			}
+		}
+	}
+	if present {
+		if err := s.flush(ctx, root); err != nil {
+			return false, err
+		}
+		if err := s.publish(root, ref.SHA256, name); err != nil {
+			return false, err
+		}
+	}
+	if s.mount != "" || !present {
+		if err := s.confirmPublished(ctx, root, ref); err != nil {
+			return false, err
+		}
+	}
+	if err := rootedUnlink(root, goneName(ref.SHA256)); err != nil {
+		return false, err
+	}
+	if s.mount != "" {
+		if err := rootedUnlink(root, pendingName(ref.SHA256)); err != nil {
+			return false, err
+		}
+		// Persist visibility too. Otherwise a reboot could restore the
+		// tombstone or pending marker after the upload was acknowledged.
+		if err := s.flush(ctx, root); err != nil {
+			// Leave a retryable publication if the destination is reachable.
+			return false, errors.Join(err, rootedWrite(root, pendingName(ref.SHA256), nil))
+		}
+	}
+	return true, nil
 }
 
-func (s *Store) publish(sha, path string) error {
-	if err := s.makeShard(sha); err != nil {
+func (s *Store) publish(root *os.Root, sha, name string) error {
+	if err := makeShard(root, sha); err != nil {
 		return err
 	}
-	return localfs.RenameDurable(path, s.blobPath(sha))
+	return localfs.RenameInRoot(root, name, blobName(sha))
 }
 
 // ---- Capacity -------------------------------------------------------------
@@ -372,26 +435,38 @@ func (s *Store) publish(sha, path string) error {
 // admit refuses a write that would take the volume below its floor.
 // Open uploads count for the bytes they have yet to write.
 func (s *Store) admit(size uint64) (string, uint64, error) {
-	s.admitMu.Lock()
-	defer s.admitMu.Unlock()
-	return s.admitLocked(size)
-}
-
-func (s *Store) admitLocked(size uint64) (string, uint64, error) {
-	if err := s.ready(); err != nil {
+	root, err := s.pin(true)
+	if err != nil {
 		return "", 0, err
 	}
-	reserved := s.reserved() + s.inflight
+	defer root.Close()
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	return s.admitLocked(root, size)
+}
+
+func (s *Store) admitLocked(root *os.Root, size uint64) (string, uint64, error) {
+	reserved, err := s.reserved(root)
+	if err != nil {
+		return "", 0, err
+	}
+	reserved += min(s.inflight, ^uint64(0)-reserved)
 	need := reserved + min(size, ^uint64(0)-reserved)
-	free, total, err := s.disk(s.root)
+	dir, err := root.Open(".")
+	if err != nil {
+		return "", 0, err
+	}
+	defer dir.Close()
+	free, total, id, err := localfs.HandleUsage(dir)
+	if s.disk != nil {
+		free, total, err = s.disk(s.root)
+	}
 	if err != nil {
 		return "", 0, err
 	}
 	floor := s.floor
 	if s.mount != "" {
-		if id, err := localfs.Volume(s.root); err == nil {
-			s.volume.Store(&id)
-		}
+		s.volume.Store(&id)
 	}
 	if floor == 0 {
 		floor = Floor(total)
@@ -431,9 +506,9 @@ func (s *Store) admitRequest(size uint64, stage string) error {
 }
 
 // reserve counts unpublished writes against the same volume as tus.
-func (s *Store) reserve(size uint64, stage string) (func(), error) {
+func (s *Store) reserve(root *os.Root, size uint64, stage string) (func(), error) {
 	s.admitMu.Lock()
-	remedy, bytes, err := s.admitLocked(size)
+	remedy, bytes, err := s.admitLocked(root, size)
 	if err == nil {
 		s.inflight += size
 	}
@@ -466,19 +541,23 @@ func (s *Store) Demand() uint64 { return s.need.Load() }
 func (s *Store) Pressure() <-chan struct{} { return s.pressure }
 
 // reserved is what open uploads have yet to write.
-func (s *Store) reserved() uint64 {
-	var n uint64
-	for _, st := range s.uploads() {
-		n += uint64(st.Size - st.Offset)
+func (s *Store) reserved(root *os.Root) (uint64, error) {
+	sessions, err := uploads(root)
+	if err != nil {
+		return 0, err
 	}
-	return n
+	var n uint64
+	for _, st := range sessions {
+		n += min(uint64(st.Size-st.Offset), ^uint64(0)-n)
+	}
+	return n, nil
 }
 
 // ---- Uploads --------------------------------------------------------------
 
 // uploadState is one tus session's durable progress. Offset bytes of the
-// data file are synced and Sum is the SHA-256 state over exactly them, so a
-// resumed upload never hashes its prefix again.
+// data file are synced and Sum records the SHA-256 state over that prefix.
+// A resume validates the prefix before trusting the recorded state.
 type uploadState struct {
 	SHA256 string `json:"sha256"`
 	Size   int64  `json:"size"`
@@ -486,12 +565,8 @@ type uploadState struct {
 	Sum    []byte `json:"sum,omitempty"`
 }
 
-func (s *Store) readUpload(sha string) (uploadState, error) {
-	return readUpload(s.root, sha)
-}
-
-func readUpload(root, sha string) (uploadState, error) {
-	data, err := os.ReadFile(uploadPath(root, sha) + ".state")
+func readUpload(root *os.Root, sha string) (uploadState, error) {
+	data, err := root.ReadFile(stateName(sha))
 	if err != nil {
 		return uploadState{}, err
 	}
@@ -502,40 +577,47 @@ func readUpload(root, sha string) (uploadState, error) {
 	return st, nil
 }
 
-func (s *Store) writeUpload(st uploadState) error {
+func writeUpload(root *os.Root, st uploadState) error {
 	data, _ := json.Marshal(st)
-	return writeAtomic(s.statePath(st.SHA256), data)
+	return rootedWrite(root, stateName(st.SHA256), data)
 }
 
-func (s *Store) uploads() []uploadState {
-	return uploads(s.root)
-}
-
-func uploads(root string) []uploadState {
-	entries, _ := os.ReadDir(filepath.Join(root, "uploads"))
+func uploads(root *os.Root) ([]uploadState, error) {
+	entries, err := rootedDir(root, "uploads")
+	if err != nil {
+		return nil, err
+	}
 	var out []uploadState
 	for _, e := range entries {
 		if sha, ok := strings.CutSuffix(e.Name(), ".state"); ok && validSHA(sha) {
-			if st, err := readUpload(root, sha); err == nil {
+			st, err := readUpload(root, sha)
+			switch {
+			case missing(err): // the writer or expiry already retired it
+			case err != nil:
+				return nil, err
+			default:
 				out = append(out, st)
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
-func (s *Store) clearUpload(sha string) {
-	os.Remove(s.statePath(sha))
-	os.Remove(s.uploadPath(sha))
+func clearUpload(root *os.Root, sha string) {
+	root.Remove(stateName(sha))
+	root.Remove(uploadName(sha))
 }
 
-// createUpload opens a session, or keeps the one already open for the same
-// bytes (a client resuming after a lost reply).
-func (s *Store) createUpload(ref contract.FileRef) error {
-	if err := s.moveUpload(ref.SHA256); err != nil {
+// createUpload keeps an existing session or creates an empty one on the
+// pinned destination. The admission reservation spans state publication.
+func (s *Store) createUpload(ctx context.Context, root *os.Root, ref contract.FileRef) error {
+	if s.mount != "" && s.durableSync == nil {
+		return unavailable()
+	}
+	if err := s.moveUpload(ctx, root, ref.SHA256); err != nil {
 		return err
 	}
-	if st, err := s.readUpload(ref.SHA256); err == nil {
+	if st, err := readUpload(root, ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
 			return errUploadConflict
 		}
@@ -543,19 +625,22 @@ func (s *Store) createUpload(ref contract.FileRef) error {
 	} else if !missing(err) {
 		return err
 	}
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	release, err := s.reserve(root, uint64(ref.SizeBytes), "upload")
 	if err != nil {
 		return err
 	}
 	defer release()
-	f, err := os.OpenFile(s.uploadPath(ref.SHA256), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := root.OpenFile(uploadName(ref.SHA256), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	return s.writeUpload(uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes})
+	if err := writeUpload(root, uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes}); err != nil {
+		return err
+	}
+	return s.flush(ctx, root)
 }
 
 var (
@@ -570,23 +655,30 @@ const saveEvery = 64 * mib
 // appendUpload writes body at the session's offset and returns the new
 // state. Bytes past the recorded offset (written before a crash, never
 // recorded) are cut first, so the data file always matches the hash state.
-func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error) {
-	f, err := os.OpenFile(s.uploadPath(st.SHA256), os.O_WRONLY, 0)
+func (s *Store) appendUpload(ctx context.Context, root *os.Root, st uploadState, body io.Reader) (uploadState, error) {
+	f, err := root.OpenFile(uploadName(st.SHA256), os.O_RDWR, 0)
+	if missing(err) {
+		return s.resetUpload(ctx, root, st)
+	}
 	if err != nil {
 		return st, err
 	}
 	defer f.Close()
+	h, err := verifiedPrefix(ctx, f, st)
+	if errors.Is(err, ErrIntegrity) {
+		// The acknowledged state refers to bytes the filesystem no longer
+		// has. Keep the bytes, reset the advertised offset and let tus
+		// retransmit from the original rather than padding with zeroes.
+		return s.resetUpload(ctx, root, st)
+	}
+	if err != nil {
+		return st, err
+	}
 	if err := f.Truncate(st.Offset); err != nil {
 		return st, err
 	}
 	if _, err := f.Seek(st.Offset, io.SeekStart); err != nil {
 		return st, err
-	}
-	h := sha256.New()
-	if len(st.Sum) > 0 {
-		if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(st.Sum); err != nil {
-			return st, err
-		}
 	}
 	save := func(offset int64) error {
 		if err := f.Sync(); err != nil {
@@ -595,7 +687,7 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 		sum, _ := h.(encoding.BinaryMarshaler).MarshalBinary()
 		next := st
 		next.Offset, next.Sum = offset, sum
-		if err := s.writeUpload(next); err != nil {
+		if err := writeUpload(root, next); err != nil {
 			return err
 		}
 		st = next
@@ -628,12 +720,50 @@ func (s *Store) appendUpload(st uploadState, body io.Reader) (uploadState, error
 			return st, errors.Join(errUploadInterrupted, rerr)
 		}
 	}
-	return st, save(offset)
+	err = save(offset)
+	return st, err
+}
+
+// verifiedPrefix reads the recorded bytes, never padding a short file.
+func verifiedPrefix(ctx context.Context, f *os.File, st uploadState) (hash.Hash, error) {
+	h := sha256.New()
+	if st.Offset == 0 {
+		return h, nil
+	}
+	if _, err := io.CopyN(h, contextReader{ctx, f}, st.Offset); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, ErrIntegrity
+		}
+		return nil, err
+	}
+	sum, err := h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err == nil && !bytes.Equal(sum, st.Sum) {
+		err = ErrIntegrity
+	}
+	return h, err
+}
+
+func (s *Store) resetUpload(ctx context.Context, root *os.Root, st uploadState) (uploadState, error) {
+	reset := uploadState{SHA256: st.SHA256, Size: st.Size}
+	f, err := root.OpenFile(uploadName(st.SHA256), os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return st, err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return st, err
+	}
+	if err := writeUpload(root, reset); err != nil {
+		return st, err
+	}
+	if err := s.flush(ctx, root); err != nil {
+		return st, err
+	}
+	return reset, errUploadConflict
 }
 
 // finishUpload verifies a complete session and places its bytes. A digest
 // mismatch discards the session: those bytes can never become the blob.
-func (s *Store) finishUpload(st uploadState) error {
+func (s *Store) finishUpload(ctx context.Context, root *os.Root, st uploadState) error {
 	h := sha256.New()
 	if len(st.Sum) > 0 {
 		if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(st.Sum); err != nil {
@@ -641,41 +771,67 @@ func (s *Store) finishUpload(st uploadState) error {
 		}
 	}
 	if hex.EncodeToString(h.Sum(nil)) != st.SHA256 {
-		s.clearUpload(st.SHA256)
+		clearUpload(root, st.SHA256)
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
-	if err := s.place(ref, s.uploadPath(st.SHA256)); err != nil {
+	if err := s.place(ctx, root, ref, uploadName(st.SHA256)); err != nil {
+		if missing(err) || errors.Is(err, ErrIntegrity) {
+			_, err = s.resetUpload(ctx, root, st)
+		}
 		return err
 	}
-	os.Remove(s.statePath(st.SHA256))
+	root.Remove(stateName(st.SHA256))
 	return nil
 }
 
 // expireUploads drops sessions that made no progress since before. An idle
 // upload session expires; the client uploads the original again.
-func (s *Store) expireUploads(before time.Time) {
-	expire := func(root string) {
-		for _, st := range uploads(root) {
+func (s *Store) expireUploads(before time.Time) error {
+	expire := func(root *os.Root) error {
+		sessions, err := uploads(root)
+		if err != nil {
+			return err
+		}
+		var errs []error
+		for _, st := range sessions {
 			_, release, ok := s.tryWriter(context.Background(), st.SHA256)
 			if !ok {
 				continue
 			}
-			path := uploadPath(root, st.SHA256)
-			if info, err := os.Stat(path + ".state"); err == nil && info.ModTime().Before(before) {
-				if unlink(path+".state") == nil {
-					_ = unlink(path)
+			info, err := root.Stat(stateName(st.SHA256))
+			if err != nil && !missing(err) {
+				errs = append(errs, err)
+			}
+			if err == nil && info.ModTime().Before(before) {
+				if err := rootedUnlink(root, stateName(st.SHA256)); err != nil {
+					errs = append(errs, err)
+				} else {
+					errs = append(errs, rootedUnlink(root, uploadName(st.SHA256)))
 				}
 			}
 			release()
 		}
+		return errors.Join(errs...)
 	}
-	if s.ready() == nil {
-		expire(s.root)
+	var errs []error
+	root, err := s.pin(true)
+	if err == nil {
+		defer root.Close()
+		err = expire(root)
 	}
-	if s.legacy != "" {
-		expire(s.legacy)
+	errs = append(errs, err)
+	if s.legacy != "" && !s.isPaused() {
+		old, err := os.OpenRoot(s.legacy)
+		if err == nil {
+			defer old.Close()
+			err = expire(old)
+		}
+		if !missing(err) {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // ---- Writers ----------------------------------------------------------------

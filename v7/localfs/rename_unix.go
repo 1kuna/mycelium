@@ -24,3 +24,20 @@ func SyncParent(path string) error {
 	defer dir.Close()
 	return dir.Sync()
 }
+
+// RenameInRoot publishes through an open directory capability.
+func RenameInRoot(root *os.Root, from, to string) error {
+	if err := root.Rename(from, to); err != nil {
+		return err
+	}
+	return SyncInRoot(root, filepath.Dir(to))
+}
+
+func SyncInRoot(root *os.Root, name string) error {
+	dir, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}

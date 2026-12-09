@@ -1,6 +1,7 @@
 package localfs
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -60,4 +61,33 @@ func Device(path string) (uint64, error) {
 	var serial uint32
 	err = windows.GetVolumeInformation(name, nil, 0, &serial, nil, nil, nil, 0)
 	return uint64(serial), err
+}
+
+func HandleDevice(f *os.File) (uint64, error) {
+	var serial uint32
+	err := windows.GetVolumeInformationByHandle(windows.Handle(f.Fd()), nil, 0, &serial, nil, nil, nil, 0)
+	return uint64(serial), err
+}
+
+func HandleReadOnly(f *os.File) (bool, error) {
+	var flags uint32
+	err := windows.GetVolumeInformationByHandle(windows.Handle(f.Fd()), nil, 0, nil, nil, &flags, nil, 0)
+	return flags&windows.FILE_READ_ONLY_VOLUME != 0, err
+}
+
+func HandleUsage(f *os.File) (free, total uint64, id string, err error) {
+	var path [32768]uint16
+	n, err := windows.GetFinalPathNameByHandle(windows.Handle(f.Fd()), &path[0], uint32(len(path)), 0)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	if n >= uint32(len(path)) {
+		return 0, 0, "", os.ErrInvalid
+	}
+	err = windows.GetDiskFreeSpaceEx(&path[0], &free, &total, nil)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	id, _ = Volume(windows.UTF16ToString(path[:n]))
+	return free, total, id, nil
 }

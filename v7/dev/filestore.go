@@ -1,11 +1,14 @@
 package dev
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -13,10 +16,11 @@ import (
 // FileStoreConfig is stored beside the queue database in file-store.json.
 // The zero value preserves the installed local layout.
 type FileStoreConfig struct {
-	Root         string `json:"root"`
-	Mount        string `json:"mount,omitempty"`
-	MinFreeBytes uint64 `json:"min_free_bytes,omitempty"`
-	Migrate      bool   `json:"migrate,omitempty"`
+	Root         string   `json:"root"`
+	Mount        string   `json:"mount,omitempty"`
+	MinFreeBytes uint64   `json:"min_free_bytes,omitempty"`
+	Migrate      bool     `json:"migrate,omitempty"`
+	ServerSync   []string `json:"server_sync,omitempty"`
 }
 
 func ReadFileStoreConfig(db string) (FileStoreConfig, error) {
@@ -34,7 +38,21 @@ func ReadFileStoreConfig(db string) (FileStoreConfig, error) {
 	return cfg, cfg.validate(filepath.Dir(db))
 }
 
+// syncStore runs an operator-provisioned server flush without involving a
+// shell or forwarding its output, which may contain private storage details.
+func (c FileStoreConfig) syncStore(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, c.ServerSync[0], c.ServerSync[1:]...).Run(); err != nil {
+		return errors.New("file store server sync failed")
+	}
+	return nil
+}
+
 func (c FileStoreConfig) validate(local string) error {
+	if len(c.ServerSync) > 0 && (c.Mount == "" || !filepath.IsAbs(c.ServerSync[0])) {
+		return errors.New("file store server_sync needs a mounted store and an absolute executable path")
+	}
 	if c.Root == "" {
 		if c.Mount != "" || c.Migrate {
 			return errors.New("file-store.json needs a root for a mounted store or migration")
