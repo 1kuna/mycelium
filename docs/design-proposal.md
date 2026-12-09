@@ -482,12 +482,11 @@ approval is needed to run what a host can run (MY-44).
 - **CPU** (MY-61). A job is charged the cores it actually uses, learned from
   comparable clean runs; with no history it is charged what it declared.
   CPU-only jobs run on GPU-less Linux and macOS workers.
-- **Disk** (MY-58). Every fleet machine keeps about 40 GiB free, and that
-  floor is the only fixed disk number. Every cache and store on a machine
-  shares the room above it; none has a size of its own. When any of them
-  needs room, one eviction pass frees rebuildable entries nobody is using
-  right now: first those nobody needs, then retained failure files, then
-  entries queued work needs, and production's last.
+- **Disk** (MY-58). Admission keeps about 40 GiB free. Every cache and store
+  shares the room above the floor. Worker maintenance also frees idle cache
+  to target 20% free, up to 150 GiB, with the admission floor as a minimum.
+  Running attempts, queued jobs and registered production environments keep
+  their cache entries. Queue results follow their own retention window.
 - **Ruled exceptions.** The agents' workstation keeps its small slice (MY-45,
   MY-62) and the CUDA node a 4 GB owner reserve (MY-48). Host roles keep the
   always-on services host light so its GPUs stay schedulable (MY-45).

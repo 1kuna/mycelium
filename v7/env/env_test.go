@@ -81,8 +81,9 @@ type sweeper struct {
 	needs      []uint64
 }
 
-func (s *sweeper) Register(e contract.Evictable) { s.registered = append(s.registered, e) }
-func (s *sweeper) SetNeeded(map[string]string)   {}
+func (s *sweeper) Register(e contract.Evictable)            { s.registered = append(s.registered, e) }
+func (s *sweeper) SetNeeded(map[string]string)              {}
+func (s *sweeper) Trim(context.Context, string, bool) error { return nil }
 func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
 	s.needs = append(s.needs, b)
 	return nil

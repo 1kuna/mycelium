@@ -47,20 +47,34 @@ var ErrNoRoom = errors.New("not enough disk above the floor")
 // Running, queued and registered extension references are protected.
 // Bytes 0 restores the floor.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
+	return s.sweep(ctx, volume, func(free, total uint64) bool {
+		floor := Floor(total)
+		return free >= floor && free-floor >= bytes
+	}, true)
+}
+
+// Trim is best effort. Only foreground writes are refused for lack of room.
+func (s *sweeper) Trim(ctx context.Context, volume string, all bool) error {
+	return s.sweep(ctx, volume, func(free, total uint64) bool {
+		return !all && free >= max(Floor(total), min(total/5, 150*gib))
+	}, false)
+}
+
+func (s *sweeper) sweep(ctx context.Context, volume string, enough func(free, total uint64) bool, required bool) error {
+	path := existing(volume)
+	fits := func() (bool, error) {
+		free, total, err := s.disk(path)
+		return enough(free, total), err
+	}
+	// A foreground stage that already fits needn't wait for background unlinks.
+	if ok, err := fits(); err != nil || ok {
+		return err
+	}
 	s.pass.Lock()
 	defer s.pass.Unlock()
 	s.mu.RLock()
 	owners, needed := s.owners, s.needed
 	s.mu.RUnlock()
-	path := existing(volume)
-	fits := func() (bool, error) {
-		free, total, err := s.disk(path)
-		if err != nil {
-			return false, err
-		}
-		floor := Floor(total)
-		return free >= floor && free-floor >= bytes, nil
-	}
 	if ok, err := fits(); err != nil || ok {
 		return err
 	}
@@ -125,5 +139,8 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 			return err
 		}
 	}
-	return fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
+	if required {
+		return fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
+	}
+	return errors.Join(failed...)
 }
