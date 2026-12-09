@@ -85,13 +85,15 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 	defer eof.Close()
 	defer tray.Close()
 	c, trial := startWindowsTrial(t, eof)
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
-	defer cancel()
+	// The Windows hosted lane has taken over a minute to assign and run
+	// a small cold toolchain job. Bound startup independently of Off.
+	startup, cancelStartup := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancelStartup()
 	s := windowsTrialSpec("active-at-off", "windows", "cpu", "powershell.exe", "-NoProfile", "-NonInteractive",
 		"-ExecutionPolicy", "Bypass", "-File", "checkpoint.ps1")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
-	stageWindowsTrialFiles(t, ctx, c, &s, map[string]string{"checkpoint.ps1": windowsOffCheckpoint})
-	j, err := c.Submit(ctx, s, "")
+	stageWindowsTrialFiles(t, startup, c, &s, map[string]string{"checkpoint.ps1": windowsOffCheckpoint})
+	j, err := c.Submit(startup, s, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +111,7 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 		}
 		select {
 		case <-ticks.C:
-		case <-ctx.Done():
+		case <-startup.Done():
 			diagnose, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			state, stateErr := c.Job(diagnose, j.ID, "")
 			logs, logErr := c.Logs(diagnose, j.ID, 0)
@@ -117,10 +119,17 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 			for _, line := range logs {
 				t.Log(line.Text)
 			}
-			t.Fatalf("the checkpoint loop did not start: %s (%s), queue error %v, log error %v",
-				state.State, state.Reason, stateErr, logErr)
+			for _, name := range []string{"work", filepath.Join("work", "checkpoint.ps1"), "tmp", "checkpoint"} {
+				_, statErr := os.Stat(filepath.Join(attempt, name))
+				t.Logf("attempt %s exists: %v (%v)", name, statErr == nil, statErr)
+			}
+			t.Fatalf("the checkpoint loop did not start: %s (%s), attempt %d, worker reported start %v, queue error %v, log error %v",
+				state.State, state.Reason, state.Attempt, state.StartedAt != nil, stateErr, logErr)
 		}
 	}
+	cancelStartup()
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
 	if err := tray.Close(); err != nil {
 		t.Fatal(err)
 	}
