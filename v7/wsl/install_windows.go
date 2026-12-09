@@ -1,0 +1,209 @@
+package wsl
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows/registry"
+)
+
+const ubuntuImage = "https://releases.ubuntu.com/noble/ubuntu-24.04.5-wsl-amd64.wsl"
+const ubuntuSHA256 = "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e"
+
+const wslConf = `[automount]
+enabled=false
+mountFsTab=false
+[interop]
+enabled=false
+appendWindowsPath=false
+[boot]
+systemd=true
+`
+
+const service = `[Unit]
+Description=Mycelium Linux runtime bridge
+ConditionPathIsMountPoint=/mnt/mycelium
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/myce _wsl-bridge serve
+Delegate=yes
+`
+
+// Location finds only the controller's own registration under the current
+// Windows account. The registry stores the VHD location selected by WSL.
+func Location(name string) (string, error) {
+	if !strings.HasPrefix(name, "Mycelium-") {
+		return "", errors.New("expected a Mycelium distro name")
+	}
+	base, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Lxss`, registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return "", err
+	}
+	defer base.Close()
+	keys, err := base.ReadSubKeyNames(-1)
+	if err != nil {
+		return "", err
+	}
+	for _, key := range keys {
+		child, err := registry.OpenKey(base, key, registry.QUERY_VALUE)
+		if err != nil {
+			return "", err
+		}
+		dist, _, _ := child.GetStringValue("DistributionName")
+		location, _, err := child.GetStringValue("BasePath")
+		child.Close()
+		if dist == name {
+			return strings.TrimPrefix(location, `\\?\`), err
+		}
+	}
+	return "", os.ErrNotExist
+}
+
+func Provision(ctx context.Context, distro, path, worker string) error {
+	vhd := filepath.Join(path, "wsl")
+	location, err := Location(distro)
+	if errors.Is(err, os.ErrNotExist) {
+		image, err := rootFS(ctx, path)
+		if err != nil {
+			return err
+		}
+		if err := wslRun(CommandLine(ctx, "--import", distro, vhd, image, "--version", "2"), "import the Mycelium WSL2 distro"); err != nil {
+			return err
+		}
+		location, err = Location(distro)
+		if err != nil {
+			return err
+		}
+		_ = os.Remove(image)
+	} else if err != nil {
+		return err
+	}
+	if !strings.EqualFold(filepath.Clean(location), filepath.Clean(vhd)) {
+		return errors.New("the Mycelium distro is registered on a different data drive")
+	}
+
+	// The first boot only writes the distro policy. Stop this new dedicated
+	// guest so WSL applies the policy before we mount job storage.
+	cmd := GuestCommand(ctx, distro, "/bin/sh", "-ec", "cat > /etc/wsl.conf")
+	cmd.Stdin = strings.NewReader(wslConf)
+	if err := wslRun(cmd, "configure the Mycelium WSL2 distro"); err != nil {
+		return err
+	}
+	if err := Terminate(ctx, distro); err != nil {
+		return err
+	}
+	tool := GuestCommand(ctx, distro, "/bin/sh", "-ec",
+		"install -d /usr/local/libexec && cat >/usr/local/libexec/myce && chmod 0755 /usr/local/libexec/myce")
+	bin, err := os.Open(worker)
+	if err != nil {
+		return err
+	}
+	defer bin.Close()
+	tool.Stdin = bin
+	if err := wslRun(tool, "install the Linux runtime"); err != nil {
+		return err
+	}
+	unit := GuestCommand(ctx, distro, "/bin/sh", "-ec", "cat > /etc/systemd/system/mycelium-bridge.service && systemctl daemon-reload")
+	unit.Stdin = strings.NewReader(service)
+	if err := wslRun(unit, "install the Linux runtime service"); err != nil {
+		return err
+	}
+	packages := GuestCommand(ctx, distro, "/bin/sh", "-ec",
+		"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install bubblewrap ca-certificates")
+	if err := wslRun(packages, "install WSL confinement dependencies"); err != nil {
+		return err
+	}
+	return Terminate(ctx, distro)
+}
+
+type combinedOutput interface {
+	CombinedOutput() ([]byte, error)
+}
+
+func wslRun(cmd combinedOutput, what string) error {
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w: %s", what, err, strings.TrimSpace(strings.ReplaceAll(string(out), "\x00", "")))
+	}
+	return nil
+}
+
+func Terminate(ctx context.Context, distro string) error {
+	if _, err := Location(distro); err != nil {
+		return err
+	}
+	return wslRun(CommandLine(ctx, "--terminate", distro), "stop the dedicated WSL distro")
+}
+
+func Move(ctx context.Context, distro, to string) error {
+	if _, err := Location(distro); err != nil {
+		return err
+	}
+	if err := wslRun(CommandLine(ctx, "--manage", distro, "--move", to), "move the dedicated WSL virtual disk"); err != nil {
+		return err
+	}
+	got, err := Location(distro)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(filepath.Clean(got), filepath.Clean(to)) {
+		return errors.New("WSL did not register the virtual disk at the destination")
+	}
+	return nil
+}
+
+func rootFS(ctx context.Context, dir string) (string, error) {
+	file := filepath.Join(dir, "ubuntu.wsl")
+	if err := checkImage(file); err == nil {
+		return file, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ubuntuImage, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download Ubuntu WSL image: %s", resp.Status)
+	}
+	out, err := os.CreateTemp(dir, "ubuntu-*.download")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(out.Name())
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, 512<<20))
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		return "", err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != ubuntuSHA256 {
+		return "", errors.New("Ubuntu WSL image checksum does not match the bundled checksum")
+	}
+	return file, os.Rename(out.Name(), file)
+}
+
+func checkImage(name string) error {
+	f, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != ubuntuSHA256 {
+		return errors.New("WSL image checksum mismatch")
+	}
+	return nil
+}

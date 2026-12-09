@@ -26,6 +26,10 @@ func deviceNodes(devices []contract.Device) []string {
 		pci := strings.ToLower(d.Identity)
 		switch d.Platform {
 		case "cuda":
+			if d.Guest {
+				out = append(out, "/dev/dxg")
+				continue
+			}
 			cuda = true
 			data, err := os.ReadFile(filepath.Join("/proc/driver/nvidia/gpus", pci, "information"))
 			if err != nil {
@@ -58,6 +62,9 @@ func deviceMemory(devices []contract.Device, pids []int, cuda computeMemory) (ma
 		pci := strings.ToLower(d.Identity)
 		switch d.Platform {
 		case "cuda":
+			if d.Guest {
+				continue
+			}
 			if cuda.err != nil {
 				return nil, cuda.err
 			}

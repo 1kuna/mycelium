@@ -17,6 +17,12 @@ import (
 )
 
 func TestWindowsAttempt(t *testing.T) {
+	t.Run("custody", func(t *testing.T) { testWindowsAttempt(t, "explicit") })
+	t.Run("toolchain-child", func(t *testing.T) { testWindowsAttempt(t, "default") })
+}
+
+func testWindowsAttempt(t *testing.T, streams string) {
+	t.Helper()
 	root := t.TempDir()
 	private := filepath.Join(root, "worker-only")
 	if err := os.WriteFile(private, []byte("worker data"), 0o600); err != nil {
@@ -52,7 +58,8 @@ func TestWindowsAttempt(t *testing.T) {
 	var logs bytes.Buffer
 	var custody contract.Custody
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "windows", Attempt: 1}, Dirs: d,
-		Env:     map[string]string{"MYCE_TEST_HELPER": "parent", "MyCe_Token": "fixture", contract.EnvCheckpointProt: contract.CheckpointProtocolFiles},
+		Env: map[string]string{"MYCE_TEST_HELPER": "parent", "MYCE_TEST_STDIN": streams,
+			"MyCe_Token": "fixture", contract.EnvCheckpointProt: contract.CheckpointProtocolFiles},
 		Command: []string{helper, "-test.run=^TestWindowsChild$", "--", private},
 		Logs:    &logs, MemoryLimit: 512 << 20, Record: func(c contract.Custody) error {
 			custody = c
@@ -147,8 +154,11 @@ func TestWindowsChild(t *testing.T) {
 	}
 	c := exec.Command(exe, "-test.run=^TestWindowsChild$")
 	c.Env = append(os.Environ(), "MYCE_TEST_HELPER=descendant")
-	// Go builds pass compiler output streams explicitly. Leave stdin nil
-	// so the usual Go os/exec null-input path runs in the confined token.
+	// The toolchain canary leaves stdin nil to use Go's normal null input.
+	// The custody canary verifies subtree release independently of that.
+	if os.Getenv("MYCE_TEST_STDIN") == "explicit" {
+		c.Stdin = os.Stdin
+	}
 	c.Stdout, c.Stderr = os.Stdout, os.Stderr
 	if err := c.Start(); err != nil {
 		t.Fatal(err)

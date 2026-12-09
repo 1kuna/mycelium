@@ -107,6 +107,7 @@ type Device struct {
 	Fingerprint string `json:"fingerprint"`
 	MemoryBytes uint64 `json:"memory_bytes"`
 	Unified     bool   `json:"unified,omitempty"`
+	Guest       bool   `json:"guest,omitempty"` // WSL GPU, only global memory readings
 	Fault       string `json:"fault,omitempty"` // worker-quarantined device names its fault
 }
 

@@ -222,6 +222,7 @@ type WorkerConfig struct {
 	API      contract.WorkerAPI
 	Transfer contract.Transfer
 	Prober   contract.Prober // probe.Local, or probe.Fake in myce dev
+	Runner   contract.Runner // optional platform assembly around the native runtime
 	Clock    contract.Clock
 	Version  string
 	Upgrade  func(ctx context.Context, t contract.ReleaseTarget) error
@@ -237,7 +238,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 	}
 	home, _ := os.UserHomeDir()
-	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: Hidden(home, n)})
+	runner := cfg.Runner
+	if runner == nil {
+		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: Hidden(home, n)})
+	}
 	sweeper := files.NewSweeper()
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret

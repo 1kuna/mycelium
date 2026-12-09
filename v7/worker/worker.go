@@ -659,6 +659,12 @@ func (w *worker) checkin() contract.Checkin {
 // reported for the session rather than resending the inventory to drop one
 // no live job names any more.
 func (w *worker) answerTools(names []string) {
+	if probe, ok := w.cfg.Prober.(interface {
+		LaneTools(context.Context, []string) map[string][]string
+	}); ok {
+		w.answerLaneTools(probe, names)
+		return
+	}
 	w.mu.Lock()
 	var missing []string
 	for _, n := range names {
@@ -687,6 +693,41 @@ func (w *worker) answerTools(names []string) {
 	select {
 	case w.wake <- struct{}{}: // answer now: a job may be waiting on it
 	default:
+	}
+}
+
+func (w *worker) answerLaneTools(probe interface {
+	LaneTools(context.Context, []string) map[string][]string
+}, names []string) {
+	w.mu.Lock()
+	var missing []string
+	for _, name := range names {
+		if !slices.Contains(w.toolsAsked, name) || slices.ContainsFunc(w.inventory.Lanes, func(l contract.ExecutionLane) bool {
+			return !slices.Contains(l.Tools, name)
+		}) {
+			missing = append(missing, name)
+		}
+		if !slices.Contains(w.toolsAsked, name) {
+			w.toolsAsked = append(w.toolsAsked, name)
+		}
+	}
+	w.mu.Unlock()
+	if len(missing) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, time.Second)
+	defer cancel()
+	found := probe.LaneTools(ctx, missing)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := range w.inventory.Lanes {
+		l := &w.inventory.Lanes[i]
+		tools := append(slices.Clone(l.Tools), found[l.Kind.OS]...)
+		slices.Sort(tools)
+		tools = slices.Compact(tools)
+		if !slices.Equal(l.Tools, tools) {
+			l.Tools, w.sentInv = tools, false
+		}
 	}
 }
 
@@ -766,6 +807,13 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	w.mu.Lock()
 	// This is a probe refresh; discovered tool names remain valid.
 	inv.Tools = w.inventory.Tools
+	for i := range inv.Lanes {
+		for _, old := range w.inventory.Lanes {
+			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {
+				inv.Lanes[i].Tools = old.Tools
+			}
+		}
+	}
 	w.inventory, w.sentInv = inv, false
 	w.mu.Unlock()
 	w.poke()

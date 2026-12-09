@@ -21,6 +21,7 @@ type NodeConfig struct {
 	NASRoot       string        `json:"nas_root,omitempty"` // checkpoint mirror and shared inputs
 	Role          string        `json:"role,omitempty"`     // node | services | interactive
 	Personal      bool          `json:"personal,omitempty"`
+	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`
 	ReserveGB     float64       `json:"reserve_gb,omitempty"`  // ruled owner reserve (MY-48)
 	SliceGB       float64       `json:"slice_gb,omitempty"`    // shared host slice (MY-45, MY-62): RAM
