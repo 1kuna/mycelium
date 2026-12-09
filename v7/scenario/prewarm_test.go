@@ -70,7 +70,7 @@ func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
 	s, key := gpuLock("slow environment")
-	s.Class, s.ExclusiveDevice = "interactive", true
+	s.Class, s.ExclusiveDevice = "production", true
 	cold := f.submit(s)
 	f.step()
 	if j := f.job(cold.ID); j.Attempt != 0 || j.AssignedAt != nil {
@@ -82,6 +82,7 @@ func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
 	if err := m.exit(quick.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}
+	f.tick()
 	f.clock.Advance(31 * time.Minute)
 	m.checkin()
 	f.tick()

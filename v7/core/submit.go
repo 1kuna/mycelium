@@ -390,9 +390,9 @@ func (q *Queue) markReady(w *txn, j *store.Job) {
 	j.StartBy = tptr(w.now.Add(window))
 }
 
-// startBy is a production job's start deadline as of now. A wait for room
-// or for a release the job caused is capacity, not a failed start: the
-// deadline moves on while it lasts (r6.77 paused its relative window too).
+// startBy is a production job's start deadline as of now. The relative
+// window is suspended while the plan waits for capacity or the worker is
+// actively preparing the shared GPU environment before the grant.
 func startBy(j *store.Job, now time.Time) *time.Time {
 	if j.StartBy == nil || j.StartWait == nil {
 		return j.StartBy

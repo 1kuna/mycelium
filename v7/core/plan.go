@@ -275,7 +275,8 @@ func (q *Queue) apply(p contract.Plan) error {
 				continue // only a relative window, until the command starts
 			}
 			cur := w.jobOr(id)
-			wait := cur.State == contract.StateQueued && cur.CancelledAt == nil && capacityWait(p.Reasons[id].Code)
+			building := p.Environments[id].State == contract.EnvironmentBuilding
+			wait := cur.State == contract.StateQueued && cur.CancelledAt == nil && (building || capacityWait(p.Reasons[id].Code))
 			switch {
 			case wait && cur.StartWait == nil:
 				w.job(id).StartWait = tptr(w.now)
