@@ -1,0 +1,22 @@
+//go:build darwin || linux
+
+// Package localfs contains the native filesystem operations shared by v7.
+package localfs
+
+import (
+	"errors"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+func TryLock(f *os.File) error {
+	return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+}
+
+// TrySharedLock acquires a nonblocking shared lock until the file closes.
+func TrySharedLock(f *os.File) error {
+	return unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+}
+
+func LockBusy(err error) bool { return errors.Is(err, unix.EWOULDBLOCK) }

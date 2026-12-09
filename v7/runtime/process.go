@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package runtime
 
 import (
@@ -163,7 +165,7 @@ func (p *process) Thaw(background bool) error { return p.g.thaw(background) }
 // RAM on a unified device.
 func (p *process) Reading() (contract.AttemptReading, error) {
 	var cuda computeMemory
-	if p.plan.hasDevice("cuda") {
+	if p.plan.readsCUDAProcesses() {
 		cuda = readComputeMemory(context.Background())
 	}
 	return p.reading(cuda)
@@ -173,7 +175,7 @@ func (p *process) Reading() (contract.AttemptReading, error) {
 func Readings(ctx context.Context, attempts []contract.Process) []contract.AttemptReading {
 	var cuda computeMemory
 	for _, attempt := range attempts {
-		if p, ok := attempt.(*process); ok && p.plan.hasDevice("cuda") {
+		if p, ok := attempt.(*process); ok && p.plan.readsCUDAProcesses() {
 			cuda = readComputeMemory(ctx)
 			break
 		}
@@ -207,6 +209,9 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		dev, derr = p.host.devices(p.plan, pids, cuda)
 	}
 	for _, d := range p.plan.Devices {
+		if d.Guest {
+			continue
+		}
 		if d.Unified {
 			foot["ram"] += dev[d.ID]
 		} else {

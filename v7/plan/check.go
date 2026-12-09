@@ -215,7 +215,7 @@ func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any))
 				fail("start of %s reserves unknown pool %s on %s", st.Job, name, st.Machine)
 				continue
 			}
-			if name != "ram" && st.Whole {
+			if st.Whole && slices.Contains(st.Devices, name) {
 				if int64(e) != pool.ceil {
 					fail("start of %s reserves %d on whole card %s of capacity %d", st.Job, e, name, pool.ceil)
 				}

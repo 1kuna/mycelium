@@ -161,7 +161,7 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 	matching := map[string]bool{}
 	var out []opportunity
 	for vi, v := range j.v.Variants {
-		if !v.Target.Matches(kind) {
+		if _, ok := m.v.Inventory.Lane(v.Target); !ok {
 			continue
 		}
 		platform := v.Target.Platform

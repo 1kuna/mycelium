@@ -17,9 +17,10 @@ type route struct {
 	vi          int
 	v           *contract.Variant
 	est         contract.Estimate
-	host        int64 // E on RAM
-	card        int64 // minimum free bytes per discrete card
-	width       int   // number of devices selected on this host
+	host        int64  // E on RAM
+	guestRAM    string // an additional limit inside the same physical RAM
+	card        int64  // minimum free bytes per discrete card
+	width       int    // number of devices selected on this host
 	cores       float64
 	scratch     int64
 	diskBlocked bool
@@ -49,6 +50,9 @@ func (r *route) cardNeed(d *device) int64 {
 // need is the room the route reserves: E on RAM and on each discrete card.
 func (r *route) need(cards []string) map[string]int64 {
 	n := map[string]int64{"ram": r.host}
+	if r.guestRAM != "" {
+		n[r.guestRAM] = r.host
+	}
 	for _, id := range cards {
 		for _, d := range r.cands {
 			if d.d.ID == id && d.pool != nil {
@@ -103,6 +107,8 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	}
 	r.scratch = clampBytes(v.MinScratch)
 	r.wholeHost = v.Exclusive && v.Cards == 0
+	lane, _ := m.v.Inventory.Lane(v.Target)
+	r.guestRAM = lane.RAMPool
 	switch ram := m.pools["ram"]; {
 	case ram != nil && r.host > ram.ceil:
 		r.ruled = "too small for its expected peak"
@@ -110,6 +116,8 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 			r.ruled = fmt.Sprintf("one %s card uses unified RAM: needs %s, %s available after reserve and owners' use",
 				v.Target.Platform, gib(r.host), gib(ram.ceil))
 		}
+	case r.guestRAM != "" && m.pools[r.guestRAM] != nil && r.host > m.pools[r.guestRAM].ceil:
+		r.ruled = "too little guest memory for its expected peak"
 	case r.cores > float64(m.v.Inventory.LogicalCPUs):
 		r.ruled = "too few cores"
 	case r.scratch > m.diskCeil:
@@ -196,9 +204,10 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 // looking at free room, off switches, or sample freshness.
 func (r *route) sizeDevices() string {
 	v, m := r.v, r.m
+	lane, _ := m.v.Inventory.Lane(v.Target)
 	// Only a separate, unmeasured device pool needs the first-run whole-card
 	// reservation. A unified card's memory commitment is entirely in RAM.
-	r.wholeDev = v.Exclusive || !m.unified && r.est.PeakCard == contract.WholeCard
+	r.wholeDev = lane.ExclusiveGPU || v.Exclusive || !m.unified && r.est.PeakCard == contract.WholeCard
 	var capacities []uint64
 	var largest uint64
 	for _, d := range m.devices {
@@ -306,9 +315,12 @@ func clampBytes(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 // owner pressure, a short disk) are blocks, not rule-outs.
 func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 	inv := &m.v.Inventory
+	lane, ok := inv.Lane(v.Target)
 	switch {
-	case !v.Target.Matches(inv.Kind):
+	case !ok:
 		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+	case !lane.Allows(*v):
+		return "execution target supports plain confined commands only"
 	case jv.PinHost != "" && jv.PinHost != m.v.ID:
 		return "pinned to another host"
 	case jv.Allowed != nil && !slices.Contains(jv.Allowed, m.v.ID):
@@ -319,13 +331,13 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 		return "too little memory"
 	case v.MinCPUCores > inv.LogicalCPUs:
 		return "too few cores"
-	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(inv.Sandbox) == 0:
+	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox"
-	case jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(inv.Kind) == v.Target.On(inv.Kind) }):
+	case jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }):
 		return "its checkpoint can't resume on this target"
 	}
 	for _, t := range v.Tools {
-		if !slices.Contains(inv.Tools, t) {
+		if !slices.Contains(lane.Tools, t) {
 			return "missing tool " + t
 		}
 	}

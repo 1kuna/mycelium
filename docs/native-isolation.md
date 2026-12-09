@@ -67,6 +67,14 @@ or namespace policy change.
 - **macOS Seatbelt:** targeted denials of other jobs' files, worker storage and
   credential roots; Metal stays available. `needs.network: true` grants
   outbound access except other loopback services and the queue's port.
+- **Windows:** the MSI creates a dedicated local standard user for native CPU
+  commands. Each attempt gets its own Windows logon, working directory and
+  temporary directory on the selected drive. Mycelium grants that logon access
+  to its attempt and keeps worker credentials under the installing user's ACL.
+  The Job Object tracks and stops the process tree. The account can use
+  standard Windows and machine-installed tools and has ordinary network access.
+  Uninstalling the MSI removes the account.
+  The WSL2 lane uses the Linux sandbox for plain CPU and CUDA commands.
 - **ci mode:** git, Go, npm, pip and cargo write caches in the private home.
   `GIT_CEILING_DIRECTORIES` stops at the attempt folder; set
   `GIT_CONFIG_NOSYSTEM=1` if git fails on unreadable system files. Toolchains

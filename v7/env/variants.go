@@ -66,7 +66,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	for _, t := range targetsFor(s.Targets, platforms) {
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
-			Isolation: s.Isolation, Tools: n.Tools}
+			Isolation: s.Isolation, Tools: n.Tools, Sidecars: len(s.Run.Sidecars) != 0 || s.Execution != nil && len(s.Execution.Sidecars) != 0}
 		if s.Disk != nil {
 			v.MinScratch = s.Disk.MinScratchBytes
 		}

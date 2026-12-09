@@ -59,7 +59,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: w.now, Outcome: outcome}
 	if m := q.machines[a.Machine]; m != nil {
-		o.Platform, o.Fingerprint = m.rec.Inventory.Kind, m.rec.Inventory.Fingerprint
+		o.Platform, o.Fingerprint = m.rec.Inventory.KindFor(a.Target), m.rec.Inventory.Fingerprint
 		var stoppedAt time.Time
 		if res != nil {
 			stoppedAt = res.MemoryStopAt

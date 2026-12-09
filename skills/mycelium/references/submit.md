@@ -118,6 +118,12 @@ access a job needs as a declared input. For builds and tests, declare
 offline unless `needs.network: true`. `isolation: sandboxed` gives a fully
 enforced boundary. See [native isolation](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md).
 
+Windows native workers accept plain CPU commands with the default isolation.
+Use a machine-wide toolchain and an explicit `cmd.exe /d /c` for batch
+entry points such as `npm.cmd`. Select the Linux CUDA target for work that
+runs in the personal app's WSL2 distro. Both targets share one host resource
+ledger. See [Windows isolation](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md#platform-details).
+
 ## Models
 
 Declare the snapshot (`repo` and a full 40-character `revision`, optionally

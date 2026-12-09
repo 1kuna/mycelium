@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package runtime
 
 import (
@@ -62,6 +64,10 @@ type policy struct {
 
 func (p *plan) hasDevice(platform string) bool {
 	return slices.ContainsFunc(p.Devices, func(d contract.Device) bool { return d.Platform == platform })
+}
+
+func (p *plan) readsCUDAProcesses() bool {
+	return slices.ContainsFunc(p.Devices, func(d contract.Device) bool { return d.Platform == "cuda" && !d.Guest })
 }
 
 func (p *plan) main() member { return p.Members[len(p.Members)-1] }
@@ -216,7 +222,7 @@ func deviceEnv(devices []contract.Device, renumber bool) map[string]string {
 		switch d.Platform {
 		case "cuda":
 			sel := d.Selector
-			if renumber {
+			if renumber && !d.Guest {
 				sel = strconv.Itoa(len(cuda))
 			}
 			cuda = append(cuda, sel)

@@ -1,5 +1,3 @@
-//go:build darwin || linux
-
 package dev
 
 import (
@@ -244,8 +242,10 @@ type WorkerConfig struct {
 	API      contract.WorkerAPI
 	Transfer contract.Transfer
 	Prober   contract.Prober // probe.Local, or probe.Fake in myce dev
+	Runner   contract.Runner // optional platform assembly around the native runtime
 	Clock    contract.Clock
 	Version  string
+	Bound    func()
 	Upgrade  func(ctx context.Context, t contract.ReleaseTarget) error
 }
 
@@ -259,7 +259,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 	}
 	home, _ := os.UserHomeDir()
-	runner := runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: Hidden(home, n)})
+	runner := cfg.Runner
+	if runner == nil {
+		runner = runtime.New(runtime.Config{StateRoot: n.StateRoot, Slice: n.Slice, Hide: Hidden(home, n)})
+	}
 	sweeper := files.NewSweeper()
 	stager := files.NewStager(filepath.Join(n.CacheRoot, "inputs"), n.NASRoot, cfg.Transfer, sweeper,
 		files.WithHub("", filepath.Join(home, ".config", "myce", "secrets", "hf_token"), nil)) // r6.77's worker-local secret
@@ -271,6 +274,6 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Bound: cfg.Bound,
 	})
 }

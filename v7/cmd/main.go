@@ -37,8 +37,11 @@ import (
 var version = "dev"
 
 func main() {
-	runtime.RunChild() // an attempt's supervisor or launcher never returns from here
 	cli.Version, dev.Version, install.Version = version, version, version
+	if handled, err := platformCommand(os.Args[1:], os.Stdin, os.Stdout); handled {
+		os.Exit(roleExit(os.Stderr, err))
+	}
+	runtime.RunChild() // an attempt's supervisor or launcher never returns from here
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
@@ -96,16 +99,6 @@ func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeC
 // errUpgraded: the queue's binary was replaced by the approved release;
 // re-execute it once everything is closed.
 var errUpgraded = errors.New("queue upgraded")
-
-// reexec replaces this process with the binary now at its path, keeping
-// the PID, so the service manager sees no restart.
-func reexec() error {
-	exe, err := executable()
-	if err != nil {
-		return err
-	}
-	return syscall.Exec(exe, os.Args, os.Environ())
-}
 
 func executable() (string, error) {
 	exe, err := os.Executable()
@@ -247,7 +240,7 @@ func workerRole(args []string) error {
 		}
 		return err
 	}
-	err = dev.RunWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
+	err = runPlatformWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
 		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Upgrade: upgrade})
 	if errors.Is(err, worker.ErrUpgraded) {
 		stop()

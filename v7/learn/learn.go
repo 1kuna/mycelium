@@ -226,8 +226,9 @@ func (w *window) current() uint64 {
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.
 func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v contract.Variant, m contract.MachineView) contract.Estimate {
-	vk := contract.VariantKeyOn(v, m.Inventory.Kind)
-	layout := m.Inventory.Kind.MemoryLayout
+	kind := m.Inventory.KindFor(v.Target)
+	vk := contract.VariantKeyOn(v, kind)
+	layout := kind.MemoryLayout
 	own, exact, plat := e.routes[jobKey(job, vk, m.ID)], e.routes[machineKey(work, vk, m.ID)], e.routes[platformKey(work, vk, layout)]
 	pick := func(has func(*route) bool) *route {
 		for _, r := range []*route{own, exact, plat} {

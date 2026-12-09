@@ -210,6 +210,7 @@ type Runner interface {
 }
 
 type ProcessSpec struct {
+	Target      ExecutionTarget
 	Ref         AttemptRef
 	Dirs        AttemptDirs
 	Command     []string

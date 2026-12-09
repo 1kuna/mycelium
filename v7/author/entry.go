@@ -10,12 +10,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 var keyRule = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -175,10 +175,10 @@ func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt
 	if err = os.RemoveAll(dir); err != nil { // an accepted receipt this run replaces
 		return receipt{}, err
 	}
-	if err = os.Rename(stage, dir); err != nil {
+	if err = localfs.RenameDurable(stage, dir); err != nil {
 		return receipt{}, err
 	}
-	return r, syncDir(receipts)
+	return r, nil
 }
 
 // lockWait bounds a wait behind another local preparation, so a hung holder
@@ -214,7 +214,7 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 		return refusal(75, "submission_busy: this checkout's submission lock is still held by "+current+"; retry once it finishes")
 	}
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := localfs.TryLock(f)
 		if err == nil {
 			if f.Truncate(0) == nil {
 				_, _ = f.WriteAt([]byte(holder+" since "+time.Now().UTC().Format(time.RFC3339)), 0)
@@ -223,7 +223,7 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 			// lock different files.
 			return func() { _ = f.Truncate(0); _ = f.Close() }, nil
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) {
+		if !localfs.LockBusy(err) {
 			f.Close()
 			return nil, err
 		}

@@ -17,6 +17,7 @@ import (
 	"maps"
 	"math"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,12 +49,18 @@ var threadVariables = strings.Fields(`OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_N
 // fleetVariables never reach a work process (MY-23).
 var fleetVariables = []string{contract.EnvToken, contract.EnvQueue, contract.EnvJoin}
 
-// ProgressName is the file, in an attempt's root, where its job reports
+// ProgressName is the file where the job reports
 // progress (MYCE_PROGRESS_FILE).
 const ProgressName = "progress.json"
 
 // ProgressFile is MYCE_PROGRESS_FILE for an attempt.
-func ProgressFile(d contract.AttemptDirs) string { return filepath.Join(d.Root, ProgressName) }
+func ProgressFile(d contract.AttemptDirs) string {
+	dir := d.Root
+	if runtime.GOOS == "windows" {
+		dir = d.Tmp // the runner account cannot write beside the worker's log spool
+	}
+	return filepath.Join(dir, ProgressName)
+}
 
 // Base is the allow-listed part of the worker's environment, with every
 // layer laid over it in order and the fleet's variables removed.
@@ -61,6 +68,9 @@ func Base(environ []string, layers ...map[string]string) map[string]string {
 	env := map[string]string{}
 	for _, entry := range environ {
 		k, v, ok := strings.Cut(entry, "=")
+		if runtime.GOOS == "windows" && strings.EqualFold(k, "PATH") {
+			k = "PATH"
+		}
 		switch {
 		case !ok || slices.Contains(fleetVariables, k):
 		case slices.Contains(networkVariables, k):

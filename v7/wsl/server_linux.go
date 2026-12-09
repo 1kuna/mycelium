@@ -1,0 +1,364 @@
+package wsl
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/rpc"
+	"net/rpc/jsonrpc"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/runtime"
+)
+
+type Server struct {
+	runner    contract.Runner
+	mu        sync.Mutex
+	decisions map[string]*decision
+	processes map[string]contract.Process
+	gpu       atomic.Pointer[Guest]
+}
+
+type decision struct {
+	once   sync.Once
+	commit chan bool
+	done   chan struct{}
+	result startResult
+}
+type startResult struct {
+	proc contract.Process
+	err  error
+}
+
+const socket = "/run/mycelium/bridge.sock"
+
+func Serve() error {
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return err
+	}
+	group, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "0::")
+	if !ok || !strings.HasSuffix(group, "/mycelium-bridge.service") {
+		return errors.New("WSL runtime requires a delegated mycelium-bridge systemd service")
+	}
+	if len(runtime.Sandboxes()) == 0 {
+		return errors.New("WSL runtime requires Linux confinement")
+	}
+	b := &Server{runner: runtime.New(runtime.Config{StateRoot: Mount, Slice: runtime.WorkerSlice(group)}),
+		decisions: map[string]*decision{}, processes: map[string]contract.Process{}}
+	s := rpc.NewServer()
+	if err := s.RegisterName("Guest", b); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		return err
+	}
+	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	if err := os.Chmod(socket, 0o600); err != nil {
+		return err
+	}
+	for {
+		c, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		go s.ServeCodec(jsonrpc.NewServerCodec(c))
+	}
+}
+
+// Connect gives wsl.exe a byte stream without making the control socket
+// available to a Windows or Linux network interface.
+func Connect(in io.Reader, out io.Writer) error {
+	c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	go func() {
+		_, _ = io.Copy(c, in)
+		_ = c.Close()
+	}()
+	_, err = io.Copy(out, c)
+	return err
+}
+
+func childOfMount(root string) bool {
+	return filepath.IsAbs(root) && strings.HasPrefix(filepath.Clean(root), Mount+"/")
+}
+
+func (b *Server) Begin(req Begin, custody *contract.Custody) error {
+	s := req.Spec
+	for _, dir := range []string{s.Dirs.Root, s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Checkpoint, s.Dirs.Scratch} {
+		if dir != "" && !childOfMount(dir) {
+			return errors.New("attempt paths must be inside the Mycelium mount")
+		}
+	}
+	switch s.Isolation {
+	case "", "sandboxed", "ci":
+		s.Isolation = "sandboxed"
+	default:
+		return errors.New("WSL jobs require Linux confinement")
+	}
+	// The bridge does not inherit Windows PATH or job credentials.
+	s.Env = linuxEnv(s)
+	d := &decision{commit: make(chan bool, 1), done: make(chan struct{})}
+	b.mu.Lock()
+	if _, exists := b.decisions[req.ID]; exists || b.processes[req.ID] != nil {
+		b.mu.Unlock()
+		return errors.New("duplicate WSL launch identity")
+	}
+	b.decisions[req.ID] = d
+	b.mu.Unlock()
+	ready := make(chan contract.Custody, 1)
+	s.Record = func(c contract.Custody) error {
+		ready <- c
+		timer := time.NewTimer(45 * time.Second) // an orphaned pipe must never authorize a start
+		defer timer.Stop()
+		select {
+		case ok := <-d.commit:
+			if ok {
+				return nil
+			}
+		case <-timer.C:
+		}
+		return errors.New("the Windows worker did not commit guest custody")
+	}
+	go func() {
+		p, err := b.runner.Start(context.Background(), s)
+		b.mu.Lock()
+		if p != nil {
+			b.processes[req.ID] = p
+		}
+		d.result = startResult{p, err}
+		delete(b.decisions, req.ID)
+		b.mu.Unlock()
+		close(d.done)
+	}()
+	select {
+	case c := <-ready:
+		*custody = c
+		return nil
+	case <-d.done:
+		return d.result.err
+	}
+}
+
+func linuxEnv(s contract.ProcessSpec) map[string]string {
+	env := s.Env
+	if env == nil {
+		env = map[string]string{}
+	}
+	for k := range env {
+		switch strings.ToUpper(k) {
+		case contract.EnvToken, contract.EnvQueue, contract.EnvJoin:
+			delete(env, k)
+		}
+	}
+	env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib"
+	env["HOME"] = s.Dirs.Tmp
+	env["TMPDIR"] = s.Dirs.Tmp
+	if len(s.Devices) > 0 {
+		env["LD_LIBRARY_PATH"] = "/usr/lib/wsl/lib"
+	}
+	return env
+}
+
+func (b *Server) Confirm(req Confirm, done *bool) error {
+	b.mu.Lock()
+	d := b.decisions[req.ID]
+	running := b.processes[req.ID] != nil
+	b.mu.Unlock()
+	if d == nil {
+		if running && req.Commit {
+			*done = true
+			return nil
+		}
+		return errors.New("Windows custody decision expired")
+	}
+	d.once.Do(func() { d.commit <- req.Commit })
+	<-d.done
+	*done = d.result.proc != nil
+	return d.result.err
+}
+
+func (b *Server) Adopt(req Resume, _ *bool) error {
+	if !childOfMount(req.Custody.Dirs.Root) {
+		return errors.New("the saved attempt is outside the Mycelium mount")
+	}
+	p, err := b.runner.Adopt(context.Background(), req.Custody, nil, 0)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.processes[req.ID] = p
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *Server) Exited(c contract.Custody, exited *bool) error {
+	if !childOfMount(c.Dirs.Root) {
+		return errors.New("the saved attempt is outside the Mycelium mount")
+	}
+	*exited = b.runner.(interface{ Exited(contract.Custody) bool }).Exited(c)
+	return nil
+}
+
+func (b *Server) process(id string) (contract.Process, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p := b.processes[id]
+	if p == nil {
+		return nil, errors.New("unknown WSL process")
+	}
+	return p, nil
+}
+
+func (b *Server) Wait(id string, exit *contract.Exit) error {
+	b.mu.Lock()
+	d := b.decisions[id]
+	b.mu.Unlock()
+	if d != nil {
+		<-d.done
+	}
+	p, err := b.process(id)
+	if err != nil {
+		return err
+	}
+	*exit = <-p.Done()
+	return nil
+}
+
+func (b *Server) Forget(id string, _ *bool) error {
+	b.mu.Lock()
+	delete(b.processes, id)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *Server) Reading(id string, out *Reading) error {
+	p, err := b.process(id)
+	if err != nil {
+		return err
+	}
+	attempt, err := p.Reading()
+	out.Attempt = attempt
+	out.Started, _ = p.Started()
+	return err
+}
+
+func (b *Server) Control(c Control, _ *bool) error {
+	p, err := b.process(c.ID)
+	if err != nil {
+		return err
+	}
+	switch c.Action {
+	case "terminate":
+		return p.Terminate()
+	case "kill":
+		return p.Kill()
+	case "freeze":
+		return p.Freeze()
+	case "thaw":
+		return p.Thaw(c.Background)
+	}
+	return errors.New("unknown guest process control")
+}
+
+func (b *Server) Tools(names []string, available *[]string) error {
+	for _, name := range names {
+		if name != filepath.Base(name) {
+			continue
+		}
+		if _, err := exec.LookPath(name); err == nil {
+			*available = append(*available, name)
+		}
+	}
+	return nil
+}
+
+func (b *Server) Ping(_ bool, ready *bool) error {
+	*ready = true
+	return nil
+}
+
+func (b *Server) Sample(gpu bool, out *Guest) error {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	m := map[string]uint64{}
+	scan := bufio.NewScanner(f)
+	for scan.Scan() {
+		fields := strings.Fields(scan.Text())
+		if len(fields) >= 2 {
+			if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				m[fields[0]] = kb << 10
+			}
+		}
+	}
+	if err := scan.Err(); err != nil {
+		return err
+	}
+	if m["MemTotal:"] == 0 {
+		return errors.New("no WSL memory reading")
+	}
+	out.Memory = contract.Pool{Name: RAMPool, CapacityBytes: m["MemTotal:"], FreeBytes: m["MemAvailable:"]}
+	out.Sandbox = runtime.Sandboxes()
+	if gpu {
+		out.Device, out.VRAM = cuda()
+		b.gpu.Store(&Guest{Device: out.Device, VRAM: out.VRAM})
+	} else if last := b.gpu.Load(); last != nil {
+		out.Device, out.VRAM = last.Device, last.VRAM
+	}
+	return nil
+}
+
+func cuda() (*contract.Device, contract.Pool) {
+	var pool contract.Pool
+	if info, err := os.Stat("/dev/dxg"); err != nil || info.Mode()&os.ModeDevice == 0 {
+		return nil, pool
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	smi := exec.CommandContext(ctx, "/usr/lib/wsl/lib/nvidia-smi", "--query-gpu=uuid,driver_version,memory.total,memory.free", "--format=csv,noheader,nounits")
+	smi.Env = []string{"LD_LIBRARY_PATH=/usr/lib/wsl/lib"}
+	out, err := smi.Output()
+	if err != nil {
+		return nil, pool
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		cols := strings.Split(line, ",")
+		if len(cols) != 4 {
+			continue
+		}
+		id := strings.TrimSpace(cols[0])
+		total, e1 := strconv.ParseUint(strings.TrimSpace(cols[2]), 10, 64)
+		free, e2 := strconv.ParseUint(strings.TrimSpace(cols[3]), 10, 64)
+		if !strings.HasPrefix(id, "GPU-") || e1 != nil || e2 != nil || total == 0 || free > total {
+			continue
+		}
+		pool = contract.Pool{Name: "cuda:" + id, CapacityBytes: total << 20, FreeBytes: free << 20}
+		return &contract.Device{ID: pool.Name, Platform: "cuda", Identity: id, Selector: id,
+			Fingerprint: fmt.Sprintf("%s:%s", id, strings.TrimSpace(cols[1])), MemoryBytes: pool.CapacityBytes, Guest: true}, pool
+	}
+	return nil, pool
+}

@@ -20,11 +20,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
-
-	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 func fail(operation, class, code string, err error) error {
@@ -99,25 +97,12 @@ func Floor(total uint64) uint64 {
 // usage reads a volume's free and total bytes (what an unprivileged writer
 // may use).
 func usage(path string) (free, total uint64, err error) {
-	var st unix.Statfs_t
-	if err := unix.Statfs(path, &st); err != nil {
-		return 0, 0, err
-	}
-	return st.Bavail * uint64(st.Bsize), st.Blocks * uint64(st.Bsize), nil
+	return localfs.Usage(path)
 }
 
-// device names the volume a path lives on, walking up to the nearest
-// existing ancestor so a folder not created yet still has a volume.
+// device names the volume even when a cache directory has yet to be created.
 func device(path string) (uint64, error) {
-	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
-		info, err := os.Stat(p)
-		if err == nil {
-			return uint64(info.Sys().(*syscall.Stat_t).Dev), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) || p == filepath.Dir(p) {
-			return 0, err
-		}
-	}
+	return localfs.Device(existing(path))
 }
 
 // existing returns the nearest existing ancestor of path.
@@ -164,19 +149,7 @@ func writeAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(path))
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return localfs.RenameDurable(tmp.Name(), path)
 }
 
 // hashFile returns the identity of the bytes at path.

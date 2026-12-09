@@ -3,13 +3,22 @@ name: main-quick
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/main-quick.yml
+      - 'v7/**'
+      - 'apps/windows-tray/**'
+      - 'scripts/build-personal-windows.ps1'
+      - 'scripts/test-personal-windows.ps1'
+      - go.mod
+      - go.sum
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -37,3 +46,94 @@ jobs:
           go test -race -p=1 -count=1 ./v7/scenario ./skills
           python3 scripts/check-doc-links.py
           CHECKS
+
+  windows:
+    name: windows-${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [runtime, commands, storage, msi]
+    if: github.repository == '1kuna/mycelium'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install a standard runner identity for native tests
+        if: matrix.check == 'runtime' || matrix.check == 'commands'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
+          $fixture = Join-Path $env:ProgramFiles 'MyceliumTestRunner'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          $launcher = Join-Path $fixture 'myce.exe'
+          go build -trimpath -o $launcher ./v7/cmd
+          $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          & $launcher _personal-windows runner-install $owner hosted-tests
+          "MYCE_TEST_BOOTSTRAP=$launcher" >> $env:GITHUB_ENV
+      - name: Test Windows Job Object custody and default subprocess streams
+        if: matrix.check == 'runtime'
+        shell: pwsh
+        run: go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+      - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
+        if: matrix.check == 'commands' || matrix.check == 'storage'
+        env:
+          MYCE_TEST_CHECK: ${{ matrix.check }}
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vhd = Join-Path $env:RUNNER_TEMP 'mycelium-storage-test.vhdx'
+          $letter = 'Z', 'Y', 'X' | Where-Object { !(Get-PSDrive $_ -ErrorAction SilentlyContinue) } | Select-Object -First 1
+          if (!$letter) { throw 'No drive letter for the second NTFS volume' }
+          $diskpart = Join-Path $env:RUNNER_TEMP 'mycelium-storage-test.txt'
+          @"
+          create vdisk file="$vhd" maximum=3072 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=MyceliumTest
+          assign letter=$letter
+          "@ | Set-Content -LiteralPath $diskpart -Encoding ascii
+          try {
+            diskpart /s $diskpart
+            $env:MYCE_TEST_SECOND_VOLUME = "${letter}:\"
+            if ($env:MYCE_TEST_CHECK -eq 'commands') {
+              go test -v -count=1 -timeout=8m ./v7/cmd -run '^TestWindows(PlainCommands|SwitchOffWithWork)$'
+            } else {
+              go test -v -count=1 -timeout=3m ./v7/install -run '^TestWindowsInterruptedStorageMove$'
+            }
+          } finally {
+            @("select vdisk file=`"$vhd`"", 'detach vdisk') | Set-Content -LiteralPath $diskpart -Encoding ascii
+            diskpart /s $diskpart
+          }
+      - name: Remove native test runner identity
+        if: always() && (matrix.check == 'runtime' || matrix.check == 'commands')
+        shell: pwsh
+        run: |
+          if ($env:MYCE_TEST_BOOTSTRAP) {
+            & $env:MYCE_TEST_BOOTSTRAP _personal-windows runner-remove
+          }
+      - name: Build and exercise the Windows MSI
+        if: matrix.check == 'msi'
+        shell: pwsh
+        run: |
+          $msi = "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
+          $previous = "$env:RUNNER_TEMP/qualification-previous.msi"
+          ./scripts/build-personal-windows.ps1 -Version windows-msi-fixture -InstallerVersion 0.0.1 -Output $previous
+          $version = "windows-personal-$(git rev-parse --short=9 HEAD)"
+          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.0 -Output $msi
+          ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous -Version $version
+      - name: Retain the tested installer
+        if: matrix.check == 'msi'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Mycelium-Windows-amd64
+          path: ${{ runner.temp }}/Mycelium-Windows-amd64.msi
+          if-no-files-found: error

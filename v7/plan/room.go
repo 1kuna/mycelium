@@ -298,6 +298,9 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	if m.pools["ram"] == nil || m.slack("ram", g) < r.host || m.cores(g)+1e-9 < r.cores {
 		return nil, false
 	}
+	if r.guestRAM != "" && (m.pools[r.guestRAM] == nil || m.slack(r.guestRAM, g) < r.host) {
+		return nil, false
+	}
 	for _, h := range m.holders {
 		if g != nil && g(h) {
 			continue

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"time"
 
@@ -79,7 +80,7 @@ func readProgress(d contract.AttemptDirs, now time.Time) *contract.ProgressRepor
 		StageCount     *int     `json:"stage_count"`
 		TotalWorkKnown bool     `json:"total_work_known"`
 	}
-	if readSmallJSON(d.Root, procenv.ProgressName, &p) != nil {
+	if readSmallJSON(filepath.Dir(procenv.ProgressFile(d)), procenv.ProgressName, &p) != nil {
 		return nil
 	}
 	info, err := os.Lstat(procenv.ProgressFile(d))

@@ -755,6 +755,48 @@ func TestIdleAdviceDistinguishesJobPinAndMemoryFromPolicyAndLearning(t *testing.
 	}
 }
 
+func TestWindowsAndWSLSharePhysicalLimits(t *testing.T) {
+	const dev = "cuda:GPU-test"
+	m := node("dual", 8, 24, card{dev, "cuda", 16})
+	guest := m.Inventory.Kind
+	native := contract.MachineKind{OS: "windows", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"}
+	m.Inventory.Kind = native
+	m.Inventory.Lanes = []contract.ExecutionLane{
+		{Kind: guest, RAMPool: "wsl-ram", ExclusiveGPU: true, PlainCommands: true},
+		{Kind: native, PlainCommands: true},
+	}
+	m.Sample.Pools = append(m.Sample.Pools, contract.Pool{Name: "wsl-ram", CapacityBytes: 12 * gb, FreeBytes: 12 * gb})
+	win := cpuJob("a-native", 4, 13)
+	win.Variants[0].Target.OS = "windows"
+	linux := cardJob("b-linux", "cuda", 1, 2, 8, 4)
+	nextGPU := cardJob("c-next-gpu", "cuda", 1, 1, 1, 1)
+	for _, j := range []*contract.JobView{&linux, &nextGPU} {
+		known(j, m.ID, 0, time.Minute, time.Second, 1)
+	}
+	p := planChecked(t, snapshot([]contract.MachineView{m}, win, linux, nextGPU))
+	if a, b := startOf(p, win.ID), startOf(p, linux.ID); a == nil || b == nil || !b.Whole ||
+		a.Expected["wsl-ram"] != 0 || b.Expected["wsl-ram"] != 8*gb || b.Expected[dev] != 16*gb ||
+		startOf(p, nextGPU.ID) != nil {
+		t.Fatalf("wanted native and one exclusive WSL GPU job: %+v", p.Starts)
+	}
+	wslCPU := cpuJob("d-wsl-cpu", 1, 8)
+	p = planChecked(t, snapshot([]contract.MachineView{m}, win, linux, wslCPU))
+	if a := startOf(p, wslCPU.ID); a != nil {
+		t.Fatalf("WSL job overcommitted physical or guest RAM: %+v", a)
+	}
+	m.Sample.Pools[0].CapacityBytes, m.Sample.Pools[0].FreeBytes = 40*gb, 40*gb
+	p = planChecked(t, snapshot([]contract.MachineView{m}, win, linux, wslCPU))
+	if a := startOf(p, wslCPU.ID); a != nil {
+		t.Fatalf("WSL job overcommitted guest RAM: %+v", a)
+	}
+	unsupported := cardJob("win-gpu", "cuda", 1, 1, 1, 1)
+	unsupported.Variants[0].Target.OS = "windows"
+	p = planChecked(t, snapshot([]contract.MachineView{m}, unsupported))
+	if a := startOf(p, unsupported.ID); a != nil {
+		t.Fatalf("advertised CUDA on the native lane: %+v", a)
+	}
+}
+
 func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
 	m := node("a", 8, 64)
 	m.Sample.Disk[0].FreeBytes = 39 * gb

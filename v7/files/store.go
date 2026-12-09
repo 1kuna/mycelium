@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Store is the queue's content-addressed file store. Layout under its root:
@@ -215,10 +216,7 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return false, err
 	}
-	if err := os.Rename(path, dest); err != nil {
-		return false, err
-	}
-	if err := syncDir(filepath.Dir(dest)); err != nil {
+	if err := localfs.RenameDurable(path, dest); err != nil {
 		return false, err
 	}
 	if err := os.Remove(s.gonePath(ref.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
