@@ -3,10 +3,7 @@ package runtime
 import (
 	"encoding/binary"
 	"fmt"
-	"os/exec"
-	"path/filepath"
 	goruntime "runtime"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -15,8 +12,8 @@ import (
 var createRestrictedToken = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateRestrictedToken")
 
 // Win32's default ACL for a child stdio pipe grants write access to its
-// owner. Match that owner while keeping the token at low integrity and
-// explicitly denying restricted code access to private Mycelium objects.
+// owner. Match that owner while filtering administrative rights and
+// denying restricted code access to private Mycelium objects.
 func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 	sid, err := windows.StringToSid(fmt.Sprintf("S-1-5-21-%d-%d-%d-%d",
 		binary.LittleEndian.Uint32(id[:4]), binary.LittleEndian.Uint32(id[4:8]),
@@ -81,12 +78,15 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		err = windows.SetTokenInformation(token, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&dacl)), uint32(unsafe.Sizeof(dacl)))
 	}
 	if err == nil {
-		var low *windows.SID
-		low, err = windows.CreateWellKnownSid(windows.WinLowLabelSid)
+		// Ordinary Windows tools need medium-integrity file and IPC objects.
+		// The filtered token strips administrative access even if the worker
+		// itself was launched elevated. The attempt is always in a Job Object.
+		var medium *windows.SID
+		medium, err = windows.CreateWellKnownSid(windows.WinMediumLabelSid)
 		if err == nil {
-			label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: low, Attributes: windows.SE_GROUP_INTEGRITY}}
+			label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: medium, Attributes: windows.SE_GROUP_INTEGRITY}}
 			err = windows.SetTokenInformation(token, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&label)), label.Size())
-			goruntime.KeepAlive(low)
+			goruntime.KeepAlive(medium)
 		}
 	}
 	if err != nil {
@@ -116,27 +116,8 @@ func grantAttempt(path string, sid *windows.SID) error {
 	if err != nil {
 		return err
 	}
-	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
-		return err
-	}
-	return labelAttempt(path)
-}
-
-func labelAttempt(path string) error {
-	dir, err := windows.GetSystemDirectory()
-	if err != nil {
-		return err
-	}
-	// icacls applies the object's mandatory label with container and object
-	// inheritance. A low-integrity build needs the label on the directories
-	// and files its tools create beneath this root, including private caches.
-	cmd := exec.Command(filepath.Join(dir, "icacls.exe"), path, "/setintegritylevel", "(OI)(CI)L")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("set Windows attempt integrity: %w: %s", err, out)
-	}
-	return nil
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 }
 
 func accessEntry(sid *windows.SID, access, inherit uint32) windows.EXPLICIT_ACCESS {

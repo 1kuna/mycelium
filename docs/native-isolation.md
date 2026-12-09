@@ -68,10 +68,11 @@ or namespace policy change.
   credential roots; Metal stays available. `needs.network: true` grants
   outbound access except other loopback services and the queue's port.
 - **Windows:** the native lane runs plain CPU commands with a restricted
-  token, private attempt directories and Job Object custody. The token can
-  read shared Windows and toolchain files as allowed by their ACLs. The app
-  stores worker credentials in an ACL restricted to the owner and SYSTEM.
-  The native lane has ordinary network access and accepts default isolation.
+  medium-integrity token, private attempt directories and Job Object custody.
+  The token runs with the account's standard-user access to ordinary Windows
+  and toolchain files. Mycelium's ACLs withhold worker credentials, the
+  worker process and other attempts. The native lane has ordinary network
+  access and accepts default isolation.
   The WSL2 lane uses the Linux sandbox for plain CPU and CUDA commands.
 - **ci mode:** git, Go, npm, pip and cargo write caches in the private home.
   `GIT_CEILING_DIRECTORIES` stops at the attempt folder; set
