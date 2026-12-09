@@ -105,7 +105,7 @@ qualified extension. Start with [START-HERE](START-HERE.md); the
 When a worker asks for work, the queue considers only jobs that fit that
 machine's free memory, devices and policy, then picks:
 
-1. the highest owner tier (default order: production, deadline, everything else);
+1. the highest owner tier (production first, then interactive, then the configured tiers);
 2. within the tier, the project with the higher policy weight (MY-68, MY-70),
    then the project furthest below its fair share of recent use (24-hour
    half-life);
