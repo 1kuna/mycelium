@@ -147,6 +147,9 @@ func TestWindowsChild(t *testing.T) {
 	}
 	c := exec.Command(exe, "-test.run=^TestWindowsChild$")
 	c.Env = append(os.Environ(), "MYCE_TEST_HELPER=descendant")
+	// Go builds pass compiler output streams explicitly. Leave stdin nil
+	// so the usual Go os/exec null-input path runs in the confined token.
+	c.Stdout, c.Stderr = os.Stdout, os.Stderr
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
