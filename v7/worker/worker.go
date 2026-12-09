@@ -374,7 +374,11 @@ func (w *worker) cycle(ctx context.Context) {
 		return
 	}
 	c := w.checkin()
-	reply, err := w.cfg.API.Checkin(ctx, c)
+	// Leave room to retry before the queue can declare this worker lost.
+	// Queue-wide progress can continue while this heartbeat is stuck.
+	heartbeat, cancel := context.WithTimeout(ctx, w.currentPeriod())
+	reply, err := w.cfg.API.Checkin(heartbeat, c)
+	cancel()
 	if err != nil {
 		if api := (*contract.APIError)(nil); errors.As(err, &api) && api.Code == contract.CodeMachineUnknown {
 			w.mu.Lock()
