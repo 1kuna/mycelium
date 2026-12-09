@@ -10,8 +10,8 @@ import (
 // poolHistory measures one pool's keep (memory v2): the largest burst of
 // others' use (a rise in the pool's used memory less the attempts'
 // footprints) and, on a pool the kernel doesn't contain, the stop term: the
-// fastest attempt growth times the detection interval. Both are maxima over
-// hourly buckets of the last day, the owners' window memory v2 keeps.
+// fastest attempt growth times the stop time. Both are maxima over hourly
+// buckets of the last day, the owners' window memory v2 keeps.
 type poolHistory struct {
 	lastFree  uint64
 	lastFoot  map[contract.AttemptRef]uint64
@@ -24,7 +24,7 @@ type poolHistory struct {
 
 const keepBuckets = 24
 
-// observe folds in one sample: free memory and each attempt's footprint,
+// observe folds in one reading: free memory and each attempt's footprint,
 // with read false when some attempt's footprint couldn't be read whole.
 //
 // Others' use is the pool's used memory less every attempt's footprint, so a
@@ -35,7 +35,12 @@ const keepBuckets = 24
 // misses the attempt's memory, and an attempt gone from the sample (exited,
 // or let go while its tree still ends) has no reading at this end, so the
 // interval would charge the attempt's own change to the owners.
-func (h *poolHistory) observe(now time.Time, free uint64, foot map[contract.AttemptRef]uint64, read bool, interval time.Duration) {
+//
+// Growth is a rate over the interval, which is never taken as shorter than
+// the detection period: a reading cannot place growth more finely than
+// that, and a step that landed between two close readings (one a host
+// signal took) is a step, not a rate to extrapolate over a whole stop time.
+func (h *poolHistory) observe(now time.Time, free uint64, foot map[contract.AttemptRef]uint64, read bool) {
 	hour := now.Unix() / 3600
 	if hour != h.hour {
 		for i := h.hour + 1; i <= hour && i-h.hour <= keepBuckets; i++ {
@@ -44,18 +49,19 @@ func (h *poolHistory) observe(now time.Time, free uint64, foot map[contract.Atte
 		h.hour = hour
 	}
 	b := hour % keepBuckets
-	known := read && h.lastRead && !h.sampledAt.IsZero() && interval > 0
+	known := read && h.lastRead && !h.sampledAt.IsZero() && now.After(h.sampledAt)
 	for ref := range h.lastFoot {
 		if _, ok := foot[ref]; !ok {
 			known = false
 		}
 	}
 	if known {
+		over := max(now.Sub(h.sampledAt), contract.MemoryPeriod).Seconds()
 		own := 0.0 // change in the footprints' sum, bytes
 		for ref, f := range foot {
 			d := float64(f) - float64(h.lastFoot[ref])
 			own += d
-			h.growth[b] = max(h.growth[b], d/interval.Seconds())
+			h.growth[b] = max(h.growth[b], d/over)
 		}
 		if burst := float64(h.lastFree) - float64(free) - own; burst > 0 {
 			h.bursts[b] = max(h.bursts[b], uint64(burst))
@@ -65,20 +71,24 @@ func (h *poolHistory) observe(now time.Time, free uint64, foot map[contract.Atte
 }
 
 // keep is max(owner reserve, idle burst), plus the stop term when the pool
-// is uncontained.
-func (h *poolHistory) keep(reserve uint64, contained bool, interval time.Duration) uint64 {
+// is uncontained: the fastest growth times the stop time, the longest an
+// attempt can grow before the worker sees it over its E and stops it. The
+// stop time is the worker's detection period plus a reading's duration,
+// never the gap since the last reading: that gap is 5 s when nothing is
+// running, while a running attempt is read every detection period.
+func (h *poolHistory) keep(reserve uint64, contained bool, stop time.Duration) uint64 {
 	burst, growth := uint64(0), 0.0
 	for i := range h.bursts {
 		burst, growth = max(burst, h.bursts[i]), max(growth, h.growth[i])
 	}
 	k := max(reserve, burst)
 	if !contained {
-		k += uint64(growth * interval.Seconds())
+		k += uint64(growth * stop.Seconds())
 	}
 	return k
 }
 
-func (p *local) pool(name string, capacity, free, reserve uint64, contained bool, readings []contract.AttemptReading, read bool, interval time.Duration) contract.Pool {
+func (p *local) pool(name string, now time.Time, capacity, free, reserve uint64, contained bool, readings []contract.AttemptReading, read bool, stop time.Duration) contract.Pool {
 	h := p.pools[name]
 	if h == nil {
 		h = &poolHistory{}
@@ -88,8 +98,8 @@ func (p *local) pool(name string, capacity, free, reserve uint64, contained bool
 	for _, r := range readings {
 		foot[r.Ref] = r.Footprint[name]
 	}
-	h.observe(time.Now(), free, foot, read, interval)
-	keep := h.keep(reserve, contained, interval)
+	h.observe(now, free, foot, read)
+	keep := h.keep(reserve, contained, stop)
 	return contract.Pool{Name: name, CapacityBytes: capacity, FreeBytes: free - min(free, keep), KeepBytes: keep, Contained: contained}
 }
 

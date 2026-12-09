@@ -195,29 +195,63 @@ func (w *worker) run(ctx context.Context) error {
 // model load holds it (#2928). Check-ins meanwhile carry the last finished
 // sample, and the machine stays alive to the queue. first closes after the
 // first sample.
+//
+// Between samples, while an attempt runs beside a pool the kernel doesn't
+// contain, it reads memory alone every contract.MemoryPeriod: memory v2's
+// detection period, which the immediate stop (R4) and keep's stop term rest
+// on. Sampling only at the check-in period left 5 s of growth undetected,
+// and keep held it free (#2928: 62 GiB on a 121 GiB pool).
 func (w *worker) sampleLoop(ctx context.Context, first chan<- struct{}) {
+	full := true
+	var sampled time.Time // when the last full sample finished
 	for {
 		w.mu.Lock()
 		asleep := w.asleep
 		w.mu.Unlock()
 		if !asleep {
 			began := w.clock.Now()
-			w.observe(ctx)
+			full = full || began.Sub(sampled) >= w.currentPeriod()
+			w.observe(ctx, full)
 			if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
 				log.Printf("worker: sample took %s, longer than the %s check-in period; check-ins carried the previous sample", took.Round(time.Millisecond), period)
+			}
+			if full {
+				sampled = w.clock.Now()
 			}
 			if first != nil {
 				close(first)
 				first = nil
 			}
+			full = false
+		}
+		wait := w.currentPeriod() - w.clock.Now().Sub(sampled)
+		if w.watchingMemory() {
+			wait = min(wait, contract.MemoryPeriod)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.sampleWake:
-		case <-w.clock.After(w.currentPeriod()):
+			full = true
+		case <-w.clock.After(wait):
 		}
 	}
+}
+
+// watchingMemory: an attempt runs and the last sample has a pool the kernel
+// doesn't contain.
+func (w *worker) watchingMemory() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !slices.ContainsFunc(w.sample.Pools, func(p contract.Pool) bool { return !p.Contained }) {
+		return false
+	}
+	for _, a := range w.attempts {
+		if a.live() {
+			return true
+		}
+	}
+	return false
 }
 
 // start reads the inventory and recovers attempts a previous worker process
@@ -409,9 +443,10 @@ func (w *worker) upgrade(ctx context.Context, t *contract.ReleaseTarget) {
 	w.upgraded = true
 }
 
-// observe takes one sample and applies the worker's own rules to it: owner
-// freeze and thaw (MY-65, MY-72) and memory v2 R4's immediate stop.
-func (w *worker) observe(ctx context.Context) {
+// observe takes one sample, or with full false only the memory reading, and
+// applies the worker's own rules to it: owner freeze and thaw (MY-65,
+// MY-72) on a full sample and memory v2 R4's immediate stop on both.
+func (w *worker) observe(ctx context.Context, full bool) {
 	type files struct {
 		a          *attempt
 		progress   *contract.ProgressReport
@@ -427,6 +462,18 @@ func (w *worker) observe(ctx context.Context) {
 		}
 	}
 	w.mu.Unlock()
+	if !full {
+		s, err := w.cfg.Prober.Memory(ctx, procs)
+		if err != nil {
+			log.Printf("worker: memory reading: %v", err)
+			return
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.sample.Pools, w.sample.Attempts = s.Pools, s.Attempts
+		w.applyLocked(s, false)
+		return
+	}
 	// Small local files the job writes, read outside the lock. A file that
 	// vanished because the attempt just ended reads as unknown.
 	for i := range read {
@@ -450,13 +497,21 @@ func (w *worker) observe(ctx context.Context) {
 		}
 		f.a.checkpoint = f.checkpoint
 	}
+	w.applyLocked(s, true)
+}
+
+// applyLocked takes the sample's attempt readings and applies the owner
+// rule (on a full sample) and the memory rule.
+func (w *worker) applyLocked(s contract.Sample, full bool) {
 	for _, r := range s.Attempts {
 		if a := w.attempts[r.Ref]; a != nil {
 			a.reading = r
 		}
 	}
 	before := w.phasesLocked()
-	w.ownerRule(s)
+	if full {
+		w.ownerRule(s)
+	}
 	w.memoryRule(s)
 	if !maps.Equal(before, w.phasesLocked()) {
 		w.poke() // report a freeze, thaw or stop now, not at the next period

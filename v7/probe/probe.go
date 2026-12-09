@@ -111,6 +111,48 @@ func fingerprint(inv contract.Inventory, osVer string) string {
 
 // Sample takes one live reading of the machine and its attempts.
 func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+	s, err := p.Memory(ctx, attempts)
+	if err != nil {
+		return s, err
+	}
+	busy, all, err := readCPU()
+	if err != nil {
+		return s, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inv := *p.inv // Memory read it
+	pres := presence(p.cfg, inv.Chassis)
+	interval := s.At.Sub(p.lastAt)
+	if p.lastAt.IsZero() {
+		interval = 0
+	}
+	p.lastAt = s.At
+	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
+	s.Disk = volumes([]string{p.cfg.StateRoot, p.cfg.CacheRoot})
+
+	o := ownerSignals()
+	s.Owner = pres
+	s.Owner.OnExternal, s.Owner.Cool = o.ac, o.cool
+	if pres.Personal {
+		s.Owner.OwnerHere = p.ownerHere(o.idle, interval)
+		s.Owner.Pause = p.owner.usual()
+	}
+	if p.cfg.Role == "interactive" {
+		s.Owner.Pressure = o.pressure
+		if o.pressure && !p.pressure {
+			p.emit(contract.SignalPressure)
+		}
+		p.pressure = o.pressure
+	}
+	return s, nil
+}
+
+// Memory reads each attempt's footprint and the pools with keep. The free
+// readings follow the footprints in the same pass, so a load can't make
+// them disagree. Keep's stop time is the detection period plus how long
+// this reading took: growth after one reading is seen at the next.
+func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
 	p.mu.Lock()
 	inv := p.inv
 	p.mu.Unlock()
@@ -141,28 +183,17 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 	if err != nil {
 		p.emit(contract.SignalInventory)
 	}
-	busy, all, err := readCPU()
-	if err != nil {
-		return s, err
-	}
-	pres := presence(p.cfg, inv.Chassis)
+	stop := contract.MemoryPeriod + time.Since(now)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	interval := now.Sub(p.lastAt)
-	if p.lastAt.IsZero() {
-		interval = 0
-	}
-	p.lastAt = now
-	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
-
 	contained := inv.Containment == "cgroup-v2" && !slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.Unified && d.Platform == "cuda" })
 	ramCap := total
 	reserve := uint64(p.cfg.ReserveGB * (1 << 30))
 	if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
 		ramCap = uint64(p.cfg.SliceGB * (1 << 30))
 	}
-	s.Pools = append(s.Pools, p.pool("ram", ramCap, avail, reserve, contained, s.Attempts, read, interval))
+	s.Pools = append(s.Pools, p.pool("ram", now, ramCap, avail, reserve, contained, s.Attempts, read, stop))
 	if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
 		var used uint64
 		for _, r := range s.Attempts {
@@ -174,23 +205,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 		if d.Unified {
 			continue
 		}
-		s.Pools = append(s.Pools, p.pool(d.ID, d.MemoryBytes, free[d.ID], 0, false, s.Attempts, read, interval))
-	}
-	s.Disk = volumes([]string{p.cfg.StateRoot, p.cfg.CacheRoot})
-
-	o := ownerSignals()
-	s.Owner = pres
-	s.Owner.OnExternal, s.Owner.Cool = o.ac, o.cool
-	if pres.Personal {
-		s.Owner.OwnerHere = p.ownerHere(o.idle, interval)
-		s.Owner.Pause = p.owner.usual()
-	}
-	if p.cfg.Role == "interactive" {
-		s.Owner.Pressure = o.pressure
-		if o.pressure && !p.pressure {
-			p.emit(contract.SignalPressure)
-		}
-		p.pressure = o.pressure
+		s.Pools = append(s.Pools, p.pool(d.ID, now, d.MemoryBytes, free[d.ID], 0, false, s.Attempts, read, stop))
 	}
 	return s, nil
 }

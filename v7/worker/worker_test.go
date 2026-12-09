@@ -1048,6 +1048,51 @@ func TestMemoryStopOverExpected(t *testing.T) {
 	}
 }
 
+// While an attempt runs beside a pool the kernel doesn't contain, the
+// worker reads memory every detection period, so R4 stops an attempt over
+// its E within one detection period rather than one check-in period. At
+// the check-in period alone, 5 s of model-load growth went unseen and keep
+// held it free (#2928).
+func TestMemoryReadEveryDetectionPeriod(t *testing.T) {
+	h := newHarness(t)
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 4 << 30}}
+		s.Attempts = []contract.AttemptReading{{Ref: ref1, Footprint: map[string]uint64{"ram": 1 << 29}, Clean: true}}
+	})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	select {
+	case <-h.w.sampleWake: // the start's own wake; the loop samples first anyway
+	default:
+	}
+	first := make(chan struct{})
+	go h.w.sampleLoop(h.ctx, first)
+	<-first
+	// The model load takes the attempt over its E and the pool below keep.
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools[0].FreeBytes = 0
+		s.Attempts[0].Footprint["ram"] = 2 << 30
+	})
+	proc := h.runner.proc(0)
+	for i := 0; ; i++ {
+		if _, killed, _, _ := proc.state(); killed == 1 {
+			break
+		}
+		if i == 4 { // 0.8 s, short of the 1 s check-in period
+			t.Fatal("attempt over its E still running after four detection periods")
+		}
+		time.Sleep(5 * time.Millisecond)
+		h.clock.Advance(contract.MemoryPeriod)
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.prober.mu.Lock()
+	defer h.prober.mu.Unlock()
+	if h.prober.memoryReads == 0 {
+		t.Fatal("stopped by a full sample, not a memory reading")
+	}
+}
+
 // The publisher restores the newest accepted generation before launch; a
 // newer local save is reported.
 func TestCheckpointRestore(t *testing.T) {

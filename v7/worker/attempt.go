@@ -288,6 +288,12 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	// Read it now: its growth from the start is measured, and memory
+	// readings run every detection period from here on.
+	select {
+	case w.sampleWake <- struct{}{}:
+	default:
+	}
 	if l.WallTime > 0 {
 		a.wall = w.clock.After(l.WallTime)
 	}

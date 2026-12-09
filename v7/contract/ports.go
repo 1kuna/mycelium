@@ -273,10 +273,22 @@ type Exit struct {
 // blame and its attempt files are kept (spec §4.4 step 6).
 const CauseExitUnknown = "exit_unknown"
 
+// MemoryPeriod is memory v2's detection period on a pool the kernel doesn't
+// contain: how often the worker reads memory for the immediate stop (R4)
+// while an attempt runs, and the period in keep's stop term. The check-in
+// period (1 to 5 s) is too slow for it: at 12 GiB/s of model-load growth,
+// 5 s is 60 GiB the stop term would have to keep free.
+const MemoryPeriod = 200 * time.Millisecond
+
 // Prober reads the machine (package probe). Fake inventory for myce dev.
 type Prober interface {
 	Inventory(ctx context.Context) (Inventory, error)
 	Sample(ctx context.Context, attempts []Process) (Sample, error)
+	// Memory is the memory part of a sample: each attempt's reading and the
+	// pools with keep (Sample includes it). The worker takes it alone every
+	// MemoryPeriod while an attempt runs beside a pool the kernel doesn't
+	// contain.
+	Memory(ctx context.Context, attempts []Process) (Sample, error)
 	Signals() <-chan HostSignal
 	// AllowSleep lets an announced sleep proceed once the worker has sent
 	// its notice (macOS holds sleep up to 30 s for it).
