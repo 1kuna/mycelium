@@ -981,6 +981,11 @@ contract refusals.
 A sampler beside the loop reads the machine every `Period` and on each host
 signal; each check-in carries the newest finished sample, so a probe that
 blocks (a driver busy with a large allocation) never silences the machine.
+While an attempt runs beside a pool the kernel doesn't contain, it also
+reads memory alone (footprints and pools) every 200 ms, memory v2's
+detection period, for R4 and keep's stop term. The stop term's stop time is
+that period plus the reading's duration, never the gap since the last
+reading, which is 5 s when the queue is idle (#2928).
 Launch path: stage inputs → prepare the environment (and check, when asked)
 → build the job environment (§3.6 and the secret rules) → `Runner.Start` the
 command and sidecars (readiness, ports) → stream logs in batches → on exit

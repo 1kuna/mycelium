@@ -75,21 +75,21 @@ func TestKeep(t *testing.T) {
 	at := time.Unix(1_000_000, 0)
 	ref := contract.AttemptRef{Job: "j", Attempt: 1}
 	sec := time.Second
-	h.observe(at, 100<<30, map[contract.AttemptRef]uint64{ref: 1 << 30}, true, sec)
+	h.observe(at, 100<<30, map[contract.AttemptRef]uint64{ref: 1 << 30}, true)
 	// Free falls 10 GiB while the attempt grew 4 GiB: 6 GiB is others' burst.
-	h.observe(at.Add(sec), 90<<30, map[contract.AttemptRef]uint64{ref: 5 << 30}, true, sec)
+	h.observe(at.Add(sec), 90<<30, map[contract.AttemptRef]uint64{ref: 5 << 30}, true)
 	if got := h.keep(0, true, sec); got != 6<<30 {
 		t.Fatalf("contained keep %d", got>>30)
 	}
 	if got := h.keep(8<<30, true, sec); got != 8<<30 {
 		t.Fatalf("reserve keep %d", got>>30)
 	}
-	// Uncontained: plus the fastest growth (4 GiB/s) times the interval.
+	// Uncontained: plus the fastest growth (4 GiB/s) times the stop time.
 	if got := h.keep(0, false, 2*sec); got != 6<<30+8<<30 {
 		t.Fatalf("uncontained keep %d", got>>30)
 	}
 	// A day later the burst has aged out.
-	h.observe(at.Add(25*time.Hour), 90<<30, map[contract.AttemptRef]uint64{}, true, sec)
+	h.observe(at.Add(25*time.Hour), 90<<30, map[contract.AttemptRef]uint64{}, true)
 	if got := h.keep(0, true, sec); got != 0 {
 		t.Fatalf("aged keep %d", got)
 	}
@@ -106,26 +106,100 @@ func TestKeepIsOnlyOthersUse(t *testing.T) {
 	at := time.Unix(1_000_000, 0)
 	a, b := contract.AttemptRef{Job: "a", Attempt: 1}, contract.AttemptRef{Job: "b", Attempt: 1}
 	sec := time.Second
-	h.observe(at, 100<<30, map[contract.AttemptRef]uint64{a: 1 << 30}, true, sec)
+	h.observe(at, 100<<30, map[contract.AttemptRef]uint64{a: 1 << 30}, true)
 	// b is first sampled after loading 80 GiB: the fall is b's own.
-	h.observe(at.Add(sec), 20<<30, map[contract.AttemptRef]uint64{a: 1 << 30, b: 80 << 30}, true, sec)
+	h.observe(at.Add(sec), 20<<30, map[contract.AttemptRef]uint64{a: 1 << 30, b: 80 << 30}, true)
 	if got := h.keep(0, true, sec); got != 0 {
 		t.Fatalf("new attempt counted as others' burst: keep %d GiB", got>>30)
 	}
 	// a is let go and leaves the sample while its tree, still ending, grew.
-	h.observe(at.Add(2*sec), 10<<30, map[contract.AttemptRef]uint64{b: 80 << 30}, true, sec)
+	h.observe(at.Add(2*sec), 10<<30, map[contract.AttemptRef]uint64{b: 80 << 30}, true)
 	// b's device memory couldn't be read: its footprint misses 10 GiB.
-	h.observe(at.Add(3*sec), 0, map[contract.AttemptRef]uint64{b: 70 << 30}, false, sec)
+	h.observe(at.Add(3*sec), 0, map[contract.AttemptRef]uint64{b: 70 << 30}, false)
 	if got := h.keep(0, true, sec); got != 0 {
 		t.Fatalf("attempt's own change counted as others' burst: keep %d GiB", got>>30)
 	}
 	// With every footprint read at both ends, others' use counts again: free
 	// falls 6 GiB while b grows 2 GiB and a new attempt holds 1 GiB.
 	c := contract.AttemptRef{Job: "c", Attempt: 1}
-	h.observe(at.Add(4*sec), 10<<30, map[contract.AttemptRef]uint64{b: 80 << 30}, true, sec)
-	h.observe(at.Add(5*sec), 4<<30, map[contract.AttemptRef]uint64{b: 82 << 30, c: 1 << 30}, true, sec)
+	h.observe(at.Add(4*sec), 10<<30, map[contract.AttemptRef]uint64{b: 80 << 30}, true)
+	h.observe(at.Add(5*sec), 4<<30, map[contract.AttemptRef]uint64{b: 82 << 30, c: 1 << 30}, true)
 	if got := h.keep(0, true, sec); got != 3<<30 {
 		t.Fatalf("others' burst keep %d GiB, want 3", got>>30)
+	}
+}
+
+// Keep stays at the owners' use through an attempt's start, model load and
+// exit, however often the worker happens to read. Live on a 121 GiB unified
+// host (#2928): an attempt loaded 12.4 GiB within one 1 s busy-period
+// sample, and once the queue's period went back to 5 s the stop term
+// multiplied that rate by the 5 s gap: keep read 65.5 GiB while the owners
+// used about 4.4 GiB.
+func TestKeepThroughStartLoadAndExit(t *testing.T) {
+	const gib = 1 << 30
+	const capacity, reserve, others = 121 * gib, 4 * gib, 4.4 * gib
+	const rate = 12.4 * gib       // model-load growth, bytes per second
+	took := 30 * time.Millisecond // one nvidia-smi query
+	stop := contract.MemoryPeriod + took
+	// The stop term for this load: the most it can grow in one stop time.
+	stopTerm := uint64(rate * stop.Seconds())
+	for _, c := range []struct {
+		name       string
+		busy, idle time.Duration // reading gaps while the load runs and after
+	}{
+		{"check-in period", time.Second, 5 * time.Second},
+		{"detection period", stop, 5 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := &local{pools: map[string]*poolHistory{}}
+			at := time.Unix(1_000_000, 0)
+			ref := contract.AttemptRef{Job: "j", Attempt: 1}
+			var foot, held, burst float64 // attempt footprint, memory still held after exit, owners' burst
+			var worst uint64
+			reading := func(listed bool, want uint64) {
+				t.Helper()
+				var rs []contract.AttemptReading
+				if listed {
+					rs = append(rs, contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": uint64(foot)}})
+				}
+				free := uint64(capacity - others - burst - foot - held)
+				pool := p.pool("ram", at, capacity, free, reserve, false, rs, true, stop)
+				worst = max(worst, pool.KeepBytes)
+				if pool.KeepBytes > want {
+					t.Fatalf("at %s keep %.2f GiB, want at most %.2f (owners' use %.1f GiB)", at.Format("15:04:05.000"), float64(pool.KeepBytes)/gib, float64(want)/gib, (others+burst)/gib)
+				}
+				at = at.Add(c.busy)
+			}
+			idle := func(listed bool, want uint64) {
+				reading(listed, want)
+				at = at.Add(c.idle - c.busy)
+			}
+			for range 3 { // nothing running
+				idle(false, reserve)
+			}
+			reading(true, reserve) // started: CUDA context, nothing loaded yet
+			for foot < 12.4*gib {  // the model load
+				foot = min(12.4*gib, foot+rate*c.busy.Seconds())
+				reading(true, reserve+stopTerm)
+			}
+			for range 12 { // loaded and running
+				idle(true, reserve+stopTerm)
+			}
+			burst = 6 * gib // an owner's real burst counts
+			idle(true, 6*gib+stopTerm)
+			burst = 0
+			// Exit: the attempt leaves the sample before the driver frees
+			// its memory, then the memory comes back.
+			held, foot = foot, 0
+			idle(false, 6*gib+stopTerm)
+			held = 0
+			for range 12 {
+				idle(false, 6*gib+stopTerm)
+			}
+			if worst < 6*gib {
+				t.Fatalf("the owner's 6 GiB burst never counted: keep at most %.2f GiB", float64(worst)/gib)
+			}
+		})
 	}
 }
 

@@ -319,9 +319,10 @@ type fakeProber struct {
 	pause time.Duration
 	sig   chan contract.HostSignal
 
-	mu     sync.Mutex
-	sample contract.Sample
-	gate   chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
+	mu          sync.Mutex
+	sample      contract.Sample
+	gate        chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
+	memoryReads int
 }
 
 func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
@@ -349,6 +350,13 @@ func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract
 	s.At = p.clock.Now()
 	s.Owner.Pause = p.pause
 	return s, nil
+}
+
+func (p *fakeProber) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+	p.mu.Lock()
+	p.memoryReads++
+	p.mu.Unlock()
+	return p.Sample(ctx, attempts)
 }
 
 func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }
@@ -559,7 +567,7 @@ func (h *harness) restart() {
 // cycle is one sample, then one check-in carrying it: the sampler and the
 // check-in loop in step.
 func (h *harness) cycle() {
-	h.w.observe(h.ctx)
+	h.w.observe(h.ctx, true)
 	h.w.cycle(h.ctx)
 }
 
