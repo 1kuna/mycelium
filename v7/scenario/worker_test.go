@@ -299,7 +299,10 @@ func TestScenarioWorker(t *testing.T) {
 func TestScenarioEphemeralWorkerData(t *testing.T) {
 	transfer, accept := make(chan struct{}), make(chan struct{})
 	var firstComplete atomic.Bool
+	var acceptRelease atomic.Bool
 	var acceptReceipt atomic.Bool
+	var gotStale atomic.Bool
+	recoveryCheckin := make(chan struct{}, 1)
 	l := newLive(t, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -319,7 +322,30 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 					http.Error(w, "lost result acknowledgement", http.StatusServiceUnavailable)
 					return
 				}
+				// Complete was committed but its reply was lost. Withhold the
+				// check-in that confirms it until Complete is replayed over HTTP.
+				response := httptest.NewRecorder()
+				next.ServeHTTP(response, r)
+				if response.Code == http.StatusConflict {
+					gotStale.Store(true)
+				}
+				for name, values := range response.Header() {
+					w.Header()[name] = values
+				}
+				w.WriteHeader(response.Code)
+				_, _ = response.Body.WriteTo(w)
+				return
 			case "/api/workers/checkin":
+				if firstComplete.Load() && !acceptRelease.Load() {
+					if gotStale.Load() {
+						select {
+						case recoveryCheckin <- struct{}{}:
+						default:
+						}
+					}
+					http.Error(w, "release transport unavailable", http.StatusServiceUnavailable)
+					return
+				}
 				if !acceptReceipt.Load() {
 					// Read a copy so ordinary check-ins can still reach the queue.
 					body, err := io.ReadAll(r.Body)
@@ -389,6 +415,15 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 	}
 	close(accept)
 	l.eventually("result accepted", 15*time.Second, func() bool { return l.job(j.ID).State == contract.StateSucceeded })
+	select {
+	case <-recoveryCheckin:
+	case <-time.After(15 * time.Second):
+		t.Fatal("worker never retried the lost Complete reply and checked in")
+	}
+	if _, err := os.Stat(root); err != nil {
+		t.Fatalf("attempt data removed before the worker confirmed acceptance: %v", err)
+	}
+	acceptRelease.Store(true)
 	j = l.job(j.ID)
 	if got := l.result(j); got != "ephemeral payloadephemeral payload" {
 		t.Fatalf("result = %q", got)

@@ -708,6 +708,12 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 	if !w.awaitBound(a.ctx) {
 		return
 	}
+	w.mu.Lock()
+	settled := a.settled
+	w.mu.Unlock()
+	if settled {
+		return // recovery check-in already confirmed the transfer
+	}
 	res.Session = w.session
 	if a.spool != nil {
 		// Logs go first so they never trail the result, but only the
@@ -716,6 +722,9 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) })
 		switch {
 		case err == nil:
+		case a.rec.PrivateData && requestStale(err):
+			w.poke()
+			return
 		case refused(err) || a.ctx.Err() != nil:
 			w.giveUp(a, "logs", err)
 			return
@@ -744,7 +753,7 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 	if err != nil {
 		// The queue may have committed Complete before the reply was lost.
 		// Check-in distinguishes that committed transfer from a stale run.
-		if a.rec.PrivateData && errors.Is(err, contract.ErrStale) {
+		if a.rec.PrivateData && requestStale(err) {
 			w.poke()
 			return
 		}
@@ -774,6 +783,13 @@ func (w *worker) retry(a *attempt, op func() error) error {
 		case <-w.clock.After(w.currentPeriod()):
 		}
 	}
+}
+
+// requestStale handles the in-process sentinel and its HTTP representation.
+func requestStale(err error) bool {
+	var api *contract.APIError
+	return errors.Is(err, contract.ErrStale) ||
+		errors.As(err, &api) && api.Code == contract.CodeRequestStale
 }
 
 // refused: the queue answered and won't take the request (stale, or any
@@ -846,6 +862,10 @@ func (w *worker) end(a *attempt) {
 	}
 	switch {
 	case a.dirs.Root == "":
+	case private:
+		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
+			return
+		}
 	case keep:
 		log.Printf("worker: %v: exit unknown; keeping %s until the worker restarts", a.ref, a.dirs.Root)
 	default:
