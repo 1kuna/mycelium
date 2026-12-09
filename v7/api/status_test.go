@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +36,8 @@ func statusFixture() contract.View {
 			{ID: "run-prod", State: contract.StateRunning, Machine: "m1", AllocatedDevices: []string{"cuda:0"}, StartedAt: at(-2 * time.Hour),
 				Spec: contract.Spec{Name: "prod", Project: "a", Class: "production"}},
 			{ID: "wait-room", State: contract.StateQueued, Queued: t0.Add(-4 * time.Hour), WaitingSince: t0.Add(-3 * time.Hour),
-				Spec: contract.Spec{Name: "train", Project: "a", Priority: "experiment"}},
+				VariantAdvice: []string{"1 machine has unused capacity. Add and test an xpu variant."},
+				Spec:          contract.Spec{Name: "train", Project: "a", Priority: "experiment"}},
 			{ID: "wait-nas", State: contract.StateQueued, WaitingSince: t0.Add(-time.Hour), Spec: contract.Spec{Name: "nas", Project: "b"}},
 			{ID: "pinned", State: contract.StateQueued, WaitingSince: t0.Add(-time.Hour),
 				Spec: contract.Spec{Name: "pin", Project: "b", Advanced: &contract.Advanced{Pin: &contract.Pin{Host: "m1"}}}},
@@ -56,6 +58,7 @@ func statusFixture() contract.View {
 			Idle: []contract.IdleSlot{
 				{Machine: "m1", Slot: "cuda:1", Job: "wait-room", Code: contract.ReasonWaitingForRoom, Legitimate: false},
 				{Machine: "m2", Slot: "cpu", Job: "wait-nas", Code: contract.ReasonStorageDown, Legitimate: true},
+				{Machine: "m1", Slot: "cpu", Job: "wait-room", Code: "missing_variant", Opportunity: true},
 			},
 		},
 	}
@@ -69,8 +72,11 @@ func TestStatusDocument(t *testing.T) {
 	n := s.Numbers
 	// cuda:1 on m1: idle since wait-room began waiting, 3 h ago. m2's cpu slot
 	// is legitimate; m2's last job ended before wait-nas began waiting 1 h ago.
-	if n.IdleWhileWaitingDefectSlotHours != 3 || n.IdleWhileWaitingLegitimateSlotHours != 1 || n.UnreasonedPins != 1 {
+	if n.IdleWhileWaitingDefectSlotHours != 3 || n.IdleWhileWaitingLegitimateSlotHours != 1 || n.IdleWhileWaitingOpportunitySlotHours != 3 || n.UnreasonedPins != 1 {
 		t.Errorf("numbers = %+v", n)
+	}
+	if i := slices.IndexFunc(s.Jobs, func(j contract.CompactJob) bool { return j.ID == "wait-room" }); i < 0 || len(s.Jobs[i].VariantAdvice) != 1 {
+		t.Errorf("missing wait-room advice in %+v", s.Jobs)
 	}
 	// 3 devices over 72 h = 216 device-hours; production used 2; others 1.
 	if want := 1.0 / 214; math.Abs(n.GPUBusyShare-want) > 1e-9 {
@@ -161,7 +167,7 @@ func TestStatusQueries(t *testing.T) {
 	}
 	idle := get("?sections=idle")
 	slots := idle["idle"].(map[string]any)["slots"].([]any)
-	if len(slots) != 2 || slots[0].(map[string]any)["hours"] != float64(3) {
+	if len(slots) != 3 || slots[0].(map[string]any)["hours"] != float64(3) || slots[2].(map[string]any)["opportunity"] != true {
 		t.Errorf("idle slots = %v", slots)
 	}
 	rows := func(m map[string]any) int {

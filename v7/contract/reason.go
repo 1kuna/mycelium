@@ -61,13 +61,14 @@ func ReasonOwner(code string) (Owner, bool) {
 // non-terminal job, produced by the planner (or by core for paused and
 // needs_you), rendered as Hold.
 type Reason struct {
-	Code    string     `json:"code"`
-	Owner   Owner      `json:"owner"`
-	Clears  string     `json:"clears"`            // the clearing condition, one plain sentence
-	By      *time.Time `json:"by,omitempty"`      // required when Owner is mycelium
-	Machine string     `json:"machine,omitempty"` // where the job is nearest to starting; "" = everywhere
-	Next    string     `json:"next"`              // the owner's next action
-	Detail  string     `json:"detail,omitempty"`
+	Code          string     `json:"code"`
+	Owner         Owner      `json:"owner"`
+	Clears        string     `json:"clears"`            // the clearing condition, one plain sentence
+	By            *time.Time `json:"by,omitempty"`      // required when Owner is mycelium
+	Machine       string     `json:"machine,omitempty"` // where the job is nearest to starting; "" = everywhere
+	Next          string     `json:"next"`              // the owner's next action
+	Detail        string     `json:"detail,omitempty"`
+	VariantAdvice []string   `json:"variant_advice,omitempty"`
 }
 
 // Validate is the never-stuck invariant for one reason.

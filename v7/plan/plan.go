@@ -33,7 +33,7 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 		p.place(j)
 	}
 	p.settle()
-	p.out.Idle = p.idle()
+	p.out.Idle = p.idle(p.advise())
 	return p.out
 }
 

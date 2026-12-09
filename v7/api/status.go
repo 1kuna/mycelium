@@ -114,6 +114,7 @@ func compactJob(v contract.View, j contract.Job) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
 		Class: class(j.Spec), State: j.State, Attempt: j.Attempt, Machine: j.Machine,
+		VariantAdvice: j.VariantAdvice,
 	}
 	switch {
 	case j.State.Terminal():
@@ -187,6 +188,9 @@ func headline(v contract.View, s contract.CompactStatus) string {
 	}
 	for _, j := range v.Jobs {
 		if j.State == contract.StateQueued {
+			if len(j.VariantAdvice) > 0 {
+				return "attention: unused capacity for job " + j.ID + "; next: " + j.VariantAdvice[0]
+			}
 			if text, next, owner := reasonOf(v, j); owner != "" && owner != contract.OwnerMycelium {
 				return "attention: job " + j.ID + " " + text + "; next: " + next
 			}
@@ -229,9 +233,12 @@ const busyWindow = 72 * time.Hour
 func numbers(v contract.View) contract.FleetNumbers {
 	var n contract.FleetNumbers
 	for _, s := range idleSpells(v) {
-		if s.defect {
+		switch {
+		case s.defect:
 			n.IdleWhileWaitingDefectSlotHours += s.hours
-		} else {
+		case s.opportunity:
+			n.IdleWhileWaitingOpportunitySlotHours += s.hours
+		default:
 			n.IdleWhileWaitingLegitimateSlotHours += s.hours
 		}
 	}
@@ -256,12 +263,14 @@ type spell struct {
 	start         time.Time
 	hours         float64
 	defect        bool
+	opportunity   bool
 }
 
 // idleSpells measures each slot the latest plan lists idle beside a ready
 // job: the spell began when both were true, the later of the job starting
 // to wait and the slot's last attempt ending. A slot listed for several
-// jobs counts once, as a defect if any listing is one.
+// jobs counts once. A defect takes precedence over an authoring opportunity,
+// which takes precedence over a legitimate hold.
 func idleSpells(v contract.View) []spell {
 	byID := map[string]contract.Job{}
 	for _, j := range v.Jobs {
@@ -278,13 +287,15 @@ func idleSpells(v contract.View) []spell {
 		hours := max(0, v.At.Sub(start).Hours())
 		i := slices.IndexFunc(out, func(o spell) bool { return o.machine == s.Machine && o.slot == s.Slot })
 		if i < 0 {
-			out = append(out, spell{machine: s.Machine, slot: s.Slot, start: start, hours: hours, defect: !s.Legitimate})
+			out = append(out, spell{machine: s.Machine, slot: s.Slot, start: start, hours: hours,
+				defect: !s.Legitimate && !s.Opportunity, opportunity: s.Opportunity})
 			continue
 		}
 		if hours > out[i].hours {
 			out[i].hours, out[i].start = hours, start
 		}
-		out[i].defect = out[i].defect || !s.Legitimate
+		out[i].defect = out[i].defect || !s.Legitimate && !s.Opportunity
+		out[i].opportunity = out[i].opportunity || s.Opportunity
 	}
 	return out
 }
@@ -486,13 +497,14 @@ type idleSection struct {
 }
 
 type idleSlot struct {
-	Machine    string    `json:"machine"`
-	Slot       string    `json:"slot"`
-	Job        string    `json:"job"`
-	Code       string    `json:"code"`
-	Legitimate bool      `json:"legitimate"`
-	Since      time.Time `json:"since"`
-	Hours      float64   `json:"hours"`
+	Machine     string    `json:"machine"`
+	Slot        string    `json:"slot"`
+	Job         string    `json:"job"`
+	Code        string    `json:"code"`
+	Legitimate  bool      `json:"legitimate"`
+	Opportunity bool      `json:"opportunity,omitempty"`
+	Since       time.Time `json:"since"`
+	Hours       float64   `json:"hours"`
 }
 
 // jobsPage describes the rows a status read returned (r6.77's
@@ -552,7 +564,8 @@ func idleOf(v contract.View) *idleSection {
 	out := &idleSection{Slots: []idleSlot{}}
 	for _, s := range v.Plan.Idle {
 		i := slices.IndexFunc(spells, func(p spell) bool { return p.machine == s.Machine && p.slot == s.Slot })
-		out.Slots = append(out.Slots, idleSlot{Machine: s.Machine, Slot: s.Slot, Job: s.Job, Code: s.Code, Legitimate: s.Legitimate, Since: spells[i].start, Hours: spells[i].hours})
+		out.Slots = append(out.Slots, idleSlot{Machine: s.Machine, Slot: s.Slot, Job: s.Job, Code: s.Code,
+			Legitimate: s.Legitimate, Opportunity: s.Opportunity, Since: spells[i].start, Hours: spells[i].hours})
 	}
 	return out
 }

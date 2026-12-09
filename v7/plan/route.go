@@ -85,11 +85,14 @@ func (p *pass) routes(j *job) []*route {
 
 func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 	v := &j.v.Variants[vi]
-	r := &route{j: j, m: m, vi: vi, v: v}
+	return p.evaluateVariant(j, vi, m, v, p.estimate(j, vi, m))
+}
+
+func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
+	r := &route{j: j, m: m, vi: vi, v: v, est: e}
 	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
 		return r
 	}
-	r.est = p.estimate(j, vi, m)
 	r.host = clampBytes(r.est.PeakHost)
 	r.cores = r.est.Cores
 	if r.cores <= 0 {
@@ -179,15 +182,7 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 func (p *pass) fenceOf(r *route, g gone) *fence {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	refusing := func() *fence {
-		for _, f := range m.fences {
-			if f.head.rank.compare(r.j.rank) < 0 && !f.admits(r, start) {
-				return f
-			}
-		}
-		return nil
-	}
-	first := refusing()
+	first := r.refusingFence(start)
 	if first == nil || r.v.Cards == 0 {
 		return first
 	}
@@ -197,12 +192,21 @@ func (p *pass) fenceOf(r *route, g gone) *fence {
 			continue
 		}
 		r.devices = []string{d.d.ID}
-		if refusing() == nil {
+		if r.refusingFence(start) == nil {
 			return nil
 		}
 	}
 	r.devices = tried
 	return first
+}
+
+func (r *route) refusingFence(start time.Time) *fence {
+	for _, f := range r.m.fences {
+		if f.head.rank.compare(r.j.rank) < 0 && !f.admits(r, start) {
+			return f
+		}
+	}
+	return nil
 }
 
 // uncontestedFirst orders cards so the ones fewer higher-ranked heads here
@@ -285,6 +289,7 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 	case v.Cards > 0:
 		e.PeakCard = contract.WholeCard
 	}
+	e.DeclaredHost = e.PeakHost > 0
 	if !contract.Prepared(*v, m.v.Ready) {
 		e.Setup = contract.Unknown
 	}

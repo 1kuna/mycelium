@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -624,5 +625,96 @@ func TestBackfillTriesEveryCardBeforeWaiting(t *testing.T) {
 	}
 	if s := startOf(p, "low"); s == nil || len(s.Devices) != 1 || s.Devices[0] != "cuda:1" || len(p.Stops) != 0 {
 		t.Fatalf("low %+v (%+v), stops %+v", s, p.Reasons["low"], p.Stops)
+	}
+}
+
+// A head behind a fence on one host must still reserve the room it is
+// waiting for on another. Backfill may use only the surplus there.
+func TestFenceLeavesOtherRouteAvailableToNextHead(t *testing.T) {
+	a, b := node("a", 8, 32), node("b", 8, 32)
+	busyA, busyB := cpuJob("busy-a", 6, 4), cpuJob("busy-b", 6, 4)
+	run(&a, &busyA, t0.Add(-time.Minute))
+	run(&b, &busyB, t0.Add(-time.Minute))
+	first := cpuJob("first", 8, 4)
+	first.Allowed = []string{"a"}
+	first.Queued = t0.Add(-3 * time.Hour)
+	second := cpuJob("second", 7, 4)
+	second.Queued = t0.Add(-2 * time.Hour)
+	backfill := cpuJob("backfill", 1, 4)
+	backfill.Allowed = []string{"b"}
+	excess := cpuJob("excess", 1, 4)
+	excess.Allowed = []string{"b"}
+	excess.Queued = t0
+	p := planChecked(t, snapshot([]contract.MachineView{a, b}, busyA, busyB, first, second, backfill, excess))
+	if r := p.Reasons["second"]; r.Code != contract.ReasonWaitingForRoom || r.Machine != "b" {
+		t.Errorf("second reason = %+v, want its own fence on b", r)
+	}
+	if s := startOf(p, "backfill"); s == nil || s.Machine != "b" {
+		t.Errorf("surplus backfill = %+v, want a start on b", s)
+	}
+	if s := startOf(p, "excess"); s != nil {
+		t.Errorf("backfill borrowed the second head's room: %+v", s)
+	}
+}
+
+func TestIdleVariantAdviceUsesOnlyAvailableCompatibleRoom(t *testing.T) {
+	a := node("cuda", 8, 64, card{"cuda:0", "cuda", 32})
+	b := node("xpu", 8, 32, card{"xpu:0", "xpu", 16}, card{"xpu:1", "xpu", 16})
+	offline := node("offline", 8, 32, card{"xpu:0", "xpu", 16})
+	offline.Fresh = false
+	busy := cardJob("busy", "cuda", 1, 1, 4, 8)
+	run(&a, &busy, t0.Add(-time.Minute), "cuda:0")
+	j := cardJob("j", "cuda", 1, 1, 4, 8)
+	p := planChecked(t, snapshot([]contract.MachineView{a, b, offline}, busy, j))
+	r := p.Reasons[j.ID]
+	if r.Code != contract.ReasonWaitingForRoom || !slices.Contains(r.VariantAdvice, "1 machine has unused capacity. Add and test a variant targeting xpu.") {
+		t.Fatalf("wait with alternate backend: %+v", r)
+	}
+	var cards []string
+	for _, slot := range p.Idle {
+		if slot.Opportunity && !slot.Legitimate && slot.Code == missingVariant && slot.Slot != "cpu" {
+			if slot.Machine != "xpu" {
+				t.Fatalf("opportunity on unavailable machine: %+v", slot)
+			}
+			cards = append(cards, slot.Slot)
+		}
+	}
+	if !slices.Equal(cards, []string{"xpu:0", "xpu:1"}) {
+		t.Fatalf("idle XPU cards = %v", cards)
+	}
+	j.ResumeTargets = []contract.ExecutionTarget{j.Variants[0].Target}
+	p = planChecked(t, snapshot([]contract.MachineView{a, b, offline}, busy, j))
+	if got := p.Reasons[j.ID].VariantAdvice; len(got) != 0 {
+		t.Fatalf("checkpoint vetoed the advertised routes: %v", got)
+	}
+}
+
+func TestIdleAdviceDistinguishesJobPinAndMemoryFromPolicyAndLearning(t *testing.T) {
+	a, b := node("a", 4, 32), node("b", 4, 16)
+	a.Off = "maintenance"
+	pinned := cpuJob("pinned", 2, 4)
+	pinned.Allowed = []string{"a"}
+	large := cpuJob("large", 2, 20)
+	s := snapshot([]contract.MachineView{a, b}, pinned, large)
+	p := planChecked(t, s)
+	for id, code := range map[string]string{"pinned": restrictivePin, "large": declaredMemory} {
+		if len(p.Reasons[id].VariantAdvice) != 1 {
+			t.Errorf("%s lacks %s advice: %+v", id, code, p.Reasons[id])
+		}
+	}
+	s.Policy.Allow = map[string][]string{"p": {"a"}}
+	p = planChecked(t, s)
+	if got := p.Reasons[pinned.ID].VariantAdvice; len(got) != 0 {
+		t.Fatalf("relaxing job pin would not bypass policy: %v", got)
+	}
+	s.Policy.Allow = nil
+	known(&large, "b", 0, time.Minute, time.Second, 1)
+	e := large.Estimates[contract.RouteKey{Machine: "b"}]
+	e.PeakHost = 20 * gb // even a learned peak equal to the declaration is learned
+	large.Estimates[contract.RouteKey{Machine: "b"}] = e
+	s.Jobs[1] = large
+	p = planChecked(t, s)
+	if got := p.Reasons[large.ID].VariantAdvice; len(got) != 0 {
+		t.Fatalf("changing a declaration cannot shrink a learned peak: %v", got)
 	}
 }

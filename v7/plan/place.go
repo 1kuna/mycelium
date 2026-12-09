@@ -44,11 +44,14 @@ func (p *pass) place(j *job) {
 		return
 	}
 	open := gateShared(routes)
-	var now, wait []*route
+	var now, wait, fenced []*route
 	for _, r := range open {
-		if r.startable() {
+		switch {
+		case r.fence != nil:
+			fenced = append(fenced, r)
+		case r.startable():
 			now = append(now, r)
-		} else {
+		default:
 			wait = append(wait, r)
 		}
 	}
@@ -70,19 +73,25 @@ func (p *pass) place(j *job) {
 	}
 	if len(wait) > 0 {
 		b, _ := p.best(wait)
-		if f := b.fence; f != nil {
-			by := p.soon(b.m)
-			if f.known && f.dur != contract.Unknown {
-				by = f.until.Add(f.dur)
-			}
-			p.out.Reasons[id] = p.reason(contract.ReasonBehindHigher, b.m.v.ID, &by, "behind "+f.head.v.ID)
-			return
-		}
 		until, g := b.start, endedBy(b.start)
 		if !b.known {
 			until, g = p.soon(b.m), b.m.awaited(b)
 		}
 		p.head(j, b, contract.ReasonWaitingForRoom, until, b.known, g, short(b))
+		return
+	}
+	if len(fenced) > 0 {
+		b, _ := p.best(fenced)
+		f := b.fence
+		by := p.soon(b.m)
+		if f.known && f.dur != contract.Unknown {
+			by = f.until.Add(f.dur)
+		}
+		detail := "behind " + f.head.v.ID
+		if !b.fits {
+			detail += ". Also waiting for " + short(b)
+		}
+		p.out.Reasons[id] = p.reason(contract.ReasonBehindHigher, b.m.v.ID, &by, detail)
 		return
 	}
 	var nearest *contract.Reason

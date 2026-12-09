@@ -53,9 +53,10 @@ type Job struct {
 	Spec     Spec     `json:"spec"`
 	Revision uint64   `json:"revision"`
 
-	Reason         string `json:"reason,omitempty"`
-	DiagnosticCode string `json:"diagnostic_code,omitempty"`
-	Hold           *Hold  `json:"hold,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	VariantAdvice  []string `json:"variant_advice,omitempty"`
+	DiagnosticCode string   `json:"diagnostic_code,omitempty"`
+	Hold           *Hold    `json:"hold,omitempty"`
 
 	Queued       time.Time `json:"queued"`
 	WaitingSince time.Time `json:"waiting_since"`
@@ -336,12 +337,13 @@ type WaitReply struct {
 }
 
 type WaitState struct {
-	ID        string     `json:"id"`
-	State     JobState   `json:"state"`
-	Reason    string     `json:"reason,omitempty"`
-	Revision  uint64     `json:"revision"`
-	Spec      *WaitSpec  `json:"spec,omitempty"`
-	StartedAt *time.Time `json:"started_at,omitempty"`
+	ID            string     `json:"id"`
+	State         JobState   `json:"state"`
+	Reason        string     `json:"reason,omitempty"`
+	VariantAdvice []string   `json:"variant_advice,omitempty"`
+	Revision      uint64     `json:"revision"`
+	Spec          *WaitSpec  `json:"spec,omitempty"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
 }
 
 type WaitSpec struct {
@@ -427,10 +429,11 @@ type CompactStatus struct {
 
 // FleetNumbers are MY-52's three numbers, live.
 type FleetNumbers struct {
-	IdleWhileWaitingDefectSlotHours     float64 `json:"idle_while_waiting_defect_slot_hours"`
-	IdleWhileWaitingLegitimateSlotHours float64 `json:"idle_while_waiting_legitimate_slot_hours"`
-	UnreasonedPins                      int     `json:"unreasoned_pins"`
-	GPUBusyShare                        float64 `json:"gpu_busy_share"`
+	IdleWhileWaitingDefectSlotHours      float64 `json:"idle_while_waiting_defect_slot_hours"`
+	IdleWhileWaitingLegitimateSlotHours  float64 `json:"idle_while_waiting_legitimate_slot_hours"`
+	IdleWhileWaitingOpportunitySlotHours float64 `json:"idle_while_waiting_opportunity_slot_hours"`
+	UnreasonedPins                       int     `json:"unreasoned_pins"`
+	GPUBusyShare                         float64 `json:"gpu_busy_share"`
 }
 
 type CompactJob struct {
@@ -445,6 +448,7 @@ type CompactJob struct {
 	Since         *time.Time `json:"since,omitempty"`
 	Reason        string     `json:"reason,omitempty"`
 	Next          string     `json:"next,omitempty"`
+	VariantAdvice []string   `json:"variant_advice,omitempty"`
 }
 
 type CompactMachine struct {

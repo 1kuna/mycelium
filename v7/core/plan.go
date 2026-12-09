@@ -218,10 +218,14 @@ func coreReason(j *store.Job) *contract.Reason {
 			Next: "fix the job, then myce resume " + j.ID, Detail: j.NeedsYou}
 	case j.State == contract.StatePaused:
 		next := "myce resume " + j.ID
+		var detail string
 		if j.Pause != nil && j.Pause.Parent != "" {
 			next = "myce resume " + j.Pause.Parent
 		}
-		return &contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou, Clears: "the job is resumed", Next: next}
+		if j.Pause != nil {
+			detail = j.Pause.Reason
+		}
+		return &contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou, Clears: "the job is resumed", Next: next, Detail: detail}
 	}
 	return nil
 }

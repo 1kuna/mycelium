@@ -8,8 +8,9 @@ import (
 // card or a machine's CPU pool) with room for a ready job that doesn't start
 // there, under the code that blocks that job on that machine. It is
 // legitimate only under another owner's reason, or a Mycelium reason still
-// inside its By. Machines without a fresh reading have no known room.
-func (p *pass) idle() []contract.IdleSlot {
+// inside its By. An authoring opportunity can use a slot under a legitimate
+// hold, while a scheduler defect remains visible. Stale readings prove no room.
+func (p *pass) idle(opportunities map[*machine]map[string]contract.IdleSlot) []contract.IdleSlot {
 	var out []contract.IdleSlot
 	for _, m := range p.machines {
 		if m.block != nil && m.block.Code == contract.ReasonMachineSilent {
@@ -17,10 +18,10 @@ func (p *pass) idle() []contract.IdleSlot {
 		}
 		for _, d := range m.devices {
 			if d.off == "" && d.d.Platform != "cpu" {
-				out = p.slot(out, m, d)
+				out = p.slot(out, m, d, opportunities[m][d.d.ID])
 			}
 		}
-		out = p.slot(out, m, nil)
+		out = p.slot(out, m, nil, opportunities[m]["cpu"])
 	}
 	return out
 }
@@ -28,7 +29,7 @@ func (p *pass) idle() []contract.IdleSlot {
 // slot lists one slot against the highest-ranked ready job that could use
 // it: a card job whose card E fits that card, or a CPU job whose cores and
 // RAM E fit the machine now.
-func (p *pass) slot(out []contract.IdleSlot, m *machine, d *device) []contract.IdleSlot {
+func (p *pass) slot(out []contract.IdleSlot, m *machine, d *device, opportunity contract.IdleSlot) []contract.IdleSlot {
 	for _, j := range p.order {
 		if j.started != nil || j.v.Reason != nil || !j.v.Ready {
 			continue
@@ -48,8 +49,14 @@ func (p *pass) slot(out []contract.IdleSlot, m *machine, d *device) []contract.I
 				name = d.d.ID
 			}
 			legit := r.Owner != contract.OwnerMycelium || r.By != nil && r.By.After(p.now)
+			if legit && opportunity.Opportunity {
+				return append(out, opportunity)
+			}
 			return append(out, contract.IdleSlot{Machine: m.v.ID, Slot: name, Job: j.v.ID, Code: r.Code, Legitimate: legit})
 		}
+	}
+	if opportunity.Opportunity {
+		return append(out, opportunity)
 	}
 	return out
 }

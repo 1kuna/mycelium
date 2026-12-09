@@ -48,11 +48,11 @@ func statusLine(j contract.Job) string {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
 	head := clauses(" on ", clauses(" · ", displayState(j.State), attempt), j.Machine)
-	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)))
+	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)), strings.Join(j.VariantAdvice, " "))
 }
 
 func waitLine(s contract.WaitState) string {
-	return s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason})
+	return s.ID + " " + statusLine(contract.Job{ID: s.ID, State: s.State, Reason: s.Reason, VariantAdvice: s.VariantAdvice})
 }
 
 // fleetSummary is the fleet's state, its counts and the first thing that
@@ -71,6 +71,11 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 	}
 	if d := s.Numbers.IdleWhileWaitingDefectSlotHours; d > 0 {
 		attention(fmt.Sprintf("idle while waiting: %.1f slot-hours with no legitimate reason", d), "myce status --sections idle")
+	}
+	for _, j := range s.Jobs {
+		if len(j.VariantAdvice) > 0 {
+			attention("unused capacity for job "+j.ID+" waiting in "+j.Project, j.VariantAdvice[0])
+		}
 	}
 	for _, j := range append(slices.Clone(s.Jobs), s.Paused...) {
 		if j.Next != "" {

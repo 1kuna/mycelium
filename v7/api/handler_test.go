@@ -471,8 +471,9 @@ func TestEveryJobFieldSatisfiesPinnedSchemas(t *testing.T) {
 	whole := true
 	j := contract.Job{
 		ID: id, State: contract.StateFailed, Revision: 4, Reason: "exit 3", DiagnosticCode: "command_exit",
-		Hold:   &contract.Hold{Kind: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Reason: "upstream", Clears: "the producer finishes", By: &at, Next: "wait", Detail: "d", Scope: "m1"},
-		Queued: at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
+		VariantAdvice: []string{"test another variant"},
+		Hold:          &contract.Hold{Kind: contract.ReasonUpstream, Owner: contract.OwnerMycelium, Reason: "upstream", Clears: "the producer finishes", By: &at, Next: "wait", Detail: "d", Scope: "m1"},
+		Queued:        at, WaitingSince: at, Front: 1, Attempt: 2, Starts: 2, Losses: 1, InfrastructureRetries: 1, PreemptionCount: 1,
 		Machine: "m1", Session: "s1", AllocatedDevices: []string{"cuda:0"}, AssignedAt: &at, StartedAt: &at, FinishedAt: &at, CancelledAt: &at,
 		StartLatencySeconds: 1.5, Progress: gen, ReleaseConfirmed: true, ExitCode: &code, DeviceExclusive: &whole,
 		Extension: &contract.ExtensionSelection{Name: "x", Version: "1", Digest: strings.Repeat("b", 64)},
