@@ -1,8 +1,10 @@
 // Package worker is the one worker loop per machine and the move path
 // (docs/v7/spec.md P5, design-proposal.md "Moving work").
 //
-// The loop probes the machine, checks in every Period and on any change, and
-// carries out each directive exactly once per AttemptRef. Each attempt has
+// The loop checks in every Period and on any change, and carries out each
+// directive exactly once per AttemptRef. A sampler beside it probes the
+// machine; each check-in carries the newest finished sample, so a slow probe
+// never delays the check-in that proves the machine is alive. Each attempt has
 // one goroutine that owns its life: stage, prepare, run, finish, clean. The
 // loop only asks it to stop, freeze, thaw or let go.
 package worker
@@ -14,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -93,8 +96,9 @@ type worker struct {
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
 	wg  sync.WaitGroup
 
-	wake    chan struct{}
-	logWake chan struct{} // a check-in got through: send the next log chunks
+	wake       chan struct{}
+	sampleWake chan struct{} // a host signal: sample now
+	logWake    chan struct{} // a check-in got through: send the next log chunks
 	// bound closes when a check-in from this session has got through, so the
 	// queue holds this machine's attempts under it: the first one rebinds
 	// what a previous worker process left. Nothing reports an attempt under
@@ -130,21 +134,33 @@ func newWorker(cfg Config) (*worker, error) {
 		return nil, err
 	}
 	return &worker{
-		cfg:      cfg,
-		clock:    cfg.Clock,
-		session:  hex.EncodeToString(id[:]),
-		environ:  os.Environ(),
-		wake:     make(chan struct{}, 1),
-		logWake:  make(chan struct{}, 1),
-		bound:    make(chan struct{}),
-		attempts: map[contract.AttemptRef]*attempt{},
-		period:   firstPeriod,
+		cfg:        cfg,
+		clock:      cfg.Clock,
+		session:    hex.EncodeToString(id[:]),
+		environ:    os.Environ(),
+		wake:       make(chan struct{}, 1),
+		sampleWake: make(chan struct{}, 1),
+		logWake:    make(chan struct{}, 1),
+		bound:      make(chan struct{}),
+		attempts:   map[contract.AttemptRef]*attempt{},
+		period:     firstPeriod,
 	}, nil
 }
 
 func (w *worker) run(ctx context.Context) error {
 	if err := w.start(ctx); err != nil {
 		return err
+	}
+	sampling, stopSampling := context.WithCancel(ctx)
+	defer stopSampling()
+	first := make(chan struct{})
+	go w.sampleLoop(sampling, first)
+	// The first check-in carries a sample: the queue plans on it.
+	select {
+	case <-first:
+	case <-ctx.Done():
+		w.wg.Wait()
+		return nil
 	}
 	signals := w.cfg.Prober.Signals()
 	for {
@@ -165,6 +181,41 @@ func (w *worker) run(ctx context.Context) error {
 		case <-w.clock.After(w.currentPeriod()):
 		case s := <-signals:
 			w.signal(ctx, s)
+			select {
+			case w.sampleWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+// sampleLoop takes a sample every check-in period and on each host signal,
+// apart from the check-ins. A probe can block for as long as its own
+// timeout: nvidia-smi waits on the driver while a large unified-memory
+// model load holds it (#2928). Check-ins meanwhile carry the last finished
+// sample, and the machine stays alive to the queue. first closes after the
+// first sample.
+func (w *worker) sampleLoop(ctx context.Context, first chan<- struct{}) {
+	for {
+		w.mu.Lock()
+		asleep := w.asleep
+		w.mu.Unlock()
+		if !asleep {
+			began := w.clock.Now()
+			w.observe(ctx)
+			if took, period := w.clock.Now().Sub(began), w.currentPeriod(); took > period {
+				log.Printf("worker: sample took %s, longer than the %s check-in period; check-ins carried the previous sample", took.Round(time.Millisecond), period)
+			}
+			if first != nil {
+				close(first)
+				first = nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.sampleWake:
+		case <-w.clock.After(w.currentPeriod()):
 		}
 	}
 }
@@ -243,7 +294,7 @@ func (w *worker) currentPeriod() time.Duration {
 	return w.period
 }
 
-// cycle is one sample and one check-in. Offline, it keeps every attempt
+// cycle is one check-in with the newest sample. Offline, it keeps every attempt
 // running, starts nothing (there are no directives), and leaves logs and
 // results buffered for the next check-in that gets through.
 func (w *worker) cycle(ctx context.Context) {
@@ -253,7 +304,6 @@ func (w *worker) cycle(ctx context.Context) {
 	if asleep {
 		return
 	}
-	w.observe(ctx)
 	c := w.checkin()
 	reply, err := w.cfg.API.Checkin(ctx, c)
 	if err != nil {
@@ -405,8 +455,20 @@ func (w *worker) observe(ctx context.Context) {
 			a.reading = r
 		}
 	}
+	before := w.phasesLocked()
 	w.ownerRule(s)
 	w.memoryRule(s)
+	if !maps.Equal(before, w.phasesLocked()) {
+		w.poke() // report a freeze, thaw or stop now, not at the next period
+	}
+}
+
+func (w *worker) phasesLocked() map[contract.AttemptRef]contract.AttemptPhase {
+	out := make(map[contract.AttemptRef]contract.AttemptPhase, len(w.attempts))
+	for ref, a := range w.attempts {
+		out[ref] = a.phase
+	}
+	return out
 }
 
 func (w *worker) checkin() contract.Checkin {
@@ -525,7 +587,7 @@ func (w *worker) apply(reply contract.CheckinReply) {
 }
 
 // signal handles one host signal between check-ins. Owner return and wake
-// are seen by the next sample, which the loop takes at once.
+// are seen by the next sample, which the sampler takes at once.
 func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 	switch s {
 	case contract.SignalInventory:

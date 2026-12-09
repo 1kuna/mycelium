@@ -1370,3 +1370,46 @@ func TestJobSymlinksNeverLeadAWorkerReadOutside(t *testing.T) {
 		})
 	}
 }
+
+// A sample that blocks, as nvidia-smi does while a large unified-memory
+// model load holds the driver, never stops the check-ins that keep the
+// machine alive to the queue (#2928). They carry the last finished sample.
+func TestBlockedSampleKeepsCheckingIn(t *testing.T) {
+	h := newHarness(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, h.config()) }()
+	checkins := func() []contract.Checkin {
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		return slices.Clone(h.api.checkins)
+	}
+	waitFor := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for len(checkins()) < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("check-ins stopped at %d while the sample was blocked; want %d", len(checkins()), n)
+			}
+			h.clock.Advance(firstPeriod)
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitFor(1)
+	gate := make(chan struct{})
+	h.prober.mu.Lock()
+	h.prober.gate = gate
+	h.prober.mu.Unlock()
+	n := len(checkins())
+	waitFor(n + 8) // more silent periods than the queue's loss allowance
+	got := checkins()
+	if a, b := got[len(got)-2].Sample.At, got[len(got)-1].Sample.At; !a.Equal(b) || a.IsZero() {
+		t.Fatalf("check-ins carried samples at %v and %v; want the last finished one while the sampler is blocked", a, b)
+	}
+	close(gate)
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
