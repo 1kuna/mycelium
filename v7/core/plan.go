@@ -250,10 +250,11 @@ func (q *Queue) apply(p contract.Plan) error {
 			wj := w.job(j.ID)
 			wj.Attempt++
 			v := q.variants[st.Job][st.Variant]
+			kind := m.rec.Inventory.KindFor(v.Target)
 			a := &store.Attempt{
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
-				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, m.rec.Inventory.Kind), Target: v.Target.On(m.rec.Inventory.Kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-				Expected: st.Expected, MemorySources: st.MemorySources, UnifiedMemory: m.rec.Inventory.Kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
+				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
+				Expected: st.Expected, MemorySources: st.MemorySources, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning

@@ -10,7 +10,8 @@ import (
 const securityCapabilitiesAttribute = 0x00020009
 
 var userenv = windows.NewLazySystemDLL("userenv.dll")
-var deriveAppContainerSID = userenv.NewProc("DeriveAppContainerSidFromAppContainerName")
+var createAppContainer = userenv.NewProc("CreateAppContainerProfile")
+var deleteAppContainer = userenv.NewProc("DeleteAppContainerProfile")
 
 type securityCapabilities struct {
 	SID             *windows.SID
@@ -18,13 +19,15 @@ type securityCapabilities struct {
 	Count, Reserved uint32
 }
 
-func sandboxSID(id string) (*windows.SID, error) {
+func sandboxProfile(id string) (*windows.SID, func(), error) {
+	name := windows.StringToUTF16Ptr("Mycelium.Attempt." + id)
 	var sid *windows.SID
-	result, _, _ := deriveAppContainerSID.Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Mycelium.Attempt."+id))), uintptr(unsafe.Pointer(&sid)))
+	result, _, _ := createAppContainer.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(name)),
+		uintptr(unsafe.Pointer(name)), 0, 0, uintptr(unsafe.Pointer(&sid)))
 	if result != 0 {
-		return nil, windows.Errno(result)
+		return nil, nil, windows.Errno(result)
 	}
-	return sid, nil
+	return sid, func() { deleteAppContainer.Call(uintptr(unsafe.Pointer(name))) }, nil
 }
 
 func grantAttempt(path string, sid *windows.SID) error {

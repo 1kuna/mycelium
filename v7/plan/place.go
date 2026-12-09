@@ -209,7 +209,7 @@ func (p *pass) start(j *job, r *route, why string) {
 		expected[name] = uint64(n)
 		source := r.est.CardSource
 		switch {
-		case name == "ram":
+		case name == "ram" || name == r.guestRAM:
 			source = r.est.HostSource
 		case r.wholeDev:
 			source = contract.MemoryWhole

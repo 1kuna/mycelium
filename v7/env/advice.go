@@ -150,17 +150,19 @@ func freshness(m contract.MachineView) string {
 // offers: the machine is of the target's OS and architecture and has its
 // platform (every machine has cpu).
 func offers(m contract.MachineView, t contract.ExecutionTarget) bool {
-	return t.Matches(m.Inventory.Kind)
+	_, ok := m.Inventory.Lane(t)
+	return ok
 }
 
 // concrete fills a wildcard target from the machine.
 func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.ExecutionTarget {
-	return t.On(m.Inventory.Kind)
+	return t.On(m.Inventory.KindFor(t))
 }
 
 // fits applies the hard facts a machine can veto statically.
 func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, string) {
-	k := m.Inventory.Kind
+	lane, offers := m.Inventory.Lane(v.Target)
+	k := lane.Kind
 	var capacities []uint64
 	pin := "" // a pinned device, as the planner reads it (core: Variant.PinDevice)
 	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
@@ -181,10 +183,13 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 	switch {
 	case pin != "" && v.Target.Platform != "cpu" && len(capacities) == 0:
 		return false, "no usable device " + pin
-	case v.Target.OS != "" && v.Target.OS != k.OS || v.Target.Arch != "" && v.Target.Arch != k.Arch:
+	case !offers:
+		k = m.Inventory.Kind
 		return false, "variant targets " + v.Target.OS + "/" + v.Target.Arch + "; machine is " + k.OS + "/" + k.Arch
 	case v.Target.Platform != "cpu" && len(capacities) == 0:
 		return false, "no " + v.Target.Platform + " device"
+	case !lane.Allows(v):
+		return false, "execution target supports plain confined commands only"
 	case m.Off != "":
 		return false, "machine is off: " + m.Off
 	case m.Silent:
@@ -201,11 +206,11 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 		return false, fmt.Sprintf("needs %d cores; machine has %d", v.MinCPUCores, m.Inventory.LogicalCPUs)
 	}
 	for _, tool := range v.Tools {
-		if !slices.Contains(m.Inventory.Tools, tool) { // a machine reports only tools live jobs name
+		if !slices.Contains(lane.Tools, tool) { // a machine reports only tools live jobs name
 			return false, "no " + tool + " reported; machines look for a tool once a submitted job names it"
 		}
 	}
-	if v.Isolation == "sandboxed" && len(m.Inventory.Sandbox) == 0 {
+	if v.Isolation == "sandboxed" && len(lane.Sandbox) == 0 {
 		return false, "no sandbox on this machine"
 	}
 	return true, "eligible"

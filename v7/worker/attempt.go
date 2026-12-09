@@ -288,6 +288,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		command, sidecars = act.Command, act.Sidecars
 	}
 	spec := contract.ProcessSpec{
+		Target:      l.Variant.Target,
 		Ref:         a.ref,
 		Dirs:        a.dirs,
 		Command:     command,

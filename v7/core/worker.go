@@ -683,6 +683,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
 	if m := q.machines[a.Machine]; m != nil {
+		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
+			l.Variant.Target = a.Target
+		}
 		l.Interruption = q.interruption(m)
 	}
 	return l
@@ -728,7 +731,10 @@ func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Ca
 	j.Refused[machine]++
 	compatible := 0
 	for id, m := range q.machines {
-		if !slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool { return v.Target.Matches(m.rec.Inventory.Kind) }) {
+		if !slices.ContainsFunc(q.variants[j.ID], func(v contract.Variant) bool {
+			lane, ok := m.rec.Inventory.Lane(v.Target)
+			return ok && lane.Allows(v)
+		}) {
 			continue
 		}
 		if j.Refused[id] < 2 {

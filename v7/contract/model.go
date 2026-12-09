@@ -19,7 +19,7 @@ type AttemptRef struct {
 // MachineKind is what production approval and portability name (MY-51):
 // never a host.
 type MachineKind struct {
-	OS           string   `json:"os"`            // darwin | linux
+	OS           string   `json:"os"`            // darwin | linux | windows
 	Arch         string   `json:"arch"`          // arm64 | amd64
 	Platforms    []string `json:"platforms"`     // cpu plus any of cuda, xpu, metal, fake
 	MemoryLayout string   `json:"memory_layout"` // unified | discrete
@@ -44,19 +44,59 @@ func (t ExecutionTarget) On(k MachineKind) ExecutionTarget {
 
 // Inventory changes rarely: on boot, driver change or device fault.
 type Inventory struct {
-	Kind        MachineKind `json:"kind"`
-	LogicalCPUs int         `json:"logical_cpus"`
-	RAMBytes    uint64      `json:"ram_bytes"`
-	Devices     []Device    `json:"devices"`
-	Chassis     string      `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
-	Personal    bool        `json:"personal,omitempty"`
-	Fingerprint string      `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
-	Tools       []string    `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
-	Sandbox     []string    `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
-	Containment string      `json:"containment"`           // cgroup-v2 | none
-	Role        string      `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
-	SliceGB     float64     `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
-	SliceCores  float64     `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
+	Kind        MachineKind     `json:"kind"`
+	Lanes       []ExecutionLane `json:"lanes,omitempty"`
+	LogicalCPUs int             `json:"logical_cpus"`
+	RAMBytes    uint64          `json:"ram_bytes"`
+	Devices     []Device        `json:"devices"`
+	Chassis     string          `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
+	Personal    bool            `json:"personal,omitempty"`
+	Fingerprint string          `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
+	Tools       []string        `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
+	Sandbox     []string        `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
+	Containment string          `json:"containment"`           // cgroup-v2 | none
+	Role        string          `json:"role,omitempty"`        // installed role: node | services | interactive (MY-45, MY-62)
+	SliceGB     float64         `json:"slice_gb,omitempty"`    // interactive: the RAM it lends at most
+	SliceCores  float64         `json:"slice_cores,omitempty"` // interactive: the CPU cores it lends at most
+}
+
+// ExecutionLane qualifies targets under one machine's physical ledger.
+// A guest can have an additional RAM ceiling within the host's shared RAM.
+type ExecutionLane struct {
+	Kind          MachineKind `json:"kind"`
+	Tools         []string    `json:"tools,omitempty"`
+	Sandbox       []string    `json:"sandbox,omitempty"`
+	RAMPool       string      `json:"ram_pool,omitempty"`
+	ExclusiveGPU  bool        `json:"exclusive_gpu,omitempty"`
+	PlainCommands bool        `json:"plain_commands,omitempty"`
+}
+
+func (i Inventory) ExecutionLanes() []ExecutionLane {
+	if len(i.Lanes) != 0 {
+		return i.Lanes
+	}
+	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, Sandbox: i.Sandbox}}
+}
+
+func (i Inventory) Lane(t ExecutionTarget) (ExecutionLane, bool) {
+	for _, lane := range i.ExecutionLanes() {
+		if t.Matches(lane.Kind) {
+			return lane, true
+		}
+	}
+	return ExecutionLane{}, false
+}
+
+// KindFor keeps wildcard variants concrete in custody and learning.
+func (i Inventory) KindFor(t ExecutionTarget) MachineKind {
+	if lane, ok := i.Lane(t); ok {
+		return lane.Kind
+	}
+	return i.Kind
+}
+
+func (l ExecutionLane) Allows(v Variant) bool {
+	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }
 
 type Device struct {
@@ -231,6 +271,7 @@ type Variant struct {
 	Network        bool               `json:"network,omitempty"`
 	Isolation      string             `json:"isolation,omitempty"` // "" | sandboxed | ci | unsandboxed
 	Tools          []string           `json:"tools,omitempty"`
+	Sidecars       bool               `json:"sidecars,omitempty"`
 	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
 }
 

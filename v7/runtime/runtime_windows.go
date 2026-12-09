@@ -82,11 +82,17 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	id := make([]byte, 16)
 	rand.Read(id)
 	mark := hex.EncodeToString(id)
-	sid, err := sandboxSID(mark)
+	sid, removeProfile, err := sandboxProfile(mark)
 	if err != nil {
 		return nil, fmt.Errorf("derive isolated Windows identity: %w", err)
 	}
 	defer windows.FreeSid(sid)
+	started := false
+	defer func() {
+		if !started {
+			removeProfile()
+		}
+	}()
 	for _, name := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
 		if name == "" {
 			continue
@@ -131,7 +137,8 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if _, err := windows.ResumeThread(proc.Thread); err != nil {
 		return abort(fmt.Errorf("resume Windows command: %w", err))
 	}
-	go p.watch(proc.Process, output, s.Logs)
+	started = true
+	go p.watch(proc.Process, output, s.Logs, removeProfile)
 	return p, nil
 }
 
@@ -354,7 +361,7 @@ func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	return p.last, nil
 }
 
-func (p *windowsProcess) watch(process windows.Handle, output *os.File, logs io.Writer) {
+func (p *windowsProcess) watch(process windows.Handle, output *os.File, logs io.Writer, removeProfile func()) {
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
@@ -381,6 +388,7 @@ func (p *windowsProcess) watch(process windows.Handle, output *os.File, logs io.
 	windows.CloseHandle(p.job)
 	p.job = 0
 	p.mu.Unlock()
+	removeProfile()
 	close(p.finished)
 }
 
