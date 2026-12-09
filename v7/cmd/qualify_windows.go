@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"mycelium/v7/api"
 	"mycelium/v7/client"
@@ -132,7 +135,9 @@ func qualifyWindows(ctx context.Context, n contract.NodeConfig) (err error) {
 		<-done
 	}()
 
-	native := windowsTrialSpec("native", "windows", "cpu", "ping.exe", "-n", "25", "127.0.0.1")
+	native := windowsTrialSpec("native", "windows", "cpu", "powershell.exe", "-NoProfile", "-NonInteractive",
+		"-EncodedCommand", windowsScript(nativeTrial))
+	native.Outputs = map[string]string{"native.txt": "native.txt"}
 	cuda := windowsTrialSpec("wsl-cuda", "linux", "cuda", "/usr/bin/python3", "-I", "-c", cudaTrial)
 	cuda.Outputs = map[string]string{"cuda.txt": "cuda.txt"}
 	cuda.Needs.MemoryGB = 0.125
@@ -162,23 +167,70 @@ func qualifyWindows(ctx context.Context, n contract.NodeConfig) (err error) {
 			return fmt.Errorf("%s failed: %s", j.Spec.Name, j.Reason)
 		}
 	}
-	if a.StartedAt == nil || a.FinishedAt == nil || b.StartedAt == nil || b.FinishedAt == nil ||
-		d.StartedAt == nil || d.FinishedAt == nil || a.Machine != b.Machine || a.Machine != d.Machine ||
-		!a.StartedAt.Before(*b.FinishedAt) || !b.StartedAt.Before(*a.FinishedAt) {
+	nativeRun, err := readTrialInterval(ctx, c, root, a, "native.txt")
+	if err != nil {
+		return err
+	}
+	firstCUDA, err := readTrialInterval(ctx, c, root, b, "cuda.txt")
+	if err != nil {
+		return err
+	}
+	nextCUDA, err := readTrialInterval(ctx, c, root, d, "cuda.txt")
+	if err != nil {
+		return err
+	}
+	if a.Machine == "" || a.Machine != b.Machine || a.Machine != d.Machine || !nativeRun.overlaps(firstCUDA) {
 		return errors.New("The native and CUDA jobs did not overlap on one worker.")
 	}
 	if b.DeviceExclusive == nil || !*b.DeviceExclusive || d.DeviceExclusive == nil || !*d.DeviceExclusive ||
 		len(b.AllocatedDevices) != 1 || len(d.AllocatedDevices) != 1 || b.AllocatedDevices[0] != d.AllocatedDevices[0] ||
-		b.StartedAt.Before(*d.FinishedAt) && d.StartedAt.Before(*b.FinishedAt) {
+		firstCUDA.overlaps(nextCUDA) {
 		return errors.New("The queue did not demonstrate exclusive use of one CUDA device.")
-	}
-	for _, j := range []contract.Job{b, d} {
-		if _, ok := j.OutputRefs["cuda.txt"]; !ok {
-			return errors.New("The CUDA output did not return from the selected storage drive.")
-		}
 	}
 	return nil
 }
+
+type trialInterval struct{ start, end int64 }
+
+func (a trialInterval) overlaps(b trialInterval) bool {
+	return a.start < b.end && b.start < a.end
+}
+
+func readTrialInterval(ctx context.Context, c *client.Client, root string, job contract.Job, name string) (trialInterval, error) {
+	var interval trialInterval
+	ref, ok := job.OutputRefs[name]
+	if !ok {
+		return interval, fmt.Errorf("The %s output did not return from the selected storage drive.", job.Spec.Name)
+	}
+	path := filepath.Join(root, job.ID+"-"+name)
+	if err := c.Get(ctx, ref, path); err != nil {
+		return interval, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return interval, err
+	}
+	if _, err := fmt.Sscan(string(data), &interval.start, &interval.end); err != nil || interval.start >= interval.end {
+		return interval, fmt.Errorf("The %s job did not record a usable runtime interval.", job.Spec.Name)
+	}
+	return interval, nil
+}
+
+func windowsScript(script string) string {
+	var bytes []byte
+	for _, code := range utf16.Encode([]rune(script)) {
+		bytes = binary.LittleEndian.AppendUint16(bytes, code)
+	}
+	return base64.StdEncoding.EncodeToString(bytes)
+}
+
+const nativeTrial = `
+$ErrorActionPreference = 'Stop'
+$start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+Start-Sleep -Seconds 24
+$end = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+[IO.File]::WriteAllText('native.txt', "$start $end")
+`
 
 const cudaTrial = `
 import ctypes as c
@@ -198,6 +250,7 @@ check("cuInit", 0)
 check("cuDeviceGet", c.byref(device), 0)
 check("cuDevicePrimaryCtxRetain", c.byref(context), device)
 check("cuCtxSetCurrent", context)
+started = time.time_ns() // 10**6
 check("cuMemAlloc_v2", c.byref(memory), c.c_size_t(4096))
 check("cuMemsetD8_v2", memory, c.c_ubyte(42), c.c_size_t(4096))
 data = c.create_string_buffer(4096)
@@ -207,8 +260,9 @@ if data.raw != bytes([42]) * 4096:
 # Keep the device leased across queue check-ins to observe exclusion.
 time.sleep(6)
 check("cuMemFree_v2", memory)
+ended = time.time_ns() // 10**6
 with open("cuda.txt", "w") as out:
-    out.write("CUDA memory round-trip passed\n")
+    out.write(f"{started} {ended}\n")
 `
 
 func windowsTrialNode(root string) contract.NodeConfig {

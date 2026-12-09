@@ -175,10 +175,10 @@ func (pl *plan) prepare(ctx context.Context, receipts, dir, key string) (receipt
 	if err = os.RemoveAll(dir); err != nil { // an accepted receipt this run replaces
 		return receipt{}, err
 	}
-	if err = os.Rename(stage, dir); err != nil {
+	if err = localfs.RenameDurable(stage, dir); err != nil {
 		return receipt{}, err
 	}
-	return r, syncDir(receipts)
+	return r, nil
 }
 
 // lockWait bounds a wait behind another local preparation, so a hung holder

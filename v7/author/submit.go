@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Refusal is a local refusal with the CLI exit code r6.77 gave it:
@@ -475,19 +476,7 @@ func writeJSON(p string, v any) error {
 	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), p); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(p))
-}
-
-func syncDir(p string) error {
-	d, err := os.Open(p)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return localfs.RenameDurable(f.Name(), p)
 }
 
 // RecordJob writes the accepted job into an entry's receipt and drops its
