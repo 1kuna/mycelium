@@ -67,10 +67,6 @@ bounds; stalled transfers raise `TransferStalledError`. `APIError` keeps the
 HTTP status and body; error statuses are never retried, and unkeyed writes are
 never replayed.
 
-For several members of a shared queue, pass comma-separated origins as
-`MYCE_QUEUE` or the first argument
-([failover](../../docs/development.md#external-client-failover)).
-
 ## Installed queue authority
 
 `Client.from_installed()` uses the installation's credential and certificate

@@ -2,7 +2,6 @@ import base64
 import fcntl
 import http.client
 from datetime import datetime, timedelta, timezone
-import hashlib
 import io
 import json
 import os
