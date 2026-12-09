@@ -178,6 +178,9 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	}
 	const parents, pieces, finished = 80, 256, 240
 	s := spec("python", "piece.py")
+	// Keep the pieces queued while the synthetic workers check in. The test
+	// measures projecting and settling a partly finished fan-out under load.
+	s.Needs.Tools = []string{"fixture-tool"}
 	_, err = db.Write(func(tx *store.Tx) error {
 		for i := range parents {
 			p := &store.Job{ID: fmt.Sprintf("fan%03d", i), Spec: s, State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
