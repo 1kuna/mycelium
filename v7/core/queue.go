@@ -204,7 +204,11 @@ func claimStateRoot(dir, dbName string) error {
 
 func (q *Queue) load() error {
 	return q.db.Read(func(tx *store.Tx) error {
-		if err := tx.Jobs("live=1", nil, func(j *store.Job) error { q.jobs[j.ID] = j; return nil }); err != nil {
+		if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
+			j.MemoryRecipe = memoryRecipe(j.Spec)
+			q.jobs[j.ID] = j
+			return nil
+		}); err != nil {
 			return err
 		}
 		for id, j := range q.jobs {

@@ -56,6 +56,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	} else if a.StartedAt != nil {
 		o.Run = w.now.Sub(*a.StartedAt)
 	}
+	if len(o.Peaks) > 0 {
+		o.MemoryWork = memoryWork(j)
+	}
 	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = j.Checkpoint.SaveSeconds
 	}

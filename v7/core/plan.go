@@ -145,7 +145,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	s := j.Spec
 	v := contract.JobView{
 		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
-		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), Variants: q.variants[j.ID],
+		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
@@ -237,7 +237,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 		j.Estimates = map[contract.RouteKey]contract.Estimate{}
 		for vi, v := range j.Variants {
 			for _, m := range s.Machines {
-				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(j.ID, j.Work, v, m)
+				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(j.ID, j.Work, j.MemoryWork, v, m)
 			}
 		}
 	}

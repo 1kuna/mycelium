@@ -156,7 +156,7 @@ not a limit: an attempt may use more while the pool has room.
 
 | Source, in order | RAM | Card |
 |---|---|---|
-| learned | the largest clean peak among the last 20 accepted runs of this work on this platform family | the largest balanced device need, measured as the largest assigned card's peak times the number of assigned cards |
+| learned | the largest clean peak among the last 20 accepted runs of this recipe on this platform family | the largest balanced device need, measured as the largest assigned card's peak times the number of assigned cards |
 | after a failed run that went over E, or a kernel kill | 2 × max(peak, E), capped at this machine's reach; past reach, the machine is too small | the same, capped at the largest balanced footprint the compatible cards can hold |
 | first run | the typed size (on a unified machine, host + device), then the family's median first-run peak, then the pool's reach | **each assigned card whole** |
 
@@ -294,11 +294,21 @@ If RAM truly runs out, the kernel decides.
 
 ### 2.7 Learning (R5)
 
+- The window key is the frozen execution recipe, effective variant
+  (OS, architecture, backend and card count), memory layout and pool.
+  The recipe digest covers the project, command, arguments, working
+  directory, command environment, sidecars, locked environment or
+  registered extension, and staged input identities, including source,
+  shared inputs, model snapshots and resolved dependency files. Fan-out
+  pieces use their own command and inputs. A different recipe starts with
+  the first-run rule. Size hints, submission keys and job IDs leave the
+  recipe unchanged.
 - **Over E is a fact of the run**: high-water > E. The worker sets it at
   exit for each pool the attempt has an E on, whether or not the attempt
   was stopped.
 - An accepted run with every counter read adds its peak to the window,
-  whether or not it went over E. That peak is what the work needs.
+  whether or not it went over E. It clears an older raise for that
+  window, and E returns to the maximum of its clean peaks.
 - A run that didn't succeed and went over E on a pool, or that the kernel
   killed, raises that pool's E to 2 × max(peak, E), capped at reach.
   - This now covers cards: if a job overshoots its card E and the run
@@ -311,6 +321,11 @@ If RAM truly runs out, the kernel decides.
   A raise is capped at each machine's reach only if that gives the retry
   more room than the failed run. Otherwise the doubled E stands and the
   machine is "too small" (#2934).
+
+RAM reach is free RAM plus reported attempt footprints, less the reserve,
+bounded by capacity less the reserve and owners' peak. The cap is
+recomputed as reach changes. A clean run of another recipe leaves this
+recipe's raise in place.
 
 ### 2.8 Readings: who, when, missing, slow
 

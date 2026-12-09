@@ -66,6 +66,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if err := q.statAll(ctx, "files", false, stored(spec)); err != nil {
 		return contract.Job{}, err
 	}
+	jobs := prepareJobs(spec, fp, r.NotifyTarget)
 
 	for {
 		rows, err := q.producerRows(spec.After)
@@ -93,7 +94,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 					return err
 				}
 			}
-			j := q.newJob(w, spec, fp, r.NotifyTarget)
+			j := q.createJobs(w, jobs)
 			id = j.ID
 			if spec.SubmissionKey != "" {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
@@ -286,11 +287,10 @@ func reupload(field string) error {
 		Message: "a named file was removed by retention or is being removed; upload it again and retry"}
 }
 
-// newJob creates a job (and its pieces) in w.
-func (q *Queue) newJob(w *txn, spec contract.Spec, fp, notify string) *store.Job {
-	j := &store.Job{ID: newID(), Spec: spec, State: contract.StateQueued, Queued: w.now, WaitingSince: w.now, Fingerprint: fp, Notify: notify}
-	w.create(j)
-	w.see = append(w.see, refs(stored(spec))...)
+// prepareJobs freezes each piece's execution identity before taking q.mu.
+func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
+	j := &store.Job{ID: newID(), Spec: spec, MemoryRecipe: memoryRecipe(spec), Fingerprint: fp, Notify: notify}
+	jobs := []*store.Job{j}
 	if spec.FanOut != nil {
 		for _, p := range spec.FanOut.Pieces {
 			c := spec
@@ -301,13 +301,24 @@ func (q *Queue) newJob(w *txn, spec contract.Spec, fp, notify string) *store.Job
 				c.Run.Command = append(slices.Clone(spec.Run.Command), p.Args...)
 			}
 			c.Files = pieceFiles(spec.Files, p.Key)
-			child := &store.Job{ID: newID(), Spec: c, State: contract.StateQueued, Queued: w.now, WaitingSince: w.now, Parent: j.ID, Piece: p.Key}
-			w.create(child)
+			child := &store.Job{ID: newID(), Spec: c, MemoryRecipe: memoryRecipe(c), Parent: j.ID, Piece: p.Key}
+			jobs = append(jobs, child)
 			j.Children = append(j.Children, child.ID)
 		}
 	}
-	q.ready(w, j)
-	return j
+	return jobs
+}
+
+// createJobs records all prepared jobs together before resolving dependencies.
+func (q *Queue) createJobs(w *txn, jobs []*store.Job) *store.Job {
+	for _, j := range jobs {
+		j.State, j.Queued, j.WaitingSince = contract.StateQueued, w.now, w.now
+		w.create(j)
+	}
+	parent := jobs[0]
+	w.see = append(w.see, refs(stored(parent.Spec))...)
+	q.ready(w, parent)
+	return parent
 }
 
 // ready resolves a new job's producer edge, or starts its start window. A

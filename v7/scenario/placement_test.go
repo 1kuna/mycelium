@@ -28,6 +28,58 @@ func TestPressureOnlyStopDoesNotTeachMemory(t *testing.T) {
 	}
 }
 
+func TestMemoryLearningFollowsTheSubmittedRecipe(t *testing.T) {
+	f := newFleet(t, macGPU)
+	m := f.machine("mac-a")
+	m.reserve = 4 * gib
+	old := sized(command("work"), 4)
+	old.Needs.Platform = contract.Platform{Required: []string{"metal"}}
+	old.Needs.MemoryGB, old.ExclusiveDevice = 50, true
+	old.Run.Env = map[string]string{"KERNEL_MODE": "build"}
+	first := f.submit(old)
+	f.until("original recipe starts", m.runsAny(first.ID))
+	a := m.attempt(first.ID)
+	m.ownerRAM = 3 * gib // reach 57 GiB, below the 58 GiB that ended it
+	if err := f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Released: true, StartedAt: a.began,
+		Outcome: contract.OutcomeJobFault,
+		Cause:   &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, RAMAtReserve: true},
+		Peaks:   map[string]contract.PoolPeak{"ram": {Bytes: 58 * gib, Expected: 54 * gib, Clean: true, OverE: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("unchanged recipe waits for greater reach", func() bool { return f.reason(first.ID) == contract.ReasonCantRunAnywhere })
+	f.restart()
+
+	warm := old
+	warm.Run.Env = map[string]string{"KERNEL_MODE": "prebuilt"}
+	fresh := f.submit(warm)
+	f.until("changed command environment starts at its declaration", m.runsAny(fresh.ID))
+	if got := m.attempt(fresh.ID).launch.Expected["ram"]; got != 54*gib {
+		t.Fatalf("changed recipe received %d GiB, want 54", got/gib)
+	}
+	m.attempt(fresh.ID).foot = 51 * gib
+	if err := m.exit(fresh.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("original recipe still needs greater reach", func() bool { return f.reason(first.ID) == contract.ReasonCantRunAnywhere })
+
+	m.ownerRAM = 0 // 60 GiB live reach; the recorded owners' peak was zero
+	f.until("original recipe retries with more room", m.runsAny(first.ID))
+	if got := m.attempt(first.ID).launch.Expected["ram"]; got != 60*gib {
+		t.Fatalf("original recipe received %d GiB, want the capped retry at 60", got/gib)
+	}
+	m.attempt(first.ID).foot = 52 * gib
+	if err := m.exit(first.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	old.Needs.MemoryGB = 48
+	second := f.submit(old)
+	f.until("same recipe starts with the clean peak", m.runsAny(second.ID))
+	if got := m.attempt(second.ID).launch.Expected["ram"]; got != 52*gib {
+		t.Fatalf("accepted same-recipe peak reserved %d GiB, want 52", got/gib)
+	}
+}
+
 func checkUnprovenMemoryStop(t *testing.T, reason string, expected uint64) {
 	t.Helper()
 	f := newFleet(t, macGPU)
