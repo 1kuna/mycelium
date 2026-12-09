@@ -17,7 +17,11 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
    Stamp the chosen device set and charge into the grant. [Memory model](memory-model.md)
 3. Estimate each pool from an exact-recipe raise after demonstrated memory
    failure, then clean exact history, clean sibling history, declared
-   first-run size, the RAM family median or the live reach. Siblings share
+   first-run size, the RAM family median or live reach. For an unknown
+   discrete GPU peak, compute reach separately for each candidate from its
+   measured free memory and the footprints of attempts that would release.
+   This fits a cold job to a card's usable bytes without an exclusive grant.
+   Siblings share
    the base execution recipe, including the command, environment, model
    snapshots, sidecars and isolation. Piece arguments and frozen inputs
    belong in the exact key. The queue reconstructs sibling keys from
@@ -52,7 +56,9 @@ the attempt because they depend on that attempt's inputs, device or custody.
 Ephemeral jobs with a verified public lock and read-only cache support on
 the target worker follow the same preparation path.
 
-A head fences the room it needs at its earliest estimated start. Backfill
+A head fences the room it needs at its earliest estimated start only if the
+current readings show a fit after the required releases. A route that
+needs more usable memory waits for a capacity change. Backfill
 leaves that room available, fits within the forecast using a declared
 execution limit and known setup, or can release room through the move path.
 A movable borrower is resumable or explicitly preemptible and must still be

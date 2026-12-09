@@ -36,7 +36,10 @@ type machine struct {
 	released  bool // sample still includes RAM from a released attempt
 }
 
-type pool struct{ ceil, slack int64 }
+type pool struct {
+	ceil, slack int64
+	reach       int64 // usable bytes after releasing all holders in the snapshot
+}
 
 type device struct {
 	d    *contract.Device
@@ -138,6 +141,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m.released = len(readings) > 0
 	for name, pl := range m.pools {
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
+		pl.reach = max(0, pl.slack+commits[name])
 	}
 	cores := float64(mv.Inventory.LogicalCPUs)
 	if mv.Role == "interactive" && mv.Inventory.SliceCores > 0 {
@@ -407,7 +411,7 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 			return false
 		}
 	}
-	return d.d.Unified || d.pool != nil && m.slack(d.d.ID, g) >= r.card
+	return d.d.Unified || d.pool != nil && m.slack(d.d.ID, g) >= r.cardPeak(d.pool)
 }
 
 // reclaimable reports a live lower-ranked movable backfill holder that r's

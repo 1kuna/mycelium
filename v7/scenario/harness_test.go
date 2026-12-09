@@ -307,6 +307,7 @@ type machine struct {
 	tools       []string // the asked tools it reported having
 	owner       *contract.OwnerPresence
 	ownerRAM    uint64
+	deviceUsed  map[string]uint64 // device memory outside managed attempts
 	reserve     uint64
 	ramPressure bool
 	ready       []string
@@ -376,7 +377,8 @@ func (m *machine) sample() contract.Sample {
 		ReserveBytes: m.reserve, Pressure: m.ramPressure})
 	for _, d := range m.k.devices {
 		if !d.Unified {
-			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: d.MemoryBytes - min(d.MemoryBytes, cards[d.ID])})
+			used := cards[d.ID] + m.deviceUsed[d.ID]
+			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: d.MemoryBytes - min(d.MemoryBytes, used)})
 		}
 	}
 	return s

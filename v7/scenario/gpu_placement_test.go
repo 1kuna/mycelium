@@ -123,6 +123,26 @@ func TestGPUPlacement(t *testing.T) {
 			t.Fatalf("non-shardable submit: %v", err)
 		}
 	})
+	t.Run("a device shortfall that releases cannot clear leaves no fence", func(t *testing.T) {
+		f := newFleet(t, smallGPU)
+		m := f.machine("small-gpu-a")
+		m.deviceUsed = map[string]uint64{"cuda:0": 40 << 20}
+		f.step()
+		head := f.submit(class(job("uses-nominal-capacity", 16), "deadline"))
+		f.until("head reports an allocatable memory shortfall", func() bool {
+			hold := f.job(head.ID).Hold
+			return hold != nil && strings.Contains(hold.Detail, "usable device memory remains too low")
+		})
+		view, err := f.node.Queue.View(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(view.Plan.Fences) != 0 {
+			t.Fatalf("unreachable head fenced room: %+v", view.Plan.Fences)
+		}
+		fitting := f.submit(job("fits-usable-memory", 12))
+		f.until("fitting job starts while head waits", m.runsAny(fitting.ID))
+	})
 }
 
 func TestUnifiedGPUQueue(t *testing.T) {

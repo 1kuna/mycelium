@@ -130,7 +130,7 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 // kill doubles it, capped at the machine's reach, until the next clean run;
 // when the cap can't beat what ended it, the raise stands and the machine is
 // too small. First runs take the typed figure, then the family's median,
-// then the reach; a discrete card with no measured peak is the whole card.
+// then the reach. The planner sizes an unknown discrete peak per card.
 func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	peak := func(k int, bytes uint64, flags contract.PoolPeak) contract.Observation {
 		o := obs(k, "a", contract.OutcomeAccepted, time.Hour)
@@ -211,8 +211,8 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 		t.Fatalf("declared discrete card first run: %+v, want 8 GiB declared", e)
 	}
 	untypedGPU := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1}
-	if e := Build(nil, t0).Estimate("", "w", "w", untypedGPU, m); e.PeakCard != 24*gb || e.CardSource != contract.MemoryCapacity {
-		t.Fatalf("untyped discrete card first run: %+v, want 24 GiB single-card reach", e)
+	if e := Build(nil, t0).Estimate("", "w", "w", untypedGPU, m); e.PeakCard != 0 || e.CardSource != contract.MemoryCapacity {
+		t.Fatalf("untyped discrete card first run: %+v, want planner to size the selected card", e)
 	}
 	unified := machine("a", "fp1")
 	unified.Inventory.Kind.MemoryLayout = "unified"
