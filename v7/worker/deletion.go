@@ -43,8 +43,12 @@ func (w *worker) finishDeletion(a *attempt) {
 	rec := a.rec
 	w.mu.Unlock()
 	if rec.Deletion == nil {
+		receipt := &contract.DeletionReceipt{}
+		if rec.Launch.RetainEnvironment {
+			receipt.Retained = []string{"public_package_environment", "public_package_downloads"}
+		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
-			Deletion: &contract.DeletionReceipt{}}
+			Deletion: receipt}
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return
 		}
@@ -55,7 +59,8 @@ func (w *worker) finishDeletion(a *attempt) {
 		}
 		rec.Deletion = &contract.DeletionReceipt{
 			Machine: w.cfg.Node.Host, At: w.clock.Now().UTC(), Verified: true,
-			Removed: []string{"attempt_tree", "custody_payload"},
+			Removed:  []string{"attempt_tree", "custody_payload"},
+			Retained: rec.Deletion.Retained,
 		}
 		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
 			return

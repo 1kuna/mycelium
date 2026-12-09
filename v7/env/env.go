@@ -138,6 +138,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if r.PrivateRoot != "" {
 		private := New(r.PrivateRoot, nil, c.run)
 		r.PrivateRoot = ""
+		r.Recipe.PublicPackages = false
 		return private.Prepare(ctx, r)
 	}
 	logs := r.Logs
@@ -344,6 +345,8 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req c
 		defer c.mu.Unlock()
 		if m, err := readMarker(dir); err == nil && m.Key == r.Key {
 			c.inUse[r.Key]++
+			now := time.Now()
+			_ = os.Chtimes(filepath.Join(dir, markerFile), now, now)
 			return activation(dir, m), nil
 		}
 		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New("environment cache is no longer ready")}
@@ -466,6 +469,9 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: act}
 	env := buildEnv(c.root, dir)
+	if r.PublicPackages {
+		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
+	}
 	for _, argv := range steps {
 		fmt.Fprintf(logs, "environment %s: %s\n", short(r.Key), strings.Join(argv, " "))
 		if !strings.Contains(argv[0], "/") {
@@ -830,8 +836,10 @@ func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 // Entries lists complete environments, unfinished builds and uv downloads for the sweep.
 func (c *Cache) Entries() []contract.CacheEntry {
 	var out []contract.CacheEntry
-	if downloads, ok := c.uvDownloads(); ok {
-		out = append(out, downloads)
+	for _, key := range []string{uvDownloadsKey, publicUVDownloadsKey} {
+		if downloads, ok := c.uvDownloads(key); ok {
+			out = append(out, downloads)
+		}
 	}
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
@@ -862,8 +870,8 @@ func (c *Cache) Entries() []contract.CacheEntry {
 // Remove evicts one environment that nothing holds. Its checks go with it,
 // so the next use rebuilds and requalifies.
 func (c *Cache) Remove(ctx context.Context, key string) error {
-	if key == uvDownloadsKey {
-		return c.removeUVDownloads(ctx)
+	if key == uvDownloadsKey || key == publicUVDownloadsKey {
+		return c.removeUVDownloads(ctx, key)
 	}
 	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {
 		return errors.New("invalid environment cache key")

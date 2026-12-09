@@ -389,6 +389,7 @@ type ExtensionVariant struct {
 // equal keys build equal environments on equal targets.
 type EnvironmentRecipe struct {
 	Key              string            `json:"key" yaml:"-"`
+	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"` // verified public lock, isolated from ordinary package caches
 	Platform         string            `json:"platform" yaml:"-"`
 	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
 	Environment      string            `json:"environment,omitempty" yaml:"environment,omitempty"`

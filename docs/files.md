@@ -115,14 +115,15 @@ their full retention.
 
 ## Ephemeral worker data
 
-`advanced: {worker_data: ephemeral}` removes an attempt's private payload, logs
-and scratch on the worker right after its results are accepted, before the
-machine is released. It supports offline, non-resumable commands and
-extensions (with sidecars, environments, `after` and pieces) on Linux workers
-advertising `worker_data_ephemeral_v2`; unsupported combinations return
-`job_worker_data_unsupported`. Confirm `worker_data_cleanup.state: complete` in
-`myce status JOB_ID --history --json`. Removal is an unlink, not secure
-erasure; queue and NAS copies follow their normal retention.
+`advanced: {worker_data: ephemeral}` deletes the worker's private attempt
+tree and custody payload after the queue accepts the result. This includes
+staged source, inputs, models, outputs, checkpoints, scratch, logs and
+attempt-private environments. Shared environments built from verified
+public-package locks and their downloads can be reused on workers that can
+expose the cache read-only. They follow the worker's normal disk retention.
+In `myce status JOB_ID --json`, check `worker_data_deletions[ATTEMPT]` for
+`verified: true`, the `removed` scopes and any `retained` cache scopes.
+The worker unlinks the files. Queue and NAS copies follow their normal retention.
 
 ## Resumable jobs
 

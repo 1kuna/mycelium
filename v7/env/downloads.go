@@ -12,12 +12,15 @@ import (
 	"mycelium/v7/localfs"
 )
 
-const uvDownloadsKey = "downloads/uv"
+const (
+	uvDownloadsKey       = "downloads/uv"
+	publicUVDownloadsKey = "downloads/public-uv"
+)
 
 // uv copies packages into installed environments. Its download cache is
 // disposable, while the managed Python installs live in a separate directory.
-func (c *Cache) uvDownloads() (contract.CacheEntry, bool) {
-	dir := filepath.Join(c.root, uvDownloadsKey)
+func (c *Cache) uvDownloads(key string) (contract.CacheEntry, bool) {
+	dir := filepath.Join(c.root, key)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return contract.CacheEntry{}, false
@@ -28,7 +31,7 @@ func (c *Cache) uvDownloads() (contract.CacheEntry, bool) {
 	}
 	for _, entry := range entries {
 		if uvDownloadData(entry) {
-			return contract.CacheEntry{Key: uvDownloadsKey, Volume: dir, LastUsed: info.ModTime()}, true
+			return contract.CacheEntry{Key: key, Volume: dir, LastUsed: info.ModTime()}, true
 		}
 	}
 	return contract.CacheEntry{}, false
@@ -45,8 +48,8 @@ func uvDownloadData(entry fs.DirEntry) bool {
 
 // uv takes a shared flock while it uses the cache. Skip a busy cache and
 // leave the lock inode in place so future uv processes synchronize with us.
-func (c *Cache) removeUVDownloads(ctx context.Context) error {
-	dir := filepath.Join(c.root, uvDownloadsKey)
+func (c *Cache) removeUVDownloads(ctx context.Context, key string) error {
+	dir := filepath.Join(c.root, key)
 	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR, 0)
 	if err != nil {
 		return err

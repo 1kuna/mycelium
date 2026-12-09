@@ -107,7 +107,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	changed := false
 	err := q.tx(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
-		q.checkinMachine(w, m, c)
+		rec := q.checkinMachine(w, m, c)
+		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
 		for id, a := range q.attempts {
 			if a.Machine != c.Machine || a.Session == c.Session {
 				continue
@@ -126,7 +127,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				if !a.Reported && a.Stop == nil {
 					wa := w.attempt(id)
 					wa.Session = c.Session
-					if d := q.unreported(w, wa); d != nil {
+					if d := q.unreported(w, wa, &envMachine); d != nil {
 						reply.Directives = append(reply.Directives, *d)
 					}
 					continue
@@ -162,7 +163,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			if _, ok := reported[id]; ok {
 				continue
 			}
-			if d := q.unreported(w, w.attemptOr(id)); d != nil {
+			if d := q.unreported(w, w.attemptOr(id), &envMachine); d != nil {
 				reply.Directives = append(reply.Directives, *d)
 			}
 		}
@@ -196,7 +197,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		}
 	}
 	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
-		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) || m.prewarm != c.Prewarm || !sameEnvironments(m.environments, c.Environments) {
+		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
+		m.prewarm != c.Prewarm || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
 	m.workerStops = workerStops
@@ -208,6 +210,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.prewarm, m.environments = c.Prewarm, c.Environments
+	m.publicEnvironments = c.PublicEnvironments
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
 			a.App = retainProgress(a.App, *r.ApplicationProgress, now)
@@ -220,7 +223,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	m.period = reply.Period
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
 	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
-		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) {
+		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) && (!recipe.PublicPackages || c.PublicEnvironments) {
 			reply.PrepareKey = recipe.Key
 			if c.Environments[recipe.Key].State != contract.EnvironmentBuilding {
 				reply.Recipe = recipe
@@ -427,13 +430,13 @@ func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
 
 // unreported handles an attempt bound to this session that the check-in
 // did not list.
-func (q *Queue) unreported(w *txn, a *store.Attempt) *contract.Directive {
+func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView) *contract.Directive {
 	id := store.AttemptID(a.Ref)
 	switch {
 	case !a.Reported && a.EndedAt == nil && a.Stop == nil:
 		// Granted and not yet seen by the worker: (re)send the start.
 		if j := q.jobs[a.Ref.Job]; j != nil {
-			l := q.launch(j, a)
+			l := q.launch(j, a, mv)
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 		}
 	case !a.Reported:
@@ -790,7 +793,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time) {
 }
 
 // launch is everything the worker needs to run one attempt.
-func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
+func (q *Queue) launch(j *store.Job, a *store.Attempt, mv *contract.MachineView) contract.Launch {
 	s := j.Spec
 	l := contract.Launch{
 		Ref: a.Ref, Project: s.Project, Class: s.Class, Command: s.Run.Command, Workdir: s.Run.Workdir, Env: s.Run.Env,
@@ -811,7 +814,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 	}
 	if vs := q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(vs) {
 		l.Variant = vs[a.Variant]
-		l.CacheOnly = s.WorkerData != contract.WorkerDataEphemeral && l.Variant.SharedGPUEnvironment()
+		ephemeral := s.WorkerData == contract.WorkerDataEphemeral
+		l.RetainEnvironment = ephemeral && l.Variant.RetainsPublicEnvironment(mv)
+		l.CacheOnly = l.Variant.PreparesBeforeGrant(ephemeral, mv)
 		l.Check = a.Prepare && l.Variant.Extension != ""
 		if len(s.ExtensionCheck) > 0 && l.Variant.Extension != "" {
 			l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else

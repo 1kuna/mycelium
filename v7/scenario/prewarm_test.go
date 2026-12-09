@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func gpuLock(name string) (contract.Spec, string) {
@@ -16,14 +17,25 @@ func gpuLock(name string) (contract.Spec, string) {
 }
 
 func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
-	f := newFleet(t, smallGPU)
+	gpuHost := smallGPU
+	gpuHost.sandbox = []string{"bwrap"}
+	f := newFleet(t, gpuHost)
 	m := f.machine("small-gpu-a")
+	m.publicEnvironments = true
 	holder := sized(gpu("holder", 16), 2)
 	holder.ExclusiveDevice = true
 	occupied := f.submit(holder)
 	f.until("holder occupies the card", m.runsAny(occupied.ID))
 
-	s, key := gpuLock("first piece")
+	s, _ := gpuLock("first piece")
+	s.WorkerData = contract.WorkerDataEphemeral
+	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+		Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}}
+	variants, err := env.Variants(s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := variants[0].Environment.Key
 	first := f.submit(s)
 	s.Name, s.Args = "sibling piece", []string{"second"}
 	second := f.submit(s)
@@ -60,7 +72,7 @@ func TestGPUEnvironmentReadyWhileJobWaits(t *testing.T) {
 	for _, id := range []string{first.ID, second.ID} {
 		a := m.attempt(id)
 		granted := f.job(id).AssignedAt
-		if !a.launch.CacheOnly || granted == nil || a.began.Sub(*granted) > time.Second || a.began.Sub(freed) > 2*time.Second {
+		if !a.launch.RetainEnvironment || !a.launch.CacheOnly || granted == nil || a.began.Sub(*granted) > time.Second || a.began.Sub(freed) > 2*time.Second {
 			t.Fatalf("expected cached launch within one check-in of grant, got release=%s grant=%v start=%v", freed, granted, a.began)
 		}
 	}
