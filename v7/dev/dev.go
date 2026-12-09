@@ -9,6 +9,7 @@ package dev
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -34,6 +35,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/files"
+	"mycelium/v7/install"
 	"mycelium/v7/probe"
 )
 
@@ -46,6 +48,7 @@ type Options struct {
 	MemoryGB float64 // per fake worker
 	Unified  bool    // fake unified memory on one worker
 	Dev      http.Handler
+	Joining  string // TLS fingerprint; empty without app invitations
 }
 
 // Running is a started dev queue: the handler to serve, the workers to run
@@ -59,10 +62,15 @@ type Running struct {
 // start builds the queue, API and workers from the shared assemblies
 // (NewQueue, RunWorker) with fake inventory and the dev clock.
 func start(o Options) (Running, error) {
+	options := api.Options{Token: o.Token, Dev: o.Dev, Release: Version, Fingerprint: o.Joining}
 	n, err := NewQueue(QueueConfig{DB: filepath.Join(o.Root, "queue", "queue.db"), Clock: o.Clock, Retention: core.DefaultFileRetention,
-		NotifyAllow: []string{"127.0.0.0/8", "::1"}, API: api.Options{Token: o.Token, Dev: o.Dev, Release: Version}})
+		NotifyAllow: []string{"127.0.0.0/8", "::1"}, API: options})
 	if err != nil {
 		return Running{}, err
+	}
+	if o.Joining != "" {
+		options.Join, options.Fleet = install.Handlers(n.Queue, o.Joining, o.Token, nil)
+		n.Handler = n.HandlerWith(options)
 	}
 	runCtx, stop := context.WithCancel(context.Background())
 	ran := make(chan error, 1)
@@ -112,13 +120,14 @@ func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 }
 
 func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	const usage = "usage: myce dev [--workers N] [--fake-memory-gb GB] [--fake-unified-memory] -- COMMAND [ARG...]"
+	const usage = "usage: myce dev [--workers N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
 	f := flag.NewFlagSet("dev", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	o := Options{Clock: &Clock{}}
 	f.IntVar(&o.Workers, "workers", 2, "fake workers")
 	f.Float64Var(&o.MemoryGB, "fake-memory-gb", 8, "memory per fake worker in GiB")
 	f.BoolVar(&o.Unified, "fake-unified-memory", false, "simulate unified GPU memory on one fake worker")
+	withJoining := f.Bool("joining", false, "serve pinned TLS invites for testing the personal app")
 	if err := f.Parse(args); err != nil {
 		return 2, err
 	}
@@ -132,6 +141,13 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 	defer os.RemoveAll(root)
 	o.Root, o.Token, o.Dev = root, rand.Text(), o.Clock.Handler()
+	var cert tls.Certificate
+	if *withJoining {
+		cert, o.Joining, err = install.TemporaryIdentity(root)
+		if err != nil {
+			return 1, err
+		}
+	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	running, err := start(o)
@@ -145,6 +161,15 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	queue := "http://" + ln.Addr().String()
 	server := &http.Server{Handler: running.Handler}
 	go server.Serve(ln)
+	joining := ""
+	if *withJoining {
+		tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 1, errors.Join(err, server.Close(), running.Close())
+		}
+		joining = "https://" + tlsLn.Addr().String()
+		go server.Serve(tls.NewListener(tlsLn, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+	}
 	workCtx, stopWork := context.WithCancel(context.Background())
 	workDone := make(chan error, 1)
 	go func() { workDone <- running.Workers(workCtx, queue) }()
@@ -161,7 +186,7 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return 1, fmt.Errorf("dev workers did not become ready: %w", err)
 	}
 	fmt.Fprintf(stdout, "Mycelium dev: temporary local queue · %d fake workers · stops when the command exits\n", o.Workers)
-	return runChild(ctx, cmdArgs, queue, o.Token, stdin, stdout, stderr)
+	return runChild(ctx, cmdArgs, queue, o.Token, joining, stdin, stdout, stderr)
 }
 
 // ready waits until every fake worker has checked in.
@@ -191,7 +216,7 @@ func ready(ctx context.Context, queue, token string, workers int, done <-chan er
 // runChild runs the command in its own process group, in the terminal's
 // foreground when it has one, with no ambient MYCE_* variables except the
 // dev queue's address and token.
-func runChild(ctx context.Context, args []string, queue, token string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+func runChild(ctx context.Context, args []string, queue, token, joining string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	for _, kv := range os.Environ() {
@@ -200,6 +225,9 @@ func runChild(ctx context.Context, args []string, queue, token string, stdin io.
 		}
 	}
 	cmd.Env = append(cmd.Env, contract.EnvQueue+"="+queue, contract.EnvToken+"="+token)
+	if joining != "" {
+		cmd.Env = append(cmd.Env, "MYCE_DEV_JOINING="+joining)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if tty, ok := stdin.(*os.File); ok {
 		fd := int(tty.Fd())

@@ -136,7 +136,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		v.Off = "leaving"
 	}
 	o := m.sample.Owner
-	v.Lending = !o.Personal || o.LendingOn
+	v.Lending = !(o.Personal || v.Inventory.Personal) || (v.Off == "" && o.LendingOn)
 	return v
 }
 

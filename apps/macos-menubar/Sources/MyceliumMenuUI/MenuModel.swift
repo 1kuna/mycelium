@@ -9,14 +9,16 @@ import Observation
 @MainActor
 @Observable
 public final class MenuModel {
-    public private(set) var reading = ServiceReading(installed: true, worker: nil, roots: [])
+    public private(set) var reading = ServiceReading(installed: false, worker: nil, roots: [])
     public private(set) var usage = Usage.zero
     public private(set) var history = ShareHistory()
     public private(set) var jobs: [LocalJob] = []
     public private(set) var statusPage: URL?
     public private(set) var error: String?
+    public private(set) var settingsBusy = false
+    public var location: String { service.location }
     private var pending: LendMode?
-    private var service: WorkerService
+    private let service = WorkerService()
     private var counters: CounterSnapshot?
     private var loop: Task<Void, Never>?
     private var refreshing = false
@@ -27,7 +29,6 @@ public final class MenuModel {
     }
 
     public init() {
-        service = WorkerService(cli: MyceCLI.locate())
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -42,12 +43,12 @@ public final class MenuModel {
     public var phase: Phase { Phase.of(reading, pending: pending) }
 
     public var state: PopoverState {
-        PopoverState(phase: phase, laptop: laptop, busy: pending != nil, usage: usage, history: history,
+        PopoverState(phase: phase, laptop: laptop, busy: pending != nil || settingsBusy, usage: usage, history: history,
                      jobs: jobs, now: .now, statusPage: statusPage, error: error)
     }
 
     public func choose(_ mode: LendMode) {
-        guard pending == nil, mode.available, mode != phase.mode, phase != .notSetUp else { return }
+        guard !settingsBusy, pending == nil, mode.available, mode != phase.mode, phase != .notSetUp else { return }
         pending = mode
         error = nil
         let service = self.service
@@ -64,11 +65,26 @@ public final class MenuModel {
         }
     }
 
+    public func join(code: String, data: String) async {
+        guard phase == .notSetUp, !settingsBusy else { return }
+        settingsBusy = true
+        error = await service.join(code: code, data: data)
+        settingsBusy = false
+        await refresh()
+    }
+
+    public func move(to data: String) async {
+        guard phase == .off, pending == nil, !settingsBusy else { return }
+        settingsBusy = true
+        error = await service.move(to: data)
+        settingsBusy = false
+        await refresh()
+    }
+
     func refresh() async {
         guard !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
-        if service.cli == nil { service.cli = MyceCLI.locate() }
         let before = phase
         let service = self.service
         reading = await service.read()
@@ -83,6 +99,9 @@ public final class MenuModel {
             if let status = await service.status() {
                 jobs = phase == .off ? [] : status.localJobs()
                 statusPage = status.statusPage
+            } else {
+                jobs = []
+                statusPage = nil
             }
         } else {
             jobs = []

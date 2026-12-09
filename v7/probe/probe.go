@@ -65,6 +65,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		RAMBytes:    ram,
 		Devices:     devices,
 		Chassis:     chassis(),
+		Personal:    p.cfg.Personal,
 		Sandbox:     runtime.Sandboxes(),
 		Containment: containment(p.cfg.Slice),
 		Role:        p.cfg.Role,

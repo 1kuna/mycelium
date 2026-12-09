@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -266,6 +267,14 @@ func TestInviteLineAndBuildTargets(t *testing.T) {
 	line, err := inviteLine(Release{Manifest: manifest("v7.0.0"), Origin: "https://r.example/v7.0.0"}, "https://queue.example:7443", "PIN+/=", "TICKET")
 	if err != nil || !strings.HasPrefix(line, "sh -c '") || !strings.Contains(line, "--pin") || !strings.Contains(line, "TICKET") || strings.Contains(line, "\n") {
 		t.Fatalf("%q %v", line, err)
+	}
+	origin, pin, ticket := "https://queue.example:7443", strings.Repeat("ab", 32), "one-use+ticket"
+	address, digest, code, err := parseAppInvite(strings.NewReader(appInvite(origin, pin, ticket) + "\n"))
+	if err != nil || address != origin || digest != pin || code != ticket {
+		t.Fatal("app code did not round-trip")
+	}
+	if _, _, _, err := parseAppInvite(strings.NewReader(appInvite("http://queue.example", pin, ticket))); !errors.Is(err, invalidAppInvite) {
+		t.Fatal("app code accepted an unencrypted endpoint")
 	}
 	var out bytes.Buffer
 	if Main([]string{"release", "build-targets"}, &out, &out) != 0 || out.String() != "linux amd64 0\nlinux arm64 0\ndarwin arm64 1\n" {

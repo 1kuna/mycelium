@@ -25,33 +25,17 @@ public struct MyceCLI: Sendable {
         }
     }
 
-    /// Finds `myce`: MYCE_BIN, then PATH, then the usual install folders.
-    /// GUI apps start with a minimal PATH, so the folders are checked too.
-    public static func locate(environment: [String: String] = ProcessInfo.processInfo.environment,
-                              fileManager: FileManager = .default) -> MyceCLI? {
-        if let explicit = environment["MYCE_BIN"]?.nonEmpty {
-            return fileManager.isExecutableFile(atPath: explicit) ? MyceCLI(executable: URL(filePath: explicit)) : nil
-        }
-        let home = fileManager.homeDirectoryForCurrentUser.path
-        var folders = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        folders += ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
-        for folder in folders where !folder.isEmpty {
-            let path = (folder as NSString).appendingPathComponent("myce")
-            if fileManager.isExecutableFile(atPath: path) {
-                return MyceCLI(executable: URL(filePath: path))
-            }
-        }
-        return nil
+    public func run(_ arguments: [String], stdin: Data? = nil, timeout: Duration? = .seconds(20)) async -> Output {
+        await Self.run(executable: executable, arguments: arguments, stdin: stdin, timeout: timeout)
     }
 
-    public func run(_ arguments: [String], timeout: Duration = .seconds(20)) async -> Output {
-        await Self.run(executable: executable, arguments: arguments, timeout: timeout)
-    }
-
-    public static func run(executable: URL, arguments: [String], stdin: Data? = nil, timeout: Duration) async -> Output {
+    public static func run(executable: URL, arguments: [String], stdin: Data? = nil, timeout: Duration?) async -> Output {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("MYCE_") }
+        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        process.environment = environment
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
@@ -71,9 +55,11 @@ public struct MyceCLI: Sendable {
                 try? writer.write(contentsOf: stdin)
                 try? writer.close()
             }
-            let timer = Task.detached {
-                try? await Task.sleep(for: timeout)
-                if !Task.isCancelled { box.timeOut() }
+            let timer = timeout.map { duration in
+                Task.detached {
+                    try? await Task.sleep(for: duration)
+                    if !Task.isCancelled { box.timeOut() }
+                }
             }
             // Read both pipes to the end before waiting, so large output never
             // fills a pipe and stalls the child.
@@ -88,7 +74,7 @@ public struct MyceCLI: Sendable {
                 stderr = (try? err.fileHandleForReading.readToEnd()) ?? Data()
                 group.wait()
                 box.process.waitUntilExit()
-                timer.cancel()
+                timer?.cancel()
                 continuation.resume(returning: Output(
                     status: box.process.terminationStatus,
                     stdout: stdout,
@@ -109,12 +95,5 @@ private final class ProcessBox: @unchecked Sendable {
     func timeOut() {
         lock.withLock { timedOut = true }
         if process.isRunning { process.terminate() }
-    }
-}
-
-extension String {
-    var nonEmpty: String? {
-        let t = trimmingCharacters(in: .whitespacesAndNewlines)
-        return t.isEmpty ? nil : t
     }
 }

@@ -70,6 +70,15 @@ func LoadIdentity(path string) (tls.Certificate, string, error) {
 	return cert, client.Fingerprint(cert.Certificate[0]), nil
 }
 
+// TemporaryIdentity creates the identity for a disposable dev queue.
+func TemporaryIdentity(root string) (tls.Certificate, string, error) {
+	path := IdentityPath(root)
+	if _, err := newIdentity(path); err != nil {
+		return tls.Certificate{}, "", err
+	}
+	return LoadIdentity(path)
+}
+
 // newIdentity writes a self-signed Ed25519 joining identity at path.
 func newIdentity(path string) ([]byte, error) {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
@@ -219,6 +228,7 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	f := flag.NewFlagSet("invite", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	ttl := f.Duration("expires", 15*time.Minute, "how long the line stays valid, at most one hour")
+	app := f.Bool("app", false, "print a code to paste into the Mycelium app")
 	origin := f.String("queue", "", "HTTPS joining address the new machine can reach (default: this machine's queue address)")
 	a := &authority{queue: os.Getenv(contract.EnvQueue), joining: os.Getenv(contract.EnvJoin)}
 	f.StringVar(&a.config, "config", "", "installed config (default: installed worker, then queue)")
@@ -234,11 +244,15 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	join := cmpOr(*origin, c.Queue())
-	if u, _ := url.Parse(join); u == nil || u.Scheme != "https" || isLoopback(u.Hostname()) {
+	if u, _ := url.Parse(join); u == nil || u.Scheme != "https" || !*app && isLoopback(u.Hostname()) {
 		return errors.New("a new machine joins over the queue's pinned HTTPS endpoint; pass --queue with an https address it can reach")
 	}
 	var inv Invitation
 	if err := c.Call(ctx, http.MethodPost, "/api/invites", map[string]int{"expires_seconds": int(ttl.Seconds())}, &inv); err != nil {
+		return err
+	}
+	if *app {
+		_, err := fmt.Fprintln(stdout, appInvite(join, inv.Fingerprint, inv.Ticket))
 		return err
 	}
 	if inv.Release == nil {
@@ -332,15 +346,7 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 // finds. Every attempt checks the pin, so a found address grants nothing.
 func redeem(ctx context.Context, queue, pin, ticket, host string) (string, string, error) {
 	try := func(addr string) (string, error) {
-		c, err := client.New(client.Config{Queue: addr, HTTP: &http.Client{Transport: client.PinnedTransport(pin)}})
-		if err != nil {
-			return "", err
-		}
-		var r struct {
-			Token string `json:"token"`
-		}
-		err = c.Call(ctx, http.MethodPost, "/api/invites/redeem", map[string]string{"ticket": ticket, "host": host}, &r)
-		return r.Token, err
+		return redeemAt(ctx, addr, pin, ticket, host)
 	}
 	token, err := try(queue)
 	var api *contract.APIError
@@ -362,6 +368,18 @@ func redeem(ctx context.Context, queue, pin, ticket, host string) (string, strin
 		}
 	}
 	return "", "", fmt.Errorf("the queue at %s did not answer, and no queue was discovered on the local network: %w", queue, err)
+}
+
+func redeemAt(ctx context.Context, addr, pin, ticket, host string) (string, error) {
+	c, err := client.New(client.Config{Queue: addr, HTTP: &http.Client{Transport: client.PinnedTransport(pin)}})
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		Token string `json:"token"`
+	}
+	err = c.Call(ctx, http.MethodPost, "/api/invites/redeem", map[string]string{"ticket": ticket, "host": host}, &r)
+	return r.Token, err
 }
 
 // waitSeen reads status until the queue lists this machine.

@@ -35,13 +35,16 @@ public struct PopoverView: View {
     public var state: PopoverState
     public var choose: (LendMode) -> Void
     public var quit: () -> Void
+    public var changeStorage: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
 
-    public init(state: PopoverState, choose: @escaping (LendMode) -> Void, quit: @escaping () -> Void) {
+    public init(state: PopoverState, choose: @escaping (LendMode) -> Void, quit: @escaping () -> Void,
+                changeStorage: (() -> Void)? = nil) {
         self.state = state
         self.choose = choose
         self.quit = quit
+        self.changeStorage = changeStorage
     }
 
     public static let width: CGFloat = 300
@@ -76,6 +79,9 @@ public struct PopoverView: View {
             HStack {
                 if let page = state.statusPage {
                     FooterButton(title: "Status page") { openURL(page) }
+                }
+                if let changeStorage, state.phase == .off && !state.busy {
+                    FooterButton(title: "Storage", action: changeStorage)
                 }
                 Spacer()
                 FooterButton(title: "Quit", action: quit)

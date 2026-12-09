@@ -13,8 +13,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -35,7 +38,7 @@ var version = "dev"
 
 func main() {
 	runtime.RunChild() // an attempt's supervisor or launcher never returns from here
-	cli.Version, dev.Version = version, version
+	cli.Version, dev.Version, install.Version = version, version, version
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
@@ -53,7 +56,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		case args[0] == "dev":
 			return dev.Session(context.Background(), args[1:], stdin, stdout, stderr)
 		case install.Handles(args):
-			return install.Main(args, stdout, stderr)
+			return install.Run(args, stdin, stdout, stderr)
 		}
 	}
 	return cli.Main(args, stdin, stdout, stderr)
@@ -217,6 +220,13 @@ func workerRole(args []string) error {
 	n.Slice = runtime.WorkerSlice(n.Slice)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if n.PersonalApp && goruntime.GOOS == "darwin" {
+		// -s prevents idle system sleep on AC. Lid-close sleep still belongs
+		// to macOS and goes through the ordinary sleep notice and move path.
+		go func() {
+			_ = exec.CommandContext(ctx, "/usr/bin/caffeinate", "-s", "-w", strconv.Itoa(os.Getpid())).Run()
+		}()
+	}
 	hc := &http.Client{Transport: http.DefaultTransport}
 	if pin != "" {
 		hc.Transport = client.PinnedTransport(pin)

@@ -95,7 +95,7 @@ Install takes only what it can't measure:
 | `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--device SEL` (worker) | The card this worker owns, when it shouldn't use them all. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
-| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. Install starts it once to prove it runs. |
+| `--personal` (worker) | The owner's own machine (MY-72). On a Mac the worker doesn't start at login; the menu bar app's switch starts it, and while it's on, the owner's own use doesn't freeze or move work. The downloadable app enrolls Off with `myce invite --app`. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
 | `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
 | `--config PATH` | An existing installation outside the default place. |
@@ -184,7 +184,7 @@ downloads `myce`, checks its size, checksum and reported version against the
 approved signed release, and only then hands it a one-time ticket. It installs
 the worker, waits until the hub sees it check in, and prints the machine and
 its devices. `myce status` then shows its state. Paste it as printed. A battery or laptop chassis enables personal-machine
-mode, which lends when the machine is idle, plugged in and cool. A worker
+mode. On an owner-switched personal machine, the owner's activity leaves lending on (MY-72). A worker
 without a NAS can take regular jobs and use the queue's file store. The line has a one-time ticket that expires after 15 minutes
 (`--expires` allows up to 1h), and it never contains the fleet token.
 
@@ -196,6 +196,12 @@ loopback (a local shared-queue member) or the new machine can't reach it, pass
 `--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on a machine that already
 joined reinstalls it in place with its saved identity. Upgrades come from
 [approval](#rolling-fleet-upgrades), not new lines.
+
+**Personal Mac app.** Use `myce invite --app` to print a code for the signed
+[menu-bar installer](../apps/macos-menubar/README.md). Pass
+`--queue HTTPS_JOINING_ORIGIN` when the current queue address is unreachable
+from the new machine. The app joins Off and keeps the worker Off at login.
+Use `myce status --json` to see the personal machine's state.
 
 **Option B: without a signed release.** Copy a `myce` binary for the new
 machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
