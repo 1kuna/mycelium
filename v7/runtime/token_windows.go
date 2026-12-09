@@ -3,7 +3,10 @@ package runtime
 import (
 	"encoding/binary"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	goruntime "runtime"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -113,16 +116,27 @@ func grantAttempt(path string, sid *windows.SID) error {
 	if err != nil {
 		return err
 	}
-	label, err := windows.SecurityDescriptorFromString("S:(ML;OICI;NW;;;LW)")
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return err
+	}
+	return labelAttempt(path)
+}
+
+func labelAttempt(path string) error {
+	dir, err := windows.GetSystemDirectory()
 	if err != nil {
 		return err
 	}
-	sacl, _, err := label.SACL()
-	if err != nil {
-		return err
+	// icacls applies the object's mandatory label with container and object
+	// inheritance. A low-integrity build needs the label on the directories
+	// and files its tools create beneath this root, including private caches.
+	cmd := exec.Command(filepath.Join(dir, "icacls.exe"), path, "/setintegritylevel", "(OI)(CI)L")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("set Windows attempt integrity: %w: %s", err, out)
 	}
-	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|
-		windows.PROTECTED_DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION, nil, nil, dacl, sacl)
+	return nil
 }
 
 func accessEntry(sid *windows.SID, access, inherit uint32) windows.EXPLICIT_ACCESS {

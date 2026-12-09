@@ -205,6 +205,7 @@ func TestWindowsChild(t *testing.T) {
 	}
 	if os.Getenv("MYCE_TEST_STDIN") == "default" {
 		testWindowsChildPipe(t)
+		testWindowsNestedWrite(t)
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -262,6 +263,22 @@ func testWindowsChildPipe(t *testing.T) {
 		t.Fatalf("open child stdio pipe: %v, descriptor %v (%v)", err, dacl, aclErr)
 	}
 	windows.CloseHandle(client)
+}
+
+func testWindowsNestedWrite(t *testing.T) {
+	t.Helper()
+	root := os.TempDir()
+	dir := filepath.Join(root, "nested", "cache")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "result"), []byte("written"), 0o600); err != nil {
+		for _, path := range []string{root, filepath.Dir(dir), dir} {
+			sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION)
+			t.Logf("%s descriptor: %v (%v)", filepath.Base(path), sd, err)
+		}
+		t.Fatal(err)
+	}
 }
 
 func TestWindowsJobLastHandleClosesTree(t *testing.T) {
