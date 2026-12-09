@@ -469,6 +469,9 @@ if [ "$1" = pip ]; then
     mkdir -p "$UV_CACHE_DIR"
     printf 'download\n' >> "$UV_CACHE_DIR/package"
     printf 'locked package\n' > installed-package
+else
+    mkdir -p venv/bin venv/lib/python3.12/site-packages
+    touch venv/bin/python
 fi
 `), 0700); err != nil {
 		t.Fatal(err)

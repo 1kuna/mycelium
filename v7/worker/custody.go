@@ -205,7 +205,7 @@ func (w *worker) recover(ctx context.Context) error {
 		}
 		if rec.Result == nil && rec.Custody == nil {
 			// Its partial staging goes: the launch stages again into an empty
-			// folder, and the environment cache carries on a stopped build.
+			// folder, and the environment cache settles any stopped build.
 			reset := rec.Dirs.Root
 			if rec.PrivateData {
 				// A build can outlive a worker re-exec. Keep its custody

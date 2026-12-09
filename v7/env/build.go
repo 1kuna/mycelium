@@ -113,7 +113,7 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([][]string, map[strin
 		if r.Files["uv.lock"] != nil {
 			steps = append(steps, []string{"uv", "sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python})
 		} else {
-			steps = append(steps, []string{"uv", "venv", "--allow-existing", "--python", r.Python, filepath.Join(dir, "venv")},
+			steps = append(steps, []string{"uv", "venv", "--python", r.Python, filepath.Join(dir, "venv")},
 				[]string{"uv", "pip", "sync", "--python", filepath.Join(dir, "venv", "bin", "python"), "requirements.txt"})
 		}
 		if r.PublicPackages {
