@@ -200,13 +200,6 @@ func (e entry) validate() error {
 
 func (r runSpec) zero() bool { return reflect.ValueOf(r).IsZero() }
 
-func (e environment) key() string {
-	if e.Name != "" {
-		return e.Name
-	}
-	return e.LockFile
-}
-
 func (s spec) production() bool { return s.Class == "production" || s.Priority == "production" }
 
 // selected is one entry lowered: header project applied, defaults filled,

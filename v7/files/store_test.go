@@ -235,16 +235,6 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	}
 }
 
-// roomFor is a sweeper that frees exactly what is asked.
-type roomFor struct{ extra *uint64 }
-
-func (r roomFor) Register(contract.Evictable) {}
-func (r roomFor) SetNeeded(map[string]string) {}
-func (r roomFor) Need(_ context.Context, _ string, n uint64) error {
-	*r.extra += n
-	return nil
-}
-
 func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 	var extra uint64
 	q := newQueueSide(t)
@@ -270,10 +260,10 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 		t.Fatalf("preflight over the floor: %s", res.Status)
 	}
 
-	// On a machine that is also a worker, the one disk sweep frees the room.
-	q.store.sweeper = roomFor{&extra}
+	// A refused upload can be retried once the volume has enough room.
+	extra = 100
 	if res := create(t, q, refOf(pattern(100))); res.StatusCode != http.StatusCreated {
-		t.Fatalf("after the sweep freed room: %s", res.Status)
+		t.Fatalf("after room became available: %s", res.Status)
 	}
 	claim := rawRequest(t, q, http.MethodPost, "/api/files/input-claims", []byte(`{"project":"p","class":"ci","file":{"sha256":"`+strings.Repeat("a", 64)+`","size_bytes":1}}`), nil)
 	var body map[string]any

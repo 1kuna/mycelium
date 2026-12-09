@@ -128,7 +128,7 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 			need += ref.SizeBytes
 		}
 	}
-	if err := s.admit(r.Context(), need); err != nil {
+	if err := s.admit(need); err != nil {
 		writeFailure(w, err)
 		return
 	}
@@ -235,7 +235,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	ctx, release, err := s.acquire(r.Context(), ref.SHA256)
+	_, release, err := s.acquire(r.Context(), ref.SHA256)
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -250,7 +250,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	if err := s.createUpload(ctx, ref); err != nil {
+	if err := s.createUpload(ref); err != nil {
 		writeFailure(w, err)
 		return
 	}
