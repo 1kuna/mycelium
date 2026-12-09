@@ -134,16 +134,16 @@ func newWorker(cfg Config) (*worker, error) {
 		return nil, err
 	}
 	return &worker{
-		cfg:      cfg,
-		clock:    cfg.Clock,
-		session:  hex.EncodeToString(id[:]),
-		environ:  os.Environ(),
+		cfg:        cfg,
+		clock:      cfg.Clock,
+		session:    hex.EncodeToString(id[:]),
+		environ:    os.Environ(),
 		wake:       make(chan struct{}, 1),
 		sampleWake: make(chan struct{}, 1),
 		logWake:    make(chan struct{}, 1),
-		bound:    make(chan struct{}),
-		attempts: map[contract.AttemptRef]*attempt{},
-		period:   firstPeriod,
+		bound:      make(chan struct{}),
+		attempts:   map[contract.AttemptRef]*attempt{},
+		period:     firstPeriod,
 	}, nil
 }
 
