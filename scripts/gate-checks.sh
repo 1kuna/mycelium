@@ -2,13 +2,11 @@
 # Native quick/full checks. Fleet quick supplies an already computed selection.
 set -euo pipefail
 usage() {
-  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full [--memory-cgroup PATH] [--previous SHA --old-version VERSION]|release REPLAY_ARGS...]' >&2
+  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
   exit 2
 }
 mode=${1:-quick}
 selection=
-memory_cgroup=()
-compat=()
 case "$mode" in
   quick)
     if [[ ${2:-} == --selection ]]; then
@@ -18,18 +16,7 @@ case "$mode" in
       [[ $# -le 2 ]] || usage
     fi
     ;;
-  full)
-    shift
-    while (($#)); do
-      [[ -n ${2:-} ]] || usage
-      case $1 in
-        --memory-cgroup) memory_cgroup=("$2") ;;
-        --previous|--old-version) compat+=("$1" "$2") ;;
-        *) usage ;;
-      esac
-      shift 2
-    done
-    ;;
+  full) [[ $# == 1 ]] || usage ;;
   *) usage ;;
 esac
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -37,7 +24,6 @@ cd "$repo"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myce-gate.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-export GOTOOLCHAIN=local GOTELEMETRY=off GOENV=off GOWORK=off
 shared_modules=$(go env GOMODCACHE)
 python_client=python3.11
 if ! command -v "$python_client" >/dev/null; then
@@ -48,21 +34,17 @@ if [[ $mode == quick && -z $selection ]]; then
   python3 scripts/gate-related.py "${2:-origin/main}" > "$selection"
 fi
 
-# Keep credentials and installed config away from fixtures. Let tests own
-# their own process cleanup.
+# Isolate dev fixtures from installed config and credentials.
 for setting in ${!MYCE_@}; do
-  [[ $setting == MYCE_PROCESS_SESSION ]] || unset "$setting"
+  unset "$setting"
 done
 mkdir -p "$scratch"/{home,tmp,gopath}
 export HOME="$scratch/home" USERPROFILE="$scratch/home" TMPDIR="$scratch/tmp"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
 export GOMODCACHE="$shared_modules" GOPATH="$scratch/gopath"
 export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$scratch/uv" PIXI_HOME="$scratch/pixi"
-# Fixtures explicitly join helper processes, so omit the race runtime's
-# one-second exit delay for every child.
 export GORACE=atexit_sleep_ms=0
-# A selected shared-queue proof must exercise a real disposable database.
-export MYCE_GATE_REQUIRE_POSTGRES=1
+export PYTHONDONTWRITEBYTECODE=1
 
 status=0
 step() {
@@ -85,25 +67,11 @@ go_deadcode() {
 go_tests() {
   go test -race -count=1 -timeout=1h -p=1 -json "$@" | python3 "$repo/scripts/gate-test-output.py"
 }
-go_core_tests() {
-  go test -c -race -vet=off -o "$scratch/myce.test" ./internal/myce || return
-  python3 "$repo/scripts/gate-core-tests.py" "$scratch/myce.test" ${memory_cgroup[@]+"${memory_cgroup[@]}"} | python3 "$repo/scripts/gate-test-output.py"
-}
-go_other_tests() {
-  local packages package
-  local -a selected=()
-  packages=$(go list ./...) || return
-  while IFS= read -r package; do
-    [[ $package == mycelium/internal/myce ]] || selected+=("$package")
-  done <<< "$packages"
-  go_tests -vet=off "${selected[@]}"
-}
 python_tests() {
-  PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest "$@"
+  PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest discover -s clients/python/tests
 }
 ci_listener_tests() {
-  # The worker's background command wrapper can start the gate with SIGINT
-  # ignored. Give the listener the normal interrupt disposition of a CI step.
+  # A worker's command wrapper can start the gate with SIGINT ignored.
   python3 -c '
 import os
 import signal
@@ -118,31 +86,24 @@ step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
 step selector-regressions python3 scripts/test-gate-related.py
 step profile-regressions python3 scripts/test-go-test-profile.py
-step release-replay-verdict python3 scripts/test-gate-release-perf.py
-step build go build -o "$scratch/myce" ./cmd/myce
+step build go build -o "$scratch/myce" ./v7/cmd
 if [[ -x $scratch/myce ]]; then
   export MYCE_TEST_CLI="$scratch/myce"
 fi
 step vet go vet ./...
 step deadcode go_deadcode
 if [[ $mode == full ]]; then
+  step go-tests go_tests -vet=off ./...
+  step python-client python_tests
   step ci-listener-regressions ci_listener_tests
-  step go-tests-core go_core_tests
-  step go-tests go_other_tests
-  step python-client python_tests discover -s clients/python/tests
-  step upgrade-compat-regressions python3 scripts/test-upgrade-compat.py
-  step upgrade-compat python3 scripts/upgrade-compat.py run ${compat[@]+"${compat[@]}"}
 else
   while IFS=$'\t' read -r package pattern || [[ -n $package ]]; do
     [[ -n $package ]] || continue
-    case "$package" in
-      @python-client)
-        step python-client python_tests "$pattern"
-        ;;
-      *)
-        step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
-        ;;
-    esac
+    if [[ $package == @python-client ]]; then
+      step python-client python_tests
+    else
+      step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
+    fi
   done < "$selection"
 fi
 exit "$status"

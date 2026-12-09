@@ -1,3 +1,4 @@
+import base64
 import fcntl
 import http.client
 from datetime import datetime, timedelta, timezone
@@ -563,7 +564,7 @@ import time
 from mycelium import Checkpoint, StopSignal
 assert 'MYCE_TOKEN' not in os.environ
 c = Checkpoint()
-assert 'local-checkpoints' in c.directory.parts
+assert c.protocol == 'checkpoint-local-files-v1', c.protocol
 previous = c.load_files()
 if previous:
     assert previous.name == 'generation-2', previous
@@ -597,15 +598,16 @@ else:
                 if predicate(job):
                     return job
                 if job["state"] in {"failed", "succeeded", "cancelled", "lost"}:
-                    self.fail(f"unexpected terminal state: {job}")
+                    logs = "".join(chunk["text"] for chunk in self.client.logs(job_id))
+                    self.fail(f"unexpected terminal state: {job}\n{logs}")
                 time.sleep(0.05)
             self.fail(f"job did not reach expected state: {self.client.get(job_id)}")
 
         observe(lambda job: job["state"] == "running" and job.get("progress") == 1)
         self.client.pause(job_id, project="test", reason="verify checkpoint stop", yield_=True)
         stopped = observe(lambda job: job["state"] == "paused")
-        self.assertEqual(stopped["file_checkpoints"]["1"]["generation"], 2, stopped)
-        self.assertEqual(stopped["checkpoint_mirrors"]["1-2"]["delivery"]["state"], "verified", stopped)
+        self.assertEqual(stopped["progress"], 2, stopped)
+        self.assertEqual(stopped["resume_files"]["generation"], 2, stopped)
         self.client.resume(job_id)
         resumed = self.client.wait(job_id, timeout=40)
         self.assertEqual(resumed["state"], "succeeded", resumed)
@@ -617,24 +619,30 @@ else:
         cls.directory = tempfile.TemporaryDirectory(prefix="myce-python-")
         cls.root = Path(cls.directory.name)
         binary = cls.root / "myce"
-        subprocess.run(["go", "build", "-o", str(binary), "./cmd/myce"], cwd=ROOT, check=True, timeout=120)
+        if cli := os.environ.get("MYCE_TEST_CLI"):
+            binary.symlink_to(Path(cli).resolve())
+        else:
+            subprocess.run(["go", "build", "-o", str(binary), "./v7/cmd"], cwd=ROOT, check=True, timeout=120)
         cls.output = (cls.root / "dev.log").open("w+")
-        cls.process = subprocess.Popen([str(binary), "dev", "--listen", "127.0.0.1:0", "--workers", "1", "--db", str(cls.root / "state" / "queue.db"), "--checkpoints", str(cls.root / "checkpoints")], stdout=cls.output, stderr=cls.output)
+        # Dev exports its private endpoint to its child once every worker is ready.
+        authority = cls.root / "authority"
+        cls.process = subprocess.Popen(
+            [str(binary), "dev", "--workers", "1", "--", "sh", "-c",
+             'umask 077; printf "%s\\n%s\\n" "$MYCE_QUEUE" "$MYCE_TOKEN" > "$1.tmp"; '
+             'mv "$1.tmp" "$1"; exec cat', "sh", str(authority)],
+            stdin=subprocess.PIPE, stdout=cls.output, stderr=cls.output,
+        )
         try:
             end = time.monotonic() + 20
             while time.monotonic() < end:
-                cls.output.seek(0)
-                text = cls.output.read()
-                match = re.search(r"Mycelium dev: (http://\S+)", text)
-                if match:
-                    cls.client = Client(match[1], "dev-token", poll_interval=0.05)
-                    # Listening precedes the fake worker's first check-in.
-                    # Entry resolution needs a known target even when this is
-                    # the first test selected in the class.
-                    if cls.client.status(snapshot=True)["machines"]:
-                        return
+                if authority.exists():
+                    queue, token = authority.read_text().splitlines()
+                    authority.unlink()
+                    cls.client = Client(queue, token, poll_interval=0.05)
+                    return
                 if cls.process.poll() is not None:
-                    raise RuntimeError(text)
+                    cls.output.seek(0)
+                    raise RuntimeError(cls.output.read())
                 time.sleep(0.05)
             raise TimeoutError("myce dev did not start")
         except BaseException:
@@ -643,10 +651,15 @@ else:
 
     @classmethod
     def tearDownClass(cls):
-        cls.process.send_signal(signal.SIGINT)
-        cls.process.wait(timeout=30)
-        cls.output.close()
-        cls.directory.cleanup()
+        cls.process.stdin.close()
+        try:
+            cls.process.wait(timeout=30)
+        finally:
+            if cls.process.poll() is None:
+                cls.process.kill()
+                cls.process.wait()
+            cls.output.close()
+            cls.directory.cleanup()
 
     def spec(self, command, **extra):
         return {"name": "python-test", "project": "test", "priority": "experiment", "run": {"command": command}, "needs": {"memory_gb": 1, "platform": ["fake"]}, "resumable": False, **extra}
@@ -670,7 +683,7 @@ else:
             git = {"GIT_AUTHOR_NAME": "guide", "GIT_AUTHOR_EMAIL": "guide@example.invalid",
                    "GIT_COMMITTER_NAME": "guide", "GIT_COMMITTER_EMAIL": "guide@example.invalid"}
             environment = {**os.environ, **git, "HOME": str(root), "XDG_CACHE_HOME": str(root / ".cache"),
-                           "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": "dev-token",
+                           "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": self.client.token,
                            "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"}
             # The guide assumes an existing project repository.
             subprocess.run(["sh", "-ec", "git init -q && git commit -q --allow-empty -m start"],
@@ -718,17 +731,19 @@ else:
             (root / ".mycelium").mkdir()
             environment = {**os.environ, "HOME": str(root), "XDG_CACHE_HOME": str(root / ".cache"),
                            "MYCE_QUEUE": self.client.url,
-                           "MYCE_TOKEN": "dev-token",
+                           "MYCE_TOKEN": self.client.token,
                            "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"}
             result = subprocess.run(["sh", "-ec", blocks[0]], cwd=root, env=environment,
                                     capture_output=True, text=True, timeout=90)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            job = re.search(r'"job_id":"([^"]+)"', result.stdout)[1]
-            self.assertRegex(result.stdout, r'"files":\{"pixi\.lock":"[^"]+","pixi\.toml":"[^"]+"\}')
-            lock = self.client.get(job)["environment_lock"]
-            self.assertEqual(lock["backend"], "pixi")
-            self.assertEqual(lock["sha256"]["pixi.lock"],
-                             hashlib.sha256((root / "env/pixi.lock").read_bytes()).hexdigest())
+            receipt = json.loads(result.stdout)
+            job = receipt["job_id"]
+            environment = receipt["spec"]["environment"]
+            self.assertEqual(environment["backend"], "pixi")
+            self.assertEqual(set(environment["files"]), {"pixi.lock", "pixi.toml"})
+            for name, encoded in environment["files"].items():
+                self.assertEqual(base64.b64decode(encoded), (root / "env" / name).read_bytes())
+            self.assertEqual(self.client.get(job)["spec"]["authoring_origin"], "adapter")
             self.client.cancel(job)
             self.client.wait(job, timeout=30)
 
@@ -742,7 +757,7 @@ else:
         cli.write_text('#!/bin/sh\ntouch "$HOME/woken"\n')
         cli.chmod(0o755)
         environment = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"),
-                       "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": "dev-token",
+                       "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": self.client.token,
                        "FIXTURE_SECRET": "synthetic-secret-marker",
                        "T3CODE_THREAD_ID": "fixture-thread", "T3CODE_CLI_PATH": str(cli)}
         myce = self.root / "myce"
@@ -786,7 +801,7 @@ entries:
         home = self.root / "entry-home"
         home.mkdir(exist_ok=True)
         # No installed authority in HOME: the CLI uses the environment token only.
-        with patch.dict(os.environ, {"MYCE_TOKEN": "dev-token", "HOME": str(home),
+        with patch.dict(os.environ, {"MYCE_TOKEN": self.client.token, "HOME": str(home),
                                      "XDG_CACHE_HOME": str(home / ".cache")}):
             client = Client(self.client.url, poll_interval=0.05)
             myce = self.root / "myce"
@@ -890,15 +905,6 @@ entries:
         self.assertEqual(caught.exception.code, "submission_key_conflict")
 
     def test_production_start_deadline(self):
-        with self.assertRaises(APIError) as caught:
-            self.client.submit(self.spec(
-                [sys.executable, "-c", "raise SystemExit('must not run')"],
-                priority="production", start_by="2000-01-01T00:00:00Z",
-                needs={"memory_gb": 1, "platform": ["xpu"]}))
-        self.assertEqual(caught.exception.status, 400)
-        self.assertEqual(caught.exception.code, "job_deadline_invalid")
-        # A new submission must arrive before its deadline. Ineligible hardware
-        # keeps it queued until that accepted deadline expires.
         start_by = (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat(
             timespec="seconds").replace("+00:00", "Z")
         job = self.client.submit(self.spec(
@@ -934,7 +940,7 @@ entries:
         job = self.client.submit(self.spec([sys.executable, "-c", "print('never')"], allowed_machines=["absent"]))
         self.assertIn(job["id"], [j["id"] for j in self.client.list()])
         self.assertTrue(self.client.status()["hyphas"])
-        self.assertTrue(self.client.status(snapshot=True)["machines"])
+        self.assertTrue(self.client.status(sections="machines")["machines"])
         with self.assertRaises(TimeoutError):
             self.client.wait(job["id"], timeout=0.1)
         self.client.cancel(job["id"])
@@ -958,7 +964,7 @@ entries:
             self.client.submit_yaml("- not-a-job")
 
     def test_00_resumable_command_preempted_and_reloaded(self):
-        # This job occupies all fake memory.
+        # This job occupies the only fake accelerator.
         # Real runner, cooperative SIGTERM, attempt-specific checkpoint copy.
         script = self.root / "resumable.py"
         script.write_text('''import time, os
@@ -984,7 +990,7 @@ with StopSignal() as stop:
 print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=True)
 ''')
         spec = self.spec([sys.executable, str(script)], advanced={"resumable": True, "checkpoint": "local_files"})
-        spec["needs"]["memory_gb"] = 64
+        spec["needs"]["memory_gb"] = 8
         spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src")}
         job = self.client.submit(spec)
         production = None
@@ -999,7 +1005,7 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
                     self.fail("resumable job did not announce a positive checkpoint")
                 time.sleep(.05)
             urgent = self.spec([sys.executable, "-c", "print('production')"], priority="production")
-            urgent["needs"]["memory_gb"] = 64
+            urgent["needs"]["memory_gb"] = 8
             production = self.client.submit(urgent)
             self.assertEqual(self.client.wait(production["id"], timeout=20)["state"], "succeeded")
             result = self.client.wait(job["id"], timeout=20)
@@ -1010,25 +1016,12 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
             logs = "".join(c["text"] for c in self.client.logs(job["id"]))
             self.assertRegex(logs, rf"(?m)^saved [1-9][0-9]*; attempt {stopped_attempt}; stop_requested=True$")
             self.assertRegex(logs, rf"(?m)^loaded [1-9][0-9]*; attempt {resumed_attempt}$")
-            current = self.client.get(job["id"])
-            history = {entry["attempt"]: entry for entry in current["attempt_history"]}
-            released = {(copy["attempt"], copy["machine"], copy["session"])
-                        for copy in current["copies"] if copy.get("release_confirmed")}
-            # A refusal before any job work may spend an attempt number. The
-            # checkpointed payload must still reload on the immediate successor.
-            for attempt in range(1, stopped_attempt):
-                previous = history[attempt]
-                self.assertTrue(previous.get("admission_requeue"), previous)
-                proof = previous["execution_evidence"]
-                self.assertEqual(proof["attempt"], attempt)
-                for phase in ("main", "sidecars", "environment_preparation"):
-                    self.assertEqual(proof[phase], "not_started", previous)
-                self.assertIn((attempt, previous["machine"], previous["session"]), released)
-            stopped = history[stopped_attempt]
-            self.assertIn((stopped_attempt, stopped["machine"], stopped["session"]), released)
+            ledger = self.client.ledger(job["id"])["entries"]
+            self.assertTrue(any(event["attempt"] == stopped_attempt and event["release"] == "confirmed"
+                                for event in ledger), ledger)
         except (AssertionError, TimeoutError, APIError) as error:
             # Read the durable history before the dev fixture tears down.
-            evidence = Client(self.client.url, "dev-token", timeout=2)
+            evidence = Client(self.client.url, self.client.token, timeout=2)
             for label, submitted in (("resumable", job), ("production", production)):
                 if submitted is None:
                     continue

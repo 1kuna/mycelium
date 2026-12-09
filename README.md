@@ -11,7 +11,7 @@ Linux. No GPU needed: the GPUs are pretend, but the jobs really run.
 ```sh
 git clone https://github.com/1kuna/mycelium.git
 cd mycelium
-go build -o myce ./cmd/myce
+go build -o myce ./v7/cmd
 ./myce dev -- sh examples/quickstart.sh
 cat quickstart-result/result.txt
 ```

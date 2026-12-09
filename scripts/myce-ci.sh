@@ -7,9 +7,9 @@ set -euo pipefail
 if [[ ${1:-} == restore ]]; then
   shift
   git init --quiet --template=
-  git -c fetch.fsckObjects=true fetch --quiet --no-tags "$PWD/.myce-ci.bundle" HEAD
+  git -c fetch.fsckObjects=true fetch --quiet --no-tags "$PWD/.ci-source.bundle" HEAD
   git checkout --quiet --detach --force FETCH_HEAD
-  rm -- .myce-ci.bundle .myce-ci.sh
+  rm -- .ci-source.bundle .ci-restore.sh
   exec "$@"
 fi
 
@@ -23,9 +23,9 @@ scratch=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 client=(env -i HOME="$HOME" PATH="$PATH" TMPDIR="$scratch")
 if [[ ${1:-} == --dev ]]; then
   shift
-  [[ -n ${MYCE_DEV_SESSION_ROOT:-} && ${MYCE_QUEUE:-} =~ ^http://127\.0\.0\.1:[0-9]+$ ]] ||
+  [[ ${MYCE_QUEUE:-} =~ ^http://127\.0\.0\.1:[0-9]+$ && -n ${MYCE_TOKEN:-} ]] ||
     die '--dev requires a local myce dev command session'
-  client+=(MYCE_DEV_SESSION_ROOT="$MYCE_DEV_SESSION_ROOT" MYCE_QUEUE="$MYCE_QUEUE" MYCE_TOKEN="${MYCE_TOKEN:?}")
+  client+=(MYCE_QUEUE="$MYCE_QUEUE" MYCE_TOKEN="$MYCE_TOKEN")
 fi
 operation=${1:-}
 case $operation in
@@ -150,7 +150,7 @@ if [[ $mode == full-history ]]; then
   git --no-replace-objects bundle create "$bundle" HEAD >"$private/bundle.log" 2>&1 &&
     [[ $(git bundle list-heads "$bundle" HEAD 2>>"$private/bundle.log") == "$sha HEAD" ]] ||
     die 'Could not bundle the complete history of the event SHA. Inspect the private bundle log.'
-  inputs=(--input ".myce-ci.bundle=$bundle" --input ".myce-ci.sh=$0")
+  inputs=(--input ".ci-source.bundle=$bundle" --input ".ci-restore.sh=$0")
 fi
 
 report() {

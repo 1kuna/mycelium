@@ -108,5 +108,5 @@ SIGINT; use it on the main thread. See the
 PYTHONPATH=clients/python/src python3 -m unittest discover -s clients/python/tests -v
 ```
 
-Tests build the Go CLI and run against a temporary `myce dev`. Without the
-`yaml` extra, only `test_yaml` skips.
+Tests build the v7 CLI and run against a temporary `myce dev`. Set
+`MYCE_TEST_CLI` to reuse a v7 binary you already built.

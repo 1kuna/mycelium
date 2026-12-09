@@ -55,7 +55,7 @@ open TCP port 7331 in your firewall if you run one.
 
 **On the second machine**, get a `myce` binary built for it. Either clone and
 build there as in step 1, or cross-build on the hub and copy it over, for example
-`GOOS=linux GOARCH=amd64 go build -o myce-linux ./cmd/myce` (build a Mac binary
+`GOOS=linux GOARCH=amd64 go build -o myce-linux ./v7/cmd` (build a Mac binary
 on a Mac). Copy `mycelium.env` over privately, for example with `scp`, and keep
 it out of Git and chat. Then, in that folder:
 
@@ -116,8 +116,7 @@ submissions, keep the [job key](jobs.md#keyed-submission-and-cancellation).
 | What status fields mean | [Status](status.md) |
 | What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
 | Building and testing Mycelium itself | [Development](development.md) |
-| What gets fixed next, and in what order | [Plan](plan-magical.md) |
-| How the queue core rewrite is built and swapped | [Queue core design](design-queue-core.md) |
+| v7 architecture and contracts | [v7 spec](v7/spec.md) |
 
 For Python, install `./clients/python` into your project's Python 3.10+
 environment. The optional `[yaml]` extra adds YAML job files; submitting a

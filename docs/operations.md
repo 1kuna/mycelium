@@ -3,7 +3,7 @@
 - [Install the queue](#install-and-upgrade)
 - [Add each other machine](#4-add-each-other-machine)
 - [Deploy a v7 hotfix](#deploy-a-v7-hotfix)
-- [Release and upgrade the fleet](#release-in-one-command)
+- [Release and upgrade the fleet](#deploy-a-v7-hotfix)
 - [Day-to-day controls](#day-to-day-controls)
 - [Recover](#recover)
 
@@ -54,7 +54,7 @@ the separate qualification described there.
 On the hub, from a checkout of this repository:
 
 ```sh
-go build -o myce ./cmd/myce
+go build -o myce ./v7/cmd
 ```
 
 Find the hub's local network address (HUB_IP, for example from `ip -4 addr` or
@@ -89,8 +89,7 @@ Install takes only what it can't measure:
 | `--queue URL` | The queue's address, when it moved or can't be discovered. |
 | `--nas PATH` | The fleet NAS, when more than one share is mounted or none matches. |
 | `--listen ADDR` (queue) | Which network sees the queue is your choice. Default `127.0.0.1:7331`. |
-| `--shared-authority`, `--shared-authority-password-file` (queue) | A shared-queue member's PostgreSQL authority and its password file. |
-| `--file-store`, `--checkpoints` (queue) | The file store and checkpoint root a shared-queue cutover chose, which every member must use. |
+| `--file-store`, `--checkpoints` (queue) | The queue's file store and checkpoint locations. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
 | `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--device SEL` (worker) | The card this worker owns, when it shouldn't use them all. |
@@ -189,7 +188,7 @@ without a NAS can take regular jobs and use the queue's file store. The line has
 (`--expires` allows up to 1h), and it never contains the fleet token.
 
 `myce invite` needs an approved signed release
-([release in one command](#release-in-one-command));
+([deploy a v7 hotfix](#deploy-a-v7-hotfix));
 without one it refuses with `release_unavailable` rather than hand a ticket to
 an unverified binary. It prints the queue address this machine uses. If that is
 loopback (a local shared-queue member) or the new machine can't reach it, pass
@@ -207,7 +206,7 @@ Use `myce status --json` to see the personal machine's state.
 machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
 `0600`) to it by private means such as `scp`. Build the binary on that machine,
 or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
-myce ./cmd/myce`; build a Mac binary on a Mac). Then run `./myce install worker
+myce ./v7/cmd`; build a Mac binary on a Mac). Then run `./myce install worker
 --dry-run` and `./myce install worker` there. To upgrade such a worker, run
 `install worker` again from the new binary.
 
@@ -338,47 +337,6 @@ keeps the attempt files for operator recovery. Its worker state root holds
 the path, time and reason in `preserved/ATTEMPT.json`. Check custody and
 retrieve any unique files before releasing one of these directories.
 
-## Release in one command
-
-On the native signing Mac, with Go, Python 3, rsync and Xcode command-line
-tools, check out the exact committed candidate and run:
-
-```sh
-python3 scripts/release-build.py release VERSION COMMIT OUTPUT
-```
-
-`OUTPUT` is a fresh private directory outside the checkout. The release
-environment supplies `MYCE_DEVELOPER_ID`, `MYCE_RELEASE_SIGNING_KEY` (the
-approved Ed25519 private key file) and `MYCE_RELEASE_PUBLISH` (the rsync
-destination of the publisher directory that holds one directory per release).
-The command:
-
-1. Qualifies the commit through the queue. It submits the full gate for each
-   release target as a test-class job (`mycelium-gate-full-OS-ARCH`), with the
-   queue's deployed release as the adjacent predecessor. The queue places each
-   job natively; jobs never receive `MYCE_TOKEN`.
-2. Stops at the first failed job and prints its job ID, attempt and
-   `myce result JOB --attempt N --out DIR`, which returns
-   `kept/gate-failures.txt`. The other gates keep running so every failure
-   can be fixed forward.
-3. Builds Linux as the `mycelium-release-build` job, builds and signs the
-   Darwin binary, assembles and signs the manifest.
-4. Publishes the release to `MYCE_RELEASE_PUBLISH/VERSION/`, beside the
-   approved release, and verifies the served manifest with the queue's
-   publisher key.
-5. Tags the commit, approves the release with `myce release approve VERSION`
-   and prints one receipt, also saved as `OUTPUT/receipt.json`.
-
-Gate and build jobs are content-keyed, so rerunning the command for the same
-commit with a fresh `OUTPUT` reuses finished jobs. `--dry-run` qualifies and
-prints the receipt without building, signing, publishing, tagging or approving.
-
-About an hour after approval, read `myce status` once for acceptance: fleet
-convergence, `request_latencies` and `rejected_requests`.
-
-The production-state replay is not a queue job yet; run it as
-[release replay](development.md#queue-scenarios-and-release-replay) describes.
-
 ### Publisher trust
 
 `myce release approve VERSION` reads the queue's approved release, fetches
@@ -405,7 +363,7 @@ activation unverified. See [queue runtime status](status.md#queue-runtime).
 
 ## Rolling fleet upgrades
 
-[The release command](#release-in-one-command) approves the release.
+[The deploy command](#deploy-a-v7-hotfix) approves the release.
 Previously printed invites stay bound to their original release. Generate new
 invites after approval.
 
@@ -420,36 +378,18 @@ maintenance controls.
 
 `myce status` shows the fleet target, running versions and any reason a service
 has yet to converge. Verify the installed consumer skill if the release changed it.
-See [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs)
-when a service reports an update failure.
-
-For the first release with automatic convergence, approve it on the old queue,
-then replace the queue locally with the verified queue artifact. Run that
-artifact as `./myce install queue --config QUEUE_CONFIG` using the existing
-installed settings. Let any in-flight update helper settle before replacing
-the queue. The new queue uses the persisted approval and retires the prior
-rollout record. [Check queue activation](#check-queue-activation) after restart.
-
-### Upgrading after request fields are removed
-
-The current queue reads stored jobs from earlier releases with its persisted
-state decoder. Values for fields removed from the request schema are ignored
-there. HTTP request decoding remains strict, so removed fields receive the
-generic unknown-field error. No field-specific migration step is required.
-
-The release gates run the adjacent-release compatibility check.
 
 ### Verify the installed consumer skill
 
 Read the queue's signed release version from `myce status --json`
-(`queue_release.version`). On each account and machine that supplies the skill
+(`queue_release`). On each account and machine that supplies the skill
 to agents, use the verified binary for that release. Run
 `myce skill status --json` and confirm each used copy reports `current` and
-both version fields match the queue. Include custom skill directories when
+the binary's version matches the queue. Include custom skill directories when
 checking and installing. Keep the output private because it contains paths.
 
 If a managed copy is stale, verify the binary with
-`myce version --expect-version VERSION`, run `myce skill install`, then
+`myce version`, run `myce skill install`, then
 recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 `myce skill install --replace --dry-run` before an authorized replacement.
 
@@ -458,7 +398,6 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 - [Worker restart and queue reconnect](#foreground-and-service-control)
 - [Missing worker runtime proof](#recover-a-worker-missing-fleet-runtime-proof)
 - [Queue backup, restore and relocation](#queue-backup-restore-and-relocation)
-- [Shared queue cutover and rollback](#shared-queue-cutover-and-rollback)
 - [Attempt cleanup custody](#native-cleanup-custody)
 
 ## Foreground and service control
@@ -542,7 +481,7 @@ roots; derive downtime and recovery expectations from that rehearsal.
 v7 has no rollback to an earlier release. Recover with a
 [v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
 state. r6.77 can't read v7 state, and the cutover's
-[finalization](v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
+[finalization](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
 state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). Restore a backup
 only as one complete generation, below.
 
@@ -555,8 +494,7 @@ Inventory the active configuration and every referenced root. Preserve privately
   their reason/expiry/revision and waiting qualification jobs are live state;
   preserve them with their original submission keys, inputs and queue age.
 - Queue file store (`DB.files` by default), implicit `DB.uploads`, any configured
-  upload spool, retained logs and other referenced roots. `QueueStateRoots` in
-  `internal/myce/queue_roots.go` enumerates startup roots.
+  upload spool, retained logs and other referenced roots.
 - Joining identity (`DB.joining` by default), certificate/private key, enrollment
   authority and existing credential. An identity change invalidates existing pins.
 - Saved config, catalogs, policy/bootstrap files, publisher trust, credential
@@ -673,15 +611,6 @@ worker and require fresh queue maintenance status confirming release before
 checking convergence. Preserve existing drain/disable ownership throughout.
 No manual spool or database edits are needed.
 
-<a id="shared-queue-cutover-and-rollback"></a>
-
-## Shared queue cutover and rollback
-
-The single SQLite queue stays authoritative until stage 3 of the
-[shared-queue design](design-queue-beyond-one-host.md). Follow its
-[cutover and rollback procedure](design-queue-beyond-one-host.md#shared-queue-cutover-and-rollback);
-`myce queue --shared-authority DSN` starts a member of that authority.
-
 ## Other recovery procedures
 
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
@@ -697,7 +626,8 @@ The single SQLite queue stays authoritative until stage 3 of the
 - **Wait interrupted:** use the job ID from the saved receipt to run
   `myce wait JOB_ID` again. Its stdout contains terminal job states, and
   `myce status JOB_ID --history` shows retained detail.
-- **Fleet service behind its target:** see [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs).
+- **Fleet service behind its target:** inspect the worker's service log and
+  check convergence in the [deploy receipt](#deploy-a-v7-hotfix).
 - **Queue check-ins slow under disk load:** keep the queue database on its own
   local disk. To cap detached job writes, set
   `IOWriteBandwidthMax` on the worker's jobs slice with
@@ -898,28 +828,4 @@ the NAS asynchronously ([files](files.md)).
 
 ### Optional host additions
 
-- [Read-only GPU telemetry broker](../deploy/gpu-telemetry/README.md) for
-  Intel GPU memory readings that need root.
 - [xe preemption timeout](../deploy/xe-preempt-timeout/README.md).
-
-### Daily transfer telemetry
-
-Queue records live beside the local database in `<database>.transfer-telemetry/`.
-Worker records live in `transfer-telemetry/` inside the worker state directory.
-Copy the dated JSONL files into one subdirectory per machine, including earlier
-days for cache history and the following day for writes that crossed midnight.
-From the source checkout run `python3 scripts/transfer-day.py YYYY-MM-DD collected/`.
-
-The report assigns application payload bytes to the UTC day of observation.
-`fleet_payload_bytes` counts the queue side of HTTP plus separate peer, NAS and
-upstream legs. Worker HTTP rows show the worker side of the same exchange.
-Cache hits show bytes avoided. Refetches are miss bytes for an entry observed
-ready on that machine within the preceding seven days. Groups with an unknown
-or ambiguous blob purpose retain the blob or attempt-file label. Package-cache
-growth is a proxy for installer downloads, outside the payload total. Transport
-overhead and traffic from job commands are outside the measurement.
-
-The peak counts overlapping observed writes of files at least 64 MiB by opaque
-configured destination ID. It depends on synchronized host clocks and records
-from every writer. Each local ledger retains nine UTC dates and caps each file
-at 64 MiB. Saturation, write failures and abrupt process exits can lose samples.
