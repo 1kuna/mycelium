@@ -1,7 +1,9 @@
 package worker
 
 import (
+	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -23,11 +25,12 @@ import (
 const firstSaveWindow = 15 * time.Minute
 
 type stopReq struct {
-	cause contract.StopCause
-	save  bool          // ask a saving job to save and exit
-	kill  bool          // kill the tree now
-	grace time.Duration // bound on save-and-exit; 0 = the measured rule
-	wall  bool          // the job's own wall time ran out
+	cause  contract.StopCause
+	save   bool          // ask a saving job to save and exit
+	kill   bool          // kill the tree now
+	grace  time.Duration // bound on save-and-exit; 0 = the measured rule
+	wall   bool          // the job's own wall time ran out
+	reason string        // a memory stop's pool, footprint, E and keep
 }
 
 // saveGrace is the measured save time plus one control window, the time to
@@ -52,7 +55,7 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	case r.cause == contract.StopCancel:
 		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
 	case over:
-		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job", Code: "memory_over_expected"}
+		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: r.reason}
 	case r.wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
 	}
@@ -207,19 +210,36 @@ func (w *worker) ownerRule(s contract.Sample) {
 // contain, an attempt over its expected peak while the pool is below keep
 // is killed at once from this sample, with no checkpoint grace. A queue
 // round trip can take seconds. Free is already less keep, so "below keep"
-// reads as no free bytes left.
+// reads as no free bytes left; a pool with no keep (a discrete card) is
+// never below it, as the queue reads it too: a full card is just full.
 func (w *worker) memoryRule(s contract.Sample) {
 	for _, p := range s.Pools {
-		if p.Contained || p.FreeBytes > 0 {
+		if p.Contained || p.KeepBytes == 0 || p.FreeBytes > 0 {
 			continue
 		}
 		for _, a := range w.attempts {
 			e, ok := a.launch.Expected[p.Name]
-			if !ok || !a.live() || a.reading.Footprint[p.Name] <= e {
+			fp := a.reading.Footprint[p.Name]
+			if !ok || !a.live() || fp <= e {
 				continue
 			}
 			a.overE[p.Name] = true
-			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true})
+			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, reason: fmt.Sprintf("%s: footprint %s over its expected %s while the pool was below its keep of %s (capacity %s)",
+				w.poolName(p.Name), gib(fp), gib(e), gib(p.KeepBytes), gib(p.CapacityBytes))})
 		}
 	}
 }
+
+// poolName names a pool for people: host RAM, unified memory (RAM on a
+// machine whose GPU shares it), or the card.
+func (w *worker) poolName(pool string) string {
+	switch {
+	case pool != "ram":
+		return "device " + pool
+	case slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified }):
+		return "unified memory"
+	}
+	return "host RAM"
+}
+
+func gib(b uint64) string { return fmt.Sprintf("%.2f GiB", float64(b)/(1<<30)) }

@@ -239,11 +239,12 @@ func (w *worker) sampleLoop(ctx context.Context, first chan<- struct{}) {
 }
 
 // watchingMemory: an attempt runs and the last sample has a pool the kernel
-// doesn't contain.
+// doesn't contain that keeps memory free, the pools R4's immediate stop
+// and keep's stop term act on.
 func (w *worker) watchingMemory() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !slices.ContainsFunc(w.sample.Pools, func(p contract.Pool) bool { return !p.Contained }) {
+	if !slices.ContainsFunc(w.sample.Pools, func(p contract.Pool) bool { return !p.Contained && p.KeepBytes > 0 }) {
 		return false
 	}
 	for _, a := range w.attempts {

@@ -52,7 +52,8 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
 | `needs.cpu_cores` | 1 | Threads the job gets; admission uses measured use when known |
-| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums |
+| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums; `min_device_memory_gb` is per card |
+| `needs.gpu.devices` | One card | One entry per card: two entries lease two cards of one host (the count, not the names) |
 | `needs.platform` | `cpu` | `cuda`, `xpu`, `metal`, `any`, `{required: [...]}` or `{preferred: [...]}` |
 | `needs.tools` | None | PATH executables the command needs |
 | `needs.network` | `false` | Allow outbound network ([isolation](native-isolation.md)) |

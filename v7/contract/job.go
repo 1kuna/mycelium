@@ -177,7 +177,12 @@ type Cause struct {
 	Class     string `json:"class"`
 	Code      string `json:"code,omitempty"`
 	ExitCode  *int   `json:"exit_code,omitempty"` // the command's own code, with class command_exit (r6.77's shape)
+	Reason    string `json:"reason,omitempty"`    // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
 }
+
+// CauseMemoryOverExpected is a memory stop of an attempt over its expected
+// peak (memory v2 R4). The job moves and retries at the raised E (R5).
+const CauseMemoryOverExpected = "memory_over_expected"
 
 type JobPause struct {
 	Reason string     `json:"reason"`

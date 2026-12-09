@@ -169,20 +169,26 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("expected %d GiB, want the measured 3", e/gib)
 		}
 	})
-	t.Run("a stop over the expected peak doubles it next time", func(t *testing.T) {
+	// A memory stop is a move (spec §2.5): the job retries, at the doubled
+	// E (R5), and keeps the stop's reason. The unified host's job failed
+	// at 84.39 GiB against its 84 GiB instead of retrying.
+	t.Run("a stop over the expected peak retries the job at double", func(t *testing.T) {
 		f := newFleet(t, largeGPU)
 		m := f.machine("large-gpu-a")
 		first := f.submit(sized(command("grow", "y"), 10))
 		f.until("first runs", m.runsAny(first.ID))
 		a := m.attempt(first.ID)
 		code := 137
+		why := "unified memory: footprint 12.00 GiB over its expected 10.00 GiB while the pool was below its keep of 4.00 GiB (capacity 96.00 GiB)"
 		f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true,
-			Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "memory", Class: "job", Code: "memory_over_expected"},
+			Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: why},
 			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 * gib, Clean: true, OverE: true}}})
-		second := f.submit(keyed(sized(command("grow", "y"), 10), "again"))
-		f.until("second runs", m.runsAny(second.ID))
-		if e := m.attempt(second.ID).launch.Expected["ram"]; e < 24*gib {
+		f.until("the job retries", func() bool { b := m.attempt(first.ID); return b != nil && b.ref.Attempt == 2 && m.runs(first.ID) })
+		if e := m.attempt(first.ID).launch.Expected["ram"]; e < 24*gib {
 			t.Fatalf("expected %d GiB after a stop over E at 12", e/gib)
+		}
+		if j := f.job(first.ID); j.State.Terminal() || j.ExecutionCause == nil || j.ExecutionCause.Reason != why {
+			t.Fatalf("job %s cause %+v", j.State, j.ExecutionCause)
 		}
 	})
 }
