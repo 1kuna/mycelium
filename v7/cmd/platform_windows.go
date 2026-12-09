@@ -13,6 +13,7 @@ import (
 	"mycelium/v7/dev"
 	"mycelium/v7/install"
 	"mycelium/v7/runtime"
+	"mycelium/v7/winaccount"
 	"mycelium/v7/worker"
 	"mycelium/v7/wsl"
 )
@@ -20,6 +21,15 @@ import (
 func platformCommand(args []string, in io.Reader, out io.Writer) (bool, error) {
 	if len(args) == 0 || args[0] != install.WindowsPersonalCommand {
 		return false, nil
+	}
+	if len(args) == 4 && args[1] == "runner-install" {
+		return true, winaccount.Install(args[2], args[3])
+	}
+	if len(args) == 3 && args[1] == "runner-rollback" {
+		return true, winaccount.Remove(args[2])
+	}
+	if len(args) == 2 && args[1] == "runner-remove" {
+		return true, winaccount.Remove("")
 	}
 	if len(args) >= 2 && args[1] == "qualify" {
 		return true, windowsQualification(out, len(args) == 3 && args[2] == "--retry")
@@ -72,7 +82,7 @@ func runPlatformWorker(ctx context.Context, cfg dev.WorkerConfig) (err error) {
 	}
 	defer guest.Close()
 	cfg.Upgrade = nil // Windows binaries are upgraded by the installer while Off.
-	cfg.Runner = &wsl.Runner{Native: runtime.New(runtime.Config{}), Guest: guest}
+	cfg.Runner = &wsl.Runner{Native: runtime.New(runtime.Config{StateRoot: n.StateRoot}), Guest: guest}
 	cfg.Prober = wsl.Probe{Prober: cfg.Prober, Guest: guest}
 	bound := make(chan struct{})
 	cfg.Bound = func() { close(bound) }

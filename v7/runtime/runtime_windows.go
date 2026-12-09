@@ -15,28 +15,27 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf16"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
+	"mycelium/v7/winaccount"
 )
 
 // Config retains the Unix assembly's runtime configuration. Windows confines
-// each command with a restricted token and a kernel Job Object.
+// each command under the local runner account and a kernel Job Object.
 type Config struct {
 	StateRoot, Slice string
+	Launcher         string
 	Hide             []string
 }
 
-type Runner struct{}
+type Runner struct{ config Config }
 
-func New(Config) contract.Runner   { return &Runner{} }
-func Sandboxes() []string          { return nil }
-func WorkerSlice(string) string    { return "" }
-func RunChild()                    {}
-func ReapInheritedChildren() error { return nil }
+func New(config Config) contract.Runner { return &Runner{config: config} }
+func Sandboxes() []string               { return nil }
+func WorkerSlice(string) string         { return "" }
+func ReapInheritedChildren() error      { return nil }
 
 const saveRequest = ".myce-stop"
 
@@ -62,6 +61,13 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil || !filepath.IsAbs(root) {
 		return nil, errors.New("Windows runtime: an absolute attempt directory is required")
 	}
+	if r.config.StateRoot == "" {
+		return nil, errors.New("Windows runtime: a worker data directory is required")
+	}
+	state, err := filepath.EvalSymlinks(r.config.StateRoot)
+	if err != nil || !windowsChildPath(state, root) {
+		return nil, errors.New("Windows runtime: attempt outside the worker data directory")
+	}
 	dir := s.Workdir
 	if dir == "" {
 		dir = s.Dirs.Work
@@ -85,54 +91,77 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return nil, err
 	}
 
-	id := make([]byte, 16)
-	rand.Read(id)
-	mark := hex.EncodeToString(id)
-	token, sid, err := restrictedAttemptToken(id)
+	owner, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return nil, fmt.Errorf("create restricted Windows token: %w", err)
+		return nil, err
 	}
-	defer token.Close()
-	for _, name := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
-		if name == "" {
-			continue
-		}
-		dir, err := filepath.EvalSymlinks(name)
+	creds, err := winaccount.Load()
+	if err != nil {
+		return nil, err
+	}
+	launcher := r.config.Launcher
+	if launcher == "" {
+		launcher, err = os.Executable()
 		if err != nil {
 			return nil, err
 		}
-		rel, err := filepath.Rel(root, dir)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, `..\`) {
-			return nil, errors.New("Windows runtime: writable directory outside the attempt")
-		}
-		if err := grantAttempt(dir, sid); err != nil {
-			return nil, fmt.Errorf("grant isolated Windows identity access to the attempt: %w", err)
-		}
 	}
-	for _, dir := range []string{env["APPDATA"], env["LOCALAPPDATA"]} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
-	}
+	id := make([]byte, 16)
+	rand.Read(id)
+	mark := hex.EncodeToString(id)
 	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores, s.Background)
 	if err != nil {
 		return nil, fmt.Errorf("create Windows Job Object: %w", err)
 	}
-	proc, output, err := createWindowsProcess(s, env, exe, dir, token, job)
+	pipe := `\\.\pipe\Mycelium.Attempt.` + mark
+	proc, err := startWindowsLauncher(launcher, pipe, creds)
 	if err != nil {
 		windows.CloseHandle(job)
 		return nil, err
 	}
 	defer windows.CloseHandle(proc.Thread)
-	p := &windowsProcess{custody: contract.Custody{Ref: s.Ref, Leader: int(proc.ProcessId), Birth: mark, Group: jobPrefix + mark, Dirs: s.Dirs},
-		job: job, finished: make(chan struct{})}
 	abort := func(err error) (contract.Process, error) {
-		windows.CloseHandle(job) // kill-on-close, including the still suspended process
+		// Terminate the suspended launcher even if Job Object assignment failed.
+		_ = windows.TerminateProcess(proc.Process, 1)
+		windows.CloseHandle(job)
 		_, _ = windows.WaitForSingleObject(proc.Process, windows.INFINITE)
 		windows.CloseHandle(proc.Process)
-		output.Close()
 		return nil, err
 	}
+	if err := windows.AssignProcessToJobObject(job, proc.Process); err != nil {
+		return abort(fmt.Errorf("attach Windows launcher to Job Object: %w", err))
+	}
+	logon, err := launcherLogon(proc.Process, creds.SID)
+	if err != nil {
+		return abort(fmt.Errorf("inspect the Windows runner identity: %w", err))
+	}
+	if err := protectLauncher(proc, owner.User.Sid, logon); err != nil {
+		return abort(fmt.Errorf("protect Windows launcher handles: %w", err))
+	}
+	for _, name := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
+		if name == "" {
+			continue
+		}
+		writable, err := filepath.EvalSymlinks(name)
+		if err != nil || !windowsChildPath(root, writable) {
+			return abort(errors.New("Windows runtime: writable directory outside the attempt"))
+		}
+		if err := grantLogon(writable, owner.User.Sid, logon); err != nil {
+			return abort(fmt.Errorf("grant Windows logon access to the attempt: %w", err))
+		}
+	}
+	for _, dir := range []string{env["APPDATA"], env["LOCALAPPDATA"]} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return abort(err)
+		}
+	}
+	listener, err := startLaunchPipe(pipe, owner.User.Sid, logon)
+	if err != nil {
+		return abort(fmt.Errorf("create the Windows launcher pipe: %w", err))
+	}
+	defer listener.Close()
+	p := &windowsProcess{custody: contract.Custody{Ref: s.Ref, Leader: int(proc.ProcessId), Birth: mark, Group: jobPrefix + mark, Dirs: s.Dirs},
+		job: job, finished: make(chan struct{})}
 	if s.Record != nil {
 		if err := s.Record(p.custody); err != nil {
 			return abort(fmt.Errorf("record Windows custody: %w", err))
@@ -140,7 +169,18 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	p.started = time.Now()
 	if _, err := windows.ResumeThread(proc.Thread); err != nil {
-		return abort(fmt.Errorf("resume Windows command: %w", err))
+		return abort(fmt.Errorf("resume Windows launcher: %w", err))
+	}
+	var vars []string
+	for key, value := range env {
+		vars = append(vars, key+"="+value)
+	}
+	slices.Sort(vars)
+	output, err := sendWindowsLaunch(ctx, listener, windowsLaunch{
+		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir,
+	})
+	if err != nil {
+		return abort(err)
 	}
 	go p.watch(proc.Process, output, s.Logs)
 	return p, nil
@@ -226,72 +266,9 @@ func windowsExecutable(name, dir, path string) (string, error) {
 	return "", fmt.Errorf("Windows runtime: executable %q is unavailable; use cmd.exe or PowerShell explicitly for scripts", name)
 }
 
-func createWindowsProcess(s contract.ProcessSpec, env map[string]string, exe, dir string, token windows.Token, job windows.Handle) (windows.ProcessInformation, *os.File, error) {
-	var proc windows.ProcessInformation
-	var read, write windows.Handle
-	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), InheritHandle: 1}
-	if err := windows.CreatePipe(&read, &write, &sa, 0); err != nil {
-		return proc, nil, err
-	}
-	defer windows.CloseHandle(write)
-	output := os.NewFile(uintptr(read), "Windows attempt log pipe")
-	ok := false
-	defer func() {
-		if !ok {
-			output.Close()
-		}
-	}()
-	stdin, err := windows.CreateFile(windows.StringToUTF16Ptr("NUL"), windows.GENERIC_READ,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, &sa, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		return proc, nil, err
-	}
-	defer windows.CloseHandle(stdin)
-
-	attrs, err := windows.NewProcThreadAttributeList(2)
-	if err != nil {
-		return proc, nil, err
-	}
-	defer attrs.Delete()
-	handles := [...]windows.Handle{stdin, write}
-	const jobListAttribute = 0x0002000D
-	for _, a := range []struct {
-		kind uintptr
-		data unsafe.Pointer
-		size uintptr
-	}{
-		{windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), unsafe.Sizeof(handles)},
-		{jobListAttribute, unsafe.Pointer(&job), unsafe.Sizeof(job)},
-	} {
-		if err := attrs.Update(a.kind, a.data, a.size); err != nil {
-			return proc, nil, err
-		}
-	}
-	si := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
-	si.Cb = uint32(unsafe.Sizeof(si))
-	si.Flags = windows.STARTF_USESTDHANDLES
-	si.StdInput, si.StdOutput, si.StdErr = stdin, write, write
-	argv := append([]string{exe}, s.Command[1:]...)
-	line, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(argv))
-	if err != nil {
-		return proc, nil, err
-	}
-	var vars []string
-	for key, value := range env {
-		vars = append(vars, key+"="+value)
-	}
-	slices.Sort(vars)
-	block := utf16.Encode([]rune(strings.Join(vars, "\x00") + "\x00\x00"))
-	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW)
-	// The kernel attaches the suspended command to the Job Object in the
-	// creation syscall. A worker crash cannot leave an unassigned process.
-	err = windows.CreateProcessAsUser(token, windows.StringToUTF16Ptr(exe), line, nil, nil, true, flags,
-		&block[0], windows.StringToUTF16Ptr(dir), &si.StartupInfo, &proc)
-	if err != nil {
-		return proc, nil, fmt.Errorf("create confined Windows command: %w", err)
-	}
-	ok = true
-	return proc, output, nil
+func windowsChildPath(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, `..\`)
 }
 
 type windowsProcess struct {
@@ -352,7 +329,7 @@ func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	if err != nil {
 		return contract.AttemptReading{Ref: p.Ref()}, err
 	}
-	ram, err := jobPrivateBytes(p.job, a.Active)
+	ram, err := jobPrivateBytes(p.job)
 	if err != nil {
 		return contract.AttemptReading{Ref: p.Ref()}, err
 	}
@@ -361,7 +338,7 @@ func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	return p.last, nil
 }
 
-func (p *windowsProcess) watch(process windows.Handle, output *os.File, logs io.Writer) {
+func (p *windowsProcess) watch(process windows.Handle, output io.ReadCloser, logs io.Writer) {
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)

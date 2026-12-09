@@ -1,0 +1,201 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
+
+	"mycelium/v7/winaccount"
+)
+
+const childMarker = "_windows-attempt"
+
+var createWithLogon = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateProcessWithLogonW")
+var waitNamedPipe = kernel.NewProc("WaitNamedPipeW")
+
+type windowsLaunch struct {
+	Argv, Env []string
+	Dir       string
+}
+
+func startWindowsLauncher(launcher, pipe string, creds winaccount.Credentials) (windows.ProcessInformation, error) {
+	var proc windows.ProcessInformation
+	info := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	line := windows.StringToUTF16Ptr(windows.ComposeCommandLine([]string{launcher, childMarker, pipe}))
+	// Only the installed launcher starts through Secondary Logon. The worker
+	// attaches it to the job while suspended, before it accepts any job input.
+	flags := uintptr(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW)
+	ok, _, err := createWithLogon.Call(
+		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(creds.Name))),
+		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("."))),
+		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(creds.Password))),
+		0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(launcher))), uintptr(unsafe.Pointer(line)),
+		flags, 0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(filepath.Dir(launcher)))),
+		uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&proc)))
+	if ok == 0 {
+		return proc, fmt.Errorf("start the local runner account through Windows Secondary Logon: %w", err)
+	}
+	return proc, nil
+}
+
+func launcherLogon(process windows.Handle, expected *windows.SID) (*windows.SID, error) {
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return nil, err
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	if !user.User.Sid.Equals(expected) {
+		return nil, errors.New("Windows runner logged on as an unexpected user")
+	}
+	groups, err := token.GetTokenGroups()
+	if err != nil {
+		return nil, err
+	}
+	var logon *windows.SID
+	for _, group := range groups.AllGroups() {
+		if group.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			return nil, errors.New("Windows runner account is a member of Administrators")
+		}
+		if group.Attributes&windows.SE_GROUP_LOGON_ID == windows.SE_GROUP_LOGON_ID {
+			logon, err = group.Sid.Copy()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if logon == nil {
+		return nil, errors.New("Windows runner has no logon SID")
+	}
+	return logon, nil
+}
+
+func startLaunchPipe(name string, owner, logon *windows.SID) (net.Listener, error) {
+	return winio.ListenPipe(name, &winio.PipeConfig{
+		SecurityDescriptor: "D:P(A;;GA;;;SY)(A;;GA;;;" + owner.String() + ")(A;;GRGW;;;" + logon.String() + ")",
+	})
+}
+
+func sendWindowsLaunch(ctx context.Context, listener net.Listener, launch windowsLaunch) (net.Conn, error) {
+	// Local setup normally takes milliseconds. Bound a failed bootstrap even
+	// when the process never connects to the pipe.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { listener.Close() })
+	defer stop()
+	conn, err := listener.Accept()
+	if err != nil {
+		return nil, fmt.Errorf("connect to the Windows runner launcher: %w", err)
+	}
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if err := json.NewEncoder(conn).Encode(launch); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// RunChild dispatches the trusted bootstrap in the dedicated account. Any
+// process it starts inherits the existing Job Object before it executes.
+func RunChild() {
+	if len(os.Args) != 3 || os.Args[1] != childMarker {
+		return
+	}
+	os.Exit(runWindowsChild(os.Args[2]))
+}
+
+func runWindowsChild(pipe string) int {
+	name := windows.StringToUTF16Ptr(pipe)
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
+		windows.OPEN_EXISTING, windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+	if errors.Is(err, windows.ERROR_PIPE_BUSY) {
+		if ready, _, _ := waitNamedPipe.Call(uintptr(unsafe.Pointer(name)), 10000); ready == 0 {
+			return 1
+		}
+		handle, err = windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
+			windows.OPEN_EXISTING, windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+	}
+	if err != nil {
+		return 1
+	}
+	// A synchronous pipe handle can be inherited directly as stdout and
+	// stderr. The launcher can exit as soon as the main command exits even
+	// if its descendants still hold the pipe open.
+	conn := os.NewFile(uintptr(handle), "Windows attempt pipe")
+	defer conn.Close()
+	var launch windowsLaunch
+	if err := json.NewDecoder(conn).Decode(&launch); err != nil {
+		fmt.Fprintln(conn, "read launch request:", err)
+		return 1
+	}
+	if len(launch.Argv) == 0 || !filepath.IsAbs(launch.Argv[0]) {
+		return 1
+	}
+	cmd := exec.Command(launch.Argv[0], launch.Argv[1:]...)
+	cmd.Env, cmd.Dir = launch.Env, launch.Dir
+	cmd.Stdout, cmd.Stderr = conn, conn
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return exit.ExitCode()
+		}
+		fmt.Fprintln(conn, "start Windows command:", err)
+		return 1
+	}
+	return 0
+}
+
+func grantLogon(path string, owner, logon *windows.SID) error {
+	const deleteChild = 0x0040
+	const access = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE | windows.DELETE | deleteChild
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;" +
+		owner.String() + ")(A;OICI;0x" + strconv.FormatUint(uint64(access), 16) + ";;;" + logon.String() + ")")
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+}
+
+func protectLauncher(proc windows.ProcessInformation, owner, logon *windows.SID) error {
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;RC;;;OW)(A;;GA;;;SY)(A;;GA;;;" +
+		owner.String() + ")(A;;GA;;;" + logon.String() + ")")
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	for _, handle := range []windows.Handle{proc.Process, proc.Thread} {
+		if err := windows.SetSecurityInfo(handle, windows.SE_KERNEL_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}

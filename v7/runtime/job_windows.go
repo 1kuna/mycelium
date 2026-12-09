@@ -17,17 +17,10 @@ const jobPrefix = `Local\Mycelium.Attempt.`
 
 var kernel = windows.NewLazySystemDLL("kernel32.dll")
 var openJobObject = kernel.NewProc("OpenJobObjectW")
-var isProcessInJob = kernel.NewProc("IsProcessInJob")
-var getProcessMemoryInfo = kernel.NewProc("K32GetProcessMemoryInfo")
 
 type jobAccounting struct {
 	User, Kernel, PeriodUser, PeriodKernel    int64
 	PageFaults, Processes, Active, Terminated uint32
-}
-
-type processMemory struct {
-	Size, PageFaults                                                                                                      uint32
-	PeakWorkingSet, WorkingSet, PeakPagedPool, PagedPool, PeakNonPagedPool, NonPagedPool, Pagefile, PeakPagefile, Private uintptr
 }
 
 func newJob(name string, memory uint64, cores float64, background bool) (windows.Handle, error) {
@@ -100,57 +93,14 @@ func jobPeak(h windows.Handle) uint64 {
 	return uint64(usage.PeakJobMemoryUsed)
 }
 
-func jobPrivateBytes(h windows.Handle, active uint32) (uint64, error) {
-	for n := max(4, int(active)); ; n *= 2 {
-		if n > 65536 {
-			return 0, errors.New("Windows Job Object process list is too large")
-		}
-		// The two DWORD counts occupy the first pointer-sized slot on amd64.
-		data := make([]uintptr, n+1)
-		err := windows.QueryInformationJobObject(h, windows.JobObjectBasicProcessIdList,
-			uintptr(unsafe.Pointer(&data[0])), uint32(len(data)*8), nil)
-		if errors.Is(err, windows.ERROR_MORE_DATA) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		count := int(data[0] >> 32)
-		var total uint64
-		for _, pid := range data[1 : 1+count] {
-			handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-			if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-				continue // exited after the process list was read
-			}
-			if err != nil {
-				return 0, err
-			}
-			ram, err := memberPrivateBytes(handle, h)
-			windows.CloseHandle(handle)
-			if err != nil {
-				return 0, err
-			}
-			total += ram
-		}
-		return total, nil
-	}
-}
-
-func memberPrivateBytes(process, job windows.Handle) (uint64, error) {
-	var belongs int32
-	ok, _, err := isProcessInJob.Call(uintptr(process), uintptr(job), uintptr(unsafe.Pointer(&belongs)))
-	if ok == 0 {
-		return 0, err
-	}
-	if belongs == 0 {
-		return 0, nil // a reused PID belongs to another tree
-	}
-	info := processMemory{Size: uint32(unsafe.Sizeof(processMemory{}))}
-	ok, _, err = getProcessMemoryInfo.Call(uintptr(process), uintptr(unsafe.Pointer(&info)), uintptr(info.Size))
-	if ok == 0 {
-		return 0, err
-	}
-	return uint64(info.Private), nil
+func jobPrivateBytes(h windows.Handle) (uint64, error) {
+	// Query the job's aggregate private commit without opening processes
+	// belonging to a different Windows account.
+	const jobObjectMemoryUsageInformation = 28
+	var usage [2]uint64 // JobMemory, PeakJobMemoryUsed
+	err := windows.QueryInformationJobObject(h, jobObjectMemoryUsageInformation,
+		uintptr(unsafe.Pointer(&usage)), uint32(unsafe.Sizeof(usage)), nil)
+	return usage[0], err
 }
 
 // A terminated process may still be accounted to its job while Windows

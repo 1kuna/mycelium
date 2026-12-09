@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +19,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
+	"mycelium/v7/winaccount"
 )
 
 func TestWindowsAttempt(t *testing.T) {
@@ -45,14 +45,7 @@ func testWindowsAttempt(t *testing.T, streams string) {
 	if err := os.Mkdir(sibling, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	id := make([]byte, 16)
-	rand.Read(id)
-	other, otherSID, err := restrictedAttemptToken(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	other.Close()
-	if err := grantAttempt(sibling, otherSID); err != nil {
+	if err := localfs.ProtectWindowsData(sibling); err != nil {
 		t.Fatal(err)
 	}
 	siblingFile := filepath.Join(sibling, "other-work")
@@ -99,7 +92,7 @@ func testWindowsAttempt(t *testing.T, streams string) {
 			}
 			return nil
 		}}
-	r := New(Config{}).(*Runner)
+	r := New(Config{StateRoot: root, Launcher: testWindowsLauncher(t)}).(*Runner)
 	p, err := r.Start(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
@@ -161,6 +154,11 @@ func waitForTestPath(t *testing.T, path string, p contract.Process, logs *bytes.
 }
 
 func TestWindowsChild(t *testing.T) {
+	if os.Getenv("MYCE_TEST_HELPER") == "parent" {
+		if _, err := winaccount.Load(); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Fatalf("runner could load MSI credentials: %v", err)
+		}
+	}
 	switch os.Getenv("MYCE_TEST_HELPER") {
 	case "descendant":
 		if err := os.WriteFile("descendant", []byte("running"), 0o600); err != nil {
@@ -281,69 +279,65 @@ func testWindowsNestedWrite(t *testing.T) {
 	}
 }
 
+func testWindowsLauncher(t *testing.T) string {
+	t.Helper()
+	path := os.Getenv("MYCE_TEST_BOOTSTRAP")
+	if path == "" {
+		t.Skip("install a test Windows runner and set MYCE_TEST_BOOTSTRAP to its installed myce.exe")
+	}
+	return path
+}
+
 func TestWindowsJobLastHandleClosesTree(t *testing.T) {
-	root := t.TempDir()
-	spec := contract.ProcessSpec{Command: []string{"ping.exe", "-n", "90", "127.0.0.1"},
-		Dirs: contract.AttemptDirs{Root: root, Tmp: filepath.Join(root, "tmp")}}
-	env, err := windowsEnv(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	exe, err := windowsExecutable(spec.Command[0], root, env["PATH"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := make([]byte, 16)
-	rand.Read(id)
-	token, sid, err := restrictedAttemptToken(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer token.Close()
-	if err := grantAttempt(root, sid); err != nil {
-		t.Fatal(err)
-	}
-	job, err := newJob(jobPrefix+hex.EncodeToString(id), 0, 0, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if job != 0 {
-			windows.CloseHandle(job)
-		}
-	}()
-	proc, output, err := createWindowsProcess(spec, env, exe, root, token, job)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer output.Close()
-	defer windows.CloseHandle(proc.Process)
-	defer windows.CloseHandle(proc.Thread)
-	before, err := jobStats(job)
-	if err != nil || before.Active != 1 {
-		t.Fatalf("suspended leader was not already in custody: %+v, %v", before, err)
-	}
-	if _, err := windows.ResumeThread(proc.Thread); err != nil {
-		t.Fatal(err)
-	}
-	ready := make(chan error, 1)
-	go func() {
-		_, err := io.ReadFull(output, make([]byte, 1))
-		ready <- err
-	}()
-	select {
-	case err := <-ready:
+	launcher := testWindowsLauncher(t)
+	if root := os.Getenv("MYCE_TEST_DROP_JOB"); root != "" {
+		// Leave the worker process without cleaning up the live runtime.
+		r := New(Config{StateRoot: root, Launcher: launcher}).(*Runner)
+		d := contract.AttemptDirs{Root: filepath.Join(root, "attempt"), Work: filepath.Join(root, "attempt", "work"),
+			Tmp: filepath.Join(root, "attempt", "tmp")}
+		p, err := r.Start(t.Context(), contract.ProcessSpec{Dirs: d,
+			Command: []string{"cmd.exe", "/d", "/c", "echo ready > ready && ping -n 6 127.0.0.1 > NUL && echo done > finished"}})
 		if err != nil {
-			t.Fatalf("process exited before it ran: %v", err)
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("process did not produce output")
+		waitForTestPath(t, filepath.Join(d.Work, "ready"), p, &bytes.Buffer{})
+		fmt.Println(p.Custody().Group)
+		return
 	}
-	if err := windows.CloseHandle(job); err != nil {
+
+	root := t.TempDir()
+	d := contract.AttemptDirs{Root: filepath.Join(root, "attempt"), Work: filepath.Join(root, "attempt", "work"),
+		Tmp: filepath.Join(root, "attempt", "tmp")}
+	for _, dir := range []string{d.Work, d.Tmp} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(d.Work, "finished")
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	job = 0
-	if result, err := windows.WaitForSingleObject(proc.Process, 5000); err != nil || result != windows.WAIT_OBJECT_0 {
-		t.Fatalf("the process survived loss of its last job handle: %d, %v", result, err)
+	worker := exec.CommandContext(t.Context(), exe, "-test.run=^TestWindowsJobLastHandleClosesTree$")
+	worker.Env = append(os.Environ(), "MYCE_TEST_DROP_JOB="+root)
+	out, err := worker.CombinedOutput()
+	if err != nil {
+		t.Fatalf("start and exit test worker: %v\n%s", err, out)
+	}
+	group := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+	r := New(Config{StateRoot: root, Launcher: launcher}).(*Runner)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticks := time.NewTicker(20 * time.Millisecond)
+	defer ticks.Stop()
+	for !r.Exited(contract.Custody{Group: group}) {
+		select {
+		case <-deadline.C:
+			t.Fatalf("the job survived loss of the worker: %s", out)
+		case <-ticks.C:
+		}
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the command finished after its job handle was closed: %v", err)
 	}
 }

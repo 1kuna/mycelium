@@ -191,8 +191,13 @@ func startWindowsTrial(t *testing.T, tray io.Reader) (*client.Client, *windowsTr
 	} else {
 		root = t.TempDir()
 	}
+	launcher := os.Getenv("MYCE_TEST_BOOTSTRAP")
+	if launcher == "" {
+		t.Skip("install a test Windows runner and set MYCE_TEST_BOOTSTRAP to its installed myce.exe")
+	}
 	node := windowsTrialNode(root)
-	c, cfg, closeTrial, err := windowsTrial(root, node, runtime.New(runtime.Config{}), probe.Local(node))
+	c, cfg, closeTrial, err := windowsTrial(root, node,
+		runtime.New(runtime.Config{StateRoot: node.StateRoot, Launcher: launcher}), probe.Local(node))
 	if err != nil {
 		t.Fatal(err)
 	}
