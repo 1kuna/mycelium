@@ -36,13 +36,13 @@ idle machines take the job.
 | `retrying` | mycelium | Requeued after an attempt ended; the next plan places it. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | you | Resume it when ready, or wait for the pause to expire. |
-| `needs_you` | you | Fix what `hold.detail` names (a save, input, lock or recipe), then `myce resume`. |
 | `cant_run_anywhere` | you | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
 | `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
 | `owner_busy` | machine owner | The owner's machine isn't lent, or the owner's use leaves no room. |
 | `project_limit` | policy owner | The project's limit or the fan-out's `max_concurrency` is reached. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
+Holds clear themselves or by their owner's action, and send no completion.
 Keep the same job and key through every hold. Send holds owned by someone
 else to that owner with the job ID, attempt and kind.
 
@@ -57,10 +57,11 @@ what happened in words.
   When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
   working set. Card memory never triggers a stop; an allocation past a card
   fails inside your program.
-- **Refused launch** (a device, staging or environment build failure): the
-  attempt counts as the machine's fault and the job runs again with no waiting
-  period. `myce logs JOB_ID` shows the build output, then
-  `mycelium: launch refused (CODE): ERROR`.
+- **Refused launch:** `myce logs JOB_ID` shows the build output, then
+  `mycelium: launch refused (CODE): ERROR`. A device, tool, storage or
+  generic build failure is the machine's: the job runs again elsewhere with no
+  waiting period. A missing or invalid save (`checkpoint_floor_missing`),
+  input, source, lock or working folder is the job's: it ends `failed`.
 - **Your command's exit:** `exit_code`, and any `keep_on_failure` files
   ([results](results.md#keep-files-on-failure)).
 
@@ -98,7 +99,21 @@ infrastructure loss.
 - `release_confirmed: true`: the attempt provably released its machine.
   Absent is not proof.
 - `extension` (`name`, `version`, `digest`): the registered extension it runs.
-- `memory_attempts`: each attempt's measured peaks.
+- `memory_attempts[]`, one per attempt in order:
+  - `memory_peak`: `host_gb`, `device_gb`, `pools_gb` per pool, and
+    `combined_host_gb` on unified memory. Declare from these.
+  - `memory_envelope`: what the grant charged, with `source` (`declared`,
+    `learned`, `doubled`, `platform_median`, `capacity`, `whole_device`) and
+    `pools` (`gib` and `source` per pool).
+  - `stop`: `kind` (such as `memory`, `preempt`, `owner`), `outcome`,
+    `cause`, and `readings` (the pool sample behind the stop).
+
+## Failed jobs
+
+A failed job carries `diagnostic_code` and a `reason` that lists every known
+problem; its completion adds `next`. Fix everything listed, then resubmit with
+a new key ([submit](submit.md#source-and-keys)). A pieces parent fails once
+every piece settles and lists each distinct piece error.
 
 ## Idle capacity
 

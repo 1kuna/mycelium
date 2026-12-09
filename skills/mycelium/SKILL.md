@@ -16,7 +16,7 @@ myce run --entry report --notify TARGET
 
 An entry runs your committed `HEAD`: commit its source and lock, and ignore `.mycelium/receipts/` and your result folder. Put Mycelium flags before `--`. Write results inside the job's folder and declare them as outputs.
 
-Keep the job ID and submission key. After an unconfirmed submit, rerun the same command with the same key. To rerun failed work, pass a new `--key` and `--supersedes FAILED_JOB_ID`.
+Submission checks everything it can up front and refuses with every problem it found: fix them all, then submit again. Keep the job ID and submission key. After an unconfirmed submit, rerun the same command with the same key. To rerun failed work, fix it, then pass a new `--key` and `--supersedes FAILED_JOB_ID`.
 
 [Runnable examples](references/quickstart.md). [Submit reference](references/submit.md): keys, environments, inputs, models, isolation, pieces.
 
@@ -40,7 +40,7 @@ myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import
 
 ## 3. Declare GPU and memory needs
 
-Mycelium measures every run's peak and sizes later runs from it. Declarations size only the first run, so declare the real peak and never pad it: an inflated figure keeps the job off machines it fits.
+Mycelium measures every run's peak and sizes later runs of the same frozen recipe (command, environment and inputs) from it. Declarations size only a recipe's first run, so declare the real peak and never pad it: an inflated figure keeps the job off machines it fits. Take it from a finished job's `memory_attempts[].memory_peak` (`pools_gb` per pool; `combined_host_gb` on unified memory).
 
 - `needs.memory_gb` is the job's total GPU memory peak, or its RAM peak for CPU work. `needs.host_memory_gb` is host RAM beside a GPU.
 - `min_device_memory_gb`, `min_host_memory_gb` and `min_cpu_cores` are hard floors. Leave them out unless the job cannot run below them.
@@ -62,16 +62,18 @@ Read the save before working. Check `checkpoint.due()` and `StopSignal` after ea
 
 ## 5. Wait
 
-Submit with `--notify TARGET` and hand back the job IDs. The [registered receiver](t3-binding.md) wakes the project once per job, after all its pieces settle; deduplicate on `delivery_id`. In an interactive session, use `myce wait JOB_ID`.
+Submit with `--notify TARGET` and hand back the job IDs; the completion is your signal, so leave polling out. The [registered receiver](t3-binding.md) wakes the project once per job, after all its pieces settle; deduplicate on `delivery_id`. A failed job's completion carries `diagnostic_code`, `reason` (every problem found) and `next`: fix everything listed and resubmit. In an interactive session, use `myce wait JOB_ID`; it exits 1 on failure.
 
 ## 6. Read why a job waits or stopped
 
 `myce status JOB_ID` prints the job's one reason, its owner and the next action. `--json` adds `hold` (`kind`, `owner`, `next`, `detail`), `variant_advice` and `execution_cause`. `--history` prints the retained attempt evidence.
 
+A waiting job is alive and needs no resubmit; anything you must fix ends the job `failed` instead.
+
 - **Owner `mycelium`:** wait, and act on any `variant_advice` meanwhile.
 - **Owner `you`:** do `hold.next`. `cant_run_anywhere` means every machine rules the job out: add a variant or drop a requirement.
 - **A memory stop** (`execution_cause.code: memory_over_expected`) is a move, not a failure. The job keeps its ID, spends no retry and requeues with a larger reservation, which Mycelium raises itself. `execution_cause.reason` names the pool and the bytes.
-- **A refused launch** (environment build, staging or device failure) ends its log with `mycelium: launch refused (CODE): ERROR`. Read it with `myce logs JOB_ID`.
+- **A refused launch** ends its log with `mycelium: launch refused (CODE): ERROR` (`myce logs JOB_ID`). A machine-side cause retries elsewhere; a cause in your job (a missing save, input, lock or working folder) fails the job.
 
 [Holds, classes and job reply fields](references/waiting.md).
 

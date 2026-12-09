@@ -37,10 +37,22 @@ receipt shows `submission_unconfirmed` or an `input_import_failure`, rerun the o
 with the same key and intent, including any `--supersedes` value saved as
 `spec.supersedes` in the local receipt. Uploads resume where they stopped.
 
+Submission checks the spec, extension, lock and companion, placement,
+checkpoint policy, stored and shared inputs and `after:` mappings, and
+refuses with `job_spec_invalid` listing every problem. Fix all of them before
+submitting again.
+
 Replaying the key of a failed job returns that same failed job. To run it
-again, rerun the entry with any fix and pass `--key NEW --supersedes
+again, rerun the entry with the fix and pass `--key NEW --supersedes
 FAILED_JOB_ID`, using the failed job's ID even if it had superseded an earlier
-one. This links the replacement for completion notification. Save the new key.
+one. `--supersedes` only moves completion notification to the replacement.
+Save the new key.
+
+Memory is learned per frozen recipe: command, arguments, working directory,
+environment, lock or extension, sidecars and input identities. Size
+declarations, keys and job IDs aren't part of it. A revised recipe starts
+from its declaration again; a clean run of a recipe clears an earlier memory
+raise for it.
 
 ## Environments
 
