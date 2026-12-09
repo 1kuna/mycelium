@@ -312,17 +312,12 @@ func (q *Queue) Extensions(ctx context.Context) ([]contract.Extension, error) {
 	return out, nil
 }
 
-// CondemnFiles drops from the reference index every file no live job,
-// checkpoint or extension holds and that no holder named since before, and
-// returns them for removal. It first ends the previous call's condemnation:
-// package files calls it again (with a zero cutoff) once it removed the
-// bytes. A submit, result or checkpoint that saw a condemned file is refused
-// as retryable.
+// CondemnFiles fences old files held by no live job, checkpoint, or
+// extension. The index rows stay until FinishFileSweep confirms unlink.
+// A submit, result or checkpoint that saw a condemned file retries.
 //
-// The index scan and the row deletes are disk work over a backlog that
-// grows with downtime, so they run outside q.mu: the scan's candidates are
-// rechecked under the lock against the holders and against every file a
-// commit named while the scan ran.
+// The index scan runs outside q.mu. Candidates are rechecked under the lock
+// against live holders and files named while the scan ran.
 func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.FileRef, error) {
 	q.sweep.Lock() // one pass owns the epoch and the named set
 	defer q.sweep.Unlock()
@@ -338,6 +333,11 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 		before = time.Time{} // keep everything
 	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
 		before = kept
+	}
+	q.sweepBefore = before
+	if before.IsZero() {
+		q.mu.Unlock()
+		return nil, nil
 	}
 	q.named = map[string]bool{}
 	q.mu.Unlock()
@@ -371,22 +371,51 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	}
 	q.mu.Unlock()
 
-	// Condemned files are refused to every writer that names files, so their
-	// rows go in short transactions that never hold the writer for long.
-	for rows := range slices.Chunk(out, condemnBatch) {
+	return out, nil
+}
+
+// FinishFileSweep removes index rows only for files whose bytes were removed.
+// An upload that landed during the sweep can name its digest again, so a
+// newer row survives. Failed unlinks and interrupted passes remain indexed.
+func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) error {
+	q.sweep.Lock()
+	defer q.sweep.Unlock()
+	q.mu.Lock()
+	fenced := q.condemned
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.epoch++
+		for sha := range fenced {
+			q.fence[sha] = q.epoch
+		}
+		q.condemned = map[string]bool{}
+		q.mu.Unlock()
+	}()
+	for rows := range slices.Chunk(removed, condemnBatch) {
 		_, err := q.db.Write(func(tx *store.Tx) error {
 			for _, f := range rows {
-				if err := tx.Delete(store.Files, f.SHA256); err != nil {
+				if !fenced[f.SHA256] {
+					continue
+				}
+				var row store.File
+				ok, err := tx.Get(store.Files, f.SHA256, &row)
+				if err != nil {
 					return err
+				}
+				if ok && row.Seen.Before(q.sweepBefore) {
+					if err := tx.Delete(store.Files, f.SHA256); err != nil {
+						return err
+					}
 				}
 			}
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // condemnBatch is the index rows one write transaction deletes: a check-in's

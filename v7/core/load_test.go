@@ -128,7 +128,10 @@ func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
 		if err == nil && len(got) < 50000 {
 			err = fmt.Errorf("condemned %d", len(got))
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return e.q.FinishFileSweep(e.ctx, got)
 	})
 	checkinsDuring(e, "prune", e.q.prune)
 }

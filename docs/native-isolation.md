@@ -91,35 +91,36 @@ and input preparation happen outside the payload and keep network access.
 
 ## Optional administrator action: per-host AppArmor user namespaces
 
-On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, an
-administrator may allow user namespaces for the launcher binary, keeping the
-global restriction. Apply the profile to `bwrap` for mount namespaces created
-by bubblewrap. This is a privileged, per-host change that
-needs its own authorization; never disable the global sysctl.
+On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, v7 can
+use bubblewrap when the installed `bwrap` binary has a scoped AppArmor
+profile. An administrator can add it if the distribution does not supply one.
+Use the resolved path of the system-managed `bwrap` executable and keep
+the global restriction enabled.
 
 ```text
-# /etc/apparmor.d/myce-userns
+# /etc/apparmor.d/bwrap
 abi <abi/4.0>,
 include <tunables/global>
 
-profile myce-userns "/ABSOLUTE/INSTALL/PATH/myce" flags=(unconfined) {
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
   userns,
+  include if exists <local/bwrap>
 }
 ```
 
-Use the resolved installed binary path (not a symlink or checkout); upgrades
-replace the binary at the same path, so the attachment persists. Review existing
-profiles first. Then load it and restart the worker after draining:
+Review existing profiles before loading the exception. The following probe
+must run as the worker account because root bypasses this restriction.
 
 ```sh
-sudo apparmor_parser --replace /etc/apparmor.d/myce-userns
-systemctl --user restart MYCE_WORKER_UNIT
+sudo apparmor_parser --replace /etc/apparmor.d/bwrap
+bwrap --unshare-user --unshare-pid --unshare-net --die-with-parent \
+  --ro-bind / / --dev /dev --proc /proc -- /bin/true
 ```
 
-Verify the restarted service's profile label and namespace probe. The risk:
-`flags=(unconfined)` adds no AppArmor confinement, and user namespaces expose
-more kernel code to that binary and its children; anyone who can replace the
-binary inherits the exception.
+The worker selects its sandbox when it starts. After the next worker upgrade
+or maintenance restart, confirm that its inventory lists `bwrap` and run a
+sandboxed job on that worker. The exception permits user namespaces for any
+local user who can invoke the profiled `bwrap` executable.
 
 ## Linux core routing for ephemeral attempts
 

@@ -158,7 +158,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			workerStops[r.Ref] = true
 		}
 	}
-	if roomChanged(m.sample, c.Sample) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
+	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
 		!maps.Equal(m.workerStops, workerStops) {
 		q.kickLocked()
 	}
@@ -180,7 +180,22 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		reply.Period = busyPeriod
 	}
 	m.period = reply.Period
-	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.needed, q.tools()
+	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
+	scratch, waiting := q.plan.DiskNeed[c.Machine]
+	for _, vol := range c.Sample.Disk {
+		want, wanted := scratch, waiting
+		if c.Machine == q.cfg.StoreHost && vol.ID == q.cfg.StoreVolume && q.cfg.StoreDemand != nil {
+			if demand := q.cfg.StoreDemand(); demand > 0 {
+				want, wanted = max(scratch, demand), true
+			}
+		}
+		if wanted && (vol.FreeBytes < vol.FloorBytes || vol.FreeBytes-vol.FloorBytes < want) {
+			if reply.DiskNeed == nil {
+				reply.DiskNeed = map[string]uint64{}
+			}
+			reply.DiskNeed[vol.ID] = want
+		}
+	}
 	if t, ok := q.fleet.Targets[m.rec.Inventory.Kind.OS+"/"+m.rec.Inventory.Kind.Arch]; ok {
 		reply.Release = &t
 	}
@@ -387,13 +402,26 @@ func (q *Queue) afterRelease(w *txn, job string) {
 
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
-func roomChanged(a, b contract.Sample) bool {
+func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	if a.MemoryStale != b.MemoryStale || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
 		x, y := a.Pools[i], b.Pools[i]
 		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.AtReserve() != y.AtReserve() {
+			return true
+		}
+	}
+	if len(a.Disk) != len(b.Disk) {
+		return true
+	}
+	for i, x := range a.Disk {
+		y := b.Disk[i]
+		fits := func(v contract.DiskVolume) bool {
+			return v.FreeBytes >= v.FloorBytes && v.FreeBytes-v.FloorBytes >= scratch
+		}
+		if x.ID != y.ID || x.FloorBytes != y.FloorBytes || x.TotalBytes != y.TotalBytes ||
+			x.FreeBytes>>30 != y.FreeBytes>>30 || fits(x) != fits(y) {
 			return true
 		}
 	}

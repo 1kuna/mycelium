@@ -201,6 +201,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := makeDirs(a.dirs); err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
 	}
+	if err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.Variant.MinScratch); err != nil {
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "storage_full", Code: "disk_headroom"}, err)
+	}
 	sp, err := openSpool(a.dirs.Root)
 	if err != nil {
 		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)

@@ -61,7 +61,6 @@ func (q *Queue) planPass() error {
 		fillEstimates(&snap, est)
 	}
 	p := q.cfg.Planner.Plan(snap)
-	q.needed = neededKeys(snap)
 	return q.apply(p)
 }
 
@@ -304,9 +303,10 @@ func (q *Queue) producer(j *store.Job) string {
 	return a.Job
 }
 
-// neededKeys maps each cache and environment key that queued work needs to
-// its highest class, so each machine's sweep frees production's last.
-func neededKeys(s contract.Snapshot) map[string]string {
+// neededKeys reads the current holders at check-in, including submissions
+// the planner has yet to see. An extension can be referenced by a production
+// release outside the queue, so registration itself protects its recipes.
+func (q *Queue) neededKeys() map[string]string {
 	rank := func(class string) int {
 		switch class {
 		case "production":
@@ -322,16 +322,23 @@ func neededKeys(s contract.Snapshot) map[string]string {
 			out[key] = class
 		}
 	}
-	for _, j := range s.Jobs {
-		if j.Running != nil || j.State != contract.StateQueued {
+	for _, j := range q.jobs {
+		if j.State != contract.StateQueued && j.State != contract.StateRunning && j.State != contract.StateStopping {
 			continue
 		}
-		for _, k := range j.Inputs {
-			need(k, j.Class)
+		for _, k := range q.inputKeys(j) {
+			need(k, j.Spec.Class)
 		}
-		for _, v := range j.Variants {
+		for _, v := range q.variants[j.ID] {
 			if v.Environment != nil {
-				need(v.Environment.Key, j.Class)
+				need(v.Environment.Key, j.Spec.Class)
+			}
+		}
+	}
+	for _, extension := range q.exts {
+		for _, variant := range extension.Variants {
+			for _, recipe := range variant.Environments {
+				need(recipe.Key, "production")
 			}
 		}
 	}

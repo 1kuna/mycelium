@@ -537,13 +537,14 @@ func SharesDevice(heldWhole, wantedWhole bool) bool { return !heldWhole && !want
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
-	At      time.Time
-	Starts  []Start
-	Stops   []Stop
-	Reasons map[string]Reason // every non-running, non-terminal job
-	Fences  []Fence
-	Idle    []IdleSlot
-	Ranked  []string // job IDs in rank order (status and tests read it)
+	At       time.Time
+	Starts   []Start
+	Stops    []Stop
+	Reasons  map[string]Reason // every non-running, non-terminal job
+	Fences   []Fence
+	Idle     []IdleSlot
+	Ranked   []string          // job IDs in rank order (status and tests read it)
+	DiskNeed map[string]uint64 // worker -> scratch bytes wanted above the floor
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.

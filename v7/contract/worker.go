@@ -91,9 +91,10 @@ type CheckinReply struct {
 	Off          string            `json:"off,omitempty"`     // host maintenance reason
 	Leaving      bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
 	Release      *ReleaseTarget    `json:"release,omitempty"`
-	Stale        []AttemptRef      `json:"stale,omitempty"`  // reported attempts the queue does not own: kill and clean
-	Needed       map[string]string `json:"needed,omitempty"` // cache or environment key -> highest class of queued work needing it (the sweep frees production's last)
-	Tools        []string          `json:"tools,omitempty"`  // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
+	Stale        []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: kill and clean
+	Needed       map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
+	DiskNeed     map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
+	Tools        []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
 }
 
 type DirectiveAction string

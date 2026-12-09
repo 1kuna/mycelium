@@ -279,6 +279,10 @@ func (f *fakeQueue) CondemnFiles(ctx context.Context, before time.Time) ([]contr
 	return nil, f.enter("CondemnFiles")
 }
 
+func (f *fakeQueue) FinishFileSweep(context.Context, []contract.FileRef) error {
+	return f.enter("FinishFileSweep")
+}
+
 func (f *fakeQueue) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
 	if err := f.enter("Events"); err != nil {
 		return nil, err

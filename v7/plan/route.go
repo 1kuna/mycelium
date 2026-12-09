@@ -12,28 +12,29 @@ import (
 
 // route is one way a job can run: one variant on one machine.
 type route struct {
-	j         *job
-	m         *machine
-	vi        int
-	v         *contract.Variant
-	est       contract.Estimate
-	host      int64  // E on RAM
-	guestRAM  string // an additional limit inside the same physical RAM
-	card      int64  // minimum free bytes per discrete card
-	width     int    // number of devices selected on this host
-	cores     float64
-	scratch   int64
-	wholeDev  bool
-	wholeHost bool
-	cands     []*device // cards it may use, in ID order
-	ruled     string    // the machine can never run this variant: why
-	block     *contract.Reason
-	devices   []string // its cards now, or at its earliest start
-	fits      bool
-	fence     *fence // a higher-ranked head's fence refuses it
-	start     time.Time
-	known     bool // start is known
-	prepare   bool
+	j           *job
+	m           *machine
+	vi          int
+	v           *contract.Variant
+	est         contract.Estimate
+	host        int64  // E on RAM
+	guestRAM    string // an additional limit inside the same physical RAM
+	card        int64  // minimum free bytes per discrete card
+	width       int    // number of devices selected on this host
+	cores       float64
+	scratch     int64
+	diskBlocked bool
+	wholeDev    bool
+	wholeHost   bool
+	cands       []*device // cards it may use, in ID order
+	ruled       string    // the machine can never run this variant: why
+	block       *contract.Reason
+	devices     []string // its cards now, or at its earliest start
+	fits        bool
+	fence       *fence // a higher-ranked head's fence refuses it
+	start       time.Time
+	known       bool // start is known
+	prepare     bool
 }
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
@@ -166,6 +167,7 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		return r
 	}
 	if m.disk < r.scratch {
+		r.diskBlocked = true
 		by := p.soon(m)
 		b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "disk above the floor: the sweep frees rebuildable entries")
 		r.block = &b

@@ -106,6 +106,16 @@ func (p *pass) place(j *job) {
 		}
 	}
 	p.out.Reasons[id] = *nearest
+	for _, r := range routes {
+		if r.diskBlocked && r.block == nearest {
+			if p.out.DiskNeed == nil {
+				p.out.DiskNeed = map[string]uint64{}
+			}
+			machine := r.m.v.ID
+			p.out.DiskNeed[machine] = max(p.out.DiskNeed[machine], uint64(r.scratch))
+			break
+		}
+	}
 }
 
 // ruledEverywhere reports a job every machine rules out, with what rules it

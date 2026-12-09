@@ -1530,3 +1530,49 @@ func TestBlockedSampleKeepsCheckingIn(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type recordingDiskSweep struct {
+	fakeSweeper
+	needed chan uint64
+}
+
+func (s recordingDiskSweep) Need(_ context.Context, _ string, want uint64) error {
+	s.needed <- want
+	return nil
+}
+
+func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
+	h := newHarness(t)
+	sweep := recordingDiskSweep{needed: make(chan uint64, 8)}
+	h.w.cfg.Sweeper = sweep
+	setFree := func(free uint64) {
+		h.prober.sample.Disk = []contract.DiskVolume{{ID: "root", Roots: []string{h.root}, FreeBytes: free, FloorBytes: 40 << 30}}
+	}
+	awaitSweep := func(want uint64) {
+		t.Helper()
+		select {
+		case got := <-sweep.needed:
+			if got != want {
+				t.Fatalf("sweep requested %d bytes, want %d", got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("maintenance did not sweep")
+		}
+	}
+	setFree(41 << 30)
+	h.cycle()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.w.maintainDisk(h.ctx)
+	}()
+	defer func() { h.stop(); <-done }()
+	awaitSweep(0)
+	setFree(39 << 30)
+	h.cycle()
+	awaitSweep(0)
+
+	h.api.push(contract.CheckinReply{DiskNeed: map[string]uint64{"root": 3 << 30}})
+	h.cycle()
+	awaitSweep(3 << 30)
+}

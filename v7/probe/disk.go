@@ -13,22 +13,32 @@ func volumes(roots []string) []contract.DiskVolume {
 		if root == "" {
 			continue
 		}
-		id, err := localfs.Volume(root)
+		vol, err := Volume(root)
 		if err != nil {
 			continue
 		}
-		if i, ok := index[id]; ok {
+		if i, ok := index[vol.ID]; ok {
 			out[i].Roots = append(out[i].Roots, root)
 			continue
 		}
-		free, total, err := localfs.Usage(root)
-		if err != nil {
-			continue
-		}
-		index[id] = len(out)
-		out = append(out, contract.DiskVolume{ID: id, Roots: []string{root}, TotalBytes: total, FreeBytes: free, FloorBytes: Floor(total)})
+		index[vol.ID] = len(out)
+		out = append(out, vol)
 	}
 	return out
+}
+
+// Volume identifies the filesystem and measures the usable bytes at root.
+func Volume(root string) (contract.DiskVolume, error) {
+	id, err := localfs.Volume(root)
+	if err != nil {
+		return contract.DiskVolume{}, err
+	}
+	free, total, err := localfs.Usage(root)
+	if err != nil {
+		return contract.DiskVolume{}, err
+	}
+	return contract.DiskVolume{ID: id, Roots: []string{root},
+		TotalBytes: total, FreeBytes: free, FloorBytes: Floor(total)}, nil
 }
 
 // Floor is the free space every volume keeps (MY-58): about 40 GiB, and on

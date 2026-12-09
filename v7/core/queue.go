@@ -41,6 +41,9 @@ type Config struct {
 	LegacyFingerprint func(contract.Spec) string
 	FileRetention     time.Duration // default 72h; 0 keeps everything
 	RestartGrace      time.Duration // wait for reports before requeueing after a restart
+	StoreHost         string        // worker colocated with the queue file store
+	StoreVolume       string        // filesystem identity, checked against the worker report
+	StoreDemand       func() uint64 // atomic read of upload admission demand
 }
 
 // DefaultFileRetention is MY-47's 72 hours.
@@ -67,14 +70,14 @@ type Queue struct {
 	estimator    contract.Estimator
 	estAt        int // len(obs) the estimator was built from
 	plan         contract.Plan
-	needed       map[string]string // cache or environment key -> highest class of queued work needing it
 	fleet        contract.FleetRelease
 	openedAt     time.Time
 	condemned    map[string]bool   // files condemned by the last CondemnFiles call
 	fence        map[string]uint64 // file -> epoch of its last condemnation change
 	epoch        uint64            // rises with every CondemnFiles call
 	named        map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep        sync.Mutex        // one CondemnFiles pass at a time
+	sweep        sync.Mutex        // serializes changes to the active file sweep
+	sweepBefore  time.Time         // index cutoff of the active sweep
 
 	planMu   sync.Mutex // one plan pass at a time
 	dirty    bool

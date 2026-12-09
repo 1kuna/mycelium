@@ -796,3 +796,20 @@ func TestWindowsAndWSLSharePhysicalLimits(t *testing.T) {
 		t.Fatalf("advertised CUDA on the native lane: %+v", a)
 	}
 }
+
+func TestScratchHoldRequestsWorkerReclamation(t *testing.T) {
+	m := node("a", 8, 64)
+	m.Sample.Disk[0].FreeBytes = 39 * gb
+	j := cpuJob("j", 2, 4)
+	j.Variants[0].MinScratch = 2 * gb
+	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if startOf(p, j.ID) != nil || p.DiskNeed[m.ID] != 2*gb {
+		t.Fatalf("below the floor: starts %v, disk demand %v", p.Starts, p.DiskNeed)
+	}
+
+	m.Sample.Disk[0].FreeBytes = 42 * gb
+	p = planChecked(t, snapshot([]contract.MachineView{m}, j))
+	if startOf(p, j.ID) == nil || len(p.DiskNeed) != 0 {
+		t.Fatalf("after reclamation: starts %v, disk demand %v", p.Starts, p.DiskNeed)
+	}
+}

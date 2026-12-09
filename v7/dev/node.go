@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
+	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
 )
@@ -40,11 +42,12 @@ type QueueConfig struct {
 
 // QueueNode is a running queue authority and its HTTP surface.
 type QueueNode struct {
-	Queue   *core.Queue
-	Blobs   contract.Blobs
-	Handler http.Handler
-	cfg     QueueConfig
-	mirror  mirror // nil without a NAS root
+	Queue    *core.Queue
+	Blobs    contract.Blobs
+	Handler  http.Handler
+	cfg      QueueConfig
+	mirror   mirror // nil without a NAS root
+	pressure <-chan struct{}
 }
 
 // mirror is the checkpoint mirror as the node drives it (*files.Mirror).
@@ -90,12 +93,20 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	n.pressure = blobs.Pressure()
+	var storeHost, storeVolume string
+	if cfg.API.Local != nil {
+		if vol, err := probe.Volume(root); err == nil {
+			storeHost, storeVolume = cfg.API.Local.Host, vol.ID
+		}
+	}
 	q, err := core.Open(core.Config{
 		DB: cfg.DB, Clock: cfg.Clock, Blobs: blobs,
 		CheckInputs: files.CheckInputs(cfg.NASRoot),
 		Planner:     plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
+		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	})
 	if err != nil {
 		return nil, err
@@ -178,10 +189,11 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-next:
-			if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
-				return err
-			}
 			next = n.cfg.Clock.After(sweepEvery)
+		case <-n.pressure:
+		}
+		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
+			log.Printf("queue: file retention: %v", err)
 		}
 	}
 }
