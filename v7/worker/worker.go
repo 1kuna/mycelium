@@ -98,6 +98,7 @@ type worker struct {
 
 	wake       chan struct{}
 	sampleWake chan struct{} // a host signal: sample now
+	diskWake   chan struct{} // an accepted check-in found disk pressure
 	logWake    chan struct{} // a check-in got through: send the next log chunks
 	// bound closes when a check-in from this session has got through, so the
 	// queue holds this machine's attempts under it: the first one rebinds
@@ -112,6 +113,7 @@ type worker struct {
 	readInv       bool     // inventory refresh requested by the probe
 	toolsAsked    []string // every tool name the queue asked about this session
 	sample        contract.Sample
+	diskNeed      map[string]uint64 // accepted check-in: volume -> bytes needed above the floor
 	retiredCaches []contract.RetiredCache
 	memoryAt      time.Time // when the last memory reading finished on this clock
 	owners        ownersPeak
@@ -148,6 +150,7 @@ func newWorker(cfg Config) (*worker, error) {
 		environ:    os.Environ(),
 		wake:       make(chan struct{}, 1),
 		sampleWake: make(chan struct{}, 1),
+		diskWake:   make(chan struct{}, 1),
 		logWake:    make(chan struct{}, 1),
 		bound:      make(chan struct{}),
 		attempts:   map[contract.AttemptRef]*attempt{},
@@ -201,34 +204,55 @@ func (w *worker) run(ctx context.Context) error {
 	}
 }
 
-// Revisit the floor even on an idle worker: programs outside Mycelium can
-// use the same disk. The hourly pass also retries deferred migration
-// cleanup without putting disk walks on the check-in path.
+// Floor crossings and new demand wake the same sweep used by staging.
+// The hourly pass retries remaining pressure and prunes abandoned data.
 func (w *worker) maintainDisk(ctx context.Context) {
 	if !w.awaitBound(ctx) {
 		return
 	}
+	next := w.clock.After(0)
 	for ctx.Err() == nil {
-		if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("worker: retired r6.77 caches: %v", err)
-		}
-		if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
-			log.Printf("worker: abandoned staging: %v", err)
-		}
-		if err := w.cfg.Envs.PruneRetired(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("worker: retired environments: %v", err)
-		}
-		for _, root := range []string{w.cfg.Node.StateRoot, w.cfg.Node.CacheRoot} {
-			if root == "" {
-				continue
+		select {
+		case <-ctx.Done():
+			return
+		case <-next:
+			if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("worker: retired r6.77 caches: %v", err)
 			}
-			if err := w.cfg.Sweeper.Need(ctx, root, 0); err != nil && ctx.Err() == nil {
+			if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
+				log.Printf("worker: abandoned staging: %v", err)
+			}
+			if err := w.cfg.Envs.PruneRetired(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("worker: retired environments: %v", err)
+			}
+			next = w.clock.After(time.Hour)
+		case <-w.diskWake:
+		}
+		w.mu.Lock()
+		disk, need := w.sample.Disk, w.diskNeed
+		w.mu.Unlock()
+		sweep := func(path string, bytes uint64) {
+			if err := w.cfg.Sweeper.Need(ctx, path, bytes); err != nil && ctx.Err() == nil {
 				log.Printf("worker: disk floor: %v", err)
 			}
 		}
+		for _, vol := range disk {
+			if len(vol.Roots) > 0 {
+				sweep(vol.Roots[0], need[vol.ID])
+			}
+		}
+		// The sampler may be late or miss one root. Restore the floor at
+		// either root even when its volume is absent from the last sample.
+		for _, root := range []string{w.cfg.Node.StateRoot, w.cfg.Node.CacheRoot} {
+			if root != "" && !slices.ContainsFunc(disk, func(vol contract.DiskVolume) bool {
+				return slices.Contains(vol.Roots, root)
+			}) {
+				sweep(root, 0)
+			}
+		}
 		select {
-		case <-ctx.Done():
-		case <-w.clock.After(time.Hour):
+		case w.sampleWake <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -436,6 +460,7 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	w.mu.Unlock()
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
+	w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 	w.answerTools(reply.Tools)
 	w.apply(reply)
 	select {
@@ -451,6 +476,31 @@ func (w *worker) cycle(ctx context.Context) {
 	w.mu.Lock()
 	w.left = reply.Leaving && len(w.attempts) == 0
 	w.mu.Unlock()
+}
+
+// requestDisk runs after the queue has supplied current cache custody. A
+// stable shortage does not rescan the caches on every check-in.
+func (w *worker) requestDisk(volumes []contract.DiskVolume, need map[string]uint64) {
+	for _, vol := range volumes {
+		if vol.FreeBytes < vol.FloorBytes {
+			if need == nil {
+				need = map[string]uint64{}
+			}
+			if _, ok := need[vol.ID]; !ok {
+				need[vol.ID] = 0
+			}
+		}
+	}
+	w.mu.Lock()
+	same := maps.Equal(w.diskNeed, need)
+	w.diskNeed = need
+	w.mu.Unlock()
+	if !same && len(need) > 0 {
+		select {
+		case w.diskWake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // rebindLocked records that the queue now holds every attempt under this
