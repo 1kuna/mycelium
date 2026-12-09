@@ -146,9 +146,7 @@ func TestDrainNeverLeavesTheFleetPartlyDrained(t *testing.T) {
 	}
 }
 
-// Preflight records which hosts are already off and their own maintenance;
-// rollback puts an already-drained host back as it was, after the stop
-// phase disabled it.
+// Preflight records which hosts are already off and their own maintenance.
 func TestAlreadyOffHostsKeepTheirMaintenance(t *testing.T) {
 	t.Parallel()
 	f := newDrainFleet(t)
@@ -174,14 +172,4 @@ func TestAlreadyOffHostsKeepTheirMaintenance(t *testing.T) {
 		t.Fatalf("off-before %q", got)
 	}
 
-	os.Remove(f.calls)
-	cmd = exec.Command("sh", "-c", "SVC=process\n"+remoteLib(t)+"\nrestore_off host-x && restore_off host-q")
-	cmd.Env = append(os.Environ(), "HOME="+home)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("restore_off: %v %s", err, out)
-	}
-	calls, _ := os.ReadFile(f.calls)
-	if want := "host off host-x --reason repair bay --expected-return 2026-12-20T00:00:00Z --config " + filepath.Join(home, ".local/share/mycelium/queue/config.json") + "\n"; string(calls) != want {
-		t.Fatalf("rollback restore wrote %q, want %q", calls, want)
-	}
 }

@@ -160,6 +160,10 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 </details>
 
+### r6.77 cutover finalization
+
+- 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Implementation and fleet verification are tracked in [#2962](https://github.com/1kuna/mycelium/issues/2962).
+
 ### 7. One runtime; fix forward
 <a id="my-03"></a><a id="my-42"></a>
 
