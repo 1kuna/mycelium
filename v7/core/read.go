@@ -409,7 +409,11 @@ func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
 	for i, t := range q.policy.Tiers {
 		for _, sel := range t.Selectors {
 			if ok, _ := path.Match(sel, s.Project+"/"+s.Class); ok {
-				return &contract.PriorityPolicyRef{Tier: t.Name, Index: i, Selector: sel, Revision: q.policy.Revision}
+				name := t.Name
+				if s.Class == "interactive" && !strings.HasSuffix(sel, "/interactive") {
+					name = "interactive"
+				}
+				return &contract.PriorityPolicyRef{Tier: name, Index: i, Selector: sel, Revision: q.policy.Revision}
 			}
 		}
 	}

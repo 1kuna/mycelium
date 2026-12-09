@@ -42,6 +42,8 @@ const DefaultPolicy = `version: 1
 tiers:
   - name: production
     selectors: ["*/production"]
+  - name: interactive
+    selectors: ["*/interactive"]
   - name: deadline
     selectors: ["*/deadline"]
   - name: experiment

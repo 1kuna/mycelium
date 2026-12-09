@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"reflect"
@@ -165,7 +166,6 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				reply.Directives = append(reply.Directives, *d)
 			}
 		}
-		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		for _, r := range c.Sample.Attempts {
 			id := store.AttemptID(r.Ref)
 			a := w.attemptOr(id)
@@ -176,6 +176,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				w.attempt(id).PeakSamples = peaks
 			}
 		}
+		if m != nil {
+			q.admitStarts(w, m, c.Sample, &reply)
+		}
+		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
 	})
 	if err != nil {
@@ -184,19 +188,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if m = q.machines[c.Machine]; m == nil {
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
 	}
-	if slices.ContainsFunc(reply.Directives, func(d contract.Directive) bool { return d.Action == contract.ActStart }) {
-		expected := map[contract.AttemptRef]uint64{}
-		for _, a := range q.attempts {
-			if a.Machine == c.Machine {
-				expected[a.Ref] = a.Expected["ram"]
-			}
-		}
-		if m.awaitingRAM(c.Sample) || !c.Sample.RAMRoom(expected) {
-			reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
-				return d.Action == contract.ActStart
-			})
-		}
-	}
+
 	workerStops := map[contract.AttemptRef]bool{}
 	for _, r := range c.Attempts {
 		if r.Stopping {
@@ -467,6 +459,79 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 		}
 		if x.ID != y.ID || x.FloorBytes != y.FloorBytes || x.TotalBytes != y.TotalBytes ||
 			x.FreeBytes>>30 != y.FreeBytes>>30 || fits(x) != fits(y) {
+			return true
+		}
+	}
+	return false
+}
+
+// admitStarts checks grants in plan order against the check-in that would
+// deliver them. Reconciliation and first offer share one custody write.
+func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, reply *contract.CheckinReply) {
+	pending := map[contract.AttemptRef]bool{}
+	var starts []contract.Directive
+	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
+		if d.Action != contract.ActStart {
+			return false
+		}
+		pending[d.Ref] = true
+		starts = append(starts, d)
+		return true
+	})
+	if len(starts) == 0 || m.awaitingRAM(sample) || sample.MemoryStale {
+		return
+	}
+	expected := map[contract.AttemptRef]map[string]uint64{}
+	exclusive := map[contract.AttemptRef][]string{}
+	hold := func(a *store.Attempt) {
+		expected[a.Ref] = a.Expected
+		if a.Whole {
+			exclusive[a.Ref] = a.Devices
+		}
+	}
+	for id := range q.attempts {
+		if a := w.attemptOr(id); a.Machine == m.rec.ID && !a.Released && !pending[a.Ref] {
+			hold(a)
+		}
+	}
+	slices.SortFunc(starts, func(x, y contract.Directive) int {
+		a, b := w.attemptOr(store.AttemptID(x.Ref)), w.attemptOr(store.AttemptID(y.Ref))
+		return cmp.Or(a.GrantedAt.Compare(b.GrantedAt), cmp.Compare(a.GrantOrder, b.GrantOrder), compare(x.Ref.Job, y.Ref.Job))
+	})
+	for _, d := range starts {
+		id := store.AttemptID(d.Ref)
+		a := w.attemptOr(id)
+		hold(a)
+		if sample.PoolsRoom(a.Ref, expected, exclusive) {
+			if a.Unsent {
+				w.attempt(id).Unsent = false
+			}
+			reply.Directives = append(reply.Directives, d)
+			continue
+		}
+		delete(expected, a.Ref)
+		delete(exclusive, a.Ref)
+		if a.Unsent && grantOutgrewPool(a, sample) {
+			wa := w.attempt(id)
+			wa.Released = true
+			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: "memory_reading_changed"}, nil)
+		}
+	}
+}
+
+// A grant never sent to a worker can be replaced when fresh readings
+// invalidate its size. Ordinary contention keeps the existing grant.
+func grantOutgrewPool(a *store.Attempt, sample contract.Sample) bool {
+	for _, p := range sample.Pools {
+		bytes, held := a.Expected[p.Name]
+		if !held || a.Whole && slices.Contains(a.Devices, p.Name) {
+			continue
+		}
+		if bytes > p.Ceiling() {
+			return true
+		}
+		source := a.MemorySources[p.Name]
+		if (source == contract.MemoryCapacity || source == contract.MemoryMedian) && bytes > p.Reach(sample.Attempts) {
 			return true
 		}
 	}

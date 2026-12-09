@@ -121,9 +121,11 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   reasons, tools, network, environment lock, targets. A host, device or target
   is named only through one reasoned `advanced.pin` (MY-27, MY-31, MY-69).
 - No GPU-to-CPU fallback unless `advanced.allow_cpu_fallback` (MY-54).
-- Classes: `production`, `deadline`, `experiment` (default), `ci`, `test`,
-  `batch`, `rollout`, `eval`. The policy orders classes and projects into
-  tiers.
+- Classes are `production`, `interactive`, `deadline`, `experiment` (default),
+  `ci`, `test`, `batch`, `rollout` and `eval`. The queue places production
+  before interactive to protect production work. The policy orders projects
+  and classes within the production, interactive and remaining tiers.
+  [MY-76](../DECISIONS.md#my-76)
 - **Submission identity.** `(project, submission_key)` is unique. The queue
   persists key, spec and job ID before replying. An identical repeat returns
   the same job, even a finished one, and never reruns it. A different spec
@@ -165,7 +167,10 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   A failed route stays a route: its lower success makes it costlier (§2.4).
 - **Preflight and failures** ([MY-75](../DECISIONS.md#my-75)). Submission
   validates the job spec, extension and version, environment lock and its
-  companion files, declared placement and resume requirements, stored files,
+  companion files, declared placement and resume requirements, static fleet
+  feasibility against registered machines (refusing with `no_qualified_target`
+  and actionable fixes when no registered machine can ever satisfy the job's
+  targets, pins, or hardware requirements), stored files,
   dependency mappings, and shared NAS paths readable from the queue. The
   response lists the independent problems found before any job is queued.
   Workers verify source, inputs, model snapshots and accepted checkpoint
@@ -210,8 +215,8 @@ The scheduler is the design's
 [never-stuck section](../design-proposal.md#measured-work-and-completion-aware-placement),
 built whole. What package `plan` must do:
 
-1. **Rank is a hard order.** Heads are taken by tier (default production,
-   deadline, everything else), then project weight (MY-68), then fair share
+1. **Rank is a hard order.** Heads are taken by tier (production,
+   interactive, then the configured remaining tiers), then project weight (MY-68), then fair share
    (furthest below its share of recent use, 24-hour half-life), then within a
    project: later stages of started pipelines first, then explicit front,
    deadline, age. A lower-ranked job never starts ahead of a higher-ranked one
@@ -226,29 +231,35 @@ built whole. What package `plan` must do:
    resume there. That is the whole list.
 3. **One estimate per (work, variant, machine)** from package `learn`:
    duration (decayed mean and spread), success (accepted ÷ attributed ends),
-   setup (measured build, check and staging), memory v2 expected peaks,
+   setup (measured build, check and staging), memory expected peaks (exact
+   recipe -> sibling command+environment -> declared -> RAM family median ->
+   single-pool reach; see [v7 scheduling model](scheduling-model.md)),
    measured cores, measured save time. Fallbacks for a missing key: same work
-   and variant on the same platform, then (memory only) the family, then
-   unknown. A job's own attempts outrank its kind's. No benchmark, probe or
+   and variant on the same platform, then (RAM memory only) the family median,
+   then unknown. A job's own attempts outrank its kind's. No benchmark, probe or
    forecast feeds it (MY-49).
 4. **One objective.** Within rank order, each head takes the route with the
    least `T = wait + setup + duration ÷ success` (`contract.Estimate.T`).
-   Routes whose `T` differ by less than their combined spread tie, and
-   today's order breaks the tie: fewer jobs whose only opening is there,
-   least scarce machine (MY-18), CPU work off card machines, warm cache,
-   existing environment, smaller machine, then ID. With no history every
-   spread is unbounded, so the objective starts as the tie order and departs
-   only on clear evidence.
+   Routes whose `T` differ by less than their combined spread tie, and the tie
+   order breaks the tie: starts now, fewer jobs whose only opening is there,
+   least scarce machine (MY-18), CPU work off card machines, fewer cards (one
+   card before sharded), warm cache, existing environment, smaller machine,
+   pack occupied machines/cards tightly before empty ones, then ID. With no
+   history every spread is unbounded, so the objective starts as the tie order
+   and departs only on clear evidence.
 5. **A slower machine takes the job** unless faster routes are expected to
    finish it, and the comparable backlog behind it, first; then the job waits
    as `faster_elsewhere` with `By` = that start.
 6. **Fences and backfill.** A head that fits a pool's reach but not its free
    room fences that room until its earliest start `t*` (memory v2 R3).
-   Lower-ranked work may start past a fence when its duration's upper bound
-   ends before `t*`, or when it leaves the head's room free. Unknown
-   durations backfill by room only.
-7. **Making room** (MY-56, MY-70, MY-26, MY-18). Production that doesn't fit
-   releases lower-tier attempts on one chosen host, only if releasing them
+   Lower-ranked work may start past a fence when it leaves the head's room free,
+   when its wall limit plus known setup and save time fits before `t*`,
+   or when it is movable (`resumable` or `preemptible`) and another attempt
+   still holds the head's room. Once those blockers finish, the head reclaims remaining backfill immediately and
+   blocks further movable backfill while releasing, preventing starvation
+   ([scheduling-model.md](scheduling-model.md)).
+7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76). Production or
+   interactive work that needs room releases lower-tier attempts on one chosen host, only if releasing them
    all would make it fit (memory v2 R2), preferring idle capacity anywhere.
    Same-tier higher-ranked work moves resumable lower-ranked work. Portable
    work leaves a machine that is the only one able to run waiting work. A
@@ -256,7 +267,11 @@ built whole. What package `plan` must do:
    replaces every r6.77 back-off: after two planned stops, a job runs at
    least its measured move cost before another priority stop. Production
    never yields to non-production. Work that can't save is never stopped for
-   rank.
+   rank. Persistent contention from batch work earns one protected batch
+   attempt on a route once its interactive resident has had time to recover
+   the cost of a move and a control window. The resident yields through the
+   same release path and returns at interactive rank. Production still has
+   priority over both.
 8. **Every waiting job has one reason** (`contract.Reason`) with owner,
    clearing condition, and `By` when Mycelium owns it. "Can't run anywhere"
    only when every machine rules the job out; otherwise the reason is the one
@@ -272,12 +287,14 @@ built whole. What package `plan` must do:
     unless its recipe asks for the host (#2832). A build that fails on one
     machine lowers that route's success; when every compatible builder fails
     deterministically, the job fails with one finding and one action.
-11. **Memory** follows the [v7 memory model](memory-model.md), applying
-    memory v2 (MY-60) with one ruled RAM reserve, measured owners' peak,
-    and memory-based card placement ([December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09)). Each attempt has an expected peak E in
-    each pool it uses. The planner applies R1–R3 and the queue's RAM move.
-    The worker applies the immediate short-RAM stop. Learning applies R5.
-    CPU is charged measured cores (MY-61).
+11. **Memory** follows the [v7 memory model](memory-model.md) and
+    [v7 scheduling model](scheduling-model.md), applying memory v2 (MY-60) with
+    one ruled RAM reserve, measured owners' peak, sibling memory learning, and
+    memory-based card placement
+    ([December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09)). Each
+    attempt has an expected peak E in each pool it uses. The planner applies
+    R1–R3 and the queue's RAM move. The worker applies the immediate short-RAM
+    stop. Learning applies R5. CPU is charged measured cores (MY-61).
 
 The planner is a pure function over a `contract.Snapshot`. One pass fills
 every free slot it can; a check-in hands a machine all of its planned starts.

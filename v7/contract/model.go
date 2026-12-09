@@ -163,34 +163,55 @@ func (r AttemptReading) MemoryCharge(pool string, expected uint64) (commit, hold
 	return commit, commit - foot
 }
 
-// RAMRoom reports whether measured RAM can cover all existing reservations,
-// including a grant about to start.
-func (s Sample) RAMRoom(expected map[AttemptRef]uint64) bool {
+// PoolsRoom rechecks the candidate grant's pools against fresh measurements
+// and the attempts already holding each of those pools.
+func (s Sample) PoolsRoom(candidate AttemptRef, expected map[AttemptRef]map[string]uint64, exclusive map[AttemptRef][]string) bool {
+	if s.MemoryStale {
+		return false
+	}
+	pools := make(map[string]Pool, len(s.Pools))
 	for _, p := range s.Pools {
-		if p.Name != "ram" {
-			continue
+		pools[p.Name] = p
+	}
+	ram, ok := pools["ram"]
+	if !ok || ram.BlocksStart() {
+		return false
+	}
+	readings := make(map[AttemptRef]AttemptReading, len(s.Attempts))
+	for _, r := range s.Attempts {
+		if _, live := expected[r.Ref]; !live {
+			return false // wait for the pool reading after release
 		}
-		if s.MemoryStale || p.BlocksStart() {
+		readings[r.Ref] = r
+	}
+	for name := range expected[candidate] {
+		p, ok := pools[name]
+		if !ok {
 			return false
 		}
 		free, ceiling := p.FreeBytes-min(p.FreeBytes, p.ReserveBytes), p.Ceiling()
-		readings := make(map[AttemptRef]AttemptReading, len(s.Attempts))
-		for _, r := range s.Attempts {
-			if _, live := expected[r.Ref]; !live {
-				return false // wait for the pool reading after release
+		holders, hasWhole := 0, false
+		for ref, poolsMap := range expected {
+			e, ok := poolsMap[name]
+			if !ok {
+				continue
 			}
-			readings[r.Ref] = r
-		}
-		for ref, e := range expected {
-			commit, hold := readings[ref].MemoryCharge("ram", e)
+			holders++
+			if slices.Contains(exclusive[ref], name) {
+				hasWhole = true
+				continue
+			}
+			commit, hold := readings[ref].MemoryCharge(name, e)
 			if commit > ceiling || hold > free {
 				return false
 			}
 			ceiling, free = ceiling-commit, free-hold
 		}
-		return true
+		if hasWhole && holders > 1 {
+			return false
+		}
 	}
-	return false
+	return true
 }
 
 // Sample is one live reading, taken together.
@@ -316,10 +337,6 @@ type PoolPeak struct {
 	Killed   bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
 }
 
-// WholeCard is Estimate.PeakCard for a discrete card with no measured
-// device peak: the job holds the whole card (memory v2 R6).
-const WholeCard = uint64(math.MaxUint64)
-
 // ReadyKey is the Ready entry a machine reports once an extension variant
 // is qualified there, and "" for a variant that needs no qualification.
 func ReadyKey(v Variant) string {
@@ -376,7 +393,7 @@ type Estimate struct {
 	HostSource   MemorySource  `json:"-"`
 	CardSource   MemorySource  `json:"-"`
 	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
-	PeakCard     uint64        `json:"peak_card"` // total balanced device need, or WholeCard without evidence
+	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
 }
@@ -441,6 +458,7 @@ type RunningAttempt struct {
 	Stopping  bool
 	StopAt    time.Time // when the stop began (zero unless Stopping)
 	Resumable bool
+	Backfill  bool // started as movable backfill behind a higher-ranked fence
 	LastSave  time.Time
 	Class     string
 }
@@ -449,7 +467,7 @@ type RunningAttempt struct {
 type JobView struct {
 	ID              string
 	Project         string
-	Class           string // production | deadline | experiment | ci | test | batch | rollout | eval
+	Class           string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
 	State           JobState
 	Ready           bool   // dependencies accepted; false => ReasonUpstream
 	Upstream        string // the producer job while not Ready
@@ -471,6 +489,9 @@ type JobView struct {
 	PinDevice       string
 	Resumable       bool
 	Preemptible     bool
+	WaitingSince    time.Time
+	InteractiveTurn string            // machine whose interactive resident yielded to this batch job
+	WallTime        time.Duration     // declared execution upper bound; 0 = unbounded
 	ResumeTargets   []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
 	PlannedStops    int
 	LastPlannedStop time.Time
@@ -490,7 +511,7 @@ type RouteKey struct {
 // weights, allow-lists and limits. Its YAML form is the r6.77 policy document.
 type Policy struct {
 	Revision uint64
-	Tiers    []Tier             // ordered; default production, deadline, experiment
+	Tiers    []Tier             // ordered within the production, interactive and batch bands
 	Weights  map[string]float64 // project -> weight, default 1
 	Allow    map[string][]string
 	Limits   map[string]int // project -> max running attempts
@@ -502,23 +523,35 @@ type Tier struct {
 	Selectors []string
 }
 
-// Tier is a job's rank tier, the first key of the rank order (lower ranks
-// first). The policy's ordered selectors match "project/class" (shell
-// patterns). Without tiers the default order is production, deadline,
-// everything else.
+// Tier keeps production first and interactive second. Policy selectors
+// order projects and classes within those bands.
 func (p Policy) Tier(project, class string) int {
+	index := p.tierIndex(project, class)
+	band := p.InteractiveTurnTier()
+	switch class {
+	case "production":
+		return index
+	case "interactive":
+		return band + 1 + index
+	default:
+		return 2*band + 1 + index
+	}
+}
+
+// InteractiveTurnTier is the rank of the batch job for which an interactive
+// attempt has already released room. Production still goes first.
+func (p Policy) InteractiveTurnTier() int { return max(2, len(p.Tiers)+1) }
+
+func (p Policy) tierIndex(project, class string) int {
 	if len(p.Tiers) == 0 {
-		switch class {
-		case "production":
+		if class == "deadline" {
 			return 0
-		case "deadline":
-			return 1
 		}
-		return 2
+		return 1
 	}
 	for i, tier := range p.Tiers {
-		for _, sel := range tier.Selectors {
-			if ok, _ := path.Match(sel, project+"/"+class); ok {
+		for _, selector := range tier.Selectors {
+			if matched, _ := path.Match(selector, project+"/"+class); matched {
 				return i
 			}
 		}
@@ -526,14 +559,7 @@ func (p Policy) Tier(project, class string) int {
 	return len(p.Tiers)
 }
 
-// SharesDevice is the one rule for two live attempts on one device. The
-// planner applies it when it grants and the worker when it launches, on the
-// same recorded facts: they may share the device unless either holds its
-// devices whole. Whether both fit is per-device room (memory v2 R1), which
-// only the planner judges. An attempt holds its devices whole when its
-// variant asks for them (advanced.exclusive: device) or its card E is the
-// whole card because no device peak is measured (memory v2 R6); the planner
-// decides that once, at the grant, and the attempt carries it as Whole.
+// SharesDevice applies the same exclusivity rule at grant and launch.
 func SharesDevice(heldWhole, wantedWhole bool) bool { return !heldWhole && !wantedWhole }
 
 // Plan is the planner's whole answer for one snapshot.
@@ -555,6 +581,7 @@ type MemorySource string
 const (
 	MemoryDeclared MemorySource = "declared"
 	MemoryLearned  MemorySource = "learned"
+	MemorySibling  MemorySource = "sibling"
 	MemoryDoubled  MemorySource = "doubled"
 	MemoryMedian   MemorySource = "platform_median"
 	MemoryCapacity MemorySource = "capacity"
@@ -568,6 +595,7 @@ type Start struct {
 	Variant       int
 	Devices       []string
 	Whole         bool // holds its devices whole (SharesDevice)
+	Backfill      bool // admitted as movable backfill behind a fence
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
 	MemorySources map[string]MemorySource
@@ -580,17 +608,18 @@ type Start struct {
 type StopCause string
 
 const (
-	StopPreempt StopCause = "preempt"      // higher tier needs the room (MY-56)
-	StopRank    StopCause = "rank"         // higher-ranked same-tier waiting work (MY-70)
-	StopYield   StopCause = "scarce_yield" // portable work leaves a scarce host (MY-18, MY-26)
-	StopMemory  StopCause = "memory"       // memory v2 R4
-	StopOwner   StopCause = "owner"        // owner return / pressure (worker freezes first)
-	StopLeave   StopCause = "leave"
-	StopOff     StopCause = "maintenance"
-	StopUpgrade StopCause = "upgrade"
-	StopCancel  StopCause = "cancel"
-	StopSplit   StopCause = "split" // network-split duplicate (keep the newest save)
-	StopPause   StopCause = "pause" // myce pause --yield
+	StopPreempt         StopCause = "preempt"          // higher tier needs the room (MY-56)
+	StopRank            StopCause = "rank"             // higher-ranked same-tier waiting work (MY-70)
+	StopInteractiveTurn StopCause = "interactive_turn" // an interactive resident yields after sustained batch contention
+	StopYield           StopCause = "scarce_yield"     // portable work leaves a scarce host (MY-18, MY-26)
+	StopMemory          StopCause = "memory"           // memory v2 R4
+	StopOwner           StopCause = "owner"            // owner return / pressure (worker freezes first)
+	StopLeave           StopCause = "leave"
+	StopOff             StopCause = "maintenance"
+	StopUpgrade         StopCause = "upgrade"
+	StopCancel          StopCause = "cancel"
+	StopSplit           StopCause = "split" // network-split duplicate (keep the newest save)
+	StopPause           StopCause = "pause" // myce pause --yield
 )
 
 type Stop struct {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -35,6 +36,7 @@ type route struct {
 	start       time.Time
 	known       bool // start is known
 	prepare     bool
+	backfill    bool // admitted as movable backfill behind a fence
 }
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
@@ -49,7 +51,13 @@ func (r *route) cardNeed(d *device) int64 {
 
 // need is the room the route reserves: E on RAM and on each discrete card.
 func (r *route) need(cards []string) map[string]int64 {
-	n := map[string]int64{"ram": r.host}
+	n := map[string]int64{}
+	r.charge(n, cards)
+	return n
+}
+
+func (r *route) charge(n map[string]int64, cards []string) {
+	n["ram"] = r.host
 	if r.guestRAM != "" {
 		n[r.guestRAM] = r.host
 	}
@@ -60,7 +68,6 @@ func (r *route) need(cards []string) map[string]int64 {
 			}
 		}
 	}
-	return n
 }
 
 // endsBy reports that the route, started at start, ends before until even
@@ -70,13 +77,43 @@ func (r *route) endsBy(start, until time.Time) bool {
 	return ok && !end.After(until)
 }
 
-// upper is the route's end, started at start, at its duration's upper bound.
+// upper uses the worker's time limit plus known setup and save time. A
+// statistical run-time estimate helps choose a route but cannot bound it.
 func (r *route) upper(start time.Time) (time.Time, bool) {
-	e := r.est
-	if e.Duration == contract.Unknown || e.Spread == contract.Unknown || e.Setup == contract.Unknown {
+	if r.est.Setup == contract.Unknown || r.prepare || r.j.v.WallTime <= 0 {
 		return time.Time{}, false
 	}
-	return start.Add(e.Setup + e.Duration + e.Spread), true
+	return start.Add(r.est.Setup).Add(wallLimit(r.j.v, r.est)), true
+}
+
+func wallLimit(j *contract.JobView, e contract.Estimate) time.Duration {
+	if j.WallTime == 0 || !j.Resumable {
+		return j.WallTime
+	}
+	save := e.SaveTime
+	if save <= 0 {
+		save = firstSave
+	}
+	if j.WallTime > math.MaxInt64-save {
+		return math.MaxInt64
+	}
+	return j.WallTime + save
+}
+
+// expectedRun is a forecast for route cost and fences. A declared wall time
+// bounds even a job without a learned duration.
+func expectedRun(j *contract.JobView, e contract.Estimate) time.Duration {
+	limit := wallLimit(j, e)
+	if j.Class == "interactive" || e.Duration == contract.Unknown {
+		if limit > 0 {
+			return limit
+		}
+		return contract.Unknown
+	}
+	if limit > 0 {
+		return min(limit, e.Duration)
+	}
+	return e.Duration
 }
 
 // routes evaluates every variant of a job on every machine.
@@ -95,26 +132,31 @@ func (p *pass) evaluate(j *job, vi int, m *machine) *route {
 	return p.evaluateVariant(j, vi, m, v, p.estimate(j, vi, m))
 }
 
-func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
-	r := &route{j: j, m: m, vi: vi, v: v, est: e}
-	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
-		return r
-	}
-	r.host = clampBytes(r.est.PeakHost)
-	r.cores = r.est.Cores
+func (r *route) sizeHost() {
+	v := r.v
+	r.host = clampBytes(max(v.MinHostBytes, r.est.PeakHost))
+	r.cores = max(r.est.Cores, float64(v.MinCPUCores))
 	if r.cores <= 0 {
 		r.cores = float64(v.CPUCores)
 	}
 	r.scratch = clampBytes(v.MinScratch)
 	r.wholeHost = v.Exclusive && v.Cards == 0
-	lane, _ := m.v.Inventory.Lane(v.Target)
+	lane, _ := r.m.v.Inventory.Lane(v.Target)
 	r.guestRAM = lane.RAMPool
+}
+
+func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
+	r := &route{j: j, m: m, vi: vi, v: v, est: e}
+	if r.ruled = ruleOut(j.v, v, m); r.ruled != "" {
+		return r
+	}
+	r.sizeHost()
 	switch ram := m.pools["ram"]; {
-	case ram != nil && r.host > ram.ceil:
+	case ram != nil && r.host > m.ramCapacity():
 		r.ruled = "too small for its expected peak"
 		if m.unified && v.Cards > 0 {
-			r.ruled = fmt.Sprintf("one %s card uses unified RAM: needs %s, %s available after reserve and owners' use",
-				v.Target.Platform, gib(r.host), gib(ram.ceil))
+			r.ruled = fmt.Sprintf("one %s card uses unified RAM: needs %s, %s capacity after reserve",
+				v.Target.Platform, gib(r.host), gib(m.ramCapacity()))
 		}
 	case r.guestRAM != "" && m.pools[r.guestRAM] != nil && r.host > m.pools[r.guestRAM].ceil:
 		r.ruled = "too little guest memory for its expected peak"
@@ -177,12 +219,15 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	var g gone // what has released by the route's start
 	if cards, ok := m.fit(r, nil); ok {
 		r.fits, r.devices, r.start, r.known = true, cards, p.now, true
-	} else if r.start, r.devices, g, r.known = m.earliest(r, p.now); !r.known {
-		cards, reach := m.fit(r, every)
+	} else if r.start, r.devices, g, r.known = p.earliest(r); !r.known {
+		nonInteractive := func(h *holder) bool { return !p.immovableInteractive(r, h) }
+		cards, reach := m.fit(r, nonInteractive)
 		if !reach {
 			by := p.soon(m)
 			detail := short(r)
-			if free := m.slack("ram", every); free < r.host {
+			if ids := p.interactiveResidents(r); len(ids) > 0 {
+				detail = fmt.Sprintf("held by interactive %s; %s", strings.Join(ids, ", "), detail)
+			} else if free := m.slack("ram", every); free < r.host {
 				detail += fmt.Sprintf("; current readings account for %s after running attempts release",
 					gib(max(0, free)))
 			}
@@ -194,9 +239,9 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 			r.block = &b
 			return r
 		}
-		r.devices, g = cards, every
+		r.devices, g = cards, nonInteractive
 	}
-	r.fence = p.fenceOf(r, g)
+	r.fence, r.backfill = p.fenceOf(r, g)
 	return r
 }
 
@@ -205,13 +250,11 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 func (r *route) sizeDevices() string {
 	v, m := r.v, r.m
 	lane, _ := m.v.Inventory.Lane(v.Target)
-	// Only a separate, unmeasured device pool needs the first-run whole-card
-	// reservation. A unified card's memory commitment is entirely in RAM.
-	r.wholeDev = lane.ExclusiveGPU || v.Exclusive || !m.unified && r.est.PeakCard == contract.WholeCard
+	r.wholeDev = lane.ExclusiveGPU || v.Exclusive
 	var capacities []uint64
 	var largest uint64
 	for _, d := range m.devices {
-		if d.d.Platform != v.Target.Platform || r.j.v.PinDevice != "" && d.d.ID != r.j.v.PinDevice {
+		if !lane.DeviceFor(*v, *d.d, r.j.v.PinDevice) {
 			continue
 		}
 		r.cands = append(r.cands, d)
@@ -222,8 +265,13 @@ func (r *route) sizeDevices() string {
 		return "no compatible " + v.Target.Platform + " card"
 	}
 	total := max(v.MinDeviceBytes, r.est.PeakCard)
-	if r.est.PeakCard == contract.WholeCard {
-		total = max(v.MinDeviceBytes, v.FirstRunDevice)
+	if r.est.CardSource == contract.MemoryCapacity && !m.unified {
+		total = max(v.MinDeviceBytes, m.v.SingleCardReach(*v, r.j.v.PinDevice))
+		if total == 0 {
+			// Keep an unknown cold estimate out of a full pool. A subsequent
+			// sample can establish a nonzero reach.
+			total = largest
+		}
 	}
 	if m.unified {
 		// The learned and declared footprint is in RAM, not a device pool.
@@ -238,7 +286,10 @@ func (r *route) sizeDevices() string {
 		case m.unified:
 			return why + "; this host has one unified GPU"
 		case !v.Shardable:
-			return why + "; the command does not support sharding"
+			if w, _ := contract.DeviceWidth(capacities, total, true); w > 0 {
+				return why + "; the command does not support sharding; set needs.gpu.shardable: true if it can shard, or lower device memory"
+			}
+			return why + "; the command does not support sharding; lower device memory or add a larger target"
 		case r.j.v.PinDevice != "":
 			return why + "; the job pins one card"
 		default:
@@ -250,34 +301,55 @@ func (r *route) sizeDevices() string {
 	return ""
 }
 
-// fenceOf is the first higher-ranked head's fence that refuses r. Before it
-// is refused, r tries every other card set it can hold at its start and
-// takes the first every fence admits (MY-70).
-func (p *pass) fenceOf(r *route, g gone) *fence {
+// fenceOf is the first higher-ranked head's fence that refuses r, plus
+// whether admission relied on movable backfill. Before accepting movable
+// backfill or refusing r, card jobs try every other fitting card set and
+// prefer one admitted cleanly without backfill (MY-70).
+func (p *pass) fenceOf(r *route, g gone) (*fence, bool) {
 	m := r.m
 	start := r.startOr(p.soon(m))
-	first := r.refusingFence(start)
-	if first == nil || r.width == 0 {
-		return first
+	first, bf := p.refusingFence(r, start)
+	if first == nil && !bf || r.width == 0 {
+		return first, bf
 	}
 	tried := r.devices
+	var bfSet []string
+	if first == nil && bf {
+		bfSet = slices.Clone(tried)
+	}
 	for set := range cardSets(m.freeCards(r, g), r.width) {
 		r.devices = cardIDs(set)
-		if !slices.Equal(r.devices, tried) && r.refusingFence(start) == nil {
-			return nil
+		if slices.Equal(r.devices, tried) {
+			continue
 		}
+		f, needBF := p.refusingFence(r, start)
+		if f == nil && !needBF {
+			return nil, false
+		}
+		if f == nil && needBF && bfSet == nil {
+			bfSet = slices.Clone(r.devices)
+		}
+	}
+	if bfSet != nil {
+		r.devices = bfSet
+		return nil, true
 	}
 	r.devices = tried
-	return first
+	return first, false
 }
 
-func (r *route) refusingFence(start time.Time) *fence {
+func (p *pass) refusingFence(r *route, start time.Time) (*fence, bool) {
+	usedBF := false
 	for _, f := range r.m.fences {
-		if f.head.rank.compare(r.j.rank) < 0 && !f.admits(r, start) {
-			return f
+		if f.head.rank.compare(r.j.rank) < 0 {
+			ok, bf := f.admits(p, r, start)
+			if !ok {
+				return f, false
+			}
+			usedBF = usedBF || bf
 		}
 	}
-	return nil
+	return nil, usedBF
 }
 
 // uncontestedFirst orders cards so the ones fewer higher-ranked heads here
@@ -314,26 +386,11 @@ func clampBytes(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 // fingerprint, the digest or an explicit check decides it again. Withheld machines (off, silent, lending off,
 // owner pressure, a short disk) are blocks, not rule-outs.
 func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
-	inv := &m.v.Inventory
-	lane, ok := inv.Lane(v.Target)
-	switch {
-	case !ok:
-		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
-	case !lane.Allows(*v):
-		return "execution target supports plain confined commands only"
-	case jv.PinHost != "" && jv.PinHost != m.v.ID:
-		return "pinned to another host"
-	case jv.Allowed != nil && !slices.Contains(jv.Allowed, m.v.ID):
-		return "not on the allow-list"
-	case slices.Contains(jv.Excluded, m.v.ID):
-		return "excluded"
-	case v.MinHostBytes > inv.RAMBytes:
-		return "too little memory"
-	case v.MinCPUCores > inv.LogicalCPUs:
-		return "too few cores"
-	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
-		return "no sandbox"
-	case jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }):
+	lane, _ := m.v.Inventory.Lane(v.Target)
+	if why := hardwareRule(jv, v, m.v); why != "" {
+		return why
+	}
+	if jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
 		return "its checkpoint can't resume on this target"
 	}
 	for _, t := range v.Tools {
@@ -348,6 +405,80 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 	return ""
 }
 
+func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.MachineView) string {
+	inv := &m.Inventory
+	lane, ok := inv.Lane(v.Target)
+	switch {
+	case !ok:
+		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+	case !lane.Allows(*v):
+		return "execution target supports plain confined commands only"
+	case jv.PinHost != "" && jv.PinHost != m.ID:
+		return "pinned to another host"
+	case jv.Allowed != nil && !slices.Contains(jv.Allowed, m.ID):
+		return "not on the allow-list"
+	case slices.Contains(jv.Excluded, m.ID):
+		return "excluded"
+	case v.MinHostBytes > inv.RAMBytes:
+		return "too little memory"
+	case v.MinCPUCores > inv.LogicalCPUs:
+		return "too few cores"
+	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
+		return "no sandbox"
+	}
+	return ""
+}
+
+// StaticFit checks the same hardware and device width rules as placement
+// against registered capacity. It excludes mutable health, workloads and
+// qualification, and returns the RAM ceiling for memory-stop diagnosis.
+func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineView) (uint64, string) {
+	if why := hardwareRule(j, v, mv); why != "" {
+		return 0, why
+	}
+	lane, _ := mv.Inventory.Lane(v.Target)
+	unified := lane.Kind.MemoryLayout == "unified"
+	host, deviceMemory := v.DeclaredMemory(lane.Kind.MemoryLayout)
+	ram := mv.Inventory.RAMBytes
+	for _, pool := range mv.Sample.Pools {
+		if pool.CapacityBytes != 0 && (pool.Name == "ram" || pool.Name == lane.RAMPool) {
+			ram = min(ram, pool.CapacityBytes-min(pool.CapacityBytes, pool.ReserveBytes))
+		}
+	}
+	cores := float64(mv.Inventory.LogicalCPUs)
+	if mv.Role == "interactive" && mv.Inventory.SliceCores > 0 {
+		cores = min(cores, mv.Inventory.SliceCores)
+	}
+	var findings []string
+	if host > ram {
+		scope := "RAM"
+		if unified && v.Cards > 0 {
+			scope = "combined RAM because one " + v.Target.Platform + " card uses unified RAM"
+		}
+		findings = append(findings, fmt.Sprintf("needs %s %s, exceeds %s after reserve; lower the declared memory or add a larger target",
+			gib(clampBytes(host)), scope, gib(clampBytes(ram))))
+	}
+	if float64(max(v.MinCPUCores, v.CPUCores)) > cores {
+		findings = append(findings, "too few cores")
+	}
+	if slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
+		return v.MinScratch > vol.TotalBytes-min(vol.TotalBytes, vol.FloorBytes)
+	}) {
+		findings = append(findings, "too little disk above the floor")
+	}
+	if v.Cards > 0 {
+		m := &machine{v: mv, unified: unified}
+		for i := range mv.Inventory.Devices {
+			m.devices = append(m.devices, &device{d: &mv.Inventory.Devices[i]})
+		}
+		r := route{j: &job{v: j}, v: v, m: m, est: contract.Estimate{PeakCard: deviceMemory}}
+		if why := r.sizeDevices(); why != "" {
+			findings = append(findings, why)
+		}
+	}
+	return ram, strings.Join(findings, ". ")
+}
+
 // estimate is core's estimate for the route, or the no-history estimate
 // the design's table gives when core has none.
 func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
@@ -355,16 +486,18 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 		return e
 	}
 	v := &j.v.Variants[vi]
+	host, device := v.DeclaredMemory(m.v.Inventory.KindFor(v.Target).MemoryLayout)
 	e := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1, Cores: float64(v.CPUCores),
-		SaveTime: contract.Unknown, PeakHost: v.FirstRunHost}
-	switch {
-	case m.unified && v.Cards > 0:
-		device := max(v.FirstRunDevice, v.MinDeviceBytes)
-		e.PeakHost += min(device, ^uint64(0)-e.PeakHost)
-	case v.Cards > 0:
-		e.PeakCard = contract.WholeCard
+		SaveTime: contract.Unknown, PeakHost: host, PeakCard: device}
+	if v.Cards > 0 && !m.unified {
+		if device > 0 {
+			e.CardSource = contract.MemoryDeclared
+		} else {
+			e.PeakCard = m.v.SingleCardReach(*v, j.v.PinDevice)
+			e.CardSource = contract.MemoryCapacity
+		}
 	}
-	e.DeclaredHost = e.PeakHost > 0
+	e.DeclaredHost = host > 0
 	if e.DeclaredHost {
 		e.HostSource = contract.MemoryDeclared
 	}
@@ -472,12 +605,17 @@ func (p *pass) tie(a, b *route) int {
 }
 
 // tieKey is today's order (spec §2.4 item 4), after starting now beats
-// waiting: fewer jobs whose only opening is there, least scarce machine
-// (MY-18), CPU work off card machines, a warm input cache, an existing
-// environment, the smaller machine, then the machine ID and the variant order.
+// waiting: avoid fenced room, fewer jobs whose only opening is there, least
+// scarce machine (MY-18), CPU work off card machines, fewer cards (pack
+// onto one card before sharding), a warm input cache, an existing
+// environment, the smaller machine, pack occupied/tighter-fit machines
+// before empty ones, then the machine ID and the variant order.
 func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := compareBool(!a.startable(), !b.startable()); c != 0 {
 		return c, "starts now"
+	}
+	if c := compareBool(a.backfill, b.backfill); c != 0 {
+		return c, "avoids fenced room"
 	}
 	if c := cmp.Compare(a.m.openings, b.m.openings); c != 0 {
 		return c, "fewer jobs whose only opening is there"
@@ -488,6 +626,9 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := compareBool(a.v.Cards == 0 && a.m.cards, b.v.Cards == 0 && b.m.cards); c != 0 {
 		return c, "CPU work off card machines"
 	}
+	if c := cmp.Compare(max(1, a.width), max(1, b.width)); c != 0 {
+		return c, "fewer cards"
+	}
 	if c := cmp.Compare(cold(a), cold(b)); c != 0 {
 		return c, "warm cache"
 	}
@@ -497,10 +638,28 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 	if c := cmp.Compare(a.m.v.Inventory.RAMBytes, b.m.v.Inventory.RAMBytes); c != 0 {
 		return c, "smaller machine"
 	}
+	if c := compareBool(len(a.m.holders) == 0, len(b.m.holders) == 0); c != 0 {
+		return c, "pack occupied machine"
+	}
+	if c := cmp.Compare(a.fitSlack(), b.fitSlack()); c != 0 {
+		return c, "tighter fit"
+	}
 	if c := compareStrings(a.m.v.ID, b.m.v.ID); c != 0 {
 		return c, "machine ID"
 	}
 	return cmp.Compare(a.vi, b.vi), "variant order"
+}
+
+// fitSlack is the tightest remaining pool slack after placing r now,
+// so ties pack tighter fits before fragmenting wider contiguous room.
+func (r *route) fitSlack() int64 {
+	s := r.m.slack("ram", nil) - r.host
+	for _, id := range r.devices {
+		if r.m.pools[id] != nil {
+			s = min(s, r.m.slack(id, nil)-r.card)
+		}
+	}
+	return s
 }
 
 // cold counts the job's input cache keys the route's machine lacks.

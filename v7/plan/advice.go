@@ -196,11 +196,16 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 		for vi, source := range j.v.Variants {
 			v := source
 			v.Target = contract.ExecutionTarget{OS: kind.OS, Arch: kind.Arch, Platform: platform}
-			// Carry the declared size across the port. Discrete backends
-			// without a measured peak need an unheld card or card set.
+			// Carry the declared size across the port. When no device size is
+			// declared, a cold discrete run takes one card's live reach.
 			v.Cards = 1
 			v.MinDeviceBytes = max(v.MinDeviceBytes, v.FirstRunDevice)
-			e := contract.Estimate{Cores: float64(v.CPUCores), PeakHost: v.FirstRunHost, PeakCard: contract.WholeCard,
+			card := v.MinDeviceBytes
+			cardSource := contract.MemoryDeclared
+			if card == 0 && platform != "cpu" && !m.unified {
+				card, cardSource = m.v.SingleCardReach(v, ""), contract.MemoryCapacity
+			}
+			e := contract.Estimate{Cores: float64(v.CPUCores), PeakHost: v.FirstRunHost, PeakCard: card, CardSource: cardSource,
 				Duration: contract.Unknown, Spread: contract.Unknown, Setup: contract.Unknown}
 			switch {
 			case platform == "cpu":
@@ -250,7 +255,7 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 	seen := map[string]bool{}
 	for set := range cardSets(r.m.freeCards(r, nil), r.width) {
 		alternative.devices = cardIDs(set)
-		if alternative.refusingFence(p.now) != nil {
+		if f, _ := p.refusingFence(&alternative, p.now); f != nil {
 			continue
 		}
 		for _, d := range set {

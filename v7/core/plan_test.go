@@ -130,6 +130,7 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 			if _, err := e.q.SetPolicy(e.ctx, doc, 0); err != nil {
 				t.Fatal(err)
 			}
+			e.checkin("m1", "s1")
 			e.checkin("m2", "s2")
 			a := spec("a")
 			a.Project, a.AllowedMachines = "prod", []string{"m1"}

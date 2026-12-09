@@ -47,7 +47,7 @@ func TestMemoryLearningFollowsTheSubmittedRecipe(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.until("unchanged recipe waits for greater reach", func() bool { return f.reason(first.ID) == contract.ReasonCantRunAnywhere })
+	f.until("unchanged recipe waits for greater room", func() bool { return f.reason(first.ID) == contract.ReasonWaitingForRoom })
 	f.restart()
 
 	warm := old
@@ -61,7 +61,7 @@ func TestMemoryLearningFollowsTheSubmittedRecipe(t *testing.T) {
 	if err := m.exit(fresh.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	f.until("original recipe still needs greater reach", func() bool { return f.reason(first.ID) == contract.ReasonCantRunAnywhere })
+	f.until("original recipe still waits for 60 GiB", func() bool { return f.reason(first.ID) == contract.ReasonWaitingForRoom })
 
 	m.ownerRAM = 0 // 60 GiB live reach; the recorded owners' peak was zero
 	f.until("original recipe retries with more room", m.runsAny(first.ID))
@@ -246,7 +246,7 @@ func TestNeverStuck(t *testing.T) {
 	t.Run("setup on an idle card runs beside work on its sibling", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
 		m := f.machine("two-gpu-a")
-		busy := f.submit(sized(gpu("busy", 8), 8))
+		busy := f.submit(sized(gpu("busy", 20), 8))
 		f.until("busy runs", m.runsAny(busy.ID))
 		s, _ := locked("setup")
 		s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 8, HostMemoryGB: 8}
@@ -257,13 +257,18 @@ func TestNeverStuck(t *testing.T) {
 		}
 	})
 	t.Run("cant_run_anywhere is never scoped to one machine", func(t *testing.T) {
-		f := newFleet(t, cpuBox, smallGPU)
+		f := newFleet(t)
 		s := gpu("huge", 4)
 		s.Needs.MinDeviceMemoryGB = 500
 		j := f.submit(s)
+		f.join(cpuBox, "cpu-a")
+		f.join(smallGPU, "small-gpu-b")
 		f.step()
 		if h := f.job(j.ID).Hold; h == nil || h.Kind != contract.ReasonCantRunAnywhere || h.Scope != "" {
 			t.Fatalf("hold %+v", h)
+		}
+		if _, err := f.c.Submit(f.ctx, s, ""); err == nil || !strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) {
+			t.Fatalf("submit on non-empty fleet: %v, want %s", err, contract.CodeNoQualifiedTarget)
 		}
 	})
 }
@@ -652,28 +657,9 @@ func setPolicy(f *fleet, doc string) {
 const weighted = "version: 1\ntiers:\n  - {name: production, selectors: [\"*/production\"]}\n  - {name: rest, selectors: [\"*/*\"]}\nprojects:\n  heavy: {weight: 3}\n  light: {weight: 1}\n"
 
 // Rank paths (memory v2 R3, MY-70): lower-ranked work passes a fenced head
-// only when it is measured to end before the head can start, and same-tier
-// higher-ranked work moves resumable lower-ranked work once waiting has
-// cost more than the move.
+// use the measured move cost to decide when a same-tier higher-ranked job
+// can move resumable lower-ranked work.
 func TestRankPaths(t *testing.T) {
-	t.Run("a measured short job backfills past a head; an unmeasured one does not", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		m := f.machine("cpu-a")
-		f.learn(m, sized(command("long-work"), 40), time.Hour)
-		f.learn(m, sized(command("short-work"), 10), time.Minute)
-		holder := f.submit(keyed(sized(command("long-work"), 40), "holder"))
-		f.until("holder runs", m.runsAny(holder.ID))
-		head := f.submit(sized(class(command("head"), "deadline"), 60))
-		short := f.submit(keyed(sized(command("short-work"), 10), "short"))
-		unmeasured := f.submit(sized(command("unmeasured"), 10))
-		f.until("the short job backfills", m.runsAny(short.ID))
-		if m.runs(unmeasured.ID) || m.runs(head.ID) {
-			t.Fatalf("running %v", m.running())
-		}
-		if r := f.reason(head.ID); r != contract.ReasonWaitingForRoom {
-			t.Fatalf("head waits as %q", r)
-		}
-	})
 	t.Run("same-tier higher-ranked work moves a resumable lower-ranked job after the move's cost", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		setPolicy(f, weighted)

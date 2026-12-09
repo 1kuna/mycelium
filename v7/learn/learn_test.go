@@ -207,8 +207,12 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 		t.Fatalf("first run on a busy machine %d GiB, want 20", e/gb)
 	}
 	gpu := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: 8 * gb}
-	if e := Build(nil, t0).Estimate("", "w", "w", gpu, m); e.PeakCard != contract.WholeCard {
-		t.Fatalf("discrete card with no measured peak: %d", e.PeakCard)
+	if e := Build(nil, t0).Estimate("", "w", "w", gpu, m); e.PeakCard != 8*gb || e.CardSource != contract.MemoryDeclared {
+		t.Fatalf("declared discrete card first run: %+v, want 8 GiB declared", e)
+	}
+	untypedGPU := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1}
+	if e := Build(nil, t0).Estimate("", "w", "w", untypedGPU, m); e.PeakCard != 24*gb || e.CardSource != contract.MemoryCapacity {
+		t.Fatalf("untyped discrete card first run: %+v, want 24 GiB single-card reach", e)
 	}
 	unified := machine("a", "fp1")
 	unified.Inventory.Kind.MemoryLayout = "unified"

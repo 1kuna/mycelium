@@ -110,9 +110,10 @@ func TestR677ExampleReplies(t *testing.T) {
 	f := newFleet(t, cpuBox, twoGPU)
 	cpu, gpus := f.machine("cpu-a"), f.machine("two-gpu-b")
 
-	// A keyed job: submit, queued, wait, pause, resume.
+	// A keyed job: submit while matching machines are off, queued, wait, pause, resume.
+	f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: "cpu-a", Off: true, Reason: "hold"})
+	f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: "two-gpu-b", Off: true, Reason: "hold"})
 	s := keyed(command("hold"), "keyed-1")
-	s.Needs.Platform.Required = []string{"metal"} // no Mac here: never placed
 	sub := check(pinned.Job, "job-queued-keyed", f.raw("POST", "/api/jobs", s))
 	id := sub["id"].(string)
 	check(pinned.Job, "job-queued-keyed", f.raw("GET", "/api/jobs/"+id, nil))
@@ -129,6 +130,8 @@ func TestR677ExampleReplies(t *testing.T) {
 		t.Errorf("resume reply %v", r)
 	}
 	check(pinned.Cancel, "cancel-queued", f.raw("POST", "/api/jobs/"+id+"/cancel", nil))
+	f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: "cpu-a", Off: false})
+	f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: "two-gpu-b", Off: false})
 
 	// A job that runs, succeeds, and is released by cancel.
 	run := keyed(command("work"), "run-1")
@@ -227,6 +230,9 @@ func TestR677ExampleReplies(t *testing.T) {
 	}
 	errReply("error-submission-conflict", 409, "POST", "/api/jobs", keyed(command("other"), "run-1"))
 	errReply("error-submission-invalid", 400, "POST", "/api/jobs", keyed(command("x"), "bad key!"))
+	noMac := command("mac-only")
+	noMac.Needs.Platform.Required = []string{"metal"}
+	errReply("error-no-qualified-target", 400, "POST", "/api/jobs", noMac)
 	ext := fixtureExtension()
 	f.raw("POST", "/api/extensions", ext)
 	ext.Files["check.sh"] = []byte("true")
@@ -247,7 +253,6 @@ func TestR677ExampleReplies(t *testing.T) {
 	skipped := map[string]string{
 		"cancel-removed":              "v7 keeps a finished job's row; r6.77 removed retained jobs",
 		"cancel-expired-unknown":      "needs a submission digest marker whose time expired; v7 keeps submission times",
-		"error-no-qualified-target":   "v7 queues a require_target job no machine fits (cant_run_anywhere) instead of refusing it; tracked on #2853",
 		"error-environment-unknown":   "v7 has no named environment library",
 		"error-gpu-count-unsupported": "v7 has no explicit GPU count field",
 		"error-machine-renamed":       "v7 has no per-GPU machine names to rename",

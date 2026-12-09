@@ -169,16 +169,12 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 		pin = s.Needs.GPU.Devices[0]
 	}
 	for _, d := range m.Inventory.Devices {
-		if d.Platform == v.Target.Platform && d.Fault == "" && m.DevicesOff[d.ID] == "" && (pin == "" || d.ID == pin) {
+		if lane.DeviceFor(v, d, pin) && d.Fault == "" && m.DevicesOff[d.ID] == "" {
 			capacities = append(capacities, d.MemoryBytes)
 		}
 	}
 	unified := k.MemoryLayout == "unified"
-	deviceNeed := max(v.MinDeviceBytes, v.FirstRunDevice)
-	hostNeed := v.MinHostBytes
-	if unified && v.Cards > 0 {
-		hostNeed = max(hostNeed, v.FirstRunHost+min(deviceNeed, ^uint64(0)-v.FirstRunHost))
-	}
+	hostNeed, deviceNeed := v.DeclaredMemory(k.MemoryLayout)
 	width, _ := contract.DeviceWidth(capacities, deviceNeed, v.Shardable && !unified)
 	switch {
 	case pin != "" && v.Target.Platform != "cpu" && len(capacities) == 0:

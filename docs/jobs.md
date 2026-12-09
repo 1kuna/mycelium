@@ -46,7 +46,7 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 |---|---|---|
 | `name` | Required | Display name, not a key |
 | `project` | Required | Project label |
-| `priority` / `class` | `experiment` | `production`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval` |
+| `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. The legacy `priority` field takes `production`, `deadline` or `experiment`. |
 | `deadline` | Required for `deadline` | RFC3339; orders work, not a timeout |
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |
@@ -67,9 +67,10 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 Platforms are `cuda`, `xpu`, `metal`, `cpu` and `fake` (laptop tests). A
 preference allows other platforms, so the command must support them.
 Mycelium chooses the smallest card set that fits the model on one host.
-A first run reserves its assigned discrete cards whole. Later runs can
-share space using their measured peaks. A unified GPU uses the same RAM
-pool for device and host needs.
+A first run uses its declared device size, or one card's reachable capacity
+when the size is unknown. Clean measurements let matching recipes and
+fan-out siblings share cards. On a unified GPU, device and host needs add
+in the same RAM pool.
 
 For a large model, set the expected total device peak and the command's
 sharding capability:

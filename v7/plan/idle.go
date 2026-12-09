@@ -66,17 +66,19 @@ func (p *pass) slot(out []contract.IdleSlot, m *machine, d *device, opportunity 
 func (p *pass) slotFits(j *job, vi int, m *machine, d *device) bool {
 	v := &j.v.Variants[vi]
 	e := p.estimate(j, vi, m)
-	if d == nil {
-		cores := e.Cores
-		if cores <= 0 {
-			cores = float64(v.CPUCores)
-		}
-		return m.pools["ram"] != nil && m.slack("ram", nil) >= clampBytes(e.PeakHost) && m.cpu+1e-9 >= cores
+	r := &route{j: j, m: m, vi: vi, v: v, est: e}
+	r.sizeHost()
+	if m.pools["ram"] == nil || m.slack("ram", nil) < r.host || m.cpu+1e-9 < r.cores {
+		return false
 	}
-	r := &route{j: j, m: m, v: v, est: e}
+	if d == nil {
+		_, ok := m.fit(r, nil)
+		return ok
+	}
 	if r.sizeDevices() != "" || !slices.Contains(r.cands, d) || !m.cardFree(d, r, nil) {
 		return false
 	}
-	r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" })
-	return len(m.freeCards(r, nil)) >= r.width
+	r.cands = slices.DeleteFunc(r.cands, func(x *device) bool { return x.off != "" || !x.d.Unified && x.pool == nil })
+	_, ok := m.fit(r, nil)
+	return ok
 }

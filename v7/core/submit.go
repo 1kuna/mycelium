@@ -13,13 +13,15 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
 var (
 	keyPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	piecePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	classes      = []string{"production", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
+	classes      = []string{"production", "interactive", "deadline", "experiment", "ci", "test", "batch", "rollout", "eval"}
+	priorities   = []string{"production", "deadline", "experiment"}
 	platforms    = []string{"cuda", "xpu", "metal", "cpu", "fake"}
 )
 
@@ -58,9 +60,16 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	q.mu.Unlock()
 
 	// The independent checks all run, and filesystem work stays outside q.mu.
+	var variants []contract.Variant
 	var variantsErr error
 	if extErr == nil {
-		_, variantsErr = q.cfg.Variants(spec, ext)
+		variants, variantsErr = q.cfg.Variants(spec, ext)
+	}
+	var feasibleErr error
+	if foldErr == nil && specErr == nil && extErr == nil && variantsErr == nil && len(variants) > 0 {
+		q.mu.Lock()
+		feasibleErr = q.checkFeasible(spec, variants)
+		q.mu.Unlock()
 	}
 	files := stored(spec)
 	filesErr := q.statAll(ctx, "files", false, files)
@@ -68,7 +77,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if q.cfg.CheckInputs != nil {
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
-	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, filesErr}, inputErrs...)...)
+	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
 	if spec.After == nil && preflight != nil {
 		return contract.Job{}, preflight
 	}
@@ -306,19 +315,25 @@ func reupload(field string) error {
 
 // prepareJobs freezes each piece's execution identity before taking q.mu.
 func prepareJobs(spec contract.Spec, fp, notify string) []*store.Job {
-	j := &store.Job{ID: newID(), Spec: spec, MemoryRecipe: memoryRecipe(spec), Fingerprint: fp, Notify: notify}
+	sib := siblingRecipe(spec)
+	j := &store.Job{ID: newID(), Spec: spec, WorkRecipe: sib, MemoryRecipe: memoryRecipe(spec), Fingerprint: fp, Notify: notify}
 	jobs := []*store.Job{j}
 	if spec.FanOut != nil {
 		for _, p := range spec.FanOut.Pieces {
 			c := spec
 			c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
-			if spec.ExtensionDigest != "" {
+			switch {
+			case spec.ExtensionDigest != "":
 				c.Args = append(slices.Clone(spec.Args), p.Args...)
-			} else {
+			case spec.Execution != nil:
+				execution := *spec.Execution
+				execution.Main.Command = append(slices.Clone(execution.Main.Command), p.Args...)
+				c.Execution = &execution
+			default:
 				c.Run.Command = append(slices.Clone(spec.Run.Command), p.Args...)
 			}
 			c.Files = pieceFiles(spec.Files, p.Key)
-			child := &store.Job{ID: newID(), Spec: c, MemoryRecipe: memoryRecipe(c), Parent: j.ID, Piece: p.Key}
+			child := &store.Job{ID: newID(), Spec: c, WorkRecipe: sib, MemoryRecipe: memoryRecipe(c), Parent: j.ID, Piece: p.Key}
 			jobs = append(jobs, child)
 			j.Children = append(j.Children, child.ID)
 		}
@@ -477,7 +492,7 @@ func normalizeClass(s *contract.Spec) error {
 	if strings.TrimSpace(s.Project) == "" || strings.Contains(s.Project, "/") {
 		return fieldErr("job_project_invalid", "project", "project is required and cannot contain a slash")
 	}
-	if s.Priority != "" && !slices.Contains(classes[:3], s.Priority) {
+	if s.Priority != "" && !slices.Contains(priorities, s.Priority) {
 		return fieldErr("job_priority_invalid", "priority", "priority must be production, deadline or experiment")
 	}
 	if s.Class != "" && s.Priority != "" && s.Class != s.Priority {
@@ -492,7 +507,7 @@ func normalizeClass(s *contract.Spec) error {
 	if !slices.Contains(classes, s.Class) {
 		return fieldErr("job_class_invalid", "class", "class must be one of "+strings.Join(classes, ", "))
 	}
-	if s.Priority == "" && slices.Contains(classes[:3], s.Class) {
+	if s.Priority == "" && slices.Contains(priorities, s.Class) {
 		s.Priority = s.Class
 	}
 	return nil
@@ -613,3 +628,57 @@ func validate(s contract.Spec) error {
 func cleanName(name string) bool {
 	return name != "" && !path.IsAbs(name) && path.Clean(name) == name && name != "." && !strings.HasPrefix(name, "../") && name != ".."
 }
+
+func (q *Queue) allowedMachines(s contract.Spec) []string {
+	allowed := s.AllowedMachines
+	if allow, ok := q.policy.Allow[s.Project]; ok {
+		if allowed == nil {
+			return allow
+		}
+		return slices.DeleteFunc(slices.Clone(allowed), func(m string) bool { return !slices.Contains(allow, m) })
+	}
+	return allowed
+}
+
+func pinsOf(s contract.Spec) (host, device string) {
+	if s.RequirementReasons["host"] != "" && len(s.AllowedMachines) == 1 {
+		host = s.AllowedMachines[0]
+	}
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		device = s.Needs.GPU.Devices[0]
+	}
+	return host, device
+}
+
+// staticJob and staticMachine expose registered capacity to the same
+// compatibility checks used by placement. Caller holds q.mu.
+func (q *Queue) staticJob(s contract.Spec) contract.JobView {
+	host, device := pinsOf(s)
+	return contract.JobView{Allowed: q.allowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
+}
+
+func staticMachine(m *machine) contract.MachineView {
+	return contract.MachineView{ID: m.rec.ID, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role}
+}
+
+func (q *Queue) checkFeasible(s contract.Spec, variants []contract.Variant) error {
+	if len(q.machines) == 0 {
+		return nil
+	}
+	j := q.staticJob(s)
+	reasons := map[string]bool{}
+	for _, m := range q.machines {
+		mv := staticMachine(m)
+		for i := range variants {
+			_, why := plan.StaticFit(&j, &variants[i], &mv)
+			if why == "" {
+				return nil
+			}
+			reasons[why] = true
+		}
+	}
+	msg := "no registered machine can run this job: " + strings.Join(slices.Sorted(maps.Keys(reasons)), ". ")
+	return &contract.APIError{Status: 400, Code: contract.CodeNoQualifiedTarget, Message: msg}
+}
+
+func gibBytes(b uint64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }

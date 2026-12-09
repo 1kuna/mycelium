@@ -65,7 +65,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 </details>
 
 ### 3. Mycelium owns placement
-<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a>
+<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a><a id="my-76"></a>
 
 - Telemetry is integral. Mycelium alone decides which machine runs work, which and how many devices it uses, and when work moves, and improves from its own measurements. Host and device pins are an optional, situational feature. (MY-31)
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
@@ -75,6 +75,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Production priority uses the priority tiers and preemption, not host-wide exclusion or special cases. (MY-30)
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
+- Interactive is a job class for live serving and local models for agents. (MY-76)
 - Within one project and tier, work whose earlier stages are done goes ahead of that project's new root work.
 - Production approval names what the work needs or is compatible with (Mac, CUDA, Arm, x86), never a specific machine. (MY-51)
 - The robotics consumer's work ranks above the social-media consumer's; the queue policy weights it higher (revision 108). (MY-68)
@@ -97,6 +98,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-74, 2026-12-08, relayed by a consumer project's orchestrator: “i do want us to stop trying to split 1 model across 2 cards and would rather us fill up the cards with as much work as can intelligently be done. makes more sense to batch the model on a single card for multiple jobs while the other card does other work or to make both cards do smaller work and batch them all on [the CUDA node] than to shard it across 2 cards which is both slow and kinda nonsensical since the model fits on a single card already”. The earlier [v7 memory model](v7/memory-model.md) applied this as one card per job. The [2026-12-09 ruling](#gpu-placement-2026-12-09) limits that reading to models that fit one card.
 - <a id="gpu-placement-2026-12-09"></a>2026-12-09, on the two-XPU host: “ive got a ton of gpu jobs for big models that i know need heavy compute. also the [two-XPU host] machine should have the ability to either shard across both cards for a model big enough or put jobs on separate cards where it makes sense. but it has to be intelligently crafted, not just a bunch of rules like [the previous release]”. Follow-up: “jobs should definitely squeeze onto one card when possible ... why shard 1 model across 2 cards when it fits on 1 and can batch twice (or more) on that one card? that's intelligent imo versus trying to shard across 2 cards with pcie as your bottleneck, makes no sense.” The two cards lack peer-to-peer DMA, so sharded work pays the PCIe transfer cost.
 
+- MY-76, direct from Zach, 2026-12-09: “yes add an interactive tier because that could work for spinning up local models for agents”.
 </details>
 
 ### 4. Automatic and smart, with no arbitrary limits

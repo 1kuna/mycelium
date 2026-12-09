@@ -13,6 +13,74 @@ import (
 	"mycelium/v7/store"
 )
 
+// siblingRecipe identifies the execution recipe shared across siblings
+// (command, environment, extension, sidecars, models, memory limit and
+// isolation) while leaving out per-piece inputs, upstream files and piece
+// arguments. Changing the command or environment produces a new sibling key.
+func siblingRecipe(s contract.Spec) contract.WorkKey {
+	if s.ExtensionDigest != "" && len(s.ExtensionCheck) > 0 {
+		// A check measures the check, not the extension's work.
+		return contract.WorkKey("extension-check:" + s.ExtensionDigest)
+	}
+	run, execution := s.Run, s.Execution
+	if execution != nil {
+		run = contract.RunSpec{}
+		exec := *execution
+		exec.Main.MemoryGB = 0
+		exec.Sidecars = memorySidecars(exec.Sidecars)
+		execution = &exec
+	}
+	run.MemoryGB = 0
+	run.Sidecars = memorySidecars(run.Sidecars)
+	environment := s.Environment
+	environment.Platforms = nil
+	source := contract.FileManifest{}
+	if snapshot, ok := s.Files[".myce-source.tar"]; ok {
+		source[".myce-source.tar"] = snapshot
+	}
+	command := run.Command
+	if execution != nil {
+		command = execution.Main.Command
+	}
+	for _, arg := range command {
+		if file, ok := s.Files[strings.TrimPrefix(arg, "./")]; ok {
+			source[arg] = file
+		}
+	}
+	data, _ := json.Marshal(struct {
+		Project     string
+		Run         contract.RunSpec
+		Execution   *contract.ExecutionSpec
+		Environment contract.Environment
+		Extension   string
+		Args        []string
+		Models      map[string]contract.ModelSnapshot
+		MemoryLimit *float64
+		Isolation   string
+		Source      contract.FileManifest
+	}{s.Project, run, execution, environment, s.ExtensionDigest, s.Args, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation, source})
+	sum := sha256.Sum256(data)
+	return contract.WorkKey("sibling:" + hex.EncodeToString(sum[:]))
+}
+
+func workRecipe(j, parent *store.Job) contract.WorkKey {
+	if j.WorkRecipe != "" {
+		return j.WorkRecipe
+	}
+	if parent != nil {
+		if parent.WorkRecipe != "" {
+			return parent.WorkRecipe
+		}
+		return siblingRecipe(parent.Spec)
+	}
+	return siblingRecipe(j.Spec)
+}
+
+func isWorkRecipe(k contract.WorkKey) bool {
+	s := string(k)
+	return strings.HasPrefix(s, "sibling:") || strings.HasPrefix(s, "extension-check:")
+}
+
 // memoryRecipe identifies the actual execution and frozen inputs of a job
 // or piece. Scheduling metadata and first-run size hints leave it unchanged.
 func memoryRecipe(s contract.Spec) contract.WorkKey {
@@ -79,8 +147,28 @@ func excludeUnprovenMemoryStop(o *contract.Observation, a *store.Attempt) {
 	}
 }
 
+// An ordinary non-memory command failure (for example a script bug) must not
+// double RAM E just because its peak passed the grant above reserve: R4 stops
+// RAM shortages and the kernel reports OOM kills explicitly. Card OverE stays
+// because discrete device OOM surfaces as a command exit.
+func stripNonMemoryRAMRaise(o *contract.Observation, a *store.Attempt) {
+	if o.Outcome != contract.OutcomeJobFault || a.Cause == nil {
+		return
+	}
+	if a.Cause.Code == contract.CauseMemoryOverExpected || a.Cause.Code == "memory_killed" {
+		return
+	}
+	pk, ok := o.Peaks["ram"]
+	if !ok || !pk.OverE || pk.Killed {
+		return
+	}
+	o.Peaks = maps.Clone(o.Peaks)
+	pk.OverE = false
+	o.Peaks["ram"] = pk
+}
+
 func provenMemoryStop(a *store.Attempt) bool {
-	if a.StartedAt == nil {
+	if a.StartedAt == nil || a.Cause == nil {
 		return false
 	}
 	if a.Cause.RAMAtReserve {
@@ -102,21 +190,22 @@ func provenMemoryStop(a *store.Attempt) bool {
 	return ok && n == 2 && free >= 0 && free < reserve
 }
 
-// loadObservations recovers memory recipes from retained job specs and
-// checks old memory moves against their attempt evidence. Each affected
-// job and its indexed attempts are read at most once. Imports without a
-// retained job cannot teach an exact recipe.
+// loadObservations recovers exact and sibling execution recipes from retained
+// job specs and checks old memory moves against their attempt evidence. Each
+// affected job and its indexed attempts are read at most once. Imports without
+// a retained job cannot teach an exact or sibling memory recipe.
 func (q *Queue) loadObservations(tx *store.Tx) error {
+	type recipePair struct{ memory, work contract.WorkKey }
 	stops := map[string][]*store.Attempt{}
-	recipes := map[string]contract.WorkKey{}
+	recipes := map[string]recipePair{}
 	return tx.Scan(store.Observations, "n > 0 ORDER BY n", nil, func(_ string, data []byte) error {
 		var o contract.Observation
 		if err := json.Unmarshal(data, &o); err != nil {
 			return err
 		}
-		if o.MemoryWork == "" && o.Job != "" && len(o.Peaks) > 0 &&
+		if o.Job != "" && (o.MemoryWork == "" && len(o.Peaks) > 0 || !isWorkRecipe(o.Work)) &&
 			(o.Outcome == contract.OutcomeAccepted || o.Outcome == contract.OutcomeJobFault || o.Outcome == contract.OutcomeHostFault) {
-			key, seen := recipes[o.Job]
+			rec, seen := recipes[o.Job]
 			if !seen {
 				j := q.jobs[o.Job]
 				if j == nil {
@@ -127,17 +216,33 @@ func (q *Queue) loadObservations(tx *store.Tx) error {
 					}
 				}
 				if j != nil {
-					key = memoryWork(j)
+					var parent *store.Job
+					if j.Parent != "" {
+						parent = q.jobs[j.Parent]
+						if parent == nil {
+							var err error
+							parent, err = tx.Job(j.Parent)
+							if err != nil {
+								return err
+							}
+						}
+					}
+					rec = recipePair{memory: memoryWork(j), work: workRecipe(j, parent)}
 				}
-				recipes[o.Job] = key
+				recipes[o.Job] = rec
 			}
-			o.MemoryWork = key
+			if o.MemoryWork == "" && len(o.Peaks) > 0 {
+				o.MemoryWork = rec.memory
+			}
+			if rec.work != "" {
+				o.Work = rec.work
+			}
 		}
 		if o.Outcome == contract.OutcomeJobFault && o.Job != "" && len(o.Peaks) != 0 {
 			as, seen := stops[o.Job]
 			if !seen {
 				if err := tx.Attempts("job=?", []any{o.Job}, func(a *store.Attempt) error {
-					if a.EndedAt != nil && a.Cause != nil && a.Cause.Code == contract.CauseMemoryOverExpected {
+					if a.EndedAt != nil && a.Cause != nil {
 						as = append(as, a)
 					}
 					return nil
@@ -148,6 +253,7 @@ func (q *Queue) loadObservations(tx *store.Tx) error {
 			}
 			for _, a := range as {
 				if a.VariantKey == o.Variant && a.Machine == o.Machine && a.EndedAt.Equal(o.At) && maps.Equal(a.Peaks, o.Peaks) {
+					stripNonMemoryRAMRaise(&o, a)
 					excludeUnprovenMemoryStop(&o, a)
 					break
 				}

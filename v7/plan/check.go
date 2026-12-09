@@ -122,8 +122,8 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 			fail("start of %s on %s is not admissible at its rank", id, st.Machine)
 			return
 		}
-		if !slices.Equal(r.devices, st.Devices) || st.Whole != r.wholeDev {
-			fail("start of %s uses devices %v (whole %t), want %v (whole %t)", id, st.Devices, st.Whole, r.devices, r.wholeDev)
+		if !slices.Equal(r.devices, st.Devices) || st.Whole != r.wholeDev || st.Backfill != r.backfill {
+			fail("start of %s uses devices %v (whole %t, backfill %t), want %v (whole %t, backfill %t)", id, st.Devices, st.Whole, st.Backfill, r.devices, r.wholeDev, r.backfill)
 		}
 		for pool, bytes := range r.need(r.devices) {
 			if st.Expected[pool] != uint64(bytes) {
@@ -165,14 +165,14 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 		if m == nil || r.m != m {
 			continue
 		}
-		until, known, g := r.start, r.known, endedBy(r.start)
+		until, known, g := r.start, r.known, p.releasedBy(r, r.start)
 		switch {
 		case rsn.Code == contract.ReasonReleasing:
 			g = func(h *holder) bool { return h.stopping }
 			r.devices, _ = m.fit(r, g)
 			until, known = want[0].Until, false
 		case !r.known:
-			until, g = p.soon(m), m.awaited(r)
+			until, g = p.soon(m), p.awaited(r)
 		}
 		f := m.fenceFor(r, until, known, g)
 		if slices.Equal(outFences(m, f), want) {
