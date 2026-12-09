@@ -44,6 +44,35 @@ and take turns under a filesystem lock. They trim allocated cache objects to
 15 GiB before each run and again on normal exit. The next startup trim covers
 objects left by an interrupted run.
 
+### Lima gates VM disk
+
+Use the guest's weekly `fstrim.timer` for recurring discard. Verify it
+with `bash scripts/gate-vm-disk.sh INSTANCE`. If the timer is disabled,
+enable it in the guest with `sudo systemctl enable --now fstrim.timer`.
+On Lima's VZ backend the guest discards unused blocks from the sparse
+raw disk. The host's allocated size can fall after the command returns.
+Compare the script's host `du` and guest `df` readings. The image's
+advertised capacity is independent of its allocated size.
+
+For an idle maintenance window, reserve the guest so no new gates
+can start and wait for existing gates to finish. Then run:
+
+```sh
+bash scripts/gate-vm-disk.sh INSTANCE --trim
+```
+
+This locks the guest Go cache, releases downloaded APT packages, and trims
+the guest root filesystem without stopping the VM. If gates use custom
+Go cache locations, pass the absolute paths of all their guest caches
+after `--trim`. The VZ driver owns the image throughout the trim.
+
+The gate wrapper trims the local Go build cache before and after gate
+runs. Use `docker system df` during the same idle window to inspect
+container growth. Use `docker image prune` for dangling images and
+`docker builder prune` for unused build cache when those categories grow.
+Use the package managers' cache commands for download caches, such as
+`uv cache prune`. Run the trim again after releasing guest cache bytes.
+
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
 placement with ordinary commands. Give any ignored evidence folder containing
 Go files its own `go.mod` (or a name starting with `.` or `_`) so `./...`
