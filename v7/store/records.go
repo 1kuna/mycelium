@@ -135,12 +135,13 @@ func (a *Attempt) Live() bool { return !a.Released }
 
 // StopOrder is a committed stop through the one move path.
 type StopOrder struct {
-	Cause contract.StopCause `json:"cause"`
-	Save  bool               `json:"save,omitempty"`
-	Grace time.Duration      `json:"grace,omitempty"`
-	At    time.Time          `json:"at"`
-	For   string             `json:"for,omitempty"`
-	Kill  bool               `json:"kill,omitempty"`
+	Cause        contract.StopCause `json:"cause"`
+	Save         bool               `json:"save,omitempty"`
+	Grace        time.Duration      `json:"grace,omitempty"`
+	At           time.Time          `json:"at"`
+	For          string             `json:"for,omitempty"`
+	Kill         bool               `json:"kill,omitempty"`
+	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage
 }
 
 // Submission binds (project, submission_key) to one job, or reserves the key

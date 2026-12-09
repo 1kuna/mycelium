@@ -155,6 +155,9 @@ not a limit: an attempt may use more while the pool has room.
 | after a failed run that went over E, or a kernel kill | 2 × max(peak, E), capped at this machine's reach; past reach, the machine is too small | the same, capped at the card |
 | first run | the typed size (on a unified machine, host + device), then the family's median first-run peak, then the pool's reach | **the whole card** |
 
+An exclusive lease on a unified GPU excludes other GPU work on that device.
+The job still reserves its own RAM E and can share remaining RAM with CPU work.
+
 **A whole card has E equal to the card's capacity.** Admission gives it a
 card that no other Mycelium attempt holds (`SharesDevice`) and checks
 nothing else. Whatever else uses the card is a fact the job meets, as any
@@ -303,9 +306,11 @@ If RAM truly runs out, the kernel decides.
   - It holds for the 0.39 GiB case too. The retry asks for twice the peak,
     capped at the reach. That is memory v2's ×2 step, kept unchanged.
 - A memory stop is a move (spec §2.5). The job keeps its ID, spends no
-  retry, and retries at the raised E. Where no machine can hold that E, it
-  waits with "too small". The number of retries is bounded by the doubling
-  and the cap (#2934).
+  retry, and retries at the raised E if the stop had evidence of a RAM
+  shortage under §2.6. Other moves leave the memory estimate alone.
+  A raise is capped at each machine's reach only if that gives the retry
+  more room than the failed run. Otherwise the doubled E stands and the
+  machine is "too small" (#2934).
 
 ### 2.8 Readings: who, when, missing, slow
 

@@ -37,7 +37,7 @@ XPU work receives SIGTERM.
 
 CUDA jobs receive integer ordinals in `CUDA_VISIBLE_DEVICES` with `CUDA_DEVICE_ORDER=PCI_BUS_ID`. The ordinals refer to the job’s device view, so a single assigned GPU under native device-node isolation has mask `0`. Let Mycelium set both variables.
 
-`needs.min_device_memory_gb` is a hard minimum for the card a job gets. Leave it out unless the model can't run on a smaller card. Until a run is measured, a GPU job holds its discrete card whole, and `memory_gb` sizes only a unified-memory host's first run, where it adds to `host_memory_gb` in the one shared pool. Measured peaks size every later run. A job that outgrows its expected peak while the machine is short of memory is stopped and retried at double. `execution_cause.reason` names the pool and the bytes. A llama.cpp server as a sidecar of a job on one XPU card:
+`needs.min_device_memory_gb` is a hard minimum for the card a job gets. Leave it out unless the model can't run on a smaller card. Until a run is measured, a GPU job holds its discrete card whole, and `memory_gb` sizes only a unified-memory host's first run, where it adds to `host_memory_gb` in the one shared pool. Device exclusivity still lets CPU jobs use spare unified RAM. Measured peaks size every later run. When a job outgrows its expected peak and is stopped at the RAM reserve, it retries at double, capped where the host can offer more room than the failed run. A memory move without evidence of shortage leaves the estimate alone. `execution_cause.reason` names the pool and the bytes. A llama.cpp server as a sidecar of a job on one XPU card:
 
 ```yaml
 run:
