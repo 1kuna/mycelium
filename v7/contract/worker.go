@@ -37,14 +37,15 @@ type Checkin struct {
 type AttemptPhase string
 
 const (
-	PhaseStaging   AttemptPhase = "staging"
-	PhasePreparing AttemptPhase = "preparing" // environment build or qualification check
-	PhaseRunning   AttemptPhase = "running"
-	PhaseFrozen    AttemptPhase = "frozen"   // owner returned (MY-65)
-	PhaseSaving    AttemptPhase = "saving"   // asked to save and exit
-	PhaseExited    AttemptPhase = "exited"   // process tree gone; result not yet acknowledged
-	PhaseReleased  AttemptPhase = "released" // devices, memory and processes released exactly
-	PhaseRefused   AttemptPhase = "refused"  // never launched; Cause says why
+	PhaseStaging    AttemptPhase = "staging"
+	PhasePreparing  AttemptPhase = "preparing"  // environment build or qualification check
+	PhaseRecovering AttemptPhase = "recovering" // durable custody survives, but the tree could not be adopted or proven gone
+	PhaseRunning    AttemptPhase = "running"
+	PhaseFrozen     AttemptPhase = "frozen"   // owner returned (MY-65)
+	PhaseSaving     AttemptPhase = "saving"   // asked to save and exit
+	PhaseExited     AttemptPhase = "exited"   // process tree gone; result not yet acknowledged
+	PhaseReleased   AttemptPhase = "released" // devices, memory and processes released exactly
+	PhaseRefused    AttemptPhase = "refused"  // never launched; Cause says why
 )
 
 type AttemptReport struct {

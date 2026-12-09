@@ -65,8 +65,9 @@ func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 	}
 	out := q.project(j)
 	fam := q.livePieces(j)
+	lastGranted := max(j.Attempt, j.LastGranted)
 	q.mu.Unlock()
-	return q.results(q.history(out), fam), nil
+	return q.results(q.history(out, lastGranted), fam), nil
 }
 
 // reply is the detailed reply for a job a write just committed. The caller
@@ -80,8 +81,9 @@ func (q *Queue) reply(id string) contract.Job {
 	}
 	out := q.project(j)
 	fam := q.livePieces(j)
+	lastGranted := max(j.Attempt, j.LastGranted)
 	q.mu.Unlock()
-	return q.results(q.history(out), fam)
+	return q.results(q.history(out, lastGranted), fam)
 }
 
 // pieceFact is what a fan-out parent's reply reads from one piece or one
@@ -323,7 +325,7 @@ func attemptCopy(ck *store.Checkpoint, a *store.Attempt) contract.AttemptCopy {
 // history adds a job's stored attempts to its reply: the files failed
 // attempts kept, and the current attempt once it is no longer live. It
 // reads the job's own attempt rows through the job index, outside q.mu.
-func (q *Queue) history(out contract.Job) contract.Job {
+func (q *Queue) history(out contract.Job, lastGranted int) contract.Job {
 	if out.Attempt == 0 {
 		return out
 	}
@@ -339,7 +341,7 @@ func (q *Queue) history(out contract.Job) contract.Job {
 			if !live && a.Ref.Attempt == out.Attempt {
 				current(&out, ck, a)
 			}
-			if a.Ref.Attempt <= out.Attempt && a.Machine != "" {
+			if a.Ref.Attempt <= lastGranted && a.Machine != "" {
 				out.MemoryAttempts = append(out.MemoryAttempts, attemptMemory(a))
 			}
 			if a.Deletion != nil {

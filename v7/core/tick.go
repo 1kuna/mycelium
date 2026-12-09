@@ -10,14 +10,13 @@ import (
 )
 
 // Tick runs the clocked decisions, then a plan pass: machines past their
-// measured check-in allowance are lost, stops past their grace escalate to
+// measured check-in allowance are marked silent, stops past their grace escalate to
 // kill, give_up_at and production start windows fail visibly, timed pauses
 // end, and history older than retention is pruned.
 func (q *Queue) Tick(ctx context.Context) error {
-	var lost []machineLoss
 	q.mu.Lock()
+	silent := q.tickMachines(q.clock.Now())
 	err := q.tx(func(w *txn) error {
-		lost = q.tickMachines(w)
 		q.tickStops(w)
 		q.tickJobs(w)
 		return nil
@@ -26,8 +25,8 @@ func (q *Queue) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, l := range lost {
-		log.Printf("queue: machine %q lost: last check-in %v, last contact %v, deadline %v (allowance %s)",
+	for _, l := range silent {
+		log.Printf("queue: machine %q silent: last check-in %v, last contact %v, deadline %v (allowance %s)",
 			l.machine, l.lastSeen.UTC(), l.contact.UTC(), l.deadline.UTC(), l.allowance)
 	}
 	if err := q.prune(); err != nil {
@@ -36,16 +35,18 @@ func (q *Queue) Tick(ctx context.Context) error {
 	return q.planPass()
 }
 
-type machineLoss struct {
+type machineSilence struct {
 	machine                     string
 	lastSeen, contact, deadline time.Time
 	allowance                   time.Duration
 }
 
-// tickMachines declares silent machines lost. If most machines go quiet at
-// once, the queue treats it as its own network problem and waits.
-func (q *Queue) tickMachines(w *txn) []machineLoss {
-	var past []machineLoss
+// tickMachines marks silent machines unavailable for new work. Silence
+// leaves every grant in custody until the worker accounts for it, including
+// grants the worker was still staging or preparing as it re-executed.
+// If most machines go quiet at once, the queue waits before marking them.
+func (q *Queue) tickMachines(now time.Time) []machineSilence {
+	var past []machineSilence
 	q.contactMu.Lock()
 	for _, m := range q.machines {
 		since, allowance := q.lossWindow(m)
@@ -53,30 +54,24 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 		if arrived.After(since) {
 			since = arrived
 		}
-		if deadline := since.Add(allowance); w.now.After(deadline) {
-			past = append(past, machineLoss{m.rec.ID, m.lastSeen, arrived, deadline, allowance})
+		if deadline := since.Add(allowance); now.After(deadline) {
+			past = append(past, machineSilence{m.rec.ID, m.lastSeen, arrived, deadline, allowance})
 		}
 	}
 	q.contactMu.Unlock()
 	if len(q.machines) >= 2 && 2*len(past) > len(q.machines) {
 		return nil
 	}
-	lost := past[:0]
+	silent := past[:0]
 	for _, l := range past {
 		m := q.machines[l.machine]
 		if m.lost {
 			continue
 		}
-		lost = append(lost, l)
+		silent = append(silent, l)
 		m.lost = true
-		w.kick = true
-		for id, a := range q.attempts {
-			if a.Machine == m.rec.ID && a.EndedAt == nil {
-				q.gone(w, w.attempt(id), &contract.Cause{Operation: "machine", Class: "lost"}, false)
-			}
-		}
 	}
-	return lost
+	return silent
 }
 
 // tickStops escalates a stop that outlived its grace and one control window
@@ -122,7 +117,7 @@ func (q *Queue) tickJobs(w *txn) {
 // stamp of when the command began (started). While a grant is live and no
 // start is reported, the job misses its window only once the queue knows
 // the command had not begun by the cutoff: the attempt ended (its machine
-// was lost, with the restart grace, or its worker refused or dropped it),
+// has proved release, or its worker refused to start it),
 // or the machine reports no start in a check-in it built after the cutoff.
 // A check-in's reports hold as of its sample time, which the worker takes
 // before it reads its attempts; when the check-in arrives decides nothing,
@@ -139,6 +134,9 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
 	if a == nil || a.EndedAt != nil {
 		return true
+	}
+	if a.Phase == contract.PhaseRecovering {
+		return false
 	}
 	m := q.machines[a.Machine]
 	return m == nil || m.sample.At.After(cutoff)

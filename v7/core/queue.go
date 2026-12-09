@@ -40,7 +40,7 @@ type Config struct {
 	// submitted; keyed bindings imported from r6.77 are matched by it.
 	LegacyFingerprint func(contract.Spec) string
 	FileRetention     time.Duration // default 72h; 0 keeps everything
-	RestartGrace      time.Duration // wait for reports before requeueing after a restart
+	RestartGrace      time.Duration // wait for reports before marking workers silent after a restart
 	StoreHost         string        // worker colocated with the queue file store
 	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
 	StoreDemand       func() uint64 // atomic read of upload admission demand
@@ -271,6 +271,22 @@ func (q *Queue) load() error {
 		}
 		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error { q.attempts[store.AttemptID(a.Ref)] = a; return nil }); err != nil {
 			return err
+		}
+		// Older queues could record release on session change despite a
+		// live report. Reopen that custody until the worker accounts for it.
+		for id, j := range q.jobs {
+			if j.Attempt == 0 {
+				continue
+			}
+			if err := tx.Attempts("job = ? AND live = 0", []any{id}, func(a *store.Attempt) error {
+				if legacyLoss(a) {
+					a.Released = false
+					q.attempts[store.AttemptID(a.Ref)] = a
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
 		}
 		if err := tx.Scan(store.Machines, "", nil, func(_ string, data []byte) error {
 			m := &machine{}

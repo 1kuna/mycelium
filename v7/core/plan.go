@@ -73,6 +73,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 	}
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
+	awaitingRelease := map[string]string{}
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
@@ -87,6 +88,9 @@ func (q *Queue) snapshot() contract.Snapshot {
 			}
 		}
 		running[a.Machine] = append(running[a.Machine], ra)
+		if needsReleaseFence(a) {
+			awaitingRelease[a.Ref.Job] = a.Machine
+		}
 		if j != nil && a.EndedAt == nil && j.Attempt == a.Ref.Attempt {
 			c := ra
 			current[j.ID] = &c
@@ -100,7 +104,12 @@ func (q *Queue) snapshot() contract.Snapshot {
 		if len(j.Children) > 0 {
 			continue // a fan-out parent runs only through its pieces
 		}
-		s.Jobs = append(s.Jobs, q.jobView(j, current[j.ID]))
+		view := q.jobView(j, current[j.ID])
+		if machine := awaitingRelease[j.ID]; machine != "" && view.State == contract.StateQueued {
+			view.Reason = &contract.Reason{Code: contract.ReasonReleasing, Owner: contract.OwnerOperator, Machine: machine,
+				Clears: "the worker confirms the previous attempt has released", Next: "restore the worker's check-in and custody"}
+		}
+		s.Jobs = append(s.Jobs, view)
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
 	return s
@@ -127,7 +136,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	}
 	v := contract.MachineView{
 		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
-		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > silentAfter, Allowance: allowance,
+		Fresh: !m.lost && !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > silentAfter, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
 		Prewarm: m.prewarm, PublicEnvironments: m.publicEnvironments, Environments: m.environments,
 	}
@@ -242,7 +251,7 @@ func (q *Queue) apply(p contract.Plan) error {
 		for order, st := range p.Starts {
 			j, m := q.jobs[st.Job], q.machines[st.Machine]
 			wj := w.job(j.ID)
-			wj.Attempt++
+			wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 			v := q.variants[st.Job][st.Variant]
 			kind := m.rec.Inventory.KindFor(v.Target)
 			a := &store.Attempt{

@@ -2,7 +2,6 @@ package core
 
 import (
 	"testing"
-	"time"
 
 	"mycelium/v7/contract"
 )
@@ -20,8 +19,7 @@ func TestJobReplyRetainsEveryMemoryAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.clock.Advance(time.Minute)
-	e.tick()
+	e.checkin("m", "s") // the retained report confirms the first attempt is gone
 	ref = e.start("m", "s")
 	if live := e.job(j.ID).MemoryAttempts; len(live) != 2 || live[1].MemoryEnvelope == nil ||
 		live[1].MemoryEnvelope.Pools["ram"] != (contract.MemoryPoolCharge{GiB: 1, Source: contract.MemoryDeclared}) {
@@ -49,8 +47,8 @@ func TestJobReplyRetainsEveryMemoryAttempt(t *testing.T) {
 		t.Fatalf("memory history after reopen = %+v, want all three attempts and the peak from before machine loss", got)
 	}
 	if stop := got[0].Stop; stop == nil || stop.Outcome != contract.OutcomeHostFault ||
-		stop.Cause == nil || stop.Cause.Class != "lost" || stop.Readings != nil {
-		t.Fatalf("machine loss = %+v, want lost with no triggering sample", stop)
+		stop.Cause == nil || stop.Cause.Class != "dropped" || stop.Readings != nil {
+		t.Fatalf("worker loss = %+v, want dropped with no triggering sample", stop)
 	}
 	stop := got[1].Stop
 	if stop == nil || stop.Kind != contract.StopMemory || stop.Outcome != contract.OutcomePlanned ||
