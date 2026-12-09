@@ -666,15 +666,15 @@ No manual spool or database edits are needed.
 ## Other recovery procedures
 
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
-- **Accelerator quarantined after driver faults:** a Linux worker reads the
-  kernel journal (`journalctl -k`) as its own account and
-  quarantines a card on an xe, i915 or NVIDIA Xid fault matched to its PCI
-  address. Faults within a second of a job stopping count as teardown; three
-  teardown incidents on one card within an hour also quarantine it. Status shows
-  `device_fault_*` health, or `fault_monitor_error` when the journal is
-  unreadable (add the account to `systemd-journal`). After the driver or card is
-  repaired, confirm that work and cleanup have settled on the host before
-  rebooting to clear the quarantine.
+- **Xe accelerator fault:** v7 excludes a card whose inventory reports
+  `memory_unreadable` and waits for a fresh memory reading when the live probe
+  fails. Use `journalctl -k` to correlate a suspected fault with the card's PCI
+  address and `myce status JOB_ID --history` for the attempt. An engine reset
+  can be limited to one execution queue. If the card is unusable, use
+  [device maintenance](#hosts-and-devices) to take it out of placement.
+  Let attempts and cleanup settle before any maintenance that resets the
+  card. Confirm a known-good computation on the affected card before
+  returning it to ordinary placement.
 - **Wait interrupted:** use the job ID from the saved receipt to run
   `myce wait JOB_ID` again. Its stdout contains terminal job states, and
   `myce status JOB_ID --history` shows retained detail.
