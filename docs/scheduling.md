@@ -98,7 +98,7 @@ that can't save finishes first. A moved job isn't moved this way again for as
 long as the attempt it lost had run, at least 30 minutes and at most 2 hours,
 counted from its next offer (MY-68, MY-70). On a unified-memory GPU, a work
 family runs one attempt at a time once measured overlap lowers its throughput;
-measured single-card work on discrete cards can share a card ([execution](../skills/mycelium/references/execution.md)).
+measured single-card work on discrete cards can share a card ([GPU work](../skills/mycelium/references/gpu.md)).
 New production offers on unified CUDA reserve at least the observed peak of
 comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.
