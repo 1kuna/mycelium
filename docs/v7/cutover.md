@@ -20,8 +20,10 @@ v7's installer reads r6.77's credential and joining files by path, in place.
 | `rollback` | every machine | For every role with a rollback record: stops v7 and ends its attempts with SIGTERM (never SIGKILL: killing XPU work can wedge the driver), puts back r6.77's files and unit where install replaced them, renames `ROLE/v7` to `ROLE/v7.rolledback-TIME`, starts r6.77 on its own database the way r6.77's installer does and waits until its process runs (a loaded unit alone is not enough: launchd needs the running state with a PID, systemd a running main PID). A personal Mac worker's launch agent (`KeepAlive.Crashed`, no `RunAtLoad`) does not start on bootstrap, so rollback kickstarts it, as r6.77's installer did. A role the install never reached is simply started again. The record is retired only after the start, so a rollback that stops partway restarts the remaining roles when run again. Then it turns the hosts back on, and puts a host that was already drained back to drained with its own reason and expected return. |
 
 `all` runs `drain stop export install verify` and prints each phase's time.
-Nothing is ever deleted: r6.77's role directory and database stay where they
-are, and v7's state is renamed, not removed, on rollback.
+The cutover keeps r6.77's role directory and database in place. After
+cutover, v7 worker retention removes the r6.77 worker's rebuildable caches
+from the old state directory. A rollback rebuilds them as needed and renames
+v7's state aside.
 
 ## Configuration
 

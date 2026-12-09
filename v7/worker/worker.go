@@ -105,20 +105,21 @@ type worker struct {
 	// this session before then; the queue would refuse it as stale.
 	bound chan struct{}
 
-	mu          sync.Mutex
-	attempts    map[contract.AttemptRef]*attempt
-	inventory   contract.Inventory
-	sentInv     bool
-	readInv     bool     // inventory refresh requested by the probe
-	toolsAsked  []string // every tool name the queue asked about this session
-	sample      contract.Sample
-	memoryAt    time.Time // when the last memory reading finished on this clock
-	owners      ownersPeak
-	period      time.Duration
-	prevSession string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved       bool   // this session is on disk for the next worker process
-	tried       string // release version last tried, so a failing upgrade isn't retried every check-in
-	upgraded    bool
+	mu            sync.Mutex
+	attempts      map[contract.AttemptRef]*attempt
+	inventory     contract.Inventory
+	sentInv       bool
+	readInv       bool     // inventory refresh requested by the probe
+	toolsAsked    []string // every tool name the queue asked about this session
+	sample        contract.Sample
+	retiredCaches []contract.RetiredCache
+	memoryAt      time.Time // when the last memory reading finished on this clock
+	owners        ownersPeak
+	period        time.Duration
+	prevSession   string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved         bool   // this session is on disk for the next worker process
+	tried         string // release version last tried, so a failing upgrade isn't retried every check-in
+	upgraded      bool
 	// startMu is held across Runner.Start; reexec, set under it once the
 	// binary is replaced, keeps any further start from beginning.
 	startMu     sync.Mutex
@@ -208,6 +209,9 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		return
 	}
 	for ctx.Err() == nil {
+		if err := w.pruneR677Caches(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("worker: retired r6.77 caches: %v", err)
+		}
 		if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
 			log.Printf("worker: abandoned staging: %v", err)
 		}
@@ -633,6 +637,7 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:          cached,
 		Attempts:        []contract.AttemptReport{},
 	}
+	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
 	if !w.sentInv {
 		inv := w.inventory
