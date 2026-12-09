@@ -191,6 +191,9 @@ func TestWindowsChild(t *testing.T) {
 	if _, ok := os.LookupEnv(contract.EnvToken); ok {
 		t.Fatal("the job received a fleet variable")
 	}
+	if os.Getenv("MYCE_TEST_STDIN") == "default" {
+		testWindowsChildPipe(t)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -227,6 +230,26 @@ func TestWindowsChild(t *testing.T) {
 		}
 	}
 	fmt.Println("native checkpoint saved")
+}
+
+func testWindowsChildPipe(t *testing.T) {
+	t.Helper()
+	// The Node test runner uses libuv's named pipes for child stdio. Both
+	// ends request WRITE_DAC, with no caller-supplied descriptor.
+	name := windows.StringToUTF16Ptr(`\\.\pipe\myce-test-` + rand.Text())
+	server, err := windows.CreateNamedPipe(name, windows.PIPE_ACCESS_DUPLEX|windows.WRITE_DAC|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT, 1, 65536, 65536, 0, nil)
+	if err != nil {
+		t.Fatalf("create child stdio pipe: %v", err)
+	}
+	defer windows.CloseHandle(server)
+	client, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.WRITE_DAC,
+		0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		dacl, aclErr := windows.GetSecurityInfo(server, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		t.Fatalf("open child stdio pipe: %v, descriptor %v (%v)", err, dacl, aclErr)
+	}
+	windows.CloseHandle(client)
 }
 
 func TestWindowsJobLastHandleClosesTree(t *testing.T) {

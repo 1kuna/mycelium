@@ -23,7 +23,7 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		return 0, nil, err
 	}
 	restrict := []windows.SIDAndAttributes{{Sid: sid}}
-	for _, kind := range []windows.WELL_KNOWN_SID_TYPE{windows.WinWorldSid, windows.WinBuiltinUsersSid, windows.WinRestrictedCodeSid} {
+	for _, kind := range []windows.WELL_KNOWN_SID_TYPE{windows.WinWorldSid, windows.WinBuiltinUsersSid, windows.WinRestrictedCodeSid, windows.WinCreatorOwnerSid} {
 		shared, err := windows.CreateWellKnownSid(kind)
 		if err != nil {
 			return 0, nil, err

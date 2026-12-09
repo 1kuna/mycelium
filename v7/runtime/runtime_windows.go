@@ -163,6 +163,18 @@ func windowsEnv(s contract.ProcessSpec) (map[string]string, error) {
 	} {
 		env[k] = v
 	}
+	// NuGet and MSBuild resolve machine-wide configuration through these
+	// standard Windows variables, even with a private user profile.
+	for key, folder := range map[string]*windows.KNOWNFOLDERID{
+		"PROGRAMFILES": windows.FOLDERID_ProgramFiles, "PROGRAMFILES(X86)": windows.FOLDERID_ProgramFilesX86,
+		"PROGRAMW6432": windows.FOLDERID_ProgramFilesX64, "PROGRAMDATA": windows.FOLDERID_ProgramData,
+	} {
+		path, err := windows.KnownFolderPath(folder, windows.KF_FLAG_DONT_VERIFY)
+		if err != nil {
+			return nil, fmt.Errorf("resolve Windows folder for %s: %w", key, err)
+		}
+		env[key] = path
+	}
 	env["PATH"] = filepath.Join(windowsDir, "System32") + string(os.PathListSeparator) + env["PATH"]
 	for _, dir := range []string{s.Dirs.Tmp, env["APPDATA"], env["LOCALAPPDATA"]} {
 		if !filepath.IsAbs(dir) {
