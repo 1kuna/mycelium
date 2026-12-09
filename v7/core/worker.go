@@ -56,10 +56,10 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		reported[store.AttemptID(r.Ref)] = r
 	}
 	ram := slices.IndexFunc(c.Sample.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
-	canStart := ram >= 0 && !c.Sample.Pools[ram].Short() && (m == nil || !m.awaitingRAM(c.Sample))
 	var reply contract.CheckinReply
 	changed := false
 	err := q.tx(func(w *txn) error {
+		w.checkinSampleAt = c.Sample.At
 		q.checkinMachine(w, m, c)
 		for id, a := range q.attempts {
 			if a.Machine != c.Machine || a.Session == c.Session {
@@ -79,7 +79,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				if !a.Reported && a.Stop == nil {
 					wa := w.attempt(id)
 					wa.Session = c.Session
-					if d := q.unreported(w, wa, canStart); d != nil {
+					if d := q.unreported(w, wa); d != nil {
 						reply.Directives = append(reply.Directives, *d)
 					}
 					continue
@@ -109,7 +109,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			if _, ok := reported[id]; ok {
 				continue
 			}
-			if d := q.unreported(w, w.attemptOr(id), canStart); d != nil {
+			if d := q.unreported(w, w.attemptOr(id)); d != nil {
 				reply.Directives = append(reply.Directives, *d)
 			}
 		}
@@ -121,6 +121,11 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	if m = q.machines[c.Machine]; m == nil {
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
+	}
+	if ram < 0 || c.Sample.Pools[ram].BlocksStart() || m.awaitingRAM(c.Sample) {
+		reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
+			return d.Action == contract.ActStart
+		})
 	}
 	workerStops := map[contract.AttemptRef]bool{}
 	for _, r := range c.Attempts {
@@ -243,6 +248,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		switch {
 		case r.Phase == contract.PhaseReleased:
 			w.attempt(id).Released = true
+			q.fenceMemoryStop(w, a, time.Time{})
 			q.afterRelease(w, a.Ref.Job)
 			return nil, false
 		case alive:
@@ -303,6 +309,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 // settles, so settlement and every post-release check (a cancellation
 // waiting on this release) see it in the same write.
 func (q *Queue) gone(w *txn, a *store.Attempt, cause *contract.Cause, released bool) {
+	if released && !a.Released && a.EndedAt != nil {
+		q.fenceMemoryStop(w, a, time.Time{})
+	}
 	a.Released = a.Released || released
 	q.endAttempt(w, a, q.stopOutcome(a), cause, nil)
 	if a.Released {
@@ -325,12 +334,12 @@ func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
 
 // unreported handles an attempt bound to this session that the check-in
 // did not list.
-func (q *Queue) unreported(w *txn, a *store.Attempt, canStart bool) *contract.Directive {
+func (q *Queue) unreported(w *txn, a *store.Attempt) *contract.Directive {
 	id := store.AttemptID(a.Ref)
 	switch {
 	case !a.Reported && a.EndedAt == nil && a.Stop == nil:
 		// Granted and not yet seen by the worker: (re)send the start.
-		if j := q.jobs[a.Ref.Job]; j != nil && canStart {
+		if j := q.jobs[a.Ref.Job]; j != nil {
 			l := q.launch(j, a)
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 		}
@@ -359,7 +368,7 @@ func roomChanged(a, b contract.Sample) bool {
 	}
 	for i := range a.Pools {
 		x, y := a.Pools[i], b.Pools[i]
-		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.Short() != y.Short() {
+		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.AtReserve() != y.AtReserve() {
 			return true
 		}
 	}
@@ -367,7 +376,7 @@ func roomChanged(a, b contract.Sample) bool {
 }
 
 func (m *machine) awaitingRAM(s contract.Sample) bool {
-	return !m.memoryStopAt.IsZero() && !s.At.After(m.memoryStopAt)
+	return !m.rec.MemoryStopAt.IsZero() && !s.At.After(m.rec.MemoryStopAt)
 }
 
 func (q *Queue) stopping(a *store.Attempt) bool {

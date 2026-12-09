@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,15 +43,13 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if f.NArg() == 1 {
 		path := client.JobPath(f.Arg(0))
 		if *history {
-			path += "/ledger"
-		} else {
-			path += "?view=status"
+			return jobHistory(ctx, s.out, c, path+"/ledger")
 		}
 		var raw []byte
-		if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
+		if err := c.Call(ctx, http.MethodGet, path+"?view=status", nil, &raw); err != nil {
 			return err
 		}
-		if *asJSON || *history {
+		if *asJSON {
 			return printRaw(s.out, raw)
 		}
 		var j contract.Job
@@ -84,6 +83,29 @@ func status(ctx context.Context, s stdio, args []string) error {
 	state, sentence, next := fleetSummary(view)
 	_, err = fmt.Fprintf(s.out, "%s: %s.\nnext: %s\n", state, sentence, next)
 	return err
+}
+
+// jobHistory reads through the first page's high-water mark, so a busy job
+// cannot keep moving the end of the history while the CLI is reading it.
+func jobHistory(ctx context.Context, out io.Writer, c *client.Client, path string) error {
+	var history contract.LedgerPage
+	if err := c.Call(ctx, http.MethodGet, path, nil, &history); err != nil {
+		return err
+	}
+	q := url.Values{"high_water": {strconv.Itoa(history.HighWater)}}
+	for history.HasMore {
+		q.Set("after", strconv.Itoa(history.Next))
+		var next contract.LedgerPage
+		if err := c.Call(ctx, http.MethodGet, path+"?"+q.Encode(), nil, &next); err != nil {
+			return err
+		}
+		if next.Next <= history.Next && next.HasMore {
+			return errors.New("job history pagination did not advance")
+		}
+		history.Entries = append(history.Entries, next.Entries...)
+		history.Next, history.HasMore = next.Next, next.HasMore
+	}
+	return printJSON(out, history)
 }
 
 // printLocal adds this machine's view (local.{queue,host}) to the status

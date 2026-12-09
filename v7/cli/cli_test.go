@@ -85,7 +85,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "status job running", args: []string{"status", "job2"}, stdout: "job2aaaa running · attempt 2 on m1. running now\n"},
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
 		{name: "status job json", args: []string{"status", "job2", "--json"}, stdout: `~"machine":"m1"`},
-		{name: "status job history", args: []string{"status", "job2", "--history"}, stdout: `~"kind":"submitted"`},
+		{name: "status job history", args: []string{"status", "job2", "--history"}, stdout: `~"reason":"newest entry"`},
 		{name: "status usage", args: []string{"status", "a", "b"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
 		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stdout: "job4cccc succeeded\njob5dddd failed\n", stderr: "one or more jobs failed", code: 1},

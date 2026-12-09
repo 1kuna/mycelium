@@ -146,7 +146,7 @@ type AttemptResult struct {
 	Session      string              `json:"session"`
 	Success      bool                `json:"success"`
 	StartedAt    *time.Time          `json:"started_at,omitempty"`    // when the command itself began, as in AttemptReport
-	MemoryStopAt time.Time           `json:"memory_stop_at,omitzero"` // timestamp of the worker's short RAM sample
+	MemoryStopAt time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
 	ExitCode     *int                `json:"exit_code,omitempty"`
 	Cause        *Cause              `json:"cause,omitempty"`
 	Outcome      Outcome             `json:"outcome"`

@@ -44,18 +44,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: w.now, Outcome: outcome}
 	if m := q.machines[a.Machine]; m != nil {
 		o.Platform, o.Fingerprint = m.rec.Inventory.Kind, m.rec.Inventory.Fingerprint
-		if a.Stop != nil && a.Stop.Cause == contract.StopMemory || res != nil && !res.MemoryStopAt.IsZero() {
-			at := m.sample.At
-			if res != nil && res.MemoryStopAt.After(at) {
-				at = res.MemoryStopAt
-			}
-			if w.memoryStops == nil {
-				w.memoryStops = map[string]time.Time{}
-			}
-			if at.After(w.memoryStops[a.Machine]) {
-				w.memoryStops[a.Machine] = at
-			}
+		var stoppedAt time.Time
+		if res != nil {
+			stoppedAt = res.MemoryStopAt
 		}
+		q.fenceMemoryStop(w, a, stoppedAt)
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
@@ -118,6 +111,28 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
+	}
+}
+
+// fenceMemoryStop requires RAM observed after the stopped tree exited.
+// A check-in can report release beside a sample from before that release.
+func (q *Queue) fenceMemoryStop(w *txn, a *store.Attempt, stoppedAt time.Time) {
+	if stoppedAt.IsZero() && (a.Stop == nil || a.Stop.Cause != contract.StopMemory) &&
+		(a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
+		return
+	}
+	m := q.machines[a.Machine]
+	if m == nil {
+		return
+	}
+	at := stoppedAt
+	for _, sampleAt := range []time.Time{m.sample.At, w.checkinSampleAt} {
+		if sampleAt.After(at) {
+			at = sampleAt
+		}
+	}
+	if at.After(m.rec.MemoryStopAt) {
+		w.machine(a.Machine).MemoryStopAt = at
 	}
 }
 

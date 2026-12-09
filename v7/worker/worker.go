@@ -536,7 +536,7 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	if full {
 		w.sample = s
 	} else {
-		w.sample.Pools, w.sample.Attempts = s.Pools, s.Attempts
+		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 	}
 	before := w.phasesLocked()
 	if full {

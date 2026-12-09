@@ -501,7 +501,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	switch {
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
-		res.MemoryStopAt = stop.sampleAt
+		if stop.cause == contract.StopMemory {
+			res.MemoryStopAt = w.clock.Now()
+		}
 	case exit.OOM:
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
 		peak := res.Peaks["ram"]

@@ -15,21 +15,22 @@ import (
 // above the floor (MY-58), its cards, the attempts holding it, and the
 // fences heads keep on it.
 type machine struct {
-	v        *contract.MachineView
-	pools    map[string]*pool
-	cpu      float64
-	disk     int64 // smallest headroom above the floor over its volumes
-	diskCeil int64 // smallest total above the floor
-	devices  []*device
-	holders  []*holder // known ends first, earliest first; unknown ends last
-	fences   []*fence
-	block    *contract.Reason // the whole machine is withheld from new work
-	scarcity int
-	openings int
-	started  int // this pass's starts here, numbering their holders
-	cards    bool
-	unified  bool
-	shortRAM bool
+	v         *contract.MachineView
+	pools     map[string]*pool
+	cpu       float64
+	disk      int64 // smallest headroom above the floor over its volumes
+	diskCeil  int64 // smallest total above the floor
+	devices   []*device
+	holders   []*holder // known ends first, earliest first; unknown ends last
+	fences    []*fence
+	block     *contract.Reason // the whole machine is withheld from new work
+	scarcity  int
+	openings  int
+	started   int // this pass's starts here, numbering their holders
+	cards     bool
+	unified   bool
+	startHeld bool
+	atReserve bool
 }
 
 type pool struct{ ceil, slack int64 }
@@ -67,7 +68,8 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		disk: math.MaxInt64, diskCeil: math.MaxInt64}
 	for _, pl := range mv.Sample.Pools {
 		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
-		m.shortRAM = m.shortRAM || pl.Short()
+		m.startHeld = m.startHeld || pl.BlocksStart()
+		m.atReserve = m.atReserve || pl.AtReserve()
 	}
 	for i := range mv.Inventory.Devices {
 		d := &mv.Inventory.Devices[i]
@@ -226,7 +228,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		r.Clears, r.Next = "a new RAM reading arrives", "wait for the next memory reading"
 	case (mv.Sample.Owner.Personal || mv.Inventory.Chassis == "laptop") && !mv.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, mv.ID, nil, "lending is off")
-	case m.shortRAM:
+	case m.startHeld:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "RAM is short")
 		r.Clears, r.Next = "RAM returns above the reserve and OS pressure clears", "wait for the next memory reading"

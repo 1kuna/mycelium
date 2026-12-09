@@ -97,9 +97,14 @@ func (p *Pool) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Short reports whether the host is inside its RAM reserve or under OS pressure.
-func (p Pool) Short() bool {
-	return !p.legacy && p.Name == "ram" && (p.FreeBytes <= p.ReserveBytes || p.Pressure)
+// AtReserve reports that the measured RAM is at or below the reserve.
+func (p Pool) AtReserve() bool {
+	return !p.legacy && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
+}
+
+// BlocksStart includes OS pressure, which can signal stalls even with room.
+func (p Pool) BlocksStart() bool {
+	return p.AtReserve() || !p.legacy && p.Name == "ram" && p.Pressure
 }
 
 // Ceiling is the absolute admission ceiling before this fleet's commitments.

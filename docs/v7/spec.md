@@ -998,9 +998,9 @@ command and sidecars (readiness, ports) → stream logs in batches → on exit
 collect outputs, upload, `Complete` → on `release`, clean. The move path
 (§2.5): stop with save and the measured grace, kill after grace (XPU
 cooperative), final checkpoint publication after exit, owner freeze and thaw
-(MY-65, MY-72), the sleep notice, leave. The worker stops attempts whose
-complete reading is over their RAM E when RAM is at or below its reserve
-or the OS reports memory pressure. Wall time. Recovery: on start, read custody records,
+(MY-65, MY-72), the sleep notice, leave. The worker stops started attempts whose
+complete reading is over their RAM E when RAM is at or below its reserve.
+OS pressure holds new starts. Wall time. Recovery: on start, read custody records,
 `Runner.Adopt` their trees (a gone tree ends with its recorded exit, or
 `exit_unknown`), launch again each one whose command never started, report
 them with `previous_session`, clean the rest, and
@@ -1071,7 +1071,7 @@ runner hides each of them behind a kernel boundary and keeps only the
 worker's own state root and the attempt's grants open (MY-23). `probe`: inventory (OS, arch, CPUs,
 RAM, chassis, devices per platform: NVML or `nvidia-smi` for CUDA, Level Zero
 or sysfs for XPU, Metal through the system profiler; fingerprints), live
-samples (pools with keep and owner reserve, free CPUs, disk volumes and
+samples (pools with the RAM reserve and owners' peak, free CPUs, disk volumes and
 floors), owner presence and signals (macOS idle time, sleep and wake, power
 and thermal; Linux equivalents where they exist), shared-host pressure, and
 `Fake` inventory for `myce dev`.

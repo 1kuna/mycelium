@@ -88,7 +88,7 @@ Agents submit with `--notify TARGET` and hand back the job IDs. The [registered 
 
 ## 5. Status and holds
 
-`myce status` prints the fleet's state, one sentence and the next action. Use `myce status JOB_ID` for the job's current reason and next action from the queue's plan, `--json` for the job record, and `--history` for retained attempt evidence. A missing field is unknown. A worker that refused input staging for lack of storage leaves its compute capacity available to other jobs during the retry cooldown. Keep the same ID and key through a hold. Fix your inputs, requirements, lock or recipe. Send operator-owned holds to the host owner with the job ID, attempt and typed reason. Keep heavy work in the queue.
+`myce status` prints the fleet's state, one sentence and the next action. Use `myce status JOB_ID` for the job's current reason and next action from the queue's plan, `--json` for the job record, and `--history` for retained attempt evidence through the newest entry at the start of the read. A missing field is unknown. A worker that refused input staging for lack of storage leaves its compute capacity available to other jobs during the retry cooldown. Keep the same ID and key through a hold. Fix your inputs, requirements, lock or recipe. Send operator-owned holds to the host owner with the job ID, attempt and typed reason. Keep heavy work in the queue.
 
 Finding `nas_path_files` or a `checkpoint_policy_unsupported` refusal names an older path being retired; switch as [inputs](references/submit.md#inputs) and [checkpoints](references/execution.md#checkpoints) say.
 
