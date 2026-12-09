@@ -102,19 +102,21 @@ type AppProgress struct {
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
-	Ref        contract.AttemptRef      `json:"ref"`
-	Machine    string                   `json:"machine"`
-	Session    string                   `json:"session"`
-	Variant    int                      `json:"variant"`
-	VariantKey string                   `json:"variant_key"`
-	Target     contract.ExecutionTarget `json:"target"`
-	Devices    []string                 `json:"devices,omitempty"`
-	Whole      bool                     `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
-	Cores      float64                  `json:"cores"`
-	Expected   map[string]uint64        `json:"expected,omitempty"`
-	Prepare    bool                     `json:"prepare,omitempty"`
-	Class      string                   `json:"class"`
-	Resumable  bool                     `json:"resumable,omitempty"`
+	Ref           contract.AttemptRef              `json:"ref"`
+	Machine       string                           `json:"machine"`
+	Session       string                           `json:"session"`
+	Variant       int                              `json:"variant"`
+	VariantKey    string                           `json:"variant_key"`
+	Target        contract.ExecutionTarget         `json:"target"`
+	Devices       []string                         `json:"devices,omitempty"`
+	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
+	Cores         float64                          `json:"cores"`
+	Expected      map[string]uint64                `json:"expected,omitempty"`
+	MemorySources map[string]contract.MemorySource `json:"memory_sources,omitempty"`
+	UnifiedMemory bool                             `json:"unified_memory,omitempty"`
+	Prepare       bool                             `json:"prepare,omitempty"`
+	Class         string                           `json:"class"`
+	Resumable     bool                             `json:"resumable,omitempty"`
 
 	GrantedAt         time.Time                    `json:"granted_at"`
 	StartedAt         *time.Time                   `json:"started_at,omitempty"`
@@ -131,6 +133,9 @@ type Attempt struct {
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`
 	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
+	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`
+	MemoryAtStop      *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
+	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
 }
 
 // Live reports whether the attempt may still hold its machine.

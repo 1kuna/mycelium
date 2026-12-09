@@ -77,6 +77,9 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
+	if a.stop != nil {
+		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
+	}
 	r.PrivateData = a.rec.PrivateData
 	if a.phase == contract.PhaseReleased {
 		r.Deletion = a.rec.Deletion
@@ -499,7 +502,12 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
-	stop, reading := a.stop, a.reading
+	var stop *stopReq
+	if a.stop != nil {
+		copy := *a.stop
+		stop = &copy
+	}
+	reading := a.reading
 	res := w.baseResult(a)
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
 	w.mu.Unlock()
@@ -517,6 +525,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	switch {
 	case stop != nil:
 		res.Outcome, res.Cause = stop.outcome(res.Peaks)
+		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
 		if stop.cause == contract.StopMemory {
 			res.MemoryStopAt = w.clock.Now()
 		}
@@ -628,6 +637,7 @@ func (w *worker) baseResult(a *attempt) contract.AttemptResult {
 		Staging:     a.rec.Staging,
 		StagedBytes: a.rec.Staged,
 		Peaks:       peaks(a.reading, a.launch.Expected),
+		PeakSamples: a.reading.HighWater,
 		StartedAt:   a.mainStarted(),
 	}
 }

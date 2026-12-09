@@ -329,6 +329,8 @@ type Estimate struct {
 	Success      float64       `json:"success"`   // accepted / attributed ends; 1 with no history
 	Samples      float64       `json:"samples"`   // effective sample count
 	PeakHost     uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
+	HostSource   MemorySource  `json:"-"`
+	CardSource   MemorySource  `json:"-"`
 	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
 	PeakCard     uint64        `json:"peak_card"` // total balanced device need, or WholeCard without evidence
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
@@ -501,16 +503,30 @@ type Plan struct {
 	Ranked  []string // job IDs in rank order (status and tests read it)
 }
 
+// MemorySource names the evidence or rule that set a grant's pool charge.
+type MemorySource string
+
+const (
+	MemoryDeclared MemorySource = "declared"
+	MemoryLearned  MemorySource = "learned"
+	MemoryDoubled  MemorySource = "doubled"
+	MemoryMedian   MemorySource = "platform_median"
+	MemoryCapacity MemorySource = "capacity"
+	MemoryWhole    MemorySource = "whole_device"
+	MemoryMinimum  MemorySource = "minimum"
+)
+
 type Start struct {
-	Job      string
-	Machine  string
-	Variant  int
-	Devices  []string
-	Whole    bool // holds its devices whole (SharesDevice)
-	Cores    float64
-	Expected map[string]uint64 // pool -> E reserved
-	Prepare  bool              // the route needs setup first (staging, build, check)
-	Why      string            // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
+	Job           string
+	Machine       string
+	Variant       int
+	Devices       []string
+	Whole         bool // holds its devices whole (SharesDevice)
+	Cores         float64
+	Expected      map[string]uint64 // pool -> E reserved
+	MemorySources map[string]MemorySource
+	Prepare       bool   // the route needs setup first (staging, build, check)
+	Why           string // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
 }
 
 // StopCause names why a running attempt is stopped. All go through the

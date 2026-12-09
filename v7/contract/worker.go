@@ -44,15 +44,17 @@ const (
 )
 
 type AttemptReport struct {
-	Ref         AttemptRef       `json:"ref"`
-	Phase       AttemptPhase     `json:"phase"`
-	Stopping    bool             `json:"stopping,omitempty"`   // the worker already initiated a stop
-	Started     bool             `json:"started"`              // the command itself began; the queue reads StartedAt
-	StartedAt   *time.Time       `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
-	Cause       *Cause           `json:"cause,omitempty"`
-	Checkpoint  *FileCheckpoint  `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
-	PrivateData bool             `json:"private_data,omitempty"` // this worker staged all data under the attempt root
-	Deletion    *DeletionReceipt `json:"deletion,omitempty"`
+	Ref          AttemptRef         `json:"ref"`
+	Phase        AttemptPhase       `json:"phase"`
+	StopKind     StopCause          `json:"stop_kind,omitempty"`
+	MemoryAtStop *MemoryStopReading `json:"memory_at_stop,omitempty"`
+	Stopping     bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
+	Started      bool               `json:"started"`              // the command itself began; the queue reads StartedAt
+	StartedAt    *time.Time         `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
+	Cause        *Cause             `json:"cause,omitempty"`
+	Checkpoint   *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
+	PrivateData  bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
+	Deletion     *DeletionReceipt   `json:"deletion,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
 }
@@ -158,7 +160,10 @@ type AttemptResult struct {
 	Machine      string              `json:"machine"`
 	Session      string              `json:"session"`
 	Success      bool                `json:"success"`
-	StartedAt    *time.Time          `json:"started_at,omitempty"`    // when the command itself began, as in AttemptReport
+	StartedAt    *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
+	StopKind     StopCause           `json:"stop_kind,omitempty"`
+	MemoryAtStop *MemoryStopReading  `json:"memory_at_stop,omitempty"`
+	PeakSamples  map[string]uint64   `json:"peak_samples,omitempty"`
 	MemoryStopAt time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
 	ExitCode     *int                `json:"exit_code,omitempty"`
 	Cause        *Cause              `json:"cause,omitempty"`
@@ -176,8 +181,10 @@ type AttemptResult struct {
 
 // MemoryPeak is the public per-attempt peak in the job reply.
 type MemoryPeak struct {
-	HostGB   float64 `json:"host_gb"`
-	DeviceGB float64 `json:"device_gb,omitempty"`
+	HostGB         float64            `json:"host_gb"`
+	DeviceGB       float64            `json:"device_gb,omitempty"`
+	CombinedHostGB *float64           `json:"combined_host_gb,omitempty"`
+	PoolsGB        map[string]float64 `json:"pools_gb,omitempty"`
 }
 
 // CheckpointPublication is POST /api/workers/checkpoint, after every file of

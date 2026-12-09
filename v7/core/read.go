@@ -327,6 +327,9 @@ func (q *Queue) history(out contract.Job) contract.Job {
 			if !live && a.Ref.Attempt == out.Attempt {
 				current(&out, ck, a)
 			}
+			if a.Ref.Attempt <= out.Attempt && a.Machine != "" {
+				out.MemoryAttempts = append(out.MemoryAttempts, attemptMemory(a))
+			}
 			if a.Deletion != nil {
 				if out.WorkerDataDeletions == nil {
 					out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
@@ -341,6 +344,9 @@ func (q *Queue) history(out contract.Job) contract.Job {
 			}
 			return nil
 		})
+	})
+	slices.SortFunc(out.MemoryAttempts, func(a, b contract.AttemptMemory) int {
+		return a.Attempt - b.Attempt
 	})
 	return out
 }
@@ -360,10 +366,6 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	}
 	if cur.Live() && cur.EndedAt != nil {
 		out.Copies = append(out.Copies, attemptCopy(ck, cur))
-	}
-	if len(cur.Peaks) > 0 {
-		mp := contract.MemoryPeak{HostGB: float64(cur.Peaks["ram"].Bytes) / (1 << 30), DeviceGB: float64(cur.Peaks["card"].Bytes) / (1 << 30)}
-		out.MemoryAttempts = []contract.AttemptMemory{{Attempt: cur.Ref.Attempt, Machine: cur.Machine, Session: cur.Session, MemoryPeak: mp}}
 	}
 }
 
