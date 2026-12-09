@@ -113,6 +113,8 @@ type Job struct {
 	SpecProjection *SpecProjection `json:"spec_projection,omitempty"` // set by Public
 
 	CompletionTarget string `json:"-"` // --notify receiver name; read by completion delivery, never in a reply
+
+	EnvironmentPreparation *EnvironmentPreparation `json:"environment_preparation,omitempty"`
 }
 
 // ApplicationProgress is the current attempt's own progress file

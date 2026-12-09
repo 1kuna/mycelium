@@ -154,7 +154,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if recipe.Key == "" {
 		recipe.Key = RecipeKey(recipe)
 	}
-	act, err := c.acquire(ctx, recipe, r.OOMScoreAdj, logs)
+	act, err := c.acquire(ctx, recipe, r, logs)
 	if err != nil {
 		return contract.Activation{}, err
 	}
@@ -206,15 +206,11 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		if !ok {
 			return invalidRecipe(invalid("job_environment_invalid", fmt.Sprintf("sidecar %s names missing environment %s", sc.Name, sc.Environment)))
 		}
-		recipe = withExtensionFiles(recipe, x)
+		recipe = extensionRecipe(recipe, x, r.Target.Platform)
 		if err := contract.ValidationErrors(validateLock(recipe)...); err != nil {
 			return invalidRecipe(err)
 		}
-		recipe.Platform = r.Target.Platform
-		if recipe.Key == "" {
-			recipe.Key = RecipeKey(recipe)
-		}
-		sa, err := c.acquire(ctx, recipe, r.OOMScoreAdj, logs)
+		sa, err := c.acquire(ctx, recipe, r, logs)
 		if err != nil {
 			return err
 		}
@@ -305,7 +301,7 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	env[contract.EnvPlatform] = r.Target.Platform
 	env["PYTHONDONTWRITEBYTECODE"] = "1"
 	fmt.Fprintf(logs, "extension setup %s@%s: %s\n", x.Name, x.Version, strings.Join(argv, " "))
-	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, logs, ""); err != nil {
+	if _, err := c.exec(ctx, argv, cache, env, nil, nil, true, r.OOMScoreAdj, 0, logs, ""); err != nil {
 		return fmt.Errorf("extension setup %s: %w", strings.Join(argv, " "), err)
 	}
 	rec, _ := json.Marshal(map[string]any{"argv": argv, "at": time.Now().UTC()})
@@ -341,8 +337,26 @@ func activation(dir string, m marker) contract.Activation {
 
 // acquire holds an environment from the start of preparation through Release.
 // Claim it under the key lock so the sweep cannot evict it before launch.
-func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, oomScore int, logs io.Writer) (_ contract.Activation, err error) {
-	unlock := c.lockKey(r.Key)
+func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ contract.Activation, err error) {
+	dir := c.envDir(r.Key)
+	if req.CacheOnly {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if m, err := readMarker(dir); err == nil && m.Key == r.Key {
+			c.inUse[r.Key]++
+			return activation(dir, m), nil
+		}
+		return contract.Activation{}, &contract.CauseError{Cause: contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentNotReady}, Err: errors.New("environment cache is no longer ready")}
+	}
+	var unlock func()
+	if req.BackgroundRAM > 0 {
+		var ok bool
+		if unlock, ok = c.tryLockKey(r.Key); !ok {
+			return contract.Activation{}, errors.New("environment cache key is busy")
+		}
+	} else {
+		unlock = c.lockKey(r.Key)
+	}
 	defer unlock()
 	c.mu.Lock()
 	c.inUse[r.Key]++
@@ -355,7 +369,6 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, oomSc
 		}
 	}()
 
-	dir := c.envDir(r.Key)
 	if m, err := readMarker(dir); err == nil && m.Key == r.Key {
 		now := time.Now()
 		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
@@ -366,7 +379,7 @@ func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, oomSc
 			return contract.Activation{}, err
 		}
 	}
-	m, err := c.build(ctx, r, oomScore, logs)
+	m, err := c.build(ctx, r, req, logs)
 	if err != nil {
 		return contract.Activation{}, err
 	}
@@ -409,11 +422,20 @@ func writeFile(p string, b []byte) error {
 // marker. Launchers and package metadata can embed absolute install paths.
 // After an interruption, package managers can continue in that directory.
 // Custom builds and failed steps start clean; downloads survive either way.
-func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, oomScore int, logs io.Writer) (marker, error) {
+func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req contract.EnvRequest, logs io.Writer) (_ marker, err error) {
 	dir := c.envDir(r.Key)
 	resumable := len(r.Build) == 0
 	if err := c.settle(ctx, dir, !resumable, logs); err != nil {
 		return marker{}, err
+	}
+	if req.BackgroundRAM > 0 {
+		defer func() {
+			if err != nil {
+				// A queued job protects its key from retention. Remove an
+				// incomplete build so a stopped builder returns its disk room.
+				_ = os.RemoveAll(dir)
+			}
+		}()
 	}
 	if !resumable {
 		if err := os.RemoveAll(dir); err != nil {
@@ -451,15 +473,25 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, oomScor
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
-		reading, err := c.exec(ctx, argv, dir, env, nil, nil, true, oomScore, logs, filepath.Join(dir, stepFile))
+		reading, err := c.exec(ctx, argv, dir, env, nil, nil, true, req.OOMScoreAdj, req.BackgroundRAM, logs, filepath.Join(dir, stepFile))
 		if err != nil {
-			if ctx.Err() == nil { // failed, not stopped: start the next build clean
+			if req.BackgroundRAM == 0 && ctx.Err() == nil { // a failed foreground build starts clean
 				os.RemoveAll(dir)
 			}
 			return marker{}, fmt.Errorf("environment build %s: %w", strings.Join(argv, " "), err)
 		}
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
+	}
+	if req.BackgroundRAM > 0 {
+		if err := ctx.Err(); err != nil {
+			return marker{}, err
+		}
+		if c.sweep != nil {
+			if err := c.sweep.Need(ctx, c.root, 0); err != nil {
+				return marker{}, err
+			}
+		}
 	}
 	m.Build = time.Since(start)
 	m.Bytes = treeBytes(dir)
@@ -522,7 +554,7 @@ func treeBytes(dir string) uint64 {
 // set, the step's custody is on disk there before the command runs (the
 // runtime holds it until then) and while it runs, for settle: a worker that
 // dies at any point leaves either a step settle finds or no step at all.
-func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, logs io.Writer, custody string) (contract.AttemptReading, error) {
+func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[string]string, devices []contract.Device, sidecars []contract.Sidecar, network bool, oomScore int, backgroundRAM uint64, logs io.Writer, custody string) (contract.AttemptReading, error) {
 	tmp := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmp, 0700); err != nil {
 		return contract.AttemptReading{}, err
@@ -530,7 +562,12 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	defer os.RemoveAll(tmp)
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: dir, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
-		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: oomScore, Logs: logs}
+		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: oomScore, Logs: logs,
+		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM}
+	if spec.Background {
+		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
+		spec.Env["HIP_VISIBLE_DEVICES"] = ""
+	}
 	if custody != "" {
 		spec.Record = func(c contract.Custody) error {
 			b, err := json.Marshal(c)
@@ -645,7 +682,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 		ctx, cancel = context.WithTimeout(ctx, r.CheckTimeout)
 		defer cancel()
 	}
-	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, logs, ""); err != nil {
+	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r.OOMScoreAdj, 0, logs, ""); err != nil {
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])
@@ -837,18 +874,19 @@ func (c *Cache) Remove(ctx context.Context, key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	defer unlock()
-	c.mu.Lock()
-	held := c.recovered > 0 || c.inUse[key] > 0
-	c.mu.Unlock()
-	if held {
-		return fmt.Errorf("environment %s is in use", short(key))
-	}
 	dir := c.envDir(key)
 	if !c.buildInactive(dir) {
 		return fmt.Errorf("environment build %s may still be running", short(key))
 	}
 	trash := filepath.Join(c.root, envsDir, ".evict-"+rand.Text())
-	if err := os.Rename(dir, trash); err != nil {
+	c.mu.Lock()
+	if c.recovered > 0 || c.inUse[key] > 0 {
+		c.mu.Unlock()
+		return fmt.Errorf("environment %s is in use", short(key))
+	}
+	err := os.Rename(dir, trash)
+	c.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	return os.RemoveAll(trash)

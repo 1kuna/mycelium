@@ -42,6 +42,8 @@ type MachineHealth struct {
 	Refusals  map[string]int  `json:"storage_refusals"`
 	Actions   []HealthAction  `json:"actions"`
 	Processes []ProcessMemory `json:"local_processes,omitempty"`
+
+	Environments map[string]int `json:"waiting_job_environments,omitempty"`
 }
 
 type IdleHours struct {

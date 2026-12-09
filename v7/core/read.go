@@ -214,6 +214,9 @@ func (q *Queue) results(out contract.Job, f family) contract.Job {
 // holds q.mu; history adds the stored attempts outside it.
 func (q *Queue) project(j *store.Job) contract.Job {
 	out := q.record(j)
+	if state, ok := q.plan.Environments[j.ID]; ok && j.State == contract.StateQueued {
+		out.EnvironmentPreparation = &state
+	}
 	switch r := q.reason(j); {
 	case j.State.Terminal():
 	case r != nil:
@@ -262,6 +265,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 func (q *Queue) pieceStatus(j *store.Job) (string, []string) {
 	tally := q.pieces[j.ID]
 	counts := map[contract.JobState]int{}
+	environments := map[string]int{}
 	for _, end := range tally.ends {
 		counts[end.state]++
 	}
@@ -269,6 +273,9 @@ func (q *Queue) pieceStatus(j *store.Job) (string, []string) {
 	for _, id := range j.Children {
 		if c := q.jobs[id]; c != nil {
 			counts[c.State]++
+			if state, ok := q.plan.Environments[id]; ok && c.State == contract.StateQueued {
+				environments[state.State]++
+			}
 			if r := q.reason(c); r != nil {
 				for _, a := range r.VariantAdvice {
 					if !slices.Contains(advice, a) {
@@ -282,6 +289,11 @@ func (q *Queue) pieceStatus(j *store.Job) (string, []string) {
 	for _, state := range []contract.JobState{contract.StateRunning, contract.StateQueued, contract.StateStopping, contract.StatePaused, contract.StateCancelled, contract.StateFailed} {
 		if n := counts[state]; n > 0 {
 			text += fmt.Sprintf(", %d %s", n, state)
+		}
+	}
+	for _, state := range []string{contract.EnvironmentPending, contract.EnvironmentBuilding, contract.EnvironmentReady, contract.EnvironmentFailed} {
+		if n := environments[state]; n > 0 {
+			text += fmt.Sprintf(", %d environment %s", n, state)
 		}
 	}
 	return text, advice

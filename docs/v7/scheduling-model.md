@@ -36,6 +36,20 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
 
 ## Waiting and release
 
+For a GPU job that shares its environment cache, the worker builds missing
+main and sidecar recipes by environment key before the job can get a grant.
+The ranked plan picks a compatible worker. The worker builds one recipe at
+a time at background priority using uncommitted host RAM and the normal
+disk floor and cache protections. While the recipe builds, the job has no
+attempt, device charge or fence and cannot ask a running job to yield. A
+grant only opens cached recipes. If one has disappeared, the worker returns
+the grant so placement can try again.
+
+Job status names the worker and whether its environment is pending, building,
+ready or failed. `myce health` counts those waiting jobs by worker. Input
+staging, device qualification and attempt-private environments still run in
+the attempt because they depend on that attempt's inputs, device or custody.
+
 A head fences the room it needs at its earliest estimated start. Backfill
 leaves that room available, fits within the forecast using a declared
 execution limit and known setup, or can release room through the move path.

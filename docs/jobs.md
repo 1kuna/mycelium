@@ -228,11 +228,13 @@ remain terminal.
 ## Production start deadline
 
 Production must start within `start_window` (default 150 s, at most 1 h) or
-by `start_by`. Waiting for a parent (`after:`) or a pause doesn't use the
-window, and neither does waiting for busy capacity or for a host or card an
-operator turned off, including a withdrawn offer's release. That pause ends
-one hour after the withdrawal; a host or card that returns sooner gives the
-release a fresh window, and one that returns later does not. `start_by` and
+by `start_by`. Waiting for a parent (`after:`), a pause, or an active
+shared GPU environment build before the grant doesn't use the relative
+window. The window also pauses while waiting for busy capacity or for a
+host or card an operator turned off, including a withdrawn offer's release.
+An operator withdrawal pauses the window for up to one hour.
+A host or card that returns sooner gives the release a fresh window, and
+one that returns later does not. `start_by` and
 `give_up_at` always apply, paused or not. A job that can't start in time fails visibly rather
 than waiting silently. Infrastructure interruptions requeue production at most
 twice; its own command failures and out-of-memory exits don't retry.

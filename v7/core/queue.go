@@ -107,6 +107,9 @@ type machine struct {
 	workerStops map[contract.AttemptRef]bool
 	reported    int // attempts listed by the last check-in
 	lost        bool
+
+	prewarm      bool
+	environments map[string]contract.EnvironmentPreparation
 }
 
 // Open opens the queue database, creating it in an empty state root.

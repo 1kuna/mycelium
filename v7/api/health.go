@@ -93,6 +93,13 @@ func healthOf(v contract.View) contract.HealthReport {
 	fresh := map[string]bool{}
 	for _, j := range v.Jobs {
 		waiting[j.ID] = j.State == contract.StateQueued
+		if prep := j.EnvironmentPreparation; waiting[j.ID] && prep != nil {
+			row := &machine(prep.Machine).row
+			if row.Environments == nil {
+				row.Environments = map[string]int{}
+			}
+			row.Environments[prep.State]++
+		}
 	}
 	for _, m := range v.Machines {
 		fresh[m.ID] = m.Fresh && !m.Silent && m.Off == ""

@@ -132,6 +132,9 @@ type worker struct {
 	left        bool // the queue says this machine is leaving, and it holds no attempt
 	asleep      bool // a sleep notice went out: no check-in until the machine wakes
 	blockedSaid bool // the macOS Local Network hint was logged for this outage
+
+	preparation  *preparation
+	prepFailures map[string]contract.EnvironmentPreparation
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -167,6 +170,7 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	sampling, stopSampling := context.WithCancel(ctx)
 	defer stopSampling()
+	defer w.stopPreparation()
 	maintenance, stopMaintenance := context.WithCancel(ctx)
 	maintained := make(chan struct{})
 	go func() {
@@ -481,6 +485,7 @@ func (w *worker) cycle(ctx context.Context) {
 	w.requestDisk(c.Sample.Disk, reply.DiskNeed)
 	w.answerTools(reply.Tools)
 	w.apply(reply)
+	w.applyPreparation(reply)
 	select {
 	case <-w.bound:
 	default:
@@ -652,6 +657,7 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	if !hasRAM {
 		w.owners.paired = false
 	}
+	w.checkPreparation(s)
 	if w.memoryRule(s) {
 		w.poke()
 	}
@@ -715,8 +721,16 @@ func (w *worker) checkin() contract.Checkin {
 		Version:         w.cfg.Version,
 		Sample:          w.sample,
 		Ready:           ready,
+		Prewarm:         true,
 		Cached:          cached,
 		Attempts:        []contract.AttemptReport{},
+	}
+	c.Environments = maps.Clone(w.prepFailures)
+	if prep := w.preparation; prep != nil {
+		if c.Environments == nil {
+			c.Environments = map[string]contract.EnvironmentPreparation{}
+		}
+		c.Environments[prep.key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
 	}
 	c.Sample.RetiredCaches = slices.Clone(w.retiredCaches)
 	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
@@ -871,6 +885,7 @@ func (w *worker) signal(ctx context.Context, s contract.HostSignal) {
 		w.readInv = true
 		w.mu.Unlock()
 	case contract.SignalSleepSoon:
+		w.stopPreparation()
 		w.sleep(ctx)
 	case contract.SignalWoke:
 		w.mu.Lock()

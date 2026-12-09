@@ -35,6 +35,18 @@ func (p *pass) place(j *job) {
 		return
 	}
 	p.blockedHere(j, routes)
+	open := gateShared(routes)
+	var cold []*route
+	for _, r := range routes {
+		if r.missing != nil && r.ruled == "" && r.m.block == nil && (r.open() || r.block.Code == contract.ReasonWaitingForRoom) {
+			cold = append(cold, r)
+		}
+	}
+	open = slices.DeleteFunc(open, func(r *route) bool { return r.missing != nil })
+	var preparing *route
+	if len(cold) > 0 && !slices.ContainsFunc(open, (*route).startable) {
+		preparing = p.prewarm(j, cold)
+	}
 	if limit, ok := p.s.Policy.Limits[j.v.Project]; ok && p.running[j.v.Project] >= limit {
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, fmt.Sprintf("%d running", limit))
 		return
@@ -43,7 +55,6 @@ func (p *pass) place(j *job) {
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, fmt.Sprintf("fan-out max_concurrency %d", limit))
 		return
 	}
-	open := gateShared(routes)
 	var now, wait, fenced []*route
 	for _, r := range open {
 		switch {
@@ -84,6 +95,7 @@ func (p *pass) place(j *job) {
 	}
 	if len(fenced) > 0 {
 		b, _ := p.best(fenced)
+		p.readyEnvironment(j, b)
 		f := b.fence
 		by := p.soon(b.m)
 		if f.known && f.dur != contract.Unknown {
@@ -99,6 +111,10 @@ func (p *pass) place(j *job) {
 		p.out.Reasons[id] = p.reason(contract.ReasonBehindHigher, b.m.v.ID, &by, detail)
 		return
 	}
+	if preparing != nil {
+		p.waitForEnvironment(j, preparing)
+		return
+	}
 	var nearest *contract.Reason
 	for _, r := range routes {
 		if r.block != nil && (nearest == nil || nearer(*r.block, *nearest)) {
@@ -107,9 +123,10 @@ func (p *pass) place(j *job) {
 	}
 	p.out.Reasons[id] = *nearest
 	for _, r := range routes {
-		if r.diskBlocked && r.block == nearest {
-			if p.out.DiskNeed == nil {
-				p.out.DiskNeed = map[string]uint64{}
+		if r.block == nearest {
+			p.readyEnvironment(j, r)
+			if !r.diskBlocked {
+				continue
 			}
 			machine := r.m.v.ID
 			p.out.DiskNeed[machine] = max(p.out.DiskNeed[machine], uint64(r.scratch))
@@ -208,6 +225,7 @@ func (p *pass) backlog(j *job) int {
 }
 
 func (p *pass) start(j *job, r *route, why string) {
+	delete(p.out.Environments, j.v.ID)
 	cards := r.devices
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why
@@ -245,6 +263,7 @@ func (p *pass) start(j *job, r *route, why string) {
 // head makes j the head of r's room: its fence keeps that room until its
 // earliest start, and its reason is bounded by that start.
 func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, g gone, detail string) {
+	p.readyEnvironment(j, r)
 	f := r.m.fenceFor(r, until, known, g)
 	r.m.fences = append(r.m.fences, f)
 	p.out.Fences = append(p.out.Fences, outFences(r.m, f)...)

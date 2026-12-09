@@ -27,6 +27,9 @@ type Checkin struct {
 	Ready           []string        `json:"ready,omitempty"`     // prepared environment keys, qualified and failed variant keys
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
+
+	Prewarm      bool                              `json:"prewarm,omitempty"`      // understands GPU environment preparation
+	Environments map[string]EnvironmentPreparation `json:"environments,omitempty"` // active and failed builds by recipe key
 }
 
 // AttemptPhase is where a held attempt is.
@@ -95,7 +98,26 @@ type CheckinReply struct {
 	Needed       map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
 	DiskNeed     map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
 	Tools        []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
+
+	PrepareKey string             `json:"prepare_key,omitempty"` // this worker's next ranked environment build
+	Recipe     *EnvironmentRecipe `json:"recipe,omitempty"`      // omitted when the worker already holds PrepareKey
 }
+
+type EnvironmentPreparation struct {
+	Machine string     `json:"machine,omitempty"`
+	State   string     `json:"state"`
+	Detail  string     `json:"detail,omitempty"`
+	RetryAt *time.Time `json:"retry_at,omitempty"`
+}
+
+const (
+	EnvironmentPending  = "pending"
+	EnvironmentBuilding = "building"
+	EnvironmentReady    = "ready"
+	EnvironmentFailed   = "failed"
+)
+
+const CauseEnvironmentNotReady = "environment_not_ready"
 
 type DirectiveAction string
 
@@ -151,6 +173,8 @@ type Launch struct {
 	Check            bool                     `json:"check,omitempty"`      // run the variant's qualification check before the command
 	CheckOnly        bool                     `json:"check_only,omitempty"` // an extension check job: run the check again and nothing else
 	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
+
+	CacheOnly bool `json:"cache_only,omitempty"` // this GPU grant cannot build missing recipes
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

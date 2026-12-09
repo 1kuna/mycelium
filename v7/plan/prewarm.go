@@ -1,0 +1,85 @@
+package plan
+
+import "mycelium/v7/contract"
+
+// prewarm requests the best cold route before it can hold a fence or move
+// another job. One outstanding recipe per worker keeps builders serial.
+func (p *pass) prewarm(j *job, cold []*route) *route {
+	var shared, available []*route
+	for _, r := range cold {
+		if !p.canPrepare(r) {
+			continue
+		}
+		selected := p.out.Prewarm[r.m.v.ID]
+		switch {
+		case r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || selected != nil && selected.Key == r.missing.Key:
+			shared = append(shared, r)
+		case selected == nil:
+			available = append(available, r)
+		}
+	}
+	switch {
+	case len(shared) > 0:
+		cold = shared
+	case len(available) > 0:
+		cold = available
+	}
+	r, _ := p.best(cold)
+	m := r.m.v
+	state, ok := m.Environments[r.missing.Key]
+	if !ok {
+		state.State = contract.EnvironmentPending
+	}
+	state.Machine = m.ID
+	switch {
+	case !m.Prewarm:
+		state.Detail = "waiting for the worker to support background preparation"
+	case r.diskBlocked:
+		state.Detail = "waiting for disk headroom"
+	}
+	p.out.Environments[j.v.ID] = state
+	if p.canPrepare(r) && p.out.Prewarm[m.ID] == nil {
+		p.out.Prewarm[m.ID] = r.missing
+	}
+	return r
+}
+
+func (p *pass) canPrepare(r *route) bool {
+	state := r.m.v.Environments[r.missing.Key]
+	return r.m.v.Prewarm && !r.diskBlocked &&
+		(state.RetryAt == nil || !p.now.Before(*state.RetryAt)) &&
+		(state.State == contract.EnvironmentBuilding || r.m.v.Sample.FreeCPUs >= 1 && r.m.slack("ram", nil) > 0)
+}
+
+func (p *pass) readyEnvironment(j *job, r *route) {
+	if r.v.SharedGPUEnvironment() && !j.v.PrivateEnvironment && r.v.MissingEnvironment(r.m.v.Ready) == nil {
+		p.out.Environments[j.v.ID] = contract.EnvironmentPreparation{Machine: r.m.v.ID, State: contract.EnvironmentReady}
+	}
+}
+
+func (p *pass) waitForEnvironment(j *job, r *route) {
+	if r.block != nil {
+		p.out.Reasons[j.v.ID] = *r.block
+		if r.diskBlocked {
+			p.out.DiskNeed[r.m.v.ID] = max(p.out.DiskNeed[r.m.v.ID], uint64(r.scratch))
+		}
+		return
+	}
+	state := p.out.Environments[j.v.ID]
+	by := p.soon(r.m)
+	if state.RetryAt != nil {
+		by = maxTime(by, *state.RetryAt)
+	}
+	if !r.fits {
+		if r.known {
+			by = r.start
+		}
+		reason := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &by, short(r))
+		reason.Clears, reason.Next = "its environment and the required room are ready", "Mycelium prepares the environment and waits for room"
+		p.out.Reasons[j.v.ID] = reason
+		return
+	}
+	reason := p.reason(contract.ReasonPreparing, r.m.v.ID, &by, "waiting for a cached environment before granting the device")
+	reason.Clears, reason.Next = "the worker publishes the completed environment", "Mycelium prepares the environment"
+	p.out.Reasons[j.v.ID] = reason
+}
