@@ -29,6 +29,7 @@ const usage = `Usage: myce COMMAND [options]
   leave    Stop lending this machine
   run      Run a job
   status   See jobs and machines
+  health   See what would let each machine take more work
   wait     Wait for a job
   result   Get job outputs
   cancel   Cancel a job
@@ -47,7 +48,7 @@ var commands map[string]command
 
 func init() {
 	commands = map[string]command{
-		"run": run, "submit": submit, "status": status, "wait": wait, "result": result, "logs": logs,
+		"run": run, "submit": submit, "status": status, "health": health, "wait": wait, "result": result, "logs": logs,
 		"pause": pause, "resume": resume, "cancel": cancel, "notify": notify, "file": file,
 		"host": host, "policy": policy, "parity": parity, "spec": spec, "portability": portability,
 		"init": initCmd, "version": version, "skill": skill, "extension": extension,

@@ -82,10 +82,18 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, err
 	}
 	n := &QueueNode{cfg: cfg}
+	host := "queue"
+	if cfg.API.Local != nil && cfg.API.Local.Host != "" {
+		host = cfg.API.Local.Host
+	}
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
-	blobs, err := files.OpenStore(root, 0, files.OnStored(func(ref contract.FileRef) {
+	blobs, err := files.OpenStore(root, 0, files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
+			log.Printf("queue: could not record storage refusal: %v", err)
+		}
+	}), files.OnStored(func(ref contract.FileRef) {
 		if n.Queue != nil {
 			n.Queue.FileStored(ctx, ref)
 		}

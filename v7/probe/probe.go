@@ -120,9 +120,14 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contra
 		return s, err
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	inv := *p.inv // Memory read it
+	p.mu.Unlock()
 	pres := presence(p.cfg, inv.Chassis)
+	if pres.Personal {
+		s.LocalProcesses = ownerProcesses(ctx, attempts)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	interval := s.At.Sub(p.lastAt)
 	if p.lastAt.IsZero() {
 		interval = 0

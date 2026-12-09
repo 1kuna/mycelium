@@ -29,6 +29,7 @@ type fakeAPI struct {
 	finish   func(j *contract.Job)
 	cancel   contract.Cancellation
 	status   contract.CompactStatus
+	health   contract.HealthReport
 	requests []string
 	bodies   map[string]string
 }
@@ -77,6 +78,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	switch {
+	case route == contract.RouteHealth:
+		send(w, f.health)
 	case route == "POST /api/jobs" || route == "POST /api/jobs/notify":
 		var spec contract.Spec
 		json.Unmarshal(body, &spec)

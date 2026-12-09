@@ -405,3 +405,24 @@ func (p *process) enforceCap() {
 		}
 	}
 }
+
+// ManagedPIDs identifies the live processes to exclude from owner memory
+// advice. An incomplete membership read makes attribution unavailable.
+func ManagedPIDs(attempts []contract.Process) (map[int]bool, bool) {
+	excluded := map[int]bool{}
+	for _, attempt := range attempts {
+		p, ok := attempt.(*process)
+		if !ok {
+			return nil, false
+		}
+		pids, err := p.g.members()
+		if err != nil {
+			return nil, false
+		}
+		excluded[p.leader] = true
+		for _, pid := range pids {
+			excluded[pid] = true
+		}
+	}
+	return excluded, true
+}

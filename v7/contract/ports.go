@@ -30,6 +30,7 @@ type Queue interface {
 
 	// Reads for status, resolve and portability (package api projects them).
 	View(ctx context.Context) (View, error)
+	CapacityHistory(from, through time.Time) ([]CapacityMiss, error)
 
 	// Extensions and receivers.
 	AddExtension(ctx context.Context, e Extension) (ExtensionRegistration, error)
@@ -81,15 +82,16 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
-	At         time.Time
-	Seq        uint64
-	Jobs       []Job // non-terminal jobs, plus terminal jobs finished within retention
-	Machines   []MachineView
-	Plan       Plan
-	Policy     Policy
-	Extensions []Extension
-	Alerts     []Alert
-	Retained   int
+	At              time.Time
+	Seq             uint64
+	Jobs            []Job // non-terminal jobs, plus terminal jobs finished within retention
+	Machines        []MachineView
+	Plan            Plan
+	Policy          Policy
+	Extensions      []Extension
+	Alerts          []Alert
+	Retained        int
+	CapacityHistory []CapacityMiss
 }
 
 type Event struct {
