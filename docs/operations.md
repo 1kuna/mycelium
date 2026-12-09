@@ -665,6 +665,17 @@ No manual spool or database edits are needed.
 
 ## Other recovery procedures
 
+- **Xe device memory budgets:** On Linux with a `dmem` controller and
+  single-region Xe VRAM, put the worker in maintenance with
+  `myce host off HOST --wait`. Run `myce install worker --device-memory`
+  as the existing worker account with passwordless administrative access.
+  The installer keeps the worker's identity and puts it in a dedicated
+  Mycelium system slice. Check the worker inventory in
+  `myce status --json --sections machines` for `memory_enforced` on each
+  device before lifting maintenance you set. Reinstallations preserve the
+  system service. With the worker in maintenance and quiescent,
+  `myce install worker --device-memory=false` returns it to the user service.
+
 - **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
 - **Accelerator quarantined after driver faults:** a Linux worker reads the
   kernel journal (`journalctl -k`) as its own account and

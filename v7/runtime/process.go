@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,7 +23,7 @@ type host interface {
 	renumbers(sandbox bool) bool
 	newGroup(p *plan) (group, *syscall.SysProcAttr, error)
 	openGroup(c contract.Custody, p *plan) (group, error)
-	devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
+	devices(p *plan, g group, pids []int, cuda computeMemory) (map[string]uint64, error) // device memory per Device.ID
 }
 
 // group is an attempt's whole tree: a cgroup, or a session plus every
@@ -206,7 +207,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	var dev map[string]uint64
 	var derr error
 	if perr == nil {
-		dev, derr = p.host.devices(p.plan, pids, cuda)
+		dev, derr = p.host.devices(p.plan, p.g, pids, cuda)
 	}
 	for _, d := range p.plan.Devices {
 		if d.Guest {
@@ -323,6 +324,10 @@ func (p *process) watch(wait func() error) {
 	// two samples leave no reading of the peak but this one.
 	exit.RAMPeak = max(p.capRAM, p.g.peak())
 	p.mu.Unlock()
+	if len(p.plan.DeviceMemoryLimits) != 0 && !exit.OOM && !exit.Signaled && exit.Code != 0 &&
+		(exit.Cause == nil || exit.Cause.Class != "host") {
+		exit.DeviceMemoryLimited = deviceAllocationFailure(logPath(p.plan.Dirs.Root), p.plan.LogStart)
+	}
 	if exit.At.IsZero() {
 		exit.At = time.Now()
 	}
@@ -333,6 +338,28 @@ func (p *process) watch(wait func() error) {
 		<-p.drained
 	}
 	close(p.finished)
+}
+
+// A generic exit says nothing about an allocation. Require the allocator's
+// explicit error in the terminating command's log. Keep the scan to the
+// last MiB of this command so a failed job with a large log cannot stall
+// result collection.
+func deviceAllocationFailure(path string, from int64) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil {
+		from = max(from, info.Size()-(1<<20))
+	}
+	if _, err := f.Seek(from, io.SeekStart); err != nil {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	return err == nil && (bytes.Contains(data, []byte("ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY")) ||
+		bytes.Contains(data, []byte("UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY")) ||
+		bytes.Contains(data, []byte("XPU out of memory")))
 }
 
 // A supervisor exit can leave descendants behind. Give XPU descendants

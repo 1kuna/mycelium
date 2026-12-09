@@ -18,12 +18,11 @@ recheck custody and current memory before launching a grant. [v7 spec](spec.md#2
 3. Estimate each pool from an exact-recipe raise after demonstrated memory
    failure, then clean exact history, clean sibling history, declared
    first-run size, the RAM family median or live reach. For an unknown
-   discrete GPU peak, compute reach separately for each candidate from its
-   measured free memory and the footprints of attempts that would release.
-   This fits a cold job to a card's usable bytes without an exclusive grant.
-   Siblings share
-   the base execution recipe, including the command, environment, model
-   snapshots, sidecars and isolation. Piece arguments and frozen inputs
+   discrete GPU peak, size each candidate from its current slack if the
+   worker can enforce the grant. Otherwise use reach from measured free
+   memory and the footprints of attempts that would release.
+   Siblings share the base execution recipe, including the command,
+   environment, model snapshots, sidecars and isolation. Piece arguments and frozen inputs
    belong in the exact key. The queue reconstructs sibling keys from
    retained submissions when it opens. [Learning](memory-model.md#learning)
 4. On each host, use one compatible card when its capacity can hold the

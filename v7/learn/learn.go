@@ -62,9 +62,10 @@ type route struct {
 // window is memory v2's per-pool expected peak state for one work on one
 // platform family.
 type window struct {
-	peaks  []uint64 // last horizon clean accepted peaks, oldest first
-	raised uint64   // R5: 2 x max(peak, E) after a stop over E or a kernel kill
-	from   uint64   // max(peak, E) that the raise doubled
+	peaks   []uint64 // last horizon clean accepted peaks, oldest first
+	raised  uint64   // R5: 2 x max(peak, E) after a stop over E or a kernel kill
+	from    uint64   // max(peak, E) that the raise doubled
+	limited bool     // a device allocation failed under the last grant's cap
 }
 
 func (w *window) e() uint64 {
@@ -204,7 +205,7 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 		switch {
 		case accepted && pk.Clean:
 			w.addPeak(pk.Bytes)
-			w.raised, w.from = 0, 0
+			w.raised, w.from, w.limited = 0, 0, false
 			if o.Work != "" {
 				sk := string(o.Work) + "\x00" + fam + "\x00" + pool
 				sw := e.siblings[sk]
@@ -219,12 +220,13 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 				seen[fk] = true
 				e.firsts[fam+"\x00"+pool] = append(e.firsts[fam+"\x00"+pool], pk.Bytes)
 			}
-		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE):
+		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && (pk.OverE || pk.Limited)):
 			w.from = max(pk.Bytes, pk.Expected)
 			if pk.Expected == 0 { // historical observations did not carry the grant
 				w.from = max(w.from, w.current())
 			}
 			w.raised = w.from + min(w.from, ^uint64(0)-w.from)
+			w.limited = pk.Limited
 		}
 	}
 }
@@ -280,6 +282,10 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
 	if v.Cards > 0 && layout != "unified" {
 		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
+		if w := e.windows[string(memoryWork)+"\x00"+fam+"\x00card"]; w != nil && w.limited {
+			// The planner knows the allowed cards and their releasing holders.
+			out.PeakCard, out.CardLimitFailure = w.raised, w.from
+		}
 	}
 	return out
 }
@@ -372,16 +378,7 @@ func deviceReach(m contract.MachineView, v contract.Variant) uint64 {
 			capacities = append(capacities, d.MemoryBytes)
 		}
 	}
-	slices.Sort(capacities)
-	var reach uint64
-	for i, capacity := range slices.Backward(capacities) {
-		width := uint64(len(capacities) - i)
-		reach = max(reach, min(capacity, ^uint64(0)/width)*width)
-		if !v.Shardable {
-			break
-		}
-	}
-	return reach
+	return contract.BalancedDeviceBudget(capacities, v.Shardable)
 }
 
 // poolMax is the pool's admission ceiling (capacity less reserve and owners'

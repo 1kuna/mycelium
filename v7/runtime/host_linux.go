@@ -21,9 +21,10 @@ import (
 // session where the host has none) and confines them with bubblewrap, or
 // with Landlock and seccomp where namespaces are refused.
 type linuxHost struct {
-	slice    string // "" = no containment
-	enforcer string // bwrap | landlock | ""
-	tool     string
+	slice        string // "" = no containment
+	deviceMemory bool
+	enforcer     string // bwrap | landlock | ""
+	tool         string
 }
 
 func newHost(cfg Config) (host, error) {
@@ -40,6 +41,7 @@ func newHost(cfg Config) (host, error) {
 			return nil, err
 		}
 		h.slice = slice
+		h.deviceMemory = len(DeviceMemoryRegions(slice)) > 0
 	}
 	return h, nil
 }
@@ -51,6 +53,10 @@ func newHost(cfg Config) (host, error) {
 // and reported the worker's memory as uncontained.
 func WorkerSlice(configured string) string {
 	if strings.HasSuffix(configured, ".service") && !strings.Contains(configured, "/") {
+		if own, err := ownCgroup(); err == nil && filepath.Base(own) == "worker" &&
+			filepath.Base(filepath.Dir(own)) == configured {
+			return filepath.Dir(own)
+		}
 		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", configured).Output()
 		group := strings.TrimSpace(string(out))
 		if err != nil || group == "" {
@@ -107,6 +113,12 @@ func (h linuxHost) admit(p *plan) error {
 	if p.Policy.Sandbox {
 		p.Policy.Nodes = deviceNodes(p.Devices)
 	}
+	if h.deviceMemory || len(p.DeviceMemoryLimits) != 0 {
+		// The worker and its plain commands run under the same uid. Keep
+		// the delegated cgroup controls out of job trees.
+		p.Policy.Hide = append(p.Policy.Hide, cgroupRoot)
+		p.Policy.ProtectCgroup = true
+	}
 	return nil
 }
 
@@ -114,6 +126,9 @@ func (h linuxHost) renumbers(sandbox bool) bool { return sandbox && h.enforcer =
 
 func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
 	if h.slice == "" {
+		if len(p.DeviceMemoryLimits) != 0 {
+			return nil, nil, fmt.Errorf("runtime: cannot enforce device memory without a delegated cgroup")
+		}
 		return newSessionGroup(0, nil), &syscall.SysProcAttr{Setsid: true}, nil
 	}
 	g, err := newCgroup(h.slice, p)
@@ -138,7 +153,10 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 	return newSessionGroup(n, nil), nil
 }
 
-func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {
+func (linuxHost) devices(p *plan, g group, pids []int, cuda computeMemory) (map[string]uint64, error) {
+	if len(p.DeviceMemoryLimits) != 0 {
+		return cappedDeviceMemory(g, p)
+	}
 	return deviceMemory(p.Devices, pids, cuda)
 }
 

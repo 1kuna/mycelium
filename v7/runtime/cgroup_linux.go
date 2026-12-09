@@ -96,6 +96,12 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 			return nil, err
 		}
 	}
+	if len(p.DeviceMemoryLimits) != 0 {
+		if err := g.limitDeviceMemory(p); err != nil {
+			os.Remove(g.path)
+			return nil, err
+		}
+	}
 	fd, err := os.Open(g.path)
 	if err != nil {
 		os.Remove(g.path)
@@ -103,6 +109,96 @@ func newCgroup(slice string, p *plan) (*cgroupGroup, error) {
 	}
 	g.fd = fd
 	return g, nil
+}
+
+// DeviceMemoryRegions enables the delegated controller and returns PCI
+// addresses with a single VRAM region. Multi-tile cards need an aggregate
+// card budget, which several independent region limits cannot enforce.
+func DeviceMemoryRegions(slice string) map[string]string {
+	if !strings.HasPrefix(slice, cgroupRoot+"/") {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(slice, "dmem.max"))
+	if err != nil || os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte("+dmem"), 0) != nil {
+		return nil
+	}
+	return singleVRAMRegions(data)
+}
+
+func singleVRAMRegions(data []byte) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		parts := strings.Split(strings.SplitN(line, " ", 2)[0], "/")
+		if len(parts) != 3 || parts[0] != "drm" || !strings.HasPrefix(parts[2], "vram") {
+			continue
+		}
+		if _, ok := out[parts[1]]; ok {
+			out[parts[1]] = ""
+		} else {
+			out[parts[1]] = strings.Join(parts, "/")
+		}
+	}
+	return out
+}
+
+func (g *cgroupGroup) limitDeviceMemory(p *plan) error {
+	data, err := os.ReadFile(filepath.Join(g.path, "dmem.max"))
+	if err != nil {
+		return fmt.Errorf("runtime: cannot enforce device memory: %w", err)
+	}
+	regions := singleVRAMRegions(data)
+	limits := map[string]uint64{}
+	for _, d := range p.Devices {
+		bytes, ok := p.DeviceMemoryLimits[d.ID]
+		region := regions[d.Identity]
+		if !ok || bytes == 0 || d.Platform != "xpu" || d.Guest || d.Unified || region == "" {
+			return fmt.Errorf("runtime: no enforceable VRAM budget for %s", d.ID)
+		}
+		limits[region] = bytes
+	}
+	// Also contain usage on unassigned cards. Visibility masks only control
+	// runtime enumeration, and native command trees can open other devices.
+	for _, line := range strings.Split(string(data), "\n") {
+		region, _, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if err := g.write("dmem.max", fmt.Sprintf("%s %d", region, limits[region])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cappedDeviceMemory(g group, p *plan) (map[string]uint64, error) {
+	cg, ok := g.(*cgroupGroup)
+	if !ok {
+		return nil, fmt.Errorf("runtime: device memory cap has no cgroup")
+	}
+	data, err := os.ReadFile(filepath.Join(cg.path, "dmem.current"))
+	if err != nil {
+		return nil, err
+	}
+	regions := singleVRAMRegions(data)
+	usage := map[string]uint64{}
+	for _, line := range strings.Split(string(data), "\n") {
+		region, bytes, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if n, err := strconv.ParseUint(bytes, 10, 64); err == nil {
+			usage[region] = n
+		}
+	}
+	out := make(map[string]uint64, len(p.Devices))
+	for _, d := range p.Devices {
+		bytes, ok := usage[regions[d.Identity]]
+		if !ok {
+			return nil, fmt.Errorf("runtime: missing dmem.current region for %s", d.ID)
+		}
+		out[d.ID] = bytes
+	}
+	return out, nil
 }
 
 // cpuWeight is proportional to the attempt's measured cores; the cgroup

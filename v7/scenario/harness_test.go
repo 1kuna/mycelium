@@ -325,14 +325,15 @@ type machine struct {
 
 // held is one attempt on a machine double.
 type held struct {
-	ref    contract.AttemptRef
-	launch contract.Launch
-	phase  contract.AttemptPhase
-	cause  *contract.Cause
-	stop   *contract.Directive
-	began  *time.Time    // when its command began, as a worker stamps it; nil if refused
-	foot   uint64        // RAM footprint the double reports
-	run    time.Duration // run time its result reports; 0 = a minute
+	ref        contract.AttemptRef
+	launch     contract.Launch
+	phase      contract.AttemptPhase
+	cause      *contract.Cause
+	stop       *contract.Directive
+	began      *time.Time        // when its command began, as a worker stamps it; nil if refused
+	foot       uint64            // RAM footprint the double reports
+	deviceFoot map[string]uint64 // explicit sample, otherwise its device grant
+	run        time.Duration     // run time its result reports; 0 = a minute
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -360,6 +361,9 @@ func (m *machine) sample() contract.Sample {
 		footprint := map[string]uint64{"ram": a.foot}
 		for _, d := range a.launch.Devices {
 			if bytes, discrete := a.launch.Expected[d]; discrete {
+				if measured, ok := a.deviceFoot[d]; ok {
+					bytes = measured
+				}
 				cards[d] += bytes
 				footprint[d] = bytes
 			}

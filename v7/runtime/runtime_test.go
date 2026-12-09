@@ -83,6 +83,27 @@ func (l *logBuf) String() string {
 
 var attempts atomic.Int64
 
+func TestDeviceAllocationFailureRequiresExplicitAllocatorError(t *testing.T) {
+	data := "ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY\n"
+	path := filepath.Join(t.TempDir(), "attempt.log")
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{"ordinary nonzero exit, free device memory was printed earlier", false},
+		{"ZE_RESULT_ERROR_DEVICE_LOST", false},
+		{"RuntimeError: XPU out of memory. Tried to allocate 1.00 GiB", true},
+		{"allocation failed: UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY", true},
+	} {
+		if err := os.WriteFile(path, []byte(data+tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := deviceAllocationFailure(path, int64(len(data))); got != tc.want {
+			t.Errorf("allocation attribution for %q = %t, want %t", tc.body, got, tc.want)
+		}
+	}
+}
+
 func spec(t *testing.T, script string) contract.ProcessSpec {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())

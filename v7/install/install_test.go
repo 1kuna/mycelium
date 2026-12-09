@@ -27,6 +27,35 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestDeviceMemorySystemWorkerReinstall(t *testing.T) {
+	layout := Layout{Root: t.TempDir(), Home: "/home/worker", OS: "linux", Role: "worker"}
+	setup := Plan(layout, contract.NodeConfig{UnitEnv: "/home/worker/gpu.env"})
+	setup.SystemDmem = true
+	if err := setup.startDmem(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reinstall := Plan(layout, setup.Node)
+	if !reinstall.SystemDmem || reinstall.Node.Slice != "myce-worker.service" {
+		t.Fatalf("reinstall dropped device-memory service setup")
+	}
+	helper, err := os.ReadFile(layout.systemUnit(dmemHelper))
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := setup.dmemUnits(1000)["myce-worker.service"]
+	for _, setting := range []string{"User=1000", "Requires=" + dmemHelper, "Slice=" + dmemSlice, "DelegateSubgroup=worker", "KillMode=process", "EnvironmentFile=/home/worker/gpu.env"} {
+		if !strings.Contains(worker, setting+"\n") {
+			t.Errorf("system worker is missing %s", setting)
+		}
+	}
+	if strings.Contains(string(helper), "EnvironmentFile") || !strings.Contains(string(helper), "/sys/fs/cgroup/"+dmemSlice+"/cgroup.subtree_control") {
+		t.Fatalf("privileged helper is outside the Mycelium slice or loads the worker environment")
+	}
+	if err := layout.stopDmem(t.Context()); err != nil || layout.dmemInstalled() {
+		t.Fatalf("remove system units: %v", err)
+	}
+}
+
 const fleetToken = "fleet-secret-token-abc"
 
 // settings is a Queue fake holding only settings.

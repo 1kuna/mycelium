@@ -43,9 +43,13 @@ type route struct {
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
 func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil && r.missing == nil }
 
-func (r *route) cardPeak(pl *pool) int64 {
-	if r.est.CardSource == contract.MemoryCapacity && pl != nil {
-		return max(r.card, pl.reach, 1) // a full card supplies no cold estimate
+func (r *route) cardPeak(d *device) int64 {
+	if r.est.CardSource == contract.MemoryCapacity && d.pool != nil {
+		room := d.pool.reach
+		if d.d.MemoryEnforced && !r.wholeDev && r.width == 1 {
+			room = d.pool.slack
+		}
+		return max(r.card, room, 1) // a full card supplies no cold estimate
 	}
 	return r.card
 }
@@ -54,7 +58,7 @@ func (r *route) cardNeed(d *device) int64 {
 	if r.wholeDev {
 		return d.ceil
 	}
-	return r.cardPeak(d.pool)
+	return r.cardPeak(d)
 }
 
 // need is the room the route reserves: E on RAM and on each discrete card.
@@ -278,6 +282,12 @@ func (r *route) sizeDevices() string {
 		return "no compatible " + v.Target.Platform + " card"
 	}
 	total := max(v.MinDeviceBytes, r.est.PeakCard)
+	if r.est.CardLimitFailure != 0 {
+		// Grow to the available compatible budget. Keep at least the failed
+		// grant so occupancy cannot make a retry run at a smaller limit.
+		reach := m.v.DeviceMemoryBudget(*v, r.j.v.PinDevice)
+		total = max(v.MinDeviceBytes, r.est.CardLimitFailure, min(total, reach))
+	}
 	if m.unified {
 		// The learned and declared footprint is in RAM, not a device pool.
 		total = v.MinDeviceBytes
@@ -658,9 +668,9 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 // so ties pack tighter fits before fragmenting wider contiguous room.
 func (r *route) fitSlack() int64 {
 	s := r.m.slack("ram", nil) - r.host
-	for _, id := range r.devices {
-		if pl := r.m.pools[id]; pl != nil {
-			s = min(s, r.m.slack(id, nil)-r.cardPeak(pl))
+	for _, d := range r.cands {
+		if d.pool != nil && slices.Contains(r.devices, d.d.ID) {
+			s = min(s, d.pool.slack-r.cardPeak(d))
 		}
 	}
 	return s

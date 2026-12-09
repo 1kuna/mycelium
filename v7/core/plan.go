@@ -258,6 +258,7 @@ func (q *Queue) apply(p contract.Plan) error {
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 				Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
+				EnforceDeviceMemory: st.EnforceDeviceMemory,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning

@@ -1,14 +1,149 @@
 package scenario
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/api"
 	"mycelium/v7/contract"
 )
+
+func TestEnforcedColdDeviceMemory(t *testing.T) {
+	const full = 32*gib - (1 << 20) // the driver itself uses 1 MiB
+	for _, enforced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enforced=%t", enforced), func(t *testing.T) {
+			var card contract.Device
+			if err := json.Unmarshal(fmt.Appendf(nil, `{"id":"xpu:0","platform":"xpu","memory_bytes":%d,"memory_enforced":%t}`, 32*gib, enforced), &card); err != nil {
+				t.Fatal(err)
+			}
+			host := xpuHost
+			host.devices = []contract.Device{card}
+			f := newFleet(t, host)
+			m := f.machine("xpu-a")
+			m.deviceUsed = map[string]uint64{card.ID: 1 << 20}
+			xpu := func(name string, gb float64) contract.Spec {
+				s := sized(gpu(name, gb), 2)
+				s.Needs.Platform.Required = []string{"xpu"}
+				return s
+			}
+			resident := f.submit(xpu("resident", 16))
+			f.until("resident starts", m.runsAny(resident.ID))
+			m.attempt(resident.ID).deviceFoot = map[string]uint64{card.ID: 8 * gib}
+			f.step()
+
+			notices := make(chan map[string]string, 4)
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				notices <- map[string]string{"id": fmt.Sprint(body["delivery_id"]), "status": fmt.Sprint(body["status"])}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer receiver.Close()
+			allow := []string{receiver.Listener.Addr().(*net.TCPAddr).IP.String()}
+			if err := f.node.Queue.SetReceiver(f.ctx, "proj", "agent", contract.Receiver{URL: receiver.URL}); err != nil {
+				t.Fatal(err)
+			}
+			deliver := func() func() {
+				ctx, cancel := context.WithCancel(f.ctx)
+				done := make(chan error, 1)
+				go func() { done <- api.Deliver(ctx, f.node.Queue, "", allow, f.clock) }()
+				return func() {
+					cancel()
+					if err := <-done; err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			stopDelivery := deliver()
+			defer func() { stopDelivery() }()
+			spec := xpu("newcomer", 0)
+			spec.Project = "proj"
+			newcomer, err := f.c.Submit(f.ctx, spec, "agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !enforced {
+				f.step()
+				f.step()
+				if m.runs(newcomer.ID) || !m.runs(resident.ID) {
+					t.Fatal("an uncapped first run must wait behind the resident")
+				}
+				if err := m.exit(resident.ID, 0, nil); err != nil {
+					t.Fatal(err)
+				}
+				f.until("legacy cold attempt starts after release", m.runsAny(newcomer.ID))
+				if got := m.attempt(newcomer.ID).launch.Expected[card.ID]; got != full {
+					t.Fatalf("legacy grant = %d, want %d", got, full)
+				}
+				return
+			}
+			f.until("cold attempt starts beside resident", m.runsAny(newcomer.ID))
+			fail := func(want uint64) {
+				t.Helper()
+				a := m.attempt(newcomer.ID)
+				got := a.launch.Expected[card.ID]
+				if got != want {
+					t.Fatalf("grant = %d, want %d", got, want)
+				}
+				var p contract.PoolPeak
+				if err := json.Unmarshal(fmt.Appendf(nil, `{"bytes":%d,"expected":%d,"limited":true}`, 4*gib, got), &p); err != nil {
+					t.Fatal(err)
+				}
+				err := m.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session,
+					Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "run", Class: "job", Code: "device_memory_limit"},
+					Released: true, StartedAt: a.began, Peaks: map[string]contract.PoolPeak{"card": p}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.phase = contract.PhaseExited
+			}
+			fail(full - 16*gib)
+			f.step()
+			if m.runs(newcomer.ID) || !m.runs(resident.ID) || m.stopped(resident.ID) != nil {
+				t.Fatal("retry must leave the resident's growth commitment in place")
+			}
+			if err := m.exit(resident.ID, 0, nil); err != nil {
+				t.Fatal(err)
+			}
+			for i, grant := range []uint64{2 * (full - 16*gib), full, full} {
+				f.until("memory retry starts", m.runsAny(newcomer.ID))
+				fail(grant)
+				if i == 1 {
+					stopDelivery()
+					f.restart()
+					stopDelivery = deliver()
+				}
+			}
+			j := f.job(newcomer.ID)
+			if j.DiagnosticCode != "memory_exceeds_fleet" || j.Losses != 0 || !strings.Contains(j.Reason, "reduce device memory") {
+				t.Fatalf("terminal memory outcome: state=%s diagnostic=%s reason=%q losses=%d", j.State, j.DiagnosticCode, j.Reason, j.Losses)
+			}
+			select {
+			case notice := <-notices:
+				if notice["id"] != "job-completion/"+j.ID || notice["status"] != "failed" {
+					t.Fatalf("unexpected notification %v", notice)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing terminal completion")
+			}
+			f.step()
+			if len(notices) != 0 {
+				t.Fatal("duplicate completion")
+			}
+		})
+	}
+}
 
 func TestColdGPUCardReach(t *testing.T) {
 	const driverBytes = 40 << 20

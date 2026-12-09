@@ -81,6 +81,15 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = j.Checkpoint.SaveSeconds
 	}
+	cappedFailure := outcome == contract.OutcomeJobFault && cause != nil &&
+		cause.Code == contract.CauseDeviceMemoryLimit &&
+		a.EnforceDeviceMemory && a.Peaks["card"].Limited && a.Peaks["card"].Expected > 0
+	if !cappedFailure && o.Peaks["card"].Limited {
+		o.Peaks = maps.Clone(o.Peaks)
+		peak := o.Peaks["card"]
+		peak.Limited = false
+		o.Peaks["card"] = peak
+	}
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
 	w.obs = append(w.obs, o)
@@ -95,6 +104,18 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case outcome == contract.OutcomeAccepted:
 		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
 		q.finish(w, j, contract.StateSucceeded, "", "")
+	case cappedFailure:
+		j.Cause = cause
+		failed := a.Peaks["card"].Expected
+		if best := q.deviceBudget(j); best > 0 && failed >= best {
+			if j.DeviceMemoryFailureBudget >= best {
+				msg := fmt.Sprintf("device allocation failed twice at the largest compatible budget (%s); reduce device memory use or batch size and resubmit", gibBytes(best))
+				q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
+				return
+			}
+			j.DeviceMemoryFailureBudget = failed
+		}
+		q.requeue(w, j, fmt.Sprintf("device allocation failed under its %s budget", gibBytes(failed)))
 	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
 		// A memory stop is a move (spec §2.5): the job keeps its ID and
 		// spends no retry, and its next attempt waits for the raised E
@@ -160,6 +181,24 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.requeue(w, j, string(outcome)+": "+causeText(cause))
 	}
+}
+
+func (q *Queue) deviceBudget(j *store.Job) uint64 {
+	jv := q.staticJob(j.Spec)
+	var best uint64
+	for _, m := range q.machines {
+		mv := q.machineView(m, q.clock.Now(), nil)
+		for _, v := range q.variants[j.ID] {
+			if _, why := plan.StaticFit(&jv, &v, &mv); why != "" {
+				continue
+			}
+			if v.Cards == 0 || mv.Inventory.KindFor(v.Target).MemoryLayout == "unified" {
+				return 0 // another memory layout can still run this job
+			}
+			best = max(best, mv.DeviceMemoryBudget(v, jv.PinDevice))
+		}
+	}
+	return best
 }
 
 // fenceMemoryStop requires RAM observed after the stopped tree exited.

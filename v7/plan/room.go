@@ -411,7 +411,7 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 			return false
 		}
 	}
-	return d.d.Unified || d.pool != nil && m.slack(d.d.ID, g) >= r.cardPeak(d.pool)
+	return d.d.Unified || d.pool != nil && m.slack(d.d.ID, g) >= r.cardPeak(d)
 }
 
 // reclaimable reports a live lower-ranked movable backfill holder that r's

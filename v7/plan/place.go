@@ -230,7 +230,6 @@ func (p *pass) start(j *job, r *route, why string) {
 	if placement := r.placement(nil); placement != "" {
 		why = placement + "; " + why
 	}
-	p.take(j, r, cards)
 	expected := map[string]uint64{}
 	sources := map[string]contract.MemorySource{}
 	for name, n := range r.need(cards) {
@@ -248,8 +247,15 @@ func (p *pass) start(j *job, r *route, why string) {
 			sources[name] = source
 		}
 	}
+	enforce := len(cards) != 0
+	for _, id := range cards {
+		enforce = enforce && slices.ContainsFunc(r.cands, func(d *device) bool {
+			return d.d.ID == id && d.d.MemoryEnforced
+		})
+	}
+	p.take(j, r, cards)
 	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
-		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, Prepare: r.prepare, Why: why})
+		Backfill: r.backfill, Cores: r.cores, Expected: expected, MemorySources: sources, EnforceDeviceMemory: enforce, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
 		code = contract.ReasonPreparing
@@ -342,7 +348,12 @@ func (r *route) placement(g gone) string {
 	if r.wholeDev {
 		card += " reserved whole"
 	} else if len(r.devices) > 0 {
-		card += " with " + gib(r.cardPeak(r.m.pools[r.devices[0]])) + " device memory"
+		for _, d := range r.cands {
+			if d.d.ID == r.devices[0] {
+				card += " with " + gib(r.cardPeak(d)) + " device memory"
+				break
+			}
+		}
 	} else if r.est.CardSource != contract.MemoryCapacity {
 		card += " with " + gib(r.card) + " device memory"
 	}

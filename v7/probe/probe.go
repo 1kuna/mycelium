@@ -56,6 +56,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	if err != nil {
 		return contract.Inventory{}, err
 	}
+	deviceMemoryEnforcement(p.cfg.Slice, devices)
 	ram, err := totalRAM()
 	if err != nil {
 		return contract.Inventory{}, err

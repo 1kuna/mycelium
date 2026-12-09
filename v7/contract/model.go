@@ -100,15 +100,16 @@ func (l ExecutionLane) Allows(v Variant) bool {
 }
 
 type Device struct {
-	ID          string `json:"id"`       // stable per host, e.g. "cuda:0"
-	Platform    string `json:"platform"` // cuda | xpu | metal | fake
-	Selector    string `json:"selector"` // what the job's env var gets
-	Identity    string `json:"identity"` // PCI or UUID
-	Fingerprint string `json:"fingerprint"`
-	MemoryBytes uint64 `json:"memory_bytes"`
-	Unified     bool   `json:"unified,omitempty"`
-	Guest       bool   `json:"guest,omitempty"` // WSL GPU, only global memory readings
-	Fault       string `json:"fault,omitempty"` // worker-quarantined device names its fault
+	ID             string `json:"id"`       // stable per host, e.g. "cuda:0"
+	Platform       string `json:"platform"` // cuda | xpu | metal | fake
+	Selector       string `json:"selector"` // what the job's env var gets
+	Identity       string `json:"identity"` // PCI or UUID
+	Fingerprint    string `json:"fingerprint"`
+	MemoryBytes    uint64 `json:"memory_bytes"`
+	Unified        bool   `json:"unified,omitempty"`
+	Guest          bool   `json:"guest,omitempty"`           // WSL GPU, only global memory readings
+	MemoryEnforced bool   `json:"memory_enforced,omitempty"` // native device memory is capped per attempt
+	Fault          string `json:"fault,omitempty"`           // worker-quarantined device names its fault
 }
 
 // Pool is one memory pool (memory v2): host RAM, or one discrete card.
@@ -335,8 +336,9 @@ type PoolPeak struct {
 	Bytes    uint64 `json:"bytes"`
 	Expected uint64 `json:"expected,omitempty"` // E on the grant
 	Clean    bool   `json:"clean"`
-	OverE    bool   `json:"over_e,omitempty"` // high-water exceeded the grant (R5)
-	Killed   bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
+	OverE    bool   `json:"over_e,omitempty"`  // high-water exceeded the grant (R5)
+	Killed   bool   `json:"killed,omitempty"`  // kernel OOM kill (R5)
+	Limited  bool   `json:"limited,omitempty"` // explicit allocation failure in an enforced pool
 }
 
 // ReadyKey is the Ready entry a machine reports once an extension variant
@@ -417,18 +419,19 @@ func VariantKeyOn(v Variant, k MachineKind) string {
 
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
-	Duration     time.Duration `json:"duration"`  // decayed mean of accepted run time; Unknown with no history
-	Spread       time.Duration `json:"spread"`    // decayed spread; Unknown with no history
-	Setup        time.Duration `json:"setup"`     // 0 when prepared; Unknown when unprepared with no history
-	Success      float64       `json:"success"`   // accepted / attributed ends; 1 with no history
-	Samples      float64       `json:"samples"`   // effective sample count
-	PeakHost     uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
-	HostSource   MemorySource  `json:"-"`
-	CardSource   MemorySource  `json:"-"`
-	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
-	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
-	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
-	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
+	Duration         time.Duration `json:"duration"`  // decayed mean of accepted run time; Unknown with no history
+	Spread           time.Duration `json:"spread"`    // decayed spread; Unknown with no history
+	Setup            time.Duration `json:"setup"`     // 0 when prepared; Unknown when unprepared with no history
+	Success          float64       `json:"success"`   // accepted / attributed ends; 1 with no history
+	Samples          float64       `json:"samples"`   // effective sample count
+	PeakHost         uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
+	HostSource       MemorySource  `json:"-"`
+	CardSource       MemorySource  `json:"-"`
+	CardLimitFailure uint64        `json:"-"`         // budget at the last confirmed capped device failure
+	DeclaredHost     bool          `json:"-"`         // changing the declared size would change PeakHost
+	PeakCard         uint64        `json:"peak_card"` // total balanced device need on discrete cards
+	Cores            float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
+	SaveTime         time.Duration `json:"save_time"` // measured save; Unknown with none
 }
 
 // T is the expected time to an accepted result for a route that starts
@@ -632,17 +635,18 @@ const (
 )
 
 type Start struct {
-	Job           string
-	Machine       string
-	Variant       int
-	Devices       []string
-	Whole         bool // holds its devices whole (SharesDevice)
-	Backfill      bool // admitted as movable backfill behind a fence
-	Cores         float64
-	Expected      map[string]uint64 // pool -> E reserved
-	MemorySources map[string]MemorySource
-	Prepare       bool   // the route needs setup first (staging, build, check)
-	Why           string // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
+	Job                 string
+	Machine             string
+	Variant             int
+	Devices             []string
+	Whole               bool // holds its devices whole (SharesDevice)
+	Backfill            bool // admitted as movable backfill behind a fence
+	Cores               float64
+	Expected            map[string]uint64 // pool -> E reserved
+	MemorySources       map[string]MemorySource
+	EnforceDeviceMemory bool
+	Prepare             bool   // the route needs setup first (staging, build, check)
+	Why                 string // short: "T 41m vs 1h3m elsewhere", "tie: least scarce"
 }
 
 // StopCause names why a running attempt is stopped. All go through the
