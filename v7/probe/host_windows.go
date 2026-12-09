@@ -70,3 +70,9 @@ func (pressureReading) read() bool           { return false }
 func allowSleep()                            {}
 func sleepNotices() <-chan struct{}          { return nil }
 func clocks() (time.Duration, time.Duration) { return 0, 0 }
+
+// Owner process advice uses the Unix process sampler. Windows still reports
+// host totals and the Job Object reports each native attempt's memory.
+func ownerProcesses(context.Context, []contract.Process) []contract.ProcessMemory {
+	return nil
+}

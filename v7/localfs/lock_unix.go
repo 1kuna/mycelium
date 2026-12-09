@@ -14,4 +14,9 @@ func TryLock(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 }
 
+// TrySharedLock acquires a nonblocking shared lock until the file closes.
+func TrySharedLock(f *os.File) error {
+	return unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+}
+
 func LockBusy(err error) bool { return errors.Is(err, unix.EWOULDBLOCK) }

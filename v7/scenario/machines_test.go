@@ -302,9 +302,7 @@ func TestSaveAndMove(t *testing.T) {
 			t.Fatal(err)
 		}
 		fifo := filepath.Join(dir, "checkpoint.json")
-		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		makeTestFIFO(t, fifo)
 		if ack, err := m.save(j.ID, 1, "s1"); err != nil || !ack.Accepted {
 			t.Fatalf("save %+v %v", ack, err)
 		}

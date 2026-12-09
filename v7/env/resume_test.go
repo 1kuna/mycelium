@@ -10,11 +10,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // stepRunner stands in for the package managers: each build step marks
@@ -317,7 +317,7 @@ func TestSweepReclaimsInactiveUVDownloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lock.Close() })
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+	if err := localfs.TrySharedLock(lock); err != nil {
 		t.Fatal(err)
 	}
 	if err := owner.Remove(t.Context(), entries[0].Key); err == nil {
@@ -326,7 +326,7 @@ func TestSweepReclaimsInactiveUVDownloads(t *testing.T) {
 	if _, err := os.Stat(packageData); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := owner.Remove(t.Context(), entries[0].Key); err != nil {
