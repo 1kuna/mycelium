@@ -231,12 +231,23 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		w.mu.Lock()
 		disk, need := w.sample.Disk, w.diskNeed
 		w.mu.Unlock()
-		for _, vol := range disk {
-			if len(vol.Roots) == 0 {
-				continue
-			}
-			if err := w.cfg.Sweeper.Need(ctx, vol.Roots[0], need[vol.ID]); err != nil && ctx.Err() == nil {
+		sweep := func(path string, bytes uint64) {
+			if err := w.cfg.Sweeper.Need(ctx, path, bytes); err != nil && ctx.Err() == nil {
 				log.Printf("worker: disk floor: %v", err)
+			}
+		}
+		for _, vol := range disk {
+			if len(vol.Roots) > 0 {
+				sweep(vol.Roots[0], need[vol.ID])
+			}
+		}
+		// The sampler may be late or miss one root. Restore the floor at
+		// either root even when its volume is absent from the last sample.
+		for _, root := range []string{w.cfg.Node.StateRoot, w.cfg.Node.CacheRoot} {
+			if root != "" && !slices.ContainsFunc(disk, func(vol contract.DiskVolume) bool {
+				return slices.Contains(vol.Roots, root)
+			}) {
+				sweep(root, 0)
 			}
 		}
 		select {
