@@ -36,18 +36,25 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 		return err
 	}
 	var errs []error
+	removed := refs[:0]
+	var bytes int64
 	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		if err := b.Remove(ctx, ref); err != nil {
 			errs = append(errs, err)
+			continue
 		}
+		removed = append(removed, ref)
+		bytes += ref.SizeBytes
 	}
-	// The removals are done: end the condemnation (a zero cutoff condemns
-	// nothing new). Until here a fresh upload of a condemned digest can be
-	// unlinked by its removal, so writers naming it stay refused.
+	if len(removed) > 0 {
+		log.Printf("queue: file retention removed %d expired blobs (%d content bytes)", len(removed), bytes)
+	}
 	if len(refs) > 0 {
-		if _, err := q.CondemnFiles(context.WithoutCancel(ctx), time.Time{}); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, q.FinishFileSweep(context.WithoutCancel(ctx), removed))
 	}
 	return errors.Join(errs...)
 }

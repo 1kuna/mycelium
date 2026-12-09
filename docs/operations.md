@@ -310,11 +310,19 @@ deploy converges on its own.
 
 ### v7 worker disk retention
 
-The worker checks the disk floor after its first check-in and hourly while
-running. The same sweep reclaims idle input and environment cache entries on
-placement demand. Abandoned input staging is removed between staging runs.
-The retired environment layout from #2948 is cleared once recovered attempts
-release custody. A build with unresolved process custody stays in place.
+The worker checks the disk floor on check-in and sweeps when a volume crosses
+below it or queued work needs more room. The hourly pass retries outstanding
+pressure and prunes abandoned staging. Staging can ask the same sweep for room.
+Running and queued work keep the entries they reference. Registered extension
+recipes are also protected because a production release can still reference
+them between jobs. The retired environment layout from #2948 is cleared once
+recovered attempts release custody. A build with unresolved process custody
+stays in place.
+
+If upload admission hits the disk floor, the queue wakes its file retention
+sweep. A worker on the same host and volume also receives the upload's disk
+demand at check-in. Queue files keep the configured retention window, 72 hours
+by default. A failed unlink stays indexed so the next sweep can retry it.
 
 After an r6.77 cutover, the v7 worker takes the old worker's state lock before
 retiring the four standard cache directories for models, compiled code, files,

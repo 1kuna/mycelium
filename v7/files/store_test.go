@@ -260,10 +260,21 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 		t.Fatalf("preflight over the floor: %s", res.Status)
 	}
 
+	if got := q.store.Demand(); got != 540 {
+		t.Fatalf("preflight wanted %d bytes above the floor, want 540 including the open upload", got)
+	}
+	select {
+	case <-q.store.Pressure():
+	default:
+		t.Fatal("admission shortage did not wake the queue's sweep")
+	}
 	// A refused upload can be retried once the volume has enough room.
-	extra = 100
+	extra = 500
 	if res := create(t, q, refOf(pattern(100))); res.StatusCode != http.StatusCreated {
 		t.Fatalf("after room became available: %s", res.Status)
+	}
+	if got := q.store.Demand(); got != 0 {
+		t.Fatalf("satisfied storage demand remained at %d bytes", got)
 	}
 	claim := rawRequest(t, q, http.MethodPost, "/api/files/input-claims", []byte(`{"project":"p","class":"ci","file":{"sha256":"`+strings.Repeat("a", 64)+`","size_bytes":1}}`), nil)
 	var body map[string]any

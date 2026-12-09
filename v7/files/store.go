@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -28,11 +29,13 @@ import (
 //
 // The store has no size of its own: the disk floor is its only limit.
 type Store struct {
-	root   string
-	floor  uint64 // 0 = the volume's measured Floor
-	stored func(contract.FileRef)
-	reused func(context.Context, contract.FileRef) (bool, error)
-	disk   func(string) (free, total uint64, err error)
+	root     string
+	floor    uint64 // 0 = the volume's measured Floor
+	stored   func(contract.FileRef)
+	reused   func(context.Context, contract.FileRef) (bool, error)
+	disk     func(string) (free, total uint64, err error)
+	need     atomic.Uint64 // most recent attainable admission demand
+	pressure chan struct{}
 
 	mu      sync.Mutex // placement and removal of blobs; the writer table
 	writers map[string]*writer
@@ -57,8 +60,8 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 
 // OpenStore opens (creating) the store at root. floor is the free space the
 // volume keeps; 0 uses the volume's measured Floor.
-func OpenStore(root string, floor uint64, opts ...StoreOption) (contract.Blobs, error) {
-	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}}
+func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
+	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -226,32 +229,37 @@ func (s *Store) admit(size int64) error {
 	s.admitMu.Lock()
 	defer s.admitMu.Unlock()
 	need := uint64(size) + s.reserved()
-	above, err := s.above()
-	if err != nil {
-		return err
-	}
-	if above >= need {
-		return nil
-	}
-	return &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStoreCapacity,
-		Message: "the file store needs " + sizeText(need) + " and has " + sizeText(above) + " above the disk floor"}
-}
-
-// above is the free space above the floor.
-func (s *Store) above() (uint64, error) {
 	free, total, err := s.disk(s.root)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	floor := s.floor
 	if floor == 0 {
 		floor = Floor(total)
 	}
-	if free < floor {
-		return 0, nil
+	above := free - min(free, floor)
+	if free >= floor && above >= need {
+		if want := s.need.Load(); want <= above {
+			s.need.Store(0)
+		}
+		return nil
 	}
-	return free - floor, nil
+	if need <= total-min(floor, total) && need > s.need.Load() {
+		s.need.Store(need)
+		select {
+		case s.pressure <- struct{}{}:
+		default:
+		}
+	}
+	return &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStoreCapacity,
+		Message: "the file store needs " + sizeText(need) + " and has " + sizeText(above) + " above the disk floor"}
 }
+
+// Demand is the space an upload recently needed above the store's floor.
+func (s *Store) Demand() uint64 { return s.need.Load() }
+
+// Pressure wakes the queue's expiration sweep on a new storage demand.
+func (s *Store) Pressure() <-chan struct{} { return s.pressure }
 
 // reserved is what open uploads have yet to write.
 func (s *Store) reserved() uint64 {

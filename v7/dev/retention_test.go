@@ -141,3 +141,46 @@ func TestReusedBytesSurviveASweepBeforeTheyAreNamed(t *testing.T) {
 		t.Fatal("the sweep removed reused bytes")
 	}
 }
+
+// If unlink fails or the queue stops after condemning a file, its index
+// must survive so the next process can retry the removal.
+type failingRemoval struct {
+	contract.Blobs
+}
+
+func (f failingRemoval) Remove(context.Context, contract.FileRef) error {
+	return errors.New("temporary unlink failure")
+}
+
+func TestExpiredQueueFileIsReclaimedAfterFailedRemoval(t *testing.T) {
+	ctx := context.Background()
+	clock := contract.NewFakeClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, Retention: 72 * time.Hour}
+	n, err := NewQueue(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := "an old upload nobody claimed"
+	sum := sha256.Sum256([]byte(data))
+	ref := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
+	if err := n.Blobs.Put(ctx, strings.NewReader(data), ref); err != nil {
+		n.Close()
+		t.Fatal(err)
+	}
+	clock.Advance(73 * time.Hour)
+	err = files.Sweep(ctx, n.Queue, failingRemoval{n.Blobs}, cfg.Retention, clock)
+	if closeErr := n.Close(); err == nil || closeErr != nil {
+		t.Fatalf("interrupted sweep: %v, close: %v", err, closeErr)
+	}
+	n, err = NewQueue(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if err := files.Sweep(ctx, n.Queue, n.Blobs, cfg.Retention, clock); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := n.Blobs.Stat(ctx, ref); ok || err != nil {
+		t.Fatalf("expired bytes still present after the retry: present=%v, err=%v", ok, err)
+	}
+}

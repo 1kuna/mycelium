@@ -54,14 +54,12 @@ type Queue interface {
 	Setting(ctx context.Context, key string) ([]byte, error)
 	SetSetting(ctx context.Context, key string, value []byte) error
 
-	// CondemnFiles atomically drops from the reference index every stored
-	// file no live or retained job, checkpoint or extension holds and that
-	// was uploaded before the cutoff, and returns them. Package files then
-	// removes their bytes outside the lock, then calls it again with a zero
-	// cutoff, which condemns nothing and ends the condemnation. A Submit
-	// that names a condemned file is refused as retryable, so the client
-	// re-uploads.
+	// CondemnFiles fences expired files held by no live or retained job,
+	// checkpoint or extension. While fenced, references to them must retry.
 	CondemnFiles(ctx context.Context, before time.Time) ([]FileRef, error)
+	// FinishFileSweep drops index rows for successful unlinks and ends the
+	// condemnation. Rows for failed unlinks survive for the next sweep.
+	FinishFileSweep(ctx context.Context, removed []FileRef) error
 
 	// FileStored indexes bytes the store just placed, so an upload no job
 	// ever names is condemned too. It does not end a condemnation: the
@@ -176,13 +174,12 @@ type Staged struct {
 	Env   map[string]string // MYCE_INPUT_NAME and MYCE_MODEL_NAME -> local read-only paths
 }
 
-// Sweeper is the one disk sweep per machine (MY-58): it frees rebuildable
-// entries above the floor, in order: unneeded, retained failure files,
-// entries queued work needs, production's last.
+// Sweeper frees idle rebuildable entries on a volume until demand fits
+// above the disk floor (MY-58).
 type Sweeper interface {
 	Register(e Evictable)
 	Need(ctx context.Context, path string, bytes uint64) error // path: any path on the volume
-	SetNeeded(needed map[string]string)                        // CheckinReply.Needed: key -> highest class of queued work
+	SetNeeded(needed map[string]string)                        // CheckinReply.Needed: protected cache keys
 }
 
 type Evictable interface {

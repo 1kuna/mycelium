@@ -34,7 +34,7 @@ func newQueueSide(t *testing.T, opts ...StoreOption) *queueSide {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := b.(*Store)
+	s := b
 	s.disk = roomy
 	h := s.Handler()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,6 +94,16 @@ func (q *fakeQueue) stored(ref contract.FileRef) {
 	q.uploaded[ref.SHA256] = q.clock.Now()
 }
 
+func (q *fakeQueue) FinishFileSweep(_ context.Context, removed []contract.FileRef) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, f := range removed {
+		delete(q.uploaded, f.SHA256)
+	}
+	q.condemned = map[string]bool{}
+	return nil
+}
+
 func (q *fakeQueue) CondemnFiles(_ context.Context, before time.Time) ([]contract.FileRef, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -101,7 +111,6 @@ func (q *fakeQueue) CondemnFiles(_ context.Context, before time.Time) ([]contrac
 	var out []contract.FileRef
 	for sha, at := range q.uploaded {
 		if !q.held[sha] && at.Before(before) {
-			delete(q.uploaded, sha)
 			q.condemned[sha] = true
 			out = append(out, contract.FileRef{SHA256: sha})
 		}

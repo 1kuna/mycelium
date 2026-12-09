@@ -16,20 +16,31 @@ func volumes(roots []string) []contract.DiskVolume {
 		if root == "" {
 			continue
 		}
-		var st unix.Statfs_t
-		if unix.Statfs(root, &st) != nil {
+		vol, err := Volume(root)
+		if err != nil {
 			continue
 		}
-		id := fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1])
-		if i, ok := index[id]; ok {
+		if i, ok := index[vol.ID]; ok {
 			out[i].Roots = append(out[i].Roots, root)
 			continue
 		}
-		total := uint64(st.Blocks) * uint64(st.Bsize)
-		index[id] = len(out)
-		out = append(out, contract.DiskVolume{ID: id, Roots: []string{root}, TotalBytes: total, FreeBytes: uint64(st.Bavail) * uint64(st.Bsize), FloorBytes: Floor(total)})
+		index[vol.ID] = len(out)
+		out = append(out, vol)
 	}
 	return out
+}
+
+// Volume identifies the filesystem and measures the usable bytes at root.
+func Volume(root string) (contract.DiskVolume, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(root, &st); err != nil {
+		return contract.DiskVolume{}, err
+	}
+	total := uint64(st.Blocks) * uint64(st.Bsize)
+	return contract.DiskVolume{
+		ID: fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1]), Roots: []string{root},
+		TotalBytes: total, FreeBytes: uint64(st.Bavail) * uint64(st.Bsize), FloorBytes: Floor(total),
+	}, nil
 }
 
 // Floor is the free space every volume keeps (MY-58): about 40 GiB, and on

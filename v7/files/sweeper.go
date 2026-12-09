@@ -13,9 +13,10 @@ import (
 // fixed disk number: every cache and store shares the room above it, none
 // has a size of its own, and any of them that needs room asks here.
 type sweeper struct {
-	mu     sync.Mutex // one pass at a time, so two demands don't count the same free bytes
+	pass   sync.Mutex // one pass at a time
+	mu     sync.RWMutex
 	owners []contract.Evictable
-	needed map[string]string // key -> highest class of queued work needing it
+	needed map[string]string // current keys protected by the queue
 	disk   func(string) (free, total uint64, err error)
 }
 
@@ -25,8 +26,7 @@ func NewSweeper() contract.Sweeper {
 	return &sweeper{disk: usage}
 }
 
-// SetNeeded records, per entry key, the highest class of queued work that
-// needs it (CheckinReply.Needed), so the sweep frees production's last.
+// SetNeeded publishes the latest cache keys protected by the queue.
 func (s *sweeper) SetNeeded(needed map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -43,14 +43,15 @@ func (s *sweeper) Register(e contract.Evictable) {
 // rebuildable entry nobody is using went.
 var ErrNoRoom = errors.New("not enough disk above the floor")
 
-// Need frees rebuildable entries on volume (any path on it) until bytes fit
-// above its floor: first entries nobody needs, then retained failure files
-// (oldest failure first), then entries queued work needs, production's last.
-// An entry a live attempt holds is never removed. The pass stops once the
-// demand fits; bytes 0 restores the floor.
+// Need frees idle entries on volume until bytes fit above its floor.
+// Running, queued and registered extension references are protected.
+// Bytes 0 restores the floor.
 func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.pass.Lock()
+	defer s.pass.Unlock()
+	s.mu.RLock()
+	owners, needed := s.owners, s.needed
+	s.mu.RUnlock()
 	path := existing(volume)
 	fits := func() (bool, error) {
 		free, total, err := s.disk(path)
@@ -74,9 +75,9 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 	}
 	var all []candidate
 	devices := map[string]uint64{}
-	for _, owner := range s.owners {
+	for _, owner := range owners {
 		for _, e := range owner.Entries() {
-			if e.InUse {
+			if _, held := needed[e.Key]; e.InUse || held {
 				continue
 			}
 			d, ok := devices[e.Volume]
@@ -87,7 +88,11 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 				devices[e.Volume] = d
 			}
 			if d == dev {
-				all = append(all, candidate{owner, e, tier(e, s.needed[e.Key])})
+				tier := 0
+				if e.Failure {
+					tier = 1
+				}
+				all = append(all, candidate{owner, e, tier})
 			}
 		}
 	}
@@ -106,6 +111,12 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		s.mu.RLock()
+		_, held := s.needed[c.entry.Key]
+		s.mu.RUnlock()
+		if held {
+			continue
+		}
 		if err := c.owner.Remove(ctx, c.entry.Key); err != nil {
 			failed = append(failed, err)
 			continue
@@ -115,17 +126,4 @@ func (s *sweeper) Need(ctx context.Context, volume string, bytes uint64) error {
 		}
 	}
 	return fail("disk", "storage_full", "", errors.Join(append(failed, ErrNoRoom)...))
-}
-
-// tier is the eviction order of the one disk rule.
-func tier(e contract.CacheEntry, neededBy string) int {
-	switch {
-	case e.Failure:
-		return 1
-	case neededBy == "":
-		return 0
-	case neededBy == "production":
-		return 3
-	}
-	return 2
 }

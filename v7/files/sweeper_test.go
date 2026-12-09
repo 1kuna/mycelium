@@ -53,10 +53,10 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	if err := s.Need(context.Background(), vol+"/not-yet", 0); err != nil || len(cache.removed) != 0 {
 		t.Fatalf("the floor holds: removed %v, %v", cache.removed, err)
 	}
-	if err := s.Need(context.Background(), vol, 5*gb); err != nil {
+	if err := s.Need(context.Background(), vol, 4*gb); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"idle-old", "idle-new", "old-fail", "new-fail", "exp"}
+	want := []string{"idle-old", "idle-new", "old-fail", "new-fail"}
 	if !reflect.DeepEqual(cache.removed, want) {
 		t.Fatalf("removed %v, want %v", cache.removed, want)
 	}
@@ -64,8 +64,8 @@ func TestSweepFreesByTheOneDiskRule(t *testing.T) {
 	if !errors.Is(err, ErrNoRoom) || causeCode(t, err).Class != "storage_full" {
 		t.Fatalf("beyond every rebuildable entry: %v", err)
 	}
-	if cache.removed[len(cache.removed)-1] != "prod" || len(cache.entries) != 1 || cache.entries[0].Key != "live" {
-		t.Fatalf("production last, live never: %v", cache.entries)
+	if len(cache.entries) != 3 {
+		t.Fatalf("lost a production, queued or running entry: %v", cache.entries)
 	}
 }
 
@@ -79,5 +79,28 @@ func TestFloorMatchesTheHelper(t *testing.T) {
 		if got := Floor(c.total); got != c.floor {
 			t.Errorf("Floor(%d) = %d, want %d", c.total, got, c.floor)
 		}
+	}
+}
+
+func TestSweepUnderFloorKeepsQueuedAndProductionEntries(t *testing.T) {
+	vol := t.TempDir()
+	var freed uint64
+	gb := uint64(gib)
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+		{Key: "queued-input", Volume: vol, Bytes: 8 * gb},
+		{Key: "running-input", Volume: vol, Bytes: 8 * gb, InUse: true},
+		{Key: "production-environment", Volume: vol, Bytes: 8 * gb},
+		{Key: "idle-input", Volume: vol, Bytes: 3 * gb},
+		{Key: "idle-environment", Volume: vol, Bytes: 2 * gb},
+	}}
+	s := NewSweeper().(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"queued-input": "experiment", "production-environment": "production"})
+	s.disk = func(string) (uint64, uint64, error) { return 36*gb + freed, 1000 * gb, nil }
+	if err := s.Need(context.Background(), vol, gb); err != nil || freed != 5*gb {
+		t.Fatalf("could not stage after reclaiming idle entries: %v, removed %v", err, cache.removed)
+	}
+	if err := s.Need(context.Background(), vol, 2*gb); !errors.Is(err, ErrNoRoom) || freed != 5*gb {
+		t.Fatalf("reclaimed held entries: %v, removed %v", err, cache.removed)
 	}
 }
