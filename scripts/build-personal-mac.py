@@ -29,8 +29,7 @@ def build(output, version, notary_profile):
     identity = DEPLOY['developer_id']()
     with tempfile.TemporaryDirectory(prefix='myce-personal-mac-') as tmp:
         tmp = Path(tmp)
-        stage = tmp / 'package'
-        app = stage / 'Mycelium.app'
+        app = tmp / 'Mycelium.app'
         contents = app / 'Contents'
         (contents / 'MacOS').mkdir(parents=True)
         (contents / 'Helpers').mkdir()
@@ -45,20 +44,19 @@ def build(output, version, notary_profile):
         sign(worker, DEPLOY['IDENTIFIER'], identity)
         sign(app, MENU_ID, identity)
         run('codesign', '--verify', '--deep', '--strict', str(app))
-        (stage / 'Applications').symlink_to('/Applications')
-        image = tmp / 'install.dmg'
-        run('hdiutil', 'create', '-volname', 'Mycelium', '-srcfolder', str(stage),
-            '-format', 'UDZO', '-ov', str(image), capture_output=True)
-        # Sign the disk image that Gatekeeper sees before the app is copied.
-        run('codesign', '--force', '--timestamp', '--identifier', MENU_ID + '.dmg',
-            '--sign', identity, str(image), capture_output=True)
+        archive = tmp / 'Mycelium-macOS-arm64.zip'
+        args = ('ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(app), str(archive))
+        run(*args)
         if notary_profile:
-            run('xcrun', 'notarytool', 'submit', str(image), '--keychain-profile', notary_profile, '--wait', '--timeout', '15m')
-            run('xcrun', 'stapler', 'staple', str(image))
-            run('xcrun', 'stapler', 'validate', str(image))
-        run('hdiutil', 'verify', str(image), capture_output=True)
+            run('xcrun', 'notarytool', 'submit', str(archive), '--keychain-profile', notary_profile, '--wait', '--timeout', '15m')
+            run('xcrun', 'stapler', 'staple', str(app))
+            run('xcrun', 'stapler', 'validate', str(app))
+            run('syspolicy_check', 'distribution', str(app))
+            archive.unlink()
+            run(*args)
         output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(image, output)
+        shutil.copy2(archive, output)
+
 
 
 if __name__ == '__main__':

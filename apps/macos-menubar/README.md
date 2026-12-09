@@ -12,7 +12,7 @@ Lid-closed lending is tracked in [#2682](https://github.com/1kuna/mycelium/issue
 ## Install guide
 
 See [GitHub Releases](https://github.com/1kuna/mycelium/releases) for the Apple
-silicon disk image. Install guide pending.
+silicon app archive. Install guide pending.
 
 ## Maintainer build
 
@@ -20,7 +20,7 @@ From the repository root, on the signing Mac:
 
 ```sh
 swift test --package-path apps/macos-menubar
-python3 scripts/build-personal-mac.py --output /tmp/Mycelium-macOS-arm64.dmg \
+python3 scripts/build-personal-mac.py --output /tmp/Mycelium-macOS-arm64.zip \
   --version RELEASE --notary-profile PROFILE
 ```
 
