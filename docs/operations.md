@@ -310,6 +310,13 @@ placement demand. Abandoned input staging is removed between staging runs.
 The retired environment layout from #2948 is cleared once recovered attempts
 release custody. A build with unresolved process custody stays in place.
 
+After an r6.77 cutover, the v7 worker takes the old worker's state lock before
+retiring the four standard cache directories for models, compiled code, files,
+and environments and downloads. Each successful removal records its
+allocated bytes in the worker log and in `sample.retired_caches` in
+`myce status --json --sections machines`. Shared blocks can make the change in
+free space smaller than the reported allocation.
+
 The checkpoint publisher retries removing superseded generation directories
 after acknowledging a newer generation. If the worker loses the exit,
 cannot adopt the process tree, or receives no result acknowledgement, it
