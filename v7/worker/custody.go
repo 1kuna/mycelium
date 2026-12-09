@@ -21,17 +21,19 @@ import (
 // start directive arrives and kept until the attempt is cleaned. It is what
 // a restarted worker adopts from (spec §4.4 step 5).
 type record struct {
-	Ref       contract.AttemptRef  `json:"ref"`
-	Session   string               `json:"session"` // the worker session the queue holds it under
-	Launch    contract.Launch      `json:"launch"`
-	Dirs      contract.AttemptDirs `json:"dirs"`
-	Granted   time.Time            `json:"granted"`
-	Custody   *contract.Custody    `json:"custody,omitempty"` // set once the command started
-	StartedAt time.Time            `json:"started_at,omitempty"`
-	Setup     time.Duration        `json:"setup"`
-	Staging   time.Duration        `json:"staging"`
-	Staged    uint64               `json:"staged_bytes"`
-	EnvKey    string               `json:"env_key,omitempty"` // environment held until the attempt is cleaned
+	Ref         contract.AttemptRef       `json:"ref"`
+	Session     string                    `json:"session"` // the worker session the queue holds it under
+	Launch      contract.Launch           `json:"launch"`
+	Dirs        contract.AttemptDirs      `json:"dirs"`
+	Granted     time.Time                 `json:"granted"`
+	Custody     *contract.Custody         `json:"custody,omitempty"` // set once the command started
+	StartedAt   time.Time                 `json:"started_at,omitempty"`
+	Setup       time.Duration             `json:"setup"`
+	Staging     time.Duration             `json:"staging"`
+	Staged      uint64                    `json:"staged_bytes"`
+	PrivateData bool                      `json:"private_data,omitempty"`
+	Deletion    *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
+	EnvKey      string                    `json:"env_key,omitempty"`  // environment held until the attempt is cleaned
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
 	LogBase int64                   `json:"log_base,omitempty"`
@@ -170,10 +172,30 @@ func (w *worker) recover(ctx context.Context) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, rec := range recs {
+		if rec.Deletion != nil {
+			w.prevSession = rec.Session
+			a := w.newAttempt(contract.Launch{Ref: rec.Ref}, rec)
+			a.cleaning, a.settled = true, true
+			// Until deletion verifies there is nothing to tell the queue.
+			a.phase = contract.PhaseExited
+			w.attempts[rec.Ref] = a
+			w.wg.Add(1)
+			go func() {
+				defer w.wg.Done()
+				w.finishDeletion(a)
+			}()
+			continue
+		}
 		if rec.Result == nil && rec.Custody == nil {
 			// Its partial staging goes: the launch stages again into an empty
 			// folder, and the environment cache carries on a stopped build.
-			if err := os.RemoveAll(rec.Dirs.Root); err != nil {
+			reset := rec.Dirs.Root
+			if rec.PrivateData {
+				// A build can outlive a worker re-exec. Keep its custody
+				// with its private environment so Prepare can settle it.
+				reset = rec.Dirs.Work
+			}
+			if err := os.RemoveAll(reset); err != nil {
 				return err
 			}
 			rec.EnvKey = ""

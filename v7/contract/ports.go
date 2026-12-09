@@ -319,6 +319,7 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
 	Recipe          EnvironmentRecipe
 	Target          ExecutionTarget
 	Extension       *Extension

@@ -111,6 +111,15 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		"TMP":                     d.Tmp,
 		"TEMP":                    d.Tmp,
 	}
+	if l.WorkerData == contract.WorkerDataEphemeral {
+		job["HOME"] = d.Tmp
+		job["XDG_CACHE_HOME"] = filepath.Join(d.Tmp, "cache")
+		job["XDG_CONFIG_HOME"] = filepath.Join(d.Tmp, "config")
+		job["XDG_DATA_HOME"] = filepath.Join(d.Tmp, "data")
+		job["XDG_STATE_HOME"] = filepath.Join(d.Tmp, "state")
+		job["CUDA_CACHE_PATH"] = filepath.Join(d.Tmp, "cuda-cache")
+		job["SYCL_CACHE_DIR"] = filepath.Join(d.Tmp, "sycl-cache")
+	}
 	if l.CheckpointPolicy == "local_files" {
 		job[contract.EnvCheckpointProt] = contract.CheckpointProtocolFiles
 	}

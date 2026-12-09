@@ -96,15 +96,16 @@ type Job struct {
 	Pause         *JobPause `json:"pause,omitempty"`
 	PauseRevision uint64    `json:"pause_revision"`
 
-	Copies            []AttemptCopy        `json:"copies,omitempty"`
-	Dependency        *DependencyState     `json:"dependency,omitempty"`
-	FanOut            *FanOutState         `json:"fan_out,omitempty"`
-	Batch             *BatchState          `json:"batch,omitempty"`
-	Cancellation      *Cancellation        `json:"cancellation,omitempty"`
-	CancellationScope *CancellationScope   `json:"cancellation_scope,omitempty"`
-	PriorityPolicy    *PriorityPolicyRef   `json:"priority_policy,omitempty"`
-	MemoryAttempts    []AttemptMemory      `json:"memory_attempts,omitempty"`
-	KeptFiles         map[int]FileManifest `json:"kept_files,omitempty"` // failed attempt -> its keep_on_failure files (myce result --attempt N)
+	Copies              []AttemptCopy           `json:"copies,omitempty"`
+	Dependency          *DependencyState        `json:"dependency,omitempty"`
+	FanOut              *FanOutState            `json:"fan_out,omitempty"`
+	Batch               *BatchState             `json:"batch,omitempty"`
+	Cancellation        *Cancellation           `json:"cancellation,omitempty"`
+	CancellationScope   *CancellationScope      `json:"cancellation_scope,omitempty"`
+	PriorityPolicy      *PriorityPolicyRef      `json:"priority_policy,omitempty"`
+	MemoryAttempts      []AttemptMemory         `json:"memory_attempts,omitempty"`
+	WorkerDataDeletions map[int]DeletionReceipt `json:"worker_data_deletions,omitempty"`
+	KeptFiles           map[int]FileManifest    `json:"kept_files,omitempty"` // failed attempt -> its keep_on_failure files (myce result --attempt N)
 
 	SpecProjection *SpecProjection `json:"spec_projection,omitempty"` // set by Public
 

@@ -100,6 +100,16 @@ After a shared host yields to owner scheduling latency, fresh pressure readings 
 
 `myce result JOB_ID --out DIR` fetches accepted files and verifies their size and SHA-256. Fetch before the default 72-hour retention expires and validate the content for your task. [Results](references/results.md) covers failed-attempt files, large outputs and standalone transfers.
 
+For non-resumable work with `advanced: {worker_data: ephemeral}`, read
+`worker_data_deletions["ATTEMPT"]` in `myce status JOB_ID --json`. The
+receipt lists the worker's `machine`, verification time `at`, `removed`
+scopes, and `verified: true`. `attempt_tree` covers the worker's staged
+source, inputs, models, environment, outputs, checkpoints, scratch and logs.
+`custody_payload` covers the local launch and result metadata. Check for
+the receipt after the worker's next successful check-in. An absent receipt
+means deletion is unconfirmed. Accepted queue files and logs follow their
+usual retention.
+
 ## Control
 
 Use `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and `myce cancel --wait JOB_ID`. Keep the original job ID. [Job control](references/control.md) covers running-job yield, owner pause and recovering a retained checkpoint.

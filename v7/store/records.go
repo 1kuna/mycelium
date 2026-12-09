@@ -115,19 +115,21 @@ type Attempt struct {
 	Class      string                   `json:"class"`
 	Resumable  bool                     `json:"resumable,omitempty"`
 
-	GrantedAt time.Time                    `json:"granted_at"`
-	StartedAt *time.Time                   `json:"started_at,omitempty"`
-	EndedAt   *time.Time                   `json:"ended_at,omitempty"`
-	Phase     contract.AttemptPhase        `json:"phase,omitempty"`
-	Reported  bool                         `json:"reported,omitempty"` // a check-in has listed it
-	App       *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
-	Stop      *StopOrder                   `json:"stop,omitempty"`
-	Outcome   contract.Outcome             `json:"outcome,omitempty"`
-	Cause     *contract.Cause              `json:"cause,omitempty"`
-	Released  bool                         `json:"released,omitempty"`
-	Kept      contract.FileManifest        `json:"kept,omitempty"`
-	LastSave  time.Time                    `json:"last_save,omitzero"`
-	Peaks     map[string]contract.PoolPeak `json:"peaks,omitempty"`
+	GrantedAt         time.Time                    `json:"granted_at"`
+	StartedAt         *time.Time                   `json:"started_at,omitempty"`
+	EndedAt           *time.Time                   `json:"ended_at,omitempty"`
+	Phase             contract.AttemptPhase        `json:"phase,omitempty"`
+	Reported          bool                         `json:"reported,omitempty"` // a check-in has listed it
+	App               *AppProgress                 `json:"-"`                  // volatile: the job's newest progress report, never stored
+	Stop              *StopOrder                   `json:"stop,omitempty"`
+	Outcome           contract.Outcome             `json:"outcome,omitempty"`
+	Cause             *contract.Cause              `json:"cause,omitempty"`
+	Released          bool                         `json:"released,omitempty"`
+	Kept              contract.FileManifest        `json:"kept,omitempty"`
+	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
+	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
+	LastSave          time.Time                    `json:"last_save,omitzero"`
+	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
 }
 
 // Live reports whether the attempt may still hold its machine.

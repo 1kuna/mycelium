@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const WorkerDataEphemeral = "ephemeral"
+
 // Spec is the job submission body of POST /api/jobs, field for field the
 // r6.77 wire form. The queue decodes it with unknown fields refused
 // (generic code request_invalid, field named). Authoring YAML (adapter

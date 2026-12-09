@@ -292,6 +292,12 @@ func (q *Queue) history(out contract.Job) contract.Job {
 			if !live && a.Ref.Attempt == out.Attempt {
 				current(&out, ck, a)
 			}
+			if a.Deletion != nil {
+				if out.WorkerDataDeletions == nil {
+					out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
+				}
+				out.WorkerDataDeletions[a.Ref.Attempt] = *a.Deletion
+			}
 			if len(a.Kept) > 0 {
 				if out.KeptFiles == nil {
 					out.KeptFiles = map[int]contract.FileManifest{}

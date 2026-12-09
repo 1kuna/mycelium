@@ -133,6 +133,11 @@ func readMarker(dir string) (marker, error) {
 // exact lock when missing) and, when asked, qualifies the extension variant
 // for req.Target on req.Devices. The environment is held until Release.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if r.PrivateRoot != "" {
+		private := New(r.PrivateRoot, nil, c.run)
+		r.PrivateRoot = ""
+		return private.Prepare(ctx, r)
+	}
 	logs := r.Logs
 	if logs == nil {
 		logs = io.Discard

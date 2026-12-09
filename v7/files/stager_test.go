@@ -212,6 +212,23 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	if again, err := s.Stage(ctx, launch, t.TempDir()); err != nil || again.Bytes != 0 || len(auth) != calls {
 		t.Fatalf("a cached snapshot asked the hub again: %v", err)
 	}
+	attempt := t.TempDir()
+	launch.WorkerData = contract.WorkerDataEphemeral
+	private, err := s.Stage(ctx, launch, filepath.Join(attempt, "work"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path := private.Env["MYCE_MODEL_TINY"]; !strings.HasPrefix(path, attempt+string(filepath.Separator)) ||
+		readEnvFile(t, private.Env, "MYCE_MODEL_TINY", "config.json") != config {
+		t.Fatalf("ephemeral model was not staged in the attempt: %q", path)
+	}
+	if err := os.RemoveAll(attempt); err != nil {
+		t.Fatal(err)
+	}
+	if readEnvFile(t, got.Env, "MYCE_MODEL_TINY", "model.safetensors") != string(weights) {
+		t.Fatal("ephemeral cleanup removed the pre-existing shared model")
+	}
+
 	gated := contract.Launch{Models: map[string]contract.ModelSnapshot{"g": {Repo: "org/gated", Revision: rev}}}
 	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, gated, t.TempDir()); return err }()); cause.Code != "model_snapshot_access" {
 		t.Fatalf("gated: %+v", cause)
