@@ -708,10 +708,12 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 	if !w.awaitBound(a.ctx) {
 		return
 	}
-	w.mu.Lock()
-	settled := a.settled
-	w.mu.Unlock()
-	if settled {
+	accepted := func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return a.settled
+	}
+	if accepted() {
 		return // recovery check-in already confirmed the transfer
 	}
 	res.Session = w.session
@@ -719,7 +721,12 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		// Logs go first so they never trail the result, but only the
 		// queue's refusal stops delivery: a local spool error never costs
 		// the result its outputs.
-		err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) })
+		err := w.retry(a, func() error {
+			if accepted() {
+				return nil
+			}
+			return w.flushAttempt(a.ctx, a, true)
+		})
 		switch {
 		case err == nil:
 		case a.rec.PrivateData && requestStale(err):
@@ -733,6 +740,9 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		}
 	}
 	err := w.retry(a, func() error {
+		if accepted() {
+			return nil
+		}
 		err := w.cfg.API.Complete(a.ctx, res)
 		var api *contract.APIError
 		if errors.As(err, &api) && api.Code == contract.CodeFileStoreBusy {
