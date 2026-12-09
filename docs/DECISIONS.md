@@ -199,7 +199,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 ### 8. Iterate fast
 <a id="my-16"></a><a id="my-53"></a><a id="my-41"></a><a id="my-38"></a><a id="my-37"></a><a id="my-04"></a><a id="my-02"></a><a id="my-05"></a><a id="my-09"></a><a id="my-14"></a><a id="my-15"></a>
 
-- No independent review before merging. Merge when quick plus targeted tests pass; run the full suite once per release batch and fix breakage forward. Test tooling may be changed, reset or cleared when it blocks work. (MY-41)
+- Merge after the quick gate, targeted tests and required checks pass. Get an independent review of the final head for hardware movement, customer data or its recovery, concurrency, security, or other irreversible effects. The PR loop checks the pinned diff for fleet runtime, job custody and trust-boundary paths. The `risk:review` label covers irreversible changes outside those paths. The December 9 approval supersedes the review clause of MY-41. Run the full suite once per release batch and fix breakage forward. Test tooling may be changed, reset or cleared when it blocks work. [December 9 ruling](https://github.com/1kuna/agent-conventions/issues/192).
 - No repetitive CI runs; run tests where they make sense.
 - Priority 1 is a faster test suite; priority 2 is faster iteration. Pause the queue or fleet when that lets changes land. (MY-38)
 - Development doesn't depend on the fleet; fleet tests are trimmed to the essentials. (MY-37)
