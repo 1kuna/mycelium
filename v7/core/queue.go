@@ -42,7 +42,7 @@ type Config struct {
 	FileRetention     time.Duration // default 72h; 0 keeps everything
 	RestartGrace      time.Duration // wait for reports before requeueing after a restart
 	StoreHost         string        // worker colocated with the queue file store
-	StoreVolume       string        // filesystem identity, checked against the worker report
+	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
 	StoreDemand       func() uint64 // atomic read of upload admission demand
 }
 
@@ -217,7 +217,7 @@ func claimStateRoot(dir, dbName string) error {
 		name := e.Name()
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" {
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
 			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
 		}
 	}

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -76,36 +75,34 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
 		return
 	}
-	ok, err := s.present(sha, -1)
-	if ok && err == nil && r.Method == http.MethodHead && s.reused != nil {
-		var info os.FileInfo
-		if info, err = os.Lstat(s.blobPath(sha)); err == nil {
-			ok, err = s.reused(r.Context(), contract.FileRef{SHA256: sha, SizeBytes: info.Size()})
-		}
+	f, info, gone, err := s.find(sha, -1)
+	if f != nil {
+		defer f.Close()
+	}
+	if f != nil && r.Method == http.MethodHead && s.reused != nil {
+		var ok bool
+		ok, err = s.reused(r.Context(), contract.FileRef{SHA256: sha, SizeBytes: info.Size()})
 		var api *contract.APIError
 		if errors.As(err, &api) {
 			writeFailure(w, err)
 			return
 		}
-	}
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
-		return
-	}
-	if !ok {
-		if _, err := os.Lstat(s.gonePath(sha)); err == nil {
-			writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
-		} else {
-			writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+		if !ok && err == nil {
+			f = nil
 		}
-		return
 	}
-	f, err := os.Open(s.blobPath(sha))
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
 		return
 	}
-	defer f.Close()
+	if gone {
+		writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+		return
+	}
+	if f == nil {
+		writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+		return
+	}
 	w.Header().Set("ETag", `"`+sha+`"`)
 	w.Header().Set("Cache-Control", "private, immutable")
 	http.ServeContent(w, r, "", time.Time{}, f)
@@ -124,7 +121,12 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file identity")
 			return
 		}
-		if ok, _ := s.present(ref.SHA256, ref.SizeBytes); !ok {
+		ok, err := s.present(ref.SHA256, ref.SizeBytes)
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		if !ok {
 			need += min(uint64(ref.SizeBytes), ^uint64(0)-need)
 		}
 	}
@@ -190,9 +192,9 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	case !validSHA(sha):
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 	case r.Method == http.MethodHead:
-		st, err := s.readUpload(sha)
+		st, err := s.lookupUpload(sha)
 		if err != nil {
-			writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
+			uploadReadFailure(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -204,6 +206,14 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")
 	}
+}
+
+func uploadReadFailure(w http.ResponseWriter, err error) {
+	if missing(err) {
+		writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
+		return
+	}
+	writeFailure(w, err)
 }
 
 // declared reads Upload-Length and the sha256 entry of Upload-Metadata.
@@ -293,9 +303,13 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 			<-cut
 		}
 	}()
+	if err := s.moveUpload(sha); err != nil {
+		writeFailure(w, err)
+		return
+	}
 	st, err := s.readUpload(sha)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
+		uploadReadFailure(w, err)
 		return
 	}
 	if offset != st.Offset {

@@ -30,18 +30,25 @@ import (
 //
 // The store has no size of its own: the disk floor is its only limit.
 type Store struct {
-	root     string
-	floor    uint64 // 0 = the volume's measured Floor
-	stored   func(contract.FileRef)
-	refused  func(stage, remedy string, bytes uint64)
-	reused   func(context.Context, contract.FileRef) (bool, error)
-	disk     func(string) (free, total uint64, err error)
-	need     atomic.Uint64 // most recent attainable admission demand
-	pressure chan struct{}
+	root         string
+	legacy       string
+	mount        string
+	parentDevice uint64
+	deviceAt     func(string) (uint64, error)
+	volume       atomic.Pointer[string]
+	placements   [256]sync.Mutex
+	floor        uint64 // 0 = the volume's measured Floor
+	stored       func(contract.FileRef)
+	refused      func(stage, remedy string, bytes uint64)
+	reused       func(context.Context, contract.FileRef) (bool, error)
+	disk         func(string) (free, total uint64, err error)
+	need         atomic.Uint64 // most recent attainable admission demand
+	pressure     chan struct{}
 
-	mu      sync.Mutex // placement and removal of blobs; the writer table
-	writers map[string]*writer
-	admitMu sync.Mutex // one admission at a time, so reservations add up
+	mu       sync.Mutex // the upload writer table
+	writers  map[string]*writer
+	admitMu  sync.Mutex // one admission at a time, so reservations add up
+	inflight uint64     // temporary writes reserved during admission
 }
 
 // StoreOption configures OpenStore.
@@ -68,9 +75,19 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 // OpenStore opens (creating) the store at root. floor is the free space the
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
-	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1)}
+	s := &Store{root: root, floor: floor, disk: usage, deviceAt: localfs.Device, writers: map[string]*writer{}, pressure: make(chan struct{}, 1)}
 	for _, o := range opts {
 		o(s)
+	}
+	if s.mount != "" {
+		// A share may be offline at startup. Never create its store layout
+		// through an unmounted path or make the local queue wait for it.
+		var err error
+		s.parentDevice, err = localfs.Device(filepath.Dir(s.mount))
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
 	for _, dir := range []string{"blobs", "uploads", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
@@ -86,72 +103,166 @@ func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) blobPath(sha string) string   { return filepath.Join(s.root, "blobs", sha[:2], sha) }
+func blobPath(root, sha string) string        { return filepath.Join(root, "blobs", sha[:2], sha) }
+func uploadPath(root, sha string) string      { return filepath.Join(root, "uploads", sha) }
+func (s *Store) blobPath(sha string) string   { return blobPath(s.root, sha) }
 func (s *Store) gonePath(sha string) string   { return s.blobPath(sha) + ".expired" }
-func (s *Store) uploadPath(sha string) string { return filepath.Join(s.root, "uploads", sha) }
+func (s *Store) uploadPath(sha string) string { return uploadPath(s.root, sha) }
 func (s *Store) statePath(sha string) string  { return s.uploadPath(sha) + ".state" }
 
-// Stat reports whether the exact bytes are stored.
-func (s *Store) Stat(_ context.Context, ref contract.FileRef) (bool, error) {
-	if !validRef(ref) {
-		return false, ErrIntegrity
-	}
-	ok, err := s.present(ref.SHA256, ref.SizeBytes)
-	if !ok || err != nil {
-		return ok, err
-	}
-	f, err := os.Open(s.blobPath(ref.SHA256))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, f.Close()
+func (s *Store) placement(sha string) *sync.Mutex {
+	var shard [1]byte
+	_, _ = hex.Decode(shard[:], []byte(sha[:2]))
+	return &s.placements[shard[0]]
 }
 
-// Expired reports whether retention removed the bytes (their tombstone is
-// in place) and no upload has placed them again.
-func (s *Store) Expired(_ context.Context, ref contract.FileRef) (bool, error) {
-	if !validSHA(ref.SHA256) {
-		return false, ErrIntegrity
+func unavailable() error {
+	return &contract.APIError{Status: http.StatusServiceUnavailable, Code: contract.CodeFileStoreUnavailable,
+		Message: "the file store is temporarily unavailable"}
+}
+
+func (s *Store) ready() error {
+	if s.mount == "" {
+		return nil
 	}
-	_, err := os.Lstat(s.gonePath(ref.SHA256))
-	if errors.Is(err, os.ErrNotExist) {
+	mount, err := s.deviceAt(s.mount)
+	if err != nil || mount == s.parentDevice {
+		return unavailable()
+	}
+	root, err := s.deviceAt(s.root)
+	if err != nil || root != mount {
+		return unavailable()
+	}
+	return nil
+}
+
+func missing(err error) bool { return errors.Is(err, os.ErrNotExist) }
+
+func exists(path string) (bool, error) {
+	_, err := os.Lstat(path)
+	if missing(err) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-// present: the blob exists with that size (size < 0: any) and retention has
-// not removed it.
-func (s *Store) present(sha string, size int64) (bool, error) {
-	info, err := os.Lstat(s.blobPath(sha))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+// openBlob checks expiry and opens the same file that will serve the
+// bytes. An opened local descriptor stays valid through migration.
+func openBlob(root, sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+	path := blobPath(root, sha)
+	gone, err := exists(path + ".expired")
+	if gone || err != nil {
+		return nil, nil, gone, err
+	}
+	f, err := os.Open(path)
+	if missing(err) {
+		return nil, nil, false, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, nil, false, err
 	}
-	if !info.Mode().IsRegular() || size >= 0 && info.Size() != size {
-		return false, nil
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || size >= 0 && info.Size() != size {
+		f.Close()
+		return nil, nil, false, err
 	}
-	if _, err := os.Lstat(s.gonePath(sha)); err == nil {
-		return false, nil
+	return f, info, false, nil
+}
+
+func (s *Store) find(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+	var legacyExpired bool
+	if s.legacy != "" {
+		// Prefer an existing local copy so reads of unmoved files don't
+		// wait on an unresponsive share. Expiry fences both copies.
+		f, info, gone, err := openBlob(s.legacy, sha, size)
+		if f != nil || err != nil {
+			return f, info, false, err
+		}
+		legacyExpired = gone
 	}
-	return true, nil
+	if err := s.ready(); err != nil {
+		if legacyExpired {
+			return nil, nil, true, nil
+		}
+		return nil, nil, false, err
+	}
+	f, info, gone, err := openBlob(s.root, sha, size)
+	if s.mount != "" {
+		switch {
+		case err != nil:
+			err = unavailable()
+		case f == nil && !gone:
+			err = s.ready()
+		}
+	}
+	if f == nil && legacyExpired {
+		return nil, nil, true, nil
+	}
+	return f, info, gone, err
+}
+
+func (s *Store) Stat(_ context.Context, ref contract.FileRef) (bool, error) {
+	if !validRef(ref) {
+		return false, ErrIntegrity
+	}
+	f, _, _, err := s.find(ref.SHA256, ref.SizeBytes)
+	if f != nil {
+		return true, f.Close()
+	}
+	return false, err
+}
+
+func (s *Store) Expired(_ context.Context, ref contract.FileRef) (bool, error) {
+	if !validSHA(ref.SHA256) {
+		return false, ErrIntegrity
+	}
+	f, _, gone, err := s.find(ref.SHA256, -1)
+	if f != nil {
+		f.Close()
+	}
+	return gone, err
+}
+
+func (s *Store) present(sha string, size int64) (bool, error) {
+	f, _, _, err := s.find(sha, size)
+	if f != nil {
+		return true, f.Close()
+	}
+	return false, err
 }
 
 // Open reads stored bytes.
-func (s *Store) Open(ctx context.Context, ref contract.FileRef) (io.ReadCloser, error) {
-	ok, err := s.Stat(ctx, ref)
+func (s *Store) Open(_ context.Context, ref contract.FileRef) (io.ReadCloser, error) {
+	if !validRef(ref) {
+		return nil, ErrIntegrity
+	}
+	f, _, _, err := s.find(ref.SHA256, ref.SizeBytes)
+	if f == nil && err == nil {
+		err = os.ErrNotExist
+	}
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, os.ErrNotExist
+	return f, nil
+}
+
+func (s *Store) makeShard(sha string) error {
+	err := os.Mkdir(filepath.Dir(s.blobPath(sha)), 0o700)
+	if errors.Is(err, os.ErrExist) {
+		return nil
 	}
-	return os.Open(s.blobPath(ref.SHA256))
+	if err != nil {
+		return err
+	}
+	return localfs.SyncParent(filepath.Dir(s.blobPath(sha)))
+}
+
+func unlink(path string) error {
+	err := os.Remove(path)
+	if missing(err) {
+		return nil
+	}
+	return err
 }
 
 // Put stores bytes from r, verifying size and SHA-256 before they become
@@ -163,12 +274,14 @@ func (s *Store) Put(_ context.Context, r io.Reader, ref contract.FileRef) error 
 	if ok, err := s.present(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		return err
 	}
-	if err := s.admitRequest(uint64(ref.SizeBytes), "upload"); err != nil {
+	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	if err != nil {
 		return err
 	}
+	defer release()
 	tmp := filepath.Join(s.root, "tmp", randomName())
 	defer os.Remove(tmp)
-	if err := copyVerified(r, tmp, ref); err != nil {
+	if err := copyVerifiedFile(r, tmp, ref); err != nil {
 		return err
 	}
 	return s.place(ref, tmp)
@@ -181,16 +294,37 @@ func (s *Store) Remove(_ context.Context, ref contract.FileRef) error {
 	if !validSHA(ref.SHA256) {
 		return ErrIntegrity
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(s.gonePath(ref.SHA256)), 0o700); err != nil {
+	lock := s.placement(ref.SHA256)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := s.ready(); err != nil {
 		return err
 	}
-	if err := os.WriteFile(s.gonePath(ref.SHA256), nil, 0o600); err != nil {
+	if err := s.makeShard(ref.SHA256); err != nil {
 		return err
 	}
-	if err := os.Remove(s.blobPath(ref.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if s.legacy != "" {
+		old := blobPath(s.legacy, ref.SHA256)
+		if present, err := exists(old); err != nil {
+			return err
+		} else if present {
+			if err := writeAtomic(old+".expired", nil); err != nil {
+				return err
+			}
+		}
+	}
+	if err := writeAtomic(s.gonePath(ref.SHA256), nil); err != nil {
 		return err
+	}
+	if err := unlink(s.blobPath(ref.SHA256)); err != nil {
+		return err
+	}
+	if s.legacy != "" {
+		old := blobPath(s.legacy, ref.SHA256)
+		if err := unlink(old); err != nil {
+			return err
+		}
+		return unlink(old + ".expired")
 	}
 	return nil
 }
@@ -206,23 +340,31 @@ func (s *Store) place(ref contract.FileRef, path string) error {
 }
 
 func (s *Store) placeLocked(ref contract.FileRef, path string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ok, err := s.present(ref.SHA256, ref.SizeBytes); err != nil || ok {
-		os.Remove(path)
+	lock := s.placement(ref.SHA256)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := s.ready(); err != nil {
 		return false, err
 	}
-	dest := s.blobPath(ref.SHA256)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+	f, _, _, err := openBlob(s.root, ref.SHA256, ref.SizeBytes)
+	if f != nil {
+		f.Close()
+		return false, unlink(path)
+	}
+	if err != nil {
 		return false, err
 	}
-	if err := localfs.RenameDurable(path, dest); err != nil {
+	if err := s.publish(ref.SHA256, path); err != nil {
 		return false, err
 	}
-	if err := os.Remove(s.gonePath(ref.SHA256)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
+	return true, unlink(s.gonePath(ref.SHA256))
+}
+
+func (s *Store) publish(sha, path string) error {
+	if err := s.makeShard(sha); err != nil {
+		return err
 	}
-	return true, nil
+	return localfs.RenameDurable(path, s.blobPath(sha))
 }
 
 // ---- Capacity -------------------------------------------------------------
@@ -232,13 +374,25 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) (bool, error) {
 func (s *Store) admit(size uint64) (string, uint64, error) {
 	s.admitMu.Lock()
 	defer s.admitMu.Unlock()
-	reserved := s.reserved()
+	return s.admitLocked(size)
+}
+
+func (s *Store) admitLocked(size uint64) (string, uint64, error) {
+	if err := s.ready(); err != nil {
+		return "", 0, err
+	}
+	reserved := s.reserved() + s.inflight
 	need := reserved + min(size, ^uint64(0)-reserved)
 	free, total, err := s.disk(s.root)
 	if err != nil {
 		return "", 0, err
 	}
 	floor := s.floor
+	if s.mount != "" {
+		if id, err := localfs.Volume(s.root); err == nil {
+			s.volume.Store(&id)
+		}
+	}
 	if floor == 0 {
 		floor = Floor(total)
 	}
@@ -276,6 +430,35 @@ func (s *Store) admitRequest(size uint64, stage string) error {
 	return err
 }
 
+// reserve counts unpublished writes against the same volume as tus.
+func (s *Store) reserve(size uint64, stage string) (func(), error) {
+	s.admitMu.Lock()
+	remedy, bytes, err := s.admitLocked(size)
+	if err == nil {
+		s.inflight += size
+	}
+	s.admitMu.Unlock()
+	if s.refused != nil && remedy != "" && stage != "migration" {
+		s.refused(stage, remedy, bytes)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		s.admitMu.Lock()
+		s.inflight -= size
+		s.admitMu.Unlock()
+	}, nil
+}
+
+// Volume returns the last measured share identity without filesystem I/O.
+func (s *Store) Volume() string {
+	if id := s.volume.Load(); id != nil {
+		return *id
+	}
+	return ""
+}
+
 // Demand is the space an upload recently needed above the store's floor.
 func (s *Store) Demand() uint64 { return s.need.Load() }
 
@@ -304,7 +487,11 @@ type uploadState struct {
 }
 
 func (s *Store) readUpload(sha string) (uploadState, error) {
-	data, err := os.ReadFile(s.statePath(sha))
+	return readUpload(s.root, sha)
+}
+
+func readUpload(root, sha string) (uploadState, error) {
+	data, err := os.ReadFile(uploadPath(root, sha) + ".state")
 	if err != nil {
 		return uploadState{}, err
 	}
@@ -321,11 +508,15 @@ func (s *Store) writeUpload(st uploadState) error {
 }
 
 func (s *Store) uploads() []uploadState {
-	entries, _ := os.ReadDir(filepath.Join(s.root, "uploads"))
+	return uploads(s.root)
+}
+
+func uploads(root string) []uploadState {
+	entries, _ := os.ReadDir(filepath.Join(root, "uploads"))
 	var out []uploadState
 	for _, e := range entries {
-		if sha, ok := strings.CutSuffix(e.Name(), ".state"); ok {
-			if st, err := s.readUpload(sha); err == nil {
+		if sha, ok := strings.CutSuffix(e.Name(), ".state"); ok && validSHA(sha) {
+			if st, err := readUpload(root, sha); err == nil {
 				out = append(out, st)
 			}
 		}
@@ -341,20 +532,29 @@ func (s *Store) clearUpload(sha string) {
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
 func (s *Store) createUpload(ref contract.FileRef) error {
+	if err := s.moveUpload(ref.SHA256); err != nil {
+		return err
+	}
 	if st, err := s.readUpload(ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
 			return errUploadConflict
 		}
 		return nil
-	}
-	if err := s.admitRequest(uint64(ref.SizeBytes), "upload"); err != nil {
+	} else if !missing(err) {
 		return err
 	}
+	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+	if err != nil {
+		return err
+	}
+	defer release()
 	f, err := os.OpenFile(s.uploadPath(ref.SHA256), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
 	return s.writeUpload(uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes})
 }
 
@@ -455,17 +655,26 @@ func (s *Store) finishUpload(st uploadState) error {
 // expireUploads drops sessions that made no progress since before. An idle
 // upload session expires; the client uploads the original again.
 func (s *Store) expireUploads(before time.Time) {
-	for _, st := range s.uploads() {
-		info, err := os.Stat(s.statePath(st.SHA256))
-		if err != nil || !info.ModTime().Before(before) {
-			continue
+	expire := func(root string) {
+		for _, st := range uploads(root) {
+			_, release, ok := s.tryWriter(context.Background(), st.SHA256)
+			if !ok {
+				continue
+			}
+			path := uploadPath(root, st.SHA256)
+			if info, err := os.Stat(path + ".state"); err == nil && info.ModTime().Before(before) {
+				if unlink(path+".state") == nil {
+					_ = unlink(path)
+				}
+			}
+			release()
 		}
-		s.mu.Lock()
-		_, busy := s.writers[st.SHA256]
-		s.mu.Unlock()
-		if !busy {
-			s.clearUpload(st.SHA256)
-		}
+	}
+	if s.ready() == nil {
+		expire(s.root)
+	}
+	if s.legacy != "" {
+		expire(s.legacy)
 	}
 }
 
@@ -481,24 +690,35 @@ type writer struct {
 
 // acquire waits until this request owns the session and returns a context
 // that a later request cancels to take over, and the release.
+func (s *Store) tryWriter(ctx context.Context, sha string) (context.Context, func(), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writers[sha] != nil {
+		return nil, nil, false
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	w := &writer{cancel: cancel, done: make(chan struct{})}
+	s.writers[sha] = w
+	return wctx, func() {
+		cancel()
+		s.mu.Lock()
+		delete(s.writers, sha)
+		s.mu.Unlock()
+		close(w.done)
+	}, true
+}
+
 func (s *Store) acquire(ctx context.Context, sha string) (context.Context, func(), error) {
 	for {
+		if wctx, release, ok := s.tryWriter(ctx, sha); ok {
+			return wctx, release, nil
+		}
 		s.mu.Lock()
 		w := s.writers[sha]
-		if w == nil {
-			wctx, cancel := context.WithCancel(ctx)
-			w = &writer{cancel: cancel, done: make(chan struct{})}
-			s.writers[sha] = w
-			s.mu.Unlock()
-			return wctx, func() {
-				cancel()
-				s.mu.Lock()
-				delete(s.writers, sha)
-				s.mu.Unlock()
-				close(w.done)
-			}, nil
-		}
 		s.mu.Unlock()
+		if w == nil {
+			continue
+		}
 		w.cancel()
 		select {
 		case <-w.done:

@@ -234,7 +234,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	scratch, waiting := q.plan.DiskNeed[c.Machine]
 	for _, vol := range c.Sample.Disk {
 		want, wanted := scratch, waiting
-		if c.Machine == q.cfg.StoreHost && vol.ID == q.cfg.StoreVolume && q.cfg.StoreDemand != nil {
+		if c.Machine == q.cfg.StoreHost && q.cfg.StoreVolume != nil && vol.ID == q.cfg.StoreVolume() && q.cfg.StoreDemand != nil {
 			if demand := q.cfg.StoreDemand(); demand > 0 {
 				want, wanted = max(scratch, demand), true
 			}

@@ -12,7 +12,12 @@ func RenameDurable(from, to string) error {
 	if err := os.Rename(from, to); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(to))
+	return SyncParent(to)
+}
+
+// SyncParent persists a published name in its parent directory.
+func SyncParent(path string) error {
+	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}

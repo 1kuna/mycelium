@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -73,6 +74,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	}
 	files := stored(spec)
 	filesErr := q.statAll(ctx, "files", false, files)
+	if fileStoreUnavailable(filesErr) {
+		return contract.Job{}, filesErr
+	}
 	var inputErrs []error
 	if q.cfg.CheckInputs != nil {
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
@@ -251,6 +255,11 @@ func (q *Queue) resolveExtension(s *contract.Spec) (*contract.Extension, error) 
 	return &e, nil
 }
 
+func fileStoreUnavailable(err error) bool {
+	var e *contract.APIError
+	return errors.As(err, &e) && e.Code == contract.CodeFileStoreUnavailable
+}
+
 // statAll checks that every file is in the store. A file the store never
 // had is refused for good. A worker report (held) names files the worker
 // uploaded and still has: when retention removed them since, the worker is
@@ -267,7 +276,7 @@ func (q *Queue) statAll(ctx context.Context, field string, held bool, files cont
 		ref := files[name]
 		ok, err := q.cfg.Blobs.Stat(ctx, ref)
 		if err != nil {
-			if held {
+			if held || fileStoreUnavailable(err) {
 				return err
 			}
 			findings = append(findings, fieldErr(contract.CodeArtifactUnknown, field, fmt.Sprintf("file %q (%s) could not be verified", name, ref.SHA256)))

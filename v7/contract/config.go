@@ -62,3 +62,6 @@ type ImportEvidence struct {
 	Files    []FileRef `json:"files"`         // every file the import holds that was copied and verified
 	Missing  int       `json:"missing_files"` // references the r6.77 store lacked (in the report)
 }
+
+// FileStoreConfigName is the optional queue file-store configuration beside the database.
+const FileStoreConfigName = "file-store.json"

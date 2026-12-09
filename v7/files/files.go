@@ -178,6 +178,12 @@ func copyVerified(src io.Reader, dest string, ref contract.FileRef) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
+	return copyVerifiedFile(src, dest, ref)
+}
+
+// copyVerifiedFile requires an existing parent. In particular, a write to a
+// shared store cannot recreate its directories on a bare mountpoint.
+func copyVerifiedFile(src io.Reader, dest string, ref contract.FileRef) error {
 	tmp, err := os.CreateTemp(filepath.Dir(dest), ".myce-*.tmp")
 	if err != nil {
 		return err

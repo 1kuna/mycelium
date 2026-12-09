@@ -616,3 +616,6 @@ const (
 	CodeQueueStalled       = "queue_stalled" // client-side: /api/ping progress stopped
 	CodeCheckpointPolicy   = "checkpoint_policy_unsupported"
 )
+
+// CodeFileStoreUnavailable is a retryable HTTP 503 while the backing volume is unavailable.
+const CodeFileStoreUnavailable = "file_store_unavailable"
