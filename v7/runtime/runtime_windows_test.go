@@ -361,7 +361,7 @@ func TestWindowsNetworkLogonIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	sid := windowsLogonSID(t, windows.GetCurrentProcessToken())
-	args := []string{exe, "-test.run=^TestWindowsNetworkLogonIdentity$", "--network-logon-probe",
+	args := []string{exe, "-test.run=^TestWindowsNetworkLogonIdentity$", "--", "--network-logon-probe",
 		sid, filepath.Join(root, "result"), root}
 	line := windows.StringToUTF16Ptr(windows.ComposeCommandLine(args))
 	username := windows.StringToUTF16Ptr("mc-" + rand.Text()[:12])
