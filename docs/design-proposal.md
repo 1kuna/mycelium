@@ -237,7 +237,7 @@ start the fence already computes.
   the destination.
 
 **What it replaces.** This inventory covers `internal/placement` and the
-queue's hold and admission code on main.
+queue's hold and admission code in r6.77.
 
 | Rule today | Where | Verdict |
 |---|---|---|
@@ -256,7 +256,7 @@ queue's hold and admission code on main.
 | Device setup waits for all accelerator work on the worker | `build` | Deleted: setup holds only its card, unless its recipe asks for the host (#2832) |
 | Qualification kept as a stored record | extension reports | Derived from the environment being present, the fingerprint matching and the check passing. A missing part is preparation Mycelium owns, costed in setup, never a hold |
 | Per-cache size caps; paused jobs pinning cache entries | caches | Deleted by #2845: the disk floor is the only number, and only live work holds an entry |
-| Reservations | `reservation.go` | Deleted: `advanced.exclusive` ([single path](single-path.md) item 13) |
+| Reservations | `reservation.go` | Deleted: `advanced.exclusive` ([MY-69](DECISIONS.md#my-69), item 13) |
 | Memory, card, core, slot and disk-floor room; pool custody while a size is unknown; memory stops | `room`, `stops.go` | Hard: measured physical limits (MY-34, MY-59, MY-60). Custody clears with the first accepted run |
 | Pin, target, isolation, backend, variant, environment, host requirement, parity, capability | `views`, `viewBar` | Hard: the job's own needs (MY-19, MY-23, MY-27, MY-51, MY-54) |
 | Project limits and fan-out caps | `ProjectHold`, `fanOutCapHold` | Hard: owner or consumer policy, cleared when a run finishes |
@@ -650,8 +650,7 @@ reports show no known work or cleanup left. See the
 - **Open production work.** Planned drains keep at least one host able to start
   each queued production stage, including stages waiting on `after:`.
 
-Procedure: [rolling fleet upgrades](operations.md#rolling-fleet-upgrades) and
-[fleet upgrades reference](reference/fleet-upgrades.md).
+Procedure: [rolling fleet upgrades](operations.md#rolling-fleet-upgrades).
 
 ## Status, health and efficiency
 

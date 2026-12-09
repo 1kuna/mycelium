@@ -20,8 +20,7 @@ contract is [`v7/contract`](../../v7/contract): every piece compiles against
 it and nothing else from another piece.
 
 Writers: read this page, the contract, and the sources named in your piece.
-Read the r6.77 code (`internal/`, `cmd/`) for knowledge only. Never edit it,
-and never import it.
+The [r6.77 source](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/internal/) is available in Git history.
 
 ## 0. Rules for every writer
 
@@ -1304,8 +1303,7 @@ compressed job records, normalized-state markers). Instead:
 
 1. **Export with r6.77's own code.** `v7/cutover/export_overlay.go.txt` is a
    test file in package `myce`, overlaid onto a checkout of the deployed
-   release exactly as `scripts/gate-release-perf.py` overlays
-   `release-replay.go.txt`. It opens a completed SQLite online backup with
+   release to run the export with the retired release's own decoder. It opens a completed SQLite online backup with
    `myce.Open`, walks the decoded state, and writes one JSON-lines dump:
 
    ```
@@ -1357,7 +1355,7 @@ database r6.77 can reopen. That is the code v7 exists to delete, kept for one
 release, at an estimated 6,000 to 8,000 extra lines. All at once costs one
 planned pause of the fleet.
 
-Procedure (the runbook is [cutover.md](cutover.md), driven by `scripts/v7-cutover.sh`):
+Procedure ([archived runbook](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md)):
 
 1. **Preconditions.** v7 passed §7 on the candidate. The import dry run on a
    fresh backup reports no retired-format jobs (or the maintainer accepted
@@ -1390,7 +1388,7 @@ the quiesce interval as a pause, so the cutover doesn't count against a start
 window. A production job running at the chosen time blocks the cutover
 (step 1) instead of being stopped.
 
-**Finalization.** The [finalization step](cutover.md#finalize-the-cutover)
+**Finalization.** The [finalization step](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover)
 retires the older layout after checking that v7 uses its own state and blob
 entries. Environments rebuild on first demand.
 
@@ -1431,8 +1429,7 @@ foreground restart that keeps custody; no process left behind) become
 
 ### 7.3 Production replay against r6.77
 
-The release replay (`scripts/gate-release-perf.py`; `docs/development.md`,
-"Queue scenarios and release replay") opens a private SQLite backup in the
+The [r6.77 release replay](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/development.md#queue-scenarios-and-release-replay) opened a private SQLite backup in the
 deployed and candidate builds by overlaying a test into each. For v7 the
 deployed leg stays and the candidate leg changes:
 
@@ -1478,13 +1475,13 @@ The cutover is done; these are its record, not open questions.
    formats, NAS-path input maps and NAS result delivery "after migration".
    A non-production job still using them restarted in the current format; a
    production one blocked the cutover until it finished
-   ([cutover.md](cutover.md)).
+   ([archived runbook](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md)).
 3. **r6.77 caches are not reused.** Environments rebuild on first demand
    after cutover, and finalization retired the old caches.
 
 ## 9. Not verified by this blueprint
 
-- The line budgets are estimates from responsibilities and plan-magical's
+- The line budgets are estimates from responsibilities and the r6.77
   subsystem targets. Nothing here is prototyped; the planner and the runtime
   are the least certain.
 - r6.77's adapter lowering and content-derived key rules weren't read line

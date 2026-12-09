@@ -2,10 +2,12 @@
 # Runs inside the profile's isolated source folder, never in the caller checkout.
 # gate-quick passes `quick`; its job input gate-selection.tsv replaces Git history.
 set -euo pipefail
-profile_mode=${1:-full}
-mode=$profile_mode
-[[ $profile_mode != full-linux-cgroup ]] || mode=full
-case "$mode" in full) gate=(full "${@:2}");; quick) gate=(quick --selection gate-selection.tsv);; *) echo "gate profile: unknown mode: $mode" >&2; exit 2;; esac
+mode=${1:-full}
+case "$mode:$#" in
+  full:0|full:1) gate=(full) ;;
+  quick:1) gate=(quick --selection gate-selection.tsv) ;;
+  *) echo 'usage: scripts/gate-profile.sh [full|quick]' >&2; exit 2 ;;
+esac
 export GATE_FAILURE_REPORT="$PWD/gate-failures.txt"
 : > "$GATE_FAILURE_REPORT"
 phase=setup
@@ -21,33 +23,6 @@ failed() {
   fi
 }
 trap failed EXIT
-if [[ $profile_mode == full-linux-cgroup ]]; then
-  phase=cgroup-delegation
-  id=${MYCE_PROCESS_ID:-}
-  membership=
-  while IFS= read -r line; do
-    if [[ $line == 0::/* ]]; then
-      membership=${line#0::}
-      break
-    fi
-  done < /proc/self/cgroup
-  if [[ ! $id =~ ^[0-9a-f]{32}$ || $membership != */attempt-"$id"/main ||
-        $membership/ == */../* || $membership/ == */./* ]]; then
-    echo 'gate profile: expected the current Mycelium attempt main cgroup' >&2
-    exit 1
-  fi
-  parent=/sys/fs/cgroup$membership
-  # The result-check wrapper and gate share main. Evacuate that cgroup
-  # before enabling the domain controller, keeping every PID inside main.
-  mkdir "$parent/worker"
-  mapfile -t members < "$parent/cgroup.procs"
-  for pid in "${members[@]}"; do
-    printf '%s\n' "$pid" > "$parent/worker/cgroup.procs"
-  done
-  printf '+memory\n' > "$parent/cgroup.subtree_control"
-  gate+=(--memory-cgroup "$parent")
-  phase=setup
-fi
 for tool in go git python3 uv; do
   if ! command -v "$tool" >/dev/null; then
     printf 'gate profile: missing required tool: %s\n' "$tool" >&2

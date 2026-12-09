@@ -234,7 +234,7 @@ Without question 2, an over-E attempt keeps its 10 s grace. At 8.06 GiB/s that i
 | **Queue and worker skew** | The queue admits against a sample taken before its newest assignments. Each unlisted assignment counts at its E, and the launch check is the same function. | Launch refusals with an unchanged S should be zero. #2091 reached 25 for one job. |
 | **Residual repeat stops** | After the lapse back-off and the high-water commitment, repeats are bounded: an owners' burst after a lapse stops a job at most at 24, 72, 168 h… after the first stop, or about once per 48 h if it returns only after a reset. A within-E job beside an attempt over its E can be stopped on each fast climb until that attempt ends (Appendix C). | Stage 0 shadow: repeat stops per week, meaning a second R4 stop of the same job on the same pool, split by cause (lapsed owners' hold, co-tenant over E, own overshoot). |
 | **EASY delays the head** | A duration estimate that is too short lets a backfill run past the head's start. | Fake-clock tests and live comparison of the head's actual start with its earliest start. |
-| **Mixed versions** | The adjacent release must interoperate (MY-42). The S report is negotiated as a capability, like `host-ram-gate-v1`. | `scripts/upgrade-compat.py` in both directions at every stage. |
+| **Mixed versions** | The adjacent release must interoperate (MY-42). The S report is negotiated as a capability, like `host-ram-gate-v1`. | the [r6 upgrade harness](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/scripts/upgrade-compat.py) in both directions at every stage. |
 
 ## 6. Questions for the maintainer
 
@@ -427,7 +427,7 @@ On the unified host, the current pool estimate charges 24.2× the host-only peak
   - Fake-clock tests for admission, holds, stops and learning.
   - Replays of every row in section 3.
   - A laptop run under `myce dev`.
-  - `scripts/upgrade-compat.py` in both directions.
+  - the [r6 upgrade harness](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/scripts/upgrade-compat.py) in both directions.
   - Tests for removed mechanisms are deleted with them (MY-53).
 - **Stage 0.**
   - Property tests:

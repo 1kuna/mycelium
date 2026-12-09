@@ -75,7 +75,7 @@ entries:
     needs: {{platform: cpu, cpu_cores: 1, memory_gb: 0.125, tools: [git]}}
     targets: [{{os: {target_os}, arch: {arch}, platform: cpu}}]
     outputs: {{proof.txt: results}}
-    run: {{command: [bash, .myce-ci.sh, restore, sh, test.sh, history]}}
+    run: {{command: [bash, .ci-restore.sh, restore, sh, test.sh, history]}}
 """)
         self.git("add", ".")
         self.git("commit", "-qm", "event")
@@ -209,11 +209,10 @@ esac
 
     def test_cancel_receipt_strips_client_environment_values(self):
         token = "dev-fixture-token"
-        self.env.update(MYCE_TOKEN=token, MYCE_QUEUE="http://127.0.0.1:12345",
-                        MYCE_DEV_SESSION_ROOT=str(self.root / "dev-session"))
+        self.env.update(MYCE_TOKEN=token, MYCE_QUEUE="http://127.0.0.1:12345")
         stub = self.bin / "myce"
         stub.write_text('#!/bin/sh\nprintf "endpoint %s token %s\\n" "$MYCE_QUEUE" "$MYCE_TOKEN"\n'
-                        'printf "session %s\\n" "$MYCE_DEV_SESSION_ROOT" >&2\nexit 78\n')
+                        'printf "session %s\\n" "$MYCE_QUEUE" >&2\nexit 78\n')
         stub.chmod(0o700)
         result = self.call([str(SCRIPT), "--dev", "cancel", self.sha, token, "50:1", "source"])
         self.assertEqual(result.returncode, 1, result)
