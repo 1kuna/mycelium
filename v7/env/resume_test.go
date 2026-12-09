@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -286,5 +287,60 @@ func eventually(t *testing.T, what string, cond func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
+	}
+}
+
+func TestSweepReclaimsInactiveUVDownloads(t *testing.T) {
+	c, _, sweep := newCache(t)
+	cache := filepath.Join(c.root, "downloads", "uv")
+	packageData := filepath.Join(cache, "archive-v0", "wheel")
+	if err := os.MkdirAll(filepath.Dir(packageData), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{packageData, filepath.Join(cache, ".lock"), filepath.Join(cache, "CACHEDIR.TAG")} {
+		if err := os.WriteFile(path, []byte("package cache fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installed := filepath.Join(c.root, "python", "installed")
+	if err := os.MkdirAll(installed, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := sweep.registered[0]
+	entries := owner.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("sweep candidates = %v, want the uv download cache", entries)
+	}
+	lock, err := os.Open(filepath.Join(cache, ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Remove(t.Context(), entries[0].Key); err == nil {
+		t.Fatal("sweep removed downloads while uv held a shared lock")
+	}
+	if _, err := os.Stat(packageData); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Remove(t.Context(), entries[0].Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(packageData); !os.IsNotExist(err) {
+		t.Fatalf("download still present: %v", err)
+	}
+	for _, path := range []string{installed, cache, filepath.Join(cache, ".lock"), filepath.Join(cache, "CACHEDIR.TAG")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries := owner.Entries(); len(entries) != 0 {
+		t.Fatalf("empty download cache still offered to sweep: %v", entries)
 	}
 }
