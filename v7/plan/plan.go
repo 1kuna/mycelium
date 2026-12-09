@@ -107,12 +107,18 @@ func (p *pass) countOpenings() {
 		var only *machine
 		n := 0
 		for _, m := range p.machines {
+			if m.block != nil {
+				continue
+			}
 			for vi := range j.v.Variants {
 				if r := p.evaluate(j, vi, m); r.startable() {
 					only = m
 					n++
 					break
 				}
+			}
+			if n > 1 {
+				break
 			}
 		}
 		if n == 1 {

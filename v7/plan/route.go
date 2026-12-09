@@ -51,7 +51,13 @@ func (r *route) cardNeed(d *device) int64 {
 
 // need is the room the route reserves: E on RAM and on each discrete card.
 func (r *route) need(cards []string) map[string]int64 {
-	n := map[string]int64{"ram": r.host}
+	n := map[string]int64{}
+	r.charge(n, cards)
+	return n
+}
+
+func (r *route) charge(n map[string]int64, cards []string) {
+	n["ram"] = r.host
 	if r.guestRAM != "" {
 		n[r.guestRAM] = r.host
 	}
@@ -62,7 +68,6 @@ func (r *route) need(cards []string) map[string]int64 {
 			}
 		}
 	}
-	return n
 }
 
 // endsBy reports that the route, started at start, ends before until even

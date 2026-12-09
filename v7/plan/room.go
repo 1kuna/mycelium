@@ -23,6 +23,7 @@ type machine struct {
 	diskCeil  int64 // smallest total above the floor
 	devices   []*device
 	holders   []*holder // known ends first, earliest first; unknown ends last
+	borrower  holder    // scratch room charged while checking a fence
 	fences    []*fence
 	block     *contract.Reason // the whole machine is withheld from new work
 	scarcity  int
@@ -732,9 +733,14 @@ func (f *fence) admits(p *pass, r *route, start time.Time) (ok, asBackfill bool)
 		return true, false
 	}
 	m := r.m
-	h := r.holder(r.devices, start, m.started+1)
-	h.bounded = false // it doesn't end by the head's start
-	h.backfill = false
+	h := &m.borrower
+	charges := h.commit
+	if charges == nil {
+		charges = map[string]int64{}
+	}
+	clear(charges)
+	r.charge(charges, r.devices)
+	*h = holder{commit: charges, cores: r.cores, devices: r.devices, wholeDev: r.wholeDev, wholeHost: r.wholeHost, seq: m.started + 1}
 	m.hold(h)
 	_, roomOK := m.fit(f.r, f.released)
 	m.unhold(h)
