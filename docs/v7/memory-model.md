@@ -126,11 +126,15 @@ available, or the declared total `needs.memory_gb` for a first run.
 Compare that need with compatible cards' capacities on each host.
 Use one card whenever one can hold it, even if that card is busy.
 Otherwise, an opted-in command can use the smallest same-host card set that
-fits an even split, rounded up per card. Unified RAM backs a single GPU.
-A first run holds each assigned discrete card whole. Measured jobs share
-when their reservations fit. Among fits, fill occupied cards first, then
-pick the tightest free fit. Reservations, fences and release cover every
-selected card on one attempt. Rank and R3 decide which backfill can start.
+fits an even split, rounded up per card. On a unified host, first runs
+and measured runs can share the GPU when their combined RAM commitments
+fit. Only an explicit device-exclusive request holds the unified GPU
+whole. A first run holds each assigned discrete card whole because its
+declared usage has no measured peak and the card has its own capacity
+limit. Measured jobs share when their reservations fit. Among fits, fill
+occupied cards first, then pick the tightest free fit. Reservations,
+fences and release cover every selected card on one attempt. Rank and R3
+decide which backfill can start.
 
 **Shared resident models.** Memory is charged to the process tree that holds
 it. That one rule already gives "the model once, plus each job's increment":
@@ -158,7 +162,7 @@ not a limit: an attempt may use more while the pool has room.
 |---|---|---|
 | learned | the largest clean peak among the last 20 accepted runs of this recipe on this platform family | the largest balanced device need, measured as the largest assigned card's peak times the number of assigned cards |
 | after a failed run that went over E, or a kernel kill | 2 × max(peak, E), capped at this machine's reach; past reach, the machine is too small | the same, capped at the largest balanced footprint the compatible cards can hold |
-| first run | the typed size (on a unified machine, host + device), then the family's median first-run peak, then the pool's reach | **each assigned card whole** |
+| first run | the typed size (on a unified machine, host + device), then the family's median first-run peak, then the pool's reach | **each assigned discrete card whole** |
 
 An exclusive lease on a unified GPU excludes other GPU work on that device.
 The job still reserves its own RAM E and can share remaining RAM with CPU work.
@@ -231,6 +235,10 @@ release evidence. A reading carried beside the release report cannot clear
 the hold, which survives a queue restart.
 A machine is too small when E > capacity − R − P on RAM, or E > capacity
 on a card.
+Memory waits report allocatable RAM after attempt commitments. If the
+current reading still falls short after crediting all those commitments,
+the wait reports that projected capacity and is reevaluated on a fresh
+reading. Lending being off is a separate owner hold.
 
 With owners' use steady, S doesn't change while an attempt grows within its
 E: its footprint rises as its hold falls. Growth past E and changes in

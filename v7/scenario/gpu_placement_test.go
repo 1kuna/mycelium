@@ -126,3 +126,66 @@ func TestGPUPlacement(t *testing.T) {
 		}
 	})
 }
+
+func TestUnifiedGPUQueue(t *testing.T) {
+	unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
+		devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
+	t.Run("first runs share the card and reserve host plus device RAM", func(t *testing.T) {
+		f := newFleet(t, unified)
+		m := f.machine("unified-a")
+		m.reserve, m.ownerRAM = 4*gib, 5*gib
+		f.step()
+		a := f.submit(sized(gpu("first", 23), 24))
+		f.until("first GPU attempt runs", m.runsAny(a.ID))
+		m.attempt(a.ID).foot = 44 * gib
+		f.step()
+		b := f.submit(sized(gpu("second", 6), 20))
+		f.until("both GPU attempts run", func() bool { return m.runs(a.ID) && m.runs(b.ID) })
+		for id, ram := range map[string]uint64{a.ID: 47 * gib, b.ID: 26 * gib} {
+			l := m.attempt(id).launch
+			if l.WholeDevices || !slices.Equal(l.Devices, []string{"cuda:0"}) || len(l.Expected) != 1 || l.Expected["ram"] != ram {
+				t.Fatalf("job %s devices %v, whole %t, charges %v", id, l.Devices, l.WholeDevices, l.Expected)
+			}
+		}
+		exclusive := sized(gpu("exclusive", 6), 20)
+		exclusive.ExclusiveDevice = true
+		c := f.submit(exclusive)
+		f.step()
+		if h := f.job(c.ID).Hold; h == nil || h.Kind != contract.ReasonWaitingForRoom ||
+			!strings.Contains(h.Detail, "exclusive use of the cuda device") {
+			t.Fatalf("exclusive hold: %+v", h)
+		}
+	})
+	t.Run("memory waits on the attempts holding it", func(t *testing.T) {
+		f := newFleet(t, unified)
+		m := f.machine("unified-a")
+		m.reserve, m.ownerRAM = 4*gib, 5*gib
+		f.step()
+		a := f.submit(sized(gpu("first", 23), 24))
+		f.until("first GPU attempt runs", m.runsAny(a.ID))
+		m.attempt(a.ID).foot = 44 * gib
+		f.step()
+		b := f.submit(sized(gpu("large", 104), 10))
+		f.step()
+		if h := f.job(b.ID).Hold; h == nil || h.Kind != contract.ReasonWaitingForRoom ||
+			!strings.Contains(h.Detail, "running attempts") || !strings.Contains(h.Detail, "112.0 GiB") {
+			t.Fatalf("memory hold: %+v", h)
+		}
+	})
+	t.Run("idle accelerator advice precedes CPU advice", func(t *testing.T) {
+		f := newFleet(t, unified, xpuHost, macGPU)
+		m := f.machine("unified-a")
+		a := sized(gpu("exclusive", 23), 24)
+		a.ExclusiveDevice = true
+		first := f.submit(a)
+		f.until("exclusive attempt runs", m.runsAny(first.ID))
+		b := f.submit(sized(gpu("portable", 6), 20))
+		f.step()
+		got := f.job(b.ID)
+		if got.Hold == nil || !strings.Contains(got.Hold.Detail, "exclusive") ||
+			len(got.VariantAdvice) < 3 || !strings.Contains(got.VariantAdvice[0], "2 idle xpu cards") ||
+			!strings.Contains(got.VariantAdvice[1], "metal") || !strings.Contains(got.VariantAdvice[2], "cpu") {
+			t.Fatalf("wait: %+v, variant advice: %v", got.Hold, got.VariantAdvice)
+		}
+	})
+}

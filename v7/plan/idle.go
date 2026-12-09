@@ -73,7 +73,7 @@ func (p *pass) slotFits(j *job, vi int, m *machine, d *device) bool {
 		}
 		return m.pools["ram"] != nil && m.slack("ram", nil) >= clampBytes(e.PeakHost) && m.cpu+1e-9 >= cores
 	}
-	r := &route{j: j, m: m, v: v, est: e, wholeDev: v.Exclusive || e.PeakCard == contract.WholeCard}
+	r := &route{j: j, m: m, v: v, est: e}
 	if r.sizeDevices() != "" || !slices.Contains(r.cands, d) || !m.cardFree(d, r, nil) {
 		return false
 	}
