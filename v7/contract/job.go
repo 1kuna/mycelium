@@ -173,11 +173,12 @@ type Hold struct {
 
 // Cause is a typed, public cause for an attempt end. Never a private error text.
 type Cause struct {
-	Operation string `json:"operation"`
-	Class     string `json:"class"`
-	Code      string `json:"code,omitempty"`
-	ExitCode  *int   `json:"exit_code,omitempty"` // the command's own code, with class command_exit (r6.77's shape)
-	Reason    string `json:"reason,omitempty"`    // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
+	Operation    string `json:"operation"`
+	Class        string `json:"class"`
+	Code         string `json:"code,omitempty"`
+	ExitCode     *int   `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
+	Reason       string `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
+	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
 }
 
 // CauseMemoryOverExpected is a memory stop of an attempt over its expected

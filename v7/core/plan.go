@@ -262,7 +262,8 @@ func (q *Queue) apply(p contract.Plan) error {
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
 			wa := w.attempt(store.AttemptID(sp.Ref))
-			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace, At: w.now, For: sp.For}
+			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
+				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
 			wj := w.job(j.ID)
 			wj.State = contract.StateStopping
 			w.note(j.ID, "stop: "+string(sp.Cause))

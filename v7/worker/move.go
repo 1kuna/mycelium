@@ -25,12 +25,13 @@ import (
 const firstSaveWindow = 15 * time.Minute
 
 type stopReq struct {
-	cause  contract.StopCause
-	save   bool          // ask a saving job to save and exit
-	kill   bool          // kill the tree now
-	grace  time.Duration // bound on save-and-exit; 0 = the measured rule
-	wall   bool          // the job's own wall time ran out
-	reason string        // a memory stop's pool, footprint, E, free and reserve
+	cause        contract.StopCause
+	save         bool          // ask a saving job to save and exit
+	kill         bool          // kill the tree now
+	grace        time.Duration // bound on save-and-exit; 0 = the measured rule
+	wall         bool          // the job's own wall time ran out
+	reason       string        // a memory stop's pool, footprint, E, free and reserve
+	ramAtReserve bool          // the worker's stop was ordered on a measured shortage
 }
 
 // saveGrace is the measured save time plus one control window, the time to
@@ -55,7 +56,8 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	case r.cause == contract.StopCancel:
 		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
 	case r.cause == contract.StopMemory && (over || r.reason != ""):
-		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: r.reason}
+		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
+			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
 	case r.wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
 	}
@@ -75,7 +77,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		if r.kill && !a.stop.kill {
 			a.stop.kill = true
 			if r.reason != "" && a.stop.cause != contract.StopCancel {
-				a.stop.cause, a.stop.reason, a.stop.wall = r.cause, r.reason, false
+				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
 			}
 			if a.proc != nil && !a.xpu {
 				killTree(a)
@@ -226,7 +228,7 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 				continue
 			}
 			stopped = true
-			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true,
+			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true,
 				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
 					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure)})
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,7 +13,82 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/store"
 )
+
+func TestPressureOnlyStopDoesNotTeachMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		expected     uint64
+	}{
+		{"pressure only", "unified memory: footprint 12.00 GiB over its expected 10.00 GiB (free 30.00 GiB, reserve 4.00 GiB, OS pressure true)", 10 * gib},
+		{"legacy stop without shortage evidence", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkUnprovenMemoryStop(t, tc.reason, tc.expected) })
+	}
+}
+
+func checkUnprovenMemoryStop(t *testing.T, reason string, expected uint64) {
+	t.Helper()
+	f := newFleet(t, macGPU)
+	m := f.machine("mac-a")
+	m.reserve = 4 * gib
+	s := sized(command("work"), 0)
+	s.Needs.Platform = contract.Platform{Required: []string{"metal"}}
+	s.Needs.MemoryGB, s.ExclusiveDevice = 10, true
+	j := f.submit(s)
+	f.until("command starts", m.runsAny(j.ID))
+	a := m.attempt(j.ID)
+	if err := f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Released: true, StartedAt: a.began,
+		Outcome: contract.OutcomeJobFault,
+		Cause:   &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: reason},
+		Peaks:   map[string]contract.PoolPeak{"ram": {Bytes: 12 * gib, Expected: expected, Clean: true, OverE: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("memory move retries", func() bool { a := m.attempt(j.ID); return a != nil && a.ref.Attempt == 2 })
+	if e := m.attempt(j.ID).launch.Expected["ram"]; e != 10*gib {
+		t.Fatalf("pressure-only move charged %d GiB, want 10", e/gib)
+	}
+
+	// Restore the pre-fix observation in the fake queue's history to exercise
+	// replay from the retained attempt. A second job runs the same work.
+	f.close()
+	db, err := store.Open(filepath.Join(f.root, "queue", "queue.db"), f.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy contract.Observation
+	err = db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Observations, "", nil, func(_ string, data []byte) error {
+			return json.Unmarshal(data, &legacy)
+		})
+	})
+	if err == nil {
+		legacy.Outcome = contract.OutcomeJobFault
+		_, err = db.Write(func(tx *store.Tx) error { return tx.Observe(legacy) })
+	}
+	db.Close()
+	if err != nil || legacy.Job != j.ID {
+		t.Fatalf("seed legacy observation: %v, job %q", err, legacy.Job)
+	}
+	f.open()
+	cpu := f.submit(sized(command("cpu"), 4))
+	f.until("CPU work shares RAM with the exclusive GPU job", m.runsAny(cpu.ID))
+	s.Needs.MemoryGB = 13
+	peer := f.submit(s)
+	f.until("peer waits for the exclusive GPU", func() bool {
+		h := f.job(peer.ID).Hold
+		return h != nil && strings.Contains(h.Detail, "free metal card")
+	})
+	if err := m.exit(j.ID, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("peer starts", m.runsAny(peer.ID))
+	if e := m.attempt(peer.ID).launch.Expected["ram"]; e != 13*gib {
+		t.Fatalf("replayed pressure-only move charged peer %d GiB, want 13", e/gib)
+	}
+}
 
 // planned is the latest plan's start for job, after one tick.
 func (f *fleet) planned(job string) (contract.Start, bool) {
@@ -282,7 +358,7 @@ func TestMemory(t *testing.T) {
 		code := 137
 		why := "unified memory: footprint 12.00 GiB over its expected 10.00 GiB (free 4.00 GiB, reserve 4.00 GiB, OS pressure false)"
 		f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true,
-			Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: why},
+			Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: why, RAMAtReserve: true},
 			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 * gib, Expected: 10 * gib, Clean: true, OverE: true}}})
 		f.tick()
 		if j := f.job(first.ID); j.Attempt != 1 || j.State != contract.StateQueued {

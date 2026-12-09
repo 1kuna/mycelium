@@ -254,12 +254,7 @@ func (q *Queue) load() error {
 		}); err != nil {
 			return err
 		}
-		if err := tx.Scan(store.Observations, "", nil, func(_ string, data []byte) error {
-			var o contract.Observation
-			err := json.Unmarshal(data, &o)
-			q.obs = append(q.obs, o)
-			return err
-		}); err != nil {
+		if err := q.loadObservations(tx); err != nil {
 			return err
 		}
 		var doc store.PolicyDoc

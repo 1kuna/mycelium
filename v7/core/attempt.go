@@ -59,6 +59,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
 		o.SaveSeconds = j.Checkpoint.SaveSeconds
 	}
+	excludeUnprovenMemoryStop(&o, a)
 	w.obs = append(w.obs, o)
 	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
@@ -76,7 +77,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		// (memory v2 R5), or under the capacity hold when no machine can
 		// hold it. Failing it lost work a retry at the larger E would run.
 		j.Cause = cause
-		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak")+"; retrying at a larger expected peak")
+		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak"))
 	case outcome == contract.OutcomeJobFault:
 		if res != nil {
 			j.ExitCode = res.ExitCode
