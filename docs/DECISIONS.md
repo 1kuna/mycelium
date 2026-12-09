@@ -51,13 +51,14 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 </details>
 
 ### 3. Mycelium owns placement
-<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a>
+<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a>
 
 - Telemetry is integral. Mycelium alone decides which machine runs work, which and how many devices it uses, and when work moves, and improves from its own measurements. Host and device pins are an optional, situational feature. (MY-31)
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
 - Split work across machines that can run it, in parallel; a machine or variant joins a split only after its outputs match the reference. (MY-07, MY-19)
 - Maximize speed and concurrency.
-- A multi-GPU host is one machine. Mycelium uses its GPUs separately or shards one job across them, whichever benefits the running projects most. (MY-30)
+- A multi-GPU host is one machine, and Mycelium uses its GPUs separately. (MY-30; MY-74 replaced its option to shard one job across them)
+- Stop splitting one model across two cards: it is slow, and the model already fits on one card. Fill the cards with as much work as can intelligently be done: batch a model on one card for several jobs while the other card does other work, or give both cards smaller work and batch the large model on the CUDA node. (MY-74)
 - Production priority uses the priority tiers and preemption, not host-wide exclusion or special cases. (MY-30)
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
@@ -80,6 +81,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-68, 2026-12-01, relayed by the robotics orchestrator: “your work takes priority over [the social-media consumer]'s stuff so set your jobs higher than it”. Applied as project weight 4 versus 1 in queue policy revision 108; other projects unchanged.
 - MY-70, 2026-12-02, asked whether rank should move running lower-ranked work: “if any work can run concurrently than it does. lower ranked tasks do not run before higher ranked ones unless concurrent space is available and no other higher ranked tasks are remaining.” Read with MY-26 (portable work on a scarce machine moves elsewhere through checkpoint/requeue): resumable lower-ranked same-tier work yields to waiting higher-ranked work, with a starvation guard (orchestrator's reading; implemented in #2660).
 - MY-71, 2026-12-02, asked to choose between (A) shrinking the old scheduler in place with exact behaviour, and (B) judging the new planner by the rulings (rank, measured memory, production protection, fill at least as well as the old scheduler on a production-state replay) and accepting intentional differences: “B then”. Asked after an exact-parity attempt diverged on 85% of 2,000 generated scenarios (#2467, #2674).
+- MY-74, 2026-12-08, relayed by a consumer project's orchestrator: “i do want us to stop trying to split 1 model across 2 cards and would rather us fill up the cards with as much work as can intelligently be done. makes more sense to batch the model on a single card for multiple jobs while the other card does other work or to make both cards do smaller work and batch them all on [the CUDA node] than to shard it across 2 cards which is both slow and kinda nonsensical since the model fits on a single card already”. Replaces MY-30's sharding option. Applied in [the v7 memory model](v7/memory-model.md) as one card per job (orchestrator's reading: his reason is that the model fits on one card; no current job needs more than one).
 
 </details>
 
