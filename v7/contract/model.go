@@ -237,7 +237,8 @@ type Variant struct {
 type Observation struct {
 	Job         string              `json:"job"` // a job's own attempts outrank its kind's
 	Work        WorkKey             `json:"work"`
-	Variant     string              `json:"variant"` // VariantKey
+	MemoryWork  WorkKey             `json:"memory_work,omitempty"` // frozen execution and input recipe
+	Variant     string              `json:"variant"`               // VariantKey
 	Machine     string              `json:"machine"`
 	Platform    MachineKind         `json:"platform"`
 	Fingerprint string              `json:"fingerprint"`
@@ -346,7 +347,7 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 // Estimator answers estimates. Package learn builds it from Observations.
 // The job's own attempts outrank its work's.
 type Estimator interface {
-	Estimate(job string, work WorkKey, variant Variant, machine MachineView) Estimate
+	Estimate(job string, work, memoryWork WorkKey, variant Variant, machine MachineView) Estimate
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -413,6 +414,7 @@ type JobView struct {
 	Stage           int // pipeline depth: later stages of a started pipeline go first (within project)
 	Front           int // explicit ordering inside the project, 0 = none
 	Work            WorkKey
+	MemoryWork      WorkKey
 	Variants        []Variant
 	Inputs          []string // input cache keys (InputKeys): the warm-cache tie
 	Group           string   // fan-out parent: its pieces share GroupLimit

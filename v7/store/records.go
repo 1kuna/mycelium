@@ -14,6 +14,7 @@ import (
 type Job struct {
 	ID           string            `json:"id"`
 	Spec         contract.Spec     `json:"spec"` // folded and validated; no Advanced
+	MemoryRecipe contract.WorkKey  `json:"-"`    // cached identity of the immutable spec
 	State        contract.JobState `json:"state"`
 	Revision     uint64            `json:"revision"`
 	Queued       time.Time         `json:"queued"`

@@ -8,7 +8,6 @@
 package learn
 
 import (
-	"cmp"
 	"maps"
 	"math"
 	"slices"
@@ -97,7 +96,7 @@ func Build(obs []contract.Observation, now time.Time) contract.Estimator {
 		}
 	}
 	slices.SortStableFunc(sorted, func(a, b *contract.Observation) int {
-		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Variant, b.Variant))
+		return a.At.Compare(b.At) // equal timestamps keep commit order
 	})
 	seen := map[string]bool{}
 	for _, o := range sorted {
@@ -182,9 +181,12 @@ func (e *estimator) fold(o *contract.Observation, seen map[string]bool) {
 		e.staged[o.Work] = st
 	}
 	st.add(float64(o.StagedBytes))
+	if o.MemoryWork == "" {
+		return // the execution recipe was not recorded and cannot be recovered
+	}
 	fam := family(o.Variant, layout)
 	for pool, pk := range o.Peaks {
-		k := string(o.Work) + "\x00" + fam + "\x00" + pool
+		k := string(o.MemoryWork) + "\x00" + fam + "\x00" + pool
 		w := e.windows[k]
 		if w == nil {
 			w = &window{}
@@ -223,7 +225,7 @@ func (w *window) current() uint64 {
 // Estimate answers the one estimate for a route. Each term takes the exact
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.
-func (e *estimator) Estimate(job string, work contract.WorkKey, v contract.Variant, m contract.MachineView) contract.Estimate {
+func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v contract.Variant, m contract.MachineView) contract.Estimate {
 	vk := contract.VariantKeyOn(v, m.Inventory.Kind)
 	layout := m.Inventory.Kind.MemoryLayout
 	own, exact, plat := e.routes[jobKey(job, vk, m.ID)], e.routes[machineKey(work, vk, m.ID)], e.routes[platformKey(work, vk, layout)]
@@ -253,9 +255,9 @@ func (e *estimator) Estimate(job string, work contract.WorkKey, v contract.Varia
 	}
 	out.Setup = e.setup(work, v, m, exact, plat)
 	fam := family(vk, layout)
-	out.PeakHost, out.DeclaredHost = e.peak(work, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
+	out.PeakHost, out.DeclaredHost = e.peak(memoryWork, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard, _ = e.peak(work, fam, "card", deviceReach(m, v), contract.WholeCard)
+		out.PeakCard, _ = e.peak(memoryWork, fam, "card", deviceReach(m, v), contract.WholeCard)
 	}
 	return out
 }
@@ -354,10 +356,9 @@ func deviceReach(m contract.MachineView, v contract.Variant) uint64 {
 	return reach
 }
 
-// poolCeiling is memory v2's reach: the pool's slack with no attempts running: available
-// memory plus every listed footprint, less reserve and bounded by the ceiling. The owners' live use
-// is not Mycelium's to take, so a first run's E never waits on it. or is the
-// inventory figure when the sample has no such pool.
+// poolCeiling is memory v2's reach: available memory plus attempt footprints,
+// less reserve and bounded by the ceiling after the owners' peak. Without a
+// pool sample, use the inventory figure.
 func poolCeiling(m contract.MachineView, name string, or uint64) uint64 {
 	for _, p := range m.Sample.Pools {
 		if p.Name == name {

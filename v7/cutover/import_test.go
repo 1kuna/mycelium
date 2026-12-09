@@ -646,11 +646,9 @@ func TestImportedPiecesOfAPausedFanOutStayPaused(t *testing.T) {
 	}
 }
 
-// Imported r6.77 observations are found the way live history is: the export
-// keys an XPU attempt as its machine's OS and arch, and a v7 job of the same
-// work whose entry names no OS or arch, planned on that machine, reads the
-// imported peaks instead of taking the whole host as a first run.
-func TestImportedObservationsAreFound(t *testing.T) {
+// An imported r6.77 observation without its job still teaches duration on
+// the effective target. Its peaks need the retained recipe to teach memory.
+func TestImportedObservationWithoutRecipe(t *testing.T) {
 	clock := contract.NewFakeClock(importAt)
 	header := `{"kind":"header","release":"r6.77","snapshot_at":"2026-12-08T11:00:00Z","marker":"normalized-state-v3"}`
 	kind := `{"os":"linux","arch":"amd64","platforms":["cpu","xpu"],"memory_layout":"discrete"}`
@@ -681,7 +679,7 @@ func TestImportedObservationsAreFound(t *testing.T) {
 	json.Unmarshal([]byte(`{"kind":`+kind+`}`), &live)
 	m := contract.MachineView{ID: "xpu-box", Inventory: live}
 	anyOS := contract.Variant{Target: contract.ExecutionTarget{Platform: "xpu"}, Cards: 1}
-	if e := est.Estimate("new01", "command:serve", anyOS, m); e.PeakHost != 2*(1<<30) || e.PeakCard != 6*(1<<30) || e.Duration != time.Minute {
+	if e := est.Estimate("new01", "command:serve", "recipe:serve", anyOS, m); e.PeakHost != live.RAMBytes || e.PeakCard != contract.WholeCard || e.Duration != time.Minute {
 		t.Fatalf("estimate from the imported attempt: host %d, card %d, run %v", e.PeakHost, e.PeakCard, e.Duration)
 	}
 }
