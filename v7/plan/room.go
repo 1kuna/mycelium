@@ -29,6 +29,7 @@ type machine struct {
 	started  int // this pass's starts here, numbering their holders
 	cards    bool
 	unified  bool
+	shortRAM bool
 }
 
 type pool struct{ ceil, slack int64 }
@@ -66,6 +67,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		disk: math.MaxInt64, diskCeil: math.MaxInt64}
 	for _, pl := range mv.Sample.Pools {
 		m.pools[pl.Name] = &pool{ceil: clampBytes(pl.Ceiling()), slack: clampBytes(pl.FreeBytes) - clampBytes(pl.ReserveBytes)}
+		m.shortRAM = m.shortRAM || pl.Short()
 	}
 	for i := range mv.Inventory.Devices {
 		d := &mv.Inventory.Devices[i]
@@ -218,8 +220,16 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	case m.pools["ram"] == nil:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "no memory reading")
+	case mv.AwaitingRAM:
+		by := p.soon(m)
+		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading after a memory stop")
+		r.Clears, r.Next = "a new RAM reading arrives", "wait for the next memory reading"
 	case (mv.Sample.Owner.Personal || mv.Inventory.Chassis == "laptop") && !mv.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, mv.ID, nil, "lending is off")
+	case m.shortRAM:
+		by := p.soon(m)
+		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "RAM is short")
+		r.Clears, r.Next = "RAM returns above the reserve and OS pressure clears", "wait for the next memory reading"
 	default:
 		return nil
 	}

@@ -1200,8 +1200,8 @@ func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
 }
 
 // #2932: a grant committed while its worker re-executed for an upgrade
-// never reached the old process. The successor's first check-in rebinds it
-// and carries its start again; the attempt runs to success without a fault.
+// never reached the old process. The successor rebinds it, carries its
+// start once RAM is read, and runs it to success without a fault.
 func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 	e := newEnv(t)
 	j := e.submit(spec("granted"))
@@ -1217,6 +1217,10 @@ func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
 	if err != nil || len(reply.Stale) != 0 {
 		t.Fatalf("successor: %+v %v", reply, err)
 	}
+	if d := find(reply, contract.ActStart); d != nil {
+		t.Fatalf("successor received a start without a RAM reading: %+v", d)
+	}
+	reply = e.checkin("m1", "s2")
 	if d := find(reply, contract.ActStart); d == nil || d.Ref != r || d.Launch == nil {
 		t.Fatalf("the unseen grant's start was not sent again: %+v", reply.Directives)
 	}

@@ -159,15 +159,9 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	sampling, stopSampling := context.WithCancel(ctx)
 	defer stopSampling()
-	first := make(chan struct{})
-	go w.sampleLoop(sampling, first)
-	// The first check-in carries a sample: the queue plans on it.
-	select {
-	case <-first:
-	case <-ctx.Done():
-		w.wg.Wait()
-		return nil
-	}
+	// Send recovered custody even if the first device memory reading blocks.
+	// The queue withholds new placements until it sees the RAM pool.
+	go w.sampleLoop(sampling)
 	signals := w.cfg.Prober.Signals()
 	for {
 		w.cycle(ctx)
@@ -199,12 +193,11 @@ func (w *worker) run(ctx context.Context) error {
 // apart from the check-ins. A probe can block for as long as its own
 // timeout: nvidia-smi waits on the driver while a large unified-memory
 // model load holds it (#2928). Check-ins meanwhile carry the last finished
-// sample, and the machine stays alive to the queue. first closes after the
-// first sample.
+// sample, and the machine stays alive to the queue.
 //
 // While a tree runs, a memory-only sample every MemoryPeriod supplies
 // the high-water marks and the readings for the immediate RAM stop.
-func (w *worker) sampleLoop(ctx context.Context, first chan<- struct{}) {
+func (w *worker) sampleLoop(ctx context.Context) {
 	full := true
 	var sampled time.Time // when the last full sample finished
 	for {
@@ -223,11 +216,10 @@ func (w *worker) sampleLoop(ctx context.Context, first chan<- struct{}) {
 				log.Printf("worker: sample took %s, longer than the %s check-in period; check-ins carried the previous sample", took.Round(time.Millisecond), period)
 			}
 			if full {
+				if sampled.IsZero() {
+					w.poke()
+				}
 				sampled = w.clock.Now()
-			}
-			if first != nil {
-				close(first)
-				first = nil
 			}
 			full = false
 		}

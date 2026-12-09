@@ -31,6 +31,7 @@ A GPU job gets one card. A request for more returns `gpu_count_unsupported`.
 The first run holds its discrete card whole and later runs can share based
 on measured peaks. Unified machines charge device and host needs to one RAM
 pool. Memory stops require RAM at or below its reserve or OS memory pressure.
+New and pending launches wait for a RAM reading with room and clear pressure.
 An immediate stop requires the attempt to exceed its expected RAM peak.
 XPU work receives SIGTERM.
 

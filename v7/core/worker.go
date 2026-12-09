@@ -55,6 +55,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	for _, r := range c.Attempts {
 		reported[store.AttemptID(r.Ref)] = r
 	}
+	ram := slices.IndexFunc(c.Sample.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
+	canStart := ram >= 0 && !c.Sample.Pools[ram].Short() && (m == nil || !m.awaitingRAM(c.Sample))
 	var reply contract.CheckinReply
 	changed := false
 	err := q.tx(func(w *txn) error {
@@ -77,7 +79,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				if !a.Reported && a.Stop == nil {
 					wa := w.attempt(id)
 					wa.Session = c.Session
-					if d := q.unreported(w, wa); d != nil {
+					if d := q.unreported(w, wa, canStart); d != nil {
 						reply.Directives = append(reply.Directives, *d)
 					}
 					continue
@@ -107,7 +109,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			if _, ok := reported[id]; ok {
 				continue
 			}
-			if d := q.unreported(w, w.attemptOr(id)); d != nil {
+			if d := q.unreported(w, w.attemptOr(id), canStart); d != nil {
 				reply.Directives = append(reply.Directives, *d)
 			}
 		}
@@ -126,7 +128,8 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			workerStops[r.Ref] = true
 		}
 	}
-	if roomChanged(m.sample, c.Sample) || !maps.Equal(m.workerStops, workerStops) {
+	if roomChanged(m.sample, c.Sample) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
+		!maps.Equal(m.workerStops, workerStops) {
 		q.kickLocked()
 	}
 	m.workerStops = workerStops
@@ -322,12 +325,12 @@ func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
 
 // unreported handles an attempt bound to this session that the check-in
 // did not list.
-func (q *Queue) unreported(w *txn, a *store.Attempt) *contract.Directive {
+func (q *Queue) unreported(w *txn, a *store.Attempt, canStart bool) *contract.Directive {
 	id := store.AttemptID(a.Ref)
 	switch {
 	case !a.Reported && a.EndedAt == nil && a.Stop == nil:
 		// Granted and not yet seen by the worker: (re)send the start.
-		if j := q.jobs[a.Ref.Job]; j != nil {
+		if j := q.jobs[a.Ref.Job]; j != nil && canStart {
 			l := q.launch(j, a)
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 		}
@@ -361,6 +364,10 @@ func roomChanged(a, b contract.Sample) bool {
 		}
 	}
 	return false
+}
+
+func (m *machine) awaitingRAM(s contract.Sample) bool {
+	return !m.memoryStopAt.IsZero() && !s.At.After(m.memoryStopAt)
 }
 
 func (q *Queue) stopping(a *store.Attempt) bool {
@@ -406,7 +413,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	if statErr != nil {
 		return statErr
 	}
-	return q.tx(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
 		a.Kept, a.Released, a.Phase = r.Kept, r.Released, contract.PhaseExited
 		if r.StartedAt != nil {
@@ -431,6 +438,11 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 		}
 		return nil
 	})
+	if m := q.machines[r.Machine]; err == nil && m != nil && r.MemoryStopAt.After(m.memoryStopAt) {
+		m.memoryStopAt = r.MemoryStopAt
+		q.kickLocked()
+	}
+	return err
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,

@@ -316,6 +316,12 @@ func TestMemoryStopTakesLowestTier(t *testing.T) {
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp)); len(p.Stops) != 1 || p.Stops[0].Ref.Job != "exp" {
 		t.Fatalf("OS pressure should move only the lowest tier: %+v", p.Stops)
 	}
+	m.Running[1].Launching = true
+	next := cpuJob("next", 1, 1)
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp, next)); len(p.Starts) != 0 ||
+		len(p.Stops) != 1 || p.Stops[0].Ref.Job != "prod" || p.Reasons["next"].Code != contract.ReasonWaitingForRoom {
+		t.Fatalf("short RAM must wait to start work and move only a started attempt: %+v", p)
+	}
 	full := node("b", 16, 64, card{"cuda:0", "cuda", 24})
 	whole := cardJob("whole", "cuda", 1, 4, 8, 24)
 	run(&full, &whole, t0.Add(-time.Hour), "cuda:0") // the card reads 0 free

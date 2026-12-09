@@ -325,16 +325,34 @@ func ownerSignals() owner {
 	return owner{idle: loginIdle(), ac: onMains(), cool: cool()}
 }
 
-func memoryPressure() bool {
-	// In the last 10 s, every non-idle task stalled on memory.
+type pressureReading struct {
+	total uint64
+	seen  bool
+}
+
+func (p *pressureReading) read() bool {
 	data, _ := os.ReadFile("/proc/pressure/memory")
-	for _, line := range strings.Split(string(data), "\n") {
-		if rest, ok := strings.CutPrefix(line, "full avg10="); ok {
-			v, _, _ := strings.Cut(rest, " ")
-			f, _ := strconv.ParseFloat(v, 64)
-			return f > 0
+	return p.observe(string(data))
+}
+
+// PSI's full total is the time all non-idle tasks stalled. Only stalls
+// since the last reading count. The decaying avg10 can stay positive long
+// after the stall ended and repeatedly move work on a healthy machine.
+func (p *pressureReading) observe(data string) bool {
+	for _, line := range strings.Split(data, "\n") {
+		if !strings.HasPrefix(line, "full ") {
+			continue
 		}
+		_, raw, _ := strings.Cut(line, " total=")
+		total, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			break
+		}
+		stalled := p.seen && total > p.total
+		p.total, p.seen = total, true
+		return stalled
 	}
+	p.seen = false
 	return false
 }
 

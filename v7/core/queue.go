@@ -88,16 +88,17 @@ type Queue struct {
 
 // machine is one machine's durable record plus its live, volatile state.
 type machine struct {
-	rec         store.Machine
-	sample      contract.Sample
-	lastSeen    time.Time // zero: not heard from since the queue opened
-	period      time.Duration
-	gaps        []time.Duration
-	ready       []string
-	cached      []string
-	workerStops map[contract.AttemptRef]bool
-	reported    int // attempts listed by the last check-in
-	lost        bool
+	rec          store.Machine
+	sample       contract.Sample
+	lastSeen     time.Time // zero: not heard from since the queue opened
+	period       time.Duration
+	gaps         []time.Duration
+	ready        []string
+	cached       []string
+	workerStops  map[contract.AttemptRef]bool
+	memoryStopAt time.Time // worker clock; admission waits for a later RAM reading
+	reported     int       // attempts listed by the last check-in
+	lost         bool
 }
 
 // Open opens the queue database, creating it in an empty state root.
