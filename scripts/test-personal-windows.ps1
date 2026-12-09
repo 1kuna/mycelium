@@ -8,6 +8,7 @@ $install = Join-Path $env:LOCALAPPDATA 'Programs/Mycelium'
 $worker = Join-Path $install 'myce.exe'
 
 function Install-Msi([string] $Action, [string] $Path, [string] $Phase) {
+    $Path = (Resolve-Path -LiteralPath $Path).ProviderPath
     $log = Join-Path $env:RUNNER_TEMP "mycelium-$Phase.log"
     $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
         $Action, "`"$Path`"", '/quiet', '/norestart', '/l*v', "`"$log`"")
@@ -25,9 +26,7 @@ function Assert-Install([string] $Version) {
     }
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Mycelium.lnk'
     if (!(Test-Path -LiteralPath $shortcut)) { throw 'Start menu shortcut missing' }
-    if ((& $worker version | Out-String) -notmatch [regex]::Escape($Version)) {
-        throw "Wrong worker version after install. Expected $Version."
-    }
+    & $worker version --expect-os windows --expect-arch amd64 --expect-version $Version
     if ((& $worker _personal-windows status | Out-String).Trim() -ne 'setup') {
         throw 'An unconfigured installation must start Off and ask for an invite.'
     }
@@ -35,11 +34,17 @@ function Assert-Install([string] $Version) {
 
 Install-Msi '/i' $PreviousMsi 'install'
 Assert-Install 'windows-msi-fixture'
+$marker = Join-Path $env:LOCALAPPDATA 'Mycelium/worker/installer-test-marker'
+Set-Content -LiteralPath $marker -Value 'retained worker data'
 Install-Msi '/i' $Msi 'upgrade'
 Assert-Install 'windows-personal'
 Install-Msi '/x' $Msi 'uninstall'
 if (Test-Path -LiteralPath $install) { throw 'The uninstall left the installed binaries' }
 if (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Mycelium.lnk')) {
     throw 'The uninstall left a Start menu shortcut'
+}
+if ((Get-Content -LiteralPath $marker) -ne 'retained worker data') { throw 'Worker data was modified' }
+if ((Get-AuthenticodeSignature -FilePath $Msi).Status -ne 'NotSigned') {
+    throw 'Expected the unsigned release build'
 }
 Write-Host 'MSI install, upgrade, and uninstall passed.'

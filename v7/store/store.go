@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -118,6 +119,16 @@ type DB struct {
 
 // Open opens or creates the database at path.
 func Open(path string, clock contract.Clock) (*DB, error) {
+	if filepath.VolumeName(path) != "" {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		path = filepath.ToSlash(abs)
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path // SQLite expects file:///C:/..., not file://C:...
+		}
+	}
 	dsn := func(query string) string {
 		u := url.URL{Scheme: "file", Path: path, RawQuery: query + "&_pragma=busy_timeout(10000)"}
 		return u.String()
