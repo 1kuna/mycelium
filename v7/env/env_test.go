@@ -336,10 +336,10 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
 	target := contract.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}
 	yamlDoc := "name: fixture\nversion: \"1\"\npurpose: test\nvariants:\n  - target: {os: " + runtime.GOOS + ", arch: " + runtime.GOARCH + ", platform: fake}\n" +
-		"    environments: {tools: {build: [sh, -c, 'mkdir -p {root}/bin']}}\n    needs: {memory_gb: 0}\n" +
+		"    environments: {tools: {build: [sh, -c, 'mkdir -p {root}/bin']}, support: {build: [sh, -c, 'mkdir -p {root}/support']}}\n    needs: {memory_gb: 0}\n" +
 		"    setup: [sh, '{extension}/setup.sh', '{cache}']\n" +
 		"    execution:\n      main: {command: [\"true\"], environment: tools, env: {FONT_ROOT: '{cache}/fonts', HELPER: '{sidecars.helper.url}'}}\n" +
-		"      sidecars: [{name: helper, environment: tools, command: [sleep, '1'], port: 0}]\n" +
+		"      sidecars: [{name: helper, environment: support, command: [sleep, '1'], port: 0}]\n" +
 		"    check: [sh, '{extension}/check.sh']\n" +
 		"    baselines: {'extension:fixture': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}\n"
 	x, err := Register(contract.Extension{Files: map[string][]byte{"extension.yaml": []byte(yamlDoc),
@@ -358,8 +358,21 @@ func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, logs)
 	}
-	if _, err = c.Prepare(t.Context(), req); err != nil {
+	second, err := c.Prepare(t.Context(), req)
+	if err != nil {
 		t.Fatal(err, logs)
+	}
+	if len(act.SidecarKeys) != 1 || !slices.Equal(act.SidecarKeys, second.SidecarKeys) {
+		t.Fatalf("sidecar cache holds: %v and %v", act.SidecarKeys, second.SidecarKeys)
+	}
+	sidecar := act.SidecarKeys[0]
+	c.Release(act.Key, sidecar)
+	if err := c.Remove(t.Context(), sidecar); err == nil {
+		t.Fatal("evicted the sidecar environment still held by the second launch")
+	}
+	c.Release(second.Key, sidecar)
+	if err := c.Remove(t.Context(), sidecar); err != nil {
+		t.Fatal(err)
 	}
 	cache := act.Env[contract.EnvExtensionCache]
 	if b, _ := os.ReadFile(filepath.Join(cache, "setup-runs")); string(b) != "run\n" || !strings.HasPrefix(cache, act.Dir) {

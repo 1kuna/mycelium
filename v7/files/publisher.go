@@ -46,10 +46,11 @@ type publisher struct {
 	ref              contract.AttemptRef
 	poll             time.Duration
 
-	mu       sync.Mutex // one publication at a time: Run's and Final's
-	accepted int64      // newest generation the queue accepted
-	refused  int64      // newest generation found invalid; never retried
-	seen     os.FileInfo
+	mu          sync.Mutex // one publication at a time: Run's and Final's
+	accepted    int64      // newest generation the queue accepted
+	pruneBefore int64      // durable local acknowledgement; retry incomplete retirement
+	refused     int64      // newest generation found invalid; never retried
+	seen        os.FileInfo
 }
 
 // NewPublisher returns the publisher for attempt ref's checkpoint folder
@@ -146,6 +147,7 @@ func (p *publisher) Final(ctx context.Context) error {
 func (p *publisher) publish(ctx context.Context, final bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.retireSuperseded()
 	mf, err := confine.Open(p.dir, contract.CheckpointMarker)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -241,14 +243,31 @@ func (p *publisher) acknowledge(gen int64, markerRef contract.FileRef) error {
 		return err
 	}
 	p.accepted = gen
-	entries, _ := os.ReadDir(p.dir)
+	p.pruneBefore = gen
+	p.retireSuperseded()
+	return nil
+}
+
+func (p *publisher) retireSuperseded() {
+	if p.pruneBefore == 0 {
+		return
+	}
+	entries, err := os.ReadDir(p.dir)
+	if err != nil {
+		return
+	}
+	done := true
 	for _, e := range entries {
 		n, ok := generationNumber(e.Name())
-		if ok && e.IsDir() && n < gen {
-			os.RemoveAll(filepath.Join(p.dir, e.Name()))
+		if ok && e.IsDir() && n < p.pruneBefore {
+			if err := os.RemoveAll(filepath.Join(p.dir, e.Name())); err != nil {
+				done = false
+			}
 		}
 	}
-	return nil
+	if done {
+		p.pruneBefore = 0
+	}
 }
 
 // generationNumber parses "generation-N" exactly.

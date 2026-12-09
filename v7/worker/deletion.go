@@ -1,15 +1,38 @@
 package worker
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"mycelium/v7/contract"
 )
+
+func (w *worker) preserveAttempt(root, reason string) error {
+	dir := filepath.Join(w.cfg.Node.StateRoot, "preserved")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, filepath.Base(root)+".json")
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	data, err := json.Marshal(struct {
+		Path   string    `json:"path"`
+		Reason string    `json:"reason"`
+		At     time.Time `json:"at"`
+	}{root, reason, w.clock.Now().UTC()})
+	if err != nil {
+		return err
+	}
+	log.Printf("worker: preserved %s: %s", root, reason)
+	return writeAtomic(path, data)
+}
 
 // finishDeletion keeps a crash-recoverable record with just the attempt
 // identity, directories and deletion state. It replaces the data-bearing
@@ -52,7 +75,7 @@ func (w *worker) retryDeletion(a *attempt, op func() error) bool {
 		if err == nil {
 			return true
 		}
-		log.Printf("worker: %v: ephemeral deletion pending: %v", a.ref, err)
+		log.Printf("worker: %v: deletion pending: %v", a.ref, err)
 		select {
 		case <-w.ctx.Done():
 			return false

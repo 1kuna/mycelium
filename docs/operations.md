@@ -302,6 +302,21 @@ A queue still running a build from before #2916 has no self-upgrade.
 Install the deployed build on it once with `myce install queue`. Every later
 deploy converges on its own.
 
+### v7 worker disk retention
+
+The worker checks the disk floor after its first check-in and hourly while
+running. The same sweep reclaims idle input and environment cache entries on
+placement demand. Abandoned input staging is removed between staging runs.
+The retired environment layout from #2948 is cleared once recovered attempts
+release custody. A build with unresolved process custody stays in place.
+
+The checkpoint publisher retries removing superseded generation directories
+after acknowledging a newer generation. If the worker loses the exit,
+cannot adopt the process tree, or receives no result acknowledgement, it
+keeps the attempt files for operator recovery. Its worker state root holds
+the path, time and reason in `preserved/ATTEMPT.json`. Check custody and
+retrieve any unique files before releasing one of these directories.
+
 ## Release in one command
 
 On the native signing Mac, with Go, Python 3, rsync and Xcode command-line

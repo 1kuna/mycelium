@@ -242,6 +242,32 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	return proc, nil
 }
 
+// Exited is a read-only custody check for cache retention. Unlike Adopt
+// it never starts a watcher or signals a process group.
+func (r *Runner) Exited(c contract.Custody) bool {
+	if c.Leader <= 0 || c.Birth == "" || r.init() != nil {
+		return false
+	}
+	data, err := os.ReadFile(planPath(c.Dirs.Root))
+	var p plan
+	if err != nil || json.Unmarshal(data, &p) != nil || p.Ref != c.Ref || p.Dirs.Root != c.Dirs.Root {
+		return false
+	}
+	alive, err := sameProcess(c.Leader, c.Birth)
+	if err != nil || alive {
+		return false
+	}
+	g, err := r.host.openGroup(c, &p)
+	if err != nil {
+		return false
+	}
+	pids, err := g.members()
+	if s, ok := g.(*sessionGroup); ok && s.unsure != 0 {
+		return false
+	}
+	return err == nil && len(pids) == 0
+}
+
 func planPath(root string) string    { return filepath.Join(root, ".myce-plan.json") }
 func exitPath(root string) string    { return filepath.Join(root, ".myce-exit.json") }
 func startedPath(root string) string { return filepath.Join(root, ".myce-started") }

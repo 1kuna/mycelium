@@ -48,18 +48,17 @@ type Cache struct {
 	run   contract.Runner
 	sweep contract.Sweeper
 
-	mu      sync.Mutex
-	inUse   map[string]int
-	held    map[string][]string // a Prepare's key -> the sidecar environments it also holds
-	keyLock map[string]*sync.Mutex
-	toolMu  sync.Mutex // one pinned tool download at a time
+	mu        sync.Mutex
+	inUse     map[string]int
+	recovered int // adopted commands can still open paths from either cache layout
+	keyLock   map[string]*sync.Mutex
+	toolMu    sync.Mutex // one pinned tool download at a time
 }
 
-// Leave the old envs directory outside the active cache. Its builds were
-// relocated, and adopted attempts may still be using files in those trees.
 const (
-	envsDir    = "envs-v2"
-	markerFile = ".myce-env.json"
+	envsDir        = "envs-v2"
+	retiredEnvsDir = "envs"
+	markerFile     = ".myce-env.json"
 )
 
 // stepFile, in a build folder, holds the custody of the build step under
@@ -91,7 +90,7 @@ var _ contract.Environments = (*Cache)(nil)
 
 // New opens the cache at root and registers it with the machine's sweep.
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
-	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, held: map[string][]string{}, keyLock: map[string]*sync.Mutex{}}
+	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, keyLock: map[string]*sync.Mutex{}}
 	if sweep != nil {
 		sweep.Register(c)
 	}
@@ -168,7 +167,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 			err = c.qualify(ctx, r, act, logs)
 		}
 		if err != nil {
-			c.Release(recipe.Key)
+			c.Release(append(act.SidecarKeys, recipe.Key)...)
 			return contract.Activation{}, err
 		}
 	}
@@ -212,9 +211,7 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		if err != nil {
 			return err
 		}
-		c.mu.Lock()
-		c.held[act.Key] = append(c.held[act.Key], recipe.Key)
-		c.mu.Unlock()
+		act.SidecarKeys = append(act.SidecarKeys, recipe.Key)
 		envs[sc.Environment] = sa
 	}
 	act.Command = append(expand(main.Command, extDir, cache, envs), r.Args...)
@@ -309,13 +306,12 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 }
 
 // Release ends one Prepare's hold on its environments.
-func (c *Cache) Release(key string) {
+func (c *Cache) Release(keys ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, k := range append(c.held[key], key) {
+	for _, k := range keys {
 		c.release(k)
 	}
-	delete(c.held, key)
 }
 
 // release drops one hold with c.mu held.
@@ -811,7 +807,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i := range out {
-		out[i].InUse = c.inUse[out[i].Key] > 0
+		out[i].InUse = c.recovered > 0 || c.inUse[out[i].Key] > 0
 	}
 	return out
 }
@@ -819,6 +815,9 @@ func (c *Cache) Entries() []contract.CacheEntry {
 // Remove evicts one environment that nothing holds. Its checks go with it,
 // so the next use rebuilds and requalifies.
 func (c *Cache) Remove(_ context.Context, key string) error {
+	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {
+		return errors.New("invalid environment cache key")
+	}
 	// An acquire holds the key lock while asking the sweep for room.
 	unlock, ok := c.tryLockKey(key)
 	if !ok {
@@ -826,14 +825,13 @@ func (c *Cache) Remove(_ context.Context, key string) error {
 	}
 	defer unlock()
 	c.mu.Lock()
-	held := c.inUse[key] > 0
+	held := c.recovered > 0 || c.inUse[key] > 0
 	c.mu.Unlock()
 	if held {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	dir := c.envDir(key)
-	if _, err := os.Stat(filepath.Join(dir, stepFile)); !errors.Is(err, fs.ErrNotExist) {
-		// Prepare can recover the custody of a build whose worker exited.
+	if !c.buildInactive(dir) {
 		return fmt.Errorf("environment build %s may still be running", short(key))
 	}
 	trash := filepath.Join(c.root, envsDir, ".evict-"+rand.Text())

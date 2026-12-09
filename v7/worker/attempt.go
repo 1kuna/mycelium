@@ -38,7 +38,7 @@ type attempt struct {
 	pubStop context.CancelFunc
 	pubDone chan struct{}
 	spool   *spool
-	envKey  string // hold acquired by this worker process
+	envKeys []string // holds acquired by this worker process
 
 	// Guarded by worker.mu.
 	rec         record
@@ -252,7 +252,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			return w.refuse(a, causeOf(err, "environment_failed"), err)
 		}
 		if req.PrivateRoot == "" {
-			a.envKey = act.Key
+			a.envKeys = append(act.SidecarKeys, act.Key)
 		}
 		if l.CheckOnly {
 			return w.checked(a, began, nil)
@@ -841,9 +841,7 @@ func (w *worker) giveUp(a *attempt, step string, err error) {
 	w.mu.Unlock()
 }
 
-// keepFiles: the attempt's exit was lost (contract.CauseExitUnknown), so
-// the command may have finished its work. Its folder stays for recovery
-// until the next worker start sweeps it (recover).
+// keepFiles preserves the only local copy when the exit was lost.
 func keepFiles(res *contract.AttemptResult) bool {
 	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
 }
@@ -863,7 +861,7 @@ func (w *worker) end(a *attempt) {
 	w.mu.Lock()
 	private := a.rec.PrivateData
 	accepted := a.settled
-	keep := !private && keepFiles(a.rec.Result)
+	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
 	if private && accepted {
 		w.finishDeletion(a)
@@ -871,23 +869,21 @@ func (w *worker) end(a *attempt) {
 	}
 	switch {
 	case a.dirs.Root == "":
-	case private:
-		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
+	case keep:
+		if !w.retryDeletion(a, func() error {
+			return w.preserveAttempt(a.dirs.Root, "exit or result custody unconfirmed")
+		}) {
 			return
 		}
-	case keep:
-		log.Printf("worker: %v: exit unknown; keeping %s until the worker restarts", a.ref, a.dirs.Root)
 	default:
-		if err := os.RemoveAll(a.dirs.Root); err != nil {
-			log.Printf("worker: %v: clean: %v", a.ref, err)
+		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
+			return
 		}
 	}
 	if err := removeRecord(w.cfg.Node.StateRoot, a.ref); err != nil {
 		log.Printf("worker: %v: custody record: %v", a.ref, err)
 	}
-	if a.envKey != "" {
-		w.cfg.Envs.Release(a.envKey)
-	}
+	w.cfg.Envs.Release(a.envKeys...)
 	w.mu.Lock()
 	if a.keepReport {
 		a.phase, a.cause, a.checkpoint = contract.PhaseReleased, nil, nil

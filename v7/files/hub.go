@@ -35,10 +35,7 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 		return "", 0, fail("input_staging", "not_found", "model_snapshot_revision", errors.New("a snapshot names a repository and a full commit"))
 	}
 	key := contract.ModelKey(m)
-	if err := s.use(key, dir); err != nil {
-		return "", 0, err
-	}
-	return s.tree(ctx, key, 0, func(tmp string) (uint64, error) {
+	return s.tree(ctx, key, dir, 0, func(tmp string) (uint64, error) {
 		return s.hub.snapshot(ctx, m, tmp, func(n uint64) error { return s.need(ctx, s.root, n) })
 	})
 }

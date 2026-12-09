@@ -366,7 +366,7 @@ func TestOwnerStaysSavingJobMoves(t *testing.T) {
 }
 
 // A restarted worker adopts a live tree and reports it with
-// previous_session; a tree that died meanwhile is cleaned.
+// previous_session; a tree that cannot be adopted is preserved.
 func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h := newHarness(t)
 	ref2 := contract.AttemptRef{Job: "job-2", Attempt: 3}
@@ -401,7 +401,7 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	if h.api.last().PreviousSession != old {
 		t.Fatal("previous_session dropped while custody still named it")
 	}
-	if recs, err := readRecords(h.root); err != nil || len(recs) != 1 || recs[0].Session != h.w.session {
+	if recs, err := readRecords(h.root); err != nil || len(recs) != 2 || recs[0].Session != h.w.session || recs[1].Session != old {
 		t.Fatalf("custody after rebind: %+v %v", recs, err)
 	}
 	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseRunning || !r.Started {
@@ -410,8 +410,8 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	if _, ok := h.report(ref2); ok {
 		t.Fatal("a dead tree was reported")
 	}
-	if _, err := os.Stat(deadDirs.Root); !os.IsNotExist(err) {
-		t.Fatal("dead attempt not cleaned")
+	if _, err := os.Stat(deadDirs.Root); err != nil {
+		t.Fatal("unverified attempt was removed")
 	}
 	h.cycle()
 	if h.api.last().PreviousSession != "" {
@@ -751,11 +751,11 @@ func TestOutputFaultsNameWhoseFault(t *testing.T) {
 	}
 }
 
-// A stale directive ends the tree through the stop path and cleans the
-// attempt once it exits, sending no result. A plain tree is killed at once;
+// A stale directive ends the tree through the stop path and preserves the
+// local files once it exits, sending no result. A plain tree is killed at once;
 // an XPU tree, returning after a partition, is asked to stop and drains
 // cooperatively, never killed, and holds its card until it exits.
-func TestStaleStopsAndCleans(t *testing.T) {
+func TestStaleStopsAndPreserves(t *testing.T) {
 	for _, xpu := range []bool{false, true} {
 		t.Run(fmt.Sprint("xpu=", xpu), func(t *testing.T) {
 			h := newHarness(t)
@@ -795,8 +795,8 @@ func TestStaleStopsAndCleans(t *testing.T) {
 				p.exit(contract.Exit{Code: 0})
 			}
 			h.until(h.gone(ref1), false)
-			if _, err := os.Stat(root); !os.IsNotExist(err) {
-				t.Fatal("stale attempt not cleaned")
+			if _, err := os.Stat(root); err != nil {
+				t.Fatal("stale attempt was removed")
 			}
 			if _, err := os.Stat(recordPath(h.root, ref1)); !os.IsNotExist(err) {
 				t.Fatal("custody record left")
@@ -1062,8 +1062,7 @@ func TestPlannedStopKeepsTheFinalSaveUntilPublished(t *testing.T) {
 
 // A tree whose exit Mycelium lost (contract.CauseExitUnknown) settles as the
 // host's fault, never the command's: the queue requeues it without blame,
-// and its folder, with what the command wrote, stays until the worker
-// restarts.
+// and its folder, with what the command wrote, survives a worker restart.
 func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 	h := newHarness(t)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
@@ -1091,8 +1090,12 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 		t.Fatal("custody record left")
 	}
 	h.restart()
-	if _, err := os.Stat(spec.Dirs.Root); !os.IsNotExist(err) {
-		t.Fatal("the kept folder outlived a worker restart")
+	if data, err := os.ReadFile(out); err != nil || string(data) != "hi\n" {
+		t.Fatalf("preserved output after restart: %q, %v", data, err)
+	}
+	if receipt, err := os.ReadFile(filepath.Join(h.root, "preserved", filepath.Base(spec.Dirs.Root)+".json")); err != nil ||
+		!strings.Contains(string(receipt), "exit or result custody unconfirmed") {
+		t.Fatalf("preservation receipt: %s, %v", receipt, err)
 	}
 }
 
