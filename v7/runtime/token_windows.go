@@ -24,7 +24,7 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		return 0, nil, err
 	}
 	restrict := []windows.SIDAndAttributes{{Sid: sid}}
-	for _, kind := range []windows.WELL_KNOWN_SID_TYPE{windows.WinWorldSid, windows.WinBuiltinUsersSid} {
+	for _, kind := range []windows.WELL_KNOWN_SID_TYPE{windows.WinWorldSid, windows.WinBuiltinUsersSid, windows.WinRestrictedCodeSid} {
 		shared, err := windows.CreateWellKnownSid(kind)
 		if err != nil {
 			return 0, nil, err
@@ -32,11 +32,27 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		restrict = append(restrict, windows.SIDAndAttributes{Sid: shared})
 	}
 	var original windows.Token
-	const access = windows.TOKEN_DUPLICATE | windows.TOKEN_ASSIGN_PRIMARY | windows.TOKEN_QUERY
+	const access = windows.TOKEN_DUPLICATE | windows.TOKEN_ASSIGN_PRIMARY | windows.TOKEN_QUERY | windows.TOKEN_ADJUST_DEFAULT
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), access, &original); err != nil {
 		return 0, nil, err
 	}
 	defer original.Close()
+	user, err := original.GetTokenUser()
+	if err != nil {
+		return 0, nil, err
+	}
+	groups, err := original.GetTokenGroups()
+	if err != nil {
+		return 0, nil, err
+	}
+	for _, group := range groups.AllGroups() {
+		// Session-local Windows objects (including the process bootstrap's
+		// named objects) use the logon SID, not the account SID.
+		if group.Attributes&windows.SE_GROUP_LOGON_ID == windows.SE_GROUP_LOGON_ID {
+			restrict = append(restrict, windows.SIDAndAttributes{Sid: group.Sid})
+			break
+		}
+	}
 
 	const disableMaxPrivilege = 1
 	var token windows.Token
@@ -44,6 +60,28 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		uintptr(len(restrict)), uintptr(unsafe.Pointer(&restrict[0])), uintptr(unsafe.Pointer(&token)))
 	goruntime.KeepAlive(restrict)
 	if ok == 0 {
+		return 0, nil, err
+	}
+	// Children must be able to open kernel objects they create. A default
+	// ACL containing only the Windows account would fail the second check.
+	dacl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
+		accessEntry(user.User.Sid, windows.GENERIC_ALL, 0),
+		accessEntry(sid, windows.GENERIC_ALL, 0),
+	}, nil)
+	if err == nil {
+		err = windows.SetTokenInformation(token, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&dacl)), uint32(unsafe.Sizeof(dacl)))
+	}
+	if err == nil {
+		var low *windows.SID
+		low, err = windows.CreateWellKnownSid(windows.WinLowLabelSid)
+		if err == nil {
+			label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: low, Attributes: windows.SE_GROUP_INTEGRITY}}
+			err = windows.SetTokenInformation(token, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&label)), label.Size())
+			goruntime.KeepAlive(low)
+		}
+	}
+	if err != nil {
+		token.Close()
 		return 0, nil, err
 	}
 	return token, sid, nil
@@ -62,15 +100,28 @@ func grantAttempt(path string, sid *windows.SID) error {
 	if dacl == nil {
 		return errors.New("the attempt storage has no access control list")
 	}
-	dacl, err = windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
-		AccessPermissions: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE | windows.DELETE,
-		AccessMode:        windows.GRANT_ACCESS,
-		Inheritance:       inherit,
-		Trustee:           windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_UNKNOWN, TrusteeValue: windows.TrusteeValueFromSID(sid)},
-	}}, dacl)
+	const access = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE | windows.DELETE
+	dacl, err = windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{accessEntry(sid, access, inherit)}, dacl)
 	if err != nil {
 		return err
 	}
-	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION,
-		nil, nil, dacl, nil)
+	label, err := windows.SecurityDescriptorFromString("S:(ML;OICI;NW;;;LW)")
+	if err != nil {
+		return err
+	}
+	sacl, _, err := label.SACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION,
+		nil, nil, dacl, sacl)
+}
+
+func accessEntry(sid *windows.SID, access, inherit uint32) windows.EXPLICIT_ACCESS {
+	return windows.EXPLICIT_ACCESS{
+		AccessPermissions: windows.ACCESS_MASK(access),
+		AccessMode:        windows.GRANT_ACCESS,
+		Inheritance:       inherit,
+		Trustee:           windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_UNKNOWN, TrusteeValue: windows.TrusteeValueFromSID(sid)},
+	}
 }

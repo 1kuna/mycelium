@@ -71,6 +71,7 @@ jobs:
         if: success() || failure()
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $vhd = Join-Path $env:RUNNER_TEMP 'mycelium-storage-test.vhdx'
           $letter = 'Z', 'Y', 'X' | Where-Object { !(Get-PSDrive $_ -ErrorAction SilentlyContinue) } | Select-Object -First 1
           if (!$letter) { throw 'No drive letter for the second NTFS volume' }
