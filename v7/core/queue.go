@@ -346,20 +346,21 @@ func tptr(t time.Time) *time.Time { return &t }
 // copy, written in one store transaction, and installed in memory only after
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
-	q        *Queue
-	now      time.Time
-	jobs     map[string]*store.Job
-	before   map[string]contract.JobState
-	attempts map[string]*store.Attempt
-	machines map[string]*store.Machine
-	order    []string // job IDs in first-touch order
-	extra    []func(*store.Tx) error
-	obs      []contract.Observation
-	see      []contract.FileRef
-	pieces   map[string]accepted   // parent -> its succeeded pieces after this write
-	notes    map[string]string     // job -> ledger reason for this write
-	rows     map[string]*store.Job // finished rows read for this write before q.mu (read-only)
-	kick     bool
+	q           *Queue
+	now         time.Time
+	jobs        map[string]*store.Job
+	before      map[string]contract.JobState
+	attempts    map[string]*store.Attempt
+	machines    map[string]*store.Machine
+	order       []string // job IDs in first-touch order
+	extra       []func(*store.Tx) error
+	obs         []contract.Observation
+	see         []contract.FileRef
+	pieces      map[string]accepted   // parent -> its succeeded pieces after this write
+	notes       map[string]string     // job -> ledger reason for this write
+	rows        map[string]*store.Job // finished rows read for this write before q.mu (read-only)
+	memoryStops map[string]time.Time  // machine -> last RAM reading at a memory stop's release
+	kick        bool
 }
 
 // tx runs fn and commits its changes. The caller holds q.mu.
@@ -520,6 +521,11 @@ func (w *txn) commit() error {
 			mm.rec = *m
 		} else {
 			q.machines[id] = &machine{rec: *m}
+		}
+	}
+	for id, at := range w.memoryStops {
+		if m := q.machines[id]; m != nil && at.After(m.memoryStopAt) {
+			m.memoryStopAt = at
 		}
 	}
 	q.obs = append(q.obs, w.obs...)

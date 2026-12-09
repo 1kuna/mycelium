@@ -253,6 +253,8 @@ func ownerSignals() owner {
 
 type pressureReading struct{}
 
+func openPressure() pressureReading { return pressureReading{} }
+
 func (*pressureReading) read() bool {
 	level, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level")
 	return err == nil && level >= 2 // warn or critical

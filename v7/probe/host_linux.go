@@ -326,34 +326,32 @@ func ownerSignals() owner {
 }
 
 type pressureReading struct {
-	total uint64
-	seen  bool
+	file *os.File
+}
+
+// Use the kernel's PSI notification for 50 ms of full memory stalls, the
+// full-stall threshold illustrated in the PSI documentation, in its shortest
+// unprivileged window (2 s). The average and total also count brief stalls
+// that occur with ample RAM; those readings repeatedly moved healthy jobs.
+func openPressure() pressureReading {
+	f, err := os.OpenFile("/proc/pressure/memory", os.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return pressureReading{}
+	}
+	if _, err := f.WriteString("full 50000 2000000\n"); err != nil {
+		f.Close()
+		return pressureReading{}
+	}
+	return pressureReading{file: f}
 }
 
 func (p *pressureReading) read() bool {
-	data, _ := os.ReadFile("/proc/pressure/memory")
-	return p.observe(string(data))
-}
-
-// PSI's full total is the time all non-idle tasks stalled. Only stalls
-// since the last reading count. The decaying avg10 can stay positive long
-// after the stall ended and repeatedly move work on a healthy machine.
-func (p *pressureReading) observe(data string) bool {
-	for _, line := range strings.Split(data, "\n") {
-		if !strings.HasPrefix(line, "full ") {
-			continue
-		}
-		_, raw, _ := strings.Cut(line, " total=")
-		total, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
-			break
-		}
-		stalled := p.seen && total > p.total
-		p.total, p.seen = total, true
-		return stalled
+	if p.file == nil {
+		return false
 	}
-	p.seen = false
-	return false
+	fds := []unix.PollFd{{Fd: int32(p.file.Fd()), Events: unix.POLLPRI}}
+	_, err := unix.Poll(fds, 0)
+	return err == nil && fds[0].Revents&unix.POLLPRI != 0
 }
 
 // loginIdle is the shortest idle time of an active graphical or terminal

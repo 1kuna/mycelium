@@ -413,7 +413,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	if statErr != nil {
 		return statErr
 	}
-	err := q.tx(func(w *txn) error {
+	return q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(r.Ref))
 		a.Kept, a.Released, a.Phase = r.Kept, r.Released, contract.PhaseExited
 		if r.StartedAt != nil {
@@ -438,11 +438,6 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 		}
 		return nil
 	})
-	if m := q.machines[r.Machine]; err == nil && m != nil && r.MemoryStopAt.After(m.memoryStopAt) {
-		m.memoryStopAt = r.MemoryStopAt
-		q.kickLocked()
-	}
-	return err
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,

@@ -221,11 +221,16 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("stop at the RAM reserve: %+v", a.stop)
 		}
 		m.ownerRAM = 0
+		m.checkin() // reports room while the stop is still draining
 		code := 137
 		why := "unified memory: footprint 12.00 GiB over its expected 10.00 GiB (free 4.00 GiB, reserve 4.00 GiB, OS pressure false)"
 		f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &code, Released: true,
 			Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, Reason: why},
 			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 * gib, Expected: 10 * gib, Clean: true, OverE: true}}})
+		f.tick()
+		if j := f.job(first.ID); j.Attempt != 1 || j.State != contract.StateQueued {
+			t.Fatalf("memory move reused a reading from before release: attempt %d, state %s", j.Attempt, j.State)
+		}
 		f.until("the job retries", func() bool { b := m.attempt(first.ID); return b != nil && b.ref.Attempt == 2 && m.runs(first.ID) })
 		if e := m.attempt(first.ID).launch.Expected["ram"]; e < 24*gib {
 			t.Fatalf("expected %d GiB after a stop over E at 12", e/gib)

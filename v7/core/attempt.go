@@ -44,6 +44,18 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: w.now, Outcome: outcome}
 	if m := q.machines[a.Machine]; m != nil {
 		o.Platform, o.Fingerprint = m.rec.Inventory.Kind, m.rec.Inventory.Fingerprint
+		if a.Stop != nil && a.Stop.Cause == contract.StopMemory || res != nil && !res.MemoryStopAt.IsZero() {
+			at := m.sample.At
+			if res != nil && res.MemoryStopAt.After(at) {
+				at = res.MemoryStopAt
+			}
+			if w.memoryStops == nil {
+				w.memoryStops = map[string]time.Time{}
+			}
+			if at.After(w.memoryStops[a.Machine]) {
+				w.memoryStops[a.Machine] = at
+			}
+		}
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores

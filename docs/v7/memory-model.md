@@ -224,7 +224,8 @@ S is then:
 
 A job starts where RAM is not short and E ≤ S on every pool it needs. A
 pending grant waits for a RAM reading with room before the start is sent.
-After an immediate worker stop, placement waits for a later RAM reading.
+After a memory stop, placement waits for a RAM reading newer than the one
+the queue had when the attempt released.
 A machine is too small when E > capacity − R − P on RAM, or E > capacity
 on a card.
 
@@ -242,8 +243,9 @@ and free less R alone.
 RAM is **short** when either:
 - free ≤ R; or
 - the OS reports memory pressure: macOS `warn` or `critical`, or Linux PSI
-  `full` stalls since the prior reading, from the kernel's cumulative
-  counter.
+  `full` notifications. Linux asks the kernel to report 50 ms of full
+  stall in its shortest unprivileged window, 2 s. The kernel notification
+  keeps routine short stalls and stale averages from stopping healthy work.
 
 These are the only two lines, and neither is a statistic Mycelium learns.
 
