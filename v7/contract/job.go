@@ -285,10 +285,34 @@ type PriorityPolicyRef struct {
 }
 
 type AttemptMemory struct {
-	Attempt    int        `json:"attempt"`
-	Machine    string     `json:"machine"`
-	Session    string     `json:"session"`
-	MemoryPeak MemoryPeak `json:"memory_peak"`
+	Attempt        int             `json:"attempt"`
+	Machine        string          `json:"machine"`
+	Session        string          `json:"session"`
+	MemoryPeak     *MemoryPeak     `json:"memory_peak,omitempty"`
+	MemoryEnvelope *MemoryEnvelope `json:"memory_envelope,omitempty"`
+	Stop           *AttemptStop    `json:"stop,omitempty"`
+}
+
+// MemoryEnvelope records the pool commitments at grant, in GiB.
+type MemoryEnvelope struct {
+	Machine     string                      `json:"machine"`
+	Source      MemorySource                `json:"source"`
+	HostGB      float64                     `json:"host_gb"`
+	DeviceGB    float64                     `json:"device_gb"`
+	Enforcement string                      `json:"enforcement"`
+	Pools       map[string]MemoryPoolCharge `json:"pools"`
+}
+
+type MemoryPoolCharge struct {
+	GiB    float64      `json:"gib"`
+	Source MemorySource `json:"source,omitempty"`
+}
+
+type AttemptStop struct {
+	Kind     StopCause          `json:"kind,omitempty"`
+	Outcome  Outcome            `json:"outcome,omitempty"`
+	Cause    *Cause             `json:"cause,omitempty"`
+	Readings *MemoryStopReading `json:"readings,omitempty"`
 }
 
 // Cancellation is the reply of both cancel routes (cancel-ack-v1 schema).

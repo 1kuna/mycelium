@@ -165,6 +165,13 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			if p := res.Peaks["ram"]; !p.OverE || p.Bytes != over || p.Expected != expected {
 				t.Fatalf("wrong exit peak: %+v", p)
 			}
+			if res.StopKind != contract.StopMemory || res.MemoryAtStop == nil {
+				t.Fatalf("result missing stop reading: %+v", res)
+			}
+			if p := res.MemoryAtStop.Pools["ram"]; p.FootprintBytes == nil || *p.FootprintBytes != over ||
+				p.FreeBytes != reserve || p.ReserveBytes != reserve || !p.Pressure {
+				t.Fatalf("wrong stop reading: %+v", p)
+			}
 			if res.Cause == nil || res.Cause.Code != contract.CauseMemoryOverExpected || !res.Cause.RAMAtReserve ||
 				!strings.Contains(res.Cause.Reason, "footprint 84.39 GiB over its expected 84.00 GiB (free ") ||
 				!strings.Contains(res.Cause.Reason, "reserve 4.00 GiB") {

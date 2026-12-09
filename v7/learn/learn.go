@@ -255,9 +255,10 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	}
 	out.Setup = e.setup(work, v, m, exact, plat)
 	fam := family(vk, layout)
-	out.PeakHost, out.DeclaredHost = e.peak(memoryWork, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
+	out.PeakHost, out.HostSource = e.peak(memoryWork, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
+	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard, _ = e.peak(memoryWork, fam, "card", deviceReach(m, v), contract.WholeCard)
+		out.PeakCard, out.CardSource = e.peak(memoryWork, fam, "card", deviceReach(m, v), contract.WholeCard)
 	}
 	return out
 }
@@ -304,27 +305,27 @@ func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.
 // finds the machine too small. With no window: the typed first-run figure,
 // then the median first-run peak on the platform family, then the reach
 // (R6). A discrete card with no measured peak is the whole card.
-func (e *estimator) peak(work contract.WorkKey, fam, pool string, reach, typed uint64) (uint64, bool) {
+func (e *estimator) peak(work contract.WorkKey, fam, pool string, reach, typed uint64) (uint64, contract.MemorySource) {
 	if w := e.windows[string(work)+"\x00"+fam+"\x00"+pool]; w != nil {
 		if w.raised > 0 {
 			if capped := min(w.raised, reach); capped > w.from {
-				return capped, false
+				return capped, contract.MemoryDoubled
 			}
-			return w.raised, false
+			return w.raised, contract.MemoryDoubled
 		}
 		if len(w.peaks) > 0 {
-			return w.e(), false
+			return w.e(), contract.MemoryLearned
 		}
 	}
 	if typed > 0 {
-		return typed, true
+		return typed, contract.MemoryDeclared
 	}
 	if f := e.firsts[fam+"\x00"+pool]; len(f) > 0 {
 		s := slices.Clone(f)
 		slices.Sort(s)
-		return s[len(s)/2], false
+		return s[len(s)/2], contract.MemoryMedian
 	}
-	return reach, false
+	return reach, contract.MemoryCapacity
 }
 
 func firstRunHost(v contract.Variant, layout string) uint64 {

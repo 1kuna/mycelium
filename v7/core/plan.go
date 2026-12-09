@@ -257,7 +257,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			a := &store.Attempt{
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, m.rec.Inventory.Kind), Target: v.Target.On(m.rec.Inventory.Kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-				Expected: st.Expected, Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
+				Expected: st.Expected, MemorySources: st.MemorySources, UnifiedMemory: m.rec.Inventory.Kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning
@@ -268,6 +268,7 @@ func (q *Queue) apply(p contract.Plan) error {
 			wa := w.attempt(store.AttemptID(sp.Ref))
 			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
 				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
+			wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
 			wj := w.job(j.ID)
 			wj.State = contract.StateStopping
 			w.note(j.ID, "stop: "+string(sp.Cause))

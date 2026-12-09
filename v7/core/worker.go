@@ -122,6 +122,16 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
+		for _, r := range c.Sample.Attempts {
+			id := store.AttemptID(r.Ref)
+			a := w.attemptOr(id)
+			if _, ok := reported[id]; !ok || a == nil || a.Machine != c.Machine || a.Session != c.Session || a.EndedAt != nil {
+				continue
+			}
+			if peaks := mergePeakSamples(a.PeakSamples, r.HighWater, a.Expected); !maps.Equal(peaks, a.PeakSamples) {
+				w.attempt(id).PeakSamples = peaks
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -271,6 +281,11 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			return nil, true
 		}
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease}, false
+	}
+	if r.Stopping && (r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
+		wa := w.attempt(id)
+		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
+		a = wa
 	}
 	if !a.Reported || a.Phase != r.Phase || r.StartedAt != nil && a.StartedAt == nil {
 		wa := w.attempt(id)

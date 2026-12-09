@@ -204,11 +204,24 @@ func (p *pass) start(j *job, r *route, why string) {
 	}
 	p.take(j, r, cards)
 	expected := map[string]uint64{}
+	sources := map[string]contract.MemorySource{}
 	for name, n := range r.need(cards) {
 		expected[name] = uint64(n)
+		source := r.est.CardSource
+		switch {
+		case name == "ram":
+			source = r.est.HostSource
+		case r.wholeDev:
+			source = contract.MemoryWhole
+		case r.v.MinDeviceBytes > r.est.PeakCard:
+			source = contract.MemoryMinimum
+		}
+		if source != "" {
+			sources[name] = source
+		}
 	}
 	p.out.Starts = append(p.out.Starts, contract.Start{Job: j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: cards, Whole: r.wholeDev,
-		Cores: r.cores, Expected: expected, Prepare: r.prepare, Why: why})
+		Cores: r.cores, Expected: expected, MemorySources: sources, Prepare: r.prepare, Why: why})
 	code, by := contract.ReasonStarting, p.soon(r.m)
 	if r.prepare {
 		code = contract.ReasonPreparing

@@ -53,6 +53,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
 		a.Peaks = res.Peaks
+		a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
+		recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
+		if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {
+			a.MemoryAtStop = res.MemoryAtStop
+		}
 	} else if a.StartedAt != nil {
 		o.Run = w.now.Sub(*a.StartedAt)
 	}

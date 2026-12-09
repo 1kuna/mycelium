@@ -69,7 +69,7 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 				continue
 			}
 			busy[m.ID], placed = true, true
-			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Devices: devices, Whole: whole, Expected: map[string]uint64{"ram": 1 << 30}, Cores: 1, Why: "first fit"})
+			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Devices: devices, Whole: whole, Expected: map[string]uint64{"ram": 1 << 30}, MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryDeclared}, Cores: 1, Why: "first fit"})
 			break
 		}
 		if !placed && releasing {

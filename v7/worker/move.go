@@ -30,8 +30,9 @@ type stopReq struct {
 	kill         bool          // kill the tree now
 	grace        time.Duration // bound on save-and-exit; 0 = the measured rule
 	wall         bool          // the job's own wall time ran out
-	reason       string        // a memory stop's pool, footprint, E, free and reserve
-	ramAtReserve bool          // the worker's stop was ordered on a measured shortage
+	reading      *contract.MemoryStopReading
+	reason       string // a memory stop's pool, footprint, E, free and reserve
+	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
 }
 
 // saveGrace is the measured save time plus one control window, the time to
@@ -67,17 +68,21 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 // haltLocked stops an attempt. A completion already seen wins; a second
 // stop can only turn into a cancellation or escalate to a kill.
 func (w *worker) haltLocked(a *attempt, r stopReq) {
+	if r.reading == nil {
+		r.reading = w.sample.MemoryAtStop(a.ref)
+	}
 	switch {
 	case a.letGo || a.phase == contract.PhaseExited || a.phase == contract.PhaseReleased || a.phase == contract.PhaseRefused:
 		return
 	case a.stop != nil:
 		if r.cause == contract.StopCancel {
-			a.stop.cause, a.stop.wall = contract.StopCancel, false
+			a.stop.cause, a.stop.wall, a.stop.reading = contract.StopCancel, false, r.reading
 		}
 		if r.kill && !a.stop.kill {
 			a.stop.kill = true
 			if r.reason != "" && a.stop.cause != contract.StopCancel {
 				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
+				a.stop.reading = r.reading
 			}
 			if a.proc != nil && !a.xpu {
 				killTree(a)
@@ -228,7 +233,7 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 				continue
 			}
 			stopped = true
-			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true,
+			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(r.Ref),
 				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
 					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure)})
 		}

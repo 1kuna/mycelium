@@ -342,6 +342,9 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 		e.PeakCard = contract.WholeCard
 	}
 	e.DeclaredHost = e.PeakHost > 0
+	if e.DeclaredHost {
+		e.HostSource = contract.MemoryDeclared
+	}
 	if !contract.Prepared(*v, m.v.Ready) {
 		e.Setup = contract.Unknown
 	}

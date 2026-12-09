@@ -150,8 +150,9 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 		t.Fatalf("window max %d", e/gb)
 	}
 	series = append(series, peak(2, 12*gb, contract.PoolPeak{OverE: true}))
-	if e := host(series, m); e != 24*gb {
-		t.Fatalf("raised %d, want 24", e/gb)
+	raised := Build(series, t0.Add(time.Hour)).Estimate("", "w", "w", cpuVariant, m)
+	if raised.PeakHost != 24*gb || raised.HostSource != contract.MemoryDoubled {
+		t.Fatalf("raised charge = %+v, want doubled 24 GiB", raised)
 	}
 	small := machine("a", "fp1")
 	small.Sample.Pools[0].CapacityBytes, small.Sample.Pools[0].FreeBytes = 20*gb, 20*gb // reach 16: the capped raise still beats 12
