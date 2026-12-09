@@ -70,9 +70,16 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errors.New("the Windows worker settings could not be read")
 	}
+	marker := filepath.Join(dir, "personal-enrolled")
 	switch args[0] {
 	case "join":
-		return joinWindows(ctx, config, n, *data, in)
+		if _, err := os.Stat(marker); err == nil {
+			return nil
+		}
+		if err := joinWindows(ctx, config, n, *data, in); err != nil {
+			return err
+		}
+		return writeFile(marker, []byte("joined\n"), 0o600)
 	case "off":
 		c, err := client.FromInstalled(config)
 		if err != nil {
@@ -81,12 +88,10 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		_, err = c.Leave(ctx, n.Host, true)
 		return err
 	case "status":
-		if err != nil {
+		if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
 			_, err = fmt.Fprintln(out, "setup")
 			return err
-		}
-		if n.Queue == "" {
-			_, err = fmt.Fprintln(out, "setup")
+		} else if err != nil {
 			return err
 		}
 		_, err = fmt.Fprintln(out, filepath.Dir(n.StateRoot))
@@ -257,6 +262,10 @@ func OpenWindowsLending() (*WindowsLending, error) {
 	if err != nil || n.Queue == "" {
 		lock.Close()
 		return nil, errors.New("join the fleet before switching On")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(config), "personal-enrolled")); err != nil {
+		lock.Close()
+		return nil, errors.New("finish joining the fleet before switching On")
 	}
 	if _, err := os.Stat(moveFile(config)); err == nil {
 		lock.Close()

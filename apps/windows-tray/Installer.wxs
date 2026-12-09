@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Mycelium" Language="1033" Version="$(var.ProductVersion)"
+           Manufacturer="Mycelium" UpgradeCode="41142B2A-B243-4BEA-8EAD-F3FE404AC6B3">
+    <Package InstallerVersion="500" InstallScope="perUser" InstallPrivileges="limited"
+             Platform="x64" Compressed="yes" />
+    <MajorUpgrade DowngradeErrorMessage="A newer Mycelium installer is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Condition Message="Mycelium needs 64-bit Windows with WSL2 support.">Installed OR VersionNT64</Condition>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="Programs" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Mycelium">
+            <Component Id="Binaries" Guid="0D5A5717-2128-4DA9-B214-0A63F066E553" Win64="yes">
+              <File Id="Tray" Source="$(var.Stage)\Mycelium.exe" />
+              <File Id="Worker" Source="$(var.Stage)\myce.exe" />
+              <File Id="LinuxWorker" Source="$(var.Stage)\myce-linux-amd64" />
+              <RemoveFolder Id="RemoveInstallDirectory" On="uninstall" />
+              <RemoveFolder Id="RemoveProgramsIfEmpty" Directory="Programs" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\Mycelium\App" Name="Installed"
+                             Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Guid="C750341F-822C-4EDC-8B97-09B2EF026B85" Win64="yes">
+          <Shortcut Id="OpenMycelium" Name="Mycelium" Target="[INSTALLDIR]Mycelium.exe" WorkingDirectory="INSTALLDIR" />
+          <RegistryValue Root="HKCU" Key="Software\Mycelium\App" Name="StartMenu"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="App" Title="Mycelium" Level="1">
+      <ComponentRef Id="Binaries" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Product>
+</Wix>

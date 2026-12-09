@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -59,5 +60,47 @@ func runPlatformWorker(ctx context.Context, cfg dev.WorkerConfig) (err error) {
 	cfg.Upgrade = nil // Windows binaries are upgraded by the installer while Off.
 	cfg.Runner = &wsl.Runner{Native: runtime.New(runtime.Config{}), Guest: guest}
 	cfg.Prober = wsl.Probe{Prober: cfg.Prober, Guest: guest}
+	bound := make(chan struct{})
+	cfg.Bound = func() { close(bound) }
+	stop, cancelStop := context.WithCancel(ctx)
+	defer cancelStop()
+	go watchWindowsSwitch(stop, cfg, bound)
 	return dev.RunWorker(ctx, cfg)
+}
+
+func watchWindowsSwitch(ctx context.Context, cfg dev.WorkerConfig, bound <-chan struct{}) {
+	input := make(chan struct{})
+	go func() {
+		// The app requests Off by closing its input pipe. A tray process
+		// crash closes the same pipe and uses the same safe departure path.
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		close(input)
+	}()
+	select {
+	case <-ctx.Done():
+		return
+	case <-bound:
+		fmt.Fprintln(os.Stdout, "ready")
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-input:
+	}
+	api := cfg.API.(interface {
+		Leave(context.Context, string, bool) (bool, error)
+	})
+	for ctx.Err() == nil {
+		call, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := api.Leave(call, cfg.Node.Host, true)
+		cancel()
+		if err == nil {
+			return
+		}
+		fmt.Fprintln(os.Stderr, "waiting for the queue to accept Off")
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
 }

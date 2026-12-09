@@ -7,6 +7,8 @@ on:
     paths:
       - .github/workflows/main-quick.yml
       - 'v7/**'
+      - 'apps/windows-tray/**'
+      - 'scripts/build-personal-windows.ps1'
       - go.mod
       - go.sum
 
@@ -57,7 +59,11 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: Test the Windows process and file runtime
+        shell: pwsh
         run: |
           go test -count=1 -timeout=3m ./v7/runtime ./v7/confine
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go build -o "${env:RUNNER_TEMP}\myce.exe" ./v7/cmd
+      - name: Build the Windows MSI
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          ./scripts/build-personal-windows.ps1 -Version ci -InstallerVersion 0.0.1 -Output "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"

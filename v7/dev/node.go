@@ -225,6 +225,7 @@ type WorkerConfig struct {
 	Runner   contract.Runner // optional platform assembly around the native runtime
 	Clock    contract.Clock
 	Version  string
+	Bound    func()
 	Upgrade  func(ctx context.Context, t contract.ReleaseTarget) error
 }
 
@@ -253,6 +254,6 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Bound: cfg.Bound,
 	})
 }

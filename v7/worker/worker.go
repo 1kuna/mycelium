@@ -53,6 +53,7 @@ type Config struct {
 	Publish func(ref contract.AttemptRef, dir, session string) Publisher
 	Clock   contract.Clock
 	Version string
+	Bound   func() // optional notification after the queue accepts the session
 	// Upgrade replaces this binary with the release a check-in names. When it
 	// returns nil, Run returns ErrUpgraded and the caller restarts the worker
 	// (myce re-executes itself), which adopts the running attempts (MY-55).
@@ -442,6 +443,9 @@ func (w *worker) cycle(ctx context.Context) {
 	case <-w.bound:
 	default:
 		close(w.bound) // only this loop closes it
+		if w.cfg.Bound != nil {
+			w.cfg.Bound()
+		}
 	}
 	select {
 	case w.logWake <- struct{}{}:
