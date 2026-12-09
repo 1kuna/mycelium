@@ -31,6 +31,7 @@ type machine struct {
 	unified   bool
 	startHeld bool
 	atReserve bool
+	released  bool // sample still includes RAM from a released attempt
 }
 
 type pool struct{ ceil, slack int64 }
@@ -89,23 +90,8 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	for i := range mv.Sample.Attempts {
 		readings[mv.Sample.Attempts[i].Ref] = &mv.Sample.Attempts[i]
 	}
-	// An attempt the sample lists but the queue no longer holds released
-	// after the sample was taken (exact release, proven by its worker): its
-	// footprint is free now, not other programs' use. The next sample shows
-	// the same room.
-	live := map[contract.AttemptRef]bool{}
-	for _, a := range mv.Running {
-		live[a.Ref] = true
-	}
-	for ref, r := range readings {
-		if !live[ref] {
-			for name, fp := range r.Footprint {
-				if pl := m.pools[name]; pl != nil {
-					pl.slack += int64(fp)
-				}
-			}
-		}
-	}
+	// Release removes the commitment. Only a new pool reading can establish
+	// how many bytes the allocator recovered.
 	charged, unlisted := 0.0, 0.0
 	commits := map[string]int64{}
 	for i := range mv.Running {
@@ -116,17 +102,17 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 			h.tier = h.job.rank.tier
 		}
 		reading := readings[a.Ref]
+		delete(readings, a.Ref)
 		for name, e := range a.Expected {
 			// A listed attempt holds max(E, high-water) - footprint and
 			// commits max(E, high-water); one the sample doesn't list yet
 			// holds and commits its whole E (memory v2 R1).
 			hold, commit := int64(e), int64(e)
 			if reading != nil {
-				fp, hw := int64(reading.Footprint[name]), int64(reading.HighWater[name])
-				commit = max(int64(e), hw)
-				hold = max(0, commit-fp)
+				c, held := reading.MemoryCharge(name, e)
+				commit, hold = clampBytes(c), clampBytes(held)
 				if name == "ram" {
-					h.over = max(0, hw-int64(e))
+					h.over = max(0, clampBytes(reading.HighWater[name])-int64(e))
 				}
 			}
 			if pl := m.pools[name]; pl != nil {
@@ -142,6 +128,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		p.describe(m, h)
 		m.holders = append(m.holders, h)
 	}
+	m.released = len(readings) > 0
 	for name, pl := range m.pools {
 		pl.slack = min(pl.slack, pl.ceil-commits[name])
 	}
@@ -219,13 +206,17 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	case mv.Silent || !mv.Fresh:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "")
-	case m.pools["ram"] == nil:
+	case m.pools["ram"] == nil || mv.Sample.MemoryStale:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "no memory reading")
 	case mv.AwaitingRAM:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading after a memory stop")
 		r.Clears, r.Next = "a new RAM reading arrives", "wait for the next memory reading"
+	case m.released:
+		by := p.soon(m)
+		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a memory reading after release")
+		r.Clears, r.Next = "a new memory reading arrives", "wait for the next memory reading"
 	case (mv.Sample.Owner.Personal || mv.Inventory.Chassis == "laptop") && !mv.Lending:
 		r = p.reason(contract.ReasonOwnerBusy, mv.ID, nil, "lending is off")
 	case m.startHeld:

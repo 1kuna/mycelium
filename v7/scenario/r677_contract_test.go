@@ -149,6 +149,7 @@ func TestR677ExampleReplies(t *testing.T) {
 	if code, body := f.call("GET", "/api/files/blobs/"+fmt.Sprint(out["sha256"]), nil); code != 200 || string(body) != "done" {
 		t.Errorf("result blob: %d %q", code, body)
 	}
+	cpu.checkin() // advertise recovered RAM before testing another start on this worker
 
 	// A running job cancelled: stopping until its release is proven.
 	stop := keyed(command("long"), "stop-1")

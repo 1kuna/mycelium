@@ -92,12 +92,16 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 		return func() bool { return e.job(*id).State == contract.StateStopping }
 	}
 	pending := func(e *env) func(contract.Snapshot) bool {
-		return func(contract.Snapshot) bool { e.planner.mu.Lock(); defer e.planner.mu.Unlock(); return len(e.planner.stops) > 0 }
+		return func(contract.Snapshot) bool {
+			e.planner.mu.Lock()
+			defer e.planner.mu.Unlock()
+			return len(e.planner.stops) > 0
+		}
 	}
 	inv := func(tools ...string) contract.Checkin {
 		i := inventory
 		i.Tools = tools
-		return contract.Checkin{Machine: "m2", Session: "s2", Inventory: &i, Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", FreeBytes: 30 << 30}}, FreeCPUs: 8}}
+		return contract.Checkin{Machine: "m2", Session: "s2", Inventory: &i, Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: i.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}}
 	}
 	cases := []struct {
 		name  string

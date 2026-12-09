@@ -224,7 +224,7 @@ func (e *env) checkinAt(at time.Time, machine, session string, reports ...contra
 	e.t.Helper()
 	inv := inventory
 	r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: session, Inventory: &inv, Attempts: reports,
-		Sample: contract.Sample{At: at, Pools: []contract.Pool{{Name: "ram", FreeBytes: 30 << 30}}, FreeCPUs: 8}})
+		Sample: contract.Sample{At: at, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
 	if err != nil {
 		e.t.Fatal(err)
 	}

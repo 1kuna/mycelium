@@ -30,8 +30,9 @@ Declare genuine requirements so Mycelium can place the job. Use native commands,
 A GPU job gets one card. A request for more returns `gpu_count_unsupported`.
 The first run holds its discrete card whole and later runs can share based
 on measured peaks. Unified machines charge device and host needs to one RAM
-pool. Memory stops require RAM at or below its reserve or OS memory pressure.
-New and pending launches wait for a RAM reading with room and clear pressure.
+pool. New and pending launches wait for a current RAM reading that covers
+all reservations above the reserve and for OS memory pressure to clear.
+Memory stops require measured RAM at or below the reserve.
 An immediate stop requires the attempt to exceed its expected RAM peak.
 XPU work receives SIGTERM.
 

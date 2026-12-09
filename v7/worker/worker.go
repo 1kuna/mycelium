@@ -112,6 +112,7 @@ type worker struct {
 	readInv     bool     // inventory refresh requested by the probe
 	toolsAsked  []string // every tool name the queue asked about this session
 	sample      contract.Sample
+	memoryAt    time.Time // when the last memory reading finished on this clock
 	owners      ownersPeak
 	period      time.Duration
 	prevSession string // the session the queue last bound; reported until a check-in carrying it succeeds
@@ -510,6 +511,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 // applyLocked takes the sample's attempt readings and applies the owner
 // rule (on a full sample) and the memory rule.
 func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
+	w.memoryAt = w.clock.Now()
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	hasRAM := false
 	for i := range s.Pools {
@@ -527,7 +529,8 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 	}
 	for i, r := range s.Attempts {
 		if a := w.attempts[r.Ref]; a != nil {
-			if r.Incomplete {
+			incomplete := r.Incomplete
+			if incomplete {
 				r = a.reading
 				r.Ref, r.Clean = a.ref, false
 			} else if a.reading.Ref == a.ref {
@@ -540,6 +543,11 @@ func (w *worker) applyLocked(s contract.Sample, full, idle bool) {
 				}
 			}
 			a.reading = r
+			if incomplete {
+				// The last good footprint is not paired with today's free
+				// reading. Keep its peak, but give no credit against the hold.
+				r.Footprint = nil
+			}
 			s.Attempts[i] = r
 		}
 	}
@@ -582,6 +590,7 @@ func (w *worker) checkin() contract.Checkin {
 		Cached:          cached,
 		Attempts:        []contract.AttemptReport{},
 	}
+	c.Sample.MemoryStale = w.clock.Now().Sub(w.memoryAt) > w.period
 	if !w.sentInv {
 		inv := w.inventory
 		c.Inventory = &inv

@@ -433,7 +433,7 @@ func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Dur
 // host can no longer cover its commitments or an attempt exceeded its E.
 func (p *pass) stopForMemory() {
 	for _, m := range p.machines {
-		if !m.atReserve || m.v.AwaitingRAM || m.block != nil && m.block.Code == contract.ReasonMachineSilent {
+		if !m.atReserve || m.released || m.v.AwaitingRAM || m.block != nil && m.block.Code == contract.ReasonMachineSilent {
 			continue
 		}
 		deficit := m.slack("ram", nil) < 0
