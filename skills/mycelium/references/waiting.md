@@ -28,17 +28,18 @@ idle machines take the job.
 | --- | --- | --- |
 | `starting` | mycelium | Placed; the launch is in flight. Wait. |
 | `preparing` | mycelium | Staging inputs, building the environment or running its check. Wait. |
-| `waiting_for_room` | mycelium | First in line for RAM, card memory or cores; the room is kept for it. |
-| `behind_higher` | mycelium | A higher-ranked job needs the same room first. |
+| `waiting_for_room` | mycelium | First in line for RAM, card memory or cores; the room is fenced for it. |
+| `behind_higher` | mycelium | A higher-ranked job needs the same room first. `hold.detail` names it. |
 | `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. |
-| `releasing` | mycelium | A stopped attempt is releasing its machine. |
+| `releasing` | mycelium | A stopped attempt is releasing its machine, such as an interactive server yielding your job its turn. |
 | `machine_silent` | mycelium | The only fitting machines missed check-ins; the job requeues if they're lost. |
 | `retrying` | mycelium | Requeued after an attempt ended; the next plan places it. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | you | Resume it when ready, or wait for the pause to expire. |
+| `needs_you` | you | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
 | `cant_run_anywhere` | you | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
 | `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
-| `owner_busy` | machine owner | The owner's machine isn't lent, or the owner's use leaves no room. |
+| `owner_busy` | machine owner | The owner's machine is switched Off, or the owner's use leaves no room. |
 | `project_limit` | policy owner | The project's limit or the fan-out's `max_concurrency` is reached. |
 | `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
@@ -70,6 +71,7 @@ what happened in words.
 | Class | Use |
 | --- | --- |
 | `production` | Work a person or customer waits on. Explicit targets, on machine kinds with accepted output parity (MY-19, MY-51). |
+| `interactive` | A server used live: a live-hardware service, or a local model server for agents. Never batch work. |
 | `deadline` | A real owner-set date: `--class deadline --deadline RFC3339`. |
 | `experiment` | The default: research, previews, sweeps. |
 | `ci`, `test` | Builds and test suites. |
@@ -77,7 +79,19 @@ what happened in words.
 
 Free capacity is used first, and any work that can run concurrently does. A
 higher tier moves lower-tier work only when that work can save
-(`resumable`) or restart (`preemptible`); the move spends no retry. Within a
+(`resumable`) or restart (`preemptible`); the move spends no retry.
+Production and interactive make room at once; production can also move
+interactive work.
+
+The highest-ranked waiting job fences the room it needs. Lower work
+backfills that room only when it finishes first (a learned duration or
+`advanced.wall_time`) or can move; the head reclaims movable borrowers when
+it starts. Other room stays open to anyone.
+
+An open-ended interactive server owes blocked batch work one turn: once the
+server has run long enough to pay for its move, the queue asks it to save or
+exit, runs the batch attempt, then gives the server its room back. Save or
+exit promptly on the stop signal. Within a
 tier, jobs order by readiness, deadline and age, and projects share by recent
 use and policy weight. Order your own work with `after:` and the right class,
 not with pauses or held-back submissions.

@@ -4,9 +4,9 @@ Detail for "Declare GPU and memory needs" in [the guide](../SKILL.md#3-declare-g
 
 ## How a job gets cards
 
-- **First run:** `needs.memory_gb` decides how many cards the job needs. A job that fits one card gets one card, even a busy one. Each assigned discrete card is held whole until the job has a measured peak.
-- **Later runs:** the measured peak is the charge. Measured jobs pack onto occupied cards first when their peaks fit, then onto the tightest free card.
-- **Learning:** each frozen recipe (command, arguments, environment and inputs) learns its own peak, so each piece and each distinct input set learns separately.
+- **First run:** `needs.memory_gb` is the charge and decides how many cards the job needs; without it, the job is charged one card's reachable capacity. A job that fits one card gets one card, even a busy one.
+- **Later runs:** the measured peak is the charge. Jobs pack onto occupied cards first when their peaks fit, then onto the tightest free card.
+- **Learning:** each frozen recipe (command, arguments, environment and inputs) learns its own peak. Until a piece has its own, it uses peaks measured by sibling pieces with the same command, environment, models and sidecars.
 - **Cards are never stopped.** An allocation past a card fails inside your program. A failed run that went over its reservation retries with double the reservation.
 - **The unified-memory CUDA host** has no separate card pool: `memory_gb` and `host_memory_gb` land together on its RAM, and CPU jobs share what is left.
 
@@ -41,4 +41,4 @@ needs: {platform: xpu, memory_gb: 48, gpu: {shardable: true}}
 
 ## A card to yourself
 
-`advanced: {exclusive: device}` starts the job on a card no other attempt holds, and nothing joins it. Use it for isolated validation, not for speed. The job reply's `device_exclusive: true` and `allocated_devices` prove which cards it held alone.
+`advanced: {exclusive: device}` starts the job on a card no other attempt holds, and nothing joins it. It is the only way to hold a card whole; use it for isolated validation, not for speed. The job reply's `device_exclusive: true` and `allocated_devices` prove which cards it held alone.
