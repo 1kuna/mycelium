@@ -247,6 +247,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	}
 	if cur != nil {
 		current(&out, j.Checkpoint, cur)
+		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
+			out.Reason = q.gpuPlacement(cur)
+		}
 		if cur.App != nil && j.State != contract.StateQueued {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
 		}
@@ -362,6 +365,27 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 		mp := contract.MemoryPeak{HostGB: float64(cur.Peaks["ram"].Bytes) / (1 << 30), DeviceGB: float64(cur.Peaks["card"].Bytes) / (1 << 30)}
 		out.MemoryAttempts = []contract.AttemptMemory{{Attempt: cur.Ref.Attempt, Machine: cur.Machine, Session: cur.Session, MemoryPeak: mp}}
 	}
+}
+
+// gpuPlacement renders the live grant from device custody, including when
+// another attempt holds the same card.
+func (q *Queue) gpuPlacement(a *store.Attempt) string {
+	platform := a.Target.Platform
+	if len(a.Devices) > 1 {
+		return fmt.Sprintf("sharded across %d %s cards", len(a.Devices), platform)
+	}
+	id := a.Devices[0]
+	if !a.Whole {
+		for _, other := range q.attempts {
+			if other != a && other.Live() && other.Machine == a.Machine && slices.Contains(other.Devices, id) {
+				return "one shared " + platform + " card"
+			}
+		}
+	}
+	if _, discrete := a.Expected[id]; !discrete {
+		return "one " + platform + " card with unified RAM"
+	}
+	return "one " + platform + " card"
 }
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.

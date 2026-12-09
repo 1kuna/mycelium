@@ -55,10 +55,41 @@ func (p *pass) advise() map[*machine]map[string]contract.IdleSlot {
 			}
 			advice = append(advice, fmt.Sprintf("%d %s unused capacity. %s", n, unit, action))
 		}
-		reason.VariantAdvice = advice
+		reason.VariantAdvice = append(advice, reason.VariantAdvice...)
 		p.out.Reasons[j.v.ID] = reason
 	}
 	return slots
+}
+
+// adviseEarlierGPU names a different device shape that starts sooner under
+// the current plan. It uses the same status advice as authoring opportunities.
+func (p *pass) adviseEarlierGPU(chosen *route, routes []*route) {
+	if chosen.width == 0 {
+		return
+	}
+	var first *route
+	for _, r := range routes {
+		if r.width == 0 || (r.width == 1) == (chosen.width == 1) || !r.known || r.fence != nil {
+			continue
+		}
+		if !r.startable() && (!chosen.known || !r.start.Before(chosen.start)) {
+			continue
+		}
+		if first == nil || r.start.Before(first.start) {
+			first = r
+		}
+	}
+	if first == nil {
+		return
+	}
+	when := "sooner at " + first.start.Format("2006-01-02 15:04 MST")
+	if first.startable() {
+		when = "now"
+	}
+	id := chosen.j.v.ID
+	reason := p.out.Reasons[id]
+	reason.VariantAdvice = append(reason.VariantAdvice, fmt.Sprintf("Can start %s on %s with %s.", when, first.m.v.ID, first.placement(endedBy(first.start))))
+	p.out.Reasons[id] = reason
 }
 
 func (p *pass) opportunities(j *job, m *machine) []opportunity {
@@ -115,7 +146,7 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 			v := source
 			v.Target = contract.ExecutionTarget{OS: kind.OS, Arch: kind.Arch, Platform: platform}
 			// Carry the declared size across the port. A new backend has no
-			// measured card peak, so check one card and test it whole.
+			// measured card peak, so check the compatible card set whole.
 			v.Cards = 1
 			v.MinDeviceBytes = max(v.MinDeviceBytes, v.FirstRunDevice)
 			e := contract.Estimate{Cores: float64(v.CPUCores), PeakHost: v.FirstRunHost, PeakCard: contract.WholeCard,
@@ -152,16 +183,18 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 	if len(r.devices) == 0 {
 		return append(out, opportunity{code, action, "cpu"})
 	}
-	// An alternative card is a separate idle slot. Test it past the same
-	// fences without treating two cards as one route.
 	alternative := *r
-	for _, d := range r.cands {
-		if !r.m.cardFree(d, r, nil) || !d.d.Unified && r.m.slack(d.d.ID, nil) < clampBytes(r.v.MinDeviceBytes) {
+	seen := map[string]bool{}
+	for set := range cardSets(r.m.freeCards(r, nil), r.width) {
+		alternative.devices = cardIDs(set)
+		if alternative.refusingFence(p.now) != nil {
 			continue
 		}
-		alternative.devices = []string{d.d.ID}
-		if alternative.refusingFence(p.now) == nil {
-			out = append(out, opportunity{code, action, d.d.ID})
+		for _, id := range alternative.devices {
+			if !seen[id] {
+				out = append(out, opportunity{code, action, id})
+				seen[id] = true
+			}
 		}
 	}
 	return out

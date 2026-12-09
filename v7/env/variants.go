@@ -75,6 +75,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		} else {
 			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(max(n.MemoryGB, s.SizeHint.MemoryGB))
 		}
+		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if recipe != nil {
 			r := *recipe
 			r.Platform = t.Platform
@@ -89,14 +90,8 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 }
 
 func validateGPU(gpu *contract.GPUSelection) error {
-	if gpu == nil {
-		return nil
-	}
-	if len(gpu.Devices) > 1 || gpu.Count != nil && *gpu.Count > 1 {
-		return invalid("gpu_count_unsupported", "each job can request one GPU")
-	}
-	if gpu.Count != nil && *gpu.Count <= 0 {
-		return invalid("gpu_selector_invalid", "GPU count must be positive")
+	if _, message := gpu.Invalid(); message != "" {
+		return invalid("gpu_selector_invalid", message)
 	}
 	return nil
 }
@@ -181,6 +176,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		} else {
 			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(n.MemoryGB)
 		}
+		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {
 			r = withExtensionFiles(r, e)
 			r.Platform = t.Platform

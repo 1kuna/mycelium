@@ -1,6 +1,8 @@
 package plan
 
 import (
+	"slices"
+
 	"mycelium/v7/contract"
 )
 
@@ -71,15 +73,10 @@ func (p *pass) slotFits(j *job, vi int, m *machine, d *device) bool {
 		}
 		return m.pools["ram"] != nil && m.slack("ram", nil) >= clampBytes(e.PeakHost) && m.cpu+1e-9 >= cores
 	}
-	if j.v.PinDevice != "" && j.v.PinDevice != d.d.ID || d.d.MemoryBytes < v.MinDeviceBytes {
+	r := &route{j: j, m: m, v: v, est: e, wholeDev: v.Exclusive || e.PeakCard == contract.WholeCard}
+	if r.sizeDevices() != "" || !slices.Contains(r.cands, d) || !m.cardFree(d, r, nil) {
 		return false
 	}
-	r := &route{v: v, wholeDev: v.Exclusive || e.PeakCard == contract.WholeCard}
-	if !r.wholeDev {
-		r.card = clampBytes(e.PeakCard)
-		if d.pool != nil && r.card > d.ceil {
-			return false
-		}
-	}
-	return m.cardFree(d, r, nil)
+	r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" })
+	return len(m.freeCards(r, nil)) >= r.width
 }

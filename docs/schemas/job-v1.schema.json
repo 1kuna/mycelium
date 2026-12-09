@@ -2600,6 +2600,9 @@
             "array",
             "null"
           ]
+        },
+        "shardable": {
+          "type": "boolean"
         }
       },
       "type": "object"

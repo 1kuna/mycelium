@@ -1,10 +1,9 @@
 # v7 memory model
 
-**Design note, 2026-12-08. Not code.** It changes how v7 reads two parts of
-[memory v2](../design-memory-v2.md): keep (§2) and the stop (R4, §5.1). It
-also applies [MY-74](../DECISIONS.md#my-74), one card per job. The rest of
-memory v2 stands: pools, the counting rule, holds, slack, R1–R3 and R5's
-window. Section 4 is the change list a builder implements in one pass.
+**Design note, 2026-12-08, updated 2026-12-09.** v7 changes keep (§2)
+and the stop (R4, §5.1) in [memory v2](../design-memory-v2.md).
+Device placement follows [MY-74 and the December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09).
+Memory v2 still governs pools, counting, holds, slack, R1–R3 and R5's window.
 
 Rulings it follows:
 - [MY-59](../DECISIONS.md#my-59): an attempt over its expected peak may be
@@ -15,15 +14,15 @@ Rulings it follows:
   as any app would; the CUDA node's 4 GB reserve stays.
 - MY-69, item 2 of [single-path](../single-path.md): "measured free memory
   less the host's one reserve, against the job's learned peak".
-- MY-74: one model is not split across cards, and cards are filled with work.
+- MY-74 and the December 9 ruling: pack models that fit one card and shard oversized models when the command supports it.
 
 ## Summary
 
 1. A pool is memory with its own free reading: a machine's RAM, and each
    discrete card. On a unified machine the GPU's memory is the RAM.
-2. A job uses one card or none (MY-74). On a discrete machine its host need
-   lands on RAM and its device need on its card. On a unified machine both
-   land on RAM.
+2. On a discrete machine, the host need lands on RAM and each device
+   reservation lands on its assigned card. A shard spans the fewest cards
+   that can accommodate it. On a unified machine both needs land on RAM.
 3. Each attempt carries an expected peak E per pool, fixed when it is
    granted. For a card the job holds whole, E is the whole card, never a
    snapshot of what was free.
@@ -41,7 +40,7 @@ Rulings it follows:
 9. The kernel catches what one reading can't see. MY-59's kill order makes
    Mycelium jobs its first victims.
 10. The change deletes keep's burst and stop-term statistics, the `Contained`
-   flag, the snapshot E for whole cards, and multi-card leases.
+    flag, and the snapshot E for whole cards.
 
 ## 1. One class of bug
 
@@ -121,11 +120,17 @@ rule measures the same split:
 | discrete GPU | host (cgroup `anon+shmem+kernel`; macOS `phys_footprint`) | device (NVML, or DRM fdinfo, for this attempt's processes) |
 | unified GPU | host + device, as one footprint | — |
 
-**One card per job (MY-74).** A job runs on one card or none. Work too big
-for any one card runs where a pool holds it, such as a unified machine.
-Elsewhere it is "too small". Mycelium never shards work across cards, so
-`memory_gb` is simply the one card's device need. The question of per-card
-versus total goes away.
+**Device placement (2026-12-09).** Use the measured device need when
+available, or the declared total `needs.memory_gb` for a first run.
+`min_device_memory_gb` is a hard total device-memory floor.
+Compare that need with compatible cards' capacities on each host.
+Use one card whenever one can hold it, even if that card is busy.
+Otherwise, an opted-in command can use the smallest same-host card set that
+fits an even split, rounded up per card. Unified RAM backs a single GPU.
+A first run holds each assigned discrete card whole. Measured jobs share
+when their reservations fit. Among fits, fill occupied cards first, then
+pick the tightest free fit. Reservations, fences and release cover every
+selected card on one attempt. Rank and R3 decide which backfill can start.
 
 **Shared resident models.** Memory is charged to the process tree that holds
 it. That one rule already gives "the model once, plus each job's increment":
@@ -151,29 +156,19 @@ not a limit: an attempt may use more while the pool has room.
 
 | Source, in order | RAM | Card |
 |---|---|---|
-| learned | the largest clean peak among the last 20 accepted runs of this work on this platform family | the same, for the card |
-| after a failed run that went over E, or a kernel kill | 2 × max(peak, E), capped at this machine's reach; past reach, the machine is too small | the same, capped at the card |
-| first run | the typed size (on a unified machine, host + device), then the family's median first-run peak, then the pool's reach | **the whole card** |
+| learned | the largest clean peak among the last 20 accepted runs of this work on this platform family | the largest balanced device need, measured as the largest assigned card's peak times the number of assigned cards |
+| after a failed run that went over E, or a kernel kill | 2 × max(peak, E), capped at this machine's reach; past reach, the machine is too small | the same, capped at the largest balanced footprint the compatible cards can hold |
+| first run | the typed size (on a unified machine, host + device), then the family's median first-run peak, then the pool's reach | **each assigned card whole** |
 
 An exclusive lease on a unified GPU excludes other GPU work on that device.
 The job still reserves its own RAM E and can share remaining RAM with CPU work.
 
-**A whole card has E equal to the card's capacity.** Admission gives it a
-card that no other Mycelium attempt holds (`SharesDevice`) and checks
-nothing else. Whatever else uses the card is a fact the job meets, as any
-program would. The attempt can never be over E there. This replaces
-"E = the card's reach at grant".
-
-**A first run takes a card whole, and typed hints don't size cards.** This
-costs one run per work per platform family. After that run, a measured peak
-packs the card. MY-74 asks for intelligent packing: a guessed card E that is
-too low fails an allocation mid-load, possibly a co-tenant's. On XPU, faults
-follow work that ends mid-load (#2936). Packing from the second run, on
-measured peaks, fills cards without that risk.
-
-Single-path item 2 (MY-69) reads plain sizes as a first-run floor "for one
-release, then ignored". The model doesn't depend on that window. When it
-closes, the typed step drops out of the table.
+**A whole card has E equal to its capacity.** Admission checks the declared
+device footprint against free memory and requires a card that no other
+Mycelium attempt holds. A job with unknown device need takes an unheld card
+and meets the available memory as any program would. A first run takes this
+exclusive path and teaches measured peaks for later packing. An explicit
+device-exclusivity request uses the same path.
 
 ### 2.4 Reserve and owners' peak
 
@@ -361,7 +356,7 @@ planner, replace the per-bug tests. Each test reads as the rule it encodes.
 | **Over E stops only when short** | The same host. An attempt at 84.39 GiB, over its E of 84, runs on with 17 GiB free above R. A second attempt and an owners' rise take free to R. The worker then stops the over-E attempt at once, with a reason naming the pool, footprint, E, free memory and reserve. The attempt within its E is untouched. The job requeues at double, capped at reach. OS pressure alone holds new starts. An XPU attempt gets SIGTERM and is never killed. | `TestMemoryStopOverExpected`, `TestMemoryReadEveryDetectionPeriod`, scenario "a stop over the expected peak retries the job at double" |
 | **Cards: whole until measured, then packed, never stopped** | Two 32 GiB cards. A first run holds a card whole (E 32 GiB) and peaks at 17.35 GiB. A learned run with E 17.35 GiB shares a card with a second learned run whose E is at most 14.65 GiB, while other work takes the other card. A footprint at the card's capacity stops nothing. A failed run over its card E doubles it. | `TestCardPoolKeepsNothing`; extends `TestFirstRunTakesAnIdleDiscreteCard` |
 | **Owners' peak comes from idle readings only** | An idle machine's owners rise 6 GiB, then fall. An attempt starts, loads and exits, and frees its memory one reading late. P is 6 GiB and never includes the attempt. S = capacity − R − max(owners now, P) − Σc. | the burst halves of the keep tests |
-| **One card per job** | `gpu.devices` with two entries is refused with `gpu_count_unsupported`. Work declaring a 40 GiB device minimum is too large for 32 GiB cards and runs on a unified machine that holds it. | new |
+| **GPU placement** | A 40 GiB model uses one card on a unified host with room, or two 32 GiB cards with sharding enabled. An oversized command without sharding waits with the capacity reason. Ranked work fences both cards together. | `TestGPUPlacement` |
 
 These stay:
 - learn's window-and-doubling test, extended for §2.7;
@@ -417,20 +412,19 @@ one pass.
 5. **A whole card is the card.**
    - `cardNeed` (`v7/plan/route.go:39`) returns the card's capacity for a
      whole route.
-   - `cardFree` checks only sharing for a whole route.
+   - `cardFree` checks sharing and the route's minimum free bytes.
    - **Deletes:** `device.reach` and its computation (`v7/plan/room.go`,
      lines 40 and 109–122).
-6. **One card per job (MY-74).**
-   - `v7/env/variants.go:68` refuses `gpu.devices` with more than one entry,
-     using r6.77's own `gpu_count_unsupported` code. Variants have 0 or 1
-     cards.
-   - **Deletes:**
-     - `cardSets`' k-combinations (`v7/plan/room.go:337`), replaced by a
-       loop over free candidate cards;
-     - `fit`'s multi-card pick;
-     - `release`'s card-set search;
-     - the `× Cards` in `firstRunHost`;
-     - the fold of several cards into one `card` peak in `peaks`.
+6. **Pick the minimum device width.**
+   - `needs.gpu.shardable` opts in a command that can partition work across
+     its assigned cards. Card capacity determines width and live slack
+     determines which card set fits now.
+   - Admission, rank fences, accounting, launch and release use the same
+     device set. Preserve all per-card reservations for the life of the
+     attempt. Learn the balanced need from the largest measured shard.
+   - The single-card admission, alternative and release loops use card sets.
+     Legacy positive counts are accepted for compatibility. A device pin
+     still names one device.
 7. **Over E is a fact of the run.**
    - `peaks` (`v7/worker/attempt.go:849`) sets `OverE` to high-water > E for
      each pool in `Launch.Expected`.
@@ -445,9 +439,8 @@ one pass.
 9. **Docs.**
    - Spec §2.4 item 11 and P5 point to this note.
    - `Cause.Reason` says "reserve" and gives free memory instead of keep.
-   - `docs/jobs.md` and `skills/mycelium/SKILL.md` say one card per job and
-     that a stop never happens while a pool has room. #2935 already removed
-     the two-card form.
+   - `docs/jobs.md` describes declaring GPU needs and sharding support.
+     The embedded consumer skill has a separate editorial update.
 
 Net change: about 200 lines of decision code removed, about 60 added
 (an estimate from the functions named above).
@@ -462,9 +455,9 @@ Five parts fit the model and stay:
   bound the retries.
 - **The stop reason names the pool and the bytes.** It should say
   "reserve" and give free memory.
-- **Typed hints never size a card.** That is right under MY-74's packing;
-  see §2.3.
-- **The skill's single-card and batching guidance** (#2935) is right.
+- **Measured peaks govern packing.** A device declaration determines the
+  first grant's width and requested free memory. A measured run teaches
+  the charge for later grants.
 
 What they get wrong or leave open:
 1. **The RAM stop term stays,** and its stop time includes the reading's
@@ -508,10 +501,11 @@ What they get wrong or leave open:
   in free memory.
 - **Stop time on Macs and the XPU host** is unmeasured. The 0.29 s and
   14 GiB/s figures come from the unified host.
-- **xe faults** (#2936). The engine reset and the TLB timeout followed XPU
-  work that ended mid-load, and their cause is unknown. The P2P-DMA lines
-  appear at every XPU job start, single-card jobs included, so they don't
-  mark the faults.
+- **xe faults** (#2936, #2379). A two-card start followed a SIGKILL of
+  other work, and one card reported a TLB invalidation fence timeout at
+  19:58 ET on December 8. Causality remains open. The P2P-DMA lines appear
+  at every XPU job start, including single-card jobs. A sharded XPU attempt
+  uses the same SIGTERM-only stop path as a single-card attempt.
 - **Machines that are never idle** measure no P. If owners' bursts there
   cause stops, the measured remedy is memory v2's owners' hold (R5), which
   v7 lacks. Add it on that evidence, not before.

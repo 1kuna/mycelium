@@ -122,6 +122,14 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 			fail("start of %s on %s is not admissible at its rank", id, st.Machine)
 			return
 		}
+		if !slices.Equal(r.devices, st.Devices) || st.Whole != r.wholeDev {
+			fail("start of %s uses devices %v (whole %t), want %v (whole %t)", id, st.Devices, st.Whole, r.devices, r.wholeDev)
+		}
+		for pool, bytes := range r.need(r.devices) {
+			if st.Expected[pool] != uint64(bytes) {
+				fail("start of %s charges %d on %s, want %d", id, st.Expected[pool], pool, bytes)
+			}
+		}
 		if noHistory(open) {
 			var first *route
 			for _, x := range open {
@@ -200,9 +208,6 @@ func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any))
 		}
 		if _, ok := st.Expected["ram"]; !ok {
 			fail("start of %s reserves no RAM", st.Job)
-		}
-		if len(st.Devices) > 1 {
-			fail("start of %s uses more than one GPU", st.Job)
 		}
 		for name, e := range st.Expected {
 			pool := m.pools[name]

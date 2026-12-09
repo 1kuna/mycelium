@@ -255,7 +255,7 @@ func (e *estimator) Estimate(job string, work contract.WorkKey, v contract.Varia
 	fam := family(vk, layout)
 	out.PeakHost, out.DeclaredHost = e.peak(work, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard, _ = e.peak(work, fam, "card", cardCeiling(m, v.Target.Platform), contract.WholeCard)
+		out.PeakCard, _ = e.peak(work, fam, "card", deviceReach(m, v), contract.WholeCard)
 	}
 	return out
 }
@@ -327,19 +327,31 @@ func (e *estimator) peak(work contract.WorkKey, fam, pool string, reach, typed u
 
 func firstRunHost(v contract.Variant, layout string) uint64 {
 	if layout == "unified" && v.Cards > 0 {
-		return v.FirstRunHost + v.FirstRunDevice
+		device := max(v.FirstRunDevice, v.MinDeviceBytes)
+		return v.FirstRunHost + min(device, ^uint64(0)-v.FirstRunHost)
 	}
 	return v.FirstRunHost
 }
 
-func cardCeiling(m contract.MachineView, platform string) uint64 {
-	var c uint64
+// deviceReach caps a failed estimate at the largest balanced footprint the
+// variant could get on this machine, even if its previous run used one card.
+func deviceReach(m contract.MachineView, v contract.Variant) uint64 {
+	var capacities []uint64
 	for _, d := range m.Inventory.Devices {
-		if d.Platform == platform {
-			c = max(c, d.MemoryBytes)
+		if d.Platform == v.Target.Platform && !d.Unified {
+			capacities = append(capacities, d.MemoryBytes)
 		}
 	}
-	return c
+	slices.Sort(capacities)
+	var reach uint64
+	for i, capacity := range slices.Backward(capacities) {
+		width := uint64(len(capacities) - i)
+		reach = max(reach, min(capacity, ^uint64(0)/width)*width)
+		if !v.Shardable {
+			break
+		}
+	}
+	return reach
 }
 
 // poolCeiling is memory v2's reach: the pool's slack with no attempts running: available

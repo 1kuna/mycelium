@@ -248,13 +248,14 @@ func (p *platform) UnmarshalYAML(n *yaml.Node) error {
 // gpuSelection marshals count before devices: r6.77 writes it as a map,
 // whose keys encoding/json sorts.
 type gpuSelection struct {
-	Count   *int     `json:"count,omitempty" yaml:"count,omitempty"`
-	Devices []string `json:"devices,omitempty" yaml:"devices,omitempty"`
+	Count     *int     `json:"count,omitempty" yaml:"count,omitempty"`
+	Devices   []string `json:"devices,omitempty" yaml:"devices,omitempty"`
+	Shardable bool     `json:"shardable,omitempty" yaml:"shardable,omitempty"`
 }
 
-// UnmarshalYAML takes an integer count and a list of device IDs, nothing else.
+// UnmarshalYAML accepts the GPU capability and optional device pin.
 func (g *gpuSelection) UnmarshalYAML(n *yaml.Node) error {
-	bad := &contract.APIError{Status: 400, Code: "gpu_selector_invalid", Message: "needs.gpu takes an integer count and a list of device IDs"}
+	bad := &contract.APIError{Status: 400, Code: "gpu_selector_invalid", Message: "needs.gpu takes a boolean shardable, an integer legacy count, and device IDs"}
 	if n.Kind != yaml.MappingNode {
 		return bad
 	}
@@ -273,6 +274,10 @@ func (g *gpuSelection) UnmarshalYAML(n *yaml.Node) error {
 				return bad
 			}
 			v.Count = &c
+		case "shardable":
+			if item.Tag != "!!bool" || item.Decode(&v.Shardable) != nil {
+				return bad
+			}
 		case "devices":
 			if item.Kind != yaml.SequenceNode {
 				return bad

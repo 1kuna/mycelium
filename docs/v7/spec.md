@@ -255,13 +255,13 @@ built whole. What package `plan` must do:
    after the machine's next fresh check-in raises a health alert.
 10. **Preparation is part of the attempt.** A route that needs an environment
     build, qualification check or input staging starts as an attempt whose
-    first phases are `staging` and `preparing`; setup holds only its card
+    first phases are `staging` and `preparing`; setup holds its assigned cards
     unless its recipe asks for the host (#2832). A build that fails on one
     machine lowers that route's success; when every compatible builder fails
     deterministically, the job fails with one finding and one action.
 11. **Memory** follows the [v7 memory model](memory-model.md), applying
     memory v2 (MY-60) with one ruled RAM reserve, measured owners' peak,
-    and one card per job (MY-74). Each attempt has an expected peak E in
+    and memory-based card placement ([December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09)). Each attempt has an expected peak E in
     each pool it uses. The planner applies R1–R3 and the queue's RAM move.
     The worker applies the immediate short-RAM stop. Learning applies R5.
     CPU is charged measured cores (MY-61).
@@ -316,8 +316,8 @@ maintenance:
   current attempt) keeps running and the other stops.
 - **One machine, one worker**: one host ID, one session, one CPU and RAM
   ledger; a second inventory-bearing worker on the same machine is refused. A
-  multi-GPU host assigns one card to each GPU job and packs measured jobs
-  together when their reservations fit.
+  multi-GPU host packs measured jobs whose reservations fit on one card and
+  shards larger, shard-capable commands across the smallest fitting card set.
 - **Maintenance**: `myce host off|on HOST [DEVICE]`, `--stop`, and
   `myce host status --wait` (succeeds only when fresh reports show no known
   work or cleanup left). Survives restart.
@@ -525,7 +525,8 @@ status codes and error codes. Specifics a writer can miss:
 - Validation refusals keep their r6.77 codes for the cases the skill and docs
   name: `checkpoint_policy_unsupported`, `job_worker_data_unsupported`,
   `job_platform_invalid`, `job_placement_invalid`, `job_execution_invalid`,
-  `no_qualified_target` (with `require_target`), `gpu_count_unsupported`.
+  and `no_qualified_target` (with `require_target`). Shard-capable commands
+  opt in with `needs.gpu.shardable`.
 
 ### 3.4 Results and file retrieval
 

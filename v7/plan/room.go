@@ -2,6 +2,7 @@ package plan
 
 import (
 	"cmp"
+	"iter"
 	"math"
 	"slices"
 	"time"
@@ -301,15 +302,68 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 			return nil, false
 		}
 	}
-	if r.v.Cards == 0 {
+	if r.width == 0 {
 		return nil, true
 	}
+	cards := m.freeCards(r, g)
+	if len(cards) < r.width {
+		return nil, false
+	}
+	return cardIDs(cards[:r.width]), true
+}
+
+func cardIDs(cards []*device) []string {
+	ids := make([]string, len(cards))
+	for i, d := range cards {
+		ids[i] = d.d.ID
+	}
+	// Keep logical device numbering stable across sampling and packing choices.
+	slices.Sort(ids)
+	return ids
+}
+
+// freeCards orders fitting cards to preserve whole cards for future work.
+// Among equally occupied cards, use the smallest free slice that fits.
+func (m *machine) freeCards(r *route, g gone) []*device {
+	var cards []*device
 	for _, d := range r.cands {
 		if m.cardFree(d, r, g) {
-			return []string{d.d.ID}, true
+			cards = append(cards, d)
 		}
 	}
-	return nil, false
+	if len(cards) > 1 && !r.wholeDev {
+		used := func(d *device) bool {
+			return slices.ContainsFunc(m.holders, func(h *holder) bool {
+				return (g == nil || !g(h)) && slices.Contains(h.devices, d.d.ID)
+			})
+		}
+		slices.SortStableFunc(cards, func(a, b *device) int {
+			return cmp.Or(compareBool(!used(a), !used(b)), cmp.Compare(m.slack(a.d.ID, g), m.slack(b.d.ID, g)))
+		})
+	}
+	return cards
+}
+
+// cardSets tries alternative sets when a rank fence or a release decision
+// distinguishes the otherwise interchangeable fitting cards.
+func cardSets(cards []*device, width int) iter.Seq[[]*device] {
+	return func(yield func([]*device) bool) {
+		set := make([]*device, width)
+		var walk func(int, int) bool
+		walk = func(from, chosen int) bool {
+			if chosen == width {
+				return yield(set)
+			}
+			for i := from; i <= len(cards)-(width-chosen); i++ {
+				set[chosen] = cards[i]
+				if !walk(i+1, chosen+1) {
+					return false
+				}
+			}
+			return true
+		}
+		walk(0, 0)
+	}
 }
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
@@ -318,7 +372,7 @@ func (m *machine) cardFree(d *device, r *route, g gone) bool {
 			return false
 		}
 	}
-	return d.d.Unified || d.pool != nil && (r.wholeDev || m.slack(d.d.ID, g) >= r.cardNeed(d))
+	return d.d.Unified || d.pool != nil && m.slack(d.d.ID, g) >= r.card
 }
 
 // earliest is R3's t*: the first time S, plus the commitments of attempts
@@ -390,13 +444,13 @@ func (m *machine) unhold(h *holder) {
 }
 
 // release is the set of hs whose release beside what g already marks makes
-// r fit, over each card r can use: holders on the other cards stay
-// unless r is short of the host room they free. Between cards it takes
+// r fit, over each viable card set: holders on the other cards stay
+// unless r is short of the host room they free. Between sets it takes
 // the one whose most important holder is in the least important tier (MY-30:
 // never a higher tier when lower ones free the room), then the fewest, then
 // the one earliest in hs's order.
 func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
-	if r.v.Cards == 0 {
+	if r.width == 0 {
 		return m.releaseOn(r, g, hs)
 	}
 	pos := make(map[*holder]int, len(hs))
@@ -410,11 +464,8 @@ func (m *machine) release(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	var best []*holder
 	found := false
 	on := *r
-	for _, d := range r.cands {
-		if !m.cardFree(d, r, all) {
-			continue
-		}
-		on.cands = []*device{d}
+	for set := range cardSets(m.freeCards(r, all), r.width) {
+		on.cands = set
 		got, ok := m.releaseOn(&on, g, hs)
 		if ok && (!found || cmp.Or(cmp.Compare(top(best), top(got)), cmp.Compare(len(got), len(best)),
 			slices.CompareFunc(got, best, func(a, b *holder) int { return pos[a] - pos[b] })) < 0) {

@@ -2,6 +2,7 @@ package plan
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -17,7 +18,8 @@ type route struct {
 	v         *contract.Variant
 	est       contract.Estimate
 	host      int64 // E on RAM
-	card      int64 // E per card
+	card      int64 // minimum free bytes per discrete card
+	width     int   // number of devices selected on this host
 	cores     float64
 	scratch   int64
 	wholeDev  bool
@@ -101,12 +103,13 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	r.scratch = clampBytes(v.MinScratch)
 	r.wholeHost = v.Exclusive && v.Cards == 0
 	r.wholeDev = v.Cards > 0 && (v.Exclusive || r.est.PeakCard == contract.WholeCard)
-	if !r.wholeDev {
-		r.card = clampBytes(r.est.PeakCard)
-	}
 	switch ram := m.pools["ram"]; {
 	case ram != nil && r.host > ram.ceil:
 		r.ruled = "too small for its expected peak"
+		if m.unified && v.Cards > 0 {
+			r.ruled = fmt.Sprintf("one %s card uses unified RAM: needs %s, %s available after reserve and owners' use",
+				v.Target.Platform, gib(r.host), gib(ram.ceil))
+		}
 	case r.cores > float64(m.v.Inventory.LogicalCPUs):
 		r.ruled = "too few cores"
 	case r.scratch > m.diskCeil:
@@ -115,39 +118,42 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled != "" {
 		return r
 	}
-	var off string
 	if v.Cards > 0 {
+		if r.ruled = r.sizeDevices(); r.ruled != "" {
+			return r
+		}
+		var off string
 		live := 0
-		for _, d := range m.devices {
-			if d.d.Platform != v.Target.Platform || d.d.MemoryBytes < v.MinDeviceBytes || (j.v.PinDevice != "" && d.d.ID != j.v.PinDevice) ||
-				!r.wholeDev && !d.d.Unified && d.ceil < r.card {
-				continue
-			}
-			r.cands = append(r.cands, d)
+		for _, d := range r.cands {
 			if d.off == "" {
 				live++
 			} else if off == "" {
 				off = d.off
 			}
 		}
-		if len(r.cands) == 0 {
-			r.ruled = "no card can meet its device requirements"
-			return r
-		}
-		if live == 0 {
-			b := p.reason(contract.ReasonMachineOff, m.v.ID, nil, off)
+		if live < r.width {
+			b := p.reason(contract.ReasonMachineOff, m.v.ID, nil, r.placement(nil)+" needs more available cards: "+off)
 			r.block = &b
-		}
-		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" })
-		if live > 0 && !slices.ContainsFunc(r.cands, func(d *device) bool { return d.d.Unified || d.pool != nil }) {
-			by := p.soon(m)
-			b := p.reason(contract.ReasonMachineSilent, m.v.ID, &by, "no memory reading")
-			r.block = &b
+		} else {
+			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.off != "" || !d.d.Unified && d.pool == nil })
+			if len(r.cands) < r.width {
+				by := p.soon(m)
+				b := p.reason(contract.ReasonMachineSilent, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
+				r.block = &b
+			}
 		}
 		r.cands = m.uncontestedFirst(j, r.cands)
 	}
 	if m.block != nil {
 		r.block = m.block
+		if placement := r.placement(nil); placement != "" {
+			block := *m.block
+			block.Detail = placement
+			if m.block.Detail != "" {
+				block.Detail += ". " + m.block.Detail
+			}
+			r.block = &block
+		}
 	}
 	if r.block != nil {
 		return r
@@ -166,6 +172,9 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 		cards, reach := m.fit(r, every)
 		if !reach {
 			b := p.reason(contract.ReasonOwnerBusy, m.v.ID, nil, "other programs on the machine use the room it needs")
+			if placement := r.placement(nil); placement != "" {
+				b.Detail = placement + ". " + b.Detail
+			}
 			r.block = &b
 			return r
 		}
@@ -175,24 +184,66 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	return r
 }
 
+// sizeDevices determines the viable width and physical candidates before
+// looking at free room, off switches, or sample freshness.
+func (r *route) sizeDevices() string {
+	v, m := r.v, r.m
+	var capacities []uint64
+	var largest uint64
+	for _, d := range m.devices {
+		if d.d.Platform != v.Target.Platform || r.j.v.PinDevice != "" && d.d.ID != r.j.v.PinDevice {
+			continue
+		}
+		r.cands = append(r.cands, d)
+		capacities = append(capacities, d.d.MemoryBytes)
+		largest = max(largest, d.d.MemoryBytes)
+	}
+	if len(capacities) == 0 {
+		return "no compatible " + v.Target.Platform + " card"
+	}
+	total := max(v.MinDeviceBytes, r.est.PeakCard)
+	if r.est.PeakCard == contract.WholeCard {
+		total = max(v.MinDeviceBytes, v.FirstRunDevice)
+	}
+	if m.unified {
+		// The learned and declared footprint is in RAM, not a device pool.
+		total = v.MinDeviceBytes
+	}
+	shardable := v.Shardable && !m.unified
+	width, share := contract.DeviceWidth(capacities, total, shardable)
+	if width == 0 {
+		why := fmt.Sprintf("%s device memory exceeds the largest compatible %s card (%s)",
+			gib(clampBytes(total)), v.Target.Platform, gib(clampBytes(largest)))
+		switch {
+		case m.unified:
+			return why + "; this host has one unified GPU"
+		case !v.Shardable:
+			return why + "; the command does not support sharding"
+		case r.j.v.PinDevice != "":
+			return why + "; the job pins one card"
+		default:
+			return why + "; too few compatible cards can hold an even split on one host"
+		}
+	}
+	r.width, r.card = width, clampBytes(share)
+	r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return d.d.MemoryBytes < share })
+	return ""
+}
+
 // fenceOf is the first higher-ranked head's fence that refuses r. Before it
-// is refused, r tries every other card it can hold at its start, and
-// takes the first every fence admits (MY-70): a card no head needs serves it
-// as well as one a head is due to get.
+// is refused, r tries every other card set it can hold at its start and
+// takes the first every fence admits (MY-70).
 func (p *pass) fenceOf(r *route, g gone) *fence {
 	m := r.m
 	start := r.startOr(p.soon(m))
 	first := r.refusingFence(start)
-	if first == nil || r.v.Cards == 0 {
+	if first == nil || r.width == 0 {
 		return first
 	}
 	tried := r.devices
-	for _, d := range r.cands {
-		if slices.Contains(tried, d.d.ID) || !m.cardFree(d, r, g) {
-			continue
-		}
-		r.devices = []string{d.d.ID}
-		if r.refusingFence(start) == nil {
+	for set := range cardSets(m.freeCards(r, g), r.width) {
+		r.devices = cardIDs(set)
+		if !slices.Equal(r.devices, tried) && r.refusingFence(start) == nil {
 			return nil
 		}
 	}
@@ -285,7 +336,8 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 		SaveTime: contract.Unknown, PeakHost: v.FirstRunHost}
 	switch {
 	case m.unified && v.Cards > 0:
-		e.PeakHost += v.FirstRunDevice
+		device := max(v.FirstRunDevice, v.MinDeviceBytes)
+		e.PeakHost += min(device, ^uint64(0)-e.PeakHost)
 	case v.Cards > 0:
 		e.PeakCard = contract.WholeCard
 	}

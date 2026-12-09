@@ -901,19 +901,34 @@ func (w *worker) setPhase(a *attempt, p contract.AttemptPhase) {
 	w.poke()
 }
 
-// peaks reports the high-water on the RAM pool and the assigned card.
+// peaks keeps the RAM peak and the balanced device need for learning. Each
+// card is still measured and charged individually. The largest high-water
+// times the card count preserves enough space for the largest shard when
+// admitting a future balanced split.
 func peaks(r contract.AttemptReading, expected map[string]uint64) map[string]contract.PoolPeak {
 	out := map[string]contract.PoolPeak{}
+	var card contract.PoolPeak
+	var cards, seen uint64
 	for pool, e := range expected {
-		bytes, seen := r.HighWater[pool]
-		if !seen {
+		bytes, ok := r.HighWater[pool]
+		if pool == "ram" {
+			if ok {
+				out[pool] = contract.PoolPeak{Bytes: bytes, Expected: e, Clean: r.Clean, OverE: bytes > e}
+			}
 			continue
 		}
-		name := "card"
-		if pool == "ram" {
-			name = "ram"
+		cards++
+		card.Expected += min(e, ^uint64(0)-card.Expected)
+		if ok {
+			card.Bytes = max(card.Bytes, bytes)
+			card.OverE = card.OverE || bytes > e
+			seen++
 		}
-		out[name] = contract.PoolPeak{Bytes: bytes, Expected: e, Clean: r.Clean, OverE: bytes > e}
+	}
+	if seen > 0 {
+		card.Bytes = min(card.Bytes, ^uint64(0)/cards) * cards
+		card.Clean = r.Clean && seen == cards
+		out["card"] = card
 	}
 	return out
 }

@@ -793,14 +793,18 @@ func TestOutputFaultsNameWhoseFault(t *testing.T) {
 // A stale directive ends the tree through the stop path and preserves the
 // local files once it exits, sending no result. A plain tree is killed at once;
 // an XPU tree, returning after a partition, is asked to stop and drains
-// cooperatively, never killed, and holds its card until it exits.
+// cooperatively, never killed, and holds both of its cards until it exits.
 func TestStaleStopsAndPreserves(t *testing.T) {
 	for _, xpu := range []bool{false, true} {
 		t.Run(fmt.Sprint("xpu=", xpu), func(t *testing.T) {
 			h := newHarness(t)
+			h.w.mu.Lock()
+			h.w.inventory.Devices = append(h.w.inventory.Devices, contract.Device{ID: "fake:1", Platform: "fake", Selector: "1"})
+			h.w.mu.Unlock()
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 				if xpu {
-					l.Variant.Target.Platform, l.Variant.Cards, l.Devices = "xpu", 1, []string{"fake:0"}
+					l.Variant.Target.Platform, l.Variant.Cards, l.Devices = "xpu", 1, []string{"fake:0", "fake:1"}
+					l.WholeDevices = true
 				}
 			})}})
 			h.cycle()
@@ -817,12 +821,14 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 				if term != 1 || killed != 0 {
 					t.Fatalf("stale XPU tree: terminate %d kill %d", term, killed)
 				}
-				ref2 := contract.AttemptRef{Job: "job-2", Attempt: 1}
-				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref2, func(l *contract.Launch) {
-					l.Variant.Target.Platform, l.Variant.Cards, l.Devices, l.WholeDevices = "xpu", 1, []string{"fake:0"}, true
-				})}})
-				h.cycle()
-				h.until(h.phase(ref2, contract.PhaseRefused), false)
+				for i, device := range []string{"fake:0", "fake:1"} {
+					ref := contract.AttemptRef{Job: fmt.Sprintf("job-%d", i+2), Attempt: 1}
+					h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, func(l *contract.Launch) {
+						l.Variant.Target.Platform, l.Variant.Cards, l.Devices, l.WholeDevices = "xpu", 1, []string{device}, true
+					})}})
+					h.cycle()
+					h.until(h.phase(ref, contract.PhaseRefused), false)
+				}
 				h.clock.Advance(time.Hour) // no grace ends a cooperative stop
 				time.Sleep(20 * time.Millisecond)
 				if _, killed, _, _ := p.state(); killed != 0 {
@@ -1364,6 +1370,18 @@ func TestCheckinsCarryOnlyTheToolsJobsName(t *testing.T) {
 	h.cycle() // the worker answers
 	if inv := h.api.last().Inventory; inv == nil || !slices.Equal(inv.Tools, []string{"myce-no-such-tool", "sh"}) {
 		t.Fatalf("a tool installed later: %+v", inv)
+	}
+}
+
+func TestShardPeaks(t *testing.T) {
+	expected := map[string]uint64{"ram": 8, "xpu:0": 18, "xpu:1": 18}
+	r := contract.AttemptReading{HighWater: map[string]uint64{"ram": 6, "xpu:0": 19, "xpu:1": 15}, Clean: true}
+	if got := peaks(r, expected)["card"]; got.Bytes != 38 || got.Expected != 36 || !got.OverE || !got.Clean {
+		t.Fatalf("balanced peak: %+v", got)
+	}
+	delete(r.HighWater, "xpu:1")
+	if got := peaks(r, expected)["card"]; got.Clean {
+		t.Fatalf("learned a clean peak from an incomplete shard reading: %+v", got)
 	}
 }
 
