@@ -321,6 +321,7 @@ type fakeProber struct {
 
 	mu     sync.Mutex
 	sample contract.Sample
+	gate   chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
 }
 
 func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
@@ -331,7 +332,17 @@ func (p *fakeProber) Inventory(context.Context) (contract.Inventory, error) {
 	}, nil
 }
 
-func (p *fakeProber) Sample(context.Context, []contract.Process) (contract.Sample, error) {
+func (p *fakeProber) Sample(ctx context.Context, _ []contract.Process) (contract.Sample, error) {
+	p.mu.Lock()
+	gate := p.gate
+	p.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return contract.Sample{}, ctx.Err()
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sample
@@ -495,6 +506,23 @@ func newHarness(t *testing.T) *harness {
 
 // boot starts a worker process over the harness's state root.
 func (h *harness) boot() {
+	w, err := newWorker(h.config())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if h.environ != nil {
+		w.environ = h.environ
+	}
+	h.ctx, h.stop = context.WithCancel(context.Background())
+	h.t.Cleanup(func() { h.stop(); w.wg.Wait() })
+	if err := w.start(h.ctx); err != nil {
+		h.t.Fatal(err)
+	}
+	h.w = w
+}
+
+// config is the worker config over the harness's fakes.
+func (h *harness) config() Config {
 	cfg := Config{
 		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root},
 		API:      h.api,
@@ -517,19 +545,7 @@ func (h *harness) boot() {
 	if h.collect != nil {
 		cfg.Collect = h.collect
 	}
-	w, err := newWorker(cfg)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	if h.environ != nil {
-		w.environ = h.environ
-	}
-	h.ctx, h.stop = context.WithCancel(context.Background())
-	h.t.Cleanup(func() { h.stop(); w.wg.Wait() })
-	if err := w.start(h.ctx); err != nil {
-		h.t.Fatal(err)
-	}
-	h.w = w
+	return cfg
 }
 
 // restart ends this worker process as a service restart would, leaving
@@ -540,7 +556,12 @@ func (h *harness) restart() {
 	h.boot()
 }
 
-func (h *harness) cycle() { h.w.cycle(h.ctx) }
+// cycle is one sample, then one check-in carrying it: the sampler and the
+// check-in loop in step.
+func (h *harness) cycle() {
+	h.w.observe(h.ctx)
+	h.w.cycle(h.ctx)
+}
 
 func (h *harness) report(ref contract.AttemptRef) (contract.AttemptReport, bool) {
 	for _, r := range h.api.last().Attempts {

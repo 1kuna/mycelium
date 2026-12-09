@@ -978,6 +978,9 @@ contract refusals.
 
 **Functionality.** One loop per machine: probe inventory, check in every
 `Period` and on change, carry out directives exactly once per `AttemptRef`.
+A sampler beside the loop reads the machine every `Period` and on each host
+signal; each check-in carries the newest finished sample, so a probe that
+blocks (a driver busy with a large allocation) never silences the machine.
 Launch path: stage inputs → prepare the environment (and check, when asked)
 → build the job environment (§3.6 and the secret rules) → `Runner.Start` the
 command and sidecars (readiness, ports) → stream logs in batches → on exit
