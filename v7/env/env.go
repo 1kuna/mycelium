@@ -783,9 +783,12 @@ func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 	return true
 }
 
-// Entries lists complete environments and unfinished builds for the sweep.
+// Entries lists complete environments, unfinished builds and uv downloads for the sweep.
 func (c *Cache) Entries() []contract.CacheEntry {
 	var out []contract.CacheEntry
+	if downloads, ok := c.uvDownloads(); ok {
+		out = append(out, downloads)
+	}
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
@@ -814,7 +817,10 @@ func (c *Cache) Entries() []contract.CacheEntry {
 
 // Remove evicts one environment that nothing holds. Its checks go with it,
 // so the next use rebuilds and requalifies.
-func (c *Cache) Remove(_ context.Context, key string) error {
+func (c *Cache) Remove(ctx context.Context, key string) error {
+	if key == uvDownloadsKey {
+		return c.removeUVDownloads(ctx)
+	}
 	if !filepath.IsLocal(key) || filepath.Base(key) != key || strings.HasPrefix(key, ".") {
 		return errors.New("invalid environment cache key")
 	}
