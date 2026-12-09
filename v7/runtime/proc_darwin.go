@@ -160,6 +160,9 @@ func sameProcess(pid int, birth string) (bool, error) {
 	return err == nil && u.birth() == birth, err
 }
 
+// ReapInheritedChildren is currently only needed on Linux.
+func ReapInheritedChildren() error { return nil }
+
 // waitExit blocks until the process with this birth identity exits. It need
 // not be our child (an adopted supervisor).
 func waitExit(pid int, birth string) error {
