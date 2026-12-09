@@ -169,8 +169,15 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 		t.Fatal("built environment not ready")
 	}
 	entries := c.Entries()
-	if len(entries) != 1 || entries[0].Bytes == 0 || entries[0].InUse {
+	i := slices.IndexFunc(entries, func(e contract.CacheEntry) bool { return e.Key == act.Key })
+	if i < 0 || entries[i].Bytes == 0 || entries[i].InUse {
 		t.Fatalf("entries %+v", entries)
+	}
+	if err := c.Remove(t.Context(), uvDownloadsKey); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(t, src, filepath.Join(act.Dir, "venv", "bin", "fixture")); got != "42" {
+		t.Fatalf("wrapper output after reclaiming downloads = %q, want 42", got)
 	}
 	if err := c.Remove(t.Context(), act.Key); err != nil {
 		t.Fatal(err)
