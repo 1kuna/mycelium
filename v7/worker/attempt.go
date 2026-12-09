@@ -65,7 +65,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		ref:      l.Ref,
 		launch:   l,
 		dirs:     rec.Dirs,
-		xpu:      l.Variant.Target.Platform == "xpu" && l.Variant.Cards > 0,
+		xpu:      l.Variant.Target.Platform == "xpu",
 		exited:   make(chan struct{}),
 		released: make(chan struct{}),
 		rec:      rec,

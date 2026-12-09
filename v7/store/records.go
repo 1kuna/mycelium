@@ -24,7 +24,8 @@ type Job struct {
 	Fingerprint  string            `json:"fingerprint,omitempty"`
 	Notify       string            `json:"notify,omitempty"` // completion target (--notify)
 
-	Attempt         int       `json:"attempt"` // current (latest granted) attempt
+	Attempt         int       `json:"attempt"`                // current attempt
+	LastGranted     int       `json:"last_granted,omitempty"` // previous high-water if custody returned to an earlier attempt
 	Starts          int       `json:"starts"`
 	Losses          int       `json:"losses"`
 	InfraRetries    int       `json:"infrastructure_retries"`
@@ -133,6 +134,7 @@ type Attempt struct {
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
+	LossReconciled    bool                         `json:"loss_reconciled,omitempty"` // release verified after a legacy silence-based loss
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`

@@ -427,9 +427,10 @@ or to stop and requeue; `--now` stops everything. Workers pull jobs, so no
 per-machine waiting list needs cleaning up.
 
 **Sudden loss** (unplugged, asleep without notice, network drop). After a measured
-check-in allowance with no contact, the queue marks the machine gone and requeues
-its work: saving jobs resume from their last save, others start over. Queue delay
-alone never counts as loss. Experiments and deadline jobs fail after three
+check-in allowance with no contact, the queue stops assigning the machine work.
+Existing grants stay with that worker until it reports their fate. If it confirms
+the tree is gone without a result, saving jobs resume from their last save and
+others start over. Experiments and deadline jobs fail after three
 counted infrastructure losses; production requeues at most twice, then fails
 with `infrastructure_retries_exhausted`. Planned stops count toward neither.
 See [adaptive worker loss](status.md#queue-restart-grace)
@@ -439,8 +440,9 @@ and [retries and start windows](scheduling.md).
 is never treated as release.
 
 - The queue's database is fully on disk before it confirms anything. After a
-  restart it waits for workers to report before requeueing what nobody reported.
-- A restarted worker cleans up leftover job processes before reporting in.
+  restart, a worker's silence leaves its attempt custody intact.
+- A restarted worker adopts its trees. It reports unresolved custody when it
+  cannot adopt a tree or verify that it exited.
 - A worker that loses the network keeps running its jobs, keeps their logs and
   results, starts nothing new and sends everything on reconnect.
 - If most workers go quiet at once, the queue treats it as a network problem and

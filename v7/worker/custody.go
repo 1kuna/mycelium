@@ -241,6 +241,16 @@ func (w *worker) recover(ctx context.Context) error {
 			if err := w.preserveAttempt(rec.Dirs.Root, "tree could not be adopted; custody retained"); err != nil {
 				log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
 			}
+			// An omitted report proves release to the queue. Keep reporting
+			// this record unless the runtime can prove the whole tree is gone.
+			if runner, ok := w.cfg.Runner.(interface{ Exited(contract.Custody) bool }); ok && runner.Exited(*rec.Custody) {
+				holds[rec.Ref]()
+				continue
+			}
+			w.prevSession = rec.Session
+			a := w.newAttempt(rec.Launch, rec)
+			a.phase = contract.PhaseRecovering
+			w.attempts[rec.Ref] = a
 			continue
 		}
 		w.prevSession = rec.Session
@@ -258,6 +268,7 @@ func (w *worker) recover(ctx context.Context) error {
 		} else {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
+			log.Printf("worker: %v: adopted attempt custody (leader %d)", a.ref, custody.Leader)
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			// A tree frozen for an owner who has since left would stay stopped:
 			// thaw it, and the next sample freezes it again if they are here.

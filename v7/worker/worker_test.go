@@ -440,14 +440,14 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	if h.api.last().PreviousSession != old {
 		t.Fatal("previous_session dropped while custody still named it")
 	}
-	if recs, err := readRecords(h.root); err != nil || len(recs) != 2 || recs[0].Session != h.w.session || recs[1].Session != old {
+	if recs, err := readRecords(h.root); err != nil || len(recs) != 2 || recs[0].Session != h.w.session || recs[1].Session != h.w.session {
 		t.Fatalf("custody after rebind: %+v %v", recs, err)
 	}
 	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseRunning || !r.Started {
 		t.Fatalf("adopted attempt: %+v", r)
 	}
-	if _, ok := h.report(ref2); ok {
-		t.Fatal("a dead tree was reported")
+	if r, ok := h.report(ref2); !ok || r.Phase != contract.PhaseRecovering {
+		t.Fatalf("unverified custody report = %+v", r)
 	}
 	if _, err := os.Stat(deadDirs.Root); err != nil {
 		t.Fatal("unverified attempt was removed")

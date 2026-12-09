@@ -840,7 +840,7 @@ type Config struct {
 	Learn         func(obs []contract.Observation, now time.Time) contract.Estimator
 	Variants      contract.VariantCompiler
 	FileRetention time.Duration // default 72h; 0 keeps everything
-	RestartGrace  time.Duration // wait for reports before requeueing after a restart
+	RestartGrace  time.Duration // wait for reports before marking workers silent after a restart
 }
 
 func Open(cfg Config) (*Queue, error)
@@ -862,13 +862,13 @@ transactions, no JSON blob of the whole state.
   success); a different spec gives `submission_key_conflict`; cancel by key
   before submit reserves the key; cancelling a running job stays `pending`
   until the worker's exact release, then `confirmed`; pause/resume revision
-  checks; loss after the measured allowance requeues from the last accepted
-  save with the right counter; production fails after two infrastructure
+  checks; silence past the measured allowance preserves custody; confirmed
+  loss requeues from the last accepted save with the right counter; production fails after two infrastructure
   requeues; planned stops charge nothing; `give_up_at` and `start_by` fail
   visibly; a dependency becomes ready on its piece's acceptance; stale
   results, checkpoints and logs are refused.
 - Restart: stop the process mid-flight (fake clock), reopen; nothing requeues
-  before the restart grace or a report; keyed replay after restart.
+  without custody evidence from the worker; keyed replay after restart.
 - Lock: a `Blobs` fake that blocks in `Stat` never blocks another machine's
   check-in.
 - Clock lint: no `time.Now`, `Sleep`, `After` or `Tick` in `core` or `store`.
