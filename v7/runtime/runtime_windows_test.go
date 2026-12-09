@@ -70,7 +70,7 @@ func TestWindowsAttempt(t *testing.T) {
 	if got := p.Custody(); got != custody || r.Exited(got) {
 		t.Fatalf("missing live custody: %+v", got)
 	}
-	waitForTestPath(t, filepath.Join(d.Work, "ready"), p)
+	waitForTestPath(t, filepath.Join(d.Work, "ready"), p, &logs)
 	reading, err := p.Reading()
 	if err != nil || reading.Footprint["ram"] == 0 {
 		t.Fatalf("memory reading %+v, %v", reading, err)
@@ -101,7 +101,7 @@ func TestWindowsAttempt(t *testing.T) {
 	}
 }
 
-func waitForTestPath(t *testing.T, path string, p contract.Process) {
+func waitForTestPath(t *testing.T, path string, p contract.Process, logs *bytes.Buffer) {
 	t.Helper()
 	deadline := time.NewTimer(15 * time.Second)
 	defer deadline.Stop()
@@ -110,8 +110,8 @@ func waitForTestPath(t *testing.T, path string, p contract.Process) {
 	done := p.Done()
 	for {
 		select {
-		case <-done:
-			t.Fatal("process exited before it was ready")
+		case exit := <-done:
+			t.Fatalf("process exited before it was ready: %+v, logs %s", exit, logs)
 		case <-deadline.C:
 			t.Fatal("process did not become ready")
 		case <-ticks.C:
