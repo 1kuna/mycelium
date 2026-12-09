@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# One-time fleet cutover from r6.77 to v7, and its rollback (docs/v7/cutover.md).
+# One-time fleet cutover from r6.77 to v7, with finalization (docs/v7/cutover.md).
 #
 #   scripts/v7-cutover.sh CONFIG PHASE
 #
 # PHASE, in order: build preflight drain stop export install verify
-# (or: all, which runs drain..verify after a passing preflight), and rollback.
+# (or: all, which runs drain..verify after a passing preflight), then finalize-check and finalize.
 # CONFIG is a private shell file (never commit it); see docs/v7/cutover.md.
 # The script runs on the operator's machine and reaches each host through the
 # shell prefix the config gives it. It never prints the fleet token: v7's
 # installer reads the legacy credential files by path.
 set -euo pipefail
 
-usage() { echo "usage: $0 CONFIG build|preflight|drain|stop|export|install|verify|all|rollback" >&2; exit 64; }
+usage() { echo "usage: $0 CONFIG build|preflight|drain|stop|export|install|verify|all|finalize-check|finalize" >&2; exit 64; }
 [ $# -eq 2 ] || usage
 CONFIG=$1 PHASE=$2
 # shellcheck disable=SC1090
@@ -69,20 +69,6 @@ svc_stop() {
 	n=0
 	while pgrep -f "$M/$1/myce (service|join|queue)" >/dev/null 2>&1; do
 		n=$((n + 1)); [ $n -lt 120 ] || { echo "the $1 service did not stop" >&2; return 1; }
-		sleep 1
-	done
-}
-# end_attempts ROLE: v7 attempts outlive their worker by design (the unit
-# keeps them for the next worker to adopt). A rollback ends them: SIGTERM
-# lets a cooperative job save and exit; no SIGKILL, because killing XPU work
-# can wedge the driver. Their work resumes in r6.77 from r6.77's last
-# accepted checkpoint.
-end_attempts() {
-	pkill -TERM -f "$M/$1/myce __myce_runtime" 2>/dev/null || true
-	n=0
-	while pgrep -f "$M/$1/myce __myce_runtime" >/dev/null 2>&1; do
-		n=$((n + 1))
-		[ $n -lt 900 ] || { echo "v7 attempts still running after 15 minutes: $(pgrep -f "$M/$1/myce __myce_runtime" | tr "\n" " ")" >&2; return 1; }
 		sleep 1
 	done
 }
@@ -149,14 +135,6 @@ if p.get("expected_return"):
 print(" ".join(shlex.quote(x) for x in a))
 PY
 }
-# restore_off ID: put an already-off host back as it was. The stop phase
-# disabled it with its own reason and expected return; one drained before
-# is drained again (r6.77's production check applies only to an enabled host).
-restore_off() {
-	if [ "$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get(sys.argv[2]) or {}).get("mode",""))' "$S/off-context.json" "$1")" = drained ]; then
-		eval "qcli host off \"\$1\" $(off_flags "$1")" >/dev/null
-	fi
-}
 # carried ROLE CONFIG: v7 install flags for the r6.77 settings the installer
 # doesn't derive itself: a worker's personal flag from r6.77's daily_use. The
 # installer carries listeners, NAS, owner reserve, native roots, role and an
@@ -174,10 +152,8 @@ PY
 }
 # r6.77's files the in-place v7 install replaces, kept here for rollback.
 KEEP="config.json myce credentials.json joining.json run.sh"
-# $S/r6.77/ROLE is a role's rollback record. The stop phase creates it
-# before halting the role, so rollback restarts every role the cutover
-# stopped, installed or not. "kept" in it means the copy of r6.77's files
-# is complete; until then install hasn't touched the role's live files.
+# The stop phase creates a record before halting a role. The install phase
+# marks it "kept" once its copy of r6.77's files is complete.
 LIB
 
 host_ids() { # worker host IDs from the r6.77 (or moved-aside) configs
@@ -520,53 +496,25 @@ PY'
 	say "verify passed: every machine checked in and every carried job is present"
 }
 
-phase_rollback() {
-	local h r ts out
-	ts=$(date -u +%Y%m%dT%H%M%SZ)
-	say "rollback: stopping v7 everywhere"
+phase_finalize() {
+	local h mode=$1 source role host_roles
+	source=$(cat "$SRC/v7/cutover/finalize.py")
 	for h in $HOSTS; do
-		case " $(roles "$h") " in *" worker "*) on "$h" 'if [ -f "$S/r6.77/worker/kept" ]; then svc_stop worker; end_attempts worker; fi' ;; esac
-	done
-	on "$QUEUE" 'if [ -f "$S/r6.77/queue/kept" ]; then svc_stop queue; fi'
-	for h in $QUEUE $(for x in $HOSTS; do [ "$x" = "$QUEUE" ] || echo "$x"; done); do
-		for r in queue worker; do
-			case " $(roles "$h") " in *" $r "*) ;; *) continue ;; esac
-			# The record is retired only once r6.77 runs again, so a rollback
-			# that stops here restarts this role when it is run again.
-			out=$(on "$h" "r=$r ts=$ts"'
-B=$S/r6.77/$r
-[ -d "$B" ] || { echo "nothing owed: no rollback record (never stopped, or already restarted)"; exit 0; }
-svc_stop "$r"
-if [ -f "$B/kept" ]; then
-	for f in $KEEP; do
-		if [ -e "$B/$f" ]; then cp -p "$B/$f" "$M/$r/$f"
-		elif grep -qx "$f" "$B/absent" 2>/dev/null && [ -e "$M/$r/$f" ]; then mv "$M/$r/$f" "$M/$r/$f.v7-rolledback-$ts"; fi
-	done
-	[ ! -f "$B/unit" ] || cp -p "$B/unit" "$(unitfile "$r")"
-	how="restored r6.77 files and restarted"
-else
-	how="restarted (v7 was never installed)"
-fi
-[ ! -e "$M/$r/v7" ] || mv "$M/$r/v7" "$M/$r/v7.rolledback-$ts"
-svc_start "$r"
-svc_up "$r"
-l=$HOME/.local/bin/myce
-if [ "$r" = worker ] && [ -f "$S/cli-link.r6.77" ]; then ln -sfn "$(cat "$S/cli-link.r6.77")" "$l"; fi
-mv "$B" "$B.restored-$ts"
-echo "$how"') || die "rollback of $r on $h did not finish; fix the cause and run rollback again"
-			say "rollback $r on $h: $(printf '%s\n' "$out" | tail -1)"
+		host_roles=$(roles "$h")
+		[ -n "$host_roles" ] || die "no roles for $h"
+		for role in $host_roles; do
+			case $role in queue|worker) ;; *) die "invalid role $role for $h" ;; esac
 		done
+		on "$h" "
+		roles='$host_roles'
+		for r in \$roles; do
+			svc_active \"\$r\" || exit 1
+		done
+		python3 - $mode \$roles <<'FINALIZE_PY'
+$source
+FINALIZE_PY" | tee -a "$LEDGER"
+		say "finalize $h ${mode:-check} passed"
 	done
-	local ids id
-	ids=$(host_ids | tr '\n' ' ')
-	on "$QUEUE" "ids='$ids'"'
-n=0
-until qcli status --json >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt 300 ] || { echo "the r6.77 queue did not answer" >&2; exit 1; }; sleep 1; done
-for id in $ids; do
-	if was_off "$id"; then restore_off "$id"; else qcli host on "$id" >/dev/null; fi
-done
-qcli status'
-	say "rollback complete: r6.77 serves its untouched database; v7 state kept as ROLE/v7.rolledback-$ts"
 }
 
 case $PHASE in
@@ -584,6 +532,7 @@ all)
 	done
 	say "cutover took $(($(date +%s) - t0))s"
 	;;
-rollback) t0=$(date +%s); phase_rollback; say "rollback took $(($(date +%s) - t0))s" ;;
+finalize-check) phase_finalize "" ;;
+finalize) phase_finalize ""; phase_finalize --apply ;;
 *) usage ;;
 esac

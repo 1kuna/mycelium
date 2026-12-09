@@ -1307,7 +1307,7 @@ compressed job records, normalized-state markers). Instead:
 
    It exports every non-terminal job, and terminal jobs finished within the
    72-hour file retention, so results stay fetchable and keyed repeats return
-   them. Older history stays in the r6.77 backup, which is kept read-only.
+   them. Older history stays in the read-only r6.77 backup until cutover finalization.
 2. **Import** with `cutover.Import(dump, db string, clock contract.Clock)
    (Report, error)` into a fresh v7 database. Running and stopping jobs
    become `queued` with their accepted checkpoint (the fleet is quiesced
@@ -1315,8 +1315,7 @@ compressed job records, normalized-state markers). Instead:
    starts with r6.77's measured durations and peaks.
 3. **Files.** v7's store keeps the same `blobs` layout by SHA-256; the
    importer hard-links (same volume) or copies the referenced r6.77 blobs into
-   the v7 state root and verifies each digest. Nothing leaves the r6.77 root
-   until the rollback window closes.
+   the v7 state root and verifies each digest. The finalization step retires the r6.77 root after verifying the v7 store.
 4. **Report.** Counts by kind and state; every non-terminal job using a
    retired format (`nas` or `local_first` checkpoints, NAS-path `inputs`
    without a digest, NAS result delivery) by ID; every file reference missing
@@ -1370,16 +1369,9 @@ the quiesce interval as a pause, so the cutover doesn't count against a start
 window. A production job running at the chosen time blocks the cutover
 (step 1) instead of being stopped.
 
-**Rollback** (MY-28): stop v7, reinstall r6.77 on every machine, and start
-the r6.77 queue on its untouched database. Work submitted to v7 after the
-cutover is not in that database: consumers can safely repeat keyed
-submissions, but completed v7 results are lost to a rollback. Roll back only
-within the first day, before anyone relies on v7 results.
-
-v7 doesn't read r6.77's worker state roots (environment caches, file caches,
-attempt scratch). After the rollback window, the integration owner removes
-them with the sweep's evidence (they are rebuildable). The one-time cost is
-rebuilding environments on first demand, which the setup estimate prices.
+**Finalization.** The [finalization step](cutover.md#finalize-the-cutover)
+retires the older layout after checking that v7 uses its own state and blob
+entries. Environments rebuild on first demand.
 
 ## 7. Integration pass
 
@@ -1459,7 +1451,7 @@ show.
 ## 8. Decisions for the maintainer
 
 1. **All-at-once fleet cutover instead of MY-42 rolling interop** (§6.2), at
-   a chosen quiet time, with rollback to r6.77 within a day.
+   a chosen quiet time.
 2. **Retired-format jobs at cutover.** MY-73 retires legacy checkpoint
    formats, NAS-path input maps and NAS result delivery "after migration". If
    the import dry run finds non-terminal jobs still using them, either wait
