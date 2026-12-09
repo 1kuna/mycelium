@@ -219,8 +219,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err != nil {
 		return nil, err
 	}
-	alive, err := sameProcess(c.Leader, c.Birth)
-	if err != nil {
+	if _, err := sameProcess(c.Leader, c.Birth); err != nil {
 		return nil, err
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
@@ -234,10 +233,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 		}()
 	}
 	go proc.watch(func() error {
-		if alive {
-			return waitExit(c.Leader, c.Birth)
-		}
-		return nil
+		return waitExit(c.Leader, c.Birth)
 	})
 	return proc, nil
 }

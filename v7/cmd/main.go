@@ -207,6 +207,9 @@ func queueRole(args []string) error {
 // re-executes itself in place (same process, same service), adopting the
 // running attempts (MY-55). It returns nil once the machine has left.
 func workerRole(args []string) error {
+	if err := runtime.ReapInheritedChildren(); err != nil {
+		return fmt.Errorf("restore inherited child waits: %w", err)
+	}
 	n, token, pin, err := node(args, "worker", nil)
 	if err != nil {
 		return err

@@ -82,9 +82,60 @@ func sameProcess(pid int, birth string) (bool, error) {
 	return birth == "" || f[19] == birth, nil
 }
 
-// waitExit blocks until the process with this birth identity exits, through
-// a pidfd, so it need not be our child.
+type inheritedChild struct {
+	birth  string
+	reaped chan struct{}
+}
+
+// Published once by the worker entry point, before it starts or adopts work.
+var inheritedChildren map[int]inheritedChild
+
+// ReapInheritedChildren restores the waits that exec discarded. Only the
+// worker's pre-existing direct children are ours to reap here. New launches
+// are still waited on by their exec.Cmd. This sends no signals.
+func ReapInheritedChildren() error {
+	table, err := procTable()
+	if err != nil {
+		return err
+	}
+	children := make(map[int]inheritedChild)
+	for _, p := range table {
+		if p.ppid != os.Getpid() {
+			continue
+		}
+		if p.zombie {
+			// This also collects historical zombies whose custody is gone.
+			reapChild(p.pid)
+			continue
+		}
+		child := inheritedChild{birth: p.birth, reaped: make(chan struct{})}
+		children[p.pid] = child
+		go func() {
+			reapChild(p.pid)
+			close(child.reaped)
+		}()
+	}
+	inheritedChildren = children
+	return nil
+}
+
+func reapChild(pid int) {
+	for {
+		var status unix.WaitStatus
+		_, err := unix.Wait4(pid, &status, 0, nil)
+		if err != unix.EINTR && (err != nil || status.Exited() || status.Signaled()) {
+			return
+		}
+	}
+}
+
+// waitExit blocks until the process with this birth identity exits and, if
+// it is a child inherited across exec, until its exit status is collected.
 func waitExit(pid int, birth string) error {
+	if child, ok := inheritedChildren[pid]; ok && child.birth == birth {
+		<-child.reaped
+		return nil
+	}
 	fd, err := unix.PidfdOpen(pid, 0)
 	if err == unix.ESRCH {
 		return nil
