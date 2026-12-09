@@ -32,6 +32,45 @@ func testClient(t *testing.T, h http.Handler) *Client {
 	return c
 }
 
+func TestCheckinLiveTreeAcrossQueueVersions(t *testing.T) {
+	var current atomic.Bool
+	var proofs, plain atomic.Int32
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in contract.Checkin
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if in.Attempts[0].LiveTree {
+			proofs.Add(1)
+			if !current.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(contract.APIError{Code: contract.CodeRequestInvalid, Field: "live_tree"})
+				return
+			}
+		} else {
+			plain.Add(1)
+		}
+		json.NewEncoder(w).Encode(contract.CheckinReply{AcceptsLiveTree: current.Load()})
+	}))
+	in := contract.Checkin{Attempts: []contract.AttemptReport{{Phase: contract.PhaseRunning, LiveTree: true}}}
+	checkin := func(wantProof, wantPlain int32) {
+		t.Helper()
+		if _, err := c.Checkin(context.Background(), in); err != nil {
+			t.Fatal(err)
+		}
+		if proofs.Load() != wantProof || plain.Load() != wantPlain || !in.Attempts[0].LiveTree {
+			t.Fatalf("check-ins with proof=%d without=%d, original report=%+v", proofs.Load(), plain.Load(), in.Attempts[0])
+		}
+	}
+	checkin(1, 1) // the old queue rejects the field before reconciling
+	checkin(1, 2) // send its schema without another rejected request
+	current.Store(true)
+	checkin(1, 3) // the new queue advertises support
+	checkin(2, 3)
+}
+
 // A call fails with queue_stalled only when ping shows no committed
 // progress while callers wait; a slow queue that keeps committing, or one
 // nobody waits on, never stalls a call.

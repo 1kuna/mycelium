@@ -3,8 +3,10 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -102,8 +104,8 @@ func (c *Client) Leave(ctx context.Context, machine string, now bool) (waitingFo
 
 var _ contract.WorkerAPI = (*Client)(nil)
 
-// Worker calls are single attempts: the worker paces its own check-ins and
-// resends its whole state on the next one.
+// The worker paces its requests and can resend its whole state on the next
+// check-in.
 func (c *Client) worker(ctx context.Context, path string, in, out any) error {
 	body, err := json.Marshal(in)
 	if err != nil {
@@ -113,8 +115,33 @@ func (c *Client) worker(ctx context.Context, path string, in, out any) error {
 }
 
 func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.CheckinReply, error) {
+	const path = "/api/workers/checkin"
+	withoutTreeProof := func() contract.Checkin {
+		next := in
+		next.Attempts = slices.Clone(in.Attempts)
+		for i := range next.Attempts {
+			next.Attempts[i].LiveTree = false
+		}
+		return next
+	}
+	req := in
+	legacy := c.legacyCheckin.Load()
+	if legacy {
+		req = withoutTreeProof()
+	}
 	var reply contract.CheckinReply
-	return reply, c.worker(ctx, "/api/workers/checkin", in, &reply)
+	err := c.worker(ctx, path, req, &reply)
+	var api *contract.APIError
+	if !legacy && errors.As(err, &api) && api.Code == contract.CodeRequestInvalid && api.Field == "live_tree" {
+		// The previous queue rejects unknown fields before reconciling
+		// anything. Retry once with its schema during a rolling change.
+		c.legacyCheckin.Store(true)
+		err = c.worker(ctx, path, withoutTreeProof(), &reply)
+	}
+	if err == nil && reply.AcceptsLiveTree {
+		c.legacyCheckin.Store(false)
+	}
+	return reply, err
 }
 
 func (c *Client) Complete(ctx context.Context, r contract.AttemptResult) error {

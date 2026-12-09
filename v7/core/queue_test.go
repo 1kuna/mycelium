@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -145,7 +146,7 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 	}
 }
 
-func TestSilenceKeepsCustodyUntilWorkerProvesRelease(t *testing.T) {
+func TestLostMachineRequeuesFromLastAcceptedSave(t *testing.T) {
 	e := newEnv(t)
 	s := spec("train")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
@@ -158,171 +159,250 @@ func TestSilenceKeepsCustodyUntilWorkerProvesRelease(t *testing.T) {
 		t.Fatalf("%+v %v", ack, err)
 	}
 	if ack, _ := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1",
-		Checkpoint: contract.FileCheckpoint{Generation: 2}, Marker: ref(2)}); ack.Accepted || ack.Generation != 3 {
+		Checkpoint: contract.FileCheckpoint{Generation: 2, Files: contract.FileManifest{"generation-2/w": ref(1)}}, Marker: ref(2)}); ack.Accepted || ack.Generation != 3 {
 		t.Fatal("older generation accepted")
 	}
-	e.checkin("m2", "t1")
-	// Queue delay alone is never loss: within the allowance nothing moves.
-	e.clock.Advance(5 * time.Second)
-	e.checkin("m2", "t1")
-	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateRunning {
-		t.Fatalf("requeued inside the allowance: %s", got.State)
-	}
-	e.clock.Advance(20 * time.Second)
+	e.clock.Advance(74 * time.Second)
 	e.checkin("m2", "t1")
 	e.tick()
 	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != r.Attempt || got.Losses != 0 {
-		t.Fatalf("silence changed attempt custody: %s attempt=%d losses=%d", got.State, got.Attempt, got.Losses)
+		t.Fatalf("lost before the allowance expired: %s attempt=%d losses=%d", got.State, got.Attempt, got.Losses)
 	}
-	if d := find(e.checkin("m2", "t1"), contract.ActStart); d != nil {
-		t.Fatalf("replacement offered while the original could be alive: %+v", d)
-	}
-	inv := inventory
-	back, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv,
-		Attempts: []contract.AttemptReport{running(r)}})
-	if err != nil || len(back.Stale) != 0 {
-		t.Fatalf("the returning worker lost custody: %+v %v", back, err)
-	}
-	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
-		t.Fatal(err)
-	}
-	e.checkin("m1", "s2", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased})
-	e.clock.Advance(20 * time.Second)
-	e.checkin("m2", "t1")
+
+	e.clock.Advance(time.Second)
 	e.tick()
-	got := e.job(j.ID)
-	if got.Losses != 1 || got.Attempt < 1 {
-		t.Fatalf("losses=%d attempt=%d state=%s", got.Losses, got.Attempt, got.State)
-	}
 	d := find(e.checkin("m2", "t1"), contract.ActStart)
-	if d == nil || d.Launch.Resume == nil || d.Launch.Resume.Generation != 3 || d.Ref.Attempt != r.Attempt+1 {
-		t.Fatalf("restart did not resume from generation 3: %+v", d)
+	if got := e.job(j.ID); got.Losses != 1 || d == nil || d.Launch.Resume == nil || d.Launch.Resume.Generation != 3 || d.Ref.Attempt != r.Attempt+1 {
+		t.Fatalf("no replacement from generation 3 at the loss deadline: %+v, losses=%d", d, got.Losses)
+	}
+	if err := e.complete("m1", "s1", r, true, "", nil); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("old result after timeout: %v", err)
+	}
+	e.checkin("m1", "s2") // reinstall with no prior custody
+	if err := e.complete("m2", "t1", d.Ref, true, "", nil); err != nil {
+		t.Fatalf("replacement result: %v", err)
 	}
 }
 
-func TestReturningCustodyReconcilesLegacyRequeue(t *testing.T) {
-	for _, phase := range []contract.AttemptPhase{"", contract.PhaseStaging, contract.PhaseRunning} {
-		t.Run(string(phase), func(t *testing.T) {
+func TestLostUnsentGrantCanMoveWithoutChargingARetry(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	e.tick() // grant committed, no check-in has fetched it
+	first := e.job(j.ID)
+	if first.Attempt != 1 || first.State != contract.StateRunning {
+		t.Fatalf("missing initial grant: %s attempt=%d", first.State, first.Attempt)
+	}
+	e.clock.Advance(75 * time.Second)
+	e.checkin("m2", "t1")
+	e.tick()
+	d := find(e.checkin("m2", "t1"), contract.ActStart)
+	if got := e.job(j.ID); d == nil || d.Ref.Attempt != 2 || got.Losses != 0 {
+		t.Fatalf("unsent grant did not move: %+v, losses=%d", d, got.Losses)
+	}
+}
+
+// recordReleasedLoss reproduces the historical machine/lost cause on a
+// confirmed release through the settlement transaction of a temporary queue.
+func recordReleasedLoss(e *env, ref contract.AttemptRef) {
+	e.t.Helper()
+	e.q.mu.Lock()
+	defer e.q.mu.Unlock()
+	if err := e.q.tx(func(w *txn) error {
+		e.q.gone(w, w.attempt(store.AttemptID(ref)), &contract.Cause{Operation: "machine", Class: "lost"}, true)
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestRestartDoesNotReopenReleasedLoss(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	original := e.start("m1", "s1")
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	recordReleasedLoss(e, original)
+	e.reopen()
+	e.checkin("m2", "t1")
+	e.tick()
+	d := find(e.checkin("m2", "t1"), contract.ActStart)
+	if d == nil || d.Ref.Attempt != original.Attempt+1 {
+		t.Fatalf("confirmed release still fenced the retry: %+v", d)
+	}
+	e.checkin("m1", "s1", running(original))
+	if got := e.job(j.ID); got.Attempt != d.Ref.Attempt {
+		t.Fatalf("released attempt returned to custody: %d", got.Attempt)
+	}
+}
+
+func TestRecoveringOriginalKeepsCrossHostReplacement(t *testing.T) {
+	for _, historical := range []bool{true, false} {
+		t.Run(fmt.Sprintf("historical release=%v", historical), func(t *testing.T) {
 			e := newEnv(t)
 			j := e.submit(spec("x"))
 			original := e.start("m1", "s1")
 			if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
 				t.Fatal(err)
 			}
-			// Persist the old loss and release writes, which discarded a
-			// reported tree across a worker session change.
-			e.q.mu.Lock()
-			err := e.q.tx(func(w *txn) error {
-				a := w.attempt(store.AttemptID(original))
-				e.q.gone(w, a, &contract.Cause{Operation: "machine", Class: "lost"}, true)
-				return nil
-			})
-			e.q.mu.Unlock()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var replacement contract.AttemptRef
-			reports := []contract.AttemptReport{running(original)}
-			if phase != "" {
-				machine, session := "m2", "t1"
-				if phase == contract.PhaseRunning {
-					machine, session = "m1", "s1"
-					if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: machine}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				e.checkin(machine, session)
-				e.tick()
-				d := find(e.checkin(machine, session), contract.ActStart)
-				if d == nil {
-					t.Fatal("legacy replacement was not granted")
-				}
-				replacement = d.Ref
-				r := contract.AttemptReport{Ref: replacement, Phase: phase}
-				if phase == contract.PhaseRunning {
-					r = running(replacement)
-					reports = append(reports, r)
-				}
-				e.checkin(machine, session, r)
-			}
-			e.reopen()
-			if phase == "" {
+			if historical {
+				recordReleasedLoss(e, original)
+			} else {
+				e.clock.Advance(75 * time.Second)
 				e.checkin("m2", "t1")
 				e.tick()
-				if d := find(e.checkin("m2", "t1"), contract.ActStart); d != nil {
-					t.Fatalf("legacy work was offered before settling custody: %+v", d)
-				}
 			}
+			replacement := e.start("m2", "t1")
+			e.reopen()
 			inv := inventory
-			reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv,
-				Attempts: reports})
+			_, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv,
+				Attempts: []contract.AttemptReport{{Ref: original, Phase: contract.PhaseRecovering}}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := original.Attempt
-			switch phase {
-			case contract.PhaseRunning:
-				want = replacement.Attempt
-				if !slices.Equal(reply.Stale, []contract.AttemptRef{original}) {
-					t.Fatalf("expected only the original to stop: %+v", reply)
-				}
-			case contract.PhaseStaging:
-				staged := e.checkin("m2", "t1", contract.AttemptReport{Ref: replacement, Phase: phase})
-				if !slices.Equal(staged.Stale, []contract.AttemptRef{replacement}) {
-					t.Fatalf("expected only the replacement to stop: %+v", staged)
-				}
+			if got := e.job(j.ID); got.Attempt != replacement.Attempt || got.State != contract.StateRunning {
+				t.Fatalf("unverified original displaced the replacement: %s attempt=%d", got.State, got.Attempt)
 			}
-			if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != want || got.Losses != 0 {
-				t.Fatalf("custody after reconciliation: %s attempt=%d losses=%d", got.State, got.Attempt, got.Losses)
+			if reply := e.checkin("m2", "t1", running(replacement)); len(reply.Stale) != 0 {
+				t.Fatalf("healthy replacement was fenced out: %+v", reply)
 			}
-			if phase != contract.PhaseRunning && len(reply.Stale) != 0 {
-				t.Fatalf("live original was withdrawn: %+v", reply)
-			}
-			if phase == contract.PhaseStaging {
-				e.checkin("m1", "s2", contract.AttemptReport{Ref: original, Phase: contract.PhaseReleased})
-				e.tick()
-				if d := find(e.checkin("m2", "t1", running(replacement)), contract.ActStart); d != nil {
-					t.Fatalf("third attempt offered before the duplicate exited: %+v", d)
-				}
-				e.checkin("m2", "t1", contract.AttemptReport{Ref: replacement, Phase: contract.PhaseReleased})
-				e.tick()
-				if d := find(e.checkin("m2", "t1"), contract.ActStart); d == nil || d.Ref.Attempt != replacement.Attempt+1 {
-					t.Fatalf("attempt number was reused after reconciliation: %+v", d)
-				}
+			if err := e.complete("m2", "t1", replacement, true, "", nil); err != nil {
+				t.Fatalf("replacement result: %v", err)
 			}
 		})
 	}
 }
 
-func TestPostRestartCheckinGapKeepsPreparingGrant(t *testing.T) {
+func TestLateOriginalCanOnlyWithdrawUnsentReplacementWithLiveTree(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		proven, sent bool
+	}{
+		{name: "verified before start is sent", proven: true},
+		{name: "unverified before start is sent"},
+		{name: "verified after start is sent", proven: true, sent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			j := e.submit(spec("x"))
+			original := e.start("m1", "s1")
+			e.clock.Advance(75 * time.Second)
+			e.checkin("m2", "t1")
+			e.tick()
+			if got := e.job(j.ID); got.Attempt != 2 {
+				t.Fatalf("replacement was not granted: %s attempt=%d", got.State, got.Attempt)
+			}
+			if tc.sent && find(e.checkin("m2", "t1"), contract.ActStart) == nil {
+				t.Fatal("replacement was not sent")
+			}
+			r := running(original)
+			r.LiveTree = tc.proven
+			reply := e.checkin("m1", "s1", r)
+			if tc.proven && !tc.sent {
+				if got := e.job(j.ID); got.Attempt != 1 || got.Losses != 0 || len(reply.Stale) != 0 {
+					t.Fatalf("verified original did not resume: attempt=%d losses=%d stale=%v", got.Attempt, got.Losses, reply.Stale)
+				}
+				if d := find(e.checkin("m2", "t1"), contract.ActStart); d != nil {
+					t.Fatalf("withdrawn grant was sent: %+v", d)
+				}
+				if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.complete("m1", "s1", original, false, contract.OutcomeHostFault, nil); err != nil {
+					t.Fatal(err)
+				}
+				e.tick()
+				if d := find(e.checkin("m2", "t1"), contract.ActStart); d == nil || d.Ref.Attempt != 3 {
+					t.Fatalf("withdrawn attempt number was reused: %+v", d)
+				}
+				return
+			}
+			if got := e.job(j.ID); got.Attempt != 2 || !slices.Equal(reply.Stale, []contract.AttemptRef{original}) {
+				t.Fatalf("replacement did not retain custody: attempt=%d stale=%v", got.Attempt, reply.Stale)
+			}
+		})
+	}
+}
+
+func TestWidespreadSilenceHasABoundedGrace(t *testing.T) {
 	e := newEnv(t)
-	j := e.submit(spec("prepare"))
+	j := e.submit(spec("x"))
+	original := e.start("m1", "s1")
+	e.checkin("m2", "t1")
+	e.clock.Advance(149 * time.Second)
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != original.Attempt {
+		t.Fatalf("expired during widespread silence grace: %s attempt=%d", got.State, got.Attempt)
+	}
+	e.clock.Advance(time.Second)
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 1 {
+		t.Fatalf("widespread silence left work stranded: %s losses=%d", got.State, got.Losses)
+	}
+}
+
+func TestPostRestartCheckinGapKeepsAttempts(t *testing.T) {
+	for _, phase := range []contract.AttemptPhase{contract.PhasePreparing, contract.PhaseRunning} {
+		t.Run(string(phase), func(t *testing.T) {
+			e := newEnv(t)
+			j := e.submit(spec("x"))
+			e.checkin("m1", "s1")
+			e.tick()
+			d := find(e.checkin("m1", "s1"), contract.ActStart)
+			if d == nil {
+				t.Fatal("no initial grant")
+			}
+			report := contract.AttemptReport{Ref: d.Ref, Phase: phase}
+			wantStarts := 0
+			if phase == contract.PhaseRunning {
+				report = running(d.Ref)
+				wantStarts = 1
+			}
+			e.checkin("m1", "s1", report)
+			e.reopen()
+			e.q.StartServing()
+			e.checkin("m1", "s1", report)
+			e.clock.Advance(50 * time.Second)
+			e.checkin("m2", "t1")
+			e.tick()
+			e.q.mu.Lock()
+			lost := e.q.machines["m1"].lost
+			e.q.mu.Unlock()
+			if lost {
+				t.Error("queue declared the worker lost during a deploy-length gap")
+			}
+			if d := find(e.checkin("m2", "t1"), contract.ActStart); d != nil {
+				t.Fatalf("work was duplicated: %+v", d)
+			}
+			inv := inventory
+			resumed, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1",
+				Inventory: &inv, Attempts: []contract.AttemptReport{report}})
+			if err != nil || len(resumed.Stale) != 0 {
+				t.Fatalf("re-executed worker lost its grant: %+v %v", resumed, err)
+			}
+			if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != d.Ref.Attempt || got.Starts != wantStarts || got.Losses != 0 {
+				t.Fatalf("grant changed across deployment: %s attempt=%d starts=%d losses=%d", got.State, got.Attempt, got.Starts, got.Losses)
+			}
+		})
+	}
+}
+
+func TestRestartReoffersUnsentGrantWithoutPreviousSession(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
 	e.checkin("m1", "s1")
 	e.tick()
-	d := find(e.checkin("m1", "s1"), contract.ActStart)
-	if d == nil {
-		t.Fatal("no initial grant")
+	if got := e.job(j.ID); got.Attempt != 1 {
+		t.Fatalf("initial grant: %d", got.Attempt)
 	}
-	preparing := contract.AttemptReport{Ref: d.Ref, Phase: contract.PhasePreparing}
-	e.checkin("m1", "s1", preparing)
 	e.reopen()
-	e.q.StartServing()
-	first := e.checkin("m1", "s1", preparing)
-	e.clock.Advance(4 * first.Period)
-	e.checkin("m2", "t1")
+	e.clock.Advance(50 * time.Second)
 	e.tick()
-	if d := find(e.checkin("m2", "t1"), contract.ActStart); d != nil {
-		t.Fatalf("pre-start work was duplicated: %+v", d)
-	}
-	inv := inventory
-	resumed, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1",
-		Inventory: &inv, Attempts: []contract.AttemptReport{preparing}})
-	if err != nil || len(resumed.Stale) != 0 {
-		t.Fatalf("re-executed worker lost its preparing grant: %+v %v", resumed, err)
-	}
-	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != d.Ref.Attempt || got.Starts != 0 {
-		t.Fatalf("pre-start grant changed across deployment: %s attempt=%d starts=%d", got.State, got.Attempt, got.Starts)
+	// There is no previous_session because no attempt reached the worker.
+	d := find(e.checkin("m1", "s2"), contract.ActStart)
+	if d == nil || d.Ref.Attempt != 1 {
+		t.Fatalf("restart lost the unsent grant: %+v", d)
 	}
 }
 
@@ -872,7 +952,7 @@ func TestCancelledCheckinProtectsOnlyItsArrivalWindow(t *testing.T) {
 			ref := e.start("m1", "s1")
 			e.checkin("m1", "s1", running(ref))
 			m := e.q.machines["m1"]
-			lastSeen, allowance := m.lastSeen, m.allowance()
+			lastSeen, allowance := e.q.lossWindow(m)
 			e.clock.Advance(allowance - time.Second)
 			arrival := e.clock.Now()
 			c := contract.Checkin{Machine: "m1", Session: tc.session, PreviousSession: tc.previous, Attempts: []contract.AttemptReport{running(ref)}}
@@ -889,8 +969,8 @@ func TestCancelledCheckinProtectsOnlyItsArrivalWindow(t *testing.T) {
 			}
 			e.clock.Advance(arrival.Add(allowance).Sub(e.clock.Now()) + time.Second)
 			e.tick()
-			if got := e.job(j.ID); !m.lost || got.State != contract.StateRunning || got.Attempt != ref.Attempt || got.Losses != 0 {
-				t.Fatalf("contact expiry changed custody: silent=%v state=%s attempt=%d losses=%d", m.lost, got.State, got.Attempt, got.Losses)
+			if got := e.job(j.ID); !m.lost || got.State != contract.StateQueued || got.Attempt != ref.Attempt || got.Losses != 1 {
+				t.Fatalf("contact expiry did not requeue: lost=%v state=%s attempt=%d losses=%d", m.lost, got.State, got.Attempt, got.Losses)
 			}
 		})
 	}
@@ -1623,14 +1703,14 @@ func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
 // result is not accepted, whether the start report or only the result says
 // so. A check-in the worker built before the cutoff, still reporting no
 // start, that reaches the reopened queue after it decides nothing; one
-// built after the cutoff that reports no start fails the job. Silence
-// preserves custody until the worker can report what happened.
+// built after the cutoff that reports no start fails the job. If the worker
+// never returns, expiry of the recovery window settles the missed start.
 func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		absolute bool
 		late     bool // the command began after the cutoff
-		silent   bool // a live grant stays unresolved past the restart grace
+		silent   bool // no report by the end of the recovery window
 		onlyRes  bool // the result is the first the queue hears of the start
 		inFlight bool // a pre-start check-in built before the cutoff arrives after it
 		idle     bool // a check-in built after the cutoff still reports no start
@@ -1682,15 +1762,10 @@ func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
 				return
 			}
 			if c.silent {
-				e.clock.Advance(e.cfg.RestartGrace)
-				e.tick()
-				if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != d.Ref.Attempt {
-					t.Fatalf("silence changed grant custody: %s attempt=%d", got.State, got.Attempt)
-				}
-				e.checkin("m1", "s1", staging) // a fresh report confirms no on-time start
+				e.clock.Advance(75 * time.Second)
 				e.tick()
 				if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-					t.Fatalf("reported no start after the cutoff: %s %s", got.State, got.DiagnosticCode)
+					t.Fatalf("no start after the recovery window: %s %s", got.State, got.DiagnosticCode)
 				}
 				return
 			}

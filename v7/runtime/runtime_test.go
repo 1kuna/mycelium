@@ -288,6 +288,9 @@ func TestAdoptAfterWorkerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { proc.Kill() })
+	if !proc.(*process).LiveTree() {
+		t.Fatal("adopted live supervisor did not prove custody")
+	}
 	if r, err := proc.Reading(); err != nil || r.Footprint["ram"] == 0 {
 		t.Fatalf("reading %+v %v", r, err)
 	}
@@ -435,6 +438,9 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	proc, err := New(Config{}).Adopt(context.Background(), c, nil, 0)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if proc.(*process).LiveTree() {
+		t.Fatal("reused PID proved custody of the original tree")
 	}
 	if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
 		t.Fatalf("exit %+v", e)

@@ -13,15 +13,19 @@ import (
 )
 
 // Check-in periods: about a second while anything changes for the machine,
-// longer when nothing does. The loss allowance is never below three periods.
+// longer when nothing does.
 const (
 	busyPeriod   = time.Second
 	idlePeriod   = 5 * time.Second
 	minAllowance = 3 * idlePeriod
 	gapWindow    = 16
+
+	// Deploys have taken up to 50s. Allow one idle check-in plus 20s of
+	// margin for the queue restart and worker re-exec.
+	recoveryAllowance = 75 * time.Second
 )
 
-// allowance is the measured check-in allowance: three periods, or twice the
+// allowance is the freshness and control window: three periods, or twice the
 // longest recent gap between check-ins, whichever is longer.
 func (m *machine) allowance() time.Duration {
 	a := 3 * m.period
@@ -63,13 +67,13 @@ func (q *Queue) noteContact(c contract.Checkin) {
 	q.contacts[c.Machine] = bound
 }
 
-// lossWindow uses the same accepted-report allowance in status and loss
-// decisions. Only loss may also count unreconciled transport contact.
+// lossWindow protects custody even after the first check-in of a restarted
+// queue. Unreconciled transport contact can also reset this window in Tick.
 func (q *Queue) lossWindow(m *machine) (time.Time, time.Duration) {
 	if m.lastSeen.IsZero() {
-		return q.openedAt, max(m.allowance(), q.cfg.RestartGrace)
+		return q.openedAt, max(recoveryAllowance, q.cfg.RestartGrace)
 	}
-	return m.lastSeen, m.allowance()
+	return m.lastSeen, recoveryAllowance
 }
 
 // Checkin records a machine's state, reconciles the attempts it reports and
@@ -98,7 +102,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	// succeeds it: knowing the session proves it read this machine's custody.
 	if m != nil && m.rec.Session != "" && c.Session != m.rec.Session {
 		unrelated := !m.succeeds(c.PreviousSession)
-		recent := !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
+		recent := !m.lost && !m.lastSeen.IsZero() && now.Sub(m.lastSeen) <= m.allowance()
 		if slices.Contains(m.rec.Previous, c.Session) || unrelated && (recent || q.holdsSentAttempt(c.Machine)) {
 			return contract.CheckinReply{}, apiErr(409, "machine_session_conflict", "the previous worker session still holds this machine or its attempts")
 		}
@@ -107,21 +111,21 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	for _, r := range c.Attempts {
 		reported[store.AttemptID(r.Ref)] = r
 	}
-	var reply contract.CheckinReply
+	reply := contract.CheckinReply{AcceptsLiveTree: true}
 	changed := false
 	err := q.tx(func(w *txn) error {
 		w.checkinSampleAt = c.Sample.At
 		rec := q.checkinMachine(w, m, c)
 		envMachine := contract.MachineView{Inventory: rec.Inventory, PublicEnvironments: c.PublicEnvironments}
-		for id, r := range reported {
-			a := w.attemptOr(id)
-			if a != nil && a.Machine == c.Machine && legacyLoss(a) && r.Phase != contract.PhaseReleased && r.Phase != contract.PhaseRefused {
-				q.reconcileLegacyLoss(w, a, c.Session, reported)
-			}
-		}
 		for id := range q.attempts {
 			a := w.attemptOr(id)
 			if a.Machine != c.Machine || a.Session == c.Session {
+				continue
+			}
+			// Any accepted session on this machine can receive a grant
+			// that no worker was ever offered.
+			if a.Unsent && a.EndedAt == nil && a.Stop == nil {
+				w.attempt(id).Session = c.Session
 				continue
 			}
 			// A restarted worker: rebind what it adopted or still launches.
@@ -143,10 +147,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			q.gone(w, w.attempt(id), &contract.Cause{Operation: "worker", Class: "restart"}, true)
 		}
 		for id, r := range reported {
-			a := w.attempts[id]
-			if a == nil {
-				a = q.attempts[id]
-			}
+			a := w.attemptOr(id)
 			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase == contract.PhaseExited && a == nil) {
 				w.extra = append(w.extra, func(tx *store.Tx) error {
 					return reconcileDeletion(tx, c.Machine, r, &reply)
@@ -157,6 +158,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 				reply.Stale = append(reply.Stale, r.Ref)
 				continue
 			}
+			a = q.reconcileLostAttempt(w, a, r)
 			if d, stale := q.reconcile(w, a, r); stale {
 				reply.Stale = append(reply.Stale, r.Ref)
 			} else if d != nil {
@@ -262,71 +264,53 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 
 func (q *Queue) holdsSentAttempt(machine string) bool {
 	for _, a := range q.attempts {
-		if a.Machine == machine && !a.Unsent && (a.EndedAt == nil || needsReleaseFence(a)) {
+		if a.Machine == machine && !a.Unsent && a.EndedAt == nil {
 			return true
 		}
 	}
 	return false
 }
 
-const duplicateReconciled = "duplicate_reconciled"
-
-func legacyLoss(a *store.Attempt) bool {
-	return a.EndedAt != nil && !a.LossReconciled && a.Cause != nil && a.Cause.Operation == "machine" && a.Cause.Class == "lost"
-}
-
-func needsReleaseFence(a *store.Attempt) bool {
-	return !a.Released && (legacyLoss(a) || a.Cause != nil && a.Cause.Code == duplicateReconciled)
-}
-
-func hasTreeOrResult(phase contract.AttemptPhase) bool {
-	switch phase {
-	case contract.PhaseRunning, contract.PhaseFrozen, contract.PhaseSaving, contract.PhaseExited:
-		return true
-	default:
-		return false
+// reconcileLostAttempt lets a returning, proven tree resume custody if the
+// queue has not offered another start. An offered replacement may already
+// be running even if its worker hasn't reported it yet.
+func (q *Queue) reconcileLostAttempt(w *txn, original *store.Attempt, r contract.AttemptReport) *store.Attempt {
+	if original.Released || original.EndedAt == nil || original.Stop != nil ||
+		original.Cause == nil || original.Cause.Operation != "machine" || original.Cause.Class != "lost" ||
+		!r.LiveTree || r.Phase != contract.PhaseRunning && r.Phase != contract.PhaseFrozen && r.Phase != contract.PhaseSaving {
+		return original
 	}
-}
-
-// reconcileLegacyLoss repairs custody ended by the old silence timeout. Keep
-// a replacement that reports a tree or result in the same check-in. Otherwise
-// keep the freshly reported original and withdraw any replacement.
-func (q *Queue) reconcileLegacyLoss(w *txn, original *store.Attempt, session string, reports map[string]contract.AttemptReport) {
 	j := w.jobOr(original.Ref.Job)
 	if j == nil || j.CancelledAt != nil || j.State != contract.StateQueued && j.State != contract.StateRunning {
-		return
+		return original
 	}
 	currentID := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
-	current := w.attemptOr(currentID)
 	id := store.AttemptID(original.Ref)
+	var replacement *store.Attempt
+	if currentID != id {
+		current := w.attemptOr(currentID)
+		if current == nil || current.EndedAt != nil || !current.Unsent || current.Reported {
+			return original
+		}
+		replacement = w.attempt(currentID)
+	}
 	job := w.job(j.ID)
-	if original.StartedAt != nil && original.Stop == nil {
+	if original.StartedAt != nil {
 		job.Losses = max(0, job.Losses-1)
 		if job.Spec.Class == "production" {
 			job.InfraRetries = max(0, job.InfraRetries-1)
 		}
 	}
-	if current != nil && current.Ref != original.Ref && current.EndedAt == nil &&
-		current.Machine == original.Machine && hasTreeOrResult(reports[currentID].Phase) {
-		old := w.attempt(id)
-		old.Session = session
-		old.Cause = &contract.Cause{Operation: "worker", Code: duplicateReconciled}
-		w.note(job.ID, "retained the running replacement after a silence-based requeue")
-		return
-	}
 	job.LastGranted = max(job.LastGranted, job.Attempt)
 	job.Attempt, job.State, job.Cause = original.Ref.Attempt, contract.StateRunning, nil
-	if current != nil && current.Ref != original.Ref && current.EndedAt == nil {
-		replacement := w.attempt(currentID)
-		replacement.Released = replacement.Unsent
-		q.endAttempt(w, replacement, contract.OutcomePlanned, &contract.Cause{Operation: "worker", Code: duplicateReconciled}, nil)
+	if replacement != nil {
+		replacement.Released = true
+		q.endAttempt(w, replacement, contract.OutcomePlanned, &contract.Cause{Operation: "grant", Code: "original_recovered"}, nil)
 	}
 	old := w.attempt(id)
-	old.Session, old.EndedAt, old.Outcome, old.Cause = session, nil, "", nil
-	if old.Stop != nil {
-		job.State = contract.StateStopping
-	}
-	w.note(job.ID, "restored live custody after a silence-based requeue")
+	old.EndedAt, old.Outcome, old.Cause = nil, "", nil
+	w.note(job.ID, "restored verified attempt after a check-in gap")
+	return old
 }
 
 func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
@@ -486,9 +470,6 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 func (q *Queue) gone(w *txn, a *store.Attempt, cause *contract.Cause, released bool) {
 	if released && !a.Released && a.EndedAt != nil {
 		q.fenceMemoryStop(w, a, time.Time{})
-		if legacyLoss(a) {
-			a.LossReconciled = true
-		}
 	}
 	a.Released = a.Released || released
 	q.endAttempt(w, a, q.stopOutcome(a), cause, nil)
@@ -584,7 +565,6 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 	}
 	expected := map[contract.AttemptRef]map[string]uint64{}
 	exclusive := map[contract.AttemptRef][]string{}
-	fenced := map[string]bool{}
 	hold := func(a *store.Attempt) {
 		expected[a.Ref] = a.Expected
 		if a.Whole {
@@ -593,9 +573,6 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 	}
 	for id := range q.attempts {
 		a := w.attemptOr(id)
-		if needsReleaseFence(a) {
-			fenced[a.Ref.Job] = true
-		}
 		if a.Machine == m.rec.ID && !a.Released && !pending[a.Ref] {
 			hold(a)
 		}
@@ -607,7 +584,7 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []
 	for _, d := range starts {
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
-		if a.EndedAt != nil || fenced[a.Ref.Job] {
+		if a.EndedAt != nil {
 			continue
 		}
 		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(ready) != nil {

@@ -102,6 +102,16 @@ func (p *process) Custody() contract.Custody {
 	return contract.Custody{Ref: p.plan.Ref, Leader: p.leader, Birth: p.birth, Group: p.g.id(), Dirs: p.plan.Dirs}
 }
 
+// LiveTree distinguishes a live supervisor of this exact tree from an
+// adopted handle that can only deliver a previous supervisor's exit.
+func (p *process) LiveTree() bool {
+	if p.birth == "" {
+		return false
+	}
+	live, err := sameProcess(p.leader, p.birth)
+	return err == nil && live
+}
+
 // Done delivers the exit to every caller once the whole tree is gone.
 func (p *process) Done() <-chan contract.Exit {
 	ch := make(chan contract.Exit, 1)

@@ -443,10 +443,10 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	if recs, err := readRecords(h.root); err != nil || len(recs) != 2 || recs[0].Session != h.w.session || recs[1].Session != h.w.session {
 		t.Fatalf("custody after rebind: %+v %v", recs, err)
 	}
-	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseRunning || !r.Started {
+	if r, ok := h.report(ref1); !ok || r.Phase != contract.PhaseRunning || !r.Started || !r.LiveTree {
 		t.Fatalf("adopted attempt: %+v", r)
 	}
-	if r, ok := h.report(ref2); !ok || r.Phase != contract.PhaseRecovering {
+	if r, ok := h.report(ref2); !ok || r.Phase != contract.PhaseRecovering || r.LiveTree {
 		t.Fatalf("unverified custody report = %+v", r)
 	}
 	if _, err := os.Stat(deadDirs.Root); err != nil {

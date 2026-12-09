@@ -186,6 +186,7 @@ type fakeProc struct {
 	background bool
 	thaws      int
 	started    time.Time
+	exited     bool
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
@@ -193,12 +194,23 @@ func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fa
 }
 
 func (p *fakeProc) exit(e contract.Exit) {
-	p.once.Do(func() { p.ev.add("exit"); p.done <- e })
+	p.once.Do(func() {
+		p.mu.Lock()
+		p.exited = true
+		p.mu.Unlock()
+		p.ev.add("exit")
+		p.done <- e
+	})
 }
 
 func (p *fakeProc) Ref() contract.AttemptRef { return p.ref }
 func (p *fakeProc) Custody() contract.Custody {
 	return contract.Custody{Ref: p.ref, Leader: 4242, Birth: "birth", Group: "4242", Dirs: p.dirs}
+}
+func (p *fakeProc) LiveTree() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.exited
 }
 func (p *fakeProc) Done() <-chan contract.Exit { return p.done }
 func (p *fakeProc) Terminate() error {

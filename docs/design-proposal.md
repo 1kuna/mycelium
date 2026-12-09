@@ -426,30 +426,30 @@ the [move path](#moving-work). For work that can't save, it asks whether to wait
 or to stop and requeue; `--now` stops everything. Workers pull jobs, so no
 per-machine waiting list needs cleaning up.
 
-**Sudden loss** (unplugged, asleep without notice, network drop). After a measured
-check-in allowance with no contact, the queue stops assigning the machine work.
-Existing grants stay with that worker until it reports their fate. If it confirms
-the tree is gone without a result, saving jobs resume from their last save and
-others start over. Experiments and deadline jobs fail after three
+**Sudden loss** (unplugged, asleep without notice, network drop). The queue
+stops assigning new work to a silent machine. After a recovery window sized
+for measured deploy gaps, its grants end and work can move to a peer. Saving
+jobs resume from their last accepted save and others start over. Experiments
+and deadline jobs fail after three
 counted infrastructure losses; production requeues at most twice, then fails
 with `infrastructure_retries_exhausted`. Planned stops count toward neither.
-See [adaptive worker loss](status.md#queue-restart-grace)
+See [worker loss and restart grace](status.md#queue-restart-grace)
 and [retries and start windows](scheduling.md).
 
 **Power and network loss are normal.** Nothing durable is lost and uncertainty
 is never treated as release.
 
 - The queue's database is fully on disk before it confirms anything. After a
-  restart, a worker's silence leaves its attempt custody intact.
+  restart, an unreachable worker keeps its attempt custody through the recovery window.
 - A restarted worker adopts its trees. It reports unresolved custody when it
   cannot adopt a tree or verify that it exited.
 - A worker that loses the network keeps running its jobs, keeps their logs and
   results, starts nothing new and sends everything on reconnect.
-- If most workers go quiet at once, the queue treats it as a network problem and
-  waits rather than requeueing everything.
-- A network split can briefly leave one job on two machines. On reconnect the
-  copy with the newest complete save (or the current attempt) keeps running and
-  the other stops.
+- If most workers go quiet, the queue waits one extra recovery window in case
+  of a shared network problem.
+- A network split can briefly leave one job on two machines. On reconnect a
+  verified live original can keep running if the replacement start has yet to
+  be sent. Once sent, the replacement keeps custody and the original is stale.
 - Unreachable storage holds jobs that need it, with a status reason; local-only
   progress never passes for portable progress.
 

@@ -400,7 +400,7 @@ func TestSaveAndMove(t *testing.T) {
 			t.Fatalf("late result: %v", err)
 		}
 	})
-	t.Run("a silent machine keeps custody until it confirms the lost tree", func(t *testing.T) {
+	t.Run("a silent machine keeps custody through a deploy gap then requeues", func(t *testing.T) {
 		f := newFleet(t, cpuBox, cpuBox, cpuBox)
 		j := f.submit(resumable(command("lost")))
 		var from *machine
@@ -414,19 +414,14 @@ func TestSaveAndMove(t *testing.T) {
 		})
 		from.checkin() // the queue hears the command started: a confirmed loss counts
 		from.save(j.ID, 2, "s2")
+		lastContact := f.clock.Now()
 		from.online = false
-		for range 30 {
+		for range 50 {
 			f.step()
 		}
 		if got := f.job(j.ID); got.State != contract.StateRunning || got.Attempt != 1 || got.Losses != 0 {
 			t.Fatalf("silence changed custody: %s attempt=%d losses=%d", got.State, got.Attempt, got.Losses)
 		}
-		old := from.attempt(j.ID)
-		from.mu.Lock()
-		delete(from.attempts, old.ref)
-		from.mu.Unlock()
-		f.hostOff(contract.HostOff{Machine: from.id, Off: true})
-		from.checkin() // the returning worker confirms that no tree remains
 		f.until("it runs elsewhere", func() bool {
 			for _, m := range f.m {
 				if m != from && m.runs(j.ID) {
@@ -436,8 +431,8 @@ func TestSaveAndMove(t *testing.T) {
 			return false
 		})
 		got := f.job(j.ID)
-		if got.Losses != 1 {
-			t.Fatalf("losses %d", got.Losses)
+		if got.Losses != 1 || got.Attempt != 2 || f.clock.Now().Sub(lastContact) > 76*time.Second {
+			t.Fatalf("after silence: attempt=%d losses=%d", got.Attempt, got.Losses)
 		}
 	})
 }

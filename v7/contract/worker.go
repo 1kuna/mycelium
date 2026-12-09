@@ -51,6 +51,7 @@ const (
 type AttemptReport struct {
 	Ref          AttemptRef         `json:"ref"`
 	Phase        AttemptPhase       `json:"phase"`
+	LiveTree     bool               `json:"live_tree,omitempty"` // the worker holds a process handle and verified the tree is live
 	StopKind     StopCause          `json:"stop_kind,omitempty"`
 	MemoryAtStop *MemoryStopReading `json:"memory_at_stop,omitempty"`
 	Stopping     bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
@@ -101,6 +102,8 @@ type CheckinReply struct {
 	Needed       map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
 	DiskNeed     map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> bytes wanted above the floor
 	Tools        []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
+
+	AcceptsLiveTree bool `json:"accepts_live_tree,omitempty"` // understands AttemptReport.LiveTree
 
 	PrepareKey string             `json:"prepare_key,omitempty"` // this worker's next ranked environment build
 	Recipe     *EnvironmentRecipe `json:"recipe,omitempty"`      // omitted when the worker already holds PrepareKey

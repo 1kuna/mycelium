@@ -81,13 +81,20 @@ the [activation check](operations.md#check-queue-activation).
 
 ## Queue restart grace
 
-After a queue restart, `restart_grace.active` is true while workers that
-haven't reported yet are still given time to reconnect;
-`remaining_seconds` shows how long. A silent worker gets no new work until it
-reports again. Its assigned attempts keep their numbers and custody across
-check-in gaps, including while they are staging or preparing. An attempt can
-retry when the worker confirms release. Restore the worker and its state
-directory if it stays unreachable.
+A silent worker gets no new work until it reports again. Running, staging
+and preparing attempts keep their numbers during a brief check-in gap.
+The queue declares an unreachable worker lost after 75 seconds without
+contact, measured from when the queue starts serving if the worker has
+yet to check in. The first and subsequent check-ins start a fresh window.
+The window covers measured rolling deploys of up to 50 seconds, a 5-second
+idle check-in period and 20 seconds of margin. When most of the fleet is
+silent, the queue waits up to 150 seconds in case the problem is shared.
+
+At expiry the next queue tick can requeue the work on another machine
+from its last accepted checkpoint. A returning worker still has to account
+for processes on its own machine before that capacity can be reused.
+The queue can restore a verified live tree if it has yet to send a
+replacement start. Once sent, the replacement owns the result.
 
 ## Idle slot-hours while compatible work waited
 

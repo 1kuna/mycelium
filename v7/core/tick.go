@@ -10,23 +10,29 @@ import (
 )
 
 // Tick runs the clocked decisions, then a plan pass: machines past their
-// measured check-in allowance are marked silent, stops past their grace escalate to
+// recovery deadline lose their grants, stops past their grace escalate to
 // kill, give_up_at and production start windows fail visibly, timed pauses
 // end, and history older than retention is pruned.
 func (q *Queue) Tick(ctx context.Context) error {
 	q.mu.Lock()
-	silent := q.tickMachines(q.clock.Now())
+	var lost []machineLoss
 	err := q.tx(func(w *txn) error {
+		lost = q.tickMachines(w)
 		q.tickStops(w)
 		q.tickJobs(w)
 		return nil
 	})
+	if err == nil {
+		for _, l := range lost {
+			q.machines[l.machine].lost = true
+		}
+	}
 	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	for _, l := range silent {
-		log.Printf("queue: machine %q silent: last check-in %v, last contact %v, deadline %v (allowance %s)",
+	for _, l := range lost {
+		log.Printf("queue: machine %q lost: last check-in %v, last contact %v, deadline %v (allowance %s)",
 			l.machine, l.lastSeen.UTC(), l.contact.UTC(), l.deadline.UTC(), l.allowance)
 	}
 	if err := q.prune(); err != nil {
@@ -35,18 +41,18 @@ func (q *Queue) Tick(ctx context.Context) error {
 	return q.planPass()
 }
 
-type machineSilence struct {
+type machineLoss struct {
 	machine                     string
 	lastSeen, contact, deadline time.Time
 	allowance                   time.Duration
 }
 
-// tickMachines marks silent machines unavailable for new work. Silence
-// leaves every grant in custody until the worker accounts for it, including
-// grants the worker was still staging or preparing as it re-executed.
-// If most machines go quiet at once, the queue waits before marking them.
-func (q *Queue) tickMachines(now time.Time) []machineSilence {
-	var past []machineSilence
+// tickMachines ends expired grants so peers can take the work. A sent
+// grant may still have a tree on its original machine and holds capacity
+// there until that worker accounts for it. Widespread silence can be a
+// queue-side network problem, so give it one more recovery window.
+func (q *Queue) tickMachines(w *txn) []machineLoss {
+	var past []machineLoss
 	q.contactMu.Lock()
 	for _, m := range q.machines {
 		since, allowance := q.lossWindow(m)
@@ -54,30 +60,46 @@ func (q *Queue) tickMachines(now time.Time) []machineSilence {
 		if arrived.After(since) {
 			since = arrived
 		}
-		if deadline := since.Add(allowance); now.After(deadline) {
-			past = append(past, machineSilence{m.rec.ID, m.lastSeen, arrived, deadline, allowance})
+		if deadline := since.Add(allowance); !w.now.Before(deadline) {
+			past = append(past, machineLoss{m.rec.ID, m.lastSeen, arrived, deadline, allowance})
 		}
 	}
 	q.contactMu.Unlock()
-	if len(q.machines) >= 2 && 2*len(past) > len(q.machines) {
-		return nil
-	}
-	silent := past[:0]
+	widespread := len(q.machines) >= 2 && 2*len(past) > len(q.machines)
+	lost := past[:0]
 	for _, l := range past {
-		m := q.machines[l.machine]
-		if m.lost {
+		if q.machines[l.machine].lost {
 			continue
 		}
-		silent = append(silent, l)
-		m.lost = true
+		if widespread {
+			l.deadline = l.deadline.Add(l.allowance)
+			l.allowance *= 2
+			if w.now.Before(l.deadline) {
+				continue
+			}
+		}
+		lost = append(lost, l)
 	}
-	return silent
+	if len(lost) == 0 {
+		return nil
+	}
+	lostMachines := make(map[string]bool, len(lost))
+	for _, l := range lost {
+		lostMachines[l.machine] = true
+	}
+	for id, a := range q.attempts {
+		if lostMachines[a.Machine] && a.EndedAt == nil {
+			q.gone(w, w.attempt(id), &contract.Cause{Operation: "machine", Class: "lost"}, a.Unsent)
+		}
+	}
+	return lost
 }
 
 // tickStops escalates a stop that outlived its grace and one control window
 // to a kill. XPU attempts are cooperative and never killed.
 func (q *Queue) tickStops(w *txn) {
-	for id, a := range q.attempts {
+	for id := range q.attempts {
+		a := w.attemptOr(id)
 		s := a.Stop
 		if s == nil || s.Kill || a.EndedAt != nil || a.Target.Platform == "xpu" {
 			continue
@@ -116,8 +138,8 @@ func (q *Queue) tickJobs(w *txn) {
 // before its start window closed. A start is judged only by the worker's
 // stamp of when the command began (started). While a grant is live and no
 // start is reported, the job misses its window only once the queue knows
-// the command had not begun by the cutoff: the attempt ended (its machine
-// has proved release, or its worker refused to start it),
+// the command had not begun by the cutoff: the attempt ended (its recovery
+// window expired, its machine proved release, or its worker refused to start it),
 // or the machine reports no start in a check-in it built after the cutoff.
 // A check-in's reports hold as of its sample time, which the worker takes
 // before it reads its attempts; when the check-in arrives decides nothing,

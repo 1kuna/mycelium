@@ -343,19 +343,20 @@ maintenance:
   up. It offers what is actually free, with no authored budget (MY-63).
 - **Leave**: `myce leave` stops new work at once and moves running work;
   `--now` stops everything.
-- **Sudden loss**: after a measured check-in allowance with no contact, the
-  machine is gone and its work requeues (saving jobs from their last save).
+- **Sudden loss**: after the [recovery window](../status.md#queue-restart-grace)
+  with no contact, the machine is lost and its work requeues. Saving jobs
+  resume from their last accepted checkpoint.
   A check-in from the bound session or its successor counts as contact at
   arrival, even if it times out waiting for the queue writer. Only successful
   reconciliation updates the sample or exchanges directives. If most workers
-  go quiet at once, the queue treats it as its own network problem and waits.
+  are quiet, the queue waits one extra recovery window.
 - **Restart safety**: the queue's database is on disk before it confirms
   anything; after its listener is ready it gives workers the full restart
   grace to report before requeueing what nobody reported. A restarted worker
   adopts or cleans its attempts before reporting. A worker that loses the network keeps running its jobs,
   keeps logs and results, starts nothing new, and sends everything on
-  reconnect. After a split, the copy with the newest complete save (or the
-  current attempt) keeps running and the other stops.
+  reconnect. After a split, a verified live original can reclaim custody
+  until the queue sends a replacement start. A sent replacement keeps custody.
 - **One machine, one worker**: one host ID, one session, one CPU and RAM
   ledger; a second inventory-bearing worker on the same machine is refused. A
   multi-GPU host packs measured jobs whose reservations fit on one card and
@@ -782,8 +783,13 @@ carries directives. There is no launch-authorization round trip:
    attempt's folder is kept until the worker next starts.
 
 Check-in period: the reply's `Period`, about 1 s while anything changes and
-longer when nothing does, measured from queue load. Loss allowance: measured
-per machine from its check-in history, never below three missed periods.
+longer when nothing does, measured from queue load. The placement freshness
+window uses each machine's check-in history. Attempt custody uses a
+[separate recovery window](../status.md#queue-restart-grace) sized for
+rolling deploys, including gaps after a worker's first check-in. After
+expiry the job can retry on a peer while the original host still owes
+exact release. A worker proves a live tree before the queue can restore a
+timed-out attempt, and a replacement whose start was sent keeps custody.
 
 ## 5. Pieces
 
@@ -840,7 +846,7 @@ type Config struct {
 	Learn         func(obs []contract.Observation, now time.Time) contract.Estimator
 	Variants      contract.VariantCompiler
 	FileRetention time.Duration // default 72h; 0 keeps everything
-	RestartGrace  time.Duration // wait for reports before marking workers silent after a restart
+	RestartGrace  time.Duration // optional longer recovery window before the first check-in
 }
 
 func Open(cfg Config) (*Queue, error)
@@ -862,13 +868,14 @@ transactions, no JSON blob of the whole state.
   success); a different spec gives `submission_key_conflict`; cancel by key
   before submit reserves the key; cancelling a running job stays `pending`
   until the worker's exact release, then `confirmed`; pause/resume revision
-  checks; silence past the measured allowance preserves custody; confirmed
-  loss requeues from the last accepted save with the right counter; production fails after two infrastructure
+  checks; deploy-length silence preserves custody; expiry of the recovery
+  window requeues from the last accepted save with the right counter; production fails after two infrastructure
   requeues; planned stops charge nothing; `give_up_at` and `start_by` fail
   visibly; a dependency becomes ready on its piece's acceptance; stale
   results, checkpoints and logs are refused.
-- Restart: stop the process mid-flight (fake clock), reopen; nothing requeues
-  without custody evidence from the worker; keyed replay after restart.
+- Restart: stop the process mid-flight (fake clock), reopen; custody survives
+  reconnecting within the recovery window and exact release survives restart;
+  keyed replay after restart.
 - Lock: a `Blobs` fake that blocks in `Stat` never blocks another machine's
   check-in.
 - Clock lint: no `time.Now`, `Sleep`, `After` or `Tick` in `core` or `store`.

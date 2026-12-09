@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -51,6 +52,8 @@ type Client struct {
 	token  string
 	hc     *http.Client
 	period time.Duration // transport recovery period (RFC 6298's one second)
+
+	legacyCheckin atomic.Bool // the queue rejects the live_tree field
 }
 
 // New builds a client from explicit values, filling empty ones from the
