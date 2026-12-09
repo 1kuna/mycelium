@@ -40,18 +40,16 @@ func TestLargeBuildIsNotRefused(t *testing.T) {
 	}
 }
 
-// #2832: device setup on an idle card beside sibling work starts, holding
-// only its card.
-func TestSetupOnIdleCardBesideSiblingWork(t *testing.T) {
+func TestGPUBuildBesideSiblingWork(t *testing.T) {
 	m := node("a", 16, 128, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+	m.Prewarm = true
 	sib := cardJob("sib", "cuda", 1, 4, 16, 20)
 	run(&m, &sib, t0.Add(-time.Minute), "cuda:0")
 	j := cardJob("j", "cuda", 1, 4, 16, 20)
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env-cuda"}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, sib, j))
-	s := startOf(p, "j")
-	if s == nil || !s.Prepare || len(s.Devices) != 1 || s.Devices[0] != "cuda:1" {
-		t.Fatalf("start %+v, want a preparing start on cuda:1", s)
+	if st := startOf(p, "j"); st != nil || len(p.Fences) != 0 || len(p.Stops) != 0 || p.Prewarm["a"] != j.Variants[0].Environment {
+		t.Fatalf("build must prepare without taking device room: %+v", p)
 	}
 }
 

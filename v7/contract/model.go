@@ -296,6 +296,8 @@ type Variant struct {
 	Tools          []string           `json:"tools,omitempty"`
 	Sidecars       bool               `json:"sidecars,omitempty"`
 	CPUFallback    bool               `json:"cpu_fallback,omitempty"` // allowed by advanced.allow_cpu_fallback
+
+	SidecarEnvironments []EnvironmentRecipe `json:"sidecar_environments,omitempty"`
 }
 
 // Observation is one ended attempt, the only input to learning.
@@ -361,10 +363,27 @@ func FailedKey(v Variant) string {
 // Prepared reports a variant that needs no environment build or
 // qualification check on a machine whose Ready list is ready.
 func Prepared(v Variant, ready []string) bool {
-	if v.Environment != nil && v.Environment.Key != "" && !slices.Contains(ready, v.Environment.Key) {
+	if v.MissingEnvironment(ready) != nil {
 		return false
 	}
 	return v.Extension == "" || slices.Contains(ready, ReadyKey(v))
+}
+
+// MissingEnvironment is the first absent recipe, in main and sidecar order.
+func (v Variant) MissingEnvironment(ready []string) *EnvironmentRecipe {
+	if v.Environment != nil && v.Environment.Key != "" && !slices.Contains(ready, v.Environment.Key) {
+		return v.Environment
+	}
+	for i := range v.SidecarEnvironments {
+		if r := &v.SidecarEnvironments[i]; !slices.Contains(ready, r.Key) {
+			return r
+		}
+	}
+	return nil
+}
+
+func (v Variant) SharedGPUEnvironment() bool {
+	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
 // VariantKey is the stable variant identity: "os/arch/platform/cards".
@@ -443,6 +462,9 @@ type MachineView struct {
 	Running     []RunningAttempt
 	Reserve     uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM bool   // an immediate stop needs a newer memory reading
+
+	Prewarm      bool // worker supports environment builds outside a grant
+	Environments map[string]EnvironmentPreparation
 }
 
 type RunningAttempt struct {
@@ -500,6 +522,8 @@ type JobView struct {
 	Reason          *Reason               // set by core for paused / needs_you; planner keeps it
 	Extension       string                // the extension as submitted (name@version), named when its check fails
 	Recheck         bool                  // `myce extension check`: runs the check even where it failed
+
+	PrivateEnvironment bool // ephemeral data must stay under its attempt's private root
 }
 
 type RouteKey struct {
@@ -573,6 +597,9 @@ type Plan struct {
 	Capacity []CapacityAction
 	Ranked   []string          // job IDs in rank order (status and tests read it)
 	DiskNeed map[string]uint64 // worker -> scratch bytes wanted above the floor
+
+	Prewarm      map[string]*EnvironmentRecipe     // one ranked recipe per worker
+	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.

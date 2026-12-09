@@ -73,6 +73,11 @@ func printHealth(out io.Writer, report contract.HealthReport) error {
 	for _, m := range report.Machines {
 		fmt.Fprintf(&text, "\n%s  idle slot-hours %.2f defect / %.2f opportunity / %.2f legitimate\n",
 			m.ID, m.Idle.Defect, m.Idle.Opportunity, m.Idle.Legitimate)
+		for _, state := range []string{contract.EnvironmentPending, contract.EnvironmentBuilding, contract.EnvironmentReady, contract.EnvironmentFailed} {
+			if n := m.Environments[state]; n > 0 {
+				fmt.Fprintf(&text, "  Environment %s for %d waiting %s.\n", state, n, plural(n, "job"))
+			}
+		}
 		for _, a := range m.Actions {
 			if a.Requests > 0 {
 				fmt.Fprintf(&text, "  %s. Could have cleared the disk check for %d refused %s.\n", a.Action, a.Requests, plural(a.Requests, "request"))

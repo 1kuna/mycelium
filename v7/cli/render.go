@@ -48,7 +48,14 @@ func statusLine(j contract.Job) string {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
 	head := clauses(" on ", clauses(" · ", displayState(j.State), attempt), j.Machine)
-	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)), strings.Join(j.VariantAdvice, " "))
+	environment := ""
+	if p := j.EnvironmentPreparation; p != nil {
+		environment = fmt.Sprintf("Environment %s on %s", p.State, p.Machine)
+		if p.Detail != "" {
+			environment += " (" + p.Detail + ")"
+		}
+	}
+	return clauses(". ", head, clauses("; next: ", oneLine(reason), oneLine(next)), environment, strings.Join(j.VariantAdvice, " "))
 }
 
 func waitLine(s contract.WaitState) string {

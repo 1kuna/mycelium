@@ -243,14 +243,19 @@ func TestNeverStuck(t *testing.T) {
 		}
 		f.until("second starts, preparing", m.runsAny(second.ID))
 	})
-	t.Run("setup on an idle card runs beside work on its sibling", func(t *testing.T) {
+	t.Run("a prewarmed job uses an idle card beside work on its sibling", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
 		m := f.machine("two-gpu-a")
 		busy := f.submit(sized(gpu("busy", 20), 8))
 		f.until("busy runs", m.runsAny(busy.ID))
-		s, _ := locked("setup")
+		s, key := locked("setup")
 		s.Needs = contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 8, HostMemoryGB: 8}
 		setup := f.submit(s)
+		f.step()
+		if m.reply.PrepareKey != key || f.job(setup.ID).Attempt != 0 {
+			t.Fatal("setup must use background preparation before taking the card")
+		}
+		m.ready = []string{key}
 		f.until("setup starts beside it", m.runsAny(setup.ID))
 		if a, b := m.attempt(busy.ID).launch.Devices, m.attempt(setup.ID).launch.Devices; len(a) != 1 || len(b) != 1 || a[0] == b[0] {
 			t.Fatalf("cards %v and %v", a, b)

@@ -311,8 +311,7 @@ const (
 // ---- Environments and extensions: package env --------------------------
 
 // Environments builds and verifies locked environments per machine and
-// runs derived qualification. A build charges the cores, memory and disk
-// it is measured to use; device setup holds only its card.
+// runs derived qualification. Shared GPU recipes build before a grant.
 type Environments interface {
 	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
 	Release(keys ...string)
@@ -323,6 +322,8 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	CacheOnly       bool   // refuse a missing recipe rather than building it
+	BackgroundRAM   uint64 // run a recipe only, in background priority, with this RAM limit
 	PrivateRoot     string // attempt-owned environments, downloads, extension setup and checks
 	Recipe          EnvironmentRecipe
 	Target          ExecutionTarget

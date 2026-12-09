@@ -36,11 +36,12 @@ type route struct {
 	start       time.Time
 	known       bool // start is known
 	prepare     bool
-	backfill    bool // admitted as movable backfill behind a fence
+	missing     *contract.EnvironmentRecipe // shared GPU recipe to build before a grant
+	backfill    bool                        // admitted as movable backfill behind a fence
 }
 
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
-func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil }
+func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil && r.missing == nil }
 
 func (r *route) cardNeed(d *device) int64 {
 	if r.wholeDev {
@@ -167,6 +168,9 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	}
 	if r.ruled != "" {
 		return r
+	}
+	if v.SharedGPUEnvironment() && !j.v.PrivateEnvironment {
+		r.missing = v.MissingEnvironment(m.v.Ready)
 	}
 	if v.Cards > 0 {
 		if r.ruled = r.sizeDevices(); r.ruled != "" {

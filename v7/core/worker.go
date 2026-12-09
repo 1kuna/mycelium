@@ -177,7 +177,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			}
 		}
 		if m != nil {
-			q.admitStarts(w, m, c.Sample, &reply)
+			q.admitStarts(w, m, c.Sample, c.Ready, &reply)
 		}
 		changed = len(w.jobs)+len(w.attempts)+len(w.machines) > 0
 		return nil
@@ -196,7 +196,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		}
 	}
 	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
-		!maps.Equal(m.workerStops, workerStops) {
+		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) || m.prewarm != c.Prewarm || !sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
 	m.workerStops = workerStops
@@ -207,6 +207,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		}
 	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
+	m.prewarm, m.environments = c.Prewarm, c.Environments
 	for _, r := range c.Attempts {
 		if a := q.attempts[store.AttemptID(r.Ref)]; a != nil && a.Session == c.Session && r.ApplicationProgress != nil {
 			a.App = retainProgress(a.App, *r.ApplicationProgress, now)
@@ -218,6 +219,15 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	m.period = reply.Period
 	reply.Off, reply.Leaving, reply.Needed, reply.Tools = m.rec.Off, m.rec.Leaving, q.neededKeys(), q.tools()
+	if recipe := q.plan.Prewarm[c.Machine]; recipe != nil && c.Prewarm && !reply.Leaving && reply.Off == "" {
+		if _, needed := reply.Needed[recipe.Key]; needed && !slices.Contains(c.Ready, recipe.Key) {
+			reply.PrepareKey = recipe.Key
+			if c.Environments[recipe.Key].State != contract.EnvironmentBuilding {
+				reply.Recipe = recipe
+			}
+			reply.Period, m.period = busyPeriod, busyPeriod
+		}
+	}
 	scratch, waiting := q.plan.DiskNeed[c.Machine]
 	for _, vol := range c.Sample.Disk {
 		want, wanted := scratch, waiting
@@ -237,6 +247,12 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		reply.Release = &t
 	}
 	return reply, nil
+}
+
+func sameEnvironments(a, b map[string]contract.EnvironmentPreparation) bool {
+	return maps.EqualFunc(a, b, func(x, y contract.EnvironmentPreparation) bool {
+		return x.State == y.State && x.Detail == y.Detail && reflect.DeepEqual(x.RetryAt, y.RetryAt)
+	})
 }
 
 // tools names every tool a live job needs (needs.tools), the only PATH
@@ -467,7 +483,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
-func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, reply *contract.CheckinReply) {
+func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, ready []string, reply *contract.CheckinReply) {
 	pending := map[contract.AttemptRef]bool{}
 	var starts []contract.Directive
 	reply.Directives = slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
@@ -501,6 +517,12 @@ func (q *Queue) admitStarts(w *txn, m *machine, sample contract.Sample, reply *c
 	for _, d := range starts {
 		id := store.AttemptID(d.Ref)
 		a := w.attemptOr(id)
+		if a.Unsent && d.Launch.CacheOnly && d.Launch.Variant.MissingEnvironment(ready) != nil {
+			wa := w.attempt(id)
+			wa.Released = true
+			q.endAttempt(w, wa, contract.OutcomePlanned, &contract.Cause{Operation: "environment", Code: contract.CauseEnvironmentNotReady}, nil)
+			continue
+		}
 		hold(a)
 		if sample.PoolsRoom(a.Ref, expected, exclusive) {
 			if a.Unsent {
@@ -789,6 +811,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt) contract.Launch {
 	}
 	if vs := q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(vs) {
 		l.Variant = vs[a.Variant]
+		l.CacheOnly = s.WorkerData != contract.WorkerDataEphemeral && l.Variant.SharedGPUEnvironment()
 		l.Check = a.Prepare && l.Variant.Extension != ""
 		if len(s.ExtensionCheck) > 0 && l.Variant.Extension != "" {
 			l.Check, l.CheckOnly = true, true // `myce extension check`: qualify, run nothing else

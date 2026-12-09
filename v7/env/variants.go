@@ -224,12 +224,15 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		}
 		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {
-			r = withExtensionFiles(r, e)
-			r.Platform = t.Platform
-			if r.Key == "" {
-				r.Key = RecipeKey(r)
-			}
+			r = extensionRecipe(r, e, t.Platform)
 			v.Environment = &r
+		}
+		seen := map[string]bool{ev.Execution.Main.Environment: true, "": true}
+		for _, sc := range ev.Execution.Sidecars {
+			if r, ok := ev.Environments[sc.Environment]; ok && !seen[sc.Environment] {
+				v.SidecarEnvironments = append(v.SidecarEnvironments, extensionRecipe(r, e, t.Platform))
+				seen[sc.Environment] = true
+			}
 		}
 		out = append(out, v)
 	}
@@ -240,6 +243,15 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		return nil, err
 	}
 	return out, nil
+}
+
+func extensionRecipe(r contract.EnvironmentRecipe, x *contract.Extension, platform string) contract.EnvironmentRecipe {
+	r = withExtensionFiles(r, x)
+	r.Platform = platform
+	if r.Key == "" {
+		r.Key = RecipeKey(r)
+	}
+	return r
 }
 
 var _ contract.VariantCompiler = Variants

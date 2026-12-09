@@ -134,6 +134,13 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 		Build: []string{"/bin/sh", "-c", `printf '#!/bin/sh\nexec "%s" -c "print(42)"\n' "$PWD/venv/bin/python" > venv/bin/fixture && chmod +x venv/bin/fixture`},
 	}, Logs: &bytes.Buffer{}}
 	key := RecipeKey(req.Recipe)
+	warm := req
+	warm.BackgroundRAM = 2 << 30
+	launch := req
+	launch.CacheOnly = true
+	if _, err := c.Prepare(t.Context(), launch); err == nil || len(r.started()) != 0 {
+		t.Fatalf("cold GPU grant built an environment: %v", err)
+	}
 	legacy := filepath.Join(c.root, "envs", key)
 	if err := os.MkdirAll(legacy, 0700); err != nil {
 		t.Fatal(err)
@@ -145,7 +152,7 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	if slices.Contains(c.Ready(contract.Inventory{}), key) {
 		t.Fatal("relocated cache was advertised ready")
 	}
-	act, err := c.Prepare(t.Context(), req)
+	act, err := c.Prepare(t.Context(), warm)
 	if err != nil {
 		t.Fatal(err, req.Logs)
 	}
@@ -159,10 +166,13 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 		if _, ok := s.Env["MYCE_TOKEN"]; ok || len(s.Devices) > 0 {
 			t.Fatalf("a build saw the token or a device: %+v", s)
 		}
+		if !s.Background || s.MemoryLimit != warm.BackgroundRAM {
+			t.Fatal("preparation must use background CPU priority and a host RAM limit")
+		}
 	}
 	builds := len(r.started())
 	c.Release(act.Key)
-	if again, err := c.Prepare(t.Context(), req); err != nil || again.Dir != act.Dir || len(r.started()) != builds {
+	if again, err := c.Prepare(t.Context(), launch); err != nil || again.Dir != act.Dir || len(r.started()) != builds {
 		t.Fatalf("present environment rebuilt: %v", err)
 	}
 	c.Release(act.Key)
@@ -188,6 +198,9 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	}
 	if slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
 		t.Fatal("evicted environment still ready")
+	}
+	if _, err := c.Prepare(t.Context(), launch); err == nil || len(r.started()) != builds {
+		t.Fatalf("eviction caused the GPU grant to run a build: %v", err)
 	}
 	if _, err := c.Prepare(t.Context(), req); err != nil || len(r.started()) == builds {
 		t.Fatalf("evicted environment did not rebuild: %v", err)

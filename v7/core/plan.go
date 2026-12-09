@@ -129,6 +129,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
 		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > silentAfter, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
+		Prewarm: m.prewarm, Environments: m.environments,
 	}
 	if v.Off == "" && m.rec.Leaving {
 		v.Off = "leaving"
@@ -149,6 +150,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		WaitingSince: j.WaitingSince, InteractiveTurn: j.InteractiveTurn,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
 		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
+		PrivateEnvironment: s.WorkerData == contract.WorkerDataEphemeral,
 	}
 	if s.WallTime != "" {
 		if d, err := time.ParseDuration(s.WallTime); err == nil && d > 0 {
@@ -337,6 +339,9 @@ func (q *Queue) neededKeys() map[string]string {
 		for _, v := range q.variants[j.ID] {
 			if v.Environment != nil {
 				need(v.Environment.Key, j.Spec.Class)
+			}
+			for _, recipe := range v.SidecarEnvironments {
+				need(recipe.Key, j.Spec.Class)
 			}
 		}
 	}
