@@ -16,3 +16,6 @@ func RenameDurable(from, to string) error {
 	}
 	return windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 }
+
+// SyncParent is implicit in RenameDurable on Windows.
+func SyncParent(string) error { return nil }

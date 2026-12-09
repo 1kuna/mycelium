@@ -31,7 +31,8 @@ import (
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB          string // the queue database; the file store sits beside it
+	DB          string // the queue database
+	FileStore   FileStoreConfig
 	Clock       contract.Clock
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
 	NASRoot     string        // accepted checkpoints are mirrored here, when set
@@ -48,6 +49,7 @@ type QueueNode struct {
 	cfg      QueueConfig
 	mirror   mirror // nil without a NAS root
 	pressure <-chan struct{}
+	migrate  *files.Store
 }
 
 // mirror is the checkpoint mirror as the node drives it (*files.Mirror).
@@ -73,11 +75,22 @@ func (h withHealth) View(ctx context.Context) (contract.View, error) {
 
 func (n *QueueNode) health() contract.Queue { return withHealth{n.Queue, n.mirror} }
 
-// NewQueue opens the queue database at cfg.DB and the file store beside it.
+// NewQueue opens the queue database and its configured file store.
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
-	root := filepath.Dir(cfg.DB)
-	if err := os.MkdirAll(root, 0o700); err != nil {
+	local := filepath.Dir(cfg.DB)
+	if err := cfg.FileStore.validate(local); err != nil {
 		return nil, err
+	}
+	if err := os.MkdirAll(local, 0o700); err != nil {
+		return nil, err
+	}
+	root := cfg.FileStore.Root
+	if root == "" {
+		root = local
+	}
+	var legacy string
+	if cfg.FileStore.Migrate {
+		legacy = local
 	}
 	n := &QueueNode{cfg: cfg}
 	host := "queue"
@@ -87,7 +100,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	ctx := context.Background()
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
-	blobs, err := files.OpenStore(root, 0, files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
+	blobs, err := files.OpenStore(root, cfg.FileStore.MinFreeBytes, files.WithStoreLocation(legacy, cfg.FileStore.Mount), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
 		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
@@ -102,11 +115,18 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return nil, err
 	}
 	n.pressure = blobs.Pressure()
-	var storeHost, storeVolume string
+	var storeHost string
+	var storeVolume func() string
 	if cfg.API.Local != nil {
-		if vol, err := probe.Volume(root); err == nil {
-			storeHost, storeVolume = cfg.API.Local.Host, vol.ID
+		storeHost = cfg.API.Local.Host
+		if cfg.FileStore.Mount != "" {
+			storeVolume = blobs.Volume
+		} else if vol, err := probe.Volume(root); err == nil {
+			storeVolume = func() string { return vol.ID }
 		}
+	}
+	if cfg.FileStore.Migrate {
+		n.migrate = blobs
 	}
 	q, err := core.Open(core.Config{
 		DB: cfg.DB, Clock: cfg.Clock, Blobs: blobs,
@@ -165,6 +185,9 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	}
 	loop(&deliverErr, func() error { return api.Deliver(ctx, n.health(), n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock) })
 	loop(&sweepErr, func() error { return n.sweep(ctx) })
+	if n.migrate != nil {
+		go n.moveFiles(ctx)
+	}
 	if n.mirror != nil {
 		go func() {
 			if err := n.mirror.Run(ctx, n.Queue); err != nil {
@@ -202,6 +225,42 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 		}
 		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil && ctx.Err() == nil {
 			log.Printf("queue: file retention: %v", err)
+		}
+	}
+}
+
+// The migration has its own loop so a share interruption cannot hold queue
+// work or the ordinary expiry pass. The pause file lives on local storage.
+func (n *QueueNode) moveFiles(ctx context.Context) {
+	pause := filepath.Join(filepath.Dir(n.cfg.DB), "file-store.pause")
+	paused := func() bool {
+		_, err := os.Stat(pause)
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	var total int64
+	for ctx.Err() == nil {
+		var reported int64
+		var last files.Migration
+		err := n.migrate.Migrate(ctx, paused, func(p files.Migration) {
+			last = p
+			if p.Bytes-reported >= 1<<30 {
+				reported = p.Bytes
+				log.Printf("queue: file-store migration verified and unlinked %d content bytes total", total+p.Bytes)
+			}
+		})
+		total += last.Bytes
+		if last.Files > 0 {
+			log.Printf("queue: file-store migration moved %d entries, %d content bytes this pass, %d total", last.Files, last.Bytes, total)
+		}
+		if err != nil && ctx.Err() == nil {
+			log.Printf("queue: file-store migration paused on error: %v", err)
+		}
+		// Recovery from a share outage or a pressure hold does not need
+		// another deploy. Waiting a minute avoids hammering an absent mount.
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.cfg.Clock.After(time.Minute):
 		}
 	}
 }

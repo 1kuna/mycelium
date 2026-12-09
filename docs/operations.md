@@ -307,6 +307,42 @@ A queue still running a build from before #2916 has no self-upgrade.
 Install the deployed build on it once with `myce install queue`. Every later
 deploy converges on its own.
 
+### Move a v7 queue file store
+
+The queue keeps its database on local disk. To place new verified blobs and
+resumable uploads on a mounted share, create a dedicated store directory
+on that share, containing `blobs/`, `uploads/` and `tmp/`. Write
+`file-store.json` beside the queue database with the private paths:
+
+```json
+{
+  "root": "/absolute/mount/queue-store",
+  "mount": "/absolute/mount",
+  "min_free_bytes": 0,
+  "migrate": true
+}
+```
+
+Without this file, the queue keeps its store beside the database. Set
+`mount` for shared storage so a missing mount cannot turn into writes to
+the queue host's local disk. A zero `min_free_bytes` uses the destination
+volume's normal floor. Set a larger floor when other services on that
+volume need more free space.
+
+The queue reads the settings at startup, including when a release
+re-executes. With `migrate` enabled, it serves both locations and moves
+existing blobs and settled upload prefixes in the background. It checks
+destination bytes against their SHA-256 before publishing and removing the
+local source. A paused or interrupted move can resume from the remaining
+files. Retention still expires eligible files after 72 hours.
+
+To pause the background move, create `file-store.pause` beside the database.
+Remove it to resume on the next maintenance pass. After an outage, the queue
+continues its local control loop, legacy reads remain available during the
+move, and requests requiring the share retry when it returns. Check the
+migration log and verify the local `blobs/` and `uploads/` have drained
+before setting `migrate` to false or removing the old directories.
+
 ### v7 worker disk retention
 
 The worker checks the disk floor on check-in and sweeps when a volume crosses
