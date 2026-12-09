@@ -17,10 +17,12 @@ the RAM reserve. [Scheduling model](scheduling-model.md) · [Memory v2](../desig
 Card width follows physical compatibility and the measured or declared
 device demand. The first choice is one card. An oversized, shardable
 command uses the smallest same-host set that can hold an even split.
-A discrete cold job uses one compatible card's live reach if it has no
-measurement or declared size. Explicit exclusive-device jobs and
-execution lanes that require exclusive access hold their assigned cards
-whole. [GPU placement ruling](../DECISIONS.md#gpu-placement-2026-12-09)
+Without a recipe measurement or declared size, the planner sizes a cold
+discrete GPU job separately on each candidate card. It charges the selected
+card's usable reach after managed attempts release, leaving out bytes the
+driver reports as unavailable. Explicit exclusive-device jobs and execution
+lanes that require exclusive access hold their assigned cards whole.
+[GPU placement ruling](../DECISIONS.md#gpu-placement-2026-12-09)
 
 For each pool, an attempt starts with expected peak `E`, commits
 `c = max(E, footprint, high_water)` and holds `h = c − footprint`. A missing
@@ -29,8 +31,9 @@ footprint leaves the full commitment held. Available slack is
 `P` is the largest observed owner footprint in the last 24 hours,
 measured only when the worker has no attempts. A pool admits an attempt
 when its expected peak fits that slack, subject to device exclusivity.
-For an exclusive card, no other attempt can claim its memory and the
-card's idle driver overhead is accounted for at launch.
+For an exclusive card, the grant reserves every byte of its nominal
+capacity to represent sole use. The planner still checks the job's memory
+estimate against measured slack. Driver overhead stays outside that slack.
 
 Before sending a start, the queue rechecks the pools named in the grant
 against the worker's current sample and the commitments ahead of it.
@@ -51,7 +54,7 @@ platform family.
 | Clean sibling history | Maximum of the last 20 accepted peaks for the base recipe, shared by its pieces |
 | Declared first-run size | Host and device values charged to their respective pools, with hard minimums applied |
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
-| Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the reach of one compatible card |
+| Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
 
 Clean acceptance clears an exact-recipe raise for that pool. A kernel
 OOM kill, a verified RAM shortage stop over the grant, or a failed card

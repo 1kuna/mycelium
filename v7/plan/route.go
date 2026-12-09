@@ -43,11 +43,18 @@ type route struct {
 func (r *route) open() bool      { return r.ruled == "" && r.block == nil }
 func (r *route) startable() bool { return r.open() && r.fits && r.fence == nil && r.missing == nil }
 
+func (r *route) cardPeak(pl *pool) int64 {
+	if r.est.CardSource == contract.MemoryCapacity && pl != nil {
+		return max(r.card, pl.reach, 1) // a full card supplies no cold estimate
+	}
+	return r.card
+}
+
 func (r *route) cardNeed(d *device) int64 {
 	if r.wholeDev {
 		return d.ceil
 	}
-	return r.card
+	return r.cardPeak(d.pool)
 }
 
 // need is the room the route reserves: E on RAM and on each discrete card.
@@ -234,6 +241,8 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 			} else if free := m.slack("ram", every); free < r.host {
 				detail += fmt.Sprintf("; current readings account for %s after running attempts release",
 					gib(max(0, free)))
+			} else if len(m.freeCards(r, every)) < r.width {
+				detail += "; usable device memory remains too low after running attempts release"
 			}
 			if placement := r.placement(nil); placement != "" {
 				detail = placement + "; " + detail
@@ -269,14 +278,6 @@ func (r *route) sizeDevices() string {
 		return "no compatible " + v.Target.Platform + " card"
 	}
 	total := max(v.MinDeviceBytes, r.est.PeakCard)
-	if r.est.CardSource == contract.MemoryCapacity && !m.unified {
-		total = max(v.MinDeviceBytes, m.v.SingleCardReach(*v, r.j.v.PinDevice))
-		if total == 0 {
-			// Keep an unknown cold estimate out of a full pool. A subsequent
-			// sample can establish a nonzero reach.
-			total = largest
-		}
-	}
 	if m.unified {
 		// The learned and declared footprint is in RAM, not a device pool.
 		total = v.MinDeviceBytes
@@ -497,7 +498,6 @@ func (p *pass) estimate(j *job, vi int, m *machine) contract.Estimate {
 		if device > 0 {
 			e.CardSource = contract.MemoryDeclared
 		} else {
-			e.PeakCard = m.v.SingleCardReach(*v, j.v.PinDevice)
 			e.CardSource = contract.MemoryCapacity
 		}
 	}
@@ -659,8 +659,8 @@ func (p *pass) tieKey(a, b *route) (int, string) {
 func (r *route) fitSlack() int64 {
 	s := r.m.slack("ram", nil) - r.host
 	for _, id := range r.devices {
-		if r.m.pools[id] != nil {
-			s = min(s, r.m.slack(id, nil)-r.card)
+		if pl := r.m.pools[id]; pl != nil {
+			s = min(s, r.m.slack(id, nil)-r.cardPeak(pl))
 		}
 	}
 	return s

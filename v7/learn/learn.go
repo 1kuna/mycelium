@@ -279,7 +279,7 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), m.SingleCardReach(v, ""), device, false)
+		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
 	}
 	return out
 }
@@ -326,8 +326,8 @@ func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.
 //  3. sibling clean window maximum across the same command and environment (sibling);
 //  4. declared first-run size (declared);
 //  5. platform family median (RAM only, capped at live reach);
-//  6. cold unknown live reach (capacity: live RAM reach, or one compatible
-//     discrete card's live reach — never sharding before a measurement exists).
+//  6. cold unknown live reach (capacity: live RAM reach, or zero until the
+//     planner sizes the selected discrete card from its own readings).
 func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, maxCap, reach, typed uint64, useMedian bool) (uint64, contract.MemorySource) {
 	if w := e.windows[string(memoryWork)+"\x00"+fam+"\x00"+pool]; w != nil {
 		if w.raised > 0 {

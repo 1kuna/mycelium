@@ -10,6 +10,59 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestColdGPUCardReach(t *testing.T) {
+	const driverBytes = 40 << 20
+	for _, tc := range []struct {
+		name  string
+		fence bool
+	}{
+		{name: "cold head uses idle card"},
+		{name: "cold job backfills beside a fenced head", fence: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFleet(t, xpuHost)
+			m := f.machine("xpu-a")
+			m.deviceUsed = map[string]uint64{"xpu:0": driverBytes}
+			xpu := func(name string, gb float64) contract.Spec {
+				spec := sized(gpu(name, gb), 4)
+				spec.Needs.Platform.Required = []string{"xpu"}
+				return spec
+			}
+			onBusyCard := func(name string, gb float64) contract.Spec {
+				spec := xpu(name, gb)
+				spec.Needs.GPU = &contract.GPUSelection{Devices: []string{"xpu:1"}}
+				spec.RequirementReasons = map[string]string{"device": "exercise this card's memory pool"}
+				return spec
+			}
+			blocker := onBusyCard("blocker", 16)
+			blocker.WallTime = "1h"
+			resident := f.submit(blocker)
+			f.until("resident starts on second card", m.runsAny(resident.ID))
+			f.step() // publish the resident's device footprint
+			if tc.fence {
+				head := f.submit(class(onBusyCard("head", 22), "deadline"))
+				f.until("higher-ranked head fences the busy card", func() bool {
+					view, err := f.node.Queue.View(f.ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return slices.ContainsFunc(view.Plan.Fences, func(fence contract.Fence) bool {
+						return fence.Head == head.ID && fence.Pool == "xpu:1"
+					})
+				})
+			}
+			cold := f.submit(xpu("new-recipe", 0))
+			f.until("cold recipe starts with the idle card's usable bytes", m.runsAny(cold.ID))
+			grant := m.attempt(cold.ID).launch
+			if !slices.Equal(grant.Devices, []string{"xpu:0"}) ||
+				grant.Expected["xpu:0"] != 24*gib-driverBytes || grant.WholeDevices || !m.runs(resident.ID) {
+				t.Fatalf("cold attempt devices %v, charge %v, exclusive %v; resident still running %v",
+					grant.Devices, grant.Expected, grant.WholeDevices, m.runs(resident.ID))
+			}
+		})
+	}
+}
+
 // Fake-clock scenario tests encoding the unified placement and scheduling
 // model (docs/v7/scheduling-model.md). Every subtest is designed to fail on
 // the pre-model v7 implementation and pass under the unified model.

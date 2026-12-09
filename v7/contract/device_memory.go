@@ -53,24 +53,3 @@ func (p Pool) Reach(readings []AttemptReading) uint64 {
 	}
 	return min(free-min(free, p.ReserveBytes), p.Ceiling())
 }
-
-// SingleCardReach is the largest reachable amount on one compatible card.
-// A card lacking a sample can be sized, but waits for that sample to launch.
-func (m MachineView) SingleCardReach(v Variant, pin string) uint64 {
-	lane, _ := m.Inventory.Lane(v.Target)
-	var reach uint64
-	for _, d := range m.Inventory.Devices {
-		if d.Unified || !lane.DeviceFor(v, d, pin) {
-			continue
-		}
-		bytes := d.MemoryBytes
-		for _, p := range m.Sample.Pools {
-			if p.Name == d.ID {
-				bytes = min(bytes, p.Reach(m.Sample.Attempts))
-				break
-			}
-		}
-		reach = max(reach, bytes)
-	}
-	return reach
-}

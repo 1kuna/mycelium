@@ -341,7 +341,9 @@ func (r *route) placement(g gone) string {
 	}
 	if r.wholeDev {
 		card += " reserved whole"
-	} else {
+	} else if len(r.devices) > 0 {
+		card += " with " + gib(r.cardPeak(r.m.pools[r.devices[0]])) + " device memory"
+	} else if r.est.CardSource != contract.MemoryCapacity {
 		card += " with " + gib(r.card) + " device memory"
 	}
 	return card

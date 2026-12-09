@@ -45,6 +45,7 @@ myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import
 Mycelium measures every run's peak and sizes later runs of the same frozen recipe (command, environment and inputs) from it. Pieces of one job share their base recipe, so the first piece to finish sizes its siblings. Declarations size only the first run, so declare the real peak and never pad it: an inflated figure keeps the job off machines it fits. Take it from a finished job's `memory_attempts[].memory_peak` (`pools_gb` per pool; `combined_host_gb` on unified memory).
 
 - `needs.memory_gb` is the job's total GPU memory peak, or its RAM peak for CPU work. `needs.host_memory_gb` is host RAM beside a GPU.
+- A first run without a device size or recipe measurements can start on one discrete card using that card's measured usable memory. Its own measured peak sizes later runs.
 - `min_device_memory_gb`, `min_host_memory_gb` and `min_cpu_cores` are hard floors. Leave them out unless the job cannot run below them.
 - **Fit one card, then batch.** A job that fits one card gets one card, and shareable jobs pack onto cards already in use when their peaks fit. Each job loads its own copy of a model, so push many requests through one loaded model inside one job.
 - **Share cards.** `advanced.exclusive: device` holds whole cards that nothing joins; request it only when the work truly needs a card alone.

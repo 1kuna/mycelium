@@ -203,7 +203,7 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 			card := v.MinDeviceBytes
 			cardSource := contract.MemoryDeclared
 			if card == 0 && platform != "cpu" && !m.unified {
-				card, cardSource = m.v.SingleCardReach(v, ""), contract.MemoryCapacity
+				cardSource = contract.MemoryCapacity
 			}
 			e := contract.Estimate{Cores: float64(v.CPUCores), PeakHost: v.FirstRunHost, PeakCard: card, CardSource: cardSource,
 				Duration: contract.Unknown, Spread: contract.Unknown, Setup: contract.Unknown}
@@ -270,7 +270,7 @@ func (p *pass) addOpportunities(out []opportunity, r *route, code, action string
 				a.idle = !slices.ContainsFunc(r.m.holders, func(h *holder) bool { return slices.Contains(h.devices, id) })
 				a.slack = r.m.slack("ram", nil) - r.host
 				if d.pool != nil {
-					a.slack = min(a.slack, r.m.slack(id, nil)-r.card)
+					a.slack = min(a.slack, r.m.slack(id, nil)-r.cardPeak(d.pool))
 				}
 			}
 			out = append(out, a)
