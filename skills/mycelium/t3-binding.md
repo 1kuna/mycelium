@@ -39,6 +39,5 @@ with `myce result JOB_ID --out DIR`. Replay with the same target and key.
 
 ## When delivery fails
 
-Retries reuse `delivery_id`. After five failed attempts, `notify.state`
-becomes `failed`. Check the receiver named by `myce status`, fix it, and
-register it under the same name to redeliver.
+Retries reuse `delivery_id`. After five failed attempts, delivery waits for
+the receiver: fix it and register it again under the same name to redeliver.
