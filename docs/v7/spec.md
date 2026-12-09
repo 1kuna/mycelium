@@ -319,12 +319,14 @@ maintenance:
   `--now` stops everything.
 - **Sudden loss**: after a measured check-in allowance with no contact, the
   machine is gone and its work requeues (saving jobs from their last save).
-  Queue delay alone is never loss. If most workers go quiet at once, the queue
-  treats it as its own network problem and waits.
+  A check-in from the bound session or its successor counts as contact at
+  arrival, even if it times out waiting for the queue writer. Only successful
+  reconciliation updates the sample or exchanges directives. If most workers
+  go quiet at once, the queue treats it as its own network problem and waits.
 - **Restart safety**: the queue's database is on disk before it confirms
-  anything; after a restart it waits for workers to report before requeueing
-  what nobody reported. A restarted worker adopts or cleans its attempts
-  before reporting. A worker that loses the network keeps running its jobs,
+  anything; after its listener is ready it gives workers the full restart
+  grace to report before requeueing what nobody reported. A restarted worker
+  adopts or cleans its attempts before reporting. A worker that loses the network keeps running its jobs,
   keeps logs and results, starts nothing new, and sends everything on
   reconnect. After a split, the copy with the newest complete save (or the
   current attempt) keeps running and the other stops.

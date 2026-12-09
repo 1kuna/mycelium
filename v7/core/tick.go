@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"log"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
@@ -12,9 +14,10 @@ import (
 // kill, give_up_at and production start windows fail visibly, timed pauses
 // end, and history older than retention is pruned.
 func (q *Queue) Tick(ctx context.Context) error {
+	var lost []machineLoss
 	q.mu.Lock()
 	err := q.tx(func(w *txn) error {
-		q.tickMachines(w)
+		lost = q.tickMachines(w)
 		q.tickStops(w)
 		q.tickJobs(w)
 		return nil
@@ -23,33 +26,48 @@ func (q *Queue) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	for _, l := range lost {
+		log.Printf("queue: machine %q lost: last check-in %v, last contact %v, deadline %v (allowance %s)",
+			l.machine, l.lastSeen.UTC(), l.contact.UTC(), l.deadline.UTC(), l.allowance)
+	}
 	if err := q.prune(); err != nil {
 		return err
 	}
 	return q.planPass()
 }
 
+type machineLoss struct {
+	machine                     string
+	lastSeen, contact, deadline time.Time
+	allowance                   time.Duration
+}
+
 // tickMachines declares silent machines lost. If most machines go quiet at
 // once, the queue treats it as its own network problem and waits.
-func (q *Queue) tickMachines(w *txn) {
-	var past []*machine
+func (q *Queue) tickMachines(w *txn) []machineLoss {
+	var past []machineLoss
+	q.contactMu.Lock()
 	for _, m := range q.machines {
-		elapsed, allowance := w.now.Sub(m.lastSeen), m.allowance()
-		if m.lastSeen.IsZero() {
-			// Restart safety: wait for reports before requeueing.
-			elapsed, allowance = w.now.Sub(q.openedAt), max(allowance, q.cfg.RestartGrace)
+		since, allowance := q.lossWindow(m)
+		arrived := q.contacts[m.rec.ID].arrived
+		if arrived.After(since) {
+			since = arrived
 		}
-		if elapsed > allowance {
-			past = append(past, m)
+		if deadline := since.Add(allowance); w.now.After(deadline) {
+			past = append(past, machineLoss{m.rec.ID, m.lastSeen, arrived, deadline, allowance})
 		}
 	}
+	q.contactMu.Unlock()
 	if len(q.machines) >= 2 && 2*len(past) > len(q.machines) {
-		return
+		return nil
 	}
-	for _, m := range past {
+	lost := past[:0]
+	for _, l := range past {
+		m := q.machines[l.machine]
 		if m.lost {
 			continue
 		}
+		lost = append(lost, l)
 		m.lost = true
 		w.kick = true
 		for id, a := range q.attempts {
@@ -58,6 +76,7 @@ func (q *Queue) tickMachines(w *txn) {
 			}
 		}
 	}
+	return lost
 }
 
 // tickStops escalates a stop that outlived its grace and one control window

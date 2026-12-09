@@ -30,12 +30,57 @@ func (m *machine) allowance() time.Duration {
 	return max(a, 3*busyPeriod)
 }
 
+type machineContact struct {
+	session  string
+	previous []string
+	arrived  time.Time
+}
+
+func (q *Queue) bindContact(m *store.Machine) {
+	q.contactMu.Lock()
+	defer q.contactMu.Unlock()
+	c := q.contacts[m.ID]
+	if c.session != m.Session {
+		c.arrived = time.Time{}
+	}
+	c.session, c.previous = m.Session, m.Previous
+	q.contacts[m.ID] = c
+}
+
+// noteContact records transport liveness separately from accepted reports.
+// A timed-out request is evidence until its arrival ages out. Its sample and
+// directives still require a non-cancelled reconciliation under mu.
+func (q *Queue) noteContact(c contract.Checkin) {
+	q.contactMu.Lock()
+	defer q.contactMu.Unlock()
+	bound, ok := q.contacts[c.Machine]
+	if !ok || c.Session != bound.session && (slices.Contains(bound.previous, c.Session) ||
+		c.PreviousSession == "" || c.PreviousSession != bound.session && !slices.Contains(bound.previous, c.PreviousSession)) {
+		return
+	}
+	bound.arrived = q.clock.Now()
+	q.contacts[c.Machine] = bound
+}
+
+// lossWindow uses the same accepted-report allowance in status and loss
+// decisions. Only loss may also count unreconciled transport contact.
+func (q *Queue) lossWindow(m *machine) (time.Time, time.Duration) {
+	if m.lastSeen.IsZero() {
+		return q.openedAt, max(m.allowance(), q.cfg.RestartGrace)
+	}
+	return m.lastSeen, m.allowance()
+}
+
 // Checkin records a machine's state, reconciles the attempts it reports and
 // returns every directive for it.
 func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	if c.Machine == "" || c.Session == "" {
 		return contract.CheckinReply{}, fieldErr(contract.CodeRequestInvalid, "machine", "check-in names its machine and session")
 	}
+	if err := ctx.Err(); err != nil {
+		return contract.CheckinReply{}, err
+	}
+	q.noteContact(c)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {

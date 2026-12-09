@@ -172,6 +172,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
+	q.Queue.StartServing()
 	go serve(plain)
 	if n.JoiningListen != "" {
 		l, err := net.Listen("tcp", n.JoiningListen)
