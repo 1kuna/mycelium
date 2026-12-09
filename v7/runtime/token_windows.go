@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	goruntime "runtime"
 	"unsafe"
@@ -71,13 +70,16 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 	if err == nil {
 		err = windows.SetTokenInformation(token, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&dacl)), uint32(unsafe.Sizeof(dacl)))
 	}
+	// Ordinary Win32 tools open shared kernel objects to set up child I/O.
+	// Use medium integrity so those operations can pass the mandatory check.
+	// The restricting SID check still gates private files and worker objects.
 	if err == nil {
-		var low *windows.SID
-		low, err = windows.CreateWellKnownSid(windows.WinLowLabelSid)
+		var medium *windows.SID
+		medium, err = windows.CreateWellKnownSid(windows.WinMediumLabelSid)
 		if err == nil {
-			label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: low, Attributes: windows.SE_GROUP_INTEGRITY}}
+			label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: medium, Attributes: windows.SE_GROUP_INTEGRITY}}
 			err = windows.SetTokenInformation(token, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&label)), label.Size())
-			goruntime.KeepAlive(low)
+			goruntime.KeepAlive(medium)
 		}
 	}
 	if err != nil {
@@ -89,32 +91,26 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 
 func grantAttempt(path string, sid *windows.SID) error {
 	const inherit = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
-	security, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return err
 	}
-	dacl, _, err := security.DACL()
+	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return err
 	}
-	if dacl == nil {
-		return errors.New("the attempt storage has no access control list")
-	}
-	const access = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE | windows.DELETE
-	dacl, err = windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{accessEntry(sid, access, inherit)}, dacl)
+	const deleteChild = 0x0040 // FILE_DELETE_CHILD
+	const access = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE | windows.DELETE | deleteChild
+	dacl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
+		accessEntry(user.User.Sid, windows.GENERIC_ALL, inherit),
+		accessEntry(system, windows.GENERIC_ALL, inherit),
+		accessEntry(sid, access, inherit),
+	}, nil)
 	if err != nil {
 		return err
 	}
-	label, err := windows.SecurityDescriptorFromString("S:(ML;OICI;NW;;;LW)")
-	if err != nil {
-		return err
-	}
-	sacl, _, err := label.SACL()
-	if err != nil {
-		return err
-	}
-	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION,
-		nil, nil, dacl, sacl)
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 }
 
 func accessEntry(sid *windows.SID, access, inherit uint32) windows.EXPLICIT_ACCESS {

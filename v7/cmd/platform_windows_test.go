@@ -108,7 +108,14 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 			t.Fatal(trial.err)
 		}
 	case <-ctx.Done():
-		t.Fatal("worker did not finish the Off path while its job was active")
+		diagnose, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stop()
+		state, stateErr := c.Job(diagnose, j.ID, "")
+		logs, logErr := c.Logs(diagnose, j.ID, 0)
+		for _, line := range logs {
+			t.Log(line.Text)
+		}
+		t.Fatalf("worker did not finish Off: job %s (%s), state error %v, log error %v", state.State, state.Reason, stateErr, logErr)
 	}
 	if err := worker.CheckStorageIdle(trial.root); err != nil {
 		t.Fatal(err)

@@ -184,7 +184,9 @@ func protectDirectory(dir string) error {
 	if err != nil {
 		return err
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + user.User.Sid.String() + ")")
+	// An Owner Rights ACE replaces the owner's implicit WRITE_DAC grant.
+	// The explicit account ACE still grants full control to the worker.
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;" + user.User.Sid.String() + ")")
 	if err != nil {
 		return err
 	}

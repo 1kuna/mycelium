@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ func testWindowsAttempt(t *testing.T, streams string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;" + user.User.Sid.String() + ")")
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;" + user.User.Sid.String() + ")")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +81,7 @@ func testWindowsAttempt(t *testing.T, streams string) {
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "windows", Attempt: 1}, Dirs: d,
 		Env: map[string]string{"MYCE_TEST_HELPER": "parent", "MYCE_TEST_STDIN": streams,
 			"MyCe_Token": "fixture", contract.EnvCheckpointProt: contract.CheckpointProtocolFiles},
-		Command: []string{helper, "-test.run=^TestWindowsChild$", "--", private},
+		Command: []string{helper, "-test.run=^TestWindowsChild$", "--", private, strconv.Itoa(os.Getpid())},
 		Logs:    &logs, MemoryLimit: 512 << 20, Record: func(c contract.Custody) error {
 			custody = c
 			if _, err := os.Stat(filepath.Join(d.Work, "ready")); !errors.Is(err, os.ErrNotExist) {
@@ -162,7 +163,7 @@ func TestWindowsChild(t *testing.T) {
 	default:
 		return
 	}
-	private := os.Args[len(os.Args)-1]
+	private := os.Args[len(os.Args)-2]
 	if _, err := os.ReadFile(private); !os.IsPermission(err) {
 		t.Fatalf("the job could read the worker's file: %v", err)
 	}
@@ -174,6 +175,18 @@ func TestWindowsChild(t *testing.T) {
 	}
 	if !os.IsPermission(err) {
 		t.Fatalf("open worker file for ACL update: %v", err)
+	}
+	pid, err := strconv.ParseUint(os.Args[len(os.Args)-1], 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, access := range []uint32{windows.PROCESS_VM_READ, windows.PROCESS_VM_WRITE, windows.PROCESS_DUP_HANDLE, windows.WRITE_DAC} {
+		if handle, err := windows.OpenProcess(access, false, uint32(pid)); !os.IsPermission(err) {
+			if handle != 0 {
+				windows.CloseHandle(handle)
+			}
+			t.Fatalf("open the worker process with access %#x: %v", access, err)
+		}
 	}
 	if _, ok := os.LookupEnv(contract.EnvToken); ok {
 		t.Fatal("the job received a fleet variable")
