@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -363,17 +364,21 @@ func TestWindowsNetworkLogonIdentity(t *testing.T) {
 	args := []string{exe, "-test.run=^TestWindowsNetworkLogonIdentity$", "--network-logon-probe",
 		sid, filepath.Join(root, "result"), root}
 	line := windows.StringToUTF16Ptr(windows.ComposeCommandLine(args))
-	username := windows.StringToUTF16Ptr("mycelium-job-" + rand.Text())
+	username := windows.StringToUTF16Ptr("mc-" + rand.Text()[:12])
 	domain := windows.StringToUTF16Ptr(".")
 	password := windows.StringToUTF16Ptr(rand.Text())
-	start := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	start := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{})), Flags: windows.STARTF_USESHOWWINDOW, ShowWindow: windows.SW_HIDE}
 	var proc windows.ProcessInformation
 	create := windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateProcessWithLogonW")
-	environment := [2]uint16{}
+	win, err := windows.GetSystemWindowsDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	environment := utf16.Encode([]rune("SYSTEMROOT=" + win + "\x00\x00"))
 	const netCredentialsOnly = 2
 	ok, _, err := create.Call(uintptr(unsafe.Pointer(username)), uintptr(unsafe.Pointer(domain)),
 		uintptr(unsafe.Pointer(password)), netCredentialsOnly, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(exe))),
-		uintptr(unsafe.Pointer(line)), windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT,
+		uintptr(unsafe.Pointer(line)), windows.CREATE_UNICODE_ENVIRONMENT,
 		uintptr(unsafe.Pointer(&environment[0])), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(root))),
 		uintptr(unsafe.Pointer(&start)), uintptr(unsafe.Pointer(&proc)))
 	if ok == 0 {
