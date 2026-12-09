@@ -32,7 +32,8 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		restrict = append(restrict, windows.SIDAndAttributes{Sid: shared})
 	}
 	var original windows.Token
-	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE, &original); err != nil {
+	const access = windows.TOKEN_DUPLICATE | windows.TOKEN_ASSIGN_PRIMARY | windows.TOKEN_QUERY
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), access, &original); err != nil {
 		return 0, nil, err
 	}
 	defer original.Close()
