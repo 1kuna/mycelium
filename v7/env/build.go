@@ -26,18 +26,24 @@ func hash(v any) string {
 // environments on one machine. Where the lock was read from is not
 // identity; its bytes are.
 func RecipeKey(r contract.EnvironmentRecipe) string {
-	return hash(struct {
+	key := hash(struct {
 		Backend, Environment, Python, Lock, Binary string
 		Build                                      []string
 		Files                                      map[string][]byte
 		Assets                                     contract.FileManifest
 	}{r.Backend, r.Environment, r.Python, path.Base(r.LockFile), path.Base(r.Binary), r.Build, r.Files, r.Assets})
+	if r.PublicPackages {
+		// Old cache entries may have been writable by job commands.
+		return hash("public-packages-v1:" + key)
+	}
+	return key
 }
 
 // withExtensionFiles fills an extension recipe's files from its bundle: the
 // lock and companions it names, plus the whole bundle under extension/ when
 // a build step or binary refers to it.
 func withExtensionFiles(r contract.EnvironmentRecipe, x *contract.Extension) contract.EnvironmentRecipe {
+	r.PublicPackages = false
 	if len(r.Files) > 0 {
 		return r
 	}
@@ -109,6 +115,11 @@ func plan(r contract.EnvironmentRecipe, dir, root string) ([][]string, map[strin
 		} else {
 			steps = append(steps, []string{"uv", "venv", "--allow-existing", "--python", r.Python, filepath.Join(dir, "venv")},
 				[]string{"uv", "pip", "sync", "--python", filepath.Join(dir, "venv", "bin", "python"), "requirements.txt"})
+		}
+		if r.PublicPackages {
+			for i := range steps {
+				steps[i] = append(steps[i], "--no-config")
+			}
 		}
 		act["PATH"], act["VIRTUAL_ENV"] = filepath.Join("venv", "bin"), "venv"
 	default:

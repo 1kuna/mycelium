@@ -386,6 +386,20 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
+// RetainsPublicEnvironment requires a worker that can expose the public
+// recipe read-only, including when the job runs without a full sandbox.
+func (v Variant) RetainsPublicEnvironment(m *MachineView) bool {
+	if !m.PublicEnvironments || v.Extension != "" || v.Environment == nil || !v.Environment.PublicPackages {
+		return false
+	}
+	lane, ok := m.Inventory.Lane(v.Target)
+	return ok && (slices.Contains(lane.Sandbox, "bwrap") || slices.Contains(lane.Sandbox, "seatbelt"))
+}
+
+func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
+	return v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
+}
+
 // VariantKey is the stable variant identity: "os/arch/platform/cards".
 func VariantKey(v Variant) string {
 	return v.Target.OS + "/" + v.Target.Arch + "/" + v.Target.Platform + "/" + itoa(v.Cards)
@@ -463,8 +477,9 @@ type MachineView struct {
 	Reserve     uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM bool   // an immediate stop needs a newer memory reading
 
-	Prewarm      bool // worker supports environment builds outside a grant
-	Environments map[string]EnvironmentPreparation
+	Prewarm            bool // worker supports environment builds outside a grant
+	PublicEnvironments bool // worker can retain read-only public environments for ephemeral jobs
+	Environments       map[string]EnvironmentPreparation
 }
 
 type RunningAttempt struct {
@@ -523,7 +538,7 @@ type JobView struct {
 	Extension       string                // the extension as submitted (name@version), named when its check fails
 	Recheck         bool                  // `myce extension check`: runs the check even where it failed
 
-	PrivateEnvironment bool // ephemeral data must stay under its attempt's private root
+	Ephemeral bool // job-owned data must stay under its attempt's private root
 }
 
 type RouteKey struct {

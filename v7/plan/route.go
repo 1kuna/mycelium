@@ -169,7 +169,7 @@ func (p *pass) evaluateVariant(j *job, vi int, m *machine, v *contract.Variant, 
 	if r.ruled != "" {
 		return r
 	}
-	if v.SharedGPUEnvironment() && !j.v.PrivateEnvironment {
+	if v.PreparesBeforeGrant(j.v.Ephemeral, m.v) {
 		r.missing = v.MissingEnvironment(m.v.Ready)
 	}
 	if v.Cards > 0 {

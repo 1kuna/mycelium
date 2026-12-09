@@ -715,15 +715,16 @@ func (w *worker) checkin() contract.Checkin {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	c := contract.Checkin{
-		Machine:         w.cfg.Node.Host,
-		Session:         w.session,
-		PreviousSession: w.prevSession,
-		Version:         w.cfg.Version,
-		Sample:          w.sample,
-		Ready:           ready,
-		Prewarm:         true,
-		Cached:          cached,
-		Attempts:        []contract.AttemptReport{},
+		Machine:            w.cfg.Node.Host,
+		Session:            w.session,
+		PreviousSession:    w.prevSession,
+		Version:            w.cfg.Version,
+		Sample:             w.sample,
+		Ready:              ready,
+		Prewarm:            true,
+		PublicEnvironments: true,
+		Cached:             cached,
+		Attempts:           []contract.AttemptReport{},
 	}
 	c.Environments = maps.Clone(w.prepFailures)
 	if prep := w.preparation; prep != nil {

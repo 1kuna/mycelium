@@ -455,3 +455,64 @@ func TestScenarioEphemeralWorkerData(t *testing.T) {
 		return os.IsNotExist(err)
 	})
 }
+
+func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
+	sandboxes := runtime.Sandboxes()
+	if !slices.Contains(sandboxes, "seatbelt") && !slices.Contains(sandboxes, "bwrap") {
+		t.Skip("this host cannot expose a read-only cache to a plain command")
+	}
+	bin := t.TempDir()
+	uv := filepath.Join(bin, "uv")
+	if err := os.WriteFile(uv, []byte(`#!/bin/sh
+set -eu
+if [ "$1" = pip ]; then
+    mkdir -p "$UV_CACHE_DIR"
+    printf 'download\n' >> "$UV_CACHE_DIR/package"
+    printf 'locked package\n' > installed-package
+fi
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	l := newLive(t)
+	s := contract.Spec{
+		Project: "proj", WorkerData: contract.WorkerDataEphemeral,
+		AllowedMachines: []string{"fake-1"},
+		Needs:           contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1, HostMemoryGB: 1},
+		Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+			Files: map[string][]byte{"requirements.txt": []byte("packaging==25.0\n")}},
+		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
+			mkdir -p "$XDG_CACHE_HOME"
+			echo private > "$XDG_CACHE_HOME/data"
+			if (cp "$XDG_CACHE_HOME/data" "$MYCE_ENVIRONMENT_DIR/attempt-data") 2>/dev/null; then
+				exit 99
+			fi
+			cat "$MYCE_ENVIRONMENT_DIR/installed-package" "$XDG_CACHE_HOME/data" > result.txt
+		`, l.marker}},
+		Outputs: map[string]string{"result.txt": "result.txt"},
+	}
+	m := l.workers["fake-1"]
+	for _, name := range []string{"first", "repeat"} {
+		s.Name = name
+		j := l.submit(s)
+		l.eventually("first attempt finishes", 20*time.Second, func() bool { return l.job(j.ID).State.Terminal() })
+		j = l.job(j.ID)
+		if j.State != contract.StateSucceeded || j.Attempt != 1 || l.result(j) != "locked package\nprivate\n" {
+			t.Fatalf("%s: unexpected reused result, state=%s attempt=%d code=%s", name, j.State, j.Attempt, j.DiagnosticCode)
+		}
+		l.eventually("deletion receipt accepted", 10*time.Second, func() bool {
+			return l.job(j.ID).WorkerDataDeletions[1].Verified
+		})
+		receipt := l.job(j.ID).WorkerDataDeletions[1]
+		if !slices.Equal(receipt.Retained, []string{"public_package_environment", "public_package_downloads"}) {
+			t.Fatalf("%s: deletion receipt = %+v", name, receipt)
+		}
+		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
+			t.Fatalf("%s: attempt tree remains: %v", name, err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(m.node.CacheRoot, "environments", "downloads", "public-uv", "package"))
+	if err != nil || string(data) != "download\n" {
+		t.Fatalf("the worker should download the public package once: %q, %v", data, err)
+	}
+}

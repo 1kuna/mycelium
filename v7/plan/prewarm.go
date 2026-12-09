@@ -52,7 +52,7 @@ func (p *pass) canPrepare(r *route) bool {
 }
 
 func (p *pass) readyEnvironment(j *job, r *route) {
-	if r.v.SharedGPUEnvironment() && !j.v.PrivateEnvironment && r.v.MissingEnvironment(r.m.v.Ready) == nil {
+	if r.v.PreparesBeforeGrant(j.v.Ephemeral, r.m.v) && r.v.MissingEnvironment(r.m.v.Ready) == nil {
 		p.out.Environments[j.v.ID] = contract.EnvironmentPreparation{Machine: r.m.v.ID, State: contract.EnvironmentReady}
 	}
 }

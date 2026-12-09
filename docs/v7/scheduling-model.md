@@ -49,6 +49,8 @@ Job status names the worker and whether its environment is pending, building,
 ready or failed. `myce health` counts those waiting jobs by worker. Input
 staging, device qualification and attempt-private environments still run in
 the attempt because they depend on that attempt's inputs, device or custody.
+Ephemeral jobs with a verified public lock and read-only cache support on
+the target worker follow the same preparation path.
 
 A head fences the room it needs at its earliest estimated start. Backfill
 leaves that room available, fits within the forecast using a declared

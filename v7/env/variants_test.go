@@ -2,11 +2,48 @@ package env
 
 import (
 	"errors"
+	"os"
 	"slices"
 	"testing"
 
 	"mycelium/v7/contract"
 )
+
+func TestEphemeralPublicPackageRecipes(t *testing.T) {
+	for _, tt := range []struct {
+		name, requirements string
+		public             bool
+	}{
+		{"public indexes and hashes", "--extra-index-url https://download.pytorch.org/whl/xpu\nTorch==2.15.0+xpu ; sys_platform == 'linux' \\\n  --hash=sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\n", true},
+		{"local path", "package @ file:///inputs/package.whl", false},
+		{"include", "-r staged.txt", false},
+		{"private index", "--extra-index-url https://registry.invalid/index\npackage==1.0", false},
+		{"package range", "package>=1.0", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recipe := contract.EnvironmentRecipe{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+				Files: map[string][]byte{"requirements.txt": []byte(tt.requirements)}}
+			if got := publicPythonRecipe(recipe); got != tt.public {
+				t.Fatalf("public = %v, want %v", got, tt.public)
+			}
+		})
+	}
+	manifest, err := os.ReadFile("../author/testdata/golden/projects/run-anywhere/pyproject.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.ReadFile("../author/testdata/golden/projects/run-anywhere/uv.lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !publicUVLock(lock, manifest) {
+		t.Fatal("the cross-platform PyPI and PyTorch lock should be eligible")
+	}
+	local := []byte("version = 1\n[[package]]\nname = 'payload'\nsource = {directory = 'input'}\n")
+	if publicUVLock(local, manifest) {
+		t.Fatal("a lock with a staged directory must stay private")
+	}
+}
 
 func TestVariants(t *testing.T) {
 	one, two := 1, 2

@@ -255,7 +255,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices, CacheOnly: l.CacheOnly,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
-		if a.rec.PrivateData {
+		if a.rec.PrivateData && !l.RetainEnvironment {
 			req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
 		}
 		if l.CheckOnly {
@@ -308,6 +308,13 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		ExecRoots:   withRoot(w.cfg.Node.ExecRoots, act.Dir),
 		Background:  w.cfg.Node.Role == "interactive",
 		Logs:        a.spool,
+	}
+	if l.RetainEnvironment {
+		cache := filepath.Join(w.cfg.Node.CacheRoot, "environments")
+		python := filepath.Join(cache, "python")
+		spec.ReadRoots = withRoot(spec.ReadRoots, python)
+		spec.ExecRoots = withRoot(spec.ExecRoots, python)
+		spec.ReadOnly = []string{cache, act.Dir}
 	}
 	// The job runs only once its custody is on disk, so a restart at any
 	// point either finds the tree to adopt or knows no job process ran.
@@ -899,6 +906,7 @@ func (w *worker) end(a *attempt) {
 	accepted := a.settled
 	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
 	w.mu.Unlock()
+	w.cfg.Envs.Release(a.envKeys...)
 	if private && accepted {
 		w.finishDeletion(a)
 		return
@@ -919,7 +927,6 @@ func (w *worker) end(a *attempt) {
 	if err := removeRecord(w.cfg.Node.StateRoot, a.ref); err != nil {
 		log.Printf("worker: %v: custody record: %v", a.ref, err)
 	}
-	w.cfg.Envs.Release(a.envKeys...)
 	w.mu.Lock()
 	if a.keepReport {
 		a.phase, a.cause, a.checkpoint = contract.PhaseReleased, nil, nil

@@ -589,8 +589,11 @@ and [status](status.md).
   times never decide progress. Checkpoint status comes from the executing worker
   (MY-43).
 - **Retention.** Finished jobs' files are kept 3 days, then reclaimed (MY-47).
-  A job can opt into `advanced: {worker_data: ephemeral}` to have its worker-local
-  copies removed as soon as results are accepted.
+  With `advanced: {worker_data: ephemeral}`, the worker deletes its copy
+  of the attempt's data once results are accepted and verifies the deletion.
+  An environment built solely from a verified public lock and its package
+  downloads can be reused read-only. The caches follow ordinary disk retention
+  and the deletion receipt identifies their exclusion.
 
 See [files](files.md).
 

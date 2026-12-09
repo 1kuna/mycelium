@@ -28,8 +28,9 @@ type Checkin struct {
 	Cached          []string        `json:"cached,omitempty"`    // input cache keys
 	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
 
-	Prewarm      bool                              `json:"prewarm,omitempty"`      // understands GPU environment preparation
-	Environments map[string]EnvironmentPreparation `json:"environments,omitempty"` // active and failed builds by recipe key
+	Prewarm            bool                              `json:"prewarm,omitempty"`             // understands GPU environment preparation
+	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
+	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
 }
 
 // AttemptPhase is where a held attempt is.
@@ -83,6 +84,7 @@ type DeletionReceipt struct {
 	Machine  string    `json:"machine"`
 	At       time.Time `json:"at"`
 	Removed  []string  `json:"removed"`
+	Retained []string  `json:"retained,omitempty"` // shared public-package caches outside the attempt's custody
 	Verified bool      `json:"verified"`
 }
 
@@ -174,7 +176,8 @@ type Launch struct {
 	CheckOnly        bool                     `json:"check_only,omitempty"` // an extension check job: run the check again and nothing else
 	StartBy          *time.Time               `json:"start_by,omitempty"`   // production: the command may not begin after this
 
-	CacheOnly bool `json:"cache_only,omitempty"` // this GPU grant cannot build missing recipes
+	CacheOnly         bool `json:"cache_only,omitempty"`         // this GPU grant cannot build missing recipes
+	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

@@ -226,7 +226,8 @@ type ProcessSpec struct {
 	Network     bool
 	ReadRoots   []string
 	ExecRoots   []string
-	Background  bool // shared host: background priority (MY-62)
+	ReadOnly    []string // forbid writing these paths even without a full sandbox
+	Background  bool     // shared host: background priority (MY-62)
 	Logs        io.Writer
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
