@@ -68,8 +68,8 @@ func restrictedAttemptToken(id []byte) (windows.Token, *windows.SID, error) {
 		token.Close()
 		return 0, nil, err
 	}
-	// Children must be able to open kernel objects they create. A default
-	// ACL containing only the Windows account would fail the second check.
+	// Give children and their parent access to kernel objects created by
+	// the attempt without inheriting the worker's default ACL.
 	dacl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
 		accessEntry(user.User.Sid, windows.GENERIC_ALL, 0),
 		accessEntry(sid, windows.GENERIC_ALL, 0),
