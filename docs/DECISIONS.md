@@ -154,7 +154,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 <a id="my-66"></a><a id="my-28"></a><a id="my-33"></a><a id="my-39"></a><a id="my-35"></a><a id="my-21"></a><a id="my-32"></a><a id="my-55"></a>
 
 - Tested fixes deploy to the fleet without asking. Roll back if the queue is unhealthy. (MY-28)
-- At most one release a day; only an urgent fix ships as an extra release. (MY-66)
+- Release as often as needed. Releases must not run massive release test suites or take the system down to update. (MY-66, revised 2026-12-09)
 - Work, merge and deploy normally right up to 8:00 a.m. ET on a production morning. No pre-production freeze, holds the day before, canary gates or asking about deploy timing. (MY-32, MY-33)
 - Be ready for production on scheduled production mornings, and don't patch during a successful production run; critical updates may still deploy during one so other work doesn't stall. (MY-33, MY-39)
 - Updates roll out automatically with minimal downtime, for example between jobs; a critical update may stop work to apply at once. (MY-35)
@@ -164,7 +164,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 <details><summary>Sources</summary>
 
 - MY-28, 2026-11-01.
-- MY-66, 2026-11-29: “sure yeah”.
+- MY-66, 2026-11-29: “sure yeah” (to at most one release a day). Revised 2026-12-09: “1 release a day doesn't need to stay. i just didn't want us to run massive release tests or take down the system for updates”.
 - MY-32, 2026-11-02: “i agree with your recommendation for the production rule removal”. 2026-11-30: “STOP BEING PARANOID ABOUT CHANGES THE DAY BEFORE PROD RUNS. YOU WILL WASTE HALF THE WEEK DOING FUCKING NOTHING. WORK UNTIL 8AM THE DAY OF PROD RUNS EVERY TIME.”
 - MY-33, 2026-11-03: “Be ready for production [on the scheduled production mornings] and don't patch during a successful production run.”
 - MY-39, 2026-11-09: “depending on patch time (which we should work on making quick) critical updates should be able to run during [the production consumer's] production runs. because i don't wanna have the rest of my work stall”.
