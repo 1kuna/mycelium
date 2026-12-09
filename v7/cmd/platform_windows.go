@@ -20,6 +20,9 @@ func platformCommand(args []string, in io.Reader, out io.Writer) (bool, error) {
 	if len(args) == 0 || args[0] != install.WindowsPersonalCommand {
 		return false, nil
 	}
+	if len(args) >= 2 && args[1] == "qualify" {
+		return true, windowsQualification(out, len(args) == 3 && args[2] == "--retry")
+	}
 	if len(args) == 2 && args[1] == "run" {
 		config, err := install.WindowsConfig()
 		if err != nil {
@@ -64,23 +67,23 @@ func runPlatformWorker(ctx context.Context, cfg dev.WorkerConfig) (err error) {
 	cfg.Bound = func() { close(bound) }
 	stop, cancelStop := context.WithCancel(ctx)
 	defer cancelStop()
-	go watchWindowsSwitch(stop, cfg, bound)
+	go watchWindowsSwitch(stop, cfg, bound, os.Stdin, os.Stdout)
 	return dev.RunWorker(ctx, cfg)
 }
 
-func watchWindowsSwitch(ctx context.Context, cfg dev.WorkerConfig, bound <-chan struct{}) {
+func watchWindowsSwitch(ctx context.Context, cfg dev.WorkerConfig, bound <-chan struct{}, in io.Reader, out io.Writer) {
 	input := make(chan struct{})
 	go func() {
 		// The app requests Off by closing its input pipe. A tray process
 		// crash closes the same pipe and uses the same safe departure path.
-		_, _ = io.Copy(io.Discard, os.Stdin)
+		_, _ = io.Copy(io.Discard, in)
 		close(input)
 	}()
 	select {
 	case <-ctx.Done():
 		return
 	case <-bound:
-		fmt.Fprintln(os.Stdout, "ready")
+		fmt.Fprintln(out, "ready")
 	}
 	select {
 	case <-ctx.Done():

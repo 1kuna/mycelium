@@ -9,6 +9,7 @@ on:
       - 'v7/**'
       - 'apps/windows-tray/**'
       - 'scripts/build-personal-windows.ps1'
+      - 'scripts/test-personal-windows.ps1'
       - go.mod
       - go.sum
 
@@ -50,6 +51,7 @@ jobs:
   windows-runtime:
     if: github.repository == '1kuna/mycelium'
     runs-on: windows-2025
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -58,12 +60,49 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Test the Windows process and file runtime
+      - name: Test Windows Job Object custody and default subprocess streams
         shell: pwsh
-        run: |
-          go test -count=1 -timeout=3m ./v7/runtime ./v7/confine
-      - name: Build the Windows MSI
+        run: go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+      - name: Run native Go, .NET and npm jobs and switch Off with active work
+        if: success() || failure()
+        shell: pwsh
+        run: go test -v -count=1 -timeout=8m ./v7/cmd -run '^TestWindows(PlainCommands|SwitchOffWithWork)$'
+      - name: Recover an interrupted move between NTFS volumes
         if: success() || failure()
         shell: pwsh
         run: |
-          ./scripts/build-personal-windows.ps1 -Version ci -InstallerVersion 0.0.1 -Output "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
+          $vhd = Join-Path $env:RUNNER_TEMP 'mycelium-storage-test.vhdx'
+          $letter = 'Z', 'Y', 'X' | Where-Object { !(Get-PSDrive $_ -ErrorAction SilentlyContinue) } | Select-Object -First 1
+          if (!$letter) { throw 'No drive letter for the second NTFS volume' }
+          $diskpart = Join-Path $env:RUNNER_TEMP 'mycelium-storage-test.txt'
+          @"
+          create vdisk file="$vhd" maximum=1024 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=MyceliumTest
+          assign letter=$letter
+          "@ | Set-Content -LiteralPath $diskpart -Encoding ascii
+          try {
+            diskpart /s $diskpart
+            $env:MYCE_TEST_SECOND_VOLUME = "${letter}:\"
+            go test -v -count=1 -timeout=3m ./v7/install -run '^TestWindowsInterruptedStorageMove$'
+          } finally {
+            @("select vdisk file=`"$vhd`"", 'detach vdisk') | Set-Content -LiteralPath $diskpart -Encoding ascii
+            diskpart /s $diskpart
+          }
+      - name: Build and exercise the Windows MSI
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          $msi = "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
+          $previous = "$env:RUNNER_TEMP/qualification-previous.msi"
+          ./scripts/build-personal-windows.ps1 -Version windows-msi-fixture -InstallerVersion 0.0.1 -Output $previous
+          ./scripts/build-personal-windows.ps1 -Version "windows-personal-$($env:GITHUB_SHA.Substring(0, 9))" -InstallerVersion 0.1.0 -Output $msi
+          ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous
+      - name: Retain the tested installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Mycelium-Windows-amd64
+          path: ${{ runner.temp }}/Mycelium-Windows-amd64.msi
+          if-no-files-found: error

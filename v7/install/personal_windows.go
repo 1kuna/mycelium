@@ -100,7 +100,7 @@ func WindowsPersonal(ctx context.Context, args []string, in io.Reader, out io.Wr
 		if err != nil || n.Queue == "" {
 			return errors.New("join the fleet before moving storage")
 		}
-		return moveWindows(ctx, config, n, *data)
+		return moveWindows(ctx, config, n, *data, windowsDistroMove{wsl.Terminate, wsl.Location, wsl.Move})
 	default:
 		return errors.New("choose join, off, status or move")
 	}
@@ -295,7 +295,15 @@ type windowsMove struct {
 	Distro   string
 }
 
-func moveWindows(ctx context.Context, config string, n contract.NodeConfig, want string) error {
+// The guest owns its registration and VHD. The Windows move journal owns
+// the native copy and the switch of the worker's state pointer.
+type windowsDistroMove struct {
+	stop     func(context.Context, string) error
+	location func(string) (string, error)
+	move     func(context.Context, string, string) error
+}
+
+func moveWindows(ctx context.Context, config string, n contract.NodeConfig, want string, distro windowsDistroMove) error {
 	if err := worker.CheckStorageIdle(n.StateRoot); err != nil {
 		return err
 	}
@@ -306,7 +314,7 @@ func moveWindows(ctx context.Context, config string, n contract.NodeConfig, want
 		if err := json.Unmarshal(b, &m); err != nil || m.Distro != n.WSLDistro || m.From != src && m.To != src {
 			return errors.New("the saved storage move could not be read")
 		}
-		return finishWindowsMove(ctx, config, n, m)
+		return finishWindowsMove(ctx, config, n, m, distro)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -331,14 +339,14 @@ func moveWindows(ctx context.Context, config string, n contract.NodeConfig, want
 	if err := writeJSON(moveFile(config), m); err != nil {
 		return err
 	}
-	return finishWindowsMove(ctx, config, n, m)
+	return finishWindowsMove(ctx, config, n, m, distro)
 }
 
-func finishWindowsMove(ctx context.Context, config string, n contract.NodeConfig, m windowsMove) error {
-	if err := wsl.Terminate(ctx, n.WSLDistro); err != nil {
+func finishWindowsMove(ctx context.Context, config string, n contract.NodeConfig, m windowsMove, distro windowsDistroMove) error {
+	if err := distro.stop(ctx, n.WSLDistro); err != nil {
 		return err
 	}
-	now, err := wsl.Location(n.WSLDistro)
+	now, err := distro.location(n.WSLDistro)
 	if err != nil {
 		return err
 	}
@@ -348,14 +356,14 @@ func finishWindowsMove(ctx context.Context, config string, n contract.NodeConfig
 		if err := copyWindowsState(ctx, filepath.Join(m.From, "data"), filepath.Join(m.To, "data"), oldVHD); err != nil {
 			return err
 		}
-		if err := wsl.Move(ctx, m.Distro, newVHD); err != nil {
+		if err := distro.move(ctx, m.Distro, newVHD); err != nil {
 			return err
 		}
 	case strings.EqualFold(now, newVHD):
 		// A previous invocation moved WSL before writing the pointer.
 		if strings.EqualFold(n.StateRoot, filepath.Join(m.From, "data")) {
 			if err := verifyWindowsState(ctx, filepath.Join(m.From, "data"), filepath.Join(m.To, "data")); err != nil {
-				return errors.Join(err, wsl.Move(ctx, m.Distro, oldVHD))
+				return errors.Join(err, distro.move(ctx, m.Distro, oldVHD))
 			}
 		}
 	default:

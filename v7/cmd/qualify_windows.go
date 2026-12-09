@@ -1,0 +1,270 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"mycelium/v7/api"
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+	"mycelium/v7/dev"
+	"mycelium/v7/files"
+	"mycelium/v7/install"
+	"mycelium/v7/probe"
+	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
+	"mycelium/v7/wsl"
+)
+
+type windowsQualificationReport struct {
+	Version, Root, Result string
+}
+
+// Run against a disposable local queue while lending is Off. The installed
+// worker's queue never receives canaries or the qualification report.
+func windowsQualification(out io.Writer, retry bool) error {
+	lending, err := install.OpenWindowsLending()
+	if err != nil {
+		return err
+	}
+	defer lending.Close()
+	n := lending.Node
+	if err := worker.CheckStorageIdle(n.StateRoot); err != nil {
+		return err
+	}
+	path := filepath.Join(n.StateRoot, "windows-qualification.json")
+	var report windowsQualificationReport
+	if b, err := os.ReadFile(path); !retry && err == nil && json.Unmarshal(b, &report) == nil &&
+		report.Version == version && report.Root == n.StateRoot && report.Result != "" {
+		_, err := fmt.Fprintln(out, report.Result)
+		return err
+	}
+
+	// The trial runs two short jobs on the same CUDA device and a longer
+	// native command. Leave enough time for WSL boot and queue check-ins.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	result := "Qualification passed. Windows and WSL2 CUDA ran together on the selected drive. CUDA jobs took turns on the GPU."
+	if err := qualifyWindows(ctx, n); err != nil {
+		result = "Qualification incomplete. " + err.Error()
+	}
+	report = windowsQualificationReport{Version: version, Root: n.StateRoot, Result: result}
+	data, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(n.StateRoot, ".qualification-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, result)
+	return err
+}
+
+func qualifyWindows(ctx context.Context, n contract.NodeConfig) (err error) {
+	where, err := wsl.Location(n.WSLDistro)
+	if err != nil || !strings.EqualFold(filepath.Clean(where), filepath.Join(filepath.Dir(n.StateRoot), "wsl")) {
+		return errors.New("The dedicated WSL2 disk is outside the selected storage folder.")
+	}
+	vhd, err := os.Stat(filepath.Join(where, "ext4.vhdx"))
+	if err != nil || !vhd.Mode().IsRegular() || vhd.Size() == 0 {
+		return errors.New("The WSL2 virtual disk is unavailable.")
+	}
+	disk, err := probe.Volume(n.StateRoot)
+	if err != nil || disk.FreeBytes <= disk.FloorBytes {
+		return errors.New("The selected drive is unavailable or below Mycelium’s free-space floor.")
+	}
+	root, err := os.MkdirTemp(n.StateRoot, ".qualification-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+	defer func() {
+		stop, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err = errors.Join(err, wsl.Terminate(stop, n.WSLDistro))
+	}()
+	guest, err := wsl.Open(ctx, ctx, n.WSLDistro, n.StateRoot)
+	if err != nil {
+		return fmt.Errorf("Start WSL2: %w", err)
+	}
+	defer guest.Close()
+	g, err := guest.Sample(ctx, true)
+	if err != nil || g.Device == nil {
+		return errors.New("WSL2 did not report a CUDA device. Check WSL2 and the Windows NVIDIA driver, then retry.")
+	}
+
+	// One worker announces both lanes using the same production assembly.
+	r := &wsl.Runner{Native: runtime.New(runtime.Config{}), Guest: guest}
+	n = windowsTrialNode(root)
+	p := wsl.Probe{Prober: probe.Local(n), Guest: guest}
+	c, cfg, closeTrial, err := windowsTrial(root, n, r, p)
+	if err != nil {
+		return err
+	}
+	defer closeTrial()
+	run, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- dev.RunWorker(run, cfg) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	native := windowsTrialSpec("native", "windows", "cpu", "ping.exe", "-n", "25", "127.0.0.1")
+	cuda := windowsTrialSpec("wsl-cuda", "linux", "cuda", "/usr/bin/python3", "-I", "-c", cudaTrial)
+	cuda.Outputs = map[string]string{"cuda.txt": "cuda.txt"}
+	cuda.Needs.MemoryGB = 0.125
+	a, err := c.Submit(ctx, native, "")
+	if err != nil {
+		return err
+	}
+	b, err := c.Submit(ctx, cuda, "")
+	if err != nil {
+		return err
+	}
+	cuda.Name = "wsl-cuda-next"
+	d, err := c.Submit(ctx, cuda, "")
+	if err != nil {
+		return err
+	}
+	for _, j := range []*contract.Job{&a, &b, &d} {
+		*j, err = waitWindowsJob(ctx, c, j.ID, func(g contract.Job) bool { return g.State.Terminal() })
+		if err != nil {
+			return fmt.Errorf("Wait for %s: %w", j.Spec.Name, err)
+		}
+		if j.State != contract.StateSucceeded {
+			logs, _ := c.Logs(ctx, j.ID, 0)
+			if len(logs) > 0 {
+				return fmt.Errorf("%s failed: %s", j.Spec.Name, strings.TrimSpace(logs[len(logs)-1].Text))
+			}
+			return fmt.Errorf("%s failed: %s", j.Spec.Name, j.Reason)
+		}
+	}
+	if a.StartedAt == nil || a.FinishedAt == nil || b.StartedAt == nil || b.FinishedAt == nil ||
+		d.StartedAt == nil || d.FinishedAt == nil || a.Machine != b.Machine || a.Machine != d.Machine ||
+		!a.StartedAt.Before(*b.FinishedAt) || !b.StartedAt.Before(*a.FinishedAt) {
+		return errors.New("The native and CUDA jobs did not overlap on one worker.")
+	}
+	if b.DeviceExclusive == nil || !*b.DeviceExclusive || d.DeviceExclusive == nil || !*d.DeviceExclusive ||
+		len(b.AllocatedDevices) != 1 || len(d.AllocatedDevices) != 1 || b.AllocatedDevices[0] != d.AllocatedDevices[0] ||
+		b.StartedAt.Before(*d.FinishedAt) && d.StartedAt.Before(*b.FinishedAt) {
+		return errors.New("The queue did not demonstrate exclusive use of one CUDA device.")
+	}
+	for _, j := range []contract.Job{b, d} {
+		if _, ok := j.OutputRefs["cuda.txt"]; !ok {
+			return errors.New("The CUDA output did not return from the selected storage drive.")
+		}
+	}
+	return nil
+}
+
+const cudaTrial = `
+import ctypes as c
+import time
+
+cuda = c.CDLL("libcuda.so.1")
+
+def check(name, *args):
+    status = getattr(cuda, name)(*args)
+    if status:
+        raise RuntimeError(f"{name} returned CUDA error {status}")
+
+device = c.c_int()
+context = c.c_void_p()
+memory = c.c_uint64()
+check("cuInit", 0)
+check("cuDeviceGet", c.byref(device), 0)
+check("cuDevicePrimaryCtxRetain", c.byref(context), device)
+check("cuCtxSetCurrent", context)
+check("cuMemAlloc_v2", c.byref(memory), c.c_size_t(4096))
+check("cuMemsetD8_v2", memory, c.c_ubyte(42), c.c_size_t(4096))
+data = c.create_string_buffer(4096)
+check("cuMemcpyDtoH_v2", data, memory, c.c_size_t(4096))
+if data.raw != bytes([42]) * 4096:
+    raise RuntimeError("CUDA memory round-trip returned incorrect bytes")
+# Keep the device leased across queue check-ins to observe exclusion.
+time.sleep(6)
+check("cuMemFree_v2", memory)
+with open("cuda.txt", "w") as out:
+    out.write("CUDA memory round-trip passed\n")
+`
+
+func windowsTrialNode(root string) contract.NodeConfig {
+	state := filepath.Join(root, "worker")
+	return contract.NodeConfig{Host: "windows-qualification", Roles: []string{"worker"}, Role: "node",
+		StateRoot: state, CacheRoot: filepath.Join(state, "cache")}
+}
+
+func windowsTrial(root string, n contract.NodeConfig, r contract.Runner, p contract.Prober) (*client.Client, dev.WorkerConfig, func(), error) {
+	token := rand.Text()
+	clock := contract.SystemClock{}
+	q, err := dev.NewQueue(dev.QueueConfig{DB: filepath.Join(root, "queue", "queue.db"), Clock: clock,
+		API: api.Options{Token: token, Release: version}})
+	if err != nil {
+		return nil, dev.WorkerConfig{}, nil, err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		q.Close()
+		return nil, dev.WorkerConfig{}, nil, err
+	}
+	n.Queue = "http://" + ln.Addr().String()
+	c, err := client.New(client.Config{Queue: n.Queue, Token: token})
+	if err != nil {
+		ln.Close()
+		q.Close()
+		return nil, dev.WorkerConfig{}, nil, err
+	}
+	srv := &http.Server{Handler: q.Handler}
+	go srv.Serve(ln)
+	run, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- q.Run(run) }()
+	closeTrial := func() {
+		cancel()
+		<-done
+		srv.Close()
+		q.Close()
+	}
+	cfg := dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, nil),
+		Prober: p, Runner: r, Clock: clock, Version: version}
+	return c, cfg, closeTrial, nil
+}
+
+func windowsTrialSpec(name, os, platform string, cmd ...string) contract.Spec {
+	return contract.Spec{Name: name, Project: "qualification", Run: contract.RunSpec{Command: cmd},
+		Targets: []contract.ExecutionTarget{{OS: os, Arch: "amd64", Platform: platform}},
+		Needs:   contract.ResourceNeeds{Platform: contract.Platform{Required: []string{platform}}, CPUCores: 1, HostMemoryGB: 0.5}}
+}
+
+func waitWindowsJob(ctx context.Context, c *client.Client, id string, until func(contract.Job) bool) (contract.Job, error) {
+	for {
+		j, err := c.Job(ctx, id, "")
+		if err != nil || until(j) {
+			return j, err
+		}
+		_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{id}, After: map[string]uint64{id: j.Revision}, Seconds: 10})
+		if err != nil {
+			return j, err
+		}
+	}
+}

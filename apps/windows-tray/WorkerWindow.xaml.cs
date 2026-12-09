@@ -78,6 +78,8 @@ public partial class WorkerWindow : Window
             Controls.Visibility = enrolled ? Visibility.Visible : Visibility.Collapsed;
             Storage.Text = enrolled ? value : "";
             SetState(enrolled ? "Off" : "Join the fleet", "");
+            if (enrolled)
+                await Qualify(false);
         }
         catch (Exception err)
         {
@@ -94,6 +96,7 @@ public partial class WorkerWindow : Window
         JoinButton.IsEnabled = !busy;
         Invite.IsEnabled = !busy;
         MoveButton.IsEnabled = !busy && worker == null;
+        RetryButton.IsEnabled = !busy && worker == null;
         ToggleButton.IsEnabled = !busy && !stopping;
         trayToggle.Enabled = Controls.Visibility == Visibility.Visible && ToggleButton.IsEnabled;
         trayToggle.Text = worker == null ? "Turn On" : "Turn Off";
@@ -139,6 +142,28 @@ public partial class WorkerWindow : Window
         {
             busy = false;
             SetState(action == "move" ? "Storage move paused" : "Setup incomplete", err.Message);
+        }
+    }
+
+    private async void Retry(object sender, RoutedEventArgs e) => await Qualify(true);
+
+    private async Task Qualify(bool retry)
+    {
+        busy = true;
+        Qualification.Text = "Checking the storage drive and Windows and WSL2 runtimes.";
+        SetState("Off", "");
+        try
+        {
+            Qualification.Text = await Call("qualify", retry: retry);
+        }
+        catch (Exception err)
+        {
+            Qualification.Text = "Qualification unavailable. " + err.Message;
+        }
+        finally
+        {
+            busy = false;
+            SetState("Off", "");
         }
     }
 
@@ -206,9 +231,9 @@ public partial class WorkerWindow : Window
         return detail;
     }
 
-    private static async Task<string> Call(string action, string? data = null, string? input = null)
+    private static async Task<string> Call(string action, string? data = null, string? input = null, bool retry = false)
     {
-        using var proc = Start(action, data);
+        using var proc = Start(action, data, retry);
         var output = proc.StandardOutput.ReadToEndAsync();
         var errors = LastError(proc);
         if (input != null)
@@ -223,7 +248,7 @@ public partial class WorkerWindow : Window
         return (await output).Trim();
     }
 
-    private static Process Start(string action, string? data = null)
+    private static Process Start(string action, string? data = null, bool retry = false)
     {
         var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "myce.exe"))
         {
@@ -235,6 +260,8 @@ public partial class WorkerWindow : Window
         };
         start.ArgumentList.Add("_personal-windows");
         start.ArgumentList.Add(action);
+        if (retry)
+            start.ArgumentList.Add("--retry");
         if (data != null)
         {
             start.ArgumentList.Add("--data");

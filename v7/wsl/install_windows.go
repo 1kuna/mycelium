@@ -117,7 +117,7 @@ func Provision(ctx context.Context, distro, path, worker string) error {
 		return err
 	}
 	packages := GuestCommand(ctx, distro, "/bin/sh", "-ec",
-		"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install bubblewrap ca-certificates")
+		"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install bubblewrap ca-certificates python3")
 	if err := wslRun(packages, "install WSL confinement dependencies"); err != nil {
 		return err
 	}

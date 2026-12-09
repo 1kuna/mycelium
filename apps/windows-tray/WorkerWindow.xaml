@@ -15,9 +15,12 @@
     </StackPanel>
     <StackPanel x:Name="Controls" Visibility="Collapsed">
       <TextBlock x:Name="Storage" TextWrapping="Wrap" Margin="0,0,0,12" />
+      <TextBlock x:Name="Qualification" TextWrapping="Wrap" Margin="0,0,0,12"
+                 AutomationProperties.LiveSetting="Polite" />
       <WrapPanel>
         <Button x:Name="ToggleButton" Click="Toggle" Margin="0,0,8,0" />
-        <Button x:Name="MoveButton" Content="_Move storage" Click="Move" />
+        <Button x:Name="MoveButton" Content="_Move storage" Click="Move" Margin="0,0,8,0" />
+        <Button x:Name="RetryButton" Content="_Run checks again" Click="Retry" />
       </WrapPanel>
     </StackPanel>
   </StackPanel>

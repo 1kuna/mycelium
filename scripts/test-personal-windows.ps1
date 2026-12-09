@@ -1,0 +1,45 @@
+param(
+    [Parameter(Mandatory)][string] $Msi,
+    [Parameter(Mandatory)][string] $PreviousMsi
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$install = Join-Path $env:LOCALAPPDATA 'Programs/Mycelium'
+$worker = Join-Path $install 'myce.exe'
+
+function Install-Msi([string] $Action, [string] $Path, [string] $Phase) {
+    $log = Join-Path $env:RUNNER_TEMP "mycelium-$Phase.log"
+    $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+        $Action, "`"$Path`"", '/quiet', '/norestart', '/l*v', "`"$log`"")
+    if ($process.ExitCode -ne 0) {
+        Get-Content -LiteralPath $log -Tail 80
+        throw "MSI $Phase exited $($process.ExitCode)"
+    }
+}
+
+function Assert-Install([string] $Version) {
+    foreach ($file in @('Mycelium.exe', 'myce.exe', 'myce-linux-amd64')) {
+        if (!(Test-Path -LiteralPath (Join-Path $install $file) -PathType Leaf)) {
+            throw "The installed payload is missing $file"
+        }
+    }
+    $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Mycelium.lnk'
+    if (!(Test-Path -LiteralPath $shortcut)) { throw 'Start menu shortcut missing' }
+    if ((& $worker version | Out-String) -notmatch [regex]::Escape($Version)) {
+        throw "Wrong worker version after install. Expected $Version."
+    }
+    if ((& $worker _personal-windows status | Out-String).Trim() -ne 'setup') {
+        throw 'An unconfigured installation must start Off and ask for an invite.'
+    }
+}
+
+Install-Msi '/i' $PreviousMsi 'install'
+Assert-Install 'windows-msi-fixture'
+Install-Msi '/i' $Msi 'upgrade'
+Assert-Install 'windows-personal'
+Install-Msi '/x' $Msi 'uninstall'
+if (Test-Path -LiteralPath $install) { throw 'The uninstall left the installed binaries' }
+if (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Mycelium.lnk')) {
+    throw 'The uninstall left a Start menu shortcut'
+}
+Write-Host 'MSI install, upgrade, and uninstall passed.'
