@@ -1,0 +1,108 @@
+package worker
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+
+	"mycelium/v7/contract"
+)
+
+// finishDeletion keeps a crash-recoverable record with just the attempt
+// identity, directories and deletion state. It replaces the data-bearing
+// custody record before removing the tree. The queue's acknowledgement
+// retires the remaining metadata.
+func (w *worker) finishDeletion(a *attempt) {
+	w.mu.Lock()
+	rec := a.rec
+	w.mu.Unlock()
+	if rec.Deletion == nil {
+		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true,
+			Deletion: &contract.DeletionReceipt{}}
+		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
+			return
+		}
+	}
+	if !rec.Deletion.Verified {
+		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
+			return
+		}
+		rec.Deletion = &contract.DeletionReceipt{
+			Machine: w.cfg.Node.Host, At: w.clock.Now().UTC(), Verified: true,
+			Removed: []string{"attempt_tree", "custody_payload"},
+		}
+		if !w.retryDeletion(a, func() error { return writeRecord(w.cfg.Node.StateRoot, rec) }) {
+			return
+		}
+	}
+	w.mu.Lock()
+	a.rec, a.phase, a.cause, a.checkpoint, a.progress = rec, contract.PhaseReleased, nil, nil, nil
+	w.mu.Unlock()
+	w.poke()
+}
+
+// A temporary local filesystem error leaves the journal in place. Try at
+// the normal contact period and preserve it if this process shuts down.
+func (w *worker) retryDeletion(a *attempt, op func() error) bool {
+	for {
+		err := op()
+		if err == nil {
+			return true
+		}
+		log.Printf("worker: %v: ephemeral deletion pending: %v", a.ref, err)
+		select {
+		case <-w.ctx.Done():
+			return false
+		case <-w.clock.After(w.currentPeriod()):
+		}
+	}
+}
+
+// Remove directories even if the command made them read-only. The walk
+// skips symlinks and all changes stay beneath the worker's attempts folder.
+func removeAttemptTree(root string) error {
+	parent, err := os.OpenRoot(filepath.Dir(root))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	name := filepath.Base(root)
+	info, err := parent.Lstat(name)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if info != nil && info.IsDir() {
+		if err := makeDirsRemovable(parent, name); err != nil {
+			return err
+		}
+	}
+	if err := parent.RemoveAll(name); err != nil {
+		return err
+	}
+	if _, err := parent.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("attempt tree still present or unreadable after removal: %v", err)
+	}
+	return nil
+}
+
+func makeDirsRemovable(parent *os.Root, name string) error {
+	return fs.WalkDir(parent.FS(), name, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().Perm()&0700 != 0700 {
+			return parent.Chmod(path, info.Mode().Perm()|0700)
+		}
+		return nil
+	})
+}

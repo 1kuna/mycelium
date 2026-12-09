@@ -372,9 +372,19 @@ func (w *worker) cycle(ctx context.Context) {
 	}
 	// Released attempts this check-in reported are acknowledged: forget them.
 	for _, r := range c.Attempts {
-		if a := w.attempts[r.Ref]; a != nil && r.Phase == contract.PhaseReleased {
-			delete(w.attempts, r.Ref)
+		if r.Phase != contract.PhaseReleased {
+			continue
 		}
+		if r.Deletion != nil {
+			if !slices.Contains(reply.DeletionAcks, r.Ref) {
+				continue
+			}
+			if err := removeRecord(w.cfg.Node.StateRoot, r.Ref); err != nil {
+				log.Printf("worker: %v: remove acknowledged deletion record: %v", r.Ref, err)
+				continue
+			}
+		}
+		delete(w.attempts, r.Ref)
 	}
 	w.mu.Unlock()
 	w.cfg.Sweeper.SetNeeded(reply.Needed)
@@ -664,6 +674,9 @@ func (w *worker) apply(reply contract.CheckinReply) {
 			}
 		case contract.ActRelease:
 			if a != nil {
+				if d.ResultAccepted && a.rec.PrivateData && a.phase == contract.PhaseExited {
+					a.settled = true
+				}
 				w.releaseLocked(a)
 			}
 		}

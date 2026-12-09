@@ -76,7 +76,10 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
-	if a.phase != contract.PhaseReleased {
+	r.PrivateData = a.rec.PrivateData
+	if a.phase == contract.PhaseReleased {
+		r.Deletion = a.rec.Deletion
+	} else {
 		r.Checkpoint = a.checkpoint
 	}
 	return r
@@ -102,7 +105,8 @@ func (a *attempt) live() bool {
 // startLocked takes a start directive. The custody record is written before
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
-	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now()}
+	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
+		PrivateData: l.WorkerData == contract.WorkerDataEphemeral}
 	name, ok := attemptName(l.Ref)
 	if ok {
 		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
@@ -144,6 +148,14 @@ func (w *worker) life(a *attempt) {
 		res = w.settle(a, exit)
 	}
 	if res != nil {
+		w.mu.Lock()
+		if a.rec.Result == nil {
+			a.rec.Result = res
+			if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+				log.Printf("worker: %v: custody record: %v", a.ref, err)
+			}
+		}
+		w.mu.Unlock()
 		w.deliver(a, *res)
 	}
 	if w.ctx.Err() != nil {
@@ -222,6 +234,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 		w.mu.Unlock()
 		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices,
 			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
+		if a.rec.PrivateData {
+			req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
+		}
 		if l.CheckOnly {
 			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
 		}
@@ -236,7 +251,9 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			return w.refuse(a, causeOf(err, "environment_failed"), err)
 		}
 		w.mu.Lock()
-		a.rec.EnvKey = act.Key
+		if req.PrivateRoot == "" {
+			a.rec.EnvKey = act.Key
+		}
 		w.mu.Unlock()
 		if l.CheckOnly {
 			return w.checked(a, began, nil)
@@ -545,12 +562,6 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if a.ctx.Err() != nil {
 		return nil
 	}
-	w.mu.Lock()
-	a.rec.Result = &res
-	if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
-		log.Printf("worker: %v: custody record: %v", a.ref, err)
-	}
-	w.mu.Unlock()
 	return &res
 }
 
@@ -731,11 +742,20 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 		return err
 	})
 	if err != nil {
+		// The queue may have committed Complete before the reply was lost.
+		// Check-in distinguishes that committed transfer from a stale run.
+		if a.rec.PrivateData && errors.Is(err, contract.ErrStale) {
+			w.poke()
+			return
+		}
 		w.giveUp(a, "complete", err)
 		return
 	}
 	w.mu.Lock()
 	a.settled = true
+	if a.rec.PrivateData {
+		w.releaseLocked(a)
+	}
 	w.mu.Unlock()
 }
 
@@ -816,8 +836,14 @@ func (w *worker) end(a *attempt) {
 		a.spool.send.Unlock()
 	}
 	w.mu.Lock()
-	keep := keepFiles(a.rec.Result)
+	private := a.rec.PrivateData
+	accepted := a.settled
+	keep := !private && keepFiles(a.rec.Result)
 	w.mu.Unlock()
+	if private && accepted {
+		w.finishDeletion(a)
+		return
+	}
 	switch {
 	case a.dirs.Root == "":
 	case keep:

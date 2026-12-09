@@ -82,6 +82,18 @@ func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweepe
 // change its copy), and each shared input and model snapshot verified in the
 // cache and named in Env.
 func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (contract.Staged, error) {
+	if l.WorkerData == contract.WorkerDataEphemeral {
+		// Nothing fetched for this attempt enters the shared cache. The work
+		// folder and this cache are siblings under the same custody root.
+		private := &Stager{root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
+			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, locks: map[string]*sync.Mutex{}}
+		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
+			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
+				return contract.Staged{}, err
+			}
+		}
+		s = private
+	}
 	out := contract.Staged{Env: map[string]string{}}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return out, err

@@ -92,6 +92,12 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			if a == nil {
 				a = q.attempts[id]
 			}
+			if r.PrivateData && (r.Phase == contract.PhaseReleased && r.Deletion != nil || r.Phase == contract.PhaseExited && a == nil) {
+				w.extra = append(w.extra, func(tx *store.Tx) error {
+					return reconcileDeletion(tx, c.Machine, r, &reply)
+				})
+				continue
+			}
 			if a == nil || a.Machine != c.Machine || a.Session != c.Session {
 				reply.Stale = append(reply.Stale, r.Ref)
 				continue
@@ -430,6 +436,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 		}
 		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
+		a.ResultTransferred = j.Spec.WorkerData == contract.WorkerDataEphemeral
 		outcome := r.Outcome
 		switch {
 		case j.CancelledAt != nil:
@@ -447,6 +454,36 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 		}
 		return nil
 	})
+}
+
+// reconcileDeletion reads the exact retained attempt, which leaves the live
+// set as soon as Complete commits. Checkin already bound the machine session.
+func reconcileDeletion(tx *store.Tx, machine string, r contract.AttemptReport, reply *contract.CheckinReply) error {
+	var a store.Attempt
+	ok, err := tx.Get(store.Attempts, store.AttemptID(r.Ref), &a)
+	if err != nil {
+		return err
+	}
+	if !ok || a.Machine != machine || !a.ResultTransferred || !a.Released {
+		reply.Stale = append(reply.Stale, r.Ref)
+		return nil
+	}
+	if r.Phase == contract.PhaseExited {
+		reply.Directives = append(reply.Directives, contract.Directive{Ref: r.Ref, Action: contract.ActRelease, ResultAccepted: true})
+		return nil
+	}
+	d := r.Deletion
+	if !d.Verified || d.Machine != machine || d.At.IsZero() || !slices.Equal(d.Removed, []string{"attempt_tree", "custody_payload"}) {
+		return nil
+	}
+	if a.Deletion == nil {
+		a.Deletion = d
+		if err := tx.PutAttempt(&a); err != nil {
+			return err
+		}
+	}
+	reply.DeletionAcks = append(reply.DeletionAcks, r.Ref)
+	return nil
 }
 
 // PublishCheckpoint accepts a generation for the current attempt only,

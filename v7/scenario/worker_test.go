@@ -1,16 +1,21 @@
 package scenario
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,7 +82,7 @@ type liveWorker struct {
 	done   chan error
 }
 
-func newLive(t *testing.T) *live {
+func newLive(t *testing.T, middleware ...func(http.Handler) http.Handler) *live {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not installed")
@@ -90,7 +95,11 @@ func newLive(t *testing.T) *live {
 		t.Fatal(err)
 	}
 	l.node = n
-	l.srv = httptest.NewServer(n.HandlerWith(api.Options{Token: "live-token"}))
+	handler := n.HandlerWith(api.Options{Token: "live-token"})
+	for _, wrap := range middleware {
+		handler = wrap(handler)
+	}
+	l.srv = httptest.NewServer(handler)
 	if l.c, err = client.New(client.Config{Queue: l.srv.URL, Token: "live-token"}); err != nil {
 		t.Fatal(err)
 	}
@@ -283,5 +292,131 @@ func TestScenarioWorker(t *testing.T) {
 		if done := l.job(j.ID); done.State != contract.StateSucceeded || done.Attempt != 1 || done.Machine != on || l.result(done) != "25" {
 			t.Fatalf("after the restart: %s attempt %d on %s", done.State, done.Attempt, done.Machine)
 		}
+	})
+}
+
+// An ephemeral job's transferred result survives the deletion of its worker data.
+func TestScenarioEphemeralWorkerData(t *testing.T) {
+	transfer, accept := make(chan struct{}), make(chan struct{})
+	var firstComplete atomic.Bool
+	var acceptReceipt atomic.Bool
+	l := newLive(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/workers/complete":
+				if firstComplete.CompareAndSwap(false, true) {
+					close(transfer)
+					select {
+					case <-accept:
+					case <-r.Context().Done():
+						return
+					}
+					response := httptest.NewRecorder()
+					next.ServeHTTP(response, r)
+					if response.Code != http.StatusNoContent && response.Code != http.StatusOK {
+						t.Errorf("first result completion status = %d", response.Code)
+					}
+					http.Error(w, "lost result acknowledgement", http.StatusServiceUnavailable)
+					return
+				}
+			case "/api/workers/checkin":
+				if !acceptReceipt.Load() {
+					// Read a copy so ordinary check-ins can still reach the queue.
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read check-in: %v", err)
+						return
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					var c contract.Checkin
+					if err := json.Unmarshal(body, &c); err == nil {
+						for _, a := range c.Attempts {
+							if a.Deletion != nil {
+								http.Error(w, "receipt transport unavailable", http.StatusServiceUnavailable)
+								return
+							}
+						}
+					}
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	payload := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(payload, []byte("ephemeral payload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := l.c.PutPath(l.ctx, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := l.submit(contract.Spec{
+		Name: "ephemeral", Project: "proj", WorkerData: "ephemeral",
+		Run: contract.RunSpec{Command: []string{"sh", "-ec", `
+			test -z "${MYCE_TOKEN+x}"
+			cat input "$MYCE_INPUT_SHARED" >result.txt
+			cp result.txt "$MYCE_CHECKPOINT_DIR/state"
+			cp result.txt "$MYCE_SCRATCH_DIR/scratch"
+			mkdir -p "$XDG_CACHE_HOME"
+			cp input "$XDG_CACHE_HOME/cache"
+			chmod 500 "$XDG_CACHE_HOME"
+			echo ephemeral-log
+		`, l.marker}},
+		Needs:        contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, HostMemoryGB: 1},
+		Files:        contract.FileManifest{"input": ref},
+		SharedInputs: map[string]contract.SharedInput{"shared": {SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}},
+		Outputs:      map[string]string{"result.txt": "result.txt"},
+	})
+	select {
+	case <-transfer:
+	case <-time.After(15 * time.Second):
+		t.Fatal("worker never submitted the result")
+	}
+	j = l.job(j.ID)
+	m := l.workers[j.Machine]
+	if m == nil {
+		t.Fatalf("unexpected machine %q", j.Machine)
+	}
+	name := j.ID + "-" + strconv.Itoa(j.Attempt)
+	root := filepath.Join(m.node.StateRoot, "attempts", name)
+	for _, rel := range []string{"work/input", "work/result.txt", "checkpoint/state", "scratch/scratch", "tmp/cache/cache", "log"} {
+		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
+			t.Fatalf("artifact %s absent before acceptance: %v", rel, err)
+		}
+	}
+	if j.State.Terminal() || len(j.WorkerDataDeletions) != 0 {
+		t.Fatalf("job settled before transfer acceptance")
+	}
+	close(accept)
+	l.eventually("result accepted", 15*time.Second, func() bool { return l.job(j.ID).State == contract.StateSucceeded })
+	j = l.job(j.ID)
+	if got := l.result(j); got != "ephemeral payloadephemeral payload" {
+		t.Fatalf("result = %q", got)
+	}
+	cache := filepath.Join(m.node.CacheRoot, "inputs", contract.FileKey(ref))
+	if _, err := os.Lstat(cache); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral input has a shared cache copy: %v", err)
+	}
+	l.eventually("attempt data deleted", 15*time.Second, func() bool {
+		_, err := os.Lstat(root)
+		return os.IsNotExist(err)
+	})
+	if len(l.job(j.ID).WorkerDataDeletions) != 0 {
+		t.Fatal("queue recorded a receipt it never received")
+	}
+	// The unacknowledged receipt must survive a worker restart.
+	l.stopWorker(j.Machine)
+	l.startWorker(j.Machine)
+	acceptReceipt.Store(true)
+	l.eventually("receipt accepted", 15*time.Second, func() bool {
+		return l.job(j.ID).WorkerDataDeletions[j.Attempt].Verified
+	})
+	receipt := l.job(j.ID).WorkerDataDeletions[j.Attempt]
+	if receipt.Machine != j.Machine || receipt.At.IsZero() || !slices.Equal(receipt.Removed, []string{"attempt_tree", "custody_payload"}) {
+		t.Fatalf("deletion receipt = %+v", receipt)
+	}
+	l.eventually("custody journal retired", 10*time.Second, func() bool {
+		_, err := os.Lstat(filepath.Join(m.node.StateRoot, "custody", name+".json"))
+		return os.IsNotExist(err)
 	})
 }

@@ -491,7 +491,7 @@ func validate(s contract.Spec) error {
 	}
 	switch s.WorkerData {
 	case "":
-	case "ephemeral":
+	case contract.WorkerDataEphemeral:
 		if s.Resumable {
 			return fieldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work")
 		}

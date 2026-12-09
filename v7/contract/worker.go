@@ -44,13 +44,15 @@ const (
 )
 
 type AttemptReport struct {
-	Ref        AttemptRef      `json:"ref"`
-	Phase      AttemptPhase    `json:"phase"`
-	Stopping   bool            `json:"stopping,omitempty"`   // the worker already initiated a stop
-	Started    bool            `json:"started"`              // the command itself began; the queue reads StartedAt
-	StartedAt  *time.Time      `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
-	Cause      *Cause          `json:"cause,omitempty"`
-	Checkpoint *FileCheckpoint `json:"checkpoint,omitempty"` // newest local generation not yet accepted
+	Ref         AttemptRef       `json:"ref"`
+	Phase       AttemptPhase     `json:"phase"`
+	Stopping    bool             `json:"stopping,omitempty"`   // the worker already initiated a stop
+	Started     bool             `json:"started"`              // the command itself began; the queue reads StartedAt
+	StartedAt   *time.Time       `json:"started_at,omitempty"` // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
+	Cause       *Cause           `json:"cause,omitempty"`
+	Checkpoint  *FileCheckpoint  `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
+	PrivateData bool             `json:"private_data,omitempty"` // this worker staged all data under the attempt root
+	Deletion    *DeletionReceipt `json:"deletion,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
 }
@@ -70,16 +72,26 @@ type ProgressReport struct {
 	AgeSeconds     float64   `json:"age_seconds"`
 }
 
+// DeletionReceipt confirms removal of an attempt's local files and data-bearing
+// custody record. The queue keys it by attempt number in the job reply.
+type DeletionReceipt struct {
+	Machine  string    `json:"machine"`
+	At       time.Time `json:"at"`
+	Removed  []string  `json:"removed"`
+	Verified bool      `json:"verified"`
+}
+
 // CheckinReply carries directives. Directives are idempotent by Ref.
 type CheckinReply struct {
-	Directives []Directive       `json:"directives"`
-	Period     time.Duration     `json:"period"`            // next check-in, measured from queue load
-	Off        string            `json:"off,omitempty"`     // host maintenance reason
-	Leaving    bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
-	Release    *ReleaseTarget    `json:"release,omitempty"`
-	Stale      []AttemptRef      `json:"stale,omitempty"`  // reported attempts the queue does not own: kill and clean
-	Needed     map[string]string `json:"needed,omitempty"` // cache or environment key -> highest class of queued work needing it (the sweep frees production's last)
-	Tools      []string          `json:"tools,omitempty"`  // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
+	DeletionAcks []AttemptRef      `json:"deletion_acks,omitempty"`
+	Directives   []Directive       `json:"directives"`
+	Period       time.Duration     `json:"period"`            // next check-in, measured from queue load
+	Off          string            `json:"off,omitempty"`     // host maintenance reason
+	Leaving      bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
+	Release      *ReleaseTarget    `json:"release,omitempty"`
+	Stale        []AttemptRef      `json:"stale,omitempty"`  // reported attempts the queue does not own: kill and clean
+	Needed       map[string]string `json:"needed,omitempty"` // cache or environment key -> highest class of queued work needing it (the sweep frees production's last)
+	Tools        []string          `json:"tools,omitempty"`  // every needs.tools name of live jobs; the worker reports which it has in Inventory.Tools
 }
 
 type DirectiveAction string
@@ -92,12 +104,13 @@ const (
 )
 
 type Directive struct {
-	Ref    AttemptRef      `json:"ref"`
-	Action DirectiveAction `json:"action"`
-	Launch *Launch         `json:"launch,omitempty"`
-	Save   bool            `json:"save,omitempty"`
-	Grace  time.Duration   `json:"grace,omitempty"`
-	Cause  StopCause       `json:"cause,omitempty"`
+	Ref            AttemptRef      `json:"ref"`
+	Action         DirectiveAction `json:"action"`
+	Launch         *Launch         `json:"launch,omitempty"`
+	ResultAccepted bool            `json:"result_accepted,omitempty"` // release confirms a committed result transfer
+	Save           bool            `json:"save,omitempty"`
+	Grace          time.Duration   `json:"grace,omitempty"`
+	Cause          StopCause       `json:"cause,omitempty"`
 }
 
 // Launch is everything a worker needs to run one exact attempt.
