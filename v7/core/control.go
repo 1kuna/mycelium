@@ -270,6 +270,9 @@ func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, erro
 		})
 		if err == nil {
 			delete(q.machines, machine)
+			q.contactMu.Lock()
+			delete(q.contacts, machine)
+			q.contactMu.Unlock()
 		}
 		return false, err
 	}
