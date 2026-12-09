@@ -1,0 +1,63 @@
+package localfs
+
+import (
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows"
+)
+
+func Usage(path string) (free, total uint64, err error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	err = windows.GetDiskFreeSpaceEx(name, &free, &total, nil)
+	return free, total, err
+}
+
+func volumeRoot(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	name, err := windows.UTF16PtrFromString(resolved)
+	if err != nil {
+		return "", err
+	}
+	root := make([]uint16, 32768)
+	if err := windows.GetVolumePathName(name, &root[0], uint32(len(root))); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(root), nil
+}
+
+func Volume(path string) (string, error) {
+	root, err := volumeRoot(path)
+	if err != nil {
+		return "", err
+	}
+	name, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return "", err
+	}
+	var id [64]uint16
+	if err := windows.GetVolumeNameForVolumeMountPoint(name, &id[0], uint32(len(id))); err != nil {
+		return "", err
+	}
+	return strings.ToLower(windows.UTF16ToString(id[:])), nil
+}
+
+func Device(path string) (uint64, error) {
+	root, err := volumeRoot(path)
+	if err != nil {
+		return 0, err
+	}
+	name, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return 0, err
+	}
+	var serial uint32
+	err = windows.GetVolumeInformation(name, nil, 0, &serial, nil, nil, nil, 0)
+	return uint64(serial), err
+}

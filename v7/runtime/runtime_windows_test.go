@@ -1,0 +1,174 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+func TestWindowsAttempt(t *testing.T) {
+	root := t.TempDir()
+	private := filepath.Join(root, "worker-only")
+	if err := os.WriteFile(private, []byte("worker data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	attempt := filepath.Join(root, "attempt")
+	d := contract.AttemptDirs{Root: attempt, Work: filepath.Join(attempt, "work"), Tmp: filepath.Join(attempt, "tmp"),
+		Scratch: filepath.Join(attempt, "scratch"), Checkpoint: filepath.Join(attempt, "checkpoint")}
+	for _, dir := range []string{d.Work, d.Tmp, d.Scratch, d.Checkpoint} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(d.Work, "helper.exe")
+	in, err := os.Open(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	out, err := os.Create(helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(out, in)
+	out.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	var custody contract.Custody
+	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "windows", Attempt: 1}, Dirs: d,
+		Env:     map[string]string{"MYCE_TEST_HELPER": "parent", "MyCe_Token": "fixture", contract.EnvCheckpointProt: contract.CheckpointProtocolFiles},
+		Command: []string{helper, "-test.run=^TestWindowsChild$", "--", private},
+		Logs:    &logs, MemoryLimit: 512 << 20, Record: func(c contract.Custody) error {
+			custody = c
+			if _, err := os.Stat(filepath.Join(d.Work, "ready")); !errors.Is(err, os.ErrNotExist) {
+				return errors.New("the command ran before custody was recorded")
+			}
+			return nil
+		}}
+	r := New(Config{}).(*Runner)
+	p, err := r.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Kill() })
+	if got := p.Custody(); got != custody || r.Exited(got) {
+		t.Fatalf("missing live custody: %+v", got)
+	}
+	waitForTestPath(t, filepath.Join(d.Work, "ready"), p)
+	reading, err := p.Reading()
+	if err != nil || reading.Footprint["ram"] == 0 {
+		t.Fatalf("memory reading %+v, %v", reading, err)
+	}
+	if err := p.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case exit := <-p.Done():
+		if exit.Code != 0 || exit.Cause != nil || exit.RAMPeak == 0 {
+			t.Fatalf("exit %+v, logs %s", exit, &logs)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the command or its descendant did not leave")
+	}
+	if !r.Exited(custody) || !strings.Contains(logs.String(), "native checkpoint saved") {
+		t.Fatalf("release or logs missing: %s", &logs)
+	}
+	for _, name := range []string{filepath.Join(d.Work, "result"), filepath.Join(d.Checkpoint, "generation.json")} {
+		if data, err := os.ReadFile(name); err != nil || len(data) == 0 {
+			t.Fatalf("job file %s: %q, %v", filepath.Base(name), data, err)
+		}
+	}
+
+	spec.Record = func(contract.Custody) error { return errors.New("custody refused") }
+	if _, err := r.Start(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "custody refused") {
+		t.Fatalf("record failure: %v", err)
+	}
+}
+
+func waitForTestPath(t *testing.T, path string, p contract.Process) {
+	t.Helper()
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ticks := time.NewTicker(20 * time.Millisecond)
+	defer ticks.Stop()
+	done := p.Done()
+	for {
+		select {
+		case <-done:
+			t.Fatal("process exited before it was ready")
+		case <-deadline.C:
+			t.Fatal("process did not become ready")
+		case <-ticks.C:
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+		}
+	}
+}
+
+func TestWindowsChild(t *testing.T) {
+	switch os.Getenv("MYCE_TEST_HELPER") {
+	case "descendant":
+		if err := os.WriteFile("descendant", []byte("running"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The job must kill this process when the main command exits.
+		time.Sleep(2 * time.Minute)
+		os.Exit(42)
+	case "parent":
+	default:
+		return
+	}
+	if _, err := os.ReadFile(os.Args[len(os.Args)-1]); !os.IsPermission(err) {
+		t.Fatalf("the job could read the worker's file: %v", err)
+	}
+	if _, ok := os.LookupEnv(contract.EnvToken); ok {
+		t.Fatal("the job received a fleet variable")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command(exe, "-test.run=^TestWindowsChild$")
+	c.Env = append(os.Environ(), "MYCE_TEST_HELPER=descendant")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat("descendant"); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := os.WriteFile("ready", []byte("ready"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(os.Getenv("MYCE_CHECKPOINT_REQUEST_FILE")); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, path := range []string{"result", `..\checkpoint\generation.json`} {
+		if err := os.WriteFile(path, []byte("saved"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fmt.Println("native checkpoint saved")
+}

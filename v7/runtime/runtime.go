@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 // Package runtime launches and controls the exact process tree of one
 // attempt: its command and sidecars, its directories, filtered environment,
 // device binding, CPU weight, memory cap, confinement and custody.

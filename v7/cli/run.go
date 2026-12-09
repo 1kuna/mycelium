@@ -14,12 +14,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // Exit codes under --wait and --out: the command's own code when it failed,
@@ -275,7 +275,7 @@ func lockCheckout(ctx context.Context, s stdio, receiptPath string) (func(), err
 	}
 	unlock := func() { f.Close() } // closing releases the lock; repeat calls are harmless
 	deadline, told := time.Now().Add(30*time.Minute), false
-	for syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	for localfs.TryLock(f) != nil {
 		if !told {
 			fmt.Fprintln(s.err, "waiting for another run from this checkout to finish submitting")
 			told = true

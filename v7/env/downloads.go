@@ -7,9 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 const uvDownloadsKey = "downloads/uv"
@@ -52,7 +52,7 @@ func (c *Cache) removeUVDownloads(ctx context.Context) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := localfs.TryLock(lock); err != nil {
 		return fmt.Errorf("lock uv download cache: %w", err)
 	}
 	entries, err := os.ReadDir(dir)

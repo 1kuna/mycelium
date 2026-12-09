@@ -97,16 +97,6 @@ func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeC
 // re-execute it once everything is closed.
 var errUpgraded = errors.New("queue upgraded")
 
-// reexec replaces this process with the binary now at its path, keeping
-// the PID, so the service manager sees no restart.
-func reexec() error {
-	exe, err := executable()
-	if err != nil {
-		return err
-	}
-	return syscall.Exec(exe, os.Args, os.Environ())
-}
-
 func executable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {

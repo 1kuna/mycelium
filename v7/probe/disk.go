@@ -1,11 +1,8 @@
 package probe
 
 import (
-	"fmt"
-
-	"golang.org/x/sys/unix"
-
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // volumes reads each distinct volume under the worker's roots.
@@ -16,18 +13,20 @@ func volumes(roots []string) []contract.DiskVolume {
 		if root == "" {
 			continue
 		}
-		var st unix.Statfs_t
-		if unix.Statfs(root, &st) != nil {
+		id, err := localfs.Volume(root)
+		if err != nil {
 			continue
 		}
-		id := fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1])
 		if i, ok := index[id]; ok {
 			out[i].Roots = append(out[i].Roots, root)
 			continue
 		}
-		total := uint64(st.Blocks) * uint64(st.Bsize)
+		free, total, err := localfs.Usage(root)
+		if err != nil {
+			continue
+		}
 		index[id] = len(out)
-		out = append(out, contract.DiskVolume{ID: id, Roots: []string{root}, TotalBytes: total, FreeBytes: uint64(st.Bavail) * uint64(st.Bsize), FloorBytes: Floor(total)})
+		out = append(out, contract.DiskVolume{ID: id, Roots: []string{root}, TotalBytes: total, FreeBytes: free, FloorBytes: Floor(total)})
 	}
 	return out
 }
