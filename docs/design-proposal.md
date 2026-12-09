@@ -74,7 +74,10 @@ qualified extension. Start with [START-HERE](START-HERE.md); the
 - **No GPU-to-CPU fallback** unless the job opts in explicitly (MY-54).
   Unsupported hardware is reported, never silently replaced.
 - **Classes.** `production` work is never stopped for a lower class and can stop
-  `experiment` work, the default. Owners order classes and projects into tiers.
+  `experiment` work, the default. `interactive` lets serving jobs make room
+  ahead of other non-production work. A batch job that needs an interactive
+  resident's room earns a protected turn after sustained contention.
+  [MY-76](DECISIONS.md#my-76) · [v7 scheduling model](v7/scheduling-model.md)
 - **Results.** Only outputs from an attempt that passed its checks become the
   result. `myce result` verifies each file's size and SHA-256 as it downloads.
 - **Saving progress.** The queue gives each attempt `MYCE_CHECKPOINT_DIR`. A job
@@ -110,8 +113,8 @@ machine's free memory, devices and policy, then picks:
    work, and a loaded or cached model before a cold one;
 4. then the earliest deadline and the longest wait.
 
-Work that doesn't fit never blocks backfill. Strict higher tiers may starve lower
-ones. Within a tier, fairness orders admission, and project weight (MY-68) can
+A head keeps the room it needs. Eligible backfill uses disjoint room, finishes
+within the fence, or yields when the head can start. Within a tier, fairness orders admission, and project weight (MY-68) can
 also interrupt: a higher-weight project's job that has waited at least one
 production start window, and at least what the move costs, moves lower-weight
 resumable work through the ordinary move path. Work that can't save is never

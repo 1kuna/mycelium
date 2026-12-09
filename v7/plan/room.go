@@ -169,10 +169,8 @@ func (p *pass) describe(m *machine, h *holder) {
 		}
 		start = p.now.Add(e.Setup)
 	}
-	if h.a.Class != "interactive" && e.Duration != contract.Unknown {
-		// An attempt past its expected end is expected any moment.
-		// Interactive jobs are long-lived servers whose end is open-ended.
-		h.end, h.ends = later(start.Add(e.Duration), p.now), true
+	if d := expectedRun(h.job.v, e); d != contract.Unknown {
+		h.end, h.ends = later(start.Add(d), p.now), true
 	}
 }
 
@@ -194,46 +192,6 @@ func (h *holder) jobID() string {
 		return h.job.v.ID
 	}
 	return ""
-}
-
-func (h *holder) resumable() bool {
-	if h.a != nil {
-		return h.a.Resumable
-	}
-	if h.job != nil {
-		return h.job.v.Resumable
-	}
-	return false
-}
-
-// singleCardReach is the largest single compatible discrete card's live reach,
-// mirroring learn.singleCardReach when Estimate fell back to no-history defaults.
-func (m *machine) singleCardReach(platform string) uint64 {
-	pools := make(map[string]contract.Pool, len(m.v.Sample.Pools))
-	for _, pl := range m.v.Sample.Pools {
-		pools[pl.Name] = pl
-	}
-	var reach uint64
-	for _, d := range m.devices {
-		if d.d.Platform != platform || d.d.Unified {
-			continue
-		}
-		card := d.d.MemoryBytes
-		if pl, ok := pools[d.d.ID]; ok {
-			avail := pl.FreeBytes
-			for _, a := range m.v.Sample.Attempts {
-				avail += a.Footprint[d.d.ID]
-			}
-			avail -= min(avail, pl.ReserveBytes)
-			if avail > 0 {
-				card = min(avail, pl.Ceiling())
-			} else {
-				card = pl.Ceiling()
-			}
-		}
-		reach = max(reach, card)
-	}
-	return reach
 }
 
 func later(a, b time.Time) time.Time {
@@ -319,11 +277,18 @@ func (p *pass) scarcities() {
 // gone marks holders treated as released for a room question.
 type gone func(*holder) bool
 
-func firstK(k int) gone { return func(h *holder) bool { return h.pos < k } }
-
 func endedBy(t time.Time) gone { return func(h *holder) bool { return h.ends && !h.end.After(t) } }
 
 func every(*holder) bool { return true }
+
+func (m *machine) ramCapacity() int64 {
+	for _, p := range m.v.Sample.Pools {
+		if p.Name == "ram" {
+			return clampBytes(p.CapacityBytes - min(p.CapacityBytes, p.ReserveBytes))
+		}
+	}
+	return clampBytes(m.v.Inventory.RAMBytes)
+}
 
 func (m *machine) slack(name string, g gone) int64 {
 	pl := m.pools[name]
@@ -463,13 +428,27 @@ func (p *pass) immovableInteractive(r *route, h *holder) bool {
 	if h.class() != "interactive" || h.stopping || h.ends {
 		return false
 	}
-	if h.tier > r.j.rank.tier {
+	_, movable := p.cause(r.j, h, false)
+	return !movable
+}
+
+// interactiveTurn grants a conflicting batch waiter one attempt after an
+// interactive resident has had time to make its placement worthwhile. The
+// wait starts at the overlap, so old queued work cannot evict a new server
+// immediately. A deployment on another route never calls for this stop.
+func (p *pass) interactiveTurn(j *job, h *holder) bool {
+	if preemptsLower(j.v.Class) || h.a.Class != "interactive" || h.a.Launching {
 		return false
 	}
-	if h.resumable() && h.job != nil && below(h.job.rank, r.j.rank) {
-		return false
+	m := p.byID[h.a.Machine]
+	waiting := later(j.v.WaitingSince, h.a.StartedAt)
+	cost := m.v.Allowance
+	if h.a.Resumable {
+		cost = max(cost, p.moveCost(h))
+	} else if e := p.estimate(h.job, h.a.Variant, m); e.Setup > 0 {
+		cost += e.Setup
 	}
-	return true
+	return !p.now.Before(waiting.Add(cost))
 }
 
 func (p *pass) interactiveResidents(r *route) []string {
@@ -526,8 +505,8 @@ func (p *pass) take(j *job, r *route, cards []string) *holder {
 	h.job, h.tier = j, j.rank.tier
 	m.hold(h)
 	m.disk -= r.scratch
-	if j.v.Class != "interactive" && r.est.Duration != contract.Unknown && r.est.Setup != contract.Unknown {
-		h.end, h.ends = p.now.Add(r.est.Setup+r.est.Duration), true
+	if d := expectedRun(j.v, r.est); d != contract.Unknown && r.est.Setup != contract.Unknown {
+		h.end, h.ends = p.now.Add(r.est.Setup).Add(d), true
 	}
 	m.sortHolders()
 	r.devices = cards
@@ -614,14 +593,10 @@ func top(hs []*holder) int {
 	return t
 }
 
-// releaseOn is the set of hs whose release beside what g already marks
-// makes r fit on its candidate cards, in release's order: its most
-// important holder in the least important tier (hs is in stop order, least
-// important tier first, so those tiers are a prefix of it), then the
-// fewest. The prefix of those that first fits, less each member r fits
-// without, is minimal; when r lacks only card room, the fewest of the
-// holders on its cards (the only ones whose release frees card room, and
-// few, since each holds some of it) is searched for, first in hs's order.
+// releaseOn first limits displacement to the least important tiers that
+// can supply the room. Within those tiers it drops every unnecessary member
+// of the stop set. A shortage confined to one card can minimize the stop
+// count by reclaiming the largest commitments first.
 func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 	out := map[*holder]bool{}
 	freed := func(h *holder) bool { return out[h] || g != nil && g(h) }
@@ -655,42 +630,23 @@ func (m *machine) releaseOn(r *route, g gone, hs []*holder) ([]*holder, bool) {
 			out[set[i]] = true
 		}
 	}
-	if r.v.Cards == 0 || m.slack("ram", g) < r.host || m.cores(g)+1e-9 < r.cores {
-		return set, true
-	}
-	var on []*holder
-	for _, h := range hs[:n] {
-		if slices.ContainsFunc(r.cands, func(d *device) bool { return slices.Contains(h.devices, d.d.ID) }) {
-			on = append(on, h)
-		}
-	}
-	for k := 1; k < len(set); k++ {
-		at := make([]int, k)
-		for i := range at {
-			at[i] = i
-		}
-		for k <= len(on) {
-			clear(out)
-			for _, x := range at {
-				out[on[x]] = true
-			}
-			if fits() {
-				got := make([]*holder, k)
-				for i, x := range at {
-					got[i] = on[x]
-				}
-				return got, true
-			}
-			i := k - 1
-			for i >= 0 && at[i] == len(on)-k+i {
-				i--
-			}
-			if i < 0 {
+	if len(r.cands) == 1 && !r.wholeHost && r.guestRAM == "" && m.slack("ram", g) >= r.host && m.cores(g)+1e-9 >= r.cores {
+		card := r.cands[0].d.ID
+		on := slices.Clone(hs[:n])
+		slices.SortStableFunc(on, func(a, b *holder) int {
+			return cmp.Or(compareBool(b.wholeHost, a.wholeHost), cmp.Compare(b.commit[card], a.commit[card]))
+		})
+		clear(out)
+		var fewer []*holder
+		for _, h := range on {
+			out[h] = true
+			fewer = append(fewer, h)
+			if len(fewer) >= len(set) {
 				break
 			}
-			at[i]++
-			for j := i + 1; j < k; j++ {
-				at[j] = at[j-1] + 1
+			if fits() {
+				slices.SortFunc(fewer, func(a, b *holder) int { return slices.Index(hs, a) - slices.Index(hs, b) })
+				return fewer, true
 			}
 		}
 	}
@@ -747,6 +703,11 @@ func (m *machine) fenceFor(r *route, until time.Time, known bool, g gone) *fence
 			}
 		}
 	}
+	if f.realBlocker {
+		withoutBlockers := func(h *holder) bool { return f.gone[h] && (h.stopping || h.backfill) }
+		_, alreadyReleasing := m.fit(r, withoutBlockers)
+		f.realBlocker = !alreadyReleasing
+	}
 	return f
 }
 
@@ -761,11 +722,11 @@ func (f *fence) released(h *holder) bool {
 }
 
 // admits decides whether lower-ranked route r may start beside fence f:
-//   1. time-disjoint: r's upper bound ends before f's known start;
-//   2. room-disjoint: f's head still fits at its start beside r;
-//   3. movable backfill: while a real non-stopping blocker holds f, a movable
-//      (resumable or preemptible) route that fits now borrows the idle room
-//      and is reclaimed immediately once real blockers finish.
+//  1. time-disjoint: r's upper bound ends before f's known start;
+//  2. room-disjoint: f's head still fits at its start beside r;
+//  3. movable backfill: while a real non-stopping blocker holds f, a movable
+//     (resumable or preemptible) route that fits now borrows the idle room
+//     and is reclaimed immediately once real blockers finish.
 func (f *fence) admits(p *pass, r *route, start time.Time) (ok, asBackfill bool) {
 	if f.known && r.endsBy(start, f.until) {
 		return true, false

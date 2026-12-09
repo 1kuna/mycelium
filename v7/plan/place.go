@@ -366,14 +366,14 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 			o.causes = append(o.causes, causes[slices.Index(cands, h)])
 			o.cost += p.moveCost(h)
 		}
-		allBackfill := len(o.victims) > 0
-		for _, h := range o.victims {
-			if !h.backfill {
-				allBackfill = false
+		immediate := len(o.victims) > 0
+		for i, h := range o.victims {
+			if !h.backfill && o.causes[i] != contract.StopInteractiveTurn {
+				immediate = false
 				break
 			}
 		}
-		if !preemptsLower(j.v.Class) && len(o.victims) > 0 && !allBackfill && !p.worthMoving(j, wait, o.cost) {
+		if !preemptsLower(j.v.Class) && len(o.victims) > 0 && !immediate && !p.worthMoving(j, wait, o.cost) {
 			continue
 		}
 		if best == nil || o.cost < best.cost || o.cost == best.cost && p.tie(o.r, best.r) < 0 {
@@ -398,7 +398,11 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 		victims[h] = true
 	}
 	r.devices, _ = r.m.fit(r, func(h *holder) bool { return h.stopping || victims[h] })
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, func(h *holder) bool { return h.stopping }, "")
+	detail := ""
+	if slices.Contains(best.causes, contract.StopInteractiveTurn) || j.v.InteractiveTurn == r.m.v.ID {
+		detail = "interactive work yielding to waiting batch work"
+	}
+	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, func(h *holder) bool { return h.stopping }, detail)
 	return true
 }
 
@@ -451,8 +455,13 @@ func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool)
 		return "", false
 	}
 	hr, jr := h.job.rank, j.rank
+	if h.job.v.InteractiveTurn == h.a.Machine && j.v.Class != "production" {
+		return "", false
+	}
 	switch {
-	case preemptsLower(j.v.Class) && hr.tier > jr.tier:
+	case p.interactiveTurn(j, h):
+		return contract.StopInteractiveTurn, true
+	case preemptsLower(j.v.Class) && h.a.Class != j.v.Class && hr.tier > jr.tier:
 		return contract.StopPreempt, true
 	case h.backfill && jr.compare(hr) < 0:
 		return contract.StopRank, true

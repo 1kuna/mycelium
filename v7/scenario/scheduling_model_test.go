@@ -44,10 +44,11 @@ func TestSchedulingModel(t *testing.T) {
 			FanOut:  &contract.FanOut{Pieces: pieces},
 		}
 		parent := f.submit(fan)
-		f.until("first two pieces start on the two cards", func() bool { return len(m.running()) == 2 })
+		f.tick() // grant at the old RAM reading, before reporting the new reserve
+		f.until("the first cold piece starts", func() bool { return len(m.running()) >= 1 })
 
-		firstTwo := m.running()
-		for _, ref := range firstTwo {
+		cold := m.running()
+		for _, ref := range cold {
 			if a := m.attempt(ref.Job); a.launch.WholeDevices {
 				t.Fatalf("cold unmeasured XPU piece %s set device_exclusive=true", ref.Job)
 			}
@@ -57,7 +58,7 @@ func TestSchedulingModel(t *testing.T) {
 		}
 
 		// Finish piece 0 with a clean measurement: 6 GiB RAM, 8.5 GiB card.
-		doneRef := firstTwo[0]
+		doneRef := cold[0]
 		a0 := m.attempt(doneRef.Job)
 		cardPeak := 8*gib + gib/2
 		if err := f.c.Complete(f.ctx, contract.AttemptResult{
@@ -76,10 +77,10 @@ func TestSchedulingModel(t *testing.T) {
 		m.mu.Unlock()
 
 		// Sibling learning must survive a queue restart and immediately pack
-		// 3 pieces onto the freed 32 GiB card beside the still-running piece 1.
+		// three pieces per card with the measured RAM and card commitments.
 		f.restart()
-		f.until("three sibling pieces pack onto the freed card", func() bool {
-			return len(m.running()) >= 4
+		f.until("six sibling pieces pack onto both cards", func() bool {
+			return len(m.running()) == 6
 		})
 		perCard := map[string]int{}
 		sawSibling := false
@@ -91,17 +92,15 @@ func TestSchedulingModel(t *testing.T) {
 			for _, dev := range a.launch.Devices {
 				perCard[dev]++
 			}
-			if ref.Job != firstTwo[1].Job {
-				if got := a.launch.Expected[a.launch.Devices[0]]; got != cardPeak {
-					t.Fatalf("sibling %s card charge %d, want measured %d", ref.Job, got, cardPeak)
-				}
-				if got := a.launch.Expected["ram"]; got != 6*gib {
-					t.Fatalf("sibling %s ram charge %d, want measured %d", ref.Job, got, 6*gib)
-				}
-				if j := f.job(ref.Job); len(j.MemoryAttempts) > 0 && j.MemoryAttempts[0].MemoryEnvelope != nil &&
-					string(j.MemoryAttempts[0].MemoryEnvelope.Source) == "sibling" {
-					sawSibling = true
-				}
+			if got := a.launch.Expected[a.launch.Devices[0]]; got != cardPeak {
+				t.Fatalf("sibling %s card charge %d, want measured %d", ref.Job, got, cardPeak)
+			}
+			if got := a.launch.Expected["ram"]; got != 6*gib {
+				t.Fatalf("sibling %s ram charge %d, want measured %d", ref.Job, got, 6*gib)
+			}
+			if j := f.job(ref.Job); len(j.MemoryAttempts) > 0 && j.MemoryAttempts[0].MemoryEnvelope != nil &&
+				string(j.MemoryAttempts[0].MemoryEnvelope.Source) == "sibling" {
+				sawSibling = true
 			}
 		}
 		if !sawSibling {
@@ -111,25 +110,6 @@ func TestSchedulingModel(t *testing.T) {
 			t.Fatalf("expected at least 3 sibling pieces packed onto one card, got per-card counts %v", perCard)
 		}
 
-		// Finish the remaining cold piece; total concurrency packs to 6 (3 per card).
-		a1 := m.attempt(firstTwo[1].Job)
-		if err := f.c.Complete(f.ctx, contract.AttemptResult{
-			Ref: a1.ref, Machine: m.id, Session: m.session, StartedAt: a1.began,
-			Released: true, Success: true, Outcome: contract.OutcomeAccepted,
-			Outputs: contract.FileManifest{"out.txt": f.put("ok")}, Run: 2 * time.Minute,
-			Peaks: map[string]contract.PoolPeak{
-				"ram":  {Bytes: 6 * gib, Clean: true},
-				"card": {Bytes: cardPeak, Clean: true},
-			},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		m.mu.Lock()
-		a1.phase = contract.PhaseExited
-		m.mu.Unlock()
-		f.until("both cards pack 3 pieces each (6 concurrent)", func() bool {
-			return len(m.running()) == 6
-		})
 		if parent.ID == "" {
 			t.Fatal("missing parent ID")
 		}
@@ -141,11 +121,16 @@ func TestSchedulingModel(t *testing.T) {
 			Project: "proj",
 			Run:     contract.RunSpec{Command: []string{"python", "common.py"}, Env: map[string]string{"BATCH_SIZE": "64"}},
 			Needs:   contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"xpu"}}, MemoryGB: 12, HostMemoryGB: 10},
+			Files:   contract.FileManifest{"common.py": files["common.py"]},
 		}
-		for _, ref := range m.running() {
-			_ = m.exit(ref.Job, 0, map[string]string{"out.txt": "ok"})
-		}
-		f.until("host idle", func() bool { return len(m.running()) == 0 })
+		f.until("all pieces finish", func() bool {
+			for _, ref := range m.running() {
+				if err := m.exit(ref.Job, 0, map[string]string{"out.txt": "ok"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return f.job(parent.ID).State == contract.StateSucceeded
+		})
 		cj := f.submit(changed)
 		f.until("changed recipe starts", m.runsAny(cj.ID))
 		if got := m.attempt(cj.ID).launch.Expected["ram"]; got != 10*gib {
@@ -284,8 +269,8 @@ func TestSchedulingModel(t *testing.T) {
 
 	// 4. Interactive tier (MY-76): ranks below production and above deadline/batch,
 	// preempts lower-tier work immediately, restarts displaced work cleanly, and
-	// long-lived interactive residents never starve batch work in remaining room.
-	t.Run("interactive tier preempts lower work and never starves batch work beside a resident server", func(t *testing.T) {
+	// a long-lived interactive resident yields a turn to conflicting batch work.
+	t.Run("interactive takes room, yields one batch turn, and respects production", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
 		f := newFleet(t, unified)
@@ -341,20 +326,35 @@ func TestSchedulingModel(t *testing.T) {
 		if m.stopped(prod.ID) != nil {
 			t.Fatal("interactive preempted production")
 		}
-		// Finish production and interactive; displaced big experiment now runs.
 		_ = m.exit(prod.ID, 0, nil)
 		f.until("interactive resumes after production", m.runsAny(srv.ID))
-		_ = m.exit(srv.ID, 0, nil)
-		f.until("big experiment runs once interactive exits", m.runsAny(exp.ID))
+		f.until("persistent batch demand gets a turn", func() bool {
+			stop := m.stopped(srv.ID)
+			return stop != nil && stop.Cause == contract.StopInteractiveTurn
+		})
+		// The owed turn survives a queue restart between stop and release.
+		f.restart()
+		if err := m.exit(srv.ID, 143, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("large experiment takes the room released for it", m.runsAny(exp.ID))
+		for range 4 {
+			f.step()
+		}
+		if m.stopped(exp.ID) != nil || m.runs(srv.ID) {
+			t.Fatal("interactive reclaimed the experiment's turn")
+		}
+		_ = m.exit(exp.ID, 0, nil)
+		f.until("interactive resumes when the experiment finishes", m.runsAny(srv.ID))
 	})
 
 	// 5. Never stuck: unrunnable submissions fail at submit with concrete fixes,
 	// unrecoverable RAM exhaustion fails cleanly, non-memory command exits do
 	// not double RAM E, and pending discrete-card grants recheck card room.
 	t.Run("never stuck: submit refusal, unrecoverable RAM fail, clean non-memory faults, discrete grant recheck", func(t *testing.T) {
-		f := newFleet(t, twoGPU) // two 24 GiB CUDA cards, 64 GiB RAM
+		f := newFleet(t, twoGPU) // two 24 GiB CUDA cards, 128 GiB RAM
 		m := f.machine("two-gpu-a")
-		m.reserve = 4 * gib // 60 GiB static RAM ceiling
+		m.reserve = 4 * gib // 124 GiB static RAM ceiling
 
 		// (a) Unrunnable job fails at submit with actionable fix.
 		if _, err := f.c.Submit(f.ctx, sized(gpu("no-shard-30g", 30), 4), ""); err == nil ||
@@ -401,14 +401,16 @@ func TestSchedulingModel(t *testing.T) {
 			Ref: ah.ref, Machine: m.id, Session: m.session, StartedAt: ah.began,
 			Released: true, Outcome: contract.OutcomeJobFault,
 			Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, RAMAtReserve: true},
-			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 60 * gib, Expected: 50 * gib, Clean: true, OverE: true}},
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 124 * gib, Expected: 50 * gib, Clean: true, OverE: true}},
 		}); err != nil {
 			t.Fatal(err)
 		}
 		m.mu.Lock()
 		ah.phase = contract.PhaseExited
 		m.mu.Unlock()
-		f.until("unrecoverable RAM stop fails cleanly", f.is(hj.ID, contract.StateFailed))
+		if got := f.job(hj.ID); got.State != contract.StateFailed {
+			t.Fatalf("RAM stop left state=%s reason=%q diagnostic=%q attempts=%+v", got.State, got.Reason, got.DiagnosticCode, got.MemoryAttempts)
+		}
 		if got := f.job(hj.ID); got.DiagnosticCode != "memory_exceeds_fleet" {
 			t.Fatalf("unrecoverable RAM stop diagnostic=%q reason=%q, want memory_exceeds_fleet", got.DiagnosticCode, got.Reason)
 		}

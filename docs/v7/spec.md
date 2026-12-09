@@ -121,9 +121,11 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   reasons, tools, network, environment lock, targets. A host, device or target
   is named only through one reasoned `advanced.pin` (MY-27, MY-31, MY-69).
 - No GPU-to-CPU fallback unless `advanced.allow_cpu_fallback` (MY-54).
-- Classes: `production`, `deadline`, `experiment` (default), `ci`, `test`,
-  `batch`, `rollout`, `eval`. The policy orders classes and projects into
-  tiers.
+- Classes are `production`, `interactive`, `deadline`, `experiment` (default),
+  `ci`, `test`, `batch`, `rollout` and `eval`. The queue places production
+  before interactive to protect production work. The policy orders projects
+  and classes within the production, interactive and remaining tiers.
+  [MY-76](../DECISIONS.md#my-76)
 - **Submission identity.** `(project, submission_key)` is unique. The queue
   persists key, spec and job ID before replying. An identical repeat returns
   the same job, even a finished one, and never reruns it. A different spec
@@ -213,8 +215,8 @@ The scheduler is the design's
 [never-stuck section](../design-proposal.md#measured-work-and-completion-aware-placement),
 built whole. What package `plan` must do:
 
-1. **Rank is a hard order.** Heads are taken by tier (default production,
-   deadline, everything else), then project weight (MY-68), then fair share
+1. **Rank is a hard order.** Heads are taken by tier (production,
+   interactive, then the configured remaining tiers), then project weight (MY-68), then fair share
    (furthest below its share of recent use, 24-hour half-life), then within a
    project: later stages of started pipelines first, then explicit front,
    deadline, age. A lower-ranked job never starts ahead of a higher-ranked one
@@ -251,14 +253,13 @@ built whole. What package `plan` must do:
 6. **Fences and backfill.** A head that fits a pool's reach but not its free
    room fences that room until its earliest start `t*` (memory v2 R3).
    Lower-ranked work may start past a fence when it leaves the head's room free,
-   when its upper bound (`duration + spread` or `wall_time`) ends before `t*`,
-   or when it is movable (`resumable`, `preemptible`, or lower tier under a
-   `production` head) while a real unmovable blocker still holds the head. Once
-   real blockers finish, the head reclaims remaining backfill immediately and
+   when its wall limit plus known setup and save time fits before `t*`,
+   or when it is movable (`resumable` or `preemptible`) and another attempt
+   still holds the head's room. Once those blockers finish, the head reclaims remaining backfill immediately and
    blocks further movable backfill while releasing, preventing starvation
    ([scheduling-model.md](scheduling-model.md)).
-7. **Making room** (MY-56, MY-70, MY-26, MY-18). Production that doesn't fit
-   releases lower-tier attempts on one chosen host, only if releasing them
+7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76). Production or
+   interactive work that needs room releases lower-tier attempts on one chosen host, only if releasing them
    all would make it fit (memory v2 R2), preferring idle capacity anywhere.
    Same-tier higher-ranked work moves resumable lower-ranked work. Portable
    work leaves a machine that is the only one able to run waiting work. A
@@ -266,7 +267,11 @@ built whole. What package `plan` must do:
    replaces every r6.77 back-off: after two planned stops, a job runs at
    least its measured move cost before another priority stop. Production
    never yields to non-production. Work that can't save is never stopped for
-   rank.
+   rank. Persistent contention from batch work earns one protected batch
+   attempt on a route once its interactive resident has had time to recover
+   the cost of a move and a control window. The resident yields through the
+   same release path and returns at interactive rank. Production still has
+   priority over both.
 8. **Every waiting job has one reason** (`contract.Reason`) with owner,
    clearing condition, and `By` when Mycelium owns it. "Can't run anywhere"
    only when every machine rules the job out; otherwise the reason is the one

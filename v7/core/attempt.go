@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -24,7 +25,7 @@ const usageHalfLife = 24 * time.Hour
 
 // priorityStop reports stops that count toward the two-stop guard.
 func priorityStop(c contract.StopCause) bool {
-	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield
+	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield || c == contract.StopInteractiveTurn
 }
 
 // endAttempt records how an attempt ended and settles its job. res carries
@@ -87,6 +88,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
 		return
 	}
+	j.InteractiveTurn = ""
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
@@ -582,7 +584,7 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 		return ""
 	}
 	pk, ok := a.Peaks["ram"]
-	if !ok {
+	if !ok || !pk.OverE {
 		return ""
 	}
 	from := max(pk.Bytes, pk.Expected)
@@ -593,20 +595,18 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 	if len(variants) == 0 {
 		return ""
 	}
-	allowed := q.allowedMachines(j.Spec)
-	pinHost, pinDevice := pinsOf(j.Spec)
+	jv := q.staticJob(j.Spec)
 	var bestCeil uint64
 	matched := false
 	for _, m := range q.machines {
-		ceil := staticRAMCeiling(m)
-		for _, v := range variants {
-			if staticTargetMatch(j.Spec, v, m, allowed, pinHost, pinDevice) {
+		mv := staticMachine(m)
+		for i := range variants {
+			if ceil, why := plan.StaticFit(&jv, &variants[i], &mv); why == "" {
 				matched = true
 				bestCeil = max(bestCeil, ceil)
 				if ceil > from {
 					return ""
 				}
-				break
 			}
 		}
 	}

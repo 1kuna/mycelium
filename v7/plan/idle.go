@@ -66,10 +66,8 @@ func (p *pass) slot(out []contract.IdleSlot, m *machine, d *device, opportunity 
 func (p *pass) slotFits(j *job, vi int, m *machine, d *device) bool {
 	v := &j.v.Variants[vi]
 	e := p.estimate(j, vi, m)
-	r := &route{j: j, m: m, vi: vi, v: v, est: e, host: clampBytes(e.PeakHost), cores: e.Cores, wholeHost: v.Exclusive && v.Cards == 0}
-	if r.cores <= 0 {
-		r.cores = float64(v.CPUCores)
-	}
+	r := &route{j: j, m: m, vi: vi, v: v, est: e}
+	r.sizeHost()
 	if m.pools["ram"] == nil || m.slack("ram", nil) < r.host || m.cpu+1e-9 < r.cores {
 		return false
 	}

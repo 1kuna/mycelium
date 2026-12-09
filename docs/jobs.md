@@ -46,7 +46,7 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 |---|---|---|
 | `name` | Required | Display name, not a key |
 | `project` | Required | Project label |
-| `priority` / `class` | `experiment` | `production`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval` |
+| `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. The legacy `priority` field takes `production`, `deadline` or `experiment`. |
 | `deadline` | Required for `deadline` | RFC3339; orders work, not a timeout |
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |

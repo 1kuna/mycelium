@@ -31,6 +31,7 @@ type Job struct {
 	Preemptions     int       `json:"preemption_count"`
 	PlannedStops    int       `json:"planned_stops"`
 	LastPlannedStop time.Time `json:"last_planned_stop,omitzero"`
+	InteractiveTurn string    `json:"interactive_turn,omitempty"` // machine that yielded an interactive resident
 	// Refused counts each machine's deterministic launch refusals for this
 	// job (a failed build, a runner that can't start it) since its last
 	// start there.
@@ -111,6 +112,8 @@ type Attempt struct {
 	Target        contract.ExecutionTarget         `json:"target"`
 	Devices       []string                         `json:"devices,omitempty"`
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
+	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
+	GrantOrder    int                              `json:"grant_order,omitempty"`   // rank order among grants from one plan
 	Backfill      bool                             `json:"backfill,omitempty"`      // admitted as movable backfill behind a fence
 	Cores         float64                          `json:"cores"`
 	Expected      map[string]uint64                `json:"expected,omitempty"`

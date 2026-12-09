@@ -203,7 +203,7 @@ func (p *pass) opportunities(j *job, m *machine) []opportunity {
 			card := v.MinDeviceBytes
 			cardSource := contract.MemoryDeclared
 			if card == 0 && platform != "cpu" && !m.unified {
-				card, cardSource = m.singleCardReach(platform), contract.MemoryCapacity
+				card, cardSource = m.v.SingleCardReach(v, ""), contract.MemoryCapacity
 			}
 			e := contract.Estimate{Cores: float64(v.CPUCores), PeakHost: v.FirstRunHost, PeakCard: card, CardSource: cardSource,
 				Duration: contract.Unknown, Spread: contract.Unknown, Setup: contract.Unknown}

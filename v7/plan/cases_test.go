@@ -184,7 +184,7 @@ func TestTailRule(t *testing.T) {
 	}
 }
 
-// Backfill past a head's fence: work whose duration's upper bound ends
+// Backfill past a head's fence: work whose enforced time limit ends
 // before the head's start goes; longer or unknown work waits behind it.
 func TestBackfillUpperBound(t *testing.T) {
 	m := node("a", 10, 64)
@@ -196,6 +196,7 @@ func TestBackfillUpperBound(t *testing.T) {
 	short := cpuJob("short", 2, 4)
 	short.Queued = t0.Add(-3 * time.Hour)
 	known(&short, "a", 0, 10*time.Minute, 2*time.Minute, 1)
+	short.WallTime = 10 * time.Minute
 	long := cpuJob("long", 2, 4)
 	long.Queued = t0.Add(-2 * time.Hour)
 	known(&long, "a", 0, time.Hour, time.Minute, 1)
@@ -758,6 +759,7 @@ func TestIdleAdviceDistinguishesJobPinAndMemoryFromPolicyAndLearning(t *testing.
 func TestWindowsAndWSLSharePhysicalLimits(t *testing.T) {
 	const dev = "cuda:GPU-test"
 	m := node("dual", 8, 24, card{dev, "cuda", 16})
+	m.Inventory.Devices[0].Guest = true
 	guest := m.Inventory.Kind
 	native := contract.MachineKind{OS: "windows", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"}
 	m.Inventory.Kind = native

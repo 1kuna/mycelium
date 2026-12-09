@@ -146,6 +146,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
 		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
+		WaitingSince: j.WaitingSince, InteractiveTurn: j.InteractiveTurn,
 		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
 		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
 	}
@@ -160,20 +161,8 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	if p := q.jobs[j.Parent]; p != nil && p.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = p.ID, p.Spec.FanOut.MaxConcurrency
 	}
-	v.Allowed = s.AllowedMachines
-	if allow, ok := q.policy.Allow[s.Project]; ok {
-		if v.Allowed == nil {
-			v.Allowed = allow
-		} else {
-			v.Allowed = slices.DeleteFunc(slices.Clone(v.Allowed), func(m string) bool { return !slices.Contains(allow, m) })
-		}
-	}
-	if s.RequirementReasons["host"] != "" && len(s.AllowedMachines) == 1 {
-		v.PinHost = s.AllowedMachines[0]
-	}
-	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
-		v.PinDevice = s.Needs.GPU.Devices[0]
-	}
+	v.Allowed = q.allowedMachines(s)
+	v.PinHost, v.PinDevice = pinsOf(s)
 	for p := j; p.Spec.After != nil; {
 		v.Stage++
 		if p = q.jobs[p.Spec.After.Job]; p == nil {
@@ -248,7 +237,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 func (q *Queue) apply(p contract.Plan) error {
 	err := q.tx(func(w *txn) error {
 		recordCapacityChanges(w, q.plan, p)
-		for _, st := range p.Starts {
+		for order, st := range p.Starts {
 			j, m := q.jobs[st.Job], q.machines[st.Machine]
 			wj := w.job(j.ID)
 			wj.Attempt++
@@ -257,14 +246,14 @@ func (q *Queue) apply(p contract.Plan) error {
 			a := &store.Attempt{
 				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-				Expected: st.Expected, MemorySources: st.MemorySources, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
+				Expected: st.Expected, MemorySources: st.MemorySources, GrantOrder: order, Unsent: true, Backfill: st.Backfill, UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
 			}
 			w.attempts[store.AttemptID(a.Ref)] = a
 			wj.State = contract.StateRunning
-			w.note(j.ID, "granted: "+st.Why)
-			if st.Backfill {
-				a.Backfill = true
+			if wj.InteractiveTurn != st.Machine {
+				wj.InteractiveTurn = ""
 			}
+			w.note(j.ID, "granted: "+st.Why)
 		}
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
@@ -275,6 +264,9 @@ func (q *Queue) apply(p contract.Plan) error {
 			wj := w.job(j.ID)
 			wj.State = contract.StateStopping
 			w.note(j.ID, "stop: "+string(sp.Cause))
+			if sp.Cause == contract.StopInteractiveTurn {
+				w.job(sp.For).InteractiveTurn = wa.Machine
+			}
 		}
 		for id, j := range q.jobs {
 			if j.Spec.Class != "production" || j.StartBy == nil || j.Spec.StartBy != nil || j.Starts > 0 {

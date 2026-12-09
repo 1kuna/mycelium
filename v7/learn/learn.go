@@ -85,7 +85,7 @@ func (w *window) addPeak(bytes uint64) {
 type estimator struct {
 	routes   map[string]*route
 	windows  map[string]*window
-	siblings map[string]*window // work|family|pool -> clean peaks across siblings of same command + env
+	siblings map[string]*window  // work|family|pool -> clean peaks across siblings of same command + env
 	firsts   map[string][]uint64 // family|pool -> each work's first clean peak (R6 step 5)
 	rate     map[string]*ratio   // machine -> staging bytes over setup seconds
 	staged   map[contract.WorkKey]*moments
@@ -272,10 +272,14 @@ func (e *estimator) Estimate(job string, work, memoryWork contract.WorkKey, v co
 	}
 	out.Setup = e.setup(work, v, m, exact, plat)
 	fam := family(vk, layout)
-	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout), true)
+	host, device := v.DeclaredMemory(layout)
+	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), host, true)
+	if out.PeakHost < v.MinHostBytes {
+		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
+	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), singleCardReach(m, v), max(v.FirstRunDevice, v.MinDeviceBytes), false)
+		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), m.SingleCardReach(v, ""), device, false)
 	}
 	return out
 }
@@ -358,20 +362,13 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 	return reach, contract.MemoryCapacity
 }
 
-func firstRunHost(v contract.Variant, layout string) uint64 {
-	if layout == "unified" && v.Cards > 0 {
-		device := max(v.FirstRunDevice, v.MinDeviceBytes)
-		return v.FirstRunHost + min(device, ^uint64(0)-v.FirstRunHost)
-	}
-	return v.FirstRunHost
-}
-
 // deviceReach caps a failed estimate at the largest balanced footprint the
 // variant could get on this machine, even if its previous run used one card.
 func deviceReach(m contract.MachineView, v contract.Variant) uint64 {
+	lane, _ := m.Inventory.Lane(v.Target)
 	var capacities []uint64
 	for _, d := range m.Inventory.Devices {
-		if d.Platform == v.Target.Platform && !d.Unified {
+		if lane.DeviceFor(v, d, "") && !d.Unified {
 			capacities = append(capacities, d.MemoryBytes)
 		}
 	}
@@ -383,38 +380,6 @@ func deviceReach(m contract.MachineView, v contract.Variant) uint64 {
 		if !v.Shardable {
 			break
 		}
-	}
-	return reach
-}
-
-// singleCardReach is the largest single compatible discrete card's live
-// reach (available card memory plus listed footprints, capped at ceiling).
-// Cold unknown discrete GPU work defaults to one card's reach so it fits an
-// idle card with driver overhead and never shards before a measurement exists.
-func singleCardReach(m contract.MachineView, v contract.Variant) uint64 {
-	pools := make(map[string]contract.Pool, len(m.Sample.Pools))
-	for _, p := range m.Sample.Pools {
-		pools[p.Name] = p
-	}
-	var reach uint64
-	for _, d := range m.Inventory.Devices {
-		if d.Platform != v.Target.Platform || d.Unified {
-			continue
-		}
-		card := d.MemoryBytes
-		if p, ok := pools[d.ID]; ok {
-			avail := p.FreeBytes
-			for _, a := range m.Sample.Attempts {
-				avail += a.Footprint[d.ID]
-			}
-			avail -= min(avail, p.ReserveBytes)
-			if avail > 0 {
-				card = min(avail, p.Ceiling())
-			} else {
-				card = p.Ceiling()
-			}
-		}
-		reach = max(reach, card)
 	}
 	return reach
 }
@@ -436,11 +401,7 @@ func poolMax(m contract.MachineView, name string, or uint64) uint64 {
 func poolReach(m contract.MachineView, name string, or uint64) uint64 {
 	for _, p := range m.Sample.Pools {
 		if p.Name == name {
-			reach := p.FreeBytes
-			for _, a := range m.Sample.Attempts {
-				reach += a.Footprint[name]
-			}
-			return min(reach-min(reach, p.ReserveBytes), p.Ceiling())
+			return p.Reach(m.Sample.Attempts)
 		}
 	}
 	return or

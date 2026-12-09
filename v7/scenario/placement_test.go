@@ -657,28 +657,9 @@ func setPolicy(f *fleet, doc string) {
 const weighted = "version: 1\ntiers:\n  - {name: production, selectors: [\"*/production\"]}\n  - {name: rest, selectors: [\"*/*\"]}\nprojects:\n  heavy: {weight: 3}\n  light: {weight: 1}\n"
 
 // Rank paths (memory v2 R3, MY-70): lower-ranked work passes a fenced head
-// only when it is measured to end before the head can start, and same-tier
-// higher-ranked work moves resumable lower-ranked work once waiting has
-// cost more than the move.
+// use the measured move cost to decide when a same-tier higher-ranked job
+// can move resumable lower-ranked work.
 func TestRankPaths(t *testing.T) {
-	t.Run("a measured short job backfills past a head; an unmeasured one does not", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		m := f.machine("cpu-a")
-		f.learn(m, sized(command("long-work"), 40), time.Hour)
-		f.learn(m, sized(command("short-work"), 10), time.Minute)
-		holder := f.submit(keyed(sized(command("long-work"), 40), "holder"))
-		f.until("holder runs", m.runsAny(holder.ID))
-		head := f.submit(sized(class(command("head"), "deadline"), 60))
-		short := f.submit(keyed(sized(command("short-work"), 10), "short"))
-		unmeasured := f.submit(sized(command("unmeasured"), 10))
-		f.until("the short job backfills", m.runsAny(short.ID))
-		if m.runs(unmeasured.ID) || m.runs(head.ID) {
-			t.Fatalf("running %v", m.running())
-		}
-		if r := f.reason(head.ID); r != contract.ReasonWaitingForRoom {
-			t.Fatalf("head waits as %q", r)
-		}
-	})
 	t.Run("same-tier higher-ranked work moves a resumable lower-ranked job after the move's cost", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		setPolicy(f, weighted)

@@ -34,6 +34,19 @@ func siblingRecipe(s contract.Spec) contract.WorkKey {
 	run.Sidecars = memorySidecars(run.Sidecars)
 	environment := s.Environment
 	environment.Platforms = nil
+	source := contract.FileManifest{}
+	if snapshot, ok := s.Files[".myce-source.tar"]; ok {
+		source[".myce-source.tar"] = snapshot
+	}
+	command := run.Command
+	if execution != nil {
+		command = execution.Main.Command
+	}
+	for _, arg := range command {
+		if file, ok := s.Files[strings.TrimPrefix(arg, "./")]; ok {
+			source[arg] = file
+		}
+	}
 	data, _ := json.Marshal(struct {
 		Project     string
 		Run         contract.RunSpec
@@ -44,7 +57,8 @@ func siblingRecipe(s contract.Spec) contract.WorkKey {
 		Models      map[string]contract.ModelSnapshot
 		MemoryLimit *float64
 		Isolation   string
-	}{s.Project, run, execution, environment, s.ExtensionDigest, s.Args, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation})
+		Source      contract.FileManifest
+	}{s.Project, run, execution, environment, s.ExtensionDigest, s.Args, s.ModelSnapshots, s.MemoryLimitGB, s.Isolation, source})
 	sum := sha256.Sum256(data)
 	return contract.WorkKey("sibling:" + hex.EncodeToString(sum[:]))
 }
@@ -154,7 +168,7 @@ func stripNonMemoryRAMRaise(o *contract.Observation, a *store.Attempt) {
 }
 
 func provenMemoryStop(a *store.Attempt) bool {
-	if a.StartedAt == nil {
+	if a.StartedAt == nil || a.Cause == nil {
 		return false
 	}
 	if a.Cause.RAMAtReserve {
