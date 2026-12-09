@@ -97,7 +97,7 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 }
 
 func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
-	for _, kind := range []string{"reserve", "pressure", "xpu"} {
+	for _, kind := range []string{"reserve", "xpu"} {
 		t.Run(kind, func(t *testing.T) {
 			h := newHarness(t)
 			const expected, reserve = 84 * memoryGiB, 4 * memoryGiB
@@ -129,19 +129,16 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			}
 			for _, reading := range []struct {
 				free       uint64
+				pressure   bool
 				incomplete bool
-			}{{reserve + 17*memoryGiB, false}, {reserve, true}} {
-				set(reading.free, false, reading.incomplete)
+			}{{reserve + 17*memoryGiB, false, false}, {reserve + 17*memoryGiB, true, false}, {reserve, false, true}} {
+				set(reading.free, reading.pressure, reading.incomplete)
 				h.cycle()
 				if term, kill, _, _ := a.state(); term != 0 || kill != 0 {
 					t.Fatalf("stopped on a roomy or incomplete reading: TERM=%d KILL=%d", term, kill)
 				}
 			}
-			free := uint64(reserve)
-			if kind == "pressure" {
-				free += 17 * memoryGiB
-			}
-			set(free, kind == "pressure", false)
+			set(reserve, true, false)
 			h.clock.Advance(contract.MemoryPeriod)
 			h.w.observe(h.ctx, false)
 			term, kill, _, _ := a.state()
@@ -172,6 +169,32 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 				t.Fatalf("memory stop did not explain its reading: %+v", res.Cause)
 			}
 		})
+	}
+}
+
+func TestMemoryStopWaitsForCommandStart(t *testing.T) {
+	h := newHarness(t)
+	h.runner.waiting = true
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: 4 * memoryGiB, ReserveBytes: 4 * memoryGiB}}
+		s.Attempts = []contract.AttemptReading{ramReading(ref1, 60*memoryGiB)}
+	})
+	h.clock.Advance(contract.MemoryPeriod)
+	h.w.observe(h.ctx, false)
+	p := h.runner.proc(0)
+	if term, kill, _, _ := p.state(); term != 0 || kill != 0 {
+		t.Fatalf("stopped a launch whose command had not started: TERM=%d KILL=%d", term, kill)
+	}
+	p.mu.Lock()
+	p.started = h.clock.Now()
+	p.mu.Unlock()
+	h.clock.Advance(contract.MemoryPeriod)
+	h.w.observe(h.ctx, false)
+	if _, kill, _, _ := p.state(); kill != 1 {
+		t.Fatalf("started over-E command kept running at the reserve: KILL=%d", kill)
 	}
 }
 

@@ -31,11 +31,11 @@ Rulings it follows:
    learned.
 5. Admission leaves the machine's own programs room for their measured peak,
    read only while the machine runs no attempt.
-6. RAM is short when free is at or below the reserve, or when the OS reports
-   memory pressure. Nothing is stopped for memory at any other time.
-7. While RAM is short, the worker stops every attempt over its E there at
-   once, and the queue moves one attempt in stop order. Cards are never
-   stopped. XPU work is never SIGKILLed.
+6. The RAM reserve or an OS pressure signal holds new starts. A stop
+   requires measured free RAM at or below the reserve.
+7. At the RAM reserve, the worker stops started attempts over E at once.
+   The queue moves one started attempt when commitments lack room or an
+   attempt went over E. Cards are never stopped. XPU work is never SIGKILLed.
 8. A run that goes over E and fails doubles E. A successful run teaches its
    peak. A memory stop is a move, not a failure.
 9. The kernel catches what one reading can't see. MY-59's kill order makes
@@ -205,8 +205,8 @@ measured load, about 14 GiB/s, that is about 4 GiB, and the CUDA node's
 
 Where no reserve is ruled, that one stop time lands in the kernel's own
 watermark reserve, which the OS's available figure already excludes. Past
-that, the kernel's kill order applies (§2.9). The OS's own pressure signal
-also counts as short (§2.6), and it fires before available memory runs out.
+that, the kernel's kill order applies (§2.9). OS pressure can hold more
+launches before available memory runs out.
 
 ### 2.5 Admission (R1, same form)
 
@@ -224,8 +224,9 @@ S is then:
 
 A job starts where RAM is not short and E ≤ S on every pool it needs. A
 pending grant waits for a RAM reading with room before the start is sent.
-After a memory stop, placement waits for a RAM reading newer than the one
-the queue had when the attempt released.
+After a memory stop, placement waits for a RAM reading newer than the stop's
+release evidence. A reading carried beside the release report cannot clear
+the hold, which survives a queue restart.
 A machine is too small when E > capacity − R − P on RAM, or E > capacity
 on a card.
 
@@ -240,23 +241,22 @@ and free less R alone.
 
 ### 2.6 The stop (R4)
 
-RAM is **short** when either:
-- free ≤ R; or
-- the OS reports memory pressure: macOS `warn` or `critical`, or Linux PSI
-  `full` notifications. Linux asks the kernel to report 50 ms of full
-  stall in its shortest unprivileged window, 2 s. The kernel notification
-  keeps routine short stalls and stale averages from stopping healthy work.
+A new start waits when free ≤ R or the OS reports memory pressure. macOS
+reports `warn` or `critical`. Linux reports 50 ms of full memory stall
+in its shortest unprivileged PSI window, 2 s. A pressure event can arrive
+while tens of GiB are available. Such events can hold starts while measured
+RAM and the attempt's reservation govern stops.
 
-These are the only two lines, and neither is a statistic Mycelium learns.
-
-While RAM is short:
-- **The worker**, on each 200 ms reading, stops at once every attempt whose
+When free ≤ R:
+- **The worker**, on each 200 ms reading, stops at once every started attempt whose
   last complete reading puts it over its E on RAM. There is no save grace,
   in any tier (MY-59). The stop's reason names the pool, footprint, E, free
   memory and reserve. An attempt whose reading failed isn't judged on that
   reading.
-- **The queue**, on each pass, moves one started attempt in stop order,
-  unless an attempt on that machine is already stopping. A grant awaiting
+- **The queue**, on each pass, moves one started attempt in stop order when
+  RAM commitments lack room or an attempt went over E, unless an attempt on
+  that machine is already stopping. At exactly the reserve, a load that has
+  grown into its existing reservation can keep running. A grant awaiting
   launch stays pending. Stop order is lowest tier
   first, then most over E, then resumable before non-resumable, then the
   newest. The move uses the move path with its save grace. This path
@@ -347,7 +347,7 @@ planner, replace the per-bug tests. Each test reads as the rule it encodes.
 | Test | Asserts | Replaces |
 |---|---|---|
 | **Loads within E are never stopped** | A unified 121 GiB RAM pool with R 4 GiB. An attempt with E 84 GiB loads at 14 GiB/s, read every 200 ms. One reading blocks for 12.7 s, one comes only after the load, one misses the device part, and an exit frees its memory one reading late. No kill and no queue stop. The reserve and ceiling stay fixed. S stays constant on complete paired readings and may temporarily over-reserve on the incomplete reading. | `TestKeep`, `TestKeepIsOnlyOthersUse`, `TestKeepThroughStartLoadAndExit`, `TestKeepDatesReadingWhenFootprintsRead` |
-| **Over E stops only when short** | The same host. An attempt at 84.39 GiB, over its E of 84, runs on with 17 GiB free above R. A second attempt and an owners' rise take free to R. The worker then stops the over-E attempt at once, with a reason naming the pool, footprint, E, free memory and reserve. The attempt within its E is untouched. The job requeues at double, capped at reach. OS pressure alone also makes the pool short. An XPU attempt gets SIGTERM and is never killed. | `TestMemoryStopOverExpected`, `TestMemoryReadEveryDetectionPeriod`, scenario "a stop over the expected peak retries the job at double" |
+| **Over E stops only when short** | The same host. An attempt at 84.39 GiB, over its E of 84, runs on with 17 GiB free above R. A second attempt and an owners' rise take free to R. The worker then stops the over-E attempt at once, with a reason naming the pool, footprint, E, free memory and reserve. The attempt within its E is untouched. The job requeues at double, capped at reach. OS pressure alone holds new starts. An XPU attempt gets SIGTERM and is never killed. | `TestMemoryStopOverExpected`, `TestMemoryReadEveryDetectionPeriod`, scenario "a stop over the expected peak retries the job at double" |
 | **Cards: whole until measured, then packed, never stopped** | Two 32 GiB cards. A first run holds a card whole (E 32 GiB) and peaks at 17.35 GiB. A learned run with E 17.35 GiB shares a card with a second learned run whose E is at most 14.65 GiB, while other work takes the other card. A footprint at the card's capacity stops nothing. A failed run over its card E doubles it. | `TestCardPoolKeepsNothing`; extends `TestFirstRunTakesAnIdleDiscreteCard` |
 | **Owners' peak comes from idle readings only** | An idle machine's owners rise 6 GiB, then fall. An attempt starts, loads and exits, and frees its memory one reading late. P is 6 GiB and never includes the attempt. S = capacity − R − max(owners now, P) − Σc. | the burst halves of the keep tests |
 | **One card per job** | `gpu.devices` with two entries is refused with `gpu_count_unsupported`. Work declaring a 40 GiB device minimum is too large for 32 GiB cards and runs on a unified machine that holds it. | new |
@@ -381,7 +381,7 @@ one pass.
      (`v7/probe/probe.go:195`); `Pool.KeepBytes`; and the four keep tests
      plus `TestCardPoolKeepsNothing`.
 2. **One stop on every RAM pool, none on cards; delete `Contained`.**
-   - Add one predicate, `Pool.Short()`: free ≤ R, or pressure.
+   - Use `Pool.AtReserve()` for stops and `Pool.BlocksStart()` for admission.
    - The worker's `memoryRule` (`v7/worker/move.go:215`) and the queue's
      `stopForMemory` (`v7/plan/place.go:438`) both use `Pool.Short()`, on
      RAM only.

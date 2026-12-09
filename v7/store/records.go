@@ -181,6 +181,7 @@ type Machine struct {
 	DevicesOff     map[string]string  `json:"devices_off,omitempty"`
 	Leaving        bool               `json:"leaving,omitempty"`
 	FirstSeen      time.Time          `json:"first_seen"`
+	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 }
 
 // File is one entry of the file reference index. Seen is the latest time a

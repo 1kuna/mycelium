@@ -161,6 +161,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: capacity, FreeBytes: avail,
 			ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30)), Pressure: p.pressure.read()})
 	}
+	s.At = time.Now()
 	// A missing reading is different from a measured zero. Omit the pool
 	// until the driver answers or a refreshed inventory marks its fault.
 	free, err := deviceFree(ctx, inv.Devices)
@@ -172,7 +173,6 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: bytes})
 		}
 	}
-	s.At = time.Now()
 	return s, nil
 }
 

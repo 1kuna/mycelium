@@ -308,14 +308,15 @@ func TestMemoryStopTakesLowestTier(t *testing.T) {
 		t.Fatalf("stops %+v", p.Stops)
 	}
 	m.Running[0].Stopping = true
-	m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].Pressure = 20*gb, true
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp)); len(p.Stops) != 0 {
 		t.Fatalf("queue moved another attempt while an existing stop was draining: %+v", p.Stops)
 	}
 	m.Running[0].Stopping = false
-	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp)); len(p.Stops) != 1 || p.Stops[0].Ref.Job != "exp" {
-		t.Fatalf("OS pressure should move only the lowest tier: %+v", p.Stops)
+	m.Sample.Pools[0].FreeBytes, m.Sample.Pools[0].Pressure = 20*gb, true
+	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp)); len(p.Stops) != 0 {
+		t.Fatalf("OS pressure above the reserve stopped an attempt: %+v", p.Stops)
 	}
+	m.Sample.Pools[0].FreeBytes = 4 * gb
 	m.Running[1].Launching = true
 	next := cpuJob("next", 1, 1)
 	if p := planChecked(t, snapshot([]contract.MachineView{m}, prod, exp, next)); len(p.Starts) != 0 ||

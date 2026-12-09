@@ -125,7 +125,14 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			send(w, out)
 		case parts[3] == "ledger":
-			send(w, contract.LedgerPage{Entries: []contract.LedgerEntry{{Sequence: 1, Kind: "submitted"}}, HighWater: 1})
+			switch r.URL.RawQuery {
+			case "":
+				send(w, contract.LedgerPage{Entries: []contract.LedgerEntry{{Sequence: 1, Kind: "submitted"}}, HighWater: 102, Next: 1, HasMore: true})
+			case "after=1&high_water=102":
+				send(w, contract.LedgerPage{Entries: []contract.LedgerEntry{{Sequence: 102, Kind: "state", Reason: "newest entry"}}, HighWater: 102, Next: 102})
+			default:
+				http.Error(w, "incorrect ledger cursor", http.StatusBadRequest)
+			}
 		default: // pause, resume
 			send(w, map[string]any{"id": j.ID, "route": parts[3], "body": json.RawMessage(body)})
 		}

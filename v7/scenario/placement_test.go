@@ -192,6 +192,63 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("pending grant used attempt %d", got)
 		}
 	})
+	t.Run("unified RAM pressure cannot cycle a fitting load", func(t *testing.T) {
+		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
+			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
+		f := newFleet(t, unified)
+		m := f.machine("unified-a")
+		m.reserve = 4 * gib
+		j := f.submit(gpu("load", 85))
+		f.until("command starts", m.runsAny(j.ID))
+		a := m.attempt(j.ID)
+		for _, foot := range []uint64{69 * gib, 82 * gib, a.launch.Expected["ram"]} {
+			a.foot = foot
+			m.ramPressure = true
+			f.step()
+			f.step()
+			if got := f.job(j.ID); got.Attempt != 1 || got.Starts != 1 || got.State != contract.StateRunning || a.stop != nil {
+				t.Fatalf("pressure moved a fitting load: attempt %d, starts %d, state %s, stop %+v", got.Attempt, got.Starts, got.State, a.stop)
+			}
+			m.ramPressure = false
+			f.step()
+		}
+		// At the reserve, the job's full E fits exactly. Its own growth
+		// consumes its hold, leaving the same zero room for other work.
+		m.ownerRAM = uint64(unified.ramGB)*gib - m.reserve - a.foot
+		f.step()
+		f.step()
+		if a.stop != nil {
+			t.Fatalf("a load filling its admitted hold was moved: %+v", a.stop)
+		}
+	})
+	t.Run("a memory release cannot reuse the RAM reading in its check-in", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		m.reserve = 4 * gib
+		j := f.submit(sized(command("move"), 40))
+		f.until("command starts", m.runsAny(j.ID))
+		a := m.attempt(j.ID)
+		m.ownerRAM = 21 * gib // with the job, only 3 GiB of 64 remains
+		f.until("RAM deficit orders a stop", func() bool { return a.stop != nil })
+		m.ownerRAM = 0
+		a.phase = contract.PhaseReleased
+		f.clock.Advance(time.Second)
+		m.checkin()
+		f.tick()
+		if got := f.job(j.ID); got.Attempt != 1 || got.State != contract.StateQueued {
+			t.Fatalf("release check-in reused its RAM sample: attempt %d, state %s", got.Attempt, got.State)
+		}
+		f.restart()
+		m.checkin() // the sample still has the release check-in's timestamp
+		f.tick()
+		if got := f.job(j.ID); got.Attempt != 1 || got.State != contract.StateQueued {
+			t.Fatalf("queue restart lost the RAM fence: attempt %d, state %s", got.Attempt, got.State)
+		}
+		f.until("new RAM reading allows a second attempt", m.runsAny(j.ID))
+		if got := m.attempt(j.ID).ref.Attempt; got != 2 {
+			t.Fatalf("the job returned on attempt %d", got)
+		}
+	})
 	// A memory stop is a move (spec §2.5): the job retries, at the doubled
 	// E (R5), and keeps the stop's reason. The unified host's job failed
 	// at 84.39 GiB against its 84 GiB instead of retrying.

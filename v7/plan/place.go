@@ -429,20 +429,21 @@ func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Dur
 	return grace
 }
 
-// stopForMemory moves one attempt when RAM is short, unless the host
-// already has a stop in progress.
+// stopForMemory moves one started attempt at the RAM reserve when the
+// host can no longer cover its commitments or an attempt exceeded its E.
 func (p *pass) stopForMemory() {
 	for _, m := range p.machines {
-		if !m.shortRAM || m.v.AwaitingRAM || m.block != nil && m.block.Code == contract.ReasonMachineSilent {
+		if !m.atReserve || m.v.AwaitingRAM || m.block != nil && m.block.Code == contract.ReasonMachineSilent {
 			continue
 		}
+		deficit := m.slack("ram", nil) < 0
 		var on []*holder
 		for _, h := range m.holders {
 			if h.stopping {
 				on = nil
 				break
 			}
-			if h.a != nil && !h.a.Launching {
+			if h.a != nil && !h.a.Launching && (deficit || h.over > 0) {
 				on = append(on, h)
 			}
 		}
