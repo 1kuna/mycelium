@@ -382,9 +382,10 @@ one pass.
      plus `TestCardPoolKeepsNothing`.
 2. **One stop on every RAM pool, none on cards; delete `Contained`.**
    - Use `Pool.AtReserve()` for stops and `Pool.BlocksStart()` for admission.
-   - The worker's `memoryRule` (`v7/worker/move.go:215`) and the queue's
-     `stopForMemory` (`v7/plan/place.go:438`) both use `Pool.Short()`, on
-     RAM only.
+   - The worker's `memoryRule` and the queue's `stopForMemory` both check
+     the RAM reserve. The worker checks for a started command and a measured
+     footprint over E. The queue checks for missing room for commitments or
+     a measured overshoot.
    - `watchingMemory` (`v7/worker/worker.go:248`) becomes "any attempt is
      live".
    - **Deletes:** `Pool.Contained`; the `contained` computation
