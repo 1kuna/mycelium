@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -207,23 +209,35 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	a.spool = sp
 	w.mu.Unlock()
 	var staged uint64
+	var findings []error
 	if l.Resumable {
 		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		n, err := w.restore(a)
 		if err != nil {
-			return w.refuse(a, causeOf(err, "checkpoint_restore"), err)
+			findings = append(findings, err)
 		}
 		staged += n
 	}
 	st, err := w.cfg.Stager.Stage(a.launchCtx, *l, a.dirs.Work)
 	if err != nil {
-		return w.refuse(a, causeOf(err, "staging_failed"), err)
+		findings = append(findings, err)
 	}
 	staged += st.Bytes
 	staging := w.clock.Now().Sub(a.rec.Granted)
 	wd, ok := workdir(a.dirs.Work, l.Workdir)
 	if !ok {
-		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "job", Code: "workdir_invalid"}, nil)
+		findings = append(findings, badWorkdir(l.Workdir))
+	} else if err == nil && l.Workdir != "" && !filepath.IsAbs(l.Workdir) {
+		info, err := os.Stat(wd)
+		switch {
+		case os.IsNotExist(err), err == nil && !info.IsDir():
+			findings = append(findings, badWorkdir(l.Workdir))
+		case err != nil:
+			findings = append(findings, err)
+		}
+	}
+	if err := errors.Join(findings...); err != nil {
+		return w.refuse(a, causeOf(err, "staging_failed"), err)
 	}
 	// One environment for the attempt's command and for the check that gates
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
@@ -252,7 +266,15 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 			if l.CheckOnly && a.launchCtx.Err() == nil {
 				return w.checked(a, began, err)
 			}
-			return w.refuse(a, causeOf(err, "environment_failed"), err)
+			cause := causeOf(err, "environment_failed")
+			if cause.Reason == "" {
+				if l.Extension != nil {
+					cause.Reason = fmt.Sprintf("environment or check for extension %s@%s", l.Extension.Name, l.Extension.Version)
+				} else {
+					cause.Reason = fmt.Sprintf("environment for lock %q", req.Recipe.LockFile)
+				}
+			}
+			return w.refuse(a, cause, err)
 		}
 		if req.PrivateRoot == "" {
 			a.envKeys = append(act.SidecarKeys, act.Key)
@@ -377,8 +399,8 @@ func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
 	return &res, true
 }
 
-// refuse ends a launch the worker can't make. The queue ends the attempt as
-// a host fault from the reported cause; no retry is charged. A stop or let-go
+// refuse ends a launch the worker can't make. The queue settles it using
+// the reported cause. A stop or let-go
 // that cancelled the launch is reported as what it is instead.
 //
 // The queue takes no logs for an attempt it has ended, so the refusal's
@@ -943,14 +965,46 @@ func peaks(r contract.AttemptReading, expected map[string]uint64) map[string]con
 	return out
 }
 
-// causeOf is the public cause an error carries, or a host fault named code.
+// causeOf collects public findings and prefers a job fault over a host
+// fault, so a temporary error cannot mask a refusal the submitter must fix.
 func causeOf(err error, code string) *contract.Cause {
-	var ce *contract.CauseError
-	if errors.As(err, &ce) {
+	var first *contract.Cause
+	var details []string
+	var collect func(error)
+	collect = func(err error) {
+		if group, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, other := range group.Unwrap() {
+				collect(other)
+			}
+			return
+		}
+		var ce *contract.CauseError
+		if !errors.As(err, &ce) {
+			return
+		}
 		c := ce.Cause
-		return &c
+		if first == nil || first.LaunchFaultCode() == "" && c.LaunchFaultCode() != "" {
+			first = &c
+		}
+		if fault := c.LaunchFaultCode(); fault != "" {
+			details = append(details, fault+": "+cmp.Or(c.Reason, c.Operation))
+		}
 	}
-	return &contract.Cause{Operation: "launch", Class: "host", Code: code}
+	collect(err)
+	if first == nil {
+		return &contract.Cause{Operation: "launch", Class: "host", Code: code}
+	}
+	if len(details) > 1 {
+		first.Reason = strings.Join(details, "\n")
+	}
+	return first
+}
+
+func badWorkdir(path string) error {
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "launch", Class: "job", Code: "workdir_invalid",
+		Reason: fmt.Sprintf("working directory %q must be a directory inside the staged source", path),
+	}}
 }
 
 // workdir is the command's folder: the attempt's private work folder, a

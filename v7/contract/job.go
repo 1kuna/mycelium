@@ -1,8 +1,10 @@
 package contract
 
 import (
+	"cmp"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -181,6 +183,24 @@ type Cause struct {
 	ExitCode     *int   `json:"exit_code,omitempty"`      // the command's own code, with class command_exit (r6.77's shape)
 	Reason       string `json:"reason,omitempty"`         // what happened, for people (r6.77's shape): a memory stop names its pool and bytes
 	RAMAtReserve bool   `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
+}
+
+// LaunchFaultCode identifies a refusal that another route cannot repair.
+// Worker-local inventory, storage availability and generic build errors
+// may succeed on a different route.
+func (c *Cause) LaunchFaultCode() string {
+	switch {
+	case c == nil:
+		return ""
+	case c.Class == "job" || c.Code == "checkpoint_floor_missing":
+		return cmp.Or(c.Code, c.Operation)
+	case c.Operation == "input_staging":
+		switch c.Class {
+		case "not_found", "invalid", "permission_denied", "integrity":
+			return cmp.Or(c.Code, "input_"+c.Class)
+		}
+	}
+	return ""
 }
 
 // CauseMemoryOverExpected is a memory stop of an attempt over its expected
@@ -509,6 +529,42 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string { return e.Code + ": " + e.Message }
+
+// ValidationErrors keeps a single refusal's existing wire contract. With
+// several findings the response carries their codes and messages together.
+func ValidationErrors(findings ...error) error {
+	var messages []string
+	var single error
+	for _, err := range findings {
+		if err == nil {
+			continue
+		}
+		var e *APIError
+		if !errors.As(err, &e) {
+			return err
+		}
+		var items []string
+		if e.Code == "job_spec_invalid" && e.Field == "" {
+			items = strings.Split(e.Message, "\n")
+		} else {
+			items = []string{e.Error()}
+		}
+		for _, item := range items {
+			if !slices.Contains(messages, item) {
+				if len(messages) == 0 {
+					single = err
+				}
+				messages = append(messages, item)
+			}
+		}
+	}
+	switch len(messages) {
+	case 0, 1:
+		return single
+	default:
+		return &APIError{Status: 400, Code: "job_spec_invalid", Message: strings.Join(messages, "\n")}
+	}
+}
 
 // CauseError is a failure with a public, typed cause (what a worker reports
 // in AttemptReport.Cause) and a private error kept for local logs only.

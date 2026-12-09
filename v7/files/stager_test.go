@@ -102,6 +102,18 @@ func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
 	if cause := causeCode(t, func() error { _, err := s2.Stage(ctx, missing, t.TempDir()); return err }()); cause.Operation != "input_staging" || cause.Class != "not_found" {
 		t.Fatalf("missing source: %+v", cause)
 	}
+	missing.SharedInputs["other"] = contract.SharedInput{NAS: "datasets/other.bin", SHA256: ref.SHA256, SizeBytes: 1}
+	_, err = s2.Stage(ctx, missing, t.TempDir())
+	for _, path := range []string{"datasets/absent.bin", "datasets/other.bin"} {
+		found := false
+		for _, e := range err.(interface{ Unwrap() []error }).Unwrap() {
+			c := causeCode(t, e)
+			found = found || c.LaunchFaultCode() == "input_not_found" && strings.Contains(c.Reason, path) && !strings.Contains(c.Reason, nas)
+		}
+		if !found {
+			t.Errorf("staging did not report missing path %s", path)
+		}
+	}
 }
 
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {

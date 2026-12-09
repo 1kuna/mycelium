@@ -1,7 +1,6 @@
 package core
 
 import (
-	"cmp"
 	"context"
 	"maps"
 	"reflect"
@@ -300,20 +299,15 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		wa := w.attempt(id)
 		wa.Released = true
 		outcome := q.stopOutcome(wa)
-		if outcome == contract.OutcomeHostFault && r.Cause != nil && deviceState[r.Cause.Code] {
-			outcome = contract.OutcomePlanned
-		}
-		q.endAttempt(w, wa, outcome, r.Cause, nil)
-		// A launch refused for something only the submitter can fix (its
-		// save, an input or its working folder is gone or invalid) waits for
-		// them: no machine can do better.
-		if detail := submitterFault(r.Cause); detail != "" {
-			if j := w.job(a.Ref.Job); !j.State.Terminal() && j.CancelledAt == nil {
-				j.State, j.NeedsYou, j.PausedAt = contract.StatePaused, detail, tptr(w.now)
-				j.Pause = &contract.JobPause{Reason: "the launch was refused: " + detail}
-				j.PauseRevision++
+		if outcome == contract.OutcomeHostFault {
+			switch {
+			case r.Cause.LaunchFaultCode() != "":
+				outcome = contract.OutcomeJobFault
+			case r.Cause != nil && deviceState[r.Cause.Code]:
+				outcome = contract.OutcomePlanned
 			}
 		}
+		q.endAttempt(w, wa, outcome, r.Cause, nil)
 		if r.Cause != nil && deterministic[r.Cause.Code] {
 			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
@@ -706,19 +700,6 @@ func (q *Queue) interruption(m *machine) time.Duration {
 	return q.clock.Now().Sub(m.rec.FirstSeen) / time.Duration(n)
 }
 
-// submitterFault names a refusal cause only the submitter can fix, or "".
-func submitterFault(c *contract.Cause) string {
-	switch {
-	case c == nil:
-		return ""
-	case c.Code == "checkpoint_floor_missing", c.Class == "job":
-		return cmp.Or(c.Code, c.Operation)
-	case c.Operation == "input_staging" && (c.Class == "not_found" || c.Class == "invalid"):
-		return cmp.Or(c.Code, "input_"+c.Class)
-	}
-	return ""
-}
-
 // deviceState are the launch refusals that name the machine's device state
 // rather than a fault of the host or the route: a device gone or faulted, or
 // held by an attempt it can't share (contract.SharesDevice). The planner
@@ -757,8 +738,12 @@ func (q *Queue) refused(w *txn, j *store.Job, machine string, cause *contract.Ca
 	}
 	if compatible > 0 {
 		j.Cause = cause
+		detail := cause.Code
+		if cause.Reason != "" {
+			detail = cause.Reason
+		}
 		q.finish(w, j, contract.StateFailed, cause.Code,
-			"every machine that can run this job refused its launch twice ("+cause.Code+"): fix the cause in the job's logs and resubmit")
+			"every machine that can run this job refused its launch twice ("+detail+"). Check the job's logs, fix the cause, and resubmit.")
 	}
 }
 

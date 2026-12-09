@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"mycelium/v7/confine"
 	"mycelium/v7/contract"
 )
 
@@ -100,61 +103,106 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return out, err
 	}
+	var findings []error
 	if l.Source != nil {
-		path, n, err := s.file(ctx, *l.Source, dir, s.fromQueue(ctx, *l.Source))
+		n, err := s.stageSource(ctx, *l.Source, dir)
 		out.Bytes += n
 		if err != nil {
-			return out, err
-		}
-		if err := s.need(ctx, dir, uint64(l.Source.SizeBytes)); err != nil {
-			return out, err
-		}
-		if err := untarFile(path, dir, false, l.Source.SizeBytes); err != nil {
-			return out, fail("input_staging", "invalid", "", err)
+			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", l.Source.SHA256), err))
 		}
 	}
 	var names []string
 	for _, dest := range sortedKeys(l.Inputs) {
 		ref := l.Inputs[dest]
-		if !cleanName(dest) || workerOwned(dest) || !validRef(ref) {
-			return out, fail("input_staging", "invalid", "", errors.New("input names are clean relative paths"))
-		}
-		path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
+		n, err := s.stageFile(ctx, ref, dir, dest)
 		out.Bytes += n
 		if err != nil {
-			return out, err
-		}
-		if err := s.need(ctx, dir, uint64(ref.SizeBytes)); err != nil {
-			return out, err
-		}
-		if err := placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest))); err != nil {
-			return out, err
+			findings = append(findings, nameInput(fmt.Sprintf("input %q (%s)", dest, ref.SHA256), err))
+			continue
 		}
 		names = append(names, dest)
 	}
-	if len(names) > 0 {
+	if len(names) > 0 && len(findings) == 0 {
 		data, _ := json.Marshal(names)
 		if err := writeAtomic(filepath.Join(dir, inputsRecord), data); err != nil {
-			return out, err
+			findings = append(findings, err)
 		}
 	}
 	for _, name := range sortedKeys(l.SharedInputs) {
-		path, n, err := s.shared(ctx, l.SharedInputs[name], dir)
+		in := l.SharedInputs[name]
+		path, n, err := s.shared(ctx, in, dir)
 		out.Bytes += n
 		if err != nil {
-			return out, err
+			findings = append(findings, nameInput(fmt.Sprintf("shared input %q (%s)", name, in.SHA256), err))
+			continue
 		}
 		out.Env[contract.EnvInputPrefix+strings.ToUpper(name)] = path
 	}
 	for _, name := range sortedKeys(l.Models) {
-		path, n, err := s.model(ctx, l.Models[name], dir)
+		model := l.Models[name]
+		path, n, err := s.model(ctx, model, dir)
 		out.Bytes += n
 		if err != nil {
-			return out, err
+			findings = append(findings, nameInput(fmt.Sprintf("model snapshot %q (%s@%s)", name, model.Repo, model.Revision), err))
+			continue
 		}
 		out.Env[contract.EnvModelPrefix+strings.ToUpper(name)] = path
 	}
-	return out, nil
+	return out, errors.Join(findings...)
+}
+
+func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir string) (uint64, error) {
+	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
+	if err != nil {
+		return n, err
+	}
+	if err := s.need(ctx, dir, uint64(ref.SizeBytes)); err != nil {
+		return n, err
+	}
+	if err := untarFile(path, dir, false, ref.SizeBytes); err != nil {
+		var disk *os.PathError
+		if errors.As(err, &disk) {
+			return n, err
+		}
+		return n, fail("input_staging", "invalid", "", err)
+	}
+	return n, nil
+}
+
+func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest string) (uint64, error) {
+	if !cleanName(dest) || workerOwned(dest) || !validRef(ref) {
+		return 0, fail("input_staging", "invalid", "", errors.New("input names are clean relative paths and need a valid file reference"))
+	}
+	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
+	if err != nil {
+		return n, err
+	}
+	if err := s.need(ctx, dir, uint64(ref.SizeBytes)); err != nil {
+		return n, err
+	}
+	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)))
+}
+
+// nameInput attaches only submitted identifiers. The underlying error can
+// contain absolute worker paths and stays in the worker log.
+func nameInput(subject string, err error) error {
+	if group, ok := err.(interface{ Unwrap() []error }); ok {
+		findings := group.Unwrap()
+		named := make([]error, 0, len(findings))
+		for _, finding := range findings {
+			named = append(named, nameInput(subject, finding))
+		}
+		return errors.Join(named...)
+	}
+	cause, ok := CauseOf(err)
+	if !ok {
+		return err
+	}
+	if cause.Reason != "" {
+		subject += ", " + cause.Reason
+	}
+	cause.Reason = subject
+	return &contract.CauseError{Cause: cause, Err: err}
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -231,20 +279,38 @@ func (s *Stager) fetchInput(ctx context.Context, nasPath string, ref contract.Fi
 }
 
 func (s *Stager) fromNAS(rel string, ref contract.FileRef, dest string) error {
-	f, err := os.Open(filepath.Join(s.nas, filepath.FromSlash(rel)))
-	if errors.Is(err, os.ErrNotExist) {
-		return fail("input_staging", "not_found", "", err)
-	}
+	f, err := openNAS(s.nas, rel)
 	if err != nil {
-		return fail("input_staging", "storage_unavailable", "", err)
+		return err
 	}
 	defer f.Close()
 	if err := copyVerified(f, dest, ref); errors.Is(err, ErrIntegrity) {
-		return fail("input_staging", "integrity", "", err)
+		return nameInput(fmt.Sprintf("NAS path %q", rel), fail("input_staging", "integrity", "", err))
 	} else if err != nil {
 		return fail("input_staging", "io_error", "", err)
 	}
 	return nil
+}
+
+// openNAS distinguishes a bad input from an unavailable NAS root.
+func openNAS(root, rel string) (*os.File, error) {
+	f, err := confine.Open(root, rel)
+	if err == nil {
+		return f, nil
+	}
+	class := "storage_unavailable"
+	var p *os.PathError
+	if errors.As(err, &p) && p.Path != root {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			class = "not_found"
+		case errors.Is(err, os.ErrPermission):
+			class = "permission_denied"
+		case errors.Is(err, confine.ErrNotRegular), errors.Is(err, os.ErrInvalid):
+			class = "invalid"
+		}
+	}
+	return nil, nameInput(fmt.Sprintf("NAS path %q", rel), fail("input_staging", class, "", err))
 }
 
 func (s *Stager) fromQueue(ctx context.Context, ref contract.FileRef) func(string) error {
@@ -285,17 +351,21 @@ func (s *Stager) readManifest(rel string, ref contract.FileRef, unpacked int64) 
 // copyTree copies every file a manifest names from NAS/root/NAME to dest/NAME.
 func (s *Stager) copyTree(rel string, m contract.FileManifest, dest string) (uint64, error) {
 	var n uint64
+	var findings []error
 	for _, name := range sortedKeys(m) {
 		ref := m[name]
 		if !cleanName(name) || !validRef(ref) {
-			return n, fail("input_staging", "invalid", "", errors.New("manifest names are clean relative paths"))
+			findings = append(findings, nameInput(fmt.Sprintf("manifest member %q", name),
+				fail("input_staging", "invalid", "", errors.New("manifest names need a clean relative path and a valid file reference"))))
+			continue
 		}
-		if err := s.fromNAS(rel+"/"+name, ref, filepath.Join(dest, filepath.FromSlash(name))); err != nil {
-			return n, err
+		if err := s.fromNAS(path.Join(rel, name), ref, filepath.Join(dest, filepath.FromSlash(name))); err != nil {
+			findings = append(findings, err)
+			continue
 		}
 		n += uint64(ref.SizeBytes)
 	}
-	return n, nil
+	return n, errors.Join(findings...)
 }
 
 func manifestBytes(m contract.FileManifest) uint64 {

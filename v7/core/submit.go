@@ -1,8 +1,12 @@
 package core
 
 import (
+	"cmp"
 	"context"
+	"fmt"
+	"maps"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -33,40 +37,45 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	// A keyed repeat wins over every preparation error, as in r6.77: fold
 	// and check the key, answer a bound key, and only then validate.
 	submitted := r.Spec
-	if err := submitted.FoldAdvanced(nil); err != nil {
-		return contract.Job{}, err
-	}
+	foldErr := submitted.FoldAdvanced(nil)
+	var keyErr error
 	if submitted.SubmissionKey != "" && !keyPattern.MatchString(submitted.SubmissionKey) {
-		return contract.Job{}, &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
+		keyErr = &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
 	}
 	fp := store.Fingerprint(submitted)
 	q.mu.Lock()
-	if id, done, err := q.replay(submitted, fp); done || err != nil {
-		q.mu.Unlock()
-		return q.replied(id, err)
+	if keyErr == nil && foldErr == nil {
+		if id, done, err := q.replay(submitted, fp); done || err != nil {
+			q.mu.Unlock()
+			return q.replied(id, err)
+		}
 	}
 	q.mu.Unlock()
-	spec, err := prepare(submitted)
-	if err != nil {
-		return contract.Job{}, err
-	}
+	spec, specErr := prepare(submitted)
 	q.mu.Lock()
-	ext, err := q.resolveExtension(&spec)
-	if err != nil {
-		q.mu.Unlock()
-		return contract.Job{}, err
-	}
+	ext, extErr := q.resolveExtension(&spec)
 	epoch := q.epoch
 	q.mu.Unlock()
 
-	// Pure and byte-checking work, outside the lock.
-	if _, err := q.cfg.Variants(spec, ext); err != nil {
-		return contract.Job{}, err
+	// The independent checks all run, and filesystem work stays outside q.mu.
+	var variantsErr error
+	if extErr == nil {
+		_, variantsErr = q.cfg.Variants(spec, ext)
 	}
-	if err := q.statAll(ctx, "files", false, stored(spec)); err != nil {
-		return contract.Job{}, err
+	files := stored(spec)
+	filesErr := q.statAll(ctx, "files", false, files)
+	var inputErrs []error
+	if q.cfg.CheckInputs != nil {
+		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
-	jobs := prepareJobs(spec, fp, r.NotifyTarget)
+	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, filesErr}, inputErrs...)...)
+	if spec.After == nil && preflight != nil {
+		return contract.Job{}, preflight
+	}
+	var jobs []*store.Job
+	if preflight == nil {
+		jobs = prepareJobs(spec, fp, r.NotifyTarget)
+	}
 
 	for {
 		rows, err := q.producerRows(spec.After)
@@ -74,13 +83,11 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 			return contract.Job{}, err
 		}
 		q.mu.Lock()
-		if id, done, err := q.replay(submitted, fp); done || err != nil {
-			q.mu.Unlock()
-			return q.replied(id, err)
-		}
-		if err := q.fenced("files", epoch, stored(spec)); err != nil {
-			q.mu.Unlock()
-			return contract.Job{}, err
+		if keyErr == nil && foldErr == nil {
+			if id, done, err := q.replay(submitted, fp); done || err != nil {
+				q.mu.Unlock()
+				return q.replied(id, err)
+			}
 		}
 		if !q.rowsCurrent(rows) {
 			q.mu.Unlock()
@@ -90,9 +97,12 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		err = q.tx(func(w *txn) error {
 			w.rows = rows
 			if spec.After != nil {
-				if err := q.checkProducer(w, spec); err != nil {
+				if err := contract.ValidationErrors(preflight, q.checkProducer(w, spec)); err != nil {
 					return err
 				}
+			}
+			if err := q.fenced("files", epoch, files); err != nil {
+				return err
 			}
 			j := q.createJobs(w, jobs)
 			id = j.ID
@@ -227,7 +237,7 @@ func (q *Queue) resolveExtension(s *contract.Spec) (*contract.Extension, error) 
 	}
 	e, ok := q.exts[s.ExtensionDigest]
 	if !ok {
-		return nil, fieldErr("extension_unknown", "extension", "the extension is not registered")
+		return nil, fieldErr("extension_unknown", "extension", fmt.Sprintf("extension %q is not registered", cmp.Or(s.Extension, s.ExtensionDigest)))
 	}
 	return &e, nil
 }
@@ -243,10 +253,16 @@ func (q *Queue) statAll(ctx context.Context, field string, held bool, files cont
 		}
 		return nil
 	}
-	for name, ref := range files {
+	var findings []error
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		ref := files[name]
 		ok, err := q.cfg.Blobs.Stat(ctx, ref)
 		if err != nil {
-			return err
+			if held {
+				return err
+			}
+			findings = append(findings, fieldErr(contract.CodeArtifactUnknown, field, fmt.Sprintf("file %q (%s) could not be verified", name, ref.SHA256)))
+			continue
 		}
 		if ok {
 			continue
@@ -259,10 +275,11 @@ func (q *Queue) statAll(ctx context.Context, field string, held bool, files cont
 			if expired {
 				return reupload(field)
 			}
+			return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
 		}
-		return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
+		findings = append(findings, fieldErr(contract.CodeArtifactUnknown, field, fmt.Sprintf("file %q (%s) is not in the store; upload it first", name, ref.SHA256)))
 	}
-	return nil
+	return contract.ValidationErrors(findings...)
 }
 
 // fenced refuses, as retryable, files that retention condemned or whose
@@ -429,19 +446,21 @@ func (q *Queue) checkProducer(w *txn, s contract.Spec) error {
 	if p == nil || p.Spec.Project != s.Project || p.Parent != "" {
 		return fieldErr(contract.CodeRequestInvalid, "after", "after.job must be the full ID of a job in the same project, not a piece")
 	}
+	var findings []error
 	if a.Piece != "" && (p.Spec.FanOut == nil || !slices.ContainsFunc(p.Spec.FanOut.Pieces, func(x contract.FanOutPiece) bool { return x.Key == a.Piece })) {
-		return fieldErr(contract.CodeRequestInvalid, "after", "after.piece is not declared by the producer")
+		findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after.piece %q is not declared by the producer", a.Piece)))
 	}
-	for _, source := range a.Outputs {
+	for _, dest := range slices.Sorted(maps.Keys(a.Outputs)) {
+		source := a.Outputs[dest]
 		name := source
 		if p.Spec.FanOut != nil && a.Piece == "" {
 			_, name, _ = strings.Cut(source, "/")
 		}
 		if _, ok := p.Spec.Outputs[name]; !ok {
-			return fieldErr(contract.CodeRequestInvalid, "after", "after output "+source+" is not declared by the producer")
+			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after output %q is not declared by the producer", source)))
 		}
 	}
-	return nil
+	return contract.ValidationErrors(findings...)
 }
 
 // ---- validation ------------------------------------------------------------
@@ -450,10 +469,8 @@ func (q *Queue) checkProducer(w *txn, s contract.Spec) error {
 // spec.
 func prepare(s contract.Spec) (contract.Spec, error) {
 	s.FoldDiagnostics()
-	if err := normalizeClass(&s); err != nil {
-		return s, err
-	}
-	return s, validate(s)
+	classErr := normalizeClass(&s)
+	return s, contract.ValidationErrors(classErr, validate(s))
 }
 
 func normalizeClass(s *contract.Spec) error {
@@ -482,97 +499,115 @@ func normalizeClass(s *contract.Spec) error {
 }
 
 func validate(s contract.Spec) error {
+	var findings []error
 	extension := s.Extension != "" || s.ExtensionDigest != ""
 	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
 	if hasRun && hasExec || !hasRun && !hasExec && !extension {
-		return fieldErr("job_execution_invalid", "run", "run or execution must describe one command")
+		findings = append(findings, fieldErr("job_execution_invalid", "run", "run or execution must describe one command"))
+	}
+	workdirs := []string{s.Run.Workdir}
+	if s.Execution != nil {
+		workdirs = append(workdirs, s.Execution.Main.Workdir)
+	}
+	for _, wd := range workdirs {
+		if wd != "" && !filepath.IsAbs(wd) && !filepath.IsLocal(wd) {
+			findings = append(findings, fieldErr("workdir_invalid", "run.workdir", fmt.Sprintf("working directory %q leaves the staged source", wd)))
+		}
 	}
 	switch s.Isolation {
 	case "", "sandboxed", "ci":
 	case "unsandboxed":
 		if strings.TrimSpace(s.Reason) == "" {
-			return fieldErr("job_execution_invalid", "isolation", "isolation: unsandboxed needs a reason")
+			findings = append(findings, fieldErr("job_execution_invalid", "isolation", "isolation: unsandboxed needs a reason"))
 		}
 	default:
-		return fieldErr("job_execution_invalid", "isolation", "isolation must be sandboxed, ci or unsandboxed")
+		findings = append(findings, fieldErr("job_execution_invalid", "isolation", "isolation must be sandboxed, ci or unsandboxed"))
 	}
 	individual := s.Resumable && !extension && s.FanOut == nil && s.After == nil && s.WorkerData == ""
 	if !(individual && s.CheckpointPolicy == "local_files" || !individual && s.CheckpointPolicy == "") {
-		return fieldErr(contract.CodeCheckpointPolicy, "checkpoint", "a resumable individual plain command declares advanced.checkpoint: local_files; other jobs declare no checkpoint")
+		findings = append(findings, fieldErr(contract.CodeCheckpointPolicy, "checkpoint", "a resumable individual plain command declares advanced.checkpoint: local_files; other jobs declare no checkpoint"))
 	}
 	switch s.WorkerData {
 	case "":
 	case contract.WorkerDataEphemeral:
 		if s.Resumable {
-			return fieldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work")
+			findings = append(findings, fieldErr("job_worker_data_unsupported", "worker_data", "ephemeral worker data requires non-resumable work"))
 		}
 	default:
-		return fieldErr("job_worker_data_unsupported", "worker_data", "worker_data must be ephemeral")
+		findings = append(findings, fieldErr("job_worker_data_unsupported", "worker_data", "worker_data must be ephemeral"))
 	}
 	p := s.Needs.Platform
 	for _, name := range append(slices.Clone(p.Required), p.Preferred...) {
 		if !slices.Contains(platforms, name) {
-			return fieldErr("job_platform_invalid", "needs.platform", "unknown platform "+name)
+			findings = append(findings, fieldErr("job_platform_invalid", "needs.platform", "unknown platform "+name))
 		}
 	}
 	if p.Any && len(p.Required) > 0 || len(p.Required) > 0 && len(p.Preferred) > 0 {
-		return fieldErr("job_platform_invalid", "needs.platform", "needs.platform takes one of a platform, required, preferred or any")
+		findings = append(findings, fieldErr("job_platform_invalid", "needs.platform", "needs.platform takes one of a platform, required, preferred or any"))
+	}
+	for _, tool := range s.Needs.Tools {
+		if strings.TrimSpace(tool) == "" {
+			findings = append(findings, fieldErr("job_platform_invalid", "needs.tools", "each required tool must have a name"))
+		}
 	}
 	if field, message := s.Needs.GPU.Invalid(); field != "" {
-		return fieldErr("gpu_selector_invalid", "needs.gpu."+field, message)
+		findings = append(findings, fieldErr("gpu_selector_invalid", "needs.gpu."+field, message))
 	}
 	if s.AllowCPUFallback && (extension || s.Needs.MinDeviceMemoryGB > 0 || s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0) {
-		return fieldErr("job_placement_invalid", "allow_cpu_fallback", "allow_cpu_fallback applies to plain commands without a device minimum or device pin")
+		findings = append(findings, fieldErr("job_placement_invalid", "allow_cpu_fallback", "allow_cpu_fallback applies to plain commands without a device minimum or device pin"))
 	}
-	for field, text := range map[string]string{"wall_time": s.WallTime, "start_window": s.StartWindow} {
+	for _, v := range []struct{ field, text string }{{"wall_time", s.WallTime}, {"start_window", s.StartWindow}} {
+		field, text := v.field, v.text
 		if text == "" {
 			continue
 		}
 		d, err := time.ParseDuration(text)
 		if err != nil || d <= 0 {
-			return fieldErr(contract.CodeRequestInvalid, field, field+" must be a positive duration")
+			findings = append(findings, fieldErr(contract.CodeRequestInvalid, field, field+" must be a positive duration"))
+			continue
 		}
 		if field == "start_window" && d > maxStartWindow {
-			return fieldErr(contract.CodeRequestInvalid, field, "start_window is at most 1h")
+			findings = append(findings, fieldErr(contract.CodeRequestInvalid, field, "start_window is at most 1h"))
 		}
 	}
 	if s.MemoryLimitGB != nil && *s.MemoryLimitGB <= 0 {
-		return fieldErr(contract.CodeRequestInvalid, "memory_limit_gb", "memory_limit_gb must be positive")
+		findings = append(findings, fieldErr(contract.CodeRequestInvalid, "memory_limit_gb", "memory_limit_gb must be positive"))
 	}
 	if f := s.FanOut; f != nil {
 		if len(f.Pieces) == 0 || len(f.Pieces) > 256 || f.MaxConcurrency < 0 || f.MaxConcurrency > 256 {
-			return fieldErr(contract.CodeRequestInvalid, "pieces", "pieces takes 1 to 256 pieces")
+			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "pieces", "pieces takes 1 to 256 pieces"))
 		}
 		seen := map[string]bool{}
 		for _, p := range f.Pieces {
 			if !piecePattern.MatchString(p.Key) || seen[p.Key] {
-				return fieldErr(contract.CodeRequestInvalid, "pieces", "piece keys must be unique lowercase names")
+				findings = append(findings, fieldErr(contract.CodeRequestInvalid, "pieces", "piece keys must be unique lowercase names"))
 			}
 			seen[p.Key] = true
 		}
-		for name := range s.Files {
+		for _, name := range slices.Sorted(maps.Keys(s.Files)) {
 			if rest, ok := strings.CutPrefix(name, piecePrefix); ok {
 				key, dest, _ := strings.Cut(rest, "/")
 				if !seen[key] || dest == "" {
-					return fieldErr(contract.CodeRequestInvalid, "files", "stored piece file "+name+" must be "+piecePrefix+"KEY/DEST")
+					findings = append(findings, fieldErr(contract.CodeRequestInvalid, "files", "stored piece file "+name+" must be "+piecePrefix+"KEY/DEST"))
 				}
 			}
 		}
 	}
 	if a := s.After; a != nil {
 		if a.Job == "" || len(a.Outputs) == 0 || s.FanOut != nil && a.Piece != "" {
-			return fieldErr(contract.CodeRequestInvalid, "after", "after names one producer job and maps its outputs; a fan-out consumer takes the whole producer")
+			findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", "after names one producer job and maps its outputs; a fan-out consumer takes the whole producer"))
 		}
-		for local, source := range a.Outputs {
+		for _, local := range slices.Sorted(maps.Keys(a.Outputs)) {
+			source := a.Outputs[local]
 			if !cleanName(local) || !cleanName(source) {
-				return fieldErr(contract.CodeRequestInvalid, "after", "after outputs need clean relative names")
+				findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", fmt.Sprintf("after mapping %q -> %q needs clean relative names", local, source)))
 			}
 			if _, ok := s.Files[local]; ok {
-				return fieldErr(contract.CodeRequestInvalid, "after", "after input "+local+" overlaps a job file")
+				findings = append(findings, fieldErr(contract.CodeRequestInvalid, "after", "after input "+local+" overlaps a job file"))
 			}
 		}
 	}
-	return nil
+	return contract.ValidationErrors(findings...)
 }
 
 func cleanName(name string) bool {

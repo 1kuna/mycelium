@@ -94,7 +94,8 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	}
 	q, err := core.Open(core.Config{
 		DB: cfg.DB, Clock: cfg.Clock, Blobs: blobs,
-		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
+		CheckInputs: files.CheckInputs(cfg.NASRoot),
+		Planner:     plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
 	})

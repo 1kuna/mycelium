@@ -1,6 +1,9 @@
 package env
 
 import (
+	"errors"
+	"fmt"
+	"maps"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -21,26 +24,26 @@ func gb(v float64) uint64 { return uint64(v * (1 << 30)) }
 // needs and checks that go with it. Hard facts only; which variant runs
 // where is the planner's cost. A contract.VariantCompiler.
 func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
-	if err := validateGPU(s.Needs.GPU); err != nil {
-		return nil, err
-	}
+	gpuErr := validateGPU(s.Needs.GPU)
 	if s.Extension != "" || s.ExtensionDigest != "" || e != nil {
-		return extensionVariants(s, e)
+		vars, err := extensionVariants(s, e)
+		return vars, contract.ValidationErrors(gpuErr, err)
 	}
+	findings := []error{gpuErr}
 	n := s.Needs
 	if n.Memory != "" && n.Memory != "auto" {
-		return nil, invalid("job_memory_invalid", "needs.memory must be auto or omitted")
+		findings = append(findings, invalid("job_memory_invalid", "needs.memory must be auto or omitted"))
 	}
 	if n.CPUCores < 0 || n.MinCPUCores < 0 || !finite(n.MemoryGB) || !finite(n.HostMemoryGB) || !finite(n.MinHostMemoryGB) || !finite(n.MinDeviceMemoryGB) {
-		return nil, invalid("job_capacity_invalid", "needs figures must be finite and nonnegative")
+		findings = append(findings, invalid("job_capacity_invalid", "needs figures must be finite and nonnegative"))
 	}
 	platforms, cpuOnly := platformsOf(n)
 	if cpuOnly && (n.GPU != nil || n.MinDeviceMemoryGB > 0) {
-		return nil, invalid("job_platform_invalid", "CPU work cannot select a GPU or require device memory")
+		findings = append(findings, invalid("job_platform_invalid", "CPU work cannot select a GPU or require device memory"))
 	}
 	fallback := s.AllowCPUFallback && !cpuOnly && !slices.Contains(platforms, "cpu")
 	if fallback && (n.MinDeviceMemoryGB > 0 || n.GPU != nil && n.GPU.Devices != nil) {
-		return nil, invalid("job_placement_invalid", "advanced.allow_cpu_fallback cannot accompany a hard device memory minimum or a device pin")
+		findings = append(findings, invalid("job_placement_invalid", "advanced.allow_cpu_fallback cannot accompany a hard device memory minimum or a device pin"))
 	}
 	if fallback {
 		platforms = append(platforms, "cpu")
@@ -50,13 +53,12 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	}
 	var recipe *contract.EnvironmentRecipe
 	if s.Environment.Name != "" || s.Execution != nil && s.Execution.Main.Environment != "" {
-		return nil, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file (MY-44)")
+		findings = append(findings, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file (MY-44)"))
 	}
 	if e := s.Environment; e.LockFile != "" {
-		if len(e.Files) == 0 {
-			return nil, invalid("job_environment_invalid", "environment.lock_file must travel with the job: submit it from the project (myce run --entry)")
-		}
+
 		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
+		findings = append(findings, validateLock(r)...)
 		r.Key = RecipeKey(r)
 		recipe = &r
 	}
@@ -84,9 +86,49 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		out = append(out, v)
 	}
 	if len(out) == 0 {
-		return nil, invalid("job_platform_invalid", "needs.platform, targets and environment platforms leave no way to run this job")
+		findings = append(findings, invalid("job_platform_invalid", "needs.platform, targets and environment platforms leave no way to run this job"))
+	}
+	if err := contract.ValidationErrors(findings...); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+// validateLock checks the authored recipe independent of a worker's package
+// manager, local caches and network. Those can only be checked on the worker.
+func validateLock(r contract.EnvironmentRecipe) []error {
+	if r.LockFile == "" {
+		return nil
+	}
+	names, err := lockFiles(r.Backend, r.LockFile)
+	if err != nil {
+		return []error{invalid("job_environment_invalid", err.Error())}
+	}
+	var findings []error
+	for _, name := range names {
+		if len(r.Files[name]) == 0 {
+			findings = append(findings, invalid("job_environment_invalid",
+				fmt.Sprintf("environment lock %q is missing %q; submit it from the project", r.LockFile, name)))
+		}
+	}
+	if (r.Backend == "" || r.Backend == "uv") && r.Python == "" {
+		findings = append(findings, invalid("job_environment_invalid", fmt.Sprintf("environment lock %q requires a Python version", r.LockFile)))
+	}
+	return findings
+}
+
+func invalidRecipe(err error) error {
+	var api *contract.APIError
+	if !errors.As(err, &api) {
+		return err
+	}
+	code := api.Code
+	if code == "job_spec_invalid" {
+		code = "job_environment_invalid"
+	}
+	return &contract.CauseError{Cause: contract.Cause{
+		Operation: "environment", Class: "job", Code: code, Reason: api.Message,
+	}, Err: err}
 }
 
 func validateGPU(gpu *contract.GPUSelection) error {
@@ -141,7 +183,7 @@ func targetsFor(declared []contract.ExecutionTarget, platforms []string) []contr
 // no inheritance or fallback between them (MY-12).
 func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
 	if e == nil {
-		return nil, invalid("extension_unknown", "the job's extension is not registered")
+		return nil, invalid("extension_unknown", fmt.Sprintf("extension %q (%s) is not registered", s.Extension, s.ExtensionDigest))
 	}
 	if s.AllowCPUFallback {
 		return nil, invalid("job_placement_invalid", "advanced.allow_cpu_fallback applies to plain commands; extension work runs on CPU through a declared cpu variant")
@@ -158,6 +200,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		}
 	}
 	var out []contract.Variant
+	var findings []error
 	for _, ev := range declared {
 		t := ev.Target
 		if len(s.Targets) > 0 && !slices.ContainsFunc(s.Targets, func(d contract.ExecutionTarget) bool {
@@ -167,7 +210,10 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		}
 		n := ev.Needs
 		if err := validateGPU(n.GPU); err != nil {
-			return nil, err
+			findings = append(findings, err)
+		}
+		for _, name := range slices.Sorted(maps.Keys(ev.Environments)) {
+			findings = append(findings, validateLock(withExtensionFiles(ev.Environments[name], e))...)
 		}
 		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
 			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
@@ -189,6 +235,9 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 	}
 	if len(out) == 0 {
 		return nil, invalid("job_platform_invalid", "no variant of "+e.Name+"@"+e.Version+" matches the job's targets")
+	}
+	if err := contract.ValidationErrors(findings...); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

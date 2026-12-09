@@ -31,13 +31,29 @@ type hub struct {
 // is keyed by repository, revision and file selection, so a cached snapshot
 // needs no hub at all.
 func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string) (string, uint64, error) {
-	if !validRepo(m.Repo) || len(m.Revision) != 40 || strings.Trim(m.Revision, "0123456789abcdef") != "" {
-		return "", 0, fail("input_staging", "not_found", "model_snapshot_revision", errors.New("a snapshot names a repository and a full commit"))
+	if err := validateModel(m); err != nil {
+		return "", 0, err
 	}
 	key := contract.ModelKey(m)
 	return s.tree(ctx, key, dir, 0, func(tmp string) (uint64, error) {
 		return s.hub.snapshot(ctx, m, tmp, func(n uint64) error { return s.need(ctx, s.root, n) })
 	})
+}
+
+func validateModel(m contract.ModelSnapshot) error {
+	var problems []string
+	if !validRepo(m.Repo) || len(m.Revision) != 40 || strings.Trim(m.Revision, "0123456789abcdef") != "" {
+		problems = append(problems, "name a repository and a full commit")
+	}
+	for _, file := range m.Files {
+		if !cleanName(file) {
+			problems = append(problems, fmt.Sprintf("requested file %q must be a clean relative path", file))
+		}
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	return nameInput(strings.Join(problems, ". "), fail("input_staging", "invalid", "model_snapshot_revision", nil))
 }
 
 func validRepo(repo string) bool {
@@ -97,12 +113,17 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 			total += uint64(max(f.Size, 0))
 		}
 	}
-	missing := false
-	for _, w := range want {
-		missing = missing || w
+	var missing []string
+	for _, name := range sortedKeys(want) {
+		if want[name] {
+			missing = append(missing, fmt.Sprintf("%q", name))
+		}
 	}
-	if missing || len(picked) == 0 {
-		return 0, mismatch(errors.New("the revision lacks a requested file"))
+	if len(missing) > 0 {
+		return 0, nameInput("revision lacks requested files "+strings.Join(missing, ", "), fail("input_staging", "not_found", "", nil))
+	}
+	if len(picked) == 0 {
+		return 0, nameInput("revision contains no files", mismatch(nil))
 	}
 	if err := need(total); err != nil {
 		return 0, err
@@ -174,7 +195,7 @@ func (h hub) url(parts ...string) string {
 func (h hub) get(ctx context.Context, raw string) (*http.Response, error) {
 	u, err := url.Parse(h.endpoint)
 	if err != nil || u.User != nil || !(u.Scheme == "https" || u.Scheme == "http" && loopback(u.Hostname())) {
-		return nil, fail("input_staging", "invalid", "", errors.New("the model hub endpoint is HTTPS"))
+		return nil, fail("input_staging", "storage_unavailable", "", errors.New("the model hub endpoint is HTTPS"))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {

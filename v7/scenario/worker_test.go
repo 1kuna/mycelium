@@ -270,14 +270,14 @@ func TestScenarioWorker(t *testing.T) {
 			t.Fatalf("after sleep: %s retries %d losses %d", done.State, done.InfrastructureRetries, done.Losses)
 		}
 	})
-	t.Run("a launch only its submitter can fix pauses for them", func(t *testing.T) {
+	t.Run("a launch only its submitter can fix fails", func(t *testing.T) {
 		l := newLive(t)
 		s, _ := l.counter("bad-workdir", 3)
-		s.Run.Workdir = "../outside"
+		s.Run.Workdir = "missing-workdir"
 		j := l.submit(s)
-		l.eventually("it waits for its owner", 20*time.Second, func() bool {
-			h := l.job(j.ID).Hold
-			return h != nil && h.Kind == contract.ReasonNeedsYou
+		l.eventually("it fails", 20*time.Second, func() bool {
+			j := l.job(j.ID)
+			return j.State == contract.StateFailed && j.DiagnosticCode == "workdir_invalid"
 		})
 	})
 	t.Run("a restarted worker keeps custody of its running job", func(t *testing.T) {

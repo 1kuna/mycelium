@@ -91,6 +91,24 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			j.ExitCode = res.ExitCode
 		}
 		j.Cause = cause
+		if a.Phase == contract.PhaseRefused {
+			code := cause.LaunchFaultCode()
+			if code == "start_deadline_exceeded" {
+				q.finish(w, j, contract.StateFailed, code, "production start deadline exceeded")
+			} else {
+				q.finish(w, j, contract.StateFailed, code, fmt.Sprintf("launch refused (%s): %s; fix and resubmit",
+					code, cmp.Or(cause.Reason, causeText(cause))))
+			}
+			return
+		}
+		if cause != nil && cause.Code != "" {
+			q.finish(w, j, contract.StateFailed, cause.Code, cmp.Or(cause.Reason, causeText(cause)))
+			return
+		}
+		if j.ExitCode != nil {
+			q.finish(w, j, contract.StateFailed, "command_failed", fmt.Sprintf("the command exited with code %d", *j.ExitCode))
+			return
+		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
 		j.Losses++
@@ -100,7 +118,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			budget = j.InfraRetries >= productionRetries
 		}
 		if budget {
-			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure_retries_exhausted")
+			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure retries exhausted after "+causeText(cause))
 			return
 		}
 		if j.Spec.Class == "production" {
@@ -257,6 +275,9 @@ func (q *Queue) settleParent(w *txn, id string) {
 		if len(failed) > len(shown) {
 			reason += fmt.Sprintf(" and %d more", len(failed)-len(shown))
 		}
+		for _, finding := range slices.Sorted(maps.Keys(out.findings)) {
+			reason += "; " + finding
+		}
 		q.finish(w, p, contract.StateFailed, "pieces_failed", reason)
 	}
 }
@@ -281,12 +302,13 @@ func (w *txn) liveChildren(j *store.Job) []string {
 // `after:` edges on a piece read this tally instead of its stored row, so
 // they read no rows under q.mu.
 type accepted struct {
-	files  contract.FileManifest
-	n      int
-	ran    bool
-	done   map[string]bool     // finished pieces by job ID
-	ends   map[string]pieceEnd // finished pieces by piece key
-	failed []string            // piece keys of finished pieces that didn't succeed
+	files    contract.FileManifest
+	n        int
+	ran      bool
+	done     map[string]bool     // finished pieces by job ID
+	ends     map[string]pieceEnd // finished pieces by piece key
+	failed   []string            // piece keys of finished pieces that didn't succeed
+	findings map[string]bool     // distinct terminal errors across pieces
 }
 
 // pieceEnd is how one finished piece ended.
@@ -298,7 +320,7 @@ type pieceEnd struct {
 }
 
 func newAccepted() accepted {
-	return accepted{files: contract.FileManifest{}, done: map[string]bool{}, ends: map[string]pieceEnd{}}
+	return accepted{files: contract.FileManifest{}, done: map[string]bool{}, ends: map[string]pieceEnd{}, findings: map[string]bool{}}
 }
 
 // clone is a copy a write may change; memory keeps the original until the
@@ -308,6 +330,7 @@ func (a accepted) clone() accepted {
 	maps.Copy(c.files, a.files)
 	maps.Copy(c.done, a.done)
 	maps.Copy(c.ends, a.ends)
+	maps.Copy(c.findings, a.findings)
 	c.n, c.ran, c.failed = a.n, a.ran, slices.Clone(a.failed)
 	return c
 }
@@ -326,6 +349,9 @@ func (a *accepted) count(c *store.Job) {
 	a.ends[c.Piece] = end
 	if c.State != contract.StateSucceeded {
 		a.failed = append(a.failed, c.Piece)
+		if c.State == contract.StateFailed {
+			a.findings[c.Diagnostic+": "+c.Reason] = true
+		}
 		return
 	}
 	for name, ref := range c.Outputs {

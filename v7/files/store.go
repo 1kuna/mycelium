@@ -86,7 +86,18 @@ func (s *Store) Stat(_ context.Context, ref contract.FileRef) (bool, error) {
 	if !validRef(ref) {
 		return false, ErrIntegrity
 	}
-	return s.present(ref.SHA256, ref.SizeBytes)
+	ok, err := s.present(ref.SHA256, ref.SizeBytes)
+	if !ok || err != nil {
+		return ok, err
+	}
+	f, err := os.Open(s.blobPath(ref.SHA256))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, f.Close()
 }
 
 // Expired reports whether retention removed the bytes (their tombstone is
