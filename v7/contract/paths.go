@@ -19,10 +19,11 @@ const (
 	RouteCancelKey    = "POST /api/jobs/cancel"      // {project, submission_key} -> Cancellation
 	RouteWait         = "POST /api/wait"             // WaitRequest -> WaitReply
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
-	RouteStatusPage   = "GET /{$}"                   // web status page (MY-01 keep)
-	RouteResolve      = "POST /api/resolve"          // read-only: which targets could run this
-	RoutePortability  = "POST /api/portability"      // read-only portability advice
-	RouteExtensionAdd = "POST /api/extensions"       // Extension -> ExtensionRegistration
+	RouteHealth       = "GET /api/health"
+	RouteStatusPage   = "GET /{$}"              // web status page (MY-01 keep)
+	RouteResolve      = "POST /api/resolve"     // read-only: which targets could run this
+	RoutePortability  = "POST /api/portability" // read-only portability advice
+	RouteExtensionAdd = "POST /api/extensions"  // Extension -> ExtensionRegistration
 	RouteExtensionGet = "GET /api/extensions/{digest}"
 	RouteExtensions   = "GET /api/extensions" // -> []Extension, files left out
 	RouteReceiver     = "PUT /api/notify/receivers/{project}/{name}"

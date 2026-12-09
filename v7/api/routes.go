@@ -26,6 +26,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteCancelKey, s.cancelKey)
 	m.HandleFunc(contract.RouteWait, s.wait)
 	m.HandleFunc(contract.RouteStatus, s.status)
+	m.HandleFunc(contract.RouteHealth, s.health)
 	m.HandleFunc(contract.RouteStatusPage, s.page)
 	s.advice(contract.RouteResolve, s.o.Resolve)
 	s.advice(contract.RoutePortability, s.o.Portability)

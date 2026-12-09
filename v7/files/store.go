@@ -32,6 +32,7 @@ type Store struct {
 	root     string
 	floor    uint64 // 0 = the volume's measured Floor
 	stored   func(contract.FileRef)
+	refused  func(stage, remedy string, bytes uint64)
 	reused   func(context.Context, contract.FileRef) (bool, error)
 	disk     func(string) (free, total uint64, err error)
 	need     atomic.Uint64 // most recent attainable admission demand
@@ -49,6 +50,11 @@ type StoreOption func(*Store)
 // present), outside every lock, so the queue's file index can record the
 // upload time and later condemn an upload no job ever named.
 func OnStored(fn func(contract.FileRef)) StoreOption { return func(st *Store) { st.stored = fn } }
+
+// OnCapacityRefused records requests rejected at the file-store floor.
+func OnCapacityRefused(fn func(stage, remedy string, bytes uint64)) StoreOption {
+	return func(st *Store) { st.refused = fn }
+}
 
 // OnReused is asked when a sender confirms bytes are stored instead of
 // uploading them (HEAD on the blob): the queue starts their retention age
@@ -156,7 +162,7 @@ func (s *Store) Put(_ context.Context, r io.Reader, ref contract.FileRef) error 
 	if ok, err := s.present(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		return err
 	}
-	if err := s.admit(ref.SizeBytes); err != nil {
+	if err := s.admitRequest(uint64(ref.SizeBytes), "upload"); err != nil {
 		return err
 	}
 	tmp := filepath.Join(s.root, "tmp", randomName())
@@ -225,13 +231,14 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) (bool, error) {
 
 // admit refuses a write that would take the volume below its floor.
 // Open uploads count for the bytes they have yet to write.
-func (s *Store) admit(size int64) error {
+func (s *Store) admit(size uint64) (string, uint64, error) {
 	s.admitMu.Lock()
 	defer s.admitMu.Unlock()
-	need := uint64(size) + s.reserved()
+	reserved := s.reserved()
+	need := reserved + min(size, ^uint64(0)-reserved)
 	free, total, err := s.disk(s.root)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	floor := s.floor
 	if floor == 0 {
@@ -242,17 +249,33 @@ func (s *Store) admit(size int64) error {
 		if want := s.need.Load(); want <= above {
 			s.need.Store(0)
 		}
-		return nil
+		return "", 0, nil
 	}
-	if need <= total-min(floor, total) && need > s.need.Load() {
+	ceiling := total - min(floor, total)
+	refusal := &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStoreCapacity,
+		Message: "the file store needs " + sizeText(need) + " and has " + sizeText(above) + " above the disk floor"}
+	switch {
+	case size > ceiling:
+		return "Reduce the input or output size to fit above the file-store floor", 0, refusal
+	case need > ceiling:
+		return "Wait for active uploads to release their reservations", 0, refusal
+	}
+	if need > s.need.Load() {
 		s.need.Store(need)
 		select {
 		case s.pressure <- struct{}{}:
 		default:
 		}
 	}
-	return &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStoreCapacity,
-		Message: "the file store needs " + sizeText(need) + " and has " + sizeText(above) + " above the disk floor"}
+	return "free", floor + need - free, refusal
+}
+
+func (s *Store) admitRequest(size uint64, stage string) error {
+	remedy, bytes, err := s.admit(size)
+	if s.refused != nil && remedy != "" {
+		s.refused(stage, remedy, bytes)
+	}
+	return err
 }
 
 // Demand is the space an upload recently needed above the store's floor.
@@ -326,7 +349,7 @@ func (s *Store) createUpload(ref contract.FileRef) error {
 		}
 		return nil
 	}
-	if err := s.admit(ref.SizeBytes); err != nil {
+	if err := s.admitRequest(uint64(ref.SizeBytes), "upload"); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(s.uploadPath(ref.SHA256), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

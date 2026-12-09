@@ -38,15 +38,16 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 }
 
 type pass struct {
-	s         *contract.Snapshot
-	now, next time.Time // next: the soonest fresh check-in re-decides a wait no estimate bounds
-	machines  []*machine
-	byID      map[string]*machine
-	jobs      map[string]*job
-	order     []*job         // queued jobs without an attempt, in rank order
-	running   map[string]int // project -> live attempts, plus this pass's starts
-	group     map[string]int // fan-out parent -> live pieces, plus this pass's starts
-	out       contract.Plan
+	s             *contract.Snapshot
+	now, next     time.Time // next: the soonest fresh check-in re-decides a wait no estimate bounds
+	machines      []*machine
+	byID          map[string]*machine
+	jobs          map[string]*job
+	order         []*job         // queued jobs without an attempt, in rank order
+	running       map[string]int // project -> live attempts, plus this pass's starts
+	group         map[string]int // fan-out parent -> live pieces, plus this pass's starts
+	out           contract.Plan
+	capacityIndex map[capacityKey]int
 }
 
 type job struct {

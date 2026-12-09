@@ -154,14 +154,15 @@ func (s Sample) RAMRoom(expected map[AttemptRef]uint64) bool {
 
 // Sample is one live reading, taken together.
 type Sample struct {
-	At            time.Time        `json:"at"`
-	MemoryStale   bool             `json:"memory_stale,omitempty"` // the sampler missed its check-in period
-	Pools         []Pool           `json:"pools"`
-	FreeCPUs      float64          `json:"free_cpus"`
-	Disk          []DiskVolume     `json:"disk"`
-	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`
-	Owner         OwnerPresence    `json:"owner"`
-	Attempts      []AttemptReading `json:"attempts,omitempty"`
+	LocalProcesses []ProcessMemory  `json:"-"`
+	At             time.Time        `json:"at"`
+	MemoryStale    bool             `json:"memory_stale,omitempty"` // the sampler missed its check-in period
+	Pools          []Pool           `json:"pools"`
+	FreeCPUs       float64          `json:"free_cpus"`
+	Disk           []DiskVolume     `json:"disk"`
+	RetiredCaches  []RetiredCache   `json:"retired_caches,omitempty"`
+	Owner          OwnerPresence    `json:"owner"`
+	Attempts       []AttemptReading `json:"attempts,omitempty"`
 }
 
 // RetiredCache accounts for a removed worker cache tree. Shared blocks can
@@ -501,6 +502,7 @@ type Plan struct {
 	Reasons  map[string]Reason // every non-running, non-terminal job
 	Fences   []Fence
 	Idle     []IdleSlot
+	Capacity []CapacityAction
 	Ranked   []string          // job IDs in rank order (status and tests read it)
 	DiskNeed map[string]uint64 // worker -> scratch bytes wanted above the floor
 }

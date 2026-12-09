@@ -38,9 +38,10 @@ const (
 
 // Append-only tables: rows get a rising number and are never rewritten.
 const (
-	Logs         = "logs"
-	Ledger       = "ledger"
-	Observations = "observations"
+	Logs           = "logs"
+	Ledger         = "ledger"
+	Observations   = "observations"
+	CapacityMisses = "capacity_misses"
 )
 
 var keyed = map[string][]string{
@@ -58,9 +59,10 @@ var keyed = map[string][]string{
 }
 
 var appended = map[string][]string{
-	Logs:         {"job", "at"},
-	Ledger:       {"job"},
-	Observations: {"at"},
+	Logs:           {"job", "at"},
+	Ledger:         {"job"},
+	Observations:   {"at"},
+	CapacityMisses: {"at"},
 }
 
 func schema() []string {
