@@ -3,11 +3,12 @@ import { execFileSync } from "node:child_process";
 // Fleet runtime paths that protect jobs, data custody, or host isolation.
 const rules = [
   ["job ownership and concurrency", [
-    /^v7\/(?:core|plan|runtime|worker|wsl)\//,
+    /^v7\/(?:core|dev|plan|runtime|worker|wsl)\//,
     /^internal\/myce\/(?:cancellation|engine|memory_.*(?:queue|stop)|preempt|priority_preemption|queue|schedule|shared_queue|worker)/,
   ]],
   ["customer work and recovery", [
     /^v7\/(?:cutover|files|store|localfs)\//,
+    /^v7\/(?:env\/(?:env|retention)|contract\/paths)\.go$/,
     /^v7\/(?:api\/(?:deliver|destinations)|client\/files|install\/personal[^/]*)\./,
     /^clients\/python\/src\/mycelium\/checkpoint\./,
     /^internal\/myce\/(?:checkpoint|deliver|file_|history_retention|jobfiles|log_retention|scratch_retention|storage|recovery|shared_input_recovery)/,
