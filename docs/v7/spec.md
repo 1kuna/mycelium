@@ -268,7 +268,7 @@ built whole. What package `plan` must do:
     allocation past it fails inside the job, and its driver counter can't
     measure another owner's burst, so its free is the driver's and the
     immediate stop never acts on it. Keep's history dates a reading when its
-    footprints were read. Device figures in `needs` are per card.
+    footprints were read.
 
 The planner is a pure function over a `contract.Snapshot`. One pass fills
 every free slot it can; a check-in hands a machine all of its planned starts.
