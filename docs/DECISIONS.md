@@ -4,6 +4,20 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 
 ## Current rulings
 
+<a id="my-75"></a>
+
+### Job failures and completion wakes
+
+- Owner-fixable launch refusals end the job as failed with the cause and the action to take. Waits for memory, capacity, inventory and rank keep their existing behavior. (MY-75)
+- Check every independent prerequisite available at submission and recheck mutable prerequisites before launch. Return all known submission errors together before queuing. On any terminal failure, send one completion to the submitting agent's registered receiver with the known errors and what to fix. A move, retry or hold that keeps the job alive sends no completion. (MY-75)
+
+<details><summary>Sources</summary>
+
+- MY-75, relayed by the robotics orchestrator, 2026-12-09, after a launch refusal in a consumer project: “why would it pause instead of saying there's an error and to resubmit? pausing it makes the agent think it'll resume without action, no?” and “and yes it should've sent a follow up so the agent fixes it. so tell mycelium”
+- MY-75, direct from Zach, 2026-12-09: “if an agent submits a job that fails for any reason it should wake that worker saying the job is cancelled due to error and tells it what to fix. it shouldn't spam it errors though, mycelium should do all the checks it can and send all the possible things to fix in a single message so we don't keep waking our agents”
+
+</details>
+
 ### 1. One open, general cluster
 <a id="my-52"></a><a id="my-06"></a><a id="my-11"></a><a id="my-01"></a><a id="my-29"></a><a id="my-13"></a><a id="my-64"></a>
 

@@ -164,6 +164,20 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   production requeues at most twice, then fails with
   `infrastructure_retries_exhausted`. A command's own failure doesn't retry.
   A failed route stays a route: its lower success makes it costlier (§2.4).
+- **Preflight and failures** ([MY-75](../DECISIONS.md#my-75)). Submission
+  validates the job spec, extension and version, environment lock and its
+  companion files, declared placement and resume requirements, stored files,
+  dependency mappings, and shared NAS paths readable from the queue. The
+  response lists the independent problems found before any job is queued.
+  Workers verify source, inputs, model snapshots and accepted checkpoint
+  files before launch. An owner-fixable refusal ends the job as `failed`
+  with the failing subject, a diagnostic code, and what to fix before
+  resubmitting. `myce wait` wakes and exits 1, including when there were
+  zero command starts.
+- **Holds.** Jobs can wait for a compatible machine or tool inventory, free
+  memory or device capacity, rank, an upstream result, or an explicit
+  pause. Extension qualification runs on the assigned worker if it is
+  needed. A job sends no completion while it is waiting, moving or retrying.
 
 ### 2.3 Files, results and checkpoints
 
@@ -366,7 +380,9 @@ maintenance:
 - Health alerts come from check-ins, maintenance and attempt outcomes, and are
   delivered to a local hook executable, never with the fleet token.
 - Completion delivery: a job submitted with `--notify TARGET` posts to the
-  project's registered receiver after its pieces settle. Delivery is **at
+  project's registered receiver after its pieces settle. Every terminal
+  failure has one completion record with the diagnostic, the known reasons,
+  and the next action. Delivery is **at
   least once**, keyed by `delivery_id` (`job-completion/JOB`), which every
   POST carries and which stays the same across retries, queue restarts and
   the cutover. Receivers deduplicate on it. Each POST's outcome is saved
@@ -462,8 +478,9 @@ status codes and error codes. Specifics a writer can miss:
   `X-Myce-Completion-Target`. Repeating a keyed submit is safe; the Python
   client replays it on a lost reply.
 - Completion webhooks POST `{delivery_id, job_id, key, status,
-  result_reference}`, at least once, keyed by `delivery_id`: a receiver
-  deduplicates on it (§2.8).
+  result_reference}`. Failed jobs also carry `diagnostic_code`, `reason`
+  and `next`. Delivery is at least once, keyed by `delivery_id`. The
+  receiver deduplicates on it (§2.8).
 - `GET /api/jobs/{id}` accepts a unique ID prefix; `?view=wait` returns
   `{id,state,reason}` until terminal, then the full job. Every job reply
   (GET, submit, pause, resume) carries r6.77's privacy projection of the
@@ -586,8 +603,9 @@ The job side is the Python helper
 - Resume stays on the target that wrote the newest save while such a machine
   exists, unless `resume_compatibility` lists targets (PyTorch-format helper
   saves, `myce-torch.pt`, may move anyway). If no usable save at or above the
-  accepted generation is found at launch, the job pauses with reason
-  `needs_you` (detail `checkpoint_floor_missing`).
+  accepted generation is found at launch, the job fails with
+  `checkpoint_floor_missing`, naming the generation and affected files.
+  The submitter can repair the save and submit a new job.
 - `local_files` doesn't cover pieces, `after:` stages, extensions or
   `worker_data` jobs; those keep `resumable: true` with no checkpoint policy
   and the same directory layout. A resumable plain command without
@@ -777,7 +795,7 @@ bookkeeping for `--notify`, host maintenance, leave, policy, parity,
 settings, logs and the job ledger, the post-commit event stream, building
 the snapshot and applying the plan, and the observations `learn` reads
 (every ended attempt with its outcome: planned and cancelled are recorded and
-teach nothing). Paused and `needs_you` reasons are set by core; every other
+teach nothing). Explicit pause reasons are set by core; every other
 reason comes from the plan.
 
 **Interface.** `*core.Queue` implements `contract.Queue` (which embeds

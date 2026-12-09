@@ -315,7 +315,11 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 	sent := context.WithoutCancel(ctx)
 	failure := "receiver_not_registered"
 	if recv.URL != "" {
-		failure = d.dest.post(sent, recv.URL, webhookEvent{ID: "job-completion/" + id, JobID: id, Key: j.Spec.SubmissionKey, State: string(j.State), ResultReference: j.OutputRefs})
+		event := webhookEvent{ID: "job-completion/" + id, JobID: id, Key: j.Spec.SubmissionKey, State: string(j.State), ResultReference: j.OutputRefs}
+		if j.State == contract.StateFailed {
+			event.DiagnosticCode, event.Reason, event.Next = j.DiagnosticCode, j.Reason, failureAction(j)
+		}
+		failure = d.dest.post(sent, recv.URL, event)
 	}
 	delete(d.jobDue, id)
 	if failure == "" {
@@ -331,6 +335,22 @@ func (d *deliverer) webhook(ctx context.Context, jobs map[string]contract.Job, s
 		d.failed(d.jobDue, id, rec.Failures)
 	}
 	return d.save(sent, notifySetting, d.notify)
+}
+
+func failureAction(j contract.Job) string {
+	switch j.DiagnosticCode {
+	case "infrastructure_retries_exhausted":
+		if j.ResumeFiles != nil {
+			return "check fleet health and resume from the retained checkpoint once the infrastructure is repaired"
+		}
+		return "check fleet health, then resubmit once the infrastructure is repaired"
+	case "upstream_failed", contract.CodeResultExpired:
+		return "repair or rerun the upstream job and resubmit using its accepted outputs"
+	case "start_deadline_exceeded", "give_up_at_reached":
+		return "review the time limit and resubmit with a new window"
+	default:
+		return "fix the reported cause and resubmit; see the job logs for more detail"
+	}
 }
 
 // settled: a fan-out parent that didn't succeed is delivered only when every

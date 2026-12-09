@@ -148,6 +148,9 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if r.Extension != nil {
 		recipe = withExtensionFiles(recipe, r.Extension)
 	}
+	if err := contract.ValidationErrors(validateLock(recipe)...); err != nil {
+		return contract.Activation{}, invalidRecipe(err)
+	}
 	if recipe.Key == "" {
 		recipe.Key = RecipeKey(recipe)
 	}
@@ -182,7 +185,8 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 	x := r.Extension
 	v, ok := variantFor(x, r.Target)
 	if !ok {
-		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
+		return invalidRecipe(invalid("extension_variant_missing",
+			fmt.Sprintf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)))
 	}
 	extDir, err := c.extensionDir(x)
 	if err != nil {
@@ -200,9 +204,12 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		}
 		recipe, ok := v.Environments[sc.Environment]
 		if !ok {
-			return fmt.Errorf("sidecar %s names environment %s, which its variant does not define", sc.Name, sc.Environment)
+			return invalidRecipe(invalid("job_environment_invalid", fmt.Sprintf("sidecar %s names missing environment %s", sc.Name, sc.Environment)))
 		}
 		recipe = withExtensionFiles(recipe, x)
+		if err := contract.ValidationErrors(validateLock(recipe)...); err != nil {
+			return invalidRecipe(err)
+		}
 		recipe.Platform = r.Target.Platform
 		if recipe.Key == "" {
 			recipe.Key = RecipeKey(recipe)
@@ -418,7 +425,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, oomScor
 	}
 	steps, act, err := plan(r, dir, c.root)
 	if err != nil {
-		return marker{}, err
+		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))

@@ -28,13 +28,14 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	DB       string // SQLite path
-	Clock    contract.Clock
-	Blobs    contract.Blobs // Stat outside the lock only
-	Planner  contract.Planner
-	Learn    func(obs []contract.Observation, now time.Time) contract.Estimator
-	Variants contract.VariantCompiler
-	Register func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	DB          string // SQLite path
+	Clock       contract.Clock
+	Blobs       contract.Blobs                               // Stat outside the lock only
+	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
+	Planner     contract.Planner
+	Learn       func(obs []contract.Observation, now time.Time) contract.Estimator
+	Variants    contract.VariantCompiler
+	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
 	// submitted; keyed bindings imported from r6.77 are matched by it.
 	LegacyFingerprint func(contract.Spec) string
@@ -54,9 +55,9 @@ type Queue struct {
 	mu           sync.Mutex
 	jobs         map[string]*store.Job // non-terminal jobs
 	variants     map[string][]contract.Variant
-	pieces       map[string]accepted       // live fan-out parent -> its succeeded pieces
-	specRefusals map[string]string         // job -> why the variant compiler refuses its spec
-	attempts     map[string]*store.Attempt // attempts not yet proven released
+	pieces       map[string]accepted           // live fan-out parent -> its succeeded pieces
+	specRefusals map[string]*contract.APIError // job -> why the variant compiler refuses its spec
+	attempts     map[string]*store.Attempt     // attempts not yet proven released
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	policy       contract.Policy
@@ -122,7 +123,7 @@ func Open(cfg Config) (*Queue, error) {
 	}
 	q := &Queue{
 		cfg: cfg, db: db, clock: cfg.Clock,
-		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]string{},
+		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
@@ -283,18 +284,18 @@ func (q *Queue) load() error {
 
 // compile runs the variant compiler for job id. A spec it refuses after
 // submission (an extension since removed, an imported job missing what v7
-// needs) has no variants, and the compiler's refusal is the job's reason.
+// needs) has no variants. The next tick settles the queued job as failed.
 func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.cfg.Variants(s, q.extensionFor(s))
 	q.variants[id] = v
 	delete(q.specRefusals, id)
 	if err != nil {
 		q.variants[id] = nil
-		q.specRefusals[id] = err.Error()
 		var e *contract.APIError
-		if errors.As(err, &e) {
-			q.specRefusals[id] = e.Code + ": " + e.Message
+		if !errors.As(err, &e) {
+			e = fieldErr("job_spec_invalid", "", "the job no longer resolves to an executable variant")
 		}
+		q.specRefusals[id] = e
 	}
 }
 

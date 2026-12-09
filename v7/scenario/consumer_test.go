@@ -1,25 +1,106 @@
 package scenario
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"mycelium/v7/api"
+	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
+
+func TestLaunchRefusalCompletesAndNotifies(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	m.mu.Lock()
+	m.refuse = &contract.Cause{Operation: "input_staging", Class: "not_found", Reason: `shared input "sample" (NAS path "missing.bin")`}
+	m.mu.Unlock()
+	deliveries := make(chan map[string]any, 2)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+		}
+		deliveries <- event
+	}))
+	defer receiver.Close()
+	if err := f.node.Queue.SetReceiver(f.ctx, "proj", "agent", contract.Receiver{URL: receiver.URL}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(f.ctx)
+	done := make(chan error, 1)
+	go func() { done <- api.Deliver(ctx, f.node.Queue, "", []string{"127.0.0.0/8"}, f.clock) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	s := keyed(command("not-started"), "missing-input")
+	s.Project = "proj"
+	j, err := f.c.Submit(f.ctx, s, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan int, 1)
+	go func() {
+		var out, stderr bytes.Buffer
+		waited <- cli.Main([]string{"wait", j.ID, "--queue", f.srv.URL, "--token", f.token, "--timeout", "3s"}, nil, &out, &stderr)
+	}()
+	f.until("the refused attempt is released", func() bool {
+		return f.job(j.ID).ReleaseConfirmed
+	})
+	got := f.job(j.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != "input_not_found" || got.Starts != 0 || got.Attempt != 1 || !got.ReleaseConfirmed {
+		t.Errorf("refusal settled as %+v", got)
+	}
+	if code := <-waited; code != 1 {
+		t.Errorf("myce wait exited %d, want 1", code)
+	}
+	waitFor(t, "a completion webhook", func() bool { return len(deliveries) > 0 })
+	event := <-deliveries
+	if event["delivery_id"] != "job-completion/"+j.ID || event["status"] != "failed" ||
+		event["diagnostic_code"] != "input_not_found" || event["reason"] != got.Reason ||
+		!strings.Contains(got.Reason, "missing.bin") || !strings.Contains(got.Reason, "resubmit") || event["next"] == "" {
+		t.Fatalf("notification = %v", event)
+	}
+}
 
 // Submission identity (spec §2.2): a keyed repeat returns the same job, even
 // a finished one, and never reruns it; a different spec under the key is a
 // conflict. A job states no sizes and still runs.
 func TestSubmit(t *testing.T) {
+	t.Run("collects independent preflight findings before admitting a job", func(t *testing.T) {
+		f := newFleet(t)
+		s := keyed(command("invalid"), "preflight")
+		s.Run.Workdir = "../invalid"
+		s.Files = contract.FileManifest{"a.bin": refOf("first"), "b.bin": refOf("second")}
+		s.Environment = contract.Environment{LockFile: "uv.lock"}
+		s.After = &contract.PieceDependency{Job: "bad-producer", Outputs: map[string]string{"input": "out"}}
+		j, err := f.c.Submit(f.ctx, s, "agent")
+		if j.ID != "" || code(err) != "job_spec_invalid" {
+			t.Fatalf("job %s, error %v", j.ID, err)
+		}
+		for _, finding := range []string{"workdir_invalid", "a.bin", "b.bin", "uv.lock", "pyproject.toml", "Python version", "after.job"} {
+			if !strings.Contains(err.Error(), finding) {
+				t.Errorf("missing %q from %v", finding, err)
+			}
+		}
+		// The rejected request left the key free for a corrected submission.
+		if j := f.submit(keyed(command("fixed"), "preflight")); j.State != contract.StateQueued {
+			t.Fatalf("corrected submission = %s", j.State)
+		}
+	})
 	t.Run("without sizes", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		j := f.submit(command("plain"))

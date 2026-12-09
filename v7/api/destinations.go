@@ -128,6 +128,9 @@ type webhookEvent struct {
 	Key             string `json:"key"`
 	State           string `json:"status"`
 	ResultReference any    `json:"result_reference"`
+	DiagnosticCode  string `json:"diagnostic_code,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	Next            string `json:"next,omitempty"`
 }
 
 // post delivers one event and returns "" or a public failure code. The

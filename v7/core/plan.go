@@ -188,10 +188,6 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		}
 	}
 	v.Reason = coreReason(j)
-	if why := q.specRefusals[j.ID]; why != "" && v.Reason == nil {
-		v.Reason = &contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou,
-			Clears: "the job is submitted again in a form the queue accepts", Next: "fix the spec and submit it again", Detail: why}
-	}
 	return v
 }
 
@@ -209,8 +205,8 @@ func (q *Queue) inputKeys(j *store.Job) []string {
 	return contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
 }
 
-// coreReason is the wait core owns: paused and needs_you. Every other
-// reason comes from the plan.
+// coreReason describes an explicit pause or a pause already recorded by an
+// older release. Every other wait comes from the plan.
 func coreReason(j *store.Job) *contract.Reason {
 	switch {
 	case j.State == contract.StatePaused && j.NeedsYou != "":

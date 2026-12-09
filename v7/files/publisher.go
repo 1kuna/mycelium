@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -287,7 +288,7 @@ func generationNumber(name string) (int64, bool) {
 // stay; the rest come from the queue, verified. The marker is rewritten from
 // the accepted record (the queue keeps the files, not the marker's bytes),
 // with the measured save time, and acknowledged. A save the queue no longer
-// has fails with checkpoint_floor_missing, and the job pauses for its owner.
+// has fails with checkpoint_floor_missing.
 func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	dir := p.dir
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -300,9 +301,13 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	}
 	cp := *l.Resume
 	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10) + "/"
-	for name, ref := range cp.Files {
+	var findings []error
+	for _, name := range sortedKeys(cp.Files) {
+		ref := cp.Files[name]
+		subject := fmt.Sprintf("checkpoint generation %d, file %q (%s)", cp.Generation, name, ref.SHA256)
 		if !strings.HasPrefix(name, prefix) || !cleanName(name) || !validRef(ref) {
-			return fail("checkpoint_restore", "invalid", "checkpoint_floor_missing", errInvalidGeneration)
+			findings = append(findings, nameInput(subject, fail("checkpoint_restore", "invalid", "checkpoint_floor_missing", errInvalidGeneration)))
+			continue
 		}
 		dest := filepath.Join(dir, filepath.FromSlash(name))
 		if f, err := confine.Open(dir, name); err == nil {
@@ -315,10 +320,13 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 		if err := p.t.Get(ctx, ref, dest); err != nil {
 			var api *contract.APIError
 			if errors.As(err, &api) && (api.Status == 404 || api.Status == 410) || errors.Is(err, ErrIntegrity) {
-				return fail("checkpoint_restore", "not_found", "checkpoint_floor_missing", err)
+				err = nameInput(subject, fail("checkpoint_restore", "not_found", "checkpoint_floor_missing", err))
 			}
-			return err
+			findings = append(findings, err)
 		}
+	}
+	if len(findings) > 0 {
+		return errors.Join(findings...)
 	}
 	var m marker
 	m.Protocol = contract.CheckpointProtocolFiles
