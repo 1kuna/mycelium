@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -345,5 +346,83 @@ func TestWindowsJobLastHandleClosesTree(t *testing.T) {
 	job = 0
 	if result, err := windows.WaitForSingleObject(proc.Process, 5000); err != nil || result != windows.WAIT_OBJECT_0 {
 		t.Fatalf("the process survived loss of its last job handle: %d, %v", result, err)
+	}
+}
+
+func TestWindowsNetworkLogonIdentity(t *testing.T) {
+	// A network-only logon creates no local account. Its disposable
+	// credentials are never used by this test's local subprocess.
+	username := windows.StringToUTF16Ptr("mycelium-job-" + rand.Text())
+	domain := windows.StringToUTF16Ptr(".")
+	password := windows.StringToUTF16Ptr(rand.Text())
+	logonUser := windows.NewLazySystemDLL("advapi32.dll").NewProc("LogonUserW")
+	const newCredentials, winNT50 = 9, 3
+	var token windows.Token
+	ok, _, err := logonUser.Call(uintptr(unsafe.Pointer(username)), uintptr(unsafe.Pointer(domain)),
+		uintptr(unsafe.Pointer(password)), newCredentials, winNT50, uintptr(unsafe.Pointer(&token)))
+	if ok == 0 {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	logonID := func(token windows.Token) string {
+		groups, err := token.GetTokenGroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, group := range groups.AllGroups() {
+			if group.Attributes&windows.SE_GROUP_LOGON_ID == windows.SE_GROUP_LOGON_ID {
+				return group.Sid.String()
+			}
+		}
+		t.Fatal("no logon SID")
+		return ""
+	}
+	if logonID(token) == logonID(windows.GetCurrentProcessToken()) {
+		t.Fatal("Windows reused the caller's logon SID")
+	}
+	authenticated, err := windows.CreateWellKnownSid(windows.WinAuthenticatedUserSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disable := windows.SIDAndAttributes{Sid: authenticated}
+	var filtered windows.Token
+	const disableMaxPrivilege = 1
+	ok, _, err = createRestrictedToken.Call(uintptr(token), disableMaxPrivilege,
+		1, uintptr(unsafe.Pointer(&disable)), 0, 0, 0, 0, uintptr(unsafe.Pointer(&filtered)))
+	if ok == 0 {
+		t.Fatal(err)
+	}
+	defer filtered.Close()
+	root := t.TempDir()
+	spec := contract.ProcessSpec{Command: []string{"cmd.exe", "/d", "/c", "echo ready"},
+		Dirs: contract.AttemptDirs{Root: root, Tmp: root}}
+	env, err := windowsEnv(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := windowsExecutable(spec.Command[0], root, env["PATH"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := newJob(jobPrefix+hex.EncodeToString([]byte(rand.Text())[:16]), 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(job)
+	proc, output, err := createWindowsProcess(spec, env, exe, root, filtered, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	defer windows.CloseHandle(proc.Process)
+	defer windows.CloseHandle(proc.Thread)
+	if _, err := windows.ResumeThread(proc.Thread); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := windows.WaitForSingleObject(proc.Process, 5000); err != nil || result != windows.WAIT_OBJECT_0 {
+		t.Fatalf("wait for cloned-token subprocess: %d %v", result, err)
+	}
+	if b, err := io.ReadAll(output); err != nil || !strings.Contains(string(b), "ready") {
+		t.Fatalf("cloned-token subprocess output: %q %v", b, err)
 	}
 }
