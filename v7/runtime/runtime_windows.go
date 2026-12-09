@@ -23,7 +23,7 @@ import (
 )
 
 // Config retains the Unix assembly's runtime configuration. Windows confines
-// every command with a separate AppContainer and a kernel Job Object.
+// each command with a restricted token and a kernel Job Object.
 type Config struct {
 	StateRoot, Slice string
 	Hide             []string
@@ -32,7 +32,7 @@ type Config struct {
 type Runner struct{}
 
 func New(Config) contract.Runner   { return &Runner{} }
-func Sandboxes() []string          { return []string{"appcontainer"} }
+func Sandboxes() []string          { return nil }
 func WorkerSlice(string) string    { return "" }
 func RunChild()                    {}
 func ReapInheritedChildren() error { return nil }
@@ -49,8 +49,8 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
 		return nil, errors.New("Windows runtime: native jobs require one CPU command")
 	}
-	if s.Isolation != "" && s.Isolation != "sandboxed" && s.Isolation != "ci" {
-		return nil, errors.New("Windows runtime: native jobs require AppContainer isolation")
+	if s.Isolation != "" {
+		return nil, errors.New("Windows runtime: native jobs support default isolation only")
 	}
 	root, err := filepath.EvalSymlinks(s.Dirs.Root)
 	if err != nil || !filepath.IsAbs(root) {
@@ -82,17 +82,11 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	id := make([]byte, 16)
 	rand.Read(id)
 	mark := hex.EncodeToString(id)
-	sid, removeProfile, err := sandboxProfile(mark)
+	token, sid, err := restrictedAttemptToken(id)
 	if err != nil {
-		return nil, fmt.Errorf("derive isolated Windows identity: %w", err)
+		return nil, fmt.Errorf("create restricted Windows token: %w", err)
 	}
-	defer windows.FreeSid(sid)
-	started := false
-	defer func() {
-		if !started {
-			removeProfile()
-		}
-	}()
+	defer token.Close()
 	for _, name := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
 		if name == "" {
 			continue
@@ -113,7 +107,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err != nil {
 		return nil, fmt.Errorf("create Windows Job Object: %w", err)
 	}
-	proc, output, err := createWindowsProcess(s, env, exe, dir, sid, job)
+	proc, output, err := createWindowsProcess(s, env, exe, dir, token, job)
 	if err != nil {
 		windows.CloseHandle(job)
 		return nil, err
@@ -137,8 +131,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if _, err := windows.ResumeThread(proc.Thread); err != nil {
 		return abort(fmt.Errorf("resume Windows command: %w", err))
 	}
-	started = true
-	go p.watch(proc.Process, output, s.Logs, removeProfile)
+	go p.watch(proc.Process, output, s.Logs)
 	return p, nil
 }
 
@@ -215,7 +208,7 @@ func windowsExecutable(name, dir, path string) (string, error) {
 	return "", fmt.Errorf("Windows runtime: executable %q is unavailable; use cmd.exe or PowerShell explicitly for scripts", name)
 }
 
-func createWindowsProcess(s contract.ProcessSpec, env map[string]string, exe, dir string, sid *windows.SID, job windows.Handle) (windows.ProcessInformation, *os.File, error) {
+func createWindowsProcess(s contract.ProcessSpec, env map[string]string, exe, dir string, token windows.Token, job windows.Handle) (windows.ProcessInformation, *os.File, error) {
 	var proc windows.ProcessInformation
 	var read, write windows.Handle
 	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), InheritHandle: 1}
@@ -237,17 +230,7 @@ func createWindowsProcess(s contract.ProcessSpec, env map[string]string, exe, di
 	}
 	defer windows.CloseHandle(stdin)
 
-	caps := securityCapabilities{SID: sid}
-	var capability windows.SIDAndAttributes
-	if s.Network {
-		capability.Sid, err = windows.StringToSid("S-1-15-3-1") // internetClient
-		if err != nil {
-			return proc, nil, err
-		}
-		capability.Attributes = windows.SE_GROUP_ENABLED
-		caps.Capabilities, caps.Count = &capability, 1
-	}
-	attrs, err := windows.NewProcThreadAttributeList(3)
+	attrs, err := windows.NewProcThreadAttributeList(2)
 	if err != nil {
 		return proc, nil, err
 	}
@@ -260,7 +243,6 @@ func createWindowsProcess(s contract.ProcessSpec, env map[string]string, exe, di
 		size uintptr
 	}{
 		{windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), unsafe.Sizeof(handles)},
-		{securityCapabilitiesAttribute, unsafe.Pointer(&caps), unsafe.Sizeof(caps)},
 		{jobListAttribute, unsafe.Pointer(&job), unsafe.Sizeof(job)},
 	} {
 		if err := attrs.Update(a.kind, a.data, a.size); err != nil {
@@ -285,7 +267,7 @@ func createWindowsProcess(s contract.ProcessSpec, env map[string]string, exe, di
 	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW)
 	// The kernel attaches the suspended command to the Job Object in the
 	// creation syscall. A worker crash cannot leave an unassigned process.
-	err = windows.CreateProcess(windows.StringToUTF16Ptr(exe), line, nil, nil, true, flags,
+	err = windows.CreateProcessAsUser(token, windows.StringToUTF16Ptr(exe), line, nil, nil, true, flags,
 		&block[0], windows.StringToUTF16Ptr(dir), &si.StartupInfo, &proc)
 	if err != nil {
 		return proc, nil, fmt.Errorf("create confined Windows command: %w", err)
@@ -361,7 +343,7 @@ func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	return p.last, nil
 }
 
-func (p *windowsProcess) watch(process windows.Handle, output *os.File, logs io.Writer, removeProfile func()) {
+func (p *windowsProcess) watch(process windows.Handle, output *os.File, logs io.Writer) {
 	relayed := make(chan struct{})
 	go func() {
 		defer close(relayed)
@@ -388,7 +370,6 @@ func (p *windowsProcess) watch(process windows.Handle, output *os.File, logs io.
 	windows.CloseHandle(p.job)
 	p.job = 0
 	p.mu.Unlock()
-	removeProfile()
 	close(p.finished)
 }
 

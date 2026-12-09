@@ -57,7 +57,7 @@ const ProgressName = "progress.json"
 func ProgressFile(d contract.AttemptDirs) string {
 	dir := d.Root
 	if runtime.GOOS == "windows" {
-		dir = d.Tmp // the AppContainer cannot write beside the worker's log spool
+		dir = d.Tmp // the restricted token cannot write beside the worker's log spool
 	}
 	return filepath.Join(dir, ProgressName)
 }
