@@ -350,79 +350,136 @@ func TestWindowsJobLastHandleClosesTree(t *testing.T) {
 }
 
 func TestWindowsNetworkLogonIdentity(t *testing.T) {
-	// A network-only logon creates no local account. Its disposable
-	// credentials are never used by this test's local subprocess.
-	username := windows.StringToUTF16Ptr("mycelium-job-" + rand.Text())
-	domain := windows.StringToUTF16Ptr(".")
-	password := windows.StringToUTF16Ptr(rand.Text())
-	logonUser := windows.NewLazySystemDLL("advapi32.dll").NewProc("LogonUserW")
-	const newCredentials, winNT50 = 9, 3
-	var token windows.Token
-	ok, _, err := logonUser.Call(uintptr(unsafe.Pointer(username)), uintptr(unsafe.Pointer(domain)),
-		uintptr(unsafe.Pointer(password)), newCredentials, winNT50, uintptr(unsafe.Pointer(&token)))
-	if ok == 0 {
-		t.Fatal(err)
+	if len(os.Args) >= 4 && os.Args[len(os.Args)-4] == "--network-logon-probe" {
+		testNetworkLogonChild(t, os.Args[len(os.Args)-3:])
+		return
 	}
-	defer token.Close()
-	logonID := func(token windows.Token) string {
-		groups, err := token.GetTokenGroups()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, group := range groups.AllGroups() {
-			if group.Attributes&windows.SE_GROUP_LOGON_ID == windows.SE_GROUP_LOGON_ID {
-				return group.Sid.String()
-			}
-		}
-		t.Fatal("no logon SID")
-		return ""
-	}
-	if logonID(token) == logonID(windows.GetCurrentProcessToken()) {
-		t.Fatal("Windows reused the caller's logon SID")
-	}
-	authenticated, err := windows.CreateWellKnownSid(windows.WinAuthenticatedUserSid)
+	root := t.TempDir()
+	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	disable := windows.SIDAndAttributes{Sid: authenticated}
-	var filtered windows.Token
-	const disableMaxPrivilege = 1
-	ok, _, err = createRestrictedToken.Call(uintptr(token), disableMaxPrivilege,
-		1, uintptr(unsafe.Pointer(&disable)), 0, 0, 0, 0, uintptr(unsafe.Pointer(&filtered)))
+	sid := windowsLogonSID(t, windows.GetCurrentProcessToken())
+	args := []string{exe, "-test.run=^TestWindowsNetworkLogonIdentity$", "--network-logon-probe",
+		sid, filepath.Join(root, "result"), root}
+	line := windows.StringToUTF16Ptr(windows.ComposeCommandLine(args))
+	username := windows.StringToUTF16Ptr("mycelium-job-" + rand.Text())
+	domain := windows.StringToUTF16Ptr(".")
+	password := windows.StringToUTF16Ptr(rand.Text())
+	start := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	var proc windows.ProcessInformation
+	create := windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateProcessWithLogonW")
+	environment := [2]uint16{}
+	const netCredentialsOnly = 2
+	ok, _, err := create.Call(uintptr(unsafe.Pointer(username)), uintptr(unsafe.Pointer(domain)),
+		uintptr(unsafe.Pointer(password)), netCredentialsOnly, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(exe))),
+		uintptr(unsafe.Pointer(line)), windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT,
+		uintptr(unsafe.Pointer(&environment[0])), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(root))),
+		uintptr(unsafe.Pointer(&start)), uintptr(unsafe.Pointer(&proc)))
 	if ok == 0 {
 		t.Fatal(err)
 	}
+	defer windows.CloseHandle(proc.Process)
+	defer windows.CloseHandle(proc.Thread)
+	if result, err := windows.WaitForSingleObject(proc.Process, 10000); err != nil || result != windows.WAIT_OBJECT_0 {
+		windows.TerminateProcess(proc.Process, 1)
+		t.Fatalf("wait for Secondary Logon process: %d %v", result, err)
+	}
+	out, err := os.ReadFile(args[len(args)-2])
+	if err != nil || string(out) != "ready" {
+		var exit uint32
+		windows.GetExitCodeProcess(proc.Process, &exit)
+		t.Fatalf("Secondary Logon process result: %q, %v (exit %d)", out, err, exit)
+	}
+}
+
+func windowsLogonSID(t *testing.T, token windows.Token) string {
+	t.Helper()
+	groups, err := token.GetTokenGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range groups.AllGroups() {
+		if group.Attributes&windows.SE_GROUP_LOGON_ID == windows.SE_GROUP_LOGON_ID {
+			return group.Sid.String()
+		}
+	}
+	t.Fatal("no logon SID")
+	return ""
+}
+
+func testNetworkLogonChild(t *testing.T, args []string) {
+	t.Helper()
+	result := "bootstrap started"
+	defer func() {
+		if err := os.WriteFile(args[1], []byte(result), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if windowsLogonSID(t, windows.GetCurrentProcessToken()) == args[0] {
+		result = "Secondary Logon reused the original logon SID"
+		return
+	}
+	var original windows.Token
+	const access = windows.TOKEN_DUPLICATE | windows.TOKEN_ASSIGN_PRIMARY | windows.TOKEN_QUERY | windows.TOKEN_ADJUST_DEFAULT
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), access, &original); err != nil {
+		result = err.Error()
+		return
+	}
+	defer original.Close()
+	authenticated, err := windows.CreateWellKnownSid(windows.WinAuthenticatedUserSid)
+	if err != nil {
+		result = err.Error()
+		return
+	}
+	disable := windows.SIDAndAttributes{Sid: authenticated}
+	var filtered windows.Token
+	const disableMaxPrivilege, luaToken = 1, 4
+	ok, _, err := createRestrictedToken.Call(uintptr(original), disableMaxPrivilege|luaToken,
+		1, uintptr(unsafe.Pointer(&disable)), 0, 0, 0, 0, uintptr(unsafe.Pointer(&filtered)))
+	if ok == 0 {
+		result = err.Error()
+		return
+	}
 	defer filtered.Close()
-	root := t.TempDir()
+	root := args[2]
 	spec := contract.ProcessSpec{Command: []string{"cmd.exe", "/d", "/c", "echo ready"},
 		Dirs: contract.AttemptDirs{Root: root, Tmp: root}}
 	env, err := windowsEnv(spec)
 	if err != nil {
-		t.Fatal(err)
+		result = err.Error()
+		return
 	}
 	exe, err := windowsExecutable(spec.Command[0], root, env["PATH"])
 	if err != nil {
-		t.Fatal(err)
+		result = err.Error()
+		return
 	}
 	job, err := newJob(jobPrefix+hex.EncodeToString([]byte(rand.Text())[:16]), 0, 0, false)
 	if err != nil {
-		t.Fatal(err)
+		result = err.Error()
+		return
 	}
 	defer windows.CloseHandle(job)
 	proc, output, err := createWindowsProcess(spec, env, exe, root, filtered, job)
 	if err != nil {
-		t.Fatal(err)
+		result = err.Error()
+		return
 	}
 	defer output.Close()
 	defer windows.CloseHandle(proc.Process)
 	defer windows.CloseHandle(proc.Thread)
 	if _, err := windows.ResumeThread(proc.Thread); err != nil {
-		t.Fatal(err)
+		result = err.Error()
+		return
 	}
-	if result, err := windows.WaitForSingleObject(proc.Process, 5000); err != nil || result != windows.WAIT_OBJECT_0 {
-		t.Fatalf("wait for cloned-token subprocess: %d %v", result, err)
+	if wait, err := windows.WaitForSingleObject(proc.Process, 5000); err != nil || wait != windows.WAIT_OBJECT_0 {
+		result = fmt.Sprintf("wait for filtered subprocess: %d %v", wait, err)
+		return
 	}
 	if b, err := io.ReadAll(output); err != nil || !strings.Contains(string(b), "ready") {
-		t.Fatalf("cloned-token subprocess output: %q %v", b, err)
+		result = fmt.Sprintf("filtered subprocess output: %q %v", b, err)
+		return
 	}
+	result = "ready"
 }
