@@ -71,7 +71,7 @@ func TestInstallIntoRoot(t *testing.T) {
 	}
 	l, _ := localLayout(root, "worker")
 	cfg, err := client.ReadInstalled(l.Config())
-	if err != nil || cfg.Queue != "http://queue.example:7331" || !cfg.Personal || cfg.Credentials != l.Credentials() || !strings.HasPrefix(cfg.StateRoot, root) {
+	if err != nil || cfg.Queue != "http://queue.example:7331" || !cfg.Personal || cfg.Credentials != l.Credentials() || cfg.StateRoot != l.State() {
 		t.Fatalf("config %+v %v", cfg, err)
 	}
 	if st, err := os.Stat(l.Credentials()); err != nil || st.Mode().Perm() != 0o600 {

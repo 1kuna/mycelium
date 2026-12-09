@@ -214,11 +214,15 @@ func TestR677ExampleReplies(t *testing.T) {
 	if code, data := f.call("GET", "/api/jobs/ffffffffffffffff", nil); code != 404 || pinned.Check(pinned.Error, data) != nil {
 		t.Errorf("GET unknown job: %d %s", code, data)
 	}
-	for _, c := range "0123456789abcdef" {
-		if code, _ := f.call("GET", "/api/jobs/"+string(c), nil); code == 409 {
-			errReply("error-job-ambiguous", 409, "GET", "/api/jobs/"+string(c), nil)
+	// Seventeen distinct hexadecimal IDs must share a first digit.
+	prefixes := map[string]bool{}
+	for range 17 {
+		prefix := f.submit(command("ambiguous-prefix")).ID[:1]
+		if prefixes[prefix] {
+			errReply("error-job-ambiguous", 409, "GET", "/api/jobs/"+prefix, nil)
 			break
 		}
+		prefixes[prefix] = true
 	}
 	errReply("error-submission-conflict", 409, "POST", "/api/jobs", keyed(command("other"), "run-1"))
 	errReply("error-submission-invalid", 400, "POST", "/api/jobs", keyed(command("x"), "bad key!"))

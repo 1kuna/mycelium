@@ -370,20 +370,6 @@ func (s *server) receiver(w http.ResponseWriter, r *http.Request) {
 	reply(w, map[string]string{"project": project, "name": name, "canary": "delivered"})
 }
 
-// ---- files --------------------------------------------------------------
-
-func validSHA(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, c := range s {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 // ---- workers ------------------------------------------------------------
 
 func (s *server) checkin(w http.ResponseWriter, r *http.Request) {

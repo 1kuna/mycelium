@@ -100,15 +100,6 @@ func Check(kind Kind, body []byte) error {
 	return nil
 }
 
-// CheckValue marshals v and checks it.
-func CheckValue(kind Kind, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return Check(kind, data)
-}
-
 //go:embed examples/*.json
 var examples embed.FS
 

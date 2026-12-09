@@ -28,12 +28,11 @@ import (
 //
 // The store has no size of its own: the disk floor is its only limit.
 type Store struct {
-	root    string
-	floor   uint64 // 0 = the volume's measured Floor
-	sweeper contract.Sweeper
-	stored  func(contract.FileRef)
-	reused  func(context.Context, contract.FileRef) (bool, error)
-	disk    func(string) (free, total uint64, err error)
+	root   string
+	floor  uint64 // 0 = the volume's measured Floor
+	stored func(contract.FileRef)
+	reused func(context.Context, contract.FileRef) (bool, error)
+	disk   func(string) (free, total uint64, err error)
 
 	mu      sync.Mutex // placement and removal of blobs; the writer table
 	writers map[string]*writer
@@ -42,11 +41,6 @@ type Store struct {
 
 // StoreOption configures OpenStore.
 type StoreOption func(*Store)
-
-// WithSweeper lets a refused write ask the machine's disk sweep for room
-// before refusing: on a machine that is also a worker, the one disk rule frees
-// rebuildable caches for the store like for any other demand.
-func WithSweeper(s contract.Sweeper) StoreOption { return func(st *Store) { st.sweeper = s } }
 
 // OnStored is called after new bytes are placed (never for bytes already
 // present), outside every lock, so the queue's file index can record the
@@ -141,14 +135,14 @@ func (s *Store) Open(ctx context.Context, ref contract.FileRef) (io.ReadCloser, 
 
 // Put stores bytes from r, verifying size and SHA-256 before they become
 // visible. Bytes already stored are not written again.
-func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) error {
+func (s *Store) Put(_ context.Context, r io.Reader, ref contract.FileRef) error {
 	if !validRef(ref) {
 		return ErrIntegrity
 	}
 	if ok, err := s.present(ref.SHA256, ref.SizeBytes); err != nil || ok {
 		return err
 	}
-	if err := s.admit(ctx, ref.SizeBytes); err != nil {
+	if err := s.admit(ref.SizeBytes); err != nil {
 		return err
 	}
 	tmp := filepath.Join(s.root, "tmp", randomName())
@@ -215,10 +209,9 @@ func (s *Store) placeLocked(ref contract.FileRef, path string) (bool, error) {
 
 // ---- Capacity -------------------------------------------------------------
 
-// admit refuses a write that would take the volume below its floor, after
-// asking the machine's disk sweep for the room when there is one. Open
-// uploads count for the bytes they have yet to write.
-func (s *Store) admit(ctx context.Context, size int64) error {
+// admit refuses a write that would take the volume below its floor.
+// Open uploads count for the bytes they have yet to write.
+func (s *Store) admit(size int64) error {
 	s.admitMu.Lock()
 	defer s.admitMu.Unlock()
 	need := uint64(size) + s.reserved()
@@ -228,16 +221,6 @@ func (s *Store) admit(ctx context.Context, size int64) error {
 	}
 	if above >= need {
 		return nil
-	}
-	if s.sweeper != nil {
-		if err := s.sweeper.Need(ctx, s.root, need); err == nil {
-			if above, err = s.above(); err != nil {
-				return err
-			}
-			if above >= need {
-				return nil
-			}
-		}
 	}
 	return &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStoreCapacity,
 		Message: "the file store needs " + sizeText(need) + " and has " + sizeText(above) + " above the disk floor"}
@@ -317,14 +300,14 @@ func (s *Store) clearUpload(sha string) {
 
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
-func (s *Store) createUpload(ctx context.Context, ref contract.FileRef) error {
+func (s *Store) createUpload(ref contract.FileRef) error {
 	if st, err := s.readUpload(ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
 			return errUploadConflict
 		}
 		return nil
 	}
-	if err := s.admit(ctx, ref.SizeBytes); err != nil {
+	if err := s.admit(ref.SizeBytes); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(s.uploadPath(ref.SHA256), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

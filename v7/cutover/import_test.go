@@ -51,6 +51,34 @@ func oneVariant(contract.Spec, *contract.Extension) ([]contract.Variant, error) 
 	return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}}}, nil
 }
 
+func planStarts(t *testing.T, q *core.Queue, machine string, clock *contract.FakeClock) []contract.Directive {
+	t.Helper()
+	ctx := t.Context()
+	const gib = 1 << 30
+	checkin := contract.Checkin{
+		Machine: machine, Session: "s",
+		Inventory: &contract.Inventory{
+			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}},
+			Fingerprint: "hw1",
+		},
+		Sample: contract.Sample{At: clock.Now(), FreeCPUs: 4, Pools: []contract.Pool{
+			{Name: "ram", CapacityBytes: 16 * gib, FreeBytes: 12 * gib, ReserveBytes: 4 * gib},
+		}},
+	}
+	if _, err := q.Checkin(ctx, checkin); err != nil {
+		t.Fatal(err)
+	}
+	q.Tick(ctx)
+	checkin.Inventory = nil
+	reply, err := q.Checkin(ctx, checkin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.DeleteFunc(reply.Directives, func(d contract.Directive) bool {
+		return d.Action != contract.ActStart
+	})
+}
+
 func TestImportKeepsEverything(t *testing.T) {
 	clock := contract.NewFakeClock(importAt)
 	db := filepath.Join(t.TempDir(), "queue.db")
@@ -197,18 +225,16 @@ func TestImportKeepsEverything(t *testing.T) {
 	if _, err := q.SetHostOff(ctx, contract.HostOff{Machine: "gpu-box", Off: false}); err != nil {
 		t.Fatal(err)
 	}
-	inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, Fingerprint: "hw1"}
-	q.Checkin(ctx, contract.Checkin{Machine: "gpu-box", Session: "s", Inventory: &inv})
-	q.Tick(ctx)
-	reply, err := q.Checkin(ctx, contract.Checkin{Machine: "gpu-box", Session: "s"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, d := range reply.Directives {
-		if d.Ref.Job == "queued01" && (d.Ref.Attempt != 4 || d.Launch.Resume == nil || d.Launch.Resume.Generation != 7) {
+	for _, d := range planStarts(t, q, "gpu-box", clock) {
+		if d.Ref.Job != "queued01" {
+			continue
+		}
+		if d.Ref.Attempt != 4 || d.Launch == nil || d.Launch.Resume == nil || d.Launch.Resume.Generation != 7 {
 			t.Fatalf("resume directive %+v", d)
 		}
+		return
 	}
+	t.Fatal("the imported checkpoint job never started")
 }
 
 func splitLines(b []byte) [][]byte {
@@ -452,21 +478,15 @@ func TestImportCarriesGroupedChildPieces(t *testing.T) {
 	if b, _ := q.Job(ctx, one.FanOut.Children[1]); b.State != contract.StateSucceeded || b.Batch == nil || b.Batch.Pieces[0].Key != "b" || b.OutputRefs["o"].SHA256 != strings.Repeat("d", 64) {
 		t.Fatalf("piece b %s %+v %v", b.State, b.Batch, b.OutputRefs)
 	}
-	inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, Fingerprint: "hw1"}
-	q.Checkin(ctx, contract.Checkin{Machine: "box", Session: "s", Inventory: &inv})
-	q.Tick(ctx)
-	reply, err := q.Checkin(ctx, contract.Checkin{Machine: "box", Session: "s"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	starts := planStarts(t, q, "box", clock)
 	var started *contract.AttemptRef
-	for _, d := range reply.Directives {
+	for _, d := range starts {
 		if d.Ref.Job == "piecec01" {
 			started = &d.Ref
 		}
 	}
 	if started == nil {
-		t.Fatalf("piece c never started: %+v", reply.Directives)
+		t.Fatalf("piece c never started: %+v", starts)
 	}
 	zero := 0
 	var cOut contract.FileRef
@@ -598,16 +618,9 @@ func TestImportedPiecesOfAPausedFanOutStayPaused(t *testing.T) {
 			t.Fatalf("piece %s is %s, want paused", id, c.State)
 		}
 	}
-	inv := contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, Fingerprint: "hw1"}
 	granted := map[string]bool{}
 	round := func() {
-		q.Checkin(ctx, contract.Checkin{Machine: "box", Session: "s", Inventory: &inv})
-		q.Tick(ctx)
-		reply, err := q.Checkin(ctx, contract.Checkin{Machine: "box", Session: "s"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, d := range reply.Directives {
+		for _, d := range planStarts(t, q, "box", clock) {
 			granted[d.Ref.Job] = true
 		}
 	}

@@ -218,7 +218,9 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if path := private.Env["MYCE_MODEL_TINY"]; !strings.HasPrefix(path, attempt+string(filepath.Separator)) ||
+	path := private.Env["MYCE_MODEL_TINY"]
+	rel, err := filepath.Rel(attempt, path)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." ||
 		readEnvFile(t, private.Env, "MYCE_MODEL_TINY", "config.json") != config {
 		t.Fatalf("ephemeral model was not staged in the attempt: %q", path)
 	}
