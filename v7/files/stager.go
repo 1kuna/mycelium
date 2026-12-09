@@ -37,8 +37,9 @@ type Stager struct {
 	sweep contract.Sweeper
 	hub   hub
 
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	staging sync.RWMutex
+	mu      sync.Mutex
+	locks   map[string]*sync.Mutex
 }
 
 // StagerOption configures NewStager.
@@ -67,7 +68,6 @@ func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweepe
 	for _, o := range opts {
 		o(st)
 	}
-	os.RemoveAll(filepath.Join(cacheRoot, "tmp")) // half-built entries of a previous process
 	for _, d := range []string{"files", "trees", "uses", "tmp"} {
 		os.MkdirAll(filepath.Join(cacheRoot, d), 0o755)
 	}
@@ -82,6 +82,8 @@ func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweepe
 // change its copy), and each shared input and model snapshot verified in the
 // cache and named in Env.
 func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (contract.Staged, error) {
+	s.staging.RLock()
+	defer s.staging.RUnlock()
 	if l.WorkerData == contract.WorkerDataEphemeral {
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
@@ -99,7 +101,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		return out, err
 	}
 	if l.Source != nil {
-		path, n, err := s.file(ctx, *l.Source, s.fromQueue(ctx, *l.Source))
+		path, n, err := s.file(ctx, *l.Source, dir, s.fromQueue(ctx, *l.Source))
 		out.Bytes += n
 		if err != nil {
 			return out, err
@@ -117,7 +119,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		if !cleanName(dest) || workerOwned(dest) || !validRef(ref) {
 			return out, fail("input_staging", "invalid", "", errors.New("input names are clean relative paths"))
 		}
-		path, n, err := s.file(ctx, ref, s.fromQueue(ctx, ref))
+		path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
 		out.Bytes += n
 		if err != nil {
 			return out, err
@@ -214,15 +216,9 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		if !validRef(ref) {
 			return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
 		}
-		if err := s.use(key, dir); err != nil {
-			return "", 0, err
-		}
-		return s.file(ctx, ref, s.fetchInput(ctx, in.NAS, ref))
+		return s.file(ctx, ref, dir, s.fetchInput(ctx, in.NAS, ref))
 	}
-	if err := s.use(key, dir); err != nil {
-		return "", 0, err
-	}
-	return s.tree(ctx, key, bytes, build)
+	return s.tree(ctx, key, dir, bytes, build)
 }
 
 // fetchInput writes one verified file from the NAS, or from the queue
@@ -312,7 +308,7 @@ func manifestBytes(m contract.FileManifest) uint64 {
 
 // ---- Entries ----------------------------------------------------------------
 
-func (s *Stager) lock(key string) func() {
+func (s *Stager) keyLock(key string) *sync.Mutex {
 	s.mu.Lock()
 	l := s.locks[key]
 	if l == nil {
@@ -320,8 +316,7 @@ func (s *Stager) lock(key string) func() {
 		s.locks[key] = l
 	}
 	s.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return l
 }
 
 // need asks the sweep for room on path's volume.
@@ -336,9 +331,14 @@ func (s *Stager) need(ctx context.Context, path string, bytes uint64) error {
 }
 
 // file returns the cached file for ref, fetching it on a miss.
-func (s *Stager) file(ctx context.Context, ref contract.FileRef, fetch func(string) error) (string, uint64, error) {
+func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fetch func(string) error) (string, uint64, error) {
 	key := contract.FileKey(ref)
-	defer s.lock(key)()
+	lock := s.keyLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := s.use(key, dir); err != nil {
+		return "", 0, err
+	}
 	path := filepath.Join(s.root, key)
 	if info, err := os.Stat(path); err == nil && info.Size() == ref.SizeBytes {
 		touch(path)
@@ -347,8 +347,12 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, fetch func(stri
 	if err := s.need(ctx, s.root, uint64(ref.SizeBytes)); err != nil {
 		return "", 0, err
 	}
-	tmp := filepath.Join(s.root, "tmp", randomName())
-	defer os.Remove(tmp)
+	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
+	if err != nil {
+		return "", 0, err
+	}
+	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
+	tmp := filepath.Join(work, "data")
 	if err := fetch(tmp); err != nil {
 		return "", 0, err
 	}
@@ -364,8 +368,13 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, fetch func(stri
 // tree returns the cached tree for key, building it on a miss. bytes is
 // the room asked of the sweep first; a build that learns its size later asks
 // itself.
-func (s *Stager) tree(ctx context.Context, key string, bytes uint64, build func(string) (uint64, error)) (string, uint64, error) {
-	defer s.lock(key)()
+func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(string) (uint64, error)) (string, uint64, error) {
+	lock := s.keyLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := s.use(key, dir); err != nil {
+		return "", 0, err
+	}
 	path := filepath.Join(s.root, key)
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		touch(path)
@@ -374,8 +383,12 @@ func (s *Stager) tree(ctx context.Context, key string, bytes uint64, build func(
 	if err := s.need(ctx, s.root, bytes); err != nil {
 		return "", 0, err
 	}
-	tmp := filepath.Join(s.root, "tmp", randomName())
-	defer os.RemoveAll(tmp)
+	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "tree-")
+	if err != nil {
+		return "", 0, err
+	}
+	defer os.RemoveAll(work)
+	tmp := filepath.Join(work, "data")
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return "", 0, err
 	}
@@ -393,6 +406,24 @@ func (s *Stager) tree(ctx context.Context, key string, bytes uint64, build func(
 		return "", 0, err
 	}
 	return path, n, nil
+}
+
+// PruneStaging retries cleanup after a failed removal or a previous worker
+// exit. Cache readers only see published entries outside tmp.
+func (s *Stager) PruneStaging() error {
+	if !s.staging.TryLock() {
+		return nil
+	}
+	defer s.staging.Unlock()
+	root := filepath.Join(s.root, "tmp")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		err = errors.Join(err, os.RemoveAll(filepath.Join(root, entry.Name())))
+	}
+	return err
 }
 
 func touch(path string) {
@@ -413,22 +444,31 @@ func (s *Stager) use(key, dir string) error {
 	if err := os.MkdirAll(s.usesDir(key), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.usesDir(key), sha256Hex([]byte(abs))[:16]), []byte(abs), 0o644)
+	return writeAtomic(filepath.Join(s.usesDir(key), sha256Hex([]byte(abs))[:16]), []byte(abs))
 }
 
 // inUse reports whether an attempt folder that read key still exists,
 // dropping the records of folders that are gone.
 func (s *Stager) inUse(key string) bool {
-	records, _ := os.ReadDir(s.usesDir(key))
+	records, err := os.ReadDir(s.usesDir(key))
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
 	used := false
 	for _, r := range records {
 		p := filepath.Join(s.usesDir(key), r.Name())
+		if strings.HasPrefix(r.Name(), ".myce-") && strings.HasSuffix(r.Name(), ".tmp") {
+			_ = os.Remove(p) // atomic use record interrupted before publication
+			continue
+		}
 		dir, err := os.ReadFile(p)
-		if err == nil {
-			if _, err := os.Stat(string(dir)); err == nil {
-				used = true
-				continue
-			}
+		if err != nil || !filepath.IsAbs(string(dir)) {
+			used = true
+			continue
+		}
+		if _, err := os.Stat(string(dir)); !errors.Is(err, os.ErrNotExist) {
+			used = true
+			continue
 		}
 		os.Remove(p)
 	}
@@ -450,7 +490,13 @@ func (s *Stager) Entries() []contract.CacheEntry {
 			if item.IsDir() {
 				bytes = treeBytes(filepath.Join(s.root, key))
 			}
-			out = append(out, contract.CacheEntry{Key: key, Volume: s.root, Bytes: bytes, InUse: s.inUse(key), LastUsed: info.ModTime()})
+			lock := s.keyLock(key)
+			inUse := true
+			if lock.TryLock() {
+				inUse = s.inUse(key)
+				lock.Unlock()
+			}
+			out = append(out, contract.CacheEntry{Key: key, Volume: s.root, Bytes: bytes, InUse: inUse, LastUsed: info.ModTime()})
 		}
 	}
 	return out
@@ -462,7 +508,11 @@ func (s *Stager) Remove(_ context.Context, key string) error {
 	if kind != "files" && kind != "trees" || !validSHA(name) {
 		return errors.New("not a cache entry")
 	}
-	defer s.lock(key)()
+	lock := s.keyLock(key)
+	if !lock.TryLock() {
+		return errors.New("cache entry is in use")
+	}
+	defer lock.Unlock()
 	if s.inUse(key) {
 		return errors.New("cache entry is in use")
 	}
@@ -475,8 +525,13 @@ func (s *Stager) Remove(_ context.Context, key string) error {
 // Cached lists the entry keys this machine holds (contract.Checkin.Cached).
 func (s *Stager) Cached() []string {
 	var keys []string
-	for _, e := range s.Entries() {
-		keys = append(keys, e.Key)
+	for _, kind := range []string{"files", "trees"} {
+		items, _ := os.ReadDir(filepath.Join(s.root, kind))
+		for _, item := range items {
+			if validSHA(item.Name()) {
+				keys = append(keys, kind+"/"+item.Name())
+			}
+		}
 	}
 	return keys
 }

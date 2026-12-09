@@ -166,7 +166,8 @@ type Transfer interface {
 // machine's verified cache when present.
 type Stager interface {
 	Stage(ctx context.Context, l Launch, dir string) (Staged, error)
-	Cached() []string // input cache keys present (Checkin.Cached)
+	PruneStaging() error // remove abandoned cache staging when no staging is active
+	Cached() []string    // input cache keys present (Checkin.Cached)
 }
 
 // Staged is what staging gave one attempt.
@@ -312,8 +313,10 @@ const (
 // runs derived qualification. A build charges the cores, memory and disk
 // it is measured to use; device setup holds only its card.
 type Environments interface {
-	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release(Activation.Key)
-	Release(key string)
+	Prepare(ctx context.Context, r EnvRequest) (Activation, error) // held until Release of its main and sidecar keys
+	Release(keys ...string)
+	HoldRecovered() func() // protect paths a recovered attempt may still open
+	PruneRetired(ctx context.Context) error
 	Ready(inv Inventory) []string // keys present, and checks passed on inv's current fingerprints
 	Evictable
 }
@@ -344,8 +347,9 @@ type Activation struct {
 	Build time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
-	Command  []string
-	Sidecars []Sidecar
+	Command     []string
+	Sidecars    []Sidecar
+	SidecarKeys []string // cache holds acquired for this Prepare
 }
 
 // AdviceFunc answers POST /api/resolve and POST /api/portability from the

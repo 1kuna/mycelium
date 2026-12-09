@@ -160,6 +160,16 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	sampling, stopSampling := context.WithCancel(ctx)
 	defer stopSampling()
+	maintenance, stopMaintenance := context.WithCancel(ctx)
+	maintained := make(chan struct{})
+	go func() {
+		defer close(maintained)
+		w.maintainDisk(maintenance)
+	}()
+	defer func() {
+		stopMaintenance()
+		<-maintained
+	}()
 	// Send recovered custody even if the first device memory reading blocks.
 	// The queue withholds new placements until it sees the RAM pool.
 	go w.sampleLoop(sampling)
@@ -186,6 +196,35 @@ func (w *worker) run(ctx context.Context) error {
 			case w.sampleWake <- struct{}{}:
 			default:
 			}
+		}
+	}
+}
+
+// Revisit the floor even on an idle worker: programs outside Mycelium can
+// use the same disk. The hourly pass also retries deferred migration
+// cleanup without putting disk walks on the check-in path.
+func (w *worker) maintainDisk(ctx context.Context) {
+	if !w.awaitBound(ctx) {
+		return
+	}
+	for ctx.Err() == nil {
+		if err := w.cfg.Stager.PruneStaging(); err != nil && ctx.Err() == nil {
+			log.Printf("worker: abandoned staging: %v", err)
+		}
+		if err := w.cfg.Envs.PruneRetired(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("worker: retired environments: %v", err)
+		}
+		for _, root := range []string{w.cfg.Node.StateRoot, w.cfg.Node.CacheRoot} {
+			if root == "" {
+				continue
+			}
+			if err := w.cfg.Sweeper.Need(ctx, root, 0); err != nil && ctx.Err() == nil {
+				log.Printf("worker: disk floor: %v", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-w.clock.After(time.Hour):
 		}
 	}
 }

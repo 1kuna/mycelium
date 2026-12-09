@@ -109,19 +109,19 @@ func writeAtomic(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-// sweepAttempts removes the attempt folders no custody record names: those
-// kept after a lost exit (keepFiles). What it can't remove waits for the
-// next start.
-func sweepAttempts(stateRoot string, recs []record) {
+// reportOrphans keeps the recovery evidence when there is no custody to
+// prove which, if any, of these files reached the queue.
+func (w *worker) reportOrphans(recs []record) {
+	stateRoot := w.cfg.Node.StateRoot
 	named := map[string]bool{}
 	for _, r := range recs {
 		named[r.Dirs.Root] = true
 	}
 	entries, _ := os.ReadDir(attemptsDir(stateRoot))
 	for _, e := range entries {
-		if root := filepath.Join(attemptsDir(stateRoot), e.Name()); !named[root] {
-			if err := os.RemoveAll(root); err != nil {
-				log.Printf("worker: sweep %s: %v", e.Name(), err)
+		if root := filepath.Join(attemptsDir(stateRoot), e.Name()); !named[root] && e.IsDir() {
+			if err := w.preserveAttempt(root, "missing attempt custody"); err != nil {
+				log.Printf("worker: preserved %s; receipt: %v", root, err)
 			}
 		}
 	}
@@ -153,7 +153,7 @@ func readRecords(stateRoot string) ([]record, error) {
 
 // recover adopts what a previous worker process left. A record with a
 // settled result is delivered; a record with a live tree is adopted and
-// reported with previous_session; a tree Adopt can't take is cleaned.
+// reported with previous_session; a tree Adopt can't take is preserved.
 // A record without custody is a launch whose job never ran (the runtime
 // holds every job process until its custody is written): it was granted,
 // staging or preparing its environment when the last process ended, so it
@@ -167,7 +167,13 @@ func (w *worker) recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	sweepAttempts(w.cfg.Node.StateRoot, recs)
+	w.reportOrphans(recs)
+	holds := map[contract.AttemptRef]func(){}
+	for _, rec := range recs {
+		if rec.Custody != nil && rec.Result == nil {
+			holds[rec.Ref] = w.cfg.Envs.HoldRecovered()
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, rec := range recs {
@@ -220,11 +226,8 @@ func (w *worker) recover(ctx context.Context) error {
 			}
 		}
 		if rec.Result == nil && proc == nil {
-			if err := os.RemoveAll(rec.Dirs.Root); err != nil {
-				return err
-			}
-			if err := removeRecord(w.cfg.Node.StateRoot, rec.Ref); err != nil {
-				return err
+			if err := w.preserveAttempt(rec.Dirs.Root, "tree could not be adopted; custody retained"); err != nil {
+				log.Printf("worker: preserved %s; receipt: %v", rec.Dirs.Root, err)
 			}
 			continue
 		}
@@ -260,7 +263,12 @@ func (w *worker) recover(ctx context.Context) error {
 		}
 		w.attempts[rec.Ref] = a
 		w.wg.Add(1)
-		go w.life(a)
+		go func() {
+			if release := holds[rec.Ref]; release != nil {
+				defer release()
+			}
+			w.life(a)
+		}()
 	}
 	return nil
 }

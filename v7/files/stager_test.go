@@ -141,6 +141,9 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(s.root, "files", launch.Inputs["cfg.json"].SHA256)); string(b) != "{}" {
 		t.Fatal("a job's write reached the cache")
 	}
+	if err := s.Remove(ctx, contract.FileKey(*launch.Source)); err == nil {
+		t.Fatal("eviction took a source still held by an attempt")
+	}
 	writeFile(t, work+"/data/out.csv", []byte("result"))
 	out, err := Collect(work, map[string]string{"data/": ""})
 	if err != nil || len(out) != 1 || out[0] != "data/out.csv" {
@@ -150,6 +153,26 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	expired := contract.Launch{Inputs: contract.FileManifest{"x": refOf([]byte("never stored"))}}
 	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, expired, t.TempDir()); return err }()); cause.Class != "not_found" {
 		t.Fatalf("missing upload: %+v", cause)
+	}
+	staging := filepath.Join(s.root, "tmp")
+	if entries, err := os.ReadDir(staging); err != nil || len(entries) != 0 {
+		t.Fatalf("failed transfer left staging: %v, %v", entries, err)
+	}
+	leftover := filepath.Join(staging, "abandoned.myce-part")
+	writeFile(t, leftover, []byte("partial"))
+	s.staging.RLock()
+	if err := s.PruneStaging(); err != nil {
+		t.Fatal(err)
+	}
+	s.staging.RUnlock()
+	if _, err := os.Stat(leftover); err != nil {
+		t.Fatal("prune disturbed active staging", err)
+	}
+	if err := s.PruneStaging(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Fatal("abandoned staging was retained", err)
 	}
 }
 

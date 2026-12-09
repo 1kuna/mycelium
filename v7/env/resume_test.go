@@ -238,6 +238,48 @@ func TestFailedBuildStartsCleanAndLeftoversAreSweepable(t *testing.T) {
 	}
 }
 
+func TestRetiredEnvironmentPruningWaitsForCustody(t *testing.T) {
+	c := New(t.TempDir(), nil, &stepRunner{}).(*Cache)
+	key := RecipeKey(uvRecipe(t).Recipe)
+	retired := filepath.Join(c.root, retiredEnvsDir)
+	ready := filepath.Join(retired, key)
+	partial := filepath.Join(retired, ".build-"+key)
+	uncertain := filepath.Join(retired, ".build-"+strings.Repeat("a", 64))
+	current := c.envDir(key)
+	for _, dir := range []string{ready, partial, uncertain, current} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(uncertain, stepFile), []byte("unreadable custody"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	release := c.HoldRecovered()
+	if err := c.PruneRetired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ready); err != nil {
+		t.Fatal("retired environment still held by recovered attempt", err)
+	}
+	if err := c.Remove(t.Context(), key); err == nil {
+		t.Fatal("current environment evicted while recovered attempt held it")
+	}
+	release()
+	if err := c.PruneRetired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{ready, partial} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("retired folder %s remains: %v", dir, err)
+		}
+	}
+	for _, dir := range []string{uncertain, current} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("retained folder %s missing: %v", dir, err)
+		}
+	}
+}
+
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
