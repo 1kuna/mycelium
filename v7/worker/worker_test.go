@@ -424,6 +424,87 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	}
 }
 
+// A worker restart (an upgrade's re-exec) in any phase of a launch keeps
+// the attempt (#2932: two attempts preparing their environment ended with
+// "worker restart" when the worker upgraded). Granted, staging or preparing,
+// the next process launches it again under the same attempt and reports it
+// with previous_session; one inside Runner.Start holds the re-exec until its
+// tree's custody and go-ahead are through, and the next process adopts it.
+func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
+	env := func(l *contract.Launch) { l.Variant.Environment = &contract.EnvironmentRecipe{} }
+	for _, c := range []struct {
+		phase string
+		stall func(h *harness) // returns once the launch is in its phase
+	}{
+		{"granted", func(h *harness) {
+			// The start directive's custody record, before the launch moved.
+			l := *start(ref1).Launch
+			rec := record{Ref: ref1, Session: h.w.session, Launch: l, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
+			if err := writeRecord(h.root, rec); err != nil {
+				h.t.Fatal(err)
+			}
+		}},
+		{"staging", func(h *harness) {
+			entered := make(chan struct{}, 1)
+			h.w.cfg.Stager = stalledStager{entered: entered}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			<-entered
+		}},
+		{"preparing", func(h *harness) {
+			entered := make(chan struct{}, 1)
+			h.w.cfg.Envs = stalledEnvs{entered: entered}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, env)}})
+			h.cycle()
+			<-entered
+		}},
+		{"starting", func(h *harness) {
+			h.runner.recorded, h.runner.proceed = make(chan struct{}), make(chan struct{})
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			<-h.runner.recorded
+			h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { return nil }
+			upgraded := make(chan struct{})
+			go func() {
+				h.w.upgrade(h.ctx, &contract.ReleaseTarget{Version: "v7-next"})
+				close(upgraded)
+			}()
+			select {
+			case <-upgraded:
+				close(h.runner.proceed)
+				h.t.Fatal("the re-exec went ahead while a start was between its custody record and the go-ahead")
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(h.runner.proceed)
+			<-upgraded
+			h.runner.recorded = nil
+			h.runner.adopt[ref1] = h.runner.proc(0)
+		}},
+	} {
+		t.Run(c.phase, func(t *testing.T) {
+			h := newHarness(t)
+			h.cycle()
+			old := h.w.session
+			c.stall(h)
+			h.restart()
+			h.cycle()
+			if last := h.api.last(); last.PreviousSession != old {
+				t.Fatalf("previous_session %q, want %q", last.PreviousSession, old)
+			}
+			if _, ok := h.report(ref1); !ok {
+				t.Fatalf("the restarted worker dropped the %s attempt", c.phase)
+			}
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			if n := h.runner.count(); n != 1 {
+				t.Fatalf("started %d times", n)
+			}
+			if recs, err := readRecords(h.root); err != nil || len(recs) != 1 || recs[0].Custody == nil {
+				t.Fatalf("custody after the relaunch: %+v %v", recs, err)
+			}
+		})
+	}
+}
+
 // A resumable attempt that exits while its worker is down, or after the
 // restart but before the first check-in rebinds it, still publishes its
 // final save, then its result, once the queue holds it under the new session.

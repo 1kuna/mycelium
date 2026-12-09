@@ -63,10 +63,25 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			if a.Machine != c.Machine || a.Session == c.Session {
 				continue
 			}
-			// A restarted worker: rebind what it adopted, the rest is gone.
-			if _, ok := reported[id]; ok && m.succeeds(c.PreviousSession) && m.succeeds(a.Session) && a.EndedAt == nil {
-				w.attempt(id).Session = c.Session
-				continue
+			// A restarted worker: rebind what it adopted or still launches.
+			// A grant no report ever named may not have reached the last
+			// process (granted while it re-executed): rebind it and send its
+			// start again. The worker de-duplicates by AttemptRef, and a launch
+			// its predecessor began is in custody and reported (#2932).
+			// The rest is gone.
+			if m.succeeds(c.PreviousSession) && m.succeeds(a.Session) && a.EndedAt == nil {
+				if _, ok := reported[id]; ok {
+					w.attempt(id).Session = c.Session
+					continue
+				}
+				if !a.Reported && a.Stop == nil {
+					wa := w.attempt(id)
+					wa.Session = c.Session
+					if d := q.unreported(w, wa); d != nil {
+						reply.Directives = append(reply.Directives, *d)
+					}
+					continue
+				}
 			}
 			q.gone(w, w.attempt(id), &contract.Cause{Operation: "worker", Class: "restart"}, true)
 		}

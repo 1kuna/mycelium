@@ -1199,6 +1199,39 @@ func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
 	}
 }
 
+// #2932: a grant committed while its worker re-executed for an upgrade
+// never reached the old process. The successor's first check-in rebinds it
+// and carries its start again; the attempt runs to success without a fault.
+func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("granted"))
+	e.checkin("m1", "s1")
+	e.tick() // granted under s1 while its process re-executes
+	got := e.job(j.ID)
+	if got.Attempt != 1 || got.Session != "s1" {
+		t.Fatalf("not granted to the old session: attempt %d session %s", got.Attempt, got.Session)
+	}
+	r := contract.AttemptRef{Job: j.ID, Attempt: 1}
+	inv := inventory
+	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv})
+	if err != nil || len(reply.Stale) != 0 {
+		t.Fatalf("successor: %+v %v", reply, err)
+	}
+	if d := find(reply, contract.ActStart); d == nil || d.Ref != r || d.Launch == nil {
+		t.Fatalf("the unseen grant's start was not sent again: %+v", reply.Directives)
+	}
+	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != 1 || got.Session != "s2" {
+		t.Fatalf("after the restart: %s attempt %d session %s", got.State, got.Attempt, got.Session)
+	}
+	e.checkin("m1", "s2", running(r))
+	if err := e.complete("m1", "s2", r, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != 1 {
+		t.Fatalf("%s attempt %d", got.State, got.Attempt)
+	}
+}
+
 // An active fan-out parent holds its finished pieces' outputs: a piece that
 // finished longer than retention ago still reaches the parent's result.
 func TestActiveParentHoldsFinishedPieceOutputs(t *testing.T) {

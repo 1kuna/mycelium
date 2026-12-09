@@ -254,6 +254,9 @@ type fakeRunner struct {
 	adoptFrom int64
 	// waiting: main hasn't begun when the tree starts (sidecars not ready)
 	waiting bool
+	// recorded, when set, is signalled once a start's custody is on disk;
+	// the start then waits for proceed.
+	recorded, proceed chan struct{}
 }
 
 func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {
@@ -267,6 +270,10 @@ func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 		if err := s.Record(p.Custody()); err != nil {
 			return nil, err
 		}
+	}
+	if r.recorded != nil {
+		r.recorded <- struct{}{}
+		<-r.proceed
 	}
 	// As the runtime does, the job runs only with its custody on disk.
 	if recs, _ := readRecords(filepath.Dir(filepath.Dir(s.Dirs.Root))); !slicesContainsCustody(recs, s.Ref) {
@@ -389,6 +396,30 @@ func (fakeSweeper) Need(context.Context, string, uint64) error { return nil }
 func (fakeSweeper) SetNeeded(map[string]string)                {}
 
 type fakeSweeper struct{}
+
+// stalledEnvs and stalledStager hold the launch in their phase until the
+// worker process ends, signalling entered first.
+type stalledEnvs struct {
+	fakeEnvs
+	entered chan struct{}
+}
+
+func (e stalledEnvs) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+	e.entered <- struct{}{}
+	<-ctx.Done()
+	return contract.Activation{}, ctx.Err()
+}
+
+type stalledStager struct {
+	fakeStager
+	entered chan struct{}
+}
+
+func (s stalledStager) Stage(ctx context.Context, _ contract.Launch, _ string) (contract.Staged, error) {
+	s.entered <- struct{}{}
+	<-ctx.Done()
+	return contract.Staged{}, ctx.Err()
+}
 
 type fakeStager struct{ err error }
 

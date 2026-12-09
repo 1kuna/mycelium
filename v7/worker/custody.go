@@ -152,13 +152,15 @@ func readRecords(stateRoot string) ([]record, error) {
 
 // recover adopts what a previous worker process left. A record with a
 // settled result is delivered; a record with a live tree is adopted and
-// reported with previous_session; everything else (a tree that is gone, a
-// launch whose job never ran) is cleaned. A record without custody is a
-// launch whose job never ran: the runtime holds every job process until its
-// custody is written. Nothing here kills a tree: one Adopt refuses is one
-// this worker does not own. Records keep the session the queue holds them
-// under until a check-in rebinds them, so a second restart before that
-// still names it.
+// reported with previous_session; a tree Adopt can't take is cleaned.
+// A record without custody is a launch whose job never ran (the runtime
+// holds every job process until its custody is written): it was granted,
+// staging or preparing its environment when the last process ended, so it
+// launches again from the start under the same attempt and is reported with
+// previous_session like an adopted one (#2932). Nothing here kills a tree:
+// one Adopt refuses is one this worker does not own. Records keep the
+// session the queue holds them under until a check-in rebinds them, so a
+// second restart before that still names it.
 func (w *worker) recover(ctx context.Context) error {
 	recs, err := readRecords(w.cfg.Node.StateRoot)
 	if err != nil {
@@ -168,9 +170,23 @@ func (w *worker) recover(ctx context.Context) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, rec := range recs {
+		if rec.Result == nil && rec.Custody == nil {
+			// Its partial staging goes: the launch stages again into an empty
+			// folder, and the environment cache carries on a stopped build.
+			if err := os.RemoveAll(rec.Dirs.Root); err != nil {
+				return err
+			}
+			rec.EnvKey = ""
+			w.prevSession = rec.Session
+			a := w.newAttempt(rec.Launch, rec)
+			w.attempts[rec.Ref] = a
+			w.wg.Add(1)
+			go w.life(a)
+			continue
+		}
 		var proc contract.Process
 		var sp *spool
-		if rec.Result == nil && rec.Custody != nil {
+		if rec.Result == nil {
 			if sp, err = openSpool(rec.Dirs.Root); err == nil {
 				// The spool holds the tree's output up to where the last
 				// worker stopped reading; the rest is in the supervisor's log.
