@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -18,6 +19,44 @@ import (
 )
 
 var ref1 = contract.AttemptRef{Job: "job-1", Attempt: 1}
+
+type stallOneCheckin struct {
+	contract.WorkerAPI
+	calls int
+}
+
+func (api *stallOneCheckin) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	api.calls++
+	if api.calls == 2 {
+		<-ctx.Done()
+		return contract.CheckinReply{}, ctx.Err()
+	}
+	return api.WorkerAPI.Checkin(ctx, c)
+}
+
+func TestStalledCheckinLeavesTimeForAnotherHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		period := 5 * time.Second
+		h.api.push(contract.CheckinReply{Period: period})
+		api := &stallOneCheckin{WorkerAPI: h.api}
+		h.w.cfg.API = api
+		h.w.cycle(h.ctx)
+
+		ctx, stop := context.WithTimeout(h.ctx, 3*period)
+		defer stop()
+		h.w.cycle(ctx)
+		// The run loop waits one period between check-ins.
+		time.Sleep(period)
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("one stalled request consumed the machine's whole loss window: %v", err)
+		}
+		h.w.cycle(ctx)
+		if got := len(h.api.checkins); got != 2 {
+			t.Fatalf("delivered %d check-ins, want one before and one after the stall", got)
+		}
+	})
+}
 
 // A lost reply re-delivers start; duplicates are ignored; the attempt runs
 // once, and its accepted result carries its outputs.

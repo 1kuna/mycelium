@@ -39,6 +39,9 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return contract.CheckinReply{}, err
+	}
 	now := q.clock.Now()
 	m := q.machines[c.Machine]
 	if m == nil && c.Inventory == nil {
