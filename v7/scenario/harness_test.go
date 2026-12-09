@@ -295,27 +295,28 @@ func (k kind) inventory(id string) contract.Inventory {
 // machine is a worker double: it checks in, holds the attempts the queue
 // starts on it, and does what the test says with them.
 type machine struct {
-	f        *fleet
-	id       string
-	session  string
-	prev     string
-	k        kind
-	c        *client.Client
-	online   bool
-	sentInv  bool
-	path     []string // executables on its PATH
-	tools    []string // the asked tools it reported having
-	owner    *contract.OwnerPresence
-	ownerRAM uint64
-	reserve  uint64
-	ready    []string
-	cached   []string
-	refuse   *contract.Cause // set: refuse every new start with this cause
-	reply    contract.CheckinReply
-	mu       sync.Mutex
-	attempts map[contract.AttemptRef]*held
-	starts   int
-	sessions int
+	f           *fleet
+	id          string
+	session     string
+	prev        string
+	k           kind
+	c           *client.Client
+	online      bool
+	sentInv     bool
+	path        []string // executables on its PATH
+	tools       []string // the asked tools it reported having
+	owner       *contract.OwnerPresence
+	ownerRAM    uint64
+	reserve     uint64
+	ramPressure bool
+	ready       []string
+	cached      []string
+	refuse      *contract.Cause // set: refuse every new start with this cause
+	reply       contract.CheckinReply
+	mu          sync.Mutex
+	attempts    map[contract.AttemptRef]*held
+	starts      int
+	sessions    int
 }
 
 // held is one attempt on a machine double.
@@ -365,7 +366,8 @@ func (m *machine) sample() contract.Sample {
 	if m.owner != nil {
 		s.Owner = *m.owner
 	}
-	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used), ReserveBytes: m.reserve})
+	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
+		ReserveBytes: m.reserve, Pressure: m.ramPressure})
 	for _, d := range m.k.devices {
 		if !d.Unified {
 			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: d.MemoryBytes - min(d.MemoryBytes, cards[d.ID])})

@@ -307,22 +307,23 @@ type Snapshot struct {
 }
 
 type MachineView struct {
-	ID         string
-	Session    string
-	Version    string // the release the machine's worker last checked in with
-	Inventory  Inventory
-	Sample     Sample
-	Role       string            // node | services | interactive (MY-45, MY-62)
-	Fresh      bool              // a report arrived within its measured check-in allowance
-	Silent     bool              // past the allowance, not yet declared lost
-	Allowance  time.Duration     // measured check-in allowance: bounds waits on this machine's next report
-	Off        string            // non-empty: operator maintenance reason (whole host)
-	DevicesOff map[string]string // device ID -> reason
-	Lending    bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
-	Ready      []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
-	Cached     []string          // input cache keys present
-	Running    []RunningAttempt
-	Reserve    uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	ID          string
+	Session     string
+	Version     string // the release the machine's worker last checked in with
+	Inventory   Inventory
+	Sample      Sample
+	Role        string            // node | services | interactive (MY-45, MY-62)
+	Fresh       bool              // a report arrived within its measured check-in allowance
+	Silent      bool              // past the allowance, not yet declared lost
+	Allowance   time.Duration     // measured check-in allowance: bounds waits on this machine's next report
+	Off         string            // non-empty: operator maintenance reason (whole host)
+	DevicesOff  map[string]string // device ID -> reason
+	Lending     bool              // personal: lending switch on and owner away (or MY-72 "on lends fully")
+	Ready       []string          // prepared environment keys, qualified (ReadyKey) and failed (FailedKey) extension variant keys
+	Cached      []string          // input cache keys present
+	Running     []RunningAttempt
+	Reserve     uint64 // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	AwaitingRAM bool   // an immediate stop needs a newer memory reading
 }
 
 type RunningAttempt struct {
@@ -334,6 +335,7 @@ type RunningAttempt struct {
 	Cores     float64
 	Expected  map[string]uint64 // pool -> E at start
 	StartedAt time.Time
+	Launching bool // the worker has not reported a command start
 	Stopping  bool
 	StopAt    time.Time // when the stop began (zero unless Stopping)
 	Resumable bool

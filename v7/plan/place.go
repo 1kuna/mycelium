@@ -433,8 +433,7 @@ func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) time.Dur
 // already has a stop in progress.
 func (p *pass) stopForMemory() {
 	for _, m := range p.machines {
-		if m.block != nil && m.block.Code == contract.ReasonMachineSilent ||
-			!slices.ContainsFunc(m.v.Sample.Pools, contract.Pool.Short) {
+		if !m.shortRAM || m.v.AwaitingRAM || m.block != nil && m.block.Code == contract.ReasonMachineSilent {
 			continue
 		}
 		var on []*holder
@@ -443,7 +442,7 @@ func (p *pass) stopForMemory() {
 				on = nil
 				break
 			}
-			if h.a != nil {
+			if h.a != nil && !h.a.Launching {
 				on = append(on, h)
 			}
 		}

@@ -1424,6 +1424,10 @@ func TestJobSymlinksNeverLeadAWorkerReadOutside(t *testing.T) {
 // machine alive to the queue (#2928). They carry the last finished sample.
 func TestBlockedSampleKeepsCheckingIn(t *testing.T) {
 	h := newHarness(t)
+	firstGate := make(chan struct{})
+	h.prober.mu.Lock()
+	h.prober.gate = firstGate
+	h.prober.mu.Unlock()
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	done := make(chan error, 1)
@@ -1433,24 +1437,29 @@ func TestBlockedSampleKeepsCheckingIn(t *testing.T) {
 		defer h.api.mu.Unlock()
 		return slices.Clone(h.api.checkins)
 	}
-	waitFor := func(n int) {
+	waitFor := func(what string, ready func([]contract.Checkin) bool) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
-		for len(checkins()) < n {
+		for !ready(checkins()) {
 			if time.Now().After(deadline) {
-				t.Fatalf("check-ins stopped at %d while the sample was blocked; want %d", len(checkins()), n)
+				t.Fatalf("after %d check-ins: %s", len(checkins()), what)
 			}
 			h.clock.Advance(firstPeriod)
 			time.Sleep(time.Millisecond)
 		}
 	}
-	waitFor(1)
+	waitFor("check-ins continue while the first sample is blocked", func(c []contract.Checkin) bool { return len(c) >= 8 })
+	if c := h.api.last(); !c.Sample.At.IsZero() || len(c.Sample.Pools) != 0 {
+		t.Fatalf("blocked first sample reported RAM: %+v", c.Sample)
+	}
+	close(firstGate)
+	waitFor("first completed sample arrives", func(c []contract.Checkin) bool { return !c[len(c)-1].Sample.At.IsZero() })
 	gate := make(chan struct{})
 	h.prober.mu.Lock()
 	h.prober.gate = gate
 	h.prober.mu.Unlock()
 	n := len(checkins())
-	waitFor(n + 8) // more silent periods than the queue's loss allowance
+	waitFor("check-ins continue while a later sample is blocked", func(c []contract.Checkin) bool { return len(c) >= n+8 })
 	got := checkins()
 	if a, b := got[len(got)-2].Sample.At, got[len(got)-1].Sample.At; !a.Equal(b) || a.IsZero() {
 		t.Fatalf("check-ins carried samples at %v and %v; want the last finished one while the sampler is blocked", a, b)

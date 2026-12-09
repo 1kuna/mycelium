@@ -222,8 +222,11 @@ S is then:
   computed.
 - Card: `S = min(free − Σh, capacity − Σc)`.
 
-A job starts where E ≤ S on every pool it needs. A machine is too small for
-it when E > capacity − R − P on RAM, or E > capacity on a card.
+A job starts where RAM is not short and E ≤ S on every pool it needs. A
+pending grant waits for a RAM reading with room before the start is sent.
+After an immediate worker stop, placement waits for a later RAM reading.
+A machine is too small when E > capacity − R − P on RAM, or E > capacity
+on a card.
 
 S doesn't change while an attempt grows within its E: its footprint rises as
 its hold falls. So a sample a few seconds old admits the same jobs as a
@@ -239,7 +242,8 @@ and free less R alone.
 RAM is **short** when either:
 - free ≤ R; or
 - the OS reports memory pressure: macOS `warn` or `critical`, or Linux PSI
-  `full`. Both are already read in `v7/probe/host_*.go` for shared hosts.
+  `full` stalls since the prior reading, from the kernel's cumulative
+  counter.
 
 These are the only two lines, and neither is a statistic Mycelium learns.
 
@@ -249,8 +253,9 @@ While RAM is short:
   in any tier (MY-59). The stop's reason names the pool, footprint, E, free
   memory and reserve. An attempt whose reading failed isn't judged on that
   reading.
-- **The queue**, on each pass, moves one attempt in stop order, unless an
-  attempt on that machine is already stopping. Stop order is lowest tier
+- **The queue**, on each pass, moves one started attempt in stop order,
+  unless an attempt on that machine is already stopping. A grant awaiting
+  launch stays pending. Stop order is lowest tier
   first, then most over E, then resumable before non-resumable, then the
   newest. The move uses the move path with its save grace. This path
   protects the owners, and P keeps it rare.

@@ -170,6 +170,28 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("expected %d GiB, want the measured 3", e/gib)
 		}
 	})
+	t.Run("pressure holds a pending grant without a stop or a new attempt", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		j := f.submit(sized(command("hold-grant"), 1))
+		f.tick()
+		if j := f.job(j.ID); j.Attempt != 1 || j.StartedAt != nil {
+			t.Fatalf("expected one pending grant, got attempt %d started %v", j.Attempt, j.StartedAt)
+		}
+		m.ramPressure = true
+		m.checkin()
+		for range 8 {
+			f.step()
+			if j := f.job(j.ID); j.Attempt != 1 || j.StartedAt != nil || j.State != contract.StateRunning || m.attempt(j.ID) != nil {
+				t.Fatalf("pressure changed a pending grant: attempt %d state %s started %v", j.Attempt, j.State, j.StartedAt)
+			}
+		}
+		m.ramPressure = false
+		f.until("pressure clears and the original grant runs", m.runsAny(j.ID))
+		if got := m.attempt(j.ID).ref.Attempt; got != 1 {
+			t.Fatalf("pending grant used attempt %d", got)
+		}
+	})
 	// A memory stop is a move (spec §2.5): the job retries, at the doubled
 	// E (R5), and keeps the stop's reason. The unified host's job failed
 	// at 84.39 GiB against its 84 GiB instead of retrying.

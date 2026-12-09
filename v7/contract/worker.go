@@ -141,23 +141,24 @@ type Launch struct {
 // for the current attempt on its bound session (else ErrStale), verifies
 // every output ref exists in the store outside its lock, then commits.
 type AttemptResult struct {
-	Ref         AttemptRef          `json:"ref"`
-	Machine     string              `json:"machine"`
-	Session     string              `json:"session"`
-	Success     bool                `json:"success"`
-	StartedAt   *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
-	ExitCode    *int                `json:"exit_code,omitempty"`
-	Cause       *Cause              `json:"cause,omitempty"`
-	Outcome     Outcome             `json:"outcome"`
-	Outputs     FileManifest        `json:"outputs,omitempty"`
-	Kept        FileManifest        `json:"kept,omitempty"` // keep_on_failure files
-	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`
-	Run         time.Duration       `json:"run"`
-	Setup       time.Duration       `json:"setup"`   // grant to command start: staging + build + check
-	Staging     time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
-	StagedBytes uint64              `json:"staged_bytes"`
-	CPUCores    float64             `json:"cpu_cores"`
-	Released    bool                `json:"released"` // processes, devices and memory released exactly
+	Ref          AttemptRef          `json:"ref"`
+	Machine      string              `json:"machine"`
+	Session      string              `json:"session"`
+	Success      bool                `json:"success"`
+	StartedAt    *time.Time          `json:"started_at,omitempty"`    // when the command itself began, as in AttemptReport
+	MemoryStopAt time.Time           `json:"memory_stop_at,omitzero"` // timestamp of the worker's short RAM sample
+	ExitCode     *int                `json:"exit_code,omitempty"`
+	Cause        *Cause              `json:"cause,omitempty"`
+	Outcome      Outcome             `json:"outcome"`
+	Outputs      FileManifest        `json:"outputs,omitempty"`
+	Kept         FileManifest        `json:"kept,omitempty"` // keep_on_failure files
+	Peaks        map[string]PoolPeak `json:"peaks,omitempty"`
+	Run          time.Duration       `json:"run"`
+	Setup        time.Duration       `json:"setup"`   // grant to command start: staging + build + check
+	Staging      time.Duration       `json:"staging"` // the staging part of Setup; StagedBytes over it is the machine's staging rate
+	StagedBytes  uint64              `json:"staged_bytes"`
+	CPUCores     float64             `json:"cpu_cores"`
+	Released     bool                `json:"released"` // processes, devices and memory released exactly
 }
 
 // MemoryPeak is the public per-attempt peak in the job reply.

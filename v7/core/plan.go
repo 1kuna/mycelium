@@ -77,7 +77,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 	for _, a := range q.attempts {
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-			StartedAt: a.GrantedAt, Stopping: q.stopping(a), Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
 		if a.Stop != nil {
 			ra.StopAt = a.Stop.At
 		}
@@ -130,7 +130,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	v := contract.MachineView{
 		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
 		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > silentAfter, Allowance: allowance,
-		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running,
+		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
 	}
 	if v.Off == "" && m.rec.Leaving {
 		v.Off = "leaving"

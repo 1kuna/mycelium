@@ -30,12 +30,13 @@ type local struct {
 	cfg     contract.NodeConfig
 	signals chan contract.HostSignal
 
-	mu     sync.Mutex
-	inv    *contract.Inventory
-	cpu    cpuMeter
-	lastAt time.Time
-	owner  pauses
-	here   bool
+	mu       sync.Mutex
+	inv      *contract.Inventory
+	cpu      cpuMeter
+	lastAt   time.Time
+	owner    pauses
+	here     bool
+	pressure pressureReading
 }
 
 func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
@@ -158,7 +159,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 			capacity = uint64(p.cfg.SliceGB * (1 << 30))
 		}
 		s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: capacity, FreeBytes: avail,
-			ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30)), Pressure: memoryPressure()})
+			ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30)), Pressure: p.pressure.read()})
 	}
 	// A missing reading is different from a measured zero. Omit the pool
 	// until the driver answers or a refreshed inventory marks its fault.
