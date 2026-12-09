@@ -108,6 +108,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - No arbitrary fixed limits. Limits are smart and dynamic, derived from the running system, because Mycelium must work for any system and workload. (MY-34)
 - Mycelium runs whatever can run on the hosts, with no approval by the queue owner. (MY-44)
 - Fleet machines keep about 40 GiB of disk free, every fleet machine, not only the agents' workstation. (MY-58)
+- Proactively reclaim idle worker cache to leave headroom above the admission floor. Keep live, queued and production references. (MY-58)
 - An attempt that grows past its expected peak while the host is inside its memory reserve may be stopped at once, in any tier. Production attempts are the kernel's preferred out-of-memory victims ahead of host programs. (MY-59)
 - Memory admission follows the memory v2 design ([design-memory-v2.md](design-memory-v2.md)). (MY-60)
 - CPU work is charged the cores it actually uses, learned from its runs. (MY-61)
@@ -122,6 +123,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-34, 2026-11-05: “i don't want us to just have a bunch of arbitrary limits on things. i'd rather it be smart then try to be blindly safe” and “it needs to be smart and dynamic rather than hardcoded because we're releasing this publicly so i needs to work for any system combination and any workload”.
 - MY-44, 2026-11-10: “i don't like that things need to be approved by you. mycelium needs to be able to run whatever can run on my systems. this is just excess friction”.
 - MY-58, 2026-11-26: “the floor is not only for the agents machine … how the fuck will we install anything with only 10gb left on the disk? … clear out all the bullshit on there”.
+- MY-58, relayed 2026-12-09, after a disk cleanup recovered little space: keep healthy disk headroom proactively, with “keep about 20% of the disk free, or 150 GiB, whichever is smaller” as the suggested target.
 - MY-59, 2026-11-26: “i guess i’ll go with your recommendation for both”.
 - MY-60, 2026-11-27: “yea i approve.”
 - MY-61, 2026-11-28: “i’ll go with your recommendation”.

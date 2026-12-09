@@ -48,6 +48,7 @@ type Config struct {
 	Stager   contract.Stager
 	Transfer contract.Transfer
 	Sweeper  contract.Sweeper
+	DiskTrim <-chan os.Signal                                              // local operator request to reclaim all idle cache
 	Collect  func(dir string, outputs map[string]string) ([]string, error) // the output names, read with confine
 	// Publish makes the checkpoint publisher for attempt ref's folder dir,
 	// publishing to API as this machine and session.
@@ -207,13 +208,15 @@ func (w *worker) run(ctx context.Context) error {
 }
 
 // Floor crossings and new demand wake the same sweep used by staging.
-// The hourly pass retries remaining pressure and prunes abandoned data.
+// The startup and hourly passes prune abandoned data and restore cache
+// headroom. A local operator can request an immediate trim of all idle cache.
 func (w *worker) maintainDisk(ctx context.Context) {
 	if !w.awaitBound(ctx) {
 		return
 	}
 	next := w.clock.After(0)
 	for ctx.Err() == nil {
+		var trim, all bool
 		select {
 		case <-ctx.Done():
 			return
@@ -228,6 +231,9 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				log.Printf("worker: retired environments: %v", err)
 			}
 			next = w.clock.After(time.Hour)
+			trim = true
+		case <-w.cfg.DiskTrim:
+			trim, all = true, true
 		case <-w.diskWake:
 		}
 		w.mu.Lock()
@@ -250,6 +256,16 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				return slices.Contains(vol.Roots, root)
 			}) {
 				sweep(root, 0)
+			}
+		}
+		if trim {
+			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
+			if ctx.Err() == nil {
+				if err != nil {
+					log.Printf("worker: cache trim: %v", err)
+				} else if all {
+					log.Printf("worker: idle cache trim complete")
+				}
 			}
 		}
 		select {

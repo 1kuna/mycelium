@@ -104,3 +104,29 @@ func TestSweepUnderFloorKeepsQueuedAndProductionEntries(t *testing.T) {
 		t.Fatalf("reclaimed held entries: %v, removed %v", err, cache.removed)
 	}
 }
+
+func TestCacheTrimRestoresHeadroomAndOperatorCanReclaimTheRest(t *testing.T) {
+	vol := t.TempDir()
+	gb := uint64(gib)
+	var freed uint64
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+		{Key: "queued", Volume: vol, Bytes: 50 * gb},
+		{Key: "production", Volume: vol, Bytes: 50 * gb},
+		{Key: "running", Volume: vol, Bytes: 50 * gb, InUse: true},
+		{Key: "idle-input", Volume: vol, Bytes: 20 * gb},
+		{Key: "idle-environment", Volume: vol, Bytes: 30 * gb, LastUsed: time.Unix(1, 0)},
+	}}
+	s := NewSweeper().(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"queued": "experiment", "production": "production"})
+	s.disk = func(string) (uint64, uint64, error) { return 135*gb + freed, 915 * gb, nil }
+	if err := s.Trim(context.Background(), vol, false); err != nil || freed != 20*gb {
+		t.Fatalf("headroom trim removed %v: %v", cache.removed, err)
+	}
+	if err := s.Trim(context.Background(), vol, true); err != nil || freed != 50*gb {
+		t.Fatalf("operator trim removed %v: %v", cache.removed, err)
+	}
+	if len(cache.entries) != 3 {
+		t.Fatalf("lost a held entry: %v", cache.entries)
+	}
+}

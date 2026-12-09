@@ -246,6 +246,7 @@ type WorkerConfig struct {
 	Clock    contract.Clock
 	Version  string
 	Bound    func()
+	DiskTrim <-chan os.Signal
 	Upgrade  func(ctx context.Context, t contract.ReleaseTarget) error
 }
 
@@ -274,6 +275,6 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Bound: cfg.Bound,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim,
 	})
 }

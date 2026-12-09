@@ -258,7 +258,7 @@ queue's hold and admission code in r6.77.
 | One build per worker | `build_turn` | Deleted: a build charges the cores, memory and disk it's measured to use |
 | Device setup waits for all accelerator work on the worker | `build` | Deleted: setup holds only its card, unless its recipe asks for the host (#2832) |
 | Qualification kept as a stored record | extension reports | Derived from the environment being present, the fingerprint matching and the check passing. A missing part is preparation Mycelium owns, costed in setup, never a hold |
-| Per-cache size caps; paused jobs pinning cache entries | caches | Deleted by #2845: the disk floor is the only number, and only live work holds an entry |
+| Per-cache size caps; paused jobs pinning cache entries | caches | Deleted by #2845: caches share the volume, and paused work alone does not hold a cache entry |
 | Reservations | `reservation.go` | Deleted: `advanced.exclusive` ([MY-69](DECISIONS.md#my-69), item 13) |
 | Memory, card, core, slot and disk-floor room; pool custody while a size is unknown; memory stops | `room`, `stops.go` | Hard: measured physical limits (MY-34, MY-59, MY-60). Custody clears with the first accepted run |
 | Pin, target, isolation, backend, variant, environment, host requirement, parity, capability | `views`, `viewBar` | Hard: the job's own needs (MY-19, MY-23, MY-27, MY-51, MY-54) |
@@ -276,7 +276,7 @@ Checked against the stuck cases of 2026-12-07 (#2829, #2832, #2843):
   the only capable host: no timers remain. Success and measured room decide, and
   an idle slot behind a cooldown would have shown as a defect at once.
 - **A fixed cache cap refusing a 71 GB build** with 150 GB free, and **weeks-old
-  paused jobs pinning cache**: the disk floor is the only limit (#2845). A
+  paused jobs pinning cache**: the disk floor governs admission across the volume (#2845). A
   withheld resource must name its holder, so a paused pin shows up as one.
 - **A qualification still marked current after its environment was evicted**:
   qualification is derived, so eviction turns it into costed preparation.
@@ -482,12 +482,11 @@ approval is needed to run what a host can run (MY-44).
 - **CPU** (MY-61). A job is charged the cores it actually uses, learned from
   comparable clean runs; with no history it is charged what it declared.
   CPU-only jobs run on GPU-less Linux and macOS workers.
-- **Disk** (MY-58). Every fleet machine keeps about 40 GiB free, and that
-  floor is the only fixed disk number. Every cache and store on a machine
-  shares the room above it; none has a size of its own. When any of them
-  needs room, one eviction pass frees rebuildable entries nobody is using
-  right now: first those nobody needs, then retained failure files, then
-  entries queued work needs, and production's last.
+- **Disk** (MY-58). Admission keeps about 40 GiB free. Every cache and store
+  shares the room above the floor. Worker maintenance also frees idle cache
+  to target 20% free, up to 150 GiB, with the admission floor as a minimum.
+  Running attempts, queued jobs and registered production environments keep
+  their cache entries. Queue results follow their own retention window.
 - **Ruled exceptions.** The agents' workstation keeps its small slice (MY-45,
   MY-62) and the CUDA node a 4 GB owner reserve (MY-48). Host roles keep the
   always-on services host light so its GPUs stay schedulable (MY-45).

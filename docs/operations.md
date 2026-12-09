@@ -310,13 +310,23 @@ deploy converges on its own.
 ### v7 worker disk retention
 
 The worker checks the disk floor on check-in and sweeps when a volume crosses
-below it or queued work needs more room. The hourly pass retries outstanding
-pressure and prunes abandoned staging. Staging can ask the same sweep for room.
+below it or queued work needs more room. At startup and hourly, the worker
+also reclaims idle cache until free space reaches 20% of the cache volume or
+150 GiB, whichever is smaller, with the admission floor as a minimum. It
+retries outstanding pressure and prunes abandoned staging in the same pass.
+Staging can ask the same sweep for room.
 Running and queued work keep the entries they reference. Registered extension
 recipes are also protected because a production release can still reference
 them between jobs. The retired environment layout from #2948 is cleared once
 recovered attempts release custody. A build with unresolved process custody
 stays in place.
+
+On Linux or macOS, an operator can send `SIGUSR1` to the running v7 worker
+to reclaim every eligible idle cache entry on its cache volume. With Linux
+systemd, use `systemctl --user kill --kill-whom=main --signal=SIGUSR1 myce-worker.service`
+after verifying the running release supports it. The worker applies the same
+holder and custody checks and logs completion or deferred removals. Attempt
+cleanup and queue result expiry run on their own eligibility rules.
 
 If upload admission hits the disk floor, the queue wakes its file retention
 sweep. A worker on the same host and volume also receives the upload's disk
@@ -713,7 +723,7 @@ projects:
 
 ### Disk
 
-The disk floor (about 40 GiB free, MY-58) is each machine's only disk number.
+The disk floor (about 40 GiB free, MY-58) governs admission on each machine.
 The queue file store, environment, file and model caches, and retained attempt
 files share the room above it; nothing needs sizing at install. Installed
 services may still pass the retired `--file-store-bytes`,
