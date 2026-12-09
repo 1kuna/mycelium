@@ -84,3 +84,5 @@ A waiting job is alive and needs no resubmit; anything you must fix ends the job
 ## Control and options
 
 `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and `myce cancel --wait JOB_ID` all keep the job ID ([job control](references/control.md)). [Execution features](references/execution.md) covers ephemeral worker data and deletion receipts, progress files and extension checks. Keep the fleet credential private. Report bugs with expected and observed behaviour, release, job ID and attempt.
+
+To enroll a personal Mac, use `myce invite --app` with the signed [menu-bar app](https://github.com/1kuna/mycelium/tree/main/apps/macos-menubar). It joins Off. Its switch uses the normal leave path when you switch it back Off.

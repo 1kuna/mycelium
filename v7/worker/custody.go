@@ -41,6 +41,18 @@ type record struct {
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
 
+// CheckStorageIdle refuses to move state a stopped worker still has to adopt.
+func CheckStorageIdle(stateRoot string) error {
+	entries, err := os.ReadDir(custodyDir(stateRoot))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if len(entries) != 0 {
+		return errors.New("the local worker still has attempt custody; switch On, then wait for Off")
+	}
+	return nil
+}
+
 // sessionPath holds the last session the queue accepted from this machine.
 func sessionPath(stateRoot string) string { return filepath.Join(stateRoot, "session") }
 

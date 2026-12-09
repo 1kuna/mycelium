@@ -9,7 +9,7 @@
 	<key>CFBundleExecutable</key>
 	<string>Mycelium</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.mycelium.menubar</string>
+	<string>io.github.1kuna.mycelium.personal</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -27,6 +27,8 @@
 	<!-- Menu-bar only: no Dock icon, no app menu. -->
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Mycelium connects to your fleet queue to join and lend this Mac's compute.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Mycelium</string>
 </dict>

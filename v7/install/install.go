@@ -38,7 +38,7 @@ func Handles(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "install", "uninstall", "invite", "leave", "release":
+	case "install", "uninstall", "invite", "leave", "release", "personal":
 		return true
 	case "join":
 		for _, a := range args[1:] {
@@ -52,6 +52,10 @@ func Handles(args []string) bool {
 
 // Main runs one install-side command and returns its exit code.
 func Main(args []string, stdout, stderr io.Writer) int {
+	return Run(args, os.Stdin, stdout, stderr)
+}
+
+func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
 		fmt.Fprintln(stderr, "usage: myce install|uninstall|invite|join|leave|release")
 		return 2
@@ -60,6 +64,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	commands := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
 		"install": installCmd, "uninstall": uninstallCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd,
+	}
+	commands["personal"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
+		return personalCmd(ctx, args, stdin, errOut)
 	}
 	err := commands[args[0]](ctx, args[1:], stdout, stderr)
 	if err == nil || errors.Is(err, flag.ErrHelp) {
@@ -147,6 +154,7 @@ type Setup struct {
 	Node       contract.NodeConfig
 	Token, Pin string
 	Identity   string // queue: the previous install's joining identity, carried over so existing pins keep matching
+	Manual     bool   // app-managed worker: load its service without starting it
 }
 
 func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -727,6 +735,9 @@ func (s Setup) start(ctx context.Context) error {
 	}
 	unit := filepath.Base(s.Unit())
 	if s.OS == "linux" {
+		if s.Manual {
+			return Service(ctx, "systemctl", "--user", "daemon-reload")
+		}
 		for _, args := range [][]string{{"daemon-reload"}, {"enable", unit}, {"restart", "--no-block", unit}} {
 			// restart, not start: an in-place install replaces the running process.
 			if err := Service(ctx, "systemctl", append([]string{"--user"}, args...)...); err != nil {
@@ -739,6 +750,9 @@ func (s Setup) start(ctx context.Context) error {
 	_ = Service(ctx, "launchctl", "bootout", domain+"/local.mycelium."+s.Role) // not loaded is fine
 	if err := Service(ctx, "launchctl", "bootstrap", domain, s.Unit()); err != nil {
 		return err
+	}
+	if s.Manual {
+		return nil
 	}
 	return Service(ctx, "launchctl", "kickstart", domain+"/local.mycelium."+s.Role) // a personal agent has no RunAtLoad
 }

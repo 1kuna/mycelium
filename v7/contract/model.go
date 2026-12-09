@@ -48,7 +48,8 @@ type Inventory struct {
 	LogicalCPUs int         `json:"logical_cpus"`
 	RAMBytes    uint64      `json:"ram_bytes"`
 	Devices     []Device    `json:"devices"`
-	Chassis     string      `json:"chassis"`               // desktop | laptop | server; laptop or battery => personal
+	Chassis     string      `json:"chassis"` // desktop | laptop | server; laptop or battery => personal
+	Personal    bool        `json:"personal,omitempty"`
 	Fingerprint string      `json:"fingerprint"`           // hardware + driver; a change resets setup estimates
 	Tools       []string    `json:"tools,omitempty"`       // which CheckinReply.Tools names this machine has on PATH; placement reads nothing else of PATH
 	Sandbox     []string    `json:"sandbox,omitempty"`     // bwrap | landlock | seatbelt
