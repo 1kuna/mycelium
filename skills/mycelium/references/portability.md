@@ -1,35 +1,20 @@
 # Make a job portable
 
-Detail for "Run anywhere" in [the guide](../SKILL.md#2-run-anywhere).
+Detail for "Use every machine" in [the guide](../SKILL.md#2-use-every-machine).
 
 ```sh
 myce portability                                                # what the fleet has
-myce portability --adapter .mycelium/adapter.yaml --entry NAME  # what this entry covers
+myce portability --adapter .mycelium/adapter.yaml --entry NAME  # which machine kinds this entry covers
 myce spec check --resolve --entry NAME .mycelium/adapter.yaml   # which machines can take it now
 ```
 
-The entry report prints one block per `os/arch/platform`. `authored=unrestricted
-targets` is what you want. `environment coverage=unknown` means no lock covers
-that target; the lines below name what to add. `unknown reason` means a
-restriction with no recorded reason. All three commands are read-only.
+All three are read-only. Fix every uncovered target the report names that your code could run on.
 
 ## CPU work
 
-For a CPU entry with a uv or Pixi lock, omit `targets`; the lock decides where
-it runs. Usual restrictions, most common first:
+A CPU entry with a uv or Pixi lock runs wherever the lock resolves. Widen it:
 
-- **Authored targets or host lists.** Delete `targets`, `allowed_machines`
-  and `excluded_machines`. Write a hard requirement as `advanced.pin`.
-- **A single-platform Pixi lock.** List every platform in `pixi.toml`, run
-  `pixi lock` and commit both:
-
-  ```toml
-  [workspace]
-  platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
-  ```
-
-- **A uv lock without platform pairs.** Add them to `pyproject.toml`, run
-  `uv lock` and commit both:
+- **List every platform in the lock.** For Pixi, set `platforms = ["linux-64", "linux-aarch64", "osx-arm64"]` under `[workspace]` in `pixi.toml`, run `pixi lock` (0.81.0 or later) and commit both. For uv, add the platform pairs and run `uv lock`:
 
   ```toml
   [tool.uv]
@@ -40,53 +25,56 @@ it runs. Usual restrictions, most common first:
   ]
   ```
 
-- **System Python.** Declare `environment: {lock_file: uv.lock, python: "3.12"}`
-  so every machine gets the same interpreter and packages.
-- **OS-specific commands and paths.** Replace `brew`, `sed -i ''` and
-  absolute paths with portable code; read and write relative to the job's
-  folder.
-
-Give builds and test suites `class: test` or `ci`.
+- **Lock the interpreter.** `environment: {lock_file: uv.lock, python: "3.12"}` gives every machine the same Python.
+- **Write portable commands.** Replace `brew`, `sed -i ''` and absolute paths; read and write relative to the job's folder. List installed tools you rely on in `needs.tools`.
 
 ## Accelerator work
 
-Accept every backend your code can use: `needs: {platform: any}`, or
-`needs: {platform: {required: [cuda, metal]}}` for a subset. Read the device
-from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps` or `cpu`):
+List every backend the code runs on, and read the device at run time:
+
+```yaml
+needs: {platform: [cuda, xpu, metal, cpu]}
+```
 
 ```python
 import os, torch
 device = torch.device(os.environ.get("MYCE_DEVICE", "cpu"))
 ```
 
-The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere)
-is one uv-locked PyTorch entry for CUDA, XPU and Metal. `myce run --entry NAME
---platform cuda` narrows one run, such as a benchmark, without changing the
-entry. `advanced: {allow_cpu_fallback: true}` lets GPU work run on CPU when no
-GPU fits.
+`platform: any` accepts every accelerator. `advanced: {allow_cpu_fallback: true}` adds CPU to a GPU entry. `myce run --entry NAME --platform cuda` narrows one run, such as a benchmark, without changing the entry. The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is one uv-locked PyTorch entry for CUDA, XPU and Metal.
 
-When the fast path differs by backend, give the entry one `variants` item per
-backend, each with its own environment, command, qualification check and
-baseline; Mycelium picks whichever qualified variant fits. `myce portability
---adapter FILE --entry NAME` lists uncovered targets. See [install and qualify](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#install-and-qualify).
+## A variant per backend
 
-## Coverage findings
+When the fast path differs by backend (another environment, binary or command), give the entry one `variants` item per target. Each variant is a complete recipe with its own environment, command, qualification check and recorded baseline, and Mycelium runs whichever qualified variant fits first:
 
-When an untargeted entry first fails on a machine type where it never
-succeeded, that is a coverage finding, not your job's failure: the queue skips
-that type and requeues elsewhere. `entry_coverage.findings` in status names the
-type and the fix. Fix it; the skip shrinks your job's fleet until the command,
-lock, tools or platform change.
+```yaml
+entries:
+  embed:
+    outputs: {out.json: results}
+    variants:
+      - target: {os: linux, arch: amd64, platform: xpu}
+        needs: {memory_gb: 6}
+        execution: {main: {command: [sh, '{extension}/run-xpu.sh']}}
+        checks: {qualification: [sh, '{extension}/check.sh']}
+        baselines:
+          extension:embed: {input: baseline/in.json, output: baseline/out.json, measure: numeric, relative: 0.001, native: XPU fp16, variation: five repeated runs}
+      - target: {os: darwin, arch: arm64, platform: metal}
+        # same shape: needs, execution, checks, baselines
+```
 
-## Hard requirements
+Record each baseline on hardware that runs the work natively; never fabricate one. See [install and qualify](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#install-and-qualify).
 
-Pin only for architecture or data residency, and say why:
+## Pins
+
+Mycelium chooses the machine. Pin only for architecture or data residency, and say why:
 
 ```yaml
 advanced:
   pin: {target: linux/amd64/cuda, reason: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"}
 ```
 
-A pin names one `host`, `device` or `target`; the reason starts with
-`architecture:` or `data_residency:`. Open an issue in your project to port
-the work, so the pin has an owner.
+A pin names one `host`, `device` or `target` (`os/arch/platform`); its reason starts with `architecture:` or `data_residency:`. Open an issue in your project to port the work, so the pin has an owner. Waiting, urgency or a familiar machine are not reasons.
+
+## Smoke-test the frozen source
+
+`myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- CMD` stages the worker's source and inputs in a temporary folder and runs one command offline, to catch files missing from the source scope. For locked dependencies, pass `--package-cache DIR` before the adapter path and fill `DIR/npm`, `DIR/uv`, `DIR/pixi` (and uv-managed Pythons in `DIR/python`) with the tool first. Smoke fails on a cache miss and needs no queue.

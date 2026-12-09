@@ -1,0 +1,162 @@
+package author
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+)
+
+// myce init writes byte-for-byte the adapter r6.77 wrote.
+func TestInitMatchesR677(t *testing.T) {
+	var golden map[string]struct {
+		YAML string `json:"yaml"`
+	}
+	b, err := os.ReadFile("testdata/golden/r677.json")
+	if err == nil {
+		err = json.Unmarshal(b, &golden)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		opts  InitOptions
+		files map[string]string
+	}{
+		{"init/uv", InitOptions{}, map[string]string{"uv.lock": "", "pyproject.toml": "requires-python = \">=3.12\"\n"}},
+		{"init/pixi-resumable", InitOptions{Entry: "train", Resumable: true, Command: []string{"python", "train.py"}, Outputs: []string{"model.pt", "logs/"}}, map[string]string{"pixi.lock": "", "pixi.toml": ""}},
+		{"init/plain", InitOptions{Entry: "build", Command: []string{"make", "all"}}, nil},
+	} {
+		dir := filepath.Join(t.TempDir(), "My Project")
+		os.MkdirAll(dir, 0755)
+		for n, body := range c.files {
+			os.WriteFile(filepath.Join(dir, n), []byte(body), 0644)
+		}
+		if err := Init(dir, c.opts); err != nil {
+			t.Fatal(c.name, err)
+		}
+		got, _ := os.ReadFile(filepath.Join(dir, ".mycelium", "adapter.yaml"))
+		if want := golden[c.name].YAML; string(got) != want || want == "" {
+			t.Errorf("%s:\n%s\nr6.77:\n%s", c.name, got, want)
+		}
+		if err := Init(dir, c.opts); err == nil {
+			t.Errorf("%s: overwrote an existing adapter", c.name)
+		}
+	}
+	both := t.TempDir()
+	for _, n := range []string{"uv.lock", "pixi.lock"} {
+		os.WriteFile(filepath.Join(both, n), nil, 0644)
+	}
+	if err := Init(both, InitOptions{}); err == nil || !strings.Contains(err.Error(), "--lock") {
+		t.Fatalf("two locks: %v", err)
+	}
+	if err := Init(t.TempDir(), InitOptions{Resumable: true}); err == nil {
+		t.Fatal("resumable template without a command")
+	}
+}
+
+func TestCommand(t *testing.T) {
+	deadline, class := "2026-12-24T09:00:00Z", "deadline"
+	s, err := Command(contract.Overrides{Deadline: &deadline}, []string{"/usr/bin/python3", "x.py"}, "cuda", 4, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Project != "default" || s.Name != "python3" || s.AuthoringOrigin != "command" || s.Needs.CPUCores != 4 ||
+		strings.Join(s.Needs.Platform.Required, ",") != "cuda" || !strings.HasPrefix(s.SubmissionKey, "run-") || s.Deadline == nil {
+		t.Fatalf("%+v", s)
+	}
+	if s2, _ := Command(contract.Overrides{}, []string{"true"}, "", 0, "p", "", ""); s2.SubmissionKey == s.SubmissionKey || s2.Needs.Platform.Required[0] != "cpu" {
+		t.Fatal("random keys repeat or default is not CPU")
+	}
+	if s3, _ := Command(contract.Overrides{Key: "k", Class: &class}, []string{"true"}, "", 0, "p", "", "n"); s3.SubmissionKey != "k" || s3.Class != class || s3.Name != "n" {
+		t.Fatalf("%+v", s3)
+	}
+	for _, gpu := range []string{"fake", "tpu"} {
+		if _, err := Command(contract.Overrides{}, []string{"true"}, gpu, 0, "", "", ""); err == nil {
+			t.Fatalf("gpu %s accepted", gpu)
+		}
+	}
+}
+
+func TestCheck(t *testing.T) {
+	if err := Check("testdata/golden/projects/quickstart/examples/quickstart.yaml", "quickstart"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check("testdata/golden/batch/basic.yaml", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check("testdata/golden/refuse/unknown-field.yaml", ""); err == nil {
+		t.Fatal("unknown field passed")
+	}
+	if err := Check("testdata/golden/projects/quickstart/examples/quickstart.yaml", "missing"); err == nil {
+		t.Fatal("missing entry passed")
+	}
+}
+
+// An explicit key reused with different intent is refused locally (65);
+// RecordJob keeps the job and drops the staged uploads; a repeat stages them again.
+func TestReceipts(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	t.Chdir(project(t, "synth", true))
+	sub, err := Entry(t.Context(), "", "", contract.Overrides{Key: "fixed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Source == "" || len(sub.LocalInputs) != 1 {
+		t.Fatalf("submission %+v", sub)
+	}
+	_, err = Entry(t.Context(), "", "", contract.Overrides{Key: "fixed", Args: []string{"changed"}})
+	var r *Refusal
+	if !errors.As(err, &r) || r.ExitCode() != 65 || !strings.Contains(err.Error(), "submission_key_conflict") {
+		t.Fatalf("changed intent under a used key: %v", err)
+	}
+	if err := RecordJob(sub.Receipt, contract.Job{ID: "j-1", State: contract.StateQueued}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sub.Source); !os.IsNotExist(err) {
+		t.Fatal("staged source kept after acceptance")
+	}
+	// A repeat after acceptance freezes the same spec and bytes again, so a
+	// queue that no longer knows the key can take the submission.
+	again, err := Entry(t.Context(), "", "", contract.Overrides{Key: "fixed"})
+	if err != nil || len(again.LocalInputs) != 1 || !reflect.DeepEqual(again.Spec, sub.Spec) {
+		t.Fatalf("replay after acceptance: %+v %v", again, err)
+	}
+	if _, err := os.Stat(again.Source); err != nil {
+		t.Fatalf("replay after acceptance: source not staged: %v", err)
+	}
+	// A dirty checkout refuses a HEAD source.
+	os.WriteFile("untracked.txt", []byte("x"), 0644)
+	if _, err := Entry(t.Context(), "", "", contract.Overrides{Args: []string{"new"}}); err == nil || !strings.Contains(err.Error(), "dirty") {
+		t.Fatalf("dirty source: %v", err)
+	}
+}
+
+func TestSmokeRunsTheFrozenEntryOffline(t *testing.T) {
+	tool := map[string]string{"darwin": "sandbox-exec", "linux": "unshare"}[runtime.GOOS]
+	if _, err := exec.LookPath(tool); tool == "" || err != nil {
+		t.Skip("no kernel network denial on this machine (" + runtime.GOOS + ")")
+	}
+	t.Chdir(project(t, "quickstart", false))
+	t.Setenv("MYCE_TOKEN", "secret-token")
+	if err := Smoke(t.Context(), "examples/quickstart.yaml", "", "", nil); err != nil {
+		if runtime.GOOS == "linux" && strings.Contains(err.Error(), "exit status") {
+			t.Skip("unprivileged network namespaces are refused here")
+		}
+		t.Fatal(err)
+	}
+	err := Smoke(t.Context(), "examples/quickstart.yaml", "", "", []string{"python3", "-c", "import socket; socket.create_connection(('1.1.1.1', 53), timeout=3)"})
+	if err == nil {
+		t.Fatal("smoke reached the network")
+	}
+}

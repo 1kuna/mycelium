@@ -12,47 +12,17 @@ Detail for "Submit" in [the guide](../SKILL.md#1-submit).
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
   you build in code, including exact specs with `extension` and `extension_digest`.
 
-For a completion wake, use `--notify TARGET` or `MYCE_NOTIFY` with `myce run`
-or `myce submit`.
-Python methods `submit`, `submit_yaml`, `submit_and_wait`, `run` and `run_entry`
-take `notify="TARGET"`. Use `submit` or `run_entry(..., wait=False)` to hand
-back with the job ID. Register the target for the submitting project.
+For a completion wake, pass `--notify TARGET` (or set `MYCE_NOTIFY`) to
+`myce run` or `myce submit`. Python's `submit`, `submit_yaml`,
+`submit_and_wait`, `run` and `run_entry` take `notify="TARGET"`; use `submit`
+or `run_entry(..., wait=False)` to hand back with the job ID.
 [Completion wakes](../t3-binding.md)
 
 Put requirements, class, command and files at the top level of an entry or
 spec, and opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#advanced-settings).
-`myce spec check --resolve --entry NAME .mycelium/adapter.yaml` checks source readiness, then asks the queue,
-read-only, where the entry can run and names anything missing.
 
 For CI on merges to main, commit an entry with the suite command and use the
 [shared CI listener](https://github.com/1kuna/mycelium/blob/main/docs/development.md#reuse-the-ci-listener).
-
-## Sizes
-
-Leave sizes out. A command with no `needs` runs on CPU. Mycelium measures
-memory use and learns from comparable runs. Set a minimum only when the
-job truly needs it, with the reason beside it:
-
-```yaml
-needs:
-  min_host_memory_gb: 80
-advanced:
-  requirement_reasons:
-    min_host_memory_gb: "The in-memory index needs 80 GiB before serving its first request."
-```
-
-`needs.min_cpu_cores`, `needs.min_device_memory_gb` and
-`advanced.disk.min_scratch_bytes` work the same way. `cpu_cores` sets the
-thread count the job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar).
-`advanced.memory_limit_gb` is a hard cap. A job that runs out of disk is
-stopped at the host's free-space floor and retried where there is room.
-
-On routes with measured admission, a first run starts at its memory floor.
-Later runs use the measured peak of comparable work. Jobs wait when the
-worker's live memory cannot cover that peak above the reserve. A first run on
-a measured discrete card keeps the card to itself until the work has a
-measured device peak. On a worker that measures a multi-card attempt, each
-selected card must have enough live memory to admit another job beside it.
 
 ## Source and keys
 
@@ -62,20 +32,15 @@ paths; `source: {directory: DIR}` sends a folder. The adapter itself is
 frozen separately, so uncommitted edits to it are fine.
 
 The default key comes from the entry, source and arguments, so the same run
-twice is one job. Pass `--key NAME` for an intentional repeat. After
-`submission unconfirmed` or `input_import_failed`, rerun the original command
+twice is one job. Pass `--key NAME` for an intentional repeat. When the local
+receipt shows `submission_unconfirmed` or an `input_import_failure`, rerun the original command
 with the same key and intent, including any `--supersedes` value saved as
 `spec.supersedes` in the local receipt. Uploads resume where they stopped.
 
-Once the job is `failed`, replaying the key returns that same failed job.
-To execute again, rerun the entry with its arguments and inputs, applying
-any needed fix, and pass `--key NEW --supersedes FAILED_JOB_ID`. Use the
-failed job's ID even if it had already superseded an earlier job. This links
-the replacement for completion notification. Save the new key so any
-uncertain submission can be retried without starting a duplicate.
-
-A successful submit returns the accepted job and its priority policy. Use
-`myce status JOB_ID` to see the current blockers for a queued job.
+Replaying the key of a failed job returns that same failed job. To run it
+again, rerun the entry with any fix and pass `--key NEW --supersedes
+FAILED_JOB_ID`, using the failed job's ID even if it had superseded an earlier
+one. This links the replacement for completion notification. Save the new key.
 
 ## Environments
 
@@ -107,35 +72,47 @@ Workers install with Pixi 0.81.0 (`pixi install --locked`) and never solve.
 A stale lock, or one from an older Pixi, is refused with
 `job_environment_invalid`: run `pixi lock` with 0.81.0 or later and commit.
 npm projects use `environment: {backend: npm, lock_file: package-lock.json}`.
-`myce status JOB --json` shows the frozen lock's digests as `environment_lock`.
 
 Mycelium doesn't run container images. Lock the image's Python stack instead,
-declare weights as `model_snapshots`, and run a server
-as a native sidecar; see [a model server in a native job](https://github.com/1kuna/mycelium/blob/main/docs/services.md#a-model-server-in-a-native-job-instead-of-a-container-image).
+declare weights as `model_snapshots`, and run a server as a native sidecar
+([GPU recipes](gpu.md#one-card-batch-through-a-resident-model)).
+
+## Sizes
+
+Leave sizes out unless you know the real peak; Mycelium measures every run.
+A command with no `needs` runs on CPU. `cpu_cores` sets the thread count the
+job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). GPU and memory
+declarations are covered in [the guide](../SKILL.md#3-declare-gpu-and-memory-needs).
+
+Set a hard minimum only when the job cannot run below it, with the reason:
+
+```yaml
+needs:
+  min_host_memory_gb: 80
+advanced:
+  requirement_reasons:
+    min_host_memory_gb: "The in-memory index needs 80 GiB before serving its first request."
+```
+
+`advanced.memory_limit_gb` is a hard cap. A job that runs out of disk is
+stopped at the host's free-space floor and retried where there is room.
 
 ## Isolation
 
 Plain commands run unsandboxed (MY-25): they can read what the worker user
-can, except the worker's own configuration and credential stores (`~/.ssh`,
-`~/.config/gh`, `~/.aws`, the login keychain and similar). Pass any access a
-job needs as a declared input. For builds and tests, declare
+can, except the worker's own configuration and credential stores. Pass any
+access a job needs as a declared input. For builds and tests, declare
 `advanced: {isolation: ci}`: no NAS, no home directory, a private `HOME`,
 offline unless `needs.network: true`. `isolation: sandboxed` gives a fully
 enforced boundary. See [native isolation](https://github.com/1kuna/mycelium/blob/main/docs/native-isolation.md).
 
 ## Models
 
-Declare the snapshot (`repo` and a full 40-character `revision`) under
-`model_snapshots` and submit. Never pre-download it. The worker that gets the
-job fetches and verifies it, and hosts that already hold it are preferred.
-Gated or private repositories need the hub token as the worker's local secret
-`hf_token` (a mode-0600 file in the worker's `~/.config/myce/secrets` folder,
-found at install); never put a token in a job. Refusals: `model_snapshot_revision`, `model_snapshot_access`,
-`model_snapshot_mismatch`.
-
-The queue-hosted model catalog and `/v1` endpoint were removed. Input naming
-the old catalog receives the generic unknown-field or unknown-route error. Run
-the model server as a sidecar of your job.
+Declare the snapshot (`repo` and a full 40-character `revision`, optionally
+`files`) under `model_snapshots` and submit; never pre-download it. The worker
+that gets the job fetches and verifies it into `$MYCE_MODEL_NAME`, and hosts
+that already hold it are preferred. Gated or private repositories need the
+hub token as the worker's local secret `hf_token`; never put a token in a job.
 
 ## Inputs
 
@@ -144,47 +121,18 @@ project root, frozen and verified with the job. For large reusable data, put
 an immutable copy on the NAS and declare `shared_inputs.NAME` with `nas`
 (relative to the checkpoint root), `sha256` and `size_bytes`; the worker
 verifies it, stages it locally and sets `$MYCE_INPUT_NAME`. Archives add
-`archive: tar.gz` and `unpacked_bytes`. The worker needs local disk headroom
-for the download and its expansion together. If staging reports insufficient
-space, reduce the input size or ask the host operator to free disk space.
-
-Finding `nas_path_files` means a job still reads inputs from NAS paths without
-a digest, or has its results written to NAS folders; both are being retired.
-Upload each input with `myce file put PATH` and declare the printed `sha256`
-and `size_bytes` under `files: {NAME: {sha256, size_bytes}}`, or map it with
-`inputs: {DEST: local/path}` in a CLI spec. The job then returns results
-through `myce result`, and its `after:` stages receive them by digest.
+`archive: tar.gz` and `unpacked_bytes`. If staging reports insufficient
+space, shrink the input or ask the host operator to free disk.
 
 ## Pieces and stages
 
 `pieces:` (1–256, unique lowercase keys) runs one command per item; each
 piece's `args` follow the base command and its `inputs` reach only that piece.
-A failed piece doesn't stop the others. `after:` starts a stage when its
-parent's outputs are accepted; cancelling a parent cancels its dependents.
-Submit every stage you know about now. See
+Pieces run in parallel across every machine that fits, and a failed piece
+doesn't stop the others. `after:` starts a stage when its parent's outputs are
+accepted, and receives them by digest; cancelling a parent cancels its
+dependents. Submit every stage you know about now. See
 [pieces](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#plain-command-pieces).
-
-## Placement restrictions
-
-Mycelium chooses the machine. State what the work needs (`needs.platform`
-lists the backends it accepts) and let any fitting machine take it. When the
-work truly needs one machine, device or target, pin it, with the reason:
-
-```yaml
-advanced:
-  pin: {host: NAME, reason: "data_residency: the raw recordings may not leave this machine"}
-```
-
-A pin names exactly one of `host`, `device` or `target` (`os/arch/platform`,
-such as `linux/amd64/cuda`). The reason starts with `architecture:` or
-`data_residency:`. Waiting, urgency, a past incident or a familiar machine are
-not reasons. A pin replaces the old fields for its kind: a spec that also sets
-them, or a `requirement_reasons` entry for that kind, is refused. `allowed_machines`, `excluded_machines` and the `host`,
-`device` and `target` keys of `requirement_reasons` still work but are
-deprecated; the submitter notes each one. A host list without a reason only
-steers placement. Status and wait show the planner's hold and the next action.
-Never set
-`MYCE_DEVICE` yourself.
 
 Production approval names kinds of machine (OS, architecture, platform), never
 hosts (MY-51). A project adds a kind with `myce parity add` after an output

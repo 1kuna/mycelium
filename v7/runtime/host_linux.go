@@ -1,0 +1,255 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
+)
+
+// linuxHost groups attempts in cgroups under the worker slice (or by
+// session where the host has none) and confines them with bubblewrap, or
+// with Landlock and seccomp where namespaces are refused.
+type linuxHost struct {
+	slice    string // "" = no containment
+	enforcer string // bwrap | landlock | ""
+	tool     string
+}
+
+func newHost(cfg Config) (host, error) {
+	// A same-user job must not read the token from this process's memory
+	// or environment through /proc (MY-23). Exec makes children dumpable again.
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		return nil, err
+	}
+	m := sandboxMode()
+	h := linuxHost{enforcer: m.enforcer, tool: m.tool}
+	if cfg.Slice != "" {
+		slice, err := setupSlice(cfg.Slice)
+		if err != nil {
+			return nil, err
+		}
+		h.slice = slice
+	}
+	return h, nil
+}
+
+// WorkerSlice resolves the configured slice once, so the runner and the
+// probe see the same cgroup: the installed unit's name becomes the cgroup
+// systemd delegated to it, and a path systemd prints becomes one under
+// /sys/fs/cgroup. Left unresolved, the probe read the unit name as a path
+// and reported the worker's memory as uncontained.
+func WorkerSlice(configured string) string {
+	if strings.HasSuffix(configured, ".service") && !strings.Contains(configured, "/") {
+		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", configured).Output()
+		group := strings.TrimSpace(string(out))
+		if err != nil || group == "" {
+			return configured // the runner reports why it can't use it
+		}
+		configured = group
+	}
+	if configured != "" && !strings.HasPrefix(configured, cgroupRoot+"/") {
+		configured = filepath.Join(cgroupRoot, configured)
+	}
+	return configured
+}
+
+type mode struct{ enforcer, tool string }
+
+// sandboxMode is decided once per worker process: bubblewrap when it can
+// create namespaces here, else Landlock when the kernel has it, else none.
+var sandboxMode = sync.OnceValue(func() mode {
+	if bwrap, err := exec.LookPath("bwrap"); err == nil {
+		// A hung tool must not stall the worker; /bin/true needs milliseconds.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
+		cmd.Env = []string{}
+		if cmd.Run() == nil {
+			return mode{"bwrap", bwrap}
+		}
+	}
+	if landlockABI() >= 1 {
+		if _, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0); err == nil {
+			return mode{enforcer: "landlock"}
+		}
+	}
+	return mode{}
+})
+
+func detectSandboxes() []string {
+	if m := sandboxMode(); m.enforcer != "" {
+		return []string{m.enforcer}
+	}
+	return nil
+}
+
+func (h linuxHost) admit(p *plan) error {
+	switch {
+	case h.enforcer == "":
+		return fmt.Errorf("runtime: this host has no kernel boundary for the token file: install bubblewrap or enable Landlock")
+	case h.enforcer == "landlock" && p.Policy.Sandbox && !p.Policy.Network && len(p.Policy.Ports) > 0:
+		return fmt.Errorf("runtime: offline sidecars need a network namespace, which this host refuses")
+	}
+	p.Policy.Enforcer, p.Policy.Tool = h.enforcer, h.tool
+	if p.Policy.Sandbox {
+		p.Policy.Nodes = deviceNodes(p.Devices)
+	}
+	return nil
+}
+
+func (h linuxHost) renumbers(sandbox bool) bool { return sandbox && h.enforcer == "bwrap" }
+
+func (h linuxHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	if h.slice == "" {
+		return newSessionGroup(0, nil), &syscall.SysProcAttr{Setsid: true}, nil
+	}
+	g, err := newCgroup(h.slice, p)
+	if err != nil {
+		return nil, nil, err
+	}
+	return g, &syscall.SysProcAttr{Setsid: true, UseCgroupFD: true, CgroupFD: int(g.fd.Fd())}, nil
+}
+
+func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
+	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
+		if h.slice == "" || !within(h.slice, path) || path == h.slice {
+			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
+		}
+		return &cgroupGroup{path: path, weight: cpuWeight(p.Cores)}, nil
+	}
+	sid, ok := strings.CutPrefix(c.Group, "session:")
+	n, err := strconv.Atoi(sid)
+	if !ok || err != nil || n != c.Leader {
+		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
+	}
+	return newSessionGroup(n, nil), nil
+}
+
+func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (map[string]uint64, error) {
+	return deviceMemory(p.Devices, pids, cuda)
+}
+
+func setOOMScore(score int) error {
+	if score == 0 {
+		return nil
+	}
+	return os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(score)), 0)
+}
+
+// systemRoots is what sandboxed work reads and executes besides its grants.
+func systemRoots(network bool) []string {
+	roots := []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/sys"}
+	if network {
+		roots = append(roots, "/run/systemd/resolve")
+	}
+	return roots
+}
+
+// track makes the supervisor the subreaper of its tree, so an orphan stays
+// its descendant whatever session it moves to.
+func track(*plan) { unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }
+
+func confineArgv(p *plan, launcher []string) ([]string, error) {
+	pol := p.Policy
+	switch pol.Enforcer {
+	case "landlock":
+		return append([]string{p.Exe, childArg, "confine", planPath(p.Dirs.Root)}, launcher...), nil
+	case "bwrap":
+	default:
+		return nil, fmt.Errorf("runtime: no confiner %q on Linux", pol.Enforcer)
+	}
+	a := []string{pol.Tool, "--die-with-parent", "--unshare-user"}
+	bound := []string{"/"}
+	if pol.Sandbox {
+		a = append(a, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--cap-drop", "ALL")
+		if !pol.Network {
+			a = append(a, "--unshare-net")
+		}
+		a = append(a, "--dev", "/dev", "--proc", "/proc")
+		for _, r := range pol.Read {
+			a = append(a, "--ro-bind-try", r, r)
+		}
+		for _, w := range pol.Write {
+			a = append(a, "--bind", w, w)
+		}
+		for _, n := range pol.Nodes {
+			a = append(a, "--dev-bind-try", n, n)
+		}
+		bound = append(append([]string{}, pol.Read...), pol.Write...)
+		a = append(a, rootLinks("/", bound)...)
+	} else {
+		a = append(a, "--dev-bind", "/", "/")
+	}
+	for _, h := range pol.Hide {
+		info, err := os.Stat(h)
+		if err != nil || !containedIn(bound, h) {
+			continue
+		}
+		if info.IsDir() {
+			a = append(a, "--tmpfs", h)
+		} else {
+			a = append(a, "--ro-bind", "/dev/null", h)
+		}
+	}
+	return append(append(a, "--"), launcher...), nil
+}
+
+// rootLinks recreates root's top-level symlinks inside the sandbox when
+// their targets are bound. Policies name canonical paths, so on a merged-/usr
+// host /bin and /lib64 resolve into /usr and would otherwise be missing,
+// taking the program loader with them.
+func rootLinks(root string, bound []string) []string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var a []string
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		link := filepath.Join(root, e.Name())
+		target, err := os.Readlink(link)
+		if err != nil || !containedIn(bound, canonical(link)) {
+			continue
+		}
+		a = append(a, "--symlink", target, filepath.Join("/", e.Name()))
+	}
+	return a
+}
+
+func containedIn(roots []string, path string) bool {
+	for _, r := range roots {
+		if within(r, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// confine is the Landlock path: restrict this process, then exec the
+// launcher, which inherits the restrictions.
+func confine(path string, argv []string) error {
+	p, err := readPlan(path)
+	if err != nil {
+		return err
+	}
+	if len(argv) == 0 {
+		return fmt.Errorf("runtime: confine needs a command")
+	}
+	if err := restrictSelf(p.Policy); err != nil {
+		return fmt.Errorf("runtime: landlock: %w", err)
+	}
+	return unix.Exec(argv[0], argv, []string{})
+}

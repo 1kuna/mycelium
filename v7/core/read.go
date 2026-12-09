@@ -1,0 +1,669 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+const maxWaitIDs = 256
+
+// find resolves a job ID or unique prefix. The caller holds q.mu.
+func (q *Queue) find(id string) (*store.Job, error) {
+	if id == "" {
+		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
+	}
+	if j := q.lookup(id); j != nil {
+		return j, nil
+	}
+	found := map[string]bool{}
+	for jid := range q.jobs {
+		if strings.HasPrefix(jid, id) {
+			found[jid] = true
+		}
+	}
+	q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
+			found[jid] = true
+			return nil
+		})
+	})
+	switch len(found) {
+	case 0:
+		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
+	case 1:
+		for jid := range found {
+			return q.lookup(jid), nil
+		}
+	}
+	return nil, apiErr(409, contract.CodeJobAmbiguous, "job ID prefix is ambiguous; use a longer ID")
+}
+
+// lookup returns a job from memory or the database; nil when unknown.
+func (q *Queue) lookup(id string) *store.Job {
+	if j := q.jobs[id]; j != nil {
+		return j
+	}
+	return q.storedJob(id)
+}
+
+// Job answers GET /api/jobs/{id}.
+func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
+	q.mu.Lock()
+	j, err := q.find(id)
+	if err != nil {
+		q.mu.Unlock()
+		return contract.Job{}, err
+	}
+	out := q.project(j)
+	fam := q.livePieces(j)
+	q.mu.Unlock()
+	return q.results(q.history(out), fam), nil
+}
+
+// reply is the detailed reply for a job a write just committed. The caller
+// doesn't hold q.mu.
+func (q *Queue) reply(id string) contract.Job {
+	q.mu.Lock()
+	j := q.lookup(id)
+	if j == nil {
+		q.mu.Unlock()
+		return contract.Job{ID: id}
+	}
+	out := q.project(j)
+	fam := q.livePieces(j)
+	q.mu.Unlock()
+	return q.results(q.history(out), fam)
+}
+
+// pieceFact is what a fan-out parent's reply reads from one piece or one
+// registered dependent.
+type pieceFact struct {
+	id        string
+	piece     string // the piece key (a dependent: the piece it names; "" for the whole fan-out)
+	state     contract.JobState
+	attempt   int
+	cancelled bool
+	outputs   contract.FileManifest
+}
+
+func factOf(c *store.Job, piece string) pieceFact {
+	return pieceFact{c.ID, piece, c.State, c.Attempt, c.CancelledAt != nil || c.State == contract.StateCancelled, c.Outputs}
+}
+
+// family is a fan-out parent's pieces and registered dependents as one
+// reply reads them: those in memory copied under q.mu, the finished pieces
+// named for reading from their rows outside it.
+type family struct {
+	pieces, deps []pieceFact
+	stored       []string
+	live         map[string]bool // jobs with an attempt that may still hold a machine
+}
+
+// livePieces copies fan-out parent j's family. The caller holds q.mu.
+func (q *Queue) livePieces(j *store.Job) family {
+	var f family
+	if len(j.Children) == 0 {
+		return f
+	}
+	for _, cid := range j.Children {
+		if c := q.jobs[cid]; c != nil {
+			pf := factOf(c, c.Piece)
+			pf.outputs = maps.Clone(c.Outputs)
+			f.pieces = append(f.pieces, pf)
+		} else {
+			f.stored = append(f.stored, cid)
+		}
+	}
+	for _, c := range q.jobs {
+		if a := c.Spec.After; a != nil && a.Job == j.ID {
+			f.deps = append(f.deps, factOf(c, a.Piece))
+		}
+	}
+	f.live = map[string]bool{}
+	for _, a := range q.attempts {
+		f.live[a.Ref.Job] = true
+	}
+	return f
+}
+
+// release is r6.77's observed release of one job: pending while an attempt
+// may hold a machine, confirmed once one ran and all are released,
+// not_applicable if it never ran.
+func (f family) release(p pieceFact) string {
+	switch {
+	case f.live[p.id]:
+		return "pending"
+	case p.attempt > 0:
+		return "confirmed"
+	}
+	return "not_applicable"
+}
+
+// results adds r6.77's fan_out.results and cancellation_scope to a fan-out
+// parent's reply. results has one entry per succeeded piece, keyed by piece
+// name, with the child job and attempt the parent accepted and that child's
+// outputs. cancellation_scope lists every declared piece (v7 makes each a
+// job at submit, so each is materialized, its job the wave) with its
+// registered dependents, and every piece and dependent job as a member with
+// its release. It reads finished pieces' rows outside q.mu.
+func (q *Queue) results(out contract.Job, f family) contract.Job {
+	if out.FanOut == nil {
+		return out
+	}
+	if len(f.stored) > 0 {
+		q.db.Read(func(tx *store.Tx) error {
+			for _, cid := range f.stored {
+				if c, err := tx.Job(cid); err == nil && c != nil {
+					f.pieces = append(f.pieces, factOf(c, c.Piece))
+				}
+			}
+			return nil
+		})
+	}
+	scope := contract.CancellationScope{Pieces: []contract.CancellationPiece{}, Members: []contract.CancellationMember{}}
+	for _, p := range f.pieces {
+		if p.state == contract.StateSucceeded {
+			if out.FanOut.Results == nil {
+				out.FanOut.Results = map[string]contract.PieceResult{}
+			}
+			out.FanOut.Results[p.piece] = contract.PieceResult{Execution: contract.AttemptRef{Job: p.id, Attempt: p.attempt}, OutputRefs: p.outputs}
+		}
+	}
+	parentCancelled := out.CancelledAt != nil || out.State == contract.StateCancelled
+	for _, p := range f.pieces {
+		piece := contract.CancellationPiece{Key: p.piece, Materialized: true, Accepted: p.state == contract.StateSucceeded, WaveID: p.id,
+			WillNotRun: parentCancelled, Release: f.release(p), Dependents: []string{}}
+		for _, d := range f.deps {
+			if d.piece != p.piece {
+				continue
+			}
+			piece.Dependents = append(piece.Dependents, d.id)
+			if r := f.release(d); r == "pending" {
+				piece.Release = "pending"
+			} else if piece.Release == "not_applicable" && r == "confirmed" {
+				piece.Release = "confirmed"
+			}
+		}
+		slices.Sort(piece.Dependents)
+		scope.Pieces = append(scope.Pieces, piece)
+	}
+	order := map[string]int{}
+	for i, id := range out.FanOut.Children {
+		order[id] = i
+	}
+	slices.SortFunc(scope.Pieces, func(a, b contract.CancellationPiece) int { return order[a.WaveID] - order[b.WaveID] })
+	for _, m := range append(slices.Clone(f.pieces), f.deps...) {
+		scope.Members = append(scope.Members, contract.CancellationMember{JobID: m.id, State: string(m.state), WillNotRun: m.cancelled, Release: f.release(m)})
+	}
+	slices.SortFunc(scope.Members, func(a, b contract.CancellationMember) int { return strings.Compare(a.JobID, b.JobID) })
+	out.CancellationScope = &scope
+	return out
+}
+
+// project computes the job reply from stored facts, live attempts and the
+// latest plan. The reply never echoes run.command or run.env. The caller
+// holds q.mu; history adds the stored attempts outside it.
+func (q *Queue) project(j *store.Job) contract.Job {
+	out := q.record(j)
+	switch r := q.reason(j); {
+	case j.State.Terminal():
+	case r != nil:
+		text := strings.ReplaceAll(r.Code, "_", " ")
+		if r.Detail != "" {
+			text += ": " + r.Detail
+		}
+		out.Reason, out.Hold = text, r.Hold(text)
+		out.VariantAdvice = r.VariantAdvice
+	case len(j.Children) > 0:
+		out.Reason, out.VariantAdvice = q.pieceStatus(j)
+	}
+	if j.CancelledAt != nil || j.State == contract.StateCancelled {
+		c := q.cancellation(j)
+		out.Cancellation = &c
+	}
+	out.PriorityPolicy = q.tier(j.Spec)
+	if e := q.extensionFor(j.Spec); e != nil && j.Attempt > 0 {
+		out.Extension = &contract.ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}
+	}
+	var cur *store.Attempt
+	for _, a := range q.attempts {
+		if a.Ref.Job != j.ID {
+			continue
+		}
+		if a.Ref.Attempt == j.Attempt {
+			cur = a
+		} else {
+			out.Copies = append(out.Copies, attemptCopy(j.Checkpoint, a))
+		}
+	}
+	if cur != nil {
+		current(&out, j.Checkpoint, cur)
+		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
+			out.Reason = q.gpuPlacement(cur)
+		}
+		if cur.App != nil && j.State != contract.StateQueued {
+			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
+		}
+	}
+	return out
+}
+
+// pieceStatus explains the remaining pieces using the live children and
+// the completion tally. Finished children need no database reads.
+func (q *Queue) pieceStatus(j *store.Job) (string, []string) {
+	tally := q.pieces[j.ID]
+	counts := map[contract.JobState]int{}
+	for _, end := range tally.ends {
+		counts[end.state]++
+	}
+	var advice []string
+	for _, id := range j.Children {
+		if c := q.jobs[id]; c != nil {
+			counts[c.State]++
+			if r := q.reason(c); r != nil {
+				for _, a := range r.VariantAdvice {
+					if !slices.Contains(advice, a) {
+						advice = append(advice, a)
+					}
+				}
+			}
+		}
+	}
+	text := fmt.Sprintf("%d/%d pieces accepted", tally.n, len(j.Children))
+	for _, state := range []contract.JobState{contract.StateRunning, contract.StateQueued, contract.StateStopping, contract.StatePaused, contract.StateCancelled, contract.StateFailed} {
+		if n := counts[state]; n > 0 {
+			text += fmt.Sprintf(", %d %s", n, state)
+		}
+	}
+	return text, advice
+}
+
+// applicationProgress is r6.77's application_progress for the current
+// attempt's newest report, aged by the queue's clock since it arrived.
+func applicationProgress(a *store.Attempt, now time.Time) *contract.ApplicationProgress {
+	p := a.App
+	age := p.AgeSeconds + max(0, now.Sub(p.ReceivedAt).Seconds())
+	return &contract.ApplicationProgress{CadenceSeconds: p.Cadence, Completed: p.Completed, Total: p.Total, Unit: p.Unit,
+		Attempt: a.Ref.Attempt, Machine: a.Machine, Session: a.Session, ReceivedAt: p.ReceivedAt, UpdatedAt: p.UpdatedAt,
+		AgeSeconds: age, Stale: p.Cadence > 0 && age > p.Cadence, StageIndex: p.StageIndex, StageCount: p.StageCount,
+		TotalWorkKnown: p.TotalWorkKnown}
+}
+
+// attemptCopy is a reply's copy for attempt a, given its job's newest
+// accepted checkpoint ck.
+func attemptCopy(ck *store.Checkpoint, a *store.Attempt) contract.AttemptCopy {
+	c := contract.AttemptCopy{Attempt: a.Ref.Attempt, Machine: a.Machine, Session: a.Session}
+	if ck != nil && ck.Attempt == a.Ref.Attempt {
+		c.Progress = ck.Generation
+	}
+	return c
+}
+
+// history adds a job's stored attempts to its reply: the files failed
+// attempts kept, and the current attempt once it is no longer live. It
+// reads the job's own attempt rows through the job index, outside q.mu.
+func (q *Queue) history(out contract.Job) contract.Job {
+	if out.Attempt == 0 {
+		return out
+	}
+	live := out.Machine != ""
+	q.db.Read(func(tx *store.Tx) error {
+		var ck *store.Checkpoint
+		if !live {
+			if j, err := tx.Job(out.ID); err == nil && j != nil {
+				ck = j.Checkpoint
+			}
+		}
+		return tx.Attempts("job = ?", []any{out.ID}, func(a *store.Attempt) error {
+			if !live && a.Ref.Attempt == out.Attempt {
+				current(&out, ck, a)
+			}
+			if a.Ref.Attempt <= out.Attempt && a.Machine != "" {
+				out.MemoryAttempts = append(out.MemoryAttempts, attemptMemory(a))
+			}
+			if a.Deletion != nil {
+				if out.WorkerDataDeletions == nil {
+					out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
+				}
+				out.WorkerDataDeletions[a.Ref.Attempt] = *a.Deletion
+			}
+			if len(a.Kept) > 0 {
+				if out.KeptFiles == nil {
+					out.KeptFiles = map[int]contract.FileManifest{}
+				}
+				out.KeptFiles[a.Ref.Attempt] = a.Kept
+			}
+			return nil
+		})
+	})
+	slices.SortFunc(out.MemoryAttempts, func(a, b contract.AttemptMemory) int {
+		return a.Attempt - b.Attempt
+	})
+	return out
+}
+
+// current fills the reply's fields from the job's current attempt; ck is
+// the job's newest accepted checkpoint.
+func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
+	out.Machine, out.Session, out.AllocatedDevices = cur.Machine, cur.Session, cur.Devices
+	out.AssignedAt, out.StartedAt = tptr(cur.GrantedAt), cur.StartedAt
+	out.ReleaseConfirmed = cur.Released
+	if cur.Machine != "" { // a grant; an imported row records only kept files
+		whole := cur.Whole
+		out.DeviceExclusive = &whole
+	}
+	if cur.StartedAt != nil {
+		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
+	}
+	if cur.Live() && cur.EndedAt != nil {
+		out.Copies = append(out.Copies, attemptCopy(ck, cur))
+	}
+}
+
+// gpuPlacement renders the live grant from device custody, including when
+// another attempt holds the same card.
+func (q *Queue) gpuPlacement(a *store.Attempt) string {
+	platform := a.Target.Platform
+	if len(a.Devices) > 1 {
+		return fmt.Sprintf("sharded across %d %s cards", len(a.Devices), platform)
+	}
+	id := a.Devices[0]
+	if !a.Whole {
+		for _, other := range q.attempts {
+			if other != a && other.Live() && other.Machine == a.Machine && slices.Contains(other.Devices, id) {
+				return "one shared " + platform + " card"
+			}
+		}
+	}
+	if _, discrete := a.Expected[id]; !discrete {
+		return "one " + platform + " card with unified RAM"
+	}
+	return "one " + platform + " card"
+}
+
+// reason is a non-terminal job's one reason: core's own, else the plan's.
+func (q *Queue) reason(j *store.Job) *contract.Reason {
+	if j.State == contract.StateRunning || j.State == contract.StateStopping {
+		return nil
+	}
+	if r := coreReason(j); r != nil {
+		return r
+	}
+	if r, ok := q.plan.Reasons[j.ID]; ok {
+		return &r
+	}
+	return nil
+}
+
+// tier names the policy tier a spec falls in.
+func (q *Queue) tier(s contract.Spec) *contract.PriorityPolicyRef {
+	for i, t := range q.policy.Tiers {
+		for _, sel := range t.Selectors {
+			if ok, _ := path.Match(sel, s.Project+"/"+s.Class); ok {
+				return &contract.PriorityPolicyRef{Tier: t.Name, Index: i, Selector: sel, Revision: q.policy.Revision}
+			}
+		}
+	}
+	return &contract.PriorityPolicyRef{Revision: q.policy.Revision}
+}
+
+// View is a consistent read of current facts and the latest plan, plus
+// jobs that finished within retention.
+func (q *Queue) View(ctx context.Context) (contract.View, error) {
+	q.mu.Lock()
+	now := q.clock.Now()
+	v := contract.View{At: now, Plan: q.plan, Policy: q.policy}
+	v.Seq = q.db.Seq()
+	live := map[string]bool{}
+	for _, j := range q.jobs {
+		v.Jobs = append(v.Jobs, q.project(j))
+		live[j.ID] = true
+	}
+	running := map[string][]contract.RunningAttempt{}
+	for _, a := range q.attempts {
+		ra := contract.RunningAttempt{Ref: a.Ref, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
+			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+		if a.StartedAt != nil {
+			ra.StartedAt = *a.StartedAt
+		}
+		running[a.Machine] = append(running[a.Machine], ra)
+	}
+	for _, m := range q.machines {
+		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))
+	}
+	for _, e := range q.exts {
+		v.Extensions = append(v.Extensions, e)
+	}
+	q.mu.Unlock()
+
+	window := q.cfg.FileRetention
+	if window == 0 {
+		window = DefaultFileRetention
+	}
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Jobs("live=0 AND finished >= ?", []any{now.Add(-window).UnixNano()}, func(j *store.Job) error {
+			if !live[j.ID] {
+				v.Jobs = append(v.Jobs, q.record(j))
+				v.Retained++
+			}
+			return nil
+		})
+	})
+	return v, err
+}
+
+// record projects what a job's stored record holds by itself. A finished
+// job read outside the lock carries the same facts as a live one: delivery
+// reads its completion target, batch parent and pieces from the retained view.
+func (q *Queue) record(j *store.Job) contract.Job {
+	out := contract.Job{
+		ID: j.ID, State: j.State, Spec: j.Spec, Revision: j.Revision, DiagnosticCode: j.Diagnostic,
+		Queued: j.Queued, WaitingSince: j.WaitingSince, Front: j.Front,
+		Attempt: j.Attempt, Starts: j.Starts, Losses: j.Losses, InfrastructureRetries: j.InfraRetries, PreemptionCount: j.Preemptions,
+		FinishedAt: j.FinishedAt, CancelledAt: j.CancelledAt, ExitCode: j.ExitCode, ExecutionCause: j.Cause, OutputRefs: j.Outputs,
+		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
+		CompletionTarget: j.Notify,
+	}
+	if j.State.Terminal() {
+		out.FilesExpired = q.expired(j)
+	}
+	if c := j.Checkpoint; c != nil {
+		out.ResumeFiles = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
+		out.Progress = c.Generation
+	}
+	if d := j.Dependency; d != nil {
+		bound := *d
+		if a := j.Spec.After; a != nil {
+			bound.Job, bound.Piece = a.Job, a.Piece
+		}
+		out.Dependency = &bound
+	}
+	if len(j.Children) > 0 {
+		out.FanOut = &contract.FanOutState{Next: len(j.Children), Children: j.Children}
+	}
+	if j.Parent != "" {
+		out.Batch = &contract.BatchState{Parent: j.Parent, Pieces: []contract.FanOutPiece{{Key: j.Piece}}, Concurrency: 1}
+	}
+	return out
+}
+
+// Wait returns as soon as any named job's revision passes the caller's
+// After value, or when Seconds pass.
+func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.WaitReply, error) {
+	if len(r.IDs) == 0 || len(r.IDs) > maxWaitIDs {
+		return contract.WaitReply{}, fieldErr(contract.CodeRequestInvalid, "ids", "wait takes 1 to 256 job IDs")
+	}
+	q.mu.Lock()
+	ids := make([]string, 0, len(r.IDs))
+	for _, id := range r.IDs {
+		j, err := q.find(id)
+		if err != nil {
+			q.mu.Unlock()
+			return contract.WaitReply{}, err
+		}
+		ids = append(ids, j.ID)
+	}
+	reply, moved := q.waitStates(ids, r.After)
+	q.evmu.Lock()
+	seq := q.lastSeq
+	q.evmu.Unlock()
+	q.mu.Unlock()
+	if moved || r.Seconds <= 0 {
+		return reply, nil
+	}
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	events, err := q.Events(ctx, seq)
+	if err != nil {
+		return contract.WaitReply{}, err
+	}
+	timer := q.clock.After(time.Duration(r.Seconds) * time.Second)
+	for done := false; !done; {
+		select {
+		case e, ok := <-events:
+			if !ok {
+				done = true // the queue closed: answer now
+			} else if e.Kind == "job" && want[e.Job] && e.Revision > r.After[e.Job] {
+				done = true
+			}
+		case <-timer:
+			done = true
+		case <-ctx.Done():
+			return contract.WaitReply{}, ctx.Err()
+		}
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	reply, _ = q.waitStates(ids, r.After)
+	return reply, nil
+}
+
+func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.WaitReply, bool) {
+	reply := contract.WaitReply{Jobs: []contract.WaitState{}}
+	moved := false
+	for _, id := range ids {
+		j := q.lookup(id)
+		if j == nil {
+			continue
+		}
+		s := contract.WaitState{ID: j.ID, State: j.State, Revision: j.Revision,
+			Spec: &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}}
+		if r := q.reason(j); r != nil && !j.State.Terminal() {
+			s.Reason = r.Code
+			s.VariantAdvice = r.VariantAdvice
+		} else if len(j.Children) > 0 && !j.State.Terminal() {
+			s.Reason, s.VariantAdvice = q.pieceStatus(j)
+		} else {
+			s.Reason = j.Reason
+		}
+		if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
+			s.StartedAt = a.StartedAt
+		}
+		if j.Revision > after[j.ID] {
+			moved = true
+		}
+		reply.Jobs = append(reply.Jobs, s)
+	}
+	return reply, moved
+}
+
+// Logs returns a job's log chunks after seq.
+func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
+	q.mu.Lock()
+	j, err := q.find(id)
+	q.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	out := []contract.Log{}
+	err = q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Logs, "job = ? AND n > ? ORDER BY n LIMIT 1000", []any{j.ID, after}, func(n string, data []byte) error {
+			var row store.LogRow
+			if err := unmarshal(data, &row); err != nil {
+				return err
+			}
+			out = append(out, contract.Log{Seq: atoi64(n), Attempt: row.Attempt, Text: row.Text})
+			return nil
+		})
+	})
+	return out, err
+}
+
+// Ledger pages a job's retained evidence up to highWater; a negative
+// highWater (the route's default, as in r6.77) pages up to the newest entry.
+// The ledger is complete when its first entry is the job's creation: a job
+// imported at cutover starts its v7 ledger later, without r6.77's entries.
+func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {
+	q.mu.Lock()
+	j, err := q.find(id)
+	var queued time.Time
+	if err == nil {
+		id, queued = j.ID, j.Queued
+	}
+	q.mu.Unlock()
+	if err != nil {
+		return contract.LedgerPage{}, err
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	page := contract.LedgerPage{JobID: id, Entries: []contract.LedgerEntry{}, HighWater: max(highWater, 0), Next: after}
+	err = q.db.Read(func(tx *store.Tx) error {
+		if highWater < 0 {
+			if err := tx.Scan(store.Ledger, "job = ? ORDER BY n DESC LIMIT 1", []any{id}, func(n string, _ []byte) error {
+				page.HighWater = int(atoi64(n))
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		if err := tx.Scan(store.Ledger, "job = ? ORDER BY n LIMIT 1", []any{id}, func(_ string, data []byte) error {
+			var first contract.LedgerEntry
+			if err := unmarshal(data, &first); err != nil {
+				return err
+			}
+			page.Complete = first.At.Equal(queued)
+			return nil
+		}); err != nil {
+			return err
+		}
+		released := map[int]bool{}
+		if err := tx.Attempts("job = ?", []any{id}, func(a *store.Attempt) error {
+			released[a.Ref.Attempt] = a.Released
+			return nil
+		}); err != nil {
+			return err
+		}
+		return tx.Scan(store.Ledger, "job = ? AND n > ? AND n <= ? ORDER BY n LIMIT ?", []any{id, after, page.HighWater, limit}, func(n string, data []byte) error {
+			var e contract.LedgerEntry
+			if err := unmarshal(data, &e); err != nil {
+				return err
+			}
+			e.Sequence = int(atoi64(n))
+			e.ExecutionID = id + "/" + strconv.Itoa(e.Attempt)
+			e.Release = "pending"
+			if released[e.Attempt] {
+				e.Release = "confirmed"
+			}
+			page.Entries = append(page.Entries, e)
+			page.Next = e.Sequence
+			return nil
+		})
+	})
+	// Sequences are queue-wide row numbers, so a short page reached highWater.
+	page.HasMore = len(page.Entries) == limit && page.Next < page.HighWater
+	return page, err
+}

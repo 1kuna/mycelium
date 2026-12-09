@@ -1,0 +1,196 @@
+package env
+
+import (
+	"slices"
+
+	"mycelium/v7/contract"
+)
+
+// Accelerator platforms in tie order; "any" means any of these. fake is CPU
+// code on simulated device inventory (laptop tests).
+var accelerators = []string{"cuda", "xpu", "metal", "fake"}
+
+func invalid(code, msg string) error {
+	return &contract.APIError{Status: 400, Code: code, Message: msg}
+}
+
+func gb(v float64) uint64 { return uint64(v * (1 << 30)) }
+
+// Variants compiles a spec (and its registered extension) into every way it
+// can run: one variant per exact target and platform, with the environment,
+// needs and checks that go with it. Hard facts only; which variant runs
+// where is the planner's cost. A contract.VariantCompiler.
+func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
+	if err := validateGPU(s.Needs.GPU); err != nil {
+		return nil, err
+	}
+	if s.Extension != "" || s.ExtensionDigest != "" || e != nil {
+		return extensionVariants(s, e)
+	}
+	n := s.Needs
+	if n.Memory != "" && n.Memory != "auto" {
+		return nil, invalid("job_memory_invalid", "needs.memory must be auto or omitted")
+	}
+	if n.CPUCores < 0 || n.MinCPUCores < 0 || !finite(n.MemoryGB) || !finite(n.HostMemoryGB) || !finite(n.MinHostMemoryGB) || !finite(n.MinDeviceMemoryGB) {
+		return nil, invalid("job_capacity_invalid", "needs figures must be finite and nonnegative")
+	}
+	platforms, cpuOnly := platformsOf(n)
+	if cpuOnly && (n.GPU != nil || n.MinDeviceMemoryGB > 0) {
+		return nil, invalid("job_platform_invalid", "CPU work cannot select a GPU or require device memory")
+	}
+	fallback := s.AllowCPUFallback && !cpuOnly && !slices.Contains(platforms, "cpu")
+	if fallback && (n.MinDeviceMemoryGB > 0 || n.GPU != nil && n.GPU.Devices != nil) {
+		return nil, invalid("job_placement_invalid", "advanced.allow_cpu_fallback cannot accompany a hard device memory minimum or a device pin")
+	}
+	if fallback {
+		platforms = append(platforms, "cpu")
+	}
+	if ps := s.Environment.Platforms; len(ps) > 0 {
+		platforms = slices.DeleteFunc(platforms, func(p string) bool { return !slices.Contains(ps, p) })
+	}
+	var recipe *contract.EnvironmentRecipe
+	if s.Environment.Name != "" || s.Execution != nil && s.Execution.Main.Environment != "" {
+		return nil, invalid("job_environment_invalid", "named environments are retired; declare environment.lock_file (MY-44)")
+	}
+	if e := s.Environment; e.LockFile != "" {
+		if len(e.Files) == 0 {
+			return nil, invalid("job_environment_invalid", "environment.lock_file must travel with the job: submit it from the project (myce run --entry)")
+		}
+		r := contract.EnvironmentRecipe{Backend: e.Backend, LockFile: e.LockFile, Python: e.Python, Files: e.Files}
+		r.Key = RecipeKey(r)
+		recipe = &r
+	}
+	var out []contract.Variant
+	for _, t := range targetsFor(s.Targets, platforms) {
+		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
+			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(max(n.HostMemoryGB, s.SizeHint.HostMemoryGB)), Network: n.Network,
+			Isolation: s.Isolation, Tools: n.Tools}
+		if s.Disk != nil {
+			v.MinScratch = s.Disk.MinScratchBytes
+		}
+		if t.Platform == "cpu" {
+			// CPU work's memory_gb is RAM; fallback work brings its device size to RAM.
+			v.FirstRunHost = max(v.FirstRunHost, gb(max(n.MemoryGB, s.SizeHint.MemoryGB)))
+			v.CPUFallback = !cpuOnly
+		} else {
+			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(max(n.MemoryGB, s.SizeHint.MemoryGB))
+		}
+		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
+		if recipe != nil {
+			r := *recipe
+			r.Platform = t.Platform
+			v.Environment = &r
+		}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil, invalid("job_platform_invalid", "needs.platform, targets and environment platforms leave no way to run this job")
+	}
+	return out, nil
+}
+
+func validateGPU(gpu *contract.GPUSelection) error {
+	if _, message := gpu.Invalid(); message != "" {
+		return invalid("gpu_selector_invalid", message)
+	}
+	return nil
+}
+
+// platformsOf reads needs.platform: required in order; any or preferred as
+// the preferred ones first, then every other accelerator; and the r6.77
+// reading of a spec with no platform (cores or a bare size mean CPU, a GPU
+// selector means any accelerator).
+func platformsOf(n contract.ResourceNeeds) ([]string, bool) {
+	p := n.Platform
+	switch {
+	case len(p.Required) > 0:
+		return slices.Clone(p.Required), slices.Equal(p.Required, []string{"cpu"})
+	case p.Any || len(p.Preferred) > 0 || n.GPU != nil || n.MinDeviceMemoryGB > 0 || n.CPUCores == 0 && n.MinCPUCores == 0 && n.MemoryGB > 0:
+		out := slices.Clone(p.Preferred)
+		for _, a := range accelerators {
+			if !slices.Contains(out, a) {
+				out = append(out, a)
+			}
+		}
+		return out, false
+	}
+	return []string{"cpu"}, true
+}
+
+// targetsFor crosses declared targets with platforms. No targets means any
+// OS and architecture (empty fields); a target without a platform takes each.
+func targetsFor(declared []contract.ExecutionTarget, platforms []string) []contract.ExecutionTarget {
+	var out []contract.ExecutionTarget
+	if len(declared) == 0 {
+		declared = []contract.ExecutionTarget{{}}
+	}
+	for _, p := range platforms {
+		for _, t := range declared {
+			if t.Platform != "" && t.Platform != p {
+				continue
+			}
+			if c := (contract.ExecutionTarget{OS: t.OS, Arch: t.Arch, Platform: p}); !slices.Contains(out, c) {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+// extensionVariants: an extension runs only as its declared variants, with
+// no inheritance or fallback between them (MY-12).
+func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
+	if e == nil {
+		return nil, invalid("extension_unknown", "the job's extension is not registered")
+	}
+	if s.AllowCPUFallback {
+		return nil, invalid("job_placement_invalid", "advanced.allow_cpu_fallback applies to plain commands; extension work runs on CPU through a declared cpu variant")
+	}
+	isolation := e.Isolation
+	if isolation == "" {
+		isolation = "sandboxed" // extensions run sandboxed by default (MY-25)
+	}
+	declared := e.Variants
+	if len(declared) == 0 { // a single-recipe extension: one variant per platform
+		for _, p := range e.Platforms {
+			declared = append(declared, contract.ExtensionVariant{Target: contract.ExecutionTarget{Platform: p},
+				Needs: contract.ResourceNeeds{MemoryGB: e.MemoryGB, HostMemoryGB: e.HostMemoryGB}})
+		}
+	}
+	var out []contract.Variant
+	for _, ev := range declared {
+		t := ev.Target
+		if len(s.Targets) > 0 && !slices.ContainsFunc(s.Targets, func(d contract.ExecutionTarget) bool {
+			return (d.OS == "" || d.OS == t.OS) && (d.Arch == "" || d.Arch == t.Arch) && (d.Platform == "" || d.Platform == t.Platform)
+		}) {
+			continue
+		}
+		n := ev.Needs
+		if err := validateGPU(n.GPU); err != nil {
+			return nil, err
+		}
+		v := contract.Variant{Target: t, Exclusive: s.ExclusiveDevice, Extension: e.Digest, CPUCores: max(1, n.CPUCores), MinCPUCores: n.MinCPUCores,
+			MinHostBytes: gb(n.MinHostMemoryGB), FirstRunHost: gb(n.HostMemoryGB), Network: n.Network, Isolation: isolation, Tools: n.Tools}
+		if t.Platform == "cpu" {
+			v.FirstRunHost = max(v.FirstRunHost, gb(n.MemoryGB))
+		} else {
+			v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 1, gb(n.MinDeviceMemoryGB), gb(n.MemoryGB)
+		}
+		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
+		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {
+			r = withExtensionFiles(r, e)
+			r.Platform = t.Platform
+			if r.Key == "" {
+				r.Key = RecipeKey(r)
+			}
+			v.Environment = &r
+		}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil, invalid("job_platform_invalid", "no variant of "+e.Name+"@"+e.Version+" matches the job's targets")
+	}
+	return out, nil
+}
+
+var _ contract.VariantCompiler = Variants

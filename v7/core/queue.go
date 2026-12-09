@@ -1,0 +1,689 @@
+// Package core is the queue authority. It implements contract.Queue over
+// package store: facts live in SQLite and in memory, everything else (job
+// replies, reasons, status, estimates) is computed when asked.
+//
+// Locking: q.mu guards memory and every SQLite write. Nothing under q.mu
+// does network or bulk I/O. Methods that verify bytes take a snapshot under
+// the lock, call Blobs.Stat outside it, and recheck their fence inside it.
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// Config wires the queue. Blobs, Planner, Learn and Variants are other
+// pieces' code, injected by package cmd.
+type Config struct {
+	DB       string // SQLite path
+	Clock    contract.Clock
+	Blobs    contract.Blobs // Stat outside the lock only
+	Planner  contract.Planner
+	Learn    func(obs []contract.Observation, now time.Time) contract.Estimator
+	Variants contract.VariantCompiler
+	Register func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
+	// submitted; keyed bindings imported from r6.77 are matched by it.
+	LegacyFingerprint func(contract.Spec) string
+	FileRetention     time.Duration // default 72h; 0 keeps everything
+	RestartGrace      time.Duration // wait for reports before requeueing after a restart
+}
+
+// DefaultFileRetention is MY-47's 72 hours.
+const DefaultFileRetention = 72 * time.Hour
+
+// Queue is the queue authority.
+type Queue struct {
+	cfg   Config
+	db    *store.DB
+	clock contract.Clock
+
+	mu           sync.Mutex
+	jobs         map[string]*store.Job // non-terminal jobs
+	variants     map[string][]contract.Variant
+	pieces       map[string]accepted       // live fan-out parent -> its succeeded pieces
+	specRefusals map[string]string         // job -> why the variant compiler refuses its spec
+	attempts     map[string]*store.Attempt // attempts not yet proven released
+	machines     map[string]*machine
+	exts         map[string]contract.Extension // by digest
+	policy       contract.Policy
+	policyDoc    store.PolicyDoc
+	usage        map[string]store.Use
+	obs          []contract.Observation
+	estimator    contract.Estimator
+	estAt        int // len(obs) the estimator was built from
+	plan         contract.Plan
+	needed       map[string]string // cache or environment key -> highest class of queued work needing it
+	fleet        contract.FleetRelease
+	openedAt     time.Time
+	condemned    map[string]bool   // files condemned by the last CondemnFiles call
+	fence        map[string]uint64 // file -> epoch of its last condemnation change
+	epoch        uint64            // rises with every CondemnFiles call
+	named        map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep        sync.Mutex        // one CondemnFiles pass at a time
+
+	planMu   sync.Mutex // one plan pass at a time
+	dirty    bool
+	planning bool
+	closed   bool
+	wg       sync.WaitGroup
+
+	evmu    sync.Mutex
+	lastSeq uint64
+	subs    map[*subscriber]bool // nil once the queue closes
+}
+
+// machine is one machine's durable record plus its live, volatile state.
+type machine struct {
+	rec         store.Machine
+	sample      contract.Sample
+	lastSeen    time.Time // zero: not heard from since the queue opened
+	period      time.Duration
+	gaps        []time.Duration
+	ready       []string
+	cached      []string
+	workerStops map[contract.AttemptRef]bool
+	reported    int // attempts listed by the last check-in
+	lost        bool
+}
+
+// Open opens the queue database, creating it in an empty state root.
+func Open(cfg Config) (*Queue, error) {
+	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil || cfg.LegacyFingerprint == nil {
+		return nil, errors.New("core: Clock, Planner, Variants, Register and LegacyFingerprint are required")
+	}
+	if cfg.FileRetention < 0 {
+		cfg.FileRetention = DefaultFileRetention
+	}
+	if cfg.RestartGrace <= 0 {
+		// After a restart no machine's period is known: wait three of the
+		// longest periods the queue asks for before declaring anyone lost.
+		cfg.RestartGrace = minAllowance
+	}
+	if err := claimStateRoot(filepath.Dir(cfg.DB), filepath.Base(cfg.DB)); err != nil {
+		return nil, err
+	}
+	db, err := store.Open(cfg.DB, cfg.Clock)
+	if err != nil {
+		return nil, err
+	}
+	q := &Queue{
+		cfg: cfg, db: db, clock: cfg.Clock,
+		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]string{},
+		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
+		exts: map[string]contract.Extension{}, usage: map[string]store.Use{},
+		condemned: map[string]bool{}, fence: map[string]uint64{},
+		subs: map[*subscriber]bool{}, openedAt: cfg.Clock.Now(),
+	}
+	if err := q.load(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	q.lastSeq = db.Seq()
+	db.Subscribe(q.publish)
+	if err := q.resolveOpened(); err != nil {
+		q.Close()
+		return nil, err
+	}
+	return q, nil
+}
+
+// resolveOpened decides every waiting consumer as the queue opens. A stage
+// imported, or written by an earlier build, whose producer has already
+// finished settles now instead of waiting on it for good.
+func (q *Queue) resolveOpened() error {
+	var waiting []string
+	rows := map[string]*store.Job{}
+	err := q.db.Read(func(tx *store.Tx) error {
+		for id, j := range q.jobs {
+			a := j.Spec.After
+			if a == nil || j.CancelledAt != nil || j.Dependency != nil && j.Dependency.State == "ready" {
+				continue
+			}
+			waiting = append(waiting, id)
+			if q.jobs[a.Job] == nil {
+				if err := readProducer(tx, a, rows); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil || len(waiting) == 0 {
+		return err
+	}
+	slices.Sort(waiting)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tx(func(w *txn) error {
+		w.rows = rows
+		for _, id := range waiting {
+			q.resolve(w, id)
+		}
+		return nil
+	})
+}
+
+// claimStateRoot writes the .myce-format marker into a new state root and
+// refuses a non-empty root without it (MY-03).
+func claimStateRoot(dir, dbName string) error {
+	marker := filepath.Join(dir, ".myce-format")
+	if data, err := os.ReadFile(marker); err == nil {
+		if got := strings.TrimSpace(string(data)); got != contract.StateFormat {
+			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root holds another format: " + got}
+		}
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		// The file store (package files) shares the root: blobs, uploads, tmp;
+		// so does the joining identity the installer carries over from r6.77.
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" {
+			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
+		}
+	}
+	return os.WriteFile(marker, []byte(contract.StateFormat), 0o644)
+}
+
+func (q *Queue) load() error {
+	return q.db.Read(func(tx *store.Tx) error {
+		if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
+			j.MemoryRecipe = memoryRecipe(j.Spec)
+			q.jobs[j.ID] = j
+			return nil
+		}); err != nil {
+			return err
+		}
+		for id, j := range q.jobs {
+			if len(j.Children) == 0 {
+				continue
+			}
+			out := newAccepted()
+			for _, cid := range j.Children {
+				c, err := tx.Job(cid)
+				if err != nil {
+					return err
+				}
+				if c != nil && c.State.Terminal() {
+					out.count(c)
+				}
+			}
+			q.pieces[id] = out
+		}
+		if err := tx.Attempts("live=1", nil, func(a *store.Attempt) error { q.attempts[store.AttemptID(a.Ref)] = a; return nil }); err != nil {
+			return err
+		}
+		if err := tx.Scan(store.Machines, "", nil, func(_ string, data []byte) error {
+			m := &machine{}
+			if err := json.Unmarshal(data, &m.rec); err != nil {
+				return err
+			}
+			q.machines[m.rec.ID] = m
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := tx.Scan(store.Extensions, "", nil, func(_ string, data []byte) error {
+			var e contract.Extension
+			if err := json.Unmarshal(data, &e); err != nil {
+				return err
+			}
+			q.exts[e.Digest] = e
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := tx.Scan(store.Usage, "", nil, func(id string, data []byte) error {
+			var u store.Use
+			err := json.Unmarshal(data, &u)
+			q.usage[id] = u
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := q.loadObservations(tx); err != nil {
+			return err
+		}
+		var doc store.PolicyDoc
+		if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
+			return err
+		}
+		p, err := parsePolicy([]byte(doc.YAML))
+		if err != nil {
+			return err
+		}
+		p.Revision = doc.Revision
+		q.policy, q.policyDoc = p, doc
+		if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
+			return err
+		}
+		for id, j := range q.jobs {
+			q.compile(id, j.Spec)
+		}
+		return nil
+	})
+}
+
+// compile runs the variant compiler for job id. A spec it refuses after
+// submission (an extension since removed, an imported job missing what v7
+// needs) has no variants, and the compiler's refusal is the job's reason.
+func (q *Queue) compile(id string, s contract.Spec) {
+	v, err := q.cfg.Variants(s, q.extensionFor(s))
+	q.variants[id] = v
+	delete(q.specRefusals, id)
+	if err != nil {
+		q.variants[id] = nil
+		q.specRefusals[id] = err.Error()
+		var e *contract.APIError
+		if errors.As(err, &e) {
+			q.specRefusals[id] = e.Code + ": " + e.Message
+		}
+	}
+}
+
+func (q *Queue) extensionFor(s contract.Spec) *contract.Extension {
+	if s.ExtensionDigest != "" {
+		if e, ok := q.exts[s.ExtensionDigest]; ok {
+			return &e
+		}
+	}
+	return nil
+}
+
+// Close stops background plan passes and closes the database.
+func (q *Queue) Close() error {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.wg.Wait()
+	q.evmu.Lock()
+	for s := range q.subs {
+		close(s.live)
+	}
+	q.subs = nil
+	q.evmu.Unlock()
+	return q.db.Close()
+}
+
+func newID() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func apiErr(status int, code, msg string) *contract.APIError {
+	return &contract.APIError{Status: status, Code: code, Message: msg}
+}
+
+func fieldErr(code, field, msg string) *contract.APIError {
+	return &contract.APIError{Status: 400, Code: code, Field: field, Message: msg}
+}
+
+func tptr(t time.Time) *time.Time { return &t }
+
+// ---- transactions --------------------------------------------------------
+
+// txn collects one write. Records are copied on first touch, changed on the
+// copy, written in one store transaction, and installed in memory only after
+// the commit, so a failed write leaves memory as it was.
+type txn struct {
+	q               *Queue
+	now             time.Time
+	jobs            map[string]*store.Job
+	before          map[string]contract.JobState
+	attempts        map[string]*store.Attempt
+	machines        map[string]*store.Machine
+	order           []string // job IDs in first-touch order
+	extra           []func(*store.Tx) error
+	obs             []contract.Observation
+	see             []contract.FileRef
+	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
+	notes           map[string]string     // job -> ledger reason for this write
+	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
+	checkinSampleAt time.Time             // incoming sample, still unpublished during reconciliation
+	kick            bool
+}
+
+// tx runs fn and commits its changes. The caller holds q.mu.
+func (q *Queue) tx(fn func(w *txn) error) error {
+	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]contract.JobState{},
+		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]accepted{}}
+	if err := fn(w); err != nil {
+		return err
+	}
+	return w.commit()
+}
+
+// job returns the writable copy of a job, loading a terminal one from the
+// database; nil when unknown.
+func (w *txn) job(id string) *store.Job {
+	if j, ok := w.jobs[id]; ok {
+		return j
+	}
+	j := w.q.jobs[id]
+	if j == nil {
+		j = w.q.storedJob(id)
+		if j == nil {
+			return nil
+		}
+	}
+	c := *j
+	w.jobs[id], w.before[id] = &c, j.State
+	w.order = append(w.order, id)
+	return &c
+}
+
+// view is a job as this write sees it, loading nothing: touched in this
+// write, live in memory, or a row read for the write before the lock. Read
+// only; change a job through job.
+func (w *txn) view(id string) *store.Job {
+	if j := w.jobs[id]; j != nil {
+		return j
+	}
+	if j := w.q.jobs[id]; j != nil {
+		return j
+	}
+	return w.rows[id]
+}
+
+func (w *txn) create(j *store.Job) {
+	w.jobs[j.ID], w.before[j.ID] = j, ""
+	w.order = append(w.order, j.ID)
+}
+
+func (w *txn) attempt(id string) *store.Attempt {
+	if a, ok := w.attempts[id]; ok {
+		return a
+	}
+	a := w.q.attempts[id]
+	if a == nil {
+		return nil
+	}
+	c := *a
+	w.attempts[id] = &c
+	return &c
+}
+
+func (w *txn) machine(id string) *store.Machine {
+	if m, ok := w.machines[id]; ok {
+		return m
+	}
+	m := w.q.machines[id]
+	if m == nil {
+		return nil
+	}
+	c := m.rec
+	w.machines[id] = &c
+	return &c
+}
+
+func (w *txn) note(job, reason string) { w.notes[job] = reason }
+
+func (w *txn) commit() error {
+	q := w.q
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see) == 0 {
+		return nil
+	}
+	_, err := q.db.Write(func(tx *store.Tx) error {
+		for _, id := range w.order {
+			j := w.jobs[id]
+			j.Revision++
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+			if w.before[id] != j.State || w.notes[id] != "" {
+				e := contract.LedgerEntry{At: w.now, Attempt: j.Attempt, Kind: "state", State: string(j.State), Reason: w.notes[id]}
+				if a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})); a != nil {
+					e.Machine, e.Session = a.Machine, a.Session
+				}
+				if err := tx.Ledger(id, e); err != nil {
+					return err
+				}
+			}
+		}
+		for _, a := range w.attempts {
+			if err := tx.PutAttempt(a); err != nil {
+				return err
+			}
+		}
+		for _, m := range w.machines {
+			if err := tx.PutMachine(m); err != nil {
+				return err
+			}
+		}
+		for _, o := range w.obs {
+			if err := tx.Observe(o); err != nil {
+				return err
+			}
+		}
+		if err := tx.SeeFiles(w.now, w.see...); err != nil {
+			return err
+		}
+		for _, fn := range w.extra {
+			if err := fn(tx); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if q.named != nil {
+		for _, r := range w.see {
+			q.named[r.SHA256] = true
+		}
+	}
+	for id, out := range w.pieces {
+		q.pieces[id] = out
+	}
+	for id, j := range w.jobs {
+		if j.State.Terminal() {
+			delete(q.jobs, id)
+			delete(q.variants, id)
+			delete(q.pieces, id)
+			delete(q.specRefusals, id)
+		} else {
+			if _, ok := q.variants[id]; !ok || w.before[id] == "" {
+				q.compile(id, j.Spec)
+			}
+			q.jobs[id] = j
+		}
+	}
+	for id, a := range w.attempts {
+		if a.Live() {
+			q.attempts[id] = a
+		} else {
+			delete(q.attempts, id)
+		}
+	}
+	for id, m := range w.machines {
+		if mm := q.machines[id]; mm != nil {
+			mm.rec = *m
+		} else {
+			q.machines[id] = &machine{rec: *m}
+		}
+	}
+	q.obs = append(q.obs, w.obs...)
+	if w.kick || len(w.jobs)+len(w.attempts) > 0 {
+		q.kickLocked()
+	}
+	return nil
+}
+
+// storedJob reads one job row; nil when unknown.
+func (q *Queue) storedJob(id string) *store.Job {
+	var j *store.Job
+	q.db.Read(func(tx *store.Tx) error {
+		var err error
+		j, err = tx.Job(id)
+		return err
+	})
+	return j
+}
+
+// ---- events ----------------------------------------------------------------
+
+// subscriber is one Events reader. Commits reach it through live while it
+// keeps up; when live fills, the publisher stops sending and signals
+// behind, and the reader reads what it missed from the change log.
+type subscriber struct {
+	live    chan store.Commit
+	behind  chan struct{} // capacity 1
+	lagging bool          // guarded by evmu: the publisher skips this reader
+}
+
+// publish runs on the writer after each commit. It never blocks: a reader
+// that fell behind catches up from the change log.
+func (q *Queue) publish(c store.Commit) {
+	q.evmu.Lock()
+	defer q.evmu.Unlock()
+	q.lastSeq = c.Seq
+	for s := range q.subs {
+		if s.lagging {
+			continue
+		}
+		select {
+		case s.live <- c:
+		default:
+			s.lagging = true
+			s.behind <- struct{}{} // empty: the reader drains it before lagging clears
+		}
+	}
+}
+
+// Events delivers committed changes after seq, in order and without gaps.
+// A reader that falls behind continues from the change log, so a slow
+// reader never loses its stream. The channel closes when ctx ends or the
+// queue closes.
+func (q *Queue) Events(ctx context.Context, after uint64) (<-chan contract.Event, error) {
+	s := &subscriber{live: make(chan store.Commit, 1024), behind: make(chan struct{}, 1)}
+	q.evmu.Lock()
+	if q.subs == nil {
+		q.evmu.Unlock()
+		return nil, errorf("queue closed")
+	}
+	upTo := q.lastSeq
+	q.subs[s] = true
+	q.evmu.Unlock()
+	out := make(chan contract.Event, 64)
+	go func() {
+		defer close(out)
+		defer func() {
+			q.evmu.Lock()
+			delete(q.subs, s)
+			q.evmu.Unlock()
+		}()
+		send := func(c store.Commit) bool {
+			for _, e := range events(c) {
+				select {
+				case out <- e:
+				case <-ctx.Done():
+					return false
+				}
+			}
+			after = c.Seq
+			return true
+		}
+		for {
+			// What live didn't carry, up to upTo, is in the change log.
+			for after < upTo {
+				commits, err := q.db.Changes(after, 256)
+				if err != nil {
+					return
+				}
+				sent := 0
+				for _, c := range commits {
+					if c.Seq > upTo {
+						break
+					}
+					if !send(c) {
+						return
+					}
+					sent++
+				}
+				if sent == 0 {
+					break // pruned past retention: nothing older to read
+				}
+			}
+			select {
+			case c, ok := <-s.live:
+				if !ok {
+					return
+				}
+				if c.Seq > after && !send(c) {
+					return
+				}
+			case <-s.behind:
+				// Everything still in live is at most lastSeq: drop it and
+				// read through lastSeq from the change log instead.
+				q.evmu.Lock()
+				if !q.subs[s] {
+					q.evmu.Unlock()
+					return
+				}
+				for drained := false; !drained; {
+					select {
+					case <-s.live:
+					default:
+						drained = true
+					}
+				}
+				upTo, s.lagging = q.lastSeq, false
+				q.evmu.Unlock()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+// events maps one commit to the public event stream.
+func events(c store.Commit) []contract.Event {
+	var out []contract.Event
+	for _, ch := range c.Changes {
+		e := contract.Event{Seq: c.Seq, At: c.At}
+		switch ch.Table {
+		case store.Jobs:
+			var j struct {
+				ID       string            `json:"id"`
+				State    contract.JobState `json:"state"`
+				Revision uint64            `json:"revision"`
+			}
+			if json.Unmarshal(ch.Data, &j) != nil {
+				continue
+			}
+			e.Kind, e.Job, e.State, e.Revision = "job", j.ID, j.State, j.Revision
+		case store.Machines:
+			e.Kind, e.Machine = "machine", ch.ID
+		case store.Policies:
+			e.Kind = "policy"
+		case store.Receivers:
+			e.Kind = "receiver" // no name: the URL is a secret and the row says nothing else
+		default:
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func errorf(format string, args ...any) error { return fmt.Errorf("core: "+format, args...) }

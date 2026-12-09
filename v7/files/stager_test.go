@@ -1,0 +1,265 @@
+package files
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+)
+
+func tarGz(t *testing.T, files map[string]string) []byte {
+	var buf bytes.Buffer
+	z := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(z)
+	tw.WriteHeader(&tar.Header{Name: "./data/", Typeflag: tar.TypeDir, Mode: 0o755})
+	for name, body := range files {
+		tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body))})
+		tw.Write([]byte(body))
+	}
+	tw.WriteHeader(&tar.Header{Name: "data/latest", Typeflag: tar.TypeSymlink, Linkname: "a.txt"})
+	tw.Close()
+	z.Close()
+	return buf.Bytes()
+}
+
+func readEnvFile(t *testing.T, env map[string]string, key, rel string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(env[key], rel))
+	if err != nil {
+		t.Fatalf("%s/%s: %v", key, rel, err)
+	}
+	return string(data)
+}
+
+func TestStageArchiveAndManifestTreesFromTheNAS(t *testing.T) {
+	ctx := context.Background()
+	nas := t.TempDir()
+	archive := tarGz(t, map[string]string{"data/a.txt": "alpha", "data/b.txt": "beta"})
+	writeFile(t, nas+"/datasets/corpus.tar.gz", archive)
+	writeFile(t, nas+"/trees/v1/x/one.bin", []byte("one"))
+	writeFile(t, nas+"/trees/v1/two.bin", []byte("two"))
+	tree := contract.FileManifest{"x/one.bin": refOf([]byte("one")), "two.bin": refOf([]byte("two"))}
+	manifest, _ := json.Marshal(tree)
+	writeFile(t, nas+"/trees/v1.manifest.json", manifest)
+
+	ref := refOf(archive)
+	launch := contract.Launch{SharedInputs: map[string]contract.SharedInput{
+		"corpus":  {NAS: "datasets/corpus.tar.gz", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes, Archive: "tar.gz", UnpackedBytes: 9},
+		"inline":  {NAS: "trees/v1", Manifest: tree},
+		"listed":  {NAS: "trees/v1", ManifestFile: "trees/v1.manifest.json", SHA256: refOf(manifest).SHA256, SizeBytes: int64(len(manifest)), UnpackedBytes: 6},
+		"one_raw": {NAS: "trees/v1/two.bin", SHA256: refOf([]byte("two")).SHA256, SizeBytes: 3},
+	}}
+	s := NewStager(t.TempDir(), nas, nil, nil)
+	work := t.TempDir()
+	got, err := s.Stage(ctx, launch, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/b.txt") != "beta" || readEnvFile(t, got.Env, "MYCE_INPUT_CORPUS", "data/latest") != "alpha" {
+		t.Fatal("archive not unpacked")
+	}
+	if readEnvFile(t, got.Env, "MYCE_INPUT_INLINE", "x/one.bin") != "one" || readEnvFile(t, got.Env, "MYCE_INPUT_LISTED", "two.bin") != "two" {
+		t.Fatal("manifest trees not staged")
+	}
+	if readEnvFile(t, got.Env, "MYCE_INPUT_ONE_RAW", "") != "two" {
+		t.Fatal("single shared file not staged")
+	}
+	if got.Bytes == 0 {
+		t.Fatal("a cold stage fetched nothing")
+	}
+
+	// A second attempt on this machine reads the verified cache, and the
+	// cache counts as in use while either attempt folder exists.
+	again, err := s.Stage(ctx, launch, t.TempDir())
+	if err != nil || again.Bytes != 0 || again.Env["MYCE_INPUT_CORPUS"] != got.Env["MYCE_INPUT_CORPUS"] {
+		t.Fatalf("warm stage: %+v %v", again, err)
+	}
+	for _, e := range s.Entries() {
+		if !e.InUse {
+			t.Fatalf("%s not in use while attempts read it", e.Key)
+		}
+	}
+
+	// The archive's identity, not its bytes on the NAS, is what is verified.
+	writeFile(t, nas+"/datasets/corpus.tar.gz", append(archive, 0))
+	s2 := NewStager(t.TempDir(), nas, nil, nil)
+	if cause := causeCode(t, func() error { _, err := s2.Stage(ctx, launch, t.TempDir()); return err }()); cause.Class != "integrity" {
+		t.Fatalf("changed archive: %+v", cause)
+	}
+	missing := contract.Launch{SharedInputs: map[string]contract.SharedInput{"gone": {NAS: "datasets/absent.bin", SHA256: ref.SHA256, SizeBytes: 1}}}
+	if cause := causeCode(t, func() error { _, err := s2.Stage(ctx, missing, t.TempDir()); return err }()); cause.Operation != "input_staging" || cause.Class != "not_found" {
+		t.Fatalf("missing source: %+v", cause)
+	}
+}
+
+func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
+	ctx := context.Background()
+	q := newQueueSide(t)
+	put := func(data []byte) contract.FileRef {
+		ref := refOf(data)
+		if err := q.store.Put(ctx, bytes.NewReader(data), ref); err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	var src bytes.Buffer
+	tw := tar.NewWriter(&src)
+	tw.WriteHeader(&tar.Header{Name: "train.py", Typeflag: tar.TypeReg, Mode: 0o755, Size: 5})
+	tw.Write([]byte("print"))
+	tw.Close()
+	launch := contract.Launch{
+		Source: ptr(put(src.Bytes())),
+		Inputs: contract.FileManifest{"data/in.csv": put([]byte("a,b\n")), "cfg.json": put([]byte("{}"))},
+	}
+	s := NewStager(t.TempDir(), "", q.t, nil)
+	work := t.TempDir()
+	if _, err := s.Stage(ctx, launch, work); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(work + "/data/in.csv"); string(b) != "a,b\n" {
+		t.Fatalf("input %q", b)
+	}
+	if info, err := os.Stat(work + "/train.py"); err != nil || info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("source not unpacked with its mode: %v", err)
+	}
+	// The job's copy is its own.
+	if err := os.WriteFile(work+"/cfg.json", []byte("changed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(s.root, "files", launch.Inputs["cfg.json"].SHA256)); string(b) != "{}" {
+		t.Fatal("a job's write reached the cache")
+	}
+	if err := s.Remove(ctx, contract.FileKey(*launch.Source)); err == nil {
+		t.Fatal("eviction took a source still held by an attempt")
+	}
+	writeFile(t, work+"/data/out.csv", []byte("result"))
+	out, err := Collect(work, map[string]string{"data/": ""})
+	if err != nil || len(out) != 1 || out[0] != "data/out.csv" {
+		t.Fatalf("collected %v %v", out, err)
+	}
+
+	expired := contract.Launch{Inputs: contract.FileManifest{"x": refOf([]byte("never stored"))}}
+	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, expired, t.TempDir()); return err }()); cause.Class != "not_found" {
+		t.Fatalf("missing upload: %+v", cause)
+	}
+	staging := filepath.Join(s.root, "tmp")
+	if entries, err := os.ReadDir(staging); err != nil || len(entries) != 0 {
+		t.Fatalf("failed transfer left staging: %v, %v", entries, err)
+	}
+	leftover := filepath.Join(staging, "abandoned.myce-part")
+	writeFile(t, leftover, []byte("partial"))
+	s.staging.RLock()
+	if err := s.PruneStaging(); err != nil {
+		t.Fatal(err)
+	}
+	s.staging.RUnlock()
+	if _, err := os.Stat(leftover); err != nil {
+		t.Fatal("prune disturbed active staging", err)
+	}
+	if err := s.PruneStaging(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Fatal("abandoned staging was retained", err)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func gitBlob(data string) string {
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00%s", len(data), data)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestStageModelSnapshotFromTheHub(t *testing.T) {
+	rev := strings.Repeat("ab", 20)
+	weights := pattern(70_000)
+	config := `{"layers":2}`
+	var auth []string
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = append(auth, r.Header.Get("Authorization"))
+		switch r.URL.Path {
+		case "/api/models/org/tiny/revision/" + rev:
+			json.NewEncoder(w).Encode(map[string]any{"sha": rev, "siblings": []any{
+				map[string]any{"rfilename": "config.json", "size": len(config), "blobId": gitBlob(config)},
+				map[string]any{"rfilename": "model.safetensors", "size": 1, "blobId": strings.Repeat("0", 40),
+					"lfs": map[string]any{"sha256": refOf(weights).SHA256, "size": len(weights)}},
+				map[string]any{"rfilename": "README.md", "size": 3, "blobId": gitBlob("hey")},
+			}})
+		case "/org/tiny/resolve/" + rev + "/config.json":
+			w.Write([]byte(config))
+		case "/org/tiny/resolve/" + rev + "/model.safetensors":
+			w.Write(weights)
+		case "/api/models/org/gated/revision/" + rev:
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer hubSrv.Close()
+	tokenFile := t.TempDir() + "/hf_token"
+	writeFile(t, tokenFile, []byte("hub-secret\n"))
+	s := NewStager(t.TempDir(), "", nil, nil, WithHub(hubSrv.URL, tokenFile, hubSrv.Client()))
+	ctx := context.Background()
+	launch := contract.Launch{Models: map[string]contract.ModelSnapshot{
+		"tiny": {Repo: "org/tiny", Revision: rev, Files: []string{"config.json", "model.safetensors"}}}}
+	got, err := s.Stage(ctx, launch, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readEnvFile(t, got.Env, "MYCE_MODEL_TINY", "config.json") != config || readEnvFile(t, got.Env, "MYCE_MODEL_TINY", "model.safetensors") != string(weights) {
+		t.Fatal("snapshot files differ")
+	}
+	if _, err := os.Stat(filepath.Join(got.Env["MYCE_MODEL_TINY"], "README.md")); !os.IsNotExist(err) {
+		t.Fatal("an unselected file was fetched")
+	}
+	for _, a := range auth {
+		if a != "Bearer hub-secret" {
+			t.Fatalf("hub request without the worker-local token: %q", a)
+		}
+	}
+	calls := len(auth)
+	if again, err := s.Stage(ctx, launch, t.TempDir()); err != nil || again.Bytes != 0 || len(auth) != calls {
+		t.Fatalf("a cached snapshot asked the hub again: %v", err)
+	}
+	attempt := t.TempDir()
+	launch.WorkerData = contract.WorkerDataEphemeral
+	private, err := s.Stage(ctx, launch, filepath.Join(attempt, "work"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := private.Env["MYCE_MODEL_TINY"]
+	rel, err := filepath.Rel(attempt, path)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." ||
+		readEnvFile(t, private.Env, "MYCE_MODEL_TINY", "config.json") != config {
+		t.Fatalf("ephemeral model was not staged in the attempt: %q", path)
+	}
+	if err := os.RemoveAll(attempt); err != nil {
+		t.Fatal(err)
+	}
+	if readEnvFile(t, got.Env, "MYCE_MODEL_TINY", "model.safetensors") != string(weights) {
+		t.Fatal("ephemeral cleanup removed the pre-existing shared model")
+	}
+
+	gated := contract.Launch{Models: map[string]contract.ModelSnapshot{"g": {Repo: "org/gated", Revision: rev}}}
+	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, gated, t.TempDir()); return err }()); cause.Code != "model_snapshot_access" {
+		t.Fatalf("gated: %+v", cause)
+	}
+	short := contract.Launch{Models: map[string]contract.ModelSnapshot{"s": {Repo: "org/tiny", Revision: "main"}}}
+	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, short, t.TempDir()); return err }()); cause.Code != "model_snapshot_revision" {
+		t.Fatalf("branch name: %+v", cause)
+	}
+}

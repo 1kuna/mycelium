@@ -1,0 +1,6 @@
+project: p
+entries:
+  e:
+    run: {command: [true]}
+    wall_time: 1h
+    advanced: {wall_time: 2h}

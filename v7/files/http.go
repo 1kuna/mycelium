@@ -1,0 +1,322 @@
+package files
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// Wire names of the file routes (contract.RouteUploads and friends).
+const (
+	uploadsPath  = "/api/files/uploads/"
+	blobsPath    = "/api/files/blobs/"
+	tusVersion   = "1.0.0"
+	tusContent   = "application/offset+octet-stream"
+	verifiedHead = "X-Myce-Verified-Upload" // a final PATCH names the digest it placed
+	jsonLimit    = 8 * mib
+)
+
+// Handler serves every /api/files/ route: tus uploads, blob reads, the
+// capacity preflight, input claims and checkpoint resume reads. Package api
+// mounts it behind authentication.
+func (s *Store) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(uploadsPath, s.serveUploads)
+	mux.HandleFunc("GET "+blobsPath+"{hash}", s.serveBlob)
+	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", s.serveBlob)
+	mux.HandleFunc("POST /api/files/preflight", s.servePreflight)
+	mux.HandleFunc("POST /api/files/input-claims", serveClaim)
+	return mux
+}
+
+func writeError(w http.ResponseWriter, status int, code, text string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": text, "code": code})
+}
+
+// writeFailure answers a store error with its typed form; private causes
+// never reach the body.
+func writeFailure(w http.ResponseWriter, err error) {
+	var api *contract.APIError
+	switch {
+	case errors.As(err, &api):
+		if api.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(api.RetryAfter/time.Second)))
+		}
+		writeError(w, api.Status, api.Code, api.Message)
+	case errors.Is(err, ErrIntegrity):
+		writeError(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
+	case errors.Is(err, errUploadConflict):
+		writeError(w, http.StatusConflict, "file_upload_conflict", "upload conflicts with stored state")
+	case errors.Is(err, errUploadInterrupted), errors.Is(err, context.Canceled):
+		writeError(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
+	default:
+		writeError(w, http.StatusServiceUnavailable, "file_upload_unavailable", "upload storage unavailable")
+	}
+}
+
+// ---- Blobs ----------------------------------------------------------------
+
+// serveBlob answers GET and HEAD with the exact length, the digest as ETag,
+// and Range for resumed downloads. HEAD is how a sender asks whether to
+// upload: bytes it then reuses must survive until it names them, so HEAD
+// on the queue's store starts their retention age again (OnReused).
+func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("hash")
+	if !validSHA(sha) {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file digest")
+		return
+	}
+	ok, err := s.present(sha, -1)
+	if ok && err == nil && r.Method == http.MethodHead && s.reused != nil {
+		var info os.FileInfo
+		if info, err = os.Lstat(s.blobPath(sha)); err == nil {
+			ok, err = s.reused(r.Context(), contract.FileRef{SHA256: sha, SizeBytes: info.Size()})
+		}
+		var api *contract.APIError
+		if errors.As(err, &api) {
+			writeFailure(w, err)
+			return
+		}
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+		return
+	}
+	if !ok {
+		if _, err := os.Lstat(s.gonePath(sha)); err == nil {
+			writeError(w, http.StatusGone, contract.CodeResultExpired, "stored job files expired after the retention window")
+		} else {
+			writeError(w, http.StatusNotFound, "file_unknown", "no stored file has this digest")
+		}
+		return
+	}
+	f, err := os.Open(s.blobPath(sha))
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
+		return
+	}
+	defer f.Close()
+	w.Header().Set("ETag", `"`+sha+`"`)
+	w.Header().Set("Cache-Control", "private, immutable")
+	http.ServeContent(w, r, "", time.Time{}, f)
+}
+
+// servePreflight answers whether a manifest's missing files fit above the
+// floor.
+func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
+	var manifest contract.FileManifest
+	if !decodeJSON(w, r, &manifest) {
+		return
+	}
+	var need int64
+	for _, ref := range manifest {
+		if !validRef(ref) {
+			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file identity")
+			return
+		}
+		if ok, _ := s.present(ref.SHA256, ref.SizeBytes); !ok {
+			need += ref.SizeBytes
+		}
+	}
+	if err := s.admit(need); err != nil {
+		writeFailure(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte("{\"ok\":true}\n"))
+}
+
+// serveClaim keeps answering clients that ask for an input claim before an
+// upload. Bytes are kept by reference and retention, so any claim is good.
+func serveClaim(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Project string           `json:"project"`
+		Class   string           `json:"class,omitempty"`
+		File    contract.FileRef `json:"file"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Project == "" || !validRef(req.File) {
+		writeError(w, http.StatusBadRequest, "job_spec_invalid", "an input claim names a project and a file")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": "claim-" + req.File.SHA256, "project": req.Project, "class": req.Class, "file": req.File})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, jsonLimit))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid request body")
+		return false
+	}
+	return true
+}
+
+// ---- tus 1.0 ----------------------------------------------------------------
+
+// serveUploads is the tus 1.0 core protocol with creation, keyed by the
+// digest the client declares: POST /api/files/uploads/ creates, HEAD
+// .../SHA256 reports the accepted offset, PATCH .../SHA256 appends.
+// Bytes become a blob only when they verify.
+func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Tus-Resumable", tusVersion)
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Tus-Version", tusVersion)
+		w.Header().Set("Tus-Extension", "creation")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Header.Get("Tus-Resumable") != tusVersion {
+		writeError(w, http.StatusPreconditionFailed, "file_upload_version_unsupported", "missing or unsupported Tus-Resumable version")
+		return
+	}
+	sha := strings.TrimPrefix(r.URL.Path, uploadsPath)
+	switch {
+	case sha == "" && r.Method == http.MethodPost:
+		s.create(w, r)
+	case !validSHA(sha):
+		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
+	case r.Method == http.MethodHead:
+		st, err := s.readUpload(sha)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
+		w.Header().Set("Upload-Length", strconv.FormatInt(st.Size, 10))
+		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodPatch:
+		s.patch(w, r, sha)
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")
+	}
+}
+
+// declared reads Upload-Length and the sha256 entry of Upload-Metadata.
+func declared(r *http.Request) (contract.FileRef, bool) {
+	size, err := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
+	if err != nil || r.Header.Get("Upload-Defer-Length") != "" || r.Header.Get("Upload-Concat") != "" {
+		return contract.FileRef{}, false
+	}
+	ref := contract.FileRef{SizeBytes: size}
+	for _, pair := range strings.Split(r.Header.Get("Upload-Metadata"), ",") {
+		key, encoded, _ := strings.Cut(strings.TrimSpace(pair), " ")
+		if key == "sha256" {
+			value, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				return contract.FileRef{}, false
+			}
+			ref.SHA256 = string(value)
+		}
+	}
+	return ref, validRef(ref)
+}
+
+// create opens a session. Bytes already stored need no session; the client
+// confirms them with HEAD on the blob. Creating takes over the session from
+// any older request, so the offset a following HEAD reports is settled.
+func (s *Store) create(w http.ResponseWriter, r *http.Request) {
+	ref, ok := declared(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
+		return
+	}
+	_, release, err := s.acquire(r.Context(), ref.SHA256)
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
+	defer release()
+	w.Header().Set("Location", uploadsPath+ref.SHA256)
+	if ok, err := s.present(ref.SHA256, ref.SizeBytes); err != nil || ok {
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	if err := s.createUpload(ref); err != nil {
+		writeFailure(w, err)
+		return
+	}
+	if ref.SizeBytes == 0 {
+		st, _ := s.readUpload(ref.SHA256)
+		if st, err = s.appendUpload(st, http.NoBody); err == nil {
+			err = s.finishUpload(st)
+		}
+		if err != nil {
+			writeFailure(w, err)
+			return
+		}
+		w.Header().Set(verifiedHead, ref.SHA256)
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
+	offset, err := strconv.ParseInt(r.Header.Get("Upload-Offset"), 10, 64)
+	if r.Header.Get("Content-Type") != tusContent || err != nil || offset < 0 {
+		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
+		return
+	}
+	ctx, release, err := s.acquire(r.Context(), sha)
+	if err != nil {
+		writeFailure(w, err)
+		return
+	}
+	defer release()
+	// A takeover cancels ctx, but cancellation can't wake a body read already
+	// blocked on a silent sender: cut that read, and give up the session only
+	// after the cut ran.
+	cut := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cut)
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	})
+	defer func() {
+		if !stop() {
+			<-cut
+		}
+	}()
+	st, err := s.readUpload(sha)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
+		return
+	}
+	if offset != st.Offset {
+		writeError(w, http.StatusConflict, "file_upload_offset_mismatch", "upload offset does not match accepted progress")
+		return
+	}
+	if r.ContentLength > st.Size-st.Offset {
+		writeError(w, http.StatusRequestEntityTooLarge, "file_upload_size_exceeded", "upload exceeds its declared size")
+		return
+	}
+	if st, err = s.appendUpload(st, r.Body); err != nil {
+		writeFailure(w, err)
+		return
+	}
+	if st.Offset == st.Size {
+		if err := s.finishUpload(st); err != nil {
+			writeFailure(w, err)
+			return
+		}
+		w.Header().Set(verifiedHead, sha)
+	}
+	w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
+	w.WriteHeader(http.StatusNoContent)
+}

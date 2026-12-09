@@ -1,0 +1,183 @@
+package runtime
+
+/*
+#include <unistd.h>
+int sandbox_check(pid_t pid, const char *operation, int type, ...);
+
+// myce_denies reports whether pid's sandbox denies looking up the global
+// name: 1 denied, 0 allowed. SANDBOX_FILTER_GLOBAL_NAME is 2;
+// SANDBOX_CHECK_NO_REPORT keeps the check out of the sandbox log.
+static int myce_denies(pid_t pid, const char *name) {
+	return sandbox_check(pid, "mach-lookup", 2 | 0x40000000, name);
+}
+*/
+import "C"
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"mycelium/v7/contract"
+)
+
+const sandboxExec = "/usr/bin/sandbox-exec"
+
+// darwinHost groups attempts by session and confines them with Seatbelt.
+// macOS has no kernel memory containment: the RAM pool is uncontained and
+// the opt-in cap is enforced from readings.
+type darwinHost struct{}
+
+func newHost(Config) (host, error) {
+	if _, err := os.Stat(sandboxExec); err != nil {
+		return nil, fmt.Errorf("runtime: Seatbelt unavailable: %w", err)
+	}
+	return darwinHost{}, nil
+}
+
+// WorkerSlice: macOS has no cgroups.
+func WorkerSlice(string) string { return "" }
+
+func detectSandboxes() []string {
+	if _, err := os.Stat(sandboxExec); err != nil {
+		return nil
+	}
+	return []string{"seatbelt"}
+}
+
+func (darwinHost) admit(p *plan) error {
+	p.Policy.Enforcer, p.Policy.Tool = "seatbelt", sandboxExec
+	id := make([]byte, 16)
+	rand.Read(id)
+	p.Policy.Mark = "mycelium.attempt." + hex.EncodeToString(id)
+	if p.Policy.Sandbox {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("runtime: the home folder Seatbelt protects: %w", err)
+		}
+		p.Policy.Home = canonical(home)
+	}
+	return nil
+}
+
+func (darwinHost) renumbers(bool) bool { return false }
+
+type computeMemory struct{}
+
+func readComputeMemory(context.Context) computeMemory { return computeMemory{} }
+
+func setOOMScore(int) error { return nil }
+
+func (darwinHost) devices(*plan, []int, computeMemory) (map[string]uint64, error) {
+	return nil, nil // unified: phys_footprint already counts Metal memory
+}
+
+func (darwinHost) newGroup(p *plan) (group, *syscall.SysProcAttr, error) {
+	return newSessionGroup(0, markedBy(p.Policy.Mark)), &syscall.SysProcAttr{Setsid: true}, nil
+}
+
+func (darwinHost) openGroup(c contract.Custody, p *plan) (group, error) {
+	sid, ok := strings.CutPrefix(c.Group, "session:")
+	n, err := strconv.Atoi(sid)
+	if !ok || err != nil || n != c.Leader {
+		return nil, fmt.Errorf("runtime: custody group %q is not this attempt's session", c.Group)
+	}
+	return newSessionGroup(n, markedBy(p.Policy.Mark)), nil
+}
+
+// markedBy finds the attempt's processes by its Seatbelt mark. The profile
+// survives fork, exec and setsid and can't be removed, so a process that
+// left the session through a parent that lived too briefly to be seen still
+// carries it. Its profile denies the mark and allows the control name; any
+// other live process allows both or, in a deny-by-default sandbox (App
+// Sandbox, another attempt's tighter profile), denies both. A process
+// exiting or gone also reads as denying both, so that answer stands only
+// when the process is still live after it; otherwise the check is unsure.
+// A plan from before marks has none.
+func markedBy(mark string) func(pid int) (member, sure bool) {
+	if mark == "" {
+		return nil
+	}
+	name, control := []byte(mark+"\x00"), []byte(mark+".control\x00")
+	denies := func(pid int, s []byte) bool {
+		return C.myce_denies(C.pid_t(pid), (*C.char)(unsafe.Pointer(&s[0]))) == 1
+	}
+	return func(pid int) (bool, bool) {
+		n, c := denies(pid, name), denies(pid, control)
+		if n && c {
+			_, err := shortInfo(pid)
+			return false, err == nil
+		}
+		return n, true
+	}
+}
+
+func systemRoots(bool) []string { return nil } // Seatbelt starts from allow-default
+
+// confineArgv wraps the launcher in Seatbelt. The profile survives fork and
+// exec and applies to same-user processes.
+func confineArgv(p *plan, launcher []string) ([]string, error) {
+	return append([]string{p.Policy.Tool, "-p", seatbeltProfile(p.Policy)}, launcher...), nil
+}
+
+// seatbeltProfile renders the policy. Plain commands keep the default allow
+// and lose only the hidden paths. Sandboxed work also loses writes outside
+// its folders in the system and user roots, reads of user data it was not
+// granted, signals outside its sandbox, Unix sockets, and the network except
+// its own loopback sidecar ports unless it needs the network.
+func seatbeltProfile(pol policy) string {
+	var b strings.Builder
+	b.WriteString("(version 1)\n(allow default)\n")
+	if pol.Mark != "" {
+		fmt.Fprintf(&b, "(deny mach-lookup (global-name %s))\n", strconv.Quote(pol.Mark))
+	}
+	any := func(op string, paths []string) string {
+		var s strings.Builder
+		s.WriteString("(require-any")
+		for _, p := range paths {
+			fmt.Fprintf(&s, " (%s %s)", op, strconv.Quote(p))
+		}
+		s.WriteString(")")
+		return s.String()
+	}
+	if pol.Sandbox {
+		home := pol.Home
+		granted := append(append([]string{}, pol.Write...), pol.Read...)
+		protected := []string{home, "/Users", "/Volumes", "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/opt", "/private/etc"}
+		fmt.Fprintf(&b, "(deny file-write* (require-all %s (require-not %s)))\n", any("subpath", protected), any("subpath", pol.Write))
+		fmt.Fprintf(&b, "(deny file-read-data (require-all %s (require-not %s)))\n", any("subpath", []string{home, "/Users", "/Volumes"}), any("subpath", granted))
+		b.WriteString("(deny signal (require-not (target same-sandbox)))\n")
+		b.WriteString("(deny network-outbound (remote unix-socket))\n")
+		if !pol.Network {
+			var ports []string
+			for _, p := range pol.Ports {
+				ports = append(ports, "localhost:"+strconv.Itoa(p))
+			}
+			if len(ports) == 0 {
+				b.WriteString("(deny network*)\n")
+			} else {
+				fmt.Fprintf(&b, "(deny network-outbound (require-not %s))\n", any("remote tcp", ports))
+				fmt.Fprintf(&b, "(deny network-inbound (require-not %s))\n", any("local tcp", ports))
+				fmt.Fprintf(&b, "(deny network-bind (require-not %s))\n", any("local tcp", ports))
+			}
+		}
+	}
+	for _, h := range pol.Hide {
+		fmt.Fprintf(&b, "(deny file-read* file-write* (subpath %s))\n", strconv.Quote(h))
+	}
+	return b.String()
+}
+
+// track: the Seatbelt mark keeps the tree, with no tracker in the supervisor.
+func track(*plan) {}
+
+// confine is the Linux Landlock path; Seatbelt confines through sandbox-exec.
+func confine(string, []string) error { return fmt.Errorf("runtime: no Landlock confiner on macOS") }
+
+func ownCgroup() (string, error) { return "", nil } // no cgroups on macOS

@@ -1,0 +1,420 @@
+// Package store is the queue's SQLite database: one table per fact, WAL with
+// synchronous=FULL, short transactions, and an ordered change log. Every
+// committed write is one change set with one sequence number, stable IDs and
+// explicit deletes, published to subscribers after commit (MY-40 stage 1).
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"mycelium/v7/contract"
+
+	_ "modernc.org/sqlite"
+)
+
+// Tables keyed by a stable ID. Extra columns exist only where a query needs
+// them; everything else is the row's JSON data.
+const (
+	Jobs        = "jobs"
+	Attempts    = "attempts"
+	Submissions = "submissions"
+	Machines    = "machines"
+	Files       = "files"
+	Extensions  = "extensions"
+	Parity      = "parity"
+	Receivers   = "receivers"
+	Settings    = "settings"
+	Policies    = "policy"
+	Usage       = "usage"
+)
+
+// Append-only tables: rows get a rising number and are never rewritten.
+const (
+	Logs         = "logs"
+	Ledger       = "ledger"
+	Observations = "observations"
+)
+
+var keyed = map[string][]string{
+	Jobs:        {"project", "live", "finished"},
+	Attempts:    {"job", "live"},
+	Submissions: nil,
+	Machines:    nil,
+	Files:       {"seen"},
+	Extensions:  nil,
+	Parity:      nil,
+	Receivers:   nil,
+	Settings:    nil,
+	Policies:    nil,
+	Usage:       nil,
+}
+
+var appended = map[string][]string{
+	Logs:         {"job", "at"},
+	Ledger:       {"job"},
+	Observations: {"at"},
+}
+
+func schema() []string {
+	out := []string{
+		`CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS changes(seq INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, tbl TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, data BLOB, PRIMARY KEY(seq, n))`,
+		`CREATE INDEX IF NOT EXISTS changes_at ON changes(at)`,
+	}
+	for table, cols := range keyed {
+		defs := ""
+		for _, c := range cols {
+			defs += ", " + c
+		}
+		out = append(out, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s(id TEXT PRIMARY KEY, data BLOB NOT NULL%s)`, table, defs))
+		for _, c := range cols {
+			out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, c, table, c))
+		}
+	}
+	for table, cols := range appended {
+		defs := ""
+		for _, c := range cols {
+			defs += ", " + c
+		}
+		out = append(out, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s(n INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL%s)`, table, defs))
+		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
+	}
+	return out
+}
+
+// Change is one row change inside a commit. Op is put, delete or append.
+type Change struct {
+	Table string          `json:"table"`
+	ID    string          `json:"id"`
+	Op    string          `json:"op"`
+	Data  json.RawMessage `json:"data,omitempty"`
+}
+
+// Commit is one committed write: the unit P10 replicates.
+type Commit struct {
+	Seq     uint64    `json:"seq"`
+	At      time.Time `json:"at"`
+	Changes []Change  `json:"changes"`
+}
+
+// DB is the queue database. Writes go through one connection in order;
+// reads use their own pool and never wait for a writer (WAL).
+type DB struct {
+	w, r  *sql.DB
+	clock contract.Clock
+
+	wmu  sync.Mutex // serializes writes and publication
+	seq  uint64
+	subs []func(Commit)
+}
+
+// Open opens or creates the database at path.
+func Open(path string, clock contract.Clock) (*DB, error) {
+	dsn := func(query string) string {
+		u := url.URL{Scheme: "file", Path: path, RawQuery: query + "&_pragma=busy_timeout(10000)"}
+		return u.String()
+	}
+	w, err := sql.Open("sqlite", dsn("mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"))
+	if err != nil {
+		return nil, err
+	}
+	w.SetMaxOpenConns(1)
+	for _, stmt := range schema() {
+		if _, err := w.Exec(stmt); err != nil {
+			w.Close()
+			return nil, fmt.Errorf("store schema: %w", err)
+		}
+	}
+	r, err := sql.Open("sqlite", dsn("mode=ro&_pragma=query_only(1)"))
+	if err != nil {
+		w.Close()
+		return nil, err
+	}
+	d := &DB{w: w, r: r, clock: clock}
+	var seq sql.NullInt64
+	if err := w.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&seq); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		d.Close()
+		return nil, err
+	}
+	d.seq = uint64(seq.Int64)
+	return d, nil
+}
+
+func (d *DB) Close() error {
+	return errors.Join(d.r.Close(), d.w.Close())
+}
+
+// Seq is the sequence number of the last commit.
+func (d *DB) Seq() uint64 {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	return d.seq
+}
+
+// Subscribe registers fn to receive every commit, in order, right after it
+// is durable. fn runs on the writer's goroutine and must not block.
+func (d *DB) Subscribe(fn func(Commit)) {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	d.subs = append(d.subs, fn)
+}
+
+// Read runs fn in a read transaction: a consistent snapshot of the database.
+func (d *DB) Read(fn func(*Tx) error) error {
+	tx, err := d.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return fn(&Tx{tx: tx})
+}
+
+// Write runs fn in one transaction. Its changes become one commit with the
+// next sequence number; a write with no changes commits nothing new and
+// returns the current sequence.
+func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	tx, err := d.w.Begin()
+	if err != nil {
+		return 0, err
+	}
+	t := &Tx{tx: tx, write: true}
+	if err := fn(t); err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	if len(t.changes) == 0 {
+		return d.seq, tx.Commit()
+	}
+	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
+	for n, ch := range c.Changes {
+		if _, err := tx.Exec(`INSERT INTO changes(seq, n, at, tbl, id, op, data) VALUES(?,?,?,?,?,?,?)`, c.Seq, n, c.At.UnixNano(), ch.Table, ch.ID, ch.Op, []byte(ch.Data)); err != nil {
+			tx.Rollback()
+			return 0, err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('seq', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, c.Seq); err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	d.seq = c.Seq
+	for _, fn := range d.subs {
+		fn(c)
+	}
+	return c.Seq, nil
+}
+
+// Changes returns the commits after seq, oldest first, at most limit.
+func (d *DB) Changes(after uint64, limit int) ([]Commit, error) {
+	rows, err := d.r.Query(`SELECT seq, at, tbl, id, op, data FROM changes WHERE seq > ? ORDER BY seq, n`, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Commit
+	for rows.Next() {
+		var seq uint64
+		var at int64
+		var ch Change
+		var data []byte
+		if err := rows.Scan(&seq, &at, &ch.Table, &ch.ID, &ch.Op, &data); err != nil {
+			return nil, err
+		}
+		ch.Data = data
+		if len(out) == 0 || out[len(out)-1].Seq != seq {
+			if len(out) == limit {
+				break
+			}
+			out = append(out, Commit{Seq: seq, At: time.Unix(0, at).UTC()})
+		}
+		out[len(out)-1].Changes = append(out[len(out)-1].Changes, ch)
+	}
+	return out, rows.Err()
+}
+
+// Prune drops up to limit change-log entries committed before t and
+// reports how many it dropped; the caller repeats it so a long backlog never
+// holds the writer in one statement. Members further behind than that catch
+// up from a snapshot (P10).
+func (d *DB) Prune(before time.Time, limit int) (int64, error) {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	res, err := d.w.Exec(`DELETE FROM changes WHERE rowid IN (SELECT rowid FROM changes WHERE at < ? LIMIT ?)`, before.UnixNano(), limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// Tx is one transaction. Reads see the transaction's own writes.
+type Tx struct {
+	tx      *sql.Tx
+	write   bool
+	changes []Change
+}
+
+var errReadOnly = errors.New("store: write in a read transaction")
+
+// Put stores v as the row id of table, with the table's index columns.
+func (t *Tx) Put(table, id string, v any, cols ...any) error {
+	if !t.write {
+		return errReadOnly
+	}
+	names, ok := keyed[table]
+	if !ok || len(cols) != len(names) {
+		return fmt.Errorf("store: put %s with %d columns", table, len(cols))
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	set := "data=excluded.data"
+	marks := "?,?"
+	for _, n := range names {
+		set += ", " + n + "=excluded." + n
+		marks += ",?"
+	}
+	q := fmt.Sprintf(`INSERT INTO %s(id, data%s) VALUES(%s) ON CONFLICT(id) DO UPDATE SET %s`, table, prefixed(names), marks, set)
+	if _, err := t.tx.Exec(q, append([]any{id, data}, cols...)...); err != nil {
+		return err
+	}
+	t.changes = append(t.changes, Change{Table: table, ID: id, Op: "put", Data: data})
+	return nil
+}
+
+// Delete removes the row id of table, recorded as an explicit delete.
+func (t *Tx) Delete(table, id string) error {
+	if !t.write {
+		return errReadOnly
+	}
+	if _, ok := keyed[table]; !ok {
+		return fmt.Errorf("store: delete from %s", table)
+	}
+	res, err := t.tx.Exec(`DELETE FROM `+table+` WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		t.changes = append(t.changes, Change{Table: table, ID: id, Op: "delete"})
+	}
+	return nil
+}
+
+// Append adds a row to an append-only table and returns its number.
+func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
+	if !t.write {
+		return 0, errReadOnly
+	}
+	names, ok := appended[table]
+	if !ok || len(cols) != len(names) {
+		return 0, fmt.Errorf("store: append %s with %d columns", table, len(cols))
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return 0, err
+	}
+	marks := "?" + strings.Repeat(",?", len(names))
+	res, err := t.tx.Exec(fmt.Sprintf(`INSERT INTO %s(data%s) VALUES(%s)`, table, prefixed(names), marks), append([]any{data}, cols...)...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	t.changes = append(t.changes, Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: data})
+	return n, nil
+}
+
+// Exec runs a bulk statement on an append-only table (retention pruning).
+// Its effect is recorded as one change naming the statement's table.
+func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
+	if !t.write {
+		return 0, errReadOnly
+	}
+	if _, ok := appended[table]; !ok {
+		return 0, fmt.Errorf("store: exec on %s", table)
+	}
+	res, err := t.tx.Exec(`DELETE FROM `+table+` WHERE `+where, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		data, _ := json.Marshal(map[string]any{"where": where, "args": args})
+		t.changes = append(t.changes, Change{Table: table, ID: "*", Op: "delete", Data: data})
+	}
+	return n, nil
+}
+
+// Get loads row id of table into v and reports whether it exists.
+func (t *Tx) Get(table, id string, v any) (bool, error) {
+	var data []byte
+	err := t.tx.QueryRow(`SELECT data FROM `+table+` WHERE id=?`, id).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, json.Unmarshal(data, v)
+}
+
+// Scan calls fn with the id and data of every row of table matching where
+// (SQL after WHERE; "" for all rows), in the order the clause gives.
+func (t *Tx) Scan(table, where string, args []any, fn func(id string, data []byte) error) error {
+	key := "id"
+	if _, ok := appended[table]; ok {
+		key = "n"
+	}
+	q := `SELECT ` + key + `, data FROM ` + table
+	if where != "" {
+		q += ` WHERE ` + where
+	}
+	rows, err := t.tx.Query(q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var data []byte
+		if err := rows.Scan(&id, &data); err != nil {
+			return err
+		}
+		if err := fn(id, data); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// Count returns the number of rows of table matching where.
+func (t *Tx) Count(table, where string, args ...any) (int, error) {
+	q := `SELECT COUNT(*) FROM ` + table
+	if where != "" {
+		q += ` WHERE ` + where
+	}
+	var n int
+	return n, t.tx.QueryRow(q, args...).Scan(&n)
+}
+
+func prefixed(names []string) string {
+	s := ""
+	for _, n := range names {
+		s += ", " + n
+	}
+	return s
+}

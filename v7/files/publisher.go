@@ -1,0 +1,331 @@
+package files
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"mycelium/v7/confine"
+	"mycelium/v7/contract"
+)
+
+// Publisher runs beside one resumable attempt: it restores the newest
+// accepted generation before launch, publishes each newer generation the
+// job writes, and publishes the final one after the process exits. Each
+// step works on its own: an attempt adopted after it exited publishes its
+// final save without Run.
+type Publisher interface {
+	// Restore makes the attempt's checkpoint folder hold l.Resume,
+	// verified, with its marker and acknowledgement, before launch.
+	Restore(ctx context.Context, l contract.Launch) error
+	Run(ctx context.Context) error
+	Final(ctx context.Context) error // after exit: publish the newest generation
+}
+
+// The worker notices a new generation within one poll. Save intervals are
+// minutes (the helper's Young's rule over measured save time and the host's
+// interruption rate), so a one-second look at one marker's metadata costs
+// nothing and adds at most a second to what a sudden loss can lose.
+const markerPoll = time.Second
+
+// markerLimit is the checkpoint contract's bound on generation.json.
+const markerLimit = 1 << 20
+
+type publisher struct {
+	t                contract.Transfer
+	api              contract.WorkerAPI
+	machine, session string
+	dir              string
+	ref              contract.AttemptRef
+	poll             time.Duration
+
+	mu          sync.Mutex // one publication at a time: Run's and Final's
+	accepted    int64      // newest generation the queue accepted
+	pruneBefore int64      // durable local acknowledgement; retry incomplete retirement
+	refused     int64      // newest generation found invalid; never retried
+	seen        os.FileInfo
+}
+
+// NewPublisher returns the publisher for attempt ref's checkpoint folder
+// dir, publishing to api as this machine session.
+func NewPublisher(t contract.Transfer, api contract.WorkerAPI, machine, session, dir string, ref contract.AttemptRef) Publisher {
+	return &publisher{t: t, api: api, machine: machine, session: session, dir: dir, ref: ref, poll: markerPoll}
+}
+
+// marker is generation.json.
+type marker struct {
+	Protocol string `json:"protocol"`
+	Body     struct {
+		Generation  int64                       `json:"generation"`
+		SaveSeconds float64                     `json:"save_seconds"`
+		Files       map[string]contract.FileRef `json:"files"`
+	} `json:"myce_checkpoint"`
+}
+
+// accepted is .myce-accepted.json, which the helper reads.
+type acceptedRecord struct {
+	Protocol   string           `json:"protocol"`
+	Generation int64            `json:"generation"`
+	Marker     contract.FileRef `json:"marker"`
+}
+
+// parseMarker checks the newest generation's marker bytes: at most 1 MiB,
+// the files protocol, a positive generation, and every file a clean path
+// under generation-N/. Names ending .tmp never count.
+func parseMarker(data []byte) (marker, error) {
+	var m marker
+	if len(data) > markerLimit || json.Unmarshal(data, &m) != nil || m.Protocol != contract.CheckpointProtocolFiles ||
+		m.Body.Generation <= 0 || len(m.Body.Files) == 0 {
+		return m, errInvalidGeneration
+	}
+	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(m.Body.Generation, 10) + "/"
+	for name, ref := range m.Body.Files {
+		if strings.HasSuffix(name, ".tmp") {
+			delete(m.Body.Files, name)
+			continue
+		}
+		if !strings.HasPrefix(name, prefix) || !cleanName(name) || !validRef(ref) {
+			return m, errInvalidGeneration
+		}
+	}
+	return m, nil
+}
+
+var errInvalidGeneration = contract.ErrCheckpointInvalid
+
+// broken: an error that proves the generation can never be published, as
+// opposed to a local read the next try may pass.
+func broken(err error) bool {
+	return errors.Is(err, errInvalidGeneration) || errors.Is(err, os.ErrNotExist) || errors.Is(err, confine.ErrNotRegular)
+}
+
+// Run publishes each newer generation until ctx ends or the queue says the
+// attempt is no longer current (contract.ErrStale), which it returns.
+func (p *publisher) Run(ctx context.Context) error {
+	for {
+		if err := p.publish(ctx, false); errors.Is(err, contract.ErrStale) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(p.poll):
+		}
+	}
+}
+
+// Final publishes the newest generation once more after the process exited:
+// a save made on SIGTERM is published here. It returns nil once the newest
+// generation is accepted (or there is none), contract.ErrCheckpointInvalid
+// when it can never be, and any other error when a later try may succeed;
+// the generation then stays on disk.
+func (p *publisher) Final(ctx context.Context) error {
+	p.mu.Lock()
+	p.seen = nil
+	p.mu.Unlock()
+	return p.publish(ctx, true)
+}
+
+// publish sends the newest generation if it is newer than the accepted one.
+// Every file is opened beneath the checkpoint folder through package
+// confine and uploaded from that handle, so a symlink the job plants never
+// sends a file from outside it. While the job runs, publish first names the
+// generation in .myce-sending.json (the helper keeps that generation); it
+// uploads every file and the marker, asks the queue to accept the
+// generation for this attempt, and then writes .myce-accepted.json and
+// retires older generations. After exit (final) no helper is left to
+// retire anything, so the final save is sent without writing a file on a
+// disk the save itself may have filled. A generation newer than the
+// accepted one is never deleted.
+func (p *publisher) publish(ctx context.Context, final bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.retireSuperseded()
+	mf, err := confine.Open(p.dir, contract.CheckpointMarker)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil // no save yet
+	case errors.Is(err, confine.ErrNotRegular):
+		return errInvalidGeneration
+	case err != nil:
+		return err
+	}
+	defer mf.Close()
+	info, err := mf.Stat()
+	if err != nil {
+		return err
+	}
+	if p.seen != nil && os.SameFile(info, p.seen) && info.ModTime().Equal(p.seen.ModTime()) && info.Size() == p.seen.Size() {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(mf, markerLimit+1))
+	if err != nil {
+		return err
+	}
+	m, err := parseMarker(data)
+	gen := m.Body.Generation
+	if err != nil || gen <= p.accepted || gen <= p.refused {
+		p.seen = info
+		if err == nil && gen > p.accepted {
+			err = errInvalidGeneration // found invalid before
+		}
+		return err
+	}
+	if !final {
+		if err := writeAtomic(filepath.Join(p.dir, contract.CheckpointSending), data); err != nil {
+			return err
+		}
+	}
+	markerRef, err := p.t.Put(ctx, mf)
+	if err != nil {
+		return err
+	}
+	if markerRef != (contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}) {
+		return errors.New("the checkpoint marker changed while it was read") // rewritten in place: read it again
+	}
+	for name, want := range m.Body.Files {
+		got, err := p.put(ctx, name)
+		if err == nil && got != want {
+			err = errInvalidGeneration
+		}
+		if broken(err) {
+			p.refused, p.seen = gen, info
+			return errInvalidGeneration
+		}
+		if err != nil {
+			return err
+		}
+	}
+	ack, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{
+		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
+		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files},
+	})
+	if err != nil {
+		return err
+	}
+	if !ack.Accepted && ack.Generation < gen {
+		return errors.New("the queue did not accept the checkpoint")
+	}
+	if err := p.acknowledge(gen, markerRef); err != nil {
+		if !final {
+			return err // the running helper waits for the record: write it next poll
+		}
+		// The queue holds the save. The record is for a running helper, and
+		// none runs after exit: a disk too full for it costs nothing.
+		p.accepted = gen
+	}
+	p.seen = info
+	return nil
+}
+
+// put uploads the checkpoint file name, opened beneath the folder.
+func (p *publisher) put(ctx context.Context, name string) (contract.FileRef, error) {
+	f, err := confine.Open(p.dir, name)
+	if err != nil {
+		return contract.FileRef{}, err
+	}
+	defer f.Close()
+	return p.t.Put(ctx, f)
+}
+
+// acknowledge records generation gen as accepted and retires the
+// generations below it.
+func (p *publisher) acknowledge(gen int64, markerRef contract.FileRef) error {
+	data, _ := json.Marshal(acceptedRecord{Protocol: contract.CheckpointProtocolFiles, Generation: gen, Marker: markerRef})
+	if err := writeAtomic(filepath.Join(p.dir, contract.CheckpointAccepted), data); err != nil {
+		return err
+	}
+	p.accepted = gen
+	p.pruneBefore = gen
+	p.retireSuperseded()
+	return nil
+}
+
+func (p *publisher) retireSuperseded() {
+	if p.pruneBefore == 0 {
+		return
+	}
+	entries, err := os.ReadDir(p.dir)
+	if err != nil {
+		return
+	}
+	done := true
+	for _, e := range entries {
+		n, ok := generationNumber(e.Name())
+		if ok && e.IsDir() && n < p.pruneBefore {
+			if err := os.RemoveAll(filepath.Join(p.dir, e.Name())); err != nil {
+				done = false
+			}
+		}
+	}
+	if done {
+		p.pruneBefore = 0
+	}
+}
+
+// generationNumber parses "generation-N" exactly.
+func generationNumber(name string) (int64, bool) {
+	digits, ok := strings.CutPrefix(name, contract.CheckpointGenerationDir)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != digits {
+		return 0, false
+	}
+	return n, true
+}
+
+// Restore places l.Resume in dir. Files already present with matching bytes
+// stay; the rest come from the queue, verified. The marker is rewritten from
+// the accepted record (the queue keeps the files, not the marker's bytes),
+// with the measured save time, and acknowledged. A save the queue no longer
+// has fails with checkpoint_floor_missing, and the job pauses for its owner.
+func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
+	dir := p.dir
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !l.Resumable || l.Resume == nil {
+		return nil
+	}
+	cp := *l.Resume
+	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10) + "/"
+	for name, ref := range cp.Files {
+		if !strings.HasPrefix(name, prefix) || !cleanName(name) || !validRef(ref) {
+			return fail("checkpoint_restore", "invalid", "checkpoint_floor_missing", errInvalidGeneration)
+		}
+		dest := filepath.Join(dir, filepath.FromSlash(name))
+		if f, err := confine.Open(dir, name); err == nil {
+			got, err := hashReader(f)
+			f.Close()
+			if err == nil && got == ref {
+				continue
+			}
+		}
+		if err := p.t.Get(ctx, ref, dest); err != nil {
+			var api *contract.APIError
+			if errors.As(err, &api) && (api.Status == 404 || api.Status == 410) || errors.Is(err, ErrIntegrity) {
+				return fail("checkpoint_restore", "not_found", "checkpoint_floor_missing", err)
+			}
+			return err
+		}
+	}
+	var m marker
+	m.Protocol = contract.CheckpointProtocolFiles
+	m.Body.Generation, m.Body.Files, m.Body.SaveSeconds = cp.Generation, cp.Files, l.SaveTime.Seconds()
+	data, _ := json.Marshal(m)
+	if err := writeAtomic(filepath.Join(dir, contract.CheckpointMarker), data); err != nil {
+		return err
+	}
+	return p.acknowledge(cp.Generation, contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))})
+}

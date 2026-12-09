@@ -1,0 +1,278 @@
+package files
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"mycelium/v7/contract"
+)
+
+// cutTransport breaks the first PATCH after half its body and records every
+// PATCH's offset and every Range asked.
+type cutTransport struct {
+	base    http.RoundTripper
+	mu      sync.Mutex
+	cut     bool
+	offsets []int64
+	ranges  []string
+}
+
+type cutBody struct {
+	r    io.Reader
+	left int64
+}
+
+func (b *cutBody) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		return 0, errors.New("connection cut")
+	}
+	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	b.left -= int64(n)
+	return n, err
+}
+func (b *cutBody) Close() error { return nil }
+
+func (c *cutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	if r.Method == http.MethodPatch {
+		off, _ := strconv.ParseInt(r.Header.Get("Upload-Offset"), 10, 64)
+		c.offsets = append(c.offsets, off)
+		if !c.cut {
+			c.cut = true
+			r.Body = &cutBody{r: r.Body, left: r.ContentLength / 2}
+		}
+	}
+	if v := r.Header.Get("Range"); v != "" {
+		c.ranges = append(c.ranges, v)
+	}
+	c.mu.Unlock()
+	return c.base.RoundTrip(r)
+}
+
+func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
+	q := newQueueSide(t)
+	cut := &cutTransport{base: q.srv.Client().Transport}
+	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cut})
+	data := pattern(6 * mib)
+	path := t.TempDir() + "/input.bin"
+	writeFile(t, path, data)
+
+	ref, err := putPath(context.Background(), tr, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref != refOf(data) {
+		t.Fatalf("ref %+v", ref)
+	}
+	if len(cut.offsets) != 2 || cut.offsets[0] != 0 || cut.offsets[1] <= 0 || cut.offsets[1] > int64(len(data)/2) {
+		t.Fatalf("PATCH offsets %v: the retry must resume from the server's accepted offset", cut.offsets)
+	}
+	r, err := q.store.Open(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(r)
+	r.Close()
+	if !bytes.Equal(got, data) {
+		t.Fatal("stored bytes differ")
+	}
+}
+
+// rivalTransport lets another sender of the same bytes finish the upload
+// just before this sender's first PATCH, which then finds no session.
+type rivalTransport struct {
+	base  http.RoundTripper
+	rival func()
+	once  sync.Once
+}
+
+func (r *rivalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPatch {
+		r.once.Do(r.rival)
+	}
+	return r.base.RoundTrip(req)
+}
+
+// Two attempts that write byte-identical outputs upload them at once; the
+// one whose session the other finished must find the stored blob, not fail
+// the attempt with file_upload_not_found.
+func TestUploadFinishedByAnotherSenderIsStored(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	rival := &rivalTransport{base: q.srv.Client().Transport, rival: func() {
+		if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+			t.Errorf("rival create: %s", res.Status)
+		}
+		res := rawRequest(t, q, http.MethodPatch, uploadsPath+ref.SHA256, data, map[string]string{
+			"Tus-Resumable": tusVersion, "Upload-Offset": "0", "Content-Type": tusContent,
+		})
+		if res.StatusCode != http.StatusNoContent {
+			t.Errorf("rival patch: %s", res.Status)
+		}
+	}}
+	path := t.TempDir() + "/result.txt"
+	writeFile(t, path, data)
+	got, err := putPath(context.Background(), NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: rival}), path)
+	if err != nil || got != ref {
+		t.Fatalf("Put = %+v, %v", got, err)
+	}
+}
+
+func rawRequest(t *testing.T, q *queueSide, method, path string, body []byte, headers map[string]string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(method, q.srv.URL+path, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	res, err := q.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { res.Body.Close() })
+	return res
+}
+
+func create(t *testing.T, q *queueSide, ref contract.FileRef) *http.Response {
+	return rawRequest(t, q, http.MethodPost, uploadsPath, nil, map[string]string{
+		"Tus-Resumable": tusVersion, "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10),
+		"Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256)) + ",purpose " + base64.StdEncoding.EncodeToString([]byte("job-input")),
+	})
+}
+
+func errorCode(t *testing.T, res *http.Response) string {
+	t.Helper()
+	var body struct{ Code string }
+	json.NewDecoder(res.Body).Decode(&body)
+	return body.Code
+}
+
+func TestCorruptedByteFailsVerificationAndLeavesNoBlob(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := refOf(data)
+	if res := create(t, q, ref); res.StatusCode != http.StatusCreated {
+		t.Fatal(res.Status)
+	}
+	bad := append([]byte(nil), data...)
+	bad[2000] ^= 1
+	res := rawRequest(t, q, http.MethodPatch, uploadsPath+ref.SHA256, bad, map[string]string{
+		"Tus-Resumable": tusVersion, "Upload-Offset": "0", "Content-Type": tusContent,
+	})
+	if res.StatusCode != http.StatusBadRequest || errorCode(t, res) != "file_upload_integrity" {
+		t.Fatalf("got %s", res.Status)
+	}
+	if ok, _ := q.store.Stat(context.Background(), ref); ok {
+		t.Fatal("a corrupted upload became a blob")
+	}
+	if res := rawRequest(t, q, http.MethodHead, blobsPath+ref.SHA256, nil, nil); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("HEAD after corruption: %s", res.Status)
+	}
+	if res := rawRequest(t, q, http.MethodHead, uploadsPath+ref.SHA256, nil, map[string]string{"Tus-Resumable": tusVersion}); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("the corrupted session stayed: %s", res.Status)
+	}
+	if entries, _ := os.ReadDir(q.store.root + "/uploads"); len(entries) != 0 {
+		t.Fatalf("upload bytes left behind: %v", entries)
+	}
+}
+
+func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
+	q := newQueueSide(t)
+	data := pattern(100_000)
+	ref := refOf(data)
+	if err := q.store.Put(context.Background(), bytes.NewReader(data), ref); err != nil {
+		t.Fatal(err)
+	}
+	head := rawRequest(t, q, http.MethodHead, blobsPath+ref.SHA256, nil, nil)
+	if head.StatusCode != 200 || head.ContentLength != ref.SizeBytes || head.Header.Get("ETag") != `"`+ref.SHA256+`"` {
+		t.Fatalf("HEAD %s length %d etag %q", head.Status, head.ContentLength, head.Header.Get("ETag"))
+	}
+	part := rawRequest(t, q, http.MethodGet, blobsPath+ref.SHA256, nil, map[string]string{"Range": "bytes=1000-"})
+	got, _ := io.ReadAll(part.Body)
+	if part.StatusCode != http.StatusPartialContent || !bytes.Equal(got, data[1000:]) {
+		t.Fatalf("Range: %s, %d bytes", part.Status, len(got))
+	}
+
+	// A download cut short resumes from the bytes already here.
+	cut := &cutTransport{base: q.srv.Client().Transport}
+	tr := NewTransfer(q.srv.URL, "secret-token", &http.Client{Transport: cut})
+	dest := t.TempDir() + "/out/data.bin"
+	writeFile(t, dest+".myce-part", data[:30_000])
+	if err := tr.Get(context.Background(), ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+		t.Fatal("resumed download differs")
+	}
+	if len(cut.ranges) != 1 || cut.ranges[0] != "bytes=30000-" {
+		t.Fatalf("ranges %v", cut.ranges)
+	}
+
+	// A wrong prefix is caught by the digest and fetched again from zero.
+	writeFile(t, dest+".myce-part", bytes.Repeat([]byte{9}, 500))
+	os.Remove(dest)
+	if err := tr.Get(context.Background(), ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+		t.Fatal("download after a bad prefix differs")
+	}
+
+	var api *contract.APIError
+	if err := tr.Get(context.Background(), refOf([]byte("absent")), dest+"2"); !errors.As(err, &api) || api.Status != 404 {
+		t.Fatalf("missing file: %v", err)
+	}
+}
+
+func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
+	var extra uint64
+	q := newQueueSide(t)
+	q.store.floor = 1000
+	q.store.disk = func(string) (uint64, uint64, error) { return 1050 + extra, 1 << 40, nil }
+
+	if res := create(t, q, refOf(pattern(100))); res.StatusCode != http.StatusInsufficientStorage || errorCode(t, res) != contract.CodeFileStoreCapacity {
+		t.Fatalf("over the floor: %s", res.Status)
+	}
+	if res := create(t, q, refOf(pattern(40))); res.StatusCode != http.StatusCreated {
+		t.Fatalf("within the room: %s", res.Status)
+	}
+	// The open 40-byte upload holds its room.
+	if res := create(t, q, refOf(pattern(41))); res.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("second upload counted the first's room: %s", res.Status)
+	}
+	small, _ := json.Marshal(contract.FileManifest{"a": refOf(pattern(5))})
+	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", small, nil); res.StatusCode != 200 {
+		t.Fatalf("preflight within room: %s", res.Status)
+	}
+	big, _ := json.Marshal(contract.FileManifest{"a": refOf(pattern(500))})
+	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", big, nil); res.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("preflight over the floor: %s", res.Status)
+	}
+
+	// A refused upload can be retried once the volume has enough room.
+	extra = 100
+	if res := create(t, q, refOf(pattern(100))); res.StatusCode != http.StatusCreated {
+		t.Fatalf("after room became available: %s", res.Status)
+	}
+	claim := rawRequest(t, q, http.MethodPost, "/api/files/input-claims", []byte(`{"project":"p","class":"ci","file":{"sha256":"`+strings.Repeat("a", 64)+`","size_bytes":1}}`), nil)
+	var body map[string]any
+	json.NewDecoder(claim.Body).Decode(&body)
+	if body["id"] != "claim-"+strings.Repeat("a", 64) {
+		t.Fatalf("claim %v", body)
+	}
+	bad := rawRequest(t, q, http.MethodPost, "/api/files/input-claims", []byte(`{"project":"","file":{"sha256":"x","size_bytes":3}}`), nil)
+	if json.NewDecoder(bad.Body).Decode(&body); bad.StatusCode != http.StatusBadRequest || body["code"] != "job_spec_invalid" {
+		t.Fatalf("invalid claim: %s %v", bad.Status, body)
+	}
+}

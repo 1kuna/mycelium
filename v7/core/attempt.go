@@ -1,0 +1,653 @@
+package core
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// Retry budgets (§2.2): production requeues at most twice after counted
+// infrastructure losses; everything else fails at the third.
+const (
+	productionRetries = 2
+	otherLosses       = 3
+)
+
+const usageHalfLife = 24 * time.Hour
+
+// priorityStop reports stops that count toward the two-stop guard.
+func priorityStop(c contract.StopCause) bool {
+	return c == contract.StopPreempt || c == contract.StopRank || c == contract.StopYield
+}
+
+// endAttempt records how an attempt ended and settles its job. res carries
+// the worker's measurements when it reported a result.
+func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult) {
+	if a.EndedAt != nil {
+		return
+	}
+	a.EndedAt, a.Outcome, a.Cause = tptr(w.now), outcome, cause
+	j := w.job(a.Ref.Job)
+	if j == nil {
+		return
+	}
+	o := contract.Observation{Job: j.ID, Work: q.work(j), Variant: a.VariantKey, Machine: a.Machine, At: w.now, Outcome: outcome}
+	if m := q.machines[a.Machine]; m != nil {
+		o.Platform, o.Fingerprint = m.rec.Inventory.Kind, m.rec.Inventory.Fingerprint
+		var stoppedAt time.Time
+		if res != nil {
+			stoppedAt = res.MemoryStopAt
+		}
+		q.fenceMemoryStop(w, a, stoppedAt)
+	}
+	if res != nil {
+		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores
+		a.Peaks = res.Peaks
+		a.PeakSamples = mergePeakSamples(a.PeakSamples, res.PeakSamples, a.Expected)
+		recordWorkerStop(a, res.StopKind, res.MemoryAtStop)
+		if res.MemoryAtStop != nil && cause != nil && cause.RAMAtReserve {
+			a.MemoryAtStop = res.MemoryAtStop
+		}
+	} else if a.StartedAt != nil {
+		o.Run = w.now.Sub(*a.StartedAt)
+	}
+	if len(o.Peaks) > 0 {
+		o.MemoryWork = memoryWork(j)
+	}
+	if j.Checkpoint != nil && j.Checkpoint.Attempt == a.Ref.Attempt {
+		o.SaveSeconds = j.Checkpoint.SaveSeconds
+	}
+	excludeUnprovenMemoryStop(&o, a)
+	w.obs = append(w.obs, o)
+	q.chargeUsage(w, j.Spec.Project, a, o.Run)
+	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
+		return
+	}
+	switch {
+	case j.CancelledAt != nil:
+		q.settleCancel(w, j)
+	case outcome == contract.OutcomeAccepted:
+		j.ExitCode, j.Cause, j.Outputs = res.ExitCode, nil, res.Outputs
+		q.finish(w, j, contract.StateSucceeded, "", "")
+	case outcome == contract.OutcomeJobFault && cause != nil && cause.Code == contract.CauseMemoryOverExpected:
+		// A memory stop is a move (spec §2.5): the job keeps its ID and
+		// spends no retry, and its next attempt waits for the raised E
+		// (memory v2 R5), or under the capacity hold when no machine can
+		// hold it. Failing it lost work a retry at the larger E would run.
+		j.Cause = cause
+		q.requeue(w, j, "memory stop: "+cmp.Or(cause.Reason, "over its expected peak"))
+	case outcome == contract.OutcomeJobFault:
+		if res != nil {
+			j.ExitCode = res.ExitCode
+		}
+		j.Cause = cause
+		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
+	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
+		j.Losses++
+		j.Cause = cause
+		budget := j.Losses >= otherLosses
+		if j.Spec.Class == "production" {
+			budget = j.InfraRetries >= productionRetries
+		}
+		if budget {
+			q.finish(w, j, contract.StateFailed, "infrastructure_retries_exhausted", "infrastructure_retries_exhausted")
+			return
+		}
+		if j.Spec.Class == "production" {
+			j.InfraRetries++
+		}
+		q.requeue(w, j, "lost: "+causeText(cause))
+	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
+		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
+		j.PausedAt = tptr(w.now)
+		w.note(j.ID, "yielded")
+	default:
+		if a.Stop != nil && priorityStop(a.Stop.Cause) {
+			j.PlannedStops++
+			j.LastPlannedStop = w.now
+			if a.Stop.Cause == contract.StopPreempt {
+				j.Preemptions++
+			}
+		}
+		q.requeue(w, j, string(outcome)+": "+causeText(cause))
+	}
+}
+
+// fenceMemoryStop requires RAM observed after the stopped tree exited.
+// A check-in can report release beside a sample from before that release.
+func (q *Queue) fenceMemoryStop(w *txn, a *store.Attempt, stoppedAt time.Time) {
+	if stoppedAt.IsZero() && (a.Stop == nil || a.Stop.Cause != contract.StopMemory) &&
+		(a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
+		return
+	}
+	m := q.machines[a.Machine]
+	if m == nil {
+		return
+	}
+	at := stoppedAt
+	for _, sampleAt := range []time.Time{m.sample.At, w.checkinSampleAt} {
+		if sampleAt.After(at) {
+			at = sampleAt
+		}
+	}
+	if at.After(m.rec.MemoryStopAt) {
+		w.machine(a.Machine).MemoryStopAt = at
+	}
+}
+
+func causeText(c *contract.Cause) string {
+	if c == nil {
+		return "no cause reported"
+	}
+	return strings.Trim(c.Operation+" "+c.Class+" "+c.Code, " ")
+}
+
+// requeue returns a job to the queue. A piece of a paused fan-out returns
+// paused under its parent's pause, so no piece runs until the parent
+// resumes.
+func (q *Queue) requeue(w *txn, j *store.Job, why string) {
+	j.State, j.WaitingSince = contract.StateQueued, w.now
+	w.note(j.ID, why)
+	if h := store.PieceHold(w.jobOr(j.Parent)); h != nil {
+		q.pause(w, j, *h)
+	}
+}
+
+// finish moves a job to a terminal state and keeps its files for retention.
+func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reason string) {
+	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
+	w.note(j.ID, reason)
+	w.see = append(w.see, refs(stored(j.Spec))...)
+	w.see = append(w.see, refs(j.Outputs)...)
+	if j.Dependency != nil {
+		w.see = append(w.see, refs(j.Dependency.Files)...)
+	}
+	if j.Checkpoint != nil {
+		w.see = append(w.see, append(refs(j.Checkpoint.Files), j.Checkpoint.Marker)...)
+	}
+	for _, a := range q.attempts {
+		if a.Ref.Job == j.ID {
+			w.see = append(w.see, refs(a.Kept)...)
+		}
+	}
+	// A failed job's live attempt still stops through the move path.
+	if state != contract.StateSucceeded {
+		if a := w.attempt(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})); a != nil && a.EndedAt == nil && a.Stop == nil {
+			a.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(a.Machine)}
+		}
+	}
+	// A finished fan-out leaves memory with its tally; whether any piece
+	// ran stays on its row, so its status reads no piece rows.
+	if len(j.Children) > 0 {
+		t, ok := w.pieces[j.ID]
+		if !ok {
+			t = q.pieces[j.ID]
+		}
+		j.PiecesRan = t.ran
+	}
+	for _, id := range w.liveChildren(j) {
+		if c := w.job(id); c != nil {
+			j.PiecesRan = j.PiecesRan || c.Attempt > 0
+			q.cancel(w, c, "parent "+string(state))
+		}
+	}
+	if j.Parent != "" {
+		q.settleParent(w, j.Parent)
+	}
+	for _, id := range w.consumers(j) {
+		q.resolve(w, id)
+	}
+}
+
+// settleParent folds a fan-out's pieces into the parent's state. Pieces that
+// finished in earlier writes come from the parent's tally, never their rows:
+// this runs under q.mu on every piece's finish.
+func (q *Queue) settleParent(w *txn, id string) {
+	if w.jobs[id] == nil && q.jobs[id] == nil {
+		return // finished: only its row remembers it
+	}
+	p := w.job(id)
+	if p.State.Terminal() {
+		return
+	}
+	out, ok := w.pieces[id]
+	if !ok {
+		out = q.pieces[id].clone()
+	}
+	pending := false
+	for _, cid := range p.Children {
+		switch c := w.jobs[cid]; {
+		case out.done[cid]:
+		case c != nil && c.State.Terminal():
+			out.count(c)
+		case c != nil || q.jobs[cid] != nil:
+			pending = true
+		default:
+			// Neither live nor tallied: a piece row the queue lost.
+			out.done[cid] = true
+			out.failed = append(out.failed, "?")
+		}
+	}
+	// The parent holds its finished pieces' outputs until it finishes, which
+	// holds them for retention as its own: it settles on refs a piece's
+	// result verified and retention never let go of.
+	w.pieces[id] = out
+	failed := slices.Clone(out.failed)
+	switch {
+	case pending:
+	case len(failed) == 0:
+		p.Outputs = maps.Clone(out.files)
+		q.finish(w, p, contract.StateSucceeded, "", "")
+	case p.CancelledAt != nil:
+		q.finish(w, p, contract.StateCancelled, "", "cancel requested")
+	default:
+		slices.Sort(failed)
+		shown := failed[:min(10, len(failed))]
+		reason := fmt.Sprintf("%d/%d pieces failed: %s", len(failed), len(p.Children), strings.Join(shown, ", "))
+		if len(failed) > len(shown) {
+			reason += fmt.Sprintf(" and %d more", len(failed)-len(shown))
+		}
+		q.finish(w, p, contract.StateFailed, "pieces_failed", reason)
+	}
+}
+
+// liveChildren is a fan-out's pieces that haven't finished, as of this
+// write. A finished piece is only in the store, and nothing more happens to
+// it.
+func (w *txn) liveChildren(j *store.Job) []string {
+	var live []string
+	for _, id := range j.Children {
+		if c := w.jobs[id]; c != nil && !c.State.Terminal() || c == nil && w.q.jobs[id] != nil {
+			live = append(live, id)
+		}
+	}
+	return live
+}
+
+// accepted is a live fan-out's finished pieces: the succeeded pieces'
+// outputs, each under its piece key, how many succeeded, whether any finished
+// piece ever ran, which pieces finished, how each ended, and the keys of
+// those that failed. A finished piece leaves memory; status, settling and
+// `after:` edges on a piece read this tally instead of its stored row, so
+// they read no rows under q.mu.
+type accepted struct {
+	files  contract.FileManifest
+	n      int
+	ran    bool
+	done   map[string]bool     // finished pieces by job ID
+	ends   map[string]pieceEnd // finished pieces by piece key
+	failed []string            // piece keys of finished pieces that didn't succeed
+}
+
+// pieceEnd is how one finished piece ended.
+type pieceEnd struct {
+	exec      contract.AttemptRef
+	state     contract.JobState
+	cancelled bool
+	at        time.Time
+}
+
+func newAccepted() accepted {
+	return accepted{files: contract.FileManifest{}, done: map[string]bool{}, ends: map[string]pieceEnd{}}
+}
+
+// clone is a copy a write may change; memory keeps the original until the
+// write commits.
+func (a accepted) clone() accepted {
+	c := newAccepted()
+	maps.Copy(c.files, a.files)
+	maps.Copy(c.done, a.done)
+	maps.Copy(c.ends, a.ends)
+	c.n, c.ran, c.failed = a.n, a.ran, slices.Clone(a.failed)
+	return c
+}
+
+// count tallies one finished piece once.
+func (a *accepted) count(c *store.Job) {
+	if a.done[c.ID] {
+		return
+	}
+	a.done[c.ID] = true
+	a.ran = a.ran || c.Attempt > 0
+	end := pieceEnd{exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, state: c.State, cancelled: c.CancelledAt != nil}
+	if c.FinishedAt != nil {
+		end.at = *c.FinishedAt
+	}
+	a.ends[c.Piece] = end
+	if c.State != contract.StateSucceeded {
+		a.failed = append(a.failed, c.Piece)
+		return
+	}
+	for name, ref := range c.Outputs {
+		a.files[c.Piece+"/"+name] = ref
+	}
+	a.n++
+}
+
+// consumers is every waiting consumer whose `after:` edge j can decide: an
+// edge on j, or on j as one piece of its parent. A consumer created in this
+// write counts as much as a committed one. Sorted, so a write resolves them
+// in the same order every time.
+func (w *txn) consumers(j *store.Job) []string {
+	names := func(c *store.Job) bool {
+		a := c.Spec.After
+		return a != nil && !c.State.Terminal() && (a.Job == j.ID || j.Parent != "" && a.Job == j.Parent && a.Piece == j.Piece)
+	}
+	var out []string
+	for id, c := range w.q.jobs {
+		if w.jobs[id] == nil && names(c) {
+			out = append(out, id)
+		}
+	}
+	for id, c := range w.jobs {
+		if names(c) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// resolve settles a waiting consumer from its producer's state as this write
+// sees it (§2 Dependencies): ready with the accepted outputs mapped onto its
+// inputs, failed upstream_failed when the producer will never deliver,
+// cancelled when the producer was. It is the one place an edge is decided,
+// called when a consumer is created or opened and whenever the job or piece
+// its edge names finishes, so no order of submit, finish and settle leaves
+// a consumer waiting on a producer that already ended.
+//
+// A fan-out's pieces share its edge, and the fan-out decides it: ready
+// passes to every piece, and a producer that will never deliver fails or
+// cancels the fan-out, which takes its pieces with it. Deciding it per piece
+// would settle the fan-out from whichever pieces existed or finished first.
+func (q *Queue) resolve(w *txn, id string) {
+	c := w.view(id)
+	if c == nil || c.Spec.After == nil || c.State.Terminal() || c.CancelledAt != nil || c.Dependency != nil && c.Dependency.State == "ready" {
+		return
+	}
+	if p := q.fanOut(w, c); p != nil {
+		if p.Dependency != nil && p.Dependency.State == "ready" {
+			q.follow(w, w.job(id), p.Dependency)
+		}
+		return
+	}
+	a := c.Spec.After
+	u := q.upstream(w, a)
+	switch {
+	case u.waiting:
+		return
+	case u.state == contract.StateSucceeded:
+	case u.cancelled:
+		cj := w.job(id)
+		q.cancel(w, cj, "upstream cancelled")
+		cj.Diagnostic = "upstream_cancelled"
+		return
+	default:
+		q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "upstream "+a.Job+" did not succeed")
+		return
+	}
+	if u.kept != nil && q.cfg.FileRetention > 0 && q.clock.Now().After(u.kept.Add(q.cfg.FileRetention)) {
+		q.finish(w, w.job(id), contract.StateFailed, contract.CodeResultExpired, "producer outputs expired")
+		return
+	}
+	files := contract.FileManifest{}
+	for local, source := range a.Outputs {
+		ref, ok := u.outputs[source]
+		if !ok {
+			q.finish(w, w.job(id), contract.StateFailed, "upstream_failed", "producer has no accepted output "+source)
+			return
+		}
+		files[local] = ref
+	}
+	cj := w.job(id)
+	dep := &contract.DependencyState{State: "ready", Execution: u.exec, Files: files}
+	w.see = append(w.see, refs(files)...)
+	if len(cj.Children) == 0 {
+		q.follow(w, cj, dep)
+		return
+	}
+	cj.Dependency = dep
+	w.note(cj.ID, "upstream ready")
+	for _, cid := range w.liveChildren(cj) {
+		q.resolve(w, cid)
+	}
+}
+
+// fanOut is the live fan-out whose edge piece c shares, or nil.
+func (q *Queue) fanOut(w *txn, c *store.Job) *store.Job {
+	if c.Parent == "" {
+		return nil
+	}
+	if p := w.view(c.Parent); p != nil && p.Spec.FanOut != nil && !p.State.Terminal() {
+		return p
+	}
+	return nil
+}
+
+// follow makes a waiting job ready on its decided edge.
+func (q *Queue) follow(w *txn, j *store.Job, dep *contract.DependencyState) {
+	d := *dep
+	d.Files = maps.Clone(dep.Files)
+	j.Dependency, j.WaitingSince = &d, w.now
+	w.note(j.ID, "upstream ready")
+	q.markReady(w, j)
+}
+
+// edge is what an `after:` edge sees of its producer (the job, or the one
+// piece it selects) as of a write.
+type edge struct {
+	waiting   bool // the producer may still deliver
+	state     contract.JobState
+	cancelled bool
+	exec      contract.AttemptRef
+	outputs   contract.FileManifest // accepted outputs by the names the edge maps
+	kept      *time.Time            // when retention last renewed them; nil while a live parent holds them
+}
+
+// upstream reads an edge's producer from memory: this write, the live jobs
+// and the live fan-outs' tallies, then the rows read for this write before
+// the lock (w.rows). It loads nothing.
+func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
+	p := w.view(a.Job)
+	if p == nil {
+		// No such producer, or a finished one this write holds no row of:
+		// the parent of a piece that finished after it, which a finished
+		// parent's cancellation left unable to succeed. Neither delivers.
+		return edge{}
+	}
+	// Cancelling the job an edge names cancels its consumers once committed,
+	// as cancel does for those already waiting, unless it already succeeded.
+	if p.CancelledAt != nil && p.State != contract.StateSucceeded {
+		return edge{cancelled: true}
+	}
+	if a.Piece == "" {
+		if !p.State.Terminal() {
+			return edge{waiting: true}
+		}
+		return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled,
+			exec: contract.AttemptRef{Job: p.ID, Attempt: p.Attempt}, outputs: p.Outputs, kept: p.FinishedAt}
+	}
+	// A piece's outputs stay held while its parent is live; once the parent
+	// finishes, from the piece's finish, or the parent's if it succeeded on
+	// them.
+	kept := func(at time.Time) *time.Time {
+		switch {
+		case !p.State.Terminal():
+			return nil
+		case p.State == contract.StateSucceeded && p.FinishedAt != nil && p.FinishedAt.After(at):
+			return p.FinishedAt
+		}
+		return &at
+	}
+	for _, cid := range p.Children {
+		c := w.view(cid)
+		if c == nil || c.Piece != a.Piece {
+			continue
+		}
+		if !c.State.Terminal() {
+			return edge{waiting: true}
+		}
+		var at time.Time
+		if c.FinishedAt != nil {
+			at = *c.FinishedAt
+		}
+		return edge{state: c.State, cancelled: c.CancelledAt != nil || c.State == contract.StateCancelled,
+			exec: contract.AttemptRef{Job: c.ID, Attempt: c.Attempt}, outputs: c.Outputs, kept: kept(at)}
+	}
+	t, ok := w.pieces[p.ID]
+	if !ok {
+		t, ok = q.pieces[p.ID]
+	}
+	if end, done := t.ends[a.Piece]; ok && done {
+		out := contract.FileManifest{}
+		for _, source := range a.Outputs {
+			if ref, ok := t.files[a.Piece+"/"+source]; ok {
+				out[source] = ref
+			}
+		}
+		return edge{state: end.state, cancelled: end.cancelled, exec: end.exec, outputs: out, kept: kept(end.at)}
+	}
+	if !p.State.Terminal() {
+		return edge{waiting: true}
+	}
+	// A finished parent without the piece: it will never deliver.
+	return edge{state: p.State, cancelled: p.CancelledAt != nil || p.State == contract.StateCancelled}
+}
+
+// expired reports a terminal job whose files passed retention (MY-47).
+func (q *Queue) expired(j *store.Job) bool {
+	return q.cfg.FileRetention > 0 && j.FinishedAt != nil && q.clock.Now().After(j.FinishedAt.Add(q.cfg.FileRetention))
+}
+
+// work is the observation identity of a job: its extension, or its project
+// and command (a fan-out's pieces share their parent's).
+func (q *Queue) work(j *store.Job) contract.WorkKey {
+	s := j.Spec
+	if j.Parent != "" {
+		if p := q.jobs[j.Parent]; p != nil {
+			s = p.Spec
+		}
+	}
+	if s.ExtensionDigest != "" && len(s.ExtensionCheck) > 0 {
+		// A check measures the check, not the extension's work.
+		return contract.WorkKey("extension-check:" + s.ExtensionDigest)
+	}
+	if s.ExtensionDigest != "" {
+		return contract.WorkKey("extension:" + s.ExtensionDigest)
+	}
+	cmd := s.Run.Command
+	if s.Execution != nil {
+		cmd = s.Execution.Main.Command
+	}
+	data, _ := json.Marshal([]any{s.Project, cmd})
+	sum := sha256.Sum256(data)
+	return contract.WorkKey("command:" + hex.EncodeToString(sum[:8]))
+}
+
+// chargeUsage adds an attempt's slot-seconds to its project's decayed use.
+func (q *Queue) chargeUsage(w *txn, project string, a *store.Attempt, run time.Duration) {
+	if run <= 0 {
+		return
+	}
+	u := decay(q.usage[project], w.now)
+	u.Seconds += run.Seconds() * float64(max(1, len(a.Devices)))
+	q.usage[project] = u
+	w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Usage, project, u) })
+}
+
+func decay(u store.Use, now time.Time) store.Use {
+	if !u.At.IsZero() && now.After(u.At) {
+		u.Seconds *= math.Exp2(-now.Sub(u.At).Seconds() / usageHalfLife.Seconds())
+	}
+	u.At = now
+	return u
+}
+
+// settleCancel finishes a cancelled job once none of its attempts can still
+// hold a machine.
+func (q *Queue) settleCancel(w *txn, j *store.Job) {
+	if j.State.Terminal() {
+		return
+	}
+	if q.holding(w, j.ID) {
+		j.State = contract.StateStopping
+		return
+	}
+	q.finish(w, j, contract.StateCancelled, "", "cancel requested")
+}
+
+// holding reports whether any attempt of the job still holds a machine.
+func (q *Queue) holding(w *txn, job string) bool {
+	for id, a := range q.attempts {
+		if a.Ref.Job != job {
+			continue
+		}
+		if wa := w.attempts[id]; wa != nil {
+			a = wa
+		}
+		if a.Live() {
+			return true
+		}
+	}
+	for _, a := range w.attempts {
+		if a.Ref.Job == job && a.Live() {
+			return true
+		}
+	}
+	return false
+}
+
+// cancel commits a cancellation: the job will not run again, running work
+// stops through the move path, pieces and registered dependents follow.
+func (q *Queue) cancel(w *txn, j *store.Job, why string) {
+	if j.State.Terminal() && j.CancelledAt == nil && j.CancelAcked == nil {
+		j.CancelAcked = tptr(w.now)
+	}
+	if j.State.Terminal() || j.CancelledAt != nil {
+		return
+	}
+	j.CancelledAt = tptr(w.now)
+	w.note(j.ID, why)
+	for _, a := range q.attempts {
+		if a.Ref.Job != j.ID {
+			continue
+		}
+		if wa := w.attempt(store.AttemptID(a.Ref)); wa.EndedAt == nil && (wa.Stop == nil || wa.Stop.Cause != contract.StopCancel) {
+			wa.Stop = &store.StopOrder{Cause: contract.StopCancel, At: w.now, Grace: q.window(wa.Machine)}
+		}
+	}
+	for _, id := range w.liveChildren(j) {
+		q.cancel(w, w.job(id), "parent cancelled")
+	}
+	for id, c := range q.jobs {
+		if c.Spec.After != nil && c.Spec.After.Job == j.ID && q.fanOut(w, c) == nil {
+			cj := w.job(id)
+			q.cancel(w, cj, "upstream cancelled")
+			cj.Diagnostic = "upstream_cancelled"
+		}
+	}
+	if len(j.Children) > 0 {
+		q.settleParent(w, j.ID)
+		return
+	}
+	q.settleCancel(w, j)
+}
+
+// window is one control window for a machine: its measured check-in
+// allowance, the time a stop or kill directive needs to reach it.
+func (q *Queue) window(machine string) time.Duration {
+	if m := q.machines[machine]; m != nil {
+		return m.allowance()
+	}
+	return minAllowance
+}

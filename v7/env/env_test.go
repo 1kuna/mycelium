@@ -1,0 +1,448 @@
+package env
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
+)
+
+// execRunner is a contract.Runner that runs real commands with os/exec and
+// records every ProcessSpec it was given.
+type execRunner struct {
+	mu    sync.Mutex
+	specs []contract.ProcessSpec
+}
+
+type execProcess struct {
+	ref  contract.AttemptRef
+	cmd  *exec.Cmd
+	done chan contract.Exit
+}
+
+func (r *execRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	r.mu.Lock()
+	r.specs = append(r.specs, s)
+	r.mu.Unlock()
+	c := exec.CommandContext(ctx, s.Command[0], s.Command[1:]...)
+	c.Dir, c.Stdout, c.Stderr = s.Workdir, s.Logs, s.Logs
+	for k, v := range s.Env {
+		if k != "MYCE_TOKEN" {
+			c.Env = append(c.Env, k+"="+v)
+		}
+	}
+	if err := c.Start(); err != nil {
+		return nil, err
+	}
+	p := &execProcess{ref: s.Ref, cmd: c, done: make(chan contract.Exit, 1)}
+	go func() {
+		_ = c.Wait()
+		p.done <- contract.Exit{Code: c.ProcessState.ExitCode(), At: time.Now()}
+	}()
+	return p, nil
+}
+
+func (r *execRunner) Adopt(context.Context, contract.Custody, io.Writer, int64) (contract.Process, error) {
+	return nil, nil
+}
+
+func (r *execRunner) started() []contract.ProcessSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.specs)
+}
+
+func (p *execProcess) Ref() contract.AttemptRef   { return p.ref }
+func (p *execProcess) Custody() contract.Custody  { return contract.Custody{} }
+func (p *execProcess) Done() <-chan contract.Exit { return p.done }
+func (p *execProcess) Terminate() error           { return p.cmd.Process.Signal(os.Interrupt) }
+func (p *execProcess) Kill() error                { return p.cmd.Process.Kill() }
+func (p *execProcess) Freeze() error              { return nil }
+func (p *execProcess) Thaw(bool) error            { return nil }
+func (p *execProcess) Started() (time.Time, bool) { return time.Time{}, false }
+func (p *execProcess) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{}, nil
+}
+
+type sweeper struct {
+	registered []contract.Evictable
+	needs      []uint64
+}
+
+func (s *sweeper) Register(e contract.Evictable) { s.registered = append(s.registered, e) }
+func (s *sweeper) SetNeeded(map[string]string)   {}
+func (s *sweeper) Need(_ context.Context, _ string, b uint64) error {
+	s.needs = append(s.needs, b)
+	return nil
+}
+
+func newCache(t *testing.T) (*Cache, *execRunner, *sweeper) {
+	r, sw := &execRunner{}, &sweeper{}
+	c := New(t.TempDir(), sw, r).(*Cache)
+	if len(sw.registered) != 1 {
+		t.Fatal("cache not registered with the sweep")
+	}
+	return c, r, sw
+}
+
+func need(t *testing.T, tool string) {
+	if _, err := exec.LookPath(tool); err != nil {
+		t.Skip(tool + " is not installed")
+	}
+}
+
+func run(t *testing.T, dir string, argv ...string) string {
+	t.Helper()
+	c := exec.Command(argv[0], argv[1:]...)
+	c.Dir = dir
+	out, err := c.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %v\n%s", argv, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// A uv lock builds once from its exact bytes, offline-capable, and is reused
+// until evicted; eviction makes the next use a rebuild.
+func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
+	need(t, "uv")
+	need(t, "python3")
+	src := t.TempDir()
+	version := run(t, src, "python3", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')")
+	os.WriteFile(filepath.Join(src, "pyproject.toml"), []byte("[project]\nname = \"fixture\"\nversion = \"0\"\nrequires-python = \">="+version+"\"\ndependencies = []\n"), 0644)
+	run(t, src, "uv", "lock", "--offline", "--quiet")
+	files := map[string][]byte{}
+	for _, n := range []string{"uv.lock", "pyproject.toml"} {
+		files[n], _ = os.ReadFile(filepath.Join(src, n))
+	}
+	c, r, _ := newCache(t)
+	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{
+		LockFile: "uv.lock", Python: version, Files: files,
+		Build: []string{"/bin/sh", "-c", `printf '#!/bin/sh\nexec "%s" -c "print(42)"\n' "$PWD/venv/bin/python" > venv/bin/fixture && chmod +x venv/bin/fixture`},
+	}, Logs: &bytes.Buffer{}}
+	key := RecipeKey(req.Recipe)
+	legacy := filepath.Join(c.root, "envs", key)
+	if err := os.MkdirAll(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := json.Marshal(marker{Key: key})
+	if err := os.WriteFile(filepath.Join(legacy, markerFile), old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(c.Ready(contract.Inventory{}), key) {
+		t.Fatal("relocated cache was advertised ready")
+	}
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err, req.Logs)
+	}
+	if _, err := os.Stat(filepath.Join(act.Dir, "venv", "bin", "python")); err != nil || !strings.HasPrefix(act.Env["PATH"], filepath.Join(act.Dir, "venv", "bin")) {
+		t.Fatalf("activation %+v: %v", act, err)
+	}
+	if got := run(t, src, filepath.Join(act.Dir, "venv", "bin", "fixture")); got != "42" {
+		t.Fatalf("wrapper output %q, want 42", got)
+	}
+	for _, s := range r.started() {
+		if _, ok := s.Env["MYCE_TOKEN"]; ok || len(s.Devices) > 0 {
+			t.Fatalf("a build saw the token or a device: %+v", s)
+		}
+	}
+	builds := len(r.started())
+	c.Release(act.Key)
+	if again, err := c.Prepare(t.Context(), req); err != nil || again.Dir != act.Dir || len(r.started()) != builds {
+		t.Fatalf("present environment rebuilt: %v", err)
+	}
+	c.Release(act.Key)
+	if !slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
+		t.Fatal("built environment not ready")
+	}
+	entries := c.Entries()
+	i := slices.IndexFunc(entries, func(e contract.CacheEntry) bool { return e.Key == act.Key })
+	if i < 0 || entries[i].Bytes == 0 || entries[i].InUse {
+		t.Fatalf("entries %+v", entries)
+	}
+	if err := c.Remove(t.Context(), uvDownloadsKey); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(t, src, filepath.Join(act.Dir, "venv", "bin", "fixture")); got != "42" {
+		t.Fatalf("wrapper output after reclaiming downloads = %q, want 42", got)
+	}
+	if err := c.Remove(t.Context(), act.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(legacy, markerFile)); err != nil {
+		t.Fatalf("legacy environment was touched: %v", err)
+	}
+	if slices.Contains(c.Ready(contract.Inventory{}), act.Key) {
+		t.Fatal("evicted environment still ready")
+	}
+	if _, err := c.Prepare(t.Context(), req); err != nil || len(r.started()) == builds {
+		t.Fatalf("evicted environment did not rebuild: %v", err)
+	}
+	if _, err := c.Prepare(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Remove(t.Context(), act.Key); err == nil {
+		t.Fatal("removed an environment a live attempt holds")
+	}
+}
+
+func TestNPMBuild(t *testing.T) {
+	need(t, "npm")
+	files := map[string][]byte{
+		"package.json":      []byte(`{"name": "fixture", "version": "1.0.0"}`),
+		"package-lock.json": []byte(`{"name": "fixture", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "fixture", "version": "1.0.0"}}}`),
+	}
+	c, _, _ := newCache(t)
+	logs := &bytes.Buffer{}
+	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "package-lock.json", Files: files}, Logs: logs})
+	if err != nil {
+		t.Fatal(err, logs)
+	}
+	if act.Env["NODE_PATH"] != filepath.Join(act.Dir, "node_modules") {
+		t.Fatalf("activation %+v", act.Env)
+	}
+}
+
+func TestPixiBuild(t *testing.T) {
+	need(t, "pixi")
+	src := t.TempDir()
+	platform := map[string]string{"darwin/arm64": "osx-arm64", "darwin/amd64": "osx-64", "linux/amd64": "linux-64", "linux/arm64": "linux-aarch64"}[runtime.GOOS+"/"+runtime.GOARCH]
+	os.WriteFile(filepath.Join(src, "pixi.toml"), []byte("[workspace]\nname = \"fixture\"\nchannels = [\"conda-forge\"]\nplatforms = [\""+platform+"\"]\n"), 0644)
+	run(t, src, "pixi", "lock")
+	files := map[string][]byte{}
+	for _, n := range []string{"pixi.lock", "pixi.toml"} {
+		files[n], _ = os.ReadFile(filepath.Join(src, n))
+	}
+	c, _, _ := newCache(t)
+	logs := &bytes.Buffer{}
+	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "pixi", LockFile: "pixi.lock", Files: files}, Logs: logs})
+	if err != nil || act.Env["CONDA_PREFIX"] != filepath.Join(act.Dir, ".pixi", "envs", "default") {
+		t.Fatal(err, act.Env, logs)
+	}
+}
+
+// The fixture extension: a build-only environment and a check that copies
+// its input to its output, compared exactly with the bundled baseline.
+// attemptEnv is the launching attempt's environment the worker hands a check.
+func attemptEnv(t *testing.T, x *contract.Extension) func(contract.Activation) map[string]string {
+	root := t.TempDir()
+	d := contract.AttemptDirs{Root: root, Work: root, Tmp: root, Checkpoint: root, Scratch: root}
+	l := &contract.Launch{Ref: contract.AttemptRef{Job: "job-1", Attempt: 1}, Extension: x, Variant: contract.Variant{Target: x.Variants[0].Target}}
+	return func(a contract.Activation) map[string]string {
+		return procenv.Attempt(os.Environ(), l, d, a, nil, nil, "m")
+	}
+}
+
+func fixtureExtension(t *testing.T, check string) *contract.Extension {
+	target := contract.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}
+	x := contract.Extension{Name: "fixture", Version: "1", Purpose: "test", Variants: []contract.ExtensionVariant{{
+		Target:       target,
+		Environments: map[string]contract.EnvironmentRecipe{"tools": {Build: []string{"sh", "-c", "mkdir -p {root}/bin"}}},
+		Execution:    contract.ExecutionSpec{Main: contract.ExecutionMember{Command: []string{"true"}, Environment: "tools"}},
+		Check:        []string{"sh", "{extension}/check.sh"},
+		Baselines:    map[string]contract.ExtensionBaseline{"extension:fixture": {Input: "in.txt", Output: "out.txt", Measure: "exact", Native: "n", Variation: "v"}},
+	}}}
+	yamlDoc := "name: fixture\nversion: \"1\"\npurpose: test\nvariants:\n  - target: {os: " + runtime.GOOS + ", arch: " + runtime.GOARCH + ", platform: fake}\n" +
+		"    environments: {tools: {build: [sh, -c, 'mkdir -p {root}/bin']}}\n    needs: {memory_gb: 0}\n" +
+		"    execution: {main: {command: [\"true\"], environment: tools}}\n    check: [sh, '{extension}/check.sh']\n" +
+		"    baselines: {'extension:fixture': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}\n"
+	x.Files = map[string][]byte{"extension.yaml": []byte(yamlDoc), "check.sh": []byte(check), "in.txt": []byte("same\n"), "out.txt": []byte("same\n")}
+	registered, err := Register(x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &registered
+}
+
+// #2832: qualification is derived. A passed check counts only on devices
+// whose fingerprints match; a driver change or an eviction turns it back
+// into preparation, which the next Prepare does by itself. The check holds
+// only its own card.
+func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
+	t.Setenv("MYCE_TOKEN", "fleet-secret")
+	x := fixtureExtension(t, `test -z "${MYCE_TOKEN:-}" && test "$MYCE_JOB_ID" = job-1 && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	v := x.Variants[0]
+	c, r, _ := newCache(t)
+	card := contract.Device{ID: "fake:1", Platform: "fake", Fingerprint: "driver-a"}
+	inv := contract.Inventory{Devices: []contract.Device{{ID: "fake:0", Platform: "fake", Fingerprint: "driver-a"}, card}}
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, Devices: []contract.Device{card}, JobEnv: attemptEnv(t, x)}
+	checks := func() int {
+		n := 0
+		for _, s := range r.started() {
+			if s.Command[0] == "sh" && strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh") {
+				if len(s.Devices) != 1 || s.Devices[0].ID != "fake:1" {
+					t.Fatalf("check bound %v, want only its card", s.Devices)
+				}
+				n++
+			}
+		}
+		return n
+	}
+	qualified := contract.ReadyKey(contract.Variant{Target: v.Target, Cards: 1, Extension: x.Digest})
+	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
+		t.Fatalf("first prepare: %v, %d checks", err, checks())
+	}
+	if !slices.Contains(c.Ready(inv), qualified) {
+		t.Fatalf("not qualified: %v", c.Ready(inv))
+	}
+	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 1 {
+		t.Fatalf("a qualified variant was checked again: %v", err)
+	}
+	// An extension check job (Recheck) runs the check again all the same.
+	recheck := req
+	recheck.Recheck = true
+	if _, err := c.Prepare(t.Context(), recheck); err != nil || checks() != 2 {
+		t.Fatalf("an explicit check did not run again: %v %d", err, checks())
+	}
+	// The driver changes: the old check no longer counts; Prepare rechecks.
+	inv.Devices[1].Fingerprint = "driver-b"
+	if slices.Contains(c.Ready(inv), qualified) {
+		t.Fatal("qualification survived a fingerprint change")
+	}
+	logs := &bytes.Buffer{}
+	req.Devices, req.Logs = []contract.Device{inv.Devices[1]}, logs
+	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 3 || !strings.Contains(logs.String(), "fingerprint changed on fake:1") {
+		t.Fatalf("no automatic requalification: %v %d %q", err, checks(), logs)
+	}
+	if !slices.Contains(c.Ready(inv), qualified) {
+		t.Fatal("requalified variant not ready")
+	}
+	// Eviction takes the check with the environment.
+	key := RecipeKey(withExtensionFiles(v.Environments["tools"], x))
+	for range 4 {
+		c.Release(key)
+	}
+	if err := c.Remove(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	if ready := c.Ready(inv); slices.Contains(ready, qualified) || slices.Contains(ready, key) {
+		t.Fatalf("evicted environment still ready: %v", ready)
+	}
+	if _, err := c.Prepare(t.Context(), req); err != nil || checks() != 4 {
+		t.Fatalf("eviction did not lead to rebuild and recheck: %v", err)
+	}
+}
+
+// Found live at the v7 re-cutover: r6.77 ran a variant's setup once per
+// extension cache and ran its check as the variant's execution, with the
+// main env ({cache} and {extension} filled) and the sidecars. A renderer's
+// check needs the font root its setup fills; a naming check needs its sidecar.
+func TestCheckRunsAsTheVariantsExecutionAfterSetup(t *testing.T) {
+	target := contract.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}
+	yamlDoc := "name: fixture\nversion: \"1\"\npurpose: test\nvariants:\n  - target: {os: " + runtime.GOOS + ", arch: " + runtime.GOARCH + ", platform: fake}\n" +
+		"    environments: {tools: {build: [sh, -c, 'mkdir -p {root}/bin']}, support: {build: [sh, -c, 'mkdir -p {root}/support']}}\n    needs: {memory_gb: 0}\n" +
+		"    setup: [sh, '{extension}/setup.sh', '{cache}']\n" +
+		"    execution:\n      main: {command: [\"true\"], environment: tools, env: {FONT_ROOT: '{cache}/fonts', HELPER: '{sidecars.helper.url}'}}\n" +
+		"      sidecars: [{name: helper, environment: support, command: [sleep, '1'], port: 0}]\n" +
+		"    check: [sh, '{extension}/check.sh']\n" +
+		"    baselines: {'extension:fixture': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}\n"
+	x, err := Register(contract.Extension{Files: map[string][]byte{"extension.yaml": []byte(yamlDoc),
+		"setup.sh": []byte(`mkdir -p "$1/fonts" && echo run >> "$1/setup-runs"`),
+		"check.sh": []byte(`test -d "$FONT_ROOT" && test "$FONT_ROOT" = "$MYCE_EXTENSION_CACHE/fonts" && test "$HELPER" = "{sidecars.helper.url}" && cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`),
+		"in.txt":   []byte("same\n"), "out.txt": []byte("same\n")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := x.Variants[0]
+	c, r, _ := newCache(t)
+	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: target, Extension: &x, Check: true, Recheck: true, JobEnv: attemptEnv(t, &x)}
+	logs := &bytes.Buffer{}
+	req.Logs = logs
+	act, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err, logs)
+	}
+	second, err := c.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err, logs)
+	}
+	if len(act.SidecarKeys) != 1 || !slices.Equal(act.SidecarKeys, second.SidecarKeys) {
+		t.Fatalf("sidecar cache holds: %v and %v", act.SidecarKeys, second.SidecarKeys)
+	}
+	sidecar := act.SidecarKeys[0]
+	c.Release(act.Key, sidecar)
+	if err := c.Remove(t.Context(), sidecar); err == nil {
+		t.Fatal("evicted the sidecar environment still held by the second launch")
+	}
+	c.Release(second.Key, sidecar)
+	if err := c.Remove(t.Context(), sidecar); err != nil {
+		t.Fatal(err)
+	}
+	cache := act.Env[contract.EnvExtensionCache]
+	if b, _ := os.ReadFile(filepath.Join(cache, "setup-runs")); string(b) != "run\n" || !strings.HasPrefix(cache, act.Dir) {
+		t.Fatalf("setup runs %q in cache %s", b, cache)
+	}
+	checks := 0
+	for _, s := range r.started() {
+		if strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh") {
+			checks++
+			if len(s.Sidecars) != 1 || s.Sidecars[0].Name != "helper" {
+				t.Fatalf("check started without the variant's sidecars: %v", s.Sidecars)
+			}
+		}
+	}
+	if checks != 2 {
+		t.Fatalf("%d checks, want 2", checks)
+	}
+}
+
+func TestFailedCheckDoesNotQualify(t *testing.T) {
+	x := fixtureExtension(t, `echo different > "$MYCE_CHECK_OUTPUT"`)
+	v := x.Variants[0]
+	c, _, _ := newCache(t)
+	_, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)})
+	if err == nil || !strings.Contains(err.Error(), "differs from native baseline") {
+		t.Fatalf("failed check: %v", err)
+	}
+	if slices.ContainsFunc(c.Ready(contract.Inventory{}), func(k string) bool { return strings.HasPrefix(k, "qualified:") }) {
+		t.Fatal("failed check qualified")
+	}
+}
+
+// r6.77 extension digests are the SHA-256 of the files' JSON: an extension
+// registered before the cutover keeps its digest.
+func TestRegisterKeepsR677Digest(t *testing.T) {
+	var golden map[string]struct {
+		Digest string `json:"extension_digest"`
+	}
+	b, err := os.ReadFile("../author/testdata/golden/r677.json")
+	if err == nil {
+		err = json.Unmarshal(b, &golden)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := "../author/testdata/golden/projects/http-stage/examples/extensions/http-stage"
+	files := map[string][]byte{}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		files[e.Name()], _ = os.ReadFile(filepath.Join(dir, e.Name()))
+	}
+	x, err := Register(contract.Extension{Files: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := golden["extension/http-stage"].Digest; x.Digest != want || want == "" {
+		t.Fatalf("digest %s, r6.77 %s", x.Digest, want)
+	}
+	if r := x.Variants[0].Environments["app"]; r.Key == "" || r.Files["requirements.txt"] == nil || r.Platform != "fake" {
+		t.Fatalf("recipe not snapshotted: %+v", r)
+	}
+	delete(files, "output.json")
+	if _, err := Register(contract.Extension{Files: files}); err == nil {
+		t.Fatal("registered an extension whose native output is not bundled")
+	}
+}

@@ -1,0 +1,8 @@
+project: run-anywhere-example
+entries:
+  train:
+    run: {command: [python, train.py], env: {PYTHONPATH: clients/python/src}}
+    environment: {lock_file: uv.lock, python: "3.12"}
+    needs: {platform: any}
+    advanced: {resumable: true, checkpoint: local_files}
+    outputs: {metrics.json: results}

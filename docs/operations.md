@@ -2,6 +2,7 @@
 
 - [Install the queue](#install-and-upgrade)
 - [Add each other machine](#4-add-each-other-machine)
+- [Deploy a v7 hotfix](#deploy-a-v7-hotfix)
 - [Release and upgrade the fleet](#release-in-one-command)
 - [Day-to-day controls](#day-to-day-controls)
 - [Recover](#recover)
@@ -242,6 +243,87 @@ output of the test jobs. Say where the credential file lives, but not its
 contents. Mention anything you skipped or had to change. Point them to
 [day-to-day controls](#day-to-day-controls) for upkeep.
 
+## Deploy a v7 hotfix
+
+On the signing Mac, check out the v7 commit to deploy and run:
+
+```sh
+python3 scripts/v7-deploy.py DEPLOY_CONFIG
+```
+
+It takes the commit to every machine, and running attempts keep running
+(6.4 s end to end on a one-worker shadow fleet). Nothing is tested before the
+deploy. The command:
+
+1. Builds Linux amd64, Linux arm64 and macOS arm64 in parallel, stamped
+   `v7.0.YYYYMMDDHHMMSS-gCOMMIT`.
+2. Signs the Mac binary with the Developer ID identity and the identifier
+   `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
+   Developer ID Application identity in the keychain, and never prints either.
+3. Publishes over one SSH round trip. The artifacts go into a private folder on
+   the publisher, the publisher signs the manifest with its own key (the key
+   never leaves it), and the folder moves into place under the version.
+4. Approves the release. The queue fetches its own artifact from the publisher,
+   checks it against the signed manifest, replaces its binary and re-executes in
+   place. If it can't fetch the artifact, or the bytes don't match, the approval
+   is refused and nothing changes. Only once the queue runs the release does it
+   name it in check-in replies. Each worker then upgrades at its next check-in,
+   1 to 5 s later, and re-executes in place, adopting its running attempts.
+5. Reads `myce status` every 0.5 s until the queue and every machine that was
+   checking in run the release. It then prints a receipt: each machine's
+   version and how many seconds after the start it converged. The receipt is
+   kept with the test log in `~/.local/state/mycelium/deploys/VERSION/`.
+   It exits 1 when part of the fleet hasn't converged after `--timeout`
+   seconds (default 300). The receipt names those machines and their state.
+6. Then runs `go vet ./v7/...` and the tests of the v7 packages changed since
+   the running release's commit. The tests only report; they never hold or
+   undo the rollout. `--skip-tests` leaves them out.
+
+`DEPLOY_CONFIG` is a private JSON file. Never commit it:
+
+```json
+{
+  "publisher_sh": "ssh -o BatchMode=yes PUBLISHER_HOST",
+  "publisher_dir": "~/PATH/TO/PUBLISHER/releases",
+  "publisher_url": "https://PUBLISHER_ADDRESS:PORT",
+  "signing_key": "~/PATH/ON/PUBLISHER/signing-key.pem",
+  "public_key": "~/PATH/ON/PUBLISHER/signing-public.pem",
+  "ca": "~/PATH/ON/PUBLISHER/tls-cert.pem"
+}
+```
+
+`publisher_sh` is the command that runs a shell script on the publisher
+(`sh -c` for this machine). The publisher paths are read there. `ca` is the
+publisher's TLS certificate when it uses a private CA. The approving `myce`
+reads this Mac's installed config. Set `myce_config` to point it at another
+queue, for example a shadow queue for a rehearsal.
+
+A queue still running a build from before #2916 has no self-upgrade.
+Install the deployed build on it once with `myce install queue`. Every later
+deploy converges on its own.
+
+### v7 worker disk retention
+
+The worker checks the disk floor after its first check-in and hourly while
+running. The same sweep reclaims idle input and environment cache entries on
+placement demand. Abandoned input staging is removed between staging runs.
+The retired environment layout from #2948 is cleared once recovered attempts
+release custody. A build with unresolved process custody stays in place.
+
+After an r6.77 cutover, the v7 worker takes the old worker's state lock before
+retiring the four standard cache directories for models, compiled code, files,
+and environments and downloads. Each successful removal records its
+allocated bytes in the worker log and in `sample.retired_caches` in
+`myce status --json --sections machines`. Shared blocks can make the change in
+free space smaller than the reported allocation.
+
+The checkpoint publisher retries removing superseded generation directories
+after acknowledging a newer generation. If the worker loses the exit,
+cannot adopt the process tree, or receives no result acknowledgement, it
+keeps the attempt files for operator recovery. Its worker state root holds
+the path, time and reason in `preserved/ATTEMPT.json`. Check custody and
+retrieve any unique files before releasing one of these directories.
+
 ## Release in one command
 
 On the native signing Mac, with Go, Python 3, rsync and Xcode command-line
@@ -398,6 +480,11 @@ definition and role directory to recoverable Trash. The final worker on a host
 also clears its host maintenance status. Shared credential files, external
 data directories and NAS data stay in place.
 
+A machine that is already gone (status shows it silent) and holds no work can't
+uninstall itself. Run `myce leave --name MACHINE --now` from any authorized
+machine, and the queue forgets it. If its worker ever checks in again, it
+introduces itself with its inventory and joins as before.
+
 Keep the queue reachable during removal. If the command stops partway through,
 rerun it with the same installation config to finish. `myce uninstall --config
 CONFIG` for a queue installation still stops its local service and archives its
@@ -436,28 +523,14 @@ Rehearse on an isolated queue fixture before an authorized cutover. Measure disk
 headroom, transfer and verification time, and restore/rejoin time for the actual
 roots; derive downtime and recovery expectations from that rehearsal.
 
-### Queue-only rollback to the previous release
+### No release rollback
 
-[MY-42](DECISIONS.md#my-42) supports the current release and its immediate
-predecessor. Before rolling back, verify the exact installed pair with the
-[release compatibility checks](development.md#release-upgrade-compatibility).
-The procedure uses the complete current state generation.
-
-1. Stop the queue service and prevent its supervisor from restarting it. Verify
-   the queue process is gone. Preserve the complete stopped generation described
-   below. Keep worker spools, joining identity, file store and configured roots
-   in place; workers can reconnect with their existing sessions and custody.
-2. Start the exact previous queue binary with the preserved config and roots,
-   using the existing installation's release-replacement procedure. Verify the
-   expected job IDs, pending custody and worker reconnection before resuming
-   submissions. This is an operator-directed queue rollback; it does not
-   downgrade or restart workers. Normal restart grace and attempt fencing apply.
-
-The adjacent-release check exercises both reopen directions. If a rollback
-needs a backup, restore its database and referenced files as one generation.
-
-After changing the running queue release in either direction,
-[verify the installed consumer skill](#verify-the-installed-consumer-skill).
+v7 has no rollback to an earlier release. Recover with a
+[v7 hotfix](#deploy-a-v7-hotfix); never start an earlier queue binary on v7
+state. r6.77 can't read v7 state, and the cutover's
+[finalization](v7/cutover.md#finalize-the-cutover) retired r6.77's rollback
+state ([#2962](https://github.com/1kuna/mycelium/issues/2962)). Restore a backup
+only as one complete generation, below.
 
 ### Preserve one complete generation
 
@@ -765,10 +838,32 @@ tools; macOS uses `dns-sd`. Where multicast is blocked (other subnets, guest
 networks, WSL2 NAT), pass a reachable HTTPS origin with
 `myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`. Start
 the queue with a fixed `--discovery-listen ADDRESS:PORT` so the saved address
-survives restarts. Workers save the last working address. On macOS, a
-launch agent may need Mycelium allowed under System Settings > Privacy &
-Security > Local Network; the worker log says so, and rerunning the install
-waits again. Don't disable firewalls to fix discovery.
+survives restarts. Workers save the last working address. Don't disable
+firewalls to fix discovery.
+
+On macOS, a launch agent needs Mycelium allowed once under System Settings >
+Privacy & Security > Local Network; until then every LAN address gives "no
+route to host", and the worker log says so. The approval belongs to the
+signing identifier `io.github.1kuna.mycelium` at the installed path
+(`~/.local/share/mycelium/ROLE/myce`). After an in-place upgrade, macOS sees
+the new binary, finds that approval and re-reads the binary from the path,
+with nobody at the Mac, so the installer refuses a binary signed otherwise.
+Processes started over SSH aren't subject to it, so test reachability under
+launchd.
+
+That refresh happens only while no Local Network alert for the identifier
+is waiting on the Mac's screen. Never start a copy signed
+`io.github.1kuna.mycelium` from another path under launchd (a shadow canary,
+a probe): on a headless Mac its alert stays open, and the installed worker
+then stays blocked across every upgrade (#2904). Sign test builds with
+another identifier. A launch daemon doesn't avoid this: on macOS 27 a daemon
+running as the user is blocked the same way, and only root is exempt.
+
+To recover a Mac whose worker gets "no route to host" under launchd while
+SSH reaches the queue, look at its screen for a waiting Local Network alert
+and answer it, or restart the Mac so the alert is dropped unanswered. The
+worker gets through when it next starts. The Mac's unified log shows the
+refresh as `nehelper` "Local network allowed by preference for myce".
 
 ### NAS mounts
 

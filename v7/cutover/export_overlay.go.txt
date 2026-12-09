@@ -1,0 +1,1170 @@
+// Export overlay (docs/v7/spec.md §6.1). It is a test file in package myce,
+// overlaid onto a checkout of the deployed r6.77 release the same way
+// scripts/gate-release-perf.py overlays release-replay.go.txt. It opens a
+// completed private SQLite online backup with r6.77's own Open, walks the
+// decoded state under the queue lock and writes the JSON-lines dump that
+// cutover.Import reads, so v7 never re-implements r6.77's storage codec.
+//
+//	cd <r6.77 checkout>
+//	printf '{"Replace":{"%s":"%s"}}' "$PWD/internal/myce/zz_v7_export_test.go" \
+//	  "<v7 checkout>/v7/cutover/export_overlay.go.txt" > /tmp/export-overlay.json
+//	go test -c -overlay /tmp/export-overlay.json -o myce-export ./internal/myce
+//	./myce-export -test.run '^TestV7ExportJob$'   # the job translation, no backup needed
+//	MYCE_EXPORT_DIR=<0700 dir holding queue.db> MYCE_EXPORT_AT=<snapshot UTC> \
+//	  MYCE_EXPORT_STORE=<the r6.77 queue file store> \
+//	  [MYCE_EXPORT_DRAIN="<host IDs the cutover drain turns off>"] \
+//	  ./myce-export -test.run '^TestV7Export$' -test.timeout 30m
+//
+// TestV7DrainPlan takes the same variables and writes only drain-refusals.txt:
+// the drain's advance check (scripts/v7-cutover.sh), which needs no dump.
+//
+// MYCE_EXPORT_DIR holds a disposable copy of the backup: Open runs r6.77's
+// startup transactions on it, and they touch and move blob files, so it
+// never opens the live store. Open checks that each frozen bundle exists at
+// its size in MYCE_EXPORT_DIR/files/blobs, where size-matched sparse files
+// stand in. The one read of blob bytes is the frozen environment bundle of
+// a job whose lock v7 needs back in its spec: the export copies that
+// bundle's bytes from MYCE_EXPORT_STORE (read only) over its stand-in, and
+// r6.77's own hydrate verifies them by digest. Optional MYCE_EXPORT_BLOBS
+// names a listing of the r6.77 store, one "<sha256> <size>" per line, so
+// upload-index entries no record names still get their size.
+//
+// Outputs, both private (0600) and both holding job and machine IDs:
+// dump.jsonl, and export-summary.json with r6.77's own counts of what it
+// exported, for checking against cutover.Report, and the refusals r6.77
+// would give the cutover's planned drain of MYCE_EXPORT_DRAIN.
+package myce
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// v7ExportRetention is the file retention that keeps a terminal job in the
+// dump (§6.1): results stay fetchable and keyed repeats return the job.
+const v7ExportRetention = 72 * time.Hour
+
+type v7ExportClock struct{ at time.Time }
+
+func (c v7ExportClock) Now() time.Time { return c.at }
+
+type v7ExportRef struct {
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+type v7ExportSummary struct {
+	SnapshotAt time.Time `json:"snapshot_at"`
+	// StateMarker is the committed queue state marker read from the backup
+	// copy before Open (v7StateMarker): the import seals only an export of
+	// r6.77's own queue state.
+	StateMarker      string         `json:"state_marker"`
+	Jobs             int            `json:"jobs"`               // every job record r6.77 holds
+	SubmissionAnswer int            `json:"submission_answers"` // jobs kept only as a keyed answer
+	Exported         map[string]int `json:"exported"`           // exported jobs by r6.77 state
+	History          int            `json:"history"`            // terminal jobs exported (inside retention)
+	OlderHistory     int            `json:"older_history"`      // terminal jobs left in the backup
+	Submissions      map[string]int `json:"submissions"`        // exported submission lines by kind
+	OldKeys          int            `json:"old_keys"`           // keyed answers left in the backup
+	Machines         int            `json:"machines"`
+	Extensions       int            `json:"extensions"`
+	Parity           int            `json:"parity"`
+	Receivers        int            `json:"receivers"`
+	Observations     int            `json:"observations"`
+	Unattributed     map[string]int `json:"unattributed_attempts"` // attempt end states with no v7 outcome
+	Kept             int            `json:"kept_digests"`          // digests r6.77 keeps for any record
+	Dumped           int            `json:"dumped_digests"`        // digests the dump names
+	NotDumped        map[string]int `json:"kept_not_dumped"`       // kept digests the dump omits, by holder kind
+	UploadIndex      int            `json:"upload_index"`
+	Fingerprints     map[string]int `json:"fingerprints"` // keyed jobs: exported spec vs r6.77's stored fingerprint
+	GeneratedStartBy int            `json:"generated_start_by"` // relative production deadlines moved out of the spec
+	EnvironmentFiles map[string]int `json:"environment_files"`  // lock files put back into spec.environment.files, or unreadable
+	// Unfinished jobs whose frozen lock files could not be read: v7 cannot
+	// compile their environment, so a non-empty list blocks the cutover.
+	EnvironmentUnreadable []string `json:"unfinished_environment_unreadable,omitempty"`
+	// Extensions (name@version) whose frozen files could not be read: v7
+	// cannot run them, so a non-empty list blocks the cutover.
+	ExtensionsUnreadable []string `json:"extensions_unreadable,omitempty"`
+	Family                int      `json:"fan_out_family"` // older pieces or parents exported with their fan-out
+	// What r6.77 answers the cutover's planned drain of MYCE_EXPORT_DRAIN:
+	// a refusal leaves the fleet partly drained, so any blocks the cutover.
+	DrainRefusals []v7DrainRefusal `json:"drain_refusals,omitempty"`
+}
+
+// v7DrainRefusal is one host r6.77 refuses to drain, and why.
+type v7DrainRefusal struct {
+	Host   string `json:"host"`
+	Reason string `json:"reason"`
+}
+
+// v7DrainRefusals is what r6.77's own predicate answers the cutover drain's
+// planned drain (`myce host off` without --stop) of each host in order: the
+// open production work it refuses to strand. A host already drained or
+// disabled is skipped, as the drain skips it. Each host counts as drained
+// for the hosts after it, refused or not, so every piece of work the drain
+// would strand is named once, at the last host able to start it. The
+// queue's maintenance state is left as it was.
+func v7DrainRefusals(q *Queue, hosts []string) []v7DrainRefusal {
+	saved := q.s.HostMaintenance
+	q.s.HostMaintenance = maps.Clone(saved)
+	if q.s.HostMaintenance == nil {
+		q.s.HostMaintenance = map[string]HostMaintenance{}
+	}
+	defer func() { q.s.HostMaintenance = saved }()
+	var out []v7DrainRefusal
+	for _, h := range hosts {
+		if q.maintenanceBlocked(h) {
+			continue
+		}
+		if reason := q.productionDrainBlocker(h); reason != "" {
+			out = append(out, v7DrainRefusal{Host: h, Reason: reason})
+		}
+		p := q.s.HostMaintenance[h]
+		p.Mode = "drained"
+		q.s.HostMaintenance[h] = p
+	}
+	return out
+}
+
+// v7OpenCopy opens the private queue copy in MYCE_EXPORT_DIR at
+// MYCE_EXPORT_AT, with the queue's logs discarded (they can carry deploy
+// details), and the drain plan in MYCE_EXPORT_DRAIN. The copy must hold
+// r6.77's committed queue state (v7StateMarker), returned as marker.
+func v7OpenCopy(t *testing.T) (q *Queue, dir, store string, at time.Time, drain []string, marker string) {
+	dir, store = os.Getenv("MYCE_EXPORT_DIR"), os.Getenv("MYCE_EXPORT_STORE")
+	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_EXPORT_AT"))
+	if dir == "" || store == "" || err != nil {
+		t.Fatal("MYCE_EXPORT_DIR, MYCE_EXPORT_STORE and MYCE_EXPORT_AT (RFC 3339 UTC) are required")
+	}
+	path := filepath.Join(dir, "queue.db")
+	if marker, err = v7StateMarker(path); err != nil {
+		t.Fatalf("the private queue copy holds no r6.77 queue state: %v", err)
+	}
+	log.SetOutput(io.Discard)
+	q, err = Open(path, filepath.Join(dir, "checkpoints"), v7ExportClock{at},
+		WithFileStore(filepath.Join(dir, "files"), 1<<40, false))
+	if err != nil {
+		t.Fatalf("could not open the private queue copy: %v", err)
+	}
+	t.Cleanup(func() { q.Close() })
+	return q, dir, store, at, strings.Fields(os.Getenv("MYCE_EXPORT_DRAIN")), marker
+}
+
+// v7StateMarker reads the committed queue state marker (the queue row) of
+// the backup copy at path, before Open: Open starts a new, empty queue on a
+// file holding no r6.77 state, such as a failed backup, and the export would
+// carry that empty queue as the fleet's.
+func v7StateMarker(path string) (string, error) {
+	if info, err := os.Stat(path); err != nil {
+		return "", err
+	} else if info.Size() == 0 {
+		return "", errors.New("the copy is empty")
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var data []byte
+	if err := db.QueryRow("SELECT data FROM queue WHERE id=1").Scan(&data); err != nil {
+		return "", err
+	}
+	var marker string
+	if !bytes.Equal(data, normalizedQueueMarker) || json.Unmarshal(data, &marker) != nil {
+		return "", fmt.Errorf("unknown state marker %.40q", data)
+	}
+	return marker, nil
+}
+
+// TestV7DrainPlan writes drain-refusals.txt, one "HOST<tab>REASON" line per
+// host r6.77 would refuse to drain; empty means every host can be drained.
+func TestV7DrainPlan(t *testing.T) {
+	q, dir, _, _, drain, _ := v7OpenCopy(t)
+	q.mu.Lock()
+	refusals := v7DrainRefusals(q, drain)
+	q.mu.Unlock()
+	var b strings.Builder
+	for _, r := range refusals {
+		b.WriteString(r.Host + "\t" + r.Reason + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "drain-refusals.txt"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestV7Export(t *testing.T) {
+	q, dir, store, at, drain, marker := v7OpenCopy(t)
+	sizes := map[string]int64{}
+	if path := os.Getenv("MYCE_EXPORT_BLOBS"); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal("could not read the blob listing")
+		}
+		for _, row := range strings.Split(string(data), "\n") {
+			sha, size, ok := strings.Cut(strings.TrimSpace(row), " ")
+			if n, err := strconv.ParseInt(size, 10, 64); ok && err == nil {
+				sizes[sha] = n
+			}
+		}
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	out, err := os.OpenFile(filepath.Join(dir, "dump.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := bufio.NewWriterSize(out, 1<<20)
+	emit := func(v map[string]any) {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write(append(data, '\n'))
+	}
+	sum := v7ExportSummary{SnapshotAt: at, StateMarker: marker, Exported: map[string]int{}, Submissions: map[string]int{},
+		Unattributed: map[string]int{}, NotDumped: map[string]int{}, Fingerprints: map[string]int{}, EnvironmentFiles: map[string]int{}}
+	dumped := map[string]bool{}
+	name := func(files ...FileManifest) {
+		for _, m := range files {
+			for _, r := range m {
+				dumped[r.SHA256] = true
+			}
+		}
+	}
+
+	emit(map[string]any{"kind": "header", "release": "r6.77", "snapshot_at": at, "marker": "normalized-state-v3"})
+
+	if p := q.s.PriorityPolicy; p != nil {
+		text, err := yaml.Marshal(p.Policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emit(map[string]any{"kind": "policy", "revision": p.Revision, "yaml": string(text)})
+	}
+
+	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
+		if !v7Carried(id, q.s.Machines[id]) {
+			continue
+		}
+		emit(v7Machine(q, id, q.s.Machines[id]))
+		sum.Machines++
+	}
+
+	// r6.77 keys its registry by name@version; the line carries the
+	// extension's own digest, which jobs name in extension_digest.
+	for _, key := range slices.Sorted(maps.Keys(q.s.Extensions)) {
+		e := q.s.Extensions[key]
+		name(e.Assets)
+		if e.FilesRef != nil {
+			dumped[e.FilesRef.SHA256] = true
+		}
+		for _, v := range e.Variants {
+			for _, r := range v.Environments {
+				name(r.Assets)
+				if r.FilesRef != nil {
+					dumped[r.FilesRef.SHA256] = true
+				}
+			}
+		}
+		// v7 runs an extension from its inline files: put the frozen
+		// bundles back, read and verified by r6.77's own hydrate.
+		if inline, ok := v7ExtensionFiles(q, store, e); ok {
+			e = inline
+		} else {
+			sum.ExtensionsUnreadable = append(sum.ExtensionsUnreadable, key)
+		}
+		emit(map[string]any{"kind": "extension", "digest": e.Digest, "extension": e})
+		sum.Extensions++
+	}
+
+	if store := q.s.ParityKinds; store != nil {
+		for _, project := range slices.Sorted(maps.Keys(store.Projects)) {
+			for _, work := range slices.Sorted(maps.Keys(store.Projects[project])) {
+				for _, a := range store.Projects[project][work] {
+					evidence, _ := json.Marshal(a.Evidence)
+					emit(map[string]any{"kind": "parity", "approval": map[string]any{
+						"project": project, "work": work, "kind": a.Kind.String(), "evidence": string(evidence)}})
+					sum.Parity++
+				}
+			}
+		}
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(q.notifyReceivers)) {
+		project, receiver, _ := strings.Cut(key, "/")
+		emit(map[string]any{"kind": "receiver", "project": project, "name": receiver, "url": q.notifyReceivers[key].URL})
+		sum.Receivers++
+	}
+
+	// Jobs: every non-terminal job, and terminal jobs inside file retention.
+	// A job kept only as a keyed answer (its record left the job table) is
+	// exported on the same terms.
+	retained := func(j *Job) bool {
+		return !terminal(j.State) || j.FinishedAt != nil && at.Sub(*j.FinishedAt) < v7ExportRetention
+	}
+	jobs := map[string]*Job{}
+	for id, j := range q.s.Jobs {
+		sum.Jobs++
+		if retained(j) {
+			jobs[id] = j
+		} else {
+			sum.OlderHistory++
+		}
+	}
+	fingerprint := map[string]string{} // job ID -> r6.77 stored submission fingerprint
+	for _, r := range q.s.Submissions {
+		if r.Job != nil && q.s.Jobs[r.JobID] == nil {
+			sum.SubmissionAnswer++
+			if retained(r.Job) {
+				jobs[r.Job.ID] = r.Job
+			} else {
+				sum.OlderHistory++
+			}
+		}
+		if r.JobID != "" {
+			fingerprint[r.JobID] = r.Fingerprint
+		}
+	}
+	// A fan-out travels whole: an exported parent brings every piece, and an
+	// exported piece its parent, so no child ID or piece result dangles.
+	all := func(id string) *Job {
+		if j := q.s.Jobs[id]; j != nil {
+			return j
+		}
+		for _, r := range q.s.Submissions {
+			if r.Job != nil && r.Job.ID == id {
+				return r.Job
+			}
+		}
+		return nil
+	}
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		j := jobs[id]
+		family := []string{}
+		if j.FanOut != nil {
+			family = append(family, j.FanOut.Children...)
+		}
+		if j.Batch != nil {
+			family = append(family, j.Batch.Parent)
+		}
+		for _, member := range family {
+			if jobs[member] == nil {
+				if m := all(member); m != nil {
+					jobs[member] = m
+					sum.Family++
+					if p := m.FanOut; p != nil && m.Batch == nil {
+						for _, c := range p.Children {
+							if jobs[c] == nil && all(c) != nil {
+								jobs[c] = all(c)
+								sum.Family++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, digest := range slices.Sorted(maps.Keys(q.s.Submissions)) {
+		r := q.s.Submissions[digest]
+		switch {
+		case r.JobID == "" && r.CancelledAt != nil:
+			emit(map[string]any{"kind": "submission", "project": r.Project, "key": r.Key, "cancelled_at": r.CancelledAt})
+			sum.Submissions["reserved"]++
+		case r.JobID != "" && jobs[r.JobID] != nil:
+			// Bound by the job line; a cancellation reserved before the
+			// submit keeps its precedence.
+			if r.CancelledAt != nil {
+				emit(map[string]any{"kind": "submission", "project": r.Project, "key": r.Key, "cancelled_at": r.CancelledAt})
+				sum.Submissions["bound_cancelled_first"]++
+			}
+		default:
+			sum.OldKeys++
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		j := jobs[id]
+		line, spec := v7Job(j, at, &sum)
+		// r6.77 moves an uploaded lock and its companions out of the stored
+		// spec into the job's frozen recipe, whose bytes live in the file
+		// store. v7 compiles the environment from spec.environment.files, so
+		// put them back, read and verified by r6.77's own hydrate.
+		if e := spec.Environment; e.LockFile != "" && len(e.Files) == 0 && len(j.EnvironmentRecipes) > 0 {
+			if files, ok := v7RecipeFiles(q, store, j); ok {
+				spec.Environment.Files = files
+				line["spec"] = spec
+				sum.EnvironmentFiles["restored"]++
+			} else {
+				sum.EnvironmentFiles["unreadable"]++
+				if !terminal(j.State) {
+					sum.EnvironmentUnreadable = append(sum.EnvironmentUnreadable, j.ID)
+				}
+			}
+		}
+		line["submission_fingerprint"] = fingerprint[id] // a consumer's resend is checked against it
+		if fp := fingerprint[id]; fp != "" {
+			if mine, err := submissionFingerprint(spec); err == nil && mine == fp {
+				sum.Fingerprints["match"]++
+			} else {
+				sum.Fingerprints["differ"]++
+			}
+		}
+		name(spec.Files, sharedStoredFiles(spec), j.OutputRefs)
+		if j.Dependency != nil {
+			name(j.Dependency.Files)
+		}
+		if _, cp := v7AcceptedCheckpoint(j); cp != nil {
+			name(cp.Files)
+		}
+		for _, a := range j.AttemptHistory {
+			if a.Diagnostics != nil {
+				name(a.Diagnostics.Files)
+			}
+		}
+		emit(line)
+		sum.Exported[j.State]++
+		if terminal(j.State) {
+			sum.History++
+		}
+	}
+
+	// Observations: one per ended attempt of an exported job whose outcome v7
+	// attributes. Planned and cancelled ends are recorded and teach nothing.
+	for _, id := range slices.Sorted(maps.Keys(jobs)) {
+		j := jobs[id]
+		for _, a := range j.AttemptHistory {
+			o, ok := v7Observation(q, j, a)
+			if !ok {
+				sum.Unattributed[v7Or(a.State, "empty")]++
+				continue
+			}
+			emit(map[string]any{"kind": "observation", "observation": o})
+			sum.Observations++
+		}
+	}
+
+	// The upload index: uploads no record has named yet keep their grace.
+	for _, uploads := range []map[string]time.Time{q.s.JobInputUploads, q.s.BundleUploads} {
+		for _, sha := range slices.Sorted(maps.Keys(uploads)) {
+			size, ok := sizes[sha]
+			if !ok || uploads[sha].IsZero() {
+				continue
+			}
+			emit(map[string]any{"kind": "file", "sha256": sha, "size_bytes": size, "uploaded_at": uploads[sha]})
+			dumped[sha] = true
+			sum.UploadIndex++
+		}
+	}
+
+	// r6.77's own reference walk is the yardstick for file references.
+	kept := map[string]bool{}
+	q.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
+		if flags&fileKept == 0 || kept[ref.SHA256] {
+			return
+		}
+		kept[ref.SHA256] = true
+		if !dumped[ref.SHA256] {
+			holder := owner.Kind
+			if owner.JobID != "" && jobs[owner.JobID] == nil {
+				holder += " (job not exported)"
+			}
+			sum.NotDumped[holder]++
+		}
+	})
+	sum.Kept, sum.Dumped = len(kept), len(dumped)
+	sum.DrainRefusals = v7DrainRefusals(q, drain)
+
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.MarshalIndent(sum, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "export-summary.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// v7RecipeFiles reads a job's frozen environment files (the lock and its
+// companions) back from the file store. Every platform's recipe freezes the
+// same submitted files. The bundle's bytes come from store, the live r6.77
+// file store, in place of the export copy's stand-in; r6.77's hydrate then
+// checks them against the recipe's digest.
+func v7RecipeFiles(q *Queue, store string, j *Job) (map[string][]byte, bool) {
+	for _, platform := range slices.Sorted(maps.Keys(j.EnvironmentRecipes)) {
+		r := j.EnvironmentRecipes[platform]
+		if r.FilesRef == nil {
+			if len(r.Files) > 0 {
+				return r.Files, true
+			}
+			continue
+		}
+		if q.files == nil || v7RealBytes(q.files, store, *r.FilesRef) != nil || q.files.hydrateRecipe(&r) != nil || len(r.Files) == 0 {
+			return nil, false
+		}
+		return r.Files, true
+	}
+	return nil, false
+}
+
+// v7ExtensionFiles returns e with its frozen files and its recipes' files
+// inline, the form v7 stores and runs. Each bundle's bytes come from store,
+// the live r6.77 file store, over the export copy's stand-in; r6.77's
+// hydrate checks the extension bundle against e.Digest and each recipe's
+// against its ref. The registry entry itself is left as it is.
+func v7ExtensionFiles(q *Queue, store string, e Extension) (Extension, bool) {
+	if q.files == nil {
+		return e, false
+	}
+	e.Variants = slices.Clone(e.Variants)
+	for i := range e.Variants {
+		e.Variants[i].Environments = maps.Clone(e.Variants[i].Environments)
+	}
+	refs := []*FileRef{e.FilesRef}
+	for _, v := range e.Variants {
+		for _, r := range v.Environments {
+			refs = append(refs, r.FilesRef)
+		}
+	}
+	for _, ref := range refs {
+		if ref != nil && v7RealBytes(q.files, store, *ref) != nil {
+			return e, false
+		}
+	}
+	if q.files.hydrateExtension(&e) != nil {
+		return e, false
+	}
+	return e, true
+}
+
+// v7RealBytes copies ref's bytes from the live r6.77 store over the export
+// copy's sparse stand-in. It only reads the live store.
+func v7RealBytes(files *FileStore, store string, ref FileRef) error {
+	if err := ref.Validate(); err != nil {
+		return err
+	}
+	in, err := os.Open(filepath.Join(store, "blobs", ref.SHA256))
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(files.BlobPath(ref.SHA256), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// v7Job turns one r6.77 job into a dump line. The spec is the one the
+// consumer submitted, as far as r6.77 keeps it: a production deadline r6.77
+// generated from a relative window moves to the job's start_by. at is the
+// snapshot time.
+func v7Job(j *Job, at time.Time, sum *v7ExportSummary) (map[string]any, Spec) {
+	spec := j.Spec
+	line := map[string]any{"kind": "job", "id": j.ID, "state": j.State, "submission_key": spec.SubmissionKey,
+		"queued": j.Queued, "attempt": j.Attempt, "starts": j.Starts, "losses": j.Losses,
+		"infrastructure_retries": j.InfrastructureRetries, "preemption_count": j.PreemptionCount,
+		"pause_revision": j.PauseRevision}
+	if spec.StartBy != nil {
+		if !terminal(j.State) && !relativeStartPaused(j) {
+			line["start_by"] = *spec.StartBy
+		}
+		if !absoluteStartBy(j) {
+			spec.StartBy = nil
+			sum.GeneratedStartBy++
+		}
+	}
+	if relativeStartPaused(j) && dependencyReady(j) {
+		// r6.77 dropped the generated window at pause and starts it again
+		// at resume. v7 keeps the window and moves it by the paused time, and
+		// the import counts the pause from the snapshot: the window r6.77's
+		// resume would start at the snapshot is the one to carry.
+		resumed := *j
+		resumed.State, resumed.Spec.StartBy, resumed.StartWindow = "queued", nil, 0
+		initializeStartDeadline(&resumed, at)
+		if resumed.Spec.StartBy != nil {
+			line["start_by"] = *resumed.Spec.StartBy
+		}
+	}
+	line["spec"] = spec
+	if p := j.Pause; p != nil {
+		line["pause"] = map[string]any{"reason": p.Reason, "until": p.Until, "parent": p.Parent}
+	} else if j.YieldPause != nil && j.State == "paused" {
+		line["pause"] = map[string]any{"reason": "yield"}
+	}
+	if j.FanOut != nil && len(j.FanOut.Children) > 0 {
+		line["fan_out_children"] = j.FanOut.Children
+	}
+	if j.Spec.FanOut != nil {
+		// r6.77 materializes an extension piece only when it is assigned; the
+		// pieces from the cursor on exist only in the spec. v7 makes every
+		// piece a child, so the import creates the undispatched ones.
+		next := 0
+		if j.FanOut != nil {
+			next = j.FanOut.Next
+		}
+		line["fan_out_next"] = next
+	}
+	if b := j.Batch; b != nil {
+		line["batch_parent"] = b.Parent
+		if len(b.Pieces) == 1 {
+			line["piece"] = b.Pieces[0].Key
+		} else if len(b.Pieces) > 1 {
+			// An earlier release ran several pieces in one child (a grouped
+			// batch), and r6.77 settles each of their keys on that child's
+			// result. v7 has one child per piece: the import makes one per key.
+			line["pieces"] = b.Pieces
+		}
+	}
+	if d := j.Dependency; d != nil {
+		dep := map[string]any{"state": d.State,
+			"execution": map[string]any{"id": d.Execution.ID, "attempt": d.Execution.Attempt}, "files": d.Files}
+		if len(d.Inputs) > 0 {
+			// A ready edge binds a producer's NAS-published output by path
+			// (r6.77's output_files), and r6.77's worker stages it from the
+			// NAS. v7 stages only digest-backed files: the import reports a
+			// job that needs one as a retired format.
+			dep["inputs"] = d.Inputs
+		}
+		line["dependency"] = dep
+	}
+	if attempt, cp := v7AcceptedCheckpoint(j); cp != nil {
+		// r6.77's manifest names its generation.json among the files; v7
+		// keeps the marker apart and restores only generation-N/ paths.
+		files := maps.Clone(cp.Files)
+		c := map[string]any{"generation": cp.Generation, "files": files, "attempt": attempt}
+		if m, ok := files["generation.json"]; ok {
+			c["marker"] = m
+			delete(files, "generation.json")
+		}
+		if o := j.CheckpointTarget; o != nil && o.Generation == cp.Generation {
+			c["target"] = o.Target
+		}
+		for _, a := range j.AttemptHistory {
+			if a.Attempt == attempt {
+				c["machine"] = a.Machine
+			}
+		}
+		if attempt == j.Attempt && j.Machine != "" {
+			c["machine"] = j.Machine
+		}
+		line["accepted_checkpoint"] = c
+	}
+	if len(j.OutputRefs) > 0 {
+		line["output_refs"] = j.OutputRefs
+	}
+	kept := map[string]FileManifest{}
+	for _, a := range j.AttemptHistory {
+		if a.Diagnostics != nil && len(a.Diagnostics.Files) > 0 {
+			kept[strconv.Itoa(a.Attempt)] = a.Diagnostics.Files
+		}
+	}
+	if len(kept) > 0 {
+		line["kept"] = kept
+	}
+	if j.FinishedAt != nil {
+		line["finished_at"] = j.FinishedAt
+	}
+	if j.CancelledAt != nil {
+		line["cancelled_at"] = j.CancelledAt
+	}
+	if c := j.ExecutionCause; c != nil {
+		cause := map[string]any{"operation": c.Operation, "class": c.Class, "code": c.Predicate}
+		if c.ExitCode != nil {
+			// Clients read the command's code from the cause (class command_exit).
+			cause["exit_code"] = *c.ExitCode
+			line["exit_code"] = *c.ExitCode
+		}
+		line["cause"] = cause
+	}
+	if j.Reason != "" {
+		line["reason"] = j.Reason
+	}
+	if j.DiagnosticCode != "" {
+		line["diagnostic_code"] = j.DiagnosticCode
+	}
+	if target := j.NotifyTarget(); target != "" {
+		line["notify"] = target // stored jobs keep it in Completion; Notify is only a reply's view
+	}
+	if c := j.Completion; c != nil && c.DeliveredAt != nil {
+		line["notify_delivered"] = true // r6.77 already posted it: v7 never posts it again
+	}
+	// MY-73 retired formats, by r6.77's own predicates: results the worker
+	// publishes to the NAS (publishesNASOutputs: no stored file results, an
+	// extension or after: stage, and declared outputs; a job with no outputs
+	// delivers nothing), and checkpoints kept on the NAS rather than in the
+	// file store.
+	if !terminal(j.State) && j.publishesNASOutputs() {
+		line["nas_delivery"] = true
+	}
+	if !terminal(j.State) && needsNASCheckpoint(j) && !j.FileTransport {
+		line["checkpoint_format"] = "nas"
+	}
+	return line, spec
+}
+
+// v7AcceptedCheckpoint is the newest accepted file generation: the best
+// attempt save, or the generation the current attempt resumed from, which is
+// the only record of a NAS checkpoint migrated into files.
+func v7AcceptedCheckpoint(j *Job) (int, *FileCheckpoint) {
+	attempt, cp := bestFileCheckpointAttempt(j)
+	if r := j.ResumeFiles; r != nil && (cp == nil || r.Generation > cp.Generation) {
+		attempt, cp = 0, r
+		if o := j.CheckpointTarget; o != nil && o.Generation == r.Generation {
+			attempt = o.Attempt
+		}
+	}
+	return attempt, cp
+}
+
+// v7Observation attributes one ended attempt the way v7's learn reads it.
+func v7Observation(q *Queue, j *Job, a AttemptOutcome) (map[string]any, bool) {
+	var outcome string
+	switch {
+	case a.OperatorStop || a.PoliteStop || a.PriorityStop != nil || a.AdmissionRequeue:
+		outcome = "planned"
+	case a.State == "succeeded":
+		outcome = "accepted"
+	case a.State == "cancelled":
+		outcome = "cancelled"
+	case a.State == "failed" && (a.OutOfMemory || a.ExecutionCause == nil || a.ExecutionCause.Class == "job" || a.ExecutionCause.Class == "command"):
+		outcome = "job_fault"
+	case a.State == "failed", a.State == "lost", a.Interrupted, a.DeviceFault != nil:
+		outcome = "host_fault"
+	case a.State == "queued" || a.State == "requeued":
+		outcome = "planned"
+	default:
+		return nil, false
+	}
+	// The job's own attempts outrank its kind's in v7's estimates.
+	o := map[string]any{"job": j.ID, "work": v7WorkKey(q, j), "machine": a.Machine, "at": a.EndedAt, "outcome": outcome}
+	if m := q.s.Machines[a.Machine]; m != nil {
+		inv := v7Inventory(m)
+		o["platform"], o["fingerprint"] = inv["kind"], inv["fingerprint"]
+	}
+	// The variant key is os/arch/platform/cards: the attempt's machine and
+	// the platform of the cards it was placed on (cpu with none), which is
+	// contract.VariantKeyOn, the key v7 records and looks history up under.
+	if m := q.s.Machines[a.Machine]; m != nil && m.CapabilityProfile != nil && a.Placement != nil {
+		platform := "cpu"
+		for _, id := range a.Placement.Devices {
+			for _, d := range m.Devices {
+				if d.ID == id {
+					platform = d.Platform
+				}
+			}
+		}
+		p := m.CapabilityProfile
+		o["variant"] = p.OS + "/" + p.Arch + "/" + platform + "/" + strconv.Itoa(len(a.Placement.Devices))
+	}
+	if lt := a.LaunchTimings; lt != nil && lt.CommandStartAt != nil && a.EndedAt.After(*lt.CommandStartAt) {
+		o["run"] = a.EndedAt.Sub(*lt.CommandStartAt)
+		if !lt.AssignmentReceivedAt.IsZero() && lt.CommandStartAt.After(lt.AssignmentReceivedAt) {
+			o["setup"] = lt.CommandStartAt.Sub(lt.AssignmentReceivedAt)
+		}
+	}
+	for _, f := range j.MemoryAttempts {
+		if f.Attempt == a.Attempt && f.MemoryPeak != nil && f.MemoryPeak.Learned != nil {
+			p := f.MemoryPeak.Learned
+			o["peaks"] = map[string]any{
+				"ram":  map[string]any{"bytes": uint64(p.RAM.PeakGB * (1 << 30)), "clean": p.RAM.Complete},
+				"card": map[string]any{"bytes": uint64(p.Card.PeakGB * (1 << 30)), "clean": p.Card.Complete},
+			}
+		}
+	}
+	for _, f := range j.ResourceAttempts {
+		if f.Attempt == a.Attempt && f.Resources != nil && f.Resources.CPU.UsageSeconds != nil && f.Resources.ElapsedSeconds > 0 {
+			o["cpu_cores"] = *f.Resources.CPU.UsageSeconds / f.Resources.ElapsedSeconds
+		}
+	}
+	return o, true
+}
+
+// v7WorkKey is v7's observation identity (core.work): the extension
+// digest, or the project and main command; pieces share their parent's.
+func v7WorkKey(q *Queue, j *Job) string {
+	s := j.Spec
+	if j.Batch != nil {
+		if p := q.s.Jobs[j.Batch.Parent]; p != nil {
+			s = p.Spec
+		}
+	}
+	if s.ExtensionDigest != "" {
+		return "extension:" + s.ExtensionDigest
+	}
+	cmd := s.Run.Command
+	if s.Execution != nil {
+		cmd = s.Execution.Main.Command
+	}
+	data, _ := json.Marshal([]any{s.Project, cmd})
+	sum := sha256.Sum256(data)
+	return "command:" + hex.EncodeToString(sum[:8])
+}
+
+// v7Inventory is the durable machine inventory r6.77 kept, in v7's form.
+// Live readings are not in SQLite; each v7 worker reports afresh.
+func v7Inventory(m *Machine) map[string]any {
+	kind := map[string]any{"platforms": []string{"cpu"}}
+	inv := map[string]any{"kind": kind, "fingerprint": m.ExtensionFingerprint}
+	if p := m.CapabilityProfile; p != nil {
+		// r6.77 names a card's own memory "separate"; v7 names it "discrete".
+		// Learning keys peaks by layout, so an imported peak must carry the
+		// name the machine's v7 worker reports.
+		layout := p.MemoryLayout
+		if layout == "separate" {
+			layout = "discrete"
+		}
+		kind["os"], kind["arch"], kind["memory_layout"] = p.OS, p.Arch, layout
+		inv["logical_cpus"], inv["ram_bytes"] = p.LogicalCPUs, p.SystemMemoryBytes
+	}
+	platforms := []string{"cpu"}
+	var devices []map[string]any
+	for _, d := range m.Devices {
+		if !slices.Contains(platforms, d.Platform) {
+			platforms = append(platforms, d.Platform)
+		}
+		devices = append(devices, map[string]any{"id": v7DeviceID(d), "platform": d.Platform, "selector": d.Selector,
+			"identity": d.Identity, "fingerprint": d.Fingerprint, "memory_bytes": uint64(d.TotalMemoryGB * (1 << 30))})
+	}
+	kind["platforms"], inv["devices"] = platforms, devices
+	return inv
+}
+
+// v7Carried reports whether a machine record carries over. v7 runs one
+// worker per host, named by the host: a per-GPU worker record (its own ID,
+// another host's HostID) and a record r6.77 marked replaced are views v7
+// never uses. Imported, they showed as machines that never check in.
+func v7Carried(id string, m *Machine) bool {
+	return m.Replacement == nil && hostID(m) == id
+}
+
+// v7Machine is one machine's line: its inventory, the role, maintenance and
+// shared-host allowances r6.77's queue held for it, and its devices off.
+func v7Machine(q *Queue, id string, m *Machine) map[string]any {
+	line := map[string]any{"kind": "machine", "id": id, "inventory": v7Inventory(m)}
+	if hm, ok := q.s.HostMaintenance[id]; ok {
+		if hm.Role != "" {
+			line["role"] = hm.Role
+		}
+		// r6.77 takes a host out of service only when drained or disabled
+		// (maintenanceBlocked); "enabled" is in service.
+		if q.maintenanceBlocked(id) {
+			maint := map[string]any{"reason": hm.Reason}
+			if hm.Reason == "" {
+				maint["reason"] = hm.Mode
+			}
+			if !hm.ExpectedReturn.IsZero() {
+				maint["expected_return"] = hm.ExpectedReturn
+			}
+			line["maintenance"] = maint
+		}
+		// r6.77 lends a shared (interactive) host only within its measured
+		// CPU and RAM allowances, which it requires to be positive; v7's
+		// interactive slice carries them.
+		if hm.SharedHost != nil && hm.MemoryBudget != nil && hm.CPUBudgetCores != nil {
+			mem := hm.MemoryBudget.Bytes // the validated effective limit
+			if mem <= 0 {
+				mem = int64(hm.MemoryBudget.GiB * (1 << 30))
+			}
+			line["slice"] = map[string]any{"memory_bytes": mem, "cpu_cores": *hm.CPUBudgetCores}
+		}
+	}
+	off := map[string]string{}
+	for _, d := range q.s.DeviceMaintenance[id] {
+		if d.Disabled {
+			for _, dev := range m.Devices {
+				if dev.Identity == d.Identity && dev.Platform == d.Platform {
+					off[v7DeviceID(dev)] = v7Or(d.Reason, "off")
+				}
+			}
+		}
+	}
+	if len(off) > 0 {
+		line["devices_off"] = off
+	}
+	return line
+}
+
+func v7DeviceID(d MachineDevice) string { return d.Platform + ":" + d.ID }
+
+func v7Or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// TestV7ExportJob checks the job translation on r6.77's own records: an
+// accepted file save keeps its marker apart from the generation's files (v7
+// restores only generation-N/ paths), a paused production job's relative
+// start window starts again from the snapshot, as r6.77's resume would, and
+// the fan-out cursor, delivered completion and command exit code carry over,
+// and a shared host keeps its lending allowances.
+func TestV7ExportJob(t *testing.T) {
+	at := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
+	ref := func(c string) FileRef { return FileRef{SHA256: strings.Repeat(c, 64), SizeBytes: 3} }
+	explicit := false
+	j := &Job{ID: "paused01", State: "queued", Attempt: 2, Queued: at.Add(-time.Hour), StartByExplicit: &explicit,
+		Spec:            Spec{Name: "serve", Project: "proj", Priority: "production", Resumable: true, CheckpointPolicy: "local_files"},
+		FileCheckpoints: map[int]FileCheckpoint{2: {Generation: 4, Files: FileManifest{"generation-4/w.pt": ref("a"), "generation.json": ref("b")}}}}
+	q := &Queue{clock: v7ExportClock{at}}
+	initializeStartDeadline(j, at.Add(-time.Hour))
+	q.pauseJob(j, JobPause{Reason: "operator hold"})
+	if j.Spec.StartBy != nil {
+		t.Fatalf("r6.77 kept a generated start_by while paused: %v", j.Spec.StartBy)
+	}
+	var sum v7ExportSummary
+	line, _ := v7Job(j, at, &sum)
+	data, _ := json.Marshal(line)
+	var got struct {
+		StartBy    *time.Time `json:"start_by"`
+		Checkpoint struct {
+			Files  map[string]FileRef `json:"files"`
+			Marker FileRef            `json:"marker"`
+		} `json:"accepted_checkpoint"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	for name := range got.Checkpoint.Files {
+		if !strings.HasPrefix(name, "generation-4/") {
+			t.Errorf("accepted checkpoint file %q is outside generation-4/", name)
+		}
+	}
+	if got.Checkpoint.Marker != ref("b") || len(j.FileCheckpoints[2].Files) != 2 {
+		t.Errorf("marker %+v; r6.77 record %v", got.Checkpoint.Marker, j.FileCheckpoints[2].Files)
+	}
+	if want := at.Add(productionStartWindow(j.Spec)); got.StartBy == nil || !got.StartBy.Equal(want) {
+		t.Errorf("paused production start_by %v, want %v", got.StartBy, want)
+	}
+
+	// A partly dispatched extension fan-out carries its cursor; a delivered
+	// completion carries its target and marker; a command failure carries
+	// its exit code inside the cause, where clients read it.
+	done := at.Add(-time.Minute)
+	code := 42
+	parent := &Job{ID: "fanout01", State: "queued", Queued: at.Add(-time.Hour),
+		Spec:       Spec{Name: "sweep", Project: "proj", Priority: "experiment", FanOut: &FanOut{Pieces: []FanOutPiece{{Key: "a"}, {Key: "b"}, {Key: "c"}}, MaxConcurrency: 1}},
+		FanOut:     &FanOutProgress{Next: 1, Children: []string{"piece01"}},
+		Completion: &CompletionState{WebhookTarget: "ci", DeliveredAt: &done, DeliveryID: "job-completion/fanout01"}}
+	failed := &Job{ID: "failed01", State: "failed", Queued: at.Add(-time.Hour), FinishedAt: &done,
+		Spec:           Spec{Name: "exit", Project: "proj", Priority: "experiment"},
+		ExecutionCause: &RuntimeCause{Operation: "command", Class: "command_exit", ExitCode: &code}}
+	var more struct {
+		Next      *int   `json:"fan_out_next"`
+		Notify    string `json:"notify"`
+		Delivered bool   `json:"notify_delivered"`
+		Cause     struct {
+			Class    string `json:"class"`
+			ExitCode *int   `json:"exit_code"`
+		} `json:"cause"`
+	}
+	line, _ = v7Job(parent, at, &sum)
+	data, _ = json.Marshal(line)
+	if err := json.Unmarshal(data, &more); err != nil {
+		t.Fatal(err)
+	}
+	if more.Next == nil || *more.Next != 1 || more.Notify != "ci" || !more.Delivered {
+		t.Errorf("fan-out parent: next %v, notify %q, delivered %v", more.Next, more.Notify, more.Delivered)
+	}
+	more.Next = nil
+	line, _ = v7Job(failed, at, &sum)
+	data, _ = json.Marshal(line)
+	if err := json.Unmarshal(data, &more); err != nil {
+		t.Fatal(err)
+	}
+	if more.Next != nil || more.Cause.Class != "command_exit" || more.Cause.ExitCode == nil || *more.Cause.ExitCode != 42 {
+		t.Errorf("failed job: next %v, cause %+v", more.Next, more.Cause)
+	}
+
+	// A shared host carries its measured CPU and RAM allowances, which v7's
+	// interactive slice must not exceed.
+	cores := 3
+	q.s.HostMaintenance = map[string]HostMaintenance{"shared01": {SharedHost: &SharedHostProfile{InteractiveReserveGB: 8}, Role: "interactive", Mode: "drained",
+		CPUBudgetCores: &cores, MemoryBudget: &HostMemoryBudget{GiB: 6, Bytes: 6 << 30}}}
+	mline, _ := json.Marshal(v7Machine(q, "shared01", &Machine{}))
+	var machine struct {
+		Role  string `json:"role"`
+		Slice struct {
+			MemoryBytes int64 `json:"memory_bytes"`
+			CPUCores    int   `json:"cpu_cores"`
+		} `json:"slice"`
+	}
+	if err := json.Unmarshal(mline, &machine); err != nil || machine.Role != "interactive" || machine.Slice.MemoryBytes != 6<<30 || machine.Slice.CPUCores != 3 {
+		t.Errorf("shared host line %s: %v", mline, err)
+	}
+
+	// Per-GPU worker records and replaced records stay behind; a host's own
+	// record carries over.
+	if v7Carried("b70-gpu0", &Machine{ID: "b70-gpu0", HostID: "b70"}) || v7Carried("old", &Machine{ID: "old", Replacement: &MachineReplacement{}}) ||
+		!v7Carried("b70", &Machine{ID: "b70", HostID: "b70"}) || !v7Carried("mac", &Machine{ID: "mac"}) {
+		t.Error("machine carry-over: per-GPU or replaced records carried, or a host's own record dropped")
+	}
+
+	// Only a job whose results r6.77 publishes to the NAS is retired for it:
+	// a queued plain command with no stored files is not.
+	plain := &Job{ID: "plain001", State: "queued", Queued: at.Add(-time.Hour),
+		Spec: Spec{Name: "echo", Project: "proj", Priority: "experiment", Run: RunSpec{Command: []string{"echo", "hi"}}}}
+	nasOut := &Job{ID: "nasout01", State: "queued", Queued: at.Add(-time.Hour),
+		Spec: Spec{Name: "stage", Project: "proj", Priority: "experiment", Outputs: map[string]string{"o": "out"}, After: &PieceDependency{Job: "up"}}}
+	for _, c := range []struct {
+		j    *Job
+		want bool
+	}{{plain, false}, {nasOut, true}} {
+		line, _ = v7Job(c.j, at, &sum)
+		if got, _ := line["nas_delivery"].(bool); got != c.want {
+			t.Errorf("%s: nas_delivery %v, want %v", c.j.ID, got, c.want)
+		}
+	}
+
+	// A ready after: edge carries every input it bound: digest-backed files
+	// and the producer's NAS-published outputs, which r6.77 bound by path.
+	readyAt := at.Add(-time.Minute)
+	bound := &Job{ID: "stage001", State: "paused", Queued: at.Add(-time.Hour),
+		Spec: Spec{Name: "stage", Project: "proj", Priority: "production", After: &PieceDependency{Job: "up", Outputs: map[string]string{"in.bin": "clean.bin", "w.pt": "w.pt"}}},
+		Dependency: &PieceBinding{Job: "up", State: "ready", Execution: Execution{ID: "up", Attempt: 1}, ReadyAt: &readyAt,
+			Files: FileManifest{"w.pt": ref("c")}, Inputs: map[string]string{"in.bin": "results/up/clean.bin"}}}
+	line, _ = v7Job(bound, at, &sum)
+	data, _ = json.Marshal(line)
+	var dep struct {
+		Dependency struct {
+			State  string            `json:"state"`
+			Files  FileManifest      `json:"files"`
+			Inputs map[string]string `json:"inputs"`
+		} `json:"dependency"`
+	}
+	if err := json.Unmarshal(data, &dep); err != nil || dep.Dependency.State != "ready" || dep.Dependency.Files["w.pt"] != ref("c") ||
+		dep.Dependency.Inputs["in.bin"] != "results/up/clean.bin" {
+		t.Errorf("ready binding line %s: %v", data, err)
+	}
+
+	// A grouped child from an earlier release carries every piece it ran,
+	// keys and arguments, so the import can settle each key on its result.
+	grouped := &Job{ID: "grouped1", State: "succeeded", Queued: at.Add(-time.Hour), FinishedAt: &done,
+		Spec:  Spec{Name: "sweep", Project: "proj", Priority: "experiment"},
+		Batch: &BatchWork{Parent: "fanout01", Pieces: []FanOutPiece{{Key: "a", Args: []string{"--a"}}, {Key: "b"}}, Concurrency: 2}}
+	line, _ = v7Job(grouped, at, &sum)
+	data, _ = json.Marshal(line)
+	var batch struct {
+		Parent string        `json:"batch_parent"`
+		Piece  string        `json:"piece"`
+		Pieces []FanOutPiece `json:"pieces"`
+	}
+	if err := json.Unmarshal(data, &batch); err != nil || batch.Parent != "fanout01" || batch.Piece != "" ||
+		len(batch.Pieces) != 2 || batch.Pieces[0].Key != "a" || batch.Pieces[0].Args[0] != "--a" || batch.Pieces[1].Key != "b" {
+		t.Errorf("grouped child line %s: %v", data, err)
+	}
+
+	// An attempt's observation is keyed as v7 keys history for the same work
+	// on the same machine: the machine's OS and arch, the platform of its
+	// cards, and v7's name for a card's own memory.
+	xm := &Machine{CapabilityProfile: &CapabilityProfile{OS: "linux", Arch: "amd64", MemoryLayout: "separate"},
+		Devices: []MachineDevice{{ID: "0", Platform: "xpu"}}}
+	xq := &Queue{}
+	xq.s.Machines = map[string]*Machine{"xpu01": xm}
+	ended := done
+	obs, ok := v7Observation(xq, failed, AttemptOutcome{Attempt: 1, Machine: "xpu01", State: "succeeded", EndedAt: ended,
+		Placement: &PlacementDecision{Devices: []string{"0"}}})
+	odata, _ := json.Marshal(obs)
+	var o struct {
+		Variant  string `json:"variant"`
+		Platform struct {
+			Layout string `json:"memory_layout"`
+		} `json:"platform"`
+	}
+	if err := json.Unmarshal(odata, &o); err != nil || !ok || o.Variant != "linux/amd64/xpu/1" || o.Platform.Layout != "discrete" {
+		t.Errorf("observation %s (%v): want variant linux/amd64/xpu/1 on a discrete layout", odata, err)
+	}
+
+	// A frozen lock comes back from the live store's bytes, not the export
+	// copy's sparse stand-in, and r6.77's hydrate verifies their digest. A
+	// bundle the live store lacks, or whose bytes do not match, is unreadable.
+	bundle, _ := json.Marshal(map[string][]byte{"uv.lock": []byte("lock bytes")})
+	sha := sha256.Sum256(bundle)
+	bref := FileRef{SHA256: hex.EncodeToString(sha[:]), SizeBytes: int64(len(bundle))}
+	files, err := q.prepareFileStore(t.TempDir(), 1<<30, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.files = files
+	if err := os.WriteFile(files.BlobPath(bref.SHA256), make([]byte, len(bundle)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := t.TempDir()
+	os.MkdirAll(filepath.Join(live, "blobs"), 0o700)
+	locked := &Job{ID: "locked01", State: "queued", Queued: at.Add(-time.Hour),
+		Spec:               Spec{Name: "env", Project: "proj", Priority: "production", Environment: Environment{LockFile: "uv.lock"}},
+		EnvironmentRecipes: map[string]EnvironmentRecipe{"linux/amd64": {FilesRef: &bref}}}
+	if _, ok := v7RecipeFiles(q, live, locked); ok {
+		t.Error("a bundle missing from the live store was read")
+	}
+	os.WriteFile(filepath.Join(live, "blobs", bref.SHA256), append(bundle[:len(bundle)-1:len(bundle)-1], ' '), 0o600)
+	if _, ok := v7RecipeFiles(q, live, locked); ok {
+		t.Error("a bundle whose bytes do not match its digest was read")
+	}
+	os.WriteFile(filepath.Join(live, "blobs", bref.SHA256), bundle, 0o600)
+	if got, ok := v7RecipeFiles(q, live, locked); !ok || string(got["uv.lock"]) != "lock bytes" {
+		t.Errorf("frozen lock from the live store: %q %v", got, ok)
+	}
+}
+
+// The cutover drain turns off every host. r6.77 refuses a planned drain of
+// the last enabled host able to start a queued production job, so the
+// advance check names that host, skips a host already off, and leaves the
+// queue's maintenance state untouched; r6.77's own drains then refuse the
+// same host.
+func TestV7DrainRefusals(t *testing.T) {
+	q, c, _ := fleetFixture(t, "queue-host", "a", "b", "c")
+	s := spec("production")
+	start := c.Now().Add(3 * time.Hour)
+	s.StartBy = &start
+	j := submit(t, q, s)
+	if _, err := q.ChangeHostMaintenance("b", HostMaintenanceRequest{Action: "drain", Reason: "repair"}); err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	got := v7DrainRefusals(q, []string{"a", "b", "c"})
+	unchanged := !q.maintenanceBlocked("a") && !q.maintenanceBlocked("c") && q.s.HostMaintenance["b"].Reason == "repair"
+	q.mu.Unlock()
+	if len(got) != 1 || got[0].Host != "c" || !strings.Contains(got[0].Reason, j.ID) {
+		t.Fatalf("refusals %+v, want one for c naming %s", got, j.ID)
+	}
+	if !unchanged {
+		t.Fatal("the advance check changed the queue's maintenance state")
+	}
+	if _, err := q.ChangeHostMaintenance("a", HostMaintenanceRequest{Action: "drain"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.ChangeHostMaintenance("c", HostMaintenanceRequest{Action: "drain"}); err == nil || !strings.Contains(err.Error(), "production_work_open") && !strings.Contains(err.Error(), j.ID) {
+		t.Fatalf("r6.77 drained the host the check refused: %v", err)
+	}
+	q.mu.Lock()
+	none := v7DrainRefusals(q, nil)
+	q.mu.Unlock()
+	if len(none) != 0 {
+		t.Fatalf("an empty plan was refused: %+v", none)
+	}
+}

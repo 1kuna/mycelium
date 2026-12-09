@@ -1,0 +1,982 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"mycelium/v7/confine"
+	"mycelium/v7/contract"
+	"mycelium/v7/procenv"
+)
+
+// attempt is one exact attempt this worker holds. Its goroutine (life) owns
+// the launch path, the process wait and the finish; the loop changes it only
+// through haltLocked, releaseLocked and abandonLocked.
+type attempt struct {
+	ref    contract.AttemptRef
+	launch contract.Launch
+	dirs   contract.AttemptDirs
+	xpu    bool // cooperative: never killed for a planned stop, never frozen
+
+	ctx        context.Context // ends when the attempt is let go (stale, sleep, release)
+	cancel     context.CancelFunc
+	launchCtx  context.Context // also ends on a stop before the command starts
+	stopLaunch context.CancelFunc
+	exited     chan struct{} // closed when the process tree is gone
+	released   chan struct{} // closed when the queue acknowledged the result or refusal
+
+	// Used only by the life goroutine.
+	wall    <-chan time.Time
+	pub     Publisher
+	pubStop context.CancelFunc
+	pubDone chan struct{}
+	spool   *spool
+	envKeys []string // holds acquired by this worker process
+
+	// Guarded by worker.mu.
+	rec         record
+	phase       contract.AttemptPhase
+	mainAt      *time.Time // when the command itself began (Process.Started); nil until it has
+	cause       *contract.Cause
+	proc        contract.Process
+	stop        *stopReq
+	frozenAt    time.Time
+	reading     contract.AttemptReading
+	progress    *contract.ProgressReport
+	checkpoint  *contract.FileCheckpoint
+	settled     bool // the queue has the result
+	cleaning    bool // end has begun: nothing reads the attempt's files any more
+	letGo       bool // stale, slept or released while held: clean, then forget
+	keepReport  bool // report "released" until a check-in acknowledges it
+	releaseOnce sync.Once
+}
+
+func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
+	a := &attempt{
+		ref:      l.Ref,
+		launch:   l,
+		dirs:     rec.Dirs,
+		xpu:      l.Variant.Target.Platform == "xpu" && l.Variant.Cards > 0,
+		exited:   make(chan struct{}),
+		released: make(chan struct{}),
+		rec:      rec,
+		phase:    contract.PhaseStaging,
+	}
+	a.ctx, a.cancel = context.WithCancel(w.ctx)
+	a.launchCtx, a.stopLaunch = context.WithCancel(a.ctx)
+	return a
+}
+
+func (a *attempt) report() contract.AttemptReport {
+	at := a.mainStarted()
+	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause, ApplicationProgress: a.progress}
+	if a.stop != nil {
+		r.StopKind, r.MemoryAtStop = a.stop.cause, a.stop.reading
+	}
+	r.PrivateData = a.rec.PrivateData
+	if a.phase == contract.PhaseReleased {
+		r.Deletion = a.rec.Deletion
+	} else {
+		r.Checkpoint = a.checkpoint
+	}
+	return r
+}
+
+// mainStarted is when the command itself began: the runtime's record,
+// which follows any sidecars' readiness, or the delivered result's. Caller
+// holds w.mu.
+func (a *attempt) mainStarted() *time.Time {
+	if a.mainAt == nil && a.proc != nil {
+		if t, ok := a.proc.Started(); ok {
+			a.mainAt = &t
+		}
+	}
+	return a.mainAt
+}
+
+// live reports whether the attempt still holds a process tree the worker controls.
+func (a *attempt) live() bool {
+	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
+}
+
+// startLocked takes a start directive. The custody record is written before
+// anything else so a crash at any later point leaves something to clean.
+func (w *worker) startLocked(l contract.Launch) {
+	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Granted: w.clock.Now(),
+		PrivateData: l.WorkerData == contract.WorkerDataEphemeral}
+	name, ok := attemptName(l.Ref)
+	if ok {
+		rec.Dirs = attemptDirs(w.cfg.Node.StateRoot, name)
+	}
+	a := w.newAttempt(l, rec)
+	w.owners.generation++
+	w.owners.paired = false
+	w.attempts[l.Ref] = a
+	if !ok {
+		a.phase, a.cause = contract.PhaseRefused, &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
+		w.wg.Add(1)
+		go w.awaitAndEnd(a)
+		return
+	}
+	if err := writeRecord(w.cfg.Node.StateRoot, rec); err != nil {
+		log.Printf("worker: %s: custody record: %v", name, err)
+		a.phase, a.cause = contract.PhaseRefused, &contract.Cause{Operation: "start", Class: "host", Code: "custody_unwritable"}
+		w.wg.Add(1)
+		go w.awaitAndEnd(a)
+		return
+	}
+	w.wg.Add(1)
+	go w.life(a)
+}
+
+// life is the attempt's whole path: launch, run, settle, deliver, release,
+// clean. At shutdown it returns wherever it is and leaves the tree running.
+func (w *worker) life(a *attempt) {
+	defer w.wg.Done()
+	res := a.rec.Result
+	if res == nil && a.proc == nil {
+		res = w.launch(a)
+	}
+	if res == nil && a.proc != nil {
+		exit, ok := w.supervise(a)
+		if !ok {
+			return
+		}
+		res = w.settle(a, exit)
+	}
+	if res != nil {
+		w.mu.Lock()
+		if a.rec.Result == nil {
+			a.rec.Result = res
+			if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+				log.Printf("worker: %v: custody record: %v", a.ref, err)
+			}
+		}
+		w.mu.Unlock()
+		w.deliver(a, *res)
+	}
+	if w.ctx.Err() != nil {
+		return
+	}
+	w.awaitRelease(a)
+	if w.ctx.Err() != nil {
+		return
+	}
+	w.end(a)
+}
+
+func (w *worker) awaitAndEnd(a *attempt) {
+	defer w.wg.Done()
+	w.awaitRelease(a)
+	if w.ctx.Err() == nil {
+		w.end(a)
+	}
+}
+
+func (w *worker) awaitRelease(a *attempt) {
+	select {
+	case <-a.released:
+	case <-a.ctx.Done():
+	}
+}
+
+// launch stages, prepares and starts the command. It returns a result only
+// for a stop that arrived before the command began; otherwise the attempt
+// is running (a.proc set), refused, or let go.
+func (w *worker) launch(a *attempt) *contract.AttemptResult {
+	l := &a.launch
+	devices, cause := w.devicesFor(a)
+	if cause != nil {
+		return w.refuse(a, cause, nil)
+	}
+	if err := makeDirs(a.dirs); err != nil {
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+	}
+	sp, err := openSpool(a.dirs.Root)
+	if err != nil {
+		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err)
+	}
+	w.mu.Lock()
+	a.spool = sp
+	w.mu.Unlock()
+	var staged uint64
+	if l.Resumable {
+		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+		n, err := w.restore(a)
+		if err != nil {
+			return w.refuse(a, causeOf(err, "checkpoint_restore"), err)
+		}
+		staged += n
+	}
+	st, err := w.cfg.Stager.Stage(a.launchCtx, *l, a.dirs.Work)
+	if err != nil {
+		return w.refuse(a, causeOf(err, "staging_failed"), err)
+	}
+	staged += st.Bytes
+	staging := w.clock.Now().Sub(a.rec.Granted)
+	wd, ok := workdir(a.dirs.Work, l.Workdir)
+	if !ok {
+		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "job", Code: "workdir_invalid"}, nil)
+	}
+	// One environment for the attempt's command and for the check that gates
+	// it (#2909): procenv.Attempt around whichever activation each runs in.
+	attemptEnv := func(act contract.Activation) map[string]string {
+		return procenv.Attempt(w.environ, l, a.dirs, act, st.Env, devices, w.cfg.Node.Host)
+	}
+	var act contract.Activation
+	if l.Variant.Environment != nil || l.Extension != nil || l.Check {
+		w.setPhase(a, contract.PhasePreparing)
+		w.mu.Lock()
+		host := w.inventory.Fingerprint
+		w.mu.Unlock()
+		req := contract.EnvRequest{Target: l.Variant.Target, Extension: l.Extension, Check: l.Check, Devices: devices,
+			HostFingerprint: host, Args: l.Args, Logs: a.spool, JobEnv: attemptEnv, OOMScoreAdj: l.OOMScoreAdj}
+		if a.rec.PrivateData {
+			req.PrivateRoot = filepath.Join(a.dirs.Scratch, "environment")
+		}
+		if l.CheckOnly {
+			req.Recheck, req.CheckTimeout = true, l.WallTime // a check job's wall time bounds the check command
+		}
+		if l.Variant.Environment != nil {
+			req.Recipe = *l.Variant.Environment
+		}
+		began := w.clock.Now()
+		if act, err = w.cfg.Envs.Prepare(a.launchCtx, req); err != nil {
+			if l.CheckOnly && a.launchCtx.Err() == nil {
+				return w.checked(a, began, err)
+			}
+			return w.refuse(a, causeOf(err, "environment_failed"), err)
+		}
+		if req.PrivateRoot == "" {
+			a.envKeys = append(act.SidecarKeys, act.Key)
+		}
+		if l.CheckOnly {
+			return w.checked(a, began, nil)
+		}
+	}
+	command, sidecars := l.Command, l.Sidecars
+	if act.Command != nil {
+		command, sidecars = act.Command, act.Sidecars
+	}
+	spec := contract.ProcessSpec{
+		Ref:         a.ref,
+		Dirs:        a.dirs,
+		Command:     command,
+		Workdir:     wd,
+		Env:         attemptEnv(act),
+		Sidecars:    sidecars,
+		Devices:     devices,
+		Cores:       l.Cores,
+		OOMScoreAdj: l.OOMScoreAdj,
+		MemoryLimit: l.MemoryLimit,
+		Isolation:   l.Variant.Isolation,
+		Network:     l.Variant.Network,
+		ReadRoots:   withRoot(w.cfg.Node.ReadRoots, act.Dir),
+		ExecRoots:   withRoot(w.cfg.Node.ExecRoots, act.Dir),
+		Background:  w.cfg.Node.Role == "interactive",
+		Logs:        a.spool,
+	}
+	// The job runs only once its custody is on disk, so a restart at any
+	// point either finds the tree to adopt or knows no job process ran.
+	spec.Record = func(c contract.Custody) error {
+		now := w.clock.Now()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		a.rec.Custody, a.rec.StartedAt, a.rec.Setup, a.rec.Staging, a.rec.Staged = &c, now, now.Sub(a.rec.Granted), staging, staged
+		a.rec.LogBase = a.spool.length() // the tree's output follows; nothing of it runs yet
+		return writeRecord(w.cfg.Node.StateRoot, a.rec)
+	}
+	if res, stopped := w.interrupted(a); stopped {
+		return res
+	}
+	if l.StartBy != nil && w.clock.Now().After(*l.StartBy) {
+		// A production command never begins after its start window closed;
+		// the queue fails the job on the refusal.
+		return w.refuse(a, &contract.Cause{Operation: "start", Class: "job", Code: "start_deadline_exceeded"}, nil)
+	}
+	// The tree must outlive this worker process (MY-55): it never ends with a context.
+	// An upgrade's re-exec waits for a start in flight: one between its
+	// custody record and the go-ahead would leave a supervisor that ran nothing.
+	w.startMu.Lock()
+	if w.reexec {
+		w.startMu.Unlock()
+		return nil // the next process launches it again from its record
+	}
+	proc, err := w.cfg.Runner.Start(context.WithoutCancel(a.ctx), spec)
+	w.startMu.Unlock()
+	if err != nil {
+		return w.refuse(a, &contract.Cause{Operation: "launch", Class: "host", Code: "launch_failed"}, err)
+	}
+	w.mu.Lock()
+	a.proc, a.phase = proc, contract.PhaseRunning
+	// Read it now: its growth from the start is measured, and memory
+	// readings run every detection period from here on.
+	select {
+	case w.sampleWake <- struct{}{}:
+	default:
+	}
+	if l.WallTime > 0 {
+		a.wall = w.clock.After(l.WallTime)
+	}
+	switch {
+	case a.letGo:
+		w.stopTreeLocked(a, stopReq{})
+	case a.stop != nil: // arrived while the command was being started
+		pending := *a.stop
+		a.stop = nil
+		w.haltLocked(a, pending)
+	}
+	w.mu.Unlock()
+	w.poke()
+	return nil
+}
+
+// checked ends an extension check job (Launch.CheckOnly) with the check's
+// verdict: it ran the variant's check on the granted devices and runs no
+// command. A failed check is the job's result, never a host fault to retry.
+func (w *worker) checked(a *attempt, began time.Time, err error) *contract.AttemptResult {
+	if res, stopped := w.interrupted(a); stopped {
+		return res
+	}
+	w.mu.Lock()
+	a.phase = contract.PhaseExited
+	res := w.baseResult(a)
+	w.mu.Unlock()
+	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
+	if err != nil {
+		fmt.Fprintf(a.spool, "extension check failed: %v\n", err)
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: "qualification_failed"}
+		return &res
+	}
+	fmt.Fprintln(a.spool, "extension check passed")
+	res.Outcome, res.Success = contract.OutcomeAccepted, true
+	return &res
+}
+
+// interrupted reports a stop or let-go that ended the launch path before the command began.
+func (w *worker) interrupted(a *attempt) (*contract.AttemptResult, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if a.letGo || w.ctx.Err() != nil {
+		return nil, true
+	}
+	if a.stop == nil {
+		return nil, false
+	}
+	a.phase = contract.PhaseExited
+	outcome, cause := a.stop.outcome(nil)
+	res := w.baseResult(a)
+	res.Outcome, res.Cause = outcome, cause
+	return &res, true
+}
+
+// refuse ends a launch the worker can't make. The queue ends the attempt as
+// a host fault from the reported cause; no retry is charged. A stop or let-go
+// that cancelled the launch is reported as what it is instead.
+//
+// The queue takes no logs for an attempt it has ended, so the refusal's
+// error and every line before it (a failed build's own output) are sent
+// first: the owner reads why in the job's logs.
+func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.AttemptResult {
+	if res, stopped := w.interrupted(a); stopped {
+		return res
+	}
+	if err != nil {
+		log.Printf("worker: %v: %s: %v", a.ref, cause.Code, err)
+	}
+	if a.spool != nil {
+		if err != nil {
+			fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %v\n", cause.Code, err)
+		}
+		if w.awaitBound(a.ctx) {
+			if err := w.retry(a, func() error { return w.flushAttempt(a.ctx, a, true) }); err != nil && a.ctx.Err() == nil {
+				log.Printf("worker: %v: logs before the refusal: %v", a.ref, err)
+			}
+		}
+		if res, stopped := w.interrupted(a); stopped {
+			return res
+		}
+	}
+	w.mu.Lock()
+	a.phase, a.cause = contract.PhaseRefused, cause
+	w.mu.Unlock()
+	w.poke()
+	return nil
+}
+
+// devicesFor resolves the launch's devices against this machine's inventory
+// and refuses a device that is gone, faulted, or held by another live
+// attempt it can't share by the planner's own rule (contract.SharesDevice).
+func (w *worker) devicesFor(a *attempt) ([]contract.Device, *contract.Cause) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	held := map[string]bool{}
+	for _, other := range w.attempts {
+		// A tree let go holds its cards until it exits (an XPU tree drains cooperatively).
+		holds := other.phase != contract.PhaseExited && other.phase != contract.PhaseReleased && other.phase != contract.PhaseRefused && (!other.letGo || other.proc != nil)
+		if other != a && holds &&
+			!contract.SharesDevice(other.launch.WholeDevices, a.launch.WholeDevices) {
+			for _, id := range other.launch.Devices {
+				held[id] = true
+			}
+		}
+	}
+	var out []contract.Device
+	for _, id := range a.launch.Devices {
+		i := slicesIndex(w.inventory.Devices, id)
+		if i < 0 || w.inventory.Devices[i].Fault != "" {
+			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}
+		}
+		if held[id] {
+			return nil, &contract.Cause{Operation: "launch", Class: "host", Code: "device_busy"}
+		}
+		out = append(out, w.inventory.Devices[i])
+	}
+	return out, nil
+}
+
+func slicesIndex(devices []contract.Device, id string) int {
+	for i, d := range devices {
+		if d.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// supervise waits for the tree to exit while the checkpoint publisher runs
+// beside it, and applies the job's own wall time. It returns false at
+// worker shutdown.
+func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
+	if a.launch.Resumable {
+		if a.pub == nil { // adopted after a restart: publish beside the running tree again
+			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+		}
+		var ctx context.Context
+		ctx, a.pubStop = context.WithCancel(a.ctx)
+		a.pubDone = make(chan struct{})
+		go func() {
+			defer close(a.pubDone)
+			if !w.awaitBound(ctx) {
+				return
+			}
+			if err := a.pub.Run(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("worker: %v: checkpoint publisher: %v", a.ref, err)
+			}
+		}()
+	}
+	done := a.proc.Done()
+	for {
+		select {
+		case exit := <-done:
+			return exit, true
+		case <-a.wall:
+			a.wall = nil
+			w.mu.Lock()
+			w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
+			w.mu.Unlock()
+		case <-w.ctx.Done():
+			if a.pubStop != nil {
+				a.pubStop()
+			}
+			return contract.Exit{}, false
+		}
+	}
+}
+
+// settle turns an exit into a result: publish the final save, then collect
+// and upload outputs (or keep_on_failure files). The result is recorded in
+// custody before delivery so a restart still sends it.
+func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
+	close(a.exited)
+	if a.pubStop != nil {
+		a.pubStop()
+		<-a.pubDone
+	}
+	w.mu.Lock()
+	a.phase = contract.PhaseExited
+	var stop *stopReq
+	if a.stop != nil {
+		copy := *a.stop
+		stop = &copy
+	}
+	reading := a.reading
+	res := w.baseResult(a)
+	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
+	w.mu.Unlock()
+	w.poke()
+	if a.ctx.Err() != nil {
+		return nil
+	}
+	if res.Run > 0 && reading.CPUSeconds > 0 {
+		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
+	}
+	if !exit.Signaled {
+		code := exit.Code
+		res.ExitCode = &code
+	}
+	switch {
+	case stop != nil:
+		res.Outcome, res.Cause = stop.outcome(res.Peaks)
+		res.StopKind, res.MemoryAtStop = stop.cause, stop.reading
+		if stop.cause == contract.StopMemory {
+			res.MemoryStopAt = w.clock.Now()
+		}
+	case exit.OOM:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "memory_killed"}
+		peak := res.Peaks["ram"]
+		// A kill between two samples leaves the sampled peak short of what
+		// was charged, even zero; the kernel's own high-water is the rest.
+		peak.Expected = a.launch.Expected["ram"]
+		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
+		peak.OverE = peak.Bytes > peak.Expected
+		res.Peaks["ram"] = peak
+	case exit.Cause != nil:
+		res.Outcome, res.Cause = contract.OutcomeJobFault, exit.Cause
+		if exit.Cause.Class == "host" {
+			res.Outcome = contract.OutcomeHostFault
+		}
+	case exit.Code == 0 && !exit.Signaled:
+		res.Outcome, res.Success = contract.OutcomeAccepted, true
+		outputs, cause, err := w.uploadOutputs(a)
+		switch {
+		case a.ctx.Err() != nil:
+			return nil
+		case err != nil:
+			log.Printf("worker: %v: outputs: %v", a.ref, err)
+			res.Outcome, res.Success, res.Cause = contract.OutcomeJobFault, false, cause
+			if cause.Class == "host" {
+				res.Outcome = contract.OutcomeHostFault
+			}
+		default:
+			res.Outputs = outputs
+		}
+	default: // the command's own failure: r6.77's command_exit cause, which clients read the code from
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: res.ExitCode}
+	}
+	if a.pubDone != nil && !w.publishFinal(a, res.Outcome) {
+		return nil
+	}
+	if res.Outcome == contract.OutcomeJobFault {
+		res.Kept = w.uploadKept(a)
+	}
+	if a.ctx.Err() != nil {
+		return nil
+	}
+	return &res
+}
+
+// publishFinal publishes the save the job made on its way out, after exit
+// and before the result, so the next attempt resumes from it. It returns
+// false when the attempt was let go.
+//
+// A result that requeues the job (a planned stop, a host fault) waits for
+// the save: the queue would resume from the previous one, and the end of
+// the attempt removes this folder. So a local failure (a file the worker
+// can't open or read now) keeps the generation on disk and is tried again
+// each check-in period, reported as checkpoint_publish_pending, and again
+// by the next worker process if this one stops first: no result is recorded
+// until the save is accepted or proven invalid. A result that ends the job
+// (success, the job's own failure) needs no save, so a local failure costs
+// only the save.
+func (w *worker) publishFinal(a *attempt, outcome contract.Outcome) bool {
+	if !w.awaitBound(a.ctx) {
+		return false
+	}
+	requeues := outcome == contract.OutcomePlanned || outcome == contract.OutcomeHostFault
+	for {
+		err := w.retry(a, func() error { return a.pub.Final(a.ctx) })
+		switch {
+		case err == nil:
+		case a.ctx.Err() != nil || refused(err):
+			w.giveUp(a, "final checkpoint", err)
+			return false
+		case errors.Is(err, contract.ErrCheckpointInvalid):
+			log.Printf("worker: %v: final checkpoint: %v; resuming from the last accepted save", a.ref, err)
+		case !requeues:
+			log.Printf("worker: %v: final checkpoint: %v; sending the result", a.ref, err)
+		default:
+			log.Printf("worker: %v: final checkpoint: %v; keeping it and trying again", a.ref, err)
+			w.mu.Lock()
+			a.cause = &contract.Cause{Operation: "checkpoint", Class: "host", Code: causePublishPending}
+			w.mu.Unlock()
+			w.poke()
+			select {
+			case <-a.ctx.Done():
+				return false
+			case <-w.clock.After(w.currentPeriod()):
+			}
+			continue
+		}
+		w.mu.Lock()
+		a.cause = nil
+		w.mu.Unlock()
+		return true
+	}
+}
+
+// causePublishPending: the attempt exited with a save the worker hasn't
+// published yet for a local reason; it holds the result until it has.
+const causePublishPending = "checkpoint_publish_pending"
+
+// baseResult fills what every result carries. Caller holds w.mu.
+func (w *worker) baseResult(a *attempt) contract.AttemptResult {
+	return contract.AttemptResult{
+		Ref:         a.ref,
+		Machine:     w.cfg.Node.Host,
+		Session:     w.session,
+		Released:    true, // the tree is gone: exit was observed, or it never started
+		Setup:       a.rec.Setup,
+		Staging:     a.rec.Staging,
+		StagedBytes: a.rec.Staged,
+		Peaks:       peaks(a.reading, a.launch.Expected),
+		PeakSamples: a.reading.HighWater,
+		StartedAt:   a.mainStarted(),
+	}
+}
+
+// uploadOutputs collects the command's declared outputs and sends them to
+// the queue's file store, each from a handle opened beneath the work folder
+// (confine), never by a path the job could redirect. Failing to collect is
+// the command's fault: the outputs it left break their contract. Failing to
+// send is Mycelium's: the file store or the way to it refused for good, so
+// the cause is the host's.
+func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, *contract.Cause, error) {
+	if len(a.launch.Outputs) == 0 {
+		return nil, nil, nil
+	}
+	names, err := w.cfg.Collect(a.dirs.Work, a.launch.Outputs)
+	if err != nil {
+		return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+	}
+	out := contract.FileManifest{}
+	for _, name := range names {
+		ref, err := w.putIn(a, a.dirs.Work, name)
+		switch {
+		case jobsFile(err):
+			return nil, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+		case err != nil:
+			return nil, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
+		}
+		out[name] = ref
+	}
+	return out, nil, nil
+}
+
+// uploadKept publishes the keep_on_failure files that exist, opened beneath
+// the work folder (confine). A file the failed command never wrote, or left
+// as anything but a regular file reached without symlinks, is simply
+// absent.
+func (w *worker) uploadKept(a *attempt) contract.FileManifest {
+	kept := contract.FileManifest{}
+	for _, k := range a.launch.KeepOnFailure {
+		ref, err := w.putIn(a, a.dirs.Work, filepath.ToSlash(k.Path))
+		if err != nil {
+			if !jobsFile(err) {
+				log.Printf("worker: %v: keep_on_failure %s: %v", a.ref, k.Path, err)
+			}
+			continue
+		}
+		kept[k.Path] = ref
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return kept
+}
+
+// putIn uploads the job's file rel beneath dir from one confined handle,
+// retrying the upload as the queue allows.
+func (w *worker) putIn(a *attempt, dir, rel string) (contract.FileRef, error) {
+	f, err := confine.Open(dir, rel)
+	if err != nil {
+		return contract.FileRef{}, err
+	}
+	defer f.Close()
+	var ref contract.FileRef
+	err = w.retry(a, func() (err error) { ref, err = w.cfg.Transfer.Put(a.ctx, f); return err })
+	return ref, err
+}
+
+// jobsFile: the job left no regular file there (missing, a symlink on the
+// path, a folder or a special file, or a name that leaves the folder).
+func jobsFile(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, confine.ErrNotRegular) || errors.Is(err, fs.ErrInvalid)
+}
+
+// deliver sends the attempt's remaining logs, in order, and then its
+// result. Offline it waits for the queue, one check-in period at a time.
+func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
+	if !w.awaitBound(a.ctx) {
+		return
+	}
+	accepted := func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return a.settled
+	}
+	if accepted() {
+		return // recovery check-in already confirmed the transfer
+	}
+	res.Session = w.session
+	if a.spool != nil {
+		// Logs go first so they never trail the result, but only the
+		// queue's refusal stops delivery: a local spool error never costs
+		// the result its outputs.
+		err := w.retry(a, func() error {
+			if accepted() {
+				return nil
+			}
+			return w.flushAttempt(a.ctx, a, true)
+		})
+		switch {
+		case err == nil:
+		case a.rec.PrivateData && requestStale(err):
+			w.poke()
+			return
+		case refused(err) || a.ctx.Err() != nil:
+			w.giveUp(a, "logs", err)
+			return
+		default:
+			log.Printf("worker: %v: log spool: %v; sending the result", a.ref, err)
+		}
+	}
+	err := w.retry(a, func() error {
+		if accepted() {
+			return nil
+		}
+		err := w.cfg.API.Complete(a.ctx, res)
+		var api *contract.APIError
+		if errors.As(err, &api) && api.Code == contract.CodeFileStoreBusy {
+			// Retention is removing bytes the result names: send them
+			// again. Content addressing gives the same refs.
+			if res.Success {
+				if _, _, err := w.uploadOutputs(a); err != nil {
+					return err
+				}
+			}
+			if len(res.Kept) > 0 {
+				w.uploadKept(a)
+			}
+			return api
+		}
+		return err
+	})
+	if err != nil {
+		// The queue may have committed Complete before the reply was lost.
+		// Check-in distinguishes that committed transfer from a stale run.
+		if a.rec.PrivateData && requestStale(err) {
+			w.poke()
+			return
+		}
+		w.giveUp(a, "complete", err)
+		return
+	}
+	w.mu.Lock()
+	a.settled = true
+	if a.rec.PrivateData {
+		w.releaseLocked(a)
+	}
+	w.mu.Unlock()
+}
+
+// retry runs op until it succeeds, the queue refuses it for good, or the
+// attempt is let go. Between tries it waits one check-in period: the worker
+// is offline, and the next try is the next contact.
+func (w *worker) retry(a *attempt, op func() error) error {
+	for {
+		err := op()
+		if err == nil || !retryable(err) || a.ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-a.ctx.Done():
+			return a.ctx.Err()
+		case <-w.clock.After(w.currentPeriod()):
+		}
+	}
+}
+
+// requestStale handles the in-process sentinel and its HTTP representation.
+func requestStale(err error) bool {
+	var api *contract.APIError
+	return errors.Is(err, contract.ErrStale) ||
+		errors.As(err, &api) && api.Code == contract.CodeRequestStale
+}
+
+// refused: the queue answered and won't take the request (stale, or any
+// other 4xx); asking again won't change it.
+func refused(err error) bool {
+	if errors.Is(err, contract.ErrStale) {
+		return true
+	}
+	var api *contract.APIError
+	return errors.As(err, &api) && api.Status != 0 && !retryable(err)
+}
+
+// retryable: a refusal (stale, or any other 4xx the queue answers) won't
+// change by asking again, nor will a local file error or an invalid
+// checkpoint; a lost connection or a 5xx will.
+func retryable(err error) bool {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) {
+		return false
+	}
+	var api *contract.APIError
+	if errors.As(err, &api) {
+		return api.Status == 0 || api.Status >= 500 || api.Status == 408 || api.Status == 429
+	}
+	// A local file error is an open, write or sync (PathError) or a rename
+	// (LinkError).
+	var pe *fs.PathError
+	var le *os.LinkError
+	return !errors.As(err, &pe) && !errors.As(err, &le)
+}
+
+// giveUp lets go of an attempt the queue no longer owns (stale) or refused
+// for good. At shutdown it does nothing: the next worker process carries on.
+func (w *worker) giveUp(a *attempt, step string, err error) {
+	if w.ctx.Err() != nil || a.ctx.Err() != nil {
+		return
+	}
+	log.Printf("worker: %v: %s: %v; letting go", a.ref, step, err)
+	w.mu.Lock()
+	w.abandonLocked(a, false)
+	w.mu.Unlock()
+}
+
+// keepFiles preserves the only local copy when the exit was lost.
+func keepFiles(res *contract.AttemptResult) bool {
+	return res != nil && res.Cause != nil && res.Cause.Code == contract.CauseExitUnknown
+}
+
+// end cleans the attempt after its tree is gone and its result settled or
+// refused: directories, logs and custody record. A released attempt is
+// reported once more as released; anything else is forgotten at once.
+func (w *worker) end(a *attempt) {
+	w.mu.Lock()
+	a.cleaning = true
+	w.mu.Unlock()
+	if a.spool != nil {
+		a.spool.send.Lock() // wait out a flush already reading the spool
+		a.spool.close()
+		a.spool.send.Unlock()
+	}
+	w.mu.Lock()
+	private := a.rec.PrivateData
+	accepted := a.settled
+	keep := !private && (keepFiles(a.rec.Result) || a.rec.Custody != nil && !accepted)
+	w.mu.Unlock()
+	if private && accepted {
+		w.finishDeletion(a)
+		return
+	}
+	switch {
+	case a.dirs.Root == "":
+	case keep:
+		if !w.retryDeletion(a, func() error {
+			return w.preserveAttempt(a.dirs.Root, "exit or result custody unconfirmed")
+		}) {
+			return
+		}
+	default:
+		if !w.retryDeletion(a, func() error { return removeAttemptTree(a.dirs.Root) }) {
+			return
+		}
+	}
+	if err := removeRecord(w.cfg.Node.StateRoot, a.ref); err != nil {
+		log.Printf("worker: %v: custody record: %v", a.ref, err)
+	}
+	w.cfg.Envs.Release(a.envKeys...)
+	w.mu.Lock()
+	if a.keepReport {
+		a.phase, a.cause, a.checkpoint = contract.PhaseReleased, nil, nil
+	} else if w.attempts[a.ref] == a {
+		delete(w.attempts, a.ref)
+	}
+	w.mu.Unlock()
+	w.poke()
+}
+
+func (w *worker) setPhase(a *attempt, p contract.AttemptPhase) {
+	w.mu.Lock()
+	a.phase = p
+	w.mu.Unlock()
+	w.poke()
+}
+
+// peaks keeps the RAM peak and the balanced device need for learning. Each
+// card is still measured and charged individually. The largest high-water
+// times the card count preserves enough space for the largest shard when
+// admitting a future balanced split.
+func peaks(r contract.AttemptReading, expected map[string]uint64) map[string]contract.PoolPeak {
+	out := map[string]contract.PoolPeak{}
+	var card contract.PoolPeak
+	var cards, seen uint64
+	for pool, e := range expected {
+		bytes, ok := r.HighWater[pool]
+		if pool == "ram" {
+			if ok {
+				out[pool] = contract.PoolPeak{Bytes: bytes, Expected: e, Clean: r.Clean, OverE: bytes > e}
+			}
+			continue
+		}
+		cards++
+		card.Expected += min(e, ^uint64(0)-card.Expected)
+		if ok {
+			card.Bytes = max(card.Bytes, bytes)
+			card.OverE = card.OverE || bytes > e
+			seen++
+		}
+	}
+	if seen > 0 {
+		card.Bytes = min(card.Bytes, ^uint64(0)/cards) * cards
+		card.Clean = r.Clean && seen == cards
+		out["card"] = card
+	}
+	return out
+}
+
+// causeOf is the public cause an error carries, or a host fault named code.
+func causeOf(err error, code string) *contract.Cause {
+	var ce *contract.CauseError
+	if errors.As(err, &ce) {
+		c := ce.Cause
+		return &c
+	}
+	return &contract.Cause{Operation: "launch", Class: "host", Code: code}
+}
+
+// workdir is the command's folder: the attempt's private work folder, a
+// relative folder inside it (a source bundle's subfolder), or an absolute
+// folder the environment resolved. A relative path may not leave the folder.
+func workdir(work, rel string) (string, bool) {
+	switch {
+	case rel == "":
+		return work, true
+	case filepath.IsAbs(rel):
+		return rel, true
+	}
+	return within(work, rel)
+}
+
+func withRoot(roots []string, dir string) []string {
+	if dir == "" {
+		return roots
+	}
+	return append(append([]string(nil), roots...), dir)
+}
+
+// within joins a clean relative path under root, refusing escapes.
+func within(root, rel string) (string, bool) {
+	if rel == "" || filepath.IsAbs(rel) || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return filepath.Join(root, rel), true
+}

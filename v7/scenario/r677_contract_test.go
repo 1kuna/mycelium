@@ -1,0 +1,261 @@
+package scenario
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/contract/pinned"
+)
+
+// call is one consumer route call that may answer an error.
+func (f *fleet) call(method, path string, body any) (int, []byte) {
+	f.t.Helper()
+	var in io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		in = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(f.ctx, method, f.srv.URL+path, in)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+f.token)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	data, _ := io.ReadAll(res.Body)
+	return res.StatusCode, data
+}
+
+// like checks a v7 reply against r6.77's published example of the same
+// situation: it satisfies every pinned schema of its kind, every field the
+// example gives a value carries one too (nested objects included), and the
+// fields that say what happened (state, release, code, ...) are equal.
+func like(t *testing.T, kind pinned.Kind, example string, body []byte) map[string]any {
+	t.Helper()
+	if err := pinned.Check(kind, body); err != nil {
+		t.Errorf("%s: fails the pinned %s schemas:\n%v\nreply: %s", example, kind, err, body)
+	}
+	want, err := pinned.Example(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("%s: %v: %s", example, err, body)
+	}
+	var missing []string
+	present(want, got, "", &missing)
+	if missing != nil {
+		t.Errorf("%s: r6.77 gave these a value, v7 doesn't: %s\nreply: %s", example, strings.Join(missing, ", "), body)
+	}
+	for _, k := range []string{"state", "release", "will_not_run", "code"} {
+		if w, ok := want[k]; ok && fmt.Sprint(w) != fmt.Sprint(got[k]) {
+			t.Errorf("%s: %s = %v, r6.77 answered %v\nreply: %s", example, k, got[k], w, body)
+		}
+	}
+	return got
+}
+
+// present lists each path the example gives a value that got lacks.
+func present(want, got map[string]any, at string, missing *[]string) {
+	keys := make([]string, 0, len(want))
+	for k := range want {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		w, p := want[k], at+k
+		// The examples show the submitted spec; r6.77's replies projected
+		// it (no run, no needs detail), as v7's do (contract.SpecOmitted).
+		if w == nil || p == "spec" {
+			continue
+		}
+		g, ok := got[k]
+		if !ok || g == nil {
+			*missing = append(*missing, p)
+			continue
+		}
+		if wm, ok := w.(map[string]any); ok {
+			if gm, ok := g.(map[string]any); ok {
+				present(wm, gm, p+".", missing)
+			}
+		}
+	}
+}
+
+// Every r6.77 published example reply (docs/schemas/examples), reproduced on
+// v7 through the consumer routes. Each answers in r6.77's shape and with
+// r6.77's content. Examples with no v7 situation are listed in skipped.
+func TestR677ExampleReplies(t *testing.T) {
+	seen := map[string]bool{}
+	check := func(kind pinned.Kind, example string, body []byte) map[string]any {
+		t.Helper()
+		seen[example] = true
+		return like(t, kind, example, body)
+	}
+	f := newFleet(t, cpuBox, twoGPU)
+	cpu, gpus := f.machine("cpu-a"), f.machine("two-gpu-b")
+
+	// A keyed job: submit, queued, wait, pause, resume.
+	s := keyed(command("hold"), "keyed-1")
+	s.Needs.Platform.Required = []string{"metal"} // no Mac here: never placed
+	sub := check(pinned.Job, "job-queued-keyed", f.raw("POST", "/api/jobs", s))
+	id := sub["id"].(string)
+	check(pinned.Job, "job-queued-keyed", f.raw("GET", "/api/jobs/"+id, nil))
+	var wait contract.WaitReply
+	if err := json.Unmarshal(f.raw("POST", "/api/wait", contract.WaitRequest{IDs: []string{id}}), &wait); err != nil || len(wait.Jobs) != 1 || wait.Jobs[0].ID != id || wait.Jobs[0].Revision == 0 {
+		t.Errorf("wait %+v %v", wait, err)
+	}
+	p := f.conform(pinned.Job, "pause", f.raw("POST", "/api/jobs/"+id+"/pause", contract.PauseJobRequest{Reason: "later"}))
+	if p["state"] != "paused" || p["pause"] == nil {
+		t.Errorf("pause reply %v", p)
+	}
+	r := f.conform(pinned.Job, "resume", f.raw("POST", "/api/jobs/"+id+"/resume", contract.ResumeJobRequest{IfRevision: uint64(p["pause_revision"].(float64))}))
+	if r["state"] != "queued" {
+		t.Errorf("resume reply %v", r)
+	}
+	check(pinned.Cancel, "cancel-queued", f.raw("POST", "/api/jobs/"+id+"/cancel", nil))
+
+	// A job that runs, succeeds, and is released by cancel.
+	run := keyed(command("work"), "run-1")
+	run.Outputs = map[string]string{"out.txt": "out.txt"}
+	rid := f.submit(run).ID
+	f.until("runs", cpu.runsAny(rid))
+	f.until("start reported", func() bool { return f.job(rid).StartedAt != nil })
+	check(pinned.Job, "job-running", f.raw("GET", "/api/jobs/"+rid, nil))
+	if err := cpu.exit(rid, 0, map[string]string{"out.txt": "done"}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("succeeds", f.is(rid, contract.StateSucceeded))
+	done := check(pinned.Job, "job-succeeded", f.raw("GET", "/api/jobs/"+rid, nil))
+	f.conform(pinned.Ledger, "ledger", f.raw("GET", "/api/jobs/"+rid+"/ledger", nil))
+	check(pinned.Cancel, "cancel-terminal", f.raw("POST", "/api/jobs/"+rid+"/cancel", nil))
+	// Its result: the output's bytes by digest, exactly.
+	out, _ := done["output_refs"].(map[string]any)["out.txt"].(map[string]any)
+	if code, body := f.call("GET", "/api/files/blobs/"+fmt.Sprint(out["sha256"]), nil); code != 200 || string(body) != "done" {
+		t.Errorf("result blob: %d %q", code, body)
+	}
+	cpu.checkin() // advertise recovered RAM before testing another start on this worker
+
+	// A running job cancelled: stopping until its release is proven.
+	stop := keyed(command("long"), "stop-1")
+	sid := f.submit(stop).ID
+	f.until("runs", cpu.runsAny(sid))
+	check(pinned.Cancel, "cancel-running-pending", f.raw("POST", "/api/jobs/"+sid+"/cancel", nil))
+	cpu.exit(sid, 143, nil)
+	f.until("released", f.is(sid, contract.StateCancelled))
+
+	// A device job: its reply names the card it holds.
+	g := gpu("train", 20)
+	gid := f.submit(g).ID
+	f.until("gpu job runs", gpus.runsAny(gid))
+	check(pinned.Job, "job-device-selected", f.raw("GET", "/api/jobs/"+gid, nil))
+
+	// A key cancelled before any submit: the later submit never runs.
+	check(pinned.Cancel, "cancel-absent", f.raw("POST", "/api/jobs/cancel", map[string]string{"project": "proj", "submission_key": "early-1"}))
+	check(pinned.Job, "job-reserved-cancelled", f.raw("POST", "/api/jobs", keyed(command("late"), "early-1")))
+
+	// A fan-out cancelled after one piece succeeded.
+	fan := keyed(command("split"), "fan-1")
+	fan.Outputs = map[string]string{"r": "r"}
+	fan.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "first"}, {Key: "second"}}}
+	fid := f.submit(fan).ID
+	kids := f.job(fid).FanOut.Children
+	var ran string
+	f.until("a piece runs", func() bool {
+		for _, c := range kids {
+			if cpu.runs(c) {
+				ran = c
+			}
+		}
+		return ran != ""
+	})
+	cpu.exit(ran, 0, map[string]string{"r": "x"})
+	f.until("piece succeeds", f.is(ran, contract.StateSucceeded))
+	f.raw("POST", "/api/jobs/"+fid+"/cancel", nil)
+	for _, c := range kids {
+		if c != ran && cpu.runs(c) {
+			cpu.exit(c, 143, nil)
+		}
+	}
+	f.until("fan-out cancelled", f.is(fid, contract.StateCancelled))
+	fo := check(pinned.Job, "job-cancelled-fan-out", f.raw("GET", "/api/jobs/"+fid, nil))
+	if sc, _ := fo["cancellation_scope"].(map[string]any); sc != nil {
+		ps, _ := sc["pieces"].([]any)
+		ms, _ := sc["members"].([]any)
+		if len(ps) != 2 || len(ms) != 2 || ps[0].(map[string]any)["key"] != "first" {
+			t.Errorf("cancellation_scope %v", sc)
+		}
+	}
+
+	// Errors.
+	errReply := func(example string, wantStatus int, method, path string, body any) {
+		t.Helper()
+		code, data := f.call(method, path, body)
+		if code != wantStatus {
+			t.Errorf("%s: HTTP %d, want %d: %s", example, code, wantStatus, data)
+		}
+		check(pinned.Error, example, data)
+	}
+	errReply("error-job-unknown", 404, "POST", "/api/jobs/ffffffffffffffff/cancel", nil)
+	if code, data := f.call("GET", "/api/jobs/ffffffffffffffff", nil); code != 404 || pinned.Check(pinned.Error, data) != nil {
+		t.Errorf("GET unknown job: %d %s", code, data)
+	}
+	// Seventeen distinct hexadecimal IDs must share a first digit.
+	prefixes := map[string]bool{}
+	for range 17 {
+		prefix := f.submit(command("ambiguous-prefix")).ID[:1]
+		if prefixes[prefix] {
+			errReply("error-job-ambiguous", 409, "GET", "/api/jobs/"+prefix, nil)
+			break
+		}
+		prefixes[prefix] = true
+	}
+	errReply("error-submission-conflict", 409, "POST", "/api/jobs", keyed(command("other"), "run-1"))
+	errReply("error-submission-invalid", 400, "POST", "/api/jobs", keyed(command("x"), "bad key!"))
+	ext := fixtureExtension()
+	f.raw("POST", "/api/extensions", ext)
+	ext.Files["check.sh"] = []byte("true")
+	errReply("error-extension-version", 409, "POST", "/api/extensions", ext)
+	var pol contract.PolicyDocument
+	json.Unmarshal(f.raw("GET", "/api/policy", nil), &pol)
+	stale := pol.Revision + 7
+	errReply("error-policy-revision", 409, "PUT", "/api/policy", contract.PolicyUpdate{ExpectedRevision: &stale, YAML: pol.YAML})
+
+	// Status: the jobs page and the storage section.
+	var doc struct {
+		Page json.RawMessage `json:"jobs_page"`
+	}
+	json.Unmarshal(f.raw("GET", "/api/status?jobs=all", nil), &doc)
+	f.conform(pinned.JobsPage, "status jobs_page", doc.Page)
+
+	// r6.77 examples with no situation v7 can produce, and why.
+	skipped := map[string]string{
+		"cancel-removed":              "v7 keeps a finished job's row; r6.77 removed retained jobs",
+		"cancel-expired-unknown":      "needs a submission digest marker whose time expired; v7 keeps submission times",
+		"error-no-qualified-target":   "v7 queues a require_target job no machine fits (cant_run_anywhere) instead of refusing it; tracked on #2853",
+		"error-environment-unknown":   "v7 has no named environment library",
+		"error-gpu-count-unsupported": "v7 has no explicit GPU count field",
+		"error-machine-renamed":       "v7 has no per-GPU machine names to rename",
+		"error-submission-expired":    "needs a submission key past its retention",
+	}
+	for _, e := range pinned.Examples() {
+		if !seen[e] && skipped[e] == "" {
+			t.Errorf("r6.77 example %s is neither reproduced nor skipped with a reason", e)
+		}
+	}
+}

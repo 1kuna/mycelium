@@ -1,0 +1,7 @@
+project: conversion-review
+entries:
+  render-cpu:
+    name: Render-CPU
+    source: {directory: payload}
+    run: {command: [sh, -c, "cat input.txt > result.txt"]}
+    outputs: {result.txt: results}

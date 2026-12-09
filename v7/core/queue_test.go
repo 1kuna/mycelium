@@ -1,0 +1,1670 @@
+package core
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+func code(err error) string {
+	var api *contract.APIError
+	if errors.As(err, &api) {
+		return api.Code
+	}
+	if errors.Is(err, contract.ErrStale) {
+		return contract.CodeRequestStale
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+func TestKeyedSubmitIsIdempotentEvenAfterSuccess(t *testing.T) {
+	e := newEnv(t)
+	s := spec("echo", "hi")
+	s.SubmissionKey = "k1"
+	first := e.submit(s)
+	if again := e.submit(s); again.ID != first.ID {
+		t.Fatalf("repeat made %s, want %s", again.ID, first.ID)
+	}
+	r := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if j := e.job(first.ID); j.State != contract.StateSucceeded {
+		t.Fatalf("state %s", j.State)
+	}
+	again := e.submit(s)
+	if again.ID != first.ID || again.State != contract.StateSucceeded {
+		t.Fatalf("finished repeat: %s %s", again.ID, again.State)
+	}
+	other := spec("echo", "different")
+	other.SubmissionKey = "k1"
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: other}); code(err) != contract.CodeSubmissionConflict {
+		t.Fatalf("different spec: %v", err)
+	}
+}
+
+func TestCancelKeyBeforeSubmitReservesIt(t *testing.T) {
+	e := newEnv(t)
+	c, err := e.q.CancelKey(e.ctx, "p", "later")
+	if err != nil || c.JobID != nil || c.State != "absent" || !c.WillNotRun || *c.Release != "not_applicable" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	s := spec("echo")
+	s.SubmissionKey = "later"
+	j := e.submit(s)
+	if j.State != contract.StateCancelled || j.Reason != "cancelled before submission" {
+		t.Fatalf("%s %q", j.State, j.Reason)
+	}
+	if again := e.submit(spec("echo")); again.State != contract.StateQueued {
+		t.Fatal("unkeyed submit affected")
+	}
+	if again := e.submit(s); again.ID != j.ID {
+		t.Fatal("reserved key did not keep its job")
+	}
+}
+
+func TestCancelRunningStaysPendingUntilExactRelease(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("sleep", "100"))
+	r := e.start("m1", "s1")
+	c, err := e.q.Cancel(e.ctx, j.ID[:6])
+	if err != nil || !c.WillNotRun || *c.Release != "pending" || c.State != string(contract.StateStopping) {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || d.Cause != contract.StopCancel {
+		t.Fatalf("no cancel stop directive")
+	}
+	e.clock.Advance(time.Hour) // elapsed time never confirms release
+	e.checkin("m1", "s1", running(r))
+	if c, _ := e.q.Cancel(e.ctx, j.ID); *c.Release != "pending" {
+		t.Fatal("release confirmed by elapsed time")
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	c, _ = e.q.Cancel(e.ctx, j.ID)
+	if *c.Release != "confirmed" || c.State != string(contract.StateCancelled) {
+		t.Fatalf("%+v", c)
+	}
+	if obs := e.lastObs(); obs.Outcome != contract.OutcomeCancelled {
+		t.Fatalf("cancelled end recorded as %s", obs.Outcome)
+	}
+}
+
+func TestPauseResumeRevision(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("echo"))
+	p, err := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "hold"})
+	if err != nil || p.State != contract.StatePaused || p.Hold == nil || p.Hold.Kind != contract.ReasonPaused {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if _, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision - 1}); code(err) != "job_pause_revision_conflict" {
+		t.Fatalf("stale revision: %v", err)
+	}
+	r, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision})
+	if err != nil || r.State != contract.StateQueued || r.ID != j.ID || !r.Queued.Equal(j.Queued) {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if _, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision}); err == nil {
+		t.Fatal("delayed resume accepted")
+	}
+}
+
+func TestYieldPausesAfterExactRelease(t *testing.T) {
+	e := newEnv(t)
+	s := spec("train")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	j := e.submit(s)
+	r := e.start("m1", "s1")
+	one := 1
+	if _, err := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "owner", Yield: true, Project: "p", IfAttempt: &one}); err != nil {
+		t.Fatal(err)
+	}
+	d := find(e.checkin("m1", "s1", running(r)), contract.ActStop)
+	if d == nil || !d.Save {
+		t.Fatal("yield did not stop with save")
+	}
+	if err := e.complete("m1", "s1", r, false, contract.OutcomePlanned, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(j.ID); got.State != contract.StatePaused || got.Losses != 0 {
+		t.Fatalf("%s losses=%d", got.State, got.Losses)
+	}
+}
+
+func TestLossRequeuesFromLastAcceptedSave(t *testing.T) {
+	e := newEnv(t)
+	s := spec("train")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	j := e.submit(s)
+	r := e.start("m1", "s1")
+	e.blobs.add(ref(1), ref(2))
+	ack, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1",
+		Checkpoint: contract.FileCheckpoint{Generation: 3, Files: contract.FileManifest{"generation-3/w": ref(1)}}, Marker: ref(2), SaveSeconds: 4})
+	if err != nil || !ack.Accepted || ack.Generation != 3 {
+		t.Fatalf("%+v %v", ack, err)
+	}
+	if ack, _ := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1",
+		Checkpoint: contract.FileCheckpoint{Generation: 2}, Marker: ref(2)}); ack.Accepted || ack.Generation != 3 {
+		t.Fatal("older generation accepted")
+	}
+	e.checkin("m2", "t1")
+	// Queue delay alone is never loss: within the allowance nothing moves.
+	e.clock.Advance(5 * time.Second)
+	e.checkin("m2", "t1")
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateRunning {
+		t.Fatalf("requeued inside the allowance: %s", got.State)
+	}
+	e.clock.Advance(20 * time.Second)
+	e.checkin("m2", "t1")
+	e.tick()
+	got := e.job(j.ID)
+	if got.Losses != 1 || got.Attempt < 1 {
+		t.Fatalf("losses=%d attempt=%d state=%s", got.Losses, got.Attempt, got.State)
+	}
+	d := find(e.checkin("m2", "t1"), contract.ActStart)
+	if d == nil || d.Launch.Resume == nil || d.Launch.Resume.Generation != 3 || d.Ref.Attempt != r.Attempt+1 {
+		t.Fatalf("restart did not resume from generation 3: %+v", d)
+	}
+	// The lost copy comes back: it is stale and killed.
+	e.clock.Advance(time.Second)
+	if back := e.checkin("m1", "s1", running(r)); len(back.Stale) != 1 {
+		t.Fatalf("lost copy not stale: %+v", back)
+	}
+}
+
+func TestProductionFailsAfterTwoInfrastructureRequeues(t *testing.T) {
+	e := newEnv(t)
+	s := spec("serve")
+	s.Class = "production"
+	j := e.submit(s)
+	for i := 0; i < 3; i++ {
+		r := e.start("m1", "s1")
+		if err := e.complete("m1", "s1", r, false, contract.OutcomeHostFault, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := e.job(j.ID)
+	if got.State != contract.StateFailed || got.DiagnosticCode != "infrastructure_retries_exhausted" || got.InfrastructureRetries != 2 {
+		t.Fatalf("%s %s retries=%d", got.State, got.DiagnosticCode, got.InfrastructureRetries)
+	}
+	s2 := spec("exp")
+	j2 := e.submit(s2)
+	for i := 0; i < 3; i++ {
+		r := e.start("m1", "s1")
+		e.complete("m1", "s1", r, false, contract.OutcomeHostFault, nil)
+	}
+	if got := e.job(j2.ID); got.State != contract.StateFailed || got.Losses != 3 {
+		t.Fatalf("experiment: %s losses=%d", got.State, got.Losses)
+	}
+}
+
+func TestPlannedStopsChargeNothing(t *testing.T) {
+	e := newEnv(t)
+	s := spec("train")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	j := e.submit(s)
+	for i := 0; i < 4; i++ {
+		r := e.start("m1", "s1")
+		e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopRank, Save: true, Grace: time.Minute})
+		e.tick()
+		if d := find(e.checkin("m1", "s1", running(r)), contract.ActStop); d == nil || !d.Save || d.Cause != contract.StopRank {
+			t.Fatal("no rank stop")
+		}
+		e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	}
+	got := e.job(j.ID)
+	if got.Losses != 0 || got.InfrastructureRetries != 0 || got.State == contract.StateFailed {
+		t.Fatalf("%+v", got)
+	}
+	if e.stored(j.ID).PlannedStops != 4 {
+		t.Fatal("planned stops not counted for the two-stop guard")
+	}
+}
+
+func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Advanced = &contract.Advanced{GiveUpAt: tptr(t0.Add(time.Minute))}
+	g := e.submit(s)
+	p := spec("y")
+	p.Class = "production"
+	prod := e.submit(p)
+	e.clock.Advance(3 * time.Minute)
+	e.tick()
+	if got := e.job(g.ID); got.State != contract.StateFailed || got.DiagnosticCode != "give_up_at_reached" {
+		t.Fatalf("give_up_at: %s %s", got.State, got.DiagnosticCode)
+	}
+	if got := e.job(prod.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("start window: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+func TestPausedTimeNeverCountsAgainstStartWindow(t *testing.T) {
+	e := newEnv(t)
+	p := spec("y")
+	p.Class = "production"
+	j := e.submit(p)
+	paused, _ := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "wait"})
+	e.clock.Advance(10 * time.Minute)
+	e.tick()
+	e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: paused.PauseRevision})
+	e.tick()
+	if got := e.job(j.ID); got.State == contract.StateFailed {
+		t.Fatal("paused time counted against the start window")
+	}
+}
+
+func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
+	e := newEnv(t)
+	parent := spec("split")
+	parent.Outputs = map[string]string{"out.txt": "out.txt"}
+	parent.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	pj := e.submit(parent)
+	if len(pj.FanOut.Children) != 2 {
+		t.Fatalf("children %v", pj.FanOut)
+	}
+	consumer := spec("use")
+	consumer.After = &contract.PieceDependency{Job: pj.ID, Piece: "a", Outputs: map[string]string{"in.txt": "out.txt"}}
+	cj := e.submit(consumer)
+	if got := e.job(cj.ID); got.Dependency == nil || got.Dependency.State != "blocked" {
+		t.Fatalf("consumer not blocked: %+v", got.Dependency)
+	}
+	e.blobs.add(ref(7))
+	pieceA := pj.FanOut.Children[0]
+	for i := 0; i < 3 && e.job(pj.ID).State != contract.StateSucceeded; i++ {
+		r := e.start("m1", "s1")
+		if err := e.complete("m1", "s1", r, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+			t.Fatal(err)
+		}
+		got := e.job(cj.ID)
+		if a := e.job(pieceA); (got.Dependency.State == "ready") != (a.State == contract.StateSucceeded) {
+			t.Fatalf("consumer %s while piece a is %s", got.Dependency.State, a.State)
+		}
+		if got.Dependency.State == "ready" && got.Dependency.Files["in.txt"] != ref(7) {
+			t.Fatalf("mapped files %+v", got.Dependency.Files)
+		}
+	}
+	if got := e.job(pj.ID); got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 || got.OutputRefs["a/out.txt"] != ref(7) {
+		t.Fatalf("parent %s outputs %v", got.State, got.OutputRefs)
+	}
+}
+
+// A finished fan-out's cancellation status says whether its machines were
+// released from the parent's own row: it reads no piece rows under the
+// queue lock, however many pieces it had. The piece rows are deleted here
+// to prove nothing reads them.
+func TestFinishedFanOutCancellationReadsNoPieceRows(t *testing.T) {
+	e := newEnv(t)
+	fan := func() contract.Job {
+		s := spec("split")
+		s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+		return e.submit(s)
+	}
+	forget := func(ids ...string) {
+		if _, err := e.q.db.Write(func(tx *store.Tx) error {
+			for _, id := range ids {
+				if err := tx.Delete(store.Jobs, id); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := func(id string) string {
+		t.Helper()
+		j := e.job(id)
+		if j.State != contract.StateCancelled || j.Cancellation == nil || j.Cancellation.Release == nil {
+			t.Fatalf("%s: %+v", id, j)
+		}
+		return *j.Cancellation.Release
+	}
+
+	ran := fan()
+	r := e.start("m1", "s1")
+	// No further piece starts: a plan pass after this release would
+	// otherwise grant the other piece (or the next fan-out's) to the idle
+	// machine, and a cancelled fan-out with a granted attempt rightly waits
+	// for its release.
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Cancel(e.ctx, ran.ID); err != nil {
+		t.Fatal(err)
+	}
+	forget(e.job(ran.ID).FanOut.Children...)
+	if got := release(ran.ID); got != "confirmed" {
+		t.Fatalf("a fan-out whose piece ran: release %s", got)
+	}
+
+	never := fan()
+	if _, err := e.q.Cancel(e.ctx, never.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := release(never.ID); got != "not_applicable" {
+		t.Fatalf("a fan-out cancelled before any piece started: release %s", got)
+	}
+	e.reopen()
+	if got := release(ran.ID); got != "confirmed" {
+		t.Fatalf("after reopening: release %s", got)
+	}
+}
+
+func TestUpstreamFailureAndCancellationReachConsumers(t *testing.T) {
+	e := newEnv(t)
+	prod := spec("p")
+	prod.Outputs = map[string]string{"o": "o"}
+	pj := e.submit(prod)
+	c := spec("c")
+	c.After = &contract.PieceDependency{Job: pj.ID, Outputs: map[string]string{"i": "o"}}
+	cj := e.submit(c)
+	r := e.start("m1", "s1")
+	e.complete("m1", "s1", r, false, contract.OutcomeJobFault, nil)
+	if got := e.job(cj.ID); got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" {
+		t.Fatalf("%s %s", got.State, got.DiagnosticCode)
+	}
+	p2 := e.submit(prod)
+	c2 := spec("c")
+	c2.After = &contract.PieceDependency{Job: p2.ID, Outputs: map[string]string{"i": "o"}}
+	cj2 := e.submit(c2)
+	e.q.Cancel(e.ctx, p2.ID)
+	if got := e.job(cj2.ID); got.State != contract.StateCancelled {
+		t.Fatalf("consumer of cancelled producer: %s", got.State)
+	}
+
+	// A production stage submitted after its producer failed or was
+	// cancelled settles in the same write, as r6.77's did, and stays settled
+	// across a restart: its start window never begins while it waits. So does
+	// a fan-out with a whole-job edge: its edge, not its pieces, decides it
+	// (round-7 non-blocking 3).
+	late := spec("c")
+	late.Class = "production"
+	late.After = &contract.PieceDependency{Job: pj.ID, Outputs: map[string]string{"i": "o"}}
+	lj := e.submit(late)
+	late.After = &contract.PieceDependency{Job: p2.ID, Outputs: map[string]string{"i": "o"}}
+	lj2 := e.submit(late)
+	late.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	fanCancelled := e.submit(late)
+	late.After = &contract.PieceDependency{Job: pj.ID, Outputs: map[string]string{"i": "o"}}
+	fanFailed := e.submit(late)
+	for range 2 {
+		if got := e.job(lj.ID); got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" {
+			t.Fatalf("stage submitted after its producer failed: %s %s", got.State, got.DiagnosticCode)
+		}
+		if got := e.job(lj2.ID); got.State != contract.StateCancelled || got.DiagnosticCode != "upstream_cancelled" {
+			t.Fatalf("stage submitted after its producer was cancelled: %s %s", got.State, got.DiagnosticCode)
+		}
+		if got := e.job(fanCancelled.ID); got.State != contract.StateCancelled || got.DiagnosticCode != "upstream_cancelled" {
+			t.Fatalf("fan-out submitted after its producer was cancelled: %s %s %q", got.State, got.DiagnosticCode, got.Reason)
+		}
+		if got := e.job(fanFailed.ID); got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" {
+			t.Fatalf("fan-out submitted after its producer failed: %s %s %q", got.State, got.DiagnosticCode, got.Reason)
+		}
+		e.reopen()
+	}
+}
+
+// A stage that an earlier build or the import left waiting on a producer
+// that had already failed settles when the queue opens.
+func TestOpenSettlesStageWhoseProducerFinished(t *testing.T) {
+	e := newEnv(t)
+	prod := spec("p")
+	prod.Outputs = map[string]string{"o": "o"}
+	pj := e.submit(prod)
+	c := spec("c")
+	c.Class = "production"
+	c.After = &contract.PieceDependency{Job: pj.ID, Outputs: map[string]string{"i": "o"}}
+	cj := e.submit(c)
+	e.q.Close()
+	db, err := store.Open(e.cfg.DB, e.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Write(func(tx *store.Tx) error {
+		p, err := tx.Job(pj.ID)
+		if err != nil {
+			return err
+		}
+		p.State, p.FinishedAt = contract.StateFailed, tptr(t0)
+		return tx.PutJob(p)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	e.open()
+	if got := e.job(cj.ID); got.State != contract.StateFailed || got.DiagnosticCode != "upstream_failed" {
+		t.Fatalf("stranded stage after reopening: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+// pieceStage submits a two-piece fan-out, starts one piece and submits a
+// stage on the other piece. It returns the fan-out, the running piece's
+// attempt and the stage.
+func pieceStage(e *env) (contract.Job, contract.AttemptRef, contract.Job) {
+	e.t.Helper()
+	parent := spec("split")
+	parent.Outputs = map[string]string{"out.txt": "out.txt"}
+	parent.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	pj := e.submit(parent)
+	first := e.start("m1", "s1")
+	other := "a"
+	if e.job(first.Job).Batch.Pieces[0].Key == "a" {
+		other = "b"
+	}
+	stage := spec("use")
+	stage.Class = "production"
+	stage.After = &contract.PieceDependency{Job: pj.ID, Piece: other, Outputs: map[string]string{"in.txt": "out.txt"}}
+	return pj, first, e.submit(stage)
+}
+
+// A stage on one piece follows that piece alone: when another piece fails
+// first and the selected piece then succeeds, the parent fails and the
+// stage still becomes ready on the selected piece's outputs.
+func TestPieceStageReadyWhenParentFailsOnAnotherPiece(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(7))
+	pj, first, sj := pieceStage(e)
+	if err := e.complete("m1", "s1", first, false, contract.OutcomeJobFault, nil); err != nil {
+		t.Fatal(err)
+	}
+	second := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", second, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(pj.ID); got.State != contract.StateFailed {
+		t.Fatalf("parent %s", got.State)
+	}
+	got := e.job(sj.ID)
+	if got.State.Terminal() || got.Dependency == nil || got.Dependency.State != "ready" || got.Dependency.Files["in.txt"] != ref(7) ||
+		got.Dependency.Execution != second {
+		t.Fatalf("stage on the succeeded piece: %s %s %+v", got.State, got.DiagnosticCode, got.Dependency)
+	}
+
+	// Submitted after the parent finished, a stage on each piece resolves
+	// from that piece's stored result.
+	firstKey := e.job(first.Job).Batch.Pieces[0].Key
+	for key, want := range map[string]string{firstKey: "upstream_failed", e.job(second.Job).Batch.Pieces[0].Key: ""} {
+		s := spec("use")
+		s.Class = "production"
+		s.After = &contract.PieceDependency{Job: pj.ID, Piece: key, Outputs: map[string]string{"in.txt": "out.txt"}}
+		got := e.job(e.submit(s).ID)
+		switch {
+		case want != "" && (got.State != contract.StateFailed || got.DiagnosticCode != want):
+			t.Fatalf("late stage on failed piece %s: %s %s", key, got.State, got.DiagnosticCode)
+		case want == "" && (got.Dependency == nil || got.Dependency.State != "ready" || got.Dependency.Files["in.txt"] != ref(7)):
+			t.Fatalf("late stage on succeeded piece %s: %s %+v", key, got.State, got.Dependency)
+		}
+	}
+}
+
+// Binding a stage to its piece reads the fan-out's tally, never the
+// finished siblings' rows: a sibling that finished earlier is neither
+// loaded nor rewritten.
+func TestPieceStageBindsWithoutTouchingFinishedSiblings(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(7))
+	_, first, sj := pieceStage(e)
+	if err := e.complete("m1", "s1", first, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	before := e.stored(first.Job).Revision
+	second := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", second, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(sj.ID); got.Dependency == nil || got.Dependency.State != "ready" {
+		t.Fatalf("stage %s %+v", got.State, got.Dependency)
+	}
+	if after := e.stored(first.Job).Revision; after != before {
+		t.Fatalf("finished sibling rewritten: revision %d -> %d", before, after)
+	}
+}
+
+func TestStaleReportsAreRefused(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("x"))
+	r := e.start("m1", "s1")
+	old := contract.AttemptRef{Job: r.Job, Attempt: r.Attempt + 1}
+	if err := e.complete("m1", "s1", old, true, "", nil); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("result for another attempt: %v", err)
+	}
+	if err := e.complete("m1", "other", r, true, "", nil); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("result from another session: %v", err)
+	}
+	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: old, Machine: "m1", Session: "s1",
+		Checkpoint: contract.FileCheckpoint{Generation: 1}}); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "ok\n"}, {Ref: old, Text: "no"}}}); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("logs: %v", err)
+	}
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "m1", Session: "s1", Chunks: []contract.LogChunk{{Ref: r, Text: "ok\n"}}}); err != nil {
+		t.Fatal(err)
+	}
+	logs, _ := e.q.Logs(e.ctx, r.Job, 0)
+	if len(logs) != 1 || logs[0].Text != "ok\n" {
+		t.Fatalf("logs %+v", logs)
+	}
+	if err := e.complete("m1", "s1", r, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.complete("m1", "s1", r, true, "", nil); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("second result: %v", err)
+	}
+	if reply := e.checkin("m1", "s1", contract.AttemptReport{Ref: contract.AttemptRef{Job: "nope", Attempt: 1}, Phase: contract.PhaseRunning}); len(reply.Stale) != 1 {
+		t.Fatal("unknown attempt not listed stale")
+	}
+}
+
+func TestLostReplyResendsStartAndRefusedChargesNothing(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	e.tick()
+	first := find(e.checkin("m1", "s1"), contract.ActStart)
+	again := find(e.checkin("m1", "s1"), contract.ActStart) // the first reply was lost
+	if first == nil || again == nil || first.Ref != again.Ref {
+		t.Fatal("start not re-sent with the same ref")
+	}
+	reply := e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "stage", Class: "input"}})
+	if find(reply, contract.ActRelease) == nil {
+		t.Fatal("refused attempt not released")
+	}
+	// Requeued with nothing charged; the coalesced plan pass may already
+	// have granted it again, which is the no-timer rule, not a failure.
+	got := e.job(j.ID)
+	if got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+	if o := e.lastObs(); o.Outcome != contract.OutcomeHostFault {
+		t.Fatal("refusal not learned as a host fault")
+	}
+}
+
+// The planner's whole-device decision travels with the attempt: the
+// worker's launch and the next pass's running attempt carry it, across a
+// reopen, so both apply contract.SharesDevice to the same fact. A launch the
+// worker refuses for device state (MY-30) is no host fault: nothing is
+// charged and the route's success is not lowered.
+func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
+	e := newEnv(t)
+	e.planner.devices, e.planner.whole = []string{"fake:0"}, true
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	e.tick()
+	st := find(e.checkin("m1", "s1"), contract.ActStart)
+	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
+		t.Fatalf("start %+v", st)
+	}
+	e.reopen()
+	e.q.mu.Lock()
+	snap := e.q.snapshot()
+	e.q.mu.Unlock()
+	if len(snap.Machines) != 1 || len(snap.Machines[0].Running) != 1 || !snap.Machines[0].Running[0].Whole {
+		t.Fatalf("running %+v", snap.Machines)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "device_busy"}})
+	if o := e.lastObs(); o.Outcome != contract.OutcomePlanned {
+		t.Fatalf("device refusal learned as %s", o.Outcome)
+	}
+	if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+}
+
+// A launch refused deterministically (here a failed environment build)
+// twice running on the only machine that can run the job fails the job,
+// instead of being granted again on every pass (seen live: 862 attempts in
+// about a minute).
+func TestEnvironmentBuildFailingEverywhereFailsTheJob(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.checkin("m1", "s1")
+	refusals := 0
+	for i := 0; i < 6 && !e.job(j.ID).State.Terminal(); i++ {
+		e.tick()
+		if st := find(e.checkin("m1", "s1"), contract.ActStart); st != nil {
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "environment_failed"}})
+			refusals++
+		}
+	}
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "environment_failed" || refusals != 2 {
+		t.Fatalf("%s %q after %d refusals", got.State, got.DiagnosticCode, refusals)
+	}
+}
+
+func TestRestartWaitsForReportsAndKeepsKeys(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.SubmissionKey = "k"
+	j := e.submit(s)
+	r := e.start("m1", "s1")
+	e.reopen() // the queue process stopped mid-flight
+	if v, _ := e.q.View(e.ctx); len(v.Machines) != 1 || v.Machines[0].Silent {
+		t.Fatalf("machine silent before the restart grace: %+v", v.Machines) // seen live: alerts for every machine
+	}
+	e.clock.Advance(30 * time.Second)
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateRunning || got.Losses != 0 {
+		t.Fatalf("requeued before the restart grace: %s", got.State)
+	}
+	if again := e.submit(s); again.ID != j.ID {
+		t.Fatal("keyed replay after restart made a new job")
+	}
+	e.checkin("m1", "s1", running(r)) // the worker reports: nothing moves
+	e.clock.Advance(40 * time.Second)
+	e.checkin("m1", "s1", running(r))
+	e.tick()
+	if got := e.job(j.ID); got.State != contract.StateRunning {
+		t.Fatalf("reported attempt requeued: %s", got.State)
+	}
+	// A restarted worker adopts its attempt with previous_session.
+	inv := inventory
+	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv, Attempts: []contract.AttemptReport{running(r)}})
+	if err != nil || len(reply.Stale) != 0 {
+		t.Fatalf("%+v %v", reply, err)
+	}
+	if err := e.complete("m1", "s2", r, true, "", nil); err != nil {
+		t.Fatalf("adopted attempt result refused: %v", err)
+	}
+}
+
+func TestSecondWorkerOnOneMachineIsRefused(t *testing.T) {
+	e := newEnv(t)
+	e.checkin("m1", "s1")
+	inv := inventory
+	if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", Inventory: &inv}); code(err) != "machine_session_conflict" {
+		t.Fatalf("second worker: %v", err)
+	}
+}
+
+func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("x"))
+	r := e.start("m1", "s1")
+	e.blobs.add(ref(1))
+	e.blobs.mu.Lock()
+	e.blobs.block = make(chan struct{})
+	e.blobs.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- e.complete("m1", "s1", r, true, "", contract.FileManifest{"o": ref(1)}) }()
+	for {
+		e.blobs.mu.Lock()
+		n := e.blobs.stats
+		e.blobs.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	checked := make(chan struct{})
+	go func() { e.checkin("m2", "t1"); close(checked) }()
+	select {
+	case <-checked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a check-in waited behind a blocked Stat")
+	}
+	close(e.blobs.block)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSubmitValidationCodes(t *testing.T) {
+	e := newEnv(t)
+	zero := 0
+	for name, c := range map[string]struct {
+		mut  func(*contract.Spec)
+		code string
+	}{
+		"checkpoint":  {func(s *contract.Spec) { s.Resumable = true }, contract.CodeCheckpointPolicy},
+		"worker_data": {func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: "keep"} }, "job_worker_data_unsupported"},
+		"platform":    {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
+		"pin":         {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
+		"execution":   {func(s *contract.Spec) { s.Run.Command = nil }, "job_execution_invalid"},
+		"gpu_count":   {func(s *contract.Spec) { s.Needs.GPU = &contract.GPUSelection{Count: &zero} }, "gpu_selector_invalid"},
+		"key":         {func(s *contract.Spec) { s.SubmissionKey = "bad key" }, contract.CodeSubmissionInvalid},
+		"file":        {func(s *contract.Spec) { s.Files = contract.FileManifest{"x": ref(9)} }, contract.CodeArtifactUnknown},
+	} {
+		s := spec("x")
+		c.mut(&s)
+		if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != c.code {
+			t.Errorf("%s: got %v, want %s", name, err, c.code)
+		}
+	}
+	s := spec("x")
+	s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "m1", Reason: "data_residency: only box with the dataset"}}
+	j := e.submit(s)
+	if len(j.Spec.AllowedMachines) != 1 || j.Spec.RequirementReasons["host"] == "" || j.Spec.Advanced != nil {
+		t.Fatalf("pin not folded: %+v", j.Spec)
+	}
+}
+
+// r6.77's diagnostics.reports is accepted and kept as keep_on_failure with
+// its format. A keyed repeat is answered by the spec as submitted, the form
+// r6.77 fingerprinted, before the fold.
+func TestDiagnosticsReportsFoldIntoKeepOnFailure(t *testing.T) {
+	e := newEnv(t)
+	s := spec("pytest")
+	s.SubmissionKey = "tests-1"
+	s.KeepOnFailure = []contract.KeepFile{{Path: "log.txt"}}
+	s.Diagnostics = &contract.Diagnostics{Reports: []contract.KeepFile{{Path: "junit.xml", Format: "pytest-junit"}, {Path: "log.txt", Format: "pytest-junit"}}}
+	j := e.submit(s)
+	want := []contract.KeepFile{{Path: "log.txt"}, {Path: "junit.xml", Format: "pytest-junit"}}
+	if got := e.stored(j.ID).Spec; got.Diagnostics != nil || !slices.Equal(got.KeepOnFailure, want) {
+		t.Fatalf("stored keep_on_failure %+v, diagnostics %+v", got.KeepOnFailure, got.Diagnostics)
+	}
+	if again := e.submit(s); again.ID != j.ID {
+		t.Fatalf("keyed repeat made %s, want %s", again.ID, j.ID)
+	}
+}
+
+func TestCondemnedFileRefusesRacingSubmit(t *testing.T) {
+	e := newEnv(t)
+	e.blobs.add(ref(5))
+	e.blobs.add(ref(6))
+	// A live job's stored shared input is held however old (the import dry
+	// run found retention deleting these for unfinished jobs).
+	shared := spec("y")
+	shared.SharedInputs = map[string]contract.SharedInput{"corpus": {SHA256: ref(6).SHA256, SizeBytes: 6}}
+	e.submit(shared)
+	s := spec("x")
+	s.Files = contract.FileManifest{"in": ref(5)}
+	j := e.submit(s)
+	e.q.Cancel(e.ctx, j.ID)
+	e.clock.Advance(73 * time.Hour)
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour))
+	if err != nil || len(condemned) != 1 || condemned[0] != ref(5) {
+		t.Fatalf("%v %v", condemned, err)
+	}
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "file_store_busy" {
+		t.Fatalf("racing submit: %v", err)
+	}
+	e.q.CondemnFiles(e.ctx, time.Time{}) // bytes removed; the window ends
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); err != nil {
+		t.Fatalf("re-uploaded file refused: %v", err)
+	}
+	live, _ := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(time.Hour))
+	if len(live) != 0 {
+		t.Fatal("a live job's input was condemned")
+	}
+}
+
+// A result or checkpoint naming bytes stored long ago (an upload the store
+// deduplicated) races the sweep: condemnation lands while the queue checks
+// the bytes outside its lock. The commit refuses it as retryable instead of
+// accepting files the sweep then removes; sent again, it is accepted.
+func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	e.submit(s)
+	r := e.start("m1", "s1")
+	stored := func(refs ...contract.FileRef) {
+		for _, f := range refs {
+			e.blobs.add(f)
+			e.q.FileStored(e.ctx, f)
+		}
+	}
+	// race runs write with condemnation landing during its byte check.
+	race := func(condemn bool, write func() error) error {
+		e.blobs.mu.Lock()
+		e.blobs.block, e.blobs.stats = make(chan struct{}), 0
+		e.blobs.mu.Unlock()
+		done := make(chan error, 1)
+		go func() { done <- write() }()
+		for e.blobs.mu.Lock(); e.blobs.stats == 0; e.blobs.mu.Lock() {
+			e.blobs.mu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+		block := e.blobs.block
+		e.blobs.block = nil
+		e.blobs.mu.Unlock()
+		if condemn {
+			if got, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour)); err != nil || len(got) == 0 {
+				t.Fatalf("condemned %v %v", got, err)
+			}
+		}
+		close(block)
+		return <-done
+	}
+	save := func() error {
+		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
+		return err
+	}
+	result := func() error {
+		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
+	}
+
+	stored(ref(8), ref(9))
+	e.clock.Advance(73 * time.Hour)
+	if err := race(true, save); code(err) != contract.CodeFileStoreBusy || e.stored(r.Job).Checkpoint != nil {
+		t.Fatalf("racing checkpoint: %v", err)
+	}
+	e.q.CondemnFiles(e.ctx, time.Time{}) // bytes removed; the worker uploads them again
+	stored(ref(8), ref(9))
+	if err := race(false, save); err != nil {
+		t.Fatalf("checkpoint sent again: %v", err)
+	}
+
+	stored(ref(7))
+	e.clock.Advance(73 * time.Hour)
+	if err := race(true, result); code(err) != contract.CodeFileStoreBusy || e.job(r.Job).State.Terminal() {
+		t.Fatalf("racing result: %v", err)
+	}
+	e.q.CondemnFiles(e.ctx, time.Time{})
+	stored(ref(7))
+	if err := race(false, result); err != nil || e.job(r.Job).State != contract.StateSucceeded {
+		t.Fatalf("result sent again: %v", err)
+	}
+}
+
+// A sweep can run to its end between a worker's upload and its report:
+// the bytes are gone and the condemnation over before the report captures
+// the fence. The worker still has the files, so the report is refused as
+// retryable (it uploads them again) and never for good. A report naming
+// bytes the store never had stays refused for good. A reuse of stored
+// bytes that races the condemnation is refused the same way, and once the
+// removal ends it finds nothing stored and the sender uploads.
+func TestSweptFilesInAWorkerReportAreUploadedAgain(t *testing.T) {
+	e := newEnv(t)
+	s := spec("x")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	e.submit(s)
+	r := e.start("m1", "s1")
+	sweep := func(refs ...contract.FileRef) {
+		for _, f := range refs {
+			e.blobs.add(f)
+			e.q.FileStored(e.ctx, f)
+		}
+		e.clock.Advance(73 * time.Hour)
+		if got, _ := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour)); len(got) != len(refs) {
+			t.Fatalf("condemned %v", got)
+		}
+		// A sender reusing the bytes now is told to come back.
+		if ok, err := e.q.FileReused(e.ctx, refs[0]); ok || code(err) != contract.CodeFileStoreBusy {
+			t.Fatalf("reuse during the removal: %v %v", ok, err)
+		}
+		e.blobs.expire(refs...)
+		e.q.CondemnFiles(e.ctx, time.Time{})
+		if ok, err := e.q.FileReused(e.ctx, refs[0]); ok || err != nil {
+			t.Fatalf("reuse after the removal: %v %v", ok, err)
+		}
+	}
+	save := func() error {
+		_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1", Marker: ref(9),
+			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/w": ref(8)}}})
+		return err
+	}
+	sweep(ref(8), ref(9))
+	if err := save(); code(err) != contract.CodeFileStoreBusy {
+		t.Fatalf("checkpoint after its files were swept: %v", err)
+	}
+	e.blobs.add(ref(8), ref(9))
+	if err := save(); err != nil {
+		t.Fatalf("checkpoint uploaded again: %v", err)
+	}
+	result := func() error {
+		return e.complete("m1", "s1", r, true, contract.OutcomeAccepted, contract.FileManifest{"out": ref(7)})
+	}
+	if err := result(); code(err) != contract.CodeArtifactUnknown {
+		t.Fatalf("result naming bytes never stored: %v", err)
+	}
+	sweep(ref(7))
+	if err := result(); code(err) != contract.CodeFileStoreBusy || e.job(r.Job).State.Terminal() {
+		t.Fatalf("result after its output was swept: %v", err)
+	}
+	e.blobs.add(ref(7))
+	if err := result(); err != nil || e.job(r.Job).State != contract.StateSucceeded {
+		t.Fatalf("result uploaded again: %v", err)
+	}
+}
+
+func TestWaitWakesOnRevision(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	got := make(chan contract.WaitReply, 1)
+	go func() {
+		r, _ := e.q.Wait(context.Background(), contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: e.job(j.ID).Revision}, Seconds: 60})
+		got <- r
+	}()
+	time.Sleep(20 * time.Millisecond)
+	e.q.Cancel(e.ctx, j.ID)
+	select {
+	case r := <-got:
+		if r.Jobs[0].State != contract.StateCancelled {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not wake")
+	}
+}
+
+func TestEventsReplayFromSequence(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	ch, _ := e.q.Events(ctx, 0)
+	select {
+	case ev := <-ch:
+		if ev.Kind != "job" || ev.Job != j.ID || ev.Seq == 0 {
+			t.Fatalf("%+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no replayed event")
+	}
+}
+
+// A reader that falls more than its buffers behind keeps its stream and
+// receives every commit, in order, from the change log, then live ones.
+func TestSlowEventReaderCatchesUpWithoutGaps(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	v, _ := e.q.View(ctx)
+	ch, err := e.q.Events(ctx, v.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for range 1200 { // more job commits than the live and out buffers hold, while nobody reads
+		want = append(want, e.submit(spec("x")).ID)
+	}
+	next := func() contract.Event {
+		t.Helper()
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatal("stream closed after falling behind")
+			}
+			return ev
+		case <-time.After(5 * time.Second):
+			t.Fatal("no event")
+		}
+		return contract.Event{}
+	}
+	var got []string
+	seen := map[string]bool{}
+	for last := uint64(0); len(got) < len(want); {
+		ev := next()
+		if ev.Seq < last {
+			t.Fatalf("out of order: %d after %d", ev.Seq, last)
+		}
+		last = ev.Seq
+		if ev.Kind == "job" && !seen[ev.Job] {
+			seen[ev.Job] = true
+			got = append(got, ev.Job)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatal("job events skipped or reordered")
+	}
+	e.q.Cancel(e.ctx, want[0])
+	for ev := next(); ev.Job != want[0] || ev.State != contract.StateCancelled; ev = next() {
+	}
+}
+
+func TestPolicyRevisionAndLedger(t *testing.T) {
+	e := newEnv(t)
+	doc := []byte("version: 1\ntiers:\n  - name: all\n    selectors: [\"*/*\"]\nprojects:\n  p: {weight: 2, max_concurrent: 3}\n")
+	if _, err := e.q.SetPolicy(e.ctx, doc, 5); code(err) != contract.CodePolicyRevision {
+		t.Fatalf("stale revision: %v", err)
+	}
+	p, err := e.q.SetPolicy(e.ctx, doc, 0)
+	if err != nil || p.Revision != 1 || p.Weights["p"] != 2 || p.Limits["p"] != 3 {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if _, err := e.q.SetPolicy(e.ctx, []byte("version: 1\ntiers: []\nbogus: 1\n"), 1); err == nil {
+		t.Fatal("unknown field accepted")
+	}
+	j := e.submit(spec("x"))
+	e.q.Cancel(e.ctx, j.ID)
+	page, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 10)
+	if err != nil || len(page.Entries) < 2 || page.Entries[len(page.Entries)-1].State != string(contract.StateCancelled) {
+		t.Fatalf("%+v %v", page, err)
+	}
+	if err := e.q.SetSetting(e.ctx, "release", []byte(`{"v":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := e.q.Setting(e.ctx, "release"); string(v) != `{"v":1}` {
+		t.Fatalf("setting %s", v)
+	}
+}
+
+func TestHostMaintenanceStopsAndReportsQuiescence(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	r := e.start("m1", "s1")
+	hs, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true, Stop: true, Reason: "v7 cutover"})
+	if err != nil || hs.Off != "v7 cutover" || hs.Quiescent {
+		t.Fatalf("%+v %v", hs, err)
+	}
+	if find(e.checkin("m1", "s1", running(r)), contract.ActStop) == nil {
+		t.Fatal("no maintenance stop")
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	e.checkin("m1", "s1")
+	if hs, _ := e.q.HostState(e.ctx, "m1"); !hs.Quiescent {
+		t.Fatalf("%+v", hs)
+	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 {
+		t.Fatalf("%s", got.State)
+	}
+	e.tick()
+	if find(e.checkin("m1", "s1"), contract.ActStart) != nil {
+		t.Fatal("work started on a machine that is off")
+	}
+}
+
+// rankPlanner is fakePlanner in rank order (tier, then ID), with a hook
+// that runs while a pass plans and one that edits the plan.
+type rankPlanner struct {
+	inner  *fakePlanner
+	during func(contract.Snapshot)
+	edit   func(*contract.Plan)
+	limit  bool // hold jobs whose project is at its policy limit, as the planner does
+}
+
+func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
+	if p.during != nil {
+		p.during(s)
+	}
+	if p.limit {
+		running := map[string]int{}
+		for _, j := range s.Jobs {
+			if j.Running != nil {
+				running[j.Project]++
+			}
+		}
+		s.Jobs = slices.DeleteFunc(slices.Clone(s.Jobs), func(j contract.JobView) bool {
+			limit, ok := s.Policy.Limits[j.Project]
+			if ok && j.Running == nil && j.State == contract.StateQueued && running[j.Project] >= limit {
+				return true
+			}
+			return false
+		})
+	}
+	slices.SortStableFunc(s.Jobs, func(a, b contract.JobView) int {
+		return cmp.Compare(s.Policy.Tier(a.Project, a.Class), s.Policy.Tier(b.Project, b.Class))
+	})
+	out := p.inner.Plan(s)
+	if p.edit != nil {
+		p.edit(&out)
+	}
+	return out
+}
+
+// Packages core and store read time only through contract.Clock.
+func TestClockLint(t *testing.T) {
+	banned := map[string]bool{"Now": true, "Sleep": true, "After": true, "Tick": true, "NewTicker": true, "NewTimer": true, "AfterFunc": true}
+	for _, dir := range []string{".", "../store"} {
+		files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
+		for _, f := range files {
+			if strings.HasSuffix(f, "_test.go") {
+				continue
+			}
+			src, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, err := parser.ParseFile(token.NewFileSet(), f, src, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok {
+					if x, ok := sel.X.(*ast.Ident); ok && x.Name == "time" && banned[sel.Sel.Name] {
+						t.Errorf("%s uses time.%s", f, sel.Sel.Name)
+					}
+				}
+				return true
+			})
+		}
+	}
+}
+
+// A leaving machine is told so on every check-in, so its worker can exit
+// once it holds nothing; a new worker session rejoins (the menu-bar On).
+func TestLeaveIsToldUntilANewSession(t *testing.T) {
+	e := newEnv(t)
+	e.checkin("m1", "s1")
+	if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.checkin("m1", "s1"); !r.Leaving {
+		t.Fatal("a leaving machine was not told")
+	}
+	e.clock.Advance(time.Minute) // the exited worker's session lapses
+	if r := e.checkin("m1", "s2"); r.Leaving {
+		t.Fatal("a new worker session is still leaving")
+	}
+}
+
+// B4: a restarted worker's rebind committed, and it died before custody
+// named its session. Its successors name a session the queue replaced; the
+// queue still hands them the attempt and accepts its held result.
+func TestRestartBeforeCustodyUpdateKeepsTheResult(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	r := e.start("m1", "s1")
+	inv := inventory
+	checkin := func(session, prev string, reports ...contract.AttemptReport) (contract.CheckinReply, error) {
+		return e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: session, PreviousSession: prev, Inventory: &inv, Attempts: reports})
+	}
+	exited := contract.AttemptReport{Ref: r, Phase: contract.PhaseExited, Started: true, StartedAt: &t0}
+	for _, s := range [][2]string{{"s2", "s1"}, {"s3", "s1"}, {"s4", "s2"}} { // each dies before its custody update
+		reply, err := checkin(s[0], s[1], exited)
+		if err != nil || len(reply.Stale) != 0 {
+			t.Fatalf("%s after %s: %+v %v", s[0], s[1], reply, err)
+		}
+		if s[0] == "s3" {
+			e.reopen()
+		}
+	}
+	if err := e.complete("m1", "s4", r, true, "", nil); err != nil {
+		t.Fatalf("held result refused: %v", err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("%s", got.State)
+	}
+	// Custody names s4 once it checks in without a previous session: the
+	// replaced sessions no longer pass for this machine's worker.
+	if _, err := checkin("s4", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkin("s5", "s1"); code(err) != "machine_session_conflict" {
+		t.Fatalf("a settled lineage still admitted: %v", err)
+	}
+}
+
+// #2932: a grant committed while its worker re-executed for an upgrade
+// never reached the old process. The successor rebinds it, carries its
+// start once RAM is read, and runs it to success without a fault.
+func TestRestartKeepsAGrantTheOldProcessNeverSaw(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("granted"))
+	e.checkin("m1", "s1")
+	e.tick() // granted under s1 while its process re-executes
+	got := e.job(j.ID)
+	if got.Attempt != 1 || got.Session != "s1" {
+		t.Fatalf("not granted to the old session: attempt %d session %s", got.Attempt, got.Session)
+	}
+	r := contract.AttemptRef{Job: j.ID, Attempt: 1}
+	inv := inventory
+	reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv})
+	if err != nil || len(reply.Stale) != 0 {
+		t.Fatalf("successor: %+v %v", reply, err)
+	}
+	if d := find(reply, contract.ActStart); d != nil {
+		t.Fatalf("successor received a start without a RAM reading: %+v", d)
+	}
+	reply = e.checkin("m1", "s2")
+	if d := find(reply, contract.ActStart); d == nil || d.Ref != r || d.Launch == nil {
+		t.Fatalf("the unseen grant's start was not sent again: %+v", reply.Directives)
+	}
+	if got := e.job(j.ID); got.State != contract.StateRunning || got.Attempt != 1 || got.Session != "s2" {
+		t.Fatalf("after the restart: %s attempt %d session %s", got.State, got.Attempt, got.Session)
+	}
+	e.checkin("m1", "s2", running(r))
+	if err := e.complete("m1", "s2", r, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Attempt != 1 {
+		t.Fatalf("%s attempt %d", got.State, got.Attempt)
+	}
+}
+
+// An active fan-out parent holds its finished pieces' outputs: a piece that
+// finished longer than retention ago still reaches the parent's result.
+func TestActiveParentHoldsFinishedPieceOutputs(t *testing.T) {
+	e := newEnv(t)
+	parent := spec("split")
+	parent.Outputs = map[string]string{"out.txt": "out.txt"}
+	parent.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	pj := e.submit(parent)
+	e.blobs.add(ref(7), ref(8))
+	first := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", first, true, "", contract.FileManifest{"out.txt": ref(7)}); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen() // the hold survives a queue restart
+	e.clock.Advance(73 * time.Hour)
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour))
+	if err != nil || slices.Contains(condemned, ref(7)) {
+		t.Fatalf("a finished piece's output condemned under its active parent: %v %v", condemned, err)
+	}
+	second := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", second, true, "", contract.FileManifest{"out.txt": ref(8)}); err != nil {
+		t.Fatal(err)
+	}
+	got := e.job(pj.ID)
+	if got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 {
+		t.Fatalf("parent %s outputs %v", got.State, got.OutputRefs)
+	}
+	if live, _ := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour)); slices.Contains(live, ref(7)) {
+		t.Fatal("the finished parent's result lost its retention")
+	}
+}
+
+// A production job's relative start window pauses while it waits for the
+// release of work stopped for it: a three-minute save does not fail it. The
+// window binds again from the grant.
+func TestProductionWindowPausesWhileItsPreemptionSaves(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = &rankPlanner{inner: e.planner}
+	e.reopen()
+	exp := spec("train")
+	exp.Resumable, exp.CheckpointPolicy = true, "local_files"
+	e.submit(exp)
+	r := e.start("m1", "s1")
+	p := spec("serve")
+	p.Class = "production"
+	prod := e.submit(p)
+	e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopPreempt, Save: true, Grace: 15 * time.Minute, For: prod.ID})
+	e.tick()
+	if find(e.checkin("m1", "s1", running(r)), contract.ActStop) == nil {
+		t.Fatal("no preemption stop")
+	}
+	for range 6 { // the save takes three minutes
+		e.clock.Advance(30 * time.Second)
+		e.checkin("m1", "s1", running(r))
+		e.tick()
+	}
+	if got := e.job(prod.ID); got.State != contract.StateQueued {
+		t.Fatalf("production %s %s while its preemption saved", got.State, got.DiagnosticCode)
+	}
+	e.checkin("m1", "s1", contract.AttemptReport{Ref: r, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
+	e.tick()
+	if d := find(e.checkin("m1", "s1"), contract.ActStart); d == nil || d.Ref.Job != prod.ID {
+		t.Fatalf("start %+v, want production", d)
+	}
+	for range 6 { // granted, never started: the window binds again
+		e.clock.Advance(30 * time.Second)
+		e.checkin("m1", "s1")
+		e.tick()
+	}
+	if got := e.job(prod.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+		t.Fatalf("a granted production job that never started: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+// Log pruning reads only what it deletes: the reviewer's case of 100,000
+// recent rows for a finished job costs nothing, an old job's logs go in
+// bounded batches, and the cursor survives a restart.
+func TestPruneLogsIsBoundedByWhatItDeletes(t *testing.T) {
+	e := newEnv(t)
+	old := e.submit(spec("x"))
+	e.q.Cancel(e.ctx, old.ID)
+	e.clock.Advance(time.Hour)
+	recent := e.submit(spec("y"))
+	e.q.Cancel(e.ctx, recent.ID)
+	appendLogs := func(job string, n int) {
+		at := *e.stored(job).FinishedAt
+		if _, err := e.q.db.Write(func(tx *store.Tx) error {
+			for i := range n {
+				if _, err := tx.Append(store.Logs, store.LogRow{Job: job, At: at, Text: "line"}, job, at.Add(-time.Duration(i)).UnixNano()); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendLogs(old.ID, 2*pruneBatch+500)
+	appendLogs(recent.ID, 100_000)
+	logs := func(job string) (n int) {
+		e.q.db.Read(func(tx *store.Tx) (err error) { n, err = tx.Count(store.Logs, "job = ?", job); return })
+		return n
+	}
+	// The old job finished past retention; the recent one inside it.
+	e.clock.Advance(e.cfg.FileRetention - 30*time.Minute)
+	var writes []store.Commit
+	e.q.db.Subscribe(func(c store.Commit) { writes = append(writes, c) })
+	if err := e.q.prune(); err != nil {
+		t.Fatal(err)
+	}
+	if n := logs(old.ID); n != 0 {
+		t.Fatalf("old job keeps %d log rows", n)
+	}
+	if n := logs(recent.ID); n != 100_000 {
+		t.Fatalf("recent job has %d log rows, want 100000", n)
+	}
+	if len(writes) != 3 { // 1000 + 1000 + the last 500 with the cursor
+		t.Fatalf("%d prune writes, want 3", len(writes))
+	}
+	writes = nil
+	if err := e.q.prune(); err != nil || len(writes) != 0 {
+		t.Fatalf("a pass with nothing past retention wrote %d times: %v", len(writes), err)
+	}
+	e.reopen()
+	e.clock.Advance(time.Hour)
+	if err := e.q.prune(); err != nil {
+		t.Fatal(err)
+	}
+	if n := logs(recent.ID); n != 0 {
+		t.Fatalf("recent job keeps %d log rows once past retention", n)
+	}
+	var cur logCursor
+	e.q.db.Read(func(tx *store.Tx) error { _, err := tx.Get(store.Settings, logCursorSetting, &cur); return err })
+	if cur.Job != recent.ID {
+		t.Fatalf("cursor %+v", cur)
+	}
+}
+
+// A stored job the variant compiler now refuses (here: an imported r6.77 job
+// whose locked environment arrived without its files, found by the cutover
+// dry run) waits with the compiler's refusal as its reason, never a bare
+// cant_run_anywhere.
+func TestRefusedSpecWaitsWithTheRefusal(t *testing.T) {
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return nil, &contract.APIError{Status: 400, Code: "job_environment_invalid", Message: "environment.lock_file must travel with the job"}
+	}
+	e.reopen()
+	e.tick()
+	got := e.job(j.ID)
+	if got.Hold == nil || got.Hold.Kind != contract.ReasonCantRunAnywhere || !strings.Contains(got.Hold.Detail, "job_environment_invalid") {
+		t.Fatalf("hold %+v", got.Hold)
+	}
+}
+
+// §3.5: a save in the Python helper's PyTorch format (generation-N/
+// myce-torch.pt alone beside its verified marker) resumes on any eligible
+// target; any other save stays on the target that wrote it unless
+// resume_compatibility lists more (#2853 blocker 9).
+func TestPortableHelperSaveResumesOnAnyTarget(t *testing.T) {
+	e := newEnv(t)
+	writer := contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}
+	save := func(files contract.FileManifest) []contract.ExecutionTarget {
+		j := &store.Job{ID: "j", Spec: spec("train"), State: contract.StateQueued,
+			Checkpoint: &store.Checkpoint{Generation: 3, Files: files, Target: writer}}
+		e.q.mu.Lock()
+		defer e.q.mu.Unlock()
+		return e.q.jobView(j, nil).ResumeTargets
+	}
+	if got := save(contract.FileManifest{"generation-3/myce-torch.pt": ref(1)}); got != nil {
+		t.Fatalf("portable helper save held to %v", got)
+	}
+	for _, files := range []contract.FileManifest{
+		{"generation-3/model.bin": ref(1)},
+		{"generation-3/myce-torch.pt": ref(1), "generation-3/rng.bin": ref(2)},
+		{"generation-2/myce-torch.pt": ref(1)},
+	} {
+		if got := save(files); len(got) != 1 || got[0] != writer {
+			t.Fatalf("%v resumes on %v, want only its writer", files, got)
+		}
+	}
+}
+
+// Round-8 B1, round-9 B5 and round-10: the worker starts a production job
+// while the queue restarts, and reports it after the cutoff. The deadline
+// waits for the machine's report as machine loss does, and judges the start
+// by the worker's stamp of when the command began: a start inside the
+// window is accepted, one after an absolute start_by fails the job and its
+// result is not accepted, whether the start report or only the result says
+// so. A check-in the worker built before the cutoff, still reporting no
+// start, that reaches the reopened queue after it decides nothing; one
+// built after the cutoff that reports no start fails the job. With no
+// report by the end of the restart grace, the job fails.
+func TestRestartJudgesAProductionStartByItsStamp(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		absolute bool
+		late     bool // the command began after the cutoff
+		silent   bool // no report by the end of the restart grace
+		onlyRes  bool // the result is the first the queue hears of the start
+		inFlight bool // a pre-start check-in built before the cutoff arrives after it
+		idle     bool // a check-in built after the cutoff still reports no start
+	}{{name: "on time"}, {name: "silent", silent: true}, {name: "late", absolute: true, late: true}, {name: "late, result only", absolute: true, late: true, onlyRes: true},
+		{name: "on time, pre-start check-in lands after the cutoff", inFlight: true}, {name: "late, pre-start check-in lands after the cutoff", absolute: true, late: true, inFlight: true},
+		{name: "not started after the cutoff", idle: true}} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			p := spec("serve")
+			p.Class = "production"
+			cutoff := e.clock.Now().Add(defaultStartWindow)
+			if c.absolute {
+				p.StartBy = &cutoff
+			}
+			j := e.submit(p)
+			e.checkin("m1", "s1")
+			e.tick()
+			d := find(e.checkin("m1", "s1"), contract.ActStart)
+			if d == nil {
+				t.Fatal("no start")
+			}
+			if d.Launch.StartBy == nil || !d.Launch.StartBy.Equal(cutoff) {
+				t.Fatalf("launch start_by %v, want %v", d.Launch.StartBy, cutoff)
+			}
+			staging := contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseStaging}
+			e.checkin("m1", "s1", staging)
+			e.clock.Advance(defaultStartWindow - 2*time.Second)
+			built := e.clock.Now() // the in-flight check-in: no start yet
+			e.clock.Advance(time.Second)
+			e.reopen()
+			e.clock.Advance(3 * time.Second)
+			began := cutoff.Add(-time.Second)
+			if c.late {
+				began = e.clock.Now()
+			}
+			if c.inFlight {
+				e.checkinAt(built, "m1", "s1", staging)
+			}
+			e.tick()
+			if got := e.job(j.ID); got.State != contract.StateRunning {
+				t.Fatalf("failed during the restart grace: %s %s", got.State, got.DiagnosticCode)
+			}
+			if c.idle {
+				e.checkin("m1", "s1", staging)
+				e.tick()
+				if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+					t.Fatalf("no start reported after the cutoff: %s %s", got.State, got.DiagnosticCode)
+				}
+				return
+			}
+			if c.silent {
+				e.clock.Advance(e.cfg.RestartGrace)
+				e.tick()
+				if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+					t.Fatalf("silent past the restart grace: %s %s", got.State, got.DiagnosticCode)
+				}
+				return
+			}
+			if !c.onlyRes {
+				r := running(d.Ref)
+				r.StartedAt = &began
+				e.checkin("m1", "s1", r)
+				e.tick()
+			}
+			code := 0
+			err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Success: true, ExitCode: &code,
+				Released: true, Run: time.Minute, StartedAt: &began})
+			got := e.job(j.ID)
+			if c.late {
+				if got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
+					t.Fatalf("a start after the cutoff was accepted: %s %s (%v)", got.State, got.DiagnosticCode, err)
+				}
+				return
+			}
+			if err != nil || got.State != contract.StateSucceeded {
+				t.Fatalf("on-time start: %s %s %v", got.State, got.DiagnosticCode, err)
+			}
+		})
+	}
+}
+
+// Round-8 B2: an attempt lost with a stop pending settles as that stop. A
+// replaced worker or a lost machine leaves a yielded job paused, with no
+// loss charged and no relaunch, and lets a cancellation finish.
+func TestLostAttemptSettlesItsPendingStop(t *testing.T) {
+	replace := func(e *env) {
+		inv := inventory
+		if _, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s2", PreviousSession: "s1", Inventory: &inv}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	silence := func(e *env) {
+		e.clock.Advance(time.Minute)
+		e.tick()
+	}
+	for name, lose := range map[string]func(*env){"replaced": replace, "lost": silence} {
+		e := newEnv(t)
+		s := spec("serve")
+		s.Class, s.Resumable, s.CheckpointPolicy = "production", true, "local_files"
+		j := e.submit(s)
+		e.start("m1", "s1")
+		one := 1
+		if _, err := e.q.Pause(e.ctx, j.ID, contract.PauseJobRequest{Reason: "owner", Yield: true, Project: "p", IfAttempt: &one}); err != nil {
+			t.Fatal(err)
+		}
+		lose(e)
+		e.tick()
+		if got := e.job(j.ID); got.State != contract.StatePaused || got.Losses != 0 || got.InfrastructureRetries != 0 {
+			t.Fatalf("%s: yield undone: %s losses=%d retries=%d", name, got.State, got.Losses, got.InfrastructureRetries)
+		}
+		if d := find(e.checkin("m1", "s2"), contract.ActStart); d != nil {
+			t.Fatalf("%s: relaunched before resume", name)
+		}
+
+		e = newEnv(t)
+		j = e.submit(spec("x"))
+		e.start("m1", "s1")
+		if c, _ := e.q.Cancel(e.ctx, j.ID); c.State != string(contract.StateStopping) {
+			t.Fatalf("%s: %+v", name, c)
+		}
+		lose(e)
+		if name == "lost" {
+			replace(e) // the machine's worker comes back without it: released
+		}
+		c, _ := e.q.Cancel(e.ctx, j.ID)
+		if c.State != string(contract.StateCancelled) || *c.Release != "confirmed" {
+			t.Fatalf("%s: cancellation %s release=%s", name, c.State, *c.Release)
+		}
+		e.reopen()
+		if got := e.job(j.ID); got.State != contract.StateCancelled {
+			t.Fatalf("%s: after reopen %s", name, got.State)
+		}
+	}
+}
+
+func fanOutSpec() contract.Spec {
+	s := spec("split")
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a", Args: []string{"1"}}, {Key: "b", Args: []string{"2"}}}}
+	return s
+}
+
+// Round-8 B3: a timed fan-out pause ends at its time, parent and pieces
+// together, also after the queue reopens.
+func TestTimedFanOutPauseEnds(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		e := newEnv(t)
+		pj := e.submit(fanOutSpec())
+		until := t0.Add(time.Hour)
+		if _, err := e.q.Pause(e.ctx, pj.ID, contract.PauseJobRequest{Reason: "hold", Until: &until}); err != nil {
+			t.Fatal(err)
+		}
+		if reopen {
+			e.reopen()
+		}
+		e.clock.Advance(time.Hour)
+		e.tick()
+		for _, id := range append([]string{pj.ID}, pj.FanOut.Children...) {
+			if got := e.job(id); got.State != contract.StateQueued {
+				t.Fatalf("reopen=%v: %s still %s after its pause ended", reopen, id, got.State)
+			}
+		}
+	}
+}
+
+// Round-8 B3: a piece that returns to the queue while its fan-out is paused
+// returns paused, and runs only after the parent resumes.
+func TestPausedFanOutGrantsNoPiece(t *testing.T) {
+	e := newEnv(t)
+	pj := e.submit(fanOutSpec())
+	first := e.start("m1", "s1")
+	p, err := e.q.Pause(e.ctx, pj.ID, contract.PauseJobRequest{Reason: "hold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.checkin("m2", "t1")
+	e.clock.Advance(30 * time.Second) // m1 goes silent and loses its piece
+	e.checkin("m2", "t1")
+	e.tick()
+	if got := e.job(first.Job); got.State != contract.StatePaused {
+		t.Fatalf("lost piece of a paused fan-out is %s", got.State)
+	}
+	if d := find(e.checkin("m2", "t1"), contract.ActStart); d != nil {
+		t.Fatalf("piece %s granted while its fan-out is paused", d.Ref.Job)
+	}
+	if _, err := e.q.Resume(e.ctx, pj.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	if d := find(e.checkin("m2", "t1"), contract.ActStart); d == nil {
+		t.Fatal("no piece runs after the resume")
+	}
+}
+
+// Round-8 NB2: fan-out pause and resume leave finished pieces unread and
+// unwritten.
+func TestFanOutPauseLeavesFinishedPiecesAlone(t *testing.T) {
+	e := newEnv(t)
+	pj := e.submit(fanOutSpec())
+	first := e.start("m1", "s1")
+	if err := e.complete("m1", "s1", first, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	before := e.stored(first.Job).Revision
+	p, err := e.q.Pause(e.ctx, pj.ID, contract.PauseJobRequest{Reason: "hold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Resume(e.ctx, pj.ID, contract.ResumeJobRequest{IfRevision: p.PauseRevision}); err != nil {
+		t.Fatal(err)
+	}
+	if after := e.stored(first.Job).Revision; after != before {
+		t.Fatalf("finished piece rewritten: revision %d -> %d", before, after)
+	}
+}
+
+func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
+	e := newEnv(t)
+	parent := e.submit(fanOutSpec())
+	pieces := parent.FanOut.Children
+	if _, err := e.q.Pause(e.ctx, pieces[0], contract.PauseJobRequest{Reason: "verify the inputs"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Cancel(e.ctx, pieces[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(parent.ID).Reason; got != "0/2 pieces accepted, 1 paused, 1 cancelled" {
+		t.Fatalf("parent reason = %q", got)
+	}
+	if got := e.job(pieces[0]).Reason; got != "paused: verify the inputs" {
+		t.Fatalf("pause reason = %q", got)
+	}
+}

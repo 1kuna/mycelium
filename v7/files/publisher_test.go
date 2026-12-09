@@ -1,0 +1,161 @@
+package files
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+const helperSaves = `
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("checkpoint", sys.argv[1])
+cp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cp)
+c = cp.Checkpoint()
+d = c.directory
+gens = lambda: sorted(p.name for p in d.iterdir() if p.is_dir() and p.name.startswith("generation-"))
+assert c.load_files() is None
+for i in range(1, 7):
+    with c.save_files(expected_bytes=64) as folder:
+        (folder / "state.json").write_text(json.dumps({"step": i}))
+        (folder / "sub").mkdir()
+        (folder / "sub" / "w.bin").write_bytes(os.urandom(32))
+    assert len(gens()) <= 3, gens()
+    if i % 2:
+        continue
+    deadline = time.time() + 30
+    while True:
+        try:
+            if json.loads((d / ".myce-accepted.json").read_text())["generation"] == i:
+                break
+        except FileNotFoundError:
+            pass
+        if time.time() > deadline:
+            sys.exit("generation %d was never accepted" % i)
+        time.sleep(0.02)
+print(json.dumps(gens()))
+`
+
+const helperLoads = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("checkpoint", sys.argv[1])
+cp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cp)
+c = cp.Checkpoint()
+folder = c.load_files()
+c.due()
+print(json.dumps({"folder": folder.name, "state": json.loads((folder / "state.json").read_text())}))
+`
+
+func python(t *testing.T, script, dir string) string {
+	t.Helper()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not installed")
+	}
+	helper, _ := filepath.Abs("../../clients/python/src/mycelium/checkpoint.py")
+	cmd := exec.Command(py, "-I", "-c", script, helper)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
+		contract.EnvCheckpointDir + "=" + dir, contract.EnvCheckpointProt + "=" + contract.CheckpointProtocolFiles,
+		contract.EnvInterruption + "=60"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helper: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestPublisherWithThePythonHelper(t *testing.T) {
+	q := newQueueSide(t)
+	ref := contract.AttemptRef{Job: "job-1", Attempt: 3}
+	api := &fakeWorkerAPI{b: q.store, current: ref}
+	dir := t.TempDir()
+	pub := NewPublisher(q.t, api, "machine-a", "session-1", dir, ref).(*publisher)
+	pub.poll = 10 * time.Millisecond
+	if err := pub.Restore(context.Background(), contract.Launch{Resumable: true}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- pub.Run(ctx) }()
+
+	kept := python(t, helperSaves, dir)
+	var gens []string
+	json.Unmarshal([]byte(kept), &gens)
+	if len(gens) > 3 || api.generation() != 6 {
+		t.Fatalf("helper kept %v; queue accepted %d", gens, api.generation())
+	}
+	cancel()
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+
+	// A writer without the helper saves once more on SIGTERM; the worker
+	// publishes it after the process exited.
+	writeFile(t, dir+"/generation-7/state.json", []byte(`{"step": 7}`))
+	m := map[string]any{"protocol": contract.CheckpointProtocolFiles, "myce_checkpoint": map[string]any{
+		"generation": 7, "save_seconds": 0.5, "files": map[string]contract.FileRef{"generation-7/state.json": refOf([]byte(`{"step": 7}`))}}}
+	data, _ := json.Marshal(m)
+	writeFile(t, dir+"/generation.json", data)
+	if err := pub.Final(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var ack acceptedRecord
+	raw, _ := os.ReadFile(dir + "/" + contract.CheckpointAccepted)
+	if json.Unmarshal(raw, &ack) != nil || ack.Generation != 7 || ack.Marker != refOf(data) || api.generation() != 7 {
+		t.Fatalf("acknowledgement %s, queue at %d", raw, api.generation())
+	}
+	if _, err := os.Stat(dir + "/generation-6"); !os.IsNotExist(err) {
+		t.Fatal("an accepted-over generation stayed")
+	}
+	// After exit no helper retires anything: the final save writes no
+	// sending record on a disk the save may have filled.
+	if sending, _ := os.ReadFile(dir + "/" + contract.CheckpointSending); string(sending) == string(data) {
+		t.Fatal("the final save wrote a sending record")
+	}
+
+	// The next attempt, anywhere, resumes from the accepted generation.
+	next := t.TempDir()
+	resume := api.accepted
+	restorer := NewPublisher(q.t, api, "machine-b", "session-2", next, contract.AttemptRef{Job: "job-1", Attempt: 4})
+	if err := restorer.Restore(context.Background(), contract.Launch{Resumable: true, Resume: &resume, SaveTime: 2 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if got := python(t, helperLoads, next); got != `{"folder": "generation-7", "state": {"step": 7}}` {
+		t.Fatalf("helper loaded %s", got)
+	}
+
+	// A save the queue no longer has pauses the job for its owner.
+	gone := contract.FileCheckpoint{Generation: 9, Files: contract.FileManifest{"generation-9/x": refOf([]byte("lost"))}}
+	err := NewPublisher(q.t, api, "m", "s", t.TempDir(), ref).Restore(context.Background(), contract.Launch{Resumable: true, Resume: &gone})
+	if causeCode(t, err).Code != "checkpoint_floor_missing" {
+		t.Fatalf("missing save: %v", err)
+	}
+}
+
+func TestPublisherStopsOnAStaleAttempt(t *testing.T) {
+	q := newQueueSide(t)
+	dir := t.TempDir()
+	writeFile(t, dir+"/generation-1/a", []byte("a"))
+	data, _ := json.Marshal(map[string]any{"protocol": contract.CheckpointProtocolFiles, "myce_checkpoint": map[string]any{
+		"generation": 1, "files": map[string]contract.FileRef{"generation-1/a": refOf([]byte("a")), "generation-1/b.tmp": refOf(nil)}}})
+	writeFile(t, dir+"/generation.json", data)
+	api := &fakeWorkerAPI{b: q.store, current: contract.AttemptRef{Job: "j", Attempt: 2}}
+	pub := NewPublisher(q.t, api, "m", "s", dir, contract.AttemptRef{Job: "j", Attempt: 1}).(*publisher)
+	pub.poll = time.Millisecond
+	err := pub.Run(context.Background())
+	if !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("stale attempt: %v", err)
+	}
+	if _, err := os.Stat(dir + "/generation-1/a"); err != nil {
+		t.Fatal("a refused generation was deleted")
+	}
+}

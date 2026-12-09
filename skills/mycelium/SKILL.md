@@ -1,84 +1,84 @@
 ---
 name: mycelium
-description: "Use for fleet compute: make Mycelium jobs portable, submit, checkpoint, wait for completion, inspect holds, fetch results, or pause and resume work."
+description: "Use for fleet compute: run work on every machine it fits, declare GPU and memory needs, submit, checkpoint, wait, read why a job waits or stopped, fetch results, or pause and resume work."
 ---
 
 # Mycelium
 
-Use the installed `myce` or Python `Client.from_installed()`. [Find the CLI and set up a project](setup-project.md). Use `myce dev -- sh` to try commands against a disposable queue with fake GPUs.
+Mycelium runs plain commands on every fleet machine that fits them: Linux and macOS, CPU, CUDA, Intel XPU and Apple Metal. Every backend and machine kind your work accepts is more capacity it can start on now. Use the installed `myce` or Python `Client.from_installed()` ([set up a project](setup-project.md)). Try anything against a disposable queue with fake GPUs in `myce dev -- sh`.
 
 ## 1. Submit
 
 ```sh
-myce run --out accepted --output result.txt -- sh -c 'uname -sm > result.txt'
 myce init --entry report --output report.json -- python scripts/report.py
 myce run --entry report --notify TARGET
 ```
 
-Run a reusable entry from a Git project. Commit its source and lock, and ignore `.mycelium/receipts/` and the result folder before submitting. Put Mycelium flags before `--`. Write results under the job directory and declare their relative paths.
+An entry runs your committed `HEAD`: commit its source and lock, and ignore `.mycelium/receipts/` and your result folder. Put Mycelium flags before `--`. Write results inside the job's folder and declare them as outputs.
 
-Keep the job ID and submission key. For an unconfirmed submit, repeat the original request with the same key and any original `--supersedes`. To retry failed work intentionally, use a new key and `--supersedes FAILED_JOB_ID`.
+Keep the job ID and submission key. After an unconfirmed submit, rerun the same command with the same key. To rerun failed work, pass a new `--key` and `--supersedes FAILED_JOB_ID`.
 
-Choose the [job class](references/waiting.md#classes-and-preemption) for the work. Use `pieces:` for parallel items and `after:` for dependent stages. Submit known work together so the queue can place it.
+[Runnable examples](references/quickstart.md). [Submit reference](references/submit.md): keys, environments, inputs, models, isolation, pieces.
 
-[Runnable examples](references/quickstart.md) cover the CLI and Python. [Submit](references/submit.md) covers batch files, receipts, environments, inputs, extensions, models and isolation.
+## 2. Use every machine
 
-## 2. Run anywhere
+- **Accept every backend your code runs on.** `needs: {platform: [cuda, xpu, metal, cpu]}` lists them; `platform: any` means every accelerator. Read the device from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, `cpu`) instead of hard-coding one. When a backend needs its own command or environment, give the entry one `variants` item per backend.
+- **Lock for every OS and architecture** (Linux x86_64 and aarch64, macOS arm64), so CPU work fits every machine.
+- **Fan out.** Split independent items into `pieces:` and chain stages with `after:`. Submit all known work at once so the queue places it in parallel.
+- **Pin only for architecture or data residency.** Write it as `advanced.pin` with the reason. Delete `targets`, `allowed_machines` and `excluded_machines` that carry no such reason.
+- **Act on `variant_advice`.** While a job waits, `myce status JOB_ID` and `myce wait JOB_ID` print it when idle machines could take the job after an authoring change, such as `2 machines have unused capacity. Add and test a variant targeting xpu.` Other advice relaxes a pin or lowers an oversized memory declaration. Make the change, test it, check it with `myce spec check --resolve`, and resubmit. `myce status --sections idle` lists idle slots and marks with `opportunity: true` those a waiting job could use after such a change.
 
-Declare genuine requirements so Mycelium can place the job. Use native commands, relative paths, compatible locks and all backends the code supports. Leave memory and CPU sizes to measurement. Declare a minimum only for a hard requirement. Pin only for a concrete architecture or data-residency constraint, with a reason.
-
-CUDA jobs receive integer ordinals in `CUDA_VISIBLE_DEVICES` with `CUDA_DEVICE_ORDER=PCI_BUS_ID`. The ordinals refer to the job’s device view, so a single assigned GPU under native device-node isolation has mask `0`. Let Mycelium set both variables.
-
-Run `myce portability --adapter .mycelium/adapter.yaml --entry NAME` and `myce spec check --resolve --entry NAME .mycelium/adapter.yaml`. Fix gaps the resolver identifies. [Portability recipes](references/portability.md) cover backends, tools and locks.
-
-Check for imports or data files missing from the frozen source scope by running
-a short command locally from the project root:
+Before submitting, see where an entry can run and smoke-test its frozen source locally:
 
 ```sh
+myce portability --adapter .mycelium/adapter.yaml --entry NAME
+myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 myce spec check --smoke --entry NAME .mycelium/adapter.yaml -- python -c 'import app'
 ```
 
-Smoke stages the worker's source and input overlay in a temporary directory,
-then runs one plain command offline on macOS or Linux. Use installed tools or
-a project-relative lock. Supply shared inputs with `local:` files. For locked
-dependencies, pass `--package-cache DIR` before the adapter path and populate
-the relevant `DIR/npm`, `DIR/uv` or `DIR/pixi` package cache with its tool
-beforehand. Put uv-managed Python installations in `DIR/python`. Smoke
-fails on a cache miss and needs no queue connection, file-store claim or
-submission.
+[Portability recipes](references/portability.md): multi-platform locks, per-backend variants, pins, smoke caches.
 
-## 3. Save progress
+## 3. Declare GPU and memory needs
 
-Give long jobs a tested save and restore. Work without a checkpoint can start over after a departure, loss or preemption. Work with a checkpoint resumes from the last accepted generation after a sudden stop.
+Mycelium measures every run's peak and sizes later runs from it. Declarations size only the first run, so declare the real peak and never pad it: an inflated figure keeps the job off machines it fits.
+
+- `needs.memory_gb` is the job's total GPU memory peak, or its RAM peak for CPU work. `needs.host_memory_gb` is host RAM beside a GPU.
+- `min_device_memory_gb`, `min_host_memory_gb` and `min_cpu_cores` are hard floors. Leave them out unless the job cannot run below them.
+- **Fit one card, then batch.** A job that fits one card gets one card, and measured jobs pack onto cards already in use when their peaks fit. Each job loads its own copy of a model, so push many requests through one loaded model inside one job.
+- **Shard only a model too big for any single card.** Set `needs.gpu.shardable: true`, declare the whole footprint as `memory_gb`, and split the work across the `MYCE_GPU_COUNT` devices you are given. Mycelium picks the fewest cards on one host that hold it.
+- **On the unified-memory CUDA host**, GPU and host memory are one RAM pool, so `memory_gb` plus `host_memory_gb` must fit in it.
+
+[GPU recipes](references/gpu.md): a single-card model server, sharding, a card to yourself.
+
+## 4. Save progress
+
+Machines leave and memory stops move jobs; a job without a checkpoint then starts over. Higher tiers also move checkpointed work to make room, so a resumable job reaches more capacity.
 
 ```sh
 myce init --resumable --entry train --output metrics.json -- python train.py
 ```
 
-Add `mycelium-client` to the job's environment or ship the helper with its source. Read the save before doing work. Check `checkpoint.due()` and `StopSignal` after each bounded unit. On a stop signal, save and exit promptly so the worker can publish the final generation. Only mark a job resumable after testing restoration.
+Read the save before working. Check `checkpoint.due()` and `StopSignal` after each bounded unit, and on a stop signal save and exit. Mark a job resumable only after you have tested a restore. [Checkpoint recipes](references/execution.md#checkpoints).
 
-[Checkpoint recipes](references/execution.md#checkpoints) cover JSON, PyTorch and arbitrary files, compatible targets, and accepted generations. [Run anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere) is a resumable PyTorch job.
+## 5. Wait
 
-## 4. Wait
+Submit with `--notify TARGET` and hand back the job IDs. The [registered receiver](t3-binding.md) wakes the project once per job, after all its pieces settle; deduplicate on `delivery_id`. In an interactive session, use `myce wait JOB_ID`.
 
-Agents submit with `--notify TARGET` and hand back the job IDs. The [registered receiver](t3-binding.md) wakes the project once per submitted job after its pieces settle. For an interactive session, use `myce wait JOB_ID`; the [waiting guide](references/waiting.md#wait) covers multiple jobs, Python and stalled calls.
+## 6. Read why a job waits or stopped
 
-## 5. Status and holds
+`myce status JOB_ID` prints the job's one reason, its owner and the next action. `--json` adds `hold` (`kind`, `owner`, `next`, `detail`), `variant_advice` and `execution_cause`. `--history` prints the retained attempt evidence.
 
-`myce status` prints the fleet's state, one sentence and the next action. Use `myce status JOB_ID` for the job's current reason and next action from the queue's plan, `--json` for the job record, and `--history` for retained attempt evidence. A missing field is unknown. A worker that refused input staging for lack of storage leaves its compute capacity available to other jobs during the retry cooldown. Keep the same ID and key through a hold. Fix your inputs, requirements, lock or recipe. Send operator-owned holds to the host owner with the job ID, attempt and typed reason. Keep heavy work in the queue.
+- **Owner `mycelium`:** wait, and act on any `variant_advice` meanwhile.
+- **Owner `you`:** do `hold.next`. `cant_run_anywhere` means every machine rules the job out: add a variant or drop a requirement.
+- **A memory stop** (`execution_cause.code: memory_over_expected`) is a move, not a failure. The job keeps its ID, spends no retry and requeues with a larger reservation, which Mycelium raises itself. `execution_cause.reason` names the pool and the bytes.
+- **A refused launch** (environment build, staging or device failure) ends its log with `mycelium: launch refused (CODE): ERROR`. Read it with `myce logs JOB_ID`.
 
-Finding `nas_path_files` or a `checkpoint_policy_unsupported` refusal names an older path being retired; switch as [inputs](references/submit.md#inputs) and [checkpoints](references/execution.md#checkpoints) say.
+[Holds, classes and job reply fields](references/waiting.md).
 
-After a shared host yields to owner scheduling latency, fresh pressure readings govern when the job can run there again.
+## 7. Results
 
-[Hold guide](references/waiting.md#holds) covers placement, capacity, preemption and retry evidence.
+`myce result JOB_ID --out DIR` fetches accepted files and verifies their size and SHA-256. Fetch within 72 hours, then check the content for your task. [Results](references/results.md).
 
-## 6. Results
+## Control and options
 
-`myce result JOB_ID --out DIR` fetches accepted files and verifies their size and SHA-256. Fetch before the default 72-hour retention expires and validate the content for your task. [Results](references/results.md) covers failed-attempt files, large outputs and standalone transfers.
-
-## Control
-
-Use `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and `myce cancel --wait JOB_ID`. Keep the original job ID. [Job control](references/control.md) covers running-job yield, owner pause and recovering a retained checkpoint.
-
-[Execution features](references/execution.md) covers progress, sharing and extension checks. For fleet upgrades, approval sets the target. The queue updates first and workers converge on eligible check-ins. Use `myce status` to see the target, versions and blockers. For adding, leaving, maintaining or recovering machines, follow the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md). Keep the fleet credential private. Report bugs with expected and observed behavior, release, job ID and attempt.
+`myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and `myce cancel --wait JOB_ID` all keep the job ID ([job control](references/control.md)). [Execution features](references/execution.md) covers ephemeral worker data and deletion receipts, progress files and extension checks. Keep the fleet credential private. Report bugs with expected and observed behaviour, release, job ID and attempt.

@@ -1,0 +1,291 @@
+// Package probe reads the machine: its inventory, live samples (memory
+// pools, free CPUs, disk volumes and floors, owner presence and
+// each attempt's reading) and host signals (owner return, sleep and wake,
+// shared-host pressure). Fake is the inventory myce dev uses on a laptop.
+package probe
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	goruntime "runtime"
+	"slices"
+	"sync"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/runtime"
+)
+
+// Local is the prober for this machine.
+func Local(cfg contract.NodeConfig) contract.Prober {
+	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pressure: openPressure()}
+	p.cpu.base.busy, p.cpu.base.total, _ = readCPU() // the first sample's base
+	go p.watch()
+	return p
+}
+
+type local struct {
+	cfg     contract.NodeConfig
+	signals chan contract.HostSignal
+
+	mu       sync.Mutex
+	inv      *contract.Inventory
+	cpu      cpuMeter
+	lastAt   time.Time
+	owner    pauses
+	here     bool
+	pressure pressureReading
+}
+
+func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
+
+func (p *local) AllowSleep() { allowSleep() }
+
+func (p *local) emit(s contract.HostSignal) {
+	select {
+	case p.signals <- s:
+	default: // the next sample carries the same state
+	}
+}
+
+// Inventory reads the machine's hardware, devices, tools and isolation.
+func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
+	devices, err := devices(ctx)
+	if err != nil {
+		return contract.Inventory{}, err
+	}
+	ram, err := totalRAM()
+	if err != nil {
+		return contract.Inventory{}, err
+	}
+	inv := contract.Inventory{
+		LogicalCPUs: goruntime.NumCPU(),
+		RAMBytes:    ram,
+		Devices:     devices,
+		Chassis:     chassis(),
+		Sandbox:     runtime.Sandboxes(),
+		Containment: containment(p.cfg.Slice),
+		Role:        p.cfg.Role,
+	}
+	if p.cfg.Role == "interactive" {
+		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
+	}
+	inv.Kind = kind(devices)
+	inv.Fingerprint = fingerprint(inv, osVersion())
+	p.mu.Lock()
+	changed := p.inv != nil && p.inv.Fingerprint != inv.Fingerprint
+	p.inv = &inv
+	p.mu.Unlock()
+	if changed {
+		p.emit(contract.SignalInventory)
+	}
+	return inv, nil
+}
+
+func kind(devices []contract.Device) contract.MachineKind {
+	k := contract.MachineKind{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platforms: []string{"cpu"}, MemoryLayout: "discrete"}
+	for _, d := range devices {
+		if !slices.Contains(k.Platforms, d.Platform) {
+			k.Platforms = append(k.Platforms, d.Platform)
+		}
+		if d.Unified {
+			k.MemoryLayout = "unified"
+		}
+	}
+	return k
+}
+
+// fingerprint changes with hardware, drivers or the OS release; a change
+// resets the machine's setup estimates.
+func fingerprint(inv contract.Inventory, osVer string) string {
+	h := sha256.New()
+	fmt.Fprintln(h, goruntime.GOOS, goruntime.GOARCH, osVer, inv.LogicalCPUs, inv.RAMBytes, inv.Chassis)
+	for _, d := range inv.Devices {
+		fmt.Fprintln(h, d.ID, d.Platform, d.Identity, d.Fingerprint, d.MemoryBytes, d.Unified)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// Sample takes one live reading of the machine and its attempts.
+func (p *local) Sample(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+	s, err := p.Memory(ctx, attempts)
+	if err != nil {
+		return s, err
+	}
+	busy, all, err := readCPU()
+	if err != nil {
+		return s, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inv := *p.inv // Memory read it
+	pres := presence(p.cfg, inv.Chassis)
+	interval := s.At.Sub(p.lastAt)
+	if p.lastAt.IsZero() {
+		interval = 0
+	}
+	p.lastAt = s.At
+	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
+	s.Disk = volumes([]string{p.cfg.StateRoot, p.cfg.CacheRoot})
+
+	o := ownerSignals()
+	s.Owner = pres
+	s.Owner.OnExternal, s.Owner.Cool = o.ac, o.cool
+	if pres.Personal {
+		s.Owner.OwnerHere = p.ownerHere(o.idle, interval)
+		s.Owner.Pause = p.owner.usual()
+	}
+	return s, nil
+}
+
+// Memory reads the attempts' paired footprints and the raw pool readings.
+func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contract.Sample, error) {
+	p.mu.Lock()
+	inv := p.inv
+	p.mu.Unlock()
+	if inv == nil {
+		i, err := p.Inventory(ctx)
+		if err != nil {
+			return contract.Sample{}, err
+		}
+		inv = &i
+	}
+	s := contract.Sample{Attempts: runtime.Readings(ctx, attempts)}
+	if total, avail, err := hostMemory(); err == nil {
+		capacity := total
+		if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
+			capacity = uint64(p.cfg.SliceGB * (1 << 30))
+		}
+		s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: capacity, FreeBytes: avail,
+			ReserveBytes: uint64(p.cfg.ReserveGB * (1 << 30)), Pressure: p.pressure.read()})
+	}
+	s.At = time.Now()
+	// A missing reading is different from a measured zero. Omit the pool
+	// until the driver answers or a refreshed inventory marks its fault.
+	free, err := deviceFree(ctx, inv.Devices)
+	if err != nil {
+		p.emit(contract.SignalInventory)
+	}
+	for _, d := range inv.Devices {
+		if bytes, ok := free[d.ID]; ok && !d.Unified && d.Fault == "" {
+			s.Pools = append(s.Pools, contract.Pool{Name: d.ID, CapacityBytes: d.MemoryBytes, FreeBytes: bytes})
+		}
+	}
+	return s, nil
+}
+
+// presence is the machine's kind and the owner's switch (MY-65, MY-72). A
+// personal machine's switch is its worker itself: the menu-bar app's On
+// starts the worker's launch agent and Off runs myce leave --now, so a
+// running worker is a machine switched On, which lends fully.
+func presence(cfg contract.NodeConfig, chassis string) contract.OwnerPresence {
+	return contract.OwnerPresence{Personal: cfg.Personal || chassis == "laptop", LendingOn: true}
+}
+
+type cpuTicks struct{ busy, total uint64 }
+
+// cpuMeter turns cumulative tick counters into the idle fraction of the
+// latest measured interval.
+type cpuMeter struct {
+	base cpuTicks // the reading the next interval is measured from
+	last float64  // idle fraction of the last measured interval
+}
+
+// idle folds in a reading. Counters that haven't advanced since the base
+// measured no interval: the base stays, so the next reading spans the whole
+// gap, and the last measured fraction stands. Counters that went backwards
+// (a reset) start a new base.
+func (m *cpuMeter) idle(now cpuTicks) float64 {
+	switch {
+	case m.base.total == 0 || now.total < m.base.total || now.busy < m.base.busy:
+		m.base = now
+	case now.total > m.base.total:
+		m.last = 1 - float64(now.busy-m.base.busy)/float64(now.total-m.base.total)
+		m.base = now
+	}
+	return m.last
+}
+
+// watch is the probe's own loop for what must not wait for the worker's
+// next sample: the owner's return on a personal machine (MY-65 freezes
+// within a second) and the machine waking. Sleep notices arrive from the
+// platform as they happen.
+func (p *local) watch() {
+	sleepSoon := sleepNotices()
+	awake, asleep := clocks()
+	period := watchPeriod
+	for {
+		select {
+		case <-sleepSoon:
+			p.emit(contract.SignalSleepSoon)
+		case <-time.After(period):
+		}
+		a, s := clocks()
+		if (s-asleep)-(a-awake) > period {
+			p.emit(contract.SignalWoke)
+		}
+		awake, asleep = a, s
+		p.mu.Lock()
+		inv := p.inv
+		p.mu.Unlock()
+		if inv == nil || !presence(p.cfg, inv.Chassis).Personal {
+			continue
+		}
+		o := ownerSignals()
+		p.mu.Lock()
+		was := p.here
+		here := p.ownerHere(o.idle, period)
+		p.mu.Unlock()
+		if here && !was {
+			p.emit(contract.SignalOwnerReturned)
+		} else if !here && was {
+			p.emit(contract.SignalOwnerAway)
+		}
+	}
+}
+
+// watchPeriod is how often the owner's input and the clocks are read: under
+// MY-65's one second to freeze, with input idle time cheap to read.
+const watchPeriod = 250 * time.Millisecond
+
+// ownerHere decides presence from input idle time against the owner's usual
+// pause. Callers hold mu.
+func (p *local) ownerHere(idle time.Duration, resolution time.Duration) bool {
+	if idle < 0 {
+		return p.here // unknown reading: no change
+	}
+	p.owner.observe(idle, resolution)
+	p.here = idle < max(resolution, p.owner.usual())
+	return p.here
+}
+
+// pauses learns the owner's usual pause between bursts of input: each time
+// input resumes, the idle time it ended is one pause. The usual pause is the
+// 90th percentile of the last 64.
+type pauses struct {
+	lastIdle time.Duration
+	seen     []time.Duration
+}
+
+const pauseWindow = 64
+
+func (p *pauses) observe(idle, resolution time.Duration) {
+	if idle < p.lastIdle && p.lastIdle > resolution {
+		p.seen = append(p.seen, p.lastIdle)
+		if len(p.seen) > pauseWindow {
+			p.seen = p.seen[1:]
+		}
+	}
+	p.lastIdle = idle
+}
+
+func (p *pauses) usual() time.Duration {
+	if len(p.seen) == 0 {
+		return 0
+	}
+	s := slices.Clone(p.seen)
+	slices.Sort(s)
+	return s[len(s)*9/10]
+}

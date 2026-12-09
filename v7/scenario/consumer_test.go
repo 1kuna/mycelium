@@ -1,0 +1,392 @@
+package scenario
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"mycelium/v7/api"
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+// Submission identity (spec §2.2): a keyed repeat returns the same job, even
+// a finished one, and never reruns it; a different spec under the key is a
+// conflict. A job states no sizes and still runs.
+func TestSubmit(t *testing.T) {
+	t.Run("without sizes", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		j := f.submit(command("plain"))
+		f.until("it starts", f.machine("cpu-a").runsAny(j.ID))
+	})
+	t.Run("keyed repeat returns the queued job", func(t *testing.T) {
+		f := newFleet(t)
+		a, b := f.submit(keyed(command("k"), "k-1")), f.submit(keyed(command("k"), "k-1"))
+		if a.ID != b.ID {
+			t.Fatalf("repeat made %s, want %s", b.ID, a.ID)
+		}
+	})
+	t.Run("keyed repeat returns the finished job and never reruns it", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		j := f.submit(keyed(command("k"), "k-2"))
+		f.until("it starts", m.runsAny(j.ID))
+		if err := m.exit(j.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("it succeeds", f.is(j.ID, contract.StateSucceeded))
+		again := f.submit(keyed(command("k"), "k-2"))
+		f.step()
+		if again.ID != j.ID || again.State != contract.StateSucceeded || m.starts != 1 {
+			t.Fatalf("repeat %s %s, starts %d", again.ID, again.State, m.starts)
+		}
+	})
+	t.Run("a changed command under the key is a conflict", func(t *testing.T) {
+		f := newFleet(t)
+		f.submit(keyed(command("k"), "k-3"))
+		_, err := f.c.Submit(f.ctx, keyed(command("k", "--other"), "k-3"), "")
+		if code(err) != contract.CodeSubmissionConflict {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("a keyed repeat wins over validation", func(t *testing.T) {
+		f := newFleet(t)
+		j := f.submit(keyed(resumable(command("r")), "k-4"))
+		again := resumable(command("r"))
+		again.SubmissionKey = "k-4"
+		if got := f.submit(again); got.ID != j.ID {
+			t.Fatalf("repeat %s", got.ID)
+		}
+	})
+}
+
+// History (spec §2.8, §3.7): `myce status JOB --history` prints the job's
+// ledger, read exactly as the CLI reads it.
+func TestHistory(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	j := f.submit(command("traced"))
+	f.until("it starts", m.runsAny(j.ID))
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.until("it succeeds", f.is(j.ID, contract.StateSucceeded))
+	page := func(query string) contract.LedgerPage {
+		t.Helper()
+		var p contract.LedgerPage
+		if err := f.c.Call(f.ctx, http.MethodGet, client.JobPath(j.ID, "/ledger"+query), nil, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	all := page("")
+	var states []string
+	for _, e := range all.Entries {
+		states = append(states, e.State)
+		if e.State == string(contract.StateRunning) && (e.Machine != "cpu-a" || e.Attempt != 1) {
+			t.Fatalf("running entry %+v", e)
+		}
+	}
+	if !slices.Contains(states, string(contract.StateQueued)) || !slices.Contains(states, string(contract.StateRunning)) ||
+		states[len(states)-1] != string(contract.StateSucceeded) || all.HighWater != all.Entries[len(all.Entries)-1].Sequence {
+		t.Fatalf("ledger %+v", all)
+	}
+	// Paging to a fixed high water walks the same entries.
+	first := page("?limit=1")
+	rest := page(fmt.Sprintf("?after=%d&high_water=%d", first.Next, first.HighWater))
+	if len(first.Entries) != 1 || first.HighWater != all.HighWater || len(rest.Entries) != len(all.Entries)-1 {
+		t.Fatalf("pages %+v then %+v", first, rest)
+	}
+}
+
+// Run anywhere (spec §2.2, §2.4): a job states needs, not hosts.
+func TestRunAnywhere(t *testing.T) {
+	t.Run("an accelerator job with platform any runs on whatever card there is", func(t *testing.T) {
+		for _, k := range []kind{smallGPU, macGPU} {
+			f := newFleet(t, k)
+			s := command("portable")
+			s.Needs.Platform = contract.Platform{Any: true}
+			s.Needs.MemoryGB = 4
+			j := f.submit(s)
+			f.until("it starts on "+k.name, f.machine(k.name+"-a").runsAny(j.ID))
+		}
+	})
+	t.Run("CPU work runs on an accelerator host when that is the only machine", func(t *testing.T) {
+		f := newFleet(t, smallGPU)
+		j := f.submit(command("cpu-work"))
+		f.until("it starts", f.machine("small-gpu-a").runsAny(j.ID))
+	})
+	t.Run("a software target picks a machine of that OS", func(t *testing.T) {
+		f := newFleet(t, cpuBox, macGPU)
+		s := command("mac-only")
+		s.Targets = []contract.ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "cpu"}}
+		j := f.submit(s)
+		f.until("it starts on the mac", f.machine("mac-b").runsAny(j.ID))
+		if f.machine("cpu-a").runs(j.ID) {
+			t.Fatal("ran on linux")
+		}
+	})
+	t.Run("a hard device memory floor skips the smaller card", func(t *testing.T) {
+		f := newFleet(t, smallGPU, largeGPU)
+		s := gpu("big", 4)
+		s.Needs.MinDeviceMemoryGB = 40
+		j := f.submit(s)
+		f.until("it starts on the large card", f.machine("large-gpu-b").runsAny(j.ID))
+	})
+	t.Run("a job naming a tool runs where a worker reports it, and check-ins carry only named tools", func(t *testing.T) {
+		f := newFleet(t, cpuBox, cpuBox)
+		a, b := f.machine("cpu-a"), f.machine("cpu-b")
+		a.path, b.path = []string{"git", "sh"}, []string{"ffmpeg", "git", "sh"}
+		s := command("encode")
+		s.Needs.Tools = []string{"ffmpeg"}
+		j := f.submit(s)
+		f.until("it starts where ffmpeg is", b.runsAny(j.ID))
+		if a.starts != 0 || !slices.Equal(b.tools, []string{"ffmpeg"}) || len(a.tools) != 0 {
+			t.Fatalf("starts a=%d, reported a=%v b=%v", a.starts, a.tools, b.tools)
+		}
+	})
+	t.Run("a job no machine can run waits as cant_run_anywhere, then starts when one joins", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		j := f.submit(gpu("needs-cuda", 4))
+		f.step()
+		if r := f.reason(j.ID); r != contract.ReasonCantRunAnywhere {
+			t.Fatalf("reason %q", r)
+		}
+		g := f.join(smallGPU, "late-gpu")
+		f.until("it starts on the new machine", g.runsAny(j.ID))
+	})
+}
+
+// Waiting (spec §3.1 myce wait, §3.2 POST /api/wait).
+func TestWait(t *testing.T) {
+	t.Run("wait sees running and the accepted completion", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		j := f.submit(command("w"))
+		f.until("running", m.runsAny(j.ID))
+		if st := f.state(j.ID); st != contract.StateRunning {
+			t.Fatalf("held by its machine but %s", st)
+		}
+		if err := m.exit(j.ID, 0, map[string]string{"r.txt": "done"}); err != nil {
+			t.Fatal(err)
+		}
+		reply, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: f.job(j.ID).Revision - 1}, Seconds: 1})
+		if err != nil || len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateSucceeded {
+			t.Fatalf("wait %+v %v", reply, err)
+		}
+	})
+	t.Run("a batch wait reports each outcome", func(t *testing.T) {
+		f := newFleet(t, cpuBox, cpuBox)
+		ok, bad := f.submit(command("ok")), f.submit(command("bad"))
+		held := func(id string) bool { return f.machine("cpu-a").runs(id) || f.machine("cpu-b").runs(id) }
+		f.until("both run", func() bool { return held(ok.ID) && held(bad.ID) })
+		for _, m := range f.m {
+			if m.runs(ok.ID) {
+				if err := m.exit(ok.ID, 0, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if m.runs(bad.ID) {
+				if err := m.exit(bad.ID, 3, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		reply, err := f.c.Wait(f.ctx, contract.WaitRequest{IDs: []string{ok.ID, bad.ID}})
+		if err != nil || reply.Jobs[0].State != contract.StateSucceeded || reply.Jobs[1].State != contract.StateFailed {
+			t.Fatalf("wait %+v %v", reply, err)
+		}
+		if j := f.job(bad.ID); j.ExitCode == nil || *j.ExitCode != 3 {
+			t.Fatalf("exit code %v", j.ExitCode)
+		}
+	})
+}
+
+// Results (spec §3.4): only the accepted attempt's verified outputs.
+func TestResults(t *testing.T) {
+	t.Run("every declared file downloads verified, empty files too", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		s := command("out")
+		s.Outputs = map[string]string{"a.txt": "a.txt", "empty": "empty"}
+		j := f.submit(s)
+		f.until("running", m.runsAny(j.ID))
+		m.exit(j.ID, 0, map[string]string{"a.txt": "alpha", "empty": ""})
+		done := f.job(j.ID)
+		for name, want := range map[string]string{"a.txt": "alpha", "empty": ""} {
+			if got, err := f.fetch(done.OutputRefs[name]); err != nil || got != want {
+				t.Fatalf("%s: %q %v", name, got, err)
+			}
+		}
+	})
+	t.Run("nothing is a result before acceptance", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		j := f.submit(command("slow"))
+		f.until("running", f.machine("cpu-a").runsAny(j.ID))
+		if got := f.job(j.ID); len(got.OutputRefs) != 0 {
+			t.Fatalf("outputs before acceptance %v", got.OutputRefs)
+		}
+	})
+	t.Run("a result naming bytes the store lacks is refused", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		j := f.submit(command("liar"))
+		f.until("running", m.runsAny(j.ID))
+		a := m.attempt(j.ID)
+		zero := 0
+		err := f.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Success: true, ExitCode: &zero,
+			Outcome: contract.OutcomeAccepted, Released: true, Outputs: contract.FileManifest{"r": refOf("never uploaded")}})
+		if code(err) != contract.CodeArtifactUnknown || f.state(j.ID) == contract.StateSucceeded {
+			t.Fatalf("got %v, state %s", err, f.state(j.ID))
+		}
+	})
+	t.Run("files expire after retention", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		s := command("old")
+		s.Outputs = map[string]string{"r": "r"}
+		j := f.submit(s)
+		f.until("running", m.runsAny(j.ID))
+		m.exit(j.ID, 0, map[string]string{"r": "result"})
+		f.clock.Advance(73 * time.Hour)
+		f.tick()
+		if got := f.job(j.ID); !got.FilesExpired {
+			t.Fatal("files not expired after 73 h")
+		}
+	})
+}
+
+// Cancellation (spec §2.2) is idempotent and confirms exact release.
+func TestCancel(t *testing.T) {
+	t.Run("a queued job will not run and needs no release", func(t *testing.T) {
+		f := newFleet(t)
+		j := f.submit(command("c"))
+		c, err := f.c.Cancel(f.ctx, j.ID)
+		if err != nil || !c.WillNotRun || c.Release == nil || *c.Release != "not_applicable" {
+			t.Fatalf("cancel %+v %v", c, err)
+		}
+		if again, _ := f.c.Cancel(f.ctx, j.ID); !again.WillNotRun {
+			t.Fatal("a repeated cancel changed its answer")
+		}
+	})
+	t.Run("an unseen key is reserved as cancelled", func(t *testing.T) {
+		f := newFleet(t)
+		c, err := f.c.CancelKey(f.ctx, "proj", "later")
+		if err != nil || !c.WillNotRun {
+			t.Fatalf("%+v %v", c, err)
+		}
+		if j := f.submit(keyed(command("x"), "later")); j.State != contract.StateCancelled {
+			t.Fatalf("submit under a cancelled key: %s", j.State)
+		}
+	})
+	t.Run("a running attempt stays pending until exact release, and its result is refused", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		m := f.machine("cpu-a")
+		j := f.submit(command("long"))
+		f.until("running", m.runsAny(j.ID))
+		c, _ := f.c.Cancel(f.ctx, j.ID)
+		if !c.WillNotRun || c.Release == nil || *c.Release != "pending" {
+			t.Fatalf("cancel %+v", c)
+		}
+		f.until("the stop reaches the machine", func() bool { return m.stopped(j.ID) != nil })
+		f.clock.Advance(time.Hour)
+		f.tick()
+		if c, _ := f.c.Cancel(f.ctx, j.ID); *c.Release != "pending" {
+			t.Fatal("release confirmed by elapsed time")
+		}
+		m.exit(j.ID, 143, nil)
+		f.until("release confirmed", func() bool { c, _ := f.c.Cancel(f.ctx, j.ID); return *c.Release == "confirmed" })
+		if f.state(j.ID) != contract.StateCancelled {
+			t.Fatalf("state %s", f.state(j.ID))
+		}
+	})
+	t.Run("a paused job keeps its ID through resume", func(t *testing.T) {
+		f := newFleet(t)
+		j := f.submit(command("p"))
+		p, err := f.pause(j.ID, contract.PauseJobRequest{Reason: "later"})
+		if err != nil || p.State != contract.StatePaused {
+			t.Fatalf("pause %+v %v", p, err)
+		}
+		r, err := f.resume(j.ID, p.PauseRevision)
+		if err != nil || r.ID != j.ID || r.State != contract.StateQueued {
+			t.Fatalf("resume %+v %v", r, err)
+		}
+	})
+}
+
+// Completion webhooks (spec §3.2) come from the queue's own retained view:
+// a finished job has left the live set, and its --notify receiver still
+// gets exactly one delivery, also when the queue restarts afterwards.
+func TestCompletionWebhook(t *testing.T) {
+	f := newFleet(t, cpuBox)
+	m := f.machine("cpu-a")
+	var mu sync.Mutex
+	var got []map[string]any
+	rcv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		mu.Lock()
+		got = append(got, e)
+		mu.Unlock()
+	}))
+	defer rcv.Close()
+	deliveries := func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]map[string]any(nil), got...)
+	}
+	deliver := func() (stop func()) {
+		ctx, cancel := context.WithCancel(f.ctx)
+		done := make(chan error, 1)
+		go func() { done <- api.Deliver(ctx, f.node.Queue, "", []string{"127.0.0.0/8"}, f.clock) }()
+		return func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("deliver: %v", err)
+			}
+		}
+	}
+	if err := f.node.Queue.SetReceiver(f.ctx, "proj", "agent", contract.Receiver{URL: rcv.URL + "/hook"}); err != nil {
+		t.Fatal(err)
+	}
+	stop := deliver()
+	s := keyed(command("notified"), "hook-1")
+	s.Project = "proj"
+	j, err := f.c.Submit(f.ctx, s, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.until("it runs", m.runsAny(j.ID))
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the webhook", func() bool { return len(deliveries()) == 1 })
+	stop()
+
+	f.restart()
+	stop = deliver()
+	f.wait(5 * time.Second)
+	time.Sleep(50 * time.Millisecond) // a redelivery would be one event away
+	stop()
+	d := deliveries()
+	if len(d) != 1 || d[0]["delivery_id"] != "job-completion/"+j.ID || d[0]["status"] != "succeeded" || d[0]["key"] != "hook-1" {
+		t.Fatalf("deliveries %v", d)
+	}
+}
+
+// waitFor polls cond in real time, for work the queue does on its own
+// goroutines.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}

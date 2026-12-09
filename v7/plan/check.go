@@ -1,0 +1,247 @@
+package plan
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+
+	"mycelium/v7/contract"
+)
+
+// Check verifies a plan against its snapshot and returns every broken
+// invariant (spec §2.4, P2 acceptance):
+//
+//   - every non-running, non-terminal job has one valid reason, and
+//     cant_run_anywhere only when every machine rules the job out;
+//   - no start overcommits a pool by R1, its cores, or its cards, and a
+//     start shares a card with a live attempt or an earlier start only where
+//     contract.SharesDevice lets the worker launch it;
+//   - replayed in rank order, every start is admissible when its turn comes
+//     (room, fences, blocks), and no waiting job could have started then
+//     unless it waits for a clearly faster route or its project's limit, so
+//     no lower-ranked start takes room a higher-ranked job can use (MY-70);
+//   - a job with no history starts on the tie order's first route;
+//   - production is never stopped for non-production;
+//   - the fences are the heads' rooms and the idle slots are listed and
+//     classified.
+func Check(s contract.Snapshot, pl contract.Plan) []error {
+	var errs []error
+	fail := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	checkRoom(s, pl, fail)
+	p := newPass(&s)
+	if !slices.Equal(p.out.Ranked, pl.Ranked) {
+		fail("ranked order %v, want %v", pl.Ranked, p.out.Ranked)
+	}
+	for _, jv := range s.Jobs {
+		r, ok := pl.Reasons[jv.ID]
+		switch {
+		case jv.State.Terminal() || jv.State == contract.StateRunning && jv.Running != nil:
+		case !ok:
+			fail("job %s (%s) has no reason", jv.ID, jv.State)
+		default:
+			if err := r.Validate(); err != nil {
+				fail("job %s: %v", jv.ID, err)
+			}
+		}
+	}
+	holders := map[contract.AttemptRef]*holder{}
+	for _, m := range p.machines {
+		for _, h := range m.holders {
+			holders[h.a.Ref] = h
+		}
+	}
+	stopsFor := map[string][]*holder{}
+	for _, st := range pl.Stops {
+		h := holders[st.Ref]
+		if h == nil {
+			fail("stop of %v names no running attempt", st.Ref)
+			continue
+		}
+		if f := p.jobs[st.For]; f != nil && h.a.Class == "production" && f.v.Class != "production" {
+			fail("production attempt %v stopped for non-production %s", st.Ref, st.For)
+		}
+		if st.For == "" {
+			h.stopping = true
+		} else {
+			stopsFor[st.For] = append(stopsFor[st.For], h)
+		}
+	}
+	starts := map[string]contract.Start{}
+	for _, st := range pl.Starts {
+		if _, dup := starts[st.Job]; dup {
+			fail("job %s started twice", st.Job)
+		}
+		starts[st.Job] = st
+	}
+	fences := map[string][]contract.Fence{}
+	for _, f := range pl.Fences {
+		fences[f.Head] = append(fences[f.Head], f)
+	}
+	p.countOpenings()
+	for _, j := range p.order {
+		p.replay(j, pl, starts, stopsFor[j.v.ID], fences[j.v.ID], fail)
+	}
+	p.out.Reasons = maps.Clone(pl.Reasons)
+	if want := p.idle(p.advise()); !slices.Equal(want, pl.Idle) {
+		fail("idle slots %v, want %v", pl.Idle, want)
+	}
+	return errs
+}
+
+func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start, stops []*holder, fences []contract.Fence, fail func(string, ...any)) {
+	id := j.v.ID
+	if j.only != nil {
+		j.only.openings--
+		j.only = nil
+	}
+	for _, h := range stops {
+		h.stopping = true
+	}
+	st, started := starts[id]
+	if j.v.Reason != nil || !j.v.Ready {
+		if started {
+			fail("job %s started though it is not ready", id)
+		}
+		return
+	}
+	routes := p.routes(j)
+	rsn := pl.Reasons[id]
+	if _, all := ruledEverywhere(routes); all != (rsn.Code == contract.ReasonCantRunAnywhere) && !started {
+		fail("job %s: cant_run_anywhere is %v but every machine ruling it out is %v", id, rsn.Code == contract.ReasonCantRunAnywhere, all)
+	}
+	p.blockedHere(j, routes)
+	open := gateShared(routes)
+	if started {
+		var r *route
+		for _, x := range open {
+			if x.m.v.ID == st.Machine && x.vi == st.Variant {
+				r = x
+			}
+		}
+		if r == nil || !r.startable() {
+			fail("start of %s on %s is not admissible at its rank", id, st.Machine)
+			return
+		}
+		if !slices.Equal(r.devices, st.Devices) || st.Whole != r.wholeDev {
+			fail("start of %s uses devices %v (whole %t), want %v (whole %t)", id, st.Devices, st.Whole, r.devices, r.wholeDev)
+		}
+		for pool, bytes := range r.need(r.devices) {
+			if st.Expected[pool] != uint64(bytes) {
+				fail("start of %s charges %d on %s, want %d", id, st.Expected[pool], pool, bytes)
+			}
+		}
+		if noHistory(open) {
+			var first *route
+			for _, x := range open {
+				if x.startable() && (first == nil || p.tie(x, first) < 0) {
+					first = x
+				}
+			}
+			if first != r {
+				fail("job %s has no history but starts on %s/%d, not the tie order's %s/%d", id, r.m.v.ID, r.vi, first.m.v.ID, first.vi)
+			}
+		}
+		p.take(j, r, st.Devices)
+		return
+	}
+	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
+		for _, r := range open {
+			if r.startable() {
+				fail("job %s waits as %s though it could start on %s", id, rsn.Code, r.m.v.ID)
+				break
+			}
+		}
+	}
+	if len(fences) > 0 {
+		p.refence(j, open, rsn, fences, fail)
+	}
+}
+
+// refence rebuilds a head's fence from its route so later starts in the
+// replay meet the same room the planner kept.
+func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contract.Fence, fail func(string, ...any)) {
+	m := p.byID[want[0].Machine]
+	for _, r := range open {
+		if m == nil || r.m != m {
+			continue
+		}
+		until, known, g := r.start, r.known, endedBy(r.start)
+		switch {
+		case rsn.Code == contract.ReasonReleasing:
+			g = func(h *holder) bool { return h.stopping }
+			r.devices, _ = m.fit(r, g)
+			until, known = want[0].Until, false
+		case !r.known:
+			until, g = p.soon(m), m.awaited(r)
+		}
+		f := m.fenceFor(r, until, known, g)
+		if slices.Equal(outFences(m, f), want) {
+			m.fences = append(m.fences, f)
+			return
+		}
+	}
+	fail("fence of %s on %s matches none of its routes", j.v.ID, want[0].Machine)
+}
+
+func noHistory(rs []*route) bool {
+	for _, r := range rs {
+		if r.est.Duration != contract.Unknown || r.est.Success != 1 || r.est.Setup != 0 && r.est.Setup != contract.Unknown {
+			return false
+		}
+	}
+	return true
+}
+
+// checkRoom replays every start on fresh room with plain arithmetic: R1 on
+// every pool, cores, and real live cards on an open machine.
+func checkRoom(s contract.Snapshot, pl contract.Plan, fail func(string, ...any)) {
+	p := newPass(&s)
+	started := map[string][]contract.Start{}
+	for _, st := range pl.Starts {
+		m := p.byID[st.Machine]
+		if m == nil {
+			fail("start of %s on unknown machine %s", st.Job, st.Machine)
+			continue
+		}
+		if m.block != nil {
+			fail("start of %s on %s, which is withheld (%s)", st.Job, st.Machine, m.block.Code)
+		}
+		if _, ok := st.Expected["ram"]; !ok {
+			fail("start of %s reserves no RAM", st.Job)
+		}
+		for name, e := range st.Expected {
+			pool := m.pools[name]
+			if pool == nil {
+				fail("start of %s reserves unknown pool %s on %s", st.Job, name, st.Machine)
+				continue
+			}
+			if name != "ram" && st.Whole {
+				if int64(e) != pool.ceil {
+					fail("start of %s reserves %d on whole card %s of capacity %d", st.Job, e, name, pool.ceil)
+				}
+			} else if pool.slack < int64(e) {
+				fail("start of %s overcommits %s on %s: E %d over S %d", st.Job, name, st.Machine, e, pool.slack)
+			}
+			pool.slack -= int64(e)
+		}
+		if m.cpu -= st.Cores; m.cpu < -1e-9 {
+			fail("start of %s overcommits cores on %s", st.Job, st.Machine)
+		}
+		for _, id := range st.Devices {
+			if !slices.ContainsFunc(m.devices, func(d *device) bool { return d.d.ID == id && d.off == "" }) {
+				fail("start of %s uses card %s, not a live card of %s", st.Job, id, st.Machine)
+			}
+			for _, h := range m.holders {
+				if slices.Contains(h.devices, id) && !contract.SharesDevice(h.wholeDev, st.Whole) {
+					fail("start of %s shares card %s on %s with %v, which the worker refuses", st.Job, id, st.Machine, h.a.Ref)
+				}
+			}
+			for _, o := range started[st.Machine] {
+				if slices.Contains(o.Devices, id) && !contract.SharesDevice(o.Whole, st.Whole) {
+					fail("start of %s shares card %s on %s with the start of %s, which the worker refuses", st.Job, id, st.Machine, o.Job)
+				}
+			}
+		}
+		started[st.Machine] = append(started[st.Machine], st)
+	}
+}

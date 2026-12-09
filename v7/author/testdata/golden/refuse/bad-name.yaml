@@ -1,0 +1,4 @@
+project: p
+entries:
+  E:
+    run: {command: [true]}

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/FileStoreStatus",
+  "$defs": {
+    "FileStoreStatus": {
+      "properties": {
+        "store": {
+          "type": "string"
+        },
+        "used_bytes": {
+          "type": "integer"
+        },
+        "open_upload_bytes": {
+          "type": "integer"
+        },
+        "free_bytes": {
+          "type": "integer"
+        },
+        "limit_bytes": {
+          "type": "integer"
+        },
+        "production_reserve_bytes": {
+          "type": "integer"
+        },
+        "disk_free_bytes": {
+          "type": "integer"
+        },
+        "floor_bytes": {
+          "type": "integer"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "required": [
+        "store",
+        "used_bytes",
+        "open_upload_bytes",
+        "free_bytes",
+        "limit_bytes",
+        "production_reserve_bytes",
+        "disk_free_bytes",
+        "floor_bytes"
+      ]
+    }
+  }
+}

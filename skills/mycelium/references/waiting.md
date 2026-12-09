@@ -1,106 +1,108 @@
 # Waiting
 
-Detail for "Wait" and "Status and holds" in [the guide](../SKILL.md#4-wait).
+Detail for "Wait" and "Read why a job waits or stopped" in [the guide](../SKILL.md#6-read-why-a-job-waits-or-stopped).
 A field your queue doesn't return is unknown, not false.
 
 ## Wait
 
 The [bound orchestrator thread](../t3-binding.md) gets one completion wake
-per submitted job. For a job with pieces, only the parent wakes the thread
-after its pieces settle. Individual pieces and intermediate attempts never
-wake the thread.
-A `notify_retrying` or `notify_failed` finding means the receiver isn't
-taking deliveries; its action says how to re-register it.
-For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs. Python uses `client.wait(id)`
-or `client.wait_many([...])`. `--timeout` and interrupts stop watching only;
-the job keeps running.
-
-- **Stalled job:** `stall.kind: stalled` means its signals went quiet. The job
-  keeps running; you decide.
-- **Stalled queue call:** calls have no fixed timeout. One fails with
-  `queue_stalled` only when the queue stops making progress. Read status once,
-  then repeat: reads are safe, and submission is safe with the same key. Honor
-  `Retry-After` on 429.
-After a completion event, fetch and check accepted outputs.
+per submitted job; a job with pieces wakes it once, after its pieces settle.
+For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs, and
+Python uses `client.wait(id)` or `client.wait_many([...])`. `--timeout` and
+interrupts stop watching only; the job keeps running. Queue calls have no
+fixed timeout: one fails with `queue_stalled` only when the queue stops making
+progress. Then read status once and repeat the call; reads are safe, and
+submission is safe with the same key. Honor `Retry-After` on 429.
 
 ## Holds
 
-A queued job's reason comes from the queue's current fleet plan, the same
-plan that makes offers. Status, `myce wait`, the web page and history print
-the same reason and `hold.next`. `freshness.plan_age_seconds` is the plan's
-age. A job newer than the plan reads `not yet planned`. `refresh in progress`
-means the plan was being recomputed when you read; read again. Follow
-`hold.next`.
-Compact status shows an active startup window alongside the placement reason.
-When a failed job carries a `finding`, its `action` gives the next step.
-`hold.detail` can include the measured requirement, a policy fence or a retry
-time. Use `myce spec check --resolve FILE` to check compatibility before changing a submission.
+A waiting job has exactly one reason from the queue's current plan, shown as
+`hold` in `myce status JOB_ID --json`. `hold.owner` says who clears it and
+`hold.next` is their next action. When Mycelium owns the wait, `hold.by` is
+when it expects to clear it, and a wait past `by` is Mycelium's defect.
+`hold.detail` can name the measured requirement or the job it waits behind.
+`variant_advice` sits beside the hold whenever an authoring change would let
+idle machines take the job.
 
-| Kind | Meaning and next step |
-| --- | --- |
-| `waiting_for_worker` | Starting soon. Wait for an eligible check-in or an outstanding release. |
-| `waiting_for_room` | Waiting for RAM, card memory, cores, or a slot. Keep the same job and key while room becomes available. |
-| `unprepared` | Preparing. Give the worker time to finish preparing software. |
-| `upstream` | Waiting on upstream. Check the producer's status and published output. |
-| `paused` | Paused by you. Resume the job when ready or wait for the pause to expire. |
-| `needs_you` | Review the input, requirements or policy detail. |
-| `needs_owner` | Send the job ID, attempt and reason to the host owner. |
-| `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce spec check --resolve FILE`. |
+| Kind | Owner | Meaning and next step |
+| --- | --- | --- |
+| `starting` | mycelium | Placed; the launch is in flight. Wait. |
+| `preparing` | mycelium | Staging inputs, building the environment or running its check. Wait. |
+| `waiting_for_room` | mycelium | First in line for RAM, card memory or cores; the room is kept for it. |
+| `behind_higher` | mycelium | A higher-ranked job needs the same room first. |
+| `faster_elsewhere` | mycelium | A faster route is expected to finish it sooner than a free slower one. |
+| `releasing` | mycelium | A stopped attempt is releasing its machine. |
+| `machine_silent` | mycelium | The only fitting machines missed check-ins; the job requeues if they're lost. |
+| `retrying` | mycelium | Requeued after an attempt ended; the next plan places it. |
+| `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
+| `paused` | you | Resume it when ready, or wait for the pause to expire. |
+| `needs_you` | you | Fix what `hold.detail` names (a save, input, lock or recipe), then `myce resume`. |
+| `cant_run_anywhere` | you | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
+| `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
+| `owner_busy` | machine owner | The owner's machine isn't lent, or the owner's use leaves no room. |
+| `project_limit` | policy owner | The project's limit or the fan-out's `max_concurrency` is reached. |
+| `storage_unavailable` | operator | A declared NAS root is unreachable. Tell the operator. |
 
-During a rolling upgrade, `worker_capability_pending` means an eligible worker
-must report support for a required capability. Keep the same job and key.
+Keep the same job and key through every hold. Send holds owned by someone
+else to that owner with the job ID, attempt and kind.
 
-Keep the same key and let the owner decide shared budget changes.
+## Why an attempt ended
 
-For upload, cache, disk or stop evidence, see
-[status](https://github.com/1kuna/mycelium/blob/main/docs/status.md). A
-`startup_device_oom` records a startup failure on the selected accelerator.
-Mycelium requeues the same job and tries another eligible host when it can.
+`execution_cause` names the operation, class and `code`, and `reason` says
+what happened in words.
+
+- **Memory stop** (`memory_over_expected`): the attempt went over its
+  reservation while the machine's RAM was at its reserve. The job moves with
+  the same ID, spends no retry and requeues with double the reservation.
+  When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
+  working set. Card memory never triggers a stop; an allocation past a card
+  fails inside your program.
+- **Refused launch** (a device, staging or environment build failure): the
+  attempt counts as the machine's fault and the job runs again with no waiting
+  period. `myce logs JOB_ID` shows the build output, then
+  `mycelium: launch refused (CODE): ERROR`.
+- **Your command's exit:** `exit_code`, and any `keep_on_failure` files
+  ([results](results.md#keep-files-on-failure)).
 
 ## Classes and preemption
 
 | Class | Use |
 | --- | --- |
-| `production` | Work a person or customer waits on, as your project defines it. Explicit targets, on machine kinds with accepted output parity (MY-19, MY-51). |
+| `production` | Work a person or customer waits on. Explicit targets, on machine kinds with accepted output parity (MY-19, MY-51). |
 | `deadline` | A real owner-set date: `--class deadline --deadline RFC3339`. |
 | `experiment` | The default: research, previews, sweeps. |
-| `ci`, `test` | Builds and test suites; may use shared interactive hosts as a last resort. |
+| `ci`, `test` | Builds and test suites. |
 | `batch`, `rollout`, `eval` | Bulk work for dedicated machines. |
 
-Free capacity is used first. A higher tier can stop lower-tier work, which is
-requeued without a loss charge; resumable work saves first and loses little,
-other work starts over, so make long experiments resumable. Deadline stops
-only resumable work. Within a tier, jobs order by readiness, deadline and age,
-and projects share by recent use and their policy weight. A job from a
-higher-weight project that has waited at least one production start window
-(150 s, longer when the move costs more) can move a lower-weight project's
-resumable work in the same tier; it saves, spends no retry and runs again
-elsewhere, and isn't moved this way again for as long as the attempt it lost
-had run (at least 30 minutes, at most 2 hours). Lower-weight work that can't save is
-never stopped. Order your own work with `after:` and the
-right class, not pauses or held-back submissions.
+Free capacity is used first, and any work that can run concurrently does. A
+higher tier moves lower-tier work only when that work can save
+(`resumable`) or restart (`preemptible`); the move spends no retry. Within a
+tier, jobs order by readiness, deadline and age, and projects share by recent
+use and policy weight. Order your own work with `after:` and the right class,
+not with pauses or held-back submissions.
 
 Production must start within its start window (`start_window`, default 150 s,
 at most 1 h; or an absolute `start_by`). Waiting for busy capacity, or for a
-host or card an operator turned off, pauses the window. That includes an offer
-withdrawn because its host or card was turned off, while its release is
-pending. This pause ends one hour after the withdrawal; if the host or card
-comes back sooner, the release gets a fresh window. `start_by` and `give_up_at`
-never pause, so either can still fail the job. Infrastructure interruptions requeue
-it at most twice; its own failures don't retry. Explicit host maintenance can checkpoint and requeue it (MY-39).
+host or card an operator turned off, pauses the window; `start_by` and
+`give_up_at` never pause. Infrastructure interruptions requeue it at most
+twice; its own failures don't retry. Other classes fail at the third
+infrastructure loss.
 
-## Later production stages
+## Job reply fields
 
-Submit later stages with `after:` up front so drains and upgrades can account for them.
+`myce status --json JOB` describes the current attempt:
 
-## A machine to itself
+- `attempt`, `machine` and `allocated_devices`: where it runs.
+- `device_exclusive`: `true` when it holds those devices alone, `false` when
+  it can share them; absent before a grant.
+- `release_confirmed: true`: the attempt provably released its machine.
+  Absent is not proof.
+- `extension` (`name`, `version`, `digest`): the registered extension it runs.
+- `memory_attempts`: each attempt's measured peaks.
 
-For isolated validation of one card, submit the job with
-`advanced: {exclusive: device}` and a device pin, not a pause or higher
-class: it starts on a card nobody else holds, and nothing joins it. For a
-check that needs a whole host, use `myce extension check --reserve`.
+## Idle capacity
 
-Read `idle.slots` from `myce status --sections idle --json` for the last
-seven days' hours and recorded wait reasons for each accelerator and CPU pool,
-and `non_production_gpu_busy_share` for how busy the accelerators were outside
-production work.
+`myce status --sections idle` lists each idle slot (a card or a machine's
+CPU) beside the job that waits while it sits idle, with that job's reason code
+and the idle hours. `opportunity: true` marks a slot the job could use after
+an authoring change; read that job's `variant_advice` for the change.

@@ -1,0 +1,342 @@
+package core
+
+import (
+	"maps"
+	"slices"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// kickLocked asks for a plan pass. Passes are coalesced: at most one runs
+// and one is pending. The caller holds q.mu.
+func (q *Queue) kickLocked() {
+	q.dirty = true
+	if q.planning || q.closed {
+		return
+	}
+	q.planning = true
+	q.wg.Add(1)
+	go func() {
+		defer q.wg.Done()
+		for {
+			q.mu.Lock()
+			if !q.dirty || q.closed {
+				q.planning = false
+				q.mu.Unlock()
+				return
+			}
+			q.dirty = false
+			q.mu.Unlock()
+			q.planPass()
+		}
+	}()
+}
+
+// planPass learns outside the lock, then snapshots, plans and applies in
+// one hold of q.mu. The plan reads exactly the state its grants and stops
+// commit on, so no input it ranks, admits or routes by (a submit, a tool, a
+// limit, the policy, a device, a cancel) can change between its decision and
+// its commit (MY-30, MY-70). The pass is CPU only: about 4 ms over 500
+// queued jobs on 12 machines.
+func (q *Queue) planPass() error {
+	q.planMu.Lock()
+	defer q.planMu.Unlock()
+	q.mu.Lock()
+	est, n, now := q.estimator, len(q.obs), q.clock.Now()
+	obs := q.obs[:n:n]
+	learned := est == nil || q.estAt != n
+	q.mu.Unlock()
+	if learned && q.cfg.Learn != nil {
+		est = q.cfg.Learn(obs, now)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if learned && q.cfg.Learn != nil {
+		q.estimator, q.estAt = est, n
+	}
+	snap := q.snapshot()
+	if est != nil {
+		fillEstimates(&snap, est)
+	}
+	p := q.cfg.Planner.Plan(snap)
+	q.needed = neededKeys(snap)
+	return q.apply(p)
+}
+
+// snapshot builds the planner's input from memory. The caller holds q.mu.
+func (q *Queue) snapshot() contract.Snapshot {
+	now := q.clock.Now()
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}}
+	for p, u := range q.usage {
+		s.Usage[p] = decay(u, now).Seconds
+	}
+	running := map[string][]contract.RunningAttempt{}
+	current := map[string]*contract.RunningAttempt{}
+	for _, a := range q.attempts {
+		j := q.jobs[a.Ref.Job]
+		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
+			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: q.stopping(a), Resumable: a.Resumable, LastSave: a.LastSave, Class: a.Class}
+		if a.Stop != nil {
+			ra.StopAt = a.Stop.At
+		}
+		if a.StartedAt != nil {
+			ra.StartedAt = *a.StartedAt
+			if j != nil && a.EndedAt == nil {
+				s.Usage[j.Spec.Project] += now.Sub(*a.StartedAt).Seconds() * float64(max(1, len(a.Devices)))
+			}
+		}
+		running[a.Machine] = append(running[a.Machine], ra)
+		if j != nil && a.EndedAt == nil && j.Attempt == a.Ref.Attempt {
+			c := ra
+			current[j.ID] = &c
+		}
+	}
+	for _, m := range q.machines {
+		s.Machines = append(s.Machines, q.machineView(m, now, running[m.rec.ID]))
+	}
+	slices.SortFunc(s.Machines, func(a, b contract.MachineView) int { return compare(a.ID, b.ID) })
+	for _, j := range q.jobs {
+		if len(j.Children) > 0 {
+			continue // a fan-out parent runs only through its pieces
+		}
+		s.Jobs = append(s.Jobs, q.jobView(j, current[j.ID]))
+	}
+	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
+	return s
+}
+
+func compare(a, b string) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+func (q *Queue) machineView(m *machine, now time.Time, running []contract.RunningAttempt) contract.MachineView {
+	elapsed := now.Sub(m.lastSeen)
+	allowance := m.allowance()
+	silentAfter := m.period + m.period/2
+	if m.lastSeen.IsZero() {
+		// Not heard from since the queue opened: workers get the restart
+		// grace to report before the machine counts as silent.
+		elapsed, allowance = now.Sub(q.openedAt), max(allowance, q.cfg.RestartGrace)
+		silentAfter = allowance
+	}
+	v := contract.MachineView{
+		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Inventory: m.rec.Inventory, Sample: m.sample, Role: m.rec.Inventory.Role,
+		Fresh: !m.lastSeen.IsZero() && elapsed <= allowance, Silent: m.lost || elapsed > silentAfter, Allowance: allowance,
+		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: m.awaitingRAM(m.sample),
+	}
+	if v.Off == "" && m.rec.Leaving {
+		v.Off = "leaving"
+	}
+	o := m.sample.Owner
+	v.Lending = !o.Personal || o.LendingOn
+	return v
+}
+
+// jobView is one job as the planner sees it.
+func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract.JobView {
+	s := j.Spec
+	v := contract.JobView{
+		ID: j.ID, Project: s.Project, Class: s.Class, State: j.State, Queued: j.Queued, Deadline: s.Deadline,
+		StartBy: startBy(j, q.clock.Now()), GiveUpAt: s.GiveUpAt, Front: j.Front, Work: q.work(j), MemoryWork: memoryWork(j), Variants: q.variants[j.ID],
+		Inputs: q.inputKeys(j), Excluded: s.ExcludedMachines, Resumable: s.Resumable, Preemptible: s.Preemptible,
+		PlannedStops: j.PlannedStops, LastPlannedStop: j.LastPlannedStop, Running: running,
+		Ready:     s.After == nil || j.Dependency != nil && j.Dependency.State == "ready",
+		Extension: s.Extension, Recheck: len(s.ExtensionCheck) > 0,
+	}
+	if !v.Ready {
+		v.Upstream = q.producer(j)
+	}
+	if p := q.jobs[j.Parent]; p != nil && p.Spec.FanOut != nil {
+		v.Group, v.GroupLimit = p.ID, p.Spec.FanOut.MaxConcurrency
+	}
+	v.Allowed = s.AllowedMachines
+	if allow, ok := q.policy.Allow[s.Project]; ok {
+		if v.Allowed == nil {
+			v.Allowed = allow
+		} else {
+			v.Allowed = slices.DeleteFunc(slices.Clone(v.Allowed), func(m string) bool { return !slices.Contains(allow, m) })
+		}
+	}
+	if s.RequirementReasons["host"] != "" && len(s.AllowedMachines) == 1 {
+		v.PinHost = s.AllowedMachines[0]
+	}
+	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
+		v.PinDevice = s.Needs.GPU.Devices[0]
+	}
+	for p := j; p.Spec.After != nil; {
+		v.Stage++
+		if p = q.jobs[p.Spec.After.Job]; p == nil {
+			break
+		}
+	}
+	// A save resumes on the target that wrote it and those its
+	// resume_compatibility lists; a portable helper save, anywhere.
+	if c := j.Checkpoint; c != nil && !contract.PortableCheckpoint(c.Generation, c.Files) {
+		v.ResumeTargets = []contract.ExecutionTarget{c.Target}
+		if rc := s.ResumeCompatibility; rc != nil {
+			for _, t := range rc.Targets {
+				v.ResumeTargets = append(v.ResumeTargets, t.Target)
+			}
+		}
+	}
+	v.Reason = coreReason(j)
+	if why := q.specRefusals[j.ID]; why != "" && v.Reason == nil {
+		v.Reason = &contract.Reason{Code: contract.ReasonCantRunAnywhere, Owner: contract.OwnerYou,
+			Clears: "the job is submitted again in a form the queue accepts", Next: "fix the spec and submit it again", Detail: why}
+	}
+	return v
+}
+
+// inputKeys are the input cache keys a job's attempt stages (its uploaded
+// and dependency files, shared inputs and model snapshots).
+func (q *Queue) inputKeys(j *store.Job) []string {
+	files := j.Spec.Files
+	if j.Dependency != nil && len(j.Dependency.Files) > 0 {
+		files = maps.Clone(files)
+		if files == nil {
+			files = contract.FileManifest{}
+		}
+		maps.Copy(files, j.Dependency.Files)
+	}
+	return contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+}
+
+// coreReason is the wait core owns: paused and needs_you. Every other
+// reason comes from the plan.
+func coreReason(j *store.Job) *contract.Reason {
+	switch {
+	case j.State == contract.StatePaused && j.NeedsYou != "":
+		return &contract.Reason{Code: contract.ReasonNeedsYou, Owner: contract.OwnerYou, Clears: "the job's inputs or checkpoint are fixed and it is resumed",
+			Next: "fix the job, then myce resume " + j.ID, Detail: j.NeedsYou}
+	case j.State == contract.StatePaused:
+		next := "myce resume " + j.ID
+		var detail string
+		if j.Pause != nil && j.Pause.Parent != "" {
+			next = "myce resume " + j.Pause.Parent
+		}
+		if j.Pause != nil {
+			detail = j.Pause.Reason
+		}
+		return &contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou, Clears: "the job is resumed", Next: next, Detail: detail}
+	}
+	return nil
+}
+
+// fillEstimates asks the estimator about every route.
+func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
+	for i := range s.Jobs {
+		j := &s.Jobs[i]
+		j.Estimates = map[contract.RouteKey]contract.Estimate{}
+		for vi, v := range j.Variants {
+			for _, m := range s.Machines {
+				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(j.ID, j.Work, j.MemoryWork, v, m)
+			}
+		}
+	}
+}
+
+// apply commits a plan computed in the same hold of q.mu, and pauses or
+// resumes each production start window by what the job now waits on. The
+// caller holds q.mu.
+func (q *Queue) apply(p contract.Plan) error {
+	q.plan = p
+	return q.tx(func(w *txn) error {
+		for _, st := range p.Starts {
+			j, m := q.jobs[st.Job], q.machines[st.Machine]
+			wj := w.job(j.ID)
+			wj.Attempt++
+			v := q.variants[st.Job][st.Variant]
+			a := &store.Attempt{
+				Ref: contract.AttemptRef{Job: j.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
+				Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, m.rec.Inventory.Kind), Target: v.Target.On(m.rec.Inventory.Kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
+				Expected: st.Expected, MemorySources: st.MemorySources, UnifiedMemory: m.rec.Inventory.Kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: j.Spec.Class, Resumable: j.Spec.Resumable, GrantedAt: w.now,
+			}
+			w.attempts[store.AttemptID(a.Ref)] = a
+			wj.State = contract.StateRunning
+			w.note(j.ID, "granted: "+st.Why)
+		}
+		for _, sp := range p.Stops {
+			j := q.jobs[sp.Ref.Job]
+			wa := w.attempt(store.AttemptID(sp.Ref))
+			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
+				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
+			wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
+			wj := w.job(j.ID)
+			wj.State = contract.StateStopping
+			w.note(j.ID, "stop: "+string(sp.Cause))
+		}
+		for id, j := range q.jobs {
+			if j.Spec.Class != "production" || j.StartBy == nil || j.Spec.StartBy != nil || j.Starts > 0 {
+				continue // only a relative window, until the command starts
+			}
+			cur := w.jobOr(id)
+			wait := cur.State == contract.StateQueued && cur.CancelledAt == nil && capacityWait(p.Reasons[id].Code)
+			switch {
+			case wait && cur.StartWait == nil:
+				w.job(id).StartWait = tptr(w.now)
+			case !wait && cur.StartWait != nil:
+				endStartWait(w.job(id), w.now)
+			}
+		}
+		return nil
+	})
+}
+
+// producer is the job a waiting consumer's `after:` names: one piece of a
+// fan-out, or the job itself.
+func (q *Queue) producer(j *store.Job) string {
+	a := j.Spec.After
+	if a == nil {
+		return ""
+	}
+	if p := q.jobs[a.Job]; p != nil && a.Piece != "" {
+		for _, id := range p.Children {
+			if c := q.jobs[id]; c != nil && c.Piece == a.Piece {
+				return id
+			}
+		}
+	}
+	return a.Job
+}
+
+// neededKeys maps each cache and environment key that queued work needs to
+// its highest class, so each machine's sweep frees production's last.
+func neededKeys(s contract.Snapshot) map[string]string {
+	rank := func(class string) int {
+		switch class {
+		case "production":
+			return 0
+		case "deadline":
+			return 1
+		}
+		return 2
+	}
+	out := map[string]string{}
+	need := func(key, class string) {
+		if old, ok := out[key]; key != "" && (!ok || rank(class) < rank(old)) {
+			out[key] = class
+		}
+	}
+	for _, j := range s.Jobs {
+		if j.Running != nil || j.State != contract.StateQueued {
+			continue
+		}
+		for _, k := range j.Inputs {
+			need(k, j.Class)
+		}
+		for _, v := range j.Variants {
+			if v.Environment != nil {
+				need(v.Environment.Key, j.Class)
+			}
+		}
+	}
+	return out
+}

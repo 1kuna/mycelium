@@ -1,0 +1,722 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// The test binary doubles as the attempt supervisor and launcher (RunChild),
+// as a sidecar HTTP server, and as a worker process that starts an attempt
+// and exits (the restart test).
+func TestMain(m *testing.M) {
+	RunChild()
+	switch os.Getenv("RUNTIME_TEST_ROLE") {
+	case "serve":
+		if d, err := time.ParseDuration(os.Getenv("RUNTIME_TEST_DELAY")); err == nil {
+			time.Sleep(d) // not ready until then
+		}
+		l, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("MYCE_SIDECAR_PORT"))
+		if err != nil {
+			os.Exit(3)
+		}
+		http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	case "worker":
+		var s contract.ProcessSpec
+		json.Unmarshal([]byte(os.Getenv("RUNTIME_TEST_SPEC")), &s)
+		proc, err := New(Config{Slice: testSlice()}).Start(context.Background(), s)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		json.NewEncoder(os.Stdout).Encode(proc.Custody())
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// testSlice is a delegated cgroup slice when the Linux test runs inside one,
+// resolved before the first runner moves this process into a leaf.
+var testSlice = sync.OnceValue(func() string {
+	slice := os.Getenv("RUNTIME_TEST_SLICE")
+	if slice == "self" {
+		slice, _ = ownCgroup()
+	}
+	return slice
+})
+
+type logBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+var attempts atomic.Int64
+
+func spec(t *testing.T, script string) contract.ProcessSpec {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := contract.AttemptDirs{Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"), Checkpoint: filepath.Join(root, "checkpoint"), Scratch: filepath.Join(root, "scratch")}
+	return contract.ProcessSpec{
+		Ref:     contract.AttemptRef{Job: "job-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-")), Attempt: int(attempts.Add(1))},
+		Dirs:    dirs,
+		Command: []string{"/bin/sh", "-c", script},
+		Env:     map[string]string{"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "MYCE_TOKEN": "secret-token", "MYCE_QUEUE": "http://queue"},
+		Cores:   1,
+	}
+}
+
+func start(t *testing.T, r contract.Runner, s contract.ProcessSpec) contract.Process {
+	t.Helper()
+	proc, err := r.Start(context.Background(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { proc.Kill() })
+	return proc
+}
+
+func waitExitOf(t *testing.T, proc contract.Process, within time.Duration) contract.Exit {
+	t.Helper()
+	select {
+	case e := <-proc.Done():
+		return e
+	case <-time.After(within):
+		t.Fatalf("attempt still running after %s", within)
+	}
+	return contract.Exit{}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func alive(pid int) bool {
+	ok, _ := sameProcess(pid, "")
+	return ok
+}
+
+func readPids(t *testing.T, path string) []int {
+	data, _ := os.ReadFile(path)
+	var pids []int
+	for _, f := range strings.Fields(string(data)) {
+		if n, err := strconv.Atoi(f); err == nil {
+			pids = append(pids, n)
+		}
+	}
+	return pids
+}
+
+func TestExitCodeAndLogs(t *testing.T) {
+	var logs logBuf
+	s := spec(t, `echo "token=${MYCE_TOKEN:-none} queue=${MYCE_QUEUE:-none} tmp=$TMPDIR"; exit 3`)
+	s.Logs = &logs
+	s.Dirs.Checkpoint = "" // as an environment build runs: no checkpoint directory
+	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
+	if e.Code != 3 || e.Signaled {
+		t.Fatalf("exit %+v", e)
+	}
+	want := "token=none queue=none tmp=" + s.Dirs.Tmp
+	if !strings.Contains(logs.String(), want) {
+		t.Fatalf("logs %q, want %q", logs.String(), want)
+	}
+	if data, _ := os.ReadFile(logPath(s.Dirs.Root)); !strings.Contains(string(data), want) {
+		t.Fatalf("log file %q", data)
+	}
+}
+
+// A tree with grandchildren, daemons among them that leave the session
+// (once and by double fork), is killed whole and nothing survives.
+func TestKillWholeTree(t *testing.T) {
+	s := spec(t, `
+sleep 300 & echo $! >> pids
+sh -c 'sleep 300 & echo $! >> pids; wait' & echo $! >> pids
+perl -e 'use POSIX; if (fork()==0) { POSIX::setsid(); open F, ">>pids"; print F "$$\n"; close F; sleep 300 }' 2>/dev/null
+perl -e 'use POSIX; if (fork()==0) { POSIX::setsid(); if (fork()==0) { open F, ">>pids"; print F "$$\n"; close F; sleep 300 } exit }' 2>/dev/null
+echo $$ >> pids
+wait`)
+	proc := start(t, New(Config{}), s)
+	pidFile := filepath.Join(s.Dirs.Work, "pids")
+	waitFor(t, "six processes", func() bool { return len(readPids(t, pidFile)) >= 6 })
+	pids := readPids(t, pidFile)
+	if err := proc.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	e := waitExitOf(t, proc, 10*time.Second)
+	if !e.Signaled {
+		t.Fatalf("exit %+v", e)
+	}
+	for _, pid := range pids {
+		if alive(pid) {
+			out, _ := exec.Command("ps", "-o", "pid,ppid,command", "-p", strconv.Itoa(pid)).Output()
+			t.Errorf("pid %d survived the kill: %s", pid, out)
+		}
+	}
+}
+
+// A kill that lands while daemons are forking ends them all: a child forked
+// as its parent exits is not yet readable, or not yet listed, and the kill
+// waits for it instead of reporting an empty tree.
+func TestKillDuringForks(t *testing.T) {
+	for i := range 5 {
+		tag := fmt.Sprintf("myce-fork-%d-%d", os.Getpid(), i)
+		t.Cleanup(func() { exec.Command("pkill", "-9", "-f", tag).Run() })
+		s := spec(t, `while true; do perl -e 'use POSIX; if (fork()==0) { POSIX::setsid(); if (fork()==0) { $0="`+tag+`"; sleep 300 } exit }'; done`)
+		proc := start(t, New(Config{}), s)
+		time.Sleep(time.Duration(50+40*i) * time.Millisecond)
+		if err := proc.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		waitExitOf(t, proc, 10*time.Second)
+		time.Sleep(100 * time.Millisecond) // a missed child becomes visible once scheduled
+		if out, _ := exec.Command("pgrep", "-f", tag).Output(); len(bytes.TrimSpace(out)) > 0 {
+			t.Errorf("round %d: daemons survived the kill: %s", i, out)
+		}
+	}
+}
+
+// Main's exit ends the attempt even when a background child lives on: the
+// exit is recorded and the child is killed with the tree.
+func TestMainExitEndsAttemptWithBackgroundChild(t *testing.T) {
+	s := spec(t, `sleep 300 & echo $! > bg; exit 4`)
+	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
+	if e.Code != 4 {
+		t.Fatalf("exit %+v", e)
+	}
+	for _, pid := range readPids(t, filepath.Join(s.Dirs.Work, "bg")) {
+		if alive(pid) {
+			t.Fatalf("background child %d survived", pid)
+		}
+	}
+}
+
+func TestFreezeAndThaw(t *testing.T) {
+	s := spec(t, `i=0; while true; do i=$((i+1)); echo $i > count; sleep 0.02; done`)
+	proc := start(t, New(Config{}), s)
+	count := filepath.Join(s.Dirs.Work, "count")
+	read := func() string { b, _ := os.ReadFile(count); return string(b) }
+	waitFor(t, "progress", func() bool { return read() != "" })
+	if err := proc.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	frozen := read()
+	time.Sleep(300 * time.Millisecond)
+	if read() != frozen {
+		t.Fatal("attempt progressed while frozen")
+	}
+	if err := proc.Thaw(true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "progress after thaw", func() bool { return read() != frozen })
+}
+
+// Terminate reaches main as SIGTERM through the supervisor; main's own exit
+// code is reported.
+func TestTerminateReachesMain(t *testing.T) {
+	s := spec(t, `trap 'exit 7' TERM; touch ready; while true; do sleep 0.05; done`)
+	proc := start(t, New(Config{}), s)
+	waitFor(t, "trap installed", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	if err := proc.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 7 {
+		t.Fatalf("exit %+v", e)
+	}
+}
+
+// A worker process starts an attempt and exits; a new worker adopts the
+// tree from the custody record and gets its exact exit, and its log carries
+// on from the bytes it already held with what the tree printed meanwhile.
+func TestAdoptAfterWorkerRestart(t *testing.T) {
+	s := spec(t, `echo held; echo while-down; trap 'echo adopted-output; exit 9' TERM; touch ready; while true; do sleep 0.05; done`)
+	data, _ := json.Marshal(s)
+	self, _ := os.Executable()
+	cmd := exec.Command(self)
+	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data), "RUNTIME_TEST_SLICE="+testSlice())
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("worker: %v", err)
+	}
+	var c contract.Custody
+	if err := json.Unmarshal(out, &c); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	var logs syncBuffer
+	proc, err := New(Config{Slice: testSlice()}).Adopt(context.Background(), c, &logs, int64(len("held\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { proc.Kill() })
+	if r, err := proc.Reading(); err != nil || r.Footprint["ram"] == 0 {
+		t.Fatalf("reading %+v %v", r, err)
+	}
+	if err := proc.Terminate(); err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 9 {
+		t.Fatalf("exit %+v", e)
+	}
+	waitFor(t, "adopted output reaches the new worker's logs", func() bool { return strings.Contains(logs.String(), "adopted-output") })
+	if got := logs.String(); !strings.HasPrefix(got, "while-down\n") || strings.Contains(got, "held") {
+		t.Fatalf("adopted log %q", got)
+	}
+}
+
+// slowLog is a worker's log spool on a slow disk.
+type slowLog struct{ syncBuffer }
+
+func (s *slowLog) Write(p []byte) (int, error) {
+	time.Sleep(5 * time.Millisecond)
+	return s.syncBuffer.Write(p)
+}
+
+// An adopted tree that already exited reports its exit only once its whole
+// log is written: the worker flushes and closes the spool on that exit.
+func TestAdoptedFastExitDeliversTheWholeLog(t *testing.T) {
+	s := spec(t, `i=0; while [ $i -lt 4000 ]; do echo "line $i of the tail"; i=$((i+1)); done; echo last-line`)
+	proc := start(t, New(Config{}), s)
+	waitExitOf(t, proc, 20*time.Second)
+	var logs slowLog
+	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, adopted, 20*time.Second)
+	got := logs.String() // read at the exit, as the worker's final flush does
+	want, _ := os.ReadFile(logPath(s.Dirs.Root))
+	if got != string(want) || !strings.HasSuffix(got, "last-line\n") {
+		t.Fatalf("at exit the adopted log held %d of %d bytes", len(got), len(want))
+	}
+}
+
+// Trees started one after another in one root (an environment build's
+// steps) share its log; adopting one replays its own output, not the
+// earlier trees'.
+// A replacement worker can adopt a tree after the go-ahead and before the
+// supervisor opens its log. The adoption's tail waits for the log, so the
+// tree's output still reaches the replacement.
+func TestAdoptBeforeTheLogExistsForwardsItsOutput(t *testing.T) {
+	dir := t.TempDir()
+	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: dir}}, gone: make(chan struct{})}
+	var logs bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.tail(&logs, 0)
+	}()
+	time.Sleep(2 * capPeriod) // the tail found no log yet
+	if err := os.WriteFile(logPath(dir), []byte("printed after adoption\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * capPeriod)
+	close(p.gone)
+	<-done
+	if logs.String() != "printed after adoption\n" {
+		t.Fatalf("forwarded %q", logs.String())
+	}
+}
+
+func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
+	first := spec(t, `echo first-step`)
+	waitExitOf(t, start(t, New(Config{}), first), 20*time.Second)
+	second := spec(t, `echo second-step`)
+	second.Dirs = first.Dirs
+	proc := start(t, New(Config{}), second)
+	waitExitOf(t, proc, 20*time.Second)
+	var logs syncBuffer
+	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitExitOf(t, adopted, 20*time.Second)
+	if got := logs.String(); got != "second-step\n" {
+		t.Fatalf("adopted log %q", got)
+	}
+}
+
+// No job process runs until the caller has recorded the tree's custody, and
+// a failed record ends the tree before anything of the job ran: a worker
+// that dies in between leaves nothing it could neither adopt nor end.
+func TestJobWaitsForRecordedCustody(t *testing.T) {
+	s := spec(t, `touch ran`)
+	ran := func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); return err == nil }
+	s.Record = func(c contract.Custody) error {
+		if c.Leader == 0 || c.Ref != s.Ref {
+			t.Errorf("custody %+v", c)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if ran() {
+			t.Error("the job ran before its custody was recorded")
+		}
+		return nil
+	}
+	if e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second); e.Code != 0 || !ran() {
+		t.Fatalf("exit %+v, ran %v", e, ran())
+	}
+
+	s = spec(t, `touch ran`)
+	var leader int
+	s.Record = func(c contract.Custody) error { leader = c.Leader; return errors.New("disk full") }
+	if _, err := New(Config{}).Start(context.Background(), s); err == nil {
+		t.Fatal("Start succeeded without a recorded custody")
+	}
+	waitFor(t, "the held supervisor ends", func() bool { return !alive(leader) })
+	if ran() {
+		t.Fatal("the job ran although its custody was never recorded")
+	}
+}
+
+// syncBuffer is a log writer the test reads while the runtime writes it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+func TestAdoptRefusesReusedPID(t *testing.T) {
+	s := spec(t, "true")
+	os.MkdirAll(s.Dirs.Root, 0o700)
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(p)
+	os.WriteFile(planPath(s.Dirs.Root), data, 0o600)
+	// A live PID (this test) whose birth does not match the custody record:
+	// the attempt's supervisor is gone, and its exit with it.
+	c := contract.Custody{Ref: s.Ref, Leader: os.Getpid(), Birth: "1.000000", Group: "session:" + strconv.Itoa(os.Getpid()), Dirs: s.Dirs}
+	proc, err := New(Config{}).Adopt(context.Background(), c, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+		t.Fatalf("exit %+v", e)
+	}
+}
+
+func lostExit(e contract.Exit) bool {
+	return e.Cause != nil && e.Cause.Class == "host" && e.Cause.Code == contract.CauseExitUnknown
+}
+
+// A command that succeeds after its disk filled still reports success to
+// the worker that started it: the supervisor sends the exit on its own
+// pipe, so a record file it can't write never becomes a guessed failure.
+func TestExitSurvivesAnUnwritableRecord(t *testing.T) {
+	s := spec(t, `touch ready; while [ ! -e go ]; do sleep 0.05; done`)
+	proc := start(t, New(Config{}), s)
+	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	// The record's name now holds a folder: no record can be written there.
+	rec := exitPath(s.Dirs.Root)
+	os.Remove(rec)
+	if err := os.MkdirAll(filepath.Join(rec, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(s.Dirs.Work, "go"), nil, 0o600)
+	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 0 || e.Signaled || e.Cause != nil {
+		t.Fatalf("exit %+v", e)
+	}
+}
+
+// A supervisor that can't reserve its exit record runs nothing of the job
+// and reports the host's fault.
+func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
+	s := spec(t, `touch ran`)
+	if err := os.MkdirAll(filepath.Join(exitPath(s.Dirs.Root), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
+	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
+		t.Fatalf("exit %+v cause %+v", e, e.Cause)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); err == nil {
+		t.Fatal("the job ran without a reserved exit record")
+	}
+}
+
+// A supervisor killed before it recorded the exit leaves it unknown: the
+// host's fault, for the worker that started the tree and for one that
+// adopts it, never a failure of the command.
+func TestKilledSupervisorLeavesTheExitUnknown(t *testing.T) {
+	s := spec(t, `touch ready; while true; do sleep 0.05; done`)
+	proc := start(t, New(Config{}), s)
+	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
+	syscall.Kill(proc.Custody().Leader, syscall.SIGKILL)
+	if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+		t.Fatalf("exit %+v", e)
+	}
+	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := waitExitOf(t, adopted, 10*time.Second); !lostExit(e) {
+		t.Fatalf("adopted exit %+v", e)
+	}
+}
+
+type fullLog struct{}
+
+func (fullLog) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+// A worker log that can't be written (its disk full) never stalls the job:
+// its output is still drained and its exit reported.
+func TestFullLogNeverStallsTheJob(t *testing.T) {
+	s := spec(t, `i=0; while [ $i -lt 5000 ]; do echo "line $i of output, more than a pipe holds"; i=$((i+1)); done`)
+	s.Logs = fullLog{}
+	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 0 || e.Cause != nil {
+		t.Fatalf("exit %+v", e)
+	}
+}
+
+// After an in-place cutover a worker's role folder holds r6.77's
+// credentials and state beside v7's, and a co-installed queue keeps its
+// token and joining identity next door. No attempt, sandboxed or plain,
+// reads any of them, even when a native read root covers them all; a plain
+// attempt still reads the worker's own state (its environments live there)
+// and a sandboxed one the rest of its read root.
+func TestFleetCredentialsUnreadable(t *testing.T) {
+	if len(Sandboxes()) == 0 {
+		t.Skip("no sandbox tool on this host (bubblewrap, Landlock or Seatbelt)")
+	}
+	base, _ := filepath.EvalSymlinks(t.TempDir())
+	installed := filepath.Join(base, "mycelium")
+	stateRoot := filepath.Join(installed, "worker", "v7")
+	secrets := map[string]string{
+		filepath.Join(installed, "worker", "credentials.json"):              "MYCE_TOKEN=worker-cred-secret",
+		filepath.Join(installed, "worker", "joining.json"):                  `{"token":"joining-secret"}`,
+		filepath.Join(installed, "worker", "state", "myce.db"):              "legacy-db-secret",
+		filepath.Join(installed, "queue", "credentials.json"):               "MYCE_TOKEN=queue-cred-secret",
+		filepath.Join(installed, "queue", "v7", "joining", "identity.json"): "identity-key-secret",
+		filepath.Join(base, "fleet.env"):                                    "MYCE_TOKEN=fleet-env-secret",
+	}
+	for path, body := range secrets {
+		os.MkdirAll(filepath.Dir(path), 0o700)
+		os.WriteFile(path, []byte(body), 0o600)
+	}
+	tool := filepath.Join(stateRoot, "cache", "environments", "tool.txt")
+	os.MkdirAll(filepath.Dir(tool), 0o700)
+	os.WriteFile(tool, []byte("tool-ok"), 0o600)
+	data := filepath.Join(base, "data.txt")
+	os.WriteFile(data, []byte("data-ok"), 0o600)
+	r := New(Config{StateRoot: stateRoot, Hide: []string{installed, filepath.Join(base, "fleet.env")}})
+	for _, isolation := range []string{"sandboxed", "unsandboxed"} {
+		t.Run(isolation, func(t *testing.T) {
+			s := spec(t, "")
+			root := filepath.Join(stateRoot, "attempts", s.Ref.Job)
+			s.Dirs = contract.AttemptDirs{Root: root, Work: filepath.Join(root, "work"), Tmp: filepath.Join(root, "tmp"), Checkpoint: filepath.Join(root, "checkpoint"), Scratch: filepath.Join(root, "scratch")}
+			script := ""
+			for path := range secrets {
+				script += fmt.Sprintf("cat %q; ", path)
+			}
+			s.Command = []string{"/bin/sh", "-c", script + fmt.Sprintf("cat %q; cat %q; echo; echo done", tool, data)}
+			s.ReadRoots = []string{base}
+			var logs logBuf
+			s.Isolation, s.Logs = isolation, &logs
+			e := waitExitOf(t, start(t, r, s), 20*time.Second)
+			out := logs.String()
+			if strings.Contains(out, "secret") || !strings.Contains(out, "done") || !strings.Contains(out, "data-ok") || isolation == "unsandboxed" && !strings.Contains(out, "tool-ok") {
+				t.Fatalf("exit %+v, output %q", e, out)
+			}
+		})
+	}
+}
+
+// Sidecars start first, are ready before main, share their ports through the
+// environment, and stop after main. The command's start is when main began,
+// after the sidecar was ready, not when the tree did (round-9 B5).
+func TestSidecarReadiness(t *testing.T) {
+	var logs logBuf
+	s := spec(t, `test -n "$MYCE_SIDECAR_WEB_PORT" && curl -sf "$MYCE_SIDECAR_WEB_URL/x" && echo " main-ok"`)
+	zero := 0
+	self, _ := os.Executable()
+	const delay = 700 * time.Millisecond
+	s.Sidecars = []contract.Sidecar{{Name: "web", Command: []string{self}, Env: map[string]string{"RUNTIME_TEST_ROLE": "serve", "RUNTIME_TEST_DELAY": delay.String()},
+		Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
+	s.Logs = &logs
+	before := time.Now()
+	p := start(t, New(Config{}), s)
+	if _, ok := p.Started(); ok {
+		t.Fatal("the command counted as started before its sidecar was ready")
+	}
+	e := waitExitOf(t, p, 20*time.Second)
+	if e.Code != 0 || !strings.Contains(logs.String(), "ok main-ok") {
+		t.Fatalf("exit %+v, output %q", e, logs.String())
+	}
+	if at, ok := p.Started(); !ok || at.Before(before.Add(delay)) {
+		t.Fatalf("command start %v (recorded %v), sidecar ready after %v", at, ok, before.Add(delay))
+	}
+}
+
+func TestSidecarExitingEarlyFailsAttempt(t *testing.T) {
+	s := spec(t, `sleep 30`)
+	zero := 0
+	s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", "exit 1"}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: "10s"}}}
+	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 125 {
+		t.Fatalf("exit %+v", e)
+	}
+}
+
+func TestMemoryCapKillsAsOOM(t *testing.T) {
+	s := spec(t, `perl -e '$x = "a" x (64*1024*1024); sleep 30'`)
+	s.MemoryLimit = 16 << 20
+	e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+	if !e.OOM || e.RAMPeak <= s.MemoryLimit {
+		t.Fatalf("exit %+v", e)
+	}
+}
+
+// The job environment never carries the fleet secrets; devices bind in the
+// job's own view.
+func TestPlanEnvironment(t *testing.T) {
+	cuda := []contract.Device{{ID: "cuda:1", Platform: "cuda", Selector: "1"}, {ID: "cuda:3", Platform: "cuda", Selector: "3"}}
+	xpu := []contract.Device{{ID: "xpu:1", Platform: "xpu", Selector: "1"}}
+	cases := []struct {
+		name     string
+		env      map[string]string
+		devices  []contract.Device
+		renumber bool
+		want     map[string]string
+		absent   []string
+	}{
+		{"secrets removed", map[string]string{"MYCE_TOKEN": "t", "MYCE_QUEUE": "q", "MYCE_JOINING_FILE": "j", "KEEP": "1"}, nil, false,
+			map[string]string{"KEEP": "1", "CUDA_VISIBLE_DEVICES": ""}, []string{"MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE"}},
+		{"cuda host ordinals", nil, cuda, false, map[string]string{"CUDA_VISIBLE_DEVICES": "1,3", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, []string{"ZE_AFFINITY_MASK"}},
+		{"cuda device-node view", nil, cuda, true, map[string]string{"CUDA_VISIBLE_DEVICES": "0,1"}, nil},
+		{"xpu selector", nil, xpu, false, map[string]string{"ZE_AFFINITY_MASK": "1", "CUDA_VISIBLE_DEVICES": ""}, nil},
+		{"tmpdir kept when set", map[string]string{"TMPDIR": "/elsewhere"}, nil, false, map[string]string{"TMPDIR": "/elsewhere"}, nil},
+		{"run.env cannot override device binding", map[string]string{"CUDA_VISIBLE_DEVICES": "0,1,2,3"}, cuda[:1], false, map[string]string{"CUDA_VISIBLE_DEVICES": "1"}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := spec(t, "true")
+			s.Env, s.Devices = c.env, c.devices
+			p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return c.renumber })
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			for _, kv := range p.main().Env {
+				k, v, _ := strings.Cut(kv, "=")
+				got[k] = v
+			}
+			for k, v := range c.want {
+				if got[k] != v {
+					t.Errorf("%s=%q, want %q", k, got[k], v)
+				}
+			}
+			for _, k := range c.absent {
+				if _, ok := got[k]; ok {
+					t.Errorf("%s present", k)
+				}
+			}
+		})
+	}
+}
+
+func TestSidecarPlanExpansion(t *testing.T) {
+	s := spec(t, "true")
+	port := 4567
+	s.Env = map[string]string{"HELPER": "{sidecars.vllm.url}/v1", "MYCE_TOKEN": "t"}
+	s.Sidecars = []contract.Sidecar{{Name: "vllm", Command: []string{"serve", "--port", "{port}"}, Env: map[string]string{"MYCE_TOKEN": "t2"}, Port: &port}}
+	p, err := buildPlan(s, Config{}, "/bin/true", func(bool) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	side, main := p.Members[0], p.main()
+	if !slices.Equal(side.Argv, []string{"serve", "--port", "4567"}) {
+		t.Fatal(side.Argv)
+	}
+	for _, want := range []string{"HELPER=http://127.0.0.1:4567/v1", "MYCE_SIDECAR_VLLM_PORT=4567", "MYCE_SIDECAR_VLLM_URL=http://127.0.0.1:4567"} {
+		if !slices.Contains(main.Env, want) {
+			t.Errorf("main env lacks %s", want)
+		}
+	}
+	if !slices.Contains(side.Env, "MYCE_SIDECAR_PORT=4567") {
+		t.Error("sidecar lacks its own port")
+	}
+	for _, env := range [][]string{side.Env, main.Env} {
+		if slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "MYCE_TOKEN=") }) {
+			t.Error("token reached a member")
+		}
+	}
+}
+
+func TestHideTargetsAndExclusion(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	secret := filepath.Join(root, "etc", "myce")
+	os.MkdirAll(secret, 0o700)
+	os.WriteFile(filepath.Join(secret, "token"), nil, 0o600)
+	os.MkdirAll(filepath.Join(root, "etc", "ssl"), 0o700)
+	os.MkdirAll(filepath.Join(root, "usr"), 0o700)
+	token := filepath.Join(secret, "token")
+	if got := hideTargets([]string{secret}, []string{filepath.Join(root, "work")}); !slices.Equal(got, []string{secret}) {
+		t.Fatalf("hide %v", got)
+	}
+	// A kept folder inside a hidden one hides its siblings, not it.
+	os.MkdirAll(filepath.Join(secret, "attempt"), 0o700)
+	if got := hideTargets([]string{secret}, []string{filepath.Join(secret, "attempt")}); !slices.Equal(got, []string{token}) {
+		t.Fatalf("hide %v", got)
+	}
+	got := excludeHidden([]string{root}, []string{secret})
+	want := []string{filepath.Join(root, "etc", "ssl"), filepath.Join(root, "usr")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("grants %v, want %v", got, want)
+	}
+	// A grant inside a hidden folder is dropped.
+	if got := excludeHidden([]string{filepath.Join(secret, "attempt"), filepath.Join(root, "usr")}, []string{secret}); !slices.Equal(got, []string{filepath.Join(root, "usr")}) {
+		t.Fatalf("grants %v", got)
+	}
+	// A credential inside a read grant stays hidden: the plan's hide set
+	// keeps it, and only the attempt's own paths are exempt.
+	stateRoot := filepath.Join(root, "state")
+	dirs := contract.AttemptDirs{Root: filepath.Join(stateRoot, "a"), Work: filepath.Join(stateRoot, "a", "work")}
+	p, err := buildPlan(contract.ProcessSpec{Command: []string{"true"}, Dirs: dirs, Isolation: "sandboxed", ReadRoots: []string{root}},
+		Config{StateRoot: stateRoot, Hide: []string{token}}, "/bin/true", func(bool) bool { return false })
+	if err != nil || !slices.Equal(p.Policy.Hide, []string{token}) {
+		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
+	}
+}

@@ -1,0 +1,246 @@
+// Command myce is Mycelium v7: one binary that is the CLI, the queue role
+// (myce queue), the worker role (myce join) and myce dev.
+package main
+
+import (
+	"cmp"
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"mycelium/v7/api"
+	"mycelium/v7/cli"
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+	"mycelium/v7/dev"
+	"mycelium/v7/files"
+	"mycelium/v7/install"
+	"mycelium/v7/probe"
+	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
+)
+
+// version is this binary's release, set by the build (-X main.version).
+var version = "dev"
+
+func main() {
+	runtime.RunChild() // an attempt's supervisor or launcher never returns from here
+	cli.Version, dev.Version = version, version
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch {
+		case args[0] == "queue":
+			err := queueRole(args[1:])
+			if errors.Is(err, errUpgraded) {
+				err = reexec()
+			}
+			return roleExit(stderr, err)
+		case args[0] == "join" && !install.Handles(args):
+			return roleExit(stderr, workerRole(args[1:]))
+		case args[0] == "dev":
+			return dev.Session(context.Background(), args[1:], stdin, stdout, stderr)
+		case install.Handles(args):
+			return install.Main(args, stdout, stderr)
+		}
+	}
+	return cli.Main(args, stdin, stdout, stderr)
+}
+
+func roleExit(stderr io.Writer, err error) int {
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	fmt.Fprintln(stderr, "myce:", err)
+	return 1
+}
+
+// node reads the installed configuration, its fleet token and its pin (set
+// when the machine reaches the queue through the pinned endpoint). extra
+// adds a role's own flags.
+func node(args []string, name string, extra func(*flag.FlagSet)) (contract.NodeConfig, string, string, error) {
+	f := flag.NewFlagSet(name, flag.ContinueOnError)
+	config := f.String("config", "", "installed config (default: the installed "+name+")")
+	if extra != nil {
+		extra(f)
+	}
+	if err := f.Parse(args); err != nil {
+		return contract.NodeConfig{}, "", "", err
+	}
+	n, err := client.ReadInstalled(*config)
+	if err != nil {
+		return n, "", "", err
+	}
+	token, pin, err := client.Authority(n)
+	if err != nil {
+		return n, "", "", fmt.Errorf("installed authority unreadable: %w", err)
+	}
+	return n, token, pin, nil
+}
+
+// errUpgraded: the queue's binary was replaced by the approved release;
+// re-execute it once everything is closed.
+var errUpgraded = errors.New("queue upgraded")
+
+// reexec replaces this process with the binary now at its path, keeping
+// the PID, so the service manager sees no restart.
+func reexec() error {
+	exe, err := executable()
+	if err != nil {
+		return err
+	}
+	return syscall.Exec(exe, os.Args, os.Environ())
+}
+
+func executable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
+}
+
+// queueRole serves the queue: plain HTTP on Listen for this machine, and
+// the pinned TLS endpoint on JoiningListen that other machines join and
+// work through, announced over mDNS (discovery grants no trust). It runs
+// the approved release first: it returns errUpgraded, before serving or
+// after an approval, once that release's binary is in place.
+func queueRole(args []string) error {
+	var hook string
+	var allow []string
+	n, token, _, err := node(args, "queue", func(f *flag.FlagSet) {
+		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start; default: the installed health_hook)")
+		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the installed notify_allow)", func(v string) error {
+			allow = append(allow, v)
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	hook = cmp.Or(hook, n.HealthHook)
+	if len(allow) == 0 {
+		allow = n.NotifyAllow
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	root := filepath.Dir(n.DB)
+	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow,
+		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
+	q, err := dev.NewQueue(cfg)
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	cert, pin, err := install.LoadIdentity(install.IdentityPath(root))
+	if err != nil {
+		return err
+	}
+	exe, err := executable()
+	if err != nil {
+		return err
+	}
+	upgraded := false
+	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded = true; stop() }}
+	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
+		return errUpgraded
+	} else if err != nil {
+		fmt.Fprintln(os.Stderr, "myce queue: approved release not installed:", err)
+	}
+	join, fleet := install.Handlers(q.Queue, pin, token, self) // they need the open queue
+	o := cfg.API
+	o.Fingerprint, o.Join, o.Fleet = pin, join, fleet
+	handler := q.HandlerWith(o)
+
+	errs := make(chan error, 3)
+	serve := func(l net.Listener) {
+		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+		go func() { <-ctx.Done(); srv.Close() }()
+		if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+			errs <- err
+		}
+	}
+	plain, err := net.Listen("tcp", n.Listen)
+	if err != nil {
+		return err
+	}
+	go serve(plain)
+	if n.JoiningListen != "" {
+		l, err := net.Listen("tcp", n.JoiningListen)
+		if err != nil {
+			return err
+		}
+		go serve(tls.NewListener(l, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+		if unadvertise, err := install.Advertise(l.Addr().(*net.TCPAddr).Port, pin); err == nil {
+			defer unadvertise()
+		} else {
+			fmt.Fprintln(os.Stderr, "myce queue: mDNS announcement unavailable:", err)
+		}
+	}
+	go func() { errs <- q.Run(ctx) }()
+	select {
+	case <-ctx.Done():
+		if upgraded {
+			return errUpgraded
+		}
+		return nil
+	case err := <-errs:
+		return err
+	}
+}
+
+// workerRole runs this machine's worker against the queue its install
+// names, through the pinned TLS identity when one is installed. A release
+// the queue names is fetched, verified and swapped in, and the worker
+// re-executes itself in place (same process, same service), adopting the
+// running attempts (MY-55). It returns nil once the machine has left.
+func workerRole(args []string) error {
+	if err := runtime.ReapInheritedChildren(); err != nil {
+		return fmt.Errorf("restore inherited child waits: %w", err)
+	}
+	n, token, pin, err := node(args, "worker", nil)
+	if err != nil {
+		return err
+	}
+	n.Slice = runtime.WorkerSlice(n.Slice)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	hc := &http.Client{Transport: http.DefaultTransport}
+	if pin != "" {
+		hc.Transport = client.PinnedTransport(pin)
+	}
+	c, err := client.New(client.Config{Queue: n.Queue, Token: token, HTTP: hc})
+	if err != nil {
+		return err
+	}
+	exe, err := executable()
+	if err != nil {
+		return err
+	}
+	upgrade := func(ctx context.Context, t contract.ReleaseTarget) error {
+		got, err := install.Upgrade(ctx, c, version, exe)
+		if err == nil && got == version {
+			return errors.New("the approved release is the one running")
+		}
+		return err
+	}
+	err = dev.RunWorker(ctx, dev.WorkerConfig{Node: n, API: c, Transfer: files.NewTransfer(n.Queue, token, hc),
+		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Upgrade: upgrade})
+	if errors.Is(err, worker.ErrUpgraded) {
+		stop()
+		return reexec()
+	}
+	return err
+}

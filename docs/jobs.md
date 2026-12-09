@@ -52,7 +52,9 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
 | `needs.cpu_cores` | 1 | Threads the job gets; admission uses measured use when known |
-| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums |
+| `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums; `min_device_memory_gb` is the total device-memory floor |
+| `needs.memory_gb` | Auto | Total first-run device memory for GPU work, or RAM for CPU work |
+| `needs.gpu.shardable` | `false` | The command can partition across the assigned cards when its model outgrows one card |
 | `needs.platform` | `cpu` | `cuda`, `xpu`, `metal`, `any`, `{required: [...]}` or `{preferred: [...]}` |
 | `needs.tools` | None | PATH executables the command needs |
 | `needs.network` | `false` | Allow outbound network ([isolation](native-isolation.md)) |
@@ -64,8 +66,28 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 
 Platforms are `cuda`, `xpu`, `metal`, `cpu` and `fake` (laptop tests). A
 preference allows other platforms, so the command must support them.
-On measured-memory routes, a first run starts at its minimum. Mycelium
-learns the memory it needs from measured attempts.
+Mycelium chooses the smallest card set that fits the model on one host.
+A first run reserves its assigned discrete cards whole. Later runs can
+share space using their measured peaks. A unified GPU uses the same RAM
+pool for device and host needs.
+
+For a large model, set the expected total device peak and the command's
+sharding capability:
+
+```yaml
+needs:
+  platform: xpu
+  memory_gb: 48
+  host_memory_gb: 8
+  gpu: {shardable: true}
+```
+
+Read `MYCE_GPU_COUNT` in the command and use that many visible cards.
+Plan for an even partition, including memory duplicated per card. A job
+without sharding support still runs on a single card or unified GPU if
+its memory fits. Memory stops require free RAM at or below the host
+reserve. XPU attempts receive SIGTERM.
+
 
 ### Advanced settings
 

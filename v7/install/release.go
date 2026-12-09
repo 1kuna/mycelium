@@ -1,0 +1,600 @@
+package install
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+
+	"golang.org/x/mod/semver"
+
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+// Targets are the release builds, with whether each needs cgo (native Mac
+// owner sensing).
+var Targets = []struct {
+	OS, Arch string
+	Cgo      bool
+}{{"linux", "amd64", false}, {"linux", "arm64", false}, {"darwin", "arm64", true}}
+
+type Artifact struct {
+	OS     string `json:"os"`
+	Arch   string `json:"arch"`
+	File   string `json:"file"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// Manifest is what the publisher signs: one artifact per target.
+type Manifest struct {
+	Version        string     `json:"version"`
+	WorkerProtocol string     `json:"worker_protocol"`
+	Artifacts      []Artifact `json:"artifacts"`
+}
+
+var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func (m Manifest) Validate() error {
+	if !semver.IsValid(m.Version) || m.WorkerProtocol != contract.WorkerProtocol {
+		return errors.New("release version or worker protocol incompatible")
+	}
+	if len(m.Artifacts) != len(Targets) {
+		return errors.New("release requires exactly one artifact per target")
+	}
+	for _, t := range Targets {
+		if a, ok := m.Artifact(t.OS, t.Arch); !ok || a.File != "myce-"+t.OS+"-"+t.Arch || !hex64.MatchString(a.SHA256) || a.Size <= 0 {
+			return fmt.Errorf("release artifact for %s/%s missing or invalid", t.OS, t.Arch)
+		}
+	}
+	return nil
+}
+
+func (m Manifest) Artifact(goos, arch string) (Artifact, bool) {
+	for _, a := range m.Artifacts {
+		if a.OS == goos && a.Arch == arch {
+			return a, true
+		}
+	}
+	return Artifact{}, false
+}
+
+// Signed is release.json: the manifest bytes and their Ed25519 signature.
+type Signed struct {
+	Manifest  json.RawMessage `json:"manifest"`
+	Signature []byte          `json:"signature"`
+}
+
+// Verify checks a signed release against the publisher key.
+func Verify(data []byte, key ed25519.PublicKey) (Manifest, error) {
+	var s Signed
+	var m Manifest
+	if len(key) != ed25519.PublicKeySize || json.Unmarshal(data, &s) != nil || !ed25519.Verify(key, s.Manifest, s.Signature) {
+		return m, errors.New("release manifest signature refused")
+	}
+	if err := json.Unmarshal(s.Manifest, &m); err != nil {
+		return m, errors.New("invalid release manifest")
+	}
+	return m, m.Validate()
+}
+
+// Release is the approved fleet target (the contract.SettingRelease value).
+// Targets is the part the queue core reads (contract.FleetRelease).
+type Release struct {
+	contract.FleetRelease
+	Signed   []byte   `json:"signed_release"`
+	Key      []byte   `json:"publisher_key"`
+	Manifest Manifest `json:"manifest"`
+	Origin   string   `json:"origin"` // publisher HTTPS directory of this version
+	CACert   string   `json:"ca_cert,omitempty"`
+}
+
+// Target is the check-in directive for a machine of this OS and arch.
+func (r Release) Target(goos, arch string) *contract.ReleaseTarget {
+	a, ok := r.Manifest.Artifact(goos, arch)
+	if !ok {
+		return nil
+	}
+	return &contract.ReleaseTarget{Version: r.Manifest.Version, SHA256: a.SHA256,
+		URL: "/api/fleet/artifact?os=" + url.QueryEscape(goos) + "&arch=" + url.QueryEscape(arch)}
+}
+
+// Approval is POST /api/fleet/release. Provision replaces the publisher key
+// (first approval or rotation); otherwise the key must match the held one.
+type Approval struct {
+	Signed         []byte `json:"signed_release"`
+	Key            []byte `json:"public_key"`
+	Origin         string `json:"origin"`
+	CACert         string `json:"ca_cert,omitempty"`
+	AllowDowngrade bool   `json:"allow_downgrade,omitempty"`
+	Provision      bool   `json:"provision,omitempty"`
+}
+
+// Self is the queue's own upgrade. The queue runs an approved release
+// before any worker is sent it: approval replaces the queue's binary and
+// restarts it, and the restarted queue (Converge) then names the release in
+// check-in replies. So no worker downloads through a queue that is about to
+// restart, and a publisher the queue can't fetch from refuses the approval
+// before anything is stored.
+type Self struct {
+	Running string // this binary's release
+	Exe     string // its installed path, replaced in place
+	Restart func() // the approved binary is at Exe: restart into it
+}
+
+func fleetHandler(q contract.Queue, self *Self) http.Handler {
+	m := http.NewServeMux()
+	current := func(ctx context.Context) (Release, bool, error) {
+		var r Release
+		raw, err := q.Setting(ctx, contract.SettingRelease)
+		if err != nil || len(raw) == 0 {
+			return r, false, err
+		}
+		return r, true, json.Unmarshal(raw, &r)
+	}
+	m.HandleFunc("GET /api/fleet/release", func(w http.ResponseWriter, req *http.Request) {
+		r, ok, err := current(req.Context())
+		switch {
+		case err != nil:
+			apiError(w, 500, "request_failed", "release unreadable")
+		case !ok:
+			apiError(w, 404, contract.CodeArtifactUnknown, "no release is approved")
+		default:
+			reply(w, r)
+		}
+	})
+	m.HandleFunc("POST /api/fleet/release", func(w http.ResponseWriter, req *http.Request) {
+		var a Approval
+		if !decode(w, req, &a) {
+			return
+		}
+		old, ok, err := current(req.Context())
+		if err != nil {
+			apiError(w, 500, "request_failed", "release unreadable")
+			return
+		}
+		r, err := approve(a, old, ok)
+		if err != nil {
+			apiError(w, 409, "release_refused", err.Error())
+			return
+		}
+		next := ""
+		if self != nil && r.Manifest.Version != self.Running {
+			if next, err = self.stage(req.Context(), r); err != nil {
+				apiError(w, 502, "release_refused", "the queue cannot install this release: "+err.Error())
+				return
+			}
+			defer os.Remove(next) // already renamed unless something failed
+			r.Targets = nil       // workers are sent it once the queue runs it
+		}
+		value, _ := json.Marshal(r)
+		if err := q.SetSetting(req.Context(), contract.SettingRelease, value); err != nil {
+			apiError(w, 500, "request_failed", "release not stored")
+			return
+		}
+		if next != "" {
+			if err := os.Rename(next, self.Exe); err != nil {
+				apiError(w, 500, "request_failed", "release stored, but the queue binary was not replaced: "+err.Error())
+				return
+			}
+		}
+		// A sized reply is whole once flushed, so the restart that closes
+		// every connection can't cut it short.
+		body, _ := json.Marshal(map[string]string{"approved_version": r.Manifest.Version, "origin": r.Origin})
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		w.Write(body)
+		if next != "" {
+			http.NewResponseController(w).Flush()
+			self.Restart()
+		}
+	})
+	m.HandleFunc("GET /api/fleet/artifact", func(w http.ResponseWriter, req *http.Request) {
+		r, ok, err := current(req.Context())
+		a, found := r.Manifest.Artifact(req.URL.Query().Get("os"), req.URL.Query().Get("arch"))
+		if err != nil || !ok || !found {
+			apiError(w, 404, contract.CodeArtifactUnknown, "no approved artifact for that target")
+			return
+		}
+		resp, err := publisher(r.CACert).Get(r.Origin + "/" + a.File)
+		if err != nil {
+			apiError(w, 502, "request_failed", "publisher unreachable")
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			apiError(w, 502, "request_failed", fmt.Sprintf("publisher answered HTTP %d", resp.StatusCode))
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(a.Size))
+		w.Header().Set("ETag", `"`+a.SHA256+`"`)
+		io.CopyN(w, resp.Body, a.Size) // the worker verifies size and digest
+	})
+	return m
+}
+
+// approve checks an approval against the release already held.
+func approve(a Approval, old Release, held bool) (Release, error) {
+	if held && !a.Provision && string(a.Key) != string(old.Key) {
+		return Release{}, errors.New("publisher key differs from the provisioned key; rotate with --release-key")
+	}
+	m, err := Verify(a.Signed, a.Key)
+	if err != nil {
+		return Release{}, err
+	}
+	if u, err := url.Parse(a.Origin); err != nil || u.Scheme != "https" || u.Host == "" {
+		return Release{}, errors.New("release origin must be an https directory")
+	}
+	if held && semver.Compare(m.Version, old.Manifest.Version) <= 0 && !a.AllowDowngrade {
+		return Release{}, fmt.Errorf("release %s is not newer than approved %s; pass --allow-downgrade", m.Version, old.Manifest.Version)
+	}
+	r := Release{Signed: a.Signed, Key: a.Key, Manifest: m, Origin: strings.TrimRight(a.Origin, "/"), CACert: a.CACert}
+	r.Targets = r.targets()
+	return r, nil
+}
+
+// targets is the check-in directive for every artifact in the release.
+func (r Release) targets() map[string]contract.ReleaseTarget {
+	t := map[string]contract.ReleaseTarget{}
+	for _, art := range r.Manifest.Artifacts {
+		t[art.OS+"/"+art.Arch] = *r.Target(art.OS, art.Arch)
+	}
+	return t
+}
+
+// Converge runs before the queue serves. When the approved release is not
+// the one running, it puts the approved binary at Exe and returns true:
+// restart into it. When it is the one running, workers are sent it.
+func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, err error) {
+	raw, err := q.Setting(ctx, contract.SettingRelease)
+	if err != nil || len(raw) == 0 {
+		return false, err
+	}
+	var r Release
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return false, err
+	}
+	if r.Manifest.Version != s.Running {
+		next, err := s.stage(ctx, r)
+		if err != nil {
+			return false, err
+		}
+		defer os.Remove(next)
+		return true, os.Rename(next, s.Exe)
+	}
+	if len(r.Targets) > 0 {
+		return false, nil
+	}
+	r.Targets = r.targets()
+	value, _ := json.Marshal(r)
+	return false, q.SetSetting(ctx, contract.SettingRelease, value)
+}
+
+// stage fetches this machine's artifact of r from the publisher to Exe.next
+// and verifies its size and SHA-256 against the signed manifest.
+func (s *Self) stage(ctx context.Context, r Release) (string, error) {
+	a, ok := r.Manifest.Artifact(runtime.GOOS, runtime.GOARCH)
+	if !ok {
+		return "", fmt.Errorf("release %s has no %s/%s artifact", r.Manifest.Version, runtime.GOOS, runtime.GOARCH)
+	}
+	// The installed binary already being this artifact means it reports a
+	// version other than the one it was released as; restarting into it
+	// would only repeat this.
+	if sum, _, err := fileSum(s.Exe); err == nil && sum == a.SHA256 {
+		return "", fmt.Errorf("the installed binary is release %s but reports %s", r.Manifest.Version, s.Running)
+	}
+	next := s.Exe + ".next"
+	if err := download(ctx, publisher(r.CACert), r.Origin+"/"+a.File, a, next); err != nil {
+		os.Remove(next)
+		return "", err
+	}
+	if err := keepSigningIdentifier(s.Exe, next); err != nil {
+		os.Remove(next)
+		return "", err
+	}
+	return next, nil
+}
+
+// download writes the artifact at u to path, checking its size and SHA-256.
+func download(ctx context.Context, hc *http.Client, u string, a Artifact, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: HTTP %d", u, resp.StatusCode)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, a.Size+1))
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if n != a.Size || hex.EncodeToString(h.Sum(nil)) != a.SHA256 {
+		return fmt.Errorf("%s does not match the signed manifest", a.File)
+	}
+	return nil
+}
+
+// publisher is an HTTPS client trusting the publisher's CA when one is held.
+func publisher(ca string) *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if ca != "" {
+		t.TLSClientConfig.RootCAs = x509.NewCertPool()
+		t.TLSClientConfig.RootCAs.AppendCertsFromPEM([]byte(ca))
+	}
+	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+const releaseUsage = `usage: myce release approve VERSION [--allow-downgrade] [--verify-only]
+       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--release-ca PEM] [--allow-downgrade] [--verify-only]
+       myce release manifest --dir DIR --version VERSION --signing-key PRIVATE_PEM [--commit COMMIT] [--assembly-receipt FILE --assembly-sha256 SHA256]
+       myce release build-targets`
+
+func releaseCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	switch {
+	case len(args) == 1 && args[0] == "build-targets":
+		for _, t := range Targets {
+			fmt.Fprintf(stdout, "%s %s %d\n", t.OS, t.Arch, map[bool]int{true: 1}[t.Cgo])
+		}
+		return nil
+	case len(args) > 0 && args[0] == "approve":
+		return approveCmd(ctx, args[1:], stdout, stderr)
+	case len(args) > 0 && args[0] == "manifest":
+		return manifestCmd(args[1:], stderr)
+	}
+	return errors.New(releaseUsage)
+}
+
+func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	f := flag.NewFlagSet("release approve", flag.ContinueOnError)
+	f.SetOutput(stderr)
+	manifest := f.String("release-manifest", "", "signed release JSON, for provisioning or key rotation")
+	keyFile := f.String("release-key", "", "publisher Ed25519 public key PEM, for provisioning or rotation")
+	origin := f.String("release-url", "", "publisher HTTPS directory, for provisioning or rotation")
+	caFile := f.String("release-ca", "", "publisher CA PEM (default ordinary HTTPS trust)")
+	verifyOnly := f.Bool("verify-only", false, "verify the signed release without approving it")
+	force := f.Bool("allow-downgrade", false, "replace an equal or newer approval")
+	a := authorityFlags(f)
+	if err := parseMixed(f, args); err != nil {
+		return err
+	}
+	provisioned := *manifest == "" && *keyFile == "" && *origin == "" && *caFile == ""
+	if !(provisioned && f.NArg() == 1 || f.NArg() == 0 && *manifest != "" && *keyFile != "" && *origin != "") {
+		return errors.New("usage: myce release approve VERSION, or with --release-manifest, --release-key and --release-url")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	ap := Approval{Origin: strings.TrimRight(*origin, "/"), AllowDowngrade: *force, Provision: !provisioned}
+	if provisioned {
+		// The queue's approved release names the publisher key, CA and the
+		// directory beside which every version is published.
+		var cur Release
+		if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &cur); err != nil {
+			return err
+		}
+		u, err := url.Parse(cur.Origin)
+		if err != nil {
+			return err
+		}
+		u.Path = path.Join(path.Dir(u.Path), f.Arg(0))
+		ap.Origin, ap.Key, ap.CACert = u.String(), cur.Key, cur.CACert
+		if ap.Signed, err = fetch(ctx, publisher(cur.CACert), ap.Origin+"/release.json"); err != nil {
+			return err
+		}
+	} else {
+		if ap.Signed, err = os.ReadFile(*manifest); err != nil {
+			return err
+		}
+		if ap.Key, err = readPublicKey(*keyFile); err != nil {
+			return err
+		}
+		if *caFile != "" {
+			ca, err := os.ReadFile(*caFile)
+			if err != nil {
+				return err
+			}
+			ap.CACert = string(ca)
+		}
+	}
+	m, err := Verify(ap.Signed, ap.Key)
+	if err != nil {
+		return err
+	}
+	if provisioned && m.Version != f.Arg(0) {
+		return fmt.Errorf("%s/release.json is signed for %s", ap.Origin, m.Version)
+	}
+	if *verifyOnly {
+		return json.NewEncoder(stdout).Encode(map[string]string{"verified_version": m.Version, "origin": ap.Origin})
+	}
+	var raw []byte
+	if err := c.Call(ctx, http.MethodPost, "/api/fleet/release", ap, &raw); err != nil {
+		return err
+	}
+	_, err = stdout.Write(raw)
+	return err
+}
+
+func fetch(ctx context.Context, hc *http.Client, u string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: HTTP %d", u, resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+}
+
+func readPublicKey(file string) (ed25519.PublicKey, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	p, _ := pem.Decode(b)
+	if p == nil {
+		return nil, errors.New("release key must be an Ed25519 public key PEM")
+	}
+	k, err := x509.ParsePKIXPublicKey(p.Bytes)
+	key, ok := k.(ed25519.PublicKey)
+	if err != nil || !ok {
+		return nil, errors.New("release key must be an Ed25519 public key PEM")
+	}
+	return key, nil
+}
+
+// manifestCmd signs the manifest of the artifacts in a release directory.
+func manifestCmd(args []string, stderr io.Writer) error {
+	f := flag.NewFlagSet("release manifest", flag.ContinueOnError)
+	f.SetOutput(stderr)
+	dir := f.String("dir", "", "release artifacts directory")
+	version := f.String("version", "", "release version")
+	keyFile := f.String("signing-key", "", "private Ed25519 PKCS8 PEM (mode 0600)")
+	f.String("commit", "", "release source commit")
+	receipt := f.String("assembly-receipt", "", "assembly receipt")
+	receiptSum := f.String("assembly-sha256", "", "independently retained SHA-256 of the assembly receipt")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || *dir == "" || *keyFile == "" || (*receipt == "") != (*receiptSum == "") {
+		return errors.New(releaseUsage)
+	}
+	if *receipt != "" {
+		ref, err := client.Identify(*receipt)
+		if err != nil || ref.SHA256 != *receiptSum {
+			return errors.New("assembly receipt does not match its retained SHA-256")
+		}
+	}
+	m := Manifest{Version: *version, WorkerProtocol: contract.WorkerProtocol}
+	for _, t := range Targets {
+		name := "myce-" + t.OS + "-" + t.Arch
+		ref, err := client.Identify(filepath.Join(*dir, name))
+		if err != nil {
+			return err
+		}
+		m.Artifacts = append(m.Artifacts, Artifact{t.OS, t.Arch, name, ref.SHA256, ref.SizeBytes})
+	}
+	signed, err := Sign(m, *keyFile)
+	if err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(*dir, "release.json"), signed, 0o644)
+}
+
+// Sign signs a valid manifest with a private key file nobody else can read.
+func Sign(m Manifest, keyFile string) ([]byte, error) {
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return nil, errors.New("release signing key must be a private file (chmod 600)")
+	}
+	b, err := os.ReadFile(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	p, _ := pem.Decode(b)
+	if p == nil {
+		return nil, errors.New("release signing key must be PKCS8 Ed25519 PEM")
+	}
+	k, err := x509.ParsePKCS8PrivateKey(p.Bytes)
+	key, ok := k.(ed25519.PrivateKey)
+	if err != nil || !ok {
+		return nil, errors.New("release signing key must be PKCS8 Ed25519 PEM")
+	}
+	raw, _ := json.Marshal(m)
+	return json.Marshal(Signed{Manifest: raw, Signature: ed25519.Sign(key, raw)})
+}
+
+// Upgrade replaces the binary at exe with the approved release for this
+// machine when it differs from running. It reads the signed release from
+// the queue, verifies it with the publisher key, fetches the artifact
+// through the queue, verifies size and SHA-256, and renames it over exe
+// (same path). The worker then exits; its service manager restarts it and
+// the new worker adopts the running attempts (MY-55).
+func Upgrade(ctx context.Context, c *client.Client, running, exe string) (version string, err error) {
+	var r Release
+	if err := c.Call(ctx, http.MethodGet, "/api/fleet/release", nil, &r); err != nil {
+		return "", err
+	}
+	m, err := Verify(r.Signed, r.Key)
+	if err != nil {
+		return "", err
+	}
+	if m.Version == running {
+		return running, nil
+	}
+	a, ok := m.Artifact(runtime.GOOS, runtime.GOARCH)
+	if !ok {
+		return "", fmt.Errorf("release %s has no %s/%s artifact", m.Version, runtime.GOOS, runtime.GOARCH)
+	}
+	next := exe + ".next"
+	defer os.Remove(next)
+	if err := c.GetPath(ctx, r.Target(a.OS, a.Arch).URL, contract.FileRef{SHA256: a.SHA256, SizeBytes: a.Size}, next); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(next, 0o755); err != nil {
+		return "", err
+	}
+	if err := keepSigningIdentifier(exe, next); err != nil {
+		return "", err
+	}
+	return m.Version, os.Rename(next, exe)
+}
+
+func parseMixed(f *flag.FlagSet, args []string) error {
+	var options, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "-") {
+			positional = append(positional, arg)
+			continue
+		}
+		options = append(options, arg)
+		name, _, inline := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if o := f.Lookup(name); o != nil && !inline && i+1 < len(args) {
+			if b, ok := o.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+				i++
+				options = append(options, args[i])
+			}
+		}
+	}
+	return f.Parse(append(options, positional...))
+}

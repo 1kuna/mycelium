@@ -1,0 +1,213 @@
+package core
+
+import (
+	"sync"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// midPass lands a change the first time a pass plans with ready true, as a
+// concurrent request would: at once when the queue lock is free (as it was
+// while passes planned off the lock), else as soon as the pass lets go.
+// It records whether the pass's decision was already committed then.
+type midPass struct {
+	e       *env
+	mu      sync.Mutex
+	ready   func(contract.Snapshot) bool
+	change  func() error
+	decided func() bool // the start or stop the pass would make is committed
+	fired   bool
+	landed  chan struct{}
+	err     error
+	before  bool // decided when the change landed
+}
+
+// arm sets the change the next ready pass lands.
+func (m *midPass) arm(ready func(contract.Snapshot) bool, decided func() bool, change func() error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ready, m.decided, m.change = ready, decided, change
+}
+
+func (m *midPass) during(s contract.Snapshot) {
+	m.mu.Lock()
+	fire := !m.fired && m.change != nil && m.ready(s)
+	m.fired = m.fired || fire
+	change, decided := m.change, m.decided
+	m.mu.Unlock()
+	if !fire {
+		return
+	}
+	land := func() {
+		err := change()
+		before := decided()
+		m.mu.Lock()
+		m.err, m.before = err, before
+		m.mu.Unlock()
+		close(m.landed)
+	}
+	if m.e.q.mu.TryLock() {
+		m.e.q.mu.Unlock()
+		land()
+		return
+	}
+	go land()
+}
+
+// MY-30/MY-70: a pass commits only decisions made on the state it commits
+// on. Each case changes an input while a pass plans: a production submit, a
+// tool a waiting production job needs, a project limit opening, a policy
+// edit reversing tiers, a device taken off and a beneficiary cancelled. No
+// start or stop the pass would make commits after that change landed.
+func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
+	// The start cases arm before submitting their lower-ranked job, the one
+	// job of project "x", so no pass places it unarmed.
+	queuedIdle := func(s contract.Snapshot) bool {
+		for _, j := range s.Jobs {
+			if j.Project == "x" && j.State == contract.StateQueued && j.Running == nil {
+				return true
+			}
+		}
+		return false
+	}
+	// startedOn: the pass's start of project x's job on machine is
+	// committed. A later pass may start it elsewhere on the changed state.
+	startedOn := func(e *env, machine string) func() bool {
+		return func() bool {
+			e.q.mu.Lock()
+			defer e.q.mu.Unlock()
+			for _, a := range e.q.attempts {
+				if j := e.q.jobs[a.Ref.Job]; j != nil && j.Spec.Project == "x" && a.Machine == machine {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	x := spec("exp")
+	x.Project = "x"
+	stopping := func(e *env, id *string) func() bool {
+		return func() bool { return e.job(*id).State == contract.StateStopping }
+	}
+	pending := func(e *env) func(contract.Snapshot) bool {
+		return func(contract.Snapshot) bool {
+			e.planner.mu.Lock()
+			defer e.planner.mu.Unlock()
+			return len(e.planner.stops) > 0
+		}
+	}
+	inv := func(tools ...string) contract.Checkin {
+		i := inventory
+		i.Tools = tools
+		return contract.Checkin{Machine: "m2", Session: "s2", Inventory: &i, Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: i.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}}
+	}
+	cases := []struct {
+		name  string
+		setup func(e *env, rp *rankPlanner, m *midPass)
+	}{
+		{"production submitted", func(e *env, _ *rankPlanner, m *midPass) {
+			e.checkin("m1", "s1")
+			p := spec("serve")
+			p.Class = "production"
+			m.arm(queuedIdle, startedOn(e, "m1"), func() error { _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: p}); return err })
+			e.submit(x)
+		}},
+		{"tool published", func(e *env, _ *rankPlanner, m *midPass) {
+			if _, err := e.q.Checkin(e.ctx, inv()); err != nil {
+				t.Fatal(err)
+			}
+			p := spec("serve")
+			p.Class, p.Needs.Tools = "production", []string{"sox"}
+			e.submit(p)
+			m.arm(queuedIdle, startedOn(e, "m2"), func() error { _, err := e.q.Checkin(e.ctx, inv("sox")); return err })
+			e.submit(x)
+		}},
+		{"project limit opens", func(e *env, rp *rankPlanner, m *midPass) {
+			rp.limit = true
+			doc := []byte("version: 1\ntiers:\n  - name: prod\n    selectors: [\"prod/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\nprojects:\n  prod: {max_concurrent: 1}\n")
+			if _, err := e.q.SetPolicy(e.ctx, doc, 0); err != nil {
+				t.Fatal(err)
+			}
+			e.checkin("m2", "s2")
+			a := spec("a")
+			a.Project, a.AllowedMachines = "prod", []string{"m1"}
+			e.submit(a)
+			r := e.start("m1", "s1")
+			p := spec("p")
+			p.Project, p.Class, p.AllowedMachines = "prod", "production", []string{"m2"}
+			e.submit(p)
+			m.arm(queuedIdle, startedOn(e, "m2"), func() error { return e.complete("m1", "s1", r, true, "", nil) })
+			e.submit(x)
+		}},
+		{"policy reverses tiers", func(e *env, _ *rankPlanner, m *midPass) {
+			first := []byte("version: 1\ntiers:\n  - name: a\n    selectors: [\"a/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
+			second := []byte("version: 1\ntiers:\n  - name: v\n    selectors: [\"v/*\"]\n  - name: rest\n    selectors: [\"*/*\"]\n")
+			pol, err := e.q.SetPolicy(e.ctx, first, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := spec("v")
+			v.Project = "v"
+			id := e.submit(v).ID
+			r := e.start("m1", "s1")
+			b := spec("b")
+			b.Project, b.AllowedMachines = "a", []string{"m1"}
+			ben := e.submit(b)
+			e.tick()
+			m.arm(pending(e), stopping(e, &id), func() error { _, err := e.q.SetPolicy(e.ctx, second, pol.Revision); return err })
+			e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopRank, Save: true, For: ben.ID})
+		}},
+		{"device taken off", func(e *env, rp *rankPlanner, m *midPass) {
+			rp.edit = func(p *contract.Plan) {
+				for i := range p.Starts {
+					p.Starts[i].Devices = []string{"gpu0"}
+				}
+			}
+			e.checkin("m1", "s1")
+			m.arm(queuedIdle, startedOn(e, "m1"), func() error {
+				_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Device: "gpu0", Off: true})
+				return err
+			})
+			e.submit(x)
+		}},
+		{"beneficiary cancelled", func(e *env, _ *rankPlanner, m *midPass) {
+			exp := spec("train")
+			exp.Resumable, exp.CheckpointPolicy = true, "local_files"
+			id := e.submit(exp).ID
+			r := e.start("m1", "s1")
+			p := spec("serve")
+			p.Class = "production"
+			prod := e.submit(p).ID
+			e.tick()
+			m.arm(pending(e), stopping(e, &id), func() error { _, err := e.q.Cancel(e.ctx, prod); return err })
+			e.planner.stop(contract.Stop{Ref: r, Cause: contract.StopPreempt, Save: true, Grace: time.Minute, For: prod})
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			m := &midPass{e: e, landed: make(chan struct{})}
+			rp := &rankPlanner{inner: e.planner, during: m.during}
+			e.cfg.Planner = rp
+			e.reopen()
+			c.setup(e, rp, m)
+			e.tick()
+			e.tick()
+			m.mu.Lock()
+			fired := m.fired
+			m.mu.Unlock()
+			if !fired {
+				t.Fatal("no pass planned with the change armed")
+			}
+			<-m.landed
+			if m.err != nil {
+				t.Fatal(m.err)
+			}
+			if m.decided() && !m.before {
+				t.Fatal("the pass committed a decision made before the change it committed after")
+			}
+		})
+	}
+}
