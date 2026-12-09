@@ -131,7 +131,7 @@ func checkUnprovenMemoryStop(t *testing.T, reason string, expected uint64) {
 	peer := f.submit(s)
 	f.until("peer waits for the exclusive GPU", func() bool {
 		h := f.job(peer.ID).Hold
-		return h != nil && strings.Contains(h.Detail, "free metal card")
+		return h != nil && strings.Contains(h.Detail, "exclusive use of the metal device")
 	})
 	if err := m.exit(j.ID, 1, nil); err != nil {
 		t.Fatal(err)
