@@ -253,9 +253,9 @@ func (e *estimator) Estimate(job string, work contract.WorkKey, v contract.Varia
 	}
 	out.Setup = e.setup(work, v, m, exact, plat)
 	fam := family(vk, layout)
-	out.PeakHost = e.peak(work, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
+	out.PeakHost, out.DeclaredHost = e.peak(work, fam, "ram", poolCeiling(m, "ram", m.Inventory.RAMBytes), firstRunHost(v, layout))
 	if v.Cards > 0 && layout != "unified" {
-		out.PeakCard = e.peak(work, fam, "card", cardCeiling(m, v.Target.Platform), contract.WholeCard)
+		out.PeakCard, _ = e.peak(work, fam, "card", cardCeiling(m, v.Target.Platform), contract.WholeCard)
 	}
 	return out
 }
@@ -302,27 +302,27 @@ func (e *estimator) setup(work contract.WorkKey, v contract.Variant, m contract.
 // finds the machine too small. With no window: the typed first-run figure,
 // then the median first-run peak on the platform family, then the reach
 // (R6). A discrete card with no measured peak is the whole card.
-func (e *estimator) peak(work contract.WorkKey, fam, pool string, reach, typed uint64) uint64 {
+func (e *estimator) peak(work contract.WorkKey, fam, pool string, reach, typed uint64) (uint64, bool) {
 	if w := e.windows[string(work)+"\x00"+fam+"\x00"+pool]; w != nil {
 		if w.raised > 0 {
 			if capped := min(w.raised, reach); capped > w.from {
-				return capped
+				return capped, false
 			}
-			return w.raised
+			return w.raised, false
 		}
 		if len(w.peaks) > 0 {
-			return w.e()
+			return w.e(), false
 		}
 	}
 	if typed > 0 {
-		return typed
+		return typed, true
 	}
 	if f := e.firsts[fam+"\x00"+pool]; len(f) > 0 {
 		s := slices.Clone(f)
 		slices.Sort(s)
-		return s[len(s)/2]
+		return s[len(s)/2], false
 	}
-	return reach
+	return reach, false
 }
 
 func firstRunHost(v contract.Variant, layout string) uint64 {

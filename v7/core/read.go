@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"path"
 	"slices"
@@ -221,8 +222,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			text += ": " + r.Detail
 		}
 		out.Reason, out.Hold = text, r.Hold(text)
+		out.VariantAdvice = r.VariantAdvice
 	case len(j.Children) > 0:
-		out.Reason = itoa(q.pieces[j.ID].n) + "/" + itoa(len(j.Children)) + " pieces accepted"
+		out.Reason, out.VariantAdvice = q.pieceStatus(j)
 	}
 	if j.CancelledAt != nil || j.State == contract.StateCancelled {
 		c := q.cancellation(j)
@@ -250,6 +252,36 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		}
 	}
 	return out
+}
+
+// pieceStatus explains the remaining pieces using the live children and
+// the completion tally. Finished children need no database reads.
+func (q *Queue) pieceStatus(j *store.Job) (string, []string) {
+	tally := q.pieces[j.ID]
+	counts := map[contract.JobState]int{}
+	for _, end := range tally.ends {
+		counts[end.state]++
+	}
+	var advice []string
+	for _, id := range j.Children {
+		if c := q.jobs[id]; c != nil {
+			counts[c.State]++
+			if r := q.reason(c); r != nil {
+				for _, a := range r.VariantAdvice {
+					if !slices.Contains(advice, a) {
+						advice = append(advice, a)
+					}
+				}
+			}
+		}
+	}
+	text := fmt.Sprintf("%d/%d pieces accepted", tally.n, len(j.Children))
+	for _, state := range []contract.JobState{contract.StateRunning, contract.StateQueued, contract.StateStopping, contract.StatePaused, contract.StateCancelled, contract.StateFailed} {
+		if n := counts[state]; n > 0 {
+			text += fmt.Sprintf(", %d %s", n, state)
+		}
+	}
+	return text, advice
 }
 
 // applicationProgress is r6.77's application_progress for the current
@@ -505,6 +537,9 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (contract.Wait
 			Spec: &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}}
 		if r := q.reason(j); r != nil && !j.State.Terminal() {
 			s.Reason = r.Code
+			s.VariantAdvice = r.VariantAdvice
+		} else if len(j.Children) > 0 && !j.State.Terminal() {
+			s.Reason, s.VariantAdvice = q.pieceStatus(j)
 		} else {
 			s.Reason = j.Reason
 		}

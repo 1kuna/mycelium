@@ -1650,3 +1650,21 @@ func TestFanOutPauseLeavesFinishedPiecesAlone(t *testing.T) {
 		t.Fatalf("finished piece rewritten: revision %d -> %d", before, after)
 	}
 }
+
+func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
+	e := newEnv(t)
+	parent := e.submit(fanOutSpec())
+	pieces := parent.FanOut.Children
+	if _, err := e.q.Pause(e.ctx, pieces[0], contract.PauseJobRequest{Reason: "verify the inputs"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Cancel(e.ctx, pieces[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.job(parent.ID).Reason; got != "0/2 pieces accepted, 1 paused, 1 cancelled" {
+		t.Fatalf("parent reason = %q", got)
+	}
+	if got := e.job(pieces[0]).Reason; got != "paused: verify the inputs" {
+		t.Fatalf("pause reason = %q", got)
+	}
+}

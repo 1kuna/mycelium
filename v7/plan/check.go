@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"mycelium/v7/contract"
@@ -80,8 +81,8 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	for _, j := range p.order {
 		p.replay(j, pl, starts, stopsFor[j.v.ID], fences[j.v.ID], fail)
 	}
-	p.out.Reasons = pl.Reasons
-	if want := p.idle(); !slices.Equal(want, pl.Idle) {
+	p.out.Reasons = maps.Clone(pl.Reasons)
+	if want := p.idle(p.advise()); !slices.Equal(want, pl.Idle) {
 		fail("idle slots %v, want %v", pl.Idle, want)
 	}
 	return errs

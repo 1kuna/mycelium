@@ -312,15 +312,16 @@ func VariantKeyOn(v Variant, k MachineKind) string {
 
 // Estimate is the one estimate per (work, variant, machine).
 type Estimate struct {
-	Duration time.Duration `json:"duration"`  // decayed mean of accepted run time; Unknown with no history
-	Spread   time.Duration `json:"spread"`    // decayed spread; Unknown with no history
-	Setup    time.Duration `json:"setup"`     // 0 when prepared; Unknown when unprepared with no history
-	Success  float64       `json:"success"`   // accepted / attributed ends; 1 with no history
-	Samples  float64       `json:"samples"`   // effective sample count
-	PeakHost uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
-	PeakCard uint64        `json:"peak_card"` // memory v2 E per card
-	Cores    float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
-	SaveTime time.Duration `json:"save_time"` // measured save; Unknown with none
+	Duration     time.Duration `json:"duration"`  // decayed mean of accepted run time; Unknown with no history
+	Spread       time.Duration `json:"spread"`    // decayed spread; Unknown with no history
+	Setup        time.Duration `json:"setup"`     // 0 when prepared; Unknown when unprepared with no history
+	Success      float64       `json:"success"`   // accepted / attributed ends; 1 with no history
+	Samples      float64       `json:"samples"`   // effective sample count
+	PeakHost     uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
+	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
+	PeakCard     uint64        `json:"peak_card"` // memory v2 E per card
+	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
+	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
 }
 
 // T is the expected time to an accepted result for a route that starts
@@ -540,11 +541,12 @@ type Fence struct {
 // could use it doesn't start there. Legitimate only under another owner's
 // reason, or a Mycelium reason still inside its By.
 type IdleSlot struct {
-	Machine    string
-	Slot       string // device ID or "cpu"
-	Job        string // the waiting job that could use it
-	Code       string // the blocking reason code
-	Legitimate bool
+	Machine     string
+	Slot        string // device ID or "cpu"
+	Job         string // the waiting job that could use it
+	Code        string // the blocking reason code
+	Legitimate  bool
+	Opportunity bool // the author could add a route by adapting the job
 }
 
 // Planner is the pure placement function (package plan).

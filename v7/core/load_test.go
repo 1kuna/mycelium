@@ -203,7 +203,7 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	checkinsDuring(e, "view", func() error {
 		v, err := e.q.View(e.ctx)
 		for _, j := range v.Jobs {
-			if j.ID == "fan000" && j.Reason != fmt.Sprintf("%d/%d pieces accepted", finished, pieces) {
+			if j.ID == "fan000" && j.Reason != fmt.Sprintf("%d/%d pieces accepted, %d queued", finished, pieces, pieces-finished) {
 				return fmt.Errorf("fan-out reason %q", j.Reason)
 			}
 		}
