@@ -38,26 +38,29 @@ import (
 
 // Cache is one machine's environment cache under root:
 //
-//	envs/KEY/            a built environment and its .myce-env.json marker
-//	envs/KEY/.myce-checks/ID.json   a passed qualification check
-//	envs/.build-KEY/     a build under way, or stopped part way: the next build of KEY carries on in it
-//	ext/DIGEST/          an extension's files, for checks and builds
-//	downloads/           the package managers' download caches
+//	envs-v2/KEY/                  a build at its permanent path
+//	envs-v2/KEY/.myce-env.json    an atomically published completed build
+//	envs-v2/KEY/.myce-checks/     passed qualification checks
+//	ext/DIGEST/                 an extension's files, for checks and builds
+//	downloads/                  the package managers' download caches
 type Cache struct {
 	root  string
 	run   contract.Runner
 	sweep contract.Sweeper
 
-	mu       sync.Mutex
-	inUse    map[string]int
-	held     map[string][]string // a Prepare's key -> the sidecar environments it also holds
-	keyLock  map[string]*sync.Mutex
-	building map[string]bool // keys whose build folder a Prepare is using
-	toolMu   sync.Mutex      // one pinned tool download at a time
+	mu      sync.Mutex
+	inUse   map[string]int
+	held    map[string][]string // a Prepare's key -> the sidecar environments it also holds
+	keyLock map[string]*sync.Mutex
+	toolMu  sync.Mutex // one pinned tool download at a time
 }
 
-// buildPrefix names a build folder: envs/.build-KEY.
-const buildPrefix = ".build-"
+// Leave the old envs directory outside the active cache. Its builds were
+// relocated, and adopted attempts may still be using files in those trees.
+const (
+	envsDir    = "envs-v2"
+	markerFile = ".myce-env.json"
+)
 
 // stepFile, in a build folder, holds the custody of the build step under
 // way, so a later worker process can find a step that outlived its own.
@@ -88,14 +91,14 @@ var _ contract.Environments = (*Cache)(nil)
 
 // New opens the cache at root and registers it with the machine's sweep.
 func New(root string, sweep contract.Sweeper, run contract.Runner) contract.Environments {
-	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, held: map[string][]string{}, keyLock: map[string]*sync.Mutex{}, building: map[string]bool{}}
+	c := &Cache{root: root, run: run, sweep: sweep, inUse: map[string]int{}, held: map[string][]string{}, keyLock: map[string]*sync.Mutex{}}
 	if sweep != nil {
 		sweep.Register(c)
 	}
 	return c
 }
 
-func (c *Cache) envDir(key string) string { return filepath.Join(c.root, "envs", key) }
+func (c *Cache) envDir(key string) string { return filepath.Join(c.root, envsDir, key) }
 
 func (c *Cache) lockKey(key string) func() {
 	c.mu.Lock()
@@ -122,7 +125,7 @@ func (c *Cache) tryLockKey(key string) (func(), bool) {
 
 func readMarker(dir string) (marker, error) {
 	var m marker
-	b, err := os.ReadFile(filepath.Join(dir, ".myce-env.json"))
+	b, err := os.ReadFile(filepath.Join(dir, markerFile))
 	if err == nil {
 		err = json.Unmarshal(b, &m)
 	}
@@ -149,13 +152,10 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	if recipe.Key == "" {
 		recipe.Key = RecipeKey(recipe)
 	}
-	act, err := c.present(ctx, recipe, r.Extension, r.OOMScoreAdj, logs)
+	act, err := c.acquire(ctx, recipe, r.OOMScoreAdj, logs)
 	if err != nil {
 		return contract.Activation{}, err
 	}
-	c.mu.Lock()
-	c.inUse[recipe.Key]++
-	c.mu.Unlock()
 	if r.Extension != nil {
 		// r6.77's order: the variant's setup once per cache, then its check
 		// run as the variant's execution (main env and sidecars, the check
@@ -208,12 +208,11 @@ func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contrac
 		if recipe.Key == "" {
 			recipe.Key = RecipeKey(recipe)
 		}
-		sa, err := c.present(ctx, recipe, x, r.OOMScoreAdj, logs)
+		sa, err := c.acquire(ctx, recipe, r.OOMScoreAdj, logs)
 		if err != nil {
 			return err
 		}
 		c.mu.Lock()
-		c.inUse[recipe.Key]++
 		c.held[act.Key] = append(c.held[act.Key], recipe.Key)
 		c.mu.Unlock()
 		envs[sc.Environment] = sa
@@ -314,11 +313,16 @@ func (c *Cache) Release(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, k := range append(c.held[key], key) {
-		if c.inUse[k]--; c.inUse[k] <= 0 {
-			delete(c.inUse, k)
-		}
+		c.release(k)
 	}
 	delete(c.held, key)
+}
+
+// release drops one hold with c.mu held.
+func (c *Cache) release(key string) {
+	if c.inUse[key]--; c.inUse[key] <= 0 {
+		delete(c.inUse, key)
+	}
 }
 
 func activation(dir string, m marker) contract.Activation {
@@ -332,31 +336,34 @@ func activation(dir string, m marker) contract.Activation {
 	return a
 }
 
-// present returns the built environment, building it first when absent.
-func (c *Cache) present(ctx context.Context, r contract.EnvironmentRecipe, x *contract.Extension, oomScore int, logs io.Writer) (contract.Activation, error) {
+// acquire holds an environment from the start of preparation through Release.
+// Claim it under the key lock so the sweep cannot evict it before launch.
+func (c *Cache) acquire(ctx context.Context, r contract.EnvironmentRecipe, oomScore int, logs io.Writer) (_ contract.Activation, err error) {
 	unlock := c.lockKey(r.Key)
 	defer unlock()
+	c.mu.Lock()
+	c.inUse[r.Key]++
+	c.mu.Unlock()
+	defer func() {
+		if err != nil {
+			c.mu.Lock()
+			c.release(r.Key)
+			c.mu.Unlock()
+		}
+	}()
+
 	dir := c.envDir(r.Key)
 	if m, err := readMarker(dir); err == nil && m.Key == r.Key {
 		now := time.Now()
-		_ = os.Chtimes(filepath.Join(dir, ".myce-env.json"), now, now) // LastUsed for the sweep
+		_ = os.Chtimes(filepath.Join(dir, markerFile), now, now) // LastUsed for the sweep
 		return activation(dir, m), nil
 	}
-	// The build folder is in use from here: the sweep must not take it.
-	c.mu.Lock()
-	c.building[r.Key] = true
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.building, r.Key)
-		c.mu.Unlock()
-	}()
 	if c.sweep != nil {
 		if err := c.sweep.Need(ctx, c.root, c.measuredBytes(r.Key)); err != nil {
 			return contract.Activation{}, err
 		}
 	}
-	m, err := c.build(ctx, r, x, oomScore, logs)
+	m, err := c.build(ctx, r, oomScore, logs)
 	if err != nil {
 		return contract.Activation{}, err
 	}
@@ -395,39 +402,30 @@ func writeFile(p string, b []byte) error {
 	return os.Rename(tmp, p)
 }
 
-// build installs the recipe into envs/.build-KEY and publishes it with
-// one rename after its marker is written. A build stopped part way (a
-// worker restart, a cancelled attempt) leaves that folder to the next
-// build of the key, which carries on where the package manager allows:
-// uv sync, uv pip sync and pixi install keep what is already installed,
-// npm ci reinstalls from its download cache, and every download stays in
-// downloads/. A recipe's own build commands may not rerun over their own
-// partial output, so their folder starts empty. A step that fails removes
-// the folder, so the next build starts clean.
-func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *contract.Extension, oomScore int, logs io.Writer) (marker, error) {
-	envs := filepath.Join(c.root, "envs")
-	if err := os.MkdirAll(envs, 0700); err != nil {
-		return marker{}, err
-	}
-	partial := filepath.Join(envs, buildPrefix+r.Key)
+// build installs into the path jobs will run from and publishes only the
+// marker. Launchers and package metadata can embed absolute install paths.
+// After an interruption, package managers can continue in that directory.
+// Custom builds and failed steps start clean; downloads survive either way.
+func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, oomScore int, logs io.Writer) (marker, error) {
+	dir := c.envDir(r.Key)
 	resumable := len(r.Build) == 0
-	if err := c.settle(ctx, partial, !resumable, logs); err != nil {
+	if err := c.settle(ctx, dir, !resumable, logs); err != nil {
 		return marker{}, err
 	}
 	if !resumable {
-		if err := os.RemoveAll(partial); err != nil {
+		if err := os.RemoveAll(dir); err != nil {
 			return marker{}, err
 		}
 	}
-	if err := os.MkdirAll(partial, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
-	steps, act, err := plan(r, partial, c.root)
+	steps, act, err := plan(r, dir, c.root)
 	if err != nil {
 		return marker{}, err
 	}
 	for name, b := range r.Files {
-		p := filepath.Join(partial, filepath.FromSlash(name))
+		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
 			err = os.WriteFile(p, b, 0700)
 		}
@@ -436,13 +434,13 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *cont
 		}
 	}
 	if r.Binary != "" {
-		if err = installBinary(r, partial); err != nil {
+		if err = installBinary(r, dir); err != nil {
 			return marker{}, err
 		}
 	}
 	start := time.Now()
 	m := marker{Key: r.Key, Backend: r.Backend, Activation: act}
-	env := buildEnv(c.root, partial)
+	env := buildEnv(c.root, dir)
 	for _, argv := range steps {
 		fmt.Fprintf(logs, "environment %s: %s\n", short(r.Key), strings.Join(argv, " "))
 		if !strings.Contains(argv[0], "/") {
@@ -450,10 +448,10 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *cont
 				return marker{}, fmt.Errorf("environment build: %w", err)
 			}
 		}
-		reading, err := c.exec(ctx, argv, partial, env, nil, nil, true, oomScore, logs, filepath.Join(partial, stepFile))
+		reading, err := c.exec(ctx, argv, dir, env, nil, nil, true, oomScore, logs, filepath.Join(dir, stepFile))
 		if err != nil {
 			if ctx.Err() == nil { // failed, not stopped: start the next build clean
-				os.RemoveAll(partial)
+				os.RemoveAll(dir)
 			}
 			return marker{}, fmt.Errorf("environment build %s: %w", strings.Join(argv, " "), err)
 		}
@@ -461,12 +459,9 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, x *cont
 		m.CPUSeconds += reading.CPUSeconds
 	}
 	m.Build = time.Since(start)
-	m.Bytes = treeBytes(partial)
+	m.Bytes = treeBytes(dir)
 	b, _ := json.Marshal(m)
-	if err = os.WriteFile(filepath.Join(partial, ".myce-env.json"), b, 0600); err != nil {
-		return marker{}, err
-	}
-	if err = os.Rename(partial, c.envDir(r.Key)); err != nil {
+	if err = writeFile(filepath.Join(dir, markerFile), b); err != nil {
 		return marker{}, err
 	}
 	c.recordBytes(r.Key, m.Bytes)
@@ -489,7 +484,7 @@ func (c *Cache) settle(ctx context.Context, dir string, kill bool, logs io.Write
 		// None of the step's own output reached logs yet; the runtime starts
 		// it where that step began in the folder's log, after the earlier steps.
 		if p, err := c.run.Adopt(ctx, cust, logs, 0); err == nil && p != nil {
-			fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(strings.TrimPrefix(filepath.Base(dir), buildPrefix)))
+			fmt.Fprintf(logs, "environment %s: waiting for the build step a previous worker started\n", short(filepath.Base(dir)))
 			if kill {
 				_ = p.Kill()
 			}
@@ -666,7 +661,7 @@ func (c *Cache) qualify(ctx context.Context, r contract.EnvRequest, act contract
 
 // failedDir holds failed checks, outside any environment so an evicted
 // environment doesn't reopen a route whose check failed.
-const failedDir = "checks-failed"
+const failedDir = "checks-failed-v2"
 
 func checkID(digest, variant string, devices map[string]string, host string) string {
 	return hash(struct {
@@ -760,7 +755,7 @@ func (c *Cache) Ready(inv contract.Inventory) []string {
 			out = append(out, "check_failed:"+ch.Extension+"/"+ch.Variant)
 		}
 	}
-	dirs, _ := os.ReadDir(filepath.Join(c.root, "envs"))
+	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		dir := c.envDir(d.Name())
 		if m, err := readMarker(dir); err != nil || m.Key != d.Name() {
@@ -792,37 +787,31 @@ func fingerprintsMatch(ch check, inv contract.Inventory) bool {
 	return true
 }
 
-// Entries lists built environments and build folders for the machine's
-// one sweep. A build folder no Prepare is using is rebuildable progress.
+// Entries lists complete environments and unfinished builds for the sweep.
 func (c *Cache) Entries() []contract.CacheEntry {
 	var out []contract.CacheEntry
-	dirs, _ := os.ReadDir(filepath.Join(c.root, "envs"))
+	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
+		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
+			continue
+		}
 		dir := c.envDir(d.Name())
-		if strings.HasPrefix(d.Name(), buildPrefix) {
-			if info, err := d.Info(); err == nil && d.IsDir() {
-				out = append(out, contract.CacheEntry{Key: d.Name(), Volume: c.root, Bytes: treeBytes(dir), LastUsed: info.ModTime()})
+		entry := contract.CacheEntry{Key: d.Name(), Volume: c.root}
+		if m, err := readMarker(dir); err == nil && m.Key == entry.Key {
+			info, err := os.Stat(filepath.Join(dir, markerFile))
+			if err != nil {
+				continue
 			}
-			continue
+			entry.Bytes, entry.LastUsed = m.Bytes, info.ModTime()
+		} else if info, err := d.Info(); err == nil {
+			entry.Bytes, entry.LastUsed = treeBytes(dir), info.ModTime()
 		}
-		m, err := readMarker(dir)
-		if err != nil || m.Key != d.Name() {
-			continue
-		}
-		info, err := os.Stat(filepath.Join(dir, ".myce-env.json"))
-		if err != nil {
-			continue
-		}
-		out = append(out, contract.CacheEntry{Key: m.Key, Volume: c.root, Bytes: m.Bytes, LastUsed: info.ModTime()})
+		out = append(out, entry)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i, e := range out {
-		if key, ok := strings.CutPrefix(e.Key, buildPrefix); ok {
-			out[i].InUse = c.building[key]
-		} else {
-			out[i].InUse = c.inUse[e.Key] > 0
-		}
+	for i := range out {
+		out[i].InUse = c.inUse[out[i].Key] > 0
 	}
 	return out
 }
@@ -830,21 +819,11 @@ func (c *Cache) Entries() []contract.CacheEntry {
 // Remove evicts one environment that nothing holds. Its checks go with it,
 // so the next use rebuilds and requalifies.
 func (c *Cache) Remove(_ context.Context, key string) error {
-	if build, ok := strings.CutPrefix(key, buildPrefix); ok {
-		// A build holds its key's lock while it asks the sweep for room:
-		// never wait on it from inside the sweep.
-		unlock, ok := c.tryLockKey(build)
-		if !ok {
-			return fmt.Errorf("environment build %s is in use", short(build))
-		}
-		defer unlock()
-		trash := filepath.Join(c.root, "envs", ".evict-"+rand.Text())
-		if err := os.Rename(c.envDir(key), trash); err != nil {
-			return err
-		}
-		return os.RemoveAll(trash)
+	// An acquire holds the key lock while asking the sweep for room.
+	unlock, ok := c.tryLockKey(key)
+	if !ok {
+		return fmt.Errorf("environment %s is in use", short(key))
 	}
-	unlock := c.lockKey(key)
 	defer unlock()
 	c.mu.Lock()
 	held := c.inUse[key] > 0
@@ -853,7 +832,11 @@ func (c *Cache) Remove(_ context.Context, key string) error {
 		return fmt.Errorf("environment %s is in use", short(key))
 	}
 	dir := c.envDir(key)
-	trash := filepath.Join(c.root, "envs", ".evict-"+rand.Text())
+	if _, err := os.Stat(filepath.Join(dir, stepFile)); !errors.Is(err, fs.ErrNotExist) {
+		// Prepare can recover the custody of a build whose worker exited.
+		return fmt.Errorf("environment build %s may still be running", short(key))
+	}
+	trash := filepath.Join(c.root, envsDir, ".evict-"+rand.Text())
 	if err := os.Rename(dir, trash); err != nil {
 		return err
 	}

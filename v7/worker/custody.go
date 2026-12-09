@@ -33,7 +33,6 @@ type record struct {
 	Staged      uint64                    `json:"staged_bytes"`
 	PrivateData bool                      `json:"private_data,omitempty"`
 	Deletion    *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
-	EnvKey      string                    `json:"env_key,omitempty"`  // environment held until the attempt is cleaned
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
 	LogBase int64                   `json:"log_base,omitempty"`
@@ -198,7 +197,6 @@ func (w *worker) recover(ctx context.Context) error {
 			if err := os.RemoveAll(reset); err != nil {
 				return err
 			}
-			rec.EnvKey = ""
 			w.prevSession = rec.Session
 			a := w.newAttempt(rec.Launch, rec)
 			w.attempts[rec.Ref] = a

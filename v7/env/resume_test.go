@@ -134,6 +134,9 @@ func TestStoppedBuildCarriesOn(t *testing.T) {
 	if err := <-stopped; !errors.Is(err, context.Canceled) {
 		t.Fatalf("stopped build: %v", err)
 	}
+	if ready := c.Ready(contract.Inventory{}); len(ready) != 0 {
+		t.Fatalf("unfinished build advertised ready: %v", ready)
+	}
 	r.mu.Lock()
 	r.block = nil
 	r.mu.Unlock()
@@ -149,7 +152,7 @@ func TestStoppedBuildCarriesOn(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(act.Dir, "step-requirements.txt")); err != nil {
 		t.Fatal("the resumed build was not published")
 	}
-	if entries := c.Entries(); len(entries) != 1 || strings.HasPrefix(entries[0].Key, buildPrefix) {
+	if entries := c.Entries(); len(entries) != 1 || entries[0].Key != act.Key {
 		t.Fatalf("entries %+v", entries)
 	}
 }
@@ -177,7 +180,7 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 	r := &stepRunner{orphan: orphan}
 	c := New(t.TempDir(), nil, r).(*Cache)
 	key := RecipeKey(req.Recipe)
-	partial := filepath.Join(c.root, "envs", buildPrefix+key)
+	partial := c.envDir(key)
 	if err := os.MkdirAll(partial, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +213,7 @@ func TestFailedBuildStartsCleanAndLeftoversAreSweepable(t *testing.T) {
 	if _, err := c.Prepare(t.Context(), req); err == nil {
 		t.Fatal("a failed step built")
 	}
-	if dirs, _ := os.ReadDir(filepath.Join(c.root, "envs")); len(dirs) != 0 {
+	if dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir)); len(dirs) != 0 {
 		t.Fatalf("a failed build left %v", dirs)
 	}
 	r.fail, r.block = false, make(chan struct{})
@@ -224,7 +227,7 @@ func TestFailedBuildStartsCleanAndLeftoversAreSweepable(t *testing.T) {
 	cancel()
 	<-stopped
 	e := c.Entries()
-	if len(e) != 1 || e[0].InUse || !strings.HasPrefix(e[0].Key, buildPrefix) {
+	if len(e) != 1 || e[0].InUse || e[0].Key != RecipeKey(req.Recipe) {
 		t.Fatalf("entries %+v", e)
 	}
 	if err := c.Remove(t.Context(), e[0].Key); err != nil {
