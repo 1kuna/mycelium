@@ -2,6 +2,7 @@ package plan
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,6 +120,33 @@ func TestCantRunAnywhereOnlyWhenEveryMachineRulesItOut(t *testing.T) {
 	p = planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32), silent}, j))
 	if r := p.Reasons["j"]; r.Code != contract.ReasonMachineSilent || r.Machine != "b" {
 		t.Fatalf("reason %+v, want machine_silent on b", r)
+	}
+}
+
+func TestTailRuleAdvisesAnEarlierGPUShape(t *testing.T) {
+	for _, shardStartsSooner := range []bool{false, true} {
+		single := node("single", 8, 64, card{"cuda:0", "cuda", 48})
+		dual := node("dual", 8, 64, card{"cuda:0", "cuda", 24}, card{"cuda:1", "cuda", 24})
+		waiting, earlier := &dual, &single
+		want := "one cuda card"
+		if shardStartsSooner {
+			waiting, earlier = &single, &dual
+			want = "2 cuda cards sharded"
+		}
+		busy := cardJob("busy", "cuda", 1, 2, 4, 20)
+		known(&busy, waiting.ID, 0, 20*time.Minute, time.Minute, 1)
+		run(waiting, &busy, t0.Add(-15*time.Minute), "cuda:0")
+
+		j := cardJob("head", "cuda", 1, 2, 4, 40)
+		j.Variants[0].Shardable = true
+		known(&j, waiting.ID, 0, 10*time.Minute, time.Minute, 1)
+		known(&j, earlier.ID, 0, 60*time.Minute, time.Minute, 1)
+
+		p := planChecked(t, snapshot([]contract.MachineView{single, dual}, busy, j))
+		if r := p.Reasons[j.ID]; r.Code != contract.ReasonFasterElsewhere || r.Machine != waiting.ID ||
+			!slices.ContainsFunc(r.VariantAdvice, func(s string) bool { return strings.Contains(s, "start now") && strings.Contains(s, want) }) {
+			t.Fatalf("expected %q as the earlier route: %+v", want, r)
+		}
 	}
 }
 

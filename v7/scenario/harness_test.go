@@ -353,11 +353,14 @@ func (m *machine) sample() contract.Sample {
 		}
 		used += a.foot
 		cores += a.launch.Cores
+		footprint := map[string]uint64{"ram": a.foot}
 		for _, d := range a.launch.Devices {
-			cards[d] += a.launch.Expected[d]
+			if bytes, discrete := a.launch.Expected[d]; discrete {
+				cards[d] += bytes
+				footprint[d] = bytes
+			}
 		}
-		readings = append(readings, contract.AttemptReading{Ref: a.ref, Footprint: map[string]uint64{"ram": a.foot},
-			HighWater: map[string]uint64{"ram": a.foot}, Clean: true})
+		readings = append(readings, contract.AttemptReading{Ref: a.ref, Footprint: footprint, HighWater: footprint, Clean: true})
 	}
 	ram := uint64(m.k.ramGB * float64(gib))
 	s := contract.Sample{At: m.f.clock.Now(), FreeCPUs: max(0, float64(m.k.cpus)-cores), Attempts: readings,

@@ -161,24 +161,29 @@ func concrete(t contract.ExecutionTarget, m contract.MachineView) contract.Execu
 // fits applies the hard facts a machine can veto statically.
 func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, string) {
 	k := m.Inventory.Kind
-	var device uint64
-	cards := 0
+	var capacities []uint64
 	pin := "" // a pinned device, as the planner reads it (core: Variant.PinDevice)
 	if s.RequirementReasons["device"] != "" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) == 1 {
 		pin = s.Needs.GPU.Devices[0]
 	}
 	for _, d := range m.Inventory.Devices {
 		if d.Platform == v.Target.Platform && d.Fault == "" && m.DevicesOff[d.ID] == "" && (pin == "" || d.ID == pin) {
-			cards++
-			device = max(device, d.MemoryBytes)
+			capacities = append(capacities, d.MemoryBytes)
 		}
 	}
+	unified := k.MemoryLayout == "unified"
+	deviceNeed := max(v.MinDeviceBytes, v.FirstRunDevice)
+	hostNeed := v.MinHostBytes
+	if unified && v.Cards > 0 {
+		hostNeed = max(hostNeed, v.FirstRunHost+min(deviceNeed, ^uint64(0)-v.FirstRunHost))
+	}
+	width, _ := contract.DeviceWidth(capacities, deviceNeed, v.Shardable && !unified)
 	switch {
-	case pin != "" && v.Target.Platform != "cpu" && cards == 0:
+	case pin != "" && v.Target.Platform != "cpu" && len(capacities) == 0:
 		return false, "no usable device " + pin
 	case v.Target.OS != "" && v.Target.OS != k.OS || v.Target.Arch != "" && v.Target.Arch != k.Arch:
 		return false, "variant targets " + v.Target.OS + "/" + v.Target.Arch + "; machine is " + k.OS + "/" + k.Arch
-	case v.Target.Platform != "cpu" && cards < max(1, v.Cards):
+	case v.Target.Platform != "cpu" && len(capacities) == 0:
 		return false, "no " + v.Target.Platform + " device"
 	case m.Off != "":
 		return false, "machine is off: " + m.Off
@@ -188,8 +193,10 @@ func fits(m contract.MachineView, v contract.Variant, s contract.Spec) (bool, st
 		return false, "excluded by the job's machine list"
 	case v.MinHostBytes > m.Inventory.RAMBytes:
 		return false, fmt.Sprintf("needs %.1f GB RAM; machine has %.1f", gbOf(v.MinHostBytes), gbOf(m.Inventory.RAMBytes))
-	case v.MinDeviceBytes > 0 && v.MinDeviceBytes > device:
-		return false, fmt.Sprintf("needs %.1f GB device memory; largest card has %.1f", gbOf(v.MinDeviceBytes), gbOf(device))
+	case unified && hostNeed > m.Inventory.RAMBytes:
+		return false, fmt.Sprintf("needs %.1f GiB unified RAM; machine has %.1f GiB", gbOf(hostNeed), gbOf(m.Inventory.RAMBytes))
+	case v.Cards > 0 && width == 0:
+		return false, fmt.Sprintf("no usable card set fits %.1f GiB of device memory", gbOf(deviceNeed))
 	case v.MinCPUCores > m.Inventory.LogicalCPUs:
 		return false, fmt.Sprintf("needs %d cores; machine has %d", v.MinCPUCores, m.Inventory.LogicalCPUs)
 	}

@@ -177,8 +177,24 @@ type Platform struct {
 }
 
 type GPUSelection struct {
-	Devices []string `json:"devices,omitempty" yaml:"devices,omitempty"`
-	Count   *int     `json:"count,omitempty" yaml:"count,omitempty"`
+	Devices   []string `json:"devices,omitempty" yaml:"devices,omitempty"`
+	Count     *int     `json:"count,omitempty" yaml:"count,omitempty"` // legacy; placement determines the count
+	Shardable bool     `json:"shardable,omitempty" yaml:"shardable,omitempty"`
+}
+
+// Invalid identifies an invalid GPU selector field. Legacy positive counts
+// are accepted for wire compatibility; the planner chooses the actual width.
+func (g *GPUSelection) Invalid() (field, message string) {
+	if g == nil {
+		return "", ""
+	}
+	if len(g.Devices) > 1 {
+		return "devices", "a device pin names one device; declare memory_gb and shardable for multi-card placement"
+	}
+	if g.Count != nil && *g.Count <= 0 {
+		return "count", "GPU count must be positive"
+	}
+	return "", ""
 }
 
 type Environment struct {

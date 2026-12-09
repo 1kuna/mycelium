@@ -60,7 +60,8 @@ func (p *pass) place(j *job) {
 		if !b.startable() {
 			f, fwhy := p.best(now)
 			if p.worthWaiting(j, b, f) {
-				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, endedBy(b.start), "")
+				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, endedBy(b.start), "waiting is expected to finish sooner")
+				p.adviseEarlierGPU(b, open)
 				return
 			}
 			b, why = f, fwhy
@@ -78,6 +79,7 @@ func (p *pass) place(j *job) {
 			until, g = p.soon(b.m), b.m.awaited(b)
 		}
 		p.head(j, b, contract.ReasonWaitingForRoom, until, b.known, g, short(b))
+		p.adviseEarlierGPU(b, open)
 		return
 	}
 	if len(fenced) > 0 {
@@ -88,6 +90,9 @@ func (p *pass) place(j *job) {
 			by = f.until.Add(f.dur)
 		}
 		detail := "behind " + f.head.v.ID
+		if placement := b.placement(endedBy(b.start)); placement != "" {
+			detail = placement + ". " + detail
+		}
 		if !b.fits {
 			detail += ". Also waiting for " + short(b)
 		}
@@ -194,6 +199,9 @@ func (p *pass) backlog(j *job) int {
 
 func (p *pass) start(j *job, r *route, why string) {
 	cards := r.devices
+	if placement := r.placement(nil); placement != "" {
+		why = placement + "; " + why
+	}
 	p.take(j, r, cards)
 	expected := map[string]uint64{}
 	for name, n := range r.need(cards) {
@@ -217,6 +225,13 @@ func (p *pass) head(j *job, r *route, code string, until time.Time, known bool, 
 	f := r.m.fenceFor(r, until, known, g)
 	r.m.fences = append(r.m.fences, f)
 	p.out.Fences = append(p.out.Fences, outFences(r.m, f)...)
+	if placement := r.placement(g); placement != "" {
+		if detail != "" {
+			detail = placement + "; " + detail
+		} else {
+			detail = placement
+		}
+	}
 	p.out.Reasons[j.v.ID] = p.reason(code, r.m.v.ID, &until, detail)
 }
 
@@ -245,10 +260,40 @@ func short(r *route) string {
 		return fmt.Sprintf("memory: needs %s, %s free", gib(r.host), gib(max(0, m.slack("ram", nil))))
 	case m.cpu+1e-9 < r.cores:
 		return fmt.Sprintf("cores: needs %.1f, %.1f free", r.cores, max(0, m.cpu))
-	case r.v.Cards > 0:
-		return fmt.Sprintf("%d free %s card(s)", r.v.Cards, r.v.Target.Platform)
+	case r.width > 0:
+		cards := "cards"
+		if r.width == 1 {
+			cards = "card"
+		}
+		return fmt.Sprintf("%d free %s %s", r.width, r.v.Target.Platform, cards)
 	}
 	return "the whole host"
+}
+
+// placement describes the selected shape. With a future release set, only
+// attempts still present at that start count as sharing.
+func (r *route) placement(g gone) string {
+	if r.width > 1 {
+		return fmt.Sprintf("%d %s cards sharded, %s device memory per card", r.width, r.v.Target.Platform, gib(r.card))
+	}
+	if r.width == 0 {
+		return ""
+	}
+	card := "one " + r.v.Target.Platform + " card"
+	if r.m.unified {
+		return card + " with unified RAM"
+	}
+	if slices.ContainsFunc(r.m.holders, func(h *holder) bool {
+		return (g == nil || !g(h)) && slices.ContainsFunc(h.devices, func(id string) bool { return slices.Contains(r.devices, id) })
+	}) {
+		card = "one shared " + r.v.Target.Platform + " card"
+	}
+	if r.wholeDev {
+		card += " reserved whole"
+	} else {
+		card += " with " + gib(r.card) + " device memory"
+	}
+	return card
 }
 
 func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }

@@ -732,7 +732,7 @@ func TestBlockedStatNeverBlocksCheckins(t *testing.T) {
 
 func TestSubmitValidationCodes(t *testing.T) {
 	e := newEnv(t)
-	two := 2
+	zero := 0
 	for name, c := range map[string]struct {
 		mut  func(*contract.Spec)
 		code string
@@ -742,7 +742,7 @@ func TestSubmitValidationCodes(t *testing.T) {
 		"platform":    {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
 		"pin":         {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
 		"execution":   {func(s *contract.Spec) { s.Run.Command = nil }, "job_execution_invalid"},
-		"gpu_count":   {func(s *contract.Spec) { s.Needs.GPU = &contract.GPUSelection{Count: &two} }, "gpu_count_unsupported"},
+		"gpu_count":   {func(s *contract.Spec) { s.Needs.GPU = &contract.GPUSelection{Count: &zero} }, "gpu_selector_invalid"},
 		"key":         {func(s *contract.Spec) { s.SubmissionKey = "bad key" }, contract.CodeSubmissionInvalid},
 		"file":        {func(s *contract.Spec) { s.Files = contract.FileManifest{"x": ref(9)} }, contract.CodeArtifactUnknown},
 	} {

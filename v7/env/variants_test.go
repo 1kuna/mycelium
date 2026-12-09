@@ -37,7 +37,7 @@ func TestVariants(t *testing.T) {
 		{"environment platforms narrow", contract.Spec{Environment: contract.Environment{LockFile: lock.LockFile, Python: "3.12", Files: lock.Files, Platforms: []string{"cuda"}}, Needs: contract.ResourceNeeds{Platform: contract.Platform{Any: true}}}, []string{"//cuda/1"}, ""},
 		{"targets and platform disagree", contract.Spec{Targets: []contract.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cpu"}}, Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}}}, nil, "job_platform_invalid"},
 		{"one card", contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, GPU: &contract.GPUSelection{Count: &one}}}, []string{"//cuda/1"}, ""},
-		{"count above one", contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, GPU: &contract.GPUSelection{Count: &two}}}, nil, "gpu_count_unsupported"},
+		{"legacy count does not pick width", contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, GPU: &contract.GPUSelection{Count: &two}}}, []string{"//cuda/1"}, ""},
 		{"cpu cannot select a gpu", contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cpu"}}, GPU: &contract.GPUSelection{Count: &one}}}, nil, "job_platform_invalid"},
 		{"named environments are retired", contract.Spec{Environment: contract.Environment{Name: "catalog"}}, nil, "job_environment_invalid"},
 	} {

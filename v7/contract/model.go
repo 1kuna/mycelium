@@ -206,7 +206,8 @@ type WorkKey string
 // its Extension) into variants; nothing else does.
 type Variant struct {
 	Target         ExecutionTarget    `json:"target"`
-	Cards          int                `json:"cards"`               // 0 = CPU only
+	Cards          int                `json:"cards"` // 0 = CPU only; GPU width is decided by placement
+	Shardable      bool               `json:"shardable,omitempty"`
 	Exclusive      bool               `json:"exclusive,omitempty"` // whole card(s): advanced.exclusive: device
 	Environment    *EnvironmentRecipe `json:"environment,omitempty"`
 	Extension      string             `json:"extension,omitempty"` // digest; needs a derived qualification
@@ -215,7 +216,7 @@ type Variant struct {
 	MinHostBytes   uint64             `json:"min_host_bytes,omitempty"`
 	MinDeviceBytes uint64             `json:"min_device_bytes,omitempty"`
 	FirstRunHost   uint64             `json:"first_run_host_bytes"`   // memory v2 first-run floor or declared estimate
-	FirstRunDevice uint64             `json:"first_run_device_bytes"` // per card
+	FirstRunDevice uint64             `json:"first_run_device_bytes"` // total across assigned cards
 	MinScratch     uint64             `json:"min_scratch_bytes,omitempty"`
 	Network        bool               `json:"network,omitempty"`
 	Isolation      string             `json:"isolation,omitempty"` // "" | sandboxed | ci | unsandboxed
@@ -319,7 +320,7 @@ type Estimate struct {
 	Samples      float64       `json:"samples"`   // effective sample count
 	PeakHost     uint64        `json:"peak_host"` // memory v2 E for RAM (first-run floor with no history)
 	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
-	PeakCard     uint64        `json:"peak_card"` // memory v2 E per card
+	PeakCard     uint64        `json:"peak_card"` // total balanced device need, or WholeCard without evidence
 	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
 }

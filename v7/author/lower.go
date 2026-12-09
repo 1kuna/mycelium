@@ -110,7 +110,7 @@ func (n needs) contract() contract.ResourceNeeds {
 		HostMemoryGB: n.HostMemoryGB, MinHostMemoryGB: n.MinHostMemoryGB, MinDeviceMemoryGB: n.MinDeviceMemoryGB, Memory: n.Memory,
 		Tools: n.Tools, Network: n.Network}
 	if n.GPU != nil {
-		g := contract.GPUSelection{Devices: n.GPU.Devices, Count: n.GPU.Count}
+		g := contract.GPUSelection{Devices: n.GPU.Devices, Count: n.GPU.Count, Shardable: n.GPU.Shardable}
 		out.GPU = &g
 	}
 	return out
