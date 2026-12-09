@@ -55,19 +55,7 @@ func TestWindowsPlainCommands(t *testing.T) {
 			s.Needs.Network = true // dotnet restores its test SDK and adapter
 			s.Run.Env = map[string]string{"DOTNET_NOLOGO": "1", "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
 				"DOTNET_GENERATE_ASPNET_CERTIFICATE": "false", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1"}
-			s.Files, s.Inputs = contract.FileManifest{}, map[string]string{}
-			dir := t.TempDir()
-			for name, content := range tt.files {
-				path := filepath.Join(dir, name)
-				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				ref, err := c.PutPath(ctx, path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				s.Files[name], s.Inputs[name] = ref, name
-			}
+			stageWindowsTrialFiles(t, ctx, c, &s, tt.files)
 			j, err := c.Submit(ctx, s, "")
 			if err != nil {
 				t.Fatal(err)
@@ -99,7 +87,10 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 	c, trial := startWindowsTrial(t, eof)
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
-	s := windowsTrialSpec("active-at-off", "windows", "cpu", "ping.exe", "-n", "90", "127.0.0.1")
+	s := windowsTrialSpec("active-at-off", "windows", "cpu", "powershell.exe", "-NoProfile", "-NonInteractive",
+		"-ExecutionPolicy", "Bypass", "-File", "checkpoint.ps1")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	stageWindowsTrialFiles(t, ctx, c, &s, map[string]string{"checkpoint.ps1": windowsOffCheckpoint})
 	j, err := c.Submit(ctx, s, "")
 	if err != nil {
 		t.Fatal(err)
@@ -123,8 +114,49 @@ func TestWindowsSwitchOffWithWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	j, err = c.Job(ctx, j.ID, "")
-	if err != nil || !j.ReleaseConfirmed || j.State == contract.StateRunning || j.State == contract.StateSucceeded {
-		t.Fatalf("Off did not confirm release of active work: %s (release: %v) %v", j.State, j.ReleaseConfirmed, err)
+	if err != nil || !j.ReleaseConfirmed || j.State != contract.StateQueued || j.Progress != 1 {
+		t.Fatalf("Off did not confirm release and requeue from the saved checkpoint: %s (release: %v, progress: %d) %v",
+			j.State, j.ReleaseConfirmed, j.Progress, err)
+	}
+}
+
+const windowsOffCheckpoint = `
+$ErrorActionPreference = 'Stop'
+while (!(Test-Path -LiteralPath $env:MYCE_CHECKPOINT_REQUEST_FILE)) {
+    Start-Sleep -Milliseconds 50
+}
+$generation = Join-Path $env:MYCE_CHECKPOINT_DIR 'generation-1'
+New-Item -ItemType Directory -Path $generation | Out-Null
+$file = Join-Path $generation 'state.txt'
+[IO.File]::WriteAllText($file, "saved on Off")
+$sha = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+$bytes = (Get-Item -LiteralPath $file).Length
+$marker = @{
+    protocol = 'checkpoint-local-files-v1'
+    myce_checkpoint = @{
+        generation = 1
+        files = @{ 'generation-1/state.txt' = @{ sha256 = $sha; size_bytes = $bytes } }
+    }
+} | ConvertTo-Json -Depth 5 -Compress
+$temp = Join-Path $env:MYCE_CHECKPOINT_DIR 'generation.tmp'
+[IO.File]::WriteAllText($temp, $marker)
+[IO.File]::Move($temp, (Join-Path $env:MYCE_CHECKPOINT_DIR 'generation.json'))
+`
+
+func stageWindowsTrialFiles(t *testing.T, ctx context.Context, c *client.Client, s *contract.Spec, files map[string]string) {
+	t.Helper()
+	s.Files, s.Inputs = contract.FileManifest{}, map[string]string{}
+	dir := t.TempDir()
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := c.PutPath(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Files[name], s.Inputs[name] = ref, name
 	}
 }
 
@@ -136,7 +168,17 @@ type windowsTrialWorker struct {
 
 func startWindowsTrial(t *testing.T, tray io.Reader) (*client.Client, *windowsTrialWorker) {
 	t.Helper()
-	root := t.TempDir()
+	var root string
+	if drive := os.Getenv("MYCE_TEST_SECOND_VOLUME"); drive != "" {
+		var err error
+		root, err = os.MkdirTemp(drive, "myce-commands-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(root) })
+	} else {
+		root = t.TempDir()
+	}
 	node := windowsTrialNode(root)
 	c, cfg, closeTrial, err := windowsTrial(root, node, runtime.New(runtime.Config{}), probe.Local(node))
 	if err != nil {

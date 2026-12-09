@@ -3,6 +3,8 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -160,8 +162,18 @@ func TestWindowsChild(t *testing.T) {
 	default:
 		return
 	}
-	if _, err := os.ReadFile(os.Args[len(os.Args)-1]); !os.IsPermission(err) {
+	private := os.Args[len(os.Args)-1]
+	if _, err := os.ReadFile(private); !os.IsPermission(err) {
 		t.Fatalf("the job could read the worker's file: %v", err)
+	}
+	acl, err := windows.CreateFile(windows.StringToUTF16Ptr(private), windows.WRITE_DAC,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err == nil {
+		windows.CloseHandle(acl)
+		t.Fatal("the job could rewrite permissions on the worker's file")
+	}
+	if !os.IsPermission(err) {
+		t.Fatalf("open worker file for ACL update: %v", err)
 	}
 	if _, ok := os.LookupEnv(contract.EnvToken); ok {
 		t.Fatal("the job received a fleet variable")
@@ -202,4 +214,71 @@ func TestWindowsChild(t *testing.T) {
 		}
 	}
 	fmt.Println("native checkpoint saved")
+}
+
+func TestWindowsJobLastHandleClosesTree(t *testing.T) {
+	root := t.TempDir()
+	spec := contract.ProcessSpec{Command: []string{"ping.exe", "-n", "90", "127.0.0.1"},
+		Dirs: contract.AttemptDirs{Root: root, Tmp: filepath.Join(root, "tmp")}}
+	env, err := windowsEnv(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := windowsExecutable(spec.Command[0], root, env["PATH"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := make([]byte, 16)
+	rand.Read(id)
+	token, sid, err := restrictedAttemptToken(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	if err := grantAttempt(root, sid); err != nil {
+		t.Fatal(err)
+	}
+	job, err := newJob(jobPrefix+hex.EncodeToString(id), 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if job != 0 {
+			windows.CloseHandle(job)
+		}
+	}()
+	proc, output, err := createWindowsProcess(spec, env, exe, root, token, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	defer windows.CloseHandle(proc.Process)
+	defer windows.CloseHandle(proc.Thread)
+	before, err := jobStats(job)
+	if err != nil || before.Active != 1 {
+		t.Fatalf("suspended leader was not already in custody: %+v, %v", before, err)
+	}
+	if _, err := windows.ResumeThread(proc.Thread); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(output, make([]byte, 1))
+		ready <- err
+	}()
+	select {
+	case err := <-ready:
+		if err != nil {
+			t.Fatalf("process exited before it ran: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("process did not produce output")
+	}
+	if err := windows.CloseHandle(job); err != nil {
+		t.Fatal(err)
+	}
+	job = 0
+	if result, err := windows.WaitForSingleObject(proc.Process, 5000); err != nil || result != windows.WAIT_OBJECT_0 {
+		t.Fatalf("the process survived loss of its last job handle: %d, %v", result, err)
+	}
 }

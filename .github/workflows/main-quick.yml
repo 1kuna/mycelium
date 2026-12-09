@@ -18,7 +18,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -48,7 +48,12 @@ jobs:
           python3 scripts/check-doc-links.py
           CHECKS
 
-  windows-runtime:
+  windows:
+    name: windows-${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [runtime, commands, storage, msi]
     if: github.repository == '1kuna/mycelium'
     runs-on: windows-2025
     timeout-minutes: 20
@@ -61,14 +66,13 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: Test Windows Job Object custody and default subprocess streams
+        if: matrix.check == 'runtime'
         shell: pwsh
         run: go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
-      - name: Run native Go, .NET and npm jobs and switch Off with active work
-        if: success() || failure()
-        shell: pwsh
-        run: go test -v -count=1 -timeout=8m ./v7/cmd -run '^TestWindows(PlainCommands|SwitchOffWithWork)$'
-      - name: Recover an interrupted move between NTFS volumes
-        if: success() || failure()
+      - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
+        if: matrix.check == 'commands' || matrix.check == 'storage'
+        env:
+          MYCE_TEST_CHECK: ${{ matrix.check }}
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -77,7 +81,7 @@ jobs:
           if (!$letter) { throw 'No drive letter for the second NTFS volume' }
           $diskpart = Join-Path $env:RUNNER_TEMP 'mycelium-storage-test.txt'
           @"
-          create vdisk file="$vhd" maximum=1024 type=expandable
+          create vdisk file="$vhd" maximum=3072 type=expandable
           select vdisk file="$vhd"
           attach vdisk
           create partition primary
@@ -87,21 +91,27 @@ jobs:
           try {
             diskpart /s $diskpart
             $env:MYCE_TEST_SECOND_VOLUME = "${letter}:\"
-            go test -v -count=1 -timeout=3m ./v7/install -run '^TestWindowsInterruptedStorageMove$'
+            if ($env:MYCE_TEST_CHECK -eq 'commands') {
+              go test -v -count=1 -timeout=8m ./v7/cmd -run '^TestWindows(PlainCommands|SwitchOffWithWork)$'
+            } else {
+              go test -v -count=1 -timeout=3m ./v7/install -run '^TestWindowsInterruptedStorageMove$'
+            }
           } finally {
             @("select vdisk file=`"$vhd`"", 'detach vdisk') | Set-Content -LiteralPath $diskpart -Encoding ascii
             diskpart /s $diskpart
           }
       - name: Build and exercise the Windows MSI
-        if: success() || failure()
+        if: matrix.check == 'msi'
         shell: pwsh
         run: |
           $msi = "$env:RUNNER_TEMP/Mycelium-Windows-amd64.msi"
           $previous = "$env:RUNNER_TEMP/qualification-previous.msi"
           ./scripts/build-personal-windows.ps1 -Version windows-msi-fixture -InstallerVersion 0.0.1 -Output $previous
-          ./scripts/build-personal-windows.ps1 -Version "windows-personal-$($env:GITHUB_SHA.Substring(0, 9))" -InstallerVersion 0.1.0 -Output $msi
-          ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous
+          $version = "windows-personal-$($env:GITHUB_SHA.Substring(0, 9))"
+          ./scripts/build-personal-windows.ps1 -Version $version -InstallerVersion 0.1.0 -Output $msi
+          ./scripts/test-personal-windows.ps1 -Msi $msi -PreviousMsi $previous -Version $version
       - name: Retain the tested installer
+        if: matrix.check == 'msi'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Mycelium-Windows-amd64

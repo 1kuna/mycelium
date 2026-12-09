@@ -100,15 +100,7 @@ func Provision(ctx context.Context, distro, path, worker string) error {
 	if err := Terminate(ctx, distro); err != nil {
 		return err
 	}
-	tool := GuestCommand(ctx, distro, "/bin/sh", "-ec",
-		"install -d /usr/local/libexec && cat >/usr/local/libexec/myce && chmod 0755 /usr/local/libexec/myce")
-	bin, err := os.Open(worker)
-	if err != nil {
-		return err
-	}
-	defer bin.Close()
-	tool.Stdin = bin
-	if err := wslRun(tool, "install the Linux runtime"); err != nil {
+	if err := RefreshRuntime(ctx, distro, worker); err != nil {
 		return err
 	}
 	unit := GuestCommand(ctx, distro, "/bin/sh", "-ec", "cat > /etc/systemd/system/mycelium-bridge.service && systemctl daemon-reload")
@@ -122,6 +114,31 @@ func Provision(ctx context.Context, distro, path, worker string) error {
 		return err
 	}
 	return Terminate(ctx, distro)
+}
+
+// RefreshRuntime replaces the bundled bridge's binary while the worker has
+// no custody. Keep the current bridge if writing the new binary fails.
+func RefreshRuntime(ctx context.Context, distro, worker string) error {
+	tool := GuestCommand(ctx, distro, "/bin/sh", "-ec", `
+install -d /usr/local/libexec
+tmp=$(mktemp /usr/local/libexec/.myce.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp"
+chmod 0755 "$tmp"
+if ! cmp -s "$tmp" /usr/local/libexec/myce; then
+    if systemctl is-active --quiet mycelium-bridge.service; then
+        systemctl stop mycelium-bridge.service
+    fi
+    mv -f "$tmp" /usr/local/libexec/myce
+fi
+`)
+	bin, err := os.Open(worker)
+	if err != nil {
+		return err
+	}
+	defer bin.Close()
+	tool.Stdin = bin
+	return wslRun(tool, "refresh the bundled Linux runtime")
 }
 
 type combinedOutput interface {

@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string] $Msi,
-    [Parameter(Mandatory)][string] $PreviousMsi
+    [Parameter(Mandatory)][string] $PreviousMsi,
+    [Parameter(Mandatory)][string] $Version
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -37,7 +38,7 @@ Assert-Install 'windows-msi-fixture'
 $marker = Join-Path $env:LOCALAPPDATA 'Mycelium/worker/installer-test-marker'
 Set-Content -LiteralPath $marker -Value 'retained worker data'
 Install-Msi '/i' $Msi 'upgrade'
-Assert-Install 'windows-personal'
+Assert-Install $Version
 Install-Msi '/x' $Msi 'uninstall'
 if (Test-Path -LiteralPath $install) { throw 'The uninstall left the installed binaries' }
 if (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Mycelium.lnk')) {

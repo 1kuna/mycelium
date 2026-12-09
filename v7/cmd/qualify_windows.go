@@ -102,6 +102,9 @@ func qualifyWindows(ctx context.Context, n contract.NodeConfig) (err error) {
 		defer cancel()
 		err = errors.Join(err, wsl.Terminate(stop, n.WSLDistro))
 	}()
+	if err := refreshWindowsGuest(ctx, n.WSLDistro); err != nil {
+		return err
+	}
 	guest, err := wsl.Open(ctx, ctx, n.WSLDistro, n.StateRoot)
 	if err != nil {
 		return fmt.Errorf("Start WSL2: %w", err)

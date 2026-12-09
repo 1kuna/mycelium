@@ -13,6 +13,7 @@ import (
 	"mycelium/v7/dev"
 	"mycelium/v7/install"
 	"mycelium/v7/runtime"
+	"mycelium/v7/worker"
 	"mycelium/v7/wsl"
 )
 
@@ -53,6 +54,16 @@ func runPlatformWorker(ctx context.Context, cfg dev.WorkerConfig) (err error) {
 	if n.CacheRoot != filepath.Join(n.StateRoot, "cache") {
 		return errors.New("the Windows worker's cache must be inside its data root")
 	}
+	// After an MSI upgrade refresh the guest when Off is fully settled.
+	// A restart with outstanding custody first reconnects to its bridge.
+	if worker.CheckStorageIdle(n.StateRoot) == nil {
+		refresh, cancel := context.WithTimeout(ctx, 45*time.Second)
+		err := refreshWindowsGuest(refresh, n.WSLDistro)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
 	ready, cancel := context.WithTimeout(ctx, 45*time.Second)
 	guest, err := wsl.Open(ready, ctx, n.WSLDistro, n.StateRoot)
 	cancel()
@@ -69,6 +80,14 @@ func runPlatformWorker(ctx context.Context, cfg dev.WorkerConfig) (err error) {
 	defer cancelStop()
 	go watchWindowsSwitch(stop, cfg, bound, os.Stdin, os.Stdout)
 	return dev.RunWorker(ctx, cfg)
+}
+
+func refreshWindowsGuest(ctx context.Context, distro string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return wsl.RefreshRuntime(ctx, distro, filepath.Join(filepath.Dir(exe), "myce-linux-amd64"))
 }
 
 func watchWindowsSwitch(ctx context.Context, cfg dev.WorkerConfig, bound <-chan struct{}, in io.Reader, out io.Writer) {
