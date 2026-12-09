@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,9 +38,13 @@ func extensionReportDiagnostic(reason string) string {
 	case extensionUncheckedReason, extensionDriverChangedReason, extensionContentChangedReason, extensionFingerprintMissingReason,
 		extensionLibraryUnreadableReason, extensionLibraryPartialReason:
 		return reason
-	default:
-		return diagnostic(reason, "setup and check required")
 	}
+	// A changed-parts reason passes only when it names known parts.
+	if names, ok := strings.CutPrefix(reason, "hardware/driver fingerprint changed ("); ok && changedPartsReason(slices.DeleteFunc(strings.Split(
+		strings.TrimSuffix(names, "); setup and check required"), ", "), func(n string) bool { return !slices.Contains(fingerprintPartNames, n) })) == reason {
+		return reason
+	}
+	return diagnostic(reason, "setup and check required")
 }
 
 type ExtensionReport struct {
@@ -288,24 +293,57 @@ func extensionFingerprintWithInventory(ctx context.Context, platform, device str
 		device = "0"
 	}
 	probe := identity()
-	data := []byte(runtime.GOOS + "/" + runtime.GOARCH + "/" + platform + "/" + device)
 	operation := backendFor(platform).fingerprint
 	if operation == nil {
 		return "", errors.New("hardware/driver identity unavailable")
 	}
-	data, commands, err := operation(ctx, probe, device, data, inventory)
+	parts, err := operation(ctx, probe, device, []byte(runtime.GOOS+"/"+runtime.GOARCH+"/"+platform+"/"+device), inventory)
 	if err != nil {
 		return "", err
 	}
-	for _, args := range commands {
-		b, err := probe.Command(ctx, args[0], args[1:]...)
-		if err != nil {
-			return "", errors.New("hardware/driver identity unavailable")
+	whole := sha256.New()
+	var digests []string
+	for _, p := range parts {
+		if p.command != nil {
+			if p.data, err = probe.Command(ctx, p.command[0], p.command[1:]...); err != nil {
+				return "", errors.New("hardware/driver identity unavailable")
+			}
 		}
-		data = append(data, b...)
+		whole.Write(p.data)
+		h := sha256.Sum256(p.data)
+		digests = append(digests, p.name+"="+hex.EncodeToString(h[:8]))
 	}
-	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:]), nil
+	fingerprint := hex.EncodeToString(whole.Sum(nil))
+	fingerprintParts.Store(fingerprint, strings.Join(digests, ";"))
+	return fingerprint, nil
+}
+
+// The parts' digests ("name=digest;…") of each fingerprint this process
+// computed. A record keeps the parts it was made under, to name a change.
+var fingerprintParts sync.Map
+
+func knownFingerprintParts(fingerprint string) string {
+	parts, _ := fingerprintParts.Load(fingerprint)
+	s, _ := parts.(string)
+	return s
+}
+
+func fingerprintChangedReason(old, current string) string {
+	var changed []string
+	for _, part := range strings.Split(current, ";") {
+		name, _, _ := strings.Cut(part, "=")
+		if strings.Contains(";"+old, ";"+name+"=") && !strings.Contains(";"+old+";", ";"+part+";") {
+			changed = append(changed, name)
+		}
+	}
+	return changedPartsReason(changed)
+}
+
+func changedPartsReason(changed []string) string {
+	if len(changed) == 0 {
+		return extensionDriverChangedReason
+	}
+	return "hardware/driver fingerprint changed (" + strings.Join(changed, ", ") + "); setup and check required"
 }
 func cleanExtensionEnv(extra map[string]string) []string {
 	env := jobBaseEnvironment()
@@ -354,16 +392,31 @@ func writeExtensionReports(root string, e Extension, platform string, reports []
 	if err := os.MkdirAll(extensionCache(root, e, platform), 0700); err != nil {
 		return err
 	}
-	devices := map[string]bool{}
+	devices, recorded := map[string]bool{}, recordedFingerprintParts(root)
 	for _, r := range reports {
 		devices[r.Device] = true
+		// This process computed the fingerprint each new record was made under.
+		if parts := knownFingerprintParts(r.Fingerprint); parts != "" {
+			recorded[r.Fingerprint] = parts
+		}
 	}
 	for _, r := range readExtensionReports(root, e, platform) {
 		if !devices[r.Device] {
 			reports = append(reports, r)
 		}
 	}
-	return saveWorkerJSON(extensionCache(root, e, platform), "qualification.json", reports)
+	return errors.Join(saveWorkerJSON(filepath.Join(root, "cache"), "fingerprint-parts.json", recorded),
+		saveWorkerJSON(extensionCache(root, e, platform), "qualification.json", reports))
+}
+
+// The parts of each fingerprint a record was made under, kept on the worker
+// so a later change can name them. Reports carry only the hash.
+func recordedFingerprintParts(root string) map[string]string {
+	parts := map[string]string{}
+	if b, err := os.ReadFile(filepath.Join(root, "cache", "fingerprint-parts.json")); err == nil {
+		_ = json.Unmarshal(b, &parts)
+	}
+	return parts
 }
 func readExtensionReports(root string, e Extension, platform string) []ExtensionReport {
 	var r []ExtensionReport
@@ -476,35 +529,6 @@ func collectWorkerExtensionReports(root string, now time.Time, retention time.Du
 			m.ExtensionFingerprint = d.ExtensionFingerprint
 		}
 	}
-	removeVanishedExtensionReports(root, m, extensions, os.Lstat)
-}
-
-func removeVanishedExtensionReports(root string, m *Machine, extensions []Extension, lstat func(string) (os.FileInfo, error)) {
-	// Qualification receipts can outlive a registration removed after the
-	// shared scan. Recheck each manifest once before advertising any target.
-	// An inconclusive stat keeps the scanned report. A removal after the stat
-	// can appear in this heartbeat; launch revalidates content and qualification.
-	var missing map[string]bool
-	for _, e := range extensions {
-		info, err := lstat(filepath.Join(extensionFolder(root, e), "extension.yaml"))
-		if err == nil && !info.Mode().IsRegular() || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-			if missing == nil {
-				missing = map[string]bool{}
-			}
-			missing[extensionKey(e)] = true
-		}
-	}
-	if len(missing) == 0 {
-		return
-	}
-	vanished := func(r ExtensionReport) bool {
-		return missing[extensionKey(Extension{Name: r.Name, Version: r.Version})]
-	}
-	m.ExtensionReports = slices.DeleteFunc(m.ExtensionReports, vanished)
-	for i := range m.Devices {
-		d := &m.Devices[i]
-		d.ExtensionReports = slices.DeleteFunc(d.ExtensionReports, vanished)
-	}
 }
 
 func localExtensionReports(root, platform, fingerprint string, extensions []Extension, err error, machines ...*Machine) []ExtensionReport {
@@ -551,20 +575,9 @@ func localExtensionReports(root, platform, fingerprint string, extensions []Exte
 			} else if fingerprint == "" || r.Fingerprint == "" || r.Fingerprint != fingerprint {
 				r.Setup = false
 				r.Qualified = false
-				r.Reason = extensionDriverChangedReason
+				r.Reason = fingerprintChangedReason(recordedFingerprintParts(root)[r.Fingerprint], knownFingerprintParts(fingerprint))
 				if fingerprint == "" || r.Fingerprint == "" {
 					r.Reason = extensionFingerprintMissingReason
-				}
-			}
-			if len(e.Variants) > 0 && r.Qualified {
-				local := Machine{HostID: r.Host, GPU: platform, ExtensionFingerprint: fingerprint, CapabilityProfile: &CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH}}
-				if len(machines) > 0 {
-					local = *machines[0]
-				}
-				if reason := extensionQualificationReason(e, r, &local); reason != "" {
-					r.Qualified = false
-					r.Setup = false
-					r.Reason = reason
 				}
 			}
 			out = append(out, r)

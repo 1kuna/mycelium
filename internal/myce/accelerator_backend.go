@@ -25,7 +25,7 @@ type acceleratorBackend struct {
 	detect                    func(MachineProbe, context.Context, MachineDevice, Detection) (Detection, error)
 	inventory                 func(MachineProbe, context.Context, []pciAccelerator) ([]MachineDevice, error)
 	telemetry                 func(Worker, context.Context, MachineProbe, []MachineDevice)
-	fingerprint               func(context.Context, MachineProbe, string, []byte, func(context.Context) ([]MachineDevice, error)) ([]byte, [][]string, error)
+	fingerprint               func(context.Context, MachineProbe, string, []byte, func(context.Context) ([]MachineDevice, error)) ([]fingerprintPart, error)
 
 	visibleDevicesVariable, runtimeSelectorPrefix, onlyDevice string
 	onlyDeviceError                                           string

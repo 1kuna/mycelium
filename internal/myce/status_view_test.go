@@ -26,7 +26,7 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := placementMachine("test-hypha", "unified", 16, 16, e)
-	m.ExtensionReports = []ExtensionReport{{Name: e.Name, Version: e.Version, Digest: e.Digest, Work: "extension:sample", Platform: "fake", Reason: "synthetic-private-secret /private/example"}}
+	m.ExtensionReports = []ExtensionReport{{Name: e.Name, Version: e.Version, Digest: e.Digest, Work: "extension:sample", Platform: "fake", Reason: "hardware/driver fingerprint changed (synthetic-private-secret /private/example); setup and check required"}, {Name: e.Name, Version: e.Version, Digest: e.Digest, Work: "extension:sample", Platform: "fake", Reason: fingerprintChangedReason("platform=a;kernel=b", "platform=a;kernel=c")}}
 	m.LastSeen = c.Now()
 	if err := setMaintenance(t, q, hostID(&m), "disable"); err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 	if err := json.Unmarshal([]byte(statusViewResponse(t, q, "/api/status?sections=jobs,machines")), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.Machines[0].Disabled == "" || snap.Machines[0].ExtensionReports[0].Qualified {
+	if snap.Machines[0].Disabled == "" || snap.Machines[0].ExtensionReports[0].Qualified || snap.Machines[0].ExtensionReports[1].Reason != "hardware/driver fingerprint changed (kernel); setup and check required" {
 		t.Fatal("redaction lost state")
 	}
 	// Stored commands and extension contents remain intact for execution.

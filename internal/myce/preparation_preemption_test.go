@@ -226,7 +226,7 @@ func TestProductionRevokesUnstartedPreparation(t *testing.T) {
 		machineCheck(t, q, m)
 		if err := q.update(func() error {
 			target := allocationMachine(q.s.Machines[m.ID], []string{"0"})
-			build := q.issuePreparationFor(target, "environment", "recipe", &Job{Spec: Spec{Priority: "experiment"}})
+			build := q.issuePreparationFor(target, "recipe", &Job{Spec: Spec{Priority: "experiment"}})
 			now := clock.Now()
 			build.Backend, build.SetupDevice = "cuda", "0"
 			build.Started, build.StartedAt = true, &now

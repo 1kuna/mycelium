@@ -12,16 +12,17 @@ import (
 
 func TestLaunchConflictAttribution(t *testing.T) {
 	q, _ := fixture(t)
-	m := machine("worker", "fake")
+	m := m3Machine() // A device setup on card 0 needs only that card (#2832).
 	check(t, q, m, nil)
-	check(t, q, m, nil)
-	var launch, stopped, competing HostLaunch
+	demand := submit(t, q, sharedSpec("experiment", 1))
+	var launch, stopped HostLaunch
 	if err := q.update(func() error {
 		worker := q.s.Machines[m.ID]
-		launch = q.issuePreparationFor(worker, "environment", "recipe", nil)
-		stopped = q.issuePreparationFor(worker, "environment", "stopped-recipe", nil)
+		launch = q.issuePreparationFor(allocationMachine(worker, []string{"0"}), "recipe", demand)
+		launch.Backend, launch.SetupDevice, q.s.HostReleases = "fake", "0", map[string]HostRelease{"sibling": {Machine: m.ID, Session: m.Session, Job: "sibling", Attempt: 1, Device: "1"}}
+		q.s.PreparationPlans[launch.Attempt] = launch
+		stopped = q.issuePreparationFor(worker, "stopped-recipe", nil)
 		q.stopPreparation(&stopped, &PriorityPreemption{})
-		competing = q.issuePreparationFor(worker, "environment", "competing-recipe", nil)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -59,7 +60,6 @@ func TestLaunchConflictAttribution(t *testing.T) {
 		{missing, "preparation_custody", "attempt_missing", "", missing.Attempt},
 		{stopped, "preparation_custody", "priority_stop", "", stopped.Attempt},
 		{mismatched, "preparation_custody", "identity_mismatch", "", mismatched.Attempt},
-		{competing, "preparation_custody", "another_preparation_active", "", competing.Attempt},
 		{malformed, "preparation_custody", "attempt_missing", "", ""},
 		{batch, "attempt_custody", "attempt_custody", batch.Key, batch.Attempt},
 	} {

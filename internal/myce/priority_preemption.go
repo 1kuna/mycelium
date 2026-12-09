@@ -1,6 +1,9 @@
 package myce
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const priorityPreemptionCause = "priority_preemption"
 
@@ -78,29 +81,15 @@ func (q *Queue) batchCreditUntil(j *Job) time.Time {
 func (q *Queue) preemption(demand *Job, victim string) *PriorityPreemption {
 	return &PriorityPreemption{Cause: priorityPreemptionCause, Demand: demand.ID, Victim: victim, Policy: q.priorityMatch(demand.Spec)}
 }
-func (q *Queue) preparationStopping(m *Machine) bool {
+// A live build holds its lane until exact release, including while it stops:
+// a host-wide build the host, a device setup only its card.
+func (q *Queue) preparationBlocksPayload(m *Machine, j *Job) bool {
 	for _, l := range q.s.PreparationPlans {
-		if l.Machine == m.ID && l.Session == m.Session && l.PriorityStop != nil {
-			return true
+		if l.Machine != m.ID || l.Session != m.Session || l.Kind != "environment" || !l.Started {
+			continue
 		}
-	}
-	return false
-}
-
-// A live build holds its lane until exact release, including while it stops.
-func (q *Queue) preparationBlocksPayload(m *Machine, accelerator bool) bool {
-	for _, l := range q.s.PreparationPlans {
-		if l.Machine == m.ID && l.Session == m.Session && l.Kind == "environment" && l.Started &&
-			(l.PreparationMemoryGB > 0 || accelerator && l.acceleratorSetup() != "") {
-			return true
-		}
-	}
-	return false
-}
-
-func (q *Queue) preparationActive(m *Machine) bool {
-	for _, l := range q.s.PreparationPlans {
-		if l.Kind == "environment" && l.Machine == m.ID && l.Session == m.Session && l.Started {
+		card := l.acceleratorSetup()
+		if l.PreparationMemoryGB > 0 || card != "" && !j.Spec.Needs.cpuOnly() && (len(j.AllocatedDevices) == 0 || slices.Contains(j.AllocatedDevices, card)) {
 			return true
 		}
 	}

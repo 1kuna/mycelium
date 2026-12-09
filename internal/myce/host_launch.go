@@ -68,19 +68,17 @@ func launchAttempt(l *HostLaunch) string {
 	}
 	return l.Attempt
 }
-func (q *Queue) issuePreparationFor(m *Machine, kind, key string, demand *Job) HostLaunch {
+func (q *Queue) issuePreparationFor(m *Machine, key string, demand *Job) HostLaunch {
 	if q.s.PreparationPlans == nil {
 		q.s.PreparationPlans = map[string]HostLaunch{}
 	}
 	for _, l := range q.s.PreparationPlans {
-		if l.Machine == m.ID && l.Session == m.Session && l.Kind == kind && l.Key == key && (kind == "copy" || l.Device == targetDevice(m)) {
+		if l.Machine == m.ID && l.Session == m.Session && l.Kind == "environment" && l.Key == key && l.Device == targetDevice(m) {
 			return l
 		}
 	}
-	l := HostLaunch{Device: targetDevice(m), Machine: m.ID, Session: m.Session, Kind: kind, Key: key, Attempt: ID()}
-	if kind == "environment" {
-		l.CPUCores = 1 // Background builds do not borrow unrelated command cores.
-	}
+	// Background builds do not borrow unrelated command cores.
+	l := HostLaunch{Device: targetDevice(m), Machine: m.ID, Session: m.Session, Kind: "environment", Key: key, Attempt: ID(), CPUCores: 1}
 	if demand != nil {
 		spec := Spec{Project: demand.Spec.Project, Priority: demand.Spec.Priority, Class: demand.Spec.Class}
 		l.Spec = &spec
@@ -280,19 +278,14 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				return nil
 			}
 		}
-		if !p.Started && p.Kind == "environment" && q.preparationActive(m) {
-			rejectionReason = "another_preparation_active"
-			reject("preparation_custody")
-			return nil
-		}
 		if !p.Started && p.Demand != "" {
 			j := q.s.Jobs[p.Demand]
 			if j == nil || j.State != "queued" || jobPaused(j) || cancelled(j) || q.productionAdmissionHold(j, target) != nil {
 				reject("preparation_demand")
 				return nil
 			}
-			if p.acceleratorSetup() != "" {
-				if id, _ := q.acceleratorPreparationHolder(target); id != "" {
+			if card := p.acceleratorSetup(); card != "" {
+				if id, _ := q.acceleratorPreparationHolder(allocationMachine(m, []string{card})); id != "" {
 					reject("preparation_device")
 					return nil
 				}
@@ -302,8 +295,7 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			reject("reservation")
 			return nil
 		}
-		// A model-cache copy writes shared host storage, not the selected GPU.
-		if !p.Started && p.Kind != "copy" && p.Device != "" && q.deviceAdmissionBlocked(target) {
+		if !p.Started && p.Device != "" && q.deviceAdmissionBlocked(target) {
 			reject("device_admission")
 			return nil
 		}
@@ -353,20 +345,10 @@ func (q *Queue) reconcilePreparationPlans(c Checkin) {
 		if l.Session != c.Machine.Session {
 			continue
 		}
-		done := false
-		if l.Kind == "environment" {
-			for _, r := range c.Machine.EnvironmentReports {
-				if r.Key == l.Key && r.Attempt == l.Attempt && (r.State == "ready" || r.State == "failed" || r.State == "uploading" || r.State == "paused") {
-					done = true
-				}
+		for _, r := range c.Machine.EnvironmentReports {
+			if r.Key == l.Key && r.Attempt == l.Attempt && (r.State == "ready" || r.State == "failed" || r.State == "uploading" || r.State == "paused") {
+				delete(q.s.PreparationPlans, id)
 			}
-		} else if l.Kind == "copy" {
-			done = true // Catalog model copies were removed (MY-69).
-		} else if l.Kind == "benchmark" {
-			done = true // The onboarding benchmark is retired (MY-49).
-		}
-		if done {
-			delete(q.s.PreparationPlans, id)
 		}
 	}
 }
