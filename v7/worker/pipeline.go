@@ -39,7 +39,7 @@ func (w *worker) supervisePipeline(a *attempt) (contract.Exit, bool) {
 		if err := w.runPipeline(ctx, a); err != nil && ctx.Err() == nil {
 			w.mu.Lock()
 			if a.live() && a.rec.Stop == nil {
-				w.stopTreeLocked(a, stopReq{Save: true})
+				w.haltLocked(a, stopReq{Save: true})
 			}
 			w.mu.Unlock()
 			log.Printf("worker: %v: pipeline: %v", a.ref, err)

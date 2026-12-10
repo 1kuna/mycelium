@@ -243,7 +243,7 @@ func (q *Queue) stageQueues() map[contract.PipelineMember]stageQueue {
 			d.queued++
 		case isReplica(j):
 			a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
-			if a != nil && !a.Drain && !q.stopping(a) {
+			if a != nil && !stopping(a) {
 				d.runs++
 			}
 		}
@@ -310,12 +310,6 @@ func (q *Queue) syncPipelineReplicas() error {
 	})
 }
 
-func recordPipelineDrain(a *store.Attempt, now time.Time) {
-	if !a.Drain {
-		a.Drain, a.DrainAt = true, tptr(now)
-	}
-}
-
 func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (contract.PipelineLeases, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -332,11 +326,11 @@ func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (cont
 	}
 	member := j.PipelineMember
 	p := q.jobs[member.Pipeline]
-	reply := contract.PipelineLeases{Drain: a.Stop != nil || a.Drain || p == nil}
+	reply := contract.PipelineLeases{Drain: stopping(a) || p == nil}
 	if p == nil {
 		return reply, q.tx(func(w *txn) error {
-			if !a.Drain {
-				recordPipelineDrain(w.attempt(store.AttemptID(a.Ref)), w.now)
+			if !stopping(a) {
+				q.stop(w, w.attempt(store.AttemptID(a.Ref)), contract.StopDrain)
 			}
 			return nil
 		})
@@ -383,13 +377,13 @@ func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (cont
 		return a.WaitingSince.Compare(b.WaitingSince)
 	})
 	err := q.tx(func(w *txn) error {
-		if a.ModelReadyAt == nil || reply.Drain && !a.Drain {
+		if a.ModelReadyAt == nil || reply.Drain && !stopping(a) {
 			wa := w.attempt(store.AttemptID(a.Ref))
 			if wa.ModelReadyAt == nil {
 				wa.ModelReadyAt = tptr(w.now)
 			}
-			if reply.Drain {
-				recordPipelineDrain(wa, w.now)
+			if reply.Drain && !stopping(wa) {
+				q.stop(w, wa, contract.StopDrain)
 			}
 		}
 		if reply.Drain || len(reply.Tasks) > 0 || len(candidates) == 0 {
@@ -609,7 +603,7 @@ func (q *Queue) failPipelineStage(w *txn, replica *store.Job) {
 			continue
 		}
 		a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: other.Attempt}))
-		if a != nil && a.EndedAt == nil && !a.Drain && !q.stopping(a) {
+		if a != nil && !stopping(a) {
 			return // another resident can still process the stage
 		}
 	}

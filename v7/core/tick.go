@@ -111,16 +111,9 @@ func (q *Queue) tickStops(w *txn) {
 		if s == nil || s.Kill || !a.Executable() || a.Resident != nil || a.Target.Platform == "xpu" {
 			continue
 		}
-		// An offline replica may see its first stop directive on reconnect.
+		// An offline worker may see its first stop directive on reconnect.
 		// Give it a chance to take SIGTERM before escalating at the queue.
-		from := s.At
-		if isReplica(q.jobs[a.Ref.Job]) && s.Cause != contract.StopMemory {
-			if s.AcknowledgedAt == nil {
-				continue
-			}
-			from = *s.AcknowledgedAt
-		}
-		if w.now.After(from.Add(s.Grace + q.window(a.Machine))) {
+		if s.AcknowledgedAt != nil && w.now.After(s.AcknowledgedAt.Add(s.Grace+q.window(a.Machine))) {
 			wa := w.attempt(id)
 			k := *wa.Stop
 			k.Kill = true

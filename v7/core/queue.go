@@ -104,7 +104,6 @@ type machine struct {
 	gaps             []time.Duration
 	ready            []string
 	cached           []string
-	workerStops      map[contract.AttemptRef]bool
 	reported         int // attempts listed by the last check-in
 	lost             bool
 

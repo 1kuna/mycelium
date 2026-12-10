@@ -341,6 +341,7 @@ type AttemptStop struct {
 	Kind     StopCause          `json:"kind,omitempty"`
 	Outcome  Outcome            `json:"outcome,omitempty"`
 	Cause    *Cause             `json:"cause,omitempty"`
+	Fault    *Cause             `json:"fault,omitempty"`
 	Readings *MemoryStopReading `json:"readings,omitempty"`
 }
 

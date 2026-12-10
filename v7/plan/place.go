@@ -356,8 +356,8 @@ func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 // them would make it fit (memory v2 R2); higher-ranked work moves resumable
 // lower-ranked work; and portable work leaves the one machine that can run
 // a waiting job (MY-18, MY-26). It prefers the host whose release costs
-// least, and counts attempts already stopping as room on its way while a
-// resident drain is still inside its save window.
+// least, and counts attempts already stopping as incoming room only within
+// their save windows.
 func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	onlyOne := p.machinesFor(j) == 1
 	type option struct {
@@ -407,15 +407,10 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	for i, h := range best.victims {
 		p.stop(h, best.causes[i], j.v.ID)
 	}
-	var grace time.Duration
+	by := p.now
 	for _, h := range best.r.m.holders {
-		if !h.releasing() || h.a == nil {
-			continue
-		}
-		if h.a.Draining {
-			grace = max(grace, h.a.DrainBy.Sub(p.now))
-		} else if h.job != nil {
-			grace = max(grace, p.grace(h.job.v, h.a.Machine))
+		if h.releasing() {
+			by = later(by, h.releaseBy)
 		}
 	}
 	r := best.r
@@ -424,7 +419,7 @@ func (p *pass) makeRoom(j *job, open, wait []*route) bool {
 	if slices.Contains(best.causes, contract.StopInteractiveTurn) || j.v.InteractiveTurn == r.m.v.ID {
 		detail = "interactive work yielding to waiting batch work"
 	}
-	p.head(j, r, contract.ReasonReleasing, p.now.Add(grace+r.m.v.Allowance), false, (*holder).releasing, detail)
+	p.head(j, r, contract.ReasonReleasing, by.Add(r.m.v.Allowance), false, (*holder).releasing, detail)
 	return true
 }
 
@@ -470,7 +465,7 @@ func preemptsLower(class string) bool {
 // stopped for rank; the one guard protects a job that was stopped twice
 // until it has run its move's cost.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.drainStalled || h.a == nil || h.job == nil {
+	if h.stopping || h.a == nil || h.job == nil {
 		return "", false
 	}
 	if h.a.Class == "production" && j.v.Class != "production" || p.guarded(h) {
@@ -524,9 +519,6 @@ func (p *pass) routeMoveCost(r *route) time.Duration {
 
 // moveCost is the measured save plus the cheapest known setup elsewhere.
 func (p *pass) moveCost(h *holder) time.Duration {
-	if h.a != nil && h.a.Draining {
-		return 0 // no work to save or resume
-	}
 	if h.job == nil || h.a == nil {
 		return contract.FirstSaveWindow
 	}
@@ -576,7 +568,6 @@ func stopOrder(hs []*holder) []*holder {
 
 // stop sends an attempt down the move path.
 func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) {
-	h.stopping = true
 	grace := time.Duration(0)
 	if h.a.Resumable {
 		grace = contract.FirstSaveWindow
@@ -584,7 +575,17 @@ func (p *pass) stop(h *holder, cause contract.StopCause, forJob string) {
 			grace = p.grace(h.job.v, h.a.Machine)
 		}
 	}
+	p.markStopping(h, grace)
 	p.out.Stops = append(p.out.Stops, contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace, For: forJob})
+}
+
+func (p *pass) markStopping(h *holder, grace time.Duration) {
+	h.stopping = true
+	h.releaseBy = p.now.Add(max(grace, p.allowance(h.a.Machine)))
+	if h.ends {
+		h.ends = false
+		p.byID[h.a.Machine].sortHolders()
+	}
 }
 
 // stopForMemory moves one started attempt at the RAM reserve when the
@@ -597,11 +598,11 @@ func (p *pass) stopForMemory() {
 		deficit := m.slack("ram", nil) < 0
 		var on []*holder
 		for _, h := range m.holders {
-			if h.stopping {
+			if h.releasing() {
 				on = nil
 				break
 			}
-			if h.a != nil && !h.a.Launching && (deficit || h.over > 0) {
+			if !h.stopping && h.a != nil && !h.a.Launching && (deficit || h.over > 0) {
 				on = append(on, h)
 			}
 		}

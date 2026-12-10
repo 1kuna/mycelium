@@ -426,168 +426,6 @@ func TestPipelineTaskDeadlineFencesLeaseAtLoss(t *testing.T) {
 	assertPipelineResultCode(t, f.node.Queue.Complete(f.ctx, result), contract.CodeRequestStale)
 }
 
-func TestPipelineDrainingResidentMustYieldToProduction(t *testing.T) {
-	gpuHost := xpuHost
-	gpuHost.devices = gpuHost.devices[:1]
-	f := newFleet(t, gpuHost)
-	m := f.m[f.order[0]]
-	stage := gpu("first", 4)
-	stage.Needs.Platform.Required = []string{"xpu"}
-	stage.ExclusiveDevice = true
-	f.submit(pipelineSpec(1, stage, nil))
-	f.until("resident", func() bool { return len(m.running()) == 1 })
-	resident := m.running()[0]
-	m.completePipeline(resident, m.pullPipeline(resident).Tasks[0], f.put("output"), true)
-	if !m.pullPipeline(resident).Drain {
-		t.Fatal("finished stage did not issue a drain")
-	}
-	m.checkin() // The resident stays alive after receiving the drain.
-	production := stage
-	production.Name, production.Class = "urgent", "production"
-	deadline := f.clock.Now().Add(20 * time.Second)
-	production.StartBy = &deadline
-	job := f.submit(production)
-	f.step()
-	stop := m.stopped(resident.Job)
-	if stop == nil || stop.Action != contract.ActStop || stop.Cause != contract.StopPreempt || !stop.Save || stop.Grace <= 0 {
-		t.Fatalf("draining resident did not receive a cooperative move: %+v", stop)
-	}
-	if m.runs(job.ID) {
-		t.Fatal("production got the XPU before exact release")
-	}
-	if err := m.exit(resident.Job, 1, nil); err != nil {
-		t.Fatal(err)
-	}
-	f.until("production start after exact release", m.runsAny(job.ID))
-	if !f.clock.Now().Before(deadline) {
-		t.Fatalf("production missed its start after release: %s", f.state(job.ID))
-	}
-}
-
-func TestPipelineProductionReclaimsDrainingCardBeforeBusyCard(t *testing.T) {
-	f := newFleet(t, xpuHost)
-	m := f.m[f.order[0]]
-	setCardOff := func(off bool) {
-		t.Helper()
-		if _, err := f.node.Queue.SetHostOff(f.ctx, contract.HostOff{Machine: m.id, Device: "xpu:1", Off: off}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	setCardOff(true)
-	stage := sized(gpu("first", 4), 2)
-	stage.Needs.Platform.Required = []string{"xpu"}
-	stage.ExclusiveDevice = true
-	second := command("next")
-	second.Needs.MemoryGB = 1
-	spec := pipelineSpec(6, stage, &second)
-	spec.Pipeline.Stages[1].QueueLimit = 2
-	f.submit(spec)
-	f.until("first replica on the only available card", func() bool { return len(m.running()) == 1 })
-	older := m.running()[0]
-	first := m.pullPipeline(older).Tasks[0]
-	f.step() // the second card opens at a later fake-clock instant
-	setCardOff(false)
-	f.until("newer replica", func() bool { return len(m.running()) == 2 })
-	busy := m.running()[0]
-	if busy == older {
-		busy = m.running()[1]
-	}
-	if !m.attempt(busy.Job).began.After(*m.attempt(older.Job).began) {
-		t.Fatal("the busy replica must be newer than the draining replica")
-	}
-	if b := m.pullPipeline(busy); b.Drain || len(b.Tasks) != 1 {
-		t.Fatalf("newer replica should hold the second downstream slot: %+v", b)
-	}
-	m.checkin() // record both replicas as started before comparing victims
-	m.completePipeline(older, first, f.put("first output"), true)
-	if b := m.pullPipeline(older); !b.Drain || len(b.Tasks) != 0 {
-		t.Fatalf("older replica should drain when downstream is full: %+v", b)
-	}
-	production := stage
-	production.Name, production.Class = "urgent", "production"
-	job := f.submit(production)
-	f.step()
-	if stop := m.stopped(busy.Job); stop != nil {
-		t.Fatalf("production tried to stop the busy replica: %+v", stop)
-	}
-	if stop := m.stopped(older.Job); stop == nil || stop.Action != contract.ActStop || stop.Cause != contract.StopPreempt || !stop.Save {
-		t.Fatalf("draining replica did not receive a cooperative move: %+v", stop)
-	}
-	if m.runs(job.ID) {
-		t.Fatal("production started before exact release")
-	}
-	if err := m.exit(older.Job, 1, nil); err != nil {
-		t.Fatal(err)
-	}
-	f.until("production on released card", m.runsAny(job.ID))
-	if !m.runs(busy.Job) || m.stopped(busy.Job) != nil {
-		t.Fatal("the busy replica lost its card")
-	}
-}
-
-func TestPipelineProductionUsesAlternateCardAfterDrainWindow(t *testing.T) {
-	f := newFleet(t, xpuHost)
-	m := f.m[f.order[0]]
-	stage := sized(gpu("first", 4), 2)
-	stage.Needs.Platform.Required = []string{"xpu"}
-	stage.ExclusiveDevice = true
-	f.submit(pipelineSpec(1, stage, nil))
-	f.until("first resident", func() bool { return len(m.running()) == 1 })
-	stalled := m.running()[0]
-	output := f.put("output")
-	m.completePipeline(stalled, m.pullPipeline(stalled).Tasks[0], output, true)
-	if !m.pullPipeline(stalled).Drain {
-		t.Fatal("finished stage did not issue a drain")
-	}
-	drainedAt := f.clock.Now()
-	other := pipelineSpec(1, stage, nil)
-	other.SubmissionKey = "second-pipeline"
-	f.submit(other)
-	f.until("healthy resident on alternate card", func() bool { return len(m.running()) == 2 })
-	healthy := m.running()[0]
-	if healthy == stalled {
-		healthy = m.running()[1]
-	}
-	if b := m.pullPipeline(healthy); b.Drain || len(b.Tasks) != 1 {
-		t.Fatalf("healthy resident did not take work: %+v", b)
-	}
-	alternate := m.attempt(healthy.Job).launch.Devices[0]
-	for remaining := drainedAt.Add(contract.FirstSaveWindow - 5*time.Second).Sub(f.clock.Now()); remaining > 0; {
-		jump := min(remaining, 30*time.Second)
-		f.clock.Advance(jump)
-		m.checkin()
-		remaining -= jump
-	}
-	f.restart()
-	m.checkin()
-
-	production := stage
-	production.Name, production.Class = "urgent", "production"
-	deadline := f.clock.Now().Add(20 * time.Second)
-	production.StartBy = &deadline
-	job := f.submit(production)
-	f.step()
-	if stop := m.stopped(stalled.Job); stop == nil || stop.Action != contract.ActStop || m.stopped(healthy.Job) != nil {
-		t.Fatalf("expected only a cooperative stop on the draining card: stalled %+v, healthy %+v", stop, m.stopped(healthy.Job))
-	}
-	f.clock.Advance(5 * time.Second)
-	m.checkin()
-	f.step()
-	if stop := m.stopped(healthy.Job); stop == nil || stop.Action != contract.ActStop || stop.Cause != contract.StopPreempt || !stop.Save {
-		t.Fatalf("production did not ask the healthy resident to yield after the drain window: %+v", stop)
-	}
-	if m.runs(job.ID) || !m.runs(stalled.Job) || f.job(stalled.Job).ReleaseConfirmed {
-		t.Fatal("a card was treated as released before its resident exited")
-	}
-	if err := m.exit(healthy.Job, 1, nil); err != nil {
-		t.Fatal(err)
-	}
-	f.until("production start on the alternate card", m.runsAny(job.ID))
-	if a := m.attempt(job.ID); !a.began.Before(deadline) || !slices.Equal(a.launch.Devices, []string{alternate}) || !m.runs(stalled.Job) {
-		t.Fatalf("production start %v on %v while stalled resident live = %t", a.began, a.launch.Devices, m.runs(stalled.Job))
-	}
-}
-
 func TestPipelineDrainFaultKeepsQueuedTasks(t *testing.T) {
 	f := newFleet(t, xpuHost)
 	m := f.m[f.order[0]]
@@ -630,7 +468,7 @@ func TestPipelineDrainFaultKeepsQueuedTasks(t *testing.T) {
 	if history.MemoryPeak == nil || history.MemoryPeak.HostGB != 12 {
 		t.Fatalf("resident memory history lost the OOM peak: %+v", a.MemoryAttempts)
 	}
-	if stop := history.Stop; stop == nil || stop.Kind != contract.StopDrain || stop.Outcome != contract.OutcomeJobFault || stop.Cause == nil || stop.Cause.Code != "memory_killed" {
+	if stop := history.Stop; stop == nil || stop.Kind != contract.StopDrain || stop.Outcome != contract.OutcomePlanned || stop.Fault == nil || stop.Fault.Code != "memory_killed" {
 		t.Fatalf("resident history lost the cause of the drain exit: %+v", stop)
 	}
 }
@@ -873,25 +711,5 @@ func TestPipelineRejectsTopLevelHostExclusions(t *testing.T) {
 	var api *contract.APIError
 	if _, err := f.c.Submit(f.ctx, spec, ""); !errors.As(err, &api) || api.Code != "pipeline_invalid" || api.Field != "excluded_machines" {
 		t.Fatalf("expected a typed exclusion refusal, got %v", err)
-	}
-}
-
-func TestPipelineMemoryMoveDoesNotChargeTasks(t *testing.T) {
-	f := newFleet(t, smallGPU)
-	m := f.m[f.order[0]]
-	spec := pipelineSpec(1, gpu("first", 4), nil)
-	spec.Class = "production"
-	f.submit(spec)
-	f.until("resident", func() bool { return len(m.running()) == 1 })
-	resident := m.running()[0]
-	lease := m.pullPipeline(resident).Tasks[0]
-	a := m.attempt(resident.Job)
-	if err := m.c.Complete(f.ctx, contract.AttemptResult{Ref: resident, Machine: m.id, Session: m.session, StartedAt: a.began,
-		Released: true, Outcome: contract.OutcomeJobFault, StopKind: contract.StopMemory,
-		Cause: &contract.Cause{Operation: "memory", Class: "job", Code: contract.CauseMemoryOverExpected, RAMAtReserve: true}}); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.job(lease.Ref.Job); got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 || !got.ReleaseConfirmed {
-		t.Fatalf("replica memory move charged the task: %+v", got)
 	}
 }

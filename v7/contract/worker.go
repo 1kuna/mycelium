@@ -64,6 +64,7 @@ type AttemptReport struct {
 	LiveTree     bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase        AttemptPhase       `json:"phase"`
 	StopKind     StopCause          `json:"stop_kind,omitempty"`
+	StopAt       time.Time          `json:"stop_at,omitzero"` // when the worker began stopping the tree
 	MemoryAtStop *MemoryStopReading `json:"memory_at_stop,omitempty"`
 	Stopping     bool               `json:"stopping,omitempty"`   // the worker already initiated a stop
 	Started      bool               `json:"started"`              // the command itself began; the queue reads StartedAt
@@ -213,6 +214,7 @@ type AttemptResult struct {
 	MemoryStopAt   time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
 	ExitCode       *int                `json:"exit_code,omitempty"`
 	Cause          *Cause              `json:"cause,omitempty"`
+	Fault          *Cause              `json:"fault,omitempty"` // confirmed exit fault during a stop
 	Outcome        Outcome             `json:"outcome"`
 	Outputs        FileManifest        `json:"outputs,omitempty"`
 	Kept           FileManifest        `json:"kept,omitempty"` // keep_on_failure files

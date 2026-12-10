@@ -148,6 +148,7 @@ type Attempt struct {
 	Stop              *StopOrder                   `json:"stop,omitempty"`
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
+	Fault             *contract.Cause              `json:"fault,omitempty"`
 	Released          bool                         `json:"released,omitempty"`
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed an ephemeral attempt result
@@ -157,6 +158,7 @@ type Attempt struct {
 	PeakSamples       map[string]uint64            `json:"peak_samples,omitempty"`
 	MemoryAtStop      *contract.MemoryStopReading  `json:"memory_at_stop,omitempty"`
 	WorkerStop        contract.StopCause           `json:"worker_stop,omitempty"`
+	WorkerStopBy      time.Time                    `json:"worker_stop_by,omitzero"`
 }
 
 // Live reports whether the attempt may still hold its machine.
@@ -165,6 +167,20 @@ func (a *Attempt) Live() bool { return !a.Released }
 // Executable reports whether this grant can still run and publish.
 func (a *Attempt) Executable() bool { return a.EndedAt == nil && a.ExpiredAt == nil }
 
+// StopKind includes worker-local stops and drains persisted by older queues.
+func (a *Attempt) StopKind() contract.StopCause {
+	if a.Stop != nil {
+		return a.Stop.Cause
+	}
+	if a.WorkerStop != "" {
+		return a.WorkerStop
+	}
+	if a.Drain {
+		return contract.StopDrain
+	}
+	return ""
+}
+
 // StopOrder is a committed stop through the one move path.
 type StopOrder struct {
 	AcknowledgedAt *time.Time         `json:"acknowledged_at,omitempty"` // first resident check-in acknowledging the stop
@@ -172,6 +188,7 @@ type StopOrder struct {
 	Save           bool               `json:"save,omitempty"`
 	Grace          time.Duration      `json:"grace,omitempty"`
 	At             time.Time          `json:"at"`
+	By             time.Time          `json:"by,omitzero"` // placement window; retained across changes in stop cause
 	For            string             `json:"for,omitempty"`
 	Kill           bool               `json:"kill,omitempty"`
 	RAMAtReserve   bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage

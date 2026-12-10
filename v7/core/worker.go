@@ -198,18 +198,11 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
 	}
 
-	workerStops := map[contract.AttemptRef]bool{}
-	for _, r := range c.Attempts {
-		if r.Stopping {
-			workerStops[r.Ref] = true
-		}
-	}
 	if roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || m.awaitingRAM(m.sample) != m.awaitingRAM(c.Sample) ||
-		!maps.Equal(m.workerStops, workerStops) || !slices.Equal(m.ready, c.Ready) ||
+		!slices.Equal(m.ready, c.Ready) ||
 		m.pipelineProtocol != c.PipelineProtocol || m.prewarm != c.Prewarm || m.publicEnvironments != c.PublicEnvironments || !sameEnvironments(m.environments, c.Environments) {
 		q.kickLocked()
 	}
-	m.workerStops = workerStops
 	if !m.lastSeen.IsZero() {
 		m.gaps = append(m.gaps, now.Sub(m.lastSeen))
 		if len(m.gaps) > gapWindow {
@@ -411,15 +404,31 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		}
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRelease, ResultAccepted: a.ResultTransferred}, false
 	}
-	if r.Stopping && (r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
+	if r.Stopping && (a.WorkerStopBy.IsZero() || r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
 		wa := w.attempt(id)
 		recordWorkerStop(wa, r.StopKind, r.MemoryAtStop)
-		if r.StopKind == contract.StopDrain && isReplica(q.jobs[a.Ref.Job]) {
-			recordPipelineDrain(wa, w.now)
+		if wa.WorkerStopBy.IsZero() {
+			at, grace := w.now, q.window(a.Machine)
+			if !r.StopAt.IsZero() && r.StopAt.Before(w.now) {
+				at = r.StopAt
+			}
+			if j := w.jobOr(a.Ref.Job); j != nil {
+				grace = q.grace(j, a.Machine)
+			}
+			wa.WorkerStopBy = at.Add(grace)
+		}
+		if r.StopKind != "" {
+			if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt && j.State == contract.StateRunning {
+				w.job(j.ID).State = contract.StateStopping
+			}
 		}
 		a = wa
 	}
-	if s := a.Stop; s != nil && s.AcknowledgedAt == nil && r.Stopping && r.StopKind == s.Cause && isReplica(q.jobs[a.Ref.Job]) {
+	if a.Drain && a.Stop == nil {
+		a = w.attempt(id)
+		q.stop(w, a, contract.StopDrain)
+	}
+	if s := a.Stop; s != nil && s.AcknowledgedAt == nil && r.Stopping && r.StopKind == s.Cause {
 		wa := w.attempt(id)
 		stop := *s
 		stop.AcknowledgedAt = tptr(w.now)
@@ -440,17 +449,15 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	case contract.PhaseRefused:
 		wa := w.attempt(id)
 		wa.Released = true
-		outcome := q.stopOutcome(wa)
-		if outcome == contract.OutcomeHostFault {
-			switch {
-			case r.Cause.LaunchFaultCode() != "":
-				outcome = contract.OutcomeJobFault
-			case r.Cause != nil && deviceState[r.Cause.Code]:
-				outcome = contract.OutcomePlanned
-			}
+		outcome := contract.OutcomeHostFault
+		switch {
+		case r.Cause.LaunchFaultCode() != "":
+			outcome = contract.OutcomeJobFault
+		case r.Cause != nil && deviceState[r.Cause.Code]:
+			outcome = contract.OutcomePlanned
 		}
 		q.endAttempt(w, wa, outcome, r.Cause, nil)
-		if r.Cause != nil && deterministic[r.Cause.Code] {
+		if r.Cause != nil && deterministic[r.Cause.Code] && (wa.Outcome == contract.OutcomeHostFault || wa.Outcome == contract.OutcomeJobFault) {
 			q.refused(w, w.job(a.Ref.Job), a.Machine, r.Cause)
 		}
 		q.afterRelease(w, a.Ref.Job)
@@ -466,7 +473,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 
 func stopDirective(a *store.Attempt) *contract.Directive {
 	if s := a.Stop; s != nil {
-		if s.Kill {
+		if s.Kill && a.Target.Platform != "xpu" {
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}
 		}
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
@@ -482,23 +489,11 @@ func (q *Queue) releaseAttempt(w *txn, a *store.Attempt, cause *contract.Cause) 
 	}
 	a.Released = true
 	if a.EndedAt != nil {
-		q.endPipelineLease(w, a, q.stopOutcome(a), cause)
+		q.endPipelineLease(w, a, a.StopKind().Outcome(), cause)
 	}
 	q.settleExpiry(w, a)
-	q.endAttempt(w, a, q.stopOutcome(a), cause, nil)
+	q.endAttempt(w, a, a.StopKind().Outcome(), cause, nil)
 	q.afterRelease(w, a.Ref.Job)
-}
-
-// stopOutcome attributes an attempt when no result is available. A queue
-// order or a worker-confirmed drain provides the stop reason.
-func (q *Queue) stopOutcome(a *store.Attempt) contract.Outcome {
-	switch {
-	case a.Stop != nil && a.Stop.Cause == contract.StopCancel:
-		return contract.OutcomeCancelled
-	case a.Stop != nil || a.WorkerStop == contract.StopDrain:
-		return contract.OutcomePlanned
-	}
-	return contract.OutcomeHostFault
 }
 
 // unreported handles an attempt bound to this session that the check-in
@@ -655,9 +650,8 @@ func (m *machine) awaitingRAM(s contract.Sample) bool {
 	return !m.rec.MemoryStopAt.IsZero() && !s.At.After(m.rec.MemoryStopAt)
 }
 
-func (q *Queue) stopping(a *store.Attempt) bool {
-	m := q.machines[a.Machine]
-	return a.Stop != nil || !a.Executable() || m != nil && m.workerStops[a.Ref]
+func stopping(a *store.Attempt) bool {
+	return a.StopKind() != "" || !a.WorkerStopBy.IsZero() || !a.Executable()
 }
 
 // current returns the live, unended current attempt a worker report names.
@@ -755,8 +749,6 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 			r.Cause = &contract.Cause{Class: "job", Operation: "run", Code: "pipeline_task_deadline", Reason: "task deadline expired; resubmit with a deadline that allows the stage to finish"}
 		case r.Success:
 			outcome = contract.OutcomeAccepted
-		case a.Stop != nil && outcome != contract.OutcomeJobFault && (outcome != contract.OutcomeHostFault || r.StopKind == ""):
-			outcome = q.stopOutcome(a)
 		case outcome == "" || outcome == contract.OutcomeAccepted:
 			outcome = contract.OutcomeJobFault
 		}
@@ -922,12 +914,14 @@ func (q *Queue) Sleep(ctx context.Context, n contract.SleepNotice) error {
 			a = w.attempt(id)
 			if a.Unsent {
 				a.Released = true
-			} else if isReplica(q.jobs[a.Ref.Job]) {
+			} else {
 				if a.Stop == nil {
 					q.stop(w, a, contract.StopOwner)
 				}
-				q.endPipelineLease(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"})
-				continue
+				if isReplica(q.jobs[a.Ref.Job]) {
+					q.endPipelineLease(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"})
+					continue
+				}
 			}
 			q.endAttempt(w, a, contract.OutcomePlanned, &contract.Cause{Operation: "machine", Class: "sleep"}, nil)
 		}

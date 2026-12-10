@@ -291,17 +291,15 @@ func TestStopWithSavePublishesFinalAfterExit(t *testing.T) {
 	}
 }
 
-// A saving job that doesn't exit within its grace is killed; an XPU attempt
-// is cooperative and isn't.
+// A CPU attempt that doesn't exit within its grace is killed.
 func TestKillAfterGrace(t *testing.T) {
 	for _, tc := range []struct {
-		name                 string
-		xpu, pipeline, drain bool
+		name            string
+		pipeline, drain bool
 	}{
-		{name: "saving CPU"}, {name: "saving XPU", xpu: true},
-		{name: "resident CPU", pipeline: true}, {name: "resident XPU", xpu: true, pipeline: true},
+		{name: "saving CPU"},
+		{name: "resident CPU", pipeline: true},
 		{name: "draining resident CPU", pipeline: true, drain: true},
-		{name: "draining resident XPU", xpu: true, pipeline: true, drain: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -314,9 +312,6 @@ func TestKillAfterGrace(t *testing.T) {
 					l.Pipeline = &contract.PipelineLaunch{PipelineBatch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}
 				} else {
 					resumable(l)
-				}
-				if tc.xpu {
-					l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
 				}
 				if tc.drain {
 					l.SaveTime = 5 * time.Second
@@ -346,20 +341,6 @@ func TestKillAfterGrace(t *testing.T) {
 				t.Fatalf("inside the grace: terminate %d, kill %d", term, killed)
 			}
 			h.clock.Advance(time.Second)
-			if tc.xpu {
-				time.Sleep(20 * time.Millisecond)
-				if _, killed, _, _ := p.state(); killed != 0 {
-					t.Fatal("XPU attempt killed")
-				}
-				if tc.drain {
-					p.exit(contract.Exit{Signaled: true})
-					h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-					if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned || res.StopKind != contract.StopDrain {
-						t.Fatalf("exit during drain: %+v", res)
-					}
-				}
-				return
-			}
 			h.until(func() bool { _, k, _, _ := p.state(); return k == 1 }, false)
 			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 			if res, _ := h.api.result(); res.Outcome != contract.OutcomePlanned {
@@ -377,50 +358,98 @@ func (idlePipelineAPI) PullPipeline(context.Context, contract.PipelinePull) (con
 
 func (idlePipelineAPI) PipelineDeletion(context.Context, contract.PipelineDeletion) error { return nil }
 
-func TestPipelineDrainPreservesConfirmedFaults(t *testing.T) {
+func TestXPUIntentionalStopsPreserveExitEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		exit    contract.Exit
-		outcome contract.Outcome
-		code    string
+		kind  contract.StopCause
+		exit  contract.Exit
+		fault string
 	}{
-		{"OOM", contract.Exit{OOM: true, Signaled: true, RAMPeak: 64 << 20}, contract.OutcomeJobFault, "memory_killed"},
-		{"sidecar", contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed"}}, contract.OutcomeJobFault, "sidecar_failed"},
-		{"supervisor", contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "supervisor_failed"}}, contract.OutcomeHostFault, "supervisor_failed"},
-		{"unknown exit", contract.Exit{Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}, contract.OutcomePlanned, string(contract.StopDrain)},
+		{contract.StopDrain, contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed"}}, "sidecar_failed"},
+		{contract.StopMemory, contract.Exit{OOM: true, Signaled: true, RAMPeak: 3 << 30}, "memory_killed"},
+		{contract.StopPreempt, contract.Exit{OOM: true, Signaled: true, RAMPeak: 3 << 30}, "memory_killed"},
+		{contract.StopRank, contract.Exit{Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}}, ""},
+		{contract.StopInteractiveTurn, contract.Exit{Code: 0}, ""},
+		{contract.StopYield, contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "supervisor_failed"}}, "supervisor_failed"},
+		{contract.StopOwner, contract.Exit{Code: 0}, ""},
+		{contract.StopLeave, contract.Exit{Code: 0}, ""},
+		{contract.StopOff, contract.Exit{Code: 0}, ""},
+		{contract.StopPause, contract.Exit{Code: 0}, ""},
+		{contract.StopCancel, contract.Exit{OOM: true, Signaled: true, RAMPeak: 3 << 30}, "memory_killed"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			h.w.cfg.API = idlePipelineAPI{h.api}
-			h.w.cfg.CollectTask = files.CollectTask
-			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
-				l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
-				l.Pipeline = &contract.PipelineLaunch{PipelineBatch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}
-			})}})
-			h.cycle()
-			h.until(h.phase(ref1, contract.PhaseRunning), false)
-			p := h.runner.proc(0)
-			root, err := os.OpenRoot(p.dirs.Root)
-			if err != nil {
-				t.Fatal(err)
+		for _, resident := range []bool{false, true} {
+			if tc.kind == contract.StopDrain && !resident {
+				continue
 			}
-			defer root.Close()
-			h.w.mu.Lock()
-			a := h.w.attempts[ref1]
-			h.w.mu.Unlock()
-			if err := h.w.drainPipeline(a, root); err != nil {
-				t.Fatal(err)
+			name := "job"
+			if resident {
+				name = "resident"
 			}
-			p.exit(tc.exit)
-			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-			res, _ := h.api.result()
-			if res.Outcome != tc.outcome || res.Cause == nil || res.Cause.Code != tc.code || res.StopKind != contract.StopDrain {
-				t.Fatalf("exit during drain: outcome %s, cause %+v, stop %s", res.Outcome, res.Cause, res.StopKind)
-			}
-			if peak := res.Peaks["ram"]; tc.exit.OOM && (!peak.Killed || peak.Bytes != tc.exit.RAMPeak) {
-				t.Fatalf("OOM peak during drain: %+v", peak)
-			}
-		})
+			t.Run(string(tc.kind)+"/"+name, func(t *testing.T) {
+				h := newHarness(t)
+				if resident {
+					h.w.cfg.API = idlePipelineAPI{h.api}
+					h.w.cfg.CollectTask = files.CollectTask
+				}
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+					l.Variant.Target.Platform, l.Variant.Cards = "xpu", 1
+					if resident {
+						l.Pipeline = &contract.PipelineLaunch{PipelineBatch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}
+					}
+				})}})
+				h.cycle()
+				h.until(h.phase(ref1, contract.PhaseRunning), false)
+				p := h.runner.proc(0)
+				switch tc.kind {
+				case contract.StopDrain:
+					root, err := os.OpenRoot(p.dirs.Root)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer root.Close()
+					h.w.mu.Lock()
+					a := h.w.attempts[ref1]
+					h.w.mu.Unlock()
+					if err := h.w.drainPipeline(a, root); err != nil {
+						t.Fatal(err)
+					}
+				case contract.StopMemory:
+					h.w.mu.Lock()
+					h.w.memoryRule(contract.Sample{At: h.clock.Now(), Pools: []contract.Pool{
+						{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 1 << 30, ReserveBytes: 1 << 30},
+					}, Attempts: []contract.AttemptReading{ramReading(ref1, 2<<30)}})
+					h.w.mu.Unlock()
+				default:
+					h.api.push(contract.CheckinReply{Directives: []contract.Directive{
+						{Ref: ref1, Action: contract.ActStop, Cause: tc.kind, Save: true, Grace: time.Second},
+					}})
+					h.cycle()
+				}
+				// Replayed escalation must remain cooperative, including for cancel.
+				h.clock.Advance(contract.FirstSaveWindow + time.Second)
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{
+					{Ref: ref1, Action: contract.ActKill, Cause: tc.kind},
+				}})
+				h.cycle()
+				if term, killed, _, _ := p.state(); term != 1 || killed != 0 {
+					t.Fatalf("XPU received TERM=%d KILL=%d", term, killed)
+				}
+				if _, ok := h.api.result(); ok {
+					t.Fatal("reported release while the XPU tree was alive")
+				}
+				p.exit(tc.exit)
+				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+				res, _ := h.api.result()
+				if !res.Released || res.StopKind != tc.kind || res.Outcome != tc.kind.Outcome() || res.Success {
+					t.Fatalf("intentional stop reported %+v", res)
+				}
+				if tc.fault == "" && res.Fault != nil || tc.fault != "" && (res.Fault == nil || res.Fault.Code != tc.fault) {
+					t.Fatalf("fault evidence = %+v, want %q", res.Fault, tc.fault)
+				}
+				if peak := res.Peaks["ram"]; tc.exit.OOM && (!peak.Killed || peak.Bytes != tc.exit.RAMPeak) {
+					t.Fatalf("OOM evidence lost the kernel peak: %+v", peak)
+				}
+			})
+		}
 	}
 }
 
@@ -451,6 +480,7 @@ func TestRestartPreservesStopOutcome(t *testing.T) {
 			h.cycle()
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
 			p := h.runner.proc(0)
+			began := h.clock.Now()
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{
 				{Ref: ref1, Action: contract.ActStop, Cause: cause, Save: true},
 			}})
@@ -459,7 +489,14 @@ func TestRestartPreservesStopOutcome(t *testing.T) {
 				t.Fatalf("before restart: terminate %d kill %d", term, killed)
 			}
 			h.runner.adopt[ref1] = p
+			h.clock.Advance(time.Second)
 			h.restart()
+			h.w.mu.Lock()
+			stoppedAt := h.w.attempts[ref1].report().StopAt
+			h.w.mu.Unlock()
+			if !stoppedAt.Equal(began) {
+				t.Fatalf("restart changed stop time from %v to %v", began, stoppedAt)
+			}
 			// The tree finishes before a check-in can resend the stop order.
 			p.exit(contract.Exit{Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseExitUnknown}})
 			h.until(func() bool { _, ok := h.api.result(); return ok }, false)

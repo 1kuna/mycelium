@@ -316,7 +316,7 @@ func (q *Queue) leave(w *txn, machine string, now bool) bool {
 // stop commits a move-path stop for one attempt.
 func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 	j := w.job(a.Ref.Job)
-	a.Stop = &store.StopOrder{Cause: cause, Save: j.Spec.Resumable || isReplica(j), Grace: q.grace(j, a.Machine), At: w.now}
+	q.orderStop(a, store.StopOrder{Cause: cause, Save: j.Spec.Resumable || isReplica(j), Grace: q.grace(j, a.Machine), At: w.now})
 	if a.Unsent {
 		q.releaseAttempt(w, a, nil)
 		return
@@ -325,6 +325,11 @@ func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 		j.State = contract.StateStopping
 		w.note(j.ID, "stop: "+string(cause))
 	}
+}
+
+func (q *Queue) orderStop(a *store.Attempt, order store.StopOrder) {
+	order.By = earlierDeadline(q.stopBy(a), order.At.Add(max(order.Grace, q.window(a.Machine))))
+	a.Stop = &order
 }
 
 // SetHostOff turns a machine or one device off or on for maintenance. With

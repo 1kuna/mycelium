@@ -20,6 +20,7 @@ import (
 
 type stopReq struct {
 	Cause        contract.StopCause          `json:"cause,omitempty"`
+	At           time.Time                   `json:"at,omitzero"`
 	Save         bool                        `json:"save,omitempty"`  // ask a saving job to save and exit
 	Kill         bool                        `json:"kill,omitempty"`  // kill the tree now
 	Grace        time.Duration               `json:"grace,omitempty"` // 0 = the measured rule
@@ -38,10 +39,7 @@ func saveGrace(l *contract.Launch) time.Duration {
 	return 2 * l.SaveTime
 }
 
-// outcome attributes an attempt that ended after a stop. Cancellation wins
-// over everything; an attempt over its expected peak is the job's fault and
-// teaches R5; the wall time is the job's own limit; every other stop is
-// planned and teaches nothing.
+// outcome attributes the stop itself. The exit can also carry fault evidence.
 func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome, *contract.Cause) {
 	over := false
 	for _, p := range peaks {
@@ -49,9 +47,9 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 	}
 	switch {
 	case r.Cause == contract.StopCancel:
-		return contract.OutcomeCancelled, &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
+		return r.Cause.Outcome(), &contract.Cause{Operation: "stop", Class: "cancelled", Code: string(contract.StopCancel)}
 	case r.Cause == contract.StopMemory && (over || r.Reason != ""):
-		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
+		return contract.OutcomePlanned, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.Reason, RAMAtReserve: r.RAMAtReserve}
 	case r.Wall:
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
@@ -96,8 +94,12 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		}
 		return
 	}
+	if r.At.IsZero() {
+		r.At = w.clock.Now()
+	}
 	a.rec.Stop = &r
 	if a.proc == nil {
+		w.recordStopLocked(a)
 		a.stopLaunch() // still staging or preparing: nothing runs yet
 		return
 	}
@@ -108,10 +110,8 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 // Record the decision before signalling so adoption can attribute the exit
 // even when the worker restarts before sending a check-in.
 func (w *worker) recordStopLocked(a *attempt) {
-	if a.rec.Custody != nil {
-		if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
-			log.Printf("worker: %v: record stop: %v", a.ref, err)
-		}
+	if err := writeRecord(w.cfg.Node.StateRoot, a.rec); err != nil {
+		log.Printf("worker: %v: record stop: %v", a.ref, err)
 	}
 }
 

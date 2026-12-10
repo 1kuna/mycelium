@@ -82,20 +82,8 @@ func (q *Queue) snapshot() contract.Snapshot {
 		}
 		j := q.jobs[a.Ref.Job]
 		ra := contract.RunningAttempt{Ref: a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Draining: a.Drain, Stopping: q.stopping(a),
+			StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Stopping: stopping(a), StopBy: q.stopBy(a),
 			Resumable: a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class}
-		if a.Stop != nil {
-			ra.StopAt = a.Stop.At
-		}
-		if a.DrainAt != nil {
-			// Residents checkpoint through task commits and have no measured
-			// checkpoint save time. Use the same default as the worker.
-			ra.DrainBy = a.DrainAt.Add(contract.FirstSaveWindow)
-		} else if !a.Drain && a.Stop != nil && a.Stop.Save && isReplica(j) {
-			// A queue-ordered stop also closes the mailbox, even if the
-			// resident never makes another pull request.
-			ra.Draining, ra.DrainBy = true, a.Stop.At.Add(a.Stop.Grace)
-		}
 		if a.StartedAt != nil {
 			ra.StartedAt = *a.StartedAt
 			if j != nil && a.EndedAt == nil {
@@ -139,6 +127,29 @@ func (q *Queue) snapshot() contract.Snapshot {
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
 	return s
+}
+
+// stopBy keeps the earliest bounded release prediction across stop sources.
+func (q *Queue) stopBy(a *store.Attempt) time.Time {
+	by := a.WorkerStopBy
+	if a.DrainAt != nil {
+		by = earlierDeadline(by, a.DrainAt.Add(contract.FirstSaveWindow))
+	}
+	if s := a.Stop; s != nil {
+		orderBy := s.By
+		if orderBy.IsZero() { // already committed by an older queue
+			orderBy = s.At.Add(max(s.Grace, q.window(a.Machine)))
+		}
+		by = earlierDeadline(by, orderBy)
+	}
+	return by
+}
+
+func earlierDeadline(a, b time.Time) time.Time {
+	if a.IsZero() || b.Before(a) {
+		return b
+	}
+	return a
 }
 
 func compare(a, b string) int {
@@ -300,8 +311,8 @@ func (q *Queue) apply(p contract.Plan) error {
 		for _, sp := range p.Stops {
 			j := q.jobs[sp.Ref.Job]
 			wa := w.attempt(store.AttemptID(sp.Ref))
-			wa.Stop = &store.StopOrder{Cause: sp.Cause, Save: sp.Save && (j.Spec.Resumable || isReplica(j)), Grace: sp.Grace,
-				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory}
+			q.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && (j.Spec.Resumable || isReplica(j)), Grace: sp.Grace,
+				At: w.now, For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
 			if wa.Unsent {
 				q.releaseAttempt(w, wa, nil)
 			} else {

@@ -311,16 +311,17 @@ type Observation struct {
 	Fingerprint string              `json:"fingerprint"`
 	At          time.Time           `json:"at"`
 	Outcome     Outcome             `json:"outcome"`
-	Run         time.Duration       `json:"run"`     // command start to exit
-	Setup       time.Duration       `json:"setup"`   // staging + build + check, measured
-	Staging     time.Duration       `json:"staging"` // the staging part of Setup
+	MemoryFault bool                `json:"memory_fault,omitempty"` // a planned or cancelled end carried fault evidence
+	Run         time.Duration       `json:"run"`                    // command start to exit
+	Setup       time.Duration       `json:"setup"`                  // staging + build + check, measured
+	Staging     time.Duration       `json:"staging"`                // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"` // "ram", "card" -> peak
 	CPUCores    float64             `json:"cpu_cores"`       // measured average cores used
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
 }
 
-// Outcome attributes an attempt end. Planned and cancelled teach nothing.
+// Outcome attributes an attempt end. Planned and cancelled ends are excluded from route reliability.
 type Outcome string
 
 const (
@@ -491,11 +492,9 @@ type RunningAttempt struct {
 	Cores     float64
 	Expected  map[string]uint64 // pool -> E at start
 	StartedAt time.Time
-	Launching bool      // the worker has not reported a command start
-	Draining  bool      // a resident's mailbox is closed and its grant still holds room
-	DrainBy   time.Time // when the resident's cooperative save window ends
+	Launching bool // the worker has not reported a command start
 	Stopping  bool
-	StopAt    time.Time // when the stop began (zero unless Stopping)
+	StopBy    time.Time // incoming room only until this instant, while the grant remains charged
 	Resumable bool
 	Backfill  bool // started as movable backfill behind a higher-ranked fence
 	LastSave  time.Time
@@ -652,6 +651,17 @@ type Start struct {
 // StopCause names why a running attempt is stopped. All go through the
 // one move path (design-proposal.md, "Moving work").
 type StopCause string
+
+func (c StopCause) Outcome() Outcome {
+	switch c {
+	case StopCancel:
+		return OutcomeCancelled
+	case "":
+		return OutcomeHostFault
+	default:
+		return OutcomePlanned
+	}
+}
 
 const (
 	StopPreempt         StopCause = "preempt"          // higher tier needs the room (MY-56)

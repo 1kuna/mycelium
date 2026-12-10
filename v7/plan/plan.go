@@ -71,7 +71,7 @@ func newPass(s *contract.Snapshot) *pass {
 		case jv.State.Terminal():
 		case jv.Running != nil:
 			p.running[jv.Project]++
-			if jv.Group != "" && (jv.ResidentGroup == "" || !jv.Running.Stopping && !jv.Running.Draining) {
+			if jv.Group != "" && (jv.ResidentGroup == "" || !jv.Running.Stopping) {
 				p.group[jv.Group]++
 			}
 		case jv.State == contract.StateQueued:
@@ -139,11 +139,7 @@ func (p *pass) settle() {
 			p.out.Reasons[jv.ID] = contract.Reason{Code: contract.ReasonPaused, Owner: contract.OwnerYou,
 				Clears: "you resume it", Next: "myce resume " + jv.ID}
 		case jv.State == contract.StateStopping && jv.Running != nil:
-			from := jv.Running.StopAt
-			if from.IsZero() {
-				from = p.now
-			}
-			by := from.Add(p.grace(&jv, jv.Running.Machine) + p.allowance(jv.Running.Machine))
+			by := later(jv.Running.StopBy, p.now).Add(p.allowance(jv.Running.Machine))
 			p.out.Reasons[jv.ID] = p.reason(contract.ReasonReleasing, jv.Running.Machine, &by, "")
 		case jv.State == contract.StateQueued && jv.Running != nil:
 			by := p.now.Add(p.allowance(jv.Running.Machine))
